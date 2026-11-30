@@ -2,7 +2,7 @@ name: Release builds
 
 # The packaged app: a macOS disk image (Apple silicon) and a Windows zip, built by the two jobs
 # below and kept as workflow artifacts (a manual run, workflow_dispatch on any branch, stops
-# there and publishes nothing). On a pushed v* tag the third job, publish, also attaches the
+# there and publishes nothing, even when started on a tag). On a pushed v* tag the third job, publish, also attaches the
 # two files and SHA256SUMS.txt to the GitHub release of that tag (created as a pre-release with
 # that version's CHANGELOG section as its notes when it does not exist yet; its files replaced
 # when it does). The bundles hold
@@ -23,7 +23,8 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: true
+  # a later run never cuts short a tag's upload; a branch's dry run is still replaced
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   macos:
@@ -249,7 +250,7 @@ jobs:
   publish:
     name: Attach the apps to the GitHub release
     needs: [macos, windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -290,6 +291,11 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "release $TAG exists: uploading the files (replacing any earlier copy)"
             gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            # an interrupted first run can leave a draft: a re-run always ends published
+            if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" ]; then
+              echo "release $TAG is a draft: publishing it as a pre-release"
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+            fi
           else
             echo "no release $TAG yet: creating it as a pre-release"
             python3 tools/changelog_section.py "$VERSION" > "$RUNNER_TEMP/notes.md"

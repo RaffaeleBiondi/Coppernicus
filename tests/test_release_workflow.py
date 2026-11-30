@@ -1,5 +1,6 @@
 """The release workflow builds the packaged apps as artifacts; only its tag-only publish job writes."""
 
+import re
 from pathlib import Path
 
 import yaml
@@ -92,12 +93,35 @@ def test_the_first_start_step_reads_the_summary_file_the_cli_writes():
         assert f"power_chain/results/{name}" in run.replace("\\", "/")
 
 
+def _starts_with(text, prefix):
+    return text.startswith(prefix)
+
+
+def _evaluate(condition, event_name, ref):
+    """A job's ``if:`` for one run (==, &&, startsWith only), as in test_wheels_workflow.py."""
+    expr = condition.replace("&&", " and ").replace("startsWith(", "_starts_with(")
+    for name, value in (("github.event_name", event_name), ("github.ref", ref)):
+        expr = expr.replace(name, repr(value))
+    leftover = re.sub(r"'[^']*'|\band\b|_starts_with|==|[(),\s]", "", expr)
+    assert leftover == "", f"unexpected expression in {condition!r}: {leftover!r}"
+    return eval(expr, {"_starts_with": _starts_with})
+
+
+def test_a_tags_upload_is_never_cancelled_but_a_branch_dry_run_is():
+    cancel = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["concurrency"]["cancel-in-progress"]
+    assert cancel == "${{ !startsWith(github.ref, 'refs/tags/') }}"
+
+
 def test_publish_attaches_the_apps_to_the_release_on_tags_only():
     doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     jobs = doc["jobs"]
     publish = jobs["publish"]
     assert set(publish["needs"]) == {"macos", "windows"}
-    assert publish["if"] == "startsWith(github.ref, 'refs/tags/v')"   # never a manual run
+    for event, ref, expected in (("push", "refs/tags/v0.5.1", True),
+                                 ("workflow_dispatch", "refs/tags/v0.5.1", False),
+                                 ("workflow_dispatch", "refs/heads/main", False),
+                                 ("push", "refs/heads/main", False)):
+        assert _evaluate(publish["if"], event, ref) is expected, (event, ref)
     assert publish["permissions"] == {"contents": "write"}
     # the only write permission in the file, and the workflow default stays read-only
     assert doc["permissions"] == {"contents": "read"}
@@ -115,6 +139,7 @@ def test_publish_attaches_the_apps_to_the_release_on_tags_only():
     # an existing release gets the files (re-runs replace them); a missing one is created
     assert "gh release view" in runs and "gh release upload" in runs and "--clobber" in runs
     assert "gh release create" in runs and "--prerelease" in runs
+    assert "--json isDraft" in runs and "gh release edit" in runs and "--draft=false --prerelease" in runs
     assert "tools/changelog_section.py" in runs and "--notes-file" in runs
     assert "contents.txt" not in runs                           # the listings stay artifacts
     gh_steps = [s for s in steps if "gh release" in str(s.get("run", ""))]
