@@ -1066,7 +1066,7 @@ compress less well, and their sizes have not been measured yet. If a page would 
 `write_report` and the `report` tool coarsen the cells and rebuild it. The rail-by-rail
 `solve --html` path warns instead.
 
-The demo board's report is 2.2 MB, with 0.027 mm cells.
+The demo board's report is 1.7 MB, with 0.034 mm cells.
 
 Paths: `--html` alone writes `<out>/<project>_report.html`, where `<out>` defaults to
 `results/` next to the project file. `--html PATH` writes it elsewhere, and `--open` also opens
