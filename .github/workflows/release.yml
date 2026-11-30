@@ -258,6 +258,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: coppernicus-macos-arm64
@@ -293,7 +295,8 @@ jobs:
             echo "release $TAG exists: uploading the files (replacing any earlier copy)"
             gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
             # an interrupted first run can leave a draft: a re-run always ends published
-            if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" ]; then
+            is_draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+            if [ "$is_draft" = "true" ]; then
               echo "release $TAG is a draft: publishing it as a pre-release"
               gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
             fi

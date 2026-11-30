@@ -127,6 +127,10 @@ def test_publish_attaches_the_apps_to_the_release_on_tags_only():
     assert doc["permissions"] == {"contents": "read"}
     assert [name for name, job in jobs.items() if "permissions" in job] == ["publish"]
     steps = publish["steps"]
+    # the checkout only reads files: the job's write token stays out of .git (gh uses GH_TOKEN)
+    [checkout] = [s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert checkout["with"] == {"persist-credentials": False}
+    assert not any(word in str(s.get("run", "")) for s in steps for word in ("git push", "git fetch", "git pull"))
     downloads = [s for s in steps if str(s.get("uses", "")).startswith("actions/download-artifact@")]
     assert {s["with"]["name"] for s in downloads} == {"coppernicus-macos-arm64", "coppernicus-windows-x64"}
     runs = "\n".join(str(s.get("run", "")) for s in steps)
