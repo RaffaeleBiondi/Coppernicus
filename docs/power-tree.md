@@ -208,6 +208,13 @@ above that point. In the
 app, choose the ground net under **Group** to see it as a map: the picture at the top shows
 GND rising to 38.5 mV at the far end, where U3 returns 2 A.
 
+Several supplies on one ground each hold their own ground pins at 0 V, as if their grounds were
+tied together off the board, and the copper sets how the return splits between them. A warning
+says so when their ground pads differ, even partly ("GND: J1 (+12V), J1 (+5V) all hold their
+ground pins at 0 V, as if their grounds were tied off the board"). Supplies that hold the same
+pads (two supply inputs on one connector that share its ground pins, `extra_ground_pins`
+counted) have one 0 V point and nothing tied off the board: no warning.
+
 A supply's ground can be one terminal on several parts, the twin of `extra_pins` on its
 output: a battery whose negative pole is two cell holders, BT4 and BT8, each with its pads on
 the ground net. Name the first in `ground` and the others in `extra_ground_pins`:

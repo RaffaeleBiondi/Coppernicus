@@ -14,6 +14,11 @@ results against your own judgement.
   (`KIPI_SERIAL=1`), so a renamed executable or a later KiPI cannot start workers.
 - **The packaged app's results name the rust mesher's version.** Its `mesher.version` was
   empty (the bundle lacked coppermesh's metadata); it now reads `coppermesh 0.1.0` as from source.
+- **No "tied off the board" warning for supplies that share their ground pads.** A power tree
+  with two supplies on one ground warned that they "all hold their ground pins at 0 V, as if their
+  grounds were tied off the board" even when they hold the same pads (two supply inputs on one
+  connector sharing its ground pins). It now warns only when their ground pads differ, even
+  partly, `extra_ground_pins` counted; the warning's words are unchanged.
 
 ### Changed
 

@@ -139,6 +139,13 @@ spread over several tied nets raise `EngineError`: pick the pins on one net.
   A rail on a net the project uses as a ground (set up with a 0 V source and its return
   pins as loads, to solve that ground on its own) is not mapped as a rail: the tree solves
   the net as a ground and says so in a warning. Its limits still judge the ground group.
+- **Several sources on one ground.** KiPI notes "<ground>: A, B all hold their ground pins at
+  0 V, as if their grounds were tied off the board" for every ground with more than one source
+  (`kipi/dc/pi/tree.py:239-246`). The tree's warnings leave it out when every source it names
+  holds the same ground pads (`engine.tree.kipi_tree_warnings`): the pads of each source's 0 V
+  terminal in the ground solve, `extra_ground_pins` included. The note is matched whole, rebuilt
+  from those terminals, so a name holding ", " is no problem. Where the pads differ, even partly,
+  or the note cannot be matched to one ground, it stays word for word.
 - **Names.** KiPI wants every VRM, load and link name to be unique.
   - A label used once is kept as it is.
   - A source or load label used more than once becomes `"<label> (<net>)"`. A typical case
