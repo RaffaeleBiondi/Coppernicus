@@ -200,7 +200,7 @@ builds coppermesh into it from `tools/mesher_rs` (`uv pip install`;
 or coppermesh is not, and writes the bundle's full listing to `dist/*-contents.txt`;
 `tools/mesher_rs/check_fma.py` then fails it on a fused multiply-add in the bundled coppermesh.
 The workflow `.github/workflows/release.yml` runs both scripts on a `v*` tag or by hand and keeps
-the results as workflow artifacts. On a `v*` tag its last job also attaches the `.dmg`, the `.zip`
+the results as workflow artifacts. On a pushed `v*` tag its last job also attaches the `.dmg`, the `.zip`
 and `SHA256SUMS.txt` to the GitHub release of that tag (it creates the release as a pre-release,
 with that version's section of `CHANGELOG.md` as its notes, if it does not exist yet).
 
