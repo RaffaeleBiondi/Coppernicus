@@ -9,7 +9,9 @@ disk (a folder or file named ``triangle``, ``triangle-*.dist-info``, an extensio
 modules live there, not on disk), matched by their exact top-level name, so ``matplotlib.tri``
 is not mistaken for it. coppermesh must be there twice: its extension on disk
 (``coppermesh/coppermesh*.so`` or ``.pyd``; on Windows with ``python3.dll``, which an abi3
-extension loads) and its package in a PYZ archive; and the bundle's THIRD_PARTY_NOTICES.txt must
+extension loads) and its package in a PYZ archive; the bundle must hold its
+``coppermesh-<version>.dist-info`` (the version installed in the build environment), which is
+how a result names the mesher's version; and the bundle's THIRD_PARTY_NOTICES.txt must
 hold licenses/coppermesh-crates.txt whole, with every Rust crate it lists (the licences of the
 crates compiled into coppermesh, from its Cargo.lock), and the licence of the app's icons
 (Phosphor Icons, MIT) whole. Prints the counts and the size; ``--list``
@@ -73,6 +75,23 @@ def rust_problems(files, modules):
     return out
 
 
+def metadata_problems(files, version):
+    """Why the bundle's ``importlib.metadata`` would not find coppermesh (empty: it would).
+    ``version`` is the coppermesh being bundled (None: it is not installed); the bundle must
+    hold ``coppermesh-<version>.dist-info``, from which every result names the mesher's version."""
+    if version is None:
+        return [f"{RUST} is not installed in the build environment: no version to look for"]
+    want = f"{RUST}-{version}.dist-info"
+    found = sorted({part for f in files for part in f.parts
+                    if part.startswith(f"{RUST}-") and part.endswith(".dist-info")})
+    if want in found:
+        return []
+    if found:
+        return [f"no {want} in the bundle, only {', '.join(found)}"]
+    return [f"no {want} in the bundle (copy_metadata(\"{RUST}\") in the spec): "
+            "results would not name the rust mesher's version"]
+
+
 def crate_notice_problems(notices_text, crates_text):
     """Why the bundled notices do not cover the Rust crates in coppermesh (empty: they do).
     ``notices_text`` is the bundle's THIRD_PARTY_NOTICES.txt (None: not found), ``crates_text``
@@ -126,6 +145,15 @@ def pyz_modules(exe: Path):
     return names
 
 
+def _installed_version():
+    """The version of coppermesh installed in this (the build) environment, None if none."""
+    from importlib import metadata
+    try:
+        return metadata.version(RUST)
+    except metadata.PackageNotFoundError:
+        return None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("bundle", type=Path)
@@ -151,6 +179,7 @@ def main(argv=None) -> int:
     missing = rust_problems(files, modules)
     found = [bundle / f for f in files if f.name == NOTICES and (bundle / f).is_file()]
     notices_text = found[0].read_text(encoding="utf-8", errors="replace") if found else None
+    missing += metadata_problems(files, _installed_version())
     if rust_extensions(files):
         missing += crate_notice_problems(notices_text, RUST_CRATES.read_text(encoding="utf-8"))
     missing += icon_notice_problems(notices_text, PHOSPHOR.read_text(encoding="utf-8"))

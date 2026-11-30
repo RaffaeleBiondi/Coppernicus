@@ -7,6 +7,11 @@ results against your own judgement.
 
 ## Unreleased
 
+### Fixed
+
+- **The packaged app's results name the rust mesher's version.** Its `mesher.version` was
+  empty (the bundle lacked coppermesh's metadata); it now reads `coppermesh 0.1.0` as from source.
+
 ### Changed
 
 - **The rust mesher installs as a prebuilt wheel, no Rust toolchain needed.** Coppernicus

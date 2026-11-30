@@ -51,6 +51,12 @@ jobs:
           dist/Coppernicus.app/Contents/MacOS/Coppernicus solve \
             "$RUNNER_TEMP/examples/power_chain/power_chain.coppernicus.yml" --tree --html
           test ! -e "$COPPERNICUS_SITE_PACKAGES/triangle"
+          python3 - "$RUNNER_TEMP/examples/power_chain/results/power_chain_tree_summary.json" <<'PY'
+          import json, sys
+          mesher = json.load(open(sys.argv[1]))["mesher"]
+          print("mesher:", mesher)
+          assert mesher["name"] == "rust" and str(mesher["version"]).startswith("coppermesh "), mesher
+          PY
       - name: Triangle on demand (--mesher triangle fetches it from PyPI), the power tree again
         env:
           COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}/coppernicus-site-packages
@@ -153,6 +159,9 @@ jobs:
           dist\Coppernicus\coppernicus-cli.exe solve "$env:RUNNER_TEMP\examples\power_chain\power_chain.coppernicus.yml" --tree --html
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path "$env:COPPERNICUS_SITE_PACKAGES\triangle") { throw "Triangle was downloaded at the start" }
+          $mesher = (Get-Content -Raw "$env:RUNNER_TEMP\examples\power_chain\results\power_chain_tree_summary.json" | ConvertFrom-Json).mesher
+          Write-Output "mesher: $($mesher.name) $($mesher.version)"
+          if ($mesher.name -ne "rust" -or -not "$($mesher.version)".StartsWith("coppermesh ")) { throw "the packaged app does not name the rust mesher's version" }
       - name: Triangle on demand (--mesher triangle fetches it from PyPI), the power tree again
         shell: pwsh
         env:

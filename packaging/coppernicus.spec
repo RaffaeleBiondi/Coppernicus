@@ -13,7 +13,7 @@ import re
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 
 HERE = Path(SPECPATH).resolve()                     # packaging/
 ROOT = HERE.parent
@@ -80,6 +80,7 @@ a = Analysis(
         (str(HERE / "licenses" / "TRIANGLE_NOTICE.txt"), "licenses"),
         (str(HERE / "licenses" / "LGPL-3.0.txt"), "licenses"),
         (str(ROOT / "LICENSE"), "."),
+        *copy_metadata("coppermesh"),                # importlib.metadata: the version each result names
         *EXAMPLES,
     ],
     # The CLI, the app and the engine import most modules inside functions.
