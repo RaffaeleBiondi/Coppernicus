@@ -269,6 +269,44 @@ def outer_converged(kt) -> bool:
     return not any(str(w).startswith(OUTER_NOT_CONVERGED) for w in kt.warnings)
 
 
+#: The fixed wording of KiPI's note when more than one source holds a ground at 0 V
+#: (kipi/dc/pi/tree.py:239-246): "<ground>: <their names, joined by ', '> all hold ...".
+TIED_OFF_TAIL = " all hold their ground pins at 0 V, as if their grounds were tied off the board"
+TIED_OFF = re.compile(r"^.+: .+" + re.escape(TIED_OFF_TAIL) + "$")
+#: What KiPI names a source's 0 V terminal in a ground solve (kipi/dc/pi/tree.py:400).
+GROUND_TERMINAL = " (gnd)"
+
+
+def _shared_ground_notes(kt) -> set:
+    """KiPI's tied-off note, worded as KiPI words it, for each ground whose sources all hold the
+    same ground pads. The pads are those of each source's 0 V terminal in the ground solve
+    (``VoltageSource(f"{name} (gnd)", pads(ground), 0.0)``, one per source in the note's order,
+    kipi/dc/pi/tree.py:398-400): what KiPI held at 0 V, a ground on several parts with all its
+    parts' pads (``engine.ground_terminal``)."""
+    out = set()
+    for label, g in kt.groups.items():
+        refs = [t for t in g.result.fields.terminals if t.kind == "source"]
+        if g.kind != "ground" or len(refs) < 2 or not all(t.name.endswith(GROUND_TERMINAL)
+                                                          for t in refs):
+            continue
+        pads = {frozenset(t.pad_ids) for t in refs}
+        if len(pads) == 1 and all(pads):
+            names = ", ".join(t.name[:-len(GROUND_TERMINAL)] for t in refs)
+            out.add(f"{label}: {names}{TIED_OFF_TAIL}")
+    return out
+
+
+def kipi_tree_warnings(kt) -> List[str]:
+    """KiPI's tree warnings as the tree result carries them: all of them, in order, except its
+    tied-off note for a ground whose sources all hold the same ground pads (two supplies on one
+    connector sharing its ground pins): one 0 V reference, nothing tied off the board. The note
+    is matched whole, its ground and its list of names rebuilt from the ground's 0 V terminals,
+    since a source's name may hold ", " itself; a note that does not match one (a name the ground
+    does not hold, another ground) stays, as does every note where the pads differ, even partly."""
+    false = _shared_ground_notes(kt) if any(TIED_OFF.match(w) for w in kt.warnings) else set()
+    return [w for w in kt.warnings if not (TIED_OFF.match(w) and w in false)]
+
+
 def convert_tree(board: Board, project: Project, setup, kt, seconds: float,
                  thickness: Dict[str, float], rho_note: Optional[List[str]] = None) -> TreeResult:
     """KiPI's tree result ``kt`` as a :class:`TreeResult`, judged against the project's
@@ -288,7 +326,7 @@ def convert_tree(board: Board, project: Project, setup, kt, seconds: float,
               "ground pins on it to solve it as a ground."
               for label, g in kt.groups.items() if g.kind == "rail"
               for net in [key_of[label]] if float(g.result.fields.v_ref) == 0.0]
-    out = TreeResult(assumptions=assumptions, warnings=notes + list(kt.warnings),
+    out = TreeResult(assumptions=assumptions, warnings=notes + kipi_tree_warnings(kt),
                      stats={"seconds": seconds, "groups": float(len(kt.groups))},
                      converged=outer_converged(kt))
     node_net: Dict[str, Tuple[np.ndarray, List[str]]] = {}     # each group's net per mesh node
