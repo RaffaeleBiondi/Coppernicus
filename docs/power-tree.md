@@ -209,7 +209,8 @@ app, choose the ground net under **Group** to see it as a map: the picture at th
 GND rising to 38.5 mV at the far end, where U3 returns 2 A.
 
 Several supplies on one ground each hold their own ground pins at 0 V, as if their grounds were
-tied together off the board, and the copper sets how the return splits between them. A warning
+tied together off the board, and the copper sets how the return splits between them, except at
+pads they share, where each takes the share of the return that its output delivers. A warning
 says so when their ground pads differ, even partly ("GND: J1 (+12V), J1 (+5V) all hold their
 ground pins at 0 V, as if their grounds were tied off the board"). Supplies that hold the same
 pads (two supply inputs on one connector that share its ground pins, `extra_ground_pins`

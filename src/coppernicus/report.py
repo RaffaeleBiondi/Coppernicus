@@ -165,7 +165,7 @@ def sample_layer(layer: LayerField, grid: Grid) -> Tuple[np.ndarray, np.ndarray,
 
 # ---------------------------------------------------------------------- encoding
 
-# Level 4: 3.9× faster than 6 on the examples and a large synthetic board, pages 3–11 % larger.
+# Level 4: 3.9× faster than 6 on the examples and a large synthetic board, pages up to 11 % larger.
 ZLIB_LEVEL = 4
 
 def quantise_v(mask: np.ndarray, v: np.ndarray, v_lo: float, v_hi: float) -> np.ndarray:

@@ -1045,7 +1045,7 @@ numbers and problems come from the full mesh. A browser check on the demo matche
 probe at three points, to 1 µV and to the |J| step.
 
 The cell size is chosen per report to stay under a file-size budget (about 27 MB, so at most
-about 30 MB), and never finer than a sixth of the median mesh edge. Measured on a synthetic
+about 30 MB), and never finer than a sixth of the median mesh edge. Measured at zlib level 6 on a synthetic
 4-layer board with 3.07 M triangles (80 × 60 mm planes):
 - cells of 0.032 mm, 2498 × 1874 per layer;
 - a 19.7 MB file, written in 5–7 s;
@@ -1055,9 +1055,10 @@ about 30 MB), and never finer than a sixth of the median mesh edge. Measured on 
   - each further layer decodes in about 45 ms;
   - the page holds about 190 MB of JavaScript memory after every layer has been shown.
 
-These numbers were measured with zlib level 6. The maps are now compressed at level 4: about
-3.9 times faster to encode, and a page 1 to 11 % larger (5 % on the demo, 11 % on the largest
-example page, 7.5 % on a 300 × 200 mm synthetic board, whose report takes 2.3 s instead of 3.7 s).
+The size and times above were measured with zlib level 6, and the 4-layer board was not measured
+again. The maps are now compressed at level 4: about 3.9 times faster to encode, and a page 1 to
+11 % larger (5 % on the demo, 11 % on the largest example page, 7.5 % on a 300 × 200 mm
+synthetic board, whose report takes 2.3 s instead of 3.7 s).
 The page inflates both the same way, to the same data.
 
 These numbers come from smooth synthetic planes. Real boards, with more edges and holes,
