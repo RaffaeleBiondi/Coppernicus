@@ -73,7 +73,7 @@ jobs:
       # The other solves on the same copy of the examples, each with its HTML page: the exit
       # code is checked (some variants fail on purpose), then the files written.
       - name: "ac: the PDN example's impedance (pdn-relaxed: the target holds, exit 0)"
-        timeout-minutes: 10
+        timeout-minutes: 25   # the PDN example at the rust AC mesh: 8-10 min on the runners
         env:
           COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}/coppernicus-site-packages
         run: |
@@ -180,7 +180,7 @@ jobs:
       # ends with exit 0: GitHub appends "exit $LASTEXITCODE", the exe's own code.
       - name: "ac: the PDN example's impedance (pdn-relaxed: the target holds, exit 0)"
         shell: pwsh
-        timeout-minutes: 10
+        timeout-minutes: 25   # the PDN example at the rust AC mesh: 8-10 min on the runners
         env:
           COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}\coppernicus-site-packages
         run: |
