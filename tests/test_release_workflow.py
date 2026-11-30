@@ -78,3 +78,15 @@ def test_both_release_jobs_install_rust_before_the_build():
         assert rust < build
         assert f"rustup toolchain install {toolchain} " in runs[rust] and "llvm-tools" in runs[rust]
         assert f"rustup default {toolchain}" in runs[rust]
+
+
+def test_the_first_start_step_reads_the_summary_file_the_cli_writes():
+    """solve --tree names its summary from the project file's stem (dots kept), in results/
+    next to the project; the mesher check of the first-start step must read exactly that."""
+    from coppernicus.maps import safe_file_name
+    name = f"{safe_file_name('power_chain.coppernicus')}_tree_summary.json"
+    doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    for job in doc["jobs"].values():
+        [run] = [str(s.get("run", "")) for s in job["steps"]
+                 if str(s.get("name", "")).startswith("First start")]
+        assert f"power_chain/results/{name}" in run.replace("\\", "/")
