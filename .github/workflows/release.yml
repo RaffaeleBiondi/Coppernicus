@@ -2,15 +2,16 @@ name: Release builds
 
 # The packaged app: a macOS disk image (Apple silicon) and a Windows zip, built by the two jobs
 # below and kept as workflow artifacts (a manual run, workflow_dispatch on any branch, stops
-# there and publishes nothing, even when started on a tag). On a pushed v* tag the third job, publish, also attaches the
-# two files and SHA256SUMS.txt to the GitHub release of that tag (created as a pre-release with
-# that version's CHANGELOG section as its notes when it does not exist yet; its files replaced
-# when it does). The bundles hold
-# everything except the Triangle mesher, which the app downloads only when it is chosen
-# (docs/install.md); packaging/check_bundle.py fails the build if triangle got in. They hold
-# coppermesh, the rust mesher (the default one), built from tools/mesher_rs with the runner's
-# Rust toolchain (not PyPI's wheel: the bundle holds this checkout's mesher); check_bundle.py fails the build without it or without the licences of the Rust
-# crates it is built from in THIRD_PARTY_NOTICES.txt, tools/mesher_rs/check_fma.py on a fused
+# there and publishes nothing, even when started on a tag). On a pushed v* tag the third job,
+# publish, also attaches the two files and SHA256SUMS.txt to the GitHub release of that tag
+# (created as a pre-release with that version's CHANGELOG section as its notes when it does not
+# exist yet; its files replaced when it does).
+# The bundles hold everything except the Triangle mesher, which the app downloads only when it
+# is chosen (docs/install.md); packaging/check_bundle.py fails the build if triangle got in.
+# They hold coppermesh, the rust mesher (the default one), built from tools/mesher_rs with the
+# runner's Rust toolchain (not PyPI's wheel: the bundle holds this checkout's mesher).
+# check_bundle.py fails the build without it or without the licences of the Rust crates it is
+# built from in THIRD_PARTY_NOTICES.txt; tools/mesher_rs/check_fma.py fails it on a fused
 # multiply-add in it.
 
 on:

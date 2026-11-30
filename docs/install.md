@@ -22,15 +22,17 @@ To check a download, put `SHA256SUMS.txt` in the same folder as the file and run
 - **macOS:** `shasum -a 256 -c SHA256SUMS.txt --ignore-missing` (it prints `OK` for the file you
   have; `--ignore-missing` skips the other platform's file).
 - **Windows (PowerShell):** `Get-FileHash Coppernicus-<version>-windows-x64.zip -Algorithm SHA256`,
-  and compare the hash it prints with the line for that file in `SHA256SUMS.txt`.
+  and compare the hash it prints with the line for that file in `SHA256SUMS.txt`. PowerShell
+  prints capital letters and the file is in lowercase: the comparison ignores case.
+  `(Get-FileHash <file> -Algorithm SHA256).Hash.ToLower()` prints it in lowercase.
 
 The builds are not signed with an Apple or Microsoft certificate yet, so the first start asks
-you to confirm, as described below.
+you to confirm, as described for each system below.
 
 ## macOS
 
 Requirements: a Mac with Apple silicon (M1 or later) and macOS 14 or later. Intel Macs are not
-supported: Triangle publishes no Intel macOS wheel for the version Coppernicus pins.
+supported: the app is built for Apple silicon only.
 
 1. Download `Coppernicus-<version>-macos-arm64.dmg` and open it.
 2. Drag **Coppernicus** onto **Applications**.
@@ -101,7 +103,8 @@ run it with `--fetch-triangle`):
    - Windows: `%LOCALAPPDATA%\Coppernicus\site-packages`
 
 After that Triangle works offline. The command line prints the licence note and the progress
-on the standard error stream. The app itself has no mesher choice yet: it meshes with rust.
+on the standard error stream. The app's **Mesher** box (top of the setup panel) offers Triangle: choosing it starts the same
+download, after the licence note. Until then the app meshes with rust.
 
 **One copy, checked at every start.** Each start reads the marker file
 `.coppernicus-triangle.json` in that folder (the version installed and the SHA-256 of the wheel
@@ -206,7 +209,7 @@ What is in `packaging/`:
 | File | What it does |
 |---|---|
 | `coppernicus.spec` | PyInstaller: what goes into the bundle, the Triangle pin, the notices |
-| `frozen_main.py` | The bundle's entry point: puts a downloaded Triangle on the path (or its stand-in), then runs `coppernicus`; the packaged app always solves in one process (`KIPI_SERIAL=1`), whatever the executable is named |
+| `frozen_main.py` | The bundle's entry point: puts a downloaded Triangle on the path (or its stand-in), sets `KIPI_SERIAL=1` (one process, whatever the executable is named), then runs `coppernicus` |
 | `notices.py` | Writes `THIRD_PARTY_NOTICES.txt` from what the bundle contains |
 | `check_bundle.py` | Proves `triangle` is not in the bundle (files and PYZ modules) and coppermesh is |
 | `build_macos.sh`, `build_windows.ps1` | The builds |
