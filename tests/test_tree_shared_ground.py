@@ -107,7 +107,7 @@ def test_only_that_note_goes_and_one_it_cannot_map_stays(board):
     doctored = copy.copy(kt)
     doctored.warnings = ["first", unknown, NOTE, elsewhere, reordered, "last"]
     assert kipi_tree_warnings(doctored) == ["first", unknown, elsewhere, reordered, "last"]
-    assert kt.warnings != doctored.warnings                       # the result is not changed
+    assert NOTE in kt.warnings and NOTE in doctored.warnings      # KiPI's result is not changed
 
 
 def test_the_board_temperature_solve_drops_it_too(board):
