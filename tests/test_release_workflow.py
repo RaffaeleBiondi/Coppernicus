@@ -1,4 +1,4 @@
-"""The release workflow builds the packaged apps as artifacts and never publishes anything."""
+"""The release workflow builds the packaged apps as artifacts; only its tag-only publish job writes."""
 
 from pathlib import Path
 
@@ -8,14 +8,14 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
 
 
-def test_release_builds_both_apps_as_artifacts_only():
+def test_release_builds_both_apps_as_artifacts():
     doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     triggers = doc[True] if True in doc else doc["on"]          # YAML 1.1 reads "on" as True
     assert triggers["push"]["tags"] == ["v*"] and "workflow_dispatch" in triggers
-    assert doc["permissions"] == {"contents": "read"}           # cannot create a release
+    assert doc["permissions"] == {"contents": "read"}           # the build jobs cannot create a release
     jobs = doc["jobs"]
     assert {jobs["macos"]["runs-on"], jobs["windows"]["runs-on"]} == {"macos-latest", "windows-latest"}
-    for job in jobs.values():
+    for job in (jobs["macos"], jobs["windows"]):
         steps = job["steps"]
         runs = " ".join(str(s.get("run", "")) for s in steps)
         assert "build_macos.sh" in runs or "build_windows.ps1" in runs
@@ -30,7 +30,7 @@ def test_the_frozen_app_runs_every_solve_with_its_html_page():
     systems, each with --html on the runner's copy of an example, its exit code checked
     (the thermal demo fails on purpose)."""
     doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    for job in doc["jobs"].values():
+    for job in (doc["jobs"]["macos"], doc["jobs"]["windows"]):
         runs = [str(s.get("run", "")) for s in job["steps"]]
         for word, example, code in ((" ac ", "pdn-relaxed", 0), (" noise ", "noise", 0),
                                     (" tolerance ", "tolerance", 0), (" --thermal ", "demo-thermal", 1)):
@@ -86,7 +86,40 @@ def test_the_first_start_step_reads_the_summary_file_the_cli_writes():
     from coppernicus.maps import safe_file_name
     name = f"{safe_file_name('power_chain.coppernicus')}_tree_summary.json"
     doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    for job in doc["jobs"].values():
+    for job in (doc["jobs"]["macos"], doc["jobs"]["windows"]):
         [run] = [str(s.get("run", "")) for s in job["steps"]
                  if str(s.get("name", "")).startswith("First start")]
         assert f"power_chain/results/{name}" in run.replace("\\", "/")
+
+
+def test_publish_attaches_the_apps_to_the_release_on_tags_only():
+    doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    jobs = doc["jobs"]
+    publish = jobs["publish"]
+    assert set(publish["needs"]) == {"macos", "windows"}
+    assert publish["if"] == "startsWith(github.ref, 'refs/tags/v')"   # never a manual run
+    assert publish["permissions"] == {"contents": "write"}
+    # the only write permission in the file, and the workflow default stays read-only
+    assert doc["permissions"] == {"contents": "read"}
+    assert [name for name, job in jobs.items() if "permissions" in job] == ["publish"]
+    steps = publish["steps"]
+    downloads = [s for s in steps if str(s.get("uses", "")).startswith("actions/download-artifact@")]
+    assert {s["with"]["name"] for s in downloads} == {"coppernicus-macos-arm64", "coppernicus-windows-x64"}
+    runs = "\n".join(str(s.get("run", "")) for s in steps)
+    # the tag must equal pyproject's version and name the two files
+    assert "pyproject.toml" in runs and "github.ref_name" in str(steps)
+    assert 'test "$TAG" = "v${version}"' in runs
+    for name in ("Coppernicus-${version}-macos-arm64.dmg", "Coppernicus-${version}-windows-x64.zip"):
+        assert name in runs and name.replace("${version}", "${VERSION}") in runs
+    assert "shasum -a 256" in runs and "SHA256SUMS.txt" in runs
+    # an existing release gets the files (re-runs replace them); a missing one is created
+    assert "gh release view" in runs and "gh release upload" in runs and "--clobber" in runs
+    assert "gh release create" in runs and "--prerelease" in runs
+    assert "tools/changelog_section.py" in runs and "--notes-file" in runs
+    assert "contents.txt" not in runs                           # the listings stay artifacts
+    gh_steps = [s for s in steps if "gh release" in str(s.get("run", ""))]
+    assert gh_steps and all(s["env"]["GH_TOKEN"] == "${{ github.token }}" for s in gh_steps)
+    for name in ("macos", "windows"):                           # the build jobs publish nothing
+        build = "\n".join(str(s.get("run", "")) + str(s.get("uses", "")) for s in jobs[name]["steps"])
+        assert "gh release" not in build and "release" not in " ".join(
+            str(s.get("uses", "")) for s in jobs[name]["steps"])

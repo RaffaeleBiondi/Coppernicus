@@ -1,14 +1,17 @@
 name: Release builds
 
-# The packaged app: a macOS disk image (Apple silicon) and a Windows zip, kept as workflow
-# artifacts. Nothing is published: no GitHub release is created here. The bundles hold
+# The packaged app: a macOS disk image (Apple silicon) and a Windows zip, built by the two jobs
+# below and kept as workflow artifacts (a manual run, workflow_dispatch on any branch, stops
+# there and publishes nothing). On a pushed v* tag the third job, publish, also attaches the
+# two files and SHA256SUMS.txt to the GitHub release of that tag (created as a pre-release with
+# that version's CHANGELOG section as its notes when it does not exist yet; its files replaced
+# when it does). The bundles hold
 # everything except the Triangle mesher, which the app downloads only when it is chosen
 # (docs/install.md); packaging/check_bundle.py fails the build if triangle got in. They hold
 # coppermesh, the rust mesher (the default one), built from tools/mesher_rs with the runner's
 # Rust toolchain (not PyPI's wheel: the bundle holds this checkout's mesher); check_bundle.py fails the build without it or without the licences of the Rust
 # crates it is built from in THIRD_PARTY_NOTICES.txt, tools/mesher_rs/check_fma.py on a fused
-# multiply-add in it. A manual run (workflow_dispatch, on any branch) builds and uploads the same
-# artifacts, and publishes nothing either.
+# multiply-add in it.
 
 on:
   push:
@@ -241,3 +244,55 @@ jobs:
             dist/*.zip
             dist/*-contents.txt
           if-no-files-found: error
+
+  # Only on a pushed v* tag, once both builds have passed. The only job with write access.
+  publish:
+    name: Attach the apps to the GitHub release
+    needs: [macos, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: coppernicus-macos-arm64
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: coppernicus-windows-x64
+          path: dist
+      - name: The tag, pyproject.toml and the two files agree
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          echo "tag $TAG, pyproject.toml version $version"
+          test "$TAG" = "v${version}"
+          ls -l dist
+          test -f "dist/Coppernicus-${version}-macos-arm64.dmg"
+          test -f "dist/Coppernicus-${version}-windows-x64.zip"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: SHA256SUMS.txt (shasum -a 256 format, file names only)
+        working-directory: dist
+        run: |
+          shasum -a 256 "Coppernicus-${VERSION}-macos-arm64.dmg" "Coppernicus-${VERSION}-windows-x64.zip" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+      - name: The release (files added to it if it exists, else created as a pre-release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          files=("dist/Coppernicus-${VERSION}-macos-arm64.dmg" "dist/Coppernicus-${VERSION}-windows-x64.zip" dist/SHA256SUMS.txt)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "release $TAG exists: uploading the files (replacing any earlier copy)"
+            gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            echo "no release $TAG yet: creating it as a pre-release"
+            python3 tools/changelog_section.py "$VERSION" > "$RUNNER_TEMP/notes.md"
+            gh release create "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --prerelease --title "Coppernicus ${VERSION}" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
