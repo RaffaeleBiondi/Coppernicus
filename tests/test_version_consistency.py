@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _changelog_section():
-    spec = importlib.util.spec_from_file_location("changelog_section", ROOT / "tools" / "changelog_section.py")
+    script = ROOT / "tools" / "changelog_section.py"
+    spec = importlib.util.spec_from_file_location("changelog_section", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.section
