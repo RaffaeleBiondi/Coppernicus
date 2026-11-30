@@ -209,7 +209,7 @@ wheels = [
 
 [[package]]
 name = "coppernicus"
-version = "0.5.0"
+version = "0.5.1"
 source = { editable = "." }
 dependencies = [
     { name = "coppermesh", marker = "platform_machine == 'arm64' or sys_platform != 'darwin'" },
