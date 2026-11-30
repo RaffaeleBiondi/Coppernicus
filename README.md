@@ -43,7 +43,8 @@ All the pictures on this page come from the synthetic demo board in `examples/de
 ## Install
 
 **Packaged app (no Python needed):** a macOS `.dmg` (Apple silicon, macOS 14+) or a Windows `.zip`,
-see [docs/install.md](docs/install.md). It meshes with Coppernicus's own mesher (rust) and needs no
+from the [Releases page](https://github.com/RaffaeleBiondi/Coppernicus/releases) (from 0.5.1), see
+[docs/install.md](docs/install.md). It meshes with Coppernicus's own mesher (rust) and needs no
 download. The optional Triangle mesher (its licence forbids bundling it) is downloaded from PyPI
 only if you choose it, after its licence note, and checked against a known hash.
 

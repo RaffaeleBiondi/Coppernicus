@@ -10,6 +10,20 @@ There are two ways to run Coppernicus:
   applies to that: uv installs Triangle with KiPI and the rust mesher (coppermesh) from its
   prebuilt wheel on PyPI, so no Rust toolchain is needed.
 
+## Where to download
+
+From version 0.5.1, the files are attached to each release on the repository's
+[Releases page](https://github.com/RaffaeleBiondi/Coppernicus/releases): the latest release
+(still marked a pre-release until 1.0) holds `Coppernicus-<version>-macos-arm64.dmg`,
+`Coppernicus-<version>-windows-x64.zip` and `SHA256SUMS.txt`. Earlier releases have no files.
+
+To check a download, put `SHA256SUMS.txt` in the same folder as the file and run:
+
+- **macOS:** `shasum -a 256 -c SHA256SUMS.txt --ignore-missing` (it prints `OK` for the file you
+  have; `--ignore-missing` skips the other platform's file).
+- **Windows (PowerShell):** `Get-FileHash Coppernicus-<version>-windows-x64.zip -Algorithm SHA256`,
+  and compare the hash it prints with the line for that file in `SHA256SUMS.txt`.
+
 The builds are not signed with an Apple or Microsoft certificate yet, so the first start asks
 you to confirm, as described below.
 
@@ -183,7 +197,9 @@ builds coppermesh into it from `tools/mesher_rs` (`uv pip install`;
 or coppermesh is not, and writes the bundle's full listing to `dist/*-contents.txt`;
 `tools/mesher_rs/check_fma.py` then fails it on a fused multiply-add in the bundled coppermesh.
 The workflow `.github/workflows/release.yml` runs both scripts on a `v*` tag or by hand and keeps
-the results as workflow artifacts; it does not publish a release.
+the results as workflow artifacts. On a `v*` tag its last job also attaches the `.dmg`, the `.zip`
+and `SHA256SUMS.txt` to the GitHub release of that tag (it creates the release as a pre-release,
+with that version's section of `CHANGELOG.md` as its notes, if it does not exist yet).
 
 What is in `packaging/`:
 

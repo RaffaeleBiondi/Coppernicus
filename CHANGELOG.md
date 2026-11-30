@@ -7,6 +7,12 @@ results against your own judgement.
 
 ## Unreleased
 
+### Added
+
+- **The packaged apps are attached to the GitHub release.** From 0.5.1 the release page holds the
+  macOS `.dmg`, the Windows `.zip` and a `SHA256SUMS.txt` to check them (earlier releases have no
+  files). The release workflow attaches them when a `v*` tag is pushed.
+
 ### Fixed
 
 - **The packaged app always solves in one process, whatever its executable is named.** It did
