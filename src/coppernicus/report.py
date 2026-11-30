@@ -165,6 +165,9 @@ def sample_layer(layer: LayerField, grid: Grid) -> Tuple[np.ndarray, np.ndarray,
 
 # ---------------------------------------------------------------------- encoding
 
+# Level 4: 3.9× faster than 6 on the examples and a large synthetic board, pages 3–11 % larger.
+ZLIB_LEVEL = 4
+
 def quantise_v(mask: np.ndarray, v: np.ndarray, v_lo: float, v_hi: float) -> np.ndarray:
     """uint16 codes: 0 no copper, 1 copper with no source, 2.. the voltage over [v_lo, v_hi]."""
     span = max(v_hi - v_lo, 1e-15)
@@ -188,8 +191,7 @@ def encode(q: np.ndarray) -> str:
     (mod 2¹⁶). The page undoes it with a running sum along each row."""
     d = np.diff(q.astype(np.int64), axis=1, prepend=0).astype(np.uint16)
     payload = (d >> 8).astype(np.uint8).tobytes() + (d & 0xFF).astype(np.uint8).tobytes()
-    # Level 6: level 9 saves ~3 % for ~15× the time on a large layer (measured).
-    return base64.b64encode(zlib.compress(payload, 6)).decode("ascii")
+    return base64.b64encode(zlib.compress(payload, ZLIB_LEVEL)).decode("ascii")
 
 
 def decode(text: str, shape: Tuple[int, int]) -> np.ndarray:

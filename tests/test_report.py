@@ -335,3 +335,24 @@ def test_round_off_reads_as_zero_at_the_clis_decimals():
     assert run.returncode == 0, run.stderr
     assert json.loads(run.stdout) == ["0.00", "0.00", "16.64", "0.00", "0.504", "0.00000", "1.8", "3.28336",
                                       "–"]
+
+
+def test_the_map_data_decode_the_same_at_any_zlib_level():
+    """The level only trades time for size: what the page inflates is byte for byte what level 6
+    gave, and the constant is what ``encode`` really uses."""
+    import base64
+    import zlib
+
+    from coppernicus import report
+
+    rng = np.random.default_rng(3)
+    q = np.cumsum(rng.integers(0, 40, size=(60, 90)), axis=1).astype(np.uint16)
+    q[10:20, 5:30] = 0
+    d = np.diff(q.astype(np.int64), axis=1, prepend=0).astype(np.uint16)
+    payload = (d >> 8).astype(np.uint8).tobytes() + (d & 0xFF).astype(np.uint8).tobytes()
+    at_6 = base64.b64encode(zlib.compress(payload, 6)).decode("ascii")
+    text = report.encode(q)
+    assert text == base64.b64encode(zlib.compress(payload, report.ZLIB_LEVEL)).decode("ascii")
+    assert zlib.decompress(base64.b64decode(text)) == zlib.decompress(base64.b64decode(at_6))
+    assert np.array_equal(decode(text, q.shape), q)
+    assert np.array_equal(decode(at_6, q.shape), decode(text, q.shape))

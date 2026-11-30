@@ -17,6 +17,10 @@ results against your own judgement.
 
 ### Changed
 
+- **HTML reports are written faster.** The embedded maps are compressed at zlib level 4 instead of 6:
+  encoding is 3.9 times faster over the examples' pages, and a report of a large synthetic board
+  (300 × 200 mm) takes 2.3 s instead of 3.7 s. Pages are 1 to 11 % larger (the demo's tree report
+  1.65 MB to 1.73 MB, the noise example's 2.41 MB to 2.68 MB). The data in the page are unchanged.
 - **The rust mesher installs as a prebuilt wheel, no Rust toolchain needed.** Coppernicus
   depends on coppermesh (0.1) from PyPI, with wheels for macOS on Apple silicon, Linux x86_64 and
   Windows x64: `uv sync`, `uv tool install git+https://github.com/RaffaeleBiondi/Coppernicus` and

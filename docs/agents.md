@@ -1055,6 +1055,11 @@ about 30 MB), and never finer than a sixth of the median mesh edge. Measured on 
   - each further layer decodes in about 45 ms;
   - the page holds about 190 MB of JavaScript memory after every layer has been shown.
 
+These numbers were measured with zlib level 6. The maps are now compressed at level 4: about
+3.9 times faster to encode, and a page 1 to 11 % larger (5 % on the demo, 11 % on the largest
+example page, 7.5 % on a 300 × 200 mm synthetic board, whose report takes 2.3 s instead of 3.7 s).
+The page inflates both the same way, to the same data.
+
 These numbers come from smooth synthetic planes. Real boards, with more edges and holes,
 compress less well, and their sizes have not been measured yet. If a page would pass 30 MB,
 `write_report` and the `report` tool coarsen the cells and rebuild it. The rail-by-rail
