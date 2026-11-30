@@ -17,8 +17,20 @@ import os
 import sys
 
 
+def one_process_only() -> None:
+    """The packaged app solves in one process, whatever its executable is called. KiPI starts pool
+    workers by running the program again when it takes the program for a Python (its
+    ``can_spawn()``, a test of the executable's name), and a frozen worker would lack the mesher
+    set-up the pools need. ``KIPI_SERIAL=1`` is KiPI's switch for everything in one process; it
+    is set before KiPI is imported (this file never imports it), and Coppernicus's own save and
+    restore of it (``engine/meshing/registry.py``) puts back this value."""
+    if getattr(sys, "frozen", False):
+        os.environ["KIPI_SERIAL"] = "1"
+
+
 def main() -> int:
     multiprocessing.freeze_support()          # a worker process stops here
+    one_process_only()
     # Finder used to add a -psn_… argument to apps it starts; it is not a Coppernicus argument.
     argv = [a for a in sys.argv[1:] if not a.startswith("-psn_")]
     if "--remove-triangle" in argv:

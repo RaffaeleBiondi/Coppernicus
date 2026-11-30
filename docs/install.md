@@ -190,7 +190,7 @@ What is in `packaging/`:
 | File | What it does |
 |---|---|
 | `coppernicus.spec` | PyInstaller: what goes into the bundle, the Triangle pin, the notices |
-| `frozen_main.py` | The bundle's entry point: puts a downloaded Triangle on the path (or its stand-in), then runs `coppernicus` |
+| `frozen_main.py` | The bundle's entry point: puts a downloaded Triangle on the path (or its stand-in), then runs `coppernicus`; the packaged app always solves in one process (`KIPI_SERIAL=1`), whatever the executable is named |
 | `notices.py` | Writes `THIRD_PARTY_NOTICES.txt` from what the bundle contains |
 | `check_bundle.py` | Proves `triangle` is not in the bundle (files and PYZ modules) and coppermesh is |
 | `build_macos.sh`, `build_windows.ps1` | The builds |

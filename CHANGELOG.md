@@ -9,6 +9,9 @@ results against your own judgement.
 
 ### Fixed
 
+- **The packaged app always solves in one process, whatever its executable is named.** It did
+  so only because KiPI does not take `Coppernicus` for a Python; the entry point now says it
+  (`KIPI_SERIAL=1`), so a renamed executable or a later KiPI cannot start workers.
 - **The packaged app's results name the rust mesher's version.** Its `mesher.version` was
   empty (the bundle lacked coppermesh's metadata); it now reads `coppermesh 0.1.0` as from source.
 
