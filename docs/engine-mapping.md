@@ -1,3 +1,5 @@
+*A design note of 2026-11-24, kept for the record and brought up to date when the engine mapping changes.*
+
 # Engine mapping: Coppernicus project → KiPI
 
 Coppernicus keeps its own engine-independent project model (`src/coppernicus/project.py`).

@@ -1,3 +1,5 @@
+*A design note of 2026-11-24, kept for the record: the code and the other pages say what Coppernicus does today.*
+
 # Brief: make Coppernicus drivable by AI agents
 
 > **For a planning agent.** Produce an implementation plan (not code) for the agent interface

@@ -1,5 +1,8 @@
 # Coppernicus Functional Roadmap Implementation Plan
 
+*Status: complete. All tasks were merged by 0.4.0; what follows is in
+[the road to 1.0](2026-11-30-road-to-1.0.md).*
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Make Coppernicus fully functional: a GUI that explains where a PDN fails, and every
@@ -431,13 +434,18 @@ and MCP tools with each merged analysis.
 
 ## Not in this plan (owner's decision: later)
 
+Status at 0.5.1:
+
 - Efficiency: PARDISO / solver work, mesh and factorization caching for what-if runs, DC
-  coarsening far from current paths.
-- Packaging (`.app` / `.exe`) and the Triangle decision (A now; later B or C).
-- WS1 phases 2–3 (HTML report, GitHub Action, sources and loads defined in KiCad): owned by the
-  WS1 agent.
-- GUI items that come after Part A and the coordinator will assign:
-  - a report export button reusing the WS1 HTML report, once phase 2 merges;
-  - a hover readout;
-  - default load names;
-  - the macOS menu showing "Python".
+  coarsening far from current paths. **Done in part:** SuperLU's symmetric ordering, a direct DC
+  solve up to 400,000 unknowns and a faster board opening (0.3.1 and 0.4.0). PARDISO, caching for
+  what-if runs and coarsening far from current paths: open.
+- Packaging (`.app` / `.exe`) and the Triangle decision. **Done:** the macOS `.dmg` and the
+  Windows `.zip`; Coppernicus's own mesher is the default and Triangle an optional download; the
+  request to Triangle's author was dropped.
+- WS1 phases 2–3 (HTML report, GitHub Action, sources and loads defined in KiCad). **Done.**
+- GUI items that came after Part A:
+  - a report export button reusing the WS1 HTML report: **done** (Export ▾ → Export report…);
+  - a hover readout: **done**;
+  - default load names: **done** (a load without a name takes its part's reference);
+  - the macOS menu showing "Python": **done** (the menu bar shows Coppernicus).

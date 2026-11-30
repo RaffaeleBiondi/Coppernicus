@@ -13,6 +13,24 @@ results against your own judgement.
   macOS `.dmg`, the Windows `.zip` and a `SHA256SUMS.txt` to check them (earlier releases have no
   files). The release workflow attaches them when a `v*` tag is pushed.
 
+### Changed
+
+- **HTML reports are written faster.** The embedded maps are compressed at zlib level 4 instead
+  of 6: encoding is 3.9 times faster over the examples' pages, and a report of a large synthetic
+  board (300 × 200 mm) takes 2.3 s instead of 3.7 s. Pages are 1 to 11 % larger (the demo's tree
+  report 1.65 MB to 1.73 MB, the noise example's 2.41 MB to 2.68 MB). The data in the page are
+  unchanged.
+- **The rust mesher installs as a prebuilt wheel, no Rust toolchain needed.** Coppernicus
+  depends on coppermesh (0.1) from PyPI, with wheels for macOS on Apple silicon, Linux x86_64 and
+  Windows x64: `uv sync`, `uv tool install git+https://github.com/RaffaeleBiondi/Coppernicus` and
+  the GitHub Action mesh with rust out of the box. The `rust` dependency group is gone
+  (`uv sync --group rust` is now an error); building the mesher from source is for working on it
+  (`tools/mesher_rs`). A macOS launcher made by `tools/make_mac_launcher.sh` on a machine with
+  Rust runs `--group rust`: run the script again.
+- **Documentation brought up to date for 0.5.1.** The workstreams page and the first roadmap
+  describe what is done, the plan to 1.0 says what is left, and the install page, the power tree
+  and the report pages match the changes above.
+
 ### Fixed
 
 - **The packaged app always solves in one process, whatever its executable is named.** It did
@@ -25,20 +43,6 @@ results against your own judgement.
   grounds were tied off the board" even when they hold the same pads (two supply inputs on one
   connector sharing its ground pins). It now warns only when their ground pads differ, even
   partly, `extra_ground_pins` counted; the warning's words are unchanged.
-
-### Changed
-
-- **HTML reports are written faster.** The embedded maps are compressed at zlib level 4 instead of 6:
-  encoding is 3.9 times faster over the examples' pages, and a report of a large synthetic board
-  (300 × 200 mm) takes 2.3 s instead of 3.7 s. Pages are 1 to 11 % larger (the demo's tree report
-  1.65 MB to 1.73 MB, the noise example's 2.41 MB to 2.68 MB). The data in the page are unchanged.
-- **The rust mesher installs as a prebuilt wheel, no Rust toolchain needed.** Coppernicus
-  depends on coppermesh (0.1) from PyPI, with wheels for macOS on Apple silicon, Linux x86_64 and
-  Windows x64: `uv sync`, `uv tool install git+https://github.com/RaffaeleBiondi/Coppernicus` and
-  the GitHub Action mesh with rust out of the box. The `rust` dependency group is gone
-  (`uv sync --group rust` is now an error); building the mesher from source is for working on it
-  (`tools/mesher_rs`). A macOS launcher made by `tools/make_mac_launcher.sh` on a machine with
-  Rust runs `--group rust`: run the script again.
 
 ## 0.5.0 (2026-11-27)
 

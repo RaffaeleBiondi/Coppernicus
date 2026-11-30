@@ -1,3 +1,5 @@
+*A design note of 2026-11-24, kept for the record: the code and the other pages say what Coppernicus does today.*
+
 # KiPI analysis — stage 1
 
 > Evaluation of [KiPI](https://github.com/drewsum/KiPI) as the starting point for Coppernicus.

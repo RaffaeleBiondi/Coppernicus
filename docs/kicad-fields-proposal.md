@@ -1,3 +1,5 @@
+*A design note of 2026-11-24, kept for the record: [kicad-fields.md](kicad-fields.md) says how the fields work today.*
+
 # Proposal: sources and loads defined in KiCad footprint fields
 
 > **Status: implemented**, with the owner's decisions at the end of this page (they replace
