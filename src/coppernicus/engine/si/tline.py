@@ -56,12 +56,16 @@ Accuracy (declared)
   At a recorded sample t_k the query is t_k − Td, a distance δ = Td mod h before a grid time, so
   the error is about Δslope·δ·(c − t_a)/h: it shrinks with h only as δ does. Halving h leaves δ
   unchanged while δ < h/2 (Td = N·h + δ = 2N·(h/2) + δ), so on such a sequence the error at a
-  corner GROWS until h < 2δ. Measured (task 0.1b report, gate "non-commensurate"): Td 1 ns, ramp
-  0 → 3.3 V over 0.3 ns from t = 0, Rs 10 Ω, RL 100 Ω, h = 37, 18.5, 9.25, 4.625 ps (δ = 1 ps at
-  all four): max error 1.32, 2.64, 5.29, 5.99 mV, observed orders −1.00, −1.00, −0.18. Halving
-  on to h = 0.072 ps (δ moves once h < 2 ps), error/h stayed within 3.6e7 … 1.9e9 V/s: bounded,
-  i.e. first order, but successive orders are erratic (−1.0 … 2.7), set by δ/h and by where each
-  corner falls in its interval, both of which change with h.
+  corner GROWS until h < 2δ. The error is first order as a BOUND, error <= K·h, with K the
+  analytic sum of D·h/4 per corner per traversal carried by the reflection and transmission
+  coefficients (derivation in ``tests/test_si_tline.py``, the amended non-commensurate gate).
+  Measured: Td 1 ns, ramp 0 → 3.3 V over 0.3 ns from t = 0, Rs 10 Ω, RL 100 Ω, K = 1.68e9 V/s at
+  the near end and 1.23e10 V/s at the far end. At h = 37, 18.5, 9.25, 4.625 ps (δ = 1 ps at all
+  four) the max error was 1.32, 2.64, 5.29, 5.99 mV: it grows as h halves (orders −1.00, −1.00,
+  −0.18), yet stays <= 0.105·K·h. At h = 1 and 0.25 ps (commensurate) only rounding is left.
+  At 0.07 ps the error was 0.070 mV, 0.134·K·h at the near end (the largest fraction of K).
+  Successive orders are erratic, set by δ/h and by where each corner falls in its interval, both
+  of which change with h.
 * An ideal edge leaves the line's port as the step between the solve at its jump (value before)
   and the next solve (value after), so it arrives as a ramp over that span, shifted by Td: a
   recorded sample inside the span shows a value between the two levels.

@@ -50,11 +50,6 @@ CASES = [
 ]
 
 
-def observed_orders(errors):
-    """log2 of successive error ratios for runs whose step halves each time."""
-    return [math.log2(errors[i] / errors[i + 1]) for i in range(len(errors) - 1)]
-
-
 def line_circuit(rs, rl, wave, *, sections=1, z0=Z0, td=TD, extra=(), extra_nodes=()):
     """Source ``wave`` behind ``rs`` into a line of ``sections`` equal sections (total delay ``td``)
     ending in ``rl`` (math.inf: open; 0: the far end is ground). Probes: near end "n1", far end
@@ -118,32 +113,81 @@ def test_gate_lattice_plateaus(case, rs, rl):
 
 # --------------------------------------------------------------------- gate: non-commensurate delay
 
-NONCOM_STEPS_NS = [0.037, 0.0185, 0.00925, 0.004625]
+NONCOM_STEPS_NS = [0.037, 0.0185, 0.00925, 0.004625, 0.001, 0.00025, 0.00007]
 NONCOM_RS, NONCOM_RL, NONCOM_RISE = 10.0, 100.0, 0.3e-9
+NONCOM_STOP = 10 * TD
 
 
-def noncommensurate_max_error(h, stop=10 * TD):
-    """Max |error| over both ends and every recorded sample, ramp 0 → 3.3 V over 0.3 ns from t = 0,
+def noncommensurate_errors(h):
+    """Max |error| (V) per end over every recorded sample, ramp 0 → 3.3 V over 0.3 ns from t = 0,
     Rs 10 Ω, RL 100 Ω (both ends reflect, so the history is interpolated at both ports over five
-    round trips), vs the oracle's exact piecewise-linear response."""
+    round trips), vs the oracle's exact piecewise-linear response: {"n1": near, "n2": far}."""
     wave = Step(0.0, V1, t0_s=0.0, rise_s=NONCOM_RISE)
-    res = tr.simulate(line_circuit(NONCOM_RS, NONCOM_RL, wave), step_s=h, stop_s=stop)
+    res = tr.simulate(line_circuit(NONCOM_RS, NONCOM_RL, wave), step_s=h, stop_s=NONCOM_STOP)
     source = lattice.Ramp(0.0, V1, 0.0, NONCOM_RISE)
-    return max(float(np.max(np.abs(res.node_voltages_v[p] - oracle(res.times_s, NONCOM_RS, NONCOM_RL,
+    return {p: float(np.max(np.abs(res.node_voltages_v[p] - oracle(res.times_s, NONCOM_RS, NONCOM_RL,
                                                                      source, pos))))
-               for p, pos in ends_of(NONCOM_RL))
+            for p, pos in ends_of(NONCOM_RL)}
 
 
-def test_gate_noncommensurate_delay_converges_first_order():
-    """GATE: Td 1 ns, source ramp 0.3 ns, h ∈ {0.037, 0.0185, 0.00925, 0.004625} ns: the max error
-    vs the oracle's exact piecewise-linear response decreases with observed order ≥ 1 (each
-    successive halving)."""
-    errors = [noncommensurate_max_error(h_ns * 1e-9) for h_ns in NONCOM_STEPS_NS]
-    orders = observed_orders(errors)
-    print(f"\nnon-commensurate max abs error (V) at h = {NONCOM_STEPS_NS} ns: {errors}; orders {orders}; "
-          f"Td mod h = {[TD % (h_ns * 1e-9) for h_ns in NONCOM_STEPS_NS]} s")
-    for order in orders:
-        assert order >= 1.0
+def interpolation_bound_per_h(rs, rl, swing_v, rise_s, stop_s, td=TD, z0=Z0):
+    """K (V/s) per end, the analytic bound of the error that linear interpolation of the history
+    adds, error <= K·h (derivation: test_gate_noncommensurate_delay_error_within_first_order_bound).
+    Coefficients from the oracle: alpha = launch_factor, Gs and GL = reflection_coefficient."""
+    alpha = lattice.launch_factor(rs, z0)
+    gs, gl = lattice.reflection_coefficient(rs, z0), lattice.reflection_coefficient(rl, z0)
+    slope = abs(swing_v) / rise_s                   # |Δslope| of the source at each of its 2 corners
+    corners = 2
+    n_trav = math.ceil(stop_s / td) + 1             # every traversal that can reach the window
+    k_near = k_far = 0.0
+    carried = 0.0                                   # A_m / h, one corner
+    for m in range(1, n_trav + 1):
+        d_m = 2 * alpha * slope * abs(gs) ** ((m - 1) // 2) * abs(gl) ** (m // 2)
+        g_m = 0.0 if m == 1 else (abs(gl) if m % 2 == 0 else abs(gs))
+        carried = g_m * carried + d_m / 4
+        if m % 2:
+            k_far += corners * (1 + gl) / 2 * carried
+        else:
+            k_near += corners * (1 + gs) / 2 * carried
+    return {"n1": k_near, "n2": k_far}
+
+
+def test_gate_noncommensurate_delay_error_within_first_order_bound():
+    """GATE (amended by coordinator ruling, plan commit 8ea49be): Td 1 ns, source ramp 0.3 ns,
+    h ∈ {0.037, 0.0185, 0.00925, 0.004625, 0.001, 0.00025, 0.00007} ns: max error vs the oracle's
+    exact piecewise-linear response <= K·h at every h, K the analytic linear-interpolation bound,
+    so the error -> 0 as h -> 0 (first order with a stated constant). Checked per end.
+
+    Derivation of K. Port waves (tline.py): w = v + Z0·i leaves a port, E = w(t − Td) of the other
+    port arrives (E = twice the incident wave). At the near end v1 = alpha·vs + ((1 + Gs)/2)·E1 and
+    w1 = 2·alpha·vs + Gs·E1; at the far end v2 = ((1 + GL)/2)·E2 and w2 = GL·E2. The source is
+    sampled exactly, so the only error is the interpolation of w at t − Td ("traversal" m = 1, 2, …:
+    odd m read w1 into E2, even m read w2 into E1). By linearity the error splits into:
+      * local: the exact w is piecewise linear; a slope change D in the bracket [t_a, t_b] of the
+        query (t_b − t_a <= h) makes the interpolant err by at most D·(c − t_a)(t_b − c)/(t_b − t_a)
+        <= D·h/4 (several corners add). Each of the source's 2 corners (|Δslope| S = swing/0.3 ns)
+        reaches traversal m as a corner of D_m = 2·alpha·S·|Gs|^⌊(m−1)/2⌋·|GL|^⌊m/2⌋ (w1 carries
+        2·alpha·vs, each reflection multiplies by GL or Gs);
+      * carried: the error already in the samples read; interpolation never increases a max norm,
+        and the samples' error is GL·(error of E2) for w2, Gs·(error of E1) for w1.
+    So the arriving-wave error at traversal m, per corner, is <= A_m = g_m·A_(m−1) + D_m·h/4 with
+    g_m = |GL| (m even), |Gs| (m odd > 1), A_0 = 0; at an end it is ((1 + G)/2)·A_m. Every
+    traversal of either corner that can reach the window (m <= ceil(stop/Td) + 1) is SUMMED, whether
+    or not their error windows overlap in time, so the bound needs no assumption on where the
+    errors fall: K_near = 2·Σ_(m even) ((1 + Gs)/2)·A_m/h, K_far = 2·Σ_(m odd) ((1 + GL)/2)·A_m/h.
+    It is conservative (a corner on a solve time, here the ramp's start, makes no local error).
+    Steps 1 and 0.25 ps divide Td and 0.3 ns: there the line adds only rounding."""
+    k = interpolation_bound_per_h(NONCOM_RS, NONCOM_RL, V1, NONCOM_RISE, NONCOM_STOP)
+    lines = []
+    for h_ns in NONCOM_STEPS_NS:
+        h = h_ns * 1e-9
+        err = noncommensurate_errors(h)
+        lines.append(f"h {h_ns * 1e3:g} ps (Td/h {TD / h:.6f}): "
+                     + ", ".join(f"{p} err {err[p] * 1e3:.4g} mV, err/h {err[p] / h:.3e} V/s "
+                                 f"= {err[p] / h / k[p]:.3f} K" for p in ("n1", "n2")))
+        for p in ("n1", "n2"):
+            assert err[p] <= k[p] * h, (h_ns, p, err[p] / h, k[p])
+    print(f"\nnon-commensurate: K near {k['n1']:.4e} V/s, K far {k['n2']:.4e} V/s\n" + "\n".join(lines))
 
 
 # ------------------------------------------------------------------------ gate: 10 equal sections
