@@ -1865,3 +1865,141 @@ _ASSUMPTIONS = (
     "noding grid, materials to 12 significant digits, the smaller of the form and its mirror image "
     "(u -> -u) so that a reversed walk has the same keys.",
 )
+
+
+# ====================================================================== cuts anywhere (Task 1.5)
+
+class PathCutter:
+    """The cut of one channel path at any position along its line and with any coupling window, for
+    the extractor's window growth (spec A9) and its subdivision of non-uniform sections (Task 1.5).
+
+    A cut here is the cut :func:`channel_sections` makes at the same position with the same window
+    (same roles, bands, masks, chord filter, hence the same key): the board's copper is clipped to
+    the path's corridor at that window, the piece's frame is taken at that window, and the chords
+    are evaluated at the position (or, with ``toward_mm``, as the one-sided limit from that side).
+    ``sections(window_mm)`` is :func:`channel_sections` at that window (kept per window). The inputs
+    are those of :func:`channel_sections`, which validates them."""
+
+    def __init__(self, board: Union[Board, BoardSnapshot], graph: NetGraph, path: Path,
+                 reference_nets: ReferenceNets, stackup: SiStackup):
+        snap = board.snapshot if isinstance(board, Board) else board
+        self._board, self._snap, self._graph, self._path = board, snap, graph, path
+        self._reference_input, self._stackup = reference_nets, stackup
+        self._default = channel_sections(board, graph, path, reference_nets, stackup)   # validates
+        self._sections: Dict[Optional[float], ChannelSections] = {None: self._default}
+        self.net = graph.net
+        self.reference_nets = dict(self._default.reference_nets)
+        self._refs = tuple(dict.fromkeys(n for nets in self.reference_nets.values() for n in nets))
+        warnings: List[str] = []
+        self._bands = _bands(snap, stackup, warnings)
+        self._masks = _masks(stackup)
+        self._cu = sorted(snap.stackup.copper, key=lambda c: c.index)
+        self._layers = {c.id: c for c in self._cu}
+        self._pieces: List[Tuple[Edge, bool, float]] = []     # (edge, forward, path position of its start)
+        offset = 0.0
+        for st in path.steps:
+            if st.edge.kind in TRACK_KINDS:
+                self._pieces.append((st.edge, st.forward, offset))
+                offset += st.edge.length_mm
+        self._copper: Dict[Optional[float], _Copper] = {}
+        self._frames: Dict[Tuple[int, Optional[float]], tuple] = {}
+
+    @property
+    def default(self) -> ChannelSections:
+        """The sections at the default window (:func:`channel_sections` with no window given)."""
+        return self._default
+
+    def sections(self, window_mm: Optional[float] = None) -> ChannelSections:
+        """:func:`channel_sections` of the path at ``window_mm`` (None: the default), kept per window."""
+        if window_mm not in self._sections:
+            self._sections[window_mm] = channel_sections(self._board, self._graph, self._path,
+                                                         self._reference_input, self._stackup,
+                                                         window_mm=window_mm)
+        return self._sections[window_mm]
+
+    def layer_window_mm(self, layer_id: int) -> float:
+        """The default coupling window of a line on ``layer_id`` (:func:`default_window_mm`)."""
+        return default_window_mm(self._snap, layer_id)
+
+    def _window(self, e: Edge, window_mm: Optional[float]) -> float:
+        return window_mm if window_mm is not None else default_window_mm(self._snap, e.layer_id)
+
+    def _copper_at(self, window_mm: Optional[float]) -> _Copper:
+        if window_mm not in self._copper:
+            parts = []
+            for e, forward, _ in self._pieces:
+                _, (lo, hi) = _frame(e, forward, self._window(e, window_mm))
+                parts.append(_edge_line(e).buffer(max(-lo, hi) * (1 + CORRIDOR_MARGIN) + CORRIDOR_MARGIN_MM,
+                                                  quad_segs=16))
+            corridor = shapely.union_all(parts) if parts else Polygon()
+            self._copper[window_mm] = _Copper(self._snap, self.net, [], corridor)
+        return self._copper[window_mm]
+
+    def _piece(self, k: int, window_mm: Optional[float]):
+        if (k, window_mm) not in self._frames:
+            e, forward, _ = self._pieces[k]
+            w = self._window(e, window_mm)
+            if not w > e.width_mm / 2.0 + EVENT_TOL_MM:
+                raise SectionsError(f"the coupling window ({w:g} mm each side) must be wider than half "
+                                    f"the track ({e.item}: {e.width_mm:g} mm)")
+            frame, (lo, hi) = _frame(e, forward, w)
+            shapes = self._copper_at(window_mm).others_near(frame.bbox())
+            tree = STRtree([shapely.box(*sh.bbox) for sh in shapes]) if len(shapes) > 4 else None
+            self._frames[(k, window_mm)] = (frame, lo, hi, shapes, tree)
+        return self._frames[(k, window_mm)]
+
+    def locate(self, path_mm: float, toward_mm: Optional[float] = None) -> Tuple[int, float]:
+        """The piece (index in walk order) and the position along it of the path position ``path_mm``;
+        at a joint, the earlier piece when ``toward_mm`` lies before ``path_mm``, else the later one."""
+        hits = [k for k, (e, _, off) in enumerate(self._pieces)
+                if off - EVENT_TOL_MM <= path_mm <= off + e.length_mm + EVENT_TOL_MM]
+        if not hits:
+            raise SectionsError(f"path position {path_mm:g} mm is not on the path's track")
+        k = hits[0] if (toward_mm is not None and toward_mm < path_mm) else hits[-1]
+        e, _, off = self._pieces[k]
+        return k, min(max(path_mm - off, 0.0), e.length_mm)
+
+    def cut(self, path_mm: float, window_mm: Optional[float] = None,
+            toward_mm: Optional[float] = None) -> Cut:
+        """The cut at path position ``path_mm`` with the coupling window ``window_mm`` (None: the
+        default of the piece's layer); with ``toward_mm`` (the other end of a section), the one-sided
+        limit from that side (the outlines' crossings at the position, inside/outside decided one step
+        of min(EVENT_TOL_MM, distance / 4) toward it, as :func:`channel_sections` takes end cuts)."""
+        k, s = self.locate(path_mm, toward_mm)
+        e, _, off = self._pieces[k]
+        frame, lo, hi, shapes, tree = self._piece(k, window_mm)
+        toward = None
+        if toward_mm is not None and toward_mm != path_mm:
+            # the probe one step toward the other end, as channel_sections takes a section's end cuts
+            step = min(EVENT_TOL_MM, abs(toward_mm - path_mm) / 4)
+            toward = s + step if toward_mm > path_mm else s - step
+        ivs = _evaluate(frame, s, shapes, lo, hi, tree, toward=toward)
+        layer = self._layers[e.layer_id]
+        w2 = e.width_mm / 2.0
+        signal = CutCopper(ROLE_SIGNAL, self.net, layer.name, -w2, w2, layer.z_bottom_mm, layer.z_top_mm)
+        cop = [CutCopper(self._role(key[0]), key[0], key[1], u0, u1, key[2], key[3])
+               for key, v in sorted(ivs.items()) for u0, u1 in v if u1 - u0 >= MIN_CHORD_MM]
+        return Cut(signal, tuple(cop), self._bands, (lo, hi), self._masks)
+
+    def _role(self, net: str) -> str:
+        if net == "":
+            return ROLE_FLOATING
+        return ROLE_REFERENCE if net in self._refs else ROLE_NEIGHBOUR
+
+    def references(self, cut: Cut) -> Tuple[Tuple[str, str], ...]:
+        """(net, layer) of the cut's copper that counts as the section's reference, as
+        :attr:`Section.references`: a net confirmed on that copper's layer (a barrel: on a layer it
+        spans)."""
+        out = set()
+        for c in cut.copper:
+            if c.role != ROLE_REFERENCE:
+                continue
+            if c.layer:
+                if c.net in self.reference_nets.get(c.layer, ()):
+                    out.add((c.net, c.layer))
+                continue
+            spanned = [x.name for x in self._cu
+                       if x.z_bottom_mm >= c.z0_mm - GRID_MM and x.z_top_mm <= c.z1_mm + GRID_MM]
+            if any(c.net in self.reference_nets.get(x, ()) for x in spanned):
+                out.add((c.net, c.layer))
+        return tuple(sorted(out))

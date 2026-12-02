@@ -247,7 +247,8 @@ def test_field_edge_is_the_mesh_size_where_the_field_is_and_halves_with_the_size
     (dict(extra=(_trace("X", 2.9, 3.0),)), "box"),
     (dict(extra=(_trace("X", 0.1, 0.4),)), "touch"),
     (dict(extra=(_trace("A", 1.0, 1.2),)), "unique"),
-    (dict(extra=(Conductor("F", "floating", (PolygonShape.rectangle(1.0, 1.2, 0.2, 0.235),)),)), "role"),
+    # "floating" is a role since Task 1.5 (a charge-neutral conductor); an unknown role still raises
+    (dict(extra=(Conductor("F", "ground", (PolygonShape.rectangle(1.0, 1.2, 0.2, 0.235),)),)), "role"),
 ])
 def test_ambiguous_input_raises(bad, message):
     conductors = (_plane(), _trace("A", -0.15, 0.15)) + bad.get("extra", ())

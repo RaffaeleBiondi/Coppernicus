@@ -32,6 +32,26 @@ snap-rounding). Any mesh status other
 than "ok" raises :class:`CrossSectionMeshError`. Error control (Richardson extrapolation over mesh
 levels, the domain check) is not done here but in :mod:`coppernicus.engine.si.xsection_accuracy`;
 :meth:`MeshSettings.refined` scales the whole size field for it.
+
+Floating conductors (spec A2, Task 1.5). Copper of no net is a conductor at an unknown potential
+carrying no net charge: on a perfect conductor φ is one constant V_k, and Gauss's law over it gives
+Q_k = 0. In the FEM the nodes of floating conductor k are merged into one unknown (the projection
+K' = Pᵀ K P, P the 0/1 map from the reduced unknowns to the mesh nodes); a free unknown's equation
+is the stationarity of the energy in V_k, i.e. its residual, the conductor's net charge, is zero: the
+conductor is eliminated, not grounded (Silvester & Ferrari, ch. 2-3, the floating-potential
+constraint; cited, not re-read for this change). Equivalently its row and column are removed from
+the Maxwell matrix with V_k chosen so that Q_k = 0 (a Kron reduction: C_ss − C_sf·C_ff⁻¹·C_fs). A
+floating conductor must lie strictly inside the box and is meshed as a signal conductor (the size
+field and the outline split follow it: its edges carry induced charge), so the same geometry with it
+as a signal conductor gives the same mesh. The default h_near still follows the signal copper only.
+
+Conformal coats (Task 1.5: the solder mask). A :class:`ConformalCoat` on a board surface is a
+dielectric of thickness t following the copper: a flat layer t thick on the bare surface, and on
+every copper outline above the surface the outline offset outward by t (mitred: square corners on a
+rectangle, normal thickness t on a slanted etched side), copper excluded; the region is derived
+from the (clipped) copper when the cut is prepared, so a box that grows (the domain check) coats
+the continued copper too. Coat regions are meshed (their outlines are PSLG segments) and take
+precedence over the dielectric bands; ε per triangle by its centroid as for the bands.
 """
 
 from __future__ import annotations
@@ -52,7 +72,11 @@ from coppernicus.engine.meshing.protocol import STATUS_OK, SizeField
 
 ROLE_SIGNAL = "signal"
 ROLE_REFERENCE = "reference"
-ROLES = (ROLE_SIGNAL, ROLE_REFERENCE)
+#: A charge-neutral conductor at an unknown potential (copper of no net), eliminated (Task 1.5).
+ROLE_FLOATING = "floating"
+ROLES = (ROLE_SIGNAL, ROLE_REFERENCE, ROLE_FLOATING)
+#: Coat sides: "top" coats the copper above its surface (an upper face, e.g. F.Mask), "bottom" below.
+COAT_SIDES = ("top", "bottom")
 #: The name of the domain box among the references (angle brackets: never a net name).
 BOX_NAME = "<domain box>"
 #: The meshing backend (spec D2).
@@ -122,6 +146,25 @@ class PolygonShape:
     def rectangle(cls, x0_mm: float, x1_mm: float, z0_mm: float, z1_mm: float) -> "PolygonShape":
         return cls(((x0_mm, z0_mm), (x1_mm, z0_mm), (x1_mm, z1_mm), (x0_mm, z1_mm)))
 
+    @classmethod
+    def trapezoid(cls, x0_mm: float, x1_mm: float, z0_mm: float, z1_mm: float, *, inset_left_mm: float,
+                  inset_right_mm: float, base: str = "bottom") -> "PolygonShape":
+        """An etched trace: the wide side (``base``, "bottom" at z0 or "top" at z1) spans x0..x1, the
+        other side is narrower by ``inset_left_mm`` on the left and ``inset_right_mm`` on the right (each
+        ≥ 0, their sum below the width). Both insets 0: the rectangle."""
+        if base not in ("bottom", "top"):
+            raise ValueError(f"base must be 'bottom' or 'top', not {base!r}")
+        width = x1_mm - x0_mm
+        if not (inset_left_mm >= 0 and inset_right_mm >= 0 and inset_left_mm + inset_right_mm < width):
+            raise ValueError(f"insets {inset_left_mm}, {inset_right_mm} mm must be >= 0 and leave a narrow "
+                             f"side on a {x1_mm - x0_mm} mm wide trace")
+        if inset_left_mm == 0 and inset_right_mm == 0:
+            return cls.rectangle(x0_mm, x1_mm, z0_mm, z1_mm)
+        a, b = x0_mm + inset_left_mm, x1_mm - inset_right_mm
+        if base == "bottom":
+            return cls(((x0_mm, z0_mm), (x1_mm, z0_mm), (b, z1_mm), (a, z1_mm)))
+        return cls(((a, z0_mm), (b, z0_mm), (x1_mm, z1_mm), (x0_mm, z1_mm)))
+
 
 @dataclass(frozen=True)
 class SegmentShape:
@@ -141,7 +184,8 @@ Shape = Union[PolygonShape, SegmentShape]
 @dataclass(frozen=True)
 class Conductor:
     """One electrical conductor of the cut: ``role`` "signal" (a row/column of the matrices, in the
-    order given) or "reference" (0 V); its copper may be several shapes (e.g. a plane on two layers).
+    order given), "reference" (0 V) or "floating" (charge-neutral at an unknown potential, eliminated:
+    see the module docstring); its copper may be several shapes (e.g. a plane on two layers).
     ``net``: the board net it carries, for the caller (not used by the solve)."""
     name: str
     role: str
@@ -173,15 +217,32 @@ class DomainBox:
 
 
 @dataclass(frozen=True)
+class ConformalCoat:
+    """A conformal coating (a solder mask) on the board surface at ``surface_z_mm``: on the "top" side
+    it covers what lies above the surface (the bare surface with a flat layer ``thickness_mm`` thick,
+    the copper above it with its outline offset outward by ``thickness_mm``), on the "bottom" side what
+    lies below; see the module docstring. Takes precedence over the dielectric bands."""
+    surface_z_mm: float
+    side: str
+    thickness_mm: float
+    epsilon_r: float
+    loss_tangent: float = 0.0
+    name: str = ""
+
+
+@dataclass(frozen=True)
 class CrossSection:
-    """A cut: conductors (signal order = matrix order), dielectrics and the domain box."""
+    """A cut: conductors (signal order = matrix order), dielectrics, the domain box and the conformal
+    coats (none by default)."""
     conductors: Tuple[Conductor, ...]
     dielectrics: Tuple[DielectricBand, ...]
     box: DomainBox
+    coats: Tuple[ConformalCoat, ...] = ()
 
     def __post_init__(self):
         object.__setattr__(self, "conductors", tuple(self.conductors))
         object.__setattr__(self, "dielectrics", tuple(self.dielectrics))
+        object.__setattr__(self, "coats", tuple(self.coats))
 
 
 @dataclass(frozen=True)
@@ -246,8 +307,10 @@ class CrossSectionResult:
     ``c_f_per_m`` / ``c0_f_per_m``: Maxwell capacitance with the dielectrics / in vacuum, as solved
     (not symmetrised; ``c_asymmetry_rel`` = max|C − Cᵀ| / max|C|). ``l_h_per_m`` = μ0ε0·C0⁻¹.
     ``c_tand_f_per_m``: Φᵀ K(ε·tanδ) Φ. ``c_to_reference_f_per_m`` (N × R): signal i's capacitance to
-    each reference of ``reference_names`` (the box last). ``charge_balance_rel``: the largest net
-    charge of an excitation over its C_ii (Gauss's check, ~0)."""
+    each reference of ``reference_names`` (the box last); ``c0_to_reference_f_per_m`` the same in vacuum.
+    ``charge_balance_rel``: the largest net charge of an excitation over its C_ii (Gauss's check, ~0).
+    ``floating_names``: the floating conductors (eliminated, not in the matrices);
+    ``floating_potential_v`` (F × N): their potentials with signal j at 1 V (with the dielectrics)."""
     names: Tuple[str, ...]
     nets: Tuple[Optional[str], ...]
     c_f_per_m: np.ndarray
@@ -264,6 +327,9 @@ class CrossSectionResult:
     timing_s: Dict[str, float]      # mesh_s, assemble_s, solve_s, total_s
     assumptions: Tuple[str, ...]
     warnings: Tuple[str, ...]
+    c0_to_reference_f_per_m: Optional[np.ndarray] = None
+    floating_names: Tuple[str, ...] = ()
+    floating_potential_v: Optional[np.ndarray] = None
 
 
 # ---- validation and geometry ----------------------------------------------------------------------------
@@ -280,6 +346,13 @@ class _Prepared:
     box: object                     # the box polygon
     bands: List[DielectricBand]
     warnings: List[str]
+    floating: List[int] = field(default_factory=list)
+    coats: List[Tuple[ConformalCoat, object]] = field(default_factory=list)    # (coat, its region)
+
+    @property
+    def meshed_as_signal(self) -> List[int]:
+        """The conductors the size field and the outline split follow: the signals and the floating."""
+        return self.signals + self.floating
 
 
 def _parts(geom) -> list:
@@ -327,9 +400,9 @@ def _prepare(section: CrossSection) -> _Prepared:
                 raise ValueError(f"conductor {c.name!r}: unknown shape {type(s).__name__}")
         poly = shapely.union_all(pieces) if pieces else shapely.Polygon()
         whole = shapely.union_all([poly, *lines])
-        if c.role == ROLE_SIGNAL:
+        if c.role in (ROLE_SIGNAL, ROLE_FLOATING):
             if not shapely.contains_properly(box, whole):
-                raise ValueError(f"signal conductor {c.name!r} must lie inside the domain box, "
+                raise ValueError(f"{c.role} conductor {c.name!r} must lie inside the domain box, "
                                  "not on or across its boundary (the box is 0 V)")
         else:
             if not box.intersects(whole) or box.intersection(whole).is_empty:
@@ -371,8 +444,43 @@ def _prepare(section: CrossSection) -> _Prepared:
     for lo, hi in zip(bands, bands[1:]):
         if hi.z0_mm < lo.z1_mm:
             raise ValueError(f"dielectric bands {lo.name or lo} and {hi.name or hi} overlap")
-    return _Prepared(section, signals, [i for i in range(len(polys)) if i not in signals], polys, segs,
-                     box, bands, warnings)
+    floating = [i for i, c in enumerate(section.conductors) if c.role == ROLE_FLOATING]
+    references = [i for i, c in enumerate(section.conductors) if c.role == ROLE_REFERENCE]
+    coats = [(coat, _coat_region(coat, polys, segs, box, section.box)) for coat in section.coats]
+    for (a, ra), (b, rb) in ((p, q) for k, p in enumerate(coats) for q in coats[k + 1:]):
+        if ra.intersection(rb).area > 0:
+            raise ValueError(f"conformal coats {a.name or a} and {b.name or b} overlap")
+    return _Prepared(section, signals, references, polys, segs, box, bands, warnings, floating, coats)
+
+
+def _coat_region(coat: ConformalCoat, polys: Sequence[object], segs: Sequence[Sequence[object]], box,
+                 b: DomainBox):
+    """The region of a conformal coat (module docstring): the flat layer on the surface and every copper
+    outline beyond the surface offset outward by the thickness (mitred), copper excluded, in the box."""
+    s, t = coat.surface_z_mm, coat.thickness_mm
+    if coat.side not in COAT_SIDES:
+        raise ValueError(f"coat {coat.name or coat}: side must be one of {COAT_SIDES}, not {coat.side!r}")
+    if not (math.isfinite(t) and t > 0):
+        raise ValueError(f"coat {coat.name or coat}: thickness_mm must be > 0, not {t!r}")
+    if not coat.epsilon_r >= 1.0 or not coat.loss_tangent >= 0.0:
+        raise ValueError(f"coat {coat.name or coat}: epsilon_r must be >= 1 and loss_tangent >= 0")
+    if not b.z0_mm < s < b.z1_mm:
+        raise ValueError(f"coat {coat.name or coat}: its surface z {s} mm is not inside the domain box")
+    if coat.side == "top":
+        half = shapely.box(b.x0_mm, s, b.x1_mm, b.z1_mm)
+        flat = shapely.box(b.x0_mm, s, b.x1_mm, min(s + t, b.z1_mm))
+    else:
+        half = shapely.box(b.x0_mm, b.z0_mm, b.x1_mm, s)
+        flat = shapely.box(b.x0_mm, max(s - t, b.z0_mm), b.x1_mm, s)
+    copper_polys = shapely.union_all([p for p in polys if not p.is_empty] or [shapely.Polygon()])
+    copper_lines = [line for lines in segs for line in lines]
+    beyond = shapely.union_all([copper_polys.intersection(half)]
+                               + [line.intersection(half) for line in copper_lines])
+    grown = (shapely.buffer(beyond, t, join_style="mitre", cap_style="square") if not beyond.is_empty
+             else shapely.Polygon())
+    region = shapely.union_all([flat, grown.intersection(half)]).difference(copper_polys).intersection(box)
+    return shapely.union_all([g for g in _parts(region) if g.geom_type == "Polygon" and g.area > 0]
+                             or [shapely.Polygon()])
 
 
 def _feature_mm(prep: _Prepared) -> float:
@@ -422,8 +530,9 @@ def _pslg(prep: _Prepared, s: MeshSettings):
     lines = [prep.box.exterior]
     split = OUTLINE_SPLIT * s.h_near_mm
     all_polys = shapely.union_all([p for p in prep.polys if not p.is_empty])
+    fine = set(prep.meshed_as_signal)
     for i, (poly, segs) in enumerate(zip(prep.polys, prep.segs)):
-        signal = i in prep.signals
+        signal = i in fine
         for g in _parts(poly):
             for ring in (g.exterior, *g.interiors):
                 lines.append(shapely.segmentize(ring, split) if signal else ring)
@@ -431,6 +540,9 @@ def _pslg(prep: _Prepared, s: MeshSettings):
     for z in sorted({z for d in prep.bands for z in (d.z0_mm, d.z1_mm)}):
         if b.z0_mm < z < b.z1_mm:
             lines.append(shapely.LineString([(b.x0_mm, z), (b.x1_mm, z)]).difference(all_polys))
+    for _, region in prep.coats:
+        if not region.is_empty:
+            lines.append(region.boundary.difference(all_polys))
     noded = shapely.union_all([g for g in lines if not g.is_empty], grid_size=GRID_MM)
     pairs = []
     for g in _parts(noded):
@@ -466,8 +578,8 @@ def _backend():
 
 def _mesh(prep: _Prepared, s: MeshSettings):
     verts, segs, owner, seeds = _pslg(prep, s)
-    signal_copper = shapely.union_all([g for i in prep.signals for g in (prep.polys[i], *prep.segs[i])
-                                       if not g.is_empty])
+    signal_copper = shapely.union_all([g for i in prep.meshed_as_signal
+                                       for g in (prep.polys[i], *prep.segs[i]) if not g.is_empty])
     h_near, h_far, grading = s.h_near_mm, s.h_far_mm, s.grading
 
     def size(xy: np.ndarray) -> np.ndarray:
@@ -547,31 +659,62 @@ def _assemble(ke: np.ndarray, tris: np.ndarray, weight: np.ndarray, n: int) -> c
     return coo_matrix(((ke * weight[:, None, None]).ravel(), (rows, cols)), shape=(n, n)).tocsr()
 
 
-def _materials(cent_z: np.ndarray, bands: Sequence[DielectricBand]):
+def _materials(cent: np.ndarray, bands: Sequence[DielectricBand],
+               coats: Sequence[Tuple[ConformalCoat, object]] = ()):
+    """εr and tanδ per triangle by its centroid (x, z): the bands, then the coats over them."""
+    cent_z = cent[:, 1]
     er = np.ones(len(cent_z))
     tand = np.zeros(len(cent_z))
     for d in bands:
         inside = (cent_z > d.z0_mm) & (cent_z < d.z1_mm)
         er[inside] = d.epsilon_r
         tand[inside] = d.loss_tangent
+    for coat, region in coats:
+        if region.is_empty:
+            continue
+        inside = shapely.contains_xy(region, cent[:, 0], cent_z)
+        er[inside] = coat.epsilon_r
+        tand[inside] = coat.loss_tangent
     return er, tand
+
+
+def _factor(kff: csr_matrix):
+    """One LU of an SPD stiffness block: SuperLU in its symmetric mode (minimum degree on A + Aᵀ, the
+    diagonal as pivot, no pivoting), as the engine's ``superlu_order`` factorizes its SPD systems."""
+    try:
+        return splu(kff.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
+                    options={"SymmetricMode": True})
+    except RuntimeError as e:
+        raise RuntimeError(f"cross-section stiffness matrix is singular ({e}): a meshed region "
+                           "touches no conductor") from None
 
 
 def _potentials(k: csr_matrix, free: np.ndarray, fixed: np.ndarray, phi_fixed: np.ndarray) -> np.ndarray:
     """Φ (n, N): one LU of K_ff, N right-hand sides. K_ff is symmetric positive definite (a
-    Dirichlet-held Laplacian, ε > 0): SuperLU in its symmetric mode (minimum degree on A + Aᵀ, the
-    diagonal as pivot, no pivoting), as the engine's ``superlu_order`` factorizes its SPD systems."""
+    Dirichlet-held Laplacian, ε > 0)."""
     kf = k[free]
-    kff = kf[:, free].tocsc()
-    try:
-        lu = splu(kff, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0, options={"SymmetricMode": True})
-    except RuntimeError as e:
-        raise RuntimeError(f"cross-section stiffness matrix is singular ({e}): a meshed region "
-                           "touches no conductor") from None
+    lu = _factor(kf[:, free])
     phi = np.zeros((k.shape[0], phi_fixed.shape[1]))
     phi[fixed] = phi_fixed
     phi[free] = lu.solve(np.asarray(-(kf[:, fixed] @ phi_fixed)))
     return phi
+
+
+def _potentials_floating(k: csr_matrix, free: np.ndarray, fixed: np.ndarray, phi_fixed: np.ndarray,
+                         floating: Sequence[np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
+    """Φ (n, N) and the floating conductors' potentials (F, N): each floating conductor's nodes merged
+    into one free unknown (K' = Pᵀ K P; module docstring), so its net charge, the residual of that
+    unknown, is zero. K'_ff is SPD (P has full column rank)."""
+    n, nf = k.shape[0], len(free)
+    rows = np.concatenate([free, *floating])
+    cols = np.concatenate([np.arange(nf), *[np.full(len(g), nf + j) for j, g in enumerate(floating)]])
+    p = csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, nf + len(floating)))
+    kp = csr_matrix(p.T @ k)
+    lu = _factor(kp @ p)
+    red = lu.solve(np.asarray(-(kp[:, fixed] @ phi_fixed)))
+    phi = np.asarray(p @ red)
+    phi[fixed] = phi_fixed
+    return phi, red[nf:]
 
 
 def _asymmetry(c: np.ndarray) -> float:
@@ -594,6 +737,13 @@ ASSUMPTIONS = (
     "P1 triangles; ε per triangle by its centroid; one mesh, no error estimate in a single solve "
     "(error control: xsection_accuracy)",
 )
+FLOATING_ASSUMPTION = (
+    "floating conductors: charge-neutral at an unknown potential (each one's nodes merged into one free "
+    "unknown: zero net charge), eliminated from the matrices, not grounded; meshed as signal conductors")
+COAT_ASSUMPTION = (
+    "a flat layer on the bare surface and every copper outline beyond the surface offset outward by the "
+    "thickness (mitred corners, normal thickness on a slanted side), copper excluded; over the dielectric "
+    "bands")
 
 
 def _field_edge_mm(pts: np.ndarray, tris: np.ndarray, ke: np.ndarray, eps: np.ndarray,
@@ -610,7 +760,8 @@ def _field_edge_mm(pts: np.ndarray, tris: np.ndarray, ke: np.ndarray, eps: np.nd
 
 
 def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> CrossSectionResult:
-    """Maxwell C, C0, L and C_tanδ (per metre) of the signal conductors of ``section``.
+    """Maxwell C, C0, L and C_tanδ (per metre) of the signal conductors of ``section`` (floating
+    conductors eliminated, conformal coats meshed: see the module docstring).
 
     Raises ValueError on ambiguous input (overlapping bands or conductors, a signal conductor on or
     outside the box, no signal conductor, an unknown role), :class:`CrossSectionMeshError` when the
@@ -625,16 +776,21 @@ def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> Cro
     t_mesh = time.perf_counter()
 
     n_c = len(prep.polys)
-    for i in prep.signals:
+    for i in prep.meshed_as_signal:
         if not np.any(node == i):
-            raise RuntimeError(f"signal conductor {section.conductors[i].name!r} has no mesh node")
+            raise RuntimeError(f"{section.conductors[i].role} conductor {section.conductors[i].name!r} has "
+                               "no mesh node")
     ke = _element_matrices(pts, tris, area)
-    er, tand = _materials(pts[tris, 1].mean(axis=1), prep.bands)
+    er, tand = _materials(pts[tris].mean(axis=1), prep.bands, prep.coats)
     k_d = _assemble(ke, tris, epsilon_0 * er, len(pts))
     k_0 = _assemble(ke, tris, np.full(len(tris), epsilon_0), len(pts))
     k_t = _assemble(ke, tris, epsilon_0 * er * tand, len(pts))
-    fixed = np.flatnonzero(node >= 0)
+    floats = np.zeros(n_c + 1, dtype=bool)
+    floats[prep.floating] = True
+    on_float = (node >= 0) & floats[node]
+    fixed = np.flatnonzero((node >= 0) & ~on_float)
     free = np.flatnonzero(node < 0)
+    float_nodes = [np.flatnonzero(node == i) for i in prep.floating]
     groups = prep.signals + prep.references + [n_c]               # rows of the charge sums
     row = np.empty(n_c + 1, dtype=np.int64)
     row[groups] = np.arange(len(groups))
@@ -643,9 +799,14 @@ def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> Cro
     t_asm = time.perf_counter()
 
     n_s = len(prep.signals)
-    phi_d = _potentials(k_d, free, fixed, phi_fixed)
+    v_float = None
+    if float_nodes:
+        phi_d, v_float = _potentials_floating(k_d, free, fixed, phi_fixed, float_nodes)
+        phi_0, _ = _potentials_floating(k_0, free, fixed, phi_fixed, float_nodes)
+    else:
+        phi_d = _potentials(k_d, free, fixed, phi_fixed)
+        phi_0 = _potentials(k_0, free, fixed, phi_fixed)
     q_d = member @ np.asarray(k_d @ phi_d)                          # (groups, N): charge per conductor
-    phi_0 = _potentials(k_0, free, fixed, phi_fixed)
     q_0 = member @ np.asarray(k_0 @ phi_0)
     c, c0 = q_d[:n_s], q_0[:n_s]
     c_tand = phi_d.T @ np.asarray(k_t @ phi_d)
@@ -665,6 +826,13 @@ def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> Cro
                      fixed_nodes=len(fixed), pslg_vertices=len(verts), pslg_segments=len(segs), info=info,
                      field_edge_mm=field_edge)
     names = [section.conductors[i].name for i in prep.references] + [BOX_NAME]
+    extra = []
+    if prep.floating:
+        extra.append(FLOATING_ASSUMPTION)
+    for coat, _ in prep.coats:
+        extra.append(f"conformal coat {coat.name or coat.side}: {coat.thickness_mm:g} mm, εr "
+                     f"{coat.epsilon_r:g}, tanδ {coat.loss_tangent:g}, on the {coat.side} surface at z "
+                     f"{coat.surface_z_mm:g} mm: {COAT_ASSUMPTION}")
     return CrossSectionResult(
         names=tuple(section.conductors[i].name for i in prep.signals),
         nets=tuple(section.conductors[i].net for i in prep.signals),
@@ -674,5 +842,12 @@ def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> Cro
         mesh=mesh, settings=s,
         timing_s={"mesh_s": t_mesh - t0, "assemble_s": t_asm - t_mesh, "solve_s": t_end - t_asm,
                   "total_s": t_end - t0},
-        assumptions=ASSUMPTIONS + tuple(f"mesh: {n}" for n in notes),
-        warnings=tuple(warnings))
+        assumptions=ASSUMPTIONS + tuple(extra) + tuple(f"mesh: {n}" for n in notes),
+        warnings=tuple(warnings), c0_to_reference_f_per_m=-q_0[n_s:].T,
+        floating_names=tuple(section.conductors[i].name for i in prep.floating),
+        floating_potential_v=v_float)
+
+
+def resolved(section: CrossSection, settings: MeshSettings = MeshSettings()) -> MeshSettings:
+    """The settings :func:`solve` would use on ``section`` (the defaults resolved), without solving."""
+    return _resolve(settings, _prepare(section))[0]
