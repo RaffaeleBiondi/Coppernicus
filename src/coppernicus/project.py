@@ -48,15 +48,18 @@ without the keys at their default:
   another sha256, is an error with a hint; nothing is re-resolved;
 * ``channels``: the lines to analyse, as the user confirmed them from the channel proposal
   (``coppernicus.engine.si.channel``): nets, series and shunt parts with their values, reference
-  nets, one driver and the receivers; every item carries ``confirmed`` (D7, A9: nothing
-  unconfirmed is used);
+  nets, one driver and the receivers; part values, reference nets, the driver and the
+  receivers carry ``confirmed`` (D7, A9: nothing unconfirmed is used; the nets a user lists
+  and the models are the user's own entries);
 * ``options``: the extraction and waveform error targets and the window.
 
 The block holds no path, so nothing in it depends on where the project or the user's library is.
 Not yet in it (0.6's M1; spec A4 sketches them): a channel's ``observe``, ``stimulus``,
-``limits`` and ``sweep``, a receiver's ``thresholds``, a simple driver model, the copper etch
-(Task 1.5 adds it with its own definition), crosstalk groups (0.7). The tasks that define them
-add them as new keys; until then each is an unknown key, refused by name.
+``limits`` and ``sweep``, a receiver's ``thresholds``, a simple driver model, the timestep
+factor option (the M2 transient), the copper etch (Task 1.5 adds it with its own definition),
+crosstalk groups (0.7). The tasks that define them add them as new keys; until then each is an
+unknown key, refused by name. Names (nets, parts, pins, layers, models) must be YAML text, and
+a key given twice in one mapping of the block is an error (:func:`check_si_duplicate_keys`).
 """
 
 from __future__ import annotations
@@ -1325,6 +1328,10 @@ SI_SIMPLE_KEYS = ("c_in_f",)
 ONE_DRIVER_HINT = "several drivers on one net arrive after 0.6"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _REFERENCE_ENTRY = "{net: NAME, confirmed: true|false}"
+# Names Windows reserves for devices, whatever the extension (Microsoft, "Naming Files, Paths,
+# and Namespaces"): a library file name must be portable.
+_WINDOWS_DEVICES = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                              *(f"LPT{i}" for i in range(1, 10))})
 
 
 class IbisLibraryError(ProjectError):
@@ -1466,6 +1473,17 @@ class SiChannel:
                     for layer, refs in self.reference_nets.items()}
         return tuple(r.net for r in self.reference_nets if r.confirmed)
 
+    def unconfirmed_reference_nets(self) -> Union[Tuple[str, ...], Dict[str, Tuple[str, ...]]]:
+        """The reference nets not confirmed, in the shape of :meth:`confirmed_reference_nets`:
+        what is left out of it, layer by layer. A net confirmed on one layer and not on another
+        is in both: the engine takes a net given on any layer as reference copper wherever it
+        lies (one net, one conductor), so the caller lists the unconfirmed entry as not used for
+        that layer's reference verdict."""
+        if isinstance(self.reference_nets, dict):
+            return {layer: tuple(r.net for r in refs if not r.confirmed)
+                    for layer, refs in self.reference_nets.items()}
+        return tuple(r.net for r in self.reference_nets if not r.confirmed)
+
     def unconfirmed(self) -> List[str]:
         """What the user has not confirmed yet, one line each (series parts, shunt parts,
         reference nets, driver, receivers): nothing of it is used before it is."""
@@ -1540,7 +1558,11 @@ def _library_path(library, model: SiModel, ref: IbisFileRef) -> Path:
     owner = f"si model {model.name}"
     path = ibis_library_file(library, ref)
     if path.is_file():
-        got = file_sha256(path)
+        try:
+            got = file_sha256(path)
+        except OSError as e:
+            raise IbisLibraryError(f"{owner}: {ref.library} in the IBIS library cannot be read ({e})",
+                                   "check the file's permissions in the IBIS library folder") from None
         if got != ref.sha256:
             raise IbisLibraryError(
                 f"{owner}: {ref.library} in the IBIS library has changed since it was imported "
@@ -1585,9 +1607,57 @@ def resolve_si_models(project: Union["Project", SiProject], library,
             f"si models {', '.join(m.name for m in models)} reference files of the IBIS library, "
             "but no IBIS library folder was given: they cannot be resolved",
             "give the IBIS library folder the files were imported into")
+    if not Path(library).is_dir():
+        raise IbisLibraryError(f"there is no IBIS library folder at {library}",
+                               "give the folder the IBIS files were imported into (is its name right?)")
     return {m.name: ResolvedSiModel(m, _library_path(library, m, m.ibis), None if m.package_pkg is None
                                     else _library_path(library, m, m.package_pkg))
             for m in models}
+
+
+_YAML_MERGE = "tag:yaml.org,2002:merge"
+
+
+def check_si_duplicate_keys(text: str) -> None:
+    """Refuse a key given twice in one mapping of a project file's ``si:`` section (or ``si:``
+    itself twice), naming the key and both lines: YAML keeps the last of two equal keys without
+    a word, so a second ``driver:`` would drop the first, a second ``R7:`` the first R7. Only the
+    ``si:`` subtree is checked; the rest of the file loads as YAML loads it (PI unchanged). The
+    file is composed with PyYAML's SafeLoader (nodes only: nothing is constructed). Raises
+    :class:`ProjectError`."""
+    try:
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as e:
+        raise ProjectError(f"invalid project file: {e}") from None
+    if not isinstance(root, yaml.MappingNode):
+        return
+    si = [(k, v) for k, v in root.value if isinstance(k, yaml.ScalarNode) and k.value == "si"]
+    if len(si) > 1:
+        raise ProjectError(f"invalid project file: si is given twice (line {si[0][0].start_mark.line + 1} "
+                           f"and again line {si[1][0].start_mark.line + 1}); YAML would keep only the "
+                           "last without a word: give one si section")
+    seen: set = set()
+    stack = [(v, "si") for _, v in si]
+    while stack:
+        node, where = stack.pop()
+        if id(node) in seen:              # an alias of a node already checked
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.SequenceNode):
+            stack += [(item, f"{where}[{i}]") for i, item in enumerate(node.value)]
+        elif isinstance(node, yaml.MappingNode):
+            lines: Dict[Tuple[str, str], int] = {}
+            for k, v in node.value:
+                if isinstance(k, yaml.ScalarNode) and k.tag != _YAML_MERGE:
+                    key = (k.tag, k.value)
+                    if key in lines:
+                        raise ProjectError(
+                            f"invalid project file: {where}: the key {k.value} is given twice (line "
+                            f"{lines[key]} and again line {k.start_mark.line + 1}); YAML would keep "
+                            "only the last without a word: remove or rename one")
+                    lines[key] = k.start_mark.line + 1
+                label = k.value if isinstance(k, yaml.ScalarNode) else "?"
+                stack.append((v, f"{where}.{label}"))
 
 
 def _si_block(value: Any, owner: str, keys: Sequence[str], what: str) -> Dict[str, Any]:
@@ -1638,13 +1708,41 @@ def _si_flag(d: Dict[str, Any], key: str, owner: str) -> bool:
     return value
 
 
-def _si_name(value: Any) -> str:
-    """A name (net, part, pin, layer, model...) as text; YAML's true/false is refused, since an
-    unquoted ON, OFF, YES, NO, Y or N reads as one."""
+def _si_name(value: Any, where: str) -> str:
+    """A name (net, part, pin, layer, model, buffer...) as written, trimmed; None is "". Only YAML
+    text is a name (GC4: nothing is turned into text silently): YAML reads an unquoted 010 as 8,
+    1:20 as 80, 0x1F as 31, 2024-01-02 as a date and ON as true, so any other type is an error
+    naming ``where`` (the key) and the type."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
     if isinstance(value, bool):
-        raise ValueError(f"a name reads as {str(value).lower()}: YAML takes ON, OFF, YES, NO, Y and N "
-                         "so; quote it (e.g. 'ON')")
-    return "" if value is None else str(value).strip()
+        raise ValueError(f"{where}: a name reads as {str(value).lower()} (YAML takes ON, OFF, YES, NO, "
+                         "Y and N so); quote it, e.g. 'ON'")
+    raise ValueError(f"{where}: {value!r} is a YAML {type(value).__name__}, not text (YAML reads an "
+                     "unquoted 010, 1:20, 0x1F or 2024-01-02 so); quote it, e.g. '010'")
+
+
+def _si_repeats(pairs: Sequence[Tuple[str, Any]]) -> List[str]:
+    """The names given more than once among ``(name, as written)`` pairs, each with its
+    spellings when they differ (" R7" and "R7" are one name once trimmed)."""
+    spellings: Dict[str, List[Any]] = {}
+    for name, raw in pairs:
+        spellings.setdefault(name, []).append(raw)
+    out = []
+    for name, raws in spellings.items():
+        if len(raws) > 1:
+            distinct = list(dict.fromkeys(raws))
+            out.append(name if len(distinct) == 1 else f"{name} ({' and '.join(map(repr, distinct))})")
+    return out
+
+
+def _si_place(d: Dict[str, Any], key: str, what: str, i: int) -> str:
+    """How an entry is named in messages: by its ``key`` when that is usable text, else by its
+    place ("si channel #2"), so its keys can be checked before any value is read (I1)."""
+    raw = d.get(key)
+    return f"{what} {raw.strip()}" if isinstance(raw, str) and raw.strip() else f"{what} #{i}"
 
 
 def _si_materials_in(value: Any) -> SiMaterials:
@@ -1657,10 +1755,15 @@ def _si_materials_in(value: Any) -> SiMaterials:
             raise ValueError(f"{owner}: each dielectric must be a mapping, not {e!r}")
         _nested_keys(e, SI_DIELECTRIC_KEYS, "dielectric", owner)
         between = e.get("between")
-        if not (isinstance(between, list) and len(between) == 2 and all(_si_name(x) for x in between)):
+        layers = ([_si_name(x, f"{owner}: a dielectric's between") for x in between]
+                  if isinstance(between, list) and len(between) == 2 else [])
+        if not all(layers) or not layers:
             raise ValueError(f"{owner}: a dielectric's between must be two copper layer names, upper "
                              f"first (e.g. [F.Cu, In1.Cu]), not {between!r}")
-        upper, lower = (_si_name(x) for x in between)
+        upper, lower = layers
+        if upper == lower:
+            raise ValueError(f"{owner}: a dielectric's between must be two different copper layers, "
+                             f"not {upper} twice")
         where = f"{owner}: the dielectric between {upper} and {lower}"
         eps = _si_optional(e, "epsilon_r", f"{where}: epsilon_r", 1.0, False)
         tan = _si_optional(e, "loss_tangent", f"{where}: loss_tangent", 0.0, False)
@@ -1693,24 +1796,27 @@ def _si_file_in(value: Any, owner: str, what: str) -> IbisFileRef:
     d = _si_block(value, f"{owner}: {what}", SI_FILE_KEYS, what.split()[-1])
     name = d.get("library")
     if (not isinstance(name, str) or name != name.strip() or name in ("", ".", "..")
-            or any(c in name for c in "/\\:\0") or name.startswith("~")
+            or any(c in name for c in "/\\:") or any(ord(c) < 32 or ord(c) == 127 for c in name)
+            or name.startswith("~") or name.endswith((".", " "))
+            or name.split(".")[0].upper() in _WINDOWS_DEVICES
             or PurePosixPath(name).name != name or PureWindowsPath(name).name != name):
         raise ValueError(f"{owner}: {what} library {name!r} must be a bare file name in the IBIS library "
-                         "(no folder, drive, '..' or '~'), e.g. fpga.ibs")
+                         "(no folder, drive, '..', '~', control character, trailing dot or space, or "
+                         "Windows device name such as CON), e.g. fpga.ibs")
     sha = d.get("sha256")
     if not (isinstance(sha, str) and _SHA256.match(sha.strip().lower())):
         raise ValueError(f"{owner}: {what} sha256 must be the file's SHA-256, 64 hex digits, not {sha!r}")
     return IbisFileRef(name, sha.strip().lower())
 
 
-def _si_model_in(d: Any) -> SiModel:
+def _si_model_in(d: Any, i: int) -> SiModel:
     if not isinstance(d, dict):
         raise ValueError(f"each si model must be a mapping, not {d!r}")
-    name = _si_name(d.get("name"))
-    if not name:
-        raise ValueError("each si model needs a name")
-    owner = f"si model {name}"
+    owner = _si_place(d, "name", "si model", i)
     _nested_keys(d, SI_MODEL_KEYS, "model", owner)
+    name = _si_name(d.get("name"), f"{owner}: name")
+    if not name:
+        raise ValueError(f"each si model needs a name ({owner} has none)")
     if d.get("ibis") is None:
         raise ValueError(f"{owner} needs its ibis file ({{library: NAME, sha256: HEX}}, a file of the "
                          "IBIS library)")
@@ -1718,30 +1824,33 @@ def _si_model_in(d: Any) -> SiModel:
     package_model, pkg = "", None
     if d.get("package") is not None:
         p = _si_block(d["package"], f"{owner}: package", SI_PACKAGE_KEYS, "package")
-        package_model = _si_name(p.get("model"))
+        package_model = _si_name(p.get("model"), f"{owner}: package model")
         if not package_model:
             raise ValueError(f"{owner}: package needs its model (a [Define Package Model] name, in "
                              "the .pkg file pkg or else in the .ibs)")
         if p.get("pkg") is not None:
             pkg = _si_file_in(p["pkg"], owner, "package pkg")
-    return SiModel(name, ibis, _si_name(d.get("component")), package_model, pkg)
+    return SiModel(name, ibis, _si_name(d.get("component"), f"{owner}: component"), package_model, pkg)
 
 
 def _si_pin(value: Any, owner: str) -> str:
-    text = _si_name(value)
+    text = _si_name(value, f"{owner}: pin")
     head, dot, pad = text.partition(".")
     if not (head and dot and pad):
         raise ValueError(f"{owner}: pin {value!r} is not REF.PIN (e.g. U3.F8)")
     return text
 
 
-def _si_end_in(d: Any, what: str, owner: str, models: Sequence[str]) -> Dict[str, Any]:
+def _si_end_in(d: Any, what: str, owner: str, models: Sequence[str], place: str) -> Dict[str, Any]:
     """A driver's or receiver's fields: pin, model and buffer (both or neither, the model one of
-    ``models``), confirmed; the caller takes its own keys (corners, simple)."""
-    pin = _si_pin(d.get("pin"), f"{owner}, {what}")
+    ``models``), confirmed; the caller takes its own keys (corners, simple). Its keys are checked
+    first, the end named ``place`` until its pin is known."""
+    raw = d.get("pin")
+    _nested_keys(d, SI_DRIVER_KEYS if what == "driver" else SI_RECEIVER_KEYS, what,
+                 f"{owner}, {what} {raw.strip()}" if isinstance(raw, str) and raw.strip() else place)
+    pin = _si_pin(raw, f"{owner}, {what}")
     end = f"{owner}, {what} {pin}"
-    _nested_keys(d, SI_DRIVER_KEYS if what == "driver" else SI_RECEIVER_KEYS, what, end)
-    model, buffer = _si_name(d.get("model")), _si_name(d.get("buffer"))
+    model, buffer = _si_name(d.get("model"), f"{end}: model"), _si_name(d.get("buffer"), f"{end}: buffer")
     if bool(model) != bool(buffer):
         raise ValueError(f"{end}: give model and buffer both (an si model and its IBIS buffer, e.g. "
                          "model: fpga, buffer: LVCMOS33_SLOW_12MA), or neither")
@@ -1764,7 +1873,7 @@ def _si_driver_in(d: Any, owner: str, models: Sequence[str]) -> SiDriver:
     if not isinstance(d, dict):
         raise ValueError(f"{owner}: driver is one mapping {{pin, model, buffer, corners, confirmed}}, "
                          f"not {d!r}")
-    fields = _si_end_in(d, "driver", owner, models)
+    fields = _si_end_in(d, "driver", owner, models, f"{owner}, driver")
     end = f"{owner}, driver {fields['pin']}"
     corners = SI_CORNERS
     if d.get("corners") is not None:
@@ -1785,11 +1894,11 @@ def _si_driver_in(d: Any, owner: str, models: Sequence[str]) -> SiDriver:
     return SiDriver(corners=corners, **fields)
 
 
-def _si_receiver_in(d: Any, owner: str, models: Sequence[str]) -> SiReceiver:
+def _si_receiver_in(d: Any, owner: str, models: Sequence[str], i: int) -> SiReceiver:
     if not isinstance(d, dict):
         raise ValueError(f"{owner}: each receiver is a mapping {{pin, model, buffer | simple, confirmed}}, "
                          f"not {d!r}")
-    fields = _si_end_in(d, "receiver", owner, models)
+    fields = _si_end_in(d, "receiver", owner, models, f"{owner}, receiver #{i}")
     end = f"{owner}, receiver {fields['pin']}"
     c_in = None
     if d.get("simple") is not None:
@@ -1809,9 +1918,11 @@ def _si_parts_in(value: Any, key: str, what: str, owner: str) -> Dict[str, SiPar
     if not isinstance(value, dict):
         raise ValueError(f"{owner}: {key} maps a part reference to its value, e.g. {{R7: {{resistance_ohm: "
                          f"33, from_value: 33R, confirmed: true}}}}, not {value!r}")
+    refs = [(_si_name(raw, f"{owner}: {key}"), raw) for raw in value]
+    if twice := _si_repeats(refs):
+        raise ValueError(f"{owner}: {key} gives {', '.join(twice)} twice: one entry per part")
     out: Dict[str, SiPartValue] = {}
-    for raw_ref, entry in value.items():
-        ref = _si_name(raw_ref)
+    for (ref, raw_ref), entry in zip(refs, value.values()):
         if not ref or "." in ref:
             raise ValueError(f"{owner}: {raw_ref!r} in {key} is not a part reference (e.g. R7)")
         part = f"{owner}, {what} {ref}"
@@ -1842,13 +1953,11 @@ def _si_reference_list(items: Any, owner: str, layer: str) -> List[SiReferenceNe
         if not isinstance(e, dict):
             raise ValueError(f"{owner}: each reference net{where} is {_REFERENCE_ENTRY}, not {e!r}")
         _nested_keys(e, SI_REFERENCE_KEYS, "reference net", owner)
-        net = _si_name(e.get("net"))
+        net = _si_name(e.get("net"), f"{owner}: reference net{where}: net")
         if not net:
             raise ValueError(f"{owner}: a reference net{where} needs its net")
         out.append(SiReferenceNet(net, _si_flag(e, "confirmed", f"{owner}: reference net {net}")))
-    nets = [r.net for r in out]
-    twice = sorted({n for n in nets if nets.count(n) > 1})
-    if twice:
+    if twice := _si_repeats([(r.net, e.get("net")) for r, e in zip(out, items)]):
         raise ValueError(f"{owner}: reference net {', '.join(twice)} is listed twice{where}")
     return out
 
@@ -1859,31 +1968,37 @@ def _si_references_in(value: Any, owner: str) -> ReferenceNets:
     if isinstance(value, list):
         return _si_reference_list(value, owner, "")
     if isinstance(value, dict):
-        if not all(_si_name(layer) for layer in value):
+        layers = [(_si_name(raw, f"{owner}: reference_nets"), raw) for raw in value]
+        if not all(layer for layer, _ in layers):
             raise ValueError(f"{owner}: reference_nets maps copper layer names (e.g. F.Cu) to lists, "
                              f"not {value!r}")
-        return {_si_name(layer): _si_reference_list(nets, owner, _si_name(layer))
-                for layer, nets in value.items()}
+        if twice := _si_repeats(layers):
+            raise ValueError(f"{owner}: reference_nets gives layer {', '.join(twice)} twice: one list "
+                             "per layer")
+        return {layer: _si_reference_list(nets, owner, layer)
+                for (layer, _), nets in zip(layers, value.values())}
     raise ValueError(f"{owner}: reference_nets is a list of {_REFERENCE_ENTRY} (every copper layer) or a "
                      f"mapping of copper layer names to such lists, not {value!r}")
 
 
-def _si_channel_in(d: Any, models: Sequence[str]) -> SiChannel:
+def _si_channel_in(d: Any, models: Sequence[str], i: int) -> SiChannel:
     if not isinstance(d, dict):
         raise ValueError(f"each si channel must be a mapping, not {d!r}")
-    name = _si_name(d.get("name"))
-    if not name:
-        raise ValueError("each si channel needs a name")
-    owner = f"si channel {name}"
+    owner = _si_place(d, "name", "si channel", i)
     if "drivers" in d:
         raise _one_driver(owner, d["drivers"])
     _nested_keys(d, SI_CHANNEL_KEYS, "channel", owner)
-    nets = d.get("nets")
-    if nets is not None and not isinstance(nets, list):
-        raise ValueError(f"{owner}: nets must be a list of net names, not {nets!r}")
-    nets = [_si_name(n) for n in nets or []]
-    if not all(nets) or len(set(nets)) != len(nets):
-        raise ValueError(f"{owner}: nets must be distinct net names, not {d.get('nets')!r}")
+    name = _si_name(d.get("name"), f"{owner}: name")
+    if not name:
+        raise ValueError(f"each si channel needs a name ({owner} has none)")
+    raw_nets = d.get("nets")
+    if raw_nets is not None and not isinstance(raw_nets, list):
+        raise ValueError(f"{owner}: nets must be a list of net names, not {raw_nets!r}")
+    nets = [_si_name(n, f"{owner}: nets") for n in raw_nets or []]
+    if not all(nets):
+        raise ValueError(f"{owner}: nets must be net names, not {raw_nets!r}")
+    if twice := _si_repeats(list(zip(nets, raw_nets or []))):
+        raise ValueError(f"{owner}: nets lists {', '.join(twice)} twice: each net once")
     series = _si_parts_in(d.get("series_parts"), "series_parts", "series part", owner)
     shunt = _si_parts_in(d.get("shunt_parts"), "shunt_parts", "shunt part", owner)
     both = [ref for ref in series if ref in shunt]
@@ -1891,8 +2006,8 @@ def _si_channel_in(d: Any, models: Sequence[str]) -> SiChannel:
         raise ValueError(f"{owner}: {', '.join(both)} listed as series and shunt part: a part is one or "
                          "the other")
     driver = None if d.get("driver") is None else _si_driver_in(d["driver"], owner, models)
-    receivers = [_si_receiver_in(r, owner, models) for r in _si_list(
-        d.get("receivers"), f"{owner}: receivers", "{pin, model, buffer | simple, confirmed}")]
+    receivers = [_si_receiver_in(r, owner, models, i) for i, r in enumerate(_si_list(
+        d.get("receivers"), f"{owner}: receivers", "{pin, model, buffer | simple, confirmed}"), 1)]
     pins = ([driver.pin] if driver else []) + [r.pin for r in receivers]
     twice = sorted({p for p in pins if pins.count(p) > 1})
     if twice:
@@ -1904,9 +2019,10 @@ def _si_channel_in(d: Any, models: Sequence[str]) -> SiChannel:
 
 def _si_options_in(value: Any) -> SiOptions:
     owner = "si options"
-    d = _si_block(value, owner, [f.name for f in dataclasses.fields(SiOptions)], "options")
+    keys = [f.name for f in dataclasses.fields(SiOptions)]
+    d = _si_block(value, owner, keys, "options")
     out: Dict[str, Any] = {}
-    for key in ("extraction_error_pct", "waveform_error_pct_of_swing", "window_mm"):
+    for key in keys:
         if d.get(key) is not None:
             out[key] = _si_number(d[key], f"{owner}: {key}", 0.0, True)
     return SiOptions(**out)
@@ -1921,14 +2037,13 @@ def _si_in(value: Any) -> SiProject:
         raise ValueError(f"si must be a mapping ({', '.join(SI_KEYS)}), not {value!r}")
     _nested_keys(value, SI_KEYS, "si", "si")
     materials = _si_materials_in(value.get("materials"))
-    models = [_si_model_in(m) for m in _si_list(value.get("models"), "si models",
-                                                "{name, ibis, component, package}")]
+    models_raw = _si_list(value.get("models"), "si models", "{name, ibis, component, package}")
+    models = [_si_model_in(m, i) for i, m in enumerate(models_raw, 1)]
     channels_raw = _si_list(value.get("channels"), "si channels", "channels")
     names = [m.name for m in models]
-    channels = [_si_channel_in(c, names) for c in channels_raw]
-    for what, listed in (("model", names), ("channel", [c.name for c in channels])):
-        twice = sorted({n for n in listed if listed.count(n) > 1})
-        if twice:
+    channels = [_si_channel_in(c, names, i) for i, c in enumerate(channels_raw, 1)]
+    for what, items, raws in (("model", models, models_raw), ("channel", channels, channels_raw)):
+        if twice := _si_repeats([(x.name, raw["name"]) for x, raw in zip(items, raws)]):
             raise ValueError(f"si {what} names must be unique: {', '.join(twice)}")
     return SiProject(materials, models, channels, _si_options_in(value.get("options")))
 
@@ -1993,8 +2108,8 @@ def _si_out(si: SiProject) -> Dict[str, Any]:
     m = si.materials
     materials: Dict[str, Any] = {}
     if m.dielectrics:
-        materials["dielectrics"] = [{"between": list(e.between),
-                                     **_si_set((k, getattr(e, k)) for k in SI_DIELECTRIC_KEYS[1:])}
+        keys = [k for k in SI_DIELECTRIC_KEYS if k != "between"]
+        materials["dielectrics"] = [{"between": list(e.between), **_si_set((k, getattr(e, k)) for k in keys)}
                                     for e in m.dielectrics]
     if mask := _si_set((k, getattr(m.solder_mask, k)) for k in SI_MASK_KEYS):
         materials["solder_mask"] = mask
@@ -2188,8 +2303,10 @@ class Project:
     @classmethod
     def load(cls, path) -> "Project":
         path = Path(path)
-        with open(path, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+        text = path.read_text(encoding="utf-8")
+        data = yaml.safe_load(text) or {}
+        if isinstance(data, dict) and "si" in data:
+            check_si_duplicate_keys(text)
         return cls.from_dict(data, path)
 
     def save(self, path=None) -> Path:
@@ -2252,6 +2369,8 @@ def _number(value: Any, what: str) -> float:
         x = float(value)
     except (TypeError, ValueError):
         raise ValueError(f"{what} must be a number, not {value!r}") from None
+    except OverflowError:                 # an integer too large for a float, e.g. 10**400
+        raise ValueError(f"{what} must be a finite number, not {value!r}") from None
     if not math.isfinite(x):
         raise ValueError(f"{what} must be a finite number, not {value!r}")
     return x

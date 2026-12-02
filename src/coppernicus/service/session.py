@@ -42,7 +42,7 @@ from coppernicus.fields import TriangleLocator, current_vectors
 from coppernicus.maps import FIELDS, render_layer_map, safe_name, save_layer_maps
 from coppernicus.power_tree import EstimateError, estimated_draws
 from coppernicus.problems import Problem, find_problems
-from coppernicus.project import Limits, Project, ProjectError, Rail, Settings
+from coppernicus.project import Limits, Project, ProjectError, Rail, Settings, check_si_duplicate_keys
 from coppernicus.results import LayerField, RailResult, TreeReference, TreeResult
 from coppernicus.service import convert as C
 from coppernicus.service import errors as E
@@ -2194,7 +2194,13 @@ def _fed_through_link(board: Board, project: Project, rail: Rail):
 def _read_mapping(path: Path) -> Dict[str, Any]:
     """A project file's YAML mapping, as written."""
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        data = yaml.safe_load(text)
+        if isinstance(data, dict) and "si" in data:
+            check_si_duplicate_keys(text)     # YAML would drop one of two equal si keys silently
+    except ProjectError as e:
+        raise ServiceError(E.INVALID_PROJECT, f"{path.name}: {e}",
+                           "fix the project file; its format is in the README") from None
     except FileNotFoundError:
         raise ServiceError(E.FILE_NOT_FOUND, f"No such project file: {path}",
                            "give the path of a *.coppernicus.yml file") from None
