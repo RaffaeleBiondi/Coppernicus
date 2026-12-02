@@ -298,6 +298,53 @@ def test_history_ring_buffer_wraps_and_grows():
         assert np.all(rel <= 1e-9), rel.max()
 
 
+def test_history_buffer_interpolates_non_collinear_samples_like_np_interp():
+    """The ring buffer alone, fed non-uniform times (steps of 0.05, bursts of 16 at 0.05/16, pieces
+    of 1e-9) and non-collinear values, with a window that forces growth and many wraps: every query
+    allowed after an append (from t − window to t) interpolates as np.interp on the full record."""
+    window = 1.0
+    hist = tline._History(width=2, capacity=3)
+    gaps = []
+    for i in range(400):
+        gaps += [0.05 / 16] * 16 if i % 37 == 5 else ([3e-3, 1e-9, 0.05 - 3e-3 - 1e-9] if i % 11 == 3
+                                                       else [0.05])
+    times = np.concatenate([[0.0], np.cumsum(gaps)])
+    values = np.stack([np.sin(3.1 * times) + times ** 2, np.cos(1.7 * times) * np.exp(-0.1 * times)], axis=1)
+    heads, caps = [], []
+    for i, (t, w) in enumerate(zip(times, values)):
+        hist.append(float(t), w, float(t) - window)
+        heads.append(hist.head)
+        caps.append(hist.cap)
+        q = np.array([t - window, t - 0.7 * window, t - 0.33 * window, t - 0.01 * window, t])
+        lo, hi, f = hist.brackets(q, 0.0)
+        kept = hist.values()
+        for col in (0, 1):
+            got = (1.0 - f) * kept[lo, col] + f * kept[hi, col]
+            np.testing.assert_allclose(got, np.interp(q, times[:i + 1], values[:i + 1, col]),
+                                       rtol=1e-12, atol=1e-14)
+    assert caps[-1] > 3 and sum(1 for a, b in zip(heads, heads[1:]) if b < a) >= 10   # grew, wrapped
+
+
+@pytest.mark.parametrize("case, rs, rl", [CASES[1], CASES[5]], ids=[CASES[1][0], CASES[5][0]])
+def test_sections_of_unequal_delays_give_the_single_line_waveform(case, rs, rl):
+    """Two sections of 6·h and 14·h (one Td in total): each line reads its history at its own
+    t − delay and the buffer keeps the longest delay's window; against the oracle of the whole line
+    at every sample except the step's arrival instants (as the 10-section gate), 1e-6 relative."""
+    elements = [VoltageSource("VS", "s", "0", Step(0.0, V1)), Resistor("RS", "s", "n1", rs),
+                TLine("TA", "n1", "j", Z0, 6 * H), TLine("TB", "j", "n2", Z0, 14 * H)]
+    if not math.isinf(rl):
+        elements.append(Resistor("RL", "n2", "0", rl))
+    res = tr.simulate(Circuit(nodes=["s", "n1", "j", "n2"], elements=elements, probes=["n1", "n2"]),
+                      step_s=H, stop_s=11 * TD)
+    t = res.times_s
+    for probe, pos in ends_of(rl):
+        arrivals = np.arange(0 if pos == 0.0 else 1, 12, 2) * TD
+        keep = np.min(np.abs(t[:, None] - arrivals[None, :]), axis=1) > 0.5 * H
+        expected = oracle(t[keep], rs, rl, lattice.step(V1), pos)
+        rel = relative_errors(res.node_voltages_v[probe][keep], expected)
+        assert np.all(rel <= 1e-6), (probe, rel.max())
+
+
 def test_assumptions_declare_the_line_method_and_the_undamped_arrivals():
     res = tr.simulate(line_circuit(10.0, 100.0, Step(0.0, V1), td=TD * 1.01), step_s=H, stop_s=5 * TD)
     text = " ".join(res.assumptions)
