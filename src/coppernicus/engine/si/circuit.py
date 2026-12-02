@@ -7,7 +7,8 @@ dataclass that knows nothing about how a circuit is solved: the native engine
 which keeps the choice of backend reversible (D1).
 
 Elements in this module: :class:`Resistor`, :class:`Capacitor`, :class:`Inductor`,
-:class:`VoltageSource`, :class:`CurrentSource`. Sign conventions are SPICE's: an element's current
+:class:`VoltageSource`, :class:`CurrentSource`, :class:`TLine` (a lossless line referenced to ground,
+simulated by ``tline.py``). Sign conventions are SPICE's: an element's current
 flows from its first terminal through the element to its second one (``a`` → ``b``, or ``p`` → ``n``
 for sources); a voltage source fixes v(p) − v(n); a current source drives its current from ``p``
 through the source to ``n``, i.e. into node ``n``. Optional initial conditions (``v0_v`` of a
@@ -374,6 +375,34 @@ class CurrentSource:
 
     def problems(self) -> List[str]:
         return self.wave.problems()
+
+
+@dataclass(frozen=True)
+class TLine:
+    """A lossless, dispersionless two-conductor transmission line between ``p1`` and ``p2``, its
+    reference conductor being ground (node ``"0"``): characteristic impedance ``z0_ohm`` (Ω) and
+    one-way delay ``delay_s`` (s), both finite and > 0. Either end may be ground (a line shorted at
+    that end). At DC the line is its signal conductor, a short between ``p1`` and ``p2`` (no shunt
+    path to ground: the line is lossless with no conductance G), so it is a DC path for the
+    floating-node check. Simulated by Branin's method of characteristics in
+    :mod:`coppernicus.engine.si.tline` (import it to register the device with the engine), which
+    needs ``delay_s`` >= the step h; a shorter line is the IR builder's to replace by a lumped π
+    model (M2)."""
+
+    name: str
+    p1: str
+    p2: str
+    z0_ohm: float
+    delay_s: float
+
+    def terminals(self) -> Tuple[str, ...]:
+        return (self.p1, self.p2)
+
+    def dc_edges(self) -> Tuple[Tuple[str, str], ...]:
+        return ((self.p1, self.p2),)
+
+    def problems(self) -> List[str]:
+        return _positive(self.z0_ohm, "z0_ohm") + _positive(self.delay_s, "delay_s")
 
 
 # --------------------------------------------------------------------------------------- circuit

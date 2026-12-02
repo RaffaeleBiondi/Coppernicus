@@ -129,8 +129,10 @@ Power Systems 4(2), 1989):
   then acts from the next grid time).
 * Jumps are static: a device lists its own (``jumps_s``) before the run and cannot see the
   others. A jump that ARRIVES through a delayed element (an ideal step reaching a stiff load
-  through a line, at t_j + n·delay) is therefore integrated by the trapezoidal rule, undamped;
-  whether a line propagates jump times is task 0.1b's decision.
+  through a line, at t_j + n·delay) is therefore integrated by the trapezoidal rule, undamped.
+  Task 0.1b's decision: lines do not propagate jump times (``tline.py`` declares it, with a
+  measured example of the ringing into a capacitor); whether to damp such arrivals is left to
+  tasks 0.1c/2.2.
 
 Initial state
 -------------
@@ -160,13 +162,18 @@ so per-step work is vectorised per type and never one Python call per element. A
 
 * ``n_branches``: the extra unknowns it needs (allocated contiguously; ``bind`` gets the first);
 * ``bind(node_index, first_branch)``: receives the unknown indices (ground → −1, which the
-  :class:`Triplets` builder drops);
+  :class:`Triplets` builder drops; a device that indexes ``b`` or ``x`` itself masks −1);
+* ``prepare(step_s)`` (added by task 0.1b): called once per run, after ``bind`` and before the
+  operating point, with the fixed step h, which no other hook gives (``kind.dt_s`` is h or a
+  sub-step or piece length); a device that cannot run at h raises ``ValueError`` naming its
+  element (a Branin line with delay < h), and may size its buffers;
 * ``stamp(kind, a, hist)``: the constant parts for a step kind (``kind.method`` "trap" | "be",
   ``kind.dt_s``): ``a`` the left matrix, ``hist`` the history matrix applied to the previous
   solution. Called once per kind the run uses: ("trap", h), ("be", h/16), ("trap", h/16) and the
   pieces of split sub-steps (either method, any ``dt_s`` below h/16), so a device keys on the
-  method AND ``dt_s``; e.g. a Branin line (0.1b) stamps its 1/Z0 conductances, a modal MTL (0.2)
-  its characteristic-admittance matrix, the same for every kind;
+  method AND ``dt_s``; e.g. a Branin line (0.1b) stamps its characteristic equations
+  v − Z0·i (two branch currents per line), a modal MTL (0.2) its characteristic-admittance
+  matrix, the same for every kind;
 * ``stamp_dc(a, b)``: the operating-point equations (a lossless line is a short at DC; a nonlinear
   table its DC form);
 * ``excitations()``: known time functions entering the right-hand side (rows, coefficients,
@@ -293,6 +300,9 @@ class Device:
         self.elements = list(elements)
 
     def bind(self, node_index: Callable[[Sequence[str]], np.ndarray], first_branch: int) -> None:
+        pass
+
+    def prepare(self, step_s: float) -> None:
         pass
 
     def stamp(self, kind: StepKind, a: Triplets, hist: Triplets) -> None:
@@ -527,7 +537,8 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     pure trapezoidal, for verification). Every ``check_every_steps`` grid steps ``cancel()`` is
     called (True raises :class:`coppernicus.engine.solve.Cancelled`) and ``progress(fraction)``
     gets the fraction of steps done (1.0 at the end). Raises :class:`CircuitError` naming the
-    element when the initial operating point cannot be solved."""
+    element when the initial operating point cannot be solved, and ``ValueError`` naming it when
+    a device cannot run at ``step_s`` (``Device.prepare``: a line shorter than h)."""
     h, stop = float(step_s), float(stop_s)
     if not (math.isfinite(h) and h > 0):
         raise ValueError(f"step_s must be a finite value > 0, got {step_s!r}")
@@ -542,6 +553,8 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     end = n_steps * h
 
     devices, n = _compile(circuit)
+    for d in devices:
+        d.prepare(h)
     excitations = [x for d in devices for x in d.excitations()]
     b_src = _excitation_matrix(excitations, n)
 
