@@ -38,15 +38,23 @@ Exact results for a SYMMETRIC pair (L11 = L22, C11 = C22): the even mode (V1 = V
 Z_e = sqrt((L11 + Lm)/(C11 - Cm)), v_e = 1/sqrt((L11 + Lm)(C11 - Cm)); the odd mode (V1 = -V2)
 Z_o = sqrt((L11 - Lm)/(C11 + Cm)), v_o = 1/sqrt((L11 - Lm)(C11 + Cm)) (exact eigenmodes of a
 symmetric pair; e.g. C. R. Paul, "Analysis of Multiconductor Transmission Lines", 2nd ed., ch. 7,
-not re-read). With terminations that are symmetric between the lines (each end: a resistor
-R_g from each line to ground and optionally R_b between the lines, i.e. a pi network) and the
-source in series with line 1's near-end R_g, the two modes decouple exactly: the even mode is a
-single line (Z_e, Td_e) between R_g's, driven by v_s/2; the odd mode a single line (Z_o, Td_o)
-between R_g || (R_b/2), driven by (v_s/2) (R_b/2)/(R_g + R_b/2). Each is solved exactly by
-``lattice.line_voltage_v``; V1 = V_e + V_o, V2 = V_e - V_o (``symmetric_pair_voltages``).
-The pi network R_g = Z_e, R_b = 2 Z_e Z_o / (Z_e - Z_o) realises the characteristic-impedance
-matrix (Hall, Hall & McCall sec. 3.8.1 "Pi termination network", pp. 65-66, title checked,
-text not re-read; derived here: the even mode sees R_g, the odd mode R_g || R_b/2 = Z_o).
+not re-read). With terminations that are symmetric between the lines the two modes decouple
+exactly, each a single line solved exactly by ``lattice.line_voltage_v``; V1 = V_e + V_o,
+V2 = V_e - V_o (``symmetric_pair_voltages``; derived here by superposing the excitations
+(v_s/2, v_s/2) and (v_s/2, -v_s/2)):
+  - pi network (a resistor R_g from each line to ground, R_b between the lines), source in
+    series with line 1's R_g: even mode (Z_e, Td_e) between R_g's, driven by v_s/2; odd mode
+    (Z_o, Td_o) between R_g || (R_b/2), driven by (v_s/2) (R_b/2)/(R_g + R_b/2);
+  - T network (R_s in series with each line, joined to ground through a common R_sh), source
+    in series with line 1's R_s: even mode between R_s + 2 R_sh, odd mode between R_s, both
+    driven by v_s/2.
+Either network realises the characteristic-impedance matrix: pi R_g = Z_e, R_b = 2 Z_e Z_o /
+(Z_e - Z_o); T R_s = Z_o, R_sh = (Z_e - Z_o)/2 (Hall, Hall & McCall secs. 3.8.1 "Pi
+termination network", p. 65, and 3.8.2 "T termination network", p. 66: titles and pages
+checked, text not re-read; the values follow from the mode resistances above). The source
+topology matters: behind the matched T the launch is (v_s/2, 0), so a homogeneous pair shows no
+victim voltage at either end; with the source in one leg of the matched pi, R_b injects
+(1 - Z_o/Z_e) v_s/4 into the victim at launch, for any dielectric.
 For a HOMOGENEOUS pair terminated at all four ports in Z0 = sqrt(Z_e Z_o) (no R_b), the
 near-end victim voltage over 0 < t < 2 Td for a step is exactly k/(1 + sqrt(1 - k^2)) V_A with
 k = (Z_e - Z_o)/(Z_e + Z_o) and V_A = v_s/2, and the far-end victim voltage is exactly 0: the
@@ -201,11 +209,16 @@ def homogeneous_next_plateau(k: float) -> float:
 
 @dataclass(frozen=True)
 class PiTermination:
-    """Termination network at one end of a symmetric pair: ``r_ground_ohm`` from each line to
-    ground (0 allowed; math.inf = open), ``r_between_ohm`` between the lines (math.inf = none)."""
+    """Pi network at one end of a symmetric pair: ``r_ground_ohm`` R_g from each line to ground
+    (0 allowed; math.inf = open), ``r_between_ohm`` R_b between the lines (math.inf = none).
+    As the source end, the source EMF is in series with line 1's R_g (a one-leg source)."""
 
     r_ground_ohm: float
     r_between_ohm: float = math.inf
+
+    def even_ohm(self) -> float:
+        """Resistance the even mode sees: R_g (no current in R_b)."""
+        return self.r_ground_ohm
 
     def odd_ohm(self) -> float:
         """Resistance the odd mode sees: R_g || (R_b / 2)."""
@@ -216,16 +229,64 @@ class PiTermination:
             return half
         return rg * half / (rg + half) if rg + half > 0 else 0.0
 
+    def odd_source_scale(self) -> float:
+        """Odd-mode Thevenin EMF per volt of the (v_s/2) odd excitation: (R_b/2)/(R_g + R_b/2)."""
+        if math.isinf(self.r_ground_ohm):
+            raise ValueError("a source in an open R_g leg launches nothing")
+        half = self.r_between_ohm / 2.0
+        return 1.0 if math.isinf(half) else half / (self.r_ground_ohm + half)
+
+
+@dataclass(frozen=True)
+class TTermination:
+    """T network at one end of a symmetric pair: ``r_series_ohm`` R_s in series with each line,
+    joined at a node that goes to ground through ``r_shunt_ohm`` R_sh (0: each line through R_s
+    to ground; math.inf: no shunt, the lines meet only through 2 R_s). As the source end, the
+    source EMF is in series with line 1's R_s, i.e. a Thevenin source behind the network."""
+
+    r_series_ohm: float
+    r_shunt_ohm: float = 0.0
+
+    def even_ohm(self) -> float:
+        """Resistance the even mode sees: R_s + 2 R_sh (both line currents flow in R_sh)."""
+        return self.r_series_ohm + 2.0 * self.r_shunt_ohm
+
+    def odd_ohm(self) -> float:
+        """Resistance the odd mode sees: R_s (no current in R_sh)."""
+        return self.r_series_ohm
+
+    def odd_source_scale(self) -> float:
+        """1: both modes see the source's v_s/2 unscaled."""
+        if math.isinf(self.r_series_ohm):
+            raise ValueError("a source behind an open series arm launches nothing")
+        return 1.0
+
+
+Termination = PiTermination | TTermination
+
 
 def matched_pi_termination(l_h_per_m, c_f_per_m) -> PiTermination:
     """The pi network realising the characteristic-impedance matrix of a symmetric pair:
-    R_g = Z_e, R_b = 2 Z_e Z_o / (Z_e - Z_o) (math.inf when Z_e = Z_o). Matches both modes."""
+    R_g = Z_e, R_b = 2 Z_e Z_o / (Z_e - Z_o) (math.inf when Z_e = Z_o). Matches both modes.
+    Hall, Hall & McCall sec. 3.8.1 (title checked, text not re-read); derived in the module
+    docstring."""
     m = symmetric_pair(l_h_per_m, c_f_per_m)
     ze, zo = m.z_even_ohm, m.z_odd_ohm
     rb = math.inf if ze == zo else 2.0 * ze * zo / (ze - zo)
     if rb < 0:
         raise ValueError("Z_e < Z_o: no passive pi realisation")
     return PiTermination(r_ground_ohm=ze, r_between_ohm=rb)
+
+
+def matched_t_termination(l_h_per_m, c_f_per_m) -> TTermination:
+    """The T network realising the characteristic-impedance matrix of a symmetric pair:
+    R_s = Z_o, R_sh = (Z_e - Z_o)/2 (even mode: Z_o + 2 R_sh = Z_e; odd mode: Z_o). Hall, Hall
+    & McCall sec. 3.8.2 "T termination network", p. 66 (title checked, text not re-read)."""
+    m = symmetric_pair(l_h_per_m, c_f_per_m)
+    ze, zo = m.z_even_ohm, m.z_odd_ohm
+    if ze < zo:
+        raise ValueError("Z_e < Z_o: no passive T realisation")
+    return TTermination(r_series_ohm=zo, r_shunt_ohm=(ze - zo) / 2.0)
 
 
 @dataclass(frozen=True)
@@ -240,25 +301,25 @@ class PairVoltages:
 
 
 def symmetric_pair_voltages(t_s, *, l_h_per_m, c_f_per_m, length_m: float, source: lattice.Ramp,
-                            near: PiTermination, far: PiTermination) -> PairVoltages:
-    """Exact voltages of a lossless symmetric pair with symmetric pi terminations at both ends,
-    driven by ``source`` (EMF) in series with line 1's near-end R_g (line 2's near-end R_g goes
-    to ground). Even/odd decomposition into two exact lattice solutions (module docstring); the
-    pair starts in its DC steady state with the source at ``source.v0_v``."""
+                            near: Termination, far: Termination) -> PairVoltages:
+    """Exact voltages of a lossless symmetric pair with a symmetric termination network (pi or
+    T) at each end, driven by ``source`` (EMF) in line 1's leg of the near-end network (pi: in
+    series with line 1's R_g; T: in series with line 1's R_s). Even/odd decomposition into two
+    exact lattice solutions (module docstring); the pair starts in its DC steady state with the
+    source at ``source.v0_v``. Note: with the one-leg pi source, R_b couples the source directly
+    into the victim (a matched pi gives the victim (1 - Z_o/Z_e) v_s/4 at launch even for a
+    homogeneous pair); with the T source the launch is [v_s/2, 0] for a matched network."""
     if not length_m > 0:
         raise ValueError("length_m must be > 0")
-    if math.isinf(near.r_ground_ohm):
-        raise ValueError("the near-end ground resistors carry the source: they must be finite")
     m = symmetric_pair(l_h_per_m, c_f_per_m)
     half = lattice.Ramp(v0_v=source.v0_v / 2, v1_v=source.v1_v / 2, t0_s=source.t0_s, rise_s=source.rise_s)
-    rb2 = near.r_between_ohm / 2.0
-    odd_scale = 1.0 if math.isinf(rb2) else rb2 / (near.r_ground_ohm + rb2)
+    odd_scale = near.odd_source_scale()
     odd_src = lattice.Ramp(v0_v=half.v0_v * odd_scale, v1_v=half.v1_v * odd_scale, t0_s=source.t0_s,
                            rise_s=source.rise_s)
     out = {}
     for pos in (0.0, 1.0):
         ve = lattice.line_voltage_v(t_s, z0_ohm=m.z_even_ohm, delay_s=length_m / m.v_even_m_per_s,
-                                    rs_ohm=near.r_ground_ohm, rl_ohm=far.r_ground_ohm, source=half,
+                                    rs_ohm=near.even_ohm(), rl_ohm=far.even_ohm(), source=half,
                                     position=pos)
         vo = lattice.line_voltage_v(t_s, z0_ohm=m.z_odd_ohm, delay_s=length_m / m.v_odd_m_per_s,
                                     rs_ohm=near.odd_ohm(), rl_ohm=far.odd_ohm(), source=odd_src,

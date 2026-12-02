@@ -98,9 +98,10 @@ def test_cohn_single_matches_loo_reference_values(w, b, er, printed):
 
 
 def test_cohn_single_pozar_design_example():
-    """Pozar, "Microwave Engineering" (4th ed.), Example 3.5 (recalled, not re-read): a 50 ohm
-    stripline with b = 0.32 cm, eps_r = 2.20 needs W = 0.266 cm by Pozar's approximate design
-    formula, which he states is within about 1 % of the exact result. Exact Cohn at that width:
+    """D. M. Pozar, "Microwave Engineering", worked stripline design example (recalled, not
+    re-read; edition and example number not checked): a 50 ohm stripline with b = 0.32 cm,
+    eps_r = 2.20 needs W = 0.266 cm by Pozar's approximate design formula, which he states is
+    within about 1 % of the exact result. Exact Cohn at that width:
     49.92 ohm (-0.17 %), inside that 1 %."""
     assert cf.cohn_stripline_z0_ohm(2.66, 3.2, 2.2) == approx(50.0, rel=0.01)
 
@@ -159,10 +160,21 @@ def test_hj_matches_loo_v5(u, printed):
     assert _printed(cf.hammerstad_jensen_microstrip(u * 0.12, 0.12, 3.9).z0_ohm, printed, 3)
 
 
+@pytest.mark.parametrize(("u", "solver_dom1", "solver_dom2"),
+                         [(0.5, 100.440, 100.465), (1.0, 74.822, 74.846), (2.0, 51.349, 51.374)])
+def test_hj_vs_loo_field_solver_within_hj_accuracy(u, solver_dom1, solver_dom2):
+    """Physics check independent of the shared Qucs transcription: HJ (T = 0, H 0.12, eps_r 3.9)
+    against LoO's field-solver column of row V5 (domain 1 and 2) within HJ's stated 0.2 %.
+    LoO records -0.073 % ... -0.025 %."""
+    z = cf.hammerstad_jensen_microstrip(u * 0.12, 0.12, 3.9).z0_ohm
+    assert z == approx(solver_dom1, rel=2e-3) and z == approx(solver_dom2, rel=2e-3)
+
+
 def test_hj_pozar_design_example():
-    """Pozar, "Microwave Engineering" (4th ed.), Example 3.7 (recalled, not re-read): 50 ohm on
-    d = 0.127 cm, eps_r 2.20 gives W/d = 3.081, eps_e = 1.87 with Pozar's simpler Hammerstad-type
-    formulas (a different approximation from HJ 1980). HJ at W/d = 3.081: 50.02 ohm, eps_eff
+    """D. M. Pozar, "Microwave Engineering", worked microstrip design example (recalled, not
+    re-read; edition and example number not checked): 50 ohm on d = 0.127 cm, eps_r 2.20 gives
+    W/d = 3.081, eps_e = 1.87 with Pozar's simpler Hammerstad-type formulas (a different
+    approximation from HJ 1980). HJ at W/d = 3.081: 50.02 ohm, eps_eff
     1.881 (+0.6 %). Two published approximations agreeing within 1 %: a sanity check only."""
     r = cf.hammerstad_jensen_microstrip(3.081 * 1.27, 1.27, 2.2)
     assert r.z0_ohm == approx(50.0, rel=0.01)
@@ -208,6 +220,22 @@ def test_kj_matches_loo_v6(u, g, z_even, z_odd):
     assert _printed(c.z_even_ohm, z_even, 3) and _printed(c.z_odd_ohm, z_odd, 3)
 
 
+_V6_SOLVER = [  # LoO row V6 field-solver columns: (W/H, S/H, Z_even, Z_odd), 3 decimals
+    (0.5, 0.5, 126.519, 72.617), (0.5, 1, 115.798, 84.639), (0.5, 2, 106.934, 93.919),
+    (1, 0.5, 91.309, 55.926), (1, 1, 85.154, 63.797), (1, 2, 79.600, 69.981),
+    (2, 0.5, 59.926, 40.580), (2, 1, 57.123, 44.878), (2, 2, 54.331, 48.264),
+]
+
+
+@pytest.mark.parametrize(("u", "g", "z_even", "z_odd"), _V6_SOLVER)
+def test_kj_vs_loo_field_solver_within_kj_accuracy(u, g, z_even, z_odd):
+    """Physics check independent of the shared Qucs transcription: KJ static Z against LoO's
+    field-solver columns of row V6 within KJ's stated 0.6 % (static impedances, inside its
+    validity range). LoO records -0.341 % ... +0.307 %."""
+    c = cf.kirschning_jansen_coupled_microstrip(u * 0.12, g * 0.12, 0.12, 3.9)
+    assert c.z_even_ohm == approx(z_even, rel=6e-3) and c.z_odd_ohm == approx(z_odd, rel=6e-3)
+
+
 def test_kj_tends_to_hj_single_line_at_wide_gap():
     """Wide-gap behaviour: KJ was fitted to reduce to the HJ single line as g -> infinity. At the
     edge of its validity (g = 10, W/H 1, eps_r 3.9) the physical coupling is far below 0.1 %, so
@@ -231,6 +259,22 @@ def test_cpw_infinite_substrate_matches_loo_v11_and_is_exact():
     r = cf.cpw_infinite_substrate(0.2, 0.1, 4.0)
     assert _printed(r.z0_ohm, 76.2009, 4)
     assert r.eps_eff == 2.5
+
+
+def test_cpw_formulas_vs_loo_field_solver():
+    """Physics check independent of the shared transcription: the exact infinite-substrate CPW
+    against LoO's field solver on an 8 mm substrate (row V11, domain 1: 76.2938 ohm, eps_eff
+    2.5035) within LoO's 0.3 % acceptance; the finite-substrate CPW and CPWG formulas (no
+    accuracy stated) against LoO's solver for the three row-V12 cases with h >= 0.2 mm within a
+    1 % band, labelled as a recorded band, not an accuracy (LoO records -0.54 % ... +0.03 %;
+    at h = 0.1 mm the formulas are 1.7 % off and are not checked here)."""
+    r = cf.cpw_infinite_substrate(0.2, 0.1, 4.0)
+    assert r.z0_ohm == approx(76.2938, rel=3e-3) and r.eps_eff == approx(2.5035, rel=3e-3)
+    for (w, g, h, er), z_cpw, z_cpwg in (((0.20, 0.10, 0.20, 4.4), 76.233, 61.467),
+                                         ((0.20, 0.15, 0.30, 4.0), 87.945, 75.810),
+                                         ((0.30, 0.10, 0.50, 3.9), 69.355, 64.937)):
+        assert cf.cpw_finite_substrate(w, g, h, er).z0_ohm == approx(z_cpw, rel=1e-2)
+        assert cf.cpwg(w, g, h, er).z0_ohm == approx(z_cpwg, rel=1e-2)
 
 
 _V12 = [  # LoO rows V12a / V12b: (W, G, h, eps_r, CPW formula Z0, CPWG formula Z0), 3 decimals
@@ -631,11 +675,52 @@ def test_pi_termination_matches_both_modes():
         assert v[0] == approx(v[1], rel=1e-12, abs=1e-15)
 
 
+def test_matched_t_termination_gives_a_clean_launch():
+    """Behind the matched T network (R_s = Zo, R_sh = (Ze - Zo)/2; HHM sec. 3.8.2) the launch is
+    (v_s/2, 0): a homogeneous pair (k = 0.2) shows 0 on the victim at both ends at all times,
+    and an inhomogeneous pair (kL 0.15, kC 0.05) shows 0 at the near end and exactly
+    (v_s/4) [r(t - Te) - r(t - To)] at the far end (r: the source ramp), to 1e-12."""
+    v = 1.5e8
+    c = np.array([[100e-12, -20e-12], [-20e-12, 100e-12]])
+    for ell, cap in ((np.linalg.inv(c) / v ** 2, c), _pair(0.15, 0.05)):
+        m = xt.symmetric_pair(ell, cap)
+        tt = xt.matched_t_termination(ell, cap)
+        assert tt.even_ohm() == approx(m.z_even_ohm, rel=1e-12)
+        assert tt.odd_ohm() == approx(m.z_odd_ohm, rel=1e-12)
+        length, vs = 0.1, 2.0
+        src = lattice.Ramp(0.0, vs, 20e-12, 50e-12)
+        te, to = length / m.v_even_m_per_s, length / m.v_odd_m_per_s
+        t = np.linspace(0.0, 4 * max(te, to), 4001)
+        p = xt.symmetric_pair_voltages(t, l_h_per_m=ell, c_f_per_m=cap, length_m=length, source=src,
+                                       near=tt, far=tt)
+        assert p.near_1_v == approx(src(t) / 2, rel=1e-12, abs=1e-12)
+        assert np.max(np.abs(p.near_2_v)) < 1e-12 * vs
+        assert p.far_2_v == approx((src(t - te) - src(t - to)) / 4, rel=1e-12, abs=1e-12 * vs)
+
+
+def test_matched_pi_with_one_leg_source_couples_through_r_between():
+    """The one-leg pi source (EMF in series with line 1's R_g, matched pi, HHM sec. 3.8.1): R_b
+    puts (1 - Zo/Ze) v_s/4 on the victim at launch, even for a homogeneous pair, where the line
+    itself adds no far-end crosstalk. k = 0.2 (Ze 83.33, Zo 55.56 ohm): 0.08333 V per volt at
+    both ends, to 1e-12. This is source-network coupling, not FEXT."""
+    v = 1.5e8
+    c = np.array([[100e-12, -20e-12], [-20e-12, 100e-12]])
+    ell = np.linalg.inv(c) / v ** 2
+    m = xt.symmetric_pair(ell, c)
+    pi = xt.matched_pi_termination(ell, c)
+    t = np.array([0.5, 1.5, 3.5]) * 0.1 / v
+    p = xt.symmetric_pair_voltages(t, l_h_per_m=ell, c_f_per_m=c, length_m=0.1, source=lattice.step(1.0),
+                                   near=pi, far=pi)
+    want = (1 - m.z_odd_ohm / m.z_even_ohm) / 4
+    assert p.near_2_v == approx(want, rel=1e-12)
+    assert p.far_2_v[1:] == approx(want, rel=1e-12) and p.far_2_v[0] == 0.0
+
+
 def test_pair_dc_state_matches_nodal_analysis():
     """Independent check of the even/odd split (incl. the odd-mode Thevenin scaling): with
-    mismatched pi networks, the late-time voltages equal a two-node DC nodal analysis of the
-    resistor network (lines as wires; near: R_g 30, R_b 200, source 1 V in line 1's leg; far:
-    R_g 80, R_b 500) to 1e-9."""
+    mismatched networks, the late-time voltages equal a DC nodal analysis of the resistor
+    network (lines as wires) to 1e-9. Pi: near R_g 30, R_b 200, source 1 V in line 1's leg;
+    far R_g 80, R_b 500. T: near R_s 30, R_sh 20, source in line 1's arm; far R_s 60, R_sh 15."""
     ell, c = _pair(0.1, 0.06)
     near, far = xt.PiTermination(30.0, 200.0), xt.PiTermination(80.0, 500.0)
     p = xt.symmetric_pair_voltages(np.array([200e-9]), l_h_per_m=ell, c_f_per_m=c, length_m=0.1,
@@ -644,6 +729,19 @@ def test_pair_dc_state_matches_nodal_analysis():
     g_b = 1 / 200 + 1 / 500
     y = np.array([[g_g + g_b, -g_b], [-g_b, g_g + g_b]])
     v1, v2 = np.linalg.solve(y, [1.0 / 30, 0.0])
+    for got, want in ((p.near_1_v, v1), (p.far_1_v, v1), (p.near_2_v, v2), (p.far_2_v, v2)):
+        assert float(got[0]) == approx(want, rel=1e-9)
+    # T networks: near R_s 30, R_sh 20 (source 1 V in line 1's arm); far R_s 60, R_sh 15.
+    # Unknowns (V1, V2, near node, far node); KCL with the EMF in the branch near node -> line 1.
+    rsn, rshn, rsf, rshf = 30.0, 20.0, 60.0, 15.0
+    p = xt.symmetric_pair_voltages(np.array([200e-9]), l_h_per_m=ell, c_f_per_m=c, length_m=0.1,
+                                   source=lattice.step(1.0), near=xt.TTermination(rsn, rshn),
+                                   far=xt.TTermination(rsf, rshf))
+    a = np.array([[1 / rsn + 1 / rsf, 0, -1 / rsn, -1 / rsf],
+                  [0, 1 / rsn + 1 / rsf, -1 / rsn, -1 / rsf],
+                  [-1 / rsn, -1 / rsn, 2 / rsn + 1 / rshn, 0],
+                  [-1 / rsf, -1 / rsf, 0, 2 / rsf + 1 / rshf]])
+    v1, v2, _, _ = np.linalg.solve(a, [1.0 / rsn, 0.0, -1.0 / rsn, 0.0])
     for got, want in ((p.near_1_v, v1), (p.far_1_v, v1), (p.near_2_v, v2), (p.far_2_v, v2)):
         assert float(got[0]) == approx(want, rel=1e-9)
 
