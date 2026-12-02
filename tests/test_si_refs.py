@@ -642,7 +642,7 @@ def test_weak_coupling_formulas_are_the_small_coupling_limit():
 def test_next_unsaturated_short_line():
     """Short line (2 Td < tr): the weak NEXT peak is Kb V_A 2 Td / tr. Exact even/odd solution,
     kL = 0.02, kC = 0.01, 10 mm, 400 ps ramp: the near-end victim peak agrees within (kL + kC)^2
-    relative."""
+    relative. Measured: 0.0025 V both, relative difference -2.3e-11."""
     ell, c = _pair(0.02, 0.01)
     length, tr = 0.01, 400e-12
     m = xt.symmetric_pair(ell, c)
