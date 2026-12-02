@@ -46,8 +46,10 @@ Method.
 - Reliability: the estimate is reliable only when both orders were measured on three distinct levels
   and are not below the floor 0.5, and the reference is not weak. Otherwise (two levels; levels not
   monotone and convergent; identical levels, i.e. a size field that does not refine the mesh where the
-  field is; an order below 0.5; a weak reference) the value shown is a lower bound, the result is never
-  "within target", and a warning says why.
+  field is; a finest pair of levels growing by less than ×2 in nodes, i.e. a size field that barely
+  controls the mesh, whose "order" is re-meshing noise; an order below 0.5; a weak reference; a
+  conductor with no reference) the value shown is a lower bound, the result is never "within target",
+  and a warning says why. An untrusted order also takes the level floor (below).
 - Domain check: the box clearance to the signal copper doubled on every side; reference copper and
   dielectric bands reaching the box wall are continued straight to the new wall (the cut already
   assumes they continue beyond the box: the 0 V wall stands in for them), bands outside the box are
@@ -55,9 +57,10 @@ Method.
   (h_far fixed, so only the domain changes). Not the coarsest level: there the two meshes' different
   node layouts near the copper changed C by up to ~0.1 % (a T = 0 microstrip, 12 mm clearance: +0.09 %
   against −0.005 % at h), at 2h by ~0.02 %. Copper drawn beyond the old box keeps its drawn extent. The
-  box delta δ1 is ½(δC + δC0) of the change. When neither C nor C0 changed by more than the target, the
-  truncation error is δ1 / (1 − 2^-2) (dipole decay: E(R) − E(2R) = ¾·E(R)). Above it, the far field is
-  measured instead of assumed (Task 0.3b review I2 ruling): a second doubling gives δ2 and the decay ratio
+  box delta δ1 is ½(δC + δC0) of the change. When δ1 is at the noise level (≤ 0.05 %, a fixed threshold
+  independent of the target), the truncation error is δ1 / (1 − 2^-2) (dipole decay: E(R) − E(2R) =
+  ¾·E(R)). Above it, the far field is measured instead of assumed (Task 0.3b review I2 and re-review R1
+  rulings): a second doubling gives δ2 and the decay ratio
   r = δ2/δ1, and the truncation error of the returned (original-box) values is δ1 + δ2 + the geometric
   tail δ2·r/(1 − r) = δ1 + δ2/(1 − r) (r = ¼, a dipole: 4/3·δ1 as above). r ≥ ½, slower than the R^-1
   of a half-plane edge: a weak reference (a plane that does not reach the walls, an island: the field
@@ -129,11 +132,23 @@ LEVEL_FLOOR_FACTOR = 1.0
 #: Successive levels whose matrices differ by less than this (relative, every excitation) count as the
 #: same: the size field did not refine the mesh where the field is, so they say nothing about the error.
 SAME_LEVEL_REL = 1e-12
+#: The least node growth from the 2h to the finest level for a trusted order. A 2× finer size field in
+#: 2-D multiplies the nodes by about 4 where the size field controls the mesh (every default gate case:
+#: ≥ ×3.09 on that pair; meshes whose "measured" order was noise: ×1.10-1.30, Task 0.3b re-review N1).
+#: Below ×2, the geometric mean of no refinement (×1) and full refinement (×4), the levels are mostly
+#: the same elements re-meshed: their changes are not convergence, and the order is not trusted.
+MIN_NODE_GROWTH = 2.0
 #: The domain check's clearance factor (spec A3: "box ×2").
 BOX_FACTOR = 2.0
 #: The decay exponent of the truncation error with the box clearance (a 2-D dipole far field), used when
-#: one doubling changes C and C0 by no more than the target.
+#: the first doubling's change is not resolved.
 TRUNCATION_DECAY = 2.0
+#: The second doubling runs, and the box changes' decay ratio is judged, when the first doubling's
+#: ½(δC + δC0) exceeds this (%): one tenth of the default target, above the box check's own noise on the
+#: 2h mesh (~0.02 %, see the module docstring); below it the change is noise-level and the dipole factor
+#: is used. Fixed, independent of the user's target (Task 0.3b re-review R1: a second doubling for every
+#: section cost +36 % per single microstrip section, above the 30 % allowed, so this trigger instead).
+TRUNCATION_RESOLVED_PCT = 0.05
 #: A measured decay ratio of the box changes (second doubling / first) at or above this is slower than
 #: R^-1 (a half-plane edge's): a weak reference, whose Z0 depends on copper outside the window, and no
 #: reliable truncation estimate (Task 0.3b review I2 ruling).
@@ -150,8 +165,8 @@ ORDER_DECLARED = "declared"
 
 @dataclass(frozen=True)
 class ErrorControl:
-    """Options of the error control. ``target_error_pct``: above it the result carries a warning (and a
-    box ×2 change of C or C0 above it triggers a second doubling); ``levels``: 3 (4h, 2h, h: the order
+    """Options of the error control. ``target_error_pct``: above it the result carries a warning (it
+    sets nothing else: not the domain check, not the "no reference" rule); ``levels``: 3 (4h, 2h, h: the order
     is measured) or 2 (2h, h: ``declared_order`` is used, and the estimate is not reliable);
     ``declared_order``: the order for two levels or for levels with no measurable order."""
     target_error_pct: float = DEFAULT_TARGET_ERROR_PCT
@@ -192,10 +207,10 @@ class DomainCheck:
     ``delta_c_self_pct``: per signal conductor |ΔC_ii| / C_ii (%); ``box_charge_share``: per signal
     conductor, the box's share of its charge returning on the references (fraction, finest level);
     ``truncation_error_pct``: the estimated truncation error of the reported values (%). When the first
-    doubling changed C or C0 by more than the target, a second one: ``box_2`` (None: not done), its
-    changes ``delta_c_2_pct`` / ``delta_c0_2_pct`` against the first enlarged box, ``delta_2_pct`` =
-    ½(δC + δC0) of them, ``decay_ratio`` = delta_2 / the first doubling's ½(δC + δC0), and
-    ``weak_reference``: the ratio is at or above :data:`WEAK_REFERENCE_DECAY_RATIO`."""
+    doubling's ½(δC + δC0) exceeds :data:`TRUNCATION_RESOLVED_PCT`, a second one: ``box_2`` (None: not
+    done), its changes ``delta_c_2_pct`` / ``delta_c0_2_pct`` against the first enlarged box,
+    ``delta_2_pct`` = ½(δC + δC0) of them, ``decay_ratio`` = delta_2 / the first doubling's ½(δC + δC0),
+    and ``weak_reference``: the ratio is at or above :data:`WEAK_REFERENCE_DECAY_RATIO`."""
     box: DomainBox
     settings: MeshSettings
     delta_c_pct: float
@@ -235,10 +250,11 @@ class Extraction:
     mode (C and L alone: see ``c_extrapolation``, ``c0_extrapolation`` and ``domain``);
     ``box_delta_pct``: the box ×2 change, ½(δC + δC0); ``estimate_reliable``: False when the order could
     not be measured (two levels, levels not monotone and convergent or identical, an order below the
-    floor) or the reference is weak: the estimate is then a lower bound, said in ``warnings``;
+    floor, levels that barely refine) or the reference is weak or missing: the estimate is then a lower
+    bound, said in ``warnings``;
     ``within_target``: reliable AND estimate ≤ ``target_error_pct``. ``levels``: the solves, coarsest
-    first; ``box_check`` / ``box_check_2``: the enlarged-box solves (on the 2h level's mesh; the second
-    None when not done)."""
+    first; ``box_check`` / ``box_check_2``: the enlarged-box solves (box ×2 and ×4, on the 2h level's
+    mesh; the second None when not done)."""
     names: Tuple[str, ...]
     nets: Tuple[Optional[str], ...]
     c_f_per_m: np.ndarray
@@ -420,10 +436,12 @@ def _continued(c: Conductor, old: DomainBox, new: DomainBox) -> Conductor:
     """Reference copper in the enlarged box. Copper drawn beyond the old box keeps its drawn extent
     (clipped to the new box); copper ENDING on an old wall is taken to continue (the old 0 V wall stood in
     for it): a polygon straight to the new walls where its outline runs on the old wall (the corner too
-    when both walls meeting there are continued), a segment along its own line from an end on the old
-    wall to the new box's boundary. Copper away from the walls is returned as is. A polygon running on a
-    wall where the drawn copper also goes beyond it over part of that stretch only is continued as drawn
-    there (not detected per sub-stretch)."""
+    when both walls meeting there are continued), a segment along its own line from an end where it
+    leaves the old box through a wall to the new box's boundary. A segment lying along a wall keeps its
+    drawn ends, and, having no thickness, is not continued across the wall either (a polygon there is).
+    Copper away from the walls is returned as is. A polygon running on a wall where the drawn copper also
+    goes beyond it over part of that stretch only is continued as drawn there (not detected per
+    sub-stretch)."""
     poly, lines = _copper(c)
     box = shapely.box(old.x0_mm, old.z0_mm, old.x1_mm, old.z1_mm)
     whole = shapely.union_all([poly, *lines])
@@ -469,9 +487,17 @@ def _continued(c: Conductor, old: DomainBox, new: DomainBox) -> Conductor:
         (x0, z0), (x1, z1) = line.coords[0], line.coords[-1]
         length = math.hypot(x1 - x0, z1 - z0)
         for end, other in (((x0, z0), (x1, z1)), ((x1, z1), (x0, z0))):
-            if length <= 0 or box.exterior.distance(shapely.Point(end)) > WALL_MM:
-                continue                        # not ending on the old wall: drawn extent only
+            if length <= 0:
+                continue
             d = ((end[0] - other[0]) / length, (end[1] - other[1]) / length)
+            # continued only where the segment leaves the box through the wall its end is on (a segment
+            # lying along a wall keeps its drawn ends: re-review N3)
+            leaves = ((abs(end[0] - old.x0_mm) <= WALL_MM and d[0] < -WALL_MM)
+                      or (abs(end[0] - old.x1_mm) <= WALL_MM and d[0] > WALL_MM)
+                      or (abs(end[1] - old.z0_mm) <= WALL_MM and d[1] < -WALL_MM)
+                      or (abs(end[1] - old.z1_mm) <= WALL_MM and d[1] > WALL_MM))
+            if not leaves or box.exterior.distance(shapely.Point(end)) > WALL_MM:
+                continue                        # not leaving through the old wall: drawn extent only
             t = _ray_to_box(end, d, new)
             if t > WALL_MM:
                 shapes.append(SegmentShape(end, (end[0] + t * d[0], end[1] + t * d[1])))
@@ -591,8 +617,9 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
     box_res_2 = None
     second: Dict[str, object] = {}
     weak = False
-    if 100.0 * max(d_c, d_c0) > target:
-        # a second doubling measures how fast the box changes decay (Task 0.3b review I2 ruling)
+    if box_delta > TRUNCATION_RESOLVED_PCT:
+        # a resolved first change: a second doubling measures how fast the box changes decay (Task 0.3b
+        # review I2; re-review R1: a fixed trigger, independent of the user's target)
         big_2 = enlarged(big)
         box_res_2 = solve(big_2, base.settings)
         d2_c = _relative_change(box_res_2.c_f_per_m - box_res.c_f_per_m, box_res.c_f_per_m, "C")
@@ -606,21 +633,33 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
         second = dict(box_2=big_2.box, delta_c_2_pct=100.0 * d2_c, delta_c0_2_pct=100.0 * d2_c0,
                       delta_2_pct=delta_2, decay_ratio=ratio, weak_reference=weak)
     else:
+        # a noise-level change: no decay to measure; a dipole tail
         trunc = box_delta / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY)
     t_box = time.perf_counter()
     domain = DomainCheck(box=big.box, settings=base.settings, delta_c_pct=100.0 * d_c,
                          delta_c0_pct=100.0 * d_c0, delta_c_self_pct=tuple(float(100.0 * x) for x in d_self),
                          box_charge_share=tuple(float(x) for x in share), truncation_error_pct=trunc,
                          **second)
+    growth = levels[-1].mesh.nodes / levels[-2].mesh.nodes
+    barely = growth < MIN_NODE_GROWTH
+    if barely:                                  # the order rests on re-meshing, not convergence (N1)
+        c_info, c0_info = replace(c_info, reliable=False), replace(c0_info, reliable=False)
     disc = discretisation_error_pct(c_info, c0_info)
     estimate = disc + trunc
-    reliable = c_info.reliable and c0_info.reliable and not weak
-
     names = finest.names
     no_ref = tuple(n for n, sh in zip(names, share) if sh > NO_REFERENCE_BOX_SHARE)
+    reliable = c_info.reliable and c0_info.reliable and not weak and not no_ref
+
     solves = (*levels, box_res) + ((box_res_2,) if box_res_2 is not None else ())
     warnings = _unique(w for r in solves for w in r.warnings)
     warnings += [f"C: {w}" for w in c_info.warnings] + [f"C0: {w}" for w in c0_info.warnings]
+    if barely:
+        n = len(levels)
+        warnings.append(f"mesh levels {n - 1} and {n} (coarsest first) grow by only ×{growth:.3g} in nodes "
+                        f"({levels[-2].mesh.nodes} → {levels[-1].mesh.nodes}; a ×2 finer size field gives "
+                        f"about ×4, the trust threshold is ×{MIN_NODE_GROWTH:g}): the size field barely "
+                        "controls the mesh, the level changes are re-meshing, not convergence; the order is "
+                        "not trusted (level floor applied), no reliable error estimate")
     for k in range(len(levels) - 1):
         a, b = levels[k], levels[k + 1]
         if (max(c_info.level_changes_pct[k], c0_info.level_changes_pct[k]) <= 100.0 * SAME_LEVEL_REL
@@ -675,14 +714,17 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
                   if not _order_trusted(e)),
         f"domain check: box clearance to the signal copper ×{BOX_FACTOR:g}; copper drawn beyond the box kept "
         "as drawn; reference copper and dielectric bands ending on the box wall continued straight to the "
-        "new wall, bands outside the box dropped; solved on the 2h level's mesh settings",
-        f"truncation error: when the box ×{BOX_FACTOR:g} changes C and C0 by no more than the target, "
-        f"½(δC + δC0) of the change / (1 − {BOX_FACTOR:g}^-{TRUNCATION_DECAY:g}) (a far field decaying as a "
-        "2-D dipole's); above it, a second doubling, the decay ratio r of the two changes, and the changes "
+        "new wall (a reference segment only where it leaves through the wall: one lying along a wall keeps "
+        "its drawn ends), bands outside the box dropped; solved on the 2h level's mesh settings",
+        f"truncation error: when the box ×{BOX_FACTOR:g} change δ1 = ½(δC + δC0) is at the noise level "
+        f"(≤ {TRUNCATION_RESOLVED_PCT:g} %, independent of the target), δ1 / (1 − {BOX_FACTOR:g}^-"
+        f"{TRUNCATION_DECAY:g}) (a far field decaying as a 2-D dipole's); above it, a second doubling, the "
+        "decay ratio r of the two changes, and the changes "
         f"plus their geometric tail, δ1 + δ2/(1 − r); r ≥ {WEAK_REFERENCE_DECAY_RATIO:g}: a weak reference, "
         "no reliable estimate",
         "error_estimate_pct = discretisation + truncation; within the target only when the estimate is "
-        "reliable (a measured order on distinct levels, not below the floor; no weak reference)",
+        "reliable (a measured order on distinct levels, not below the floor, the finest pair growing by at "
+        f"least ×{MIN_NODE_GROWTH:g} in nodes; no weak reference; every conductor referenced)",
         f"no reference: the box takes more than {NO_REFERENCE_BOX_SHARE:g} of the conductor's return charge "
         "(against all the reference conductors together; independent of the target)",
     ]

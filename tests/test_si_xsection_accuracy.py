@@ -50,6 +50,8 @@ from coppernicus.engine.si.xsection import (
     SegmentShape,
 )
 from coppernicus.engine.si.xsection_accuracy import (
+    MIN_NODE_GROWTH,
+    TRUNCATION_RESOLVED_PCT,
     ErrorControl,
     discretisation_error_pct,
     enlarged,
@@ -316,8 +318,13 @@ def test_default_extraction_reports_its_parts():
     assert ex.discretisation_error_pct == pytest.approx(richardson_pct, rel=1e-12)    # measured: no floor
     assert ex.box_delta_pct == pytest.approx(0.5 * (ex.domain.delta_c_pct + ex.domain.delta_c0_pct),
                                              rel=1e-12)
-    assert ex.domain.box_2 is None and ex.box_check_2 is None       # the first doubling is within target
-    assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct / 0.75, rel=1e-12)
+    d = ex.domain                                   # a resolved first change: a second doubling (R1)
+    assert ex.box_delta_pct > TRUNCATION_RESOLVED_PCT
+    assert d.box_2 is not None and ex.box_check_2 is not None
+    assert d.decay_ratio == pytest.approx(d.delta_2_pct / ex.box_delta_pct, rel=1e-12)
+    assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct + d.delta_2_pct / (1 - d.decay_ratio),
+                                                    rel=1e-12)
+    assert ex.levels[-1].mesh.nodes >= MIN_NODE_GROWTH * ex.levels[-2].mesh.nodes
     assert ex.c_extrapolation.order_source == "measured" and 1.0 <= ex.c_extrapolation.order <= 2.0
     assert len(ex.c_extrapolation.level_changes_pct) == 2
     assert len(ex.levels) == 3
@@ -505,13 +512,70 @@ def test_coarse_symmetric_pair_keeps_its_modes():
     assert ex.pair is not None
 
 
-def test_isolated_trace_is_no_reference_whatever_the_target():
-    """The no-reference rule does not depend on the user's target (review M5): a large box, a 10 % target."""
+@pytest.mark.parametrize("target_pct", (10.0, 15.0, 30.0))
+def test_isolated_trace_is_no_reference_whatever_the_target(target_pct):
+    """The no-reference rule does not depend on the user's target (review M5), and a no-reference result is
+    never reliable nor within target (re-review N2): a large box, loose targets."""
     trace = Conductor("S", "signal", (PolygonShape.rectangle(-0.1, 0.1, 0.2, 0.235),))
     box = DomainBox(-100.0, 100.0, -100.0, 100.0)
     section = CrossSection((trace,), (DielectricBand(0.0, 0.2, 4.3),), box)
-    ex = extract(section, control=ErrorControl(target_error_pct=10.0))
+    ex = extract(section, control=ErrorControl(target_error_pct=target_pct))
     assert ex.no_reference == ("S",) and ex.z0_ohm is None
+    assert not ex.estimate_reliable and not ex.within_target
+
+
+def test_levels_that_barely_refine_are_not_reliable():
+    """Re-review N1: on this mesh a ×2 finer size field adds only ~10 % nodes (1279 / 1413 / 1581): the
+    level changes are re-meshing, not convergence, and the "measured" order near 2 is noise. The finest
+    pair growing by less than MIN_NODE_GROWTH makes the order untrusted: not reliable, the level floor
+    applied, the levels named."""
+    case = next(c for c in loo.RECTANGLE_EXTRA if c.quantity == "z0")          # V1 In5 SE 0.135
+    ex = extract(_loo_section(case), MeshSettings(h_near_mm=0.005, grading=0.6))
+    nodes = [r.mesh.nodes for r in ex.levels]
+    print(f"barely refining levels: nodes {nodes}, orders {ex.c_extrapolation.measured_order}/"
+          f"{ex.c0_extrapolation.measured_order}, estimate {ex.error_estimate_pct:.3g} %, Z0 {ex.z0_ohm:.4f} "
+          f"vs LoO {case.z_ohm}")
+    assert nodes[-1] < MIN_NODE_GROWTH * nodes[-2]
+    assert not ex.estimate_reliable and not ex.within_target
+    assert not ex.c_extrapolation.reliable and not ex.c0_extrapolation.reliable
+    assert ex.discretisation_error_pct >= _level_floor_pct(ex) * (1 - 1e-12)
+    assert any("levels 2 and 3" in w and "nodes" in w for w in ex.warnings)
+
+
+def test_weak_reference_under_a_loose_target_is_still_weak():
+    """Re-review R1: the second doubling does not depend on the user's target. The review's case: a 1 mm
+    air trace over a 1 mm plane, 12 mm clearance, a 5 % target (it used to be "within target")."""
+    ex = extract(_over_narrow_plane(1.0, 12.0, None), control=ErrorControl(target_error_pct=5.0))
+    print(f"weak reference, 5 % target: estimate {ex.error_estimate_pct:.3g} %, ratio "
+          f"{ex.domain.decay_ratio}")
+    assert ex.no_reference == () and ex.domain.weak_reference
+    assert not ex.estimate_reliable and not ex.within_target
+    assert any("weak reference" in w for w in ex.warnings)
+
+
+def test_reference_segment_lying_along_a_wall_keeps_its_drawn_end():
+    """Re-review N3: a segment lying along the box wall is not continued along the wall past its drawn end
+    (only an end where the segment leaves the box through a wall is continued)."""
+    trace = Conductor("S", "signal", (PolygonShape.rectangle(-0.15, 0.15, 0.2, 0.235),))
+    for x0, x1 in ((-1.0, 1.0), (-5.0, 1.0)):
+        plane = Conductor("GND", "reference", (SegmentShape((x0, 0.0), (x1, 0.0)),))
+        sec = CrossSection((plane, trace), (DielectricBand(0.0, 0.2, 4.3),), DomainBox(-3.0, 3.0, 0.0, 3.0))
+        big = enlarged(sec)
+        gnd = next(c for c in big.conductors if c.name == "GND")
+        lines = shapely.union_all([shapely.LineString([s.a_mm, s.b_mm]) for s in gnd.shapes])
+        lo = max(x0, big.box.x0_mm)
+        assert lines.bounds == pytest.approx((lo, 0.0, x1, 0.0), abs=1e-12), (x0, x1)
+
+
+def test_noise_level_box_change_keeps_the_dipole_factor():
+    """A stripline's walls decay exponentially: the first doubling's change is at the box check's noise
+    (not above TRUNCATION_RESOLVED_PCT), so no second doubling runs, no decay is judged (a noise ratio
+    could not tell a weak reference), and the dipole factor applies."""
+    ex = _extract(_cohn_single(0.2))
+    assert ex.box_delta_pct <= TRUNCATION_RESOLVED_PCT
+    assert ex.domain.box_2 is None and ex.box_check_2 is None and ex.domain.decay_ratio is None
+    assert not ex.domain.weak_reference and ex.estimate_reliable
+    assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct / 0.75, rel=1e-12)
 
 
 def test_homogeneous_identity_survives_the_extrapolation():
