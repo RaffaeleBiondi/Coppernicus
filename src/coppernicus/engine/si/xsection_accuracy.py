@@ -23,38 +23,55 @@ Method.
 - Richardson extrapolation (L. F. Richardson, Phil. Trans. R. Soc. A 210 (1911) 307-357): with values
   v(4h), v(2h), v(h), the observed order p = log2((v(2h) − v(4h)) / (v(h) − v(2h))) (P. J. Roache,
   Annu. Rev. Fluid Mech. 29 (1997) 123-160, the "observed order"), measured on the trace of the matrix
-  (the sum of the self-capacitances: each an energy, monotone), clipped to the P1 range; then, element
-  by element, v = v(h) + (v(h) − v(2h)) / (2^p − 1). C and C0 each get their own order; C_tand takes C's
+  (the sum of the self-capacitances: each an energy, monotone), floored at 0.5 and clipped at the P1
+  ceiling 2 (never raised to the P1 range: a lower order is a larger correction); then, element by
+  element, v = v(h) + (v(h) − v(2h)) / (2^p − 1). C and C0 each get their own order; C_tand takes C's
   (it is the same field energy, weighted by tanδ: a homogeneous C_tand = tanδ·C stays exact). Levels
-  not monotone and convergent, or two levels only: the declared order on the two finest, and the
-  result says which. L = μ0ε0·C0⁻¹ of the extrapolated C0.
+  not monotone and convergent, identical levels, or two levels only: the declared order on the two
+  finest, and the result says which. L = μ0ε0·C0⁻¹ of the extrapolated C0.
 - What the estimate bounds: the impedance Z0 = √(L/C) = 1/(c0·√(C·C0)) and the delay √(L·C) =
   √(C/C0)/c0 of every mode. A mode's C and C0 are vᵀCv and vᵀC0v (v its excitation vector), so if
   every vᵀCv is known within δC and every vᵀC0v within δC0 (relative), Z0 and the delay are known
   within ½(δC + δC0) to first order. δ of a matrix change ΔC is the largest |vᵀΔCv| / vᵀCv over every
   v: the largest |generalized eigenvalue| of ΔC against C, which covers every mode of a coupled group
   (even and odd alike). C and L on their own can err by up to δC and δC0, reported separately.
-- Discretisation error: ½(δC + δC0) of the Richardson corrections, finest mesh → extrapolated. It is
-  the finest mesh's estimated error: in the asymptotic range an upper estimate of the extrapolated
-  values' error (conservative).
+- Discretisation error: the larger of ½(δC + δC0) of the Richardson corrections (finest mesh →
+  extrapolated: the finest mesh's estimated error) and the level floor, ½(max d_C + max d_C0) of the
+  changes between successive levels (safety factor 1; Task 0.3b review ruling (b)). In the asymptotic
+  range the floor sets it, about 2^p·(2^p − 1) times the correction: a deliberately conservative
+  estimate of the extrapolated values' error, which survives levels that are not asymptotic.
+- Reliability: the estimate is reliable only when both orders were measured on three distinct levels
+  and are not below the floor 0.5, and the reference is not weak. Otherwise (two levels; levels not
+  monotone and convergent; identical levels, i.e. a size field that does not refine the mesh where the
+  field is; an order below 0.5; a weak reference) the value shown is a lower bound, the result is never
+  "within target", and a warning says why.
 - Domain check: the box clearance to the signal copper doubled on every side; reference copper and
   dielectric bands reaching the box wall are continued straight to the new wall (the cut already
   assumes they continue beyond the box: the 0 V wall stands in for them), bands outside the box are
   dropped; solved on the 2h level's resolved settings, the base box at 2h being one of the levels
   (h_far fixed, so only the domain changes). Not the coarsest level: there the two meshes' different
   node layouts near the copper changed C by up to ~0.1 % (a T = 0 microstrip, 12 mm clearance: +0.09 %
-  against −0.005 % at h), at 2h by ~0.02 %. The box delta is ½(δC + δC0) of the change; the truncation
-  error is estimated as box delta / (1 − 2^-2) (dipole decay: E(R) − E(2R) = ¾·E(R)).
+  against −0.005 % at h), at 2h by ~0.02 %. Copper drawn beyond the old box keeps its drawn extent. The
+  box delta δ1 is ½(δC + δC0) of the change. When neither C nor C0 changed by more than the target, the
+  truncation error is δ1 / (1 − 2^-2) (dipole decay: E(R) − E(2R) = ¾·E(R)). Above it, the far field is
+  measured instead of assumed (Task 0.3b review I2 ruling): a second doubling gives δ2 and the decay ratio
+  r = δ2/δ1, and the truncation error of the returned (original-box) values is δ1 + δ2 + the geometric
+  tail δ2·r/(1 − r) = δ1 + δ2/(1 − r) (r = ¼, a dipole: 4/3·δ1 as above). r ≥ ½, slower than the R^-1
+  of a half-plane edge: a weak reference (a plane that does not reach the walls, an island: the field
+  returning to infinity decays as 1/ln R): the impedance depends on copper outside the window, the
+  truncation shown is δ1 + δ2 (a lower bound), and the estimate is not reliable.
 - Estimate: error_estimate_pct = discretisation + truncation; above the target (option, default
-  0.5 %, spec A3) the result carries a warning.
-- "No reference" (spec A9): a signal conductor whose self-capacitance C_ii changes by more than the
-  target when the box is enlarged (the brief's criterion) AND whose largest return-charge share is on
-  the box (``c_to_reference_f_per_m``: the box takes more of its charge than any real reference). The
-  second condition tells a missing reference from a box that is merely too close to a real one: the
-  latter keeps its Z0 and gets the truncation warning. A no-reference conductor gets no Z0.
-- Impedances: one signal conductor: Z0 = √(L/C), εeff = C/C0. Two, symmetric within the target: the
-  even and odd modes of the symmetrised pair (Z = √(L_mode/C_mode), Zdiff = 2·Z_odd, Zcommon =
-  Z_even/2). More conductors or an asymmetric pair: the matrices only.
+  0.5 %, spec A3), or not reliable, the result carries a warning and is not "within target".
+- "No reference" (spec A9): a signal conductor whose return charge goes more than half to the box
+  (``c_to_reference_f_per_m``: the box against all the reference conductors together), a threshold
+  independent of the error target. Such a box is the conductor's main 0 V conductor, so enlarging it
+  changes C_ii strongly (the brief's symptom, reported as ``delta_c_self_pct``); a box merely too close
+  to a real reference takes a smaller share, keeps the Z0 and gets the truncation warning. A
+  no-reference conductor gets no Z0.
+- Impedances: one signal conductor: Z0 = √(L/C), εeff = C/C0. Two, symmetric within the estimated
+  discretisation error (an asymmetry the mesh's own cannot be told from): the even and odd modes of the
+  symmetrised pair (Z = √(L_mode/C_mode), Zdiff = 2·Z_odd, Zcommon = Z_even/2). More conductors or an
+  asymmetric pair: the matrices only.
 """
 
 from __future__ import annotations
@@ -70,6 +87,7 @@ from scipy.constants import epsilon_0, mu_0
 from scipy.linalg import LinAlgError, eigh
 
 from coppernicus.engine.si.xsection import (
+    ASYMMETRY_WARN,
     ROLE_SIGNAL,
     TOUCH_MM,
     Conductor,
@@ -93,10 +111,32 @@ P1_ORDER_RANGE = (1.0, 2.0)
 #: The order used when it is not measured: the knife edge's, the lowest of the P1 range (the largest
 #: correction, so the largest error estimate).
 DEFAULT_DECLARED_ORDER = 1.0
+#: The orders a measured order is kept within: floored at 0.5, never raised to the P1 range (a lower
+#: order means a larger correction; Task 0.3b review ruling (c)), clipped at the P1 ceiling 2 (lowering
+#: it is the conservative direction). Below the floor the levels are taken as pre-asymptotic: the floored
+#: order is used, and the estimate is not reliable.
+ORDER_FLOOR = 0.5
+ORDER_CEILING = P1_ORDER_RANGE[1]
+#: The discretisation estimate is never below this factor × the largest change between successive mesh
+#: levels, ½(max d_C + max d_C0) (ruling (b) of the Task 0.3b review; a safety factor of 1). In the
+#: asymptotic range this floor, not the Richardson correction, sets the estimate: it is the coarse pair's
+#: change, ~2^p·(2^p − 1) times the correction (about 9× at p 1.8).
+LEVEL_FLOOR_FACTOR = 1.0
+#: Successive levels whose matrices differ by less than this (relative, every excitation) count as the
+#: same: the size field did not refine the mesh where the field is, so they say nothing about the error.
+SAME_LEVEL_REL = 1e-12
 #: The domain check's clearance factor (spec A3: "box ×2").
 BOX_FACTOR = 2.0
-#: The decay exponent of the truncation error with the box clearance (a 2-D dipole far field).
+#: The decay exponent of the truncation error with the box clearance (a 2-D dipole far field), used when
+#: one doubling changes C and C0 by no more than the target.
 TRUNCATION_DECAY = 2.0
+#: A measured decay ratio of the box changes (second doubling / first) at or above this is slower than
+#: R^-1 (a half-plane edge's): a weak reference, whose Z0 depends on copper outside the window, and no
+#: reliable truncation estimate (Task 0.3b review I2 ruling).
+WEAK_REFERENCE_DECAY_RATIO = 0.5
+#: A signal conductor whose return charge goes more than this share to the artificial box (against all
+#: the reference conductors together) has no reference. Independent of the error target.
+NO_REFERENCE_BOX_SHARE = 0.5
 #: Copper within this distance (mm) of the box wall counts as reaching it (the solver's touch distance).
 WALL_MM = TOUCH_MM
 
@@ -107,9 +147,9 @@ ORDER_DECLARED = "declared"
 @dataclass(frozen=True)
 class ErrorControl:
     """Options of the error control. ``target_error_pct``: above it the result carries a warning (and a
-    box ×2 change of C_ii above it is the "no reference" criterion); ``levels``: 3 (4h, 2h, h: the order
-    is measured) or 2 (2h, h: ``declared_order`` is used); ``declared_order``: the order for two levels
-    or for levels with no measurable order."""
+    box ×2 change of C or C0 above it triggers a second doubling); ``levels``: 3 (4h, 2h, h: the order
+    is measured) or 2 (2h, h: ``declared_order`` is used, and the estimate is not reliable);
+    ``declared_order``: the order for two levels or for levels with no measurable order."""
     target_error_pct: float = DEFAULT_TARGET_ERROR_PCT
     levels: int = 3
     declared_order: float = DEFAULT_DECLARED_ORDER
@@ -126,13 +166,18 @@ class ErrorControl:
 @dataclass(frozen=True)
 class Extrapolation:
     """How one matrix was extrapolated. ``order``: the order used; ``order_source``: "measured" (three
-    monotone levels; clipped to the P1 range) or "declared"; ``measured_order``: the raw observed order
-    (None: two levels, or levels with no measurable order); ``correction_pct``: the Richardson
-    correction finest → extrapolated, the largest over every excitation (%); ``warnings``."""
+    monotone, convergent levels; floored at :data:`ORDER_FLOOR`, clipped at :data:`ORDER_CEILING`) or
+    "declared"; ``measured_order``: the raw observed order (None: two levels, or levels with no
+    measurable order); ``correction_pct``: the Richardson correction finest → extrapolated, the largest
+    over every excitation (%); ``level_changes_pct``: the change between successive levels, coarsest
+    pair first, relative to the finer one, the largest over every excitation (%); ``reliable``: the
+    order was measured on distinct levels and is not below the floor; ``warnings``."""
     order: float
     order_source: str
     measured_order: Optional[float]
     correction_pct: float
+    level_changes_pct: Tuple[float, ...] = ()
+    reliable: bool = False
     warnings: Tuple[str, ...] = ()
 
 
@@ -142,7 +187,11 @@ class DomainCheck:
     ``delta_c_pct`` / ``delta_c0_pct``: the change of C / C0, the largest over every excitation (%);
     ``delta_c_self_pct``: per signal conductor |ΔC_ii| / C_ii (%); ``box_charge_share``: per signal
     conductor, the box's share of its charge returning on the references (fraction, finest level);
-    ``truncation_error_pct``: the estimated truncation error of the reported values (%)."""
+    ``truncation_error_pct``: the estimated truncation error of the reported values (%). When the first
+    doubling changed C or C0 by more than the target, a second one: ``box_2`` (None: not done), its
+    changes ``delta_c_2_pct`` / ``delta_c0_2_pct`` against the first enlarged box, ``delta_2_pct`` =
+    ½(δC + δC0) of them, ``decay_ratio`` = delta_2 / the first doubling's ½(δC + δC0), and
+    ``weak_reference``: the ratio is at or above :data:`WEAK_REFERENCE_DECAY_RATIO`."""
     box: DomainBox
     settings: MeshSettings
     delta_c_pct: float
@@ -150,6 +199,12 @@ class DomainCheck:
     delta_c_self_pct: Tuple[float, ...]
     box_charge_share: Tuple[float, ...]
     truncation_error_pct: float
+    box_2: Optional[DomainBox] = None
+    delta_c_2_pct: Optional[float] = None
+    delta_c0_2_pct: Optional[float] = None
+    delta_2_pct: Optional[float] = None
+    decay_ratio: Optional[float] = None
+    weak_reference: bool = False
 
 
 @dataclass(frozen=True)
@@ -174,9 +229,12 @@ class Extraction:
     and are no line model). ``error_estimate_pct`` = ``discretisation_error_pct`` +
     ``truncation_error_pct``: the estimated relative error of the impedance and the delay of every
     mode (C and L alone: see ``c_extrapolation``, ``c0_extrapolation`` and ``domain``);
-    ``box_delta_pct``: the box ×2 change, ½(δC + δC0); ``within_target``: estimate ≤
-    ``target_error_pct``. ``levels``: the solves, coarsest first; ``box_check``: the enlarged-box solve
-    (on the 2h level's mesh)."""
+    ``box_delta_pct``: the box ×2 change, ½(δC + δC0); ``estimate_reliable``: False when the order could
+    not be measured (two levels, levels not monotone and convergent or identical, an order below the
+    floor) or the reference is weak: the estimate is then a lower bound, said in ``warnings``;
+    ``within_target``: reliable AND estimate ≤ ``target_error_pct``. ``levels``: the solves, coarsest
+    first; ``box_check`` / ``box_check_2``: the enlarged-box solves (on the 2h level's mesh; the second
+    None when not done)."""
     names: Tuple[str, ...]
     nets: Tuple[Optional[str], ...]
     c_f_per_m: np.ndarray
@@ -191,6 +249,7 @@ class Extraction:
     truncation_error_pct: float
     box_delta_pct: float
     target_error_pct: float
+    estimate_reliable: bool
     within_target: bool
     c_extrapolation: Extrapolation
     c0_extrapolation: Extrapolation
@@ -198,6 +257,7 @@ class Extraction:
     no_reference: Tuple[str, ...]
     levels: Tuple[CrossSectionResult, ...]
     box_check: CrossSectionResult
+    box_check_2: Optional[CrossSectionResult]
     timing_s: Dict[str, float]
     assumptions: Tuple[str, ...]
     warnings: Tuple[str, ...]
@@ -227,10 +287,11 @@ def richardson(values: Sequence[np.ndarray], *, declared_order: float = DEFAULT_
     """Extrapolate symmetric positive-definite matrices (capacitances) computed on meshes whose size
     field shrinks by ``ratio`` from one level to the next (coarsest first) to h → 0.
 
-    Three levels: the order is measured on the traces (see the module docstring) and clipped to
-    :data:`P1_ORDER_RANGE`, with a warning when clipped; levels whose trace is not monotone and
-    convergent fall back to ``declared_order`` on the two finest, with a warning. Two levels:
-    ``declared_order``. Returns the extrapolated matrix and how it was obtained."""
+    Three levels: the order is measured on the traces (see the module docstring), floored at
+    :data:`ORDER_FLOOR` (below it: not reliable) and clipped at :data:`ORDER_CEILING`, with a warning
+    either way; levels that are identical, or whose trace is not monotone and convergent, fall back to
+    ``declared_order`` on the two finest, not reliable, with a warning. Two levels: ``declared_order``,
+    not reliable (the order is not measured). Returns the extrapolated matrix and how it was obtained."""
     mats = [np.asarray(v, dtype=float) for v in values]
     if len(mats) not in (2, 3):
         raise ValueError(f"richardson takes 2 or 3 mesh levels, not {len(mats)}")
@@ -239,26 +300,43 @@ def richardson(values: Sequence[np.ndarray], *, declared_order: float = DEFAULT_
     if not (math.isfinite(declared_order) and declared_order > 0):
         raise ValueError(f"declared_order must be > 0, not {declared_order!r}")
     warnings: List[str] = []
+    changes = tuple(_relative_change(mats[k + 1] - mats[k], mats[k + 1], "a mesh level")
+                    for k in range(len(mats) - 1))
     measured = None
-    order, source = declared_order, ORDER_DECLARED
-    if len(mats) == 3:
+    order, source, reliable = declared_order, ORDER_DECLARED, False
+    same = [k for k, d in enumerate(changes) if d <= SAME_LEVEL_REL]
+    if same:
+        warnings.append("mesh levels " + ", ".join(f"{k + 1} and {k + 2}" for k in same) + " (coarsest "
+                        "first) give the same matrix: refining the size field did not change the mesh where "
+                        "the field is (h_near_mm too coarse for the geometry); no measured order, no "
+                        f"reliable error estimate; the declared order {declared_order:g} is used on the two "
+                        "finest")
+    elif len(mats) == 3:
         s = [float(np.trace(m)) for m in mats]
         d1, d2 = s[1] - s[0], s[2] - s[1]
         if d1 * d2 > 0 and abs(d2) < abs(d1):
             measured = math.log(d1 / d2) / math.log(ratio)
-            lo, hi = P1_ORDER_RANGE
-            order, source = min(max(measured, lo), hi), ORDER_MEASURED
-            if order != measured:
-                warnings.append(f"measured order {measured:.3g} outside the P1 range [{lo:g}, {hi:g}] "
+            order, source = min(max(measured, ORDER_FLOOR), ORDER_CEILING), ORDER_MEASURED
+            reliable = measured >= ORDER_FLOOR
+            if measured < ORDER_FLOOR:
+                warnings.append(f"measured order {measured:.3g} below {ORDER_FLOOR:g} (pre-asymptotic mesh "
+                                f"levels): floored at {order:g}; no reliable error estimate")
+            elif measured > ORDER_CEILING:
+                warnings.append(f"measured order {measured:.3g} above the P1 ceiling {ORDER_CEILING:g} "
                                 f"(pre-asymptotic mesh levels): clipped to {order:g}")
         else:
             warnings.append(f"mesh levels not monotone and convergent (traces {s[0]:.6g}, {s[1]:.6g}, "
-                            f"{s[2]:.6g}): no measured order; the declared order {declared_order:g} is used "
-                            "on the two finest levels")
+                            f"{s[2]:.6g}): no measured order, no reliable error estimate; the declared order "
+                            f"{declared_order:g} is used on the two finest levels")
+    else:
+        warnings.append(f"two mesh levels: the order is declared ({declared_order:g}), not measured: no "
+                        "reliable error estimate")
     ext = _extrapolate(mats, order, ratio)
     corr = _relative_change(ext - mats[-1], ext, "the extrapolated matrix")
     return ext, Extrapolation(order=float(order), order_source=source, measured_order=measured,
-                              correction_pct=100.0 * corr, warnings=tuple(warnings))
+                              correction_pct=100.0 * corr,
+                              level_changes_pct=tuple(float(100.0 * d) for d in changes),
+                              reliable=reliable, warnings=tuple(warnings))
 
 
 # ---- the enlarged domain ----------------------------------------------------------------------------------
@@ -306,53 +384,76 @@ def _wall_contacts(poly, wall: str, box: DomainBox) -> List[Tuple[float, float]]
     return _merge(spans)
 
 
+def _ray_to_box(p: Tuple[float, float], d: Tuple[float, float], box: DomainBox) -> float:
+    """The distance from p (inside the box) along the unit direction d to the box's boundary."""
+    ts = []
+    for v, dv, lo, hi in ((p[0], d[0], box.x0_mm, box.x1_mm), (p[1], d[1], box.z0_mm, box.z1_mm)):
+        if dv > 0:
+            ts.append((hi - v) / dv)
+        elif dv < 0:
+            ts.append((lo - v) / dv)
+    return max(0.0, min(ts)) if ts else 0.0
+
+
 def _continued(c: Conductor, old: DomainBox, new: DomainBox) -> Conductor:
-    """Reference copper clipped to the old box, continued straight from where it reaches the old box's
-    walls to the new box's walls (corners included). Copper away from the walls is returned as is."""
+    """Reference copper in the enlarged box. Copper drawn beyond the old box keeps its drawn extent
+    (clipped to the new box); copper ENDING on an old wall is taken to continue (the old 0 V wall stood in
+    for it): a polygon straight to the new walls where its outline runs on the old wall (the corner too
+    when both walls meeting there are continued), a segment along its own line from an end on the old
+    wall to the new box's boundary. Copper away from the walls is returned as is. A polygon running on a
+    wall where the drawn copper also goes beyond it over part of that stretch only is continued as drawn
+    there (not detected per sub-stretch)."""
     poly, lines = _copper(c)
     box = shapely.box(old.x0_mm, old.z0_mm, old.x1_mm, old.z1_mm)
     whole = shapely.union_all([poly, *lines])
     if shapely.distance(box.exterior, whole) > WALL_MM and shapely.contains_properly(box, whole):
         return c
+    new_box = shapely.box(new.x0_mm, new.z0_mm, new.x1_mm, new.z1_mm)
+    pieces = [g for g in _parts(poly.intersection(new_box)) if g.geom_type == "Polygon"]
     clipped = shapely.union_all([g for g in _parts(poly.intersection(box)) if g.geom_type == "Polygon"]
                                 or [shapely.Polygon()])
-    shapes: List[object] = []
-    for g in _parts(clipped):
-        shapes.append(PolygonShape(tuple(g.exterior.coords)[:-1],
-                                   tuple(tuple(r.coords)[:-1] for r in g.interiors)))
     if not clipped.is_empty:
-        contact = {w: _wall_contacts(clipped, w, old) for w in ("left", "right", "bottom", "top")}
-        for a, b in contact["left"]:
-            shapes.append(PolygonShape.rectangle(new.x0_mm, old.x0_mm, a, b))
-        for a, b in contact["right"]:
-            shapes.append(PolygonShape.rectangle(old.x1_mm, new.x1_mm, a, b))
-        for a, b in contact["bottom"]:
-            shapes.append(PolygonShape.rectangle(a, b, new.z0_mm, old.z0_mm))
-        for a, b in contact["top"]:
-            shapes.append(PolygonShape.rectangle(a, b, old.z1_mm, new.z1_mm))
+        rects = {"left": lambda a, b: (new.x0_mm, old.x0_mm, a, b),
+                 "right": lambda a, b: (old.x1_mm, new.x1_mm, a, b),
+                 "bottom": lambda a, b: (a, b, new.z0_mm, old.z0_mm),
+                 "top": lambda a, b: (a, b, old.z1_mm, new.z1_mm)}
+        continued: Dict[str, List[Tuple[float, float]]] = {}
+        for wall, rect in rects.items():
+            continued[wall] = []
+            for a, b in _wall_contacts(clipped, wall, old):
+                r = rect(a, b)
+                if poly.intersection(shapely.box(r[0], r[2], r[1], r[3])).area > WALL_MM ** 2:
+                    continue                    # drawn beyond the old wall: its drawn extent is in pieces
+                pieces.append(shapely.box(r[0], r[2], r[1], r[3]))
+                continued[wall].append((a, b))
         corners = ((("left", "bottom"), (new.x0_mm, old.x0_mm, new.z0_mm, old.z0_mm)),
                    (("right", "bottom"), (old.x1_mm, new.x1_mm, new.z0_mm, old.z0_mm)),
                    (("left", "top"), (new.x0_mm, old.x0_mm, old.z1_mm, new.z1_mm)),
                    (("right", "top"), (old.x1_mm, new.x1_mm, old.z1_mm, new.z1_mm)))
         at = {"left": old.x0_mm, "right": old.x1_mm, "bottom": old.z0_mm, "top": old.z1_mm}
-        for (side, end), rect in corners:
-            # the corner is in the contact along both walls meeting there
-            if (any(a <= at[end] + WALL_MM and b >= at[end] - WALL_MM for a, b in contact[side])
-                    and any(a <= at[side] + WALL_MM and b >= at[side] - WALL_MM for a, b in contact[end])):
-                shapes.append(PolygonShape.rectangle(*rect))
+        for (side, end), (x0, x1, z0, z1) in corners:
+            # the corner is in the continued contact along both walls meeting there
+            if (any(a <= at[end] + WALL_MM and b >= at[end] - WALL_MM for a, b in continued[side])
+                    and any(a <= at[side] + WALL_MM and b >= at[side] - WALL_MM for a, b in continued[end])):
+                pieces.append(shapely.box(x0, z0, x1, z1))
+    shapes: List[object] = []
+    for g in _parts(shapely.union_all(pieces)) if pieces else ():
+        if g.geom_type == "Polygon":
+            shapes.append(PolygonShape(tuple(g.exterior.coords)[:-1],
+                                       tuple(tuple(r.coords)[:-1] for r in g.interiors)))
     for line in lines:
-        for g in _parts(line.intersection(box)):
-            if g.geom_type != "LineString" or g.length <= 0:
-                continue
-            ends = (g.coords[0], g.coords[-1])
-            shapes.append(SegmentShape(*ends))
-            for x, z in ends:
-                nx = (new.x0_mm if abs(x - old.x0_mm) <= WALL_MM else
-                      new.x1_mm if abs(x - old.x1_mm) <= WALL_MM else x)
-                nz = (new.z0_mm if abs(z - old.z0_mm) <= WALL_MM else
-                      new.z1_mm if abs(z - old.z1_mm) <= WALL_MM else z)
-                if (nx, nz) != (x, z):
-                    shapes.append(SegmentShape((x, z), (nx, nz)))
+        for g in _parts(line.intersection(new_box)):
+            if g.geom_type == "LineString" and g.length > 0:
+                shapes.append(SegmentShape(g.coords[0], g.coords[-1]))
+        (x0, z0), (x1, z1) = line.coords[0], line.coords[-1]
+        length = math.hypot(x1 - x0, z1 - z0)
+        for end, other in (((x0, z0), (x1, z1)), ((x1, z1), (x0, z0))):
+            if length <= 0 or box.exterior.distance(shapely.Point(end)) > WALL_MM:
+                continue                        # not ending on the old wall: drawn extent only
+            d = ((end[0] - other[0]) / length, (end[1] - other[1]) / length)
+            t = _ray_to_box(end, d, new)
+            if t > WALL_MM:
+                shapes.append(SegmentShape(end, (end[0] + t * d[0], end[1] + t * d[1])))
     return Conductor(c.name, c.role, tuple(shapes), c.net)
 
 
@@ -460,34 +561,69 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
     big = enlarged(section)
     base = levels[-2]                                       # the 2h level (see the module docstring)
     box_res = solve(big, base.settings)
-    t_box = time.perf_counter()
     d_c = _relative_change(box_res.c_f_per_m - base.c_f_per_m, base.c_f_per_m, "C")
     d_c0 = _relative_change(box_res.c0_f_per_m - base.c0_f_per_m, base.c0_f_per_m, "C0")
     d_self = np.abs(np.diag(box_res.c_f_per_m) / np.diag(base.c_f_per_m) - 1.0)
     to_ref = finest.c_to_reference_f_per_m                  # (N, references + box), the box last
     share = to_ref[:, -1] / to_ref.sum(axis=1)
-    if to_ref.shape[1] > 1:
-        box_main = to_ref[:, -1] >= to_ref[:, :-1].max(axis=1)
-    else:                                                   # no reference conductor at all
-        box_main = np.ones(len(share), dtype=bool)
     box_delta = 50.0 * (d_c + d_c0)
-    trunc = box_delta / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY)
+    box_res_2 = None
+    second: Dict[str, object] = {}
+    weak = False
+    if 100.0 * max(d_c, d_c0) > target:
+        # a second doubling measures how fast the box changes decay (Task 0.3b review I2 ruling)
+        big_2 = enlarged(big)
+        box_res_2 = solve(big_2, base.settings)
+        d2_c = _relative_change(box_res_2.c_f_per_m - box_res.c_f_per_m, box_res.c_f_per_m, "C")
+        d2_c0 = _relative_change(box_res_2.c0_f_per_m - box_res.c0_f_per_m, box_res.c0_f_per_m, "C0")
+        delta_2 = 50.0 * (d2_c + d2_c0)
+        ratio = delta_2 / box_delta
+        weak = ratio >= WEAK_REFERENCE_DECAY_RATIO
+        # the result is the original box's: its truncation is the measured changes plus their geometric tail
+        # δ2·r/(1 − r); weak (r ≥ ½): the measured changes alone, a lower bound
+        trunc = box_delta + (delta_2 if weak else delta_2 / (1.0 - ratio))
+        second = dict(box_2=big_2.box, delta_c_2_pct=100.0 * d2_c, delta_c0_2_pct=100.0 * d2_c0,
+                      delta_2_pct=delta_2, decay_ratio=ratio, weak_reference=weak)
+    else:
+        trunc = box_delta / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY)
+    t_box = time.perf_counter()
     domain = DomainCheck(box=big.box, settings=base.settings, delta_c_pct=100.0 * d_c,
                          delta_c0_pct=100.0 * d_c0, delta_c_self_pct=tuple(float(100.0 * x) for x in d_self),
-                         box_charge_share=tuple(float(x) for x in share), truncation_error_pct=trunc)
-    disc = 0.5 * (c_info.correction_pct + c0_info.correction_pct)
+                         box_charge_share=tuple(float(x) for x in share), truncation_error_pct=trunc,
+                         **second)
+    richardson_pct = 0.5 * (c_info.correction_pct + c0_info.correction_pct)
+    level_floor = LEVEL_FLOOR_FACTOR * 0.5 * (max(c_info.level_changes_pct) + max(c0_info.level_changes_pct))
+    disc = max(richardson_pct, level_floor)
     estimate = disc + trunc
+    reliable = c_info.reliable and c0_info.reliable and not weak
 
     names = finest.names
-    no_ref = tuple(n for n, d, m in zip(names, d_self, box_main) if 100.0 * d > target and m)
-    warnings = _unique(w for r in (*levels, box_res) for w in r.warnings)
+    no_ref = tuple(n for n, sh in zip(names, share) if sh > NO_REFERENCE_BOX_SHARE)
+    solves = (*levels, box_res) + ((box_res_2,) if box_res_2 is not None else ())
+    warnings = _unique(w for r in solves for w in r.warnings)
     warnings += [f"C: {w}" for w in c_info.warnings] + [f"C0: {w}" for w in c0_info.warnings]
+    for k in range(len(levels) - 1):
+        a, b = levels[k], levels[k + 1]
+        if (max(c_info.level_changes_pct[k], c0_info.level_changes_pct[k]) <= 100.0 * SAME_LEVEL_REL
+                and (a.mesh.nodes, a.mesh.triangles) == (b.mesh.nodes, b.mesh.triangles)):
+            warnings.append(f"mesh levels {k + 1} and {k + 2} are the same mesh ({a.mesh.nodes} nodes, "
+                            f"{a.mesh.triangles} triangles): the size field does not control it")
     for n, d, sh in zip(names, d_self, share):
         if n in no_ref:
             warnings.append(f"no reference for {n!r}: the artificial domain box is its reference (it takes "
-                            f"{100 * sh:.3g} % of the return charge, more than any reference conductor, and "
-                            f"enlarging the box ×{BOX_FACTOR:g} changes its C by {100 * d:.3g} %, above the "
-                            f"{target:g} % target): no Z0; give the section its reference copper")
+                            f"{100 * sh:.3g} % of the return charge, more than all the reference conductors "
+                            f"together; enlarging the box ×{BOX_FACTOR:g} changes its C by {100 * d:.3g} %): "
+                            "no Z0; give the section its reference copper")
+    if weak:
+        warnings.append(f"weak reference: the box changes decay by only {second['decay_ratio']:.3g} per "
+                        f"doubling ({box_delta:.3g} %, then {second['delta_2_pct']:.3g} %), slower than "
+                        "R^-1: "
+                        "the impedance depends on copper outside the window (the reference does not hold the "
+                        f"return field); no reliable error estimate (the truncation {trunc:.3g} % is the "
+                        "measured change only, a lower bound)")
+    if not reliable:
+        warnings.append(f"no reliable error estimate: the {estimate:.3g} % shown is a lower bound "
+                        "(see the warnings above); not within the target")
     if estimate > target:
         cause = ("the domain truncation dominates: enlarge the box" if trunc >= disc else
                  "the discretisation dominates: refine the mesh (a smaller h_near_mm)")
@@ -497,7 +633,7 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
     def order_note(what, e):
         if e.order_source == ORDER_DECLARED:
             return f"{what}: Richardson order declared {e.order:g}"
-        clipped = f", clipped to {e.order:g}" if e.order != e.measured_order else ""
+        clipped = f", used as {e.order:g}" if e.order != e.measured_order else ""
         return f"{what}: Richardson order measured {e.measured_order:.3g}{clipped}"
 
     hs = ", ".join(f"{r.settings.h_near_mm:.4g}" for r in levels)
@@ -506,22 +642,28 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
         f"{', ×'.join(f'{LEVEL_RATIO ** k:g}' for k in range(len(levels) - 1, -1, -1))} (h_near_mm {hs}); "
         "the finest is the given (or default) mesh",
         "Richardson extrapolation of C and C0 element by element, one order per matrix from its trace "
-        f"(measured with 3 levels, clipped to the P1 range [{P1_ORDER_RANGE[0]:g}, {P1_ORDER_RANGE[1]:g}]; "
-        "declared otherwise); C_tand with C's order; L = μ0ε0·C0⁻¹ of the extrapolated C0",
+        f"(measured with 3 levels, floored at {ORDER_FLOOR:g} and clipped at {ORDER_CEILING:g}; declared "
+        "otherwise); C_tand with C's order; L = μ0ε0·C0⁻¹ of the extrapolated C0",
         order_note("C", c_info), order_note("C0", c0_info),
         "error estimate: of the impedance and delay of every mode, to first order ½(δC + δC0), δ the "
         "largest relative change over every excitation (generalized eigenvalues); C or L alone may err "
         "by up to δC or δC0 (reported per matrix)",
-        "discretisation error = ½(δC + δC0) of the Richardson correction finest → extrapolated (the "
-        "finest mesh's estimated error: conservative for the extrapolated values)",
-        f"domain check: box clearance to the signal copper ×{BOX_FACTOR:g}; reference copper and dielectric "
-        "bands reaching the box wall continued straight to the new wall, bands outside the box dropped; "
-        "solved on the 2h level's mesh settings",
-        f"truncation error = ½(δC + δC0) of the box ×{BOX_FACTOR:g} change / "
-        f"(1 − {BOX_FACTOR:g}^-{TRUNCATION_DECAY:g}): a far field decaying as a 2-D dipole's",
-        "error_estimate_pct = discretisation + truncation",
-        f"no reference: C_ii changed by more than the {target:g} % target by the box ×{BOX_FACTOR:g} AND the "
-        "box takes the largest share of the conductor's return charge",
+        "discretisation error = the larger of ½(δC + δC0) of the Richardson correction finest → "
+        f"extrapolated and {LEVEL_FLOOR_FACTOR:g} × ½(max δC + max δC0) of the changes between successive "
+        "mesh levels (the level floor; it sets the estimate in the asymptotic range: conservative for the "
+        "extrapolated values)",
+        f"domain check: box clearance to the signal copper ×{BOX_FACTOR:g}; copper drawn beyond the box kept "
+        "as drawn; reference copper and dielectric bands ending on the box wall continued straight to the "
+        "new wall, bands outside the box dropped; solved on the 2h level's mesh settings",
+        f"truncation error: when the box ×{BOX_FACTOR:g} changes C and C0 by no more than the target, "
+        f"½(δC + δC0) of the change / (1 − {BOX_FACTOR:g}^-{TRUNCATION_DECAY:g}) (a far field decaying as a "
+        "2-D dipole's); above it, a second doubling, the decay ratio r of the two changes, and the changes "
+        f"plus their geometric tail, δ1 + δ2/(1 − r); r ≥ {WEAK_REFERENCE_DECAY_RATIO:g}: a weak reference, "
+        "no reliable estimate",
+        "error_estimate_pct = discretisation + truncation; within the target only when the estimate is "
+        "reliable (a measured order on distinct levels, not below the floor; no weak reference)",
+        f"no reference: the box takes more than {NO_REFERENCE_BOX_SHARE:g} of the conductor's return charge "
+        "(against all the reference conductors together; independent of the target)",
     ]
     z0 = eps_eff = None
     pair = None
@@ -532,14 +674,16 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
         eps_eff = c[0, 0] / c0[0, 0]
         assumptions.append("Z0 = √(L/C), εeff = C/C0 of the extrapolated matrices")
     elif len(names) == 2:
-        pair = pair_modes(c, c0, max_asymmetry_rel=target / 100.0)
+        # an asymmetry within the estimated discretisation error cannot be told from the mesh's own
+        tolerance = max(disc / 100.0, ASYMMETRY_WARN)
+        pair = pair_modes(c, c0, max_asymmetry_rel=tolerance)
         if pair is None:
-            assumptions.append(f"the pair is asymmetric by more than the {target:g} % target: no even/odd "
-                               "impedances (use the matrices)")
+            assumptions.append(f"the pair is asymmetric by more than the estimated discretisation error "
+                               f"({disc:.3g} %): no even/odd impedances (use the matrices)")
         else:
             assumptions.append(f"even/odd modes of the symmetrised pair (asymmetry "
-                               f"{pair.asymmetry_rel:.2g}): Z = √(L_mode/C_mode), Zdiff = 2·Z_odd, "
-                               "Zcommon = Z_even/2")
+                               f"{pair.asymmetry_rel:.2g}, within the estimated discretisation error "
+                               f"{disc:.3g} %): Z = √(L_mode/C_mode), Zdiff = 2·Z_odd, Zcommon = Z_even/2")
     else:
         assumptions.append(f"{len(names)} signal conductors: no scalar impedance (use the matrices)")
     t_end = time.perf_counter()
@@ -548,8 +692,9 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
         c_f_per_m=_frozen(c), c0_f_per_m=_frozen(c0), l_h_per_m=_frozen(ell), c_tand_f_per_m=_frozen(c_tand),
         z0_ohm=z0, eps_eff=eps_eff, pair=pair,
         error_estimate_pct=estimate, discretisation_error_pct=disc, truncation_error_pct=trunc,
-        box_delta_pct=box_delta, target_error_pct=target, within_target=estimate <= target,
+        box_delta_pct=box_delta, target_error_pct=target, estimate_reliable=reliable,
+        within_target=reliable and estimate <= target,
         c_extrapolation=c_info, c0_extrapolation=c0_info, domain=domain, no_reference=no_ref,
-        levels=levels, box_check=box_res,
+        levels=levels, box_check=box_res, box_check_2=box_res_2,
         timing_s={"levels_s": t_levels - t0, "box_check_s": t_box - t_box0, "total_s": t_end - t0},
         assumptions=tuple(assumptions), warnings=tuple(warnings))

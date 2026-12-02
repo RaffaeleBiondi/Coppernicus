@@ -16,7 +16,8 @@ extraction runs at the DEFAULT error control and mesh settings):
   reference: ≤ 0.5 % (a "diff" case is judged on Zdiff = 2 Z_odd, as the oracle defines it); also the
   two other mask- and trapezoid-free LordOfTheOhms rectangles (V1 In5 SE and diff, no FD reference)
   against their validated value, ≤ 0.5 % (coordinator's ruling: every such case);
-- honest estimate: on every Cohn case, ``error_estimate_pct`` ≥ 0.5 × the true error;
+- honest estimate: on every Cohn case, ``error_estimate_pct`` ≥ 0.5 × the true error, at the defaults
+  and (fix round 1) on the coarser h_near = w/30 where the order is measured;
 - an isolated trace with no plane: flagged "no reference", no Z0.
 
 Open lines (microstrip) are closed by the 0 V domain box. Its size here is a numerical choice made from
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 import functools
 import math
+from typing import Optional
 
 import numpy as np
 import pytest
@@ -115,7 +117,10 @@ def _open_microstrip(strips: tuple[tuple[str, float, float], ...]) -> CrossSecti
 def _loo_section(case: loo.Case) -> CrossSection:
     """A LordOfTheOhms case as a cut: its trace outline(s), its bands, the base plane (and the top plane
     of a stripline, or the coplanar grounds of a CPWG: one 0 V conductor, GND), in a box with
-    LordOfTheOhms' own extents (side walls at its x, the open top at its grounded far boundary)."""
+    LordOfTheOhms' own extents (side walls at its x, the open top at its grounded far boundary). One
+    boundary differs (review M7): LordOfTheOhms' side walls are zero-flux (``loo_domain``), this box's are
+    0 V. Not measured here; the oracle's own domain-doubling figures (+0.0004 … +0.059 %) give its scale,
+    and every case is gated against the FD reference too."""
     dom = case.loo_domain()
     x = dom["side_wall_x_mm"]
     top = case.trace_bottom_mm + case.thickness_mm
@@ -293,19 +298,27 @@ def test_estimate_above_target_is_returned_with_a_warning():
     assert any("exceeds the target" in w for w in ex.warnings)
 
 
-def test_default_extraction_is_within_target_and_reports_its_parts():
+def _level_floor_pct(ex) -> float:
+    """½(max level change of C + max level change of C0): ruling (b)'s floor, safety factor 1."""
+    return 0.5 * (max(ex.c_extrapolation.level_changes_pct) + max(ex.c0_extrapolation.level_changes_pct))
+
+
+def test_default_extraction_reports_its_parts():
     ex = extract(_finite_microstrip(DomainBox(-4.0, 4.0, -PLANE_T_MM, 4.0)))
     print("default microstrip: estimate", ex.error_estimate_pct, "discretisation",
           ex.discretisation_error_pct, "truncation", ex.truncation_error_pct, "domain", ex.domain)
-    assert ex.within_target and ex.error_estimate_pct <= ex.target_error_pct == 0.5
+    assert ex.estimate_reliable and ex.target_error_pct == 0.5
+    assert ex.within_target == (ex.error_estimate_pct <= ex.target_error_pct)
     assert ex.error_estimate_pct == pytest.approx(ex.discretisation_error_pct + ex.truncation_error_pct,
                                                   rel=1e-12)
-    assert ex.discretisation_error_pct == pytest.approx(
-        0.5 * (ex.c_extrapolation.correction_pct + ex.c0_extrapolation.correction_pct), rel=1e-12)
+    richardson_pct = 0.5 * (ex.c_extrapolation.correction_pct + ex.c0_extrapolation.correction_pct)
+    assert ex.discretisation_error_pct == pytest.approx(max(richardson_pct, _level_floor_pct(ex)), rel=1e-12)
     assert ex.box_delta_pct == pytest.approx(0.5 * (ex.domain.delta_c_pct + ex.domain.delta_c0_pct),
                                              rel=1e-12)
+    assert ex.domain.box_2 is None and ex.box_check_2 is None       # the first doubling is within target
     assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct / 0.75, rel=1e-12)
     assert ex.c_extrapolation.order_source == "measured" and 1.0 <= ex.c_extrapolation.order <= 2.0
+    assert len(ex.c_extrapolation.level_changes_pct) == 2
     assert len(ex.levels) == 3
     hs = [r.settings.h_near_mm for r in ex.levels]
     assert hs[0] == pytest.approx(4 * hs[2], rel=1e-12) and hs[1] == pytest.approx(2 * hs[2], rel=1e-12)
@@ -317,13 +330,167 @@ def test_default_extraction_is_within_target_and_reports_its_parts():
     assert ex.assumptions and isinstance(ex.warnings, tuple)
 
 
-def test_two_levels_use_the_declared_order_and_say_so():
+def test_two_levels_use_the_declared_order_and_give_no_reliable_estimate():
+    """Two levels cannot measure the order (ruling (a)): the declared one is used, said so, and the result
+    is never "within target"."""
     ex = extract(_finite_microstrip(DomainBox(-3.0, 3.0, -PLANE_T_MM, 3.0)),
                  control=ErrorControl(levels=2, declared_order=1.5))
     assert len(ex.levels) == 2
     for e in (ex.c_extrapolation, ex.c0_extrapolation):
         assert e.order_source == "declared" and e.order == 1.5 and e.measured_order is None
+        assert not e.reliable and len(e.level_changes_pct) == 1
     assert any("declared" in a for a in ex.assumptions)
+    assert not ex.estimate_reliable and not ex.within_target
+    assert any("no reliable error estimate" in w for w in ex.warnings)
+    assert ex.discretisation_error_pct >= _level_floor_pct(ex)
+
+
+# ---- fix round 1: an estimate that cannot be trusted is never "within target" (review I1, I2) -----------
+
+
+#: The review's probe: on this mesh the three levels of a w 0.6 Cohn stripline give the same C, Z0 is 26 %
+#: off, and the error control used to report 0 % "within target".
+UNRESOLVED_MESH = MeshSettings(h_near_mm=0.2, grading=0.8)
+
+
+@pytest.mark.parametrize("levels", (3, 2))
+def test_levels_giving_the_same_matrices_are_no_reliable_estimate(levels):
+    ex = extract(_cohn_single(0.6), UNRESOLVED_MESH, ErrorControl(levels=levels))
+    true_pct = 100 * abs(_rel(ex.z0_ohm, cf.cohn_stripline_z0_ohm(0.6, STRIPLINE_B_MM, STRIPLINE_ER)))
+    print(f"unresolved mesh, {levels} levels: nodes {[r.mesh.nodes for r in ex.levels]}, estimate "
+          f"{ex.error_estimate_pct:.3g} %, true {true_pct:.3g} %, warnings {ex.warnings}")
+    assert true_pct > 10                                  # the case really is wrong
+    assert not ex.estimate_reliable and not ex.within_target
+    assert any("no reliable error estimate" in w for w in ex.warnings)
+    assert any("same" in w for w in ex.warnings)          # the identical levels are named
+
+
+@pytest.mark.parametrize("case", loo.RECTANGLE_EXTRA, ids=lambda c: c.case_id)
+def test_coarse_lordoftheohms_in5_is_not_within_a_1_percent_target(case):
+    """The review's probe: V1 In5 on h_near 0.04 mm, grading 0.6 (its two coarse levels are one mesh) is
+    6.8 % (SE) / 8.2 % (Zdiff) off its validated value; it must not pass a 1 % target."""
+    ex = extract(_loo_section(case), MeshSettings(h_near_mm=0.04, grading=0.6),
+                 ErrorControl(target_error_pct=1.0))
+    z = ex.z0_ohm if case.quantity == "z0" else ex.pair.z_diff_ohm
+    true_pct = 100 * abs(_rel(z, case.z_ohm))
+    print(f"{case.case_id} coarse: {z:.4f} vs {case.z_ohm} ({true_pct:.3g} %), estimate "
+          f"{ex.error_estimate_pct:.3g} %, reliable {ex.estimate_reliable}, warnings {ex.warnings}")
+    assert true_pct > 1.0
+    assert not ex.within_target
+
+
+def test_error_estimate_is_honest_on_a_coarse_cohn_mesh():
+    """The honest-estimate gate on a coarser mesh where it can fail: h_near = w/30, the segment default
+    before Task 0.3b (a stated rule, not a pick among trials). Every case must reach the measured branch
+    (else the check is vacuous), and error_estimate_pct ≥ 0.5 × the true error of every Z0."""
+    cases = [(f"single w {w}", _cohn_single(w), w) for w in COHN_SINGLE]
+    cases += [(f"pair s {s}", _cohn_pair(s), 0.2) for s in COHN_PAIR]
+    for label, sec, w in cases:
+        ex = extract(sec, MeshSettings(h_near_mm=w / 30))
+        for e in (ex.c_extrapolation, ex.c0_extrapolation):
+            assert e.order_source == "measured" and e.reliable, label
+        if ex.pair is None:
+            pairs = ((ex.z0_ohm, cf.cohn_stripline_z0_ohm(w, STRIPLINE_B_MM, STRIPLINE_ER)),)
+        else:
+            s = float(label.split()[-1])
+            ref = cf.cohn_coupled_stripline(0.2, s, STRIPLINE_B_MM, STRIPLINE_ER)
+            pairs = ((ex.pair.z_even_ohm, ref.z_even_ohm), (ex.pair.z_odd_ohm, ref.z_odd_ohm))
+        for z, exact in pairs:
+            true_pct = 100 * abs(_rel(z, exact))
+            print(f"{label} (h_near w/30): estimate {ex.error_estimate_pct:.4f} % vs true {true_pct:.4f} %, "
+                  f"orders {ex.c_extrapolation.measured_order:.3f}/{ex.c0_extrapolation.measured_order:.3f}")
+            assert ex.error_estimate_pct >= 0.5 * true_pct, label
+
+
+@pytest.mark.parametrize("label", ("cohn single w 0.2", "microstrip pair", "coarse microstrip"))
+def test_discretisation_estimate_is_never_below_the_level_differences(label):
+    """Ruling (b): the discretisation estimate is never below max(|d1|, |d2|), safety factor 1."""
+    sec = {"cohn single w 0.2": _cohn_single(0.2),
+           "microstrip pair": _open_microstrip((("P", -0.45, -0.15), ("N", 0.15, 0.45))),
+           "coarse microstrip": _finite_microstrip(DomainBox(-3.0, 3.0, -PLANE_T_MM, 3.0))}[label]
+    settings = MeshSettings(h_near_mm=0.02, grading=0.4, h_far_mm=0.6) if label.startswith("coarse") else None
+    ex = extract(sec, settings)
+    assert ex.discretisation_error_pct >= _level_floor_pct(ex) * (1 - 1e-12) > 0
+
+
+def _over_narrow_plane(height_mm: float, clearance_mm: float, eps_r: Optional[float]) -> CrossSection:
+    """A weakly referenced line: a 0.2 × 0.035 mm trace height_mm above a plane only 1 mm wide (0.035 mm
+    thick), on a substrate of eps_r filling 0…height_mm (None: air), the box clearance_mm from the copper
+    on every side. The plane does not reach the box walls: the box takes a share of the return charge that
+    decays far slower than a dipole's (the review's I2)."""
+    plane = Conductor("GND", "reference", (PolygonShape.rectangle(-0.5, 0.5, -PLANE_T_MM, 0.0),))
+    trace = Conductor("S", "signal", (PolygonShape.rectangle(-0.1, 0.1, height_mm, height_mm + 0.035),))
+    bands = () if eps_r is None else (DielectricBand(0.0, height_mm, eps_r),)
+    r = clearance_mm
+    return CrossSection((plane, trace), bands,
+                        DomainBox(-0.5 - r, 0.5 + r, -PLANE_T_MM - r, height_mm + 0.035 + r))
+
+
+#: The review's two probes, in this file's geometry: the 1 mm trace on a substrate in a 3 mm clearance, and
+#: the 2 mm trace in air at 24 mm, the first clearance of the doubling sequence 3, 6, 12, 24 mm where the
+#: box takes less than half of its return charge (below, it is "no reference").
+WEAK_REFERENCE_CASES = ((1.0, 3.0, 4.3), (2.0, 24.0, None))
+
+
+@pytest.mark.parametrize("height_mm, clearance_mm, eps_r", WEAK_REFERENCE_CASES)
+def test_weak_reference_gets_a_second_doubling_and_no_reliable_estimate(height_mm, clearance_mm, eps_r):
+    ex = extract(_over_narrow_plane(height_mm, clearance_mm, eps_r))
+    d = ex.domain
+    print(f"narrow plane, trace {height_mm} mm above, clearance {clearance_mm} mm, εr {eps_r}: Z0 "
+          f"{ex.z0_ohm}, "
+          f"box share {d.box_charge_share}, deltas {ex.box_delta_pct:.3g} / {d.delta_2_pct} %, ratio "
+          f"{d.decay_ratio}, estimate {ex.error_estimate_pct:.3g} %, {ex.timing_s['total_s']:.3f} s")
+    assert ex.no_reference == ()                          # a reference exists: the box takes under half
+    assert d.box_2 is not None and ex.box_check_2 is not None and d.delta_2_pct > 0
+    assert d.decay_ratio >= 0.5 and d.weak_reference
+    assert not ex.estimate_reliable and not ex.within_target
+    assert ex.z0_ohm is not None                          # the value is still returned, with the warning
+    assert any("weak reference" in w for w in ex.warnings)
+
+
+def test_trace_far_above_a_narrow_plane_in_a_small_box_is_no_reference():
+    ex = extract(_over_narrow_plane(2.0, 3.0, None))
+    assert ex.domain.box_charge_share[0] > 0.5
+    assert ex.no_reference == ("S",) and ex.z0_ohm is None and not ex.within_target
+
+
+def test_second_doubling_on_a_dipole_line_measures_its_decay():
+    """A microstrip pair over a full plane in a ±3 mm box: the first doubling changes C0 above the target,
+    so the box is doubled again; the far field is a dipole's, the measured decay ratio near ¼, and the
+    truncation is the measured changes plus their geometric tail, δ1 + δ2 / (1 − r)."""
+    box = DomainBox(-3.0, 3.0, -PLANE_T_MM, 3.0)
+    plane = Conductor("GND", "reference", (PolygonShape.rectangle(-3.0, 3.0, -PLANE_T_MM, 0.0),))
+    pair = CrossSection((plane, Conductor("A", "signal", (PolygonShape.rectangle(-0.35, -0.05, 0.2, 0.235),)),
+                         Conductor("B", "signal", (PolygonShape.rectangle(0.05, 0.35, 0.2, 0.235),))),
+                        (DielectricBand(0.0, 0.2, 4.3),), box)
+    ex = extract(pair)
+    d = ex.domain
+    print(f"microstrip pair ±3 mm: deltas {ex.box_delta_pct:.4f} / {d.delta_2_pct:.4f} %, ratio "
+          f"{d.decay_ratio:.3f}, truncation {ex.truncation_error_pct:.4f} %")
+    assert max(d.delta_c_pct, d.delta_c0_pct) > ex.target_error_pct
+    assert d.box_2 is not None and not d.weak_reference and ex.estimate_reliable
+    assert 0.1 <= d.decay_ratio <= 0.4
+    r = d.decay_ratio
+    assert r == pytest.approx(d.delta_2_pct / ex.box_delta_pct, rel=1e-12)
+    assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct + d.delta_2_pct / (1 - r), rel=1e-12)
+
+
+def test_coarse_symmetric_pair_keeps_its_modes():
+    """The pair's symmetry tolerance is the mesh error, not the user's target (review M3): a symmetric
+    Cohn pair on a coarse mesh keeps its even/odd modes."""
+    ex = extract(_cohn_pair(0.4), MeshSettings(h_near_mm=0.05))
+    print("coarse Cohn pair s 0.4: asymmetry", None if ex.pair is None else ex.pair.asymmetry_rel,
+          "discretisation", ex.discretisation_error_pct)
+    assert ex.pair is not None
+
+
+def test_isolated_trace_is_no_reference_whatever_the_target():
+    """The no-reference rule does not depend on the user's target (review M5): a large box, a 10 % target."""
+    trace = Conductor("S", "signal", (PolygonShape.rectangle(-0.1, 0.1, 0.2, 0.235),))
+    box = DomainBox(-100.0, 100.0, -100.0, 100.0)
+    section = CrossSection((trace,), (DielectricBand(0.0, 0.2, 4.3),), box)
+    ex = extract(section, control=ErrorControl(target_error_pct=10.0))
+    assert ex.no_reference == ("S",) and ex.z0_ohm is None
 
 
 def test_homogeneous_identity_survives_the_extrapolation():
@@ -356,15 +523,45 @@ def test_richardson_order_outside_the_p1_range_is_clipped_with_a_warning():
     assert any("clipped" in w for w in info.warnings)
 
 
+def test_richardson_order_below_one_is_used_not_raised():
+    """Ruling (c): a measured order below the P1 range is kept (raising it would shrink the correction)."""
+    exact = np.array([[1.0]])
+    vals = [exact + 0.1 * h ** 0.7 for h in (4.0, 2.0, 1.0)]
+    ext, info = richardson(vals, declared_order=1.0)
+    assert info.order == pytest.approx(0.7, rel=1e-9) and info.reliable
+    assert ext[0, 0] == pytest.approx(1.0, rel=1e-9)
+
+
+def test_richardson_order_below_half_is_floored_and_not_reliable():
+    exact = np.array([[1.0]])
+    vals = [exact + 0.1 * h ** 0.3 for h in (4.0, 2.0, 1.0)]
+    _, info = richardson(vals, declared_order=1.0)
+    assert info.measured_order == pytest.approx(0.3, rel=1e-9) and info.order == 0.5
+    assert not info.reliable
+    assert any("no reliable error estimate" in w for w in info.warnings)
+
+
+def test_richardson_identical_levels_are_not_reliable():
+    vals = [np.array([[1.0]]), np.array([[1.0]]), np.array([[1.0]])]
+    _, info = richardson(vals, declared_order=1.0)
+    assert not info.reliable and info.order_source == "declared"
+    assert info.level_changes_pct == (0.0, 0.0)
+    assert any("same" in w for w in info.warnings)
+
+
 def test_richardson_non_monotone_levels_fall_back_to_the_declared_order():
     vals = [np.array([[1.0]]), np.array([[1.2]]), np.array([[1.1]])]
     ext, info = richardson(vals, declared_order=1.0)
     assert info.order_source == "declared" and info.order == 1.0 and info.measured_order is None
+    assert not info.reliable
     assert ext[0, 0] == pytest.approx(1.1 + (1.1 - 1.2) / (2 ** 1.0 - 1), rel=1e-12)
     assert any("declared" in w for w in info.warnings)
+    assert info.level_changes_pct == pytest.approx((100 * 0.2 / 1.2, 100 * 0.1 / 1.1), rel=1e-12)
 
 
 def test_enlarged_box_doubles_the_clearance_and_continues_copper_and_bands_at_the_wall():
+    """Copper drawn beyond the box keeps its drawn end (review M2): the plane drawn to ±5 mm stops there in
+    the ±5.85 mm box; the band crossing the bottom wall is continued."""
     plane = Conductor("GND", "reference", (PolygonShape.rectangle(-5.0, 5.0, -0.035, 0.0),))  # wider
     island = Conductor("ISL", "reference", (PolygonShape.rectangle(1.0, 1.4, 0.2, 0.235),))   # inside
     trace = Conductor("S", "signal", (PolygonShape.rectangle(-0.15, 0.15, 0.2, 0.235),))
@@ -380,8 +577,8 @@ def test_enlarged_box_doubles_the_clearance_and_continues_copper_and_bands_at_th
     by_name = {c.name: c for c in big.conductors}
     assert by_name["S"] == trace and by_name["ISL"] == island
     gnd = shapely.union_all([shapely.Polygon(s.exterior_mm) for s in by_name["GND"].shapes])
-    assert gnd.bounds == pytest.approx((-5.85, -0.035, 5.85, 0.0), rel=1e-12)
-    assert gnd.area == pytest.approx(11.7 * 0.035, rel=1e-9)
+    assert gnd.bounds == pytest.approx((-5.0, -0.035, 5.0, 0.0), rel=1e-12)
+    assert gnd.area == pytest.approx(10.0 * 0.035, rel=1e-9)
     names = {d.name: d for d in big.dielectrics}
     assert set(names) == {"core", "cover"}
     assert (names["core"].z0_mm, names["core"].z1_mm) == pytest.approx((-1.2, 0.2), rel=1e-12)
@@ -396,6 +593,20 @@ def test_enlarged_box_continues_a_plane_at_the_bottom_wall_and_its_corners():
     b = big.box
     assert gnd.bounds == pytest.approx((b.x0_mm, b.z0_mm, b.x1_mm, 0.0), rel=1e-12)
     assert gnd.area == pytest.approx((b.x1_mm - b.x0_mm) * (0.0 - b.z0_mm), rel=1e-9)   # no corner notch
+
+
+def test_enlarged_box_continues_a_reference_segment_on_the_wall_along_itself():
+    """A zero-thickness plane lying on the bottom wall, ending at both side walls, is continued along its
+    own line to the new side walls (review M1: not diagonally to the new corners)."""
+    plane = Conductor("GND", "reference", (SegmentShape((-3.0, 0.0), (3.0, 0.0)),))
+    trace = Conductor("S", "signal", (PolygonShape.rectangle(-0.15, 0.15, 0.2, 0.235),))
+    sec = CrossSection((plane, trace), (DielectricBand(0.0, 0.2, 4.3),), DomainBox(-3.0, 3.0, 0.0, 3.0))
+    big = enlarged(sec)
+    b = big.box
+    gnd = next(c for c in big.conductors if c.name == "GND")
+    lines = shapely.union_all([shapely.LineString([s.a_mm, s.b_mm]) for s in gnd.shapes])
+    assert lines.bounds == pytest.approx((b.x0_mm, 0.0, b.x1_mm, 0.0), abs=1e-12)
+    assert lines.length == pytest.approx(b.x1_mm - b.x0_mm, rel=1e-12)
 
 
 def test_pair_modes_need_a_symmetric_pair():
@@ -413,10 +624,11 @@ def test_pair_modes_need_a_symmetric_pair():
     assert pair_modes(skew, c0, max_asymmetry_rel=1e-3) is None
 
 
-def test_extraction_timing_per_section_recorded():
+def test_extraction_timing_and_its_parts():
     """Time per extracted section with error control (3 levels + the box check), at the defaults:
-    a single microstrip and a microstrip pair (w 0.30, s 0.10, h 0.20, t 0.035 mm, box ±3 mm). Recorded
-    for the M0 benchmark (12 sections + a transient well under 5 s), not judged."""
+    a single microstrip and a microstrip pair (w 0.30, s 0.10, h 0.20, t 0.035 mm, box ±3 mm). The times
+    are recorded for the M0 benchmark (printed, not judged against a wall clock); asserted: the parts add
+    up, and the pair's box, too tight for the target, is reported so (review M6)."""
     box = DomainBox(-3.0, 3.0, -PLANE_T_MM, 3.0)
     single = extract(_finite_microstrip(box))
     plane = Conductor("GND", "reference", (PolygonShape.rectangle(-3.0, 3.0, -PLANE_T_MM, 0.0),))
@@ -427,5 +639,9 @@ def test_extraction_timing_per_section_recorded():
     for label, ex in (("single", single), ("pair", double)):
         print(f"{label}: {ex.timing_s} nodes per level {[r.mesh.nodes for r in ex.levels]} box check "
               f"{ex.box_check.mesh.nodes}; estimate {ex.error_estimate_pct:.4f} %")
-        assert ex.timing_s["total_s"] > 0
+        t = ex.timing_s
+        assert 0 < t["levels_s"] + t["box_check_s"] <= t["total_s"]
     assert BOX_NAME in double.levels[-1].reference_names
+    assert double.domain.box_2 is not None                 # its first doubling exceeded the target
+    assert double.truncation_error_pct > double.target_error_pct and not double.within_target
+    assert any("exceeds the target" in w for w in double.warnings)
