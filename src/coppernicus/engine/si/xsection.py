@@ -29,8 +29,9 @@ vertex every 4·h_near before meshing (:data:`OUTLINE_SPLIT`). The input is snap
 1 nm grid of KiPI's PCB pipeline, the resolution floor of the rust backend (no point is added
 within 1 nm of another; crossing segments are rejected, so the linework is noded by GEOS
 snap-rounding). Any mesh status other
-than "ok" raises :class:`CrossSectionMeshError`. Error control (Richardson on h, h/2) is not
-done here: :meth:`MeshSettings.refined` scales the whole size field for it.
+than "ok" raises :class:`CrossSectionMeshError`. Error control (Richardson extrapolation over mesh
+levels, the domain check) is not done here but in :mod:`coppernicus.engine.si.xsection_accuracy`;
+:meth:`MeshSettings.refined` scales the whole size field for it.
 """
 
 from __future__ import annotations
@@ -78,6 +79,12 @@ ASYMMETRY_WARN = 1e-9
 #: grading²): on a microstrip (w 0.30, h 0.20, t 0.035 mm, εr 4.3) they gave C +0.12 %, C0 +0.09 %
 #: against the Richardson limit of four meshes scaled by 1, 1/2, 1/4, 1/8 (KiPI's 10 µm and 0.3:
 #: +1.5 %), inside the 0.5 % target of spec A3.
+#: A zero-thickness segment is the t → 0 limit of that rule: its smaller side is 0, so h_near takes
+#: the floor DEFAULT_H_NEAR_MIN_MM (Task 0.3b). Its knife edge (field ~ r^-1/2) makes the error
+#: O(h_near) and dominant: at length/30 (the rule before 0.3b) a T = 0 stripline (w 0.2, b 0.5 mm)
+#: was still pre-asymptotic for the error control's mesh levels (4h, 2h, h): the extrapolations of
+#: the triples (4h, 2h, h) and (2h, h, h/2) differed by 0.57 %; at the floor they agree within
+#: 0.001 % (a self-convergence check; the mesh stays small, the size field being graded).
 DEFAULT_FEATURE_DIVISIONS = 30.0
 DEFAULT_H_NEAR_MIN_MM = 0.0005
 DEFAULT_H_NEAR_MAX_MM = 0.02
@@ -180,10 +187,11 @@ class CrossSection:
 @dataclass(frozen=True)
 class MeshSettings:
     """The mesh, explicit. ``h_near_mm``: element edge at the signal copper (None: the smallest
-    signal feature / 30, clipped to 0.5-20 µm); ``grading``: growth of the edge per unit distance
-    from the signal copper; ``h_far_mm``: the largest edge (None: the box's larger side / 40, at
-    least 4·h_near); ``min_angle_deg``: the triangles' minimum angle; ``max_steiner_points``: the
-    uniform pass's cap (reached: :class:`CrossSectionMeshError`, status "cap")."""
+    signal feature / 30, clipped to 0.5-20 µm; a segment's feature is its zero thickness);
+    ``grading``: growth of the edge per unit distance from the signal copper; ``h_far_mm``: the
+    largest edge (None: the box's larger side / 40, at least 4·h_near); ``min_angle_deg``: the
+    triangles' minimum angle; ``max_steiner_points``: the uniform pass's cap (reached:
+    :class:`CrossSectionMeshError`, status "cap")."""
     h_near_mm: Optional[float] = None
     grading: float = DEFAULT_GRADING
     h_far_mm: Optional[float] = None
@@ -365,13 +373,13 @@ def _prepare(section: CrossSection) -> _Prepared:
 
 def _feature_mm(prep: _Prepared) -> float:
     """The smallest signal feature: per polygon the smaller side of its bounding box, per segment its
-    length."""
+    zero thickness (so a section with a signal segment takes the h_near floor)."""
     sizes = []
     for i in prep.signals:
         for g in _parts(prep.polys[i]):
             x0, z0, x1, z1 = g.bounds
             sizes.append(min(x1 - x0, z1 - z0))
-        sizes.extend(line.length for line in prep.segs[i])
+        sizes.extend(0.0 for _ in prep.segs[i])
     return min(sizes)
 
 
@@ -383,7 +391,7 @@ def _resolve(settings: MeshSettings, prep: _Prepared) -> Tuple[MeshSettings, Lis
                                DEFAULT_H_NEAR_MAX_MM))
         notes.append(f"h_near_mm {h_near:.6g} (default: the smallest signal feature / "
                      f"{DEFAULT_FEATURE_DIVISIONS:g}, clipped to {DEFAULT_H_NEAR_MIN_MM:g}-"
-                     f"{DEFAULT_H_NEAR_MAX_MM:g} mm)")
+                     f"{DEFAULT_H_NEAR_MAX_MM:g} mm; a zero-thickness segment counts as 0)")
     h_far = settings.h_far_mm
     if h_far is None:
         b = prep.section.box
@@ -579,7 +587,8 @@ ASSUMPTIONS = (
     "outside the dielectric bands the medium is vacuum (εr 1, tanδ 0)",
     "C_tand = Φᵀ K(ε·tanδ) Φ: energy-weighted, frequency-independent tanδ; for loss estimates only",
     "geometry snap-rounded to the 1 nm grid (the rust mesher's resolution floor)",
-    "P1 triangles; ε per triangle by its centroid; no mesh-error estimate in this result",
+    "P1 triangles; ε per triangle by its centroid; one mesh, no error estimate in a single solve "
+    "(error control: xsection_accuracy)",
 )
 
 
