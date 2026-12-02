@@ -52,7 +52,8 @@ class RampCorners:
 class Diagnostic:
     """Something the parser did not use or did not like; never raised, always listed.
 
-    ``severity``: ``"info"`` (a spec rule the consumer must apply), ``"unsupported"`` (a keyword or model class outside the 0.6 subset, ignored),
+    ``severity``: ``"info"`` (a spec rule the consumer applies),
+    ``"unsupported"`` (a keyword or model class outside the 0.6 subset, ignored),
     ``"warning"`` (suspicious but used), ``"error"`` (only in ``on_error="collect"`` mode: what
     would have been raised). ``line`` is 1-based in the file (``None`` for a whole-file issue).
     """
