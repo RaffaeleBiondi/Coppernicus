@@ -17,9 +17,13 @@ References, independent of the engine's Newton code:
   source reflection coefficient (25 − 50)/(25 + 50) is negative and the clamp's reflection is
   positive), so that root bounds the far end: the overshoot is clamped. With both ends memoryless
   the whole run has an exact continuous-time solution, the lossless line's bounce recursion
-  (:func:`exact_clamp_line`, the table's root found per segment, checked against brentq): it
-  gives every sample at h | Td and the physical levels. Binding: the 100 ps edge at h = 5 ps
-  (t_r/20, h | Td) and 4.7 ps (non-commensurate), each against h/2; the ideal step at 50 ps;
+  (:func:`exact_clamp_line`, the table's root found per segment, checked against brentq; and,
+  built independently, :func:`exact_clamp_waves`, every wave piecewise linear in time). Every
+  sample of the 100 ps edge's runs is checked against it within the analytic bound of what the
+  line's linear interpolation of its history adds (:func:`interpolation_bounds`: the waves' slope
+  changes, the fractional delay θ, propagated through the ends; 0 at h | Td). Binding: the 100 ps
+  edge at h = 5 ps (t_r/20, h | Td) and 4.7 ps (non-commensurate), each against h/2; the ideal
+  step at 50 ps;
 * gate 4 (cannot converge): a V-shaped table |V|·1 S + 10 mA under a current source that falls to
   0 A: no root exists, and Newton's iterates cycle between ±10 mV.
 """
@@ -223,6 +227,133 @@ def clamp_runs(h, stop, source):
 
 
 EDGE_S = 100e-12
+# the incident wave e at which the far end sits exactly on a table point: clamp_root_v(2e) = V_rail + v_k
+CLAMP_E_BREAKS = Z0 * (np.array(DIODE_I) + (RAIL_V + np.array(DIODE_V)) / Z0) / 2
+
+
+def reflected_wave_v(e):
+    """b(e) = v_f − e, the wave the clamp end reflects for the incident wave e: piecewise linear
+    in e, its breakpoints CLAMP_E_BREAKS, its slope s − 1 with s = 2/(1 + g·Z0) in (0, 2]."""
+    return clamp_root_v(2 * np.asarray(e, dtype=float)) - e
+
+
+def _pwl_restrict(t, v, end_s):
+    keep = t < end_s
+    return np.append(t[keep], end_s), np.append(v[keep], np.interp(end_s, t, v))
+
+
+def _pwl_shift(t, v, delay_s, end_s):
+    """w(t − delay) on [0, end]: the value at the first point holds before it (the rest state)."""
+    return _pwl_restrict(np.concatenate([[0.0], t + delay_s]), np.concatenate([[v[0]], v]), end_s)
+
+
+def _pwl_reflect(t, v):
+    """b(e(t)) for a piecewise-linear e(t), exactly: e's points plus every time e crosses a
+    breakpoint of b(e), where b∘e is linear between consecutive points."""
+    times = [t]
+    for i in range(len(t) - 1):
+        lo, hi = sorted((v[i], v[i + 1]))
+        ks = CLAMP_E_BREAKS[(CLAMP_E_BREAKS > lo) & (CLAMP_E_BREAKS < hi)]
+        if ks.size:
+            times.append(t[i] + (ks - v[i]) / (v[i + 1] - v[i]) * (t[i + 1] - t[i]))
+    tt = np.unique(np.concatenate(times))
+    return tt, reflected_wave_v(np.interp(tt, t, v))
+
+
+def exact_clamp_waves(source, end_s):
+    """The clamp circuit's exact waves as piecewise-linear functions of time (points, values) on
+    [0, end]: the source is piecewise linear, the clamp's b(e) is piecewise linear and both ends
+    are memoryless, so every wave is piecewise linear and is built by composing them bounce by
+    bounce (each pass makes the forward wave exact over 2·Td more). Returns the forward wave f at
+    the near end, e(t) = f(t − Td), the reflected b(t) = b(e(t)) and r(t) = b(t − Td); the near
+    end is (2/3)·(Vs + r) and the far end e + b (Rs = 25 Ω, Z0 = 50 Ω: f = (2/3)·Vs − r/3)."""
+    corners = (source.t0_s, source.t0_s + source.rise_s)          # a Step with a linear edge
+    ts = np.unique(np.concatenate([[0.0, end_s], [t for t in corners if 0.0 < t < end_s]]))
+    vs = source.at(ts)
+    rest_b = float(reflected_wave_v(np.array([0.0]))[0])
+    f = (ts, 2 / 3 * vs - rest_b / 3)
+    for _ in range(math.ceil(end_s / (2 * TD)) + 1):
+        e = _pwl_shift(*f, TD, end_s)
+        b = _pwl_reflect(*e)
+        r = _pwl_shift(*b, TD, end_s)
+        tt = np.unique(np.concatenate([ts, r[0]]))
+        f = (tt, 2 / 3 * np.interp(tt, ts, vs) - np.interp(tt, *r) / 3)
+    return {"f": f, "e": e, "b": b, "r": r, "vs": (ts, vs)}
+
+
+def _corners(t, v):
+    """The corners of a piecewise-linear wave: their times and |Δslope| (V/s)."""
+    slope = np.diff(v) / np.diff(t)
+    return t[1:-1], np.abs(np.diff(slope))
+
+
+def _local_bound(corner_t, corner_d, t_a, t_b, q):
+    """Linear interpolation of a piecewise-linear w between t_a and t_b, read at q: the error is
+    Σ Δslope_c·G(q, c) over the corners c in (t_a, t_b), G the interpolation's Green's function,
+    (c − t_a)(t_b − q)/(t_b − t_a) for c <= q and (q − t_a)(t_b − c)/(t_b − t_a) for c > q (>= 0,
+    largest at c = q: θ(1 − θ)·h, θ the fractional position). Bounded by Σ |Δslope_c|·G."""
+    out = np.zeros(len(q))
+    first = np.searchsorted(corner_t, t_a, side="right")
+    last = np.searchsorted(corner_t, t_b, side="left")
+    for k in np.flatnonzero(last > first):
+        c, d = corner_t[first[k]:last[k]], corner_d[first[k]:last[k]]
+        span = t_b[k] - t_a[k]
+        g = np.where(c <= q[k], (c - t_a[k]) * (t_b[k] - q[k]), (q[k] - t_a[k]) * (t_b[k] - c)) / span
+        out[k] = float(np.sum(d * g))
+    return out
+
+
+def interpolation_bounds(times_s, waves):
+    """Per recorded sample, the analytic bound of |run − exact| at the near and far ends, for a
+    run whose solves are its grid times (no jumps: no sub-steps), the line reading its history
+    at q = t − Td between the samples around it with the later one's weight θ (as ``tline.py``).
+
+    Far end at t_k: the line gives ê = (1 − θ)·f̂(t_a) + θ·f̂(t_b) (f̂ the run's forward-wave
+    samples), so |ê − e(t_k)| <= ε_e = L_f + (1 − θ)·ε_f(t_a) + θ·ε_f(t_b), L_f the local bound
+    of :func:`_local_bound` from f's corners and θ (the slope changes of the edge as it is
+    reflected and transmitted, and the fractional delay). The table is monotone (g >= 0 on every
+    segment, asserted), so the far end clamp_root_v(2ê) is monotone in ê: its error is at most the
+    larger of |root(2(e ± ε_e)) − root(2e)|. The reflected wave b = root(2e) − e has slope s − 1
+    with s = 2/(1 + g·Z0) in (0, 2], |s − 1| <= 1, so ε_b = ε_e. Near end: r̂ from b̂ the same
+    way, ε_r = L_b + (1 − θ)·ε_b(t_a) + θ·ε_b(t_b); v1 = (2/3)·(Vs + r̂) and f̂ = (2/3)·Vs − r̂/3
+    (Vs sampled exactly), so ε_v1 = (2/3)·ε_r and ε_f = ε_r/3. Samples before the first arrival
+    read the rest state on both sides (no error). Returns {"n1": ε_v1, "f": far-end bound}."""
+    assert np.all(np.diff(DIODE_I) >= 0.0) and np.all(np.diff(DIODE_V) > 0.0)
+    t = np.asarray(times_s, dtype=float)
+    n = len(t)
+    q = t - TD
+    lo = np.clip(np.searchsorted(t, q, side="right") - 1, 0, n - 1)
+    hi = np.minimum(lo + 1, n - 1)
+    span = t[hi] - t[lo]
+    theta = np.clip(np.divide(q - t[lo], span, out=np.zeros(n), where=span > 0), 0.0, 1.0)
+    q_eff = t[lo] + theta * span                       # where the line actually reads
+    local_f = _local_bound(*_corners(*waves["f"]), t[lo], t[hi], q_eff)
+    local_b = _local_bound(*_corners(*waves["b"]), t[lo], t[hi], q_eff)
+    e_exact = np.interp(t, *waves["e"])
+    eps_f, eps_b = np.zeros(n), np.zeros(n)
+    far, near = np.zeros(n), np.zeros(n)
+    for k in range(n):
+        a, z, th = lo[k], hi[k], theta[k]
+        eps_e = local_f[k] + (1 - th) * eps_f[a] + th * eps_f[z]
+        e = e_exact[k]
+        root = clamp_root_v(np.array([2 * (e - eps_e), 2 * e, 2 * (e + eps_e)]))
+        far[k] = max(root[2] - root[1], root[1] - root[0])
+        eps_b[k] = eps_e
+        eps_r = local_b[k] + (1 - th) * eps_b[a] + th * eps_b[z]
+        near[k] = 2 / 3 * eps_r
+        eps_f[k] = eps_r / 3
+    return {"n1": near, "f": far}
+
+
+def test_exact_clamp_waves_agree_with_the_bounce_recursion():
+    """The two exact solutions of the clamp circuit, built independently (piecewise-linear
+    composition here, the pointwise bounce recursion of :func:`exact_clamp_line`), agree."""
+    source = Step(0.0, VS_V, rise_s=EDGE_S)
+    w = exact_clamp_waves(source, 10 * TD)
+    t = np.linspace(0.0, 10 * TD, 20001)
+    near, far = exact_clamp_line(t, source)
+    assert np.max(np.abs((2 / 3) * (source.at(t) + np.interp(t, *w["r"])) - near)) <= 1e-9
+    assert np.max(np.abs(np.interp(t, *w["e"]) + np.interp(t, *w["b"]) - far)) <= 1e-9
 
 
 @pytest.mark.parametrize("h, n_steps", [
@@ -232,36 +363,40 @@ def test_gate_clamp_at_the_far_end_of_an_open_line(h, n_steps):
     """The binding clamp gate: 0 → 5 V with a 100 ps linear edge, at h and h/2 (stop a multiple of
     h, so the h/2 run holds every h sample, about 10·Td). Converges at every solve; the far end
     never exceeds the first plateau (the rail plus the table's drop at the line's current, the
-    independent root); h vs h/2 within 1 % of the swing at every common sample, at both ends.
-    Physical levels: no sample at either end, at h or h/2, leaves the range of the exact
-    continuous-time solution (evaluated on a 0.01 ps grid); at h = 5 ps (h | Td, edge corners on
-    the grid) every sample equals it."""
+    independent root); h vs h/2 within 1 % of the swing at every common sample, at both ends;
+    and (fix round 2, coordinator ruling) every near- and far-end sample of both runs within the
+    analytic linear-interpolation bound of the exact solution (:func:`interpolation_bounds`; 1e-9 V
+    added for the Newton update tolerance NEWTON_UPDATE_TOL_V), which is the range check, per
+    sample. At h = 5 ps (h | Td, every corner of the waves on a sample time) the bound is 0 up to
+    rounding: every sample equals the exact solution. At 4.7 ps it is what the line's linear
+    interpolation may add, and nothing else may: a wrong weight (hold, nearest sample, θ²) or a
+    Newton stopped early exceeds it by tens of mV (task-0.1c report, fix round 2)."""
     source = Step(0.0, VS_V, rise_s=EDGE_S)
     coarse, fine, diffs, swings = clamp_runs(h, n_steps * h, source)
     plateau = first_plateau_v()
-    t_dense = np.arange(0.0, n_steps * h, 1e-14)
-    dense = exact_clamp_line(t_dense, source)
-    lo_hi = {p: (float(v.min()), float(v.max())) for p, v in zip(("n1", "f"), dense)}
-    ranges = {p: (float(v.min()), float(v.max())) for p, v in coarse.node_voltages_v.items() if p in lo_hi}
-    exact = dict(zip(("n1", "f"), exact_clamp_line(coarse.times_s, source)))
-    off = {p: float(np.max(np.abs(coarse.node_voltages_v[p] - exact[p]))) for p in exact}
+    waves = exact_clamp_waves(source, n_steps * h)
+    report = {}
+    for name, res in (("h", coarse), ("h/2", fine)):
+        assert res.n_solves == len(res.times_s) - 1                    # grid solves only, no jumps
+        t = res.times_s
+        exact = {"n1": (2 / 3) * (source.at(t) + np.interp(t, *waves["r"])),
+                 "f": np.interp(t, *waves["e"]) + np.interp(t, *waves["b"])}
+        bound = interpolation_bounds(t, waves)
+        for p in exact:
+            err = np.abs(res.node_voltages_v[p] - exact[p])
+            worst = int(np.argmax(err - bound[p]))
+            report[(name, p)] = (float(err.max()), float(bound[p].max()), float(err[worst] - bound[p][worst]))
+            assert np.all(err <= bound[p] + 1e-9), (name, p, t[worst], err[worst], bound[p][worst])
+        assert res.node_voltages_v["f"].max() <= plateau * (1 + 1e-9)
+    pct = {p: 100 * diffs[p] / swings[p] for p in diffs}
     print(f"\nclamp gate, 100 ps edge, h = {h:g} s: h vs h/2 max diff {diffs} V, as % of swing "
-          f"{ {p: 100 * diffs[p] / swings[p] for p in diffs} }; "
-          f"far max {coarse.node_voltages_v['f'].max():.12g} "
-          f"V (bound: first plateau {plateau:.12g} V); exact ranges {lo_hi}; samples' ranges "
-          f"{ranges}"
-          f"; max |sample − exact| at h {off} V; Newton iterations {coarse.newton_iterations}/"
+          f"{pct}; far max {coarse.node_voltages_v['f'].max():.12g} V "
+          f"(bound: first plateau {plateau:.12g} V); per run and end (max |run − exact|, max bound, "
+          f"max of |run − exact| − bound) V: {report}; Newton iterations {coarse.newton_iterations}/"
           f"{fine.newton_iterations} (max per solve {coarse.newton_max_iterations}/"
           f"{fine.newton_max_iterations}), factorizations {coarse.n_factorizations}/{fine.n_factorizations}")
-    for res in (coarse, fine):
-        assert res.node_voltages_v["f"].max() <= plateau * (1 + 1e-9)
-        for p, (lo, hi) in lo_hi.items():
-            v = res.node_voltages_v[p]
-            assert v.min() >= lo - 1e-9 and v.max() <= hi + 1e-9
     for p in diffs:
         assert diffs[p] <= 0.01 * swings[p]
-    if round(TD / h) * h == pytest.approx(TD, rel=1e-12):
-        assert max(off.values()) <= 1e-9
 
 
 def test_gate_clamp_ideal_step_at_a_commensurate_h():
@@ -330,6 +465,28 @@ def test_gate_newton_that_cannot_converge_raises_with_time_and_node():
     assert "t = 6e-12 s" in msg
     assert "'n'" in msg and "'GV'" in msg
     assert f"{tr.NEWTON_MAX_ITERATIONS} iterations" in msg
+
+
+@pytest.mark.parametrize("source_v, converges", [(99.0, True), (101.0, False)])
+def test_newton_travel_per_solve_is_capped_and_the_error_names_the_cap(source_v, converges):
+    """Fix round 2 (re-review minor 2): each iteration moves a nonlinear element's voltage by at
+    most NEWTON_VOLTAGE_LIMIT_V and a solve has NEWTON_MAX_ITERATIONS, so an element whose voltage
+    must travel more than their product (50 V) in one solve cannot converge, even a linear table.
+    A 2-point table equal to 100 Ω behind 100 Ω, operating point from 0 V: 99 V puts 49.5 V on it
+    (converges, the last of the 100 iterations the full step), 101 V puts 50.5 V (raises, and the
+    error names the cap instead of the table's shape)."""
+    c = Circuit(nodes=["s", "m"], probes=["m"], elements=[
+        VoltageSource("VS", "s", "0", Dc(source_v)), Resistor("R1", "s", "m", 100.0),
+        TableConductance("G", "m", "0", (-1.0, 1.0), (-0.01, 0.01))])
+    if converges:
+        res = tr.simulate(c, step_s=1e-12, stop_s=2e-12)
+        assert float(np.max(np.abs(res.node_voltages_v["m"] - source_v / 2))) <= 1e-9 * source_v
+        return
+    with pytest.raises(tr.ConvergenceError) as info:
+        tr.simulate(c, step_s=1e-12, stop_s=2e-12)
+    msg = str(info.value)
+    travel = tr.NEWTON_MAX_ITERATIONS * tr.NEWTON_VOLTAGE_LIMIT_V
+    assert f"{travel:g} V" in msg and "voltage limit" in msg, msg
 
 
 # ------------------------------------------- fix round 1: no Newton cycle on a monotone table

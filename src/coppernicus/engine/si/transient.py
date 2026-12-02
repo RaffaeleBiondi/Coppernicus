@@ -249,9 +249,8 @@ not re-read for this module, no section number claimed):
   currents and one solve with the existing factorization (nothing is factorized, nothing
   committed). This is P. Deuflhard's natural monotonicity test (*Newton Methods for Nonlinear
   Problems: Affine Invariance and Adaptive Algorithms*, Springer Series in Computational
-  Mathematics 35, 2004, ch. 3 "Systems of Equations: Global Newton Methods", sec. 3.3, the
-  error-oriented one; chapter and section checked against the author's contents listing, the
-  test's exact form there not re-read), with plain halving in place of its predicted damping
+  Mathematics 35, 2004; chapter and section UNVERIFIED, the book not checked for this module: an
+  open item for the G0 owner), with plain halving in place of its predicted damping
   factor. It is measured in volts because a residual norm over all rows mixes the branch rows'
   volts with the KCL rows' amperes: after a source step the source row dominates and shrinks by
   1 − α at every shortened step, so a decrease test on |F| (Armijo, factor 1 − 1e-4·α) was
@@ -269,7 +268,10 @@ not re-read for this module, no section number claimed):
   changes between segments and, at a table point, takes the slope above it, so no convergence
   proof is claimed: what can still fail is a table with no solution in the circuit (a flat end
   driven past its current), a non-monotonic table (several roots, or a residual minimum that is
-  not a root, where the halvings run out every time), and progress too slow for the cap. Measured
+  not a root, where the halvings run out every time), an element whose voltage must move more
+  than NEWTON_MAX_ITERATIONS × NEWTON_VOLTAGE_LIMIT_V = 50 V in one solve (from the last solution,
+  or from 0 V at the operating point: even a linear table; measured, a 2-point 100 Ω table behind
+  100 Ω converges from 99 V and raises from 101 V), and progress too slow for the cap. Measured
   besides the gates: the review's 24 IBIS-like pulldown probes (steep clamp below 0 V, 10 Ω
   triode, flat saturation; at a line end under ideal steps; C_comp 0 / 0.1 / 1 pF; h = 5 and
   37 ps) converge with at most 7 iterations per solve (6 before backtracking).
@@ -1023,7 +1025,8 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     assumptions = [
         "initial state: the DC operating point at t = 0 (capacitors open, inductors short, every "
         "source at its t = 0 value; at a jump the value before it)",
-        f"integration: trapezoidal at the fixed step h = {h:.6g} s; each source value jump starts "
+        f"integration: trapezoidal at the fixed step h = {h:.6g} s; each value jump of a source or "
+        f"of a table conductance's k(t) starts "
         f"{m} backward-Euler sub-steps of h/{m} at the sub-step that holds it, and trapezoidal "
         f"sub-steps of h/{m} fill the rest of the intervals those touch ({plan.be_intervals} "
         f"interval(s)); slope changes (ramp corners, PWL points) are integrated by the trapezoidal "
@@ -1442,10 +1445,14 @@ class _Newton:
         return (f"Newton-Raphson did not converge at t = {t_s:.6g} s ({what}) after "
                 f"{NEWTON_MAX_ITERATIONS} iterations: nodes still moving: {', '.join(parts) or 'none'}; "
                 f"nonlinear elements not converged: {', '.join(bad[:10]) or 'none'}. The iteration "
-                f"(voltage-limited, with backtracking on the residual) can still fail on a table with no "
-                f"solution in this circuit (a flat end driven past its current), on a non-monotonic "
-                f"table (several roots, or a residual minimum that is not a root) and, rarely, on slow "
-                f"progress across many table segments: check those tables")
+                f"(voltage-limited, with backtracking on the residual) cannot converge when an element's "
+                f"voltage must move more than {NEWTON_MAX_ITERATIONS} iterations × the voltage limit "
+                f"{NEWTON_VOLTAGE_LIMIT_V:g} V = {NEWTON_MAX_ITERATIONS * NEWTON_VOLTAGE_LIMIT_V:g} V in "
+                f"one solve (from the last solution, or from 0 V at the operating point), even on a "
+                f"linear table (a node's last full update above the limit: it was still travelling); it "
+                f"can also fail on a table with no solution in this circuit (a flat end driven past its "
+                f"current), on a non-monotonic table (several roots, or a residual minimum that is not a "
+                f"root) and, rarely, on slow progress across many table segments: check those tables")
 
 
 def _check_operating_point(circuit: Circuit, devices: Sequence[Device]) -> None:
