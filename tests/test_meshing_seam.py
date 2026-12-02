@@ -176,6 +176,19 @@ def test_no_copper_lost_silently_and_kipis_fallbacks(name, monkeypatch):
     _check(pts, tris, holed, [hole])
 
 
+def test_copper_a_hole_seed_empties_is_not_lost_silently(name, monkeypatch):
+    # A hole seed in the copper (KiPI checks its seeds on the exact geometry, the mesher meshes the
+    # one snapped to 1 nm, where a sliver ring can vanish): the hole flood from it empties the
+    # copper up to the pad outlines, which leaves a mesh, only the pad's.
+    hole = _hole(X0 + 0.5, Y0 + 0.5, 0.2)
+    holed = box(X0, Y0, X0 + 2, Y0 + 1).difference(hole)
+    pad = box(X0 + 1.4, Y0 + 0.4, X0 + 1.6, Y0 + 0.6)
+    seeds = [Point(X0 + 0.05, Y0 + 0.05), Point(X0 + 0.5, Y0 + 0.5)]
+    monkeypatch.setattr(M, "_hole_seeds", lambda p, w=None: seeds)
+    with pytest.raises(M.MeshError, match=r"lost 1\.8\d* mm² of the 1\.88\d* mm² of copper near"):
+        _mesh(name, holed, [pad.boundary], MAX_AREA, 28)
+
+
 def test_install_and_uninstall_are_idempotent_and_restore_kipi(name):
     import kipi.core.mesh.parallel as P
     import kipi.core.viz.meshes as V

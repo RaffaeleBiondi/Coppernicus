@@ -148,5 +148,13 @@ def mesh_polygon(backend, options: Optional[Dict] = None, poly=None, constraints
         rec["status"] = "graded_cap"
     pts, tris, mesh_area = finish(res.pts, res.tris, where)
     rec.update(n_tris=int(len(tris)), n_nodes=int(len(pts)), mesh_area=mesh_area, **(res.info or {}))
+    # The 1 nm snap moves the outline by the grid at most: the triangles cover the copper to within
+    # its perimeter times the grid. Short of that, copper fell out of the mesh (a hole seed lying in
+    # the copper, its flood stopped only by the pad outlines): an error, not a result without it.
+    lost = poly.area - mesh_area
+    if lost > poly.boundary.length * M.NODING_GRID_MM:
+        done("lost")
+        raise M.MeshError(f"The mesher lost {lost:.6g} mm² of the {poly.area:.6g} mm² of copper "
+                          f"{where}: its triangles cover {mesh_area:.6g} mm²")
     done()
     return pts, tris

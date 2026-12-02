@@ -11,6 +11,7 @@ import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
+from kipi.core.mesh.mesher import MeshError
 from kipi.core.progress import Canceled, ProgressReporter
 from kipi.dc.solver import (
     CurrentLoad,
@@ -244,7 +245,7 @@ def solve_rail(board: Board, rail: Rail, settings: Optional[Settings] = None,
         result = run(board.snapshot, problem, _Progress(progress, cancelled))
     except Canceled as e:
         raise Cancelled("solve cancelled") from e
-    except SolveError as e:
+    except (SolveError, MeshError) as e:
         raise EngineError(str(e)) from e
     seconds = time.perf_counter() - t0
 
