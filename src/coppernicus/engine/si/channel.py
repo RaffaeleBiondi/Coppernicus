@@ -402,10 +402,16 @@ class _Proposer:
         # the stop rule's signs of a rail besides the seed's class
         self.pad_count = Counter(p.net for p in snap.pads if p.net)
         self.zone_nets = {z.net for z in snap.zones if z.net and any(z.filled.values())}
+        # each filled zone by its name (when it has one) and the copper layers it is filled on
+        layer_name = {c.id: c.name for c in sorted(snap.stackup.copper, key=lambda c: c.index)}
         self.zone_names: Dict[str, List[str]] = {}
         for z in snap.zones:
-            if z.net in self.zone_nets:
-                self.zone_names.setdefault(z.net, []).append(z.name or f"zone {z.id}")
+            on = [n for lid, n in layer_name.items() if z.filled.get(lid)]
+            if z.net in self.zone_nets and on:
+                label = (f"{z.name} " if z.name else "") + "on " + ", ".join(on)
+                names = self.zone_names.setdefault(z.net, [])
+                if label not in names:
+                    names.append(label)
         self.stops: Dict[str, Tuple[str, List[str], List[str]]] = {}    # net -> (from, reasons, refs)
 
     def _issue(self, kind, severity, message, net="", items=(), layer_id=None, xy=None):

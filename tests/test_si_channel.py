@@ -849,8 +849,15 @@ def test_pins_joined_only_by_their_zone_block_and_the_message_names_the_zone():
     broken = [i for i in p.issues if i.kind == ISLANDS]
     assert len(broken) == 1 and broken[0].severity == ERROR and p.blocked
     msg = broken[0].message
-    assert "N_POUR" in msg and "not modelled in 0.6" in msg and "tracks, pads or vias" in msg
+    assert "(N_POUR on F.Cu)" in msg and "not modelled in 0.6" in msg and "tracks, pads or vias" in msg
     assert "broken" not in msg
+    # unnamed zones are told by their layers
+    b = _board()
+    _two_pads(b)
+    for layer in (F, B):
+        b.zone("N", layer, box(-0.5, -0.5, 20.5, 0.5))
+    (broken,) = [i for i in propose_channel(b.snapshot(), driver="U1.1").issues if i.kind == ISLANDS]
+    assert "(on F.Cu, on B.Cu)" in broken.message
 
 
 def test_a_start_net_that_looks_like_a_rail_is_a_warning():
