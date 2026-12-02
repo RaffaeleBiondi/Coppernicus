@@ -9,7 +9,7 @@ import dataclasses
 import math
 
 import pytest
-from shapely.geometry import box
+from shapely.geometry import Polygon, box
 
 from coppernicus.engine.si import topology
 from coppernicus.engine.si.topology import (
@@ -959,7 +959,9 @@ def test_a_junction_at_the_end_of_a_very_short_contact_stretch_is_exact(graze):
 def test_contact_stretch_ends_are_exact_and_hold_every_cut_made_on_them():
     """One geometry for junctions and for merging: the ends of a track's contact stretches lie
     half its width from the pad's or via's copper (the distance the junction is placed by), and
-    every cut at a pad or via lies in one of those stretches, with no slack."""
+    on these three boards every cut at a pad or via lies in one of those stretches, with no
+    slack. (Not so in general: a cut made by another track whose copper touches the pad may lie
+    outside them, see the same-contact tests below.)"""
     def via_graze(b):
         b.via("N", 0.0, 0.0)
         b.track("N", F, 0.2, (-5.0, 0.37), (5.0, 0.39))
@@ -987,6 +989,316 @@ def test_contact_stretch_ends_are_exact_and_hold_every_cut_made_on_them():
                     assert abs(builder._copper_distance(n, geom.at(s)) - width / 2.0) <= 1e-12
                     checked += 1
     assert checked >= 6
+
+
+def _track_past_a_long_pad(b, width, angle_deg, offset, s_ends, reverse=False):
+    """M: a track of ``width`` at ``angle_deg`` from the long right edge (x = 0.5) of a 1 x 8 pad,
+    its centre-line ``offset`` mm off that edge at y = -3 (s = 0), drawn from s_ends[0] to
+    s_ends[1] mm along it (up and to the left), pads U2 and U3 at its ends. Returns at(s)."""
+    a = math.radians(angle_deg)
+
+    def at(s):
+        return (0.5 + offset - s * math.sin(a), -3.0 + s * math.cos(a))
+
+    b.pad("U1", "1", "N", box(-0.5, -4.0, 0.5, 4.0))
+    ends = (at(s_ends[0]), at(s_ends[1]))
+    b.track("N", F, width, *(ends[::-1] if reverse else ends))
+    b.square_pad("U2", "1", "N", *ends[0], 0.6)
+    b.square_pad("U3", "1", "N", *ends[1], 0.6)
+    return at
+
+
+def _stub(b, width, end):
+    b.track("N", F, width, end, (6.0, end[1]))
+    b.square_pad("S0", "1", "N", 6.0, end[1], 0.6)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_wide_stub_meeting_a_track_just_before_its_pad_is_the_same_contact(reverse):
+    """O1 (re-review 4, cap2): M (w 0.15, 30 deg to the pad's edge) runs over the pad from s = 0
+    (its centre-line half its width off the edge) to s = 2.3; a 0.3 mm stub ends on M's
+    centre-line at s = -0.05, 0.1 mm off the pad: its round end touches the pad, M's copper there
+    does not yet. The stub's cut on M is 0.05 mm of walk from M's contact stretch, within the
+    reach (0.225 mm): one contact, one cut (M's junction, the stretch end at s = 2.3, nearest the
+    pad centre), no loop, and M keeps its 7 mm whichever way it is drawn."""
+    b = _board()
+    at = _track_past_a_long_pad(b, 0.15, 30.0, 0.075, (-3.0, 4.0), reverse)
+    _stub(b, 0.3, at(-0.05))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP, OVERLAP]
+    assert not any(e.a == e.b for e in g.edges)
+    for a, z, length in (("U2", "U3", 7.0), ("U2", "U1", 5.3), ("U1", "U3", 1.7),
+                         ("S0", "U1", 6.0 - at(-0.05)[0])):
+        p = g.path(pad(g, a), pad(g, z))
+        assert p.unique
+        assert abs(p.track_length_mm - length) <= GATE_MM
+
+
+@pytest.mark.parametrize("s_foot", [-0.06, -0.02, 0.02])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_stub_ending_in_a_track_s_copper_beside_its_pad_is_the_same_contact(s_foot, reverse):
+    """O1 (cap): M (w 0.2, 30 deg, its stretch over the pad from s = 0 to 2.4) and a 0.15 mm stub
+    ending 0.08 mm off M's centre-line, towards the pad: its round end touches the pad and its foot
+    on M is at ``s_foot``, before or in M's contact stretch. One contact either way: no loop, M
+    keeps its 7 mm, and its junction (the stretch end at s = 2.4) is the cut."""
+    b = _board()
+    at = _track_past_a_long_pad(b, 0.2, 30.0, 0.1, (-3.0, 4.0), reverse)
+    a = math.radians(30.0)
+    q = at(s_foot)
+    _stub(b, 0.15, (q[0] - 0.08 * math.cos(a), q[1] - 0.08 * math.sin(a)))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP, OVERLAP]
+    assert not any(e.a == e.b for e in g.edges)
+    for a, z, length in (("U2", "U3", 7.0), ("U2", "U1", 5.4), ("U1", "U3", 1.6)):
+        assert abs(g.path(pad(g, a), pad(g, z)).track_length_mm - length) <= GATE_MM
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_stub_end_touching_pad_and_track_only_within_the_tolerance_is_the_same_contact(reverse):
+    """O1 (tol): M (w 0.2) at 1e-3 rad to the pad's edge; a stub end 6.5e-7 mm off the pad and
+    0.1 + 0.9e-6 mm off M's centre-line, in both only by the 1e-6 mm tolerance, its foot on M
+    1.5e-3 mm before M's exact contact stretch. Still one contact: no loop, M keeps its length."""
+    alpha, delta = 1e-3, 1.5e-3
+    norm = math.hypot(alpha, 1.0)
+
+    def x(y):
+        return 0.6 - (y + 3.0) * alpha
+
+    q = (x(-3.0 - delta), -3.0 - delta)
+    e = (q[0] - (0.1 + 0.9e-6) / norm, q[1] - (0.1 + 0.9e-6) * alpha / norm)
+    b = _board()
+    b.pad("U1", "1", "N", box(-0.5, -4.0, 0.5, 4.0))
+    ends = ((x(-10.0), -10.0), (x(10.0), 10.0))
+    b.track("N", F, 0.2, *(ends[::-1] if reverse else ends))
+    b.square_pad("U2", "1", "N", *ends[0], 0.6)
+    b.square_pad("U3", "1", "N", *ends[1], 0.6)
+    _stub(b, 0.1, e)
+    g = net_graph(b.snapshot(), "N")
+    assert not any(e.a == e.b for e in g.edges)
+    assert LOOP not in kinds(g)
+    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 20.0 * norm) <= GATE_MM
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_corner_of_two_tracks_just_before_the_pad_is_the_same_contact(reverse):
+    """O1, the cut being M's own end: cap2 with M starting where the stub ends, at s = -0.05 (a
+    corner 0.1 mm off the pad). The wide stub's round end touches the pad there, so the corner is
+    the pad's node; M's contact stretch starts 0.05 mm on: the same contact, M's own end its one
+    cut there, no loop."""
+    b = _board()
+    at = _track_past_a_long_pad(b, 0.15, 30.0, 0.075, (-0.05, 4.0), reverse)
+    b.track("N", F, 0.3, at(-0.05), (6.0, at(-0.05)[1]))
+    b.square_pad("S0", "1", "N", 6.0, at(-0.05)[1], 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert LOOP not in kinds(g)
+    assert not any(e.a == e.b for e in g.edges)
+    assert abs(g.path(pad(g, "U1"), pad(g, "U3")).track_length_mm - 4.05) <= GATE_MM
+
+
+@pytest.mark.parametrize("x_stub", [0.0, 0.05])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_stub_between_two_contact_stretches_makes_them_one_contact(x_stub, reverse):
+    """O1, two stretches: M (w 0.1) runs 0.04 mm off the edge of a pad with a 0.3 mm notch in
+    that edge, so its contact has two stretches 0.24 mm apart; a 0.6 mm stub ends on M over the
+    notch, its round end touching the pad on both sides: its cut is within the reach (0.35 mm) of
+    both stretches, all one contact. One cut, the junction nearest the pad centre (its
+    projection, in the second stretch), no loops, whichever way M is drawn; both overlap issues
+    of M name that cut."""
+    notched = Polygon([(-2, 0), (-0.15, 0), (-0.15, -0.5), (0.15, -0.5), (0.15, 0), (3, 0), (3, -1),
+                       (-2, -1)])
+    b = _board()
+    b.pad("U1", "1", "N", notched)
+    ends = ((-5.0, 0.04), (5.0, 0.04))
+    b.track("N", F, 0.1, *(ends[::-1] if reverse else ends))
+    b.square_pad("U2", "1", "N", -5.0, 0.04, 0.6)
+    b.square_pad("U3", "1", "N", 5.0, 0.04, 0.6)
+    b.track("N", F, 0.6, (x_stub, 0.04), (x_stub, 6.0))
+    b.square_pad("S0", "1", "N", x_stub, 6.0, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP, OVERLAP, OVERLAP]
+    assert not any(e.a == e.b for e in g.edges)
+    cx = notched.centroid.x
+    for a, z, length in (("U2", "U3", 10.0), ("U2", "U1", 5.0 + cx), ("S0", "U1", 5.96)):
+        p = g.path(pad(g, a), pad(g, z))
+        assert p.unique
+        assert abs(p.track_length_mm - length) <= GATE_MM
+    over_m = [i for i in g.issues if abs(i.y_mm - 0.04) <= 1e-12 and abs(i.x_mm - cx) <= GATE_MM]
+    assert len(over_m) == 2
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_stub_meeting_a_track_further_than_the_reach_before_its_pad_keeps_the_loop(reverse):
+    """O1's control: M (w 0.15) at asin(0.1) to the pad's edge, the 0.3 mm stub ending on its
+    centre-line 0.14 mm off the pad (its round end still touches it), 0.65 mm of walk before M's
+    contact stretch: more than the reach (0.225 mm), so that is a second contact and M's piece
+    from the stub to its junction (the pad centre's projection) is a loop on the pad."""
+    angle = math.degrees(math.asin(0.1))
+    b = _board()
+    at = _track_past_a_long_pad(b, 0.15, angle, 0.075, (-3.0, 9.0), reverse)
+    _stub(b, 0.3, at(-0.65))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([LOOP, OVERLAP, OVERLAP])
+    (loop,) = [e for e in g.edges if e.a == e.b]
+    s_junction = 0.575 * 0.1 + 3.0 * math.cos(math.radians(angle))
+    assert abs(loop.length_mm - (0.65 + s_junction)) <= GATE_MM
+    assert g.nodes[loop.a].ref == "U1"
+
+
+def _arc_by_a_pad_corner(gap, along, reverse=False):
+    """I1's board (re-review 4): an arc (r 10 about the origin, 30 to 150 deg, w 0.2) and a pad
+    ``along`` x 0.5 mm on its concave side, one corner on the radius through the middle of the
+    chord nearest 100 deg of the polygon drawn for the arc, ``gap`` mm short of the arc's exact
+    copper (negative: inside it), its long edge running 30 deg inward from the tangent. Returns
+    the board, the corner's angle and the sagitta of the chords."""
+    def pt(deg, r=10.0):
+        return (r * math.cos(math.radians(deg)), r * math.sin(math.radians(deg)))
+
+    def arc(b):
+        b.arc("N", F, 0.2, *((pt(150), pt(90), pt(30)) if reverse else (pt(30), pt(90), pt(150))))
+
+    probe = _board()
+    arc(probe)
+    builder = topology._Builder(probe.snapshot(), "N")
+    builder.build()
+    chord = list(builder.track_geom[0][0].line().coords)
+    mids = [((x0 + x1) / 2.0, (y0 + y1) / 2.0) for (x0, y0), (x1, y1) in zip(chord, chord[1:])]
+    m = min(mids, key=lambda p: abs(math.degrees(math.atan2(p[1], p[0])) - 100.0))
+    phi, sagitta = math.atan2(m[1], m[0]), 10.0 - math.hypot(*m)
+    rc = 10.0 - 0.1 - gap
+    c = (rc * math.cos(phi), rc * math.sin(phi))
+    tang, inward = (-math.sin(phi), math.cos(phi)), (-math.cos(phi), -math.sin(phi))
+    k, s = math.cos(math.radians(30.0)), math.sin(math.radians(30.0))
+    u = (k * tang[0] + s * inward[0], k * tang[1] + s * inward[1])
+    v = (k * inward[0] - s * tang[0], k * inward[1] - s * tang[1])
+    b = _board()
+    b.pad("U1", "1", "N", Polygon([c, (c[0] + along * u[0], c[1] + along * u[1]),
+                                   (c[0] + along * u[0] + 0.5 * v[0], c[1] + along * u[1] + 0.5 * v[1]),
+                                   (c[0] + 0.5 * v[0], c[1] + 0.5 * v[1])]))
+    arc(b)
+    b.square_pad("U2", "1", "N", *pt(30), 0.6)
+    b.square_pad("U3", "1", "N", *pt(150), 0.6)
+    return b, phi, sagitta
+
+
+@pytest.mark.parametrize("along", [2.0, 4.0, 8.0])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_arc_polygon_over_a_pad_its_exact_copper_does_not_touch_is_not_joined(along, reverse):
+    """I1 (re-review 4): the polygon drawn for the arc (chords) reaches past its exact copper on
+    the concave side by up to the chords' sagitta; a pad corner half a sagitta short of the exact
+    copper overlaps the polygon only. Contact is decided by the exact geometry: no join (not at
+    the pad centre's projection, 0.8 to 4.1 mm from there), and a near_miss issue naming both."""
+    _, _, sagitta = _arc_by_a_pad_corner(0.0, along)
+    b, _, _ = _arc_by_a_pad_corner(sagitta / 2.0, along, reverse)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([ISLANDS, topology.NEAR_MISS])
+    assert topology.NEAR_MISS in topology.ISSUE_KINDS
+    issue = next(i for i in g.issues if i.kind == topology.NEAR_MISS)
+    arc = next(e for e in g.edges if e.kind == "arc")
+    assert set(issue.items) == {arc.item, g.nodes[pad(g, "U1")].item}
+    assert "NOT joined" in issue.message
+    assert not g.connected(pad(g, "U2"), pad(g, "U1"))
+    with pytest.raises(TopologyError):
+        g.path(pad(g, "U2"), pad(g, "U1"))
+    assert (len(g.nodes), len(g.edges)) == (3, 1)
+    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 20.0 * math.pi / 3.0) <= GATE_MM
+    assert any(a.startswith("Track over a pad or via:") and "near_miss" in a for a in g.assumptions)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_arc_whose_exact_copper_reaches_a_pad_corner_is_joined_at_the_graze(reverse):
+    """I1's control: the same corner 2 um inside the arc's exact copper: joined there, on the
+    contact stretch round the corner (sqrt(0.1^2 - 0.098^2) = 0.02 mm either side of it)."""
+    b, phi, _ = _arc_by_a_pad_corner(-0.002, 4.0, reverse)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP]
+    graze = 10.0 * (phi - math.radians(30.0))
+    half = math.sqrt(0.1 ** 2 - 0.098 ** 2)
+    assert abs(g.path(pad(g, "U2"), pad(g, "U1")).track_length_mm - graze) <= half * 10.0 / 9.902 + 1e-6
+    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 20.0 * math.pi / 3.0) <= GATE_MM
+
+
+@pytest.mark.parametrize("gap, joined", [(None, False), (-0.002, True)])
+def test_arc_polygon_over_a_track_its_exact_copper_does_not_touch_is_not_joined(gap, joined):
+    """I1's rule for two tracks: a 0.2 mm stub ends on the arc's concave side, its round end half
+    a chord sagitta short of the arc's exact copper, where the arc's polygon reaches furthest in:
+    only the drawn copper overlaps, no join, a near_miss issue naming both (and the stub's end
+    dangles). With the end 2 um inside the exact copper it is joined, at the arc's point there."""
+    _, phi, sagitta = _arc_by_a_pad_corner(0.0, 2.0)
+    gap = sagitta / 2.0 if gap is None else gap
+    b = _board()
+    b.arc("N", F, 0.2, (10.0 * math.cos(math.pi / 6), 5.0), (0.0, 10.0), (-10.0 * math.cos(math.pi / 6), 5.0))
+    b.square_pad("U2", "1", "N", 10.0 * math.cos(math.pi / 6), 5.0, 0.6)
+    b.square_pad("U3", "1", "N", -10.0 * math.cos(math.pi / 6), 5.0, 0.6)
+    r_end = 10.0 - 0.2 - gap
+    b.track("N", F, 0.2, (r_end * math.cos(phi), r_end * math.sin(phi)),
+            ((r_end - 3.0) * math.cos(phi), (r_end - 3.0) * math.sin(phi)))
+    b.square_pad("S0", "1", "N", (r_end - 3.0) * math.cos(phi), (r_end - 3.0) * math.sin(phi), 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 20.0 * math.pi / 3.0) <= GATE_MM
+    if joined:
+        assert kinds(g) == [OVERLAP]
+        assert abs(g.issues[0].distance_mm - 0.198) <= GATE_MM
+        u2_s0 = 10.0 * (phi - math.pi / 6.0) + 3.0
+        assert abs(g.path(pad(g, "U2"), pad(g, "S0")).track_length_mm - u2_s0) <= GATE_MM
+    else:
+        assert kinds(g) == sorted([DANGLING_END, ISLANDS, topology.NEAR_MISS])
+        issue = next(i for i in g.issues if i.kind == topology.NEAR_MISS)
+        assert len(set(issue.items)) == 2 and "NOT joined" in issue.message
+        assert abs(issue.distance_mm - (0.2 + gap)) <= GATE_MM
+        assert not g.connected(pad(g, "U2"), pad(g, "S0"))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_track_inside_a_wide_arc_is_joined_only_at_the_end_whose_exact_copper_touches(reverse):
+    """An arc of radius 60 (drawn with 5 deg chords, 0.057 mm of sagitta) and a 0.2 mm track
+    inside it, across the radius at x = 0, from x = -0.2 to 1: the drawn copper overlaps at both
+    ends. The end at x = 1 is 60 - hypot(1, 59.795) = 0.1966 mm from the arc's centre-line (the
+    copper touches: joined); the one at x = -0.2 is 0.2047 mm from it, 4.7 um clear: a near_miss,
+    not joined (and that end dangles)."""
+    def pt(deg):
+        return (60.0 * math.cos(math.radians(deg)), 60.0 * math.sin(math.radians(deg)))
+
+    b = _board()
+    b.arc("N", F, 0.2, pt(80), pt(90), pt(100))
+    b.square_pad("U2", "1", "N", *pt(80), 0.6)
+    b.square_pad("U3", "1", "N", *pt(100), 0.6)
+    ends = ((-0.2, 59.795), (1.0, 59.795))
+    b.track("N", F, 0.2, *(ends[::-1] if reverse else ends))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([DANGLING_END, topology.NEAR_MISS, OVERLAP])
+    by_kind = {i.kind: i for i in g.issues}
+    assert abs(by_kind[topology.NEAR_MISS].distance_mm - (60.0 - math.hypot(0.2, 59.795))) <= 1e-6
+    assert by_kind[topology.NEAR_MISS].distance_mm > 0.2
+    assert by_kind[OVERLAP].distance_mm <= 0.2
+    assert abs(by_kind[OVERLAP].distance_mm - (60.0 - math.hypot(1.0, 59.795))) <= 1e-4
+    assert (by_kind[DANGLING_END].x_mm, by_kind[DANGLING_END].y_mm) == (-0.2, 59.795)
+    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 60.0 * math.radians(20.0)) <= GATE_MM
+
+
+@pytest.mark.parametrize("ys", [(-1.0, 1.0), (-1.0, 2.0), (2.0, -1.0)])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cuts_in_a_contact_stretch_with_no_junction_keep_the_one_nearest_the_centre(ys, reverse):
+    """Step 3 of the kept-cut order (re-review 4, r3): M (w 0.3) runs up beside the 1 x 8 pad and
+    ends free at (0.55, 3), where a short track takes it into the pad: M's own join over the pad
+    is corner copper (left out), so its contact stretch has no junction. Two stubs end in the pad
+    and in M's copper: one cut, the one nearest the pad centre ((0.55, -1); at y = -1 and 1 as
+    near as each other, the smaller (x, y)), whichever way M is drawn: U2-U1 = 9 mm. The stub
+    joins and the short track close a loop only together (each alone does not), so it is listed."""
+    b = _board()
+    b.pad("U1", "1", "N", box(-0.5, -4.0, 0.5, 4.0))
+    ends = ((0.55, -10.0), (0.55, 3.0))
+    b.track("N", F, 0.3, *(ends[::-1] if reverse else ends))
+    b.square_pad("U2", "1", "N", 0.55, -10.0, 0.6)
+    b.track("N", F, 0.2, (0.55, 3.0), (0.0, 3.0))
+    for k, y in enumerate(ys):
+        b.track("N", F, 0.1, (0.45, y), (6.0, y))
+        b.square_pad(f"S{k}", "1", "N", 6.0, y, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [LOOP]
+    assert abs(g.path(pad(g, "U2"), pad(g, "U1")).track_length_mm - 9.0) <= GATE_MM
+    for k in range(2):
+        assert abs(g.path(pad(g, f"S{k}"), pad(g, "U2")).track_length_mm - 14.55) <= GATE_MM
+    assert any(a.startswith("Corner copper:") and "judged alone" in a for a in g.assumptions)
 
 
 def test_acute_fan_out_from_one_pad_is_not_an_overlap():
