@@ -697,6 +697,137 @@ def test_a_big_pad_does_not_widen_the_reach():
     assert abs(p.track_length_mm - 3.0) <= GATE_MM                # from (0, 2) over the pad
 
 
+# Re-review 2 probes. Expected values are fc91a3a's outputs (N1, N2) and closed forms (N3).
+
+def _long_pad_with_m(b, mw=0.3):
+    b.pad("U1", "1", "N", box(-0.5, -4.0, 0.5, 4.0))
+    b.track("N", F, mw, (0.55, -10.0), (0.55, 10.0))
+    b.square_pad("U2", "1", "N", 0.55, -10.0, 0.6)
+    b.square_pad("U3", "1", "N", 0.55, 10.0, 0.6)
+
+
+@pytest.mark.parametrize("stubs", [((0.45, 3.0),), ((0.45, 3.0), (0.45, -3.0))])
+def test_joins_in_one_contact_stretch_of_a_track_over_a_pad_are_one_cut(stubs):
+    """P1a/P1b: M runs lengthwise over a 1 x 8 pad; stubs end in the pad and in M's copper. All
+    of M's joins to the pad lie in one stretch of its contact with the pad: one cut, no loop,
+    and M's own path stays its full 20 mm."""
+    b = _board()
+    _long_pad_with_m(b)
+    for n, (x, y) in enumerate(stubs):
+        b.track("N", F, 0.1, (x, y), (6.0, y))
+        b.square_pad(f"S{n}", "1", "N", 6.0, y, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP]
+    assert not any(e.a == e.b for e in g.edges)
+    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 20.0) <= GATE_MM
+
+
+def test_a_stub_from_the_pad_centre_crossing_a_track_over_the_pad_is_no_loop():
+    """P1c: the stub's cuts at the pad (its start and the crossing with M) lie in one stretch of
+    its contact with the pad: one cut."""
+    b = _board()
+    _long_pad_with_m(b)
+    b.track("N", F, 0.1, (0.0, 0.0), (6.0, 0.0))
+    b.square_pad("S0", "1", "N", 6.0, 0.0, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP, OVERLAP]
+    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 20.0) <= GATE_MM
+
+
+def test_a_track_across_a_pad_with_a_stub_ending_in_both_is_one_cut():
+    """P1d: M crosses the 1 x 8 pad's width at y = 2; a stub ends at (0.3, 2.05), in the pad and in
+    M's copper."""
+    b = _board()
+    b.pad("U1", "1", "N", box(-0.5, -4.0, 0.5, 4.0))
+    b.track("N", F, 0.2, (-5.0, 2.0), (5.0, 2.0))
+    b.square_pad("U2", "1", "N", -5.0, 2.0, 0.6)
+    b.square_pad("U3", "1", "N", 5.0, 2.0, 0.6)
+    b.track("N", F, 0.1, (0.3, 2.05), (3.0, 6.0))
+    b.square_pad("S0", "1", "N", 3.0, 6.0, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP]
+    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 10.0) <= GATE_MM
+
+
+@pytest.mark.parametrize("second, length", [((5.0, 5.55), 0.55 + 5.0 * math.sqrt(2.0)), ((0.0, 10.0), 10.0)])
+def test_a_bend_within_half_a_width_of_its_pad_is_not_a_loop(second, length):
+    """P4a/P4b: a track leaves a 1 mm pad and bends 0.05 mm outside its edge (inside w/2): the
+    walk back to the pad runs from where the first segment's copper leaves it, i.e. 0 mm."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 1.0)
+    b.track("N", F, 0.2, (0.0, 0.0), (0.0, 0.55))
+    b.track("N", F, 0.2, (0.0, 0.55), second)
+    b.square_pad("U2", "1", "N", *second, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert g.issues == ()
+    assert abs(g.path(pad(g, "U1"), pad(g, "U2")).track_length_mm - length) <= GATE_MM
+
+
+def test_a_bend_within_half_a_width_of_a_via_ring_is_not_a_loop():
+    """P4v: the same bend 0.05 mm outside a 0.6 mm via's ring."""
+    b = _board()
+    b.via("N", 0.0, 0.0)
+    b.track("N", B, 0.2, (0.0, 0.0), (0.0, -5.0))
+    b.square_pad("U1", "1", "N", 0.0, -5.0, 0.6, layers=(B,))
+    b.track("N", F, 0.2, (0.0, 0.0), (0.0, 0.35))
+    b.track("N", F, 0.2, (0.0, 0.35), (5.0, 5.35))
+    b.square_pad("U2", "1", "N", 5.0, 5.35, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert g.issues == ()
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - (5.0 + 0.35 + 5.0 * math.sqrt(2.0))) <= GATE_MM
+
+
+def test_a_via_ring_touching_its_pad_with_a_track_between_is_not_a_loop():
+    """P5: a via's ring overlaps a 1 mm pad; a 0.7 mm track joins their centres. The walk between
+    them runs from copper edge to copper edge: 0 mm, so no contact is added."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 1.0)
+    b.via("N", 0.7, 0.0)
+    b.track("N", F, 0.2, (0.0, 0.0), (0.7, 0.0))
+    b.track("N", B, 0.2, (0.7, 0.0), (10.0, 0.0))
+    b.square_pad("U2", "1", "N", 10.0, 0.0, 0.6, layers=(B,))
+    g = net_graph(b.snapshot(), "N")
+    assert g.issues == ()
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - 10.0) <= GATE_MM and p.unique
+
+
+def test_a_junction_at_a_contact_stretch_end_is_exact():
+    """J2 (N3): a track grazes the corner (0.5, 4) of a 1 x 8 pad, 0.12/sqrt2 mm from it; the
+    junction is the contact stretch's end nearer the pad centre, h = sqrt(0.1^2 - 2 * 0.06^2)
+    past the corner's foot."""
+    b = _board()
+    b.pad("U1", "1", "N", box(-0.5, -4.0, 0.5, 4.0))
+    b.track("N", F, 0.2, (0.0, 4.62), (5.0, -0.38))
+    b.square_pad("U2", "1", "N", 0.0, 4.62, 0.6)
+    b.square_pad("U3", "1", "N", 5.0, -0.38, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP]
+    h = math.sqrt(0.1 ** 2 - 2 * 0.06 ** 2)
+    r2 = math.sqrt(2.0)
+    assert abs(g.path(pad(g, "U1"), pad(g, "U3")).track_length_mm - (4.44 * r2 - h)) <= GATE_MM
+    assert abs(g.path(pad(g, "U1"), pad(g, "U2")).track_length_mm - (0.56 * r2 + h)) <= GATE_MM
+
+
+def test_an_arc_junction_at_a_contact_stretch_end_is_exact():
+    """J3 (N3): the long-pad arc test with the pad shifted to centre (0.2, 0.5): its projection
+    on the arc lies outside the contact stretch, so the junction is the stretch end at
+    acos(0.8/3)."""
+    b = _board()
+    b.pad("U1", "1", "N", box(-0.3, -3.5, 0.7, 4.5))
+    q = 3.0 / math.sqrt(2.0)
+    b.arc("N", F, 0.2, (0.0, -3.0), (q, q), (-3.0, 0.0))
+    b.track("N", F, 0.2, (-3, 0), (-10, 0))
+    b.square_pad("U2", "1", "N", -10.0, 0.0, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([LOOP, OVERLAP])
+    th = math.acos(0.8 / 3.0)
+    assert abs(g.path(pad(g, "U1"), pad(g, "U2")).track_length_mm - (3.0 * (math.pi - th) + 7.0)) <= GATE_MM
+    loop = next(e for e in g.edges if e.a == e.b)
+    assert abs(loop.length_mm - 3.0 * (th + math.pi / 2.0)) <= GATE_MM
+
+
 def test_acute_fan_out_from_one_pad_is_not_an_overlap():
     """Two 0.2 mm tracks leave U1 10 degrees apart: their copper overlaps for about 1.15 mm, all
     of it the fan-out's own copper at the pad. No join, no issue."""
@@ -782,6 +913,8 @@ def test_short_chamfer_at_a_corner_is_not_an_overlap():
     # the rules that leave it out are returned as data, with their numbers (GC4)
     assert any(a.startswith("Corner copper:") and "half the two tracks' widths" in a for a in g.assumptions)
     assert any(a.startswith("Same contact:") and "1 % of the reach" in a for a in g.assumptions)
+    assert any(a.startswith("Track over a pad or via:") and "up to the stretch's length" in a
+               for a in g.assumptions)
 
 
 def test_tight_hairpin_arms_that_overlap_are_joined_into_a_loop():
