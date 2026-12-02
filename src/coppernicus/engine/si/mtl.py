@@ -86,10 +86,13 @@ of them: gates with ideal steps use a homogeneous line and h dividing its delay;
 the FEM gate (``tests/test_si_mtl.py``) measures the error against the exact even/odd solution and
 its order over three halvings of h. Measured there (coupled microstrip from the FEM, Td_even 307.6 ps,
 Td_odd 287.0 ps, 0.5 ns ramp, 50 Ω at every port, h0 = Td_odd/50 = 5.74 ps, so the odd mode is
-read at solve times and Td_even/h = 53.60, 107.20, 214.40, 428.80): max error 1.96e-4, 6.5e-5,
-1.31e-4, 5.4e-6 of the swing at h0 … h0/8, successive orders 1.59, −1.00, 4.60, 1.73 over the three
-halvings; every error within the analytic first-order bound K·h of the interpolation (at most 0.36
-of K). With both modal delays multiples of h the result equals the exact solution to rounding.
+read at solve times and Td_even/h = 53.60, 107.20, 214.40, 428.80): max error 3.66e-4, 1.22e-4,
+2.44e-4, 1.01e-5 of the aggressor's launched swing (0.536 V) at h0 … h0/8, successive orders 1.59,
+−1.00, 4.60, 1.73 over the three halvings (not monotone: set by Td_even mod h); every error within
+the analytic first-order bound K·h of the interpolation (at most 0.36 of K). Relative to the victim's
+own peak (13.3 mV far, 22.1 mV near) the same errors are 1.5 % and 0.24 % at h0: crosstalk results
+should report their timestep error against the crosstalk peak too. With both modal delays multiples
+of h the result equals the exact solution to rounding.
 
 Limitations (declared): lossless, constant matrices, ground reference; R_dc as lumped subsections is
 the IR builder's (spec A2), no shunt G (D5). As for ``TLine``, the jump times of an ideal step are not

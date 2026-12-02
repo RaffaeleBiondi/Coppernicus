@@ -10,19 +10,22 @@ two independent ``TLine`` elements of task 0.1b, the reciprocity gate with the s
 
 Definitions fixed before measuring:
 
-* "swing" is the source EMF's step amplitude v_s (1 V here), the driver's swing (spec A3 uses the swing
-  of the driven signal). Where a stricter reference is used it is said (the analytic gate's far end is
-  held to 1e-6 of V_A = v_s/2, the voltage launched on the aggressor).
+* "swing" is the aggressor's launched swing (coordinator ruling 2026-12-02): the step launched at the
+  aggressor's near end before any reflection returns, EMF·Z/(Z + Rs) per mode. For the matched
+  analytic coupler it is V_A = v_s/2 (its input impedance is √(Z_e·Z_o), the termination); for the FEM
+  gate v_s/2·(Z_e/(50 + Z_e) + Z_o/(50 + Z_o)) (``fem_launched_swing_v``). v_s is the source EMF's
+  step (1 V here).
 * "relative" for whole waveforms (decoupled, reciprocity) is max |a − b| over the run divided by
   max |b|, per probe.
 * Continuity: the engine's waveforms are LEFT-continuous at an ideal step (circuit.py), the oracle's
   ``Ramp`` with rise_s = 0 RIGHT-continuous; samples at the instant an ideal step arrives are left out
   of whole-waveform comparisons with an ideal step, and say so.
 * "Can fail": each gate is also run with a deliberately broken modal model (``mtl.modal_decomposition``
-  monkeypatched: modal impedances swapped or one 10 % high, T_I = T_V, modal delays swapped) and the
-  test asserts the gate's own metric then exceeds its tolerance, so a gate that cannot fail would show
-  up here. Where a fault is invisible to a gate by construction (T_I = T_V when T_V is orthogonal,
-  swapped delays on a homogeneous line), that is asserted too and the gate that does see it is named.
+  monkeypatched: modal impedances swapped or one 10 % high, T_I = T_V, modal delays swapped) or history
+  (``History.interpolate`` a hold, for the FEM gate's K·h clause) and the test asserts the gate's own
+  metric then exceeds its tolerance, so a gate that cannot fail would show up here. Where a fault is
+  invisible to a gate by construction (T_I = T_V when T_V is orthogonal, swapped delays on a
+  homogeneous line), that is asserted too and the gate that does see it is named.
 """
 
 import functools
@@ -36,7 +39,7 @@ import pytest
 from si_refs import crosstalk, lattice
 
 from coppernicus.engine import meshing
-from coppernicus.engine.si import mtl
+from coppernicus.engine.si import mtl, tline
 from coppernicus.engine.si import transient as tr
 from coppernicus.engine.si.circuit import (
     MTL,
@@ -327,8 +330,7 @@ def fem_matrices():
 
 
 def fem_errors(h):
-    """Max |engine − exact| over every sample of the four ports, as a fraction of the swing (one value
-    per probe), at step h, and the run."""
+    """Max |engine − exact| (V) over every sample of each of the four ports at step h, and the run."""
     ll, cc, _ = fem_matrices()
     res = tr.simulate(pair_circuit(ll, cc, FEM_LEN, Step(0.0, V_S, 0.0, FEM_RISE), r_ohm=FEM_R), step_s=h,
                       stop_s=FEM_STOP)
@@ -336,13 +338,13 @@ def fem_errors(h):
                                               source=lattice.Ramp(0.0, V_S, 0.0, FEM_RISE),
                                               near=PI_50, far=PI_50)
     want = {"n1": exact.near_1_v, "n2": exact.near_2_v, "f1": exact.far_1_v, "f2": exact.far_2_v}
-    return {p: float(np.max(np.abs(res.node_voltages_v[p] - w))) / V_S for p, w in want.items()}, res
+    return {p: float(np.max(np.abs(res.node_voltages_v[p] - w))) for p, w in want.items()}, res
 
 
 @functools.lru_cache(maxsize=None)
 def fem_errors_at(j: int):
-    """fem_errors at h0/2**j, cached (the gate and the bound check share the runs; never used with a
-    monkeypatched modal model)."""
+    """fem_errors at h0/2**j, cached (shared by the gate's clauses; never used with a monkeypatched
+    model or history)."""
     return fem_errors(fem_h0()[0] / 2 ** j)
 
 
@@ -353,110 +355,100 @@ def fem_h0():
     return min(td_e, td_o) / 50, td_e, td_o
 
 
+def fem_launched_swing_v() -> float:
+    """The aggressor's launched swing (V), the FEM gate's "swing" (coordinator ruling 2026-12-02): the step
+    at the aggressor's near end before any reflection returns, EMF·Z/(Z + Rs) per mode, the source's
+    v_s/2 into each of the even and odd modes (``symmetric_pair_voltages``' decomposition, pi
+    terminations without R_b): v_s/2·(Z_e/(Rs + Z_e) + Z_o/(Rs + Z_o)), Z_e and Z_o the oracle's."""
+    ll, cc, _ = fem_matrices()
+    m = crosstalk.symmetric_pair(ll, cc)
+    return V_S / 2 * sum(lattice.launch_factor(FEM_R, z) for z in (m.z_even_ohm, m.z_odd_ohm))
+
+
+def fem_interpolation_bound_v_per_s(h: float) -> dict:
+    """K per end (V/s) at step h, computed from the oracle's modes and lattice coefficients only (not from
+    the engine): the analytic bound of the linear interpolation of the modal history, as
+    ``tests/test_si_tline.py`` derives it for one line (task 0.1b's amended non-commensurate gate),
+    applied per mode. The pi terminations without R_b decouple the modes exactly, so each mode is a scalar
+    line (Z_m, Td_m) between 50 Ω ends driven by v_s/2 (the oracle's even/odd decomposition); a line's
+    voltage is V_even ± V_odd, so per probe the two modes' errors add. A mode whose delay is a multiple of
+    h is read at solve times: no error. For the other: the launched wave w = 2·incident has a slope
+    change D_1 = 2·α·(v_s/2)/t_r at each of the source's two ramp corners (α = Z_m/(50 + Z_m),
+    ``lattice.launch_factor``); on traversal m it carries D_m = D_1·|Γ|^(m−1) (Γ =
+    ``lattice.reflection_coefficient``(50, Z_m), equal at both ends); interpolating across a corner errs
+    by at most D_m·h/4 (both corners counted on every traversal, conservative); the error of the delayed
+    wave E reaches the end's voltage through (1 + Γ)/2 and its reflected wave through Γ, so
+    A_m = |Γ|·A_(m−1) + 2·D_m·h/4 and the end of traversal m (far for odd m, near for even m) gains
+    (1 + Γ)/2·A_m; summed over every traversal in the window (not maximised: overlapping windows add)."""
+    ll, cc, _ = fem_matrices()
+    m = crosstalk.symmetric_pair(ll, cc)
+    k = {"near": 0.0, "far": 0.0}
+    for z, v in ((m.z_even_ohm, m.v_even_m_per_s), (m.z_odd_ohm, m.v_odd_m_per_s)):
+        td = FEM_LEN / v
+        if abs(td / h - round(td / h)) <= 1e-9 * td / h:
+            continue
+        alpha = lattice.launch_factor(FEM_R, z)
+        g = lattice.reflection_coefficient(FEM_R, z)
+        d1 = 2 * alpha * (V_S / 2) / FEM_RISE
+        a = 0.0
+        for trav in range(1, math.ceil(FEM_STOP / td) + 2):
+            a = abs(g) * a + 2 * d1 * abs(g) ** (trav - 1) / 4
+            k["far" if trav % 2 else "near"] += (1 + g) / 2 * a
+    return k
+
+
+ENDS = (("near", ("n1", "n2")), ("far", ("f1", "f2")))
+
+
+def bound_ratios(errors: dict, h: float) -> dict:
+    """Each end's max error over its two ports divided by K·h."""
+    k = fem_interpolation_bound_v_per_s(h)
+    return {end: max(errors[p] for p in probes) / (k[end] * h) for end, probes in ENDS}
+
+
 @needs_rust
 def test_gate_fem_coupled_microstrip_against_the_exact_pair_solution():
-    """GATE (brief, amended 2026-12-02): FEM L and C of a coupled microstrip (task 0.3b's ``extract``: w 0.3
-    mm, s 0.3 mm, h 0.2 mm, εr 4.3, t 0, box 12 mm from the copper), symmetrised (``symmetrised``), 50 mm,
-    0 → 1 V ramp over 0.5 ns from t = 0 behind 50 Ω, every port in 50 Ω (pi terminations, no R_b), 4 ns:
-    the four port waveforms against ``symmetric_pair_voltages`` with the same matrices and terminations.
-    Max difference ≤ 1e-3 of the swing at h0 = (smallest modal delay)/50, decreasing with observed order
-    ≥ 1 over three halvings (h0 … h0/8).
-
-    "Decreasing with observed order ≥ 1 over three halvings" is checked under two readings: here the
-    order over the three halvings, log2(e(h0)/e(h0/8))/3 ≥ 1 (so e(h0/8) < e(h0)), as the coordinator's
-    ledger phrases it ("order ≥ 1 over three halvings"); in
-    ``test_gate_fem_error_decreases_at_every_halving`` a decrease at every halving, the reading this test
-    first asserted, kept verbatim (red as measured: task 0.2 report, ruling requested). The weak-coupling
-    NEXT/FEXT estimates are printed for information only (50 Ω does not match these lines)."""
+    """GATE (brief, amended 2026-12-02, coordinator ruling): FEM L and C of a coupled microstrip (task 0.3b's
+    ``extract``: w 0.3 mm, s 0.3 mm, h 0.2 mm, εr 4.3, t 0, box 12 mm from the copper), symmetrised
+    (``symmetrised``), 50 mm, 0 → 1 V ramp over 0.5 ns from t = 0 behind 50 Ω, every port in 50 Ω (pi
+    terminations, no R_b), 4 ns: the four port waveforms against ``symmetric_pair_voltages`` with the same
+    matrices and terminations. Max difference ≤ 1e-3 of the swing at h0 = (smallest modal delay)/50, and at
+    every h of h0 … h0/8 within the analytic linear-interpolation bound K·h
+    (``fem_interpolation_bound_v_per_s``, per end), with overall observed order log2(e(h0)/e(h0/8))/3 ≥ 1
+    over the three halvings. Swing = the aggressor's launched swing (``fem_launched_swing_v``). The error
+    is not monotone per halving (it is set by each modal delay modulo h, ``tline.py`` "Accuracy"): the
+    successive orders are printed, not asserted. Printed for information: the error relative to each
+    victim port's own peak, and the weak-coupling NEXT/FEXT estimates (50 Ω does not match these lines)."""
     ll, cc, ex = fem_matrices()
     h0, td_e, td_o = fem_h0()
+    swing = fem_launched_swing_v()
     runs = [fem_errors_at(j) for j in range(4)]
     errs = [max(e.values()) for e, _ in runs]
+    ratios = [bound_ratios(e, h0 / 2 ** j) for j, (e, _) in enumerate(runs)]
     orders = [math.log2(a / b) for a, b in zip(errs, errs[1:])]
     overall = math.log2(errs[0] / errs[3]) / 3
     m = crosstalk.symmetric_pair(ll, cc)
-    v_a = V_S * m.z_odd_ohm / (FEM_R + m.z_odd_ohm) / 2 + V_S * m.z_even_ohm / (FEM_R + m.z_even_ohm) / 2
-    weak = dict(length_m=FEM_LEN, rise_s=FEM_RISE, v_aggressor_v=v_a)
-    res = runs[0][1]
+    weak = dict(length_m=FEM_LEN, rise_s=FEM_RISE, v_aggressor_v=swing)
     print(f"\nFEM pair: Z_e {m.z_even_ohm:.4f} Ω, Z_o {m.z_odd_ohm:.4f} Ω, Td_e {td_e * 1e12:.3f} ps, "
           f"Td_o {td_o * 1e12:.3f} ps, extraction error estimate {ex.error_estimate_pct:.3g} % "
-          f"(within target: {ex.within_target}); h0 = {h0 * 1e12:.4f} ps")
-    for j, (e, _) in enumerate(runs):
-        print(f"  h0/{2 ** j}: Td_e/h {td_e / (h0 / 2 ** j):.4f}, max error / swing {errs[j]:.4g} (per probe "
-              f"{ {p: f'{v:.3g}' for p, v in e.items()} })")
+          f"(within target: {ex.within_target}); h0 = {h0 * 1e12:.4f} ps; launched swing {swing:.6f} V")
+    for j, (e, res) in enumerate(runs):
+        peak = {p: float(np.max(np.abs(res.node_voltages_v[p]))) for p in ("n2", "f2")}
+        print(f"  h0/{2 ** j}: Td_e/h {td_e / (h0 / 2 ** j):.4f}, max error / swing {errs[j] / swing:.4g}; "
+              f"error / K·h near {ratios[j]['near']:.3f}, far {ratios[j]['far']:.3f}; information: victim "
+              f"error / own peak near {e['n2'] / peak['n2']:.3g} (peak {peak['n2']:.4g} V), far "
+              f"{e['f2'] / peak['f2']:.3g} (peak {peak['f2']:.4g} V)")
     print(f"  successive orders {[f'{p:.3f}' for p in orders]}, over the three halvings {overall:.3f}")
-    print(f"  weak-coupling estimates (information only; matched-line formulas, V_A = {v_a:.4f} V launched): "
+    res = runs[0][1]
+    print(f"  weak-coupling estimates (information only; matched-line formulas, V_A = launched swing): "
           f"NEXT {crosstalk.next_peak_v(ll, cc, **weak):.4g} V, "
           f"FEXT {crosstalk.fext_peak_v(ll, cc, **weak):.4g} V "
           f"(modal delay spread {crosstalk.modal_delay_spread_s(ll, cc, FEM_LEN) * 1e12:.3g} ps vs rise "
           f"{FEM_RISE * 1e12:.0f} ps); engine victim peaks: near {res.node_voltages_v['n2'].max():.4g} V, "
           f"far {res.node_voltages_v['f2'].min():.4g} V")
-    assert errs[0] <= 1e-3
-    assert errs[3] < errs[0] and overall >= 1.0
-
-
-@needs_rust
-def test_gate_fem_error_decreases_at_every_halving():
-    """GATE clause, the per-halving reading of "decreasing … over three halvings" (the assertion this gate
-    was first written with, before measuring; kept verbatim): the max error over the four ports falls at
-    each of the three halvings h0 → h0/2 → h0/4 → h0/8. At a non-commensurate h the error is set by Td mod h
-    (``tline.py``, "Accuracy"; Td_even/h = 53.60, 107.20, 214.40, 428.80 here), so it need not fall at every
-    halving; measured red at h0/2 → h0/4 (task 0.2 report: ruling requested, no skip or xfail)."""
-    errs = [max(fem_errors_at(j)[0].values()) for j in range(4)]
-    print(f"\nFEM gate, per halving: errors {[f'{e:.4g}' for e in errs]}")
-    assert all(b < a for a, b in zip(errs, errs[1:]))
-
-
-def fem_interpolation_bound():
-    """K per end (fraction of the swing per second of h): the analytic bound of the linear interpolation
-    of the modal history, as ``tests/test_si_tline.py`` derives it for one line (the amended
-    non-commensurate gate of task 0.1b), applied per mode. The pi terminations without R_b decouple the
-    modes exactly, so each mode is a scalar line (Z_m, Td_m) between 50 Ω ends driven by v_s/2 (the
-    oracle's even/odd decomposition); a line's voltage is V_even ± V_odd, so per probe the two modes'
-    errors add. A mode whose delay is a multiple of h is read at solve times: no error. For the other:
-    the launched wave w = 2·incident has a slope change D_1 = 2·α·(v_s/2)/t_r at each of the source's two
-    ramp corners (α = Z_m/(50 + Z_m), ``lattice.launch_factor``); on traversal m it carries D_m =
-    D_1·|Γ|^(m−1) (Γ = ``lattice.reflection_coefficient``(50, Z_m), equal at both ends); interpolating
-    across a corner errs by at most D_m·h/4 (both corners counted on every traversal, conservative); the
-    error of the delayed wave E reaches the end's voltage through (1 + Γ)/2 and its reflected wave through
-    Γ, so A_m = |Γ|·A_(m−1) + 2·D_m·h/4 and the end of traversal m (far for odd m, near for even m) gains
-    (1 + Γ)/2·A_m; summed over every traversal in the window (not maximised: overlapping windows add)."""
-    ll, cc, _ = fem_matrices()
-    m = crosstalk.symmetric_pair(ll, cc)
-    out = {}
-    for j in range(4):
-        h = fem_h0()[0] / 2 ** j
-        k = {"near": 0.0, "far": 0.0}
-        for z, v in ((m.z_even_ohm, m.v_even_m_per_s), (m.z_odd_ohm, m.v_odd_m_per_s)):
-            td = FEM_LEN / v
-            if abs(td / h - round(td / h)) <= 1e-9 * td / h:
-                continue
-            alpha = lattice.launch_factor(FEM_R, z)
-            g = lattice.reflection_coefficient(FEM_R, z)
-            d1 = 2 * alpha * (V_S / 2) / FEM_RISE / V_S
-            a = 0.0
-            for trav in range(1, math.ceil(FEM_STOP / td) + 2):
-                a = abs(g) * a + 2 * d1 * abs(g) ** (trav - 1) / 4
-                k["far" if trav % 2 else "near"] += (1 + g) / 2 * a
-        out[j] = k
-    return out
-
-
-@needs_rust
-def test_fem_errors_stay_within_the_first_order_interpolation_bound():
-    """Beyond the gate: at each of the four steps, each end's error is within K·h, K the analytic bound of
-    ``fem_interpolation_bound`` (the even mode's; the odd mode's delay is a multiple of h0/2**j): the
-    residual, including its non-monotone halvings, is the declared first-order interpolation."""
-    bounds = fem_interpolation_bound()
-    h0 = fem_h0()[0]
-    for j in range(4):
-        e, _ = fem_errors_at(j)
-        h = h0 / 2 ** j
-        for end, probes in (("near", ("n1", "n2")), ("far", ("f1", "f2"))):
-            err = max(e[p] for p in probes)
-            print(f"\nh0/{2 ** j} {end}: error/h {err / h:.4g} 1/s, K {bounds[j][end]:.4g} 1/s, ratio "
-                  f"{err / h / bounds[j][end]:.3f}")
-            assert err <= bounds[j][end] * h
+    assert errs[0] <= 1e-3 * swing
+    assert all(r <= 1.0 for rr in ratios for r in rr.values())
+    assert overall >= 1.0
 
 
 def test_commensurate_modal_delays_give_the_exact_pair_solution():
@@ -485,12 +477,31 @@ def test_commensurate_modal_delays_give_the_exact_pair_solution():
 
 @needs_rust
 def test_gate_fem_can_fail(monkeypatch):
-    """The FEM gate's metric with the two modal delays swapped (even ↔ odd) exceeds 1e-3 of the swing."""
+    """The FEM gate's first clause with the two modal delays swapped (even ↔ odd): the error at h0 exceeds
+    1e-3 of the launched swing."""
     h0, _, _ = fem_h0()
+    swing = fem_launched_swing_v()
     broken(monkeypatch, "swap_delay")
     e, _ = fem_errors(h0)
-    print(f"\nFEM gate, modal delays swapped: {max(e.values()):.3g} of swing")
-    assert max(e.values()) > 1e-3
+    print(f"\nFEM gate, modal delays swapped: {max(e.values()) / swing:.3g} of swing")
+    assert max(e.values()) > 1e-3 * swing
+
+
+@needs_rust
+def test_gate_fem_bound_can_fail(monkeypatch):
+    """The FEM gate's K·h clause with a deliberately wrong history interpolation: ``History.interpolate``
+    monkeypatched to a hold (the earlier sample's value, no interpolation). A hold errs by up to the
+    wave's slope times h on every ramp, not only near a slope corner, so some step exceeds K·h."""
+    def hold(self, q, cols, late_tol_s):
+        lo, _, _ = self.brackets(q, late_tol_s)
+        return self.values()[lo, cols]
+
+    monkeypatch.setattr(tline.History, "interpolate", hold)
+    h0, _, _ = fem_h0()
+    ratios = [bound_ratios(fem_errors(h0 / 2 ** j)[0], h0 / 2 ** j) for j in range(4)]
+    print(f"\nFEM gate, hold in place of interpolation: error / K·h "
+          f"{[{k: f'{v:.3g}' for k, v in r.items()} for r in ratios]}")
+    assert max(r for rr in ratios for r in rr.values()) > 1.0
 
 
 @needs_rust
