@@ -429,6 +429,110 @@ def test_three_tracks_through_one_point_make_one_junction():
     assert abs(g.path(pad(g, "A0"), pad(g, "B2")).track_length_mm - (5 + 5 * math.sqrt(2))) <= GATE_MM
 
 
+def test_track_crossing_an_arc_joins_at_the_exact_crossing():
+    """Arc r 5 about the origin from 0 to 90 degrees, crossed by the straight x = 3: the true
+    crossing is (3, 4), not where the arc's polyline is hit."""
+    b = _board()
+    q = 5.0 / math.sqrt(2.0)
+    b.square_pad("A1", "1", "N", 5.0, 0.0, 0.6)
+    b.square_pad("A2", "1", "N", 0.0, 5.0, 0.6)
+    b.arc("N", F, 0.2, (5.0, 0.0), (q, q), (0.0, 5.0))
+    b.square_pad("T1", "1", "N", 3.0, 2.0, 0.6)
+    b.square_pad("T2", "1", "N", 3.0, 7.0, 0.6)
+    b.track("N", F, 0.2, (3, 2), (3, 7))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP]
+    cross = g.issues[0]
+    assert abs(cross.x_mm - 3.0) <= GATE_MM and abs(cross.y_mm - 4.0) <= GATE_MM
+    theta = math.atan2(4.0, 3.0)
+    arcs = sorted(e.length_mm for e in g.edges if e.kind == "arc")
+    want = sorted((5.0 * theta, 5.0 * (math.pi / 2 - theta)))
+    assert len(arcs) == 2 and all(abs(x - y) <= GATE_MM for x, y in zip(arcs, want))
+    assert abs(g.path(pad(g, "A1"), pad(g, "T1")).track_length_mm - (5.0 * theta + 2.0)) <= GATE_MM
+    assert abs(g.path(pad(g, "A2"), pad(g, "T2")).track_length_mm
+               - (5.0 * (math.pi / 2 - theta) + 3.0)) <= GATE_MM
+
+
+def test_two_arcs_crossing_join_at_the_exact_crossing():
+    """Circles r 5 about (0, 0) and (6, 0) meet at (3, 4) and (3, -4); the two arcs pass only
+    (3, 4)."""
+    b = _board()
+    q = 5.0 / math.sqrt(2.0)
+    b.square_pad("A1", "1", "N", 5.0, 0.0, 0.6)
+    b.square_pad("A2", "1", "N", 0.0, 5.0, 0.6)
+    b.arc("N", F, 0.2, (5.0, 0.0), (q, q), (0.0, 5.0))                 # 0 to 90 degrees
+    b.square_pad("B1", "1", "N", 6.0, 5.0, 0.6)
+    b.square_pad("B2", "1", "N", 1.0, 0.0, 0.6)
+    b.arc("N", F, 0.2, (6.0, 5.0), (6.0 - q, q), (1.0, 0.0))           # 90 to 180 about (6, 0)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP]
+    cross = g.issues[0]
+    assert abs(cross.x_mm - 3.0) <= GATE_MM and abs(cross.y_mm - 4.0) <= GATE_MM
+    ta = math.atan2(4.0, 3.0)
+    tb = math.atan2(4.0, -3.0) - math.pi / 2
+    want = sorted((5.0 * ta, 5.0 * (math.pi / 2 - ta), 5.0 * tb, 5.0 * (math.pi / 2 - tb)))
+    got = sorted(e.length_mm for e in g.edges)
+    assert len(got) == 4 and all(abs(x - y) <= GATE_MM for x, y in zip(got, want))
+    assert abs(g.path(pad(g, "A1"), pad(g, "B1")).track_length_mm - 5.0 * (ta + tb)) <= GATE_MM
+
+
+def test_a_track_crossing_an_arc_twice_is_joined_at_both_crossings():
+    """A semicircle r 5 about the origin crossed by y = 3 at (-4, 3) and (4, 3)."""
+    b = _board()
+    b.square_pad("A1", "1", "N", 5.0, 0.0, 0.6)
+    b.square_pad("A2", "1", "N", -5.0, 0.0, 0.6)
+    b.arc("N", F, 0.2, (5.0, 0.0), (0.0, 5.0), (-5.0, 0.0))
+    b.square_pad("T1", "1", "N", -7.0, 3.0, 0.6)
+    b.square_pad("T2", "1", "N", 7.0, 3.0, 0.6)
+    b.track("N", F, 0.2, (-7, 3), (7, 3))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([OVERLAP, OVERLAP, LOOP])
+    at = sorted((i.x_mm, i.y_mm) for i in g.issues if i.kind == OVERLAP)
+    assert all(abs(u - v) <= GATE_MM for p, q in zip(at, ((-4.0, 3.0), (4.0, 3.0))) for u, v in zip(p, q))
+    theta = math.atan2(3.0, 4.0)
+    arcs = sorted(e.length_mm for e in g.edges if e.kind == "arc")
+    want = sorted((5.0 * theta, 5.0 * theta, 5.0 * (math.pi - 2.0 * theta)))
+    assert len(arcs) == 3 and all(abs(x - y) <= GATE_MM for x, y in zip(arcs, want))
+    lines = sorted(e.length_mm for e in g.edges if e.kind == "track")
+    assert len(lines) == 3 and all(abs(x - y) <= GATE_MM for x, y in zip(lines, (3.0, 3.0, 8.0)))
+
+
+def test_end_inside_an_arcs_copper_joins_at_its_radial_projection():
+    """An end 0.1 mm outside an r 5 arc (0.35 mm wide) at 30 degrees: the arc is split at 30
+    degrees, by angle, so its pieces keep exact lengths."""
+    b = _board()
+    q = 5.0 / math.sqrt(2.0)
+    c, s_ = math.cos(math.pi / 6), math.sin(math.pi / 6)
+    b.square_pad("A1", "1", "N", 5.0, 0.0, 0.6)
+    b.square_pad("A2", "1", "N", 0.0, 5.0, 0.6)
+    b.arc("N", F, 0.35, (5.0, 0.0), (q, q), (0.0, 5.0))
+    b.track("N", F, 0.2, (5.1 * c, 5.1 * s_), (8.0 * c, 8.0 * s_))
+    b.square_pad("U3", "1", "N", 8.0 * c, 8.0 * s_, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert g.issues == ()
+    assert any("distance_mm = 0.1:" in a for a in g.assumptions)
+    arcs = sorted(e.length_mm for e in g.edges if e.kind == "arc")
+    assert len(arcs) == 2
+    assert abs(arcs[0] - 5.0 * math.pi / 6) <= GATE_MM and abs(arcs[1] - 5.0 * math.pi / 3) <= GATE_MM
+    assert abs(g.path(pad(g, "A1"), pad(g, "U3")).track_length_mm - (5.0 * math.pi / 6 + 2.9)) <= GATE_MM
+
+
+def test_every_end_inside_the_other_tracks_copper_is_joined():
+    """A and B overlap end to end along 1 mm, 0.1 mm apart: A's end lies in B's copper and B's
+    start in A's. Both are joined (ruling (a) is per end), so neither is left dangling; the two
+    joins make the shared stretch a loop."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.track("N", F, 0.35, (0, 0), (10, 0))
+    b.track("N", F, 0.35, (9, 0.1), (20, 0.1))
+    b.square_pad("U2", "1", "N", 20.0, 0.1, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [LOOP]
+    assert sum("distance_mm = 0.1:" in a for a in g.assumptions) == 2
+    assert (len(g.nodes), len(g.edges)) == (4, 4)
+    assert abs(g.path(pad(g, "U1"), pad(g, "U2")).track_length_mm - 20.0) <= GATE_MM
+
+
 def test_parallel_overlapping_tracks_join_mid_way_along_what_they_share():
     b = _board()
     b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)

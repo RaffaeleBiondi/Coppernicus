@@ -29,15 +29,19 @@ resolution)
     connectivity also has it): where the copper of two items still overlaps after those contacts,
     and the graph does not already join them nearby (a shared node, or a path no longer than half
     their widths added that covers the overlap, as the copper of a short chamfer at a corner),
-    they are joined: a track end inside another track's copper at its nearest point of that
+    they are joined: every track end inside another track's copper at its nearest point of that
     centre-line (the track split there; an assumption gives the end's distance_mm off it); two
-    tracks that cross or overlap with no end there at the crossing, or at their closest points
-    (the middle of the stretch parallel tracks share), both split there; a track over a pad or
+    tracks that cross or overlap with no end there at every crossing (exact on arcs, from their
+    circles), or else at their closest points (the middle of the stretch parallel tracks share),
+    both split there; a track over a pad or
     via at its centre-line point nearest their centre; two pads or vias by a contact. Each of these
     but the first is an ``overlap`` issue (connected by copper; unusual routing). A join is one
     node; every track piece still starts and ends on its own centre-line (so lengths stay exact),
     and where the two centre-lines do not meet, the node lies on one of them (at the track end, or
     on the first track) and the other's pieces end distance_mm away, inside the shared copper.
+    Not seen: copper of two items that already share a node (or a contact) overlapping again
+    elsewhere, e.g. a track that doubles back over the pad it starts from; such a second contact
+    would close a loop the graph does not show.
     The same XY on two layers is NOT a connection unless one via or plated pad spans both layers
     there.
     Lengths: a track piece's centre-line length between the track's own end points (no length is
@@ -494,20 +498,24 @@ class _Item:
     node: int = -1
 
 
-def _closest(A: _Item, B: _Item) -> Tuple[Tuple[XY, XY], bool]:
-    """Where two tracks' centre-lines meet, or come closest: ((point on A, point on B), whether
-    they cross). Crossing: the first crossing point (a shared stretch: its midpoint). Parallel
-    straights side by side: the middle of the stretch they share. Otherwise the nearest points."""
+def _meets(A: _Item, B: _Item) -> Tuple[List[Tuple[XY, XY]], bool]:
+    """Where two tracks' centre-lines meet, or come closest: ([(point on A, point on B), ...],
+    whether they cross). Crossing: every crossing point, exact (an arc's from its circle, the
+    polyline crossing only picking the root); a shared stretch: its midpoint. Parallel straights
+    side by side: the middle of the stretch they share. Otherwise the nearest points."""
     inter = A.line.intersection(B.line)
     if not inter.is_empty:
-        if inter.geom_type in ("Point", "MultiPoint"):
-            p = _first_point(inter)
-        else:
-            line = inter if inter.geom_type == "LineString" else \
-                next(g for g in inter.geoms if g.geom_type == "LineString")
-            q = line.interpolate(0.5, normalized=True)
-            p = (q.x, q.y)
-        return (p, p), True
+        parts = list(getattr(inter, "geoms", [inter]))
+        points = [(g.x, g.y) for g in parts if g.geom_type == "Point"]
+        if points:
+            out: List[XY] = []
+            for p in points:
+                x = _exact_crossing(A.geom, B.geom, p)
+                if all(math.dist(x, q) > TOLERANCE_MM for q in out):
+                    out.append(x)
+            return [(x, x) for x in out], True
+        q = next(g for g in parts if g.geom_type == "LineString").interpolate(0.5, normalized=True)
+        return [((q.x, q.y), (q.x, q.y))], True
     ga, gb = A.geom, B.geom
     if not ga.is_arc and not gb.is_arc:
         dax, day = ga.end[0] - ga.start[0], ga.end[1] - ga.start[1]
@@ -517,9 +525,46 @@ def _closest(A: _Item, B: _Item) -> Tuple[Tuple[XY, XY], bool]:
             lo, hi = max(t0, 0.0), min(t1, 1.0)
             if lo <= hi:
                 pa = ga.at(0.5 * (lo + hi))
-                return (pa, gb.at(gb.nearest_t(pa))), False
+                return [(pa, gb.at(gb.nearest_t(pa)))], False
     (x0, y0), (x1, y1) = shapely.shortest_line(A.line, B.line).coords
-    return ((x0, y0), (x1, y1)), False
+    return [((x0, y0), (x1, y1))], False
+
+
+def _exact_crossing(ga: _Geom, gb: _Geom, p: XY) -> XY:
+    """The crossing of the two centre-lines' lines or circles nearest ``p`` (where their
+    polylines cross): exact where an arc's polyline is only a chord approximation."""
+    if not ga.is_arc and not gb.is_arc:
+        return p
+    if ga.is_arc and gb.is_arc:
+        roots = _circle_circle(ga.center, ga.r, gb.center, gb.r)
+    else:
+        arc, line = (ga, gb) if ga.is_arc else (gb, ga)
+        roots = _line_circle(line.start, line.end, arc.center, arc.r)
+    return min(roots, key=lambda q: math.dist(q, p)) if roots else p
+
+
+def _line_circle(s: XY, e: XY, c: XY, r: float) -> List[XY]:
+    """Where the line through s and e meets the circle (c, r); relative to c for precision."""
+    sx, sy = s[0] - c[0], s[1] - c[1]
+    dx, dy = e[0] - s[0], e[1] - s[1]
+    a = dx * dx + dy * dy
+    b = sx * dx + sy * dy
+    disc = b * b - a * (sx * sx + sy * sy - r * r)
+    root = math.sqrt(max(disc, 0.0))
+    return [(c[0] + sx + u * dx, c[1] + sy + u * dy) for u in ((-b - root) / a, (-b + root) / a)]
+
+
+def _circle_circle(c1: XY, r1: float, c2: XY, r2: float) -> List[XY]:
+    """Where two circles meet; relative to c1 for precision."""
+    dx, dy = c2[0] - c1[0], c2[1] - c1[1]
+    d = math.hypot(dx, dy)
+    if d == 0.0:
+        return []
+    a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d)
+    h = math.sqrt(max(r1 * r1 - a * a, 0.0))
+    mx, my = a * dx / d, a * dy / d
+    return [(c1[0] + mx - h * dy / d, c1[1] + my + h * dx / d),
+            (c1[0] + mx + h * dy / d, c1[1] + my - h * dx / d)]
 
 
 class _Builder:
@@ -900,7 +945,7 @@ class _Builder:
                     continue
                 if self._near(adj, A.nodes, B.nodes, (A.size + B.size) / 2.0, inter):
                     continue
-                joins.append(self._join(layer_id, A, B, inter))
+                joins.extend(self._join(layer_id, A, B, inter))
         return joins
 
     def _near(self, adj, src, dst, reach: float, region) -> bool:
@@ -929,13 +974,14 @@ class _Builder:
                     heapq.heappush(heap, (nd, v))
         return False
 
-    def _join(self, layer_id: int, A: _Item, B: _Item, inter) -> tuple:
-        """Where two overlapping items join. Two tracks: a track end inside the other's copper
-        joins at its nearest point of that centre-line (an assumption, with the end's distance
-        from it); else at the centre-lines' crossing, or at their closest points (an issue). A
-        track and a pad or via: at the track's centre-line point nearest the pad or via centre (an
-        issue). Two pads or vias: a contact (an issue)."""
+    def _join(self, layer_id: int, A: _Item, B: _Item, inter) -> List[tuple]:
+        """Where two overlapping items join. Two tracks: every track end inside the other's copper
+        joins at its nearest point of that centre-line (an assumption each, with the end's
+        distance from it); with no such end, at every crossing of the centre-lines, or else at
+        their closest points (an issue each). A track and a pad or via: at the track's centre-line
+        point nearest the pad or via centre (an issue). Two pads or vias: a contact (an issue)."""
         if A.kind == TRACK and B.kind == TRACK:
+            joins = []
             for one, other in ((A, B), (B, A)):
                 for which, p in ((0, one.geom.start), (1, one.geom.end)):
                     d = other.geom.distance(p)
@@ -945,17 +991,21 @@ class _Builder:
                             f"The end of {one.label} at {_fmt(p)} lies inside the copper of {other.label}, "
                             f"off its centre-line by distance_mm = {round(d, 9)}: joined at the nearest "
                             f"point of that centre-line, {_fmt(other.geom.at(t))}.")
-                        return ("split", other.track, t, ("end", one.track, which))
-            (pa, pb), crossing = _closest(A, B)
-            ta, tb = A.geom.nearest_t(pa), B.geom.nearest_t(pb)
-            xa, xb = A.geom.at(ta), B.geom.at(tb)
-            gap = math.dist(xa, xb)
-            what = "centre-lines cross" if crossing else \
-                f"copper overlaps, centre-lines {round(gap, 6)} mm apart"
-            self._issue(OVERLAP, f"{A.label} and {B.label}: {what} at {_fmt(xa)}, where neither ends: "
-                        "joined there (connected by copper; unusual routing)", layer_id, xa, (A.item, B.item),
-                        gap)
-            return ("cross", A.track, ta, B.track, tb, layer_id, xa)
+                        joins.append(("split", other.track, t, ("end", one.track, which)))
+            if joins:
+                return joins
+            meets, crossing = _meets(A, B)
+            for pa, pb in meets:
+                ta, tb = A.geom.nearest_t(pa), B.geom.nearest_t(pb)
+                xa, xb = A.geom.at(ta), B.geom.at(tb)
+                gap = math.dist(xa, xb)
+                what = "centre-lines cross" if crossing else \
+                    f"copper overlaps, centre-lines {round(gap, 6)} mm apart"
+                self._issue(OVERLAP, f"{A.label} and {B.label}: {what} at {_fmt(xa)}, where neither ends: "
+                            "joined there (connected by copper; unusual routing)", layer_id, xa,
+                            (A.item, B.item), gap)
+                joins.append(("cross", A.track, ta, B.track, tb, layer_id, xa))
+            return joins
         if A.kind == TRACK or B.kind == TRACK:
             track, anchor = (A, B) if A.kind == TRACK else (B, A)
             centre = self.nodes[anchor.node].xy_mm
@@ -964,11 +1014,11 @@ class _Builder:
             self._issue(OVERLAP, f"The copper of {track.label} overlaps {anchor.label} where the track does "
                         f"not end: joined at {_fmt(x)} (connected by copper; unusual routing)", layer_id, x,
                         (track.item, anchor.item), math.dist(x, centre))
-            return ("split", track.track, t, ("anchor", anchor.node))
+            return [("split", track.track, t, ("anchor", anchor.node))]
         p = inter.representative_point()
         self._issue(OVERLAP, f"The copper of {A.label} and of {B.label} overlaps: joined (connected by "
                     "copper; unusual routing)", layer_id, (p.x, p.y), (A.item, B.item))
-        return ("contact", A.node, B.node)
+        return [("contact", A.node, B.node)]
 
     # ------------------------------------------------------------------ issues
     def _zones(self, zones):
