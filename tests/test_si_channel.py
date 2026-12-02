@@ -378,6 +378,57 @@ def test_a_track_hugging_its_pad_out_and_back_is_redundant_copper():
     assert channel.PARALLEL_PATH not in kinds(p)
 
 
+def _via_pair_board(dx):
+    """U1.1 on F.Cu at (0, 0) -> track to (10, 0); two through vias at x = 10 and 10 + dx; track on
+    B.Cu from (10, 0) to U2.1 on B.Cu at (20, 0)."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6, layers=(B,))
+    _plane(b)
+    b.track("N", F, 0.2, (0, 0), (10, 0))
+    for x in (10.0, 10.0 + dx):
+        b.typed_via("N", x, 0.0, SiLine.LAYERS, "through")
+    b.track("N", B, 0.2, (10, 0), (20, 0))
+    return b.snapshot()
+
+
+@pytest.mark.parametrize("dx", [0.0, 0.05, 0.3])
+def test_two_vias_drilled_on_one_spot_are_redundant_copper(dx):
+    """Pads and vias only (no track) closing a loop through barrels that lie in one another's
+    copper (0.6 mm vias up to 0.3 mm apart): copper on copper, not two routes."""
+    p = propose_channel(_via_pair_board(dx), driver="U1.1")
+    red = [i for i in p.issues if i.kind == channel.REDUNDANT_COPPER]
+    assert len(red) == 1 and red[0].severity == INFO and red[0].items == ("v0", "v1")
+    assert channel.PARALLEL_PATH not in kinds(p) and not p.ambiguous
+
+
+def test_a_via_inside_a_plated_pad_is_redundant_copper():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 1.5, layers=SiLine.LAYERS, drill=0.8)
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6)
+    _plane(b)
+    b.typed_via("N", 0.4, 0.0, SiLine.LAYERS, "through")
+    b.track("N", F, 0.2, (0, 0), (20, 0))
+    p = propose_channel(b.snapshot(), driver="U2.1")
+    red = [i for i in p.issues if i.kind == channel.REDUNDANT_COPPER]
+    assert len(red) == 1 and set(red[0].items) == {"u1_1", "v0"}
+    assert not p.ambiguous
+
+
+def test_two_vias_apart_joined_by_a_pad_on_each_side_are_a_parallel_path():
+    """Pads and vias only, but the barrels 2 mm apart: two routes from the F.Cu pad to the B.Cu pad."""
+    b = _board()
+    b.pad("U1", "1", "N", box(8.0, -0.5, 12.0, 0.5))
+    b.pad("U2", "1", "N", box(8.0, -0.5, 12.0, 0.5), layers=(B,))
+    _plane(b)
+    for x in (9.0, 11.0):
+        b.typed_via("N", x, 0.0, SiLine.LAYERS, "through")
+    p = propose_channel(b.snapshot(), driver="U1.1")
+    par = [i for i in p.issues if i.kind == channel.PARALLEL_PATH]
+    assert len(par) == 1 and par[0].severity == AMBIGUITY and {"v0", "v1"} <= set(par[0].items)
+    assert channel.REDUNDANT_COPPER not in kinds(p)
+
+
 # ---------------------------------------------------------------------- gate: nothing confirmed
 
 @pytest.mark.parametrize("make, start, count", [
@@ -507,6 +558,34 @@ def test_copper_not_joined_to_any_pin_is_a_warning_only():
     b.track("N", F, 0.2, (5, 3), (10, 3))              # a floating leftover, no pad
     p = propose_channel(b.snapshot(), driver="U1.1")
     assert ISLANDS in kinds(p, WARNING) and not p.blocked
+
+
+def test_a_pin_with_an_unplated_side_left_alone_does_not_block():
+    """U1.1 has copper on F.Cu and B.Cu, not plated: its B.Cu side is a piece of its own, but one
+    piece holds every pin (U1.1 and U2.1), so the channel is not broken."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6, layers=(F, B), drill=0.3)
+    b.pads[-1].pad_type = "npth"
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6)
+    _plane(b)
+    b.track("N", F, 0.2, (0, 0), (20, 0))
+    p = propose_channel(b.snapshot(), driver="U1.1")
+    assert ISLANDS in kinds(p, WARNING) and not p.blocked
+
+
+def test_an_unplated_pad_between_two_layers_breaks_the_channel():
+    """Topology's unplated-pad board: J1.1 does not join F.Cu to B.Cu, so U1.1 and U2.1 are apart."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (10, 0))
+    b.square_pad("J1", "1", "N", 10.0, 0.0, 1.6, layers=(F, B), drill=1.0)
+    b.pads[-1].pad_type = "npth"
+    b.track("N", B, 0.2, (10, 0), (20, 0))
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6, layers=(B,))
+    p = propose_channel(b.snapshot(), driver="U1.1")
+    broken = [i for i in p.issues if i.kind == ISLANDS]
+    assert len(broken) == 1 and broken[0].severity == ERROR and p.blocked
+    assert set(broken[0].items) == {"U1.1", "J1.1", "U2.1"}
 
 
 # ---------------------------------------------------------------------- reference nets (A9)

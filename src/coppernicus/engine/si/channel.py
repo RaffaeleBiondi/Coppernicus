@@ -47,7 +47,11 @@ Rules (each also returned in ``assumptions``)
     hole, not covered by the net's other copper on that layer, at least 2 x the contact tolerance
     across (1 µm eroded away leaves nothing). That is copper on copper: collinear tracks lying on
     each other, a hairpin whose arms overlap. Otherwise a GENUINE loop: two distinct routes (a
-    hole between them, or routes on two layers), an ambiguity. Copper outlines: pieces and vias
+    hole between them, or routes on two layers), an ambiguity. A block of pads and vias only
+    (barrels and contacts, no track or arc) is redundant copper too when its barrels' copper, seen
+    from above, is one piece (each barrel lies in another's copper: two vias drilled on one spot, a
+    via inside a plated pad) and its copper leaves no such hole on any of its layers; barrels
+    apart (two vias joined by a pad on each side) are two routes. Copper outlines: pieces and vias
     are buffered as polygons circumscribing their exact round ends and arcs, so they hold the
     exact copper (over by 0.12 % of the half width, plus under 2e-5 of an arc's radius); a pad is
     its polygon with holes filled.
@@ -57,8 +61,9 @@ Rules (each also returned in ``assumptions``)
     are listed in an info issue, not proposed. Which plane lies under which part of the line is
     for the sections (task 1.4).
     Topology issues of each channel net are passed on, the net named: as warnings, except
-    ``zero_length`` (info), ``loop`` (classified above) and ``islands``: an ERROR when the net's
-    pins lie in more than one piece of copper (the channel is broken), else a warning.
+    ``zero_length`` (info), ``loop`` (classified above) and ``islands``: an ERROR when no one
+    piece of the net's copper holds all its pins (the channel is broken), else a warning (copper
+    joined to no pin, or a pin with copper in two pieces, e.g. an unplated pad's other side).
 """
 
 from __future__ import annotations
@@ -254,12 +259,18 @@ ASSUMPTIONS = (
     "block lies on one copper layer and its copper (pieces at half their width, pads' and vias' "
     f"copper, outlines circumscribing the exact copper) leaves no hole at least {2 * TOLERANCE_MM:g} "
     "mm across that the net's other copper on that layer does not cover; otherwise a parallel path "
-    "(two distinct routes, or routes on two layers), an ambiguity. Series parts closing a cycle of "
-    "nets are a parallel path too.",
+    "(two distinct routes, or routes on two layers), an ambiguity. A block of pads and vias only "
+    "(no track) is redundant copper too when its barrels' copper, seen from above, is one piece "
+    "(two vias on one spot, a via in a plated pad) and it leaves no such hole on any layer. Series "
+    "parts closing a cycle of nets are a parallel path too.",
     "Reference nets (A9): per copper layer, the nets classify_nets calls ground or power with zone "
     "copper there, the channel's own nets excluded; a seed for the user to confirm. Zones of nets it "
     "calls signals are listed, not proposed. Coplanar or plane copper under each part of the line "
     "is found by the sections, not here.",
+    "Topology issues of each channel net (engine/si/topology) are passed on with the net named: as "
+    "warnings, except zero_length (info), loop (replaced by the classification above) and islands: "
+    "an error when no one piece of the net's copper holds all its pins (the channel is broken), "
+    "else a warning.",
 )
 
 
@@ -538,12 +549,15 @@ class _Proposer:
                                    if g.nodes[n].kind == PAD}, key=_natural)
                     if pins:
                         pieces.append(pins)
-                if len(pieces) > 1:
+                every = {q for p in pieces for q in p}
+                # broken when no one piece holds every pin (a pin may also have a node elsewhere,
+                # e.g. an unplated pad's other layer, without the channel being broken)
+                if not any(set(p) == every for p in pieces):
                     severity = ERROR
                     message = (f"The pins of {g.net} are in {len(pieces)} pieces of copper not joined to "
                                "each other: " + " | ".join("[" + ", ".join(p) + "]" for p in pieces)
                                + ": the channel is broken there")
-                    items = tuple(q for p in pieces for q in p)
+                    items = tuple(dict.fromkeys(q for p in pieces for q in p))
             xy = None if i.x_mm is None else (i.x_mm, i.y_mm)
             self._issue(i.kind, severity, message, g.net, items, i.layer_id, xy)
 
@@ -554,18 +568,26 @@ class _Proposer:
         copper = sorted(self.snap.stackup.copper, key=lambda c: c.index)
         layer_name = {c.id: c.name for c in copper}
         net_copper: Dict[int, object] = {}
-        redundant: List[Tuple[int, List[Edge]]] = []
+
+        def copper_on(lid: int):
+            if lid not in net_copper:
+                net_copper[lid] = self._net_copper(g, lid)
+            return net_copper[lid]
+
+        redundant: List[Tuple[Optional[int], List[Edge]]] = []
         for block in _blocks(g):
             items = list(dict.fromkeys(e.item for e in block))
             first = block[0]
             layers = {e.layer_id for e in block if e.kind in TRACK_KINDS}
             layers |= {g.nodes[e.a].layer_id for e in block if e.kind == CONTACT}
             barrels = any(e.kind in BARREL_KINDS for e in block)
+            tracks = any(e.kind in TRACK_KINDS for e in block)
+            if barrels and not tracks and self._stacked(g, block, copper_on):
+                redundant.append((None, block))                 # pads and vias on one another
+                continue
             if not barrels and len(layers) == 1:
                 lid = next(iter(layers))
-                if lid not in net_copper:
-                    net_copper[lid] = self._net_copper(g, lid)
-                if not self._encloses_hole(g, block, lid, net_copper[lid]):
+                if not self._encloses_hole(g, block, lid, copper_on(lid)):
                     redundant.append((lid, block))
                     continue
                 where = f"on {layer_name[lid]}"
@@ -575,7 +597,7 @@ class _Proposer:
             self._issue(PARALLEL_PATH, AMBIGUITY, f"On {g.net}, {', '.join(items)} close a loop {where}: two "
                         "distinct routes in parallel. Say which route the channel takes (or remove one)",
                         g.net, items, first.layer_id, first.start_mm)
-        groups: List[Tuple[int, List[Edge], set]] = []
+        groups: List[Tuple[Optional[int], List[Edge], set]] = []
         for lid, block in redundant:
             nodes = {n for e in block for n in (e.a, e.b)}
             joined = [k for k, (glid, _, gnodes) in enumerate(groups) if glid == lid and gnodes & nodes]
@@ -583,19 +605,40 @@ class _Proposer:
                 _, edges, gnodes = groups.pop(k)
                 block, nodes = edges + block, gnodes | nodes
             groups.append((lid, block, nodes))
-        for lid, block, _ in groups:
+        for lid, block, nodes in groups:
             block = sorted(block, key=lambda e: e.id)
             items = list(dict.fromkeys(e.item for e in block))
-            self._issue(REDUNDANT_COPPER, INFO, f"On {g.net}, {', '.join(items)} on {layer_name[lid]} close "
-                        "a loop that encloses no hole in the copper (copper on copper, e.g. tracks lying on "
-                        "each other after re-routing): redundant copper, one conductor; not an ambiguity",
-                        g.net, items, lid, block[0].start_mm)
+            if lid is None:
+                on = {g.nodes[n].layer_id for n in nodes}
+                what = (f"the pads and vias {', '.join(items)} across "
+                        + ", ".join(c.name for c in copper if c.id in on)
+                        + " close a loop through barrels lying in one another's copper (e.g. two vias "
+                        "drilled on one spot, a via inside a plated pad)")
+            else:
+                what = (f"{', '.join(items)} on {layer_name[lid]} close a loop that encloses no hole in "
+                        "the copper (e.g. tracks lying on each other after re-routing)")
+            self._issue(REDUNDANT_COPPER, INFO, f"On {g.net}, {what}: copper on copper, redundant copper, "
+                        "one conductor; not an ambiguity", g.net, items, lid, block[0].start_mm)
+
+    def _stacked(self, g: NetGraph, block: Sequence[Edge], copper_on) -> bool:
+        """Whether a block of pads and vias only (barrels and contacts, no track) is copper on
+        copper: its barrels' copper, seen from above, is one piece (each barrel lies in another's
+        copper; the loop between them is at most that copper's size by the board's thickness), and
+        on none of its layers does its copper leave a hole."""
+        outlines = []
+        for e in block:
+            if e.kind in BARREL_KINDS:
+                outlines += [c for n in (e.a, e.b) if (c := self._node_copper(g, n)) is not None]
+        if shapely.union_all(outlines).geom_type != "Polygon":
+            return False
+        lids = {g.nodes[n].layer_id for e in block for n in (e.a, e.b)}
+        return not any(self._encloses_hole(g, block, lid, copper_on(lid)) for lid in sorted(lids))
 
     def _encloses_hole(self, g: NetGraph, block: Sequence[Edge], lid: int, net_copper) -> bool:
         """Whether the block's copper on layer ``lid`` leaves a hole the net's copper there does not
         cover, at least 2 x the tolerance across."""
-        parts = [_piece_copper(e) for e in block if e.kind in TRACK_KINDS]
-        nodes = {n for e in block for n in (e.a, e.b)}
+        parts = [_piece_copper(e) for e in block if e.kind in TRACK_KINDS and e.layer_id == lid]
+        nodes = {n for e in block for n in (e.a, e.b) if g.nodes[n].layer_id == lid}
         parts += [c for n in sorted(nodes) if (c := self._node_copper(g, n)) is not None]
         copper = shapely.union_all(parts)
         filled = shapely.union_all([Polygon(p.exterior) for p in _polygons(copper)])
