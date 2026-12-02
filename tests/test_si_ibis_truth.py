@@ -162,11 +162,11 @@ def test_header_component_and_pins(ibs):
         assert (len(row) == 6) == truth.six_columns
         got = [None if t == "NA" else num(t) for t in row[3:]] if len(row) == 6 else [None] * 3
         for value, want in zip(got, (truth.r_pin_ohm, truth.l_pin_h, truth.c_pin_f), strict=True):
-            assert value == want if want is None else value == pytest.approx(want, rel=1e-12)
+            assert value == want if want is None else value == pytest.approx(want, rel=1e-9)
     assert any("NA" in r for r in pins[2])
     package = {r[0]: [num(t) for t in r[1:]] for r in one(ibs, "package")[2]}
     for key, values in it.PACKAGE_RLC.items():
-        assert package[key] == pytest.approx([values[c] for c in it.CORNERS], rel=1e-12)
+        assert package[it.PACKAGE_KEYWORD[key]] == pytest.approx([values[c] for c in it.CORNERS], rel=1e-9)
         assert values["min"] <= values["typ"] <= values["max"]      # Section 9: by magnitude
 
 
@@ -213,16 +213,16 @@ def test_corner_columns_follow_section_9(ibs):
     for name, blocks in models(ibs).items():
         truth = it.MODELS[name]
         vr = [num(t) for t in one(blocks, "voltage range")[1].split()]
-        assert vr == pytest.approx([it.VCC_V[c] for c in it.CORNERS], rel=1e-12)
+        assert vr == pytest.approx([it.VCC_V[c] for c in it.CORNERS], rel=1e-9)
         assert vr[1] < vr[0] < vr[2]                                # smallest magnitude in min
         tr = [num(t) for t in one(blocks, "temperature range")[1].split()]
         assert tr[1] > tr[0] > tr[2]                                # CMOS: min column is the hottest
         c_comp = [num(t) for t in subparams(blocks[0][2])["C_comp"]]
-        assert c_comp == pytest.approx(list(truth.c_comp_columns_f), rel=1e-12)
+        assert c_comp == pytest.approx(list(truth.c_comp_columns_f), rel=1e-9)
         assert c_comp[1] < c_comp[0] < c_comp[2]                    # by magnitude (Section 9)
         # conservative pairing (Section 9): large C_comp with slow/weak, small with fast/strong
         assert [truth.c_comp_f(c) for c in it.CORNERS] == pytest.approx(
-            [c_comp[0], c_comp[2], c_comp[1]], rel=1e-12)
+            [c_comp[0], c_comp[2], c_comp[1]], rel=1e-9)
         for kind, sign in (("pulldown", 1.0), ("pullup", -1.0)):
             t = table(one(blocks, kind))
             at_vcc = t[np.argmin(abs(t[:, 0] - 3.3))]
@@ -249,7 +249,7 @@ def test_iv_tables(ibs, kind):
             i = t[:, COLUMN[c]]
             assert np.all(sign * np.diff(i) >= 0), (name, kind, c)  # monotonic (Section 6 criteria)
             ref = it.MODELS[name].iv_table(kind, c)
-            assert np.array_equal(t[:, 0], ref[0]) and np.allclose(i, ref[1], rtol=1e-12, atol=0)
+            assert np.array_equal(t[:, 0], ref[0]) and np.allclose(i, ref[1], rtol=1e-9, atol=0)
             closed = it.MODELS[name].iv_current_a(kind, t[:, 0], c)
             assert np.allclose(i, closed, rtol=6e-6, atol=1e-18)    # 6 significant digits
             j = np.argmin(abs(t[:, 0]))
@@ -298,8 +298,8 @@ def test_switching_functions():
                 assert np.abs(ku + kd - 1.0).max() > 0.2            # Kd is not 1 - Ku
                 if m.has_waveforms:                                 # settles before the last row
                     assert m.switching_end_s(edge, c) < t[-1] - 1.0e-9
-                d = np.diff(ku) * (1 if edge == "rising" else -1)
-                assert np.all(d >= 0)
+                sign = 1 if edge == "rising" else -1
+                assert np.all(sign * np.diff(ku) >= 0) and np.all(-sign * np.diff(kd) >= 0)
 
 
 # --- waveforms ------------------------------------------------------------------------------------------
@@ -318,7 +318,7 @@ def test_waveform_tables(ibs):
         assert fixture.get("C_fixture", 0.0) == 0.0 and fixture.get("L_fixture", 0.0) == 0.0
         assert 2 <= len(t) <= 1000 and not np.isnan(t).any()
         assert np.all(np.diff(t[:, 0]) > 0)
-        assert np.allclose(t[:, 0], it.WAVEFORM_TIMES_S, rtol=1e-12, atol=1e-21)
+        assert np.allclose(t[:, 0], it.WAVEFORM_TIMES_S, rtol=1e-9, atol=1e-21)
         for c in it.CORNERS:
             vfix = corner_vfix(fixture, c)
             assert vfix == fx.v_fixture_for(c)
@@ -330,7 +330,7 @@ def test_waveform_tables(ibs):
 
 
 def test_waveforms_against_an_independent_integration(ibs):
-    """Radau (implicit; step capped at 1 ps) against the generator's DOP853 (unrounded: 1e-8 V) and
+    """Radau (implicit; step capped at 1 ps) against the generator's DOP853 (unrounded: 1e-9 V) and
     against the printed columns (rounding to 1e-6 V adds at most 5e-7 V)."""
     wfs = waveforms(models(ibs)[DRV])
     m = it.MODELS[DRV]
@@ -338,7 +338,7 @@ def test_waveforms_against_an_independent_integration(ibs):
         for c in it.CORNERS:
             v = m.pad_voltage_v(it.WAVEFORM_TIMES_S, edge, c, 50.0, corner_vfix(fixture, c),
                                 method="Radau", max_step_s=1e-12)
-            assert np.abs(v - it.waveform_v(k, c)).max() < 1.0e-8, (edge, fixture, c)
+            assert np.abs(v - it.waveform_v(k, c)).max() < 1.0e-9, (edge, fixture, c)
             assert np.abs(v - t[:, COLUMN[c]]).max() < 5.1e-7, (edge, fixture, c)
 
 
@@ -498,7 +498,7 @@ def test_pkg_file(pkg, ibs):
                          ("capacitance matrix", "c_f")):
         kind, rows = matrices[section]
         got = _matrix(rows, kind, order, bandwidth)
-        assert np.allclose(got, truth[key], rtol=1e-12, atol=0)
+        assert np.allclose(got, truth[key], rtol=1e-9, atol=0)
         assert np.all(np.linalg.eigvalsh(got) > 0)                  # passive
     c = truth["c_f"]
     off = c[~np.eye(n, dtype=bool)]

@@ -70,11 +70,12 @@ Waveforms and [Ramp]
 
 Integration
     SciPy ``solve_ivp`` (DOP853, rtol 1e-10, atol 1e-13), restarted at every Ku/Kd window edge, the
-    step capped at the table step (5 ps), dense output sampled on the table grid; DC states by
-    ``brentq`` (xtol 1e-15). Independent of Coppernicus's engine. The cap is needed: uncapped, DOP853's
-    embedded error estimate accepted too-long steps at the onset of the e^(-1/x) windows and missed
-    by up to 4.6e-7 V (measured against RK45, Radau and LSODA, which agree with each other); capped,
-    the five SciPy methods agree within 5e-9 V. The tests re-integrate with Radau.
+    step capped at 1 ps, dense output sampled on the table grid; DC states by ``brentq`` (xtol
+    1e-15). Independent of Coppernicus's engine. The cap is needed (measured, 2026-12-02): uncapped,
+    DOP853 accepted an 80 ps step across the onset of a Kd window and its accepted step-end values
+    were off by 3.4e-7 V (4.6e-7 V on the dense output) against RK45, Radau and LSODA, which agree
+    with each other; with a 5 ps cap it is within 3.1e-9 V of Radau (0.5 ps cap), with the 1 ps cap
+    within 5.2e-11 V. The tests re-integrate with Radau.
 
 Files (IBIS 5.1 syntax, ``[IBIS Ver] 5.1``)
     Rules followed (5.1 Section 3, same rules in 8.0 Section 3.2): ASCII only, no tabs, LF line ends,
@@ -137,7 +138,7 @@ TEMPERATURE_C = {"typ": 50.0, "min": 100.0, "max": 0.0}
 RTOL = 1e-10
 ATOL_V = 1e-13
 WAVEFORM_STEP_S = 5e-12
-MAX_STEP_S = WAVEFORM_STEP_S  # integration step cap (see "Integration" above)
+MAX_STEP_S = 1e-12  # integration step cap (see "Integration" above)
 WAVEFORM_ROWS = 601
 WAVEFORM_TIMES_S = np.arange(WAVEFORM_ROWS) * 5.0 * 1e-12  # 0 .. 3 ns, the file's time column
 WAVEFORM_TIMES_S.setflags(write=False)
@@ -542,12 +543,13 @@ def _ramp(model_name: str, edge: str, corner: str) -> RampTruth:
 
 # --- package data -------------------------------------------------------------------------------------
 
-#: [Package] R_pkg (ohm), L_pkg (H), C_pkg (F): typ/min/max by magnitude.
+#: [Package] values, typ/min/max by magnitude, keyed with units (the IBIS names in PACKAGE_KEYWORD).
 PACKAGE_RLC = {
-    "R_pkg": {"typ": 0.200, "min": 0.150, "max": 0.250},
-    "L_pkg": {"typ": 3.00e-9, "min": 2.50e-9, "max": 3.50e-9},
-    "C_pkg": {"typ": 0.50e-12, "min": 0.40e-12, "max": 0.60e-12},
+    "r_pkg_ohm": {"typ": 0.200, "min": 0.150, "max": 0.250},
+    "l_pkg_h": {"typ": 3.00e-9, "min": 2.50e-9, "max": 3.50e-9},
+    "c_pkg_f": {"typ": 0.50e-12, "min": 0.40e-12, "max": 0.60e-12},
 }
+PACKAGE_KEYWORD = {"r_pkg_ohm": "R_pkg", "l_pkg_h": "L_pkg", "c_pkg_f": "C_pkg"}
 
 
 @dataclass(frozen=True)
@@ -746,10 +748,10 @@ def render_ibs() -> str:
         "[Package]",
         "| variable       typ          min          max",
     ]
-    for key, unit, scale, fmt in (("R_pkg", "", 1e3, "{:.1f}m"), ("L_pkg", "H", 1e9, "{:.2f}n"),
-                                  ("C_pkg", "F", 1e12, "{:.2f}p")):
+    for key, unit, scale, fmt in (("r_pkg_ohm", "", 1e3, "{:.1f}m"), ("l_pkg_h", "H", 1e9, "{:.2f}n"),
+                                  ("c_pkg_f", "F", 1e12, "{:.2f}p")):
         values = [fmt.format(PACKAGE_RLC[key][c] * scale) + unit for c in CORNERS]
-        lines.append(f"{key:<16} {values[0]:<12} {values[1]:<12} {values[2]}")
+        lines.append(f"{PACKAGE_KEYWORD[key]:<16} {values[0]:<12} {values[1]:<12} {values[2]}")
     lines.append("[Pin]  signal_name  model_name          R_pin      L_pin      C_pin")
     lines.append("| Rows with R_pin/L_pin/C_pin override [Package] for that pin; NA = the [Package] value.")
     for p in PINS:
