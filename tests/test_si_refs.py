@@ -746,6 +746,25 @@ def test_pair_dc_state_matches_nodal_analysis():
         assert float(got[0]) == approx(want, rel=1e-9)
 
 
+def test_floating_t_source_launches_no_even_mode():
+    """A T source end without shunt (R_sh = math.inf: the source floats between the lines, the
+    even mode sees an open) launches only the odd mode: V1 = -V2 everywhere, and line 1 equals
+    the odd-mode single line (Zo, To) between R_s = 40 ohm and the far end's odd resistance
+    (matched T: Zo), driven by v_s/2, to 1e-12 (kL 0.15, kC 0.05)."""
+    ell, c = _pair(0.15, 0.05)
+    m = xt.symmetric_pair(ell, c)
+    far = xt.matched_t_termination(ell, c)
+    src = lattice.Ramp(0.0, 1.0, 10e-12, 50e-12)
+    t = np.linspace(0.0, 3e-9, 601)
+    p = xt.symmetric_pair_voltages(t, l_h_per_m=ell, c_f_per_m=c, length_m=0.1, source=src,
+                                   near=xt.TTermination(40.0, math.inf), far=far)
+    assert p.near_1_v == approx(-p.near_2_v, rel=1e-12, abs=1e-15)
+    assert p.far_1_v == approx(-p.far_2_v, rel=1e-12, abs=1e-15)
+    odd = lattice.line_voltage_v(t, z0_ohm=m.z_odd_ohm, delay_s=0.1 / m.v_odd_m_per_s, rs_ohm=40.0,
+                                 rl_ohm=m.z_odd_ohm, source=lattice.Ramp(0.0, 0.5, 10e-12, 50e-12))
+    assert p.far_1_v == approx(odd, rel=1e-12, abs=1e-15)
+
+
 def test_pair_without_coupling_is_a_single_line():
     """Lm = Cm = 0: the victim stays at 0 and the aggressor equals the single-line lattice
     solution, to 1e-12."""

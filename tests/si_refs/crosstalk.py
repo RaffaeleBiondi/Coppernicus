@@ -241,8 +241,9 @@ class PiTermination:
 class TTermination:
     """T network at one end of a symmetric pair: ``r_series_ohm`` R_s in series with each line,
     joined at a node that goes to ground through ``r_shunt_ohm`` R_sh (0: each line through R_s
-    to ground; math.inf: no shunt, the lines meet only through 2 R_s). As the source end, the
-    source EMF is in series with line 1's R_s, i.e. a Thevenin source behind the network."""
+    to ground; math.inf: no shunt, the lines meet only through 2 R_s, so the even mode sees an
+    open). As the source end, the source EMF is in series with line 1's R_s, i.e. a Thevenin
+    source behind the network; with R_sh = math.inf it floats and launches no even mode."""
 
     r_series_ohm: float
     r_shunt_ohm: float = 0.0
@@ -317,10 +318,14 @@ def symmetric_pair_voltages(t_s, *, l_h_per_m, c_f_per_m, length_m: float, sourc
     odd_src = lattice.Ramp(v0_v=half.v0_v * odd_scale, v1_v=half.v1_v * odd_scale, t0_s=source.t0_s,
                            rise_s=source.rise_s)
     out = {}
+    floating = math.isinf(near.even_ohm())       # e.g. a T source end without shunt: no even mode
     for pos in (0.0, 1.0):
-        ve = lattice.line_voltage_v(t_s, z0_ohm=m.z_even_ohm, delay_s=length_m / m.v_even_m_per_s,
-                                    rs_ohm=near.even_ohm(), rl_ohm=far.even_ohm(), source=half,
-                                    position=pos)
+        if floating:
+            ve = np.zeros(np.shape(np.asarray(t_s, dtype=float)))
+        else:
+            ve = lattice.line_voltage_v(t_s, z0_ohm=m.z_even_ohm, delay_s=length_m / m.v_even_m_per_s,
+                                        rs_ohm=near.even_ohm(), rl_ohm=far.even_ohm(), source=half,
+                                        position=pos)
         vo = lattice.line_voltage_v(t_s, z0_ohm=m.z_odd_ohm, delay_s=length_m / m.v_odd_m_per_s,
                                     rs_ohm=near.odd_ohm(), rl_ohm=far.odd_ohm(), source=odd_src,
                                     position=pos)

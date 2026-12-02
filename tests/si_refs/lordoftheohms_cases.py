@@ -64,7 +64,8 @@ class Mask:
 @dataclass(frozen=True)
 class FdReference:
     """Independent second reference from the ported finite-difference solver (si_refs.fd): the
-    value, the grids (mm) and how it was extrapolated."""
+    value, the grids (mm) and how it was extrapolated. For a "zdiff" case ``z_ohm`` is Zdiff
+    (= 2 Z_odd) and ``eps_eff`` is the ODD-mode eps_eff; for a "z0" case both are the line's."""
 
     z_ohm: float
     eps_eff: float | None

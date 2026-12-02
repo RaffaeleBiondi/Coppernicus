@@ -46,6 +46,13 @@ What the port changes, and what it adds (marked "addition" where defined):
   condition of this energy formulation (the half-weight boundary edges the original already
   builds), so a free side is a symmetry plane or a magnetic far wall. Default: every side
   grounded, as in the original.
+- Deviation (solver ordering only): ``solve`` passes ``permc_spec="MMD_AT_PLUS_A"`` to SciPy's
+  sparse direct solve (the original used the default COLAMD ordering). The matrix and the
+  discretisation are unchanged; only the fill-reducing column ordering, hence rounding,
+  differs. Measured on the 962,201-node row-V7 grid: Z identical to 10 digits, peak memory
+  2.48 -> 1.72 GB, time 3.6 -> 1.9 s.
+- Names: ``solve(nx, ny, d, ...)``, ``near(a, b, d)`` and ``ETA`` keep the original's names
+  (no unit suffixes) for port fidelity; d is in mm and ETA in ohm.
 - ``line_impedance`` replaces the original ``run`` (which printed); same computation, returns
   numbers instead of printing.
 - The ``cases.py`` geometries (offset stripline, embedded microstrip, CPW, CPWG) are ported as
@@ -138,7 +145,8 @@ def solve(nx: int, ny: int, d: float, epsfn: EpsFn, cond: CondFn,
         raise ValueError("no Dirichlet node: the problem has no reference")
     free = ~fixed
     phi = val.copy()
-    phi[free] = spl.spsolve(lap[free][:, free].tocsc(), -lap[free][:, fixed] @ val[fixed])
+    phi[free] = spl.spsolve(lap[free][:, free].tocsc(), -lap[free][:, fixed] @ val[fixed],
+                            permc_spec="MMD_AT_PLUS_A")   # ordering only: see the module docstring
     return float(phi @ (lap @ phi))
 
 
