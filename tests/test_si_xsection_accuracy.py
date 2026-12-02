@@ -576,8 +576,49 @@ def test_narrow_reference_gets_a_second_doubling_under_the_trigger(settings):
     if settings is not None:            # the reviewer's mesh: δ1 0.043 %, clearly under the trigger (at the
         assert ex.box_delta_pct < TRUNCATION_RESOLVED_PCT      # defaults 0.0475 %, too close to pin)
     assert d.box_2 is not None and ex.box_check_2 is not None
-    assert d.weak_reference or not ex.estimate_reliable
+    assert d.decay_resolved                         # δ1 + δ2 ≈ 0.08 %: r is judged (round 3b) ...
+    assert d.weak_reference and not ex.estimate_reliable    # ... and the log tail is weak
     assert not ex.within_target
+
+
+def _short_plane_stripline() -> CrossSection:
+    """The Cohn stripline (w 0.1) whose planes stop 0.5 mm short of the side walls, the box 0.5 mm above
+    and below them: no reference reaches a side wall, but the planes hold the field (it decays as
+    exp(−πx/b) along them), so both box changes are noise."""
+    b, x, t = STRIPLINE_B_MM, STRIPLINE_HALF_WIDTH_MM, PLANE_T_MM
+    planes = Conductor("GND", "reference", (PolygonShape.rectangle(-x + 0.5, x - 0.5, -t, 0.0),
+                                            PolygonShape.rectangle(-x + 0.5, x - 0.5, b, b + t)))
+    strip = Conductor("S", "signal", (SegmentShape((-0.05, b / 2), (0.05, b / 2)),))
+    return CrossSection((planes, strip), (DielectricBand(0.0, b, STRIPLINE_ER),),
+                        DomainBox(-x, x, -t - 0.5, b + t + 0.5))
+
+
+def _short_plane_microstrip() -> CrossSection:
+    """w 0.30, h 0.20, t 0.035 mm, εr 4.3, the plane 1 mm short of the side walls, 12 mm clearance on the
+    sides and the top, the box 1 mm below the plane."""
+    x = 0.15 + 12.0
+    plane = Conductor("GND", "reference", (PolygonShape.rectangle(-x + 1.0, x - 1.0, -PLANE_T_MM, 0.0),))
+    trace = Conductor("S", "signal", (PolygonShape.rectangle(-0.15, 0.15, 0.2, 0.235),))
+    return CrossSection((plane, trace), (DielectricBand(0.0, 0.2, 4.3),),
+                        DomainBox(-x, x, -PLANE_T_MM - 1.0, 0.235 + 12.0))
+
+
+@pytest.mark.parametrize("build", (_short_plane_stripline, _short_plane_microstrip))
+def test_noise_level_box_changes_do_not_judge_the_decay(build):
+    """Round 3b ruling: the geometric rule runs a second doubling here, but δ1 + δ2 is under
+    TRUNCATION_RESOLVED_PCT: r is noise (round 3 measured r 5·10³ and 1.2 on these two, flagged weak), so it
+    is not judged, and the dipole tail δ1 + 4/3·δ2 applies: no weak reference."""
+    ex = extract(build())
+    d = ex.domain
+    print(f"{build.__name__}: δ1 {ex.box_delta_pct:.3g} %, δ2 {d.delta_2_pct} %, r {d.decay_ratio}, estimate "
+          f"{ex.error_estimate_pct:.3g} %")
+    assert d.box_2 is not None
+    assert ex.box_delta_pct + d.delta_2_pct <= TRUNCATION_RESOLVED_PCT
+    assert d.decay_resolved is False and not d.weak_reference
+    assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct + d.delta_2_pct * 4 / 3, rel=1e-12)
+    assert ex.estimate_reliable and ex.within_target
+    assert not any("weak reference" in w for w in ex.warnings)
+    assert any("not judged" in a for a in ex.assumptions)
 
 
 MASK_ER = 3.5           # a solder mask's εr (LPI masks: about 3.3-4.0); the guard does not depend on it
@@ -602,8 +643,9 @@ def _masked_microstrip(mask_mm: float, clearance_mm: float, h_mm: float = 0.2, w
 
 #: Re-review 2 NB1: thin bands across the whole box (a mask, a thin substrate) hold nodes that never
 #: refine, so the node count grows by less than ×2 on the finest pair (×1.65-1.99) while the field region
-#: refines ×4: (mask, clearance, h, w, pair spacing).
-THIN_BAND_CASES = ((0.01, 12.0, 0.2, 0.3, None), (0.005, 6.0, 0.2, 0.3, None), (0.025, 24.0, 0.2, 0.3, None),
+#: refines ×4: (mask, clearance, h, w, pair spacing). The 0.005 mm mask is at 12 mm (δ1 0.014 %), not the
+#: reviewer's 6 mm: there δ1 is 0.0515 %, on the 0.05 % trigger, where r is noise (NB2; round 3b ruling).
+THIN_BAND_CASES = ((0.01, 12.0, 0.2, 0.3, None), (0.005, 12.0, 0.2, 0.3, None), (0.025, 24.0, 0.2, 0.3, None),
                    (0.01, 24.0, 0.2, 0.2, 0.1), (0.0, 48.0, 0.05, 0.1, None), (0.0, 48.0, 0.05, 0.2, None))
 
 

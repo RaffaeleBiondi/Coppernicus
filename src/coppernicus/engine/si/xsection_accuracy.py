@@ -52,6 +52,14 @@ Method.
   shown is not a bound (a floored discretisation part may be far above the true error, a weak
   reference's truncation part below it), the result is never "within target", and a warning says
   why. An untrusted order also takes the level floor (below).
+- Refinement where the field is (Task 0.3b re-reviews 1 N1, 2 NB1): ``MeshStats.field_edge_mm`` is each
+  triangle's longest edge weighted by its share of the field energy, so it follows the elements that
+  carry the capacitance. A ×2 finer size field halves it (0.495-0.517 on the default cuts); the trust
+  threshold 1/√2 is the geometric mean of no refinement (1) and that halving (0.5). Measured: the N1
+  mesh (V1 In5 SE, h_near 0.005, grading 0.6: a thin slab in the gap held by the geometry) 0.851, not
+  trusted; the NB1 cuts (thin full-width mask or substrate bands, whose nodes far from the field never
+  refine and keep the node growth below ×2) 0.50-0.51, trusted. A node count fails NB1; the conductor-
+  boundary edges fail N1 (they halve there too: mean ratio 0.40), so neither is used.
 - Domain check: the box clearance to the signal copper doubled on every side; reference copper and
   dielectric bands reaching the box wall are continued straight to the new wall (the cut already
   assumes they continue beyond the box: the 0 V wall stands in for them), bands outside the box are
@@ -71,12 +79,20 @@ Method.
   conductor reaches either side wall of the box (a narrow reference), the second doubling runs whatever δ1
   (Task 0.3b re-review 2 C1: a slow tail can sit under the 0.05 % trigger). Just above the trigger, r is
   close to the box check's noise: a dipole case has been seen at r 0.506 (falsely weak) and a weak one
-  at 0.495 (re-review 2 NB2); the verdict near r = ½ is uncertain. Known limit of the geometric rule:
-  where the references stop short of the side walls but hold the field (a stripline whose planes end
-  before the walls), δ1 and δ2 are both noise (~10^-3 %) and r is noise too: it can come back ≥ ½, a
-  false "weak reference" (not reliable; never a false "within target").
+  at 0.495 (re-review 2 NB2); the verdict near r = ½ is uncertain. r is judged only when the two changes
+  are resolved, δ1 + δ2 > 0.05 % (round 3b ruling): where the references stop short of the side walls but
+  hold the field (a stripline whose planes end before the walls), δ1 and δ2 are both noise (~10^-3 %) and
+  r came back anywhere from 0.01 to 10^8 (21 of 49 such sections falsely "weak" before the ruling);
+  there the dipole tail applies, δ1 + δ2 + δ2·¼/(1 − ¼) = δ1 + 4/3·δ2, and ``decay_resolved`` is False.
 - Estimate: error_estimate_pct = discretisation + truncation; above the target (option, default
   0.5 %, spec A3), or not reliable, the result carries a warning and is not "within target".
+  Validated (:data:`VALIDATED_ESTIMATE_FACTOR`, Task 0.3b round 3): over 982 coarse extractions of 9
+  LordOfTheOhms cuts (the 7 rectangles and 2 unmasked trapezoids; h_near 0.004-0.04 mm, grading 0.1-0.8,
+  h_far default / 0.05 / 0.02 mm; truth: each cut re-extracted at h_near 0.0003 mm, grading 0.03), the 416
+  reliable estimates were ≥ 0.648 × the true error. "within_target" compares that estimate with the
+  target, so the true error of a reliable result has been up to 1/0.648 ≈ 1.54 × its estimate (the two
+  worst: field-edge ratios 0.69, just under the threshold, true 2.03 % and 0.82 % against estimates of
+  1.32 % and 0.60 %).
 - "No reference" (spec A9): a signal conductor whose return charge goes more than half to the box
   (``c_to_reference_f_per_m``: the box against all the reference conductors together), a threshold
   independent of the error target. Such a box is the conductor's main 0 V conductor, so enlarging it
@@ -150,6 +166,10 @@ SAME_LEVEL_REL = 1e-12
 #: field is: thin bands far from it hold nodes without harm, and boundary edges refine while the gap's
 #: elements stay put).
 MAX_FIELD_EDGE_RATIO = 1.0 / math.sqrt(2.0)
+#: The least ratio estimate / true error measured over the reliable results of the coarse LordOfTheOhms
+#: envelope (416 of 982 extractions, Task 0.3b round 3; see the module docstring): what a reliable
+#: estimate has been validated to, for display ("within_target" compares the estimate itself).
+VALIDATED_ESTIMATE_FACTOR = 0.648
 #: The domain check's clearance factor (spec A3: "box ×2").
 BOX_FACTOR = 2.0
 #: The decay exponent of the truncation error with the box clearance (a 2-D dipole far field), used when
@@ -222,8 +242,10 @@ class DomainCheck:
     doubling's ½(δC + δC0) exceeds :data:`TRUNCATION_RESOLVED_PCT`, or no reference conductor reaches
     a side wall of the box, a second one: ``box_2`` (None: not done), its changes ``delta_c_2_pct`` /
     ``delta_c0_2_pct`` against the first enlarged box, ``delta_2_pct`` = ½(δC + δC0) of them,
-    ``decay_ratio`` = delta_2 / the first doubling's ½(δC + δC0), and ``weak_reference``: the ratio is at
-    or above :data:`WEAK_REFERENCE_DECAY_RATIO`."""
+    ``decay_ratio`` = delta_2 / the first doubling's ½(δC + δC0), ``decay_resolved``: δ1 + δ2 above
+    :data:`TRUNCATION_RESOLVED_PCT` (False: both changes are noise, the ratio is not judged and the
+    dipole tail applies; None: no second doubling), and ``weak_reference``: resolved and the ratio at or
+    above :data:`WEAK_REFERENCE_DECAY_RATIO`."""
     box: DomainBox
     settings: MeshSettings
     delta_c_pct: float
@@ -237,6 +259,7 @@ class DomainCheck:
     delta_2_pct: Optional[float] = None
     decay_ratio: Optional[float] = None
     weak_reference: bool = False
+    decay_resolved: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -660,13 +683,18 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
         d2_c = _relative_change(box_res_2.c_f_per_m - box_res.c_f_per_m, box_res.c_f_per_m, "C")
         d2_c0 = _relative_change(box_res_2.c0_f_per_m - box_res.c0_f_per_m, box_res.c0_f_per_m, "C0")
         delta_2 = 50.0 * (d2_c + d2_c0)
-        ratio = delta_2 / box_delta
-        weak = ratio >= WEAK_REFERENCE_DECAY_RATIO
-        # the result is the original box's: its truncation is the measured changes plus their geometric tail
-        # δ2·r/(1 − r); weak (r ≥ ½): the measured changes alone, a lower bound
-        trunc = box_delta + (delta_2 if weak else delta_2 / (1.0 - ratio))
+        ratio = delta_2 / box_delta if box_delta > 0.0 else math.inf
+        resolved = box_delta + delta_2 > TRUNCATION_RESOLVED_PCT
+        weak = resolved and ratio >= WEAK_REFERENCE_DECAY_RATIO
+        # the result is the original box's: its truncation is the measured changes plus their tail. Resolved:
+        # the geometric tail δ2·r/(1 − r), or, weak (r ≥ ½), the measured changes alone (a lower bound).
+        # Unresolved (both changes noise, round 3b ruling): r is not judged, the dipole tail δ2·¼/(1 − ¼).
+        if not resolved:
+            trunc = box_delta + delta_2 / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY)
+        else:
+            trunc = box_delta + (delta_2 if weak else delta_2 / (1.0 - ratio))
         second = dict(box_2=big_2.box, delta_c_2_pct=100.0 * d2_c, delta_c0_2_pct=100.0 * d2_c0,
-                      delta_2_pct=delta_2, decay_ratio=ratio, weak_reference=weak)
+                      delta_2_pct=delta_2, decay_ratio=ratio, weak_reference=weak, decay_resolved=resolved)
     else:
         # a noise-level change: no decay to measure; a dipole tail
         trunc = box_delta / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY)
@@ -756,17 +784,26 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
         f"truncation error: when the box ×{BOX_FACTOR:g} change δ1 = ½(δC + δC0) is at the noise level "
         f"(≤ {TRUNCATION_RESOLVED_PCT:g} %, independent of the target) and reference copper reaches a side "
         f"wall, δ1 / (1 − {BOX_FACTOR:g}^-{TRUNCATION_DECAY:g}) (a far field decaying as a 2-D "
-        "dipole's); above it, or when no reference reaches the side walls (a narrow reference, whose tail "
+        "dipole's); above it, or when no reference reaches a side wall (a narrow reference, whose tail "
         "can be logarithmic), a second doubling, the decay ratio r of the two changes, and the changes "
         f"plus their geometric tail, δ1 + δ2/(1 − r); r ≥ {WEAK_REFERENCE_DECAY_RATIO:g}: a weak reference, "
-        "no reliable estimate",
+        f"no reliable estimate; r judged only when δ1 + δ2 > {TRUNCATION_RESOLVED_PCT:g} % (below, both are "
+        "noise: the dipole tail δ1 + 4/3·δ2, not weak)",
         "error_estimate_pct = discretisation + truncation; within the target only when the estimate is "
         "reliable (a measured order on distinct levels, not below the floor, the mesh where the field is "
         f"refining by at least the ratio {MAX_FIELD_EDGE_RATIO:.3g} on the finest pair; no weak reference; "
         "every conductor referenced)",
+        f"validated: a reliable estimate was ≥ {VALIDATED_ESTIMATE_FACTOR:g} × the true error over 416 "
+        "reliable results of 982 coarse extractions of 9 LordOfTheOhms cuts; within_target compares that "
+        "estimate with the target",
         f"no reference: the box takes more than {NO_REFERENCE_BOX_SHARE:g} of the conductor's return charge "
         "(against all the reference conductors together; independent of the target)",
     ]
+    if domain.decay_resolved is False:
+        assumptions.append(f"truncation: the two box changes ({box_delta:.3g} %, then "
+                           f"{domain.delta_2_pct:.3g} %) are at the noise level (sum ≤ "
+                           f"{TRUNCATION_RESOLVED_PCT:g} %): their ratio {domain.decay_ratio:.3g} is not "
+                           "judged, the dipole tail applied")
     z0 = eps_eff = None
     pair = None
     if no_ref:
