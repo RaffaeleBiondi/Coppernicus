@@ -876,3 +876,81 @@ def trap_board(via: str = "") -> BoardSnapshot:
     if via:
         b.typed_via(g.NET, g.X_MEET, 0.0, g.VIAS[via], via, g.DRILL, g.VIA)
     return b.snapshot()
+
+
+# ---------------------------------------------------------------------- SI sections (SI task 1.4)
+# Synthetic boards have no file for Task 1.1's reader, so their SI materials are built here; and
+# three boards for geometry events the boards above do not have (a width step, neighbouring
+# copper that starts and ends mid-run, a plane edge crossing an arc).
+
+def si_materials(loss_tangent: float = 0.02):
+    """The SI materials of :func:`si_stackup` in Task 1.1's form (``SiStackup``): its three 0.2 mm
+    dielectrics, εr :data:`AC_ER` and ``loss_tangent``, both marked "board" (they are this
+    synthetic board's own values); no solder mask."""
+    from coppernicus.engine.si.stackup import DEFAULTS, Dielectric, Material, SiStackup, SubLayer
+
+    names = ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu")
+    src = "synthetic SI stackup (si_stackup())"
+    er = Material(AC_ER, "board", src, DEFAULTS["fr4_epsilon_r"].typical_range)
+    tand = Material(loss_tangent, "board", src, DEFAULTS["fr4_loss_tangent"].typical_range)
+    return SiStackup(tuple(Dielectric(f"dielectric {i}", (names[i - 1], names[i]),
+                                      (SubLayer(0.2, "FR4", er, tand),)) for i in range(1, 4)))
+
+
+class WidthStep(SiLine):
+    """U1.1 (0, 0) → F.Cu track of width W to (X_STEP, 0), where a track of width W_NARROW
+    continues to U2.1 (X1, 0): a width change at a plain joint. F.Cu over a GND plane on In1.Cu."""
+    X_STEP, X1 = 20.0, 40.0
+    W_NARROW = 0.2
+    PLANE = (-5.0, -5.0, 45.0, 5.0)
+
+
+def width_step_board() -> BoardSnapshot:
+    g, b = WidthStep, SyntheticBoard("si_width_step", si_stackup())
+    _ends(b, g.NET, (0.0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (0.0, 0.0), (g.X_STEP, 0.0))
+    b.track(g.NET, F, g.W_NARROW, (g.X_STEP, 0.0), (g.X1, 0.0))
+    _si_plane(b, IN1, g.PLANE)
+    return b.snapshot()
+
+
+class Neighbour(SiLine):
+    """The line of :class:`Microstrip` (U1.1 (X0, 0) → U2.1 (X1, 0), F.Cu over a GND plane on
+    In1.Cu), and a track of net NET_AGG on F.Cu, width W, parallel at y = Y_AGG from x = X_AGG[0]
+    to X_AGG[1] (no pads): neighbouring copper that starts and ends mid-run, its copper edge
+    Y_AGG - W from the line's."""
+    X0, X1 = 0.0, 40.0
+    NET_AGG = "AGG"
+    Y_AGG = 0.7
+    X_AGG = (10.0, 30.0)
+    PLANE = (-5.0, -5.0, 45.0, 5.0)
+
+
+def neighbour_board() -> BoardSnapshot:
+    g, b = Neighbour, SyntheticBoard("si_neighbour", si_stackup())
+    _ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET_AGG, F, g.W, (g.X_AGG[0], g.Y_AGG), (g.X_AGG[1], g.Y_AGG))
+    _si_plane(b, IN1, g.PLANE)
+    return b.snapshot()
+
+
+class ArcEdge(SiLine):
+    """U1.1 (0, 0) → F.Cu straight to (S, 0) → quarter arc of radius R about (S, R) to (S + R, R)
+    → straight to U2.1 (S + R, R + S). The GND plane on In1.Cu (PLANE) covers y ≤ Y_EDGE only:
+    its edge y = Y_EDGE crosses the arc, where the arc's centre-line is at angle π/3 from its
+    start (R - R cos φ = Y_EDGE)."""
+    S, R = 10.0, 10.0
+    Y_EDGE = 5.0
+    PLANE = (-5.0, -5.0, 30.0, 5.0)
+
+
+def arc_edge_board() -> BoardSnapshot:
+    g, b = ArcEdge, SyntheticBoard("si_arc_edge", si_stackup())
+    s, r, h = g.S, g.R, g.R * math.sqrt(0.5)
+    _ends(b, g.NET, (0.0, 0.0), (s + r, r + s))
+    b.track(g.NET, F, g.W, (0.0, 0.0), (s, 0.0))
+    b.arc(g.NET, F, g.W, (s, 0.0), (s + h, r - h), (s + r, r))
+    b.track(g.NET, F, g.W, (s + r, r), (s + r, r + s))
+    _si_plane(b, IN1, g.PLANE)
+    return b.snapshot()
