@@ -1,0 +1,429 @@
+"""Backend-neutral circuit IR for the signal-integrity transient (spec D1; A1 ``circuit.py``).
+
+A :class:`Circuit` is a list of named nodes (``"0"`` is ground; it always exists and need not be
+listed), a list of named elements and the nodes to record (probes). Everything here is a plain
+dataclass that knows nothing about how a circuit is solved: the native engine
+(:mod:`coppernicus.engine.si.transient`) and the SPICE exporter of a later task read the same IR,
+which keeps the choice of backend reversible (D1).
+
+Elements in this module: :class:`Resistor`, :class:`Capacitor`, :class:`Inductor`,
+:class:`VoltageSource`, :class:`CurrentSource`. Sign conventions are SPICE's: an element's current
+flows from its first terminal through the element to its second one (``a`` → ``b``, or ``p`` → ``n``
+for sources); a voltage source fixes v(p) − v(n); a current source drives its current from ``p``
+through the source to ``n``, i.e. into node ``n``. Optional initial conditions (``v0_v`` of a
+capacitor = v(a) − v(b) at t = 0, ``i0_a`` of an inductor, a → b) are used as given by the engine
+(UIC-like); without them the engine starts from the DC operating point at t = 0.
+
+Source waveforms (:class:`Dc`, :class:`Step`, :class:`Pulse`, :class:`Pwl`) follow the PULSE and PWL
+definitions of SPICE's independent sources (ngspice User's Manual, "Independent Sources for Voltage
+or Current"), with one stated choice for ideal (zero-time) jumps: a waveform is LEFT-continuous at
+a jump, i.e. at the jump time it still has the value before the jump (a :class:`Step` with
+``rise_s = 0`` has value ``v0`` at ``t0_s`` and ``v1`` after it). The engine's operating point at
+t = 0 therefore sees the value before a jump at t = 0. Waveform levels carry the unit of the
+source that uses them (V for :class:`VoltageSource`, A for :class:`CurrentSource`); times are in s.
+Each waveform gives its values at given times (``at``) and its breakpoints (value or slope
+discontinuities, ``breakpoints_s``), where the engine damps with backward-Euler steps.
+
+Element protocol (how later tasks add element types, e.g. ``TLine`` in 0.1b): an element is any
+object with ``name`` (unique in the circuit), ``terminals()`` (node names), ``dc_edges()`` (node
+pairs joined by a DC path through the element: a resistor, an inductor, a voltage source, a lossless
+line's conductor; none for a capacitor or an ideal current source, both open at DC) and
+``problems()`` (a list of value errors, empty when valid). The engine maps each element type to its
+own implementation through a registry (see ``transient.py``); nothing here stamps matrices.
+
+Validation on build (:class:`Circuit.__post_init__`): unknown nodes, elements with both terminals on
+one node, non-positive or non-finite values, invalid waveforms, duplicate names, unknown probes,
+and nodes with no DC path to ground through resistors, inductors or voltage sources raise one
+:class:`CircuitError` naming every offending element or node. An ideal current source is not a DC
+path (infinite internal resistance): a node held only by current sources and capacitors has no
+DC solution.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Iterable, List, Optional, Tuple, Union
+
+import numpy as np
+
+GROUND = "0"
+
+
+class CircuitError(ValueError):
+    """An invalid circuit, or one the engine cannot start: the message names the element or node."""
+
+
+def _finite(x) -> bool:
+    try:
+        return math.isfinite(float(x))
+    except (TypeError, ValueError):
+        return False
+
+
+def _positive(value, field: str) -> List[str]:
+    if not _finite(value) or float(value) <= 0.0:
+        return [f"{field} must be a finite value > 0, got {value!r}"]
+    return []
+
+
+def _nonnegative(value, field: str) -> List[str]:
+    if not _finite(value) or float(value) < 0.0:
+        return [f"{field} must be a finite value >= 0, got {value!r}"]
+    return []
+
+
+def _finite_field(value, field: str) -> List[str]:
+    return [] if _finite(value) else [f"{field} must be finite, got {value!r}"]
+
+
+# ------------------------------------------------------------------------------------- waveforms
+
+@dataclass(frozen=True)
+class Dc:
+    """A constant ``value`` (V or A, the unit of the source using it)."""
+
+    value: float
+
+    def at(self, t_s) -> np.ndarray:
+        return np.full(np.shape(t_s), float(self.value))
+
+    def breakpoints_s(self, stop_s: float) -> List[float]:
+        return []
+
+    def problems(self) -> List[str]:
+        return _finite_field(self.value, "value")
+
+
+@dataclass(frozen=True)
+class Step:
+    """``v0`` until ``t0_s``, then a linear ramp to ``v1`` over ``rise_s`` (the 0–100 % rise time;
+    0 = ideal step, left-continuous: the value at ``t0_s`` is ``v0``), then ``v1``."""
+
+    v0: float
+    v1: float
+    t0_s: float = 0.0
+    rise_s: float = 0.0
+
+    def at(self, t_s) -> np.ndarray:
+        t = np.asarray(t_s, dtype=float)
+        out = np.full(t.shape, float(self.v0))
+        if self.rise_s > 0.0:
+            ramp = (t > self.t0_s) & (t < self.t0_s + self.rise_s)
+            out[ramp] = self.v0 + (self.v1 - self.v0) * (t[ramp] - self.t0_s) / self.rise_s
+            out[t >= self.t0_s + self.rise_s] = self.v1
+        else:
+            out[t > self.t0_s] = self.v1
+        return out
+
+    def breakpoints_s(self, stop_s: float) -> List[float]:
+        corners = [self.t0_s] if self.rise_s == 0.0 else [self.t0_s, self.t0_s + self.rise_s]
+        changing_at_0 = self.t0_s < 0.0 < self.t0_s + self.rise_s
+        return _breakpoints(corners, stop_s, changing_at_0)
+
+    def problems(self) -> List[str]:
+        return (_finite_field(self.v0, "v0") + _finite_field(self.v1, "v1")
+                + _finite_field(self.t0_s, "t0_s") + _nonnegative(self.rise_s, "rise_s"))
+
+
+@dataclass(frozen=True)
+class Pulse:
+    """SPICE PULSE: ``v1`` until ``delay_s``; then per period a linear rise to ``v2`` over
+    ``rise_s``, ``v2`` for ``width_s``, a linear fall to ``v1`` over ``fall_s``, ``v1`` until the
+    period ends. ``period_s`` None = a single pulse. Zero rise/fall times are ideal, left-continuous
+    jumps."""
+
+    v1: float
+    v2: float
+    delay_s: float
+    rise_s: float
+    fall_s: float
+    width_s: float
+    period_s: Optional[float] = None
+
+    def at(self, t_s) -> np.ndarray:
+        t = np.asarray(t_s, dtype=float)
+        tt = t - self.delay_s
+        phase = tt.copy()
+        if self.period_s is not None:
+            phase = np.where(tt > 0, tt - np.floor(tt / self.period_s) * self.period_s, tt)
+        r, w, f = self.rise_s, self.width_s, self.fall_s
+        on = (tt > 0) & (phase > 0)
+        out = np.full(t.shape, float(self.v1))
+        if r > 0:
+            m = on & (phase < r)
+            out[m] = self.v1 + (self.v2 - self.v1) * phase[m] / r
+        out[on & (phase >= r) & (phase <= r + w)] = self.v2
+        if f > 0:
+            m = on & (phase > r + w) & (phase < r + w + f)
+            out[m] = self.v2 + (self.v1 - self.v2) * (phase[m] - r - w) / f
+        return out
+
+    def breakpoints_s(self, stop_s: float) -> List[float]:
+        r, w, f = self.rise_s, self.width_s, self.fall_s
+        offsets = np.array([0.0, r, r + w, r + w + f])
+        if self.period_s is None:
+            starts = np.array([self.delay_s])
+        else:
+            n = max(0, int(math.ceil((stop_s - self.delay_s) / self.period_s)) + 1)
+            starts = self.delay_s + self.period_s * np.arange(n)
+        corners = (starts[:, None] + offsets[None, :]).ravel().tolist()
+        tt = -self.delay_s                                   # the phase at t = 0
+        p = tt if self.period_s is None or tt <= 0 else tt - math.floor(tt / self.period_s) * self.period_s
+        changing = tt > 0 and ((0 < p < r) or (r + w < p < r + w + f))
+        return _breakpoints(corners, stop_s, changing)
+
+    def problems(self) -> List[str]:
+        out = (_finite_field(self.v1, "v1") + _finite_field(self.v2, "v2")
+               + _finite_field(self.delay_s, "delay_s") + _nonnegative(self.rise_s, "rise_s")
+               + _nonnegative(self.fall_s, "fall_s") + _nonnegative(self.width_s, "width_s"))
+        if self.period_s is not None:
+            out += _positive(self.period_s, "period_s")
+            if not out and self.period_s < self.rise_s + self.width_s + self.fall_s:
+                out.append(f"period_s {self.period_s!r} is shorter than rise_s + width_s + fall_s")
+        return out
+
+
+@dataclass(frozen=True)
+class Pwl:
+    """Piecewise-linear through (``times_s[k]``, ``values[k]``), times strictly increasing; the
+    first value before the first point, the last value after the last point."""
+
+    times_s: Tuple[float, ...]
+    values: Tuple[float, ...]
+
+    def __post_init__(self):
+        object.__setattr__(self, "times_s", tuple(float(x) for x in self.times_s))
+        object.__setattr__(self, "values", tuple(float(x) for x in self.values))
+
+    def at(self, t_s) -> np.ndarray:
+        return np.interp(np.asarray(t_s, dtype=float), self.times_s, self.values)
+
+    def breakpoints_s(self, stop_s: float) -> List[float]:
+        ts, vs = self.times_s, self.values
+        changing = False
+        for k in range(len(ts) - 1):
+            if ts[k] < 0.0 < ts[k + 1]:
+                changing = vs[k] != vs[k + 1]
+        return _breakpoints(list(ts), stop_s, changing)
+
+    def problems(self) -> List[str]:
+        ts, vs = self.times_s, self.values
+        if len(ts) != len(vs) or len(ts) < 2:
+            return [f"needs at least 2 points and as many values as times (got {len(ts)} times, "
+                    f"{len(vs)} values)"]
+        if not all(_finite(x) for x in ts + vs):
+            return ["times_s and values must be finite"]
+        if any(b <= a for a, b in zip(ts, ts[1:])):
+            return ["times_s must be strictly increasing"]
+        return []
+
+
+Waveform = Union[Dc, Step, Pulse, Pwl]
+
+
+def _breakpoints(corners: Iterable[float], stop_s: float, changing_at_0: bool) -> List[float]:
+    """The corners in [0, stop_s), plus 0 when the waveform is already changing just after t = 0
+    (a ramp in progress: the operating point at rest is then a discontinuity in slope)."""
+    pts = {float(c) for c in corners if 0.0 <= c < stop_s}
+    if changing_at_0:
+        pts.add(0.0)
+    return sorted(pts)
+
+
+def _as_waveform(wave) -> Waveform:
+    if isinstance(wave, (Dc, Step, Pulse, Pwl)):
+        return wave
+    if isinstance(wave, (int, float)) and not isinstance(wave, bool):
+        return Dc(float(wave))
+    raise TypeError(f"a source waveform must be Dc, Step, Pulse, Pwl or a number, got {wave!r}")
+
+
+# -------------------------------------------------------------------------------------- elements
+
+@dataclass(frozen=True)
+class Resistor:
+    name: str
+    a: str
+    b: str
+    r_ohm: float
+
+    def terminals(self) -> Tuple[str, ...]:
+        return (self.a, self.b)
+
+    def dc_edges(self) -> Tuple[Tuple[str, str], ...]:
+        return ((self.a, self.b),)
+
+    def problems(self) -> List[str]:
+        return _positive(self.r_ohm, "r_ohm")
+
+
+@dataclass(frozen=True)
+class Capacitor:
+    """``v0_v``: initial voltage v(a) − v(b) at t = 0, used as given; None = from the DC point."""
+
+    name: str
+    a: str
+    b: str
+    c_f: float
+    v0_v: Optional[float] = None
+
+    def terminals(self) -> Tuple[str, ...]:
+        return (self.a, self.b)
+
+    def dc_edges(self) -> Tuple[Tuple[str, str], ...]:
+        return ()
+
+    def problems(self) -> List[str]:
+        out = _positive(self.c_f, "c_f")
+        if self.v0_v is not None:
+            out += _finite_field(self.v0_v, "v0_v")
+        return out
+
+
+@dataclass(frozen=True)
+class Inductor:
+    """``i0_a``: initial current a → b at t = 0, used as given; None = from the DC point."""
+
+    name: str
+    a: str
+    b: str
+    l_h: float
+    i0_a: Optional[float] = None
+
+    def terminals(self) -> Tuple[str, ...]:
+        return (self.a, self.b)
+
+    def dc_edges(self) -> Tuple[Tuple[str, str], ...]:
+        return ((self.a, self.b),)
+
+    def problems(self) -> List[str]:
+        out = _positive(self.l_h, "l_h")
+        if self.i0_a is not None:
+            out += _finite_field(self.i0_a, "i0_a")
+        return out
+
+
+@dataclass(frozen=True)
+class VoltageSource:
+    """v(p) − v(n) = wave(t) in V; a number is a :class:`Dc` value."""
+
+    name: str
+    p: str
+    n: str
+    wave: Waveform
+
+    def __post_init__(self):
+        object.__setattr__(self, "wave", _as_waveform(self.wave))
+
+    def terminals(self) -> Tuple[str, ...]:
+        return (self.p, self.n)
+
+    def dc_edges(self) -> Tuple[Tuple[str, str], ...]:
+        return ((self.p, self.n),)
+
+    def problems(self) -> List[str]:
+        return self.wave.problems()
+
+
+@dataclass(frozen=True)
+class CurrentSource:
+    """wave(t) in A, flowing from ``p`` through the source to ``n`` (into node ``n``)."""
+
+    name: str
+    p: str
+    n: str
+    wave: Waveform
+
+    def __post_init__(self):
+        object.__setattr__(self, "wave", _as_waveform(self.wave))
+
+    def terminals(self) -> Tuple[str, ...]:
+        return (self.p, self.n)
+
+    def dc_edges(self) -> Tuple[Tuple[str, str], ...]:
+        return ()
+
+    def problems(self) -> List[str]:
+        return self.wave.problems()
+
+
+# --------------------------------------------------------------------------------------- circuit
+
+@dataclass(frozen=True)
+class Circuit:
+    """Named ``nodes`` (ground ``"0"`` implicit), ``elements`` and the ``probes`` (node names) whose
+    voltages a solve records. Validated on construction (see the module docstring)."""
+
+    nodes: Tuple[str, ...]
+    elements: Tuple[object, ...]
+    probes: Tuple[str, ...] = ()
+
+    def __post_init__(self):
+        object.__setattr__(self, "nodes", tuple(n for n in self.nodes if n != GROUND))
+        object.__setattr__(self, "elements", tuple(self.elements))
+        object.__setattr__(self, "probes", tuple(self.probes))
+        problems = _validate(self)
+        if problems:
+            raise CircuitError("invalid circuit: " + "; ".join(problems))
+
+
+def _validate(c: Circuit) -> List[str]:
+    problems: List[str] = []
+    seen = set()
+    for n in c.nodes:
+        if not isinstance(n, str) or not n:
+            problems.append(f"node name {n!r} must be a non-empty string")
+        elif n in seen:
+            problems.append(f"node {n!r} is declared twice")
+        seen.add(n)
+    known = set(c.nodes) | {GROUND}
+    names = set()
+    structural = False
+    for e in c.elements:
+        name = getattr(e, "name", None)
+        if not isinstance(name, str) or not name:
+            problems.append(f"element {e!r} has no name")
+            structural = True
+            continue
+        if name in names:
+            problems.append(f"element name {name!r} is used twice")
+        names.add(name)
+        terms = tuple(e.terminals())
+        for t in terms:
+            if t not in known:
+                problems.append(f"element {name!r} refers to unknown node {t!r}")
+                structural = True
+        if len(set(terms)) < len(terms):
+            problems.append(f"element {name!r} has both terminals on node {terms[0]!r}")
+        problems.extend(f"element {name!r}: {p}" for p in e.problems())
+    for p in c.probes:
+        if p not in known:
+            problems.append(f"probe {p!r} is not a node of the circuit")
+    if not structural:
+        problems.extend(_floating_nodes(c))
+    return problems
+
+
+def _floating_nodes(c: Circuit) -> List[str]:
+    parent = {n: n for n in c.nodes}
+    parent[GROUND] = GROUND
+
+    def find(n: str) -> str:
+        while parent[n] != n:
+            parent[n] = parent[parent[n]]
+            n = parent[n]
+        return n
+
+    attached = defaultdict(list)
+    for e in c.elements:
+        for t in dict.fromkeys(e.terminals()):
+            attached[t].append(e.name)
+        for a, b in e.dc_edges():
+            parent[find(a)] = find(b)
+    ground = find(GROUND)
+    return [f"node {n!r} has no DC path to ground through resistors, inductors or voltage sources "
+            f"(capacitors and current sources are open at DC); attached: "
+            f"{', '.join(attached[n]) or 'nothing'}"
+            for n in c.nodes if find(n) != ground]
