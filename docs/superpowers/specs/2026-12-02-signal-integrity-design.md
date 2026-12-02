@@ -1,4 +1,4 @@
-# Coppernicus — Signal Integrity: design (decisions D1–D14, architecture)
+# Coppernicus — Signal Integrity: design (decisions D1–D15, architecture)
 
 Status: approved by the owner on 2026-12-02. Implementation plans: docs/superpowers/plans/2026-12-02-si-0.6-m0-m1.md (M0 proofs of concept + M1).
 
@@ -103,6 +103,7 @@ Microstrip w=0.30, h=0.20, t=0.035 mm, εr=4.3, ground plane, KiPI xsection.solv
 - **D12** (owner, 2026-12-01): the real vendor IBIS/package files provided by the owner carry a confidentiality notice: NEVER in the repo, never in public docs/tests. Private tests read the user's vendor files through the env var COPPERNICUS_PRIVATE_IBIS and skip when it is unset; nothing vendor-derived is committed.
 - **D13** (owner, 2026-12-01): ngspice oracle ALSO on the dev Mac via Homebrew (`brew install ngspice`, development only, never bundled) + in CI (version pinned/recorded).
 - **D14** (owner, 2026-12-01): NO lab measurement among the 1.0 criteria. 1.0 rests on software verification (maths, implementation, independent references: analytic, LordOfTheOhms, ngspice). Experimental validation optional and later.
+- **D15** (owner, 2026-12-02): IBIS and .pkg files live in a user-level Coppernicus IBIS library: importing a file copies it into the library folder (the user's data directory, outside every project and repository), keyed by its sha256; a project's `si.models` entries reference a library model by name + sha256, so deleting or moving the original never breaks a project and vendor files never land in a board repository. A model missing from the library, or with another sha256, gives an error with a hint (import the file); nothing is silently re-resolved. Each line to simulate stays described in `.coppernicus.yml` (`si.channels`: driver and receivers, YAML with JSON syntax accepted). One driver per channel in 0.6; several possible drivers on one net (buses, bidirectional pins, one active at a time) after 0.6.
 - **Reference nets** (author): proposed per section, confirmed by the user, never silently classified.
 - **Decided by the author** (stated to the owner as proposals, correctable at architecture review): channel semantics, discontinuity models (closed forms, declared), stimuli set (PRBS by seeded LFSR), timestep and extraction error estimates, cache keys, module layout (see Architecture).
 
@@ -166,7 +167,7 @@ app/si_panel.py (setup dock) · app/si_pages.py (Channel/Waveforms/Crosstalk) ·
 - Caches: cross-section key = quantized canonical geometry + materials + solver settings + engine version (hash); IBIS-derived models keyed by file sha256 + model + corner; per-variant caches for stackup sweeps; on-disk cache in the user cache dir, invalidated by key only.
 
 ## A4. Data model (`si:` in .coppernicus.yml, strict keys, defaults omitted, units in keys)
-materials (overrides + source), models (IBIS file path relative to project, sha256 recorded at import, component), channels (nets, series parts with confirmed values, driver/receivers with pin, model, buffer, corner | simple model, terminations, observe points, stimulus, limits), crosstalk groups (victim, aggressors or auto search, victim state, timing/polarity), sweeps, options (extraction tolerance, timestep factor, window). Missing file / changed sha256 gives an error with hint; nothing is silently re-resolved. Key sketch (final names fixed in the implementation plans):
+materials (overrides + source), models (name + sha256 of a file in the user's IBIS library (D15), component, package), channels (nets, series parts with confirmed values, driver/receivers with pin, model, buffer, corner | simple model, terminations, observe points, stimulus, limits), crosstalk groups (victim, aggressors or auto search, victim state, timing/polarity), sweeps, options (extraction tolerance, timestep factor, window). Missing file / changed sha256 gives an error with hint; nothing is silently re-resolved. Key sketch (final names fixed in the implementation plans):
 ```yaml
 si:
   materials:                       # overrides only; board values otherwise
@@ -174,8 +175,8 @@ si:
     solder_mask: {epsilon_r: 3.5}
     copper: {resistivity_ohm_m: 1.72e-8, etch: {top_width_reduction_mm: 0.0}}
   models:
-    - {name: fpga_pkg, ibis: models/fpga.ibs, sha256: "…", component: FPGA,
-       package: {pkg: models/fpga.pkg, model: fpga_pkg}}
+    - {name: fpga_pkg, ibis: {library: fpga.ibs, sha256: "…"}, component: FPGA,      # D15
+       package: {pkg: {library: fpga.pkg, sha256: "…"}, model: fpga_pkg}}
   channels:
     - name: CLK_ADC
       nets: [CLK_ADC_R, CLK_ADC]
@@ -256,7 +257,7 @@ Structural facts read from a real 7-series FPGA IBIS file and its separate packa
 Native SI in Coppernicus, delivered as 0.6.0 (single-line SI) and 0.7.0 (crosstalk + diff pairs), then release candidates and 1.0 with PI and SI verified. Own layer-aware topology, own N×N quasi-static extractor on the rust mesher, own IBIS parser + Ku/Kd, own fixed-step transient engine with modal method of characteristics; ngspice only as CI/dev oracle and netlist export. No new runtime dependency, no binary, no vendor model shipped. Every number carries its assumptions and an error estimate; verdicts only against manufacturer data or user limits.
 
 ## E1. Goals / non-goals
-Goals: single-line and (0.7) coupled/differential SI within D1–D14. Non-goals: full-wave/3D, openEMS, IBIS-AMI, SerDes/EQ, DDR/PCIe/USB compliance, BER/jitter, eye masks, radiated EMC, SSN, SI/PI co-simulation, true differential IBIS (*_diff), frequency-dependent losses (later milestone), package mutual coupling (diagonal only in 0.6/0.7), [Submodel]/ODT, [Driver Schedule], KiCad SI_* fields (after 0.6).
+Goals: single-line and (0.7) coupled/differential SI within D1–D15. Non-goals: full-wave/3D, openEMS, IBIS-AMI, SerDes/EQ, DDR/PCIe/USB compliance, BER/jitter, eye masks, radiated EMC, SSN, SI/PI co-simulation, true differential IBIS (*_diff), frequency-dependent losses (later milestone), package mutual coupling (diagonal only in 0.6/0.7), [Submodel]/ODT, [Driver Schedule], KiCad SI_* fields (after 0.6).
 
 ## E2. Working rules for every task
 - Branch `feat/si` (worktree), rebased on main regularly; merge to main only by the coordinator per release; check CI on 3 OS after every push (project rule), subject to the macOS-first rule below.
