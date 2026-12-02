@@ -42,8 +42,9 @@ are parsed by :meth:`IbisIndex.parse_model` when asked. Listing the models of a 
 tens of milliseconds. :func:`parse_ibis_text` / :func:`parse_ibis_file` (and the .pkg twins,
 the grammar is the same) are index + every model.
 
-Differences from the specification, on purpose: C_comp together with a C_comp_* is an error
-(section 6.1 permits it and leaves the choice to the tool); a [Pin] row with other than 3 or
+C_comp together with C_comp_* is accepted and both are stored (section 6.1 permits it); an
+``info`` diagnostic quotes the rule that a simulator never uses both at once, enforced by the
+consumer. Differences from the specification, on purpose: a [Pin] row with other than 3 or
 3+(R/L/C columns of the header) columns is an error; a [Number Of Pins] that differs from the
 [Pin Numbers] count is an error. Vendor files in the wild (4.2-era) were checked privately
 against these rules (``tests/test_si_ibis_parser.py``, ``COPPERNICUS_PRIVATE_IBIS``).
@@ -1471,9 +1472,13 @@ def _parse_model(src: _Source, ref: ModelRef) -> Model:  # noqa: C901 (a flat ke
     if fields.get("c_comp_f") is not None and any(
         fields.get(f) is not None for f in _MODEL_C.values() if f != "c_comp_f"
     ):
-        raise _err(
-            "ibis_c_comp_conflict",
-            "C_comp and C_comp_* in one model (use one form)",
+        _note(
+            diags,
+            "info",
+            "ibis_c_comp_both",
+            "C_comp and C_comp_* both given (IBIS 8.0 section 6.1 [Model]: permitted; under no "
+            "circumstances may a tool use C_comp together with the C_comp_* values; the choice "
+            "is the consumer's)",
             file,
             head.line,
             "model",

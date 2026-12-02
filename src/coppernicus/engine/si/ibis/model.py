@@ -52,7 +52,7 @@ class RampCorners:
 class Diagnostic:
     """Something the parser did not use or did not like; never raised, always listed.
 
-    ``severity``: ``"unsupported"`` (a keyword or model class outside the 0.6 subset, ignored),
+    ``severity``: ``"info"`` (a spec rule the consumer must apply), ``"unsupported"`` (a keyword or model class outside the 0.6 subset, ignored),
     ``"warning"`` (suspicious but used), ``"error"`` (only in ``on_error="collect"`` mode: what
     would have been raised). ``line`` is 1-based in the file (``None`` for a whole-file issue).
     """
@@ -186,8 +186,9 @@ class Model:
     ``unsupported`` lists, in words, why this model cannot be simulated in 0.6 (e.g. it uses
     [Add Submodel], or is a Series model); an empty list means every keyword of the model that
     matters was understood. Keywords that were ignored are in the file's ``diagnostics``.
-    The C_comp / C_comp_* pair: both forms in one model is an error (section 6.1 permits it, and
-    leaves the choice to the tool; Coppernicus refuses to guess).
+    The C_comp / C_comp_* pair: both may be present (section 6.1 permits it); both are stored and
+    an ``info`` diagnostic is listed. A simulator must never use C_comp together with the C_comp_*
+    values (section 6.1): the consumer chooses one.
     """
 
     name: str

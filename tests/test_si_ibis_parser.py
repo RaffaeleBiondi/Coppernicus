@@ -343,7 +343,7 @@ def test_one_sided_fixture_voltage_pair():
     assert r1.v_fixture_min_v is None and r1.v_fixture_max_v == 0.0
 
 
-def test_c_comp_pieces_alone_and_both_forms_is_an_error():
+def test_c_comp_pieces_alone_and_both_forms_stored_with_info():
     pieces = MODEL.replace(
         "C_comp       4.0pF   3.5pF   NA",
         "C_comp_pullup 1pF 1pF 1pF\nC_comp_pulldown 2pF NA NA\n"
@@ -354,10 +354,10 @@ def test_c_comp_pieces_alone_and_both_forms_is_an_error():
     assert m.c_comp_pullup_f.typ == 1e-12 and m.c_comp_pulldown_f.typ == 2e-12
     assert m.c_comp_power_clamp_f.typ == 3e-12 and m.c_comp_gnd_clamp_f.typ == 4e-12
     both = MODEL.replace("C_comp       4.0pF", "C_comp_pullup 1pF 1pF 1pF\nC_comp       4.0pF")
-    with pytest.raises(IbisParseError) as e:
-        parse_ibis_text(full(both), "demo.ibs")
-    assert e.value.code == "ibis_c_comp_conflict"
-    assert e.value.file == "demo.ibs" and e.value.line is not None
+    m = parse_ibis_text(full(both), "demo.ibs").models["buf_a"]
+    assert m.c_comp_f.typ == 4e-12 and m.c_comp_pullup_f.typ == 1e-12
+    (d,) = [x for x in m.diagnostics if x.code == "ibis_c_comp_both"]
+    assert d.severity == "info" and "6.1" in d.message and d.file == "demo.ibs" and d.line
 
 
 def test_bad_number_in_a_table_names_file_and_line():
