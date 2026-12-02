@@ -185,7 +185,7 @@ def test_an_unparseable_value_blocks_the_channel_naming_the_part(ref, value, exa
     assert ref in errors[0].message and repr(value) in errors[0].message
     # ruling 2: the message says how to fix it
     assert "write the unit" in errors[0].message and example in errors[0].message
-    assert "or enter the value" in errors[0].message
+    assert "or enter the value in the channel's series_parts" in errors[0].message     # ruling 2.5
     assert p.blocked
     # the rest of the channel is still proposed: the walk went through the part
     assert p.nets == SeriesR.NETS
@@ -203,6 +203,7 @@ def test_a_ferrite_bead_is_a_series_part_whose_value_the_user_enters(value):
     assert [(i.kind, i.items) for i in errors] == [(channel.BEAD_VALUE, ("FB1",))]
     msg = errors[0].message
     assert "impedance at" in msg and "not a lumped value" in msg and "enter" in msg
+    assert "the channel's series_parts" in msg and "si.channels" in msg       # ruling 2.5
     assert p.blocked and p.nets == SeriesR.NETS
     part = p.series_parts[0]
     assert (part.ref, part.kind, part.role, part.from_value) == ("FB1", "ferrite_bead", "series", value)
@@ -306,14 +307,31 @@ def test_two_vias_joined_by_separate_tracks_on_f_and_b_with_a_gap_are_a_parallel
 
 
 @pytest.mark.parametrize("gap", [0.0, 0.1])
-def test_a_route_on_f_and_b_lying_on_one_another_from_above_is_redundant_copper(gap):
-    """Ruling 6, as stated: seen from above the F.Cu and B.Cu tracks lie on one another (the same
-    line, or 0.1 mm apart at 0.2 mm wide), so the loop leaves no hole on any layer: redundant
-    copper, though the two tracks are on two layers."""
+def test_a_route_duplicated_on_f_and_b_is_a_parallel_path(gap):
+    """Amended ruling 6 (ii): F.Cu and B.Cu each carry track copper of the loop outside the
+    joining vias' copper (the same line on two layers, or 0.1 mm apart): two routed lines in
+    parallel, though they lie on one another seen from above."""
     p = propose_channel(_route_on_two_layers(gap), driver="U1.1")
+    par = [i for i in p.issues if i.kind == channel.PARALLEL_PATH]
+    assert len(par) == 1 and par[0].severity == AMBIGUITY and {"v0", "v1", "track#1"} <= set(par[0].items)
+    assert "across" in par[0].message and p.ambiguous
+    assert channel.REDUNDANT_COPPER not in kinds(p)
+
+
+def test_vias_in_one_pad_joined_by_one_track_on_the_other_side_are_redundant_copper():
+    """Amended ruling 6: only B.Cu carries routed copper of the loop outside the joining vias
+    (one layer, not two), and no layer leaves a hole (F.Cu: the pad covers it; B.Cu: one track)."""
+    b = _board()
+    b.pad("U1", "1", "N", box(8.0, -0.5, 12.0, 0.5))
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6)
+    _plane(b)
+    for x in (9.0, 11.0):
+        b.typed_via("N", x, 0.0, SiLine.LAYERS, "through")
+    b.track("N", B, 0.2, (9.0, 0.0), (11.0, 0.0))
+    b.track("N", F, 0.2, (12.0, 0.0), (20.0, 0.0))
+    p = propose_channel(b.snapshot(), driver="U1.1")
     red = [i for i in p.issues if i.kind == channel.REDUNDANT_COPPER]
-    assert len(red) == 1 and red[0].severity == INFO and {"v0", "v1"} <= set(red[0].items)
-    assert red[0].layer_id is None and "across" in red[0].message
+    assert len(red) == 1 and {"v0", "v1", "track#0"} <= set(red[0].items)
     assert channel.PARALLEL_PATH not in kinds(p) and not p.ambiguous
 
 
@@ -568,57 +586,91 @@ def test_a_termination_to_ground_is_a_shunt_part_and_the_walk_stops_there():
     assert "GND" in stop[0].message and "ground" in stop[0].message
 
 
-def _pull_up_board(rail_pads, zone=None):
-    """The AVDD probe: _series_board, plus a pull-up R5 (10k) from SIG_B to AVDD, a name the seed
-    (classify_nets) calls a signal. AVDD holds ``rail_pads`` pads in a row on y = 3 (R5.2, C7.1 to
-    GND, R6.1 on to SIG_X and U4.1, then U3's pins), joined by one track; ``zone``: an AVDD zone
-    on that layer."""
+def _pull_up_board(rail_pads, zone=None, rail="AVDD"):
+    """The AVDD probe: _series_board, plus a pull-up R5 (10k) from SIG_B to ``rail``, a net the
+    seed (classify_nets) calls a signal. The rail holds ``rail_pads`` pads in a row on y = 3 (R5.2,
+    C7.1 to GND, R6.1 on to SIG_X and U4.1, then U3's pins), joined by one track; ``zone``: a
+    zone of the rail on that layer."""
     b = _series_board()
     b.square_pad("R5", "1", "SIG_B", 30.0, 2.0, 0.5, value="10k")
-    b.square_pad("R5", "2", "AVDD", 30.0, 3.0, 0.5, value="10k")
+    b.square_pad("R5", "2", rail, 30.0, 3.0, 0.5, value="10k")
     b.track("SIG_B", F, 0.35, (30.0, 0.0), (30.0, 2.0))
     rest = [("C7", "1", "100n"), ("R6", "1", "10k")] + [("U3", str(k), "IC") for k in range(1, 20)]
     for k, (ref, pin, value) in enumerate(rest[:rail_pads - 1], start=1):
-        b.square_pad(ref, pin, "AVDD", 30.0 + k, 3.0, 0.5, value=value)
+        b.square_pad(ref, pin, rail, 30.0 + k, 3.0, 0.5, value=value)
     b.square_pad("C7", "2", "GND", 31.0, 4.0, 0.5, value="100n")
     b.square_pad("R6", "2", "SIG_X", 32.0, 4.0, 0.5, value="10k")
     b.square_pad("U4", "1", "SIG_X", 32.0, 8.0, 0.6)
     b.track("SIG_X", F, 0.35, (32.0, 4.0), (32.0, 8.0))
-    b.track("AVDD", F, 0.35, (30.0, 3.0), (30.0 + rail_pads - 1, 3.0))
+    b.track(rail, F, 0.35, (30.0, 3.0), (30.0 + rail_pads - 1, 3.0))
     if zone is not None:
-        b.zone("AVDD", zone, box(29.0, 2.6, 30.0 + rail_pads, 3.4))
+        b.zone(rail, zone, box(29.0, 2.6, 30.0 + rail_pads, 3.4))
     return b.snapshot()
 
 
-@pytest.mark.parametrize("rail_pads, zone, reason", [
-    (9, None, "9 pads"),                  # (d) more than 8 pads
-    (2, F, "zone copper"),                # (b) zone copper (2 pads: the seed still calls it a signal)
+@pytest.mark.parametrize("rail, rail_pads, zone, reason", [
+    ("NET_K", 9, None, "9 pads, more than 8"),        # (d) more than 8 pads
+    ("NET_K", 2, F, "it carries zone copper"),        # (b) zone copper (2 pads: still a signal by the seed)
+    ("AVDD", 4, None, "not crossed: name looks like a supply"),   # (e) the original probe
 ])
-def test_a_rail_reached_through_a_part_is_not_crossed(rail_pads, zone, reason):
-    """Ruling 4 on the AVDD probe: the seed calls AVDD a signal, but it looks like a rail; R5 is a
-    shunt part (a pull-up) and the walk does not enter AVDD (nor R6 beyond it)."""
-    snap = _pull_up_board(rail_pads, zone)
-    assert channel.classify_nets(snap)["AVDD"] == "signal"
+def test_a_rail_reached_through_a_part_is_not_crossed(rail, rail_pads, zone, reason):
+    """Rulings 4 and 2.3 on the AVDD probe: the seed calls the rail a signal, but it looks like a
+    rail; R5 is a shunt part (a pull-up) and the walk does not enter it (nor R6 beyond it)."""
+    snap = _pull_up_board(rail_pads, zone, rail)
+    assert channel.classify_nets(snap)[rail] == "signal"
     p = propose_channel(snap, driver="U1.1")
     assert p.nets == SeriesR.NETS
     assert [r.ref for r in p.series_parts] == ["R1"]
-    assert [(r.ref, r.role, r.nets) for r in p.shunt_parts] == [("R5", "shunt", ("SIG_B", "AVDD"))]
+    assert [(r.ref, r.role, r.nets) for r in p.shunt_parts] == [("R5", "shunt", ("SIG_B", rail))]
     assert p.shunt_parts[0].resistance_ohm == pytest.approx(10e3, rel=REL)
     assert names(p.receivers) == ["U2.1"]
     stop = [i for i in p.issues if i.kind == channel.NOT_CROSSED]
-    assert len(stop) == 1 and stop[0].severity == INFO and stop[0].items == ("AVDD", "R5")
+    assert len(stop) == 1 and stop[0].severity == INFO and stop[0].items == (rail, "R5")
     msg = stop[0].message
-    assert "AVDD" in msg and "looks like a rail" in msg and reason in msg
-    assert "add it to the channel by hand if it is a signal" in msg.lower()
+    assert rail in msg and "looks like a rail" in msg and reason in msg
+    assert "add it to the channel's nets" in msg            # ruling 2.5: where the user does it
+    assert channel.CHAIN not in kinds(p)
 
 
-def test_a_rail_with_eight_pads_and_no_zone_is_crossed():
-    """The threshold is more than 8 pads: with 8 (and no zone, no ground/power name) AVDD is
-    walked into, and R6 on to SIG_X. The board model carries no pin types (rule c) to stop it."""
-    p = propose_channel(_pull_up_board(8), driver="U1.1")
-    assert p.nets == ("SIG_A", "SIG_B", "AVDD", "SIG_X")
+def test_a_rail_with_eight_pads_and_no_zone_is_crossed_and_the_chain_is_flagged():
+    """The threshold is more than 8 pads: with 8 (no zone, no supply name, no ground/power seed)
+    NET_K is walked into, and R6 on to SIG_X: a chain of 4 nets, an info issue (ruling 2.3)."""
+    p = propose_channel(_pull_up_board(8, rail="NET_K"), driver="U1.1")
+    assert p.nets == ("SIG_A", "SIG_B", "NET_K", "SIG_X")
     assert [r.ref for r in p.series_parts] == ["R1", "R5", "R6"]
-    assert not any("AVDD" in i.items for i in p.issues if i.kind == channel.NOT_CROSSED)
+    assert all(r.confirmed is False for r in p.series_parts)
+    assert not any("NET_K" in i.items for i in p.issues if i.kind == channel.NOT_CROSSED)
+    chain = [i for i in p.issues if i.kind == channel.CHAIN]
+    assert len(chain) == 1 and chain[0].severity == INFO
+    assert "chain of 4 nets: confirm each crossing" in chain[0].message.lower()
+    assert chain[0].items == ("SIG_A", "SIG_B", "NET_K", "SIG_X")
+
+
+def test_three_nets_are_not_a_chain():
+    b = _series_board("R1", "33R")
+    b.square_pad("U2", "2", "SIG_C", 40.0, 2.0, 0.6)
+    b.square_pad("R9", "1", "SIG_B", 30.0, 2.0, 0.5, value="22R")
+    b.square_pad("R9", "2", "SIG_C", 31.0, 2.0, 0.5, value="22R")
+    b.track("SIG_B", F, 0.35, (30.0, 0.0), (30.0, 2.0))
+    b.track("SIG_C", F, 0.35, (31.0, 2.0), (40.0, 2.0))
+    p = propose_channel(b.snapshot(), driver="U1.1")
+    assert p.nets == ("SIG_A", "SIG_B", "SIG_C") and channel.CHAIN not in kinds(p)
+
+
+@pytest.mark.parametrize("name", [
+    "AVDD", "DVDD_1V8", "VCCIO", "VDD", "vdd", "VCC", "VEE", "VSS", "VIO", "VBAT", "VREF", "VIN",
+    "PVDD", "VDDQ", "VCC_3V3", "+3V3", "3V3", "+5V", "1V8", "-12V", "+3.3V", "3V3_A", "/power/AVDD",
+])
+def test_names_that_look_like_a_supply(name):
+    assert channel.looks_like_supply(name)
+
+
+@pytest.mark.parametrize("name", [
+    "SIG_A", "SDA", "CLK", "DATA0", "LED_VDD", "ADC_VIN", "VSYNC", "nRESET", "TX_P", "NET_K", "V3",
+    "Net-(R1-Pad2)", "",
+])
+def test_names_that_do_not_look_like_a_supply(name):
+    assert not channel.looks_like_supply(name)
 
 
 def test_a_part_back_into_a_net_already_walked_is_never_stopped():
@@ -642,6 +694,8 @@ def test_the_stop_rule_is_stated_in_the_assumptions():
     text = " ".join(channel.ASSUMPTIONS)
     assert "more than 8 pads" in text and "zone copper" in text
     assert "pin type" in text and "power_in" in text          # rule (c): not in KiPI's board model
+    assert channel.SUPPLY_NAME.pattern in text                # rule (e): the regex, stated
+    assert "$teardrop" in text and "attr teardrop" in text    # ruling 2.4
 
 
 def test_a_shunt_part_with_an_unparseable_value_blocks_too():
@@ -653,6 +707,7 @@ def test_a_shunt_part_with_an_unparseable_value_blocks_too():
     errors = [i for i in p.issues if i.severity == ERROR]
     assert [(i.kind, i.items) for i in errors] == [(channel.UNPARSEABLE_VALUE, ("C5",))]
     assert "shunt" in errors[0].message and "or enter the value" in errors[0].message
+    assert "si.channels" in errors[0].message
     assert p.blocked
 
 
@@ -806,6 +861,28 @@ def test_power_planes_are_proposed_and_signal_zones_are_listed_not_proposed():
     assert by_layer["B.Cu"] == []
     info = [i for i in p.issues if i.kind == channel.ZONE_NOT_PROPOSED]
     assert len(info) == 1 and info[0].severity == INFO and "SHIELD" in info[0].message
+
+
+# ---------------------------------------------------------------------- teardrops (ruling 2.4)
+
+def test_teardrop_zones_are_left_out_everywhere():
+    """KiCad writes teardrops as zones named $teardrop...$. SIG_B has 4 pads and a teardrop at U2.1,
+    so KiPI's classify_nets seeds it as power from the raw board; the proposal seeds from the board
+    without teardrops: SIG_B is crossed, and a +3V3 teardrop beside the line is no reference."""
+    b = _series_board()
+    for k in (2, 3):
+        b.square_pad("U2", str(k), "SIG_B", 40.0, -2.0 * k, 0.6)
+    b.zone("SIG_B", F, box(39.0, -0.4, 39.8, 0.4))
+    b.zones[-1].name = "$teardrop_padvia$"
+    b.zone("+3V3", B, box(10.0, 1.0, 12.0, 2.0))
+    b.zones[-1].name = "$teardrop_track$"
+    snap = b.snapshot()
+    assert channel.classify_nets(snap)["SIG_B"] == "power"        # the raw seed is fooled
+    p = propose_channel(snap, driver="U1.1")
+    assert p.nets == SeriesR.NETS and [r.ref for r in p.series_parts] == ["R1"]
+    assert channel.NOT_CROSSED not in kinds(p) and channel.ZONE_NOT_PROPOSED not in kinds(p)
+    assert {r.layer: [n.net for n in r.nets] for r in p.references}["B.Cu"] == []
+    assert channel.START_NOT_SIGNAL not in kinds(propose_channel(snap, net="SIG_B"))
 
 
 # ---------------------------------------------------------------------- input errors

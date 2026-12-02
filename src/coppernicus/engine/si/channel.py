@@ -18,13 +18,17 @@ Rules (each also returned in ``assumptions``)
     termination, a pull-up, a decoupling part), listed, and the net is NOT CROSSED (an info issue
     naming it and why); any other net: a SERIES part, and the walk goes on into that net. A net
     looks like a rail (coordinator's stop rule) when KiPI's ``classify_nets`` (the seed, a name
-    heuristic) calls it ground or power, when it carries zone copper (KiCad's teardrop zones,
-    named ``$teardrop...``, not counted), or when it holds more than 8 pads. A pad's pin type
-    (power_in / power_out) would be a fourth sign, but KiPI's board model does not carry pin
-    types. A 2-pin part of another kind bridging two nets that are not rails (a diode, a jumper)
-    stops the channel at its pin (an info issue). Every other pin on a channel net (ICs,
-    connectors, test points, the stopping parts) is an ENDPOINT: the board gives no pin
-    directions, so each is a candidate driver or receiver.
+    heuristic) calls it ground or power, when its name looks like a supply (:data:`SUPPLY_NAME`),
+    when it carries zone copper, or when it holds more than 8 pads. A pad's pin type (power_in /
+    power_out) would be one more sign, but KiPI's board model does not carry pin types. A channel
+    of more than 3 nets is an info issue (confirm each crossing). A 2-pin part of another kind
+    bridging two nets that are not rails (a diode, a jumper) stops the channel at its pin (an info
+    issue). Every other pin on a channel net (ICs, connectors, test points, the stopping parts) is
+    an ENDPOINT: the board gives no pin directions, so each is a candidate driver or receiver.
+    Teardrops. KiCad writes teardrops as zones (name ``$teardrop...$``, attr teardrop); KiPI's
+    zone carries no attributes, so they are told by the name and left out of everything here:
+    the seed is computed on the board without them (a signal with teardrops is not seeded as
+    power), and they count for neither the stop rule, nor the reference nets, nor the loops.
     Values (D7). Only the footprint's Value field is read, by KiPI's public ``parse_resistance``,
     ``parse_capacitance`` and ``parse_inductance``, and only when the unit is written (the pattern
     of ``engine/kicad_fields.value_farads``): a resistance with a multiplier letter, R, Ω or ohm
@@ -32,9 +36,10 @@ Rules (each also returned in ``assumptions``)
     ("10p", "100nF", "4n7"); an inductance with a prefix or H ("10nH", "2u2"), not the R of a power
     inductor's code ("2R2" is µH only by convention). A bare number ("33", "0", "0.1") leaves the
     unit to a guess. Any other Value of a series or shunt part is an ERROR that blocks the channel,
-    names the part and its role and says how to fix it (write the unit, or enter the value). A
-    ferrite bead's Value is an impedance at one frequency ("600R@100MHz"), not a lumped value: it
-    is never parsed, and a bead on the channel is an ERROR until the user enters the value to use.
+    names the part and its role and says how to fix it (write the unit, or enter the value in the
+    channel's series_parts, the project's si.channels). A ferrite bead's Value is an impedance at
+    one frequency ("600R@100MHz"), not a lumped value: it is never parsed, and a bead on the
+    channel is an ERROR until the user enters the value to use there.
     The walk goes on through a blocked part, so the rest of the channel is shown.
     Driver and receivers (D15: one driver per channel in 0.6). From a pin: that pin is the
     proposed driver and every other endpoint a proposed receiver. From a net: every endpoint is a
@@ -45,17 +50,16 @@ Rules (each also returned in ``assumptions``)
     classified per biconnected block of the graph (the maximal pieces in which every two edges lie
     on a common cycle; found by depth-first search, Hopcroft and Tarjan, "Algorithm 447: efficient
     algorithms for graph manipulation", Comm. ACM 16(6), 1973), which does not depend on the order
-    the copper is drawn in. A block is REDUNDANT COPPER (info, not an ambiguity; coordinator's
-    ruling) when its copper seen from above (each track or arc piece at half its width, and the
-    copper of the pads and vias on it, all its layers together) leaves no hole that, on every
-    layer the block uses, the net's copper on that layer does not fill, at least 2 x the contact
-    tolerance across (1 µm eroded away leaves nothing), and its copper on each layer alone leaves
-    no hole that the net's copper on that layer does not fill (an addition to the ruling: two
-    routes on one layer over a pad on another stay two routes). That is copper on copper:
-    collinear tracks lying on each other, a hairpin whose arms overlap, two vias drilled on one
-    spot or inside one pad on each side; also a route on two layers whose tracks lie on one
-    another seen from above. Otherwise a GENUINE loop: two distinct routes with a hole between
-    them, an ambiguity. Copper outlines: pieces and vias are buffered as polygons circumscribing their
+    the copper is drawn in. A block is a GENUINE loop, two distinct routes and an ambiguity
+    (coordinator's amended ruling), when (i) its copper on one layer alone (each track or arc
+    piece at half its width, and the copper of the pads and vias on it there) leaves a hole that
+    the net's copper on that layer does not fill, at least 2 x the contact tolerance across (1 µm
+    eroded away leaves nothing), or (ii) it joins layers through vias or plated pads and two or
+    more layers each carry its track or arc copper outside the copper of those joining items
+    (routed lines in parallel, e.g. a route duplicated on F.Cu and B.Cu). Otherwise it is
+    REDUNDANT COPPER (info, not an ambiguity), copper on copper: collinear tracks lying on each
+    other, a hairpin whose arms overlap, two vias drilled on one spot or inside one pad on each
+    side. Copper outlines: pieces and vias are buffered as polygons circumscribing their
     exact round ends and arcs, so they hold the exact copper (over by 0.12 % of the half width,
     plus under 2e-5 of an arc's radius); a pad is its polygon with holes filled.
     Reference nets (A9). Per copper layer of the stackup, top to bottom: the nets
@@ -77,7 +81,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import shapely
@@ -91,6 +95,7 @@ from shapely.geometry import LineString, Point, Polygon
 from coppernicus.engine.board import Board, EngineError
 from coppernicus.engine.kicad_fields import value_farads
 from coppernicus.engine.si.topology import (
+    BARREL_KINDS,
     ISLANDS,
     LOOP,
     PAD,
@@ -122,8 +127,15 @@ START_NOT_SIGNAL = "start_not_signal"
 BEAD_VALUE = "bead_value"                  # a ferrite bead: its value is the user's to enter
 NOT_CROSSED = "not_crossed"                # a net that looks like a rail, not walked into
 NO_REFERENCE = "no_reference"              # a layer with no reference net within the window
+CHAIN = "chain"                            # a channel through more than CHAIN_NETS nets
 
 RAIL_PAD_LIMIT = 8                         # a net with more pads than this looks like a rail
+CHAIN_NETS = 3                             # more nets than this: confirm each crossing (info)
+# A name that looks like a supply (stop rule e), case-insensitive, on the name's last /-segment:
+# VCC, VDD, VEE, VSS, VIO, VBAT, VREF, VIN with an optional A/D/P (and sign) before and any
+# suffix after (AVDD, DVDD_1V8, VCCIO); or a voltage (+3V3, 3V3, +5V, 1V8, -12V, +3.3V, 3V3_A).
+SUPPLY_NAME = re.compile(r"^(?:[+\-]?[ADP]?V(?:CC|DD|EE|SS|IO|BAT|REF|IN)\w*"
+                         r"|[+\-]?\d+(?:[.,]\d+)?V\d*(?:[_.\-]\w*)?)$", re.IGNORECASE)
 REFERENCE_WINDOW_MM = 3.0                  # reference copper this near the channel's, seen from above
 
 # Part kinds and roles
@@ -145,7 +157,7 @@ _IND_UNIT = re.compile(r"^\s*\d*\.?\d*\s*(?:[pnuµμm]\d*\s*[Hh]?|[Hh])(?=$|[\s,
 
 _EXAMPLES = {RESISTOR: "0R / 33R / 4k7 / 22 Ω", CAPACITOR: "100n / 10pF / 4n7",
              INDUCTOR: "10nH / 2u2 / 2.2uH; '2R2' leaves the unit to a convention"}
-_TEARDROP = "$teardrop"                     # KiCad 7+ names its teardrop zones $teardrop_padvia$ / _track$
+_TEARDROP = "$teardrop"                     # KiCad writes teardrops as zones named $teardrop...$
 
 # Outlines circumscribing the exact copper: round ends and vias as 4 * _QUAD_SEGS-gons whose sides
 # touch the exact circle, arcs in chords of at most _ARC_STEP_RAD (their sagitta added).
@@ -257,30 +269,35 @@ ASSUMPTIONS = (
     "its numbered pads carry exactly two pin numbers, each on one net.",
     "Series or shunt (coordinator's stop rule): a 2-pin R, C, L or FB is never crossed into a net "
     "that looks like a rail: one KiPI's classify_nets (a name heuristic) calls ground or power, one "
-    f"carrying zone copper (teardrop zones not counted), or one holding more than {RAIL_PAD_LIMIT} "
-    "pads; that part is a shunt part and the net is not crossed (an info issue). A pad's pin type "
-    "(power_in / power_out) would be a fourth sign, but KiPI's board model carries no pin types. "
-    "Into any other net the part is a series part and the channel goes on. Every other pin on a "
-    "channel net is an endpoint, a candidate driver or receiver: the board gives no pin directions.",
+    f"whose name looks like a supply ({SUPPLY_NAME.pattern}, case-insensitive, on the name's last "
+    f"/-segment), one carrying zone copper, or one holding more than {RAIL_PAD_LIMIT} pads; that "
+    "part is a shunt part and the net is not crossed (an info issue). A pad's pin type (power_in / "
+    "power_out) would be one more sign, but KiPI's board model carries no pin types. Into any other "
+    "net the part is a series part and the channel goes on; a channel of more than "
+    f"{CHAIN_NETS} nets is an info issue (confirm each crossing). Every other pin on a channel net "
+    "is an endpoint, a candidate driver or receiver: the board gives no pin directions.",
+    "Teardrops, as written by KiCad (name $teardrop…$ / attr teardrop), are left out of everything "
+    "here: the seed (classify_nets) is computed on the board without them, and they count for "
+    "neither the stop rule, nor the reference nets, nor the loops. KiPI's zones carry no "
+    "attributes, so they are told by the name.",
     "Values (D7): only the footprint's Value is read (KiPI's parse_resistance, parse_capacitance, "
     "parse_inductance), and only with its unit written: a resistance with a multiplier letter, R "
     "(also as the decimal mark, '2R2'), Ω or ohm; a capacitance with a prefix or F; an inductance "
     "with a prefix or H (not the R of '2R2'). Any other Value of a series or shunt part blocks the "
-    "channel until its unit is written or its value entered. A ferrite bead's Value is an "
-    "impedance at one frequency, not a lumped value: never parsed; a bead blocks the channel until "
-    "the user enters the value to use.",
+    "channel until its unit is written or its value entered (in the channel's series_parts, the "
+    "project's si.channels). A ferrite bead's Value is an impedance at one frequency, not a lumped "
+    "value: never parsed; a bead blocks the channel until the user enters the value to use.",
     "Driver (D15): one per channel. From a pin, that pin is proposed; from a net, every endpoint is "
     "a candidate and none is chosen. Driver, receivers, part values and reference nets are all "
     "unconfirmed until the user confirms them.",
-    "Loops, per biconnected block of a net's graph (coordinator's ruling): redundant copper (not an "
-    "ambiguity) when the block's copper seen from above (pieces at half their width, pads' and "
-    "vias' copper, all its layers together, outlines circumscribing the exact copper) leaves no "
-    f"hole at least {2 * TOLERANCE_MM:g} mm across that, on every layer the block uses, the net's "
-    "copper on that layer does not fill, and its copper on each layer alone leaves no such hole "
-    "either; otherwise a parallel path (two distinct routes with a hole between them), an "
-    "ambiguity. A route on two layers whose tracks lie on one another seen from above is redundant "
-    "copper by this rule; two routes on one layer over a pad on another are not. Series parts "
-    "closing a cycle of nets are a parallel path too.",
+    "Loops, per biconnected block of a net's graph (coordinator's amended ruling): a parallel path "
+    "(two distinct routes, an ambiguity) when (i) the block's copper on one layer alone (pieces at "
+    "half their width, pads' and vias' copper, outlines circumscribing the exact copper) leaves a "
+    f"hole at least {2 * TOLERANCE_MM:g} mm across that the net's copper on that layer does not "
+    "fill, or (ii) it joins layers through vias or plated pads and two or more layers each carry "
+    "its track or arc copper outside the copper of those joining items (e.g. a route duplicated "
+    "on F.Cu and B.Cu); otherwise redundant copper (copper on copper, not an ambiguity). Series "
+    "parts closing a cycle of nets are a parallel path too.",
     "Reference nets (A9): per copper layer, the nets classify_nets calls ground or power whose "
     "copper there (zones, tracks, pads, vias) lies within window_mm (default "
     f"{REFERENCE_WINDOW_MM:g} mm, KiPI's capacitive-coupling window; task 1.4's brief sets none) of "
@@ -322,6 +339,11 @@ def _kind_of(ref: str) -> Optional[str]:
     return next((kind for pattern, kind in _KIND_OF_REF if pattern.match(ref)), None)
 
 
+def looks_like_supply(name: str) -> bool:
+    """Whether a net's name looks like a supply (:data:`SUPPLY_NAME`, on its last /-segment)."""
+    return bool(name) and SUPPLY_NAME.match(name.rsplit("/", 1)[-1]) is not None
+
+
 def parse_value(kind: str, text: str) -> Optional[float]:
     """The value of a part of ``kind`` from its Value ``text`` (ohm, farad or henry), only when the
     unit is written; None otherwise, and always for a ferrite bead (its Value is an impedance at
@@ -339,6 +361,9 @@ def parse_value(kind: str, text: str) -> Optional[float]:
 
 class _Proposer:
     def __init__(self, snap: BoardSnapshot):
+        # teardrops are left out of everything here, the seed included (KiCad writes them as zones)
+        if any(_is_teardrop(z) for z in snap.zones):
+            snap = replace(snap, zones=[z for z in snap.zones if not _is_teardrop(z)])
         self.snap = snap
         self.classes = classify_nets(snap)
         self.issues: List[ChannelIssue] = []
@@ -366,8 +391,7 @@ class _Proposer:
                 self.ref_count[ref] = self.ref_count.get(ref, 0) + 1
         # the stop rule's signs of a rail besides the seed's class
         self.pad_count = Counter(p.net for p in snap.pads if p.net)
-        self.zone_nets = {z.net for z in snap.zones
-                          if z.net and not _is_teardrop(z) and any(z.filled.values())}
+        self.zone_nets = {z.net for z in snap.zones if z.net and any(z.filled.values())}
         self.stops: Dict[str, Tuple[str, List[str], List[str]]] = {}    # net -> (from, reasons, refs)
 
     def _issue(self, kind, severity, message, net="", items=(), layer_id=None, xy=None):
@@ -400,6 +424,10 @@ class _Proposer:
 
         nets, series, shunt, endpoints, part_pins = self._walk(start)
         self._stop_issues()
+        if len(nets) > CHAIN_NETS:
+            hops = "; ".join(f"{r.ref}: {r.nets[0]} to {r.nets[1]}" for r in series)
+            self._issue(CHAIN, INFO, f"Chain of {len(nets)} nets: confirm each crossing ({hops})",
+                        start, nets)
         self._value_issues(series + shunt)
         self._part_cycles(nets, series)
 
@@ -521,6 +549,8 @@ class _Proposer:
         kind = self.classes.get(net, "signal")
         if kind in (GROUND, POWER):
             reasons.append(f"the seed (classify_nets) calls it {kind}")
+        if looks_like_supply(net):
+            reasons.append("name looks like a supply")
         if net in self.zone_nets:
             reasons.append("it carries zone copper")
         if self.pad_count[net] > RAIL_PAD_LIMIT:
@@ -531,9 +561,9 @@ class _Proposer:
         for net, (came_from, reasons, refs) in self.stops.items():
             refs = sorted(refs, key=_natural)
             parts = f"{', '.join(refs)} {'is a shunt part' if len(refs) == 1 else 'are shunt parts'}"
-            self._issue(NOT_CROSSED, INFO, f"{net} not crossed: looks like a rail ({'; '.join(reasons)}); "
-                        f"{parts} of the channel; add it to the channel by hand if it is a signal",
-                        came_from, [net, *refs])
+            self._issue(NOT_CROSSED, INFO, f"{net} not crossed: {'; '.join(reasons)}: it looks like a rail; "
+                        f"{parts} of the channel. If it is a signal, add it to the channel's nets (the "
+                        "project's si.channels)", came_from, [net, *refs])
 
     def _part(self, ref, kind, role, fp, pins, nets) -> Part:
         text = fp.value if fp is not None else ""
@@ -547,16 +577,19 @@ class _Proposer:
                 continue
             kind = part.kind.replace("_", " ")
             where = f"{part.ref} ({part.role} {kind} on {part.nets[0]})"
+            there = ("in the channel's series_parts (the project's si.channels)" if part.role == SERIES
+                     else "in the project's si.channels for this channel")
             if part.kind == FERRITE_BEAD:
                 self._issue(BEAD_VALUE, ERROR, f"{where}: a bead's Value ({part.from_value!r}) is an "
                             "impedance at one frequency, not a lumped value: enter the value the channel "
-                            "should use; the channel is blocked until it is entered", part.nets[0],
+                            f"should use {there}; the channel is blocked until it is entered", part.nets[0],
                             [part.ref])
                 continue
             what = {RESISTOR: "a resistance", CAPACITOR: "a capacitance"}.get(part.kind, "an inductance")
             self._issue(UNPARSEABLE_VALUE, ERROR, f"{where}: its Value {part.from_value!r} is not {what} "
                         f"with its unit written: write the unit (e.g. {_EXAMPLES[part.kind]}) or enter "
-                        "the value; the channel is blocked until then (D7)", part.nets[0], [part.ref])
+                        f"the value {there}; the channel is blocked until then (D7)", part.nets[0],
+                        [part.ref])
 
     def _part_cycles(self, nets: Sequence[str], series: Sequence[Part]):
         """Series parts that close a cycle of nets: parallel paths through the parts."""
@@ -648,13 +681,13 @@ class _Proposer:
             first = block[0]
             used = {e.layer_id for e in block if e.kind in TRACK_KINDS}
             used |= {g.nodes[n].layer_id for e in block for n in (e.a, e.b)}
-            if not self._encloses_hole(g, block, used, copper_on):
+            if not self._genuine(g, block, used, copper_on):
                 redundant.append((used, block))
                 continue
             self._issue(PARALLEL_PATH, AMBIGUITY, f"On {g.net}, {', '.join(items)} close a loop "
-                        f"{where(used)} with a hole between its routes, seen from above: two distinct "
-                        "routes in parallel. Say which route the channel takes (or remove one)",
-                        g.net, items, first.layer_id, first.start_mm)
+                        f"{where(used)}: two distinct routes in parallel (a hole between them on a layer, "
+                        "or routed lines on two layers). Say which route the channel takes (or remove "
+                        "one)", g.net, items, first.layer_id, first.start_mm)
         groups: List[Tuple[set, List[Edge], set]] = []
         for used, block in redundant:
             nodes = {n for e in block for n in (e.a, e.b)}
@@ -668,34 +701,44 @@ class _Proposer:
             items = list(dict.fromkeys(e.item for e in block))
             lid = next(iter(used)) if len(used) == 1 else None
             self._issue(REDUNDANT_COPPER, INFO, f"On {g.net}, {', '.join(items)} {where(used)} close a "
-                        "loop that, seen from above, encloses no hole the net's copper on each of its "
-                        "layers does not fill (e.g. tracks lying on each other after re-routing, two "
-                        "vias on one spot or in one pad): copper on copper, redundant copper, one "
-                        "conductor; not an ambiguity", g.net, items, lid, block[0].start_mm)
+                        "loop that leaves no hole on any of its layers and no routed lines in parallel on "
+                        "two layers (e.g. tracks lying on each other after re-routing, two vias on one "
+                        "spot or in one pad): copper on copper, redundant copper, one conductor; not an "
+                        "ambiguity", g.net, items, lid, block[0].start_mm)
 
-    def _encloses_hole(self, g: NetGraph, block: Sequence[Edge], used: set, copper_on) -> bool:
-        """Whether the block leaves a hole, at least 2 x the tolerance across: in its copper seen
-        from above (all its layers together), a hole the net's copper on one of the layers ``used``
-        does not fill; or in its copper on one layer alone, a hole the net's copper on that layer
-        does not fill (two routes on one layer over a pad on another are two routes)."""
-        def holes(edges: Sequence[Edge], lid: Optional[int]):
-            parts = [_piece_copper(e) for e in edges
-                     if e.kind in TRACK_KINDS and (lid is None or e.layer_id == lid)]
-            nodes = {n for e in edges for n in (e.a, e.b) if lid is None or g.nodes[n].layer_id == lid}
-            parts += [c for n in sorted(nodes) if (c := self._node_copper(g, n)) is not None]
-            copper = shapely.union_all(parts)
-            filled = shapely.union_all([Polygon(p.exterior) for p in _polygons(copper)])
-            return filled.difference(copper)
-
-        def left(hole, lid: int) -> bool:
-            return not hole.difference(copper_on(lid)).buffer(-TOLERANCE_MM).is_empty
-
-        above = holes(block, None)
-        if not above.buffer(-TOLERANCE_MM).is_empty and any(left(above, lid) for lid in sorted(used)):
+    def _genuine(self, g: NetGraph, block: Sequence[Edge], used: set, copper_on) -> bool:
+        """Whether a block is two distinct routes (the coordinator's amended ruling): (i) its copper
+        on one layer alone leaves a hole that the net's copper on that layer does not fill, or (ii)
+        it joins layers through vias or plated pads and two or more layers each carry its track or
+        arc copper outside the copper of those joining items (routed lines in parallel)."""
+        if any(self._encloses_hole(g, block, lid, copper_on(lid)) for lid in sorted(used)):
             return True
-        if len(used) == 1:
-            return False                                   # one layer: the view from above is it
-        return any(left(holes(block, lid), lid) for lid in sorted(used))
+        joining = {n for e in block if e.kind in BARREL_KINDS for n in (e.a, e.b)}
+        return bool(joining) and self._routed_layers(g, block, joining) >= 2
+
+    def _encloses_hole(self, g: NetGraph, block: Sequence[Edge], lid: int, net_copper) -> bool:
+        """Whether the block's copper on layer ``lid`` leaves a hole, at least 2 x the tolerance
+        across, that the net's copper there does not fill."""
+        parts = [_piece_copper(e) for e in block if e.kind in TRACK_KINDS and e.layer_id == lid]
+        nodes = {n for e in block for n in (e.a, e.b) if g.nodes[n].layer_id == lid}
+        parts += [c for n in sorted(nodes) if (c := self._node_copper(g, n)) is not None]
+        copper = shapely.union_all(parts)
+        filled = shapely.union_all([Polygon(p.exterior) for p in _polygons(copper)])
+        holes = filled.difference(copper).difference(net_copper)
+        return not holes.buffer(-TOLERANCE_MM).is_empty
+
+    def _routed_layers(self, g: NetGraph, block: Sequence[Edge], joining: set) -> int:
+        """How many layers carry the block's track or arc copper outside the copper of its joining
+        items (the nodes of its barrels) on that layer, at least 2 x the tolerance across."""
+        count = 0
+        for lid in sorted({e.layer_id for e in block if e.kind in TRACK_KINDS}):
+            pieces = shapely.union_all([_piece_copper(e) for e in block
+                                        if e.kind in TRACK_KINDS and e.layer_id == lid])
+            cover = [c for n in sorted(joining)
+                     if g.nodes[n].layer_id == lid and (c := self._node_copper(g, n)) is not None]
+            outside = pieces.difference(shapely.union_all(cover)) if cover else pieces
+            count += not outside.buffer(-TOLERANCE_MM).is_empty
+        return count
 
     def _net_copper(self, g: NetGraph, lid: int):
         parts = [_piece_copper(e) for e in g.edges if e.kind in TRACK_KINDS and e.layer_id == lid]
@@ -771,7 +814,7 @@ class _Proposer:
 
     def _other_copper(self, channel: set, bounds):
         """(layer, net, copper) of every other net's zone, and of every ground/power net's track,
-        pad and via, whose box meets ``bounds`` (signal nets: zones only, teardrops left out)."""
+        pad and via, whose box meets ``bounds`` (signal nets: zones only)."""
         x0, y0, x1, y1 = bounds
 
         def meets(b) -> bool:
@@ -779,7 +822,7 @@ class _Proposer:
 
         reference = {n for n, k in self.classes.items() if k in (GROUND, POWER)} - channel
         for z in self.snap.zones:
-            if not z.net or z.net in channel or (z.net not in reference and _is_teardrop(z)):
+            if not z.net or z.net in channel:
                 continue
             for lid, polys in z.filled.items():
                 for q in polys:
