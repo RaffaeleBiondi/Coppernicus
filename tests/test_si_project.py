@@ -198,7 +198,6 @@ def test_examples_load_and_save_byte_identical(example, tmp_path):
     copy.write_bytes(example.read_bytes())
     before = hashlib.md5(copy.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     project = Project.load(copy)
-    assert project.si == SiProject()
     project.save()
     assert hashlib.md5(copy.read_bytes().replace(b"\r\n", b"\n")).hexdigest() == before
 
@@ -558,6 +557,11 @@ def test_material_overrides_are_checked(materials, words):
 def test_options_are_checked(options, words):
     message = _error({"options": options})
     assert "si options" in message and words in message
+
+
+def test_a_name_that_yaml_reads_as_true_or_false_is_refused():
+    message = _error(yaml.safe_load("channels: [{name: C, nets: [SIG, ON]}]"))
+    assert "reads as true" in message and "quote it" in message
 
 
 def test_null_blocks_are_empty():

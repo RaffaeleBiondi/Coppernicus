@@ -1610,6 +1610,11 @@ def _si_flag(d: Dict[str, Any], key: str, owner: str) -> bool:
 
 
 def _si_name(value: Any) -> str:
+    """A name (net, part, pin, layer, model...) as text; YAML's true/false is refused, since an
+    unquoted ON, OFF, YES, NO, Y or N reads as one."""
+    if isinstance(value, bool):
+        raise ValueError(f"a name reads as {str(value).lower()}: YAML takes ON, OFF, YES, NO, Y and N "
+                         "so; quote it (e.g. 'ON')")
     return "" if value is None else str(value).strip()
 
 
