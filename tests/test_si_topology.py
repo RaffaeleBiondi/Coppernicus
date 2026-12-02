@@ -1217,64 +1217,6 @@ def test_arc_whose_exact_copper_reaches_a_pad_corner_is_joined_at_the_graze(reve
     assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 20.0 * math.pi / 3.0) <= GATE_MM
 
 
-@pytest.mark.parametrize("gap, joined", [(None, False), (-0.002, True)])
-def test_arc_polygon_over_a_track_its_exact_copper_does_not_touch_is_not_joined(gap, joined):
-    """I1's rule for two tracks: a 0.2 mm stub ends on the arc's concave side, its round end half
-    a chord sagitta short of the arc's exact copper, where the arc's polygon reaches furthest in:
-    only the drawn copper overlaps, no join, a near_miss issue naming both (and the stub's end
-    dangles). With the end 2 um inside the exact copper it is joined, at the arc's point there."""
-    _, phi, sagitta = _arc_by_a_pad_corner(0.0, 2.0)
-    gap = sagitta / 2.0 if gap is None else gap
-    b = _board()
-    b.arc("N", F, 0.2, (10.0 * math.cos(math.pi / 6), 5.0), (0.0, 10.0), (-10.0 * math.cos(math.pi / 6), 5.0))
-    b.square_pad("U2", "1", "N", 10.0 * math.cos(math.pi / 6), 5.0, 0.6)
-    b.square_pad("U3", "1", "N", -10.0 * math.cos(math.pi / 6), 5.0, 0.6)
-    r_end = 10.0 - 0.2 - gap
-    b.track("N", F, 0.2, (r_end * math.cos(phi), r_end * math.sin(phi)),
-            ((r_end - 3.0) * math.cos(phi), (r_end - 3.0) * math.sin(phi)))
-    b.square_pad("S0", "1", "N", (r_end - 3.0) * math.cos(phi), (r_end - 3.0) * math.sin(phi), 0.6)
-    g = net_graph(b.snapshot(), "N")
-    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 20.0 * math.pi / 3.0) <= GATE_MM
-    if joined:
-        assert kinds(g) == [OVERLAP]
-        assert abs(g.issues[0].distance_mm - 0.198) <= GATE_MM
-        u2_s0 = 10.0 * (phi - math.pi / 6.0) + 3.0
-        assert abs(g.path(pad(g, "U2"), pad(g, "S0")).track_length_mm - u2_s0) <= GATE_MM
-    else:
-        assert kinds(g) == sorted([DANGLING_END, ISLANDS, topology.NEAR_MISS])
-        issue = next(i for i in g.issues if i.kind == topology.NEAR_MISS)
-        assert len(set(issue.items)) == 2 and "NOT joined" in issue.message
-        assert abs(issue.distance_mm - (0.2 + gap)) <= GATE_MM
-        assert not g.connected(pad(g, "U2"), pad(g, "S0"))
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-def test_track_inside_a_wide_arc_is_joined_only_at_the_end_whose_exact_copper_touches(reverse):
-    """An arc of radius 60 (drawn with 5 deg chords, 0.057 mm of sagitta) and a 0.2 mm track
-    inside it, across the radius at x = 0, from x = -0.2 to 1: the drawn copper overlaps at both
-    ends. The end at x = 1 is 60 - hypot(1, 59.795) = 0.1966 mm from the arc's centre-line (the
-    copper touches: joined); the one at x = -0.2 is 0.2047 mm from it, 4.7 um clear: a near_miss,
-    not joined (and that end dangles)."""
-    def pt(deg):
-        return (60.0 * math.cos(math.radians(deg)), 60.0 * math.sin(math.radians(deg)))
-
-    b = _board()
-    b.arc("N", F, 0.2, pt(80), pt(90), pt(100))
-    b.square_pad("U2", "1", "N", *pt(80), 0.6)
-    b.square_pad("U3", "1", "N", *pt(100), 0.6)
-    ends = ((-0.2, 59.795), (1.0, 59.795))
-    b.track("N", F, 0.2, *(ends[::-1] if reverse else ends))
-    g = net_graph(b.snapshot(), "N")
-    assert kinds(g) == sorted([DANGLING_END, topology.NEAR_MISS, OVERLAP])
-    by_kind = {i.kind: i for i in g.issues}
-    assert abs(by_kind[topology.NEAR_MISS].distance_mm - (60.0 - math.hypot(0.2, 59.795))) <= 1e-6
-    assert by_kind[topology.NEAR_MISS].distance_mm > 0.2
-    assert by_kind[OVERLAP].distance_mm <= 0.2
-    assert abs(by_kind[OVERLAP].distance_mm - (60.0 - math.hypot(1.0, 59.795))) <= 1e-4
-    assert (by_kind[DANGLING_END].x_mm, by_kind[DANGLING_END].y_mm) == (-0.2, 59.795)
-    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 60.0 * math.radians(20.0)) <= GATE_MM
-
-
 @pytest.mark.parametrize("ys", [(-1.0, 1.0), (-1.0, 2.0), (2.0, -1.0)])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_cuts_in_a_contact_stretch_with_no_junction_keep_the_one_nearest_the_centre(ys, reverse):

@@ -70,17 +70,15 @@ resolution)
     there, else (no junction: that join was left out by (1)) the cut nearest the centre (of cuts
     as near within the tolerance, the one with the smaller (x, y)), whichever way the track is
     drawn; the overlap issue names the cut kept. Only a track that leaves that copper and comes
-    back (two stretches), or is cut there further than the reach from its stretch, gets a second
-    cut there, the piece between being a loop on that node.
+    back (two stretches that no such cut links), or is cut there further than the reach from its
+    stretch, gets a second cut there, the piece between being a loop on that node.
     Contact is decided by the exact copper. Overlapping pairs are found from the copper as drawn
     (polygons; an arc's from its chords, which reach past the arc on its inner side by up to
     their sagitta); a track with no contact stretch with a pad or via its drawn copper overlaps
-    is NOT joined to it: a ``near_miss`` issue naming both. Two tracks whose drawn copper overlaps
-    where neither ends nor crosses are joined only when the closest points found on their
-    centre-lines are within the reach of each other; else a ``near_miss`` issue (found from the
-    polygons and then projected onto the other centre-line, those points are never nearer than
-    the centre-lines truly are: copper touching by a hair may be listed as a ``near_miss``, never
-    the reverse).
+    is NOT joined to it: a ``near_miss`` issue naming both. (Not so for two tracks joined at
+    their closest points: those come from the polygons, and on an arc's inner side the exact
+    copper there can be up to the sagitta apart; the ``overlap`` issue gives the centre-lines'
+    distance, to compare with half the two widths added.)
     The same XY on two layers is NOT a connection unless one via or plated pad spans both layers
     there.
     Lengths: a track piece's centre-line length between its two cuts (the track's own end
@@ -97,8 +95,8 @@ different layers that no via or plated pad joins there: NOT connected), ``loop``
 closes a cycle), ``islands`` (the net's copper in several pieces), ``zero_length`` (a track whose
 ends coincide: left out), ``unplated_pad`` (a pad that is not plated, with copper on several
 layers: its layers are NOT joined; named once, not again as ``coincident_xy``), ``near_miss`` (a
-track whose copper as drawn overlaps a pad's, a via's or another track's while its exact copper does
-not touch it: NOT joined).
+track whose copper as drawn overlaps a pad's or via's while its exact copper does not touch it: NOT
+joined).
 
 Paths: shortest by length (track + barrel, Dijkstra). ``Path.unique`` is False when another simple
 path exists between the same two nodes, i.e. an edge of the path lies on a cycle (a path is unique
@@ -200,8 +198,7 @@ class Issue:
     x_mm: Optional[float] = None
     y_mm: Optional[float] = None
     items: Tuple[str, ...] = ()     # the tracks, vias, pads or zones involved
-    distance_mm: Optional[float] = None   # overlap: an end's distance from the other centre-line;
-    #                                       near_miss of two tracks: their centre-lines' distance there
+    distance_mm: Optional[float] = None   # overlap: an end's distance from the other centre-line
 
 
 @dataclass(frozen=True)
@@ -692,18 +689,16 @@ class _Builder:
             "there, else (no junction: that join was left out as corner copper) the cut nearest the "
             "centre (of cuts as near within the tolerance, the one with the smaller (x, y)), whichever "
             "way the track is drawn; the overlap issue names the cut kept. Only a track that leaves "
-            "that copper and comes back (two stretches), or is cut at that pad or via further than "
+            "that copper and comes back (two stretches that no such cut links), or is cut there further than "
             "the reach from its stretch, gets a second cut there (the piece between: a loop on it). "
             "Contact is decided by the exact copper: overlapping pairs are found from the copper as "
             "drawn (an arc as a polygon of chords, which reaches past the arc on its inner side by up "
             "to the chords' sagitta), and where a track has no contact stretch with the pad or via "
-            "no join is made: a near_miss issue naming both. Likewise two tracks whose copper as "
-            "drawn overlaps where neither ends nor crosses are joined only when the centre-line "
-            "points found there are no further apart than half their widths added; else a near_miss "
-            "issue (those points come from the drawn polygons, each then projected onto the other "
-            "centre-line: they are never nearer than the centre-lines truly are, so a join is only "
-            "made where the exact copper touches; copper touching by a hair may be listed as a "
-            "near_miss).",
+            "no join is made: a near_miss issue naming both. (Two tracks whose copper as drawn "
+            "overlaps where neither ends nor crosses are joined at the closest points found from "
+            "those polygons, as before: on an arc's inner side that can be where the exact copper "
+            "is up to the sagitta apart; the overlap issue gives the centre-lines' distance there, "
+            "to compare with half the two widths added.)",
             "Via in pad and stacked vias: a via whose centre lies in a pad's copper, or in another via's "
             "copper, on a layer both have is joined to it there (a contact of length 0).",
             "A pad's or via's copper on one layer is one node at its position: nothing is added for the "
@@ -1388,9 +1383,8 @@ class _Builder:
         centre-lines that is not that same contact (within ``reach`` of a point already joined
         for the pair: a joined end, the point it joined at, either track's point of an earlier
         crossing or closest-points join); and each part of their overlap holding neither, at the
-        centre-lines' closest points there (an ``overlap`` issue each; when those points, and
-        each one's projection on the other centre-line, are further apart than ``reach``, only
-        the copper as drawn overlaps: no join, a ``near_miss`` issue). A track and a pad or via:
+        centre-lines' closest points there (an ``overlap`` issue each, with their distance; found
+        from the drawn polygons, so not exact on an arc). A track and a pad or via:
         each contact stretch of the track (:meth:`_stretches`), at its point nearest their centre
         (:meth:`_junction`; an issue, which names the cut kept for that stretch, see
         :meth:`_assemble`); where only the polygons drawn for an arc's copper overlap theirs and
@@ -1435,22 +1429,6 @@ class _Builder:
                 if self._loop_mm(self._along(A, ta), self._along(B, tb), reach) <= reach:
                     continue
                 gap = math.dist(xa, xb)
-                if not crossing and gap > reach + TOLERANCE_MM:
-                    # The copper as drawn (an arc's chords) overlaps, but these two points, found
-                    # from the polygons, are further apart than the reach: each is projected onto
-                    # the other centre-line (exact, and never further), and the nearer pair kept.
-                    for ua, ub in ((A.geom.nearest_t(xb), tb), (ta, B.geom.nearest_t(xa))):
-                        if math.dist(A.geom.at(ua), B.geom.at(ub)) < gap:
-                            ta, tb, xa, xb = ua, ub, A.geom.at(ua), B.geom.at(ub)
-                            gap = math.dist(xa, xb)
-                if not crossing and gap > reach + TOLERANCE_MM:
-                    self._issue(NEAR_MISS, f"The copper drawn for {A.label} overlaps that of {B.label} at "
-                                f"{_fmt(xa)}, but their centre-lines are {round(gap, 6)} mm apart there, "
-                                f"more than half their widths added ({round(reach, 6)} mm): the exact copper "
-                                "does not touch (an arc is drawn as a polygon of chords, which reaches past "
-                                "the arc on its inner side by up to the chords' sagitta): NOT joined there",
-                                layer_id, xa, (A.item, B.item), gap)
-                    continue
                 what = "centre-lines cross" if crossing else \
                     f"copper overlaps, centre-lines {round(gap, 6)} mm apart"
                 self._issue(OVERLAP, f"{A.label} and {B.label}: {what} at {_fmt(xa)}, where neither ends: "
