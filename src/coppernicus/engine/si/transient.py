@@ -174,8 +174,9 @@ so per-step work is vectorised per type and never one Python call per element. A
   solution. Called once per kind the run uses: ("trap", h), ("be", h/16), ("trap", h/16) and the
   pieces of split sub-steps (either method, any ``dt_s`` below h/16), so a device keys on the
   method AND ``dt_s``; e.g. a Branin line (0.1b) stamps its characteristic equations
-  v − Z0·i (two branch currents per line), a modal MTL (0.2) its characteristic-admittance
-  matrix, the same for every kind;
+  v − Z0·i (two branch currents per line), a modal MTL (0.2) one such equation per mode and end
+  (dense n × n blocks T_V⁻¹ and −diag(Z)·T_I⁻¹, two branch currents per conductor), the same for
+  every kind;
 * ``stamp_dc(a, b)``: the operating-point equations (a lossless line is a short at DC; a nonlinear
   table stamps nothing: it enters every solve, the operating point included, through ``linearize``);
 * ``excitations()``: known time functions (rows, coefficients, waveform) that the engine samples
@@ -1501,4 +1502,5 @@ def _check_operating_point(circuit: Circuit, devices: Sequence[Device]) -> None:
 # Element types whose devices live in other modules register themselves when imported; importing
 # them here makes ``simulate`` work for every IR element without the caller importing them. They
 # import this module, which is complete by this line, so the cycle is harmless in either order.
+from coppernicus.engine.si import mtl as _mtl  # noqa: E402,F401
 from coppernicus.engine.si import tline as _tline  # noqa: E402,F401

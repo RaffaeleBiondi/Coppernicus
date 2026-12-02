@@ -347,7 +347,7 @@ def test_history_buffer_interpolates_non_collinear_samples_like_np_interp():
     of 1e-9) and non-collinear values, with a window that forces growth and many wraps: every query
     allowed after an append (from t − window to t) interpolates as np.interp on the full record."""
     window = 1.0
-    hist = tline._History(width=2, capacity=3)
+    hist = tline.History(width=2, capacity=3)
     gaps = []
     for i in range(400):
         gaps += [0.05 / 16] * 16 if i % 37 == 5 else ([3e-3, 1e-9, 0.05 - 3e-3 - 1e-9] if i % 11 == 3
