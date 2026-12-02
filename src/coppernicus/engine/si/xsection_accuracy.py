@@ -394,7 +394,7 @@ def _reference_reaches_a_side_wall(section: CrossSection) -> bool:
     does: every reference is narrower than the window, and its tail may be logarithmic (re-review 2 C1).
     A reference reaching one side wall only keeps the δ1 trigger: its far side is a half-plane edge,
     whose changes halve per doubling (a tail 2·δ1, against the dipole's 4/3·δ1: under the trigger at most
-    0.033 % more than shown)."""
+    0.033 % more than shown, by the half-plane model; not measured)."""
     box = section.box
     for c in section.conductors:
         if c.role == ROLE_SIGNAL:
