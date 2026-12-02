@@ -334,6 +334,10 @@ def test_gate_newton_that_cannot_converge_raises_with_time_and_node():
 
 # ------------------------------------------- fix round 1: no Newton cycle on a monotone table
 
+IBIS_PD_V = (-5.0, -0.7, 0.0, 0.5, 0.7, 10.0)       # steep clamp below 0, 10 Ω triode, flat saturation
+IBIS_PD_I = (-3.0, -0.002, 0.0, 0.05, 0.055, 0.055 + 9.3e-3)
+
+
 SAT_V = (-5.0, -0.1, 0.1, 5.0)                     # 0.1 S for |V| < 0.1 V, flat ±10 mA beyond: monotone,
 SAT_I = (-0.01, -0.01, 0.01, 0.01)                 # passive (I·V >= 0), one root in any resistive circuit
 
@@ -369,6 +373,44 @@ def test_newton_converges_on_a_monotone_saturating_table_behind_a_resistor(monke
           f"solve, {res.newton_iterations} in all")
     assert float(np.max(np.abs(v - ref))) <= 1e-9 * max(abs(v_hi), 1.0)
     assert res.newton_max_iterations < tr.NEWTON_MAX_ITERATIONS
+
+
+@pytest.mark.parametrize("r_ohm", [1e3, 1e4, 1e5])
+def test_newton_converges_behind_large_resistors_with_the_voltage_limit(r_ohm):
+    """The divider of the test above with the source scaled to keep the start on the flat part
+    (v_hi = 0.25 V + R·10 mA): plain Newton's step across the table is about R·20 mA, 2 kV at
+    100 kΩ. With the 0.5 V limit the backtracking needs one halving; without it, 100 kΩ needs more
+    than the bounded halvings and raises (declared in ``transient.py``, "Voltage-step limiting")."""
+    h = 1e-12
+    v_hi = 0.25 + r_ohm * 0.01
+    c = Circuit(nodes=["s", "m"], probes=["m"], elements=[
+        VoltageSource("VS", "s", "0", Step(v_hi, 0.0, t0_s=5 * h)), Resistor("R1", "s", "m", r_ohm),
+        TableConductance("G", "m", "0", SAT_V, SAT_I)])
+    res = tr.simulate(c, step_s=h, stop_s=20 * h)
+    v, t = res.node_voltages_v["m"], res.times_s
+    ref = np.where(t <= 5 * h * (1 + 1e-12), sat_root(v_hi, r_ohm), sat_root(0.0, r_ohm))
+    print(f"\nsaturating table behind {r_ohm:g} Ω, {v_hi:g} → 0 V: Newton max {res.newton_max_iterations} "
+          f"per solve")
+    assert float(np.max(np.abs(v - ref))) <= 1e-9
+    assert res.newton_max_iterations < tr.NEWTON_MAX_ITERATIONS
+
+
+def test_newton_from_a_table_point_toward_its_lower_slope():
+    """The operating point sits exactly on a table point, (0 V, 0 A) of the IBIS-like pulldown, where
+    the Jacobian takes the slope above (0.1 S); the source then steps to −1 V, so the solve heads
+    to the side below, whose slope differs (2.9 mS, then 0.70 S beyond −0.7 V). Converges to the
+    brentq root."""
+    h = 1e-12
+    c = Circuit(nodes=["s", "m"], probes=["m"], elements=[
+        VoltageSource("VS", "s", "0", Step(0.0, -1.0, t0_s=5 * h)), Resistor("R1", "s", "m", Z0),
+        TableConductance("PD", "m", "0", IBIS_PD_V, IBIS_PD_I)])
+    res = tr.simulate(c, step_s=h, stop_s=20 * h)
+    root = brentq(lambda v: (-1.0 - v) / Z0 - float(np.interp(v, IBIS_PD_V, IBIS_PD_I)), -5.0, 0.0,
+                  xtol=1e-15, rtol=4 * np.finfo(float).eps)
+    v = res.node_voltages_v["m"]
+    print(f"\nfrom the (0, 0) table point to {root:.6g} V: Newton max {res.newton_max_iterations} per solve")
+    assert v[0] == pytest.approx(0.0, abs=1e-12)
+    assert abs(v[-1] - root) <= 1e-9 and res.newton_max_iterations < tr.NEWTON_MAX_ITERATIONS
 
 
 def line_end_samples(v_before, v_after, c_f, h, n_arrival, n):
@@ -419,10 +461,6 @@ def test_newton_converges_on_a_monotone_saturating_table_at_a_line_end(monkeypat
           f"recursion {dev:.3g} V; Newton max {res.newton_max_iterations} per solve")
     assert dev <= 1e-9
     assert res.newton_max_iterations < tr.NEWTON_MAX_ITERATIONS
-
-
-IBIS_PD_V = (-5.0, -0.7, 0.0, 0.5, 0.7, 10.0)       # steep clamp below 0, 10 Ω triode, flat saturation
-IBIS_PD_I = (-3.0, -0.002, 0.0, 0.05, 0.055, 0.055 + 9.3e-3)
 
 
 @pytest.mark.parametrize("h", [5e-12, 37e-12])

@@ -233,10 +233,14 @@ not re-read for this module, no section number claimed):
 * Voltage-step limiting (required by the brief): α starts at 1, or at the factor that brings the
   largest change of a nonlinear element's voltage v(a) − v(b) down to
   :data:`NEWTON_VOLTAGE_LIMIT_V` = 0.5 V (the whole update scaled, so its direction is kept and the
-  linear rows' residual is scaled by 1 − α). The value is a safeguard, not tuned: piecewise-linear
-  tables with linear extrapolation cannot overflow (SPICE's main reason for limiting), and no
-  case was found where it is needed; it costs iterations (clamp gate, ideal step at 50 ps: at
-  most 12 per solve with it, 7 without).
+  linear rows' residual is scaled by 1 − α). Its value is not tuned. Piecewise-linear tables with
+  linear extrapolation cannot overflow (SPICE's main reason for limiting), but the limit is what
+  keeps the backtracking below short: a Newton step from a flat part of a table can be as long
+  as R·ΔI (a 100 kΩ divider stepped 1000.25 → 0 V into the saturating table below: about 2 kV),
+  and halving that down to the steep part takes more than the bounded halvings. Measured: with
+  the limit, 1 / 10 / 100 kΩ converge with 1 halving and at most 3 iterations per solve; without
+  it, 5 and 17 halvings at 1 and 10 kΩ, and 100 kΩ raises. It costs iterations elsewhere (clamp
+  gate, ideal step at 50 ps: at most 12 per solve with it, 7 without).
 * Backtracking (fix round 1, coordinator ruling): the step α·(x' − x_j) is accepted when the
   Newton correction its residual would cause, computed with this iteration's factorization,
   is small enough: |J_j⁻¹·F(x_j + α·dx)| <= (1 − α/2)·|dx|, F = A_k·x + N(x) − b, both norms over
@@ -252,7 +256,8 @@ not re-read for this module, no section number claimed):
   volts with the KCL rows' amperes: after a source step the source row dominates and shrinks by
   1 − α at every shortened step, so a decrease test on |F| (Armijo, factor 1 − 1e-4·α) was
   measured to pass 16 iterations of a 2-cycle before it engaged (100 Ω divider below), a delay
-  growing with the resistances' size. Why it is needed: on a monotone, passive table whose root
+  expected (not measured) to grow with the ratio of the branch rows' volts to the KCL rows'
+  amperes, i.e. with the resistances. Why it is needed: on a monotone, passive table whose root
   lies in a steep segment between flat ones (0.1 S for |V| < 0.1 V, ±10 mA flat beyond), plain
   Newton from a flat part lands on the other flat part and back, and the voltage limit only
   shortens that 2-cycle (review of task 0.1c: 100 Ω divider stepped 1.25 → 0 V, 30 Ω divider
