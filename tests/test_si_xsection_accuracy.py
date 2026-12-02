@@ -13,7 +13,9 @@ extraction runs at the DEFAULT error control and mesh settings):
   Kirschning–Jansen ≤ 0.6 %;
 - finite thickness (t 0.035 mm): the five LordOfTheOhms validated cases chosen by 0.R1 (V7 inner SE and
   diff, V2 F.Cu SE, diff and CPWG; rectangular, unmasked) vs their validated value AND vs the ported FD
-  reference: ≤ 0.5 % (a "diff" case is judged on Zdiff = 2 Z_odd, as the oracle defines it);
+  reference: ≤ 0.5 % (a "diff" case is judged on Zdiff = 2 Z_odd, as the oracle defines it); also the
+  two other mask- and trapezoid-free LordOfTheOhms rectangles (V1 In5 SE and diff, no FD reference)
+  against their validated value, ≤ 0.5 % (coordinator's ruling: every such case);
 - honest estimate: on every Cohn case, ``error_estimate_pct`` ≥ 0.5 × the true error;
 - an isolated trace with no plane: flagged "no reference", no Z0.
 
@@ -230,6 +232,19 @@ def test_lordoftheohms_finite_thickness_within_0p5_percent(case):
           f"{ex.timing_s['total_s']:.3f} s")
     assert abs(e_loo) <= 0.005
     assert abs(e_fd) <= 0.005
+
+
+@pytest.mark.parametrize("case", loo.RECTANGLE_EXTRA, ids=lambda c: c.case_id)
+def test_lordoftheohms_other_plain_rectangles_within_0p5_percent(case):
+    """The other LordOfTheOhms cases that need neither a solder mask nor a trapezoidal etch (coordinator's
+    ruling: gate on every such case): the inhomogeneous In5 striplines (T 0.018 mm), against the validated
+    value only (0.R1 gives them no FD reference)."""
+    ex = _extract(_loo_section(case))
+    z = ex.z0_ohm if case.quantity == "z0" else ex.pair.z_diff_ohm
+    e_loo = _rel(z, case.z_ohm)
+    print(f"{case.case_id}: {case.quantity} {z:.4f} vs LoO {case.z_ohm} ({100 * e_loo:+.4f} %), estimate "
+          f"{ex.error_estimate_pct:.4f} %, {ex.timing_s['total_s']:.3f} s")
+    assert abs(e_loo) <= 0.005
 
 
 def test_error_estimate_is_honest_on_every_cohn_case():
