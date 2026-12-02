@@ -54,7 +54,7 @@ from coppernicus.engine.si.circuit import (
 )
 
 C0_M_PER_S = 299_792_458.0          # speed of light in vacuum: μ0·ε0 = 1/c0²
-V_S = 1.0                           # source EMF step (V): the "swing"
+V_S = 1.0                           # source EMF step v_s (V)
 
 
 def _symmetric_2x2_inverse(a: float, b: float) -> np.ndarray:
@@ -128,8 +128,9 @@ def analytic_metrics():
 def test_gate_analytic_homogeneous_coupler():
     """GATE (brief, amended 2026-12-02): homogeneous 2-line case, L = μ0ε0·εr·C⁻¹ (εr 4.0) built exactly
     from a chosen symmetric C (C11 100 pF/m, Cm 20 pF/m, 0.1 m), all four ports in √(Z_e·Z_o): far-end
-    crosstalk ≤ 1e-6 of the swing (held here to 1e-6 of V_A = v_s/2, stricter) and the near-end plateau
-    equal to ``homogeneous_next_plateau(k)``·V_A within 1e-6 relative."""
+    crosstalk ≤ 1e-6 of the swing (the launched swing V_A = v_s/2: the matched coupler presents the
+    termination) and the near-end plateau equal to ``homogeneous_next_plateau(k)``·V_A within 1e-6
+    relative."""
     res, inside, plateau, plateau_err, fext, _ = analytic_metrics()
     assert inside.sum() == 79                                       # samples h … 79·h, 2·Td = 80·h
     print(f"\nanalytic coupler: plateau {plateau:.12g} V, max relative error {plateau_err:.3g}; far-end "
@@ -143,7 +144,7 @@ def test_gate_analytic_homogeneous_coupler():
 def test_analytic_coupler_matches_the_exact_pair_solution_at_every_sample():
     """Beyond the gate: every sample of all four ports against ``symmetric_pair_voltages`` (pi
     terminations R_g = Z0, no R_b), except the instants m·Td where an ideal step arrives (left- vs
-    right-continuity), within 1e-9 of the swing."""
+    right-continuity), within 1e-9 of v_s (the source EMF)."""
     res, _, _, _, _, z0 = analytic_metrics()
     t = res.times_s
     exact = crosstalk.symmetric_pair_voltages(t, l_h_per_m=AN_L, c_f_per_m=AN_C, length_m=AN_LEN,
@@ -455,8 +456,8 @@ def test_commensurate_modal_delays_give_the_exact_pair_solution():
     """Beyond the gate: a symmetric inhomogeneous pair built from chosen modes (Z_e 60, Z_o 45 Ω; εeff
     3.24 and 2.89, so Td_e/Td_o = 18/17), h = Td_o/34, so h divides both modal delays (Td_e = 36·h): with
     the FEM gate's ramp and terminations, every sample of the four ports equals ``symmetric_pair_voltages``
-    within 1e-9 of the swing, the ramp's 0.5 ns corner off the grid. The modal method adds no error of
-    its own: what the FEM gate measures is the history's interpolation."""
+    within 1e-9 of v_s (the source EMF), the ramp's 0.5 ns corner off the grid. The modal method adds no
+    error of its own: what the FEM gate measures is the history's interpolation."""
     c0 = C0_M_PER_S
     (z_e, v_e), (z_o, v_o) = (60.0, c0 / 1.8), (45.0, c0 / 1.7)
     l_e, c_e, l_o, c_o = z_e / v_e, 1 / (z_e * v_e), z_o / v_o, 1 / (z_o * v_o)
