@@ -481,27 +481,82 @@ def test_step_rounding_just_below_a_grid_time_is_taken_there():
     assert v[3500] == 0.25 and v[3501] == 1.0
 
 
-def test_gate_style_rc_step_off_the_grid_is_second_order():
-    """The RC gate's circuit (50 Ω, 10 pF, ideal step to 3.3 V) with the step 0.35·h past a grid
-    point at the coarsest h = RC/100 (t0 = 31.35·h0; the jump's place in its interval and sub-step
-    changes as h halves): the sub-step holding the jump samples the source's mean over it and 16
-    BE sub-steps follow, so the error matches the on-grid run's and the order is 2 ± 0.2."""
+def rc_with_input(wave, h, stop):
+    c = Circuit(nodes=["in", "out"], elements=[
+        VoltageSource("V1", "in", "0", wave), Resistor("R1", "in", "out", RC_R),
+        Capacitor("C1", "out", "0", RC_C)], probes=["in", "out"])
+    return tr.simulate(c, step_s=h, stop_s=stop)
+
+
+@pytest.mark.parametrize("offset", [0.35, 4 / 16, 31 / 32])
+def test_gate_style_rc_step_off_the_grid_is_second_order(offset):
+    """The RC gate's circuit (50 Ω, 10 pF, ideal step to 3.3 V) with the step at t0 = (31 + offset)·h0,
+    h0 = RC/100: 0.35 (inside a sub-step at every h), 4/16 (on a sub-step time: taken there) and
+    31/32 (inside the LAST sub-step before a grid time at h0, so the mean sub-step's solve is a
+    recorded sample). Capacitor node: max error <= 1e-4·3.3 V at h0, order 2 ± 0.2 per halving,
+    0.9–1.1× the on-grid run's error. Source node: the ideal step at every sample (the recorded
+    sample after a last-sub-step jump carries the end-value correction)."""
     h0 = RC_TAU / 100
-    t0 = (31 + 0.35) * h0
-    off, on = [], []
+    t0 = (31 + offset) * h0
+    off, on, at_input = [], [], []
     for k in range(4):
         h = h0 / 2 ** k
-        res = rc_driven(Step(0.0, RC_V, t0_s=t0), h, t0 + 5 * RC_TAU)
+        res = rc_with_input(Step(0.0, RC_V, t0_s=t0), h, t0 + 5 * RC_TAU)
         off.append(float(np.max(np.abs(res.node_voltages_v["out"] - step_response(res.times_s, t0)))))
+        ideal = np.where(res.times_s > t0, RC_V, 0.0)
+        at_input.append(float(np.max(np.abs(res.node_voltages_v["in"] - ideal))))
         ref = rc_driven(Step(0.0, RC_V, t0_s=0.0), h, 5 * RC_TAU)
         on.append(float(np.max(np.abs(ref.node_voltages_v["out"] - step_response(ref.times_s, 0.0)))))
     ratios = [a / b for a, b in zip(off, on)]
-    print(f"\nRC step off the grid: max abs error {off}; orders {observed_orders(off)}; "
-          f"/ on-grid error {[round(r, 3) for r in ratios]}")
+    print(f"\nRC step off the grid (offset {offset:.5f}·h0): max abs error {off}; orders "
+          f"{observed_orders(off)}; / on-grid error {[round(r, 3) for r in ratios]}; source node "
+          f"{max(at_input):.2e} V")
     assert off[0] <= 1e-4 * RC_V
     for order in observed_orders(off):
         assert abs(order - 2.0) <= 0.2
     assert all(0.9 <= r <= 1.1 for r in ratios)
+    assert max(at_input) <= 1e-12 * RC_V
+
+
+def test_sample_after_a_jump_in_the_last_sub_step_shows_the_new_level():
+    """Divider 1 Ω / 1 Ω, ideal 0 → 1 V step at (10 + 31/32)·h: the sample at 11·h is recorded with
+    the source's end value (exact on resistive paths), not the sub-step's mean (0.5 V)."""
+    h = 1e-12
+    c = Circuit(nodes=["a", "b"], elements=[
+        VoltageSource("V1", "a", "0", Step(0.0, 1.0, t0_s=(10 + 31 / 32) * h)),
+        Resistor("R1", "a", "b", 1.0), Resistor("R2", "b", "0", 1.0)], probes=["a", "b"])
+    res = tr.simulate(c, step_s=h, stop_s=13 * h)
+    assert np.allclose(res.node_voltages_v["a"][10:13], [0.0, 1.0, 1.0], rtol=0, atol=1e-12)
+    assert np.allclose(res.node_voltages_v["b"][10:13], [0.0, 0.5, 0.5], rtol=0, atol=1e-12)
+    assert np.allclose(res.source_currents_a["V1"][10:13], [0.0, -0.5, -0.5], rtol=0, atol=1e-12)
+    assert any("recorded sample(s) end a sub-step that holds a jump" in a for a in res.assumptions)
+
+
+def test_current_source_report_matches_the_values_the_solves_used():
+    """Step at 0.35 ns with h = 0.1 ps (3500·h is 1 ulp past it): the solve at sample 3500 uses the
+    value before the jump, and so does the reported source current."""
+    h = 0.1e-12
+    c = Circuit(nodes=["a"], elements=[CurrentSource("I1", "0", "a", Step(0.0, 1.0, t0_s=0.35e-9)),
+                                      Resistor("R1", "a", "0", 2.0)], probes=["a"])
+    res = tr.simulate(c, step_s=h, stop_s=3502 * h)
+    assert list(res.node_voltages_v["a"][3500:3502]) == [0.0, 2.0]
+    assert list(res.source_currents_a["I1"][3500:3502]) == [0.0, 1.0]
+
+
+@pytest.mark.parametrize("offset", [0.35, 31 / 32])
+def test_stiff_step_off_the_grid_is_damped_too(offset):
+    """The stiff gate's circuit with the step off the grid at (50 + offset)·h: the 16 BE sub-steps
+    start at the sub-step holding the jump; from the second grid sample after it no sign
+    alternation above the gate's floor, and nothing above it."""
+    h = STIFF_H
+    c = Circuit(nodes=["in", "out"], elements=[
+        VoltageSource("V1", "in", "0", Step(0.0, STIFF_V, t0_s=(50 + offset) * h)),
+        Resistor("R1", "in", "out", STIFF_R), Capacitor("C1", "out", "0", STIFF_C)], probes=["out"])
+    res = tr.simulate(c, step_s=h, stop_s=400 * h)
+    post = res.source_currents_a["V1"][53:]
+    floor = 1e-12 * STIFF_V / STIFF_R
+    assert sign_alternations(post, floor) == 0
+    assert np.max(np.abs(post)) <= floor
 
 
 def test_source_changing_before_t0_is_warned():
