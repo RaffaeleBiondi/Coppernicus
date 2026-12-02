@@ -134,7 +134,13 @@ def test_homogeneous_loss_tangent_c_tand_is_tand_times_c():
 def test_segment_conductor_is_the_thin_polygon_limit():
     """A zero-thickness strip (a fixed-potential mesh segment) against strips 8, 4 and 2 µm thick of
     the same width, standing on it, all on one explicit mesh: the thin strips' C falls monotonically
-    toward the segment's."""
+    toward the segment's, and to the SAME value.
+
+    Monotone alone would also pass for a segment biased low, so the relative difference
+    d(t) = C(t)/C_seg − 1 is extrapolated linearly to t = 0 from the two thinnest strips (thicknesses
+    halving: d(0) ≈ 2·d(2 µm) − d(4 µm)). The thin-strip limit must land on the segment: the
+    extrapolated d(0) must be within half of the remaining difference, |2·d[2] − d[1]| ≤ 0.5·d[2]
+    (coordinator's ruling strengthening the plan's gate)."""
     settings = MeshSettings(h_near_mm=0.002, grading=0.1, h_far_mm=0.2)
     box = DomainBox(-3.0, 3.0, -0.5, 3.0)
 
@@ -145,9 +151,12 @@ def test_segment_conductor_is_the_thin_polygon_limit():
     c_seg = c_of(Conductor("S", "signal", (SegmentShape((-0.15, 0.2), (0.15, 0.2)),)))
     c_t = [c_of(_trace("S", -0.15, 0.15, t=t)) for t in (0.008, 0.004, 0.002)]
     d = [c / c_seg - 1 for c in c_t]
-    print("segment C:", c_seg, "thin polygon C (8, 4, 2 µm):", c_t, "relative differences:", d)
+    d0 = 2 * d[2] - d[1]
+    print("segment C:", c_seg, "thin polygon C (8, 4, 2 µm):", c_t, "relative differences:", d,
+          "extrapolated to t = 0:", d0)
     assert c_t[0] > c_t[1] > c_t[2]
     assert abs(d[0]) > abs(d[1]) > abs(d[2])
+    assert abs(d0) <= 0.5 * d[2]
 
 
 def test_forced_mesh_cap_raises():
