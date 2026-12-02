@@ -29,7 +29,9 @@ The cut (quasi-TEM, spec A2)
     an inner copper layer's own thickness is split at its mid-plane, the half above filled with
     the dielectric above, the half below with the one below; an outer layer's is air. The solder
     mask is not a band (Task 1.5's conformal mask): its thickness and epsilon_r are carried in
-    the cut (and its key).
+    the cut (and its key). Copper reaching the window's edge is cut there (:meth:`Cut.clipped`):
+    reference copper as 0.3a clips it at its box (0.3b continues it when the box grows), neighbour
+    copper is listed (``window_edge``) and not solver input until the window grows (Task 1.5).
 
 Regions (a pad's, a via's, a branch's copper)
     The *slice* of the track at a point is the cut's part within the track's own width,
@@ -46,7 +48,11 @@ Regions (a pad's, a via's, a branch's copper)
     stretches that meet along the path, also across a node, are one region; it holds the path's
     pad, via and branch nodes it contains (a pad, via or branch with no such stretch is a region
     of length 0). A region holding no node (same-net copper touching the line where the topology
-    made no junction, e.g. corner copper) is kind "copper" and a ``copper_contact`` issue.
+    made no junction, e.g. corner copper) is kind "copper" and a ``copper_contact`` issue. Track
+    pieces off the path lying wholly on the path's own track copper on their layer (a collinear
+    overlap left by re-routing, which Task 1.2 joins as a loop) are redundant copper, the line
+    itself: neither a branch nor a region (a ``redundant_copper`` issue). Copper that Task 1.2
+    joined by overlap is joined copper, never a cut: a track ending on the line's side is a branch.
 
 Events and sections
     A section never spans a pad, via or branch (its region), and each graph piece (track or arc)
@@ -1617,7 +1623,10 @@ _ASSUMPTIONS = (
     "pad's hole is a solid barrel of the drill's width between its outer copper layers; the line itself "
     "is a rectangle (no etch trapezoid: Task 1.5).",
     "Copper of the line's own net is never in a cut; where it lies in a section's coupling window it is "
-    "listed as self_coupling (its coupling not modelled). Net-less copper is floating (listed; Task 1.5).",
+    "listed as self_coupling (its coupling not modelled). Net-less copper is floating (listed; Task 1.5). "
+    "Neighbour copper reaching the window's edge is cut there and listed (window_edge): not solver input "
+    "until the window grows (Task 1.5). Same-net track lying wholly on the path's own copper is redundant "
+    "(the line itself).",
     "Regions: the track's slice (its own width across the centre-line, on every copper layer) over copper "
     "of its own net (pads, vias, zones and tracks not on the path on its layer; the end nodes' pads and "
     "vias on every layer) belongs to that pad, via or branch, not to a line: the line starts where the "
