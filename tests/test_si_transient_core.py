@@ -214,6 +214,7 @@ def test_gate_stiff_step_no_ringing_after_be():
     print(f"\nstiff step: largest |i_C| after the BE steps = {np.max(np.abs(post)):.3e} A "
           f"= {np.max(np.abs(post)) / (STIFF_V / STIFF_R):.3e} V/R (h = {STIFF_H:g} s)")
     assert sign_alternations(post, floor) == 0
+    assert np.max(np.abs(post)) <= floor                  # what the count rests on: damped below it
 
 
 def test_stiff_step_negative_control_rings_without_be():
@@ -264,6 +265,22 @@ def test_non_positive_values_raise_with_the_element_named(element, field):
         Circuit(nodes=["a"], elements=[element] + others)
 
 
+class FourTerminal:
+    """Test-only IR element with four terminals (no device: it is only validated)."""
+
+    def __init__(self, name, terms):
+        self.name, self.terms = name, terms
+
+    def terminals(self):
+        return self.terms
+
+    def dc_edges(self):
+        return ()
+
+    def problems(self):
+        return []
+
+
 def test_other_build_errors():
     with pytest.raises(CircuitError, match="'R1' is used twice"):
         Circuit(nodes=["a"], elements=[Resistor("R1", "a", "0", 1.0), Resistor("R1", "a", "0", 2.0)])
@@ -278,8 +295,13 @@ def test_other_build_errors():
     with pytest.raises(CircuitError, match="'V1'.*period_s"):
         Circuit(nodes=["a"], elements=[
             VoltageSource("V1", "a", "0", Pulse(0, 1, 0, 1e-9, 1e-9, 1e-9, period_s=2e-9))])
+    with pytest.raises(CircuitError, match="'R1'.*r_ohm"):          # a numeric string is not a value
+        Circuit(nodes=["a"], elements=[Resistor("R1", "a", "0", "50")])
     # an ideal step (rise 0) is valid
     Circuit(nodes=["a"], elements=[VoltageSource("V1", "a", "0", Step(0, 1, rise_s=0.0))])
+    # an element with more than two terminals may tie several to one node (an MTL's ends to ground)
+    Circuit(nodes=["a", "b"], elements=[Resistor("R1", "a", "0", 1.0), Resistor("R2", "b", "0", 1.0),
+                                        FourTerminal("X1", ("a", "0", "b", "0"))])
 
 
 # -------------------------------------------------------------- initial operating point checks
@@ -360,6 +382,33 @@ def test_finite_rise_pwl_gets_no_be_and_rc_ramp_response_is_second_order():
         assert abs(order - 2.0) <= 0.2
 
 
+def test_ramp_with_corners_between_grid_points_stays_second_order():
+    """The same RC under a ramp whose two corners fall between grid points at every h (start
+    0.0123·RC, length 0.1·RC·(1 + 1/π)): the corner steps have O(h²) local errors, so the run is
+    second order with a constant that depends on where the corners fall: over three halvings the
+    order is 2 ± 0.2 and max error / h² stays within a factor 2 (successive orders vary)."""
+    t_s, t_r = 0.0123 * RC_TAU, 0.1 * RC_TAU * (1 + 1 / math.pi)
+    c = Circuit(nodes=["in", "out"], elements=[
+        VoltageSource("V1", "in", "0", Pwl((t_s, t_s + t_r), (0.0, RC_V))),
+        Resistor("R1", "in", "out", RC_R), Capacitor("C1", "out", "0", RC_C)], probes=["out"])
+
+    def ramp(x):                                          # response to a·x·H(x), a = V/T_r (above)
+        return np.where(x > 0, RC_V / t_r * (x - RC_TAU + RC_TAU * np.exp(-x / RC_TAU)), 0.0)
+
+    errors, steps = [], [RC_TAU / (100 * 2 ** k) for k in range(4)]
+    for h in steps:
+        res = tr.simulate(c, step_s=h, stop_s=5 * RC_TAU)
+        assert res.be_intervals == 0
+        exact = ramp(res.times_s - t_s) - ramp(res.times_s - t_s - t_r)
+        errors.append(float(np.max(np.abs(res.node_voltages_v["out"] - exact))))
+    overall = math.log2(errors[0] / errors[-1]) / 3
+    scaled = [e / h ** 2 for e, h in zip(errors, steps)]
+    print(f"\nRC ramp, corners off the grid: max abs error {errors}; orders "
+          f"{observed_orders(errors)}, overall {overall:.3f}")
+    assert abs(overall - 2.0) <= 0.2
+    assert max(scaled) / min(scaled) <= 2.0
+
+
 def test_pwl_value_jump_is_left_continuous():
     w = Pwl((0.0, 1e-9, 1e-9, 2e-9), (0.0, 1.0, 3.0, 3.0))
     np.testing.assert_allclose(w.at(np.array([0.5e-9, 1e-9, 1.25e-9, 5e-9])), [0.5, 1.0, 3.0, 3.0],
@@ -368,6 +417,100 @@ def test_pwl_value_jump_is_left_continuous():
     with pytest.raises(CircuitError, match="'V1'.*three points"):
         Circuit(nodes=["a"], elements=[
             VoltageSource("V1", "a", "0", Pwl((0, 1e-9, 1e-9, 1e-9), (0, 1, 2, 3)))])
+
+
+# ------------------------------------------- where a jump is taken: float rounding, off the grid
+
+def step_response(t, t0):
+    """RC response to an ideal step RC_V at t0 (the RC gate's closed form, shifted)."""
+    return np.where(t > t0, RC_V * (1.0 - np.exp(-(t - t0) / RC_TAU)), 0.0)
+
+
+def rc_driven(wave, h, stop):
+    c = Circuit(nodes=["in", "out"], elements=[
+        VoltageSource("V1", "in", "0", wave), Resistor("R1", "in", "out", RC_R),
+        Capacitor("C1", "out", "0", RC_C)], probes=["out"])
+    return tr.simulate(c, step_s=h, stop_s=stop)
+
+
+def test_pulse_edges_listed_as_jumps_are_where_its_values_switch():
+    for delay, width, period in [(1e-9, 1e-9, 3e-9), (0.1e-9, 0.3e-9, 0.7e-9), (0.0, 0.2e-9, 0.4e-9)]:
+        p = Pulse(0.0, 1.0, delay, 0.0, 0.0, width, period)
+        for t_j in p.jumps_s(40e-9):
+            before, after = p.at(np.array([t_j, np.nextafter(t_j, np.inf)]))
+            assert {before, after} == {0.0, 1.0}
+
+
+def test_decimal_periodic_ideal_pulse_is_second_order():
+    """RC under an ideal pulse train at decimal times (delay 0.1 ns, width 0.3 ns, period 0.7 ns):
+    every edge is a jump the engine takes at a grid time, sampled before the jump there whatever
+    the float rounding. Exact response: the sum of the step responses of the edges."""
+    pulse = Pulse(0.0, RC_V, 0.1e-9, 0.0, 0.0, 0.3e-9, 0.7e-9)
+
+    def exact(t):
+        v = np.zeros_like(t)
+        for k in range(6):
+            v += step_response(t, 0.1e-9 + k * 0.7e-9) - step_response(t, 0.4e-9 + k * 0.7e-9)
+        return v
+
+    errors = []
+    for h in [1e-12 / 2 ** k for k in range(4)]:
+        res = rc_driven(pulse, h, 3e-9)
+        errors.append(float(np.max(np.abs(res.node_voltages_v["out"] - exact(res.times_s)))))
+    print(f"\ndecimal periodic pulse: max abs error {errors}; orders {observed_orders(errors)}")
+    for order in observed_orders(errors):
+        assert abs(order - 2.0) <= 0.2
+
+
+def test_step_rounding_just_below_a_grid_time_is_taken_there():
+    """Step at 0.35 ns with h = 0.1 ps: 3500·h exceeds 0.35e-9 by one ulp. The jump is taken at
+    that grid time (the value before it is sampled there), so the run equals the step at t = 0
+    shifted by 3500 steps."""
+    h, t0 = 0.1e-12, 0.35e-9
+    assert 3500 * h > t0                                  # the case the test is about
+    shifted = rc_driven(Step(0.0, RC_V, t0_s=t0), h, t0 + 5 * RC_TAU)
+    at_zero = rc_driven(Step(0.0, RC_V, t0_s=0.0), h, 5 * RC_TAU)
+    e_shifted = np.max(np.abs(shifted.node_voltages_v["out"] - step_response(shifted.times_s, t0)))
+    e_zero = np.max(np.abs(at_zero.node_voltages_v["out"] - step_response(at_zero.times_s, 0.0)))
+    print(f"\nstep at 0.35 ns, h = 0.1 ps: max error {e_shifted:.4e} V (step at 0: {e_zero:.4e} V)")
+    assert e_shifted <= e_zero * (1 + 1e-6)
+    # in a resistive circuit the sample at that grid time is the value before the jump
+    c = Circuit(nodes=["a"], elements=[VoltageSource("V1", "a", "0", Step(0.25, 1.0, t0_s=t0)),
+                                      Resistor("R1", "a", "0", 10.0)], probes=["a"])
+    v = tr.simulate(c, step_s=h, stop_s=3502 * h).node_voltages_v["a"]
+    assert v[3500] == 0.25 and v[3501] == 1.0
+
+
+def test_gate_style_rc_step_off_the_grid_is_second_order():
+    """The RC gate's circuit (50 Ω, 10 pF, ideal step to 3.3 V) with the step 0.35·h past a grid
+    point at the coarsest h = RC/100 (t0 = 31.35·h0; the jump's place in its interval and sub-step
+    changes as h halves): the sub-step holding the jump samples the source's mean over it and 16
+    BE sub-steps follow, so the error matches the on-grid run's and the order is 2 ± 0.2."""
+    h0 = RC_TAU / 100
+    t0 = (31 + 0.35) * h0
+    off, on = [], []
+    for k in range(4):
+        h = h0 / 2 ** k
+        res = rc_driven(Step(0.0, RC_V, t0_s=t0), h, t0 + 5 * RC_TAU)
+        off.append(float(np.max(np.abs(res.node_voltages_v["out"] - step_response(res.times_s, t0)))))
+        ref = rc_driven(Step(0.0, RC_V, t0_s=0.0), h, 5 * RC_TAU)
+        on.append(float(np.max(np.abs(ref.node_voltages_v["out"] - step_response(ref.times_s, 0.0)))))
+    ratios = [a / b for a, b in zip(off, on)]
+    print(f"\nRC step off the grid: max abs error {off}; orders {observed_orders(off)}; "
+          f"/ on-grid error {[round(r, 3) for r in ratios]}")
+    assert off[0] <= 1e-4 * RC_V
+    for order in observed_orders(off):
+        assert abs(order - 2.0) <= 0.2
+    assert all(0.9 <= r <= 1.1 for r in ratios)
+
+
+def test_source_changing_before_t0_is_warned():
+    c = Circuit(nodes=["a"], elements=[
+        VoltageSource("V1", "a", "0", Step(0.0, 1.0, t0_s=-1e-9, rise_s=2e-9)),
+        Resistor("R1", "a", "0", 10.0)], probes=["a"])
+    res = tr.simulate(c, step_s=1e-12, stop_s=1e-11)
+    assert any("'V1' changes before t = 0" in w for w in res.warnings)
+    assert not any("changes before" in w for w in tr.simulate(rc_circuit(), 5e-12, 1e-10).warnings)
 
 
 # ------------------------------------------------------------------------ engine mechanics
@@ -452,8 +595,8 @@ class DelayedCopy:
     """Test-only IR element: injects gain·v(src)(t − delay) into ``dst`` (a delayed VCCS): a
     history-based element like the MoC line of task 0.1b, evaluated at arbitrary times."""
 
-    def __init__(self, name, src, dst, delay_s, gain_s):
-        self.name, self.src, self.dst, self.delay_s, self.gain_s = name, src, dst, delay_s, gain_s
+    def __init__(self, name, src, dst, delay_s, gm_siemens):
+        self.name, self.src, self.dst, self.delay_s, self.gm_siemens = name, src, dst, delay_s, gm_siemens
 
     def terminals(self):
         return (self.src, self.dst)
@@ -477,22 +620,23 @@ class DelayedCopyDevice(tr.Device):
         self.t, self.v, self.rhs_times = [], [], []
 
     def stamp_dc(self, a, b):
-        a.add(self.dst, self.src, -self.e.gain_s)         # a VCCS at DC (no delay in steady state)
+        a.add(self.dst, self.src, -self.e.gm_siemens)         # a VCCS at DC (no delay in steady state)
 
     def history(self, t_s):
         return float(np.interp(t_s, self.t, self.v))      # held at its first value for t < 0
 
     def rhs(self, b, t_s, kind):
         self.rhs_times.append(t_s)
-        b[self.dst] += self.e.gain_s * self.history(t_s - self.e.delay_s)
+        b[self.dst] += self.e.gm_siemens * self.history(t_s - self.e.delay_s)
 
     def commit(self, x, t_s, on_grid):
         self.t.append(t_s)
         self.v.append(float(x[self.src]))
 
 
-def test_a_device_plugs_in_through_the_registry_and_reads_history_at_arbitrary_times():
-    tr.register_device(DelayedCopy, DelayedCopyDevice)
+def test_a_device_plugs_in_through_the_registry_and_reads_history_at_arbitrary_times(monkeypatch):
+    monkeypatch.setitem(tr._DEVICES, DelayedCopy, DelayedCopyDevice)     # registered for this test only
+    monkeypatch.setattr(DelayedCopyDevice, "last", None)
     src = Pwl((0.2e-9, 1.2e-9, 1.2e-9, 1.7e-9), (0.0, 1.0, 0.3, 0.8))   # a value jump at 1.2 ns
     delay = 0.333e-9                                      # not a multiple of h
     c = Circuit(nodes=["s", "d"], elements=[

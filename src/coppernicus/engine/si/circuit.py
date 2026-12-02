@@ -44,6 +44,7 @@ DC solution.
 from __future__ import annotations
 
 import math
+import numbers
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Tuple, Union
@@ -58,10 +59,8 @@ class CircuitError(ValueError):
 
 
 def _finite(x) -> bool:
-    try:
-        return math.isfinite(float(x))
-    except (TypeError, ValueError):
-        return False
+    """A finite real number (int, float or a NumPy scalar); not a bool, not a numeric string."""
+    return isinstance(x, numbers.Real) and not isinstance(x, bool) and math.isfinite(x)
 
 
 def _positive(value, field: str) -> List[str]:
@@ -148,35 +147,50 @@ class Pulse:
     width_s: float
     period_s: Optional[float] = None
 
+    def _start(self, k: np.ndarray) -> np.ndarray:
+        """Start time of period ``k`` (a float array of whole numbers)."""
+        if self.period_s is None:
+            return np.full(np.shape(k), float(self.delay_s))
+        return self.delay_s + self.period_s * k
+
+    def _edges(self, starts: np.ndarray):
+        """The four edge times of the pulses starting at ``starts``: the ONE float computation that
+        :meth:`at` and :meth:`jumps_s` share, so a listed jump is exactly where :meth:`at` switches."""
+        r, w, f = self.rise_s, self.width_s, self.fall_s
+        return starts, starts + r, starts + (r + w), starts + (r + w + f)
+
     def at(self, t_s) -> np.ndarray:
         t = np.asarray(t_s, dtype=float)
-        tt = t - self.delay_s
-        phase = tt.copy()
-        if self.period_s is not None:
-            phase = np.where(tt > 0, tt - np.floor(tt / self.period_s) * self.period_s, tt)
-        r, w, f = self.rise_s, self.width_s, self.fall_s
-        on = (tt > 0) & (phase > 0)
-        out = np.full(t.shape, float(self.level1))
-        if r > 0:
-            m = on & (phase < r)
-            out[m] = self.level1 + (self.level2 - self.level1) * phase[m] / r
-        out[on & (phase >= r) & (phase <= r + w)] = self.level2
-        if f > 0:
-            m = on & (phase > r + w) & (phase < r + w + f)
-            out[m] = self.level2 + (self.level1 - self.level2) * (phase[m] - r - w) / f
-        return out
+        flat = t.ravel()
+        if self.period_s is None:
+            k = np.zeros(flat.shape)
+        else:                                      # the period holding t: start(k) < t <= start(k+1)
+            k = np.floor((flat - self.delay_s) / self.period_s)
+            k = np.where(flat <= self._start(k), k - 1, k)
+            k = np.where(flat > self._start(k + 1), k + 1, k)
+        e0, e1, e2, e3 = self._edges(self._start(k))
+        lo, hi = float(self.level1), float(self.level2)
+        out = np.full(flat.shape, lo)
+        on = (k >= 0) & (flat > e0)
+        if self.rise_s > 0:
+            m = on & (flat < e1)
+            out[m] = lo + (hi - lo) * (flat[m] - e0[m]) / self.rise_s
+        out[on & (flat >= e1) & (flat <= e2)] = hi
+        if self.fall_s > 0:
+            m = on & (flat > e2) & (flat < e3)
+            out[m] = hi + (lo - hi) * (flat[m] - e2[m]) / self.fall_s
+        return out.reshape(t.shape)
 
     def jumps_s(self, stop_s: float) -> List[float]:
-        offsets = ([0.0] if self.rise_s == 0.0 else []) + (
-            [self.rise_s + self.width_s] if self.fall_s == 0.0 else [])
-        if not offsets or self.level1 == self.level2:
+        if self.level1 == self.level2 or (self.rise_s > 0 and self.fall_s > 0):
             return []
         if self.period_s is None:
-            starts = np.array([self.delay_s])
+            k = np.zeros(1)
         else:
-            n = max(0, int(math.ceil((stop_s - self.delay_s) / self.period_s)) + 1)
-            starts = self.delay_s + self.period_s * np.arange(n)
-        return _in_run((starts[:, None] + np.array(offsets)[None, :]).ravel().tolist(), stop_s)
+            k = np.arange(max(0, int(math.ceil((stop_s - self.delay_s) / self.period_s)) + 1), dtype=float)
+        e0, _, e2, _ = self._edges(self._start(k))
+        times = (e0.tolist() if self.rise_s == 0 else []) + (e2.tolist() if self.fall_s == 0 else [])
+        return _in_run(times, stop_s)
 
     def problems(self) -> List[str]:
         out = (_finite_field(self.level1, "level1") + _finite_field(self.level2, "level2")
@@ -200,13 +214,13 @@ class Pwl:
     levels: Tuple[float, ...]
 
     def __post_init__(self):
-        object.__setattr__(self, "times_s", tuple(float(x) for x in self.times_s))
-        object.__setattr__(self, "levels", tuple(float(x) for x in self.levels))
+        object.__setattr__(self, "times_s", tuple(self.times_s))
+        object.__setattr__(self, "levels", tuple(self.levels))
 
     def at(self, t_s) -> np.ndarray:
         t = np.asarray(t_s, dtype=float)
         flat = t.ravel()
-        ts, ls = np.array(self.times_s), np.array(self.levels)
+        ts, ls = np.array(self.times_s, dtype=float), np.array(self.levels, dtype=float)
         idx = np.searchsorted(ts, flat, side="left")       # first point at or after t
         out = np.empty(flat.shape)
         lo, hi = idx == 0, idx == len(ts)
@@ -407,7 +421,7 @@ def _validate(c: Circuit) -> List[str]:
             if t not in known:
                 problems.append(f"element {name!r} refers to unknown node {t!r}")
                 structural = True
-        if len(set(terms)) < len(terms):
+        if len(terms) == 2 and terms[0] == terms[1]:   # wider elements check their own (problems())
             problems.append(f"element {name!r} has both terminals on node {terms[0]!r}")
         problems.extend(f"element {name!r}: {p}" for p in e.problems())
     for p in c.probes:

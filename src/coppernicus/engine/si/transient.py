@@ -38,17 +38,28 @@ EMTP's critical damping adjustment takes BE half steps after switchings (Marti &
 Power Systems 4(2), 1989):
 
 * A jump is a time where a source's VALUE is discontinuous: an ideal step or pulse edge (zero
-  rise or fall time), a PWL with two points at one time (each waveform lists its own; devices may
-  add theirs). The interval (t_k, t_k+1] with t_k <= t_j < t_k+1 is integrated by
-  :data:`BE_SUBSTEPS` = 16 backward-Euler sub-steps of h/16 instead of one trapezoidal step; when
-  t_j is not on the grid (more than 1e-9·h after t_k) the next interval is too, so a jump near an
-  interval's end still gets 16 damping sub-steps.
+  rise or fall time), a PWL with two points at one time (each waveform lists its own, from the
+  same float expressions its values use; devices may add theirs).
+* Where a jump t_j is taken: on the sub-grid T(i) = k·h + j·h/16. Within 1e-9·h (+ 4 ulp of t_j) of
+  a sub-grid time T(i), on either side, it is taken AT T(i): the solve at T(i) samples the source's
+  value before the jump (left limit) whatever the float rounding. Otherwise it lies inside the
+  sub-step (T(i), T(i+1)], and that sub-step samples the source's exact mean over it in place of
+  its end value, so the jump acts for the right part of the sub-step (not h/16 early).
+* From the sub-step that holds the jump, :data:`BE_SUBSTEPS` = 16 backward-Euler sub-steps of h/16
+  follow; the grid intervals they touch are sub-stepped, their other sub-steps by the trapezoidal
+  rule at h/16. A jump on the grid gives exactly one interval of 16 BE sub-steps; one between grid
+  points gives two intervals (trapezoidal h/16 before the jump's sub-step and after the 16th BE
+  one). Every jump thus gets the same 16 damping sub-steps and the run stays second order wherever
+  the jump falls (RC 50 Ω / 10 pF, step 0.35·h past a grid point: errors 0.96–1.00× the on-grid
+  run's, orders 1.96–2.04; a decimal-time periodic ideal pulse: orders 2.00).
 * Slope changes (ramp corners, every PWL point, finite-rise edges) are NOT damped: the trapezoidal
   rule integrates through them (coordinator ruling 2026-12-02), at the grid times (no step is moved
   onto a corner, which would need another factorized matrix). A corner between grid points makes
   that step's local error O(h²) instead of O(h³); with a fixed number of corners the run stays
-  second order, and a dense table (an IBIS waveform) costs no extra solves and keeps the
-  trapezoidal rule's accuracy. Limitation: in a stiff path (h/τ > 2) the jump in slope leaves an
+  second order with a constant that depends on where each corner falls in its step (RC 50 Ω /
+  10 pF, ramp with both corners off the grid: max error 2.2e-4 V at h = RC/100, 9× the on-grid
+  corners' 2.5e-5 V; successive orders 1.50, 2.45, 2.43, overall 2.13), and a dense table (an
+  IBIS waveform) costs no extra solves. Limitation: in a stiff path (h/τ > 2) the jump in slope leaves an
   undamped alternation of the size of the change in the stiff branch's current, decaying by
   |(2 − h/τ)/(2 + h/τ)| per step: a 1 V ramp over 100 ps through 1 mΩ into 10 pF at h = 1 ps
   (C·Δ(dv/dt) = 0.1 A) shows ±0.09 A after its end corner, decaying ×0.96 per step.
@@ -60,13 +71,19 @@ Power Systems 4(2), 1989):
   in sign as it decays (1 V on 10 pF through 1 mΩ at h = 1 ps: factor −0.961 per step). The
   result warns whenever initial conditions are given.
 * Why 16 sub-steps of h/16 (scalar checks of these recurrences): the local BE error over the interval
-  is h²/(2·16)·|v''|, a sixteenth of one BE step of h, so a fixed number of BE intervals keeps the
+  is h²/(2·16)·|v''|, a sixteenth of one BE step of h, so a fixed number of jumps keeps the
   run second order; a stiff mode with h/τ = 100 is damped by (1 + 100/16)^-16 = 1.7e-14 before
   trapezoidal resumes (one BE step of h: 1e-2; two of h/2: 3.8e-4). Limitation: for
   2 < h/τ < ~30 the residual left after the sub-steps still alternates while it decays by
   |(2 − h/τ)/(2 + h/τ)| per step; a smaller h removes it.
-* Costs: a second constant matrix (BE at h/16), factorized once when the first BE interval comes;
-  16 solves per BE interval. ``be_substeps=0`` disables BE (pure trapezoidal; for verification).
+* Costs: up to two more constant matrices (BE at h/16; trapezoidal at h/16 when a jump falls off
+  the grid), each factorized once, before the step loop, when the run needs it; 16 solves per
+  sub-stepped interval. ``be_substeps=0`` disables BE (pure trapezoidal, for verification: a jump
+  between grid times then acts from the next grid time).
+* Jumps are static: a device lists its own (``jumps_s``) before the run and cannot see the
+  others. A jump that ARRIVES through a delayed element (an ideal step reaching a stiff load
+  through a line, at t_j + n·delay) is therefore integrated by the trapezoidal rule, undamped;
+  whether a line propagates jump times is task 0.1b's decision.
 
 Initial state
 -------------
@@ -85,7 +102,7 @@ Time grid
 ---------
 Outputs at t_k = k·h (computed as k·h, never accumulated), k = 0 … N with
 N = ceil(stop_s/h − 1e-9); a stop that is not a multiple of h is rounded up, with a warning.
-BE sub-steps fall between grid points (t_k + j·h/16) and are not recorded.
+Sub-steps fall between grid points (t_k + j·h/16, computed as (k + j/16)·h) and are not recorded.
 
 Element interface (how later element types plug in without touching the step loop)
 ---------------------------------------------------------------------------------
@@ -107,7 +124,7 @@ so per-step work is vectorised per type and never one Python call per element. A
   value the device imposes jumps (none for a continuous time-scaled IBIS table k(t));
 * ``rhs(b, t_s, kind)`` and ``commit(x, t_s, on_grid)`` for history that is not a linear map of the
   previous solution (``has_step_hooks = True``): ``rhs`` adds the step's history terms for the solve
-  at ``t_s``, which is a grid time or a BE sub-step time BETWEEN grid points; ``commit`` follows every
+  at ``t_s``, which is a grid time or a sub-step time BETWEEN grid points; ``commit`` follows every
   solve, the operating point included (t = 0, ``on_grid`` True), sub-steps with ``on_grid`` False.
   A delayed-history element (Branin MoC line, modal MTL) therefore records samples with their
   times in ``commit`` and evaluates its history at the arbitrary time ``t_s − delay`` in ``rhs`` by
@@ -151,7 +168,7 @@ from coppernicus.engine.si.circuit import (
 )
 from coppernicus.engine.solve import Cancelled
 
-BE_SUBSTEPS = 16          # backward-Euler sub-steps of h/16 per BE interval (module docstring)
+BE_SUBSTEPS = 16          # backward-Euler sub-steps of h/16 after each jump (module docstring)
 GRID_TOL = 1e-9           # a jump within GRID_TOL·h after a grid time is on the grid
 
 
@@ -166,11 +183,13 @@ class StepKind:
 
 @dataclass(frozen=True)
 class Excitation:
-    """A known time function entering the right-hand side: ``b[rows] += coeffs · wave(t)``."""
+    """A known time function entering the right-hand side: ``b[rows] += coeffs · wave(t)``;
+    ``name`` the element it belongs to (for warnings)."""
 
     rows: np.ndarray
     coeffs: np.ndarray
     wave: Waveform
+    name: str = ""
 
 
 @dataclass(frozen=True)
@@ -381,7 +400,8 @@ class VoltageSourceDevice(_TwoTerminal):
         a.add(self.k, self.ib, -1.0)
 
     def excitations(self):
-        return [Excitation(np.array([k]), np.array([1.0]), e.wave) for k, e in zip(self.k, self.elements)]
+        return [Excitation(np.array([k]), np.array([1.0]), e.wave, e.name)
+                for k, e in zip(self.k, self.elements)]
 
     def dc_paths(self):
         return [DcPath(e.name, e.p, e.n, True) for e in self.elements]
@@ -396,7 +416,7 @@ class CurrentSourceDevice(_TwoTerminal):
 
     def excitations(self):
         # current p → n through the source: it leaves node p and enters node n
-        return [Excitation(np.array([p, n]), np.array([-1.0, 1.0]), e.wave)
+        return [Excitation(np.array([p, n]), np.array([-1.0, 1.0]), e.wave, e.name)
                 for p, n, e in zip(self.ia, self.ib, self.elements)]
 
     def imposed_currents(self):
@@ -423,7 +443,8 @@ class TransientResult:
     """Waveforms on the grid ``times_s`` (k·h): ``node_voltages_v`` per probe, ``source_currents_a``
     per source (SPICE sign: positive into the + terminal through the source; a current source's is
     its waveform). Run facts: ``step_s`` h, ``end_s`` the last time, ``be_substeps``,
-    ``be_intervals`` (intervals integrated by BE), ``jumps_s`` (the value jumps in the run),
+    ``be_intervals`` (grid intervals sub-stepped for a jump's BE damping), ``jumps_s`` (the value
+    jumps in the run),
     ``n_factorizations`` (LU factorizations, the operating point included), ``n_solves`` (time-step
     solves); ``assumptions`` and ``warnings`` as data."""
 
@@ -447,7 +468,7 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
              check_every_steps: int = 1000) -> TransientResult:
     """Transient of ``circuit`` from t = 0 to ``stop_s`` at the fixed step ``step_s`` (both in s).
 
-    ``be_substeps``: backward-Euler sub-steps per BE interval (default :data:`BE_SUBSTEPS`; 0 =
+    ``be_substeps``: backward-Euler sub-steps after each jump (default :data:`BE_SUBSTEPS`; 0 =
     pure trapezoidal, for verification). Every ``check_every_steps`` grid steps ``cancel()`` is
     called (True raises :class:`coppernicus.engine.solve.Cancelled`) and ``progress(fraction)``
     gets the fraction of steps done (1.0 at the end). Raises :class:`CircuitError` naming the
@@ -469,17 +490,17 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     excitations = [x for d in devices for x in d.excitations()]
     b_src = _excitation_matrix(excitations, n)
 
-    # ---- value jumps and the step schedule
-    found = {t for x in excitations for t in x.wave.jumps_s(end)}
-    found |= {t for d in devices for t in d.jumps_s(end) if 0.0 <= t < end}
-    jumps = tuple(sorted(found))
-    be = _be_intervals(jumps, h, n_steps) if m > 0 else np.zeros(n_steps, dtype=bool)
-    counts = np.where(be, m, 1)
-    interval = np.repeat(np.arange(n_steps), counts)
-    j = np.arange(int(counts.sum())) - np.repeat(np.cumsum(counts) - counts, counts)
-    frac = np.where(np.repeat(be, counts), (j + 1) / max(m, 1), 1.0)
-    solve_times = (interval + frac) * h                    # BE sub-steps, then (k + 1)·h exactly
-    s_all = np.stack([x.wave.at(solve_times) for x in excitations], axis=1) if excitations else None
+    # ---- value jumps and the step plan
+    owned = [(t, j) for j, x in enumerate(excitations) for t in x.wave.jumps_s(end)]
+    owned += [(t, None) for d in devices for t in d.jumps_s(end) if 0.0 <= t < end]
+    jumps = tuple(sorted({t for t, _ in owned}))
+    plan = _plan(owned, excitations, h, n_steps, m)
+    s_all = None
+    if excitations:
+        s_all = np.stack([x.wave.at(plan.times) for x in excitations], axis=1)
+        for point, j, value in plan.overrides:
+            if point >= 0:
+                s_all[point, j] = value
 
     # ---- initial operating point
     _check_operating_point(circuit, devices)
@@ -487,7 +508,11 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     for d in devices:
         d.stamp_dc(a_dc, b_dc)
     if excitations:
-        b_dc += b_src @ np.array([float(x.wave.at(np.array([0.0]))[0]) for x in excitations])
+        s0 = np.array([float(x.wave.at(np.array([0.0]))[0]) for x in excitations])
+        for point, j, value in plan.overrides:
+            if point < 0:                                  # a jump taken at t = 0: value before it
+                s0[j] = value
+        b_dc += b_src @ s0
     x = _factor(a_dc.matrix(n), "the initial operating point").solve(b_dc)
     n_fact = 1
     hooked = [d for d in devices if d.has_step_hooks]
@@ -501,13 +526,12 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
             d.stamp(kind, a, hist)
         return _factor(a.matrix(n), f"the {kind.method} step matrix"), hist.matrix(n)
 
-    trap = StepKind("trap", h)
-    lu_tr, h_tr = system(trap)
-    n_fact += 1
-    be_kind = StepKind("be", h / m) if m > 0 else None
-    lu_be = h_be = None
-    if be.any():
-        lu_be, h_be = system(be_kind)
+    kinds = {0: StepKind("trap", h)}
+    if m > 0:
+        kinds.update({1: StepKind("be", h / m), 2: StepKind("trap", h / m)})
+    systems = {}
+    for kid in sorted(set(plan.kinds.tolist())):
+        systems[kid] = system(kinds[kid]) + (kinds[kid],)
         n_fact += 1
 
     # ---- recorded quantities
@@ -528,29 +552,26 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     rec[:, 0] = x[rec_idx_arr]
 
     # ---- the step loop
-    p = 0
-    for k in range(n_steps):
-        if be[k]:
-            lu, hist, kind, sub = lu_be, h_be, be_kind, m
-        else:
-            lu, hist, kind, sub = lu_tr, h_tr, trap, 1
-        for jj in range(sub):
-            t = solve_times[p]
-            b = hist @ x
-            if s_all is not None:
-                b += b_src @ s_all[p]
-            for d in hooked:
-                d.rhs(b, t, kind)
-            x = lu.solve(b)
-            for d in hooked:
-                d.commit(x, t, jj == sub - 1)
-            p += 1
-        rec[:, k + 1] = x[rec_idx_arr]
-        if (k + 1) % check_every_steps == 0:
-            if cancel is not None and cancel():
-                raise Cancelled(f"transient cancelled at t = {(k + 1) * h:.6g} s")
-            if progress is not None:
-                progress((k + 1) / n_steps)
+    k = 0
+    for p, (kid, t, on_grid) in enumerate(zip(plan.kinds.tolist(), plan.times.tolist(),
+                                              plan.on_grid.tolist())):
+        lu, hist, kind = systems[kid]
+        b = hist @ x
+        if s_all is not None:
+            b += b_src @ s_all[p]
+        for d in hooked:
+            d.rhs(b, t, kind)
+        x = lu.solve(b)
+        for d in hooked:
+            d.commit(x, t, on_grid)
+        if on_grid:
+            k += 1
+            rec[:, k] = x[rec_idx_arr]
+            if k % check_every_steps == 0:
+                if cancel is not None and cancel():
+                    raise Cancelled(f"transient cancelled at t = {k * h:.6g} s")
+                if progress is not None:
+                    progress(k / n_steps)
     if progress is not None and n_steps % check_every_steps != 0:
         progress(1.0)
 
@@ -566,16 +587,19 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     for d in devices:
         for name, wave in d.imposed_currents().items():
             currents[name] = wave.at(times)
-    n_be = int(be.sum())
     assumptions = [
         "initial state: the DC operating point at t = 0 (capacitors open, inductors short, every "
         "source at its t = 0 value; at a jump the value before it)",
-        f"integration: trapezoidal at the fixed step h = {h:.6g} s; backward-Euler damping by "
-        f"{m} sub-steps of h/{m} over each interval containing a source value jump (and the next "
-        f"one when the jump is off the grid): {n_be} interval(s); slope changes (ramp corners, PWL "
-        f"points) are integrated by the trapezoidal rule, undamped, at the grid times" if m > 0 else
+        f"integration: trapezoidal at the fixed step h = {h:.6g} s; each source value jump starts "
+        f"{m} backward-Euler sub-steps of h/{m} at the sub-step that holds it, and trapezoidal "
+        f"sub-steps of h/{m} fill the rest of the intervals those touch ({plan.be_intervals} "
+        f"interval(s)); slope changes (ramp corners, PWL points) are integrated by the trapezoidal "
+        f"rule, undamped, at the grid times" if m > 0 else
         f"integration: trapezoidal at the fixed step h = {h:.6g} s, backward-Euler damping off",
-        "source waveforms sampled at the solve times; ideal jumps are left-continuous",
+        "source waveforms sampled at the solve times; ideal jumps are left-continuous; a jump within "
+        "1e-9·h of a grid or sub-step time is taken at that time (the value before it is sampled "
+        f"there); {plan.inside} jump(s) between sub-step times enter the sub-step holding them as the "
+        "source's mean over it",
     ]
     given = [ic for d in devices for ic in d.initial_conditions()]
     if given:
@@ -591,11 +615,19 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
         warnings.append(f"stop_s {stop:.6g} s is not a multiple of h: the run ends at {end:.6g} s")
     if m == 0:
         warnings.append("backward-Euler damping disabled (be_substeps = 0): trapezoidal ringing "
-                        "after discontinuities is not damped")
+                        "after discontinuities is not damped, and a jump between grid times is "
+                        "applied at the next grid time")
+    for x_ in excitations:
+        before, at0 = x_.wave.at(np.array([-h, 0.0]))
+        if before != at0:
+            warnings.append(f"source {x_.name!r} changes before t = 0 (its value at -h differs from "
+                            f"its t = 0 value): the run starts from the DC operating point at its "
+                            f"t = 0 value as if it had been constant before; a ramp in progress at "
+                            f"t = 0 is a slope corner there, undamped")
     return TransientResult(
         times_s=times, node_voltages_v=volts, source_currents_a=currents, step_s=h, end_s=end,
-        be_substeps=m, be_intervals=n_be, jumps_s=jumps, n_factorizations=n_fact,
-        n_solves=p, assumptions=assumptions, warnings=warnings)
+        be_substeps=m, be_intervals=plan.be_intervals, jumps_s=jumps, n_factorizations=n_fact,
+        n_solves=len(plan.times), assumptions=assumptions, warnings=warnings)
 
 
 # ---------------------------------------------------------------------------------------- helpers
@@ -641,25 +673,102 @@ def _excitation_matrix(excitations: List[Excitation], n: int) -> sp.csr_matrix:
                          shape=(n, len(excitations))).tocsr()
 
 
-def _be_intervals(jumps: Sequence[float], h: float, n_steps: int) -> np.ndarray:
-    """Intervals k (t_k, t_k+1] integrated by BE: the one with t_k <= t_b < t_k+1 for each jump,
-    and the next one when t_b is more than GRID_TOL·h after t_k. Grid times are k·h exactly as the
-    sources are sampled, so the interval that sees a jump is the one marked."""
-    be = np.zeros(n_steps, dtype=bool)
-    for tb in jumps:
-        if not 0.0 <= tb < n_steps * h:
+@dataclass
+class _Plan:
+    """The solves of a run: ``times`` (s), ``kinds`` (0 trapezoidal at h, 1 BE at h/m, 2 trapezoidal
+    at h/m), ``on_grid``; source ``overrides`` (point index, −1 = the operating point; excitation
+    index; value); ``be_intervals`` grid intervals sub-stepped; ``inside`` jumps between sub-step
+    times."""
+
+    times: np.ndarray
+    kinds: np.ndarray
+    on_grid: np.ndarray
+    overrides: List[Tuple[int, int, float]]
+    be_intervals: int
+    inside: int
+
+
+def _plan(owned: Sequence[Tuple[float, Optional[int]]], excitations: Sequence[Excitation], h: float,
+          n_steps: int, m: int) -> _Plan:
+    """Place every value jump (module docstring, "Backward-Euler policy").
+
+    Times live on the sub-grid T(i) = (i // M + (i % M)/M)·h, M = max(m, 1) (grid times are k·h
+    exactly). A jump within GRID_TOL·h (+ 4 ulp of its time) of a sub-grid time T(i) is taken at T(i):
+    the solve at T(i) samples the value before the jump (``at(t_j)``, left-continuous) whatever
+    the float rounding, and BE starts with sub-step i. Otherwise the jump lies inside sub-step i
+    (T(i) < t_j < T(i+1)), BE starts with it, and that sub-step samples the source's exact mean
+    over it (piecewise, cut at the source's jumps) instead of its end value: the jump then acts for
+    the right part of the sub-step. M BE sub-steps follow from the jump's; the intervals they touch
+    are sub-stepped, their other sub-steps trapezoidal at h/M."""
+    mm = max(m, 1)
+
+    def sub_time(i):
+        i = np.asarray(i)
+        return (i // mm + (i % mm) / mm) * h
+
+    n_sub = n_steps * mm
+    be_sub = np.zeros(n_sub, dtype=bool)
+    snapped: List[Tuple[int, Optional[int], float]] = []
+    inside: List[Tuple[int, Optional[int]]] = []
+    for t_j, owner in owned:
+        if not 0.0 <= t_j < n_steps * h:
             continue
-        k = int(math.floor(tb / h))
-        while k > 0 and k * h > tb:
-            k -= 1
-        while (k + 1) * h <= tb:
-            k += 1
-        if k >= n_steps:
-            continue
-        be[k] = True
-        if tb - k * h > GRID_TOL * h and k + 1 < n_steps:
-            be[k + 1] = True
-    return be
+        tol = GRID_TOL * h + 4 * float(np.spacing(t_j))
+        i = int(round(t_j / (h / mm)))
+        if abs(t_j - float(sub_time(i))) <= tol:
+            snapped.append((i, owner, t_j))
+        else:
+            i = int(math.floor(t_j / (h / mm)))
+            while i > 0 and float(sub_time(i)) > t_j:
+                i -= 1
+            while float(sub_time(i + 1)) <= t_j:
+                i += 1
+            if m > 0:
+                inside.append((i, owner))
+        if m > 0 and i < n_sub:
+            be_sub[i:i + mm] = True
+    sub = be_sub.reshape(n_steps, mm).any(axis=1) if m > 0 else np.zeros(n_steps, dtype=bool)
+    counts = np.where(sub, mm, 1)
+    k_of = np.repeat(np.arange(n_steps), counts)
+    offset = np.arange(int(counts.sum())) - np.repeat(np.cumsum(counts) - counts, counts)
+    in_sub = np.repeat(sub, counts)
+    end_sub = np.where(in_sub, k_of * mm + offset + 1, (k_of + 1) * mm)
+    kinds = np.where(in_sub, np.where(be_sub[end_sub - 1], 1, 2), 0)
+    plan = _Plan(times=sub_time(end_sub).astype(float), kinds=kinds, on_grid=end_sub % mm == 0,
+                 overrides=[], be_intervals=int(sub.sum()), inside=len(inside))
+
+    def point(i: int) -> Optional[int]:                   # the solve ending at sub-grid time i
+        if i == 0:
+            return -1
+        p = int(np.searchsorted(end_sub, i))
+        return p if p < len(end_sub) and end_sub[p] == i else None
+
+    for i, owner, t_j in snapped:
+        p = point(i)
+        if owner is not None and p is not None:
+            plan.overrides.append((p, owner, float(excitations[owner].wave.at(np.array([t_j]))[0])))
+    by_exc = {}
+    for t_j, owner in owned:
+        if owner is not None:
+            by_exc.setdefault(owner, []).append(t_j)
+    for i, owner in dict.fromkeys(inside):
+        p = point(i + 1)
+        if owner is not None and p is not None:
+            a, b = float(sub_time(i)), float(sub_time(i + 1))
+            plan.overrides.append((p, owner, _mean(excitations[owner].wave, a, b, by_exc[owner])))
+    return plan
+
+
+def _mean(wave: Waveform, a: float, b: float, jumps: Sequence[float]) -> float:
+    """Mean of ``wave`` over (a, b], cut at its jumps inside: per piece the trapezoid of its right
+    limit at the start and its (left-continuous) value at the end; exact for piecewise-linear
+    pieces."""
+    pts = [a] + sorted(t for t in set(jumps) if a < t < b) + [b]
+    total = 0.0
+    for p, q in zip(pts, pts[1:]):
+        lv, rv = wave.at(np.array([np.nextafter(p, np.inf), q]))
+        total += (q - p) * (lv + rv) / 2.0
+    return total / (b - a)
 
 
 def _factor(a: sp.csr_matrix, what: str):
@@ -691,7 +800,8 @@ def _check_operating_point(circuit: Circuit, devices: Sequence[Device]) -> None:
             loop = members[ra] + [pth.element]
             raise CircuitError(
                 f"the initial operating point is singular: {pth.element!r} closes a loop of branches "
-                f"that fix a voltage at DC ({', '.join(loop)}): voltage sources, inductors without "
+                f"that fix a voltage at DC (the loop is among: {', '.join(loop)}): voltage sources, "
+                f"inductors without "
                 f"an initial current (shorts at DC) and capacitors with an initial voltage; give "
                 f"an inductor an initial current i0_a, or remove a capacitor's v0_v")
         parent[ra] = rb
