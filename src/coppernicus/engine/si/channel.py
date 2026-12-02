@@ -53,23 +53,26 @@ Rules (each also returned in ``assumptions``)
     the copper is drawn in. A block is a GENUINE loop, two distinct routes and an ambiguity
     (coordinator's amended ruling), when (i) its copper on one layer alone (each track or arc
     piece at half its width, and the copper of the pads and vias on it there) leaves a hole that
-    the net's copper on that layer does not fill, at least 2 x the contact tolerance across (1 µm
-    eroded away leaves nothing), or (ii) it joins layers through vias or plated pads and two or
-    more layers each carry its track or arc copper outside the copper of those joining items
-    (routed lines in parallel, e.g. a route duplicated on F.Cu and B.Cu). Otherwise it is
+    the net's graph copper (tracks, pads, vias; not zones) on that layer does not fill, at least
+    2 µm across (:data:`LOOP_MIN_HOLE_MM`: 1 µm eroded away from each side leaves nothing), or
+    (ii) it joins layers through vias or plated pads and two or more layers each carry its track
+    or arc copper outside the copper of those joining items, at least 2 µm across too (routed
+    lines in parallel, e.g. a route duplicated on F.Cu and B.Cu). Otherwise it is
     REDUNDANT COPPER (info, not an ambiguity), copper on copper: collinear tracks lying on each
     other, a hairpin whose arms overlap, two vias drilled on one spot or inside one pad on each
     side. Copper outlines: pieces and vias are buffered as polygons circumscribing their
     exact round ends and arcs, so they hold the exact copper (over by 0.12 % of the half width,
     plus under 2e-5 of an arc's radius); a pad is its polygon with holes filled.
     Reference nets (A9). Per copper layer of the stackup, top to bottom: the nets
-    ``classify_nets`` calls ground or power whose copper on that layer (zones, tracks, pads, vias)
-    lies within ``window_mm`` (default 3 mm) of the channel's copper seen from above, the
+    ``classify_nets`` calls ground or power whose copper on that layer (filled zones, tracks,
+    pads, vias) lies within ``window_mm`` of the channel's copper seen from above, the
     channel's own nets excluded, ordered by overlapping length (the length of the channel's
     centre-lines within ``window_mm`` of that copper); a seed only, never used before the user
     confirms it. A layer with none is an info issue. Zones of nets the seed calls signals within
-    the window are listed in an info issue, not proposed. Which copper lies under which part of
-    the line is for the sections (task 1.4).
+    the window are listed in an info issue, not proposed. The default ``window_mm`` is the largest
+    :func:`~coppernicus.engine.si.stackup.default_window_mm` (30 x h_near, the sections' coupling
+    window, task 1.4) over the layers the channel's copper is on: the widest window proposes more
+    candidates, never fewer. Which copper lies under which part of the line is for the sections.
     Topology issues of each channel net are passed on, the net named: as warnings, except
     ``zero_length`` (info), ``loop`` (classified above) and ``islands``: an ERROR when no one
     piece of the net's copper holds all its pins (the channel is broken), else a warning (copper
@@ -94,6 +97,7 @@ from shapely.geometry import LineString, Point, Polygon
 
 from coppernicus.engine.board import Board, EngineError
 from coppernicus.engine.kicad_fields import value_farads
+from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR, default_window_mm
 from coppernicus.engine.si.topology import (
     BARREL_KINDS,
     ISLANDS,
@@ -136,7 +140,7 @@ CHAIN_NETS = 3                             # more nets than this: confirm each c
 # suffix after (AVDD, DVDD_1V8, VCCIO); or a voltage (+3V3, 3V3, +5V, 1V8, -12V, +3.3V, 3V3_A).
 SUPPLY_NAME = re.compile(r"^(?:[+\-]?[ADP]?V(?:CC|DD|EE|SS|IO|BAT|REF|IN)\w*"
                          r"|[+\-]?\d+(?:[.,]\d+)?V\d*(?:[_.\-]\w*)?)$", re.IGNORECASE)
-REFERENCE_WINDOW_MM = 3.0                  # reference copper this near the channel's, seen from above
+LOOP_MIN_HOLE_MM = 2e-3                    # a loop's hole (or routed sliver) this wide or more counts
 
 # Part kinds and roles
 RESISTOR, CAPACITOR, INDUCTOR, FERRITE_BEAD = "resistor", "capacitor", "inductor", "ferrite_bead"
@@ -245,7 +249,7 @@ class ChannelProposal:
     references: Tuple[LayerReferences, ...]     # per copper layer, top to bottom
     issues: Tuple[ChannelIssue, ...]            # errors first, then ambiguities, warnings, info
     assumptions: Tuple[str, ...]
-    reference_window_mm: float = REFERENCE_WINDOW_MM     # the window the references were found in
+    reference_window_mm: float                           # the window the references were found in
     graphs: Tuple[NetGraph, ...] = field(default=())     # each net's graph, as ``nets``
 
     @property
@@ -275,7 +279,9 @@ ASSUMPTIONS = (
     "power_out) would be one more sign, but KiPI's board model carries no pin types. Into any other "
     "net the part is a series part and the channel goes on; a channel of more than "
     f"{CHAIN_NETS} nets is an info issue (confirm each crossing). Every other pin on a channel net "
-    "is an endpoint, a candidate driver or receiver: the board gives no pin directions.",
+    "is an endpoint, a candidate driver or receiver: the board gives no pin directions. A 2-pin "
+    "part of another kind (not R, C, L or FB) between two nets that are not rails stops the "
+    "channel at its pin (an info issue).",
     "Teardrops, as written by KiCad (name $teardrop…$ / attr teardrop), are left out of everything "
     "here: the seed (classify_nets) is computed on the board without them, and they count for "
     "neither the stop rule, nor the reference nets, nor the loops. KiPI's zones carry no "
@@ -293,28 +299,32 @@ ASSUMPTIONS = (
     "Loops, per biconnected block of a net's graph (coordinator's amended ruling): a parallel path "
     "(two distinct routes, an ambiguity) when (i) the block's copper on one layer alone (pieces at "
     "half their width, pads' and vias' copper, outlines circumscribing the exact copper) leaves a "
-    f"hole at least {2 * TOLERANCE_MM:g} mm across that the net's copper on that layer does not "
-    "fill, or (ii) it joins layers through vias or plated pads and two or more layers each carry "
-    "its track or arc copper outside the copper of those joining items (e.g. a route duplicated "
-    "on F.Cu and B.Cu); otherwise redundant copper (copper on copper, not an ambiguity). Series "
-    "parts closing a cycle of nets are a parallel path too.",
+    f"hole at least {LOOP_MIN_HOLE_MM * 1e3:g} µm across that the net's graph copper (tracks, pads, "
+    "vias; not zones) on that layer does not fill, or (ii) it joins layers through vias or plated "
+    "pads and two or more layers each carry its track or arc copper outside the copper of those "
+    f"joining items, at least {LOOP_MIN_HOLE_MM * 1e3:g} µm across (e.g. a route duplicated on "
+    "F.Cu and B.Cu); otherwise redundant copper (copper on copper, not an ambiguity). Series parts "
+    "closing a cycle of nets are a parallel path too.",
     "Reference nets (A9): per copper layer, the nets classify_nets calls ground or power whose "
-    "copper there (zones, tracks, pads, vias) lies within window_mm (default "
-    f"{REFERENCE_WINDOW_MM:g} mm, KiPI's capacitive-coupling window; task 1.4's brief sets none) of "
-    "the channel's copper seen from above, the channel's own nets excluded, ordered by the length "
-    "of the channel's centre-lines within window_mm of that copper; a seed for the user to "
-    "confirm. A layer with none is an info issue. Zones of nets the seed calls signals within the "
+    "copper there (filled zones, tracks, pads, vias; a zone saved unfilled has no copper here) "
+    "lies within window_mm of the channel's copper seen from above, the channel's own nets "
+    "excluded, ordered by the length of the channel's centre-lines within window_mm of that "
+    "copper; a seed for the user to confirm. window_mm defaults to the largest default_window_mm "
+    f"(engine/si/stackup: {DEFAULT_WINDOW_H_FACTOR} x h_near, the sections' coupling window) over "
+    "the layers the channel's copper is on: the widest window proposes more candidates, never "
+    "fewer. A layer with none is an info issue. Zones of nets the seed calls signals within the "
     "window are listed, not proposed.",
     "Topology issues of each channel net (engine/si/topology) are passed on with the net named: as "
     "warnings, except zero_length (info), loop (replaced by the classification above) and islands: "
-    "an error when no one piece of the net's copper holds all its pins (the channel is broken), "
-    "else a warning.",
+    "an error when no one piece of the net's copper holds all its pins (the channel is broken; or, "
+    "for a net with zone copper, its pins are joined only by its zone, which 0.6 does not model), "
+    "else a warning. Zone copper counts only filled (stop rule (b) too).",
 )
 
 
 def propose_channel(board: Union[Board, BoardSnapshot], net: Optional[str] = None,
                     driver: Optional[str] = None,
-                    window_mm: float = REFERENCE_WINDOW_MM) -> ChannelProposal:
+                    window_mm: Optional[float] = None) -> ChannelProposal:
     """The channel of ``net``, or of the net of the driver pin ``driver`` ("REF.PIN", e.g. "U3.F8"),
     through its 2-pin series parts (rules: module docstring); reference nets within ``window_mm``
     of its copper. Raises :class:`ChannelError` for a net or pin the board does not have, for both
@@ -323,9 +333,9 @@ def propose_channel(board: Union[Board, BoardSnapshot], net: Optional[str] = Non
     snap = board.snapshot if isinstance(board, Board) else board
     if (net is None) == (driver is None):
         raise ChannelError("Give a net or a driver pin (REF.PIN), not both")
-    if not window_mm > 0.0:
+    if window_mm is not None and not window_mm > 0.0:
         raise ChannelError(f"The reference window must be more than 0 mm, not {window_mm!r}")
-    return _Proposer(snap).propose(net, driver, float(window_mm))
+    return _Proposer(snap).propose(net, driver, None if window_mm is None else float(window_mm))
 
 
 # ---------------------------------------------------------------------- the walk
@@ -392,6 +402,10 @@ class _Proposer:
         # the stop rule's signs of a rail besides the seed's class
         self.pad_count = Counter(p.net for p in snap.pads if p.net)
         self.zone_nets = {z.net for z in snap.zones if z.net and any(z.filled.values())}
+        self.zone_names: Dict[str, List[str]] = {}
+        for z in snap.zones:
+            if z.net in self.zone_nets:
+                self.zone_names.setdefault(z.net, []).append(z.name or f"zone {z.id}")
         self.stops: Dict[str, Tuple[str, List[str], List[str]]] = {}    # net -> (from, reasons, refs)
 
     def _issue(self, kind, severity, message, net="", items=(), layer_id=None, xy=None):
@@ -399,7 +413,8 @@ class _Proposer:
                                         None if xy is None else float(xy[0]),
                                         None if xy is None else float(xy[1])))
 
-    def propose(self, net: Optional[str], driver: Optional[str], window_mm: float) -> ChannelProposal:
+    def propose(self, net: Optional[str], driver: Optional[str],
+                window_mm: Optional[float]) -> ChannelProposal:
         snap = self.snap
         if driver is not None:
             ref, dot, pin = driver.partition(".")
@@ -418,9 +433,10 @@ class _Proposer:
             if net not in snap.net_names():
                 raise ChannelError(f"No net named {net!r} on this board")
             start = net
-        if self.classes.get(start, "signal") != "signal":
-            self._issue(START_NOT_SIGNAL, WARNING, f"{start} is a {self.classes[start]} net by the seed "
-                        "(classify_nets, a name heuristic): proposed as a channel all the same", start)
+        reasons = self._rail_reasons(start)
+        if reasons:
+            self._issue(START_NOT_SIGNAL, WARNING, f"{start} looks like a rail ({'; '.join(reasons)}): "
+                        "proposed as a channel all the same", start)
 
         nets, series, shunt, endpoints, part_pins = self._walk(start)
         self._stop_issues()
@@ -434,8 +450,8 @@ class _Proposer:
         if driver is not None:
             ref, _, pin = driver.partition(".")
             if (ref, pin) in part_pins:
-                raise ChannelError(f"{driver} is a pin of {ref}, {part_pins[(ref, pin)]}: the driver is "
-                                   "a pin of the part that drives the channel")
+                raise ChannelError(f"{driver} is a pin of {ref}, {part_pins[(ref, pin)]}: pick the pin of "
+                                   f"the device that drives the channel, not a pin of {ref}")
             chosen = next((q for q in endpoints if (q.ref, q.pin, q.net) == (ref, pin, start)), None)
             if chosen is None:
                 raise ChannelError(f"{driver} is not a pin the channel of {start} can be driven from")
@@ -459,6 +475,8 @@ class _Proposer:
         for g in graphs:
             self._topology(g)
             self._loops(g)
+        if window_mm is None:
+            window_mm = self._default_window(graphs)
         references = self._references(graphs, window_mm)
         order = {s: k for k, s in enumerate(SEVERITIES)}
         issues = tuple(sorted(self.issues, key=lambda i: order[i.severity]))
@@ -650,9 +668,16 @@ class _Proposer:
                 # e.g. an unplated pad's other layer, without the channel being broken)
                 if not any(set(p) == every for p in pieces):
                     severity = ERROR
-                    message = (f"The pins of {g.net} are in {len(pieces)} pieces of copper not joined to "
-                               "each other: " + " | ".join("[" + ", ".join(p) + "]" for p in pieces)
-                               + ": the channel is broken there")
+                    where = " | ".join("[" + ", ".join(p) + "]" for p in pieces)
+                    zones = self.zone_names.get(g.net)
+                    if zones:
+                        message = (f"The pins of {g.net} are in {len(pieces)} pieces not joined by tracks, "
+                                   f"pads or vias: {where}. Its zone copper ({', '.join(zones)}), not "
+                                   "modelled in 0.6, may join them: the channel is blocked until tracks, "
+                                   "pads or vias do")
+                    else:
+                        message = (f"The pins of {g.net} are in {len(pieces)} pieces of copper not joined "
+                                   f"to each other: {where}: the channel is broken there")
                     items = tuple(dict.fromkeys(q for p in pieces for q in p))
             xy = None if i.x_mm is None else (i.x_mm, i.y_mm)
             self._issue(i.kind, severity, message, g.net, items, i.layer_id, xy)
@@ -725,7 +750,7 @@ class _Proposer:
         copper = shapely.union_all(parts)
         filled = shapely.union_all([Polygon(p.exterior) for p in _polygons(copper)])
         holes = filled.difference(copper).difference(net_copper)
-        return not holes.buffer(-TOLERANCE_MM).is_empty
+        return _wide_enough(holes)
 
     def _routed_layers(self, g: NetGraph, block: Sequence[Edge], joining: set) -> int:
         """How many layers carry the block's track or arc copper outside the copper of its joining
@@ -737,7 +762,7 @@ class _Proposer:
             cover = [c for n in sorted(joining)
                      if g.nodes[n].layer_id == lid and (c := self._node_copper(g, n)) is not None]
             outside = pieces.difference(shapely.union_all(cover)) if cover else pieces
-            count += not outside.buffer(-TOLERANCE_MM).is_empty
+            count += _wide_enough(outside)
         return count
 
     def _net_copper(self, g: NetGraph, lid: int):
@@ -760,6 +785,21 @@ class _Proposer:
         return None
 
     # ------------------------------------------------------------------ reference nets
+    def _default_window(self, graphs: Sequence[NetGraph]) -> float:
+        """The largest default_window_mm (engine/si/stackup) over the layers the channel's copper
+        is on: the widest window proposes more candidates, never fewer."""
+        layers = {node.layer_id for g in graphs for node in g.nodes}
+        layers |= {e.layer_id for g in graphs for e in g.edges if e.kind in TRACK_KINDS}
+        windows = []
+        for lid in sorted(layers):
+            try:
+                windows.append(default_window_mm(self.snap, lid))
+            except EngineError:
+                continue                                   # no dielectric next to it: no window
+        if not windows:
+            raise ChannelError("No dielectric next to any layer of the channel: give window_mm")
+        return max(windows)
+
     def _references(self, graphs: Sequence[NetGraph], window_mm: float) -> Tuple[LayerReferences, ...]:
         """Per copper layer, the ground/power nets whose copper there lies within ``window_mm`` of
         the channel's copper seen from above, the longest overlap first."""
@@ -856,6 +896,12 @@ class _Proposer:
 
 def _polygons(geom) -> List[Polygon]:
     return [g for g in getattr(geom, "geoms", [geom]) if g.geom_type == "Polygon" and not g.is_empty]
+
+
+def _wide_enough(geom) -> bool:
+    """Whether ``geom`` (holes, or routed copper outside the joining items) is at least
+    LOOP_MIN_HOLE_MM across somewhere: half of it eroded from each side leaves something."""
+    return not geom.buffer(-LOOP_MIN_HOLE_MM / 2.0).is_empty
 
 
 def _is_teardrop(z) -> bool:

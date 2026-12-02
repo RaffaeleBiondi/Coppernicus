@@ -8,10 +8,12 @@ ambiguity listing them, nothing chosen; reference nets are seeded per layer, unc
 """
 
 import dataclasses
+import math
 
 import pytest
 from shapely.geometry import box
 
+from coppernicus.engine.board import Board
 from coppernicus.engine.si import channel
 from coppernicus.engine.si.channel import (
     AMBIGUITY,
@@ -26,12 +28,14 @@ from coppernicus.engine.si.topology import COINCIDENT_XY, ISLANDS, LOOP, OVERLAP
 from coppernicus.engine.synthetic import (
     IN1,
     IN2,
+    OZ1,
     B,
     F,
     SeriesR,
     SiLine,
     SyntheticBoard,
     TBranch,
+    four_layer_stackup,
     layer_change_board,
     microstrip_board,
     series_r_board,
@@ -41,7 +45,7 @@ from coppernicus.engine.synthetic import (
     trap_board,
 )
 
-REL = 1e-12             # parsed values: exact up to float rounding
+REL = 1e-9              # parsed values: exact up to float rounding (GC9's floor)
 
 
 def kinds(p: ChannelProposal, severity=None):
@@ -296,8 +300,8 @@ def _route_on_two_layers(gap):
 
 
 def test_two_vias_joined_by_separate_tracks_on_f_and_b_with_a_gap_are_a_parallel_path():
-    """Ruling 6: seen from above the two routes enclose a hole (2 mm across) that no layer's copper
-    of the net fills: two distinct routes, an ambiguity."""
+    """Amended ruling 6 (ii): F.Cu and B.Cu each carry track copper of the loop outside the joining
+    vias' copper (2 mm apart seen from above): two distinct routes, an ambiguity."""
     p = propose_channel(_route_on_two_layers(2.0), driver="U1.1")
     par = [i for i in p.issues if i.kind == channel.PARALLEL_PATH]
     assert len(par) == 1 and par[0].severity == AMBIGUITY
@@ -474,8 +478,9 @@ def test_a_via_inside_a_plated_pad_is_redundant_copper():
 
 
 def test_two_vias_inside_one_pad_on_f_and_one_pad_on_b_are_redundant_copper():
-    """Ruling 6's example: the barrels 2 mm apart, but seen from above the pads cover the loop on
-    F.Cu and B.Cu and the inner layers leave no hole (two separate via rings enclose nothing)."""
+    """Ruling 6's example: the barrels 2 mm apart, but no layer leaves a hole (the pads cover the
+    loop on F.Cu and B.Cu, two separate via rings on the inner layers enclose nothing) and no
+    track carries copper outside the vias: redundant copper."""
     b = _board()
     b.pad("U1", "1", "N", box(8.0, -0.5, 12.0, 0.5))
     b.pad("U2", "1", "N", box(8.0, -0.5, 12.0, 0.5), layers=(B,))
@@ -508,6 +513,80 @@ def test_two_routes_on_one_layer_over_a_pad_on_another_are_a_parallel_path():
     assert len(par) == 1 and par[0].severity == AMBIGUITY
     assert {"track#1", "track#2", "track#3", "track#4"} <= set(par[0].items)
     assert channel.REDUNDANT_COPPER not in kinds(p) and p.ambiguous
+
+
+# A 0.2 mm track's outline edge lies at half its width / cos(pi/64) from its centre-line (the
+# circumscription the module states), so two tracks d apart leave a slit d - 2 * _EDGE_MM wide.
+_EDGE_MM = 0.1 / math.cos(math.pi / 64)
+
+
+def _slit_loop(b, hole_um):
+    """On F.Cu: tracks (5, 0)-(15, 0) and (5, d)-(15, d), joined at both ends, with d leaving a
+    slit ``hole_um`` µm wide between the two long tracks' outlines."""
+    d = 2 * _EDGE_MM + hole_um * 1e-3
+    b.track("N", F, 0.2, (5, 0), (15, 0))
+    b.track("N", F, 0.2, (5, 0), (5, d))
+    b.track("N", F, 0.2, (5, d), (15, d))
+    b.track("N", F, 0.2, (15, d), (15, 0))
+
+
+@pytest.mark.parametrize("hole_um, genuine", [(1.9, False), (2.1, True)])
+def test_the_hole_threshold_is_2_um_on_one_layer(hole_um, genuine):
+    """I2: LOOP_MIN_HOLE_MM = 2 µm. A slit 1.9 µm wide is copper on copper; 2.1 µm, two routes."""
+    assert channel.LOOP_MIN_HOLE_MM == 2e-3
+    b = _board()
+    _two_pads(b)
+    b.track("N", F, 0.2, (0, 0), (5, 0))
+    _slit_loop(b, hole_um)
+    b.track("N", F, 0.2, (15, 0), (20, 0))
+    p = propose_channel(b.snapshot(), driver="U1.1")
+    assert (channel.PARALLEL_PATH in kinds(p)) is genuine
+    assert (channel.REDUNDANT_COPPER in kinds(p)) is not genuine
+
+
+@pytest.mark.parametrize("hole_um, genuine", [(1.9, False), (2.1, True)])
+def test_the_hole_threshold_is_2_um_across_layers(hole_um, genuine):
+    """I2, in a loop joining layers: the F.Cu slit loop between two through vias that both sit in
+    one B.Cu pad (only F.Cu carries routed copper, so rule (ii) does not apply; rule (i) decides)."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.pad("U2", "1", "N", box(4.0, -1.0, 16.0, 1.0), layers=(B,))
+    _plane(b)
+    b.track("N", F, 0.2, (0, 0), (5, 0))
+    for x in (5.0, 15.0):
+        b.typed_via("N", x, 0.0, SiLine.LAYERS, "through")
+    _slit_loop(b, hole_um)
+    p = propose_channel(b.snapshot(), driver="U1.1")
+    issue = channel.PARALLEL_PATH if genuine else channel.REDUNDANT_COPPER
+    found = [i for i in p.issues if i.kind == issue]
+    assert len(found) == 1 and "across" in found[0].message and {"v0", "v1"} <= set(found[0].items)
+    assert (channel.REDUNDANT_COPPER in kinds(p)) is not genuine
+
+
+@pytest.mark.parametrize("gap_um, genuine", [(1.9, False), (2.1, True)])
+def test_the_routed_copper_threshold_is_2_um_too(gap_um, genuine):
+    """I2, rule (ii): U1.1 and U2.1 are plated pads (all four layers) ``gap_um`` µm apart along x,
+    joined by a straight B.Cu track across the gap and by an F.Cu detour above them. No layer
+    leaves a hole (the detour's inside opens through the gap), F.Cu carries routed copper outside
+    the pads, and B.Cu only the gap's strip, ``gap_um`` wide: two routed layers only from 2 µm."""
+    g = gap_um * 1e-3
+    b = _board()
+    b.pad("U1", "1", "N", box(-1.0, -0.5, 5.0, 0.5), layers=SiLine.LAYERS, drill=0.3)
+    b.pad("U2", "1", "N", box(5.0 + g, -0.5, 11.0, 0.5), layers=SiLine.LAYERS, drill=0.3)
+    b.track("N", B, 0.2, (4, 0), (6, 0))
+    b.track("N", F, 0.2, (4, 0), (4, 3))
+    b.track("N", F, 0.2, (4, 3), (6, 3))
+    b.track("N", F, 0.2, (6, 3), (6, 0))
+    p = propose_channel(b.snapshot(), driver="U1.1")
+    assert ISLANDS not in kinds(p)
+    assert (channel.PARALLEL_PATH in kinds(p)) is genuine
+    assert (channel.REDUNDANT_COPPER in kinds(p)) is not genuine
+
+
+def test_the_hole_threshold_is_printed_alike_in_the_docstring_and_the_assumption():
+    shown = f"{channel.LOOP_MIN_HOLE_MM * 1e3:g} µm"
+    assert shown == "2 µm"
+    assert shown in channel.__doc__ and shown in " ".join(channel.ASSUMPTIONS)
 
 
 # ---------------------------------------------------------------------- gate: nothing confirmed
@@ -759,6 +838,35 @@ def test_copper_not_joined_to_any_pin_is_a_warning_only():
     assert ISLANDS in kinds(p, WARNING) and not p.blocked
 
 
+def test_pins_joined_only_by_their_zone_block_and_the_message_names_the_zone():
+    """M1: U1.1 and U2.1 are joined by a zone of N alone. 0.6 does not model zone copper, so the
+    channel stays blocked, but the board is not open: the message says so and names the zone."""
+    b = _board()
+    _two_pads(b)
+    b.zone("N", F, box(-0.5, -0.5, 20.5, 0.5))
+    b.zones[-1].name = "N_POUR"
+    p = propose_channel(b.snapshot(), driver="U1.1")
+    broken = [i for i in p.issues if i.kind == ISLANDS]
+    assert len(broken) == 1 and broken[0].severity == ERROR and p.blocked
+    msg = broken[0].message
+    assert "N_POUR" in msg and "not modelled in 0.6" in msg and "tracks, pads or vias" in msg
+    assert "broken" not in msg
+
+
+def test_a_start_net_that_looks_like_a_rail_is_a_warning():
+    """M4: the start-net warning uses the whole stop rule, not only the seed."""
+    p = propose_channel(_pull_up_board(4), net="AVDD")
+    warn = [i for i in p.issues if i.kind == channel.START_NOT_SIGNAL]
+    assert len(warn) == 1 and warn[0].severity == WARNING
+    assert "name looks like a supply" in warn[0].message
+
+
+def test_an_engine_board_is_accepted():
+    """M11: propose_channel takes an engine Board as well as a snapshot."""
+    p = propose_channel(Board(series_r_board()), driver="U1.1")
+    assert p.nets == SeriesR.NETS and [r.ref for r in p.series_parts] == ["R1"]
+
+
 def test_a_pin_with_an_unplated_side_left_alone_does_not_block():
     """U1.1 has copper on F.Cu and B.Cu, not plated: its B.Cu side is a piece of its own, but one
     piece holds every pin (U1.1 and U2.1), so the channel is not broken."""
@@ -792,32 +900,57 @@ def test_an_unplated_pad_between_two_layers_breaks_the_channel():
 def test_reference_nets_are_seeded_per_layer_and_unconfirmed():
     """layer_change: GND planes on In1.Cu and In2.Cu under the whole channel (40 mm of
     centre-lines), and a GND stitching via 1.5 mm beside the layer change: its pads put GND within
-    3 mm of the channel on F.Cu and B.Cu too, over |x - 20| <= sqrt(3.3^2 - 1.5^2) (5.88 mm)."""
+    the default window (30 x 0.2 = 6 mm) of the channel on F.Cu and B.Cu too, over
+    |x - 20| <= sqrt(6.3^2 - 1.5^2) (12.24 mm in all)."""
     p = propose_channel(layer_change_board(), driver="U1.1")
     by_layer = {r.layer: [(n.net, n.kind) for n in r.nets] for r in p.references}
     assert list(by_layer) == ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
     assert all(v == [("GND", "ground")] for v in by_layer.values())
     overlap = {r.layer: r.nets[0].overlap_length_mm for r in p.references}
-    assert overlap["In1.Cu"] == pytest.approx(40.0, abs=1e-9) == overlap["In2.Cu"]
-    assert 5.85 < overlap["F.Cu"] < 2 * (3.3 ** 2 - 1.5 ** 2) ** 0.5 and overlap["B.Cu"] == overlap["F.Cu"]
+    assert overlap["In1.Cu"] == pytest.approx(40.0, rel=1e-9) == overlap["In2.Cu"]
+    assert 12.2 < overlap["F.Cu"] < 2 * (6.3 ** 2 - 1.5 ** 2) ** 0.5 and overlap["B.Cu"] == overlap["F.Cu"]
     assert [r.layer_id for r in p.references] == [F, IN1, IN2, B]
     assert all(n.confirmed is False for r in p.references for n in r.nets)
     assert p.reference_nets == ("GND",)
     assert channel.NO_REFERENCE not in kinds(p)
-    assert p.reference_window_mm == 3.0
+    assert p.reference_window_mm == 6.0                # fix round 1 (I1): 30 x h_near, as task 1.4
+
+
+def test_the_default_window_is_the_widest_over_the_channel_layers():
+    """I1: the default is the largest default_window_mm (engine/si/stackup) over the layers the
+    channel's copper is on. F.Cu | 0.1 | In1.Cu | 0.3 | In2.Cu | 0.3 | B.Cu: a channel on F.Cu only
+    gets 30 x 0.1 = 3 mm; one through a through via (copper on every layer) 30 x 0.3 = 9 mm."""
+    stack = four_layer_stackup(copper=(OZ1,) * 4, diel=(0.1, 0.3, 0.3))
+    on_f = dataclasses.replace(series_r_board(), stackup=stack)
+    assert propose_channel(on_f, driver="U1.1").reference_window_mm == 3.0
+    through = dataclasses.replace(layer_change_board(), stackup=stack)
+    assert propose_channel(through, driver="U1.1").reference_window_mm == 9.0
+    assert propose_channel(through, driver="U1.1", window_mm=2.5).reference_window_mm == 2.5
+    text = " ".join(channel.ASSUMPTIONS)
+    assert "default_window_mm" in text and "largest" in text and "never fewer" in text
+
+
+def test_without_a_dielectric_next_to_the_channel_the_window_must_be_given():
+    """A board with F.Cu alone has no h_near: no default window, so the user gives one."""
+    snap = series_r_board()
+    alone = [c for c in snap.stackup.copper if c.id == F]
+    one = dataclasses.replace(snap, stackup=dataclasses.replace(snap.stackup, copper=alone))
+    with pytest.raises(ChannelError, match="give window_mm"):
+        propose_channel(one, driver="U1.1")
+    assert propose_channel(one, driver="U1.1", window_mm=2.0).reference_window_mm == 2.0
 
 
 def test_reference_nets_are_only_those_within_the_window_of_the_channel():
-    """Ruling 5: per layer, only ground/power copper within window_mm (3 mm) of the channel's
-    copper in plan view. The channel: centre-lines y = 0, x 0..19.5 and 20.5..40 (39 mm)."""
+    """Ruling 5: per layer, only ground/power copper within window_mm (default 6 mm here) of the
+    channel's copper in plan view. The channel: centre-lines y = 0, x 0..19.5 and 20.5..40 (39 mm)."""
     b = _series_board()                                     # GND plane on In1.Cu, under it all
-    b.zone("GND", IN2, box(-5.0, 4.0, 45.0, 10.0))          # 4 mm from the centre-line: 3.825 from copper
+    b.zone("GND", IN2, box(-5.0, 7.0, 45.0, 12.0))          # 7 mm from the centre-line: 6.825 from copper
     b.zone("+3V3", B, box(-5.0, 2.0, 45.0, 10.0))           # 2 mm: within
     p = propose_channel(b.snapshot(), driver="U1.1")
     by_layer = {r.layer: [n.net for n in r.nets] for r in p.references}
     assert by_layer == {"F.Cu": [], "In1.Cu": ["GND"], "In2.Cu": [], "B.Cu": ["+3V3"]}
     (b_ref,) = [r for r in p.references if r.layer == "B.Cu"][0].nets
-    assert b_ref.overlap_length_mm == pytest.approx(39.0, abs=1e-9)
+    assert b_ref.overlap_length_mm == pytest.approx(39.0, rel=1e-9)
     assert b_ref.kind == "power" and b_ref.confirmed is False
     # ruling 5: a layer with no candidate is an info entry
     none = [i for i in p.issues if i.kind == channel.NO_REFERENCE]
@@ -833,18 +966,18 @@ def test_reference_nets_are_ordered_by_overlapping_length():
     b = _series_board()
     b.zone("+3V3", IN2, box(-5.0, -5.0, 26.0, 5.0))
     b.zone("GND", IN2, box(30.0, -5.0, 45.0, 5.0))
-    p = propose_channel(b.snapshot(), driver="U1.1")
+    p = propose_channel(b.snapshot(), driver="U1.1", window_mm=3.0)
     refs = [r for r in p.references if r.layer == "In2.Cu"][0].nets
     assert [n.net for n in refs] == ["+3V3", "GND"]
-    assert [n.overlap_length_mm for n in refs] == [pytest.approx(28.0, abs=1e-9),
-                                                   pytest.approx(13.0, abs=1e-9)]
+    assert [n.overlap_length_mm for n in refs] == [pytest.approx(28.0, rel=1e-9),
+                                                   pytest.approx(13.0, rel=1e-9)]
 
 
 def test_ground_copper_beside_the_line_on_its_layer_is_a_candidate():
     """Ruling 5: zones and other copper. A GND track 1 mm beside the line on F.Cu."""
     b = _series_board()
     b.track("GND", F, 0.2, (0.0, 1.0), (10.0, 1.0))
-    p = propose_channel(b.snapshot(), driver="U1.1")
+    p = propose_channel(b.snapshot(), driver="U1.1", window_mm=3.0)
     f_refs = [r for r in p.references if r.layer == "F.Cu"][0].nets
     assert [n.net for n in f_refs] == ["GND"] and 12.0 < f_refs[0].overlap_length_mm < 13.5
     assert F not in [i.layer_id for i in p.issues if i.kind == channel.NO_REFERENCE]
@@ -895,7 +1028,7 @@ def test_teardrop_zones_are_left_out_everywhere():
     ({"driver": "U1"}, "REF.PIN"),
     ({"driver": "U1.1", "window_mm": 0.0}, "reference window"),
     ({"driver": "U1.1", "window_mm": -1.0}, "reference window"),
-    ({"driver": "R1.1"}, "R1"),
+    ({"driver": "R1.1"}, "pick the pin of the device that drives the channel, not a pin of R1"),
 ])
 def test_bad_input_is_an_error(kw, words):
     with pytest.raises(ChannelError, match=words):
