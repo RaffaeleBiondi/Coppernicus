@@ -34,16 +34,37 @@ The tolerance stack-up (Task 11) adds a load's tolerances (``tol_pct``, ``dc_tol
 ``transient_mv``), a source's DC accuracy (``accuracy_pct`` or ``accuracy_mv``), each a number
 (± that) or a signed ``[below, above]`` as datasheets write it, and ``tolerance`` (how ripple
 adds, full band or 20 MHz), each omitted while unset or at its default.
+
+Signal integrity (SI, Task 1.7; design spec A4, D7, D15) adds one ``si:`` block, omitted while
+empty, with four optional parts, each strict (an unknown key is an error naming it) and saved
+without the keys at their default:
+
+* ``materials``: overrides of the board's stackup values (dielectrics between two copper
+  layers, the solder mask, the copper), each with an optional ``source`` text;
+* ``models``: IBIS models by name, each a file of the user's IBIS library (D15) given by its
+  name there and its sha256, never a path; checked when the project is loaded
+  (:func:`check_ibis_library`): a file missing from the library, or with another sha256, is
+  an error with a hint, and nothing is re-resolved;
+* ``channels``: the lines to analyse, as the user confirmed them from the channel proposal
+  (``coppernicus.engine.si.channel``): nets, series and shunt parts with their values, reference
+  nets, one driver and the receivers; every item carries ``confirmed`` (D7, A9: nothing
+  unconfirmed is used);
+* ``options``: the extraction and waveform error targets and the window.
+
+The block holds no path, so nothing in it depends on where the project or the user's library is.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import glob
+import hashlib
 import math
 import os
+import re
 from dataclasses import dataclass, field
-from pathlib import Path, PureWindowsPath
-from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeVar
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeVar, Union
 
 import yaml
 
@@ -1275,6 +1296,707 @@ def _noise_out(project: "Project") -> Dict[str, Any]:
     return out
 
 
+# ---------------------------------------------------------------------- signal integrity (Task 1.7)
+
+# IBIS corners (IBIS 8.0 section 9: min = slow/weak, max = fast/strong); D9: every IBIS
+# simulation runs all three unless the user picks fewer.
+SI_CORNERS = ("typ", "min", "max")
+SI_KEYS = ("materials", "models", "channels", "options")
+SI_MATERIAL_KEYS = ("dielectrics", "solder_mask", "copper")
+SI_DIELECTRIC_KEYS = ("between", "epsilon_r", "loss_tangent", "source")
+SI_MASK_KEYS = ("epsilon_r", "source")
+SI_COPPER_KEYS = ("resistivity_ohm_m", "tempco_per_k", "etch", "source")
+SI_ETCH_KEYS = ("top_width_reduction_mm",)
+SI_MODEL_KEYS = ("name", "ibis", "component", "package")
+SI_FILE_KEYS = ("library", "sha256")
+SI_PACKAGE_KEYS = ("pkg", "model")
+SI_CHANNEL_KEYS = ("name", "nets", "series_parts", "shunt_parts", "reference_nets", "driver",
+                   "receivers")
+SI_PART_VALUE_KEYS = ("resistance_ohm", "capacitance_f", "inductance_h")
+SI_PART_KEYS = (*SI_PART_VALUE_KEYS, "from_value", "confirmed")
+SI_REFERENCE_KEYS = ("net", "confirmed")
+SI_DRIVER_KEYS = ("pin", "model", "buffer", "corners", "confirmed")
+SI_RECEIVER_KEYS = ("pin", "model", "buffer", "simple", "confirmed")
+SI_SIMPLE_KEYS = ("c_in_f",)
+ONE_DRIVER_HINT = "several drivers on one net arrive after 0.6"
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_REFERENCE_ENTRY = "{net: NAME, confirmed: true|false}"
+
+
+class IbisLibraryError(ProjectError):
+    """A file of ``si.models`` that the IBIS library does not hold as the project references it
+    (D15): missing, another version only, or changed since it was imported. ``hint`` says what
+    to do; the message ends with it."""
+
+    def __init__(self, message: str, hint: str = ""):
+        super().__init__(f"{message}; {hint}" if hint else message)
+        self.hint = hint
+
+
+@dataclass
+class SiDielectric:
+    """An override of the dielectric between two copper layers (``between``: KiCad names, upper
+    first), applied to each of its sublayers (``engine.si.stackup.DielectricOverride``). None:
+    the board's value (or the cited default) stays. ``source``: where the value comes from."""
+    between: Tuple[str, str]
+    epsilon_r: Optional[float] = None
+    loss_tangent: Optional[float] = None
+    source: str = ""
+
+
+@dataclass
+class SiSolderMask:
+    """An override of the solder mask's epsilon_r, both sides."""
+    epsilon_r: Optional[float] = None
+    source: str = ""
+
+
+@dataclass
+class SiCopper:
+    """Overrides of the copper: resistivity at 20 °C, its temperature coefficient, and the
+    trapezoidal etch (saved as ``etch: {top_width_reduction_mm}``): the top of a track narrower
+    than its bottom by that much, mm; None: rectangular tracks (Task 1.5 declares it)."""
+    resistivity_ohm_m: Optional[float] = None
+    tempco_per_k: Optional[float] = None
+    etch_top_width_reduction_mm: Optional[float] = None
+    source: str = ""
+
+
+@dataclass
+class SiMaterials:
+    """``si: materials:``, overrides only (the board's stackup values otherwise; spec D6)."""
+    dielectrics: List[SiDielectric] = field(default_factory=list)
+    solder_mask: SiSolderMask = field(default_factory=SiSolderMask)
+    copper: SiCopper = field(default_factory=SiCopper)
+
+
+@dataclass(frozen=True)
+class IbisFileRef:
+    """A file of the user's IBIS library (D15): its name there (a bare file name, no folder) and
+    the sha256 of its bytes (64 lower-case hex digits), which keys it in the library."""
+    library: str
+    sha256: str
+
+
+@dataclass
+class SiModel:
+    """An IBIS model the channels name (``si: models:``): the .ibs file ``ibis``, its
+    ``component`` ("": the file's only one, checked by the consumer) and, optionally, the
+    package model ``package_model`` (a [Define Package Model] name), found in the .pkg file
+    ``package_pkg`` when given, else in the .ibs itself. No package model: the component's own
+    [Package] / [Pin] parasitics."""
+    name: str
+    ibis: IbisFileRef
+    component: str = ""
+    package_model: str = ""
+    package_pkg: Optional[IbisFileRef] = None
+
+
+@dataclass
+class SiPartValue:
+    """A series or shunt part's value as the user confirmed it (D7): ``from_value``, the
+    footprint's Value as on the board, and the value the channel uses, in one of
+    ``resistance_ohm``, ``capacitance_f`` or ``inductance_h`` (a ferrite bead's or an
+    unparseable Value's entered by the user). None of them: not entered yet (then it cannot be
+    confirmed). 0 is a value (a 0R jumper)."""
+    from_value: str = ""
+    resistance_ohm: Optional[float] = None
+    capacitance_f: Optional[float] = None
+    inductance_h: Optional[float] = None
+    confirmed: bool = False
+
+
+@dataclass
+class SiReferenceNet:
+    """A reference net of a channel (spec A9), confirmed by the user or not."""
+    net: str
+    confirmed: bool = False
+
+
+@dataclass
+class SiDriver:
+    """The channel's one driver (D15: one per channel in 0.6): its pin "REF.PIN", its IBIS model
+    (an ``si.models`` name) and buffer (a [Model] or [Model Selector] name in that file, checked
+    by the consumer), both or neither, and the ``corners`` the channel is simulated at.
+    ``confirmed``: the user confirmed this pin as the driver (D15); the model is the user's
+    entry, checked by the consumer before a simulation."""
+    pin: str
+    model: str = ""
+    buffer: str = ""
+    corners: Tuple[str, ...] = SI_CORNERS
+    confirmed: bool = False
+
+
+@dataclass
+class SiReceiver:
+    """A receiver: its pin "REF.PIN" and either an IBIS model and buffer, or a simple model,
+    its input capacitance ``c_in_f`` (saved as ``simple: {c_in_f}``), or neither yet.
+    ``confirmed``: the user confirmed this pin as a receiver."""
+    pin: str
+    model: str = ""
+    buffer: str = ""
+    c_in_f: Optional[float] = None
+    confirmed: bool = False
+
+
+ReferenceNets = Union[List[SiReferenceNet], Dict[str, List[SiReferenceNet]]]
+
+
+@dataclass
+class SiChannel:
+    """A line to analyse (``si: channels:``), the confirmed form of a channel proposal
+    (``coppernicus.engine.si.channel.ChannelProposal``). ``nets``: the nets the user lists,
+    which replace the proposal's walk (a net added by hand); empty: the walk's. ``series_parts``
+    and ``shunt_parts`` map a part reference to its value. ``reference_nets``: one list for every
+    copper layer, or a mapping of copper layer names to lists, as written."""
+    name: str
+    nets: List[str] = field(default_factory=list)
+    series_parts: Dict[str, SiPartValue] = field(default_factory=dict)
+    shunt_parts: Dict[str, SiPartValue] = field(default_factory=dict)
+    reference_nets: ReferenceNets = field(default_factory=list)
+    driver: Optional[SiDriver] = None
+    receivers: List[SiReceiver] = field(default_factory=list)
+
+    def confirmed_reference_nets(self) -> Union[Tuple[str, ...], Dict[str, Tuple[str, ...]]]:
+        """The confirmed reference nets in the shape ``engine.si.sections.channel_sections``
+        takes: a tuple (every layer) or {layer name: tuple} with every layer written."""
+        if isinstance(self.reference_nets, dict):
+            return {layer: tuple(r.net for r in refs if r.confirmed)
+                    for layer, refs in self.reference_nets.items()}
+        return tuple(r.net for r in self.reference_nets if r.confirmed)
+
+    def unconfirmed(self) -> List[str]:
+        """What the user has not confirmed yet, one line each (series parts, shunt parts,
+        reference nets, driver, receivers): nothing of it is used before it is."""
+        out = [f"series part {ref}" for ref, p in self.series_parts.items() if not p.confirmed]
+        out += [f"shunt part {ref}" for ref, p in self.shunt_parts.items() if not p.confirmed]
+        if isinstance(self.reference_nets, dict):
+            out += [f"reference net {r.net} on {layer}" for layer, refs in self.reference_nets.items()
+                    for r in refs if not r.confirmed]
+        else:
+            out += [f"reference net {r.net}" for r in self.reference_nets if not r.confirmed]
+        if self.driver is not None and not self.driver.confirmed:
+            out.append(f"driver {self.driver.pin}")
+        out += [f"receiver {r.pin}" for r in self.receivers if not r.confirmed]
+        return out
+
+
+@dataclass
+class SiOptions:
+    """``si: options:``. The error targets are the design spec's (A3, A9): the extraction's
+    estimated error at most 0.5 % (an order below the usual ±10 % controlled-impedance
+    tolerance), the waveform's h vs h/2 difference at most 1 % of the swing. ``window_mm``: the
+    window around the channel's copper for its reference nets and sections; None: the largest
+    ``engine.si.stackup.default_window_mm`` (30 × h_near) over the layers of the channel."""
+    extraction_error_pct: float = 0.5
+    waveform_error_pct_of_swing: float = 1.0
+    window_mm: Optional[float] = None
+
+
+@dataclass
+class SiProject:
+    """The ``si:`` block of a project file (Task 1.7; spec A4)."""
+    materials: SiMaterials = field(default_factory=SiMaterials)
+    models: List[SiModel] = field(default_factory=list)
+    channels: List[SiChannel] = field(default_factory=list)
+    options: SiOptions = field(default_factory=SiOptions)
+
+    def model(self, name: str) -> Optional[SiModel]:
+        return next((m for m in self.models if m.name == name), None)
+
+    def channel(self, name: str) -> Optional[SiChannel]:
+        return next((c for c in self.channels if c.name == name), None)
+
+
+def ibis_library_file(library, ref: IbisFileRef) -> Path:
+    """Where the IBIS library folder ``library`` holds the file ``ref``:
+    ``<library>/<sha256>/<name>``, the layout this check assumes (the library itself, its import
+    and its folder, is Task 3.5's)."""
+    return Path(library) / ref.sha256 / ref.library
+
+
+def file_sha256(path) -> str:
+    """The sha256 of a file's bytes, lower-case hex."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_ibis_library(si: SiProject, library) -> None:
+    """Raise :class:`IbisLibraryError` unless the IBIS library folder ``library`` holds every
+    file ``si.models`` references, as referenced (D15): at :func:`ibis_library_file`, with that
+    sha256. A file missing, held only with another sha256, or changed since it was imported is
+    an error with a hint; nothing is re-resolved. No models: nothing is read. Models and no
+    ``library`` (None): an error, as their files cannot be checked."""
+    files = [(m, ref) for m in si.models for ref in (m.ibis, m.package_pkg) if ref is not None]
+    if not files:
+        return
+    if library is None:
+        raise IbisLibraryError(
+            f"si models {', '.join(m.name for m in si.models)} reference files of the IBIS library, "
+            "but no IBIS library folder was given: they cannot be checked",
+            "give the IBIS library folder the files were imported into")
+    for model, ref in files:
+        owner = f"si model {model.name}"
+        path = ibis_library_file(library, ref)
+        if path.is_file():
+            got = file_sha256(path)
+            if got != ref.sha256:
+                raise IbisLibraryError(
+                    f"{owner}: {ref.library} in the IBIS library has changed since it was imported "
+                    f"(its sha256 is now {got}, not {ref.sha256})",
+                    f"import {ref.library} again from the file the project was made with")
+            continue
+        others = sorted(p.parent.name for p in Path(library).glob(f"*/{glob.escape(ref.library)}")
+                        if p.is_file())
+        if others:
+            raise IbisLibraryError(
+                f"{owner}: the IBIS library has {ref.library} only with another sha256 "
+                f"({', '.join(others)}), not the one this project was made with ({ref.sha256})",
+                f"import that version of {ref.library}, or choose the library's version for model "
+                f"{model.name} (nothing is re-resolved silently)")
+        raise IbisLibraryError(f"{owner}: {ref.library} (sha256 {ref.sha256}) is not in the IBIS library",
+                               f"import {ref.library} into the IBIS library")
+
+
+def _si_block(value: Any, owner: str, keys: Sequence[str], what: str) -> Dict[str, Any]:
+    """A nested mapping (None: empty), its keys checked."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{owner} must be a mapping ({', '.join(keys)}), not {value!r}")
+    _nested_keys(value, keys, what, owner)
+    return value
+
+
+def _si_list(value: Any, owner: str, what: str) -> List[Any]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"{owner} must be a list of {what}, not {value!r}")
+    return value
+
+
+def _si_number(value: Any, what: str, low: Optional[float] = None, above: bool = False) -> float:
+    """A finite number (not true/false), at least ``low`` (above it with ``above``)."""
+    if isinstance(value, bool):
+        raise ValueError(f"{what} must be a number, not {value!r}")
+    x = _number(value, what)
+    if low is not None and not (x > low if above else x >= low):
+        raise ValueError(f"{what} must be {'above' if above else 'at least'} {low:g}, not {value!r}")
+    return x
+
+
+def _si_optional(d: Dict[str, Any], key: str, what: str, low: float, above: bool) -> Optional[float]:
+    return None if d.get(key) is None else _si_number(d[key], what, low, above)
+
+
+def _si_text(d: Dict[str, Any], key: str, owner: str) -> str:
+    value = d.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{owner}: {key} is text (quote it: '{value}'), not {value!r}")
+    return value
+
+
+def _si_flag(d: Dict[str, Any], key: str, owner: str) -> bool:
+    value = d.get(key, False)
+    if not isinstance(value, bool):
+        raise ValueError(f"{owner}: {key} must be true or false, not {value!r}")
+    return value
+
+
+def _si_name(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _si_materials_in(value: Any) -> SiMaterials:
+    owner = "si materials"
+    d = _si_block(value, owner, SI_MATERIAL_KEYS, "materials")
+    dielectrics: List[SiDielectric] = []
+    for e in _si_list(d.get("dielectrics"), f"{owner}: dielectrics",
+                      "{between: [UPPER, LOWER], epsilon_r, loss_tangent, source}"):
+        if not isinstance(e, dict):
+            raise ValueError(f"{owner}: each dielectric must be a mapping, not {e!r}")
+        _nested_keys(e, SI_DIELECTRIC_KEYS, "dielectric", owner)
+        between = e.get("between")
+        if not (isinstance(between, list) and len(between) == 2 and all(_si_name(x) for x in between)):
+            raise ValueError(f"{owner}: a dielectric's between must be two copper layer names, upper "
+                             f"first (e.g. [F.Cu, In1.Cu]), not {between!r}")
+        upper, lower = (_si_name(x) for x in between)
+        where = f"{owner}: the dielectric between {upper} and {lower}"
+        eps = _si_optional(e, "epsilon_r", f"{where}: epsilon_r", 1.0, False)
+        tan = _si_optional(e, "loss_tangent", f"{where}: loss_tangent", 0.0, False)
+        if eps is None and tan is None:
+            raise ValueError(f"{where} gives no value: set epsilon_r or loss_tangent")
+        if any(x.between == (upper, lower) for x in dielectrics):
+            raise ValueError(f"{where} is given twice")
+        dielectrics.append(SiDielectric((upper, lower), eps, tan, _si_text(e, "source", where)))
+    mask = SiSolderMask()
+    if d.get("solder_mask") is not None:
+        m = _si_block(d["solder_mask"], f"{owner}: solder_mask", SI_MASK_KEYS, "solder_mask")
+        if m.get("epsilon_r") is None:
+            raise ValueError(f"{owner}: solder_mask needs epsilon_r (the value it overrides)")
+        mask = SiSolderMask(_si_number(m["epsilon_r"], f"{owner}: solder_mask epsilon_r", 1.0),
+                            _si_text(m, "source", f"{owner}: solder_mask"))
+    copper = SiCopper()
+    if d.get("copper") is not None:
+        c = _si_block(d["copper"], f"{owner}: copper", SI_COPPER_KEYS, "copper")
+        etch = None
+        if c.get("etch") is not None:
+            e = _si_block(c["etch"], f"{owner}: copper etch", SI_ETCH_KEYS, "etch")
+            if e.get("top_width_reduction_mm") is None:
+                raise ValueError(f"{owner}: copper etch needs top_width_reduction_mm (mm narrower at "
+                                 "the top than at the bottom)")
+            etch = _si_number(e["top_width_reduction_mm"],
+                              f"{owner}: copper etch top_width_reduction_mm", 0.0)
+        copper = SiCopper(*(_si_optional(c, k, f"{owner}: copper {k}", 0.0, True)
+                            for k in ("resistivity_ohm_m", "tempco_per_k")),
+                          etch, _si_text(c, "source", f"{owner}: copper"))
+        if copper.resistivity_ohm_m is None and copper.tempco_per_k is None and etch is None:
+            raise ValueError(f"{owner}: copper gives no value: set resistivity_ohm_m, tempco_per_k or etch")
+    return SiMaterials(dielectrics, mask, copper)
+
+
+def _si_file_in(value: Any, owner: str, what: str) -> IbisFileRef:
+    """``{library: NAME, sha256: HEX}``: a bare file name of the IBIS library (no folder, drive,
+    '..' or '~': the project names no path) and the file's sha256."""
+    d = _si_block(value, f"{owner}: {what}", SI_FILE_KEYS, what.split()[-1])
+    name = d.get("library")
+    if (not isinstance(name, str) or name != name.strip() or name in ("", ".", "..")
+            or any(c in name for c in "/\\:\0") or name.startswith("~")
+            or PurePosixPath(name).name != name or PureWindowsPath(name).name != name):
+        raise ValueError(f"{owner}: {what} library {name!r} must be a bare file name in the IBIS library "
+                         "(no folder, drive, '..' or '~'), e.g. fpga.ibs")
+    sha = d.get("sha256")
+    if not (isinstance(sha, str) and _SHA256.match(sha.strip().lower())):
+        raise ValueError(f"{owner}: {what} sha256 must be the file's SHA-256, 64 hex digits, not {sha!r}")
+    return IbisFileRef(name, sha.strip().lower())
+
+
+def _si_model_in(d: Any) -> SiModel:
+    if not isinstance(d, dict):
+        raise ValueError(f"each si model must be a mapping, not {d!r}")
+    name = _si_name(d.get("name"))
+    if not name:
+        raise ValueError("each si model needs a name")
+    owner = f"si model {name}"
+    _nested_keys(d, SI_MODEL_KEYS, "model", owner)
+    if d.get("ibis") is None:
+        raise ValueError(f"{owner} needs its ibis file ({{library: NAME, sha256: HEX}}, a file of the "
+                         "IBIS library)")
+    ibis = _si_file_in(d["ibis"], owner, "ibis")
+    package_model, pkg = "", None
+    if d.get("package") is not None:
+        p = _si_block(d["package"], f"{owner}: package", SI_PACKAGE_KEYS, "package")
+        package_model = _si_name(p.get("model"))
+        if not package_model:
+            raise ValueError(f"{owner}: package needs its model (a [Define Package Model] name, in "
+                             "the .pkg file pkg or else in the .ibs)")
+        if p.get("pkg") is not None:
+            pkg = _si_file_in(p["pkg"], owner, "package pkg")
+    return SiModel(name, ibis, _si_name(d.get("component")), package_model, pkg)
+
+
+def _si_pin(value: Any, owner: str) -> str:
+    text = _si_name(value)
+    head, dot, pad = text.partition(".")
+    if not (head and dot and pad):
+        raise ValueError(f"{owner}: pin {value!r} is not REF.PIN (e.g. U3.F8)")
+    return text
+
+
+def _si_end_in(d: Any, what: str, owner: str, models: Sequence[str]) -> Dict[str, Any]:
+    """A driver's or receiver's fields: pin, model and buffer (both or neither, the model one of
+    ``models``), confirmed; the caller takes its own keys (corners, simple)."""
+    pin = _si_pin(d.get("pin"), f"{owner}, {what}")
+    end = f"{owner}, {what} {pin}"
+    _nested_keys(d, SI_DRIVER_KEYS if what == "driver" else SI_RECEIVER_KEYS, what, end)
+    model, buffer = _si_name(d.get("model")), _si_name(d.get("buffer"))
+    if bool(model) != bool(buffer):
+        raise ValueError(f"{end}: give model and buffer both (an si model and its IBIS buffer, e.g. "
+                         "model: fpga, buffer: LVCMOS33_SLOW_12MA), or neither")
+    if model and model not in models:
+        raise ValueError(f"{end}: model {model} is not in si models (they are: "
+                         f"{', '.join(models) or 'none'})")
+    return {"pin": pin, "model": model, "buffer": buffer, "confirmed": _si_flag(d, "confirmed", end)}
+
+
+def _one_driver(owner: str, given: Any) -> ValueError:
+    pins = (", ".join(str(g.get("pin")) if isinstance(g, dict) else repr(g) for g in given)
+            if isinstance(given, list) else repr(given))
+    return ValueError(f"{owner}: one driver per channel in 0.6 (driver: {{pin, model, buffer}}; given: "
+                      f"{pins}); {ONE_DRIVER_HINT}")
+
+
+def _si_driver_in(d: Any, owner: str, models: Sequence[str]) -> SiDriver:
+    if isinstance(d, list) and len(d) > 1:
+        raise _one_driver(owner, d)
+    if not isinstance(d, dict):
+        raise ValueError(f"{owner}: driver is one mapping {{pin, model, buffer, corners, confirmed}}, "
+                         f"not {d!r}")
+    fields = _si_end_in(d, "driver", owner, models)
+    end = f"{owner}, driver {fields['pin']}"
+    corners = SI_CORNERS
+    if d.get("corners") is not None:
+        raw = d["corners"]
+        if not isinstance(raw, list):
+            raise ValueError(f"{end}: corners is a list of typ, min or max, not {raw!r}")
+        if not raw:
+            raise ValueError(f"{end}: corners needs at least one of typ, min or max")
+        bad = [str(c) for c in raw if c not in SI_CORNERS]
+        if bad:
+            raise ValueError(f"{end}: corners are typ, min or max, not {', '.join(bad)}")
+        twice = sorted({c for c in raw if raw.count(c) > 1})
+        if twice:
+            raise ValueError(f"{end}: corner {', '.join(twice)} is given twice")
+        corners = tuple(raw)
+    if corners != SI_CORNERS and not fields["model"]:
+        raise ValueError(f"{end}: corners are an IBIS model's: they need model and buffer")
+    return SiDriver(corners=corners, **fields)
+
+
+def _si_receiver_in(d: Any, owner: str, models: Sequence[str]) -> SiReceiver:
+    if not isinstance(d, dict):
+        raise ValueError(f"{owner}: each receiver is a mapping {{pin, model, buffer | simple, confirmed}}, "
+                         f"not {d!r}")
+    fields = _si_end_in(d, "receiver", owner, models)
+    end = f"{owner}, receiver {fields['pin']}"
+    c_in = None
+    if d.get("simple") is not None:
+        s = _si_block(d["simple"], f"{end}: simple", SI_SIMPLE_KEYS, "simple")
+        if s.get("c_in_f") is None:
+            raise ValueError(f"{end}: simple needs c_in_f (the input capacitance, F)")
+        c_in = _si_number(s["c_in_f"], f"{end}: simple c_in_f", 0.0)
+        if fields["model"]:
+            raise ValueError(f"{end}: an IBIS model (model, buffer) or a simple one (simple), not both")
+    return SiReceiver(c_in_f=c_in, **fields)
+
+
+def _si_parts_in(value: Any, key: str, what: str, owner: str) -> Dict[str, SiPartValue]:
+    """``series_parts`` / ``shunt_parts``: part reference -> its value (:class:`SiPartValue`)."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{owner}: {key} maps a part reference to its value, e.g. {{R7: {{resistance_ohm: "
+                         f"33, from_value: 33R, confirmed: true}}}}, not {value!r}")
+    out: Dict[str, SiPartValue] = {}
+    for raw_ref, entry in value.items():
+        ref = _si_name(raw_ref)
+        if not ref or "." in ref:
+            raise ValueError(f"{owner}: {raw_ref!r} in {key} is not a part reference (e.g. R7)")
+        part = f"{owner}, {what} {ref}"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{part} must be a mapping {{resistance_ohm | capacitance_f | inductance_h, "
+                             f"from_value, confirmed}}, not {entry!r}")
+        _nested_keys(entry, SI_PART_KEYS, what, part)
+        values = {k: _si_number(entry[k], f"{part}: {k}", 0.0, k == "capacitance_f")
+                  for k in SI_PART_VALUE_KEYS if entry.get(k) is not None}
+        if len(values) > 1:
+            raise ValueError(f"{part}: give at most one of {', '.join(SI_PART_VALUE_KEYS)} (the value the "
+                             f"channel uses), not {', '.join(values)}")
+        confirmed = _si_flag(entry, "confirmed", part)
+        if confirmed and not values:
+            raise ValueError(f"{part}: confirmed with no value: enter {', '.join(SI_PART_VALUE_KEYS)} (D7: "
+                             "the value the channel uses), or leave it unconfirmed")
+        out[ref] = SiPartValue(_si_text(entry, "from_value", part), confirmed=confirmed, **values)
+    return out
+
+
+def _si_reference_list(items: Any, owner: str, layer: str) -> List[SiReferenceNet]:
+    where = f" on {layer}" if layer else ""
+    if not isinstance(items, list):
+        raise ValueError(f"{owner}: reference_nets{where} must be a list of {_REFERENCE_ENTRY}, "
+                         f"not {items!r}")
+    out = []
+    for e in items:
+        if not isinstance(e, dict):
+            raise ValueError(f"{owner}: each reference net{where} is {_REFERENCE_ENTRY}, not {e!r}")
+        _nested_keys(e, SI_REFERENCE_KEYS, "reference net", owner)
+        net = _si_name(e.get("net"))
+        if not net:
+            raise ValueError(f"{owner}: a reference net{where} needs its net")
+        out.append(SiReferenceNet(net, _si_flag(e, "confirmed", f"{owner}: reference net {net}")))
+    nets = [r.net for r in out]
+    twice = sorted({n for n in nets if nets.count(n) > 1})
+    if twice:
+        raise ValueError(f"{owner}: reference net {', '.join(twice)} is listed twice{where}")
+    return out
+
+
+def _si_references_in(value: Any, owner: str) -> ReferenceNets:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return _si_reference_list(value, owner, "")
+    if isinstance(value, dict):
+        if not all(_si_name(layer) for layer in value):
+            raise ValueError(f"{owner}: reference_nets maps copper layer names (e.g. F.Cu) to lists, "
+                             f"not {value!r}")
+        return {_si_name(layer): _si_reference_list(nets, owner, _si_name(layer))
+                for layer, nets in value.items()}
+    raise ValueError(f"{owner}: reference_nets is a list of {_REFERENCE_ENTRY} (every copper layer) or a "
+                     f"mapping of copper layer names to such lists, not {value!r}")
+
+
+def _si_channel_in(d: Any, models: Sequence[str]) -> SiChannel:
+    if not isinstance(d, dict):
+        raise ValueError(f"each si channel must be a mapping, not {d!r}")
+    name = _si_name(d.get("name"))
+    if not name:
+        raise ValueError("each si channel needs a name")
+    owner = f"si channel {name}"
+    if "drivers" in d:
+        raise _one_driver(owner, d["drivers"])
+    _nested_keys(d, SI_CHANNEL_KEYS, "channel", owner)
+    nets = d.get("nets")
+    if nets is not None and not isinstance(nets, list):
+        raise ValueError(f"{owner}: nets must be a list of net names, not {nets!r}")
+    nets = [_si_name(n) for n in nets or []]
+    if not all(nets) or len(set(nets)) != len(nets):
+        raise ValueError(f"{owner}: nets must be distinct net names, not {d.get('nets')!r}")
+    series = _si_parts_in(d.get("series_parts"), "series_parts", "series part", owner)
+    shunt = _si_parts_in(d.get("shunt_parts"), "shunt_parts", "shunt part", owner)
+    both = [ref for ref in series if ref in shunt]
+    if both:
+        raise ValueError(f"{owner}: {', '.join(both)} listed as series and shunt part: a part is one or "
+                         "the other")
+    driver = None if d.get("driver") is None else _si_driver_in(d["driver"], owner, models)
+    receivers = [_si_receiver_in(r, owner, models) for r in _si_list(
+        d.get("receivers"), f"{owner}: receivers", "{pin, model, buffer | simple, confirmed}")]
+    pins = ([driver.pin] if driver else []) + [r.pin for r in receivers]
+    twice = sorted({p for p in pins if pins.count(p) > 1})
+    if twice:
+        raise ValueError(f"{owner}: pin {', '.join(twice)} is on the channel more than once (one driver, "
+                         "each receiver once)")
+    return SiChannel(name, nets, series, shunt, _si_references_in(d.get("reference_nets"), owner),
+                     driver, receivers)
+
+
+def _si_options_in(value: Any) -> SiOptions:
+    owner = "si options"
+    d = _si_block(value, owner, [f.name for f in dataclasses.fields(SiOptions)], "options")
+    out: Dict[str, Any] = {}
+    for key in ("extraction_error_pct", "waveform_error_pct_of_swing", "window_mm"):
+        if d.get(key) is not None:
+            out[key] = _si_number(d[key], f"{owner}: {key}", 0.0, True)
+    return SiOptions(**out)
+
+
+def _si_in(value: Any) -> SiProject:
+    """The ``si:`` block of a project file, checked (no file is read: the IBIS library is
+    checked by :func:`check_ibis_library`, from :meth:`Project.load`)."""
+    if value is None:
+        return SiProject()
+    if not isinstance(value, dict):
+        raise ValueError(f"si must be a mapping ({', '.join(SI_KEYS)}), not {value!r}")
+    _nested_keys(value, SI_KEYS, "si", "si")
+    materials = _si_materials_in(value.get("materials"))
+    models = [_si_model_in(m) for m in _si_list(value.get("models"), "si models",
+                                                "{name, ibis, component, package}")]
+    channels_raw = _si_list(value.get("channels"), "si channels", "channels")
+    names = [m.name for m in models]
+    channels = [_si_channel_in(c, names) for c in channels_raw]
+    for what, listed in (("model", names), ("channel", [c.name for c in channels])):
+        twice = sorted({n for n in listed if listed.count(n) > 1})
+        if twice:
+            raise ValueError(f"si {what} names must be unique: {', '.join(twice)}")
+    return SiProject(materials, models, channels, _si_options_in(value.get("options")))
+
+
+def _si_file_out(ref: IbisFileRef) -> Dict[str, Any]:
+    return {"library": ref.library, "sha256": ref.sha256}
+
+
+def _si_set(pairs) -> Dict[str, Any]:
+    """The (key, value) pairs whose value is set (not None, not ""); 0 and 0.0 are values."""
+    return {k: v for k, v in pairs if v is not None and v != ""}
+
+
+def _si_part_out(p: SiPartValue) -> Dict[str, Any]:
+    d = _si_set((k, getattr(p, k)) for k in SI_PART_VALUE_KEYS)
+    d.update(_si_set([("from_value", p.from_value)]))
+    if p.confirmed:
+        d["confirmed"] = True
+    return d
+
+
+def _si_references_out(refs: ReferenceNets):
+    def one(r: SiReferenceNet) -> Dict[str, Any]:
+        return {"net": r.net, "confirmed": True} if r.confirmed else {"net": r.net}
+    if isinstance(refs, dict):
+        return {layer: [one(r) for r in items] for layer, items in refs.items()}
+    return [one(r) for r in refs]
+
+
+def _si_channel_out(c: SiChannel) -> Dict[str, Any]:
+    d: Dict[str, Any] = {"name": c.name}
+    if c.nets:
+        d["nets"] = list(c.nets)
+    for key in ("series_parts", "shunt_parts"):
+        if getattr(c, key):
+            d[key] = {ref: _si_part_out(p) for ref, p in getattr(c, key).items()}
+    if c.reference_nets:
+        d["reference_nets"] = _si_references_out(c.reference_nets)
+    if c.driver is not None:
+        dr = c.driver
+        d["driver"] = {"pin": dr.pin, **_si_set([("model", dr.model), ("buffer", dr.buffer)])}
+        if tuple(dr.corners) != SI_CORNERS:
+            d["driver"]["corners"] = list(dr.corners)
+        if dr.confirmed:
+            d["driver"]["confirmed"] = True
+    if c.receivers:
+        d["receivers"] = []
+        for r in c.receivers:
+            rd = {"pin": r.pin, **_si_set([("model", r.model), ("buffer", r.buffer)])}
+            if r.c_in_f is not None:
+                rd["simple"] = {"c_in_f": r.c_in_f}
+            if r.confirmed:
+                rd["confirmed"] = True
+            d["receivers"].append(rd)
+    return d
+
+
+def _si_out(si: SiProject) -> Dict[str, Any]:
+    """The ``si:`` block as written: each part, and each key, only when set or away from its
+    default (empty at the defaults, and then not written)."""
+    out: Dict[str, Any] = {}
+    m = si.materials
+    materials: Dict[str, Any] = {}
+    if m.dielectrics:
+        materials["dielectrics"] = [{"between": list(e.between),
+                                     **_si_set((k, getattr(e, k)) for k in SI_DIELECTRIC_KEYS[1:])}
+                                    for e in m.dielectrics]
+    if mask := _si_set((k, getattr(m.solder_mask, k)) for k in SI_MASK_KEYS):
+        materials["solder_mask"] = mask
+    copper = _si_set((k, getattr(m.copper, k)) for k in ("resistivity_ohm_m", "tempco_per_k"))
+    if m.copper.etch_top_width_reduction_mm is not None:
+        copper["etch"] = {"top_width_reduction_mm": m.copper.etch_top_width_reduction_mm}
+    copper.update(_si_set([("source", m.copper.source)]))
+    if copper:
+        materials["copper"] = copper
+    if materials:
+        out["materials"] = materials
+    if si.models:
+        out["models"] = []
+        for model in si.models:
+            md: Dict[str, Any] = {"name": model.name, "ibis": _si_file_out(model.ibis),
+                                  **_si_set([("component", model.component)])}
+            if model.package_model or model.package_pkg is not None:
+                md["package"] = {**({"pkg": _si_file_out(model.package_pkg)} if model.package_pkg else {}),
+                                 **_si_set([("model", model.package_model)])}
+            out["models"].append(md)
+    if si.channels:
+        out["channels"] = [_si_channel_out(c) for c in si.channels]
+    default = SiOptions()
+    if options := {k: v for k, v in vars(si.options).items() if v != getattr(default, k)}:
+        out["options"] = options
+    return out
+
+
 @dataclass
 class Project:
     board: str = ""
@@ -1310,6 +2032,8 @@ class Project:
     # Where the power tree's voltages are shown from (``tree: {reference: ...}``; S2, a
     # display shift only: reference_spec). None: the solve's own 0 V. Saved only when set.
     tree_reference: Optional[Dict[str, Any]] = None
+    # Signal integrity (Task 1.7): materials, IBIS models, channels, options. Saved only when set.
+    si: SiProject = field(default_factory=SiProject)
 
     # ------------------------------------------------------------------ queries
     def board_path(self) -> Path:
@@ -1399,6 +2123,7 @@ class Project:
         if self.tree_reference:
             out["tree"] = {"reference": {k: (list(v) if isinstance(v, list) else v)
                                          for k, v in self.tree_reference.items()}}
+        out.update({"si": s} if (s := _si_out(self.si)) else {})
         return out
 
     @classmethod
@@ -1430,19 +2155,25 @@ class Project:
             noise = _noise_in(data)
             tolerance = _tolerance_in(data.get("tolerance"))
             tree_reference = _tree_in(data.get("tree"))
+            si = _si_in(data.get("si"))
         except (KeyError, TypeError, ValueError) as e:
             raise ProjectError(f"invalid project file: {e}") from e
         return cls(board=str(data.get("board", "")), rails=rails, settings=settings, path=path,
                    marked_rails=[str(n) for n in marked], links=links, engine_options=dict(options),
                    use_board_fields=use_fields, thermal=thermal, tolerance=tolerance,
-                   tree_reference=tree_reference, **ac, **noise)
+                   tree_reference=tree_reference, si=si, **ac, **noise)
 
     @classmethod
-    def load(cls, path) -> "Project":
+    def load(cls, path, ibis_library=None) -> "Project":
+        """The project file at ``path``. Its ``si.models`` are checked in the IBIS library folder
+        ``ibis_library`` (:func:`check_ibis_library`; D15): a file missing there, or with another
+        sha256, raises :class:`IbisLibraryError`. A project without models reads no library."""
         path = Path(path)
         with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
-        return cls.from_dict(data, path)
+        project = cls.from_dict(data, path)
+        check_ibis_library(project.si, ibis_library)
+        return project
 
     def save(self, path=None) -> Path:
         path = Path(path) if path is not None else self.path

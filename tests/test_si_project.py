@@ -1,0 +1,567 @@
+"""The project file's ``si:`` section (Task 1.7; spec A4, D7, D15).
+
+Gates: round trip; an unknown key is an error naming it, at every level; the example projects
+load and save byte-identical. Also D15: a model references a file of the user IBIS library by
+its name and sha256, checked when the project is loaded (missing, or another sha256: an error
+with a hint; nothing re-resolved); one driver per channel. The library files here are synthetic
+bytes under ``tmp_path``, hashed in the test.
+"""
+
+import hashlib
+from pathlib import Path
+
+import pytest
+import yaml
+
+from coppernicus.project import (
+    SI_CORNERS,
+    IbisFileRef,
+    IbisLibraryError,
+    Project,
+    ProjectError,
+    SiChannel,
+    SiCopper,
+    SiDielectric,
+    SiDriver,
+    SiMaterials,
+    SiModel,
+    SiOptions,
+    SiPartValue,
+    SiProject,
+    SiReceiver,
+    SiReferenceNet,
+    SiSolderMask,
+    check_ibis_library,
+    file_sha256,
+    ibis_library_file,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLES = sorted((ROOT / "examples").glob("**/*.coppernicus.yml"))
+IBS = b"[IBIS Ver] 5.0\n[File Name] fpga.ibs\n| synthetic test bytes, not a vendor file\n[End]\n"
+PKG = b"[IBIS Ver] 5.0\n[File Name] fpga.pkg\n| synthetic test bytes\n[End]\n"
+SHA_IBS = hashlib.sha256(IBS).hexdigest()
+SHA_PKG = hashlib.sha256(PKG).hexdigest()
+
+
+def _library(tmp_path: Path, files=(("fpga.ibs", IBS), ("fpga.pkg", PKG))) -> Path:
+    """A library folder laid out as ``<library>/<sha256>/<name>``."""
+    lib = tmp_path / "ibis-library"
+    for name, data in files:
+        folder = lib / hashlib.sha256(data).hexdigest()
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(data)
+    lib.mkdir(exist_ok=True)
+    return lib
+
+
+def _full_si() -> SiProject:
+    """Every key of the section away from its default."""
+    return SiProject(
+        materials=SiMaterials(
+            dielectrics=[SiDielectric(("F.Cu", "In1.Cu"), epsilon_r=4.2, loss_tangent=0.018,
+                                      source="laminate data sheet"),
+                         SiDielectric(("In2.Cu", "B.Cu"), loss_tangent=0.0)],
+            solder_mask=SiSolderMask(epsilon_r=3.5, source="mask data sheet"),
+            copper=SiCopper(resistivity_ohm_m=1.72e-8, tempco_per_k=0.0039,
+                            etch_top_width_reduction_mm=0.02, source="fab")),
+        models=[SiModel("fpga", IbisFileRef("fpga.ibs", SHA_IBS), component="FPGA",
+                        package_pkg=IbisFileRef("fpga.pkg", SHA_PKG), package_model="fpga_pkg"),
+                SiModel("adc", IbisFileRef("fpga.ibs", SHA_IBS), package_model="adc_pkg")],
+        channels=[
+            SiChannel(
+                "CLK_ADC", nets=["CLK_ADC_R", "CLK_ADC"],
+                series_parts={"R7": SiPartValue("33R", resistance_ohm=33.0, confirmed=True),
+                              "R8": SiPartValue("0", resistance_ohm=0.0, confirmed=True),
+                              "FB1": SiPartValue("600R@100MHz", inductance_h=1e-6, confirmed=True),
+                              "C3": SiPartValue("DNP")},
+                shunt_parts={"R9": SiPartValue("49R9", resistance_ohm=49.9, confirmed=True),
+                             "C5": SiPartValue("10p", capacitance_f=1e-11)},
+                reference_nets={"F.Cu": [SiReferenceNet("GND", True)],
+                                "In1.Cu": [SiReferenceNet("GND", True), SiReferenceNet("+3V3")],
+                                "B.Cu": []},
+                driver=SiDriver("U3.F8", model="fpga", buffer="LVCMOS33_SLOW_12MA",
+                                corners=("typ", "max"), confirmed=True),
+                receivers=[SiReceiver("U9.4", c_in_f=3e-12, confirmed=True),
+                           SiReceiver("U10.2", model="adc", buffer="IN_3V3"),
+                           SiReceiver("J1.1")]),
+            SiChannel("DATA0", reference_nets=[SiReferenceNet("GND", True)],
+                      driver=SiDriver("U3.A1"), receivers=[SiReceiver("U9.5", c_in_f=0.0)]),
+        ],
+        options=SiOptions(extraction_error_pct=0.25, waveform_error_pct_of_swing=0.5, window_mm=4.0))
+
+
+def _save(tmp_path: Path, si: SiProject, name="p.coppernicus.yml") -> Path:
+    (tmp_path / "b.kicad_pcb").write_text("")
+    return Project(board=str(tmp_path / "b.kicad_pcb"), si=si).save(tmp_path / name)
+
+
+def _write(tmp_path: Path, si_block, name="p.coppernicus.yml") -> Path:
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump({"board": "b.kicad_pcb", "rails": [], "si": si_block},
+                                   sort_keys=False, allow_unicode=True))
+    return path
+
+
+def _error(si_block) -> str:
+    with pytest.raises(ProjectError) as e:
+        Project.from_dict({"board": "b.kicad_pcb", "si": si_block})
+    return str(e.value)
+
+
+# ---------------------------------------------------------------------- round trip
+
+def test_round_trip_keeps_every_key(tmp_path):
+    si = _full_si()
+    path = _save(tmp_path, si)
+    loaded = Project.load(path, ibis_library=_library(tmp_path))
+    assert loaded.si == si
+    first = path.read_bytes()
+    loaded.save()
+    assert path.read_bytes() == first                           # a second save is the same bytes
+    assert Project.from_dict(loaded.to_dict()).si == si          # and the dict form too
+
+
+def test_the_saved_section_reads_as_the_spec_sketch(tmp_path):
+    """Units in the key names, values with their units, the shapes A4 sketches."""
+    data = yaml.safe_load(_save(tmp_path, _full_si()).read_text())
+    si = data["si"]
+    assert list(data)[-1] == "si"                               # appended after the PI keys
+    assert list(si) == ["materials", "models", "channels", "options"]
+    assert si["materials"] == {
+        "dielectrics": [{"between": ["F.Cu", "In1.Cu"], "epsilon_r": 4.2, "loss_tangent": 0.018,
+                         "source": "laminate data sheet"},
+                        {"between": ["In2.Cu", "B.Cu"], "loss_tangent": 0.0}],
+        "solder_mask": {"epsilon_r": 3.5, "source": "mask data sheet"},
+        "copper": {"resistivity_ohm_m": 1.72e-8, "tempco_per_k": 0.0039,
+                   "etch": {"top_width_reduction_mm": 0.02}, "source": "fab"}}
+    assert si["models"][0] == {"name": "fpga", "ibis": {"library": "fpga.ibs", "sha256": SHA_IBS},
+                               "component": "FPGA",
+                               "package": {"pkg": {"library": "fpga.pkg", "sha256": SHA_PKG},
+                                           "model": "fpga_pkg"}}
+    assert si["models"][1] == {"name": "adc", "ibis": {"library": "fpga.ibs", "sha256": SHA_IBS},
+                               "package": {"model": "adc_pkg"}}
+    ch = si["channels"][0]
+    assert list(ch) == ["name", "nets", "series_parts", "shunt_parts", "reference_nets", "driver",
+                        "receivers"]
+    assert ch["series_parts"]["R7"] == {"resistance_ohm": 33.0, "from_value": "33R", "confirmed": True}
+    assert ch["series_parts"]["R8"] == {"resistance_ohm": 0.0, "from_value": "0", "confirmed": True}
+    assert ch["series_parts"]["C3"] == {"from_value": "DNP"}     # pending: no value, not confirmed
+    assert ch["shunt_parts"]["C5"] == {"capacitance_f": 1e-11, "from_value": "10p"}
+    assert ch["reference_nets"] == {"F.Cu": [{"net": "GND", "confirmed": True}],
+                                    "In1.Cu": [{"net": "GND", "confirmed": True}, {"net": "+3V3"}],
+                                    "B.Cu": []}
+    assert ch["driver"] == {"pin": "U3.F8", "model": "fpga", "buffer": "LVCMOS33_SLOW_12MA",
+                            "corners": ["typ", "max"], "confirmed": True}
+    assert ch["receivers"] == [{"pin": "U9.4", "simple": {"c_in_f": 3e-12}, "confirmed": True},
+                               {"pin": "U10.2", "model": "adc", "buffer": "IN_3V3"},
+                               {"pin": "J1.1"}]
+    assert si["channels"][1] == {"name": "DATA0", "reference_nets": [{"net": "GND", "confirmed": True}],
+                                 "driver": {"pin": "U3.A1"},
+                                 "receivers": [{"pin": "U9.5", "simple": {"c_in_f": 0.0}}]}
+    assert si["options"] == {"extraction_error_pct": 0.25, "waveform_error_pct_of_swing": 0.5,
+                             "window_mm": 4.0}
+
+
+def test_a_channel_written_in_json_syntax_loads(tmp_path):
+    """D15: YAML with JSON syntax is accepted."""
+    path = tmp_path / "j.coppernicus.yml"
+    path.write_text('{"board": "b.kicad_pcb", "rails": [], "si": {"channels": [{"name": "CLK", '
+                    '"nets": ["CLK_R", "CLK"], "series_parts": {"R7": {"resistance_ohm": 33, '
+                    '"from_value": "33R", "confirmed": true}}, "reference_nets": [{"net": "GND", '
+                    '"confirmed": true}], "driver": {"pin": "U3.F8", "confirmed": true}, '
+                    '"receivers": [{"pin": "U9.4", "simple": {"c_in_f": 3e-12}}]}]}}')
+    ch = Project.load(path).si.channels[0]
+    assert ch == SiChannel("CLK", nets=["CLK_R", "CLK"],
+                           series_parts={"R7": SiPartValue("33R", resistance_ohm=33.0, confirmed=True)},
+                           reference_nets=[SiReferenceNet("GND", True)],
+                           driver=SiDriver("U3.F8", confirmed=True),
+                           receivers=[SiReceiver("U9.4", c_in_f=3e-12)])
+
+
+def test_defaults_write_nothing(tmp_path):
+    assert "si" not in Project().to_dict()
+    assert "si" not in Project(si=SiProject(options=SiOptions())).to_dict()
+    assert Project(si=SiProject(channels=[SiChannel("X")])).to_dict()["si"] == {"channels": [{"name": "X"}]}
+    one = SiProject(options=SiOptions(window_mm=2.0),
+                    channels=[SiChannel("X", driver=SiDriver("U1.1", corners=SI_CORNERS))])
+    assert Project(si=one).to_dict()["si"] == {"channels": [{"name": "X", "driver": {"pin": "U1.1"}}],
+                                               "options": {"window_mm": 2.0}}
+    assert SI_CORNERS == ("typ", "min", "max")                   # D9: all three by default
+
+
+@pytest.mark.parametrize("example", EXAMPLES, ids=lambda p: f"{p.parent.name}/{p.name}")
+def test_examples_load_and_save_byte_identical(example, tmp_path):
+    """Gate: the example projects (no si: section) are the same bytes after a load and a save."""
+    copy = tmp_path / example.parent.name / example.name
+    copy.parent.mkdir()
+    copy.write_bytes(example.read_bytes())
+    before = hashlib.md5(copy.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    project = Project.load(copy)
+    assert project.si == SiProject()
+    project.save()
+    assert hashlib.md5(copy.read_bytes().replace(b"\r\n", b"\n")).hexdigest() == before
+
+
+def test_there_are_example_projects():
+    assert len(EXAMPLES) >= 11
+
+
+# ---------------------------------------------------------------------- strict keys
+
+UNKNOWN_KEY_CASES = {      # case: (the si block, the level the message names, the unknown key)
+    "si": ({"sweeps": {}}, "si", "sweeps"),
+    "materials": ({"materials": {"laminate": 1}}, "materials", "laminate"),
+    "dielectric": ({"materials": {"dielectrics": [{"between": ["F.Cu", "In1.Cu"], "dk": 4}]}},
+                   "dielectric", "dk"),
+    "solder_mask": ({"materials": {"solder_mask": {"epsilon_r": 3.5, "thickness_mm": 0.02}}},
+                    "solder_mask", "thickness_mm"),
+    "copper": ({"materials": {"copper": {"roughness_um": 1}}}, "copper", "roughness_um"),
+    "etch": ({"materials": {"copper": {"etch": {"factor": 2}}}}, "etch", "factor"),
+    "model": ({"models": [{"name": "m", "ibis": {"library": "a.ibs", "sha256": SHA_IBS}, "file": "a"}]},
+              "model", "file"),
+    "ibis": ({"models": [{"name": "m", "ibis": {"library": "a.ibs", "sha256": SHA_IBS, "path": "x"}}]},
+             "ibis", "path"),
+    "package": ({"models": [{"name": "m", "ibis": {"library": "a.ibs", "sha256": SHA_IBS},
+                             "package": {"model": "p", "rlc": 1}}]}, "package", "rlc"),
+    "pkg": ({"models": [{"name": "m", "ibis": {"library": "a.ibs", "sha256": SHA_IBS},
+                         "package": {"model": "p", "pkg": {"library": "a.pkg", "sha256": SHA_PKG,
+                                                           "md5": "x"}}}]}, "pkg", "md5"),
+    "channel": ({"channels": [{"name": "C", "stimulus": {"kind": "clock"}}]}, "channel", "stimulus"),
+    "series part": ({"channels": [{"name": "C", "series_parts": {"R1": {"resistance_ohm": 1,
+                                                                        "tol_pct": 1}}}]},
+                    "series part", "tol_pct"),
+    "shunt part": ({"channels": [{"name": "C", "shunt_parts": {"R1": {"voltage_v": 3.3}}}]},
+                   "shunt part", "voltage_v"),
+    "reference net": ({"channels": [{"name": "C", "reference_nets": [{"net": "GND", "layer": "F.Cu"}]}]},
+                      "reference net", "layer"),
+    "reference net on a layer": ({"channels": [{"name": "C", "reference_nets": {
+        "F.Cu": [{"net": "GND", "ok": True}]}}]}, "reference net", "ok"),
+    "driver": ({"channels": [{"name": "C", "driver": {"pin": "U1.1", "slew": 1}}]}, "driver", "slew"),
+    "receiver": ({"channels": [{"name": "C", "receivers": [{"pin": "U1.1", "thresholds": "x"}]}]},
+                 "receiver", "thresholds"),
+    "simple": ({"channels": [{"name": "C", "receivers": [{"pin": "U1.1", "simple": {"c_in_pf": 3}}]}]},
+               "simple", "c_in_pf"),
+    "options": ({"options": {"timestep_factor": 2}}, "options", "timestep_factor"),
+}
+
+
+@pytest.mark.parametrize("case", list(UNKNOWN_KEY_CASES))
+def test_an_unknown_key_is_an_error_naming_it(case):
+    block, level, key = UNKNOWN_KEY_CASES[case]
+    message = _error(block)
+    assert f"unknown {level} key {key}" in message
+    assert "the keys:" in message                                  # and says which are known
+
+
+def test_an_unknown_key_names_its_owner():
+    assert "si channel C: unknown channel key stimulus" in _error(UNKNOWN_KEY_CASES["channel"][0])
+    assert "si channel C, series part R1: unknown series part key tol_pct" in \
+        _error(UNKNOWN_KEY_CASES["series part"][0])
+    assert "si model m: unknown model key file" in _error(UNKNOWN_KEY_CASES["model"][0])
+
+
+def test_the_section_must_be_a_mapping():
+    assert "si must be a mapping" in _error([1])
+    assert "si channels must be a list" in _error({"channels": {"name": "C"}})
+
+
+def test_an_unknown_key_is_reported_through_project_load(tmp_path):
+    with pytest.raises(ProjectError, match="unknown channel key stimulus"):
+        Project.load(_write(tmp_path, UNKNOWN_KEY_CASES["channel"][0]))
+
+
+# ---------------------------------------------------------------------- the IBIS library (D15)
+
+def test_a_model_found_in_the_library_loads(tmp_path):
+    path = _save(tmp_path, _full_si())
+    lib = _library(tmp_path)
+    assert Project.load(path, ibis_library=lib).si.models[0].ibis == IbisFileRef("fpga.ibs", SHA_IBS)
+    assert ibis_library_file(lib, IbisFileRef("fpga.ibs", SHA_IBS)) == lib / SHA_IBS / "fpga.ibs"
+    assert file_sha256(lib / SHA_IBS / "fpga.ibs") == SHA_IBS
+
+
+def test_a_model_missing_from_the_library_is_an_error_with_a_hint(tmp_path):
+    path = _save(tmp_path, _full_si())
+    lib = _library(tmp_path, files=[("fpga.pkg", PKG)])
+    with pytest.raises(IbisLibraryError) as e:
+        Project.load(path, ibis_library=lib)
+    assert "si model fpga" in str(e.value) and "fpga.ibs" in str(e.value)
+    assert "not in the IBIS library" in str(e.value)
+    assert "import" in e.value.hint and "fpga.ibs" in e.value.hint
+    assert e.value.hint in str(e.value)
+    assert isinstance(e.value, ProjectError)                     # every caller already handles it
+
+
+def test_another_version_in_the_library_is_an_error_naming_both_hashes(tmp_path):
+    """Nothing is silently re-resolved: the library's other fpga.ibs is not taken instead."""
+    newer = IBS + b"| a newer revision\n"
+    path = _save(tmp_path, _full_si())
+    lib = _library(tmp_path, files=[("fpga.ibs", newer), ("fpga.pkg", PKG)])
+    with pytest.raises(IbisLibraryError) as e:
+        Project.load(path, ibis_library=lib)
+    message = str(e.value)
+    assert SHA_IBS in message and hashlib.sha256(newer).hexdigest() in message
+    assert "another sha256" in message and "import" in e.value.hint
+
+
+def test_a_library_file_changed_in_place_is_an_error(tmp_path):
+    path = _save(tmp_path, _full_si())
+    lib = _library(tmp_path)
+    (lib / SHA_IBS / "fpga.ibs").write_bytes(IBS + b"| edited\n")
+    with pytest.raises(IbisLibraryError, match="changed since it was imported") as e:
+        Project.load(path, ibis_library=lib)
+    assert "import" in e.value.hint
+
+
+def test_the_package_file_is_checked_too(tmp_path):
+    path = _save(tmp_path, _full_si())
+    lib = _library(tmp_path, files=[("fpga.ibs", IBS)])
+    with pytest.raises(IbisLibraryError, match="fpga.pkg"):
+        Project.load(path, ibis_library=lib)
+
+
+def test_models_without_a_library_folder_are_an_error(tmp_path):
+    path = _save(tmp_path, _full_si())
+    with pytest.raises(IbisLibraryError, match="no IBIS library folder") as e:
+        Project.load(path)
+    assert e.value.hint
+    with pytest.raises(IbisLibraryError, match="no IBIS library folder"):
+        check_ibis_library(_full_si(), None)
+
+
+def test_a_project_without_models_never_touches_the_library(tmp_path):
+    si = SiProject(channels=[SiChannel("X", driver=SiDriver("U1.1"))])
+    path = _save(tmp_path, si)
+    assert Project.load(path).si == si
+    assert Project.load(path, ibis_library=tmp_path / "no-such-folder").si == si
+
+
+def test_from_dict_does_not_check_the_library(tmp_path):
+    """Editors validate a project through from_dict: it reads no file."""
+    data = Project(si=_full_si()).to_dict()
+    assert Project.from_dict(data).si == _full_si()
+
+
+@pytest.mark.parametrize("name", ["../fpga.ibs", "/x/fpga.ibs", "sub/fpga.ibs", "C:\\fpga.ibs",
+                                  "a\\fpga.ibs", "..", ".", "", "C:fpga.ibs", "~"])
+def test_a_library_name_is_a_bare_file_name(name):
+    message = _error({"models": [{"name": "m", "ibis": {"library": name, "sha256": SHA_IBS}}]})
+    assert "si model m: ibis library" in message and "file name" in message
+
+
+@pytest.mark.parametrize("sha", ["abc", SHA_IBS[:-1] + "g", SHA_IBS + "0", 12345, None])
+def test_a_sha256_is_64_hex_digits(sha):
+    message = _error({"models": [{"name": "m", "ibis": {"library": "a.ibs", "sha256": sha}}]})
+    assert "sha256" in message and "64" in message
+
+
+def test_a_sha256_is_kept_in_lower_case():
+    si = Project.from_dict({"si": {"models": [{"name": "m", "ibis": {"library": "a.ibs",
+                                                                    "sha256": SHA_IBS.upper()}}]}}).si
+    assert si.models[0].ibis.sha256 == SHA_IBS
+
+
+def test_model_entries_need_a_name_and_an_ibis_file():
+    assert "each si model needs a name" in _error({"models": [{"ibis": {"library": "a.ibs",
+                                                                         "sha256": SHA_IBS}}]})
+    assert "si model m needs its ibis file" in _error({"models": [{"name": "m"}]})
+    assert "si model names must be unique: m" in _error(
+        {"models": [{"name": "m", "ibis": {"library": "a.ibs", "sha256": SHA_IBS}}] * 2})
+    assert "package needs its model" in _error(
+        {"models": [{"name": "m", "ibis": {"library": "a.ibs", "sha256": SHA_IBS},
+                     "package": {"pkg": {"library": "a.pkg", "sha256": SHA_PKG}}}]})
+
+
+# ---------------------------------------------------------------------- one driver per channel (D15)
+
+def test_a_second_driver_is_an_error_naming_the_channel():
+    two = [{"pin": "U1.1"}, {"pin": "U2.1"}]
+    for block in ({"channels": [{"name": "BUS0", "driver": two}]},
+                  {"channels": [{"name": "BUS0", "drivers": two}]},
+                  {"channels": [{"name": "BUS0", "drivers": [two[0]]}]}):
+        message = _error(block)
+        assert "si channel BUS0" in message and "one driver per channel" in message
+        assert "several drivers on one net arrive after 0.6" in message
+
+
+def test_the_driver_is_one_mapping():
+    assert "driver is one mapping" in _error({"channels": [{"name": "C", "driver": [{"pin": "U1.1"}]}]})
+    assert "driver is one mapping" in _error({"channels": [{"name": "C", "driver": "U1.1"}]})
+
+
+def test_a_pin_is_on_the_channel_once():
+    message = _error({"channels": [{"name": "C", "driver": {"pin": "U1.1"},
+                                    "receivers": [{"pin": "U2.1"}, {"pin": "U1.1"}]}]})
+    assert "si channel C" in message and "U1.1" in message and "more than once" in message
+
+
+@pytest.mark.parametrize("pin", ["U1", ".1", "U1.", "", 5])
+def test_a_pin_is_ref_dot_pad(pin):
+    assert "REF.PIN" in _error({"channels": [{"name": "C", "receivers": [{"pin": pin}]}]})
+
+
+def test_a_driver_or_receiver_model_names_an_si_model():
+    model = {"name": "fpga", "ibis": {"library": "a.ibs", "sha256": SHA_IBS}}
+    message = _error({"models": [model], "channels": [
+        {"name": "C", "driver": {"pin": "U1.1", "model": "fgpa", "buffer": "B"}}]})
+    assert "si channel C, driver U1.1" in message and "fgpa" in message and "fpga" in message
+    assert "not in si models" in _error({"channels": [
+        {"name": "C", "receivers": [{"pin": "U1.1", "model": "adc", "buffer": "IN"}]}]})
+
+
+def test_a_model_and_its_buffer_go_together():
+    model = {"name": "fpga", "ibis": {"library": "a.ibs", "sha256": SHA_IBS}}
+    for end in ({"pin": "U1.1", "model": "fpga"}, {"pin": "U1.1", "buffer": "B"}):
+        message = _error({"models": [model], "channels": [{"name": "C", "driver": end}]})
+        assert "model and buffer" in message and "both" in message
+
+
+def test_a_receiver_has_an_ibis_model_or_a_simple_one_not_both():
+    model = {"name": "adc", "ibis": {"library": "a.ibs", "sha256": SHA_IBS}}
+    message = _error({"models": [model], "channels": [{"name": "C", "receivers": [
+        {"pin": "U1.1", "model": "adc", "buffer": "IN", "simple": {"c_in_f": 1e-12}}]}]})
+    assert "si channel C, receiver U1.1" in message and "not both" in message
+    assert "simple needs c_in_f" in _error({"channels": [{"name": "C", "receivers": [
+        {"pin": "U1.1", "simple": {}}]}]})
+    assert "c_in_f" in _error({"channels": [{"name": "C", "receivers": [
+        {"pin": "U1.1", "simple": {"c_in_f": -1e-12}}]}]})
+
+
+@pytest.mark.parametrize("corners, words", [
+    (["typ", "fast"], "typ, min or max"), ([], "at least one"), (["typ", "typ"], "twice"),
+    ("typ", "a list"),
+])
+def test_corners_are_checked(corners, words):
+    model = {"name": "fpga", "ibis": {"library": "a.ibs", "sha256": SHA_IBS}}
+    message = _error({"models": [model], "channels": [
+        {"name": "C", "driver": {"pin": "U1.1", "model": "fpga", "buffer": "B", "corners": corners}}]})
+    assert words in message
+
+
+def test_corners_need_an_ibis_model():
+    assert "corners" in _error({"channels": [{"name": "C", "driver": {"pin": "U1.1",
+                                                                       "corners": ["typ"]}}]})
+
+
+# ---------------------------------------------------------------------- parts (D7)
+
+def test_a_zero_value_is_kept(tmp_path):
+    """A 0R jumper and a 0 loss tangent are values, not 'unset'."""
+    si = SiProject(materials=SiMaterials(dielectrics=[SiDielectric(("F.Cu", "In1.Cu"), loss_tangent=0.0)]),
+                   channels=[SiChannel("C", series_parts={"R1": SiPartValue("0R", resistance_ohm=0.0,
+                                                                            confirmed=True)})])
+    assert Project.load(_save(tmp_path, si)).si == si
+
+
+@pytest.mark.parametrize("entry, words", [
+    ({"resistance_ohm": 33, "capacitance_f": 1e-9, "from_value": "33R"}, "at most one of"),
+    ({"from_value": "DNP", "confirmed": True}, "confirmed with no value"),
+    ({"resistance_ohm": -1}, "resistance_ohm"),
+    ({"capacitance_f": 0}, "capacitance_f"),
+    ({"inductance_h": -1e-9}, "inductance_h"),
+    ({"resistance_ohm": float("nan")}, "resistance_ohm"),
+    ({"resistance_ohm": True}, "resistance_ohm"),
+    ({"resistance_ohm": "33R"}, "resistance_ohm"),
+    ({"from_value": 33}, "from_value"),
+    ({"resistance_ohm": 1, "confirmed": "yes"}, "confirmed"),
+    ("33R", "mapping"),
+])
+def test_part_values_are_checked(entry, words):
+    message = _error({"channels": [{"name": "C", "series_parts": {"R1": entry}}]})
+    assert "si channel C, series part R1" in message and words in message
+
+
+def test_a_shunt_part_has_the_same_checks():
+    message = _error({"channels": [{"name": "C", "shunt_parts": {"R9": {"from_value": "",
+                                                                        "confirmed": True}}}]})
+    assert "si channel C, shunt part R9" in message and "confirmed with no value" in message
+
+
+def test_a_part_is_series_or_shunt_not_both():
+    message = _error({"channels": [{"name": "C", "series_parts": {"R1": {"resistance_ohm": 1}},
+                                    "shunt_parts": {"R1": {"resistance_ohm": 1}}}]})
+    assert "si channel C" in message and "R1" in message and "series and shunt" in message
+
+
+def test_a_part_reference_is_a_part_not_a_pin():
+    assert "a part reference" in _error({"channels": [{"name": "C", "series_parts": {"R1.1": {}}}]})
+
+
+# ---------------------------------------------------------------------- reference nets (A9)
+
+def test_reference_nets_keep_their_shape_and_give_the_confirmed_ones(tmp_path):
+    per_layer = SiChannel("A", reference_nets={"F.Cu": [SiReferenceNet("GND", True), SiReferenceNet("+3V3")],
+                                               "In1.Cu": [SiReferenceNet("+3V3")]})
+    flat = SiChannel("B", reference_nets=[SiReferenceNet("GND", True), SiReferenceNet("+1V8")])
+    loaded = Project.load(_save(tmp_path, SiProject(channels=[per_layer, flat]))).si
+    assert loaded.channels == [per_layer, flat]
+    # the shapes Task 1.4's channel_sections takes; nothing unconfirmed is used
+    assert loaded.channels[0].confirmed_reference_nets() == {"F.Cu": ("GND",), "In1.Cu": ()}
+    assert loaded.channels[1].confirmed_reference_nets() == ("GND",)
+
+
+@pytest.mark.parametrize("refs, words", [
+    (["GND"], "{net: NAME, confirmed: true|false}"),
+    ([{"net": "GND"}, {"net": "GND"}], "GND is listed twice"),
+    ({"F.Cu": "GND"}, "list"),
+    ([{"confirmed": True}], "needs its net"),
+    ("GND", "a list"),
+    ({"": [{"net": "GND"}]}, "copper layer names"),
+])
+def test_reference_nets_are_checked(refs, words):
+    message = _error({"channels": [{"name": "C", "reference_nets": refs}]})
+    assert "si channel C" in message and words in message
+
+
+def test_unconfirmed_items_are_listed():
+    ch = _full_si().channels[0]
+    assert ch.unconfirmed() == ["series part C3", "shunt part C5", "reference net +3V3 on In1.Cu",
+                                "receiver U10.2", "receiver J1.1"]
+    assert SiChannel("X", driver=SiDriver("U1.1")).unconfirmed() == ["driver U1.1"]
+
+
+# ---------------------------------------------------------------------- channels, materials, options
+
+def test_channels_need_unique_names_and_nets():
+    assert "each si channel needs a name" in _error({"channels": [{"nets": ["A"]}]})
+    assert "si channel names must be unique: C" in _error({"channels": [{"name": "C"}, {"name": "C"}]})
+    assert "si channel C: nets" in _error({"channels": [{"name": "C", "nets": ["A", "A"]}]})
+    assert "si channel C: nets" in _error({"channels": [{"name": "C", "nets": "A"}]})
+
+
+@pytest.mark.parametrize("materials, words", [
+    ({"dielectrics": [{"between": ["F.Cu"], "epsilon_r": 4}]}, "two copper layer names"),
+    ({"dielectrics": [{"between": ["F.Cu", "In1.Cu"]}]}, "epsilon_r or loss_tangent"),
+    ({"dielectrics": [{"between": ["F.Cu", "In1.Cu"], "epsilon_r": 0.9}]}, "epsilon_r"),
+    ({"dielectrics": [{"between": ["F.Cu", "In1.Cu"], "loss_tangent": -0.1}]}, "loss_tangent"),
+    ({"dielectrics": [{"between": ["F.Cu", "In1.Cu"], "epsilon_r": 4}] * 2}, "twice"),
+    ({"dielectrics": [{"between": ["F.Cu", "In1.Cu"], "epsilon_r": 4, "source": 3}]}, "source"),
+    ({"solder_mask": {"source": "x"}}, "epsilon_r"),
+    ({"copper": {"resistivity_ohm_m": 0}}, "resistivity_ohm_m"),
+    ({"copper": {"tempco_per_k": -1}}, "tempco_per_k"),
+    ({"copper": {"etch": {"top_width_reduction_mm": -0.01}}}, "top_width_reduction_mm"),
+    ({"copper": {"etch": {}}}, "top_width_reduction_mm"),
+    ({"dielectrics": {"between": ["F.Cu", "In1.Cu"]}}, "a list"),
+])
+def test_material_overrides_are_checked(materials, words):
+    message = _error({"materials": materials})
+    assert "si materials" in message and words in message
+
+
+@pytest.mark.parametrize("options, words", [
+    ({"extraction_error_pct": 0}, "extraction_error_pct"),
+    ({"waveform_error_pct_of_swing": -1}, "waveform_error_pct_of_swing"),
+    ({"window_mm": 0}, "window_mm"),
+    ({"window_mm": "3mm"}, "window_mm"),
+])
+def test_options_are_checked(options, words):
+    message = _error({"options": options})
+    assert "si options" in message and words in message
+
+
+def test_null_blocks_are_empty():
+    si = Project.from_dict({"si": {"materials": None, "models": None, "channels": None,
+                                   "options": None}}).si
+    assert si == SiProject()
+    assert Project.from_dict({"si": None}).si == SiProject()
