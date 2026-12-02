@@ -546,3 +546,50 @@ def _floating_nodes(c: Circuit) -> List[str]:
             f"lines or table conductances (capacitors and current sources are open at DC); attached: "
             f"{', '.join(attached[n]) or 'nothing'}"
             for n in c.nodes if find(n) != ground]
+
+
+# ------------------------------------------------------------------------------------ subcircuits
+#
+# Added by task 0.4b (IBIS driver and receiver). A device that is a network of the elements above
+# (an IBIS buffer: its I-V tables as TableConductances, C_comp, rails, package R/L/C) is a
+# Subcircuit: a named group of primitive elements with its own internal nodes. The engine and the
+# SPICE exporter keep seeing only primitive elements: :func:`assemble` splices each Subcircuit's
+# nodes and elements into the Circuit it builds, so nothing in the validation or the engine changes.
+
+@dataclass(frozen=True)
+class Subcircuit:
+    """A named group of IR elements standing for one device (``kind``, e.g. ``"ibis_driver"``):
+    ``ports`` are the outside nodes it connects to (never created by it), ``nodes`` its own internal
+    nodes (named after it, e.g. ``"U1.die"``), ``elements`` its primitive elements (named after it,
+    e.g. ``"U1.pullup"``). ``assumptions`` and ``warnings`` (text) are what its builder assumed or
+    found, returned as data for the caller to report with the run (the engine does not see them).
+    The builder of a Subcircuit is responsible for unique names; :class:`Circuit` validation catches
+    any clash when it is assembled."""
+
+    name: str
+    kind: str
+    ports: Tuple[str, ...]
+    nodes: Tuple[str, ...]
+    elements: Tuple[object, ...]
+    assumptions: Tuple[str, ...] = ()
+    warnings: Tuple[str, ...] = ()
+
+    def __post_init__(self):
+        for f in ("ports", "nodes", "elements", "assumptions", "warnings"):
+            object.__setattr__(self, f, tuple(getattr(self, f)))
+
+
+def assemble(nodes: Iterable[str], items: Iterable[object], probes: Iterable[str] = ()) -> Circuit:
+    """Build a validated :class:`Circuit` from node names and ``items``, each an IR element or a
+    :class:`Subcircuit`, whose internal nodes are appended to ``nodes`` and whose elements take its
+    place in the element list (in its own order). A Subcircuit's ports must be among ``nodes`` (or
+    ground); probes may name internal nodes."""
+    all_nodes = list(nodes)
+    elements: List[object] = []
+    for item in items:
+        if isinstance(item, Subcircuit):
+            all_nodes.extend(item.nodes)
+            elements.extend(item.elements)
+        else:
+            elements.append(item)
+    return Circuit(tuple(all_nodes), tuple(elements), tuple(probes))
