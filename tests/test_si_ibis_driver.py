@@ -39,6 +39,7 @@ from coppernicus.engine.si.circuit import (
     Capacitor,
     Circuit,
     CircuitError,
+    Pwl,
     Resistor,
     Subcircuit,
     TableConductance,
@@ -121,12 +122,14 @@ def test_gate_a_each_waveform_reproduced_into_its_own_fixture(drv, corner, edge,
 def ramp_tolerance(dt_sample_s: float, t2080_s: float) -> float:
     """Relative tolerance of the [Ramp] check, fixed before measuring.
 
-    The driver is extracted from waveform tables sampled every ``dt_sample_s`` (the largest time
-    step of the edge's tables; 5 ps here). The file determines the edge only at its samples (between
-    them the driver interpolates, a choice of the tool, not data): a crossing of the 20 % or 80 %
-    level is resolved to the sampling interval that brackets it. Allowing each of the two
-    crossing times half that interval, |dt20|, |dt80| <= dt_sample/2, the 20-80 % time
-    T = t80 - t20 is resolved within +-dt_sample, so the rate dV/dt = 0.6 * swing / T within
+    The driver is extracted from waveform tables sampled at their own time points. The file
+    determines the edge only at its samples (between them the driver interpolates, a choice of the
+    tool, not data): a crossing of the 20 % or 80 % level is resolved to the sampling interval that
+    brackets it. ``dt_sample_s`` is the longest of those bracketing intervals (:func:`bracketing_step_s`:
+    over the edge's tables, at the simulated 20 % and 80 % crossings; 5 ps on the synthetic file,
+    whose tables are uniform). Allowing each of the two crossing times half that interval,
+    |dt20|, |dt80| <= dt_sample/2, the 20-80 % time T = t80 - t20 is resolved within +-dt_sample,
+    so the rate dV/dt = 0.6 * swing / T within
 
         tol = dt_sample / T,
 
@@ -147,6 +150,21 @@ def table_ramp_rate(w, corner):
     return 0.6 * abs(v[-1] - v[0]) / (t80 - t20)
 
 
+def bracketing_step_s(model, edge, corner, driver, crossings_s):
+    """The longest table interval, over the edge's tables (rows with data at ``corner``), that holds
+    one of the simulated crossing times ``crossings_s`` (s from the stimulus; a table time t is
+    t - table_t0_s from it)."""
+    t0 = getattr(driver.model, edge).table_t0_s
+    longest = 0.0
+    for w in waveforms_of(model, edge):
+        rows = ~np.isnan(getattr(w, COL[corner]))
+        t_rel = w.time_s[rows] - t0
+        for tc in crossings_s:
+            k = int(np.clip(np.searchsorted(t_rel, tc), 1, len(t_rel) - 1))
+            longest = max(longest, float(t_rel[k] - t_rel[k - 1]))
+    return longest
+
+
 def crossing_time(t, v, level, rising):
     """First time the samples cross ``level`` (linear interpolation; the edge is monotone)."""
     s = (v - level) if rising else (level - v)
@@ -157,7 +175,7 @@ def crossing_time(t, v, level, rising):
 
 def simulated_ramp(model, corner, edge, h=1e-12, stop=4e-9, **kw):
     """(dV/dt simulated into the [Ramp] load, the file's dV/dt, the file's 20-80 % time, the
-    run's warnings)."""
+    driver, the simulated (t20, t80) in s)."""
     driver = ibis_driver("U1", "pad", model, corner, [(0.0, edge)], **kw)
     r_load = model.ramp.r_load_ohm if model.ramp.r_load_ohm is not None else 50.0
     res = run([driver.subcircuit, ramp_load("RL", "pad", driver.model.buffer, edge, r_load)], h, stop)
@@ -167,7 +185,7 @@ def simulated_ramp(model, corner, edge, h=1e-12, stop=4e-9, **kw):
     t20 = crossing_time(res.times_s, v, vi + 0.2 * (vf - vi), rising)
     t80 = crossing_time(res.times_s, v, vi + 0.8 * (vf - vi), rising)
     rate = getattr(model.ramp.dv_dt_r if edge == "rising" else model.ramp.dv_dt_f, corner)
-    return 0.6 * abs(vf - vi) / (t80 - t20), rate.dv_v / rate.dt_s, rate.dt_s, driver
+    return 0.6 * abs(vf - vi) / (t80 - t20), rate.dv_v / rate.dt_s, rate.dt_s, driver, (t20, t80)
 
 
 @pytest.mark.parametrize("edge", it.EDGES)
@@ -175,8 +193,9 @@ def simulated_ramp(model, corner, edge, h=1e-12, stop=4e-9, **kw):
 def test_gate_b_ramp_rate_into_the_ramp_load(drv, corner, edge):
     """Gate (b)(1): 20-80 % dV/dt simulated into the [Ramp] load against the file's [Ramp], within
     :func:`ramp_tolerance` (h = 1 ps, 4 ns run; the levels are the run's first and last samples)."""
-    sim, file_rate, t2080, _ = simulated_ramp(drv, corner, edge)
-    dt_sample = max(float(np.diff(w.time_s).max()) for w in waveforms_of(drv, edge))
+    sim, file_rate, t2080, driver, crossings = simulated_ramp(drv, corner, edge)
+    dt_sample = bracketing_step_s(drv, edge, corner, driver, crossings)
+    assert dt_sample == pytest.approx(5e-12, rel=1e-6)          # the synthetic tables are uniform
     tol = ramp_tolerance(dt_sample, t2080)
     err = abs(sim - file_rate) / file_rate
     print(f"\ngate (b)(1) {corner} {edge}: dV/dt {sim:.6e} vs [Ramp] {file_rate:.6e} V/s, "
@@ -213,7 +232,7 @@ def test_gate_b_catches_the_same_named_c_comp_column_and_says_what_misses_it(drv
         worst = max(worst, np.abs(sw.ku - TRUTH.ku(sw.times_s, edge, corner)).max(),
                     np.abs(sw.kd - TRUTH.kd(sw.times_s, edge, corner)).max())
     assert worst > GATE_B_KUKD
-    sim, file_rate, t2080, _ = simulated_ramp(drv, corner, "falling", c_comp_column=corner)
+    sim, file_rate, t2080, _, _ = simulated_ramp(drv, corner, "falling", c_comp_column=corner)
     assert abs(sim - file_rate) / file_rate <= ramp_tolerance(5e-12, t2080)
 
 
@@ -304,6 +323,70 @@ def test_element_dc_pad_current_counts_each_clamp_once(drv, corner):
         assert np.abs(got - want).max() <= 1e-6 * np.abs(want).max(), (sub.kind, ku, kd)
 
 
+#: Fixtures that drive the pad past both rails, so the clamps carry a material share of the current
+#: (5.9 % to 35 % of the largest fixture current). With -2.0 V / 5.5 V instead the share is 20-54 %
+#: and the worst |K - K_true| 1.8e-2 (the steeper clamp region between the 5 ps samples): reported.
+OUT_OF_RAIL_FIXTURES = ((50.0, -1.5), (50.0, 5.0))
+
+
+def truth_tables_waveform(edge, corner, r_ohm, v_fix_v, t_s, h_s=0.5e-12):
+    """The pad voltage at ``t_s`` into R to V_fix, simulated by the engine from the TRUTH's printed
+    I-V tables (``iv_table``, the IBIS rule: Ku_true*I_pu + Kd_true*I_pd + I_pc + I_gc, each clamp
+    once) and C_comp, with k(t) = Ku_true/Kd_true sampled every h: independent of driver.py, and
+    consistent with the tables a driver reads (no closed-form-versus-table sampling error)."""
+    vcc = it.VCC_V[corner]
+    tk = np.arange(0.0, t_s[-1] + h_s, h_s)
+    tab = {k: TRUTH.iv_table(k, corner) for k in it.IV_KINDS}
+
+    def tc(name, a, b, kind, sign, k=None):
+        return TableConductance(name, a, b, tuple(tab[kind][0]), tuple(sign * tab[kind][1]), k=k)
+
+    items = [VoltageSource("Vcc", "vcc", "0", vcc), VoltageSource("Vf", "vf", "0", v_fix_v),
+             Resistor("Rf", "pad", "vf", r_ohm), Capacitor("Cc", "pad", "0", TRUTH.c_comp_f(corner)),
+             tc("pu", "vcc", "pad", "pullup", -1.0, Pwl(tuple(tk), tuple(TRUTH.ku(tk, edge, corner)))),
+             tc("pd", "pad", "0", "pulldown", 1.0, Pwl(tuple(tk), tuple(TRUTH.kd(tk, edge, corner)))),
+             tc("pc", "vcc", "pad", "power clamp", -1.0), tc("gc", "pad", "0", "gnd clamp", 1.0)]
+    res = tr.simulate(assemble(["pad", "vcc", "vf"], items, ["pad"]), h_s, float(t_s[-1]))
+    return np.interp(t_s, res.times_s, res.node_voltages_v["pad"])
+
+
+@pytest.fixture(scope="module")
+def out_of_rail(drv):
+    """DRV12 with its waveforms replaced by two per edge into :data:`OUT_OF_RAIL_FIXTURES`."""
+    tables = {}
+    for edge in it.EDGES:
+        t = waveforms_of(drv, edge)[0].time_s
+        tables[edge] = []
+        for r, v_fix in OUT_OF_RAIL_FIXTURES:
+            v = {c: truth_tables_waveform(edge, c, r, v_fix, t) for c in it.CORNERS}
+            tables[edge].append(Waveform(edge, t, v["typ"], v["min"], v["max"], r_fixture_ohm=r,
+                                         v_fixture_v=v_fix))
+    return dataclasses.replace(drv, rising_waveforms=tables["rising"], falling_waveforms=tables["falling"])
+
+
+@pytest.mark.parametrize("corner", it.CORNERS)
+def test_clamps_subtracted_in_the_extraction_when_they_conduct(out_of_rail, corner):
+    """The clamp currents leave the KCL of the extraction (tables minus clamps, IBIS 8.0 section 6.1)
+    when they matter: two waveforms per edge into fixtures past both rails (the clamps carry at least
+    5 % of the largest fixture current), Ku/Kd recovered within gate (b)(2)'s 2 % of Ku_true/Kd_true.
+    The synthetic file's own waveforms stay between the rails, where the clamps carry picoamperes, so
+    a missing subtraction is invisible there (the report's mutation matrix)."""
+    model = driver_model(out_of_rail, corner)
+    for edge in it.EDGES:
+        sw = getattr(model, edge)
+        share = 0.0
+        for w in waveforms_of(out_of_rail, edge):
+            v = getattr(w, COL[corner])
+            cur = model.buffer.table_currents_a(v)
+            fixture_a = (w.v_fixture_v - v) / w.r_fixture_ohm
+            share = max(share, np.abs(cur["power_clamp"] + cur["gnd_clamp"]).max() / np.abs(fixture_a).max())
+        err = max(np.abs(sw.ku - TRUTH.ku(sw.times_s, edge, corner)).max(),
+                  np.abs(sw.kd - TRUTH.kd(sw.times_s, edge, corner)).max())
+        print(f"\nclamps conducting {corner} {edge}: clamp share {share:.3f}, max |K - K_true| = {err:.3e}")
+        assert share >= 0.05
+        assert err <= GATE_B_KUKD
+
+
 # --------------------------------------------------------------------------------------- gate (c)
 
 def test_gate_c_private_lvcmos33_models():
@@ -366,10 +449,10 @@ def _private_model_gates(model, counts):
                 counts["a_pass" if ok else "a_fail"] += 1
             if model.ramp is None or not waveforms_of(model, edge):
                 continue                                     # no [Ramp], or the [Ramp] is the data
-            dt_sample = max(float(np.diff(w.time_s).max()) for w in waveforms_of(model, edge))
+            h = min(float(np.diff(w.time_s).min()) for w in waveforms_of(model, edge)) / 5.0
             stop = max(float(w.time_s[-1]) for w in waveforms_of(model, edge)) * 1.3
-            sim, file_rate, t2080, driver = simulated_ramp(model, corner, edge, h=dt_sample / 5.0, stop=stop)
-            tol = ramp_tolerance(dt_sample, t2080)
+            sim, file_rate, t2080, driver, crossings = simulated_ramp(model, corner, edge, h=h, stop=stop)
+            tol = ramp_tolerance(bracketing_step_s(model, edge, corner, driver, crossings), t2080)
             ok = abs(sim - file_rate) / file_rate <= tol
             counts["b_pass" if ok else "b_fail"] += 1
             if not ok:
@@ -410,11 +493,17 @@ def alternation_amplitudes(i: np.ndarray, keep: np.ndarray) -> np.ndarray:
 
 
 #: Gate (d)'s alternation floor, a fraction of the C_comp current's peak. The gate's words ("no
-#: step-to-step sign alternation") set none, and a detector needs one: the passing runs show
-#: up/down/up wiggles of at most 6.4e-5 of the peak (where the C_comp current is flat, e.g. on the
-#: [Ramp]-only line, the sign of d is set by table-kink and solver-level residues), and the smallest
+#: step-to-step sign alternation") set none, and a detector needs one. The tests were first written
+#: with 1e-6; the passing runs then showed up/down/up wiggles of up to 6.4e-5 of the peak, mostly
+#: where the C_comp current is flat (e.g. on the [Ramp]-only line), so the sign of a step is set by
+#: something small. Its cause is NOT established: the Newton bound (about 2*C_comp*1e-9 V/h, ~1e-8
+#: of the peak) is three orders smaller, and denser Ku/Kd points do not change it; the kinks of the
+#: piecewise-linear I-V tables as the pad crosses their points are the hypothesis. The smallest
 #: genuine trapezoidal ringing measured (h = 2*C_comp*R_load, BE off) is 5.5e-3 of the peak. Chosen
-#: AFTER those measurements, between them; reported as an interpretation for the owner to confirm.
+#: AFTER those measurements, between them; for the owner to confirm. In voltage: an alternating
+#: C_comp current di is balanced by the node's other currents (the tables' incremental conductance
+#: is >= 0), so the pad alternates by at most di*R_load; the floor is printed as that fraction of the
+#: swing for each gate run.
 ALTERNATION_FLOOR = 1e-3
 
 
@@ -488,8 +577,11 @@ def test_gate_d_c_comp_under_trapezoidal_integration(index, case, corner):
     amp_h = alternation_amplitudes(i_h, after_be(res_h, h))
     amp_2 = alternation_amplitudes(i_2, after_be(res_2, h / 2))
     worst = max(amp_h.max(initial=0.0) / np.abs(i_h).max(), amp_2.max(initial=0.0) / np.abs(i_2).max())
+    r_load = model.ramp.r_load_ohm if model.ramp.r_load_ohm is not None else 50.0
+    floor_v = ALTERNATION_FLOOR * max(np.abs(i_h).max(), np.abs(i_2).max()) * r_load / swing
     print(f"\ngate (d) {case} {corner}: h = {h:.4g} s, |v_h - v_h/2| = {diff:.3e} of swing, largest "
-          f"alternation {worst:.2e} of the C_comp current's peak, jumps {len(res_h.jumps_s)}")
+          f"alternation {worst:.2e} of the C_comp current's peak, jumps {len(res_h.jumps_s)}; the floor "
+          f"in voltage <= {floor_v:.2e} of swing")
     assert diff <= GATE_D_SWING
     assert alternations(i_h, after_be(res_h, h)) == 0 and alternations(i_2, after_be(res_2, h / 2)) == 0
 
@@ -561,7 +653,7 @@ def test_ramp_only_model_is_flagged_and_reproduces_its_ramp(ramp_only, corner):
     assert model.reduced_accuracy and model.rising.method == "ramp" and model.falling.method == "ramp"
     assert all("[Ramp] only" in r for r in model.reduced_accuracy_reasons)
     for edge in it.EDGES:
-        sim, file_rate, t2080, _ = simulated_ramp(ramp_only, corner, edge, h=1e-12, stop=4e-9)
+        sim, file_rate, t2080, _, _ = simulated_ramp(ramp_only, corner, edge, h=1e-12, stop=4e-9)
         assert abs(sim - file_rate) / file_rate <= 2e-3, (edge, sim, file_rate)
 
 
