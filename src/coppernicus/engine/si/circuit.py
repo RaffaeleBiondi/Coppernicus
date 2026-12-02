@@ -8,7 +8,9 @@ which keeps the choice of backend reversible (D1).
 
 Elements in this module: :class:`Resistor`, :class:`Capacitor`, :class:`Inductor`,
 :class:`VoltageSource`, :class:`CurrentSource`, :class:`TLine` (a lossless line referenced to ground,
-simulated by ``tline.py``). Sign conventions are SPICE's: an element's current
+simulated by ``tline.py``), :class:`TableConductance` (a piecewise-linear I(V) table, optionally
+scaled by k(t), linearly extrapolated outside its points; solved by Newton–Raphson in
+``transient.py``). Sign conventions are SPICE's: an element's current
 flows from its first terminal through the element to its second one (``a`` → ``b``, or ``p`` → ``n``
 for sources); a voltage source fixes v(p) − v(n); a current source drives its current from ``p``
 through the source to ``n``, i.e. into node ``n``. Optional initial conditions (``v0_v`` of a
@@ -30,13 +32,15 @@ backward-Euler steps; slope changes (ramp corners, PWL points) are not jumps.
 Element protocol (how later tasks add element types, e.g. ``TLine`` in 0.1b): an element is any
 object with ``name`` (unique in the circuit), ``terminals()`` (node names), ``dc_edges()`` (node
 pairs joined by a DC path through the element: a resistor, an inductor, a voltage source, a lossless
-line's conductor; none for a capacitor or an ideal current source, both open at DC) and
+line's conductor, a table conductance; none for a capacitor or an ideal current source, both open
+at DC) and
 ``problems()`` (a list of value errors, empty when valid). The engine maps each element type to its
 own implementation through a registry (see ``transient.py``); nothing here stamps matrices.
 
 Validation on build (:class:`Circuit.__post_init__`): unknown nodes, elements with both terminals on
 one node, non-positive or non-finite values, invalid waveforms, duplicate names, unknown probes,
-and nodes with no DC path to ground through resistors, inductors or voltage sources raise one
+and nodes with no DC path to ground through resistors, inductors, voltage sources, lines or
+table conductances raise one
 :class:`CircuitError` naming every offending element or node. An ideal current source is not a DC
 path (infinite internal resistance): a node held only by current sources and capacitors has no
 DC solution.
@@ -385,9 +389,9 @@ class TLine:
     that end). At DC the line is its signal conductor, a short between ``p1`` and ``p2`` (no shunt
     path to ground: the line is lossless with no conductance G), so it is a DC path for the
     floating-node check. Simulated by Branin's method of characteristics in
-    :mod:`coppernicus.engine.si.tline` (import it to register the device with the engine), which
-    needs ``delay_s`` >= the step h; a shorter line is the IR builder's to replace by a lumped π
-    model (M2)."""
+    :mod:`coppernicus.engine.si.tline` (registered with the engine when ``transient`` is imported),
+    which needs ``delay_s`` >= the step h; a shorter line is the IR builder's to replace by a lumped
+    π model (M2)."""
 
     name: str
     p1: str
@@ -403,6 +407,65 @@ class TLine:
 
     def problems(self) -> List[str]:
         return _positive(self.z0_ohm, "z0_ohm") + _positive(self.delay_s, "delay_s")
+
+
+@dataclass(frozen=True)
+class TableConductance:
+    """A nonlinear conductance given by a table: the current from ``a`` through the element to ``b``
+    is ``k(t) · I(V)`` with V = v(a) − v(b), ``b`` being the reference node (ground, or any node: a
+    supply rail for an IBIS pull-up or power clamp).
+
+    ``I`` is piecewise linear through the points (``v_points_v[j]``, ``i_points_a[j]``) (V, A; at
+    least 2 points, voltages strictly increasing, all finite) and EXTRAPOLATED LINEARLY outside them
+    with the slopes of the two end segments (a declared approximation, listed in every result that
+    uses a table and warned per element when a solution actually leaves its table). ``k`` is an
+    optional dimensionless time scale k(t) (None = 1), any waveform, a :class:`Pwl` in practice (the
+    Ku(t)/Kd(t) of an IBIS driver, task 0.4b), sampled by the engine exactly like a source
+    waveform: a value jump of k (two PWL points at one time) is placed, sampled and damped by
+    backward Euler as a source's jump is.
+
+    IBIS tables (currents positive INTO the component) map as: [Pulldown] / [GND Clamp] (V = Vpin −
+    Vgnd): ``TableConductance(name, pin, gnd_ref, V, I)``; [Pullup] / [POWER Clamp] (Vcc-relative, V
+    = Vcc − Vpin): ``TableConductance(name, vcc_ref, pin, V, −I)`` (the current from Vcc to the pin
+    is minus the current into the pin).
+
+    At DC the element is a conductance between its terminals, so it is a DC path for the
+    floating-node check; where its slope is zero at the solution (or k = 0) it conducts nothing
+    there, and a node held by nothing else gives a singular matrix, reported by the engine with the
+    time. Simulated by Newton–Raphson in :mod:`coppernicus.engine.si.transient`."""
+
+    name: str
+    a: str
+    b: str
+    v_points_v: Tuple[float, ...]
+    i_points_a: Tuple[float, ...]
+    k: Optional[Waveform] = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "v_points_v", tuple(self.v_points_v))
+        object.__setattr__(self, "i_points_a", tuple(self.i_points_a))
+        if self.k is not None:
+            object.__setattr__(self, "k", _as_waveform(self.k))
+
+    def terminals(self) -> Tuple[str, ...]:
+        return (self.a, self.b)
+
+    def dc_edges(self) -> Tuple[Tuple[str, str], ...]:
+        return ((self.a, self.b),)
+
+    def problems(self) -> List[str]:
+        vs, cs = self.v_points_v, self.i_points_a
+        out: List[str] = []
+        if len(vs) != len(cs) or len(vs) < 2:
+            out.append(f"the table needs at least 2 points and as many currents as voltages (got "
+                       f"{len(vs)} voltages, {len(cs)} currents)")
+        elif not all(_finite(x) for x in vs + cs):
+            out.append("v_points_v and i_points_a must be finite")
+        elif any(b <= a for a, b in zip(vs, vs[1:])):
+            out.append("v_points_v must be strictly increasing")
+        if self.k is not None:
+            out += [f"k: {p}" for p in self.k.problems()]
+        return out
 
 
 # --------------------------------------------------------------------------------------- circuit
@@ -479,7 +542,7 @@ def _floating_nodes(c: Circuit) -> List[str]:
         for a, b in e.dc_edges():
             parent[find(a)] = find(b)
     ground = find(GROUND)
-    return [f"node {n!r} has no DC path to ground through resistors, inductors or voltage sources "
-            f"(capacitors and current sources are open at DC); attached: "
+    return [f"node {n!r} has no DC path to ground through resistors, inductors, voltage sources, "
+            f"lines or table conductances (capacitors and current sources are open at DC); attached: "
             f"{', '.join(attached[n]) or 'nothing'}"
             for n in c.nodes if find(n) != ground]

@@ -14,10 +14,14 @@ Branin's characteristic equations, exact for every Td and every waveform:
 Each port is a resistance Z0 in series with a source equal to the other port's w one delay
 earlier; the line itself is not discretised in time. Sources: F. H. Branin, "Transient analysis
 of lossless transmission lines", Proc. IEEE 55(11), 1967; C. R. Paul, *Analysis of Multiconductor
-Transmission Lines*, 2nd ed. (Wiley-IEEE 2008), the chapter on the time-domain analysis of
-two-conductor lines (method of characteristics, the SPICE model). Neither was re-read for this
-module and no equation number is claimed: the equations follow from the d'Alembert solution, and the
-tests check them against the lattice oracle (``tests/si_refs/lattice.py``).
+Transmission Lines*, 2nd ed. (Wiley-IEEE 2008), ch. 8 "Time-Domain Analysis of Two-Conductor
+Lines" (chapter number and title checked against a bookseller's copy of the publisher's contents
+listing), sec. 8.1 "The Solution for Lossless Lines" (section number and title from a search-result
+snippet of the contents, not a fetched page: UNVERIFIED), and the number of the
+method-of-characteristics subsection inside it is UNVERIFIED and not claimed. Neither book was
+re-read for this module and no equation number is claimed: the equations follow from the
+d'Alembert solution, and the tests check them against the lattice oracle
+(``tests/si_refs/lattice.py``).
 
 Method (in the MNA of ``transient.py``)
 ---------------------------------------
@@ -68,7 +72,15 @@ Accuracy (declared)
   of which change with h.
 * An ideal edge leaves the line's port as the step between the solve at its jump (value before)
   and the next solve (value after), so it arrives as a ramp over that span, shifted by Td: a
-  recorded sample inside the span shows a value between the two levels.
+  recorded sample inside the span shows a value between the two levels. Its error is of the order
+  of the swing and set by where the sample falls in that span, not by h: at a non-commensurate h
+  it does not shrink as h does (the max-norm error of an ideal step's arrival samples stays O(swing)).
+  Behind a linear load the sample stays between the levels; behind a nonlinear one it can leave
+  both: a clamp that the smeared arrival leaves below its knee reflects as an open end for that
+  sample, and the near end then shows a single sample up to 0.72 V (18 % of the swing) above its
+  upper level (task 0.1c's clamp gate with an ideal step, measured at h = 14.5 ps; 0.40 V at
+  2.9 ps; ``transient.py``, "Nonlinear devices"). Resolved edges (t_r/20, the clamp gate) leave no
+  sample outside the exact solution's range.
 
 Limitation (declared; coordinator ruling 2026-12-02): lines do not propagate jump times. The engine
 damps a source's value jump with backward-Euler sub-steps where it happens (``transient.py``), but
@@ -80,11 +92,20 @@ same capacitor stepped directly through 50 Ω (BE-damped) overshoots by 0.028 %,
 ``transient.py`` declares. For an arrival on a grid time the trapezoidal recurrence gives an
 overshoot of (2r − 4)/(2 + r)² of the step, r = h/τ > 2: at most 12.5 %, at r = 6 (the engine:
 12.24 % at r = 5, 11.11 % at r = 10, 7.44 % at r = 20). Resistive loads are unaffected (no state
-to ring). Whether to damp such arrivals is for tasks 0.1c/2.2; h <= τ_min/2 (spec A3) avoids it.
+to ring), nonlinear ones too as far as ringing goes (a clamp table alone: task 0.1c's clamp gate,
+no alternation), though an ideal arrival at a non-commensurate h can put a single sample outside
+the levels there (Accuracy, above). Task
+0.1c keeps such arrivals undamped (coordinator ruling; its measurement into a clamp in parallel
+with a capacitor is in ``transient.py``, "Nonlinear devices"); h <= τ_min/2 (spec A3, task 2.2)
+avoids it.
 
 Scope: one signal conductor over ground; coupled lines are the modal MTL of task 0.2; losses
 (R_dc as series subsections) are the IR builder's (spec A2). A line shorter than h is refused
 here; the IR builder replaces it by a lumped π model (M2).
+
+Registration: this module registers :class:`TLineDevice` for ``TLine`` when imported, and
+``transient.py`` imports it at its end, so ``simulate`` handles lines without the caller importing
+this module (either import order works: each module is complete when the other needs it).
 """
 
 from __future__ import annotations
