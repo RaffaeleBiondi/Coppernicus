@@ -17,8 +17,9 @@ References, independent of the engine's Newton code:
   source reflection coefficient (25 − 50)/(25 + 50) is negative and the clamp's reflection is
   positive), so that root bounds the far end: the overshoot is clamped. With both ends memoryless
   the whole run has an exact continuous-time solution, the lossless line's bounce recursion
-  (:func:`exact_clamp_line`, the table's root found per segment, checked against brentq; and,
-  built independently, :func:`exact_clamp_waves`, every wave piecewise linear in time). Every
+  (:func:`exact_clamp_line`, the table's root found per segment, checked against brentq; and
+  :func:`exact_clamp_waves`, every wave composed as a piecewise-linear function of time: the time
+  composition is independent of the recursion's, the table root is the same function). Every
   sample of the 100 ps edge's runs is checked against it within the analytic bound of what the
   line's linear interpolation of its history adds (:func:`interpolation_bounds`: the waves' slope
   changes, the fractional delay θ, propagated through the ends; 0 at h | Td). Binding: the 100 ps
@@ -346,8 +347,10 @@ def interpolation_bounds(times_s, waves):
 
 
 def test_exact_clamp_waves_agree_with_the_bounce_recursion():
-    """The two exact solutions of the clamp circuit, built independently (piecewise-linear
-    composition here, the pointwise bounce recursion of :func:`exact_clamp_line`), agree."""
+    """The two exact solutions of the clamp circuit agree: their composition in time is built
+    independently (piecewise-linear functions here, the pointwise bounce recursion of
+    :func:`exact_clamp_line`); the table root, clamp_root_v, is shared (checked against brentq by
+    :func:`test_exact_clamp_line_reproduces_the_brentq_plateau`)."""
     source = Step(0.0, VS_V, rise_s=EDGE_S)
     w = exact_clamp_waves(source, 10 * TD)
     t = np.linspace(0.0, 10 * TD, 20001)
