@@ -361,3 +361,451 @@ def test_slot_scaling_and_limits():
     assert any("electrical_length_rad" in w for w in hot.warnings) and hot.eps_r == 4.0
     with pytest.raises(dc.InvalidInputError):                         # f_max needs eps_r
         dc.slot_inductance(slot_length_mm=20.0, trace_width_mm=0.2, f_max_hz=2e9)
+
+
+# ====================================================================== Task 1.6b: along a channel
+# Gates: synthetic boards, expected discontinuities and warnings. Every expected number is derived
+# by hand from the boards' class constants (engine/synthetic.py) and si_stackup(): 1 oz copper
+# (T_CU) on four layers, three 0.2 mm dielectrics (H) of εr 4.5, F.Cu on top. So the copper
+# mid-planes are 2(H + T_CU) apart from F.Cu to In2.Cu and 3(H + T_CU) from F.Cu to B.Cu, and
+# B.Cu's lower face is at z = 0. The planes' clearance holes are 64-gons with a vertex at angle 0
+# (test_si_sections.py checks it), so a hole of diameter ANTIPAD has its nearest outline point
+# ANTIPAD/2 cos(π/64) from its centre (the middle of an edge).
+
+from coppernicus.engine import synthetic as syn  # noqa: E402
+from coppernicus.engine.si import sections as sec  # noqa: E402
+from coppernicus.engine.si.topology import TopologyError, net_graph  # noqa: E402
+from coppernicus.engine.synthetic import IN1, F, SyntheticBoard  # noqa: E402
+
+T_CU, H, ER = syn.OZ1, 0.2, syn.AC_ER
+TOL = 1e-9
+ANTIPAD_EQ = syn.SiLine.ANTIPAD * math.cos(math.pi / 64)
+PAD_C = dict(height_mm=H, eps_r=ER, width_mm=syn.SiLine.PAD, length_mm=syn.SiLine.PAD,
+             eps_r_fringe=(ER + 1) / 2)
+
+
+def found(board, a, b, net="SIG", refs=("GND",), reverse=False, **kw):
+    """The sections (Task 1.4) and the discontinuities of ``net`` from pad ``a`` to ``b`` (a pad
+    (ref, pin) or a node id)."""
+    g = net_graph(board, net)
+    na = g.pad_nodes(*a)[0].id
+    nb = b if isinstance(b, int) else g.pad_nodes(*b)[0].id
+    if reverse:
+        na, nb = nb, na
+    cs = sec.channel_sections(board, g, g.path(na, nb), refs, syn.si_materials())
+    return cs, dc.channel_discontinuities(board, g, cs, syn.si_materials(), **kw)
+
+
+def kinds(d):
+    return [x.kind for x in d.discontinuities]
+
+
+def at(x, a, b):
+    assert abs(x.start_mm - a) <= TOL and abs(x.end_mm - b) <= TOL, (x.kind, x.start_mm, x.end_mm, a, b)
+
+
+def has(warnings, *words):
+    return any(all(w in text for w in words) for text in warnings)
+
+
+def regions_covered(cs, d):
+    """Every region of Task 1.4 has its discontinuities, at the region's own start and end."""
+    for i, r in enumerate(cs.regions):
+        mine = [x for x in d.discontinuities if x.region == i]
+        assert mine, (i, r)
+        for x in mine:
+            at(x, r.start_mm, r.end_mm)
+
+
+def test_microstrip_pads_are_lumped_c_to_the_plane_below():
+    g = syn.Microstrip
+    cs, d = found(syn.microstrip_board(), ("U1", "1"), ("U2", "1"))
+    assert kinds(d) == [dc.KIND_PAD, dc.KIND_PAD]
+    regions_covered(cs, d)
+    want = dc.pad_capacitance(**PAD_C)
+    for x, item in zip(d.discontinuities, ("u1_1", "u2_1")):
+        assert x.items == (item,) and x.layers == ("F.Cu", "In1.Cu")
+        assert isinstance(x.model, dc.PadCapacitance)
+        assert x.model.c_f == pytest.approx(want.c_f, rel=1e-9)
+        assert x.model.shape == "rectangle" and x.model.eps_r_fringe == pytest.approx((ER + 1) / 2, rel=1e-9)
+        # a/h = sqrt(PAD^2/π)/H = 1.69 < 3: the limit is named in the warning
+        assert has(x.warnings, "radius_over_height")
+    at(d.discontinuities[0], 0.0, g.PAD / 2)
+    assert not d.of_kind(dc.KIND_REFERENCE_CHANGE) and not d.of_kind(dc.KIND_SLOT)
+    assert has(d.warnings, "U1.1", "radius_over_height")
+
+
+def test_stripline_vias_stubs_and_the_reference_change_at_each_via():
+    g = syn.Stripline
+    cs, d = found(syn.stripline_board(), ("U1", "1"), ("U2", "1"))
+    K = dc
+    assert kinds(d) == [K.KIND_PAD, K.KIND_VIA, K.KIND_VIA_STUB, K.KIND_REFERENCE_CHANGE,
+                        K.KIND_VIA, K.KIND_VIA_STUB, K.KIND_REFERENCE_CHANGE, K.KIND_PAD]
+    regions_covered(cs, d)
+    via, stub, ref = d.discontinuities[1:4]
+    v0 = g.X_VIA[0]
+    at(via, v0 - g.VIA / 2, v0 + g.VIA / 2)
+    # the pi model over the traversed length only (F.Cu to In2.Cu mid-planes), the antipad from the
+    # plane's hole on In1.Cu (the only plane the traversed part crosses)
+    traversed = 2 * (H + T_CU)
+    want = dc.via_model(traversed, g.DRILL, g.VIA, ANTIPAD_EQ, ER)
+    assert via.layers == ("F.Cu", "In2.Cu") and via.items == ("v0",)
+    assert via.model.length_mm == pytest.approx(traversed, rel=1e-9)
+    assert via.model.antipad_diameter_mm == pytest.approx(ANTIPAD_EQ, rel=1e-9)
+    assert via.model.eps_r == pytest.approx(ER, rel=1e-9)
+    assert via.model.l_h == pytest.approx(want.l_h, rel=1e-9)
+    assert via.model.c_f == pytest.approx(want.c_f, rel=1e-9)
+    assert has(via.warnings, "length_over_diameter")            # h/d = 0.47/0.3 < 5
+    # the stub: In2.Cu mid-plane to the barrel's end at B.Cu's lower face (z = 0)
+    stub_len = H + T_CU + T_CU / 2
+    want_stub = dc.via_stub(stub_len, g.DRILL, ANTIPAD_EQ, ER)
+    assert stub.layers == ("In2.Cu", "B.Cu")
+    assert stub.model.length_mm == pytest.approx(stub_len, rel=1e-9)
+    assert stub.model.z0_ohm == pytest.approx(want_stub.z0_ohm, rel=1e-9)
+    assert stub.model.c_f == pytest.approx(want_stub.c_f, rel=1e-9)
+    # the reference: F.Cu lead over GND In1.Cu; stripline between GND In1.Cu and GND B.Cu. In1.Cu
+    # carries on; B.Cu's return needs a GND via joining In1.Cu and B.Cu: there is none.
+    at(ref, v0 - g.VIA / 2, v0 + g.VIA / 2)
+    assert len(ref.returns) == 1
+    r = ref.returns[0]
+    assert (r.from_ref, r.to_ref, r.stitch) == (("GND", "In1.Cu"), ("GND", "B.Cu"), None)
+    assert r.search_radius_mm == dc.STITCH_SEARCH_RADIUS_MM == 50.0
+    assert has(ref.warnings, "v0", "GND (B.Cu)", "50 mm", "ideal")
+    # the second via, walked In2.Cu -> F.Cu: the mirror
+    via1, stub1, ref1 = d.discontinuities[4:7]
+    assert via1.layers == ("In2.Cu", "F.Cu") and stub1.layers == ("In2.Cu", "B.Cu")
+    assert via1.model.c_f == pytest.approx(want.c_f, rel=1e-9)
+    r1 = ref1.returns[0]
+    assert (r1.from_ref, r1.to_ref, r1.stitch) == (("GND", "B.Cu"), ("GND", "In1.Cu"), None)
+
+
+def test_clearance_holes_are_the_vias_not_slots_and_are_counted_once():
+    """Ruling: the line over a plane's clearance hole stays line (Task 1.4's sections are kept as
+    they are), the via model counts only the via's own pad/barrel/antipad C over its region, and
+    the hole is no slot, notch or split."""
+    for board in (syn.stripline_board(), syn.layer_change_board()):
+        cs, d = found(board, ("U1", "1"), ("U2", "1"))
+        for kind in (dc.KIND_SLOT, dc.KIND_NOTCH, dc.KIND_PLANE_SPLIT):
+            assert not d.of_kind(kind)
+        for x in d.of_kind(dc.KIND_VIA):
+            r = cs.regions[x.region]
+            assert x.start_mm == r.start_mm and x.end_mm == r.end_mm
+        assert abs(cs.line_length_mm + cs.region_length_mm - cs.track_length_mm) <= TOL
+
+
+def test_layer_change_names_the_stitching_via_and_its_distance():
+    g = syn.LayerChange
+    cs, d = found(syn.layer_change_board(), ("U1", "1"), ("U2", "1"))
+    assert kinds(d) == [dc.KIND_PAD, dc.KIND_VIA, dc.KIND_REFERENCE_CHANGE, dc.KIND_PAD]
+    regions_covered(cs, d)
+    via, ref = d.discontinuities[1:3]
+    full = 3 * (H + T_CU)                                   # F.Cu to B.Cu mid-planes: no stub
+    assert via.layers == ("F.Cu", "B.Cu") and via.model.length_mm == pytest.approx(full, rel=1e-9)
+    assert via.model.c_f == pytest.approx(dc.via_model(full, g.DRILL, g.VIA, ANTIPAD_EQ, ER).c_f, rel=1e-9)
+    assert not d.of_kind(dc.KIND_VIA_STUB)
+    (r,) = ref.returns
+    assert (r.from_ref, r.to_ref) == (("GND", "In1.Cu"), ("GND", "In2.Cu"))
+    assert (r.x_mm, r.y_mm) == (g.X_VIA, 0.0)
+    assert r.stitch.kind == "via" and r.stitch.item == "v1"
+    assert r.stitch.distance_mm == pytest.approx(math.hypot(g.STITCH[0] - g.X_VIA, g.STITCH[1]), rel=1e-12)
+    assert has(ref.warnings, "v0", "v1", "1.5 mm", "ideal")
+    # a search radius below the stitching via's distance: none found, said with the radius
+    _, d = found(syn.layer_change_board(), ("U1", "1"), ("U2", "1"), search_radius_mm=1.0)
+    (r,) = d.of_kind(dc.KIND_REFERENCE_CHANGE)[0].returns
+    assert r.stitch is None and r.search_radius_mm == 1.0
+    assert has(d.warnings, "no via", "GND", "within 1 mm")
+
+
+def test_reversed_path_gives_the_mirrored_discontinuities():
+    g = syn.LayerChange
+    cs, d = found(syn.layer_change_board(), ("U1", "1"), ("U2", "1"), reverse=True)
+    L = cs.track_length_mm
+    assert kinds(d) == [dc.KIND_PAD, dc.KIND_VIA, dc.KIND_REFERENCE_CHANGE, dc.KIND_PAD]
+    via, ref = d.discontinuities[1:3]
+    at(via, L - g.X_VIA - g.VIA / 2, L - g.X_VIA + g.VIA / 2)
+    assert via.layers == ("B.Cu", "F.Cu")
+    (r,) = ref.returns
+    assert (r.from_ref, r.to_ref) == (("GND", "In2.Cu"), ("GND", "In1.Cu"))
+    assert r.stitch.item == "v1" and r.stitch.distance_mm == pytest.approx(g.STITCH[1], rel=1e-12)
+
+
+def test_closed_slot_gets_johnsons_slot_inductance():
+    g = syn.Slot
+    cs, d = found(syn.slot_board(), ("U1", "1"), ("U2", "1"))
+    assert kinds(d) == [dc.KIND_PAD, dc.KIND_SLOT, dc.KIND_PAD]
+    (slot,) = d.of_kind(dc.KIND_SLOT)
+    at(slot, *g.X_SLOT)
+    D = g.CLOSED[1] - g.CLOSED[0]
+    want = dc.slot_inductance(D, g.W, eps_r=ER)
+    assert isinstance(slot.model, dc.SlotInductance)
+    assert slot.model.slot_length_mm == pytest.approx(D, rel=1e-9)
+    assert slot.model.trace_width_mm == pytest.approx(g.W, rel=1e-9)
+    assert slot.model.l_h == pytest.approx(want.l_h, rel=1e-9)
+    assert slot.layers == ("F.Cu", "In1.Cu") and slot.warnings == ()
+    v = slot.values
+    assert v["slot_length_mm"] == pytest.approx(D, rel=1e-9)
+    assert v["slot_width_mm"] == pytest.approx(g.X_SLOT[1] - g.X_SLOT[0], rel=1e-9)
+    assert v["nearer_end_mm"] == pytest.approx(D / 2, rel=1e-9)
+    # KiPI's noise/splits.py passes half the gap's longest extent: reported beside, not used
+    assert v["kipi_detour_mm"] == pytest.approx(D / 2, rel=1e-9)
+    assert not d.of_kind(dc.KIND_REFERENCE_CHANGE)
+
+
+def test_off_centre_slot_reports_its_crossing():
+    g = syn.Slot
+    _, d = found(syn.slot_board(g.OFFSET), ("U1", "1"), ("U2", "1"))
+    (slot,) = d.of_kind(dc.KIND_SLOT)
+    D = g.OFFSET[1] - g.OFFSET[0]
+    assert slot.model.l_h == pytest.approx(dc.slot_inductance(D, g.W, eps_r=ER).l_h, rel=1e-9)
+    assert slot.values["nearer_end_mm"] == pytest.approx(0.0 - g.OFFSET[0], rel=1e-9)
+    assert any("upper estimate" in a for a in slot.assumptions)
+
+
+def test_notch_and_cut_through_plane_have_no_slot_model():
+    g = syn.Slot
+    _, d = found(syn.slot_board(g.NOTCH), ("U1", "1"), ("U2", "1"))
+    assert kinds(d) == [dc.KIND_PAD, dc.KIND_NOTCH, dc.KIND_PAD]
+    (notch,) = d.of_kind(dc.KIND_NOTCH)
+    at(notch, *g.X_SLOT)
+    assert notch.model is None and has(notch.warnings, "no model", "GND (In1.Cu)")
+    # a cut through the whole plane: two pieces, the return must leave In1.Cu; the stitching vias
+    # of GND on each side are named, each from where the line leaves or reaches its piece
+    _, d = found(syn.slot_board(g.SPLIT, stitches=True), ("U1", "1"), ("U2", "1"))
+    (split,) = d.of_kind(dc.KIND_PLANE_SPLIT)
+    at(split, *g.X_SLOT)
+    assert split.model is None
+    a, b = split.returns
+    assert a.from_ref == a.to_ref == b.from_ref == b.to_ref == ("GND", "In1.Cu")
+    (sa, sb) = g.STITCHES
+    assert a.stitch.item == "v0" and (a.x_mm, a.y_mm) == (g.X_SLOT[0], 0.0)
+    assert a.stitch.distance_mm == pytest.approx(math.hypot(sa[0] - g.X_SLOT[0], sa[1]), rel=1e-12)
+    assert b.stitch.item == "v1" and (b.x_mm, b.y_mm) == (g.X_SLOT[1], 0.0)
+    assert b.stitch.distance_mm == pytest.approx(math.hypot(sb[0] - g.X_SLOT[1], sb[1]), rel=1e-12)
+    assert has(split.warnings, "v0", "v1", "ideal")
+    _, d = found(syn.slot_board(g.SPLIT), ("U1", "1"), ("U2", "1"))
+    (split,) = d.of_kind(dc.KIND_PLANE_SPLIT)
+    assert [r.stitch for r in split.returns] == [None, None]
+    assert has(split.warnings, "no via", "within 50 mm")
+
+
+def test_no_reference_gap_between_two_pieces_is_a_plane_split():
+    g = syn.NoReference
+    _, d = found(syn.no_reference_board(), ("U1", "1"), ("U2", "1"))
+    assert kinds(d) == [dc.KIND_PAD, dc.KIND_PLANE_SPLIT, dc.KIND_PAD]
+    (split,) = d.of_kind(dc.KIND_PLANE_SPLIT)
+    at(split, *g.GAP)
+    assert [r.stitch for r in split.returns] == [None, None]
+    assert has(split.warnings, "no via", "GND", "In1.Cu")
+
+
+def test_reference_change_between_nets_names_the_nearest_capacitor():
+    g = syn.SplitNets
+    refs = ("GND", g.RAIL)
+    _, d = found(syn.split_nets_board(), ("U1", "1"), ("U2", "1"), refs=refs)
+    assert kinds(d) == [dc.KIND_PAD, dc.KIND_REFERENCE_CHANGE, dc.KIND_PAD]
+    (ref,) = d.of_kind(dc.KIND_REFERENCE_CHANGE)
+    at(ref, *g.GAP)
+    assert ref.region is None
+    (r,) = ref.returns
+    assert (r.from_ref, r.to_ref) == (("GND", "In1.Cu"), (g.RAIL, "In1.Cu"))
+    mid = (sum(g.GAP) / 2, 0.0)
+    assert (r.x_mm, r.y_mm) == mid
+    (c1, (cx, cy)) = g.CAPS[0]
+    assert r.stitch.kind == "capacitor" and r.stitch.item == c1
+    assert (r.stitch.x_mm, r.stitch.y_mm) == (cx, cy)
+    assert r.stitch.distance_mm == pytest.approx(math.hypot(cx - mid[0], cy), rel=1e-12)
+    assert has(ref.warnings, "C1", "GND (In1.Cu)", "+3V3 (In1.Cu)", "ideal")
+    # radius below C1's distance and above none: none named
+    _, d = found(syn.split_nets_board(), ("U1", "1"), ("U2", "1"), refs=refs, search_radius_mm=2.0)
+    (r,) = d.of_kind(dc.KIND_REFERENCE_CHANGE)[0].returns
+    assert r.stitch is None and has(d.warnings, "no capacitor", "within 2 mm")
+
+
+def test_line_running_off_its_plane_is_a_reference_change_to_none():
+    """ArcEdge: the plane covers y <= Y_EDGE; on the arc (centre (S, R)) the track's inner copper
+    edge, radius R - W/2, reaches y = Y_EDGE first, at angle acos((R - Y_EDGE)/(R - W/2))."""
+    g = syn.ArcEdge
+    _, d = found(syn.arc_edge_board(), ("U1", "1"), ("U2", "1"))
+    (ref,) = d.of_kind(dc.KIND_REFERENCE_CHANGE)
+    p = g.S + g.R * math.acos((g.R - g.Y_EDGE) / (g.R - g.W / 2))
+    at(ref, p, p)
+    (r,) = ref.returns
+    assert (r.from_ref, r.to_ref, r.stitch) == (("GND", "In1.Cu"), None, None)
+    assert has(ref.warnings, "no reference after")
+
+
+def test_branches_are_t_nodes_with_their_arms():
+    g = syn.Stub
+    cs, d = found(syn.stub_board(), ("U1", "1"), ("U2", "1"))
+    assert kinds(d) == [dc.KIND_PAD, dc.KIND_BRANCH, dc.KIND_PAD]
+    regions_covered(cs, d)
+    (br,) = d.of_kind(dc.KIND_BRANCH)
+    assert br.model is None
+    (arm,) = br.arms
+    assert arm.items == ("track#1",) and arm.end == "open_end"
+    assert arm.length_mm == pytest.approx(g.Y_END, rel=1e-12)
+    t = syn.TBranch
+    cs, d = found(syn.t_branch_board(), ("U1", "1"), ("U2", "1"))
+    regions_covered(cs, d)
+    (br,) = d.of_kind(dc.KIND_BRANCH)
+    (arm,) = br.arms
+    down = t.JUNCTION[1] - t.CORNERS[1][1]
+    run = t.U3[0] - t.CORNERS[1][0]
+    assert arm.items == ("track#3", "track#4") and arm.end == "pad" and arm.end_item == "U3.1"
+    assert arm.length_mm == pytest.approx(down + run, rel=1e-12)
+
+
+def test_via_without_reference_copper_has_no_model_and_says_so():
+    cs, d = found(syn.trap_board("through"), ("U1", "1"), ("U2", "1"), refs=())
+    assert kinds(d) == [dc.KIND_PAD, dc.KIND_VIA, dc.KIND_PAD]
+    regions_covered(cs, d)
+    via = d.of_kind(dc.KIND_VIA)[0]
+    assert via.model is None and has(via.warnings, "v0", "no model", "antipad")
+    for pad in d.of_kind(dc.KIND_PAD):
+        assert pad.model is None and has(pad.warnings, "no model", "no reference")
+    assert not d.of_kind(dc.KIND_REFERENCE_CHANGE)
+
+
+def test_via_passed_on_one_layer_is_all_stub():
+    """A track ends on a through via on F.Cu and another leaves it on F.Cu: no layer change, so no
+    pi model; the barrel from F.Cu's mid-plane to its end at B.Cu's lower face is one open stub."""
+    w = syn.SiLine
+    b = SyntheticBoard("pass_through", syn.si_stackup())
+    b.square_pad("U1", "1", "SIG", 0.0, 0.0, w.PAD)
+    b.square_pad("U2", "1", "SIG", 20.0, 0.0, w.PAD)
+    b.track("SIG", F, w.W, (0.0, 0.0), (10.0, 0.0))
+    b.track("SIG", F, w.W, (10.0, 0.0), (20.0, 0.0))
+    b.typed_via("SIG", 10.0, 0.0, w.LAYERS, "through", w.DRILL, w.VIA)
+    b.zone("GND", IN1, box_hole((-5.0, -5.0, 25.0, 5.0), (10.0, 0.0)))
+    board = b.snapshot()
+    _, d = found(board, ("U1", "1"), ("U2", "1"))
+    assert kinds(d) == [dc.KIND_PAD, dc.KIND_VIA_STUB, dc.KIND_PAD]
+    (stub,) = d.of_kind(dc.KIND_VIA_STUB)
+    length = 3 * (H + T_CU) + T_CU / 2
+    assert stub.layers == ("F.Cu", "B.Cu")
+    assert stub.model.length_mm == pytest.approx(length, rel=1e-9)
+    # the only wall is In1.Cu's hole: the stub's coaxial wall
+    assert stub.model.antipad_diameter_mm == pytest.approx(ANTIPAD_EQ, rel=1e-9)
+    assert not d.of_kind(dc.KIND_REFERENCE_CHANGE) and not d.of_kind(dc.KIND_SLOT)
+
+
+def box_hole(rect, xy):
+    """A rectangle with a 64-gon clearance hole of diameter ANTIPAD at ``xy``."""
+    from shapely.geometry import Point, box
+    return box(*rect).difference(Point(*xy).buffer(syn.SiLine.ANTIPAD / 2, quad_segs=16))
+
+
+def test_validity_limits_at_f_max_are_warnings_naming_the_limit():
+    _, d = found(syn.stripline_board(), ("U1", "1"), ("U2", "1"), f_max_hz=100e9)
+    assert d.f_max_hz == 100e9
+    assert has(d.of_kind(dc.KIND_VIA)[0].warnings, "electrical_length_rad")
+    assert has(d.of_kind(dc.KIND_VIA_STUB)[0].warnings, "f_max_over_te11_cutoff")
+    assert has(d.of_kind(dc.KIND_PAD)[0].warnings, "electrical_length_rad")
+    _, d = found(syn.stripline_board(), ("U1", "1"), ("U2", "1"))
+    assert any("not checked" in a for x in d.discontinuities for a in x.assumptions)
+
+
+def test_every_region_of_every_board_has_its_discontinuities():
+    boards = [(syn.microstrip_board(), ("U2", "1")), (syn.stripline_board(), ("U2", "1")),
+              (syn.layer_change_board(), ("U2", "1")), (syn.stub_board(), ("U2", "1")),
+              (syn.t_branch_board(), ("U2", "1")), (syn.t_branch_board(), ("U3", "1")),
+              (syn.arcs_board(), ("U2", "1")), (syn.no_reference_board(), ("U2", "1")),
+              (syn.width_step_board(), ("U2", "1")), (syn.neighbour_board(), ("U2", "1")),
+              (syn.arc_edge_board(), ("U2", "1")), (syn.slot_board(), ("U2", "1")),
+              (syn.slot_board(syn.Slot.SPLIT, stitches=True), ("U2", "1")),
+              (syn.split_nets_board(), ("U2", "1")), (syn.series_r_board(), ("R1", "1"), "SIG_A")]
+    for board, end, *net in boards:
+        for rev in (False, True):
+            cs, d = found(board, ("U1", "1"), end, net=(net or ["SIG"])[0], reverse=rev)
+            regions_covered(cs, d)
+            starts = [x.start_mm for x in d.discontinuities]
+            assert starts == sorted(starts)
+            assert all(w in d.warnings for x in d.discontinuities for w in x.warnings)
+
+
+def test_assumptions_state_the_definitions():
+    _, d = found(syn.slot_board(), ("U1", "1"), ("U2", "1"))
+    text = " ".join(d.assumptions)
+    for words in ("slot length", "UNVERIFIED", "minimum rotated rectangle", "50 mm", "antipad",
+                  "(εr + 1)/2", "capacitor"):
+        assert words in text, words
+
+
+def test_bad_input_raises():
+    board = syn.microstrip_board()
+    cs, _ = found(board, ("U1", "1"), ("U2", "1"))
+    with pytest.raises(dc.InvalidInputError):
+        dc.channel_discontinuities(board, net_graph(board, "SIG"), cs, syn.si_materials(), f_max_hz=0.0)
+    with pytest.raises(dc.InvalidInputError):
+        dc.channel_discontinuities(board, net_graph(board, "SIG"), cs, syn.si_materials(),
+                                   search_radius_mm=-1.0)
+    other = syn.stub_board()
+    with pytest.raises(dc.InvalidInputError):
+        dc.channel_discontinuities(other, net_graph(other, "SIG"), cs, syn.si_materials())
+    assert TopologyError  # imported for the graph errors the caller may see
+
+
+def plane_with_holes(rect, centres):
+    """A rectangle with a 64-gon clearance hole of diameter ANTIPAD at each centre."""
+    from shapely.geometry import Point, box
+    g = box(*rect)
+    for xy in centres:
+        g = g.difference(Point(*xy).buffer(syn.SiLine.ANTIPAD / 2, quad_segs=16))
+    return g
+
+
+def test_track_on_a_via_stub_is_a_branch_and_the_stub_has_no_model():
+    """F.Cu → v0 (5, 0) → In2.Cu → v1 (15, 0) → F.Cu, a GND plane on In1.Cu only, and a B.Cu track
+    leaving v0 to an open end 4 mm away: v0's In2.Cu → B.Cu barrel carries that track, so it is no
+    open stub (no model, warned) and the track is an arm of a branch at v0. v1's stub has no plane
+    round it (In2.Cu and B.Cu carry none): no model, warned."""
+    w = syn.SiLine
+    b = SyntheticBoard("stub_branch", syn.si_stackup())
+    b.square_pad("U1", "1", "SIG", 0.0, 0.0, w.PAD)
+    b.square_pad("U2", "1", "SIG", 20.0, 0.0, w.PAD)
+    b.track("SIG", F, w.W, (0.0, 0.0), (5.0, 0.0))
+    b.track("SIG", syn.IN2, w.W_INNER, (5.0, 0.0), (15.0, 0.0))
+    b.track("SIG", F, w.W, (15.0, 0.0), (20.0, 0.0))
+    b.track("SIG", syn.B, w.W, (5.0, 0.0), (5.0, 4.0))
+    for x in (5.0, 15.0):
+        b.typed_via("SIG", x, 0.0, w.LAYERS, "through", w.DRILL, w.VIA)
+    b.zone("GND", IN1, plane_with_holes((-5.0, -5.0, 25.0, 5.0), [(5.0, 0.0), (15.0, 0.0)]))
+    cs, d = found(b.snapshot(), ("U1", "1"), ("U2", "1"))
+    K = dc
+    assert kinds(d) == [K.KIND_PAD, K.KIND_VIA, K.KIND_VIA_STUB, K.KIND_BRANCH, K.KIND_VIA,
+                        K.KIND_VIA_STUB, K.KIND_PAD]
+    regions_covered(cs, d)
+    via0, stub0, br, via1, stub1 = d.discontinuities[1:6]
+    assert via0.model is not None and via0.layers == ("F.Cu", "In2.Cu")
+    assert stub0.model is None and has(stub0.warnings, "v0", "B.Cu", "not an open stub")
+    (arm,) = br.arms
+    assert arm.items == ("track#3",) and arm.layer == "B.Cu" and arm.end == "open_end"
+    assert arm.length_mm == pytest.approx(4.0, rel=1e-12)
+    assert any("through the barrel's stub" in a for a in br.assumptions)
+    assert stub1.model is None and has(stub1.warnings, "v1", "no antipad wall")
+    assert not d.of_kind(dc.KIND_REFERENCE_CHANGE)       # In1.Cu above the line all along
+
+
+def test_series_resistor_net_ends_on_the_resistor_pad():
+    g = syn.SeriesR
+    cs, d = found(syn.series_r_board(), ("U1", "1"), ("R1", "1"), net=g.NETS[0])
+    assert kinds(d) == [dc.KIND_PAD, dc.KIND_PAD]
+    regions_covered(cs, d)
+    r1 = d.discontinuities[1]
+    want = dc.pad_capacitance(**{**PAD_C, "width_mm": g.R_PAD, "length_mm": g.R_PAD})
+    assert r1.items == ("r1_1",) and r1.model.c_f == pytest.approx(want.c_f, rel=1e-9)
+
+
+def test_antipad_walls_are_only_the_layers_own_confirmed_nets():
+    """Stripline with GND confirmed on B.Cu only: In1.Cu's copper is no reference, so the traversed
+    part of each via (F.Cu to In2.Cu, past In1.Cu only) has no wall and no model; the stub (In2.Cu to
+    B.Cu) has B.Cu's hole for its wall."""
+    g = syn.Stripline
+    cs, d = found(syn.stripline_board(), ("U1", "1"), ("U2", "1"), refs={"B.Cu": ("GND",)})
+    regions_covered(cs, d)
+    via, stub = d.of_kind(dc.KIND_VIA)[0], d.of_kind(dc.KIND_VIA_STUB)[0]
+    assert via.model is None and has(via.warnings, "v0", "no antipad wall")
+    assert stub.model.antipad_diameter_mm == pytest.approx(ANTIPAD_EQ, rel=1e-9)
+    want = dc.via_stub(H + T_CU + T_CU / 2, g.DRILL, ANTIPAD_EQ, ER)
+    assert stub.model.c_f == pytest.approx(want.c_f, rel=1e-9)
+    assert not d.of_kind(dc.KIND_REFERENCE_CHANGE)       # B.Cu below the line on both sides

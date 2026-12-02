@@ -954,3 +954,62 @@ def arc_edge_board() -> BoardSnapshot:
     b.track(g.NET, F, g.W, (s + r, r), (s + r, r + s))
     _si_plane(b, IN1, g.PLANE)
     return b.snapshot()
+
+
+# ---------------------------------------------------------------------- SI discontinuities (SI task 1.6b)
+# Reference events the boards above lack: a hole across the line in its reference plane (a closed
+# slot crossed at its middle or off it, a notch open at the plane's edge, a cut through the whole
+# plane), and planes of two nets meeting under the line with the capacitors that join them.
+
+class Slot(SiLine):
+    """The line of :class:`Microstrip` (U1.1 (X0, 0) → U2.1 (X1, 0), one straight F.Cu track) over
+    a GND plane on In1.Cu (PLANE) with a rectangular hole across the line, x from X_SLOT[0] to
+    X_SLOT[1] and y over one of these ranges (:func:`slot_board`): CLOSED, a slot of length 8
+    crossed at its middle; OFFSET, the same length crossed 1 mm from its lower end; NOTCH, open
+    at the plane's lower edge (y = PLANE[1]); SPLIT, across the whole plane (two pieces).
+    STITCHES: GND through vias, one each side of the hole (``stitches=True``)."""
+    X0, X1 = 0.0, 40.0
+    X_SLOT = (19.75, 20.25)
+    CLOSED = (-4.0, 4.0)
+    OFFSET = (-1.0, 7.0)
+    NOTCH = (-11.0, 4.0)
+    SPLIT = (-11.0, 11.0)
+    PLANE = (-5.0, -10.0, 45.0, 10.0)
+    STITCHES = ((15.0, 3.0), (26.0, -2.0))
+
+
+def slot_board(hole=Slot.CLOSED, stitches: bool = False) -> BoardSnapshot:
+    g, b = Slot, SyntheticBoard("si_slot", si_stackup())
+    _ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    b.zone(g.GND, IN1, box(*g.PLANE).difference(box(g.X_SLOT[0], hole[0], g.X_SLOT[1], hole[1])))
+    if stitches:
+        for x, y in g.STITCHES:
+            b.typed_via(g.GND, x, y, g.LAYERS, "through", g.DRILL, g.VIA)
+    return b.snapshot()
+
+
+class SplitNets(SiLine):
+    """U1.1 (X0, 0) → U2.1 (X1, 0): one straight F.Cu track over In1.Cu planes of two nets, GND
+    for x <= GAP[0] and RAIL for x >= GAP[1] (PLANES): the line's reference changes nets across
+    the gap. Capacitors join GND and RAIL: each has pad 1 (GND) CAP_PITCH/2 left of its centre
+    and pad 2 (RAIL) CAP_PITCH/2 right of it, CAP_PAD square, on F.Cu (CAPS: reference, centre)."""
+    X0, X1 = 0.0, 40.0
+    RAIL = "+3V3"
+    GAP = (19.5, 20.5)
+    PLANES = ((-5.0, -5.0, 19.5, 5.0), (20.5, -5.0, 45.0, 5.0))
+    CAPS = (("C1", (20.0, 3.0)), ("C2", (10.0, -4.0)))
+    CAP_PITCH, CAP_PAD = 1.0, 0.5
+
+
+def split_nets_board() -> BoardSnapshot:
+    g, b = SplitNets, SyntheticBoard("si_split_nets", si_stackup())
+    _ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    b.zone(g.GND, IN1, box(*g.PLANES[0]))
+    b.zone(g.RAIL, IN1, box(*g.PLANES[1]))
+    for ref, (x, y) in g.CAPS:
+        for pin, net, dx in (("1", g.GND, -g.CAP_PITCH / 2), ("2", g.RAIL, g.CAP_PITCH / 2)):
+            b.square_pad(ref, pin, net, x + dx, y, g.CAP_PAD, value="100n",
+                         lib_id="Capacitor_SMD:C_0402_1005Metric")
+    return b.snapshot()
