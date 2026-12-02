@@ -1224,8 +1224,10 @@ def test_cuts_in_a_contact_stretch_with_no_junction_keep_the_one_nearest_the_cen
     ends free at (0.55, 3), where a short track takes it into the pad: M's own join over the pad
     is corner copper (left out), so its contact stretch has no junction. Two stubs end in the pad
     and in M's copper: one cut, the one nearest the pad centre ((0.55, -1); at y = -1 and 1 as
-    near as each other, the smaller (x, y)), whichever way M is drawn: U2-U1 = 9 mm. The stub
-    joins and the short track close a loop only together (each alone does not), so it is listed."""
+    near as each other, the smaller (x, y)), whichever way M is drawn: U2-U1 = 9 mm. One stub
+    join alone closes the loop through U1 and the short track (on the graph before any copper
+    join, M's piece beside U1 is walked in full: copper beside a pad it does not end on), so the
+    loop is listed."""
     b = _board()
     b.pad("U1", "1", "N", box(-0.5, -4.0, 0.5, 4.0))
     ends = ((0.55, -10.0), (0.55, 3.0))
@@ -1328,9 +1330,15 @@ def test_short_chamfer_at_a_corner_is_not_an_overlap():
     # the rules that leave it out are returned as data, with their numbers (GC4)
     assert any(a.startswith("Corner copper:") and "half the two tracks' widths" in a for a in g.assumptions)
     assert any(a.startswith("Same contact:") and "1 % of the reach" in a for a in g.assumptions)
-    assert any(a.startswith("Track over a pad or via:") and "up to the stretch's length" in a
+    assert any(a.startswith("Track over a pad or via:") and "up to the length of its contact region" in a
                and "beside or over that copper" in a and "else its junction there" in a
                for a in g.assumptions)
+    # the drawn polygons' limits are stated: an arc's outer side can miss a real contact, and two
+    # tracks' closest points can leave the true contact unjoined, its end listed as dangling
+    assert any(a.startswith("Track over a pad or via:") and "Drawn and exact copper:" in a
+               and "falls short of it on its outer side" in a and "near_miss" in a for a in g.assumptions)
+    assert any(a.startswith("Same-net copper overlapping") and "Two tracks' closest points" in a
+               and 'dangling_end that "touches nothing"' in a for a in g.assumptions)
     assert not any("no length is counted" in a for a in g.assumptions)
 
 

@@ -8,7 +8,8 @@ which keeps the choice of backend reversible (D1).
 
 Elements in this module: :class:`Resistor`, :class:`Capacitor`, :class:`Inductor`,
 :class:`VoltageSource`, :class:`CurrentSource`, :class:`TLine` (a lossless line referenced to ground,
-simulated by ``tline.py``), :class:`TableConductance` (a piecewise-linear I(V) table, optionally
+simulated by ``tline.py``), :class:`MTL` (a lossless multiconductor line over ground, simulated by modal
+decomposition in ``mtl.py``), :class:`TableConductance` (a piecewise-linear I(V) table, optionally
 scaled by k(t), linearly extrapolated outside its points; solved by Newton–Raphson in
 ``transient.py``). Sign conventions are SPICE's: an element's current
 flows from its first terminal through the element to its second one (``a`` → ``b``, or ``p`` → ``n``
@@ -32,8 +33,8 @@ backward-Euler steps; slope changes (ramp corners, PWL points) are not jumps.
 Element protocol (how later tasks add element types, e.g. ``TLine`` in 0.1b): an element is any
 object with ``name`` (unique in the circuit), ``terminals()`` (node names), ``dc_edges()`` (node
 pairs joined by a DC path through the element: a resistor, an inductor, a voltage source, a lossless
-line's conductor, a table conductance; none for a capacitor or an ideal current source, both open
-at DC) and
+line's conductor (each conductor of an MTL), a table conductance; none for a capacitor or an ideal
+current source, both open at DC) and
 ``problems()`` (a list of value errors, empty when valid). The engine maps each element type to its
 own implementation through a registry (see ``transient.py``); nothing here stamps matrices.
 
@@ -407,6 +408,112 @@ class TLine:
 
     def problems(self) -> List[str]:
         return _positive(self.z0_ohm, "z0_ohm") + _positive(self.delay_s, "delay_s")
+
+
+#: An MTL's L and C are used as (M + Mᵀ)/2 when |M − Mᵀ| <= this × their largest entry, refused above
+MTL_SYMMETRY_REL_TOL = 1e-9
+
+
+def _square_matrix(value) -> Optional[np.ndarray]:
+    """``value`` as a float array, or None when it is not a rectangular array of real numbers."""
+    try:
+        a = np.array(value, dtype=float)
+    except (TypeError, ValueError):
+        return None
+    return a if a.ndim == 2 else None
+
+
+def mtl_matrix_problems(l_h_per_m, c_f_per_m, n: int) -> List[str]:
+    """What is wrong with the per-unit-length matrices of an n-conductor line (empty when valid): each
+    n × n, finite and symmetric within :data:`MTL_SYMMETRY_REL_TOL` of its largest entry; C positive
+    definite; L positive definite, which is what makes every modal velocity real and positive (the
+    squared inverse velocities are the eigenvalues of L·C, those of the symmetric C^½·L·C^½, which by
+    Sylvester's law of inertia has as many eigenvalues <= 0 as L). Shared by :class:`MTL` and the
+    modal decomposition of ``mtl.py``."""
+    out: List[str] = []
+    mats = {}
+    for field_name, value in (("l_h_per_m", l_h_per_m), ("c_f_per_m", c_f_per_m)):
+        a = _square_matrix(value)
+        if a is None or a.shape != (n, n):
+            shape = "not a matrix of numbers" if a is None else f"shape {a.shape}"
+            out.append(f"{field_name} must be {n} x {n} (one row and column per conductor), got {shape}")
+            continue
+        if not np.all(np.isfinite(a)):
+            out.append(f"{field_name} must be finite")
+            continue
+        scale = float(np.max(np.abs(a)))
+        asym = float(np.max(np.abs(a - a.T)))
+        if asym > MTL_SYMMETRY_REL_TOL * scale:
+            out.append(f"{field_name} is not symmetric: max |M - M^T| is {asym / scale:.3g} of its largest "
+                       f"entry (more than {MTL_SYMMETRY_REL_TOL:g}); symmetrise it before use, e.g. "
+                       f"(M + M^T)/2, and say so")
+            continue
+        mats[field_name] = 0.5 * (a + a.T)
+    if "c_f_per_m" in mats:
+        w = np.linalg.eigvalsh(mats["c_f_per_m"])
+        if w[0] <= 0.0:
+            out.append(f"c_f_per_m is not positive definite (smallest eigenvalue {w[0]:.6g} F/m)")
+        elif "l_h_per_m" in mats:
+            wl = np.linalg.eigvalsh(mats["l_h_per_m"])
+            if wl[0] <= 0.0:
+                out.append(f"l_h_per_m is not positive definite (smallest eigenvalue {wl[0]:.6g} H/m), so "
+                           f"not every modal velocity is real and positive (L·C has {int(np.sum(wl <= 0))} "
+                           f"eigenvalue(s) <= 0)")
+    return out
+
+
+@dataclass(frozen=True)
+class MTL:
+    """A lossless, dispersionless multiconductor transmission line of n signal conductors over a
+    reference conductor, ground (node ``"0"``): conductor k runs from ``near_nodes[k]`` to
+    ``far_nodes[k]`` (either end may be ground). ``l_h_per_m`` and ``c_f_per_m`` are its n × n
+    per-unit-length inductance (H/m) and Maxwell capacitance (F/m) matrices, ``length_m`` its length
+    (m). Matrices are stored as tuples of rows (any n × n array is accepted) and must be symmetric
+    within :data:`MTL_SYMMETRY_REL_TOL` (used as (M + Mᵀ)/2: a FEM extraction must be symmetrised by
+    its caller), with C and L positive definite (every modal velocity real and positive); see
+    :func:`mtl_matrix_problems`. At DC each conductor is a short between its two ends (no shunt path:
+    lossless, no G), a DC path for the floating-node check. Simulated by modal decomposition and one
+    Branin method of characteristics per mode in :mod:`coppernicus.engine.si.mtl` (registered with the
+    engine when ``transient`` is imported), which needs every modal delay >= the step h. n = 1 is a
+    :class:`TLine` with Z0 = √(L/C) and delay length·√(L·C)."""
+
+    name: str
+    near_nodes: Tuple[str, ...]
+    far_nodes: Tuple[str, ...]
+    l_h_per_m: Tuple[Tuple[float, ...], ...]
+    c_f_per_m: Tuple[Tuple[float, ...], ...]
+    length_m: float
+
+    def __post_init__(self):
+        for field_name in ("near_nodes", "far_nodes"):
+            value = getattr(self, field_name)
+            if isinstance(value, str):
+                raise TypeError(f"MTL {self.name!r}: {field_name} must be a sequence of node names, one per "
+                                f"conductor, got the string {value!r}")
+            object.__setattr__(self, field_name, tuple(value))
+        for field_name in ("l_h_per_m", "c_f_per_m"):
+            a = _square_matrix(getattr(self, field_name))
+            if a is not None:                 # otherwise kept as given: problems() reports it
+                object.__setattr__(self, field_name, tuple(tuple(float(x) for x in row) for row in a))
+
+    def terminals(self) -> Tuple[str, ...]:
+        return self.near_nodes + self.far_nodes
+
+    def dc_edges(self) -> Tuple[Tuple[str, str], ...]:
+        return tuple(zip(self.near_nodes, self.far_nodes))
+
+    def problems(self) -> List[str]:
+        n = len(self.near_nodes)
+        out: List[str] = []
+        if n == 0 or len(self.far_nodes) != n:
+            out.append(f"needs one near and one far node per conductor (at least one), got {n} near nodes "
+                       f"and {len(self.far_nodes)} far nodes")
+        if n > 1:                             # one conductor: the circuit's two-terminal check reports it
+            out += [f"conductor {k + 1} has both ends on node {a!r}"
+                    for k, (a, b) in enumerate(zip(self.near_nodes, self.far_nodes)) if a == b]
+        if n > 0:
+            out += mtl_matrix_problems(self.l_h_per_m, self.c_f_per_m, n)
+        return out + _positive(self.length_m, "length_m")
 
 
 @dataclass(frozen=True)
