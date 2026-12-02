@@ -11,11 +11,13 @@ networks", IEEE Trans. PAS-88(4), 1969), so every step solves one linear system
 
     A_k · x(t + dt) = H_k · x(t) + B · s(t + dt) + r(t + dt)
 
-``k`` is the step kind (trapezoidal at the step h, or backward Euler at h/m); ``A_k`` and ``H_k``
-are constant sparse matrices stamped once per kind; ``B · s`` are the known time functions
-(source waveforms, sampled at the solve times); ``r`` is what history-based elements add per step
-(empty for lumped R, L, C). Each ``A_k`` is LU-factorized once (SciPy SuperLU, partial pivoting:
-MNA matrices are indefinite) and reused for every step of that kind.
+``k`` is the step kind (trapezoidal at the step h; backward Euler or trapezoidal at h/m around a
+jump; either method over the pieces of a sub-step split at a jump, see the policy below); ``A_k``
+and ``H_k`` are constant sparse matrices stamped once per kind; ``B · s`` are the known time
+functions (source waveforms, sampled at the solve times); ``r`` is what history-based elements add
+per step (empty for lumped R, L, C). Each ``A_k`` is LU-factorized once (SciPy SuperLU, partial
+pivoting: MNA matrices are indefinite) and reused for every step of that kind; the pieces of a
+split sub-step are factorized when their solve comes (costs below).
 
 Companion branch equations, v = v(a) − v(b), i the branch current a → b:
 
@@ -48,14 +50,13 @@ Power Systems 4(2), 1989):
 
   - when T(i+1) is not a grid time, that sub-step samples the source's mean over it in place of
     its end value (exact when the source is linear on each side of the jump; a slope corner in the
-    same sub-step costs O(dt²·Δslope)), so the jump acts for the right part of the sub-step, not
-    h/16 early;
+    same sub-step costs O(dt·Δslope) in the mean, so O(dt²·Δslope) in the sub-step's integral and
+    the state), so the jump acts for the right part of the sub-step, not h/16 early;
   - when T(i+1) is a grid time, whose solve is a recorded sample, the sub-step is SPLIT at the
     jump: trapezoidal from T(i) to t_j (BE if an earlier jump's sub-steps cover it), BE from t_j
-    to T(i+1) with the source's value there. Each piece is a matrix of its own length, factorized
-    once (two per such jump; a periodic source whose edges repeat the same offset reuses them);
-    every recorded sample is thus an ordinary solve with the source's actual value, never a mean.
-    About one off-grid jump in 16 falls there.
+    to T(i+1) with the source's value there. Each piece is a matrix of its own length (two per
+    such jump; costs below); every recorded sample is thus an ordinary solve with the source's
+    actual value, never a mean. About one off-grid jump in 16 falls there.
 
   Jumps a device lists itself are placed the same way (BE sub-steps, split) but not sampled by
   the engine: the device samples its own values.
@@ -63,15 +64,19 @@ Power Systems 4(2), 1989):
   follow; the grid intervals they touch are sub-stepped, their other sub-steps by the trapezoidal
   rule at h/16. A jump on the grid gives exactly one interval of 16 BE sub-steps; one between grid
   points gives two intervals (trapezoidal h/16 before the jump's sub-step and after the 16th BE
-  one). Every jump thus gets the same 16 damping sub-steps and the run stays second order wherever
-  the jump falls (RC 50 Ω / 10 pF, step 31·h + f·h for 24 offsets f in [0, 1) at h = RC/100 … /800,
-  the h/16 multiples and the last sub-step included: capacitor-node errors 0.95–1.00× the on-grid
-  run's, orders 1.96–2.06, the source node exact; a decimal-time periodic ideal pulse: orders 2.00).
+  one). The damping after the jump lasts 15 to 16 BE sub-steps (the sub-step holding an off-grid
+  jump counts as the first, though the jump acts for only part of it), and then either the full
+  step h resumes (the 16th BE sub-step ends on a grid time: jumps on the grid, or inside the first
+  sub-step of an interval) or trapezoidal sub-steps of h/16 continue to the next grid time. The
+  run stays second order wherever the jump falls (RC 50 Ω / 10 pF, step 31·h + f·h for 24
+  offsets f in [0, 1) at h = RC/100 … /800, the h/16 multiples and the last sub-step included:
+  capacitor-node errors 0.94–1.00× the on-grid run's, successive orders 1.92–2.06, the source
+  node exact; a decimal-time periodic ideal pulse: orders 2.00).
   Placing a jump adds no undershoot or overshoot: behind two reactive elements (far node of a
   2-section RC ladder, τ = h/2 … 10h per section; critically damped R-L-C, ω·h = 0.1 and 0.8), a
   jump in the last sub-step, rising or falling, leaves every recorded sample within the two
-  levels (tests). Where the scheme itself overshoots (the trapezoidal residual below), it does so
-  equally for a jump on the grid.
+  levels (tests). Where the scheme itself overshoots (the trapezoidal residual below), the size
+  depends on where the jump falls, a jump on the grid included (measured spread below).
 * Slope changes (ramp corners, every PWL point, finite-rise edges) are NOT damped: the trapezoidal
   rule integrates through them (coordinator ruling 2026-12-02), at the grid times (no step is moved
   onto a corner, which would need another factorized matrix). A corner between grid points makes
@@ -95,12 +100,31 @@ Power Systems 4(2), 1989):
   run second order; a stiff mode with h/τ = 100 is damped by (1 + 100/16)^-16 = 1.7e-14 before
   trapezoidal resumes (one BE step of h: 1e-2; two of h/2: 3.8e-4). Limitation: for
   2 < h/τ < ~30 the residual left after the sub-steps still alternates while it decays by
-  |(2 − h/τ)/(2 + h/τ)| per step, and a monotone response can over- or undershoot by it, wherever
-  the jump falls (step on the grid: critically damped R-L-C at ω·h = 3.2, 2.0 % of the jump; at
-  ω·h = 8, 0.53 %; 2-section RC ladder at τ = h/16, 0.34 %); a smaller h removes it.
+  |(2 − h/τ)/(2 + h/τ)| per step, so a monotone step response over- or undershoots once the full
+  step h resumes. Measured maxima (not a bound for other circuits), ideal 0 → 1 V steps at
+  (50 + f)·h, f over [0, 1) in steps of 1/64 plus 1/16 − 1e-6, 15.5/16, 15/16 + 2e-9 and
+  1 − 2e-9, h = 1 ps (falling steps are the mirror image of these linear responses):
+
+  - critically damped series R-L-C, ω·h = 0.5 … 32: 2.70 % of the jump with the step on the grid
+    (at ω·h = 3.9), 3.13 % at the worst offset (ω·h = 4.0, f = 1/16 − 1e-6);
+  - series R-L-C with ζ = 1.5, ω_n·h = 0.5 … 32: 1.49 % on the grid (ω_n·h = 7.5), 1.78 % worst;
+  - RC ladders of 2, 3, 4 and 6 equal sections, τ = RC per section from h/32 (2, 3 sections) or
+    h/256 (4, 6) to 10h: 1.49–1.59 % on the grid, 1.78–1.87 % worst, each where its slowest mode
+    has h/τ ≈ 3–4 (2 sections: τ = h/8).
+
+  The size depends on where the jump falls, through how the BE sub-steps end: at ω·h = 4 the
+  critically damped R-L-C gives 2.69 % on the grid, 3.13 % at f = 1/16 − 1e-6 (16th BE sub-step
+  on the grid, the jump acting for a sliver of the first), 0.14 % at f = 1/16 (trapezoidal h/16
+  sub-steps follow the BE ones), 0.38 % at f = 0.35, 2.46 % at f = 15.5/16; 0.14–3.13 % over the
+  scan. Not reported per run; a smaller h removes it (task 2.2 checks h ≤ τ_min/2).
 * Costs: up to two more constant matrices (BE at h/16; trapezoidal at h/16 when a jump falls off
-  the grid), plus two per jump that splits a sub-step, each factorized once, before the step loop,
-  when the run needs it; 16 solves per sub-stepped interval, one more per split.
+  the grid), each factorized once, before the step loop, when the run needs it; 16 solves per
+  sub-stepped interval. A jump that splits a sub-step adds one solve and two matrices (the piece
+  lengths), factorized when their solves come and kept in a cache of :data:`PIECE_CACHE`
+  matrices (least recently used dropped), so memory stays bounded however many jumps split. A
+  piece reuses a cached matrix only for a bit-identical length: at most two factorizations per
+  split, fewer when edges repeat an offset (an ideal pulse with all 80 edges at one offset: 17 and
+  18 piece factorizations at h = 1 and 0.7 ps; incommensurate edges: two per split).
   ``be_substeps=0`` disables BE (pure trapezoidal, for verification: a jump between grid times
   then acts from the next grid time).
 * Jumps are static: a device lists its own (``jumps_s``) before the run and cannot see the
@@ -125,7 +149,8 @@ Time grid
 ---------
 Outputs at t_k = k·h (computed as k·h, never accumulated), k = 0 … N with
 N = ceil(stop_s/h − 1e-9); a stop that is not a multiple of h is rounded up, with a warning.
-Sub-steps fall between grid points (t_k + j·h/16, computed as (k + j/16)·h) and are not recorded.
+Sub-steps fall between grid points (t_k + j·h/16, computed as (k + j/16)·h), and a split
+sub-step adds a solve at the jump time itself (any time between those); neither is recorded.
 
 Element interface (how later element types plug in without touching the step loop)
 ---------------------------------------------------------------------------------
@@ -145,12 +170,15 @@ so per-step work is vectorised per type and never one Python call per element. A
 * ``stamp_dc(a, b)``: the operating-point equations (a lossless line is a short at DC; a nonlinear
   table its DC form);
 * ``excitations()``: known time functions entering the right-hand side (rows, coefficients,
-  waveform), sampled by the engine at every solve time; ``jumps_s(stop_s)``: extra times where a
-  value the device imposes jumps (none for a continuous time-scaled IBIS table k(t));
+  waveform), sampled by the engine at every solve time; ``jumps_s(stop_s, start_s)``: extra times
+  in [start_s, stop_s) where a value the device imposes jumps (none for a continuous time-scaled
+  IBIS table k(t)); the engine asks from −1e-9·h, so a jump that rounds below 0 is taken at 0;
 * ``rhs(b, t_s, kind)`` and ``commit(x, t_s, on_grid)`` for history that is not a linear map of the
   previous solution (``has_step_hooks = True``): ``rhs`` adds the step's history terms for the solve
-  at ``t_s``, which is a grid time or a sub-step time BETWEEN grid points; ``commit`` follows every
-  solve, the operating point included (t = 0, ``on_grid`` True), sub-steps with ``on_grid`` False.
+  at ``t_s``, which is a grid time, a sub-step time (k + j/16)·h or, in a split sub-step, a jump
+  time (any time between grid points; ``kind.dt_s`` is then the time since the previous solve);
+  ``commit`` follows every solve, the operating point included (t = 0, ``on_grid`` True), every
+  solve between grid points with ``on_grid`` False.
   A delayed-history element (Branin MoC line, modal MTL) therefore records samples with their
   times in ``commit`` and evaluates its history at the arbitrary time ``t_s − delay`` in ``rhs`` by
   interpolation (its delay must be >= h so that time is never later than the last committed
@@ -173,7 +201,7 @@ per element. Correctness first: no further optimisation in this task.
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -195,6 +223,7 @@ from coppernicus.engine.si.circuit import (
 from coppernicus.engine.solve import Cancelled
 
 BE_SUBSTEPS = 16          # backward-Euler sub-steps of h/16 after each jump (module docstring)
+PIECE_CACHE = 4           # split-piece matrices kept at once (least recently used dropped)
 GRID_TOL = 1e-9           # a jump within GRID_TOL·h (+ 4 ulp) of a sub-grid time, either side, is at it
 
 
@@ -275,7 +304,7 @@ class Device:
     def excitations(self) -> List[Excitation]:
         return []
 
-    def jumps_s(self, stop_s: float) -> List[float]:
+    def jumps_s(self, stop_s: float, start_s: float = 0.0) -> List[float]:
         return []
 
     def dc_paths(self) -> List[DcPath]:
@@ -470,7 +499,7 @@ class TransientResult:
     per source (SPICE sign: positive into the + terminal through the source; a current source's is
     its waveform). Run facts: ``step_s`` h, ``end_s`` the last time, ``be_substeps``,
     ``be_intervals`` (grid intervals sub-stepped for a jump's BE damping), ``jumps_s`` (the value
-    jumps in the run),
+    jumps in the run, as taken: one within 1e-9·h before t = 0 is listed at 0),
     ``n_factorizations`` (LU factorizations, the operating point included), ``n_solves`` (time-step
     solves); ``assumptions`` and ``warnings`` as data."""
 
@@ -519,8 +548,8 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     # ---- value jumps and the step plan
     early = -GRID_TOL * h                          # a jump this close before t = 0 is taken at t = 0
     owned = [(t, j) for j, x in enumerate(excitations) for t in x.wave.jumps_s(end, early)]
-    owned += [(t, None) for d in devices for t in d.jumps_s(end) if early <= t < end]
-    jumps = tuple(sorted({t for t, _ in owned}))
+    owned += [(t, None) for d in devices for t in d.jumps_s(end, early) if early <= t < end]
+    jumps = tuple(sorted({max(t, 0.0) for t, _ in owned}))   # one just below 0 is taken at 0
     plan = _plan(owned, excitations, h, n_steps, m)
     s_all = None
     if excitations:
@@ -555,10 +584,12 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
         return (_factor(a.matrix(n), f"the {kind.method} step matrix (dt = {kind.dt_s:.6g} s)"),
                 hist.matrix(n))
 
+    n_base = 3 if m > 0 else 1                          # kinds before the split pieces (_plan)
     systems = {}
-    for kid in sorted(set(plan.kinds.tolist())):
+    for kid in sorted(k for k in set(plan.kinds.tolist()) if k < n_base):
         systems[kid] = system(plan.step_kinds[kid]) + (plan.step_kinds[kid],)
         n_fact += 1
+    pieces: "OrderedDict[int, tuple]" = OrderedDict()      # split-piece matrices, LRU
 
     # ---- recorded quantities
     probes = [p for p in circuit.probes]
@@ -581,7 +612,16 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     k = 0
     for p, (kid, t, on_grid) in enumerate(zip(plan.kinds.tolist(), plan.times.tolist(),
                                               plan.on_grid.tolist())):
-        lu, hist, kind = systems[kid]
+        if kid < n_base:
+            lu, hist, kind = systems[kid]
+        elif kid in pieces:
+            pieces.move_to_end(kid)
+            lu, hist, kind = pieces[kid]
+        else:
+            lu, hist, kind = pieces[kid] = system(plan.step_kinds[kid]) + (plan.step_kinds[kid],)
+            n_fact += 1
+            if len(pieces) > PIECE_CACHE:
+                pieces.popitem(last=False)
         b = hist @ x
         if s_all is not None:
             b += b_src @ s_all[p]
@@ -636,8 +676,9 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
         n_extra = len(set(plan.kinds.tolist()) - {0, 1, 2})
         assumptions.append(
             f"{plan.split} jump(s) fall inside the last sub-step before a grid time: that sub-step is "
-            "split at the jump (trapezoidal before it, BE after), so the recorded sample is an "
-            f"ordinary solve; {n_extra} extra matrix factorization(s) for the pieces")
+            "split at the jump (trapezoidal before it, or BE when an earlier jump's sub-steps cover "
+            "it; BE after), so the recorded sample is an ordinary solve; "
+            f"{n_extra} distinct piece matrices")
     if plan.start_jumps:
         assumptions.append(f"{plan.start_jumps} jump(s) within {GRID_TOL:g}·h before t = 0 taken at "
                            "t = 0 (the operating point uses the value before the jump)")
@@ -869,8 +910,8 @@ def _plan(owned: Sequence[Tuple[float, Optional[int]]], excitations: Sequence[Ex
 def _mean(wave: Waveform, a: float, b: float, jumps: Sequence[float]) -> float:
     """Mean of ``wave`` over (a, b], cut at its jumps inside: per piece the trapezoid of its right
     limit at the start and its (left-continuous) value at the end. Exact when each piece is linear;
-    a slope corner inside a piece (a PWL point, a ramp's end) is not cut, which costs O(dt²·Δslope)
-    of the mean."""
+    a slope corner inside a piece (a PWL point, a ramp's end) is not cut: the mean is then off by
+    O(dt·Δslope) (at most Δslope·dt/8 for one corner), the sub-step's integral by O(dt²·Δslope)."""
     pts = [a] + sorted(t for t in set(jumps) if a < t < b) + [b]
     total = 0.0
     for p, q in zip(pts, pts[1:]):

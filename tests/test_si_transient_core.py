@@ -582,6 +582,23 @@ def test_no_recorded_sample_leaves_the_levels_after_a_jump_in_the_last_sub_step(
             assert v.min() >= -1e-9 and v.max() <= 1.0 + 1e-9, (f, before, v.min(), v.max())
 
 
+def test_split_piece_cache_bounds_memory_without_changing_results(monkeypatch):
+    """An ideal pulse with all 80 edges inside the last sub-step before a grid time, at one offset:
+    with a 1-matrix piece cache every piece is factorized when its solve comes (2 per split), with
+    a large one identical lengths share; the waveforms are the same either way."""
+    h = 1e-12
+    pulse = Pulse(0.0, 1.0, (5 + 15.5 / 16) * h, 0.0, 0.0, 20 * h, 40 * h)
+    runs = {}
+    for size in (1, 1000):
+        monkeypatch.setattr(tr, "PIECE_CACHE", size)
+        runs[size] = rc_driven(pulse, h, 1600 * h)
+    small, large = runs[1], runs[1000]
+    assert any("80 jump(s) fall inside the last sub-step" in a for a in small.assumptions)
+    assert small.n_factorizations == 4 + 2 * 80           # operating point, trap h, BE and trap h/16
+    assert large.n_factorizations < small.n_factorizations
+    assert np.allclose(small.node_voltages_v["out"], large.node_voltages_v["out"], rtol=1e-9, atol=1e-12)
+
+
 def test_jump_rounding_just_below_t0_keeps_its_edge():
     """A step at t0 = −1e-25 s (a computed delay that rounds below 0) is taken at t = 0: the run
     equals the step at t = 0 and is not warned as a source changing before t = 0."""
@@ -590,6 +607,7 @@ def test_jump_rounding_just_below_t0_keeps_its_edge():
     assert np.allclose(early.node_voltages_v["out"], at_zero.node_voltages_v["out"], rtol=1e-9,
                        atol=1e-9 * RC_V)
     assert early.node_voltages_v["out"][0] == pytest.approx(0.0, abs=1e-9 * RC_V)
+    assert early.jumps_s == (0.0,)                        # listed where it was taken
     assert not any("changes before t = 0" in w for w in early.warnings)
     assert any("before t = 0 taken at t = 0" in a for a in early.assumptions)
 
