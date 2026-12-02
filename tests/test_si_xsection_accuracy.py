@@ -50,7 +50,7 @@ from coppernicus.engine.si.xsection import (
     SegmentShape,
 )
 from coppernicus.engine.si.xsection_accuracy import (
-    MIN_NODE_GROWTH,
+    MAX_FIELD_EDGE_RATIO,
     TRUNCATION_RESOLVED_PCT,
     ErrorControl,
     discretisation_error_pct,
@@ -324,7 +324,8 @@ def test_default_extraction_reports_its_parts():
     assert d.decay_ratio == pytest.approx(d.delta_2_pct / ex.box_delta_pct, rel=1e-12)
     assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct + d.delta_2_pct / (1 - d.decay_ratio),
                                                     rel=1e-12)
-    assert ex.levels[-1].mesh.nodes >= MIN_NODE_GROWTH * ex.levels[-2].mesh.nodes
+    edges = [r.mesh.field_edge_mm for r in ex.levels]
+    assert edges[-1] <= MAX_FIELD_EDGE_RATIO * edges[-2]   # the field region refines (NB1)
     assert ex.c_extrapolation.order_source == "measured" and 1.0 <= ex.c_extrapolation.order <= 2.0
     assert len(ex.c_extrapolation.level_changes_pct) == 2
     assert len(ex.levels) == 3
@@ -441,17 +442,19 @@ def test_untrusted_orders_are_floored_by_the_level_changes():
     assert discretisation_error_pct(trusted, trusted) == pytest.approx(trusted.correction_pct, rel=1e-12)
 
 
-def _over_narrow_plane(height_mm: float, clearance_mm: float, eps_r: Optional[float]) -> CrossSection:
-    """A weakly referenced line: a 0.2 × 0.035 mm trace height_mm above a plane only 1 mm wide (0.035 mm
-    thick), on a substrate of eps_r filling 0…height_mm (None: air), the box clearance_mm from the copper
-    on every side. The plane does not reach the box walls: the box takes a share of the return charge that
-    decays far slower than a dipole's (the review's I2)."""
-    plane = Conductor("GND", "reference", (PolygonShape.rectangle(-0.5, 0.5, -PLANE_T_MM, 0.0),))
+def _over_narrow_plane(height_mm: float, clearance_mm: float, eps_r: Optional[float],
+                       plane_w_mm: float = 1.0) -> CrossSection:
+    """A weakly referenced line: a 0.2 × 0.035 mm trace height_mm above a plane only plane_w_mm wide
+    (0.035 mm thick), on a substrate of eps_r filling 0…height_mm (None: air), the box clearance_mm from
+    the copper on every side. The plane does not reach the box walls: the box takes a share of the return
+    charge that decays far slower than a dipole's (the review's I2)."""
+    a = plane_w_mm / 2
+    plane = Conductor("GND", "reference", (PolygonShape.rectangle(-a, a, -PLANE_T_MM, 0.0),))
     trace = Conductor("S", "signal", (PolygonShape.rectangle(-0.1, 0.1, height_mm, height_mm + 0.035),))
     bands = () if eps_r is None else (DielectricBand(0.0, height_mm, eps_r),)
     r = clearance_mm
     return CrossSection((plane, trace), bands,
-                        DomainBox(-0.5 - r, 0.5 + r, -PLANE_T_MM - r, height_mm + 0.035 + r))
+                        DomainBox(-a - r, a + r, -PLANE_T_MM - r, height_mm + 0.035 + r))
 
 
 #: The review's two probes, in this file's geometry: the 1 mm trace on a substrate in a 3 mm clearance, and
@@ -525,21 +528,24 @@ def test_isolated_trace_is_no_reference_whatever_the_target(target_pct):
 
 
 def test_levels_that_barely_refine_are_not_reliable():
-    """Re-review N1: on this mesh a ×2 finer size field adds only ~10 % nodes (1279 / 1413 / 1581): the
-    level changes are re-meshing, not convergence, and the "measured" order near 2 is noise. The finest
-    pair growing by less than MIN_NODE_GROWTH makes the order untrusted: not reliable, the level floor
-    applied, the levels named."""
+    """Re-review N1: on this mesh a ×2 finer size field adds only ~10 % nodes (1279 / 1413 / 1581) and the
+    elements where the field is (the thin slab, held by the geometry) barely shrink: the level changes are
+    re-meshing, not convergence, and the "measured" order near 2 is noise. A field-energy-weighted edge
+    shrinking by less than MAX_FIELD_EDGE_RATIO (1/√2) on the finest pair makes the order untrusted (re-
+    review 2 NB1: the measure replaces the node count): not reliable, the level floor applied, the levels
+    named."""
     case = next(c for c in loo.RECTANGLE_EXTRA if c.quantity == "z0")          # V1 In5 SE 0.135
     ex = extract(_loo_section(case), MeshSettings(h_near_mm=0.005, grading=0.6))
     nodes = [r.mesh.nodes for r in ex.levels]
-    print(f"barely refining levels: nodes {nodes}, orders {ex.c_extrapolation.measured_order}/"
-          f"{ex.c0_extrapolation.measured_order}, estimate {ex.error_estimate_pct:.3g} %, Z0 {ex.z0_ohm:.4f} "
-          f"vs LoO {case.z_ohm}")
-    assert nodes[-1] < MIN_NODE_GROWTH * nodes[-2]
+    edges = [r.mesh.field_edge_mm for r in ex.levels]
+    print(f"barely refining levels: nodes {nodes}, field edges {edges}, orders "
+          f"{ex.c_extrapolation.measured_order}/{ex.c0_extrapolation.measured_order}, estimate "
+          f"{ex.error_estimate_pct:.3g} %, Z0 {ex.z0_ohm:.4f} vs LoO {case.z_ohm}")
+    assert edges[-1] > MAX_FIELD_EDGE_RATIO * edges[-2]
     assert not ex.estimate_reliable and not ex.within_target
     assert not ex.c_extrapolation.reliable and not ex.c0_extrapolation.reliable
     assert ex.discretisation_error_pct >= _level_floor_pct(ex) * (1 - 1e-12)
-    assert any("levels 2 and 3" in w and "nodes" in w for w in ex.warnings)
+    assert any("levels 2 and 3" in w and "barely refines" in w for w in ex.warnings)
 
 
 def test_weak_reference_under_a_loose_target_is_still_weak():
@@ -551,6 +557,79 @@ def test_weak_reference_under_a_loose_target_is_still_weak():
     assert ex.no_reference == () and ex.domain.weak_reference
     assert not ex.estimate_reliable and not ex.within_target
     assert any("weak reference" in w for w in ex.warnings)
+
+
+#: Re-review 2 C1: a 0.5 mm reference, εr 4.3, h 0.05 mm, 96 mm clearance. The first box change sits
+#: under the 0.05 % trigger, but the tail is logarithmic (≥ 0.184 % measured to 6.1 m, about 0.47 % by
+#: a 1/ln R fit): the reviewer's finer mesh (h_near 0.0006, grading 0.05) and the defaults.
+NARROW_REFERENCE_MESHES = (MeshSettings(h_near_mm=0.0006, grading=0.05), None)
+
+
+@pytest.mark.parametrize("settings", NARROW_REFERENCE_MESHES)
+def test_narrow_reference_gets_a_second_doubling_under_the_trigger(settings):
+    """Re-review 2 C1: no reference conductor reaches the box's side walls, so the second doubling runs
+    whatever δ1; the log tail comes back weak (or at least not reliable), never "within target"."""
+    ex = extract(_over_narrow_plane(0.05, 96.0, 4.3, plane_w_mm=0.5), settings)
+    d = ex.domain
+    print(f"0.5 mm reference at 96 mm ({settings}): δ1 {ex.box_delta_pct:.4g} %, δ2 {d.delta_2_pct} %, r "
+          f"{d.decay_ratio}, estimate {ex.error_estimate_pct:.3g} %, reliable {ex.estimate_reliable}")
+    assert ex.box_delta_pct < TRUNCATION_RESOLVED_PCT          # under the trigger: the geometric rule ran it
+    assert d.box_2 is not None and ex.box_check_2 is not None
+    assert d.weak_reference or not ex.estimate_reliable
+    assert not ex.within_target
+
+
+MASK_ER = 3.5           # a solder mask's εr (LPI masks: about 3.3-4.0); the guard does not depend on it
+
+
+def _masked_microstrip(mask_mm: float, clearance_mm: float, h_mm: float = 0.2, w_mm: float = 0.3,
+                       s_mm: Optional[float] = None) -> CrossSection:
+    """A w_mm × 0.035 mm trace (a pair at spacing s_mm when given) on a substrate h_mm thick (εr 4.3) over
+    a plane filling the box's width; a flat mask band mask_mm thick (0: none) on the substrate across the
+    whole box; the box clearance_mm from the copper on the sides and the top (re-review 2 NB1's cuts)."""
+    t = 0.035
+    strips = ((("S", -w_mm / 2, w_mm / 2),) if s_mm is None else
+              (("P", -s_mm / 2 - w_mm, -s_mm / 2), ("N", s_mm / 2, s_mm / 2 + w_mm)))
+    x = max(abs(v) for _, x0, x1 in strips for v in (x0, x1)) + clearance_mm
+    plane = Conductor("GND", "reference", (PolygonShape.rectangle(-x, x, -t, 0.0),))
+    signals = tuple(Conductor(n, "signal", (PolygonShape.rectangle(x0, x1, h_mm, h_mm + t),))
+                    for n, x0, x1 in strips)
+    bands = (DielectricBand(0.0, h_mm, 4.3),) + ((DielectricBand(h_mm, h_mm + mask_mm, MASK_ER),)
+                                                 if mask_mm else ())
+    return CrossSection((plane,) + signals, bands, DomainBox(-x, x, -t, h_mm + t + clearance_mm))
+
+
+#: Re-review 2 NB1: thin bands across the whole box (a mask, a thin substrate) hold nodes that never
+#: refine, so the node count grows by less than ×2 on the finest pair (×1.65-1.99) while the field region
+#: refines ×4: (mask, clearance, h, w, pair spacing).
+THIN_BAND_CASES = ((0.01, 12.0, 0.2, 0.3, None), (0.005, 6.0, 0.2, 0.3, None), (0.025, 24.0, 0.2, 0.3, None),
+                   (0.01, 24.0, 0.2, 0.2, 0.1), (0.0, 48.0, 0.05, 0.1, None), (0.0, 48.0, 0.05, 0.2, None))
+
+
+def _z_ohm(ex) -> tuple[float, ...]:
+    return (ex.z0_ohm,) if ex.z0_ohm is not None else (ex.pair.z_odd_ohm, ex.pair.z_even_ohm)
+
+
+@pytest.mark.parametrize("mask_mm, clearance_mm, h_mm, w_mm, s_mm", THIN_BAND_CASES)
+def test_thin_full_width_bands_do_not_make_default_meshes_unreliable(mask_mm, clearance_mm, h_mm, w_mm, s_mm):
+    """Re-review 2 NB1: at the defaults these cuts are reliable and within target, and their true error is
+    inside the estimate. The truth: the same section (same box, so the truncation cancels) re-extracted
+    with h_near half the finest level's and grading 0.05 (the reviewer's rule); its own estimate is added
+    to the measured difference, so the check holds whatever the reference's own error."""
+    section = _masked_microstrip(mask_mm, clearance_mm, h_mm, w_mm, s_mm)
+    ex = extract(section)
+    fine = MeshSettings(h_near_mm=ex.levels[-1].settings.h_near_mm / 2, grading=0.05)
+    ref = extract(section, fine)
+    true_pct = max(100 * abs(a / b - 1) for a, b in zip(_z_ohm(ex), _z_ohm(ref)))
+    nodes = [r.mesh.nodes for r in ex.levels]
+    edges = [r.mesh.field_edge_mm for r in ex.levels]
+    print(f"thin band {mask_mm} mm, h {h_mm}, w {w_mm}, s {s_mm}, {clearance_mm} mm: nodes {nodes}, field "
+          f"edge ratio {edges[-1] / edges[-2]:.3f}, estimate {ex.error_estimate_pct:.3g} %, true "
+          f"{true_pct:.3g} % (reference estimate {ref.error_estimate_pct:.3g} %)")
+    assert ex.estimate_reliable and ex.within_target
+    assert edges[-1] <= MAX_FIELD_EDGE_RATIO * edges[-2]
+    assert ref.estimate_reliable
+    assert true_pct + ref.error_estimate_pct <= ex.error_estimate_pct
 
 
 def test_reference_segment_lying_along_a_wall_keeps_its_drawn_end():

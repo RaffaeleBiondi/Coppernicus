@@ -46,10 +46,12 @@ Method.
 - Reliability: the estimate is reliable only when both orders were measured on three distinct levels
   and are not below the floor 0.5, and the reference is not weak. Otherwise (two levels; levels not
   monotone and convergent; identical levels, i.e. a size field that does not refine the mesh where the
-  field is; a finest pair of levels growing by less than ×2 in nodes, i.e. a size field that barely
-  controls the mesh, whose "order" is re-meshing noise; an order below 0.5; a weak reference; a
-  conductor with no reference) the value shown is a lower bound, the result is never "within target",
-  and a warning says why. An untrusted order also takes the level floor (below).
+  field is; a finest pair of levels whose mesh where the field is barely refines, i.e. the
+  field-energy-weighted edge (``MeshStats.field_edge_mm``) shrinks by less than 1/√2, so the "order" is
+  re-meshing noise; an order below 0.5; a weak reference; a conductor with no reference) the value
+  shown is not a bound (a floored discretisation part may be far above the true error, a weak
+  reference's truncation part below it), the result is never "within target", and a warning says
+  why. An untrusted order also takes the level floor (below).
 - Domain check: the box clearance to the signal copper doubled on every side; reference copper and
   dielectric bands reaching the box wall are continued straight to the new wall (the cut already
   assumes they continue beyond the box: the 0 V wall stands in for them), bands outside the box are
@@ -65,7 +67,14 @@ Method.
   tail δ2·r/(1 − r) = δ1 + δ2/(1 − r) (r = ¼, a dipole: 4/3·δ1 as above). r ≥ ½, slower than the R^-1
   of a half-plane edge: a weak reference (a plane that does not reach the walls, an island: the field
   returning to infinity decays as 1/ln R): the impedance depends on copper outside the window, the
-  truncation shown is δ1 + δ2 (a lower bound), and the estimate is not reliable.
+  truncation shown is δ1 + δ2 (a lower bound), and the estimate is not reliable. When no reference
+  conductor reaches either side wall of the box (a narrow reference), the second doubling runs whatever δ1
+  (Task 0.3b re-review 2 C1: a slow tail can sit under the 0.05 % trigger). Just above the trigger, r is
+  close to the box check's noise: a dipole case has been seen at r 0.506 (falsely weak) and a weak one
+  at 0.495 (re-review 2 NB2); the verdict near r = ½ is uncertain. Known limit of the geometric rule:
+  where the references stop short of the side walls but hold the field (a stripline whose planes end
+  before the walls), δ1 and δ2 are both noise (~10^-3 %) and r is noise too: it can come back ≥ ½, a
+  false "weak reference" (not reliable; never a false "within target").
 - Estimate: error_estimate_pct = discretisation + truncation; above the target (option, default
   0.5 %, spec A3), or not reliable, the result carries a warning and is not "within target".
 - "No reference" (spec A9): a signal conductor whose return charge goes more than half to the box
@@ -132,12 +141,15 @@ LEVEL_FLOOR_FACTOR = 1.0
 #: Successive levels whose matrices differ by less than this (relative, every excitation) count as the
 #: same: the size field did not refine the mesh where the field is, so they say nothing about the error.
 SAME_LEVEL_REL = 1e-12
-#: The least node growth from the 2h to the finest level for a trusted order. A 2× finer size field in
-#: 2-D multiplies the nodes by about 4 where the size field controls the mesh (every default gate case:
-#: ≥ ×3.09 on that pair; meshes whose "measured" order was noise: ×1.10-1.30, Task 0.3b re-review N1).
-#: Below ×2, the geometric mean of no refinement (×1) and full refinement (×4), the levels are mostly
-#: the same elements re-meshed: their changes are not convergence, and the order is not trusted.
-MIN_NODE_GROWTH = 2.0
+#: The largest ratio finest / 2h of the mesh size where the field is (``MeshStats.field_edge_mm``, the
+#: triangles' longest edge weighted by their share of the field energy) for a trusted order: 1/√2, the
+#: geometric mean of no refinement (1) and the full halving a ×2 finer size field gives (0.5). Above it
+#: the field region barely refines (elements held by the geometry, e.g. thin dielectric bands in the
+#: field), the level changes are re-meshing, not convergence, and the order is not trusted (Task 0.3b
+#: re-reviews 1 N1 and 2 NB1: a count of nodes, or of edges on the conductors, does not see where the
+#: field is: thin bands far from it hold nodes without harm, and boundary edges refine while the gap's
+#: elements stay put).
+MAX_FIELD_EDGE_RATIO = 1.0 / math.sqrt(2.0)
 #: The domain check's clearance factor (spec A3: "box ×2").
 BOX_FACTOR = 2.0
 #: The decay exponent of the truncation error with the box clearance (a 2-D dipole far field), used when
@@ -207,10 +219,11 @@ class DomainCheck:
     ``delta_c_self_pct``: per signal conductor |ΔC_ii| / C_ii (%); ``box_charge_share``: per signal
     conductor, the box's share of its charge returning on the references (fraction, finest level);
     ``truncation_error_pct``: the estimated truncation error of the reported values (%). When the first
-    doubling's ½(δC + δC0) exceeds :data:`TRUNCATION_RESOLVED_PCT`, a second one: ``box_2`` (None: not
-    done), its changes ``delta_c_2_pct`` / ``delta_c0_2_pct`` against the first enlarged box,
-    ``delta_2_pct`` = ½(δC + δC0) of them, ``decay_ratio`` = delta_2 / the first doubling's ½(δC + δC0),
-    and ``weak_reference``: the ratio is at or above :data:`WEAK_REFERENCE_DECAY_RATIO`."""
+    doubling's ½(δC + δC0) exceeds :data:`TRUNCATION_RESOLVED_PCT`, or no reference conductor reaches
+    a side wall of the box, a second one: ``box_2`` (None: not done), its changes ``delta_c_2_pct`` /
+    ``delta_c0_2_pct`` against the first enlarged box, ``delta_2_pct`` = ½(δC + δC0) of them,
+    ``decay_ratio`` = delta_2 / the first doubling's ½(δC + δC0), and ``weak_reference``: the ratio is at
+    or above :data:`WEAK_REFERENCE_DECAY_RATIO`."""
     box: DomainBox
     settings: MeshSettings
     delta_c_pct: float
@@ -250,8 +263,8 @@ class Extraction:
     mode (C and L alone: see ``c_extrapolation``, ``c0_extrapolation`` and ``domain``);
     ``box_delta_pct``: the box ×2 change, ½(δC + δC0); ``estimate_reliable``: False when the order could
     not be measured (two levels, levels not monotone and convergent or identical, an order below the
-    floor, levels that barely refine) or the reference is weak or missing: the estimate is then a lower
-    bound, said in ``warnings``;
+    floor, a field region that barely refines) or the reference is weak or missing: the estimate is
+    then not a bound (see the module docstring), said in ``warnings``;
     ``within_target``: reliable AND estimate ≤ ``target_error_pct``. ``levels``: the solves, coarsest
     first; ``box_check`` / ``box_check_2``: the enlarged-box solves (box ×2 and ×4, on the 2h level's
     mesh; the second None when not done)."""
@@ -374,6 +387,26 @@ def discretisation_error_pct(c_info: Extrapolation, c0_info: Extrapolation) -> f
             return e.correction_pct
         return max(e.correction_pct, LEVEL_FLOOR_FACTOR * max(e.level_changes_pct, default=0.0))
     return 0.5 * (part(c_info) + part(c0_info))
+
+
+def _reference_reaches_a_side_wall(section: CrossSection) -> bool:
+    """Whether any reference copper reaches the box's left or right wall (within :data:`WALL_MM`). None
+    does: every reference is narrower than the window, and its tail may be logarithmic (re-review 2 C1).
+    A reference reaching one side wall only keeps the δ1 trigger: its far side is a half-plane edge,
+    whose changes halve per doubling (a tail 2·δ1, against the dipole's 4/3·δ1: under the trigger at most
+    0.033 % more than shown)."""
+    box = section.box
+    for c in section.conductors:
+        if c.role == ROLE_SIGNAL:
+            continue
+        poly, lines = _copper(c)
+        geom = shapely.union_all([poly, *lines])
+        if geom.is_empty:
+            continue
+        x0, _, x1, _ = geom.bounds
+        if x0 <= box.x0_mm + WALL_MM or x1 >= box.x1_mm - WALL_MM:
+            return True
+    return False
 
 
 # ---- the enlarged domain ----------------------------------------------------------------------------------
@@ -617,9 +650,11 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
     box_res_2 = None
     second: Dict[str, object] = {}
     weak = False
-    if box_delta > TRUNCATION_RESOLVED_PCT:
-        # a resolved first change: a second doubling measures how fast the box changes decay (Task 0.3b
-        # review I2; re-review R1: a fixed trigger, independent of the user's target)
+    lateral = _reference_reaches_a_side_wall(section)
+    if box_delta > TRUNCATION_RESOLVED_PCT or not lateral:
+        # a resolved first change, or no reference reaching the box's side walls (a narrow reference: a
+        # slow tail can sit under the trigger, re-review 2 C1): a second doubling measures how fast the
+        # box changes decay (review I2; re-review R1: independent of the user's target)
         big_2 = enlarged(big)
         box_res_2 = solve(big_2, base.settings)
         d2_c = _relative_change(box_res_2.c_f_per_m - box_res.c_f_per_m, box_res.c_f_per_m, "C")
@@ -640,8 +675,9 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
                          delta_c0_pct=100.0 * d_c0, delta_c_self_pct=tuple(float(100.0 * x) for x in d_self),
                          box_charge_share=tuple(float(x) for x in share), truncation_error_pct=trunc,
                          **second)
-    growth = levels[-1].mesh.nodes / levels[-2].mesh.nodes
-    barely = growth < MIN_NODE_GROWTH
+    edges = (levels[-2].mesh.field_edge_mm, levels[-1].mesh.field_edge_mm)
+    edge_ratio = edges[1] / edges[0]
+    barely = edge_ratio > MAX_FIELD_EDGE_RATIO
     if barely:                                  # the order rests on re-meshing, not convergence (N1)
         c_info, c0_info = replace(c_info, reliable=False), replace(c0_info, reliable=False)
     disc = discretisation_error_pct(c_info, c0_info)
@@ -655,11 +691,12 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
     warnings += [f"C: {w}" for w in c_info.warnings] + [f"C0: {w}" for w in c0_info.warnings]
     if barely:
         n = len(levels)
-        warnings.append(f"mesh levels {n - 1} and {n} (coarsest first) grow by only ×{growth:.3g} in nodes "
-                        f"({levels[-2].mesh.nodes} → {levels[-1].mesh.nodes}; a ×2 finer size field gives "
-                        f"about ×4, the trust threshold is ×{MIN_NODE_GROWTH:g}): the size field barely "
-                        "controls the mesh, the level changes are re-meshing, not convergence; the order is "
-                        "not trusted (level floor applied), no reliable error estimate")
+        warnings.append(f"mesh levels {n - 1} and {n} (coarsest first): the mesh where the field is barely "
+                        f"refines (field-energy-weighted edge {edges[0]:.4g} → {edges[1]:.4g} mm, ratio "
+                        f"{edge_ratio:.3g}; a ×2 finer size field halves it, the trust threshold is "
+                        f"{MAX_FIELD_EDGE_RATIO:.3g}): elements held by the geometry, the level changes are "
+                        "re-meshing, not convergence; the order is not trusted (level floor applied), no "
+                        "reliable error estimate")
     for k in range(len(levels) - 1):
         a, b = levels[k], levels[k + 1]
         if (max(c_info.level_changes_pct[k], c0_info.level_changes_pct[k]) <= 100.0 * SAME_LEVEL_REL
@@ -680,8 +717,8 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
                         f"return field); no reliable error estimate (the truncation {trunc:.3g} % is the "
                         "measured change only, a lower bound)")
     if not reliable:
-        warnings.append(f"no reliable error estimate: the {estimate:.3g} % shown is a lower bound "
-                        "(see the warnings above); not within the target")
+        warnings.append(f"no reliable error estimate: the {estimate:.3g} % shown is not a bound (it may be "
+                        "far above or below the true error; see the warnings above); not within the target")
     if estimate > target:
         cause = ("the domain truncation dominates: enlarge the box" if trunc >= disc else
                  "the discretisation dominates: refine the mesh (a smaller h_near_mm)")
@@ -717,14 +754,16 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
         "new wall (a reference segment only where it leaves through the wall: one lying along a wall keeps "
         "its drawn ends), bands outside the box dropped; solved on the 2h level's mesh settings",
         f"truncation error: when the box ×{BOX_FACTOR:g} change δ1 = ½(δC + δC0) is at the noise level "
-        f"(≤ {TRUNCATION_RESOLVED_PCT:g} %, independent of the target), δ1 / (1 − {BOX_FACTOR:g}^-"
-        f"{TRUNCATION_DECAY:g}) (a far field decaying as a 2-D dipole's); above it, a second doubling, the "
-        "decay ratio r of the two changes, and the changes "
+        f"(≤ {TRUNCATION_RESOLVED_PCT:g} %, independent of the target) and reference copper reaches a side "
+        f"wall, δ1 / (1 − {BOX_FACTOR:g}^-{TRUNCATION_DECAY:g}) (a far field decaying as a 2-D "
+        "dipole's); above it, or when no reference reaches the side walls (a narrow reference, whose tail "
+        "can be logarithmic), a second doubling, the decay ratio r of the two changes, and the changes "
         f"plus their geometric tail, δ1 + δ2/(1 − r); r ≥ {WEAK_REFERENCE_DECAY_RATIO:g}: a weak reference, "
         "no reliable estimate",
         "error_estimate_pct = discretisation + truncation; within the target only when the estimate is "
-        "reliable (a measured order on distinct levels, not below the floor, the finest pair growing by at "
-        f"least ×{MIN_NODE_GROWTH:g} in nodes; no weak reference; every conductor referenced)",
+        "reliable (a measured order on distinct levels, not below the floor, the mesh where the field is "
+        f"refining by at least the ratio {MAX_FIELD_EDGE_RATIO:.3g} on the finest pair; no weak reference; "
+        "every conductor referenced)",
         f"no reference: the box takes more than {NO_REFERENCE_BOX_SHARE:g} of the conductor's return charge "
         "(against all the reference conductors together; independent of the target)",
     ]

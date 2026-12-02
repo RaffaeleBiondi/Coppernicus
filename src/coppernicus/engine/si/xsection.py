@@ -233,6 +233,10 @@ class MeshStats:
     pslg_vertices: int
     pslg_segments: int
     info: Dict[str, object] = field(default_factory=dict)   # the backend's own record
+    # the mesh size where the field is (mm): each triangle's longest edge, averaged with the triangle's
+    # share of the field energy (with the dielectrics, summed over the signal excitations); None when not
+    # computed. The error control compares it between mesh levels (refinement where it matters).
+    field_edge_mm: Optional[float] = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -592,6 +596,19 @@ ASSUMPTIONS = (
 )
 
 
+def _field_edge_mm(pts: np.ndarray, tris: np.ndarray, ke: np.ndarray, eps: np.ndarray,
+                   phi: np.ndarray) -> float:
+    """Each triangle's longest edge (mm), averaged with the triangle's share of the field energy
+    φ_eᵀ (ε_e K_e) φ_e summed over the excitations (the columns of phi)."""
+    pe = phi[tris]                                                  # (T, 3, N)
+    energy = np.einsum("tin,tij,tjn->t", pe, ke * eps[:, None, None], pe)
+    x = pts[tris]
+    longest = np.max(np.stack([np.linalg.norm(x[:, 1] - x[:, 0], axis=1),
+                               np.linalg.norm(x[:, 2] - x[:, 1], axis=1),
+                               np.linalg.norm(x[:, 0] - x[:, 2], axis=1)], axis=1), axis=1)
+    return float(np.sum(energy * longest) / np.sum(energy))
+
+
 def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> CrossSectionResult:
     """Maxwell C, C0, L and C_tanδ (per metre) of the signal conductors of ``section``.
 
@@ -632,6 +649,7 @@ def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> Cro
     q_0 = member @ np.asarray(k_0 @ phi_0)
     c, c0 = q_d[:n_s], q_0[:n_s]
     c_tand = phi_d.T @ np.asarray(k_t @ phi_d)
+    field_edge = _field_edge_mm(pts, tris, ke, epsilon_0 * er, phi_d)
     _positive_definite(c, "C")
     _positive_definite(c0, "C0")
     ell = mu_0 * epsilon_0 * np.linalg.inv(c0)
@@ -644,7 +662,8 @@ def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> Cro
         if a > ASYMMETRY_WARN:
             warnings.append(f"{what} asymmetric by {a:.3g} of max|{what}| (above {ASYMMETRY_WARN:g})")
     mesh = MeshStats(backend=MESHER, status=STATUS_OK, nodes=len(pts), triangles=len(tris),
-                     fixed_nodes=len(fixed), pslg_vertices=len(verts), pslg_segments=len(segs), info=info)
+                     fixed_nodes=len(fixed), pslg_vertices=len(verts), pslg_segments=len(segs), info=info,
+                     field_edge_mm=field_edge)
     names = [section.conductors[i].name for i in prep.references] + [BOX_NAME]
     return CrossSectionResult(
         names=tuple(section.conductors[i].name for i in prep.signals),
