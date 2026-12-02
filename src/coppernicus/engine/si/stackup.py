@@ -26,12 +26,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
+from kipi.core.model.board import BoardSnapshot
 from kipi.sources.kicad_pcb.reader import KiCadFileError, load_tree
 from kipi.sources.kicad_pcb.sexpr import child, children, number, value
 
-from coppernicus.engine.board import EngineError
+from coppernicus.engine.board import Board, EngineError
 
 _BOARD, _PROJECT, _DEFAULT = "board", "project", "default"
 
@@ -315,3 +316,34 @@ def read_si_stackup(path) -> SiStackup:
                         + " lie below the last copper layer and are ignored")
     return SiStackup(tuple(dielectrics), masks.get("top"), masks.get("bottom"),
                      warnings=tuple(warnings))
+
+
+# ---------------------------------------------------------------------- the default coupling window
+
+#: The default coupling window, each side of a line, in units of h_near (the smallest dielectric
+#: gap between the line's layer and an adjacent copper layer): task 0.3b's finding that an open
+#: line needs about 30 h (15 h is not enough). Shared by the channel's reference nets and the
+#: sections' coupling window.
+DEFAULT_WINDOW_H_FACTOR = 30
+
+
+def default_window_mm(board: Union[Board, BoardSnapshot], layer_id: int) -> float:
+    """The default coupling window (each side) of a line on copper layer ``layer_id``:
+    :data:`DEFAULT_WINDOW_H_FACTOR` x the smallest dielectric gap between that layer and an
+    adjacent copper layer (from the board's copper z: the upper layer's bottom minus the lower
+    layer's top), rounded to 1 µm. Raises :class:`EngineError` when the layer is not in the
+    stackup or has no dielectric next to it."""
+    snap = board.snapshot if isinstance(board, Board) else board
+    copper = sorted(snap.stackup.copper, key=lambda c: c.index)
+    idx = next((i for i, c in enumerate(copper) if c.id == layer_id), None)
+    if idx is None:
+        raise EngineError(f"copper layer id {layer_id} is not in the board's stackup")
+    gaps = []
+    if idx > 0:
+        gaps.append(copper[idx - 1].z_bottom_mm - copper[idx].z_top_mm)
+    if idx + 1 < len(copper):
+        gaps.append(copper[idx].z_bottom_mm - copper[idx + 1].z_top_mm)
+    gaps = [g for g in gaps if g > 0.0]
+    if not gaps:
+        raise EngineError(f"no dielectric next to {copper[idx].name}: give the window in mm")
+    return round(DEFAULT_WINDOW_H_FACTOR * min(gaps), 3)
