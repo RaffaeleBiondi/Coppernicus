@@ -574,6 +574,13 @@ def test_reference_nets_must_be_board_nets_other_than_the_line_s():
         channel(board, ("U1", "1"), ("U2", "1"), refs=("GND", "SIG"))
 
 
+def test_the_default_window_is_30_h_of_the_nearest_dielectric():
+    board = syn.microstrip_board()
+    assert all(sec.default_window_mm(board, layer) == WINDOW for layer in syn.SiLine.LAYERS)
+    with pytest.raises(sec.SectionsError, match="not in the board"):
+        sec.default_window_mm(board, 99)
+
+
 def test_window_must_be_wider_than_the_track():
     with pytest.raises(sec.SectionsError, match="window"):
         channel(syn.microstrip_board(), ("U1", "1"), ("U2", "1"), window_mm=0.1)

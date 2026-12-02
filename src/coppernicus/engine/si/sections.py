@@ -1136,8 +1136,20 @@ def _masks(si: SiStackup) -> Tuple[CutMask, ...]:
                  if m is not None)
 
 
+def default_window_mm(board: Union[Board, BoardSnapshot], layer_id: int) -> float:
+    """The default coupling window (each side) of a line on copper layer ``layer_id``:
+    DEFAULT_WINDOW_H_FACTOR x the height of the dielectric between that layer and its nearest
+    copper layer (from the board's copper z), rounded to 1 µm. Raises :class:`SectionsError` when
+    the layer is not in the stackup or has no dielectric next to it."""
+    snap = board.snapshot if isinstance(board, Board) else board
+    cu_sorted = sorted(snap.stackup.copper, key=lambda c: c.index)
+    return round(DEFAULT_WINDOW_H_FACTOR * _h_near(cu_sorted, layer_id), 6)
+
+
 def _h_near(cu_sorted, layer_id: int) -> float:
-    idx = next(i for i, c in enumerate(cu_sorted) if c.id == layer_id)
+    idx = next((i for i, c in enumerate(cu_sorted) if c.id == layer_id), None)
+    if idx is None:
+        raise SectionsError(f"copper layer id {layer_id} is not in the board's stackup")
     gaps = []
     if idx > 0:
         gaps.append(cu_sorted[idx - 1].z_bottom_mm - cu_sorted[idx].z_top_mm)
@@ -1234,7 +1246,7 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
             layer = layers[e.layer_id]
             w = window_mm
             if w is None:
-                w = round(DEFAULT_WINDOW_H_FACTOR * _h_near(cu_sorted, e.layer_id), 6)
+                w = default_window_mm(snap, e.layer_id)
             windows.setdefault(layer.name, w)
             if not w > e.width_mm / 2.0 + EVENT_TOL_MM:
                 raise SectionsError(f"the coupling window ({w:g} mm each side) must be wider than half "
