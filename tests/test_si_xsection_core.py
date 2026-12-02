@@ -230,6 +230,18 @@ def test_refined_scales_the_whole_size_field():
     assert r.min_angle_deg == s.min_angle_deg
 
 
+def test_field_edge_is_the_mesh_size_where_the_field_is_and_halves_with_the_size_field():
+    """MeshStats.field_edge_mm: the triangles' longest edge weighted by their share of the field energy
+    (Task 0.3b re-review 2 NB1). It lies between h_near and h_far, and a ×2 finer size field halves it."""
+    coarse = solve(_microstrip())
+    fine = solve(_microstrip(), coarse.settings.refined(2))
+    e0, e1 = coarse.mesh.field_edge_mm, fine.mesh.field_edge_mm
+    print(f"field edge {e0:.5g} → {e1:.5g} mm (ratio {e1 / e0:.3f}); h_near {coarse.settings.h_near_mm:.4g}, "
+          f"h_far {coarse.settings.h_far_mm:.4g}")
+    assert coarse.settings.h_near_mm < e0 < coarse.settings.h_far_mm
+    assert 0.4 < e1 / e0 < 0.6
+
+
 @pytest.mark.parametrize("bad, message", [
     (dict(dielectrics=(DielectricBand(0.0, 0.2, 4.3), DielectricBand(0.1, 0.3, 3.5))), "overlap"),
     (dict(extra=(_trace("X", 2.9, 3.0),)), "box"),
