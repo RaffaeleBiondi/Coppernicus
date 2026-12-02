@@ -5,6 +5,25 @@ line, the MCP server or the GitHub Action. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Coppernicus is pre-alpha: check its
 results against your own judgement.
 
+## Unreleased
+
+### Fixed
+
+- **Zone fills of one net that meet only along an edge are solved as one copper.** KiCad's
+  same-net priority knockout leaves their edges a fraction of a nanometre apart. On the mesher's
+  1 nm grid the gaps between them cut the copper (more drop and a false current-crowding spot at
+  the end of the cut) or emptied the zones around them, which lost that copper without a warning
+  or stopped the solve with "no copper path". Opening a board now joins such fills, closing gaps
+  narrower than 2 nm, and the board's warnings name each net and layer joined. Boards without
+  such fills, the examples among them, are read exactly as before
+  ([technical.md](docs/technical.md#zone-fills-that-meet-along-an-edge)).
+- **The rust mesher no longer loses copper silently.** A polygon its triangles cover less of
+  than its area, by more than its perimeter times 1 nm, is an error that names the place
+  ([mesher.md](docs/mesher.md#how-it-works)).
+- **A mesher error in a DC rail, power-tree or board-temperature solve is a solve error**
+  (`solve_failed`), as in the AC and noise solves, no longer an internal error that the CLI and
+  the MCP server called a bug in Coppernicus.
+
 ## 0.5.1 (2026-11-30)
 
 ### Added

@@ -168,6 +168,7 @@ def test_copper_the_mesher_loses_stops_a_tree_solve(rust, thermal):
         solve_project_tree(Board(_snapshot("sliver", ground=True)), project, thermal=thermal)
 
 
-@pytest.mark.parametrize("path", sorted(ROOT.glob("examples/*/*.kipi.json.gz")), ids=lambda p: p.name)
+@pytest.mark.parametrize("path", sorted([*ROOT.glob("examples/*/*.kipi.json.gz"),
+                                         *ROOT.glob("examples/*/*.kicad_pcb")]), ids=lambda p: p.name)
 def test_the_examples_have_nothing_to_join(path):
     assert _joined(Board.open(path).warnings) == []

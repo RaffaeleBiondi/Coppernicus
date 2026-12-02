@@ -102,6 +102,38 @@ The PNG maps take the problem list they are given (`render_layer_map(..., proble
 keeps the limits that judged it, or `limits=`); without either they write the peak only, and
 `render_layer_map` returns the lines as `label`.
 
+## Zone fills that meet along an edge
+
+KiCad's same-net priority knockout cuts a lower-priority zone's fill along a higher-priority
+one's, so two fills of one net meet edge to edge, and KiCad takes them as one copper. Their edges
+match only as far as the board's 1 nm coordinates let them: each knockout vertex is rounded to the
+grid on its own, a fraction of a nanometre off the other fill's edge, either way. The union of the
+two fills, KiPI's copper of the net on that layer, then keeps gaps narrower than a nanometre
+between them, which KiPI's mesher, noding the copper on a 1 nm grid (`NODING_GRID_MM`), does not
+close:
+
+- a gap open at one end stays a cut in the copper: the current goes round its end, with more drop
+  and current crowding there (on a synthetic board, a 5 mm cut gave 19 % more drop);
+- a gap closed at both ends is a hole ring. On the grid it collapses, but its hole seed (KiPI's
+  `_hole_seeds`, which checks the exact geometry) stays, lying in copper: the mesher's hole flood
+  from it empties the copper around it up to the pad outlines. That copper was lost without a
+  word, or the solve failed with "no copper path" when a pad was cut off.
+
+When a board is opened (`engine/zone_seams.py`), the fills of one net on one layer that touch are
+united and closed by the grid: grown by 1 nm and shrunk back, mitred, so every gap narrower than
+2 nm fills and every other edge and corner comes back where it was. The closed copper goes to the
+largest of those zones, and the others' fills on that layer are emptied (every reader adds a
+net's fills up by layer). This is done only where it changes the copper's shape: fewer parts,
+fewer hole rings, or an outline shorter by more than 1 nm. Each net and layer joined gets one
+line in the board's warnings (the app's board import notes, the CLI, `open_board` and every
+result of the board). Fills that meet cleanly or stay apart are left exactly as read; the
+examples have none to join. A gap of 2 nm or more is not a rounding to the grid and stays.
+
+On real boards with such fills, the joined copper solves within mesh noise of the same board
+with its fills made to overlap by 1 µm, and the crowding spots at the ends of the cuts are gone.
+The mesher now also checks its own coverage ([mesher.md](mesher.md#how-it-works)), so copper lost
+this way, or any other way, is an error that names the place, not a result without it.
+
 ## Current-density default
 
 Verdicts are only against the user's limits. Coppernicus's one built-in default, on copper
