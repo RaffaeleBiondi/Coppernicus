@@ -470,6 +470,28 @@ def test_two_vias_inside_one_pad_on_f_and_one_pad_on_b_are_redundant_copper():
     assert channel.PARALLEL_PATH not in kinds(p) and not p.ambiguous
 
 
+def test_two_routes_on_one_layer_over_a_pad_on_another_are_a_parallel_path():
+    """Two F.Cu routes from via to via with a 2 mm gap between them, both vias inside one B.Cu pad:
+    seen from above the pad covers the gap, but on F.Cu the loop encloses it and F.Cu's copper
+    does not fill it, so the routes are two distinct routes on F.Cu (a hole on one layer counts)."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.pad("U2", "1", "N", box(4.0, -1.0, 16.0, 3.0), layers=(B,))
+    _plane(b)
+    b.track("N", F, 0.2, (0, 0), (5, 0))
+    for x in (5.0, 15.0):
+        b.typed_via("N", x, 0.0, SiLine.LAYERS, "through")
+    b.track("N", F, 0.2, (5, 0), (15, 0))
+    b.track("N", F, 0.2, (5, 0), (5, 2))
+    b.track("N", F, 0.2, (5, 2), (15, 2))
+    b.track("N", F, 0.2, (15, 2), (15, 0))
+    p = propose_channel(b.snapshot(), driver="U1.1")
+    par = [i for i in p.issues if i.kind == channel.PARALLEL_PATH]
+    assert len(par) == 1 and par[0].severity == AMBIGUITY
+    assert {"track#1", "track#2", "track#3", "track#4"} <= set(par[0].items)
+    assert channel.REDUNDANT_COPPER not in kinds(p) and p.ambiguous
+
+
 # ---------------------------------------------------------------------- gate: nothing confirmed
 
 @pytest.mark.parametrize("make, start, count", [
@@ -794,6 +816,8 @@ def test_power_planes_are_proposed_and_signal_zones_are_listed_not_proposed():
     ({"net": "NOPE"}, "NOPE"),
     ({"driver": "U9.1"}, "U9.1"),
     ({"driver": "U1"}, "REF.PIN"),
+    ({"driver": "U1.1", "window_mm": 0.0}, "reference window"),
+    ({"driver": "U1.1", "window_mm": -1.0}, "reference window"),
     ({"driver": "R1.1"}, "R1"),
 ])
 def test_bad_input_is_an_error(kw, words):

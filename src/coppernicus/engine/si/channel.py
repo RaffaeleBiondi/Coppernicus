@@ -49,11 +49,13 @@ Rules (each also returned in ``assumptions``)
     ruling) when its copper seen from above (each track or arc piece at half its width, and the
     copper of the pads and vias on it, all its layers together) leaves no hole that, on every
     layer the block uses, the net's copper on that layer does not fill, at least 2 x the contact
-    tolerance across (1 µm eroded away leaves nothing). That is copper on copper: collinear tracks
-    lying on each other, a hairpin whose arms overlap, two vias drilled on one spot or inside one
-    pad on each side; also a route on two layers whose tracks lie on one another seen from above.
-    Otherwise a GENUINE loop: two distinct routes with a hole between them (seen from above), an
-    ambiguity. Copper outlines: pieces and vias are buffered as polygons circumscribing their
+    tolerance across (1 µm eroded away leaves nothing), and its copper on each layer alone leaves
+    no hole that the net's copper on that layer does not fill (an addition to the ruling: two
+    routes on one layer over a pad on another stay two routes). That is copper on copper:
+    collinear tracks lying on each other, a hairpin whose arms overlap, two vias drilled on one
+    spot or inside one pad on each side; also a route on two layers whose tracks lie on one
+    another seen from above. Otherwise a GENUINE loop: two distinct routes with a hole between
+    them, an ambiguity. Copper outlines: pieces and vias are buffered as polygons circumscribing their
     exact round ends and arcs, so they hold the exact copper (over by 0.12 % of the half width,
     plus under 2e-5 of an arc's radius); a pad is its polygon with holes filled.
     Reference nets (A9). Per copper layer of the stackup, top to bottom: the nets
@@ -274,10 +276,11 @@ ASSUMPTIONS = (
     "ambiguity) when the block's copper seen from above (pieces at half their width, pads' and "
     "vias' copper, all its layers together, outlines circumscribing the exact copper) leaves no "
     f"hole at least {2 * TOLERANCE_MM:g} mm across that, on every layer the block uses, the net's "
-    "copper on that layer does not fill; otherwise a parallel path (two distinct routes with a hole "
-    "between them), an ambiguity. A route on two layers whose tracks lie on one another seen from "
-    "above is redundant copper by this rule. Series parts closing a cycle of nets are a parallel "
-    "path too.",
+    "copper on that layer does not fill, and its copper on each layer alone leaves no such hole "
+    "either; otherwise a parallel path (two distinct routes with a hole between them), an "
+    "ambiguity. A route on two layers whose tracks lie on one another seen from above is redundant "
+    "copper by this rule; two routes on one layer over a pad on another are not. Series parts "
+    "closing a cycle of nets are a parallel path too.",
     "Reference nets (A9): per copper layer, the nets classify_nets calls ground or power whose "
     "copper there (zones, tracks, pads, vias) lies within window_mm (default "
     f"{REFERENCE_WINDOW_MM:g} mm, KiPI's capacitive-coupling window; task 1.4's brief sets none) of "
@@ -671,19 +674,28 @@ class _Proposer:
                         "conductor; not an ambiguity", g.net, items, lid, block[0].start_mm)
 
     def _encloses_hole(self, g: NetGraph, block: Sequence[Edge], used: set, copper_on) -> bool:
-        """Whether the block's copper seen from above (all its layers together) leaves a hole, at
-        least 2 x the tolerance across, that the net's copper on one of the layers ``used`` does
-        not fill."""
-        parts = [_piece_copper(e) for e in block if e.kind in TRACK_KINDS]
-        nodes = {n for e in block for n in (e.a, e.b)}
-        parts += [c for n in sorted(nodes) if (c := self._node_copper(g, n)) is not None]
-        copper = shapely.union_all(parts)
-        filled = shapely.union_all([Polygon(p.exterior) for p in _polygons(copper)])
-        holes = filled.difference(copper)
-        if holes.buffer(-TOLERANCE_MM).is_empty:
-            return False
-        return any(not holes.difference(copper_on(lid)).buffer(-TOLERANCE_MM).is_empty
-                   for lid in sorted(used))
+        """Whether the block leaves a hole, at least 2 x the tolerance across: in its copper seen
+        from above (all its layers together), a hole the net's copper on one of the layers ``used``
+        does not fill; or in its copper on one layer alone, a hole the net's copper on that layer
+        does not fill (two routes on one layer over a pad on another are two routes)."""
+        def holes(edges: Sequence[Edge], lid: Optional[int]):
+            parts = [_piece_copper(e) for e in edges
+                     if e.kind in TRACK_KINDS and (lid is None or e.layer_id == lid)]
+            nodes = {n for e in edges for n in (e.a, e.b) if lid is None or g.nodes[n].layer_id == lid}
+            parts += [c for n in sorted(nodes) if (c := self._node_copper(g, n)) is not None]
+            copper = shapely.union_all(parts)
+            filled = shapely.union_all([Polygon(p.exterior) for p in _polygons(copper)])
+            return filled.difference(copper)
+
+        def left(hole, lid: int) -> bool:
+            return not hole.difference(copper_on(lid)).buffer(-TOLERANCE_MM).is_empty
+
+        above = holes(block, None)
+        if not above.buffer(-TOLERANCE_MM).is_empty and any(left(above, lid) for lid in sorted(used)):
+            return True
+        if len(used) == 1:
+            return False                                   # one layer: the view from above is it
+        return any(left(holes(block, lid), lid) for lid in sorted(used))
 
     def _net_copper(self, g: NetGraph, lid: int):
         parts = [_piece_copper(e) for e in g.edges if e.kind in TRACK_KINDS and e.layer_id == lid]
