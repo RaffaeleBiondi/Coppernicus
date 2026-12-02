@@ -617,6 +617,86 @@ def test_arc_and_straight_from_one_pad_crossing_again_are_joined_there():
     assert p.unique
 
 
+def test_narrow_track_grazing_its_pad_crosses_a_wide_one_and_is_joined():
+    """Re-review S3: a 6 x 1 mm pad; A (0.9 mm) leaves it at right angles, B (0.1 mm) leaves it at
+    5 degrees along its long edge and crosses A's centre-line 0.24 mm beyond the edge, after
+    1.7 mm of copper free of both. Measured along B from where its copper leaves the pad, the
+    loop is far longer than the reach (0.5 mm): joined."""
+    b = _board()
+    k = math.tan(math.radians(5.0))
+    b.pad("U1", "1", "N", box(-3.0, -0.5, 3.0, 0.5))
+    b.track("N", F, 0.9, (0, 0), (0, 10))
+    b.square_pad("U2", "1", "N", 0.0, 10.0, 0.6)
+    b.track("N", F, 0.1, (-2.9, 0.74 - 2.9 * k), (5.0, 0.74 + 5.0 * k))
+    b.square_pad("U3", "1", "N", 5.0, 0.74 + 5.0 * k, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([LOOP, OVERLAP])
+    over = next(i for i in g.issues if i.kind == OVERLAP)
+    assert abs(over.x_mm) <= GATE_MM and abs(over.y_mm - 0.74) <= GATE_MM
+    p = g.path(pad(g, "U3"), pad(g, "U2"))
+    assert abs(p.track_length_mm - (5.0 / math.cos(math.radians(5.0)) + 9.26)) <= GATE_MM
+
+
+def test_arc_coming_back_to_its_own_pad_is_joined_to_it():
+    """Re-review S4: a 340 degree arc (r 1, w 0.2) about (0, 1) leaves a 0.6 mm pad at the origin
+    and ends 0.042 mm from that pad's copper; a 0.06 mm track goes on to U2. The arc's end
+    copper touches the pad: the arc is a loop on the pad, and U1-U2 is the track alone."""
+    b = _board()
+    end = math.radians(250.0)
+    e = (math.cos(end), 1.0 + math.sin(end))
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.arc("N", F, 0.2, (0.0, 0.0), (math.cos(math.radians(80.0)), 1.0 + math.sin(math.radians(80.0))), e)
+    b.track("N", F, 0.06, e, (-10.0, e[1]))
+    b.square_pad("U2", "1", "N", -10.0, e[1], 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([LOOP, OVERLAP])
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert [s.edge.kind for s in p.steps] == ["track"]
+    assert abs(p.track_length_mm - (10.0 + math.cos(end))) <= GATE_MM
+    arc = next(e for e in g.edges if e.kind == "arc")
+    assert arc.a == arc.b == pad(g, "U1")                         # a loop on the pad
+    assert abs(arc.length_mm - math.radians(340.0)) <= GATE_MM
+
+
+def test_arc_passing_back_over_its_own_long_pad_is_split_there():
+    """An r 3 arc about the origin leaves a 1 x 8 mm pad (centre (0, 0.5)) at (0, -3), sweeps 270
+    degrees and passes over that pad again at (0, 3), the point nearest its centre. The piece
+    between is a loop on the pad (a second cut at the same pad is kept), and U1-U2 runs from
+    (0, 3) only."""
+    b = _board()
+    b.pad("U1", "1", "N", box(-0.5, -3.5, 0.5, 4.5))
+    q = 3.0 / math.sqrt(2.0)
+    b.arc("N", F, 0.2, (0.0, -3.0), (q, q), (-3.0, 0.0))
+    b.track("N", F, 0.2, (-3, 0), (-10, 0))
+    b.square_pad("U2", "1", "N", -10.0, 0.0, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([LOOP, OVERLAP])
+    over = next(i for i in g.issues if i.kind == OVERLAP)
+    assert abs(over.x_mm) <= GATE_MM and abs(over.y_mm - 3.0) <= GATE_MM
+    arcs = sorted((e.length_mm, e.a == e.b) for e in g.edges if e.kind == "arc")
+    assert len(arcs) == 2
+    assert abs(arcs[0][0] - 1.5 * math.pi) <= GATE_MM and not arcs[0][1]     # (0, 3) to (-3, 0)
+    assert abs(arcs[1][0] - 3.0 * math.pi) <= GATE_MM and arcs[1][1]         # the loop on the pad
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - (1.5 * math.pi + 7.0)) <= GATE_MM
+
+
+def test_a_big_pad_does_not_widen_the_reach():
+    """A track leaves a 1 x 8 mm pad and comes back over it after 2.8 mm of copper off it (3.4 mm
+    of loop walked from its last cut): a real loop. The pad's size must not count in the reach
+    (its copper is its node), or a pad that long would hide loops of up to 4 mm."""
+    b = _board()
+    b.pad("U1", "1", "N", box(-0.5, -4.0, 0.5, 4.0))
+    b.track("N", F, 0.2, (0, 3), (1.5, 3))
+    b.track("N", F, 0.2, (1.5, 3), (1.5, 2))
+    b.track("N", F, 0.2, (1.5, 2), (-3, 2))
+    b.square_pad("U2", "1", "N", -3.0, 2.0, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([LOOP, OVERLAP])
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - 3.0) <= GATE_MM                # from (0, 2) over the pad
+
+
 def test_acute_fan_out_from_one_pad_is_not_an_overlap():
     """Two 0.2 mm tracks leave U1 10 degrees apart: their copper overlaps for about 1.15 mm, all
     of it the fan-out's own copper at the pad. No join, no issue."""
@@ -699,8 +779,9 @@ def test_short_chamfer_at_a_corner_is_not_an_overlap():
     p = g.path(pad(g, "U1"), pad(g, "U2"))
     assert p.unique
     assert abs(p.track_length_mm - (10.0 + math.hypot(0.1, 0.1) + 9.9)) <= GATE_MM
-    # the rule that leaves it out is returned as data, with its numbers (GC4)
-    assert any(a.startswith("Corner copper:") and "half the two items' sizes" in a for a in g.assumptions)
+    # the rules that leave it out are returned as data, with their numbers (GC4)
+    assert any(a.startswith("Corner copper:") and "half the two tracks' widths" in a for a in g.assumptions)
+    assert any(a.startswith("Same contact:") and "1 % of the reach" in a for a in g.assumptions)
 
 
 def test_tight_hairpin_arms_that_overlap_are_joined_into_a_loop():

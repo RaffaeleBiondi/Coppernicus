@@ -34,14 +34,18 @@ resolution)
     track split there; an assumption gives the end's distance_mm off it); every crossing of two
     tracks' centre-lines (exact on arcs, from their circles) that is not that same contact; each
     part of the overlap with neither, at the centre-lines' closest points there (the middle of the
-    stretch parallel tracks share); each stretch of a track over a pad or via, at its point
-    nearest their centre; two pads or vias, by a contact. Each but the first is an ``overlap``
-    issue (connected by copper; unusual routing). A candidate is left out when the loop it would
-    close in the graph is no longer than the reach, half the two items' sizes added (a track's
-    width, a via's diameter, a pad's circumscribed diameter; a pad's or via's own copper counts
-    as its node): that loop lies in the copper of a corner the graph already has (a chamfer, a
-    fan-out from one pad), so loops that short are not shown (stated in the assumptions). A
-    track end that touches nothing else is joined even then: it does touch copper. A join is one
+    stretch parallel tracks share); each stretch of a track whose copper touches a pad's or
+    via's, at its point nearest their centre; two pads or vias, by a contact. Each but the first
+    is an ``overlap`` issue (connected by copper; unusual routing). Left out, and stated in the
+    assumptions with their numbers: (1) a candidate whose loop, the shortest walk it would close
+    through the graph, is no longer than the reach, half the two tracks' widths added (a pad or
+    via adds 0: its copper is its node; on a track the walk to a pad or via runs along it to where
+    its copper stops touching that copper), i.e. every loop that short, such as a chamfer's or a
+    fan-out's from one pad (a track end that touches nothing else is joined even then: it does
+    touch copper); (2) a crossing or closest-points candidate within the reach of a point already
+    joined for the same pair (a joined end, the point it joined at, an earlier crossing): the same
+    contact; (3) closest points for a part of the overlap that holds a candidate end or crossing,
+    within 1 % of the reach (at least the tolerance). A join is one
     node; every track piece still starts and ends on its own centre-line (so lengths stay exact),
     and where the two centre-lines do not meet, the node lies on one of them (at the track end, or
     on the first track) and the other's pieces end distance_mm away, inside the shared copper.
@@ -496,7 +500,7 @@ class _Item:
     item: str
     label: str
     copper: object
-    size: float                     # width of a track, diameter of a via, a pad's circumscribed one
+    size: float                     # a track's width; 0 for a pad or via (its copper is its node)
     track: int = -1                 # a track: its index, centre-line, polyline and cuts
     geom: Optional[_Geom] = None
     line: Optional[LineString] = None
@@ -542,6 +546,14 @@ def _closest(A: _Item, B: _Item, region) -> Tuple[XY, XY]:
                 return pa, gb.at(gb.nearest_t(pa))
     (x0, y0), (x1, y1) = shapely.shortest_line(la, lb).coords
     return (x0, y0), (x1, y1)
+
+
+def _nearest_in(geom: _Geom, p: XY, t0: float, t1: float) -> float:
+    """The parameter in [t0, t1] of the centre-line point nearest ``p``: its projection when that
+    lies in the stretch, else the nearer end of the stretch (an arc may wrap round)."""
+    t, _ = geom.project(p)
+    ts = [t0, t1] + ([t] if t0 <= t <= t1 else [])
+    return min(ts, key=lambda u: math.dist(geom.at(u), p))
 
 
 def _parts(geom) -> List:
@@ -606,11 +618,17 @@ class _Builder:
             "overlap (at the closest points), each stretch of a track over a pad or via (at its point "
             "nearest their centre) and each pair of overlapping pads or vias (by a contact) is joined and "
             "listed as an overlap issue.",
-            "Corner copper: a join is left out when the loop it would close in the graph is no longer "
-            "than half the two items' sizes added (a track's width, a via's diameter, a pad's "
-            "circumscribed diameter; distance to a pad's or via's copper counts as distance to its node), "
-            "e.g. a chamfer or a fan-out from one pad; loops that short are not shown. A track end that "
-            "touches nothing else is joined even then.",
+            "Corner copper: a copper join is left out when the loop it would close, the shortest walk "
+            "through the graph from one item back to the other, is no longer than the reach, half the "
+            "two tracks' widths added (a pad or via adds 0: its copper is its node, and on a track the "
+            "walk to it starts where the track's copper stops touching that copper). So no loop that "
+            "short is shown (e.g. a chamfer's, or a fan-out's from one pad). A track end that touches "
+            "nothing else is joined even then.",
+            "Same contact: for one pair of tracks, a crossing or closest-points join within the reach "
+            "of a point already joined for that pair (a joined end, the point it joined at, an earlier "
+            "crossing) is left out; and a part of their copper overlap is taken to hold an end or "
+            "crossing found for the pair when it lies within 1 % of the reach (at least the tolerance) "
+            "of it, else it is joined at its closest points.",
             "Via in pad and stacked vias: a via whose centre lies in a pad's copper, or in another via's "
             "copper, on a layer both have is joined to it there (a contact of length 0).",
             "A pad's or via's copper on one layer is one node at its position: no length is counted "
@@ -895,12 +913,11 @@ class _Builder:
         self.inside: Dict[int, int] = {}
         self.inside_notes: List[str] = []           # rebuilt on each assembly, added once
         self.track_cuts: Dict[int, List[Tuple[float, int]]] = {}
+        self.stretch_cache: Dict[Tuple[int, int], List[Tuple[float, float]]] = {}
         for i, t, geom, item in live:
-            cuts, seen = [(0.0, node(("end", i, 0)))], {node(("end", i, 0))}
-            for tt, key in kept.get(i, []):
-                if node(key) not in seen:                # joined there already: one cut per node
-                    seen.add(node(key))
-                    cuts.append((tt, node(key)))
+            # every cut stays, a node met twice included: the piece between two cuts at one node
+            # (more than the tolerance apart, see above) is a loop on it
+            cuts = [(0.0, node(("end", i, 0)))] + [(tt, node(key)) for tt, key in kept.get(i, [])]
             cuts.append((1.0, node(("end", i, 1))))
             self.track_cuts[i] = cuts
             if len(cuts) == 2 and cuts[0][1] == cuts[1][1] and self._within(cuts[0][1], geom):
@@ -944,24 +961,23 @@ class _Builder:
                 track=i, geom=geom, line=line, cuts=self.track_cuts[i]))
         for n in self.nodes:
             if n.kind == PAD:
-                copper, label = self.pad_geom[n.id], f"pad {n.ref}.{n.pin} on {n.layer}"
-                ring = shapely.get_coordinates(copper)
-                size = 2.0 * float(np.max(np.hypot(ring[:, 0] - n.x_mm, ring[:, 1] - n.y_mm)))
+                label = f"pad {n.ref}.{n.pin} on {n.layer}"
             elif n.kind == VIA and self.via_radius[n.id] > 0:
-                copper = Point(n.xy_mm).buffer(self.via_radius[n.id])
-                label, size = f"via {n.item} on {n.layer}", 2.0 * self.via_radius[n.id]
+                label = f"via {n.item} on {n.layer}"
             else:
                 continue
-            by_layer.setdefault(n.layer_id, []).append(_Item(n.kind, n.item, label, copper, size, node=n.id))
+            # size 0: a pad's or via's copper is its node, walks are measured from its edge
+            by_layer.setdefault(n.layer_id, []).append(_Item(n.kind, n.item, label, self._copper_of(n.id),
+                                                             0.0, node=n.id))
         return by_layer
 
     def _copper_joins(self, live) -> List[tuple]:
         """Same-net copper that overlaps on one layer is connected. For every pair of items whose
         copper overlaps (area above the tolerance squared), every place they may touch is a
         candidate (see :meth:`_pair_joins`); a candidate is joined unless the loop it would close
-        in the graph is no longer than ``reach``, half the two items' sizes added (a track's
-        width, a via's diameter, a pad's circumscribed diameter): such a loop lies in the copper
-        of a corner the graph already has (a chamfer, a fan-out), not a second contact."""
+        (the shortest walk through the graph, see :meth:`_along`) is no longer than ``reach``,
+        half the two items' sizes added (a track's width; a pad or via 0): every loop that short is
+        left out, e.g. a chamfer's or a fan-out's from one pad."""
         self.adj: List[List[Edge]] = [[] for _ in self.nodes]
         self.degree = [0] * len(self.nodes)
         for e in self.edges:
@@ -1005,20 +1021,42 @@ class _Builder:
         return best if best <= bound else math.inf
 
     def _along(self, it: _Item, t0: float, t1: Optional[float] = None) -> Dict[int, float]:
-        """mm from item ``it``'s stretch [t0, t1] (a point when t1 is None) to each of its nodes:
-        along its centre-line, or to a pad's or via's copper when that is nearer (that copper is
-        the node); a pad or via item is its node, at 0."""
+        """mm along item ``it``'s centre-line from its stretch [t0, t1] (a point when t1 is None)
+        to each of its nodes: to a point, its cut; to a pad or via, the stretch where the item's
+        copper touches that copper holding the cut (so the walk starts where the copper leaves
+        the pad or via, never straight across to it). A pad or via item is its node, at 0."""
         if it.kind != TRACK:
             return {it.node: 0.0}
         t1 = t0 if t1 is None else t1
         out: Dict[int, float] = {}
         for t, n in it.cuts:
-            d = 0.0 if t0 <= t <= t1 else it.geom.length * min(abs(t - t0), abs(t - t1))
-            if d > 0.0 and self.nodes[n].kind != POINT:
-                d = min(d, self._copper_of(n).distance(Point(it.geom.at(t0))),
-                        self._copper_of(n).distance(Point(it.geom.at(t1))))
+            s0, s1 = (t, t) if self.nodes[n].kind == POINT else self._held(it, n, t)
+            d = it.geom.length * max(s0 - t1, t0 - s1, 0.0)
             out[n] = min(out.get(n, math.inf), d)
         return out
+
+    def _held(self, it: _Item, n: int, t: float) -> Tuple[float, float]:
+        """The stretch of track ``it`` touching pad or via node ``n``'s copper that holds
+        parameter ``t``; (t, t) when none does."""
+        slack = TOLERANCE_MM / it.geom.length
+        for s0, s1 in self._stretches(it, n):
+            if s0 - slack <= t <= s1 + slack:
+                return s0, s1
+        return t, t
+
+    def _stretches(self, it: _Item, n: int) -> List[Tuple[float, float]]:
+        """The stretches [t0, t1] of track ``it``'s centre-line within half its width of pad or
+        via node ``n``'s copper (where their copper touches), in order."""
+        key = (it.track, n)
+        if key not in self.stretch_cache:
+            near = it.line.intersection(self._copper_of(n).buffer(it.size / 2.0))
+            out = []
+            for g in getattr(near, "geoms", [near]):
+                if not g.is_empty:
+                    ts = sorted(it.geom.nearest_t(c) for c in shapely.get_coordinates(g).tolist())
+                    out.append((ts[0], ts[-1]))
+            self.stretch_cache[key] = sorted(out)
+        return self.stretch_cache[key]
 
     def _copper_of(self, n: int):
         """A pad's or via node's copper on its layer."""
@@ -1030,7 +1068,8 @@ class _Builder:
         """The joins of two items whose copper overlaps.
         Two tracks: every end of one inside the other's copper, at its nearest point of that
         centre-line (an assumption each, with the end's distance off it); every crossing of their
-        centre-lines that is not that same contact (within ``reach`` of a joined end); and each
+        centre-lines that is not that same contact (within ``reach`` of a point already joined
+        for the pair: a joined end, the point it joined at, an earlier crossing); and each
         part of their overlap holding neither, at the centre-lines' closest points there (an
         ``overlap`` issue each). A track and a pad or via: each stretch of the track's centre-line
         within half its width of their copper, at its point nearest their centre (an issue). Two
@@ -1085,20 +1124,15 @@ class _Builder:
         if A.kind == TRACK or B.kind == TRACK:
             track, anchor = (A, B) if A.kind == TRACK else (B, A)
             centre = self.nodes[anchor.node].xy_mm
-            near = track.line.intersection(anchor.copper.buffer(track.size / 2.0))
-            stretches = []
-            for g in getattr(near, "geoms", [near]):
-                if not g.is_empty:
-                    ts = sorted(track.geom.nearest_t(c) for c in shapely.get_coordinates(g).tolist())
-                    stretches.append((ts[0], ts[-1]))
+            stretches = self._stretches(track, anchor.node)
             if not stretches:                                  # a sliver the polylines miss
                 t = track.geom.nearest_t(centre)
                 stretches = [(t, t)]
             joins = []
-            for t0, t1 in sorted(stretches):
+            for t0, t1 in stretches:
                 if self._loop_mm(self._along(track, t0, t1), {anchor.node: 0.0}, reach) <= reach:
                     continue
-                t = min(max(track.geom.nearest_t(centre), t0), t1)
+                t = _nearest_in(track.geom, centre, t0, t1)
                 x = track.geom.at(t)
                 self._issue(OVERLAP, f"The copper of {track.label} overlaps {anchor.label} where the track "
                             f"does not end: joined at {_fmt(x)} (connected by copper; unusual routing)",
