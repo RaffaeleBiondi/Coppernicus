@@ -410,20 +410,23 @@ def via_stub(length_mm: float, barrel_diameter_mm: float, antipad_diameter_mm: f
 
 # ---------------------------------------------------------------------- pad
 
-def _kirchhoff_error_text(a_over_h: float) -> str:
-    """The exact-disk table as text, and the error at ``a_over_h`` interpolated in ln(a/h)."""
+def _kirchhoff_error_text(a_over_h: float, checked_case: bool) -> str:
+    """The exact-disk table as text, and the error at ``a_over_h`` interpolated in ln(a/h):
+    "here" for a disk in a homogeneous dielectric (``checked_case``), otherwise only for such
+    a disk of the same a/h."""
     table = ", ".join(f"{err:.1%} at a/h = {r:g}" for r, err in PAD_KIRCHHOFF_ERROR_VS_EXACT)
     pts = sorted(PAD_KIRCHHOFF_ERROR_VS_EXACT)                      # a/h ascending
+    where = "here" if checked_case else "for a disk of this a/h in a homogeneous dielectric"
     here = ""
     if a_over_h < pts[0][0]:
-        here = f"worse than {pts[0][1]:.0%} here"
+        here = f"worse than {pts[0][1]:.0%} {where}"
     elif a_over_h >= pts[-1][0]:
-        here = f"within {pts[-1][1]:.1%} here"
+        here = f"within {pts[-1][1]:.1%} {where}"
     else:
         for (r0, e0), (r1, e1) in zip(pts, pts[1:]):
             if r0 <= a_over_h <= r1:
                 t = math.log(a_over_h / r0) / math.log(r1 / r0)
-                here = f"about {e0 + t * (e1 - e0):.0%} here (interpolated)"
+                here = f"about {e0 + t * (e1 - e0):.0%} {where} (interpolated)"
                 break
     return (f"Kirchhoff's form is asymptotic in a/h and always low against the exact disk (Love's "
             f"equation, homogeneous dielectric): {table}; {here}")
@@ -471,7 +474,7 @@ def pad_capacitance(height_mm: float, eps_r: float, *, diameter_mm: Optional[flo
         raise NoEstimateError(f"Kirchhoff's form gives no positive capacitance for a pad of equal-area "
                               f"radius {a_eq:.4g} mm {h:.4g} mm above its plane (a/h = {a_eq / h:.3g})")
     limits.insert(0, _limit("radius_over_height", a_eq / h, PAD_MIN_RADIUS_OVER_HEIGHT, None, "derived",
-                            _kirchhoff_error_text(a_eq / h)))
+                            _kirchhoff_error_text(a_eq / h, disk and er_f == er)))
     assumptions = [
         f"fringing: {fringe_note}",
         f"eps_r_fringe = {er_f:g}: " + ("the fringing field in the same dielectric (exact for a pad "

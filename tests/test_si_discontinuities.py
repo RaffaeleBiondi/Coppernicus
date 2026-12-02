@@ -105,14 +105,14 @@ def test_stub_rejects_bad_geometry():
 # ---------------------------------------------------------------------- via barrel L, pad/antipad C
 
 def test_via_inductance_worked_example_ti():
-    """Secondary source: TI SLYP173 p. 5-4 applying J&G [7.9]/[7.6]; book worked examples HSDD
+    """secondary source: TI SLYP173 p. 5-4 applying J&G [7.9]/[7.6]; book worked examples HSDD
     pp. 257-259, p. 194 not yet checked. 0.4 mm via, 1.6 mm board -> ~1.2 nH (two significant
     figures)."""
     assert abs(dc.via_barrel_inductance_h(length_mm=1.6, barrel_diameter_mm=0.4) - 1.2e-9) <= 0.05e-9
 
 
 def test_via_capacitance_worked_example_ti():
-    """Secondary source: TI SLYP173 p. 5-4 applying J&G [7.9]/[7.6]; book worked examples HSDD
+    """secondary source: TI SLYP173 p. 5-4 applying J&G [7.9]/[7.6]; book worked examples HSDD
     pp. 257-259, p. 194 not yet checked. 1.6 mm clearance round a 0.8 mm pad on FR-4 -> ~0.4 pF
     (one significant figure). Board 1.6 mm (the line above it) and er = 4.5 (the slide's FR-4)
     are inferred."""
@@ -283,6 +283,12 @@ def test_pad_low_a_over_h_returns_with_quantified_warning():
     assert any("c_fringe_f < 0" in a for a in p.assumptions)
     mid = dc.pad_capacitance(height_mm=0.2, eps_r=4.0, diameter_mm=0.6)           # a/h = 1.5
     assert "about -23% here (interpolated)" in mid.warnings[0]
+    # a rectangle, or a fringe in another eps_r, is not the checked case: no "here"
+    rect = dc.pad_capacitance(height_mm=0.2, eps_r=4.0, width_mm=0.5, length_mm=0.6)
+    assert "for a disk of this a/h in a homogeneous dielectric (interpolated)" in rect.warnings[0]
+    assert "here" not in rect.warnings[0]
+    air = dc.pad_capacitance(height_mm=0.2, eps_r=4.0, diameter_mm=0.6, eps_r_fringe=1.0)
+    assert "for a disk of this a/h in a homogeneous dielectric" in air.warnings[0]
     with pytest.raises(dc.NoEstimateError):                                       # a/h = 0.09
         dc.pad_capacitance(height_mm=1.5, eps_r=4.0, diameter_mm=0.27)
 
