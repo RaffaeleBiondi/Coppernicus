@@ -52,34 +52,40 @@ def _default(value_: float, rng: Tuple[float, float], citation: str) -> Material
     return Material(value_, _DEFAULT, citation, rng)
 
 
-#: Cited defaults (source "default"). Frequency-dependent values are taken at 1 GHz.
+#: Cited defaults (source "default"). FR-4 epsilon_r and loss tangent are at 1 GHz; the solder
+#: mask epsilon_r is at 1 MHz (the vendor gives no 1 GHz value for that grade); each citation says so.
+#: Citations marked UNVERIFIED were written from memory and not checked against the source.
 DEFAULTS: Dict[str, Material] = {
     "fr4_epsilon_r": _default(
         3.95, (3.8, 4.6),
-        "Isola FR406 laminate data sheet (Isola Group, product page 'FR406', typical values): "
-        "Dk 3.95 at 1 GHz, IPC-TM-650 2.5.5.9 (3.92 at 5-10 GHz, 4.00 at 100 MHz). FR-4 is a family: "
+        "Isola FR406 laminate data sheet, read from the Isola Group web page for FR406 (typical "
+        "values table, IPC-TM-650 methods): Dk 3.95 at 1 GHz (method 2.5.5.9); the same table gives "
+        "4.00 at 100 MHz (2.5.5.3) and 3.92 at 5 and 10 GHz (2.5.5.5). FR-4 is a family: "
         "range ends are engineering judgement around that data sheet, not a standard's limits"),
     "fr4_loss_tangent": _default(
         0.0161, (0.012, 0.025),
-        "Isola FR406 laminate data sheet (Isola Group, product page 'FR406', typical values): "
-        "Df 0.0161 at 1 GHz, IPC-TM-650 2.5.5.9 (0.0130 at 100 MHz, 0.0172 at 10 GHz). Range: "
+        "Isola FR406 laminate data sheet, read from the Isola Group web page for FR406 (typical "
+        "values table, IPC-TM-650 methods): Df 0.0161 at 1 GHz (method 2.5.5.9); the same table "
+        "gives 0.0130 at 100 MHz (2.5.5.3) and 0.0172 at 5 and 10 GHz (2.5.5.5). Range: "
         "lower end near the 100 MHz value, upper end engineering judgement for ordinary FR-4"),
     "solder_mask_epsilon_r": _default(
         4.3, (3.5, 4.6),
         "Taiyo Ink PSR-4000 SP19A technical data sheet (PSR4000SP19A/CA40SP19A TD E): dielectric "
-        "constant 4.3 initial, 4.6 after humidity conditioning, measured at 1 MHz by Taiyo's own "
-        "method. Lower end 3.5 is judgement for low-Dk mask grades (Taiyo quotes below 3.5 at 1 GHz "
-        "for PSR-4000 LD1)"),
+        "constant 4.3 initial, 4.6 after humidity conditioning, measured at 1 MHz (not 1 GHz) by "
+        "Taiyo's own method, as read in a web search excerpt of that data sheet. Range ends are "
+        "engineering judgement"),
     "copper_resistivity_ohm_m": _default(
         1.7241e-8, (1.68e-8, 2.0e-8),
-        "International Annealed Copper Standard: 100 % IACS = 58.0 MS/m = 1.7241e-8 ohm m at "
-        "20 degC (IEC 60028; ASTM B193). Range: 1.68e-8 pure copper (CRC Handbook of Chemistry and "
-        "Physics, electrical resistivity of the elements); upper end engineering judgement for "
+        "UNVERIFIED (from memory, not checked against the documents): International Annealed Copper "
+        "Standard, 100 % IACS = 58.0 MS/m = 1.7241e-8 ohm m at 20 degC (commonly cited as IEC 60028 "
+        "and ASTM B193). Range: 1.68e-8 is the commonly quoted pure-copper value (CRC Handbook "
+        "of Chemistry and Physics, also unverified); upper end engineering judgement for "
         "electroplated PCB copper"),
     "copper_tempco_per_k": _default(
         0.00393, (0.0038, 0.0040),
-        "Temperature coefficient of resistance of 100 % IACS copper at 20 degC, 0.00393 per K "
-        "(ASTM B193). Range ends are engineering judgement"),
+        "UNVERIFIED (from memory, not checked against the document): temperature coefficient of "
+        "resistance of 100 % IACS copper at 20 degC, 0.00393 per K (commonly cited as ASTM B193). "
+        "Range ends are engineering judgement"),
 }
 
 
@@ -127,6 +133,8 @@ class SiStackup:
     copper_resistivity_ohm_m: Material = field(default_factory=lambda: DEFAULTS["copper_resistivity_ohm_m"])
     copper_tempco_per_k: Material = field(default_factory=lambda: DEFAULTS["copper_tempco_per_k"])
     has_stackup: bool = True
+    #: Stackup features that were dropped or defaulted while reading, one line each.
+    warnings: Tuple[str, ...] = ()
 
     @classmethod
     def empty(cls) -> "SiStackup":
@@ -151,7 +159,7 @@ class SiStackup:
             if m.source == _DEFAULT:
                 lo, hi = m.typical_range
                 out.append(f"{what} of {where} is a default, {m.value:g} (typical range {lo:g} to "
-                           f"{hi:g}): {m.citation}")
+                           f"{hi:g}; frequency as in the citation): {m.citation}")
         for d in self.dielectrics:
             for i, s in enumerate(d.sublayers, start=1):
                 where = f"{d.name} ({d.between[0]} to {d.between[1]})" + (
@@ -186,9 +194,10 @@ class MaterialOverrides:
     copper_tempco_per_k: Optional[float] = None
 
 
-def _project(old: Material, new: float, what: str) -> Material:
-    if not new > 0:
-        raise EngineError(f"override of {what}: {new:g} must be positive")
+def _project(old: Material, new: float, what: str, allow_zero: bool = False) -> Material:
+    if not (new >= 0 if allow_zero else new > 0):
+        raise EngineError(f"override of {what}: {new:g} must be "
+                          f"{'not negative' if allow_zero else 'positive'}")
     return Material(float(new), _PROJECT, "project override", old.typical_range)
 
 
@@ -207,7 +216,7 @@ def apply_overrides(stackup: SiStackup, overrides: MaterialOverrides) -> SiStack
             s,
             epsilon_r=_project(s.epsilon_r, ov.epsilon_r, "epsilon_r") if ov.epsilon_r is not None
             else s.epsilon_r,
-            loss_tangent=_project(s.loss_tangent, ov.loss_tangent, "loss_tangent")
+            loss_tangent=_project(s.loss_tangent, ov.loss_tangent, "loss_tangent", allow_zero=True)
             if ov.loss_tangent is not None else s.loss_tangent) for s in d.sublayers)
         dielectrics[idx[0]] = replace(d, sublayers=subs)
 
@@ -216,6 +225,10 @@ def apply_overrides(stackup: SiStackup, overrides: MaterialOverrides) -> SiStack
             return m
         return replace(m, epsilon_r=_project(m.epsilon_r, overrides.solder_mask_epsilon_r,
                                              "solder mask epsilon_r"))
+    if overrides.solder_mask_epsilon_r is not None and stackup.mask_top is None \
+            and stackup.mask_bottom is None:
+        raise EngineError("override of the solder mask epsilon_r, but the board stackup has no "
+                          "solder mask layer to apply it to")
     rho, alpha = stackup.copper_resistivity_ohm_m, stackup.copper_tempco_per_k
     if overrides.copper_resistivity_ohm_m is not None:
         rho = _project(rho, overrides.copper_resistivity_ohm_m, "copper resistivity")
@@ -259,6 +272,7 @@ def read_si_stackup(path) -> SiStackup:
         return SiStackup(has_stackup=False)
     dielectrics: List[Dielectric] = []
     masks: Dict[str, SolderMask] = {}
+    warnings: List[str] = []
     last_cu: Optional[str] = None
     pending: List[tuple] = []                  # (name, sublayers) waiting for the next copper
     for layer in children(stack, "layer"):
@@ -267,20 +281,37 @@ def read_si_stackup(path) -> SiStackup:
         name = layer[1]
         ltype = (value(layer, "type", "") or "").lower()
         if ltype == "copper":
-            if last_cu is not None:
+            if last_cu is None and pending:
+                warnings.append("dielectric layer(s) " + ", ".join(n for n, _ in pending)
+                                + f" lie above the first copper layer ({name}) and are ignored")
+            elif last_cu is not None:
                 for dname, subs in pending:
                     dielectrics.append(Dielectric(dname, (last_cu, name), subs))
             pending, last_cu = [], name
         elif "solder mask" in ltype or name.lower().endswith(".mask"):
+            # side by KiCad's name prefix ("F.Mask") or the type ("Top Solder Mask")
             side = "top" if (name.upper().startswith("F") or "top" in ltype) else "bottom"
             t = number(layer, "thickness", 0.0)
+            if side in masks:
+                warnings.append(f"a second {side} solder mask layer ({name}) is ignored; "
+                                f"{masks[side].layer} is used")
+                continue
             masks[side] = SolderMask(name, t if t > 0 else None,
                                      _pick(layer, "epsilon_r", "solder_mask_epsilon_r", name))
-        elif name.startswith("dielectric"):
+        elif name.startswith("dielectric") or ltype in ("core", "prepreg"):
             subs = tuple(
                 SubLayer(number(g, "thickness", 0.0), value(g, "material", "") or "",
                          _pick(g, "epsilon_r", "fr4_epsilon_r", name),
                          _pick(g, "loss_tangent", "fr4_loss_tangent", name))
                 for g in _groups(layer))
+            if any(sub.thickness_mm <= 0 for sub in subs):
+                warnings.append(f"{name} has a sublayer with no thickness (counted as 0 mm)")
             pending.append((name, subs))
-    return SiStackup(tuple(dielectrics), masks.get("top"), masks.get("bottom"))
+        elif "silk" not in ltype and "paste" not in ltype and "silk" not in name.lower() \
+                and "paste" not in name.lower():
+            warnings.append(f"stackup layer {name!r} (type {ltype!r}) is not recognised and is ignored")
+    if pending:
+        warnings.append("dielectric layer(s) " + ", ".join(n for n, _ in pending)
+                        + " lie below the last copper layer and are ignored")
+    return SiStackup(tuple(dielectrics), masks.get("top"), masks.get("bottom"),
+                     warnings=tuple(warnings))

@@ -133,14 +133,9 @@ def test_override_naming_unknown_dielectric_is_an_error(tmp_path):
 
 
 def test_copper_resistivity_temperature():
-    s = read_si_stackup_defaults()
+    s = SiStackup.empty()
     assert s.copper_resistivity_at(20.0) == pytest.approx(1.7241e-8, rel=1e-12)
     assert s.copper_resistivity_at(120.0) == pytest.approx(1.7241e-8 * (1 + 0.00393 * 100), rel=1e-12)
-
-
-def read_si_stackup_defaults():
-    from coppernicus.engine.si.stackup import SiStackup
-    return SiStackup.empty()
 
 
 def test_every_default_is_cited_and_in_range():
@@ -157,3 +152,41 @@ def test_unreadable_file_is_an_engine_error(tmp_path):
     p.write_text("not a board", encoding="utf-8")
     with pytest.raises(EngineError):
         read_si_stackup(p)
+
+
+def test_unusual_shapes_become_warnings(tmp_path):
+    body = (
+        '(layer "dielectric 0" (type "core") (thickness 0.1) (epsilon_r 4.0))'
+        '(layer "F.Cu" (type "copper") (thickness 0.035))'
+        '(layer "dielectric 1" (type "core") (epsilon_r 4.0))'
+        '(layer "B.Cu" (type "copper") (thickness 0.035))'
+        '(layer "dielectric 2" (type "core") (thickness 0.1))'
+        '(layer "F.Mask" (type "Top Solder Mask"))(layer "F.Mask" (type "Top Solder Mask"))'
+        '(layer "Strange" (type "weird"))'
+    )
+    s = read_si_stackup(board(body, tmp_path))
+    text = "\n".join(s.warnings)
+    assert len(s.dielectrics) == 1
+    for needle in ("dielectric 0", "no thickness", "dielectric 2", "second top solder mask", "Strange"):
+        assert needle in text
+
+
+def test_mask_override_without_mask_is_an_error_and_zero_tangent_is_allowed(tmp_path):
+    body = (
+        '(layer "F.Cu" (type "copper") (thickness 0.035))'
+        '(layer "dielectric 1" (type "core") (thickness 0.2) (epsilon_r 4.2))'
+        '(layer "B.Cu" (type "copper") (thickness 0.035))'
+    )
+    s = read_si_stackup(board(body, tmp_path))
+    with pytest.raises(EngineError, match="no solder mask"):
+        apply_overrides(s, MaterialOverrides(solder_mask_epsilon_r=3.5))
+    t = apply_overrides(s, MaterialOverrides(
+        dielectrics=(DielectricOverride(between=("F.Cu", "B.Cu"), loss_tangent=0.0),)))
+    assert t.dielectrics[0].sublayers[0].loss_tangent.value == 0.0
+
+
+def test_judgement_and_unverified_labels_present():
+    assert "UNVERIFIED" in DEFAULTS["copper_resistivity_ohm_m"].citation
+    assert "UNVERIFIED" in DEFAULTS["copper_tempco_per_k"].citation
+    assert "1 MHz" in DEFAULTS["solder_mask_epsilon_r"].citation
+    assert "1 GHz" in DEFAULTS["fr4_epsilon_r"].citation
