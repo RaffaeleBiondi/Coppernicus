@@ -9,6 +9,7 @@ from coppernicus.engine.si.stackup import (
     DEFAULTS,
     DielectricOverride,
     MaterialOverrides,
+    SiStackup,
     apply_overrides,
     read_si_stackup,
 )
