@@ -1,10 +1,11 @@
 """The project file's ``si:`` section (Task 1.7; spec A4, D7, D15).
 
 Gates: round trip; an unknown key is an error naming it, at every level; the example projects
-load and save byte-identical. Also D15: a model references a file of the user IBIS library by
-its name and sha256, checked when the project is loaded (missing, or another sha256: an error
-with a hint; nothing re-resolved); one driver per channel. The library files here are synthetic
-bytes under ``tmp_path``, hashed in the test.
+load and save byte-identical. Also D15 (plan amended 2026-12-02): a model references a file of
+the user IBIS library by its name and sha256; loading checks only the form, so a project loads
+without the library; resolve_si_models, before any SI use, raises with a hint on a file missing
+from the library or another sha256 (nothing re-resolved); one driver per channel. The library
+files here are synthetic bytes under ``tmp_path``, hashed in the test.
 """
 
 import hashlib
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from coppernicus.engine.synthetic import Strip, save_snapshot, strip_board
 from coppernicus.project import (
     SI_CORNERS,
     IbisFileRef,
@@ -31,10 +33,11 @@ from coppernicus.project import (
     SiReceiver,
     SiReferenceNet,
     SiSolderMask,
-    check_ibis_library,
     file_sha256,
     ibis_library_file,
+    resolve_si_models,
 )
+from coppernicus.service import ServiceError, Session
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = sorted((ROOT / "examples").glob("**/*.coppernicus.yml"))
@@ -63,8 +66,7 @@ def _full_si() -> SiProject:
                                       source="laminate data sheet"),
                          SiDielectric(("In2.Cu", "B.Cu"), loss_tangent=0.0)],
             solder_mask=SiSolderMask(epsilon_r=3.5, source="mask data sheet"),
-            copper=SiCopper(resistivity_ohm_m=1.72e-8, tempco_per_k=0.0039,
-                            etch_top_width_reduction_mm=0.02, source="fab")),
+            copper=SiCopper(resistivity_ohm_m=1.72e-8, tempco_per_k=0.0039, source="fab")),
         models=[SiModel("fpga", IbisFileRef("fpga.ibs", SHA_IBS), component="FPGA",
                         package_pkg=IbisFileRef("fpga.pkg", SHA_PKG), package_model="fpga_pkg"),
                 SiModel("adc", IbisFileRef("fpga.ibs", SHA_IBS), package_model="adc_pkg")],
@@ -114,7 +116,7 @@ def _error(si_block) -> str:
 def test_round_trip_keeps_every_key(tmp_path):
     si = _full_si()
     path = _save(tmp_path, si)
-    loaded = Project.load(path, ibis_library=_library(tmp_path))
+    loaded = Project.load(path)
     assert loaded.si == si
     first = path.read_bytes()
     loaded.save()
@@ -133,8 +135,7 @@ def test_the_saved_section_reads_as_the_spec_sketch(tmp_path):
                          "source": "laminate data sheet"},
                         {"between": ["In2.Cu", "B.Cu"], "loss_tangent": 0.0}],
         "solder_mask": {"epsilon_r": 3.5, "source": "mask data sheet"},
-        "copper": {"resistivity_ohm_m": 1.72e-8, "tempco_per_k": 0.0039,
-                   "etch": {"top_width_reduction_mm": 0.02}, "source": "fab"}}
+        "copper": {"resistivity_ohm_m": 1.72e-8, "tempco_per_k": 0.0039, "source": "fab"}}
     assert si["models"][0] == {"name": "fpga", "ibis": {"library": "fpga.ibs", "sha256": SHA_IBS},
                                "component": "FPGA",
                                "package": {"pkg": {"library": "fpga.pkg", "sha256": SHA_PKG},
@@ -216,7 +217,8 @@ UNKNOWN_KEY_CASES = {      # case: (the si block, the level the message names, t
     "solder_mask": ({"materials": {"solder_mask": {"epsilon_r": 3.5, "thickness_mm": 0.02}}},
                     "solder_mask", "thickness_mm"),
     "copper": ({"materials": {"copper": {"roughness_um": 1}}}, "copper", "roughness_um"),
-    "etch": ({"materials": {"copper": {"etch": {"factor": 2}}}}, "etch", "factor"),
+    "copper etch (Task 1.5's)": ({"materials": {"copper": {"etch": {"top_width_reduction_mm": 0}}}},
+                                 "copper", "etch"),
     "model": ({"models": [{"name": "m", "ibis": {"library": "a.ibs", "sha256": SHA_IBS}, "file": "a"}]},
               "model", "file"),
     "ibis": ({"models": [{"name": "m", "ibis": {"library": "a.ibs", "sha256": SHA_IBS, "path": "x"}}]},
@@ -272,74 +274,121 @@ def test_an_unknown_key_is_reported_through_project_load(tmp_path):
 
 # ---------------------------------------------------------------------- the IBIS library (D15)
 
-def test_a_model_found_in_the_library_loads(tmp_path):
+def test_a_project_with_models_loads_without_the_library(tmp_path):
+    """Plan amended 2026-12-02: a PI user or a CI runner without the library still loads it."""
     path = _save(tmp_path, _full_si())
+    assert Project.load(path).si == _full_si()
+
+
+def test_resolve_finds_the_files_of_a_matching_library(tmp_path):
     lib = _library(tmp_path)
-    assert Project.load(path, ibis_library=lib).si.models[0].ibis == IbisFileRef("fpga.ibs", SHA_IBS)
+    project = Project.load(_save(tmp_path, _full_si()))
+    got = resolve_si_models(project, lib)
+    assert list(got) == ["fpga", "adc"]
+    assert got["fpga"].ibis_path == lib / SHA_IBS / "fpga.ibs"
+    assert got["fpga"].pkg_path == lib / SHA_PKG / "fpga.pkg"
+    assert got["adc"].ibis_path == lib / SHA_IBS / "fpga.ibs" and got["adc"].pkg_path is None
+    assert got["fpga"].model is project.si.models[0]
+    assert resolve_si_models(project.si, lib) == got                 # the si block alone too
     assert ibis_library_file(lib, IbisFileRef("fpga.ibs", SHA_IBS)) == lib / SHA_IBS / "fpga.ibs"
     assert file_sha256(lib / SHA_IBS / "fpga.ibs") == SHA_IBS
 
 
 def test_a_model_missing_from_the_library_is_an_error_with_a_hint(tmp_path):
-    path = _save(tmp_path, _full_si())
     lib = _library(tmp_path, files=[("fpga.pkg", PKG)])
     with pytest.raises(IbisLibraryError) as e:
-        Project.load(path, ibis_library=lib)
+        resolve_si_models(_full_si(), lib)
     assert "si model fpga" in str(e.value) and "fpga.ibs" in str(e.value)
     assert "not in the IBIS library" in str(e.value)
     assert "import" in e.value.hint and "fpga.ibs" in e.value.hint
     assert e.value.hint in str(e.value)
-    assert isinstance(e.value, ProjectError)                     # every caller already handles it
+    assert isinstance(e.value, ProjectError)
 
 
 def test_another_version_in_the_library_is_an_error_naming_both_hashes(tmp_path):
     """Nothing is silently re-resolved: the library's other fpga.ibs is not taken instead."""
     newer = IBS + b"| a newer revision\n"
-    path = _save(tmp_path, _full_si())
     lib = _library(tmp_path, files=[("fpga.ibs", newer), ("fpga.pkg", PKG)])
     with pytest.raises(IbisLibraryError) as e:
-        Project.load(path, ibis_library=lib)
+        resolve_si_models(_full_si(), lib)
     message = str(e.value)
     assert SHA_IBS in message and hashlib.sha256(newer).hexdigest() in message
     assert "another sha256" in message and "import" in e.value.hint
 
 
 def test_a_library_file_changed_in_place_is_an_error(tmp_path):
-    path = _save(tmp_path, _full_si())
     lib = _library(tmp_path)
     (lib / SHA_IBS / "fpga.ibs").write_bytes(IBS + b"| edited\n")
     with pytest.raises(IbisLibraryError, match="changed since it was imported") as e:
-        Project.load(path, ibis_library=lib)
+        resolve_si_models(_full_si(), lib)
     assert "import" in e.value.hint
 
 
 def test_the_package_file_is_checked_too(tmp_path):
-    path = _save(tmp_path, _full_si())
     lib = _library(tmp_path, files=[("fpga.ibs", IBS)])
     with pytest.raises(IbisLibraryError, match="fpga.pkg"):
-        Project.load(path, ibis_library=lib)
+        resolve_si_models(_full_si(), lib)
+    assert list(resolve_si_models(_full_si(), lib, names=["adc"])) == ["adc"]   # adc has no .pkg
 
 
-def test_models_without_a_library_folder_are_an_error(tmp_path):
-    path = _save(tmp_path, _full_si())
+def test_resolve_takes_only_the_named_models(tmp_path):
+    lib = _library(tmp_path, files=[("fpga.ibs", IBS)])
+    assert resolve_si_models(_full_si(), lib, names=[]) == {}
+    with pytest.raises(ProjectError, match="no si model fgpa"):
+        resolve_si_models(_full_si(), lib, names=["fgpa"])
+
+
+def test_models_without_a_library_folder_cannot_be_resolved():
     with pytest.raises(IbisLibraryError, match="no IBIS library folder") as e:
-        Project.load(path)
+        resolve_si_models(_full_si(), None)
     assert e.value.hint
-    with pytest.raises(IbisLibraryError, match="no IBIS library folder"):
-        check_ibis_library(_full_si(), None)
 
 
-def test_a_project_without_models_never_touches_the_library(tmp_path):
+def test_no_models_resolve_to_nothing_and_read_no_library(tmp_path):
     si = SiProject(channels=[SiChannel("X", driver=SiDriver("U1.1"))])
-    path = _save(tmp_path, si)
-    assert Project.load(path).si == si
-    assert Project.load(path, ibis_library=tmp_path / "no-such-folder").si == si
+    assert resolve_si_models(si, None) == {}
+    assert resolve_si_models(si, tmp_path / "no-such-folder") == {}
 
 
 def test_from_dict_does_not_check_the_library(tmp_path):
     """Editors validate a project through from_dict: it reads no file."""
     data = Project(si=_full_si()).to_dict()
     assert Project.from_dict(data).si == _full_si()
+
+
+# ---------------------------------------------------------------------- the agents' write_project
+
+def _strip_project(tmp_path: Path, si_block) -> Path:
+    board = tmp_path / "strip.kipi.json.gz"
+    save_snapshot(strip_board(), board)
+    path = tmp_path / "s.coppernicus.yml"
+    path.write_text(yaml.safe_dump({"board": board.name, "rails": [], "si": si_block}, sort_keys=False))
+    return path
+
+
+def test_write_project_keeps_the_si_section(tmp_path):
+    """Edited by an agent (a rail added), the si: section is kept, models and all, without a
+    library on this machine."""
+    si_block = Project(si=_full_si()).to_dict()["si"]
+    path = _strip_project(tmp_path, si_block)
+    rail = {"net": Strip.NET, "sources": [{"ref": "J1", "voltage_v": 1.0}],
+            "loads": [{"ref": "U1", "current_a": 0.5, "pins": ["1"]}]}
+    Session(out_dir=tmp_path / "out").write_project(path, rails=[rail], overwrite=True)
+    project = Project.load(path)
+    assert project.si == _full_si() and [r.net for r in project.rails] == [Strip.NET]
+
+
+def test_write_project_refuses_an_invalid_si_section_before_writing(tmp_path):
+    path = _strip_project(tmp_path, {"channels": [{"name": "C", "stimulus": {"kind": "clock"}}]})
+    before = path.read_bytes()
+    with pytest.raises(ServiceError, match="unknown channel key stimulus"):
+        Session(out_dir=tmp_path / "out").write_project(path, settings={"max_edge_mm": 0.4},
+                                                        overwrite=True)
+    assert path.read_bytes() == before
+    out = tmp_path / "copy.coppernicus.yml"
+    with pytest.raises(ServiceError, match="unknown channel key stimulus"):
+        Session(out_dir=tmp_path / "out").write_project(out, from_project=path)
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("name", ["../fpga.ibs", "/x/fpga.ibs", "sub/fpga.ibs", "C:\\fpga.ibs",
@@ -539,8 +588,7 @@ def test_channels_need_unique_names_and_nets():
     ({"solder_mask": {"source": "x"}}, "epsilon_r"),
     ({"copper": {"resistivity_ohm_m": 0}}, "resistivity_ohm_m"),
     ({"copper": {"tempco_per_k": -1}}, "tempco_per_k"),
-    ({"copper": {"etch": {"top_width_reduction_mm": -0.01}}}, "top_width_reduction_mm"),
-    ({"copper": {"etch": {}}}, "top_width_reduction_mm"),
+    ({"copper": {"source": "fab"}}, "copper gives no value"),
     ({"dielectrics": {"between": ["F.Cu", "In1.Cu"]}}, "a list"),
 ])
 def test_material_overrides_are_checked(materials, words):

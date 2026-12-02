@@ -42,9 +42,10 @@ without the keys at their default:
 * ``materials``: overrides of the board's stackup values (dielectrics between two copper
   layers, the solder mask, the copper), each with an optional ``source`` text;
 * ``models``: IBIS models by name, each a file of the user's IBIS library (D15) given by its
-  name there and its sha256, never a path; checked when the project is loaded
-  (:func:`check_ibis_library`): a file missing from the library, or with another sha256, is
-  an error with a hint, and nothing is re-resolved;
+  name there and its sha256, never a path. Loading checks only the form of the entries, so a
+  project loads without the library (a PI user, a CI runner); before any SI use,
+  :func:`resolve_si_models` finds the files, and a file missing from the library, or with
+  another sha256, is an error with a hint; nothing is re-resolved;
 * ``channels``: the lines to analyse, as the user confirmed them from the channel proposal
   (``coppernicus.engine.si.channel``): nets, series and shunt parts with their values, reference
   nets, one driver and the receivers; every item carries ``confirmed`` (D7, A9: nothing
@@ -52,6 +53,10 @@ without the keys at their default:
 * ``options``: the extraction and waveform error targets and the window.
 
 The block holds no path, so nothing in it depends on where the project or the user's library is.
+Not yet in it (0.6's M1; spec A4 sketches them): a channel's ``observe``, ``stimulus``,
+``limits`` and ``sweep``, a receiver's ``thresholds``, a simple driver model, the copper etch
+(Task 1.5 adds it with its own definition), crosstalk groups (0.7). The tasks that define them
+add them as new keys; until then each is an unknown key, refused by name.
 """
 
 from __future__ import annotations
@@ -1305,8 +1310,7 @@ SI_KEYS = ("materials", "models", "channels", "options")
 SI_MATERIAL_KEYS = ("dielectrics", "solder_mask", "copper")
 SI_DIELECTRIC_KEYS = ("between", "epsilon_r", "loss_tangent", "source")
 SI_MASK_KEYS = ("epsilon_r", "source")
-SI_COPPER_KEYS = ("resistivity_ohm_m", "tempco_per_k", "etch", "source")
-SI_ETCH_KEYS = ("top_width_reduction_mm",)
+SI_COPPER_KEYS = ("resistivity_ohm_m", "tempco_per_k", "source")
 SI_MODEL_KEYS = ("name", "ibis", "component", "package")
 SI_FILE_KEYS = ("library", "sha256")
 SI_PACKAGE_KEYS = ("pkg", "model")
@@ -1353,12 +1357,9 @@ class SiSolderMask:
 
 @dataclass
 class SiCopper:
-    """Overrides of the copper: resistivity at 20 °C, its temperature coefficient, and the
-    trapezoidal etch (saved as ``etch: {top_width_reduction_mm}``): the top of a track narrower
-    than its bottom by that much, mm; None: rectangular tracks (Task 1.5 declares it)."""
+    """Overrides of the copper: its resistivity at 20 °C and its temperature coefficient."""
     resistivity_ohm_m: Optional[float] = None
     tempco_per_k: Optional[float] = None
-    etch_top_width_reduction_mm: Optional[float] = None
     source: str = ""
 
 
@@ -1524,41 +1525,69 @@ def file_sha256(path) -> str:
     return h.hexdigest()
 
 
-def check_ibis_library(si: SiProject, library) -> None:
-    """Raise :class:`IbisLibraryError` unless the IBIS library folder ``library`` holds every
-    file ``si.models`` references, as referenced (D15): at :func:`ibis_library_file`, with that
-    sha256. A file missing, held only with another sha256, or changed since it was imported is
-    an error with a hint; nothing is re-resolved. No models: nothing is read. Models and no
-    ``library`` (None): an error, as their files cannot be checked."""
-    files = [(m, ref) for m in si.models for ref in (m.ibis, m.package_pkg) if ref is not None]
-    if not files:
-        return
+@dataclass(frozen=True)
+class ResolvedSiModel:
+    """An ``si.models`` entry with its files found in the IBIS library: ``ibis_path`` and, when
+    it names a .pkg file, ``pkg_path``."""
+    model: SiModel
+    ibis_path: Path
+    pkg_path: Optional[Path] = None
+
+
+def _library_path(library, model: SiModel, ref: IbisFileRef) -> Path:
+    """The library file of ``ref`` (:func:`ibis_library_file`), checked: it is there with that
+    sha256. Raises :class:`IbisLibraryError` with a hint otherwise."""
+    owner = f"si model {model.name}"
+    path = ibis_library_file(library, ref)
+    if path.is_file():
+        got = file_sha256(path)
+        if got != ref.sha256:
+            raise IbisLibraryError(
+                f"{owner}: {ref.library} in the IBIS library has changed since it was imported "
+                f"(its sha256 is now {got}, not {ref.sha256})",
+                f"import {ref.library} again from the file the project was made with")
+        return path
+    others = sorted(p.parent.name for p in Path(library).glob(f"*/{glob.escape(ref.library)}")
+                    if p.is_file())
+    if others:
+        raise IbisLibraryError(
+            f"{owner}: the IBIS library has {ref.library} only with another sha256 "
+            f"({', '.join(others)}), not the one this project was made with ({ref.sha256})",
+            f"import that version of {ref.library}, or choose the library's version for model "
+            f"{model.name} (nothing is re-resolved silently)")
+    raise IbisLibraryError(f"{owner}: {ref.library} (sha256 {ref.sha256}) is not in the IBIS library",
+                           f"import {ref.library} into the IBIS library")
+
+
+def resolve_si_models(project: Union["Project", SiProject], library,
+                      names: Optional[Sequence[str]] = None) -> Dict[str, ResolvedSiModel]:
+    """The files of the project's ``si.models`` (only those named in ``names``, if given) in the
+    IBIS library folder ``library`` (D15), by model name; called before any SI use (loading a
+    project checks only the form of its entries, so it loads without the library). Each file
+    must be at :func:`ibis_library_file` with the sha256 the project gives: a file missing, held
+    only with another sha256, or changed since it was imported raises
+    :class:`IbisLibraryError` with a hint; nothing is re-resolved. Models to resolve and no
+    ``library`` (None): an error too. No models to resolve: {}, nothing read. A name that is no
+    ``si.models`` entry raises :class:`ProjectError`."""
+    si = project.si if isinstance(project, Project) else project
+    if names is None:
+        models = list(si.models)
+    else:
+        unknown = [n for n in names if si.model(n) is None]
+        if unknown:
+            raise ProjectError(f"no si model {', '.join(unknown)} (si models: "
+                               f"{', '.join(m.name for m in si.models) or 'none'})")
+        models = [si.model(n) for n in dict.fromkeys(names)]
+    if not models:
+        return {}
     if library is None:
         raise IbisLibraryError(
-            f"si models {', '.join(m.name for m in si.models)} reference files of the IBIS library, "
-            "but no IBIS library folder was given: they cannot be checked",
+            f"si models {', '.join(m.name for m in models)} reference files of the IBIS library, "
+            "but no IBIS library folder was given: they cannot be resolved",
             "give the IBIS library folder the files were imported into")
-    for model, ref in files:
-        owner = f"si model {model.name}"
-        path = ibis_library_file(library, ref)
-        if path.is_file():
-            got = file_sha256(path)
-            if got != ref.sha256:
-                raise IbisLibraryError(
-                    f"{owner}: {ref.library} in the IBIS library has changed since it was imported "
-                    f"(its sha256 is now {got}, not {ref.sha256})",
-                    f"import {ref.library} again from the file the project was made with")
-            continue
-        others = sorted(p.parent.name for p in Path(library).glob(f"*/{glob.escape(ref.library)}")
-                        if p.is_file())
-        if others:
-            raise IbisLibraryError(
-                f"{owner}: the IBIS library has {ref.library} only with another sha256 "
-                f"({', '.join(others)}), not the one this project was made with ({ref.sha256})",
-                f"import that version of {ref.library}, or choose the library's version for model "
-                f"{model.name} (nothing is re-resolved silently)")
-        raise IbisLibraryError(f"{owner}: {ref.library} (sha256 {ref.sha256}) is not in the IBIS library",
-                               f"import {ref.library} into the IBIS library")
+    return {m.name: ResolvedSiModel(m, _library_path(library, m, m.ibis), None if m.package_pkg is None
+                                    else _library_path(library, m, m.package_pkg))
+            for m in models}
 
 
 def _si_block(value: Any, owner: str, keys: Sequence[str], what: str) -> Dict[str, Any]:
@@ -1650,19 +1679,11 @@ def _si_materials_in(value: Any) -> SiMaterials:
     copper = SiCopper()
     if d.get("copper") is not None:
         c = _si_block(d["copper"], f"{owner}: copper", SI_COPPER_KEYS, "copper")
-        etch = None
-        if c.get("etch") is not None:
-            e = _si_block(c["etch"], f"{owner}: copper etch", SI_ETCH_KEYS, "etch")
-            if e.get("top_width_reduction_mm") is None:
-                raise ValueError(f"{owner}: copper etch needs top_width_reduction_mm (mm narrower at "
-                                 "the top than at the bottom)")
-            etch = _si_number(e["top_width_reduction_mm"],
-                              f"{owner}: copper etch top_width_reduction_mm", 0.0)
         copper = SiCopper(*(_si_optional(c, k, f"{owner}: copper {k}", 0.0, True)
                             for k in ("resistivity_ohm_m", "tempco_per_k")),
-                          etch, _si_text(c, "source", f"{owner}: copper"))
-        if copper.resistivity_ohm_m is None and copper.tempco_per_k is None and etch is None:
-            raise ValueError(f"{owner}: copper gives no value: set resistivity_ohm_m, tempco_per_k or etch")
+                          _si_text(c, "source", f"{owner}: copper"))
+        if copper.resistivity_ohm_m is None and copper.tempco_per_k is None:
+            raise ValueError(f"{owner}: copper gives no value: set resistivity_ohm_m or tempco_per_k")
     return SiMaterials(dielectrics, mask, copper)
 
 
@@ -1892,8 +1913,8 @@ def _si_options_in(value: Any) -> SiOptions:
 
 
 def _si_in(value: Any) -> SiProject:
-    """The ``si:`` block of a project file, checked (no file is read: the IBIS library is
-    checked by :func:`check_ibis_library`, from :meth:`Project.load`)."""
+    """The ``si:`` block of a project file, its form checked; no file is read (the IBIS
+    library's files are found by :func:`resolve_si_models`, before any SI use)."""
     if value is None:
         return SiProject()
     if not isinstance(value, dict):
@@ -1977,11 +1998,7 @@ def _si_out(si: SiProject) -> Dict[str, Any]:
                                     for e in m.dielectrics]
     if mask := _si_set((k, getattr(m.solder_mask, k)) for k in SI_MASK_KEYS):
         materials["solder_mask"] = mask
-    copper = _si_set((k, getattr(m.copper, k)) for k in ("resistivity_ohm_m", "tempco_per_k"))
-    if m.copper.etch_top_width_reduction_mm is not None:
-        copper["etch"] = {"top_width_reduction_mm": m.copper.etch_top_width_reduction_mm}
-    copper.update(_si_set([("source", m.copper.source)]))
-    if copper:
+    if copper := _si_set((k, getattr(m.copper, k)) for k in SI_COPPER_KEYS):
         materials["copper"] = copper
     if materials:
         out["materials"] = materials
@@ -2169,16 +2186,11 @@ class Project:
                    tree_reference=tree_reference, si=si, **ac, **noise)
 
     @classmethod
-    def load(cls, path, ibis_library=None) -> "Project":
-        """The project file at ``path``. Its ``si.models`` are checked in the IBIS library folder
-        ``ibis_library`` (:func:`check_ibis_library`; D15): a file missing there, or with another
-        sha256, raises :class:`IbisLibraryError`. A project without models reads no library."""
+    def load(cls, path) -> "Project":
         path = Path(path)
         with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
-        project = cls.from_dict(data, path)
-        check_ibis_library(project.si, ibis_library)
-        return project
+        return cls.from_dict(data, path)
 
     def save(self, path=None) -> Path:
         path = Path(path) if path is not None else self.path
