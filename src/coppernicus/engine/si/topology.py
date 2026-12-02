@@ -52,16 +52,17 @@ resolution)
     on one of them (at the track end, or on the first track) and the other's pieces end
     distance_mm away, inside the shared copper. A track joined to a pad or via where it does not
     end is joined at the point of its contact stretch nearest their centre (of two stretch ends
-    as near, the one with the smaller (x, y)). A contact stretch is a part of the centre-line
-    within half the track's width of that copper; its ends are exact at any length, in closed
-    form from the copper's outline (a pad's polygon, a via's circle), and the same stretches place
-    the junction, merge the cuts and start the walks of (1). A path through the junction so
-    counts, beside or over that copper (the track may cross the pad's inside), up to the
-    stretch's length (e.g. a track grazing a long pad lengthwise). A track's cuts at one pad or
-    via are one cut while they lie in one contact stretch: the track's own end there, else the cut
-    nearest the centre (the junction, when the track is joined over it), whichever way the track
-    is drawn; the overlap issue names that point. Only a track that leaves that copper and comes
-    back gets a second cut there, the piece between being a loop on that node.
+    as near within the tolerance, the one with the smaller (x, y)). A contact stretch is a part
+    of the centre-line within half the track's width of that copper; its ends are exact at any
+    length, in closed form from the copper's outline (a pad's polygon, a via's circle), and the
+    same stretches place the junction, merge the cuts and start the walks of (1). A path through
+    the junction so counts, beside or over that copper (the track may cross the pad's inside), up
+    to the stretch's length (e.g. a track grazing a long pad lengthwise). A track's cuts at one
+    pad or via are one cut while they lie in one contact stretch: the track's own end there, else its
+    junction there, else (no junction: that join was left out by (1)) the cut nearest the centre
+    (of cuts as near within the tolerance, the one with the smaller (x, y)), whichever way the
+    track is drawn; the overlap issue names the cut kept. Only a track that leaves that copper and
+    comes back gets a second cut there, the piece between being a loop on that node.
     The same XY on two layers is NOT a connection unless one via or plated pad spans both layers
     there.
     Lengths: a track piece's centre-line length between its two cuts (the track's own end
@@ -650,13 +651,15 @@ class _Builder:
             "Track over a pad or via: a track joined to a pad or via where it does not end is joined at "
             "the point of its contact stretch (the part of its centre-line within half its width of "
             "that copper; its ends exact, from the pad's polygon or the via's circle) nearest their "
-            "centre; of two stretch ends as near, the one with the smaller (x, y). A path through it so "
-            "counts, beside or over that copper (the track may cross the pad's inside), up to the "
-            "stretch's length (e.g. a track grazing a long pad lengthwise). A track's cuts at one pad "
-            "or via are one cut while they lie in one contact stretch: the track's own end there, else "
-            "the cut nearest the centre (the junction, when the track is joined over it), whichever way "
-            "the track is drawn; the overlap issue names that point. Only a track that leaves that "
-            "copper and comes back gets a second cut there (the piece between: a loop on it).",
+            "centre; of two stretch ends as near within the tolerance, the one with the smaller (x, y). "
+            "A path through it so counts, beside or over that copper (the track may cross the pad's "
+            "inside), up to the stretch's length (e.g. a track grazing a long pad lengthwise). A "
+            "track's cuts at one pad or via are one cut while they lie in one contact stretch: the "
+            "track's own end there, else its junction there, else (no junction: that join was left out "
+            "as corner copper) the cut nearest the centre (of cuts as near within the tolerance, the "
+            "one with the smaller (x, y)), whichever way the track is drawn; the overlap issue names "
+            "the cut kept. Only a track that leaves that copper and comes back gets a second cut there "
+            "(the piece between: a loop on it).",
             "Via in pad and stacked vias: a via whose centre lies in a pad's copper, or in another via's "
             "copper, on a layer both have is joined to it there (a contact of length 0).",
             "A pad's or via's copper on one layer is one node at its position: nothing is added for the "
@@ -715,7 +718,7 @@ class _Builder:
     def _name_kept_cuts(self):
         """Each track-over-pad/via overlap issue names the point the graph is cut at: the cut
         kept for that contact stretch (see :meth:`_assemble`), which is the junction itself unless
-        the track's own end, or a cut as near the centre, was kept."""
+        it was merged into the track's own end or another cut within the tolerance of it."""
         for k, layer_id, track, anchor, t in self.over_joins:
             kept = self.cut_of.get((track.track, self._contact(track.track, t, anchor.node)), t)
             if kept != t:
@@ -915,10 +918,13 @@ class _Builder:
                     splits.setdefault(j, []).append((tt, ("end", i, which)))
 
         extra_contacts: List[Tuple[int, int]] = []
+        junctions: Dict[int, List[Tuple[float, tuple]]] = {}
         for k, join in enumerate(joins):
             if join[0] == "split":                       # ("split", track, t, key)
                 uf.add(join[3])
                 splits.setdefault(join[1], []).append((join[2], join[3]))
+                if join[3][0] == "anchor":               # the track's junction over a pad or via
+                    junctions.setdefault(join[1], []).append((join[2], join[3]))
             elif join[0] == "cross":                     # ("cross", i, ti, j, tj, layer, xy)
                 key = ("new", k)
                 where[key] = (join[5], join[6])
@@ -969,10 +975,11 @@ class _Builder:
         self.cut_of: Dict[tuple, float] = {}        # (track, contact) -> the parameter of its one cut
         for i, t, geom, item in live:
             # A pad or via met twice: the cuts in one stretch of the track's contact with its
-            # copper are one cut: the track's own end there, else the cut nearest the pad's or
-            # via's centre (the junction of a track joined over it; a tie: the smaller (x, y)),
-            # whichever way the track is drawn. In separate stretches (the track leaves that
-            # copper and comes back) both stay, and the piece between them is a loop on that node.
+            # copper are one cut: the track's own end there, else its junction there (a track
+            # joined over that copper), else the cut nearest the pad's or via's centre (within the
+            # tolerance: the smaller (x, y)), whichever way the track is drawn. In separate
+            # stretches (the track leaves that copper and comes back) both stay, and the piece
+            # between them is a loop on that node.
             start, end = node(("end", i, 0)), node(("end", i, 1))
             at_end = {c: tt for tt, c in ((1.0, self._contact(i, 1.0, end)),
                                           (0.0, self._contact(i, 0.0, start))) if c is not None}
@@ -986,8 +993,12 @@ class _Builder:
                     held.setdefault(c, []).append((geom.at(tt), tt))
             for c, tt in at_end.items():
                 self.cut_of[(i, c)] = tt
+            joined = {self._contact(i, tt, node(key)): tt for tt, key in junctions.get(i, [])}
             for c, found in held.items():
-                self.cut_of[(i, c)] = _nearest(found, self.nodes[c[0]].xy_mm)
+                if c in joined:             # the junction's cut (or the one it was merged into)
+                    self.cut_of[(i, c)] = min(found, key=lambda f: abs(f[1] - joined[c]))[1]
+                else:
+                    self.cut_of[(i, c)] = _nearest(found, self.nodes[c[0]].xy_mm)
                 inner.append((self.cut_of[(i, c)], c[0]))
             cuts = [(0.0, start)] + sorted(inner) + [(1.0, end)]
             self.track_cuts[i] = cuts
@@ -1245,8 +1256,9 @@ class _Builder:
     def _junction(self, i: int, t0: float, t1: float, centre: XY) -> float:
         """Where track ``i`` joins a pad or via on its contact stretch [t0, t1]: the stretch
         point nearest the centre: its projection when that lies in the stretch, else the nearer
-        end of the stretch (an arc may wrap round; a tie: the smaller (x, y)), which is returned
-        as :meth:`_stretches` gave it, so the junction lies in its stretch by construction."""
+        end of the stretch (an arc may wrap round; as near within the tolerance: the smaller
+        (x, y)), which is returned as :meth:`_stretches` gave it, so the junction lies in its
+        stretch by construction."""
         geom = self.track_geom[i][0]
         t, _ = geom.project(centre)
         if t0 <= t <= t1:

@@ -887,12 +887,14 @@ def test_a_join_beside_a_stretch_end_junction_on_an_arc_is_the_same_cut():
     assert abs(g.path(pad(g, "U2"), pad(g, "U1")).track_length_mm - u2_u1) <= GATE_MM
 
 
-@pytest.mark.parametrize("y_stub", [-3.0, 3.0])
+@pytest.mark.parametrize("y_stub", [-3.0, 3.0, -0.0005, 5e-7])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_the_cut_kept_in_a_contact_stretch_does_not_depend_on_the_drawing_direction(y_stub, reverse):
-    """Q4 (M1): P1a with its stub at y = -3 or 3 and M drawn either way. The cut kept is the one
-    nearest the pad centre, the junction (0.55, 0): the same paths whichever way M is drawn, and
-    the overlap issue names the point the edges are cut at."""
+    """Q4 (M1): P1a with its stub at y = -3 or 3 and M drawn either way. The cut kept is M's
+    junction with the pad, (0.55, 0): the same paths whichever way M is drawn, and the overlap
+    issue names the point the edges are cut at. A stub 0.0005 mm from the junction is as near the
+    pad centre to 2e-7 mm and still does not take its place; one 5e-7 mm from it (inside the
+    tolerance) is the same cut, and the issue names whichever of the two points the edges keep."""
     b = _board()
     b.pad("U1", "1", "N", box(-0.5, -4.0, 0.5, 4.0))
     ends = ((0.55, -10.0), (0.55, 10.0))
@@ -904,12 +906,16 @@ def test_the_cut_kept_in_a_contact_stretch_does_not_depend_on_the_drawing_direct
     g = net_graph(b.snapshot(), "N")
     assert kinds(g) == [OVERLAP]
     assert not any(e.a == e.b for e in g.edges)
+    gate = 1e-6 if abs(y_stub) <= 1e-6 else GATE_MM
     for a, z, length in (("U2", "U1", 10.0), ("U1", "U3", 10.0), ("U2", "U3", 20.0)):
-        assert abs(g.path(pad(g, a), pad(g, z)).track_length_mm - length) <= GATE_MM
+        tolerance = GATE_MM if (a, z) == ("U2", "U3") else gate
+        assert abs(g.path(pad(g, a), pad(g, z)).track_length_mm - length) <= tolerance
     (issue,) = g.issues
-    assert math.hypot(issue.x_mm - 0.55, issue.y_mm) <= GATE_MM and abs(issue.distance_mm - 0.55) <= GATE_MM
+    merged = abs(y_stub) <= 1e-6                # the stub's cut and the junction: one cut
+    assert math.hypot(issue.x_mm - 0.55, issue.y_mm) <= (1e-6 if merged else 1e-12)
+    assert abs(issue.distance_mm - 0.55) <= GATE_MM
     cut_points = [p for e in g.edges if e.width_mm == 0.3 for p in (e.start_mm, e.end_mm)]
-    assert any(math.dist(p, (issue.x_mm, issue.y_mm)) <= GATE_MM for p in cut_points)
+    assert any(math.dist(p, (issue.x_mm, issue.y_mm)) <= 1e-12 for p in cut_points)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -1069,7 +1075,7 @@ def test_short_chamfer_at_a_corner_is_not_an_overlap():
     assert any(a.startswith("Corner copper:") and "half the two tracks' widths" in a for a in g.assumptions)
     assert any(a.startswith("Same contact:") and "1 % of the reach" in a for a in g.assumptions)
     assert any(a.startswith("Track over a pad or via:") and "up to the stretch's length" in a
-               and "beside or over that copper" in a and "else the cut nearest the centre" in a
+               and "beside or over that copper" in a and "else its junction there" in a
                for a in g.assumptions)
     assert not any("no length is counted" in a for a in g.assumptions)
 
