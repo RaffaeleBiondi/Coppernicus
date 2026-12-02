@@ -405,7 +405,7 @@ def test_every_cut_is_valid_0_3a_input(make, net, a, b, window, refs):
         xs = cut.cross_section()
         assert xs.conductors[0].role == "signal" and xs.conductors[0].net == net
         assert key == cut.key
-    assert set(cs.cuts) == {s.key for s in cs.sections}
+    assert set(cs.cuts) == {k for s in cs.sections for k in s.keys}
 
 
 @pytest.mark.parametrize("make, net, a, b, window, refs", ALL)
@@ -716,6 +716,125 @@ def test_a_path_of_another_net_s_graph_is_an_error():
 def test_assumptions_and_stackup_notes_are_returned():
     cs = channel(syn.microstrip_board(), ("U1", "1"), ("U2", "1"))
     text = " ".join(cs.assumptions)
-    for needle in ("window", "slice", "midpoint", "mirror", "mask", "mid-plane"):
+    for needle in ("window", "slice", "midpoint", "mirror", "mask", "mid-plane", "both ends", "1.6b",
+                   "clearance hole", "shorter than 0.01 mm"):
         assert needle in text
     assert any("copper resistivity" in a for a in cs.assumptions)      # SiStackup's own
+
+
+# ---------------------------------------------------------------------- coordinator rulings (1.4)
+
+@pytest.mark.parametrize("make, net, a, b, window, refs", ALL)
+def test_regions_name_their_items_and_with_the_sections_add_up_to_the_path(make, net, a, b, window, refs):
+    """Ruling 1: the stretches the line does not cover are returned as regions, with the pad's,
+    via's or branch's item and the region's length along the path; sections + regions = path."""
+    board = make()
+    graph = net_graph(board, net)
+    cs = channel(board, a, b, net=net, refs=refs, window_mm=window)
+    total = math.fsum([x.length_mm for x in cs.sections] + [r.length_mm for r in cs.regions])
+    assert abs(total - cs.path.track_length_mm) <= TOL
+    for r in cs.regions:
+        assert r.node_items, r
+        for n, item in zip(r.nodes, r.node_items):
+            node = graph.nodes[n]
+            if node.kind in ("pad", "via"):
+                assert item == node.item
+
+
+def test_region_items_on_the_stripline_and_the_stub():
+    cs = channel(syn.stripline_board(), ("U1", "1"), ("U2", "1"))
+    # the path crosses each via F.Cu -> In1.Cu -> In2.Cu: three of its nodes
+    assert [(r.kinds, r.node_items) for r in cs.regions] == [
+        (("pad",), ("u1_1",)), (("via",), ("v0",) * 3), (("via",), ("v1",) * 3), (("pad",), ("u2_1",))]
+    board = syn.stub_board()
+    graph = net_graph(board, "SIG")
+    cs = channel(board, ("U1", "1"), ("U2", "1"))
+    stub = [e.item for e in graph.edges if e.kind == "track" and e.id not in
+            {st.edge.id for st in cs.path.steps}]
+    assert cs.regions[1].kinds == ("branch",) and cs.regions[1].node_items == tuple(stub)
+
+
+def test_non_uniform_sections_carry_cuts_at_both_ends_and_the_middle():
+    """Ruling 2a. The neighbour's round cap: the cut at the cap's start (the limit, the cap of zero
+    width) is the plain line's, at its end the coupled one's; the middle is neither."""
+    cs = channel(syn.neighbour_board(), ("U1", "1"), ("U2", "1"))
+    plain, cap, coupled, cap2, plain2 = cs.sections
+    assert not cap.uniform and not cap2.uniform
+    assert cap.cut_start.key == plain.key and cap.cut_end.key == coupled.key
+    assert cap2.cut_start.key == coupled.key and cap2.cut_end.key == plain2.key
+    assert cap.cut.key not in (plain.key, coupled.key)
+    assert cap.keys == (cap.cut_start.key, cap.cut.key, cap.cut_end.key)
+    for x in (plain, coupled, plain2):
+        assert x.cut_start is x.cut is x.cut_end
+    assert {k for x in cs.sections for k in x.keys} == set(cs.cuts)
+    # the stripline's hole sections: continuous across their events, plain at the hole's tip
+    cs = channel(syn.stripline_board(), ("U1", "1"), ("U2", "1"))
+    x = cs.sections
+    assert x[1].cut_start.key == x[0].key and x[1].cut_end.key == x[2].cut_start.key
+    assert x[9].cut_end.key == x[10].key and x[8].cut_end.key == x[9].cut_start.key
+
+
+def test_sections_shorter_than_10_um_are_counted_not_merged():
+    """Ruling 2c: the stripline's two 6.26 µm sections stay, counted in the assumptions."""
+    g = syn.Stripline
+    cs = channel(syn.stripline_board(), ("U1", "1"), ("U2", "1"))
+    short = cs.short_sections()
+    xi = gon_x(g.ANTIPAD / 2, g.W_INNER / 2)
+    assert [x.index for x in short] == [4, 6]
+    assert abs(math.fsum(x.length_mm for x in short) - 2 * (g.ANTIPAD / 2 - xi)) <= TOL
+    text = " ".join(cs.assumptions)
+    assert "2 sections shorter than 0.01 mm" in text and f"{2 * (g.ANTIPAD / 2 - xi):.6f} mm" in text
+
+
+def _coplanar_gnd(b):
+    """A GND track on F.Cu 1 mm beside the line, and a +3V3 plane on In2.Cu."""
+    b.track("GND", F, 0.35, (-2.0, 1.0), (22.0, 1.0))
+    b.zone("+3V3", syn.IN2, box(-5.0, -10.0, 25.0, 10.0))
+
+
+def test_reference_nets_per_layer():
+    """Ruling 6: {layer: [nets]} as Task 1.3 proposes them, by name or id; a flat list applies to
+    every layer."""
+    board = _straight("per_layer", _coplanar_gnd)
+
+    def roles(cs):
+        return sorted({(c.net, c.layer, c.role) for c in cs.sections[0].cut.copper})
+    flat = channel(board, ("U1", "1"), ("U2", "1"), refs=("GND", "+3V3"))
+    assert roles(flat) == [("+3V3", "In2.Cu", "reference"), ("GND", "F.Cu", "reference"),
+                           ("GND", "In1.Cu", "reference")]
+    per = channel(board, ("U1", "1"), ("U2", "1"), refs={"In1.Cu": ["GND"], "In2.Cu": ["+3V3"]})
+    assert roles(per) == [("+3V3", "In2.Cu", "reference"), ("GND", "F.Cu", "neighbour"),
+                          ("GND", "In1.Cu", "reference")]
+    by_id = channel(board, ("U1", "1"), ("U2", "1"), refs={IN1: ["GND"], syn.IN2: ["+3V3"]})
+    assert by_id.sections[0].key == per.sections[0].key != flat.sections[0].key
+    assert per.reference_nets["In1.Cu"] == ("GND",) and per.reference_nets["F.Cu"] == ()
+    assert flat.reference_nets["F.Cu"] == ("GND", "+3V3")
+    xs = per.sections[0].cut.cross_section()
+    assert [c.name for c in xs.conductors] == ["signal", "neighbour:GND", "reference:+3V3", "reference:GND"]
+    with pytest.raises(sec.SectionsError, match="Nope.Cu"):
+        channel(board, ("U1", "1"), ("U2", "1"), refs={"Nope.Cu": ["GND"]})
+    with pytest.raises(sec.SectionsError, match="NOPE"):
+        channel(board, ("U1", "1"), ("U2", "1"), refs={"In1.Cu": ["NOPE"]})
+
+
+def test_a_stub_folded_back_along_the_line_through_its_junction_is_listed():
+    """Ruling 7: a stub from the junction J = (20, 0) back to (12, 1) (one piece, tan φ = 1/8)
+    runs inside the line's window behind J. Its copper meets the line's slice back to where its
+    lower edge, u = (20 - s) tan φ - (W/2) / cos φ, reaches u = W/2: a branch region from
+    20 - (W/2)(1 + 1/cos φ)/tan φ; beyond it, in section 0's window, it is self-coupling."""
+    b = SyntheticBoard("folded", syn.si_stackup())
+    syn._ends(b, "SIG", (0.0, 0.0), (40.0, 0.0))
+    b.track("SIG", F, 0.35, (0.0, 0.0), (20.0, 0.0))
+    b.track("SIG", F, 0.35, (20.0, 0.0), (40.0, 0.0))
+    b.track("SIG", F, 0.35, (20.0, 0.0), (12.0, 1.0))
+    b.zone("GND", IN1, box(-5.0, -10.0, 45.0, 10.0))
+    cs = channel(b.snapshot(), ("U1", "1"), ("U2", "1"))
+    tan, cos = 1 / 8, 8 / math.sqrt(65)
+    start = 20 - 0.175 * (1 + 1 / cos) / tan
+    check(cs, [(0.3, start, F_CU, True, False), (20.175, 39.7, F_CU, True, False)])
+    check_regions(cs, [(("pad",), 0, 0.3), (("branch",), start, 20.175), (("pad",), 39.7, 40.0)])
+    issues = [i for i in cs.issues if i.kind == sec.SELF_COUPLING]
+    assert [(i.section, i.items) for i in issues] == [(0, ("track#2",))]
+    # the T branch's arms leave its junction square-on or forward: none listed (as before)
+    cs = channel(syn.t_branch_board(), ("U1", "1"), ("U2", "1"))
+    assert not [i for i in cs.issues if i.kind == sec.SELF_COUPLING]

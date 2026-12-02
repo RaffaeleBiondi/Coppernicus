@@ -17,14 +17,19 @@ The cut (quasi-TEM, spec A2)
     On it lie, per copper layer, the intervals of every other net's copper (tracks with round
     ends, arcs, pads, vias, zones' filled copper), each a rectangle over that layer's copper
     thickness; a via's or plated pad's hole is a solid barrel of the drill's width from its top
-    to its bottom copper layer. Copper of the nets given as references (confirmed by the user,
-    spec A9; never classified here) is "reference" copper; copper of any other net is a
+    to its bottom copper layer. Copper of the nets given as references on its layer (confirmed
+    by the user, spec A9, per layer as Task 1.3 proposes them or one list for every layer; never
+    classified here; a barrel by the layers it spans) is "reference" copper; copper of any other
+    net is a
     "neighbour" (a conductor of the matrix, spec A2); net-less copper is "floating" (Task 1.5
     adds charge-neutral conductors; until then :meth:`Cut.cross_section` refuses it). The line
     itself is the "signal": its width across, its layer's copper thickness (a rectangle; the
     trapezoid etch is Task 1.5's). Copper of the line's own net is never in a cut (other
     branches, stubs, the path's own other pieces): where it lies in a section's window it is
-    listed (``self_coupling``), its coupling not modelled. Dielectric bands come from Task 1.1's
+    listed (``self_coupling``), its coupling not modelled; the pieces meeting at the section's
+    end nodes are listed only where they reach back past half the widest piece there (a stub or
+    hairpin folded back along the line; a square-on or forward-going piece never does), the pads
+    and vias of its nodes never (their discontinuity). Dielectric bands come from Task 1.1's
     SI stackup, placed at the board's copper z: each dielectric between its two copper layers;
     an inner copper layer's own thickness is split at its mid-plane, the half above filled with
     the dielectric above, the half below with the one below; an outer layer's is air. The solder
@@ -66,15 +71,24 @@ Events and sections
     changes happen at joints and vias, where pieces end anyway. Between events a section's cut
     is constant ("uniform") or varies continuously (copper not parallel to the line: a
     clearance hole, a round end, a diverging neighbour): such a section is marked not uniform
-    and takes the cut at its midpoint along the centre-line. Consecutive uniform sections with
+    and carries three cuts, at its midpoint along the centre-line and at both ends, the
+    one-sided limits from inside it (the outlines' crossings at the end, inside/outside decided
+    just inside); no bound is set here: Task 1.5 turns the end-to-middle difference into an
+    error estimate and subdivides. Sections are never merged for being short (6 µm ones occur at
+    clearance holes); their count and total length under 0.01 mm are in the assumptions (Task
+    2.1 lumps sections shorter than v·h). Consecutive uniform sections with
     the same cut, joined at a plain joint (a node of two pieces, e.g. a bend or a track-to-arc
     joint), are one section: the brief's events do not include bends (bends count their
     centre-line length, no excess capacitance; spec A2). Arc lengths are exact: radius x angle.
-    Method: the candidate points are computed in closed form (vertices; intersections of
-    outlines with the lines u = c, or the circles about the arc's centre, for c the window's
+    Method: the board's copper is first clipped to the path's corridor (each piece's centre-line
+    buffered by its window plus a margin), so the cost follows the copper near the line. The
+    candidate points are computed in closed form (polygon vertices that are extremes of s or u
+    along their ring or end an edge of constant s or u, other shapes' vertices; intersections
+    of outlines with the lines u = c, or the circles about the arc's centre, for c the window's
     edges, ±w/2 and 0; the circles' tangent and extreme points; same-net outlines' mutual
-    intersections); between two candidates the cut's structure is constant, so each stretch is
-    classified from two evaluations inside it, and stretches are joined where nothing changes.
+    intersections); between two candidates the cut's structure is constant and its interval
+    ends monotone, so each stretch is classified from two evaluations inside it, and stretches
+    are joined where nothing changes.
 
 Keys
     Identical cuts share one key: the SHA-256 of a canonical form, the cut in its own frame (u
@@ -97,7 +111,7 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import shapely
@@ -138,6 +152,12 @@ DEFAULT_WINDOW_H_FACTOR = 30.0
 EVENT_TOL_MM = 1e-9
 #: An interval end that jumps by more than this (mm) across an event is a step (KiPI's grid).
 STEP_TOL_MM = GRID_MM
+#: The corridor the board's copper is clipped to: each piece's centre-line buffered by its window
+#: x (1 + CORRIDOR_MARGIN) + CORRIDOR_MARGIN_MM (clear of the 16-per-quarter buffer and arc chords).
+CORRIDOR_MARGIN = 0.1
+CORRIDOR_MARGIN_MM = 0.1
+#: Sections shorter than this (mm) are counted in the assumptions (not merged: Task 2.1 lumps).
+SHORT_SECTION_MM = 0.01
 #: The canonical form's version: changes when the form does.
 KEY_VERSION = "si-cut-1"
 
@@ -163,6 +183,7 @@ ISSUE_KINDS = (NO_REFERENCE, SELF_COUPLING, COPPER_CONTACT, TOUCHING, TIGHT_ARC,
 _EPS = 1e-12
 _TWO_PI = 2.0 * math.pi
 _TREE_MIN_SEGS = 64             # outlines longer than this are searched with an STRtree
+_VERTEX_TOL = 1e-9              # an edge with |ds| or |du| below this x its length is along s or u
 XY = Tuple[float, float]
 
 
@@ -321,9 +342,11 @@ class Boundary:
 
 @dataclass(frozen=True)
 class Section:
-    """A stretch of line with one cut. Positions along the path's track length (mm, from its
-    start); ``uniform``: the cut is the same all along (else it varies and ``cut`` is the one at
-    the midpoint)."""
+    """A stretch of line between two events. Positions along the path's track length (mm, from
+    its start). ``uniform``: the cut is the same all along (``cut_start``, ``cut`` and
+    ``cut_end`` are one object); else the geometry varies along it and the section carries its
+    cut at both ends (the limits from inside the section) and at the middle (``cut``): Task 1.5
+    turns their difference into an error estimate and subdivides (no bound here)."""
     index: int
     start_mm: float
     end_mm: float
@@ -335,6 +358,8 @@ class Section:
     end: Boundary
     uniform: bool
     cut: Cut
+    cut_start: Cut
+    cut_end: Cut
 
     @property
     def length_mm(self) -> float:
@@ -342,7 +367,13 @@ class Section:
 
     @property
     def key(self) -> str:
+        """The key of the middle cut (the only cut of a uniform section)."""
         return self.cut.key
+
+    @property
+    def keys(self) -> Tuple[str, str, str]:
+        """The keys of the cuts at the start, the middle and the end."""
+        return (self.cut_start.key, self.cut.key, self.cut_end.key)
 
     @property
     def no_reference(self) -> bool:
@@ -351,11 +382,15 @@ class Section:
 
 @dataclass(frozen=True)
 class Region:
-    """A stretch of track over its net's other copper (see the module docstring): ``kinds`` of the
-    path nodes it holds, in path order ("pad", "via", "branch"; ("copper",) for none), those
-    ``nodes``, the copper ``items`` that touch it."""
+    """A stretch of track the line does not cover: the track over its net's other copper (see
+    the module docstring), which belongs to the pad, via or branch discontinuity (Task 1.6a/b
+    take its length from here). ``kinds``: of the path nodes it holds, in path order ("pad",
+    "via", "branch"; ("copper",) for none); ``nodes`` and, per node, ``node_items``: the pad's
+    or via's id, for a branch point its off-path track pieces' items; ``items``: all the copper
+    that touches the track's slice in it. Positions along the path's track length (mm)."""
     kinds: Tuple[str, ...]
     nodes: Tuple[int, ...]
+    node_items: Tuple[str, ...]
     items: Tuple[str, ...]
     start_mm: float
     end_mm: float
@@ -380,7 +415,7 @@ class ChannelSections:
     the stackup's warnings; ``window_mm`` per copper layer used."""
     net: str
     path: Path
-    reference_nets: Tuple[str, ...]
+    reference_nets: Dict[str, Tuple[str, ...]]     # per copper layer name, every layer listed
     sections: Tuple[Section, ...]
     regions: Tuple[Region, ...]
     issues: Tuple[SectionIssue, ...]
@@ -390,10 +425,17 @@ class ChannelSections:
 
     @property
     def cuts(self) -> Dict[str, Cut]:
+        """Every distinct cut (start, middle and end of each section), by key, first seen first."""
         out: Dict[str, Cut] = {}
         for s in self.sections:
-            out.setdefault(s.key, s.cut)
+            for cut in (s.cut_start, s.cut, s.cut_end):
+                out.setdefault(cut.key, cut)
         return out
+
+    def short_sections(self, limit_mm: float = SHORT_SECTION_MM) -> Tuple[Section, ...]:
+        """The sections shorter than ``limit_mm``: kept exact here (lumping them is the IR
+        builder's, Task 2.1)."""
+        return tuple(s for s in self.sections if s.length_mm < limit_mm)
 
     @property
     def track_length_mm(self) -> float:
@@ -464,8 +506,12 @@ class _Shape:
                 out.append(us[_on_arc(pts[:, 0], pts[:, 1], cx, cy, a0, sw)])
         return np.concatenate(out) if out else np.zeros(0)
 
-    def chords(self, p0: np.ndarray, d: np.ndarray, lo: float, hi: float) -> List[Tuple[float, float]]:
-        """The intervals [u0, u1] within [lo, hi] where the line p0 + u d is in this copper."""
+    def chords(self, p0: np.ndarray, d: np.ndarray, lo: float, hi: float,
+               probe: Optional[Tuple[np.ndarray, np.ndarray]] = None) -> List[Tuple[float, float]]:
+        """The intervals [u0, u1] within [lo, hi] where the line p0 + u d is in this copper.
+        ``probe`` (q0, qd): decide inside/outside on the line q0 + u qd instead (a cut a little
+        way into a section): the one-sided limit at an event, where an outline may lie along the
+        cut line itself."""
         us = self.line_hits(p0, d, lo, hi)
         us = np.unique(np.concatenate([[lo, hi], us[(us > lo) & (us < hi)]]))
         if len(us) < 2:
@@ -473,7 +519,8 @@ class _Shape:
         keep = np.concatenate([[True], np.diff(us) > _EPS])
         us = us[keep]
         mids = 0.5 * (us[:-1] + us[1:])
-        inside = self.contains(p0[0] + mids * d[0], p0[1] + mids * d[1])
+        q0, qd = probe if probe is not None else (p0, d)
+        inside = self.contains(q0[0] + mids * qd[0], q0[1] + mids * qd[1])
         return _runs(us, inside)
 
 
@@ -507,6 +554,7 @@ class _PolyShape(_Shape):
         rings = [np.asarray(geom.exterior.coords)] + [np.asarray(r.coords) for r in geom.interiors]
         segs = np.concatenate([np.hstack([r[:-1], r[1:]]) for r in rings])
         super().__init__(net, layer, z0, z1, item, segs, [], geom.bounds)
+        self.rings = [r[:-1] for r in rings]        # open rings
         self.geom = geom
         shapely.prepare(geom)
 
@@ -523,7 +571,7 @@ class _DiscShape(_Shape):
     def contains(self, x, y):
         return np.hypot(np.asarray(x) - self.c[0], np.asarray(y) - self.c[1]) <= self.r
 
-    def chords(self, p0, d, lo, hi):
+    def chords(self, p0, d, lo, hi, probe=None):
         us = _line_circle_u(p0, d, self.c[0], self.c[1], self.r)
         if us.size == 0:
             return []
@@ -662,6 +710,32 @@ def _vertices(sh: _Shape) -> np.ndarray:
             out.append(np.array([[cx + r * math.cos(a0), cy + r * math.sin(a0)],
                                  [cx + r * math.cos(a0 + sw), cy + r * math.sin(a0 + sw)]]))
     return np.concatenate(out)
+
+
+def _event_vertices(frame, sh: _Shape) -> np.ndarray:
+    """The vertices that can be events. A polygon's vertex where its outline goes on monotone in
+    both s (along the line) and u (across), with neither edge parallel to the line nor along the
+    cut, only bends an interval end that keeps moving: not an event (the stretch either side
+    varies, with the same structure, and joins). Kept: extremes of s or u along the ring (an
+    interval appears, vanishes, splits, merges, turns), and the ends of edges of constant s or u
+    (a jump; a constant interval end). Other shapes: every vertex."""
+    if not isinstance(sh, _PolyShape):
+        return _vertices(sh)
+    out = []
+    for ring in sh.rings:
+        if len(ring) < 3:
+            out.append(ring)
+            continue
+        s, u = frame.params(ring)
+        ds_in, du_in = s - np.roll(s, 1), u - np.roll(u, 1)
+        ds_out, du_out = np.roll(s, -1) - s, np.roll(u, -1) - u
+        tol_in = _VERTEX_TOL * np.hypot(ds_in, du_in)
+        tol_out = _VERTEX_TOL * np.hypot(ds_out, du_out)
+        flat = ((np.abs(ds_in) <= tol_in) | (np.abs(du_in) <= tol_in)
+                | (np.abs(ds_out) <= tol_out) | (np.abs(du_out) <= tol_out))
+        keep = flat | (ds_in * ds_out <= 0) | (du_in * du_out <= 0)
+        out.append(ring[keep])
+    return np.concatenate(out) if out else np.zeros((0, 2))
 
 
 def _pair_pts(a: _Shape, b: _Shape, bbox) -> np.ndarray:
@@ -813,15 +887,18 @@ _Ivs = Dict[tuple, Tuple[Tuple[float, float], ...]]
 
 
 def _evaluate(frame: _Frame, s: float, shapes: Sequence[_Shape], lo: float, hi: float,
-              tree: Optional[STRtree] = None) -> _Ivs:
+              tree: Optional[STRtree] = None, toward: Optional[float] = None) -> _Ivs:
     """Per group (net, layer, z0, z1): the copper intervals of the cut at ``s`` within [lo, hi]
-    (``tree``: an STRtree of the shapes' boxes, to skip the shapes away from the cut)."""
+    (``tree``: an STRtree of the shapes' boxes, to skip the shapes away from the cut). With
+    ``toward``, the one-sided limit at ``s`` from that side: the outlines' crossings at ``s``,
+    inside/outside decided on the cut at ``toward`` (no event between the two)."""
     p0, d = frame.line(s)
+    probe = frame.line(toward) if toward is not None else None
     if tree is not None:
         shapes = [shapes[i] for i in sorted(tree.query(shapely.linestrings([p0 + lo * d, p0 + hi * d])))]
     raw: Dict[tuple, List[Tuple[float, float]]] = {}
     for sh in shapes:
-        ivs = sh.chords(p0, d, lo, hi)
+        ivs = sh.chords(p0, d, lo, hi, probe)
         if ivs:
             raw.setdefault(sh.gkey, []).extend(ivs)
     out: _Ivs = {}
@@ -870,7 +947,7 @@ def _candidates(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
     """Candidate event positions in (s0, s1) (module docstring "Method"), sorted, with s0, s1."""
     pts = [np.zeros((0, 2))]
     for sh in shapes:
-        pts += [_vertices(sh), frame.crit_pts(sh, crits), frame.special_pts(sh)]
+        pts += [_event_vertices(frame, sh), frame.crit_pts(sh, crits), frame.special_pts(sh)]
     if pairwise:
         groups: Dict[tuple, List[_Shape]] = {}
         for sh in shapes:
@@ -909,8 +986,10 @@ class _Run:
     s0: float
     s1: float
     uniform: bool
-    ivs: _Ivs
+    ivs: _Ivs                               # the middle cut (the cut, when uniform)
     start_nets: Tuple[str, ...] = ()
+    ivs_start: Optional[_Ivs] = None        # the limits at the ends (None: uniform)
+    ivs_end: Optional[_Ivs] = None
 
 
 def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float], s0: float, s1: float,
@@ -968,6 +1047,9 @@ def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
     for r in runs:
         if not r.uniform:
             r.ivs = ev(0.5 * (r.s0 + r.s1))
+            step = min(EVENT_TOL_MM, (r.s1 - r.s0) / 4)
+            r.ivs_start = _evaluate(frame, r.s0, shapes, lo, hi, tree, toward=r.s0 + step)
+            r.ivs_end = _evaluate(frame, r.s1, shapes, lo, hi, tree, toward=r.s1 - step)
     return runs
 
 
@@ -1016,8 +1098,10 @@ def _arc_of(start: XY, mid: XY, end: XY):
 class _Copper:
     """The board's copper as shapes, with the layers' z."""
 
-    def __init__(self, snap: BoardSnapshot, net: str, warnings: List[str]):
+    def __init__(self, snap: BoardSnapshot, net: str, warnings: List[str], corridor):
         self.snap, self.net = snap, net
+        self.corridor = corridor
+        shapely.prepare(corridor)
         self.layers = {c.id: c for c in snap.stackup.copper}
         self.warnings = warnings
         self.other: List[_Shape] = []               # other nets' copper
@@ -1028,16 +1112,18 @@ class _Copper:
         self.skipped: Set[str] = set()
         for i, t in enumerate(snap.tracks):
             if t.net != net:
-                self.other.extend(self._track(i, t))
+                self.other.extend(self._near(self._track(i, t)))
         for i, v in enumerate(snap.vias):
-            shapes = self._via(i, v)
-            (self.own_via.setdefault(i, []) if v.net == net else self.other).extend(shapes)
+            shapes = self._near(self._via(i, v))
+            if shapes:
+                (self.own_via.setdefault(i, []) if v.net == net else self.other).extend(shapes)
         for i, p in enumerate(snap.pads):
-            shapes = self._pad(p)
-            (self.own_pad.setdefault(i, []) if p.net == net else self.other).extend(shapes)
+            shapes = self._near(self._pad(p))
+            if shapes:
+                (self.own_pad.setdefault(i, []) if p.net == net else self.other).extend(shapes)
         for z in snap.zones:
             shapes = [s for lid, polys in z.filled.items() if self._z(lid, f"zone {z.id}")
-                      for q in polys for s in self._polys(z.net, lid, z.id, poly_to_shapely(q))]
+                      for q in polys for s in self._polys(z.net, lid, z.id, self._clip(poly_to_shapely(q)))]
             if z.net == net:
                 self.own_zones.extend(shapes)
             else:
@@ -1048,6 +1134,16 @@ class _Copper:
             warnings.append("copper on layers the stackup does not list is left out of the cuts: "
                             + ", ".join(sorted(self.skipped)))
         self.tree = STRtree([shapely.box(*s.bbox) for s in self.other]) if self.other else None
+
+    def _near(self, shapes: List[_Shape]) -> List[_Shape]:
+        """The shapes whose box meets the corridor."""
+        return [s for s in shapes if self.corridor.intersects(shapely.box(*s.bbox))]
+
+    def _clip(self, geom):
+        """A zone's copper clipped to the corridor: the cost follows the copper near the line."""
+        if geom is None or geom.is_empty or not self.corridor.intersects(geom):
+            return None
+        return geom if self.corridor.covers(geom) else shapely.intersection(geom, self.corridor)
 
     def _z(self, layer_id: int, what: str):
         layer = self.layers.get(layer_id)
@@ -1131,8 +1227,8 @@ def _edge_shape(e: Edge, net: str, layer) -> _Shape:
     return _TrackShape(net, layer.name, layer.z_bottom_mm, layer.z_top_mm, item, e.start_mm, e.end_mm, r)
 
 
-def _edge_polygon(e: Edge) -> Polygon:
-    """An edge's copper as a polygon (for the self-coupling listing only)."""
+def _edge_line(e: Edge):
+    """An edge's centre-line as a LineString (arcs: chords every π/64 at most)."""
     if e.kind == ARC and e.center_mm is not None:
         a0 = math.atan2(e.start_mm[1] - e.center_mm[1], e.start_mm[0] - e.center_mm[0])
         n = max(2, int(math.ceil(abs(e.sweep_rad) / (math.pi / 64))) + 1)
@@ -1141,7 +1237,12 @@ def _edge_polygon(e: Edge) -> Polygon:
         line = LineString([(cx + e.radius_mm * math.cos(a), cy + e.radius_mm * math.sin(a)) for a in angs])
     else:
         line = LineString([e.start_mm, e.end_mm]) if e.start_mm != e.end_mm else Point(e.start_mm)
-    return line.buffer(e.width_mm / 2.0, quad_segs=16)
+    return line
+
+
+def _edge_polygon(e: Edge) -> Polygon:
+    """An edge's copper as a polygon (for the self-coupling and redundancy checks only)."""
+    return _edge_line(e).buffer(e.width_mm / 2.0, quad_segs=16)
 
 
 # ====================================================================== stackup
@@ -1237,15 +1338,22 @@ def _frame(e: Edge, forward: bool, window: float):
     return _Straight(a, b, e.length_mm, -window, window), (-window, window)
 
 
+ReferenceNets = Union[Sequence[str], Mapping[Union[str, int], Sequence[str]]]
+
+
 def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: Path,
-                     reference_nets: Sequence[str], stackup: SiStackup, *,
+                     reference_nets: ReferenceNets, stackup: SiStackup, *,
                      window_mm: Optional[float] = None) -> ChannelSections:
     """The sections and regions of ``path`` (a path of ``graph``, Task 1.2's graph of one net of
     ``board``), with one cut per section. ``reference_nets``: the nets the user confirmed as
-    references (Task 1.3 proposes them; never chosen here). ``stackup``: Task 1.1's SI stackup of
-    the board. ``window_mm``: the coupling window's half-width (default: module docstring).
-    Raises :class:`SectionsError` on a path not of this graph, an unknown or own reference net, a
-    window not wider than a track, or a stackup without the board's dielectrics."""
+    references (Task 1.3 proposes them; never chosen here), either per copper layer
+    ``{layer: [nets]}`` (the layer's name or KiCad id; a layer not given has none) or a flat list
+    that applies to every layer. A via's or plated pad's barrel is reference copper when its net
+    is a reference on a layer it spans. ``stackup``: Task 1.1's SI stackup of the board.
+    ``window_mm``: the coupling window's half-width (default: module docstring). Raises
+    :class:`SectionsError` on a path not of this graph, an unknown layer, an unknown or own
+    reference net, a window not wider than a track, or a stackup without the board's
+    dielectrics."""
     snap = board.snapshot if isinstance(board, Board) else board
     net = graph.net
     names = set(snap.net_names())
@@ -1255,7 +1363,8 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
         e = st.edge
         if not (0 <= e.id < len(graph.edges)) or graph.edges[e.id] != e:
             raise SectionsError(f"the path is not a path of the graph of {net!r} (edge {e.id})")
-    refs = tuple(dict.fromkeys(reference_nets))
+    ref_map = _reference_map(snap, reference_nets)
+    refs = tuple(dict.fromkeys(n for nets in ref_map.values() for n in nets))
     unknown = [r for r in refs if r not in names]
     if unknown:
         raise SectionsError(f"reference net(s) not on this board: {', '.join(map(repr, unknown))}")
@@ -1267,14 +1376,18 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     warnings: List[str] = list(stackup.warnings)
     bands = _bands(snap, stackup, warnings)
     masks = _masks(stackup)
-    copper = _Copper(snap, net, warnings)
     cu_sorted = sorted(snap.stackup.copper, key=lambda c: c.index)
     layers = {c.id: c for c in cu_sorted}
     issues: List[SectionIssue] = []
     notes: List[str] = []
 
-    def role(n: str) -> str:
-        return ROLE_REFERENCE if n in refs else (ROLE_FLOATING if n == "" else ROLE_NEIGHBOUR)
+    def role(n: str, layer: str, z0: float, z1: float) -> str:
+        if n == "":
+            return ROLE_FLOATING
+        if layer:
+            return ROLE_REFERENCE if n in ref_map.get(layer, ()) else ROLE_NEIGHBOUR
+        spanned = [c.name for c in cu_sorted if c.z_bottom_mm >= z0 - GRID_MM and c.z_top_mm <= z1 + GRID_MM]
+        return ROLE_REFERENCE if any(n in ref_map.get(c, ()) for c in spanned) else ROLE_NEIGHBOUR
 
     # ---- pieces in walk order
     path_edges = {st.edge.id for st in path.steps if st.edge.kind in TRACK_KINDS}
@@ -1309,6 +1422,12 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
             offset += e.length_mm
         pos = offset
         nodes_at.append((pos, b))
+
+    # ---- the board's copper near the line: clipped to the path's corridor
+    corridor = shapely.union_all([
+        _edge_line(pw.edge).buffer(max(-pw.lo, pw.hi) * (1 + CORRIDOR_MARGIN) + CORRIDOR_MARGIN_MM,
+                                   quad_segs=16) for pw in walks]) if walks else Polygon()
+    copper = _Copper(snap, net, warnings, corridor)
 
     # ---- node clusters (barrels and contacts) and region shapes
     def cluster(n: int) -> Set[int]:
@@ -1403,6 +1522,13 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     regions_raw = [(r[0], r[1], att, r[2]) for r, att in zip(raw, attached)]
     regions_raw += [(p, p, [(n, kind)], set()) for p, n, kind in extra]
     regions_raw.sort(key=lambda r: (r[0], r[1]))
+    def node_item(n: int) -> str:
+        node = graph.nodes[n]
+        if node.kind in (PAD, VIA):
+            return node.item
+        return ", ".join(sorted({e.item for e in graph.incident(n) if e.kind in TRACK_KINDS
+                                 and e.id not in path_edges and e.id not in redundant}))
+
     regions: List[Region] = []
     for a, b, att, items in regions_raw:
         kinds: List[str] = []
@@ -1417,7 +1543,8 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                                        f"the line from {a:.6f} to {b:.6f} mm along the path where the "
                                        "topology has no junction: a region of its own", None,
                                        tuple(sorted(items))))
-        regions.append(Region(tuple(kinds), nodes_t, tuple(sorted(items)), a, b))
+        regions.append(Region(tuple(kinds), nodes_t, tuple(node_item(n) for n in nodes_t),
+                              tuple(sorted(items)), a, b))
 
     # ---- line parts and their runs
     for pw in walks:
@@ -1441,7 +1568,7 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     def make_cut(pw: _PieceWalk, ivs: _Ivs) -> Cut:
         w2 = pw.edge.width_mm / 2.0
         signal = CutCopper(ROLE_SIGNAL, net, pw.layer.name, -w2, w2, pw.layer.z_bottom_mm, pw.layer.z_top_mm)
-        cop = [CutCopper(role(k[0]), k[0], k[1], u0, u1, k[2], k[3])
+        cop = [CutCopper(role(*k), k[0], k[1], u0, u1, k[2], k[3])
                for k, v in sorted(ivs.items()) for u0, u1 in v]
         return Cut(signal, tuple(cop), bands, (pw.lo, pw.hi), masks)
 
@@ -1472,9 +1599,13 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
             start = boundary(start_p, pw, run.s0, True, run)
             end_b = (Boundary(CUT, end_p, None, nxt.start_nets) if nxt is not None and abs(nxt.s0 - run.s1)
                      <= EVENT_TOL_MM else boundary(end_p, pw, run.s1, False, run))
+            mid = make_cut(pw, run.ivs)
+            ends = ((mid, mid) if run.uniform else
+                    (make_cut(pw, run.ivs_start), make_cut(pw, run.ivs_end)))
             pending.append(dict(pw=pw, run=run, start=start, end=end_b,
                                 pieces=[Piece(pw.edge.id, pw.edge.kind, pw.edge.item, run.s0, run.s1)],
-                                cut=make_cut(pw, run.ivs), uniform=run.uniform, a=start_p, b=end_p))
+                                cut=mid, cut_start=ends[0], cut_end=ends[1], uniform=run.uniform,
+                                a=start_p, b=end_p))
     merged: List[dict] = []
     for sec in pending:
         prev = merged[-1] if merged else None
@@ -1489,7 +1620,8 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     for i, m in enumerate(merged):
         pw = m["pw"]
         sections.append(Section(i, m["a"], m["b"], pw.layer.name, pw.layer.id, pw.edge.width_mm,
-                                tuple(m["pieces"]), m["start"], m["end"], m["uniform"], m["cut"]))
+                                tuple(m["pieces"]), m["start"], m["end"], m["uniform"], m["cut"],
+                                m["cut_start"], m["cut_end"]))
 
     # ---- per-section issues
     _section_issues(sections, walks, graph, copper, cluster, net, refs, issues, redundant)
@@ -1502,12 +1634,40 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                                "about 30·h of clearance): "
                                + ", ".join(f"{k} {v:g} mm" for k, v in windows.items()))
         + "; growing it until the next neighbour's coupling is below 1e-3 (spec A9) is Task 1.5's")
-    assumptions.append("Reference nets as given (confirmed by the user, never classified here): "
-                       + (", ".join(refs) if refs else "none, so every section has no reference"))
+    assumptions.append("Reference nets as given (confirmed by the user, never classified here), per copper "
+                       "layer: " + "; ".join(f"{k} {', '.join(v) or 'none'}" for k, v in ref_map.items())
+                       + ("" if refs else " (none, so every section has no reference)"))
+    short = [x for x in sections if x.length_mm < SHORT_SECTION_MM]
+    short_mm = math.fsum(x.length_mm for x in short)
+    assumptions.append(f"{len(short)} section{'' if len(short) == 1 else 's'} shorter than "
+                       f"{SHORT_SECTION_MM:g} mm, {short_mm:.6f} mm in all: kept exact, not merged "
+                       "(lumping sections shorter than v·h is the IR builder's, Task 2.1)")
     assumptions.extend(stackup.assumptions)
     warnings.extend(notes)
-    return ChannelSections(net, path, refs, tuple(sections), tuple(regions), tuple(issues),
+    return ChannelSections(net, path, ref_map, tuple(sections), tuple(regions), tuple(issues),
                            tuple(assumptions), tuple(warnings), windows)
+
+
+def _reference_map(snap: BoardSnapshot, reference_nets: ReferenceNets) -> Dict[str, Tuple[str, ...]]:
+    """``reference_nets`` per copper layer name (every layer of the stackup, top to bottom)."""
+    cu = sorted(snap.stackup.copper, key=lambda c: c.index)
+    if isinstance(reference_nets, Mapping):
+        by_name = {c.name: c.name for c in cu}
+        by_id = {c.id: c.name for c in cu}
+        out: Dict[str, Tuple[str, ...]] = {c.name: () for c in cu}
+        for key, nets in reference_nets.items():
+            name = by_id.get(key) if isinstance(key, int) else by_name.get(key)
+            if name is None:
+                raise SectionsError(f"reference nets given for copper layer {key!r}, which is not in the "
+                                    "board's stackup")
+            if isinstance(nets, str):
+                raise SectionsError(f"reference nets of {name} must be a list of net names, not {nets!r}")
+            out[name] = tuple(dict.fromkeys(out[name] + tuple(nets)))
+        return out
+    if isinstance(reference_nets, str):
+        raise SectionsError(f"reference_nets must be a list of net names, not {reference_nets!r}")
+    flat = tuple(dict.fromkeys(reference_nets))
+    return {c.name: flat for c in cu}
 
 
 def _redundant(graph: NetGraph, path_edges: Set[int], nonpath: Sequence[Edge]) -> Set[int]:
@@ -1557,16 +1717,20 @@ def _section_issues(sections, walks, graph: NetGraph, copper: _Copper, cluster,
     pad_index = {p.id: i for i, p in enumerate(copper.snap.pads)}
     via_index = {(v.id or f"via#{i}"): i for i, v in enumerate(copper.snap.vias)}
 
+    def reach(n: int) -> float:
+        """How far a forward-going or square-on piece's copper reaches back past node n."""
+        widest = max((e.width_mm for e in graph.incident(n) if e.kind in TRACK_KINDS), default=0.0)
+        return widest / 2 + GRID_MM
+
     for s in sections:
         skip: Set[str] = set()
-        window = []
+        near: Set[str] = set()          # pieces at the section's end nodes: tested past their reach
+        window, trimmed = [], []
         touched: Set[str] = set()
-        for p in s.pieces:
+        own = {f"edge:{p.edge}" for p in s.pieces}
+        for k, p in enumerate(s.pieces):
             pw = by_edge[p.edge]
-            skip.add(f"edge:{p.edge}")
             for n in (pw.a, pw.b):
-                for e in graph.incident(n):
-                    skip.add(f"edge:{e.id}")
                 for m in cluster(n):
                     node = graph.nodes[m]
                     if node.kind == PAD and node.item in pad_index:
@@ -1576,10 +1740,22 @@ def _section_issues(sections, walks, graph: NetGraph, copper: _Copper, cluster,
             for _, _, items in pw.touch:
                 touched |= items
             window.append(pw.frame.window_polygon(p.start_mm, p.end_mm))
+            t0, t1 = p.start_mm, p.end_mm
+            if k == 0:
+                near |= {f"edge:{e.id}" for e in graph.incident(pw.a)}
+                t0 = max(t0, reach(pw.a))
+            if k == len(s.pieces) - 1:
+                near |= {f"edge:{e.id}" for e in graph.incident(pw.b)}
+                t1 = min(t1, pw.L - reach(pw.b))
+            if t1 - t0 > EVENT_TOL_MM:
+                trimmed.append(pw.frame.window_polygon(t0, t1))
+        skip |= own
         area = shapely.union_all(window)
+        area_near = shapely.union_all(trimmed) if trimmed else Polygon()
+
         found = sorted({label for key, label, poly in own_items
                         if key not in skip and label not in touched
-                        and area.intersection(poly).area > 1e-9})
+                        and (area_near if key in near else area).intersection(poly).area > 1e-9})
         if found:
             where = f"section {s.index} ({s.start_mm:.6f} to {s.end_mm:.6f} mm)"
             issues.append(SectionIssue(SELF_COUPLING, f"{where}: "
@@ -1623,19 +1799,27 @@ _ASSUMPTIONS = (
     "pad's hole is a solid barrel of the drill's width between its outer copper layers; the line itself "
     "is a rectangle (no etch trapezoid: Task 1.5).",
     "Copper of the line's own net is never in a cut; where it lies in a section's coupling window it is "
-    "listed as self_coupling (its coupling not modelled). Net-less copper is floating (listed; Task 1.5). "
+    "listed as self_coupling (its coupling not modelled); pieces meeting at the section's end nodes only "
+    "where they reach back past half the widest piece there (a folded-back stub or hairpin). Net-less "
+    "copper is floating (listed; Task 1.5). "
     "Neighbour copper reaching the window's edge is cut there and listed (window_edge): not solver input "
     "until the window grows (Task 1.5). Same-net track lying wholly on the path's own copper is redundant "
     "(the line itself).",
     "Regions: the track's slice (its own width across the centre-line, on every copper layer) over copper "
     "of its own net (pads, vias, zones and tracks not on the path on its layer; the end nodes' pads and "
-    "vias on every layer) belongs to that pad, via or branch, not to a line: the line starts where the "
+    "vias on every layer) belongs to that pad, via or branch, not to a line (returned as regions with "
+    "their items and lengths: Tasks 1.6a/b take them from here): the line starts where the "
     "track's copper leaves that copper, measured on the slice (exact). Task 1.2 counts a track over a "
     "pad up to its contact stretch (centre-line within w/2 of the copper), up to w/2 further.",
     "Events: per net and layer, copper intervals appearing, vanishing, splitting, merging or reaching "
     "the window's edge; outlines crossing the track's centre-line or copper edges; the cut starting or "
     "stopping to vary, or jumping. A section whose cut varies (copper not parallel to the line) is "
-    "marked not uniform and takes the cut at its midpoint along the centre-line.",
+    "marked not uniform (uniform False) and carries its cut at both ends (the one-sided limits from "
+    "inside it) and at its midpoint along the centre-line; no bound is set here: Task 1.5 turns the "
+    "end-to-middle difference into an error estimate and subdivides until it meets its target.",
+    "Clearance holes: the line over a reference plane's clearance hole (antipad) is line, its sections "
+    "real cuts with a hole in the reference; Task 1.6b's via model must count only the via's own pad, "
+    "barrel and antipad capacitance, not the line over the hole.",
     "Bends: consecutive uniform sections with the same cut meeting at a plain joint (bend, track to arc) "
     "are one section; lengths along the centre-line, arcs radius x angle; no excess capacitance at bends "
     "(spec A2).",
