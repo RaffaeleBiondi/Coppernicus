@@ -13,25 +13,29 @@ Rules (each also returned in ``assumptions``)
     Parts. A footprint is an R, C, L or FB by its reference (``R<n>``, ``C<n>``, ``L<n>``,
     ``FB<n>``: KiCad's convention, as KiPI's ``is_capacitor_ref``/``is_inductor_ref`` read it), and
     2-pin when its numbered pads carry exactly two pin numbers, each on one net. Such a part with a
-    pin on a channel net is, by the other pin's net: another net that KiPI's ``classify_nets`` (the
-    seed: a name heuristic) calls a signal: a SERIES part, and the walk goes on into that net; a net
-    it calls ground or power: a SHUNT part (a termination, a pull-up), listed and not walked into;
-    no net: an open part; the same net: a shorted part (both listed as warnings, not walked into).
-    A 2-pin part of another kind bridging two signal nets (a diode, a jumper) stops the channel at
-    its pin (an info issue). Every other pin on a channel net (ICs, connectors, test points, the
-    stopping parts) is an ENDPOINT: the board gives no pin directions, so each is a candidate
-    driver or receiver.
+    pin on a channel net is, by the other pin's net: no net: an open part; the same net: a shorted
+    part (both listed as warnings, not walked into); a net that looks like a RAIL: a SHUNT part (a
+    termination, a pull-up, a decoupling part), listed, and the net is NOT CROSSED (an info issue
+    naming it and why); any other net: a SERIES part, and the walk goes on into that net. A net
+    looks like a rail (coordinator's stop rule) when KiPI's ``classify_nets`` (the seed, a name
+    heuristic) calls it ground or power, when it carries zone copper (KiCad's teardrop zones,
+    named ``$teardrop...``, not counted), or when it holds more than 8 pads. A pad's pin type
+    (power_in / power_out) would be a fourth sign, but KiPI's board model does not carry pin
+    types. A 2-pin part of another kind bridging two nets that are not rails (a diode, a jumper)
+    stops the channel at its pin (an info issue). Every other pin on a channel net (ICs,
+    connectors, test points, the stopping parts) is an ENDPOINT: the board gives no pin
+    directions, so each is a candidate driver or receiver.
     Values (D7). Only the footprint's Value field is read, by KiPI's public ``parse_resistance``,
     ``parse_capacitance`` and ``parse_inductance``, and only when the unit is written (the pattern
     of ``engine/kicad_fields.value_farads``): a resistance with a multiplier letter, R, Ω or ohm
-    ("33R", "4k7", "22 Ω", "R10"); a capacitance with a prefix or F ("10p", "100nF", "4n7"); an
-    inductance with a prefix or H ("10nH", "2u2"), not the R of a power inductor's code ("2R2" is
-    µH only by convention). A bare number ("33", "0.1") leaves the unit to a guess. A ferrite bead
-    is taken as the inductance its Value gives (a declared approximation: a bead is resistive near
-    and above its rated frequency); its usual Value, an impedance at one frequency
-    ("600R@100MHz"), is not a part value. An unparseable Value of a series or shunt part is an
-    ERROR that blocks the channel and names the part; the walk still goes through it, so the rest
-    of the channel is shown.
+    ("33R", "4k7", "22 Ω", "R10", "2R2": R as the decimal mark); a capacitance with a prefix or F
+    ("10p", "100nF", "4n7"); an inductance with a prefix or H ("10nH", "2u2"), not the R of a power
+    inductor's code ("2R2" is µH only by convention). A bare number ("33", "0", "0.1") leaves the
+    unit to a guess. Any other Value of a series or shunt part is an ERROR that blocks the channel,
+    names the part and its role and says how to fix it (write the unit, or enter the value). A
+    ferrite bead's Value is an impedance at one frequency ("600R@100MHz"), not a lumped value: it
+    is never parsed, and a bead on the channel is an ERROR until the user enters the value to use.
+    The walk goes on through a blocked part, so the rest of the channel is shown.
     Driver and receivers (D15: one driver per channel in 0.6). From a pin: that pin is the
     proposed driver and every other endpoint a proposed receiver. From a net: every endpoint is a
     candidate driver; more than one is an AMBIGUITY listing them (nothing is chosen), and the
@@ -41,25 +45,25 @@ Rules (each also returned in ``assumptions``)
     classified per biconnected block of the graph (the maximal pieces in which every two edges lie
     on a common cycle; found by depth-first search, Hopcroft and Tarjan, "Algorithm 447: efficient
     algorithms for graph manipulation", Comm. ACM 16(6), 1973), which does not depend on the order
-    the copper is drawn in: REDUNDANT COPPER (info, not an ambiguity) when the block lies on one
-    copper layer (track and arc pieces and contacts, no via or pad barrel) and encloses no hole:
-    the block's copper (each piece at half its width, and the copper of the pads and vias on it) leaves no
-    hole, not covered by the net's other copper on that layer, at least 2 x the contact tolerance
-    across (1 µm eroded away leaves nothing). That is copper on copper: collinear tracks lying on
-    each other, a hairpin whose arms overlap. Otherwise a GENUINE loop: two distinct routes (a
-    hole between them, or routes on two layers), an ambiguity. A block of pads and vias only
-    (barrels and contacts, no track or arc) is redundant copper too when its barrels' copper, seen
-    from above, is one piece (each barrel lies in another's copper: two vias drilled on one spot, a
-    via inside a plated pad) and its copper leaves no such hole on any of its layers; barrels
-    apart (two vias joined by a pad on each side) are two routes. Copper outlines: pieces and vias
-    are buffered as polygons circumscribing their exact round ends and arcs, so they hold the
-    exact copper (over by 0.12 % of the half width, plus under 2e-5 of an arc's radius); a pad is
-    its polygon with holes filled.
-    Reference nets (A9). Per copper layer of the stackup, top to bottom: the nets ``classify_nets``
-    calls ground or power with zone copper on that layer (the planes), the channel's own nets
-    excluded; a seed only, never used before the user confirms it. Zones of nets it calls signals
-    are listed in an info issue, not proposed. Which plane lies under which part of the line is
-    for the sections (task 1.4).
+    the copper is drawn in. A block is REDUNDANT COPPER (info, not an ambiguity; coordinator's
+    ruling) when its copper seen from above (each track or arc piece at half its width, and the
+    copper of the pads and vias on it, all its layers together) leaves no hole that, on every
+    layer the block uses, the net's copper on that layer does not fill, at least 2 x the contact
+    tolerance across (1 µm eroded away leaves nothing). That is copper on copper: collinear tracks
+    lying on each other, a hairpin whose arms overlap, two vias drilled on one spot or inside one
+    pad on each side; also a route on two layers whose tracks lie on one another seen from above.
+    Otherwise a GENUINE loop: two distinct routes with a hole between them (seen from above), an
+    ambiguity. Copper outlines: pieces and vias are buffered as polygons circumscribing their
+    exact round ends and arcs, so they hold the exact copper (over by 0.12 % of the half width,
+    plus under 2e-5 of an arc's radius); a pad is its polygon with holes filled.
+    Reference nets (A9). Per copper layer of the stackup, top to bottom: the nets
+    ``classify_nets`` calls ground or power whose copper on that layer (zones, tracks, pads, vias)
+    lies within ``window_mm`` (default 3 mm) of the channel's copper seen from above, the
+    channel's own nets excluded, ordered by overlapping length (the length of the channel's
+    centre-lines within ``window_mm`` of that copper); a seed only, never used before the user
+    confirms it. A layer with none is an info issue. Zones of nets the seed calls signals within
+    the window are listed in an info issue, not proposed. Which copper lies under which part of
+    the line is for the sections (task 1.4).
     Topology issues of each channel net are passed on, the net named: as warnings, except
     ``zero_length`` (info), ``loop`` (classified above) and ``islands``: an ERROR when no one
     piece of the net's copper holds all its pins (the channel is broken), else a warning (copper
@@ -70,11 +74,12 @@ from __future__ import annotations
 
 import math
 import re
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import shapely
+from kipi.core.geometry.arcs import arc_points
 from kipi.core.geometry.copper import poly_to_shapely
 from kipi.core.model.board import BoardSnapshot, Footprint, Pad
 from kipi.core.model.nets import classify_nets
@@ -84,8 +89,6 @@ from shapely.geometry import LineString, Point, Polygon
 from coppernicus.engine.board import Board, EngineError
 from coppernicus.engine.kicad_fields import value_farads
 from coppernicus.engine.si.topology import (
-    BARREL_KINDS,
-    CONTACT,
     ISLANDS,
     LOOP,
     PAD,
@@ -114,6 +117,12 @@ STOPS_AT_PART = "stops_at_part"
 DUPLICATE_REFERENCE = "duplicate_reference"
 ZONE_NOT_PROPOSED = "zone_not_proposed"
 START_NOT_SIGNAL = "start_not_signal"
+BEAD_VALUE = "bead_value"                  # a ferrite bead: its value is the user's to enter
+NOT_CROSSED = "not_crossed"                # a net that looks like a rail, not walked into
+NO_REFERENCE = "no_reference"              # a layer with no reference net within the window
+
+RAIL_PAD_LIMIT = 8                         # a net with more pads than this looks like a rail
+REFERENCE_WINDOW_MM = 3.0                  # reference copper this near the channel's, seen from above
 
 # Part kinds and roles
 RESISTOR, CAPACITOR, INDUCTOR, FERRITE_BEAD = "resistor", "capacitor", "inductor", "ferrite_bead"
@@ -132,10 +141,9 @@ _RES_UNIT = re.compile(r"^\s*\d*\.?\d*\s*(?:[RrEmuµkKMG]\d*\s*(?:Ω|(?i:ohms?)|
                        r"(?=$|[\s,;/_(])")
 _IND_UNIT = re.compile(r"^\s*\d*\.?\d*\s*(?:[pnuµμm]\d*\s*[Hh]?|[Hh])(?=$|[\s,;/_(])")
 
-_EXAMPLES = {RESISTOR: "'33R', '33 Ω', '4k7'", CAPACITOR: "'10p', '100nF', '4n7'",
-             INDUCTOR: "'10nH', '2u2'; '2R2' leaves the unit to a convention",
-             FERRITE_BEAD: "'1uH'; a bead is taken as an inductance in 0.6, and an impedance at "
-                           "one frequency ('600R@100MHz') is not a part value"}
+_EXAMPLES = {RESISTOR: "0R / 33R / 4k7 / 22 Ω", CAPACITOR: "100n / 10pF / 4n7",
+             INDUCTOR: "10nH / 2u2 / 2.2uH; '2R2' leaves the unit to a convention"}
+_TEARDROP = "$teardrop"                     # KiCad 7+ names its teardrop zones $teardrop_padvia$ / _track$
 
 # Outlines circumscribing the exact copper: round ends and vias as 4 * _QUAD_SEGS-gons whose sides
 # touch the exact circle, arcs in chords of at most _ARC_STEP_RAD (their sagitta added).
@@ -184,12 +192,14 @@ class Part:
 class ReferenceNet:
     net: str
     kind: str                       # the seed's class (classify_nets): "ground" | "power"
+    overlap_length_mm: float        # the channel's centre-lines within the window of its copper
     confirmed: bool = False         # never True in a proposal (A9)
 
 
 @dataclass(frozen=True)
 class LayerReferences:
-    """The reference nets proposed on one copper layer: those with zone copper (a plane) there."""
+    """The reference nets proposed on one copper layer: ground/power copper there within the
+    window of the channel's copper, seen from above; the longest overlap first."""
     layer: str
     layer_id: int
     nets: Tuple[ReferenceNet, ...]
@@ -221,6 +231,7 @@ class ChannelProposal:
     references: Tuple[LayerReferences, ...]     # per copper layer, top to bottom
     issues: Tuple[ChannelIssue, ...]            # errors first, then ambiguities, warnings, info
     assumptions: Tuple[str, ...]
+    reference_window_mm: float = REFERENCE_WINDOW_MM     # the window the references were found in
     graphs: Tuple[NetGraph, ...] = field(default=())     # each net's graph, as ``nets``
 
     @property
@@ -242,31 +253,38 @@ class ChannelProposal:
 ASSUMPTIONS = (
     "Parts: an R, C, L or FB is told by its reference (R<n>, C<n>, L<n>, FB<n>); it is 2-pin when "
     "its numbered pads carry exactly two pin numbers, each on one net.",
-    "Series or shunt by the seed: a 2-pin R, C, L or FB whose other pin is on a net KiPI's "
-    "classify_nets (a name heuristic) calls a signal is a series part and the channel goes on into "
-    "that net; on a net it calls ground or power, a shunt part, listed and not walked into. Every "
-    "other pin on a channel net is an endpoint, a candidate driver or receiver: the board gives no "
-    "pin directions.",
+    "Series or shunt (coordinator's stop rule): a 2-pin R, C, L or FB is never crossed into a net "
+    "that looks like a rail: one KiPI's classify_nets (a name heuristic) calls ground or power, one "
+    f"carrying zone copper (teardrop zones not counted), or one holding more than {RAIL_PAD_LIMIT} "
+    "pads; that part is a shunt part and the net is not crossed (an info issue). A pad's pin type "
+    "(power_in / power_out) would be a fourth sign, but KiPI's board model carries no pin types. "
+    "Into any other net the part is a series part and the channel goes on. Every other pin on a "
+    "channel net is an endpoint, a candidate driver or receiver: the board gives no pin directions.",
     "Values (D7): only the footprint's Value is read (KiPI's parse_resistance, parse_capacitance, "
-    "parse_inductance), and only with its unit written: a resistance with a multiplier letter, R, Ω "
-    "or ohm; a capacitance with a prefix or F; an inductance with a prefix or H (not the R of "
-    "'2R2'). A ferrite bead is taken as the inductance its Value gives (an approximation: a bead "
-    "is resistive near and above its rated frequency). Any other Value blocks the channel.",
+    "parse_inductance), and only with its unit written: a resistance with a multiplier letter, R "
+    "(also as the decimal mark, '2R2'), Ω or ohm; a capacitance with a prefix or F; an inductance "
+    "with a prefix or H (not the R of '2R2'). Any other Value of a series or shunt part blocks the "
+    "channel until its unit is written or its value entered. A ferrite bead's Value is an "
+    "impedance at one frequency, not a lumped value: never parsed; a bead blocks the channel until "
+    "the user enters the value to use.",
     "Driver (D15): one per channel. From a pin, that pin is proposed; from a net, every endpoint is "
     "a candidate and none is chosen. Driver, receivers, part values and reference nets are all "
     "unconfirmed until the user confirms them.",
-    "Loops, per biconnected block of a net's graph: redundant copper (not an ambiguity) when the "
-    "block lies on one copper layer and its copper (pieces at half their width, pads' and vias' "
-    f"copper, outlines circumscribing the exact copper) leaves no hole at least {2 * TOLERANCE_MM:g} "
-    "mm across that the net's other copper on that layer does not cover; otherwise a parallel path "
-    "(two distinct routes, or routes on two layers), an ambiguity. A block of pads and vias only "
-    "(no track) is redundant copper too when its barrels' copper, seen from above, is one piece "
-    "(two vias on one spot, a via in a plated pad) and it leaves no such hole on any layer. Series "
-    "parts closing a cycle of nets are a parallel path too.",
-    "Reference nets (A9): per copper layer, the nets classify_nets calls ground or power with zone "
-    "copper there, the channel's own nets excluded; a seed for the user to confirm. Zones of nets it "
-    "calls signals are listed, not proposed. Coplanar or plane copper under each part of the line "
-    "is found by the sections, not here.",
+    "Loops, per biconnected block of a net's graph (coordinator's ruling): redundant copper (not an "
+    "ambiguity) when the block's copper seen from above (pieces at half their width, pads' and "
+    "vias' copper, all its layers together, outlines circumscribing the exact copper) leaves no "
+    f"hole at least {2 * TOLERANCE_MM:g} mm across that, on every layer the block uses, the net's "
+    "copper on that layer does not fill; otherwise a parallel path (two distinct routes with a hole "
+    "between them), an ambiguity. A route on two layers whose tracks lie on one another seen from "
+    "above is redundant copper by this rule. Series parts closing a cycle of nets are a parallel "
+    "path too.",
+    "Reference nets (A9): per copper layer, the nets classify_nets calls ground or power whose "
+    "copper there (zones, tracks, pads, vias) lies within window_mm (default "
+    f"{REFERENCE_WINDOW_MM:g} mm, KiPI's capacitive-coupling window; task 1.4's brief sets none) of "
+    "the channel's copper seen from above, the channel's own nets excluded, ordered by the length "
+    "of the channel's centre-lines within window_mm of that copper; a seed for the user to "
+    "confirm. A layer with none is an info issue. Zones of nets the seed calls signals within the "
+    "window are listed, not proposed.",
     "Topology issues of each channel net (engine/si/topology) are passed on with the net named: as "
     "warnings, except zero_length (info), loop (replaced by the classification above) and islands: "
     "an error when no one piece of the net's copper holds all its pins (the channel is broken), "
@@ -275,15 +293,19 @@ ASSUMPTIONS = (
 
 
 def propose_channel(board: Union[Board, BoardSnapshot], net: Optional[str] = None,
-                    driver: Optional[str] = None) -> ChannelProposal:
+                    driver: Optional[str] = None,
+                    window_mm: float = REFERENCE_WINDOW_MM) -> ChannelProposal:
     """The channel of ``net``, or of the net of the driver pin ``driver`` ("REF.PIN", e.g. "U3.F8"),
-    through its 2-pin series parts (rules: module docstring). Raises :class:`ChannelError` for a
-    net or pin the board does not have, for both or neither given, and for a driver pin that is a
-    series or shunt part's; everything else the user must see is an issue of the proposal."""
+    through its 2-pin series parts (rules: module docstring); reference nets within ``window_mm``
+    of its copper. Raises :class:`ChannelError` for a net or pin the board does not have, for both
+    or neither given, for a window that is not positive, and for a driver pin that is a series or
+    shunt part's; everything else the user must see is an issue of the proposal."""
     snap = board.snapshot if isinstance(board, Board) else board
     if (net is None) == (driver is None):
         raise ChannelError("Give a net or a driver pin (REF.PIN), not both")
-    return _Proposer(snap).propose(net, driver)
+    if not window_mm > 0.0:
+        raise ChannelError(f"The reference window must be more than 0 mm, not {window_mm!r}")
+    return _Proposer(snap).propose(net, driver, float(window_mm))
 
 
 # ---------------------------------------------------------------------- the walk
@@ -299,14 +321,17 @@ def _kind_of(ref: str) -> Optional[str]:
 
 def parse_value(kind: str, text: str) -> Optional[float]:
     """The value of a part of ``kind`` from its Value ``text`` (ohm, farad or henry), only when the
-    unit is written; None otherwise."""
+    unit is written; None otherwise, and always for a ferrite bead (its Value is an impedance at
+    one frequency, not a lumped value)."""
     if kind == RESISTOR:
         ohms = parse_resistance(text)
         return ohms if ohms is not None and _RES_UNIT.match(text) else None
     if kind == CAPACITOR:
         return value_farads(text)
-    henries = parse_inductance(text)
-    return henries if henries is not None and _IND_UNIT.match(text) else None
+    if kind == INDUCTOR:
+        henries = parse_inductance(text)
+        return henries if henries is not None and _IND_UNIT.match(text) else None
+    return None
 
 
 class _Proposer:
@@ -336,13 +361,18 @@ class _Proposer:
         for ref, fp, _ in self.groups:
             if fp is not None:
                 self.ref_count[ref] = self.ref_count.get(ref, 0) + 1
+        # the stop rule's signs of a rail besides the seed's class
+        self.pad_count = Counter(p.net for p in snap.pads if p.net)
+        self.zone_nets = {z.net for z in snap.zones
+                          if z.net and not _is_teardrop(z) and any(z.filled.values())}
+        self.stops: Dict[str, Tuple[str, List[str], List[str]]] = {}    # net -> (from, reasons, refs)
 
     def _issue(self, kind, severity, message, net="", items=(), layer_id=None, xy=None):
         self.issues.append(ChannelIssue(kind, severity, message, net, tuple(items), layer_id,
                                         None if xy is None else float(xy[0]),
                                         None if xy is None else float(xy[1])))
 
-    def propose(self, net: Optional[str], driver: Optional[str]) -> ChannelProposal:
+    def propose(self, net: Optional[str], driver: Optional[str], window_mm: float) -> ChannelProposal:
         snap = self.snap
         if driver is not None:
             ref, dot, pin = driver.partition(".")
@@ -366,6 +396,7 @@ class _Proposer:
                         "(classify_nets, a name heuristic): proposed as a channel all the same", start)
 
         nets, series, shunt, endpoints, part_pins = self._walk(start)
+        self._stop_issues()
         self._value_issues(series + shunt)
         self._part_cycles(nets, series)
 
@@ -397,12 +428,12 @@ class _Proposer:
         for g in graphs:
             self._topology(g)
             self._loops(g)
-        references = self._references(set(nets))
+        references = self._references(graphs, window_mm)
         order = {s: k for k, s in enumerate(SEVERITIES)}
         issues = tuple(sorted(self.issues, key=lambda i: order[i.severity]))
         return ChannelProposal(driver if driver is not None else start, tuple(nets), tuple(series),
                                tuple(shunt), endpoints, drv, candidates, receivers, references, issues,
-                               ASSUMPTIONS, graphs)
+                               ASSUMPTIONS, window_mm, graphs)
 
     def _walk(self, start: str):
         """Breadth-first from ``start`` through the series parts. Returns the nets in order, the
@@ -452,7 +483,7 @@ class _Proposer:
                     continue
                 if two_pin and k not in seen_groups:
                     other = [next(iter(s)) for s in pins.values() if next(iter(s)) != n]
-                    if other and other[0] and self.classes.get(other[0], "signal") == "signal":
+                    if other and other[0] and not self._rail_reasons(other[0]):
                         seen_groups.add(k)
                         self._issue(STOPS_AT_PART, INFO, f"{ref} joins {n} and {other[0]} but is not an R, "
                                     f"C, L or FB: the channel stops at its pin on {n}", n, [ref])
@@ -475,25 +506,54 @@ class _Proposer:
             self._issue(OPEN_PART, WARNING, f"{ref} has one pin on {n} and the other on no net: not "
                         "followed (its pad is part of the channel's copper)", n, [ref])
             return _OPEN
-        if self.classes.get(other, "signal") in (GROUND, POWER):
+        reasons = self._rail_reasons(other)
+        if reasons:
+            self.stops.setdefault(other, (n, reasons, []))[2].append(ref)
             return SHUNT
         return SERIES
 
+    def _rail_reasons(self, net: str) -> List[str]:
+        """Why ``net`` looks like a rail (the stop rule); empty when it does not."""
+        reasons = []
+        kind = self.classes.get(net, "signal")
+        if kind in (GROUND, POWER):
+            reasons.append(f"the seed (classify_nets) calls it {kind}")
+        if net in self.zone_nets:
+            reasons.append("it carries zone copper")
+        if self.pad_count[net] > RAIL_PAD_LIMIT:
+            reasons.append(f"{self.pad_count[net]} pads, more than {RAIL_PAD_LIMIT}")
+        return reasons
+
+    def _stop_issues(self):
+        for net, (came_from, reasons, refs) in self.stops.items():
+            refs = sorted(refs, key=_natural)
+            parts = f"{', '.join(refs)} {'is a shunt part' if len(refs) == 1 else 'are shunt parts'}"
+            self._issue(NOT_CROSSED, INFO, f"{net} not crossed: looks like a rail ({'; '.join(reasons)}); "
+                        f"{parts} of the channel; add it to the channel by hand if it is a signal",
+                        came_from, [net, *refs])
+
     def _part(self, ref, kind, role, fp, pins, nets) -> Part:
         text = fp.value if fp is not None else ""
-        value = parse_value(kind, text)
-        fields = {RESISTOR: "resistance_ohm", CAPACITOR: "capacitance_f"}.get(kind, "inductance_h")
-        return Part(ref, kind, role, text, pins, nets, **{fields: value})
+        name = {RESISTOR: "resistance_ohm", CAPACITOR: "capacitance_f", INDUCTOR: "inductance_h"}.get(kind)
+        return Part(ref, kind, role, text, pins, nets, **({name: parse_value(kind, text)} if name else {}))
 
     def _value_issues(self, parts: Sequence[Part]):
         for part in parts:
-            if part.resistance_ohm is None and part.capacitance_f is None and part.inductance_h is None:
-                what = {RESISTOR: "a resistance", CAPACITOR: "a capacitance"}.get(part.kind, "an inductance")
-                kind = part.kind.replace("_", " ")
-                self._issue(UNPARSEABLE_VALUE, ERROR, f"{part.ref} ({part.role} {kind} on {part.nets[0]}): "
-                            f"its Value {part.from_value!r} is not {what} with its unit written (e.g. "
-                            f"{_EXAMPLES[part.kind]}): the channel is blocked until it is (D7)",
-                            part.nets[0], [part.ref])
+            if part.resistance_ohm is not None or part.capacitance_f is not None \
+                    or part.inductance_h is not None:
+                continue
+            kind = part.kind.replace("_", " ")
+            where = f"{part.ref} ({part.role} {kind} on {part.nets[0]})"
+            if part.kind == FERRITE_BEAD:
+                self._issue(BEAD_VALUE, ERROR, f"{where}: a bead's Value ({part.from_value!r}) is an "
+                            "impedance at one frequency, not a lumped value: enter the value the channel "
+                            "should use; the channel is blocked until it is entered", part.nets[0],
+                            [part.ref])
+                continue
+            what = {RESISTOR: "a resistance", CAPACITOR: "a capacitance"}.get(part.kind, "an inductance")
+            self._issue(UNPARSEABLE_VALUE, ERROR, f"{where}: its Value {part.from_value!r} is not {what} "
+                        f"with its unit written: write the unit (e.g. {_EXAMPLES[part.kind]}) or enter "
+                        "the value; the channel is blocked until then (D7)", part.nets[0], [part.ref])
 
     def _part_cycles(self, nets: Sequence[str], series: Sequence[Part]):
         """Series parts that close a cycle of nets: parallel paths through the parts."""
@@ -574,76 +634,56 @@ class _Proposer:
                 net_copper[lid] = self._net_copper(g, lid)
             return net_copper[lid]
 
-        redundant: List[Tuple[Optional[int], List[Edge]]] = []
+        def where(used: set) -> str:
+            if len(used) == 1:
+                return f"on {layer_name[next(iter(used))]}"
+            return "across " + ", ".join(c.name for c in copper if c.id in used)
+
+        redundant: List[Tuple[set, List[Edge]]] = []
         for block in _blocks(g):
             items = list(dict.fromkeys(e.item for e in block))
             first = block[0]
-            layers = {e.layer_id for e in block if e.kind in TRACK_KINDS}
-            layers |= {g.nodes[e.a].layer_id for e in block if e.kind == CONTACT}
-            barrels = any(e.kind in BARREL_KINDS for e in block)
-            tracks = any(e.kind in TRACK_KINDS for e in block)
-            if barrels and not tracks and self._stacked(g, block, copper_on):
-                redundant.append((None, block))                 # pads and vias on one another
+            used = {e.layer_id for e in block if e.kind in TRACK_KINDS}
+            used |= {g.nodes[n].layer_id for e in block for n in (e.a, e.b)}
+            if not self._encloses_hole(g, block, used, copper_on):
+                redundant.append((used, block))
                 continue
-            if not barrels and len(layers) == 1:
-                lid = next(iter(layers))
-                if not self._encloses_hole(g, block, lid, copper_on(lid)):
-                    redundant.append((lid, block))
-                    continue
-                where = f"on {layer_name[lid]}"
-            else:
-                on = {g.nodes[n].layer_id for e in block for n in (e.a, e.b)}
-                where = "across " + ", ".join(c.name for c in copper if c.id in on)
-            self._issue(PARALLEL_PATH, AMBIGUITY, f"On {g.net}, {', '.join(items)} close a loop {where}: two "
-                        "distinct routes in parallel. Say which route the channel takes (or remove one)",
+            self._issue(PARALLEL_PATH, AMBIGUITY, f"On {g.net}, {', '.join(items)} close a loop "
+                        f"{where(used)} with a hole between its routes, seen from above: two distinct "
+                        "routes in parallel. Say which route the channel takes (or remove one)",
                         g.net, items, first.layer_id, first.start_mm)
-        groups: List[Tuple[Optional[int], List[Edge], set]] = []
-        for lid, block in redundant:
+        groups: List[Tuple[set, List[Edge], set]] = []
+        for used, block in redundant:
             nodes = {n for e in block for n in (e.a, e.b)}
-            joined = [k for k, (glid, _, gnodes) in enumerate(groups) if glid == lid and gnodes & nodes]
+            joined = [k for k, (_, _, gnodes) in enumerate(groups) if gnodes & nodes]
             for k in reversed(joined):
-                _, edges, gnodes = groups.pop(k)
-                block, nodes = edges + block, gnodes | nodes
-            groups.append((lid, block, nodes))
-        for lid, block, nodes in groups:
+                gused, edges, gnodes = groups.pop(k)
+                used, block, nodes = gused | used, edges + block, gnodes | nodes
+            groups.append((used, block, nodes))
+        for used, block, _ in groups:
             block = sorted(block, key=lambda e: e.id)
             items = list(dict.fromkeys(e.item for e in block))
-            if lid is None:
-                on = {g.nodes[n].layer_id for n in nodes}
-                what = (f"the pads and vias {', '.join(items)} across "
-                        + ", ".join(c.name for c in copper if c.id in on)
-                        + " close a loop through barrels lying in one another's copper (e.g. two vias "
-                        "drilled on one spot, a via inside a plated pad)")
-            else:
-                what = (f"{', '.join(items)} on {layer_name[lid]} close a loop that encloses no hole in "
-                        "the copper (e.g. tracks lying on each other after re-routing)")
-            self._issue(REDUNDANT_COPPER, INFO, f"On {g.net}, {what}: copper on copper, redundant copper, "
-                        "one conductor; not an ambiguity", g.net, items, lid, block[0].start_mm)
+            lid = next(iter(used)) if len(used) == 1 else None
+            self._issue(REDUNDANT_COPPER, INFO, f"On {g.net}, {', '.join(items)} {where(used)} close a "
+                        "loop that, seen from above, encloses no hole the net's copper on each of its "
+                        "layers does not fill (e.g. tracks lying on each other after re-routing, two "
+                        "vias on one spot or in one pad): copper on copper, redundant copper, one "
+                        "conductor; not an ambiguity", g.net, items, lid, block[0].start_mm)
 
-    def _stacked(self, g: NetGraph, block: Sequence[Edge], copper_on) -> bool:
-        """Whether a block of pads and vias only (barrels and contacts, no track) is copper on
-        copper: its barrels' copper, seen from above, is one piece (each barrel lies in another's
-        copper; the loop between them is at most that copper's size by the board's thickness), and
-        on none of its layers does its copper leave a hole."""
-        outlines = []
-        for e in block:
-            if e.kind in BARREL_KINDS:
-                outlines += [c for n in (e.a, e.b) if (c := self._node_copper(g, n)) is not None]
-        if shapely.union_all(outlines).geom_type != "Polygon":
-            return False
-        lids = {g.nodes[n].layer_id for e in block for n in (e.a, e.b)}
-        return not any(self._encloses_hole(g, block, lid, copper_on(lid)) for lid in sorted(lids))
-
-    def _encloses_hole(self, g: NetGraph, block: Sequence[Edge], lid: int, net_copper) -> bool:
-        """Whether the block's copper on layer ``lid`` leaves a hole the net's copper there does not
-        cover, at least 2 x the tolerance across."""
-        parts = [_piece_copper(e) for e in block if e.kind in TRACK_KINDS and e.layer_id == lid]
-        nodes = {n for e in block for n in (e.a, e.b) if g.nodes[n].layer_id == lid}
+    def _encloses_hole(self, g: NetGraph, block: Sequence[Edge], used: set, copper_on) -> bool:
+        """Whether the block's copper seen from above (all its layers together) leaves a hole, at
+        least 2 x the tolerance across, that the net's copper on one of the layers ``used`` does
+        not fill."""
+        parts = [_piece_copper(e) for e in block if e.kind in TRACK_KINDS]
+        nodes = {n for e in block for n in (e.a, e.b)}
         parts += [c for n in sorted(nodes) if (c := self._node_copper(g, n)) is not None]
         copper = shapely.union_all(parts)
         filled = shapely.union_all([Polygon(p.exterior) for p in _polygons(copper)])
-        holes = filled.difference(copper).difference(net_copper)
-        return not holes.buffer(-TOLERANCE_MM).is_empty
+        holes = filled.difference(copper)
+        if holes.buffer(-TOLERANCE_MM).is_empty:
+            return False
+        return any(not holes.difference(copper_on(lid)).buffer(-TOLERANCE_MM).is_empty
+                   for lid in sorted(used))
 
     def _net_copper(self, g: NetGraph, lid: int):
         parts = [_piece_copper(e) for e in g.edges if e.kind in TRACK_KINDS and e.layer_id == lid]
@@ -665,33 +705,96 @@ class _Proposer:
         return None
 
     # ------------------------------------------------------------------ reference nets
-    def _references(self, channel: set) -> Tuple[LayerReferences, ...]:
-        planes: Dict[int, Dict[str, str]] = {}
-        others: Dict[int, set] = {}
-        for z in self.snap.zones:
-            if not z.net or z.net in channel:
-                continue
-            kind = self.classes.get(z.net, "signal")
-            for lid, polys in z.filled.items():
-                if not polys:
-                    continue
-                if kind in (GROUND, POWER):
-                    planes.setdefault(lid, {})[z.net] = kind
-                else:
-                    others.setdefault(lid, set()).add(z.net)
+    def _references(self, graphs: Sequence[NetGraph], window_mm: float) -> Tuple[LayerReferences, ...]:
+        """Per copper layer, the ground/power nets whose copper there lies within ``window_mm`` of
+        the channel's copper seen from above, the longest overlap first."""
+        channel = {g.net for g in graphs}
+        pieces, lines = [], []
+        for g in graphs:
+            for e in g.edges:
+                if e.kind in TRACK_KINDS:
+                    pieces.append(_piece_copper(e))
+                    points, _ = _centreline(e)
+                    if math.dist(points[0], points[-1]) > TOLERANCE_MM or len(points) > 2:
+                        lines.append(LineString(points))
+            pieces += [c for node in g.nodes if (c := self._node_copper(g, node.id)) is not None]
         copper = sorted(self.snap.stackup.copper, key=lambda c: c.index)
+        near: Dict[Tuple[int, str], list] = {}
+        if pieces:
+            window = shapely.union_all(pieces).buffer(window_mm, quad_segs=_QUAD_SEGS)
+            shapely.prepare(window)
+            for lid, net, geom in self._other_copper(channel, window.bounds):
+                if window.intersects(geom):
+                    near.setdefault((lid, net), []).append(geom)
+        centre = shapely.union_all(lines) if lines else None
+        planes: Dict[int, List[ReferenceNet]] = {}
+        others: Dict[int, set] = {}
+        for (lid, net), geoms in near.items():
+            kind = self.classes.get(net, "signal")
+            if kind not in (GROUND, POWER):
+                others.setdefault(lid, set()).add(net)
+                continue
+            ref = shapely.union_all(geoms).intersection(window)
+            overlap = 0.0
+            if centre is not None and not ref.is_empty:
+                overlap = float(centre.intersection(ref.buffer(window_mm, quad_segs=_QUAD_SEGS)).length)
+            planes.setdefault(lid, []).append(ReferenceNet(net, kind, overlap))
         if others:
-            where = "; ".join(f"{', '.join(sorted(others[c.id]))} on {c.name}"
+            where = "; ".join(f"{', '.join(sorted(others[c.id], key=_natural))} on {c.name}"
                               for c in copper if c.id in others)
-            self._issue(ZONE_NOT_PROPOSED, INFO, "Zones of nets the seed (classify_nets) calls signals are "
-                        f"not proposed as reference nets: {where}. Confirm them as references if they are",
-                        items=sorted({n for s in others.values() for n in s}))
+            self._issue(ZONE_NOT_PROPOSED, INFO, "Zones of nets the seed (classify_nets) calls signals lie "
+                        f"within {window_mm:g} mm of the channel: {where}. They are not proposed as "
+                        "reference nets: confirm them as references if they are",
+                        items=sorted({n for s in others.values() for n in s}, key=_natural))
         out = []
         for c in copper:
-            nets = planes.get(c.id, {})
-            refs = sorted(nets.items(), key=lambda kv: (kv[1] != GROUND, _natural(kv[0])))
-            out.append(LayerReferences(c.name, c.id, tuple(ReferenceNet(n, k) for n, k in refs)))
+            refs = sorted(planes.get(c.id, []),
+                          key=lambda r: (-r.overlap_length_mm, r.kind != GROUND, _natural(r.net)))
+            if not refs:
+                self._issue(NO_REFERENCE, INFO, f"No ground or power copper within {window_mm:g} mm of the "
+                            f"channel's copper (seen from above) on {c.name}: no reference net proposed "
+                            "there", layer_id=c.id)
+            out.append(LayerReferences(c.name, c.id, tuple(refs)))
         return tuple(out)
+
+    def _other_copper(self, channel: set, bounds):
+        """(layer, net, copper) of every other net's zone, and of every ground/power net's track,
+        pad and via, whose box meets ``bounds`` (signal nets: zones only, teardrops left out)."""
+        x0, y0, x1, y1 = bounds
+
+        def meets(b) -> bool:
+            return b[0] <= x1 and b[2] >= x0 and b[1] <= y1 and b[3] >= y0
+
+        reference = {n for n, k in self.classes.items() if k in (GROUND, POWER)} - channel
+        for z in self.snap.zones:
+            if not z.net or z.net in channel or (z.net not in reference and _is_teardrop(z)):
+                continue
+            for lid, polys in z.filled.items():
+                for q in polys:
+                    geom = poly_to_shapely(q)
+                    if geom is not None and not geom.is_empty and meets(geom.bounds):
+                        yield lid, z.net, geom
+        for t in self.snap.tracks:
+            if t.net in reference:
+                points = [t.start, *arc_points(t.start, t.mid, t.end)] if t.is_arc else [t.start, t.end]
+                xs, ys = [q[0] for q in points], [q[1] for q in points]
+                h = t.width_mm / 2.0
+                if meets((min(xs) - h, min(ys) - h, max(xs) + h, max(ys) + h)):
+                    yield t.layer, t.net, LineString(points).buffer(h, quad_segs=_QUAD_SEGS)
+        for p in self.snap.pads:
+            if p.net in reference:
+                for lid, polys in p.shapes.items():
+                    for q in polys:
+                        geom = poly_to_shapely(q)
+                        if geom is not None and not geom.is_empty and meets(geom.bounds):
+                            yield lid, p.net, geom
+        for v in self.snap.vias:
+            if v.net in reference:
+                for lid in v.layers:
+                    r = v.pad_diameter(lid) / 2.0
+                    x, y = v.position
+                    if r > 0.0 and meets((x - r, y - r, x + r, y + r)):
+                        yield lid, v.net, Point(v.position).buffer(r, quad_segs=_QUAD_SEGS)
 
 
 # ---------------------------------------------------------------------- geometry
@@ -700,21 +803,30 @@ def _polygons(geom) -> List[Polygon]:
     return [g for g in getattr(geom, "geoms", [geom]) if g.geom_type == "Polygon" and not g.is_empty]
 
 
-def _piece_copper(e: Edge):
-    """A track or arc piece's copper: its centre-line buffered by half its width, the outline
-    circumscribing the exact round ends and arc (an arc in chords of at most _ARC_STEP_RAD, its
-    chords' sagitta added to the distance)."""
-    half = e.width_mm / 2.0
+def _is_teardrop(z) -> bool:
+    return (z.name or "").startswith(_TEARDROP)
+
+
+def _centreline(e: Edge) -> Tuple[List[XY], float]:
+    """A track or arc piece's centre-line as points (an arc in chords of at most _ARC_STEP_RAD) and
+    the chords' sagitta (0 for a straight piece)."""
     if e.center_mm is None:
-        if math.dist(e.start_mm, e.end_mm) <= TOLERANCE_MM:
-            return Point(e.start_mm).buffer(half * _CIRCUMSCRIBE, quad_segs=_QUAD_SEGS)
-        return LineString([e.start_mm, e.end_mm]).buffer(half * _CIRCUMSCRIBE, quad_segs=_QUAD_SEGS)
+        return [e.start_mm, e.end_mm], 0.0
     (cx, cy), r = e.center_mm, e.radius_mm
     a0 = math.atan2(e.start_mm[1] - cy, e.start_mm[0] - cx)
     steps = max(1, math.ceil(abs(e.sweep_rad) / _ARC_STEP_RAD))
     angles = (a0 + e.sweep_rad * k / steps for k in range(1, steps))
     points: List[XY] = [e.start_mm, *((cx + r * math.cos(a), cy + r * math.sin(a)) for a in angles), e.end_mm]
-    sagitta = r * (1.0 - math.cos(abs(e.sweep_rad) / steps / 2.0))
+    return points, r * (1.0 - math.cos(abs(e.sweep_rad) / steps / 2.0))
+
+
+def _piece_copper(e: Edge):
+    """A track or arc piece's copper: its centre-line buffered by half its width, the outline
+    circumscribing the exact round ends and arc (its chords' sagitta added to the distance)."""
+    half = e.width_mm / 2.0
+    points, sagitta = _centreline(e)
+    if len(points) == 2 and math.dist(points[0], points[1]) <= TOLERANCE_MM:
+        return Point(points[0]).buffer(half * _CIRCUMSCRIBE, quad_segs=_QUAD_SEGS)
     return LineString(points).buffer(half * _CIRCUMSCRIBE + sagitta, quad_segs=_QUAD_SEGS)
 
 
