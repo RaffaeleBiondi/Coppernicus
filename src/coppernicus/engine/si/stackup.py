@@ -1,0 +1,286 @@
+"""SI stackup: per-dielectric epsilon_r and loss tangent, solder-mask properties and copper
+constants, each value with where it came from and its typical range.
+
+Why: KiPI's importer keeps epsilon_r per dielectric but drops ``loss_tangent``, and a solder mask
+(``Coating``) has a thickness but no epsilon_r. The extractor needs both (D2, D6 of the design
+spec), and a material sensitivity re-solves at the ends of each value's typical range.
+
+Method: a second pass over the board file with KiPI's public s-expression helpers (as
+:mod:`coppernicus.engine.kicad_fields` does). KiCad writes the stackup as ``(setup (stackup
+(layer "NAME" (type ..) (thickness ..) (material ..) (epsilon_r ..) (loss_tangent ..)) ...))``;
+see the KiCad board file format, dev-docs.kicad.org "Board File Format", Setup Section, "Stack Up
+Settings" and "Stack Up Layer Settings". A dielectric made of several sublayers is written as
+``(layer "dielectric N" <settings of the first> addsublayer <settings of the next> ...)``, the
+form KiPI's own reader handles (kipi/sources/kicad_pcb/reader.py). An epsilon_r or loss_tangent
+that is absent or not positive counts as not given.
+
+Sources of a value (:class:`Material`): ``"board"`` (read from the file), ``"project"`` (an
+override from the project settings, :func:`apply_overrides`) and ``"default"`` (:data:`DEFAULTS`,
+each with a named citation and a typical range). Every default used is listed in
+:attr:`SiStackup.assumptions`; nothing is guessed silently. Typical ranges are the span over
+which a sensitivity run varies the value; where a range end is engineering judgement and not a
+published figure, its citation says so.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from kipi.sources.kicad_pcb.reader import KiCadFileError, load_tree
+from kipi.sources.kicad_pcb.sexpr import child, children, number, value
+
+from coppernicus.engine.board import EngineError
+
+_BOARD, _PROJECT, _DEFAULT = "board", "project", "default"
+
+
+@dataclass(frozen=True)
+class Material:
+    """One material value: ``value``, its ``source`` ("board" | "project" | "default"), the
+    ``citation`` (for a default: the named book, standard or datasheet; else where it was read)
+    and the ``typical_range`` (low, high) over which it is varied for sensitivity."""
+
+    value: float
+    source: str
+    citation: str
+    typical_range: Tuple[float, float]
+
+
+def _default(value_: float, rng: Tuple[float, float], citation: str) -> Material:
+    return Material(value_, _DEFAULT, citation, rng)
+
+
+#: Cited defaults (source "default"). Frequency-dependent values are taken at 1 GHz.
+DEFAULTS: Dict[str, Material] = {
+    "fr4_epsilon_r": _default(
+        3.95, (3.8, 4.6),
+        "Isola FR406 laminate data sheet (Isola Group, product page 'FR406', typical values): "
+        "Dk 3.95 at 1 GHz, IPC-TM-650 2.5.5.9 (3.92 at 5-10 GHz, 4.00 at 100 MHz). FR-4 is a family: "
+        "range ends are engineering judgement around that data sheet, not a standard's limits"),
+    "fr4_loss_tangent": _default(
+        0.0161, (0.012, 0.025),
+        "Isola FR406 laminate data sheet (Isola Group, product page 'FR406', typical values): "
+        "Df 0.0161 at 1 GHz, IPC-TM-650 2.5.5.9 (0.0130 at 100 MHz, 0.0172 at 10 GHz). Range: "
+        "lower end near the 100 MHz value, upper end engineering judgement for ordinary FR-4"),
+    "solder_mask_epsilon_r": _default(
+        4.3, (3.5, 4.6),
+        "Taiyo Ink PSR-4000 SP19A technical data sheet (PSR4000SP19A/CA40SP19A TD E): dielectric "
+        "constant 4.3 initial, 4.6 after humidity conditioning, measured at 1 MHz by Taiyo's own "
+        "method. Lower end 3.5 is judgement for low-Dk mask grades (Taiyo quotes below 3.5 at 1 GHz "
+        "for PSR-4000 LD1)"),
+    "copper_resistivity_ohm_m": _default(
+        1.7241e-8, (1.68e-8, 2.0e-8),
+        "International Annealed Copper Standard: 100 % IACS = 58.0 MS/m = 1.7241e-8 ohm m at "
+        "20 degC (IEC 60028; ASTM B193). Range: 1.68e-8 pure copper (CRC Handbook of Chemistry and "
+        "Physics, electrical resistivity of the elements); upper end engineering judgement for "
+        "electroplated PCB copper"),
+    "copper_tempco_per_k": _default(
+        0.00393, (0.0038, 0.0040),
+        "Temperature coefficient of resistance of 100 % IACS copper at 20 degC, 0.00393 per K "
+        "(ASTM B193). Range ends are engineering judgement"),
+}
+
+
+@dataclass(frozen=True)
+class SubLayer:
+    """One sublayer of a dielectric: thickness (mm), KiCad material name and its two values."""
+
+    thickness_mm: float
+    material: str
+    epsilon_r: Material
+    loss_tangent: Material
+
+
+@dataclass(frozen=True)
+class Dielectric:
+    """A dielectric between two copper layers (``between``: upper, lower, KiCad names), as its
+    sublayers from the upper copper down; ``name`` is KiCad's ("dielectric 1")."""
+
+    name: str
+    between: Tuple[str, str]
+    sublayers: Tuple[SubLayer, ...]
+
+    @property
+    def thickness_mm(self) -> float:
+        return sum(s.thickness_mm for s in self.sublayers)
+
+
+@dataclass(frozen=True)
+class SolderMask:
+    """A solder mask on one side: ``layer`` is KiCad's name ("F.Mask"); ``thickness_mm`` is None
+    when the file gives none."""
+
+    layer: str
+    thickness_mm: Optional[float]
+    epsilon_r: Material
+
+
+@dataclass(frozen=True)
+class SiStackup:
+    """The materials of a board for signal-integrity extraction (see the module docstring)."""
+
+    dielectrics: Tuple[Dielectric, ...] = ()
+    mask_top: Optional[SolderMask] = None
+    mask_bottom: Optional[SolderMask] = None
+    copper_resistivity_ohm_m: Material = field(default_factory=lambda: DEFAULTS["copper_resistivity_ohm_m"])
+    copper_tempco_per_k: Material = field(default_factory=lambda: DEFAULTS["copper_tempco_per_k"])
+    has_stackup: bool = True
+
+    @classmethod
+    def empty(cls) -> "SiStackup":
+        """No board data at all: the copper constants only, at their defaults."""
+        return cls(has_stackup=False)
+
+    def copper_resistivity_at(self, temp_c: float) -> float:
+        """Copper resistivity (ohm m) at ``temp_c``: rho20 (1 + alpha (T - 20 degC)), linear."""
+        return self.copper_resistivity_ohm_m.value * (
+            1.0 + self.copper_tempco_per_k.value * (temp_c - 20.0))
+
+    @property
+    def assumptions(self) -> List[str]:
+        """One line per value that is a default, with its citation and range, and one when the
+        file has no stackup. Empty when every value comes from the board or the project."""
+        out: List[str] = []
+        if not self.has_stackup:
+            out.append("The board has no stackup section: no dielectric epsilon_r or loss tangent "
+                       "is available from it")
+
+        def line(what: str, m: Material, where: str) -> None:
+            if m.source == _DEFAULT:
+                lo, hi = m.typical_range
+                out.append(f"{what} of {where} is a default, {m.value:g} (typical range {lo:g} to "
+                           f"{hi:g}): {m.citation}")
+        for d in self.dielectrics:
+            for i, s in enumerate(d.sublayers, start=1):
+                where = f"{d.name} ({d.between[0]} to {d.between[1]})" + (
+                    f" sublayer {i}" if len(d.sublayers) > 1 else "")
+                line("epsilon_r", s.epsilon_r, where)
+                line("loss tangent", s.loss_tangent, where)
+        for mask in (self.mask_top, self.mask_bottom):
+            if mask is not None:
+                line("solder mask epsilon_r", mask.epsilon_r, mask.layer)
+        line("copper resistivity", self.copper_resistivity_ohm_m, "the copper layers")
+        line("copper temperature coefficient", self.copper_tempco_per_k, "the copper layers")
+        return out
+
+
+@dataclass(frozen=True)
+class DielectricOverride:
+    """A project value for the dielectric between two copper layers (KiCad names, upper first);
+    it applies to every sublayer. None leaves a value as it is."""
+
+    between: Tuple[str, str]
+    epsilon_r: Optional[float] = None
+    loss_tangent: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class MaterialOverrides:
+    """Project values (``si: materials:``); None leaves a value as it is."""
+
+    dielectrics: Tuple[DielectricOverride, ...] = ()
+    solder_mask_epsilon_r: Optional[float] = None
+    copper_resistivity_ohm_m: Optional[float] = None
+    copper_tempco_per_k: Optional[float] = None
+
+
+def _project(old: Material, new: float, what: str) -> Material:
+    if not new > 0:
+        raise EngineError(f"override of {what}: {new:g} must be positive")
+    return Material(float(new), _PROJECT, "project override", old.typical_range)
+
+
+def apply_overrides(stackup: SiStackup, overrides: MaterialOverrides) -> SiStackup:
+    """``stackup`` with the project's values, each marked source "project". A dielectric the
+    stackup does not have, or a value not positive, raises :class:`EngineError`."""
+    dielectrics = list(stackup.dielectrics)
+    for ov in overrides.dielectrics:
+        idx = [i for i, d in enumerate(dielectrics) if d.between == tuple(ov.between)]
+        if not idx:
+            have = ", ".join(f"{d.between[0]}..{d.between[1]}" for d in dielectrics) or "none"
+            raise EngineError(f"override names the dielectric between {ov.between[0]} and "
+                              f"{ov.between[1]}, which the board does not have (it has: {have})")
+        d = dielectrics[idx[0]]
+        subs = tuple(replace(
+            s,
+            epsilon_r=_project(s.epsilon_r, ov.epsilon_r, "epsilon_r") if ov.epsilon_r is not None
+            else s.epsilon_r,
+            loss_tangent=_project(s.loss_tangent, ov.loss_tangent, "loss_tangent")
+            if ov.loss_tangent is not None else s.loss_tangent) for s in d.sublayers)
+        dielectrics[idx[0]] = replace(d, sublayers=subs)
+
+    def mask(m: Optional[SolderMask]) -> Optional[SolderMask]:
+        if m is None or overrides.solder_mask_epsilon_r is None:
+            return m
+        return replace(m, epsilon_r=_project(m.epsilon_r, overrides.solder_mask_epsilon_r,
+                                             "solder mask epsilon_r"))
+    rho, alpha = stackup.copper_resistivity_ohm_m, stackup.copper_tempco_per_k
+    if overrides.copper_resistivity_ohm_m is not None:
+        rho = _project(rho, overrides.copper_resistivity_ohm_m, "copper resistivity")
+    if overrides.copper_tempco_per_k is not None:
+        alpha = _project(alpha, overrides.copper_tempco_per_k, "copper temperature coefficient")
+    return replace(stackup, dielectrics=tuple(dielectrics), mask_top=mask(stackup.mask_top),
+                   mask_bottom=mask(stackup.mask_bottom), copper_resistivity_ohm_m=rho,
+                   copper_tempco_per_k=alpha)
+
+
+def _pick(node, head: str, what: str, name: str) -> Material:
+    """The positive number of child ``head`` as a board value, else the cited default."""
+    v = number(node, head, 0.0)
+    if v > 0:
+        return Material(v, _BOARD, f"board stackup, layer {name!r}", DEFAULTS[what].typical_range)
+    return DEFAULTS[what]
+
+
+def _groups(layer) -> List[list]:
+    """The settings of a dielectric layer split at ``addsublayer`` (KiPI's reader does the same)."""
+    groups: List[list] = [["layer"]]
+    for c in layer[2:]:
+        if c == "addsublayer":
+            groups.append(["layer"])
+        elif type(c) is list:
+            groups[-1].append(c)
+    return groups
+
+
+def read_si_stackup(path) -> SiStackup:
+    """The :class:`SiStackup` of the KiCad board at ``path`` (read only). Raises
+    :class:`EngineError` for an unreadable file."""
+    path = Path(path)
+    try:
+        root = load_tree(path)
+    except (KiCadFileError, OSError) as e:
+        raise EngineError(str(e)) from None
+    setup = child(root, "setup")
+    stack = child(setup, "stackup") if setup is not None else None
+    if stack is None:
+        return SiStackup(has_stackup=False)
+    dielectrics: List[Dielectric] = []
+    masks: Dict[str, SolderMask] = {}
+    last_cu: Optional[str] = None
+    pending: List[tuple] = []                  # (name, sublayers) waiting for the next copper
+    for layer in children(stack, "layer"):
+        if len(layer) < 2 or not isinstance(layer[1], str):
+            continue
+        name = layer[1]
+        ltype = (value(layer, "type", "") or "").lower()
+        if ltype == "copper":
+            if last_cu is not None:
+                for dname, subs in pending:
+                    dielectrics.append(Dielectric(dname, (last_cu, name), subs))
+            pending, last_cu = [], name
+        elif "solder mask" in ltype or name.lower().endswith(".mask"):
+            side = "top" if (name.upper().startswith("F") or "top" in ltype) else "bottom"
+            t = number(layer, "thickness", 0.0)
+            masks[side] = SolderMask(name, t if t > 0 else None,
+                                     _pick(layer, "epsilon_r", "solder_mask_epsilon_r", name))
+        elif name.startswith("dielectric"):
+            subs = tuple(
+                SubLayer(number(g, "thickness", 0.0), value(g, "material", "") or "",
+                         _pick(g, "epsilon_r", "fr4_epsilon_r", name),
+                         _pick(g, "loss_tangent", "fr4_loss_tangent", name))
+                for g in _groups(layer))
+            pending.append((name, subs))
+    return SiStackup(tuple(dielectrics), masks.get("top"), masks.get("bottom"))
