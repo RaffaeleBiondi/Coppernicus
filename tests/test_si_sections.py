@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pytest
 from shapely.geometry import Point, box
 
@@ -870,9 +871,9 @@ def _rot(theta):
 
 
 def _rotated_neighbour(theta, via=False):
-    """The neighbour board rotated about the origin by theta; with ``via``, the AGG track is
-    replaced by an AGG through via 1.5 mm beside the line at x = 20 and the plane gets a 1.0 mm
-    clearance hole around it (the review's probe P2)."""
+    """The neighbour board rotated about the origin by theta (the review's probe P2); with
+    ``via``, also an AGG through via 1.5 mm beside the line at x = 20, the plane with a 1.0 mm
+    clearance hole around it."""
     from shapely import affinity
     r = _rot(theta)
     g = syn.Neighbour
@@ -882,11 +883,10 @@ def _rotated_neighbour(theta, via=False):
                                                use_radians=True))
     b.track(g.NET, F, g.W, r(g.X0, 0.0), r(g.X1, 0.0))
     plane = box(*g.PLANE)
+    b.track(g.NET_AGG, F, g.W, r(g.X_AGG[0], g.Y_AGG), r(g.X_AGG[1], g.Y_AGG))
     if via:
         b.typed_via("AGG", *r(20.0, 1.5), syn.SiLine.LAYERS, "through")
         plane = plane.difference(Point(20.0, 1.5).buffer(0.5, quad_segs=16))
-    else:
-        b.track(g.NET_AGG, F, g.W, r(g.X_AGG[0], g.Y_AGG), r(g.X_AGG[1], g.Y_AGG))
     b.zone("GND", IN1, affinity.rotate(plane, theta, origin=(0, 0), use_radians=True))
     return b.snapshot()
 
@@ -928,9 +928,10 @@ def test_rotated_neighbour_end_cuts_have_no_tangent_slivers(theta):
 
 @pytest.mark.parametrize("theta", ANGLES)
 def test_other_net_via_beside_the_line_end_cuts_have_no_slivers_and_all_solve(theta):
-    """Review I1 / probe P2: an AGG through via 1.5 mm beside the line at x = 20, its pads and
-    barrel tangent to the cut at x = 20 ± 0.3 and 20 ± 0.15. The sections tile the line (pads
-    to pads); every start, middle and end cut solves; consecutive cuts agree at every event."""
+    """Review I1 / probe P2: the rotated neighbour board and an AGG through via 1.5 mm beside the
+    line at x = 20, its pads and barrel tangent to the cut at x = 20 ± 0.3 and 20 ± 0.15. The
+    sections tile the line (pads to pads); every start, middle and end cut solves; consecutive
+    cuts agree at every event."""
     cs = channel(_rotated_neighbour(theta, via=True), ("U1", "1"), ("U2", "1"))
     conserved(cs)
     starts = sorted(round(x.start_mm, 6) for x in cs.sections)
@@ -967,3 +968,18 @@ def test_fix_round_1_assumptions():
     for needle in ("0 copper chords shorter than 0.001 mm", "any layer", "track-to-arc joint",
                    "not a section boundary"):
         assert needle in text
+
+
+def test_a_disc_s_one_sided_limit_is_decided_on_the_probe_line():
+    """Review I1: a cut line just inside a disc's edge (a chord of ~3e-6 mm, above the merge
+    tolerance) has the chord in the limit from the inside and none from the outside."""
+    disc = sec._DiscShape("AGG", F_CU, 0.0, 0.035, "v", (0.0, 0.0), 1.0)
+    d = np.array([1.0, 0.0])
+
+    def at(y):
+        return np.array([0.0, y])
+    y = 1.0 - 1e-12
+    (a, b), = disc.chords(at(y), d, -2.0, 2.0)
+    assert 1e-6 < b - a < 1e-5 and a == -b
+    assert disc.chords(at(y), d, -2.0, 2.0, probe=(at(1.0 - 1e-9), d)) == [(a, b)]
+    assert disc.chords(at(y), d, -2.0, 2.0, probe=(at(1.0 + 1e-9), d)) == []
