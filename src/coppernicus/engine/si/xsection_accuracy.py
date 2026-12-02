@@ -35,11 +35,14 @@ Method.
   within ½(δC + δC0) to first order. δ of a matrix change ΔC is the largest |vᵀΔCv| / vᵀCv over every
   v: the largest |generalized eigenvalue| of ΔC against C, which covers every mode of a coupled group
   (even and odd alike). C and L on their own can err by up to δC and δC0, reported separately.
-- Discretisation error: the larger of ½(δC + δC0) of the Richardson corrections (finest mesh →
-  extrapolated: the finest mesh's estimated error) and the level floor, ½(max d_C + max d_C0) of the
-  changes between successive levels (safety factor 1; Task 0.3b review ruling (b)). In the asymptotic
-  range the floor sets it, about 2^p·(2^p − 1) times the correction: a deliberately conservative
-  estimate of the extrapolated values' error, which survives levels that are not asymptotic.
+- Discretisation error: ½(δC + δC0) of the Richardson corrections, finest mesh → extrapolated: the
+  finest mesh's estimated error, in the asymptotic range an upper estimate of the extrapolated values'
+  error (conservative). A matrix whose order was not measured (two levels, identical or non-monotone
+  levels) or was measured and clipped (at 0.5 or 2) contributes instead the larger of its correction
+  and its largest change between successive levels, d (the level floor, safety factor 1; Task 0.3b
+  review ruling (b), narrowed to those cases): there the correction rests on an order the levels do not
+  confirm. A measured, unclipped order keeps the Richardson correction (the floor would be about
+  2^p·(2^p − 1) times it).
 - Reliability: the estimate is reliable only when both orders were measured on three distinct levels
   and are not below the floor 0.5, and the reference is not weak. Otherwise (two levels; levels not
   monotone and convergent; identical levels, i.e. a size field that does not refine the mesh where the
@@ -117,10 +120,11 @@ DEFAULT_DECLARED_ORDER = 1.0
 #: order is used, and the estimate is not reliable.
 ORDER_FLOOR = 0.5
 ORDER_CEILING = P1_ORDER_RANGE[1]
-#: The discretisation estimate is never below this factor × the largest change between successive mesh
-#: levels, ½(max d_C + max d_C0) (ruling (b) of the Task 0.3b review; a safety factor of 1). In the
-#: asymptotic range this floor, not the Richardson correction, sets the estimate: it is the coarse pair's
-#: change, ~2^p·(2^p − 1) times the correction (about 9× at p 1.8).
+#: The level floor's safety factor: a matrix whose order was not measured (two levels, identical or non-
+#: monotone levels) or was measured and clipped (at the floor or the ceiling) contributes no less than this
+#: factor × its largest change between successive mesh levels (Task 0.3b review ruling (b), narrowed to
+#: those cases). A measured, unclipped order keeps the Richardson correction: the floor there would be
+#: ~2^p·(2^p − 1) times it (about 9× at p 1.8) on levels whose behaviour the measurement confirms.
 LEVEL_FLOOR_FACTOR = 1.0
 #: Successive levels whose matrices differ by less than this (relative, every excitation) count as the
 #: same: the size field did not refine the mesh where the field is, so they say nothing about the error.
@@ -337,6 +341,23 @@ def richardson(values: Sequence[np.ndarray], *, declared_order: float = DEFAULT_
                               correction_pct=100.0 * corr,
                               level_changes_pct=tuple(float(100.0 * d) for d in changes),
                               reliable=reliable, warnings=tuple(warnings))
+
+
+def _order_trusted(e: Extrapolation) -> bool:
+    """The order was measured on three distinct, monotone, convergent levels and used unclipped."""
+    return e.reliable and e.order_source == ORDER_MEASURED and e.order == e.measured_order
+
+
+def discretisation_error_pct(c_info: Extrapolation, c0_info: Extrapolation) -> float:
+    """The discretisation error of the impedance and the delay (%): ½ of the per-matrix parts of C and C0.
+    A matrix's part is its Richardson correction when its order is trusted (measured on three distinct
+    levels and used unclipped), else the larger of the correction and :data:`LEVEL_FLOOR_FACTOR` × its
+    largest change between successive levels (the level floor)."""
+    def part(e: Extrapolation) -> float:
+        if _order_trusted(e):
+            return e.correction_pct
+        return max(e.correction_pct, LEVEL_FLOOR_FACTOR * max(e.level_changes_pct, default=0.0))
+    return 0.5 * (part(c_info) + part(c0_info))
 
 
 # ---- the enlarged domain ----------------------------------------------------------------------------------
@@ -591,9 +612,7 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
                          delta_c0_pct=100.0 * d_c0, delta_c_self_pct=tuple(float(100.0 * x) for x in d_self),
                          box_charge_share=tuple(float(x) for x in share), truncation_error_pct=trunc,
                          **second)
-    richardson_pct = 0.5 * (c_info.correction_pct + c0_info.correction_pct)
-    level_floor = LEVEL_FLOOR_FACTOR * 0.5 * (max(c_info.level_changes_pct) + max(c0_info.level_changes_pct))
-    disc = max(richardson_pct, level_floor)
+    disc = discretisation_error_pct(c_info, c0_info)
     estimate = disc + trunc
     reliable = c_info.reliable and c0_info.reliable and not weak
 
@@ -648,10 +667,12 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
         "error estimate: of the impedance and delay of every mode, to first order ½(δC + δC0), δ the "
         "largest relative change over every excitation (generalized eigenvalues); C or L alone may err "
         "by up to δC or δC0 (reported per matrix)",
-        "discretisation error = the larger of ½(δC + δC0) of the Richardson correction finest → "
-        f"extrapolated and {LEVEL_FLOOR_FACTOR:g} × ½(max δC + max δC0) of the changes between successive "
-        "mesh levels (the level floor; it sets the estimate in the asymptotic range: conservative for the "
-        "extrapolated values)",
+        "discretisation error = ½(δC + δC0) of the Richardson corrections finest → extrapolated (the "
+        "finest mesh's estimated error: conservative for the extrapolated values); a matrix whose order "
+        f"was not measured or was clipped contributes at least {LEVEL_FLOOR_FACTOR:g} × its largest change "
+        "between successive mesh levels (the level floor)"
+        + "".join(f"; {w}: level floor applied" for w, e in (("C", c_info), ("C0", c0_info))
+                  if not _order_trusted(e)),
         f"domain check: box clearance to the signal copper ×{BOX_FACTOR:g}; copper drawn beyond the box kept "
         "as drawn; reference copper and dielectric bands ending on the box wall continued straight to the "
         "new wall, bands outside the box dropped; solved on the 2h level's mesh settings",

@@ -51,6 +51,7 @@ from coppernicus.engine.si.xsection import (
 )
 from coppernicus.engine.si.xsection_accuracy import (
     ErrorControl,
+    discretisation_error_pct,
     enlarged,
     extract,
     pair_modes,
@@ -299,7 +300,8 @@ def test_estimate_above_target_is_returned_with_a_warning():
 
 
 def _level_floor_pct(ex) -> float:
-    """½(max level change of C + max level change of C0): ruling (b)'s floor, safety factor 1."""
+    """½(max level change of C + max level change of C0): the level floor, safety factor 1 (applied to
+    an order that was not measured, or measured and clipped: ruling (b) as narrowed)."""
     return 0.5 * (max(ex.c_extrapolation.level_changes_pct) + max(ex.c0_extrapolation.level_changes_pct))
 
 
@@ -307,12 +309,11 @@ def test_default_extraction_reports_its_parts():
     ex = extract(_finite_microstrip(DomainBox(-4.0, 4.0, -PLANE_T_MM, 4.0)))
     print("default microstrip: estimate", ex.error_estimate_pct, "discretisation",
           ex.discretisation_error_pct, "truncation", ex.truncation_error_pct, "domain", ex.domain)
-    assert ex.estimate_reliable and ex.target_error_pct == 0.5
-    assert ex.within_target == (ex.error_estimate_pct <= ex.target_error_pct)
+    assert ex.estimate_reliable and ex.within_target and ex.error_estimate_pct <= ex.target_error_pct == 0.5
     assert ex.error_estimate_pct == pytest.approx(ex.discretisation_error_pct + ex.truncation_error_pct,
                                                   rel=1e-12)
     richardson_pct = 0.5 * (ex.c_extrapolation.correction_pct + ex.c0_extrapolation.correction_pct)
-    assert ex.discretisation_error_pct == pytest.approx(max(richardson_pct, _level_floor_pct(ex)), rel=1e-12)
+    assert ex.discretisation_error_pct == pytest.approx(richardson_pct, rel=1e-12)    # measured: no floor
     assert ex.box_delta_pct == pytest.approx(0.5 * (ex.domain.delta_c_pct + ex.domain.delta_c0_pct),
                                              rel=1e-12)
     assert ex.domain.box_2 is None and ex.box_check_2 is None       # the first doubling is within target
@@ -402,15 +403,35 @@ def test_error_estimate_is_honest_on_a_coarse_cohn_mesh():
             assert ex.error_estimate_pct >= 0.5 * true_pct, label
 
 
-@pytest.mark.parametrize("label", ("cohn single w 0.2", "microstrip pair", "coarse microstrip"))
-def test_discretisation_estimate_is_never_below_the_level_differences(label):
-    """Ruling (b): the discretisation estimate is never below max(|d1|, |d2|), safety factor 1."""
+@pytest.mark.parametrize("label", ("cohn single w 0.2", "microstrip pair"))
+def test_measured_order_uses_the_richardson_correction(label):
+    """Ruling (b) narrowed: an order measured on three distinct levels and used unclipped gives the
+    Richardson correction, with no level floor."""
     sec = {"cohn single w 0.2": _cohn_single(0.2),
-           "microstrip pair": _open_microstrip((("P", -0.45, -0.15), ("N", 0.15, 0.45))),
-           "coarse microstrip": _finite_microstrip(DomainBox(-3.0, 3.0, -PLANE_T_MM, 3.0))}[label]
-    settings = MeshSettings(h_near_mm=0.02, grading=0.4, h_far_mm=0.6) if label.startswith("coarse") else None
-    ex = extract(sec, settings)
-    assert ex.discretisation_error_pct >= _level_floor_pct(ex) * (1 - 1e-12) > 0
+           "microstrip pair": _open_microstrip((("P", -0.45, -0.15), ("N", 0.15, 0.45)))}[label]
+    ex = extract(sec)
+    for e in (ex.c_extrapolation, ex.c0_extrapolation):
+        assert e.reliable and e.order == e.measured_order
+    richardson_pct = 0.5 * (ex.c_extrapolation.correction_pct + ex.c0_extrapolation.correction_pct)
+    assert ex.discretisation_error_pct == pytest.approx(richardson_pct, rel=1e-12)
+    assert discretisation_error_pct(ex.c_extrapolation, ex.c0_extrapolation) == ex.discretisation_error_pct
+
+
+def test_untrusted_orders_are_floored_by_the_level_changes():
+    """Ruling (b) narrowed: an order not measured (two levels, identical or non-monotone levels) or
+    measured and clipped (at 0.5 or 2) gives max(correction, max level change), per matrix."""
+    trusted = richardson([np.array([[1.0 + 0.1 * h ** 1.5]]) for h in (4.0, 2.0, 1.0)])[1]
+    cases = {"clipped at 2": [1.0, 1.2, 1.2001], "non-monotone": [1.0, 1.2, 1.1999],
+             "floored at 0.5": [1.0 + 0.1 * h ** 0.3 for h in (4.0, 2.0, 1.0)], "two levels": [1.0, 1.2]}
+    for label, vals in cases.items():
+        info = richardson([np.array([[v]]) for v in vals])[1]
+        floored = max(info.correction_pct, max(info.level_changes_pct))
+        print(f"{label}: correction {info.correction_pct:.4g} %, level floor "
+              f"{max(info.level_changes_pct):.4g} %")
+        assert discretisation_error_pct(info, info) == pytest.approx(floored, rel=1e-12), label
+        assert discretisation_error_pct(info, trusted) == pytest.approx(
+            0.5 * (floored + trusted.correction_pct), rel=1e-12), label
+    assert discretisation_error_pct(trusted, trusted) == pytest.approx(trusted.correction_pct, rel=1e-12)
 
 
 def _over_narrow_plane(height_mm: float, clearance_mm: float, eps_r: Optional[float]) -> CrossSection:
