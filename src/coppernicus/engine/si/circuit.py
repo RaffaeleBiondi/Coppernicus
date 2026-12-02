@@ -18,11 +18,13 @@ Source waveforms (:class:`Dc`, :class:`Step`, :class:`Pulse`, :class:`Pwl`) foll
 definitions of SPICE's independent sources (ngspice User's Manual, "Independent Sources for Voltage
 or Current"), with one stated choice for ideal (zero-time) jumps: a waveform is LEFT-continuous at
 a jump, i.e. at the jump time it still has the value before the jump (a :class:`Step` with
-``rise_s = 0`` has value ``v0`` at ``t0_s`` and ``v1`` after it). The engine's operating point at
-t = 0 therefore sees the value before a jump at t = 0. Waveform levels carry the unit of the
-source that uses them (V for :class:`VoltageSource`, A for :class:`CurrentSource`); times are in s.
-Each waveform gives its values at given times (``at``) and its breakpoints (value or slope
-discontinuities, ``breakpoints_s``), where the engine damps with backward-Euler steps.
+``rise_s = 0`` has the value ``level0`` at ``t0_s`` and ``level1`` after it). The engine's operating
+point at t = 0 therefore sees the value before a jump at t = 0. Waveform levels are in the unit of
+the source that uses them (V for :class:`VoltageSource`, A for :class:`CurrentSource`; their names
+carry no unit because the shape is shared, a recorded exception to the units-in-names rule);
+times are in s. Each waveform gives its values at given times (``at``) and its value jumps
+(``jumps_s``: ideal steps and edges, a PWL's two points at one time), where the engine damps with
+backward-Euler steps; slope changes (ramp corners, PWL points) are not jumps.
 
 Element protocol (how later tasks add element types, e.g. ``TLine`` in 0.1b): an element is any
 object with ``name`` (unique in the circuit), ``terminals()`` (node names), ``dc_edges()`` (node
@@ -79,63 +81,67 @@ def _finite_field(value, field: str) -> List[str]:
 
 
 # ------------------------------------------------------------------------------------- waveforms
+#
+# Levels (``level``, ``level0``/``level1``, ``level1``/``level2``, ``levels``) are in the unit of the
+# source that uses the waveform: V for a VoltageSource, A for a CurrentSource. Their names carry no
+# unit because one shape serves both (a recorded exception to the units-in-names rule).
 
 @dataclass(frozen=True)
 class Dc:
-    """A constant ``value`` (V or A, the unit of the source using it)."""
+    """A constant ``level`` (V for a voltage source, A for a current source)."""
 
-    value: float
+    level: float
 
     def at(self, t_s) -> np.ndarray:
-        return np.full(np.shape(t_s), float(self.value))
+        return np.full(np.shape(t_s), float(self.level))
 
-    def breakpoints_s(self, stop_s: float) -> List[float]:
+    def jumps_s(self, stop_s: float) -> List[float]:
         return []
 
     def problems(self) -> List[str]:
-        return _finite_field(self.value, "value")
+        return _finite_field(self.level, "level")
 
 
 @dataclass(frozen=True)
 class Step:
-    """``v0`` until ``t0_s``, then a linear ramp to ``v1`` over ``rise_s`` (the 0–100 % rise time;
-    0 = ideal step, left-continuous: the value at ``t0_s`` is ``v0``), then ``v1``."""
+    """``level0`` until ``t0_s``, then a linear ramp to ``level1`` over ``rise_s`` (the 0–100 % rise
+    time), then ``level1``. ``rise_s = 0`` is an ideal step, a value jump, left-continuous (the value
+    at ``t0_s`` is ``level0``). Levels in V for a voltage source, A for a current source."""
 
-    v0: float
-    v1: float
+    level0: float
+    level1: float
     t0_s: float = 0.0
     rise_s: float = 0.0
 
     def at(self, t_s) -> np.ndarray:
         t = np.asarray(t_s, dtype=float)
-        out = np.full(t.shape, float(self.v0))
+        out = np.full(t.shape, float(self.level0))
         if self.rise_s > 0.0:
             ramp = (t > self.t0_s) & (t < self.t0_s + self.rise_s)
-            out[ramp] = self.v0 + (self.v1 - self.v0) * (t[ramp] - self.t0_s) / self.rise_s
-            out[t >= self.t0_s + self.rise_s] = self.v1
+            out[ramp] = self.level0 + (self.level1 - self.level0) * (t[ramp] - self.t0_s) / self.rise_s
+            out[t >= self.t0_s + self.rise_s] = self.level1
         else:
-            out[t > self.t0_s] = self.v1
+            out[t > self.t0_s] = self.level1
         return out
 
-    def breakpoints_s(self, stop_s: float) -> List[float]:
-        corners = [self.t0_s] if self.rise_s == 0.0 else [self.t0_s, self.t0_s + self.rise_s]
-        changing_at_0 = self.t0_s < 0.0 < self.t0_s + self.rise_s
-        return _breakpoints(corners, stop_s, changing_at_0)
+    def jumps_s(self, stop_s: float) -> List[float]:
+        jump = self.rise_s == 0.0 and self.level0 != self.level1
+        return _in_run([self.t0_s] if jump else [], stop_s)
 
     def problems(self) -> List[str]:
-        return (_finite_field(self.v0, "v0") + _finite_field(self.v1, "v1")
+        return (_finite_field(self.level0, "level0") + _finite_field(self.level1, "level1")
                 + _finite_field(self.t0_s, "t0_s") + _nonnegative(self.rise_s, "rise_s"))
 
 
 @dataclass(frozen=True)
 class Pulse:
-    """SPICE PULSE: ``v1`` until ``delay_s``; then per period a linear rise to ``v2`` over
-    ``rise_s``, ``v2`` for ``width_s``, a linear fall to ``v1`` over ``fall_s``, ``v1`` until the
-    period ends. ``period_s`` None = a single pulse. Zero rise/fall times are ideal, left-continuous
-    jumps."""
+    """SPICE PULSE: ``level1`` until ``delay_s``; then per period a linear rise to ``level2`` over
+    ``rise_s``, ``level2`` for ``width_s``, a linear fall to ``level1`` over ``fall_s``, ``level1``
+    until the period ends. ``period_s`` None = a single pulse. A zero rise or fall time is a value
+    jump, left-continuous. Levels in V for a voltage source, A for a current source."""
 
-    v1: float
-    v2: float
+    level1: float
+    level2: float
     delay_s: float
     rise_s: float
     fall_s: float
@@ -150,32 +156,30 @@ class Pulse:
             phase = np.where(tt > 0, tt - np.floor(tt / self.period_s) * self.period_s, tt)
         r, w, f = self.rise_s, self.width_s, self.fall_s
         on = (tt > 0) & (phase > 0)
-        out = np.full(t.shape, float(self.v1))
+        out = np.full(t.shape, float(self.level1))
         if r > 0:
             m = on & (phase < r)
-            out[m] = self.v1 + (self.v2 - self.v1) * phase[m] / r
-        out[on & (phase >= r) & (phase <= r + w)] = self.v2
+            out[m] = self.level1 + (self.level2 - self.level1) * phase[m] / r
+        out[on & (phase >= r) & (phase <= r + w)] = self.level2
         if f > 0:
             m = on & (phase > r + w) & (phase < r + w + f)
-            out[m] = self.v2 + (self.v1 - self.v2) * (phase[m] - r - w) / f
+            out[m] = self.level2 + (self.level1 - self.level2) * (phase[m] - r - w) / f
         return out
 
-    def breakpoints_s(self, stop_s: float) -> List[float]:
-        r, w, f = self.rise_s, self.width_s, self.fall_s
-        offsets = np.array([0.0, r, r + w, r + w + f])
+    def jumps_s(self, stop_s: float) -> List[float]:
+        offsets = ([0.0] if self.rise_s == 0.0 else []) + (
+            [self.rise_s + self.width_s] if self.fall_s == 0.0 else [])
+        if not offsets or self.level1 == self.level2:
+            return []
         if self.period_s is None:
             starts = np.array([self.delay_s])
         else:
             n = max(0, int(math.ceil((stop_s - self.delay_s) / self.period_s)) + 1)
             starts = self.delay_s + self.period_s * np.arange(n)
-        corners = (starts[:, None] + offsets[None, :]).ravel().tolist()
-        tt = -self.delay_s                                   # the phase at t = 0
-        p = tt if self.period_s is None or tt <= 0 else tt - math.floor(tt / self.period_s) * self.period_s
-        changing = tt > 0 and ((0 < p < r) or (r + w < p < r + w + f))
-        return _breakpoints(corners, stop_s, changing)
+        return _in_run((starts[:, None] + np.array(offsets)[None, :]).ravel().tolist(), stop_s)
 
     def problems(self) -> List[str]:
-        out = (_finite_field(self.v1, "v1") + _finite_field(self.v2, "v2")
+        out = (_finite_field(self.level1, "level1") + _finite_field(self.level2, "level2")
                + _finite_field(self.delay_s, "delay_s") + _nonnegative(self.rise_s, "rise_s")
                + _nonnegative(self.fall_s, "fall_s") + _nonnegative(self.width_s, "width_s"))
         if self.period_s is not None:
@@ -187,49 +191,56 @@ class Pulse:
 
 @dataclass(frozen=True)
 class Pwl:
-    """Piecewise-linear through (``times_s[k]``, ``values[k]``), times strictly increasing; the
-    first value before the first point, the last value after the last point."""
+    """Piecewise-linear through (``times_s[k]``, ``levels[k]``): ``levels[0]`` before the first
+    point, ``levels[-1]`` after the last. Times non-decreasing; two points at the same time are a
+    value jump, left-continuous (the first of the two holds at that time); three are refused.
+    Levels in V for a voltage source, A for a current source."""
 
     times_s: Tuple[float, ...]
-    values: Tuple[float, ...]
+    levels: Tuple[float, ...]
 
     def __post_init__(self):
         object.__setattr__(self, "times_s", tuple(float(x) for x in self.times_s))
-        object.__setattr__(self, "values", tuple(float(x) for x in self.values))
+        object.__setattr__(self, "levels", tuple(float(x) for x in self.levels))
 
     def at(self, t_s) -> np.ndarray:
-        return np.interp(np.asarray(t_s, dtype=float), self.times_s, self.values)
+        t = np.asarray(t_s, dtype=float)
+        flat = t.ravel()
+        ts, ls = np.array(self.times_s), np.array(self.levels)
+        idx = np.searchsorted(ts, flat, side="left")       # first point at or after t
+        out = np.empty(flat.shape)
+        lo, hi = idx == 0, idx == len(ts)
+        out[lo], out[hi] = ls[0], ls[-1]
+        mid = ~(lo | hi)
+        i = idx[mid]                                        # ts[i-1] < t <= ts[i], so ts[i-1] < ts[i]
+        out[mid] = ls[i - 1] + (ls[i] - ls[i - 1]) * (flat[mid] - ts[i - 1]) / (ts[i] - ts[i - 1])
+        return out.reshape(t.shape)
 
-    def breakpoints_s(self, stop_s: float) -> List[float]:
-        ts, vs = self.times_s, self.values
-        changing = False
-        for k in range(len(ts) - 1):
-            if ts[k] < 0.0 < ts[k + 1]:
-                changing = vs[k] != vs[k + 1]
-        return _breakpoints(list(ts), stop_s, changing)
+    def jumps_s(self, stop_s: float) -> List[float]:
+        ts, ls = self.times_s, self.levels
+        return _in_run([ts[k] for k in range(len(ts) - 1) if ts[k] == ts[k + 1] and ls[k] != ls[k + 1]],
+                       stop_s)
 
     def problems(self) -> List[str]:
-        ts, vs = self.times_s, self.values
-        if len(ts) != len(vs) or len(ts) < 2:
-            return [f"needs at least 2 points and as many values as times (got {len(ts)} times, "
-                    f"{len(vs)} values)"]
-        if not all(_finite(x) for x in ts + vs):
-            return ["times_s and values must be finite"]
-        if any(b <= a for a, b in zip(ts, ts[1:])):
-            return ["times_s must be strictly increasing"]
+        ts, ls = self.times_s, self.levels
+        if len(ts) != len(ls) or len(ts) < 2:
+            return [f"needs at least 2 points and as many levels as times (got {len(ts)} times, "
+                    f"{len(ls)} levels)"]
+        if not all(_finite(x) for x in ts + ls):
+            return ["times_s and levels must be finite"]
+        if any(b < a for a, b in zip(ts, ts[1:])):
+            return ["times_s must be non-decreasing"]
+        if any(a == c for a, c in zip(ts, ts[2:])):
+            return ["times_s has three points at the same time (a jump takes exactly two)"]
         return []
 
 
 Waveform = Union[Dc, Step, Pulse, Pwl]
 
 
-def _breakpoints(corners: Iterable[float], stop_s: float, changing_at_0: bool) -> List[float]:
-    """The corners in [0, stop_s), plus 0 when the waveform is already changing just after t = 0
-    (a ramp in progress: the operating point at rest is then a discontinuity in slope)."""
-    pts = {float(c) for c in corners if 0.0 <= c < stop_s}
-    if changing_at_0:
-        pts.add(0.0)
-    return sorted(pts)
+def _in_run(times: Iterable[float], stop_s: float) -> List[float]:
+    """The times in [0, stop_s), sorted, without repeats."""
+    return sorted({float(t) for t in times if 0.0 <= t < stop_s})
 
 
 def _as_waveform(wave) -> Waveform:
@@ -307,7 +318,7 @@ class Inductor:
 
 @dataclass(frozen=True)
 class VoltageSource:
-    """v(p) − v(n) = wave(t) in V; a number is a :class:`Dc` value."""
+    """v(p) − v(n) = wave(t): the waveform's levels are in V. A number is a :class:`Dc` level."""
 
     name: str
     p: str
@@ -329,7 +340,8 @@ class VoltageSource:
 
 @dataclass(frozen=True)
 class CurrentSource:
-    """wave(t) in A, flowing from ``p`` through the source to ``n`` (into node ``n``)."""
+    """The current wave(t), flowing from ``p`` through the source to ``n`` (into node ``n``): the
+    waveform's levels are in A. A number is a :class:`Dc` level."""
 
     name: str
     p: str

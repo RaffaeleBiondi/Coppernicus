@@ -33,19 +33,28 @@ that alternates in sign ("trapezoidal ringing").
 
 Backward-Euler policy (a declared numerical choice; coordinator ruling 2026-12-02)
 -------------------------------------------------------------------------------
-BE damps at discontinuities only, as SPICE resets its integration order at breakpoints and EMTP's
-critical damping adjustment takes BE half steps after switchings (Marti & Lin, IEEE Trans. Power
-Systems 4(2), 1989):
+BE damps at value discontinuities only, as SPICE resets its integration order at breakpoints and
+EMTP's critical damping adjustment takes BE half steps after switchings (Marti & Lin, IEEE Trans.
+Power Systems 4(2), 1989):
 
-* A breakpoint is a time where a source's value or slope is discontinuous (each waveform lists
-  them; devices may add their own). The interval (t_k, t_k+1] with t_k <= t_b < t_k+1 is
-  integrated by :data:`BE_SUBSTEPS` = 16 backward-Euler sub-steps of h/16 instead of one
-  trapezoidal step; when t_b is not on the grid (more than 1e-9·h after t_k) the next interval is
-  too, so a jump near an interval's end still gets 16 damping sub-steps.
-* t = 0 is a breakpoint only when a source is discontinuous there (a corner at 0, or a ramp
-  already in progress at 0). Otherwise the run starts trapezoidal from the initial operating
-  point, which is a consistent state: it gives every capacitor's current and every inductor's
-  voltage, the history the trapezoidal rule needs. Limitation: initial conditions (``v0_v``,
+* A jump is a time where a source's VALUE is discontinuous: an ideal step or pulse edge (zero
+  rise or fall time), a PWL with two points at one time (each waveform lists its own; devices may
+  add theirs). The interval (t_k, t_k+1] with t_k <= t_j < t_k+1 is integrated by
+  :data:`BE_SUBSTEPS` = 16 backward-Euler sub-steps of h/16 instead of one trapezoidal step; when
+  t_j is not on the grid (more than 1e-9·h after t_k) the next interval is too, so a jump near an
+  interval's end still gets 16 damping sub-steps.
+* Slope changes (ramp corners, every PWL point, finite-rise edges) are NOT damped: the trapezoidal
+  rule integrates through them (coordinator ruling 2026-12-02), at the grid times (no step is moved
+  onto a corner, which would need another factorized matrix). A corner between grid points makes
+  that step's local error O(h²) instead of O(h³); with a fixed number of corners the run stays
+  second order, and a dense table (an IBIS waveform) costs no extra solves and keeps the
+  trapezoidal rule's accuracy. Limitation: in a stiff path (h/τ > 2) the jump in slope leaves an
+  undamped alternation of the size of the change in the stiff branch's current, decaying by
+  |(2 − h/τ)/(2 + h/τ)| per step: a 1 V ramp over 100 ps through 1 mΩ into 10 pF at h = 1 ps
+  (C·Δ(dv/dt) = 0.1 A) shows ±0.09 A after its end corner, decaying ×0.96 per step.
+* t = 0 gets BE only when a source jumps there. Otherwise the run starts trapezoidal from the
+  initial operating point, which is a consistent state: it gives every capacitor's current and
+  every inductor's voltage, the history the trapezoidal rule needs. Limitation: initial conditions (``v0_v``,
   ``i0_a``) can put energy in a mode that is not at rest; such a start gets no BE damping (BE
   would dissipate a lossless network's energy), so a mode with h/τ > 2 excited by them alternates
   in sign as it decays (1 V on 10 pF through 1 mΩ at h = 1 ps: factor −0.961 per step). The
@@ -94,8 +103,8 @@ so per-step work is vectorised per type and never one Python call per element. A
 * ``stamp_dc(a, b)``: the operating-point equations (a lossless line is a short at DC; a nonlinear
   table its DC form);
 * ``excitations()``: known time functions entering the right-hand side (rows, coefficients,
-  waveform), sampled by the engine at every solve time; ``breakpoints_s(stop_s)``: extra
-  discontinuity times (a time-scaled IBIS table k(t) lists its edge starts, not every sample);
+  waveform), sampled by the engine at every solve time; ``jumps_s(stop_s)``: extra times where a
+  value the device imposes jumps (none for a continuous time-scaled IBIS table k(t));
 * ``rhs(b, t_s, kind)`` and ``commit(x, t_s, on_grid)`` for history that is not a linear map of the
   previous solution (``has_step_hooks = True``): ``rhs`` adds the step's history terms for the solve
   at ``t_s``, which is a grid time or a BE sub-step time BETWEEN grid points; ``commit`` follows every
@@ -143,7 +152,7 @@ from coppernicus.engine.si.circuit import (
 from coppernicus.engine.solve import Cancelled
 
 BE_SUBSTEPS = 16          # backward-Euler sub-steps of h/16 per BE interval (module docstring)
-GRID_TOL = 1e-9           # a breakpoint within GRID_TOL·h after a grid time is on the grid
+GRID_TOL = 1e-9           # a jump within GRID_TOL·h after a grid time is on the grid
 
 
 @dataclass(frozen=True)
@@ -221,7 +230,7 @@ class Device:
     def excitations(self) -> List[Excitation]:
         return []
 
-    def breakpoints_s(self, stop_s: float) -> List[float]:
+    def jumps_s(self, stop_s: float) -> List[float]:
         return []
 
     def dc_paths(self) -> List[DcPath]:
@@ -414,9 +423,9 @@ class TransientResult:
     """Waveforms on the grid ``times_s`` (k·h): ``node_voltages_v`` per probe, ``source_currents_a``
     per source (SPICE sign: positive into the + terminal through the source; a current source's is
     its waveform). Run facts: ``step_s`` h, ``end_s`` the last time, ``be_substeps``,
-    ``be_intervals`` (intervals integrated by BE), ``breakpoints_s`` (the sources' breakpoints in
-    the run), ``n_factorizations`` (LU factorizations, the operating point included), ``n_solves``
-    (time-step solves); ``assumptions`` and ``warnings`` as data."""
+    ``be_intervals`` (intervals integrated by BE), ``jumps_s`` (the value jumps in the run),
+    ``n_factorizations`` (LU factorizations, the operating point included), ``n_solves`` (time-step
+    solves); ``assumptions`` and ``warnings`` as data."""
 
     times_s: np.ndarray
     node_voltages_v: Dict[str, np.ndarray]
@@ -425,7 +434,7 @@ class TransientResult:
     end_s: float
     be_substeps: int
     be_intervals: int
-    breakpoints_s: Tuple[float, ...]
+    jumps_s: Tuple[float, ...]
     n_factorizations: int
     n_solves: int
     assumptions: List[str] = field(default_factory=list)
@@ -460,11 +469,11 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     excitations = [x for d in devices for x in d.excitations()]
     b_src = _excitation_matrix(excitations, n)
 
-    # ---- breakpoints and the step schedule
-    bps = {t for x in excitations for t in x.wave.breakpoints_s(end)}
-    bps |= {t for d in devices for t in d.breakpoints_s(end) if 0.0 <= t < end}
-    breakpoints = tuple(sorted(bps))
-    be = _be_intervals(breakpoints, h, n_steps) if m > 0 else np.zeros(n_steps, dtype=bool)
+    # ---- value jumps and the step schedule
+    found = {t for x in excitations for t in x.wave.jumps_s(end)}
+    found |= {t for d in devices for t in d.jumps_s(end) if 0.0 <= t < end}
+    jumps = tuple(sorted(found))
+    be = _be_intervals(jumps, h, n_steps) if m > 0 else np.zeros(n_steps, dtype=bool)
     counts = np.where(be, m, 1)
     interval = np.repeat(np.arange(n_steps), counts)
     j = np.arange(int(counts.sum())) - np.repeat(np.cumsum(counts) - counts, counts)
@@ -562,9 +571,9 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
         "initial state: the DC operating point at t = 0 (capacitors open, inductors short, every "
         "source at its t = 0 value; at a jump the value before it)",
         f"integration: trapezoidal at the fixed step h = {h:.6g} s; backward-Euler damping by "
-        f"{m} sub-steps of h/{m} over each interval containing a source breakpoint (and the next "
-        f"one when the breakpoint is off the grid): {n_be} interval(s); t = 0 counts only when a "
-        f"source is discontinuous there" if m > 0 else
+        f"{m} sub-steps of h/{m} over each interval containing a source value jump (and the next "
+        f"one when the jump is off the grid): {n_be} interval(s); slope changes (ramp corners, PWL "
+        f"points) are integrated by the trapezoidal rule, undamped, at the grid times" if m > 0 else
         f"integration: trapezoidal at the fixed step h = {h:.6g} s, backward-Euler damping off",
         "source waveforms sampled at the solve times; ideal jumps are left-continuous",
     ]
@@ -585,7 +594,7 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
                         "after discontinuities is not damped")
     return TransientResult(
         times_s=times, node_voltages_v=volts, source_currents_a=currents, step_s=h, end_s=end,
-        be_substeps=m, be_intervals=n_be, breakpoints_s=breakpoints, n_factorizations=n_fact,
+        be_substeps=m, be_intervals=n_be, jumps_s=jumps, n_factorizations=n_fact,
         n_solves=p, assumptions=assumptions, warnings=warnings)
 
 
@@ -632,12 +641,12 @@ def _excitation_matrix(excitations: List[Excitation], n: int) -> sp.csr_matrix:
                          shape=(n, len(excitations))).tocsr()
 
 
-def _be_intervals(breakpoints: Sequence[float], h: float, n_steps: int) -> np.ndarray:
-    """Intervals k (t_k, t_k+1] integrated by BE: the one with t_k <= t_b < t_k+1 for each breakpoint,
+def _be_intervals(jumps: Sequence[float], h: float, n_steps: int) -> np.ndarray:
+    """Intervals k (t_k, t_k+1] integrated by BE: the one with t_k <= t_b < t_k+1 for each jump,
     and the next one when t_b is more than GRID_TOL·h after t_k. Grid times are k·h exactly as the
     sources are sampled, so the interval that sees a jump is the one marked."""
     be = np.zeros(n_steps, dtype=bool)
-    for tb in breakpoints:
+    for tb in jumps:
         if not 0.0 <= tb < n_steps * h:
             continue
         k = int(math.floor(tb / h))

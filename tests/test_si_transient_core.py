@@ -6,6 +6,10 @@ written in parallel by its own task):
 * RC charge, ideal step V at t = 0 into an uncharged C through R:
   v_C(t) = V (1 − e^(−t/RC)). Nilsson & Riedel, *Electric Circuits*, ch. 7 (step response of RC
   circuits).
+* RC driven by a linear ramp 0 → V over T_r (input u = a·t, a = V/T_r, then V), uncharged C:
+  v' = (u − v)/τ, τ = RC. For t <= T_r: particular solution a(t − τ), homogeneous C·e^(−t/τ),
+  v(0) = 0 gives v(t) = a (t − τ + τ e^(−t/τ)). For t >= T_r, by superposition of the ramp and the
+  ramp delayed by T_r with opposite sign: v(t) = V − (V τ/T_r)(e^(T_r/τ) − 1) e^(−t/τ).
 * Series RLC, ideal step V at t = 0, v_C(0) = 0, i(0) = 0, underdamped (α < ω0):
   v_C(t) = V [1 − e^(−αt) (cos ω_d t + (α/ω_d) sin ω_d t)], α = R/(2L), ω0² = 1/(LC),
   ω_d = √(ω0² − α²). Ibid., ch. 8 (step response of a series RLC circuit). Derivation: v_C'' +
@@ -269,7 +273,7 @@ def test_other_build_errors():
         Circuit(nodes=["a"], elements=[Resistor("R1", "a", "a", 1.0), Resistor("R2", "a", "0", 1.0)])
     with pytest.raises(CircuitError, match="'V1'.*rise_s"):
         Circuit(nodes=["a"], elements=[VoltageSource("V1", "a", "0", Step(0, 1, rise_s=-1e-12))])
-    with pytest.raises(CircuitError, match="'V1'.*increasing"):
+    with pytest.raises(CircuitError, match="'V1'.*non-decreasing"):
         Circuit(nodes=["a"], elements=[VoltageSource("V1", "a", "0", Pwl((0, 2e-9, 1e-9), (0, 1, 2)))])
     with pytest.raises(CircuitError, match="'V1'.*period_s"):
         Circuit(nodes=["a"], elements=[
@@ -328,6 +332,44 @@ def test_initial_conditions_exciting_a_stiff_mode_are_declared():
     assert any("initial conditions given" in w and "alternates" in w for w in res.warnings)
 
 
+# ------------------------------------------------------ slope changes: no BE, still second order
+
+def test_finite_rise_pwl_gets_no_be_and_rc_ramp_response_is_second_order():
+    """RC driven by a PWL ramp 0 → V over T_r = 0.1·RC (slope changes only, no value jump): no BE
+    sub-step anywhere, and the max error against the analytic ramp response halves twice per
+    halving of h (order 2 ± 0.2, as the RC gate)."""
+    t_r = 0.1 * RC_TAU
+    c = Circuit(nodes=["in", "out"], elements=[
+        VoltageSource("V1", "in", "0", Pwl((0.0, t_r), (0.0, RC_V))),
+        Resistor("R1", "in", "out", RC_R), Capacitor("C1", "out", "0", RC_C)], probes=["out"])
+
+    def exact(t):
+        a = RC_V / t_r
+        ramp = a * (t - RC_TAU + RC_TAU * np.exp(-t / RC_TAU))
+        after = RC_V - RC_V * RC_TAU / t_r * (np.exp(t_r / RC_TAU) - 1.0) * np.exp(-t / RC_TAU)
+        return np.where(t <= t_r, ramp, after)
+
+    errors = []
+    for k in range(4):
+        res = tr.simulate(c, step_s=RC_TAU / (100 * 2 ** k), stop_s=5 * RC_TAU)
+        assert res.be_intervals == 0 and res.jumps_s == ()
+        errors.append(float(np.max(np.abs(res.node_voltages_v["out"] - exact(res.times_s)))))
+    print(f"\nRC ramp (T_r = 0.1 RC) max abs error at h = RC/100 … /800: {errors}; "
+          f"orders {observed_orders(errors)}")
+    for order in observed_orders(errors):
+        assert abs(order - 2.0) <= 0.2
+
+
+def test_pwl_value_jump_is_left_continuous():
+    w = Pwl((0.0, 1e-9, 1e-9, 2e-9), (0.0, 1.0, 3.0, 3.0))
+    np.testing.assert_allclose(w.at(np.array([0.5e-9, 1e-9, 1.25e-9, 5e-9])), [0.5, 1.0, 3.0, 3.0],
+                               rtol=1e-9)
+    assert w.jumps_s(5e-9) == [1e-9]
+    with pytest.raises(CircuitError, match="'V1'.*three points"):
+        Circuit(nodes=["a"], elements=[
+            VoltageSource("V1", "a", "0", Pwl((0, 1e-9, 1e-9, 1e-9), (0, 1, 2, 3)))])
+
+
 # ------------------------------------------------------------------------ engine mechanics
 
 def test_lu_factored_once_per_matrix_and_be_schedule():
@@ -335,7 +377,7 @@ def test_lu_factored_once_per_matrix_and_be_schedule():
     assert res.n_factorizations == 3                      # operating point, trapezoidal, BE
     assert res.be_intervals == 1                          # the step at t = 0, on the grid
     assert res.n_solves == 499 + tr.BE_SUBSTEPS
-    assert res.breakpoints_s == (0.0,)
+    assert res.jumps_s == (0.0,)
     # an ideal step between grid points: BE over its interval and the next one
     c = Circuit(nodes=["in", "out"], elements=[
         VoltageSource("V1", "in", "0", Step(0.0, 1.0, t0_s=2.5e-12)),
@@ -368,7 +410,9 @@ def test_waveforms_through_a_resistive_divider():
     np.testing.assert_allclose(pulse.at(probe), [0, 0, 1, 2, 2, 1, 0, 1, 0], rtol=1e-9, atol=1e-9)
     np.testing.assert_allclose(pwl.at(np.array([0.0, 1e-9, 2.25e-9, 5e-9])),
                                [0, 0.5, 0.25, -0.5], rtol=1e-9, atol=1e-9)
-    assert pulse.breakpoints_s(4.9e-9) == pytest.approx([1e-9, 1.5e-9, 2.5e-9, 2.75e-9])
+    assert pulse.jumps_s(9e-9) == [] and pwl.jumps_s(9e-9) == []      # finite edges: no value jump
+    ideal = Pulse(0.0, 2.0, delay_s=1e-9, rise_s=0.0, fall_s=0.0, width_s=1e-9, period_s=4e-9)
+    assert ideal.jumps_s(9e-9) == pytest.approx([1e-9, 2e-9, 5e-9, 6e-9])
     # source current of the pulse source: −v/(R1 + R2), SPICE sign
     np.testing.assert_allclose(res.source_currents_a["VP"], -pulse.at(t) / 400.0, rtol=1e-9,
                                atol=1e-9 * 2.0 / 400.0)
@@ -449,7 +493,7 @@ class DelayedCopyDevice(tr.Device):
 
 def test_a_device_plugs_in_through_the_registry_and_reads_history_at_arbitrary_times():
     tr.register_device(DelayedCopy, DelayedCopyDevice)
-    src = Pwl((0.2e-9, 1.2e-9, 1.7e-9), (0.0, 1.0, 0.4))
+    src = Pwl((0.2e-9, 1.2e-9, 1.2e-9, 1.7e-9), (0.0, 1.0, 0.3, 0.8))   # a value jump at 1.2 ns
     delay = 0.333e-9                                      # not a multiple of h
     c = Circuit(nodes=["s", "d"], elements=[
         VoltageSource("V1", "s", "0", src), DelayedCopy("X1", "s", "d", delay, 1.0),
@@ -457,6 +501,6 @@ def test_a_device_plugs_in_through_the_registry_and_reads_history_at_arbitrary_t
     res = tr.simulate(c, step_s=10e-12, stop_s=3e-9)
     t = res.times_s
     np.testing.assert_allclose(res.node_voltages_v["d"], src.at(t - delay), rtol=1e-9, atol=1e-9)
-    assert res.be_intervals >= 3                          # the PWL corners: BE sub-steps ran
+    assert res.be_intervals >= 1                          # the PWL's jump: BE sub-steps ran
     called = np.array(DelayedCopyDevice.last.rhs_times) / 10e-12
     assert np.any(np.abs(called - np.round(called)) > 1e-3)   # history read between grid points
