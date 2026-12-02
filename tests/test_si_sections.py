@@ -250,15 +250,35 @@ def test_arcs_count_by_exact_length_and_join_the_straights_with_the_same_cut():
     assert not [i for i in cs.issues if i.kind == sec.TIGHT_ARC]
 
 
-def test_arcs_tighter_than_the_window_are_listed():
+def test_arcs_at_the_default_window():
+    """6 mm window, R = 5: on each arc the inner side stops at the arc's centre (tight_arc), so
+    arcs and straights have different cuts. The first arc's centre (S, R) is R - PLANE[1] = 10 mm
+    from the plane's edge y = PLANE[1]; its outer window (radius R + 6) meets that edge from angle
+    acos(10 / 11) on: a varying cut from the arc's start up to there. The second arc (centre
+    (S + 2R, S + R)) mirrors it against y = PLANE[3], PLANE[3] - (S + R) = 10 mm away, near its
+    end. The straights see the plane's edges parallel (constant cuts)."""
+    g = syn.Arcs
     cs = channel(syn.arcs_board(), ("U1", "1"), ("U2", "1"))
+    s, R, pad = g.STRAIGHT, g.R, g.PAD / 2
+    q = math.pi * R / 2
+    a1 = R * math.acos((R - g.PLANE[1]) / (R + WINDOW))
+    a2 = R * math.acos((g.PLANE[3] - (s + R)) / (R + WINDOW))
+    check(cs, [(pad, s, F_CU, True, False), (s, s + a1, F_CU, False, False),
+               (s + a1, s + q, F_CU, True, False), (s + q, 2 * s + q, F_CU, True, False),
+               (2 * s + q, 2 * s + 2 * q - a2, F_CU, True, False),
+               (2 * s + 2 * q - a2, 2 * s + 2 * q, F_CU, False, False),
+               (2 * s + 2 * q, 3 * s + 2 * q - pad, F_CU, True, False)])
+    assert [x.end.kind for x in cs.sections[:-1]] == ["joint", "cut", "joint", "joint", "cut", "joint"]
+    for arc in {p.edge for x in cs.sections for p in x.pieces if p.kind == "arc"}:
+        total = math.fsum(p.end_mm - p.start_mm for x in cs.sections for p in x.pieces if p.edge == arc)
+        assert abs(total - q) <= TOL
     tight = [i for i in cs.issues if i.kind == sec.TIGHT_ARC]
     assert len(tight) == 2
     conserved(cs)
-    for s in cs.sections:
-        if any(p.kind == "arc" for p in s.pieces):
-            lo, hi = s.cut.window_mm
-            assert min(-lo, hi) <= syn.Arcs.R + TOL
+    for x in cs.sections:
+        if any(p.kind == "arc" for p in x.pieces):
+            lo, hi = x.cut.window_mm
+            assert abs(min(-lo, hi) - R) <= TOL     # 1.2's circumcentre radius: 5 - 1e-15
 
 
 def test_no_reference_section_is_marked():
@@ -373,8 +393,7 @@ def test_sections_and_regions_tile_the_path_and_reverse_with_the_same_keys(make,
         assert abs(s.start_mm - (total - r.end_mm)) <= TOL and abs(s.end_mm - (total - r.start_mm)) <= TOL
         assert (s.layer, s.uniform, s.no_reference, s.width_mm) == (r.layer, r.uniform, r.no_reference,
                                                                      r.width_mm)
-        if s.uniform:
-            assert s.key == r.key
+        assert s.key == r.key
     assert [x.kinds for x in fwd.regions] == [x.kinds for x in reversed(rev.regions)]
 
 
@@ -387,6 +406,17 @@ def test_every_cut_is_valid_0_3a_input(make, net, a, b, window, refs):
         assert xs.conductors[0].role == "signal" and xs.conductors[0].net == net
         assert key == cut.key
     assert set(cs.cuts) == {s.key for s in cs.sections}
+
+
+@pytest.mark.parametrize("make, net, a, b, window, refs", ALL)
+def test_every_distinct_cut_solves(make, net, a, b, window, refs):
+    """0.3a validates on solve: every distinct cut (uniform or not) of every gate board."""
+    _needs_rust()
+    from coppernicus.engine.si import xsection
+    cs = channel(make(), a, b, net=net, refs=refs, window_mm=window)
+    for cut in cs.cuts.values():
+        res = xsection.solve(cut.cross_section())
+        assert res.names[0] == "signal" and res.c_f_per_m[0, 0] > 0
 
 
 # ---------------------------------------------------------------------- cuts and keys
@@ -524,6 +554,76 @@ def test_pad_and_via_closer_than_their_copper_leave_no_line_between_them():
     check(cs, [(1.0, 9.7, B_CU, True, False)])
     check_regions(cs, [(("pad", "via"), 0, 1.0), (("pad",), 9.7, 10.0)])
     conserved(cs)
+
+
+# ---------------------------------------------------------------------- the window's edge
+
+def _straight(name, extra):
+    b = SyntheticBoard(name, syn.si_stackup())
+    syn._ends(b, "SIG", (0.0, 0.0), (20.0, 0.0))
+    b.track("SIG", F, 0.35, (0.0, 0.0), (20.0, 0.0))
+    b.zone("GND", IN1, box(-5.0, -10.0, 25.0, 10.0))
+    extra(b)
+    return b.snapshot()
+
+
+def test_neighbour_copper_cut_by_the_window_s_edge_is_listed_and_not_solver_input():
+    """A neighbour track straddling the window's edge (y = 6) and an unconfirmed plane wider than
+    the window: both cut at the window; 0.3a needs signal conductors strictly inside its box."""
+    board = _straight("straddle", lambda b: b.track("AGG", F, 0.35, (-2.0, WINDOW), (22.0, WINDOW)))
+    cs = channel(board, ("U1", "1"), ("U2", "1"))
+    check(cs, [(0.3, 19.7, F_CU, True, False)])
+    cut = cs.sections[0].cut
+    assert [(c.net, c.u0_mm, c.u1_mm) for c in cut.clipped() if c.net == "AGG"] == [
+        ("AGG", pytest.approx(WINDOW - 0.175, abs=TOL), WINDOW)]
+    assert [(i.kind, i.section, i.items) for i in cs.issues if i.kind == sec.WINDOW_EDGE] == [
+        (sec.WINDOW_EDGE, 0, ("AGG",))]
+    with pytest.raises(ValueError, match="window's edge"):
+        cut.cross_section()
+    board = _straight("power", lambda b: b.zone("+3V3", syn.IN2, box(-5.0, -10.0, 25.0, 10.0)))
+    cs = channel(board, ("U1", "1"), ("U2", "1"))
+    assert [i.items for i in cs.issues if i.kind == sec.WINDOW_EDGE] == [("+3V3",)]
+    with pytest.raises(ValueError, match="window's edge"):
+        cs.sections[0].cut.cross_section()
+    # confirmed as a reference, the plane is clipped to the box like the GND plane: solver input
+    cs = channel(board, ("U1", "1"), ("U2", "1"), refs=("GND", "+3V3"))
+    assert not [i for i in cs.issues if i.kind == sec.WINDOW_EDGE]
+    xs = cs.sections[0].cut.cross_section()
+    assert [c.name for c in xs.conductors] == ["signal", "reference:+3V3", "reference:GND"]
+
+
+# ---------------------------------------------------------------------- copper joined by overlap
+
+def test_collinear_overlap_is_redundant_copper_not_a_region():
+    """Two collinear tracks overlapping from x = 10 to 12 (1.2 joins them by overlap, a loop of
+    copper on copper): the overlapped copper is the line itself, one section pad to pad."""
+    b = SyntheticBoard("overlap", syn.si_stackup())
+    syn._ends(b, "SIG", (0.0, 0.0), (20.0, 0.0))
+    b.track("SIG", F, 0.35, (0.0, 0.0), (12.0, 0.0))
+    b.track("SIG", F, 0.35, (10.0, 0.0), (20.0, 0.0))
+    b.zone("GND", IN1, box(-5.0, -10.0, 25.0, 10.0))
+    cs = channel(b.snapshot(), ("U1", "1"), ("U2", "1"))
+    check(cs, [(0.3, 19.7, F_CU, True, False)])
+    check_regions(cs, [(("pad",), 0, 0.3), (("pad",), 19.7, 20.0)])
+    conserved(cs)
+    red = [i for i in cs.issues if i.kind == sec.REDUNDANT_COPPER]
+    assert len(red) == 1 and red[0].items == ("track#1",)
+    assert not [i for i in cs.issues if i.kind == sec.SELF_COUPLING]
+
+
+def test_a_track_end_overlapping_the_line_s_side_is_a_branch():
+    """A track whose end lies on the line's copper, off its centre-line (1.2 joins it by overlap):
+    joined copper, a branch W/2 each side of the junction, not a cut."""
+    b = SyntheticBoard("overlap_t", syn.si_stackup())
+    syn._ends(b, "SIG", (0.0, 0.0), (20.0, 0.0))
+    b.track("SIG", F, 0.35, (0.0, 0.0), (20.0, 0.0))
+    b.track("SIG", F, 0.35, (10.0, 0.1), (10.0, 5.0))
+    b.zone("GND", IN1, box(-5.0, -10.0, 25.0, 10.0))
+    cs = channel(b.snapshot(), ("U1", "1"), ("U2", "1"))
+    check(cs, [(0.3, 9.825, F_CU, True, False), (10.175, 19.7, F_CU, True, False)])
+    check_regions(cs, [(("pad",), 0, 0.3), (("branch",), 9.825, 10.175), (("pad",), 19.7, 20.0)])
+    conserved(cs)
+    assert not [i for i in cs.issues if i.kind == sec.REDUNDANT_COPPER]
 
 
 # ---------------------------------------------------------------------- issues

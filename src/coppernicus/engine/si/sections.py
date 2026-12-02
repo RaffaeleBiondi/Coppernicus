@@ -149,10 +149,14 @@ COPPER_CONTACT = "copper_contact"
 TOUCHING = "touching"
 TIGHT_ARC = "tight_arc"
 FLOATING = "floating"
-ISSUE_KINDS = (NO_REFERENCE, SELF_COUPLING, COPPER_CONTACT, TOUCHING, TIGHT_ARC, FLOATING)
+WINDOW_EDGE = "window_edge"
+REDUNDANT_COPPER = "redundant_copper"
+ISSUE_KINDS = (NO_REFERENCE, SELF_COUPLING, COPPER_CONTACT, TOUCHING, TIGHT_ARC, FLOATING, WINDOW_EDGE,
+               REDUNDANT_COPPER)
 
 _EPS = 1e-12
 _TWO_PI = 2.0 * math.pi
+_TREE_MIN_SEGS = 64             # outlines longer than this are searched with an STRtree
 XY = Tuple[float, float]
 
 
@@ -227,6 +231,12 @@ class Cut:
     def all_copper(self) -> Tuple[CutCopper, ...]:
         return (self.signal,) + self.copper
 
+    def clipped(self) -> Tuple[CutCopper, ...]:
+        """The copper cut by the window's edge (an interval end on it, within the 1 nm grid): its
+        true extent lies beyond the window."""
+        lo, hi = self.window_mm
+        return tuple(c for c in self.copper if c.u0_mm <= lo + GRID_MM or c.u1_mm >= hi - GRID_MM)
+
     def canonical(self) -> tuple:
         """The canonical form (module docstring "Keys"): the smaller of the cut's and its mirror's."""
         return min(self._canonical(1.0), self._canonical(-1.0))
@@ -249,13 +259,21 @@ class Cut:
         """The cut as Task 0.3a's input: the line first ("signal"), each neighbour net a signal
         conductor of the matrix ("neighbour:NET"), each reference net a reference
         ("reference:NET"), the bands; ``box`` by default the window across and, up and down, the
-        copper and bands plus half the window's width (Task 1.5 sizes the box). Floating copper
-        raises ValueError: 0.3a has no charge-neutral conductor yet (Task 1.5)."""
+        copper and bands plus half the window's width (Task 1.5 sizes the box). Raises ValueError
+        on floating copper (0.3a has no charge-neutral conductor yet, Task 1.5) and on neighbour
+        copper cut by the window's edge (:meth:`clipped`; 0.3a's signal conductors lie strictly
+        inside the box, and a neighbour truncated at the window would be silent physics)."""
         floating = [c for c in self.copper if c.role == ROLE_FLOATING]
         if floating:
             where = floating[0].layer or "a barrel"
             raise ValueError(f"the cut holds floating (net-less) copper on {where}: "
                              "the cross-section solver has no charge-neutral conductor yet (Task 1.5)")
+        cut_off = sorted({c.net for c in self.clipped() if c.role == ROLE_NEIGHBOUR})
+        if cut_off:
+            raise ValueError(f"neighbour copper of {', '.join(cut_off)} reaches the coupling window's edge "
+                             "(it is cut there): the cross-section solver needs every signal conductor "
+                             "strictly inside its box; grow the window until the copper is inside or its "
+                             "coupling is negligible (spec A9, Task 1.5), or confirm the net as a reference")
         conductors = [Conductor("signal", ROLE_SIGNAL, (self.signal.rectangle(),), self.signal.net)]
         for role, prefix, sr in ((ROLE_NEIGHBOUR, "neighbour", ROLE_SIGNAL),
                                  (ROLE_REFERENCE, "reference", ROLE_REFERENCE)):
@@ -406,15 +424,25 @@ class _Shape:
         self.segs = np.asarray(segs, dtype=float).reshape(-1, 4)
         self.circs: List[Tuple[float, float, float, float, float]] = list(circs)
         self.bbox = bbox
+        self._tree: Optional[STRtree] = None
 
     def contains(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
         raise NotImplementedError
 
-    # crossings of the infinite line p0 + u d (|d| = 1) with the boundary, as u
-    def line_hits(self, p0: np.ndarray, d: np.ndarray) -> np.ndarray:
+    def _segs_near(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        """The segments whose boxes meet the segment a-b (an STRtree for long outlines)."""
+        if len(self.segs) <= _TREE_MIN_SEGS:
+            return self.segs
+        if self._tree is None:
+            self._tree = STRtree(shapely.linestrings(self.segs.reshape(-1, 2, 2)))
+        return self.segs[self._tree.query(shapely.linestrings([a, b]))]
+
+    # crossings of the line p0 + u d (|d| = 1), u in [lo, hi], with the boundary, as u
+    def line_hits(self, p0: np.ndarray, d: np.ndarray, lo: float, hi: float) -> np.ndarray:
         out = []
-        if len(self.segs):
-            P, E = self.segs[:, :2], self.segs[:, 2:] - self.segs[:, :2]
+        segs = self._segs_near(p0 + lo * d, p0 + hi * d) if len(self.segs) else self.segs
+        if len(segs):
+            P, E = segs[:, :2], segs[:, 2:] - segs[:, :2]
             den = E[:, 0] * d[1] - E[:, 1] * d[0]
             w = p0 - P
             ok = np.abs(den) > 1e-300
@@ -432,7 +460,7 @@ class _Shape:
 
     def chords(self, p0: np.ndarray, d: np.ndarray, lo: float, hi: float) -> List[Tuple[float, float]]:
         """The intervals [u0, u1] within [lo, hi] where the line p0 + u d is in this copper."""
-        us = self.line_hits(p0, d)
+        us = self.line_hits(p0, d, lo, hi)
         us = np.unique(np.concatenate([[lo, hi], us[(us > lo) & (us < hi)]]))
         if len(us) < 2:
             return []
@@ -630,9 +658,15 @@ def _vertices(sh: _Shape) -> np.ndarray:
     return np.concatenate(out)
 
 
-def _pair_pts(a: _Shape, b: _Shape) -> np.ndarray:
-    """Where the outlines of two shapes cross."""
+def _pair_pts(a: _Shape, b: _Shape, bbox) -> np.ndarray:
+    """Where the outlines of two shapes cross (within ``bbox`` for two polygons)."""
     out = []
+    if isinstance(a, _PolyShape) and isinstance(b, _PolyShape):
+        # two polygons: GEOS's segment intersection, on the outlines clipped to the window's box
+        # (two zones' outlines are long: a segment x segment product would be quadratic)
+        ea = shapely.clip_by_rect(a.geom.boundary, *bbox)
+        eb = shapely.clip_by_rect(b.geom.boundary, *bbox)
+        return shapely.get_coordinates(shapely.intersection(ea, eb))
     if len(a.segs) and len(b.segs):
         P, E = a.segs[:, None, :2], a.segs[:, None, 2:] - a.segs[:, None, :2]
         Q, F = b.segs[None, :, :2], b.segs[None, :, 2:] - b.segs[None, :, :2]
@@ -772,9 +806,13 @@ _Frame = Union[_Straight, _Arc]
 _Ivs = Dict[tuple, Tuple[Tuple[float, float], ...]]
 
 
-def _evaluate(frame: _Frame, s: float, shapes: Sequence[_Shape], lo: float, hi: float) -> _Ivs:
-    """Per group (net, layer, z0, z1): the copper intervals of the cut at ``s`` within [lo, hi]."""
+def _evaluate(frame: _Frame, s: float, shapes: Sequence[_Shape], lo: float, hi: float,
+              tree: Optional[STRtree] = None) -> _Ivs:
+    """Per group (net, layer, z0, z1): the copper intervals of the cut at ``s`` within [lo, hi]
+    (``tree``: an STRtree of the shapes' boxes, to skip the shapes away from the cut)."""
     p0, d = frame.line(s)
+    if tree is not None:
+        shapes = [shapes[i] for i in sorted(tree.query(shapely.linestrings([p0 + lo * d, p0 + hi * d])))]
     raw: Dict[tuple, List[Tuple[float, float]]] = {}
     for sh in shapes:
         ivs = sh.chords(p0, d, lo, hi)
@@ -835,7 +873,7 @@ def _candidates(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
             for i in range(len(members)):
                 for j in range(i + 1, len(members)):
                     if _bbox_overlap(members[i].bbox, members[j].bbox):
-                        pts.append(_pair_pts(members[i], members[j]))
+                        pts.append(_pair_pts(members[i], members[j], frame.bbox()))
     P = np.concatenate(pts)
     out = [s0]
     if len(P):
@@ -874,9 +912,10 @@ def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
     """The stretches of (s0, s1) with one cut (module docstring "Events and sections")."""
     lo, hi = frame.lo, frame.hi
     cands = _candidates(frame, shapes, crits, s0, s1, lo, hi)
+    tree = STRtree([shapely.box(*sh.bbox) for sh in shapes]) if len(shapes) > 4 else None
 
     def ev(s):
-        return _evaluate(frame, s, shapes, lo, hi)
+        return _evaluate(frame, s, shapes, lo, hi, tree)
 
     subs: List[_Sub] = []
     i = 0
@@ -1293,7 +1332,18 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
         return list(unique.values())
 
     nonpath = [e for e in graph.edges if e.kind in TRACK_KINDS and e.id not in path_edges]
+    redundant = _redundant(graph, path_edges, nonpath)
+    if redundant:
+        items = tuple(sorted({graph.edges[i].item for i in redundant}))
+        issues.append(SectionIssue(REDUNDANT_COPPER, f"copper of {net} lying wholly on the path's own copper "
+                                   f"on its layer is redundant (neither a branch nor a region): "
+                                   f"{', '.join(items)}", None, items))
+    nonpath = [e for e in nonpath if e.id not in redundant]
     nonpath_shapes = {e.id: _edge_shape(e, net, layers[e.layer_id]) for e in nonpath}
+
+    def degree(n: int) -> int:
+        """Incident edges, redundant copper not counted."""
+        return sum(1 for e in graph.incident(n) if e.id not in redundant)
 
     for pw in walks:
         layer_name = pw.layer.name
@@ -1329,7 +1379,7 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
             return REGION_PAD
         if node.kind == VIA:
             return REGION_VIA
-        if node.kind == POINT and graph.degree(n) >= 3:
+        if node.kind == POINT and degree(n) >= 3:
             return REGION_BRANCH
         return None
 
@@ -1403,7 +1453,7 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
             return Boundary(kind, p, node, detail=", ".join(r.items))
         if abs(s) <= EVENT_TOL_MM or abs(s - pw.L) <= EVENT_TOL_MM:
             n = pw.a if abs(s) <= EVENT_TOL_MM else pw.b
-            if graph.degree(n) <= 1:
+            if degree(n) <= 1:
                 return Boundary(OPEN_END, p, n)
             return Boundary(JOINT, p, n, detail=_joint_detail(walks, pw, at_start))
         return Boundary(CUT, p, None, run.start_nets)
@@ -1436,7 +1486,7 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                                 tuple(m["pieces"]), m["start"], m["end"], m["uniform"], m["cut"]))
 
     # ---- per-section issues
-    _section_issues(sections, walks, graph, copper, cluster, net, refs, issues)
+    _section_issues(sections, walks, graph, copper, cluster, net, refs, issues, redundant)
 
     assumptions = list(_ASSUMPTIONS)
     assumptions.append(
@@ -1454,6 +1504,18 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                            tuple(assumptions), tuple(warnings), windows)
 
 
+def _redundant(graph: NetGraph, path_edges: Set[int], nonpath: Sequence[Edge]) -> Set[int]:
+    """Track pieces not on the path whose copper lies wholly on the path's own track copper on
+    their layer (e.g. a collinear partial overlap left by re-routing): redundant copper, the
+    line itself. Polygons (64-gon caps, chords every π/64 on arcs), within 1 nm."""
+    by_layer: Dict[int, List[Polygon]] = {}
+    for e in graph.edges:
+        if e.id in path_edges:
+            by_layer.setdefault(e.layer_id, []).append(_edge_polygon(e))
+    union = {k: shapely.union_all(v).buffer(GRID_MM) for k, v in by_layer.items()}
+    return {e.id for e in nonpath if e.layer_id in union and union[e.layer_id].covers(_edge_polygon(e))}
+
+
 def _joint_detail(walks: List[_PieceWalk], pw: _PieceWalk, at_start: bool) -> str:
     other_k = pw.k - 1 if at_start else pw.k + 1
     if not 0 <= other_k < len(walks):
@@ -1468,12 +1530,12 @@ def _joint_detail(walks: List[_PieceWalk], pw: _PieceWalk, at_start: bool) -> st
 
 
 def _section_issues(sections, walks, graph: NetGraph, copper: _Copper, cluster,
-                    net: str, refs, issues: List[SectionIssue]):
+                    net: str, refs, issues: List[SectionIssue], redundant: Set[int]):
     by_edge = {pw.edge.id: pw for pw in walks}
     # same-net copper as polygons: every track piece of the net, its pads, vias and zones
     own_items: List[Tuple[str, str, Polygon]] = []      # (key, label, polygon)
     for e in graph.edges:
-        if e.kind in TRACK_KINDS:
+        if e.kind in TRACK_KINDS and e.id not in redundant:
             own_items.append((f"edge:{e.id}", e.item, _edge_polygon(e)))
     for i, shapes in copper.own_pad.items():
         polys = [s.geom for s in shapes if isinstance(s, _PolyShape)]
@@ -1527,6 +1589,13 @@ def _section_issues(sections, walks, graph: NetGraph, copper: _Copper, cluster,
             issues.append(SectionIssue(TOUCHING, f"section {s.index}: copper of {nets} touches or "
                                        f"overlaps the line (closer than {TOUCH_MM:g} mm: a short?) in its "
                                        "cut", s.index, tuple(touching)))
+        cut_off = sorted({c.net for c in cut.clipped() if c.role == ROLE_NEIGHBOUR})
+        if cut_off:
+            nets = ", ".join(cut_off)
+            issues.append(SectionIssue(WINDOW_EDGE, f"section {s.index}: copper of {nets} (not a "
+                                       "reference) reaches the coupling window's edge and is cut there: "
+                                       "its cut is not yet solver input (grow the window, Task 1.5, or "
+                                       "confirm the net as a reference)", s.index, tuple(cut_off)))
         floating = [c for c in cut.copper if c.role == ROLE_FLOATING]
         if floating:
             issues.append(SectionIssue(FLOATING, f"section {s.index}: net-less (floating) copper in its "
