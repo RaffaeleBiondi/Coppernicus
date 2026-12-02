@@ -149,22 +149,31 @@ def clamp_circuit(extra=()):
         TableConductance("DCLAMP", "f", "rail", DIODE_V, DIODE_I), *extra])
 
 
-def test_gate_clamp_at_the_far_end_of_an_open_line():
-    runs = {h: tr.simulate(clamp_circuit(), step_s=h, stop_s=10 * TD) for h in (CLAMP_H, CLAMP_H / 2)}
-    coarse, fine = runs[CLAMP_H], runs[CLAMP_H / 2]
+@pytest.mark.parametrize("h, stop", [
+    pytest.param(CLAMP_H, 10 * TD, id="h-50ps-commensurate"),
+    pytest.param(37e-12, 270 * 37e-12, id="h-37ps-non-commensurate")])
+def test_gate_clamp_at_the_far_end_of_an_open_line(h, stop):
+    """The brief's clamp gate at h and h/2. With h dividing Td (50 ps) the far end is memoryless and
+    both runs sample the same algebraic values, so h vs h/2 agree to rounding; with Td/h = 27.03
+    (37 ps, stop a multiple of h so the h/2 run holds every h sample) the arrivals are interpolated
+    between solves, which the 1 % criterion then actually measures. In both, the plateau samples
+    (more than h/2 from the arrival instants) equal the independent root."""
+    runs = {step: tr.simulate(clamp_circuit(), step_s=step, stop_s=stop) for step in (h, h / 2)}
+    coarse, fine = runs[h], runs[h / 2]
     plateau = first_plateau_v()
     far = coarse.node_voltages_v["f"]
     t = coarse.times_s
-    on_plateau = (t > TD + CLAMP_H / 2) & (t < 3 * TD - CLAMP_H / 2)
+    on_plateau = (t > TD + h / 2) & (t < 3 * TD - h / 2)
     plateau_err = relative_error(far[on_plateau], np.full(on_plateau.sum(), plateau))
     diffs, swings = {}, {}
+    assert len(fine.times_s) == 2 * len(coarse.times_s) - 1
+    assert np.allclose(fine.times_s[::2], coarse.times_s, rtol=1e-12, atol=0.0)
     for p in ("n1", "f"):
         v_h, v_h2 = coarse.node_voltages_v[p], fine.node_voltages_v[p]
-        assert np.allclose(fine.times_s[::2], coarse.times_s, rtol=1e-12, atol=0.0)
         diffs[p] = float(np.max(np.abs(v_h - v_h2[::2])))
         swings[p] = float(v_h.max() - v_h.min())
-    print(f"\nclamp gate: far-end first plateau {far[on_plateau][0]:.12g} V vs independent root "
-          f"{plateau:.12g} V (rel {plateau_err:.3g}); far max {far.max():.6g} V "
+    print(f"\nclamp gate, h = {h:g} s: far-end first plateau {far[on_plateau][0]:.12g} V vs independent "
+          f"root {plateau:.12g} V (rel {plateau_err:.3g}); far max {far.max():.6g} V "
           f"(unclamped {2 * V_INC:.6g} V); "
           f"h vs h/2 max diff {diffs} V, swings {swings} V, as % of swing "
           f"{ {p: 100 * diffs[p] / swings[p] for p in diffs} }; Newton iterations "

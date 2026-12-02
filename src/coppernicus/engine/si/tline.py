@@ -15,9 +15,10 @@ Each port is a resistance Z0 in series with a source equal to the other port's w
 earlier; the line itself is not discretised in time. Sources: F. H. Branin, "Transient analysis
 of lossless transmission lines", Proc. IEEE 55(11), 1967; C. R. Paul, *Analysis of Multiconductor
 Transmission Lines*, 2nd ed. (Wiley-IEEE 2008), ch. 8 "Time-Domain Analysis of Two-Conductor
-Lines", sec. 8.1 "The Solution for Lossless Lines" (chapter number and title checked against the
-publisher's contents listing; the section title against a contents excerpt; the number of the
-method-of-characteristics subsection inside 8.1 is UNVERIFIED and not claimed). Neither book was
+Lines" (chapter number and title checked against a bookseller's copy of the publisher's contents
+listing), sec. 8.1 "The Solution for Lossless Lines" (section number and title from a search-result
+snippet of the contents, not a fetched page: UNVERIFIED), and the number of the
+method-of-characteristics subsection inside it is UNVERIFIED and not claimed. Neither book was
 re-read for this module and no equation number is claimed: the equations follow from the
 d'Alembert solution, and the tests check them against the lattice oracle
 (``tests/si_refs/lattice.py``).

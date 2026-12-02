@@ -245,26 +245,35 @@ not re-read for this module, no section number claimed):
   not converged.
 * LU reuse: ``A_k + G`` changes only when a conductance in ``G`` changes (a table's segment, or
   k(t)); it is factorized when (step kind, the bytes of ``G``) is new, and the last
-  :data:`NEWTON_LU_CACHE` = 8 factorizations are kept (least recently used dropped). A 2-point
-  table therefore factorizes exactly as often as the linear run; a k(t) ramp changes ``G`` at every
-  solve on the ramp. A singular Jacobian (a node held only by tables at zero slope, or with
-  k = 0) raises :class:`CircuitError` with the time and the nodes: no GMIN conductance is added
-  (it would change every result). Circuits without nonlinear devices never enter this path: one
-  factorization per matrix, as before.
+  :data:`NEWTON_LU_CACHE` = 8 factorizations are kept (least recently used dropped; this bounds the
+  memory of the nonlinear path, whose split-piece matrices are kept unfactorized in the
+  :data:`PIECE_CACHE` LRU). A 2-point table has one conductance, so it factorizes once per step
+  kind and piece, as the linear run does (equal counts measured with one split jump; with more
+  distinct kinds than the caches hold, the two paths evict differently and the counts can differ);
+  a k(t) ramp changes ``G`` at every solve on the ramp. A singular Jacobian (a node held only by
+  tables at zero slope, or with k = 0) raises :class:`CircuitError` with the time and the nodes:
+  no GMIN conductance is added (it would change every result). Circuits without nonlinear devices
+  never enter this path: one factorization per matrix, as before.
 * Measured (``tests/test_si_newton.py``): a 2-point table as a 100 Ω load behind a line, step in a
   split sub-step, reproduces the resistor to 1.3e-15 relative with the same 6 factorizations (at
   most 4 iterations per solve); the clamp gate (0 → 5 V behind 25 Ω, Z0 50 Ω, Td 1 ns open line,
   a 50-point exponential diode table to a 3.3 V rail) takes at most 14 iterations per solve and 14
-  factorizations in 200 steps, its first far-end plateau equal to the independent root to 2e-16.
+  factorizations in 200 steps, its first far-end plateau equal to the independent root to 2e-16;
+  h vs h/2 differ by 1e-15 V at h = 50 ps (h divides Td: a memoryless far end, same samples) and by
+  0.32 % (near end) / 0.012 % (far end) of the swing at h = 37 ps (arrivals interpolated).
 * Stiff nonlinear loads (declared; coordinator ruling: no damping added in 0.1c): an ideal step
   arriving through a line is not BE-damped (``tline.py``), and a conducting clamp in parallel with
   a capacitance is a very stiff mode (τ = C/(g_diode + 1/Z0)), so the trapezoidal rule leaves an
   undamped alternation there. Measured, clamp gate with a far-end capacitor to ground, deviation
-  from a 0.5 ps run after the charge (Td + 0.2 ns … 3·Td): 0.1 pF (τ = 0.022 ps), h = 50/25/12.5 ps:
-  max 13/28/37 mV, decaying by ≈ (2 − h/τ)/(2 + h/τ) = −0.998 … −0.993 per step; 1 pF (τ = 0.22 ps):
-  11/6.7/1.3 mV, factor −0.983 … −0.933; the far end exceeds the exact plateau by at most 3.4–12 mV
-  (≤ 0.3 % of the 4.06 V swing). Task 2.2's h ≤ τ_min/2 removes it only if τ_min counts the
-  clamp's on-state (sub-picosecond here).
+  from the exact plateau (the far end's DC value once the capacitor is charged) on Td + 0.2 ns …
+  3·Td, at h = 50 / 25 / 12.5 ps: 0.1 pF (τ = 0.022 ps): max 13 / 28 / 37 mV, the alternation's
+  envelope decaying by 0.995 / 0.990 / 0.980 per step (fitted over the window), against the
+  linearised |(2 − h/τ)/(2 + h/τ)| = 0.998 / 0.997 / 0.993; 1 pF (τ = 0.22 ps): max 11 / 6.7 / 1.3
+  mV, envelope 0.950 / 0.950 / 0.931 per step against 0.983 / 0.966 / 0.933 (the convex diode
+  makes the alternation asymmetric, e.g. −13 / +3.4 mV, and damps it a little faster than the
+  linearised mode). The far end exceeds the exact plateau by at most 3.4–12 mV (≤ 0.3 % of the
+  4.06 V swing). Task 2.2's h ≤ τ_min/2 removes it only if τ_min counts the clamp's on-state
+  (sub-picosecond here).
 
 
 Speed: per step one sparse product with ``H_k``, one with ``B`` and one LU solve; no Python work
