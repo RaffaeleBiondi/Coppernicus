@@ -362,12 +362,12 @@ def test_gate_fem_coupled_microstrip_against_the_exact_pair_solution():
     Max difference ≤ 1e-3 of the swing at h0 = (smallest modal delay)/50, decreasing with observed order
     ≥ 1 over three halvings (h0 … h0/8).
 
-    Reading used for "decreasing with observed order ≥ 1 over three halvings": the order over the three
-    halvings, log2(e(h0)/e(h0/8))/3 ≥ 1 (so e(h0/8) < e(h0)), as the coordinator's ledger phrases it ("order
-    ≥ 1 over three halvings"). The successive errors are printed: at a non-commensurate h they need not
-    fall at every halving (``tline.py``, "Accuracy": the error is set by Td mod h); a per-halving reading is
-    reported, not asserted (task 0.2 report). The weak-coupling NEXT/FEXT estimates are printed for
-    information only (50 Ω does not match these lines)."""
+    "Decreasing with observed order ≥ 1 over three halvings" is checked under two readings: here the
+    order over the three halvings, log2(e(h0)/e(h0/8))/3 ≥ 1 (so e(h0/8) < e(h0)), as the coordinator's
+    ledger phrases it ("order ≥ 1 over three halvings"); in
+    ``test_gate_fem_error_decreases_at_every_halving`` a decrease at every halving, the reading this test
+    first asserted, kept verbatim (red as measured: task 0.2 report, ruling requested). The weak-coupling
+    NEXT/FEXT estimates are printed for information only (50 Ω does not match these lines)."""
     ll, cc, ex = fem_matrices()
     h0, td_e, td_o = fem_h0()
     runs = [fem_errors_at(j) for j in range(4)]
@@ -393,6 +393,18 @@ def test_gate_fem_coupled_microstrip_against_the_exact_pair_solution():
           f"far {res.node_voltages_v['f2'].min():.4g} V")
     assert errs[0] <= 1e-3
     assert errs[3] < errs[0] and overall >= 1.0
+
+
+@needs_rust
+def test_gate_fem_error_decreases_at_every_halving():
+    """GATE clause, the per-halving reading of "decreasing … over three halvings" (the assertion this gate
+    was first written with, before measuring; kept verbatim): the max error over the four ports falls at
+    each of the three halvings h0 → h0/2 → h0/4 → h0/8. At a non-commensurate h the error is set by Td mod h
+    (``tline.py``, "Accuracy"; Td_even/h = 53.60, 107.20, 214.40, 428.80 here), so it need not fall at every
+    halving; measured red at h0/2 → h0/4 (task 0.2 report: ruling requested, no skip or xfail)."""
+    errs = [max(fem_errors_at(j)[0].values()) for j in range(4)]
+    print(f"\nFEM gate, per halving: errors {[f'{e:.4g}' for e in errs]}")
+    assert all(b < a for a, b in zip(errs, errs[1:]))
 
 
 def fem_interpolation_bound():
