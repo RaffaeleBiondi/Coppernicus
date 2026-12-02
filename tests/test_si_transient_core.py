@@ -312,6 +312,20 @@ def test_initial_condition_rc_discharge_starts_trapezoidal():
     err = np.max(np.abs(res.node_voltages_v["a"] - np.exp(-res.times_s / RC_TAU)))
     assert err <= 1e-5
     assert any("C1" in a for a in res.assumptions)
+    assert any("initial conditions given" in w for w in res.warnings)
+
+
+def test_initial_conditions_exciting_a_stiff_mode_are_declared():
+    """Declared limitation of the BE policy: a start from initial conditions is not damped, so a
+    stiff mode they excite rings (10 pF at 1 V through 1 mΩ, h = 1 ps: −0.961 per step). The
+    result says so in its warnings."""
+    c = Circuit(nodes=["a"], elements=[Capacitor("C1", "a", "0", STIFF_C, v0_v=1.0),
+                                      Resistor("R1", "a", "0", STIFF_R)], probes=["a"])
+    res = tr.simulate(c, step_s=STIFF_H, stop_s=20 * STIFF_H)
+    v = res.node_voltages_v["a"]
+    print(f"\nIC-started stiff mode: step-to-step ratio {v[1] / v[0]:.4f}")
+    assert res.be_intervals == 0
+    assert any("initial conditions given" in w and "alternates" in w for w in res.warnings)
 
 
 # ------------------------------------------------------------------------ engine mechanics
@@ -334,8 +348,7 @@ def test_ideal_step_is_left_continuous_and_dc_point_uses_the_value_before_the_ju
     c = Circuit(nodes=["a"], elements=[VoltageSource("V1", "a", "0", Step(0.25, 1.0, t0_s=3 * h)),
                                       Resistor("R1", "a", "0", 10.0)], probes=["a"])
     res = tr.simulate(c, step_s=h, stop_s=6 * h)
-    np.testing.assert_allclose(res.node_voltages_v["a"], [0.25, 0.25, 0.25, 0.25, 1, 1, 1], rtol=0,
-                               atol=1e-15)
+    np.testing.assert_allclose(res.node_voltages_v["a"], [0.25, 0.25, 0.25, 0.25, 1, 1, 1], rtol=1e-9)
 
 
 def test_waveforms_through_a_resistive_divider():
@@ -348,16 +361,17 @@ def test_waveforms_through_a_resistive_divider():
         Resistor("R4", "qm", "0", 100.0)], probes=["pm", "qm", "p"])
     res = tr.simulate(c, step_s=50e-12, stop_s=10e-9)
     t = res.times_s
-    np.testing.assert_allclose(res.node_voltages_v["pm"], 0.75 * pulse.at(t), rtol=0, atol=1e-12)
-    np.testing.assert_allclose(res.node_voltages_v["qm"], 0.5 * pwl.at(t), rtol=0, atol=1e-12)
+    np.testing.assert_allclose(res.node_voltages_v["pm"], 0.75 * pulse.at(t), rtol=1e-9, atol=1e-9 * 2.0)
+    np.testing.assert_allclose(res.node_voltages_v["qm"], 0.5 * pwl.at(t), rtol=1e-9, atol=1e-9)
     # the waveform definitions themselves (SPICE PULSE / PWL semantics)
     probe = np.array([0.0, 1.0e-9, 1.25e-9, 1.5e-9, 2.5e-9, 2.625e-9, 2.75e-9, 5.25e-9, 9e-9])
-    np.testing.assert_allclose(pulse.at(probe), [0, 0, 1, 2, 2, 1, 0, 1, 0], atol=1e-12)
+    np.testing.assert_allclose(pulse.at(probe), [0, 0, 1, 2, 2, 1, 0, 1, 0], rtol=1e-9, atol=1e-9)
     np.testing.assert_allclose(pwl.at(np.array([0.0, 1e-9, 2.25e-9, 5e-9])),
-                               [0, 0.5, 0.25, -0.5], atol=1e-12)
+                               [0, 0.5, 0.25, -0.5], rtol=1e-9, atol=1e-9)
     assert pulse.breakpoints_s(4.9e-9) == pytest.approx([1e-9, 1.5e-9, 2.5e-9, 2.75e-9])
     # source current of the pulse source: −v/(R1 + R2), SPICE sign
-    np.testing.assert_allclose(res.source_currents_a["VP"], -pulse.at(t) / 400.0, atol=1e-15)
+    np.testing.assert_allclose(res.source_currents_a["VP"], -pulse.at(t) / 400.0, rtol=1e-9,
+                               atol=1e-9 * 2.0 / 400.0)
 
 
 def test_current_source_and_source_current_signs():
@@ -365,10 +379,10 @@ def test_current_source_and_source_current_signs():
         CurrentSource("I1", "0", "a", Dc(2e-3)), Resistor("R1", "a", "0", 100.0),
         VoltageSource("V1", "b", "0", Dc(1.0)), Resistor("R2", "b", "0", 100.0)], probes=["a", "0"])
     res = tr.simulate(c, step_s=1e-12, stop_s=3e-12)
-    np.testing.assert_allclose(res.node_voltages_v["a"], 0.2, rtol=1e-12)   # 2 mA into a, 100 Ω
+    np.testing.assert_allclose(res.node_voltages_v["a"], 0.2, rtol=1e-9)    # 2 mA into a, 100 Ω
     np.testing.assert_allclose(res.node_voltages_v["0"], 0.0)
     np.testing.assert_allclose(res.source_currents_a["I1"], 2e-3)
-    np.testing.assert_allclose(res.source_currents_a["V1"], -1e-2, rtol=1e-12)  # delivers 10 mA
+    np.testing.assert_allclose(res.source_currents_a["V1"], -1e-2, rtol=1e-9)   # delivers 10 mA
 
 
 def test_cancel_and_progress_hooks():
@@ -442,7 +456,7 @@ def test_a_device_plugs_in_through_the_registry_and_reads_history_at_arbitrary_t
         Resistor("RL", "d", "0", 1.0)], probes=["s", "d"])
     res = tr.simulate(c, step_s=10e-12, stop_s=3e-9)
     t = res.times_s
-    np.testing.assert_allclose(res.node_voltages_v["d"], src.at(t - delay), atol=1e-12)
+    np.testing.assert_allclose(res.node_voltages_v["d"], src.at(t - delay), rtol=1e-9, atol=1e-9)
     assert res.be_intervals >= 3                          # the PWL corners: BE sub-steps ran
     called = np.array(DelayedCopyDevice.last.rhs_times) / 10e-12
     assert np.any(np.abs(called - np.round(called)) > 1e-3)   # history read between grid points

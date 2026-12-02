@@ -45,7 +45,11 @@ Systems 4(2), 1989):
 * t = 0 is a breakpoint only when a source is discontinuous there (a corner at 0, or a ramp
   already in progress at 0). Otherwise the run starts trapezoidal from the initial operating
   point, which is a consistent state: it gives every capacitor's current and every inductor's
-  voltage, the history the trapezoidal rule needs.
+  voltage, the history the trapezoidal rule needs. Limitation: initial conditions (``v0_v``,
+  ``i0_a``) can put energy in a mode that is not at rest; such a start gets no BE damping (BE
+  would dissipate a lossless network's energy), so a mode with h/τ > 2 excited by them alternates
+  in sign as it decays (1 V on 10 pF through 1 mΩ at h = 1 ps: factor −0.961 per step). The
+  result warns whenever initial conditions are given.
 * Why 16 sub-steps of h/16 (scalar checks of these recurrences): the local BE error over the interval
   is h²/(2·16)·|v''|, a sixteenth of one BE step of h, so a fixed number of BE intervals keeps the
   run second order; a stiff mode with h/τ = 100 is damped by (1 + 100/16)^-16 = 1.7e-14 before
@@ -102,8 +106,9 @@ so per-step work is vectorised per type and never one Python call per element. A
   sample); ``rhs`` must not change state, ``commit`` alone does (a Newton loop calls ``rhs`` once
   and the solver repeatedly before one ``commit``);
 * ``dc_paths()``: its DC branches for the operating-point checks; ``recorded_currents()`` /
-  ``imposed_currents()``: currents to report as source currents; ``assumptions()``: what it
-  assumed, returned with the result.
+  ``imposed_currents()``: currents to report as source currents; ``initial_conditions()``: the
+  initial conditions it uses as given (for the assumptions and the warning above);
+  ``assumptions()``: anything else it assumed, returned with the result.
 
 Nonlinear devices (task 0.1c) add one hook, ``linearize(x, t_s, kind, jac, rhs)`` (Jacobian and
 residual of their current at the iterate ``x``), and the step loop gains a Newton iteration that
@@ -228,6 +233,9 @@ class Device:
     def imposed_currents(self) -> Dict[str, Waveform]:
         return {}
 
+    def initial_conditions(self) -> List[str]:
+        return []
+
     def assumptions(self) -> List[str]:
         return []
 
@@ -304,9 +312,8 @@ class CapacitorDevice(_TwoTerminal):
     def dc_paths(self):
         return [DcPath(e.name, e.a, e.b, True) for e in self.elements if e.v0_v is not None]
 
-    def assumptions(self):
-        given = [f"{e.name} {e.v0_v:g} V" for e in self.elements if e.v0_v is not None]
-        return [f"initial capacitor voltages used as given: {', '.join(given)}"] if given else []
+    def initial_conditions(self):
+        return [f"{e.name} {e.v0_v:g} V" for e in self.elements if e.v0_v is not None]
 
 
 class InductorDevice(_TwoTerminal):
@@ -343,9 +350,8 @@ class InductorDevice(_TwoTerminal):
     def dc_paths(self):
         return [DcPath(e.name, e.a, e.b, True) for e in self.elements if e.i0_a is None]
 
-    def assumptions(self):
-        given = [f"{e.name} {e.i0_a:g} A" for e in self.elements if e.i0_a is not None]
-        return [f"initial inductor currents used as given: {', '.join(given)}"] if given else []
+    def initial_conditions(self):
+        return [f"{e.name} {e.i0_a:g} A" for e in self.elements if e.i0_a is not None]
 
 
 class VoltageSourceDevice(_TwoTerminal):
@@ -562,9 +568,16 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
         f"integration: trapezoidal at the fixed step h = {h:.6g} s, backward-Euler damping off",
         "source waveforms sampled at the solve times; ideal jumps are left-continuous",
     ]
+    given = [ic for d in devices for ic in d.initial_conditions()]
+    if given:
+        assumptions.append(f"initial conditions used as given: {', '.join(given)}")
     for d in devices:
         assumptions.extend(d.assumptions())
     warnings = []
+    if given:
+        warnings.append("initial conditions given: the start is not damped by backward Euler, so a "
+                        "mode with h/τ > 2 they excite alternates in sign as it decays (trapezoidal "
+                        "ringing); a smaller h, or a start from the operating point, avoids it")
     if end > stop * (1 + 1e-12):
         warnings.append(f"stop_s {stop:.6g} s is not a multiple of h: the run ends at {end:.6g} s")
     if m == 0:
