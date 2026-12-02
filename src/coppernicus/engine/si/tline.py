@@ -14,10 +14,14 @@ Branin's characteristic equations, exact for every Td and every waveform:
 Each port is a resistance Z0 in series with a source equal to the other port's w one delay
 earlier; the line itself is not discretised in time. Sources: F. H. Branin, "Transient analysis
 of lossless transmission lines", Proc. IEEE 55(11), 1967; C. R. Paul, *Analysis of Multiconductor
-Transmission Lines*, 2nd ed. (Wiley-IEEE 2008), the chapter on the time-domain analysis of
-two-conductor lines (method of characteristics, the SPICE model). Neither was re-read for this
-module and no equation number is claimed: the equations follow from the d'Alembert solution, and the
-tests check them against the lattice oracle (``tests/si_refs/lattice.py``).
+Transmission Lines*, 2nd ed. (Wiley-IEEE 2008), ch. 8 "Time-Domain Analysis of Two-Conductor
+Lines" (chapter number and title checked against a bookseller's copy of the publisher's contents
+listing), sec. 8.1 "The Solution for Lossless Lines" (section number and title from a search-result
+snippet of the contents, not a fetched page: UNVERIFIED), and the number of the
+method-of-characteristics subsection inside it is UNVERIFIED and not claimed. Neither book was
+re-read for this module and no equation number is claimed: the equations follow from the
+d'Alembert solution, and the tests check them against the lattice oracle
+(``tests/si_refs/lattice.py``).
 
 Method (in the MNA of ``transient.py``)
 ---------------------------------------
@@ -68,7 +72,15 @@ Accuracy (declared)
   of which change with h.
 * An ideal edge leaves the line's port as the step between the solve at its jump (value before)
   and the next solve (value after), so it arrives as a ramp over that span, shifted by Td: a
-  recorded sample inside the span shows a value between the two levels.
+  recorded sample inside the span shows a value between the two levels. Its error is of the order
+  of the swing and set by where the sample falls in that span, not by h: at a non-commensurate h
+  it does not shrink as h does (the max-norm error of an ideal step's arrival samples stays O(swing)).
+  Behind a linear load the sample stays between the levels; behind a nonlinear one it can leave
+  both: a clamp that the smeared arrival leaves below its knee reflects as an open end for that
+  sample, and the near end then shows a single sample up to 0.72 V (18 % of the swing) above its
+  upper level (task 0.1c's clamp gate with an ideal step, measured at h = 14.5 ps; 0.40 V at
+  2.9 ps; ``transient.py``, "Nonlinear devices"). Resolved edges (t_r/20, the clamp gate) leave no
+  sample outside the exact solution's range.
 
 Limitation (declared; coordinator ruling 2026-12-02): lines do not propagate jump times. The engine
 damps a source's value jump with backward-Euler sub-steps where it happens (``transient.py``), but
@@ -80,11 +92,21 @@ same capacitor stepped directly through 50 Ω (BE-damped) overshoots by 0.028 %,
 ``transient.py`` declares. For an arrival on a grid time the trapezoidal recurrence gives an
 overshoot of (2r − 4)/(2 + r)² of the step, r = h/τ > 2: at most 12.5 %, at r = 6 (the engine:
 12.24 % at r = 5, 11.11 % at r = 10, 7.44 % at r = 20). Resistive loads are unaffected (no state
-to ring). Whether to damp such arrivals is for tasks 0.1c/2.2; h <= τ_min/2 (spec A3) avoids it.
+to ring), nonlinear ones too as far as ringing goes (a clamp table alone: task 0.1c's clamp gate,
+no alternation), though an ideal arrival at a non-commensurate h can put a single sample outside
+the levels there (Accuracy, above). Task
+0.1c keeps such arrivals undamped (coordinator ruling; its measurement into a clamp in parallel
+with a capacitor is in ``transient.py``, "Nonlinear devices"); h <= τ_min/2 (spec A3, task 2.2)
+avoids it.
 
-Scope: one signal conductor over ground; coupled lines are the modal MTL of task 0.2; losses
+Scope: one signal conductor over ground; coupled lines are the modal MTL of task 0.2 (``mtl.py``,
+which keeps its modal waves in this module's :class:`History`); losses
 (R_dc as series subsections) are the IR builder's (spec A2). A line shorter than h is refused
 here; the IR builder replaces it by a lumped π model (M2).
+
+Registration: this module registers :class:`TLineDevice` for ``TLine`` when imported, and
+``transient.py`` imports it at its end, so ``simulate`` handles lines without the caller importing
+this module (either import order works: each module is complete when the other needs it).
 """
 
 from __future__ import annotations
@@ -99,9 +121,10 @@ from coppernicus.engine.si.transient import DcPath, Device, register_device
 QUERY_TOL = 1e-9          # a history query later than the last sample by > QUERY_TOL·h (+ 4 ulp) is an error
 
 
-class _History:
+class History:
     """Time-keyed ring buffer of the waves of every line of a device (module docstring): ``width``
-    values per sample, an initial ``capacity`` in samples (doubled when needed)."""
+    values per sample, an initial ``capacity`` in samples (doubled when needed). Public: the modal
+    lines of ``mtl.py`` (task 0.2) keep their modal waves in it too."""
 
     def __init__(self, width: int, capacity: int) -> None:
         self.cap = max(int(capacity), 2)
@@ -159,8 +182,17 @@ class _History:
         frac = np.divide(q - ts[lo], span, out=np.zeros(q.shape), where=span > 0.0)
         return lo, hi, np.clip(frac, 0.0, 1.0)
 
+    def interpolate(self, q: np.ndarray, cols: np.ndarray, late_tol_s: float) -> np.ndarray:
+        """The value of column ``cols[j]`` at time ``q[j]``, for every j: linear interpolation between
+        the two samples around ``q[j]`` (:meth:`brackets`, whose checks apply)."""
+        lo, hi, f = self.brackets(q, late_tol_s)
+        w = self.values()
+        return (1.0 - f) * w[lo, cols] + f * w[hi, cols]
 
-def _multiple_of(delay_s: float, step_s: float) -> bool:
+
+def multiple_of(delay_s: float, step_s: float) -> bool:
+    """Whether a delay is a whole multiple of the step h (within 1e-9 relative): its history is then
+    read at solve times (no interpolation error, module docstring)."""
     r = delay_s / step_s
     return abs(r - round(r)) <= 1e-9 * max(1.0, r)
 
@@ -197,7 +229,7 @@ class TLineDevice(Device):
                 f"be a solve already made): use a smaller h, or a lumped π model for a line this short "
                 f"(the IR builder's substitution, M2)")
         self.h = float(step_s)
-        self.history = _History(2 * len(self.elements), int(np.ceil(self.td.max() / step_s)) + 3)
+        self.history = History(2 * len(self.elements), int(np.ceil(self.td.max() / step_s)) + 3)
 
     def _kcl(self, a):
         a.add(self.i1, self.k1, 1.0)          # i1 leaves node p1 into the line, i2 leaves p2
@@ -223,11 +255,9 @@ class TLineDevice(Device):
     def rhs(self, b, t_s, kind):
         q = t_s - self.td
         tol = QUERY_TOL * self.h + 4.0 * float(np.spacing(abs(t_s)))
-        lo, hi, f = self.history.brackets(q, tol)
-        w = self.history.values()
-        e1 = (1.0 - f) * w[lo, self.w2_cols] + f * w[hi, self.w2_cols]     # E1(t) = w2(t − Td)
-        e2 = (1.0 - f) * w[lo, self.w1_cols] + f * w[hi, self.w1_cols]     # E2(t) = w1(t − Td)
-        b[self.k] += np.concatenate([e1, e2])
+        # E1(t) = w2(t − Td) into the rows k1, E2(t) = w1(t − Td) into k2 (k = k1 then k2)
+        b[self.k] += self.history.interpolate(np.concatenate([q, q]),
+                                              np.concatenate([self.w2_cols, self.w1_cols]), tol)
 
     def commit(self, x, t_s, on_grid):
         v1 = np.where(self.i1 >= 0, x[self.i1], 0.0)                         # ground (−1) is 0 V
@@ -241,7 +271,7 @@ class TLineDevice(Device):
         out = [f"lossless transmission lines by Branin's method of characteristics ({len(names)}: "
                f"{shown}): each referenced to ground, a short at DC, starting from the DC state; the "
                f"wave v + Z0·i of each port is linearly interpolated at t - delay between solve times"]
-        off = [e.name for e in self.elements if not _multiple_of(e.delay_s, self.h)]
+        off = [e.name for e in self.elements if not multiple_of(e.delay_s, self.h)]
         if off:
             out.append(f"line delay not a multiple of h ({', '.join(off[:10])}"
                        f"{f' and {len(off) - 10} more' if len(off) > 10 else ''}): the interpolation "

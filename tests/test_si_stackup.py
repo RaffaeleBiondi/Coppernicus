@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
-from coppernicus.engine.board import EngineError
+from coppernicus.engine import synthetic
+from coppernicus.engine.board import Board, EngineError
 from coppernicus.engine.si.stackup import (
+    DEFAULT_WINDOW_H_FACTOR,
     DEFAULTS,
     DielectricOverride,
     MaterialOverrides,
     SiStackup,
     apply_overrides,
+    default_window_mm,
     read_si_stackup,
 )
 
@@ -191,3 +196,32 @@ def test_judgement_and_unverified_labels_present():
     assert "UNVERIFIED" in DEFAULTS["copper_tempco_per_k"].citation
     assert "1 MHz" in DEFAULTS["solder_mask_epsilon_r"].citation
     assert "1 GHz" in DEFAULTS["fr4_epsilon_r"].citation
+
+
+# ---------------------------------------------------------------------- the default window (fix round 1, I1)
+
+def test_the_default_window_is_30_h_of_the_nearest_dielectric():
+    """The SI boards: 0.2 mm between neighbouring copper layers, so 30 x 0.2 = 6 mm on every layer
+    (the same definition as task 1.4's coupling window)."""
+    snap = synthetic.microstrip_board()
+    assert DEFAULT_WINDOW_H_FACTOR == 30
+    assert [default_window_mm(snap, lid) for lid in synthetic.SiLine.LAYERS] == [6.0] * 4
+    assert default_window_mm(Board(snap), synthetic.F) == 6.0
+
+
+def test_the_default_window_takes_the_smaller_gap_and_rounds_to_a_micrometre():
+    """F.Cu | 0.1234567 | In1.Cu | 0.3 | In2.Cu | 0.3 | B.Cu: 30 x 0.1234567 = 3.703701 -> 3.704 mm
+    on F.Cu and In1.Cu (its smaller gap), 30 x 0.3 = 9 mm on In2.Cu and B.Cu."""
+    stack = synthetic.four_layer_stackup(copper=(synthetic.OZ1,) * 4, diel=(0.1234567, 0.3, 0.3))
+    snap = dataclasses.replace(synthetic.microstrip_board(), stackup=stack)
+    assert [default_window_mm(snap, lid) for lid in synthetic.SiLine.LAYERS] == [3.704, 3.704, 9.0, 9.0]
+
+
+def test_the_default_window_raises_without_a_dielectric_next_to_the_layer():
+    snap = synthetic.microstrip_board()
+    with pytest.raises(EngineError, match="99"):
+        default_window_mm(snap, 99)
+    alone = [c for c in snap.stackup.copper if c.id == synthetic.F]
+    one = dataclasses.replace(snap, stackup=dataclasses.replace(snap.stackup, copper=alone))
+    with pytest.raises(EngineError, match="no dielectric next to F.Cu"):
+        default_window_mm(one, synthetic.F)

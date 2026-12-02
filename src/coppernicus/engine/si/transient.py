@@ -58,8 +58,9 @@ Power Systems 4(2), 1989):
     such jump; costs below); every recorded sample is thus an ordinary solve with the source's
     actual value, never a mean. About one off-grid jump in 16 falls there.
 
-  Jumps a device lists itself are placed the same way (BE sub-steps, split) but not sampled by
-  the engine: the device samples its own values.
+  Jumps a device lists itself (``jumps_s``) are placed the same way (BE sub-steps, split) but not
+  sampled by the engine: the device samples its own values. A table's k(t) is not one of these:
+  it is an excitation, sampled by the engine like a source (fix round 1 of task 0.1c).
 * From the sub-step that holds the jump, :data:`BE_SUBSTEPS` = 16 backward-Euler sub-steps of h/16
   follow; the grid intervals they touch are sub-stepped, their other sub-steps by the trapezoidal
   rule at h/16. A jump on the grid gives exactly one interval of 16 BE sub-steps; one between grid
@@ -131,8 +132,9 @@ Power Systems 4(2), 1989):
   others. A jump that ARRIVES through a delayed element (an ideal step reaching a stiff load
   through a line, at t_j + n·delay) is therefore integrated by the trapezoidal rule, undamped.
   Task 0.1b's decision: lines do not propagate jump times (``tline.py`` declares it, with a
-  measured example of the ringing into a capacitor); whether to damp such arrivals is left to
-  tasks 0.1c/2.2.
+  measured example of the ringing into a capacitor); task 0.1c keeps such arrivals undamped
+  (coordinator ruling; measured into a clamp and a capacitor under "Nonlinear devices"), task 2.2
+  enforces h ≤ τ_min/2.
 
 Initial state
 -------------
@@ -172,14 +174,19 @@ so per-step work is vectorised per type and never one Python call per element. A
   solution. Called once per kind the run uses: ("trap", h), ("be", h/16), ("trap", h/16) and the
   pieces of split sub-steps (either method, any ``dt_s`` below h/16), so a device keys on the
   method AND ``dt_s``; e.g. a Branin line (0.1b) stamps its characteristic equations
-  v − Z0·i (two branch currents per line), a modal MTL (0.2) its characteristic-admittance
-  matrix, the same for every kind;
+  v − Z0·i (two branch currents per line), a modal MTL (0.2) one such equation per mode and end
+  (dense n × n blocks T_V⁻¹ and −diag(Z)·T_I⁻¹, two branch currents per conductor), the same for
+  every kind;
 * ``stamp_dc(a, b)``: the operating-point equations (a lossless line is a short at DC; a nonlinear
-  table its DC form);
-* ``excitations()``: known time functions entering the right-hand side (rows, coefficients,
-  waveform), sampled by the engine at every solve time; ``jumps_s(stop_s, start_s)``: extra times
-  in [start_s, stop_s) where a value the device imposes jumps (none for a continuous time-scaled
-  IBIS table k(t)); the engine asks from −1e-9·h, so a jump that rounds below 0 is taken at 0;
+  table stamps nothing: it enters every solve, the operating point included, through ``linearize``);
+* ``excitations()``: known time functions (rows, coefficients, waveform) that the engine samples
+  at every solve time, the operating point included, with its jump policy above (snapping, the
+  value before a snapped jump, a sub-step's mean, the split); with rows they enter the right-hand
+  side (sources); without rows they are values the device itself reads (a table's k(t), task
+  0.1c): a device with ``reads_excitations = True`` gets its excitations' samples, in order, from
+  ``sampled(values)`` before each solve; ``jumps_s(stop_s, start_s)``: extra times in
+  [start_s, stop_s) where a value the device computes itself jumps (none so far: a table's k(t) is
+  an excitation); the engine asks from −1e-9·h, so a jump that rounds below 0 is taken at 0;
 * ``rhs(b, t_s, kind)`` and ``commit(x, t_s, on_grid)`` for history that is not a linear map of the
   previous solution (``has_step_hooks = True``): ``rhs`` adds the step's history terms for the solve
   at ``t_s``, which is a grid time, a sub-step time (k + j/16)·h or, in a split sub-step, a jump
@@ -189,20 +196,158 @@ so per-step work is vectorised per type and never one Python call per element. A
   A delayed-history element (Branin MoC line, modal MTL) therefore records samples with their
   times in ``commit`` and evaluates its history at the arbitrary time ``t_s − delay`` in ``rhs`` by
   interpolation (its delay must be >= h so that time is never later than the last committed
-  sample); ``rhs`` must not change state, ``commit`` alone does (a Newton loop calls ``rhs`` once
-  and the solver repeatedly before one ``commit``);
+  sample); ``rhs`` must not change state, ``commit`` alone does (the Newton loop below calls ``rhs``
+  once and the solver repeatedly before one ``commit``);
 * ``dc_paths()``: its DC branches for the operating-point checks; ``recorded_currents()`` /
   ``imposed_currents()``: currents to report as source currents; ``initial_conditions()``: the
   initial conditions it uses as given (for the assumptions and the warning above);
-  ``assumptions()``: anything else it assumed, returned with the result.
+  ``assumptions()`` / ``warnings()`` (added by task 0.1c): anything else it assumed, or found in
+  the run (a table used outside its points), returned with the result;
+* nonlinear devices (``nonlinear = True``, task 0.1c; none of these hooks may change state):
+  ``jacobian_pattern()`` the fixed (rows, cols) of its Jacobian entries (−1 = ground, dropped);
+  ``linearize(x, t_s, kind, jac)`` at the iterate ``x``: writes its partial derivatives into ``jac``
+  (aligned with the pattern) and returns (rows, i_eq), the Norton currents leaving those KCL rows
+  (i − J·x of its currents), which the engine subtracts from the right-hand side; ``kind`` is None
+  at the operating point (t = 0); ``mismatch(x, x_lin, t_s, kind)``: per element, |i(x) − i_lin(x)|
+  (i_lin its linearization at ``x_lin``) and the scale max(|i|, |i_lin|) for the residual test;
+  ``control_change(dx)``: per element, the change of its controlling voltage under the update
+  ``dx``, for the step limiting; ``currents(x, t_s, kind)``: (rows, currents) leaving those KCL rows
+  at ``x``, for the residual of a trial step.
 
-Nonlinear devices (task 0.1c) add one hook, ``linearize(x, t_s, kind, jac, rhs)`` (Jacobian and
-residual of their current at the iterate ``x``), and the step loop gains a Newton iteration that
-runs only when such a device is present; linear circuits keep the single factorization per kind.
+Nonlinear devices (task 0.1c)
+-----------------------------
+A nonlinear device (here the IR's :class:`~coppernicus.engine.si.circuit.TableConductance`, an
+I(V) table scaled by k(t)) adds currents N(x) that are not linear in the unknowns, so each solve
+becomes ``A_k·x + N(x) = b``, with ``b`` = H_k·x(t) + B·s(t + dt) + r(t + dt) built ONCE per solve:
+the ``rhs`` hooks run once before the first iteration and ``commit`` once after the accepted one,
+so iterations never touch history (a line's wave, a table's seen range). It is solved by
+Newton–Raphson in companion form, each nonlinear element replaced at the iterate by its tangent
+conductance g and the Norton current i − g·V, as SPICE does (L. W. Nagel, "SPICE2: A computer
+program to simulate semiconductor circuits", UCB/ERL M520, Univ. of California, Berkeley, 1975;
+not re-read for this module, no section number claimed):
+
+    (A_k + G(x_j))·x' = b − i_eq(x_j),        x_(j+1) = x_j + α·(x' − x_j)
+
+* Start: the previous accepted solution; the operating point starts from 0 V and is solved the
+  same way with the DC matrix. Every solve of the plan iterates: grid times, BE and trapezoidal
+  sub-steps, the pieces of a split sub-step.
+* Voltage-step limiting (required by the brief): α starts at 1, or at the factor that brings the
+  largest change of a nonlinear element's voltage v(a) − v(b) down to
+  :data:`NEWTON_VOLTAGE_LIMIT_V` = 0.5 V (the whole update scaled, so its direction is kept and the
+  linear rows' residual is scaled by 1 − α). Its value is not tuned. Piecewise-linear tables with
+  linear extrapolation cannot overflow (SPICE's main reason for limiting), but the limit is what
+  keeps the backtracking below short: a Newton step from a flat part of a table can be as long
+  as R·ΔI (a 100 kΩ divider stepped 1000.25 → 0 V into the saturating table below: about 2 kV),
+  and halving that down to the steep part takes more than the bounded halvings. Measured: with
+  the limit, 1 / 10 / 100 kΩ converge with 1 halving and at most 3 iterations per solve; without
+  it, 5 and 17 halvings at 1 and 10 kΩ, and 100 kΩ raises. It costs iterations elsewhere (clamp
+  gate, ideal step at 50 ps: at most 12 per solve with it, 7 without).
+* Backtracking (fix round 1, coordinator ruling): the step α·(x' − x_j) is accepted when the
+  Newton correction its residual would cause, computed with this iteration's factorization,
+  is small enough: |J_j⁻¹·F(x_j + α·dx)| <= (1 − α/2)·|dx|, F = A_k·x + N(x) − b, both norms over
+  the node voltages (V). Otherwise α is halved, at most :data:`NEWTON_BACKTRACK_HALVINGS` = 10
+  times; if none passes, the shortest step is taken. A trial evaluates only the devices'
+  currents and one solve with the existing factorization (nothing is factorized, nothing
+  committed). This is P. Deuflhard's natural monotonicity test (*Newton Methods for Nonlinear
+  Problems: Affine Invariance and Adaptive Algorithms*, Springer Series in Computational
+  Mathematics 35, 2004; chapter and section UNVERIFIED, the book not checked for this module: an
+  open item for the G0 owner), with plain halving in place of its predicted damping
+  factor. It is measured in volts because a residual norm over all rows mixes the branch rows'
+  volts with the KCL rows' amperes: after a source step the source row dominates and shrinks by
+  1 − α at every shortened step, so a decrease test on |F| (Armijo, factor 1 − 1e-4·α) was
+  measured to pass 16 iterations of a 2-cycle before it engaged (100 Ω divider below), a delay
+  expected (not measured) to grow with the ratio of the branch rows' volts to the KCL rows'
+  amperes, i.e. with the resistances. Why it is needed: on a monotone, passive table whose root
+  lies in a steep segment between flat ones (0.1 S for |V| < 0.1 V, ±10 mA flat beyond), plain
+  Newton from a flat part lands on the other flat part and back, and the voltage limit only
+  shortens that 2-cycle (review of task 0.1c: 100 Ω divider stepped 1.25 → 0 V, 30 Ω divider
+  0.55 → 0 V, the same table at a 50 Ω line's far end with 0 or 0.1 pF; all raised
+  :class:`ConvergenceError` with the limit on and off). With backtracking they converge in at most
+  3 iterations per solve, with the limit on or off, to independently solved roots
+  (``tests/test_si_newton.py``). For a smooth F and a nonsingular Jacobian a short enough step
+  always passes (the correction shrinks as 1 − α); with a piecewise-linear table the Jacobian
+  changes between segments and, at a table point, takes the slope above it, so no convergence
+  proof is claimed: what can still fail is a table with no solution in the circuit (a flat end
+  driven past its current), a non-monotonic table (several roots, or a residual minimum that is
+  not a root, where the halvings run out every time), an element whose voltage must move more
+  than NEWTON_MAX_ITERATIONS × NEWTON_VOLTAGE_LIMIT_V = 50 V in one solve (from the last solution,
+  or from 0 V at the operating point: even a linear table; measured, a 2-point 100 Ω table behind
+  100 Ω converges from 99 V and raises from 101 V), and progress too slow for the cap. Measured
+  besides the gates: the review's 24 IBIS-like pulldown probes (steep clamp below 0 V, 10 Ω
+  triode, flat saturation; at a line end under ideal steps; C_comp 0 / 0.1 / 1 pF; h = 5 and
+  37 ps) converge with at most 7 iterations per solve (6 before backtracking).
+* Convergence, both required, after a full (α = 1) iteration: the UPDATE, no node voltage changed
+  by more than :data:`NEWTON_UPDATE_TOL_V` = 1e-9 V; the RESIDUAL, every nonlinear element's
+  current at x_(j+1) is within :data:`NEWTON_ABS_TOL_A` = 1e-12 A + :data:`NEWTON_REL_TOL` = 1e-9 ×
+  max(|i|, |i_lin|) of its linearization at x_j. After a full iteration the linear rows hold to
+  rounding, so that difference is exactly the KCL residual the element leaves at its nodes: the
+  test is in amperes, relative to the element's own current (a residual over all rows would mix
+  the volts of branch rows with amperes, and count the rounding of large stamps). Node voltages
+  converged imply the branch currents, linear functions of them and of the history.
+* Cap: :data:`NEWTON_MAX_ITERATIONS` = 100 linear solves per solve time (SPICE's default DC
+  iteration limit ITL1: SPICE3f5 User's Manual, "Simulator Variables (.OPTIONS)"; its transient
+  limit ITL4 = 10 relies on cutting the step, which a fixed-step run cannot do), then
+  :class:`ConvergenceError` naming the time, the solve, the nodes still moving and the elements
+  not converged.
+* LU reuse: ``A_k + G`` changes only when a conductance in ``G`` changes (a table's segment, or
+  k(t)); it is factorized when (step kind, the bytes of ``G``) is new, and the last
+  :data:`NEWTON_LU_CACHE` = 8 factorizations are kept (least recently used dropped; this bounds the
+  memory of the nonlinear path, whose split-piece matrices are kept unfactorized in the
+  :data:`PIECE_CACHE` LRU). A 2-point table has one conductance, so it factorizes once per step
+  kind and piece, as the linear run does (equal counts measured with one split jump; with more
+  distinct kinds than the caches hold, the two paths evict differently and the counts can differ);
+  a k(t) ramp changes ``G`` at every solve on the ramp. A singular Jacobian (a node held only by
+  tables at zero slope, or with k = 0) raises :class:`CircuitError` with the time and the nodes:
+  no GMIN conductance is added (it would change every result). Circuits without nonlinear devices
+  never enter this path: one factorization per matrix, as before.
+* Measured (``tests/test_si_newton.py``): a 2-point table as a 100 Ω load behind a line, step in a
+  split sub-step, reproduces the resistor to 1.3e-15 relative with the same 6 factorizations (at
+  most 4 iterations per solve). Clamp gate (an open line, Z0 50 Ω, Td 1 ns, driven 0 → 5 V
+  through 25 Ω, a 50-point exponential diode table to a 3.3 V rail at the far end; coordinator
+  ruling on which h binds it): with a 100 ps linear edge, h vs h/2 differ by 1.8e-15 V at
+  h = 5 ps (t_r/20; h divides Td, and every sample equals the exact continuous-time solution of
+  the bounces to 2.5e-13 V) and by 0.26 % (near end) / 0.0087 % (far end) of the swing at the
+  non-commensurate h = 4.7 ps (samples off the exact solution by up to 21 mV / 0.64 mV, the
+  line's interpolation at the edge's corners, ``tline.py``); at most 8 iterations per solve; no
+  sample at either end, at h or h/2, leaves the exact solution's range (the near end's physical
+  maximum is 4.637 V: while the edge rises the clamp is still off and the far end reflects as an
+  open end, a reflection that reaches the near end at 2·Td). With an ideal step at h = 50 ps
+  (commensurate): at most 12 iterations per solve, every sample equal to the exact solution's
+  left limit to 2.5e-13 V, the first far-end plateau to the independent root to 2e-16.
+* Ideal edges through a line at a non-commensurate h (declared; review of task 0.1c): the line
+  interpolates an ideal step's arrival between its samples (``tline.py``), so the sample next to
+  each arrival carries an error of the order of the swing whose size is set by where that
+  sample falls relative to the arrival, not by h: it does not shrink as h does. Behind a
+  nonlinear load it can leave a sample outside both physical levels. Clamp gate with the ideal
+  step, h = 29 ps run at h/2 = 14.5 ps: the far-end sample at 1.0005 ns, 0.5 ps after the
+  arrival, reads 3.678 V (the plateau is 4.056 V), below the clamp's knee, so the line's
+  reflected Branin wave v + Z0·i is 3.678 V there instead of the clamped 1.445 V, and the near end
+  reads 4.534 V at 2.001 ns, 0.72 V (18 % of the swing) above its upper level
+  3.815 V; at h = 2.899 ps, with a far-end sample 40 % into the source's first BE sub-step,
+  0.40 V above (4.212 V; 4.221 V at h/2). A linear load cannot leave its levels this way. Overshoot
+  and level metrics (tasks 2.x) therefore need the edges resolved by h (the gate's t_r/20 shows
+  none outside), or h dividing every delay.
+* Stiff nonlinear loads (declared; coordinator ruling: no damping added in 0.1c): an ideal step
+  arriving through a line is not BE-damped (``tline.py``), and a conducting clamp in parallel with
+  a capacitance is a very stiff mode (τ = C/(g_diode + 1/Z0)), so the trapezoidal rule leaves an
+  undamped alternation there. Measured, clamp gate with a far-end capacitor to ground, deviation
+  from the exact plateau (the far end's DC value once the capacitor is charged) on Td + 0.2 ns …
+  3·Td, at h = 50 / 25 / 12.5 ps: 0.1 pF (τ = 0.022 ps): max 13 / 28 / 37 mV, the alternation's
+  envelope decaying by 0.995 / 0.990 / 0.980 per step (fitted over the window), against the
+  linearised |(2 − h/τ)/(2 + h/τ)| = 0.998 / 0.997 / 0.993; 1 pF (τ = 0.22 ps): max 11 / 6.7 / 1.3
+  mV, envelope 0.950 / 0.950 / 0.931 per step against 0.983 / 0.966 / 0.933 (the convex diode
+  makes the alternation asymmetric, e.g. −13 / +3.4 mV, and damps it a little faster than the
+  linearised mode). The far end exceeds the exact plateau by at most 3.4–12 mV (≤ 0.3 % of the
+  4.06 V swing). Task 2.2's h ≤ τ_min/2 removes it only if τ_min counts the clamp's on-state
+  (sub-picosecond here).
 
 
 Speed: per step one sparse product with ``H_k``, one with ``B`` and one LU solve; no Python work
-per element. Correctness first: no further optimisation in this task.
+per element (with nonlinear devices: per Newton iteration one vectorised evaluation per device
+type, one LU solve, and a factorization when the Jacobian is new; a shortened or backtracked step
+adds per trial one evaluation per device type and one solve with the same factorization; a
+table's k(t) is sampled with the sources, once per run over all solve times). Correctness first:
+no further optimisation in this task.
 """
 
 from __future__ import annotations
@@ -224,6 +369,7 @@ from coppernicus.engine.si.circuit import (
     CurrentSource,
     Inductor,
     Resistor,
+    TableConductance,
     VoltageSource,
     Waveform,
 )
@@ -232,6 +378,20 @@ from coppernicus.engine.solve import Cancelled
 BE_SUBSTEPS = 16          # backward-Euler sub-steps of h/16 after each jump (module docstring)
 PIECE_CACHE = 4           # split-piece matrices kept at once (least recently used dropped)
 GRID_TOL = 1e-9           # a jump within GRID_TOL·h (+ 4 ulp) of a sub-grid time, either side, is at it
+
+# Newton–Raphson for nonlinear devices (module docstring, "Nonlinear devices")
+NEWTON_MAX_ITERATIONS = 100     # linear solves per solve time before ConvergenceError
+NEWTON_UPDATE_TOL_V = 1e-9      # converged: no node voltage changed by more than this in the last iteration
+NEWTON_ABS_TOL_A = 1e-12        # ... and each nonlinear current matches its linearization within
+NEWTON_REL_TOL = 1e-9           # NEWTON_ABS_TOL_A + NEWTON_REL_TOL·|current|
+NEWTON_VOLTAGE_LIMIT_V = 0.5    # an iteration moves no nonlinear element's voltage by more than this
+NEWTON_LU_CACHE = 8             # Jacobian factorizations kept (least recently used dropped)
+NEWTON_BACKTRACK_HALVINGS = 10  # halvings of a step whose residual does not shrink enough (then taken)
+
+
+class ConvergenceError(CircuitError):
+    """Newton–Raphson did not converge at a solve: the message names the time, the nodes and the
+    nonlinear elements involved."""
 
 
 @dataclass(frozen=True)
@@ -245,13 +405,16 @@ class StepKind:
 
 @dataclass(frozen=True)
 class Excitation:
-    """A known time function entering the right-hand side: ``b[rows] += coeffs · wave(t)``;
-    ``name`` the element it belongs to (for warnings)."""
+    """A known time function the engine samples at every solve time (jumps placed and sampled as
+    the module docstring's "Backward-Euler policy" says): ``b[rows] += coeffs · wave(t)``; ``name``
+    the element it belongs to and ``what`` what it is (for warnings). With no rows it enters no
+    equation: it is a value its device reads (``Device.sampled``), e.g. a table's k(t)."""
 
     rows: np.ndarray
     coeffs: np.ndarray
     wave: Waveform
     name: str = ""
+    what: str = "source"
 
 
 @dataclass(frozen=True)
@@ -295,6 +458,8 @@ class Device:
 
     n_branches: int = 0
     has_step_hooks: bool = False
+    nonlinear: bool = False
+    reads_excitations: bool = False
 
     def __init__(self, elements: Sequence[object]) -> None:
         self.elements = list(elements)
@@ -332,11 +497,35 @@ class Device:
     def assumptions(self) -> List[str]:
         return []
 
+    def warnings(self) -> List[str]:
+        return []
+
+    def sampled(self, values: np.ndarray) -> None:
+        pass
+
     def rhs(self, b: np.ndarray, t_s: float, kind: StepKind) -> None:
         pass
 
     def commit(self, x: np.ndarray, t_s: float, on_grid: bool) -> None:
         pass
+
+    # ---- nonlinear devices (``nonlinear = True``); none of these may change state
+    def jacobian_pattern(self) -> Tuple[np.ndarray, np.ndarray]:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+
+    def linearize(self, x: np.ndarray, t_s: float, kind: Optional[StepKind],
+                  jac: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        return np.empty(0, dtype=np.int64), np.empty(0)
+
+    def mismatch(self, x: np.ndarray, x_lin: np.ndarray, t_s: float,
+                 kind: Optional[StepKind]) -> Tuple[np.ndarray, np.ndarray]:
+        return np.empty(0), np.empty(0)
+
+    def control_change(self, dx: np.ndarray) -> np.ndarray:
+        return np.empty(0)
+
+    def currents(self, x: np.ndarray, t_s: float, kind: Optional[StepKind]) -> Tuple[np.ndarray, np.ndarray]:
+        return np.empty(0, dtype=np.int64), np.empty(0)
 
 
 class _TwoTerminal(Device):
@@ -488,12 +677,146 @@ class CurrentSourceDevice(_TwoTerminal):
         return {e.name: e.wave for e in self.elements}
 
 
+def _listed(names: Sequence[str], limit: int = 10) -> str:
+    shown = ", ".join(repr(nm) for nm in names[:limit])
+    return shown + (f" and {len(names) - limit} more" if len(names) > limit else "")
+
+
+class TableConductanceDevice(_TwoTerminal):
+    """Every :class:`~coppernicus.engine.si.circuit.TableConductance`: current a → b equal to
+    k(t)·I(V), V = v(a) − v(b), I piecewise linear through the table and extended linearly beyond
+    its ends (the end segments' slopes). Tables of different lengths are padded into one array per
+    quantity so that every evaluation is vectorised over the elements. At a table point the slope
+    is the one of the segment above it. No stamps: the element enters only through
+    :meth:`linearize`. ``commit`` records the range of V over the accepted solutions, for the
+    extrapolation warning."""
+
+    nonlinear = True
+    has_step_hooks = True
+    reads_excitations = True
+
+    def bind(self, node_index, first_branch):
+        self._nodes(node_index, "a", "b")
+        m = len(self.elements)
+        n_pts = np.array([len(e.v_points_v) for e in self.elements])
+        width = int(n_pts.max())
+        self.vp = np.zeros((m, width))
+        self.ip = np.zeros((m, width))
+        self.slope = np.zeros((m, width - 1))
+        self.inner = np.full((m, width - 2), np.inf)      # interior points: count those <= V
+        for j, e in enumerate(self.elements):
+            v, i = np.array(e.v_points_v, dtype=float), np.array(e.i_points_a, dtype=float)
+            self.vp[j, :len(v)], self.ip[j, :len(i)] = v, i
+            self.slope[j, :len(v) - 1] = np.diff(i) / np.diff(v)
+            self.inner[j, :len(v) - 2] = v[1:-1]
+        self.v_first = self.vp[:, 0].copy()
+        self.v_last = np.array([e.v_points_v[-1] for e in self.elements], dtype=float)
+        self.row = np.arange(m)
+        self.k_rows = np.array([j for j, e in enumerate(self.elements) if e.k is not None], dtype=np.int64)
+        self.k = np.ones(m)                                 # k(t) of the current solve (1: none given)
+        self.seen_lo = np.full(m, np.inf)
+        self.seen_hi = np.full(m, -np.inf)
+        self.jumping: List[str] = []
+
+    def excitations(self):
+        """Each given k(t), a waveform with no rows: the engine samples it like a source (jumps
+        placed, the value before a jump taken at a solve time, a sub-step's mean around a jump
+        inside it) and hands the values to :meth:`sampled` before each solve."""
+        return [Excitation(np.empty(0, dtype=np.int64), np.empty(0), e.k, e.name, "k(t) of table conductance")
+                for e in self.elements if e.k is not None]
+
+    def sampled(self, values):
+        self.k[self.k_rows] = values
+
+    def _volts(self, x):
+        va = np.where(self.ia >= 0, x[self.ia], 0.0)        # ground (−1) is 0 V
+        vb = np.where(self.ib >= 0, x[self.ib], 0.0)
+        return va - vb
+
+    def _eval(self, v):
+        """Current k·I(V) and conductance k·dI/dV of every element at the voltages ``v`` (k as
+        sampled for the current solve)."""
+        seg = (v[:, None] >= self.inner).sum(axis=1)
+        slope = self.slope[self.row, seg]
+        i = self.ip[self.row, seg] + slope * (v - self.vp[self.row, seg])
+        return self.k * i, self.k * slope
+
+    def jacobian_pattern(self):
+        ia, ib = self.ia, self.ib
+        return np.concatenate([ia, ib, ia, ib]), np.concatenate([ia, ib, ib, ia])
+
+    def linearize(self, x, t_s, kind, jac):
+        v = self._volts(x)
+        i, g = self._eval(v)
+        jac[:] = np.concatenate([g, g, -g, -g])
+        i_eq = i - g * v                                    # Norton: i ≈ g·V + i_eq
+        return np.concatenate([self.ia, self.ib]), np.concatenate([i_eq, -i_eq])
+
+    def mismatch(self, x, x_lin, t_s, kind):
+        v, v0 = self._volts(x), self._volts(x_lin)
+        i, _ = self._eval(v)
+        i0, g0 = self._eval(v0)
+        lin = i0 + g0 * (v - v0)
+        return np.abs(i - lin), np.maximum(np.abs(i), np.abs(lin))
+
+    def control_change(self, dx):
+        return np.abs(self._volts(dx))
+
+    def currents(self, x, t_s, kind):
+        i, _ = self._eval(self._volts(x))
+        return np.concatenate([self.ia, self.ib]), np.concatenate([i, -i])
+
+    def commit(self, x, t_s, on_grid):
+        v = self._volts(x)
+        np.minimum(self.seen_lo, v, out=self.seen_lo)
+        np.maximum(self.seen_hi, v, out=self.seen_hi)
+
+    def jumps_s(self, stop_s, start_s=0.0):
+        """None of its own: k(t)'s jumps are its excitations', which the engine lists. Only notes
+        which elements have one, for the assumptions."""
+        self.jumping = [e.name for e in self.elements if e.k is not None and e.k.jumps_s(stop_s, start_s)]
+        return []
+
+    def dc_paths(self):
+        return [DcPath(e.name, e.a, e.b, False) for e in self.elements]
+
+    def assumptions(self):
+        out = [f"table conductances ({len(self.names)}: {_listed(self.names)}): current k(t)·I(V) from "
+               f"a to b, V = v(a) - v(b), I piecewise linear through each table's points and "
+               f"extrapolated linearly outside them with the slopes of its end segments; at a table "
+               f"point the Newton Jacobian takes the slope of the segment above it"]
+        if self.k_rows.size:
+            out.append("k(t) sampled by the engine exactly like a source waveform (the same solve "
+                       "times, the same jump placement): its slope changes (ramp corners, PWL points) "
+                       "are integrated by the trapezoidal rule at the grid times, as a source's are")
+        if self.jumping:
+            out.append(f"k(t) value jump(s) of {_listed(self.jumping)} in the run: handled as a source's "
+                       f"jump (a jump within 1e-9·h of a solve time is taken there with the value "
+                       f"before it, the operating point included; one in the last sub-step before a "
+                       f"grid time splits it; the BE sub-steps follow); a jump inside an earlier "
+                       f"sub-step enters it as k's mean over the sub-step, which multiplies I(V) at "
+                       f"the sub-step's end: exact for the charge only while V is constant over the "
+                       f"sub-step (h/16), first order otherwise, as the sub-step's BE is")
+        return out
+
+    def warnings(self):
+        out = []
+        for j, e in enumerate(self.elements):
+            lo, hi = float(self.seen_lo[j]), float(self.seen_hi[j])
+            if lo < self.v_first[j] or hi > self.v_last[j]:
+                out.append(f"table conductance {e.name!r}: V = v(a) - v(b) reached {lo:.6g} … {hi:.6g} V, "
+                           f"outside its table [{self.v_first[j]:.6g}, {self.v_last[j]:.6g}] V: the current "
+                           f"there is extrapolated linearly (end segments' slopes), not data")
+        return out
+
+
 _DEVICES: Dict[type, type] = {
     Resistor: ResistorDevice,
     Capacitor: CapacitorDevice,
     Inductor: InductorDevice,
     VoltageSource: VoltageSourceDevice,
     CurrentSource: CurrentSourceDevice,
+    TableConductance: TableConductanceDevice,
 }
 
 
@@ -510,8 +833,10 @@ class TransientResult:
     its waveform). Run facts: ``step_s`` h, ``end_s`` the last time, ``be_substeps``,
     ``be_intervals`` (grid intervals sub-stepped for a jump's BE damping), ``jumps_s`` (the value
     jumps in the run, as taken: one within 1e-9·h before t = 0 is listed at 0),
-    ``n_factorizations`` (LU factorizations, the operating point included), ``n_solves`` (time-step
-    solves); ``assumptions`` and ``warnings`` as data."""
+    ``n_factorizations`` (LU factorizations, the operating point included; with nonlinear devices
+    one per distinct Newton Jacobian), ``n_solves`` (time-step solves), ``newton_iterations`` (linear
+    solves of the Newton iterations, the operating point included; 0 without nonlinear devices) and
+    ``newton_max_iterations`` (the most in one solve); ``assumptions`` and ``warnings`` as data."""
 
     times_s: np.ndarray
     node_voltages_v: Dict[str, np.ndarray]
@@ -525,6 +850,8 @@ class TransientResult:
     n_solves: int
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    newton_iterations: int = 0
+    newton_max_iterations: int = 0
 
 
 def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int = BE_SUBSTEPS,
@@ -537,8 +864,11 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     pure trapezoidal, for verification). Every ``check_every_steps`` grid steps ``cancel()`` is
     called (True raises :class:`coppernicus.engine.solve.Cancelled`) and ``progress(fraction)``
     gets the fraction of steps done (1.0 at the end). Raises :class:`CircuitError` naming the
-    element when the initial operating point cannot be solved, and ``ValueError`` naming it when
-    a device cannot run at ``step_s`` (``Device.prepare``: a line shorter than h)."""
+    element when the initial operating point cannot be solved (or a Newton Jacobian is singular,
+    with the time), :class:`ConvergenceError` (a :class:`CircuitError`) naming the time, the nodes
+    and the nonlinear elements when Newton–Raphson does not converge within
+    :data:`NEWTON_MAX_ITERATIONS`, and ``ValueError`` naming the element when a device cannot run at
+    ``step_s`` (``Device.prepare``: a line shorter than h)."""
     h, stop = float(step_s), float(stop_s)
     if not (math.isfinite(h) and h > 0):
         raise ValueError(f"step_s must be a finite value > 0, got {step_s!r}")
@@ -555,7 +885,15 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     devices, n = _compile(circuit)
     for d in devices:
         d.prepare(h)
-    excitations = [x for d in devices for x in d.excitations()]
+    nonlinear = [d for d in devices if d.nonlinear]
+    newton = _Newton(nonlinear, n, circuit) if nonlinear else None   # linear circuits: no Newton
+    excitations: List[Excitation] = []
+    readers = []                                       # (device, its first and last excitation + 1)
+    for d in devices:
+        own = d.excitations()
+        if d.reads_excitations and own:
+            readers.append((d, len(excitations), len(excitations) + len(own)))
+        excitations.extend(own)
     b_src = _excitation_matrix(excitations, n)
 
     # ---- value jumps and the step plan
@@ -583,25 +921,34 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
             if point < 0:                                  # a jump taken at t = 0: value before it
                 s0[j] = value
         b_dc += b_src @ s0
-    x = _factor(a_dc.matrix(n), "the initial operating point").solve(b_dc)
-    n_fact = 1
+    for d, lo, hi in readers:
+        d.sampled(s0[lo:hi])
+    if newton is None:
+        x = _factor(a_dc.matrix(n), "the initial operating point").solve(b_dc)
+        n_fact = 1
+    else:                                                  # factorizations counted by the Newton loop
+        x = newton.solve("dc", a_dc.matrix(n), b_dc, np.zeros(n), 0.0, None, "the initial operating point")
+        n_fact = 0
     hooked = [d for d in devices if d.has_step_hooks]
     for d in hooked:
         d.commit(x, 0.0, True)
 
-    # ---- step matrices, each factorized once
+    # ---- step matrices, each factorized once (with nonlinear devices: kept as matrices, the Newton
+    # loop factorizes A_k + G(x) per distinct Jacobian)
     def system(kind: StepKind):
         a, hist = Triplets(), Triplets()
         for d in devices:
             d.stamp(kind, a, hist)
+        if newton is not None:
+            return a.matrix(n), hist.matrix(n), kind
         return (_factor(a.matrix(n), f"the {kind.method} step matrix (dt = {kind.dt_s:.6g} s)"),
-                hist.matrix(n))
+                hist.matrix(n), kind)
 
     n_base = 3 if m > 0 else 1                          # kinds before the split pieces (_plan)
     systems = {}
     for kid in sorted(k for k in set(plan.kinds.tolist()) if k < n_base):
-        systems[kid] = system(plan.step_kinds[kid]) + (plan.step_kinds[kid],)
-        n_fact += 1
+        systems[kid] = system(plan.step_kinds[kid])
+        n_fact += newton is None
     pieces: "OrderedDict[int, tuple]" = OrderedDict()      # split-piece matrices, LRU
 
     # ---- recorded quantities
@@ -626,22 +973,27 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     for p, (kid, t, on_grid) in enumerate(zip(plan.kinds.tolist(), plan.times.tolist(),
                                               plan.on_grid.tolist())):
         if kid < n_base:
-            lu, hist, kind = systems[kid]
+            op, hist, kind = systems[kid]
         elif kid in pieces:
             pieces.move_to_end(kid)
-            lu, hist, kind = pieces[kid]
+            op, hist, kind = pieces[kid]
         else:
-            lu, hist, kind = pieces[kid] = system(plan.step_kinds[kid]) + (plan.step_kinds[kid],)
-            n_fact += 1
+            op, hist, kind = pieces[kid] = system(plan.step_kinds[kid])
+            n_fact += newton is None
             if len(pieces) > PIECE_CACHE:
                 pieces.popitem(last=False)
         b = hist @ x
         if s_all is not None:
             b += b_src @ s_all[p]
-        for d in hooked:
+        for d, lo, hi in readers:
+            d.sampled(s_all[p, lo:hi])
+        for d in hooked:                                   # once per solve, before any iteration
             d.rhs(b, t, kind)
-        x = lu.solve(b)
-        for d in hooked:
+        if newton is None:
+            x = op.solve(b)
+        else:
+            x = newton.solve(kid, op, b, x, t, kind, f"the {kind.method} solve over dt = {kind.dt_s:.6g} s")
+        for d in hooked:                                   # once per accepted solve
             d.commit(x, t, on_grid)
         if on_grid:
             k += 1
@@ -674,16 +1026,17 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     assumptions = [
         "initial state: the DC operating point at t = 0 (capacitors open, inductors short, every "
         "source at its t = 0 value; at a jump the value before it)",
-        f"integration: trapezoidal at the fixed step h = {h:.6g} s; each source value jump starts "
+        f"integration: trapezoidal at the fixed step h = {h:.6g} s; each value jump of a source or "
+        f"of a table conductance's k(t) starts "
         f"{m} backward-Euler sub-steps of h/{m} at the sub-step that holds it, and trapezoidal "
         f"sub-steps of h/{m} fill the rest of the intervals those touch ({plan.be_intervals} "
         f"interval(s)); slope changes (ramp corners, PWL points) are integrated by the trapezoidal "
         f"rule, undamped, at the grid times" if m > 0 else
         f"integration: trapezoidal at the fixed step h = {h:.6g} s, backward-Euler damping off",
-        "source waveforms sampled at the solve times; ideal jumps are left-continuous; a jump within "
-        "1e-9·h of a grid or sub-step time is taken at that time (the value before it is sampled "
-        f"there); {plan.inside} source jump(s) between sub-step times enter the sub-step holding them "
-        "as the source's mean over it (exact for linear pieces)",
+        "source waveforms (and table conductances' k(t)) sampled at the solve times; ideal jumps are "
+        "left-continuous; a jump within 1e-9·h of a grid or sub-step time is taken at that time (the "
+        f"value before it is sampled there); {plan.inside} jump(s) between sub-step times enter the "
+        "sub-step holding them as the waveform's mean over it (exact for a source's linear pieces)",
     ]
     if plan.split:
         n_extra = len(set(plan.kinds.tolist()) - {0, 1, 2})
@@ -698,9 +1051,27 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     given = [ic for d in devices for ic in d.initial_conditions()]
     if given:
         assumptions.append(f"initial conditions used as given: {', '.join(given)}")
+    if newton is not None:
+        n_fact += newton.n_fact
+        assumptions.append(
+            f"nonlinear elements solved by Newton-Raphson at every solve (the operating point "
+            f"included, from 0 V; each step from the previous solution): converged when no node "
+            f"voltage changed by more than {NEWTON_UPDATE_TOL_V:g} V in the last iteration and each "
+            f"nonlinear element's current at the new iterate is within {NEWTON_ABS_TOL_A:g} A + "
+            f"{NEWTON_REL_TOL:g}·|current| of its linearization (the KCL residual it leaves); an "
+            f"iteration that would move a nonlinear element's voltage by more than "
+            f"{NEWTON_VOLTAGE_LIMIT_V:g} V is shortened to that (the whole update scaled) and never "
+            f"counts as converged; a step is halved (at most {NEWTON_BACKTRACK_HALVINGS} times, then "
+            f"taken) while the Newton correction its residual would cause exceeds (1 - α/2) times its "
+            f"own, in node volts ({newton.halvings} halvings in the run); at most "
+            f"{NEWTON_MAX_ITERATIONS} iterations per solve, else an error; {newton.iterations} "
+            f"iterations in all, at most {newton.max_iterations} in one solve; a Jacobian is "
+            f"factorized only when the nonlinear conductances change ({newton.n_fact} factorizations); "
+            f"convergence is not proven for piecewise-linear tables: a table with no solution in the "
+            f"circuit or a non-monotonic one can still fail")
     for d in devices:
         assumptions.extend(d.assumptions())
-    warnings = []
+    warnings = [w for d in devices for w in d.warnings()]
     if given:
         warnings.append("initial conditions given: the start is not damped by backward Euler, so a "
                         "mode with h/τ > 2 they excite alternates in sign as it decays (trapezoidal "
@@ -714,14 +1085,16 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     for x_, used0 in zip(excitations, s0):
         before = float(x_.wave.at(np.array([-h]))[0])
         if before != used0:
-            warnings.append(f"source {x_.name!r} changes before t = 0 (its value at -h differs from "
+            warnings.append(f"{x_.what} {x_.name!r} changes before t = 0 (its value at -h differs from "
                             f"its t = 0 value): the run starts from the DC operating point at its "
                             f"t = 0 value as if it had been constant before; a ramp in progress at "
                             f"t = 0 is a slope corner there, undamped")
     return TransientResult(
         times_s=times, node_voltages_v=volts, source_currents_a=currents, step_s=h, end_s=end,
         be_substeps=m, be_intervals=plan.be_intervals, jumps_s=jumps, n_factorizations=n_fact,
-        n_solves=len(plan.times), assumptions=assumptions, warnings=warnings)
+        n_solves=len(plan.times), assumptions=assumptions, warnings=warnings,
+        newton_iterations=newton.iterations if newton else 0,
+        newton_max_iterations=newton.max_iterations if newton else 0)
 
 
 # ---------------------------------------------------------------------------------------- helpers
@@ -941,6 +1314,148 @@ def _factor(a: sp.csr_matrix, what: str):
                            f"for nodes held only by current sources") from exc
 
 
+class _Newton:
+    """Newton–Raphson at every solve of a run with nonlinear devices (module docstring, "Nonlinear
+    devices"): the Jacobian ``A_k + G(x)`` (``G`` the devices' conductances at the iterate, at their
+    fixed pattern) is factorized only when ``G`` changes, the factorizations kept in an LRU keyed by
+    the step kind and the bytes of ``G``."""
+
+    def __init__(self, devices: Sequence[Device], n: int, circuit: Circuit) -> None:
+        self.devices = list(devices)
+        self.n, self.nodes = n, list(circuit.nodes)
+        rows, cols, self.slices, start = [], [], [], 0
+        for d in self.devices:
+            r, c = d.jacobian_pattern()
+            rows.append(np.asarray(r, dtype=np.int64))
+            cols.append(np.asarray(c, dtype=np.int64))
+            self.slices.append(slice(start, start + len(rows[-1])))
+            start += len(rows[-1])
+        r, c = np.concatenate(rows), np.concatenate(cols)
+        self.keep = (r >= 0) & (c >= 0)
+        self.rows, self.cols = r[self.keep], c[self.keep]
+        self.jac = np.zeros(start)
+        self.lus: "OrderedDict[tuple, object]" = OrderedDict()
+        self.n_fact = 0
+        self.iterations = 0
+        self.max_iterations = 0
+        self.halvings = 0
+
+    def _linearize(self, x, t_s, kind):
+        """The devices' Norton currents (to subtract from the right-hand side) and conductances."""
+        b_nl = np.zeros(self.n)
+        for d, sl in zip(self.devices, self.slices):
+            rows, i_eq = d.linearize(x, t_s, kind, self.jac[sl])
+            keep = rows >= 0
+            np.add.at(b_nl, rows[keep], i_eq[keep])
+        return b_nl, self.jac[self.keep]
+
+    def _lu(self, key, a, g, t_s, what):
+        tag = (key, g.tobytes())
+        lu = self.lus.get(tag)
+        if lu is not None:
+            self.lus.move_to_end(tag)
+            return lu
+        jac = (a + sp.csr_matrix((g, (self.rows, self.cols)), shape=a.shape)).tocsc()
+        try:
+            lu = splu(jac)
+        except RuntimeError as exc:
+            empty = np.flatnonzero(np.asarray(abs(jac).sum(axis=1)).ravel()[:len(self.nodes)] == 0.0)
+            names = [self.nodes[i] for i in empty]
+            raise CircuitError(
+                f"the Jacobian of {what} at t = {t_s:.6g} s is singular ({exc})"
+                + (f": node(s) {_listed(names)} have no conductance at this iterate" if names else "")
+                + f"; nonlinear elements: {_listed(self._elements_at(set(names)))}. A table with zero "
+                f"slope where it operates (or k(t) = 0) conducts nothing there: give the node another "
+                f"path, or check the table") from exc
+        self.n_fact += 1
+        self.lus[tag] = lu
+        if len(self.lus) > NEWTON_LU_CACHE:
+            self.lus.popitem(last=False)
+        return lu
+
+    def _elements_at(self, nodes: set) -> List[str]:
+        """Nonlinear elements with a terminal among ``nodes`` (all of them when ``nodes`` is empty)."""
+        return [e.name for d in self.devices for e in d.elements
+                if not nodes or nodes.intersection(e.terminals())]
+
+    def _residual(self, a, b, x, t_s, kind) -> np.ndarray:
+        """F(x) = A·x + N(x) − b, every row (KCL rows in A, branch rows in V)."""
+        f = a @ x - b
+        for d in self.devices:
+            rows, cur = d.currents(x, t_s, kind)
+            keep = rows >= 0
+            np.add.at(f, rows[keep], cur[keep])
+        return f
+
+    def _converged(self, x, x_lin, t_s, kind) -> bool:
+        nn = len(self.nodes)
+        if np.max(np.abs(x[:nn] - x_lin[:nn]), initial=0.0) > NEWTON_UPDATE_TOL_V:
+            return False
+        return all(np.all(err <= NEWTON_ABS_TOL_A + NEWTON_REL_TOL * scale)
+                   for err, scale in (d.mismatch(x, x_lin, t_s, kind) for d in self.devices))
+
+    def solve(self, key, a: sp.csr_matrix, b: np.ndarray, x0: np.ndarray, t_s: float,
+              kind: Optional[StepKind], what: str) -> np.ndarray:
+        """Solve ``A·x + N(x) = b`` from the iterate ``x0`` (the last accepted solution). Each
+        iteration solves the companion system (A + G)·x' = b − i_eq; a full step (α = 1) that meets
+        both tolerances is the solution; otherwise the step α·(x' − x) taken has α at most the voltage
+        limit's, halved while the Newton correction its residual would cause (with this iteration's
+        factorization) is not below (1 − α/2) times the step's, at most NEWTON_BACKTRACK_HALVINGS
+        times (the last, shortest step is then taken). Trial points only evaluate the devices'
+        currents and reuse the factorization: nothing is factorized or committed for them."""
+        nn = len(self.nodes)
+        x = x0
+        for it in range(1, NEWTON_MAX_ITERATIONS + 1):
+            b_nl, g = self._linearize(x, t_s, kind)
+            lu = self._lu(key, a, g, t_s, what)
+            x_full = lu.solve(b - b_nl)
+            dx = x_full - x
+            change = max((float(d.control_change(dx).max(initial=0.0)) for d in self.devices), default=0.0)
+            alpha = 1.0 if change <= NEWTON_VOLTAGE_LIMIT_V else NEWTON_VOLTAGE_LIMIT_V / change
+            if alpha == 1.0 and self._converged(x_full, x, t_s, kind):
+                self.iterations += it
+                self.max_iterations = max(self.max_iterations, it)
+                return x_full
+            trial = x_full if alpha == 1.0 else x + alpha * dx
+            size = float(np.linalg.norm(dx[:nn]))
+            if np.max(np.abs(dx[:nn]), initial=0.0) > NEWTON_UPDATE_TOL_V:   # else: noise, take it
+                for _ in range(NEWTON_BACKTRACK_HALVINGS):
+                    # the correction the trial's residual would cause, with this iteration's Jacobian
+                    again = lu.solve(-self._residual(a, b, trial, t_s, kind))
+                    if float(np.linalg.norm(again[:nn])) <= (1.0 - alpha / 2.0) * size:
+                        break
+                    alpha /= 2.0
+                    trial = x + alpha * dx
+                    self.halvings += 1
+            last = (x_full, x)
+            x = trial
+        raise ConvergenceError(self._not_converged(*last, t_s, kind, what))
+
+    def _not_converged(self, x_full, x_lin, t_s, kind, what) -> str:
+        nn = len(self.nodes)
+        upd = np.abs(x_full[:nn] - x_lin[:nn])
+        moving = [i for i in np.argsort(-upd) if upd[i] > NEWTON_UPDATE_TOL_V][:5]
+        parts = [f"{self.nodes[i]!r} (last full Newton update {upd[i]:.3g} V)" for i in moving]
+        bad = []
+        for d in self.devices:
+            err, scale = d.mismatch(x_full, x_lin, t_s, kind)
+            for e, er, sc in zip(d.elements, err, scale):
+                if er > NEWTON_ABS_TOL_A + NEWTON_REL_TOL * sc:
+                    bad.append(f"{e.name!r} (current off its linearization by {er:.3g} A; nodes "
+                               f"{', '.join(repr(t) for t in e.terminals())})")
+        return (f"Newton-Raphson did not converge at t = {t_s:.6g} s ({what}) after "
+                f"{NEWTON_MAX_ITERATIONS} iterations: nodes still moving: {', '.join(parts) or 'none'}; "
+                f"nonlinear elements not converged: {', '.join(bad[:10]) or 'none'}. The iteration "
+                f"(voltage-limited, with backtracking on the residual) cannot converge when an element's "
+                f"voltage must move more than {NEWTON_MAX_ITERATIONS} iterations × the voltage limit "
+                f"{NEWTON_VOLTAGE_LIMIT_V:g} V = {NEWTON_MAX_ITERATIONS * NEWTON_VOLTAGE_LIMIT_V:g} V in "
+                f"one solve (from the last solution, or from 0 V at the operating point), even on a "
+                f"linear table (a node's last full update above the limit: it was still travelling); it "
+                f"can also fail on a table with no solution in this circuit (a flat end driven past its "
+                f"current), on a non-monotonic table (several roots, or a residual minimum that is not a "
+                f"root) and, rarely, on slow progress across many table segments: check those tables")
+
+
 def _check_operating_point(circuit: Circuit, devices: Sequence[Device]) -> None:
     """Name the elements that make the operating point unsolvable (module docstring)."""
     paths = [pth for d in devices for pth in d.dc_paths()]
@@ -979,6 +1494,13 @@ def _check_operating_point(circuit: Circuit, devices: Sequence[Device]) -> None:
     for nm in circuit.nodes:
         if find(nm) != ground:
             raise CircuitError(
-                f"the initial operating point leaves node {nm!r} undetermined: no resistor, voltage "
-                f"source, inductor without an initial current or capacitor with an initial voltage "
-                f"connects it to ground (attached: {', '.join(attached[nm])})")
+                f"the initial operating point leaves node {nm!r} undetermined: no resistor, table "
+                f"conductance, line, voltage source, inductor without an initial current or capacitor "
+                f"with an initial voltage connects it to ground (attached: {', '.join(attached[nm])})")
+
+
+# Element types whose devices live in other modules register themselves when imported; importing
+# them here makes ``simulate`` work for every IR element without the caller importing them. They
+# import this module, which is complete by this line, so the cycle is harmless in either order.
+from coppernicus.engine.si import mtl as _mtl  # noqa: E402,F401
+from coppernicus.engine.si import tline as _tline  # noqa: E402,F401

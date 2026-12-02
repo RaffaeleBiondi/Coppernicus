@@ -34,7 +34,11 @@ resolution)
     track split there; an assumption gives the end's distance_mm off it); every crossing of two
     tracks' centre-lines (exact on arcs, from their circles) that is not that same contact; each
     part of the overlap with neither, at the centre-lines' closest points there (the middle of the
-    stretch parallel tracks share); each stretch of a track whose copper touches a pad's or
+    stretch parallel tracks share; found from the copper as drawn: on an arc's inner side the
+    exact copper there can be up to the chords' sagitta apart, the ``overlap`` issue giving the
+    centre-lines' distance, to compare with half the two widths added, and the place where the
+    two tracks' copper truly touches may then be left unjoined, a track end there listed as a
+    ``dangling_end`` that "touches nothing"); each stretch of a track whose copper touches a pad's or
     via's, at its point nearest their centre; two pads or vias, by a contact. Each but the first
     is an ``overlap`` issue (connected by copper; unusual routing). Left out, and stated in the
     assumptions with their numbers: (1) a candidate whose loop, the shortest walk it would close
@@ -45,7 +49,8 @@ resolution)
     or a bend just outside a pad (a track end that touches nothing else is joined even then: it
     does touch copper). Each candidate is judged alone, against the graph of the contacts above
     (before any copper join): two joins that close a loop only together are both made, and that
-    loop is listed however short its walk; (2) a crossing or closest-points candidate within
+    loop is listed however short its walk (e.g. two tracks the contacts leave apart that cross
+    twice: each crossing alone only joins them); (2) a crossing or closest-points candidate within
     the reach of a point already joined
     for the same pair (a joined end, the point it joined at, either track's point of an earlier
     crossing or closest-points join): the same contact; (3) closest points for a part of the
@@ -60,7 +65,8 @@ resolution)
     length, in closed form from the copper's outline (a pad's polygon, a via's circle), and the
     same stretches place the junction, merge the cuts and start the walks of (1). A path through
     the junction so counts, beside or over that copper (the track may cross the pad's inside), up
-    to the stretch's length (e.g. a track grazing a long pad lengthwise). A track's cuts at one
+    to the length of its contact region (below: the stretch, with the cuts linked to it), e.g. a
+    track grazing a long pad lengthwise. A track's cuts at one
     pad or via are one cut while they lie in one contact region: a contact stretch, together with
     every cut at that pad or via outside the stretches (made by another track whose own copper
     touches it: a wider stub ending on the track just before the pad, a corner there) whose walk
@@ -72,13 +78,14 @@ resolution)
     drawn; the overlap issue names the cut kept. Only a track that leaves that copper and comes
     back (two stretches that no such cut links), or is cut there further than the reach from its
     stretch, gets a second cut there, the piece between being a loop on that node.
-    Contact is decided by the exact copper. Overlapping pairs are found from the copper as drawn
-    (polygons; an arc's from its chords, which reach past the arc on its inner side by up to
-    their sagitta); a track with no contact stretch with a pad or via its drawn copper overlaps
-    is NOT joined to it: a ``near_miss`` issue naming both. (Not so for two tracks joined at
-    their closest points: those come from the polygons, and on an arc's inner side the exact
-    copper there can be up to the sagitta apart; the ``overlap`` issue gives the centre-lines'
-    distance, to compare with half the two widths added.)
+    Drawn and exact copper. Overlapping pairs are found from the copper as drawn (polygons; an
+    arc's from its chords, which reach past the arc on its inner side, and fall short of it on its
+    outer side, by up to their sagitta). So a real contact on an arc's outer side, where only the
+    exact copper touches, can be missed: no pair, no join, and it shows only as ``islands`` or a
+    ``dangling_end``. Among the pairs found, a track and a pad or via are joined only where their
+    exact copper touches: a track with no contact stretch with a pad or via its drawn copper
+    overlaps is NOT joined to it (a ``near_miss`` issue naming both). Two tracks' closest points
+    come from the polygons (above, with the two-track joins).
     The same XY on two layers is NOT a connection unless one via or plated pad spans both layers
     there.
     Lengths: a track piece's centre-line length between its two cuts (the track's own end
@@ -654,7 +661,12 @@ class _Builder:
             "its nearest centre-line point; each crossing of two centre-lines, each other part of their "
             "overlap (at the closest points), each stretch of a track over a pad or via (at its point "
             "nearest their centre) and each pair of overlapping pads or vias (by a contact) is joined and "
-            "listed as an overlap issue.",
+            "listed as an overlap issue. Two tracks' closest points are found from the copper as drawn "
+            "(an arc as a polygon of chords): on an arc's inner side the join can be where the exact "
+            "copper is up to the chords' sagitta apart (the overlap issue gives the centre-lines' "
+            "distance there, to compare with half the two widths added), and the place where the two "
+            "tracks' copper truly touches may then be left unjoined, a track end there listed as a "
+            "dangling_end that \"touches nothing\".",
             "Corner copper: a copper join is left out when the loop it would close, the shortest walk "
             "through the graph from one item back to the other, is no longer than the reach, half the "
             "two tracks' widths added (a pad or via adds 0: its copper is its node). Every track the "
@@ -665,9 +677,8 @@ class _Builder:
             "before any copper join: one that would by itself close a loop that short is left out "
             "(e.g. a chamfer's, a fan-out's from one pad, a bend just outside a pad or via), but two "
             "joins that close a loop only together are both made and that loop is listed, however "
-            "short its walk (e.g. a track ending beside a pad and taken into it by a short track, "
-            "with a stub joined to both further along). A track end that touches nothing else is "
-            "joined even then.",
+            "short its walk (e.g. two tracks the contacts leave apart that cross twice: each crossing "
+            "alone only joins them). A track end that touches nothing else is joined even then.",
             "Same contact: for one pair of tracks, a crossing or closest-points join within the reach "
             "of a point already joined for that pair (a joined end, the point it joined at, either "
             "track's point of an earlier crossing or closest-points join) is left out; and a part of "
@@ -679,7 +690,8 @@ class _Builder:
             "that copper; its ends exact, from the pad's polygon or the via's circle) nearest their "
             "centre; of two stretch ends as near within the tolerance, the one with the smaller (x, y). "
             "A path through it so counts, beside or over that copper (the track may cross the pad's "
-            "inside), up to the stretch's length (e.g. a track grazing a long pad lengthwise). A "
+            "inside), up to the length of its contact region (below: the stretch, with the cuts linked "
+            "to it), e.g. a track grazing a long pad lengthwise. A "
             "track's cuts at one pad or via are one cut while they lie in one contact region: a "
             "contact stretch, together with every cut at that pad or via outside the stretches (made "
             "by another track whose own copper touches it, e.g. a wider stub ending on the track just "
@@ -691,14 +703,13 @@ class _Builder:
             "way the track is drawn; the overlap issue names the cut kept. Only a track that leaves "
             "that copper and comes back (two stretches that no such cut links), or is cut there further than "
             "the reach from its stretch, gets a second cut there (the piece between: a loop on it). "
-            "Contact is decided by the exact copper: overlapping pairs are found from the copper as "
-            "drawn (an arc as a polygon of chords, which reaches past the arc on its inner side by up "
-            "to the chords' sagitta), and where a track has no contact stretch with the pad or via "
-            "no join is made: a near_miss issue naming both. (Two tracks whose copper as drawn "
-            "overlaps where neither ends nor crosses are joined at the closest points found from "
-            "those polygons, as before: on an arc's inner side that can be where the exact copper "
-            "is up to the sagitta apart; the overlap issue gives the centre-lines' distance there, "
-            "to compare with half the two widths added.)",
+            "Drawn and exact copper: overlapping pairs are found from the copper as drawn (an arc as a "
+            "polygon of chords, which reaches past the arc on its inner side, and falls short of it on "
+            "its outer side, by up to the chords' sagitta), so a real contact on an arc's outer side, "
+            "where only the exact copper touches, can be missed: no join, and it shows only as islands "
+            "or a dangling end. Among the pairs found, a track and a pad or via are joined only where "
+            "their exact copper touches: where the track has no contact stretch with the pad or via, "
+            "no join is made (a near_miss issue naming both).",
             "Via in pad and stacked vias: a via whose centre lies in a pad's copper, or in another via's "
             "copper, on a layer both have is joined to it there (a contact of length 0).",
             "A pad's or via's copper on one layer is one node at its position: nothing is added for the "
@@ -756,8 +767,9 @@ class _Builder:
 
     def _name_kept_cuts(self):
         """Each track-over-pad/via overlap issue names the point the graph is cut at: the cut
-        kept for that contact stretch (see :meth:`_assemble`), which is the junction itself unless
-        it was merged into the track's own end or another cut within the tolerance of it."""
+        kept for that contact region (see :meth:`_assemble` and :meth:`_regions`), which is the
+        junction itself unless it was merged into the track's own end or another cut within the
+        tolerance of it."""
         for k, layer_id, track, anchor, t in self.over_joins:
             kept = self.cut_of.get((track.track, self._contact(track.track, t, anchor.node)), t)
             if kept != t:
