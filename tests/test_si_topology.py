@@ -1,0 +1,483 @@
+"""Layer-aware SI topology (engine/si/topology.py) on the synthetic SI boards (engine/synthetic.py).
+
+Gates (task 1.2): each synthetic board gives the expected graph (node and edge counts, path lengths
+exact to 1e-9 mm for straight and arc geometry) and its full issue list; the coincident-XY trap is
+NOT connected. Expected lengths are the boards' closed forms, written out here.
+"""
+
+import dataclasses
+import math
+
+import pytest
+from shapely.geometry import box
+
+from coppernicus.engine.si.topology import (
+    COINCIDENT_XY,
+    DANGLING_END,
+    ISLANDS,
+    LOOP,
+    OVERLAP,
+    ZERO_LENGTH,
+    ZONE,
+    NetGraph,
+    TopologyError,
+    net_graph,
+)
+from coppernicus.engine.synthetic import (
+    IN1,
+    IN2,
+    Arcs,
+    B,
+    F,
+    LayerChange,
+    Microstrip,
+    NoReference,
+    SeriesR,
+    SiLine,
+    Stripline,
+    Stub,
+    SyntheticBoard,
+    TBranch,
+    Trap,
+    arcs_board,
+    layer_change_board,
+    microstrip_board,
+    no_reference_board,
+    series_r_board,
+    si_stackup,
+    stripline_board,
+    stub_board,
+    t_branch_board,
+    trap_board,
+)
+
+GATE_MM = 1e-9          # path lengths: exact by construction (absolute, mm)
+
+
+def kinds(g: NetGraph):
+    return sorted(i.kind for i in g.issues)
+
+
+def pad(g: NetGraph, ref: str, pin: str = "1") -> int:
+    nodes = g.pad_nodes(ref, pin)
+    assert nodes, f"no pad node {ref}.{pin}"
+    return nodes[0].id
+
+
+def node_at(g: NetGraph, x: float, y: float, layer: int):
+    hits = [n for n in g.nodes if n.layer_id == layer and math.hypot(n.x_mm - x, n.y_mm - y) <= 1e-9]
+    assert len(hits) == 1, hits
+    return hits[0]
+
+
+def z_mid(stackup, layer):
+    return stackup.layer(layer).z_mid_mm
+
+
+def assert_plain(value):
+    """Plain data only: no KiPI objects leave the graph."""
+    if dataclasses.is_dataclass(value):
+        for f in dataclasses.fields(value):
+            assert_plain(getattr(value, f.name))
+    elif isinstance(value, (tuple, list)):
+        for v in value:
+            assert_plain(v)
+    else:
+        assert value is None or isinstance(value, (int, float, str, bool)), type(value)
+
+
+# ---------------------------------------------------------------------- gate boards
+
+def test_microstrip_line():
+    g = net_graph(microstrip_board(), Microstrip.NET)
+    assert (len(g.nodes), len(g.edges)) == (2, 1)
+    assert g.issues == ()
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - (Microstrip.X1 - Microstrip.X0)) <= GATE_MM
+    assert p.barrel_length_mm == 0.0
+    assert p.unique
+    assert g.edges[0].kind == "track" and g.edges[0].width_mm == SiLine.W and g.edges[0].layer_id == F
+
+
+def test_stripline_line():
+    snap = stripline_board()
+    g = net_graph(snap, Stripline.NET)
+    # two pads + a through via on each of the four layers, twice; 3 tracks + 2 x 3 barrel pieces
+    assert (len(g.nodes), len(g.edges)) == (10, 9)
+    assert g.issues == ()
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    lead = Stripline.X_VIA[0] - Stripline.X_PAD[0]
+    assert abs(p.track_length_mm - (2 * lead + (Stripline.X_VIA[1] - Stripline.X_VIA[0]))) <= GATE_MM
+    st = snap.stackup
+    assert abs(p.barrel_length_mm - 2 * (z_mid(st, F) - z_mid(st, IN2))) <= GATE_MM
+    assert [s.edge.kind for s in p.steps] == ["track", "via", "via", "track", "via", "via", "track"]
+    inner = [s.edge for s in p.steps if s.edge.kind == "track" and s.edge.layer_id == IN2]
+    assert len(inner) == 1 and inner[0].width_mm == SiLine.W_INNER
+    # the via stubs (In2 -> B) are barrel ends, not dangling track ends
+    for x in Stripline.X_VIA:
+        stub = node_at(g, x, 0.0, B)
+        assert stub.kind == "via" and g.degree(stub.id) == 1
+
+
+def test_layer_change_through_a_via():
+    snap = layer_change_board()
+    g = net_graph(snap, LayerChange.NET)
+    assert (len(g.nodes), len(g.edges)) == (6, 5)
+    assert g.issues == ()
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - LayerChange.X1) <= GATE_MM
+    st = snap.stackup
+    assert abs(p.barrel_length_mm - (z_mid(st, F) - z_mid(st, B))) <= GATE_MM
+    assert [g.nodes[n].layer_id for n in p.nodes] == [F, F, IN1, IN2, B, B]
+    # the GND stitching via is another net: not in this graph
+    assert not any((n.x_mm, n.y_mm) == LayerChange.STITCH for n in g.nodes)
+
+
+def test_stub():
+    g = net_graph(stub_board(), Stub.NET)
+    # pads U1, U2; the stub lands on the main track's interior (split there); its open end
+    assert (len(g.nodes), len(g.edges)) == (4, 3)
+    assert kinds(g) == [DANGLING_END]
+    end = g.issues[0]
+    assert (end.x_mm, end.y_mm, end.layer_id) == (Stub.X_STUB, Stub.Y_END, F)
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - (Stub.X1 - Stub.X0)) <= GATE_MM
+    tee = node_at(g, Stub.X_STUB, 0.0, F)
+    assert tee.kind == "point" and g.degree(tee.id) == 3
+    to_end = g.path(pad(g, "U1"), node_at(g, Stub.X_STUB, Stub.Y_END, F).id)
+    assert abs(to_end.track_length_mm - (Stub.X_STUB - Stub.X0 + abs(Stub.Y_END))) <= GATE_MM
+
+
+def test_t_branch_to_two_receivers():
+    g = net_graph(t_branch_board(), TBranch.NET)
+    assert (len(g.nodes), len(g.edges)) == (6, 5)
+    assert g.issues == ()
+    jx, jy = TBranch.JUNCTION
+    assert g.degree(node_at(g, jx, jy, F).id) == 3
+    u1, u2, u3 = pad(g, "U1"), pad(g, "U2"), pad(g, "U3")
+    assert abs(g.path(u1, u2).track_length_mm - 50.0) <= GATE_MM       # 20 + 10 + 20
+    assert abs(g.path(u1, u3).track_length_mm - 35.0) <= GATE_MM       # 20 + 5 + 10
+    assert abs(g.path(u2, u3).track_length_mm - 45.0) <= GATE_MM       # 30 + 15
+    assert g.path(u1, u2).unique and g.path(u1, u3).unique
+
+
+def test_series_resistor_between_two_nets():
+    snap = series_r_board()
+    a, b = SeriesR.NETS
+    ga, gb = net_graph(snap, a), net_graph(snap, b)
+    for g in (ga, gb):
+        assert (len(g.nodes), len(g.edges)) == (2, 1)
+        assert g.issues == ()
+    pa = ga.path(pad(ga, "U1"), pad(ga, "R1", "1"))
+    pb = gb.path(pad(gb, "R1", "2"), pad(gb, "U2"))
+    assert abs(pa.track_length_mm - SeriesR.R_X[0]) <= GATE_MM
+    assert abs(pb.track_length_mm - (SeriesR.X1 - SeriesR.R_X[1])) <= GATE_MM
+    r1 = ga.pad_nodes("R1", "1")[0]
+    assert (r1.ref, r1.pin, r1.kind) == ("R1", "1", "pad")
+    assert gb.pad_nodes("R1", "2")[0].item != r1.item
+    assert {f.value for f in snap.footprints if f.reference == "R1"} == {SeriesR.VALUE}
+
+
+def test_arc_segments_exact_length():
+    g = net_graph(arcs_board(), Arcs.NET)
+    assert (len(g.nodes), len(g.edges)) == (6, 5)
+    assert g.issues == ()
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    expected = 3 * Arcs.STRAIGHT + 2 * (math.pi / 2) * Arcs.R          # 30 + 5 pi
+    assert abs(p.track_length_mm - expected) <= GATE_MM
+    arcs = [e for e in g.edges if e.kind == "arc"]
+    assert len(arcs) == 2
+    for e in arcs:
+        assert abs(e.radius_mm - Arcs.R) <= GATE_MM
+        assert abs(abs(e.sweep_rad) - math.pi / 2) <= 1e-12
+        assert abs(e.length_mm - math.pi / 2 * Arcs.R) <= GATE_MM
+    # the two quarter arcs turn opposite ways (an S-bend)
+    assert arcs[0].sweep_rad * arcs[1].sweep_rad < 0
+
+
+def test_section_with_no_reference_plane():
+    snap = no_reference_board()
+    g = net_graph(snap, NoReference.NET)
+    assert (len(g.nodes), len(g.edges)) == (2, 1)
+    assert g.issues == ()
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - (NoReference.X1 - NoReference.X0)) <= GATE_MM
+    # no copper of any other net over the gap, on any layer
+    x0, x1 = NoReference.GAP
+    gap = box(x0, -100, x1, 100)
+    for z in snap.zones:
+        for polys in z.filled.values():
+            for q in polys:
+                assert not box(*_bounds(q.outline)).intersection(gap).area > 0
+
+
+def _bounds(ring):
+    xs, ys = [p[0] for p in ring], [p[1] for p in ring]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def test_trap_same_xy_different_layers_is_not_connected():
+    g = net_graph(trap_board(), Trap.NET)
+    u1, u2 = pad(g, "U1"), pad(g, "U2")
+    assert not g.connected(u1, u2)
+    with pytest.raises(TopologyError):
+        g.path(u1, u2)
+    assert (len(g.nodes), len(g.edges)) == (4, 2)
+    assert kinds(g) == sorted([COINCIDENT_XY, DANGLING_END, DANGLING_END, ISLANDS])
+    trap = next(i for i in g.issues if i.kind == COINCIDENT_XY)
+    assert (trap.x_mm, trap.y_mm) == (Trap.X_MEET, 0.0)
+    assert "NOT connected" in trap.message
+    assert len(g.components()) == 2
+
+
+def test_trap_blind_via_that_does_not_reach_is_not_connected():
+    g = net_graph(trap_board(via="blind"), Trap.NET)
+    assert not g.connected(pad(g, "U1"), pad(g, "U2"))
+    # pads U1, U2; the blind via on F.Cu and In1.Cu; the B.Cu track end under it
+    assert (len(g.nodes), len(g.edges)) == (5, 3)
+    assert kinds(g) == sorted([COINCIDENT_XY, DANGLING_END, ISLANDS])
+    dangling = next(i for i in g.issues if i.kind == DANGLING_END)
+    assert dangling.layer_id == B
+
+
+def test_trap_through_via_connects():
+    snap = trap_board(via="through")
+    g = net_graph(snap, Trap.NET)
+    assert (len(g.nodes), len(g.edges)) == (6, 5)
+    assert g.issues == ()
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - Trap.X1) <= GATE_MM
+    assert abs(p.barrel_length_mm - (z_mid(snap.stackup, F) - z_mid(snap.stackup, B))) <= GATE_MM
+
+
+# ---------------------------------------------------------------------- vias and pads
+
+def _board():
+    return SyntheticBoard("t", si_stackup())
+
+
+def test_micro_buried_blind_vias_join_only_their_layers():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (10, 0))
+    b.typed_via("N", 10.0, 0.0, (F, IN1), "micro", drill=0.1, dia=0.25)
+    b.track("N", IN1, 0.2, (10, 0), (20, 0))
+    b.typed_via("N", 20.0, 0.0, (IN1, IN2), "buried")
+    b.track("N", IN2, 0.2, (20, 0), (30, 0))
+    b.typed_via("N", 30.0, 0.0, (IN2, B), "blind")
+    b.track("N", B, 0.2, (30, 0), (40, 0))
+    b.square_pad("U2", "1", "N", 40.0, 0.0, 0.6, layers=(B,))
+    snap = b.snapshot()
+    g = net_graph(snap, "N")
+    assert (len(g.nodes), len(g.edges)) == (8, 7)
+    assert g.issues == ()
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - 40.0) <= GATE_MM
+    assert abs(p.barrel_length_mm - (z_mid(snap.stackup, F) - z_mid(snap.stackup, B))) <= GATE_MM
+    assert sorted(n.layer_id for n in g.nodes if n.kind == "via" and n.x_mm == 20.0) == [IN1, IN2]
+
+
+def test_track_end_inside_via_ring_and_on_a_layer_without_pad():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (9.8, 0))                 # ends 0.2 mm from the via centre
+    b.typed_via("N", 10.0, 0.0, (F, IN1, IN2, B), "through", drill=0.3, dia=0.6,
+                pad_mm={F: 0.6, B: 0.6})                     # inner pads removed: the barrel only
+    b.track("N", IN2, 0.2, (10.1, 0), (20, 0))             # inside the drill (r 0.15): joined
+    b.track("N", IN1, 0.2, (10.3, 0), (20, 5))             # outside the drill: not joined
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6, layers=(IN2,))
+    g = net_graph(b.snapshot(), "N")
+    assert g.connected(pad(g, "U1"), pad(g, "U2"))
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - (9.8 + 9.9)) <= GATE_MM
+    assert kinds(g) == sorted([DANGLING_END, DANGLING_END, ISLANDS])
+
+
+def test_plated_pad_joins_the_layers_of_its_shapes():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (10, 0))
+    b.square_pad("J1", "1", "N", 10.0, 0.0, 1.6, layers=(F, B), drill=1.0)
+    b.track("N", B, 0.2, (10, 0), (20, 0))
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6, layers=(B,))
+    snap = b.snapshot()
+    g = net_graph(snap, "N")
+    assert (len(g.nodes), len(g.edges)) == (4, 3)
+    assert g.issues == ()
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert [s.edge.kind for s in p.steps] == ["track", "pad", "track"]
+    assert abs(p.barrel_length_mm - (z_mid(snap.stackup, F) - z_mid(snap.stackup, B))) <= GATE_MM
+
+
+def test_via_in_pad_joins_the_pad():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.typed_via("N", 0.0, 0.0, (F, IN1, IN2, B), "through", drill=0.2, dia=0.4)
+    b.track("N", B, 0.2, (0, 0), (20, 0))
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6, layers=(B,))
+    g = net_graph(b.snapshot(), "N")
+    assert g.issues == ()
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert [s.edge.kind for s in p.steps] == ["contact", "via", "via", "via", "track"]
+    assert abs(p.track_length_mm - 20.0) <= GATE_MM
+
+
+# ---------------------------------------------------------------------- contacts and issues
+
+def test_noding_grid_tolerance():
+    def graph(gap):
+        b = _board()
+        b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+        b.track("N", F, 0.2, (0, 0), (10, 0))
+        b.track("N", F, 0.2, (10 + gap, 0), (20, 0))
+        b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6)
+        return net_graph(b.snapshot(), "N")
+
+    near = graph(0.5e-6)
+    assert near.tolerance_mm == 1e-6
+    assert (len(near.nodes), len(near.edges)) == (3, 2) and near.issues == ()
+    far = graph(2e-6)
+    assert not far.connected(pad(far, "U1"), pad(far, "U2"))
+    # the copper still overlaps there: listed, not joined
+    assert kinds(far) == sorted([DANGLING_END, DANGLING_END, OVERLAP, ISLANDS])
+
+
+def test_t_onto_an_arc_interior_splits_it_exactly():
+    r = 5.0
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    s = math.sqrt(0.5)
+    b.arc("N", F, 0.2, (0.0, 0.0), (r - r * s, r * s), (r, r))      # centre (r, 0)... quarter arc
+    b.square_pad("U2", "1", "N", r, r, 0.6)
+    tap = (r - r * s, r * s)
+    b.track("N", F, 0.2, tap, (tap[0] - 5.0, tap[1] + 5.0))
+    b.square_pad("U3", "1", "N", tap[0] - 5.0, tap[1] + 5.0, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert g.issues == ()
+    arcs = [e for e in g.edges if e.kind == "arc"]
+    assert len(arcs) == 2
+    for e in arcs:
+        assert abs(e.length_mm - math.pi / 4 * r) <= GATE_MM
+    assert abs(g.path(pad(g, "U1"), pad(g, "U2")).track_length_mm - math.pi / 2 * r) <= GATE_MM
+
+
+def test_t_onto_the_bulge_of_a_semicircle():
+    """The tap lies outside the box of the arc's end points: found on the arc all the same."""
+    r = 5.0
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.arc("N", F, 0.2, (0.0, 0.0), (r, -r), (2 * r, 0.0))
+    b.square_pad("U2", "1", "N", 2 * r, 0.0, 0.6)
+    b.track("N", F, 0.2, (r, -r), (r, -2 * r))
+    b.square_pad("U3", "1", "N", r, -2 * r, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert g.issues == ()
+    assert (len(g.nodes), len(g.edges)) == (4, 3)
+    assert abs(g.path(pad(g, "U1"), pad(g, "U3")).track_length_mm - (math.pi / 2 * r + r)) <= GATE_MM
+    assert abs(g.path(pad(g, "U1"), pad(g, "U2")).track_length_mm - math.pi * r) <= GATE_MM
+
+
+def test_crossing_tracks_are_an_overlap():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (20, 0))
+    b.square_pad("U3", "1", "N", 10.0, -5.0, 0.6)
+    b.square_pad("U4", "1", "N", 10.0, 5.0, 0.6)
+    b.track("N", F, 0.2, (10, -5), (10, 5))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([OVERLAP, ISLANDS])
+    cross = next(i for i in g.issues if i.kind == OVERLAP)
+    assert (cross.x_mm, cross.y_mm) == pytest.approx((10.0, 0.0), abs=1e-9)
+    assert len(cross.items) == 2
+
+
+def test_track_crossing_a_pad_is_an_overlap():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6)
+    b.square_pad("TP1", "1", "N", 10.0, 0.0, 1.0)
+    b.track("N", F, 0.2, (0, 0), (20, 0))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([OVERLAP, ISLANDS])
+    assert not g.connected(pad(g, "U1"), pad(g, "TP1"))
+
+
+def test_end_inside_track_copper_off_its_centre_line_is_not_joined():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6)
+    b.track("N", F, 0.35, (0, 0), (20, 0))
+    b.track("N", F, 0.2, (10, 0.1), (10, 5))                # 0.1 mm off, inside the 0.35 copper
+    b.square_pad("U3", "1", "N", 10.0, 5.0, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([DANGLING_END, OVERLAP, ISLANDS])
+    over = next(i for i in g.issues if i.kind == OVERLAP)
+    assert over.distance_mm == pytest.approx(0.1, abs=1e-12)
+    assert (over.x_mm, over.y_mm) == (10.0, 0.1)
+    assert len(over.items) == 2
+    assert not g.connected(pad(g, "U1"), pad(g, "U3"))
+
+
+def test_zone_on_the_net_is_listed():
+    snap = microstrip_board()
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (20, 0))
+    b.zone("N", IN2, box(0, -2, 20, 2))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [ZONE]
+    assert g.issues[0].layer_id == IN2
+    assert net_graph(snap, Microstrip.GND).issues[0].kind == ZONE          # the plane's own net
+
+
+def test_loop_is_listed_and_the_path_is_not_unique():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (10, 0))
+    b.track("N", F, 0.2, (10, 0), (20, 0))
+    b.track("N", F, 0.2, (10, 0), (10, 5))
+    b.track("N", F, 0.2, (10, 5), (20, 5))
+    b.track("N", F, 0.2, (20, 5), (20, 0))
+    b.track("N", F, 0.2, (20, 0), (30, 0))
+    b.square_pad("U2", "1", "N", 30.0, 0.0, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [LOOP]
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert not p.unique
+    assert abs(p.track_length_mm - 30.0) <= GATE_MM                      # the shorter way
+    # a branch off the loop still has a unique path to its own end
+    assert g.path(pad(g, "U1"), node_at(g, 10.0, 0.0, F).id).unique
+
+
+def test_zero_length_track_is_listed():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (20, 0))
+    b.track("N", F, 0.2, (5, 3), (5, 3))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [ZERO_LENGTH]
+    assert (len(g.nodes), len(g.edges)) == (2, 1)
+
+
+def test_unknown_net_raises():
+    with pytest.raises(TopologyError):
+        net_graph(microstrip_board(), "NO_SUCH_NET")
+
+
+def test_graph_is_plain_data_with_assumptions():
+    g = net_graph(arcs_board(), Arcs.NET)
+    assert_plain(g.nodes)
+    assert_plain(g.edges)
+    assert_plain(g.issues)
+    assert g.assumptions and all(isinstance(a, str) for a in g.assumptions)
+    assert any("1e-06 mm" in a for a in g.assumptions)
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert_plain(p)
+    # edges keep the tracks' own end points and the arcs' exact parameters
+    first = p.steps[0].edge
+    assert first.start_mm == (0.0, 0.0) and first.end_mm == (Arcs.STRAIGHT, 0.0)
+    arc = next(s.edge for s in p.steps if s.edge.kind == "arc")
+    assert arc.center_mm == pytest.approx((Arcs.STRAIGHT, Arcs.R), abs=1e-12)

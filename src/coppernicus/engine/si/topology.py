@@ -1,0 +1,806 @@
+"""Layer-aware connectivity of one net: the graph an SI channel is walked on.
+
+What it is
+    For one net, an undirected multigraph. A node is copper on ONE copper layer at one point; an
+    edge is the copper joining two nodes: a track or arc piece (its centre-line), a via barrel
+    between two layers the via spans, a plated pad's barrel between two layers of its shapes, or
+    a via-in-pad contact. Coordinates are KiCad's (mm, y down).
+
+Why not KiPI's noise network
+    ``kipi/noise/network.py`` keys its nodes on XY alone (1 µm snap): two track ends at the same XY
+    on different layers become one node, as if a via joined them. For SI that invents (or hides) a
+    layer change. It is replaced here (design spec A10 item 5): contact is decided per layer, by
+    geometry, and copper the graph does not model is listed as an issue, never dropped silently.
+
+Rules (tolerance: KiPI's noding grid, ``NODING_GRID_MM`` = 1e-6 mm, the board coordinates'
+resolution)
+    Nodes: ``pad`` — one per pad and copper layer of its shapes, at the pad's position; ``via`` —
+    one per via and copper layer it spans (``Via.layers``: through, blind, buried, micro), at the
+    via's position; ``point`` — track ends that touch no pad or via (ends within the tolerance are
+    one point), and points where a track end lands on another track's centre-line between that
+    track's ends (the host track is split there; an arc by angle, so its pieces keep exact lengths).
+    Contacts, on the same copper layer only: a track end inside a pad's copper joins the pad (the
+    first pad on the board, when several hold it); else inside a via's copper on that layer (its
+    pad there, or its drill where the pad was removed) joins the via; else it is a point. A via
+    whose centre lies in a pad's copper on a layer both have joins that pad (a ``contact`` edge of
+    length 0). Nothing else joins: same-layer copper of the net that overlaps without one of these
+    contacts is an ``overlap`` issue, and the same XY on two layers is NOT a connection unless one
+    via or plated pad spans both layers there.
+    Lengths: a track piece's centre-line length between the track's own end points (no length is
+    counted inside pad or via copper); an arc's r·|sweep|; a barrel's |z_mid(a) - z_mid(b)| between
+    the copper mid-planes of its two layers, kept apart from the track length.
+
+Issues (:class:`Issue`, ``kind``): ``dangling_end`` (a track end touching nothing), ``overlap``
+(same-layer copper of the net overlapping where no contact joins it), ``zone`` (zones are not part
+of the SI graph in 0.6: listed, their copper ignored), ``coincident_xy`` (nodes at the same XY on
+different layers that no via or plated pad joins there: NOT connected), ``loop`` (each edge that
+closes a cycle), ``islands`` (the net's copper in several pieces), ``zero_length`` (a track whose
+ends coincide: left out).
+
+Paths: shortest by length (track + barrel, Dijkstra). ``Path.unique`` is False when another simple
+path exists between the same two nodes, i.e. an edge of the path lies on a cycle (a path is unique
+iff every edge on it is a bridge).
+"""
+
+from __future__ import annotations
+
+import heapq
+import math
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import shapely
+from kipi.core.geometry.arcs import arc_points
+from kipi.core.geometry.copper import poly_to_shapely
+from kipi.core.mesh.mesher import NODING_GRID_MM
+from kipi.core.model.board import BoardSnapshot, Pad, Track, Via
+from scipy.spatial import cKDTree
+from shapely import STRtree
+from shapely.geometry import LineString, Point, Polygon, box
+
+from coppernicus.engine.board import Board, EngineError
+
+#: Contact tolerance, mm: KiPI's noding grid (kipi/core/mesh/mesher.py).
+TOLERANCE_MM = NODING_GRID_MM
+
+# Issue kinds
+DANGLING_END = "dangling_end"
+OVERLAP = "overlap"
+ZONE = "zone"
+COINCIDENT_XY = "coincident_xy"
+LOOP = "loop"
+ISLANDS = "islands"
+ZERO_LENGTH = "zero_length"
+ISSUE_KINDS = (DANGLING_END, OVERLAP, ZONE, COINCIDENT_XY, LOOP, ISLANDS, ZERO_LENGTH)
+
+# Node kinds
+PAD, VIA, POINT = "pad", "via", "point"
+# Edge kinds
+TRACK, ARC, VIA_BARREL, PAD_BARREL, CONTACT = "track", "arc", "via", "pad", "contact"
+TRACK_KINDS = (TRACK, ARC)
+BARREL_KINDS = (VIA_BARREL, PAD_BARREL)
+
+XY = Tuple[float, float]
+
+
+class TopologyError(EngineError):
+    """A net the graph cannot be built for, or a path between nodes that are not connected."""
+
+
+@dataclass(frozen=True)
+class Node:
+    id: int                 # its index in NetGraph.nodes
+    kind: str               # "pad" | "via" | "point"
+    layer_id: int           # KiCad copper layer id
+    layer: str              # the copper layer's name
+    x_mm: float
+    y_mm: float
+    item: str = ""          # the pad's or via's id; "" for a point
+    ref: str = ""           # pad: its footprint's reference
+    pin: str = ""           # pad: its number
+
+    @property
+    def xy_mm(self) -> XY:
+        return (self.x_mm, self.y_mm)
+
+
+@dataclass(frozen=True)
+class Edge:
+    id: int                         # its index in NetGraph.edges
+    kind: str                       # "track" | "arc" | "via" | "pad" | "contact"
+    a: int                          # node ids; the geometry below runs from a to b
+    b: int
+    length_mm: float                # centre-line (track, arc) or barrel length; 0 for a contact
+    item: str                       # the track, via or pad it comes from
+    index: int                      # that item's index in the board's tracks / vias / pads
+    layer_id: Optional[int] = None  # track and arc pieces; None for barrels and contacts
+    width_mm: float = 0.0           # track and arc pieces
+    start_mm: XY = (0.0, 0.0)       # the piece's own end points (not the nodes' positions)
+    end_mm: XY = (0.0, 0.0)
+    center_mm: Optional[XY] = None  # arc pieces: exact centre, radius, signed sweep (board
+    radius_mm: float = 0.0          # coordinates, y down) and the point halfway along
+    sweep_rad: float = 0.0
+    mid_mm: Optional[XY] = None
+
+
+@dataclass(frozen=True)
+class Issue:
+    kind: str                       # one of ISSUE_KINDS
+    message: str
+    layer_id: Optional[int] = None
+    x_mm: Optional[float] = None
+    y_mm: Optional[float] = None
+    items: Tuple[str, ...] = ()     # the tracks, vias, pads or zones involved
+    distance_mm: Optional[float] = None   # overlap: an end's distance from the other centre-line
+
+
+@dataclass(frozen=True)
+class Step:
+    edge: Edge
+    forward: bool                   # True: walked from edge.a to edge.b
+
+
+@dataclass(frozen=True)
+class Path:
+    nodes: Tuple[int, ...]
+    steps: Tuple[Step, ...]
+    track_length_mm: float          # track and arc pieces
+    barrel_length_mm: float         # via and plated-pad barrels (between copper mid-planes)
+    unique: bool                    # False: another simple path joins the same two nodes
+
+
+@dataclass
+class NetGraph:
+    """The graph of one net (see the module docstring for the rules). Plain data: no KiPI objects."""
+    net: str
+    nodes: Tuple[Node, ...]
+    edges: Tuple[Edge, ...]
+    issues: Tuple[Issue, ...]
+    assumptions: Tuple[str, ...]
+    tolerance_mm: float = TOLERANCE_MM
+
+    def __post_init__(self):
+        adj: List[List[Edge]] = [[] for _ in self.nodes]
+        for e in self.edges:
+            adj[e.a].append(e)
+            if e.b != e.a:
+                adj[e.b].append(e)
+        self._adj = [tuple(x) for x in adj]
+        self._comp: Optional[List[int]] = None
+        self._cycle_edges: Optional[set] = None
+
+    # ------------------------------------------------------------------ queries
+    def incident(self, node: int) -> Tuple[Edge, ...]:
+        return self._adj[node]
+
+    def degree(self, node: int) -> int:
+        """Edge ends at ``node`` (a self-loop counts twice)."""
+        return sum(2 if e.a == e.b else 1 for e in self._adj[node])
+
+    def pad_nodes(self, ref: str, pin: Optional[str] = None) -> List[Node]:
+        """The nodes of pad ``ref``.``pin`` (every pin of ``ref`` when ``pin`` is None), one per
+        copper layer of its shapes, top to bottom."""
+        return [n for n in self.nodes if n.kind == PAD and n.ref == ref and (pin is None or n.pin == pin)]
+
+    def components(self) -> List[Tuple[int, ...]]:
+        """Node ids of each connected piece, each sorted, pieces ordered by their first node."""
+        comp = self._components()
+        out: Dict[int, List[int]] = {}
+        for n, c in enumerate(comp):
+            out.setdefault(c, []).append(n)
+        return [tuple(v) for _, v in sorted(out.items())]
+
+    def connected(self, a: int, b: int) -> bool:
+        comp = self._components()
+        return comp[a] == comp[b]
+
+    def path(self, a: int, b: int) -> Path:
+        """The shortest path from node ``a`` to node ``b`` by length (track + barrel). Raises
+        :class:`TopologyError` when they are not connected; ``unique`` says whether it is the
+        only simple path (False when the graph has a loop on the way)."""
+        if not self.connected(a, b):
+            raise TopologyError(f"Net {self.net}: node {a} ({self._describe(a)}) and node {b} "
+                                f"({self._describe(b)}) are not connected")
+        dist = {a: 0.0}
+        prev: Dict[int, Tuple[Edge, bool]] = {}
+        heap = [(0.0, a)]
+        while heap:
+            d, u = heapq.heappop(heap)
+            if u == b:
+                break
+            if d > dist[u]:
+                continue
+            for e in self._adj[u]:
+                if e.a == e.b:
+                    continue
+                forward = e.a == u
+                v = e.b if forward else e.a
+                nd = d + e.length_mm
+                if nd < dist.get(v, math.inf):
+                    dist[v] = nd
+                    prev[v] = (e, forward)
+                    heapq.heappush(heap, (nd, v))
+        steps: List[Step] = []
+        nodes = [b]
+        while nodes[-1] != a:
+            e, forward = prev[nodes[-1]]
+            steps.append(Step(e, forward))
+            nodes.append(e.a if forward else e.b)
+        steps.reverse()
+        nodes.reverse()
+        cycles = self._cycles()
+        return Path(tuple(nodes), tuple(steps),
+                    math.fsum(s.edge.length_mm for s in steps if s.edge.kind in TRACK_KINDS),
+                    math.fsum(s.edge.length_mm for s in steps if s.edge.kind in BARREL_KINDS),
+                    not any(s.edge.id in cycles for s in steps))
+
+    # ------------------------------------------------------------------ internals
+    def _describe(self, n: int) -> str:
+        node = self.nodes[n]
+        what = f"{node.ref}.{node.pin}" if node.kind == PAD else (node.item or "track end")
+        return f"{what} on {node.layer} at {_fmt(node.xy_mm)}"
+
+    def _components(self) -> List[int]:
+        if self._comp is None:
+            comp = [-1] * len(self.nodes)
+            for start in range(len(self.nodes)):
+                if comp[start] >= 0:
+                    continue
+                comp[start] = start
+                stack = [start]
+                while stack:
+                    u = stack.pop()
+                    for e in self._adj[u]:
+                        for v in (e.a, e.b):
+                            if comp[v] < 0:
+                                comp[v] = start
+                                stack.append(v)
+            self._comp = comp
+        return self._comp
+
+    def _cycles(self) -> set:
+        """Ids of the edges that lie on a cycle (the non-bridges): each edge outside a spanning
+        forest plus the forest path between its two ends (its fundamental cycle)."""
+        if self._cycle_edges is None:
+            parent: Dict[int, Tuple[int, int]] = {}      # node -> (parent node, edge id)
+            depth: Dict[int, int] = {}
+            tree = set()
+            for root in range(len(self.nodes)):
+                if root in depth:
+                    continue
+                depth[root] = 0
+                queue = [root]
+                for u in queue:
+                    for e in self._adj[u]:
+                        v = e.b if e.a == u else e.a
+                        if v not in depth:
+                            depth[v] = depth[u] + 1
+                            parent[v] = (u, e.id)
+                            tree.add(e.id)
+                            queue.append(v)
+            cyc = set()
+            for e in self.edges:
+                if e.id in tree:
+                    continue
+                cyc.add(e.id)
+                u, v = e.a, e.b
+                while u != v:
+                    if depth[u] < depth[v]:
+                        u, v = v, u
+                    u, eid = parent[u]
+                    cyc.add(eid)
+            self._cycle_edges = cyc
+        return self._cycle_edges
+
+
+def net_graph(board: Union[Board, BoardSnapshot], net: str) -> NetGraph:
+    """The layer-aware graph of ``net`` (rules and issues: module docstring)."""
+    snap = board.snapshot if isinstance(board, Board) else board
+    if net not in snap.net_names():
+        raise TopologyError(f"No net named {net!r} on this board")
+    return _Builder(snap, net).build()
+
+
+# ---------------------------------------------------------------------- building
+
+def _fmt(p: Sequence[float]) -> str:
+    return f"({round(p[0], 6)}, {round(p[1], 6)}) mm"
+
+
+class _UnionFind:
+    def __init__(self, n: int):
+        self.parent = list(range(n))
+
+    def find(self, i: int) -> int:
+        while self.parent[i] != i:
+            self.parent[i] = self.parent[self.parent[i]]
+            i = self.parent[i]
+        return i
+
+    def union(self, i: int, j: int) -> bool:
+        ri, rj = self.find(i), self.find(j)
+        if ri == rj:
+            return False
+        self.parent[max(ri, rj)] = min(ri, rj)
+        return True
+
+
+@dataclass
+class _Geom:
+    """A track's centre-line: a straight from ``start`` to ``end``, or an arc about ``center``
+    (radius ``r``) from angle ``a0`` by ``sweep`` (signed)."""
+    start: XY
+    end: XY
+    length: float
+    center: Optional[XY] = None
+    r: float = 0.0
+    a0: float = 0.0
+    sweep: float = 0.0
+
+    @property
+    def is_arc(self) -> bool:
+        return self.center is not None
+
+    def at(self, t: float) -> XY:
+        if t <= 0.0:
+            return self.start
+        if t >= 1.0:
+            return self.end
+        if self.is_arc:
+            a = self.a0 + self.sweep * t
+            return (self.center[0] + self.r * math.cos(a), self.center[1] + self.r * math.sin(a))
+        return (self.start[0] + (self.end[0] - self.start[0]) * t,
+                self.start[1] + (self.end[1] - self.start[1]) * t)
+
+    def project(self, p: XY) -> Tuple[float, float]:
+        """(t, distance) of ``p`` from the centre-line: t the parameter of its nearest point
+        (0..1 along the track; outside when the nearest point would be off the ends)."""
+        if self.is_arc:
+            dx, dy = p[0] - self.center[0], p[1] - self.center[1]
+            dist = abs(math.hypot(dx, dy) - self.r)
+            turn = (math.atan2(dy, dx) - self.a0) * (1.0 if self.sweep > 0 else -1.0)
+            return (turn % (2 * math.pi)) / abs(self.sweep), dist
+        sx, sy = self.start
+        dx, dy = self.end[0] - sx, self.end[1] - sy
+        l2 = dx * dx + dy * dy
+        t = ((p[0] - sx) * dx + (p[1] - sy) * dy) / l2
+        return t, abs(dx * (p[1] - sy) - dy * (p[0] - sx)) / math.sqrt(l2)
+
+    def distance(self, p: XY) -> float:
+        """Distance from ``p`` to the centre-line (its nearest point on the piece)."""
+        t, d = self.project(p)
+        if 0.0 <= t <= 1.0:
+            return d
+        return min(math.dist(p, self.start), math.dist(p, self.end))
+
+    def bounds(self, margin: float) -> Tuple[float, float, float, float]:
+        """The exact bounding box of the centre-line, grown by ``margin``."""
+        xs, ys = [self.start[0], self.end[0]], [self.start[1], self.end[1]]
+        if self.is_arc:
+            lo, hi = sorted((self.a0, self.a0 + self.sweep))
+            k = math.ceil(lo / (math.pi / 2))
+            while k * math.pi / 2 <= hi:            # the axis extremes the arc passes
+                a = k * math.pi / 2
+                xs.append(self.center[0] + self.r * math.cos(a))
+                ys.append(self.center[1] + self.r * math.sin(a))
+                k += 1
+        return (min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin)
+
+    def line(self) -> LineString:
+        if self.is_arc:
+            mid = self.at(0.5)
+            return LineString(arc_points(self.start, mid, self.end, include_start=True))
+        return LineString([self.start, self.end])
+
+
+def _track_geom(t: Track) -> Tuple[_Geom, bool]:
+    """The track's centre-line, and whether an arc track had to be taken as straight (its three
+    points collinear)."""
+    start = (float(t.start[0]), float(t.start[1]))
+    end = (float(t.end[0]), float(t.end[1]))
+    if t.mid is None:
+        return _Geom(start, end, math.dist(start, end)), False
+    (x1, y1), (x2, y2), (x3, y3) = start, (float(t.mid[0]), float(t.mid[1])), end
+    d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if abs(d) < 1e-12:                      # as kipi.core.geometry.arcs.arc_points
+        return _Geom(start, end, math.dist(start, end)), True
+    ux = ((x1 * x1 + y1 * y1) * (y2 - y3) + (x2 * x2 + y2 * y2) * (y3 - y1)
+          + (x3 * x3 + y3 * y3) * (y1 - y2)) / d
+    uy = ((x1 * x1 + y1 * y1) * (x3 - x2) + (x2 * x2 + y2 * y2) * (x1 - x3)
+          + (x3 * x3 + y3 * y3) * (x2 - x1)) / d
+    r = math.hypot(x1 - ux, y1 - uy)
+    a1, a2, a3 = (math.atan2(y - uy, x - ux) for x, y in (start, (x2, y2), end))
+    sweep = (a3 - a1) % (2 * math.pi)               # towards increasing atan2(y, x)
+    if (a2 - a1) % (2 * math.pi) > sweep:           # the mid point is the other way round
+        sweep -= 2 * math.pi
+    return _Geom(start, end, r * abs(sweep), (ux, uy), r, a1, sweep), False
+
+
+def _filled(geoms) -> Optional[Polygon]:
+    """A pad's copper with any holes filled: a track ending in a pad's hole ends on its barrel."""
+    parts = []
+    for g in geoms:
+        for p in getattr(g, "geoms", [g]):
+            if p.geom_type == "Polygon" and not p.is_empty:
+                parts.append(Polygon(p.exterior))
+    return shapely.union_all(parts) if parts else None
+
+
+class _Builder:
+    def __init__(self, snap: BoardSnapshot, net: str):
+        self.snap, self.net = snap, net
+        self.layers = {c.id: c for c in snap.stackup.copper}
+        self.order = {c.id: c.index for c in snap.stackup.copper}
+        self.nodes: List[Node] = []
+        self.edges: List[Edge] = []
+        self.issues: List[Issue] = []
+        self.assumptions: List[str] = [
+            f"Contact tolerance: KiPI's noding grid, {TOLERANCE_MM:g} mm (NODING_GRID_MM).",
+            "Contact only on the same copper layer: a track end inside a pad's copper joins the pad, "
+            "else inside a via's copper there (its pad, or its drill where the pad was removed) joins the "
+            "via, else track ends within the tolerance are one point, and a track end on another track's "
+            "centre-line (within the tolerance) splits that track there. Other overlaps are not joined: "
+            "they are listed as issues.",
+            "Via in pad: a via whose centre lies in a pad's copper on a layer both have joins that pad "
+            "(a contact of length 0).",
+            "A pad's or via's copper on one layer is one node at its position: no length is counted "
+            "inside it; track lengths run between the tracks' own end points (centre-line; an arc's "
+            "radius times its sweep).",
+            "Via and plated-pad barrels: one edge between consecutive copper layers spanned, its length "
+            "the distance between the two layers' copper mid-planes, reported apart from track length.",
+            "Zones on the net are not part of the graph in 0.6: listed as issues, their copper ignored.",
+            "The same XY on two layers is not a connection unless one via or plated pad spans both "
+            "layers there.",
+        ]
+        # per node: copper for contact / overlap tests
+        self.pad_geom: Dict[int, Polygon] = {}
+        self.via_radius: Dict[int, float] = {}
+        self.via_index: Dict[int, int] = {}
+        self.track_label: Dict[int, str] = {}
+
+    # ------------------------------------------------------------------ helpers
+    def _layer(self, layer_id: int, what: str):
+        layer = self.layers.get(layer_id)
+        if layer is None:
+            raise TopologyError(f"Net {self.net}: {what} is on copper layer {layer_id}, which the "
+                                f"board's stackup does not list")
+        return layer
+
+    def _node(self, kind, layer_id, xy, item="", ref="", pin="") -> int:
+        layer = self.layers[layer_id]
+        self.nodes.append(Node(len(self.nodes), kind, layer_id, layer.name, float(xy[0]), float(xy[1]),
+                               item, ref, pin))
+        return len(self.nodes) - 1
+
+    def _edge(self, kind, a, b, length, item, index, **kw) -> int:
+        self.edges.append(Edge(len(self.edges), kind, a, b, length, item, index, **kw))
+        return len(self.edges) - 1
+
+    def _barrels(self, kind: str, node_ids: List[int], item: str, index: int, xy: XY):
+        for a, b in zip(node_ids, node_ids[1:]):
+            za = self.layers[self.nodes[a].layer_id].z_mid_mm
+            zb = self.layers[self.nodes[b].layer_id].z_mid_mm
+            self._edge(kind, a, b, abs(za - zb), item, index, start_mm=xy, end_mm=xy)
+
+    def _issue(self, kind, message, layer_id=None, xy=None, items=(), distance_mm=None):
+        self.issues.append(Issue(kind, message, layer_id, None if xy is None else float(xy[0]),
+                                 None if xy is None else float(xy[1]), tuple(items), distance_mm))
+
+    # ------------------------------------------------------------------ build
+    def build(self) -> NetGraph:
+        snap, net = self.snap, self.net
+        pads = [(i, p) for i, p in enumerate(snap.pads) if p.net == net]
+        vias = [(i, v) for i, v in enumerate(snap.vias) if v.net == net]
+        tracks = [(i, t) for i, t in enumerate(snap.tracks) if t.net == net]
+        zones = [z for z in snap.zones if z.net == net]
+
+        self.pad_nodes_on: Dict[int, List[int]] = {}
+        self.via_nodes_on: Dict[int, List[int]] = {}
+        for i, p in pads:
+            self._add_pad(i, p)
+        for i, v in vias:
+            self._add_via(i, v)
+        self._via_in_pad()
+        self._anchor_index()
+        live = self._tracks(tracks)
+        self._zones(zones)
+        self._dangling()
+        self._overlaps(live)
+        self._coincident(live)
+        self._loops()
+        graph = NetGraph(net, tuple(self.nodes), tuple(self.edges), (), ())
+        self._islands(graph)
+        graph.issues = tuple(self.issues)
+        graph.assumptions = tuple(self.assumptions)
+        return graph
+
+    def _add_pad(self, index: int, p: Pad):
+        ids = []
+        for layer_id in sorted(p.shapes, key=lambda lid: self.order.get(lid, -1)):
+            self._layer(layer_id, f"pad {p.label}")
+            geom = _filled(g for g in (poly_to_shapely(q) for q in p.shapes[layer_id]) if g is not None)
+            if geom is None or geom.is_empty:
+                continue
+            n = self._node(PAD, layer_id, p.position, p.id, p.footprint, p.number)
+            self.pad_geom[n] = geom
+            self.pad_nodes_on.setdefault(layer_id, []).append(n)
+            ids.append(n)
+        self._barrels(PAD_BARREL, ids, p.id, index, (float(p.position[0]), float(p.position[1])))
+
+    def _add_via(self, index: int, v: Via):
+        item = v.id or f"via#{index}"
+        ids = []
+        for layer_id in sorted(v.layers, key=lambda lid: self.order.get(lid, -1)):
+            self._layer(layer_id, f"via {item}")
+            n = self._node(VIA, layer_id, v.position, item)
+            self.via_radius[n] = max(v.pad_diameter(layer_id), v.drill_mm) / 2.0
+            self.via_index[n] = index
+            self.via_nodes_on.setdefault(layer_id, []).append(n)
+            ids.append(n)
+        self._barrels(VIA_BARREL, ids, item, index, (float(v.position[0]), float(v.position[1])))
+
+    def _via_in_pad(self):
+        for layer_id in sorted(self.via_nodes_on, key=lambda lid: self.order[lid]):
+            for vn in self.via_nodes_on[layer_id]:
+                via = self.nodes[vn]
+                for pn in self.pad_nodes_on.get(layer_id, []):
+                    if self.pad_geom[pn].distance(Point(via.xy_mm)) <= TOLERANCE_MM:
+                        self._edge(CONTACT, pn, vn, 0.0, via.item, self.via_index[vn], start_mm=via.xy_mm,
+                                   end_mm=via.xy_mm)
+
+    def _anchor_index(self):
+        """Per layer: an STRtree of the pads' copper, and the vias' centres and radii."""
+        self.pad_tree = {lid: STRtree([self.pad_geom[n] for n in ns])
+                         for lid, ns in self.pad_nodes_on.items()}
+        self.via_arrays = {lid: (np.array([self.nodes[n].xy_mm for n in ns]),
+                                 np.array([self.via_radius[n] for n in ns]))
+                           for lid, ns in self.via_nodes_on.items()}
+
+    def _attach(self, p: XY, layer_id: int) -> Optional[int]:
+        """The pad (the first on the board, when several hold it), else via, node whose copper on
+        ``layer_id`` holds ``p``; None for neither."""
+        tree = self.pad_tree.get(layer_id)
+        if tree is not None:
+            hits = tree.query(Point(p), predicate="dwithin", distance=TOLERANCE_MM)
+            if len(hits):
+                return self.pad_nodes_on[layer_id][int(min(hits))]
+        if layer_id in self.via_arrays:
+            xy, r = self.via_arrays[layer_id]
+            hits = np.nonzero(np.hypot(xy[:, 0] - p[0], xy[:, 1] - p[1]) <= r + TOLERANCE_MM)[0]
+            if hits.size:
+                return self.via_nodes_on[layer_id][int(hits[0])]
+        return None
+
+    def _tracks(self, tracks) -> List[Tuple[int, Track, _Geom, str]]:
+        live = []
+        for i, t in tracks:
+            item = t.id or f"track#{i}"
+            layer = self._layer(t.layer, f"track {item}")
+            geom, straightened = _track_geom(t)
+            if geom.length <= TOLERANCE_MM:
+                self._issue(ZERO_LENGTH, f"Track {item} on {layer.name} at {_fmt(geom.start)} has no "
+                            "length: left out of the graph", t.layer, geom.start, (item,))
+                continue
+            if straightened:
+                self.assumptions.append(f"Arc track {item} on {layer.name}: its start, mid and end "
+                                        "points are collinear, taken as a straight track.")
+            self.track_label[i] = f"track {t.id or '#' + str(i)} on {layer.name}"
+            live.append((i, t, geom, item))
+
+        # ends: pad, else via, else a free end
+        end_node: Dict[Tuple[int, int], int] = {}
+        free: Dict[int, List[Tuple[int, int, XY]]] = {}           # layer -> (track, end, point)
+        for i, t, geom, _ in live:
+            for which, p in ((0, geom.start), (1, geom.end)):
+                n = self._attach(p, t.layer)
+                if n is None:
+                    free.setdefault(t.layer, []).append((i, which, p))
+                else:
+                    end_node[(i, which)] = n
+
+        # free ends: one point node per cluster within the tolerance
+        points_on: Dict[int, List[int]] = {}
+        for layer_id in sorted(free, key=lambda lid: self.order[lid]):
+            ends = free[layer_id]
+            uf = _UnionFind(len(ends))
+            tree = cKDTree([p for _, _, p in ends])
+            for a, b in sorted(tree.query_pairs(TOLERANCE_MM)):
+                uf.union(a, b)
+            rep_node: Dict[int, int] = {}
+            for k, (i, which, _) in enumerate(ends):
+                root = uf.find(k)
+                if root not in rep_node:
+                    rep_node[root] = self._node(POINT, layer_id, ends[root][2])
+                    points_on.setdefault(layer_id, []).append(rep_node[root])
+                end_node[(i, which)] = rep_node[root]
+
+        # a point on another track's centre-line, between its ends, splits that track
+        splits: Dict[int, List[Tuple[float, int]]] = {}
+        for layer_id, points in points_on.items():
+            on_layer = [(i, geom) for i, t, geom, _ in live if t.layer == layer_id]
+            tree = STRtree([box(*geom.bounds(TOLERANCE_MM)) for _, geom in on_layer])
+            p_idx, t_idx = tree.query([Point(self.nodes[n].xy_mm) for n in points])
+            for pk, tk in sorted(zip(p_idx.tolist(), t_idx.tolist())):
+                n, (i, geom) = points[pk], on_layer[tk]
+                if n in (end_node[(i, 0)], end_node[(i, 1)]):
+                    continue
+                tt, d = geom.project(self.nodes[n].xy_mm)
+                inside = geom.length * tt > TOLERANCE_MM and geom.length * (1 - tt) > TOLERANCE_MM
+                if d <= TOLERANCE_MM and inside:
+                    splits.setdefault(i, []).append((tt, n))
+
+        for i, t, geom, item in live:
+            cuts = [(0.0, end_node[(i, 0)])] + sorted(splits.get(i, [])) + [(1.0, end_node[(i, 1)])]
+            for (t0, n0), (t1, n1) in zip(cuts, cuts[1:]):
+                kw = dict(layer_id=t.layer, width_mm=float(t.width_mm), start_mm=geom.at(t0),
+                          end_mm=geom.at(t1))
+                if geom.is_arc:
+                    kw.update(center_mm=geom.center, radius_mm=geom.r, sweep_rad=geom.sweep * (t1 - t0),
+                              mid_mm=geom.at(0.5 * (t0 + t1)))
+                self._edge(ARC if geom.is_arc else TRACK, n0, n1, geom.length * (t1 - t0), item, i, **kw)
+        return live
+
+    # ------------------------------------------------------------------ issues
+    def _zones(self, zones):
+        for z in zones:
+            layer_ids = sorted((lid for lid, polys in z.filled.items() if polys),
+                               key=lambda lid: self.order.get(lid, -1))
+            names = ", ".join(self.layers[lid].name if lid in self.layers else str(lid) for lid in layer_ids)
+            label = z.name or z.id
+            self._issue(ZONE, f"Zone {label} on the net ({names or 'not filled'}): zones are not part of the "
+                        "SI graph in 0.6, its copper is ignored", layer_ids[0] if layer_ids else None,
+                        items=(z.id,))
+
+    def _dangling(self):
+        degree = [0] * len(self.nodes)
+        for e in self.edges:
+            degree[e.a] += 1
+            degree[e.b] += 1
+        last_edge = {}
+        for e in self.edges:
+            last_edge[e.a] = last_edge[e.b] = e
+        for n in self.nodes:
+            if n.kind == POINT and degree[n.id] == 1:
+                e = last_edge[n.id]
+                self._issue(DANGLING_END, f"The end of {self.track_label[e.index]} at {_fmt(n.xy_mm)} "
+                            "touches nothing", n.layer_id, n.xy_mm, (e.item,))
+
+    def _reps(self) -> _UnionFind:
+        uf = _UnionFind(len(self.nodes))
+        for e in self.edges:
+            if e.kind == CONTACT:
+                uf.union(e.a, e.b)
+        return uf
+
+    def _overlaps(self, live):
+        """Same-layer copper of the net that overlaps where no node joins it."""
+        uf = self._reps()
+        nodes_of_track: Dict[int, set] = {}
+        for e in self.edges:
+            if e.kind in TRACK_KINDS:
+                nodes_of_track.setdefault(e.index, set()).update((uf.find(e.a), uf.find(e.b)))
+        by_layer: Dict[int, list] = {}
+        for i, t, geom, item in live:
+            line = geom.line()
+            by_layer.setdefault(t.layer, []).append(
+                ("track", item, self.track_label[i], line.buffer(t.width_mm / 2.0), nodes_of_track[i],
+                 (geom, float(t.width_mm), line)))
+        for n in self.nodes:
+            if n.kind == PAD:
+                copper, label = self.pad_geom[n.id], f"pad {n.ref}.{n.pin} on {n.layer}"
+            elif n.kind == VIA and self.via_radius[n.id] > 0:
+                copper = Point(n.xy_mm).buffer(self.via_radius[n.id])
+                label = f"via {n.item} on {n.layer}"
+            else:
+                continue
+            by_layer.setdefault(n.layer_id, []).append((n.kind, n.item, label, copper, {uf.find(n.id)}, None))
+        for layer_id in sorted(by_layer, key=lambda lid: self.order[lid]):
+            items = by_layer[layer_id]
+            tree = STRtree([it[3] for it in items])
+            a_idx, b_idx = tree.query([it[3] for it in items], predicate="intersects")
+            pairs = {(min(a, b), max(a, b)) for a, b in zip(a_idx.tolist(), b_idx.tolist()) if a != b}
+            for a, b in sorted(pairs):
+                A, B = items[a], items[b]
+                if A[4] & B[4]:
+                    continue
+                inter = A[3].intersection(B[3])
+                if inter.area <= TOLERANCE_MM ** 2:
+                    continue
+                self._overlap_issue(layer_id, A, B, inter)
+
+    def _overlap_issue(self, layer_id, A, B, inter):
+        items = (A[1], B[1])
+        if A[0] == "track" and B[0] == "track":
+            cross = A[5][2].intersection(B[5][2])
+            if not cross.is_empty:
+                p = _first_point(cross)
+                self._issue(OVERLAP, f"{A[2]} and {B[2]}: centre-lines cross at {_fmt(p)}, where neither "
+                            "ends: not joined", layer_id, p, items)
+                return
+            for one, other in ((A, B), (B, A)):
+                geom, _, _ = one[5]
+                for p in (geom.start, geom.end):
+                    d = other[5][0].distance(p)
+                    if d <= other[5][1] / 2.0:
+                        self._issue(OVERLAP, f"The end of {one[2]} at {_fmt(p)} lies inside the copper "
+                                    f"of {other[2]}, {round(d, 6)} mm from its centre-line: not joined (a "
+                                    "contact needs the end on the centre-line)", layer_id, p,
+                                    (one[1], other[1]), d)
+                        return
+        p = inter.representative_point()
+        self._issue(OVERLAP, f"The copper of {A[2]} and of {B[2]} overlaps at {_fmt((p.x, p.y))} with no "
+                    "contact there: not joined", layer_id, (p.x, p.y), items)
+
+    def _coincident(self, live):
+        """Nodes at the same XY on different layers that no via or plated pad joins there."""
+        if len(self.nodes) < 2:
+            return
+        tree = cKDTree([n.xy_mm for n in self.nodes])
+        uf = _UnionFind(len(self.nodes))
+        for a, b in tree.query_pairs(TOLERANCE_MM):
+            uf.union(a, b)
+        clusters: Dict[int, List[int]] = {}
+        for n in self.nodes:
+            clusters.setdefault(uf.find(n.id), []).append(n.id)
+        joined = _UnionFind(len(self.nodes))
+        for e in self.edges:
+            if e.kind in BARREL_KINDS or e.kind == CONTACT:
+                joined.union(e.a, e.b)
+        tracks_at: Dict[int, List[str]] = {}
+        for e in self.edges:
+            if e.kind in TRACK_KINDS:
+                for n in (e.a, e.b):
+                    tracks_at.setdefault(n, []).append(e.item)
+        for members in clusters.values():
+            if len({self.nodes[m].layer_id for m in members}) < 2:
+                continue
+            groups: Dict[int, List[int]] = {}
+            for m in members:
+                groups.setdefault(joined.find(m), []).append(m)
+            if len(groups) < 2:
+                continue
+            first = self.nodes[min(members)]
+            parts, items = [], []
+            for g in sorted(groups.values()):
+                layers = sorted({self.nodes[m].layer_id for m in g}, key=lambda lid: self.order[lid])
+                what = sorted({w for m in g for w in ([self.nodes[m].item] if self.nodes[m].item
+                                                      else tracks_at.get(m, []))})
+                parts.append(f"{'/'.join(self.layers[lid].name for lid in layers)} ({', '.join(what)})")
+                items += what
+            self._issue(COINCIDENT_XY, f"At {_fmt(first.xy_mm)} the net has copper on "
+                        + " and on ".join(parts) + " at the same point, but no via or plated pad joins these "
+                        "layers there: NOT connected there", first.layer_id, first.xy_mm,
+                        tuple(dict.fromkeys(items)))
+
+    def _loops(self):
+        uf = _UnionFind(len(self.nodes))
+        for e in self.edges:
+            if not uf.union(e.a, e.b):
+                what = self.track_label.get(e.index, f"{e.kind} {e.item}") if e.kind in TRACK_KINDS \
+                    else f"{e.kind} {e.item}"
+                a, b = self.nodes[e.a], self.nodes[e.b]
+                self._issue(LOOP, f"{what} closes a loop (between {_fmt(a.xy_mm)} on {a.layer} and "
+                            f"{_fmt(b.xy_mm)} on {b.layer}): more than one path joins its ends",
+                            e.layer_id if e.layer_id is not None else a.layer_id, e.start_mm, (e.item,))
+
+    def _islands(self, graph: NetGraph):
+        pieces = graph.components()
+        if len(pieces) < 2:
+            return
+        words = []
+        for piece in pieces:
+            pads = sorted(dict.fromkeys(f"{graph.nodes[n].ref}.{graph.nodes[n].pin}" for n in piece
+                                        if graph.nodes[n].kind == PAD))
+            words.append("[" + (", ".join(pads) if pads else "no pad") + "]")
+        self._issue(ISLANDS, f"The net's copper is in {len(pieces)} pieces not joined to each other: "
+                    + " | ".join(words))
+
+
+def _first_point(geom) -> XY:
+    if geom.geom_type == "Point":
+        return (geom.x, geom.y)
+    if hasattr(geom, "geoms"):
+        return _first_point(geom.geoms[0])
+    x, y = geom.coords[0]
+    return (x, y)
