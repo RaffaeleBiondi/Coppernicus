@@ -99,7 +99,8 @@ the levels there (Accuracy, above). Task
 with a capacitor is in ``transient.py``, "Nonlinear devices"); h <= τ_min/2 (spec A3, task 2.2)
 avoids it.
 
-Scope: one signal conductor over ground; coupled lines are the modal MTL of task 0.2; losses
+Scope: one signal conductor over ground; coupled lines are the modal MTL of task 0.2 (``mtl.py``,
+which keeps its modal waves in this module's :class:`History`); losses
 (R_dc as series subsections) are the IR builder's (spec A2). A line shorter than h is refused
 here; the IR builder replaces it by a lumped π model (M2).
 
@@ -120,9 +121,10 @@ from coppernicus.engine.si.transient import DcPath, Device, register_device
 QUERY_TOL = 1e-9          # a history query later than the last sample by > QUERY_TOL·h (+ 4 ulp) is an error
 
 
-class _History:
+class History:
     """Time-keyed ring buffer of the waves of every line of a device (module docstring): ``width``
-    values per sample, an initial ``capacity`` in samples (doubled when needed)."""
+    values per sample, an initial ``capacity`` in samples (doubled when needed). Public: the modal
+    lines of ``mtl.py`` (task 0.2) keep their modal waves in it too."""
 
     def __init__(self, width: int, capacity: int) -> None:
         self.cap = max(int(capacity), 2)
@@ -180,8 +182,17 @@ class _History:
         frac = np.divide(q - ts[lo], span, out=np.zeros(q.shape), where=span > 0.0)
         return lo, hi, np.clip(frac, 0.0, 1.0)
 
+    def interpolate(self, q: np.ndarray, cols: np.ndarray, late_tol_s: float) -> np.ndarray:
+        """The value of column ``cols[j]`` at time ``q[j]``, for every j: linear interpolation between
+        the two samples around ``q[j]`` (:meth:`brackets`, whose checks apply)."""
+        lo, hi, f = self.brackets(q, late_tol_s)
+        w = self.values()
+        return (1.0 - f) * w[lo, cols] + f * w[hi, cols]
 
-def _multiple_of(delay_s: float, step_s: float) -> bool:
+
+def multiple_of(delay_s: float, step_s: float) -> bool:
+    """Whether a delay is a whole multiple of the step h (within 1e-9 relative): its history is then
+    read at solve times (no interpolation error, module docstring)."""
     r = delay_s / step_s
     return abs(r - round(r)) <= 1e-9 * max(1.0, r)
 
@@ -218,7 +229,7 @@ class TLineDevice(Device):
                 f"be a solve already made): use a smaller h, or a lumped π model for a line this short "
                 f"(the IR builder's substitution, M2)")
         self.h = float(step_s)
-        self.history = _History(2 * len(self.elements), int(np.ceil(self.td.max() / step_s)) + 3)
+        self.history = History(2 * len(self.elements), int(np.ceil(self.td.max() / step_s)) + 3)
 
     def _kcl(self, a):
         a.add(self.i1, self.k1, 1.0)          # i1 leaves node p1 into the line, i2 leaves p2
@@ -244,11 +255,9 @@ class TLineDevice(Device):
     def rhs(self, b, t_s, kind):
         q = t_s - self.td
         tol = QUERY_TOL * self.h + 4.0 * float(np.spacing(abs(t_s)))
-        lo, hi, f = self.history.brackets(q, tol)
-        w = self.history.values()
-        e1 = (1.0 - f) * w[lo, self.w2_cols] + f * w[hi, self.w2_cols]     # E1(t) = w2(t − Td)
-        e2 = (1.0 - f) * w[lo, self.w1_cols] + f * w[hi, self.w1_cols]     # E2(t) = w1(t − Td)
-        b[self.k] += np.concatenate([e1, e2])
+        # E1(t) = w2(t − Td) into the rows k1, E2(t) = w1(t − Td) into k2 (k = k1 then k2)
+        b[self.k] += self.history.interpolate(np.concatenate([q, q]),
+                                              np.concatenate([self.w2_cols, self.w1_cols]), tol)
 
     def commit(self, x, t_s, on_grid):
         v1 = np.where(self.i1 >= 0, x[self.i1], 0.0)                         # ground (−1) is 0 V
@@ -262,7 +271,7 @@ class TLineDevice(Device):
         out = [f"lossless transmission lines by Branin's method of characteristics ({len(names)}: "
                f"{shown}): each referenced to ground, a short at DC, starting from the DC state; the "
                f"wave v + Z0·i of each port is linearly interpolated at t - delay between solve times"]
-        off = [e.name for e in self.elements if not _multiple_of(e.delay_s, self.h)]
+        off = [e.name for e in self.elements if not multiple_of(e.delay_s, self.h)]
         if off:
             out.append(f"line delay not a multiple of h ({', '.join(off[:10])}"
                        f"{f' and {len(off) - 10} more' if len(off) > 10 else ''}): the interpolation "
