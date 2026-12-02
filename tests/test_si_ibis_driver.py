@@ -17,10 +17,14 @@ only (task 0.4a's parser); the truth's closed forms are used only to judge it.
   in the extraction and in the simulation (e.g. the wrong C_comp column) passes it; part (2) and
   the static pad-current check catch those (see the mutation tests and the report).
 * Gate (c), private (skips without ``COPPERNICUS_PRIVATE_IBIS``): every LVCMOS33 model of the user's
-  files passes (a) and (b)(1); only pass/fail counts are printed or asserted.
+  files passes (a) and (b)(1), or is "file inconsistent" (plan amendment 2026-12-02): its own
+  waveform into the [Ramp] load disagrees with its [Ramp] beyond the tolerance, measured from the
+  tables alone, it still passes (a) and the driver warns; counts pass / file inconsistent / fail
+  only are printed, fail must be 0.
 * Gate (d), C_comp under trapezoidal integration: the waveform at h and h/2 differs by <= 1 % of
-  the swing, and the C_comp current shows no step-to-step sign alternation after the
-  backward-Euler steps (:func:`alternations`, above :data:`ALTERNATION_FLOOR` of its peak).
+  the swing; the integrator shows no sustained step-to-step sign alternation of the C_comp current
+  after the backward-Euler steps, and what alternates with the extracted Ku/Kd (the forcing's) moves
+  C_comp by <= 1 % of the swing (the criterion and its derivation: the gate (d) section comment).
 """
 
 from __future__ import annotations
@@ -46,8 +50,11 @@ from coppernicus.engine.si.circuit import (
     VoltageSource,
     assemble,
 )
+from coppernicus.engine.si.ibis import driver as driver_module
 from coppernicus.engine.si.ibis import index_ibis_file
 from coppernicus.engine.si.ibis.driver import (
+    DriverModel,
+    EdgeSwitching,
     IbisDriverError,
     driver_model,
     find_package_model,
@@ -107,14 +114,23 @@ def test_gate_a_each_waveform_reproduced_into_its_own_fixture(drv, corner, edge,
     w = waveforms_of(drv, edge)[fixture]
     driver = ibis_driver("U1", "pad", drv, corner, [(0.0, edge)])
     assert not driver.reduced_accuracy
-    t_rel = w.time_s - getattr(driver.model, edge).table_t0_s
-    res = run([driver.subcircuit, waveform_fixture("FX", "pad", w, corner)], 1e-12, t_rel[-1])
-    v_table = getattr(w, COL[corner])
-    v_sim = np.interp(t_rel, res.times_s, res.node_voltages_v["pad"])
-    swing = abs(v_table[-1] - v_table[0])
-    err = np.abs(v_sim - v_table).max() / swing
+    err = gate_a_error(driver, w, corner, 1e-12)
     print(f"\ngate (a) {corner} {edge} fixture {fixture}: max |sim - table| = {err:.3e} of swing")
     assert err <= GATE_A_SWING
+
+
+def gate_a_error(driver, w, corner, h):
+    """Gate (a)'s error: the driver (one stimulus edge at t = 0) into the waveform's own fixture, at
+    every row of the table with data at ``corner`` (table time t at t - t0 from the stimulus; the
+    simulation read linearly between its steps where a row falls between them), as a fraction of the
+    table's swing (first to last row)."""
+    t_rel = w.time_s - getattr(driver.model, w.edge).table_t0_s
+    res = run([driver.subcircuit, waveform_fixture("FX", "pad", w, corner)], h, t_rel[-1])
+    v_table = getattr(w, COL[corner])
+    rows = ~np.isnan(v_table)                            # NA rows of a min/max column
+    v_sim = np.interp(t_rel[rows], res.times_s, res.node_voltages_v["pad"])
+    swing = abs(v_table[rows][-1] - v_table[rows][0])
+    return float(np.abs(v_sim - v_table[rows]).max() / swing)
 
 
 # --------------------------------------------------------------------------------------- gate (b)
@@ -243,6 +259,60 @@ def test_gate_b_catches_swapped_ku_kd(drv):
     swapped = max(np.abs(sw.kd - TRUTH.ku(sw.times_s, "rising", "typ")).max(),
                   np.abs(sw.ku - TRUTH.kd(sw.times_s, "rising", "typ")).max())
     assert swapped > 0.5
+
+
+def with_ramp_rate(model, edge, corner, factor):
+    """The model with the [Ramp] dV/dt of one edge and corner multiplied by ``factor`` (its dV)."""
+    key = "dv_dt_r" if edge == "rising" else "dv_dt_f"
+    corners = getattr(model.ramp, key)
+    rate = getattr(corners, corner)
+    corners = dataclasses.replace(corners, **{corner: dataclasses.replace(rate, dv_v=rate.dv_v * factor)})
+    return dataclasses.replace(model, ramp=dataclasses.replace(model.ramp, **{key: corners}))
+
+
+@pytest.mark.parametrize("edge", it.EDGES)
+@pytest.mark.parametrize("corner", it.CORNERS)
+def test_file_ramp_consistent_with_its_own_waveform(drv, corner, edge):
+    """Gate (c)'s file check, on the synthetic file: its [Ramp] agrees with its own waveform into the
+    [Ramp] load (from the tables alone, ``ramp_consistency``) far inside the tolerance, and the
+    driver says so in its assumptions, with no inconsistency warning."""
+    model = driver_model(drv, corner)
+    check = getattr(model, edge).ramp_check
+    assert check is not None and check.consistent
+    assert check.waveform == (1 if edge == "rising" else 2)   # 50 ohm to 0 V / to the corner's Vcc
+    w = waveforms_of(drv, edge)[check.waveform - 1]
+    assert check.table_rate_v_per_s == pytest.approx(table_ramp_rate(w, corner), rel=1e-12)  # own reading
+    print(f"\n[Ramp] vs table {corner} {edge}: relative difference {check.relative_difference:.2e}, "
+          f"tolerance {check.tolerance:.2e}")
+    assert check.relative_difference <= 0.1 * check.tolerance
+    assert any("[Ramp] consistent" in a for a in model.assumptions)
+    assert not any("inconsistent" in w for w in model.warnings)
+
+
+@pytest.mark.parametrize("edge", it.EDGES)
+def test_file_ramp_inconsistent_with_its_own_waveform_is_flagged(drv, edge):
+    """A synthetic file whose [Ramp] (typ, one edge) is deliberately inconsistent with its own
+    waveform into the [Ramp] load: the [Ramp] rate scaled to put the difference at twice the
+    tolerance is flagged, a warning on the driver model and on the element says so, and the model
+    still passes gate (a) (the driver follows the waveforms, which did not change); scaled to half the
+    tolerance it is not flagged, so the boundary is the derived tolerance itself. The other edge is
+    untouched and stays consistent."""
+    base = getattr(driver_model(drv, "typ"), edge).ramp_check
+    other = "falling" if edge == "rising" else "rising"
+    for k, flagged in ((2.0, True), (0.5, False)):
+        bad = with_ramp_rate(drv, edge, "typ", 1.0 + k * base.tolerance)
+        model = driver_model(bad, "typ")
+        check = getattr(model, edge).ramp_check
+        assert check.consistent is not flagged
+        assert getattr(model, other).ramp_check.consistent
+        inconsistent = [w for w in model.warnings if "the file is inconsistent" in w]
+        assert len(inconsistent) == int(flagged)
+        if flagged:
+            assert f"{edge} edge" in inconsistent[0] and "[Ramp]" in inconsistent[0]
+            driver = model.element("U1", "pad", [(0.0, edge)])
+            assert any("the file is inconsistent" in w for w in driver.subcircuit.warnings)
+            for w in waveforms_of(bad, edge):
+                assert gate_a_error(driver, w, "typ", 1e-12) <= GATE_A_SWING
 
 
 @pytest.mark.parametrize("corner", it.CORNERS)
@@ -392,13 +462,18 @@ def test_clamps_subtracted_in_the_extraction_when_they_conduct(out_of_rail, corn
 def test_gate_c_private_lvcmos33_models():
     """Every LVCMOS33 model (name contains LVCMOS33, any case) of the user's vendor files passes gate
     (a) at every corner and waveform and gate (b)(1) at every corner and edge (no truth Ku/Kd exists
-    for them). Confidential: only counts are printed or asserted; any exception is counted as a
-    failure without its message (it could quote the file)."""
+    for them), or is counted "file inconsistent" (plan amendment 2026-12-02): at some corner and edge
+    the file's own waveform into the [Ramp] load disagrees with its [Ramp] beyond the tolerance
+    (``ramp_consistency``, from the tables alone, no simulation); such a model must still pass (a)
+    everywhere and (b)(1) wherever its file is consistent, and its driver must carry the warning.
+    Anything else is a failure. Confidential: only the counts pass / file inconsistent / fail (and the
+    partial counts) are printed or asserted; any exception is counted as a failure without its
+    message (it could quote the file)."""
     folder = os.environ.get("COPPERNICUS_PRIVATE_IBIS")
     if not folder:
         pytest.skip("COPPERNICUS_PRIVATE_IBIS is not set")
-    counts = {"models": 0, "a_pass": 0, "a_fail": 0, "b_pass": 0, "b_fail": 0, "errors": 0,
-              "reduced": 0, "unsupported": 0, "b_fail_table_disagrees_too": 0, "b_fail_sim_matches_table": 0}
+    counts = {"models": 0, "pass": 0, "file_inconsistent": 0, "fail": 0, "a_pass": 0, "a_fail": 0,
+              "b_pass": 0, "b_fail": 0, "b_file_inconsistent": 0, "errors": 0, "reduced": 0, "unsupported": 0}
     for path in sorted(Path(folder).rglob("*")):
         if path.suffix.lower() != ".ibs":
             continue
@@ -407,127 +482,160 @@ def test_gate_c_private_lvcmos33_models():
             refs = [(n, ref) for n, ref in index.models.items() if "LVCMOS33" in n.upper()]
             names = [n for n, ref in refs if not ref.unsupported_reasons]
             counts["unsupported"] += len(refs) - len(names)
+            counts["fail"] += len(refs) - len(names)
         except Exception:                                           # noqa: BLE001 (confidential)
             counts["errors"] += 1
+            counts["fail"] += 1
             continue
         for name in names:
             counts["models"] += 1
             try:
-                model = index.parse_model(name)
-                _private_model_gates(model, counts)
+                verdict = _private_model_gates(index.parse_model(name), counts)
             except Exception:                                       # noqa: BLE001 (confidential)
                 counts["errors"] += 1
-    print(f"\ngate (c): {counts['models']} LVCMOS33 models; gate (a) {counts['a_pass']} passed, "
-          f"{counts['a_fail']} failed; gate (b)(1) {counts['b_pass']} passed, {counts['b_fail']} "
-          f"failed; {counts['errors']} errors; {counts['reduced']} reduced-accuracy drivers; "
-          f"{counts['unsupported']} LVCMOS33 models the parser lists unsupported (counted as failures); "
-          f"of the gate (b)(1) failures, {counts['b_fail_table_disagrees_too']} where the file's own table "
-          f"into the [Ramp] load also misses its [Ramp], {counts['b_fail_sim_matches_table']} where the "
-          f"simulation matches that table within a tenth of the tolerance")
-    failed = counts["a_fail"] + counts["b_fail"] + counts["errors"] + counts["unsupported"]
+                verdict = "fail"
+            counts[verdict] += 1
+    print(f"\ngate (c): {counts['models']} LVCMOS33 models: {counts['pass']} pass, "
+          f"{counts['file_inconsistent']} file inconsistent, {counts['fail']} fail; gate (a) "
+          f"{counts['a_pass']} passed, {counts['a_fail']} failed; gate (b)(1) {counts['b_pass']} passed, "
+          f"{counts['b_fail']} failed, {counts['b_file_inconsistent']} not judged (the file disagrees with "
+          f"itself there); {counts['errors']} errors; {counts['reduced']} reduced-accuracy drivers; "
+          f"{counts['unsupported']} LVCMOS33 models the parser lists unsupported (counted as failures)")
     assert counts["models"] > 0
-    assert failed == 0
+    assert counts["fail"] == 0
 
 
-def _private_model_gates(model, counts):
+def _private_model_gates(model, counts) -> str:
+    """"pass", "file_inconsistent" or "fail" for one model (counts updated; nothing else leaves)."""
+    a_ok, b_ok, inconsistent = True, True, False
     for corner in it.CORNERS:
         for edge in it.EDGES:
             driver = ibis_driver("U1", "pad", model, corner, [(0.0, edge)])
             counts["reduced"] += driver.reduced_accuracy
             for w in waveforms_of(model, edge):
-                v_table = getattr(w, COL[corner])
-                if np.isnan(v_table).all():
+                if np.isnan(getattr(w, COL[corner])).all():
                     continue
-                step = float(np.diff(w.time_s).min())
-                h = step / 5.0
-                t_rel = w.time_s - getattr(driver.model, edge).table_t0_s
-                res = run([driver.subcircuit, waveform_fixture("FX", "pad", w, corner)], h, t_rel[-1])
-                v_sim = np.interp(t_rel, res.times_s, res.node_voltages_v["pad"])
-                rows = ~np.isnan(v_table)                    # NA rows of a min/max column
-                swing = abs(v_table[rows][-1] - v_table[rows][0])
-                ok = np.abs(v_sim[rows] - v_table[rows]).max() <= GATE_A_SWING * swing
+                ok = gate_a_error(driver, w, corner, float(np.diff(w.time_s).min()) / 5.0) <= GATE_A_SWING
                 counts["a_pass" if ok else "a_fail"] += 1
+                a_ok &= ok
             if model.ramp is None or not waveforms_of(model, edge):
                 continue                                     # no [Ramp], or the [Ramp] is the data
+            check = getattr(driver.model, edge).ramp_check
+            if check is not None and not check.consistent:
+                inconsistent = True
+                counts["b_file_inconsistent"] += 1
+                warned = any("the file is inconsistent" in x for x in driver.subcircuit.warnings)
+                b_ok &= warned                               # the user must be told
+                continue
             h = min(float(np.diff(w.time_s).min()) for w in waveforms_of(model, edge)) / 5.0
             stop = max(float(w.time_s[-1]) for w in waveforms_of(model, edge)) * 1.3
-            sim, file_rate, t2080, driver, crossings = simulated_ramp(model, corner, edge, h=h, stop=stop)
-            tol = ramp_tolerance(bracketing_step_s(model, edge, corner, driver, crossings), t2080)
+            sim, file_rate, t2080, drv_b, crossings = simulated_ramp(model, corner, edge, h=h, stop=stop)
+            tol = ramp_tolerance(bracketing_step_s(model, edge, corner, drv_b, crossings), t2080)
             ok = abs(sim - file_rate) / file_rate <= tol
             counts["b_pass" if ok else "b_fail"] += 1
-            if not ok:
-                # diagnosis, counts only: does the file's own table into the same load agree with its [Ramp]?
-                load_v = 0.0 if edge == "rising" else driver.model.buffer.power_v
-                r_load = model.ramp.r_load_ohm if model.ramp.r_load_ohm is not None else 50.0
-                for w in waveforms_of(model, edge):
-                    if (abs(w.r_fixture_ohm - r_load) > 1e-9 or abs(v_fixture_for(w, corner) - load_v) > 1e-9
-                            or w.c_fixture_f or w.l_fixture_h):
-                        continue
-                    table_rate = table_ramp_rate(w, corner)
-                    if abs(table_rate - file_rate) / file_rate > tol:
-                        counts["b_fail_table_disagrees_too"] += 1
-                    if abs(table_rate - sim) / sim <= tol / 10.0:
-                        counts["b_fail_sim_matches_table"] += 1
+            b_ok &= ok
+    if not (a_ok and b_ok):
+        return "fail"
+    return "file_inconsistent" if inconsistent else "pass"
 
 
 # --------------------------------------------------------------------------------------- gate (d)
+#
+# The criterion, derived (coordinator ruling: no floor chosen after measuring). What alternates was
+# measured first (task report, "Gate (d): the cause"): with the Ku/Kd extracted from the file, the
+# step-to-step change of the C_comp current flips sign in runs of up to 12 steps, at a voltage effect
+# below 5e-4 of the swing. In the same circuit (tables, C_comp, load, step, BE steps) driven by the
+# truth's smooth Ku_true/Kd_true, no run is longer than one flip, even at 1e-4 of the solver's
+# resolution; in the [Ramp]-only path the runs vanish when its Ku/Kd get 20000 points instead of
+# RAMP_POINTS; smoothing the I-V tables (PCHIP, 10 and 100 points per segment) or adding to the Ku/Kd
+# grid the times at which V(t) crosses an I-V table point does not remove them. So they are neither
+# the trapezoidal rule's ringing nor the kinks of the I-V tables: they are in the forcing, a pattern
+# on the Ku/Kd grid (the interpolation between the rows of the tabulated data the extraction starts
+# from, and the linear interpolation between Ku/Kd points) that the engine samples at a step not
+# commensurate with it. The gate therefore checks the integrator and the extracted driver apart:
+#
+# 1. h vs h/2: the waveforms differ by <= GATE_D_SWING of the swing (unchanged);
+# 2. the integrator: the gate's circuit driven by the truth's Ku/Kd (composed by the driver's own
+#    DriverModel.switching) has no run of more than MAX_FLIP_RUN consecutive flips after the BE
+#    steps, a flip counted only above the solver's current resolution (current_resolution_a);
+# 3. the extracted driver: every burst of flips (same resolution) has a voltage effect a*h/C_comp
+#    <= GATE_D_SWING of the swing (the h vs h/2 criterion), a its alternating amplitude.
 
-def alternation_amplitudes(i: np.ndarray, keep: np.ndarray) -> np.ndarray:
-    """Step-to-step sign alternations of a sampled current, within each contiguous run of the kept
-    samples (``keep``: never across a removed stretch, whose ends would fake one). An alternation at
-    sample n: the first difference d = i[n+1] - i[n] changes sign on two successive steps (up, down,
-    up or down, up, down); its amplitude is the smallest of the three |d|. A mode the trapezoidal
-    rule integrates with h/tau > 2 is multiplied by (2 - h/tau)/(2 + h/tau) < 0 every step, so its
-    share of d changes sign at every step; a waveform resolved by h changes the sign of d only at its
-    extrema, never on two successive steps (that would need a feature shorter than 2h)."""
+#: Sustained alternation: more than this many consecutive flips (the coordinator ruling's bound). An
+#: isolated disturbance (one sample off its neighbours, or a step and one overshoot back) flips the
+#: sign of the step-to-step change at most twice in a row; the trapezoidal rule's own response to a
+#: mode with h/tau > 2 is multiplied by (2 - h/tau)/(2 + h/tau) < 0 at every step, so it flips at every
+#: step for as long as it stays above the resolution.
+MAX_FLIP_RUN = 4
+#: Sampling step of the truth's Ku/Kd in check 2 (s): their PWL interpolation error ~ k''*dt^2/8 is
+#: then below 1e-7 of full scale (smooth_step's k'' <= 6/duration^2, durations >= 0.1 ns).
+TRUTH_K_STEP_S = 0.05e-12
+
+
+def current_resolution_a(c_f: float, h_s: float) -> float:
+    """The smallest step-to-step change of the C_comp current the solver resolves (A). The
+    trapezoidal companion carries i_n = (2C/h)(v_n - v_(n-1)) - i_(n-1); the solver fixes each node
+    voltage within its Newton update tolerance (transient.NEWTON_UPDATE_TOL_V), so two voltages each
+    off by it move i_n by up to (2C/h)*2*tol. A change smaller than that has no meaningful sign. From
+    the engine's constants and the step only, nothing measured."""
+    return (2.0 * c_f / h_s) * 2.0 * tr.NEWTON_UPDATE_TOL_V
+
+
+def flip_bursts(i: np.ndarray, keep: np.ndarray, resolution_a: float) -> list:
+    """Bursts of step-to-step sign flips of a sampled current, within each contiguous run of the
+    kept samples (``keep``; never across a removed stretch, whose ends would fake one), as
+    (consecutive flips, largest alternating amplitude in A). A flip at sample n: d[n-1] = i[n] -
+    i[n-1] and d[n] = i[n+1] - i[n] have opposite signs and both exceed ``resolution_a``; the
+    alternating amplitude there is |d[n] - d[n-1]|/4 (a*(-1)^n has the second difference 4a)."""
     out = []
     kept = np.flatnonzero(keep)
-    for run_idx in np.split(kept, np.flatnonzero(np.diff(kept) > 1) + 1):
-        if len(run_idx) < 4:
+    for seg in np.split(kept, np.flatnonzero(np.diff(kept) > 1) + 1):
+        if len(seg) < 3:
             continue
-        d = np.diff(i[run_idx])
-        flip = d[:-1] * d[1:] < 0
-        both = flip[:-1] & flip[1:]
-        out.extend(np.minimum(np.minimum(np.abs(d[:-2]), np.abs(d[1:-1])), np.abs(d[2:]))[both])
-    return np.array(out)
+        d = np.diff(i[seg])
+        flip = (d[:-1] * d[1:] < 0) & (np.abs(d[:-1]) > resolution_a) & (np.abs(d[1:]) > resolution_a)
+        amp = np.abs(np.diff(d)) / 4.0
+        n, a = 0, 0.0
+        for k, f in enumerate(flip):
+            if f:
+                n, a = n + 1, max(a, float(amp[k]))
+            elif n:
+                out.append((n, a))
+                n, a = 0, 0.0
+        if n:
+            out.append((n, a))
+    return out
 
 
-#: Gate (d)'s alternation floor, a fraction of the C_comp current's peak. The gate's words ("no
-#: step-to-step sign alternation") set none, and a detector needs one. The tests were first written
-#: with 1e-6; the passing runs then showed up/down/up wiggles of up to 6.4e-5 of the peak, mostly
-#: where the C_comp current is flat (e.g. on the [Ramp]-only line), so the sign of a step is set by
-#: something small. Its cause is NOT established: the Newton bound (about 2*C_comp*1e-9 V/h, ~1e-8
-#: of the peak) is three orders smaller, and denser Ku/Kd points do not change it; the kinks of the
-#: piecewise-linear I-V tables as the pad crosses their points are the hypothesis. The smallest
-#: genuine trapezoidal ringing measured (h = 2*C_comp*R_load, BE off) is 5.5e-3 of the peak. Chosen
-#: AFTER those measurements, between them; for the owner to confirm. In voltage: an alternating
-#: C_comp current di is balanced by the node's other currents (the tables' incremental conductance
-#: is >= 0), so the pad alternates by at most di*R_load; the floor is printed as that fraction of the
-#: swing for each gate run.
-ALTERNATION_FLOOR = 1e-3
+def truth_switching(name: str, buffer, edges):
+    """Ku_true/Kd_true of a stimulus, composed by the driver's own DriverModel.switching (the same
+    edge timing, holding and cutting as the extracted ones), sampled every TRUTH_K_STEP_S."""
+    truth = it.MODELS[name]
+    t = np.arange(0.0, 4e-9, TRUTH_K_STEP_S)
+    corner = buffer.corner
+    per_edge = {e: EdgeSwitching(e, t, np.asarray(truth.ku(t, e, corner)), np.asarray(truth.kd(t, e, corner)),
+                                 "truth", 0, None, truth.switching_end_s(e, corner), None)
+                for e in it.EDGES}
+    return DriverModel(buffer, per_edge["rising"], per_edge["falling"]).switching(edges)
 
 
-def alternations(i: np.ndarray, keep: np.ndarray, floor_rel: float = ALTERNATION_FLOOR) -> int:
-    """Number of alternations (:func:`alternation_amplitudes`) larger than ``floor_rel`` x the
-    current's peak."""
-    return int(np.count_nonzero(alternation_amplitudes(i, keep) > floor_rel * np.abs(i).max()))
-
-
-def gate_d_run(model, corner, edges, h, stop, be_substeps=tr.BE_SUBSTEPS):
+def gate_d_run(model, corner, edges, h, stop, switching=None):
     """The driver into its rising-edge [Ramp] load (R_load to 0 V), C_comp's reference behind a 0 V
-    source (an ammeter, test only: the C_comp current is that source's current)."""
+    source (an ammeter, test only: the C_comp current is that source's current); ``switching``
+    (a SwitchingWaveforms) replaces the pull-up's and pull-down's k(t) when given."""
     driver = ibis_driver("U1", "pad", model, corner, edges)
     elements = []
     for e in driver.subcircuit.elements:
         if e.name == "U1.c_comp":
             assert e.b == "0"
             e = dataclasses.replace(e, b="meter")
+        if switching is not None and e.name in ("U1.pullup", "U1.pulldown"):
+            e = dataclasses.replace(e, k=switching.ku if e.name == "U1.pullup" else switching.kd)
         elements.append(e)
     sub = dataclasses.replace(driver.subcircuit, nodes=driver.subcircuit.nodes + ("meter",),
                               elements=tuple(elements) + (VoltageSource("Vmeter", "meter", "0", 0.0),))
     r_load = model.ramp.r_load_ohm if model.ramp.r_load_ohm is not None else 50.0
-    res = run([sub, ramp_load("RL", "pad", driver.model.buffer, "rising", r_load)], h, stop,
-              be_substeps=be_substeps)
+    res = run([sub, ramp_load("RL", "pad", driver.model.buffer, "rising", r_load)], h, stop)
     return res, res.node_voltages_v["pad"], -res.source_currents_a["Vmeter"], driver
 
 
@@ -557,72 +665,172 @@ GATE_D_CASES = {
 }
 
 
+def gate_d_measures(model, name, corner, edges, h, n):
+    """The three checks' numbers at step h (and h/2): (|v_h - v_h/2| / swing, longest run with the
+    truth's Ku/Kd, longest run and largest burst voltage effect / swing with the extracted ones)."""
+    res_h, v_h, i_h, driver = gate_d_run(model, corner, edges, h, n * h)
+    res_2, v_2, i_2, _ = gate_d_run(model, corner, edges, h / 2.0, n * h)
+    swing = v_h.max() - v_h.min()
+    diff = float(np.abs(v_2[::2] - v_h).max() / swing)
+    c = driver.model.buffer.c_comp.total_f
+    sw_true = truth_switching(name, driver.model.buffer, edges)
+    truth_run, run, effect = 0, 0, 0.0
+    for res, i, step in ((res_h, i_h, h), (res_2, i_2, h / 2.0)):
+        res_t, _, i_t, _ = gate_d_run(model, corner, edges, step, n * h, switching=sw_true)
+        truth_run = max([truth_run] + [k for k, _ in flip_bursts(i_t, after_be(res_t, step),
+                                                                  current_resolution_a(c, step))])
+        bursts = flip_bursts(i, after_be(res, step), current_resolution_a(c, step))
+        run = max([run] + [k for k, _ in bursts])
+        effect = max([effect] + [a * step / c / swing for _, a in bursts])
+    return diff, truth_run, run, effect, res_h
+
+
 @pytest.mark.parametrize("corner", it.CORNERS)
 @pytest.mark.parametrize("case", sorted(GATE_D_CASES))
 def test_gate_d_c_comp_under_trapezoidal_integration(index, case, corner):
     """Gate (d) at spec A3's start step h (:func:`a3_step`) and h/2 (stop a multiple of h, so the
-    h/2 run holds every h sample): |v_h - v_h/2| <= 1 % of the swing at every common sample, there
-    are jumps in the run (so BE steps were taken), and the C_comp current has no step-to-step sign
-    alternation after the BE steps in either run (:func:`alternations`, above
-    :data:`ALTERNATION_FLOOR` of its peak; the largest one below it is printed)."""
+    h/2 run holds every h sample), the three checks of the section comment: (1) |v_h - v_h/2| <= 1 %
+    of the swing at every common sample; (2) with the truth's Ku/Kd, no run of more than
+    MAX_FLIP_RUN flips of the C_comp current after the BE steps; (3) with the extracted Ku/Kd, every
+    burst's voltage effect a*h/C_comp <= 1 % of the swing (its longest run is printed: the forcing's,
+    not the integrator's). There are jumps in the run, so BE steps were taken."""
     name, edges = GATE_D_CASES[case]
     model = index.parse_model(name)
     h = a3_step(model, corner)
     n = int(math.ceil(5e-9 / h))
-    res_h, v_h, i_h, driver = gate_d_run(model, corner, edges, h, n * h)
-    res_2, v_2, i_2, _ = gate_d_run(model, corner, edges, h / 2.0, n * h)
+    diff, truth_run, run, effect, res_h = gate_d_measures(model, name, corner, edges, h, n)
+    print(f"\ngate (d) {case} {corner}: h = {h:.4g} s, |v_h - v_h/2| = {diff:.3e} of swing; truth Ku/Kd: "
+          f"longest run {truth_run} flips; extracted Ku/Kd: longest run {run}, largest burst effect "
+          f"{effect:.2e} of swing; jumps {len(res_h.jumps_s)}")
     assert len(res_h.jumps_s) > 0 and res_h.be_intervals > 0
-    swing = v_h.max() - v_h.min()
-    diff = np.abs(v_2[::2] - v_h).max() / swing
-    amp_h = alternation_amplitudes(i_h, after_be(res_h, h))
-    amp_2 = alternation_amplitudes(i_2, after_be(res_2, h / 2))
-    worst = max(amp_h.max(initial=0.0) / np.abs(i_h).max(), amp_2.max(initial=0.0) / np.abs(i_2).max())
-    r_load = model.ramp.r_load_ohm if model.ramp.r_load_ohm is not None else 50.0
-    floor_v = ALTERNATION_FLOOR * max(np.abs(i_h).max(), np.abs(i_2).max()) * r_load / swing
-    print(f"\ngate (d) {case} {corner}: h = {h:.4g} s, |v_h - v_h/2| = {diff:.3e} of swing, largest "
-          f"alternation {worst:.2e} of the C_comp current's peak, jumps {len(res_h.jumps_s)}; the floor "
-          f"in voltage <= {floor_v:.2e} of swing")
     assert diff <= GATE_D_SWING
-    assert alternations(i_h, after_be(res_h, h)) == 0 and alternations(i_2, after_be(res_2, h / 2)) == 0
+    assert truth_run <= MAX_FLIP_RUN
+    assert effect <= GATE_D_SWING
 
 
-def test_gate_d_detects_trapezoidal_alternation(index):
-    """Mutation: the [Ramp]-only run at h = 3*C_comp*R_load (h/tau >= 3 > 2: the trapezoidal rule's
-    ringing range, tau <= C_comp*R_load) with the BE sub-steps off: the C_comp current alternates
-    above the floor and h vs h/2 differs by more than 1 % of the swing, so both parts of gate (d) can
-    fail. With the BE sub-steps on, the same run shows no alternation above the floor: the damping
-    after the jumps is what the gate checks."""
-    model = index.parse_model(it.MODEL_RAMP_ONLY)
-    edges = GATE_D_CASES["ramp_only"][1]
-    c = resolve_buffer(model, "typ").c_comp.total_f
-    h = 3.0 * c * 50.0
+def test_gate_d_detects_trapezoidal_ringing(index):
+    """Mutation: the cut-edge run at h = 3*C_comp*R_load (h/tau >= 3 > 2 since tau <= C_comp*R_load:
+    the trapezoidal rule's ringing range, each step multiplying the mode by (2 - h/tau)/(2 + h/tau)
+    <= -0.2): each of the three checks fails, so none of them passes by construction."""
+    name, edges = GATE_D_CASES["two_waveforms_cut_edge"]
+    model = index.parse_model(name)
+    h = 3.0 * resolve_buffer(model, "typ").c_comp.total_f * 50.0
     n = int(math.ceil(5e-9 / h))
-    res, v, i, _ = gate_d_run(model, "typ", edges, h, n * h, be_substeps=0)
-    res_2, v_2, _, _ = gate_d_run(model, "typ", edges, h / 2, n * h, be_substeps=0)
-    worst = alternation_amplitudes(i, after_be(res, h)).max(initial=0.0) / np.abs(i).max()
-    diff = np.abs(v_2[::2] - v).max() / (v.max() - v.min())
-    print(f"\ngate (d) mutation, BE off, h = 3 C_comp R_load: alternation {worst:.2e} of peak, "
-          f"|v_h - v_h/2| = {diff:.3e} of swing")
-    assert alternations(i, after_be(res, h)) > 0
+    diff, truth_run, run, effect, _ = gate_d_measures(model, name, "typ", edges, h, n)
+    print(f"\ngate (d) mutation, h = 3 C_comp R_load: |v_h - v_h/2| = {diff:.3e} of swing, truth Ku/Kd "
+          f"longest run {truth_run}, extracted burst effect {effect:.2e} of swing")
     assert diff > GATE_D_SWING
-    res_be, _, i_be, _ = gate_d_run(model, "typ", edges, h, n * h)
-    assert alternations(i_be, after_be(res_be, h)) == 0
+    assert truth_run > MAX_FLIP_RUN
+    assert effect > GATE_D_SWING
 
 
-def test_alternation_detector_on_known_series():
+def test_flip_bursts_on_known_series():
     t = np.arange(200)
     keep = np.ones(t.shape, dtype=bool)
-    smooth = np.sin(2 * np.pi * t / 400.0)
-    assert alternations(smooth, keep) == 0
-    ringing = smooth + 0.05 * (-0.9) ** t          # its steps beat the sine's for ~17 samples
-    assert alternations(ringing, keep) > 10
-    small = 1.0 + 1e-4 * (-0.9) ** t                # on a flat current: seen, but below the floor
-    assert alternations(small, keep) == 0 and alternation_amplitudes(small, keep).size > 0
+    smooth = np.sin(2 * np.pi * t / 400.0)          # half a period: its one extremum is one flip
+    assert [k for k, _ in flip_bursts(smooth, keep, 1e-9)] == [1]
+    ringing = smooth + 0.05 * (-0.9) ** t           # its steps beat the sine's for ~17 samples
+    bursts = flip_bursts(ringing, keep, 1e-9)
+    assert bursts[0][0] > MAX_FLIP_RUN and [k for k, _ in bursts[1:]] == [1]   # then the extremum
+    assert bursts[0][1] == pytest.approx(0.05 * 3.61 / 4.0, rel=1e-3)   # (-0.9)^t: second difference 3.61
+    tiny = 1.0 + 1e-12 * (-0.9) ** t                # alternating, but below the resolution
+    assert flip_bursts(tiny, keep, 1e-9) == []
+    spike = np.zeros(20)
+    spike[10] = 1.0                                 # one sample off: one flip
+    assert flip_bursts(spike, np.ones(20, dtype=bool), 1e-9) == [(1, 0.5)]
+    spike[11] = -0.3                                # and one overshoot back: two
+    assert [k for k, _ in flip_bursts(spike, np.ones(20, dtype=bool), 1e-9)] == [2]
     # a removed stretch is not bridged: up, (removed: down), up ... would fake a flip
-    saw = np.concatenate([np.linspace(0, 1, 50), np.linspace(1, 0, 4), np.linspace(0, 1, 50)])
+    saw = np.concatenate([np.linspace(0, 1, 50), np.linspace(1, 0, 4)[1:-1], np.linspace(0, 1, 50)])
     keep_saw = np.ones(saw.shape, dtype=bool)
-    keep_saw[48:56] = False
-    assert alternations(saw, keep_saw) == 0
+    keep_saw[48:54] = False
+    assert flip_bursts(saw, keep_saw, 1e-9) == []
+    assert [k for k, _ in flip_bursts(saw, np.ones(saw.shape, dtype=bool), 1e-9)] == [1, 1]  # its corners
+
+
+# -------------------------------------------------------------------------- extraction resolution
+
+def geometric_grid_s(first_step_s: float, ratio: float, t_end_s: float = 3e-9) -> np.ndarray:
+    """0, then steps growing by ``ratio`` from ``first_step_s``, up to ``t_end_s``."""
+    out, t, step = [0.0], 0.0, first_step_s
+    while t < t_end_s:
+        t = min(t + step, t_end_s)
+        out.append(t)
+        step *= ratio
+    return np.array(out)
+
+
+#: The two waveforms of an edge re-tabulated on different non-uniform grids, as vendor files are:
+#: 117 rows from 2 ps (steps to 101 ps) and 133 rows from 3 ps (steps to 74 ps).
+NON_UNIFORM_GRIDS = (geometric_grid_s(2e-12, 1.035), geometric_grid_s(3e-12, 1.025))
+
+
+def retabulated(model, corner):
+    """The model with each waveform's ``corner`` column re-tabulated on its NON_UNIFORM_GRIDS grid,
+    the values from the truth's own integration (``ModelTruth.trajectory``, independent of the
+    engine) into the waveform's fixture; the other columns NaN (not used)."""
+    edges = {}
+    for edge in it.EDGES:
+        tables = []
+        for j, w in enumerate(waveforms_of(model, edge)):
+            t = NON_UNIFORM_GRIDS[j]
+            traj = TRUTH.trajectory(edge, corner, w.r_fixture_ohm, v_fixture_for(w, corner), t[-1])
+            cols = {col: np.full(t.shape, np.nan) for col in COL.values()}
+            cols[COL[corner]] = np.asarray(traj(t), dtype=float)
+            tables.append(dataclasses.replace(w, time_s=t, **cols))
+        edges[edge] = tables
+    return dataclasses.replace(model, rising_waveforms=edges["rising"], falling_waveforms=edges["falling"])
+
+
+def linear_waveform_on_grid(grid, t, v):
+    """The alternative to PCHIP: V(t) linear between the rows, dV/dt the row interval's slope (so
+    C_comp*dV/dt is a staircase), held outside the span."""
+    inside = (grid >= t[0]) & (grid <= t[-1])
+    seg = np.clip(np.searchsorted(t, grid, side="right") - 1, 0, len(t) - 2)
+    return np.interp(grid, t, v), np.where(inside, (v[seg + 1] - v[seg]) / (t[seg + 1] - t[seg]), 0.0)
+
+
+def test_extraction_convergence_on_non_uniform_tables(drv, monkeypatch):
+    """The extraction's resolution (PCHIP V(t), EXTRACTION_SUBSTEPS), studied on public data: the
+    synthetic DRV12 at typ with its waveforms re-tabulated from the truth on NON_UNIFORM_GRIDS. Gate
+    (a) (h = the smallest row step / 5) and gate (b)(2) for:
+
+    * V(t) linear between rows (at EXTRACTION_SUBSTEPS): C_comp*dV/dt is a staircase over intervals up
+      to 101 ps, and the recovered Ku/Kd miss the truth by more than gate (b)(2) allows, at any
+      substep count (measured 3.2e-2 for 1 ... 32): the reason for PCHIP;
+    * PCHIP at 1, 4, EXTRACTION_SUBSTEPS, 2 x EXTRACTION_SUBSTEPS substeps: gate (a)'s error falls at
+      every refinement (measured 1.7e-3, 1.1e-4, 7.5e-6, 2.5e-6 of the swing, about second order) and
+      both gates pass at EXTRACTION_SUBSTEPS. The study shows any factor >= 4 passing here; 16 was
+      kept for margin (the vendor files needed it: counts in the task report) at no measurable cost."""
+    model = retabulated(drv, "typ")
+    h = min(float(np.diff(g).min()) for g in NON_UNIFORM_GRIDS) / 5.0
+
+    def errors(with_a: bool):
+        dm = driver_model(model, "typ")
+        b2 = max(max(np.abs(sw.ku - TRUTH.ku(sw.times_s, sw.edge, "typ")).max(),
+                     np.abs(sw.kd - TRUTH.kd(sw.times_s, sw.edge, "typ")).max())
+                 for sw in (dm.rising, dm.falling))
+        if not with_a:
+            return None, b2
+        a = max(gate_a_error(dm.element("U1", "pad", [(0.0, edge)]), w, "typ", h)
+                for edge in it.EDGES for w in waveforms_of(model, edge))
+        return a, b2
+
+    with monkeypatch.context() as m:
+        m.setattr(driver_module, "_waveform_on_grid", linear_waveform_on_grid)
+        _, b2_linear = errors(False)
+    study = {}
+    for factor in (1, 4, driver_module.EXTRACTION_SUBSTEPS, 2 * driver_module.EXTRACTION_SUBSTEPS):
+        with monkeypatch.context() as m:
+            m.setattr(driver_module, "EXTRACTION_SUBSTEPS", factor)
+            study[factor] = errors(True)
+    print(f"\nextraction study (non-uniform tables, typ): linear V(t): (b)(2) {b2_linear:.2e}; PCHIP "
+          + ", ".join(f"x{f}: (a) {a:.2e} (b)(2) {b:.2e}" for f, (a, b) in study.items()))
+    assert b2_linear > GATE_B_KUKD
+    a_errors = [a for a, _ in study.values()]
+    assert all(x > y for x, y in zip(a_errors, a_errors[1:]))
+    a_chosen, b_chosen = study[driver_module.EXTRACTION_SUBSTEPS]
+    assert a_chosen <= GATE_A_SWING and b_chosen <= GATE_B_KUKD
 
 
 # --------------------------------------------------------------------------- reduced accuracy

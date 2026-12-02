@@ -43,15 +43,22 @@ then R_fixture to V_fixture; the table's voltage is taken at the DUT pin, which 
 the waveforms exclude the package), V_k(t) between the table's points is the monotone cubic
 (PCHIP, Fritsch–Carlson; ``scipy.interpolate.PchipInterpolator``) through them: it passes through
 every point, does not overshoot them, and gives dV_k/dt analytically (zero at a local extremum of
-the data). The extraction grid is the union of the tables' times, each interval cut into
-:data:`EXTRACTION_SUBSTEPS` equal parts: the engine interpolates Ku/Kd linearly between grid times,
-so a grid as coarse as the tables leaves a second-order error that a sharp edge sampled on a
-non-uniform grid turns into percent of the swing (seen on vendor files; the factor is a numerical
-resolution, chosen by a convergence study, see the task report); outside its own span a table holds
-its first/last value with dV/dt = 0 (the DC states section 6.1 requires there). The fixture's
-current into the pad i_k(t) follows from V_k(t): (V_fixture − V)/R_fixture − C_fixture·dV/dt
-without L_fixture, or the exact first-order-hold solution of the fixture's linear state equations
-driven by V(t) piecewise linear on the grid with it (from the DC state at the first row). At every
+the data). Why not V_k(t) linear between the rows: its dV/dt, so the C_comp current subtracted
+below, is then a staircase over each row interval, and Ku/Kd inherit its steps; on tables with
+non-uniform rows (steps from 2 to 100 ps) that alone puts the recovered Ku/Kd 3 % of full scale off
+the truth at any grid refinement, beyond the 2 % gate (the public study
+``test_extraction_convergence_on_non_uniform_tables`` of the task 0.4b tests). The extraction grid is
+the union of the tables' times, each interval cut into :data:`EXTRACTION_SUBSTEPS` equal parts: the
+engine interpolates Ku/Kd linearly between grid times, so a grid as coarse as the tables leaves a
+second-order error on a sharp edge sampled on non-uniform rows. The same public study shows the
+error falling at about second order with the factor (gate (a): 1.7e-3, 1.1e-4, 7.5e-6, 2.5e-6 of the
+swing for 1, 4, 16, 32); 16 is in the converged range at no measurable run-time cost (any factor
+>= 4 passed there; the vendor files of the task's private gate needed more margin than 4). Outside
+its own span a table holds its first/last value with dV/dt = 0 (the DC states section 6.1 requires
+there). The fixture's current into the pad i_k(t) follows from V_k(t):
+(V_fixture − V)/R_fixture − C_fixture·dV/dt without L_fixture, or the exact first-order-hold
+solution of the fixture's linear state equations driven by V(t) piecewise linear on the grid with it
+(from the DC state at the first row). At every
 grid time the KCL of each waveform,
 
     Ku·I_pu(V_pu − V_k) + Kd·I_pd(V_k − V_pd)
@@ -69,6 +76,11 @@ starting at the stimulus, and solved with Kd = 1 − Ku (flagged ``reduced_accur
 term makes Ku/Kd jump at the ramp's two corners; KIBIS instead ramps the coefficients linearly over
 the 20–80 % time / 0.6). Ku and Kd are NOT clipped to [0, 1]: their range is returned and an
 excursion beyond :data:`EXCURSION_WARN` is a warning.
+
+[Ramp] consistency (:func:`ramp_consistency`): for an edge with waveforms, the file's own waveform
+into the [Ramp] load is compared with its [Ramp] from the tables alone (20-80 % dV/dt, the rows read
+piecewise linearly, within the resolution of the rows); a disagreement is a warning ("the file is
+inconsistent"): the driver follows the waveforms, so it then cannot reproduce the [Ramp].
 
 The waveform times are times since the stimulus (section 6.1: tables are "time correlated" to the
 input stimulus, "the first line in each waveform table should be assumed to be the reference point
@@ -162,7 +174,7 @@ CONDITION_LIMIT = 1e8
 #: Interior points of a [Ramp]-only edge's Ku/Kd.
 RAMP_POINTS = 200
 #: Equal parts each interval of the waveform tables' union is cut into for Ku/Kd (module docstring,
-#: "Method"; the task report gives the convergence study it comes from).
+#: "Method": the convergence study on public data, test_extraction_convergence_on_non_uniform_tables).
 EXTRACTION_SUBSTEPS = 16
 #: [Ramp] R_load when the file gives none (IBIS 8.0 section 6.1 [Ramp]: "the default 50-ohm load").
 DEFAULT_R_LOAD_OHM = 50.0
@@ -408,7 +420,9 @@ class EdgeSwitching:
     number of the per-time-point KCL systems (None for one equation); ``settle_s`` the time after
     which Ku and Kd stay within :data:`SETTLED_K` of their final values; ``reduced_accuracy_reason``
     None for two or more waveforms; ``table_t0_s`` the waveform-table time taken as the stimulus (the
-    tables' first time: a table time t is ``t - table_t0_s`` after the stimulus; 0 for [Ramp])."""
+    tables' first time: a table time t is ``t - table_t0_s`` after the stimulus; 0 for [Ramp]);
+    ``ramp_check`` the file's own [Ramp] against its waveform into the [Ramp] load
+    (:func:`ramp_consistency`), None when there is nothing to compare."""
 
     edge: str
     times_s: np.ndarray
@@ -422,6 +436,7 @@ class EdgeSwitching:
     assumptions: tuple = ()
     warnings: tuple = ()
     table_t0_s: float = 0.0
+    ramp_check: Optional["RampCheck"] = None
 
 
 def v_fixture_for(waveform: Waveform, corner: str) -> float:
@@ -509,7 +524,9 @@ def _extraction_grid(times: list) -> np.ndarray:
 
 _GRID_NOTE = ("Ku/Kd on the union of the waveform tables' times with each interval cut in "
               f"{EXTRACTION_SUBSTEPS}; each table's V(t) and dV/dt from the monotone cubic (PCHIP) through "
-              "its points, held at its first/last (DC) value with dV/dt = 0 outside its own span")
+              "its points (V(t) linear between the rows would make dV/dt, so the C_comp current, a "
+              "staircase, and Ku/Kd with it), held at its first/last (DC) value with dV/dt = 0 outside its "
+              "own span")
 
 
 def _waveform_on_grid(grid: np.ndarray, t: np.ndarray, v: np.ndarray) -> tuple:
@@ -520,6 +537,118 @@ def _waveform_on_grid(grid: np.ndarray, t: np.ndarray, v: np.ndarray) -> tuple:
     vg = np.where(inside, pchip(x), np.where(grid < t[0], v[0], v[-1]))
     dg = np.where(inside, pchip.derivative()(x), 0.0)
     return vg, dg
+
+
+@dataclass(frozen=True)
+class RampCheck:
+    """A file's own [Ramp] against its own waveform table into the [Ramp] load, from the tables
+    alone (no simulation): ``waveform`` the table's 1-based position among the edge's tables,
+    ``line`` its line; the 20-80 % dV/dt of the table and of the [Ramp] (V/s); their relative
+    difference; the tolerance the table's sampling resolves; ``consistent`` difference <= tolerance."""
+
+    edge: str
+    corner: str
+    waveform: int
+    line: Optional[int]
+    table_rate_v_per_s: float
+    ramp_rate_v_per_s: float
+    relative_difference: float
+    tolerance: float
+    consistent: bool
+
+
+def _first_crossing(t: np.ndarray, v: np.ndarray, level: float, rising: bool) -> Optional[tuple]:
+    """(time, bracketing row interval) of the first crossing of ``level``, linear between rows."""
+    s = (v - level) if rising else (level - v)
+    hit = np.flatnonzero(s >= 0.0)
+    if hit.size == 0 or hit[0] == 0:
+        return None
+    k = int(hit[0])
+    return float(t[k - 1] + (t[k] - t[k - 1]) * (-s[k - 1]) / (s[k] - s[k - 1])), float(t[k] - t[k - 1])
+
+
+def ramp_consistency(model: Model, buffer: Buffer, edge: str) -> Optional[RampCheck]:
+    """The model's [Ramp] at the buffer's corner against its first waveform table of ``edge`` whose
+    fixture is the [Ramp] load (IBIS 8.0 section 9, 3) b: R_load, default 50 ohm, to GND for the
+    rising edge, to POWER for the falling edge; no C_fixture, L_fixture or R/L/C_dut), from the
+    file's tables only. None when the model has no [Ramp], the corner's [Ramp] entry is NA, or no
+    table has that fixture and data at the corner.
+
+    The table's 20-80 % dV/dt: 0.6 x its swing (first to last row, the DC states section 6.1 asks
+    the rows to start and end at) over the time between its first crossings of the 20 % and 80 %
+    levels, the rows read piecewise linearly (a table read as its data points; no interpolation rule
+    for V-T rows was found in IBIS 8.0 section 6.1 for this module, UNVERIFIED that none exists
+    elsewhere in the specification). Tolerance, the one of the task 0.4b gate (b)(1): the data fix a
+    crossing only to the row interval that brackets it; dt is the longest interval holding the 20 %
+    or the 80 % crossing over the edge's tables with data at the corner (the data the driver is
+    extracted from); allowing each crossing half of it, the 20-80 % time is known within +-dt and the
+    rate within dt/T, T the [Ramp]'s own 20-80 % time."""
+    if model.ramp is None:
+        return None
+    rate = getattr(model.ramp.dv_dt_r if edge == "rising" else model.ramp.dv_dt_f, buffer.corner)
+    if rate is None or not (rate.dv_v > 0.0 and rate.dt_s > 0.0):
+        return None
+    r_load = DEFAULT_R_LOAD_OHM if model.ramp.r_load_ohm is None else float(model.ramp.r_load_ohm)
+    v_load = 0.0 if edge == "rising" else buffer.power_v
+    tables = model.rising_waveforms if edge == "rising" else model.falling_waveforms
+    for j, w in enumerate(tables):
+        if (w.c_fixture_f or w.l_fixture_h or w.r_dut_ohm or w.l_dut_h or w.c_dut_f
+                or w.r_fixture_ohm is None or not math.isclose(w.r_fixture_ohm, r_load, rel_tol=1e-9)):
+            continue
+        try:
+            v_fix = v_fixture_for(w, buffer.corner)
+        except IbisDriverError:
+            continue
+        if not math.isclose(v_fix, v_load, rel_tol=0.0, abs_tol=1e-9):
+            continue
+        v_all = np.asarray(getattr(w, f"v_{buffer.corner}_v"), dtype=float)
+        ok = ~np.isnan(v_all)
+        if ok.sum() < 2:
+            continue
+        t, v = np.asarray(w.time_s, dtype=float)[ok], v_all[ok]
+        swing = float(v[-1] - v[0])
+        if swing == 0.0:
+            continue
+        c20 = _first_crossing(t, v, v[0] + 0.2 * swing, swing > 0.0)
+        c80 = _first_crossing(t, v, v[0] + 0.8 * swing, swing > 0.0)
+        if c20 is None or c80 is None or not c80[0] > c20[0]:
+            continue
+        table_rate = 0.6 * abs(swing) / (c80[0] - c20[0])
+        ramp_rate = rate.dv_v / rate.dt_s
+        diff = abs(table_rate - ramp_rate) / ramp_rate
+        dt = max(c20[1], c80[1])
+        for other in tables:
+            col = np.asarray(getattr(other, f"v_{buffer.corner}_v"), dtype=float)
+            to = np.asarray(other.time_s, dtype=float)[~np.isnan(col)]
+            if to.size > 1:
+                k = np.clip(np.searchsorted(to, [c20[0], c80[0]]), 1, to.size - 1)
+                dt = max(dt, float((to[k] - to[k - 1]).max()))
+        tol = dt / rate.dt_s
+        return RampCheck(edge, buffer.corner, j + 1, w.line, table_rate, ramp_rate, diff, tol, diff <= tol)
+    return None
+
+
+def _ramp_note(model: Model, buffer: Buffer, edge: str, tag: str, notes: list,
+               warns: list) -> Optional[RampCheck]:
+    """The [Ramp] consistency of an edge with waveforms, as a note, or as a warning when the file
+    disagrees with itself (task 0.4b, coordinator ruling: the user sees it in the driver)."""
+    check = ramp_consistency(model, buffer, edge)
+    if check is None:
+        if model.ramp is not None:
+            notes.append(f"{tag}: no waveform table into the [Ramp] load with data at this corner (or the "
+                         "[Ramp] entry is NA): the [Ramp] is not checked against the tables")
+        return None
+    where = f"waveform {check.waveform}" + (f" (line {check.line})" if check.line else "")
+    text = (f"the file's own {where} into the [Ramp] load has a 20-80 % dV/dt of "
+            f"{check.table_rate_v_per_s:.6g} V/s, its [Ramp] {check.ramp_rate_v_per_s:.6g} V/s: relative "
+            f"difference {check.relative_difference:.3g}, tolerance {check.tolerance:.3g} (the tables' "
+            "longest row interval at the crossings over the [Ramp] time; from the tables, no simulation)")
+    if check.consistent:
+        notes.append(f"{tag}: [Ramp] consistent with the waveform tables: {text}")
+    else:
+        warns.append(f"{tag}: the file is inconsistent: {text}; the driver follows the waveform tables, so "
+                     "a simulation into the [Ramp] load reproduces the table, not the [Ramp]")
+    return check
 
 
 def _settle(times: np.ndarray, ku: np.ndarray, kd: np.ndarray) -> float:
@@ -569,6 +698,7 @@ def extract_switching(model: Model, buffer: Buffer, edge: str) -> EdgeSwitching:
                         if w.c_fixture_f is None and w.l_fixture_h is None else ""))
     if not waves:
         return _ramp_switching(model, buffer, edge, tag, notes, warns)
+    check = _ramp_note(model, buffer, edge, tag, notes, warns)
 
     grid = _extraction_grid([wv[0] for wv in waves])
     notes.append(f"{tag}: {_GRID_NOTE}")
@@ -624,7 +754,7 @@ def extract_switching(model: Model, buffer: Buffer, edge: str) -> EdgeSwitching:
         reason = None
     _excursion(ku, kd, tag, notes, warns)
     return EdgeSwitching(edge, times, ku, kd, method, n, cond, _settle(times, ku, kd), reason, tuple(notes),
-                         tuple(warns), float(grid[0]))
+                         tuple(warns), float(grid[0]), check)
 
 
 def _ramp_switching(model: Model, buffer: Buffer, edge: str, tag: str, notes: list,
@@ -903,6 +1033,10 @@ def package_for_pin(component: Component, pin_name: str, corner: str, *,
         parts.append(f"{pkw} ([Package] {col} column)")
     notes.append(f"package of pin {pin_name}: {', '.join(parts)} (section 5: [Pin] R/L/C override "
                  "[Package], NA = the [Package] value)")
+    if any("[Package]" in p for p in parts) and package_corner is None:
+        notes.append(f"package of pin {pin_name}: the [Package] {col} column follows the corner's name "
+                     "(section 9 states no conservative pairing for package values, as it does for "
+                     "C_comp; a choice, package_corner overrides it)")
     return _lumped(*values, "; ".join(parts), notes, warns)
 
 
