@@ -542,22 +542,26 @@ def _private_model_gates(model, counts) -> str:
 # --------------------------------------------------------------------------------------- gate (d)
 #
 # The criterion, derived (coordinator ruling: no floor chosen after measuring). What alternates was
-# measured first (task report, "Gate (d): the cause"): with the Ku/Kd extracted from the file, the
-# step-to-step change of the C_comp current flips sign in runs of up to 12 steps, at a voltage effect
-# below 5e-4 of the swing. In the same circuit (tables, C_comp, load, step, BE steps) driven by the
-# truth's smooth Ku_true/Kd_true, no run is longer than one flip, even at 1e-4 of the solver's
-# resolution; in the [Ramp]-only path the runs vanish when its Ku/Kd get 20000 points instead of
-# RAMP_POINTS; smoothing the I-V tables (PCHIP, 10 and 100 points per segment) or adding to the Ku/Kd
-# grid the times at which V(t) crosses an I-V table point does not remove them. So they are neither
-# the trapezoidal rule's ringing nor the kinks of the I-V tables: they are in the forcing, a pattern
-# on the Ku/Kd grid (the interpolation between the rows of the tabulated data the extraction starts
-# from, and the linear interpolation between Ku/Kd points) that the engine samples at a step not
-# commensurate with it. The gate therefore checks the integrator and the extracted driver apart:
+# measured first (task report, "Gate (d)"): with the Ku/Kd extracted from the file, the step-to-step
+# change of the C_comp current flips sign in runs of up to 12 steps, at a voltage effect below 5e-4
+# of the swing. In the same circuit (tables, C_comp, load, step, BE steps) driven by the truth's
+# smooth Ku_true/Kd_true, no run is longer than one flip, even at 1e-4 of the solver's resolution.
+# Smoothing the I-V tables (PCHIP, 10 and 100 points per segment) or adding to the Ku/Kd grid the
+# times at which V(t) crosses an I-V table point does not remove them. So they are neither the
+# trapezoidal rule's ringing nor the kinks of the I-V tables (the hypothesis, not confirmed): they
+# are in the forcing, which the engine samples at a step not commensurate with its pattern. Where in
+# the forcing: in the [Ramp]-only path, the linear interpolation between its Ku/Kd points (the runs
+# vanish with 20000 points instead of RAMP_POINTS); in the waveform path, the extracted values
+# themselves (the truth's Ku/Kd sampled on the extraction's own grid give no run longer than one
+# flip), i.e. the interpolation of the tabulated rows the extraction starts from. The gate therefore
+# checks the integrator and the extracted driver apart:
 #
 # 1. h vs h/2: the waveforms differ by <= GATE_D_SWING of the swing (unchanged);
 # 2. the integrator: the gate's circuit driven by the truth's Ku/Kd (composed by the driver's own
 #    DriverModel.switching) has no run of more than MAX_FLIP_RUN consecutive flips after the BE
-#    steps, a flip counted only above the solver's current resolution (current_resolution_a);
+#    steps, a flip counted only above the solver's current resolution (current_resolution_a); the
+#    cut-edge case carries the jump and its BE steps at every corner (asserted), the [Ramp]-only
+#    case at min only (with the truth's Ku/Kd its first edge settles before the second at typ/max);
 # 3. the extracted driver: every burst of flips (same resolution) has a voltage effect a*h/C_comp
 #    <= GATE_D_SWING of the swing (the h vs h/2 criterion), a its alternating amplitude.
 
@@ -667,22 +671,24 @@ GATE_D_CASES = {
 
 def gate_d_measures(model, name, corner, edges, h, n):
     """The three checks' numbers at step h (and h/2): (|v_h - v_h/2| / swing, longest run with the
-    truth's Ku/Kd, longest run and largest burst voltage effect / swing with the extracted ones)."""
+    truth's Ku/Kd, longest run and largest burst voltage effect / swing with the extracted ones, the run at h,
+    (jumps, BE intervals) of the truth-driven runs at h and h/2)."""
     res_h, v_h, i_h, driver = gate_d_run(model, corner, edges, h, n * h)
     res_2, v_2, i_2, _ = gate_d_run(model, corner, edges, h / 2.0, n * h)
     swing = v_h.max() - v_h.min()
     diff = float(np.abs(v_2[::2] - v_h).max() / swing)
     c = driver.model.buffer.c_comp.total_f
     sw_true = truth_switching(name, driver.model.buffer, edges)
-    truth_run, run, effect = 0, 0, 0.0
+    truth_run, run, effect, truth_be = 0, 0, 0.0, []
     for res, i, step in ((res_h, i_h, h), (res_2, i_2, h / 2.0)):
         res_t, _, i_t, _ = gate_d_run(model, corner, edges, step, n * h, switching=sw_true)
+        truth_be.append((len(res_t.jumps_s), res_t.be_intervals))
         truth_run = max([truth_run] + [k for k, _ in flip_bursts(i_t, after_be(res_t, step),
                                                                   current_resolution_a(c, step))])
         bursts = flip_bursts(i, after_be(res, step), current_resolution_a(c, step))
         run = max([run] + [k for k, _ in bursts])
         effect = max([effect] + [a * step / c / swing for _, a in bursts])
-    return diff, truth_run, run, effect, res_h
+    return diff, truth_run, run, effect, res_h, truth_be
 
 
 @pytest.mark.parametrize("corner", it.CORNERS)
@@ -698,11 +704,13 @@ def test_gate_d_c_comp_under_trapezoidal_integration(index, case, corner):
     model = index.parse_model(name)
     h = a3_step(model, corner)
     n = int(math.ceil(5e-9 / h))
-    diff, truth_run, run, effect, res_h = gate_d_measures(model, name, corner, edges, h, n)
+    diff, truth_run, run, effect, res_h, truth_be = gate_d_measures(model, name, corner, edges, h, n)
     print(f"\ngate (d) {case} {corner}: h = {h:.4g} s, |v_h - v_h/2| = {diff:.3e} of swing; truth Ku/Kd: "
-          f"longest run {truth_run} flips; extracted Ku/Kd: longest run {run}, largest burst effect "
-          f"{effect:.2e} of swing; jumps {len(res_h.jumps_s)}")
+          f"longest run {truth_run} flips, (jumps, BE intervals) at h, h/2 {truth_be}; extracted Ku/Kd: "
+          f"longest run {run}, largest burst effect {effect:.2e} of swing; jumps {len(res_h.jumps_s)}")
     assert len(res_h.jumps_s) > 0 and res_h.be_intervals > 0
+    if case == "two_waveforms_cut_edge" or corner == "min":
+        assert all(jumps > 0 and be > 0 for jumps, be in truth_be)
     assert diff <= GATE_D_SWING
     assert truth_run <= MAX_FLIP_RUN
     assert effect <= GATE_D_SWING
@@ -711,12 +719,14 @@ def test_gate_d_c_comp_under_trapezoidal_integration(index, case, corner):
 def test_gate_d_detects_trapezoidal_ringing(index):
     """Mutation: the cut-edge run at h = 3*C_comp*R_load (h/tau >= 3 > 2 since tau <= C_comp*R_load:
     the trapezoidal rule's ringing range, each step multiplying the mode by (2 - h/tau)/(2 + h/tau)
-    <= -0.2): each of the three checks fails, so none of them passes by construction."""
+    <= -0.2): each of the three checks fails, so none of them passes by construction. It shows the
+    step-size failure; it does not isolate the BE sub-steps (at this step the numbers are the same
+    with them on or off)."""
     name, edges = GATE_D_CASES["two_waveforms_cut_edge"]
     model = index.parse_model(name)
     h = 3.0 * resolve_buffer(model, "typ").c_comp.total_f * 50.0
     n = int(math.ceil(5e-9 / h))
-    diff, truth_run, run, effect, _ = gate_d_measures(model, name, "typ", edges, h, n)
+    diff, truth_run, run, effect, _, _ = gate_d_measures(model, name, "typ", edges, h, n)
     print(f"\ngate (d) mutation, h = 3 C_comp R_load: |v_h - v_h/2| = {diff:.3e} of swing, truth Ku/Kd "
           f"longest run {truth_run}, extracted burst effect {effect:.2e} of swing")
     assert diff > GATE_D_SWING
@@ -800,8 +810,8 @@ def test_extraction_convergence_on_non_uniform_tables(drv, monkeypatch):
       substep count (measured 3.2e-2 for 1 ... 32): the reason for PCHIP;
     * PCHIP at 1, 4, EXTRACTION_SUBSTEPS, 2 x EXTRACTION_SUBSTEPS substeps: gate (a)'s error falls at
       every refinement (measured 1.7e-3, 1.1e-4, 7.5e-6, 2.5e-6 of the swing, about second order) and
-      both gates pass at EXTRACTION_SUBSTEPS. The study shows any factor >= 4 passing here; 16 was
-      kept for margin (the vendor files needed it: counts in the task report) at no measurable cost."""
+      both gates pass at EXTRACTION_SUBSTEPS, which is in the converged range (doubling it changes
+      gate (a) by 5e-6 of the swing) at no measurable run-time cost."""
     model = retabulated(drv, "typ")
     h = min(float(np.diff(g).min()) for g in NON_UNIFORM_GRIDS) / 5.0
 

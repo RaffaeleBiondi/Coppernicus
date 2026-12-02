@@ -52,14 +52,12 @@ the union of the tables' times, each interval cut into :data:`EXTRACTION_SUBSTEP
 engine interpolates Ku/Kd linearly between grid times, so a grid as coarse as the tables leaves a
 second-order error on a sharp edge sampled on non-uniform rows. The same public study shows the
 error falling at about second order with the factor (gate (a): 1.7e-3, 1.1e-4, 7.5e-6, 2.5e-6 of the
-swing for 1, 4, 16, 32); 16 is in the converged range at no measurable run-time cost (any factor
->= 4 passed there; the vendor files of the task's private gate needed more margin than 4). Outside
-its own span a table holds its first/last value with dV/dt = 0 (the DC states section 6.1 requires
-there). The fixture's current into the pad i_k(t) follows from V_k(t):
-(V_fixture − V)/R_fixture − C_fixture·dV/dt without L_fixture, or the exact first-order-hold
-solution of the fixture's linear state equations driven by V(t) piecewise linear on the grid with it
-(from the DC state at the first row). At every
-grid time the KCL of each waveform,
+swing for 1, 4, 16, 32): 16 is in the converged range (doubling it changes gate (a) by 5e-6 of the
+swing) at no measurable run-time cost. Outside its own span a table holds its first/last value
+with dV/dt = 0 (the DC states section 6.1 requires there). The fixture's current into the pad i_k(t)
+follows from V_k(t): (V_fixture − V)/R_fixture − C_fixture·dV/dt without L_fixture, or the exact
+first-order-hold solution of the fixture's linear state equations driven by V(t) piecewise linear on
+the grid with it (from the DC state at the first row). At every grid time the KCL of each waveform,
 
     Ku·I_pu(V_pu − V_k) + Kd·I_pd(V_k − V_pd)
         = i_k − I_pc(V_pc − V_k) − I_gc(V_k − V_gc) − C_comp·dV_k/dt,
