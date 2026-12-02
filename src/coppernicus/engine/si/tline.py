@@ -14,10 +14,13 @@ Branin's characteristic equations, exact for every Td and every waveform:
 Each port is a resistance Z0 in series with a source equal to the other port's w one delay
 earlier; the line itself is not discretised in time. Sources: F. H. Branin, "Transient analysis
 of lossless transmission lines", Proc. IEEE 55(11), 1967; C. R. Paul, *Analysis of Multiconductor
-Transmission Lines*, 2nd ed. (Wiley-IEEE 2008), the chapter on the time-domain analysis of
-two-conductor lines (method of characteristics, the SPICE model). Neither was re-read for this
-module and no equation number is claimed: the equations follow from the d'Alembert solution, and the
-tests check them against the lattice oracle (``tests/si_refs/lattice.py``).
+Transmission Lines*, 2nd ed. (Wiley-IEEE 2008), ch. 8 "Time-Domain Analysis of Two-Conductor
+Lines", sec. 8.1 "The Solution for Lossless Lines" (chapter number and title checked against the
+publisher's contents listing; the section title against a contents excerpt; the number of the
+method-of-characteristics subsection inside 8.1 is UNVERIFIED and not claimed). Neither book was
+re-read for this module and no equation number is claimed: the equations follow from the
+d'Alembert solution, and the tests check them against the lattice oracle
+(``tests/si_refs/lattice.py``).
 
 Method (in the MNA of ``transient.py``)
 ---------------------------------------
@@ -80,11 +83,18 @@ same capacitor stepped directly through 50 Ω (BE-damped) overshoots by 0.028 %,
 ``transient.py`` declares. For an arrival on a grid time the trapezoidal recurrence gives an
 overshoot of (2r − 4)/(2 + r)² of the step, r = h/τ > 2: at most 12.5 %, at r = 6 (the engine:
 12.24 % at r = 5, 11.11 % at r = 10, 7.44 % at r = 20). Resistive loads are unaffected (no state
-to ring). Whether to damp such arrivals is for tasks 0.1c/2.2; h <= τ_min/2 (spec A3) avoids it.
+to ring), nonlinear ones too (a clamp table alone: task 0.1c's clamp gate, no alternation). Task
+0.1c keeps such arrivals undamped (coordinator ruling; its measurement into a clamp in parallel
+with a capacitor is in ``transient.py``, "Nonlinear devices"); h <= τ_min/2 (spec A3, task 2.2)
+avoids it.
 
 Scope: one signal conductor over ground; coupled lines are the modal MTL of task 0.2; losses
 (R_dc as series subsections) are the IR builder's (spec A2). A line shorter than h is refused
 here; the IR builder replaces it by a lumped π model (M2).
+
+Registration: this module registers :class:`TLineDevice` for ``TLine`` when imported, and
+``transient.py`` imports it at its end, so ``simulate`` handles lines without the caller importing
+this module (either import order works: each module is complete when the other needs it).
 """
 
 from __future__ import annotations
