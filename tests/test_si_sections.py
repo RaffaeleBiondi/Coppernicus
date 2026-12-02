@@ -18,10 +18,12 @@ from __future__ import annotations
 import math
 
 import pytest
-from shapely.geometry import box
+from shapely.geometry import Point, box
 
 from coppernicus.engine import synthetic as syn
+from coppernicus.engine.board import EngineError
 from coppernicus.engine.si import sections as sec
+from coppernicus.engine.si import stackup
 from coppernicus.engine.si.stackup import Material, SiStackup, SolderMask
 from coppernicus.engine.si.topology import net_graph
 from coppernicus.engine.synthetic import IN1, F, SyntheticBoard
@@ -675,10 +677,14 @@ def test_reference_nets_must_be_board_nets_other_than_the_line_s():
 
 
 def test_the_default_window_is_30_h_of_the_nearest_dielectric():
+    """Task 1.3 moved it to stackup.py (shared by 1.3 and 1.4); sections uses that one."""
     board = syn.microstrip_board()
-    assert all(sec.default_window_mm(board, layer) == WINDOW for layer in syn.SiLine.LAYERS)
-    with pytest.raises(sec.SectionsError, match="not in the board"):
-        sec.default_window_mm(board, 99)
+    assert sec.default_window_mm is stackup.default_window_mm
+    assert all(stackup.default_window_mm(board, layer) == WINDOW for layer in syn.SiLine.LAYERS)
+    with pytest.raises(EngineError, match="not in the board"):
+        stackup.default_window_mm(board, 99)
+    cs = channel(board, ("U1", "1"), ("U2", "1"))
+    assert cs.window_mm == {"F.Cu": WINDOW}
 
 
 def test_window_must_be_wider_than_the_track():
@@ -735,23 +741,25 @@ def test_regions_name_their_items_and_with_the_sections_add_up_to_the_path(make,
     assert abs(total - cs.path.track_length_mm) <= TOL
     for r in cs.regions:
         assert r.node_items, r
-        for n, item in zip(r.nodes, r.node_items):
+        for n, items in zip(r.nodes, r.node_items):
             node = graph.nodes[n]
+            assert items
             if node.kind in ("pad", "via"):
-                assert item == node.item
+                assert items == (node.item,)
 
 
 def test_region_items_on_the_stripline_and_the_stub():
     cs = channel(syn.stripline_board(), ("U1", "1"), ("U2", "1"))
     # the path crosses each via F.Cu -> In1.Cu -> In2.Cu: three of its nodes
     assert [(r.kinds, r.node_items) for r in cs.regions] == [
-        (("pad",), ("u1_1",)), (("via",), ("v0",) * 3), (("via",), ("v1",) * 3), (("pad",), ("u2_1",))]
+        (("pad",), (("u1_1",),)), (("via",), (("v0",),) * 3), (("via",), (("v1",),) * 3),
+        (("pad",), (("u2_1",),))]
     board = syn.stub_board()
     graph = net_graph(board, "SIG")
     cs = channel(board, ("U1", "1"), ("U2", "1"))
     stub = [e.item for e in graph.edges if e.kind == "track" and e.id not in
             {st.edge.id for st in cs.path.steps}]
-    assert cs.regions[1].kinds == ("branch",) and cs.regions[1].node_items == tuple(stub)
+    assert cs.regions[1].kinds == ("branch",) and cs.regions[1].node_items == (tuple(stub),)
 
 
 def test_non_uniform_sections_carry_cuts_at_both_ends_and_the_middle():
@@ -802,15 +810,26 @@ def test_reference_nets_per_layer():
     flat = channel(board, ("U1", "1"), ("U2", "1"), refs=("GND", "+3V3"))
     assert roles(flat) == [("+3V3", "In2.Cu", "reference"), ("GND", "F.Cu", "reference"),
                            ("GND", "In1.Cu", "reference")]
+    # fix round 1, I2: a net confirmed on any layer is reference wherever its copper lies (one
+    # net, one conductor): GND on F.Cu is reference too, though listed on In1.Cu only
     per = channel(board, ("U1", "1"), ("U2", "1"), refs={"In1.Cu": ["GND"], "In2.Cu": ["+3V3"]})
-    assert roles(per) == [("+3V3", "In2.Cu", "reference"), ("GND", "F.Cu", "neighbour"),
-                          ("GND", "In1.Cu", "reference")]
+    assert roles(per) == roles(flat)
     by_id = channel(board, ("U1", "1"), ("U2", "1"), refs={IN1: ["GND"], syn.IN2: ["+3V3"]})
-    assert by_id.sections[0].key == per.sections[0].key != flat.sections[0].key
+    assert by_id.sections[0].key == per.sections[0].key == flat.sections[0].key
     assert per.reference_nets["In1.Cu"] == ("GND",) and per.reference_nets["F.Cu"] == ()
     assert flat.reference_nets["F.Cu"] == ("GND", "+3V3")
     xs = per.sections[0].cut.cross_section()
-    assert [c.name for c in xs.conductors] == ["signal", "neighbour:GND", "reference:+3V3", "reference:GND"]
+    assert [c.name for c in xs.conductors] == ["signal", "reference:+3V3", "reference:GND"]
+    # the per-layer list decides the verdict: +3V3 confirmed on B.Cu only is reference copper (0 V)
+    # on In2.Cu, but no listed layer's reference lies in the cut: "no reference"; GND, confirmed
+    # nowhere, is a neighbour
+    only_b = channel(board, ("U1", "1"), ("U2", "1"), refs={"B.Cu": ["+3V3"]})
+    x = only_b.sections[0]
+    assert roles(only_b) == [("+3V3", "In2.Cu", "reference"), ("GND", "F.Cu", "neighbour"),
+                             ("GND", "In1.Cu", "neighbour")]
+    assert x.no_reference and not x.cut.no_reference
+    assert [i.section for i in only_b.issues if i.kind == sec.NO_REFERENCE] == [0]
+    assert not per.sections[0].no_reference
     with pytest.raises(sec.SectionsError, match="Nope.Cu"):
         channel(board, ("U1", "1"), ("U2", "1"), refs={"Nope.Cu": ["GND"]})
     with pytest.raises(sec.SectionsError, match="NOPE"):
@@ -838,3 +857,113 @@ def test_a_stub_folded_back_along_the_line_through_its_junction_is_listed():
     # the T branch's arms leave its junction square-on or forward: none listed (as before)
     cs = channel(syn.t_branch_board(), ("U1", "1"), ("U2", "1"))
     assert not [i for i in cs.issues if i.kind == sec.SELF_COUPLING]
+
+
+# ---------------------------------------------------------------------- fix round 1 (review I1, I2)
+
+def _rot(theta):
+    c, s_ = math.cos(theta), math.sin(theta)
+
+    def f(x, y):
+        return (c * x - s_ * y, s_ * x + c * y)
+    return f
+
+
+def _rotated_neighbour(theta, via=False):
+    """The neighbour board rotated about the origin by theta; with ``via``, the AGG track is
+    replaced by an AGG through via 1.5 mm beside the line at x = 20 and the plane gets a 1.0 mm
+    clearance hole around it (the review's probe P2)."""
+    from shapely import affinity
+    r = _rot(theta)
+    g = syn.Neighbour
+    b = SyntheticBoard(f"rot_{theta:.3f}", syn.si_stackup())
+    for ref, x in (("U1", g.X0), ("U2", g.X1)):
+        b.pad(ref, "1", g.NET, affinity.rotate(box(x - 0.3, -0.3, x + 0.3, 0.3), theta, origin=(0, 0),
+                                               use_radians=True))
+    b.track(g.NET, F, g.W, r(g.X0, 0.0), r(g.X1, 0.0))
+    plane = box(*g.PLANE)
+    if via:
+        b.typed_via("AGG", *r(20.0, 1.5), syn.SiLine.LAYERS, "through")
+        plane = plane.difference(Point(20.0, 1.5).buffer(0.5, quad_segs=16))
+    else:
+        b.track(g.NET_AGG, F, g.W, r(g.X_AGG[0], g.Y_AGG), r(g.X_AGG[1], g.Y_AGG))
+    b.zone("GND", IN1, affinity.rotate(plane, theta, origin=(0, 0), use_radians=True))
+    return b.snapshot()
+
+
+ANGLES = [0.0, 0.3, math.radians(17), math.pi / 4, 1.0]
+
+
+def _no_slivers_and_solves(cs):
+    for cut in cs.cuts.values():
+        assert all(c.u1_mm - c.u0_mm >= sec.MIN_CHORD_MM for c in cut.copper), cut
+    for a, b in zip(cs.sections, cs.sections[1:]):
+        if a.end.kind == "cut":              # continuous events here (no outline along a cut)
+            assert a.cut_end.key == b.cut_start.key, (a.index, b.index)
+    from coppernicus.engine import meshing
+    from coppernicus.engine.si import xsection
+    if "rust" in meshing.available():        # the geometry above is checked without it
+        for cut in cs.cuts.values():
+            xsection.solve(cut.cross_section())
+
+
+@pytest.mark.parametrize("theta", ANGLES)
+def test_rotated_neighbour_end_cuts_have_no_tangent_slivers(theta):
+    """Review I1 / probe P2: at the neighbour's round ends the cut is tangent to a circle; the
+    limit has no copper there, whatever the rounding: the cap's start cut is the plain line's,
+    its end cut the coupled one's; three keys in all; every cut solves."""
+    g = syn.Neighbour
+    cs = channel(_rotated_neighbour(theta), ("U1", "1"), ("U2", "1"))
+    pad, r = g.PAD / 2, g.W / 2
+    a, b = g.X_AGG
+    check(cs, [(pad, a - r, F_CU, True, False), (a - r, a, F_CU, False, False),
+               (a, b, F_CU, True, False), (b, b + r, F_CU, False, False),
+               (b + r, g.X1 - pad, F_CU, True, False)])
+    plain, cap, coupled, cap2, plain2 = cs.sections
+    assert cap.cut_start.key == plain.key and cap.cut_end.key == coupled.key
+    assert cap2.cut_start.key == coupled.key and cap2.cut_end.key == plain2.key
+    assert len(cs.cuts) == 3
+    _no_slivers_and_solves(cs)
+
+
+@pytest.mark.parametrize("theta", ANGLES)
+def test_other_net_via_beside_the_line_end_cuts_have_no_slivers_and_all_solve(theta):
+    """Review I1 / probe P2: an AGG through via 1.5 mm beside the line at x = 20, its pads and
+    barrel tangent to the cut at x = 20 ± 0.3 and 20 ± 0.15. The sections tile the line (pads
+    to pads); every start, middle and end cut solves; consecutive cuts agree at every event."""
+    cs = channel(_rotated_neighbour(theta, via=True), ("U1", "1"), ("U2", "1"))
+    conserved(cs)
+    starts = sorted(round(x.start_mm, 6) for x in cs.sections)
+    for e in (20 - 0.3, 20 - 0.15, 20 + 0.15, 20 + 0.3):
+        assert round(e, 6) in starts
+    g = syn.Neighbour
+    assert sum(x.length_mm for x in cs.sections) == pytest.approx(g.X1 - g.X0 - g.PAD, abs=TOL)
+    _no_slivers_and_solves(cs)
+    assert any("shorter than 0.001 mm" in a for a in cs.assumptions)
+
+
+def test_a_gnd_via_with_gnd_listed_on_inner_layers_is_all_reference():
+    """Review I2 / probe P1: GND planes on In1 and In2, a GND through via 1.5 mm beside the line,
+    refs {In1: [GND], In2: [GND]}: its pads on every layer and its barrel are reference:GND (one
+    net, one conductor), and every cut solves."""
+    b = SyntheticBoard("gnd_via", syn.si_stackup())
+    syn._ends(b, "SIG", (0.0, 0.0), (20.0, 0.0))
+    b.track("SIG", F, 0.35, (0.0, 0.0), (20.0, 0.0))
+    b.zone("GND", IN1, box(-5.0, -10.0, 25.0, 10.0))
+    b.zone("GND", syn.IN2, box(-5.0, -10.0, 25.0, 10.0))
+    b.typed_via("GND", 10.0, 1.5, syn.SiLine.LAYERS, "through")
+    cs = channel(b.snapshot(), ("U1", "1"), ("U2", "1"), refs={"In1.Cu": ["GND"], "In2.Cu": ["GND"]})
+    for cut in cs.cuts.values():
+        assert {c.role for c in cut.copper} == {"reference"}
+        assert [c.name for c in cut.cross_section().conductors] == ["signal", "reference:GND"]
+    assert {c.layer for cut in cs.cuts.values() for c in cut.copper} == {"F.Cu", "In1.Cu", "In2.Cu",
+                                                                          "B.Cu", ""}
+    assert not [x for x in cs.sections if x.no_reference]
+    _no_slivers_and_solves(cs)
+
+
+def test_fix_round_1_assumptions():
+    text = " ".join(channel(syn.arcs_board(), ("U1", "1"), ("U2", "1"), window_mm=2.0).assumptions)
+    for needle in ("0 copper chords shorter than 0.001 mm", "any layer", "track-to-arc joint",
+                   "not a section boundary"):
+        assert needle in text

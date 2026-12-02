@@ -17,12 +17,16 @@ The cut (quasi-TEM, spec A2)
     On it lie, per copper layer, the intervals of every other net's copper (tracks with round
     ends, arcs, pads, vias, zones' filled copper), each a rectangle over that layer's copper
     thickness; a via's or plated pad's hole is a solid barrel of the drill's width from its top
-    to its bottom copper layer. Copper of the nets given as references on its layer (confirmed
-    by the user, spec A9, per layer as Task 1.3 proposes them or one list for every layer; never
-    classified here; a barrel by the layers it spans) is "reference" copper; copper of any other
-    net is a
-    "neighbour" (a conductor of the matrix, spec A2); net-less copper is "floating" (Task 1.5
-    adds charge-neutral conductors; until then :meth:`Cut.cross_section` refuses it). The line
+    to its bottom copper layer. The user confirms the reference nets (spec A9; per layer as Task
+    1.3 proposes them, or one list for every layer; never classified here). A net is one
+    conductor: the copper of a net confirmed on any layer is "reference" copper (0 V) wherever
+    it lies in the cut; only the copper on a layer that lists the net (a barrel: a layer it
+    spans) is the section's reference (:attr:`Section.references`, the ``no_reference``
+    verdict). Copper of any other net is a "neighbour" (a conductor of the matrix, spec A2);
+    net-less copper is "floating" (Task 1.5 adds charge-neutral conductors; until then
+    :meth:`Cut.cross_section` refuses it). Copper chords narrower than ``MIN_CHORD_MM`` across
+    the cut are dropped (counted in the assumptions): at a tangent event rounding leaves a
+    ~1e-8 mm chord the mesher cannot mesh. The line
     itself is the "signal": its width across, its layer's copper thickness (a rectangle; the
     trapezoid etch is Task 1.5's). Copper of the line's own net is never in a cut (other
     branches, stubs, the path's own other pieces): where it lies in a section's window it is
@@ -121,7 +125,7 @@ from shapely import STRtree
 from shapely.geometry import LineString, Point, Polygon
 
 from coppernicus.engine.board import Board, EngineError
-from coppernicus.engine.si.stackup import SiStackup
+from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR, SiStackup, default_window_mm
 from coppernicus.engine.si.topology import (
     ARC,
     BARREL_KINDS,
@@ -146,8 +150,6 @@ from coppernicus.engine.si.xsection import (
     PolygonShape,
 )
 
-#: The default coupling window: this many times the height of the dielectric next to the signal.
-DEFAULT_WINDOW_H_FACTOR = 30.0
 #: Events closer than this (mm) are one; positions and lengths are exact to well within it.
 EVENT_TOL_MM = 1e-9
 #: An interval end that jumps by more than this (mm) across an event is a step (KiPI's grid).
@@ -158,6 +160,11 @@ CORRIDOR_MARGIN = 0.1
 CORRIDOR_MARGIN_MM = 0.1
 #: Sections shorter than this (mm) are counted in the assumptions (not merged: Task 2.1 lumps).
 SHORT_SECTION_MM = 0.01
+#: Copper chords of a cut shorter than this (mm) are dropped from it and counted in the
+#: assumptions: where a circle (a via's disc or barrel, a track's round end) is tangent to the cut
+#: line, rounding leaves a chord of ~1e-8 mm instead of none, which the cross-section mesher
+#: cannot mesh; real copper this narrow across a line is below any etch.
+MIN_CHORD_MM = 1e-3
 #: The canonical form's version: changes when the form does.
 KEY_VERSION = "si-cut-1"
 
@@ -252,7 +259,8 @@ class Cut:
 
     @property
     def no_reference(self) -> bool:
-        """No copper of a reference net in the cut (spec A9's geometric case)."""
+        """No reference (0 V) copper in the cut at all: the solver has nothing to refer the line to.
+        The section's verdict, by the per-layer confirmation, is :attr:`Section.no_reference`."""
         return not any(c.role == ROLE_REFERENCE for c in self.copper)
 
     def all_copper(self) -> Tuple[CutCopper, ...]:
@@ -360,6 +368,10 @@ class Section:
     cut: Cut
     cut_start: Cut
     cut_end: Cut
+    #: (net, layer) of the middle cut's copper that counts as the section's reference: a net
+    #: confirmed on that copper's layer (layer "" for a barrel: on a layer it spans). Copper of a
+    #: net confirmed on other layers only is reference (0 V) in the cut but not listed here.
+    references: Tuple[Tuple[str, str], ...] = ()
 
     @property
     def length_mm(self) -> float:
@@ -377,7 +389,8 @@ class Section:
 
     @property
     def no_reference(self) -> bool:
-        return self.cut.no_reference
+        """The verdict (spec A9): no copper of a net confirmed on its layer in the middle cut."""
+        return not self.references
 
 
 @dataclass(frozen=True)
@@ -385,12 +398,12 @@ class Region:
     """A stretch of track the line does not cover: the track over its net's other copper (see
     the module docstring), which belongs to the pad, via or branch discontinuity (Task 1.6a/b
     take its length from here). ``kinds``: of the path nodes it holds, in path order ("pad",
-    "via", "branch"; ("copper",) for none); ``nodes`` and, per node, ``node_items``: the pad's
-    or via's id, for a branch point its off-path track pieces' items; ``items``: all the copper
+    "via", "branch"; ("copper",) for none); ``nodes`` and, per node, ``node_items``: a tuple of
+    the pad's or via's id, or for a branch point its off-path track pieces' items; ``items``: all the copper
     that touches the track's slice in it. Positions along the path's track length (mm)."""
     kinds: Tuple[str, ...]
     nodes: Tuple[int, ...]
-    node_items: Tuple[str, ...]
+    node_items: Tuple[Tuple[str, ...], ...]
     items: Tuple[str, ...]
     start_mm: float
     end_mm: float
@@ -576,7 +589,13 @@ class _DiscShape(_Shape):
         if us.size == 0:
             return []
         a, b = max(float(us[0]), lo), min(float(us[1]), hi)
-        return [(a, b)] if b - a > _EPS else []
+        if not b - a > _EPS:
+            return []
+        if probe is not None:       # the one-sided limit: inside/outside decided on the probe line
+            (q0, qd), m = probe, 0.5 * (a + b)
+            if not self.contains(q0[0] + m * qd[0], q0[1] + m * qd[1]):
+                return []
+        return [(a, b)]
 
 
 class _TrackShape(_Shape):
@@ -1282,31 +1301,6 @@ def _masks(si: SiStackup) -> Tuple[CutMask, ...]:
                  if m is not None)
 
 
-def default_window_mm(board: Union[Board, BoardSnapshot], layer_id: int) -> float:
-    """The default coupling window (each side) of a line on copper layer ``layer_id``:
-    DEFAULT_WINDOW_H_FACTOR x the height of the dielectric between that layer and its nearest
-    copper layer (from the board's copper z), rounded to 1 µm. Raises :class:`SectionsError` when
-    the layer is not in the stackup or has no dielectric next to it."""
-    snap = board.snapshot if isinstance(board, Board) else board
-    cu_sorted = sorted(snap.stackup.copper, key=lambda c: c.index)
-    return round(DEFAULT_WINDOW_H_FACTOR * _h_near(cu_sorted, layer_id), 6)
-
-
-def _h_near(cu_sorted, layer_id: int) -> float:
-    idx = next((i for i, c in enumerate(cu_sorted) if c.id == layer_id), None)
-    if idx is None:
-        raise SectionsError(f"copper layer id {layer_id} is not in the board's stackup")
-    gaps = []
-    if idx > 0:
-        gaps.append(cu_sorted[idx - 1].z_bottom_mm - cu_sorted[idx].z_top_mm)
-    if idx + 1 < len(cu_sorted):
-        gaps.append(cu_sorted[idx].z_bottom_mm - cu_sorted[idx + 1].z_top_mm)
-    gaps = [g for g in gaps if g > 0]
-    if not gaps:
-        raise SectionsError(f"no dielectric next to {cu_sorted[idx].name}: give window_mm")
-    return min(gaps)
-
-
 # ====================================================================== the walk
 
 @dataclass
@@ -1348,8 +1342,10 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     ``board``), with one cut per section. ``reference_nets``: the nets the user confirmed as
     references (Task 1.3 proposes them; never chosen here), either per copper layer
     ``{layer: [nets]}`` (the layer's name or KiCad id; a layer not given has none) or a flat list
-    that applies to every layer. A via's or plated pad's barrel is reference copper when its net
-    is a reference on a layer it spans. ``stackup``: Task 1.1's SI stackup of the board.
+    that applies to every layer. A net given on any layer is reference copper wherever it lies in
+    a cut (one net, one conductor); the per-layer lists decide only which copper is the
+    section's reference (:attr:`Section.references`, ``no_reference``; a barrel by the layers it
+    spans). ``stackup``: Task 1.1's SI stackup of the board.
     ``window_mm``: the coupling window's half-width (default: module docstring). Raises
     :class:`SectionsError` on a path not of this graph, an unknown layer, an unknown or own
     reference net, a window not wider than a track, or a stackup without the board's
@@ -1381,13 +1377,23 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     issues: List[SectionIssue] = []
     notes: List[str] = []
 
-    def role(n: str, layer: str, z0: float, z1: float) -> str:
+    def role(n: str) -> str:
+        """A net is one conductor: a reference (0 V) wherever its copper lies once it is confirmed
+        on any layer (fix round 1, I2), never part reference and part matrix conductor."""
         if n == "":
             return ROLE_FLOATING
-        if layer:
-            return ROLE_REFERENCE if n in ref_map.get(layer, ()) else ROLE_NEIGHBOUR
-        spanned = [c.name for c in cu_sorted if c.z_bottom_mm >= z0 - GRID_MM and c.z_top_mm <= z1 + GRID_MM]
-        return ROLE_REFERENCE if any(n in ref_map.get(c, ()) for c in spanned) else ROLE_NEIGHBOUR
+        return ROLE_REFERENCE if n in refs else ROLE_NEIGHBOUR
+
+    def listed(c: CutCopper) -> bool:
+        """Copper that counts as the section's reference: its net confirmed on its layer (a barrel:
+        on a layer it spans)."""
+        if c.role != ROLE_REFERENCE:
+            return False
+        if c.layer:
+            return c.net in ref_map.get(c.layer, ())
+        spanned = [x.name for x in cu_sorted
+                   if x.z_bottom_mm >= c.z0_mm - GRID_MM and x.z_top_mm <= c.z1_mm + GRID_MM]
+        return any(c.net in ref_map.get(x, ()) for x in spanned)
 
     # ---- pieces in walk order
     path_edges = {st.edge.id for st in path.steps if st.edge.kind in TRACK_KINDS}
@@ -1404,7 +1410,10 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
             layer = layers[e.layer_id]
             w = window_mm
             if w is None:
-                w = default_window_mm(snap, e.layer_id)
+                try:
+                    w = default_window_mm(snap, e.layer_id)     # Task 1.3's, shared (stackup.py)
+                except EngineError as err:
+                    raise SectionsError(f"{e.item}: {err}") from err
             windows.setdefault(layer.name, w)
             if not w > e.width_mm / 2.0 + EVENT_TOL_MM:
                 raise SectionsError(f"the coupling window ({w:g} mm each side) must be wider than half "
@@ -1522,12 +1531,12 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     regions_raw = [(r[0], r[1], att, r[2]) for r, att in zip(raw, attached)]
     regions_raw += [(p, p, [(n, kind)], set()) for p, n, kind in extra]
     regions_raw.sort(key=lambda r: (r[0], r[1]))
-    def node_item(n: int) -> str:
+    def node_item(n: int) -> Tuple[str, ...]:
         node = graph.nodes[n]
         if node.kind in (PAD, VIA):
-            return node.item
-        return ", ".join(sorted({e.item for e in graph.incident(n) if e.kind in TRACK_KINDS
-                                 and e.id not in path_edges and e.id not in redundant}))
+            return (node.item,)
+        return tuple(sorted({e.item for e in graph.incident(n) if e.kind in TRACK_KINDS
+                             and e.id not in path_edges and e.id not in redundant}))
 
     regions: List[Region] = []
     for a, b, att, items in regions_raw:
@@ -1565,12 +1574,17 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
             pw.runs.extend(_runs_along(pw.frame, others, crits, s0, s1, notes))
 
     # ---- sections
+    slivers: Dict[int, int] = {}            # id(cut) -> its chords dropped (< MIN_CHORD_MM)
+
     def make_cut(pw: _PieceWalk, ivs: _Ivs) -> Cut:
         w2 = pw.edge.width_mm / 2.0
         signal = CutCopper(ROLE_SIGNAL, net, pw.layer.name, -w2, w2, pw.layer.z_bottom_mm, pw.layer.z_top_mm)
-        cop = [CutCopper(role(*k), k[0], k[1], u0, u1, k[2], k[3])
-               for k, v in sorted(ivs.items()) for u0, u1 in v]
-        return Cut(signal, tuple(cop), bands, (pw.lo, pw.hi), masks)
+        chords = [(k, u0, u1) for k, v in sorted(ivs.items()) for u0, u1 in v]
+        cop = [CutCopper(role(k[0]), k[0], k[1], u0, u1, k[2], k[3])
+               for k, u0, u1 in chords if u1 - u0 >= MIN_CHORD_MM]
+        cut = Cut(signal, tuple(cop), bands, (pw.lo, pw.hi), masks)
+        slivers[id(cut)] = len(chords) - len(cop)
+        return cut
 
     def region_at(p: float, at_end: bool) -> Optional[Region]:
         for r in regions:
@@ -1619,12 +1633,16 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     sections = []
     for i, m in enumerate(merged):
         pw = m["pw"]
+        own_refs = tuple(sorted({(c.net, c.layer) for c in m["cut"].copper if listed(c)}))
         sections.append(Section(i, m["a"], m["b"], pw.layer.name, pw.layer.id, pw.edge.width_mm,
                                 tuple(m["pieces"]), m["start"], m["end"], m["uniform"], m["cut"],
-                                m["cut_start"], m["cut_end"]))
+                                m["cut_start"], m["cut_end"], own_refs))
+    cuts_out = {id(c): c for x in sections for c in (x.cut_start, x.cut, x.cut_end)}
+    n_slivers = sum(slivers[k] for k in cuts_out)
+    n_sliver_cuts = sum(1 for k in cuts_out if slivers[k])
 
     # ---- per-section issues
-    _section_issues(sections, walks, graph, copper, cluster, net, refs, issues, redundant)
+    _section_issues(sections, walks, graph, copper, cluster, net, ref_map, issues, redundant)
 
     assumptions = list(_ASSUMPTIONS)
     assumptions.append(
@@ -1637,6 +1655,15 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     assumptions.append("Reference nets as given (confirmed by the user, never classified here), per copper "
                        "layer: " + "; ".join(f"{k} {', '.join(v) or 'none'}" for k, v in ref_map.items())
                        + ("" if refs else " (none, so every section has no reference)"))
+    assumptions.append("A net confirmed as a reference on any layer is reference copper (0 V) wherever its "
+                       "copper lies in a cut, a net being one conductor (never part reference, part matrix "
+                       "conductor); only copper on a layer that lists it (a barrel: a layer it spans) counts "
+                       "as the section's reference (Section.references) and decides its no_reference verdict")
+    assumptions.append(f"{n_slivers} copper chord{'' if n_slivers == 1 else 's'} shorter than "
+                       f"{MIN_CHORD_MM:g} mm dropped from the cuts ({n_sliver_cuts} cut"
+                       f"{'' if n_sliver_cuts == 1 else 's'}): slivers left by rounding where a circle (a "
+                       "disc, a barrel, a round end) is tangent to the cut, which the cross-section mesher "
+                       "cannot mesh")
     short = [x for x in sections if x.length_mm < SHORT_SECTION_MM]
     short_mm = math.fsum(x.length_mm for x in short)
     assumptions.append(f"{len(short)} section{'' if len(short) == 1 else 's'} shorter than "
@@ -1696,7 +1723,8 @@ def _joint_detail(walks: List[_PieceWalk], pw: _PieceWalk, at_start: bool) -> st
 
 
 def _section_issues(sections, walks, graph: NetGraph, copper: _Copper, cluster,
-                    net: str, refs, issues: List[SectionIssue], redundant: Set[int]):
+                    net: str, ref_map: Dict[str, Tuple[str, ...]], issues: List[SectionIssue],
+                    redundant: Set[int]):
     by_edge = {pw.edge.id: pw for pw in walks}
     # same-net copper as polygons: every track piece of the net, its pads, vias and zones
     own_items: List[Tuple[str, str, Polygon]] = []      # (key, label, polygon)
@@ -1784,11 +1812,16 @@ def _section_issues(sections, walks, graph: NetGraph, copper: _Copper, cluster,
                                        "cut; the cross-section solver has no charge-neutral conductor yet "
                                        "(Task 1.5)",
                                        s.index, ()))
-        if cut.no_reference:
+        if s.no_reference:
             where = f"section {s.index} ({s.start_mm:.6f} to {s.end_mm:.6f} mm, "
+            given = "; ".join(f"{k} {', '.join(v)}" for k, v in ref_map.items() if v) or "none given"
+            other = sorted({f"{c.net} on {c.layer or 'a barrel'}" for c in cut.copper
+                            if c.role == ROLE_REFERENCE})
+            extra = (f" (reference copper of a net confirmed on other layers only, at 0 V in the cut: "
+                     f"{', '.join(other)})" if other else "")
             issues.append(SectionIssue(NO_REFERENCE, where +
-                                       f"{s.layer}): no copper of the reference nets "
-                                       f"({', '.join(refs) or 'none given'}) in its cut: no reference",
+                                       f"{s.layer}): no copper of a net confirmed as a reference on its "
+                                       f"layer ({given}) in its cut: no reference" + extra,
                                        s.index, ()))
 
 
@@ -1820,9 +1853,11 @@ _ASSUMPTIONS = (
     "Clearance holes: the line over a reference plane's clearance hole (antipad) is line, its sections "
     "real cuts with a hole in the reference; Task 1.6b's via model must count only the via's own pad, "
     "barrel and antipad capacitance, not the line over the hole.",
-    "Bends: consecutive uniform sections with the same cut meeting at a plain joint (bend, track to arc) "
-    "are one section; lengths along the centre-line, arcs radius x angle; no excess capacitance at bends "
-    "(spec A2).",
+    "Bends and arcs: a plain joint (a bend, a track-to-arc joint) where the cut is unchanged is not a "
+    "section boundary: consecutive uniform sections with the same cut meeting there are one section. "
+    "Spec A1 lists arcs among the events; read with spec A2, an arc's ends are events only where the cut "
+    "changes: lengths along the centre-line, arcs radius x angle, no excess capacitance at a bend or a "
+    "track-to-arc joint.",
     "Dielectric bands from the SI stackup at the board's copper z; an inner copper layer's thickness split "
     "at its mid-plane between the dielectrics above and below; outer copper in air. The solder mask is not "
     "a band (Task 1.5's conformal mask); its thickness and epsilon_r are carried in the cut and its key.",
