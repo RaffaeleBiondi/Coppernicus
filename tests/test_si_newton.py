@@ -8,13 +8,18 @@ References, independent of the engine's Newton code:
 * gate 2 (time-scaled table): the time-varying divider. A DC source Vs behind R = 100 Ω into the
   table k(t)·V/100 Ω, i.e. a resistance R_t = 100 Ω/k(t): v = Vs·R_t/(R + R_t) = Vs/(1 + k(t)). No
   reactive element, so it holds exactly at every solve;
-* gate 3 (clamp): the far end of an open line seen from that end is the source 2·v_inc behind Z0
-  (v_inc the launched wave) until the far end's own reflection returns to it, at 3·Td. With only
-  the clamp there (memoryless), the far end on (Td, 3·Td) is the root of
-  (2·v_inc − v)/Z0 = I_table(v − V_rail), solved here by bisection on ``np.interp`` of the table
-  with the same linear extrapolation. Later arrivals have a smaller Thevenin voltage (the source
-  reflection coefficient (25 − 50)/(25 + 50) is negative and the clamp's reflection is positive),
-  so that root bounds the far end: the overshoot is clamped. Then h against h/2;
+* gate 3 (clamp; coordinator ruling of fix round 1 on which h binds it): the far end of an open
+  line seen from that end is the source 2·v_inc behind Z0 (v_inc the launched wave) until the far
+  end's own reflection returns to it, at 3·Td. With only the clamp there (memoryless), the far
+  end on (Td, 3·Td) is the root of (2·v_inc − v)/Z0 = I_table(v − V_rail), solved here by brentq
+  on ``np.interp`` of the table with the same linear extrapolation: the rail plus the table's drop
+  at the current the line drives into it. Later arrivals have a smaller Thevenin voltage (the
+  source reflection coefficient (25 − 50)/(25 + 50) is negative and the clamp's reflection is
+  positive), so that root bounds the far end: the overshoot is clamped. With both ends memoryless
+  the whole run has an exact continuous-time solution, the lossless line's bounce recursion
+  (:func:`exact_clamp_line`, the table's root found per segment, checked against brentq): it
+  gives every sample at h | Td and the physical levels. Binding: the 100 ps edge at h = 5 ps
+  (t_r/20, h | Td) and 4.7 ps (non-commensurate), each against h/2; the ideal step at 50 ps;
 * gate 4 (cannot converge): a V-shaped table |V|·1 S + 10 mA under a current source that falls to
   0 A: no root exists, and Newton's iterates cycle between ±10 mV.
 """
@@ -142,47 +147,146 @@ def first_plateau_v():
                   xtol=1e-15, rtol=4 * np.finfo(float).eps)
 
 
-def clamp_circuit(extra=()):
+def clamp_circuit(extra=(), source=None):
     return Circuit(nodes=["s", "n1", "f", "rail"], probes=["n1", "f"], elements=[
-        VoltageSource("VS", "s", "0", Step(0.0, VS_V)), Resistor("RS", "s", "n1", RS_OHM),
+        VoltageSource("VS", "s", "0", source or Step(0.0, VS_V)), Resistor("RS", "s", "n1", RS_OHM),
         TLine("T1", "n1", "f", Z0, TD), VoltageSource("VR", "rail", "0", Dc(RAIL_V)),
         TableConductance("DCLAMP", "f", "rail", DIODE_V, DIODE_I), *extra])
 
 
-@pytest.mark.parametrize("h, stop", [
-    pytest.param(CLAMP_H, 10 * TD, id="h-50ps-commensurate"),
-    pytest.param(37e-12, 270 * 37e-12, id="h-37ps-non-commensurate")])
-def test_gate_clamp_at_the_far_end_of_an_open_line(h, stop):
-    """The brief's clamp gate at h and h/2. With h dividing Td (50 ps) the far end is memoryless and
-    both runs sample the same algebraic values, so h vs h/2 agree to rounding; with Td/h = 27.03
-    (37 ps, stop a multiple of h so the h/2 run holds every h sample) the arrivals are interpolated
-    between solves, which the 1 % criterion then actually measures. In both, the plateau samples
-    (more than h/2 from the arrival instants) equal the independent root."""
-    runs = {step: tr.simulate(clamp_circuit(), step_s=step, stop_s=stop) for step in (h, h / 2)}
-    coarse, fine = runs[h], runs[h / 2]
+def clamp_root_v(thevenin_v):
+    """Far end with the clamp for the line's Thevenin source ``thevenin_v`` (= 2·incident wave)
+    behind Z0: the root of (Vth − v)/Z0 = I_table(v − V_rail), exact on the PWL table. g(v) =
+    I_table(v − V_rail) + (v − Vth)/Z0 increases, so the root lies in the segment where g changes
+    sign (an end segment, extended, outside the table); there g is linear. g < 0 at a table point
+    v_k + V_rail exactly when c_k = i_k + (v_k + V_rail)/Z0 < Vth/Z0, c increasing."""
+    vth = np.atleast_1d(np.asarray(thevenin_v, dtype=float))
+    vp, ip = np.array(DIODE_V), np.array(DIODE_I)
+    below = np.searchsorted(ip + (RAIL_V + vp) / Z0, vth / Z0, side="left")
+    j = np.clip(below - 1, 0, len(vp) - 2)
+    slope = (ip[j + 1] - ip[j]) / (vp[j + 1] - vp[j])
+    return (vth / Z0 - ip[j] + slope * (RAIL_V + vp[j])) / (slope + 1 / Z0)
+
+
+def exact_clamp_line(t_s, source):
+    """Near- and far-end voltages of the clamp circuit at the times ``t_s``, continuous time: the
+    lossless line's method of characteristics with memoryless ends. Forward wave launched at the
+    near end f(t) = v1(t) − r(t), r(t) the wave arriving from the far end, r(t) = b(t − Td); the far
+    end sees e(t) = f(t − Td), sits at clamp_root_v(2e) and reflects b = v_f − e; the near end
+    v1 = (Vs/Rs + 2r/Z0)/(1/Rs + 1/Z0). At rest (0 V) before t = 0, the clamp's leakage there
+    (about 1e-14 A) neglected."""
+
+    def forward(t):
+        r = reflected(t - TD)
+        return near(t, r) - r
+
+    def reflected(t):
+        out = np.zeros_like(t)
+        live = t > 0
+        if live.any():
+            e = forward(t[live] - TD)
+            out[live] = clamp_root_v(2 * e) - e
+        return out
+
+    def near(t, r):
+        return (source.at(t) / RS_OHM + 2 * r / Z0) / (1 / RS_OHM + 1 / Z0)
+
+    t = np.asarray(t_s, dtype=float)
+    far = np.zeros_like(t)
+    live = t > 0
+    far[live] = clamp_root_v(2 * forward(t[live] - TD))
+    return near(t, reflected(t - TD)), far
+
+
+def test_exact_clamp_line_reproduces_the_brentq_plateau():
+    """The oracle's per-segment root against brentq at the first plateau, and its first plateau
+    against :func:`first_plateau_v` (Td < t < 3·Td of an ideal step)."""
     plateau = first_plateau_v()
-    far = coarse.node_voltages_v["f"]
-    t = coarse.times_s
-    on_plateau = (t > TD + h / 2) & (t < 3 * TD - h / 2)
-    plateau_err = relative_error(far[on_plateau], np.full(on_plateau.sum(), plateau))
-    diffs, swings = {}, {}
-    assert len(fine.times_s) == 2 * len(coarse.times_s) - 1
+    assert abs(clamp_root_v(2 * V_INC)[0] - plateau) <= 1e-12 * plateau
+    _, far = exact_clamp_line(np.array([1.5 * TD, 2.5 * TD]), Step(0.0, VS_V))
+    assert np.all(np.abs(far - plateau) <= 1e-12 * plateau)
+
+
+def clamp_runs(h, stop, source):
+    runs = {step: tr.simulate(clamp_circuit(source=source), step_s=step, stop_s=stop) for step in (h, h / 2)}
+    coarse, fine = runs[h], runs[h / 2]
+    assert len(fine.times_s) == 2 * len(coarse.times_s) - 1          # every h sample is an h/2 sample
     assert np.allclose(fine.times_s[::2], coarse.times_s, rtol=1e-12, atol=0.0)
+    for res in runs.values():                                          # converged at every solve
+        assert res.newton_max_iterations < tr.NEWTON_MAX_ITERATIONS
+    diffs, swings = {}, {}
     for p in ("n1", "f"):
         v_h, v_h2 = coarse.node_voltages_v[p], fine.node_voltages_v[p]
         diffs[p] = float(np.max(np.abs(v_h - v_h2[::2])))
         swings[p] = float(v_h.max() - v_h.min())
-    print(f"\nclamp gate, h = {h:g} s: far-end first plateau {far[on_plateau][0]:.12g} V vs independent "
-          f"root {plateau:.12g} V (rel {plateau_err:.3g}); far max {far.max():.6g} V "
-          f"(unclamped {2 * V_INC:.6g} V); "
-          f"h vs h/2 max diff {diffs} V, swings {swings} V, as % of swing "
-          f"{ {p: 100 * diffs[p] / swings[p] for p in diffs} }; Newton iterations "
-          f"{coarse.newton_iterations}/{fine.newton_iterations} (max per solve "
-          f"{coarse.newton_max_iterations}/{fine.newton_max_iterations}), factorizations "
-          f"{coarse.n_factorizations}/{fine.n_factorizations}")
-    for res in runs.values():                                      # converged at every solve
-        assert res.newton_max_iterations < tr.NEWTON_MAX_ITERATIONS
+    return coarse, fine, diffs, swings
+
+
+EDGE_S = 100e-12
+
+
+@pytest.mark.parametrize("h, n_steps", [
+    pytest.param(EDGE_S / 20, 2000, id="h-5ps-t_r-over-20"),
+    pytest.param(4.7e-12, 2128, id="h-4.7ps-non-commensurate")])
+def test_gate_clamp_at_the_far_end_of_an_open_line(h, n_steps):
+    """The binding clamp gate: 0 → 5 V with a 100 ps linear edge, at h and h/2 (stop a multiple of
+    h, so the h/2 run holds every h sample, about 10·Td). Converges at every solve; the far end
+    never exceeds the first plateau (the rail plus the table's drop at the line's current, the
+    independent root); h vs h/2 within 1 % of the swing at every common sample, at both ends.
+    Physical levels: no sample at either end, at h or h/2, leaves the range of the exact
+    continuous-time solution (evaluated on a 0.01 ps grid); at h = 5 ps (h | Td, edge corners on
+    the grid) every sample equals it."""
+    source = Step(0.0, VS_V, rise_s=EDGE_S)
+    coarse, fine, diffs, swings = clamp_runs(h, n_steps * h, source)
+    plateau = first_plateau_v()
+    t_dense = np.arange(0.0, n_steps * h, 1e-14)
+    dense = exact_clamp_line(t_dense, source)
+    lo_hi = {p: (float(v.min()), float(v.max())) for p, v in zip(("n1", "f"), dense)}
+    ranges = {p: (float(v.min()), float(v.max())) for p, v in coarse.node_voltages_v.items() if p in lo_hi}
+    exact = dict(zip(("n1", "f"), exact_clamp_line(coarse.times_s, source)))
+    off = {p: float(np.max(np.abs(coarse.node_voltages_v[p] - exact[p]))) for p in exact}
+    print(f"\nclamp gate, 100 ps edge, h = {h:g} s: h vs h/2 max diff {diffs} V, as % of swing "
+          f"{ {p: 100 * diffs[p] / swings[p] for p in diffs} }; "
+          f"far max {coarse.node_voltages_v['f'].max():.12g} "
+          f"V (bound: first plateau {plateau:.12g} V); exact ranges {lo_hi}; samples' ranges "
+          f"{ranges}"
+          f"; max |sample − exact| at h {off} V; Newton iterations {coarse.newton_iterations}/"
+          f"{fine.newton_iterations} (max per solve {coarse.newton_max_iterations}/"
+          f"{fine.newton_max_iterations}), factorizations {coarse.n_factorizations}/{fine.n_factorizations}")
+    for res in (coarse, fine):
+        assert res.node_voltages_v["f"].max() <= plateau * (1 + 1e-9)
+        for p, (lo, hi) in lo_hi.items():
+            v = res.node_voltages_v[p]
+            assert v.min() >= lo - 1e-9 and v.max() <= hi + 1e-9
+    for p in diffs:
+        assert diffs[p] <= 0.01 * swings[p]
+    if round(TD / h) * h == pytest.approx(TD, rel=1e-12):
+        assert max(off.values()) <= 1e-9
+
+
+def test_gate_clamp_ideal_step_at_a_commensurate_h():
+    """The ideal 0 → 5 V step at h = 50 ps (h | Td; coordinator ruling: an ideal step through a line
+    is checked at a commensurate h only, see the declared arrival artefact in ``transient.py``,
+    "Nonlinear devices"). The plateau samples (more than h/2 from the arrivals) equal the
+    independent root, every sample equals the exact solution's left limit (the run takes a jump's
+    left limit at its instant; the oracle is evaluated 1e-18 s before each sample: far above the
+    rounding of its chained time subtractions, about 1e-24 s at 10 ns, far below the step),
+    the far end stays at or below the plateau, and h vs h/2 agree within 1 % of the swing."""
+    source = Step(0.0, VS_V)
+    coarse, fine, diffs, swings = clamp_runs(CLAMP_H, 10 * TD, source)
+    plateau = first_plateau_v()
+    far, t = coarse.node_voltages_v["f"], coarse.times_s
+    on_plateau = (t > TD + CLAMP_H / 2) & (t < 3 * TD - CLAMP_H / 2)
+    plateau_err = relative_error(far[on_plateau], np.full(on_plateau.sum(), plateau))
+    exact = dict(zip(("n1", "f"), exact_clamp_line(t - 1e-18, source)))
+    off = max(float(np.max(np.abs(coarse.node_voltages_v[p] - exact[p]))) for p in exact)
+    print(f"\nclamp gate, ideal step, h = {CLAMP_H:g} s: far-end first plateau "
+          f"{far[on_plateau][0]:.12g} V vs "
+          f"independent root {plateau:.12g} V (rel {plateau_err:.3g}); every sample vs the exact solution "
+          f"{off:.3g} V; h vs h/2 max diff {diffs} V; Newton iterations {coarse.newton_iterations} (max per "
+          f"solve {coarse.newton_max_iterations}), factorizations {coarse.n_factorizations}")
     assert plateau_err <= 1e-9
+    assert off <= 1e-9
     assert far.max() <= plateau * (1 + 1e-9) and fine.node_voltages_v["f"].max() <= plateau * (1 + 1e-9)
     assert far.min() >= -1e-9
     for p in diffs:
@@ -226,6 +330,117 @@ def test_gate_newton_that_cannot_converge_raises_with_time_and_node():
     assert "t = 6e-12 s" in msg
     assert "'n'" in msg and "'GV'" in msg
     assert f"{tr.NEWTON_MAX_ITERATIONS} iterations" in msg
+
+
+# ------------------------------------------- fix round 1: no Newton cycle on a monotone table
+
+SAT_V = (-5.0, -0.1, 0.1, 5.0)                     # 0.1 S for |V| < 0.1 V, flat ±10 mA beyond: monotone,
+SAT_I = (-0.01, -0.01, 0.01, 0.01)                 # passive (I·V >= 0), one root in any resistive circuit
+
+
+def sat_current(v):
+    return float(np.interp(v, SAT_V, SAT_I))
+
+
+def sat_root(thevenin_v, r_ohm):
+    """The table's voltage behind a Thevenin source: root of (Vth − V)/R = I(V), by brentq."""
+    return brentq(lambda v: (thevenin_v - v) / r_ohm - sat_current(v), -5.0, 5.0, xtol=1e-15,
+                  rtol=4 * np.finfo(float).eps)
+
+
+@pytest.mark.parametrize("limit_v", [tr.NEWTON_VOLTAGE_LIMIT_V, 1e9], ids=["limit-on", "limit-off"])
+@pytest.mark.parametrize("r_ohm, v_hi, v_lo", [(100.0, 1.25, 0.0), (30.0, 0.55, 0.0), (100.0, 1.25, 0.05)])
+def test_newton_converges_on_a_monotone_saturating_table_behind_a_resistor(monkeypatch, limit_v, r_ohm,
+                                                                          v_hi, v_lo):
+    """Fix round 1 (review Important 3): from the flat part of the table (the operating point at
+    v_hi), plain Newton sends the iterate across the steep middle to the other flat part and back,
+    and the 0.5 V voltage limit only shortens that 2-cycle; both raised before backtracking was
+    added. The divider is memoryless, so every sample equals the independently solved root."""
+    monkeypatch.setattr(tr, "NEWTON_VOLTAGE_LIMIT_V", limit_v)
+    h = 1e-12
+    c = Circuit(nodes=["s", "m"], probes=["m"], elements=[
+        VoltageSource("VS", "s", "0", Step(v_hi, v_lo, t0_s=5 * h)), Resistor("R1", "s", "m", r_ohm),
+        TableConductance("G", "m", "0", SAT_V, SAT_I)])
+    res = tr.simulate(c, step_s=h, stop_s=20 * h)
+    v, t = res.node_voltages_v["m"], res.times_s
+    ref = np.where(t <= 5 * h * (1 + 1e-12), sat_root(v_hi, r_ohm), sat_root(v_lo, r_ohm))
+    print(f"\nsaturating table, {r_ohm:g} Ω, {v_hi:g} → {v_lo:g} V, limit {limit_v:g} V: v {v[0]:.6g} → "
+          f"{v[-1]:.6g} V (roots {ref[0]:.6g} / {ref[-1]:.6g}); Newton max {res.newton_max_iterations} per "
+          f"solve, {res.newton_iterations} in all")
+    assert float(np.max(np.abs(v - ref))) <= 1e-9 * max(abs(v_hi), 1.0)
+    assert res.newton_max_iterations < tr.NEWTON_MAX_ITERATIONS
+
+
+def line_end_samples(v_before, v_after, c_f, h, n_arrival, n):
+    """Far end of the line-end case at the grid samples, solved without the engine: before the
+    arrival the DC state (capacitor current 0); from the sample after it the line is the source
+    E2 = w1(t − Td) = v_after behind Z0 (matched source: w1 = Vs at every near-end solve, and the
+    far end's queries land on them as h divides Td), and each trapezoidal step of the far node
+    is the root, by brentq, of (E2 − v')/Z0 = I(v') + (2C/h)·(v' − v) − i_C, i_C the capacitor's
+    current at the previous sample (the trapezoidal companion), the root unique as both sides are
+    monotone in v'."""
+    out = np.empty(n)
+    v, i_c = sat_root(v_before, Z0), 0.0
+    out[:n_arrival + 1] = v
+    g_c = 2 * c_f / h
+    for k in range(n_arrival + 1, n):
+        v_new = brentq(lambda u, hist=g_c * v + i_c: (v_after - u) / Z0 - sat_current(u) - (g_c * u - hist),
+                       -5.0, 5.0, xtol=1e-15, rtol=4 * np.finfo(float).eps)
+        i_c = g_c * (v_new - v) - i_c
+        v = v_new
+        out[k] = v
+    return out
+
+
+@pytest.mark.parametrize("limit_v", [tr.NEWTON_VOLTAGE_LIMIT_V, 1e9], ids=["limit-on", "limit-off"])
+@pytest.mark.parametrize("c_pf", [0.0, 0.1])
+@pytest.mark.parametrize("h", [10e-12, 50e-12])
+@pytest.mark.parametrize("v_lo", [0.0, 0.05])
+def test_newton_converges_on_a_monotone_saturating_table_at_a_line_end(monkeypatch, limit_v, c_pf, h, v_lo):
+    """The same table at the far end of a 50 Ω line from a matched 50 Ω source stepping 0.75 V →
+    v_lo at 0.1 ns, 0 or 0.1 pF at the far end. The arrival at 1.1 ns is not BE-damped (declared),
+    so with 0.1 pF the far end alternates in the trapezoidal rule's stiff mode (τ = 0.83 ps on the
+    steep middle) while it decays. Raised before backtracking. Every sample equals the far node's
+    own trapezoidal recursion solved by brentq (:func:`line_end_samples`), which never runs the
+    engine's Newton."""
+    monkeypatch.setattr(tr, "NEWTON_VOLTAGE_LIMIT_V", limit_v)
+    t0 = 0.1e-9
+    el = [VoltageSource("VS", "s", "0", Step(0.75, v_lo, t0_s=t0)), Resistor("RS", "s", "n1", Z0),
+          TLine("T1", "n1", "f", Z0, TD), TableConductance("G", "f", "0", SAT_V, SAT_I)]
+    if c_pf:
+        el.append(Capacitor("CF", "f", "0", c_pf * 1e-12))
+    res = tr.simulate(Circuit(nodes=["s", "n1", "f"], probes=["f"], elements=el), step_s=h, stop_s=4e-9)
+    v = res.node_voltages_v["f"]
+    ref = line_end_samples(0.75, v_lo, c_pf * 1e-12, h, round((t0 + TD) / h), len(v))
+    dev = float(np.max(np.abs(v - ref)))
+    print(f"\nsaturating table at a line end, {c_pf:g} pF, h {h:g} s, 0.75 → {v_lo:g} V, "
+          f"limit {limit_v:g} V: "
+          f"far end {v[0]:.6g} → {v[-1]:.6g} V (root {sat_root(v_lo, Z0):.6g} V), max deviation from the "
+          f"recursion {dev:.3g} V; Newton max {res.newton_max_iterations} per solve")
+    assert dev <= 1e-9
+    assert res.newton_max_iterations < tr.NEWTON_MAX_ITERATIONS
+
+
+IBIS_PD_V = (-5.0, -0.7, 0.0, 0.5, 0.7, 10.0)       # steep clamp below 0, 10 Ω triode, flat saturation
+IBIS_PD_I = (-3.0, -0.002, 0.0, 0.05, 0.055, 0.055 + 9.3e-3)
+
+
+@pytest.mark.parametrize("h", [5e-12, 37e-12])
+@pytest.mark.parametrize("c_pf", [0.0, 0.1, 1.0])
+def test_ibis_like_pulldowns_at_a_line_end_still_converge(h, c_pf):
+    """The review's 24 IBIS-like probes (3 C_comp × 4 far-end steps × 2 h): a pulldown table with a
+    steep clamp below 0 V, a 10 Ω triode region and a flat saturation, at the end of a 50 Ω line
+    hit by ideal steps. They converged before backtracking was added and must still."""
+    for v0, v1 in ((5.0, 0.0), (5.0, 1.5), (0.0, 5.0), (3.3, 0.8)):
+        el = [VoltageSource("VS", "s", "0", Step(v0, v1, t0_s=0.1e-9)), Resistor("RS", "s", "n1", Z0),
+              TLine("T1", "n1", "pad", Z0, TD), TableConductance("PD", "pad", "0", IBIS_PD_V, IBIS_PD_I)]
+        if c_pf:
+            el.append(Capacitor("CC", "pad", "0", c_pf * 1e-12))
+        circuit = Circuit(nodes=["s", "n1", "pad"], probes=["pad"], elements=el)
+        res = tr.simulate(circuit, step_s=h, stop_s=6e-9)
+        print(f"\nIBIS-like pulldown, C_comp {c_pf:g} pF, {v0:g} → {v1:g} V, h {h:g} s: Newton max "
+              f"{res.newton_max_iterations} per solve, {res.newton_iterations} in all")
+        assert res.newton_max_iterations < tr.NEWTON_MAX_ITERATIONS
 
 
 # ------------------------------------------------------------------------------- engine mechanics
@@ -312,8 +527,8 @@ def test_clamp_at_a_node_through_sub_steps_and_split_pieces():
 
 
 def test_jump_of_k_is_listed_and_damped():
-    """A value jump of k(t) (two PWL points at one time) is a device jump: listed in the run's jumps
-    and BE-damped; the divider follows k on both sides of it."""
+    """A value jump of k(t) (two PWL points at one time) is listed in the run's jumps like a
+    source's and BE-damped; the divider follows k on both sides of it."""
     t_j = 0.5e-9
     k = Pwl((t_j, t_j), (1.0, 3.0))
     c = Circuit(nodes=["s", "m"], probes=["m"], elements=[
@@ -323,6 +538,103 @@ def test_jump_of_k_is_listed_and_damped():
     assert res.jumps_s == pytest.approx((t_j,)) and res.be_intervals == 1
     assert relative_error(res.node_voltages_v["m"], 2.0 / (1.0 + k.at(res.times_s))) <= 1e-9
     assert any("k(t)" in a and "jump" in a for a in res.assumptions)
+
+
+RC_R_OHM, RC_C_F, RC_VS_V = 100.0, 2e-12, 1.0
+
+
+def k_jump_rc(t_j, h, n_after=6):
+    """1 V behind 100 Ω into 2 pF and the table k(t)·V/100 Ω, k: 1 → 3 at ``t_j``."""
+    c = Circuit(nodes=["s", "m"], probes=["m"], elements=[
+        VoltageSource("VS", "s", "0", Dc(RC_VS_V)), Resistor("R1", "s", "m", RC_R_OHM),
+        Capacitor("C1", "m", "0", RC_C_F),
+        TableConductance("G1", "m", "0", (-1.0, 1.0), (-0.01, 0.01), k=Pwl((t_j, t_j), (1.0, 3.0)))])
+    k_grid = max(round(t_j / h), 0)
+    return tr.simulate(c, step_s=h, stop_s=(k_grid + n_after) * h), k_grid
+
+
+def rc_jump_samples(h, k_grid, n):
+    """The engine's documented scheme for a jump taken at the grid time k_grid·h, solved in closed
+    form (no waveform evaluated): the sample at k_grid·h has k before the jump (v = 0.5 V, the
+    steady state of k = 1); the next interval is 16 BE sub-steps of h/16, each multiplying the
+    distance to the new steady state v∞ = 0.25 V by 1/(1 + (h/16)/τ), τ = C/(1/R + 3/100 Ω);
+    trapezoidal steps of h follow, each a factor (2 − h/τ)/(2 + h/τ) (the BE sub-steps leave the
+    capacitor current consistent with KCL, so the trapezoidal recursion starts clean)."""
+    g = 1 / RC_R_OHM + 3.0 / 100.0
+    v_inf, tau = RC_VS_V / RC_R_OHM / g, RC_C_F / g
+    v0 = RC_VS_V / (1 + 1.0)
+    out = np.full(n, v0)
+    j = np.arange(n) - k_grid
+    after = j >= 1
+    be = (1 / (1 + h / 16 / tau)) ** 16
+    trap = (2 - h / tau) / (2 + h / tau)
+    out[after] = v_inf + (v0 - v_inf) * be * trap ** (j[after] - 1)
+    return out
+
+
+@pytest.mark.parametrize("h", [25e-12, 50e-12, 100e-12])
+def test_k_jump_at_a_decimal_time_is_taken_at_its_grid_time_whatever_the_rounding(h):
+    """Fix round 1 (review Important 1): k jumps at t_j = n·0.1 ns as typed (n = 0 … 100), each on a
+    grid time k·h but a fifth of them an ulp below k·h as floats. The engine's guarantee for a
+    snapped jump (the solve at k·h samples the value before it) must hold for k as for a source:
+    the RC node follows the closed-form recursion of the scheme with the jump at k·h, which never
+    evaluates k (before the fix, 0.7e-9 at 50 ps was 83 mV off at 14·h)."""
+    worst, below = 0.0, 0
+    for n in range(0, 101):
+        t_j = float(f"{n}e-10")
+        res, k_grid = k_jump_rc(t_j, h)
+        below += t_j < k_grid * h
+        v = res.node_voltages_v["m"]
+        err = float(np.max(np.abs(v - rc_jump_samples(h, k_grid, len(v)))))
+        worst = max(worst, err)
+        assert err <= 1e-12, (t_j, err)
+    print(f"\nk jump at n·0.1 ns, h = {h:g} s: {below} of 101 lie below their grid time; max deviation "
+          f"from the closed form {worst:.3g} V (swing 0.25 V)")
+    assert below > 0                                     # the rounding case is actually exercised
+
+
+@pytest.mark.parametrize("t_j", [0.0, -1e-22, -0.5 * tr.GRID_TOL * 50e-12])
+def test_k_jump_at_or_just_below_zero_leaves_the_operating_point_before_it(t_j):
+    """A k jump at t = 0, or within the snapping tolerance below it, is taken at t = 0: the operating
+    point uses k before the jump (v = 0.5 V, not the 0.25 V of k = 3) and the BE sub-steps of the
+    first interval follow."""
+    h = 50e-12
+    res, k_grid = k_jump_rc(t_j, h)
+    v = res.node_voltages_v["m"]
+    assert k_grid == 0 and res.jumps_s == (0.0,) and res.be_intervals == 1
+    assert abs(v[0] - 0.5) <= 1e-12
+    assert float(np.max(np.abs(v - rc_jump_samples(h, 0, len(v))))) <= 1e-12
+
+
+@pytest.mark.parametrize("first", [0.0, -1e-22])
+def test_k_is_sampled_exactly_like_a_current_source(first):
+    """A flat table (I = 10 mA at every V) scaled by k(t) is the current source 10 mA·k(t). Its k
+    jumps fall: at or just below t = 0, an ulp below a grid time (0.7e-9 at h = 50 ps), inside a
+    sub-step that does not end on a grid time (its mean), inside the last sub-step before a grid
+    time (split), with ramps between. Driving an RC node, the table and the current source must
+    give the same run to rounding: one jump policy for both."""
+    h = 50e-12
+    t_mid = 20 * h + 0.3 * h / 16                       # inside the first sub-step of an interval
+    t_last = 30 * h + 15.5 / 16 * h                     # inside the last sub-step before 31·h
+    times = (first, first, 0.7e-9, 0.7e-9, t_mid, t_mid, t_last, t_last, 2.5e-9)
+    k_levels = (1.0, 2.0, 2.5, 0.5, 1.0, 3.0, 3.0, 1.5, 2.0)
+
+    def run(load):
+        c = Circuit(nodes=["s", "m"], probes=["m"], elements=[
+            VoltageSource("VS", "s", "0", Dc(RC_VS_V)), Resistor("R1", "s", "m", RC_R_OHM),
+            Capacitor("C1", "m", "0", RC_C_F), load])
+        return tr.simulate(c, step_s=h, stop_s=3e-9)
+
+    table = run(TableConductance("GK", "m", "0", (-10.0, 10.0), (0.01, 0.01), k=Pwl(times, k_levels)))
+    source = run(CurrentSource("IK", "m", "0", Pwl(times, tuple(0.01 * k for k in k_levels))))
+    v_t, v_s = table.node_voltages_v["m"], source.node_voltages_v["m"]
+    diff = float(np.max(np.abs(v_t - v_s)))
+    print(f"\nflat table × k(t) vs current source 10 mA·k(t), first jump at {first:g} s: max diff "
+          f"{diff:.3g} V over a swing of {v_s.max() - v_s.min():.3g} V; jumps {table.jumps_s}")
+    assert table.jumps_s == source.jumps_s and table.be_intervals == source.be_intervals
+    assert table.n_solves == source.n_solves
+    assert any("1 jump(s) fall inside the last sub-step" in a for a in table.assumptions)
+    assert diff <= 1e-12
 
 
 def test_extrapolation_is_declared_and_its_use_warned():

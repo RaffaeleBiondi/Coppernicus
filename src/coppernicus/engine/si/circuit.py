@@ -420,8 +420,9 @@ class TableConductance:
     with the slopes of the two end segments (a declared approximation, listed in every result that
     uses a table and warned per element when a solution actually leaves its table). ``k`` is an
     optional dimensionless time scale k(t) (None = 1), any waveform, a :class:`Pwl` in practice (the
-    Ku(t)/Kd(t) of an IBIS driver, task 0.4b); a value jump of k (two PWL points at one time) is a
-    jump of the device, damped by backward Euler like a source's.
+    Ku(t)/Kd(t) of an IBIS driver, task 0.4b), sampled by the engine exactly like a source
+    waveform: a value jump of k (two PWL points at one time) is placed, sampled and damped by
+    backward Euler as a source's jump is.
 
     IBIS tables (currents positive INTO the component) map as: [Pulldown] / [GND Clamp] (V = Vpin −
     Vgnd): ``TableConductance(name, pin, gnd_ref, V, I)``; [Pullup] / [POWER Clamp] (Vcc-relative, V
