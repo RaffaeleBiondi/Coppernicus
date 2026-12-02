@@ -22,10 +22,12 @@ resolution)
     Contacts, on the same copper layer only: a track end inside a pad's copper joins the pad (the
     first pad on the board, when several hold it); else inside a via's copper on that layer (its
     pad there, or its drill where the pad was removed) joins the via; else it is a point. A via
-    whose centre lies in a pad's copper on a layer both have joins that pad (a ``contact`` edge of
-    length 0). Nothing else joins: same-layer copper of the net that overlaps without one of these
-    contacts is an ``overlap`` issue, and the same XY on two layers is NOT a connection unless one
-    via or plated pad spans both layers there.
+    whose centre lies in a pad's copper, or in another via's copper (stacked vias), on a layer both
+    have is joined to it (a ``contact`` edge of length 0). A track lying wholly inside one pad's or
+    via's copper is part of that node, not an edge (listed in the assumptions). Nothing else joins:
+    same-layer copper of the net that overlaps without one of these contacts is an ``overlap``
+    issue, and the same XY on two layers is NOT a connection unless one via or plated pad spans
+    both layers there.
     Lengths: a track piece's centre-line length between the track's own end points (no length is
     counted inside pad or via copper); an arc's r·|sweep|; a barrel's |z_mid(a) - z_mid(b)| between
     the copper mid-planes of its two layers, kept apart from the track length.
@@ -114,6 +116,7 @@ class Edge:
     length_mm: float                # centre-line (track, arc) or barrel length; 0 for a contact
     item: str                       # the track, via or pad it comes from
     index: int                      # that item's index in the board's tracks / vias / pads
+    #                                 (a contact: the via in the pad, or stacked on the other via)
     layer_id: Optional[int] = None  # track and arc pieces; None for barrels and contacts
     width_mm: float = 0.0           # track and arc pieces
     start_mm: XY = (0.0, 0.0)       # the piece's own end points (not the nodes' positions)
@@ -401,20 +404,22 @@ def _track_geom(t: Track) -> Tuple[_Geom, bool]:
     end = (float(t.end[0]), float(t.end[1]))
     if t.mid is None:
         return _Geom(start, end, math.dist(start, end)), False
-    (x1, y1), (x2, y2), (x3, y3) = start, (float(t.mid[0]), float(t.mid[1])), end
-    d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
-    if abs(d) < 1e-12:                      # as kipi.core.geometry.arcs.arc_points
+    # The circumcentre, worked out relative to the start point: board coordinates of a few
+    # hundred mm squared would cost a small arc most of its precision.
+    ox, oy = start
+    x2, y2 = float(t.mid[0]) - ox, float(t.mid[1]) - oy
+    x3, y3 = end[0] - ox, end[1] - oy
+    d = 2.0 * (x2 * y3 - x3 * y2)
+    if abs(d) < 1e-12:                      # collinear, as kipi.core.geometry.arcs.arc_points
         return _Geom(start, end, math.dist(start, end)), True
-    ux = ((x1 * x1 + y1 * y1) * (y2 - y3) + (x2 * x2 + y2 * y2) * (y3 - y1)
-          + (x3 * x3 + y3 * y3) * (y1 - y2)) / d
-    uy = ((x1 * x1 + y1 * y1) * (x3 - x2) + (x2 * x2 + y2 * y2) * (x1 - x3)
-          + (x3 * x3 + y3 * y3) * (x2 - x1)) / d
-    r = math.hypot(x1 - ux, y1 - uy)
-    a1, a2, a3 = (math.atan2(y - uy, x - ux) for x, y in (start, (x2, y2), end))
+    ux = ((x2 * x2 + y2 * y2) * y3 - (x3 * x3 + y3 * y3) * y2) / d
+    uy = ((x3 * x3 + y3 * y3) * x2 - (x2 * x2 + y2 * y2) * x3) / d
+    r = math.hypot(ux, uy)
+    a1, a2, a3 = (math.atan2(y - uy, x - ux) for x, y in ((0.0, 0.0), (x2, y2), (x3, y3)))
     sweep = (a3 - a1) % (2 * math.pi)               # towards increasing atan2(y, x)
     if (a2 - a1) % (2 * math.pi) > sweep:           # the mid point is the other way round
         sweep -= 2 * math.pi
-    return _Geom(start, end, r * abs(sweep), (ux, uy), r, a1, sweep), False
+    return _Geom(start, end, r * abs(sweep), (ux + ox, uy + oy), r, a1, sweep), False
 
 
 def _filled(geoms) -> Optional[Polygon]:
@@ -442,8 +447,8 @@ class _Builder:
             "via, else track ends within the tolerance are one point, and a track end on another track's "
             "centre-line (within the tolerance) splits that track there. Other overlaps are not joined: "
             "they are listed as issues.",
-            "Via in pad: a via whose centre lies in a pad's copper on a layer both have joins that pad "
-            "(a contact of length 0).",
+            "Via in pad and stacked vias: a via whose centre lies in a pad's copper, or in another via's "
+            "copper, on a layer both have is joined to it there (a contact of length 0).",
             "A pad's or via's copper on one layer is one node at its position: no length is counted "
             "inside it; track lengths run between the tracks' own end points (centre-line; an arc's "
             "radius times its sweep).",
@@ -501,7 +506,7 @@ class _Builder:
             self._add_pad(i, p)
         for i, v in vias:
             self._add_via(i, v)
-        self._via_in_pad()
+        self._contacts()
         self._anchor_index()
         live = self._tracks(tracks)
         self._zones(zones)
@@ -540,14 +545,27 @@ class _Builder:
             ids.append(n)
         self._barrels(VIA_BARREL, ids, item, index, (float(v.position[0]), float(v.position[1])))
 
-    def _via_in_pad(self):
+    def _contacts(self):
+        """Via in pad, and stacked vias: a via whose centre lies in a pad's copper, or in another
+        via's copper, on a layer both have is joined to it there."""
         for layer_id in sorted(self.via_nodes_on, key=lambda lid: self.order[lid]):
-            for vn in self.via_nodes_on[layer_id]:
+            via_nodes = self.via_nodes_on[layer_id]
+            for vn in via_nodes:
                 via = self.nodes[vn]
                 for pn in self.pad_nodes_on.get(layer_id, []):
                     if self.pad_geom[pn].distance(Point(via.xy_mm)) <= TOLERANCE_MM:
                         self._edge(CONTACT, pn, vn, 0.0, via.item, self.via_index[vn], start_mm=via.xy_mm,
                                    end_mm=via.xy_mm)
+            if len(via_nodes) < 2:
+                continue
+            reach = max(self.via_radius[n] for n in via_nodes) + TOLERANCE_MM
+            tree = cKDTree([self.nodes[n].xy_mm for n in via_nodes])
+            for i, j in sorted(tree.query_pairs(reach)):
+                a, b = via_nodes[i], via_nodes[j]
+                gap = math.dist(self.nodes[a].xy_mm, self.nodes[b].xy_mm)
+                if gap <= max(self.via_radius[a], self.via_radius[b]) + TOLERANCE_MM:
+                    self._edge(CONTACT, a, b, 0.0, self.nodes[b].item, self.via_index[b],
+                               start_mm=self.nodes[a].xy_mm, end_mm=self.nodes[b].xy_mm)
 
     def _anchor_index(self):
         """Per layer: an STRtree of the pads' copper, and the vias' centres and radii."""
@@ -630,8 +648,16 @@ class _Builder:
                 if d <= TOLERANCE_MM and inside:
                     splits.setdefault(i, []).append((tt, n))
 
+        self.inside: Dict[int, int] = {}
         for i, t, geom, item in live:
             cuts = [(0.0, end_node[(i, 0)])] + sorted(splits.get(i, [])) + [(1.0, end_node[(i, 1)])]
+            if len(cuts) == 2 and cuts[0][1] == cuts[1][1] and self._within(cuts[0][1], geom):
+                n = self.nodes[cuts[0][1]]
+                what = f"pad {n.ref}.{n.pin}" if n.kind == PAD else f"via {n.item}"
+                self.assumptions.append(f"{self.track_label[i][0].upper()}{self.track_label[i][1:]} lies "
+                                        f"inside the copper of {what}: part of that node, not an edge.")
+                self.inside[i] = cuts[0][1]
+                continue
             for (t0, n0), (t1, n1) in zip(cuts, cuts[1:]):
                 kw = dict(layer_id=t.layer, width_mm=float(t.width_mm), start_mm=geom.at(t0),
                           end_mm=geom.at(t1))
@@ -640,6 +666,17 @@ class _Builder:
                               mid_mm=geom.at(0.5 * (t0 + t1)))
                 self._edge(ARC if geom.is_arc else TRACK, n0, n1, geom.length * (t1 - t0), item, i, **kw)
         return live
+
+    def _within(self, n: int, geom: _Geom) -> bool:
+        """Whether the centre-line ``geom`` lies inside pad or via node ``n``'s copper."""
+        node = self.nodes[n]
+        if node.kind == PAD:
+            copper = self.pad_geom[n]
+        elif node.kind == VIA:
+            copper = Point(node.xy_mm).buffer(self.via_radius[n])
+        else:
+            return False
+        return copper.buffer(TOLERANCE_MM).covers(geom.line())
 
     # ------------------------------------------------------------------ issues
     def _zones(self, zones):
@@ -684,7 +721,8 @@ class _Builder:
         for i, t, geom, item in live:
             line = geom.line()
             by_layer.setdefault(t.layer, []).append(
-                ("track", item, self.track_label[i], line.buffer(t.width_mm / 2.0), nodes_of_track[i],
+                ("track", item, self.track_label[i], line.buffer(t.width_mm / 2.0),
+                 nodes_of_track[i] if i in nodes_of_track else {uf.find(self.inside[i])},
                  (geom, float(t.width_mm), line)))
         for n in self.nodes:
             if n.kind == PAD:

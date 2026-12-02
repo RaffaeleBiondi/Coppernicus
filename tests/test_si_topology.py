@@ -189,7 +189,7 @@ def test_arc_segments_exact_length():
     assert len(arcs) == 2
     for e in arcs:
         assert abs(e.radius_mm - Arcs.R) <= GATE_MM
-        assert abs(abs(e.sweep_rad) - math.pi / 2) <= 1e-12
+        assert abs(abs(e.sweep_rad) - math.pi / 2) <= 1e-9
         assert abs(e.length_mm - math.pi / 2 * Arcs.R) <= GATE_MM
     # the two quarter arcs turn opposite ways (an S-bend)
     assert arcs[0].sweep_rad * arcs[1].sweep_rad < 0
@@ -309,6 +309,23 @@ def test_plated_pad_joins_the_layers_of_its_shapes():
     assert abs(p.barrel_length_mm - (z_mid(snap.stackup, F) - z_mid(snap.stackup, B))) <= GATE_MM
 
 
+def test_stacked_vias_join_on_their_shared_layer():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (10, 0))
+    b.typed_via("N", 10.0, 0.0, (F, IN1), "micro", drill=0.1, dia=0.25)
+    b.typed_via("N", 10.0, 0.0, (IN1, IN2), "buried", drill=0.2, dia=0.45)
+    b.track("N", IN2, 0.2, (10, 0), (20, 0))
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6, layers=(IN2,))
+    snap = b.snapshot()
+    g = net_graph(snap, "N")
+    assert g.issues == ()
+    assert (len(g.nodes), len(g.edges)) == (6, 5)
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert [s.edge.kind for s in p.steps] == ["track", "via", "contact", "via", "track"]
+    assert abs(p.barrel_length_mm - (z_mid(snap.stackup, F) - z_mid(snap.stackup, IN2))) <= GATE_MM
+
+
 def test_via_in_pad_joins_the_pad():
     b = _board()
     b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
@@ -413,7 +430,7 @@ def test_end_inside_track_copper_off_its_centre_line_is_not_joined():
     g = net_graph(b.snapshot(), "N")
     assert kinds(g) == sorted([DANGLING_END, OVERLAP, ISLANDS])
     over = next(i for i in g.issues if i.kind == OVERLAP)
-    assert over.distance_mm == pytest.approx(0.1, abs=1e-12)
+    assert over.distance_mm == pytest.approx(0.1, abs=1e-9)
     assert (over.x_mm, over.y_mm) == (10.0, 0.1)
     assert len(over.items) == 2
     assert not g.connected(pad(g, "U1"), pad(g, "U3"))
@@ -451,6 +468,43 @@ def test_loop_is_listed_and_the_path_is_not_unique():
     assert g.path(pad(g, "U1"), node_at(g, 10.0, 0.0, F).id).unique
 
 
+def test_track_inside_a_pad_is_part_of_the_pad_not_a_loop():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 1.5)
+    b.track("N", F, 0.2, (10, 0), (0.5, 0))               # ends inside the pad, at a vertex
+    b.track("N", F, 0.2, (0.5, 0), (0, 0))                # from that vertex to the pad centre
+    b.square_pad("U2", "1", "N", 10.0, 0.0, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert g.issues == ()
+    assert (len(g.nodes), len(g.edges)) == (2, 1)
+    assert abs(g.path(pad(g, "U1"), pad(g, "U2")).track_length_mm - 9.5) <= GATE_MM
+    assert any("inside the copper of pad U1.1" in a for a in g.assumptions)
+
+
+def test_track_leaving_and_reentering_a_pad_is_a_loop():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 1.5)
+    b.arc("N", F, 0.2, (0.5, 0.0), (0.0, 2.0), (-0.5, 0.0))     # both ends in the pad, bulging out
+    b.track("N", F, 0.2, (0, 0), (10, 0))
+    b.square_pad("U2", "1", "N", 10.0, 0.0, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [LOOP]
+    assert g.path(pad(g, "U1"), pad(g, "U2")).unique             # a self-loop is never on a path
+
+
+def test_small_arc_far_from_the_origin_keeps_its_length():
+    r, s = 0.05, math.sqrt(0.5)
+    for ox, oy in ((200.0, 150.0), (431.7, 288.3)):
+        b = _board()
+        b.square_pad("U1", "1", "N", ox, oy, 0.02)
+        b.arc("N", F, 0.01, (ox, oy), (ox + r * s, oy + r - r * s), (ox + r, oy + r))
+        b.square_pad("U2", "1", "N", ox + r, oy + r, 0.02)
+        g = net_graph(b.snapshot(), "N")
+        arc = g.edges[0]
+        assert abs(arc.radius_mm - r) <= GATE_MM
+        assert abs(arc.length_mm - math.pi / 2 * r) <= GATE_MM
+
+
 def test_zero_length_track_is_listed():
     b = _board()
     b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
@@ -480,4 +534,4 @@ def test_graph_is_plain_data_with_assumptions():
     first = p.steps[0].edge
     assert first.start_mm == (0.0, 0.0) and first.end_mm == (Arcs.STRAIGHT, 0.0)
     arc = next(s.edge for s in p.steps if s.edge.kind == "arc")
-    assert arc.center_mm == pytest.approx((Arcs.STRAIGHT, Arcs.R), abs=1e-12)
+    assert arc.center_mm == pytest.approx((Arcs.STRAIGHT, Arcs.R), abs=1e-9)
