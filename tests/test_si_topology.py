@@ -11,6 +11,7 @@ import math
 import pytest
 from shapely.geometry import box
 
+from coppernicus.engine.si import topology
 from coppernicus.engine.si.topology import (
     COINCIDENT_XY,
     DANGLING_END,
@@ -828,6 +829,160 @@ def test_an_arc_junction_at_a_contact_stretch_end_is_exact():
     assert abs(loop.length_mm - 3.0 * (th + math.pi / 2.0)) <= GATE_MM
 
 
+# Re-review 3 probes. Expected values are fc91a3a's outputs (Q1, Q3b) and closed forms.
+
+def _corner_graze(b, c=4.62):
+    """J2's board: a 0.2 mm track at 45 deg past the corner (0.5, 4) of a 1 x 8 pad."""
+    b.pad("U1", "1", "N", box(-0.5, -4.0, 0.5, 4.0))
+    b.track("N", F, 0.2, (0.0, c), (5.0, c - 5.0))
+    b.square_pad("U2", "1", "N", 0.0, c, 0.6)
+    b.square_pad("U3", "1", "N", 5.0, c - 5.0, 0.6)
+
+
+@pytest.mark.parametrize("stub_end", [(0.49, 3.99), (0.5, 3.98)])
+def test_a_join_beside_a_stretch_end_junction_at_a_pad_corner_is_the_same_cut(stub_end):
+    """Q1a/Q1b: J2 plus a stub ending in the pad and in the track's copper, mid-way along the
+    track's contact stretch at the pad corner. The junction is that stretch's end: both joins are
+    one cut (the junction, nearest the pad centre), no loop, the track keeps its 5 sqrt2 mm."""
+    b = _board()
+    _corner_graze(b)
+    b.track("N", F, 0.1, stub_end, (-3.0, stub_end[1]))
+    b.square_pad("S0", "1", "N", -3.0, stub_end[1], 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP]
+    assert not any(e.a == e.b for e in g.edges)
+    r2, h = math.sqrt(2.0), math.sqrt(0.1 ** 2 - 2 * 0.06 ** 2)
+    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 5.0 * r2) <= GATE_MM
+    assert abs(g.path(pad(g, "U1"), pad(g, "U3")).track_length_mm - (4.44 * r2 - h)) <= GATE_MM
+    assert abs(g.path(pad(g, "U2"), pad(g, "U1")).track_length_mm - (0.56 * r2 + h)) <= GATE_MM
+
+
+def _arc_under_a_long_pad(b):
+    """A 120 deg arc (r 3, w 0.2) whose apex runs under a long pad (bottom edge y = 2.95, on the
+    arc's convex side); the pad centre (2.75, 3.225) projects outside the contact stretch, whose
+    end nearer it is at asin(0.95)."""
+    def pt(deg):
+        return (3.0 * math.cos(math.radians(deg)), 3.0 * math.sin(math.radians(deg)))
+
+    b.pad("U1", "1", "N", box(-0.5, 2.95, 6.0, 3.5))
+    b.arc("N", F, 0.2, pt(30), pt(90), pt(150))
+    b.square_pad("U2", "1", "N", *pt(30), 0.6)
+    b.square_pad("U3", "1", "N", *pt(150), 0.6)
+    return pt
+
+
+def test_a_join_beside_a_stretch_end_junction_on_an_arc_is_the_same_cut():
+    """Q3b: a stub leaves the arc at 95 deg, ending in the pad and in the arc's copper, in the
+    stretch whose end at asin(0.95) is the junction: one cut, no loop, the arc keeps its 2 pi mm."""
+    b = _board()
+    pt = _arc_under_a_long_pad(b)
+    e = pt(95)
+    b.track("N", F, 0.1, e, (e[0], 6.0))
+    b.square_pad("S0", "1", "N", e[0], 6.0, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP]
+    assert not any(e.a == e.b for e in g.edges)
+    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 2.0 * math.pi) <= GATE_MM
+    u2_u1 = 3.0 * (math.asin(0.95) - math.pi / 6.0)
+    assert abs(g.path(pad(g, "U2"), pad(g, "U1")).track_length_mm - u2_u1) <= GATE_MM
+
+
+@pytest.mark.parametrize("y_stub", [-3.0, 3.0])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_the_cut_kept_in_a_contact_stretch_does_not_depend_on_the_drawing_direction(y_stub, reverse):
+    """Q4 (M1): P1a with its stub at y = -3 or 3 and M drawn either way. The cut kept is the one
+    nearest the pad centre, the junction (0.55, 0): the same paths whichever way M is drawn, and
+    the overlap issue names the point the edges are cut at."""
+    b = _board()
+    b.pad("U1", "1", "N", box(-0.5, -4.0, 0.5, 4.0))
+    ends = ((0.55, -10.0), (0.55, 10.0))
+    b.track("N", F, 0.3, *(ends[::-1] if reverse else ends))
+    b.square_pad("U2", "1", "N", 0.55, -10.0, 0.6)
+    b.square_pad("U3", "1", "N", 0.55, 10.0, 0.6)
+    b.track("N", F, 0.1, (0.45, y_stub), (6.0, y_stub))
+    b.square_pad("S0", "1", "N", 6.0, y_stub, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP]
+    assert not any(e.a == e.b for e in g.edges)
+    for a, z, length in (("U2", "U1", 10.0), ("U1", "U3", 10.0), ("U2", "U3", 20.0)):
+        assert abs(g.path(pad(g, a), pad(g, z)).track_length_mm - length) <= GATE_MM
+    (issue,) = g.issues
+    assert math.hypot(issue.x_mm - 0.55, issue.y_mm) <= GATE_MM and abs(issue.distance_mm - 0.55) <= GATE_MM
+    cut_points = [p for e in g.edges if e.width_mm == 0.3 for p in (e.start_mm, e.end_mm)]
+    assert any(math.dist(p, (issue.x_mm, issue.y_mm)) <= GATE_MM for p in cut_points)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_junction_with_both_stretch_ends_as_near_the_centre_is_the_same_either_way(reverse):
+    """H3 (M1): a 300 deg arc (r 3 about (0, 0.5)) passes over a 1 x 8 pad twice. Its first
+    contact stretch ends at x = 0.6 and x = -0.6, as near the pad centre as each other: the
+    junction is the one with the smaller (x, y), whichever way the arc is drawn. The second is
+    the centre's projection, (0, -2.5)."""
+    def pt(deg):
+        return (3.0 * math.cos(math.radians(deg)), 0.5 + 3.0 * math.sin(math.radians(deg)))
+
+    b = _board()
+    b.pad("U1", "1", "N", box(-0.5, -4.0, 0.5, 4.0))
+    b.arc("N", F, 0.2, *((pt(300), pt(150), pt(0)) if reverse else (pt(0), pt(150), pt(300))))
+    b.square_pad("U2", "1", "N", *pt(0), 0.6)
+    b.square_pad("U3", "1", "N", *pt(300), 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([LOOP, OVERLAP, OVERLAP])
+    first = math.pi - math.acos(0.2)                     # the stretch end at x = -0.6
+    assert abs(g.path(pad(g, "U2"), pad(g, "U1")).track_length_mm - 3.0 * first) <= GATE_MM
+    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 3.0 * (first + math.pi / 6.0)) <= GATE_MM
+    loop = next(e for e in g.edges if e.a == e.b)
+    assert abs(loop.length_mm - 3.0 * (1.5 * math.pi - first)) <= GATE_MM
+
+
+@pytest.mark.parametrize("graze", [1e-3, 1e-5])
+def test_a_junction_at_the_end_of_a_very_short_contact_stretch_is_exact(graze):
+    """M2: J2's track moved so that it reaches only ``graze`` mm into the band half its width from
+    the pad corner: the contact stretch is 2 h long, h = sqrt(0.1^2 - (0.1 - graze)^2) (2.8e-3 mm
+    at 1e-5), and the junction is still its end nearer the pad centre, to 1e-9 mm."""
+    c = 4.5 + (0.1 - graze) * math.sqrt(2.0)
+    b = _board()
+    _corner_graze(b, c)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP]
+    foot = (0.5 + (c - 4.5) / 2.0) * math.sqrt(2.0)
+    h = math.sqrt(0.1 ** 2 - (0.1 - graze) ** 2)
+    assert abs(g.path(pad(g, "U2"), pad(g, "U1")).track_length_mm - (foot + h)) <= GATE_MM
+
+
+def test_contact_stretch_ends_are_exact_and_hold_every_cut_made_on_them():
+    """One geometry for junctions and for merging: the ends of a track's contact stretches lie
+    half its width from the pad's or via's copper (the distance the junction is placed by), and
+    every cut at a pad or via lies in one of those stretches, with no slack."""
+    def via_graze(b):
+        b.via("N", 0.0, 0.0)
+        b.track("N", F, 0.2, (-5.0, 0.37), (5.0, 0.39))
+        b.square_pad("U2", "1", "N", -5.0, 0.37, 0.6)
+        b.arc("N", F, 0.2, (-0.38, -2.0), (0.38, 0.0), (-0.38, 2.0))
+
+    def arc_and_stub(b):
+        pt = _arc_under_a_long_pad(b)
+        b.track("N", F, 0.1, pt(95), (pt(95)[0], 6.0))
+
+    checked = 0
+    for build in (_corner_graze, arc_and_stub, via_graze):
+        b = _board()
+        build(b)
+        builder = topology._Builder(b.snapshot(), "N")
+        builder.build()
+        for i, cuts in builder.track_cuts.items():
+            geom, width = builder.track_geom[i]
+            for t, n in cuts:
+                if builder.nodes[n].kind == topology.POINT:
+                    continue
+                stretches = builder._stretches(i, n)
+                assert any(s0 <= t <= s1 for s0, s1 in stretches), (build.__name__, i, t, stretches)
+                for s in (v for st in stretches for v in st if 0.0 < v < 1.0):
+                    assert abs(builder._copper_distance(n, geom.at(s)) - width / 2.0) <= 1e-12
+                    checked += 1
+    assert checked >= 6
+
+
 def test_acute_fan_out_from_one_pad_is_not_an_overlap():
     """Two 0.2 mm tracks leave U1 10 degrees apart: their copper overlaps for about 1.15 mm, all
     of it the fan-out's own copper at the pad. No join, no issue."""
@@ -914,7 +1069,9 @@ def test_short_chamfer_at_a_corner_is_not_an_overlap():
     assert any(a.startswith("Corner copper:") and "half the two tracks' widths" in a for a in g.assumptions)
     assert any(a.startswith("Same contact:") and "1 % of the reach" in a for a in g.assumptions)
     assert any(a.startswith("Track over a pad or via:") and "up to the stretch's length" in a
+               and "beside or over that copper" in a and "else the cut nearest the centre" in a
                for a in g.assumptions)
+    assert not any("no length is counted" in a for a in g.assumptions)
 
 
 def test_tight_hairpin_arms_that_overlap_are_joined_into_a_loop():
