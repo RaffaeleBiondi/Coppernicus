@@ -17,6 +17,7 @@ from coppernicus.engine.si.topology import (
     ISLANDS,
     LOOP,
     OVERLAP,
+    UNPLATED_PAD,
     ZERO_LENGTH,
     ZONE,
     NetGraph,
@@ -309,6 +310,42 @@ def test_plated_pad_joins_the_layers_of_its_shapes():
     assert abs(p.barrel_length_mm - (z_mid(snap.stackup, F) - z_mid(snap.stackup, B))) <= GATE_MM
 
 
+@pytest.mark.parametrize("pad_type", ["npth", "unknown"])
+def test_a_pad_that_is_not_plated_does_not_join_its_layers(pad_type):
+    """Coordinator ruling: only a plated ("pth") pad has a barrel. A pad of another type with
+    copper on several layers gets a node per layer, NOT joined, and one issue naming it."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (10, 0))
+    b.square_pad("J1", "1", "N", 10.0, 0.0, 1.6, layers=(F, B), drill=1.0)
+    b.pads[-1].pad_type = pad_type
+    b.track("N", B, 0.2, (10, 0), (20, 0))
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6, layers=(B,))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([UNPLATED_PAD, ISLANDS])            # once: no coincident_xy as well
+    issue = next(i for i in g.issues if i.kind == UNPLATED_PAD)
+    assert "J1.1" in issue.message and pad_type in issue.message and issue.items == ("j1_1",)
+    assert (len(g.nodes), len(g.edges)) == (4, 2)
+    assert not g.connected(pad(g, "U1"), pad(g, "U2"))
+    assert [n.layer_id for n in g.pad_nodes("J1")] == [F, B]
+
+
+def test_a_plated_pad_on_four_layers_joins_a_track_on_an_inner_layer():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (10, 0))
+    b.square_pad("J1", "1", "N", 10.0, 0.0, 1.6, layers=(F, IN1, IN2, B), drill=1.0)
+    b.track("N", IN2, 0.2, (10, 0), (20, 0))
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6, layers=(IN2,))
+    snap = b.snapshot()
+    g = net_graph(snap, "N")
+    assert g.issues == ()
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert [s.edge.kind for s in p.steps] == ["track", "pad", "pad", "track"]
+    assert abs(p.barrel_length_mm - (z_mid(snap.stackup, F) - z_mid(snap.stackup, IN2))) <= GATE_MM
+    assert abs(p.track_length_mm - 20.0) <= GATE_MM
+
+
 def test_stacked_vias_join_on_their_shared_layer():
     b = _board()
     b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
@@ -340,6 +377,14 @@ def test_via_in_pad_joins_the_pad():
 
 
 # ---------------------------------------------------------------------- contacts and issues
+
+def test_an_item_on_a_layer_the_stackup_does_not_list_is_an_error():
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.track("N", 99, 0.2, (0, 0), (10, 0))
+    with pytest.raises(TopologyError, match="layer 99"):
+        net_graph(b.snapshot(), "N")
+
 
 def test_noding_grid_tolerance():
     def graph(gap):
@@ -533,6 +578,95 @@ def test_every_end_inside_the_other_tracks_copper_is_joined():
     assert abs(g.path(pad(g, "U1"), pad(g, "U2")).track_length_mm - 20.0) <= GATE_MM
 
 
+def test_end_inside_the_copper_of_a_track_it_shares_a_node_with_is_joined():
+    """Review R-A: B leaves U1 with A and ends 5 mm out, 0.05 mm off A's centre-line, inside A's
+    copper. Ruling (a) is per end: that end is joined, not left "touching nothing"."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.square_pad("U2", "1", "N", 10.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (10, 0))
+    b.track("N", F, 0.2, (0, 0), (5, 0.05))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [LOOP]
+    assert any("distance_mm = 0.05:" in a for a in g.assumptions)
+    assert (len(g.nodes), len(g.edges)) == (3, 3)
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - 10.0) <= GATE_MM and not p.unique
+
+
+def test_arc_and_straight_from_one_pad_crossing_again_are_joined_there():
+    """Review R-B: a semicircle from U1 to U2 about (5, 0) and a straight from U1 to U3 cross
+    again at x = 10/1.01, y = -x/10. Joined there: an overlap and the loop it closes."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.square_pad("U2", "1", "N", 10.0, 0.0, 0.6)
+    b.arc("N", F, 0.2, (0.0, 0.0), (5.0, -5.0), (10.0, 0.0))
+    b.square_pad("U3", "1", "N", 12.0, -1.2, 0.6)
+    b.track("N", F, 0.2, (0, 0), (12, -1.2))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([OVERLAP, LOOP])
+    x = 10.0 / 1.01
+    y = -x / 10.0
+    over = next(i for i in g.issues if i.kind == OVERLAP)
+    assert abs(over.x_mm - x) <= GATE_MM and abs(over.y_mm - y) <= GATE_MM
+    to_u2 = 5.0 * math.atan2(-y, x - 5.0)
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - (math.hypot(x, y) + to_u2)) <= GATE_MM and not p.unique
+    p = g.path(pad(g, "U3"), pad(g, "U2"))
+    assert abs(p.track_length_mm - (math.hypot(12.0, 1.2) - math.hypot(x, y) + to_u2)) <= GATE_MM
+    assert p.unique
+
+
+def test_acute_fan_out_from_one_pad_is_not_an_overlap():
+    """Two 0.2 mm tracks leave U1 10 degrees apart: their copper overlaps for about 1.15 mm, all
+    of it the fan-out's own copper at the pad. No join, no issue."""
+    b = _board()
+    a = math.radians(10.0)
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (10, 0))
+    b.square_pad("U2", "1", "N", 10.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (10 * math.cos(a), 10 * math.sin(a)))
+    b.square_pad("U3", "1", "N", 10 * math.cos(a), 10 * math.sin(a), 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert g.issues == ()
+    assert (len(g.nodes), len(g.edges)) == (3, 2)
+
+
+def test_t_whose_end_overshoots_the_centre_line_is_one_contact():
+    """The branch's end passes 0.01 mm beyond the host's centre-line: the end is joined at its
+    projection, and the crossing right next to it is that same contact, not a second one."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0, 0), (20, 0))
+    b.square_pad("U3", "1", "N", 10.0, 5.0, 0.6)
+    b.track("N", F, 0.2, (10, 5), (10, -0.01))
+    g = net_graph(b.snapshot(), "N")
+    assert g.issues == ()
+    assert sum("distance_mm = 0.01:" in a for a in g.assumptions) == 1
+    assert (len(g.nodes), len(g.edges)) == (4, 3)
+    assert abs(g.path(pad(g, "U1"), pad(g, "U3")).track_length_mm - 15.01) <= GATE_MM
+
+
+def test_a_free_end_inside_copper_near_a_junction_is_joined_not_dangling():
+    """A 0.09 mm leftover hangs off a T junction and ends inside the host's copper (only), so
+    close that the loop a join closes (0.17 mm) is shorter than the reach (0.275 mm). Its end
+    touches copper, so it is joined (ruling (a)) rather than called dangling; the tiny loop is
+    listed."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.square_pad("U2", "1", "N", 20.0, 0.0, 0.6)
+    b.track("N", F, 0.35, (0, 0), (20, 0))
+    b.track("N", F, 0.1, (10, 0), (10, 5))
+    b.square_pad("U3", "1", "N", 10.0, 5.0, 0.6)
+    b.track("N", F, 0.2, (10, 0), (10.08, -0.04))
+    g = net_graph(b.snapshot(), "N")
+    assert DANGLING_END not in kinds(g)
+    assert kinds(g) == [LOOP]
+    assert any("distance_mm = 0.04:" in a for a in g.assumptions)
+    assert abs(g.path(pad(g, "U1"), pad(g, "U2")).track_length_mm - 20.0) <= GATE_MM
+
+
 def test_parallel_overlapping_tracks_join_mid_way_along_what_they_share():
     b = _board()
     b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
@@ -565,6 +699,8 @@ def test_short_chamfer_at_a_corner_is_not_an_overlap():
     p = g.path(pad(g, "U1"), pad(g, "U2"))
     assert p.unique
     assert abs(p.track_length_mm - (10.0 + math.hypot(0.1, 0.1) + 9.9)) <= GATE_MM
+    # the rule that leaves it out is returned as data, with its numbers (GC4)
+    assert any(a.startswith("Corner copper:") and "half the two items' sizes" in a for a in g.assumptions)
 
 
 def test_tight_hairpin_arms_that_overlap_are_joined_into_a_loop():
@@ -616,6 +752,23 @@ def test_overlapping_pads_are_joined_by_a_contact():
     p = g.path(pad(g, "U1"), pad(g, "U3"))
     assert [s.edge.kind for s in p.steps] == ["contact", "track"]
     assert abs(p.track_length_mm - 9.2) <= GATE_MM
+
+
+def test_a_contacts_index_points_at_node_bs_item_by_its_kind():
+    """Edge.index of a contact is node b's item: a via indexes the board's vias, a pad its pads."""
+    b = _board()
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 1.0)
+    b.square_pad("U2", "1", "N", 0.8, 0.0, 1.0)                     # pad-pad contact
+    b.typed_via("N", 0.8, 0.0, (F, B), "through", drill=0.2, dia=0.4)  # via in pad U2
+    b.track("N", B, 0.2, (0.8, 0), (10, 0))
+    b.square_pad("U3", "1", "N", 10.0, 0.0, 0.6, layers=(B,))
+    snap = b.snapshot()
+    g = net_graph(snap, "N")
+    contacts = [e for e in g.edges if e.kind == "contact"]
+    assert sorted(g.nodes[e.b].kind for e in contacts) == ["pad", "via"]
+    for e in contacts:
+        items = snap.vias if g.nodes[e.b].kind == "via" else snap.pads
+        assert items[e.index].id == g.nodes[e.b].item == e.item
 
 
 def test_end_inside_track_copper_off_its_centre_line_is_joined_at_its_projection():
