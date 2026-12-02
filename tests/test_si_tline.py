@@ -342,18 +342,25 @@ def test_history_ring_buffer_wraps_and_grows():
         assert np.all(rel <= 1e-9), rel.max()
 
 
-def test_history_buffer_interpolates_non_collinear_samples_like_np_interp():
-    """The ring buffer alone, fed non-uniform times (steps of 0.05, bursts of 16 at 0.05/16, pieces
-    of 1e-9) and non-collinear values, with a window that forces growth and many wraps: every query
-    allowed after an append (from t − window to t) interpolates as np.interp on the full record."""
-    window = 1.0
-    hist = tline.History(width=2, capacity=3)
+def non_uniform_record():
+    """Non-uniform sample times (steps of 0.05, bursts of 16 at 0.05/16, pieces of 1e-9) from t = 0
+    and two non-collinear value columns."""
     gaps = []
     for i in range(400):
         gaps += [0.05 / 16] * 16 if i % 37 == 5 else ([3e-3, 1e-9, 0.05 - 3e-3 - 1e-9] if i % 11 == 3
                                                        else [0.05])
     times = np.concatenate([[0.0], np.cumsum(gaps)])
     values = np.stack([np.sin(3.1 * times) + times ** 2, np.cos(1.7 * times) * np.exp(-0.1 * times)], axis=1)
+    return times, values
+
+
+def test_history_buffer_interpolates_non_collinear_samples_like_np_interp():
+    """The ring buffer alone, fed non-uniform times (``non_uniform_record``) and non-collinear values,
+    with a window that forces growth and many wraps: every query allowed after an append (from
+    t − window to t) interpolates as np.interp on the full record (the brackets and weights)."""
+    window = 1.0
+    hist = tline.History(width=2, capacity=3)
+    times, values = non_uniform_record()
     heads, caps = [], []
     for i, (t, w) in enumerate(zip(times, values)):
         hist.append(float(t), w, float(t) - window)
@@ -367,6 +374,31 @@ def test_history_buffer_interpolates_non_collinear_samples_like_np_interp():
             np.testing.assert_allclose(got, np.interp(q, times[:i + 1], values[:i + 1, col]),
                                        rtol=1e-12, atol=1e-14)
     assert caps[-1] > 3 and sum(1 for a, b in zip(heads, heads[1:]) if b < a) >= 10   # grew, wrapped
+
+
+def test_history_interpolate_matches_np_interp_on_a_non_uniform_buffer():
+    """The public ``History.interpolate`` itself (the call ``TLine.rhs`` and ``MTLDevice.rhs`` make), on
+    the buffer of the test above (non-uniform times, growth, wraps): after every append, one call with
+    every query of the allowed window (before the first sample while it is kept, which holds the first
+    value; t − window … t at fixed fractions, at random times and at the sample times themselves; up to
+    ``late_tol_s`` after the last sample, which holds the last value), each query asking for its own
+    column (both columns at every time, interleaved, as MTL's doubled query), equals np.interp on the
+    full record within 1e-12 relative."""
+    window, late = 1.0, 1e-6
+    rng = np.random.default_rng(20261202)
+    hist = tline.History(width=2, capacity=3)
+    times, values = non_uniform_record()
+    for i, (t, w) in enumerate(zip(times, values)):
+        hist.append(float(t), w, float(t) - window)
+        kept = hist.times()
+        q = np.concatenate([[t - window, t - 0.7 * window, t - 0.33 * window, t - 0.01 * window, t,
+                             t + 0.5 * late],
+                            t - window * rng.random(8), kept[-min(len(kept), 4):]])
+        qq, cols = np.repeat(q, 2), np.tile([0, 1], len(q))
+        got = hist.interpolate(qq, cols, late)
+        want = np.where(cols == 0, np.interp(qq, times[:i + 1], values[:i + 1, 0]),
+                        np.interp(qq, times[:i + 1], values[:i + 1, 1]))
+        np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-14)
 
 
 @pytest.mark.parametrize("case, rs, rl", [CASES[1], CASES[5]], ids=[CASES[1][0], CASES[5][0]])

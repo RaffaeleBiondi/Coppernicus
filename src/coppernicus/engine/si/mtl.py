@@ -51,7 +51,9 @@ C_m diagonal.
   eigenvectors LAPACK returns for them are any basis of their subspace, set by rounding (they differ
   between platforms). Such a cluster is rotated to the basis that diagonalises Uᵀ·C·U restricted to
   it (so the modes of a homogeneous line are C's eigenvectors: a symmetric pair's even and odd
-  modes), and each mode takes the Rayleigh quotient diag(Rᵀ·Λ·R) as its λ; the coupling between the
+  modes; unique only when that restriction has distinct eigenvalues: for identical uncoupled lines
+  in one medium, C = c·1, the basis stays LAPACK's, the port waveforms being the same either way),
+  and each mode takes the Rayleigh quotient diag(Rᵀ·Λ·R) as its λ; the coupling between the
   cluster's modes this drops is at most (cluster size − 1)·1e-9 relative. Listed in the assumptions
   of a run that has one.
 
@@ -82,13 +84,16 @@ mode's wave is linearly interpolated: exact on linear stretches, first order at 
 ramp's ends), with the error set by Td_i mod h (``tline.py``, "Accuracy"); an ideal step arriving
 through such a mode has an O(swing) error at its arrival sample that does not shrink with h. The
 modal delays of an inhomogeneous line (a microstrip) differ, so one h generally divides at most one
-of them: gates with ideal steps use a homogeneous line and h dividing its delay; with a finite edge,
-the FEM gate (``tests/test_si_mtl.py``) measures the error against the exact even/odd solution and
-its order over three halvings of h. Measured there (coupled microstrip from the FEM, Td_even 307.6 ps,
-Td_odd 287.0 ps, 0.5 ns ramp, 50 Ω at every port, h0 = Td_odd/50 = 5.74 ps, so the odd mode is
-read at solve times and Td_even/h = 53.60, 107.20, 214.40, 428.80): max error 3.66e-4, 1.22e-4,
-2.44e-4, 1.01e-5 of the aggressor's launched swing (0.536 V) at h0 … h0/8, successive orders 1.59,
-−1.00, 4.60, 1.73 over the three halvings (not monotone: set by Td_even mod h); every error within
+of them: a comparison against analytic or oracle truth with an ideal step uses a homogeneous line and
+h dividing its delay (the analytic gate). A comparison of the engine against itself (the decoupled
+gate: an MTL against two TLines, both carrying the same arrival artefact) is outside that rule
+(coordinator ruling 2026-12-02). With a finite edge, the FEM gate (``tests/test_si_mtl.py``)
+measures the error against the exact even/odd solution and its order over three halvings of h.
+Measured there (coupled microstrip from the FEM, Td_even 307.6 ps, Td_odd 287.0 ps, 0.5 ns ramp,
+50 Ω at every port, h0 = Td_odd/50 = 5.74 ps, so the odd mode is read at solve times and
+Td_even/h = 53.60, 107.20, 214.40, 428.80): max error 3.66e-4, 1.22e-4, 2.44e-4, 1.01e-5 of the
+aggressor's launched swing (0.536 V) at h0 … h0/8, successive orders 1.59, −1.00, 4.60 (not
+monotone: set by Td_even mod h), overall order 1.73 over the three halvings; every error within
 the analytic first-order bound K·h of the interpolation (at most 0.36 of K). Relative to the victim's
 own peak (13.3 mV far, 22.1 mV near) the same errors are 1.5 % and 0.24 % at h0: crosstalk results
 should report their timestep error against the crosstalk peak too. With both modal delays multiples

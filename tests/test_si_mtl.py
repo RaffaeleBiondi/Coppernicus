@@ -216,7 +216,12 @@ def test_gate_decoupled_lines_reproduce_two_tlines():
     """GATE: off-diagonals 0 → the MTL reproduces two independent TLines within 1e-9 relative at every
     probe (two different lines, so a mode swapped between them shows; a capacitive load and an ideal
     step between grid times, so trapezoidal, BE sub-steps and interpolated history at sub-step times
-    all take part). The linear run keeps its factorization count: the same as the TLine run's."""
+    all take part). The linear run keeps its factorization count: the same as the TLine run's.
+
+    The ideal step reaches line 2 at a non-commensurate h (DEC_H divides neither delay): against the
+    exact solution its arrival sample has an O(swing) error, the same in both runs. This compares the
+    engine against itself, so it is outside the carry "ideal steps only with h dividing every delay",
+    which protects comparisons against analytic or oracle truth (coordinator ruling 2026-12-02)."""
     got, ref, errs = decoupled_errors()
     print(f"\ndecoupled lines vs two TLines, max relative difference per probe: "
           f"{ {p: f'{e:.3g}' for p, e in errs.items()} }; factorizations {got.n_factorizations} vs "
@@ -452,17 +457,24 @@ def test_gate_fem_coupled_microstrip_against_the_exact_pair_solution():
     assert overall >= 1.0
 
 
-def test_commensurate_modal_delays_give_the_exact_pair_solution():
-    """Beyond the gate: a symmetric inhomogeneous pair built from chosen modes (Z_e 60, Z_o 45 Ω; εeff
-    3.24 and 2.89, so Td_e/Td_o = 18/17), h = Td_o/34, so h divides both modal delays (Td_e = 36·h): with
-    the FEM gate's ramp and terminations, every sample of the four ports equals ``symmetric_pair_voltages``
-    within 1e-9 of v_s (the source EMF), the ramp's 0.5 ns corner off the grid. The modal method adds no
-    error of its own: what the FEM gate measures is the history's interpolation."""
+def chosen_modes_pair():
+    """A symmetric inhomogeneous pair built from chosen modes (Z_e 60, Z_o 45 Ω; εeff 3.24 and 2.89, so
+    Td_e/Td_o = 18/17 on any length): (L, C, v_even, v_odd)."""
     c0 = C0_M_PER_S
     (z_e, v_e), (z_o, v_o) = (60.0, c0 / 1.8), (45.0, c0 / 1.7)
     l_e, c_e, l_o, c_o = z_e / v_e, 1 / (z_e * v_e), z_o / v_o, 1 / (z_o * v_o)
     ll = np.array([[(l_e + l_o) / 2, (l_e - l_o) / 2], [(l_e - l_o) / 2, (l_e + l_o) / 2]])
     cc = np.array([[(c_e + c_o) / 2, -(c_o - c_e) / 2], [-(c_o - c_e) / 2, (c_e + c_o) / 2]])
+    return ll, cc, v_e, v_o
+
+
+def test_commensurate_modal_delays_give_the_exact_pair_solution():
+    """Beyond the gate: the pair of ``chosen_modes_pair`` (Td_e/Td_o = 18/17), h = Td_o/34, so h divides
+    both modal delays (Td_e = 36·h): with the FEM gate's ramp and terminations, every sample of the four
+    ports equals ``symmetric_pair_voltages`` within 1e-9 of v_s (the source EMF), the ramp's 0.5 ns
+    corner off the grid. The modal method adds no error of its own: what the FEM gate measures is the
+    history's interpolation."""
+    ll, cc, v_e, v_o = chosen_modes_pair()
     h = FEM_LEN / v_o / 34
     assert abs(FEM_LEN / v_e / h - 36) < 1e-9
     assert abs(FEM_RISE / h - round(FEM_RISE / h)) > 1e-3                 # the ramp corner off the grid
@@ -474,6 +486,83 @@ def test_commensurate_modal_delays_give_the_exact_pair_solution():
     for probe, want in (("n1", exact.near_1_v), ("n2", exact.near_2_v), ("f1", exact.far_1_v),
                         ("f2", exact.far_2_v)):
         assert np.max(np.abs(res.node_voltages_v[probe] - want)) <= 1e-9 * V_S, probe
+
+
+SEC_FRACTIONS = (0.25, 0.75)                          # of FEM_LEN: two unequal sections
+
+
+def several_mtls_circuit(sections, *, pair=True, three=True):
+    """Several MTLs in one circuit. The pair of ``chosen_modes_pair`` as ``len(sections)`` MTLs in series
+    (lengths sections·FEM_LEN; junction nodes j<k>_1, j<k>_2), the FEM gate's ramp behind 50 Ω into
+    conductor 1, every other port 50 Ω to ground; and an independent 3-conductor line
+    (``RECIP_CASES["three"]``, RECIP_LEN, nodes tn*/tf*) driven by the same ramp in the same way. Either
+    part may be left out."""
+    wave = Step(0.0, V_S, 0.0, FEM_RISE)
+    nodes, elements, probes = [], [], []
+    if pair:
+        ll, cc, _, _ = chosen_modes_pair()
+        ends = [("n1", "n2")] + [(f"j{k}_1", f"j{k}_2") for k in range(1, len(sections))] + [("f1", "f2")]
+        elements += [VoltageSource("VS", "s", "0", wave), Resistor("Rn1", "s", "n1", FEM_R)]
+        elements += [Resistor(f"R{p}", p, "0", FEM_R) for p in ("n2", "f1", "f2")]
+        elements += [MTL(f"M{k + 1}", ends[k], ends[k + 1], ll, cc, f * FEM_LEN)
+                     for k, f in enumerate(sections)]
+        nodes += ["s"] + [p for end in ends for p in end]
+        probes += ["n1", "n2", "f1", "f2"]
+    if three:
+        l3, c3 = RECIP_CASES["three"]
+        near, far = ("tn1", "tn2", "tn3"), ("tf1", "tf2", "tf3")
+        elements += [VoltageSource("VT", "ts", "0", wave), Resistor("Rtn1", "ts", "tn1", RECIP_R)]
+        elements += [Resistor(f"R{p}", p, "0", RECIP_R) for p in near[1:] + far]
+        elements += [MTL("M3C", near, far, l3, c3, RECIP_LEN)]
+        nodes += ["ts", *near, *far]
+        probes += [*near, *far]
+    return Circuit(nodes=tuple(nodes), elements=elements, probes=tuple(probes))
+
+
+def several_mtls_errors():
+    """Max relative difference per probe (max |a − b| / max |b|) of the several-MTL run against the
+    single pair line run alone and the 3-conductor line run alone, and the pair's max |Δ| (V) against
+    ``symmetric_pair_voltages`` of the whole line."""
+    _, _, v_e, v_o = chosen_modes_pair()
+    h = FEM_LEN / v_o / 68
+    run = functools.partial(tr.simulate, step_s=h, stop_s=FEM_STOP)
+    got = run(several_mtls_circuit(SEC_FRACTIONS))
+    one = run(several_mtls_circuit((1.0,), three=False))
+    alone = run(several_mtls_circuit((), pair=False))
+    assert np.array_equal(got.times_s, one.times_s) and np.array_equal(got.times_s, alone.times_s)
+    rel = {p: float(np.max(np.abs(got.node_voltages_v[p] - ref.node_voltages_v[p]))
+                    / np.max(np.abs(ref.node_voltages_v[p])))
+           for ref in (one, alone) for p in ref.node_voltages_v}
+    ll, cc, _, _ = chosen_modes_pair()
+    exact = crosstalk.symmetric_pair_voltages(got.times_s, l_h_per_m=ll, c_f_per_m=cc, length_m=FEM_LEN,
+                                              source=lattice.Ramp(0.0, V_S, 0.0, FEM_RISE),
+                                              near=PI_50, far=PI_50)
+    oracle = {p: float(np.max(np.abs(got.node_voltages_v[p] - w)))
+              for p, w in (("n1", exact.near_1_v), ("n2", exact.near_2_v), ("f1", exact.far_1_v),
+                           ("f2", exact.far_2_v))}
+    return rel, oracle, h, (v_e, v_o)
+
+
+def test_several_mtls_in_one_circuit_two_sections_give_the_single_line():
+    """Several MTLs in one circuit share one device (``MTLDevice``: block-diagonal transforms,
+    concatenated branches, delays and history columns). The pair of ``chosen_modes_pair`` split into two
+    unequal sections in series (1/4 and 3/4 of 50 mm, so a section given the other's length shows;
+    swapping the two sections' delays leaves a uniform line, invisible by construction), with an
+    independent 3-conductor line in the same circuit (a history column read across lines shows);
+    h = Td_odd/68 divides every modal delay of both sections (17·h and 18·h, 51·h and 54·h). Every pair
+    port within 1e-9 relative of one line of the summed length run alone, and within 1e-9 of v_s (the
+    source EMF) of ``symmetric_pair_voltages`` (both exact at this h); every port of the 3-conductor line
+    within 1e-9 relative of its own run alone (an engine-vs-engine check: its modal delays need not be
+    multiples of h)."""
+    rel, oracle, h, (v_e, v_o) = several_mtls_errors()
+    for f in SEC_FRACTIONS:
+        for v in (v_e, v_o):
+            n = f * FEM_LEN / v / h
+            assert abs(n - round(n)) < 1e-9, (f, n)
+    print(f"\nseveral MTLs: max relative difference per probe {({p: f'{e:.3g}' for p, e in rel.items()})}; "
+          f"pair vs exact {({p: f'{e:.3g}' for p, e in oracle.items()})} V")
+    assert max(rel.values()) <= 1e-9
+    assert max(oracle.values()) <= 1e-9 * V_S
 
 
 @needs_rust
@@ -490,18 +579,23 @@ def test_gate_fem_can_fail(monkeypatch):
 
 @needs_rust
 def test_gate_fem_bound_can_fail(monkeypatch):
-    """The FEM gate's K·h clause with a deliberately wrong history interpolation: ``History.interpolate``
-    monkeypatched to a hold (the earlier sample's value, no interpolation). A hold errs by up to the
-    wave's slope times h on every ramp, not only near a slope corner, so some step exceeds K·h."""
+    """The FEM gate with a deliberately wrong history interpolation: ``History.interpolate`` monkeypatched
+    to a hold (the earlier sample's value, no interpolation). A hold errs by up to the wave's slope times
+    h on every ramp, not only near a slope corner: both the first clause (e(h0) ≤ 1e-3 of the launched
+    swing) and the K·h clause (some step above K·h) fail."""
     def hold(self, q, cols, late_tol_s):
         lo, _, _ = self.brackets(q, late_tol_s)
         return self.values()[lo, cols]
 
     monkeypatch.setattr(tline.History, "interpolate", hold)
     h0, _, _ = fem_h0()
-    ratios = [bound_ratios(fem_errors(h0 / 2 ** j)[0], h0 / 2 ** j) for j in range(4)]
-    print(f"\nFEM gate, hold in place of interpolation: error / K·h "
+    swing = fem_launched_swing_v()
+    errs = [fem_errors(h0 / 2 ** j)[0] for j in range(4)]
+    ratios = [bound_ratios(e, h0 / 2 ** j) for j, e in enumerate(errs)]
+    e0 = max(errs[0].values()) / swing
+    print(f"\nFEM gate, hold in place of interpolation: error at h0 {e0:.3g} of swing; error / K·h "
           f"{[{k: f'{v:.3g}' for k, v in r.items()} for r in ratios]}")
+    assert e0 > 1e-3
     assert max(r for rr in ratios for r in rr.values()) > 1.0
 
 
