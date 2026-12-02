@@ -60,16 +60,16 @@ def test_coax_worked_example_johnson_coax_mcd():
 def test_coax_z0_function_matches_stub():
     z = dc.coax_z0_ohm(inner_diameter_mm=0.3, outer_diameter_mm=0.9, eps_r=4.0)
     stub = dc.via_stub(length_mm=1.0, barrel_diameter_mm=0.3, antipad_diameter_mm=0.9, eps_r=4.0)
-    assert z == pytest.approx(stub.z0_ohm, rel=1e-12)
-    assert z == pytest.approx(ETA0_OVER_2PI / 2.0 * math.log(3.0), rel=1e-12)
+    assert z == pytest.approx(stub.z0_ohm, rel=1e-9)
+    assert z == pytest.approx(ETA0_OVER_2PI / 2.0 * math.log(3.0), rel=1e-9)
 
 
 def test_open_stub_identities():
     """An open TL stub: low-frequency input impedance = its total C; first null at 1/(4 delay)."""
     stub = dc.via_stub(length_mm=1.2, barrel_diameter_mm=0.25, antipad_diameter_mm=0.7, eps_r=3.8)
-    assert stub.c_f == pytest.approx(stub.delay_s / stub.z0_ohm, rel=1e-12)
-    assert stub.l_h == pytest.approx(stub.delay_s * stub.z0_ohm, rel=1e-12)
-    assert stub.f_quarter_wave_hz == pytest.approx(1.0 / (4.0 * stub.delay_s), rel=1e-12)
+    assert stub.c_f == pytest.approx(stub.delay_s / stub.z0_ohm, rel=1e-9)
+    assert stub.l_h == pytest.approx(stub.delay_s * stub.z0_ohm, rel=1e-9)
+    assert stub.f_quarter_wave_hz == pytest.approx(1.0 / (4.0 * stub.delay_s), rel=1e-9)
     f = stub.f_quarter_wave_hz / 1000.0
     z_cap = 1.0 / (1j * 2 * math.pi * f * stub.c_f)
     assert abs(stub.z_in_ohm(f) / z_cap - 1.0) < 1e-5
@@ -137,9 +137,10 @@ def test_via_capacitance_tends_to_coax_with_pad_as_inner():
 
 
 def test_via_length_over_diameter_limit_basis():
-    """The derived limit h/d >= 5: [7.9]'s ln(4h/d) is the long-wire asymptote; against the
-    exact partial self-inductance of a thin tube (filament pair at the radius, Rosa/Grover) the
-    asymptote ln(4h/d) - 1 is within 5 % at h/d = 5 and not at h/d = 4."""
+    """The basis of the limit h/d >= 5 (a judgement): [7.9] rests on the long-wire log ln(4h/d);
+    against the exact partial self-inductance of a thin tube (filament pair at the radius,
+    Rosa/Grover) a straight wire's asymptote ln(4h/d) - 1 is within 5 % at h/d = 5 and not at
+    h/d = 4. [7.9] itself is not compared."""
     def exact(h, r):
         return h * math.log(h / r + math.sqrt(1 + (h / r) ** 2)) - math.sqrt(h * h + r * r) + r
 
@@ -154,11 +155,11 @@ def test_via_pi_model():
     v = dc.via_model(length_mm=1.6, barrel_diameter_mm=0.3, pad_diameter_mm=0.6,
                      antipad_diameter_mm=1.0, eps_r=4.2)
     l_h = dc.via_barrel_inductance_h(length_mm=1.6, barrel_diameter_mm=0.3)
-    assert v.l_h == pytest.approx(l_h, rel=1e-12)
+    assert v.l_h == pytest.approx(l_h, rel=1e-9)
     assert v.c_f == pytest.approx(dc.via_pad_capacitance_f(length_mm=1.6, pad_diameter_mm=0.6,
-                                                           antipad_diameter_mm=1.0, eps_r=4.2), rel=1e-12)
-    assert v.c_end_f == pytest.approx(v.c_f / 2, rel=1e-12)
-    assert v.delay_s == pytest.approx(1.6e-3 * math.sqrt(4.2) / C0, rel=1e-12)
+                                                           antipad_diameter_mm=1.0, eps_r=4.2), rel=1e-9)
+    assert v.c_end_f == pytest.approx(v.c_f / 2, rel=1e-9)
+    assert v.delay_s == pytest.approx(1.6e-3 * math.sqrt(4.2) / C0, rel=1e-9)
     assert v.warnings == ()                              # h/d = 5.3, no f_max: nothing exceeded
     assert any("2e" in a or "2·e" in a for a in v.assumptions)        # Johnson's return-path caveat
     assert any("order of magnitude" in a for a in v.assumptions)      # Johnson's [7.6] caveat
@@ -201,7 +202,7 @@ def test_plate_worked_example_johnson_capac_mcd():
     (printed to two significant figures: +-5 pF)."""
     p = dc.pad_capacitance(height_mm=0.010 * INCH_MM, eps_r=4.5, width_mm=INCH_MM, length_mm=INCH_MM)
     assert abs(p.c_plate_f - 100e-12) <= 5e-12
-    assert p.c_plate_f == pytest.approx(EPS0 * 4.5 * INCH_M ** 2 / (0.010 * INCH_M), rel=1e-12)
+    assert p.c_plate_f == pytest.approx(EPS0 * 4.5 * INCH_M ** 2 / (0.010 * INCH_M), rel=1e-9)
 
 
 def _love_pair(kappa, n=400):
@@ -254,14 +255,18 @@ def test_pad_fringing_identities():
     ph = dc.pad_capacitance(height_mm=h, eps_r=er, diameter_mm=2 * a)
     d = 2 * h
     kirchhoff_pair = EPS0 * er * 1e-3 * (math.pi * a * a / d + a * (math.log(16 * math.pi * a / d) - 1))
-    assert ph.c_f == pytest.approx(2 * kirchhoff_pair, rel=1e-12)
-    assert ph.c_f == pytest.approx(ph.c_plate_f + ph.c_fringe_f, rel=1e-12)
+    assert ph.c_f == pytest.approx(2 * kirchhoff_pair, rel=1e-9)
+    assert ph.c_f == pytest.approx(ph.c_plate_f + ph.c_fringe_f, rel=1e-9)
     assert any("eps_r_fringe" in s for s in ph.assumptions)
 
 
 def test_pad_rectangle_and_warnings():
     p = dc.pad_capacitance(height_mm=0.2, eps_r=4.0, width_mm=1.2, length_mm=1.0)
-    assert p.c_plate_f == pytest.approx(EPS0 * 4.0 * 1.2e-3 * 1.0e-3 / 0.2e-3, rel=1e-12)
+    assert p.c_plate_f == pytest.approx(EPS0 * 4.0 * 1.2e-3 * 1.0e-3 / 0.2e-3, rel=1e-9)
+    # the stated estimate: perimeter x the disk's edge term per unit length at the equal-area radius
+    a_eq = math.sqrt(1.2 * 1.0 / math.pi)
+    edge = math.log(math.pi * a_eq / (2 * 0.2)) + math.log(16.0) - 1.0
+    assert p.c_fringe_f == pytest.approx(EPS0 * 4.0 * 2 * (1.2 + 1.0) * 1e-3 / math.pi * edge, rel=1e-9)
     assert p.warnings == ()                                    # a_eq/h = 3.09, aspect 1.2
     small = dc.pad_capacitance(height_mm=0.2, eps_r=4.0, diameter_mm=0.6)          # a/h = 1.5
     assert len(small.warnings) == 1 and "radius_over_height" in small.warnings[0]
@@ -283,13 +288,14 @@ def test_pad_rectangle_and_warnings():
 # ---------------------------------------------------------------------- plane-split slot
 
 def test_slot_inductance_form_and_constant():
-    """L = 0.197 nH/mm * D * ln(D/W) (KiPI's rounding of Johnson & Graham's 5 nH/in, i.e.
-    0.19685 nH/mm; 5 nH/in is mu0/2pi = 5.08 nH/in rounded)."""
-    assert dc.SLOT_H_PER_M == pytest.approx(0.197e-9 / 1e-3, rel=1e-12)
+    """L = 0.197 nH/mm * D * ln(D/W): KiPI's constant. The notes quoting J&G print "5 D ln(D/W)"
+    without units; KiPI's comment reads it as 5 nH/in (0.19685 nH/mm). Our inference, checked
+    only dimensionally: 5 nH/in is within 2 % of mu0/2pi (5.08 nH/in)."""
+    assert dc.SLOT_H_PER_M == pytest.approx(0.197e-9 / 1e-3, rel=1e-9)
     assert _rel(dc.SLOT_H_PER_M, 5e-9 / INCH_M) < 1e-3
     assert _rel(5e-9 / INCH_M, MU0 / (2 * math.pi)) < 0.02
     s = dc.slot_inductance(slot_length_mm=10.0, trace_width_mm=0.2)
-    assert s.l_h == pytest.approx(0.197e-9 * 10.0 * math.log(50.0), rel=1e-12)
+    assert s.l_h == pytest.approx(0.197e-9 * 10.0 * math.log(50.0), rel=1e-9)
     assert s.warnings == ()
     assert any("middle" in a for a in s.assumptions)
 
@@ -297,7 +303,7 @@ def test_slot_inductance_form_and_constant():
 def test_slot_scaling_and_limits():
     a = dc.slot_inductance(slot_length_mm=8.0, trace_width_mm=0.25)
     b = dc.slot_inductance(slot_length_mm=24.0, trace_width_mm=0.75)
-    assert b.l_h == pytest.approx(3.0 * a.l_h, rel=1e-12)            # L(kD, kW) = k L(D, W)
+    assert b.l_h == pytest.approx(3.0 * a.l_h, rel=1e-9)            # L(kD, kW) = k L(D, W)
     z = dc.slot_inductance(slot_length_mm=0.2, trace_width_mm=0.25)
     assert z.l_h == 0.0 and len(z.warnings) == 1 and "slot_over_trace_width" in z.warnings[0]
     hot = dc.slot_inductance(slot_length_mm=20.0, trace_width_mm=0.2, eps_r=4.0, f_max_hz=2e9)

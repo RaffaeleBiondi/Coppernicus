@@ -11,14 +11,14 @@ Via, a pi model C/2 - L - C/2 (:func:`via_model`)
     L, Johnson & Graham, *High-Speed Digital Design* (Prentice Hall, 1993), ch. 7, formula
     [7.9], p. 259: L = 5.08 h [ln(4h/d) + 1] nH, h the via length and d its diameter in
     inches. 5.08 nH/in is mu0/2pi, so L = (mu0/2pi) h [ln(4h/d) + 1]. Johnson's own reading
-    (sigcon.com, newsletter vol. 6 no. 4): a coaxial return path at s = 2e*h, ln(4eh/d) =
+    (sigcon.com/Pubs/news/6_04.htm): a coaxial return path at s = 2e*h, ln(4eh/d) =
     ln(2s/d); "a gross approximation that glosses over the position of the returning current".
     C, Johnson & Graham [7.6], p. 257: C = 2 pi eps0 er T D1 / (D2 - D1), T the via length, D1
     the pad and D2 the antipad (clearance) diameter. The expression is taken as reproduced by
     Texas Instruments, *High Speed Analog Design and Application Seminar*, section 5 (lit.
     SLYP173), p. 5-4 (coefficient 0.0555 pF/mm = 2 pi eps0); the book's page was not consulted.
     It is the coaxial capacitance with the pad as inner conductor and ln(D2/D1) linearised;
-    Johnson (newsletter vol. 5 no. 9) calls it crude, "within an order of magnitude".
+    Johnson (sigcon.com/Pubs/news/5_9.htm) calls it crude, "within an order of magnitude".
 Via stub, an open TL stub (:func:`via_stub`)
     The stub as a coaxial line: barrel inside the antipad wall, Z0 = (eta0/2pi/sqrt(er))
     ln(D/d), delay = l sqrt(er)/c (Johnson's companion worksheet coax.mcd, "HSDD Appendix C"
@@ -36,12 +36,13 @@ Pad, a lumped C to its reference plane (:func:`pad_capacitance`)
 Plane-split slot, a series L (:func:`slot_inductance`)
     L = K D ln(D/W), D the slot length, W the trace width, the trace crossing the slot's middle:
     Johnson & Graham ch. 5 (slots in ground planes, fig. 5.8), as quoted by C. Furse, ECE 5320
-    lecture notes "Grounding" (University of Utah), which cite HSDD ch. 5 pp. 189-221; the book's
-    page was not consulted. K = 0.197 nH/mm, the constant of KiPI's ``noise/splits.py``
-    (re-implemented here, not imported): J&G's 5 nH/in is 0.19685 nH/mm. KiPI passes as D the
-    distance the return current detours (half the gap's longest extent); J&G's D is the slot
-    length. The caller chooses what it passes; the argument here is named after J&G. KiPI gives
-    0 for D <= 1.01 W, this module for D <= W.
+    lecture notes "Grounding" (University of Utah), which cite HSDD ch. 5 pp. 189-221 and print
+    "5 D ln(D/W)" without units; the book's page was not consulted. K = 0.197 nH/mm, the
+    constant of KiPI's ``noise/splits.py`` (re-implemented here, not imported), whose comment
+    reads the 5 as 5 nH/in (0.19685 nH/mm). KiPI passes as D the distance the return current
+    detours (half the gap's longest extent); the notes' D is the slot length. The caller
+    chooses what it passes; the argument here is named after the notes. KiPI gives 0 for
+    D <= 1.01 W, this module for D <= W.
 """
 
 from __future__ import annotations
@@ -57,11 +58,12 @@ from scipy.constants import mu_0 as MU0
 MM = 1e-3
 MU0_OVER_2PI_H_PER_M = MU0 / (2 * math.pi)
 ETA0_OVER_2PI_OHM = MU0 * C0 / (2 * math.pi)
-#: KiPI's slot constant, 0.197 nH/mm (J&G: 5 nH/in = 0.19685 nH/mm), in H/m.
+#: KiPI's slot constant, 0.197 nH/mm (its reading of J&G's "5" as 5 nH/in = 0.19685 nH/mm), in H/m.
 SLOT_H_PER_M = 0.197e-9 / MM
 #: Kirchhoff's edge constant ln 16 - 1 (Balanis prints 1.7726).
 KIRCHHOFF_EDGE = math.log(16.0) - 1.0
-#: [7.9]'s ln(4h/d) is a long-wire asymptote: within 5 % of the exact thin tube for h/d >= 5.
+#: The long-wire log ln(4h/d) of [7.9] (judgement): the straight wire's asymptote is within
+#: 5 % of the exact thin tube for h/d >= 5 ([7.9] itself is not compared).
 VIA_MIN_LENGTH_OVER_DIAMETER = 5.0
 #: Kirchhoff's disk is within 11 % of the exact disk (Love's equation) for a/h >= 3.
 PAD_MIN_RADIUS_OVER_HEIGHT = 3.0
@@ -73,8 +75,8 @@ MAX_ELECTRICAL_LENGTH_RAD = math.pi / 5
 SRC_JG_L = "Johnson & Graham, High-Speed Digital Design (1993), ch. 7, formula [7.9], p. 259"
 SRC_JG_C = ("Johnson & Graham, High-Speed Digital Design (1993), ch. 7, formula [7.6], p. 257 "
             "(expression as in TI SLYP173 p. 5-4)")
-SRC_JOHNSON_L = "Johnson, sigcon.com newsletter vol. 6 no. 4 (via inductance; return at s = 2e*h)"
-SRC_JOHNSON_C = "Johnson, sigcon.com newsletter vol. 5 no. 9 (via capacitance; a crude approximation)"
+SRC_JOHNSON_L = "Johnson, sigcon.com/Pubs/news/6_04.htm (via inductance; return at s = 2e*h)"
+SRC_JOHNSON_C = "Johnson, sigcon.com/Pubs/news/5_9.htm (via capacitance; a crude approximation)"
 SRC_COAX = "Johnson, HSDD companion worksheet coax.mcd (sigcon.com, HSDD Appendix C)"
 SRC_STUB = "Pozar, Microwave Engineering, ch. 2 (open-circuited lossless line, Z_in = -j Z0 cot(beta l))"
 SRC_TE11 = "Pozar, Microwave Engineering, ch. 3 (coaxial line, TE11 cutoff k_c ~ 2/(a+b))"
@@ -271,9 +273,10 @@ def via_model(length_mm: float, barrel_diameter_mm: float, pad_diameter_mm: floa
         "lossless: no barrel resistance, no dielectric loss; length_mm is the traversed length",
     ]
     limits = [_limit("length_over_diameter", length_mm / barrel_diameter_mm, VIA_MIN_LENGTH_OVER_DIAMETER,
-                     None, "derived",
-                     "[7.9]'s ln(4h/d) is the long-wire asymptote; below h/d = 5 it is more than 5 % "
-                     "off the exact partial inductance of a thin tube (Rosa; Grover)")]
+                     None, "judgement",
+                     "[7.9] rests on the long-wire log ln(4h/d); a straight wire's asymptote "
+                     "(mu0/2pi) h [ln(4h/d) - 1] is more than 5 % off the exact thin-tube partial "
+                     "inductance (Rosa; Grover) below h/d = 5 ([7.9] itself not compared)")]
     _electrical(length_mm, eps_r, f_max, "the via", assumptions, limits)
     return ViaModel(float(length_mm), float(barrel_diameter_mm), float(pad_diameter_mm),
                     float(antipad_diameter_mm), float(eps_r), l_h, c_f, c_f / 2,
