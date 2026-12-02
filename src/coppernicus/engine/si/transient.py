@@ -42,22 +42,23 @@ Power Systems 4(2), 1989):
   same float expressions its values use; devices may add theirs).
 * Where a jump t_j is taken: on the sub-grid T(i) = k·h + j·h/16. Within 1e-9·h (+ 4 ulp of t_j) of
   a sub-grid time T(i), on either side, it is taken AT T(i): the solve at T(i) samples the source's
-  value before the jump (left limit) whatever the float rounding. Otherwise it lies inside the
-  sub-step (T(i), T(i+1)], and that sub-step samples the source's exact mean over it in place of
-  its end value, so the jump acts for the right part of the sub-step (not h/16 early). When that
-  sub-step ends at a grid time, the solve there blends the source's levels in the quantities that
-  follow it instantly (a source node, a resistive divider, a source current), so the RECORDED
-  sample adds the response to the rest of the jump (end value − mean) with capacitor and inductor
-  states held: 2·y(h/32) − y(h/16) from the two h/16 matrices (the trapezoidal matrix at h/16 is
-  the BE one at h/32), the limit of a zero sub-step up to O(h²); exact on resistive paths, and the
-  run continues from the uncorrected state. Limitation: the extrapolation assumes modes slower
-  than h/16; in a faster one (not resolved at h either way) that one sample can land further from
-  the exact value than without it (1 V step through 1 mΩ into 10 pF at h = 1 ps, jump 0.5·h/16
-  before a grid time: source current −242 A there, exact −43.9 A, uncorrected −69 A); the
-  following samples are unaffected. A current with no value at a sample (an impulse: a
-  voltage jump across a capacitor with no resistance in its loop) shows the scheme's charge per
-  sub-step there, with or without the correction. Jumps a device lists itself get the BE
-  sub-steps only; the device samples its own values.
+  value before the jump (left limit) whatever the float rounding. This includes t = 0: a jump that
+  rounds to just below 0 is taken at t = 0 (the operating point uses the value before it).
+  Otherwise it lies inside the sub-step (T(i), T(i+1)]:
+
+  - when T(i+1) is not a grid time, that sub-step samples the source's mean over it in place of
+    its end value (exact when the source is linear on each side of the jump; a slope corner in the
+    same sub-step costs O(dt²·Δslope)), so the jump acts for the right part of the sub-step, not
+    h/16 early;
+  - when T(i+1) is a grid time, whose solve is a recorded sample, the sub-step is SPLIT at the
+    jump: trapezoidal from T(i) to t_j (BE if an earlier jump's sub-steps cover it), BE from t_j
+    to T(i+1) with the source's value there. Each piece is a matrix of its own length, factorized
+    once (two per such jump; a periodic source whose edges repeat the same offset reuses them);
+    every recorded sample is thus an ordinary solve with the source's actual value, never a mean.
+    About one off-grid jump in 16 falls there.
+
+  Jumps a device lists itself are placed the same way (BE sub-steps, split) but not sampled by
+  the engine: the device samples its own values.
 * From the sub-step that holds the jump, :data:`BE_SUBSTEPS` = 16 backward-Euler sub-steps of h/16
   follow; the grid intervals they touch are sub-stepped, their other sub-steps by the trapezoidal
   rule at h/16. A jump on the grid gives exactly one interval of 16 BE sub-steps; one between grid
@@ -66,6 +67,11 @@ Power Systems 4(2), 1989):
   the jump falls (RC 50 Ω / 10 pF, step 31·h + f·h for 24 offsets f in [0, 1) at h = RC/100 … /800,
   the h/16 multiples and the last sub-step included: capacitor-node errors 0.95–1.00× the on-grid
   run's, orders 1.96–2.06, the source node exact; a decimal-time periodic ideal pulse: orders 2.00).
+  Placing a jump adds no undershoot or overshoot: behind two reactive elements (far node of a
+  2-section RC ladder, τ = h/2 … 10h per section; critically damped R-L-C, ω·h = 0.1 and 0.8), a
+  jump in the last sub-step, rising or falling, leaves every recorded sample within the two
+  levels (tests). Where the scheme itself overshoots (the trapezoidal residual below), it does so
+  equally for a jump on the grid.
 * Slope changes (ramp corners, every PWL point, finite-rise edges) are NOT damped: the trapezoidal
   rule integrates through them (coordinator ruling 2026-12-02), at the grid times (no step is moved
   onto a corner, which would need another factorized matrix). A corner between grid points makes
@@ -89,11 +95,14 @@ Power Systems 4(2), 1989):
   run second order; a stiff mode with h/τ = 100 is damped by (1 + 100/16)^-16 = 1.7e-14 before
   trapezoidal resumes (one BE step of h: 1e-2; two of h/2: 3.8e-4). Limitation: for
   2 < h/τ < ~30 the residual left after the sub-steps still alternates while it decays by
-  |(2 − h/τ)/(2 + h/τ)| per step; a smaller h removes it.
+  |(2 − h/τ)/(2 + h/τ)| per step, and a monotone response can over- or undershoot by it, wherever
+  the jump falls (step on the grid: critically damped R-L-C at ω·h = 3.2, 2.0 % of the jump; at
+  ω·h = 8, 0.53 %; 2-section RC ladder at τ = h/16, 0.34 %); a smaller h removes it.
 * Costs: up to two more constant matrices (BE at h/16; trapezoidal at h/16 when a jump falls off
-  the grid), each factorized once, before the step loop, when the run needs it; 16 solves per
-  sub-stepped interval. ``be_substeps=0`` disables BE (pure trapezoidal, for verification: a jump
-  between grid times then acts from the next grid time).
+  the grid), plus two per jump that splits a sub-step, each factorized once, before the step loop,
+  when the run needs it; 16 solves per sub-stepped interval, one more per split.
+  ``be_substeps=0`` disables BE (pure trapezoidal, for verification: a jump between grid times
+  then acts from the next grid time).
 * Jumps are static: a device lists its own (``jumps_s``) before the run and cannot see the
   others. A jump that ARRIVES through a delayed element (an ideal step reaching a stiff load
   through a line, at t_j + n·delay) is therefore integrated by the trapezoidal rule, undamped;
@@ -129,10 +138,10 @@ so per-step work is vectorised per type and never one Python call per element. A
   :class:`Triplets` builder drops);
 * ``stamp(kind, a, hist)``: the constant parts for a step kind (``kind.method`` "trap" | "be",
   ``kind.dt_s``): ``a`` the left matrix, ``hist`` the history matrix applied to the previous
-  solution. Called once per kind the run uses: ("trap", h), ("be", h/16) and ("trap", h/16), so a
-  device keys on the method AND ``dt_s``; e.g. a Branin line (0.1b) stamps its 1/Z0 conductances,
-  a modal MTL (0.2) its characteristic-admittance matrix, the same for every kind. The record
-  correction above solves with the h/16 matrices without calling ``rhs`` (history held);
+  solution. Called once per kind the run uses: ("trap", h), ("be", h/16), ("trap", h/16) and the
+  pieces of split sub-steps (either method, any ``dt_s`` below h/16), so a device keys on the
+  method AND ``dt_s``; e.g. a Branin line (0.1b) stamps its 1/Z0 conductances, a modal MTL (0.2)
+  its characteristic-admittance matrix, the same for every kind;
 * ``stamp_dc(a, b)``: the operating-point equations (a lossless line is a short at DC; a nonlinear
   table its DC form);
 * ``excitations()``: known time functions entering the right-hand side (rows, coefficients,
@@ -155,8 +164,7 @@ so per-step work is vectorised per type and never one Python call per element. A
 Nonlinear devices (task 0.1c) add one hook, ``linearize(x, t_s, kind, jac, rhs)`` (Jacobian and
 residual of their current at the iterate ``x``), and the step loop gains a Newton iteration that
 runs only when such a device is present; linear circuits keep the single factorization per kind.
-The record correction at a jump's grid sample is linear: with such devices it uses their Jacobian
-at that solve (0.1c decides).
+
 
 Speed: per step one sparse product with ``H_k``, one with ``B`` and one LU solve; no Python work
 per element. Correctness first: no further optimisation in this task.
@@ -187,7 +195,7 @@ from coppernicus.engine.si.circuit import (
 from coppernicus.engine.solve import Cancelled
 
 BE_SUBSTEPS = 16          # backward-Euler sub-steps of h/16 after each jump (module docstring)
-GRID_TOL = 1e-9           # a jump within GRID_TOL·h after a grid time is on the grid
+GRID_TOL = 1e-9           # a jump within GRID_TOL·h (+ 4 ulp) of a sub-grid time, either side, is at it
 
 
 @dataclass(frozen=True)
@@ -509,8 +517,9 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     b_src = _excitation_matrix(excitations, n)
 
     # ---- value jumps and the step plan
-    owned = [(t, j) for j, x in enumerate(excitations) for t in x.wave.jumps_s(end)]
-    owned += [(t, None) for d in devices for t in d.jumps_s(end) if 0.0 <= t < end]
+    early = -GRID_TOL * h                          # a jump this close before t = 0 is taken at t = 0
+    owned = [(t, j) for j, x in enumerate(excitations) for t in x.wave.jumps_s(end, early)]
+    owned += [(t, None) for d in devices for t in d.jumps_s(end) if early <= t < end]
     jumps = tuple(sorted({t for t, _ in owned}))
     plan = _plan(owned, excitations, h, n_steps, m)
     s_all = None
@@ -525,6 +534,7 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     a_dc, b_dc = Triplets(), np.zeros(n)
     for d in devices:
         d.stamp_dc(a_dc, b_dc)
+    s0 = np.zeros(len(excitations))
     if excitations:
         s0 = np.array([float(x.wave.at(np.array([0.0]))[0]) for x in excitations])
         for (point, j), value in plan.overrides.items():
@@ -542,14 +552,12 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
         a, hist = Triplets(), Triplets()
         for d in devices:
             d.stamp(kind, a, hist)
-        return _factor(a.matrix(n), f"the {kind.method} step matrix"), hist.matrix(n)
+        return (_factor(a.matrix(n), f"the {kind.method} step matrix (dt = {kind.dt_s:.6g} s)"),
+                hist.matrix(n))
 
-    kinds = {0: StepKind("trap", h)}
-    if m > 0:
-        kinds.update({1: StepKind("be", h / m), 2: StepKind("trap", h / m)})
     systems = {}
-    for kid in sorted(set(plan.kinds.tolist()) | ({1, 2} if plan.corrections else set())):
-        systems[kid] = system(kinds[kid]) + (kinds[kid],)
+    for kid in sorted(set(plan.kinds.tolist())):
+        systems[kid] = system(plan.step_kinds[kid]) + (plan.step_kinds[kid],)
         n_fact += 1
 
     # ---- recorded quantities
@@ -584,14 +592,7 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
             d.commit(x, t, on_grid)
         if on_grid:
             k += 1
-            if p in plan.corrections:                      # the sample ends a jump's mean sub-step
-                ds = np.zeros(len(excitations))
-                for j, d in plan.corrections[p]:
-                    ds[j] += d
-                r = b_src @ ds
-                rec[:, k] = (x + 2.0 * systems[2][0].solve(r) - systems[1][0].solve(r))[rec_idx_arr]
-            else:
-                rec[:, k] = x[rec_idx_arr]
+            rec[:, k] = x[rec_idx_arr]
             if k % check_every_steps == 0:
                 if cancel is not None and cancel():
                     raise Cancelled(f"transient cancelled at t = {k * h:.6g} s")
@@ -629,14 +630,17 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
         "source waveforms sampled at the solve times; ideal jumps are left-continuous; a jump within "
         "1e-9·h of a grid or sub-step time is taken at that time (the value before it is sampled "
         f"there); {plan.inside} source jump(s) between sub-step times enter the sub-step holding them "
-        "as the source's mean over it",
+        "as the source's mean over it (exact for linear pieces)",
     ]
-    if plan.corrections:
+    if plan.split:
+        n_extra = len(set(plan.kinds.tolist()) - {0, 1, 2})
         assumptions.append(
-            f"{len(plan.corrections)} recorded sample(s) end a sub-step that holds a jump: each is "
-            "recorded with the source's end value, adding the response to the rest of the jump with "
-            "capacitor and inductor states held (2·A_trap(h/16)^-1 − A_BE(h/16)^-1, the limit of a "
-            "zero sub-step; the run continues from the uncorrected state)")
+            f"{plan.split} jump(s) fall inside the last sub-step before a grid time: that sub-step is "
+            "split at the jump (trapezoidal before it, BE after), so the recorded sample is an "
+            f"ordinary solve; {n_extra} extra matrix factorization(s) for the pieces")
+    if plan.start_jumps:
+        assumptions.append(f"{plan.start_jumps} jump(s) within {GRID_TOL:g}·h before t = 0 taken at "
+                           "t = 0 (the operating point uses the value before the jump)")
     given = [ic for d in devices for ic in d.initial_conditions()]
     if given:
         assumptions.append(f"initial conditions used as given: {', '.join(given)}")
@@ -653,9 +657,9 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
         warnings.append("backward-Euler damping disabled (be_substeps = 0): trapezoidal ringing "
                         "after discontinuities is not damped, and a jump between grid times is "
                         "applied at the next grid time")
-    for x_ in excitations:
-        before, at0 = x_.wave.at(np.array([-h, 0.0]))
-        if before != at0:
+    for x_, used0 in zip(excitations, s0):
+        before = float(x_.wave.at(np.array([-h]))[0])
+        if before != used0:
             warnings.append(f"source {x_.name!r} changes before t = 0 (its value at -h differs from "
                             f"its t = 0 value): the run starts from the DC operating point at its "
                             f"t = 0 value as if it had been constant before; a ramp in progress at "
@@ -711,22 +715,24 @@ def _excitation_matrix(excitations: List[Excitation], n: int) -> sp.csr_matrix:
 
 @dataclass
 class _Plan:
-    """The solves of a run: ``times`` (s), ``kinds`` (0 trapezoidal at h, 1 BE at h/m, 2 trapezoidal
-    at h/m), ``on_grid``; source ``overrides`` {(point index, −1 = the operating point; excitation
-    index): value}; ``corrections`` {grid point index: [(excitation index, end value − mean)]} for
-    the grid samples that end a sub-step holding a jump; ``grid_values`` [(grid index k, excitation
-    index, value)]: the source values the recorded samples correspond to where they are not
-    ``at(k·h)``; ``be_intervals`` grid intervals sub-stepped; ``inside`` source jumps between
-    sub-step times."""
+    """The solves of a run: ``times`` (s), ``kinds`` (indices into ``step_kinds``: 0 trapezoidal at
+    h, 1 BE and 2 trapezoidal at h/m, then the pieces of split sub-steps), ``on_grid``; source
+    ``overrides`` {(solve index, −1 = the operating point; excitation index): value};
+    ``grid_values`` [(grid index k, excitation index, value)]: the source values the recorded
+    samples used where they are not ``at(k·h)``; ``be_intervals`` grid intervals sub-stepped;
+    ``inside`` source jumps entering their sub-step as its mean; ``split`` jumps a sub-step was split
+    at; ``start_jumps`` jumps within the tolerance before t = 0, taken at t = 0."""
 
     times: np.ndarray
     kinds: np.ndarray
     on_grid: np.ndarray
+    step_kinds: List[StepKind]
     overrides: Dict[Tuple[int, int], float]
-    corrections: Dict[int, List[Tuple[int, float]]]
     grid_values: List[Tuple[int, int, float]]
     be_intervals: int
     inside: int
+    split: int
+    start_jumps: int
 
 
 def _plan(owned: Sequence[Tuple[float, Optional[int]]], excitations: Sequence[Excitation], h: float,
@@ -734,16 +740,23 @@ def _plan(owned: Sequence[Tuple[float, Optional[int]]], excitations: Sequence[Ex
     """Place every value jump (module docstring, "Backward-Euler policy").
 
     Times live on the sub-grid T(i) = (i // M + (i % M)/M)·h, M = max(m, 1) (grid times are k·h
-    exactly). A jump within GRID_TOL·h (+ 4 ulp of its time) of a sub-grid time T(i) is taken at T(i):
-    the solve at T(i) samples the value before the jump (``at(t_j)``, left-continuous) whatever
-    the float rounding, and BE starts with sub-step i. Otherwise the jump lies inside sub-step i
-    (T(i) < t_j < T(i+1)), BE starts with it, and that sub-step samples the source's exact mean
-    over it (piecewise, cut at the source's jumps) instead of its end value: the jump then acts for
-    the right part of the sub-step. M BE sub-steps follow from the jump's; the intervals they touch
-    are sub-stepped, their other sub-steps trapezoidal at h/M. When that sub-step ends at a grid
-    time, the sample recorded there gets a correction to the source's end value (``corrections``,
-    applied by :func:`simulate`). Jumps a device lists (owner None) get the BE sub-steps only."""
+    exactly). A jump within GRID_TOL·h (+ 4 ulp of its time) of a sub-grid time T(i), on either
+    side (t = 0 included), is taken at T(i): the solve at T(i) samples the value before the jump
+    (``at(t_j)``, left-continuous) whatever the float rounding, and BE starts with sub-step i.
+    Otherwise the jump lies inside sub-step i (T(i) < t_j < T(i+1)) and BE starts with it:
+
+    * when T(i+1) is not a grid time, the sub-step samples the source's mean over it instead of
+      its end value, so the jump acts for the right part of the sub-step;
+    * when T(i+1) is a grid time (its solve is a recorded sample), the sub-step is split at the
+      jump times inside it: trapezoidal up to the first (BE if an earlier jump's sub-steps cover
+      it), BE after each, every piece a matrix of its own length; the recorded sample is an
+      ordinary BE solve with the source's value at T(i+1).
+
+    M BE sub-steps follow from the jump's; the intervals they touch are sub-stepped, their other
+    sub-steps trapezoidal at h/M. Jumps a device lists (owner None) are placed the same way but
+    never sampled here (no mean, no override): the device samples its own values."""
     mm = max(m, 1)
+    dt = h / mm
 
     def sub_time(i):
         i = np.asarray(i)
@@ -753,23 +766,34 @@ def _plan(owned: Sequence[Tuple[float, Optional[int]]], excitations: Sequence[Ex
     be_sub = np.zeros(n_sub, dtype=bool)
     snapped: List[Tuple[int, Optional[int], float]] = []
     inside: List[Tuple[int, Optional[int]]] = []
-    for t_j, owner in owned:
-        if not 0.0 <= t_j < n_steps * h:
-            continue
+    cuts: Dict[int, List[float]] = {}
+    first_be: Dict[int, bool] = {}
+    start_jumps = 0
+    for t_j, owner in sorted(owned, key=lambda o: o[0]):
         tol = GRID_TOL * h + 4 * float(np.spacing(t_j))
-        i = int(round(t_j / (h / mm)))
+        if not -tol <= t_j < n_steps * h:
+            continue
+        i = max(int(round(t_j / dt)), 0)
         if abs(t_j - float(sub_time(i))) <= tol:
             snapped.append((i, owner, t_j))
+            start_jumps += t_j < 0
         else:
-            i = int(math.floor(t_j / (h / mm)))
+            i = int(math.floor(t_j / dt))
             while i > 0 and float(sub_time(i)) > t_j:
                 i -= 1
             while float(sub_time(i + 1)) <= t_j:
                 i += 1
-            if m > 0:
+            if m == 0:
+                continue
+            if (i + 1) % mm == 0:
+                first_be.setdefault(i, bool(be_sub[i]))
+                cuts.setdefault(i, []).append(t_j)
+            else:
                 inside.append((i, owner))
         if m > 0 and i < n_sub:
             be_sub[i:i + mm] = True
+
+    # one solve per grid interval, or per sub-step in a sub-stepped interval
     sub = be_sub.reshape(n_steps, mm).any(axis=1) if m > 0 else np.zeros(n_steps, dtype=bool)
     counts = np.where(sub, mm, 1)
     k_of = np.repeat(np.arange(n_steps), counts)
@@ -777,24 +801,60 @@ def _plan(owned: Sequence[Tuple[float, Optional[int]]], excitations: Sequence[Ex
     in_sub = np.repeat(sub, counts)
     end_sub = np.where(in_sub, k_of * mm + offset + 1, (k_of + 1) * mm)
     kinds = np.where(in_sub, np.where(be_sub[end_sub - 1], 1, 2), 0)
-    plan = _Plan(times=sub_time(end_sub).astype(float), kinds=kinds, on_grid=end_sub % mm == 0,
-                 overrides={}, corrections={}, grid_values=[], be_intervals=int(sub.sum()),
-                 inside=len({(i, owner) for i, owner in inside if owner is not None}))
+    step_kinds = [StepKind("trap", h)] + ([StepKind("be", dt), StepKind("trap", dt)] if m > 0 else [])
+    kind_ids = {(k.method, k.dt_s): q for q, k in enumerate(step_kinds)}
 
-    def point(i: int) -> Optional[int]:                   # the solve ending at sub-grid time i
+    def kind_id(method: str, length: float) -> int:
+        return kind_ids.setdefault((method, length), len(kind_ids))
+
+    def point(i: int) -> Optional[int]:              # the base solve ending at sub-grid time i
         if i == 0:
             return -1
         p = int(np.searchsorted(end_sub, i))
         return p if p < len(end_sub) and end_sub[p] == i else None
 
+    # split the sub-steps ending on a grid time at the jumps inside them
+    ins_pos: List[int] = []
+    ins_time: List[float] = []
+    ins_kind: List[int] = []
+    n_split = 0
+    for i in sorted(cuts):
+        p = point(i + 1)
+        times_in = sorted(set(cuts[i]))
+        n_split += len(times_in)
+        edges = [float(sub_time(i))] + times_in + [float(sub_time(i + 1))]
+        for q, (a, b) in enumerate(zip(edges, edges[1:])):
+            method = "be" if (q > 0 or first_be[i]) else "trap"
+            kid = kind_id(method, b - a)
+            if q < len(times_in):
+                ins_pos.append(p)
+                ins_time.append(b)
+                ins_kind.append(kid)
+            else:
+                kinds[p] = kid
+    for (method, length), q in kind_ids.items():
+        if q >= len(step_kinds):
+            step_kinds.append(StepKind(method, length))
+    ins = np.array(ins_pos, dtype=np.int64)
+
+    def final(p: int) -> int:                          # base solve index -> index after insertion
+        return p if p < 0 else p + int(np.searchsorted(ins, p, side="right"))
+
+    plan = _Plan(
+        times=np.insert(sub_time(end_sub).astype(float), ins, ins_time),
+        kinds=np.insert(kinds, ins, ins_kind),
+        on_grid=np.insert(end_sub % mm == 0, ins, False),
+        step_kinds=step_kinds, overrides={}, grid_values=[], be_intervals=int(sub.sum()),
+        inside=len({(i, owner) for i, owner in inside if owner is not None}), split=n_split,
+        start_jumps=start_jumps)
     for i, owner, t_j in snapped:
         p = point(i)
         if owner is not None and p is not None:
             value = float(excitations[owner].wave.at(np.array([t_j]))[0])
-            plan.overrides[(p, owner)] = value
+            plan.overrides[(final(p), owner)] = value
             if i % mm == 0:
                 plan.grid_values.append((i // mm, owner, value))
-    by_exc = {}
+    by_exc: Dict[int, List[float]] = {}
     for t_j, owner in owned:
         if owner is not None:
             by_exc.setdefault(owner, []).append(t_j)
@@ -802,18 +862,15 @@ def _plan(owned: Sequence[Tuple[float, Optional[int]]], excitations: Sequence[Ex
         p = point(i + 1)
         if owner is not None and p is not None:
             a, b = float(sub_time(i)), float(sub_time(i + 1))
-            end = plan.overrides.get((p, owner), float(excitations[owner].wave.at(np.array([b]))[0]))
-            mean = _mean(excitations[owner].wave, a, b, by_exc[owner])
-            plan.overrides[(p, owner)] = mean
-            if (i + 1) % mm == 0:
-                plan.corrections.setdefault(p, []).append((owner, end - mean))
+            plan.overrides[(final(p), owner)] = _mean(excitations[owner].wave, a, b, by_exc[owner])
     return plan
 
 
 def _mean(wave: Waveform, a: float, b: float, jumps: Sequence[float]) -> float:
     """Mean of ``wave`` over (a, b], cut at its jumps inside: per piece the trapezoid of its right
-    limit at the start and its (left-continuous) value at the end; exact for piecewise-linear
-    pieces."""
+    limit at the start and its (left-continuous) value at the end. Exact when each piece is linear;
+    a slope corner inside a piece (a PWL point, a ramp's end) is not cut, which costs O(dt²·Δslope)
+    of the mean."""
     pts = [a] + sorted(t for t in set(jumps) if a < t < b) + [b]
     total = 0.0
     for p, q in zip(pts, pts[1:]):

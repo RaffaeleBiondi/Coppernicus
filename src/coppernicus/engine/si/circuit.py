@@ -94,7 +94,7 @@ class Dc:
     def at(self, t_s) -> np.ndarray:
         return np.full(np.shape(t_s), float(self.level))
 
-    def jumps_s(self, stop_s: float) -> List[float]:
+    def jumps_s(self, stop_s: float, start_s: float = 0.0) -> List[float]:
         return []
 
     def problems(self) -> List[str]:
@@ -123,9 +123,9 @@ class Step:
             out[t > self.t0_s] = self.level1
         return out
 
-    def jumps_s(self, stop_s: float) -> List[float]:
+    def jumps_s(self, stop_s: float, start_s: float = 0.0) -> List[float]:
         jump = self.rise_s == 0.0 and self.level0 != self.level1
-        return _in_run([self.t0_s] if jump else [], stop_s)
+        return _in_run([self.t0_s] if jump else [], stop_s, start_s)
 
     def problems(self) -> List[str]:
         return (_finite_field(self.level0, "level0") + _finite_field(self.level1, "level1")
@@ -181,7 +181,7 @@ class Pulse:
             out[m] = hi + (lo - hi) * (flat[m] - e2[m]) / self.fall_s
         return out.reshape(t.shape)
 
-    def jumps_s(self, stop_s: float) -> List[float]:
+    def jumps_s(self, stop_s: float, start_s: float = 0.0) -> List[float]:
         if self.level1 == self.level2 or (self.rise_s > 0 and self.fall_s > 0):
             return []
         if self.period_s is None:
@@ -190,7 +190,7 @@ class Pulse:
             k = np.arange(max(0, int(math.ceil((stop_s - self.delay_s) / self.period_s)) + 1), dtype=float)
         e0, _, e2, _ = self._edges(self._start(k))
         times = (e0.tolist() if self.rise_s == 0 else []) + (e2.tolist() if self.fall_s == 0 else [])
-        return _in_run(times, stop_s)
+        return _in_run(times, stop_s, start_s)
 
     def problems(self) -> List[str]:
         out = (_finite_field(self.level1, "level1") + _finite_field(self.level2, "level2")
@@ -230,10 +230,10 @@ class Pwl:
         out[mid] = ls[i - 1] + (ls[i] - ls[i - 1]) * (flat[mid] - ts[i - 1]) / (ts[i] - ts[i - 1])
         return out.reshape(t.shape)
 
-    def jumps_s(self, stop_s: float) -> List[float]:
+    def jumps_s(self, stop_s: float, start_s: float = 0.0) -> List[float]:
         ts, ls = self.times_s, self.levels
         return _in_run([ts[k] for k in range(len(ts) - 1) if ts[k] == ts[k + 1] and ls[k] != ls[k + 1]],
-                       stop_s)
+                       stop_s, start_s)
 
     def problems(self) -> List[str]:
         ts, ls = self.times_s, self.levels
@@ -252,9 +252,10 @@ class Pwl:
 Waveform = Union[Dc, Step, Pulse, Pwl]
 
 
-def _in_run(times: Iterable[float], stop_s: float) -> List[float]:
-    """The times in [0, stop_s), sorted, without repeats."""
-    return sorted({float(t) for t in times if 0.0 <= t < stop_s})
+def _in_run(times: Iterable[float], stop_s: float, start_s: float = 0.0) -> List[float]:
+    """The times in [start_s, stop_s), sorted, without repeats (``start_s`` slightly below 0 lets the
+    engine take a jump that rounds just below t = 0 at t = 0)."""
+    return sorted({float(t) for t in times if start_s <= t < stop_s})
 
 
 def _as_waveform(wave) -> Waveform:

@@ -478,7 +478,7 @@ def test_step_rounding_just_below_a_grid_time_is_taken_there():
     c = Circuit(nodes=["a"], elements=[VoltageSource("V1", "a", "0", Step(0.25, 1.0, t0_s=t0)),
                                       Resistor("R1", "a", "0", 10.0)], probes=["a"])
     v = tr.simulate(c, step_s=h, stop_s=3502 * h).node_voltages_v["a"]
-    assert v[3500] == 0.25 and v[3501] == 1.0
+    assert v[3500] == pytest.approx(0.25, rel=1e-9) and v[3501] == pytest.approx(1.0, rel=1e-9)
 
 
 def rc_with_input(wave, h, stop):
@@ -519,8 +519,9 @@ def test_gate_style_rc_step_off_the_grid_is_second_order(offset):
 
 
 def test_sample_after_a_jump_in_the_last_sub_step_shows_the_new_level():
-    """Divider 1 Ω / 1 Ω, ideal 0 → 1 V step at (10 + 31/32)·h: the sample at 11·h is recorded with
-    the source's end value (exact on resistive paths), not the sub-step's mean (0.5 V)."""
+    """Divider 1 Ω / 1 Ω, ideal 0 → 1 V step at (10 + 31/32)·h: the last sub-step before 11·h is
+    split at the jump, so the sample at 11·h is an ordinary solve at the new level, not the
+    sub-step's mean (0.5 V)."""
     h = 1e-12
     c = Circuit(nodes=["a", "b"], elements=[
         VoltageSource("V1", "a", "0", Step(0.0, 1.0, t0_s=(10 + 31 / 32) * h)),
@@ -529,7 +530,7 @@ def test_sample_after_a_jump_in_the_last_sub_step_shows_the_new_level():
     assert np.allclose(res.node_voltages_v["a"][10:13], [0.0, 1.0, 1.0], rtol=0, atol=1e-12)
     assert np.allclose(res.node_voltages_v["b"][10:13], [0.0, 0.5, 0.5], rtol=0, atol=1e-12)
     assert np.allclose(res.source_currents_a["V1"][10:13], [0.0, -0.5, -0.5], rtol=0, atol=1e-12)
-    assert any("recorded sample(s) end a sub-step that holds a jump" in a for a in res.assumptions)
+    assert any("1 jump(s) fall inside the last sub-step" in a for a in res.assumptions)
 
 
 def test_current_source_report_matches_the_values_the_solves_used():
@@ -539,8 +540,58 @@ def test_current_source_report_matches_the_values_the_solves_used():
     c = Circuit(nodes=["a"], elements=[CurrentSource("I1", "0", "a", Step(0.0, 1.0, t0_s=0.35e-9)),
                                       Resistor("R1", "a", "0", 2.0)], probes=["a"])
     res = tr.simulate(c, step_s=h, stop_s=3502 * h)
-    assert list(res.node_voltages_v["a"][3500:3502]) == [0.0, 2.0]
-    assert list(res.source_currents_a["I1"][3500:3502]) == [0.0, 1.0]
+    assert np.allclose(res.node_voltages_v["a"][3500:3502], [0.0, 2.0], rtol=1e-9, atol=1e-9 * 2.0)
+    assert list(res.source_currents_a["I1"][3500:3502]) == [0.0, 1.0]     # waveform values, not solved
+
+
+def two_section_ladder(tau, wave):
+    """in -R- n1 -R- n2, a capacitor to ground at each node; R = 1 Ω, C = τ."""
+    return Circuit(nodes=["in", "n1", "n2"], elements=[
+        VoltageSource("V1", "in", "0", wave), Resistor("R1", "in", "n1", 1.0),
+        Capacitor("C1", "n1", "0", tau), Resistor("R2", "n1", "n2", 1.0),
+        Capacitor("C2", "n2", "0", tau)], probes=["n2"])
+
+
+def critically_damped_rlc(omega_h, h, wave):
+    """Series R-L-C, R = 2·sqrt(L/C) (critically damped: monotone step response), ω = omega_h/h."""
+    w, l_h = omega_h / h, 1e-9
+    c_f = 1.0 / (w * w * l_h)
+    return Circuit(nodes=["in", "a", "c"], elements=[
+        VoltageSource("V1", "in", "0", wave), Resistor("R1", "in", "a", 2.0 * math.sqrt(l_h / c_f)),
+        Inductor("L1", "a", "c", l_h), Capacitor("C1", "c", "0", c_f)], probes=["c"])
+
+
+@pytest.mark.parametrize("build", [
+    pytest.param(lambda h, w: two_section_ladder(h / 2, w), id="ladder-tau-h/2"),
+    pytest.param(lambda h, w: two_section_ladder(h, w), id="ladder-tau-h"),
+    pytest.param(lambda h, w: two_section_ladder(10 * h, w), id="ladder-tau-10h"),
+    pytest.param(lambda h, w: critically_damped_rlc(0.1, h, w), id="rlc-wh-0.1"),
+    pytest.param(lambda h, w: critically_damped_rlc(0.8, h, w), id="rlc-wh-0.8")])
+def test_no_recorded_sample_leaves_the_levels_after_a_jump_in_the_last_sub_step(build):
+    """A node behind two reactive elements (far node of a 2-section RC ladder; the capacitor of a
+    critically damped R-L-C) has a monotone exact step response. With the jump inside the last
+    sub-step before a grid time (where the recorded sample is the jump's own solve), rising 0 → 1 V
+    and falling 1 → 0 V, every recorded sample stays within [0, 1] V: the split sub-step adds no
+    undershoot or overshoot."""
+    h = 1e-12
+    for f in (15.05 / 16, 15.5 / 16, 15.95 / 16):
+        for before, after in ((0.0, 1.0), (1.0, 0.0)):
+            res = tr.simulate(build(h, Step(before, after, t0_s=(50 + f) * h)), step_s=h, stop_s=400 * h)
+            assert any("1 jump(s) fall inside the last sub-step" in a for a in res.assumptions)
+            v = next(iter(res.node_voltages_v.values()))
+            assert v.min() >= -1e-9 and v.max() <= 1.0 + 1e-9, (f, before, v.min(), v.max())
+
+
+def test_jump_rounding_just_below_t0_keeps_its_edge():
+    """A step at t0 = −1e-25 s (a computed delay that rounds below 0) is taken at t = 0: the run
+    equals the step at t = 0 and is not warned as a source changing before t = 0."""
+    early = rc_driven(Step(0.0, RC_V, t0_s=-1e-25), 5e-12, 1e-10)
+    at_zero = rc_driven(Step(0.0, RC_V, t0_s=0.0), 5e-12, 1e-10)
+    assert np.allclose(early.node_voltages_v["out"], at_zero.node_voltages_v["out"], rtol=1e-9,
+                       atol=1e-9 * RC_V)
+    assert early.node_voltages_v["out"][0] == pytest.approx(0.0, abs=1e-9 * RC_V)
+    assert not any("changes before t = 0" in w for w in early.warnings)
+    assert any("before t = 0 taken at t = 0" in a for a in early.assumptions)
 
 
 @pytest.mark.parametrize("offset", [0.35, 31 / 32])
