@@ -106,6 +106,8 @@ class Component:
     manufacturer: str | None = None
     package: PackageRlc | None = None
     pins: list[Pin] = field(default_factory=list)
+    # [Package Model] (spec 7.2): names a [Define Package Model], possibly in a .pkg next to the .ibs.
+    # Resolving it is the consumer's job; its precedence is [Package Model] > [Pin] R/L/C > [Package].
     package_model_name: str | None = None
     line: int | None = None
 
@@ -148,9 +150,12 @@ class IVTable:
 class Waveform:
     """One [Rising Waveform] or [Falling Waveform] table (section 6.1) with its fixture.
 
-    The fixture fields are ``None`` when the file does not give them; the specification then
-    defaults them to zero. ``v_fixture_min_v`` / ``v_fixture_max_v`` may be present on one table of
-    a pair only. The table includes C_comp and excludes the package (unless ``*_dut`` are given)."""
+    ``r_fixture_ohm`` and ``v_fixture_v`` are required by the specification (6.1) and by the parser
+    (a table without them is an error). The optional ``c_fixture_f``, ``l_fixture_h`` and the
+    ``*_dut`` fields are ``None`` when the file does not give them; the specification then defaults
+    them to zero (the consumer applies it and records the assumption). ``v_fixture_min_v`` /
+    ``v_fixture_max_v`` may be present on one table of a pair only. The table includes C_comp and
+    excludes the package (unless ``*_dut`` are given)."""
 
     edge: str  # "rising" | "falling"
     time_s: np.ndarray
@@ -186,7 +191,9 @@ class Model:
 
     ``unsupported`` lists, in words, why this model cannot be simulated in 0.6 (e.g. it uses
     [Add Submodel], or is a Series model); an empty list means every keyword of the model that
-    matters was understood. Keywords that were ignored are in the file's ``diagnostics``.
+    matters was understood (a model that uses [Add Submodel], [Rgnd], [Rpower], [Rac], [Cac],
+    [Receiver Thresholds], [External Reference], a Series, ECL or differential type ... is listed here).
+    Keywords that were ignored are in the file's ``diagnostics``.
     The C_comp / C_comp_* pair: both may be present (section 6.1 permits it); both are stored and
     an ``info`` diagnostic is listed. A simulator must never use C_comp together with the C_comp_*
     values (section 6.1): the consumer chooses one.
@@ -240,6 +247,7 @@ class PackageMatrix:
     kind: str  # "full" | "banded" | "sparse"
     bandwidth: int | None
     entries: dict[tuple[str, str], float]
+    unit: str = ""  # "ohm" | "H" | "F": the unit of every entry (``value`` is in it)
     line: int | None = None
 
     def value(self, pin_a: str, pin_b: str) -> float:
@@ -258,8 +266,10 @@ class PackageMatrix:
 
 @dataclass
 class PackageModel:
-    """[Define Package Model] ... [End Package Model] (section 7). ``resistance`` is ``None``
-    when the keyword is absent (the specification: all zero)."""
+    """[Define Package Model] ... [End Package Model] (section 7). ``resistance_ohm`` is
+    ``None`` when the keyword is absent (the specification: all zero; an ``info`` diagnostic says so).
+    ``inductance_h`` and ``capacitance_f`` are required (a missing one is an error) unless
+    [Number Of Sections] is used, which makes the package unsupported in 0.6."""
 
     name: str
     manufacturer: str | None = None
@@ -267,9 +277,11 @@ class PackageModel:
     description: str | None = None
     number_of_pins: int | None = None
     pin_numbers: list[str] = field(default_factory=list)
-    resistance: PackageMatrix | None = None
-    inductance: PackageMatrix | None = None
-    capacitance: PackageMatrix | None = None
+    resistance_ohm: PackageMatrix | None = None
+    inductance_h: PackageMatrix | None = None
+    capacitance_f: PackageMatrix | None = None
+    unsupported: list[str] = field(default_factory=list)  # why 0.6 cannot use it (e.g. multi-section stubs)
+    diagnostics: list[Diagnostic] = field(default_factory=list)
     line: int | None = None
 
 

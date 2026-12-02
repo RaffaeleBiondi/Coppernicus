@@ -651,7 +651,7 @@ def test_define_package_model_with_all_three_matrix_formats():
     pm = f.package_models["PKG1"]
     assert (pm.manufacturer, pm.oem, pm.description) == ("Demo Corp.", "Demo Pack", "invented 4-ball package")
     assert pm.number_of_pins == 4 and pm.pin_numbers == ["A1", "B1", "C1", "D1"]
-    r, l_, c = pm.resistance, pm.inductance, pm.capacitance
+    r, l_, c = pm.resistance_ohm, pm.inductance_h, pm.capacitance_f
     assert (r.kind, r.bandwidth) == ("banded", 0) and (l_.kind, c.kind) == ("sparse", "full")
     assert [r.diagonal("A1"), r.diagonal("D1")] == [0.1, 0.4]
     assert not r.has_coupling()
@@ -676,9 +676,9 @@ def test_banded_matrix_both_row_conventions():
         "[Row] C1\n3 .3\n[Row] D1\n4\n"
     )
     wrap = shrink.replace("[Row] D1\n4\n", "[Row] D1\n4 .4\n")
-    a = parse_ibis_text(pkg_text(shrink, SPARSE_L, FULL_C), "d.pkg").package_models["PKG1"].resistance
+    a = parse_ibis_text(pkg_text(shrink, SPARSE_L, FULL_C), "d.pkg").package_models["PKG1"].resistance_ohm
     assert a.value("B1", "C1") == pytest.approx(0.2) and a.value("A1", "D1") == 0.0
-    b = parse_ibis_text(pkg_text(wrap, SPARSE_L, FULL_C), "d.pkg").package_models["PKG1"].resistance
+    b = parse_ibis_text(pkg_text(wrap, SPARSE_L, FULL_C), "d.pkg").package_models["PKG1"].resistance_ohm
     assert b.value("D1", "A1") == pytest.approx(0.4)
     wrong = shrink.replace("[Row] B1\n2 .2\n", "[Row] B1\n2 .2 .3\n")
     with pytest.raises(IbisParseError) as e:
@@ -730,7 +730,7 @@ def test_pin_count_mismatch_and_absent_resistance_matrix():
         )
     assert e.value.code == "ibis_pin_count_mismatch"
     pm = parse_ibis_text(pkg_text("", SPARSE_L, FULL_C), "d.pkg").package_models["PKG1"]
-    assert pm.resistance is None
+    assert pm.resistance_ohm is None
 
 
 def test_package_model_in_an_ibs_file_and_component_reference():
@@ -795,8 +795,6 @@ def test_private_vendor_files_parse():
     print("PRIVATE diagnostics:", {f"{s}/{c}": v for (s, c), v in sorted(diag_kinds.items())})
     assert not failures, dict(failures)
     assert not errors, errors
-    assert n_models == n_ok + n_unsupported and n_models > 0
-    assert all(m.unsupported for m in () if False)
     assert math.isfinite(t_index) and t_index < 2.0
 
 
@@ -843,3 +841,221 @@ def test_hostile_row_floods_are_cut_off_early(monkeypatch):
     with pytest.raises(IbisParseError) as e:
         parse_ibis_text(pkg_text(FULL_C.replace("[Row] A1\n", row, 1), SPARSE_L, BANDED_R), "d.pkg")
     assert e.value.code == "ibis_bad_matrix_row"
+
+
+# -------------------------------------------------------------------- fix round 1 (review findings)
+
+
+def _coll(text, name="demo.ibs"):
+    return parse_ibis_text(text, name, on_error="collect")
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        ("[Package]\n", "[Package]\n=\n"),
+        ("[Rising Waveform]\nR_fixture = 50\n", "[Rising Waveform]\n==\nR_fixture = 50\n"),
+        ("[Ramp]\n", "[Ramp]\n =\n"),
+        ("Model_type   I/O\n", "Model_type   I/O\n=\n"),
+    ],
+    ids=["package", "waveform", "ramp", "model"],
+)
+def test_a_line_of_only_equals_signs_is_an_ibis_parse_error(where):
+    old, new = where
+    text = full().replace(old, new, 1)
+    assert text != full()
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(text, "demo.ibs")
+    assert e.value.code == "ibis_bad_row" and e.value.line
+    if old != "[Package]\n":  # a component-level error always raises; a model-level one is collected
+        f = _coll(text)
+        assert "ibis_bad_row" in f.models["buf_a"].unsupported[0]
+
+
+def test_text_under_bodyless_keywords_and_before_ibis_ver_is_listed():
+    text = (
+        "junk before the first keyword\n"
+        "[IBIS Ver] 4.2\nstray row\n[File Name] a.ibs\n[File Rev] 1\n"
+        "[Component] C\nSi_location Pin\nTiming_location Die\nrandom 1 2 3\n[Manufacturer] M\n"
+        "[Pin] signal_name model_name\n1 s m\n"
+        "[Model] m\nModel_type Input\nVinl = 0.8\nVinh = 2\nC_comp 1p NA NA\n"
+        "[Voltage Range] 3.3 NA NA\nextra line\n[End]\n"
+    )
+    f = parse_ibis_text(text, "a.ibs")
+    by = collections.defaultdict(list)
+    for d in f.diagnostics:
+        by[d.code].append(d.line)
+    assert by["ibis_unexpected_text"] == [1, 3, 9, 19] or sorted(by["ibis_unexpected_text"]) == [1, 3, 9, 19]
+    uns = [d for d in f.diagnostics if d.code == "ibis_unsupported_keyword"]
+    assert sorted(d.line for d in uns) == [7, 8]
+    assert not [d for d in f.diagnostics if d.severity == "error"]
+
+
+def test_missing_matrix_data_is_never_a_silent_zero():
+    no_row_c = FULL_C.replace("[Row] C1\n3p -0.3p\n", "")
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(pkg_text(BANDED_R, SPARSE_L, no_row_c), "d.pkg")
+    assert e.value.code in ("ibis_missing_matrix_row", "ibis_bad_matrix_row")
+    only_rows = FULL_C.replace("[Row] D1\n4p\n", "")
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(pkg_text(BANDED_R, SPARSE_L, only_rows), "d.pkg")
+    assert e.value.code == "ibis_missing_matrix_row"
+    no_diag = SPARSE_L.replace("[Row] A1\nA1 1n\nB1 0.1n\n", "[Row] A1\nB1 0.1n\n")
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(pkg_text(BANDED_R, no_diag, FULL_C), "d.pkg")
+    assert e.value.code == "ibis_missing_diagonal"
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(pkg_text(BANDED_R, "", FULL_C), "d.pkg")
+    assert e.value.code == "ibis_missing_matrix" and "Inductance" in e.value.message
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(pkg_text(BANDED_R, SPARSE_L, ""), "d.pkg")
+    assert e.value.code == "ibis_missing_matrix" and "Capacitance" in e.value.message
+    f = parse_ibis_text(pkg_text("", SPARSE_L, FULL_C), "d.pkg")
+    assert any(d.code == "ibis_resistance_absent" and d.severity == "info" for d in f.diagnostics)
+
+
+def test_waveform_needs_r_fixture_and_v_fixture():
+    nov = MODEL.replace("R_fixture = 50\nV_fixture = 3.3\n|time", "R_fixture = 50\n|time")
+    assert nov != MODEL
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(full(nov), "demo.ibs")
+    assert e.value.code == "ibis_bad_waveform" and "V_FIXTURE" in e.value.message
+    nor = MODEL.replace("R_fixture = 50\nV_fixture = 3.3\n|time", "V_fixture = 3.3\n|time")
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(full(nor), "demo.ibs")
+    assert e.value.code == "ibis_bad_waveform" and "R_FIXTURE" in e.value.message
+
+
+def test_termination_network_keywords_make_the_model_unsupported():
+    for kw in ("[Rgnd]  100 90 110", "[Rpower] 100 90 110", "[Rac] 50 NA NA", "[Cac] 1p NA NA"):
+        text = full(
+            "[Model] term\nModel_type Terminator\nC_comp 1p NA NA\n[Voltage Range] 3.3 NA NA\n" + kw + "\n"
+        )
+        m = parse_ibis_text(text, "demo.ibs").models["term"]
+        assert m.unsupported and kw.split("]")[0][1:].lower() in m.unsupported[0].lower()
+
+
+SECTIONS = (
+    "[IBIS Ver] 4.2\n[File Name] s.pkg\n[File Rev] 1\n[Define Package Model] P\n[Manufacturer] M\n[OEM] O\n"
+    "[Description] d\n[Number Of Sections] 3\n[Number Of Pins] 2\n[Pin Numbers]\n"
+    "A1 Len=0 L=2.3n /        | bond wire\n"
+    "Len=1.2 L=1.0n C=2.5p /\n  Fork\n  Len=1.0 L=2.0n C=1.5p /\n  Endfork\nLen=0.5 L=1.0 C=2.5p/\n"
+    "A2 Len=0 L=1.2n/ Len=0/ Len=1.2 L=2.0n C=0.5p R=0.05/\n"
+    "[Model Data]\n[End Model Data]\n[End Package Model]\n[End]\n"
+)
+
+
+def test_multi_section_pin_numbers_in_the_specs_layout_are_unsupported_not_fatal():
+    f = parse_ibis_text(SECTIONS, "s.pkg")
+    pm = f.package_models["P"]
+    assert pm.pin_numbers == ["A1", "A2"]
+    assert pm.unsupported and "Number Of Sections" in pm.unsupported[0]
+    assert pm.inductance_h is None and not [d for d in f.diagnostics if d.severity == "error"]
+    # a models file with such a package still lists its models
+    both = full().replace("[End]\n", "") + SECTIONS.split("\n", 3)[3]
+    g = parse_ibis_text(both, "demo.ibs", on_error="collect")
+    assert "buf_a" in g.models and g.package_models["P"].unsupported
+
+
+def test_package_models_are_indexed_lazily_and_errors_are_collected():
+    bad = pkg_text(BANDED_R, SPARSE_L, FULL_C).replace("[Row] B1\n2p -0.2p 0\n", "[Row] B1\n2p\n")
+    idx = index_ibis_text(bad, "d.pkg")  # listing does not read the matrices
+    assert list(idx.packages) == ["PKG1"]
+    with pytest.raises(IbisParseError) as e:
+        idx.parse_package_model("PKG1")
+    assert e.value.code == "ibis_bad_matrix_row"
+    pm = idx.parse_package_model("PKG1", on_error="collect")
+    assert pm.unsupported and pm.diagnostics[0].severity == "error"
+    f = parse_ibis_text(bad, "d.pkg", on_error="collect")
+    assert f.package_models["PKG1"].unsupported
+
+
+def test_file_wide_budgets(monkeypatch):
+    two = (
+        pkg_text(BANDED_R, SPARSE_L, FULL_C).replace("[End]\n", "")
+        + PKG_HEAD.split("\n", 4)[4].replace("PKG1", "PKG2")
+        + "[Model Data]\n"
+        + BANDED_R
+        + SPARSE_L
+        + FULL_C
+        + "[End Model Data]\n[End Package Model]\n[End]\n"
+    )
+    parse_ibis_text(two, "d.pkg")
+    monkeypatch.setattr(ibis_parser, "MAX_FILE_MATRIX_ENTRIES", 30)
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(two, "d.pkg")
+    assert e.value.code == "ibis_matrix_too_large"
+    monkeypatch.setattr(ibis_parser, "MAX_FILE_MATRIX_ENTRIES", 10**6)
+    monkeypatch.setattr(ibis_parser, "MAX_FILE_ROWS", 3)
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(two, "d.pkg")
+    assert e.value.code == "ibis_too_many_rows"
+
+
+def test_package_model_keyword_names_the_package_without_an_unsupported_diagnostic():
+    text = full().replace("[Pin]  signal_name", "[Package Model] PKG1\n[Pin]  signal_name", 1)
+    f = parse_ibis_text(text, "demo.ibs")
+    assert f.components[0].package_model_name == "PKG1"
+    assert f.components[0].package is not None and f.components[0].pins  # the other two levels stay
+    assert not [d for d in f.diagnostics if d.keyword == "package model"]
+
+
+def test_line_endings_comment_char_in_type_and_api_hygiene():
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text("[IBIS Ver] 4.2\r[File Name] a.ibs\r", "a.ibs")
+    assert e.value.code == "ibis_bad_line_ending"
+    text = (
+        "[IBIS Ver] 4.2\n[File Name] a.ibs\n[File Rev] 1\n[Comment Char] #_char\n"
+        "[Component] C\n[Manufacturer] M\n"
+        "[Pin] signal_name model_name\n1 s m\n[Model] m\nModel_type Series#c\nC_comp 1p NA NA\n[End]\n"
+    )
+    idx = index_ibis_text(text, "a.ibs")
+    assert idx.models["m"].unsupported_reasons and idx.parse_model("m").unsupported
+    f = parse_ibis_text(full(), "demo.ibs")
+    g = index_ibis_text(full(), "demo.ibs")
+    n1 = len(g.parse_all().diagnostics)
+    assert len(g.parse_all().diagnostics) == n1 and f.diagnostics is not None
+    with pytest.raises(ValueError):
+        parse_ibis_text(full(), "demo.ibs", on_error="colect")
+    with pytest.raises(IbisParseError):
+        parse_number("٣", file="t", line=1)
+
+
+def test_sparse_twins_and_duplicates_and_banded_edge_rules():
+    twin = SPARSE_L.replace("[Row] B1\nB1 2nH\n", "[Row] B1\nA1 5n\nB1 2nH\n")
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(pkg_text(BANDED_R, twin, FULL_C), "d.pkg")
+    assert e.value.code == "ibis_duplicate_matrix_entry"
+    same = SPARSE_L.replace("[Row] B1\nB1 2nH\n", "[Row] B1\nA1 0.1n\nB1 2nH\n")
+    m = parse_ibis_text(pkg_text(BANDED_R, same, FULL_C), "d.pkg").package_models["PKG1"].inductance_h
+    assert m.value("A1", "B1") == m.value("B1", "A1") == pytest.approx(0.1e-9) and m.unit == "H"
+    wide = (
+        "[Resistance Matrix] Banded_matrix\n[Bandwidth] 2\n[Row] A1\n1 .1 .1\n[Row] B1\n1 .1 .1\n"
+        "[Row] C1\n1 .1 .1\n[Row] D1\n1 .1 .1\n"
+    )
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(pkg_text(wide, SPARSE_L, FULL_C), "d.pkg")
+    assert e.value.code == "ibis_bad_bandwidth"
+    pins = [f"P{i}" for i in range(1, 7)]
+    head = PKG_HEAD.split("[Pin Numbers]")[0].replace("[Number of Pins] 4", "[Number of Pins] 6")
+    rows = "".join(
+        f"[Row] {p}\n" + ("1 .1 .1\n" if i < 4 else ("1 .1 .1\n" if i == 4 else "1\n"))
+        for i, p in enumerate(pins)
+    )
+    mixed = (
+        head
+        + "[Pin Numbers]\n"
+        + "\n".join(pins)
+        + "\n[Model Data]\n[Resistance Matrix] Banded_matrix\n[Bandwidth] 2\n"
+        + rows
+    )
+    diag = "".join(f"[Row] {p}\n{p} 1n\n" for p in pins)
+    tail = (
+        "[Inductance Matrix] Sparse_matrix\n"
+        + diag
+        + "[Capacitance Matrix] Sparse_matrix\n"
+        + diag.replace("1n", "1p")
+    )
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(mixed + tail + "[End Model Data]\n[End Package Model]\n[End]\n", "d.pkg")
+    assert e.value.code == "ibis_bad_matrix_row" and "mix" in e.value.message

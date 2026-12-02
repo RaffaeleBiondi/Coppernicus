@@ -38,7 +38,7 @@ the file name (not its folder) and the 1-based line.
 Index and lazy models: :func:`index_ibis_text` / :func:`index_ibis_file` read the file once as
 bytes, find the keyword lines with one regular expression, parse the header, components, model
 selectors and package models (small) and only *index* each [Model] by byte offsets; its tables
-are parsed by :meth:`IbisIndex.parse_model` when asked. Listing the models of a 6 MB file takes
+are parsed by :meth:`IbisIndex.parse_model` when asked. Listing the models of a large file takes
 tens of milliseconds. :func:`parse_ibis_text` / :func:`parse_ibis_file` (and the .pkg twins,
 the grammar is the same) are index + every model.
 
@@ -82,12 +82,15 @@ from .model import (
 
 # ------------------------------------------------------------------------------------ limits
 
-MAX_FILE_BYTES = 64 * 1024 * 1024  # own: the largest vendor file seen is 6 MB
+MAX_FILE_BYTES = 64 * 1024 * 1024  # own
 MAX_LINE_CHARS = 1024  # spec 3.2 rule 4
 MAX_IV_ROWS = 100  # spec 6.1 [Pullup] ... (at least 2, at most 100)
 MIN_TABLE_ROWS = 2  # spec 6.1 (I-V and waveform tables)
 MAX_WAVEFORM_ROWS = 1000  # spec 6.1 [Rising Waveform]
 MAX_WAVEFORMS_PER_MODEL = 100  # spec 6.1 [Rising Waveform]: per model, rising and falling together
+MAX_FILE_ROWS = (
+    2_000_000  # own: non-blank body lines read in one pass over a file (index; one model; one package)
+)
 MAX_BODY_LINES = 2_000_000  # own: non-blank lines under one keyword (matrix rows may be long)
 MAX_PIN_ROWS = 100_000  # own: [Pin] rows per component
 MAX_KEYWORD_LINES = 500_000  # own
@@ -96,7 +99,8 @@ MAX_COMPONENTS = 1_000  # own
 MAX_SELECTOR_ENTRIES = 10_000  # own
 MAX_MODEL_SPEC_ROWS = 1_000  # own
 MAX_MATRIX_PINS = 5_000  # own: pins of one package model
-MAX_MATRIX_ENTRIES = 2_000_000  # own: stored entries of one matrix (upper triangle)
+MAX_MATRIX_ENTRIES = 500_000  # own: stored entries of one matrix (upper triangle)
+MAX_FILE_MATRIX_ENTRIES = 1_000_000  # own: stored matrix entries of all package models of a file
 MAX_INFO_CHARS = 64 * 1024  # own: free-text keywords are kept up to this
 MAX_NAME_CHARS = 256  # own hard cap; the spec's 40 (20 for pins) is only a warning
 SPEC_NAME_CHARS = 40
@@ -106,13 +110,17 @@ MAX_DIAGNOSTICS_PER_CODE = 200  # own: a repetitive diagnostic is summarised aft
 
 _COMMENT_CHARS = set("!\"#$%&'()*,:;<>?@\\^`{|}~")
 _SCALE = {"T": 12, "G": 9, "M": 6, "k": 3, "m": -3, "u": -6, "n": -9, "p": -12, "f": -15}  # powers of ten
-_NUM_RE = re.compile(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d{1,4})?)([A-Za-z]{0,16})")
+_NUM_RE = re.compile(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d{1,4})?)([A-Za-z]{0,16})", re.ASCII)
 _KW_RE = re.compile(rb"^\[([^\]\r\n]{0,80})\]([^\r\n]*)", re.M)
 _LONG_LINE_RE = re.compile(rb"^[^\r\n]{%d}" % (MAX_LINE_CHARS + 1), re.M)  # anchored: linear time
 _NUL_RE = re.compile(rb"\x00")
 _CTRL_RE = re.compile(rb"[\x01-\x08\x0b\x0c\x0e-\x1f]")
+_BAD_BYTES = {
+    "ibis_control_char": bytes([1, 2, 3, 4, 5, 6, 7, 8, 11, 12, *range(14, 32)]),
+    "ibis_non_ascii": bytes(range(0x7F, 0x100)),
+}
+_LONE_CR_RE = re.compile(rb"\r(?!\n)")
 _NON_ASCII_RE = re.compile(rb"[\x7f-\xff]")
-_MODEL_TYPE_RE = re.compile(rb"^[ \t]*Model_type[ \t=]+([^\s|]+)", re.M | re.I)
 _VER_RE = re.compile(r"^\d+\.\d+$")
 
 
@@ -193,6 +201,7 @@ class _Source:
         self.data = data
         self.file = file
         self.kws = kws
+        self.rows_left = MAX_FILE_ROWS
 
     def end_of(self, i: int) -> int:
         return self.kws[i + 1].start if i + 1 < len(self.kws) else len(self.data)
@@ -201,27 +210,81 @@ class _Source:
         kw = self.kws[i]
         return _strip_comment(kw.arg_raw, kw.cc_before).strip()
 
-    def body(self, i: int, limit: int | None = None) -> list[tuple[int, str]]:
-        """The non-blank body lines of keyword ``i``, comments removed, as (line number, text).
-        More than ``limit`` (default ``MAX_BODY_LINES``) of them is ``ibis_too_many_rows``: read
-        lazily, so a hostile file cannot make this build a huge list first."""
+    def reset_budget(self) -> None:
+        """A new pass over the file (index, one model, one package model) gets a fresh row budget."""
+        self.rows_left = MAX_FILE_ROWS
+
+    def _lines(self, i: int):
         kw = self.kws[i]
-        limit = MAX_BODY_LINES if limit is None else limit
         text = self.data[kw.body_start : self.end_of(i)].decode("latin-1")
-        out: list[tuple[int, str]] = []
         for k, raw in enumerate(io.StringIO(text, newline="")):
             s = _strip_comment(raw.rstrip("\r\n"), kw.cc_after).strip()
             if s:
-                if len(out) >= limit:
-                    raise _err(
-                        "ibis_too_many_rows",
-                        f"[{kw.name}] has more than {limit} rows",
-                        self.file,
-                        kw.line,
-                        kw.name,
-                    )
-                out.append((kw.line + 1 + k, s))
+                yield kw.line + 1 + k, s
+
+    def body(self, i: int, limit: int | None = None) -> list[tuple[int, str]]:
+        """The non-blank body lines of keyword ``i``, comments removed, as (line number, text).
+        More than ``limit`` (default ``MAX_BODY_LINES``) of them, or more than the pass's file-wide
+        row budget (``MAX_FILE_ROWS``), is ``ibis_too_many_rows``: read lazily, so a hostile file
+        cannot make this build a huge list first."""
+        kw = self.kws[i]
+        limit = MAX_BODY_LINES if limit is None else limit
+        out: list[tuple[int, str]] = []
+        for item in self._lines(i):
+            if len(out) >= limit or self.rows_left <= 0:
+                what = (
+                    f"more than {limit} rows"
+                    if len(out) >= limit
+                    else f"the file's {MAX_FILE_ROWS} row budget"
+                )
+                raise _err("ibis_too_many_rows", f"[{kw.name}]: {what}", self.file, kw.line, kw.name)
+            self.rows_left -= 1
+            out.append(item)
         return out
+
+    def peek(self, i: int, n: int) -> list[tuple[int, str]]:
+        """At most the first ``n`` non-blank body lines (for keywords whose body should be empty)."""
+        out: list[tuple[int, str]] = []
+        for item in self._lines(i):
+            out.append(item)
+            if len(out) >= n:
+                break
+        return out
+
+    def stray(self, i: int, diags: list[Diagnostic], *, known: tuple[str, ...] = ()) -> None:
+        """A keyword that takes no body: list any body text as a diagnostic, never drop it silently.
+        ``known`` are sub-parameter names of the specification that 0.6 does not read."""
+        kw = self.kws[i]
+        for line, text in self.peek(i, 16):
+            word = text.replace("=", " ").split()[0].lower() if text.replace("=", " ").split() else ""
+            if word in known:
+                _note(
+                    diags,
+                    "unsupported",
+                    "ibis_unsupported_keyword",
+                    f"sub-parameter {word} of [{kw.name}] is unsupported in 0.6 and ignored",
+                    self.file,
+                    line,
+                    kw.name,
+                )
+            else:
+                _note(
+                    diags,
+                    "warning",
+                    "ibis_unexpected_text",
+                    f"text under [{kw.name}] is not read (it takes no body)",
+                    self.file,
+                    line,
+                    kw.name,
+                )
+
+
+def _tok(text: str, file: str, line: int, keyword: str) -> list[str]:
+    """Tokens of a sub-parameter line (``=`` is whitespace); a line of only ``=`` is a bad row."""
+    tok = text.replace("=", " ").split()
+    if not tok:
+        raise _err("ibis_bad_row", "line without a name or value", file, line, keyword)
+    return tok
 
 
 def _line_of(data: bytes, offset: int) -> int:
@@ -235,6 +298,14 @@ def _scan(data: bytes, file: str, diags: list[Diagnostic]) -> list[_Kw]:
         )
     if _NUL_RE.search(data):
         raise _err("ibis_binary_input", "NUL byte: not a text file", file, None)
+    m = _LONE_CR_RE.search(data)
+    if m:
+        raise _err(
+            "ibis_bad_line_ending",
+            "a carriage return not followed by a line feed (spec 3.2 rule 4)",
+            file,
+            _line_of(data, m.start()),
+        )
     m = _LONG_LINE_RE.search(data)
     if m:
         raise _err(
@@ -249,7 +320,7 @@ def _scan(data: bytes, file: str, diags: list[Diagnostic]) -> list[_Kw]:
     ):
         m = rx.search(data)
         if m:
-            n = len(rx.findall(data))
+            n = len(data) - len(data.translate(None, _BAD_BYTES[code]))
             diags.append(
                 Diagnostic(
                     "warning",
@@ -336,8 +407,18 @@ _MODEL_HANDLED = {
     "rising waveform",
     "falling waveform",
 }
-# model-level keywords whose absence of support changes the buffer's physics: the model is unsupported
+# Model-level keywords whose absence of support changes what the buffer is: the model is listed
+# unsupported. [Rgnd] [Rpower] [Rac] [Cac] are the termination network itself; [Receiver Thresholds]
+# and [External Reference] replace the Vinl/Vinh decision levels. Left as diagnostics only (they
+# refine, they do not define, the buffer): [Initial Delay], [ISSO PD]/[ISSO PU], [TTgnd]/[TTpower],
+# [GND Pulse Table]/[POWER Pulse Table].
 _MODEL_BLOCKING = {
+    "rgnd",
+    "rpower",
+    "rac",
+    "cac",
+    "receiver thresholds",
+    "external reference",
     "add submodel",
     "driver schedule",
     "composite current",
@@ -404,11 +485,13 @@ _OUTPUT_TYPES = {
         "I/O_open_source",
     )
 }
+_SECTION_LINE_RE = re.compile(r"(len\s*=|fork\b|endfork\b)", re.I)
 _MATRIX_KW = {
-    "resistance matrix": "resistance",
-    "inductance matrix": "inductance",
-    "capacitance matrix": "capacitance",
+    "resistance matrix": "resistance_ohm",
+    "inductance matrix": "inductance_h",
+    "capacitance matrix": "capacitance_f",
 }
+_MATRIX_UNIT = {"resistance_ohm": "ohm", "inductance_h": "H", "capacitance_f": "F"}
 _MATRIX_KINDS = {"full_matrix": "full", "banded_matrix": "banded", "sparse_matrix": "sparse"}
 _PKG_KW = {
     "oem",
@@ -524,10 +607,34 @@ class ModelRef:
     unsupported_reasons: list[str] = field(default_factory=list)
 
 
+@dataclass
+class PackageRef:
+    """A [Define Package Model] found by the index (its matrices are parsed on demand)."""
+
+    name: str
+    line: int
+    first_kw: int
+    last_kw: int  # exclusive
+
+
+def _guard(fn, *args):
+    """Run a parse step; any exception that is not an IbisParseError (a bug, or a shape of hostile
+    input nobody foresaw) is reported as ``ibis_internal`` so callers see one exception type."""
+    try:
+        return fn(*args)
+    except IbisParseError:
+        raise
+    except (IndexError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, MemoryError) as e:
+        src = args[0]
+        raise _err("ibis_internal", f"unexpected {type(e).__name__} while parsing", src.file, None) from e
+
+
 class IbisIndex:
-    """Header, components, selectors and package models parsed; each [Model] indexed, parsed on
-    demand. ``diagnostics`` holds what the index found (unsupported keywords with their line,
-    warnings); ``parse_model`` adds the model's own to ``Model.diagnostics``."""
+    """Header, components and model selectors parsed; each [Model] and each [Define Package Model]
+    indexed (``models``, ``packages``) and parsed on demand by ``parse_model`` /
+    ``parse_package_model``. ``diagnostics`` holds what the index found (unsupported keywords with
+    their line, warnings); the on-demand parsers add their own to ``Model.diagnostics`` /
+    ``PackageModel.diagnostics``."""
 
     def __init__(self, src: _Source, header: IbisHeader):
         self._src = src
@@ -535,37 +642,72 @@ class IbisIndex:
         self.header = header
         self.components: list[Component] = []
         self.model_selectors: dict[str, ModelSelector] = {}
-        self.package_models: dict[str, PackageModel] = {}
         self.models: dict[str, ModelRef] = {}
+        self.packages: dict[str, PackageRef] = {}
         self.diagnostics: list[Diagnostic] = []
+
+    @staticmethod
+    def _check_mode(on_error: str) -> None:
+        if on_error not in ("raise", "collect"):
+            raise ValueError("on_error must be 'raise' or 'collect'")
 
     def parse_model(self, name: str, *, on_error: str = "raise") -> Model:
         """Parse one model's tables. ``on_error="collect"`` returns a stub listed as unsupported
         (with the error as the reason, and an ``error`` diagnostic in the file) instead of raising."""
+        self._check_mode(on_error)
         ref = self.models[name]
         try:
-            return _parse_model(self._src, ref)
+            return _guard(_parse_model, self._src, ref)
         except IbisParseError as e:
             if on_error != "collect":
                 raise
-            self.diagnostics.append(Diagnostic("error", e.code, e.message, e.file, e.line, e.keyword))
-            return Model(name, model_type="unknown", unsupported=[f"{e.code}: {e.message}"], line=ref.line)
+            diag = Diagnostic("error", e.code, e.message, e.file, e.line, e.keyword)
+            return Model(
+                name,
+                model_type="unknown",
+                unsupported=[f"{e.code}: {e.message}"],
+                diagnostics=[diag],
+                line=ref.line,
+            )
+
+    def parse_package_model(
+        self, name: str, *, on_error: str = "raise", _entries_used: list[int] | None = None
+    ) -> PackageModel:
+        """Parse one package model's pins and matrices (same ``on_error`` as ``parse_model``)."""
+        self._check_mode(on_error)
+        ref = self.packages[name]
+        try:
+            return _guard(_parse_package, self._src, ref, _entries_used if _entries_used is not None else [0])
+        except IbisParseError as e:
+            if on_error != "collect":
+                raise
+            diag = Diagnostic("error", e.code, e.message, e.file, e.line, e.keyword)
+            return PackageModel(
+                name, unsupported=[f"{e.code}: {e.message}"], diagnostics=[diag], line=ref.line
+            )
 
     def parse_all(self, *, on_error: str = "raise") -> IbisFile:
-        out = IbisFile(
-            self.file,
-            self.header,
-            self.components,
-            self.model_selectors,
-            {},
-            self.package_models,
-            self.diagnostics,
-        )
+        """Every model and package model; the result's ``diagnostics`` are a copy (calling this twice
+        does not pile them up)."""
+        self._check_mode(on_error)
+        out = IbisFile(self.file, self.header, self.components, self.model_selectors, {}, {}, [])
+        entries_used = [0]
         for name in self.models:
-            model = self.parse_model(name, on_error=on_error)
-            out.models[name] = model
-            self.diagnostics.extend(model.diagnostics)
+            out.models[name] = self.parse_model(name, on_error=on_error)
+        for name in self.packages:
+            out.package_models[name] = self.parse_package_model(
+                name, on_error=on_error, _entries_used=entries_used
+            )
+        out.diagnostics = list(self.diagnostics)
+        for m in out.models.values():
+            out.diagnostics.extend(m.diagnostics)
+        for pm in out.package_models.values():
+            out.diagnostics.extend(pm.diagnostics)
         return out
+
+
+def _parse_package(src: _Source, ref: PackageRef, entries_used: list[int]) -> PackageModel:
+    return _PackageParser(src, ref, entries_used).run()
 
 
 def _note(
@@ -639,6 +781,22 @@ def _read(path: str | Path) -> bytes:
         return fh.read(MAX_FILE_BYTES + 1)
 
 
+def _leading_text(data: bytes, end: int, limit: int = 16) -> list[tuple[int, str]]:
+    """Non-comment, non-blank lines before the first keyword (default comment character)."""
+    out = []
+    for k, raw in enumerate(io.StringIO(data[:end].decode("latin-1"), newline="")):
+        s = _strip_comment(raw.rstrip("\r\n"), "|").strip()
+        if s:
+            out.append((k + 1, s))
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _run_top_level(src: _Source, idx: IbisIndex) -> None:
+    _TopLevel(idx).run()
+
+
 def _build_index(data: bytes, file: str) -> IbisIndex:
     diags: list[Diagnostic] = []
     kws = _scan(data, file, diags)
@@ -660,6 +818,15 @@ def _build_index(data: bytes, file: str) -> IbisIndex:
             "ibis ver",
         )
     header = IbisHeader(ver_arg[0])
+    for line, _ in _leading_text(data, kws[0].start):
+        _note(
+            diags,
+            "warning",
+            "ibis_unexpected_text",
+            "text before [IBIS Ver] is not read",
+            file,
+            line,
+        )
     if float(ver_arg[0]) > 8.0:
         _note(
             diags,
@@ -671,7 +838,7 @@ def _build_index(data: bytes, file: str) -> IbisIndex:
         )
     idx = IbisIndex(src, header)
     idx.diagnostics = diags
-    _TopLevel(idx).run()
+    _guard(_run_top_level, src, idx)
     if header.file_name is None:
         _note(diags, "warning", "ibis_missing_keyword", "[File Name] is missing", file, None)
     if header.file_rev is None:
@@ -690,9 +857,6 @@ class _TopLevel:
         self.file = idx.file
         self.diags = idx.diagnostics
         self.comp: Component | None = None
-        self.pkg: PackageModel | None = None
-        self.matrix: _MatrixBuilder | None = None
-        self.pin_index: dict[str, int] = {}
 
     def run(self) -> None:
         kws = self.src.kws
@@ -723,9 +887,11 @@ class _TopLevel:
                     )
                 i = j
                 continue
+            if name == "define package model":
+                i = self._package_block(i)
+                continue
             self._dispatch(i, name)
             i += 1
-        self._finish_matrix()
 
     def _unsupported(self, i: int, message: str | None = None) -> None:
         kw = self.src.kws[i]
@@ -759,14 +925,14 @@ class _TopLevel:
             self._unsupported(k)
             if kn in _MODEL_BLOCKING:
                 reasons.append(f"[{kn.title()}] is not supported in 0.6")
-        head = src.data[kw.body_start : src.end_of(i)]
-        m = _MODEL_TYPE_RE.search(head)
         mtype = None
-        if m:
-            token = m.group(1).decode("latin-1")
-            mtype = _MODEL_TYPES.get(token.lower())
-            if mtype and mtype.lower() in _UNSUPPORTED_TYPES:
-                reasons.insert(0, f"Model_type {mtype} is not supported in 0.6")
+        for _, text in src.peek(i, 200):
+            tok = text.replace("=", " ").split()
+            if tok and tok[0].lower() == "model_type" and len(tok) == 2:
+                mtype = _MODEL_TYPES.get(tok[1].lower())
+                break
+        if mtype and mtype.lower() in _UNSUPPORTED_TYPES:
+            reasons.insert(0, f"Model_type {mtype} is not supported in 0.6")
         end = src.end_of(j - 1)
         self.idx.models[name] = ModelRef(name, kw.line, kw.start, end, i, j, mtype, reasons)
 
@@ -775,36 +941,40 @@ class _TopLevel:
         src, kw = self.src, self.src.kws[i]
         h = self.idx.header
         if name == "ibis ver":
-            return
-        if name == "comment char":
+            src.stray(i, self.diags)
+        elif name == "comment char":
             h.comment_char = kw.cc_after
+            src.stray(i, self.diags)
         elif name == "file name":
             h.file_name = src.arg(i) or None
+            src.stray(i, self.diags)
         elif name == "file rev":
             h.file_rev = src.arg(i) or None
+            src.stray(i, self.diags)
         elif name in _FREE_TEXT:
             self._free_text(i, name)
         elif name == "component":
             self._component(i)
+            src.stray(i, self.diags, known=("si_location", "timing_location"))
         elif name == "manufacturer":
-            if self.pkg is not None:
-                self.pkg.manufacturer = src.arg(i)
-            elif self.comp is not None:
+            if self.comp is not None:
                 self.comp.manufacturer = src.arg(i)
+                src.stray(i, self.diags)
             else:
-                self._unsupported(i, "[Manufacturer] outside a component or package model is ignored")
+                self._unsupported(i, "[Manufacturer] outside a component is ignored")
         elif name == "package":
             self._package(i)
         elif name == "pin":
             self._pins(i)
         elif name == "package model":
+            # section 7.2: names a [Define Package Model] (possibly in a .pkg next to this file);
+            # resolving it, and its precedence over [Pin] and [Package], is the consumer's job
             self._need_comp(i, name).package_model_name = src.arg(i)
+            src.stray(i, self.diags)
         elif name == "model selector":
             self._selector(i)
-        elif name == "define package model":
-            self._define_package(i)
         elif name in _PKG_KW or name == "end package model":
-            self._package_keyword(i, name)
+            self._unsupported(i, f"[{name}] outside [Define Package Model] is ignored")
         else:
             self._unsupported(i)
 
@@ -835,8 +1005,6 @@ class _TopLevel:
         self.idx.header.info[name] = text
 
     def _component(self, i: int) -> None:
-        self._finish_matrix()
-        self.pkg = None
         kw = self.src.kws[i]
         if len(self.idx.components) >= MAX_COMPONENTS:
             raise _err(
@@ -853,12 +1021,20 @@ class _TopLevel:
         comp = self._need_comp(i, "package")
         rows: dict[str, Corners] = {}
         for line, text in self.src.body(i, 16):
-            tok = text.replace("=", " ").split()
+            tok = _tok(text, self.file, line, "package")
             key = tok[0].lower()
             if key not in ("r_pkg", "l_pkg", "c_pkg") or len(tok) != 4:
                 raise _err(
                     "ibis_bad_package_row",
                     "expected 'R_pkg|L_pkg|C_pkg typ min max'",
+                    self.file,
+                    line,
+                    "package",
+                )
+            if key in rows:
+                raise _err(
+                    "ibis_duplicate_subparam",
+                    f"{tok[0]} given twice in [Package]",
                     self.file,
                     line,
                     "package",
@@ -885,11 +1061,7 @@ class _TopLevel:
                     "ibis_bad_pin_header", f"unknown [Pin] column {_show(c)}", self.file, kw.line, "pin"
                 )
         rows = self.src.body(i, MAX_PIN_ROWS)
-        if len(rows) > MAX_PIN_ROWS:
-            raise _err(
-                "ibis_too_many_rows", f"[Pin] has more than {MAX_PIN_ROWS} rows", self.file, kw.line, "pin"
-            )
-        seen: set[str] = set()
+        seen: set[str] = {p.pin_name for p in comp.pins}
         for line, text in rows:
             tok = text.split()
             if len(tok) not in (3, 3 + len(extras)):
@@ -956,83 +1128,180 @@ class _TopLevel:
             )
         self.idx.model_selectors[name] = ModelSelector(name, entries, kw.line)
 
-    # ------------------------------------------------------------------ packages (section 7)
-    def _define_package(self, i: int) -> None:
-        self._finish_matrix()
-        kw = self.src.kws[i]
-        name = self.src.arg(i)
+    def _package_block(self, i: int) -> int:
+        """Index a [Define Package Model] block (parsed on demand); returns the next keyword index."""
+        src = self.src
+        kw = src.kws[i]
+        name = src.arg(i)
         if not name:
             raise _err("ibis_missing_name", "[Define Package Model] without a name", self.file, kw.line)
         _check_name(name, SPEC_NAME_CHARS, "package model", self.file, kw.line, self.diags)
-        if name in self.idx.package_models:
+        if name in self.idx.packages:
             raise _err("ibis_duplicate_package_model", "package model defined twice", self.file, kw.line)
-        self.pkg = PackageModel(name, line=kw.line)
-        self.pin_index = {}
-        self.idx.package_models[name] = self.pkg
-
-    def _package_keyword(self, i: int, name: str) -> None:
-        kw = self.src.kws[i]
-        pkg = self.pkg
-        if pkg is None:
-            self._unsupported(i, f"[{name}] outside [Define Package Model] is ignored")
-            return
-        if name == "end package model":
-            self._finish_matrix()
-            self.pkg = None
-        elif name == "oem":
-            pkg.oem = self.src.arg(i)
-        elif name == "description":
-            pkg.description = self.src.arg(i)
-        elif name == "number of sections":
-            if _int(self.src.arg(i), self.file, kw.line, name) != 1:
-                _note(
-                    self.diags,
-                    "unsupported",
-                    "ibis_unsupported_keyword",
-                    "multi-section package stubs are unsupported in 0.6 (pin sub-parameters ignored)",
-                    self.file,
-                    kw.line,
-                    name,
-                )
-        elif name == "number of pins":
-            pkg.number_of_pins = _int(self.src.arg(i), self.file, kw.line, name)
-        elif name == "pin numbers":
-            self._pin_numbers(i, pkg)
-        elif name == "model data":
-            pass
-        elif name == "end model data":
-            self._finish_matrix()
-        elif name in _MATRIX_KW:
-            self._begin_matrix(i, name, pkg)
-        elif name == "bandwidth":
-            self._bandwidth(i)
-        elif name == "row":
-            self._row(i, pkg)
-        else:
-            self._unsupported(i)
-
-    def _pin_numbers(self, i: int, pkg: PackageModel) -> None:
-        kw = self.src.kws[i]
-        rows = self.src.body(i, MAX_MATRIX_PINS + 1)
-        if len(rows) > MAX_MATRIX_PINS:
-            raise _err(
-                "ibis_matrix_too_large",
-                f"more than {MAX_MATRIX_PINS} package pins",
+        n = len(src.kws)
+        j = i + 1
+        closed = False
+        while j < n:
+            kn = src.kws[j].name
+            if kn == "end package model":
+                j += 1
+                closed = True
+                break
+            if kn in ("define package model", "component", "model", "model selector", "submodel", "end"):
+                break
+            j += 1
+        if not closed:
+            _note(
+                self.diags,
+                "warning",
+                "ibis_missing_keyword",
+                "[End Package Model] is missing",
                 self.file,
                 kw.line,
-                "pin numbers",
+                "define package model",
             )
-        multi = False
-        pins = []
+        self.idx.packages[name] = PackageRef(name, kw.line, i, j)
+        return j
+
+
+class _PackageParser:
+    """One [Define Package Model] block (section 7): pins, then the R, L, C matrices."""
+
+    def __init__(self, src: _Source, ref: PackageRef, entries_used: list[int]):
+        self.src = src
+        self.file = src.file
+        self.ref = ref
+        self.entries_used = entries_used  # one-element list: file-wide count of stored matrix entries
+        self.diags: list[Diagnostic] = []
+        self.pkg = PackageModel(ref.name, line=ref.line)
+        self.matrix: _MatrixBuilder | None = None
+        self.pin_index: dict[str, int] = {}
+        self.sections = False  # [Number Of Sections] present: stubs are not read in 0.6
+
+    def run(self) -> PackageModel:
+        src = self.src
+        src.reset_budget()
+        pkg = self.pkg
+        for i in range(self.ref.first_kw, self.ref.last_kw):
+            self._keyword(i, src.kws[i].name)
+        self._finish_matrix()
+        if pkg.number_of_pins is None:
+            _note(
+                self.diags,
+                "warning",
+                "ibis_missing_keyword",
+                "[Number Of Pins] is missing",
+                self.file,
+                pkg.line,
+            )
+        elif pkg.number_of_pins != len(pkg.pin_numbers):
+            raise _err(
+                "ibis_pin_count_mismatch",
+                f"[Number Of Pins] is {pkg.number_of_pins}, [Pin Numbers] lists {len(pkg.pin_numbers)}",
+                self.file,
+                pkg.line,
+                "number of pins",
+            )
+        if not self.sections:
+            for which, kind in (("inductance_h", "Inductance"), ("capacitance_f", "Capacitance")):
+                if getattr(pkg, which) is None:
+                    raise _err(
+                        "ibis_missing_matrix",
+                        f"[{kind} Matrix] is required (spec 7.3) and missing",
+                        self.file,
+                        pkg.line,
+                        "define package model",
+                    )
+            if pkg.resistance_ohm is None:
+                _note(
+                    self.diags,
+                    "info",
+                    "ibis_resistance_absent",
+                    "no [Resistance Matrix]: all resistances are zero (spec 7.3)",
+                    self.file,
+                    pkg.line,
+                )
+        pkg.diagnostics = self.diags
+        return pkg
+
+    def _keyword(self, i: int, name: str) -> None:
+        src, kw, pkg = self.src, self.src.kws[i], self.pkg
+        if name == "define package model":
+            src.stray(i, self.diags)
+        elif name == "end package model":
+            self._finish_matrix()
+            src.stray(i, self.diags)
+        elif name == "manufacturer":
+            pkg.manufacturer = src.arg(i)
+            src.stray(i, self.diags)
+        elif name == "oem":
+            pkg.oem = src.arg(i)
+            src.stray(i, self.diags)
+        elif name == "description":
+            pkg.description = src.arg(i)
+            src.stray(i, self.diags)
+        elif name == "number of sections":
+            _int(src.arg(i), self.file, kw.line, name)
+            self.sections = True
+            pkg.unsupported.append(
+                "[Number Of Sections]: multi-section package stubs are not read in 0.6 "
+                "(pin names are, the section data are not)"
+            )
+            src.stray(i, self.diags)
+        elif name == "number of pins":
+            pkg.number_of_pins = _int(src.arg(i), self.file, kw.line, name)
+            src.stray(i, self.diags)
+        elif name == "pin numbers":
+            self._pin_numbers(i)
+        elif name == "model data":
+            src.stray(i, self.diags)
+        elif name == "end model data":
+            self._finish_matrix()
+            src.stray(i, self.diags)
+        elif name in _MATRIX_KW:
+            self._begin_matrix(i, name)
+        elif name == "bandwidth":
+            self._bandwidth(i)
+            src.stray(i, self.diags)
+        elif name == "row":
+            self._row(i)
+        elif name == "comment char":
+            src.stray(i, self.diags)
+        else:
+            _note(
+                self.diags,
+                "unsupported",
+                "ibis_unsupported_keyword",
+                f"[{name}] is unsupported in 0.6 and ignored",
+                self.file,
+                kw.line,
+                name,
+            )
+
+    def _pin_numbers(self, i: int) -> None:
+        kw = self.src.kws[i]
+        rows = self.src.body(i, 4 * MAX_MATRIX_PINS + 1 if self.sections else MAX_MATRIX_PINS + 1)
+        pins: list[str] = []
+        extra = False
         for line, text in rows:
+            if self.sections and _SECTION_LINE_RE.match(text):
+                continue  # a continuation line of a stub description (Len=..., Fork, Endfork)
             tok = text.split()
-            multi = multi or len(tok) > 1
+            extra = extra or (len(tok) > 1 and not self.sections)
             if tok[0] in self.pin_index:
                 raise _err(
                     "ibis_duplicate_pin",
                     "pin name listed twice in [Pin Numbers]",
                     self.file,
                     line,
+                    "pin numbers",
+                )
+            if len(pins) >= MAX_MATRIX_PINS:
+                raise _err(
+                    "ibis_matrix_too_large",
+                    f"more than {MAX_MATRIX_PINS} package pins",
+                    self.file,
+                    kw.line,
                     "pin numbers",
                 )
             if len(tok[0]) > SPEC_PIN_NAME_CHARS:
@@ -1046,27 +1315,19 @@ class _TopLevel:
                 )
             self.pin_index[tok[0]] = len(pins)
             pins.append(tok[0])
-        if multi:
+        if extra:
             _note(
                 self.diags,
-                "unsupported",
-                "ibis_unsupported_keyword",
-                "[Pin Numbers] sub-parameters (multi-section stubs) are ignored in 0.6",
+                "warning",
+                "ibis_unexpected_text",
+                "text after a pin name is only allowed with [Number Of Sections]; ignored",
                 self.file,
                 kw.line,
                 "pin numbers",
             )
-        if pkg.number_of_pins is not None and pkg.number_of_pins != len(pins):
-            raise _err(
-                "ibis_pin_count_mismatch",
-                f"[Number Of Pins] is {pkg.number_of_pins}, [Pin Numbers] lists {len(pins)}",
-                self.file,
-                kw.line,
-                "pin numbers",
-            )
-        pkg.pin_numbers = pins
+        self.pkg.pin_numbers = pins
 
-    def _begin_matrix(self, i: int, name: str, pkg: PackageModel) -> None:
+    def _begin_matrix(self, i: int, name: str) -> None:
         self._finish_matrix()
         kw = self.src.kws[i]
         words = self.src.arg(i).split()
@@ -1080,11 +1341,11 @@ class _TopLevel:
                 name,
             )
         which = _MATRIX_KW[name]
-        if getattr(pkg, which) is not None or (self.matrix is not None):
+        if getattr(self.pkg, which) is not None:
             raise _err(
                 "ibis_duplicate_keyword", f"[{name}] twice in one package model", self.file, kw.line, name
             )
-        self.matrix = _MatrixBuilder(which, kind, kw.line, name)
+        self.matrix = _MatrixBuilder(which, kind, kw.line, name, self.entries_used)
 
     def _bandwidth(self, i: int) -> None:
         kw = self.src.kws[i]
@@ -1109,7 +1370,7 @@ class _TopLevel:
             )
         b.bandwidth = value
 
-    def _row(self, i: int, pkg: PackageModel) -> None:
+    def _row(self, i: int) -> None:
         kw = self.src.kws[i]
         b = self.matrix
         if b is None:
@@ -1118,9 +1379,9 @@ class _TopLevel:
 
     def _finish_matrix(self) -> None:
         b, self.matrix = self.matrix, None
-        if b is None or self.pkg is None:
+        if b is None:
             return
-        setattr(self.pkg, b.which, b.finish(self.file))
+        setattr(self.pkg, b.which, b.finish(self.file, self.pin_index))
 
 
 def _int(text: str, file: str, line: int, keyword: str) -> int:
@@ -1142,23 +1403,41 @@ def _triple(tokens: list[str], file: str, line: int, keyword: str, *, allow_typ_
 class _MatrixBuilder:
     """Accumulates the [Row] blocks of one matrix; ``entries`` is the upper triangle, sparse."""
 
-    def __init__(self, which: str, kind: str, line: int, keyword: str):
+    def __init__(self, which: str, kind: str, line: int, keyword: str, entries_used: list[int]):
         self.which = which
         self.kind = kind
         self.line = line
         self.keyword = keyword
+        self.entries_used = entries_used
         self.bandwidth: int | None = None
         self.entries: dict[tuple[str, str], float] = {}
         self.rows_seen: set[str] = set()
         self.wrap: bool | None = None  # banded: which of the two row conventions this matrix uses
         self.lower_warned = False
 
-    def _store(self, a: str, b: str, v: float, line: int, file: str) -> None:
-        if len(self.entries) >= MAX_MATRIX_ENTRIES:
+    def _store(self, a: str, b: str, v: float, line: int, file: str, pin_index: dict[str, int]) -> None:
+        if len(self.entries) >= MAX_MATRIX_ENTRIES or self.entries_used[0] >= MAX_FILE_MATRIX_ENTRIES:
             raise _err(
-                "ibis_matrix_too_large", f"more than {MAX_MATRIX_ENTRIES} matrix entries", file, line, "row"
+                "ibis_matrix_too_large",
+                f"more than {MAX_MATRIX_ENTRIES} entries in a matrix or {MAX_FILE_MATRIX_ENTRIES} in a file",
+                file,
+                line,
+                "row",
             )
-        self.entries[(a, b)] = v
+        key = (a, b) if pin_index[a] <= pin_index[b] else (b, a)  # the upper triangle
+        old = self.entries.get(key)
+        if old is not None:
+            if old != v:
+                raise _err(
+                    "ibis_duplicate_matrix_entry",
+                    "matrix entry given twice with different values",
+                    file,
+                    line,
+                    "row",
+                )
+            return
+        self.entries[key] = v
+        self.entries_used[0] += 1
 
     def add_row(
         self,
@@ -1208,7 +1487,13 @@ class _MatrixBuilder:
                             file,
                             ln,
                         )
-                    self._store(name, p, parse_number(v, file=file, line=ln, keyword="row"), ln, file)
+                    self._store(
+                        name, p, parse_number(v, file=file, line=ln, keyword="row"), ln, file, pin_index
+                    )
+            if (name, name) not in self.entries:
+                raise _err(
+                    "ibis_missing_diagonal", "Sparse_matrix row without its diagonal entry", file, line, "row"
+                )
             return
         tokens: list[tuple[int, str]] = []
         for ln, text in body:
@@ -1216,9 +1501,9 @@ class _MatrixBuilder:
             if len(tokens) > n + 1:  # no legal row is longer than the matrix: stop reading a hostile one
                 raise _err("ibis_bad_matrix_row", f"row has more than {n} entries", file, line, "row")
         count = len(tokens)
+        wrap = False
         if self.kind == "full":
             expect = n - k
-            wrap = False
         else:
             if self.bandwidth is None:
                 raise _err(
@@ -1232,9 +1517,7 @@ class _MatrixBuilder:
             shrink = min(band + 1, n - k)
             if count == band + 1 and count != shrink:
                 wrap = True
-            elif count == shrink:
-                wrap = False
-            else:
+            elif count != shrink:
                 raise _err(
                     "ibis_bad_matrix_row",
                     f"banded row has {count} entries, expected {shrink} or {band + 1}",
@@ -1263,14 +1546,25 @@ class _MatrixBuilder:
             )
         for j, (ln, t) in enumerate(tokens):
             col = (k + j) % n if wrap else k + j
-            self._store(name, pins[col], parse_number(t, file=file, line=ln, keyword="row"), ln, file)
+            self._store(
+                name, pins[col], parse_number(t, file=file, line=ln, keyword="row"), ln, file, pin_index
+            )
 
-    def finish(self, file: str) -> PackageMatrix:
+    def finish(self, file: str, pin_index: dict[str, int]) -> PackageMatrix:
         if self.kind == "banded" and self.bandwidth is None:
             raise _err(
                 "ibis_missing_bandwidth", "Banded_matrix without [Bandwidth]", file, self.line, self.keyword
             )
-        return PackageMatrix(self.kind, self.bandwidth, self.entries, self.line)
+        missing = len(pin_index) - len(self.rows_seen)
+        if missing:
+            raise _err(
+                "ibis_missing_matrix_row",
+                f"{missing} of {len(pin_index)} pins have no [Row] in this matrix (spec 7.3: all rows)",
+                file,
+                self.line,
+                self.keyword,
+            )
+        return PackageMatrix(self.kind, self.bandwidth, self.entries, _MATRIX_UNIT[self.which], self.line)
 
 
 # ------------------------------------------------------------------------------------ model parse
@@ -1310,7 +1604,7 @@ def _waveform(src: _Source, i: int, edge: str) -> Waveform:
     sub: dict[str, float | None] = {}
     rows: list[tuple[int, list[str]]] = []
     for line, text in src.body(i, MAX_WAVEFORM_ROWS + 64):
-        tok = text.replace("=", " ").split()
+        tok = _tok(text, src.file, line, kw.name)
         key = tok[0].lower()
         if key in _WAVE_SUB:
             if rows:
@@ -1319,6 +1613,8 @@ def _waveform(src: _Source, i: int, edge: str) -> Waveform:
                 )
             if len(tok) != 2:
                 raise _err("ibis_bad_waveform", f"{tok[0]} needs one value", src.file, line, kw.name)
+            if _WAVE_SUB[key] in sub:
+                raise _err("ibis_duplicate_subparam", f"{tok[0]} given twice", src.file, line, kw.name)
             sub[_WAVE_SUB[key]] = parse_number(tok[1], file=src.file, line=line, keyword=kw.name)
         else:
             if len(rows) >= MAX_WAVEFORM_ROWS:
@@ -1349,8 +1645,19 @@ def _waveform(src: _Source, i: int, edge: str) -> Waveform:
         for c in (2, 3):
             v = parse_number(tok[c], file=src.file, line=line, allow_na=True, keyword=kw.name)
             cols[c, r] = np.nan if v is None else v
-    if np.any(np.diff(cols[0]) < 0):
-        raise _err("ibis_bad_waveform", "waveform times are not increasing", src.file, kw.line, kw.name)
+    for needed in ("r_fixture_ohm", "v_fixture_v"):
+        if sub.get(needed) is None:
+            raise _err(
+                "ibis_bad_waveform",
+                f"{needed[:-2].upper()} is required (spec 6.1) and missing",
+                src.file,
+                kw.line,
+                kw.name,
+            )
+    if np.any(np.diff(cols[0]) <= 0):
+        raise _err(
+            "ibis_bad_waveform", "waveform times are not strictly increasing", src.file, kw.line, kw.name
+        )
     return Waveform(edge, cols[0], cols[1], cols[2], cols[3], line=kw.line, **sub)
 
 
@@ -1359,11 +1666,13 @@ def _ramp(src: _Source, i: int, diags: list[Diagnostic]) -> Ramp:
     corners: dict[str, RampCorners] = {}
     r_load = None
     for line, text in src.body(i, 64):
-        tok = text.replace("=", " ").split()
+        tok = _tok(text, src.file, line, kw.name)
         key = tok[0].lower()
         if key == "r_load":
             if len(tok) != 2:
                 raise _err("ibis_bad_ramp", "R_load needs one value", src.file, line, kw.name)
+            if r_load is not None:
+                raise _err("ibis_duplicate_subparam", "R_load given twice", src.file, line, kw.name)
             r_load = parse_number(tok[1], file=src.file, line=line, keyword=kw.name)
         elif key in ("dv/dt_r", "dv/dt_f"):
             if len(tok) != 4:
@@ -1387,6 +1696,8 @@ def _ramp(src: _Source, i: int, diags: list[Diagnostic]) -> Ramp:
                 if dt <= 0.0:
                     raise _err("ibis_bad_ramp", "ramp time must be positive", src.file, line, kw.name)
                 vals.append(RampValue(dv, dt))
+            if key in corners:
+                raise _err("ibis_duplicate_subparam", f"{tok[0]} given twice", src.file, line, kw.name)
             corners[key] = RampCorners(*vals)
         else:
             _note(
@@ -1407,28 +1718,50 @@ def _ramp(src: _Source, i: int, diags: list[Diagnostic]) -> Ramp:
     return Ramp(corners["dv/dt_r"], corners["dv/dt_f"], r_load, kw.line)
 
 
-def _range(src: _Source, i: int) -> Corners:
+def _range(src: _Source, i: int, diags: list[Diagnostic]) -> Corners:
     kw = src.kws[i]
     tokens = src.arg(i).split()
     line = kw.line
-    if not tokens:
-        body = src.body(i, 16)
+    body = src.peek(i, 17)
+    if tokens:
+        extra = body
+    else:
         if not body:
             raise _err("ibis_missing_value", f"[{kw.name}] without values", src.file, kw.line, kw.name)
         line, text = body[0]
         tokens = text.split()
+        extra = body[1:]
+    for ln, _ in extra:
+        _note(
+            diags,
+            "warning",
+            "ibis_unexpected_text",
+            f"extra line under [{kw.name}] is not read",
+            src.file,
+            ln,
+            kw.name,
+        )
     return _triple(tokens, src.file, line, kw.name)
+
+
+def _once(fields: dict, key: str, value: object, file: str, line: int) -> None:
+    if key in fields:
+        raise _err(
+            "ibis_duplicate_subparam", f"sub-parameter {key} given twice in one [Model]", file, line, "model"
+        )
+    fields[key] = value
 
 
 def _parse_model(src: _Source, ref: ModelRef) -> Model:  # noqa: C901 (a flat keyword switch)
     file = src.file
     kws = src.kws
+    src.reset_budget()
     head = kws[ref.first_kw]
     diags: list[Diagnostic] = []
     fields: dict[str, object] = {}
     mtype = None
     for line, text in src.body(ref.first_kw, 1000):
-        tok = text.replace("=", " ").split()
+        tok = _tok(text, file, line, "model")
         key = tok[0].lower()
         if key == "model_type":
             if len(tok) != 2 or tok[1].lower() not in _MODEL_TYPES:
@@ -1439,6 +1772,8 @@ def _parse_model(src: _Source, ref: ModelRef) -> Model:  # noqa: C901 (a flat ke
                     line,
                     "model",
                 )
+            if mtype is not None:
+                raise _err("ibis_duplicate_subparam", "Model_type given twice", file, line, "model")
             mtype = _MODEL_TYPES[tok[1].lower()]
         elif key in ("polarity", "enable"):
             allowed = (
@@ -1450,13 +1785,19 @@ def _parse_model(src: _Source, ref: ModelRef) -> Model:  # noqa: C901 (a flat ke
                 raise _err(
                     "ibis_bad_value", f"bad {tok[0]} value {_show(' '.join(tok[1:]))}", file, line, "model"
                 )
-            fields[key] = allowed[tok[1].lower()]
+            _once(fields, key, allowed[tok[1].lower()], file, line)
         elif key in _MODEL_SCALARS:
             if len(tok) != 2:
                 raise _err("ibis_bad_value", f"{tok[0]} needs one value", file, line, "model")
-            fields[_MODEL_SCALARS[key]] = parse_number(tok[1], file=file, line=line, keyword="model")
+            _once(
+                fields,
+                _MODEL_SCALARS[key],
+                parse_number(tok[1], file=file, line=line, keyword="model"),
+                file,
+                line,
+            )
         elif key in _MODEL_C:
-            fields[_MODEL_C[key]] = _triple(tok[1:], file, line, "model")
+            _once(fields, _MODEL_C[key], _triple(tok[1:], file, line, "model"), file, line)
         else:
             _note(
                 diags,
@@ -1498,7 +1839,10 @@ def _parse_model(src: _Source, ref: ModelRef) -> Model:  # noqa: C901 (a flat ke
     seen: set[str] = set()
     for i in range(ref.first_kw + 1, ref.last_kw):
         kn = kws[i].name
-        if kn not in _MODEL_HANDLED or kn == "comment char":
+        if kn == "comment char":
+            src.stray(i, diags)
+            continue
+        if kn not in _MODEL_HANDLED:
             continue
         if kn in _MODEL_TABLES or kn in _MODEL_RANGES or kn in ("ramp", "model spec"):
             if kn in seen:
@@ -1507,7 +1851,7 @@ def _parse_model(src: _Source, ref: ModelRef) -> Model:  # noqa: C901 (a flat ke
         if kn in _MODEL_TABLES:
             setattr(model, _MODEL_TABLES[kn], _table(src, i, kn.title()))
         elif kn in _MODEL_RANGES:
-            setattr(model, _MODEL_RANGES[kn], _range(src, i))
+            setattr(model, _MODEL_RANGES[kn], _range(src, i, diags))
         elif kn == "ramp":
             model.ramp = _ramp(src, i, diags)
         elif kn in ("rising waveform", "falling waveform"):
@@ -1583,6 +1927,8 @@ def _parse_model(src: _Source, ref: ModelRef) -> Model:  # noqa: C901 (a flat ke
             head.line,
             "model",
         )
-    model.unsupported = list(ref.unsupported_reasons)
+    model.unsupported = [r for r in ref.unsupported_reasons if not r.startswith("Model_type ")]
+    if mtype.lower() in _UNSUPPORTED_TYPES:
+        model.unsupported.insert(0, f"Model_type {mtype} is not supported in 0.6")
     model.diagnostics = diags
     return model
