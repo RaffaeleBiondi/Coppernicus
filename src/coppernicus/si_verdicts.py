@@ -81,8 +81,8 @@ LENGTHEN_HINT = "lengthen the simulation window"
 
 ASSUMPTIONS: Tuple[str, ...] = (
     "verdicts only against manufacturer data (the model's IBIS Vinh/Vinl and [Model Spec] "
-    "S_overshoot_high/low), a JESD8 preset the user chose, or the user's thresholds and limits; every judged "
-    "item cites its source (D8)",
+    "S_overshoot_high/low, D_overshoot_high/low and D_overshoot_time), a JESD8 preset the user chose, or the "
+    "user's thresholds and limits; every judged item cites its source (D8)",
     "without input thresholds (IBIS Vinh/Vinl, a JESD8 preset or the user's) levels, crossings, noise "
     "margins and ringback are not judged; the IBIS default 0.8/2.0 V is not manufacturer data (D8 "
     "refinement)",
@@ -431,7 +431,9 @@ def judge_edge(m: "EdgeMeasurement", *, probe: str, edge_index: int, thresholds:
                limits: Optional[Mapping[str, Any]] = None) -> List[Verdict]:
     """Every verdict entry of one probe over one edge (rules: module docstring). ``m`` must have been
     measured with the same thresholds (``vinl_v``/``vinh_v``) and, when ``limits`` has
-    settling_band_v, with that band; a mismatch is an error."""
+    settling_band_v, with that band; a mismatch is an error. When the model gives S_overshoot,
+    D_overshoot and D_overshoot_time on a side (the time rule), ``m`` must also have been measured with
+    ``limit_levels_v=overshoot_levels(overshoot_limits)``; otherwise this raises."""
     lim = check_limits(limits)
     if thresholds is not None and (m.vinl_v != thresholds.vinl_v or m.vinh_v != thresholds.vinh_v):
         raise ValueError(f"the edge was measured with VIL/VIH {m.vinl_v}/{m.vinh_v}, not the thresholds "
