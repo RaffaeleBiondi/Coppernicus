@@ -202,16 +202,31 @@ def _crossing(t, v, level, t_from):
     return tc, (h * h / 8.0) * v2 / abs(slope), slope
 
 
-def test_the_closed_form_channel_matches_its_known_answer(line_doc):
+EXAMPLE_LINE = Path(__file__).resolve().parents[1] / "examples" / "si" / "si-line.coppernicus.yml"
+
+
+@pytest.fixture(scope="module")
+def example_line_doc(tmp_path_factory):
+    """The examples' closed-form channel LINE (examples/si/si-line.coppernicus.yml), solved."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path_factory.mktemp("si-cache-example")))
+        return service.solve_si(EXAMPLE_LINE, out_dir=tmp_path_factory.mktemp("example-line"))
+
+
+@pytest.mark.parametrize("which", ["microstrip", "example"])
+def test_the_closed_form_channel_matches_its_known_answer(request, which):
     """E4 M2 gate (brief 2.6): a simple driver, one uniform line, an open receiver. From the built
     circuit's own elements (the document's model: the line's Z0, delay, R_dc and subsections, the pads'
     lumped C): the driver pad's incident plateau swing (Z0 + r)/(R + r + Z0), the receiver's first plateau
     2 swing Z0/(R + r + Z0) (1 + r/(2 Z0))^-(N-1) (r = R_dc/N: the lattice of N R-then-TLine pieces, the
     brief's swing Z0/(Z0 + R) (1 + x/N)^-N doubled to within x/N), and the 50 % pad-to-pad delay T + (f_r
     - f_d) t_r of the linear ramp, within the 2.5 bounds plus the corner's reported timestep error, the
-    pads' C time constants added to the crossing tolerance."""
-    (ch,) = line_doc["channels"]
+    pads' C time constants added to the crossing tolerance. On the synthetic microstrip and on the
+    examples' channel LINE (si-line: U3.1 -> 40 mm of F.Cu -> U4.1, the same driver)."""
+    doc = request.getfixturevalue("line_doc" if which == "microstrip" else "example_line_doc")
+    (ch,) = doc["channels"]
     model = ch["model"]
+    drv_pin, (rx_pin,) = model["driver"]["pin"], [x["pin"] for x in model["receivers"]]
     (sec,) = [s for s in model["sections"] if s["how"] == "line"]
     z, n, r_dc = sec["z0_ohm"], sec["n_subsections"], sec["line_r_dc_ohm"]
     r_k = r_dc / n
@@ -225,8 +240,8 @@ def test_the_closed_form_channel_matches_its_known_answer(line_doc):
     corner = ch["corners"]["nominal"]
     err_v = corner["accuracy"]["timestep_err_v"]
     waves = _waves(ch)
-    t, v_drv = waves["U1.1"]
-    _, v_rx = waves["U2.1"]
+    t, v_drv = waves[drv_pin]
+    _, v_rx = waves[rx_pin]
     h = corner["step_s"]
     assert t[1] - t[0] == pytest.approx(h, rel=1e-9)
 
@@ -251,14 +266,16 @@ def test_the_closed_form_channel_matches_its_known_answer(line_doc):
     expected = t_line + (f_r - f_d) * t_r
     t_d, b_d, s_d = _crossing(t, v_drv, half, T0_S)
     t_x, b_x, s_x = _crossing(t, v_rx, half, T0_S + t_line)
-    (d,) = [m for m in corner["delays"] if m["receiver"] == "U2.1"]
+    (d,) = [m for m in corner["delays"] if m["receiver"] == rx_pin]
     assert d["delay_50_s"] == pytest.approx(t_x - t_d, rel=DOC)
     r_drv = R_OUT_OHM * (z + r_k) / (R_OUT_OHM + z + r_k)
-    tau_pads = r_drv * c_pad.get("U1.1", 0.0) + z * sum(c for node, c in c_pad.items() if node != "U1.1")
+    drv_node = model["probes"][drv_pin]                            # the pads' C by circuit node
+    tau_pads = (r_drv * c_pad.get(drv_node, 0.0)
+                + z * sum(c for node, c in c_pad.items() if node != drv_node))
     tol = b_d + b_x + err_v / abs(s_d) + err_v / abs(s_x) + tau_pads
     assert abs(d["delay_50_s"] - expected) <= tol, (d["delay_50_s"], expected, tol)
-    print(f"\nclosed form: plateau rx {rx_v.mean():.6g} V vs {v_far:.6g} V (brief {brief:.6g}), pad "
-          f"{drv_v.mean():.6g} vs {v_pad:.6g} V, err_v {err_v:.3g} V; delay {d['delay_50_s']:.6g} s vs "
+    print(f"\nclosed form ({which}): plateau rx {rx_v.mean():.6g} V vs {v_far:.6g} V (brief {brief:.6g}), "
+          f"pad {drv_v.mean():.6g} vs {v_pad:.6g} V, err_v {err_v:.3g} V; delay {d['delay_50_s']:.6g} s vs "
           f"{expected:.6g} s (tol {tol:.3g} s); h {h:.4g} s")
 
 

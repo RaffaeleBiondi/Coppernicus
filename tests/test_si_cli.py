@@ -957,6 +957,44 @@ def test_the_si_examples_exit_as_designed(tmp_path, capsys, name, code, verdict)
     assert not list(SI_EXAMPLES.glob("*.png")) and not list(SI_EXAMPLES.glob("*.csv"))   # nothing beside
 
 
+@pytest.mark.parametrize("name,code,verdict", [("si-relaxed", 0, "pass"), ("si-tight", 1, "fail"),
+                                               ("si-line", 0, "pass")])
+def test_the_si_examples_solve_as_designed(tmp_path, capsys, monkeypatch, name, code, verdict):
+    """Brief 2.6: si-relaxed passes (exit 0), si-tight fails (exit 1: its Z0 band below the minimum and
+    its delays above 0.1 ns), si-line (the closed-form channel) passes; nothing is written beside them."""
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache"))
+    path = SI_EXAMPLES / f"{name}.coppernicus.yml"
+    rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path), "--json"], capsys)
+    doc = json.loads(out)
+    assert (rc, doc["verdict"]) == (code, verdict)
+    (ch,) = doc["channels"]
+    corner = ch["corners"]["nominal"]
+    assert corner["accuracy"]["within_target"] and corner["verdicts"]
+    if name == "si-tight":
+        assert {x["check"] for x in doc["failed"]} == {"z0", "waveform"}
+        waveform = {x["item"] for x in doc["failed"] if x["check"] == "waveform"}
+        assert waveform == {"delay_50_s", "delay_threshold_s"}
+    else:
+        assert not doc["failed"] and not doc["not_judged"]
+    assert not list(SI_EXAMPLES.glob("*.png")) and not list(SI_EXAMPLES.glob("*.csv"))
+
+
+def test_the_si_examples_give_the_same_numbers_in_service_cli_and_mcp(tmp_path, capsys, monkeypatch):
+    """Brief 2.6 gate: service, CLI and MCP give the same numbers on the examples (one code path; exact
+    equality of every number, the paths, wall times and cache counts aside)."""
+    from test_mcp import call, run_with_client, si_numbers
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache"))
+    for name in ("si-relaxed", "si-tight"):
+        path = SI_EXAMPLES / f"{name}.coppernicus.yml"
+        direct = service.solve_si(path, out_dir=tmp_path / name / "service")
+        _, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / name / "cli"), "--json"], capsys)
+
+        async def scenario(client, path=path):
+            return await call(client, "si_solve", project_path=str(path))
+        mcp = run_with_client(tmp_path / name, scenario)
+        assert si_numbers(json.loads(out)) == si_numbers(direct) == si_numbers(mcp), name
+
+
 def test_the_si_example_board_proposes_its_channel():
     board = Project.load(SI_EXAMPLES / "si-relaxed.coppernicus.yml").board_path()
     doc = service.si_propose_channel(board, driver="U1.1")
