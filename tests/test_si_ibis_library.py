@@ -387,8 +387,8 @@ def test_documents_on_linux_absolute_xdg_config_and_fallbacks(tmp_path):
     assert L.documents_folder("Linux", env={}, home=home) == home / "Documents"     # no file
     xdg = tmp_path / "cfg"
     xdg.mkdir()
-    (xdg / "user-dirs.dirs").write_text(f'XDG_DOCUMENTS_DIR="{tmp_path / "docs"}"\n')
-    assert L.documents_folder("Linux", env={"XDG_CONFIG_HOME": str(xdg)}, home=home) == tmp_path / "docs"
+    (xdg / "user-dirs.dirs").write_text('XDG_DOCUMENTS_DIR="/srv/docs"\n')      # a POSIX path on every OS
+    assert L.documents_folder("Linux", env={"XDG_CONFIG_HOME": str(xdg)}, home=home) == Path("/srv/docs")
     (xdg / "user-dirs.dirs").write_text('XDG_DOCUMENTS_DIR="relative/docs"\n')    # not a form the spec has
     assert L.documents_folder("Linux", env={"XDG_CONFIG_HOME": str(xdg)}, home=home) == home / "Documents"
     assert L.documents_folder("FreeBSD", env={}, home=home) == home / "Documents"
