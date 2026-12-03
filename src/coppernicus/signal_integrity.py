@@ -62,6 +62,7 @@ import yaml
 
 from coppernicus.results import (
     SiChannelResult,
+    SiCornerWaves,
     SiDiscontinuity,
     SiExtractionResult,
     SiLeg,
@@ -560,6 +561,184 @@ def solve_verdict(corners: Dict[str, Sequence[Verdict]]) -> Tuple[str, str, List
             elif v.verdict == NOT_JUDGED and id(v) not in merely_ranked:
                 not_judged.append({"corner": corner, **v.to_dict()})
     return verdict, SOLVE_NOTE, failed, not_judged
+
+
+def _solve_channel(doc: Dict[str, Any], entries: Dict[str, Sequence[Verdict]], ext: SiChannelResult
+                   ) -> Dict[str, Any]:
+    """One solved channel's document with its verdict: its Z0 sections (as ``si extract`` judges them)
+    with every corner's waveform verdicts (fail > not judged with a limit > pass > nothing judged);
+    ``failed`` and ``not_judged`` carry the channel, and ``check``: "z0" or "waveform"."""
+    name = doc["name"]
+    z_verdict, z_note, z_failed, z_held = channel_verdict(ext)
+    w_verdict, w_note, w_failed, w_held = solve_verdict(entries)
+    failed = ([{"channel": name, "check": "z0", **x} for x in z_failed]
+              + [{"channel": name, "check": "waveform", **x} for x in w_failed])
+    held = ([{"channel": name, "check": "z0", **x} for x in z_held]
+            + [{"channel": name, "check": "waveform", **x} for x in w_held])
+    verdict = (FAIL if failed else NOT_JUDGED if held else PASS if PASS in (z_verdict, w_verdict)
+               else NOT_JUDGED)
+    return {**doc, "verdict": verdict, "verdict_note": f"{w_note} Z0: {z_note}", "z0_verdict": z_verdict,
+            "waveform_verdict": w_verdict, "failed": failed, "not_judged": held}
+
+
+def solve_summary(channels: Sequence[Tuple[Dict[str, Any], Dict[str, Sequence[Verdict]], SiChannelResult]],
+                  blocked: Sequence[Dict[str, Any]], requested: Sequence[str], *, assumptions: Sequence[str],
+                  warnings: Sequence[str], versions: Dict[str, Any], estimate: Dict[str, Any],
+                  stats: Dict[str, Any], project: str = "") -> Dict[str, Any]:
+    """The ``si solve`` document (before the service stamps the mesher and the summary file): kind,
+    verdict (error when a channel was blocked, else as :func:`_solve_channel` over the channels) and
+    note, failed, not_judged, channels (a blocked one as :func:`blocked_doc`, in the order asked for),
+    assumptions, warnings, versions, estimate, stats. The CLI maps the verdict to exit codes 2, 1, 3, 0."""
+    docs = [_solve_channel(doc, entries, ext) for doc, entries, ext in channels]
+    failed = [x for d in docs for x in d["failed"]]
+    held = [x for d in docs for x in d["not_judged"]]
+    if blocked:
+        names = ", ".join(b["name"] for b in blocked)
+        verdict, note = ERROR, (f"Error: {len(blocked)} channel(s) not solved ({names}): each one's entry "
+                                "gives "
+                                f"its code and hint; the others ran. {SOLVE_NOTE}")
+    elif failed:
+        verdict, note = FAIL, SOLVE_NOTE
+    elif held:
+        verdict, note = NOT_JUDGED, SOLVE_NOTE
+    elif any(d["verdict"] == PASS for d in docs):
+        verdict, note = PASS, SOLVE_NOTE
+    else:
+        verdict, note = NOT_JUDGED, ("No limits or thresholds set: nothing is judged; the measurements are "
+                                     "ranked.")
+    out = _in_order(docs + list(blocked), requested, "name")
+    return {"kind": "si_solve", "project": project, "verdict": verdict, "verdict_note": note,
+            "failed": failed, "not_judged": held, "channels": out,
+            "assumptions": list(dict.fromkeys(assumptions)), "warnings": list(dict.fromkeys(warnings)),
+            "versions": dict(versions), "estimate": dict(estimate), "stats": dict(stats)}
+
+
+def _num(x: Any, fmt: str = ".4g", scale: float = 1.0, unit: str = "") -> str:
+    if x is None:
+        return "–"
+    return f"{x * scale:{fmt}}" + (f" {unit}" if unit else "")
+
+
+def solve_text(doc: Dict[str, Any]) -> List[str]:
+    """The ``si solve`` report as lines of text."""
+    lines = ["SI solve (0.6 M2): each channel's transient at an accepted time step, its measurements and "
+             "their "
+             "verdicts against the receivers' thresholds and the channel's limits (D8)."]
+    for ch in doc["channels"]:
+        if "error" in ch:
+            e = ch["error"]
+            lines.append(f"BLOCKED {ch['name']} ({e['code']}): {e['message']}")
+            lines.append(f"  hint: {e['hint']}")
+            continue
+        st = ch["stimulus"]
+        lines.append(f"Channel {ch['name']}: {ch['verdict'].upper()} (Z0 {ch['z0_verdict']}, waveforms "
+                     f"{ch['waveform_verdict']}); stimulus {st['kind']}, t_r "
+                     f"{_num(st['t_r_s'], '.4g', 1e12)} ps, "
+                     f"window {_num(st['window_stop_s'], '.4g', 1e9)} ns")
+        for name, c in ch["corners"].items():
+            a = c["accuracy"]
+            lines.append(f"  corner {name}: step {_num(c['step_s'], '.4g', 1e12)} ps ({c['halvings']} "
+                         "halving(s)); "
+                         f"timestep error {_num(a['timestep_err_v'], '.3g', 1e3)} mV = "
+                         f"{_num(a['timestep_err_pct_of_swing'], '.3g')} % of the swing (target "
+                         f"{_num(a['target_pct_of_swing'], 'g')} %: "
+                         f"{'within' if a['within_target'] else 'ABOVE'}); "
+                         f"extraction {_num(a['extraction_err_pct'], '.3g')} %")
+            for d in c["delays"]:
+                lines.append(f"    {d['receiver']} edge {d['edge_index']} ({d['edge']['direction']}): delay "
+                             "50 % "
+                             f"{_num(d['delay_50_s'], '.4g', 1e12)} ps, to the threshold "
+                             f"{_num(d['delay_threshold_last_s'], '.4g', 1e12)} ps")
+            for v in c["verdicts"]:
+                if v["verdict"] == NOT_JUDGED and v["limit"] is None:
+                    continue
+                src = (v.get("source") or {}).get("text", "")
+                lines.append(f"    {v['verdict'].upper():10s} {v['probe']} edge {v['edge_index']} "
+                             f"{v['item']}: "
+                             f"{_num(v['value'])} (limit {_num(v['limit'])}{', ' + src if src else ''})"
+                             + (f" — {v['reason']}" if v.get("reason") else ""))
+        loss = ch.get("loss") or {}
+        if loss.get("estimated"):
+            lines.append(f"  unmodelled loss at {_num(loss['f_k_hz'], '.3g', 1e-9)} GHz: "
+                         f"{_num(loss['lost_pct'], '.3g')} "
+                         f"% (up to {_num(loss['lost_upper_pct'], '.3g')} %)"
+                         + (" — WARNING" if loss["warn"] else ""))
+        lines.append(f"  files: {ch['waveform_csv']}, {ch['waveform_png']}, {ch['z0_png']}")
+    lines.append(f"Verdict: {doc['verdict']}. {doc['verdict_note']}")
+    for w in doc.get("warnings", []):
+        lines.append(f"warning: {w}")
+    return lines
+
+
+SOLVE_CSV_HEADER = ["channel", "corner", "probe", "edge", "edge_index", "item", "value", "limit",
+                    "limit_kind", "source", "verdict", "reason"]
+
+
+def write_solve_csv(doc: Dict[str, Any], path) -> Path:
+    """The ``si solve`` verdict table (``--csv``): one row per verdict entry of every channel and corner
+    (ranked ones included), the unit in each item's name."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(SOLVE_CSV_HEADER)
+        for ch in doc["channels"]:
+            for corner, c in ch.get("corners", {}).items():
+                for v in c["verdicts"]:
+                    w.writerow([ch["name"], corner, v["probe"], v["edge"], v["edge_index"], v["item"],
+                                _cell(v["value"]), _cell(v["limit"]), v["limit_kind"],
+                                (v.get("source") or {}).get("text", ""), v["verdict"], v.get("reason") or ""])
+    return path
+
+
+def write_wave_csv(waves: Sequence[SiCornerWaves], path) -> Path:
+    """A channel's waveforms: one row per sample of each corner (``corner, time_s``, then each probe's
+    ``<pin>_v``), full precision."""
+    path = Path(path)
+    pins = list(waves[0].voltages_v) if waves else []
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["corner", "time_s", *[f"{p}_v" for p in pins]])
+        for c in waves:
+            cols = [c.voltages_v[p] for p in pins]
+            for k, t in enumerate(c.times_s):
+                w.writerow([c.corner, repr(float(t)), *[repr(float(col[k])) for col in cols]])
+    return path
+
+
+def write_wave_png(waves: Sequence[SiCornerWaves], thresholds: Dict[str, Dict[str, float]], path, *,
+                   title: str = "", v_low_v: Optional[float] = None, v_high_v: Optional[float] = None,
+                   dpi: int = 110) -> Path:
+    """A channel's waveforms as a PNG (headless): one panel per probe, every corner overlaid, the
+    receiver's thresholds dashed and the driver's levels dotted."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    path = Path(path)
+    pins = list(waves[0].voltages_v) if waves else []
+    n = max(1, len(pins))
+    fig = Figure(figsize=(8.0, 2.4 * n + 0.6), dpi=dpi)
+    FigureCanvasAgg(fig)
+    for i, pin in enumerate(pins):
+        ax = fig.add_subplot(n, 1, i + 1)
+        for c in waves:
+            ax.plot([t * 1e9 for t in c.times_s], c.voltages_v[pin], lw=1.0, label=c.corner)
+        for name, v in sorted(thresholds.get(pin, {}).items()):
+            ax.axhline(v, ls="--", lw=0.8, color="#d62728")
+            ax.annotate(name, (1.0, v), xycoords=("axes fraction", "data"), fontsize=7, color="#d62728",
+                        ha="right", va="bottom")
+        for v in (v_low_v, v_high_v):
+            if v is not None:
+                ax.axhline(v, ls=":", lw=0.8, color="#7f7f7f")
+        ax.set_ylabel(f"{pin} (V)")
+        ax.grid(True, lw=0.3)
+        if i == 0:
+            ax.set_title(f"{title}: waveforms per probe" if title else "waveforms per probe")
+            ax.legend(fontsize=7, loc="lower right")
+    if pins:
+        fig.axes[-1].set_xlabel("time (ns)")
+    fig.tight_layout()
+    fig.savefig(path)
+    return path
 
 
 # ---------------------------------------------------------------------- text

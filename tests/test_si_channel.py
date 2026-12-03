@@ -1077,11 +1077,59 @@ def test_the_proposal_measures_other_copper_under_the_line_on_the_next_copper_la
                                                                                       expected):
     """FS-1: ``covers`` gives, per copper layer next to a layer the channel's tracks are on (stackup
     order: In2.Cu's next layers are In1.Cu and B.Cu), the length of those tracks' centre-lines over each
-    other net's copper there, seen from above; the line's own layer and layers further away are not in
-    it. The proposal's references and overlaps are unchanged."""
+    other net's copper there, seen from above; the line's own layer and layers further away (behind
+    these planes, which cover the whole line) are not in it. The proposal's references and overlaps
+    are unchanged."""
     prop = propose_channel(_line_over(line, planes, gap), driver="U1.1")
     got = {(a, n, lay): mm for a, n, lay, mm in prop.covers}
     assert got.keys() == expected.keys()
     for k, mm in expected.items():
         assert got[k] == pytest.approx(mm, rel=1e-9)
     assert {(lay, n) for lay, n, _ in prop.overlaps} >= {(a, n) for a, n, _ in got}
+
+
+GAP = (15.0, 25.0)          # x span of the gap cut across the line in the plane next to it (mm)
+
+
+def _line_over_gap(near_net, far_layer, far_net):
+    """U1.1 (0, 0) -> a SIG track on F.Cu -> U2.1 (40, 0); In1.Cu: a ``near_net`` plane under the line
+    with a gap across it at x in :data:`GAP`; ``far_layer``: a ``far_net`` plane under the whole line."""
+    b = SyntheticBoard("line_over_gap", si_stackup())
+    b.square_pad("U1", "1", "SIG", 0, 0, 0.6, value="DRIVER")
+    b.square_pad("U2", "1", "SIG", 40, 0, 0.6, value="RECEIVER")
+    b.track("SIG", F, 0.35, (0, 0), (40, 0))
+    b.zone(near_net, IN1, box(-5, -5, 45, 5).difference(box(GAP[0], -5, GAP[1], 5)))
+    b.zone(far_net, far_layer, box(-5, -5, 45, 5))
+    return b.snapshot()
+
+
+@pytest.mark.parametrize("far_layer", [IN2, B], ids=["In2.Cu", "B.Cu"])
+def test_copper_beyond_a_gap_in_the_next_layer_covers_the_line_there(far_layer):
+    """FS-1 gap (Step D coordinator note): on each side of the line's layer, the copper under each stretch
+    of the line is that of the FIRST copper layer in stackup order with copper under it: a gap in the
+    In1.Cu plane exposes the far plane under that stretch (a plane on In2.Cu or B.Cu acts as the
+    reference there), while the rest of the line, shielded by In1.Cu, is not over it."""
+    name = {IN2: "In2.Cu", B: "B.Cu"}[far_layer]
+    prop = propose_channel(_line_over_gap("GND", far_layer, "SHLD"), driver="U1.1")
+    got = {(a, n, lay): mm for a, n, lay, mm in prop.covers}
+    gap = GAP[1] - GAP[0]
+    assert got.keys() == {("In1.Cu", "GND", "F.Cu"), (name, "SHLD", "F.Cu")}
+    assert got[("In1.Cu", "GND", "F.Cu")] == pytest.approx(40.0 - gap, rel=1e-9)
+    assert got[(name, "SHLD", "F.Cu")] == pytest.approx(gap, rel=1e-9)
+
+
+def test_copper_on_a_nearer_layer_shields_every_layer_beyond_it():
+    """FS-1 gap: In1.Cu holds GND under the first part of the line and SHLD under the rest; In2.Cu's
+    plane lies under the whole line but is under no stretch In1.Cu does not cover: not in covers."""
+    b = SyntheticBoard("line_shielded", si_stackup())
+    b.square_pad("U1", "1", "SIG", 0, 0, 0.6, value="DRIVER")
+    b.square_pad("U2", "1", "SIG", 40, 0, 0.6, value="RECEIVER")
+    b.track("SIG", F, 0.35, (0, 0), (40, 0))
+    b.zone("GND", IN1, box(-5, -5, 20, 5))
+    b.zone("SHLD", IN1, box(20.5, -5, 45, 5))
+    b.zone("VCC", IN2, box(-5, -5, 45, 5))
+    got = {(a, n, lay): mm for a, n, lay, mm in propose_channel(b.snapshot(), driver="U1.1").covers}
+    assert got.keys() == {("In1.Cu", "GND", "F.Cu"), ("In1.Cu", "SHLD", "F.Cu"), ("In2.Cu", "VCC", "F.Cu")}
+    assert got[("In1.Cu", "GND", "F.Cu")] == pytest.approx(20.0, rel=1e-9)
+    assert got[("In1.Cu", "SHLD", "F.Cu")] == pytest.approx(19.5, rel=1e-9)
+    assert got[("In2.Cu", "VCC", "F.Cu")] == pytest.approx(0.5, rel=1e-9)     # the 0.5 mm split only

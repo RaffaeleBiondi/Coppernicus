@@ -74,15 +74,18 @@ Rules (each also returned in ``assumptions``)
     window, task 1.4) over the layers the channel's copper is on: the widest window proposes more
     candidates, never fewer. Which copper lies under which part of the line is for the sections.
     Copper under the line (:attr:`ChannelProposal.covers`, for the caller's checks; owner ruling
-    FS-1 of the Step C fix wave): per copper layer next to one the channel's tracks are on (the
-    next copper layer above or below in the stackup's order, only dielectric between), the length
-    of those tracks' centre-lines lying over each other net's copper there, seen from above (more
-    than ``TOLERANCE_MM``, the topology's contact band). Such copper acts as a reference for that
-    stretch (the extraction holds every conductor not the line's at 0 V). The copper measured is
-    the reference search's: every other net's filled zones, and the tracks, pads and vias of the
-    ground/power nets and of ``measure_nets``; another signal net's tracks and pads are not (a
-    crossing signal is a neighbour, its coupling crosstalk). Copper on the line's own layer
-    (coplanar) and on layers further away is not in it. The line's pads and vias are not the line.
+    FS-1 of the Step C fix wave, completed by the Step D coordinator's note): from each copper layer
+    the channel's tracks are on, on each side (above, below) in the stackup's order, the length of
+    those tracks' centre-lines lying over each other net's copper on the FIRST copper layer that
+    has copper under that stretch, seen from above (more than ``TOLERANCE_MM``, the topology's
+    contact band): the layers are walked outward and a stretch covered on a nearer layer is
+    shielded from the layers beyond it (a gap in the next layer's plane exposes the copper behind
+    it). Such copper acts as a reference for that stretch (the extraction holds every conductor not
+    the line's at 0 V). The copper measured (and shielding) is the reference search's: every other
+    net's filled zones, and the tracks, pads and vias of the ground/power nets and of
+    ``measure_nets``; another signal net's tracks and pads are not (a crossing signal is a
+    neighbour, its coupling crosstalk). Copper on the line's own layer (coplanar) and copper behind
+    a nearer layer's copper are not in it. The line's pads and vias are not the line.
     Topology issues of each channel net are passed on, the net named: as warnings, except
     ``zero_length`` (info), ``loop`` (classified above) and ``islands``: an ERROR when no one
     piece of the net's copper holds all its pins (the channel is broken), else a warning (copper
@@ -268,9 +271,9 @@ class ChannelProposal:
     # proposal's ``references`` stay the ground/power seed.
     overlaps: Tuple[Tuple[str, str, float], ...] = ()
     # (layer name, net, line layer name, covered_length_mm): the length of the channel's track
-    # centre-lines on ``line layer`` lying over that net's copper on ``layer``, the next copper layer
-    # above or below it, seen from above (module docstring, "Copper under the line"); the same copper
-    # as ``overlaps``. For the caller's checks.
+    # centre-lines on ``line layer`` lying over that net's copper on ``layer``, the first copper layer
+    # above or below it with copper under that stretch, seen from above (module docstring, "Copper
+    # under the line"); the same copper as ``overlaps``. For the caller's checks.
     covers: Tuple[Tuple[str, str, str, float], ...] = ()
 
     @property
@@ -838,7 +841,7 @@ class _Proposer:
         """Per copper layer, the ground/power nets whose copper there lies within ``window_mm`` of
         the channel's copper seen from above, the longest overlap first; the overlap of every net's
         copper found there (:attr:`ChannelProposal.overlaps`); and that copper under the line on the
-        copper layers next to the line's (:attr:`ChannelProposal.covers`)."""
+        first copper layer on each side with copper under each stretch (:attr:`ChannelProposal.covers`)."""
         channel = {g.net for g in graphs}
         pieces, lines = [], []
         lines_on: Dict[int, List[LineString]] = {}      # the track centre-lines per copper layer
@@ -867,9 +870,9 @@ class _Proposer:
         others: Dict[int, set] = {}
         name_of = {c.id: c.name for c in copper}
         overlaps: List[Tuple[str, str, float]] = []
-        covers: List[Tuple[str, str, str, float]] = []
         stack = [c.id for c in copper]                  # top to bottom: the next layers by position
         centre_on = {lid: shapely.union_all(ls) for lid, ls in lines_on.items()}
+        measured: Dict[int, List[Tuple[str, object]]] = {}  # per layer, each net's measured copper
         for (lid, net), geoms in near.items():
             ref = shapely.union_all(geoms).intersection(window)
             overlap = 0.0
@@ -877,12 +880,8 @@ class _Proposer:
                 overlap = float(centre.intersection(ref.buffer(window_mm, quad_segs=_QUAD_SEGS)).length)
             if lid in name_of:
                 overlaps.append((name_of[lid], net, overlap))
-                k = stack.index(lid)
-                for j in (k - 1, k + 1):                # the copper layers next to this one
-                    if 0 <= j < len(stack) and stack[j] in centre_on and not ref.is_empty:
-                        mm = float(centre_on[stack[j]].intersection(ref).length)
-                        if mm > TOLERANCE_MM:
-                            covers.append((name_of[lid], net, name_of[stack[j]], mm))
+                if not ref.is_empty:
+                    measured.setdefault(lid, []).append((net, ref))
             kind = self.classes.get(net, "signal")
             if kind not in (GROUND, POWER):
                 if (lid, net) in zoned:                   # the info issue names signal zones only (not
@@ -905,10 +904,37 @@ class _Proposer:
                             f"channel's copper (seen from above) on {c.name}: no reference net proposed "
                             "there", layer_id=c.id)
             out.append(LayerReferences(c.name, c.id, tuple(refs)))
+        covers = self._covers(stack, name_of, centre_on, measured)
         rank = {c.name: k for k, c in enumerate(copper)}
         overlaps.sort(key=lambda t: (rank[t[0]], _natural(t[1])))
         covers.sort(key=lambda t: (rank[t[0]], _natural(t[1]), rank[t[2]]))
         return tuple(out), tuple(overlaps), tuple(covers)
+
+    @staticmethod
+    def _covers(stack: Sequence[int], name_of: Dict[int, str], centre_on: Dict[int, object],
+                measured: Dict[int, List[Tuple[str, object]]]) -> List[Tuple[str, str, str, float]]:
+        """(layer, net, line layer, mm) of the copper under the line (:attr:`ChannelProposal.covers`):
+        from each layer the channel's tracks are on, on each side in the stackup's order, the copper
+        layers are walked outward; on each, every net's measured copper under the stretches of
+        centre-line still uncovered is measured, and that layer's copper then shields those stretches
+        from the layers further away (FS-1, the Step D coordinator's note: the FIRST copper layer with
+        copper under a stretch, not only the next layer)."""
+        out: List[Tuple[str, str, str, float]] = []
+        for line_id, line in centre_on.items():
+            k = stack.index(line_id)
+            for step in (-1, 1):
+                left = line
+                j = k + step
+                while 0 <= j < len(stack) and not left.is_empty:
+                    here = measured.get(stack[j], [])
+                    for net, ref in here:
+                        mm = float(left.intersection(ref).length)
+                        if mm > TOLERANCE_MM:
+                            out.append((name_of[stack[j]], net, name_of[line_id], mm))
+                    if here:
+                        left = left.difference(shapely.union_all([ref for _, ref in here]))
+                    j += step
+        return out
 
     def _other_copper(self, channel: set, bounds, measure_nets: Tuple[str, ...] = ()):
         """(layer, net, copper, from a zone) of every other net's zone, and of every ground/power

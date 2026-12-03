@@ -1089,3 +1089,14 @@ class SiProposal:
     reference_window_mm: float = 0.0
     blocked: bool = False
     ambiguous: bool = False
+
+
+@dataclass
+class SiCornerWaves:
+    """One corner's waveforms of an ``si solve`` channel (Task 2.6): ``times_s`` the accepted run's
+    grid (s, step ``step_s``) and ``voltages_v`` each probe's samples (V) by pin ("REF.PIN"). Written
+    to the channel's waveform CSV and PNG, never into the document."""
+    corner: str
+    step_s: float
+    times_s: Any
+    voltages_v: Dict[str, Any] = field(default_factory=dict)
