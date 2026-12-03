@@ -63,10 +63,13 @@ Method.
 - Domain check: the box clearance to the signal copper doubled on every side; reference copper and
   dielectric bands reaching the box wall are continued straight to the new wall (the cut already
   assumes they continue beyond the box: the 0 V wall stands in for them), bands outside the box are
-  dropped; solved on the 2h level's resolved settings, the base box at 2h being one of the levels
-  (h_far fixed, so only the domain changes). Not the coarsest level: there the two meshes' different
-  node layouts near the copper changed C by up to ~0.1 % (a T = 0 microstrip, 12 mm clearance: +0.09 %
-  against −0.005 % at h), at 2h by ~0.02 %. Copper drawn beyond the old box keeps its drawn extent. The
+  dropped; copper held at 0 V because the coupling window cuts it (named :data:`HELD_PREFIX`…, the
+  extractor's neighbour or floating copper at the window's largest size) is no such plane: it keeps its
+  drawn extent and does not count as a reference reaching a side wall (M1 review A, M6); solved on the
+  2h level's resolved settings, the base box at 2h being one of the levels (h_far fixed, so only the
+  domain changes). Not the coarsest level: there the two meshes' different node layouts near the copper
+  changed C by up to ~0.1 % (a T = 0 microstrip, 12 mm clearance: +0.09 % against −0.005 % at h), at 2h
+  by ~0.02 %. Copper drawn beyond the old box keeps its drawn extent. The
   box delta δ1 is ½(δC + δC0) of the change. When δ1 is at the noise level (≤ 0.05 %, a fixed threshold
   independent of the target), the truncation error is δ1 / (1 − 2^-2) (dipole decay: E(R) − E(2R) =
   ¾·E(R)). Above it, the far field is measured instead of assumed (Task 0.3b review I2 and re-review R1
@@ -76,8 +79,9 @@ Method.
   of a half-plane edge: a weak reference (a plane that does not reach the walls, an island: the field
   returning to infinity decays as 1/ln R): the impedance depends on copper outside the window, the
   truncation shown is δ1 + δ2 (a lower bound), and the estimate is not reliable. When no reference
-  conductor reaches either side wall of the box (a narrow reference), the second doubling runs whatever δ1
-  (Task 0.3b re-review 2 C1: a slow tail can sit under the 0.05 % trigger). Just above the trigger, r is
+  conductor reaches either side wall of the box (a narrow reference; held copper does not count), the
+  second doubling runs whatever δ1 (Task 0.3b re-review 2 C1: a slow tail can sit under the 0.05 %
+  trigger). Just above the trigger, r is
   close to the box check's noise: a dipole case has been seen at r 0.506 (falsely weak) and a weak one
   at 0.495 (re-review 2 NB2); the verdict near r = ½ is uncertain. r is judged only when the two changes
   are resolved, δ1 + δ2 > 0.05 % (round 3b ruling): where the references stop short of the side walls but
@@ -191,6 +195,11 @@ WEAK_REFERENCE_DECAY_RATIO = 0.5
 NO_REFERENCE_BOX_SHARE = 0.5
 #: Copper within this distance (mm) of the box wall counts as reaching it (the solver's touch distance).
 WALL_MM = TOUCH_MM
+#: Name prefix of reference copper held at 0 V because the coupling window cuts it (the extractor's
+#: "held:NET", :func:`coppernicus.engine.si.extract.cut_cross_section`): it reaches the box's side wall
+#: only because the window cuts it, so the domain check neither counts it as a reference reaching a side
+#: wall nor continues it to the enlarged box's walls as if it were a plane (M1 review A, M6).
+HELD_PREFIX = "held:"
 
 ORDER_MEASURED = "measured"
 ORDER_DECLARED = "declared"
@@ -414,14 +423,17 @@ def discretisation_error_pct(c_info: Extrapolation, c0_info: Extrapolation) -> f
 
 
 def _reference_reaches_a_side_wall(section: CrossSection) -> bool:
-    """Whether any reference copper reaches the box's left or right wall (within :data:`WALL_MM`). None
-    does: every reference is narrower than the window, and its tail may be logarithmic (re-review 2 C1).
+    """Whether any reference copper reaches the box's left or right wall (within :data:`WALL_MM`); copper
+    held at the window's edge (:data:`HELD_PREFIX`) does not count. None does: every reference is
+    narrower than the window, and its tail may be logarithmic (re-review 2 C1).
     A reference reaching one side wall only keeps the δ1 trigger: its far side is a half-plane edge,
     whose changes halve per doubling (a tail 2·δ1, against the dipole's 4/3·δ1: under the trigger at most
     0.033 % more than shown, by the half-plane model; not measured)."""
     box = section.box
     for c in section.conductors:
         if c.role != ROLE_REFERENCE:            # signal and floating copper are no reference
+            continue
+        if c.name.startswith(HELD_PREFIX):      # held at the window's edge: cut there, not a plane
             continue
         poly, lines = _copper(c)
         geom = shapely.union_all([poly, *lines])
@@ -572,7 +584,8 @@ def _continued_band(d: DielectricBand, old: DomainBox, new: DomainBox) -> Option
 def enlarged(section: CrossSection, factor: float = BOX_FACTOR) -> CrossSection:
     """The domain check's cut: the box's clearance to the signal copper multiplied by ``factor`` on
     every side (the box scaled about the signal copper's bounding box); reference copper reaching the
-    old box's walls continued straight to the new walls; dielectric bands crossing or reaching the old
+    old box's walls continued straight to the new walls, except copper held at the window's edge
+    (:data:`HELD_PREFIX`: its drawn extent, it is no plane); dielectric bands crossing or reaching the old
     top/bottom wall continued to the new one, bands outside the old box dropped; signal and floating
     copper unchanged (both lie inside the box); conformal coats kept (their regions follow the copper
     and the new box when solved)."""
@@ -590,7 +603,8 @@ def enlarged(section: CrossSection, factor: float = BOX_FACTOR) -> CrossSection:
     sx0, sz0, sx1, sz1 = signal.bounds
     new = DomainBox(sx0 - factor * (sx0 - old.x0_mm), sx1 + factor * (old.x1_mm - sx1),
                     sz0 - factor * (sz0 - old.z0_mm), sz1 + factor * (old.z1_mm - sz1))
-    conductors = tuple(_continued(c, old, new) if c.role == ROLE_REFERENCE else c for c in section.conductors)
+    conductors = tuple(_continued(c, old, new) if c.role == ROLE_REFERENCE
+                       and not c.name.startswith(HELD_PREFIX) else c for c in section.conductors)
     bands = tuple(b for b in (_continued_band(d, old, new) for d in section.dielectrics) if b is not None)
     # every other field (the conformal coats: derived from the copper when solved) carries over
     return replace(section, conductors=conductors, dielectrics=bands, box=new)

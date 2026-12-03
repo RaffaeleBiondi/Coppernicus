@@ -1942,3 +1942,65 @@ def test_graph_is_plain_data_with_assumptions():
     assert first.start_mm == (0.0, 0.0) and first.end_mm == (Arcs.STRAIGHT, 0.0)
     arc = next(s.edge for s in p.steps if s.edge.kind == "arc")
     assert arc.center_mm == pytest.approx((Arcs.STRAIGHT, Arcs.R), abs=1e-9)
+
+
+# ---------------------------------------------------------------------- M1 review A, M8: the contact band
+
+TOL = topology.TOLERANCE_MM
+
+
+def _band_via_via(b, depth):
+    b.square_pad("U1", "1", "N", -5.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (-5.0, 0.0), (0.0, 0.0))
+    b.via("N", 0.0, 0.0)                                  # dia 0.6: radius 0.3
+    b.via("N", 0.6 - depth, 0.0)                          # its disc overlaps the first's by ``depth``
+    return lambda g: (pad(g, "U1"), node_at(g, 0.6 - depth, 0.0, F).id)
+
+
+def _band_via_pad(b, depth):
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)           # its edge at x = 0.3
+    b.via("N", 0.6 - depth, 0.0)                          # radius 0.3: into the pad by ``depth``
+    return lambda g: (pad(g, "U1"), node_at(g, 0.6 - depth, 0.0, F).id)
+
+
+def _band_track_pad(b, depth):
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (0.4 - depth, 0.0), (5.0, 0.0))  # its round end (radius 0.1) into U1 by ``depth``
+    b.square_pad("U2", "1", "N", 5.0, 0.0, 0.6)
+    return lambda g: (pad(g, "U1"), pad(g, "U2"))
+
+
+def _band_arc_track(b, depth):
+    b.square_pad("U1", "1", "N", -5.0, 0.0, 0.6)
+    b.track("N", F, 0.2, (-5.0, 0.0), (5.0, 0.0))
+    h = 0.2 - depth                                       # the semicircle's lowest point (r 1, width 0.2)
+    b.arc("N", F, 0.2, (-1.0, h + 1.0), (0.0, h), (1.0, h + 1.0))
+    b.square_pad("U3", "1", "N", -1.0, h + 1.0, 0.3)
+    return lambda g: (pad(g, "U1"), pad(g, "U3"))
+
+
+def _band_pad_pad(b, depth):
+    b.square_pad("U1", "1", "N", 0.0, 0.0, 0.6)
+    b.square_pad("U3", "1", "N", 0.6 - depth, 0.0, 0.6)   # an overlap of depth × 0.6 mm²
+    return lambda g: (pad(g, "U1"), pad(g, "U3"))
+
+
+#: The 1.2x ruling (OPTION 2): a contact needs an exact overlap deeper than the tolerance, so exact tangency
+#: and half the tolerance only touch; two pads (and two straight tracks) overlap by drawn area instead, so
+#: any area above the tolerance squared joins them (half the tolerance × 0.6 mm is 3e-7 mm² > 1e-12 mm²).
+BAND_KINDS = {"via-via": (_band_via_via, (False, False, True)),
+              "via-pad": (_band_via_pad, (False, False, True)),
+              "track-pad": (_band_track_pad, (False, False, True)),
+              "arc-track": (_band_arc_track, (False, False, True)),
+              "pad-pad": (_band_pad_pad, (False, True, True))}
+
+
+@pytest.mark.parametrize("kind", sorted(BAND_KINDS))
+@pytest.mark.parametrize("at", [0, 1, 2], ids=["tangent", "half the tolerance", "twice the tolerance"])
+def test_the_contact_band_per_kind(kind, at):
+    """M1 review A, M8: the join decision at depth 0, 0.5 × and 2 × the 1e-6 mm tolerance, per kind."""
+    build, expected = BAND_KINDS[kind]
+    b = _board()
+    ends = build(b, (0.0, 0.5 * TOL, 2.0 * TOL)[at])
+    g = net_graph(b.snapshot(), "N")
+    assert g.connected(*ends(g)) is expected[at]

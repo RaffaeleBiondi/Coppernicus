@@ -589,7 +589,8 @@ SRC_SLOT_D = ("Slot D: Johnson & Graham, High-Speed Digital Design (1993), ch. 5
 BRANCH_NOTE = ("a T node: its arms' lines are their own sections (Tasks 1.4/1.5 on each arm, 2.1); "
                "no junction capacitance")
 SRC_FRINGE = ("Pozar, Microwave Engineering, ch. 3 (microstrip: the effective permittivity's "
-              "narrow-strip limit (εr + 1)/2)")
+              "narrow-strip limit (εr + 1)/2). UNVERIFIED (its equation number in the book was not "
+              "checked)")
 
 Plane = Tuple[str, str]                 # (net, copper layer name)
 _PIECE_SUFFIX = re.compile(r" \(piece \d+\)$")
@@ -649,7 +650,8 @@ CHANNEL_ASSUMPTIONS: Tuple[str, ...] = (
     "a regular polygon (twice its vertices' radius), otherwise the rectangle of the pad's area with its "
     "minimum rotated rectangle's aspect ratio (rounded and other shapes, an approximation); on an outer "
     "layer the fringing permittivity is (εr + 1)/2, the field at a conductor edge on a dielectric-air "
-    "interface (judgement; " + SRC_FRINGE + "), the solder mask left out as in the cuts until Task 1.5. "
+    "interface (judgement; " + SRC_FRINGE + "); the solder mask is not in the pad model (air above the "
+    "pad's edge), though the line's cuts carry a conformal mask (Task 1.5). "
     "A plated pad's own C to the planes is not modelled (warned); its barrel is.",
     "Branches (Task 1.4's branch regions, and tracks leaving one of the path's pads or vias) are T nodes: "
     "each arm is followed through plain joints to its first pad, via, branch or open end (an open end: "
