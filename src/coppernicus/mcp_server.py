@@ -315,11 +315,47 @@ def _dump(model: Optional[BaseModel]) -> Optional[dict]:
     return None if model is None else model.model_dump(exclude_none=True)
 
 
+# ------------------------------------------------- si ibis (Task 3.5: the user's IBIS library, D15, D17)
+
+def _register_si_ibis_tools(mcp: MCPServer) -> None:
+    """si_ibis_import (WRITES_FILE: it copies into the user's IBIS library only, D17) and
+    si_ibis_list (READ_ONLY), over :mod:`coppernicus.service.ibis`."""
+
+    @mcp.tool(annotations=WRITES_FILE)
+    def si_ibis_import(path: Annotated[str, Field(
+            description="Absolute path of the .ibs or .pkg file the user gave (only read).")]
+                       ) -> dict[str, Any]:
+        """Copy an IBIS (.ibs) file, with the .pkg file next to it that its [Package Model] names, or a
+        .pkg file, into the user's IBIS library (a folder outside every project, by default
+        Coppernicus/IBIS in the user's Documents, made on this first need; the path is returned).
+        Nothing else is written: not the project, not the original. The file is read first: one that
+        does not parse is refused (ibis_invalid). Re-importing the same bytes changes nothing. Returns
+        each file's reference {library, sha256} (what a project's si.models entry names) and
+        project_models, one si.models entry per component, checked by the project loader. Vendor
+        IBIS files are often confidential: never quote their contents."""
+        if not Path(path).is_absolute():
+            return _error_result({"code": E.INVALID_INPUT, "message": f"{path!r} is not an absolute path",
+                                  "hint": "give the absolute path of the .ibs or .pkg file"})
+        from coppernicus.service import ibis as service
+        return _call("si_ibis_import", service.import_ibis, path)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def si_ibis_list() -> dict[str, Any]:
+        """The user's IBIS library: its folder (library_status "not created yet" until the first
+        import), where the folder comes from (library_source: environment, setting or default) and
+        each file's name, sha256, size_bytes, components, models and package models; intact false:
+        the file changed since it was imported, and projects that use it are refused until it is
+        imported again. Nothing is written."""
+        from coppernicus.service import ibis as service
+        return _call("si_ibis_list", service.list_ibis)
+
+
 def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> MCPServer:
     """The MCP server with Coppernicus's tools, over ``session`` (a new one by default)."""
     session = session or Session()
     mcp = MCPServer("coppernicus", title="Coppernicus", version=__version__,
                     instructions=INSTRUCTIONS, log_level=log_level)
+    _register_si_ibis_tools(mcp)                 # si_ibis_import, si_ibis_list (Task 3.5)
 
     @mcp.tool(annotations=READ_ONLY)
     def open_board(path: Annotated[str, Field(description="Absolute path to a .kicad_pcb (or ODB++, "

@@ -58,3 +58,21 @@ def app_settings_kept_apart(tmp_path_factory):
         os.environ.pop(SETTINGS_DIR_ENV, None)
     else:
         os.environ[SETTINGS_DIR_ENV] = before
+
+
+@pytest.fixture(scope="session", autouse=True)
+def ibis_library_kept_apart(tmp_path_factory):
+    """The user's IBIS library (Task 3.5) goes into a folder of the run, never the Documents folder
+    (its default, made on first need) or a folder the user set: COPPERNICUS_IBIS_LIBRARY, which wins
+    over both, for this process and every child it starts."""
+    import os
+
+    from coppernicus.ibis_library import ENV_LIBRARY
+    folder = tmp_path_factory.mktemp("ibis-library") / "library"
+    before = os.environ.get(ENV_LIBRARY)
+    os.environ[ENV_LIBRARY] = str(folder)
+    yield folder
+    if before is None:
+        os.environ.pop(ENV_LIBRARY, None)
+    else:
+        os.environ[ENV_LIBRARY] = before

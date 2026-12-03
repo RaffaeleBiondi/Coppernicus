@@ -50,6 +50,11 @@ the others are; with ``--json`` the full document is printed, each blocked chann
 its error); precedence 2, 1, 3, 0. Short stretches are listed, never judged; the extraction's
 accuracy is reported, never a fail. It meshes with the rust mesher only (no ``--mesher``).
 
+``si ibis import FILE [--json]`` copies a .ibs (with the .pkg its [Package Model] names) or a .pkg
+file into the user's IBIS library after reading it; ``si ibis list [--library] [--set-library FOLDER |
+--reset-library] [--json]`` shows the library's folder (made or not) and files, and sets or removes the
+folder setting (``coppernicus.service.ibis``, ``coppernicus.ibis_library``). Both exit 0, or 2 on an error.
+
 With ``--json`` a command prints one JSON document on stdout (the data the MCP tools
 return, units in every key name) and nothing else; an error is printed as
 ``{"error": {"code", "message", "hint"}}`` with exit code 2. Progress (``-v``) goes to stderr.
@@ -868,6 +873,111 @@ def _cmd_si_extract(args) -> int:
     return _exit_for_si(doc)
 
 
+# ------------------------------------------------- si ibis (Task 3.5: the user's IBIS library, D15, D17)
+
+_IBIS_JSON_HELP = "print a JSON document on stdout (for scripts and agents)"
+
+
+def _add_si_ibis_parsers(si) -> None:
+    """``si ibis import FILE`` and ``si ibis list [--library] [--set-library FOLDER | --reset-library]``,
+    over :mod:`coppernicus.service.ibis`. Exit 0, or 2 on an error."""
+    p = si.add_parser("ibis", help="the user's IBIS library: import a .ibs or .pkg file, list the library")
+    sub = p.add_subparsers(dest="si_ibis_command")
+    p.set_defaults(func=_cmd_si_ibis_usage, si_ibis_parser=p)
+    q = sub.add_parser("import", help="copy a .ibs file (with the .pkg its [Package Model] names) or a .pkg "
+                                      "file into the IBIS library, after reading it")
+    q.add_argument("file", help="the .ibs or .pkg file (the original is only read)")
+    q.add_argument("--json", action="store_true", help=_IBIS_JSON_HELP)
+    q.set_defaults(func=_cmd_si_ibis_import)
+    q = sub.add_parser("list", help="the IBIS library's folder and files (its folder is shown, made or not)")
+    q.add_argument("--library", action="store_true",
+                   help="show only the library folder, where it comes from and whether it is made yet")
+    which = q.add_mutually_exclusive_group()
+    which.add_argument("--set-library", metavar="FOLDER",
+                       help="save FOLDER as your IBIS library folder (a user setting, outside every project "
+                            "and repository; COPPERNICUS_IBIS_LIBRARY still wins); it is made on first "
+                            "import")
+    which.add_argument("--reset-library", action="store_true",
+                       help="remove that setting: the default folder again (Coppernicus/IBIS in your "
+                            "Documents)")
+    q.add_argument("--json", action="store_true", help=_IBIS_JSON_HELP)
+    q.set_defaults(func=_cmd_si_ibis_list)
+
+
+def _cmd_si_ibis_usage(args) -> int:
+    args.si_ibis_parser.print_help(sys.stderr)
+    return EXIT_ERROR
+
+
+_IBIS_SOURCE_TEXT = {"environment": "from COPPERNICUS_IBIS_LIBRARY", "setting": "your setting",
+                     "default": "the default: Coppernicus/IBIS in your Documents folder"}
+
+
+def _ibis_folder_lines(doc) -> List[str]:
+    lines = [f"IBIS library: {doc['library_folder']}",
+             f"  ({_IBIS_SOURCE_TEXT.get(doc['library_source'], doc['library_source'])}; "
+             f"{doc['library_status']}; settings file {doc['settings_file']})"]
+    if doc.get("created_library_folder"):
+        lines.append("  the folder was made now")
+    return lines
+
+
+def _ibis_file_lines(f) -> List[str]:
+    lines = [f"  {f['name']}  sha256 {f['sha256']}  {f['size_bytes']} bytes"
+             + (f"  {f['status']}" if "status" in f else "")
+             + ("  CHANGED SINCE IMPORT" if f.get("intact") is False else "")]
+    if f.get("named_by"):
+        lines.append(f"      the .pkg of {f['named_by']}")
+    for key in ("components", "models", "package_models"):
+        if f.get(key):
+            lines.append(f"      {key.replace('_', ' ')}: {', '.join(f[key])}")
+    if f.get("error"):
+        lines.append(f"      error: {f['error']}")
+    return lines
+
+
+def _cmd_si_ibis_import(args) -> int:
+    """``si ibis import FILE``: :func:`coppernicus.service.ibis.import_ibis`."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import ibis as service
+    try:
+        doc = service.import_ibis(args.file)
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+        return EXIT_OK
+    lines = _ibis_folder_lines(doc) + [line for f in doc["files"] for line in _ibis_file_lines(f)]
+    lines += [f"  warning: {w}" for w in doc["warnings"]]
+    if doc["project_models"]:
+        lines.append("si: models: entries to paste into the project (YAML; rename them as you like):")
+        lines += [f"  - {json.dumps(m, ensure_ascii=False)}" for m in doc["project_models"]]
+    print("\n".join(lines))
+    return EXIT_OK
+
+
+def _cmd_si_ibis_list(args) -> int:
+    """``si ibis list``: the library (:func:`coppernicus.service.ibis.list_ibis`); ``--library``
+    only its folder; ``--set-library`` / ``--reset-library`` change the user setting first."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import ibis as service
+    try:
+        if args.set_library is not None or args.reset_library:
+            service.set_library(None if args.reset_library else args.set_library)
+        doc = service.library_info() if args.library else service.list_ibis()
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+        return EXIT_OK
+    lines = _ibis_folder_lines(doc)
+    if not args.library:
+        lines += [line for f in doc["files"] for line in _ibis_file_lines(f)] or ["  no file imported yet"]
+    lines += [f"  warning: {w}" for w in doc["warnings"]]
+    print("\n".join(lines))
+    return EXIT_OK
+
+
 def _cmd_mcp(args) -> int:
     from coppernicus.mcp_server import run_stdio
     return run_stdio(out_dir=args.out, log_file=args.log_file, log_level=args.log_level,
@@ -1026,7 +1136,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("si", help="signal integrity (0.6): propose a channel, extract its lines")
     si = p.add_subparsers(dest="si_command")
     p.set_defaults(func=_cmd_si_usage, si_parser=p)
-    q = si.add_parser("propose", help="the channel of a net or driver pin, and the project entry to paste")
+    _add_si_ibis_parsers(si)                     # si ibis import|list (Task 3.5)
+    q = si.add_parser("propose",help="the channel of a net or driver pin, and the project entry to paste")
     q.add_argument("board", help="a board file (.kicad_pcb, ...)")
     q.add_argument("--net", help="the channel's start net")
     q.add_argument("--driver", metavar="REF.PIN",
