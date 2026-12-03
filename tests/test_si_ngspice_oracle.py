@@ -278,6 +278,28 @@ def model_variant(model, variant, corner):
     return model if variant == "file" else drv_cases.retabulated(model, corner)
 
 
+#: The k(t) jump at the cut must matter: at least 10 x the extraction's own Ku/Kd tolerance (task 0.4b
+#: gate (b)(2), 2 % of full scale), fixed before measuring (measured 0.85-0.90 in Ku, 0.17-0.23 in Kd).
+MIN_JUMP = 10 * drv_cases.GATE_B_KUKD
+
+
+def the_jump(k):
+    """(time, value before, value after) of a k(t) Pwl's one jump."""
+    ts, ls = k.times_s, k.levels
+    j = next(i for i in range(len(ts) - 1) if ts[i] == ts[i + 1])
+    return ts[j], ls[j], ls[j + 1]
+
+
+def jump_late(k, h):
+    """``k`` with its jump taken ``h`` late (the value before it held until t + h): a mishandled jump."""
+    t, before, _ = the_jump(k)
+    late = t + h
+    after = float(k.at(np.array([late]))[0])
+    pts = ([p for p in zip(k.times_s, k.levels) if p[0] < t] + [(t, before), (late, before), (late, after)]
+           + [p for p in zip(k.times_s, k.levels) if p[0] > late])
+    return Pwl(tuple(p[0] for p in pts), tuple(p[1] for p in pts))
+
+
 @pytest.mark.parametrize("corner", it.CORNERS)
 def test_two_edge_driver_exports_at_the_start_step(synthetic_model, corner):
     """The non-uniform model's two-edge driver exports at the production start step and at the 20-80 %
@@ -338,9 +360,12 @@ def test_gate_two_edge_driver_native_vs_ngspice(synthetic_model, variant, corner
     items, circuit, h, stop, swing, driver = two_edge_driver(model, corner)
     assert any("cut by the next edge" in w for w in driver.subcircuit.warnings)
     assert len(driver.switching.ku.jumps_s(stop)) == 1 and len(driver.switching.kd.jumps_s(stop)) == 1
+    jumps = [abs(a - b) for _, b, a in (the_jump(driver.switching.ku), the_jump(driver.switching.kd))]
     worst, _, _, _, raw = compare(items, h, stop, ("pad",), swing, nodes=("pad",))
-    print(f"\ntwo-edge driver ({variant}, {corner}, h {h:.4g} s): max |native - ngspice| = {worst:.3e} of "
-          f"the swing {swing:.4g} V ({len(raw.times_s)} ngspice points)")
+    print(f"\ntwo-edge driver ({variant}, {corner}, h {h:.4g} s, Ku/Kd jump {jumps[0]:.3f}/{jumps[1]:.3f}): "
+          f"max |native - ngspice| = {worst:.3e} of the swing {swing:.4g} V ({len(raw.times_s)} ngspice "
+          "points)")
+    assert max(jumps) >= MIN_JUMP
     assert worst <= GATE_SWING
 
 
@@ -352,7 +377,8 @@ def test_oracle_gates_can_fail(monkeypatch, synthetic_model):
     the lattice case with the native line's Z0 10 % high; the asymmetric pair with the NATIVE modal
     decomposition broken (one modal impedance 10 % high, task 0.2's ``scale_z`` fault: the exporter
     decomposes the line itself, so ngspice does not share the fault); the driver with C_comp missing
-    from the netlist only."""
+    from the netlist only; the two-edge driver (file model, typ) with the netlist's Ku/Kd jump taken
+    one step h late (a mishandled jump)."""
     rs, rl = 25.0, float("inf")
     wave = Step(0.0, tline_cases.V1)
     good = tline_cases.line_circuit(rs, rl, wave)
@@ -383,9 +409,20 @@ def test_oracle_gates_can_fail(monkeypatch, synthetic_model):
     swing = abs(w.v_typ_v[-1] - w.v_typ_v[0])
     spice = np.interp(native.times_s, raw.times_s, raw.node_v(net, "pad"))
     driver_err = float(np.max(np.abs(native.node_voltages_v["pad"] - spice))) / swing
+    items, circuit, h, stop, swing, two = two_edge_driver(synthetic_model, "typ")
+    late = dataclasses.replace(two.subcircuit, elements=tuple(
+        dataclasses.replace(e, k=jump_late(e.k, h)) if e.name in ("U1.pullup", "U1.pulldown") else e
+        for e in two.subcircuit.elements))
+    native = tr.simulate(circuit, h, stop)
+    net = export_spice_items(("pad",), [late, items[1]], ("pad",), step_s=h, stop_s=stop, step_points=True)
+    raw = run_ngspice(net)
+    spice = np.interp(native.times_s, raw.times_s, raw.node_v(net, "pad"))
+    jump_err = float(np.max(np.abs(native.node_voltages_v["pad"] - spice))) / swing
     print(f"\ncan fail: lattice Z0 +10 % {lattice_err:.3g}, native modal Z +10 % {pair_err:.3g}, driver "
-          f"without C_comp in the netlist {driver_err:.3g} (of the swing; gate {GATE_SWING:g})")
+          f"without C_comp in the netlist {driver_err:.3g}, two-edge driver with the netlist's k(t) jump one "
+          f"step late {jump_err:.3g} (of the swing; gate {GATE_SWING:g})")
     assert lattice_err > GATE_SWING and pair_err > GATE_SWING and driver_err > GATE_SWING
+    assert jump_err > GATE_SWING
 
 
 # --------------------------------------------------------------------------- security and syntax

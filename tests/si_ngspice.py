@@ -55,7 +55,8 @@ def ngspice_env(environ=None, *, windows: bool = os.name == "nt", extra=None) ->
 
 def ngspice_version() -> str:
     """The first ``ngspice-NN`` line of ``ngspice --version`` (e.g. "ngspice-47")."""
-    out = subprocess.run([NGSPICE, "--version"], capture_output=True, text=True, timeout=60).stdout
+    out = subprocess.run([NGSPICE, "--version"], capture_output=True, text=True, timeout=60,
+                         env=ngspice_env()).stdout
     found = re.search(r"ngspice-[0-9A-Za-z.+\-]+", out)
     return found.group(0) if found else out.strip().splitlines()[0]
 

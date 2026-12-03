@@ -474,7 +474,8 @@ def ngspice_version() -> str | None:
     exe = shutil.which("ngspice")
     if exe is None:
         return None
-    out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60).stdout
+    out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60,
+                         env=ngspice_env()).stdout
     found = re.search(r"ngspice-[0-9A-Za-z.+\-]+", out)
     return found.group(0) if found else None
 
