@@ -531,6 +531,25 @@ def test_an_unconfirmed_reference_on_a_layer_the_channel_uses_blocks_naming_the_
     assert e.value.code == "si_not_confirmed" and "GND on In1.Cu" in e.value.message
 
 
+def test_a_reference_net_used_on_a_layer_with_no_entry_for_it_blocks_naming_the_layer(tmp_path):
+    """Per-layer form: GND confirmed on B.Cu only, while the channel runs over the GND plane on
+    In1.Cu. The engine would take GND as reference copper there too, where it was never confirmed:
+    that blocks the channel, naming In1.Cu (deleting an unconfirmed entry is no way around it)."""
+    refs = {"B.Cu": [{"net": "GND", "confirmed": True}]}
+    with pytest.raises(ServiceError) as e:
+        _extract(_project(tmp_path, S.microstrip_board, [_channel(refs=refs)]))
+    assert e.value.code == "si_not_confirmed" and "GND on In1.Cu" in e.value.message
+    assert "not entered" in e.value.message
+
+
+def test_the_text_report_lists_a_blocked_channel_apart_from_the_workers(tmp_path, capsys):
+    channels = [_channel(name="A", refs=[{"net": "GND"}]), _channel(name="B")]
+    path = _project(tmp_path, S.microstrip_board, channels)
+    code, out = _cli(["si", "extract", str(path), "--workers", "1", "--out", str(tmp_path / "o")], capsys)
+    used = next(line for line in out.splitlines() if line.startswith("Workers:"))
+    assert code == 2 and "used: B 1" in used and "A" not in used.split("used:")[1]
+
+
 def test_an_unconfirmed_reference_on_a_layer_the_channel_does_not_use_is_a_warning(tmp_path):
     refs = {"In1.Cu": [{"net": "GND", "confirmed": True}], "F.Cu": [{"net": "GND"}]}
     doc = _extract(_project(tmp_path, S.microstrip_board, [_channel(refs=refs)]))

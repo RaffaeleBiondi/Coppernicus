@@ -368,7 +368,9 @@ def _check_reference_use(ch: SiChannel, prop: CH.ChannelProposal, bad: Callable[
                          warnings: List[str]) -> None:
     """An unconfirmed reference net on a layer the channel uses blocks the channel, naming the
     layer; elsewhere it is a warning. A layer is used when the proposal finds that net's copper on it
-    within the window of the channel's copper (``overlap_length_mm`` > 0)."""
+    within the window of the channel's copper (``overlap_length_mm`` > 0). In the per-layer form a
+    confirmed net is reference copper wherever it lies (Task 1.4), so a layer it is used on with no
+    confirmed entry for it there blocks too: deleting an unconfirmed entry is no way around it."""
     overlap = {(r.layer, n.net): n.overlap_length_mm for r in prop.references for n in r.nets
                if n.overlap_length_mm > 0}
     unconf = ch.unconfirmed_reference_nets()
@@ -390,6 +392,17 @@ def _check_reference_use(ch: SiChannel, prop: CH.ChannelProposal, bad: Callable[
         else:
             warnings.append(f"reference net {n} is not confirmed; not used: no copper of it within the "
                             "window of the channel's copper on any layer")
+    conf = ch.confirmed_reference_nets()
+    if isinstance(conf, dict):
+        every = {n for nets in conf.values() for n in nets}
+        listed = set(pairs)
+        for layer, n in sorted(overlap):
+            if n in every and n not in conf.get(layer, ()) and (n, layer) not in listed:
+                where = ", ".join(lay for lay, nets in conf.items() if n in nets)
+                bad(E.SI_NOT_CONFIRMED, f"reference net {n} on {layer} is not entered for {layer}: the "
+                    f"channel runs within its window there ({overlap[(layer, n)]:.4g} mm) and {n}, "
+                    f"confirmed on {where}, is reference copper wherever it lies; add it confirmed under "
+                    f"{layer}")
 
 
 def _plan(board, ch: SiChannel, window_mm: Optional[float]) -> Tuple[Optional[_Plan], List[Tuple[str, str]]]:

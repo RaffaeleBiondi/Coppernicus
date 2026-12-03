@@ -45,7 +45,8 @@ error, against the channel's ``limits: {z0_min_ohm, z0_max_ohm}``: 0 every judge
 them (or no Z0 limit set: nothing judged), 1 a section's band outside them, 3 a section with a
 limit not judged (across a limit, no reference, no reliable estimate...), 2 on an error, a blocked
 channel included (an unconfirmed reference net or series value: that channel is not extracted, the
-others are); precedence 2, 1, 3, 0. Short stretches are listed, never judged; the extraction's
+others are; with ``--json`` the full document is printed, each blocked channel's entry carrying
+its error); precedence 2, 1, 3, 0. Short stretches are listed, never judged; the extraction's
 accuracy is reported, never a fail. It meshes with the rust mesher only (no ``--mesher``).
 
 With ``--json`` a command prints one JSON document on stdout (the data the MCP tools

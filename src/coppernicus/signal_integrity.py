@@ -598,7 +598,7 @@ def si_text(doc: Dict[str, Any]) -> List[str]:
     s = doc.get("settings", {})
     if s:
         used = ", ".join(f"{e['channel']} {e.get('workers')}"
-                         for e in doc.get("estimate", {}).get("channels", []))
+                         for e in doc.get("estimate", {}).get("channels", []) if "error" not in e)
         lines.append(f"Workers: up to {s.get('workers')} ({s.get('workers_policy', '')}); used: {used}")
     lines.append(f"Assumptions: {len(doc['assumptions'])} (in the summary)")
     for w in doc["warnings"]:
