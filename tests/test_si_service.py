@@ -1,0 +1,442 @@
+"""SI service, Task 2.6: ``solve_si`` (extract -> discontinuities -> loss estimate -> build -> accepted
+transient per corner -> measurements -> verdicts), its document, its estimate and ``confirm_large``, the
+stop-time rule, the closed-form gate (E4 M2: "measurements match the synthetic known answers"), the
+project-load warnings, and ``write_project``'s ``si`` block. Synthetic boards only."""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+import yaml
+from test_si_cli import UNIT_SUFFIXES, UNITLESS
+
+from coppernicus.engine import synthetic as S
+from coppernicus.engine.synthetic import Microstrip
+from coppernicus.project import Project, ProjectWarning
+from coppernicus.service import ServiceError, Session
+from coppernicus.service import si as service
+
+SWING_V = 3.3
+EDGE_10_90_S = 100e-12          # the closed-form channel's driver edge (0-100 % ramp 125 ps)
+T0_S = 0.1e-9                   # its step's start
+R_OUT_OHM = 20.0                # below Z0: the driver pad crosses 50 % of the swing inside its ramp
+DOC = 1e-6                      # documents round numbers to 7 significant digits
+
+
+@pytest.fixture(autouse=True)
+def _cache_in_tmp(tmp_path_factory, monkeypatch):
+    """Every default extraction cache in a temp dir: never the user's cache dir."""
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path_factory.mktemp("si-cache")))
+
+
+def _line_channel(name="LINE", *, thresholds="jesd8_lvcmos33", limits=None, stimulus=None, driver=None,
+                  receiver=None, series=None, driver_pin="U1.1", receiver_pin="U2.1"):
+    """The closed-form channel: a simple Thevenin driver (R_OUT_OHM, SWING_V, EDGE_10_90_S) into one
+    uniform line, an open receiver (no input capacitance) with ``thresholds``."""
+    rx = {"pin": receiver_pin, "confirmed": True, "simple": {"c_in_f": 0.0}}
+    if thresholds is not None:
+        rx["thresholds"] = thresholds
+    ch = {"name": name, "reference_nets": {"In1.Cu": [{"net": "GND", "confirmed": True}]},
+          "driver": driver or {"pin": driver_pin, "confirmed": True,
+                               "simple": {"r_out_ohm": R_OUT_OHM, "v_high_v": SWING_V,
+                                          "edge_10_90_s": EDGE_10_90_S}},
+          "receivers": [receiver or rx],
+          "stimulus": stimulus or {"kind": "step", "delay_s": T0_S, "stop_s": 3e-9}}
+    if limits is not None:
+        ch["limits"] = limits
+    if series is not None:
+        ch["series_parts"] = series
+    return ch
+
+
+def _project(tmp_path, channels, *, board=S.microstrip_board, name="p", extra=None):
+    path_board = tmp_path / "board.kipi.json"
+    if not path_board.exists():
+        S.save_snapshot(board(), path_board)
+    data = {"board": path_board.name, "si": {"channels": channels}, **(extra or {})}
+    path = tmp_path / f"{name}.coppernicus.yml"
+    Project.from_dict(data, path).save(path)
+    return path
+
+
+def _solve(path, **kw):
+    kw.setdefault("out_dir", Path(path).parent / "out")
+    return service.solve_si(path, **kw)
+
+
+def _waves(doc_channel, corner="nominal"):
+    """{pin: (t_s, v_v)} of one corner from the channel's waveform CSV."""
+    rows = list(csv.DictReader(open(doc_channel["waveform_csv"], encoding="utf-8")))
+    rows = [r for r in rows if r["corner"] == corner]
+    t = np.array([float(r["time_s"]) for r in rows])
+    return {pin: (t, np.array([float(r[f"{pin}_v"]) for r in rows])) for pin in doc_channel["probes"]}
+
+
+@pytest.fixture(scope="module")
+def line_doc(tmp_path_factory):
+    """One solve of the closed-form channel with limits that pass (shared by the document tests)."""
+    tmp = tmp_path_factory.mktemp("line")
+    limits = {"overshoot_v": 2.0, "delay_max_s": 1e-9}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path_factory.mktemp("si-cache-line")))
+        return _solve(_project(tmp, [_line_channel(limits=limits)]))
+
+
+# ---------------------------------------------------------------------- the document
+
+def test_the_solve_document_has_its_parts_with_a_unit_in_every_key(line_doc):
+    """A5: kind, verdict, failed, not_judged, channels (each: its extraction, the built model, the
+    stimulus and window, per corner step, accuracy, probes and verdicts), assumptions, warnings,
+    mesher, versions, estimate, the files; JSON-serialisable with a unit in every number's key."""
+    doc = line_doc
+    assert doc["kind"] == "si_solve"
+    for key in ("verdict", "verdict_note", "failed", "not_judged", "channels", "assumptions", "warnings",
+                "mesher", "versions", "estimate", "summary_file", "stats"):
+        assert key in doc, key
+    assert doc["versions"]["coppernicus"] and doc["versions"]["extractor"]
+    (ch,) = doc["channels"]
+    assert ch["name"] == "LINE" and list(ch["corners"]) == ["nominal"]
+    corner = ch["corners"]["nominal"]
+    for key in ("step_s", "start_step_s", "halvings", "accuracy", "probes", "verdicts", "verdict"):
+        assert key in corner, key
+    acc = corner["accuracy"]
+    for key in ("extraction_err_pct", "timestep_err_v", "timestep_err_pct_of_swing", "within_target",
+                "target_pct_of_swing"):
+        assert key in acc, key
+    assert set(corner["probes"]) == {"U1.1", "U2.1"}
+    assert corner["probes"]["U2.1"]["role"] == "receiver" and corner["probes"]["U1.1"]["role"] == "driver"
+    for v in corner["verdicts"]:
+        assert {"item", "value", "limit", "source", "verdict", "probe", "edge_index"} <= set(v)
+    assert ch["extraction"]["routes"] and ch["model"]["sections"] and ch["model"]["lines"]
+    assert ch["stimulus"]["kind"] == "step" and ch["stimulus"]["window_stop_s"] >= 3e-9
+    assert Path(ch["waveform_csv"]).is_file() and Path(ch["waveform_png"]).is_file()
+    assert Path(ch["z0_png"]).is_file() and Path(doc["summary_file"]).is_file()
+    assert json.loads(Path(doc["summary_file"]).read_text(encoding="utf-8")) == doc
+    assert _unit_problems({k: v for k, v in doc.items() if k != "mesher"}) == []
+
+
+# Verdict entries carry ``value`` and ``limit`` with the unit in the item's name (si_verdicts); counts and
+# indices have none; a mapping under a key with a unit (a measurement's ``level_v``) holds that unit.
+SOLVE_UNITLESS = UNITLESS | {"value", "limit", "edge_index", "halvings", "path", "segment", "into", "region",
+                             "n_subsections", "steps", "runs", "be_substeps", "n_factorizations", "n_solves",
+                             "newton_iterations", "newton_max_iterations", "not_estimated", "unreliable",
+                             "circuit_elements", "corner_count"}
+
+
+def _unit_problems(doc, path="$", parent=""):
+    bad = []
+    if isinstance(doc, dict):
+        for k, v in doc.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                if not (str(k).endswith(UNIT_SUFFIXES) or k in SOLVE_UNITLESS
+                        or parent.endswith(UNIT_SUFFIXES) or parent in ("counts", "kb")):
+                    bad.append(f"{path}.{k}")
+            bad += _unit_problems(v, f"{path}.{k}", str(k))
+    elif isinstance(doc, list):
+        for i, v in enumerate(doc):
+            bad += _unit_problems(v, f"{path}[{i}]", parent)
+    return bad
+
+
+def test_the_waveforms_stay_out_of_the_document(line_doc):
+    """The waveforms are in the CSV; the document carries measurements and file names only."""
+    text = json.dumps(line_doc)
+    assert len(text) < 400_000
+    assert "times_s" not in text and "node_voltages_v" not in text
+
+
+def test_every_corner_reports_its_timestep_error(line_doc):
+    """E4 M2 "h/2 error reported": each corner gives the h vs h/2 estimate, in V and in % of the swing,
+    and whether it is within the target (si.options.waveform_error_pct_of_swing, 1 % by default)."""
+    for ch in line_doc["channels"]:
+        for corner in ch["corners"].values():
+            acc = corner["accuracy"]
+            assert acc["timestep_err_v"] >= 0.0 and math.isfinite(acc["timestep_err_v"])
+            assert acc["timestep_err_pct_of_swing"] == pytest.approx(100 * acc["timestep_err_v"] / SWING_V,
+                                                                     rel=1e-6)
+            assert acc["target_pct_of_swing"] == 1.0
+            assert acc["within_target"] is (acc["timestep_err_pct_of_swing"] <= 1.0)
+            assert acc["extraction_err_pct"] is not None
+
+
+def test_limits_that_hold_pass_and_the_verdict_cites_the_sources(line_doc):
+    """D8: the user's limits judge overshoot and delay ("user", limits: key), the JESD8 preset the levels
+    ("preset", its citation); everything judged passes, so the channel and the run pass."""
+    (ch,) = line_doc["channels"]
+    judged = [v for v in ch["corners"]["nominal"]["verdicts"] if v["verdict"] != "not_judged"]
+    assert judged and all(v["verdict"] == "pass" for v in judged)
+    kinds = {v["source"]["kind"] for v in judged}
+    assert {"user", "preset"} <= kinds
+    assert line_doc["verdict"] == "pass" and ch["verdict"] == "pass" and line_doc["not_judged"] == []
+
+
+def test_the_estimate_is_returned_with_time_and_memory(line_doc):
+    """Q11 (a): the estimate (time and memory) is always in the document: the extraction's cuts and
+    seconds, the transient's steps and memory against this machine's."""
+    (est,) = line_doc["estimate"]["channels"]
+    assert est["channel"] == "LINE"
+    assert est["extraction"]["distinct_cuts"] >= 1 and est["extraction"]["time_s"] >= 0.0
+    tr = est["transient"]
+    assert tr["steps"] > 0 and tr["memory_bytes"] > 0 and tr["exceeds_memory"] is False
+    assert tr["machine_memory_bytes"] is None or tr["machine_memory_bytes"] > tr["memory_bytes"]
+    assert est["text"]
+
+
+# ---------------------------------------------------------------------- E4 M2: closed form
+
+def _crossing(t, v, level, t_from):
+    """The first rising crossing of ``level`` after ``t_from`` (linear interpolation), with the 2.5
+    crossing bound (h^2/8) max|v''| / |v'| from the samples around it."""
+    k = int(np.argmax((t[1:] >= t_from) & (v[:-1] < level) & (v[1:] >= level)))
+    tc = t[k] + (level - v[k]) * (t[k + 1] - t[k]) / (v[k + 1] - v[k])
+    h = t[1] - t[0]
+    seg = v[max(k - 2, 0):k + 4]
+    v2 = np.max(np.abs(np.diff(seg, 2))) / h ** 2 if seg.size > 2 else 0.0
+    slope = (v[k + 1] - v[k]) / h
+    return tc, (h * h / 8.0) * v2 / abs(slope), slope
+
+
+def test_the_closed_form_channel_matches_its_known_answer(line_doc):
+    """E4 M2 gate (brief 2.6): a simple driver, one uniform line, an open receiver. From the built
+    circuit's own elements (the document's model: the line's Z0, delay, R_dc and subsections, the pads'
+    lumped C): the driver pad's incident plateau swing (Z0 + r)/(R + r + Z0), the receiver's first plateau
+    2 swing Z0/(R + r + Z0) (1 + r/(2 Z0))^-(N-1) (r = R_dc/N: the lattice of N R-then-TLine pieces, the
+    brief's swing Z0/(Z0 + R) (1 + x/N)^-N doubled to within x/N), and the 50 % pad-to-pad delay T + (f_r
+    - f_d) t_r of the linear ramp, within the 2.5 bounds plus the corner's reported timestep error, the
+    pads' C time constants added to the crossing tolerance."""
+    (ch,) = line_doc["channels"]
+    model = ch["model"]
+    (sec,) = [s for s in model["sections"] if s["how"] == "line"]
+    z, n, r_dc = sec["z0_ohm"], sec["n_subsections"], sec["line_r_dc_ohm"]
+    r_k = r_dc / n
+    t_line = math.fsum(x["delay_s"] for x in model["lines"])
+    assert t_line == pytest.approx(sec["line_delay_s"], rel=DOC)
+    drv = model["driver"]
+    assert drv["r_out_ohm"] == R_OUT_OHM and drv["v_high_v"] - drv["v_low_v"] == SWING_V
+    t_r = drv["edge_10_90_s"] / 0.8
+    assert 2 * t_line > 3 * t_r                                      # a plateau, not a lumped line
+    c_pad = {m["nodes"][0]: m["values"]["c_f"] for m in model["lumped"] if m["kind"] == "pad"}
+    corner = ch["corners"]["nominal"]
+    err_v = corner["accuracy"]["timestep_err_v"]
+    waves = _waves(ch)
+    t, v_drv = waves["U1.1"]
+    _, v_rx = waves["U2.1"]
+    h = corner["step_s"]
+    assert t[1] - t[0] == pytest.approx(h, rel=1e-9)
+
+    v_pad = SWING_V * (z + r_k) / (R_OUT_OHM + r_k + z)
+    v_far = 2 * SWING_V * z / (R_OUT_OHM + r_k + z) * (1 + r_k / (2 * z)) ** -(n - 1)
+    brief = 2 * SWING_V * z / (z + R_OUT_OHM) * (1 + r_dc / (2 * z) / n) ** -n
+    assert abs(brief - v_far) <= SWING_V * r_dc / (2 * z) / n * 2            # the brief's form, to x/N
+
+    def plateau(v, t_a, t_b):
+        sel = (t >= t_a) & (t <= t_b)
+        bound = np.max(np.abs(np.diff(v[sel], 2))) / 8.0
+        return v[sel], bound
+    tau = 10 * max(c_pad.values()) * z                                # the pads' C settled (e^-10)
+    drv_v, drv_b = plateau(v_drv, T0_S + t_r + tau, T0_S + 2 * t_line - tau)
+    rx_v, rx_b = plateau(v_rx, T0_S + t_line + t_r + tau, T0_S + 3 * t_line - tau)
+    assert drv_v.size > 10 and rx_v.size > 10
+    assert np.max(np.abs(drv_v - v_pad)) <= err_v + drv_b + 1e-9 * SWING_V, (drv_v.min(), drv_v.max(), v_pad)
+    assert np.max(np.abs(rx_v - v_far)) <= err_v + rx_b + 1e-9 * SWING_V, (rx_v.min(), rx_v.max(), v_far)
+
+    half = SWING_V / 2
+    f_d, f_r = half / v_pad, half / v_far
+    expected = t_line + (f_r - f_d) * t_r
+    t_d, b_d, s_d = _crossing(t, v_drv, half, T0_S)
+    t_x, b_x, s_x = _crossing(t, v_rx, half, T0_S + t_line)
+    (d,) = [m for m in corner["delays"] if m["receiver"] == "U2.1"]
+    assert d["delay_50_s"] == pytest.approx(t_x - t_d, rel=DOC)
+    r_drv = R_OUT_OHM * (z + r_k) / (R_OUT_OHM + z + r_k)
+    tau_pads = r_drv * c_pad.get("U1.1", 0.0) + z * sum(c for node, c in c_pad.items() if node != "U1.1")
+    tol = b_d + b_x + err_v / abs(s_d) + err_v / abs(s_x) + tau_pads
+    assert abs(d["delay_50_s"] - expected) <= tol, (d["delay_50_s"], expected, tol)
+    print(f"\nclosed form: plateau rx {rx_v.mean():.6g} V vs {v_far:.6g} V (brief {brief:.6g}), pad "
+          f"{drv_v.mean():.6g} vs {v_pad:.6g} V, err_v {err_v:.3g} V; delay {d['delay_50_s']:.6g} s vs "
+          f"{expected:.6g} s (tol {tol:.3g} s); h {h:.4g} s")
+
+
+# ---------------------------------------------------------------------- the window
+
+def test_the_window_runs_past_the_last_edge_by_the_settling_allowance(tmp_path):
+    """Stop-time rule (Step D note): stop >= the last edge's ramp end + SETTLE_ROUND_TRIPS round trips of
+    the channel's total line delay (at least that many 0-100 % ramps); a shorter stimulus stop_s is
+    extended, with a warning stating the rule."""
+    stim = {"kind": "step", "delay_s": T0_S, "stop_s": 0.4e-9}
+    doc = _solve(_project(tmp_path, [_line_channel(stimulus=stim)]))
+    (ch,) = doc["channels"]
+    st = ch["stimulus"]
+    t_line = math.fsum(x["delay_s"] for x in ch["model"]["lines"])
+    t_r = EDGE_10_90_S / 0.8
+    allowance = service.SETTLE_ROUND_TRIPS * max(2 * t_line, t_r)
+    assert st["stop_s"] == pytest.approx(0.4e-9)
+    assert st["settling_allowance_s"] == pytest.approx(allowance, rel=DOC)
+    assert st["window_stop_s"] == pytest.approx(T0_S + t_r + allowance, rel=DOC)
+    assert any("extended" in w and "stop_s" in w for w in doc["warnings"])
+    assert any("round trips" in a for a in doc["assumptions"])
+
+
+# ---------------------------------------------------------------------- verdicts and refusals
+
+def test_a_channel_without_any_threshold_or_limit_is_not_judged(tmp_path):
+    """D8: no thresholds and no limits: nothing is judged; the measurements are ranked."""
+    doc = _solve(_project(tmp_path, [_line_channel(thresholds=None)]))
+    (ch,) = doc["channels"]
+    assert ch["verdict"] == "not_judged" and doc["verdict"] == "not_judged"
+    corner = ch["corners"]["nominal"]
+    assert corner["ranked"] and all(v["verdict"] == "not_judged" for v in corner["verdicts"])
+
+
+def test_a_limit_exceeded_fails_with_its_source(tmp_path):
+    doc = _solve(_project(tmp_path, [_line_channel(limits={"delay_max_s": 50e-12})]))
+    assert doc["verdict"] == "fail"
+    (f,) = [x for x in doc["failed"] if x["item"] == "delay_50_s"]
+    assert f["corner"] == "nominal" and f["channel"] == "LINE" and f["limit"] == 50e-12
+    assert f["source"]["kind"] == "user" and "delay_max_s" in f["source"]["text"]
+
+
+def test_a_value_changed_since_confirmation_blocks_the_solve(tmp_path):
+    """D7 (Step D note): the solve goes through the service loader, which blocks a confirmed series part
+    whose board Value changed since (si_value_changed, both Values named)."""
+    series = {"R1": {"resistance_ohm": 47.0, "from_value": "47R", "confirmed": True}}
+    path = _project(tmp_path, [_line_channel(series=series)], board=S.series_r_board)
+    with pytest.raises(ServiceError) as e:
+        _solve(path)
+    assert e.value.code == "si_value_changed" and "33R" in e.value.message and "47R" in e.value.message
+
+
+@pytest.mark.parametrize("change,words", [
+    ({"stimulus": None}, "no stimulus"),
+    ({"driver": {"pin": "U1.1", "confirmed": True}}, "no driver model"),
+    ({"receiver": {"pin": "U2.1", "confirmed": True}}, "no receiver model"),
+])
+def test_a_channel_that_cannot_be_simulated_blocks_only_itself(tmp_path, change, words):
+    ok = _line_channel("OK")
+    bad = _line_channel("BAD", **{k: v for k, v in change.items() if v is not None})
+    if "stimulus" in change:
+        bad.pop("stimulus")
+    doc = _solve(_project(tmp_path, [ok, bad]))
+    assert doc["verdict"] == "error"
+    by_name = {c["name"]: c for c in doc["channels"]}
+    assert by_name["OK"]["verdict"] in ("pass", "not_judged", "fail") and "error" not in by_name["OK"]
+    err = by_name["BAD"]["error"]
+    assert err["code"] == "si_channel_invalid" and words in err["message"] and err["hint"]
+
+
+def test_an_ibis_driver_is_refused_until_the_production_path(tmp_path):
+    """The IBIS production path is Task 3.3: a channel with an IBIS model blocks itself, saying so."""
+    drv = {"pin": "U1.1", "confirmed": True, "model": "io", "buffer": "OUT"}
+    path = tmp_path / "board.kipi.json"
+    S.save_snapshot(S.microstrip_board(), path)
+    model = {"name": "io", "ibis": {"library": "x.ibs", "sha256": "0" * 64}}
+    data = {"board": path.name, "si": {"channels": [_line_channel(driver=drv)], "models": [model]}}
+    proj = tmp_path / "p.coppernicus.yml"
+    proj.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ServiceError) as e:
+        _solve(proj)
+    assert e.value.code == "si_channel_invalid" and "IBIS" in e.value.message
+
+
+def test_a_sweep_is_refused_until_task_3_6(tmp_path):
+    path = _project(tmp_path, [_line_channel()])
+    with pytest.raises(ServiceError) as e:
+        _solve(path, sweep={"series_r_ohm": {"R1": [22.0]}})
+    assert e.value.code == "invalid_input" and "sweep" in e.value.message
+
+
+def test_an_unknown_channel_is_an_error(tmp_path):
+    path = _project(tmp_path, [_line_channel()])
+    with pytest.raises(ServiceError) as e:
+        _solve(path, channel="NOPE")
+    assert e.value.code in ("invalid_input", "si_channel_invalid") and "NOPE" in e.value.message
+
+
+def test_cancelling_stops_the_solve(tmp_path):
+    path = _project(tmp_path, [_line_channel()])
+    with pytest.raises(ServiceError) as e:
+        _solve(path, cancelled=lambda: True)
+    assert e.value.code == "cancelled"
+
+
+# ---------------------------------------------------------------------- estimate and confirm_large
+
+def test_a_transient_beyond_the_machine_memory_needs_confirm_large(tmp_path, monkeypatch):
+    """Q11 (a): memory beyond the machine's -> solve_too_large with the estimate text, unless
+    confirm_large (then it runs)."""
+    monkeypatch.setattr(service, "machine_memory_bytes", lambda: 1000)
+    path = _project(tmp_path, [_line_channel()])
+    with pytest.raises(ServiceError) as e:
+        _solve(path)
+    assert e.value.code == "solve_too_large" and "LINE" in e.value.message
+    assert "confirm_large" in e.value.hint
+    doc = _solve(path, confirm_large=True)
+    (est,) = doc["estimate"]["channels"]
+    assert est["transient"]["exceeds_memory"] is True and doc["channels"][0]["corners"]
+
+
+# ---------------------------------------------------------------------- project-load warnings
+
+def test_project_load_warnings_reach_the_document_not_stderr(tmp_path):
+    """Step D note: Project.load's Python warnings (two copper temperatures here) are captured into the
+    document's warnings; none is issued to the caller."""
+    path = _project(tmp_path, [_line_channel()], extra={"settings": {"copper_temp_c": 20.0}})
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["si"]["options"] = {"copper_temp_c": 45.0}
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        doc = _solve(path)
+        ext = service.si_extract(path, out_dir=tmp_path / "ext", workers=1)
+    assert not [w for w in caught if issubclass(w.category, ProjectWarning)]
+    for d in (doc, ext):
+        assert any("copper_temp_c" in w and "differs" in w for w in d["warnings"]), d["warnings"]
+
+
+# ---------------------------------------------------------------------- write_project and si:
+
+def test_write_project_accepts_and_keeps_the_si_block(tmp_path):
+    """Brief 2.6: write_project accepts ``si`` (the whole block, checked by the loader) and keeps it
+    through a later edit that does not give it."""
+    board = tmp_path / "board.kipi.json"
+    S.save_snapshot(S.microstrip_board(), board)
+    session = Session(out_dir=tmp_path / "out")
+    path = tmp_path / "w.coppernicus.yml"
+    si = {"channels": [_line_channel()]}
+    session.write_project(path, board, si=si)
+    assert Project.load(path).si.channels[0].name == "LINE"
+    session.write_project(path, settings={"copper_temp_c": 25.0}, overwrite=True)
+    project = Project.load(path)
+    assert project.si.channels[0].driver.simple.r_out_ohm == R_OUT_OHM
+    assert project.settings.copper_temp_c == 25.0
+
+
+def test_a_save_never_names_its_temporary_file(tmp_path):
+    """Step D note: write_project checks the file through a temporary copy; neither its warnings nor
+    its errors name that copy."""
+    board = tmp_path / "board.kipi.json"
+    S.save_snapshot(S.microstrip_board(), board)
+    session = Session(out_dir=tmp_path / "out")
+    path = tmp_path / "w.coppernicus.yml"
+    si = {"channels": [_line_channel()], "options": {"copper_temp_c": 45.0}}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = session.write_project(path, board, si=si, settings={"copper_temp_c": 20.0})
+    texts = [str(w.message) for w in caught] + list(out["warnings"])
+    assert not any(".tmp" in x for x in texts), texts
+    assert not [w for w in caught if issubclass(w.category, ProjectWarning)]
+    assert any("copper_temp_c" in w for w in out["warnings"])
+    bad = {"channels": [{**_line_channel(), "stimulus": {"kind": "step"}}]}       # step needs stop_s
+    with pytest.raises(ServiceError) as e:
+        session.write_project(path, board, si=bad, overwrite=True)
+    assert e.value.code == "invalid_project" and ".tmp" not in e.value.message
+
+
+def test_the_closed_form_board_is_the_microstrip():
+    """The closed-form channel runs on the synthetic microstrip (U1.1 -> 40 mm F.Cu -> U2.1)."""
+    assert Microstrip.X1 - Microstrip.X0 == 40.0
