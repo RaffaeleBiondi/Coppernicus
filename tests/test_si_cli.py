@@ -967,6 +967,82 @@ def test_the_si_example_board_proposes_its_channel():
     assert math.isclose(doc["references"][1]["nets"][0]["overlap_length_mm"], 39.0, rel_tol=1e-9)
 
 
+# ---------------------------------------------------------------------- si solve (Task 2.6)
+
+def _solve_channel(name="LINE", *, thresholds="jesd8_lvcmos33", limits=None):
+    """A simple driver (20 ohm, 3.3 V, 100 ps) into the microstrip, an open receiver."""
+    rx = {"pin": "U2.1", "confirmed": True, "simple": {"c_in_f": 0.0}}
+    if thresholds is not None:
+        rx["thresholds"] = thresholds
+    ch = {"name": name, "reference_nets": {"In1.Cu": [{"net": "GND", "confirmed": True}]},
+          "driver": {"pin": "U1.1", "confirmed": True,
+                     "simple": {"r_out_ohm": 20.0, "v_high_v": 3.3, "edge_10_90_s": 100e-12}},
+          "receivers": [rx], "stimulus": {"kind": "step", "delay_s": 0.1e-9, "stop_s": 3e-9}}
+    if limits is not None:
+        ch["limits"] = limits
+    return ch
+
+
+SOLVE_CASES = [  # (limits, thresholds) -> exit code, verdict
+    ({"overshoot_v": 2.0, "delay_max_s": 1e-9}, "jesd8_lvcmos33", 0, "pass"),
+    ({"delay_max_s": 50e-12}, "jesd8_lvcmos33", 1, "fail"),
+    (None, None, 3, "not_judged"),
+]
+
+
+@pytest.mark.parametrize("limits,thresholds,code,verdict", SOLVE_CASES, ids=["pass", "fail", "no threshold"])
+def test_si_solve_exits_as_the_other_clis(tmp_path, capsys, limits, thresholds, code, verdict):
+    """Brief 2.6: exit 0 pass, 1 a limit exceeded, 3 a channel without any threshold or limit (nothing
+    judged, its measurements ranked), 2 an error; precedence 2 > 1 > 3 > 0. --json prints the service's
+    document (same numbers); --csv writes the verdict table and --html the offline report."""
+    path = _project(tmp_path, S.microstrip_board, [_solve_channel(thresholds=thresholds, limits=limits)])
+    out_dir = tmp_path / "out"
+    rc, out = _cli(["si", "solve", str(path), "--out", str(out_dir), "--json",
+                    "--csv", str(tmp_path / "v.csv"), "--html", str(tmp_path / "r.html")], capsys)
+    doc = json.loads(out)
+    assert (rc, doc["verdict"]) == (code, verdict)
+    assert Path(doc["csv_file"]).is_file() and Path(doc["report_file"]).is_file()
+    rows = list(csv.DictReader(open(doc["csv_file"], encoding="utf-8")))
+    (ch,) = doc["channels"]
+    assert len(rows) == len(ch["corners"]["nominal"]["verdicts"])
+    service_doc = json.loads(Path(doc["summary_file"]).read_text(encoding="utf-8"))
+    assert {k: v for k, v in doc.items() if k not in ("csv_file", "report_file")} == service_doc
+
+
+def test_si_solve_text_report_and_errors(tmp_path, capsys):
+    path = _project(tmp_path, S.microstrip_board, [_solve_channel(limits={"delay_max_s": 50e-12})])
+    rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / "out")], capsys)
+    assert rc == 1 and "Channel LINE: FAIL" in out and "timestep error" in out and "Summary:" in out
+    rc, out = _cli(["si", "solve", str(tmp_path / "missing.coppernicus.yml"), "--json"], capsys)
+    assert rc == 2 and json.loads(out)["error"]["code"] == "file_not_found"
+    broken = tmp_path / "broken.coppernicus.yml"
+    broken.write_text("board: board.kipi.json\nsi: {channels: [{name: X, driver: 3}]}\n", encoding="utf-8")
+    rc, out = _cli(["si", "solve", str(broken), "--json"], capsys)
+    assert rc == 2 and json.loads(out)["error"]["code"] == "invalid_project"
+    rc, out = _cli(["si", "solve", str(path), "--channel", "NOPE", "--json"], capsys)
+    assert rc == 2 and "NOPE" in json.loads(out)["error"]["message"]
+
+
+def test_si_solve_with_a_blocked_channel_exits_2_and_solves_the_others(tmp_path, capsys):
+    bad = {**_solve_channel("BAD"), "stimulus": None}
+    bad.pop("stimulus")
+    path = _project(tmp_path, S.microstrip_board, [_solve_channel(limits={"delay_max_s": 50e-12}), bad])
+    rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / "out"), "--json"], capsys)
+    doc = json.loads(out)
+    assert rc == 2 and doc["verdict"] == "error"
+    assert [c["name"] for c in doc["channels"]] == ["LINE", "BAD"] and "error" in doc["channels"][1]
+
+
+def test_si_solve_too_large_needs_confirm_large(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(service, "machine_memory_bytes", lambda: 1000)
+    path = _project(tmp_path, S.microstrip_board, [_solve_channel()])
+    rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / "out"), "--json"], capsys)
+    assert rc == 2 and json.loads(out)["error"]["code"] == "solve_too_large"
+    rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / "out"), "--json", "--confirm-large"],
+                   capsys)
+    assert rc == 0 and json.loads(out)["verdict"] == "pass"
+
+
 # ---------------------------------------------------------------------- M1 fix wave (review S)
 
 def _planes_board(net1="GND", net2="GND", far=None):
@@ -1352,6 +1428,30 @@ def test_an_unlisted_net_entered_only_under_another_layer_blocks_too(tmp_path):
     with pytest.raises(ServiceError) as e:
         _extract(_project(tmp_path, board, [_channel(refs=refs)]))
     assert e.value.code == "si_not_confirmed" and "net SHLD on In1.Cu" in e.value.message
+
+
+def _gap_board(far_layer):
+    """U1.1 -> SIG on F.Cu -> U2.1 (40 mm); In1.Cu: a GND plane with a gap across the line at x 15..25
+    mm; ``far_layer``: a SHLD plane under the whole line."""
+    b = S.SyntheticBoard("gap", S.si_stackup())
+    b.square_pad("U1", "1", "SIG", 0, 0, 0.6, value="DRIVER")
+    b.square_pad("U2", "1", "SIG", 40, 0, 0.6, value="RECEIVER")
+    b.track("SIG", S.F, 0.35, (0, 0), (40, 0))
+    b.zone("GND", S.IN1, box(-5, -5, 45, 5).difference(box(15, -5, 25, 5)))
+    b.zone("SHLD", far_layer, box(-5, -5, 45, 5))
+    return b.snapshot()
+
+
+@pytest.mark.parametrize("far_layer,where", [(S.IN2, "In2.Cu"), (S.B, "B.Cu")], ids=["In2.Cu", "B.Cu"])
+def test_an_unlisted_net_seen_through_a_gap_in_the_next_layer_blocks(tmp_path, far_layer, where):
+    """FS-1 gap (Step D coordinator note): the unlisted-reference check uses, on each side of the line's
+    layer, the first copper layer with copper under each stretch: an unlisted SHLD plane behind a gap
+    in the In1.Cu GND plane lies under the line there, so the channel blocks naming SHLD and its layer."""
+    path = _project(tmp_path, lambda: _gap_board(far_layer), [_channel(refs=[GND_OK], z0=Z0_OK)])
+    with pytest.raises(ServiceError) as e:
+        _extract(path)
+    assert e.value.code == "si_not_confirmed"
+    assert f"net SHLD on {where}" in e.value.message and "F.Cu (10 mm" in e.value.message
 
 
 NEIGHBOURS = [

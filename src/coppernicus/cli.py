@@ -23,6 +23,8 @@
                                                 an SI channel proposal and the project entry to paste
     coppernicus si extract PROJECT [--channel NAME ...] [--out DIR] [--workers N] [--json] [-v]
                                                 the SI channels' line constants and their accuracy
+    coppernicus si solve PROJECT [--channel NAME ...] [--out DIR] [--json] [--html PATH] [--csv PATH]
+                             [--confirm-large] [-v]   the SI channels' waveforms, measured and judged
 
 ``solve``, ``ac``, ``noise`` and ``tolerance`` take ``--mesher NAME``: ``rust`` (the default,
 Coppernicus's coppermesh) or ``triangle`` (KiPI's own meshing). It wins over the project's
@@ -49,6 +51,15 @@ changed since it was confirmed, an engine error while it was solved: that channe
 the others are; with ``--json`` the full document is printed, each blocked channel's entry carrying
 its error); precedence 2, 1, 3, 0. Short stretches are listed, never judged; the extraction's
 accuracy is reported, never a fail. It meshes with the rust mesher only (no ``--mesher``).
+``si solve`` runs each channel's transient (Task 2.6) and judges its receivers against their
+thresholds and the channel's limits, with its Z0 sections as ``si extract`` judges them: 0 every
+judged item passed, 1 a limit or threshold failed, 3 an item not judged (a receiver without
+thresholds, an edge that has not arrived or settled in its window, a limit held back...), 2
+on an error or a blocked channel (one that cannot be simulated yet, an IBIS model before Task 3.3,
+a run beyond this machine's memory without ``--confirm-large``); precedence 2, 1, 3, 0. The time
+step's accuracy is reported, never a fail. It writes ``<project>_si_solve.json`` (the document
+``--json`` prints) and, per channel, the waveforms' CSV and PNG and the Z0 profile PNG; ``--csv``
+writes the verdict table and ``--html`` an offline report.
 
 With ``--json`` a command prints one JSON document on stdout (the data the MCP tools
 return, units in every key name) and nothing else; an error is printed as
@@ -73,6 +84,10 @@ MESHER_HELP = ("the mesher: rust (the default) or triangle (KiPI's own); wins ov
 EXIT_CODES = ("exit codes: 0 no limit exceeded (or none set), 1 a limit exceeded, 3 a limit that "
               "was set could not judge something (listed as NOT JUDGED), 2 an error; "
               "precedence 2, 1, 3, 0")
+SI_SOLVE_EXIT_CODES = ("exit codes: 0 every judged item passed, 1 a limit or threshold failed, 3 an item "
+                       "not judged (a receiver without thresholds, an edge not arrived or not settled in its "
+                       "window, a limit held back), 2 an error or a blocked channel; precedence 2, 1, 3, 0. "
+                       "The time step's accuracy is reported, never a fail.")
 # ``si extract`` (Task 1.8's fix round, module docstring): Z0 judged with its estimate band against the
 # channel's limits; the extraction's accuracy is reported, never a fail.
 SI_EXTRACT_EXIT_CODES = ("exit codes: 0 every judged section's Z0 band inside the channel's limits (or no "
@@ -868,6 +883,49 @@ def _cmd_si_extract(args) -> int:
     return _exit_for_si(doc)
 
 
+def _cmd_si_solve(args) -> int:
+    """``si solve PROJECT``: the transient of the project's SI channels (every one, or each
+    ``--channel``), measured and judged (``coppernicus.service.si.solve_si``); the waveforms' CSV and
+    PNG, the Z0 PNG and ``<project>_si_solve.json`` in ``--out`` (default: results/ next to the
+    project file); ``--csv`` the verdict table, ``--html`` the offline report. Exit codes: module
+    docstring."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as service
+    from coppernicus.signal_integrity import solve_text, write_solve_csv
+    stream = sys.stderr if args.json else sys.stdout
+    out_dir = Path(args.out) if args.out else Path(args.project).resolve().parent / "results"
+    progress = (lambda m: print(f"    … {m}", file=stream, flush=True)) if args.verbose else None
+
+    def said(name, estimate):
+        print(f"Estimate: {estimate['text']}", file=stream, flush=True)
+    try:
+        doc = service.solve_si(args.project, channel=args.channel, confirm_large=args.confirm_large,
+                               out_dir=out_dir, workers=args.workers, progress=progress, said=said)
+        if args.csv:
+            doc["csv_file"] = write_solve_csv(doc, args.csv).resolve().as_posix()
+        if args.html is not None:
+            from coppernicus.maps import safe_file_name
+            from coppernicus.report import write_si_report
+            html_path = (Path(args.html) if args.html
+                         else out_dir / f"{safe_file_name(Path(args.project).stem)}_si_report.html")
+            doc["report_file"] = write_si_report(doc, html_path, project=doc["project"],
+                                                 board_name=doc.get("board", "")).resolve().as_posix()
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    except OSError as e:
+        return _fail(args, "write_failed", f"cannot write the report: {e.strerror or e}",
+                     "choose another --csv / --html path")
+    if args.json:
+        _print_json(doc)
+    else:
+        print("\n".join(solve_text(doc)))
+        print(f"Summary: {doc['summary_file']}")
+        for key, label in (("csv_file", "Verdicts"), ("report_file", "Report")):
+            if key in doc:
+                print(f"{label}: {doc[key]}")
+    return _exit_for_si(doc)
+
+
 def _cmd_mcp(args) -> int:
     from coppernicus.mcp_server import run_stdio
     return run_stdio(out_dir=args.out, log_file=args.log_file, log_level=args.log_level,
@@ -1051,6 +1109,24 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--json", action="store_true",
                    help="print a JSON summary on stdout (for scripts and agents)")
     q.set_defaults(func=_cmd_si_extract)
+    q = si.add_parser("solve", help="the SI channels' transient: each probe measured, the receivers judged "
+                                    "against their thresholds and the channel's limits",
+                      epilog=SI_SOLVE_EXIT_CODES)
+    q.add_argument("project")
+    q.add_argument("--channel", action="append", metavar="NAME", help="a channel to solve (default: all)")
+    q.add_argument("--out",
+                   help="folder for the waveforms, PNGs and summary (default: results/ next to the project)")
+    q.add_argument("--csv", metavar="PATH", help="also write the verdict table (one row per item)")
+    q.add_argument("--html", nargs="?", const="", default=None, metavar="PATH",
+                   help="also write an offline HTML report (default path: <out>/<project>_si_report.html)")
+    q.add_argument("--confirm-large", action="store_true",
+                   help="solve even when the estimate exceeds this machine's memory")
+    q.add_argument("--workers", type=int, metavar="N",
+                   help="processes for the cuts to solve (as si extract)")
+    q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
+    q.add_argument("--json", action="store_true",
+                   help="print the JSON document on stdout (for scripts and agents)")
+    q.set_defaults(func=_cmd_si_solve)
     return ap
 
 
