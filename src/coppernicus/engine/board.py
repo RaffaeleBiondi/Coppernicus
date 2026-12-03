@@ -24,6 +24,7 @@ from kipi.sources import registry
 from shapely import STRtree
 from shapely.geometry import Point, Polygon
 
+from coppernicus.engine import zone_seams
 from coppernicus.project import PinSpec
 
 
@@ -112,7 +113,8 @@ class Board:
             raise EngineError(str(e)) from e
         finally:
             logger.removeHandler(collect)
-        return cls(snap, path, collect.messages)
+        joined = zone_seams.join_touching_fills(snap)
+        return cls(snap, path, [*collect.messages, *joined])
 
     # ------------------------------------------------------------------ basics
     @property

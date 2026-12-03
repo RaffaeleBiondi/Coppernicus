@@ -22,6 +22,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import scipy.sparse as sp
+from kipi.core.mesh.mesher import MeshError
 from kipi.core.progress import Canceled
 from kipi.dc.pi.model import GROUND_REF_KINDS, active_setup
 from kipi.dc.pi.tree import solve_tree
@@ -200,6 +201,8 @@ def solve_project_tree(board: Board, project: Project,
         raise Cancelled("solve cancelled") from e
     except SolveError as e:
         raise EngineError(f"Power tree: {explain_tree_error(board, project, e)}") from e
+    except MeshError as e:
+        raise EngineError(f"Power tree: {e}") from e
     seconds = time.perf_counter() - t0
     return convert_tree(board, project, setup, kt, seconds, thickness)
 

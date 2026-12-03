@@ -28,6 +28,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 import shapely
 from kipi.core.geometry.copper import poly_to_shapely
+from kipi.core.mesh.mesher import MeshError
 from kipi.core.model.conductors import K_CU_W_MK
 from kipi.core.progress import Canceled
 from kipi.dc.pi.report import layer_temps
@@ -243,6 +244,8 @@ def solve_thermal_tree(board: Board, project: Project, setup, thickness: Dict[st
         raise Cancelled("solve cancelled") from e
     except SolveError as e:
         raise EngineError(f"Power tree: {explain_tree_error(board, project, e)}") from e
+    except MeshError as e:
+        raise EngineError(f"Power tree: {e}") from e
     out = _finish(board, project, setup, thickness, run.tree, run.first_drops, time.perf_counter() - t0)
     # This process's high-water mark when the solve ended (KiPI's mesher worker processes not
     # counted), as the AC solve records it; this solve's own peak when it raised it.

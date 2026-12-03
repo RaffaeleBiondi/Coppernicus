@@ -124,3 +124,13 @@ for, with KiPI's own pre-processing, size field and fallbacks around it. It was 
 published papers only; no code of Triangle was read. The algorithms, the sources and the
 determinism rules are in [DESIGN.md](../tools/mesher_rs/DESIGN.md); building and testing it in
 [tools/mesher_rs](../tools/mesher_rs/README.md).
+
+Two checks KiPI's own meshing does not make: copper that meshes into no triangle is an error
+(KiPI skips such a polygon), and so is copper the triangles cover less of than the polygon's
+area by more than its perimeter times 1 nm, as far as the 1 nm snap can move an outline ("The
+mesher lost 198 mm² of the 200 mm² of copper near (10.00, 5.00) mm"). The second catches a hole
+seed that lies in copper: the hole flood from it empties the copper up to the pad outlines. On
+the real boards measured, sound polygons fall short by at most 0.16 of that bound. The solve
+reports either as an error with the place. Triangle, KiPI's own meshing, is not checked. Zone
+fills that meet along an edge used to cause the second: see
+[technical.md](technical.md#zone-fills-that-meet-along-an-edge).
