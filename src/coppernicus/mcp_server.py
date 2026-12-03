@@ -60,6 +60,10 @@ ask the user before confirm_large. Set up a project for the user with
 write_project (read_project to see one); describe it as KiCad fields with propose_fields (the
 user pastes them; KiCad files are never written). Before/after a change in KiCad:
 compare_revisions. One standard copper weight up or down on a layer: copper_step.
+Signal integrity (0.6): si_propose_channel (nothing confirmed: the user confirms series values
+and reference nets, saved with write_project's si) -> si_extract (Z0 per section) -> si_solve
+(heavy: waveforms, measurements, receivers judged only against thresholds and limits the user
+set or a JESD8 preset the user chose; accuracy reported, never a fail).
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in
 KiCad's frame (y down); layer names as in KiCad. Board files are only read.
 Verdicts (pass/fail) only against the limits the user gives; without limits results are
@@ -350,12 +354,85 @@ def _register_si_ibis_tools(mcp: MCPServer) -> None:
         return _call("si_ibis_list", service.list_ibis)
 
 
+# ------------------------------------------------------------- si (Task 2.6: propose, extract, solve)
+
+def _register_si_tools(mcp: MCPServer, session: Session) -> None:
+    """si_propose_channel, si_extract and si_solve (READ_ONLY: they read the board and the project;
+    their CSV, PNG and summary files go to this server's output folder), over
+    :mod:`coppernicus.service.si`, the path the CLI takes (A1)."""
+    from coppernicus.service import si as service
+
+    @mcp.tool(annotations=READ_ONLY)
+    def si_propose_channel(board_path: Annotated[str, Field(
+                               description="Absolute path to the board file (.kicad_pcb, ...).")],
+                           net: Annotated[Optional[str], Field(
+                               description="The channel's start net (or give driver).")] = None,
+                           driver: Annotated[Optional[str], Field(
+                               description="The driver pin 'REF.PIN' (e.g. 'U1.1'): its net starts the "
+                                           "channel.")] = None,
+                           window_mm: Annotated[Optional[float], Field(
+                               description="How far from the channel's copper reference candidates are "
+                                           "looked for, mm (default: 30 x the nearest dielectric).")] = None,
+                           ) -> dict[str, Any]:
+        """An SI channel proposal, as `coppernicus si propose --json`: the nets from the driver through
+        series parts (values read from their KiCad Value), shunt parts, end points, the driver
+        candidates and receivers, the reference nets per layer with their overlap, issues, and the
+        si: channels: entry to save. NOTHING in it is confirmed: show it to the user, who confirms
+        each series value and reference net (write_project with si) before si_extract or si_solve."""
+        return _call("si_propose_channel", service.si_propose_channel, board_path, net=net, driver=driver,
+                     window_mm=window_mm, session=session)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def si_extract(project_path: Annotated[str, Field(description="Absolute path to a "
+                                                                  "*.coppernicus.yml project file.")],
+                   ctx: Context,
+                   channels: Annotated[Optional[list[str]], Field(
+                       description="Channels to extract (default: every one).")] = None,
+                   ) -> dict[str, Any]:
+        """The line constants of the project's SI channels, as `coppernicus si extract --json`: per
+        channel its routes and sections (Z0, delay, R, L, C, G per length) with each one's estimated
+        extraction error, the discontinuities, and each section's Z0 band judged against the
+        channel's limits z0_min_ohm / z0_max_ohm (inside passes, outside fails, across a limit not
+        judged; without limits nothing is judged). The accuracy is reported, never a fail. A channel
+        with an unconfirmed reference net or series value is blocked (its entry gives the error),
+        the others run. Files go to this server's output folder."""
+        bridge = _Bridge(ctx)
+        return _call("si_extract", service.si_extract, project_path, channels, progress=bridge.progress,
+                     cancelled=bridge.cancelled, session=session)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def si_solve(project_path: Annotated[str, Field(description="Absolute path to a "
+                                                                "*.coppernicus.yml project file.")],
+                 ctx: Context,
+                 channels: Annotated[Optional[list[str]], Field(
+                     description="Channels to solve (default: every one).")] = None,
+                 confirm_large: Annotated[bool, Field(
+                     description="Solve even when the estimate exceeds this machine's memory (otherwise "
+                                 "refused with the estimate: solve_too_large). Ask the user first.")] = False,
+                 ) -> dict[str, Any]:
+        """The SI channels' transient, as `coppernicus si solve --json`: each channel extracted, built
+        and solved at an accepted time step per corner (simple models: one corner, nominal), every
+        probe measured (levels, overshoot, rise and fall, settling, ringback, noise margins) and
+        the delays pad to pad; the receivers judged against their thresholds and the channel's
+        limits, with the source of each limit (D8); its Z0 sections as si_extract judges them. Each
+        corner gives its accuracy (timestep_err_v, the extraction's error): reported, never a fail.
+        Without thresholds or limits nothing is judged (do not invent them: ask the user, or a
+        JESD8 preset the user chooses). Heavy: the estimate (extraction cuts and time, transient
+        steps and memory) is in the result; over this machine's memory nothing is solved and the
+        call is refused (solve_too_large) unless confirm_large. Waveform CSV and PNG and the Z0
+        PNG go to this server's output folder (paths in the result)."""
+        bridge = _Bridge(ctx)
+        return _call("si_solve", service.solve_si, project_path, channels, confirm_large=confirm_large,
+                     progress=bridge.progress, cancelled=bridge.cancelled, session=session)
+
+
 def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> MCPServer:
     """The MCP server with Coppernicus's tools, over ``session`` (a new one by default)."""
     session = session or Session()
     mcp = MCPServer("coppernicus", title="Coppernicus", version=__version__,
                     instructions=INSTRUCTIONS, log_level=log_level)
     _register_si_ibis_tools(mcp)                 # si_ibis_import, si_ibis_list (Task 3.5)
+    _register_si_tools(mcp, session)             # si_propose_channel, si_extract, si_solve (Task 2.6)
 
     @mcp.tool(annotations=READ_ONLY)
     def open_board(path: Annotated[str, Field(description="Absolute path to a .kicad_pcb (or ODB++, "
@@ -743,6 +820,11 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
                       from_project: Annotated[Optional[str], Field(
                           description="Start from this project file (to save an edited copy).")] = None,
                       overwrite: Annotated[bool, Field(description="Replace an existing file.")] = False,
+                      si: Annotated[Optional[dict[str, Any]], Field(
+                          description="The project's si: section, replaced whole (channels with their "
+                                      "confirmed series values and reference nets, driver, receivers, "
+                                      "stimulus, limits; models; options), as si_propose_channel's entry "
+                                      "once the user confirmed it; checked by the project loader.")] = None,
                       ) -> dict[str, Any]:
         """Create or edit a project file for the user and save it to project_path. Starts from
         from_project, else the existing file at project_path, else an empty project for
@@ -755,7 +837,7 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
                      [r.model_dump(exclude_none=True) for r in rails] if rails is not None else None,
                      remove_rails,
                      [k.model_dump(exclude_none=True) for k in links] if links is not None else None,
-                     remove_links, settings, use_board_fields, from_project, overwrite)
+                     remove_links, settings, use_board_fields, from_project, overwrite, si)
 
     @mcp.tool(annotations=WRITES_FILE)
     def report(result_ids: Annotated[Optional[list[str]], Field(

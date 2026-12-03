@@ -19,7 +19,7 @@ TOOLS = {"open_board", "list_nets", "net_parts", "solve_rail", "get_problems", "
          "cut_current", "compare_results", "solve_project", "solve_tree", "report",
          "board_fields", "read_project", "write_project", "propose_fields", "copper_step",
          "compare_revisions", "solve_ac", "solve_noise", "solve_tolerance",
-         "si_ibis_import", "si_ibis_list"}
+         "si_ibis_import", "si_ibis_list", "si_propose_channel", "si_extract", "si_solve"}
 
 
 def run_with_client(tmp_path, scenario):
@@ -205,3 +205,74 @@ def test_report_tool_writes_one_offline_page(tmp_path):
     assert "copper_thickness_mm = B.Cu 0.07 mm" in text and "https://" not in text
     assert Path(one["path"]) == tmp_path / "b.html" and one["size_mb"] > 0
     assert json.loads(gone.content[0].text)["error"]["code"] == "result_not_found"
+
+
+# ---------------------------------------------------------------------- si (Task 2.6)
+
+# What differs between two runs of the same solve (paths, wall times, the cache's counts); every
+# number of the solution is compared.
+RUN_DEPENDENT = {"waveform_csv", "waveform_png", "z0_png", "summary_file", "csv_file", "png_file",
+                 "report_file", "timing_s", "from_cache", "counts", "estimate", "stats"}
+
+
+def si_numbers(doc):
+    """``doc`` without what differs between two runs of the same solve (``RUN_DEPENDENT``, and a
+    corner's run time)."""
+    if isinstance(doc, dict):
+        return {k: si_numbers(v) for k, v in doc.items()
+                if k not in RUN_DEPENDENT and not (k == "time_s" and set(doc) == {"steps", "memory_bytes",
+                                                                                   "time_s"})}
+    if isinstance(doc, list):
+        return [si_numbers(v) for v in doc]
+    return doc
+
+
+def test_si_tools_give_the_service_numbers_and_write_project_keeps_si(tmp_path, monkeypatch):
+    """Brief 2.6: si_propose_channel, si_extract and si_solve over the service (A1): the same numbers
+    as the service called directly; write_project accepts si: and keeps it; si_solve is refused over
+    the machine's memory (solve_too_large, with the estimate) unless confirm_large."""
+    from test_si_service import _line_channel, _project
+
+    from coppernicus.service import si as service
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache"))
+    (tmp_path / "p").mkdir()
+    path = _project(tmp_path / "p", [_line_channel(limits={"delay_max_s": 1e-9})])
+    board = path.parent / "board.kipi.json"
+    channel = _line_channel("WRITTEN", limits={"overshoot_v": 1.0})
+    direct = service.solve_si(path, out_dir=tmp_path / "direct")
+    direct_extract = service.si_extract(path, out_dir=tmp_path / "x")
+
+    async def scenario(client):
+        proposal = await call(client, "si_propose_channel", board_path=str(board), driver="U1.1")
+        written = await call(client, "write_project", project_path=str(tmp_path / "w.coppernicus.yml"),
+                             board_path=str(board), si={"channels": [channel]})
+        read = await call(client, "read_project", project_path=str(tmp_path / "w.coppernicus.yml"))
+        extracted = await call(client, "si_extract", project_path=str(path))
+        progress = []
+
+        async def on_progress(value, total, message):
+            progress.append(message)
+        solved = await client.call_tool("si_solve", {"project_path": str(path)},
+                                        progress_callback=on_progress)
+        monkeypatch.setattr(service, "machine_memory_bytes", lambda: 1000)
+        large = await client.call_tool("si_solve", {"project_path": str(path)})
+        confirmed = await call(client, "si_solve", project_path=str(path), confirm_large=True)
+        return proposal, written, read, extracted, solved, large, confirmed
+
+    proposal, written, read, extracted, solved, large, confirmed = run_with_client(tmp_path, scenario)
+    assert proposal == service.si_propose_channel(board, driver="U1.1")
+    assert proposal["nets"] and not proposal["blocked"]
+    assert written["path"] and yaml_si(tmp_path / "w.coppernicus.yml")["channels"][0]["name"] == "WRITTEN"
+    assert "si" in json.dumps(read)
+    assert si_numbers(extracted) == si_numbers(direct_extract)
+    assert not solved.is_error, solved.content[0].text
+    assert si_numbers(solved.structured_content) == si_numbers(direct)
+    assert si_numbers(confirmed) == si_numbers(direct)
+    assert Path(solved.structured_content["summary_file"]).parent.parent == (tmp_path / "maps").resolve()
+    err = json.loads(large.content[0].text)["error"]
+    assert large.is_error and err["code"] == "solve_too_large" and "memory" in err["message"]
+
+
+def yaml_si(path):
+    import yaml
+    return yaml.safe_load(Path(path).read_text(encoding="utf-8"))["si"]
