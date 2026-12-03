@@ -247,7 +247,7 @@ def test_propose_of_a_missing_board_is_file_not_found(tmp_path):
 
 def test_extract_passes_within_the_target_and_fails_above_it(tmp_path, capsys):
     ok = _project(tmp_path, S.series_r_board, [_channel(series=R1_33)], name="ok")
-    tight = _project(tmp_path, S.series_r_board, [_channel(series=R1_33)], target_pct=0.1, name="tight")
+    tight = _project(tmp_path, S.series_r_board, [_channel(series=R1_33)], target_pct=0.08, name="tight")
     code, out = _cli(["si", "extract", str(ok), "--workers", "1", "--out", str(tmp_path / "o1"), "--json"],
                      capsys)
     doc = json.loads(out)
@@ -261,7 +261,7 @@ def test_extract_passes_within_the_target_and_fails_above_it(tmp_path, capsys):
     doc = json.loads(out)
     assert code == 1 and doc["verdict"] == "fail"
     assert doc["failed"] and doc["failed"][0]["limit"] == "extraction_error_pct"
-    assert min(s["estimate_pct"] for leg in doc["channels"][0]["legs"] for s in leg["segments"]) >= 2 * 0.1
+    assert min(s["estimate_pct"] for leg in doc["channels"][0]["legs"] for s in leg["segments"]) >= 2 * 0.08
 
 
 def test_a_line_over_a_gap_in_its_plane_is_not_judged_exit_3(tmp_path, capsys):
@@ -278,6 +278,7 @@ def test_a_line_over_a_gap_in_its_plane_is_not_judged_exit_3(tmp_path, capsys):
     assert "no reference" in gap[0]["reason"]
     kinds = [d["kind"] for d in ch["legs"][0]["discontinuities"]]
     assert "plane_split" in kinds
+    assert not _unit_problems(doc), _unit_problems(doc)                # returns of the split
 
 
 def test_short_stretches_at_the_subdivision_limit_are_listed_not_failures(tmp_path):
@@ -290,6 +291,21 @@ def test_short_stretches_at_the_subdivision_limit_are_listed_not_failures(tmp_pa
              + acc["not_judged_length_mm"])
     assert total == pytest.approx(acc["line_length_mm"], rel=DOC)
     assert doc["verdict"] == "pass"
+    assert not _unit_problems(doc), _unit_problems(doc)                # via, via_stub, reference_change
+
+
+def test_a_through_via_channel_is_not_judged_by_one_short_stretch_without_a_reliable_estimate(tmp_path):
+    """Pinned (an owner item of the report): F.Cu -> through via -> B.Cu. By the via one 0.08 mm
+    stretch at the subdivision limit has a weak reference, so no reliable estimate: it is not
+    judged (an unreliable estimate is never a bound), the channel exits 3; the other stretches by
+    the via have reliable estimates above the target and are listed as short."""
+    doc = _extract(_project(tmp_path, S.layer_change_board, [_channel(name="V")]))
+    assert doc["verdict"] == "not_judged" and doc["failed"] == []
+    assert cli._exit_for(doc) == 3
+    acc = doc["channels"][0]["accuracy"]
+    assert 0 < acc["not_judged_length_mm"] < 0.1 and acc["short_stretches"]
+    assert all("no reliable estimate" in n["reason"] for n in doc["not_judged"])
+    assert acc["within_target_pct"] > 98.0
 
 
 # ---------------------------------------------------------------------- blocking (ruling 3)
@@ -392,6 +408,7 @@ def test_t_branch_legs_tile_the_copper_once_and_routes_share_the_trunk(tmp_path)
     branches = [m for m in routes["U2.1"]["markers"] if m["kind"] == "branch"]
     assert len(branches) == 1 and branches[0]["start_mm"] == pytest.approx(19.825)
     assert branches[0]["end_mm"] == pytest.approx(20.175)
+    assert not _unit_problems(doc), _unit_problems(doc)                # the branch's arms
 
 
 def test_a_series_part_joins_two_legs_on_the_route(tmp_path):
@@ -496,6 +513,21 @@ def test_the_workers_policy_is_one_when_frozen_else_bounded(monkeypatch):
     assert service.default_workers()[0] == 1
 
 
+def test_a_workers_count_given_is_one_when_frozen_and_at_most_the_cpus(monkeypatch, tmp_path):
+    from coppernicus import bootstrap_triangle
+    monkeypatch.setattr(os, "cpu_count", lambda: 10)
+    monkeypatch.setattr(bootstrap_triangle, "frozen", lambda: False)
+    assert service._workers(4)[0] == 4 and service._workers(64)[0] == 10
+    monkeypatch.setattr(bootstrap_triangle, "frozen", lambda: True)
+    n, policy = service._workers(4)
+    assert n == 1 and "packaged app" in policy
+    doc = _extract(_project(tmp_path, S.microstrip_board, [_channel()]), workers=4)
+    assert doc["settings"]["workers"] == 1
+    with pytest.raises(ServiceError) as e:
+        service._workers(0)
+    assert e.value.code == "invalid_input"
+
+
 def test_the_etch_key_round_trips_and_narrows_the_line(tmp_path):
     rect = _extract(_project(tmp_path, S.microstrip_board, [_channel()], name="rect"))
     etched_path = _project(tmp_path, S.microstrip_board, [_channel()], name="etch",
@@ -525,6 +557,72 @@ def test_board_si_stackup_from_a_snapshot_reads_eps_r_and_defaults_the_loss_tang
     assert (sub.epsilon_r.value, sub.epsilon_r.source) == (4.5, "board")
     assert sub.loss_tangent.source == "default"
     assert any("loss tangent" in a for a in st.assumptions)
+
+
+KICAD_STACKUP = """  (setup (stackup
+    (layer "F.Cu" (type "copper") (thickness 0.035))
+    (layer "dielectric 1" (type "core") (thickness 0.2) (material "FR4") (epsilon_r 4.5)
+      (loss_tangent 0.02))
+    (layer "B.Cu" (type "copper") (thickness 0.035))))
+"""
+
+
+def _kicad_microstrip(path, stackup=True):
+    """A .kicad_pcb (synthetic): U1.1 (0, 0) -> 0.35 mm F.Cu track -> U2.1 (40, 0) over a filled GND
+    zone on B.Cu, 0.2 mm below with the stackup section."""
+    ids = iter(f"00000000-0000-4000-8000-{n:012d}" for n in range(1, 99))
+
+    def pad(ref, x):
+        return (f'  (footprint "Synthetic:Pad" (layer "F.Cu") (uuid "{next(ids)}") (at {x} 0)\n'
+                f'    (property "Reference" "{ref}" (at 0 0 0) (layer "F.Fab") (uuid "{next(ids)}"))\n'
+                f'    (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net 1 "SIG") '
+                f'(uuid "{next(ids)}")))\n')
+    pts = "(pts (xy -5 -5) (xy 45 -5) (xy 45 5) (xy -5 5))"
+    path.write_text(
+        '(kicad_pcb (version 20240108) (generator "pcbnew") (generator_version "8.0")\n'
+        '  (general (thickness 0.27))\n'
+        '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+        + (KICAD_STACKUP if stackup else "")
+        + '  (net 0 "") (net 1 "SIG") (net 2 "GND")\n' + pad("U1", 0) + pad("U2", 40)
+        + f'  (segment (start 0 0) (end 40 0) (width 0.35) (layer "F.Cu") (net 1) (uuid "{next(ids)}"))\n'
+        f'  (zone (net 2) (net_name "GND") (layer "B.Cu") (uuid "{next(ids)}") (hatch edge 0.5)\n'
+        '    (connect_pads (clearance 0.2)) (min_thickness 0.2) (filled_areas_thickness no)\n'
+        '    (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))\n'
+        f'    (polygon {pts})\n    (filled_polygon (layer "B.Cu") {pts}))\n'
+        f'  (gr_rect (start -5 -5) (end 45 5) (stroke (width 0.1) (type default)) (fill none) '
+        f'(layer "Edge.Cuts") (uuid "{next(ids)}"))\n)\n', encoding="utf-8")
+    return path
+
+
+def _project_on(board, channels):
+    path = board.parent / "k.coppernicus.yml"
+    Project.from_dict({"board": board.name, "si": {"channels": channels}}, path).save(path)
+    return path
+
+
+def test_a_kicad_board_is_extracted_with_its_own_stackup_values(tmp_path):
+    board = _kicad_microstrip(tmp_path / "k.kicad_pcb")
+    doc = _extract(_project_on(board, [_channel()]))
+    assert doc["verdict"] == "pass"
+    assert 45.0 < doc["channels"][0]["legs"][0]["segments"][0]["z_ohm"] < 55.0
+    defaults = [a for a in doc["assumptions"] if " of dielectric 1 " in a and "is a default" in a]
+    assert defaults == []                                          # epsilon_r and loss tangent read
+
+
+def test_a_board_without_a_stackup_is_refused_whatever_its_format(tmp_path):
+    board = _kicad_microstrip(tmp_path / "k.kicad_pcb", stackup=False)
+    with pytest.raises(ServiceError) as e:
+        _extract(_project_on(board, [_channel()]))
+    assert e.value.code == "invalid_input" and "stackup" in e.value.message
+    assert "Physical Stackup" in e.value.hint
+    snap = S.microstrip_board()
+    snap.stackup.from_board = False                                # KiPI made its stackup up
+    other = tmp_path / "snap"
+    other.mkdir()
+    S.save_snapshot(snap, other / "s.kipi.json")
+    with pytest.raises(ServiceError) as e:
+        _extract(_project_on(other / "s.kipi.json", [_channel()]))
+    assert e.value.code == "invalid_input"
 
 
 # ---------------------------------------------------------------------- layering

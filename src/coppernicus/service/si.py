@@ -36,9 +36,12 @@ Method (owner rulings of Task 1.8):
   ``si.materials`` overrides; the extraction target and window are ``si.options``'
   (``extraction_error_pct``; ``window_mm``, None: Task 1.5's per-layer default); the etch is
   ``si.materials.copper.etch`` (0: rectangles).
-* Workers (ruling 2): the caller's count, else :func:`default_workers` (1 in the packaged app,
-  else the CPUs but one, at most :data:`MAX_WORKERS`); a channel with fewer than
-  :data:`POOL_MIN_CUTS` cuts to solve is extracted in one process. The engine's default stays 1.
+* Workers (ruling 2): 1 in the packaged app whatever is asked; else the caller's count (at most
+  the CPU count), else :func:`default_workers` (the CPUs but one, at most :data:`MAX_WORKERS`); a
+  channel with fewer than :data:`POOL_MIN_CUTS` cuts to solve is extracted in one process. The
+  engine's default stays 1.
+* A board without a stackup (no dielectric thickness and epsilon_r to cut with) is refused
+  (``invalid_input``), whatever its format: nothing is guessed.
 * The estimate counts the distinct cuts of each leg's sections at the default window (window
   growth and subdivision can add some) and those already in the extraction cache; its time is
   :data:`SECONDS_PER_CUT` per cut to solve, a figure measured on the synthetic boards of Tasks
@@ -539,6 +542,10 @@ def _stackup(board, project: Project, name: str) -> SiStackup:
     except EngineError as e:
         raise ServiceError(E.BOARD_UNREADABLE, f"{board.name}: the stackup could not be read: {e}",
                            "check the board file in KiCad") from None
+    if not stackup.dielectrics:
+        raise ServiceError(E.INVALID_INPUT, f"{board.name} has no stackup: SI needs each dielectric's "
+                           "thickness and epsilon_r", "set the board's stackup in KiCad (Board Setup, "
+                           "Physical Stackup) and save the board; nothing is guessed")
     m = project.si.materials
     overrides = MaterialOverrides(
         dielectrics=tuple(DielectricOverride(tuple(d.between), d.epsilon_r, d.loss_tangent)
@@ -626,11 +633,18 @@ def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, wo
 
 
 def _workers(workers: Optional[int]) -> Tuple[int, str]:
+    """The caller's count (at most the CPU count; 1 in the packaged app), else the default policy."""
     if workers is None:
         return default_workers()
     if not (isinstance(workers, int) and not isinstance(workers, bool) and workers >= 1):
         raise ServiceError(E.INVALID_INPUT, f"workers must be a whole number of at least 1, not {workers!r}",
                            "leave it out for the default policy")
+    from coppernicus import bootstrap_triangle
+    if bootstrap_triangle.frozen():
+        return 1, f"1: the packaged app extracts in its own process ({workers} asked)"
+    cpus = os.cpu_count() or 1
+    if workers > cpus:
+        return cpus, f"{cpus}: given by the caller ({workers}), at most the CPU count"
     return workers, f"{workers}: given by the caller"
 
 

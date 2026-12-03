@@ -25,7 +25,9 @@ Any board (:func:`board_si_stackup`, Task 1.8): a ``.kicad_pcb`` is read as abov
 board (a KiPI snapshot, ODB++, HyperLynx) gives what KiPI's board model keeps: each
 dielectric's thickness, material and epsilon_r (source "board" when KiPI read the stackup from
 the file and the value is positive, else the cited default), never a loss tangent (the cited
-default) and the solder masks' thicknesses, with the cited default epsilon_r.
+default) and the solder masks' thicknesses, with the cited default epsilon_r. A board whose file
+has no stackup (KiPI then makes up its thicknesses) gives no dielectrics, as a ``.kicad_pcb``
+without one: nothing is guessed.
 """
 
 from __future__ import annotations
@@ -367,10 +369,9 @@ def board_si_stackup(board: Union[Board, BoardSnapshot]) -> SiStackup:
     snap = board.snapshot if isinstance(board, Board) else board
     st = snap.stackup
     names = {c.id: c.name for c in st.copper}
+    if not st.from_board:                  # KiPI made the stackup up: no thickness to trust
+        return SiStackup(has_stackup=False)
     warnings: List[str] = []
-    if not st.from_board:
-        warnings.append("the board file has no stackup: KiPI's default thicknesses are used and "
-                        "every epsilon_r is the cited default")
     dielectrics: List[Dielectric] = []
     for i, d in enumerate(st.dielectrics, start=1):
         upper, lower = names.get(d.above_layer), names.get(d.below_layer)
@@ -380,7 +381,7 @@ def board_si_stackup(board: Union[Board, BoardSnapshot]) -> SiStackup:
             continue
         where = f"board model, dielectric {i} ({upper} to {lower})"
         eps = (Material(float(d.epsilon_r), _BOARD, where, DEFAULTS["fr4_epsilon_r"].typical_range)
-               if st.from_board and d.epsilon_r > 0 else DEFAULTS["fr4_epsilon_r"])
+               if d.epsilon_r > 0 else DEFAULTS["fr4_epsilon_r"])
         dielectrics.append(Dielectric(f"dielectric {i}", (upper, lower),
                                       (SubLayer(float(d.thickness_mm), d.material or "", eps,
                                                 DEFAULTS["fr4_loss_tangent"]),)))
