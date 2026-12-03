@@ -117,7 +117,9 @@ def test_a_home_path_is_found(repo, text):
                                   "C:" + "\\" + "Users" + "\\Public", "/" + "Users" + "/you/x",
                                   "see ~ and ~/ alone", "a/b/c", "/usr/local/bin", "save to ~/Documents",
                                   "a x-home-run-y here", "about ~5/10", "/mnt/c/" + "Users" + "/Public",
-                                  "~" + "user/x", "/-" + "Users" + "-NAME-x"])
+                                  "~" + "user/x", "/-" + "Users" + "-NAME-x",
+                                  # Task 3.5: the default IBIS library the docs name
+                                  "the library is ~/Documents/Coppernicus/IBIS/<sha256>/fpga.ibs"])
 def test_placeholders_and_system_paths_are_not_hits(repo, text):
     commit(repo, {"a.txt": text + "\n"})
     assert pc.check(str(repo), "base") == []
