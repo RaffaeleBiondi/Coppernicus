@@ -1,6 +1,6 @@
-# Coppernicus — Signal Integrity: design (decisions D1–D15, architecture)
+# Coppernicus — Signal Integrity: design (decisions D1–D16, architecture)
 
-Status: approved by the owner on 2026-12-02. Implementation plans: docs/superpowers/plans/2026-12-02-si-0.6-m0-m1.md (M0 proofs of concept + M1).
+Status: approved by the owner on 2026-12-02. Implementation plans: docs/superpowers/plans/2026-12-02-si-0.6-m0-m1.md (M0 proofs of concept + M1); docs/superpowers/plans/2026-12-03-si-0.6-m2-m6.md (M2-M4 and M6: release 0.6.0 without the GUI, D16). Part 2 plan section 1.3 records where the built code departs from this spec; the plan and the task reports are authoritative for those points.
 
 ## Context
 
@@ -89,7 +89,7 @@ Microstrip w=0.30, h=0.20, t=0.035 mm, εr=4.3, ground plane, KiPI xsection.solv
 
 - **D1** (owner, 2026-12-01): NATIVE transient engine in engine/si (fixed-step nodal analysis, method of characteristics / modal for N-conductor lines, Newton for IBIS buffers). ngspice is NOT shipped: used by CI/dev tests as independent oracle; users can export a SPICE netlist. A backend-neutral circuit IR keeps the choice reversible. Gated by PoCs: reflections (matched/open/short/series/parallel) vs analytic ≤1e-6; two-line NEXT/FEXT vs closed form and vs ngspice; IBIS driver reproduces the file's V-T; timestep convergence; typical net < 5 s. On failure: bundled ngspice backend behind the same IR. Consequences: no binary/licence/netlist-execution surface in the app; ngspice installed only in CI (apt on ubuntu) and on dev machines; the SPICE exporter must avoid .control/shell features.
 - **D2** (owner, 2026-12-01): OWN multiconductor extractor in engine/si (P1-FEM like KiPI + full Maxwell C, L = μ0ε0·C0⁻¹, G from per-layer tanδ, R, Richardson/convergence control, trapezoid etch, conformal mask), meshed directly through Coppernicus's meshing protocol (rust backend, no sys.modules swap, refine status checked). KiPI used only for the board model (BoardSnapshot: stackup, tracks, vias, pads, zones). An upstream contribution may be proposed after validation. No calls to KiPI private functions.
-- **D3** (owner, 2026-12-01): SI development starts now; SI ships in 0.6 (pre-release, GitHub pre-release flag as all 0.x); 1.0 comes LATER with PI AND SI verified. Consequences: the road-to-1.0 plan is updated (1.0 criteria extended to SI: validation + real use of SI on the owner's boards + SI docs); 0.5.2 (KiPI 1.0.2) stays first. Proposal, to confirm in milestone planning: 0.6.0 = first validated SI milestones, later SI milestones as 0.6.x/0.7, then RC + 1.0.
+- **D3** (owner, 2026-12-01): SI development starts now; SI ships in 0.6 (pre-release, GitHub pre-release flag as all 0.x); 1.0 comes LATER with PI AND SI verified. Consequences: the road-to-1.0 plan is updated (1.0 criteria extended to SI: validation + real use of SI on the owner's boards + SI docs); 0.5.2 (KiPI 1.0.2) stays first. Proposal, to confirm in milestone planning: 0.6.0 = first validated SI milestones, later SI milestones as 0.6.x/0.7, then RC + 1.0. Confirmed by D16 (2026-12-03): 0.6.0 = M0-M4 + M6 without the GUI; 0.6.x = the app (M5); 0.7.0 = crosstalk; then RC + 1.0.
 - **D4** (owner, 2026-12-01): differential pairs IN the crosstalk milestone: Zodd/Zeven/Zdiff/Zcm from 2×2 matrices (also in the impedance map), pseudo-differential drive with two complementary single-ended IBIS buffers, differential + common-mode voltage at the receiver, intra-pair skew. True differential IBIS (*_diff, [External Model]) out of scope.
 - **D5** (SUPERSEDED by D5 REVISED below), owner, 2026-12-01: first release = CONSTANT RLGC per section, declared: R = DC copper resistance (stackup thickness, resistivity), G = ω_k·C(tanδ) at the stimulus knee f_k = 0.35/t_r, per-layer tanδ; plus a computed frequency-dependent attenuation (skin effect + dielectric) at f_k, giving an accuracy WARNING when significant (threshold to be justified in the architecture, not arbitrary). True frequency-dependent losses (rational fit + recursive convolution, roughness, causal dielectric) = later milestone.
 - **D5 REVISED** (owner, 2026-12-01, after the author reopened it; see A9): G = 0 in the transient (R_dc only); dielectric loss only in the attenuation estimate + accuracy warning; causal dielectric model with the frequency-dependent milestone.
@@ -99,11 +99,17 @@ Microstrip w=0.30, h=0.20, t=0.035 mm, εr=4.3, ground plane, KiPI xsection.solv
   - **D8 refinement** (author): Vinh/Vinl absent means the spec fallback 0.8/2.0 V is not manufacturer data: not judged unless the user enters thresholds or a JESD8 preset.
 - **D9** (owner, 2026-12-01): 0.6 sweeps = ALL FOUR: IBIS corners typ/min/max (default behaviour of every IBIS simulation), series R + drive/slew (Model Selector), receiver capacitive load, stackup properties (εr, tanδ, dielectric and copper thickness; re-extraction with a per-variant cache).
 - **D10** (owner, 2026-12-01): GUI = navigator group "Signal integrity" with 3 pages (Channel: Z0 profile + sections table + cross-section view; Waveforms: plots, measurements, verdicts, sweep overlays; Crosstalk: aggressor ranking, NEXT/FEXT, responsible sections on the map). Right dock "SI setup" tabs Channel · Models · Stimulus · Sweep · Limits; IBIS library window from the Models tab. Toolbar verbs "Extract lines" (fast, shows Z0) and "Solve SI". Flow: pick a signal net or click the driver pad; Coppernicus PROPOSES the channel (through series parts, Values to confirm, ambiguities listed); then models, extract, solve, find aggressors.
-- **D11** (owner, 2026-12-01): 0.6.0 = single-line SI (extraction + impedance map, transient with IBIS and simplified models, all D9 sweeps, app/CLI/MCP/report/CI); 0.7.0 = crosstalk, multiconductor lines, differential pairs, aggressor search; then release candidates and 1.0.
+- **D11** (owner, 2026-12-01): 0.6.0 = single-line SI (extraction + impedance map, transient with IBIS and simplified models, all D9 sweeps, app/CLI/MCP/report/CI); 0.7.0 = crosstalk, multiconductor lines, differential pairs, aggressor search; then release candidates and 1.0. Amended by D16: the app is not in 0.6.0; it ships as its own 0.6.x release right after it.
 - **D12** (owner, 2026-12-01): the real vendor IBIS/package files provided by the owner carry a confidentiality notice: NEVER in the repo, never in public docs/tests. Private tests read the user's vendor files through the env var COPPERNICUS_PRIVATE_IBIS and skip when it is unset; nothing vendor-derived is committed.
 - **D13** (owner, 2026-12-01): ngspice oracle ALSO on the dev Mac via Homebrew (`brew install ngspice`, development only, never bundled) + in CI (version pinned/recorded).
 - **D14** (owner, 2026-12-01): NO lab measurement among the 1.0 criteria. 1.0 rests on software verification (maths, implementation, independent references: analytic, LordOfTheOhms, ngspice). Experimental validation optional and later.
 - **D15** (owner, 2026-12-02): IBIS and .pkg files live in a user-level Coppernicus IBIS library: importing a file copies it into the library folder (the user's data directory, outside every project and repository), keyed by its sha256; a project's `si.models` entries reference a library model by name + sha256, so deleting or moving the original never breaks a project and vendor files never land in a board repository. A model missing from the library, or with another sha256, gives an error with a hint (import the file); nothing is silently re-resolved. Each line to simulate stays described in `.coppernicus.yml` (`si.channels`: driver and receivers, YAML with JSON syntax accepted). One driver per channel in 0.6; several possible drivers on one net (buses, bidirectional pins, one active at a time) after 0.6.
+- **D16** (owner, 2026-12-03): 0.6.0 = M0-M4 + M6 WITHOUT the GUI: single-line SI with IBIS, corners and sweeps through the CLI `coppernicus si ...`, the MCP tools, the skill, the docs, the HTML report, ci.py and the GitHub Action. The GUI (M5, D10) is its own 0.6.x release right after 0.6.0, before 0.7.0 (crosstalk). Supersedes the "app" in D11's 0.6.0 scope.
+- **G0 DECIDED 2026-12-03** (owner):
+  - The native engine is kept; the D1 fallback to bundled ngspice is not taken. All accuracy gates passed, and only the speed gate failed, under the old start rule.
+  - B: the start step is h0 = min(t_r/20, shortest line delay). Lumped sub-ps parasitics no longer set h0. The acceptance is unchanged: halve until h vs h/2 <= 1 % of swing.
+  - D: the h accepted at the first corner is reused across corners and sweeps, with a single run each.
+  - A: a per-step speed-up of the engine is done inside Task 2.2 for margin.
 - **Reference nets** (author): proposed per section, confirmed by the user, never silently classified.
 - **Decided by the author** (stated to the owner as proposals, correctable at architecture review): channel semantics, discontinuity models (closed forms, declared), stimuli set (PRBS by seeded LFSR), timestep and extraction error estimates, cache keys, module layout (see Architecture).
 
@@ -163,7 +169,7 @@ app/si_panel.py (setup dock) · app/si_pages.py (Channel/Waveforms/Crosstalk) ·
 
 ## A3. Numerical control and accuracy
 - Extraction: Richardson from h and h/2 meshes (order measured, reported), domain enlarged once to check truncation; reported per section as an error estimate. Target set from manufacturing tolerance (controlled-impedance spec typ. ±10 %): numerical error target ≤0.5 % (an order below), to be confirmed in validation, not a guess on a verdict.
-- Transient: start h = min(t_r/20, τ_min/2), halve until the h vs h/2 difference is ≤1 % of the swing (an order below LVCMOS33 noise margins ≈12–20 % of swing); the difference is reported with every headline result; sweeps reuse the accepted h.
+- Transient: start h0 = min(t_r/20, shortest line delay) (G0, 2026-12-03; lumped sub-ps parasitics no longer set h0), halve until the h vs h/2 difference is ≤1 % of the swing (an order below LVCMOS33 noise margins ≈12–20 % of swing); the difference is reported with every headline result; the h accepted at the first corner is reused across corners and sweeps (G0, 2026-12-03).
 - Caches: cross-section key = quantized canonical geometry + materials + solver settings + engine version (hash); IBIS-derived models keyed by file sha256 + model + corner; per-variant caches for stackup sweeps; on-disk cache in the user cache dir, invalidated by key only.
 
 ## A4. Data model (`si:` in .coppernicus.yml, strict keys, defaults omitted, units in keys)
@@ -194,7 +200,7 @@ si:
 The schema has no version key today: SI keys are additive and optional (old files load unchanged); a `version:` key is NOT introduced unless a breaking change appears.
 
 ## A5. Interfaces
-service/si.py: si_propose_channel(net|pad), si_extract(project, channel), solve_si(project, channel, sweep=None), solve_crosstalk(project, group), ibis_inspect(path): JSON documents with assumptions, warnings, not_judged, accuracy {extraction_err_pct, timestep_err_v}, mesher, versions. CLI: `coppernicus si propose|extract|solve|crosstalk|sweep|ibis` (--json, --html, exit 0/1/2/3). MCP: same set + write_project support; heavy calls behind estimate + confirm_large. CI: `ci.py --si`, action input `si`.
+service/si.py: si_propose_channel(net|pad), si_extract(project, channel), solve_si(project, channel, sweep=None), solve_crosstalk(project, group), ibis_inspect(path): JSON documents with assumptions, warnings, not_judged, accuracy {extraction_err_pct, timestep_err_v}, mesher, versions. CLI: `coppernicus si propose|extract|solve|sweep|export|ibis` in 0.6 (`ibis import|list|inspect`; `export --spice`), `crosstalk` in 0.7 (--json, --html, exit 0/1/2/3). MCP: same set + write_project support; heavy calls behind estimate + confirm_large. CI: `ci.py --si`, action input `si`.
 
 ## A6. Validation strategy (independent references; maths ≠ implementation ≠ physics ≠ lab)
 - Extraction: exact Cohn stripline and coupled stripline, coax (exact), parallel plate, homogeneous media L·C = μεI (exact identity), Hammerstad–Jensen, Kirschning–Jansen, CPW conformal maps; LordOfTheOhms validated numbers + its FD reference ported to Python as an independent method; KiPI's own xsection as a cross-check; convergence (mesh, domain); symmetry/PD/reciprocity of matrices.
@@ -215,7 +221,7 @@ service/si.py: si_propose_channel(net|pad), si_extract(project, channel), solve_
 - M0 gates strengthened (must be able to fail): non-commensurate delays; coupled-microstrip FEXT with modal delay difference < h; chains of sections shorter than v·h; IBIS driver with C_comp under trapezoidal integration (ringing/oscillation check); export ONE netlist and run it in ngspice; pin and record the oracle ngspice version (ubuntu apt is not 47: build 47 in CI or record the apt version and its known differences).
 - Fixed numbers replaced by criteria:
   - extraction target error ≤0.5 %: an order below the usual ±10 % controlled-impedance fab tolerance; verified, not assumed, by Richardson + domain checks per section;
-  - transient step: start h = min(t_r/20, τ_min/2), halve until the h vs h/2 difference is ≤1 % of the swing (an order below LVCMOS33 noise margins ≈12–20 % of swing); reported;
+  - transient step: start h0 = min(t_r/20, shortest line delay) (G0, 2026-12-03), halve until the h vs h/2 difference is ≤1 % of the swing (an order below LVCMOS33 noise margins ≈12–20 % of swing); reported;
   - coupling window: grown until the weak-coupling NEXT coefficient of the next neighbour is < 1e-3 (crosstalk below 0.1 % of swing), confirmed by the domain check; reported.
 - IBIS design needs a REAL file before freezing the parser keyword list (see A12 for the structural lessons from one).
 
@@ -254,14 +260,14 @@ Structural facts read from a real 7-series FPGA IBIS file and its separate packa
 # Implementation (STEP E)
 
 ## E0. Executive summary
-Native SI in Coppernicus, delivered as 0.6.0 (single-line SI) and 0.7.0 (crosstalk + diff pairs), then release candidates and 1.0 with PI and SI verified. Own layer-aware topology, own N×N quasi-static extractor on the rust mesher, own IBIS parser + Ku/Kd, own fixed-step transient engine with modal method of characteristics; ngspice only as CI/dev oracle and netlist export. No new runtime dependency, no binary, no vendor model shipped. Every number carries its assumptions and an error estimate; verdicts only against manufacturer data or user limits.
+Native SI in Coppernicus, delivered as 0.6.0 (single-line SI through CLI, MCP, report and CI, without the GUI: D16), 0.6.x (the app) and 0.7.0 (crosstalk + diff pairs), then release candidates and 1.0 with PI and SI verified. Own layer-aware topology, own N×N quasi-static extractor on the rust mesher, own IBIS parser + Ku/Kd, own fixed-step transient engine with modal method of characteristics; ngspice only as CI/dev oracle and netlist export. No new runtime dependency, no binary, no vendor model shipped. Every number carries its assumptions and an error estimate; verdicts only against manufacturer data or user limits.
 
 ## E1. Goals / non-goals
 Goals: single-line and (0.7) coupled/differential SI within D1–D15. Non-goals: full-wave/3D, openEMS, IBIS-AMI, SerDes/EQ, DDR/PCIe/USB compliance, BER/jitter, eye masks, radiated EMC, SSN, SI/PI co-simulation, true differential IBIS (*_diff), frequency-dependent losses (later milestone), package mutual coupling (diagonal only in 0.6/0.7), [Submodel]/ODT, [Driver Schedule], KiCad SI_* fields (after 0.6).
 
 ## E2. Working rules for every task
 - Branch `feat/si` (worktree), rebased on main regularly; merge to main only by the coordinator per release; check CI on 3 OS after every push (project rule), subject to the macOS-first rule below.
-- macOS first (owner, 2026-12-02): tasks are accepted on macOS; ubuntu/windows CI failures are fixed in a dedicated OS pass at the end of each milestone; feat/si is pushed only at milestone ends. This defers the "green on 3 OS" item of E4 to that pass.
+- macOS first (owner, 2026-12-02): tasks are accepted on macOS; ubuntu/windows CI failures are fixed in one dedicated OS pass in M6, before the 0.6.0 release (owner, 2026-12-03); feat/si is pushed only at milestone ends, each push after a privacy check of the full pushed diff and its commit messages (owner, 2026-12-03). This defers the "green on 3 OS" item of E4 to that pass.
 - Only `src/coppernicus/engine/**` imports kipi; no KiPI private function; no sys.modules swap.
 - No board-derived data, no vendor IBIS, no absolute local paths in committed files. Synthetic boards and synthetic IBIS files only. Private checks: `boards_local/` (git-ignored) and the env var `COPPERNICUS_PRIVATE_IBIS` (path to the user's vendor IBIS folder); private tests skip when it is unset.
 - Units in every key name; assumptions/warnings/not_judged in every result; exit 0/1/2/3.
@@ -269,20 +275,26 @@ Goals: single-line and (0.7) coupled/differential SI within D1–D15. Non-goals:
 - One full pytest per delivery; gui_check offscreen (no visible windows, never steal focus).
 
 ## E3. Milestones and tasks
-The milestone and task breakdown (M0 proofs of concept and gate G0, M1 topology/sections/extraction, M2 transient with simplified models, M3 IBIS manager, M4 material sensitivity, M5 app, M6 release 0.6.0, then 0.7.0 crosstalk/multiconductor/differential pairs) lives in the implementation plans under docs/superpowers/plans/, written separately (first: 2026-12-02-si-0.6-m0-m1.md). The first actions after approval, likewise, are tracked there.
+The milestone and task breakdown (M0 proofs of concept and gate G0, M1
+topology/sections/extraction, M2 transient with simplified models, M3 IBIS manager, M4 material
+sensitivity, M6 release 0.6.0 without the GUI (D16), then M5 app as its own 0.6.x release, then 0.7.0
+crosstalk/multiconductor/differential pairs) lives in the implementation plans under
+docs/superpowers/plans/, written separately (2026-12-02-si-0.6-m0-m1.md for M0-M1;
+2026-12-03-si-0.6-m2-m6.md for M2-M4 and M6; M5 gets its own plan). The first actions after
+approval, likewise, are tracked there.
 
 ## E4. Definition of Done
-Common to every milestone: its tasks' acceptance tests green on 3 OS (via the end-of-milestone OS pass of E2); validation rows recorded in a generated table (reference, result, acceptance, status; "deviation recorded" policy for references without stated accuracy, with an independent second reference); no PI regression (E5); privacy grep clean; owner review of the numbers. Per milestone:
+Common to every milestone: its tasks' acceptance tests green on 3 OS (via the M6 OS pass of E2); validation rows recorded in a generated table (reference, result, acceptance, status; "deviation recorded" policy for references without stated accuracy, with an independent second reference); no PI regression (E5); privacy grep clean; owner review of the numbers. Per milestone:
 - M0: G0 report with every gate's number (transient core, multiconductor MoC, extractor core, IBIS PoC, ngspice oracle, benchmark); owner go/no-go recorded in the decision log.
 - M1: `coppernicus si propose|extract --json` works on the synthetic SI examples and on one owner board privately (no unexplained topology issue); every section has an error estimate ≤ target or a warning; references confirmed, "no reference" sections reported.
 - M2: `si solve` on examples with simplified models; measurements match the synthetic known answers; h/2 error reported; ngspice oracle job green.
 - M3: real vendor LVCMOS33 models pass the IBIS PoC gates privately; IBIS inspect lists every used/ignored keyword; corner/R/buffer/Cload sweeps produce comparison docs.
 - M4: assumed materials show their Z0 range; stackup sweep reuses caches (hit counts reported).
-- M5: app == CLI numbers on examples; gui_check SI scenario offscreen green; no visible window.
-- M6: release dry run green; Action self-test SI pair; docs complete for 0.6.0 features.
+- M5 (its own 0.6.x release after 0.6.0, D16): app == CLI numbers on examples; gui_check SI scenario offscreen green; no visible window.
+- M6 (release 0.6.0 without the GUI, D16): OS pass done (tests green on 3 OS); release dry run green including the SI smoke steps; Action self-test SI pair; docs complete for 0.6.0 features (signal-integrity.md with the generated validation table, skill, MCP instructions, agents doc, README, CHANGELOG, road to 1.0); privacy check of the pushed diff and commit messages clean.
 
 ## E3b. Effort (rough, to be re-estimated after G0)
-Legend S ≤1, M 2–4, L 5–10 human-equivalent working days. Serial sum: M0 ≈ 12–24, M1 ≈ 15–30, M2 ≈ 10–19, M3 ≈ 12–24, M4 ≈ 3–5, M5 ≈ 16–32, M6 ≈ 2–4, giving 0.6.0 ≈ 70–135; 0.7.0 ≈ 20–40. With the subagent-driven workflow used for 0.5.x, calendar time is much shorter than the serial sum, but owner reviews (G0, Value/reference UX, numbers) and validation set the pace; calendar time is not estimated reliably before G0.
+Legend S ≤1, M 2–4, L 5–10 human-equivalent working days. Serial sum: M0 ≈ 12–24, M1 ≈ 15–30, M2 ≈ 10–19, M3 ≈ 12–24, M4 ≈ 3–5, M6 ~ 2-4, giving 0.6.0 (D16, without M5) ~ 54-106; M5 (0.6.x) ~ 16-32; 0.7.0 ≈ 20–40. With the subagent-driven workflow used for 0.5.x, calendar time is much shorter than the serial sum, but owner reviews (G0, Value/reference UX, numbers) and validation set the pace; calendar time is not estimated reliably before G0.
 
 ## E5. PI regression strategy
 New code in new files; shared files touched additively (project.py, results.py, cli.py, mcp_server.py, ci.py, report.py, main_window.py). Every merge: full pytest (REQUIRE_RUST), ruff, gui_check offscreen demo + local, examples' exit codes unchanged, examples YAML md5 unchanged, the owner's private PI reference check (boards_local) unchanged, CI 3 OS.
@@ -305,5 +317,5 @@ Frequency-dependent losses (rational fit + recursive convolution; Debye/Djordjev
 - `uv run pytest -q` (all) and `uv run pytest tests/test_si_*.py -q`; ruff.
 - `coppernicus si extract examples/si/si-tight.coppernicus.yml --json` and `si solve … --html`: exit codes as designed (pass/fail pair), report opens.
 - CI ngspice oracle job green; validation table regenerated and unchanged except intended.
-- App: gui_check offscreen scenario "si" (open example, extract, solve, pages badges).
+- App (the 0.6.x release, D16; not part of 0.6.0): gui_check offscreen scenario "si" (open example, extract, solve, pages badges).
 - Private: COPPERNICUS_PRIVATE_IBIS set gives a real vendor-model parse + V-T reproduction; the owner's board in boards_local extracts/solves without errors; results never committed.
