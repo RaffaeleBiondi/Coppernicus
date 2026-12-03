@@ -63,7 +63,17 @@ version, the mesher and its version, Task 1.4's cut key (quantized geometry, rol
 the line's, materials, masks) and the extractor settings that change the solve (etch, mesh, error
 control); in memory and as JSON in the user cache dir (``COPPERNICUS_CACHE_DIR`` redirects it); a
 corrupt or unreadable entry is a miss. The line's net label is not in the key: a hit carries the
-current one.
+current one. The disk copy is bounded (:data:`CACHE_MAX_BYTES`): past it, the entries least recently
+written or read go first, down to :data:`CACHE_PRUNE_FRACTION` of the bound.
+
+Electrically short pieces (``t_r_s`` given, Q13 of the SI plan's part 2). A non-uniform piece of
+Task 1.4 whose delay τ (its middle cut's delay per metre × its length) gives 2τ/t_r ≤ ε/2 (ε the
+waveform error budget as a fraction of the swing) reflects at most ε/2 of the swing whatever its
+impedance (the peak first-order reflection |Γ|·2τ/t_r of a linear ramp of 0-100 % time t_r, with
+|Γ| ≤ 1): its impedance does not need the extraction target. It is extracted at its middle cut only,
+not subdivided, and flagged (``electrically_short``) with that cut's estimate; its variation along it
+is not measured, so it is never within the target. Task 2.1 merges such pieces into a neighbour.
+Without ``t_r_s`` nothing changes.
 """
 
 from __future__ import annotations
@@ -72,6 +82,8 @@ import hashlib
 import json
 import math
 import os
+import re
+import stat
 import sys
 import tempfile
 import time
@@ -158,6 +170,19 @@ WINDOW_FAILED = "window_check_failed"
 NOT_EXTRACTED = "not_extracted"
 NO_REFERENCE = "no_reference"
 WEAK_REFERENCE = "weak_reference"
+ELECTRICALLY_SHORT = "electrically_short"
+
+#: The disk cache's bound (bytes). It only saves time, so it must not grow without limit in the user's
+#: cache dir: an entry is about 8 kB (7.7-8.4 kB measured on the synthetic boards' cuts), so 256 MiB
+#: holds about 32 000 cuts, hundreds of channels (a dense net is 80-100 cuts).
+CACHE_MAX_BYTES = 256 * 2 ** 20
+#: Past the bound, entries are dropped down to this fraction of it (not one per write).
+CACHE_PRUNE_FRACTION = 0.8
+#: The waveform error budget (% of the swing) of the electrically-short rule, the project's default
+#: (spec options ``waveform_error_pct_of_swing``).
+DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING = 1.0
+_CACHE_DIR_NAME = re.compile(r"[0-9a-f]{2}")
+_CACHE_FILE_NAME = re.compile(r"[0-9a-f]{64}\.json")
 
 ASSUMPTIONS = (
     "line constants per section from its 2-D cut (quasi-TEM, Task 0.3a), extrapolated over 3 mesh levels "
@@ -438,13 +463,21 @@ def default_cache_dir() -> Path:
 
 class ExtractionCache:
     """Cut extractions by key, in memory and/or as JSON files under ``directory`` (None: the default
-    cache dir, resolved now). ``stats``: memory hits, disk hits, misses, writes, write errors."""
+    cache dir, resolved now). ``stats``: memory hits, disk hits, misses, writes, write errors, evictions.
+    ``max_bytes``: the disk copy's bound (None: none); past it the entries least recently written or
+    read are dropped (module docstring)."""
 
-    def __init__(self, directory: Union[str, Path, None] = None, *, memory: bool = True, disk: bool = True):
+    def __init__(self, directory: Union[str, Path, None] = None, *, memory: bool = True, disk: bool = True,
+                 max_bytes: Optional[int] = CACHE_MAX_BYTES):
         self.directory = (Path(directory) if directory is not None else default_cache_dir()) / CACHE_SUBDIR
         self.memory, self.disk = memory, disk
+        if max_bytes is not None and not (isinstance(max_bytes, int) and max_bytes > 0):
+            raise ValueError(f"max_bytes must be a positive int or None, not {max_bytes!r}")
+        self.max_bytes = max_bytes
+        self._disk_bytes: Optional[int] = None        # the entries' size, scanned on the first write
         self._items: Dict[str, dict] = {}
-        self.stats = {"memory_hits": 0, "disk_hits": 0, "misses": 0, "writes": 0, "write_errors": 0}
+        self.stats = {"memory_hits": 0, "disk_hits": 0, "misses": 0, "writes": 0, "write_errors": 0,
+                      "evictions": 0}
 
     def _path(self, key: str) -> Path:
         return self.directory / key[:2] / f"{key}.json"
@@ -454,14 +487,19 @@ class ExtractionCache:
             self.stats["memory_hits"] += 1
             return self._items[key]
         if self.disk:
+            path = self._path(key)
             try:
-                with open(self._path(key), encoding="utf-8") as f:
+                with open(path, encoding="utf-8") as f:
                     doc = json.load(f)
                 if doc.get("format") == CACHE_FORMAT and doc.get("key") == key and isinstance(doc.get("data"),
                                                                                               dict):
                     if self.memory:
                         self._items[key] = doc["data"]
                     self.stats["disk_hits"] += 1
+                    try:
+                        os.utime(path)                     # read: recent (the bound drops the oldest first)
+                    except OSError:
+                        pass
                     return doc["data"]
             except (OSError, ValueError):
                 pass
@@ -476,6 +514,10 @@ class ExtractionCache:
             return None
         path = self._path(key)
         try:
+            try:
+                old = path.stat().st_size
+            except FileNotFoundError:
+                old = 0
             path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
             try:
@@ -485,11 +527,67 @@ class ExtractionCache:
             finally:
                 if os.path.exists(tmp):
                     os.unlink(tmp)
+            new = path.stat().st_size
         except OSError as e:
             self.stats["write_errors"] += 1
             return f"the extraction cache could not be written ({e})"
         self.stats["writes"] += 1
+        if self.max_bytes is not None:
+            if self._disk_bytes is None:
+                self._disk_bytes = sum(size for _, size, _ in self._entries())
+            else:
+                self._disk_bytes += new - old
+            if self._disk_bytes > self.max_bytes:
+                self._prune(path)
         return None
+
+    def _entries(self) -> List[Tuple[float, int, Path]]:
+        """(mtime, size, path) of every entry in this cache's own layout (``<2 hex>/<64 hex>.json``);
+        nothing else in the directory is ever counted or deleted."""
+        out: List[Tuple[float, int, Path]] = []
+        try:
+            folders = [d for d in os.scandir(self.directory)
+                       if _CACHE_DIR_NAME.fullmatch(d.name) and d.is_dir(follow_symlinks=False)]
+        except OSError:
+            return out
+        for d in folders:
+            try:
+                files = list(os.scandir(d.path))
+            except OSError:
+                continue
+            for f in files:
+                if not (_CACHE_FILE_NAME.fullmatch(f.name) and f.name.startswith(d.name)):
+                    continue
+                try:
+                    st = f.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    out.append((st.st_mtime, st.st_size, Path(f.path)))
+        return out
+
+    def _prune(self, keep: Path) -> None:
+        """Drop the entries least recently written or read (a disk hit refreshes the mtime) until they
+        take at most :data:`CACHE_PRUNE_FRACTION` × the bound; ``keep`` (just written) stays. Other
+        processes may share the directory: it is rescanned here and files already gone are skipped."""
+        entries = sorted(self._entries(), key=lambda t: (t[0], t[2].name))
+        total = sum(size for _, size, _ in entries)
+        goal = CACHE_PRUNE_FRACTION * self.max_bytes          # type: ignore[operator]
+        for _, size, path in entries:
+            if total <= goal:
+                break
+            if path == keep:
+                continue
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue
+            else:
+                self.stats["evictions"] += 1
+            total -= size
+        self._disk_bytes = total
 
     def clear_memory(self) -> None:
         self._items.clear()
@@ -680,17 +778,34 @@ def probe_beyond(cut: Cut, window_mm: Tuple[float, float], settings: Optional[Ex
     copper) in ``cut`` lying entirely outside ``window_mm``, by one solve on the coarsest mesh level,
     every copper but the line at 0 V (module docstring). Empty when there is no such copper."""
     settings = ExtractorSettings() if settings is None else settings
-    lo, hi = window_mm
-    if not any(c.u0_mm >= hi - GRID_MM or c.u1_mm <= lo + GRID_MM for c in cut.copper
-               if c.role in (ROLE_NEIGHBOUR, ROLE_FLOATING)):
+    if not _has_beyond(cut, window_mm):
         return {}
     cache = default_cache() if cache is None else cache
-    key = cache_key(cut, settings, kind=f"probe {_f(lo)} {_f(hi)}")
+    key = _probe_key(cut, window_mm, settings)
     stored = cache.get(key)
     if stored is not None and isinstance(stored.get("kb"), dict):
         return {str(k): float(v) for k, v in stored["kb"].items()}
     if counts is not None:
         counts["probes"] = counts.get("probes", 0) + 1
+    out = _probe_job(cut, window_mm, settings)
+    cache.put(key, {"kb": out})
+    return out
+
+
+def _has_beyond(cut: Cut, window_mm: Tuple[float, float]) -> bool:
+    lo, hi = window_mm
+    return any(c.u0_mm >= hi - GRID_MM or c.u1_mm <= lo + GRID_MM for c in cut.copper
+               if c.role in (ROLE_NEIGHBOUR, ROLE_FLOATING))
+
+
+def _probe_key(cut: Cut, window_mm: Tuple[float, float], settings: ExtractorSettings) -> str:
+    lo, hi = window_mm
+    return cache_key(cut, settings, kind=f"probe {_f(lo)} {_f(hi)}")
+
+
+def _probe_job(cut: Cut, window_mm: Tuple[float, float], settings: ExtractorSettings) -> Dict[str, float]:
+    """The probe's solve (:func:`probe_beyond`, no cache): also a pool worker's job."""
+    lo, hi = window_mm
     built = cut_cross_section(cut, settings, beyond=(lo, hi))
     sec = built.section
     r = solve(sec, resolved(sec, settings.mesh).refined(PROBE_REFINEMENT))
@@ -703,7 +818,39 @@ def probe_beyond(cut: Cut, window_mm: Tuple[float, float], settings: Optional[Ex
         if name.startswith("beyond:"):                       # cut by the doubled window: held at 0 V
             out[name.split(":", 1)[1]] = 0.25 * (r.c_to_reference_f_per_m[0, j] / c[0, 0]
                                                  + r.c0_to_reference_f_per_m[0, j] / c0[0, 0])
-    cache.put(key, {"kb": out})
+    return out
+
+
+def _probe_all(tasks: Sequence[Tuple[Cut, Tuple[float, float]]], settings: ExtractorSettings,
+               cache: ExtractionCache, counts: Dict[str, int],
+               runner: "_Runner") -> List[Tuple[Optional[Dict[str, float]], Optional[Exception]]]:
+    """:func:`probe_beyond` of every (doubled cut, window) of ``tasks``, in order, as (result, error):
+    cached probes read, every other one solved once (through ``runner``: the pool when there is one)
+    and stored."""
+    out: List[Tuple[Optional[Dict[str, float]], Optional[Exception]]] = [({}, None) for _ in tasks]
+    todo: Dict[str, Tuple[Cut, Tuple[float, float], List[int]]] = {}
+    for i, (cut, window) in enumerate(tasks):
+        if not _has_beyond(cut, window):
+            continue
+        key = _probe_key(cut, window, settings)
+        if key in todo:
+            todo[key][2].append(i)
+            continue
+        stored = cache.get(key)
+        if stored is not None and isinstance(stored.get("kb"), dict):
+            out[i] = ({str(k): float(v) for k, v in stored["kb"].items()}, None)
+            continue
+        todo[key] = (cut, window, [i])
+    jobs = [(cut, window, settings) for cut, window, _ in todo.values()]
+    results, pooled = runner.map(_probe_job, jobs)
+    counts["probes"] = counts.get("probes", 0) + len(jobs)
+    if pooled:
+        counts["probes_parallel"] = counts.get("probes_parallel", 0) + len(jobs)
+    for (key, (_, _, where)), (found, err) in zip(todo.items(), results):
+        if err is None:
+            cache.put(key, {"kb": found})
+        for i in where:
+            out[i] = (found, err)
     return out
 
 
@@ -727,7 +874,11 @@ class LineSegment:
     ``window_mm``: the coupling window used (each side), ``default_window_mm`` where it started,
     ``window_reasons``: why it grew; ``next_neighbour`` / ``next_kb``: the copper beyond the window with
     the largest near-end coupling into the line (spec A9; None: none within twice the window);
-    ``blocking``: why it is not within the target whatever the estimate."""
+    ``blocking``: why it is not within the target whatever the estimate. With an edge time
+    (:func:`extract_channel`'s ``t_r_s``): ``reflection_bound_pct_of_swing``, 100 · 2τ/t_r of a
+    non-uniform piece (τ its delay: |Γ| ≤ 1 bounds its reflection by this), and
+    ``electrically_short``: that bound is within half the waveform budget, so the piece took one cut
+    at its middle and no subdivision (module docstring); never within the target."""
     index: int
     section: int
     start_mm: float
@@ -746,6 +897,8 @@ class LineSegment:
     next_neighbour: Optional[str]
     next_kb: Optional[float]
     blocking: Tuple[str, ...] = ()
+    electrically_short: bool = False
+    reflection_bound_pct_of_swing: Optional[float] = None
 
     @property
     def length_mm(self) -> float:
@@ -771,12 +924,16 @@ class LineSegment:
         if self.variation_pct is not None and self.estimate_reliable:
             text += (f"; includes the {self.variation_pct:.2g} % variation along the segment (a bound when Z "
                      "and delay vary monotonically; outside that validation)")
+        if self.electrically_short:
+            text += (f"; electrically short (its reflection at most {self.reflection_bound_pct_of_swing:.2g} "
+                     "% of the swing whatever its impedance): one cut at its middle, its variation along it "
+                     "not measured")
         return text
 
     @property
     def within_target(self) -> bool:
         e = self.error_estimate_pct
-        return (e is not None and not self.blocking
+        return (e is not None and not self.blocking and not self.electrically_short
                 and e <= self.extraction.target_error_pct)        # type: ignore[union-attr]
 
 
@@ -802,6 +959,22 @@ class ChannelExtraction:
     def within_target(self) -> bool:
         return all(s.within_target for s in self.segments)
 
+    def accuracy(self) -> dict:
+        """The line's length by accuracy (Task 1.8's length-weighted summary), mm and % of the length:
+        within the target, electrically short (one cut, its reflection bounded; never within the target),
+        and the rest (not within the target)."""
+        total = math.fsum(s.length_mm for s in self.segments)
+        within = math.fsum(s.length_mm for s in self.segments if s.within_target)
+        short = math.fsum(s.length_mm for s in self.segments if s.electrically_short)
+        rest = math.fsum(s.length_mm for s in self.segments if not (s.within_target or s.electrically_short))
+
+        def pct(x: float) -> float:
+            return 100.0 * x / total if total > 0 else 0.0
+
+        return {"length_mm": total, "within_target_mm": within, "electrically_short_mm": short,
+                "not_within_target_mm": rest, "within_target_pct": pct(within),
+                "electrically_short_pct": pct(short), "not_within_target_pct": pct(rest)}
+
     def summary(self) -> dict:
         """Plain data for a report: per segment its span, layer, window, Z, delay, error text, Kb."""
         out = []
@@ -814,10 +987,12 @@ class ChannelExtraction:
                 "delay_ps_per_mm": None if e is None or e.delay_s_per_m is None else e.delay_s_per_m * 1e9,
                 "error": s.error_text, "within_target": s.within_target,
                 "next_neighbour": s.next_neighbour, "next_kb": s.next_kb,
-                "kb": {} if e is None else dict(e.kb), "blocking": list(s.blocking)})
+                "kb": {} if e is None else dict(e.kb), "blocking": list(s.blocking),
+                "electrically_short": s.electrically_short,
+                "reflection_bound_pct_of_swing": s.reflection_bound_pct_of_swing})
         return {"net": self.net, "segments": out, "issues": [(i.kind, i.message) for i in self.issues],
                 "within_target": self.within_target, "timing_s": dict(self.timing_s),
-                "counts": dict(self.counts)}
+                "counts": dict(self.counts), "accuracy": self.accuracy()}
 
 
 @dataclass
@@ -830,6 +1005,7 @@ class _Piece:
     cut_end: Cut
     depth: int = 0
     variation_pct: Optional[float] = None
+    electrically_short: bool = False
 
     def samples(self) -> List[Tuple[float, Optional[float]]]:
         """(position, toward) of the cuts that describe it."""
@@ -879,8 +1055,11 @@ class _Window:
     failed: Optional[str] = None
 
 
-def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings,
-          cache: ExtractionCache, counts: Dict[str, int]) -> _Window:
+def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings):
+    """Spec A9's window of section ``s`` (module docstring), as a generator: each round it yields the
+    probes it needs (the doubled cut and the window, per sample cut in order, up to the first copper
+    cut by the window's edge) and is sent their results (each net's Kb) in the same order; it returns
+    the :class:`_Window`."""
     w, reasons = w0, []
     cap = settings.max_window_factor * w0 * (1 + 1e-12)
     while True:
@@ -889,7 +1068,7 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
         pieces2 = _pieces(cutter, w2, s.start_mm, s.end_mm)
         samples = sorted({p_ for p in pieces + pieces2 for p_ in p.samples()},
                          key=lambda x: (x[0], -1 if x[1] is None else x[1]))
-        clipped, beyond, ref_beyond = set(), {}, False
+        clipped, beyond, ref_beyond, probes = set(), {}, False, []
         for pos, toward in samples:
             cut_w = cutter.cut(pos, w, toward_mm=toward)
             cut_2 = cutter.cut(pos, w2, toward_mm=toward)
@@ -899,7 +1078,10 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
                 ref_beyond = True
             if clipped:
                 continue
-            for net, kb in probe_beyond(cut_2, cut_w.window_mm, settings, cache=cache, counts=counts).items():
+            probes.append((cut_2, cut_w.window_mm))
+        found = (yield probes) if probes else []
+        for kb_by_net in found:
+            for net, kb in kb_by_net.items():
                 beyond[net] = max(beyond.get(net, 0.0), kb)
         now = []
         if clipped:
@@ -918,6 +1100,52 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
         w = w2
 
 
+def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Optional[float],
+              settings: ExtractorSettings, cache: ExtractionCache, counts: Dict[str, int],
+              runner: "_Runner") -> List[Tuple[Section, float, Optional[_Window], Optional[Exception]]]:
+    """:func:`_grow` for every section, in rounds: the probes every section needs in a round are solved
+    together (:func:`_probe_all`, in the pool when there is one), then each section takes its own.
+    Per section: (section, default window, its window or None, the error that stopped it or None)."""
+    rows: List[list] = []
+    live: Dict[int, Tuple[object, list]] = {}           # section index -> (generator, the probes it asked)
+
+    def advance(k: int, gen, sent) -> None:
+        try:
+            asked = next(gen) if sent is None else gen.send(sent)
+        except StopIteration as stop:
+            rows[k][2] = stop.value
+        except (ValueError, RuntimeError) as err:
+            rows[k][3] = err
+        else:
+            live[k] = (gen, asked)
+
+    for k, s in enumerate(sections):
+        w0 = window_mm if window_mm is not None else cutter.layer_window_mm(s.layer_id)
+        rows.append([s, w0, None, None])
+        advance(k, _grow(cutter, s, w0, settings), None)
+    while live:
+        order = sorted(live)
+        results = iter(_probe_all([t for k in order for t in live[k][1]], settings, cache, counts, runner))
+        for k in order:
+            gen, asked = live.pop(k)
+            mine = [next(results) for _ in asked]
+            err = next((e for _, e in mine if e is not None), None)
+            if err is not None:                         # e.g. a probe the solver refuses
+                gen.close()                             # type: ignore[attr-defined]
+                rows[k][3] = err
+                continue
+            advance(k, gen, [found for found, _ in mine])
+    return [tuple(r) for r in rows]                     # type: ignore[misc]
+
+
+def _reflection_bound(length_mm: float, e: Optional[CutExtraction], t_r_s: float) -> Optional[float]:
+    """2τ/t_r of a piece, τ its middle cut's delay per metre × its length (|Γ| ≤ 1 bounds its reflection,
+    as a fraction of the swing, by this); None when the cut has no delay (no reference)."""
+    if e is None or e.delay_s_per_m is None:
+        return None
+    return 2.0 * length_mm * 1e-3 * e.delay_s_per_m / t_r_s
+
+
 def _variation(ends: Sequence[CutExtraction], mid: CutExtraction) -> Optional[float]:
     if any(e.z_line_ohm is None for e in (*ends, mid)):
         return None
@@ -933,12 +1161,56 @@ def _extract_worker(cut: Cut, settings: ExtractorSettings) -> dict:
     return extract_cut(cut, settings, cache=ExtractionCache(memory=False, disk=False)).to_json()
 
 
-class _Batch:
-    """Every distinct cut of a channel extracted once, through the cache; uncached cuts in a process pool
-    when ``workers`` > 1 (declared in the assumptions)."""
+class _Runner:
+    """The jobs of one channel extraction: in a process pool (spawn) when ``workers`` > 1, started for
+    the first batch of more than one job and reused for every later one, closed at the end; else in
+    this process. Results in job order, each with its ValueError or RuntimeError (None: it ran)."""
 
-    def __init__(self, settings: ExtractorSettings, cache: ExtractionCache, workers: int):
-        self.settings, self.cache, self.workers = settings, cache, workers
+    def __init__(self, workers: int):
+        self.workers = workers
+        self._pool = None
+
+    def pooled(self, n_jobs: int) -> bool:
+        """Whether a batch of ``n_jobs`` runs in the pool."""
+        return self.workers > 1 and n_jobs > 0 and (self._pool is not None or n_jobs > 1)
+
+    def map(self, fn, jobs: Sequence[tuple]) -> Tuple[List[Tuple[object, Optional[Exception]]], bool]:
+        """(results, whether they ran in the pool)."""
+        if not self.pooled(len(jobs)):
+            out = []
+            for job in jobs:
+                try:
+                    out.append((fn(*job), None))
+                except (ValueError, RuntimeError) as err:
+                    out.append((None, err))
+            return out, False
+        if self._pool is None:
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+
+            self._pool = ProcessPoolExecutor(max_workers=self.workers,
+                                             mp_context=multiprocessing.get_context("spawn"))
+        futures = [self._pool.submit(fn, *job) for job in jobs]
+        out = []
+        for f in futures:
+            try:
+                out.append((f.result(), None))
+            except (ValueError, RuntimeError) as err:
+                out.append((None, err))
+        return out, True
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown()
+            self._pool = None
+
+
+class _Batch:
+    """Every distinct cut of a channel extracted once, through the cache; uncached cuts through
+    ``runner`` (a process pool when ``workers`` > 1, declared in the assumptions)."""
+
+    def __init__(self, settings: ExtractorSettings, cache: ExtractionCache, runner: _Runner):
+        self.settings, self.cache, self.runner = settings, cache, runner
         self.done: Dict[str, CutExtraction] = {}
         self.failed: Dict[str, str] = {}
         self.solves = 0
@@ -964,25 +1236,18 @@ class _Batch:
                 except (KeyError, TypeError, ValueError):
                     pass
             pending.append(cut)
-        if self.workers > 1 and len(pending) > 1:
-            import multiprocessing
-            from concurrent.futures import ProcessPoolExecutor
-
-            ctx = multiprocessing.get_context("spawn")
-            with ProcessPoolExecutor(max_workers=min(self.workers, len(pending)), mp_context=ctx) as pool:
-                futures = {cut.key: pool.submit(_extract_worker, cut, self.settings) for cut in pending}
-                for cut in pending:
-                    try:
-                        data = futures[cut.key].result()
-                    except (ValueError, RuntimeError) as err:
-                        self.failed[cut.key] = str(err)
-                        continue
-                    e = CutExtraction.from_json(data, line_net=cut.signal.net, from_cache=False)
-                    problem = self.cache.put(e.cache_key, data)
-                    if problem:
-                        e = replace(e, warnings=e.warnings + (problem,))
-                    self.done[cut.key] = e
-                    self.solves += 1
+        if self.runner.pooled(len(pending)):
+            results, _ = self.runner.map(_extract_worker, [(cut, self.settings) for cut in pending])
+            for cut, (data, err) in zip(pending, results):
+                if err is not None:
+                    self.failed[cut.key] = str(err)
+                    continue
+                e = CutExtraction.from_json(data, line_net=cut.signal.net, from_cache=False)
+                problem = self.cache.put(e.cache_key, data)
+                if problem:
+                    e = replace(e, warnings=e.warnings + (problem,))
+                self.done[cut.key] = e
+                self.solves += 1
             return
         for cut in pending:
             try:
@@ -997,22 +1262,46 @@ class _Batch:
 def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: NetPath,
                     reference_nets: ReferenceNets, stackup: SiStackup, *, window_mm: Optional[float] = None,
                     settings: Optional[ExtractorSettings] = None, cache: Optional[ExtractionCache] = None,
-                    workers: int = 1) -> ChannelExtraction:
+                    workers: int = 1, t_r_s: Optional[float] = None,
+                    waveform_error_pct_of_swing: float = DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING
+                    ) -> ChannelExtraction:
     """The line constants of ``path`` (its sections by Task 1.4, inputs as :func:`channel_sections`):
     per section the coupling window grown per spec A9, non-uniform pieces split to the error target,
     every distinct cut extracted once with error control, through ``cache`` (None: the default cache);
-    ``workers`` > 1 extracts the uncached cuts in that many processes (the results are the same). See
-    the module docstring for every rule."""
-    t0 = time.perf_counter()
-    settings = ExtractorSettings() if settings is None else settings
+    ``workers`` > 1 extracts the uncached cuts and solves the coupling probes in that many processes
+    (the results are the same, bit for bit). ``t_r_s``: the edge's 0-100 % ramp time (s; a 20-80 %
+    time is shorter, so conservative); given, electrically short pieces take one cut and no subdivision
+    (module docstring), ``waveform_error_pct_of_swing`` being the budget ε (% of the swing). See the
+    module docstring for every rule."""
     if not (isinstance(workers, int) and workers >= 1):
         raise ValueError(f"workers must be an int >= 1, not {workers!r}")
+    if t_r_s is not None and not (math.isfinite(t_r_s) and t_r_s > 0):
+        raise ValueError(f"t_r_s must be a positive time in seconds, not {t_r_s!r}")
+    if not (math.isfinite(waveform_error_pct_of_swing) and 0 < waveform_error_pct_of_swing < 100):
+        raise ValueError("waveform_error_pct_of_swing must be a percentage above 0 and below 100, not "
+                         f"{waveform_error_pct_of_swing!r}")
+    runner = _Runner(workers)
+    try:
+        return _extract_channel(board, graph, path, reference_nets, stackup, window_mm, settings, cache,
+                                runner, t_r_s, waveform_error_pct_of_swing)
+    finally:
+        runner.close()
+
+
+def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: NetPath,
+                     reference_nets: ReferenceNets, stackup: SiStackup, window_mm: Optional[float],
+                     settings: Optional[ExtractorSettings], cache: Optional[ExtractionCache], runner: _Runner,
+                     t_r_s: Optional[float], waveform_error_pct_of_swing: float) -> ChannelExtraction:
+    """:func:`extract_channel` past its argument checks."""
+    t0 = time.perf_counter()
+    workers = runner.workers
+    settings = ExtractorSettings() if settings is None else settings
     cache = default_cache() if cache is None else cache
     before = dict(cache.stats)
     cutter = PathCutter(board, graph, path, reference_nets, stackup)
     base = cutter.sections(window_mm)
     t_sections = time.perf_counter()
-    counts = {"probes": 0}
+    counts = {"probes": 0, "probes_parallel": 0}
     target = settings.control.target_error_pct
     limit = settings.variation_share * target
     issues: List[Union[SectionIssue, ExtractIssue]] = []
@@ -1023,12 +1312,9 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
 
     # A: the window of each section (spec A9), its pieces there
     grown: List[Tuple[Section, float, _Window, List[str]]] = []
-    for s in base.sections:
-        w0 = window_mm if window_mm is not None else cutter.layer_window_mm(s.layer_id)
+    for s, w0, g, err in _grow_all(cutter, base.sections, window_mm, settings, cache, counts, runner):
         blocking = []
-        try:
-            g = _grow(cutter, s, w0, settings, cache, counts)
-        except (ValueError, RuntimeError) as err:            # e.g. a probe the solver refuses
+        if g is None:                                        # e.g. a probe the solver refuses
             g = _Window(w0, [_Piece(s.start_mm, s.end_mm, s.uniform, s.cut_start, s.cut, s.cut_end)], [], [],
                         [], {}, False, str(err))
             issues.append(ExtractIssue(WINDOW_FAILED, f"section {s.index}: the coupling window could not be "
@@ -1046,8 +1332,19 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
     t_grow = time.perf_counter()
 
     # B: every cut of every piece; C: split non-uniform pieces while they vary too much
-    batch = _Batch(settings, cache, workers)
-    batch.run([c for _, _, g, _ in grown for p in g.pieces for c in (p.cut_start, p.cut, p.cut_end)])
+    batch = _Batch(settings, cache, runner)
+    if t_r_s is None:
+        batch.run([c for _, _, g, _ in grown for p in g.pieces for c in (p.cut_start, p.cut, p.cut_end)])
+    else:                    # electrically short pieces: the middle cuts first; the ends of the others
+        short_limit = 0.5 * waveform_error_pct_of_swing / 100.0
+        batch.run([p.cut for _, _, g, _ in grown for p in g.pieces])
+        for _, _, g, _ in grown:
+            for p in g.pieces:
+                if not p.uniform:
+                    bound = _reflection_bound(p.end_mm - p.start_mm, batch.get(p.cut), t_r_s)
+                    p.electrically_short = bound is not None and bound <= short_limit
+        batch.run([c for _, _, g, _ in grown for p in g.pieces if not (p.uniform or p.electrically_short)
+                   for c in (p.cut_start, p.cut_end)])
     final: List[List[_Piece]] = [list(g.pieces) for _, _, g, _ in grown]
     limited: Dict[int, List[_Piece]] = {}
     while True:
@@ -1055,7 +1352,7 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
         for k, ((s, _, g, _), pieces) in enumerate(zip(grown, final)):
             out = []
             for p in pieces:
-                if p.uniform or p.variation_pct is not None:
+                if p.uniform or p.variation_pct is not None or p.electrically_short:
                     out.append(p)
                     continue
                 ends, mid = [batch.get(p.cut_start), batch.get(p.cut_end)], batch.get(p.cut)
@@ -1091,6 +1388,17 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
                                    f"subdivision limit ({settings.max_subdivision_depth} halvings, pieces of "
                                    f"{settings.min_segment_mm:g} mm), above {limit:g} %: added to their "
                                    "estimates", section=sec_index))
+    for (s, _, _, _), pieces in zip(grown, final):
+        short = [p for p in pieces if p.electrically_short]
+        if short:
+            worst = max(_reflection_bound(p.end_mm - p.start_mm, batch.get(p.cut), t_r_s)  # type: ignore
+                        for p in short)
+            issues.append(ExtractIssue(ELECTRICALLY_SHORT, f"section {s.index}: {len(short)} piece(s) of "
+                                       f"{_spans(short)} electrically short (reflection at most "
+                                       f"{100 * worst:.2g} % of the swing, 2τ/t_r with |Γ| ≤ 1, within half "
+                                       f"the {waveform_error_pct_of_swing:g} % budget): one cut each at its "
+                                       "middle, not subdivided, its variation not measured (Task 2.1 merges "
+                                       "such pieces into a neighbour)", section=s.index))
 
     # D: the segments
     segments: List[LineSegment] = []
@@ -1116,13 +1424,18 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
                     issues.append(ExtractIssue(WEAK_REFERENCE, f"{where}: weak reference (the box changes "
                                                "decay slowly: the impedance depends on copper outside the "
                                                "window): no reliable estimate", segment=n, section=s.index))
+            bound = None
+            if t_r_s is not None and not p.uniform:
+                b = _reflection_bound(p.end_mm - p.start_mm, e, t_r_s)
+                bound = None if b is None else 100.0 * b
             segments.append(LineSegment(
                 index=n, section=s.index, start_mm=p.start_mm, end_mm=p.end_mm, layer=s.layer,
                 layer_id=s.layer_id, width_mm=s.width_mm, uniform=p.uniform, depth=p.depth,
                 window_mm=g.window, default_window_mm=w0, window_reasons=tuple(g.reasons),
                 cut_keys=(p.cut_start.key, p.cut.key, p.cut_end.key), extraction=e,
                 variation_pct=p.variation_pct, next_neighbour=nxt[0], next_kb=nxt[1],
-                blocking=tuple(dict.fromkeys(block))))
+                blocking=tuple(dict.fromkeys(block)), electrically_short=p.electrically_short,
+                reflection_bound_pct_of_swing=bound))
     t_end = time.perf_counter()
     after = cache.stats
     counts.update({k: after[k] - before.get(k, 0) for k in after})
@@ -1137,7 +1450,18 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
                        f"{settings.max_subdivision_depth} halvings and {settings.min_segment_mm:g} mm "
                        f"pieces, variation share {settings.variation_share:g} of the {target:g} % target")
     if workers > 1:
-        assumptions.append(f"parallel: uncached cuts extracted in up to {workers} processes (same results)")
+        assumptions.append(f"parallel: uncached cuts extracted and coupling probes solved in up to {workers} "
+                           "processes (same results)")
+    if t_r_s is not None:
+        assumptions.append(
+            f"electrically short pieces (Q13's merge bound): edge t_r = {t_r_s * 1e12:g} ps (its 0-100 % "
+            "ramp time; a 20-80 % time is shorter, so conservative), "
+            f"ε = {waveform_error_pct_of_swing:g} % of the swing; a non-uniform piece of Task 1.4 whose "
+            "delay τ (its middle cut's delay per metre × its length) gives 2τ/t_r ≤ ε/2 reflects at most ε/2 "
+            "of the swing whatever its impedance (|Γ| ≤ 1): one cut at its middle, no subdivision, its "
+            "estimate the cut's and its variation along it not measured (not within the target); each piece "
+            "is judged alone (adjacent short pieces are not summed); Task 2.1 merges such pieces into a "
+            "neighbour")
     return ChannelExtraction(
         net=base.net, sections=base, segments=tuple(segments), regions=base.regions, cuts=dict(extracted),
         issues=tuple(issues), assumptions=tuple(assumptions), warnings=tuple(warnings),
