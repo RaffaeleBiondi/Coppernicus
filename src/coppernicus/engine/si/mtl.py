@@ -113,6 +113,7 @@ initialised.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import List, Tuple
 
@@ -251,6 +252,8 @@ class MTLDevice(Device):
         self.td = np.concatenate([d.delay_s for d in self.modes])
         m = len(self.td)
         self.w_near_cols, self.w_far_cols = np.arange(m), m + np.arange(m)
+        self._td2 = np.concatenate([self.td, self.td])                       # the queries of both ends
+        self._cols2 = np.concatenate([self.w_far_cols, self.w_near_cols])
         self.h = None
         self.history = None
 
@@ -289,12 +292,28 @@ class MTLDevice(Device):
         return [DcPath(f"{e.name} (conductor {k + 1})", p, q, True)
                 for e in self.elements for k, (p, q) in enumerate(zip(e.near_nodes, e.far_nodes))]
 
+    def branch_names(self):
+        out = []                                  # per line: its near-end currents, then its far-end ones
+        for e in self.elements:
+            n = len(e.near_nodes)
+            out += [f"i_near({e.name}, conductor {k + 1})" for k in range(n)]
+            out += [f"i_far({e.name}, conductor {k + 1})" for k in range(n)]
+        return out
+
+    def wave_columns(self):
+        """The modal waves at the near ends (every line's modes in order), then at the far ends: the
+        other end reads each its modal delay later."""
+        modes = [f"{e.name} mode {k + 1}" for e, d in zip(self.elements, self.modes)
+                 for k in range(len(d.delay_s))]
+        return [f"{m} near" for m in modes] + [f"{m} far" for m in modes], self._td2
+
+    def last_wave(self):
+        return self.history.values()[-1]
+
     def rhs(self, b, t_s, kind):
-        q = t_s - self.td
-        tol = tline.QUERY_TOL * self.h + 4.0 * float(np.spacing(abs(t_s)))
+        tol = tline.QUERY_TOL * self.h + 4.0 * math.ulp(abs(t_s))   # math.ulp is np.spacing for t >= 0
         # near-end rows read the far-end waves Td_i ago, far-end rows the near-end ones
-        b[self.k] += self.history.interpolate(np.concatenate([q, q]),
-                                              np.concatenate([self.w_far_cols, self.w_near_cols]), tol)
+        b[self.k] += self.history.interpolate(t_s - self._td2, self._cols2, tol)
 
     def commit(self, x, t_s, on_grid):
         v_near = np.where(self.near >= 0, x[self.near], 0.0)     # ground (−1) is 0 V

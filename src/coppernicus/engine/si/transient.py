@@ -346,12 +346,19 @@ Speed: per step one sparse product with ``H_k``, one with ``B`` and one LU solve
 per element (with nonlinear devices: per Newton iteration one vectorised evaluation per device
 type, one LU solve, and a factorization when the Jacobian is new; a shortened or backtracked step
 adds per trial one evaluation per device type and one solve with the same factorization; a
-table's k(t) is sampled with the sources, once per run over all solve times). Correctness first:
-no further optimisation in this task.
+table's k(t) is sampled with the sources, once per run over all solve times). Task 2.2 cut the
+Python work per step without changing a single number (every waveform bit-identical to the
+engine before it, checked by ``tools/si_step_speed.py``): each Newton iterate is evaluated once
+per device (``Device.evaluate``) and that evaluation serves its linearization, residual,
+convergence test and commit, the accepted solution of one solve being the first iterate of the
+next; the sparse products call SciPy's own CSR kernel without its operator dispatch (the same
+sums in the same order); the lines' per-step arrays are built once and their history read with
+fewer NumPy calls (same arithmetic).
 """
 
 from __future__ import annotations
 
+import functools
 import math
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
@@ -387,6 +394,26 @@ NEWTON_REL_TOL = 1e-9           # NEWTON_ABS_TOL_A + NEWTON_REL_TOL·|current|
 NEWTON_VOLTAGE_LIMIT_V = 0.5    # an iteration moves no nonlinear element's voltage by more than this
 NEWTON_LU_CACHE = 8             # Jacobian factorizations kept (least recently used dropped)
 NEWTON_BACKTRACK_HALVINGS = 10  # halvings of a step whose residual does not shrink enough (then taken)
+
+
+try:                            # SciPy's own CSR kernel, called without its dispatch (task 2.2)
+    from scipy.sparse._sparsetools import csr_matvec as _csr_matvec
+except ImportError:             # pragma: no cover - a SciPy without it: the operator, same result
+    _csr_matvec = None
+
+
+_max0 = functools.partial(np.maximum.reduce, initial=0.0)   # a.max(initial=0.0), without the wrapper
+
+
+def _matvec(a: sp.csr_matrix, x: np.ndarray) -> np.ndarray:
+    """``a @ x`` for a CSR matrix and a float vector: the kernel SciPy's ``@`` calls (``csr_matvec``
+    into a zeroed vector), so the same sums in the same order, without the operator's dispatch."""
+    if (_csr_matvec is None or a.format != "csr" or x.dtype != np.float64 or a.dtype != np.float64
+            or x.ndim != 1 or not x.flags.c_contiguous):
+        return a @ x
+    y = np.zeros(a.shape[0])
+    _csr_matvec(a.shape[0], a.shape[1], a.indptr, a.indices, a.data, x, y)
+    return y
 
 
 class ConvergenceError(CircuitError):
@@ -488,6 +515,20 @@ class Device:
     def recorded_currents(self) -> Dict[str, int]:
         return {}
 
+    def branch_names(self) -> List[str]:
+        """A name for each of the device's branch unknowns, in order (:func:`linearized_matrices`)."""
+        return [f"{type(self).__name__} branch {j}" for j in range(self.n_branches)]
+
+    def wave_columns(self) -> Tuple[List[str], np.ndarray]:
+        """For a device that keeps line waves in a history (``tline.History``): the name of each
+        column and the delay (s) after which the other end reads it, for
+        ``simulate(record_line_waves=True)``. None by default."""
+        return [], np.empty(0)
+
+    def last_wave(self) -> Optional[np.ndarray]:
+        """The wave columns of the last committed solve (see :meth:`wave_columns`)."""
+        return None
+
     def imposed_currents(self) -> Dict[str, Waveform]:
         return {}
 
@@ -526,6 +567,24 @@ class Device:
 
     def currents(self, x: np.ndarray, t_s: float, kind: Optional[StepKind]) -> Tuple[np.ndarray, np.ndarray]:
         return np.empty(0, dtype=np.int64), np.empty(0)
+
+    # ---- evaluation protocol of the Newton loop (task 2.2, a refactor of cost): the loop evaluates a
+    # device once per iterate and passes that evaluation to the hooks above. The defaults keep the
+    # plain hooks (the evaluation is the iterate itself); a device may override them to share work
+    # between the hooks at one iterate. Same arithmetic either way: results are unchanged.
+    def evaluate(self, x: np.ndarray, t_s: float, kind: Optional[StepKind]) -> object:
+        return x
+
+    def linearize_ev(self, ev: object, t_s: float, kind: Optional[StepKind],
+                     jac: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        return self.linearize(ev, t_s, kind, jac)
+
+    def currents_ev(self, ev: object, t_s: float, kind: Optional[StepKind]) -> Tuple[np.ndarray, np.ndarray]:
+        return self.currents(ev, t_s, kind)
+
+    def mismatch_ev(self, ev: object, ev_lin: object, t_s: float,
+                    kind: Optional[StepKind]) -> Tuple[np.ndarray, np.ndarray]:
+        return self.mismatch(ev, ev_lin, t_s, kind)
 
 
 class _TwoTerminal(Device):
@@ -597,6 +656,9 @@ class CapacitorDevice(_TwoTerminal):
     def initial_conditions(self):
         return [f"{e.name} {e.v0_v:g} V" for e in self.elements if e.v0_v is not None]
 
+    def branch_names(self):
+        return [f"i({e.name})" for e in self.elements]
+
 
 class InductorDevice(_TwoTerminal):
     def __init__(self, elements):
@@ -635,6 +697,9 @@ class InductorDevice(_TwoTerminal):
     def initial_conditions(self):
         return [f"{e.name} {e.i0_a:g} A" for e in self.elements if e.i0_a is not None]
 
+    def branch_names(self):
+        return [f"i({e.name})" for e in self.elements]
+
 
 class VoltageSourceDevice(_TwoTerminal):
     def __init__(self, elements):
@@ -662,6 +727,9 @@ class VoltageSourceDevice(_TwoTerminal):
 
     def recorded_currents(self):
         return {e.name: int(k) for k, e in zip(self.k, self.elements)}
+
+    def branch_names(self):
+        return [f"i({e.name})" for e in self.elements]
 
 
 class CurrentSourceDevice(_TwoTerminal):
@@ -717,6 +785,21 @@ class TableConductanceDevice(_TwoTerminal):
         self.seen_lo = np.full(m, np.inf)
         self.seen_hi = np.full(m, -np.inf)
         self.jumping: List[str] = []
+        # index arrays and a flat table for the per-iterate work (task 2.2: fewer NumPy calls, the same
+        # arithmetic). A ground (−1) terminal reads a 0.0 appended to the iterate: v(a) − 0.0 and
+        # 0.0 − v(b), as the masked form gave. Each table row holds (V point, I point, slope above)
+        self._grounded = bool((self.ia < 0).any() or (self.ib < 0).any())
+        self._n_x = -1                                      # ground read at index len(x) (_volts)
+        self._ia_x = self._ib_x = self.ia
+        slope_pad = np.concatenate([self.slope, np.zeros((m, 1))], axis=1)
+        self._tab = np.stack([self.vp, self.ip, slope_pad], axis=-1).reshape(m * width, 3)
+        self._pt = self.row * width                         # row offsets into the flat table
+        self._zero1 = np.zeros(1)
+        self._lin_rows = np.concatenate([self.ia, self.ib])
+        self._evs: List[list] = []                          # the last evaluations (:meth:`evaluate`)
+        self._kver = 0
+        self._sign4 = np.array([[1.0], [1.0], [-1.0], [-1.0]])
+        self._sign2 = np.array([[1.0], [-1.0]])
 
     def excitations(self):
         """Each given k(t), a waveform with no rows: the engine samples it like a source (jumps
@@ -727,19 +810,75 @@ class TableConductanceDevice(_TwoTerminal):
 
     def sampled(self, values):
         self.k[self.k_rows] = values
+        self._kver += 1                                     # k-scaled values of kept evaluations are stale
 
     def _volts(self, x):
-        va = np.where(self.ia >= 0, x[self.ia], 0.0)        # ground (−1) is 0 V
-        vb = np.where(self.ib >= 0, x[self.ib], 0.0)
-        return va - vb
+        """V = v(a) − v(b) of every element, ground (−1) at 0 V (a 0.0 appended to ``x`` and read
+        at index len(x): exactly the masked form's v(a) − 0.0 and 0.0 − v(b))."""
+        if not self._grounded:
+            return x[self.ia] - x[self.ib]
+        if len(x) != self._n_x:                             # the ground index is len(x)
+            self._n_x = len(x)
+            self._ia_x = np.where(self.ia >= 0, self.ia, len(x))
+            self._ib_x = np.where(self.ib >= 0, self.ib, len(x))
+        xe = np.concatenate((x, self._zero1))
+        return xe[self._ia_x] - xe[self._ib_x]
+
+    def _raw(self, v):
+        """I(V) and dI/dV of every element at the voltages ``v``, before the k(t) factor."""
+        row = self._tab[self._pt + np.add.reduce(v[:, None] >= self.inner, axis=1)]
+        slope = row[:, 2]
+        return row[:, 1] + slope * (v - row[:, 0]), slope
 
     def _eval(self, v):
         """Current k·I(V) and conductance k·dI/dV of every element at the voltages ``v`` (k as
         sampled for the current solve)."""
-        seg = (v[:, None] >= self.inner).sum(axis=1)
-        slope = self.slope[self.row, seg]
-        i = self.ip[self.row, seg] + slope * (v - self.vp[self.row, seg])
+        i, slope = self._raw(v)
         return self.k * i, self.k * slope
+
+    def evaluate(self, x, t_s, kind):
+        """The evaluation at the iterate ``x``: ``[x, V, I(V), dI/dV, k version, k·I, k version,
+        k·dI/dV]``, the k-scaled pair filled when first asked for (:meth:`_ki`, :meth:`_kg`) and
+        redone after k changes (:meth:`sampled`). The last three evaluations are kept and reused when
+        the engine passes the same array again (the accepted solution of a solve is committed and is
+        the first iterate of the next solve): the engine never changes an iterate in place."""
+        for ev in self._evs:
+            if ev[0] is x:
+                return ev
+        v = self._volts(x)
+        i_raw, s_raw = self._raw(v)
+        ev = [x, v, i_raw, s_raw, -1, None, -1, None]
+        self._evs.append(ev)
+        if len(self._evs) > 3:
+            del self._evs[0]
+        return ev
+
+    def _ki(self, ev):
+        if ev[4] != self._kver:
+            ev[4], ev[5] = self._kver, self.k * ev[2]
+        return ev[5]
+
+    def _kg(self, ev):
+        if ev[6] != self._kver:
+            ev[6], ev[7] = self._kver, self.k * ev[3]
+        return ev[7]
+
+    def linearize_ev(self, ev, t_s, kind, jac):
+        g = self._kg(ev)
+        np.multiply(self._sign4, g, out=jac.reshape(4, -1))   # [g, g, −g, −g]: ×(−1) is exact
+        i_eq = self._ki(ev) - g * ev[1]                     # Norton: i ≈ g·V + i_eq
+        return self._lin_rows, (self._sign2 * i_eq).ravel()  # [i_eq, −i_eq]
+
+    def currents_ev(self, ev, t_s, kind):
+        return self._lin_rows, (self._sign2 * self._ki(ev)).ravel()
+
+    def mismatch_ev(self, ev, ev_lin, t_s, kind):
+        i = self._ki(ev)
+        lin = self._ki(ev_lin) + self._kg(ev_lin) * (ev[1] - ev_lin[1])
+        return np.abs(i - lin), np.maximum(np.abs(i), np.abs(lin))
+
+    def control_change(self, dx):
+        return np.abs(self._volts(dx))
 
     def jacobian_pattern(self):
         ia, ib = self.ia, self.ib
@@ -759,15 +898,12 @@ class TableConductanceDevice(_TwoTerminal):
         lin = i0 + g0 * (v - v0)
         return np.abs(i - lin), np.maximum(np.abs(i), np.abs(lin))
 
-    def control_change(self, dx):
-        return np.abs(self._volts(dx))
-
     def currents(self, x, t_s, kind):
         i, _ = self._eval(self._volts(x))
         return np.concatenate([self.ia, self.ib]), np.concatenate([i, -i])
 
     def commit(self, x, t_s, on_grid):
-        v = self._volts(x)
+        v = self.evaluate(x, t_s, None)[1]
         np.minimum(self.seen_lo, v, out=self.seen_lo)
         np.maximum(self.seen_hi, v, out=self.seen_hi)
 
@@ -852,12 +988,33 @@ class TransientResult:
     warnings: List[str] = field(default_factory=list)
     newton_iterations: int = 0
     newton_max_iterations: int = 0
+    line_waves: Optional["LineWaves"] = None
+
+
+@dataclass(frozen=True)
+class LineWaves:
+    """The waves the lines keep in their histories, at every accepted solve of a run
+    (``simulate(record_line_waves=True)``, task 2.2: the interpolation bound of ``solve.py``):
+    ``times_s`` the solve times (t = 0, the operating point, first; then every solve in order,
+    sub-steps included), ``waves_v`` (one row per time, one column per wave) the wave v + Z·i of
+    each column, ``columns`` what each column is (line and port, or line, mode and end) and
+    ``delays_s`` the delay after which the other end reads it (at t − delay, by linear
+    interpolation between the samples around that time). ``memory_bytes`` of the arrays."""
+
+    times_s: np.ndarray
+    waves_v: np.ndarray
+    columns: Tuple[str, ...]
+    delays_s: np.ndarray
+
+    @property
+    def memory_bytes(self) -> int:
+        return int(self.times_s.nbytes + self.waves_v.nbytes)
 
 
 def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int = BE_SUBSTEPS,
              cancel: Optional[Callable[[], bool]] = None,
              progress: Optional[Callable[[float], None]] = None,
-             check_every_steps: int = 1000) -> TransientResult:
+             check_every_steps: int = 1000, record_line_waves: bool = False) -> TransientResult:
     """Transient of ``circuit`` from t = 0 to ``stop_s`` at the fixed step ``step_s`` (both in s).
 
     ``be_substeps``: backward-Euler sub-steps after each jump (default :data:`BE_SUBSTEPS`; 0 =
@@ -868,7 +1025,9 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     with the time), :class:`ConvergenceError` (a :class:`CircuitError`) naming the time, the nodes
     and the nonlinear elements when Newton–Raphson does not converge within
     :data:`NEWTON_MAX_ITERATIONS`, and ``ValueError`` naming the element when a device cannot run at
-    ``step_s`` (``Device.prepare``: a line shorter than h)."""
+    ``step_s`` (``Device.prepare``: a line shorter than h). ``record_line_waves`` (task 2.2, off by
+    default) keeps the lines' waves at every solve in ``TransientResult.line_waves`` (8 bytes per
+    wave and solve; the run's waveforms are unchanged)."""
     h, stop = float(step_s), float(stop_s)
     if not (math.isfinite(h) and h > 0):
         raise ValueError(f"step_s must be a finite value > 0, got {step_s!r}")
@@ -932,6 +1091,19 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
     hooked = [d for d in devices if d.has_step_hooks]
     for d in hooked:
         d.commit(x, 0.0, True)
+    wave_rec = []                                      # (device, its first column) when recording
+    wave_cols: List[str] = []
+    wave_delays: List[np.ndarray] = []
+    if record_line_waves:
+        for d in devices:
+            names, delays = d.wave_columns()
+            if names:
+                wave_rec.append((d, len(wave_cols), len(wave_cols) + len(names)))
+                wave_cols.extend(names)
+                wave_delays.append(np.asarray(delays, dtype=float))
+    waves = np.empty((len(plan.times) + 1, len(wave_cols))) if wave_rec else None
+    for d, lo, hi in wave_rec:
+        waves[0, lo:hi] = d.last_wave()
 
     # ---- step matrices, each factorized once (with nonlinear devices: kept as matrices, the Newton
     # loop factorizes A_k + G(x) per distinct Jacobian)
@@ -982,9 +1154,9 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
             n_fact += newton is None
             if len(pieces) > PIECE_CACHE:
                 pieces.popitem(last=False)
-        b = hist @ x
+        b = _matvec(hist, x)                               # hist @ x, b_src @ s: SciPy's kernel, bit for bit
         if s_all is not None:
-            b += b_src @ s_all[p]
+            b += _matvec(b_src, s_all[p])
         for d, lo, hi in readers:
             d.sampled(s_all[p, lo:hi])
         for d in hooked:                                   # once per solve, before any iteration
@@ -995,6 +1167,9 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
             x = newton.solve(kid, op, b, x, t, kind, f"the {kind.method} solve over dt = {kind.dt_s:.6g} s")
         for d in hooked:                                   # once per accepted solve
             d.commit(x, t, on_grid)
+        if waves is not None:
+            for d, lo, hi in wave_rec:
+                waves[p + 1, lo:hi] = d.last_wave()
         if on_grid:
             k += 1
             rec[:, k] = x[rec_idx_arr]
@@ -1094,7 +1269,101 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
         be_substeps=m, be_intervals=plan.be_intervals, jumps_s=jumps, n_factorizations=n_fact,
         n_solves=len(plan.times), assumptions=assumptions, warnings=warnings,
         newton_iterations=newton.iterations if newton else 0,
-        newton_max_iterations=newton.max_iterations if newton else 0)
+        newton_max_iterations=newton.max_iterations if newton else 0,
+        line_waves=None if waves is None else LineWaves(
+            np.concatenate([[0.0], plan.times]), waves, tuple(wave_cols), np.concatenate(wave_delays)))
+
+
+def linearized_matrices(circuit: Circuit, at_v=None) -> Tuple[sp.csr_matrix, sp.csr_matrix, List[str]]:
+    """The circuit linearized as ``C·dx/dt + G·x = 0`` (task 2.2: its generalized eigenvalues give the
+    circuit's time constants, ``solve.py``): ``G`` and ``C`` (n × n, sparse) over ``unknowns``, the
+    node voltages in the circuit's node order then each device's branch currents (named).
+
+    They are the backward-Euler step matrix taken apart, A(dt) = G + C/dt: every stamp entry of an
+    element is either independent of dt (G) or proportional to 1/dt (C), told apart exactly by
+    stamping at dt = 1 s and dt = 2 s (an entry that is neither raises CircuitError). Sources are
+    off: a voltage source is a short (its row kept), a current source open. A line enters as its
+    Branin rows without history, so each port is its Z0 to ground (its own companion; its delay is
+    not seen). A nonlinear device enters linearized at ``at_v`` (node voltages in V: a sequence in
+    node order, or a mapping by node name with absent nodes at 0 V; None: the operating point at
+    t = 0, solved as ``simulate`` does, with the sources at their t = 0 values), its k(t) at t = 0."""
+    devices, n = _compile(circuit)
+    stamped = []
+    for dt in (1.0, 2.0):
+        a, hist = Triplets(), Triplets()
+        for d in devices:
+            d.stamp(StepKind("be", dt), a, hist)
+        if a._r:
+            stamped.append([np.concatenate(x) for x in (a._r, a._c, a._v)])
+        else:
+            stamped.append([np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty(0)])
+    (r, c, v1), (r2, c2, v2) = stamped
+    if not (np.array_equal(r, r2) and np.array_equal(c, c2)):
+        raise CircuitError("internal error: a device's stamp pattern depends on the step")
+    fixed = v1 == v2
+    scaled = ~fixed & (v2 == v1 / 2.0)                     # c/dt at dt = 1 and 2: exact halves
+    if not np.all(fixed | scaled):
+        raise CircuitError("an element's step-matrix entry is neither constant nor proportional to 1/dt: "
+                           "it cannot be written as G + C/dt")
+    keep = (r >= 0) & (c >= 0)
+    g_r, g_c, g_v = [r[keep & fixed]], [c[keep & fixed]], [v1[keep & fixed]]
+    nonlinear = [d for d in devices if d.nonlinear]
+    if nonlinear:
+        x = _linearization_point(circuit, devices, n, at_v)
+        for d in nonlinear:
+            pr, pc = (np.asarray(z, dtype=np.int64) for z in d.jacobian_pattern())
+            jac = np.zeros(len(pr))
+            d.linearize(x, 0.0, None, jac)
+            ok = (pr >= 0) & (pc >= 0)
+            g_r.append(pr[ok])
+            g_c.append(pc[ok])
+            g_v.append(jac[ok])
+    g = sp.coo_matrix((np.concatenate(g_v), (np.concatenate(g_r), np.concatenate(g_c))), shape=(n, n)).tocsr()
+    cm = sp.coo_matrix((v1[keep & scaled], (r[keep & scaled], c[keep & scaled])), shape=(n, n)).tocsr()
+    unknowns = list(circuit.nodes) + [name for d in devices for name in d.branch_names()]
+    return g, cm, unknowns
+
+
+def _linearization_point(circuit: Circuit, devices: Sequence[Device], n: int, at_v) -> np.ndarray:
+    """The unknowns at which :func:`linearized_matrices` linearizes the nonlinear devices: the given
+    node voltages (branch currents 0), or the operating point at t = 0. The excitations are sampled
+    at t = 0 and handed to the devices that read them (a table's k(t)) either way."""
+    excitations: List[Excitation] = []
+    readers = []
+    for d in devices:
+        own = d.excitations()
+        if d.reads_excitations and own:
+            readers.append((d, len(excitations), len(excitations) + len(own)))
+        excitations.extend(own)
+    s0 = np.array([float(x_.wave.at(np.array([0.0]))[0]) for x_ in excitations])
+    for d, lo, hi in readers:
+        d.sampled(s0[lo:hi])
+    nodes = list(circuit.nodes)
+    if at_v is not None:
+        x = np.zeros(n)
+        if isinstance(at_v, dict):
+            unknown = sorted(set(at_v) - set(nodes) - {GROUND})
+            if unknown:
+                raise CircuitError(f"at_v names node(s) not in the circuit: {_listed(unknown)}")
+            pos = {nm: i for i, nm in enumerate(nodes)}
+            for nm, val in at_v.items():
+                if nm != GROUND:
+                    x[pos[nm]] = float(val)
+        else:
+            vals = np.asarray(at_v, dtype=float)
+            if vals.shape != (len(nodes),):
+                raise CircuitError(f"at_v must give one voltage per node ({len(nodes)}), got shape "
+                                   f"{vals.shape}")
+            x[:len(nodes)] = vals
+        return x
+    _check_operating_point(circuit, devices)
+    a_dc, b_dc = Triplets(), np.zeros(n)
+    for d in devices:
+        d.stamp_dc(a_dc, b_dc)
+    if excitations:
+        b_dc += _excitation_matrix(excitations, n) @ s0
+    newton = _Newton([d for d in devices if d.nonlinear], n, circuit)
+    return newton.solve("dc", a_dc.matrix(n), b_dc, np.zeros(n), 0.0, None, "the initial operating point")
 
 
 # ---------------------------------------------------------------------------------------- helpers
@@ -1333,6 +1602,10 @@ class _Newton:
         r, c = np.concatenate(rows), np.concatenate(cols)
         self.keep = (r >= 0) & (c >= 0)
         self.rows, self.cols = r[self.keep], c[self.keep]
+        self.all_kept = bool(self.keep.all())
+        self._rows_seen: List[Optional[np.ndarray]] = [None] * len(self.devices)
+        self._keep_seen: List[tuple] = [(None, None)] * len(self.devices)
+        self._one = self.devices[0] if len(self.devices) == 1 else None
         self.jac = np.zeros(start)
         self.lus: "OrderedDict[tuple, object]" = OrderedDict()
         self.n_fact = 0
@@ -1340,14 +1613,39 @@ class _Newton:
         self.max_iterations = 0
         self.halvings = 0
 
-    def _linearize(self, x, t_s, kind):
-        """The devices' Norton currents (to subtract from the right-hand side) and conductances."""
-        b_nl = np.zeros(self.n)
-        for d, sl in zip(self.devices, self.slices):
-            rows, i_eq = d.linearize(x, t_s, kind, self.jac[sl])
+    def _kept(self, j: int, rows: np.ndarray):
+        """(``rows >= 0`` or None when all are kept, the kept rows) of device ``j``, remembered
+        while the device returns the same rows array."""
+        if rows is not self._rows_seen[j]:
             keep = rows >= 0
-            np.add.at(b_nl, rows[keep], i_eq[keep])
-        return b_nl, self.jac[self.keep]
+            self._rows_seen[j] = rows
+            self._keep_seen[j] = (None, rows) if keep.all() else (keep, rows[keep])
+        return self._keep_seen[j]
+
+    def _linearize(self, evs, t_s, kind):
+        """The devices' Norton currents (to subtract from the right-hand side) and conductances, from
+        their evaluations ``evs`` at the iterate. The currents are accumulated in the devices' order
+        and, within a device, in its rows' order, from 0: ``np.bincount`` adds exactly as the former
+        ``np.add.at`` into zeros did."""
+        g = self.jac if self.all_kept else None
+        if self._one is not None:                          # one nonlinear device type: no lists
+            rows, i_eq = self._one.linearize_ev(evs[0], t_s, kind, self.jac)
+            keep, kept = self._kept(0, rows)
+            b_nl = np.bincount(kept, weights=i_eq if keep is None else i_eq[keep], minlength=self.n)
+            return b_nl, (self.jac[self.keep] if g is None else g)
+        rows_all, vals_all = [], []
+        for j, (d, sl, ev) in enumerate(zip(self.devices, self.slices, evs)):
+            rows, i_eq = d.linearize_ev(ev, t_s, kind, self.jac[sl])
+            keep, kept = self._kept(j, rows)
+            rows_all.append(kept)
+            vals_all.append(i_eq if keep is None else i_eq[keep])
+        b_nl = np.bincount(np.concatenate(rows_all), weights=np.concatenate(vals_all), minlength=self.n)
+        return b_nl, (self.jac[self.keep] if g is None else g)
+
+    def _evaluate(self, x, t_s, kind) -> list:
+        if self._one is not None:
+            return [self._one.evaluate(x, t_s, kind)]
+        return [d.evaluate(x, t_s, kind) for d in self.devices]
 
     def _lu(self, key, a, g, t_s, what):
         tag = (key, g.tobytes())
@@ -1378,21 +1676,24 @@ class _Newton:
         return [e.name for d in self.devices for e in d.elements
                 if not nodes or nodes.intersection(e.terminals())]
 
-    def _residual(self, a, b, x, t_s, kind) -> np.ndarray:
-        """F(x) = A·x + N(x) − b, every row (KCL rows in A, branch rows in V)."""
-        f = a @ x - b
-        for d in self.devices:
-            rows, cur = d.currents(x, t_s, kind)
-            keep = rows >= 0
-            np.add.at(f, rows[keep], cur[keep])
+    def _residual(self, a, b, x, evs, t_s, kind) -> np.ndarray:
+        """F(x) = A·x + N(x) − b, every row (KCL rows in A, branch rows in V); N from the devices'
+        evaluations ``evs`` at ``x``, added onto A·x − b row by row in the devices' order."""
+        f = _matvec(a, x)
+        f -= b
+        for j, (d, ev) in enumerate(zip(self.devices, evs)):
+            rows, cur = d.currents_ev(ev, t_s, kind)
+            keep, kept = self._kept(j, rows)
+            np.add.at(f, kept, cur if keep is None else cur[keep])
         return f
 
-    def _converged(self, x, x_lin, t_s, kind) -> bool:
-        nn = len(self.nodes)
-        if np.max(np.abs(x[:nn] - x_lin[:nn]), initial=0.0) > NEWTON_UPDATE_TOL_V:
-            return False
-        return all(np.all(err <= NEWTON_ABS_TOL_A + NEWTON_REL_TOL * scale)
-                   for err, scale in (d.mismatch(x, x_lin, t_s, kind) for d in self.devices))
+    def _mismatch_ok(self, evs, evs_lin, t_s, kind) -> bool:
+        """The residual half of the convergence test (the update half is checked by the caller)."""
+        for d, ev, ev_lin in zip(self.devices, evs, evs_lin):
+            err, scale = d.mismatch_ev(ev, ev_lin, t_s, kind)
+            if not (err <= NEWTON_ABS_TOL_A + NEWTON_REL_TOL * scale).all():
+                return False
+        return True
 
     def solve(self, key, a: sp.csr_matrix, b: np.ndarray, x0: np.ndarray, t_s: float,
               kind: Optional[StepKind], what: str) -> np.ndarray:
@@ -1402,33 +1703,50 @@ class _Newton:
         limit's, halved while the Newton correction its residual would cause (with this iteration's
         factorization) is not below (1 − α/2) times the step's, at most NEWTON_BACKTRACK_HALVINGS
         times (the last, shortest step is then taken). Trial points only evaluate the devices'
-        currents and reuse the factorization: nothing is factorized or committed for them."""
+        currents and reuse the factorization: nothing is factorized or committed for them. Each
+        iterate is evaluated once by every device (``Device.evaluate``) and that evaluation serves
+        its linearization, its residual and the convergence test (task 2.2)."""
         nn = len(self.nodes)
         x = x0
+        evs = self._evaluate(x, t_s, kind)
+        limit = NEWTON_VOLTAGE_LIMIT_V
         for it in range(1, NEWTON_MAX_ITERATIONS + 1):
-            b_nl, g = self._linearize(x, t_s, kind)
+            b_nl, g = self._linearize(evs, t_s, kind)
             lu = self._lu(key, a, g, t_s, what)
             x_full = lu.solve(b - b_nl)
             dx = x_full - x
-            change = max((float(d.control_change(dx).max(initial=0.0)) for d in self.devices), default=0.0)
-            alpha = 1.0 if change <= NEWTON_VOLTAGE_LIMIT_V else NEWTON_VOLTAGE_LIMIT_V / change
-            if alpha == 1.0 and self._converged(x_full, x, t_s, kind):
-                self.iterations += it
-                self.max_iterations = max(self.max_iterations, it)
-                return x_full
+            if self._one is not None:
+                change = float(_max0(self._one.control_change(dx)))
+            else:                                          # max over the devices, as max() of them
+                change = max((float(_max0(d.control_change(dx))) for d in self.devices),
+                             default=0.0)
+            alpha = 1.0 if change <= limit else limit / change
+            dxn = dx[:nn]
+            upd = float(_max0(np.abs(dxn)))
+            evs_trial = None
+            if alpha == 1.0:
+                evs_trial = self._evaluate(x_full, t_s, kind)
+                if upd <= NEWTON_UPDATE_TOL_V and self._mismatch_ok(evs_trial, evs, t_s, kind):
+                    self.iterations += it
+                    self.max_iterations = max(self.max_iterations, it)
+                    return x_full
             trial = x_full if alpha == 1.0 else x + alpha * dx
-            size = float(np.linalg.norm(dx[:nn]))
-            if np.max(np.abs(dx[:nn]), initial=0.0) > NEWTON_UPDATE_TOL_V:   # else: noise, take it
+            if upd > NEWTON_UPDATE_TOL_V:                  # else: noise, take it
+                size = math.sqrt(float(dxn.dot(dxn)))      # np.linalg.norm of a 1-D array, as before
                 for _ in range(NEWTON_BACKTRACK_HALVINGS):
+                    if evs_trial is None:
+                        evs_trial = self._evaluate(trial, t_s, kind)
                     # the correction the trial's residual would cause, with this iteration's Jacobian
-                    again = lu.solve(-self._residual(a, b, trial, t_s, kind))
-                    if float(np.linalg.norm(again[:nn])) <= (1.0 - alpha / 2.0) * size:
+                    again = lu.solve(-self._residual(a, b, trial, evs_trial, t_s, kind))[:nn]
+                    if math.sqrt(float(again.dot(again))) <= (1.0 - alpha / 2.0) * size:
                         break
                     alpha /= 2.0
                     trial = x + alpha * dx
+                    evs_trial = None
                     self.halvings += 1
             last = (x_full, x)
             x = trial
+            evs = evs_trial if evs_trial is not None else self._evaluate(x, t_s, kind)
         raise ConvergenceError(self._not_converged(*last, t_s, kind, what))
 
     def _not_converged(self, x_full, x_lin, t_s, kind, what) -> str:
