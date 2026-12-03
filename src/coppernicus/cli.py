@@ -924,7 +924,7 @@ def _cmd_si_solve(args) -> int:
     except ServiceError as e:
         return _fail(args, e.code, e.message, e.hint)
     except OSError as e:
-        return _fail(args, "write_failed", f"cannot write the report: {e.strerror or e}",
+        return _fail(args, "invalid_input", f"cannot write the report: {e.strerror or e}",
                      "choose another --csv / --html path")
     if args.json:
         _print_json(doc)
