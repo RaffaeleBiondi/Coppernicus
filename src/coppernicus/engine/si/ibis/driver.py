@@ -45,8 +45,9 @@ the waveforms exclude the package), V_k(t) between the table's points is the mon
 every point, does not overshoot them, and gives dV_k/dt analytically (zero at a local extremum of
 the data). Why not V_k(t) linear between the rows: its dV/dt, so the C_comp current subtracted
 below, is then a staircase over each row interval, and Ku/Kd inherit its steps; on tables with
-non-uniform rows (steps from 2 to 100 ps) that alone puts the recovered Ku/Kd 3 % of full scale off
-the truth at any grid refinement, beyond the 2 % gate (the public study
+non-uniform rows (invented grids for the study: first steps 2 and 3 ps growing by ratios 1.035 and
+1.025 up to 3 ns) that alone puts the recovered Ku/Kd 3 % of full scale off the truth at any grid
+refinement, beyond the 2 % gate (the public study
 ``test_extraction_convergence_on_non_uniform_tables`` of the task 0.4b tests). The extraction grid is
 the union of the tables' times, each interval cut into :data:`EXTRACTION_SUBSTEPS` equal parts: the
 engine interpolates Ku/Kd linearly between grid times, so a grid as coarse as the tables leaves a
@@ -83,7 +84,12 @@ inconsistent"): the driver follows the waveforms, so it then cannot reproduce th
 The waveform times are times since the stimulus (section 6.1: tables are "time correlated" to the
 input stimulus, "the first line in each waveform table should be assumed to be the reference point
 in time"): the earliest first time t0 of an edge's tables is taken as the stimulus, a table time t
-being t − t0 after it (``EdgeSwitching.table_t0_s``).
+being t − t0 after it (``EdgeSwitching.table_t0_s``); tables of one edge that start at different
+times keep their offsets, with a warning (the sentence can also be read per table).
+
+Resources (spec A7: IBIS files are untrusted input): the parser bounds each table, the extraction
+bounds its own work, grid points × waveforms used <= :data:`MAX_EXTRACTION_POINTS`, refused with an
+:class:`IbisDriverError` before any array is allocated.
 
 Driver element (:meth:`DriverModel.element`, :func:`ibis_driver`)
 -----------------------------------------------------------------
@@ -174,6 +180,13 @@ RAMP_POINTS = 200
 #: Equal parts each interval of the waveform tables' union is cut into for Ku/Kd (module docstring,
 #: "Method": the convergence study on public data, test_extraction_convergence_on_non_uniform_tables).
 EXTRACTION_SUBSTEPS = 16
+#: Work budget of one edge's extraction (spec A7, IBIS files are untrusted input): extraction grid points
+#: x waveforms used. The parser bounds each table (1000 rows, 100 waveforms per model) but not their
+#: product: 99 tables of 1000 rows on unshared times would make 1.6M grid points and arrays of GB. One
+#: million is 15x the largest realistic case measured (two 1000-row tables on unshared times: 31,953
+#: points x 2), about 24 MB for the KCL arrays and seconds for the per-point L_fixture loop at most;
+#: above it the extraction is refused before anything is allocated (IbisDriverError with a hint).
+MAX_EXTRACTION_POINTS = 1_000_000
 #: [Ramp] R_load when the file gives none (IBIS 8.0 section 6.1 [Ramp]: "the default 50-ohm load").
 DEFAULT_R_LOAD_OHM = 50.0
 
@@ -506,13 +519,17 @@ def _fixture_current(t: np.ndarray, v: np.ndarray, dvdt: np.ndarray, r: float, v
     return out
 
 
-def _extraction_grid(times: list) -> np.ndarray:
-    """The union of the tables' times (times closer than 1e-6 of the smallest table step merged),
-    each interval cut into :data:`EXTRACTION_SUBSTEPS` equal parts."""
+def _union_times(times: list) -> np.ndarray:
+    """The union of the tables' times, times closer than 1e-6 of the smallest table step merged."""
     grid = np.unique(np.concatenate(times))
     steps = [float(np.diff(t).min()) for t in times if len(t) > 1]
     tol = 1e-6 * min(steps) if steps else 0.0
-    grid = grid[np.concatenate([[True], np.diff(grid) > tol])]
+    return grid[np.concatenate([[True], np.diff(grid) > tol])]
+
+
+def _extraction_grid(grid: np.ndarray) -> np.ndarray:
+    """The union of the tables' times (:func:`_union_times`), each interval cut into
+    :data:`EXTRACTION_SUBSTEPS` equal parts."""
     m = EXTRACTION_SUBSTEPS
     frac = np.arange(1, m + 1) / m
     inner = (grid[:-1, None] + np.diff(grid)[:, None] * frac[None, :]).ravel()
@@ -698,7 +715,21 @@ def extract_switching(model: Model, buffer: Buffer, edge: str) -> EdgeSwitching:
         return _ramp_switching(model, buffer, edge, tag, notes, warns)
     check = _ramp_note(model, buffer, edge, tag, notes, warns)
 
-    grid = _extraction_grid([wv[0] for wv in waves])
+    union = _union_times([wv[0] for wv in waves])
+    points = (len(union) - 1) * EXTRACTION_SUBSTEPS + 1
+    if points * len(waves) > MAX_EXTRACTION_POINTS:
+        raise IbisDriverError(f"{tag}: the extraction would take {points} grid points x {len(waves)} "
+                              f"waveforms = {points * len(waves)}, above the budget MAX_EXTRACTION_POINTS "
+                              f"{MAX_EXTRACTION_POINTS} (the waveform tables are many or long, on unshared "
+                              "times); hint: keep two waveform tables per edge (IBIS 8.0 section 6.1) or "
+                              "re-tabulate them on fewer or common time points")
+    firsts = sorted({float(wv[0][0]) for wv in waves})
+    if firsts[-1] - firsts[0] > 1e-6 * float(np.diff(union).min()):
+        warns.append(f"{tag}: the waveform tables start at different times ({firsts[0]:.6g} ... "
+                     f"{firsts[-1]:.6g} s): the earliest is taken as the stimulus and each table keeps its "
+                     "offset (section 6.1 \"the first line in each waveform table should be assumed to be "
+                     "the reference point in time\" can also be read per table)")
+    grid = _extraction_grid(union)
     notes.append(f"{tag}: {_GRID_NOTE}")
     if grid[0] != 0.0:
         notes.append(f"{tag}: the tables start at {grid[0]:.6g} s, taken as the stimulus (section 6.1: the "
@@ -733,9 +764,10 @@ def extract_switching(model: Model, buffer: Buffer, edge: str) -> EdgeSwitching:
         notes.append(f"{tag}: {kcl}; one waveform, Kd = 1 - Ku")
         method, cond = "one_waveform", None
     else:
-        cond = float(np.linalg.cond(a).max())
+        conds = np.linalg.cond(a)
+        cond = float(conds.max())
         if not math.isfinite(cond) or cond > CONDITION_LIMIT:
-            k = int(np.argmax(np.nan_to_num(np.linalg.cond(a), nan=np.inf)))
+            k = int(np.argmax(np.nan_to_num(conds, nan=np.inf)))
             raise IbisDriverError(f"{tag}: the KCL system of the {n} waveforms is singular or "
                                   f"ill-conditioned (condition number {cond:.3g} > {CONDITION_LIMIT:g}) at "
                                   f"t = {times[k]:.6g} s")

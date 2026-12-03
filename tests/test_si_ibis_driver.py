@@ -32,6 +32,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -252,13 +253,22 @@ def test_gate_b_catches_the_same_named_c_comp_column_and_says_what_misses_it(drv
     assert abs(sim - file_rate) / file_rate <= ramp_tolerance(5e-12, t2080)
 
 
-def test_gate_b_catches_swapped_ku_kd(drv):
-    """Mutation: Ku and Kd swapped. Both halves of gate (b) catch it."""
+def test_gate_b_catches_swapped_ku_kd(drv, monkeypatch):
+    """Mutation: the extraction returns Ku and Kd swapped (applied inside the driver, so the element
+    the engine simulates carries it). Gate (b)(2) and gate (a) catch it."""
+    real = driver_module.extract_switching
+
+    def swapped(model, buffer, edge):
+        sw = real(model, buffer, edge)
+        return dataclasses.replace(sw, ku=sw.kd, kd=sw.ku)
+
+    monkeypatch.setattr(driver_module, "extract_switching", swapped)
     model = driver_model(drv, "typ")
-    sw = model.rising
-    swapped = max(np.abs(sw.kd - TRUTH.ku(sw.times_s, "rising", "typ")).max(),
-                  np.abs(sw.ku - TRUTH.kd(sw.times_s, "rising", "typ")).max())
-    assert swapped > 0.5
+    b2 = max(np.abs(model.rising.ku - TRUTH.ku(model.rising.times_s, "rising", "typ")).max(),
+             np.abs(model.rising.kd - TRUTH.kd(model.rising.times_s, "rising", "typ")).max())
+    a = gate_a_error(model.element("U1", "pad", [(0.0, "rising")]), drv.rising_waveforms[0], "typ", 1e-12)
+    print(f"\nswapped Ku/Kd: gate (b)(2) {b2:.3g}, gate (a) {a:.3g}")
+    assert b2 > GATE_B_KUKD and a > GATE_A_SWING
 
 
 def with_ramp_rate(model, edge, corner, factor):
@@ -282,6 +292,8 @@ def test_file_ramp_consistent_with_its_own_waveform(drv, corner, edge):
     assert check.waveform == (1 if edge == "rising" else 2)   # 50 ohm to 0 V / to the corner's Vcc
     w = waveforms_of(drv, edge)[check.waveform - 1]
     assert check.table_rate_v_per_s == pytest.approx(table_ramp_rate(w, corner), rel=1e-12)  # own reading
+    rate = getattr(drv.ramp.dv_dt_r if edge == "rising" else drv.ramp.dv_dt_f, corner)
+    assert check.tolerance == pytest.approx(ramp_tolerance(5e-12, rate.dt_s), rel=1e-12)  # uniform 5 ps rows
     print(f"\n[Ramp] vs table {corner} {edge}: relative difference {check.relative_difference:.2e}, "
           f"tolerance {check.tolerance:.2e}")
     assert check.relative_difference <= 0.1 * check.tolerance
@@ -463,17 +475,34 @@ def test_gate_c_private_lvcmos33_models():
     """Every LVCMOS33 model (name contains LVCMOS33, any case) of the user's vendor files passes gate
     (a) at every corner and waveform and gate (b)(1) at every corner and edge (no truth Ku/Kd exists
     for them), or is counted "file inconsistent" (plan amendment 2026-12-02): at some corner and edge
-    the file's own waveform into the [Ramp] load disagrees with its [Ramp] beyond the tolerance
-    (``ramp_consistency``, from the tables alone, no simulation); such a model must still pass (a)
-    everywhere and (b)(1) wherever its file is consistent, and its driver must carry the warning.
-    Anything else is a failure. Confidential: only the counts pass / file inconsistent / fail (and the
-    partial counts) are printed or asserted; any exception is counted as a failure without its
-    message (it could quote the file)."""
-    folder = os.environ.get("COPPERNICUS_PRIVATE_IBIS")
-    if not folder:
+    the file's own waveform into the [Ramp] load disagrees with its [Ramp] beyond the tolerance, from
+    the tables alone, no simulation, by this test's own reading (:func:`own_ramp_reading`) AND the
+    driver's (``ramp_consistency``; a disagreement between the two is a failure); such a model must
+    still pass (a) everywhere and (b)(1) wherever its file is consistent, and its driver must carry the
+    warning. Anything else is a failure. Confidential: only the counts pass / file inconsistent / fail
+    (and the partial counts) are printed or asserted; any exception is counted as a failure without
+    its message (it could quote the file)."""
+    if not os.environ.get("COPPERNICUS_PRIVATE_IBIS"):
         pytest.skip("COPPERNICUS_PRIVATE_IBIS is not set")
+    counts = _private_counts(os.environ["COPPERNICUS_PRIVATE_IBIS"])     # counts only in this frame
+    print(f"\ngate (c): {counts['models']} LVCMOS33 models: {counts['pass']} pass, "
+          f"{counts['file_inconsistent']} file inconsistent, {counts['fail']} fail; gate (a) "
+          f"{counts['a_pass']} passed, {counts['a_fail']} failed; gate (b)(1) {counts['b_pass']} passed, "
+          f"{counts['b_fail']} failed, {counts['b_file_inconsistent']} not judged (the file disagrees with "
+          f"itself there, by the test's own reading and the driver's), {counts['b_disagree']} where the two "
+          f"readings disagree (failures); {counts['errors']} errors; {counts['reduced']} reduced-accuracy "
+          f"drivers; {counts['unsupported']} LVCMOS33 models the parser lists unsupported (counted as "
+          "failures)")
+    assert counts["models"] > 0
+    assert counts["fail"] == 0
+
+
+def _private_counts(folder: str) -> dict:
+    """Gate (c) over the folder: the counts dict only leaves (file paths and model names stay in this
+    frame, which has returned before the test asserts, so ``pytest -l`` cannot print them)."""
     counts = {"models": 0, "pass": 0, "file_inconsistent": 0, "fail": 0, "a_pass": 0, "a_fail": 0,
-              "b_pass": 0, "b_fail": 0, "b_file_inconsistent": 0, "errors": 0, "reduced": 0, "unsupported": 0}
+              "b_pass": 0, "b_fail": 0, "b_file_inconsistent": 0, "b_disagree": 0, "errors": 0, "reduced": 0,
+              "unsupported": 0}
     for path in sorted(Path(folder).rglob("*")):
         if path.suffix.lower() != ".ibs":
             continue
@@ -495,14 +524,42 @@ def test_gate_c_private_lvcmos33_models():
                 counts["errors"] += 1
                 verdict = "fail"
             counts[verdict] += 1
-    print(f"\ngate (c): {counts['models']} LVCMOS33 models: {counts['pass']} pass, "
-          f"{counts['file_inconsistent']} file inconsistent, {counts['fail']} fail; gate (a) "
-          f"{counts['a_pass']} passed, {counts['a_fail']} failed; gate (b)(1) {counts['b_pass']} passed, "
-          f"{counts['b_fail']} failed, {counts['b_file_inconsistent']} not judged (the file disagrees with "
-          f"itself there); {counts['errors']} errors; {counts['reduced']} reduced-accuracy drivers; "
-          f"{counts['unsupported']} LVCMOS33 models the parser lists unsupported (counted as failures)")
-    assert counts["models"] > 0
-    assert counts["fail"] == 0
+    return counts
+
+
+def own_ramp_reading(model, edge, corner, power_v):
+    """Gate (c)'s file check read by the test itself (review I2: the driver's ``ramp_check`` must not
+    decide alone which edges skip (b)(1)): the first table of ``edge`` into the [Ramp] load (R_load,
+    default 50 ohm, to 0 V rising / to ``power_v`` falling; no C/L fixture, no *_dut), its 20-80 % rate
+    by :func:`table_ramp_rate`, the tolerance :func:`ramp_tolerance` with dt the longest row interval
+    holding that table's 20 % or 80 % crossing over the edge's tables with data at ``corner`` (this
+    test's own row search) and T the [Ramp]'s 20-80 % time. (relative difference, tolerance), or None
+    when the corner's [Ramp] entry is NA or no table has that fixture."""
+    rate = getattr(model.ramp.dv_dt_r if edge == "rising" else model.ramp.dv_dt_f, corner)
+    if rate is None:
+        return None
+    r_load = 50.0 if model.ramp.r_load_ohm is None else model.ramp.r_load_ohm
+    v_load = 0.0 if edge == "rising" else power_v
+    for w in waveforms_of(model, edge):
+        if (w.c_fixture_f or w.l_fixture_h or w.r_dut_ohm or w.l_dut_h or w.c_dut_f
+                or not math.isclose(w.r_fixture_ohm, r_load, rel_tol=1e-9)
+                or not math.isclose(v_fixture_for(w, corner), v_load, abs_tol=1e-9)
+                or np.count_nonzero(~np.isnan(getattr(w, COL[corner]))) < 2):
+            continue
+        v = getattr(w, COL[corner])
+        rows = ~np.isnan(v)
+        t, v = w.time_s[rows], v[rows]
+        up = v[-1] > v[0]
+        crossings = [crossing_time(t, v, v[0] + f * (v[-1] - v[0]), up) for f in (0.2, 0.8)]
+        dt = 0.0
+        for other in waveforms_of(model, edge):
+            to = other.time_s[~np.isnan(getattr(other, COL[corner]))]
+            for tc in crossings:
+                k = int(np.clip(np.searchsorted(to, tc), 1, len(to) - 1))
+                dt = max(dt, float(to[k] - to[k - 1]))
+        file_rate = rate.dv_v / rate.dt_s
+        return abs(table_ramp_rate(w, corner) - file_rate) / file_rate, ramp_tolerance(dt, rate.dt_s)
+    return None
 
 
 def _private_model_gates(model, counts) -> str:
@@ -521,7 +578,14 @@ def _private_model_gates(model, counts) -> str:
             if model.ramp is None or not waveforms_of(model, edge):
                 continue                                     # no [Ramp], or the [Ramp] is the data
             check = getattr(driver.model, edge).ramp_check
-            if check is not None and not check.consistent:
+            own = own_ramp_reading(model, edge, corner, driver.model.buffer.power_v)
+            own_bad = own is not None and own[0] > own[1]
+            driver_bad = check is not None and not check.consistent
+            if (own is None) != (check is None) or own_bad != driver_bad:
+                counts["b_disagree"] += 1                    # the driver's verdict is not the test's
+                b_ok = False
+                continue
+            if own_bad:
                 inconsistent = True
                 counts["b_file_inconsistent"] += 1
                 warned = any("the file is inconsistent" in x for x in driver.subcircuit.warnings)
@@ -770,8 +834,8 @@ def geometric_grid_s(first_step_s: float, ratio: float, t_end_s: float = 3e-9) -
     return np.array(out)
 
 
-#: The two waveforms of an edge re-tabulated on different non-uniform grids, as vendor files are:
-#: 117 rows from 2 ps (steps to 101 ps) and 133 rows from 3 ps (steps to 74 ps).
+#: The two waveforms of an edge re-tabulated on different non-uniform grids, invented for this study:
+#: first steps 2 and 3 ps, growing by the ratios 1.035 and 1.025, up to 3 ns (117 and 133 rows).
 NON_UNIFORM_GRIDS = (geometric_grid_s(2e-12, 1.035), geometric_grid_s(3e-12, 1.025))
 
 
@@ -841,6 +905,64 @@ def test_extraction_convergence_on_non_uniform_tables(drv, monkeypatch):
     assert all(x > y for x, y in zip(a_errors, a_errors[1:]))
     a_chosen, b_chosen = study[driver_module.EXTRACTION_SUBSTEPS]
     assert a_chosen <= GATE_A_SWING and b_chosen <= GATE_B_KUKD
+
+
+def hostile_model(model, n_tables=99, rows=1000):
+    """The model with ``n_tables`` rising waveforms of ``rows`` rows each on unshared random times (a
+    file the parser accepts: within MAX_WAVEFORM_ROWS, MAX_WAVEFORMS_PER_MODEL, MAX_FILE_ROWS), the
+    values the first rising table's, interpolated."""
+    w0 = model.rising_waveforms[0]
+    rng = np.random.default_rng(7)
+    tables = []
+    for _ in range(n_tables):
+        t = np.unique(np.concatenate([[0.0], rng.uniform(0.0, w0.time_s[-1], rows - 1)]))
+        v = np.interp(t, w0.time_s, w0.v_typ_v)
+        tables.append(dataclasses.replace(w0, time_s=t, v_typ_v=v, v_min_v=v, v_max_v=v))
+    return dataclasses.replace(model, rising_waveforms=tables)
+
+
+def test_hostile_file_is_refused_before_the_extraction_allocates(drv, monkeypatch):
+    """Spec A7 (review I1): 99 tables of 1000 rows on unshared times (1.6M grid points x 99 waveforms,
+    arrays of GB) are refused with an IbisDriverError that names the budget and gives a hint, before
+    any table is put on the grid (the per-table step is replaced by one that fails the test), and
+    quickly (the bound is a smoke bound, a refusal takes milliseconds)."""
+    hostile = hostile_model(drv)
+
+    def must_not_run(*args):
+        raise AssertionError("the extraction allocated before the budget check")
+
+    monkeypatch.setattr(driver_module, "_waveform_on_grid", must_not_run)
+    start = time.perf_counter()
+    with pytest.raises(IbisDriverError, match="MAX_EXTRACTION_POINTS") as err:
+        driver_model(hostile, "typ")
+    elapsed_s = time.perf_counter() - start
+    print(f"\nhostile file refused in {elapsed_s * 1e3:.1f} ms")
+    assert "hint" in str(err.value) and "rising edge" in str(err.value)
+    assert elapsed_s < 5.0
+
+
+def test_extraction_budget_is_grid_points_times_waveforms(drv, monkeypatch):
+    """The budget compares grid points x waveforms used: the synthetic file's two-table edge runs at a
+    budget equal to that product and is refused one below it."""
+    sw = driver_model(drv, "typ").rising
+    product = len(sw.times_s) * sw.waveforms_used
+    monkeypatch.setattr(driver_module, "MAX_EXTRACTION_POINTS", product)
+    driver_model(drv, "typ")
+    monkeypatch.setattr(driver_module, "MAX_EXTRACTION_POINTS", product - 1)
+    with pytest.raises(IbisDriverError, match="budget"):
+        driver_model(drv, "typ")
+
+
+def test_tables_of_one_edge_starting_at_different_times_warn(drv):
+    """Section 6.1's "the first line in each waveform table should be assumed to be the reference
+    point in time" read for the edge (the earliest first time) or per table: with the edge's second
+    table shifted by 10 ps the driver keeps the offsets and says so (review minor, GC4)."""
+    w = drv.rising_waveforms[1]
+    shifted = dataclasses.replace(drv, rising_waveforms=[drv.rising_waveforms[0],
+                                                         dataclasses.replace(w, time_s=w.time_s + 10e-12)])
+    model = driver_model(shifted, "typ")
+    assert any("start at different times" in x and "rising" in x for x in model.warnings)
+    assert not any("start at different times" in x for x in driver_model(drv, "typ").warnings)
 
 
 # --------------------------------------------------------------------------- reduced accuracy
