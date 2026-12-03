@@ -1,0 +1,602 @@
+"""Gates of task 2.2, the transient in production (``engine/si/solve.py``): the start step under rule
+B, tau_min, the acceptance by halving with an honest error estimate (the interpolation bound and the
+third run), the ringing scan, the run budget, rule D's reuse, cancel and progress, and the
+reference-waveform gate (rule B's safety evidence).
+
+Synthetic circuits only. The exact oracles are ``tests/si_refs/lattice.py`` (lossless line with
+resistive ends, RC and series RLC steps) and 0.1c's clamp-at-an-open-line solution
+(``tests/test_si_newton.py``); the IBIS driver is the synthetic file's.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+
+import numpy as np
+import pytest
+import test_si_newton as clamp
+from si_refs import lattice
+
+from coppernicus.engine.si import solve as so
+from coppernicus.engine.si import transient as tr
+from coppernicus.engine.si.circuit import (
+    Capacitor,
+    Circuit,
+    CurrentSource,
+    Inductor,
+    Resistor,
+    Step,
+    TableConductance,
+    TLine,
+    VoltageSource,
+    assemble,
+)
+from coppernicus.engine.si.discontinuities import MAX_ELECTRICAL_LENGTH_RAD, via_model, via_stub
+from coppernicus.engine.si.ibis import index_ibis_file
+from coppernicus.engine.si.ibis.driver import ibis_driver, ibis_receiver, resolve_buffer
+from coppernicus.engine.solve import Cancelled
+
+IBS = "tests/data/ibis/synthetic_io33.ibs"
+IBIS_MODEL = "SYN_LVC33_DRV12"
+TARGET_PCT = 1.0                 # A3: the accepted waveform within 1 % of the swing
+HONEST = 0.5                     # 0.3b precedent: the estimate at least half the true error
+REF_CONVERGED_PCT = 0.1          # the reference's own h_ref vs h_ref/2 difference
+REF_GATE_PCT = 0.99              # accepted vs reference: 1 % minus the reference's 0.1 %
+
+# ------------------------------------------------------------------------------- oracles
+
+Z0 = 50.0
+TD = 0.7731e-9                   # not a multiple of any step tried (h0 = 10 ps and its halvings)
+T0 = 0.1137e-9                   # the edge's corners off every grid
+RISE = 0.2e-9                    # 0-100 % (a linear edge: 10-90 % / 0.8)
+LINE_STOP = 8e-9
+
+LATTICE = {                      # Rs, RL (inf: open; 0: the far end grounded)
+    "matched": (50.0, 50.0),
+    "open": (25.0, math.inf),
+    "short": (25.0, 0.0),
+    "series": (50.0, math.inf),
+}
+
+
+def lattice_circuit(rs, rl):
+    far = "0" if rl == 0.0 else "f"
+    elements = [VoltageSource("VS", "s", "0", Step(0.0, 1.0, t0_s=T0, rise_s=RISE)),
+                Resistor("RS", "s", "n", rs), TLine("T1", "n", far, Z0, TD)]
+    if 0.0 < rl < math.inf:
+        elements.append(Resistor("RL", "f", "0", rl))
+    nodes = ["s", "n"] + ([] if far == "0" else ["f"])
+    return Circuit(nodes=nodes, elements=elements, probes=[p for p in ("n", "f") if p in nodes])
+
+
+def lattice_exact(rs, rl, t, probe):
+    return lattice.line_voltage_v(t, z0_ohm=Z0, delay_s=TD, rs_ohm=rs, rl_ohm=rl,
+                                  source=lattice.Ramp(0.0, 1.0, T0, RISE),
+                                  position=0.0 if probe == "n" else 1.0)
+
+
+RC_R, RC_C = 50.0, 2e-12         # tau = 100 ps
+STEP_T0 = 0.1037e-9
+
+
+def rc_circuit():
+    return Circuit(nodes=["s", "n"], probes=["n"], elements=[
+        VoltageSource("VS", "s", "0", Step(0.0, 1.0, t0_s=STEP_T0)), Resistor("R", "s", "n", RC_R),
+        Capacitor("C", "n", "0", RC_C)])
+
+
+def rlc(zeta, l_h=5e-9, c_f=1e-12):
+    r = 2 * zeta * math.sqrt(l_h / c_f)
+    circuit = Circuit(nodes=["s", "a", "n"], probes=["n"], elements=[
+        VoltageSource("VS", "s", "0", Step(0.0, 1.0, t0_s=STEP_T0)), Resistor("R", "s", "a", r),
+        Inductor("L", "a", "n", l_h), Capacitor("C", "n", "0", c_f)])
+    return circuit, r, l_h, c_f, 2 * math.pi * math.sqrt(l_h * c_f)
+
+
+def true_error_v(res, exact):
+    """max over the probes and samples of |run − exact|; ``exact(t, probe)``."""
+    return max(float(np.max(np.abs(res.node_voltages_v[p] - exact(res.times_s, p))))
+               for p in res.node_voltages_v)
+
+
+def oracle_cases():
+    """{name: (circuit, start step, stop, swing, exact(t, probe))}: the lattice line cases from rule
+    B's start step, the RC and the series RLC (zeta 0.3) from a coarse start (tau/2, period/8) so the
+    halving does the work. Every ideal step and edge corner is off the grid."""
+    out = {}
+    for name, (rs, rl) in LATTICE.items():
+        c = lattice_circuit(rs, rl)
+        out[f"line-{name}"] = (c, so.start_step(c, RISE).h0_s, LINE_STOP, 1.0,
+                               lambda t, p, rs=rs, rl=rl: lattice_exact(rs, rl, t, p))
+    out["rc"] = (rc_circuit(), RC_R * RC_C / 2, 1e-9, 1.0,
+                 lambda t, p: lattice.rc_step_v(t, r_ohm=RC_R, c_f=RC_C, v_step_v=1.0, t0_s=STEP_T0))
+    c, r, l_h, c_f, period = rlc(0.3)
+    out["rlc-zeta-0.3"] = (c, period / 8, 4e-9, 1.0,
+                           lambda t, p: lattice.series_rlc_step(t, r_ohm=r, l_h=l_h, c_f=c_f, v_step_v=1.0,
+                                                                t0_s=STEP_T0).v_c_v)
+    return out
+
+
+ORACLES = oracle_cases()
+
+
+@pytest.fixture(scope="module")
+def accepted_oracles():
+    out = {}
+    for name, (c, h0, stop, swing, exact) in ORACLES.items():
+        acc = so.accept_transient(c, h0, stop, swing_v=swing)
+        out[name] = (acc, true_error_v(acc.result, exact), swing)
+    return out
+
+
+# ------------------------------------------------------------------------- accuracy, honesty
+
+@pytest.mark.parametrize("name", list(ORACLES))
+def test_gate_accuracy_accepted_waveform_within_one_percent_of_swing(accepted_oracles, name):
+    """A3: on exact oracles with non-commensurate delays and edge corners off the grid, the accepted
+    waveform's true max error is within 1 % of the swing."""
+    acc, true, swing = accepted_oracles[name]
+    print(f"\n{name}: h0 -> h {acc.step_s:.4g} s after {acc.halvings} halving(s); true error "
+          f"{100 * true / swing:.4f} % of swing, estimate {acc.error_pct_of_swing:.4f} % (difference "
+          f"{acc.difference_v:.3g} V, interpolation bound {acc.interpolation_bound_v:.3g} V, third run "
+          f"{acc.third_run}); {acc.estimate}")
+    assert acc.within_target
+    assert 100 * true / swing <= TARGET_PCT
+
+
+@pytest.mark.parametrize("name", list(ORACLES))
+def test_gate_honest_estimate_on_the_oracles(accepted_oracles, name):
+    """The reported estimate is at least half the true error (0.3b precedent)."""
+    acc, true, swing = accepted_oracles[name]
+    print(f"\n{name}: estimate {acc.error_v:.4g} V, true {true:.4g} V, ratio "
+          f"{acc.error_v / true if true else math.inf:.3g}")
+    assert acc.error_v >= HONEST * true
+
+
+@pytest.mark.parametrize("h", [pytest.param(4.7e-12, id="h-4.7ps-same-delayed-sample"),
+                               pytest.param(5e-12, id="h-5ps-every-delay-a-multiple")])
+def test_gate_honest_estimate_on_the_0p1c_blind_case(h):
+    """0.1c's blind case: the clamp at the far end of an open line, 0 → 5 V with a 100 ps edge. At
+    4.7 ps the h and h/2 runs read the same delayed sample (213·4.7 ps = 426·2.35 ps) and agree
+    better than they are right; the interpolation bound must carry the estimate. At 5 ps every delay
+    is a multiple of h and h/2: the third run is made (h·15/16, no delay a multiple) and the estimate
+    covers the true error (0 here: every corner on a sample)."""
+    source = Step(0.0, clamp.VS_V, rise_s=clamp.EDGE_S)
+    stop = round(10 * clamp.TD / h) * h
+    acc = so.accept_transient(clamp.clamp_circuit(source=source), h, stop, swing_v=clamp.VS_V)
+    waves = clamp.exact_clamp_waves(source, float(acc.result.times_s[-1]))
+
+    def exact(t, p):
+        if p == "n1":
+            return (2 / 3) * (source.at(t) + np.interp(t, *waves["r"]))
+        return np.interp(t, *waves["e"]) + np.interp(t, *waves["b"])
+
+    true = true_error_v(acc.result, exact)
+    print(f"\nblind case h = {h:g} s: accepted h {acc.step_s:g} s, true {true * 1e3:.3f} mV, estimate "
+          f"{acc.error_v * 1e3:.3f} mV (h vs h/2 {acc.difference_v * 1e3:.3f} mV, interpolation bound "
+          f"{acc.interpolation_bound_v * 1e3:.3f} mV, third run {acc.third_run})")
+    assert acc.error_v >= HONEST * true
+    if h == 5e-12:
+        assert acc.third_run is not None and acc.third_run.k == 1
+        assert not any(tr_mult(d, acc.third_run.step_s) for d in (clamp.TD,))
+        assert any("third run" in a for a in acc.assumptions)
+    else:
+        assert acc.third_run is None
+        assert acc.interpolation_bound_v > acc.difference_v      # the bound, not h vs h/2, carries it
+
+
+def tr_mult(delay_s, step_s):
+    from coppernicus.engine.si.tline import multiple_of
+    return multiple_of(delay_s, step_s)
+
+
+def test_interpolation_bound_is_zero_when_every_query_is_on_a_sample():
+    """A matched line whose delay is a multiple of h: every history query lands on a sample (to
+    rounding), so the bound is 0 and the h and h/2 runs agree; the third run is then made."""
+    c = Circuit(nodes=["s", "a", "b"], probes=["a", "b"], elements=[
+        VoltageSource("V", "s", "0", Step(0.0, 1.0, t0_s=0.1e-9, rise_s=0.2e-9)),
+        Resistor("RS", "s", "a", 50.0),
+        TLine("T", "a", "b", 50.0, 0.7e-9), Resistor("RL", "b", "0", 50.0)])
+    acc = so.accept_transient(c, 10e-12, 3e-9, swing_v=1.0)
+    assert acc.interpolation_bound_v == 0.0
+    assert acc.third_run is not None and acc.third_run.step_s == pytest.approx(10e-12 * 15 / 16, rel=1e-12)
+    assert acc.within_target and acc.halvings == 0
+
+
+# ------------------------------------------------------------------------------------ tau_min
+
+def test_gate_tau_min_rc_exact():
+    tc = so.time_constants(rc_circuit())
+    assert tc.method == "dense" and tc.states == 1
+    assert tc.tau_min_s == pytest.approx(RC_R * RC_C, rel=1e-9)
+
+
+def test_gate_tau_min_conductance_into_c_exact():
+    """A linear table conductance g into C (a current source drives it): tau = C/g, the table at its
+    slope, exactly."""
+    g, c_f = 0.02, 1e-12
+    c = Circuit(nodes=["n"], probes=["n"], elements=[
+        CurrentSource("I", "0", "n", Step(0.0, 1e-3)), TableConductance("G", "n", "0", (-1.0, 1.0), (-g, g)),
+        Capacitor("C", "n", "0", c_f)])
+    assert so.time_constants(c).tau_min_s == pytest.approx(c_f / g, rel=1e-9)
+
+
+def test_tau_min_takes_a_table_at_its_largest_slope_inside_the_rails_and_excludes_clamps():
+    """A clamp-like table that is off inside the rails (0 V across it there) adds nothing; a table
+    whose steepest segment lies inside the rails counts with that slope times its largest k; IBIS
+    clamps are excluded by name (declared)."""
+    c_f = 1e-12
+    clamp_v, clamp_i = (-1.0, 0.0, 0.5, 1.0), (-0.0, 0.0, 0.0, 1.0)   # conducts above 0.5 V only
+    base = [VoltageSource("VR", "r", "0", Step(0.0, 0.0)), Resistor("R", "r", "n", 100.0),
+            Capacitor("C", "n", "0", c_f)]
+    no_table = Circuit(nodes=["r", "n"], probes=["n"], elements=base)
+    tau_r = so.time_constants(no_table).tau_min_s
+    assert tau_r == pytest.approx(100.0 * c_f, rel=1e-9)
+    # rails [0, 0] V: the table across n-0 sees V in [0, 0], slope 0 there
+    off = Circuit(nodes=["r", "n"], probes=["n"], elements=base + [
+        TableConductance("D", "n", "0", clamp_v, clamp_i)])
+    assert so.time_constants(off).tau_min_s == pytest.approx(tau_r, rel=1e-9)
+    # a 1 V source raises the rails to [0, 1] V: the steep segment (2 S) counts, times k max 0.5
+    k = Step(0.0, 0.5, t0_s=1e-10)
+    on = Circuit(nodes=["r", "n"], probes=["n"], elements=[
+        VoltageSource("VR", "r", "0", Step(0.0, 1.0)), Resistor("R", "r", "n", 100.0),
+        Capacitor("C", "n", "0", c_f),
+        TableConductance("D", "n", "0", clamp_v, clamp_i, k=k)])
+    assert so.time_constants(on).tau_min_s == pytest.approx(c_f / (0.01 + 2.0 * 0.5), rel=1e-9)
+    named = Circuit(nodes=["r", "n"], probes=["n"], elements=[
+        VoltageSource("VR", "r", "0", Step(0.0, 1.0)), Resistor("R", "r", "n", 100.0),
+        Capacitor("C", "n", "0", c_f),
+        TableConductance("U1.power_clamp", "n", "0", clamp_v, clamp_i)])
+    tc = so.time_constants(named)
+    assert tc.tau_min_s == pytest.approx(tau_r, rel=1e-9)
+    assert any("clamps excluded" in a and "U1.power_clamp" in a for a in tc.assumptions)
+
+
+def test_tau_min_lines_are_their_z0_and_a_source_held_capacitor_has_no_time_constant():
+    c = Circuit(nodes=["s", "a", "b"], probes=["b"], elements=[
+        VoltageSource("V", "s", "0", Step(0.0, 1.0)), Capacitor("CS", "s", "0", 1e-12),
+        Resistor("RS", "s", "a", 50.0), TLine("T", "a", "b", 50.0, 1e-9), Capacitor("CL", "b", "0", 0.2e-12)])
+    tc = so.time_constants(c)
+    assert tc.tau_min_s == pytest.approx(50.0 * 0.2e-12, rel=1e-9)
+    assert any("held by voltage sources" in a for a in tc.assumptions)
+
+
+def ladder(sections):
+    nodes = ["in"]
+    elements = [VoltageSource("V", "in", "0", Step(0.0, 1.0)), Resistor("RS", "in", "a0", 25.0)]
+    nodes.append("a0")
+    prev = "a0"
+    for k in range(sections):
+        b, a = f"b{k}", f"a{k + 1}"
+        nodes += [b, a]
+        elements += [Inductor(f"L{k}", prev, b, 1e-9 * (1 + 0.1 * (k % 7))), Resistor(f"R{k}", b, a, 0.5),
+                     Capacitor(f"C{k}", a, "0", 0.4e-12 * (1 + 0.05 * (k % 5)))]
+        prev = a
+    elements.append(Resistor("RT", prev, "0", 50.0))
+    return Circuit(nodes=nodes, elements=elements, probes=[prev])
+
+
+def test_tau_min_sparse_path_agrees_with_dense():
+    """The ARPACK path (forced) against the dense eigenvalues on a 600-odd-unknown RLC ladder."""
+    c = ladder(150)
+    dense = so.time_constants(c, dense_max_unknowns=10_000)
+    sparse = so.time_constants(c, dense_max_unknowns=0)
+    assert dense.method == "dense" and sparse.method == "sparse"
+    assert sparse.tau_min_s == pytest.approx(dense.tau_min_s, rel=1e-8)
+
+
+def test_tau_min_sparse_path_on_a_5000_unknown_ladder():
+    """Risk item of the brief: the sparse path on a 5000-unknown ladder, timing recorded (printed),
+    not asserted."""
+    c = ladder(1250)                                   # 2 + 3 per section, 2 source branches... about 5000
+    t0 = time.perf_counter()
+    tc = so.time_constants(c)
+    dt = time.perf_counter() - t0
+    print(f"\nsparse tau_min: {tc.unknowns} unknowns, {tc.states} states, tau_min {tc.tau_min_s:.6g} s, "
+          f"{dt:.3f} s ({tc.method})")
+    assert tc.method == "sparse" and tc.unknowns >= 5000
+    assert 0.0 < tc.tau_min_s < math.inf
+
+
+# ---------------------------------------------------------------------------------- ringing
+
+def test_gate_ringing_flagged_at_h_over_tau_6():
+    """M0's risk: a ramp through a line into a small C (tau = Z0·C = 10 ps, the tau_min), run at
+    h = 6·tau: the trapezoidal rule's alternation is flagged at the far end."""
+    c = Circuit(nodes=["s", "a", "b"], probes=["a", "b"], elements=[
+        VoltageSource("V", "s", "0", Step(0.0, 1.0, t0_s=0.1e-9, rise_s=0.5e-9)),
+        Resistor("RS", "s", "a", 50.0),
+        TLine("T", "a", "b", 50.0, 1e-9), Capacitor("CL", "b", "0", 0.2e-12)])
+    tau = so.time_constants(c).tau_min_s
+    assert tau == pytest.approx(10e-12, rel=1e-9)
+    ring = so.ringing_scan(tr.simulate(c, step_s=6 * tau, stop_s=4e-9))
+    print(f"\nh/tau = 6: {ring}")
+    assert ring is not None and ring.node == "b" and ring.flips > so.MAX_FLIP_RUN
+    assert so.ringing_scan(tr.simulate(c, step_s=tau, stop_s=4e-9)) is None
+
+
+def test_gate_physical_ring_not_flagged():
+    """A physical damped ring (series RLC, zeta = 0.1) at the accepted h is not ringing."""
+    c, r, l_h, c_f, period = rlc(0.1)
+    acc = so.accept_transient(c, period / 10, 6e-9, swing_v=1.0)
+    true = true_error_v(acc.result, lambda t, p: lattice.series_rlc_step(
+        t, r_ohm=r, l_h=l_h, c_f=c_f, v_step_v=1.0, t0_s=STEP_T0).v_c_v)
+    print(f"\nRLC zeta 0.1: h {acc.step_s:.4g} s ({period / acc.step_s:.1f} per period), "
+          f"true {100 * true:.3f} %, "
+          f"estimate {acc.error_pct_of_swing:.3f} %")
+    assert acc.ringing is None and so.ringing_scan(acc.result) is None
+    assert not any("ringing" in w for w in acc.warnings)
+
+
+def test_ringing_found_in_an_accepted_run_halves_once_more_then_warns():
+    """A stiff RC (tau = 0.1 ps) behind a ramp: within target at h0 but alternating (h/tau = 100);
+    one more halving, still alternating: the warning names the node and the time."""
+    c = Circuit(nodes=["s", "n"], probes=["n"], elements=[
+        VoltageSource("V", "s", "0", Step(0.0, 1.0, t0_s=0.1037e-9, rise_s=0.2e-9)),
+        Resistor("R", "s", "n", 50.0),
+        Capacitor("C", "n", "0", 0.1e-12 / 50.0)])
+    acc = so.accept_transient(c, 10e-12, 1e-9, swing_v=1.0)
+    assert acc.within_target
+    assert acc.halvings == 1 and acc.step_s == pytest.approx(5e-12, rel=1e-12)
+    assert acc.ringing is not None and acc.ringing.node == "n"
+    assert any("one more halving" in a for a in acc.assumptions)
+    warn = [w for w in acc.warnings if w.startswith("ringing")]
+    assert warn and "'n'" in warn[0] and "still there after one more halving" in warn[0]
+
+
+# ----------------------------------------------------------------------------------- budget
+
+def test_gate_budget_allowing_one_pair_is_not_a_silent_accept():
+    """The RC from h0 = 2·tau (well outside 1 %), with a budget of exactly one pair: within_target
+    False and the warning with the measured estimate."""
+    c, h0 = rc_circuit(), 2 * RC_R * RC_C
+    pair = so.first_pair_estimate(c, h0, 1e-9)
+    acc = so.accept_transient(c, h0, 1e-9, swing_v=1.0, budget=so.RunBudget(max_steps=pair.steps))
+    print(f"\nbudget of one pair ({pair.steps} steps): {acc.warnings}")
+    assert not acc.within_target and acc.halvings == 0
+    assert acc.error_pct_of_swing > TARGET_PCT
+    assert any("waveform error target not reached" in w and f"{acc.error_v:.4g}" in w for w in acc.warnings)
+    with pytest.raises(so.BudgetExceeded):
+        so.accept_transient(c, h0, 1e-9, swing_v=1.0, budget=so.RunBudget(max_steps=pair.steps - 1))
+
+
+def test_estimate_run_counts_the_grid_steps_and_bounds_memory():
+    c = lattice_circuit(25.0, math.inf)
+    est = so.estimate_run(c, 10e-12, LINE_STOP)
+    res = tr.simulate(c, step_s=10e-12, stop_s=LINE_STOP, record_line_waves=True)
+    assert est.steps == len(res.times_s) - 1
+    held = (sum(v.nbytes for v in res.node_voltages_v.values()) + res.times_s.nbytes
+            + res.line_waves.memory_bytes)
+    assert est.memory_bytes >= held
+
+
+# ------------------------------------------------------------------------------- start step
+
+def pad_between_lines(td2_s):
+    return Circuit(nodes=["s", "a", "p", "b"], probes=["a", "p", "b"], elements=[
+        VoltageSource("V", "s", "0", Step(0.0, 1.0, t0_s=0.05e-9, rise_s=0.1e-9)),
+        Resistor("RS", "s", "a", Z0),
+        TLine("T1", "a", "p", Z0, 0.31e-9), Capacitor("CPAD", "p", "0", 0.2e-12),
+        TLine("T2", "p", "b", Z0, td2_s),
+        Resistor("RL", "b", "0", Z0)])
+
+
+@pytest.mark.parametrize("td2_s, limit", [(0.47e-9, "rise time"), (3.7e-12, "line 'T2'")])
+def test_gate_start_step_pad_c_between_lines_does_not_lower_h0(td2_s, limit):
+    """Rule B: a pad C between two Z0 lines, tau = (Z0/2)·C = 5 ps below t_r/10 = 10 ps, does not
+    lower h0 = min(t_r/20, shortest line delay); the limiting element is named; tau_min reported."""
+    t_r = 0.1e-9
+    st = so.start_step(pad_between_lines(td2_s), t_r)
+    assert st.h0_s == pytest.approx(min(t_r / 20, td2_s), rel=1e-9)
+    assert limit in st.limiting
+    assert st.tau_min_s == pytest.approx(Z0 / 2 * 0.2e-12, rel=1e-9)
+    assert st.tau_min_s < t_r / 10
+    half = so.start_step(pad_between_lines(td2_s), t_r, factor=0.5)
+    assert half.h0_s == pytest.approx(st.h0_s / 2, rel=1e-12)
+
+
+def test_start_step_without_a_line_is_t_r_over_20():
+    st = so.start_step(rc_circuit(), 0.3e-9)
+    assert st.h0_s == pytest.approx(0.3e-9 / 20, rel=1e-12)
+    assert "rise time" in st.limiting
+    assert st.tau_min_s == pytest.approx(RC_R * RC_C, rel=1e-9)
+    with pytest.raises(ValueError):
+        so.start_step(rc_circuit(), 0.3e-9, factor=1.5)
+
+
+def test_rise_times_and_swing():
+    assert so.rise_0_100_s(0.16e-9) == pytest.approx(0.2e-9, rel=1e-12)
+    model = index_ibis_file(IBS).parse_model(IBIS_MODEL)
+    t_r, note = so.ibis_rise_0_100_s(model, ("typ",))
+    fastest = min(model.ramp.dv_dt_r.typ.dt_s, model.ramp.dv_dt_f.typ.dt_s)
+    assert t_r == pytest.approx(fastest / 0.6, rel=1e-12) and "/ 0.6" in note
+    t_all, _ = so.ibis_rise_0_100_s(model, ("typ", "min", "max"))
+    fastest_max = min(model.ramp.dv_dt_r.max.dt_s, model.ramp.dv_dt_f.max.dt_s)
+    assert t_all == pytest.approx(fastest_max / 0.6, rel=1e-12)
+    buf = resolve_buffer(model, "typ")
+    assert so.ibis_swing_v(buf) == pytest.approx(buf.pullup_ref_v - buf.pulldown_ref_v)
+
+
+# ------------------------------------------------------------------- rule D, cancel, progress
+
+def test_rule_d_reuses_the_accepted_step_for_a_slower_corner_and_repeats_for_a_faster():
+    model = index_ibis_file(IBS).parse_model(IBIS_MODEL)
+
+    def channel(corner):
+        drv = ibis_driver("U1", "pad", model, corner, [(0.1e-9, "rising")]).subcircuit
+        return assemble(["pad", "rx"], [drv, TLine("T1", "pad", "rx", Z0, 0.6137e-9),
+                                        ibis_receiver("U2", "rx", model, corner).subcircuit], ["pad", "rx"])
+
+    def h0(corner):
+        return so.start_step(channel(corner), so.ibis_rise_0_100_s(model, (corner,))[0]).h0_s
+
+    swing = {k: so.ibis_swing_v(resolve_buffer(model, k)) for k in ("typ", "min", "max")}
+    first = so.accept_transient(channel("typ"), h0("typ"), 4e-9, swing_v=swing["typ"])
+    slow = so.reuse_transient(channel("min"), first, h0("min"), 4e-9, swing_v=swing["min"])
+    assert h0("min") > first.step_s
+    assert slow.reused and slow.step_s == first.step_s and len(slow.runs) == 1 and slow.halvings == 0
+    assert any("first corner's" in a for a in slow.assumptions)
+    assert slow.error_v >= first.error_v
+    fast = so.reuse_transient(channel("max"), first, h0("max"), 4e-9, swing_v=swing["max"])
+    assert h0("max") < first.step_s
+    assert not fast.reused and len(fast.runs) >= 2
+    assert any("rule D" in w and "full acceptance was repeated" in w for w in fast.warnings)
+
+
+def test_rule_d_repeats_the_acceptance_when_the_reused_run_rings():
+    stiff = Circuit(nodes=["s", "n"], probes=["n"], elements=[
+        VoltageSource("V", "s", "0", Step(0.0, 1.0, t0_s=0.1037e-9, rise_s=0.2e-9)),
+        Resistor("R", "s", "n", 50.0),
+        Capacitor("C", "n", "0", 0.1e-12 / 50.0)])
+    first = so.accept_transient(rc_circuit(), 10e-12, 1e-9, swing_v=1.0)
+    again = so.reuse_transient(stiff, first, 20e-12, 1e-9, swing_v=1.0)
+    assert not again.reused
+    assert any("ringing scan fired at the reused step" in w for w in again.warnings)
+
+
+def test_cancel_and_progress():
+    c = lattice_circuit(25.0, math.inf)
+    seen = []
+    acc = so.accept_transient(c, 10e-12, LINE_STOP, swing_v=1.0, progress=seen.append)
+    assert seen and seen[-1] == 1.0 and all(b >= a for a, b in zip(seen, seen[1:]))
+    assert acc.estimate.steps == sum(r.steps for r in acc.runs)
+    calls = []
+
+    def cancel():                                      # asked before each run and every 1000 grid steps
+        calls.append(1)
+        return len(calls) > 1
+
+    with pytest.raises(Cancelled):
+        so.accept_transient(c, 10e-12, LINE_STOP, swing_v=1.0, cancel=cancel)
+    assert len(calls) == 2
+
+
+def test_inputs_are_checked():
+    with pytest.raises(ValueError):
+        so.accept_transient(rc_circuit(), 0.0, 1e-9, swing_v=1.0)
+    with pytest.raises(ValueError):
+        so.accept_transient(rc_circuit(), 1e-11, 1e-9, swing_v=0.0)
+    with pytest.raises(ValueError):
+        so.rise_0_100_s(-1.0)
+
+
+# --------------------------------------------------------------------- reference waveforms
+
+EDGE_10_90 = 0.16e-9             # the simple drivers' edge (0-100 % 0.2 ns)
+F_KNEE_HZ = 0.5 / EDGE_10_90     # the knee frequency for the via's lambda/10 check
+
+
+def simple_source(rs=30.0):
+    return [VoltageSource("VS", "s", "0", Step(0.0, 1.0, t0_s=T0, rise_s=so.rise_0_100_s(EDGE_10_90))),
+            Resistor("RS", "s", "n", rs)]
+
+
+def channel_plain():
+    return Circuit(nodes=["s", "n", "f"], probes=["n", "f"], elements=simple_source() + [
+        Capacitor("CN", "n", "0", 1e-12), TLine("T1", "n", "f", Z0, 0.8371e-9),
+        Capacitor("CF", "f", "0", 2e-12),
+        Resistor("RF", "f", "0", 1e6)])
+
+
+def via_pi(name, a, b, length_mm):
+    v = via_model(length_mm, 0.3, 0.55, 0.9, 4.2, f_max_hz=F_KNEE_HZ)
+    assert all(lim.ok for lim in v.limits if lim.name == "electrical_length_rad")
+    theta = 2 * math.pi * F_KNEE_HZ * v.delay_s
+    assert theta <= MAX_ELECTRICAL_LENGTH_RAD
+    return [Capacitor(f"{name}.c1", a, "0", v.c_end_f), Inductor(f"{name}.l", a, b, v.l_h),
+            Capacitor(f"{name}.c2", b, "0", v.c_end_f)]
+
+
+def channel_pad_via():
+    return Circuit(nodes=["s", "n", "p", "q", "f"], probes=["n", "p", "q", "f"],
+                   elements=simple_source(Z0) + [
+        TLine("T1", "n", "p", Z0, 0.4129e-9), Capacitor("CPAD", "p", "0", 0.4e-12),
+        *via_pi("V1", "p", "q", 1.0),
+        TLine("T2", "q", "f", Z0, 0.5313e-9), Capacitor("CF", "f", "0", 1.5e-12)])
+
+
+def channel_long_via(stub):
+    elements = simple_source(Z0) + [TLine("T1", "n", "p", Z0, 0.3917e-9), *via_pi("V1", "p", "q", 2.4),
+                                    TLine("T2", "q", "f", Z0, 0.6211e-9), Capacitor("CF", "f", "0", 1.5e-12)]
+    nodes = ["s", "n", "p", "q", "f"]
+    if stub:
+        s = via_stub(0.8, 0.3, 0.9, 4.2)
+        elements.append(TLine("STUB", "q", "st", s.z0_ohm, s.delay_s))
+        nodes.append("st")
+    return Circuit(nodes=nodes, probes=["n", "q", "f"], elements=elements)
+
+
+def channel_branched():
+    return Circuit(nodes=["s", "n", "j", "f1", "f2"], probes=["n", "j", "f1", "f2"],
+                   elements=simple_source(20.0) + [
+        TLine("T0", "n", "j", Z0, 0.3571e-9), TLine("T1", "j", "f1", 60.0, 0.4423e-9),
+        TLine("T2", "j", "f2", 45.0, 0.6961e-9), Capacitor("C1", "f1", "0", 1.2e-12),
+        Capacitor("C2", "f2", "0", 2.2e-12), Resistor("R2", "f2", "0", 120.0)])
+
+
+def channel_series_r():
+    return Circuit(nodes=["s", "d", "n", "f"], probes=["n", "f"], elements=[
+        VoltageSource("VS", "s", "0", Step(0.0, 1.0, t0_s=T0, rise_s=so.rise_0_100_s(EDGE_10_90))),
+        Resistor("RDRV", "s", "d", 15.0), Capacitor("CDRV", "d", "0", 1.5e-12),
+        Resistor("RSER", "d", "n", 33.0),
+        TLine("T1", "n", "f", Z0, 0.9137e-9), Capacitor("CF", "f", "0", 2e-12)])
+
+
+def channel_ibis():
+    model = index_ibis_file(IBS).parse_model(IBIS_MODEL)
+    c = assemble(["pad", "rx"], [ibis_driver("U1", "pad", model, "typ", [(T0, "rising")]).subcircuit,
+                                 TLine("T1", "pad", "rx", Z0, 0.6137e-9),
+                                 ibis_receiver("U2", "rx", model, "typ").subcircuit], ["pad", "rx"])
+    return c, so.ibis_rise_0_100_s(model, ("typ",))[0], so.ibis_swing_v(resolve_buffer(model, "typ"))
+
+
+def reference_channels():
+    simple = so.rise_0_100_s(EDGE_10_90)
+    out = {"plain-line": (channel_plain(), simple, 1.0), "pad-c-via-pi": (channel_pad_via(), simple, 1.0),
+           "long-via": (channel_long_via(False), simple, 1.0),
+           "long-via-with-stub": (channel_long_via(True), simple, 1.0),
+           "branched": (channel_branched(), simple, 1.0),
+           "series-r-driver": (channel_series_r(), simple, 1.0)}
+    out["ibis-driver"] = channel_ibis()
+    return out
+
+
+REFERENCE_STOP = 5e-9
+REFERENCE_TABLE = {}
+
+
+@pytest.mark.parametrize("name", ["plain-line", "pad-c-via-pi", "long-via", "long-via-with-stub", "branched",
+                                  "series-r-driver", "ibis-driver"])
+def test_gate_reference_waveform(name):
+    """Rule B's safety evidence: the accepted waveform (from rule B's h0) against a fine-step reference
+    of the same circuit. h_ref = the accepted h / 2^k, the first at or below min(h0/16, tau_min/8)
+    (a power of two, so the reference holds every accepted sample; at most the brief's h_ref). The
+    reference's own h_ref vs h_ref/2 difference is within 0.1 % of the swing (reported), and the
+    accepted waveform is within 0.99 % of the swing of it over every probe and every sample."""
+    circuit, t_r, swing = reference_channels()[name]
+    st = so.start_step(circuit, t_r)
+    stop = math.ceil(REFERENCE_STOP / st.h0_s - 1e-9) * st.h0_s
+    acc = so.accept_transient(circuit, st.h0_s, stop, swing_v=swing)
+    bound_ref = min(st.h0_s / 16, st.tau_min_s / 8)
+    k = max(0, math.ceil(math.log2(acc.step_s / bound_ref) - 1e-12))
+    h_ref = acc.step_s / 2 ** k
+    ref = tr.simulate(circuit, step_s=h_ref, stop_s=stop)
+    ref2 = tr.simulate(circuit, step_s=h_ref / 2, stop_s=stop)
+    ref_diff = max(float(np.max(np.abs(ref.node_voltages_v[p] - ref2.node_voltages_v[p][::2])))
+                   for p in ref.node_voltages_v)
+    gap = max(float(np.max(np.abs(acc.result.node_voltages_v[p] - ref.node_voltages_v[p][:: 2 ** k])))
+              for p in ref.node_voltages_v)
+    row = {"h0_s": st.h0_s, "limiting": st.limiting, "tau_min_s": st.tau_min_s, "h_s": acc.step_s,
+           "halvings": acc.halvings, "estimate_pct": acc.error_pct_of_swing, "h_ref_s": h_ref,
+           "ref_convergence_pct": 100 * ref_diff / swing, "accepted_vs_ref_pct": 100 * gap / swing}
+    REFERENCE_TABLE[name] = row
+    print(f"\nreference {name}: h0 {st.h0_s:.4g} s ({st.limiting}), tau_min {st.tau_min_s:.4g} s, h0/tau_min "
+          f"{st.h0_s / st.tau_min_s:.3g}; accepted h {acc.step_s:.4g} s after {acc.halvings} halving(s), "
+          f"estimate "
+          f"{acc.error_pct_of_swing:.4f} %; h_ref {h_ref:.4g} s; reference h_ref vs h_ref/2 "
+          f"{row['ref_convergence_pct']:.4f} %; accepted vs reference {row['accepted_vs_ref_pct']:.4f} % "
+          f"of swing")
+    assert acc.within_target
+    assert row["ref_convergence_pct"] <= REF_CONVERGED_PCT
+    assert row["accepted_vs_ref_pct"] <= REF_GATE_PCT
