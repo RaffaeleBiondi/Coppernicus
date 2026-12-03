@@ -119,6 +119,7 @@ from scipy.linalg import LinAlgError, eigh
 
 from coppernicus.engine.si.xsection import (
     ASYMMETRY_WARN,
+    ROLE_REFERENCE,
     ROLE_SIGNAL,
     TOUCH_MM,
     Conductor,
@@ -420,7 +421,7 @@ def _reference_reaches_a_side_wall(section: CrossSection) -> bool:
     0.033 % more than shown, by the half-plane model; not measured)."""
     box = section.box
     for c in section.conductors:
-        if c.role == ROLE_SIGNAL:
+        if c.role != ROLE_REFERENCE:            # signal and floating copper are no reference
             continue
         poly, lines = _copper(c)
         geom = shapely.union_all([poly, *lines])
@@ -572,8 +573,9 @@ def enlarged(section: CrossSection, factor: float = BOX_FACTOR) -> CrossSection:
     """The domain check's cut: the box's clearance to the signal copper multiplied by ``factor`` on
     every side (the box scaled about the signal copper's bounding box); reference copper reaching the
     old box's walls continued straight to the new walls; dielectric bands crossing or reaching the old
-    top/bottom wall continued to the new one, bands outside the old box dropped; signal copper
-    unchanged."""
+    top/bottom wall continued to the new one, bands outside the old box dropped; signal and floating
+    copper unchanged (both lie inside the box); conformal coats kept (their regions follow the copper
+    and the new box when solved)."""
     if not (math.isfinite(factor) and factor > 1):
         raise ValueError(f"the enlargement factor must be > 1, not {factor!r}")
     old = section.box
@@ -588,9 +590,10 @@ def enlarged(section: CrossSection, factor: float = BOX_FACTOR) -> CrossSection:
     sx0, sz0, sx1, sz1 = signal.bounds
     new = DomainBox(sx0 - factor * (sx0 - old.x0_mm), sx1 + factor * (old.x1_mm - sx1),
                     sz0 - factor * (sz0 - old.z0_mm), sz1 + factor * (old.z1_mm - sz1))
-    conductors = tuple(c if c.role == ROLE_SIGNAL else _continued(c, old, new) for c in section.conductors)
+    conductors = tuple(_continued(c, old, new) if c.role == ROLE_REFERENCE else c for c in section.conductors)
     bands = tuple(b for b in (_continued_band(d, old, new) for d in section.dielectrics) if b is not None)
-    return CrossSection(conductors, bands, new)
+    # every other field (the conformal coats: derived from the copper when solved) carries over
+    return replace(section, conductors=conductors, dielectrics=bands, box=new)
 
 
 # ---- impedances -------------------------------------------------------------------------------------------
