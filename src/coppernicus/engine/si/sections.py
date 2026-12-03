@@ -294,15 +294,17 @@ class Cut:
         """The cut as Task 0.3a's input: the line first ("signal"), each neighbour net a signal
         conductor of the matrix ("neighbour:NET"), each reference net a reference
         ("reference:NET"), the bands; ``box`` by default the window across and, up and down, the
-        copper and bands plus half the window's width (Task 1.5 sizes the box). Raises ValueError
-        on floating copper (0.3a has no charge-neutral conductor yet, Task 1.5) and on neighbour
-        copper cut by the window's edge (:meth:`clipped`; 0.3a's signal conductors lie strictly
-        inside the box, and a neighbour truncated at the window would be silent physics)."""
+        copper and bands plus half the window's width. Rectangles only, no mask: the production
+        builder is :func:`coppernicus.engine.si.extract.cut_cross_section` (Task 1.5: etch, mask,
+        floating copper, copper held at the window). Raises ValueError on floating copper (this
+        helper has no charge-neutral conductor) and on neighbour copper cut by the window's edge
+        (:meth:`clipped`; 0.3a's signal conductors lie strictly inside the box, and a neighbour
+        truncated at the window would be silent physics)."""
         floating = [c for c in self.copper if c.role == ROLE_FLOATING]
         if floating:
             where = floating[0].layer or "a barrel"
-            raise ValueError(f"the cut holds floating (net-less) copper on {where}: "
-                             "the cross-section solver has no charge-neutral conductor yet (Task 1.5)")
+            raise ValueError(f"the cut holds floating (net-less) copper on {where}: this helper has no "
+                             "charge-neutral conductor (extract.cut_cross_section has, Task 1.5)")
         cut_off = sorted({c.net for c in self.clipped() if c.role == ROLE_NEIGHBOUR})
         if cut_off:
             raise ValueError(f"neighbour copper of {', '.join(cut_off)} reaches the coupling window's edge "
@@ -1809,8 +1811,8 @@ def _section_issues(sections, walks, graph: NetGraph, copper: _Copper, cluster,
         floating = [c for c in cut.copper if c.role == ROLE_FLOATING]
         if floating:
             issues.append(SectionIssue(FLOATING, f"section {s.index}: net-less (floating) copper in its "
-                                       "cut; the cross-section solver has no charge-neutral conductor yet "
-                                       "(Task 1.5)",
+                                       "cut (the extractor solves it as a charge-neutral conductor, Task "
+                                       "1.5)",
                                        s.index, ()))
         if s.no_reference:
             where = f"section {s.index} ({s.start_mm:.6f} to {s.end_mm:.6f} mm, "
