@@ -47,6 +47,7 @@ SOLVE_TOO_LARGE = "solve_too_large"      # its estimate exceeds this machine's m
 CANCELLED = "cancelled"
 # SI (0.6): a channel the extraction refuses before anything is solved (service/si.py)
 SI_NOT_CONFIRMED = "si_not_confirmed"      # a reference net or series-part value not confirmed
+SI_VALUE_CHANGED = "si_value_changed"      # a confirmed series part whose board Value changed since
 SI_CHANNEL_INVALID = "si_channel_invalid"  # a pin, part, net or layer the channel cannot have
 SI_CHANNEL_BLOCKED = "si_channel_blocked"  # the proposal's errors or ambiguities (copper, paths)
 INTERNAL_ERROR = "internal_error"

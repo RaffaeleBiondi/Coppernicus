@@ -66,14 +66,16 @@ def _library(tmp_path: Path, files=(("fpga.ibs", IBS), ("fpga.pkg", PKG))) -> Pa
 
 
 def _full_si() -> SiProject:
-    """Every key of the section away from its default."""
+    """Every key of the section away from its default (M1 fix wave, review S M7: the copper etch and
+    the Z0 limits too, the two keys M1 added)."""
     return SiProject(
         materials=SiMaterials(
             dielectrics=[SiDielectric(("F.Cu", "In1.Cu"), epsilon_r=4.2, loss_tangent=0.018,
                                       source="laminate data sheet"),
                          SiDielectric(("In2.Cu", "B.Cu"), loss_tangent=0.0)],
             solder_mask=SiSolderMask(epsilon_r=3.5, source="mask data sheet"),
-            copper=SiCopper(resistivity_ohm_m=1.72e-8, tempco_per_k=0.0039, source="fab")),
+            copper=SiCopper(resistivity_ohm_m=1.72e-8, tempco_per_k=0.0039, source="fab",
+                            etch_top_width_reduction_mm_per_mm=0.7)),
         models=[SiModel("fpga", IbisFileRef("fpga.ibs", SHA_IBS), component="FPGA",
                         package_pkg=IbisFileRef("fpga.pkg", SHA_PKG), package_model="fpga_pkg"),
                 SiModel("adc", IbisFileRef("fpga.ibs", SHA_IBS), package_model="adc_pkg")],
@@ -99,7 +101,8 @@ def _full_si() -> SiProject:
                 observe=["U9.4", "R7.1"],
                 stimulus=SiStimulus("clock", frequency_hz=2.5e7, duty=0.4, periods=3, delay_s=1e-9,
                                     stop_s=2e-7),
-                limits=SiLimits(0.5, 0.4, 0.1, 0.1, 5e-9, 2e-9, 1e-10, 3e-9, 4e-9),
+                limits=SiLimits(0.5, 0.4, 0.1, 0.1, 5e-9, 2e-9, 1e-10, 3e-9, 4e-9, z0_min_ohm=45.0,
+                                z0_max_ohm=55.0),
                 sweep=SiSweep(corners=("typ", "max"), series_r_ohm={"R7": [0.0, 22.0, 33.0]},
                               buffers=["LVCMOS33_SLOW_8MA", "LVCMOS33_FAST_12MA"],
                               c_load_f=[0.0, 5e-12])),
@@ -108,6 +111,7 @@ def _full_si() -> SiProject:
                           r_out_ohm=25.0, v_high_v=3.3, edge_10_90_s=1e-9, v_low_v=0.1, c_comp_f=2e-12)),
                       receivers=[SiReceiver("U9.5", c_in_f=0.0)],
                       stimulus=SiStimulus("prbs", order=9, seed=5, bit_count=100, ui_s=1e-9),
+                      limits=SiLimits(z0_max_ohm=60.0),
                       sweep=SiSweep(c_load_f=[1e-12])),
             SiChannel("DATA1", driver=SiDriver("U3.A2", simple=SiSimpleDriver(10.0, 1.8, 2e-10)),
                       stimulus=SiStimulus("step", stop_s=1e-8)),
@@ -119,7 +123,9 @@ def _full_si() -> SiProject:
         stackup_variants=[SiStackupVariant("low_k", SiMaterials(
                               dielectrics=[SiDielectric(("F.Cu", "In1.Cu"), epsilon_r=3.8)])),
                           SiStackupVariant("hot_copper", SiMaterials(
-                              copper=SiCopper(resistivity_ohm_m=1.8e-8)))],
+                              copper=SiCopper(resistivity_ohm_m=1.8e-8))),
+                          SiStackupVariant("rectangles", SiMaterials(
+                              copper=SiCopper(etch_top_width_reduction_mm_per_mm=0.0)))],
         options=SiOptions(extraction_error_pct=0.25, waveform_error_pct_of_swing=0.5, window_mm=4.0,
                           copper_temp_c=85.0, timestep_factor=0.5))
 
@@ -166,7 +172,8 @@ def test_the_saved_section_reads_as_the_spec_sketch(tmp_path):
                          "source": "laminate data sheet"},
                         {"between": ["In2.Cu", "B.Cu"], "loss_tangent": 0.0}],
         "solder_mask": {"epsilon_r": 3.5, "source": "mask data sheet"},
-        "copper": {"resistivity_ohm_m": 1.72e-8, "tempco_per_k": 0.0039, "source": "fab"}}
+        "copper": {"resistivity_ohm_m": 1.72e-8, "tempco_per_k": 0.0039, "source": "fab",
+                   "etch": {"top_width_reduction_mm_per_mm": 0.7}}}
     assert si["models"][0] == {"name": "fpga", "ibis": {"library": "fpga.ibs", "sha256": SHA_IBS},
                                "component": "FPGA",
                                "package": {"pkg": {"library": "fpga.pkg", "sha256": SHA_PKG},
@@ -176,6 +183,9 @@ def test_the_saved_section_reads_as_the_spec_sketch(tmp_path):
     ch = si["channels"][0]
     assert list(ch) == ["name", "nets", "series_parts", "shunt_parts", "reference_nets", "driver",
                         "receivers", "observe", "stimulus", "limits", "sweep"]
+    assert ch["limits"]["z0_min_ohm"] == 45.0 and ch["limits"]["z0_max_ohm"] == 55.0
+    assert si["stackup_variants"][2] == {"name": "rectangles",
+                                         "copper": {"etch": {"top_width_reduction_mm_per_mm": 0.0}}}
     assert ch["series_parts"]["R7"] == {"resistance_ohm": 33.0, "from_value": "33R", "confirmed": True}
     assert ch["series_parts"]["R8"] == {"resistance_ohm": 0.0, "from_value": "0", "confirmed": True}
     assert ch["series_parts"]["C3"] == {"from_value": "DNP"}     # pending: no value, not confirmed
@@ -195,7 +205,7 @@ def test_the_saved_section_reads_as_the_spec_sketch(tmp_path):
                                               "edge_10_90_s": 1e-9, "c_comp_f": 2e-12}},
         "receivers": [{"pin": "U9.5", "simple": {"c_in_f": 0.0}}],
         "stimulus": {"kind": "prbs", "order": 9, "seed": 5, "bits": 100, "ui_s": 1e-9},
-        "sweep": {"c_load_f": [1e-12]}}
+        "limits": {"z0_max_ohm": 60.0}, "sweep": {"c_load_f": [1e-12]}}
     assert si["options"] == {"extraction_error_pct": 0.25, "waveform_error_pct_of_swing": 0.5,
                              "window_mm": 4.0, "copper_temp_c": 85.0, "timestep_factor": 0.5}
 

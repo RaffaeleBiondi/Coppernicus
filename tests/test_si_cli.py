@@ -14,6 +14,7 @@ a fail; Z0 is judged with its estimate band; a blocked channel blocks only itsel
 from __future__ import annotations
 
 import ast
+import csv
 import json
 import math
 import os
@@ -24,9 +25,11 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from shapely.geometry import box
 
 from coppernicus import cli
 from coppernicus import signal_integrity as SI
+from coppernicus.engine import EngineError
 from coppernicus.engine import synthetic as S
 from coppernicus.engine.si.extract import ExtractorSettings
 from coppernicus.project import Project, ProjectError
@@ -556,9 +559,14 @@ def test_an_unconfirmed_reference_on_a_layer_the_channel_does_not_use_is_a_warni
     (ch,) = doc["channels"]
     assert any("GND on F.Cu" in w and "not used" in w for w in ch["warnings"])
     assert ch["reference_nets"] == {"In1.Cu": ["GND"], "F.Cu": []}
+    # M1 fix wave (review S I1): an unconfirmed net must be on the board too, so +3V3 is on this one,
+    # its plane 50 mm away (outside the window): "no copper of it within the window" is measured
     flat = [{"net": "GND", "confirmed": True}, {"net": "+3V3"}]
-    doc = _extract(_project(tmp_path, S.microstrip_board, [_channel(refs=flat)], name="flat"))
-    assert any("+3V3" in w and "not used" in w for w in doc["channels"][0]["warnings"])
+    (tmp_path / "flat").mkdir()
+    board = lambda: _planes_board("GND", "GND", far="+3V3")                       # noqa: E731
+    doc = _extract(_project(tmp_path / "flat", board, [_channel(refs=flat)], name="flat"))
+    warnings = doc["channels"][0]["warnings"]
+    assert any("+3V3" in w and "not used" in w and "no copper of it" in w for w in warnings)
 
 
 def test_a_blocked_channel_blocks_only_itself_and_the_others_run(tmp_path, capsys):
@@ -951,3 +959,261 @@ def test_the_si_example_board_proposes_its_channel():
     entry = saved["si"]["channels"][0]
     assert entry["series_parts"]["R1"]["resistance_ohm"] == doc["series_parts"][0]["resistance_ohm"]
     assert math.isclose(doc["references"][1]["nets"][0]["overlap_length_mm"], 39.0, rel_tol=1e-9)
+
+
+# ---------------------------------------------------------------------- M1 fix wave (review S)
+
+def _planes_board(net1="GND", net2="GND", far=None):
+    """U1.1 (0, 0) -> 0.35 mm F.Cu track SIG -> U2.1 (40, 0), a plane of ``net1`` on In1.Cu and one
+    of ``net2`` on In2.Cu under the whole line (the review's probe board); ``far``: a net whose
+    plane on B.Cu lies 50 mm away, outside any window."""
+    b = S.SyntheticBoard("planes", S.si_stackup())
+    b.square_pad("U1", "1", "SIG", 0, 0, 0.6, value="DRIVER")
+    b.square_pad("U2", "1", "SIG", 40, 0, 0.6, value="RECEIVER")
+    b.track("SIG", S.F, 0.35, (0, 0), (40, 0))
+    b.zone(net1, S.IN1, box(-5, -5, 45, 5))
+    b.zone(net2, S.IN2, box(-5, -5, 45, 5))
+    if far:
+        b.zone(far, S.B, box(-5, 50, 45, 60))
+    return b.snapshot()
+
+
+def _series_board(value="33R", shunt=None):
+    """``S.series_r_board`` with R1's Value ``value``; ``shunt``: the Value of a shunt R2 from SIG_B
+    (on the track at x = 30 mm) to GND."""
+    g, b = S.SeriesR, S.SyntheticBoard("series", S.si_stackup())
+    a, c = g.NETS
+    b.square_pad("U1", "1", a, 0.0, 0.0, g.PAD, value="DRIVER")
+    for pin, net, x in (("1", a, g.R_X[0]), ("2", c, g.R_X[1])):
+        b.square_pad("R1", pin, net, x, 0.0, g.R_PAD, value=value, lib_id=g.LIB_ID)
+    b.square_pad("U2", "1", c, g.X1, 0.0, g.PAD, value="RECEIVER")
+    b.track(a, S.F, g.W, (0.0, 0.0), (g.R_X[0], 0.0))
+    b.track(c, S.F, g.W, (g.R_X[1], 0.0), (g.X1, 0.0))
+    if shunt is not None:
+        b.square_pad("R2", "1", c, 30.0, 0.0, g.R_PAD, value=shunt, lib_id=g.LIB_ID)
+        b.square_pad("R2", "2", "GND", 30.0, 1.0, g.R_PAD, value=shunt, lib_id=g.LIB_ID)
+    b.zone("GND", S.IN1, box(*g.PLANE))
+    return b.snapshot()
+
+
+# I1: the used-layer rule sees every net the channel's reference_nets names, whatever its name
+
+@pytest.mark.parametrize("net", ["GND", "SHLD"])
+@pytest.mark.parametrize("case", ["unconfirmed entry", "no entry"])
+def test_a_reference_net_of_any_name_unconfirmed_on_a_used_layer_blocks(tmp_path, net, case):
+    """Review S I1 (probe_refs2): planes of one net on In1.Cu and In2.Cu under the whole line, the
+    net confirmed on In2.Cu only. The In1.Cu plane, 0.2 mm under the line, is its reference: an
+    unconfirmed entry there, or none, blocks whatever the net is called (SHLD is no ground or power
+    name to KiPI's classify_nets)."""
+    refs = {"In2.Cu": [{"net": net, "confirmed": True}]}
+    if case == "unconfirmed entry":
+        refs["In1.Cu"] = [{"net": net}]
+    path = _project(tmp_path, lambda: _planes_board(net, net), [_channel(refs=refs, z0=Z0_OK)])
+    with pytest.raises(ServiceError) as e:
+        _extract(path)
+    assert e.value.code == "si_not_confirmed" and f"{net} on In1.Cu" in e.value.message
+    assert ("not entered" if case == "no entry" else "is not confirmed") in e.value.message
+
+
+def test_an_unconfirmed_reference_net_not_on_the_board_is_invalid(tmp_path):
+    """Review S I1: an unconfirmed reference net must exist on the board too (as a confirmed one)."""
+    refs = [{"net": "GND", "confirmed": True}, {"net": "NOPE"}]
+    with pytest.raises(ServiceError) as e:
+        _extract(_project(tmp_path, S.microstrip_board, [_channel(refs=refs)]))
+    assert e.value.code == "si_channel_invalid" and "NOPE" in e.value.message
+
+
+def test_a_named_net_beyond_the_window_is_said_to_have_no_copper_there(tmp_path):
+    """Review S I1 (a guard, green before the fix too): the 'not used' warning is a measurement for
+    any name: SHLD's plane lies 50 mm away on B.Cu, outside the window."""
+    gnd = [{"net": "GND", "confirmed": True}]
+    refs = {"In1.Cu": gnd, "In2.Cu": gnd, "B.Cu": [{"net": "SHLD"}]}
+    doc = _extract(_project(tmp_path, lambda: _planes_board("GND", "GND", far="SHLD"), [_channel(refs=refs)]))
+    (w,) = [w for w in doc["channels"][0]["warnings"] if "SHLD" in w]
+    assert "SHLD on B.Cu" in w and "not used" in w and "no copper of it on B.Cu" in w
+
+
+# I2: an invalid reference, or an engine error, in one channel blocks only that channel
+
+@pytest.mark.parametrize("board,own", [(S.microstrip_board, "SIG"), (S.series_r_board, "SIG_A")])
+def test_a_reference_net_that_is_one_of_the_channels_nets_blocks_only_that_channel(tmp_path, board, own):
+    """Review S I2 (probe_iso): BAD names one of its own nets as a reference (the line's, or the
+    other net of a series-terminated channel): BAD is invalid, named; A runs and is written."""
+    series = R1_33 if board is S.series_r_board else None
+    bad = {"In1.Cu": [{"net": "GND", "confirmed": True}], "F.Cu": [{"net": own, "confirmed": True}]}
+    channels = [_channel(name="A", series=series, z0=Z0_OK), _channel(name="BAD", refs=bad, series=series)]
+    doc = _extract(_project(tmp_path, board, channels))
+    a, b = doc["channels"]
+    assert doc["verdict"] == "error" and a["verdict"] == "pass" and Path(a["csv_file"]).exists()
+    assert b["name"] == "BAD" and b["error"]["code"] == "si_channel_invalid" and own in b["error"]["message"]
+
+
+def _failing(monkeypatch, name, what="_extract"):
+    real = getattr(service, what)
+
+    def fake(board, plan, *args, **kw):
+        if plan.name == name:
+            raise EngineError("the cut could not be meshed")
+        return real(board, plan, *args, **kw)
+    monkeypatch.setattr(service, what, fake)
+
+
+def test_an_engine_error_in_one_channel_is_its_error_entry_and_the_others_run(tmp_path, monkeypatch, capsys):
+    """Review S I2: an EngineError while one channel is solved is that channel's error entry
+    (solve_failed, the channel named), the others are extracted and written; exit 2."""
+    _failing(monkeypatch, "B")
+    channels = [_channel(name="A", z0=Z0_OK), _channel(name="B", z0=Z0_OK)]
+    path = _project(tmp_path, S.microstrip_board, channels)
+    doc = _extract(path)
+    a, b = doc["channels"]
+    assert doc["verdict"] == "error" and a["verdict"] == "pass" and Path(a["csv_file"]).exists()
+    assert b["verdict"] == "error" and b["error"]["code"] == "solve_failed"
+    assert b["error"]["message"].startswith("B: ") and "meshed" in b["error"]["message"]
+    assert b["error"]["hint"]
+    assert Path(doc["summary_file"]).exists() and not _unit_problems(doc)
+    code, cli_doc = _run(tmp_path, capsys, path, "cli")
+    assert code == 2 and cli_doc["channels"][1]["error"]["code"] == "solve_failed"
+
+
+def test_an_engine_error_in_one_channels_estimate_is_its_error_entry(tmp_path, monkeypatch):
+    _failing(monkeypatch, "B", "_estimate")
+    path = _project(tmp_path, S.microstrip_board, [_channel(name="A"), _channel(name="B")])
+    est = service.si_extract_estimate(path)
+    a, b = est["channels"]
+    assert a["channel"] == "A" and a["distinct_cuts"] >= 1 and "error" not in a
+    assert b["channel"] == "B" and b["error"]["code"] == "solve_failed"
+    assert b["error"]["message"].startswith("B: ")
+    doc = _extract(path)                                   # si_extract estimates per channel too
+    assert [c["verdict"] for c in doc["channels"]] == ["not_judged", "error"]
+
+
+def test_when_every_channel_fails_one_error_names_them_and_nothing_is_written(tmp_path, monkeypatch):
+    _failing(monkeypatch, "A")
+    path = _project(tmp_path, S.microstrip_board, [_channel(name="A")])
+    with pytest.raises(ServiceError) as e:
+        _extract(path)
+    assert e.value.code == "solve_failed" and "A: " in e.value.message and "meshed" in e.value.message
+    assert not (tmp_path / "out").exists() or not list((tmp_path / "out").iterdir())
+
+
+# I3: a confirmed series value whose board Value changed since its confirmation blocks
+
+def test_a_series_value_whose_board_value_changed_since_confirmation_blocks(tmp_path):
+    """Review S I3 (probe_value): R1 confirmed at 33 ohm from Value 33R; the board's Value is now
+    220R. A confirmation of 33R is not one of 220R (D7): the channel blocks, both Values named."""
+    path = _project(tmp_path, lambda: _series_board("220R"), [_channel(series=R1_33, z0=Z0_OK)])
+    with pytest.raises(ServiceError) as e:
+        _extract(path)
+    assert e.value.code == "si_value_changed"
+    assert "R1" in e.value.message and "220R" in e.value.message and "33R" in e.value.message
+    assert "from_value" in e.value.hint and "confirm" in e.value.hint
+
+
+def test_the_document_shows_the_boards_value_next_to_the_confirmed_one(tmp_path):
+    doc = _extract(_project(tmp_path, S.series_r_board, [_channel(series=R1_33)]))
+    (part,) = doc["channels"][0]["series_parts"]
+    assert part["from_value"] == "33R" and part["board_value"] == "33R"
+
+
+def test_a_shunt_value_whose_board_value_changed_is_a_warning(tmp_path):
+    """Review S I3: the same for a confirmed shunt part, as a warning in M1 (shunt parts are not
+    used by the extraction)."""
+    shunt = {"R2": {"resistance_ohm": 50.0, "from_value": "50R", "confirmed": True}}
+    ch = _channel(series=R1_33)
+    ch["shunt_parts"] = shunt
+    doc = _extract(_project(tmp_path, lambda: _series_board("33R", shunt="49R9"), [ch]))
+    (w,) = [w for w in doc["channels"][0]["warnings"] if "R2" in w and "49R9" in w]
+    assert "50R" in w
+
+
+# I4: channel names equal once made file names get files of their own
+
+def test_channel_names_equal_as_file_names_get_files_of_their_own(tmp_path):
+    """Review S I4 (probe_names): CLK+ and CLKP are both CLKP as a file name, clk and CLK are one
+    file on a case-insensitive file system: each channel gets its own CSV and PNG, holding its own
+    data, the name derived over the project's channels in order (the same with --channel)."""
+    channels = [_channel(name="CLK+", z0=Z0_OK), _channel(name="CLKP", z0=(50.5, 51.5)),
+                _channel(name="CLK", z0=Z0_OK), _channel(name="clk", z0=(50.5, 51.5)),
+                _channel(name="CLKP_2", z0=Z0_OK)]
+    path = _project(tmp_path, S.microstrip_board, channels)
+    doc = _extract(path)
+    files = [(Path(c["csv_file"]), Path(c["png_file"])) for c in doc["channels"]]
+    names = [p.name.lower() for pair in files for p in pair]
+    assert len(set(names)) == len(names), names
+    for c, (csv_path, png_path) in zip(doc["channels"], files):
+        rows = list(csv.DictReader(csv_path.open(encoding="utf-8")))
+        judged = {r["verdict"] for r in rows if r["kind"] == "segment"} - {SI.SHORT, SI.ELECTRICALLY_SHORT}
+        assert judged == {c["verdict"]}, c["name"]
+        assert png_path.exists()
+    assert files[0][0].name == "p.coppernicus_CLKP_si.csv"
+    alone = _extract(path, channels=["CLKP"], out_dir=tmp_path / "alone")
+    assert Path(alone["channels"][0]["csv_file"]).name == files[1][0].name
+    assert any("CLKP" in w and files[1][0].stem in w for w in doc["warnings"])
+
+
+# I5: the exit codes in --help are the fix round's
+
+def test_si_extract_help_states_the_fix_round_exit_codes(capsys):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["si", "extract", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "0 every judged section's Z0 band inside the channel's limits (or no Z0 limit set" in text
+    assert "1 a section's band outside them" in text and "3 a section with a limit not judged" in text
+    assert "2 an error or a blocked channel" in text and "precedence 2, 1, 3, 0" in text
+    assert "never a fail" in text and "a segment above it" not in text
+
+
+# Minors
+
+def test_propose_on_a_board_without_a_stackup_says_the_window_is_from_made_up_thicknesses(tmp_path):
+    """Review S M1: si extract refuses such a board; si propose warns, naming --window-mm."""
+    board = _kicad_microstrip(tmp_path / "k.kicad_pcb", stackup=False)
+    doc = service.si_propose_channel(board, driver="U1.1")
+    (issue,) = [i for i in doc["issues"] if i["kind"] == "no_stackup"]
+    assert issue["severity"] == "warning" and "--window-mm" in issue["message"]
+    assert "Physical Stackup" in issue["message"] and "made-up" in issue["message"]
+    doc = service.si_propose_channel(board, driver="U1.1", window_mm=2.0)
+    (issue,) = [i for i in doc["issues"] if i["kind"] == "no_stackup"]
+    assert "made-up" not in issue["message"] and "si extract" in issue["message"]
+    ok = service.si_propose_channel(_kicad_microstrip(tmp_path / "s.kicad_pcb"), driver="U1.1")
+    assert not [i for i in ok["issues"] if i["kind"] == "no_stackup"]
+
+
+def test_the_scope_of_the_headline_extraction_error_is_stated(tmp_path):
+    """Review S M2: extraction_err_pct is the largest estimate of the sections within or above the
+    target only; the accuracy block's source and the assumptions say so."""
+    doc = _extract(_project(tmp_path, S.microstrip_board, [_channel()]))
+    source = doc["channels"][0]["accuracy"]["source"]
+    assert "extraction_err_pct" in source and "short stretches" in source
+    assert any("extraction_err_pct" in a and "short stretches" in a for a in doc["assumptions"])
+
+
+def test_a_pi_copper_thickness_what_if_is_said_not_to_apply_to_si(tmp_path):
+    """Review S M3: settings.copper_thickness_mm is a PI what-if: a warning says SI does not use it."""
+    path = _project(tmp_path, S.microstrip_board, [_channel()])
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["settings"] = {"copper_thickness_mm": {"F.Cu": 0.07}}
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    doc = _extract(path)
+    assert any("copper_thickness_mm" in w and "not applied to SI" in w for w in doc["warnings"])
+    plain = _extract(_project(tmp_path, S.microstrip_board, [_channel()], name="plain"))
+    assert not any("copper_thickness_mm" in w for w in plain["warnings"])
+
+
+def test_an_out_folder_that_is_a_file_is_an_input_error_before_anything_is_solved(tmp_path, capsys):
+    """Review S M4: --out naming an existing file: invalid_input with a hint, nothing solved."""
+    path = _project(tmp_path, S.microstrip_board, [_channel()])
+    afile = tmp_path / "afile"
+    afile.write_text("")
+    heard = []
+    with pytest.raises(ServiceError) as e:
+        _extract(path, out_dir=afile, said=lambda name, est: heard.append(name))
+    assert e.value.code == "invalid_input" and "afile" in e.value.message and e.value.hint
+    assert heard == []
+    code, out = _cli(["si", "extract", str(path), "--workers", "1", "--out", str(afile), "--json"], capsys)
+    assert code == 2 and json.loads(out)["error"]["code"] == "invalid_input"
+
+
+def test_the_z0_limit_keys_are_defined_once():
+    """Review S M6: project.SI_Z0_LIMIT_KEYS is the one definition."""
+    assert not hasattr(SI, "Z0_LIMIT_KEYS")

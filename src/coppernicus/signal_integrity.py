@@ -78,7 +78,6 @@ EXCLUDED = (SHORT, ELECTRICALLY_SHORT)
 #: 299 792 458 m/s, about 0.58 ps: electrically short for edges of 100 ps and slower (a stretch
 #: reflects at most 2 tau / t_r of the swing whatever its impedance, about 1.2 % at 100 ps).
 SHORT_STRETCH_MM = 0.1
-Z0_LIMIT_KEYS = ("z0_min_ohm", "z0_max_ohm")
 TOUCH_MM = 1e-6                    # markers this close across a branch joint are one
 RULE = ("Judged: each section's Z0 with its estimated extraction error (the band Z0 +- estimate) against "
         "the channel's limits z0_min_ohm / z0_max_ohm: inside passes, outside fails, across a limit or "
@@ -248,7 +247,10 @@ def channel_accuracy(ch: SiChannelResult) -> Dict[str, Any]:
         "region_length_mm": sum(r["end_mm"] - r["start_mm"] for leg in ch.legs for r in leg.regions),
         "short_stretch_mm": ch.short_stretch_mm,
         "short_stretches": short,
-        "source": "the extractor's ChannelExtraction.accuracy() of each leg, summed; the rest split by class",
+        "source": ("the extractor's ChannelExtraction.accuracy() of each leg, summed; the rest split by "
+                   "class. extraction_err_pct is the largest estimate among the sections within or above the "
+                   "target only: short stretches (each listed with its own estimate in short_stretches) and "
+                   "sections without a reliable estimate are not in it"),
     }
     _percentages(out)
     out["text"] = _accuracy_text(out, len(short))
@@ -463,7 +465,8 @@ def channel_doc(ch: SiChannelResult, files: Tuple[str, str] = ("", "")) -> Dict[
         "z0_limits": {"z0_min_ohm": ch.z0_min_ohm, "z0_max_ohm": ch.z0_max_ohm},
         "nets": list(ch.nets), "driver": ch.driver, "receivers": list(ch.receivers),
         "series_parts": [{"ref": p.ref, "nets": list(p.nets), "pins": list(p.pins),
-                          "from_value": p.from_value, "resistance_ohm": p.resistance_ohm,
+                          "from_value": p.from_value, "board_value": p.board_value,
+                          "resistance_ohm": p.resistance_ohm,
                           "capacitance_f": p.capacitance_f, "inductance_h": p.inductance_h}
                          for p in ch.series_parts],
         "reference_nets": ({k: list(v) for k, v in refs.items()} if isinstance(refs, dict) else list(refs)),
@@ -599,7 +602,10 @@ def si_text(doc: Dict[str, Any]) -> List[str]:
         else:
             lines.append(f"  Reference nets: {', '.join(refs)} (every layer)")
         for p in ch["series_parts"]:
-            lines.append(f"  Series part {p['ref']}: {_part_value(p)} (Value {p['from_value'] or '-'}), "
+            board, conf = p.get("board_value", ""), p["from_value"]
+            value = (f"Value {conf or '-'}" if not board or board == conf
+                     else f"Value {board} on the board, confirmed from {conf or 'no from_value'}")
+            lines.append(f"  Series part {p['ref']}: {_part_value(p)} ({value}), "
                          f"{p['nets'][0]}–{p['nets'][1]}")
         for r in ch["routes"]:
             hops = []
