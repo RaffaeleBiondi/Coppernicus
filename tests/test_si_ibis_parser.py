@@ -759,13 +759,14 @@ PRIVATE = os.environ.get("COPPERNICUS_PRIVATE_IBIS")
 def test_private_vendor_files_parse():
     """Counts only: no vendor name, value or path is printed."""
     folder = Path(PRIVATE)
-    files = sorted([*folder.glob("*.ibs"), *folder.glob("*.pkg")])
+    files = sorted(p for p in folder.rglob("*") if p.suffix.lower() in (".ibs", ".pkg"))  # subfolders too
     assert files, "no .ibs/.pkg in the private folder"
     n_models = n_ok = n_unsupported = n_pkg = 0
     unsupported_kinds = collections.Counter()
     diag_kinds = collections.Counter()
     failures = collections.Counter()
-    largest = max((p for p in files if p.suffix == ".ibs"), key=lambda p: p.stat().st_size, default=None)
+    ibs_files = [p for p in files if p.suffix.lower() == ".ibs"]
+    largest = max(ibs_files, key=lambda p: p.stat().st_size, default=None)
     for p in files:
         try:
             f = ibis_parser.parse_ibis_file(p, on_error="collect")
