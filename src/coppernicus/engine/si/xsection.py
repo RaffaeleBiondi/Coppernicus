@@ -301,6 +301,26 @@ class MeshStats:
 
 
 @dataclass(frozen=True, eq=False)
+class SurfaceCharge:
+    """The vacuum solve's charge on the conductor surfaces, node by node (an additive accessor, Task 2.8:
+    the skin-effect estimate of :mod:`coppernicus.engine.si.loss` reads it). Per mesh node on a
+    conductor or on the box: ``owner`` its index in ``conductor_names`` (the section's conductors in
+    their order, the box last, :data:`BOX_NAME`); ``xz_mm``; ``dual_length_mm`` the length of surface
+    it stands for, half of each mesh-boundary edge it ends (0 on zero-thickness copper, a segment,
+    whose two faces the mesh does not separate); ``charge_f_per_m`` (nodes × N) its charge per unit
+    length with signal conductor j at 1 V and the other signals at 0 V, floating copper neutral, in
+    vacuum: the residual q = K0·Φ0 that C0 sums per conductor (F/m, C/m per volt). Column j's signal is
+    ``conductor_names[excitation_conductor[j]]``. q / dual length approximates the surface charge
+    density (a P1 residual is the density weighted by the node's hat function)."""
+    conductor_names: Tuple[str, ...]
+    excitation_conductor: Tuple[int, ...]
+    owner: np.ndarray
+    xz_mm: np.ndarray
+    dual_length_mm: np.ndarray
+    charge_f_per_m: np.ndarray
+
+
+@dataclass(frozen=True, eq=False)
 class CrossSectionResult:
     """Per-unit-length matrices in SI (F/m, H/m), signal conductors in ``names`` order.
 
@@ -310,7 +330,9 @@ class CrossSectionResult:
     each reference of ``reference_names`` (the box last); ``c0_to_reference_f_per_m`` the same in vacuum.
     ``charge_balance_rel``: the largest net charge of an excitation over its C_ii (Gauss's check, ~0).
     ``floating_names``: the floating conductors (eliminated, not in the matrices);
-    ``floating_potential_v`` (F × N): their potentials with signal j at 1 V (with the dielectrics)."""
+    ``floating_potential_v`` (F × N): their potentials with signal j at 1 V (with the dielectrics).
+    ``vacuum_surface``: the vacuum solve's charge node by node on the copper and the box
+    (:class:`SurfaceCharge`)."""
     names: Tuple[str, ...]
     nets: Tuple[Optional[str], ...]
     c_f_per_m: np.ndarray
@@ -330,6 +352,7 @@ class CrossSectionResult:
     c0_to_reference_f_per_m: Optional[np.ndarray] = None
     floating_names: Tuple[str, ...] = ()
     floating_potential_v: Optional[np.ndarray] = None
+    vacuum_surface: Optional[SurfaceCharge] = None   # the vacuum charge on the surfaces (loss)
 
 
 # ---- validation and geometry ----------------------------------------------------------------------------
@@ -761,6 +784,32 @@ def _field_edge_mm(pts: np.ndarray, tris: np.ndarray, ke: np.ndarray, eps: np.nd
     return float(np.sum(energy * longest) / np.sum(energy))
 
 
+def _surface_charge(pts: np.ndarray, tris: np.ndarray, node: np.ndarray, q0: np.ndarray,
+                    section: CrossSection, signals: Sequence[int]) -> SurfaceCharge:
+    """:class:`SurfaceCharge` from the per-node vacuum residual ``q0`` (n, N): the nodes on a conductor
+    or the box, each with half the length of every mesh-boundary edge (an edge of one triangle) it ends."""
+    edges = np.sort(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1)
+    keys = edges[:, 0].astype(np.int64) * len(pts) + edges[:, 1]
+    uniq, count = np.unique(keys, return_counts=True)
+    boundary = uniq[count == 1]
+    a, b = boundary // len(pts), boundary % len(pts)
+    half = 0.5 * np.linalg.norm(pts[a] - pts[b], axis=1)
+    dual = np.zeros(len(pts))
+    np.add.at(dual, a, half)
+    np.add.at(dual, b, half)
+    on = np.flatnonzero(node >= 0)
+
+    def frozen(x: np.ndarray) -> np.ndarray:
+        x = np.array(x, dtype=float if x.dtype.kind == "f" else np.int64)
+        x.setflags(write=False)
+        return x
+
+    return SurfaceCharge(conductor_names=tuple(c.name for c in section.conductors) + (BOX_NAME,),
+                         excitation_conductor=tuple(int(i) for i in signals), owner=frozen(node[on]),
+                         xz_mm=frozen(pts[on]), dual_length_mm=frozen(dual[on]),
+                         charge_f_per_m=frozen(q0[on]))
+
+
 def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> CrossSectionResult:
     """Maxwell C, C0, L and C_tanδ (per metre) of the signal conductors of ``section`` (floating
     conductors eliminated, conformal coats meshed: see the module docstring).
@@ -809,7 +858,8 @@ def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> Cro
         phi_d = _potentials(k_d, free, fixed, phi_fixed)
         phi_0 = _potentials(k_0, free, fixed, phi_fixed)
     q_d = member @ np.asarray(k_d @ phi_d)                          # (groups, N): charge per conductor
-    q_0 = member @ np.asarray(k_0 @ phi_0)
+    q0_nodes = np.asarray(k_0 @ phi_0)                              # (n, N): the vacuum residual per node
+    q_0 = member @ q0_nodes
     c, c0 = q_d[:n_s], q_0[:n_s]
     c_tand = phi_d.T @ np.asarray(k_t @ phi_d)
     field_edge = _field_edge_mm(pts, tris, ke, epsilon_0 * er, phi_d)
@@ -847,7 +897,8 @@ def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> Cro
         assumptions=ASSUMPTIONS + tuple(extra) + tuple(f"mesh: {n}" for n in notes),
         warnings=tuple(warnings), c0_to_reference_f_per_m=-q_0[n_s:].T,
         floating_names=tuple(section.conductors[i].name for i in prep.floating),
-        floating_potential_v=v_float)
+        floating_potential_v=v_float,
+        vacuum_surface=_surface_charge(pts, tris, node, q0_nodes, section, prep.signals))
 
 
 def resolved(section: CrossSection, settings: MeshSettings = MeshSettings()) -> MeshSettings:

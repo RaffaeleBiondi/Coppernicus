@@ -17,48 +17,80 @@ out is estimated at one frequency, the stimulus knee f_k = 0.35/t_r (spec D5; t_
 0.35 ≈ ln 9/(2π) = 0.3497 is the -3 dB bandwidth of a first-order response with that rise time:
 t_r = τ ln 9 and f_3dB = 1/(2πτ), derived here), per section:
 
-- Skin depth δ = √(ρ/(π f_k μ0)) (copper non-magnetic, μr = 1, declared). Source: D. M. Pozar,
-  Microwave Engineering, 4th ed., Wiley 2012, ch. 1, sec. 1.7 "Plane wave propagation in a good
-  conductor", δ_s = √(2/(ωμσ)) and the surface resistance R_s = 1/(σδ_s) = ωμδ_s/2 (UNVERIFIED: from
-  memory, not checked against the book).
-- Conductor: Wheeler's incremental-inductance rule (H. A. Wheeler, "Formulas for the skin effect",
-  Proc. IRE 30 (9), 1942, pp. 412-424; also Pozar, ch. 2, sec. 2.7 "Lossy transmission lines", "The
-  Wheeler incremental inductance rule"; both UNVERIFIED: from memory): a good conductor's surface
+- Skin depth δ = √(ρ/(π f_k μ0)) (copper non-magnetic, μr = 1, declared) and surface resistance
+  R_s = ρ/δ = √(π f_k μ0 ρ). Source: D. M. Pozar, Microwave Engineering, 4th ed., Wiley 2012, ch. 1,
+  sec. 1.7 "Plane wave propagation in a good conductor", δ_s = √(2/(ωμσ)) and R_s = 1/(σδ_s) = ωμδ_s/2
+  (UNVERIFIED: from memory, not checked against the book).
+- Conductor: the perturbation (power-loss) method on the extraction's own vacuum solve (Pozar, ch. 2,
+  sec. 2.7 "Lossy transmission lines", "The perturbation method for calculating attenuation";
+  UNVERIFIED: from memory). A good conductor under a surface current J_s dissipates (R_s/2)|J_s|² per
+  unit area, so with the lossless line's fields R' = R_s ∮|J_s|² dl / |I|². For TEM, and for quasi-TEM
+  (non-magnetic media: the magnetic field is the vacuum solve's), H = ẑ × E / η0 at a perfect
+  conductor, so |J_s| = |H_t| = E_n/η0 = c·ρ_s (ρ_s = ε0 E_n; Pozar, ch. 3, sec. 3.1, TEM waves;
+  UNVERIFIED) and I = c·Q: R' = R_s Σ ρ_s² Δl / Q², c cancelling. ρ_s at a mesh node is its vacuum
+  residual q (the q = K0·Φ0 that C0 sums: :class:`~coppernicus.engine.si.xsection.SurfaceCharge`, an
+  additive accessor of the solver for this estimate) over the surface length l it stands for (half of
+  each mesh-boundary edge it ends), so ρ_s² Δl = q²/l. The excitation is a unit charge on the line and
+  zero net charge on the other signal conductors (potentials C0⁻¹ e0 on each mesh level): the current
+  excitation of L00 = μ0ε0 (C0⁻¹)00, behind Z0 and Wheeler's rule. The return current therefore splits
+  across the reference copper as the return charge does: each reference carries −q_ref/Q of the line's
+  current, distributed along it as ρ_s (the high-frequency, inductive split, crowding under the line;
+  at DC the return spreads by conductance instead, a regime this estimate does not cover); neighbours
+  and floating copper carry no net current but their induced surface currents, whose loss R' counts;
+  the domain box (an artificial wall at 0 V) is counted as copper with the same R_s and its share is
+  reported (:class:`ConductorLoss`; the box ×2 check measures how much R' depends on it). R' is the
+  whole circuit's (the line and its returns), R_dc the line's: their difference is what the transient
+  leaves out. No solve beyond the extraction: the factor S = Σ q²/l / Q² (1/m) is geometric, R' = R_s·S
+  at every f_k and temperature (:class:`SkinFactor`, :func:`skin_factor`), and the cut's extraction
+  (:func:`coppernicus.engine.si.extract.extract_cut`) keeps it with its cached result.
+- Its error, as the extractor's for C (Task 0.3b): Richardson over the mesh levels with S's own order,
+  plus the truncation from the extraction's box ×2 (and ×4) checks under the extractor's tail rules.
+  The order (derived here): at a convex copper corner of angle θ the field fills the angle 2π − θ,
+  ρ_s ~ r^(π/(2π − θ) − 1) (square-integrable for θ > 0), and the corner's cell errs by
+  ~h^(θ/(2π − θ)): 1/3 at a rectangle's corner, lower at an etched trapezoid's acute base. So S's
+  order range is [p_c, 2], p_c = :func:`corner_order` (the sharpest convex copper corner off the box
+  wall; 2 for smooth copper, the P1 ceiling): p_c is the declared order, a measured order is floored at
+  p_c/2 (the extractor's floor is half its range's low end) and clipped at 2, and the level floor
+  applies when the order is not trusted (the extractor's rules). S is one total over terms that need
+  not converge alike: on a 0.3 × 0.035 mm microstrip (default mesh) the line's terms fall with
+  refinement (observed order 0.55) and the plane's rise (1.6), and the total's observed 0.29 is that
+  mixture, not the corner order (p_c = 1/3). The total's lower order gives the larger correction: each
+  term with its own order would give S 0.8 % higher, inside the 1.7 % estimate. The per-conductor terms
+  are extrapolated with the total's order (there about 1 % off: the line's low, the plane's high). The
+  perfect-conductor ρ_s is integrated into the corners, where the true current is bounded within ~δ (a
+  higher-order correction in δ, not modelled).
+- Cross-check (``cross_check=True``, two more extractions): Wheeler's incremental-inductance rule (H. A.
+  Wheeler, "Formulas for the skin effect", Proc. IRE 30 (9), 1942, pp. 412-424; Pozar, ch. 2, sec. 2.7,
+  "The Wheeler incremental inductance rule"; both UNVERIFIED: from memory): a good conductor's surface
   impedance (1 + j)R_s equals that of a perfect conductor whose surface lies δ/2 deeper, so receding
-  every copper surface by δ/2 adds the internal inductance and R' = ω_k (L_receded − L). Here every
-  conductor of the cut (the line, its neighbours, the references, floating copper) is receded by δ/2
-  (:func:`receded`: mitre joins, so a rectangle stays a rectangle; the box wall is not copper, so
-  copper reaching it keeps reaching it and the domain check continues it in both cuts alike), and L is
-  the external inductance L = μ0ε0·C0⁻¹ of the same FEM with the same error control
-  (:func:`coppernicus.engine.si.xsection_accuracy.extract`), on the cut in vacuum (L depends on C0
-  only; dropping the dielectrics and coats keeps the two meshes alike: no vacuum sliver between a
-  receded trace and its substrate) and on one mesh size field for both cuts (resolved on the original).
-  R' takes each cut's finest-mesh L, L00 = (μ0ε0·C0⁻¹)00: the extraction's estimate is that mesh's
-  estimated error (its Richardson correction plus the truncation), while the two extrapolations, each
-  with its own measured order, put the mismatch of their corrections into the small difference.
-  Measured, self-convergence over the size fields ×1, ×½, ×¼ (Task 2.8 report): on Task 0.3a's coax
-  at f_k 1 GHz the finest-mesh R' changed by +0.18 % then −0.01 %, the extrapolated one by +5.6 %
-  then −0.52 %; on a microstrip (w 0.3, h 0.2, t 0.035 mm, f_k 350 MHz) by +0.054 %, +0.040 % and
-  +0.068 %, +0.074 %, the two within 0.03 % of each other. R' carries the propagated error
-  ω (e·L + e_r·L_r), e and e_r the two extractions' estimated errors added worst case (they are largely
-  common, the same box and size field, so the sum is conservative); it is "not reliable" when either
-  extraction's estimate is not reliable, or when that error reaches R' itself (the difference is not
-  resolved). The warning
-  uses R' plus its error (conservative). R' is the whole circuit's (the line and its return), R_dc
-  the line's: their difference is what the transient leaves out.
-- Wheeler's rule needs δ ≪ the copper thickness. The criterion (derived here): a slab of thickness T
-  with equal fields on both faces (a strip between its returns) carries J ∝ cosh(kx), k = (1 + j)/δ
-  (1-D diffusion in a good conductor), so its internal impedance per unit width is (ρk/2)·coth(kT/2)
-  and R_ac/R_dc = f(u) = Re[(1 + j)u·coth((1 + j)u)] = u (sinh 2u + sin 2u)/(cosh 2u − cos 2u), u =
-  T/(2δ); Wheeler's recession of both faces gives u (the thick-slab limit). f(u) = u first at u*, the
-  root of exp(−2u) = sin 2u + cos 2u (u* = 1.1421, :data:`SLAB_CROSSOVER_U`). Below it the slab
-  loses more than Wheeler says (Wheeler even falls below R_dc for u < 1); above it Wheeler is an upper
-  estimate within :data:`SLAB_MARGIN` (0.37 %: f/u − 1 oscillates with an amplitude ~2√2·e^(−2u)).
-  So the rule is applied when every copper part of the cut contains a disc of diameter
-  2u*·δ (:data:`WHEELER_MIN_THICKNESS_PER_DELTA` = 2.284 δ; the inscribed-disc test is an erosion);
-  otherwise, and for zero-thickness copper (segments, which cannot be receded), R' = R_dc and an
-  assumption says the conductor loss above DC is not estimated (in the slab model the excess left out
-  is below (u* − 1)·R_dc = 14 % of R_dc, f increasing from 1).
+  every copper surface by δ/2 (:func:`receded`: mitre joins; copper on the box wall keeps its wall
+  contact) gives R_W = ω_k (L_r − L), L and L_r the extrapolated L00 of the cut and of the receded cut,
+  both in vacuum on one size field (no vacuum sliver between a receded trace and its substrate), with
+  the error ω_k (e·L + e_r·L_r), e and e_r the two extractions' estimates (in vacuum C = C0: L's own).
+  Reported beside the primary only when both estimates are reliable and that error is below
+  :data:`CROSS_CHECK_MAX_ERROR_SHARE` = 10 % of R'. Why 10 %: a cross-check is there to catch a gross
+  error of the primary (a conductor or the return left out moves R' by tens of per cent: 17 % on the
+  coax), which a check of larger error cannot resolve; and 10 % of R' moves the warning's conductor
+  part by 10 %, at the threshold a tenth of its budget (spec A3's 1 % of swing). Wheeler's error grows
+  as √f_k relative to R' (an absolute ω·e·L against a difference ∝ √f_k): measured 63 % of R' on the
+  microstrip at 1 ns, 3 % on the coax at 1 MHz. The two methods agree to first order in δ; their
+  difference is second order in δ over the copper's radius of curvature (on a coax (δ/4)(1/a − 1/b)),
+  so a disagreement beyond both errors is a warning, not a correction.
+- The skin approximation (the perturbation method and Wheeler's rule alike) needs δ ≪ the copper
+  thickness. The criterion (derived here): a slab of thickness T with equal fields on both faces (a
+  strip between its returns) carries J ∝ cosh(kx), k = (1 + j)/δ (1-D diffusion in a good conductor),
+  so its internal impedance per unit width is (ρk/2)·coth(kT/2) and R_ac/R_dc = f(u) =
+  Re[(1 + j)u·coth((1 + j)u)] = u (sinh 2u + sin 2u)/(cosh 2u − cos 2u), u = T/(2δ); both methods give
+  u (the thick-slab limit: a surface current I/(2w) on each face). f(u) = u first at u*, the root of
+  exp(−2u) = sin 2u + cos 2u (u* = 1.1421, :data:`SLAB_CROSSOVER_U`). Below it the slab loses more than
+  u says (u even falls below R_dc for u < 1); above it u is an upper estimate within
+  :data:`SLAB_MARGIN` (0.37 %: f/u − 1 oscillates with an amplitude ~2√2·e^(−2u)). So the estimate is
+  made when every copper part of the cut contains a disc of diameter 2u*·δ
+  (:data:`SKIN_MIN_THICKNESS_PER_DELTA` = 2.284 δ; the inscribed-disc test is an erosion); otherwise,
+  and for zero-thickness copper (a segment: its two faces are not separated, and a knife edge's
+  ρ_s² ~ 1/r is not integrable), R' = R_dc and an assumption says the conductor loss above DC is not
+  estimated (in the slab model the excess left out is below (u* − 1)·R_dc = 14 % of R_dc, f increasing
+  from 1).
 - Dielectric: G = ω_k·C_tand (C_tand the energy-weighted Φᵀ K(ε tanδ) Φ of Task 0.3a, frequency-
   independent tanδ), and for a low-loss line α_d = G·Z0/2 (Pozar, ch. 2, sec. 2.7 "The low-loss
   line", α ≈ ½(R/Z0 + G·Z0); UNVERIFIED: from memory); in a homogeneous medium this is the TEM
@@ -69,15 +101,17 @@ t_r = τ ln 9 and f_3dB = 1/(2πτ), derived here), per section:
   with the dielectrics (extrapolated).
 - Unmodelled attenuation per section α_u = max(0, R' − R_dc)/(2 Z0) + α_d (the low-loss α = R/(2 Z0)
   for the part of R the transient leaves out), and per channel A_u = 1 − exp(−Σ α_u,k l_k), the share
-  of the edge amplitude at f_k lost and not modelled (:func:`channel_loss`). Warning when A_u (upper
-  end) exceeds the threshold = the project's waveform_error_pct_of_swing / 100 (part-2 Q10 ruling (a):
-  the same 1 % of swing budget as the timestep, spec A3): "results optimistic". Never a verdict change
-  (D5 REVISED).
+  of the edge amplitude at f_k lost and not modelled (:func:`channel_loss`). The warning compares the
+  upper end of A_u with the threshold = the project's waveform_error_pct_of_swing / 100 (part-2 Q10
+  ruling (a): the same 1 % of swing budget as the timestep, spec A3), every estimate at its error's
+  end (follow-up ruling 3): R' plus its error, Z0 low by the extraction's estimate e (α_c ∝ 1/Z0), α_d
+  high by 2e (the delay √(L C) within e, and tanδ_eff = C_tand/C, an energy-weighted mean of tanδ, exact
+  in one medium, taken within e too): "results optimistic". Never a verdict change (D5 REVISED).
 
-Not modelled, declared: copper surface roughness (it raises the conductor loss above Wheeler's smooth-
-copper value: the estimate is optimistic there), the spread of the edge's spectrum beyond f_k, the
-frequency dependence of εr and tanδ (the causal dielectric is the later milestone, D5 REVISED), and
-the return path's DC resistance (spec A2).
+Not modelled, declared: copper surface roughness (it raises the conductor loss above the smooth-copper
+value: the estimate is optimistic there), the spread of the edge's spectrum beyond f_k, the frequency
+dependence of εr and tanδ (the causal dielectric is the later milestone, D5 REVISED), and the return
+path's DC resistance (spec A2).
 """
 
 from __future__ import annotations
@@ -85,23 +119,42 @@ from __future__ import annotations
 import math
 import numbers
 from dataclasses import dataclass, replace
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import shapely
 from scipy.constants import mu_0
 from scipy.optimize import brentq, minimize_scalar
+from shapely.geometry.polygon import orient
 
 from coppernicus.engine.si.xsection import (
     ROLE_SIGNAL,
     TOUCH_MM,
     CrossSection,
+    CrossSectionResult,
     MeshSettings,
     PolygonShape,
     SegmentShape,
     resolved,
 )
-from coppernicus.engine.si.xsection_accuracy import ErrorControl, extract
+from coppernicus.engine.si.xsection_accuracy import (
+    BOX_FACTOR,
+    LEVEL_FLOOR_FACTOR,
+    LEVEL_RATIO,
+    MAX_FIELD_EDGE_RATIO,
+    ORDER_CEILING,
+    ORDER_DECLARED,
+    ORDER_FLOOR,
+    ORDER_MEASURED,
+    P1_ORDER_RANGE,
+    SAME_LEVEL_REL,
+    TRUNCATION_DECAY,
+    TRUNCATION_RESOLVED_PCT,
+    WEAK_REFERENCE_DECAY_RATIO,
+    ErrorControl,
+    Extraction,
+    extract,
+)
 
 #: mm² → m².
 _MM2_TO_M2 = 1e-6
@@ -140,30 +193,45 @@ SLAB_CROSSOVER_U = _crossover()
 SLAB_MARGIN = float(-minimize_scalar(lambda u: -(float(slab_resistance_ratio(u)) / u - 1.0),
                                      bounds=(7 * math.pi / 8, 11 * math.pi / 8), method="bounded",
                                      options={"xatol": 1e-12}).fun)
-#: Wheeler's rule is applied when every copper part contains a disc of this diameter, in skin depths.
-WHEELER_MIN_THICKNESS_PER_DELTA = 2.0 * SLAB_CROSSOVER_U
+#: The skin estimate is made when every copper part contains a disc of this diameter, in skin depths.
+SKIN_MIN_THICKNESS_PER_DELTA = 2.0 * SLAB_CROSSOVER_U
+#: Wheeler's cross-check is reported only when its error is below this share of R' (module docstring:
+#: a gross error of the primary is tens of per cent; 10 % of R' is a tenth of the warning's budget).
+CROSS_CHECK_MAX_ERROR_SHARE = 0.10
+#: A measured order of S is floored at this share of the corner order: the extractor's floor (0.5) over
+#: the low end of its order range (1).
+ORDER_FLOOR_SHARE = ORDER_FLOOR / P1_ORDER_RANGE[0]
 
 #: The assumptions of every estimate (numbers per section are in the fields).
 ASSUMPTIONS = (
     f"loss estimate at the stimulus knee f_k = {KNEE_FACTOR:g}/t_r only (spec D5; the -3 dB bandwidth of a "
     "first-order edge of 10-90 % rise time t_r); the edge's spectrum beyond f_k is not estimated",
-    "skin depth δ = √(ρ/(π f_k μ0)), copper non-magnetic (Pozar, Microwave Engineering, 4th ed., ch. 1, "
-    "sec. 1.7; UNVERIFIED)",
-    "conductor loss by Wheeler's incremental-inductance rule: every copper surface of the cut receded by δ/2 "
-    "(mitre joins; copper on the box wall keeps its wall contact), R' = ω_k (L_receded − L), L = μ0ε0·C0⁻¹ "
-    "of the same "
-    "FEM and error control on the cut in vacuum, one size field for both, each cut's finest mesh; R' is "
-    "the line's and its return's; its error is the two extraction estimates added (worst case) "
-    "(Wheeler, Proc. IRE 30 (1942) 412-424; Pozar ch. 2, sec. 2.7; UNVERIFIED)",
-    f"Wheeler's rule assumes δ ≪ the copper thickness: applied when every copper part holds a disc of "
-    f"{WHEELER_MIN_THICKNESS_PER_DELTA:.4g} δ (the slab whose exact loss first meets Wheeler's, derived in "
-    "engine/si/loss.py), else R' = R_dc",
+    "skin depth δ = √(ρ/(π f_k μ0)) and R_s = ρ/δ, copper non-magnetic (Pozar, Microwave Engineering, 4th "
+    "ed., ch. 1, sec. 1.7; UNVERIFIED)",
+    "conductor loss by the perturbation (power-loss) method on the extraction's vacuum solve: TEM surface "
+    "current J_s = c·ρ_s, R' = R_s Σ ρ_s² Δl / Q² over every conductor and the box, ρ_s = q/l the vacuum "
+    "residual of a mesh node over its surface length (Pozar ch. 2, sec. 2.7 and ch. 3, sec. 3.1; "
+    "UNVERIFIED); R' is the line's and its returns'",
+    "excitation: a unit charge on the line, zero net charge on the other signal conductors (L00's); the "
+    "return current splits across the reference copper as the vacuum return charge (the high-frequency "
+    "split, crowding under the line); neighbours and floating copper carry no net current, their induced "
+    "currents' loss is counted; the domain box is counted as copper with the same R_s",
+    "R' error as the extractor's for C: Richardson over the mesh levels with S = Σ q²/l / Q²'s own order "
+    "(declared: the sharpest convex copper corner's θ/(2π − θ), 1/3 for a rectangle; a measured order "
+    "floored at half of it and clipped at 2; the level floor when not trusted), plus the box ×2 "
+    "truncation; corners integrated with the perfect-conductor field (bounded within ~δ in reality)",
+    "flat copper: a round conductor's own curvature correction (δ/(2a) relative for a wire of radius a) is "
+    "outside the skin estimate (and Wheeler's rule); PCB cuts are rectangles and trapezoids",
+    f"the skin estimate assumes δ ≪ the copper thickness: made when every copper part holds a disc of "
+    f"{SKIN_MIN_THICKNESS_PER_DELTA:.4g} δ (the slab whose exact loss first meets the thick-slab value, "
+    "derived in engine/si/loss.py), else R' = R_dc",
     "copper surface roughness not modelled (it raises the conductor loss: the estimate is optimistic)",
     "dielectric attenuation α_d = ω_k C_tand Z0 / 2 (low-loss line, G = ω_k C_tand, energy-weighted, "
     "frequency-independent tanδ; Pozar ch. 2, sec. 2.7 and ch. 3, sec. 3.1; UNVERIFIED); Z0 = √(L00/C00) "
     "and C_tand,00 of the line with its neighbours present (extrapolated)",
     "unmodelled attenuation α_u = max(0, R' − R_dc)/(2 Z0) + α_d: the transient uses R_dc only and G = 0 "
-    "(spec D5 REVISED); an accuracy estimate, never a verdict change",
+    "(spec D5 REVISED); an accuracy estimate, never a verdict change; its upper end takes R' + its error, "
+    "Z0 low by the extraction's estimate e and α_d high by 2e (the delay and tanδ_eff each within e)",
     R_DC_ASSUMPTION,
 )
 
@@ -272,56 +340,274 @@ def receded(section: CrossSection, depth_mm: float) -> CrossSection:
     return replace(section, conductors=tuple(out))
 
 
-def wheeler_limit(section: CrossSection, skin_depth_mm: float) -> Optional[str]:
-    """Why Wheeler's rule does not apply to ``section`` at ``skin_depth_mm`` (None when it does): a
+def skin_limit(section: CrossSection, skin_depth_mm: float) -> Optional[str]:
+    """Why the skin estimate does not apply to ``section`` at ``skin_depth_mm`` (None when it does): a
     conductor with zero-thickness copper, or a copper part holding no disc of diameter
-    :data:`WHEELER_MIN_THICKNESS_PER_DELTA`·δ (module docstring; an erosion by half that diameter)."""
+    :data:`SKIN_MIN_THICKNESS_PER_DELTA`·δ (module docstring; an erosion by half that diameter)."""
     _check_section(section)
     delta = _positive("skin_depth_mm", skin_depth_mm)
-    half = 0.5 * WHEELER_MIN_THICKNESS_PER_DELTA * delta
+    half = 0.5 * SKIN_MIN_THICKNESS_PER_DELTA * delta
     for c in section.conductors:
         if any(isinstance(s, SegmentShape) for s in c.shapes):
-            return f"conductor {c.name!r} holds zero-thickness copper (a segment), which cannot be receded"
+            return (f"conductor {c.name!r} holds zero-thickness copper (a segment: its two faces are not "
+                    "separated and a knife edge's ρ_s² is not integrable)")
         for part in shapely.get_parts(_copper(c)):
             if shapely.buffer(part, -half).is_empty:
                 return (f"conductor {c.name!r} has copper thinner than "
-                        f"{WHEELER_MIN_THICKNESS_PER_DELTA:.4g} δ = {2e3 * half:.4g} µm "
+                        f"{SKIN_MIN_THICKNESS_PER_DELTA:.4g} δ = {2e3 * half:.4g} µm "
                         f"(δ {1e3 * delta:.4g} µm at f_k)")
     return None
+
+
+def corner_order(section: CrossSection) -> float:
+    """The lowest asymptotic order of S = Σ q²/l / Q² on ``section`` (module docstring): over the convex
+    corners of its copper (clipped to the box; a corner within the solver's touch distance of the box
+    wall is no corner of the field), θ/(2π − θ) of the sharpest, θ the copper's angle; at most
+    :data:`~coppernicus.engine.si.xsection_accuracy.ORDER_CEILING` (2, smooth copper)."""
+    _check_section(section)
+    b = section.box
+    box = shapely.box(b.x0_mm, b.z0_mm, b.x1_mm, b.z1_mm)
+    worst = ORDER_CEILING
+    for c in section.conductors:
+        polys = [shapely.Polygon(s.exterior_mm, list(s.holes_mm)) for s in c.shapes
+                 if isinstance(s, PolygonShape)]
+        if not polys:
+            continue
+        for part in shapely.get_parts(shapely.union_all(polys).intersection(box)):
+            if part.geom_type != "Polygon" or part.is_empty:
+                continue
+            part = orient(part, 1.0)        # exterior counter-clockwise, holes clockwise: copper on the left
+            for ring in (part.exterior, *part.interiors):
+                xy = np.asarray(ring.coords)[:-1]
+                d1, d2 = xy - np.roll(xy, 1, axis=0), np.roll(xy, -1, axis=0) - xy
+                turn = np.arctan2(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0], np.sum(d1 * d2, axis=1))
+                theta = math.pi - turn               # the copper's angle at the vertex
+                off_wall = shapely.distance(box.exterior, shapely.points(xy)) > TOUCH_MM
+                convex = (theta < math.pi) & off_wall
+                if np.any(convex):
+                    th = theta[convex]
+                    worst = min(worst, float(np.min(th / (2.0 * math.pi - th))))
+    return worst
+
+
+@dataclass(frozen=True)
+class CurrentPart:
+    """One conductor's part of the line's TEM current (the line first, the box last): ``current_share``
+    its share of the line's current (1 for the line; −q/Q of the vacuum solve for the others, the
+    return; 0 net on neighbours and floating copper, which still carry induced currents),
+    ``factor_per_m`` its Σ q²/l / Q² (1/m; extrapolated with the total's order, which a term's own
+    convergence may not share: the split is indicative to about 1 %, module docstring)."""
+    name: str
+    current_share: float
+    factor_per_m: float
+
+
+@dataclass(frozen=True)
+class SkinFactor:
+    """S = Σ q²/l / Q² (1/m) of a section's extraction: R' = R_s·S at every f_k (module docstring).
+
+    ``factor_per_m`` extrapolated (Richardson, ``order`` from ``order_source`` "measured" or
+    "declared", ``observed_order`` the raw one, None when not measured; ``corner_order`` the declared
+    order and twice the floor); ``levels_per_m`` per mesh level, coarsest first; ``box_per_m`` /
+    ``box_2_per_m`` the box ×2 / ×4 checks (on the 2h level's mesh; None: not done);
+    ``discretisation_error_pct`` + ``truncation_error_pct`` = :attr:`error_pct`; ``reliable``: the
+    order measured on distinct levels and not below the floor, the field region refining, the box
+    changes decaying; ``parts`` per conductor; ``warnings``."""
+    factor_per_m: float
+    levels_per_m: Tuple[float, ...]
+    box_per_m: float
+    box_2_per_m: Optional[float]
+    order: float
+    order_source: str
+    observed_order: Optional[float]
+    corner_order: float
+    discretisation_error_pct: float
+    truncation_error_pct: float
+    reliable: bool
+    parts: Tuple[CurrentPart, ...]
+    warnings: Tuple[str, ...]
+
+    @property
+    def error_pct(self) -> float:
+        return self.discretisation_error_pct + self.truncation_error_pct
+
+    def to_json(self) -> dict:
+        d = {k: getattr(self, k) for k in self.__dataclass_fields__}
+        d["parts"] = [[p.name, p.current_share, p.factor_per_m] for p in self.parts]
+        d["levels_per_m"], d["warnings"] = list(self.levels_per_m), list(self.warnings)
+        return d
+
+    @classmethod
+    def from_json(cls, d: dict) -> "SkinFactor":
+        d = dict(d)
+        d["parts"] = tuple(CurrentPart(str(n), float(c), float(f)) for n, c, f in d["parts"])
+        d["levels_per_m"], d["warnings"] = tuple(float(x) for x in d["levels_per_m"]), tuple(d["warnings"])
+        return cls(**d)
+
+
+def _level_factors(result: CrossSectionResult) -> Tuple[np.ndarray, np.ndarray, Tuple[str, ...], int]:
+    """Per conductor of one solve (the box last): Σ q²/l (1/m) and Σ q (C/m) for a unit charge on the
+    line (the first signal) and zero net charge on the other signals; the names; the line's index."""
+    surf = result.vacuum_surface
+    if surf is None:
+        raise ValueError("the solve carries no vacuum surface charge (xsection.SurfaceCharge)")
+    line = surf.excitation_conductor[0]
+    if surf.conductor_names[line] != result.names[0]:
+        raise ValueError("the surface charge's first excitation is not the line")
+    zero = surf.dual_length_mm <= 0.0
+    if np.any(zero):
+        k = int(surf.owner[np.flatnonzero(zero)[0]])
+        raise ValueError(f"conductor {surf.conductor_names[k]!r} holds zero-thickness copper: no surface "
+                         "charge density (its two faces are not separated)")
+    unit = np.zeros(len(result.names))
+    unit[0] = 1.0
+    q = surf.charge_f_per_m @ np.linalg.solve(np.asarray(result.c0_f_per_m, dtype=float), unit)
+    n = len(surf.conductor_names)
+    q_k = np.bincount(surf.owner, weights=q, minlength=n)
+    s_k = np.bincount(surf.owner, weights=q * q / (surf.dual_length_mm * 1e-3), minlength=n) / q_k[line] ** 2
+    return s_k, q_k / q_k[line], surf.conductor_names, line
+
+
+def _richardson_scalar(values: Sequence[float], *, floor: float, declared: float):
+    """The extractor's Richardson rules (xsection_accuracy.richardson) for one positive scalar with its
+    own order range [floor, ORDER_CEILING] and declared order: (extrapolated, order, source, measured,
+    correction %, level changes %, reliable, warnings)."""
+    v = [float(x) for x in values]
+    changes = tuple(100.0 * abs(v[k + 1] - v[k]) / abs(v[k + 1]) for k in range(len(v) - 1))
+    measured, order, source, reliable = None, declared, ORDER_DECLARED, False
+    warnings: List[str] = []
+    if any(d <= 100.0 * SAME_LEVEL_REL for d in changes):
+        warnings.append(f"mesh levels give the same S: no measured order; the declared {declared:.3g} is "
+                        "used")
+    elif len(v) == 3:
+        d1, d2 = v[1] - v[0], v[2] - v[1]
+        if d1 * d2 > 0 and abs(d2) < abs(d1):
+            measured = math.log(d1 / d2) / math.log(LEVEL_RATIO)
+            order, source = min(max(measured, floor), ORDER_CEILING), ORDER_MEASURED
+            reliable = measured >= floor
+            if measured < floor:
+                warnings.append(f"measured order {measured:.3g} below the floor {floor:.3g} (half the corner "
+                                "order; pre-asymptotic mesh levels): floored, no reliable error estimate")
+            elif measured > ORDER_CEILING:
+                warnings.append(f"measured order {measured:.3g} above {ORDER_CEILING:g}: clipped")
+        else:
+            warnings.append(f"mesh levels not monotone and convergent (S {v[0]:.6g}, {v[1]:.6g}, {v[2]:.6g} "
+                            f"1/m): no measured order, no reliable error estimate; the declared order "
+                            f"{declared:.3g} (the corner order) is used on the two finest levels")
+    else:
+        warnings.append(f"two mesh levels: the order is declared ({declared:.3g}, the corner order), not "
+                        "measured: no reliable error estimate")
+    ext = v[-1] + (v[-1] - v[-2]) / (LEVEL_RATIO ** order - 1.0)
+    return ext, order, source, measured, 100.0 * abs(ext - v[-1]) / abs(ext), changes, reliable, warnings
+
+
+def _truncation_pct(s_2h: float, s_box: float, s_box_2: Optional[float]) -> Tuple[float, bool, List[str]]:
+    """The extractor's truncation rules on S's box changes (xsection_accuracy.extract): (truncation %,
+    weak, warnings)."""
+    d1 = 100.0 * abs(s_box - s_2h) / abs(s_2h)
+    dipole = 1.0 / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY)
+    if s_box_2 is None:
+        notes = [] if d1 <= TRUNCATION_RESOLVED_PCT else [
+            f"the box ×{BOX_FACTOR:g} change of S ({d1:.3g} %) is resolved but its decay was not measured "
+            "(no second doubling: the extraction's own change was at the noise level): a dipole tail assumed"]
+        return d1 * dipole, False, notes
+    d2 = 100.0 * abs(s_box_2 - s_box) / abs(s_box)
+    if d1 + d2 <= TRUNCATION_RESOLVED_PCT:
+        return d1 + d2 * dipole, False, []
+    ratio = d2 / d1 if d1 > 0.0 else math.inf
+    if ratio >= WEAK_REFERENCE_DECAY_RATIO:
+        return d1 + d2, True, [f"the box changes of S decay by only {ratio:.3g} per doubling ({d1:.3g} %, "
+                               f"then {d2:.3g} %): no reliable truncation estimate (the measured changes "
+                               "only)"]
+    return d1 + d2 / (1.0 - ratio), False, []
+
+
+def skin_factor(section: CrossSection, extraction: Extraction) -> SkinFactor:
+    """S = Σ q²/l / Q² of ``extraction`` (:func:`~coppernicus.engine.si.xsection_accuracy.extract` of
+    ``section``) from its mesh levels' and box checks' vacuum surface charge, with its error (module
+    docstring). No solve. Raises ValueError for zero-thickness copper or solves without the surface
+    charge."""
+    levels = extraction.levels
+    per = [_level_factors(r) for r in levels]
+    names, line = per[-1][2], per[-1][3]
+    totals = [float(np.sum(f[0])) for f in per]
+    p_c = corner_order(section)
+    ext, order, source, measured, corr, changes, reliable, warnings = _richardson_scalar(
+        totals, floor=ORDER_FLOOR_SHARE * p_c, declared=p_c)
+    fine, coarse = per[-1][0], per[-2][0]
+    parts_s = fine + (fine - coarse) / (LEVEL_RATIO ** order - 1.0)
+    edges = (levels[-2].mesh.field_edge_mm, levels[-1].mesh.field_edge_mm)
+    if None not in edges and edges[1] / edges[0] > MAX_FIELD_EDGE_RATIO:
+        reliable = False
+        warnings.append(f"the mesh where the field is barely refines (field-energy-weighted edge "
+                        f"{edges[0]:.4g} → {edges[1]:.4g} mm): the order is not trusted, the level floor "
+                        "applied")
+    trusted = reliable and source == ORDER_MEASURED and order == measured
+    disc = corr if trusted else max(corr, LEVEL_FLOOR_FACTOR * max(changes))
+    s_box = float(np.sum(_level_factors(extraction.box_check)[0]))
+    s_box_2 = (None if extraction.box_check_2 is None
+               else float(np.sum(_level_factors(extraction.box_check_2)[0])))
+    trunc, weak, notes = _truncation_pct(totals[-2], s_box, s_box_2)
+    warnings += notes
+    reliable = reliable and not weak
+    order_of = [line] + [k for k in range(len(names)) if k != line]
+    shares = per[-1][1]
+    parts = tuple(CurrentPart(names[k], 1.0 if k == line else float(-shares[k]), float(parts_s[k]))
+                  for k in order_of)
+    return SkinFactor(factor_per_m=float(ext), levels_per_m=tuple(totals), box_per_m=s_box,
+                      box_2_per_m=s_box_2, order=float(order), order_source=source,
+                      observed_order=None if measured is None else float(measured), corner_order=p_c,
+                      discretisation_error_pct=float(disc), truncation_error_pct=float(trunc),
+                      reliable=bool(reliable), parts=parts, warnings=tuple(warnings))
 
 
 # ---- the estimate ------------------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
+class ConductorLoss:
+    """One conductor's part of R' (the line first, the box last): ``current_share`` its share of the
+    line's current (:class:`CurrentPart`), ``r_ohm_per_m`` its term R_s·Σ q²/l / Q² (ohm/m)."""
+    name: str
+    current_share: float
+    r_ohm_per_m: float
+
+
+@dataclass(frozen=True)
 class LossEstimate:
     """The loss of one section the transient does not model, at f_k (module docstring).
 
-    ``f_k_hz`` = 0.35/``t_r_s``; ``temp_c``, ``rho_ohm_m`` (ρ at it), ``skin_depth_m``;
-    ``r_dc_ohm_per_m`` (the line's, modelled); ``r_ac_ohm_per_m`` Wheeler's R' (the line's and its
-    return's; = R_dc when not estimated), ``r_ac_error_ohm_per_m`` its propagated error (0 when not
-    estimated), ``r_ac_estimated`` (False: δ comparable to the copper, see the assumptions),
-    ``r_ac_reliable`` (None when not estimated; False: an extraction estimate not reliable or the error
-    reaching R'); ``l_h_per_m`` / ``l_receded_h_per_m`` the two finest-mesh L00 in vacuum and their
-    estimated errors ``l_error_pct`` / ``l_receded_error_pct`` (None when not estimated); ``z0_ohm`` =
-    √(L00/C00), ``c_tand_f_per_m`` = C_tand,00, ``effective_loss_tangent`` = C_tand,00/C00,
-    ``extraction_error_pct`` the extraction's estimate for Z0 (``extraction_reliable``); the
-    attenuations in Np/m: ``alpha_c_np_per_m`` = max(0, R' − R_dc)/(2 Z0) and its ``_upper`` (R' + its
-    error), ``alpha_d_np_per_m`` = ω C_tand Z0/2, ``alpha_u_np_per_m`` = α_c + α_d and its ``_upper``."""
+    ``f_k_hz`` = 0.35/``t_r_s``; ``temp_c``, ``rho_ohm_m`` (ρ at it), ``skin_depth_m``,
+    ``surface_resistance_ohm`` (R_s = ρ/δ); ``r_dc_ohm_per_m`` (the line's, modelled);
+    ``r_ac_ohm_per_m`` the perturbational R' (the line's and its returns'; = R_dc when not estimated),
+    ``r_ac_error_ohm_per_m`` its estimated error (0 when not estimated), ``r_ac_estimated`` (False: δ
+    comparable to the copper, see the assumptions), ``r_ac_reliable`` (None when not estimated; False:
+    the error estimate is not a bound, see the warnings); ``r_ac_line_ohm_per_m`` /
+    ``r_ac_return_ohm_per_m`` the line's own term and the rest's, ``current_split`` per conductor,
+    ``skin`` the geometric factor with its error (None / () when not estimated);
+    ``wheeler_r_ohm_per_m`` / ``wheeler_error_ohm_per_m`` Wheeler's cross-check, None unless run and
+    reported (its error below :data:`CROSS_CHECK_MAX_ERROR_SHARE` of R'); ``z0_ohm`` = √(L00/C00),
+    ``c_tand_f_per_m`` = C_tand,00, ``effective_loss_tangent`` = C_tand,00/C00, ``extraction_error_pct``
+    the extraction's estimate for Z0 and the delay (``extraction_reliable``); the attenuations in Np/m:
+    ``alpha_c_np_per_m`` = max(0, R' − R_dc)/(2 Z0), ``alpha_d_np_per_m`` = ω C_tand Z0/2,
+    ``alpha_u_np_per_m`` their sum, and each ``_upper`` (every estimate at its error's end)."""
     f_k_hz: float
     t_r_s: float
     temp_c: float
     rho_ohm_m: float
     skin_depth_m: float
+    surface_resistance_ohm: float
     r_dc_ohm_per_m: float
     r_ac_ohm_per_m: float
     r_ac_error_ohm_per_m: float
     r_ac_estimated: bool
     r_ac_reliable: Optional[bool]
-    l_h_per_m: Optional[float]
-    l_receded_h_per_m: Optional[float]
-    l_error_pct: Optional[float]
-    l_receded_error_pct: Optional[float]
+    r_ac_line_ohm_per_m: Optional[float]
+    r_ac_return_ohm_per_m: Optional[float]
+    current_split: Tuple[ConductorLoss, ...]
+    skin: Optional[SkinFactor]
+    wheeler_r_ohm_per_m: Optional[float]
+    wheeler_error_ohm_per_m: Optional[float]
     z0_ohm: float
     c_tand_f_per_m: float
     effective_loss_tangent: float
@@ -330,27 +616,83 @@ class LossEstimate:
     alpha_c_np_per_m: float
     alpha_c_upper_np_per_m: float
     alpha_d_np_per_m: float
+    alpha_d_upper_np_per_m: float
     alpha_u_np_per_m: float
     alpha_u_upper_np_per_m: float
     assumptions: Tuple[str, ...]
     warnings: Tuple[str, ...]
 
 
-def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float,
-                  settings: Optional[MeshSettings] = None,
-                  control: Optional[ErrorControl] = None) -> LossEstimate:
+def _source(section: CrossSection, extraction, settings: Optional[MeshSettings],
+            control: Optional[ErrorControl]) -> Tuple[object, bool, float, bool, Callable[[], SkinFactor]]:
+    """(the extraction, the line has no reference, the extraction's estimate %, reliable, the skin factor
+    on demand) from ``extraction``: None (extract ``section`` once), an
+    :class:`~coppernicus.engine.si.xsection_accuracy.Extraction` or a
+    :class:`~coppernicus.engine.si.extract.CutExtraction` of ``section``."""
+    from coppernicus.engine.si.extract import CutExtraction  # extract imports this module
+
+    if extraction is None:
+        extraction = extract(section, resolved(section, MeshSettings() if settings is None else settings),
+                             control)
+    signals = tuple(c.name for c in section.conductors if c.role == ROLE_SIGNAL)
+    if isinstance(extraction, Extraction):
+        ext = extraction
+        line_no_ref = ext.names[0] in ext.no_reference
+        estimate, reliable = float(ext.error_estimate_pct), bool(ext.estimate_reliable)
+
+        def skin() -> SkinFactor:
+            return skin_factor(section, ext)
+    elif isinstance(extraction, CutExtraction):
+        cut = extraction
+        line_no_ref = bool(cut.no_reference)
+        estimate, reliable = float(cut.estimate_pct), bool(cut.estimate_reliable)
+
+        def skin() -> SkinFactor:
+            if cut.skin is None:
+                raise ValueError("the cut's extraction carries no skin factor (its copper has no surface "
+                                 "charge density): no conductor loss estimate")
+            return cut.skin
+    else:
+        raise ValueError(f"extraction must be an xsection_accuracy.Extraction or an extract.CutExtraction of "
+                         f"the section, not {type(extraction).__name__}")
+    if tuple(extraction.names) != signals:
+        raise ValueError(f"the extraction's signal conductors {tuple(extraction.names)} are not the "
+                         f"section's {signals}: not this section's extraction")
+    return extraction, line_no_ref, estimate, reliable, skin
+
+
+def _wheeler(section: CrossSection, omega: float, delta_mm: float, settings: Optional[MeshSettings],
+             control: Optional[ErrorControl]) -> Tuple[float, float, bool]:
+    """Wheeler's R_W = ω (L_r − L) of the extrapolated L00 in vacuum, its error ω (e L + e_r L_r), and
+    whether both extractions' estimates are reliable (module docstring; two extractions)."""
+    mesh = resolved(section, MeshSettings() if settings is None else settings)
+    vacuum = replace(section, dielectrics=(), coats=())
+    x0 = extract(vacuum, mesh, control)
+    x1 = extract(receded(vacuum, 0.5 * delta_mm), mesh, control)
+    l0, l1 = float(x0.l_h_per_m[0, 0]), float(x1.l_h_per_m[0, 0])
+    err = omega * (x0.error_estimate_pct * l0 + x1.error_estimate_pct * l1) / 100.0
+    return omega * (l1 - l0), err, bool(x0.estimate_reliable and x1.estimate_reliable)
+
+
+def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float, extraction=None,
+                  settings: Optional[MeshSettings] = None, control: Optional[ErrorControl] = None,
+                  cross_check: bool = False) -> LossEstimate:
     """The loss of ``section`` (a :class:`~coppernicus.engine.si.xsection.CrossSection`, the line its first
     signal conductor) that the transient does not model, at f_k = 0.35/``t_r_s`` (module docstring).
     ``stackup``: the board's :class:`~coppernicus.engine.si.stackup.SiStackup` (ρ at ``temp_c`` degC from
-    ``copper_resistivity_at``; the dielectrics come with the section); ``settings`` / ``control``: the mesh
-    and the error control of every extraction (None: their defaults; the mesh is resolved once, on the
-    section, and used for all three extractions: with the dielectrics, and the two vacuum cuts of
-    Wheeler's rule).
+    ``copper_resistivity_at``; the dielectrics come with the section). ``extraction``: the section's
+    extraction, reused (no solve): an :class:`~coppernicus.engine.si.xsection_accuracy.Extraction`, or
+    the cut's :class:`~coppernicus.engine.si.extract.CutExtraction` (``section`` then
+    ``extract.cut_cross_section(cut, settings).section``); None: the section is extracted once with
+    ``settings`` / ``control`` (None: their defaults). ``cross_check``: also run Wheeler's rule (two
+    more extractions in vacuum, on ``settings`` / ``control``; pass the extractor's), reported only
+    when its error is below :data:`CROSS_CHECK_MAX_ERROR_SHARE` of R'.
 
     Raises ValueError for a non-positive or non-finite ``t_r_s``, a non-finite ``temp_c``, a resistivity
-    at ``temp_c`` that is not positive, a line with no copper area, or a line with no reference (no Z0; a
-    neighbour with none only makes the extraction's estimate not reliable, said in the warnings);
-    the extraction's errors as :func:`~coppernicus.engine.si.xsection_accuracy.extract` raises them."""
+    at ``temp_c`` that is not positive, a line with no copper area, a line with no reference (no Z0; a
+    neighbour with none only makes the extraction's estimate not reliable, said in the warnings), or an
+    ``extraction`` that is not one of this section's; the extraction's errors as
+    :func:`~coppernicus.engine.si.xsection_accuracy.extract` raises them."""
     _check_section(section)
     f_k = knee_frequency_hz(t_r_s)
     if not (isinstance(temp_c, numbers.Real) and math.isfinite(temp_c)):
@@ -361,11 +703,11 @@ def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float
                          "linear temperature model does not reach that temperature")
     omega = 2.0 * math.pi * f_k
     delta = skin_depth_m(rho, f_k)
+    rs = rho / delta
     r_dc = r_dc_ohm_per_m(section, rho)
-    mesh = resolved(section, MeshSettings() if settings is None else settings)
 
-    ext = extract(section, mesh, control)
-    if ext.names[0] in ext.no_reference:
+    ext, line_no_ref, e_pct, ext_reliable, skin_of = _source(section, extraction, settings, control)
+    if line_no_ref:
         raise ValueError(f"the line {ext.names[0]!r} has no reference: no Z0, no loss estimate")
     l00, c00 = float(ext.l_h_per_m[0, 0]), float(ext.c_f_per_m[0, 0])
     ct00 = float(ext.c_tand_f_per_m[0, 0])
@@ -381,45 +723,74 @@ def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float
                            f"α {tempco.value:g} /K from the {tempco.source}; citations in the stackup's "
                            "assumptions)")
     warnings: List[str] = []
-    if not ext.estimate_reliable:
-        warnings.append(f"the extraction's error estimate ({ext.error_estimate_pct:.3g} %) is not reliable: "
-                        "Z0 and α_d carry an unknown error")
-    limit = wheeler_limit(section, delta * 1e3)
+    if not ext_reliable:
+        warnings.append(f"the extraction's error estimate ({e_pct:.3g} %) is not reliable: Z0 and α_d carry "
+                        "an unknown error")
+    limit = skin_limit(section, delta * 1e3)
+    skin: Optional[SkinFactor] = None
+    split: Tuple[ConductorLoss, ...] = ()
+    r_line = r_return = w_r = w_err = None
     if limit is not None:
-        assumptions.append(f"the conductor loss above DC is not estimated (R' = R_dc): {limit}; Wheeler's "
-                           "rule needs δ ≪ the copper (the slab model leaves out less than "
+        assumptions.append(f"the conductor loss above DC is not estimated (R' = R_dc): {limit}; the skin "
+                           "estimate needs δ ≪ the copper (the slab model leaves out less than "
                            f"{SLAB_CROSSOVER_U - 1:.3g} × R_dc there)")
         r_ac, r_err, reliable = r_dc, 0.0, None
-        l0 = l1 = e0 = e1 = None
     else:
-        vacuum = replace(section, dielectrics=(), coats=())
-        x0 = extract(vacuum, mesh, control)
-        x1 = extract(receded(vacuum, 0.5 * delta * 1e3), mesh, control)
-        l0, l1 = float(x0.levels[-1].l_h_per_m[0, 0]), float(x1.levels[-1].l_h_per_m[0, 0])
-        e0, e1 = x0.error_estimate_pct, x1.error_estimate_pct
-        r_ac = omega * (l1 - l0)
-        r_err = omega * (e0 * l0 + e1 * l1) / 100.0
-        resolved_diff = r_err < r_ac
-        reliable = x0.estimate_reliable and x1.estimate_reliable and resolved_diff
+        skin = skin_of()
+        r_ac = rs * skin.factor_per_m
+        r_err = r_ac * skin.error_pct / 100.0
+        split = tuple(ConductorLoss(p.name, p.current_share, rs * p.factor_per_m) for p in skin.parts)
+        r_line = split[0].r_ohm_per_m
+        r_return = rs * sum(p.factor_per_m for p in skin.parts[1:])
+        reliable = skin.reliable and r_err < r_ac
+        observed = "not measured" if skin.observed_order is None else f"{skin.observed_order:.3g}"
+        levels = ", ".join(f"{x:.6g}" for x in skin.levels_per_m)
+        assumptions.append(
+            f"R' = R_s·S, S {skin.factor_per_m:.6g} 1/m (mesh levels {levels}; order observed {observed}, "
+            f"used {skin.order:.3g} ({skin.order_source}), corner order {skin.corner_order:.3g}); error "
+            f"{skin.error_pct:.3g} % (discretisation {skin.discretisation_error_pct:.3g} %, truncation "
+            f"{skin.truncation_error_pct:.3g} %)")
+        assumptions.append("current split (share of the line's current, R' term): " + "; ".join(
+            f"{p.name} {p.current_share:.4g}, {p.r_ohm_per_m:.4g} ohm/m" for p in split))
         if not reliable:
-            why = []
-            if not (x0.estimate_reliable and x1.estimate_reliable):
-                why.append("an extraction's error estimate is not reliable (not a bound)")
-            if not resolved_diff:
-                why.append(f"the propagated error {r_err:.3g} ohm/m reaches R' itself (L_receded − L is not "
-                           "resolved)")
-            warnings.append(f"the skin-effect estimate R' {r_ac:.4g} ohm/m is not reliable: "
-                            f"{'; '.join(why)}; the warning uses its upper end R' + {r_err:.3g} ohm/m")
+            why = list(skin.warnings) or ["the error reaches R' itself"]
+            warnings.append(f"the skin estimate R' {r_ac:.4g} ohm/m is not reliable ({'; '.join(why)}): the "
+                            f"warning uses its upper end R' + {r_err:.3g} ohm/m")
+        if cross_check:
+            w, err_w, rel_w = _wheeler(section, omega, delta * 1e3, settings, control)
+            share = err_w / r_ac
+            if rel_w and share < CROSS_CHECK_MAX_ERROR_SHARE:
+                w_r, w_err = w, err_w
+                assumptions.append(f"Wheeler's cross-check reported: R_W {w:.4g} ± {err_w:.3g} ohm/m (its "
+                                   f"error {100 * share:.3g} % of R', below "
+                                   f"{100 * CROSS_CHECK_MAX_ERROR_SHARE:g} %)")
+                if abs(w - r_ac) > err_w + r_err:
+                    warnings.append(f"Wheeler's cross-check R_W {w:.4g} ohm/m differs from R' {r_ac:.4g} "
+                                    f"by more than both errors ({err_w:.3g} + {r_err:.3g}): the methods "
+                                    "agree to first order in δ only (their difference is second order, δ "
+                                    "over the copper's radius of curvature or thickness), or one is off")
+            else:
+                why = (f"its error {err_w:.3g} ohm/m is {100 * share:.3g} % of R' (above "
+                       f"{100 * CROSS_CHECK_MAX_ERROR_SHARE:g} %)" if rel_w else
+                       f"its extractions' estimates are not reliable (error {100 * share:.3g} % of R')")
+                assumptions.append(f"Wheeler's cross-check not reported: {why}")
+        else:
+            assumptions.append("Wheeler's cross-check not run (cross_check=False)")
+    k = 1.0 - e_pct / 100.0
+    excess = max(0.0, r_ac + r_err - r_dc)
     alpha_c = max(0.0, r_ac - r_dc) / (2.0 * z0)
-    alpha_c_upper = max(0.0, r_ac + r_err - r_dc) / (2.0 * z0)
+    alpha_c_upper = excess / (2.0 * z0 * k) if k > 0 else (math.inf if excess > 0 else 0.0)
+    alpha_d_upper = alpha_d * (1.0 + 2.0 * e_pct / 100.0)
     return LossEstimate(
         f_k_hz=f_k, t_r_s=float(t_r_s), temp_c=float(temp_c), rho_ohm_m=rho, skin_depth_m=delta,
-        r_dc_ohm_per_m=r_dc, r_ac_ohm_per_m=r_ac, r_ac_error_ohm_per_m=r_err, r_ac_estimated=limit is None,
-        r_ac_reliable=reliable, l_h_per_m=l0, l_receded_h_per_m=l1, l_error_pct=e0, l_receded_error_pct=e1,
-        z0_ohm=z0, c_tand_f_per_m=ct00, effective_loss_tangent=ct00 / c00,
-        extraction_error_pct=ext.error_estimate_pct, extraction_reliable=ext.estimate_reliable,
+        surface_resistance_ohm=rs, r_dc_ohm_per_m=r_dc, r_ac_ohm_per_m=r_ac, r_ac_error_ohm_per_m=r_err,
+        r_ac_estimated=limit is None, r_ac_reliable=reliable, r_ac_line_ohm_per_m=r_line,
+        r_ac_return_ohm_per_m=r_return, current_split=split, skin=skin, wheeler_r_ohm_per_m=w_r,
+        wheeler_error_ohm_per_m=w_err, z0_ohm=z0, c_tand_f_per_m=ct00, effective_loss_tangent=ct00 / c00,
+        extraction_error_pct=e_pct, extraction_reliable=ext_reliable,
         alpha_c_np_per_m=alpha_c, alpha_c_upper_np_per_m=alpha_c_upper, alpha_d_np_per_m=alpha_d,
-        alpha_u_np_per_m=alpha_c + alpha_d, alpha_u_upper_np_per_m=alpha_c_upper + alpha_d,
+        alpha_d_upper_np_per_m=alpha_d_upper, alpha_u_np_per_m=alpha_c + alpha_d,
+        alpha_u_upper_np_per_m=alpha_c_upper + alpha_d_upper,
         assumptions=tuple(assumptions), warnings=tuple(warnings))
 
 
@@ -430,9 +801,10 @@ def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float
 class ChannelLoss:
     """The channel's share of the edge amplitude at f_k lost and not modelled (module docstring).
 
-    ``lost_pct`` = 100 (1 − exp(−Σ α_u,k l_k)) and ``lost_upper_pct`` with each R' at its upper end;
-    ``conductor_lost_pct`` / ``conductor_lost_upper_pct`` and ``dielectric_lost_pct`` the same for each
-    part alone; ``length_mm`` the sections' total; ``threshold_pct`` = waveform_error_pct_of_swing (the
+    ``lost_pct`` = 100 (1 − exp(−Σ α_u,k l_k)) and ``lost_upper_pct`` with every estimate at its error's
+    end (follow-up ruling 3); ``conductor_lost_pct`` / ``conductor_lost_upper_pct`` and
+    ``dielectric_lost_pct`` / ``dielectric_lost_upper_pct`` the same for each part alone;
+    ``length_mm`` the sections' total; ``threshold_pct`` = waveform_error_pct_of_swing (the
     threshold is that over 100, Q10 ruling (a)); ``warn``: ``lost_upper_pct`` > ``threshold_pct`` (the
     warning is in ``warnings``; never a verdict change); ``not_estimated`` / ``unreliable``: the indices
     of the sections whose R' was not estimated / is not reliable."""
@@ -444,6 +816,7 @@ class ChannelLoss:
     conductor_lost_pct: float
     conductor_lost_upper_pct: float
     dielectric_lost_pct: float
+    dielectric_lost_upper_pct: float
     threshold_pct: float
     warn: bool
     not_estimated: Tuple[int, ...]
@@ -478,7 +851,8 @@ def channel_loss(estimates: Sequence[LossEstimate], lengths_mm: Sequence[float],
     x_c = sum(e.alpha_c_np_per_m * li for e, li in zip(estimates, m))
     x_cu = sum(e.alpha_c_upper_np_per_m * li for e, li in zip(estimates, m))
     x_d = sum(e.alpha_d_np_per_m * li for e, li in zip(estimates, m))
-    lost, lost_upper = _lost_pct(x_c + x_d), _lost_pct(x_cu + x_d)
+    x_du = sum(e.alpha_d_upper_np_per_m * li for e, li in zip(estimates, m))
+    lost, lost_upper = _lost_pct(x_c + x_d), _lost_pct(x_cu + x_du)
     f_k = estimates[0].f_k_hz
     not_estimated = tuple(k for k, e in enumerate(estimates) if not e.r_ac_estimated)
     unreliable = tuple(k for k, e in enumerate(estimates) if e.r_ac_reliable is False)
@@ -488,8 +862,9 @@ def channel_loss(estimates: Sequence[LossEstimate], lengths_mm: Sequence[float],
     assumptions += [
         "channel: A_u = 1 − exp(−Σ α_u,k l_k), the share of the edge amplitude at f_k lost in the copper "
         "above DC and in the dielectric, which the transient does not model; warning when its upper end "
-        "(each R' plus its error) exceeds waveform_error_pct_of_swing / 100 (part-2 Q10 ruling (a)); never "
-        "a verdict change (spec D5 REVISED)",
+        "(every estimate at its error's end: R' + its error, Z0 low and α_d high by the extraction's "
+        "estimates) exceeds waveform_error_pct_of_swing / 100 (part-2 Q10 ruling (a)); never a verdict "
+        "change (spec D5 REVISED)",
     ]
     warnings = [f"section {k}: {w}" for k, e in enumerate(estimates) for w in e.warnings]
     if not_estimated:
@@ -500,11 +875,12 @@ def channel_loss(estimates: Sequence[LossEstimate], lengths_mm: Sequence[float],
         warnings.append(
             f"about {lost_upper:.2g} % of the edge amplitude at f_k {f_k / 1e6:.4g} MHz is lost in the "
             f"copper and dielectric and is not modelled: results optimistic (estimate {lost:.2g} %, "
-            f"{lost_upper:.2g} % with the skin estimate's error; copper above DC {_lost_pct(x_cu):.2g} %, "
-            f"dielectric {_lost_pct(x_d):.2g} %, over {sum(lengths):.4g} mm at t_r {t_r * 1e12:.4g} ps; "
+            f"{lost_upper:.2g} % with the estimates' errors; copper above DC {_lost_pct(x_cu):.2g} %, "
+            f"dielectric {_lost_pct(x_du):.2g} %, over {sum(lengths):.4g} mm at t_r {t_r * 1e12:.4g} ps; "
             f"threshold {pct:g} %, the waveform error target; verdicts unchanged)")
     return ChannelLoss(
         f_k_hz=f_k, t_r_s=t_r, length_mm=sum(lengths), lost_pct=lost, lost_upper_pct=lost_upper,
         conductor_lost_pct=_lost_pct(x_c), conductor_lost_upper_pct=_lost_pct(x_cu),
-        dielectric_lost_pct=_lost_pct(x_d), threshold_pct=pct, warn=warn, not_estimated=not_estimated,
+        dielectric_lost_pct=_lost_pct(x_d), dielectric_lost_upper_pct=_lost_pct(x_du), threshold_pct=pct,
+        warn=warn, not_estimated=not_estimated,
         unreliable=unreliable, assumptions=tuple(assumptions), warnings=tuple(warnings))
