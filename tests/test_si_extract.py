@@ -18,8 +18,12 @@ error estimate, the assumptions, and serial vs parallel extraction.
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
 import math
+import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -402,11 +406,11 @@ def test_cache_location(monkeypatch, tmp_path):
 # ---- channels: window growth (spec A9) --------------------------------------------------------------------
 
 
-def _channel(board, window_mm=None, settings=None, cache=None, refs=REFS, workers=1):
+def _channel(board, window_mm=None, settings=None, cache=None, refs=REFS, workers=1, **options):
     g = net_graph(board, "SIG")
     path = g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id)
     return X.extract_channel(board, g, path, refs, syn.si_materials(), window_mm=window_mm,
-                             settings=settings, cache=cache, workers=workers)
+                             settings=settings, cache=cache, workers=workers, **options)
 
 
 def _tiles(ch: X.ChannelExtraction):
@@ -606,14 +610,19 @@ def test_the_variation_is_named_in_a_split_segments_error_text(neighbour_default
 def test_a_window_check_that_fails_is_an_issue_not_an_abort(tmp_path, monkeypatch):
     def refuse(*args, **kwargs):
         raise ValueError("conductors touch")
-    monkeypatch.setattr(X, "probe_beyond", refuse)
+    monkeypatch.setattr(X, "_probe_job", refuse)                 # the probe's solve (serial: this process)
     ch = _channel(syn.neighbour_board(), 0.5, cache=_fresh(tmp_path))
     failed = [i for i in ch.issues if i.kind == X.WINDOW_FAILED]
     assert failed and all("conductors touch" in i.message for i in failed)
     _tiles(ch)
+    sections = {i.section for i in failed}
     for s in ch.segments:
-        assert s.extraction is not None and s.window_mm == pytest.approx(0.5)
-        assert "coupling window not checked" in s.blocking and not s.within_target
+        assert s.extraction is not None
+        if s.section in sections:
+            assert s.window_mm == pytest.approx(0.5)
+            assert "coupling window not checked" in s.blocking and not s.within_target
+        else:
+            assert "coupling window not checked" not in s.blocking
 
 
 def test_warm_cache_solves_nothing_and_gives_the_same_segments(neighbour_default):
@@ -668,3 +677,235 @@ def test_conformal_coat_must_be_inside_the_box():
                        (ConformalCoat(2.0, "top", 0.01, 3.3),))
     with pytest.raises(ValueError, match="inside the domain box"):
         solve(sec)
+
+
+# ---- fix wave: probes in the pool, the disk cache's bound, electrically short pieces ----------------------
+
+SEGMENT_FIELDS = ("index", "section", "start_mm", "end_mm", "uniform", "depth", "window_mm", "window_reasons",
+                  "cut_keys", "variation_pct", "next_neighbour", "next_kb", "blocking", "error_text",
+                  "electrically_short", "reflection_bound_pct_of_swing")
+
+
+def _same(a: X.ChannelExtraction, b: X.ChannelExtraction) -> None:
+    """Bit-identical results: every segment field, every cut's matrices and couplings, the issues."""
+    assert len(a.segments) == len(b.segments)
+    for x, y in zip(a.segments, b.segments):
+        for k in SEGMENT_FIELDS:
+            assert getattr(x, k) == getattr(y, k), k
+    assert sorted(a.cuts) == sorted(b.cuts)
+    for k, e in a.cuts.items():
+        f = b.cuts[k]
+        for name in ("c_f_per_m", "c0_f_per_m", "l_h_per_m", "c_tand_f_per_m"):
+            assert np.array_equal(getattr(e, name), getattr(f, name)), name
+        assert (e.kb, e.estimate_pct, e.z_line_ohm) == (f.kb, f.estimate_pct, f.z_line_ohm)
+    assert [(i.kind, i.message) for i in a.issues] == [(i.kind, i.message) for i in b.issues]
+
+
+def test_coupling_probes_run_in_the_pool_with_the_serial_results(tmp_path):
+    """Spec A9's probes of every section's round go to the process pool together (workers > 1): the
+    same probes, the same windows, reasons and couplings, bit for bit."""
+    ser = _channel(syn.neighbour_board(), 0.5, cache=X.ExtractionCache(tmp_path / "serial"))
+    par = _channel(syn.neighbour_board(), 0.5, cache=X.ExtractionCache(tmp_path / "pool"), workers=2)
+    assert ser.counts["probes"] == par.counts["probes"] >= 2
+    assert ser.counts["probes_parallel"] == 0
+    assert par.counts["probes_parallel"] == par.counts["probes"]
+    assert any("coupling probes" in a for a in par.assumptions)
+    _same(ser, par)
+
+
+def test_a_single_uncached_cut_is_solved_once_in_this_process(tmp_path, monkeypatch):
+    """workers > 1 does not start a pool for one job, and the job is not run twice."""
+    def in_a_worker(*args):
+        raise AssertionError("the pool's job ran in this process")
+    monkeypatch.setattr(X, "_extract_worker", in_a_worker)
+    ch = _channel(syn.microstrip_board(), cache=_fresh(tmp_path), workers=2)
+    assert ch.counts["solves"] == ch.counts["distinct_cuts"] == 1 and ch.counts["probes_parallel"] == 0
+
+
+def _entry(cache: X.ExtractionCache, key: str) -> Path:
+    return cache.directory / key[:2] / f"{key}.json"
+
+
+def _keys(n):
+    return [hashlib.sha256(str(i).encode()).hexdigest() for i in range(n)]
+
+
+def test_the_disk_cache_drops_its_oldest_entries_past_its_bound(tmp_path):
+    """Past ``max_bytes`` the least recently written or read entries go first, down to a fraction of the
+    bound; the entry just written stays; files not in the cache's own layout are never touched."""
+    keys, data = _keys(6), {"payload": "x" * 2000}
+    sizer = X.ExtractionCache(tmp_path / "size", memory=False, max_bytes=None)
+    sizer.put(keys[0], data)
+    size = _entry(sizer, keys[0]).stat().st_size
+    cache = X.ExtractionCache(tmp_path / "c", memory=False, max_bytes=int(3.5 * size))
+    stranger = cache.directory / keys[0][:2] / "notes.json"
+    stranger.parent.mkdir(parents=True)
+    stranger.write_text("{}")
+    readme = cache.directory / "README.txt"
+    readme.write_text("not an entry")
+    t0 = time.time() - 1000.0
+
+    def put(i):
+        assert cache.put(keys[i], data) is None
+        if _entry(cache, keys[i]).exists():
+            os.utime(_entry(cache, keys[i]), (t0 + i, t0 + i))      # entry i written at t0 + i
+
+    for i in range(4):
+        put(i)
+    kept = [k for k in keys[:4] if _entry(cache, k).exists()]
+    gone = [k for k in keys[:4] if k not in kept]
+    assert gone and keys[3] in kept
+    assert max(keys.index(k) for k in gone) < min(keys.index(k) for k in kept)      # the oldest went
+    assert cache.stats["evictions"] == len(gone)
+    total = sum(_entry(cache, k).stat().st_size for k in kept)
+    assert total <= cache.max_bytes
+    assert stranger.exists() and readme.exists()
+    # a read makes an entry recent: the next eviction takes the older unread one first
+    oldest = kept[0]
+    assert cache.get(oldest) == data
+    put(4)
+    put(5)
+    assert _entry(cache, oldest).exists() and _entry(cache, keys[5]).exists()
+    assert not _entry(cache, kept[1]).exists()
+
+
+def test_the_disk_cache_bound_is_named_and_can_be_lifted(tmp_path):
+    assert X.ExtractionCache(tmp_path / "d").max_bytes == X.CACHE_MAX_BYTES >= 64 * 2 ** 20
+    assert 0.0 < X.CACHE_PRUNE_FRACTION < 1.0
+    cache = X.ExtractionCache(tmp_path / "free", memory=False, max_bytes=None)
+    for k in _keys(5):
+        cache.put(k, {"payload": "x" * 2000})
+    assert cache.stats["evictions"] == 0 and all(_entry(cache, k).exists() for k in _keys(5))
+
+
+EDGE_S = 1e-9                        # every via transition of the stripline board is electrically short
+
+
+@pytest.fixture(scope="module")
+def stripline_plain(tmp_path_factory):
+    return _channel(syn.stripline_board(), cache=X.ExtractionCache(tmp_path_factory.mktemp("sp")))
+
+
+@pytest.fixture(scope="module")
+def stripline_short(tmp_path_factory):
+    cache = X.ExtractionCache(tmp_path_factory.mktemp("ss"))
+    return _channel(syn.stripline_board(), cache=cache, t_r_s=EDGE_S)
+
+
+def test_electrically_short_pieces_get_one_cut_and_report_their_estimate(stripline_short, stripline_plain):
+    """Q13's bound with |Γ| ≤ 1: a non-uniform piece with 2τ/t_r ≤ ε/2 reflects at most ε/2 of the swing
+    whatever its impedance: one cut at its middle, no subdivision, flagged, its estimate shown."""
+    ch = stripline_short
+    _tiles(ch)
+    short = [s for s in ch.segments if s.electrically_short]
+    assert short and all(s.uniform or s.electrically_short for s in ch.segments)
+    limit = X.DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING / 2
+    for s in short:
+        e = s.extraction
+        assert not s.uniform and s.depth == 0 and s.variation_pct is None
+        tau = s.length_mm * 1e-3 * e.delay_s_per_m
+        assert s.reflection_bound_pct_of_swing == pytest.approx(100 * 2 * tau / EDGE_S, rel=1e-12)
+        assert s.reflection_bound_pct_of_swing <= limit
+        assert s.estimate_pct == e.estimate_pct and not s.within_target
+        assert "electrically short" in s.error_text and "not measured" in s.error_text
+    assert set(ch.cuts) == {s.cut_keys[1] for s in ch.segments}          # no end cut was solved
+    assert ch.counts["solves"] < stripline_plain.counts["solves"]
+    assert X.SUBDIVISION_LIMIT not in {i.kind for i in ch.issues}
+    flagged = sorted({s.section for s in short})
+    assert sorted(i.section for i in ch.issues if i.kind == X.ELECTRICALLY_SHORT) == flagged
+    assert any("electrically short" in a and "1000 ps" in a and "1 % of the swing" in a
+               for a in ch.assumptions)
+    plain = {(s.start_mm, s.end_mm): s for s in stripline_plain.segments if s.uniform}
+    for s in ch.segments:
+        if s.uniform:                                                    # the lines themselves are untouched
+            p = plain[(s.start_mm, s.end_mm)]
+            assert s.cut_keys == p.cut_keys and s.reflection_bound_pct_of_swing is None
+            assert np.array_equal(s.extraction.c_f_per_m, p.extraction.c_f_per_m)
+
+
+def test_only_pieces_within_the_bound_are_short(stripline_plain):
+    ch = _channel(syn.stripline_board(), cache=_shared(stripline_plain), t_r_s=300e-12)
+    limit = X.DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING / 2
+    short = [s for s in ch.segments if s.electrically_short]
+    chased = [s for s in ch.segments if not s.uniform and not s.electrically_short]
+    assert short and chased
+    assert all(s.reflection_bound_pct_of_swing <= limit for s in short)
+    assert all(s.reflection_bound_pct_of_swing is not None for s in chased)
+    plain = {(s.start_mm, s.end_mm): s for s in stripline_plain.segments}
+    for s in chased:                                                     # split exactly as without t_r
+        p = plain[(s.start_mm, s.end_mm)]
+        assert (s.depth, s.variation_pct, s.cut_keys, s.blocking) == (p.depth, p.variation_pct, p.cut_keys,
+                                                                       p.blocking)
+        assert s.cut_keys[0] in ch.cuts and s.cut_keys[2] in ch.cuts
+
+
+def test_without_an_edge_time_nothing_changes(stripline_plain):
+    ch = stripline_plain
+    assert not any(s.electrically_short for s in ch.segments)
+    assert all(s.reflection_bound_pct_of_swing is None for s in ch.segments)
+    assert X.SUBDIVISION_LIMIT in {i.kind for i in ch.issues}
+    assert not any("electrically short" in a for a in ch.assumptions)
+    fast = _channel(syn.stripline_board(), cache=_shared(ch), t_r_s=1e-12)       # no piece qualifies
+    assert not any(s.electrically_short for s in fast.segments)
+    for a, b in zip(ch.segments, fast.segments):
+        assert (a.start_mm, a.end_mm, a.depth, a.cut_keys, a.variation_pct, a.error_text, a.blocking) == \
+            (b.start_mm, b.end_mm, b.depth, b.cut_keys, b.variation_pct, b.error_text, b.blocking)
+    assert [(i.kind, i.message) for i in fast.issues] == [(i.kind, i.message) for i in ch.issues]
+
+
+def test_the_short_rule_needs_a_delay_not_a_reliable_estimate(tmp_path):
+    e = X.extract_cut(_band_cut(), CHEAP, cache=_fresh(tmp_path))
+    weak = dataclasses.replace(e, weak_reference=True, estimate_reliable=False)
+    assert X._reflection_bound(0.05, weak, EDGE_S) == pytest.approx(2 * 0.05e-3 * e.delay_s_per_m / EDGE_S,
+                                                                    rel=1e-12)
+    blind = dataclasses.replace(e, delay_s_per_m=None, z_line_ohm=None, no_reference=True)
+    assert X._reflection_bound(0.05, blind, EDGE_S) is None
+    assert X._reflection_bound(0.05, None, EDGE_S) is None
+
+
+def _gap_diagonal_board():
+    """A microstrip whose plane has a 10 mm gap, with a diagonal AGG track over the gap: non-uniform
+    pieces with no reference (no delay)."""
+    b = SyntheticBoard("si_gap_diagonal", syn.si_stackup())
+    b.square_pad("U1", "1", "SIG", 0.0, 0.0, 0.6, value="DRIVER")
+    b.square_pad("U2", "1", "SIG", 40.0, 0.0, 0.6, value="RECEIVER")
+    b.track("SIG", F, 0.35, (0.0, 0.0), (40.0, 0.0))
+    b.track("AGG", F, 0.2, (17.0, 0.8), (23.0, 1.6))
+    b.zone("GND", IN1, shapely.box(-5.0, -5.0, 15.0, 5.0))
+    b.zone("GND", IN1, shapely.box(25.0, -5.0, 45.0, 5.0))
+    return b.snapshot()
+
+
+def test_a_piece_without_a_delay_is_chased_as_before(tmp_path):
+    ch = _channel(_gap_diagonal_board(), cache=_fresh(tmp_path), t_r_s=1.0)     # a delay: always short
+    blind = [s for s in ch.segments if not s.uniform and s.extraction.delay_s_per_m is None]
+    assert blind
+    for s in blind:
+        assert not s.electrically_short and s.reflection_bound_pct_of_swing is None
+        assert s.cut_keys[0] in ch.cuts and s.cut_keys[2] in ch.cuts
+
+
+@pytest.mark.parametrize("bad", [dict(t_r_s=0.0), dict(t_r_s=-1e-9), dict(t_r_s=float("nan")),
+                                 dict(t_r_s=EDGE_S, waveform_error_pct_of_swing=0.0)])
+def test_edge_time_options_are_validated(bad):
+    with pytest.raises(ValueError):
+        _channel(syn.microstrip_board(), **bad)
+
+
+def test_the_accuracy_summary_weighs_by_length(stripline_short):
+    ch = stripline_short
+    acc = ch.accuracy()
+    total = sum(s.length_mm for s in ch.segments)
+    assert acc["length_mm"] == pytest.approx(total, rel=1e-12)
+    assert acc["within_target_mm"] + acc["electrically_short_mm"] + acc["not_within_target_mm"] == \
+        pytest.approx(total, rel=1e-12)
+    assert acc["electrically_short_mm"] == pytest.approx(sum(s.length_mm for s in ch.segments
+                                                             if s.electrically_short), rel=1e-12)
+    assert acc["within_target_mm"] == pytest.approx(sum(s.length_mm for s in ch.segments if s.within_target),
+                                                    rel=1e-12)
+    assert acc["electrically_short_mm"] > 0
+    pct = acc["within_target_pct"] + acc["electrically_short_pct"] + acc["not_within_target_pct"]
+    assert pct == pytest.approx(100.0, rel=1e-12)
+    summ = ch.summary()
+    assert summ["accuracy"] == acc
+    assert all("electrically_short" in seg for seg in summ["segments"])
