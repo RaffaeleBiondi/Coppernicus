@@ -51,9 +51,14 @@ t_r = τ ln 9 and f_3dB = 1/(2πτ), derived here), per section:
   order range is [p_c, 2], p_c = :func:`corner_order` (the sharpest convex copper corner off the box
   wall; 2 for smooth copper, the P1 ceiling): p_c is the declared order, a measured order is floored at
   p_c/2 (the extractor's floor is half its range's low end) and clipped at 2, and the level floor
-  applies when the order is not trusted (the extractor's rules). Observed on a 0.3 × 0.035 mm
-  microstrip: 0.29 against p_c = 1/3. The perfect-conductor ρ_s is integrated into the corners, where
-  the true current is bounded within ~δ (a higher-order correction in δ, not modelled).
+  applies when the order is not trusted (the extractor's rules). S is one total over terms that need
+  not converge alike: on a 0.3 × 0.035 mm microstrip (default mesh) the line's terms fall with
+  refinement (observed order 0.55) and the plane's rise (1.6), and the total's observed 0.29 is that
+  mixture, not the corner order (p_c = 1/3). The total's lower order gives the larger correction: each
+  term with its own order would give S 0.8 % higher, inside the 1.7 % estimate. The per-conductor terms
+  are extrapolated with the total's order (there about 1 % off: the line's low, the plane's high). The
+  perfect-conductor ρ_s is integrated into the corners, where the true current is bounded within ~δ (a
+  higher-order correction in δ, not modelled).
 - Cross-check (``cross_check=True``, two more extractions): Wheeler's incremental-inductance rule (H. A.
   Wheeler, "Formulas for the skin effect", Proc. IRE 30 (9), 1942, pp. 412-424; Pozar, ch. 2, sec. 2.7,
   "The Wheeler incremental inductance rule"; both UNVERIFIED: from memory): a good conductor's surface
@@ -390,7 +395,8 @@ class CurrentPart:
     """One conductor's part of the line's TEM current (the line first, the box last): ``current_share``
     its share of the line's current (1 for the line; −q/Q of the vacuum solve for the others, the
     return; 0 net on neighbours and floating copper, which still carry induced currents),
-    ``factor_per_m`` its Σ q²/l / Q² (1/m; extrapolated with the total's order)."""
+    ``factor_per_m`` its Σ q²/l / Q² (1/m; extrapolated with the total's order, which a term's own
+    convergence may not share: the split is indicative to about 1 %, module docstring)."""
     name: str
     current_share: float
     factor_per_m: float
