@@ -103,13 +103,18 @@ Microstrip w=0.30, h=0.20, t=0.035 mm, εr=4.3, ground plane, KiPI xsection.solv
 - **D12** (owner, 2026-12-01): the real vendor IBIS/package files provided by the owner carry a confidentiality notice: NEVER in the repo, never in public docs/tests. Private tests read the user's vendor files through the env var COPPERNICUS_PRIVATE_IBIS and skip when it is unset; nothing vendor-derived is committed.
 - **D13** (owner, 2026-12-01): ngspice oracle ALSO on the dev Mac via Homebrew (`brew install ngspice`, development only, never bundled) + in CI (version pinned/recorded).
 - **D14** (owner, 2026-12-01): NO lab measurement among the 1.0 criteria. 1.0 rests on software verification (maths, implementation, independent references: analytic, LordOfTheOhms, ngspice). Experimental validation optional and later.
-- **D15** (owner, 2026-12-02): IBIS and .pkg files live in a user-level Coppernicus IBIS library: importing a file copies it into the library folder (the user's data directory, outside every project and repository), keyed by its sha256; a project's `si.models` entries reference a library model by name + sha256, so deleting or moving the original never breaks a project and vendor files never land in a board repository. A model missing from the library, or with another sha256, gives an error with a hint (import the file); nothing is silently re-resolved. Each line to simulate stays described in `.coppernicus.yml` (`si.channels`: driver and receivers, YAML with JSON syntax accepted). One driver per channel in 0.6; several possible drivers on one net (buses, bidirectional pins, one active at a time) after 0.6.
+- **D15** (owner, 2026-12-02): IBIS and .pkg files live in a user-level Coppernicus IBIS library: importing a file copies it into the library folder (by default the Coppernicus/IBIS folder in the user's Documents folder, changeable in a setting, outside every project and repository; D17), keyed by its sha256; a project's `si.models` entries reference a library model by name + sha256, so deleting or moving the original never breaks a project and vendor files never land in a board repository. A model missing from the library, or with another sha256, gives an error with a hint (import the file); nothing is silently re-resolved. Each line to simulate stays described in `.coppernicus.yml` (`si.channels`: driver and receivers, YAML with JSON syntax accepted). One driver per channel in 0.6; several possible drivers on one net (buses, bidirectional pins, one active at a time) after 0.6.
 - **D16** (owner, 2026-12-03): 0.6.0 = M0-M4 + M6 WITHOUT the GUI: single-line SI with IBIS, corners and sweeps through the CLI `coppernicus si ...`, the MCP tools, the skill, the docs, the HTML report, ci.py and the GitHub Action. The GUI (M5, D10) is its own 0.6.x release right after 0.6.0, before 0.7.0 (crosstalk). Supersedes the "app" in D11's 0.6.0 scope.
 - **G0 DECIDED 2026-12-03** (owner):
   - The native engine is kept; the D1 fallback to bundled ngspice is not taken. All accuracy gates passed, and only the speed gate failed, under the old start rule.
   - B: the start step is h0 = min(t_r/20, shortest line delay). Lumped sub-ps parasitics no longer set h0. The acceptance is unchanged: halve until h vs h/2 <= 1 % of swing.
   - D: the h accepted at the first corner is reused across corners and sweeps, with a single run each.
   - A: a per-step speed-up of the engine is done inside Task 2.2 for margin.
+- **D17** (owner, 2026-12-03, after G0):
+  - ci.py and the GitHub Action get NO SI support in 0.6.0: SI measurements are done locally with the software only. It moves to a later release. Amends D16 (which listed ci.py and the Action) and the CI mentions of A1, A5, E4.
+  - Unverified citations (material defaults, worked examples, slot D, Paul sections, Deuflhard, Wang & Tan, the PRBS polynomials) ship labelled UNVERIFIED in the docs and in each result's assumptions. Independent verification is wanted wherever possible, by comparison with other solvers and tools (plan Task 6.7): "cross-checked against X within Y" only with a recorded number, otherwise "UNVERIFIED". A failed cross-check is investigated, never waived.
+  - The default IBIS library folder (amends D15) is "Coppernicus/IBIS" in the user's Documents folder (macOS and Windows: the standard Documents folder; Linux: the XDG documents dir with a fallback). The app/CLI creates it when the library is first needed and says where it is (a dmg or zip cannot run install scripts); the folder can be changed in a setting.
+  - Skill: a new `analyzing-si-with-coppernicus`, cross-linked with the PDN skill. MCP: a `si_ibis_import` tool (WRITES_FILE) that copies into the user library only.
 - **Reference nets** (author): proposed per section, confirmed by the user, never silently classified.
 - **Decided by the author** (stated to the owner as proposals, correctable at architecture review): channel semantics, discontinuity models (closed forms, declared), stimuli set (PRBS by seeded LFSR), timestep and extraction error estimates, cache keys, module layout (see Architecture).
 
@@ -154,8 +159,8 @@ engine/si/solve.py        orchestration + estimates + caches
 results.py (SI dataclasses) · signal_integrity.py (verdicts, summary JSON, text, CSV, PNG; no
 engine, no Qt — like impedance.py / coupled_noise.py) · project.py `si:` section
 service/si.py — ONE entry used by CLI, MCP, CI and the GUI worker (fixes today's CLI ac/noise
-duplication pattern for SI) · cli.py `coppernicus si …` · mcp_server.py tools · ci.py/action.yml
-`si` · report.py write_si_report (static HTML + PNG like AC/noise)
+duplication pattern for SI) · cli.py `coppernicus si …` · mcp_server.py tools ·
+report.py write_si_report (static HTML + PNG like AC/noise)
 app/si_panel.py (setup dock) · app/si_pages.py (Channel/Waveforms/Crosstalk) · app/ibis_library.py
 ```
 
@@ -200,7 +205,7 @@ si:
 The schema has no version key today: SI keys are additive and optional (old files load unchanged); a `version:` key is NOT introduced unless a breaking change appears.
 
 ## A5. Interfaces
-service/si.py: si_propose_channel(net|pad), si_extract(project, channel), solve_si(project, channel, sweep=None), solve_crosstalk(project, group), ibis_inspect(path): JSON documents with assumptions, warnings, not_judged, accuracy {extraction_err_pct, timestep_err_v}, mesher, versions. CLI: `coppernicus si propose|extract|solve|sweep|export|ibis` in 0.6 (`ibis import|list|inspect`; `export --spice`), `crosstalk` in 0.7 (--json, --html, exit 0/1/2/3). MCP: same set + write_project support; heavy calls behind estimate + confirm_large. CI: `ci.py --si`, action input `si`.
+service/si.py: si_propose_channel(net|pad), si_extract(project, channel), solve_si(project, channel, sweep=None), solve_crosstalk(project, group), ibis_inspect(path): JSON documents with assumptions, warnings, not_judged, accuracy {extraction_err_pct, timestep_err_v}, mesher, versions. CLI: `coppernicus si propose|extract|solve|sweep|export|ibis` in 0.6 (`ibis import|list|inspect`; `export --spice`), `crosstalk` in 0.7 (--json, --html, exit 0/1/2/3). MCP: same set + write_project support; heavy calls behind estimate + confirm_large. CI: no SI in ci.py or the GitHub Action in 0.6.0 (D17); the project's own tests.yml (ngspice oracle) and the release smoke of `si extract`/`si solve` on the synthetic examples remain.
 
 ## A6. Validation strategy (independent references; maths ≠ implementation ≠ physics ≠ lab)
 - Extraction: exact Cohn stripline and coupled stripline, coax (exact), parallel plate, homogeneous media L·C = μεI (exact identity), Hammerstad–Jensen, Kirschning–Jansen, CPW conformal maps; LordOfTheOhms validated numbers + its FD reference ported to Python as an independent method; KiPI's own xsection as a cross-check; convergence (mesh, domain); symmetry/PD/reciprocity of matrices.
@@ -263,7 +268,7 @@ Structural facts read from a real 7-series FPGA IBIS file and its separate packa
 Native SI in Coppernicus, delivered as 0.6.0 (single-line SI through CLI, MCP, report and CI, without the GUI: D16), 0.6.x (the app) and 0.7.0 (crosstalk + diff pairs), then release candidates and 1.0 with PI and SI verified. Own layer-aware topology, own N×N quasi-static extractor on the rust mesher, own IBIS parser + Ku/Kd, own fixed-step transient engine with modal method of characteristics; ngspice only as CI/dev oracle and netlist export. No new runtime dependency, no binary, no vendor model shipped. Every number carries its assumptions and an error estimate; verdicts only against manufacturer data or user limits.
 
 ## E1. Goals / non-goals
-Goals: single-line and (0.7) coupled/differential SI within D1–D15. Non-goals: full-wave/3D, openEMS, IBIS-AMI, SerDes/EQ, DDR/PCIe/USB compliance, BER/jitter, eye masks, radiated EMC, SSN, SI/PI co-simulation, true differential IBIS (*_diff), frequency-dependent losses (later milestone), package mutual coupling (diagonal only in 0.6/0.7), [Submodel]/ODT, [Driver Schedule], KiCad SI_* fields (after 0.6).
+Goals: single-line and (0.7) coupled/differential SI within D1–D17. Non-goals: full-wave/3D, openEMS, IBIS-AMI, SerDes/EQ, DDR/PCIe/USB compliance, BER/jitter, eye masks, radiated EMC, SSN, SI/PI co-simulation, true differential IBIS (*_diff), frequency-dependent losses (later milestone), package mutual coupling (diagonal only in 0.6/0.7), [Submodel]/ODT, [Driver Schedule], KiCad SI_* fields (after 0.6).
 
 ## E2. Working rules for every task
 - Branch `feat/si` (worktree), rebased on main regularly; merge to main only by the coordinator per release; check CI on 3 OS after every push (project rule), subject to the macOS-first rule below.
@@ -291,7 +296,7 @@ Common to every milestone: its tasks' acceptance tests green on 3 OS (via the M6
 - M3: real vendor LVCMOS33 models pass the IBIS PoC gates privately; IBIS inspect lists every used/ignored keyword; corner/R/buffer/Cload sweeps produce comparison docs.
 - M4: assumed materials show their Z0 range; stackup sweep reuses caches (hit counts reported).
 - M5 (its own 0.6.x release after 0.6.0, D16): app == CLI numbers on examples; gui_check SI scenario offscreen green; no visible window.
-- M6 (release 0.6.0 without the GUI, D16): OS pass done (tests green on 3 OS); release dry run green including the SI smoke steps; Action self-test SI pair; docs complete for 0.6.0 features (signal-integrity.md with the generated validation table, skill, MCP instructions, agents doc, README, CHANGELOG, road to 1.0); privacy check of the pushed diff and commit messages clean.
+- M6 (release 0.6.0 without the GUI, D16): OS pass done (tests green on 3 OS); release dry run green including the SI smoke steps (the project's own testing; ci.py and the Action get no SI in 0.6.0, D17); independent cross-checks recorded or items labelled UNVERIFIED (D17); docs complete for 0.6.0 features (signal-integrity.md with the generated validation table, skill, MCP instructions, agents doc, README, CHANGELOG, road to 1.0); privacy check of the pushed diff and commit messages clean.
 
 ## E3b. Effort (rough, to be re-estimated after G0)
 Legend S ≤1, M 2–4, L 5–10 human-equivalent working days. Serial sum: M0 ≈ 12–24, M1 ≈ 15–30, M2 ≈ 10–19, M3 ≈ 12–24, M4 ≈ 3–5, M6 ~ 2-4, giving 0.6.0 (D16, without M5) ~ 54-106; M5 (0.6.x) ~ 16-32; 0.7.0 ≈ 20–40. With the subagent-driven workflow used for 0.5.x, calendar time is much shorter than the serial sum, but owner reviews (G0, Value/reference UX, numbers) and validation set the pace; calendar time is not estimated reliably before G0.
