@@ -22,8 +22,11 @@ Method (owner rulings of Task 1.8 and of its fix round):
   every channel and nothing runs. Blockers: an unconfirmed reference net on a copper layer the
   channel uses (the proposal measures the copper of every net ``reference_nets`` names, whatever
   its name, within the window of the channel's copper; the message names the layer; on a layer the
-  channel does not use it is a warning), no confirmed reference at all, a series part on the
-  channel whose value is not confirmed or not entered (``si_not_confirmed``); a confirmed series
+  channel does not use it is a warning), a net with no entry for a layer and confirmed on none whose
+  copper there lies under the line on the next copper layer (it acts as a reference: owner ruling
+  FS-1; coplanar copper and copper further away stay neighbours; the net and the layer named), no
+  confirmed reference at all, a series part on the channel whose value is not confirmed or not
+  entered (``si_not_confirmed``); a confirmed series
   part whose Value on the board is no longer the one it was confirmed from, ``from_value``
   (``si_value_changed``, both Values named; a shunt part's: a warning); a pin, part, net or layer
   the channel cannot have, a reference net (confirmed or not) the board does not have or that is
@@ -36,8 +39,9 @@ Method (owner rulings of Task 1.8 and of its fix round):
   left, one error names each.
 * Verdicts: each section's Z0 with its estimate band against the channel's ``limits:
   {z0_min_ohm, z0_max_ohm}``; short stretches (under 0.1 mm, or flagged electrically short by the
-  extractor) listed and never judged; an accuracy shortfall never a fail; without a Z0 limit nothing
-  judged (:mod:`coppernicus.signal_integrity`).
+  extractor) listed and never judged, except one under 0.1 mm that something blocks (not judged with
+  the reason); an accuracy shortfall never a fail; without a Z0 limit nothing judged
+  (:mod:`coppernicus.signal_integrity`).
 * Edge time: ``si_extract``'s ``t_r_s`` reaches the extractor with ``si.options.
   waveform_error_pct_of_swing`` (its electrically-short rule); the CLI passes none in M1 (no edge is
   known before a driver model, M2).
@@ -103,7 +107,14 @@ from coppernicus.engine.si.stackup import (
     apply_overrides,
     board_si_stackup,
 )
-from coppernicus.engine.si.topology import BARREL_KINDS, TRACK_KINDS, NetGraph, TopologyError, net_graph
+from coppernicus.engine.si.topology import (
+    BARREL_KINDS,
+    TOLERANCE_MM,
+    TRACK_KINDS,
+    NetGraph,
+    TopologyError,
+    net_graph,
+)
 from coppernicus.engine.si.topology import Path as NetPath
 from coppernicus.engine.si.xsection_accuracy import ErrorControl
 from coppernicus.maps import safe_file_name, safe_name
@@ -153,7 +164,13 @@ PRIORITY = (E.SI_CHANNEL_INVALID, E.SI_CHANNEL_BLOCKED, E.SI_NOT_CONFIRMED, E.SI
 ASSUMPTIONS = (
     "Reference nets: only the channel's confirmed entries (A9); a net confirmed on any layer is reference "
     "copper wherever it lies in a cut (Task 1.4); an unconfirmed entry on a layer the channel uses blocks "
-    "the channel.",
+    "the channel. A net with no entry for a layer (confirmed on none) blocks it too when its copper there "
+    "lies under the line on the next copper layer (the track's centre-line over it, seen from above, more "
+    f"than {TOLERANCE_MM:g} mm): it acts as a reference (the extraction holds every conductor not the "
+    "line's at 0 V). "
+    "Copper measured for this: every other net's filled zones, and the ground/power nets' tracks, pads "
+    "and vias; another signal net's tracks and pads, copper on the line's own layer (coplanar) and copper "
+    "further away are neighbours.",
     "Legs: per net the shortest copper path from the pin the channel enters it by to each pin it leaves "
     "it by, split at branch points; each leg is extracted once. A route is its legs end to end, a series "
     "part a zero-length marker between two (its length and parasitics are not in the line).",
@@ -163,7 +180,9 @@ ASSUMPTIONS = (
     "the true error or more on 9 LordOfTheOhms cuts, Task 0.3b); without a Z0 limit nothing is judged.",
     "Short stretches: a section under 0.1 mm (about 0.6 ps at an effective permittivity of about 3, "
     "electrically short for edges of 100 ps and slower) or flagged electrically short by the extractor is "
-    "listed with its length and estimate and never judged.",
+    "listed with its length and estimate and never judged; but a section under 0.1 mm that something "
+    "blocks (its variation not measured, no reference, ...) is not judged with the reason and holds its "
+    "channel's verdict (never hidden as a short stretch).",
     "Accuracy: each section's estimate against si.options.extraction_error_pct, length-weighted (the "
     "extractor's accuracy() of each leg); reported, never a fail. Its headline extraction_err_pct is the "
     "largest estimate among the sections within or above the target only: short stretches (each listed "
@@ -469,6 +488,36 @@ def _check_reference_use(ch: SiChannel, prop: CH.ChannelProposal, bad: Callable[
                     f"{layer}")
 
 
+def _check_unlisted_references(ch: SiChannel, prop: CH.ChannelProposal, own: set,
+                                bad: Callable[[str, str], None]) -> None:
+    """A net with no entry in ``reference_nets`` for a layer (in the one-list form: not listed at
+    all) and confirmed on no layer blocks the channel (``si_not_confirmed``, naming the net and the
+    layer) when its copper there lies under the channel's line on the next copper layer (owner ruling
+    FS-1 of the Step C fix wave): it acts as a reference for that stretch, as the extraction holds
+    every conductor not the line's at 0 V, so it is classified by the user, never silently. Under the
+    line: :attr:`~coppernicus.engine.si.channel.ChannelProposal.covers` (track centre-lines over that
+    copper, seen from above, on the copper layer next to the track's in the stackup's order). Copper
+    on the line's own layer (coplanar) or further away stays a neighbour. A net listed unconfirmed for
+    that layer, or confirmed on any, is left to :func:`_check_reference_use` (one blocker per net)."""
+    conf = ch.confirmed_reference_nets()
+    confirmed = {n for v in conf.values() for n in v} if isinstance(conf, dict) else set(conf)
+    unconf = ch.unconfirmed_reference_nets()
+    under: Dict[Tuple[str, str], List[Tuple[str, float]]] = {}
+    for layer, net, line_layer, mm in prop.covers:
+        entered = net in (unconf.get(layer, ()) if isinstance(unconf, dict) else unconf)
+        if net in confirmed or entered or net in own:
+            continue
+        under.setdefault((layer, net), []).append((line_layer, mm))
+    for (layer, net), lines in under.items():
+        where = " and ".join(f"{lay} ({mm:.4g} mm of its centre-line)" for lay, mm in lines)
+        elsewhere = [lay for lay, nets in unconf.items() if net in nets] if isinstance(unconf, dict) else []
+        listed = f" (listed unconfirmed under {', '.join(elsewhere)} only)" if elsewhere else ""
+        bad(E.SI_NOT_CONFIRMED, f"net {net} on {layer} is not a reference net of the channel{listed}, but "
+            f"its copper lies under the channel's line on {where}, the next copper layer: it acts as a "
+            f"reference there (the extraction would hold it at 0 V); add it under reference_nets for {layer} "
+            "and confirm it, or move its copper")
+
+
 def _value_changed(confirmed_from: str, board_value: str) -> bool:
     """Whether a part confirmed from the Value ``confirmed_from`` (its ``from_value``) now has
     another Value on the board (D7: a confirmation of one Value is not one of another). The text
@@ -515,6 +564,7 @@ def _plan(board, ch: SiChannel, window_mm: Optional[float]) -> Tuple[Optional[_P
         if n in own:
             bad(E.SI_CHANNEL_INVALID, f"reference net {n} is one of the channel's own nets: a line is not "
                 f"its own reference; take {n} off reference_nets")
+    _check_unlisted_references(ch, prop, own, bad)
     if prop.nets[0] not in nets:
         bad(E.SI_CHANNEL_INVALID, f"the driver's net {prop.nets[0]} is not among the channel's nets")
     graphs = dict(zip(prop.nets, prop.graphs))
@@ -925,7 +975,7 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
         out.segments = [_segment(s, settings) for s in ext.segments]
         out.accuracy = dict(ext.accuracy())
         for seg in out.segments:
-            if seg.blocking and not (SI.is_short(seg) or seg.electrically_short):
+            if seg.blocking and not seg.electrically_short:        # a short one too (FA-1)
                 warnings.append(f"leg {leg.index} ({leg.net}) {seg.start_mm:.4g}..{seg.end_mm:.4g} mm: "
                                 f"{'; '.join(seg.blocking)}: no Z0 judged there")
         out.regions = [{"kinds": list(r.kinds), "start_mm": float(r.start_mm), "end_mm": float(r.end_mm),

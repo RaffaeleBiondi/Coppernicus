@@ -15,19 +15,25 @@ limit nothing is judged and the sections are only reported, as everywhere in Cop
 Short stretches are never judged. A section under :data:`SHORT_STRETCH_MM` (``short``), or one
 the extractor flags ``electrically_short`` (its own class: one cut at its middle, its reflection
 bounded by 2 tau / t_r whatever its impedance; only when an edge time is given, from M2), is listed
-with its length and estimate and left out of the channel's verdict, whatever its estimate or
-blocking reason. 0.1 mm of line at an effective permittivity of about 3 is a delay of about 0.6 ps
-(0.1 mm x sqrt(3) / c): electrically short for edges of 100 ps and slower.
+with its length and estimate and left out of the channel's verdict, whatever its estimate. 0.1 mm
+of line at an effective permittivity of about 3 is a delay of about 0.6 ps (0.1 mm x sqrt(3) / c):
+electrically short for edges of 100 ps and slower. But a section under 0.1 mm that something blocks
+(its variation along it not measured, no reference, coupling beyond the largest window, ...) is
+never hidden as a short stretch (owner ruling FA-1 of the Step C fix wave): it is ``no_estimate``
+and not judged with the reason, so its channel cannot pass on its other sections. A short stretch
+whose estimate is only unreliable, with nothing blocking it, stays a short stretch (owner ruling of
+Task 1.8's fix round). The extractor's ``electrically_short`` flag is checked first, as before: its
+bound holds whatever the impedance.
 
 The extraction's accuracy (spec A9) is reported, never a verdict: an accuracy shortfall is never a
 fail. Each segment falls in one class (:func:`segment_accuracy`): ``within`` (the extractor's own
-within-target flag), ``electrically_short`` (never within the target), ``short`` (under 0.1 mm and
-not within), ``above`` (a reliable estimate above ``si.options.extraction_error_pct``) or
-``no_estimate`` (blocked, or no reliable estimate). The length-weighted summary is the
-extractor's ``ChannelExtraction.accuracy()`` of each leg (within the target, electrically short,
-the rest), summed over the channel's legs, each counted once; the classes split the rest. The
-regions (the line over its own pads, vias and branch points, modelled as discontinuities) are
-given apart.
+within-target flag), ``electrically_short`` (never within the target), ``no_estimate`` (blocked,
+short or not), ``short`` (under 0.1 mm, not within and not blocked), ``above`` (a reliable estimate
+above ``si.options.extraction_error_pct``) or ``no_estimate`` (no reliable estimate). The
+length-weighted summary is the extractor's ``ChannelExtraction.accuracy()`` of each leg (within
+the target, electrically short, the rest), summed over the channel's legs, each counted once; the
+classes split the rest. The regions (the line over its own pads, vias and branch points, modelled
+as discontinuities) are given apart.
 
 A channel fails when one of its sections fails, else is not judged when a section with a limit is
 not judged (or limits are set and no section is long enough to judge), else passes when one
@@ -74,16 +80,18 @@ CLASSES = (WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE)
 PASS, FAIL, NOT_JUDGED, ERROR = "pass", "fail", "not_judged", "error"
 EXCLUDED = (SHORT, ELECTRICALLY_SHORT)
 #: Below this length a section is a short stretch: listed, never judged (owner ruling of Task 1.8's
-#: fix round). 0.1 mm at an effective permittivity of about 3 is a delay of 0.1e-3 m x sqrt(3) /
-#: 299 792 458 m/s, about 0.58 ps: electrically short for edges of 100 ps and slower (a stretch
-#: reflects at most 2 tau / t_r of the swing whatever its impedance, about 1.2 % at 100 ps).
+#: fix round), unless something blocks it (FA-1: then not judged with the reason). 0.1 mm at an
+#: effective permittivity of about 3 is a delay of 0.1e-3 m x sqrt(3) / 299 792 458 m/s, about
+#: 0.58 ps: electrically short for edges of 100 ps and slower (a stretch reflects at most
+#: 2 tau / t_r of the swing whatever its impedance, about 1.2 % at 100 ps).
 SHORT_STRETCH_MM = 0.1
 TOUCH_MM = 1e-6                    # markers this close across a branch joint are one
 RULE = ("Judged: each section's Z0 with its estimated extraction error (the band Z0 +- estimate) against "
         "the channel's limits z0_min_ohm / z0_max_ohm: inside passes, outside fails, across a limit or "
         "without a reliable estimate not judged; short stretches (under 0.1 mm, or electrically short) are "
-        "listed, never judged. The extraction's accuracy is reported, never a fail. No timing or waveform "
-        "limit is judged by si extract.")
+        "listed, never judged, but a stretch under 0.1 mm that something blocks is not judged with the "
+        "reason. The extraction's accuracy is reported, never a fail. No timing or waveform limit is judged "
+        "by si extract.")
 NO_LIMIT_NOTE = ("No Z0 limits set (limits: z0_min_ohm, z0_max_ohm): nothing is judged; the sections are "
                  "reported.")
 
@@ -112,18 +120,19 @@ def segment_accuracy(*, within_target: bool, blocking: Sequence[str], estimate_r
                      electrically_short: bool = False) -> Tuple[str, str]:
     """The accuracy class of one segment (module docstring) and why ("" when within the target).
     ``within_target`` is the extractor's flag (a reliable estimate at most the target, nothing
-    blocking, not electrically short)."""
+    blocking, not electrically short). Something blocking is checked before ``short`` (FA-1): a
+    blocked piece is never hidden as a short stretch."""
     if electrically_short:
         return ELECTRICALLY_SHORT, ("electrically short (the extractor's flag): one cut at its middle, never "
                                     "within the target; listed, never judged")
     if within_target:
         return WITHIN, ""
+    if blocking:
+        return NO_ESTIMATE, "; ".join(blocking)
     if short:
         est = "no reliable estimate" if not estimate_reliable or estimate_pct is None else \
             f"estimate {estimate_pct:.3g} %"
         return SHORT, f"a short stretch (under {SHORT_STRETCH_MM:g} mm; {est}): listed, never judged"
-    if blocking:
-        return NO_ESTIMATE, "; ".join(blocking)
     if not estimate_reliable or estimate_pct is None:
         return NO_ESTIMATE, "no reliable estimate of the extraction error (not a bound)"
     return ABOVE, f"estimate {estimate_pct:.3g} % above the {target_pct:g} % target (reported, not a fail)"
@@ -154,10 +163,11 @@ def segment_verdict(*, short: bool, blocking: Sequence[str], estimate_reliable: 
                     z0_max_ohm: Optional[float], electrically_short: bool = False
                     ) -> Tuple[str, str, Optional[str]]:
     """The Z0 verdict of one section (module docstring), why (always words) and the limit key it
-    exceeds or straddles (None otherwise)."""
+    exceeds or straddles (None otherwise). A short section that something blocks is not judged with
+    the reason, never a short stretch (FA-1)."""
     if electrically_short:
         return ELECTRICALLY_SHORT, "electrically short (the extractor's flag): listed, never judged", None
-    if short:
+    if short and not blocking:
         return SHORT, f"a short stretch (under {SHORT_STRETCH_MM:g} mm): listed, never judged", None
     reliable = estimate_reliable and estimate_pct is not None and z_ohm is not None
     why = "; ".join(blocking) if blocking else (

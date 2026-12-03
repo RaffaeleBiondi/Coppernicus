@@ -1085,15 +1085,15 @@ def test_a_reference_ending_along_a_piece_makes_its_variation_unknown(tmp_path):
 
 
 def test_the_memory_copy_is_bounded_least_recently_used_first(tmp_path):
-    """I2: the in-memory copy has the same bound as the disk copy (by the entries' JSON size): past it the
-    least recently stored or read entries go; a read makes an entry recent; storing a key again does not
-    count it twice; a disk hit is held under the same bound."""
+    """I2: the in-memory copy is bounded by the entries' JSON size (since FA-3 its own bound,
+    ``memory_max_bytes``): past it the least recently stored or read entries go; a read makes an entry
+    recent; storing a key again does not count it twice; a disk hit is held under the same bound."""
     keys, data = _keys(6), {"payload": "x" * 2000}
-    sizer = X.ExtractionCache(memory=True, disk=False, max_bytes=None)
+    sizer = X.ExtractionCache(memory=True, disk=False, memory_max_bytes=None)
     sizer.put(keys[0], data)
     size = sizer.memory_bytes
     assert size > 2000
-    cache = X.ExtractionCache(memory=True, disk=False, max_bytes=int(3.5 * size))
+    cache = X.ExtractionCache(memory=True, disk=False, memory_max_bytes=int(3.5 * size))
     for k in keys[:4]:
         cache.put(k, data)
     assert cache.memory_bytes == 3 * size <= cache.max_bytes
@@ -1109,10 +1109,34 @@ def test_the_memory_copy_is_bounded_least_recently_used_first(tmp_path):
     writer = X.ExtractionCache(tmp_path / "c", memory=False, max_bytes=None)
     for k in keys:
         writer.put(k, data)
-    reader = X.ExtractionCache(tmp_path / "c", memory=True, max_bytes=int(2.5 * size))
+    reader = X.ExtractionCache(tmp_path / "c", memory=True, memory_max_bytes=int(2.5 * size))
     assert all(reader.get(k) == data for k in keys) and reader.stats["disk_hits"] == 6
     assert reader.memory_bytes == 2 * size and all(_entry(reader, k).exists() for k in keys)
     assert X.default_cache().max_bytes == X.CACHE_MAX_BYTES and X.default_cache().memory
+
+
+def test_the_memory_copy_bound_is_a_quarter_of_the_disk_bound(tmp_path):
+    """FA-3 (Step C fix wave): the in-memory copy's default bound is CACHE_MAX_BYTES / 4 of the entries'
+    JSON (its Python objects take about 2.2 x that, stated), the disk copy's stays CACHE_MAX_BYTES; each
+    is lifted on its own (max_bytes=None: the disk copy only)."""
+    assert X.CACHE_MEMORY_MAX_BYTES == X.CACHE_MAX_BYTES // 4
+    for cache in (X.ExtractionCache(tmp_path / "d"), X.default_cache(),
+                  X.ExtractionCache(tmp_path / "free", max_bytes=None)):
+        assert cache.memory_max_bytes == X.CACHE_MAX_BYTES // 4
+    assert X.ExtractionCache(tmp_path / "d").max_bytes == X.CACHE_MAX_BYTES
+    assert X.ExtractionCache(tmp_path / "m", memory_max_bytes=None).memory_max_bytes is None
+    assert "2.2" in X.ExtractionCache.__doc__ and "CACHE_MAX_BYTES / 4" in X.ExtractionCache.__doc__
+    keys, data = _keys(4), {"payload": "x" * 2000}
+    sizer = X.ExtractionCache(memory=True, disk=False, memory_max_bytes=None)
+    sizer.put(keys[0], data)
+    size = sizer.memory_bytes
+    cache = X.ExtractionCache(tmp_path / "c", max_bytes=None, memory_max_bytes=int(2.5 * size))
+    for k in keys:
+        cache.put(k, data)
+    assert cache.memory_bytes == 2 * size and cache.stats["memory_evictions"] == 2     # the memory bound
+    assert cache.stats["evictions"] == 0 and all(_entry(cache, k).exists() for k in keys)   # disk: none
+    with pytest.raises(ValueError):
+        X.ExtractionCache(tmp_path / "bad", memory_max_bytes=0)
 
 
 def _inner_cut(layer: str) -> Cut:

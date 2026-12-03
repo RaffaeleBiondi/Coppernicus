@@ -140,7 +140,9 @@ ACCURACY = [  # (within, blocking, reliable, estimate, short, electrically short
     (False, [], True, 0.8, False, False, SI.ABOVE),
     (False, [], True, 6.0, True, False, SI.SHORT),
     (False, [], False, 6.0, True, False, SI.SHORT),           # short whatever its estimate
-    (False, ["coupling beyond the window"], True, 0.2, True, False, SI.SHORT),
+    # FA-1 (Step C fix wave): something blocking is never hidden as short (was SHORT before the wave)
+    (False, ["coupling beyond the window"], True, 0.2, True, False, SI.NO_ESTIMATE),
+    (False, ["variation along it not measured: refused"], False, None, True, False, SI.NO_ESTIMATE),
     (False, [], True, 0.2, False, True, SI.ELECTRICALLY_SHORT),   # its own class, never within
     (False, [], True, 6.0, True, True, SI.ELECTRICALLY_SHORT),
 ]
@@ -169,7 +171,11 @@ VERDICT = [  # (short, blocking, reliable, estimate %, Z ohm, min, max) -> (verd
     (False, [], True, 1.0, 44.0, 45.0, None, SI.FAIL, "z0_min_ohm"),
     (False, [], True, 1.0, 56.0, None, 55.0, SI.FAIL, "z0_max_ohm"),
     (True, [], True, 11.0, 70.0, 45.0, 55.0, SI.SHORT, None),                # listed, never judged
-    (True, ["no reference"], False, None, None, 45.0, 55.0, SI.SHORT, None),
+    (True, [], False, 6.0, 70.0, 45.0, 55.0, SI.SHORT, None),                # unreliable alone: still short
+    # FA-1 (Step C fix wave): something blocking is never hidden as short (was SHORT before the wave)
+    (True, ["no reference"], False, None, None, 45.0, 55.0, SI.NOT_JUDGED, None),
+    (True, ["variation along it not measured: refused"], False, None, 50.0, 45.0, 55.0, SI.NOT_JUDGED, None),
+    (True, ["variation along it not measured: refused"], False, None, 50.0, None, None, SI.NOT_JUDGED, None),
 ]
 
 
@@ -1217,3 +1223,150 @@ def test_an_out_folder_that_is_a_file_is_an_input_error_before_anything_is_solve
 def test_the_z0_limit_keys_are_defined_once():
     """Review S M6: project.SI_Z0_LIMIT_KEYS is the one definition."""
     assert not hasattr(SI, "Z0_LIMIT_KEYS")
+
+
+# ---------------------------------------------------------------------- Step C fix wave (part S)
+
+UNKNOWN = "variation along it not measured: refused by the test"
+
+
+def test_a_blocked_short_piece_holds_the_channel_not_judged_with_its_reason():
+    """FA-1: a piece under 0.1 mm that something blocks (here its variation is not measured) is never
+    hidden as a short stretch: it is no_estimate and not judged with the reason, so the channel cannot
+    pass on its other sections. A short stretch with only an unreliable estimate stays a short stretch
+    (owner ruling of Task 1.8's fix round)."""
+    segs = [_seg(0, 0.0, 20.0), _seg(1, 20.0, 20.0875, est=None, rel=False, within=False, blocking=[UNKNOWN]),
+            _seg(2, 20.0875, 20.175, est=6.0, rel=False, within=False), _seg(3, 20.175, 40.0)]
+    ch = _chan(segs, Z0_OK)
+    verdict, _, failed, held = SI.channel_verdict(ch)
+    assert verdict == SI.NOT_JUDGED and failed == []
+    (h,) = held
+    assert h["start_mm"] == 20.0 and UNKNOWN in h["reason"]
+    acc = SI.channel_accuracy(ch)
+    assert [s["start_mm"] for s in acc["short_stretches"]] == [20.0875]
+    assert acc["no_estimate_length_mm"] == pytest.approx(0.0875, rel=1e-6)
+    assert acc["short_length_mm"] == pytest.approx(0.0875, rel=1e-6)
+    assert SI.extraction_verdict([_chan(segs)])[0] == SI.NOT_JUDGED          # no limit: nothing judged
+
+
+def test_an_unknown_short_piece_on_a_board_holds_the_channel_not_judged(tmp_path, monkeypatch):
+    """FA-1 with the M1 fix wave's probe A: the neighbour board passes 45..55 ohm. With the end cuts of
+    its first split section refused by the solver, that section's variation is unknown and its halves
+    (0.0875 mm, under the short-stretch length) are blocked: not judged with the reason (they were
+    short stretches before the wave), never listed as short stretches, and said in the warnings. The
+    refused cuts have the geometry of the uniform sections beside them (the same keys), so those are
+    not extracted either: the channel-level rule alone is the test above."""
+    from coppernicus.engine.si import extract as X
+    path = _project(tmp_path, S.neighbour_board, [_channel(z0=Z0_OK)])
+    seen = []
+    real_extract = service.extract_channel
+
+    def spy(*a, **k):
+        seen.append(real_extract(*a, **k))
+        return seen[-1]
+    monkeypatch.setattr(service, "extract_channel", spy)
+    assert _extract(path)["verdict"] == "pass"
+    (ext,) = seen
+    k = next(s.section for s in ext.segments if not s.uniform and s.depth >= 1)
+    mine = [s for s in ext.segments if s.section == k]
+    ends = {mine[0].cut_keys[0], mine[-1].cut_keys[2]}
+    refused = []
+    real_solve = X._solve_cut
+
+    def solve(cut, settings, cache, key):
+        if cut.key in ends:
+            refused.append(cut.key)
+            raise ValueError("refused by the test")
+        return real_solve(cut, settings, cache, key)
+    monkeypatch.setattr(X, "_solve_cut", solve)
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "fresh-cache"))     # nothing cached: solved
+    doc = _extract(path, out_dir=tmp_path / "out2")
+    assert refused, "the patched solver was reached (no cache hit)"
+    (ch,) = doc["channels"]
+    segs = [s for leg in ch["legs"] for s in leg["segments"]]
+    unknown = [s for s in segs if any(b.startswith("variation along it not measured") for b in s["blocking"])]
+    assert unknown and all(s["length_mm"] < SI.SHORT_STRETCH_MM for s in unknown)
+    for s in unknown:
+        assert (s["accuracy"], s["verdict"]) == ("no_estimate", "not_judged")
+        assert "variation along it not measured" in s["verdict_reason"]
+        assert "variation along it not measured" in s["accuracy_reason"]
+    assert (doc["verdict"], ch["verdict"], cli._exit_for_si(doc)) == ("not_judged", "not_judged", 3)
+    held = {n["start_mm"]: n["reason"] for n in doc["not_judged"]}
+    assert all("variation along it not measured" in held[s["start_mm"]] for s in unknown)
+    listed = {s["start_mm"] for s in ch["accuracy"]["short_stretches"]}
+    assert not listed & {s["start_mm"] for s in unknown}
+    for s in unknown:                                                  # said once in the warnings too
+        assert any(f"{s['start_mm']:.4g}..{s['end_mm']:.4g} mm" in w and "no Z0 judged there" in w
+                   for w in ch["warnings"])
+
+
+GND_OK = {"net": "GND", "confirmed": True}
+
+
+def _unlisted_board(line_layer, planes, pour_gap_mm=None):
+    """U1.1 (0, 0) -> a 0.35 mm SIG track on ``line_layer`` -> U2.1 (40, 0), both pads on that layer;
+    ``planes``: {layer id: net} of planes under the whole line; ``pour_gap_mm``: a SHLD pour on the
+    line's own layer beside it, that far from the track's edge (coplanar)."""
+    b = S.SyntheticBoard("unlisted", S.si_stackup())
+    b.square_pad("U1", "1", "SIG", 0, 0, 0.6, layers=(line_layer,), value="DRIVER")
+    b.square_pad("U2", "1", "SIG", 40, 0, 0.6, layers=(line_layer,), value="RECEIVER")
+    b.track("SIG", line_layer, 0.35, (0, 0), (40, 0))
+    for layer, net in planes.items():
+        b.zone(net, layer, box(-5, -5, 45, 5))
+    if pour_gap_mm is not None:
+        y = 0.175 + pour_gap_mm
+        b.zone("SHLD", line_layer, box(-5, y, 45, y + 3))
+    return b.snapshot()
+
+
+UNDER = [  # the probes of the M1 fix wave's report S, concern 1 (and the far side's mirror image)
+    ("under the line", S.F, {S.IN1: "X", S.IN2: "GND"}, "In1.Cu", "F.Cu"),
+    ("far side", S.IN2, {S.IN1: "X", S.B: "GND"}, "In1.Cu", "In2.Cu"),
+    ("far side, mirror", S.IN2, {S.IN1: "GND", S.B: "X"}, "B.Cu", "In2.Cu"),
+]
+
+
+@pytest.mark.parametrize("net", ["SHLD", "VCC"])
+@pytest.mark.parametrize("probe,line,planes,where,line_layer", UNDER, ids=[u[0] for u in UNDER])
+def test_an_unlisted_net_under_the_line_on_the_next_layer_blocks_naming_net_and_layer(
+        tmp_path, net, probe, line, planes, where, line_layer):
+    """FS-1: copper of a net reference_nets does not list, under the line's projection on the copper
+    layer next to the line's own (between the line and its confirmed reference, or on its far side),
+    acts as a reference there (the extraction would hold it at 0 V): the channel blocks with
+    si_not_confirmed naming the net and its layer, whatever the net is called."""
+    planes = {lay: (net if n == "X" else n) for lay, n in planes.items()}
+    path = _project(tmp_path, lambda: _unlisted_board(line, planes), [_channel(refs=[GND_OK], z0=Z0_OK)])
+    with pytest.raises(ServiceError) as e:
+        _extract(path)
+    assert e.value.code == "si_not_confirmed"
+    assert f"net {net} on {where}" in e.value.message and line_layer in e.value.message
+    assert "acts as a reference" in e.value.message and "reference_nets" in e.value.message
+
+
+def test_an_unlisted_net_entered_only_under_another_layer_blocks_too(tmp_path):
+    """FS-1, per-layer form: SHLD entered (unconfirmed) under B.Cu only, its plane on In1.Cu under the
+    F.Cu line: it has no entry for In1.Cu and is confirmed nowhere, so it blocks there (before the wave
+    only the B.Cu entry's 'not used' warning was given)."""
+    refs = {"In2.Cu": [GND_OK], "B.Cu": [{"net": "SHLD"}]}
+    board = lambda: _unlisted_board(S.F, {S.IN1: "SHLD", S.IN2: "GND"})        # noqa: E731
+    with pytest.raises(ServiceError) as e:
+        _extract(_project(tmp_path, board, [_channel(refs=refs)]))
+    assert e.value.code == "si_not_confirmed" and "net SHLD on In1.Cu" in e.value.message
+
+
+NEIGHBOURS = [
+    ("far side, not adjacent", {S.IN1: "GND", S.IN2: "SHLD"}, None),
+    ("far side, not adjacent, B.Cu", {S.IN1: "GND", S.B: "SHLD"}, None),
+    ("coplanar 0.3 mm", {S.IN1: "GND"}, 0.3),
+    ("coplanar 1.0 mm", {S.IN1: "GND"}, 1.0),
+    ("coplanar 2.0 mm", {S.IN1: "GND"}, 2.0),
+]
+
+
+@pytest.mark.parametrize("case,planes,gap", NEIGHBOURS, ids=[n[0] for n in NEIGHBOURS])
+def test_coplanar_or_non_adjacent_unlisted_copper_stays_a_neighbour(tmp_path, case, planes, gap):
+    """FS-1: an unlisted net's copper on the line's own layer (coplanar), or on a far-side layer that is
+    not next to the line's (behind the confirmed reference), is a neighbour as before: nothing blocks."""
+    path = _project(tmp_path, lambda: _unlisted_board(S.F, planes, gap), [_channel(refs=[GND_OK])])
+    (ch,) = _extract(path)["channels"]
+    assert "error" not in ch and ch["legs"] and ch["legs"][0]["segments"]
