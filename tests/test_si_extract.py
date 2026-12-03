@@ -909,3 +909,89 @@ def test_the_accuracy_summary_weighs_by_length(stripline_short):
     summ = ch.summary()
     assert summ["accuracy"] == acc
     assert all("electrically_short" in seg for seg in summ["segments"])
+
+
+# ---- rulings on the fix wave: the edge time's definition, runs of adjacent short pieces --------------------
+
+
+def test_measured_edge_times_convert_to_the_0_100_ramp_time():
+    """For a linear ramp the 20-80 % time is 0.6 and the 10-90 % time 0.8 of the 0-100 % time."""
+    assert X.ramp_time_0_100_s(0.6e-9, "20-80") == pytest.approx(1e-9, rel=1e-12)
+    assert X.ramp_time_0_100_s(0.8e-9, "10-90") == pytest.approx(1e-9, rel=1e-12)
+    assert X.ramp_time_0_100_s(1e-9, "0-100") == 1e-9
+    assert X.ramp_time_0_100_s(0.6e-9) == pytest.approx(1e-9, rel=1e-12)        # IBIS [Ramp]: 20-80 %
+    for bad in (dict(measured_s=1e-9, levels="30-70"), dict(measured_s=0.0), dict(measured_s=-1e-9),
+                dict(measured_s=float("nan"))):
+        with pytest.raises(ValueError):
+            X.ramp_time_0_100_s(**bad)
+
+
+def _short_runs(ch: X.ChannelExtraction):
+    """Maximal runs of adjacent (touching) electrically short segments, in path order."""
+    runs, cur = [], []
+    for s in ch.segments:
+        if s.electrically_short and cur and abs(s.start_mm - cur[-1].end_mm) <= 1e-6:
+            cur.append(s)
+            continue
+        if cur:
+            runs.append(cur)
+        cur = [s] if s.electrically_short else []
+    return runs + ([cur] if cur else [])
+
+
+def _tau_s(seg) -> float:
+    return seg.length_mm * 1e-3 * seg.extraction.delay_s_per_m
+
+
+@pytest.fixture(scope="module")
+def stripline_runs(stripline_plain):
+    """The stripline board's via transitions as runs of adjacent pieces (every piece short at a 1 s edge),
+    each piece's delay, and two edges: between "every piece passes alone" and "the longest run fails as a
+    whole", and just above that run's own threshold (the control)."""
+    every = _channel(syn.stripline_board(), cache=_shared(stripline_plain), t_r_s=1.0)
+    runs = [[(s.start_mm, s.end_mm, _tau_s(s)) for s in run] for run in _short_runs(every)]
+    half = X.DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING / 100 / 2
+    t_piece = 2 * max(t for run in runs for _, _, t in run) / half      # slowest edge any piece needs alone
+    t_run = 2 * max(math.fsum(t for _, _, t in run) for run in runs) / half
+    assert any(len(run) > 1 for run in runs) and t_piece < t_run          # the case exists on this board
+    return runs, half, 0.5 * (t_piece + t_run), 1.01 * t_run
+
+
+def test_a_run_of_short_pieces_must_pass_the_bound_as_a_whole(stripline_plain, stripline_runs):
+    """Each piece passes 2τ/t_r ≤ ε/2 alone, but their reflections can add coherently: a run whose
+    summed delay fails the bound is subdivided as without an edge time; a run that passes stays short."""
+    runs, half, edge, _ = stripline_runs
+    ch = _channel(syn.stripline_board(), cache=_shared(stripline_plain), t_r_s=edge)
+    by_span = {(s.start_mm, s.end_mm): s for s in ch.segments}
+    plain = {(s.start_mm, s.end_mm): s for s in stripline_plain.segments}
+    failing = [run for run in runs if 2 * math.fsum(t for _, _, t in run) / edge > half]
+    passing = [run for run in runs if 2 * math.fsum(t for _, _, t in run) / edge <= half]
+    assert failing and passing
+    for run in failing:
+        assert all(2 * t / edge <= half for _, _, t in run)                # every piece alone passes
+        a, b = run[0][0], run[-1][1]
+        mine = [s for s in ch.segments if s.start_mm >= a - 1e-9 and s.end_mm <= b + 1e-9]
+        assert mine and not any(s.electrically_short for s in mine)
+        for s in mine:                                                     # chased exactly as without t_r
+            p = plain[(s.start_mm, s.end_mm)]
+            assert (s.depth, s.variation_pct, s.cut_keys, s.blocking) == (p.depth, p.variation_pct,
+                                                                           p.cut_keys, p.blocking)
+        assert any(i.kind == X.SHORT_RUN_OVER_BOUND and f"{run[0][0]:.6g}..{run[0][1]:.6g} mm" in i.message
+                   for i in ch.issues)
+    for run in passing:                                                    # the control within the channel
+        assert all(by_span[(a, b)].electrically_short for a, b, _ in run)
+    for run in _short_runs(ch):
+        assert 2 * math.fsum(_tau_s(s) for s in run) / edge <= half
+    assert any("adjacent short pieces" in a and "sum of their delays" in a for a in ch.assumptions)
+
+
+def test_a_run_within_the_bound_as_a_whole_stays_short(stripline_plain, stripline_runs):
+    """Control: just above the longest run's own threshold every run passes as a whole and every piece
+    stays short; nothing is reported as a run over the bound."""
+    runs, half, _, edge = stripline_runs
+    ch = _channel(syn.stripline_board(), cache=_shared(stripline_plain), t_r_s=edge)
+    by_span = {(s.start_mm, s.end_mm): s for s in ch.segments}
+    for run in runs:
+        assert 2 * math.fsum(t for _, _, t in run) / edge <= half
+        assert all(by_span[(a, b)].electrically_short for a, b, _ in run)
+    assert X.SHORT_RUN_OVER_BOUND not in {i.kind for i in ch.issues}
