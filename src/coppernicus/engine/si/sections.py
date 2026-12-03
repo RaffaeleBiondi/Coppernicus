@@ -97,7 +97,8 @@ Events and sections
 Keys
     Identical cuts share one key: the SHA-256 of a canonical form, the cut in its own frame (u
     across from the centre-line, z from the board stackup; no position, length or item id): the
-    signal's rectangle, every copper rectangle with its role, net and layer, the window, the
+    signal's rectangle and layer name (Task 1.5's per-layer etch base reads it), every copper
+    rectangle with its role, net and layer, the window, the
     dielectric bands with epsilon_r and loss tangent, the masks; lengths quantized to the 1 nm
     noding grid (``xsection.GRID_MM``, the grid the extractor snaps to), material values to 12
     significant digits; the smaller of the form and its mirror image (u -> -u), so that a path
@@ -166,7 +167,7 @@ SHORT_SECTION_MM = 0.01
 #: cannot mesh; real copper this narrow across a line is below any etch.
 MIN_CHORD_MM = 1e-3
 #: The canonical form's version: changes when the form does.
-KEY_VERSION = "si-cut-1"
+KEY_VERSION = "si-cut-2"
 
 # Roles of the copper in a cut
 ROLE_NEIGHBOUR = "neighbour"
@@ -281,7 +282,7 @@ class Cut:
             x, y = sorted((sign * a, sign * b))
             return (_q(x), _q(y))
         s = self.signal
-        signal = (iv(s.u0_mm, s.u1_mm), _q(s.z0_mm), _q(s.z1_mm))
+        signal = (s.layer, iv(s.u0_mm, s.u1_mm), _q(s.z0_mm), _q(s.z1_mm))
         copper = tuple(sorted((c.role, c.net, c.layer, _q(c.z0_mm), _q(c.z1_mm)) + iv(c.u0_mm, c.u1_mm)
                               for c in self.copper))
         bands = tuple(sorted((_q(b.z0_mm), _q(b.z1_mm), _f(b.epsilon_r), _f(b.loss_tangent))

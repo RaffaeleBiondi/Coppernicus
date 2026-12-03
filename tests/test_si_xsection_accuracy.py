@@ -816,6 +816,34 @@ def test_enlarged_box_continues_a_reference_segment_on_the_wall_along_itself():
     assert lines.length == pytest.approx(b.x1_mm - b.x0_mm, rel=1e-12)
 
 
+def _held_beside_a_short_plane(prefix: str) -> CrossSection:
+    """The short-plane microstrip (its plane stops 1 mm short of both side walls) with a neighbour's copper
+    on the line's layer from x = 8 mm to the right wall: copper the extractor holds at 0 V because the
+    window cuts it (named ``held:…``), or the same copper as a true reference."""
+    sec = _short_plane_microstrip()
+    agg = Conductor(f"{prefix}AGG", "reference", (PolygonShape.rectangle(8.0, sec.box.x1_mm, 0.2, 0.235),))
+    return CrossSection(sec.conductors + (agg,), sec.dielectrics, sec.box)
+
+
+def test_held_copper_is_no_reference_reaching_a_wall_and_is_not_continued():
+    """M1 review A, M6: copper held at 0 V at the window's edge (a neighbour cut there) reaches a side wall
+    only because the window cuts it: it is not taken as a reference reaching the wall (the second
+    doubling still runs: no true reference reaches a side wall), and the box check does not continue it
+    to the new walls as if it were a plane; the same copper as a reference is continued."""
+    from coppernicus.engine.si import xsection_accuracy as xa
+
+    held = _held_beside_a_short_plane(xa.HELD_PREFIX)
+    big = enlarged(held)
+    by_name = {c.name: c for c in big.conductors}
+    assert by_name[f"{xa.HELD_PREFIX}AGG"] == held.conductors[-1]
+    plane = enlarged(_held_beside_a_short_plane("reference:"))
+    agg = next(c for c in plane.conductors if c.name == "reference:AGG")
+    assert shapely.union_all([shapely.Polygon(s.exterior_mm) for s in agg.shapes]).bounds[2] == \
+        pytest.approx(plane.box.x1_mm, rel=1e-12)
+    ex = extract(held)
+    assert ex.domain.box_2 is not None and ex.box_check_2 is not None
+
+
 def test_pair_modes_need_a_symmetric_pair():
     c = np.array([[1.0e-10, -2.0e-11], [-2.0e-11, 1.0e-10]])
     c0 = c / 3.0

@@ -458,7 +458,9 @@ def test_window_cap_holds_a_cut_neighbour_at_zero_volts():
 
 def test_window_grows_for_a_neighbour_coupling_beyond_it(tmp_path):
     """AGG lies entirely beyond a 0.5 mm window: the probe of the doubled cut finds Kb ≥ 1e-3 and the
-    window doubles; the probe agrees with the extraction at the grown window (same Maxwell element)."""
+    window doubles; the probe agrees with the extraction at the grown window (same Maxwell element): it is
+    that extraction's coarsest (4h) level exactly, so it differs from the extrapolated Kb by exactly the
+    4h level's difference from the extrapolated value (M1 review A, M9: no invented tolerance)."""
     cache = _fresh(tmp_path)
     ch = _channel(syn.neighbour_board(), 0.5, cache=cache)
     _tiles(ch)
@@ -469,9 +471,18 @@ def test_window_grows_for_a_neighbour_coupling_beyond_it(tmp_path):
     mid = next(s for s in ch.segments if s.uniform and 10.0 <= s.start_mm and s.end_mm <= 30.0)
     kb_extracted = dict(mid.extraction.kb)["neighbour:AGG"]
     cutter = PathCutter(syn.neighbour_board(), *_path(syn.neighbour_board()), REFS, syn.si_materials())
-    probe = X.probe_beyond(cutter.cut(20.0, 1.0), (-0.5, 0.5), cache=cache)
+    doubled = cutter.cut(20.0, 1.0)
+    assert doubled.key == mid.cut_keys[1]                     # the segment's own cut
+    probe = X.probe_beyond(doubled, (-0.5, 0.5), cache=cache)
     assert probe["AGG"] >= X.DEFAULT_KB_LIMIT
-    assert probe["AGG"] == pytest.approx(kb_extracted, rel=0.05)
+    settings = X.ExtractorSettings()
+    ex = extract_section(X.cut_cross_section(doubled, settings).section, settings.mesh, settings.control)
+    j = ex.names.index("neighbour:AGG")
+    kb_4h = X._kb(ex.levels[0].c_f_per_m, ex.levels[0].c0_f_per_m, j)
+    assert X._kb(ex.c_f_per_m, ex.c0_f_per_m, j) == pytest.approx(kb_extracted, rel=EXACT)
+    assert probe["AGG"] == pytest.approx(kb_4h, rel=EXACT)
+    print(f"probe Kb {probe['AGG']:.6g} = the 4h level; extrapolated {kb_extracted:.6g} "
+          f"({100 * (probe['AGG'] / kb_extracted - 1):.3g} %: the 4h level's discretisation)")
 
 
 def test_probe_decides_beyond_per_island(tmp_path):
@@ -995,3 +1006,214 @@ def test_a_run_within_the_bound_as_a_whole_stays_short(stripline_plain, striplin
         assert 2 * math.fsum(t for _, _, t in run) / edge <= half
         assert all(by_span[(a, b)].electrically_short for a, b, _ in run)
     assert X.SHORT_RUN_OVER_BOUND not in {i.kind for i in ch.issues}
+
+
+# ---- M1 review A fix wave ---------------------------------------------------------------------------------
+
+
+def _first_split_section(ch: X.ChannelExtraction):
+    """A non-uniform section split at least once: its index and its start and end cuts' keys."""
+    k = next(s.section for s in ch.segments if not s.uniform and s.depth >= 1)
+    mine = [s for s in ch.segments if s.section == k]
+    return k, mine[0].cut_keys[0], mine[-1].cut_keys[2]
+
+
+@pytest.mark.parametrize("how", ["fails", "no reference"])
+def test_an_unmeasurable_variation_is_unknown_never_zero(how, neighbour_default, tmp_path, monkeypatch):
+    """I1 (the review's probe A): both end cuts of a non-uniform section fail to extract (a solver
+    refusal), or have no reference while its middle cut has one: the variation along it is not measured.
+    It is unknown, never 0: the piece is split once more, and each half (one end still that cut) stays
+    unknown: not within the target, blocked, no reliable estimate, an issue naming the section and why."""
+    k, start, end = _first_split_section(neighbour_default)
+    assert all(s.within_target for s in neighbour_default.segments if s.section == k)
+    real = X._solve_cut
+
+    def solve(cut, settings, cache, key):
+        if cut.key not in (start, end):
+            return real(cut, settings, cache, key)
+        if how == "fails":
+            raise ValueError("refused by the test")
+        return dataclasses.replace(real(cut, settings, cache, key), z_line_ohm=None, delay_s_per_m=None,
+                                   eps_eff_line=None, no_reference=True)
+
+    monkeypatch.setattr(X, "_solve_cut", solve)
+    ch = _channel(syn.neighbour_board(), cache=_fresh(tmp_path))
+    _tiles(ch)
+    mine = [s for s in ch.segments if s.section == k]
+    assert [s.depth for s in mine] == [1, 1]
+    why = "refused by the test" if how == "fails" else "no reference"
+    for s in mine:
+        assert s.extraction is not None and s.extraction.z_line_ohm is not None     # the middle has a Z
+        assert s.variation_pct is None and why in s.variation_unmeasured
+        assert not s.within_target and not s.estimate_reliable and s.error_estimate_pct is None
+        assert any(b.startswith("variation along it not measured") and why in b for b in s.blocking)
+        assert "variation along it not measured" in s.error_text
+    issues = [i for i in ch.issues if i.kind == X.VARIATION_UNMEASURED]
+    assert sorted(i.segment for i in issues if i.section == k) == [s.index for s in mine]
+    assert all(f"section {i.section}" in i.message and why in i.message for i in issues)
+    for i in issues:                    # the mirror-image section across AGG shares the two cuts' keys
+        seg = ch.segments[i.segment]
+        assert {seg.cut_keys[0], seg.cut_keys[2]} & {start, end} and seg.variation_unmeasured
+    assert not ch.within_target
+
+
+def _wedge_board():
+    """A microstrip whose In1.Cu GND plane narrows from its full width at x = 15 mm to a tip under the line
+    at x = 20 mm (the review's probe C); the line goes on to 30 mm with no plane under it."""
+    b = SyntheticBoard("si_wedge", syn.si_stackup())
+    b.square_pad("U1", "1", "SIG", 0.0, 0.0, 0.6, value="DRIVER")
+    b.square_pad("U2", "1", "SIG", 30.0, 0.0, 0.6, value="RECEIVER")
+    b.track("SIG", F, 0.35, (0.0, 0.0), (30.0, 0.0))
+    b.zone("GND", IN1, shapely.Polygon([(-5.0, -5.0), (15.0, -5.0), (20.0, 0.0), (15.0, 5.0), (-5.0, 5.0)]))
+    return b.snapshot()
+
+
+def test_a_reference_ending_along_a_piece_makes_its_variation_unknown(tmp_path):
+    """I1 (probe C): the piece ending at the plane's tip has a reference at its middle and none in its end
+    cut: unknown. Split once more, the half between two cuts with a reference is measured; the half
+    reaching the tip is still unknown: blocked, with the issue."""
+    ch = _channel(_wedge_board(), cache=_fresh(tmp_path))
+    _tiles(ch)
+    (seg,) = [s for s in ch.segments if s.variation_unmeasured]
+    assert seg.end_mm == pytest.approx(20.0, abs=1e-9) and seg.depth == 1
+    assert seg.extraction.z_line_ohm is not None and ch.cuts[seg.cut_keys[2]].no_reference
+    assert "no reference" in seg.variation_unmeasured and not seg.within_target
+    (issue,) = [i for i in ch.issues if i.kind == X.VARIATION_UNMEASURED]
+    assert issue.segment == seg.index and issue.section == seg.section
+    other = [s for s in ch.segments if s.section == seg.section and s is not seg]
+    assert other and all(s.variation_pct is not None and not s.variation_unmeasured for s in other)
+
+
+def test_the_memory_copy_is_bounded_least_recently_used_first(tmp_path):
+    """I2: the in-memory copy has the same bound as the disk copy (by the entries' JSON size): past it the
+    least recently stored or read entries go; a read makes an entry recent; storing a key again does not
+    count it twice; a disk hit is held under the same bound."""
+    keys, data = _keys(6), {"payload": "x" * 2000}
+    sizer = X.ExtractionCache(memory=True, disk=False, max_bytes=None)
+    sizer.put(keys[0], data)
+    size = sizer.memory_bytes
+    assert size > 2000
+    cache = X.ExtractionCache(memory=True, disk=False, max_bytes=int(3.5 * size))
+    for k in keys[:4]:
+        cache.put(k, data)
+    assert cache.memory_bytes == 3 * size <= cache.max_bytes
+    assert cache.get(keys[0]) is None and cache.stats["memory_evictions"] == 1
+    assert cache.get(keys[1]) == data                         # keys[1] now the most recent
+    cache.put(keys[4], data)
+    cache.put(keys[4], data)                                  # stored again: not counted twice
+    assert cache.memory_bytes == 3 * size
+    assert cache.get(keys[1]) == data and cache.get(keys[2]) is None
+    assert cache.stats["memory_evictions"] == 2 and cache.stats["evictions"] == 0
+    cache.clear_memory()
+    assert cache.memory_bytes == 0
+    writer = X.ExtractionCache(tmp_path / "c", memory=False, max_bytes=None)
+    for k in keys:
+        writer.put(k, data)
+    reader = X.ExtractionCache(tmp_path / "c", memory=True, max_bytes=int(2.5 * size))
+    assert all(reader.get(k) == data for k in keys) and reader.stats["disk_hits"] == 6
+    assert reader.memory_bytes == 2 * size and all(_entry(reader, k).exists() for k in keys)
+    assert X.default_cache().max_bytes == X.CACHE_MAX_BYTES and X.default_cache().memory
+
+
+def _inner_cut(layer: str) -> Cut:
+    c = _band_cut()
+    line = CutCopper("signal", "S", layer, -0.15, 0.15, 0.25, 0.285)
+    return Cut(line, c.copper, c.dielectrics, c.window_mm)
+
+
+def test_the_signal_layer_is_in_the_cut_key():
+    """M1: the per-layer etch base reads the signal's layer name, so two cuts differing only in it (same z,
+    an inner line) are two keys: here their trapezoids are mirror images."""
+    a, b = _inner_cut("In2.Cu"), _inner_cut("In3.Cu")
+    s = X.ExtractorSettings(etch_top_width_reduction_mm_per_mm=0.7, etch_base_by_layer=(("In2.Cu", "top"),))
+    assert _outline(X.cut_cross_section(a, s), "signal") != _outline(X.cut_cross_section(b, s), "signal")
+    assert a.key != b.key and X.cache_key(a, s) != X.cache_key(b, s)
+
+
+@pytest.mark.parametrize("doc", ["[]", "1", '"x"', "null", '{"format": 1, "key": "KEY", "data": []}'])
+def test_a_cache_entry_that_is_not_an_object_is_a_miss(doc, tmp_path):
+    """M2: valid JSON that is not the entry's object is a miss, never an abort."""
+    cache = _fresh(tmp_path)
+    key = X.cache_key(_materials_cut(), CHEAP)
+    path = _entry(cache, key)
+    path.parent.mkdir(parents=True)
+    path.write_text(doc.replace("KEY", key))
+    assert cache.get(key) is None and cache.stats["misses"] == 1
+
+
+@pytest.fixture(scope="module")
+def materials_extraction(tmp_path_factory):
+    return X.extract_cut(_materials_cut(), CHEAP, cache=X.ExtractionCache(tmp_path_factory.mktemp("mat")))
+
+
+@pytest.mark.parametrize("field, value", [("z_line_ohm", "abc"), ("estimate_reliable", "yes"),
+                                          ("names", "signal"), ("c_f_per_m", [[1.0, 2.0]]), ("kb", 5),
+                                          ("estimate_pct", None), ("warnings", [1])])
+def test_an_extraction_entry_of_wrong_types_is_solved_again(field, value, materials_extraction):
+    """M2: an entry whose fields have the wrong types (or a matrix not of the names' size) is a miss."""
+    e = materials_extraction
+    bad = e.to_json()
+    bad[field] = value
+    cache = X.ExtractionCache(memory=True, disk=False)
+    cache.put(e.cache_key, bad)
+    again = X.extract_cut(_materials_cut(), CHEAP, cache=cache)
+    assert not again.from_cache and again.z_line_ohm == e.z_line_ohm
+
+
+@pytest.mark.parametrize("stored", [{"kb": {"V": "abc"}}, {"kb": {"V": None}}, {"kb": {"V": True}},
+                                    {"kb": ["V"]}, {"kb": {"V": float("nan")}}, {"kb": {"V": -0.5}}])
+def test_a_probe_entry_of_wrong_types_is_probed_again(stored):
+    """M2: a stored probe whose couplings are not numbers in [0, 1) is a miss, in both readers."""
+    far = CutCopper("neighbour", "V", "F.Cu", 1.5, 1.7, 0.4, 0.435)
+    cut, window = _band_cut(extra=(far,), window=(-2.0, 2.0)), (-1.0, 1.0)
+    cache = X.ExtractionCache(memory=True, disk=False)
+    cache.put(X._probe_key(cut, window, CHEAP), stored)
+    kb = X.probe_beyond(cut, window, CHEAP, cache=cache)
+    assert set(kb) == {"V"} and 0 < kb["V"] < 1
+    other = X.ExtractionCache(memory=True, disk=False)
+    other.put(X._probe_key(cut, window, CHEAP), stored)
+    counts = {}
+    ((found, err),) = X._probe_all([(cut, window)], CHEAP, other, counts, X._Runner(1))
+    assert err is None and found == kb and counts["probes"] == 1
+
+
+SKIN_ERRORS = (ValueError("no surface charge"), RuntimeError("a check failed"),
+               ZeroDivisionError("float division by zero"))
+
+
+@pytest.mark.parametrize("error", SKIN_ERRORS, ids=lambda e: type(e).__name__)
+def test_the_skin_step_never_costs_the_z(error, tmp_path, monkeypatch):
+    """M3: the loss-only skin factor failing in any way leaves the cut's Z, and its None says why."""
+    def fail(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(X, "skin_factor", fail)
+    e = X.extract_cut(_materials_cut(), CHEAP, cache=_fresh(tmp_path))
+    assert e.z_line_ohm > 0 and e.skin is None
+    assert any("skin-effect factor not computed" in w and str(error) in w for w in e.warnings)
+
+
+def test_the_probe_keeps_floating_copper_inside_the_window_floating(tmp_path):
+    """M4: a floating island inside the window stays charge-neutral in the probe, as in the extraction:
+    the probe of the copper beyond is then that extraction's coarsest (4h) level exactly (grounding the
+    island, the probe's old rule, shields the copper beyond it)."""
+    island = CutCopper("floating", "", "F.Cu", 0.5, 0.8, 0.4, 0.435)
+    far = CutCopper("neighbour", "V", "F.Cu", 1.3, 1.5, 0.4, 0.435)
+    cut, window = _band_cut(extra=(island, far), window=(-2.0, 2.0)), (-1.0, 1.0)
+    built = X.cut_cross_section(cut, CHEAP, beyond=window)
+    roles = {c.name: c.role for c in built.section.conductors}
+    assert roles["floating:1"] == xs.ROLE_FLOATING and roles["beyond:V"] == xs.ROLE_SIGNAL
+    assert not any(n.startswith("other:floating") for n in roles)
+    probe = X.probe_beyond(cut, window, CHEAP, cache=_fresh(tmp_path))
+    ex = extract_section(X.cut_cross_section(cut, CHEAP).section, CHEAP.mesh, CHEAP.control)
+    j = ex.names.index("neighbour:V")
+    assert probe["V"] == pytest.approx(X._kb(ex.levels[0].c_f_per_m, ex.levels[0].c0_f_per_m, j), rel=EXACT)
+
+
+def test_a_section_without_a_confirmed_reference_is_not_within_the_target(tmp_path):
+    """M5: Task 1.4's per-layer verdict (GND confirmed on B.Cu only: no confirmed reference under the
+    F.Cu line) blocks the segment, though the solver refers the line to the unconfirmed plane."""
+    ch = _channel(syn.microstrip_board(), refs={"B.Cu": ["GND"]}, cache=_fresh(tmp_path))
+    (seg,) = ch.segments
+    assert ch.sections.sections[0].no_reference and seg.extraction.z_line_ohm is not None
+    assert any("no confirmed reference" in b for b in seg.blocking)
+    assert not seg.within_target and not ch.within_target

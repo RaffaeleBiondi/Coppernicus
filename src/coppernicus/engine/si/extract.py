@@ -39,11 +39,12 @@ the window has none (otherwise a reference that reaches no side wall is judged b
 test, "weak reference"; coordinator ruling 2026-12-03); copper of another net (or floating) lies in
 the doubled window beyond the window and its near-end coupling into the line is at or above
 ``kb_limit`` (1e-3). That coupling is probed by one solve of the doubled cut on the coarsest mesh level
-(4h), the copper beyond the window a conductor of the matrix (refined like the line), every other
-copper at 0 V: Kb_n of the formula above (floating copper beyond is probed as if it were a net: a
-conservative proxy for a charge-neutral island). The window used, why it grew, and the largest Kb
-beyond it (the next neighbour) are reported per segment; a reason left at the maximum window is an
-issue.
+(4h), the copper beyond the window a conductor of the matrix (refined like the line), the other nets'
+copper at 0 V (the Maxwell matrix's definition), floating islands inside the window charge-neutral as
+in the extraction (one the doubled window cuts held at 0 V, as there): Kb_n of the formula above
+(floating copper beyond is probed as if it were a net: a conservative proxy for a charge-neutral
+island). The window used, why it grew, and the largest Kb beyond it (the next neighbour) are reported
+per segment; a reason left at the maximum window is an issue.
 
 Non-uniform sections (Task 1.4 gives their cuts at both ends and the middle). A piece's constants are
 its middle cut's; its variation e_var = max over its two ends of |Z_end − Z_mid|/Z_mid and
@@ -52,6 +53,18 @@ between the cuts; a bump between them is not seen) is added to the middle cut's 
 piece is split at its middle while e_var exceeds ``variation_share`` × the target (half: the rest is
 left for the cut's own estimate), down to ``max_subdivision_depth`` halvings and pieces of at least
 ``min_segment_mm`` (2 × that to split); a piece left above it is reported (not within the target).
+A variation that cannot be measured (the middle cut has a Z, an end cut failed to extract or has no
+reference: the reference ends along the piece) is unknown, never 0 (M1 review A ruling): the piece is
+split once more when the depth and length limits allow it, a half then measurable goes on by the rule
+above, and a piece still unknown is blocked (not within the target, no reliable estimate) with a
+``variation_unmeasured`` issue naming its section and why. A piece whose middle cut failed or has no
+reference is blocked as such (``not_extracted``, ``no_reference``) and not split.
+
+Blocking: a segment is never within the target while something blocks it (``LineSegment.blocking``):
+not extracted, no reference in its cut, copper held at 0 V coupling at or above the limit, coupling
+beyond the largest window, an unchecked window, an unmeasured variation, or a section that Task 1.4
+finds without a confirmed reference on its layer (the solver may still refer the line to copper of a
+net not confirmed there: a Z, but not the user's reference).
 
 Error display: an estimate that is not reliable is not a bound and is shown as "no reliable
 estimate", never bare; a reliable one carries its validation scope (Task 0.3b: ≥ 0.648 × the true
@@ -62,9 +75,11 @@ Cache. Every cut's extraction is stored by a SHA-256 key of: this module's versi
 version, the mesher and its version, Task 1.4's cut key (quantized geometry, roles, nets other than
 the line's, materials, masks) and the extractor settings that change the solve (etch, mesh, error
 control); in memory and as JSON in the user cache dir (``COPPERNICUS_CACHE_DIR`` redirects it); a
-corrupt or unreadable entry is a miss. The line's net label is not in the key: a hit carries the
-current one. The disk copy is bounded (:data:`CACHE_MAX_BYTES`): past it, the entries least recently
-written or read go first, down to :data:`CACHE_PRUNE_FRACTION` of the bound.
+corrupt or unreadable entry, or one of the wrong shape or types, is a miss. The line's net label is not
+in the key: a hit carries the current one. Both copies are bounded by :data:`CACHE_MAX_BYTES` of the
+entries' JSON: past it the disk copy drops the entries least recently written or read, down to
+:data:`CACHE_PRUNE_FRACTION` of the bound; the memory copy drops the least recently stored or read
+entry until it is within the bound (an LRU).
 
 Electrically short pieces (``t_r_s`` given, Q13 of the SI plan's part 2). A non-uniform piece of
 Task 1.4 whose delay τ (its middle cut's delay per metre × its length) gives 2τ/t_r ≤ ε/2 (ε the
@@ -91,6 +106,7 @@ import stat
 import sys
 import tempfile
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple, Union
@@ -136,6 +152,7 @@ from coppernicus.engine.si.xsection import (
     solve,
 )
 from coppernicus.engine.si.xsection_accuracy import (
+    HELD_PREFIX,
     VALIDATED_ESTIMATE_FACTOR,
     ErrorControl,
     PairModes,
@@ -143,7 +160,7 @@ from coppernicus.engine.si.xsection_accuracy import (
 from coppernicus.engine.si.xsection_accuracy import extract as extract_section
 
 #: Bumped whenever this module's results change for the same inputs (it is in every cache key).
-EXTRACTOR_VERSION = "si-extract-1"
+EXTRACTOR_VERSION = "si-extract-2"
 #: The near-end coupling below which copper beyond the window is negligible (spec A9).
 DEFAULT_KB_LIMIT = 1e-3
 #: The window grows by doubling up to this factor × its default.
@@ -177,10 +194,13 @@ NO_REFERENCE = "no_reference"
 WEAK_REFERENCE = "weak_reference"
 ELECTRICALLY_SHORT = "electrically_short"
 SHORT_RUN_OVER_BOUND = "short_run_over_bound"
+VARIATION_UNMEASURED = "variation_unmeasured"
 
-#: The disk cache's bound (bytes). It only saves time, so it must not grow without limit in the user's
-#: cache dir: an entry is about 8 kB (7.7-8.4 kB measured on the synthetic boards' cuts), so 256 MiB
-#: holds about 32 000 cuts, hundreds of channels (a dense net is 80-100 cuts).
+#: The cache's bound (bytes of the entries' JSON), on each of its copies. It only saves time, so it must
+#: not grow without limit in the user's cache dir nor in a long-lived process: an entry is about 8 kB of
+#: JSON (7.7-8.4 kB measured on the synthetic boards' cuts), so 256 MiB holds about 32 000 cuts, hundreds
+#: of channels (a dense net is 80-100 cuts). The memory copy's Python objects take about 2.2 × their JSON
+#: (2.16-2.24 measured with tracemalloc on the synthetic neighbour board's cuts): about 560 MiB when full.
 CACHE_MAX_BYTES = 256 * 2 ** 20
 #: Past the bound, entries are dropped down to this fraction of it (not one per write).
 CACHE_PRUNE_FRACTION = 0.8
@@ -203,7 +223,8 @@ ASSUMPTIONS = (
     "doubled up to the maximum factor while neighbour or floating copper is cut by its edge, while the "
     "doubled cut brings reference copper to a side wall where the window has none, or while copper beyond "
     "the window couples Kb ≥ the limit into the line (probed by one 4h-level solve of the doubled cut, "
-    "the copper beyond a conductor of the matrix, the rest at 0 V; floating copper probed as if a net, a "
+    "the copper beyond a conductor of the matrix, the other nets' copper at 0 V, floating islands inside "
+    "the window charge-neutral as in the extraction; floating copper beyond probed as if a net, a "
     "conservative proxy); a reference that reaches "
     "no side wall otherwise is judged by Task 0.3b's decay test (weak reference) (coordinator ruling "
     "2026-12-03); copper beyond twice the window is not probed (at the default window, 30 × h, that is "
@@ -212,7 +233,10 @@ ASSUMPTIONS = (
     "non-uniform sections: a piece's constants are its middle cut's; its variation (the largest relative "
     "change of Z or delay from the middle cut to either end cut: a bound when they vary monotonically "
     "between the cuts) is added to the middle cut's estimate; split at the middle while the variation "
-    "exceeds the variation share of the target, within the depth and length limits",
+    "exceeds the variation share of the target, within the depth and length limits; a variation that "
+    "cannot be measured (an end cut not extracted or without a reference while the middle cut has one) is "
+    "unknown, never 0: split once more within those limits, a piece still unknown not within the target "
+    "and without a reliable estimate (an issue)",
     "neighbour or floating copper cut by the window's edge at the maximum window is held at 0 V (a "
     "reference) in the cut and reported with its coupling",
     "error estimate: shown only when reliable (Task 0.3b); otherwise 'no reliable estimate' (not a bound)",
@@ -222,7 +246,7 @@ ASSUMPTIONS = (
     "cuts with neighbours lie outside that validation",
     "cache: by the cut's key (Task 1.4: quantized geometry, roles, nets, materials, masks), the extractor "
     "settings, this module's and Coppernicus's versions and the mesher's; in memory and in the user cache "
-    "dir",
+    "dir, each copy bounded by the same size (the entries' JSON)",
 )
 
 
@@ -372,10 +396,12 @@ def cut_cross_section(cut: Cut, settings: Optional[ExtractorSettings] = None, *,
     """The cut as a cross-section (the module docstring gives each rule): the line first ("signal"),
     each neighbour net a signal conductor ("neighbour:NET"), each reference net a reference
     ("reference:NET"), each floating island a floating conductor ("floating:K"), copper the window cuts
-    held at 0 V ("held:NET", "held:floating K"); etched per ``settings``; the solder masks as conformal
-    coats. With ``beyond`` (a window (lo, hi) inside the cut's: the probe of spec A9), per net the
-    non-reference copper entirely outside ``beyond`` is "beyond:NET" (a signal conductor, or a reference
-    when the cut's window cuts it), every other copper a 0 V reference "other:NET"."""
+    held at 0 V ("held:NET", "held:floating K": :data:`HELD_PREFIX`); etched per ``settings``; the solder
+    masks as conformal coats. With ``beyond`` (a window (lo, hi) inside the cut's: the probe of spec A9),
+    per net the non-reference copper entirely outside ``beyond`` is "beyond:NET" (a signal conductor, or a
+    reference when the cut's window cuts it), each floating island not entirely outside it a floating
+    conductor "floating:K" as in the extraction ("held:floating K" at 0 V when the cut's window cuts it),
+    every other copper a 0 V reference "other:NET"."""
     settings = ExtractorSettings() if settings is None else settings
     bottom, top = _surfaces(cut)
     shapes = {id(c): _etched(c, cut, settings, bottom, top) for c in cut.all_copper()}
@@ -387,6 +413,7 @@ def cut_cross_section(cut: Cut, settings: Optional[ExtractorSettings] = None, *,
     if beyond is not None:
         groups: Dict[str, List[CutCopper]] = {}
         by_net: Dict[Tuple[str, str], List[CutCopper]] = {}
+        loose_in: List[List[CutCopper]] = []         # floating islands not beyond: charge-neutral (M4)
         for c in cut.copper:
             by_net.setdefault((c.role, c.net), []).append(c)
         for (role, net), rects in by_net.items():
@@ -395,20 +422,33 @@ def cut_cross_section(cut: Cut, settings: Optional[ExtractorSettings] = None, *,
                 mine = [rects[i] for i in island]
                 far = role != ROLE_REFERENCE and all(c.u0_mm >= beyond[1] - GRID_MM or c.u1_mm <= beyond[0]
                                                      + GRID_MM for c in mine)
+                if role == ROLE_FLOATING and not far:
+                    loose_in.append(mine)
+                    continue
                 groups.setdefault(f"{'beyond' if far else 'other'}:{name}", []).extend(mine)
         for name in sorted(groups):
             # copper beyond the window, inside the cut's: a signal conductor (the mesh refines at its
-            # edges, its coupling is its matrix element); the rest 0 V references
+            # edges, its coupling is its matrix element); the other nets' copper 0 V references
             inside = name.startswith("beyond:") and not any(id(c) in clipped for c in groups[name])
             conductors.append(Conductor(name, ROLE_SIGNAL if inside else ROLE_REFERENCE,
                                         tuple(shapes[id(c)] for c in groups[name]),
                                         groups[name][0].net or None))
+        for k, mine in enumerate(sorted(loose_in, key=lambda m: min(c.u0_mm for c in m)), start=1):
+            # floating copper inside the window: charge-neutral, as the extraction has it (a grounded
+            # island would shield the copper beyond it); cut by the cut's window: held at 0 V, as there
+            if any(id(c) in clipped for c in mine):
+                name, r = f"{HELD_PREFIX}floating {k}", ROLE_REFERENCE
+                held.append(name)
+            else:
+                name, r = f"floating:{k}", ROLE_FLOATING
+                floating.append(name)
+            conductors.append(Conductor(name, r, tuple(shapes[id(c)] for c in mine), None))
     else:
         for role in (ROLE_NEIGHBOUR, ROLE_REFERENCE):
             for net in sorted({c.net for c in cut.copper if c.role == role}):
                 mine = [c for c in cut.copper if c.role == role and c.net == net]
                 if role == ROLE_NEIGHBOUR and any(id(c) in clipped for c in mine):
-                    name, r = f"held:{net}", ROLE_REFERENCE
+                    name, r = f"{HELD_PREFIX}{net}", ROLE_REFERENCE
                     held.append(name)
                 else:
                     name, r = (f"neighbour:{net}", ROLE_SIGNAL) if role == ROLE_NEIGHBOUR else \
@@ -418,7 +458,7 @@ def cut_cross_section(cut: Cut, settings: Optional[ExtractorSettings] = None, *,
         for k, island in enumerate(_islands(loose), start=1):
             mine = [loose[i] for i in island]
             if any(id(c) in clipped for c in mine):
-                name, r = f"held:floating {k}", ROLE_REFERENCE
+                name, r = f"{HELD_PREFIX}floating {k}", ROLE_REFERENCE
                 held.append(name)
             else:
                 name, r = f"floating:{k}", ROLE_FLOATING
@@ -471,9 +511,11 @@ def default_cache_dir() -> Path:
 
 class ExtractionCache:
     """Cut extractions by key, in memory and/or as JSON files under ``directory`` (None: the default
-    cache dir, resolved now). ``stats``: memory hits, disk hits, misses, writes, write errors, evictions.
-    ``max_bytes``: the disk copy's bound (None: none); past it the entries least recently written or
-    read are dropped (module docstring)."""
+    cache dir, resolved now). ``stats``: memory hits, disk hits, misses, writes, write errors, evictions
+    (disk files deleted), memory evictions. ``max_bytes``: each copy's bound, in bytes of the entries'
+    JSON (None: none): past it the disk copy drops the entries least recently written or read, the memory
+    copy the least recently stored or read (module docstring); :attr:`memory_bytes` is the memory copy's
+    size by that measure."""
 
     def __init__(self, directory: Union[str, Path, None] = None, *, memory: bool = True, disk: bool = True,
                  max_bytes: Optional[int] = CACHE_MAX_BYTES):
@@ -483,26 +525,51 @@ class ExtractionCache:
             raise ValueError(f"max_bytes must be a positive int or None, not {max_bytes!r}")
         self.max_bytes = max_bytes
         self._disk_bytes: Optional[int] = None        # the entries' size, scanned on the first write
-        self._items: Dict[str, dict] = {}
+        self._items: "OrderedDict[str, Tuple[dict, int]]" = OrderedDict()   # key -> (data, JSON bytes)
+        self._memory_bytes = 0
         self.stats = {"memory_hits": 0, "disk_hits": 0, "misses": 0, "writes": 0, "write_errors": 0,
-                      "evictions": 0}
+                      "evictions": 0, "memory_evictions": 0}
+
+    @property
+    def memory_bytes(self) -> int:
+        """The memory copy's size: the sum of its entries' JSON bytes (as the disk copy stores them)."""
+        return self._memory_bytes
 
     def _path(self, key: str) -> Path:
         return self.directory / key[:2] / f"{key}.json"
 
+    def _remember(self, key: str, data: dict, size: int) -> None:
+        """Hold ``data`` (``size`` bytes of JSON) in memory as the most recent entry, then drop the least
+        recently stored or read ones while the copy exceeds :attr:`max_bytes` (the one just stored stays)."""
+        old = self._items.pop(key, None)
+        if old is not None:
+            self._memory_bytes -= old[1]
+        self._items[key] = (data, size)
+        self._memory_bytes += size
+        if self.max_bytes is None:
+            return
+        while self._memory_bytes > self.max_bytes and len(self._items) > 1:
+            _, (_, gone) = self._items.popitem(last=False)
+            self._memory_bytes -= gone
+            self.stats["memory_evictions"] += 1
+
     def get(self, key: str) -> Optional[dict]:
-        if self.memory and key in self._items:
-            self.stats["memory_hits"] += 1
-            return self._items[key]
+        if self.memory:
+            hit = self._items.get(key)
+            if hit is not None:
+                self._items.move_to_end(key)                 # read: recent (the bound drops the oldest)
+                self.stats["memory_hits"] += 1
+                return hit[0]
         if self.disk:
             path = self._path(key)
             try:
                 with open(path, encoding="utf-8") as f:
-                    doc = json.load(f)
-                if doc.get("format") == CACHE_FORMAT and doc.get("key") == key and isinstance(doc.get("data"),
-                                                                                              dict):
+                    text = f.read()
+                doc = json.loads(text)
+                if (isinstance(doc, dict) and doc.get("format") == CACHE_FORMAT and doc.get("key") == key
+                        and isinstance(doc.get("data"), dict)):
                     if self.memory:
-                        self._items[key] = doc["data"]
+                        self._remember(key, doc["data"], len(text.encode("utf-8")))
                     self.stats["disk_hits"] += 1
                     try:
                         os.utime(path)                     # read: recent (the bound drops the oldest first)
@@ -516,8 +583,9 @@ class ExtractionCache:
 
     def put(self, key: str, data: dict) -> Optional[str]:
         """Store ``data``; returns why the disk copy was not written, or None."""
+        text = json.dumps({"format": CACHE_FORMAT, "key": key, "data": data}, allow_nan=True)
         if self.memory:
-            self._items[key] = data
+            self._remember(key, data, len(text.encode("utf-8")))
         if not self.disk:
             return None
         path = self._path(key)
@@ -530,7 +598,7 @@ class ExtractionCache:
             fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump({"format": CACHE_FORMAT, "key": key, "data": data}, f, allow_nan=True)
+                    f.write(text)
                 os.replace(tmp, path)
             finally:
                 if os.path.exists(tmp):
@@ -599,6 +667,7 @@ class ExtractionCache:
 
     def clear_memory(self) -> None:
         self._items.clear()
+        self._memory_bytes = 0
 
 
 _DEFAULT_CACHES: Dict[Path, ExtractionCache] = {}
@@ -629,6 +698,26 @@ def _frozen(a) -> np.ndarray:
     return a
 
 
+def _real(x) -> bool:
+    """A JSON number (int or float, not a bool)."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def _expect(ok: bool, what: str) -> None:
+    if not ok:
+        raise TypeError(f"a stored extraction of another shape: {what}")
+
+
+# The stored fields' types (a stored entry of other types is a miss, module docstring "Cache").
+_NUMBER_FIELDS = ("estimate_pct", "discretisation_error_pct", "truncation_error_pct", "target_error_pct",
+                  "solve_s")
+_OPTIONAL_NUMBER_FIELDS = ("z_line_ohm", "delay_s_per_m", "eps_eff_line", "z0_ohm")
+_FLAG_FIELDS = ("estimate_reliable", "within_target", "no_reference", "weak_reference")
+_TEXT_FIELDS = ("cut_key", "cache_key")
+_TEXTS_FIELDS = ("names", "held", "floating", "assumptions", "warnings")
+_MATRIX_FIELDS = ("c_f_per_m", "c0_f_per_m", "l_h_per_m", "c_tand_f_per_m")
+
+
 @dataclass(frozen=True, eq=False)
 class CutExtraction:
     """One cut's extraction (:func:`extract_cut`). Matrices (SI per metre, conductors in ``names``
@@ -639,8 +728,9 @@ class CutExtraction:
     neighbours and the held copper); ``estimate_pct``: Task 0.3b's estimate, a bound only when
     ``estimate_reliable`` (use :attr:`error_estimate_pct` / :attr:`error_text`); ``skin``: the line's
     skin-effect factor from the same vacuum solves (:class:`coppernicus.engine.si.loss.SkinFactor`, an
-    additive field for the loss estimate, Task 2.8; None when the copper has no surface charge density,
-    zero-thickness copper); ``from_cache``: this result came from the cache."""
+    additive field for the loss estimate, Task 2.8; None when it could not be computed, e.g. zero-thickness
+    copper has no surface charge density: a warning says why, the line constants are unaffected);
+    ``from_cache``: this result came from the cache."""
     cut_key: str
     cache_key: str
     names: Tuple[str, ...]
@@ -698,15 +788,39 @@ class CutExtraction:
     @classmethod
     def from_json(cls, d: dict, *, line_net: Optional[str] = None,
                   from_cache: bool = True) -> "CutExtraction":
+        """The extraction of :meth:`to_json`'s dict. Raises KeyError, TypeError or ValueError for a dict of
+        another layout, of other types, or with matrices not of the conductors' size (a cache miss)."""
         d = dict(d)
-        for k in ("c_f_per_m", "c0_f_per_m", "l_h_per_m", "c_tand_f_per_m"):
+        for k in _TEXT_FIELDS:
+            _expect(isinstance(d[k], str), k)
+        for k in _TEXTS_FIELDS:
+            _expect(isinstance(d[k], (list, tuple)) and all(isinstance(x, str) for x in d[k]), k)
+        for k in _NUMBER_FIELDS:
+            _expect(_real(d[k]), k)
+        for k in _OPTIONAL_NUMBER_FIELDS:
+            _expect(d[k] is None or _real(d[k]), k)
+        for k in _FLAG_FIELDS:
+            _expect(isinstance(d[k], bool), k)
+        _expect(isinstance(d["nets"], (list, tuple)) and len(d["nets"]) == len(d["names"])
+                and all(n is None or isinstance(n, str) for n in d["nets"]), "nets")
+        _expect(isinstance(d["mesh_nodes"], (list, tuple)) and all(
+            isinstance(n, int) and not isinstance(n, bool) for n in d["mesh_nodes"]), "mesh_nodes")
+        _expect(isinstance(d["box_mm"], (list, tuple)) and len(d["box_mm"]) == 4
+                and all(_real(x) for x in d["box_mm"]), "box_mm")
+        n = len(d["names"])
+        for k in _MATRIX_FIELDS:
             d[k] = _frozen(d[k])
+            if d[k].shape != (n, n):
+                raise ValueError(f"a stored extraction of another shape: {k} is {d[k].shape}, not ({n}, {n})")
         for k in ("names", "held", "floating", "assumptions", "warnings", "mesh_nodes", "box_mm"):
             d[k] = tuple(d[k])
         d["nets"] = tuple(d["nets"])
         if line_net is not None:
             d["nets"] = (line_net,) + d["nets"][1:]
-        d["kb"] = tuple((str(n), float(v)) for n, v in d["kb"])
+        _expect(isinstance(d["kb"], (list, tuple)) and all(
+            isinstance(p, (list, tuple)) and len(p) == 2 and isinstance(p[0], str) and _real(p[1])
+            for p in d["kb"]), "kb")
+        d["kb"] = tuple((n, float(v)) for n, v in d["kb"])
         d["pair"] = None if d["pair"] is None else PairModes(**d["pair"])
         # no "skin" key: an older layout (KeyError: the callers solve again)
         d["skin"] = None if d["skin"] is None else SkinFactor.from_json(d["skin"])
@@ -741,7 +855,7 @@ def extract_cut(cut: Cut, settings: Optional[ExtractorSettings] = None, *,
     if stored is not None:
         try:
             return CutExtraction.from_json(stored, line_net=cut.signal.net)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, AttributeError):
             pass                                            # an entry of another layout: solve again
     return _solve_cut(cut, settings, cache, key)
 
@@ -767,8 +881,10 @@ def _solve_cut(cut: Cut, settings: ExtractorSettings, cache: ExtractionCache, ke
     warnings = list(built.warnings) + list(ex.warnings)
     try:
         skin = skin_factor(built.section, ex)
-    except ValueError:                                      # zero-thickness copper: no surface density
+    except Exception as err:            # the loss estimate's own step (Task 2.8): it never costs the Z
         skin = None
+        warnings.append(f"skin-effect factor not computed ({type(err).__name__}: {err}): no conductor-loss "
+                        "estimate from this cut (its line constants are unaffected)")
     result = CutExtraction(
         cut_key=cut.key, cache_key=key, names=ex.names, nets=ex.nets,
         c_f_per_m=ex.c_f_per_m, c0_f_per_m=ex.c0_f_per_m, l_h_per_m=ex.l_h_per_m,
@@ -795,19 +911,34 @@ def probe_beyond(cut: Cut, window_mm: Tuple[float, float], settings: Optional[Ex
                  counts: Optional[Dict[str, int]] = None) -> Dict[str, float]:
     """Spec A9's probe: the near-end coupling into the line of each net's copper (and of floating
     copper) in ``cut`` lying entirely outside ``window_mm``, by one solve on the coarsest mesh level,
-    every copper but the line at 0 V (module docstring). Empty when there is no such copper."""
+    the other nets' copper at 0 V, floating islands inside the window charge-neutral (module docstring).
+    Empty when there is no such copper."""
     settings = ExtractorSettings() if settings is None else settings
     if not _has_beyond(cut, window_mm):
         return {}
     cache = default_cache() if cache is None else cache
     key = _probe_key(cut, window_mm, settings)
-    stored = cache.get(key)
-    if stored is not None and isinstance(stored.get("kb"), dict):
-        return {str(k): float(v) for k, v in stored["kb"].items()}
+    stored = _stored_kb(cache.get(key))
+    if stored is not None:
+        return stored
     if counts is not None:
         counts["probes"] = counts.get("probes", 0) + 1
     out = _probe_job(cut, window_mm, settings)
     cache.put(key, {"kb": out})
+    return out
+
+
+def _stored_kb(stored: Optional[dict]) -> Optional[Dict[str, float]]:
+    """A stored probe's couplings, or None when the entry is not one (a miss): a dict of net name to a
+    number in [0, 1) (Kb is a quarter of a sum of two capacitance ratios each below 1)."""
+    kb = stored.get("kb") if isinstance(stored, dict) else None
+    if not isinstance(kb, dict):
+        return None
+    out: Dict[str, float] = {}
+    for net, v in kb.items():
+        if not (isinstance(net, str) and _real(v) and 0.0 <= v < 1.0):
+            return None
+        out[net] = float(v)
     return out
 
 
@@ -855,9 +986,9 @@ def _probe_all(tasks: Sequence[Tuple[Cut, Tuple[float, float]]], settings: Extra
         if key in todo:
             todo[key][2].append(i)
             continue
-        stored = cache.get(key)
-        if stored is not None and isinstance(stored.get("kb"), dict):
-            out[i] = ({str(k): float(v) for k, v in stored["kb"].items()}, None)
+        stored = _stored_kb(cache.get(key))
+        if stored is not None:
+            out[i] = (stored, None)
             continue
         todo[key] = (cut, window, [i])
     jobs = [(cut, window, settings) for cut, window, _ in todo.values()]
@@ -897,7 +1028,10 @@ class LineSegment:
     (:func:`extract_channel`'s ``t_r_s``): ``reflection_bound_pct_of_swing``, 100 · 2τ/t_r of a
     non-uniform piece (τ its delay: |Γ| ≤ 1 bounds its reflection by this), and
     ``electrically_short``: that bound is within half the waveform budget, so the piece took one cut
-    at its middle and no subdivision (module docstring); never within the target."""
+    at its middle and no subdivision (module docstring); never within the target.
+    ``variation_unmeasured``: why the variation along a non-uniform piece could not be measured (an end
+    cut not extracted, or without a reference while the middle cut has one; module docstring), None
+    otherwise: unknown, never 0, so no reliable estimate and never within the target (it also blocks)."""
     index: int
     section: int
     start_mm: float
@@ -918,6 +1052,7 @@ class LineSegment:
     blocking: Tuple[str, ...] = ()
     electrically_short: bool = False
     reflection_bound_pct_of_swing: Optional[float] = None
+    variation_unmeasured: Optional[str] = None
 
     @property
     def length_mm(self) -> float:
@@ -931,7 +1066,9 @@ class LineSegment:
 
     @property
     def estimate_reliable(self) -> bool:
-        return self.extraction is not None and self.extraction.estimate_reliable
+        """The middle cut's estimate is reliable and the variation along the piece is known."""
+        return (self.extraction is not None and self.extraction.estimate_reliable
+                and self.variation_unmeasured is None)
 
     @property
     def error_estimate_pct(self) -> Optional[float]:
@@ -947,6 +1084,8 @@ class LineSegment:
             text += (f"; electrically short (its reflection at most {self.reflection_bound_pct_of_swing:.2g} "
                      "% of the swing whatever its impedance): one cut at its middle, its variation along it "
                      "not measured")
+        if self.variation_unmeasured is not None:
+            text += f"; its variation along it not measured ({self.variation_unmeasured}): unknown, not 0"
         return text
 
     @property
@@ -1025,6 +1164,8 @@ class _Piece:
     depth: int = 0
     variation_pct: Optional[float] = None
     electrically_short: bool = False
+    unknown_split: bool = False                 # a half of a piece split because its variation was unknown
+    unmeasured: Optional[str] = None            # why its variation is still unknown (final)
 
     def samples(self) -> List[Tuple[float, Optional[float]]]:
         """(position, toward) of the cuts that describe it."""
@@ -1201,6 +1342,20 @@ def _variation(ends: Sequence[CutExtraction], mid: CutExtraction) -> Optional[fl
     return 100.0 * out
 
 
+def _unmeasured(p: _Piece, batch: "_Batch") -> Optional[str]:
+    """Why the variation along ``p`` (its middle cut extracted, with a Z) cannot be measured: an end cut
+    not extracted, or without a reference (the reference ends along the piece); None when it can."""
+    why = []
+    for cut, at in ((p.cut_start, p.start_mm), (p.cut_end, p.end_mm)):
+        e = batch.get(cut)
+        if e is None:
+            failed = batch.failed.get(cut.key, "not extracted")
+            why.append(f"the end cut at {at:.6g} mm was not extracted ({failed})")
+        elif e.z_line_ohm is None:
+            why.append(f"the end cut at {at:.6g} mm has no reference (the reference ends along the piece)")
+    return "; ".join(why) or None
+
+
 def _extract_worker(cut: Cut, settings: ExtractorSettings) -> dict:
     """A pool worker's extraction (no cache: the caller stores it)."""
     return extract_cut(cut, settings, cache=ExtractionCache(memory=False, disk=False)).to_json()
@@ -1278,7 +1433,7 @@ class _Batch:
                 try:
                     self.done[cut.key] = CutExtraction.from_json(stored, line_net=cut.signal.net)
                     continue
-                except (KeyError, TypeError, ValueError):
+                except (KeyError, TypeError, ValueError, AttributeError):
                     pass
             pending.append(cut)
         if self.runner.pooled(len(pending)):
@@ -1411,28 +1566,36 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
         for k, ((s, _, g, _), pieces) in enumerate(zip(grown, final)):
             out = []
             for p in pieces:
-                if p.uniform or p.variation_pct is not None or p.electrically_short:
+                if p.uniform or p.variation_pct is not None or p.electrically_short or p.unmeasured:
                     out.append(p)
                     continue
-                ends, mid = [batch.get(p.cut_start), batch.get(p.cut_end)], batch.get(p.cut)
-                if mid is None or any(e is None for e in ends):
+                mid = batch.get(p.cut)
+                if mid is None or mid.z_line_ohm is None:    # not extracted, no reference: blocked as such
                     out.append(p)
                     continue
-                v = _variation(ends, mid)                    # type: ignore[arg-type]
                 half = 0.5 * (p.end_mm - p.start_mm)
+                room = p.depth < settings.max_subdivision_depth and half >= settings.min_segment_mm
+                why = _unmeasured(p, batch)
+                if why is not None:                          # unknown, never 0 (M1 review A ruling)
+                    if room and not p.unknown_split:         # split once more
+                        a, b = _halves(p, cutter, g.window, unknown=True)
+                        out += [a, b]
+                        new_cuts += [a.cut, b.cut]
+                        changed = True
+                    else:
+                        p.unmeasured = why
+                        out.append(p)
+                    continue
+                v = _variation([batch.get(p.cut_start), batch.get(p.cut_end)], mid)   # type: ignore[list-item]
                 if v is None or v <= limit:
                     p.variation_pct = v
                     out.append(p)
-                elif p.depth >= settings.max_subdivision_depth or half < settings.min_segment_mm:
+                elif not room:
                     p.variation_pct = v
                     limited.setdefault(s.index, []).append(p)
                     out.append(p)
                 else:
-                    m = p.start_mm + half
-                    q1 = cutter.cut(p.start_mm + 0.5 * half, g.window)
-                    q3 = cutter.cut(m + 0.5 * half, g.window)
-                    a = _Piece(p.start_mm, m, False, p.cut_start, q1, p.cut, p.depth + 1)
-                    b = _Piece(m, p.end_mm, False, p.cut, q3, p.cut_end, p.depth + 1)
+                    a, b = _halves(p, cutter, g.window)
                     out += [a, b]
                     new_cuts += [a.cut, b.cut]
                     changed = True
@@ -1483,6 +1646,20 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                     issues.append(ExtractIssue(WEAK_REFERENCE, f"{where}: weak reference (the box changes "
                                                "decay slowly: the impedance depends on copper outside the "
                                                "window): no reliable estimate", segment=n, section=s.index))
+            if s.no_reference and not (e is not None and e.no_reference):
+                # Task 1.4's per-layer verdict (its issue is passed through): the solver may refer the line
+                # to copper of a net not confirmed on its layer (a cut with no reference at all says so above)
+                block.append("no confirmed reference (no copper of a net confirmed as a reference on its "
+                             "layer in the section's cut, Task 1.4)")
+            if p.unmeasured:
+                block.append(f"variation along it not measured: {p.unmeasured}")
+                how = ("after one more halving" if p.unknown_split else
+                       f"at the subdivision limit ({settings.max_subdivision_depth} halvings, pieces of "
+                       f"{settings.min_segment_mm:g} mm)")
+                issues.append(ExtractIssue(VARIATION_UNMEASURED, f"section {s.index}, {where}: the line's "
+                                           f"variation along it is not measured ({p.unmeasured}) {how}: "
+                                           "unknown, not 0, so no reliable estimate (not within the target)",
+                                           segment=n, section=s.index))
             bound = None
             if t_r_s is not None and not p.uniform:
                 b = _reflection_bound(p.end_mm - p.start_mm, e, t_r_s)
@@ -1494,7 +1671,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                 cut_keys=(p.cut_start.key, p.cut.key, p.cut_end.key), extraction=e,
                 variation_pct=p.variation_pct, next_neighbour=nxt[0], next_kb=nxt[1],
                 blocking=tuple(dict.fromkeys(block)), electrically_short=p.electrically_short,
-                reflection_bound_pct_of_swing=bound))
+                reflection_bound_pct_of_swing=bound, variation_unmeasured=p.unmeasured))
     t_end = time.perf_counter()
     after = cache.stats
     counts.update({k: after[k] - before.get(k, 0) for k in after})
@@ -1528,6 +1705,17 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
         timing_s={"sections_s": t_sections - t0, "window_s": t_grow - t_sections, "extract_s": t_end - t_grow,
                   "total_s": t_end - t0},
         counts=counts, settings=settings)
+
+
+def _halves(p: _Piece, cutter: PathCutter, window: float, unknown: bool = False) -> Tuple[_Piece, _Piece]:
+    """``p`` split at its middle: two pieces one level deeper, each with a new middle cut, ``p``'s middle
+    cut their shared end (``unknown``: split because ``p``'s variation was unknown)."""
+    half = 0.5 * (p.end_mm - p.start_mm)
+    m = p.start_mm + half
+    q1 = cutter.cut(p.start_mm + 0.5 * half, window)
+    q3 = cutter.cut(m + 0.5 * half, window)
+    return (_Piece(p.start_mm, m, False, p.cut_start, q1, p.cut, p.depth + 1, unknown_split=unknown),
+            _Piece(m, p.end_mm, False, p.cut, q3, p.cut_end, p.depth + 1, unknown_split=unknown))
 
 
 def _spans(pieces: Sequence[_Piece]) -> str:

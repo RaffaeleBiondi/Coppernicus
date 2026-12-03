@@ -809,3 +809,11 @@ def test_antipad_walls_are_only_the_layers_own_confirmed_nets():
     want = dc.via_stub(H + T_CU + T_CU / 2, g.DRILL, ANTIPAD_EQ, ER)
     assert stub.model.c_f == pytest.approx(want.c_f, rel=1e-9)
     assert not d.of_kind(dc.KIND_REFERENCE_CHANGE)       # B.Cu below the line on both sides
+
+
+def test_the_pad_assumption_and_the_fringe_citation_are_current():
+    """M1 review A, M7: the cuts carry the solder mask since Task 1.5 (the pad model does not), and the
+    fringe citation's equation number was not checked against the book (UNVERIFIED, Task 1.6b)."""
+    pads = next(a for a in dc.CHANNEL_ASSUMPTIONS if a.startswith("Pads:"))
+    assert "until Task 1.5" not in pads and "solder mask" in pads
+    assert "UNVERIFIED" in dc.SRC_FRINGE and dc.SRC_FRINGE in pads
