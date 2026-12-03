@@ -560,7 +560,9 @@ def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtrac
     temperature (degC) for R_dc; ``t_r_s``: the edge's 0-100 % ramp (s), for α_d at f_k (None: the loss
     range as a ratio only); ``settings``: the legs' own by default (they must agree); ``cache``: None, the
     default cache; ``workers``: processes for the uncached cuts. A segment without a Z (not extracted, no
-    reference) is left out and listed in each range's ``not_ranged``. Raises ValueError for no leg, legs
+    reference) is left out and listed in each range's ``not_ranged``; a default that only such segments
+    use is still listed, with no percentage (None, never 0) and a "not ranged" text saying why. Raises
+    ValueError for no leg, legs
     of different settings without ``settings``, a non-finite ``temp_c`` or a non-positive ``t_r_s``."""
     legs = (extractions,) if isinstance(extractions, ChannelExtraction) else tuple(extractions)
     if not legs:
@@ -575,6 +577,7 @@ def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtrac
         raise ValueError(f"t_r_s must be a positive time in seconds, not {t_r_s!r}")
     cache = default_cache() if cache is None else cache
     segs: List[Tuple[int, LineSegment]] = []
+    no_z: List[Tuple[int, LineSegment]] = []       # a cut kept but no Z: the default is used, not ranged
     skipped: List[str] = []
     for li, leg in enumerate(legs):
         for s in leg.segments:
@@ -586,15 +589,36 @@ def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtrac
                 segs.append((li, s))
             else:
                 skipped.append(f"{_seg_label(li, s)}: {why}")
+                if s.cut is not None:
+                    no_z.append((li, s))
     out: List[MaterialRange] = []
     for d in _defaults(stackup):
         if d.kind in ("rho", "alpha"):
-            out.append(_copper_range(d, stackup, segs, skipped, temp_c, settings))
+            if segs or no_z:
+                out.append(_copper_range(d, stackup, segs, skipped, temp_c, settings))
             continue
         used = [(li, s) for li, s in segs if _uses(s.cut, d.kind, d.target)]   # type: ignore[arg-type]
         if used:
             out.append(_cut_range(d, stackup, used, skipped, temp_c, t_r_s, settings, cache, workers))
+        elif any(_uses(s.cut, d.kind, d.target) for _, s in no_z):            # type: ignore[arg-type]
+            out.append(_unranged(d, LOSS if d.kind == "loss_tangent" else Z0_DELAY, skipped,
+                                 {"low": _zero_counts(), "high": _zero_counts()}))
     return out
+
+
+def _unranged(d: _Default, affects: str, left: Sequence[str], counts: Dict[str, Dict[str, int]]
+              ) -> MaterialRange:
+    """A default that sections use but none could be ranged (no Z, or not extracted at an end): no
+    percentage (None, never 0) and a text that says why."""
+    m = d.material
+    lo, hi = m.typical_range
+    why = "; ".join(left[:3]) + (f" (and {len(left) - 3} more)" if len(left) > 3 else "")
+    return MaterialRange(
+        key=d.key, what=d.what, value=m.value, source=m.source, citation=m.citation, low=lo, high=hi,
+        affects=affects, z_minus_pct=None, z_plus_pct=None, delay_minus_pct=None, delay_plus_pct=None,
+        not_ranged=tuple(left), counts=counts,
+        text=(f"assumed {d.what} = {m.value:g} ({m.source}, range UNVERIFIED): not ranged over {lo:g}-{hi:g} "
+              f"({why or 'no section'})"))
 
 
 def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSegment]],
@@ -646,6 +670,8 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
                 except ValueError as err:
                     left.append(f"{_seg_label(li, s)}: no α_d at f_k ({err})")
         rows.append(SectionRange(**row))
+    if not rows:
+        return _unranged(d, affects, left, {end: c for end, (_, _, c) in ends.items()})
     z = _spread([x / r.z_ohm - 1.0 for r in rows for x in (r.z_low_end_ohm, r.z_high_end_ohm)])
     legs = _leg_delays(rows)
     delay = _spread([x / t - 1.0 for _, t, a, b in legs for x in (a, b) if t > 0])
@@ -693,6 +719,8 @@ def _copper_range(d: _Default, stackup: SiStackup, segs: Sequence[Tuple[int, Lin
         rows.append(SectionRange(li, s.index, s.start_mm, s.end_mm, s.layer, e.z_line_ohm, e.z_line_ohm,
                                  e.z_line_ohm, t, t, t, r_dc_ohm_per_m=r_dc[0],
                                  r_dc_low_end_ohm_per_m=r_dc[1], r_dc_high_end_ohm_per_m=r_dc[2]))
+    if not rows:
+        return _unranged(d, R_DC, left, {"low": _zero_counts(), "high": _zero_counts()})
 
     def total(attr: str) -> float:
         return math.fsum(getattr(r, attr) * (r.end_mm - r.start_mm) for r in rows)

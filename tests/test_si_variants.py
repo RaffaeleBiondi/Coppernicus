@@ -426,6 +426,52 @@ def test_copper_ranges_scale_r_dc_only(default_strip):
     assert (alpha.r_dc_minus_pct, alpha.r_dc_plus_pct) == (0.0, 0.0)
 
 
+def test_a_section_without_a_reference_is_not_ranged_never_zero(tmp_path):
+    """No silent physics: on the line over a plane gap the gap's segment (no Z) is left out and listed;
+    on a line with no reference at all, every default it uses is listed with no percentage (None, never
+    0) and a "not ranged" text."""
+    cache = _fresh(tmp_path)
+    snap = syn.no_reference_board()
+    st = board_si_stackup(snap)
+    ch = X.extract_channel(snap, *_legs(snap, syn.NoReference.NET, ("U1", "1"), ("U2", "1"))[0], ("GND",),
+                           st, cache=cache)
+    gap = [s for s in ch.segments if s.extraction.z_line_ohm is None]
+    assert gap
+    for r in V.material_ranges(ch, st, temp_c=20.0, cache=cache):
+        assert r.z_minus_pct is not None and len(r.sections) == len(ch.segments) - len(gap)
+        assert any("no reference" in w for w in r.not_ranged)
+    bare = SyntheticBoard("si_no_reference_at_all", syn.si_stackup())
+    for ref, x in (("U1", 0.0), ("U2", 20.0)):
+        bare.square_pad(ref, "1", "SIG", x, 0.0, 0.6)
+    bare.track("SIG", syn.F, 0.15, (0.0, 0.0), (20.0, 0.0))
+    bare.square_pad("J9", "1", "GND", 100.0, 100.0, 0.6)          # the reference net, far away
+    bare = bare.snapshot()
+    st = board_si_stackup(bare)
+    ch = X.extract_channel(bare, *_legs(bare, "SIG", ("U1", "1"), ("U2", "1"))[0], ("GND",), st, cache=cache)
+    assert all(s.extraction.z_line_ohm is None for s in ch.segments)
+    ranges = V.material_ranges(ch, st, temp_c=20.0, cache=cache)
+    assert {r.key for r in ranges} >= {"copper_resistivity_ohm_m", "copper_tempco_per_k"}
+    for r in ranges:
+        assert (r.z_minus_pct, r.z_plus_pct, r.loss_plus_pct, r.r_dc_plus_pct) == (None, None, None, None)
+        assert "not ranged" in r.text and "Z0 -" not in r.text and r.sections == () and r.not_ranged
+
+
+def test_ranges_of_a_variant_take_its_legs_and_stackup(tmp_path):
+    """The ranges of a variant: material_ranges on its legs' extractions and its own SI stackup (the
+    variant's εr is source "project", so only the other defaults are ranged)."""
+    board = Board.open(_strip(tmp_path, loss_tangent=0.02))
+    st = board_si_stackup(board)
+    over = MaterialOverrides(dielectrics=(DielectricOverride(("F.Cu", "B.Cu"), 4.2),))
+    v = V.StackupVariant("εr 4.2", over)
+    cache = _fresh(tmp_path)
+    (ve,) = V.extract_variants(board, _legs(board), STRIP_REFS, st, [v], cache=cache)
+    ranges = V.material_ranges([leg.extraction for leg in ve.legs], ve.stackup, temp_c=20.0, cache=cache)
+    assert {r.key for r in ranges} == {"copper_resistivity_ohm_m", "copper_tempco_per_k"}
+    nominal = V.material_ranges(X.extract_channel(board, *_legs(board)[0], STRIP_REFS, st, cache=cache), st,
+                                temp_c=20.0, cache=cache)
+    assert "epsilon_r:dielectric 1" in {r.key for r in nominal}
+
+
 def test_ranges_rerun_solve_nothing(default_strip):
     _, st, ext, _, cache = default_strip
     again = V.material_ranges(ext, st, temp_c=20.0, t_r_s=1e-9, cache=cache)
