@@ -56,10 +56,11 @@ through the series resistor R1 (Value 33R, a 0402 by the driver) to U2.1, 0.35 m
 0.2 mm over a GND plane on In1.Cu (εr 4.5), the board saved as a plain KiPI snapshot
 (``si.kipi.json``: JSON, so it regenerates byte for byte). The channel CLK is entered as
 ``coppernicus si propose examples/si/si.kipi.json --driver U1.1`` suggests it, with R1's value
-and the GND reference on In1.Cu confirmed. Only the extraction's accuracy is judged in 0.6 M1: the line is
-about 49.7 Ω with an estimated error of about 0.21 % on every segment, so
-``si-relaxed.coppernicus.yml`` (the default 0.5 % target) passes and ``si-tight.coppernicus.yml``
-(0.08 %, below what the extraction's mesh reaches) fails, each by more than a factor of 2.
+and the GND reference on In1.Cu confirmed. Each section's Z0 is judged with its estimated
+extraction error against the channel's Z0 limits: the line is about 49.7 Ω with an estimated
+error of about 0.21 % (a band of about ±0.1 Ω), so ``si-relaxed.coppernicus.yml`` (45..55 Ω)
+passes, its band more than 40 times its half-width from each limit, and ``si-tight.coppernicus.yml``
+(50.5..51.5 Ω) fails, its band below the minimum by more than 6 half-widths.
 """
 
 from pathlib import Path
@@ -163,25 +164,23 @@ def si_example_board():
     return b.snapshot()
 
 
-def si_project(target_pct: float) -> Project:
-    """The SI example's project: the channel CLK as confirmed from ``si propose``."""
+def si_project(z0_min_ohm: float, z0_max_ohm: float) -> Project:
+    """The SI example's project: the channel CLK as confirmed from ``si propose``, with Z0 limits."""
     channel = {"name": "CLK",
                "series_parts": {"R1": {"resistance_ohm": 33.0, "from_value": "33R", "confirmed": True}},
                "reference_nets": {"In1.Cu": [{"net": "GND", "confirmed": True}]},
                "driver": {"pin": "U1.1", "confirmed": True},
-               "receivers": [{"pin": "U2.1", "confirmed": True}]}
-    si = {"channels": [channel]}
-    if target_pct != 0.5:                   # the default target is not written
-        si["options"] = {"extraction_error_pct": target_pct}
-    return Project.from_dict({"board": "si.kipi.json", "si": si})
+               "receivers": [{"pin": "U2.1", "confirmed": True}],
+               "limits": {"z0_min_ohm": z0_min_ohm, "z0_max_ohm": z0_max_ohm}}
+    return Project.from_dict({"board": "si.kipi.json", "si": {"channels": [channel]}})
 
 
 def write_si_example(folder: Path) -> None:
     """``si.kipi.json`` and the pair ``si-relaxed`` (passes) and ``si-tight`` (fails)."""
     folder.mkdir(parents=True, exist_ok=True)
     save_snapshot(si_example_board(), folder / "si.kipi.json")
-    for name, target_pct in (("si-relaxed", 0.5), ("si-tight", 0.08)):
-        si_project(target_pct).save(folder / f"{name}.coppernicus.yml")
+    for name, limits in (("si-relaxed", (45.0, 55.0)), ("si-tight", (50.5, 51.5))):
+        si_project(*limits).save(folder / f"{name}.coppernicus.yml")
 
 
 def main(board: bool = True):

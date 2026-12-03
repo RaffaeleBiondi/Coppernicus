@@ -22,5 +22,6 @@ si:
     receivers:
     - pin: U2.1
       confirmed: true
-  options:
-    extraction_error_pct: 0.08
+    limits:
+      z0_min_ohm: 50.5
+      z0_max_ohm: 51.5

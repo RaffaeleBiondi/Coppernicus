@@ -3,9 +3,12 @@ propose|extract`` and the SI examples.
 
 Synthetic boards only (engine/synthetic.py), saved as plain ``.kipi.json`` snapshots; the
 extraction cache is kept in a temp dir for every test (and every subprocess) by an autouse
-fixture. Gates: the CLI's JSON shape and unit-keyed names, the exit codes (0 pass, 1 an
-extraction above its target, 3 not judged, 2 an error), the same numbers from the service and
-the CLI, and the examples' exit codes and byte-identical regeneration.
+fixture. Gates: the CLI's JSON shape and unit-keyed names, the exit codes (0 pass or nothing
+judged, 1 a section's Z0 band outside the channel's limits, 3 a section with a limit not judged,
+2 an error, a blocked channel included; precedence 2, 1, 3, 0), the same numbers from the service
+and the CLI, and the examples' exit codes and byte-identical regeneration. Fix round (owner
+rulings): short stretches are listed and left out of the verdict; an accuracy shortfall is never
+a fail; Z0 is judged with its estimate band; a blocked channel blocks only itself.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -24,7 +28,8 @@ import yaml
 from coppernicus import cli
 from coppernicus import signal_integrity as SI
 from coppernicus.engine import synthetic as S
-from coppernicus.project import Project
+from coppernicus.engine.si.extract import ExtractorSettings
+from coppernicus.project import Project, ProjectError
 from coppernicus.results import SiChannelResult, SiLeg, SiSegment
 from coppernicus.service import ServiceError
 from coppernicus.service import si as service
@@ -44,7 +49,7 @@ def _cache_in_tmp(tmp_path_factory, monkeypatch):
 # ---------------------------------------------------------------------- helpers
 
 def _channel(name="CLK", *, refs=None, series=None, driver="U1.1", receivers=("U2.1",), nets=None,
-             confirm_ends=True):
+             confirm_ends=True, z0=None):
     ch = {"name": name,
           "reference_nets": [{"net": "GND", "confirmed": True}] if refs is None else refs,
           "driver": {"pin": driver, **({"confirmed": True} if confirm_ends else {})},
@@ -53,10 +58,13 @@ def _channel(name="CLK", *, refs=None, series=None, driver="U1.1", receivers=("U
         ch["series_parts"] = series
     if nets is not None:
         ch["nets"] = list(nets)
+    if z0 is not None:
+        ch["limits"] = {k: v for k, v in zip(("z0_min_ohm", "z0_max_ohm"), z0) if v is not None}
     return ch
 
 
 R1_33 = {"R1": {"resistance_ohm": 33.0, "from_value": "33R", "confirmed": True}}
+Z0_OK = (45.0, 55.0)        # 50 ohm +-10 %: the synthetic 0.35 mm microstrips are about 49.7 ohm
 
 
 def _project(tmp_path, board_fn, channels, *, target_pct=None, name="p", copper=None, window_mm=None):
@@ -94,7 +102,7 @@ def _cli(argv, capsys):
 # Keys whose numbers carry no unit (counts, indices, ratios, flags) and keys whose value is
 # not a number: everything else holding a number must name its unit.
 UNIT_SUFFIXES = ("_mm", "_mm2", "_ohm", "_s", "_s_per_m", "_f", "_f_per_m", "_h", "_h_per_m", "_hz",
-                 "_pct", "_v", "_mb", "_bytes", "_ohm_m", "_per_k", "_mm_per_mm")
+                 "_pct", "_v", "_mb", "_bytes", "_ohm_m", "_per_k", "_mm_per_mm", "_pct_of_swing")
 UNITLESS = {"index", "depth", "leg", "next_kb", "eps_eff", "eps_r", "eps_r_fringe", "workers",
             "solves", "probes", "memory_hits", "disk_hits", "misses", "writes", "write_errors",
             "distinct_cuts", "legs", "sections", "cuts", "cached_cuts", "cuts_to_solve", "segments",
@@ -121,71 +129,212 @@ def _unit_problems(doc, path="$"):
 
 # ---------------------------------------------------------------------- accuracy and verdicts
 
-TRUTH = [  # (within, blocking, reliable, estimate, at_limit, length) -> class
-    (True, [], True, 0.2, False, 10.0, SI.WITHIN),
-    (False, ["no reference"], False, None, False, 10.0, SI.NOT_JUDGED),
-    (False, [], False, 3.0, False, 10.0, SI.NOT_JUDGED),                 # unreliable: never a bare number
-    (False, [], True, 0.8, False, 10.0, SI.ABOVE),
-    (False, [], True, 6.0, True, 0.05, SI.SHORT),                        # at the limit and short
-    (False, [], True, 6.0, True, 0.5, SI.ABOVE),                         # at the limit, long (depth)
-    (False, [], False, 6.0, True, 0.05, SI.NOT_JUDGED),                  # short but unreliable
-    (False, ["coupling beyond the window"], True, 0.2, True, 0.05, SI.NOT_JUDGED),
+ACCURACY = [  # (within, blocking, reliable, estimate, short, electrically short) -> class
+    (True, [], True, 0.2, False, False, SI.WITHIN),           # within: the extractor's own flag
+    (True, [], True, 0.2, True, False, SI.WITHIN),            # a short stretch within the target counts
+    (False, ["no reference"], False, None, False, False, SI.NO_ESTIMATE),
+    (False, [], False, 3.0, False, False, SI.NO_ESTIMATE),    # unreliable: never a bare number
+    (False, [], True, 0.8, False, False, SI.ABOVE),
+    (False, [], True, 6.0, True, False, SI.SHORT),
+    (False, [], False, 6.0, True, False, SI.SHORT),           # short whatever its estimate
+    (False, ["coupling beyond the window"], True, 0.2, True, False, SI.SHORT),
+    (False, [], True, 0.2, False, True, SI.ELECTRICALLY_SHORT),   # its own class, never within
+    (False, [], True, 6.0, True, True, SI.ELECTRICALLY_SHORT),
 ]
 
 
-@pytest.mark.parametrize("within,blocking,reliable,estimate,at_limit,length,expected", TRUTH)
-def test_segment_accuracy_truth_table(within, blocking, reliable, estimate, at_limit, length, expected):
+@pytest.mark.parametrize("within,blocking,reliable,estimate,short,eshort,expected", ACCURACY)
+def test_segment_accuracy_truth_table(within, blocking, reliable, estimate, short, eshort, expected):
     cls, reason = SI.segment_accuracy(within_target=within, blocking=blocking, estimate_reliable=reliable,
-                                      estimate_pct=estimate, target_pct=0.5, at_subdivision_limit=at_limit,
-                                      length_mm=length, short_mm=0.1)
+                                      estimate_pct=estimate, target_pct=0.5, short=short,
+                                      electrically_short=eshort)
     assert cls == expected
     assert (reason == "") == (cls == SI.WITHIN)
 
 
-def _seg(i, a, b, *, est=0.2, rel=True, within=True, at_limit=False, blocking=()):
-    return SiSegment(index=i, start_mm=a, end_mm=b, layer="F.Cu", width_mm=0.35, uniform=not at_limit,
-                     depth=0, z_ohm=50.0 if rel else None, delay_s_per_m=6e-9, eps_eff=3.3, c_f_per_m=1e-10,
+VERDICT = [  # (short, blocking, reliable, estimate %, Z ohm, min, max) -> (verdict, limit key)
+    (False, [], True, 1.0, 50.0, 45.0, 55.0, SI.PASS, None),
+    (False, [], True, 1.0, 40.0, 45.0, 55.0, SI.FAIL, "z0_min_ohm"),
+    (False, [], True, 1.0, 60.0, 45.0, 55.0, SI.FAIL, "z0_max_ohm"),
+    (False, [], True, 1.0, 45.2, 45.0, 55.0, SI.NOT_JUDGED, "z0_min_ohm"),    # 44.75..45.65 straddles
+    (False, [], True, 1.0, 54.8, 45.0, 55.0, SI.NOT_JUDGED, "z0_max_ohm"),
+    (False, [], True, 5.0, 50.0, 49.0, 51.0, SI.NOT_JUDGED, "z0_min_ohm"),    # both: the min named
+    (False, [], False, 1.0, 50.0, 45.0, 55.0, SI.NOT_JUDGED, None),           # unreliable: not a bound
+    (False, ["no reference"], False, None, None, 45.0, 55.0, SI.NOT_JUDGED, None),
+    (False, [], True, 0.2, 50.0, None, None, SI.NOT_JUDGED, None),            # no limit: nothing judged
+    (False, [], True, 1.0, 50.0, 45.0, None, SI.PASS, None),                  # one-sided
+    (False, [], True, 1.0, 44.0, 45.0, None, SI.FAIL, "z0_min_ohm"),
+    (False, [], True, 1.0, 56.0, None, 55.0, SI.FAIL, "z0_max_ohm"),
+    (True, [], True, 11.0, 70.0, 45.0, 55.0, SI.SHORT, None),                # listed, never judged
+    (True, ["no reference"], False, None, None, 45.0, 55.0, SI.SHORT, None),
+]
+
+
+@pytest.mark.parametrize("short,blocking,reliable,estimate,z,lo,hi,expected,limit", VERDICT)
+def test_segment_verdict_truth_table(short, blocking, reliable, estimate, z, lo, hi, expected, limit):
+    verdict, reason, key = SI.segment_verdict(short=short, blocking=blocking, estimate_reliable=reliable,
+                                              estimate_pct=estimate, z_ohm=z, z0_min_ohm=lo, z0_max_ohm=hi)
+    assert (verdict, key) == (expected, limit)
+    assert reason                                                  # always said in words
+
+
+@pytest.mark.parametrize("z", [70.0, 30.0, 50.0])
+def test_an_electrically_short_piece_is_listed_and_never_judged(z):
+    verdict, reason, key = SI.segment_verdict(short=False, electrically_short=True, blocking=[],
+                                              estimate_reliable=True, estimate_pct=0.2, z_ohm=z,
+                                              z0_min_ohm=45.0, z0_max_ohm=55.0)
+    assert (verdict, key) == (SI.ELECTRICALLY_SHORT, None) and "electrically short" in reason
+
+
+def test_the_band_is_z0_times_one_plus_or_minus_the_estimate():
+    assert SI.z0_band(50.0, 2.0) == pytest.approx((49.0, 51.0), rel=REL)
+
+
+def test_the_short_stretch_threshold_is_a_named_constant_electrically_short_for_100_ps_edges():
+    assert SI.SHORT_STRETCH_MM == 0.1
+    delay_s = SI.SHORT_STRETCH_MM * 1e-3 * math.sqrt(3.0) / 299792458.0      # eps_eff about 3
+    assert 0.5e-12 < delay_s < 0.7e-12                                         # about 0.6 ps
+    assert 100e-12 / delay_s > 100                                             # far under a 100 ps edge
+
+
+def _seg(i, a, b, *, est=0.2, rel=True, within=True, z=50.0, blocking=(), short=False, bound=None):
+    return SiSegment(index=i, start_mm=a, end_mm=b, layer="F.Cu", width_mm=0.35, uniform=True,
+                     depth=0, z_ohm=z, delay_s_per_m=6e-9, eps_eff=3.3, c_f_per_m=1e-10,
                      l_h_per_m=3e-7, estimate_pct=est, estimate_reliable=rel, error_text="x",
-                     variation_pct=None, within_target=within, at_subdivision_limit=at_limit,
-                     window_mm=6.0, default_window_mm=6.0, blocking=list(blocking))
+                     variation_pct=None, within_target=within, at_subdivision_limit=False,
+                     window_mm=6.0, default_window_mm=6.0, blocking=list(blocking), electrically_short=short,
+                     reflection_bound_pct_of_swing=bound)
 
 
-def _chan(segments):
+def _chan(segments, z0=(None, None)):
     leg = SiLeg(index=0, net="N", start="U1.1", end="U2.1", track_length_mm=40.0, barrel_length_mm=0.0,
                 unique=True, segments=segments)
     return SiChannelResult(name="C", nets=["N"], driver="U1.1", receivers=["U2.1"], legs=[leg],
-                           target_pct=0.5, short_stretch_mm=0.1)
+                           target_pct=0.5, short_stretch_mm=0.1, z0_min_ohm=z0[0], z0_max_ohm=z0[1])
 
 
-def test_channel_accuracy_is_length_weighted_in_four_buckets():
-    ch = _chan([_seg(0, 0.0, 10.0), _seg(1, 10.0, 10.05, est=6.0, within=False, at_limit=True),
-                _seg(2, 10.05, 20.0, est=None, rel=False, within=False, blocking=["no reference"]),
-                _seg(3, 20.0, 40.0)])
+def test_channel_accuracy_is_length_weighted_and_lists_the_short_stretches():
+    ch = _chan([_seg(0, 0.0, 10.0), _seg(1, 10.0, 10.05, est=6.0, within=False),
+                _seg(2, 10.05, 10.55, est=1.0, within=False, short=True, bound=0.3),   # the extractor's flag
+                _seg(3, 10.55, 20.0, est=None, rel=False, within=False, z=None, blocking=["no reference"]),
+                _seg(4, 20.0, 30.0, est=0.8, within=False), _seg(5, 30.0, 40.0)])
     acc = SI.channel_accuracy(ch)
     assert acc["line_length_mm"] == pytest.approx(40.0, rel=REL)
-    assert acc["within_target_length_mm"] == pytest.approx(30.0, rel=REL)
-    assert acc["short_length_mm"] == pytest.approx(0.05, rel=1e-6)
-    assert acc["not_judged_length_mm"] == pytest.approx(9.95, rel=1e-6)
-    assert acc["above_target_length_mm"] == 0.0
+    assert acc["within_target_length_mm"] == pytest.approx(20.0, rel=REL)
+    assert acc["electrically_short_length_mm"] == pytest.approx(0.5, rel=1e-6)
+    assert acc["not_within_target_length_mm"] == pytest.approx(19.5, rel=1e-6)
+    assert acc["short_length_mm"] == pytest.approx(0.05, rel=1e-6)           # the rest, split
+    assert acc["no_estimate_length_mm"] == pytest.approx(9.45, rel=1e-6)
+    assert acc["above_target_length_mm"] == pytest.approx(10.0, rel=REL)
+    assert acc["within_target_pct"] == pytest.approx(50.0, rel=REL)
+    assert [(s["kind"], s["length_mm"]) for s in acc["short_stretches"]] == [
+        ("short", pytest.approx(0.05, rel=1e-6)), ("electrically_short", pytest.approx(0.5, rel=1e-6))]
+    assert [s["estimate_pct"] for s in acc["short_stretches"]] == [6.0, 1.0]
+    assert acc["short_stretches"][1]["reflection_bound_pct_of_swing"] == 0.3
+    assert acc["extraction_err_pct"] == 0.8                        # the judged segments' largest
+    assert "verdict" not in acc                                    # accuracy is never a verdict
+
+
+def test_the_channel_summary_takes_the_extractors_accuracy_of_each_leg():
+    ch = _chan([_seg(0, 0.0, 40.0)])
+    ch.legs[0].accuracy = {"length_mm": 40.0, "within_target_mm": 30.0, "electrically_short_mm": 4.0,
+                           "not_within_target_mm": 6.0}
+    acc = SI.channel_accuracy(ch)
+    assert (acc["within_target_length_mm"], acc["electrically_short_length_mm"],
+            acc["not_within_target_length_mm"]) == (30.0, 4.0, 6.0)
     assert acc["within_target_pct"] == pytest.approx(75.0, rel=REL)
-    assert [s["length_mm"] for s in acc["short_stretches"]] == [pytest.approx(0.05, rel=1e-6)]
-    assert acc["short_stretches"][0]["estimate_pct"] == 6.0
-    assert acc["verdict"] == "not_judged"
 
 
-@pytest.mark.parametrize("segments,verdict,code", [
-    ([_seg(0, 0, 40)], "pass", 0),
-    ([_seg(0, 0, 39.95), _seg(1, 39.95, 40, est=6.0, within=False, at_limit=True)], "pass", 0),
-    ([_seg(0, 0, 20), _seg(1, 20, 40, est=0.8, within=False)], "fail", 1),
-    ([_seg(0, 0, 20), _seg(1, 20, 40, est=None, rel=False, within=False, blocking=["no reference"])],
-     "not_judged", 3),
-    ([_seg(0, 0, 10, est=0.8, within=False), _seg(1, 10, 40, est=None, rel=False, within=False)], "fail", 1),
-])
-def test_the_verdict_maps_to_the_cli_exit_code(segments, verdict, code):
-    verdict_, note, failed, not_judged = SI.extraction_verdict([_chan(segments)])
+CASES = [
+    ([_seg(0, 0, 40)], Z0_OK, "pass", 0),
+    ([_seg(0, 0, 40)], (None, None), "not_judged", 0),                         # no limit: nothing judged
+    ([_seg(0, 0, 40, z=40.0)], Z0_OK, "fail", 1),
+    ([_seg(0, 0, 20), _seg(1, 20, 40, est=None, rel=False, within=False, z=None, blocking=["no reference"])],
+     Z0_OK, "not_judged", 3),
+    ([_seg(0, 0, 39.95), _seg(1, 39.95, 40, est=None, rel=False, within=False)], Z0_OK, "pass", 0),
+    ([_seg(0, 0, 40, est=0.8, within=False)], Z0_OK, "pass", 0),             # accuracy short: not a fail
+    ([_seg(0, 0, 10, z=40.0), _seg(1, 10, 40, est=None, rel=False, within=False)], Z0_OK, "fail", 1),
+    ([_seg(0, 0, 0.05)], Z0_OK, "not_judged", 3),                             # limits, nothing to judge
+]
+
+
+@pytest.mark.parametrize("segments,z0,verdict,code", CASES)
+def test_the_verdict_maps_to_the_cli_exit_code(segments, z0, verdict, code):
+    verdict_, note, failed, not_judged = SI.extraction_verdict([_chan(segments, z0)])
     assert verdict_ == verdict
-    assert cli._exit_for({"verdict": verdict_, "not_judged": not_judged}) == code
+    assert cli._exit_for_si({"verdict": verdict_, "not_judged": not_judged, "failed": failed}) == code
     assert note
+    if z0 == (None, None):
+        assert not_judged == [] and "nothing is judged" in note
+
+
+def test_a_blocked_channel_makes_the_run_an_error_whatever_the_others_say():
+    blocked = [{"name": "B", "code": "si_not_confirmed", "message": "B: m", "hint": "h"}]
+    verdict, note, failed, _ = SI.extraction_verdict([_chan([_seg(0, 0, 40, z=40.0)], Z0_OK)], blocked)
+    assert verdict == "error" and failed                           # the fail is still listed
+    assert cli._exit_for_si({"verdict": verdict, "failed": failed, "not_judged": []}) == 2
+
+
+def test_the_service_reads_the_extractors_electrically_short_flag_and_its_bound():
+    base = dict(index=0, start_mm=0.0, end_mm=1.0, layer="F.Cu", width_mm=0.35, uniform=True, depth=0,
+                estimate_pct=0.2, estimate_reliable=True, error_text="", variation_pct=None,
+                within_target=True, window_mm=6.0, default_window_mm=6.0, window_reasons=(),
+                next_neighbour=None, next_kb=None, blocking=(), extraction=None)
+    settings = ExtractorSettings()
+    plain = service._segment(SimpleNamespace(**base, electrically_short=False,
+                                             reflection_bound_pct_of_swing=None), settings)
+    assert plain.electrically_short is False and plain.reflection_bound_pct_of_swing is None
+    flagged = service._segment(SimpleNamespace(**dict(base, within_target=False), electrically_short=True,
+                                               reflection_bound_pct_of_swing=0.25), settings)
+    assert flagged.electrically_short is True and flagged.reflection_bound_pct_of_swing == 0.25
+    assert SI.classify(flagged, _chan([flagged]))[0] == SI.ELECTRICALLY_SHORT
+
+
+def test_si_extract_passes_no_edge_in_m1_and_carries_one_for_m2(tmp_path, monkeypatch):
+    """M1: no t_r_s reaches the extractor (no edge is known yet); the plumbing is there for M2, and
+    with an edge the extractor's electrically short pieces come out as their own class, listed and
+    left out of the verdict, the summary being the extractor's accuracy() of each leg."""
+    seen = []
+    real = service.extract_channel
+
+    def spy(*a, **kw):
+        seen.append((kw.get("t_r_s"), kw.get("waveform_error_pct_of_swing")))
+        return real(*a, **kw)
+    monkeypatch.setattr(service, "extract_channel", spy)
+    path = _project(tmp_path, S.layer_change_board, [_channel(name="V", z0=Z0_OK)])
+    doc = _extract(path)
+    assert seen and all(t is None and w == 1.0 for t, w in seen)
+    assert doc["settings"]["t_r_s"] is None and doc["settings"]["waveform_error_pct_of_swing"] == 1.0
+    assert doc["channels"][0]["accuracy"]["electrically_short_length_mm"] == 0.0
+    doc = _extract(path, t_r_s=1e-9, out_dir=tmp_path / "m2")
+    assert seen[-1][0] == 1e-9
+    (ch,) = doc["channels"]
+    acc = ch["accuracy"]
+    flagged = [s for leg in ch["legs"] for s in leg["segments"] if s["electrically_short"]]
+    assert flagged and all(s["accuracy"] == "electrically_short" and s["verdict"] == "electrically_short"
+                           and s["reflection_bound_pct_of_swing"] is not None for s in flagged)
+    assert {s["kind"] for s in acc["short_stretches"]} >= {"electrically_short"}
+    for key, leg_key in (("within_target_length_mm", "within_target_mm"),
+                         ("electrically_short_length_mm", "electrically_short_mm"),
+                         ("not_within_target_length_mm", "not_within_target_mm")):
+        assert acc[key] == pytest.approx(sum(leg["accuracy"][leg_key] for leg in ch["legs"]), rel=DOC)
+    assert acc["electrically_short_length_mm"] == pytest.approx(sum(s["length_mm"] for s in flagged), rel=DOC)
+    assert doc["verdict"] == "pass" and doc["failed"] == []
+
+
+def test_z0_limits_round_trip_and_are_checked(tmp_path):
+    path = _project(tmp_path, S.microstrip_board, [_channel(z0=Z0_OK)])
+    lim = Project.load(path).si.channel("CLK").limits
+    assert (lim.z0_min_ohm, lim.z0_max_ohm) == Z0_OK
+    saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert saved["si"]["channels"][0]["limits"] == {"z0_min_ohm": 45.0, "z0_max_ohm": 55.0}
+    for bad, word in (({"z0_min_ohm": 0}, "z0_min_ohm"),
+                      ({"z0_min_ohm": 55.0, "z0_max_ohm": 45.0}, "z0_max_ohm"),
+                      ({"z0_min_ohm": 50.0, "z0_max_ohm": 50.0}, "z0_max_ohm"), ({"z0_ohm": 50.0}, "z0_ohm")):
+        with pytest.raises(ProjectError) as e:
+            Project.from_dict({"board": "board.kipi.json",
+                               "si": {"channels": [{**_channel(), "limits": bad}]}}, path)
+        assert word in str(e.value)
 
 
 # ---------------------------------------------------------------------- si propose
@@ -245,66 +394,94 @@ def test_propose_of_a_missing_board_is_file_not_found(tmp_path):
 
 # ---------------------------------------------------------------------- si extract: verdicts
 
-def test_extract_passes_within_the_target_and_fails_above_it(tmp_path, capsys):
-    ok = _project(tmp_path, S.series_r_board, [_channel(series=R1_33)], name="ok")
-    tight = _project(tmp_path, S.series_r_board, [_channel(series=R1_33)], target_pct=0.08, name="tight")
-    code, out = _cli(["si", "extract", str(ok), "--workers", "1", "--out", str(tmp_path / "o1"), "--json"],
-                     capsys)
-    doc = json.loads(out)
+def _run(tmp_path, capsys, path, out):
+    code, text = _cli(["si", "extract", str(path), "--workers", "1", "--out", str(tmp_path / out), "--json"],
+                      capsys)
+    return code, json.loads(text)
+
+
+def test_extract_judges_each_section_z0_with_its_estimate_band(tmp_path, capsys):
+    def run(name, z0):
+        return _run(tmp_path, capsys, _project(tmp_path, S.series_r_board, [_channel(series=R1_33, z0=z0)],
+                                               name=name), name)
+    code, doc = run("ok", Z0_OK)
     assert code == 0 and doc["verdict"] == "pass" and doc["failed"] == [] and doc["not_judged"] == []
-    (ch,) = doc["channels"]
-    assert ch["accuracy"]["within_target_pct"] == pytest.approx(100.0, rel=DOC)
-    est = max(s["estimate_pct"] for leg in ch["legs"] for s in leg["segments"])
-    assert 2 * est <= 0.5                                          # a margin of 2x under the target
-    code, out = _cli(["si", "extract", str(tight), "--workers", "1", "--out", str(tmp_path / "o2"), "--json"],
-                     capsys)
-    doc = json.loads(out)
+    segs = [s for leg in doc["channels"][0]["legs"] for s in leg["segments"]]
+    assert segs and all(s["verdict"] == "pass" for s in segs)
+    for s in segs:
+        assert s["z_low_ohm"] == pytest.approx(s["z_ohm"] * (1 - s["estimate_pct"] / 100), rel=DOC)
+        assert s["z_high_ohm"] == pytest.approx(s["z_ohm"] * (1 + s["estimate_pct"] / 100), rel=DOC)
+    assert doc["channels"][0]["z0_limits"] == {"z0_min_ohm": 45.0, "z0_max_ohm": 55.0}
+    code, doc = run("low", (52.0, 58.0))                            # the line is below a 52 ohm minimum
     assert code == 1 and doc["verdict"] == "fail"
-    assert doc["failed"] and doc["failed"][0]["limit"] == "extraction_error_pct"
-    assert min(s["estimate_pct"] for leg in doc["channels"][0]["legs"] for s in leg["segments"]) >= 2 * 0.08
+    assert {f["limit"] for f in doc["failed"]} == {"z0_min_ohm"}
+    assert all(f["z_high_ohm"] < f["limit_ohm"] == 52.0 for f in doc["failed"])
+    code, doc = run("edge", (segs[0]["z_ohm"], 58.0))               # the minimum inside the band
+    assert code == 3 and doc["verdict"] == "not_judged" and doc["failed"] == []
+    assert doc["not_judged"] and all("straddles" in n["reason"] for n in doc["not_judged"])
 
 
-def test_a_line_over_a_gap_in_its_plane_is_not_judged_exit_3(tmp_path, capsys):
-    path = _project(tmp_path, S.no_reference_board, [_channel(name="DATA")])
-    code, out = _cli(["si", "extract", str(path), "--workers", "1", "--out", str(tmp_path / "o"), "--json"],
-                     capsys)
-    doc = json.loads(out)
-    assert code == 3 and doc["verdict"] == "not_judged"
+def test_an_accuracy_shortfall_is_never_a_fail(tmp_path):
+    doc = _extract(_project(tmp_path, S.series_r_board, [_channel(series=R1_33, z0=Z0_OK)], target_pct=0.08))
+    acc = doc["accuracy"]
+    assert acc["within_target_pct"] == 0.0 and acc["above_target_length_mm"] > 0
+    assert doc["verdict"] == "pass" and doc["failed"] == [] and cli._exit_for_si(doc) == 0
+
+
+@pytest.mark.parametrize("z0,code", [(Z0_OK, 3), (None, 0)])
+def test_a_line_over_a_gap_in_its_plane_is_not_judged_only_against_a_limit(tmp_path, capsys, z0, code):
+    rc, doc = _run(tmp_path, capsys, _project(tmp_path, S.no_reference_board, [_channel(name="DATA", z0=z0)]),
+                   "o")
+    assert rc == code and doc["verdict"] == "not_judged"
     (ch,) = doc["channels"]
-    acc = ch["accuracy"]
-    assert acc["not_judged_length_mm"] == pytest.approx(10.0, rel=DOC)
+    assert ch["accuracy"]["no_estimate_length_mm"] == pytest.approx(10.0, rel=DOC)
     gap = [s for s in ch["legs"][0]["segments"] if s["z_ohm"] is None]
-    assert len(gap) == 1 and gap[0]["start_mm"] == pytest.approx(15.0) and gap[0]["accuracy"] == "not_judged"
-    assert "no reference" in gap[0]["reason"]
+    assert len(gap) == 1 and gap[0]["start_mm"] == pytest.approx(15.0) and gap[0]["accuracy"] == "no_estimate"
+    assert "no reference" in gap[0]["accuracy_reason"] and "no reference" in gap[0]["verdict_reason"]
+    assert any("no reference" in w and "15" in w for w in doc["warnings"])
+    if z0 is None:
+        assert doc["not_judged"] == [] and "nothing is judged" in doc["verdict_note"]
+    else:
+        assert [n["start_mm"] for n in doc["not_judged"]] == [pytest.approx(15.0)]
     kinds = [d["kind"] for d in ch["legs"][0]["discontinuities"]]
     assert "plane_split" in kinds
     assert not _unit_problems(doc), _unit_problems(doc)                # returns of the split
 
 
-def test_short_stretches_at_the_subdivision_limit_are_listed_not_failures(tmp_path):
-    doc = _extract(_project(tmp_path, S.stripline_board, [_channel(name="S")]))
-    acc = doc["channels"][0]["accuracy"]
+def test_short_stretches_are_listed_with_length_and_estimate_and_left_out_of_the_verdict(tmp_path):
+    doc = _extract(_project(tmp_path, S.stripline_board, [_channel(name="S", z0=(20.0, 100.0))]))
+    (ch,) = doc["channels"]
+    acc = ch["accuracy"]
     assert acc["short_stretches"], "the antipad stretches"
     for s in acc["short_stretches"]:
-        assert s["length_mm"] < 0.1 and s["estimate_pct"] > 0.5
-    total = (acc["within_target_length_mm"] + acc["short_length_mm"] + acc["above_target_length_mm"]
-             + acc["not_judged_length_mm"])
+        assert s["length_mm"] < SI.SHORT_STRETCH_MM and "estimate_pct" in s and "estimate_reliable" in s
+    assert max(s["estimate_pct"] for s in acc["short_stretches"]) > 0.5     # above the target: no matter
+    total = (acc["within_target_length_mm"] + acc["electrically_short_length_mm"] + acc["short_length_mm"]
+             + acc["above_target_length_mm"] + acc["no_estimate_length_mm"])
     assert total == pytest.approx(acc["line_length_mm"], rel=DOC)
-    assert doc["verdict"] == "pass"
+    assert acc["short_length_mm"] + acc["above_target_length_mm"] + acc["no_estimate_length_mm"] == \
+        pytest.approx(acc["not_within_target_length_mm"], rel=DOC)
+    segs = [s for leg in ch["legs"] for s in leg["segments"]]
+    within = sum(s["length_mm"] for s in segs if s["accuracy"] == "within")
+    assert within == pytest.approx(acc["within_target_length_mm"], rel=DOC)   # = accuracy() of the legs
+    assert {s["verdict"] for s in segs if s["length_mm"] < SI.SHORT_STRETCH_MM} == {"short"}
+    assert all(s["kind"] == "short" for s in acc["short_stretches"])
+    assert {s["verdict"] for s in segs if s["length_mm"] >= SI.SHORT_STRETCH_MM} == {"pass"}
+    assert ch["accuracy"]["short_stretch_mm"] == SI.SHORT_STRETCH_MM
+    assert doc["verdict"] == "pass" and cli._exit_for_si(doc) == 0
     assert not _unit_problems(doc), _unit_problems(doc)                # via, via_stub, reference_change
 
 
-def test_a_through_via_channel_is_not_judged_by_one_short_stretch_without_a_reliable_estimate(tmp_path):
-    """Pinned (an owner item of the report): F.Cu -> through via -> B.Cu. By the via one 0.08 mm
-    stretch at the subdivision limit has a weak reference, so no reliable estimate: it is not
-    judged (an unreliable estimate is never a bound), the channel exits 3; the other stretches by
-    the via have reliable estimates above the target and are listed as short."""
-    doc = _extract(_project(tmp_path, S.layer_change_board, [_channel(name="V")]))
-    assert doc["verdict"] == "not_judged" and doc["failed"] == []
-    assert cli._exit_for(doc) == 3
+def test_a_through_via_channel_passes_with_its_short_stretches_listed(tmp_path):
+    """Owner ruling (fix round): F.Cu -> through via -> B.Cu. The stretches by the via are under
+    0.1 mm, one of them without a reliable estimate: listed with length and estimate, left out of
+    the Z0 verdict, so the channel passes its limits (exit 0) instead of "not judged" for them."""
+    doc = _extract(_project(tmp_path, S.layer_change_board, [_channel(name="V", z0=Z0_OK)]))
+    assert doc["verdict"] == "pass" and doc["failed"] == [] and doc["not_judged"] == []
+    assert cli._exit_for_si(doc) == 0
     acc = doc["channels"][0]["accuracy"]
-    assert 0 < acc["not_judged_length_mm"] < 0.1 and acc["short_stretches"]
-    assert all("no reliable estimate" in n["reason"] for n in doc["not_judged"])
+    assert len(acc["short_stretches"]) >= 5
+    assert any(not s["estimate_reliable"] for s in acc["short_stretches"])
     assert acc["within_target_pct"] > 98.0
 
 
@@ -315,7 +492,7 @@ def test_an_unconfirmed_reference_blocks_with_a_code_and_a_hint_before_anything_
     with pytest.raises(ServiceError) as e:
         _extract(path)
     assert e.value.code == "si_not_confirmed"
-    assert "GND" in e.value.message and "CLK" in e.value.message
+    assert "GND" in e.value.message and "In1.Cu" in e.value.message and "CLK" in e.value.message
     assert "confirmed: true" in e.value.hint and "si propose" in e.value.hint
     code, out = _cli(["si", "extract", str(path), "--workers", "1", "--out", str(tmp_path / "o"), "--json"],
                      capsys)
@@ -347,21 +524,85 @@ def test_a_series_part_that_joins_no_two_channel_nets_is_invalid(tmp_path):
     assert e.value.code == "si_channel_invalid" and "R9" in e.value.message
 
 
-def test_a_net_confirmed_on_one_layer_is_listed_not_blocking_on_another(tmp_path):
+def test_an_unconfirmed_reference_on_a_layer_the_channel_uses_blocks_naming_the_layer(tmp_path):
+    refs = {"In1.Cu": [{"net": "GND"}], "B.Cu": [{"net": "GND", "confirmed": True}]}
+    with pytest.raises(ServiceError) as e:
+        _extract(_project(tmp_path, S.microstrip_board, [_channel(refs=refs)]))
+    assert e.value.code == "si_not_confirmed" and "GND on In1.Cu" in e.value.message
+
+
+def test_a_reference_net_used_on_a_layer_with_no_entry_for_it_blocks_naming_the_layer(tmp_path):
+    """Per-layer form: GND confirmed on B.Cu only, while the channel runs over the GND plane on
+    In1.Cu. The engine would take GND as reference copper there too, where it was never confirmed:
+    that blocks the channel, naming In1.Cu (deleting an unconfirmed entry is no way around it)."""
+    refs = {"B.Cu": [{"net": "GND", "confirmed": True}]}
+    with pytest.raises(ServiceError) as e:
+        _extract(_project(tmp_path, S.microstrip_board, [_channel(refs=refs)]))
+    assert e.value.code == "si_not_confirmed" and "GND on In1.Cu" in e.value.message
+    assert "not entered" in e.value.message
+
+
+def test_the_text_report_lists_a_blocked_channel_apart_from_the_workers(tmp_path, capsys):
+    channels = [_channel(name="A", refs=[{"net": "GND"}]), _channel(name="B")]
+    path = _project(tmp_path, S.microstrip_board, channels)
+    code, out = _cli(["si", "extract", str(path), "--workers", "1", "--out", str(tmp_path / "o")], capsys)
+    used = next(line for line in out.splitlines() if line.startswith("Workers:"))
+    assert code == 2 and "used: B 1" in used and "A" not in used.split("used:")[1]
+
+
+def test_an_unconfirmed_reference_on_a_layer_the_channel_does_not_use_is_a_warning(tmp_path):
     refs = {"In1.Cu": [{"net": "GND", "confirmed": True}], "F.Cu": [{"net": "GND"}]}
     doc = _extract(_project(tmp_path, S.microstrip_board, [_channel(refs=refs)]))
     (ch,) = doc["channels"]
-    assert any("GND on F.Cu" in w and "not used for this layer's reference verdict" in w
-               for w in ch["warnings"])
+    assert any("GND on F.Cu" in w and "not used" in w for w in ch["warnings"])
     assert ch["reference_nets"] == {"In1.Cu": ["GND"], "F.Cu": []}
+    flat = [{"net": "GND", "confirmed": True}, {"net": "+3V3"}]
+    doc = _extract(_project(tmp_path, S.microstrip_board, [_channel(refs=flat)], name="flat"))
+    assert any("+3V3" in w and "not used" in w for w in doc["channels"][0]["warnings"])
 
 
-def test_blockers_of_every_channel_are_named_in_one_error(tmp_path):
-    channels = [_channel(name="A", refs=[{"net": "GND"}]),
-                _channel(name="B", refs=[{"net": "GND", "confirmed": True}, {"net": "+3V3"}])]
-    with pytest.raises(ServiceError) as e:
-        _extract(_project(tmp_path, S.microstrip_board, channels))
-    assert "A:" in e.value.message and "B:" in e.value.message and "+3V3" in e.value.message
+def test_a_blocked_channel_blocks_only_itself_and_the_others_run(tmp_path, capsys):
+    channels = [_channel(name="A", refs=[{"net": "GND"}]), _channel(name="B", z0=Z0_OK)]
+    path = _project(tmp_path, S.microstrip_board, channels)
+    doc = _extract(path)
+    assert doc["verdict"] == "error"
+    a, b = doc["channels"]
+    assert a["name"] == "A" and a["verdict"] == "error" and a["error"]["code"] == "si_not_confirmed"
+    assert "GND on In1.Cu" in a["error"]["message"] and "confirmed: true" in a["error"]["hint"]
+    assert b["name"] == "B" and b["verdict"] == "pass" and Path(b["csv_file"]).exists()
+    assert not _unit_problems(doc), _unit_problems(doc)
+    code, cli_doc = _run(tmp_path, capsys, path, "cli")
+    assert code == 2 and "error" not in cli_doc
+    assert cli_doc["channels"][0]["error"]["code"] == "si_not_confirmed"
+    assert Path(cli_doc["summary_file"]).exists()
+    code, out = _cli(["si", "extract", str(path), "--workers", "1", "--out", str(tmp_path / "txt")], capsys)
+    assert code == 2 and "BLOCKED A (si_not_confirmed)" in out and "Verdict: error" in out
+
+
+def test_a_blocked_channel_outranks_a_fail_in_the_exit_code(tmp_path, capsys):
+    channels = [_channel(name="A", refs=[{"net": "GND"}]), _channel(name="B", z0=(52.0, 58.0))]
+    code, doc = _run(tmp_path, capsys, _project(tmp_path, S.microstrip_board, channels), "o")
+    assert code == 2 and doc["verdict"] == "error" and doc["failed"]
+
+
+def test_when_every_channel_is_blocked_nothing_runs_and_one_error_names_them_all(tmp_path):
+    channels = [_channel(name="A", refs=[{"net": "GND"}]), _channel(name="B", receivers=("U9.1",))]
+    path = _project(tmp_path, S.microstrip_board, channels)
+    for call in (_extract, service.si_extract_estimate):
+        with pytest.raises(ServiceError) as e:
+            call(path)
+        assert e.value.code == "si_channel_invalid"                    # invalid first, then not confirmed
+        assert "A:" in e.value.message and "B:" in e.value.message and "U9.1" in e.value.message
+        assert "confirmed: true" in e.value.hint
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_estimate_lists_a_blocked_channel_and_counts_the_others(tmp_path):
+    channels = [_channel(name="A", refs=[{"net": "GND"}]), _channel(name="B")]
+    est = service.si_extract_estimate(_project(tmp_path, S.microstrip_board, channels))
+    a, b = est["channels"]
+    assert a["channel"] == "A" and a["error"]["code"] == "si_not_confirmed"
+    assert b["channel"] == "B" and b["distinct_cuts"] >= 1 and "error" not in b
 
 
 def test_unknown_channel_and_no_channels_are_input_errors(tmp_path):
@@ -426,7 +667,7 @@ def test_a_series_part_joins_two_legs_on_the_route(tmp_path):
 # ---------------------------------------------------------------------- documents and files
 
 def test_the_document_has_its_shape_and_units_in_every_key(tmp_path):
-    doc = _extract(_project(tmp_path, S.series_r_board, [_channel(series=R1_33)]))
+    doc = _extract(_project(tmp_path, S.series_r_board, [_channel(series=R1_33, z0=Z0_OK)]))
     for key in ("kind", "verdict", "verdict_note", "failed", "not_judged", "accuracy", "channels",
                 "assumptions", "warnings", "mesher", "versions", "settings", "estimate", "stats",
                 "summary_file"):
@@ -441,7 +682,10 @@ def test_the_document_has_its_shape_and_units_in_every_key(tmp_path):
     assert not _unit_problems(doc), _unit_problems(doc)
     seg = doc["channels"][0]["legs"][0]["segments"][0]
     assert {"z_ohm", "delay_s_per_m", "c_f_per_m", "l_h_per_m", "estimate_pct", "error_text",
-            "window_mm", "accuracy"} <= set(seg)
+            "window_mm", "accuracy", "accuracy_reason", "verdict", "verdict_reason", "z_low_ohm",
+            "z_high_ohm", "electrically_short"} <= set(seg)
+    ch = doc["channels"][0]
+    assert {"verdict", "verdict_note", "z0_limits"} <= set(ch) and ch["verdict"] == "pass"
     assert all(isinstance(a, str) for a in doc["assumptions"]) and doc["assumptions"]
 
 
@@ -453,7 +697,7 @@ def test_files_csv_png_and_summary_are_written(tmp_path):
     rows = csv_path.read_text(encoding="utf-8").splitlines()
     header = rows[0].split(",")
     assert {"route", "kind", "start_mm", "end_mm", "length_mm", "z_ohm", "estimate_pct",
-            "accuracy"} <= set(header)
+            "accuracy", "verdict"} <= set(header)
     assert any(",segment," in r for r in rows[1:]) and any(",series_part," in r for r in rows[1:])
     assert png_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
     summary = json.loads(Path(doc["summary_file"]).read_text(encoding="utf-8"))
@@ -475,11 +719,14 @@ def test_same_numbers_from_the_service_and_the_cli(tmp_path, capsys):
 
 
 def test_text_report_names_the_route_the_accuracy_and_the_verdict(tmp_path, capsys):
-    path = _project(tmp_path, S.series_r_board, [_channel(series=R1_33)])
+    path = _project(tmp_path, S.series_r_board, [_channel(series=R1_33, z0=Z0_OK)])
     code, out = _cli(["si", "extract", str(path), "--workers", "1", "--out", str(tmp_path / "o")], capsys)
     assert code == 0
     assert "U1.1 → U2.1" in out and "R1" in out and "within the 0.5 % target" in out
-    assert "Verdict: pass" in out
+    assert "Verdict: pass" in out and "Z0 limits 45..55 Ω" in out and "[within; Z0 pass]" in out
+    bare = _project(tmp_path, S.series_r_board, [_channel(series=R1_33)], name="bare")
+    code, out = _cli(["si", "extract", str(bare), "--workers", "1", "--out", str(tmp_path / "b")], capsys)
+    assert code == 0 and "nothing is judged" in out and "no Z0 limits" in out
 
 
 def test_estimate_counts_cuts_and_the_cache(tmp_path):
@@ -602,7 +849,7 @@ def _project_on(board, channels):
 
 def test_a_kicad_board_is_extracted_with_its_own_stackup_values(tmp_path):
     board = _kicad_microstrip(tmp_path / "k.kicad_pcb")
-    doc = _extract(_project_on(board, [_channel()]))
+    doc = _extract(_project_on(board, [_channel(z0=Z0_OK)]))
     assert doc["verdict"] == "pass"
     assert 45.0 < doc["channels"][0]["legs"][0]["segments"][0]["z_ohm"] < 55.0
     defaults = [a for a in doc["assumptions"] if " of dielectric 1 " in a and "is a default" in a]
@@ -685,12 +932,14 @@ def test_the_si_examples_exit_as_designed(tmp_path, capsys, name, code, verdict)
     rc, out = _cli(["si", "extract", str(path), "--workers", "1", "--out", str(tmp_path), "--json"], capsys)
     doc = json.loads(out)
     assert (rc, doc["verdict"]) == (code, verdict)
-    target = doc["accuracy"]["extraction_target_pct"]
-    est = [s["estimate_pct"] for ch in doc["channels"] for leg in ch["legs"] for s in leg["segments"]]
-    if verdict == "pass":
-        assert max(est) * 2 <= target
-    else:
-        assert min(est) >= 2 * target
+    (ch,) = doc["channels"]
+    lo, hi = ch["z0_limits"]["z0_min_ohm"], ch["z0_limits"]["z0_max_ohm"]
+    segs = [s for leg in ch["legs"] for s in leg["segments"]]
+    half = max(s["z_high_ohm"] - s["z_ohm"] for s in segs)            # the band's half-width
+    if verdict == "pass":                                            # well inside, both sides
+        assert all(s["z_low_ohm"] - lo >= 5 * half and hi - s["z_high_ohm"] >= 5 * half for s in segs)
+    else:                                                            # well below the minimum
+        assert all(lo - s["z_high_ohm"] >= 5 * half for s in segs)
     assert not list(SI_EXAMPLES.glob("*.png")) and not list(SI_EXAMPLES.glob("*.csv"))   # nothing beside
 
 

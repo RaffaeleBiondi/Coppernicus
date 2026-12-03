@@ -1,27 +1,39 @@
 """SI results (0.6, M1): the channel proposal and the line extraction as documents, the
-extraction's accuracy verdict, text, CSV and the Z0 profile PNG (no engine, no Qt).
+judgement of each section's line impedance, the extraction's accuracy, text, CSV and the Z0
+profile PNG (no engine, no Qt).
 
-What is judged: only the extraction's accuracy (spec A9, owner ruling 1 of Task 1.8), against
-``si.options.extraction_error_pct``. Each segment of line keeps its own estimate (Task 0.3b's
-error control, Task 1.5's subdivision) and falls in one of four classes
-(:func:`segment_accuracy`):
+What is judged (owner rulings of Task 1.8's fix round): each section's Z0 with its estimated
+extraction error, against the channel's own ``limits: {z0_min_ohm, z0_max_ohm}``
+(:func:`segment_verdict`). The band Z0 x (1 +- estimate/100) entirely inside the limits passes,
+entirely outside fails; a band across a limit, an estimate that is not reliable, or a section that
+something blocks (no reference, coupling beyond the largest window, ...) is not judged, with the
+reason. The estimate is the extraction's own, not a guaranteed bound (Task 0.3b validated it at
+0.648 x the true error or more on 9 LordOfTheOhms cuts); the assumptions say so. Without a Z0
+limit nothing is judged and the sections are only reported, as everywhere in Coppernicus
+(verdicts only against the user's limits, spec D8).
 
-* ``within``: its estimate is a reliable bound at most the target, nothing blocks it;
-* ``short``: a stretch the extractor could split no further (both halves would be under its
-  ``min_segment_mm``) while the line varies along it by more than its share of the target, with a
-  reliable estimate above the target: listed with its length and estimate, never a failure
-  (ruling 1: the subdivision limit, not the extraction, stops it);
-* ``above``: a reliable estimate above the target otherwise (a failure, exit code 1);
-* ``not_judged``: something blocks it (no reference, copper coupling beyond the largest window,
-  copper held at 0 V that couples, a cut not extracted or a window not checked) or its estimate is
-  not reliable (an unreliable estimate is not a bound: never judged as one; exit code 3).
+Short stretches are never judged. A section under :data:`SHORT_STRETCH_MM` (``short``), or one
+the extractor flags ``electrically_short`` (its own class: one cut at its middle, its reflection
+bounded by 2 tau / t_r whatever its impedance; only when an edge time is given, from M2), is listed
+with its length and estimate and left out of the channel's verdict, whatever its estimate or
+blocking reason. 0.1 mm of line at an effective permittivity of about 3 is a delay of about 0.6 ps
+(0.1 mm x sqrt(3) / c): electrically short for edges of 100 ps and slower.
 
-The accuracy is length-weighted: "x % of the channel length within the extraction target", the
-length being the line's (its segments'), each leg of the channel counted once; the regions (the
-line over its own pads, vias and branch points, modelled as discontinuities) are given apart. A
-channel fails when one segment is above the target, else is not judged when one is not judged,
-else passes; the run likewise over its channels. This is not a design verdict: no impedance,
-timing or waveform limit is judged in M1.
+The extraction's accuracy (spec A9) is reported, never a verdict: an accuracy shortfall is never a
+fail. Each segment falls in one class (:func:`segment_accuracy`): ``within`` (the extractor's own
+within-target flag), ``electrically_short`` (never within the target), ``short`` (under 0.1 mm and
+not within), ``above`` (a reliable estimate above ``si.options.extraction_error_pct``) or
+``no_estimate`` (blocked, or no reliable estimate). The length-weighted summary is the
+extractor's ``ChannelExtraction.accuracy()`` of each leg (within the target, electrically short,
+the rest), summed over the channel's legs, each counted once; the classes split the rest. The
+regions (the line over its own pads, vias and branch points, modelled as discontinuities) are
+given apart.
+
+A channel fails when one of its sections fails, else is not judged when a section with a limit is
+not judged (or limits are set and no section is long enough to judge), else passes when one
+passed, else nothing is judged; the run likewise over its channels, and a blocked channel (not
+extracted: its code and hint in its entry) makes the run an ``error``. The CLI maps error, fail,
+not judged and pass to exit codes 2, 1, 3 and 0, in that precedence.
 
 A route places the legs of the driver-to-receiver path end to end; a series part is a zero-length
 marker between two legs (its own length and parasitics are not in the line); a branch point's
@@ -53,13 +65,28 @@ from coppernicus.results import (
 )
 from coppernicus.si_verdicts import FAIL, Verdict, combine, ranked
 
-WITHIN, SHORT, ABOVE, NOT_JUDGED = "within", "short", "above", "not_judged"
-CLASSES = (WITHIN, SHORT, ABOVE, NOT_JUDGED)
+# Accuracy classes (reported, never a verdict).
+WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE = (
+    "within", "electrically_short", "short", "above", "no_estimate")
+CLASSES = (WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE)
+# Verdicts: a section's is one of these or SHORT / ELECTRICALLY_SHORT (listed, never judged); a
+# run with a blocked channel is ERROR.
+PASS, FAIL, NOT_JUDGED, ERROR = "pass", "fail", "not_judged", "error"
+EXCLUDED = (SHORT, ELECTRICALLY_SHORT)
+#: Below this length a section is a short stretch: listed, never judged (owner ruling of Task 1.8's
+#: fix round). 0.1 mm at an effective permittivity of about 3 is a delay of 0.1e-3 m x sqrt(3) /
+#: 299 792 458 m/s, about 0.58 ps: electrically short for edges of 100 ps and slower (a stretch
+#: reflects at most 2 tau / t_r of the swing whatever its impedance, about 1.2 % at 100 ps).
+SHORT_STRETCH_MM = 0.1
+Z0_LIMIT_KEYS = ("z0_min_ohm", "z0_max_ohm")
 TOUCH_MM = 1e-6                    # markers this close across a branch joint are one
-LIMIT_KEY = "extraction_error_pct"
-NOTE = ("Judged: only the extraction's estimated error against si.options.extraction_error_pct, "
-        "segment by segment, length-weighted. Not a design verdict: no impedance, timing or waveform "
-        "limit is judged in 0.6 M1.")
+RULE = ("Judged: each section's Z0 with its estimated extraction error (the band Z0 +- estimate) against "
+        "the channel's limits z0_min_ohm / z0_max_ohm: inside passes, outside fails, across a limit or "
+        "without a reliable estimate not judged; short stretches (under 0.1 mm, or electrically short) are "
+        "listed, never judged. The extraction's accuracy is reported, never a fail. No timing or waveform "
+        "limit is judged by si extract.")
+NO_LIMIT_NOTE = ("No Z0 limits set (limits: z0_min_ohm, z0_max_ohm): nothing is judged; the sections are "
+                 "reported.")
 
 
 def _f(x: Optional[float]) -> Optional[float]:
@@ -76,139 +103,263 @@ def route_name(route: SiRoute) -> str:
 
 # ---------------------------------------------------------------------- accuracy
 
+def is_short(seg: SiSegment) -> bool:
+    """Under :data:`SHORT_STRETCH_MM` (the extractor's ``electrically_short`` flag is apart)."""
+    return seg.length_mm < SHORT_STRETCH_MM
+
+
 def segment_accuracy(*, within_target: bool, blocking: Sequence[str], estimate_reliable: bool,
-                     estimate_pct: Optional[float], target_pct: float, at_subdivision_limit: bool,
-                     length_mm: float, short_mm: float) -> Tuple[str, str]:
-    """The class of one segment (module docstring) and why ("" when within the target)."""
-    if blocking:
-        return NOT_JUDGED, "; ".join(blocking)
-    if not estimate_reliable or estimate_pct is None:
-        return NOT_JUDGED, "no reliable estimate of the extraction error (not a bound)"
-    if within_target or estimate_pct <= target_pct:
+                     estimate_pct: Optional[float], target_pct: float, short: bool,
+                     electrically_short: bool = False) -> Tuple[str, str]:
+    """The accuracy class of one segment (module docstring) and why ("" when within the target).
+    ``within_target`` is the extractor's flag (a reliable estimate at most the target, nothing
+    blocking, not electrically short)."""
+    if electrically_short:
+        return ELECTRICALLY_SHORT, ("electrically short (the extractor's flag): one cut at its middle, never "
+                                    "within the target; listed, never judged")
+    if within_target:
         return WITHIN, ""
-    if at_subdivision_limit and length_mm < short_mm:
-        return SHORT, (f"a {length_mm:.3g} mm stretch at the subdivision limit: estimate "
-                       f"{estimate_pct:.3g} % above the {target_pct:g} % target; listed, not a failure")
-    limit = " (at the subdivision limit)" if at_subdivision_limit else ""
-    return ABOVE, f"estimate {estimate_pct:.3g} % above the {target_pct:g} % target{limit}"
+    if short:
+        est = "no reliable estimate" if not estimate_reliable or estimate_pct is None else \
+            f"estimate {estimate_pct:.3g} %"
+        return SHORT, f"a short stretch (under {SHORT_STRETCH_MM:g} mm; {est}): listed, never judged"
+    if blocking:
+        return NO_ESTIMATE, "; ".join(blocking)
+    if not estimate_reliable or estimate_pct is None:
+        return NO_ESTIMATE, "no reliable estimate of the extraction error (not a bound)"
+    return ABOVE, f"estimate {estimate_pct:.3g} % above the {target_pct:g} % target (reported, not a fail)"
 
 
 def classify(seg: SiSegment, ch: SiChannelResult) -> Tuple[str, str]:
+    """:func:`segment_accuracy` of ``seg`` in ``ch``."""
     return segment_accuracy(within_target=seg.within_target, blocking=seg.blocking,
                             estimate_reliable=seg.estimate_reliable, estimate_pct=seg.estimate_pct,
-                            target_pct=ch.target_pct, at_subdivision_limit=seg.at_subdivision_limit,
-                            length_mm=seg.length_mm, short_mm=ch.short_stretch_mm)
+                            target_pct=ch.target_pct, short=is_short(seg),
+                            electrically_short=seg.electrically_short)
+
+
+def z0_band(z_ohm: float, estimate_pct: float) -> Tuple[float, float]:
+    """The band Z0 x (1 -+ estimate/100), low and high, in ohms."""
+    k = estimate_pct / 100.0
+    return z_ohm * (1.0 - k), z_ohm * (1.0 + k)
+
+
+def _limits_text(lo: Optional[float], hi: Optional[float]) -> str:
+    if lo is not None and hi is not None:
+        return f"{lo:g}..{hi:g} Ω"
+    return f"≥ {lo:g} Ω" if lo is not None else f"≤ {hi:g} Ω"
+
+
+def segment_verdict(*, short: bool, blocking: Sequence[str], estimate_reliable: bool,
+                    estimate_pct: Optional[float], z_ohm: Optional[float], z0_min_ohm: Optional[float],
+                    z0_max_ohm: Optional[float], electrically_short: bool = False
+                    ) -> Tuple[str, str, Optional[str]]:
+    """The Z0 verdict of one section (module docstring), why (always words) and the limit key it
+    exceeds or straddles (None otherwise)."""
+    if electrically_short:
+        return ELECTRICALLY_SHORT, "electrically short (the extractor's flag): listed, never judged", None
+    if short:
+        return SHORT, f"a short stretch (under {SHORT_STRETCH_MM:g} mm): listed, never judged", None
+    reliable = estimate_reliable and estimate_pct is not None and z_ohm is not None
+    why = "; ".join(blocking) if blocking else (
+        "no Z0 (no reference)" if z_ohm is None else
+        "no reliable estimate of its extraction error (not a bound)" if not reliable else "")
+    if z0_min_ohm is None and z0_max_ohm is None:
+        return NOT_JUDGED, "no Z0 limit set" + (f" ({why})" if why else ""), None
+    limits = _limits_text(z0_min_ohm, z0_max_ohm)
+    if why:
+        return NOT_JUDGED, f"{why}: Z0 not judged against {limits}", None
+    lo, hi = z0_band(z_ohm, estimate_pct)                       # type: ignore[arg-type]
+    band = f"Z0 {z_ohm:.4g} Ω ± {estimate_pct:.3g} % ({lo:.4g}..{hi:.4g} Ω)"
+    if z0_min_ohm is not None and hi < z0_min_ohm:
+        return FAIL, f"{band} below z0_min_ohm {z0_min_ohm:g} Ω", "z0_min_ohm"
+    if z0_max_ohm is not None and lo > z0_max_ohm:
+        return FAIL, f"{band} above z0_max_ohm {z0_max_ohm:g} Ω", "z0_max_ohm"
+    if z0_min_ohm is not None and lo < z0_min_ohm:
+        return NOT_JUDGED, f"{band} straddles z0_min_ohm {z0_min_ohm:g} Ω", "z0_min_ohm"
+    if z0_max_ohm is not None and hi > z0_max_ohm:
+        return NOT_JUDGED, f"{band} straddles z0_max_ohm {z0_max_ohm:g} Ω", "z0_max_ohm"
+    return PASS, f"{band} within {limits}", None
+
+
+def verdict_of(seg: SiSegment, ch: SiChannelResult) -> Tuple[str, str, Optional[str]]:
+    """:func:`segment_verdict` of ``seg`` against ``ch``'s limits."""
+    return segment_verdict(short=is_short(seg), electrically_short=seg.electrically_short,
+                           blocking=seg.blocking, estimate_reliable=seg.estimate_reliable,
+                           estimate_pct=seg.estimate_pct, z_ohm=seg.z_ohm, z0_min_ohm=ch.z0_min_ohm,
+                           z0_max_ohm=ch.z0_max_ohm)
+
+
+def has_limits(ch: SiChannelResult) -> bool:
+    return ch.z0_min_ohm is not None or ch.z0_max_ohm is not None
 
 
 def _place(ch: SiChannelResult, leg: SiLeg, seg: SiSegment) -> str:
     return f"{ch.name}: {leg.net} {seg.start_mm:.3f}..{seg.end_mm:.3f} mm of leg {leg.index}"
 
 
+def _leg_accuracy(leg: SiLeg) -> Dict[str, float]:
+    """The extractor's ``ChannelExtraction.accuracy()`` of the leg as the service gave it; for a leg
+    built without one, the same sums over its segments."""
+    if leg.accuracy:
+        return leg.accuracy
+    total = math.fsum(s.length_mm for s in leg.segments)
+    within = math.fsum(s.length_mm for s in leg.segments if s.within_target)
+    short = math.fsum(s.length_mm for s in leg.segments if s.electrically_short)
+    return {"length_mm": total, "within_target_mm": within, "electrically_short_mm": short,
+            "not_within_target_mm": math.fsum(s.length_mm for s in leg.segments
+                                              if not (s.within_target or s.electrically_short))}
+
+
 def channel_accuracy(ch: SiChannelResult) -> Dict[str, Any]:
-    """The channel's length-weighted accuracy: its line length (each leg once) in the four classes,
-    the % within the target, the short stretches (each with its length and estimate), the regions'
-    length (apart), the largest reliable estimate judged, and the channel's verdict."""
+    """The channel's length-weighted accuracy (module docstring): the extractor's split of each
+    leg summed (within the target, electrically short, the rest) and the rest split by class (short,
+    above, no estimate), the % within the target, the short stretches (every section left out of
+    the verdict, each with its kind, length and estimate), the regions' length (apart) and the
+    largest estimate among the segments within or above the target."""
     lengths = {c: 0.0 for c in CLASSES}
     short: List[Dict[str, Any]] = []
     judged: List[float] = []
     for leg in ch.legs:
         for seg in leg.segments:
-            cls, reason = classify(seg, ch)
+            cls, _ = classify(seg, ch)
             lengths[cls] += seg.length_mm
-            if cls in (WITHIN, ABOVE):
-                judged.append(seg.estimate_pct)                  # type: ignore[arg-type]
-            if cls == SHORT:
-                short.append({"leg": leg.index, "net": leg.net, "start_mm": seg.start_mm,
-                              "end_mm": seg.end_mm, "length_mm": seg.length_mm,
-                              "estimate_pct": seg.estimate_pct, "error_text": seg.error_text})
-    line = sum(lengths.values())
-    verdict = ("fail" if lengths[ABOVE] > 0 or _any(ch, ABOVE) else
-               "not_judged" if lengths[NOT_JUDGED] > 0 or _any(ch, NOT_JUDGED) or line <= 0 else "pass")
-    pct = 100.0 * lengths[WITHIN] / line if line > 0 else None
-    return {
+            if cls in (WITHIN, ABOVE) and seg.estimate_pct is not None:
+                judged.append(seg.estimate_pct)
+            kind = verdict_of(seg, ch)[0]
+            if kind in EXCLUDED:
+                short.append({"kind": kind, "leg": leg.index, "net": leg.net, "start_mm": seg.start_mm,
+                              "end_mm": seg.end_mm, "length_mm": seg.length_mm, "layer": seg.layer,
+                              "z_ohm": _f(seg.z_ohm), "estimate_pct": _f(seg.estimate_pct),
+                              "estimate_reliable": seg.estimate_reliable, "error_text": seg.error_text,
+                              "reflection_bound_pct_of_swing": _f(seg.reflection_bound_pct_of_swing)})
+    split = [_leg_accuracy(leg) for leg in ch.legs]
+    line = math.fsum(a["length_mm"] for a in split)
+    out: Dict[str, Any] = {
         "extraction_target_pct": ch.target_pct,
         "extraction_err_pct": max(judged) if judged else None,
         "line_length_mm": line,
-        "within_target_length_mm": lengths[WITHIN],
+        "within_target_length_mm": math.fsum(a["within_target_mm"] for a in split),
+        "electrically_short_length_mm": math.fsum(a["electrically_short_mm"] for a in split),
+        "not_within_target_length_mm": math.fsum(a["not_within_target_mm"] for a in split),
         "short_length_mm": lengths[SHORT],
         "above_target_length_mm": lengths[ABOVE],
-        "not_judged_length_mm": lengths[NOT_JUDGED],
-        "within_target_pct": pct,
+        "no_estimate_length_mm": lengths[NO_ESTIMATE],
         "region_length_mm": sum(r["end_mm"] - r["start_mm"] for leg in ch.legs for r in leg.regions),
         "short_stretch_mm": ch.short_stretch_mm,
         "short_stretches": short,
-        "verdict": verdict,
-        "text": _accuracy_text(pct, line, lengths, ch.target_pct, len(short)),
+        "source": "the extractor's ChannelExtraction.accuracy() of each leg, summed; the rest split by class",
     }
+    _percentages(out)
+    out["text"] = _accuracy_text(out, len(short))
+    return out
 
 
-def _any(ch: SiChannelResult, cls: str) -> bool:
-    """A segment of class ``cls`` (a zero-length one too)."""
-    return any(classify(s, ch)[0] == cls for leg in ch.legs for s in leg.segments)
+def _percentages(acc: Dict[str, Any]) -> None:
+    line = acc["line_length_mm"]
+    for key in ("within_target", "electrically_short", "not_within_target"):
+        acc[f"{key}_pct"] = 100.0 * acc[f"{key}_length_mm"] / line if line > 0 else None
 
 
-def _accuracy_text(pct: Optional[float], line: float, lengths: Dict[str, float], target: float,
-                   n_short: int) -> str:
+def _accuracy_text(acc: Dict[str, Any], n_short: int) -> str:
+    pct, line, target = acc["within_target_pct"], acc["line_length_mm"], acc["extraction_target_pct"]
     if pct is None:
-        return "no line extracted: nothing to judge"
+        return "no line extracted"
     parts = [f"{pct:.4g} % of the channel length ({line:.4g} mm of line) within the {target:g} % target"]
-    if lengths[SHORT] > 0:
-        parts.append(f"{lengths[SHORT]:.3g} mm in {n_short} short stretch(es) at the subdivision limit "
-                     "(listed, not failures)")
-    if lengths[ABOVE] > 0:
-        parts.append(f"{lengths[ABOVE]:.4g} mm above the target")
-    if lengths[NOT_JUDGED] > 0:
-        parts.append(f"{lengths[NOT_JUDGED]:.4g} mm not judged")
+    if acc["electrically_short_length_mm"] > 0:
+        parts.append(f"{acc['electrically_short_length_mm']:.3g} mm electrically short")
+    if acc["short_length_mm"] > 0:
+        parts.append(f"{acc['short_length_mm']:.3g} mm in short stretches under {SHORT_STRETCH_MM:g} mm")
+    if n_short:
+        parts.append(f"{n_short} short stretch(es) listed, never judged")
+    if acc["above_target_length_mm"] > 0:
+        parts.append(f"{acc['above_target_length_mm']:.4g} mm above the target (reported, not a fail)")
+    if acc["no_estimate_length_mm"] > 0:
+        parts.append(f"{acc['no_estimate_length_mm']:.4g} mm without a reliable estimate")
     return "; ".join(parts)
 
 
-def extraction_verdict(channels: Sequence[SiChannelResult]) -> Tuple[str, str, List[Dict[str, Any]],
-                                                                   List[Dict[str, Any]]]:
-    """The run's verdict over ``channels`` (fail > not_judged > pass), its note, the failed
-    segments ``{item, channel, net, leg, start_mm, end_mm, limit, value_pct, limit_pct, reason}`` and
-    the segments not judged ``{item, channel, net, leg, start_mm, end_mm, reason}``. The CLI maps
-    them to exit codes 1, 3 and 0 (``cli._exit_for``)."""
+# ---------------------------------------------------------------------- verdicts
+
+def channel_verdict(ch: SiChannelResult) -> Tuple[str, str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """The channel's Z0 verdict (module docstring), its note, the failed sections ``{item, channel,
+    net, leg, start_mm, end_mm, layer, limit, limit_ohm, z_ohm, z_low_ohm, z_high_ohm, estimate_pct,
+    reason}`` and the sections with a limit not judged ``{item, channel, net, leg, start_mm, end_mm,
+    limit, reason}``."""
     failed: List[Dict[str, Any]] = []
-    not_judged: List[Dict[str, Any]] = []
-    empty = []
-    for ch in channels:
-        segs = [(leg, s) for leg in ch.legs for s in leg.segments]
-        if not segs:
-            empty.append(ch.name)
-        for leg, seg in segs:
-            cls, reason = classify(seg, ch)
+    held: List[Dict[str, Any]] = []
+    passed = 0
+    limited = has_limits(ch)
+    for leg in ch.legs:
+        for seg in leg.segments:
+            verdict, reason, key = verdict_of(seg, ch)
             where = {"item": _place(ch, leg, seg), "channel": ch.name, "net": leg.net, "leg": leg.index,
                      "start_mm": seg.start_mm, "end_mm": seg.end_mm}
-            if cls == ABOVE:
-                failed.append({**where, "limit": LIMIT_KEY, "value_pct": seg.estimate_pct,
-                               "limit_pct": ch.target_pct, "reason": reason})
-            elif cls == NOT_JUDGED:
-                not_judged.append({**where, "reason": reason})
-    for name in empty:
-        not_judged.append({"item": f"{name}: no line", "channel": name, "net": "", "leg": None,
-                           "start_mm": None, "end_mm": None, "reason": "no segment of line was extracted"})
-    verdict = "fail" if failed else "not_judged" if not_judged else "pass"
-    return verdict, NOTE, failed, not_judged
+            if verdict == FAIL:
+                lo, hi = z0_band(seg.z_ohm, seg.estimate_pct)          # type: ignore[arg-type]
+                failed.append({**where, "layer": seg.layer, "limit": key,
+                               "limit_ohm": ch.z0_min_ohm if key == "z0_min_ohm" else ch.z0_max_ohm,
+                               "z_ohm": seg.z_ohm, "z_low_ohm": lo, "z_high_ohm": hi,
+                               "estimate_pct": seg.estimate_pct, "reason": reason})
+            elif verdict == NOT_JUDGED and limited:
+                held.append({**where, "limit": key, "reason": reason})
+            elif verdict == PASS:
+                passed += 1
+    if limited and not (failed or held or passed):
+        held.append({"item": f"{ch.name}: no section to judge", "channel": ch.name, "net": "", "leg": None,
+                     "start_mm": None, "end_mm": None, "limit": None,
+                     "reason": f"Z0 limits are set but no section of line is {SHORT_STRETCH_MM:g} mm or "
+                               "longer (or none was extracted)"})
+    if failed:
+        return FAIL, RULE, failed, held
+    if held:
+        return NOT_JUDGED, RULE, failed, held
+    if passed:
+        return PASS, RULE, failed, held
+    return NOT_JUDGED, NO_LIMIT_NOTE, failed, held
+
+
+def extraction_verdict(channels: Sequence[SiChannelResult], blocked: Sequence[Dict[str, Any]] = ()
+                       ) -> Tuple[str, str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """The run's verdict over ``channels`` and the ``blocked`` ones (error > fail > not judged >
+    pass > nothing judged), its note, the failed sections and those with a limit not judged (as
+    :func:`channel_verdict`). The CLI maps them to exit codes 2, 1, 3 and 0 (``cli._exit_for_si``)."""
+    failed: List[Dict[str, Any]] = []
+    held: List[Dict[str, Any]] = []
+    verdicts = []
+    for ch in channels:
+        v, _, f, h = channel_verdict(ch)
+        verdicts.append(v)
+        failed += f
+        held += h
+    if blocked:
+        names = ", ".join(b["name"] for b in blocked)
+        return ERROR, (f"Error: {len(blocked)} channel(s) not extracted ({names}): each one's entry gives "
+                       f"its code and hint; the others ran. {RULE}"), failed, held
+    if failed:
+        return FAIL, RULE, failed, held
+    if held:
+        return NOT_JUDGED, RULE, failed, held
+    if PASS in verdicts:
+        return PASS, RULE, failed, held
+    return NOT_JUDGED, NO_LIMIT_NOTE, failed, held
 
 
 def run_accuracy(channels: Sequence[SiChannelResult], target_pct: float) -> Dict[str, Any]:
     """The accuracy over every channel (``accuracy`` of the document): as :func:`channel_accuracy`,
     summed; ``timestep_err_v`` is None (no transient in M1)."""
     accs = [channel_accuracy(ch) for ch in channels]
-    keys = ("line_length_mm", "within_target_length_mm", "short_length_mm", "above_target_length_mm",
-            "not_judged_length_mm", "region_length_mm")
+    keys = ("line_length_mm", "within_target_length_mm", "electrically_short_length_mm",
+            "not_within_target_length_mm", "short_length_mm", "above_target_length_mm",
+            "no_estimate_length_mm", "region_length_mm")
     out: Dict[str, Any] = {"extraction_target_pct": target_pct}
     errs = [a["extraction_err_pct"] for a in accs if a["extraction_err_pct"] is not None]
     out["extraction_err_pct"] = max(errs) if errs else None
     out["timestep_err_v"] = None
     for k in keys:
-        out[k] = sum(a[k] for a in accs)
-    line = out["line_length_mm"]
-    out["within_target_pct"] = 100.0 * out["within_target_length_mm"] / line if line > 0 else None
-    lengths = {WITHIN: out["within_target_length_mm"], SHORT: out["short_length_mm"],
-               ABOVE: out["above_target_length_mm"], NOT_JUDGED: out["not_judged_length_mm"]}
-    out["text"] = _accuracy_text(out["within_target_pct"], line, lengths, target_pct,
-                                 sum(len(a["short_stretches"]) for a in accs))
+        out[k] = math.fsum(a[k] for a in accs)
+    _percentages(out)
+    out["text"] = _accuracy_text(out, sum(len(a["short_stretches"]) for a in accs))
     out["denominator"] = ("the line length of every channel, each leg once (the segments); the regions "
                           "over the channels' own pads, vias and branch points are apart (region_length_mm)")
     return out
@@ -250,13 +401,13 @@ def route_markers(ch: SiChannelResult, route: SiRoute) -> List[Dict[str, Any]]:
 
 def route_profile(ch: SiChannelResult, route: SiRoute) -> List[Dict[str, Any]]:
     """The route's line, segment by segment from the driver: ``{leg, net, start_mm, end_mm, z_ohm,
-    accuracy}`` (z_ohm None: no reference)."""
+    accuracy, verdict}`` (z_ohm None: no reference)."""
     out = []
     for k, idx in enumerate(route.legs):
         leg, off = ch.legs[idx], route.offsets_mm[k]
         for s in leg.segments:
             out.append({"leg": idx, "net": leg.net, "start_mm": off + s.start_mm, "end_mm": off + s.end_mm,
-                        "z_ohm": s.z_ohm, "accuracy": classify(s, ch)[0]})
+                        "z_ohm": s.z_ohm, "accuracy": classify(s, ch)[0], "verdict": verdict_of(s, ch)[0]})
     return out
 
 
@@ -264,6 +415,9 @@ def route_profile(ch: SiChannelResult, route: SiRoute) -> List[Dict[str, Any]]:
 
 def _segment_doc(seg: SiSegment, ch: SiChannelResult) -> Dict[str, Any]:
     cls, reason = classify(seg, ch)
+    verdict, why, _ = verdict_of(seg, ch)
+    z, est = _f(seg.z_ohm), _f(seg.estimate_pct)
+    lo, hi = z0_band(z, est) if z is not None and est is not None else (None, None)
     return {
         "index": seg.index, "start_mm": seg.start_mm, "end_mm": seg.end_mm, "length_mm": seg.length_mm,
         "layer": seg.layer, "width_mm": seg.width_mm, "uniform": seg.uniform, "depth": seg.depth,
@@ -272,7 +426,10 @@ def _segment_doc(seg: SiSegment, ch: SiChannelResult) -> Dict[str, Any]:
         "estimate_pct": _f(seg.estimate_pct), "estimate_reliable": seg.estimate_reliable,
         "error_text": seg.error_text, "variation_pct": _f(seg.variation_pct),
         "within_target": seg.within_target, "at_subdivision_limit": seg.at_subdivision_limit,
-        "accuracy": cls, "reason": reason,
+        "electrically_short": seg.electrically_short,
+        "reflection_bound_pct_of_swing": _f(seg.reflection_bound_pct_of_swing),
+        "accuracy": cls, "accuracy_reason": reason, "verdict": verdict, "verdict_reason": why,
+        "z_low_ohm": lo, "z_high_ohm": hi,
         "window_mm": seg.window_mm, "default_window_mm": seg.default_window_mm,
         "window_reasons": list(seg.window_reasons), "next_neighbour": seg.next_neighbour,
         "next_kb": _f(seg.next_kb), "kb": {k: _f(v) for k, v in seg.kb.items()},
@@ -294,14 +451,17 @@ def _leg_doc(leg: SiLeg, ch: SiChannelResult) -> Dict[str, Any]:
             "unique": leg.unique, "segments": [_segment_doc(s, ch) for s in leg.segments],
             "regions": [dict(r, length_mm=r["end_mm"] - r["start_mm"]) for r in leg.regions],
             "discontinuities": [_discontinuity_doc(d) for d in leg.discontinuities],
-            "issues": list(leg.issues)}
+            "issues": list(leg.issues), "accuracy": dict(leg.accuracy)}
 
 
 def channel_doc(ch: SiChannelResult, files: Tuple[str, str] = ("", "")) -> Dict[str, Any]:
     """One channel of the document (``files``: its CSV and PNG)."""
     refs = ch.reference_nets
+    verdict, note, _, _ = channel_verdict(ch)
     return {
-        "name": ch.name, "nets": list(ch.nets), "driver": ch.driver, "receivers": list(ch.receivers),
+        "name": ch.name, "verdict": verdict, "verdict_note": note,
+        "z0_limits": {"z0_min_ohm": ch.z0_min_ohm, "z0_max_ohm": ch.z0_max_ohm},
+        "nets": list(ch.nets), "driver": ch.driver, "receivers": list(ch.receivers),
         "series_parts": [{"ref": p.ref, "nets": list(p.nets), "pins": list(p.pins),
                           "from_value": p.from_value, "resistance_ohm": p.resistance_ohm,
                           "capacitance_f": p.capacitance_f, "inductance_h": p.inductance_h}
@@ -318,20 +478,37 @@ def channel_doc(ch: SiChannelResult, files: Tuple[str, str] = ("", "")) -> Dict[
     }
 
 
+def blocked_doc(b: Dict[str, Any]) -> Dict[str, Any]:
+    """A channel that was not extracted: its name, verdict ``error`` and the error (code, message,
+    hint), as a rail that could not be solved is in a project solve."""
+    return {"name": b["name"], "verdict": ERROR,
+            "error": {"code": b["code"], "message": b["message"], "hint": b["hint"]}}
+
+
+def _in_order(docs: List[Dict[str, Any]], order: Sequence[str], key: str) -> List[Dict[str, Any]]:
+    rank = {n: i for i, n in enumerate(order)}
+    return sorted(docs, key=lambda d: rank.get(d[key], len(rank)))
+
+
 def si_summary(result: SiExtractionResult, files: Dict[str, Tuple[str, str]]) -> Dict[str, Any]:
     """The ``si extract`` document (before the service stamps the mesher and the summary file):
-    kind, verdict and note, failed, not_judged, accuracy, channels, assumptions, warnings,
-    versions, settings, estimate, stats."""
-    verdict, note, failed, not_judged = extraction_verdict(result.channels)
+    kind, verdict and note, failed, not_judged, accuracy, channels (a blocked one as
+    :func:`blocked_doc`, in the order asked for), assumptions, warnings, versions, settings,
+    estimate, stats."""
+    verdict, note, failed, not_judged = extraction_verdict(result.channels, result.blocked)
+    channels = [channel_doc(ch, files.get(ch.name, ("", ""))) for ch in result.channels]
+    channels += [blocked_doc(b) for b in result.blocked]
+    estimate = [dict(ch.estimate, channel=ch.name) for ch in result.channels]
+    estimate += [{"channel": b["name"], "error": blocked_doc(b)["error"]} for b in result.blocked]
     return {
         "kind": "si_extraction",
         "verdict": verdict, "verdict_note": note, "failed": failed, "not_judged": not_judged,
         "accuracy": run_accuracy(result.channels, result.target_pct),
-        "channels": [channel_doc(ch, files.get(ch.name, ("", ""))) for ch in result.channels],
+        "channels": _in_order(channels, result.requested, "name"),
         "assumptions": list(dict.fromkeys(result.assumptions)),
         "warnings": list(dict.fromkeys(result.warnings)),
         "versions": dict(result.versions), "settings": dict(result.settings),
-        "estimate": {"channels": [dict(ch.estimate, channel=ch.name) for ch in result.channels]},
+        "estimate": {"channels": _in_order(estimate, result.requested, "channel")},
         "stats": dict(result.stats),
     }
 
@@ -385,12 +562,36 @@ def _part_value(p: Dict[str, Any]) -> str:
     return "no value"
 
 
+def _limits_line(z0: Dict[str, Any]) -> str:
+    lo, hi = z0.get("z0_min_ohm"), z0.get("z0_max_ohm")
+    if lo is None and hi is None:
+        return "  Z0 limits: none (no Z0 limits: nothing is judged; set limits: z0_min_ohm / z0_max_ohm)"
+    return f"  Z0 limits {_limits_text(lo, hi)}"
+
+
+def _segment_tag(s: Dict[str, Any], limited: bool) -> str:
+    acc = s["accuracy"] + (f": {s['accuracy_reason']}" if s["accuracy_reason"] else "")
+    verdict = s["verdict"]
+    label = ("short stretch" if verdict == SHORT else "electrically short" if verdict == ELECTRICALLY_SHORT
+             else verdict if limited else "no limit")
+    tail = f" — {s['verdict_reason']}" if limited and verdict in (FAIL, NOT_JUDGED) else ""
+    return f"[{acc}; Z0 {label}]{tail}"
+
+
 def si_text(doc: Dict[str, Any]) -> List[str]:
     """The ``si extract`` report as lines of text."""
-    lines = ["SI extraction (0.6 M1): the channels' line constants and the accuracy of their extraction."]
+    lines = ["SI extraction (0.6 M1): the channels' line constants, each section's Z0 against the channel's "
+             "limits, and the accuracy of the extraction."]
     for ch in doc["channels"]:
+        if "error" in ch:
+            e = ch["error"]
+            lines.append(f"BLOCKED {ch['name']} ({e['code']}): {e['message']}")
+            lines.append(f"  hint: {e['hint']}")
+            continue
         lines.append(f"Channel {ch['name']}: nets {', '.join(ch['nets'])}; driver {ch['driver']}; "
                      f"receivers {', '.join(ch['receivers'])}")
+        lines.append(_limits_line(ch["z0_limits"]))
+        limited = any(v is not None for v in ch["z0_limits"].values())
         refs = ch["reference_nets"]
         if isinstance(refs, dict):
             lines.append("  Reference nets: " + "; ".join(f"{k}: {', '.join(v) or 'none'}"
@@ -416,15 +617,19 @@ def si_text(doc: Dict[str, Any]) -> List[str]:
                          if s["delay_s_per_m"] is not None else "")
                 lines.append(f"      {s['start_mm']:.4g}..{s['end_mm']:.4g} mm {s['layer']} "
                              f"{s['width_mm']:.3g} mm: {_z(s['z_ohm'])}{delay}; {s['error_text']} "
-                             f"[{s['accuracy']}{': ' + s['reason'] if s['reason'] else ''}]")
+                             f"{_segment_tag(s, limited)}")
             if leg["discontinuities"]:
                 lines.append("      discontinuities: " + "; ".join(
                     f"{d['kind']} {d['start_mm']:.4g}..{d['end_mm']:.4g} mm" for d in leg["discontinuities"]))
         acc = ch["accuracy"]
         lines.append(f"  Accuracy: {acc['text']}")
         for s in acc["short_stretches"]:
-            lines.append(f"    short stretch: leg {s['leg']} {s['start_mm']:.4g}..{s['end_mm']:.4g} mm, "
-                         f"{s['length_mm']:.3g} mm, estimate {s['estimate_pct']:.3g} %")
+            reliable = s["estimate_reliable"] and s["estimate_pct"] is not None
+            est = f"estimate {s['estimate_pct']:.3g} %" if reliable else "no reliable estimate"
+            kind = "short stretch" if s["kind"] == SHORT else "electrically short"
+            lines.append(f"    {kind}: leg {s['leg']} {s['start_mm']:.4g}..{s['end_mm']:.4g} mm, "
+                         f"{s['length_mm']:.3g} mm, {est} (listed, never judged)")
+        lines.append(f"  Channel verdict: {ch['verdict']}")
     acc = doc["accuracy"]
     lines.append(f"Accuracy: {acc['text']}")
     for f in doc["failed"]:
@@ -435,7 +640,7 @@ def si_text(doc: Dict[str, Any]) -> List[str]:
     s = doc.get("settings", {})
     if s:
         used = ", ".join(f"{e['channel']} {e.get('workers')}"
-                         for e in doc.get("estimate", {}).get("channels", []))
+                         for e in doc.get("estimate", {}).get("channels", []) if "error" not in e)
         lines.append(f"Workers: up to {s.get('workers')} ({s.get('workers_policy', '')}); used: {used}")
     lines.append(f"Assumptions: {len(doc['assumptions'])} (in the summary)")
     for w in doc["warnings"]:
@@ -446,7 +651,8 @@ def si_text(doc: Dict[str, Any]) -> List[str]:
 # ---------------------------------------------------------------------- CSV and PNG
 
 CSV_HEADER = ["route", "leg", "net", "kind", "start_mm", "end_mm", "length_mm", "layer", "width_mm", "z_ohm",
-              "delay_s_per_m", "eps_eff", "estimate_pct", "estimate_reliable", "accuracy", "items", "note"]
+              "delay_s_per_m", "eps_eff", "estimate_pct", "estimate_reliable", "accuracy", "verdict", "items",
+              "note"]
 
 
 def _cell(x: Any) -> str:
@@ -484,12 +690,14 @@ def write_csv(ch: SiChannelResult, path) -> Path:
                 leg, off = ch.legs[idx], r.offsets_mm[k]
                 for s in leg.segments:
                     cls, reason = classify(s, ch)
+                    verdict, why, _ = verdict_of(s, ch)
+                    note = "; ".join(x for x in (reason, why if has_limits(ch) else "") if x) or s.error_text
                     rows.append((off + s.start_mm, 1, _row(
                         route=name, leg=idx, net=leg.net, kind="segment", start_mm=off + s.start_mm,
                         end_mm=off + s.end_mm, length_mm=s.length_mm, layer=s.layer, width_mm=s.width_mm,
                         z_ohm=_f(s.z_ohm), delay_s_per_m=_f(s.delay_s_per_m), eps_eff=_f(s.eps_eff),
                         estimate_pct=_f(s.estimate_pct), estimate_reliable=s.estimate_reliable, accuracy=cls,
-                        note=reason or s.error_text)))
+                        verdict=verdict, note=note)))
                 for g in leg.regions:
                     rows.append((off + g["start_mm"], 0, _row(
                         route=name, leg=idx, net=leg.net, kind="region", start_mm=off + g["start_mm"],
@@ -512,15 +720,26 @@ MARKER_COLORS = {"pad": "#9467bd", "via": "#d62728", "via_stub": "#ff7f0e", "bra
 
 def draw_z_profile(ax, ch: SiChannelResult, route: SiRoute) -> None:
     """Z of the line along ``route`` (a step per segment; a gap where there is no reference), its
-    discontinuities as shaded spans and a series part as a vertical line, each labelled."""
+    discontinuities as shaded spans, a series part as a vertical line, each labelled, and the
+    channel's Z0 limits as horizontal lines. A step is dashed when not within the extraction target,
+    red when it fails its limits and orange when not judged against them."""
     prof = route_profile(ch, route)
     zs = [p["z_ohm"] for p in prof if p["z_ohm"] is not None]
+    colors = {FAIL: "#d62728", NOT_JUDGED: "#ff7f0e"} if has_limits(ch) else {}
     for p in prof:
         if p["z_ohm"] is None:
             ax.axvspan(p["start_mm"], p["end_mm"], color="#d62728", alpha=0.12, lw=0)
             continue
         style = "-" if p["accuracy"] == WITHIN else "--"
-        ax.plot([p["start_mm"], p["end_mm"]], [p["z_ohm"]] * 2, style, color="#1f1f1f", lw=1.6)
+        color = colors.get(p["verdict"], "#1f1f1f")
+        ax.plot([p["start_mm"], p["end_mm"]], [p["z_ohm"]] * 2, style, color=color, lw=1.6)
+    limits = [(k, v) for k, v in (("z0_min_ohm", ch.z0_min_ohm), ("z0_max_ohm", ch.z0_max_ohm))
+              if v is not None]
+    for key, value in limits:
+        ax.axhline(value, color="#d62728", lw=0.9, ls="--")
+        ax.annotate(f"{key} {value:g}", (0.0, value), textcoords="offset points", xytext=(2, 2), fontsize=7,
+                    color="#d62728")
+    zs = zs + [v for _, v in limits]
     top = max(zs) if zs else 1.0
     seen = set()
     for m in route_markers(ch, route):
