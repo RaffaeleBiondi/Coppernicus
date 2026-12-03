@@ -425,6 +425,37 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         return _call("si_solve", service.solve_si, project_path, channels, confirm_large=confirm_large,
                      progress=bridge.progress, cancelled=bridge.cancelled, session=session)
 
+    @mcp.tool(annotations=WRITES_FILE)
+    def si_export_spice(project_path: Annotated[str, Field(description="Absolute path to a "
+                                                                       "*.coppernicus.yml project file.")],
+                        ctx: Context,
+                        channel: Annotated[Optional[str], Field(
+                            description="The channel (needed when the project has several).")] = None,
+                        path: Annotated[Optional[str], Field(
+                            description="Absolute path of the netlist to write (.cir, .sp, .spice or "
+                                        ".net; replaced if it exists); default: this server's output "
+                                        "folder.")] = None,
+                        corner: Annotated[str, Field(
+                            description="The corner (simple models: nominal).")] = "nominal",
+                        confirm_large: Annotated[bool, Field(
+                            description="Solve even when the estimate exceeds this machine's memory. Ask the "
+                                        "user first.")] = False,
+                        ) -> dict[str, Any]:
+        """One SI channel's built circuit as an ngspice netlist, as `coppernicus si export --json`: the
+        channel solved as si_solve does, then written at the corner's accepted step (.tran h window 0
+        h) with Coppernicus's version, the channel and the assumptions in its header; only element
+        lines, .tran and .end (never .control, shell or .include). Returns the file, its size, the
+        step and stop, and each probe's netlist vector (e.g. v(n3_clk)). Coppernicus never runs the
+        netlist: it is for the user's own simulator."""
+        if path is not None and not Path(path).is_absolute():
+            return _error_result({"code": E.INVALID_INPUT, "message": f"{path!r} is not an absolute path",
+                                  "hint": "give the absolute path of the .cir file, or none for the output "
+                                          "folder"})
+        bridge = _Bridge(ctx)
+        return _call("si_export_spice", service.si_export_spice, project_path, channel, path, corner=corner,
+                     confirm_large=confirm_large, progress=bridge.progress, cancelled=bridge.cancelled,
+                     session=session)
+
 
 def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> MCPServer:
     """The MCP server with Coppernicus's tools, over ``session`` (a new one by default)."""
@@ -432,7 +463,7 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
     mcp = MCPServer("coppernicus", title="Coppernicus", version=__version__,
                     instructions=INSTRUCTIONS, log_level=log_level)
     _register_si_ibis_tools(mcp)                 # si_ibis_import, si_ibis_list (Task 3.5)
-    _register_si_tools(mcp, session)             # si_propose_channel, si_extract, si_solve (Task 2.6)
+    _register_si_tools(mcp, session)             # si_propose_channel, si_extract, si_solve, si_export_spice
 
     @mcp.tool(annotations=READ_ONLY)
     def open_board(path: Annotated[str, Field(description="Absolute path to a .kicad_pcb (or ODB++, "

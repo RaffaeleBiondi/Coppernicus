@@ -781,14 +781,15 @@ def _failed(name: str, e: Exception) -> Dict[str, Any]:
     return {"name": name, "code": E.SOLVE_FAILED, "message": f"{name}: {e}", "hint": HINTS[E.SOLVE_FAILED]}
 
 
-def _none_left(path: Path, entries: Sequence[Dict[str, Any]]) -> ServiceError:
+def _none_left(path: Path, entries: Sequence[Dict[str, Any]], verb: str = "extracted") -> ServiceError:
     """The one error when no channel asked for is left (each blocked or failed): every entry's
-    message, the code the first of :data:`PRIORITY` among them, the hint covering each code."""
+    message, the code the first of :data:`PRIORITY` among them, the hint covering each code
+    (``verb``: what the run does, "extracted" or "solved")."""
     codes = {b["code"] for b in entries}
     text = " ".join(f"{b['message'] if b['code'] == E.SOLVE_FAILED else b['name'] + ': ' + b['message']}."
                     for b in entries)
     return ServiceError(next(c for c in PRIORITY if c in codes),
-                        f"{path.name}: SI channel(s) not extracted. {text}",
+                        f"{path.name}: SI channel(s) not {verb}. {text}",
                         " Also: ".join(HINTS[c] for c in PRIORITY if c in codes))
 
 
@@ -1490,8 +1491,7 @@ def _run(r: _Ready, confirm_large: bool, progress: Progress, cancelled: Cancel):
         except so.BudgetExceeded as e:
             raise ServiceError(E.SOLVE_TOO_LARGE, f"{r.plan.name}, corner {corner}: {e}",
                                "pass confirm_large: true to solve it anyway (ask the user first), or a "
-                               "slower edge "
-                               "or a shorter stimulus") from None
+                               "slower edge or a shorter stimulus") from None
         docs[corner], entries[corner] = _measure_corner(r, acc, corner)
         waves[corner] = SiCornerWaves(corner, acc.step_s, acc.result.times_s,
                                       {pin: acc.result.node_voltages_v[node]
@@ -1541,7 +1541,7 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
             except (EngineError, ValueError, RuntimeError) as e:
                 blocked.append(_failed(plan.name, e))
         if not ready:
-            raise _none_left(path, blocked)
+            raise _none_left(path, blocked, "solved")
         for r in ready:
             if said is not None:
                 said(r.plan.name, r.estimate)
@@ -1557,7 +1557,7 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
             except (EngineError, ValueError, RuntimeError) as e:
                 blocked.append(_failed(r.plan.name, e))
     if not solved:
-        raise _none_left(path, blocked)
+        raise _none_left(path, blocked, "solved")
     stem = safe_file_name(path.stem)
     bases, name_warn = _file_bases(stem, [c.name for c in proj.si.channels],
                                    {r.plan.name for r, *_ in solved})
@@ -1617,3 +1617,117 @@ def _channel_solve_doc(r: _Ready, docs: Dict[str, Any], csv_path: Path, png: Pat
         "waveform_csv": csv_path.resolve().as_posix(), "waveform_png": png.resolve().as_posix(),
         "z0_png": z0.resolve().as_posix(),
     }
+
+
+# ------------------------------------------------------------- SPICE export (Task 2.7, spec D13, A7)
+
+#: The file names a netlist may be written to (never a board, a project or anything else).
+SPICE_SUFFIXES = (".cir", ".sp", ".spice", ".net")
+#: Non-ASCII signs of the assumptions, spelled in ASCII for the netlist's comments (the exporter
+#: writes printable ASCII only and turns anything else into "?").
+_ASCII = {"Ω": "ohm", "µ": "u", "μ": "u", "ε": "eps", "δ": "delta", "Δ": "Delta", "≤": "<=", "≥": ">=",
+          "±": "+-", "×": "x", "–": "-", "—": "-", "−": "-", "°": "deg", "·": "*", "√": "sqrt", "²": "^2",
+          "³": "^3", "⁻": "^-", "¹": "1", "½": "1/2", "¼": "1/4", "ᵀ": "^T", "α": "alpha", "ρ": "rho",
+          "τ": "tau", "π": "pi", "σ": "sigma", "λ": "lambda", "η": "eta", "θ": "theta", "ω": "omega",
+          "φ": "phi", "Φ": "Phi", "Γ": "Gamma", "Σ": "Sum", "∇": "grad", "→": "->", "≈": "~", "≪": "<<",
+          "≫": ">>", "’": "'", "“": '"', "”": '"', "…": "..."}
+
+
+def _ascii(text: str) -> str:
+    return "".join(_ASCII.get(ch, ch) for ch in str(text))
+
+
+def _spice_path(path, folder_default: Path, stem: str, base: str, corner: str) -> Path:
+    if path is None:
+        return _out_folder(folder_default) / f"{stem}_{base}_si_{safe_file_name(corner)}.cir"
+    out = Path(path)
+    if out.suffix.lower() not in SPICE_SUFFIXES:
+        raise ServiceError(E.INVALID_INPUT, f"{out.name}: a netlist is written only to a file named "
+                           f"{', '.join('*' + x for x in SPICE_SUFFIXES)}",
+                           f"give a path ending in .cir (or {', '.join(SPICE_SUFFIXES[1:])})")
+    _out_folder(out.parent)
+    return out
+
+
+def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner: str = NOMINAL,
+                    confirm_large: bool = False, out_dir=None, workers: Optional[int] = None,
+                    progress: Progress = None, cancelled: Cancel = None,
+                    session: Optional[Session] = None) -> Dict[str, Any]:
+    """The ngspice netlist of one SI channel and corner (Task 2.7, spec D13), as ``coppernicus si export
+    --spice PATH --json`` prints it: the channel (``channel``; None when the project has one) checked,
+    extracted, built and solved as :func:`solve_si` does, then its built circuit written at that
+    corner's accepted step h by :func:`coppernicus.engine.si.spice_export.export_spice` (Subcircuits
+    flattened; ``.tran h window 0 h``: the maximum internal step is h): only element lines, ``.tran``
+    and ``.end`` (A7: never ``.control``, ``shell``, ``.include``), the header carrying Coppernicus's
+    version, the channel, the corner and the assumptions in ASCII, never a path. ``path``: a ``.cir``,
+    ``.sp``, ``.spice`` or ``.net`` file (replaced if it exists), by default
+    ``<project>_<channel>_si_<corner>.cir`` in ``out_dir`` (default: this session's folder). Returns
+    {kind, project, channel, corner, netlist_file, size_bytes, step_s, stop_s, probes {pin: the
+    netlist's vector, e.g. "v(n3_clk)"}, accuracy (the native run's), assumptions, warnings,
+    versions, stats}. The native solve's estimate gates as in :func:`solve_si` (``confirm_large``).
+    Coppernicus never runs the netlist (D1)."""
+    from coppernicus.engine.si.spice_export import SpiceExportError, export_spice
+    t0 = time.perf_counter()
+    session = session or Session()
+    path_p, proj, board, names, plans, blocked, load_warn = _load(project, [channel] if channel else None,
+                                                                  session)
+    if channel is None and len(names) != 1:
+        raise ServiceError(E.INVALID_INPUT, f"{path_p.name}: name the channel to export (its channels: "
+                           f"{', '.join(names)})", "give channel (--channel NAME)")
+    if blocked:
+        raise _none_left(path_p, blocked, "solved")
+    (plan,) = plans
+    stackup, settings = _stackup(board, proj, path_p.name), _settings(proj)
+    n, _ = _workers(workers)
+    stem = safe_file_name(path_p.stem)
+    bases, _ = _file_bases(stem, [c.name for c in proj.si.channels], {plan.name})
+    with session._solve_lock:
+        try:
+            r = _prepare(board, proj, plan, stackup, settings, proj.si.options.window_mm, default_cache(), n,
+                         progress, cancelled)
+        except _Blocked as b:
+            raise _none_left(path_p, [_blocked(plan.name, [(b.code, b.text)])], "solved") from None
+        except meshing.MesherUnavailable as e:
+            raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
+        except (EngineError, ValueError, RuntimeError) as e:
+            raise _none_left(path_p, [_failed(plan.name, e)], "solved") from None
+        if corner not in r.corners:
+            raise ServiceError(E.INVALID_INPUT, f"{plan.name} has no corner {corner!r} (its corners: "
+                               f"{', '.join(r.corners)})", f"give one of {', '.join(r.corners)}")
+        if r.estimate["transient"]["exceeds_memory"] and not confirm_large:
+            raise ServiceError(E.SOLVE_TOO_LARGE, f"{path_p.name}: SI solve of {r.estimate['text']}",
+                               "pass confirm_large: true to solve it anyway (ask the user first), or a "
+                               "slower edge or a shorter stimulus")
+        out = _spice_path(path, Path(out_dir) if out_dir else session.out_dir() / "si", stem,
+                          bases[plan.name], corner)
+        try:
+            docs, _, _ = _run(r, confirm_large, progress, cancelled)
+        except (EngineError, ValueError, RuntimeError) as e:
+            raise _none_left(path_p, [_failed(plan.name, e)], "solved") from None
+    acc = docs[corner]["accuracy"]
+    step = docs[corner]["step_s"]
+    assumptions = [f"channel {plan.name}, corner {corner}, of {path_p.name}: written at the accepted step "
+                   f"{step:.6g} s (the native run's timestep error {acc['timestep_err_v']:.3g} V, "
+                   f"{acc['timestep_err_pct_of_swing']:.3g} % of the swing) to the window's end "
+                   f"{r.window_stop_s:.6g} s"] + [_ascii(a) for a in r.assumptions + r.extraction.assumptions]
+    warnings = [_ascii(w) for w in load_warn + r.warnings]
+    try:
+        net = export_spice(r.built.circuit, step_s=step, stop_s=r.window_stop_s,
+                           title=f"channel {plan.name}, corner {corner} ({path_p.name})",
+                           assumptions=assumptions, warnings=warnings)
+    except SpiceExportError as e:
+        raise ServiceError(E.SOLVE_FAILED, f"{path_p.name}: channel {plan.name} cannot be exported: {e}",
+                           HINTS[E.SOLVE_FAILED]) from None
+    try:
+        out.write_bytes(net.text.encode("ascii"))
+    except OSError as e:
+        raise _write_error(out.parent, e) from None
+    doc = {"kind": "si_export", "project": path_p.name, "channel": plan.name, "corner": corner,
+           "netlist_file": out.resolve().as_posix(), "size_bytes": len(net.text.encode("ascii")),
+           "step_s": net.step_s, "stop_s": net.stop_s,
+           "probes": {pin: f"v({net.node_names[node]})" for pin, node in r.built.probes.items()},
+           "accuracy": acc, "assumptions": list(net.assumptions), "warnings": list(net.warnings),
+           "versions": {"coppernicus": coppernicus.__version__, "extractor": EXTRACTOR_VERSION},
+           "stats": {"total_s": time.perf_counter() - t0}}
+    return json.loads(json.dumps(C.jsonable(doc), ensure_ascii=False, allow_nan=False))
+

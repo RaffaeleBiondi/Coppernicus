@@ -39,10 +39,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3
-      # The SI oracle (spec D1, D13): ngspice runs tests/test_si_ngspice_oracle.py on ubuntu only, a
-      # developer/CI tool, never bundled; the package and program versions apt gives are logged here
-      # (not the dev Mac's 47, and not pinned: differences are handled in the OS pass, plan Global
-      # Constraint 10). The oracle's tests skip where ngspice is missing: COPPERNICUS_REQUIRE_NGSPICE=1
+      # The SI oracle (spec D1, D13): ngspice runs tests/test_si_ngspice_oracle.py and the example
+      # regression tests/test_si_export.py (the exported example channels against the native
+      # waveform, Task 2.7) on ubuntu only, a developer/CI tool, never bundled; the package and
+      # program versions apt gives are logged here (not the dev Mac's 47, and not pinned:
+      # differences are handled in the OS pass, plan Global Constraint 10). The oracle's tests skip where ngspice is missing: COPPERNICUS_REQUIRE_NGSPICE=1
       # (for the later steps, this leg only) makes a missing ngspice fail their guard instead.
       - name: ngspice, the SI oracle (ubuntu)
         if: runner.os == 'Linux'
@@ -81,6 +82,9 @@ jobs:
         run: uv run --no-sync ruff check src tests examples tools
       - name: Tests (the boards_local test skips by itself; the rust cases must not)
         run: uv run --no-sync pytest -q
+      - name: SI example regression in ngspice, its export sizes and ngspice times in the log (ubuntu)
+        if: runner.os == 'Linux'
+        run: uv run --no-sync pytest -q -s tests/test_si_export.py -k "gate or required"
 
   # Intel macOS: Triangle publishes no x86_64 macOS wheel (and no sdist) for the version uv.lock
   # pins, so the project cannot be installed here and pytest cannot run. What can: the core's

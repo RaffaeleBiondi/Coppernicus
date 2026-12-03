@@ -19,7 +19,8 @@ TOOLS = {"open_board", "list_nets", "net_parts", "solve_rail", "get_problems", "
          "cut_current", "compare_results", "solve_project", "solve_tree", "report",
          "board_fields", "read_project", "write_project", "propose_fields", "copper_step",
          "compare_revisions", "solve_ac", "solve_noise", "solve_tolerance",
-         "si_ibis_import", "si_ibis_list", "si_propose_channel", "si_extract", "si_solve"}
+         "si_ibis_import", "si_ibis_list", "si_propose_channel", "si_extract", "si_solve",
+         "si_export_spice"}
 
 
 def run_with_client(tmp_path, scenario):
@@ -276,3 +277,26 @@ def test_si_tools_give_the_service_numbers_and_write_project_keeps_si(tmp_path, 
 def yaml_si(path):
     import yaml
     return yaml.safe_load(Path(path).read_text(encoding="utf-8"))["si"]
+
+
+def test_si_export_spice_writes_the_service_netlist(tmp_path, monkeypatch):
+    """Brief 2.7: si_export_spice (WRITES_FILE) writes the netlist the service writes, at an absolute
+    path or by default into this server's output folder."""
+    from coppernicus.service import si as service
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache"))
+    project = Path(__file__).resolve().parents[1] / "examples" / "si" / "si-line.coppernicus.yml"
+
+    async def scenario(client):
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        given = await call(client, "si_export_spice", project_path=str(project), path=str(tmp_path / "a.cir"))
+        default = await call(client, "si_export_spice", project_path=str(project), channel="LINE")
+        relative = await client.call_tool("si_export_spice", {"project_path": str(project), "path": "a.cir"})
+        return tools["si_export_spice"], given, default, relative
+
+    tool, given, default, relative = run_with_client(tmp_path, scenario)
+    assert tool.annotations.read_only_hint is False and tool.annotations.destructive_hint is False
+    direct = service.si_export_spice(project, "LINE", tmp_path / "b.cir")
+    assert Path(given["netlist_file"]).read_text(encoding="ascii") == Path(direct["netlist_file"]).read_text(
+        encoding="ascii")
+    assert Path(default["netlist_file"]).parent.parent == (tmp_path / "maps").resolve()
+    assert relative.is_error and json.loads(relative.content[0].text)["error"]["code"] == "invalid_input"

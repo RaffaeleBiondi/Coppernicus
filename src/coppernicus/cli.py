@@ -25,6 +25,8 @@
                                                 the SI channels' line constants and their accuracy
     coppernicus si solve PROJECT [--channel NAME ...] [--out DIR] [--json] [--html PATH] [--csv PATH]
                              [--confirm-large] [-v]   the SI channels' waveforms, measured and judged
+    coppernicus si export PROJECT --spice PATH [--channel NAME] [--corner NAME] [--json]
+                                                a channel's circuit as an ngspice netlist
 
 ``solve``, ``ac``, ``noise`` and ``tolerance`` take ``--mesher NAME``: ``rust`` (the default,
 Coppernicus's coppermesh) or ``triangle`` (KiPI's own meshing). It wins over the project's
@@ -59,7 +61,11 @@ on an error or a blocked channel (one that cannot be simulated yet, an IBIS mode
 a run beyond this machine's memory without ``--confirm-large``); precedence 2, 1, 3, 0. The time
 step's accuracy is reported, never a fail. It writes ``<project>_si_solve.json`` (the document
 ``--json`` prints) and, per channel, the waveforms' CSV and PNG and the Z0 profile PNG; ``--csv``
-writes the verdict table and ``--html`` an offline report.
+writes the verdict table and ``--html`` an offline report. ``si export --spice PATH`` writes one
+channel's built circuit (``--channel``, needed when the project has several; ``--corner``, default
+nominal) as an ngspice netlist at its accepted step (Task 2.7): element lines, ``.tran`` and ``.end``
+only, never ``.control``, ``shell`` or ``.include``; Coppernicus never runs it. Exit 0, or 2 on an
+error (a path not ending in .cir, .sp, .spice or .net, a blocked channel...).
 
 ``si ibis import FILE [--json]`` copies a .ibs (with the .pkg its [Package Model] names) or a .pkg
 file into the user's IBIS library after reading it; ``si ibis list [--library] [--set-library FOLDER |
@@ -931,6 +937,34 @@ def _cmd_si_solve(args) -> int:
     return _exit_for_si(doc)
 
 
+def _cmd_si_export(args) -> int:
+    """``si export PROJECT --spice PATH``: :func:`coppernicus.service.si.si_export_spice`."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as service
+    stream = sys.stderr if args.json else sys.stdout
+    progress = (lambda m: print(f"    … {m}", file=stream, flush=True)) if args.verbose else None
+    try:
+        doc = service.si_export_spice(args.project, args.channel, args.spice, corner=args.corner,
+                                      confirm_large=args.confirm_large, workers=args.workers,
+                                      progress=progress)
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+        return EXIT_OK
+    acc = doc["accuracy"]
+    print(f"Channel {doc['channel']}, corner {doc['corner']}: .tran step {doc['step_s']:.4g} s to "
+          f"{doc['stop_s']:.4g} s (the native run's timestep error {acc['timestep_err_pct_of_swing']:.3g} % "
+          f"of the swing)")
+    for pin, vector in doc["probes"].items():
+        print(f"  {pin}: {vector}")
+    for w in doc["warnings"]:
+        print(f"  warning: {w}")
+    print(f"Netlist: {doc['netlist_file']} ({doc['size_bytes']} bytes; run it with "
+          "ngspice -b -r OUT.raw FILE)")
+    return EXIT_OK
+
+
 # ------------------------------------------------- si ibis (Task 3.5: the user's IBIS library, D15, D17)
 
 _IBIS_JSON_HELP = "print a JSON document on stdout (for scripts and agents)"
@@ -1238,6 +1272,20 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")
     q.set_defaults(func=_cmd_si_solve)
+    q = si.add_parser("export", help="one SI channel's built circuit as an ngspice netlist (never run by "
+                                     "Coppernicus)")
+    q.add_argument("project")
+    q.add_argument("--spice", required=True, metavar="PATH",
+                   help="the netlist file to write (.cir, .sp, .spice or .net; replaced if it exists)")
+    q.add_argument("--channel", metavar="NAME", help="the channel (needed when the project has several)")
+    q.add_argument("--corner", default="nominal", help="the corner (default: nominal)")
+    q.add_argument("--confirm-large", action="store_true",
+                   help="solve even when the estimate exceeds this machine's memory")
+    q.add_argument("--workers", type=int, metavar="N", help="processes for the cuts to solve")
+    q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
+    q.add_argument("--json", action="store_true",
+                   help="print the JSON document on stdout (for scripts and agents)")
+    q.set_defaults(func=_cmd_si_export)
     return ap
 
 
