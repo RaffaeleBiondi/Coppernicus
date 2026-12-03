@@ -34,11 +34,26 @@ Kinds and their stop time (``stop_s``, the end of the simulation window the stim
   later of one UI after the last edge (spec brief) and the end of the last bit (author decision, so
   trailing equal bits are not cut off; equal to the brief's rule when the last bit is a transition).
 * ``pwl``: the user's points (``times_s``, ``values`` as fractions of swing in [0, 1]); ``stop_s``
-  required. Two points at one time (an ideal jump) are refused. The edge list is derived only when
-  the waveform is a series of monotone full-swing (0 to 1 or 1 to 0) transitions, an edge starting at
-  the last point still at the old level; otherwise ``edges`` is None with a warning (an IBIS driver
-  needs edges, a simplified driver does not).
+  required. Two points at one time (an ideal jump) are refused with a hint. Its rise time ``ramp_s``
+  (0-100 %, Step C fix wave E-I2 ruling) is its SHORTEST segment that changes level: a segment of
+  |dv| <= 1 swing over dt is no steeper than a full-swing ramp over dt, so the shortest one bounds the
+  steepest edge from the safe side for the step and merge rules (declared in the assumptions);
+  ``edge_10_90_s`` stays None (no single edge time). The edge list is derived only when the waveform is
+  a series of monotone full-swing (0 to 1 or 1 to 0) transitions, an edge starting at the last point
+  still at the old level; otherwise ``edges`` is None with a warning (an IBIS driver needs edges, a
+  simplified driver does not).
 * ``prbs``: a pseudo-random bit sequence from a seeded Fibonacci LFSR driven as a ``sequence``.
+
+Project form (:func:`build_stimulus`, Step C fix wave I1). The project file's stimulus keys are the
+ONE schema: :func:`build_stimulus` takes a stimulus as the project loader writes it (a mapping, or the
+loaded ``SiStimulus``) and checks it with the loader's own validator
+(``coppernicus.project.check_si_stimulus``), so load, save and build refuse the same; the keyword
+builders below keep their own argument names (``t0_s``, ``values``) for engine callers. The edge is
+the DRIVER's, given beside the stimulus: a simplified driver's ``edge_10_90_s``, or an IBIS driver's
+0-100 % ramp ``ramp_0_100_s`` from its model (``extract.ramp_time_0_100_s``; the ramp-overlap check
+then runs with the model's ramp, declared). Defaults as the project documents them: ``delay_s`` 0,
+``duty`` 0.5, ``seed`` 1; a prbs takes the polarity default of its order (the project has no key
+for it).
 
 PRBS (:func:`prbs_bits`). The generator is the n-stage Fibonacci shift register of ITU-T O.150: the
 modulo-2 sum of stage n and stage m is fed back to stage 1, the output is taken from stage n, with
@@ -67,15 +82,18 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from coppernicus.project import SI_MAX_BITS, SI_MAX_EDGES, SiStimulus, check_si_stimulus
+
 from .circuit import Pwl
 
 #: 0-100 % ramp time per unit of 10-90 % edge time (a linear ramp spends 80 % of it in 10-90 %).
 RAMP_PER_10_90 = 1.0 / 0.8
 
-#: Most edges a stimulus may have (the stimulus may come from a project file: bounded work).
-MAX_EDGES = 100_000
-#: Most bits of a sequence or PRBS.
-MAX_BITS = 1_000_000
+#: Most edges a stimulus may have (the stimulus may come from a project file: bounded work); the
+#: project's bound, so the load refuses the same.
+MAX_EDGES = SI_MAX_EDGES
+#: Most bits of a sequence or PRBS (the project's bound).
+MAX_BITS = SI_MAX_BITS
 
 #: PRBS generator polynomials x^n + x^m + 1 as {n: (n, m)}; feedback from stages n and m.
 PRBS_POLYNOMIALS: Dict[int, Tuple[int, int]] = {7: (7, 6), 9: (9, 5), 15: (15, 14)}
@@ -93,10 +111,12 @@ class StimulusError(ValueError):
 class Stimulus:
     """One stimulus (see the module docstring). ``edges``: ((t_s, "rising"|"falling"), ...) or None
     (a ``pwl`` that is not a series of full-swing transitions). ``pwl``: levels in fractions of swing.
-    ``ramp_s``: the 0-100 % ramp and ``edge_10_90_s`` the 10-90 % edge time (None for ``pwl``, whose
-    shape is the user's). ``initial_level``: fraction of swing at t = 0. ``stop_s``: end of the window.
-    ``bits``: the bit sequence (sequence and prbs), else None. ``inverted``, ``polarity_text``,
-    ``order``, ``seed``: PRBS only. ``assumptions`` and ``warnings`` as data."""
+    ``ramp_s``: the 0-100 % ramp (for a ``pwl`` its shortest level-changing segment) and
+    ``edge_10_90_s`` the 10-90 % edge time (None for ``pwl``, whose shape is the user's).
+    ``initial_level_fraction_of_swing``: the level at t = 0 (``initial_level``, the old name, reads
+    it). ``stop_s``: end of the window. ``bits``: the bit sequence (sequence and prbs), else None.
+    ``inverted``, ``polarity_text``, ``order``, ``seed``: PRBS only. ``assumptions`` and ``warnings``
+    as data."""
 
     kind: str
     edges: Optional[Tuple[Tuple[float, str], ...]]
@@ -104,7 +124,7 @@ class Stimulus:
     ramp_s: Optional[float]
     edge_10_90_s: Optional[float]
     stop_s: float
-    initial_level: float
+    initial_level_fraction_of_swing: float
     bits: Optional[Tuple[int, ...]] = None
     ui_s: Optional[float] = None
     inverted: Optional[bool] = None
@@ -113,6 +133,12 @@ class Stimulus:
     seed: Optional[int] = None
     assumptions: Tuple[str, ...] = ()
     warnings: Tuple[str, ...] = ()
+
+    @property
+    def initial_level(self) -> float:
+        """The level at t = 0 in fractions of the swing (the old name of
+        ``initial_level_fraction_of_swing``, kept for callers)."""
+        return self.initial_level_fraction_of_swing
 
 
 # ------------------------------------------------------------------------------------------ checks
@@ -183,7 +209,7 @@ def _from_toggles(kind: str, times_s: Sequence[float], initial: int, edge_10_90_
     notes.append(f"edge times are the start of the 0-100 % ramp; ramp {ramp!r} s = edge_10_90_s / 0.8")
     return Stimulus(kind=kind, edges=edges, pwl=Pwl(tuple(p[0] for p in pts), tuple(p[1] for p in pts)),
                     ramp_s=ramp, edge_10_90_s=float(edge_10_90_s), stop_s=stop,
-                    initial_level=float(initial), assumptions=tuple(notes), **extra)
+                    initial_level_fraction_of_swing=float(initial), assumptions=tuple(notes), **extra)
 
 
 def step(*, edge_10_90_s: float, stop_s: float, t0_s: float = 0.0, rising: bool = True) -> Stimulus:
@@ -320,8 +346,8 @@ def pwl(*, times_s, values, stop_s: float) -> Stimulus:
         if b < a:
             raise StimulusError("pwl times_s must be increasing")
         if b == a:
-            raise StimulusError("pwl has two points at one time (an ideal jump): refused, give it a rise "
-                                "time")
+            raise StimulusError("pwl has two points at one time (an ideal jump): refused, give the change a "
+                                "rise time (its end at a later time)")
     stop = _number("stop_s", stop_s, positive=True)
     if stop < ts[-1] * (1.0 - _TOL):
         raise StimulusError(f"stop_s {stop!r} s is before the last pwl point ({ts[-1]!r} s)")
@@ -329,14 +355,22 @@ def pwl(*, times_s, values, stop_s: float) -> Stimulus:
     if stop > ts[-1]:
         pts_t.append(stop)
         pts_v.append(vs[-1])
+    changes = [b - a for a, b, u, w in zip(ts, ts[1:], vs, vs[1:]) if w != u]
+    if not changes:
+        raise StimulusError("pwl values never change (nothing to simulate)")
+    ramp = min(changes)
     edges = _pwl_edges(ts, vs)
     warnings = ()
     if edges is None:
         warnings = ("pwl is not a series of monotone full-swing transitions: no edge list (an IBIS driver "
                     "cannot use it, a simplified driver can)",)
-    return Stimulus(kind="pwl", edges=edges, pwl=Pwl(tuple(pts_t), tuple(pts_v)), ramp_s=None,
-                    edge_10_90_s=None, stop_s=stop, initial_level=vs[0],
-                    assumptions=("pwl values are fractions of swing, as given",), warnings=warnings)
+    notes = ("pwl values are fractions of swing, as given",
+             f"pwl rise time {ramp!r} s (0-100 %): its shortest segment that changes level (a segment "
+             "changes at most one swing, so it is no steeper than a full-swing ramp of its length: the "
+             "safe side for the step and merge rules)")
+    return Stimulus(kind="pwl", edges=edges, pwl=Pwl(tuple(pts_t), tuple(pts_v)), ramp_s=ramp,
+                    edge_10_90_s=None, stop_s=stop, initial_level_fraction_of_swing=vs[0],
+                    assumptions=notes, warnings=warnings)
 
 
 def _pwl_edges(ts: Sequence[float], vs: Sequence[float]) -> Optional[Tuple[Tuple[float, str], ...]]:
@@ -369,28 +403,56 @@ def _pwl_edges(ts: Sequence[float], vs: Sequence[float]) -> Optional[Tuple[Tuple
 
 # ------------------------------------------------------------------------------- project key form
 
-_SPECS = {
-    "step": (step, {"edge_10_90_s", "stop_s"}, {"t0_s", "rising"}),
-    "pulse": (pulse, {"width_s", "edge_10_90_s"}, {"delay_s", "stop_s"}),
-    "clock": (clock, {"frequency_hz", "duty", "periods", "edge_10_90_s"}, {"delay_s", "stop_s"}),
-    "sequence": (sequence, {"bits", "ui_s", "edge_10_90_s"}, {"delay_s", "stop_s"}),
-    "pwl": (pwl, {"times_s", "values", "stop_s"}, set()),
-    "prbs": (prbs, {"order", "seed", "bits", "ui_s", "edge_10_90_s"}, {"delay_s", "stop_s", "inverted"}),
-}
-
-
-def build_stimulus(spec: dict) -> Stimulus:
-    """A :class:`Stimulus` from a project ``stimulus`` mapping: ``kind`` plus the keyword arguments of
-    the builder of that kind (``times_s``/``values`` for pwl). Unknown or missing keys are errors."""
-    if not isinstance(spec, dict):
-        raise StimulusError(f"a stimulus is a mapping with a kind, got {spec!r}")
-    kind = spec.get("kind")
-    if kind not in _SPECS:
-        raise StimulusError(f"unknown stimulus kind {kind!r}; known: {', '.join(sorted(_SPECS))}")
-    builder, required, optional = _SPECS[kind]
-    given = set(spec) - {"kind"}
-    if given - required - optional:
-        raise StimulusError(f"stimulus {kind}: unknown key(s) {sorted(given - required - optional)}")
-    if required - given:
-        raise StimulusError(f"stimulus {kind}: missing key(s) {sorted(required - given)}")
-    return builder(**{k: spec[k] for k in given})
+def build_stimulus(spec, *, edge_10_90_s: Optional[float] = None,
+                   ramp_0_100_s: Optional[float] = None) -> Stimulus:
+    """A :class:`Stimulus` from the project's stimulus (Step C fix wave I1: ONE schema): ``spec`` is
+    the mapping the project file holds (kind plus that kind's keys, ``coppernicus.project``'s
+    ``SI_STIMULUS_KINDS``) or the loaded ``SiStimulus``; it is checked by the loader's own validator
+    (``check_si_stimulus``), so a key or value the project refuses is refused here with the same
+    words. The driver's edge is given beside it: ``edge_10_90_s`` for a simplified driver, or
+    ``ramp_0_100_s`` (the 0-100 % ramp of an IBIS driver's model, ``extract.ramp_time_0_100_s``);
+    one of the two for every kind but ``pwl``, never both. A ``pwl`` carries its own ramps (a given
+    edge is not used, and said). Raises :class:`StimulusError`."""
+    try:
+        st = check_si_stimulus(spec)
+    except ValueError as e:
+        raise StimulusError(str(e)) from None
+    notes: List[str] = ["stimulus from the project's keys (one schema with the project file)"]
+    if st.kind == "pwl":
+        if edge_10_90_s is not None or ramp_0_100_s is not None:
+            notes.append("the driver's edge is not used: a pwl carries its own ramps")
+        s = pwl(times_s=st.times_s, values=st.values_fraction, stop_s=st.stop_s)
+        return Stimulus(**{**s.__dict__, "assumptions": tuple(notes) + s.assumptions})
+    if edge_10_90_s is not None and ramp_0_100_s is not None:
+        raise StimulusError("give the driver's edge as edge_10_90_s (a simplified driver) or ramp_0_100_s "
+                            "(an IBIS driver's model), not both")
+    if edge_10_90_s is None and ramp_0_100_s is None:
+        raise StimulusError(f"a {st.kind} stimulus needs the driver's edge: edge_10_90_s (a simplified "
+                            "driver's) or ramp_0_100_s (the 0-100 % ramp of an IBIS driver's model)")
+    if ramp_0_100_s is not None:
+        ramp = _number("ramp_0_100_s", ramp_0_100_s, positive=True)
+        edge = ramp / RAMP_PER_10_90
+        notes.append(f"edge from the IBIS driver's model: 0-100 % ramp {ramp!r} s (edge_10_90_s = 0.8 x "
+                     "ramp); the ramp-overlap check runs with it")
+    else:
+        edge = edge_10_90_s
+        notes.append(f"edge from the simplified driver: edge_10_90_s {edge_10_90_s!r} s")
+    if st.kind == "step":
+        s = step(edge_10_90_s=edge, stop_s=st.stop_s, t0_s=st.delay_s)
+    elif st.kind == "pulse":
+        s = pulse(width_s=st.width_s, edge_10_90_s=edge, delay_s=st.delay_s, stop_s=st.stop_s)
+    elif st.kind == "clock":
+        notes.append(f"duty {st.duty!r}" + (" (the project's default when not written)"
+                                            if st.duty == SiStimulus("clock").duty else ""))
+        s = clock(frequency_hz=st.frequency_hz, duty=st.duty, periods=st.periods, edge_10_90_s=edge,
+                  delay_s=st.delay_s, stop_s=st.stop_s)
+    elif st.kind == "sequence":
+        s = sequence(bits=tuple(int(b) for b in st.bits), ui_s=st.ui_s, edge_10_90_s=edge,
+                     delay_s=st.delay_s, stop_s=st.stop_s)
+    else:
+        notes.append(f"seed {st.seed!r}" + (" (the project's default when not written)"
+                                            if st.seed == SiStimulus("prbs").seed else "")
+                     + "; polarity: the order's default (the project has no key for it)")
+        s = prbs(order=st.order, seed=st.seed, bits=st.bit_count, ui_s=st.ui_s, edge_10_90_s=edge,
+                 delay_s=st.delay_s, stop_s=st.stop_s)
+    return Stimulus(**{**s.__dict__, "assumptions": tuple(notes) + s.assumptions})

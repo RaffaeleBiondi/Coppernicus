@@ -15,6 +15,7 @@ level, no board path).
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -148,7 +149,8 @@ def test_presets_equal_logic_levels(preset, supply):
 
 
 def test_preset_table_and_citations_cover_known_presets():
-    assert set(sm.THRESHOLD_PRESETS) == set(PRESETS)
+    from coppernicus.project import SI_THRESHOLD_PRESETS
+    assert set(sm.THRESHOLD_PRESETS) == set(PRESETS) == set(SI_THRESHOLD_PRESETS)   # one list, two places
 
 
 def test_unknown_preset_is_an_error_no_fallback():
@@ -163,11 +165,9 @@ def test_user_thresholds():
     assert (th.vinl_v, th.vinh_v, th.source, th.preset) == (0.9, 2.1, "user", None)
     assert th.vol_v is None and th.voh_v is None
     for bad in ({"vinl_v": 2.0, "vinh_v": 1.0}, {"vinl_v": 1.0}, {"vinl_v": 1.0, "vinh_v": 2.0, "x": 1},
-                {"vinl_v": float("nan"), "vinh_v": 2.0}, {"vinl_v": -0.1, "vinh_v": 2.0}):
+                {"vinl_v": float("nan"), "vinh_v": 2.0}):
         with pytest.raises(sm.SimpleModelError):
             sm.simple_receiver("U2", "pad", c_in_f=3e-12, thresholds=bad)
-    with pytest.raises(sm.SimpleModelError):
-        sm.simple_receiver("U2", "pad", c_in_f=3e-12, thresholds=None)
 
 
 def test_receiver_subcircuit_shape_and_load():
@@ -190,3 +190,48 @@ def test_driver_receiver_assemble_and_rc_load():
     circuit = assemble(["pad"], [drv, rx.subcircuit], ["pad"])
     res = simulate(circuit, stim.ramp_s / 100, stim.stop_s)
     assert res.node_voltages_v["pad"][-1] == pytest.approx(VH, rel=1e-6)
+
+
+# ------------------------------------------------------- one threshold rule (Step C fix wave, I1)
+
+IBS = Path(__file__).parent / "data" / "ibis" / "synthetic_io33.ibs"
+
+
+def test_one_threshold_rule_with_the_project():
+    """V-I1: the project's rule is the one rule: any finite levels with vinl_v below vinh_v (a
+    negative level is a level, e.g. a split-supply family), as a preset, a mapping or the loaded
+    SiThresholds; no thresholds is allowed (D8: the levels are then not judged)."""
+    from coppernicus.project import Project, SiThresholds
+    neg = sm.thresholds({"vinl_v": -0.1, "vinh_v": 2.0})
+    assert (neg.vinl_v, neg.vinh_v, neg.source) == (-0.1, 2.0, "user")
+    loaded = Project.from_dict({"board": "b.kicad_pcb", "si": {"channels": [{"name": "C", "receivers": [
+        {"pin": "U1.1", "thresholds": {"vinl_v": -0.1, "vinh_v": 2.0}}]}]}})
+    th = loaded.si.channels[0].receivers[0].thresholds
+    assert sm.thresholds(th) == neg
+    assert sm.thresholds(SiThresholds(preset="cmos5")) == sm.thresholds("cmos5")
+    with pytest.raises(sm.SimpleModelError, match="preset"):
+        sm.thresholds(SiThresholds(preset="cmos5", vinl_v=1.0, vinh_v=2.0))
+    r = sm.simple_receiver("U2", "pad", c_in_f=3e-12, thresholds=None)
+    assert r.thresholds is None and any("not judged" in a for a in r.subcircuit.assumptions)
+
+
+def test_receiver_thresholds_resolve_for_an_ibis_receiver():
+    """E-I1: the public resolver for a receiver's judging thresholds, an IBIS receiver included:
+    the model's Vinl/Vinh cited from its file, replaced (and said) by thresholds the user entered;
+    a simple receiver takes the entered ones; nothing entered and no model: None (not judged)."""
+    from coppernicus.engine.si.ibis.parser import parse_ibis_file
+    from coppernicus.project import SiThresholds
+    ibis = parse_ibis_file(IBS)
+    model = ibis.models["SYN_LVC33_DRV12"]
+    th, notes = sm.receiver_thresholds(None, model=model, file=ibis.file, corner="typ")
+    assert (th.vinl_v, th.vinh_v) == (0.8, 2.0) and th.vinh_source.kind == "ibis"
+    user, notes = sm.receiver_thresholds(SiThresholds(vinl_v=0.7, vinh_v=1.9), model=model, file=ibis.file,
+                                         corner="typ")
+    assert (user.vinl_v, user.vinh_v) == (0.7, 1.9) and user.vinh_source.kind == "user"
+    assert any("replace" in n for n in notes)
+    preset, _ = sm.receiver_thresholds("jesd8_lvcmos33")
+    vil, vih, _, _ = LOGIC_LEVELS[3.3]
+    assert (preset.vinl_v, preset.vinh_v) == (vil, vih) and preset.vinh_source.kind == "preset"
+    assert sm.receiver_thresholds(None) == (None, ())
+    with pytest.raises(sm.SimpleModelError, match="file"):
+        sm.receiver_thresholds(None, model=model)

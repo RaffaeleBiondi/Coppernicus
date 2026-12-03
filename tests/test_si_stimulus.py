@@ -181,9 +181,9 @@ def test_sequence_stop_defaults():
 
 def test_step_and_pwl_require_stop():
     with pytest.raises(st.StimulusError, match="stop_s"):
-        st.build_stimulus({"kind": "step", "edge_10_90_s": TR})
+        st.build_stimulus({"kind": "step"}, edge_10_90_s=TR)
     with pytest.raises(st.StimulusError, match="stop_s"):
-        st.build_stimulus({"kind": "pwl", "times_s": [0, 1e-9, 2e-9], "values": [0, 1, 1]})
+        st.build_stimulus({"kind": "pwl", "times_s": [0, 1e-9, 2e-9], "values_fraction": [0, 1, 1]})
 
 
 def test_stop_before_last_ramp_end_refused():
@@ -225,12 +225,11 @@ def test_bad_parameters_refused():
         {"kind": "prbs", "order": 7, "seed": 0, "bits": 8, "ui_s": 1e-9},
         {"kind": "nonsense"},
         {"kind": "clock", "frequency_hz": 1e8, "duty": 0.5, "periods": 2, "bogus": 1},
-        {"kind": "step", "stop_s": 1e-9, "t0_s": -1.0},
+        {"kind": "step", "stop_s": 1e-9, "delay_s": -1.0},
     ]
     for spec in bad:
-        spec = {"edge_10_90_s": TR, **spec}
         with pytest.raises(st.StimulusError):
-            st.build_stimulus(spec)
+            st.build_stimulus(spec, edge_10_90_s=TR)
 
 
 def test_edge_count_bounded():
@@ -269,11 +268,119 @@ def test_pwl_kind_refusals():
 # ------------------------------------------------------------------------------- spec dispatch
 
 def test_build_stimulus_from_project_key():
-    s = st.build_stimulus({"kind": "clock", "frequency_hz": 2.5e7, "duty": 0.5, "periods": 3,
-                           "edge_10_90_s": 1e-9})
+    """The project's own form (Task P keys, the A4 example): no edge key in it, the driver's edge given
+    beside it; the defaults (duty 0.5, seed 1) as the project documents them, stated."""
+    s = st.build_stimulus({"kind": "clock", "frequency_hz": 2.5e7, "duty": 0.5, "periods": 3},
+                          edge_10_90_s=1e-9)
     assert s.kind == "clock" and len(s.edges) == 6
-    p = st.build_stimulus({"kind": "prbs", "order": 7, "seed": 5, "bits": 30, "ui_s": 4e-9,
-                           "edge_10_90_s": 1e-9})
-    assert p.kind == "prbs" and p.bits is not None and len(p.bits) == 30
+    p = st.build_stimulus({"kind": "prbs", "order": 7, "seed": 5, "bits": 30, "ui_s": 4e-9},
+                          edge_10_90_s=1e-9)
+    assert p.kind == "prbs" and p.bits is not None and len(p.bits) == 30 and p.seed == 5
     assert p.assumptions and p.stop_s > 0
     assert math.isfinite(p.pwl.times_s[-1])
+    d = st.build_stimulus({"kind": "prbs", "order": 7, "bits": 30, "ui_s": 4e-9}, edge_10_90_s=1e-9)
+    assert d.seed == 1 and any("seed" in a and "default" in a for a in d.assumptions)
+    c = st.build_stimulus({"kind": "clock", "frequency_hz": 2.5e7, "periods": 3}, edge_10_90_s=1e-9)
+    assert any("duty" in a and "default" in a for a in c.assumptions)
+
+
+# ------------------------------------------------------------- one schema (Step C fix wave, E-I1/V-I1)
+
+PROJECT_KINDS = {      # each kind as the project file writes it (Task P keys)
+    "step": {"kind": "step", "delay_s": 0.5e-9, "stop_s": 5e-9},
+    "pulse": {"kind": "pulse", "width_s": 2e-9, "delay_s": 1e-9},
+    "clock": {"kind": "clock", "frequency_hz": 2.5e7, "duty": 0.5, "periods": 3},
+    "sequence": {"kind": "sequence", "bits": "0110", "ui_s": 1e-9, "delay_s": 0.3e-9},
+    "pwl": {"kind": "pwl", "times_s": [0.0, 1e-9, 1.4e-9, 3e-9], "values_fraction": [0.0, 0.0, 1.0, 1.0],
+            "stop_s": 4e-9},
+    "prbs": {"kind": "prbs", "order": 7, "bits": 30, "ui_s": 4e-9},
+}
+
+
+@pytest.mark.parametrize("kind", list(PROJECT_KINDS))
+def test_every_project_kind_loads_saves_loads_and_builds(kind, tmp_path):
+    """E-I1 gate: every kind goes from the project file (load, save, load) to a Stimulus, built from
+    the loaded SiStimulus and from the saved mapping alike; the keys mean what the project says
+    (delay_s the first edge, values_fraction the levels, bits a 0/1 string)."""
+    import yaml
+
+    from coppernicus.project import Project
+    path = tmp_path / "p.coppernicus.yml"
+    path.write_text(yaml.safe_dump({"board": "b.kicad_pcb", "rails": [],
+                                    "si": {"channels": [{"name": "C", "stimulus": PROJECT_KINDS[kind]}]}},
+                                   sort_keys=False))
+    first = Project.load(path)
+    first.save()
+    again = Project.load(path)
+    assert again.si == first.si
+    loaded = again.si.channels[0].stimulus
+    saved = yaml.safe_load(path.read_text())["si"]["channels"][0]["stimulus"]
+    a = st.build_stimulus(loaded, edge_10_90_s=TR)
+    b = st.build_stimulus(saved, edge_10_90_s=TR)
+    assert a.kind == b.kind == kind and a.edges == b.edges and a.pwl == b.pwl and a.stop_s == b.stop_s
+    spec = PROJECT_KINDS[kind]
+    if kind in ("step", "pulse"):
+        assert a.edges[0][0] == pytest.approx(spec["delay_s"], rel=REL)
+    if kind == "sequence":
+        assert a.bits == (0, 1, 1, 0) and a.edges[0][0] == pytest.approx(0.3e-9 + 1e-9, rel=REL)
+    if kind == "pwl":
+        assert a.pwl.levels[:4] == tuple(spec["values_fraction"])
+
+
+def test_build_stimulus_takes_only_the_project_keys():
+    """The engine's old keyword names are not a second schema: an edge, ``t0_s`` or ``values`` in the
+    mapping are unknown keys, named."""
+    for spec, key in (({"kind": "step", "stop_s": 5e-9, "edge_10_90_s": TR}, "edge_10_90_s"),
+                      ({"kind": "step", "stop_s": 5e-9, "t0_s": 1e-9}, "t0_s"),
+                      ({"kind": "pwl", "times_s": [0, 1e-9], "values": [0, 1], "stop_s": 2e-9}, "values")):
+        with pytest.raises(st.StimulusError, match=key):
+            st.build_stimulus(spec, edge_10_90_s=TR)
+
+
+def test_an_edge_kind_takes_the_drivers_edge():
+    """A simple driver's edge is its edge_10_90_s; an IBIS driver's comes from its model as a 0-100 %
+    ramp (``extract.ramp_time_0_100_s``): either is given, never both, and an edge kind needs one; a pwl
+    carries its own ramps."""
+    spec = {"kind": "step", "stop_s": 5e-9}
+    with pytest.raises(st.StimulusError, match="edge"):
+        st.build_stimulus(spec)
+    with pytest.raises(st.StimulusError, match="not both"):
+        st.build_stimulus(spec, edge_10_90_s=TR, ramp_0_100_s=TR / 0.8)
+    ramp = 0.3837e-9
+    s = st.build_stimulus(spec, ramp_0_100_s=ramp)
+    assert s.ramp_s == pytest.approx(ramp, rel=REL) and s.edge_10_90_s == pytest.approx(0.8 * ramp, rel=REL)
+    assert any("0-100 %" in a and "driver" in a for a in s.assumptions)
+    p = st.build_stimulus(PROJECT_KINDS["pwl"])
+    assert p.kind == "pwl" and p.edge_10_90_s is None
+
+
+def test_build_refuses_an_invalid_programmatic_stimulus():
+    """An SiStimulus built in code goes through the same validator as the file: a field of another kind
+    away from its default (the file could not hold it) and a value the load refuses are errors."""
+    from coppernicus.project import SiStimulus
+    with pytest.raises(st.StimulusError, match="width_s"):
+        st.build_stimulus(SiStimulus("step", stop_s=5e-9, width_s=1e-9), edge_10_90_s=TR)
+    with pytest.raises(st.StimulusError, match="ui_s"):
+        st.build_stimulus(SiStimulus("sequence", bits="01", ui_s=-1e-9), edge_10_90_s=TR)
+
+
+# ------------------------------------------------------------------------- pwl rise time (E-I2)
+
+def test_pwl_rise_time_is_its_shortest_level_change():
+    """E-I2: a pwl's t_r (its ``ramp_s``, 0-100 %) is its shortest segment that changes level (a flat
+    segment is no edge); 1e-9 relative (an identity of its points)."""
+    s = st.pwl(times_s=(0.0, 1e-9, 1.2e-9, 3e-9, 3.05e-9, 4e-9), values=(0.0, 0.0, 1.0, 1.0, 0.5, 0.5),
+               stop_s=5e-9)
+    assert s.ramp_s == pytest.approx(0.05e-9, rel=REL)
+    assert s.edge_10_90_s is None                         # no single edge: the simple driver's check skips
+    assert any("shortest" in a and "0-100 %" in a for a in s.assumptions)
+    fast = st.pwl(times_s=[0.0, 1e-9, 1e-9 + 1e-15, 3e-9], values=[0.0, 0.0, 1.0, 1.0], stop_s=4e-9)
+    assert fast.ramp_s == pytest.approx(1e-15, rel=1e-6)   # the review's probe: honest, not hidden
+
+
+def test_a_zero_time_pwl_change_is_refused_with_a_hint():
+    with pytest.raises(st.StimulusError, match="rise time"):
+        st.pwl(times_s=(0.0, 1e-9, 1e-9, 2e-9), values=(0.0, 0.0, 1.0, 1.0), stop_s=3e-9)
+    with pytest.raises(st.StimulusError, match="rise time"):
+        st.build_stimulus({"kind": "pwl", "times_s": [0.0, 1e-9, 1e-9], "values_fraction": [0.0, 0.0, 1.0],
+                           "stop_s": 3e-9})

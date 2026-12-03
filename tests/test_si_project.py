@@ -785,7 +785,8 @@ def test_duplicate_keys_outside_si_load_as_before(tmp_path):
     path = tmp_path / "pi.coppernicus.yml"
     path.write_text("board: b.kicad_pcb\nsettings: {max_edge_mm: 0.3, max_edge_mm: 0.4}\nrails: []\n"
                     "si: {channels: [{name: C}]}\n")
-    project = Project.load(path)
+    with pytest.warns(UserWarning, match="max_edge_mm"):           # owner decision (6): a warning
+        project = Project.load(path)
     assert project.settings.max_edge_mm == 0.4 and project.si.channels == [SiChannel("C")]
 
 
@@ -856,11 +857,12 @@ def test_the_new_keys_are_written_only_when_set(tmp_path):
     assert d1["driver"]["simple"] == {"r_out_ohm": 25.0, "v_high_v": 3.3, "v_low_v": 0.1,
                                       "edge_10_90_s": 1e-9, "c_comp_f": 2e-12}
     assert d1["stimulus"] == {"kind": "prbs", "order": 9, "seed": 5, "bits": 100, "ui_s": 1e-9}
-    # defaults: duty 0.5, seed 1, delay 0, v_low 0, c_comp 0 and the options at 20 degC / 1 are omitted
+    # defaults: duty 0.5, seed 1, delay 0, v_low 0, c_comp 0 and the options (copper_temp_c unset, the
+    # settings' since V-M9; step factor 1) are omitted
     out = Project(si=SiProject(
         channels=[SiChannel("X", driver=SiDriver("U1.1", simple=SiSimpleDriver(10.0, 3.3, 1e-9)),
                             stimulus=SiStimulus("clock", frequency_hz=1e6, periods=2))],
-        options=SiOptions(copper_temp_c=20.0, timestep_factor=1.0))).to_dict()["si"]
+        options=SiOptions(copper_temp_c=None, timestep_factor=1.0))).to_dict()["si"]
     assert out == {"channels": [{"name": "X",
                                  "driver": {"pin": "U1.1", "simple": {"r_out_ohm": 10.0, "v_high_v": 3.3,
                                                                       "edge_10_90_s": 1e-9}},
@@ -1116,7 +1118,7 @@ def test_the_new_options_are_checked(options, words):
 
 def test_the_options_defaults_and_a_tightened_step():
     o = SiOptions()
-    assert o.copper_temp_c == 20.0 and o.timestep_factor == 1.0
+    assert o.copper_temp_c is None and o.timestep_factor == 1.0      # unset: the settings' (V-M9)
     assert _loaded({"options": {"timestep_factor": 0.25, "copper_temp_c": 0}}).options == SiOptions(
         copper_temp_c=0.0, timestep_factor=0.25)
     assert _loaded({"options": {"timestep_factor": 1}}).options.timestep_factor == 1.0
@@ -1166,3 +1168,111 @@ def test_the_new_keys_are_strict_through_a_file(tmp_path):
                                           "frequency": 3}))
     with pytest.raises(ProjectError, match="unknown clock stimulus key frequency "):
         Project.load(path)
+
+
+# ---------------------------------------------------------------------- Step C fix wave (part E)
+
+def test_save_refuses_states_the_file_cannot_hold(tmp_path):
+    """V-M12: a state whose written form would lose data is refused, not normalised: thresholds with
+    a preset AND values (the file holds one or the other), a stimulus field of another kind away from
+    its default (it is not written). Nothing is written."""
+    path = tmp_path / "p.coppernicus.yml"
+    path.write_text("board: b.kicad_pcb\nrails: []\n")
+    before = path.read_bytes()
+    bad = {
+        "preset and values": (SiProject(channels=[SiChannel("C", receivers=[SiReceiver(
+            "U1.1", thresholds=SiThresholds(preset="cmos5", vinl_v=0.8, vinh_v=2.0))])]), "preset"),
+        "width on a step": (SiProject(channels=[SiChannel("C", stimulus=SiStimulus(
+            "step", stop_s=1e-8, width_s=2e-9))]), "width_s"),
+        "duty on a sequence": (SiProject(channels=[SiChannel("C", stimulus=SiStimulus(
+            "sequence", bits="01", ui_s=1e-9, duty=0.3))]), "duty"),
+        "a bit string on a prbs": (SiProject(channels=[SiChannel("C", stimulus=SiStimulus(
+            "prbs", order=7, bit_count=10, ui_s=1e-9, bits="0101"))]), "bits"),
+    }
+    for name, (si, word) in bad.items():
+        with pytest.raises(ProjectError, match="refusing to save") as e:
+            Project(board="b.kicad_pcb", si=si).save(path)
+        assert word in str(e.value), (name, str(e.value))
+        assert path.read_bytes() == before, name
+    # a field of another kind AT its default is not data: saved as before
+    ok = SiProject(channels=[SiChannel("C", stimulus=SiStimulus("step", stop_s=1e-8, duty=0.5, seed=1))])
+    Project(board="b.kicad_pcb", si=ok).save(path)
+    assert Project.load(path).si == ok
+
+
+def test_the_si_copper_temperature_follows_the_settings_unless_set():
+    """V-M9: si.options.copper_temp_c unset (None, not written) takes PI's settings.copper_temp_c (one
+    temperature for one board); set, it is the SI one, and a value differing from the settings' is a
+    load warning naming both."""
+    p = Project.from_dict({"board": "b.kicad_pcb", "settings": {"copper_temp_c": 60.0}, "si": {}})
+    assert p.si.options.copper_temp_c is None
+    temp, source = p.si_copper_temp_c()
+    assert temp == 60.0 and "settings.copper_temp_c" in source
+    assert not p.load_warnings
+    q = Project.from_dict({"board": "b.kicad_pcb", "settings": {"copper_temp_c": 60.0},
+                           "si": {"options": {"copper_temp_c": 85.0}}})
+    temp, source = q.si_copper_temp_c()
+    assert temp == 85.0 and "si.options.copper_temp_c" in source
+    warn = [w for w in q.load_warnings if "copper_temp_c" in w]
+    assert warn and "85" in warn[0] and "60" in warn[0]
+    same = Project.from_dict({"board": "b.kicad_pcb", "settings": {"copper_temp_c": 60.0},
+                              "si": {"options": {"copper_temp_c": 60.0}}})
+    assert not same.load_warnings
+    assert "si" not in Project(si=SiProject(options=SiOptions())).to_dict()
+
+
+def test_a_duplicate_key_outside_si_is_a_warning_naming_it(tmp_path):
+    """Owner decision 2026-12-03 (6): outside si: a key given twice still loads, the last one winning as
+    YAML loads it, with a warning naming the key and both lines; inside si: it stays an error."""
+    path = tmp_path / "pi.coppernicus.yml"
+    path.write_text("board: b.kicad_pcb\nsettings: {max_edge_mm: 0.3, max_edge_mm: 0.4}\nrails: []\n"
+                    "rails: []\n")
+    with pytest.warns(UserWarning) as record:
+        project = Project.load(path)
+    assert project.settings.max_edge_mm == 0.4
+    hits = [w for w in project.load_warnings if "max_edge_mm" in w]
+    assert hits and "line 2" in hits[0] and "settings" in hits[0]
+    assert any("rails" in w and "line 3" in w and "line 4" in w for w in project.load_warnings)
+    issued = sorted(str(w.message) for w in record)
+    assert issued == sorted(f"{path.name}: {w}" for w in project.load_warnings)
+    with pytest.warns(UserWarning):
+        again = Project.load(path)
+    assert again.load_warnings == project.load_warnings                     # every load says it
+
+
+def test_a_project_without_duplicates_loads_without_warnings(tmp_path):
+    path = tmp_path / "p.coppernicus.yml"
+    path.write_text("board: b.kicad_pcb\nrails: []\n")
+    assert Project.load(path).load_warnings == []
+    for example in EXAMPLES:
+        assert Project.load(example).load_warnings == [], example.name
+
+
+def test_the_project_module_loads_without_the_engine():
+    """The stimulus schema lives in project.py (load, save and the engine's build use it): importing
+    the project module must not pull in the engine or KiPI."""
+    import subprocess
+    import sys
+    code = ("import sys, coppernicus.project; "
+            "print(any(m == 'kipi' or m.startswith('kipi.') for m in sys.modules), "
+            "any(m == 'coppernicus.engine' or m.startswith('coppernicus.engine.') for m in sys.modules))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                         timeout=120)
+    assert out.stdout.split() == ["False", "False"]
+
+
+@pytest.mark.parametrize("stimulus, words", [
+    ({"kind": "prbs", "order": 9, "bits": 1, "ui_s": 1e-9}, "at least 2"),
+    ({"kind": "sequence", "bits": "0", "ui_s": 1e-9}, "at least 2 bits"),
+    ({"kind": "sequence", "bits": "000", "ui_s": 1e-9}, "no transition"),
+    ({"kind": "sequence", "bits": "01" * 500_001, "ui_s": 1e-9}, "bits"),
+    ({"kind": "prbs", "order": 9, "bits": 1_000_001, "ui_s": 1e-9}, "bits"),
+    ({"kind": "clock", "frequency_hz": 1e6, "periods": 50_001}, "edges"),
+    ({"kind": "pwl", "times_s": [0, 1e-9, 1e-9], "values_fraction": [0, 0, 1], "stop_s": 2e-9}, "rise time"),
+])
+def test_the_stimulus_bounds_are_the_engines(stimulus, words):
+    """V-I1: one schema, so the load refuses what the stimulus builder would refuse (prbs bits >= 2; a
+    sequence of 2 or more bits with a transition; the edge and bit bounds; a zero-time change in a pwl
+    refused with a hint)."""
+    message = _error(_ch(stimulus=stimulus))
+    assert "si channel C: stimulus" in message and words in message, message
