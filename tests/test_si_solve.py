@@ -406,6 +406,51 @@ def test_start_step_without_a_line_is_t_r_over_20():
         so.start_step(rc_circuit(), 0.3e-9, factor=1.5)
 
 
+def test_ibis_rise_time_from_the_v_t_tables_when_ramp_lacks_the_corner():
+    """Without [Ramp], t_r comes from the V-T tables' 20-80 % crossings (each table's own first to
+    last value), the fastest of them, / 0.6; declared with the table's edge and line."""
+    import dataclasses
+    model = index_ibis_file(IBS).parse_model(IBIS_MODEL)
+    no_ramp = dataclasses.replace(model, ramp=None)
+    t_r, note = so.ibis_rise_0_100_s(no_ramp, ("typ",))
+    assert "V-T table typ" in note and "/ 0.6" in note
+    times = []
+    for w in list(model.rising_waveforms) + list(model.falling_waveforms):
+        t, v = np.asarray(w.time_s), np.asarray(w.v_typ_v)
+        lo, hi = v[0] + 0.2 * (v[-1] - v[0]), v[0] + 0.8 * (v[-1] - v[0])
+        sign = 1.0 if v[-1] > v[0] else -1.0                         # the first crossings, linear between
+        k20, k80 = int(np.argmax(sign * v >= sign * lo)), int(np.argmax(sign * v >= sign * hi))
+        t20 = np.interp(lo, sorted([v[k20 - 1], v[k20]]), [t[k20 - 1], t[k20]][:: int(sign)])
+        t80 = np.interp(hi, sorted([v[k80 - 1], v[k80]]), [t[k80 - 1], t[k80]][:: int(sign)])
+        times.append(t80 - t20)
+    assert t_r == pytest.approx(min(times) / 0.6, rel=1e-12)
+    ramp_t_r, _ = so.ibis_rise_0_100_s(model, ("typ",))
+    print(f"\nV-T t_r {t_r:.4g} s against [Ramp] t_r {ramp_t_r:.4g} s")
+
+
+def test_coupled_line_channel_through_start_step_and_acceptance():
+    """An MTL (two coupled lines) reaches the solve's line paths: its modal delays in line_delays and
+    the start step, its modal waves in the interpolation bound, no capacitor (tau_min inf)."""
+    from coppernicus.engine.si.circuit import MTL, Pwl
+    l_m = ((420e-9, 70e-9), (70e-9, 310e-9))
+    c_m = ((95e-12, -14e-12), (-14e-12, 125e-12))
+    c = Circuit(nodes=["s", "n1", "n2", "f1", "f2"], probes=["n1", "n2", "f1", "f2"], elements=[
+        VoltageSource("VS", "s", "0", Pwl((0.05e-9, 0.25e-9), (0.0, 1.0))), Resistor("RS", "s", "n1", 50.0),
+        Resistor("RN2", "n2", "0", 50.0), MTL("M1", ("n1", "n2"), ("f1", "f2"), l_m, c_m, 0.07),
+        Resistor("RF1", "f1", "0", 50.0), Resistor("RF2", "f2", "0", 50.0)])
+    delays = so.line_delays(c)
+    assert len(delays) == 2 and all("mode" in name for name, _ in delays)
+    st = so.start_step(c, 0.2e-9)
+    assert st.h0_s == pytest.approx(min(0.2e-9 / 20, min(d for _, d in delays)), rel=1e-12)
+    assert st.tau_min_s == math.inf
+    acc = so.accept_transient(c, st.h0_s, 4e-9, swing_v=1.0)
+    assert acc.within_target
+    assert acc.result.line_waves is not None and acc.result.line_waves.waves_v.shape[1] == 4
+    assert acc.interpolation_bound_v > 0.0
+    print(f"\nMTL: h0 {st.h0_s:.4g} s, estimate {acc.error_pct_of_swing:.4f} % (bound "
+          f"{acc.interpolation_bound_v:.3g} V, difference {acc.difference_v:.3g} V)")
+
+
 def test_rise_times_and_swing():
     assert so.rise_0_100_s(0.16e-9) == pytest.approx(0.2e-9, rel=1e-12)
     model = index_ibis_file(IBS).parse_model(IBIS_MODEL)
@@ -492,9 +537,13 @@ def test_cancel_and_progress():
         calls.append(1)
         return len(calls) > 1
 
-    with pytest.raises(Cancelled):
-        so.accept_transient(c, 10e-12, LINE_STOP, swing_v=1.0, cancel=cancel)
+    # h0 = 5 ps: 1600 grid steps in the first run, so the second call comes from inside simulate
+    with pytest.raises(Cancelled, match="transient cancelled at t ="):
+        so.accept_transient(c, 5e-12, LINE_STOP, swing_v=1.0, cancel=cancel)
     assert len(calls) == 2
+    calls.clear()
+    with pytest.raises(Cancelled, match="between runs"):  # 800 steps: the second call is the runner's
+        so.accept_transient(c, 10e-12, LINE_STOP, swing_v=1.0, cancel=cancel)
 
 
 def test_inputs_are_checked():
