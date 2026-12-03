@@ -19,6 +19,10 @@
     coppernicus noise PROJECT [--aggressor NAME ...] [--out DIR] [--json]   DC-DC ripple and coupled noise
     coppernicus tolerance PROJECT [--skip-ac] [--skip-noise] [--out DIR] [--json] [--html [PATH]]
                                                 each load's tolerance stack-up
+    coppernicus si propose BOARD (--net NET | --driver REF.PIN) [--window-mm W] [--json]
+                                                an SI channel proposal and the project entry to paste
+    coppernicus si extract PROJECT [--channel NAME ...] [--out DIR] [--workers N] [--json] [-v]
+                                                the SI channels' line constants and their accuracy
 
 ``solve``, ``ac``, ``noise`` and ``tolerance`` take ``--mesher NAME``: ``rust`` (the default,
 Coppernicus's coppermesh) or ``triangle`` (KiPI's own meshing). It wins over the project's
@@ -33,6 +37,14 @@ set), 1 when a limit was exceeded, 3 when a limit that was set could not judge s
 file, invalid project file, part not on the net, no copper path...). Precedence: 2, 1, 3, 0.
 It writes ``<project>_summary.json`` into the output folder: the same
 document ``--json`` prints. ``--html`` also writes an offline, interactive HTML report.
+
+``si`` (signal integrity, 0.6) calls only the service (``coppernicus.service.si``), as the MCP
+server will. ``si propose`` exits with 0 (its document says when the channel is blocked or
+ambiguous), 2 on an error. ``si extract`` judges only the extraction's accuracy against
+``si.options.extraction_error_pct``: 0 within it, 1 a segment above it, 3 a segment not judged
+(no reference, no reliable estimate...), 2 on an error (an unconfirmed reference net or series
+value blocks a channel before anything is solved); precedence 2, 1, 3, 0. It meshes with the rust
+mesher only (no ``--mesher``).
 
 With ``--json`` a command prints one JSON document on stdout (the data the MCP tools
 return, units in every key name) and nothing else; an error is printed as
@@ -788,6 +800,57 @@ def _print_rail(res, problems):
         print(f"  warning: {w}")
 
 
+def _cmd_si_usage(args) -> int:
+    """Bare ``si``: its usage, exit 2."""
+    args.si_parser.print_help(sys.stderr)
+    return EXIT_ERROR
+
+
+def _cmd_si_propose(args) -> int:
+    """``si propose BOARD``: the channel of ``--net`` or of the net of ``--driver`` (Task 1.3) and
+    the ``si: channels:`` entry to paste, nothing confirmed (``coppernicus.service.si``)."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as service
+    from coppernicus.signal_integrity import proposal_text
+    try:
+        doc = service.si_propose_channel(args.board, net=args.net, driver=args.driver,
+                                         window_mm=args.window_mm)
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+    else:
+        print("\n".join(proposal_text(doc)))
+    return EXIT_OK
+
+
+def _cmd_si_extract(args) -> int:
+    """``si extract PROJECT``: the line constants of the project's SI channels (every one, or each
+    ``--channel``), a CSV and a Z profile PNG per channel and ``<project>_si_summary.json`` in
+    ``--out`` (default: results/ next to the project file); prints the report, or with ``--json``
+    the summary (``coppernicus.service.si.si_extract``). Exit codes: module docstring."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as service
+    from coppernicus.signal_integrity import si_text
+    stream = sys.stderr if args.json else sys.stdout
+    out_dir = Path(args.out) if args.out else Path(args.project).resolve().parent / "results"
+    progress = (lambda m: print(f"    … {m}", file=stream, flush=True)) if args.verbose else None
+
+    def said(name, estimate):
+        print(f"Extraction of {name}: {estimate['text']}", file=stream, flush=True)
+    try:
+        doc = service.si_extract(args.project, channels=args.channel, out_dir=out_dir, workers=args.workers,
+                                 progress=progress, said=said)
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+    else:
+        print("\n".join(si_text(doc)))
+        print(f"Summary: {doc['summary_file']}")
+    return _exit_for(doc)
+
+
 def _cmd_mcp(args) -> int:
     from coppernicus.mcp_server import run_stdio
     return run_stdio(out_dir=args.out, log_file=args.log_file, log_level=args.log_level,
@@ -942,6 +1005,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mesher", metavar="{triangle,rust}",
                    help=MESHER_HELP)
     p.set_defaults(func=_cmd_tolerance)
+
+    p = sub.add_parser("si", help="signal integrity (0.6): propose a channel, extract its lines")
+    si = p.add_subparsers(dest="si_command")
+    p.set_defaults(func=_cmd_si_usage, si_parser=p)
+    q = si.add_parser("propose", help="the channel of a net or driver pin, and the project entry to paste")
+    q.add_argument("board", help="a board file (.kicad_pcb, ...)")
+    q.add_argument("--net", help="the channel's start net")
+    q.add_argument("--driver", metavar="REF.PIN",
+                   help="the driver pin (e.g. U1.1): its net starts the channel")
+    q.add_argument("--window-mm", type=float, metavar="W",
+                   help="how far from the channel's copper reference candidates are looked for (mm; default: "
+                        "30 x the nearest dielectric)")
+    q.add_argument("--json", action="store_true",
+                   help="print a JSON document on stdout (for scripts and agents)")
+    q.set_defaults(func=_cmd_si_propose)
+    q = si.add_parser("extract", help="the SI channels' line constants and the accuracy of their extraction",
+                      epilog="exit codes: 0 every segment within the extraction target, 1 a segment above "
+                             "it, 3 a segment not judged, 2 an error; precedence 2, 1, 3, 0")
+    q.add_argument("project")
+    q.add_argument("--channel", action="append", metavar="NAME", help="a channel to extract (default: all)")
+    q.add_argument("--out",
+                   help="folder for the CSVs, PNGs and summary (default: results/ next to the project)")
+    q.add_argument("--workers", type=int, metavar="N",
+                   help="processes for the cuts to solve (default: 1 in the app, else the CPUs but one, at "
+                        "most 6; one for a channel with few cuts)")
+    q.add_argument("-v", "--verbose", action="store_true", help="show each leg as it is extracted")
+    q.add_argument("--json", action="store_true",
+                   help="print a JSON summary on stdout (for scripts and agents)")
+    q.set_defaults(func=_cmd_si_extract)
     return ap
 
 
