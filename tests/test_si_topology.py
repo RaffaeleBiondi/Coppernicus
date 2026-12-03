@@ -1416,6 +1416,61 @@ def test_a_track_crossing_an_arc_between_two_chord_vertices_is_joined_at_both_cr
                - (10.0 * math.radians(150.0 - phi - alpha) + 4.0 - h)) <= GATE_MM
 
 
+@pytest.mark.parametrize("side", ["outer", "inner"])
+@pytest.mark.parametrize("at", ["chord middle", "chord vertex"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_two_arcs_are_joined_only_where_their_exact_copper_overlaps(side, at, reverse):
+    """Arc against arc: an r 5 arc (w 0.2, 40 deg, U4 and U5 at its ends) whose middle faces the
+    r 10 arc on the radius through a chord middle (or vertex) nearest 90 deg. Outer: from outside,
+    its centre 10 + 5 + 0.2 - 2e-3 from the origin, so their exact copper overlaps by 2e-3 mm,
+    which the drawn polygons, both short of their arcs there, miss at a chord middle: joined on
+    the line through the two centres, centre-lines 0.198 mm apart. Inner: inside the bow, centre
+    10 - 0.2 - 2e-3 - 5 from the origin, 2e-3 mm clear: NOT joined, a near_miss where the r 10
+    arc's chords reach past it (chord middle)."""
+    angles = _arc_angles(10.0, 30.0, 150.0)
+    middles = [0.5 * (p + q) for p, q in zip(angles, angles[1:])]
+    phi = min(middles if at == "chord middle" else angles, key=lambda a: abs(a - 90.0))
+    gap = 2e-3
+    if side == "outer":
+        d, face = 10.0 + 5.0 + 0.2 - gap, phi + 180.0
+    else:
+        d, face = 10.0 - 0.2 - gap - 5.0, phi
+    cb = _deg(phi, d)
+
+    def on_b(a):
+        return (cb[0] + 5.0 * math.cos(math.radians(a)), cb[1] + 5.0 * math.sin(math.radians(a)))
+    ends = (on_b(face - 20.0), on_b(face), on_b(face + 20.0))
+    b = _board()
+    _r10_arc(b, reverse)
+    b.arc("N", F, 0.2, *(ends[::-1] if reverse else ends))
+    b.square_pad("U4", "1", "N", *ends[0], 0.3)
+    b.square_pad("U5", "1", "N", *ends[2], 0.3)
+    g = net_graph(b.snapshot(), "N")
+    p = g.path(pad(g, "U2"), pad(g, "U3"))
+    assert abs(p.track_length_mm - 20.0 * math.pi / 3.0) <= GATE_MM and p.unique
+    if side == "outer":
+        assert kinds(g) == [OVERLAP]
+        over = g.issues[0]
+        assert abs(over.distance_mm - (0.2 - gap)) <= GATE_MM
+        assert math.dist((over.x_mm, over.y_mm), _deg(phi, 10.0)) <= GATE_MM
+        assert (len(g.nodes), len(g.edges)) == (5, 4)
+        leg = 5.0 * math.radians(20.0)
+        near_u2 = min(("U4", "U5"), key=lambda ref: math.dist(g.nodes[pad(g, ref)].xy_mm, _deg(30, 10.0)))
+        far_u2 = "U5" if near_u2 == "U4" else "U4"
+        assert abs(g.path(pad(g, "U2"), pad(g, near_u2)).track_length_mm
+                   - (10.0 * math.radians(phi - 30.0) + leg)) <= GATE_MM
+        assert abs(g.path(pad(g, "U3"), pad(g, far_u2)).track_length_mm
+                   - (10.0 * math.radians(150.0 - phi) + leg)) <= GATE_MM
+    else:
+        assert kinds(g) == sorted([ISLANDS] + ([topology.NEAR_MISS] if at == "chord middle" else []))
+        assert (len(g.nodes), len(g.edges)) == (4, 2)
+        assert not g.connected(pad(g, "U2"), pad(g, "U4"))
+        if at == "chord middle":
+            miss = next(i for i in g.issues if i.kind == topology.NEAR_MISS)
+            assert set(miss.items) == {e.item for e in g.edges if e.kind == "arc"}
+            assert "0.002 mm apart" in miss.message and "NOT joined" in miss.message
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_two_straight_tracks_whose_round_ends_overlap_only_exactly_are_joined(reverse):
     """Straight tracks' round ends are drawn as 64-gons too (short of the circle by up to

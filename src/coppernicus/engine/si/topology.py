@@ -89,9 +89,10 @@ resolution)
     an arc overlaps another item's (its chords reach past the arc on its inner side by up to their
     sagitta) and the exact copper does not touch, nothing is joined: a ``near_miss`` issue names
     both (raised from the drawn copper; it decides nothing). Limits that remain: copper
-    overlapping by no more than about the tolerance only touches and is not joined (two straight
-    tracks or two pads: an overlap whose area is at most the tolerance squared; else a depth of at
-    most the tolerance), so exact tangency is decided by rounding; a pad's copper is KiPI's polygon
+    overlapping by no more than about the tolerance only touches and is not joined (a depth of at
+    most the tolerance; two pads, and two straight tracks whose copper as drawn overlaps, by an
+    area of at most the tolerance squared instead), so exact tangency is decided by rounding, for
+    straight tracks and pads as for arcs; a pad's copper is KiPI's polygon
     of it (a round pad's outline as KiPI segments it); and where a track is an arc sweeping so
     nearly a full circle that the other track is within reach of both its ends at once, those two
     contacts can be taken as one part.
@@ -922,9 +923,10 @@ class _Builder:
             "their sagitta) and the exact copper does not touch, nothing is joined (a near_miss issue, "
             "raised from the drawn copper, naming both).",
             f"Exact tangency is decided by rounding: copper overlapping by no more than about the "
-            f"tolerance ({TOLERANCE_MM:g} mm) only touches and is not joined (two straight tracks or two "
-            f"pads: an overlap whose area is at most the tolerance squared; else a depth of at most the "
-            f"tolerance).",
+            f"tolerance ({TOLERANCE_MM:g} mm) only touches and is not joined: a depth of at most the "
+            f"tolerance (a track over a pad or via, a via and a pad or via, two tracks one of them an arc, "
+            f"two straight tracks whose round ends alone meet); two pads, and two straight tracks whose "
+            f"copper as drawn overlaps, by an area of at most the tolerance squared instead.",
             "A pad's copper is KiPI's polygon of it (a round pad's outline as KiPI segments it).",
             "An arc sweeping so nearly a full circle that the other track is within reach of both its ends "
             "at once: those two contacts can be taken as one part of the pair's contact (one join).",
