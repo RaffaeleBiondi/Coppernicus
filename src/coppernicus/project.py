@@ -74,7 +74,10 @@ key, refused by name.
 
 The block holds no path, so nothing in it depends on where the project or the user's library is.
 Names (nets, parts, pins, layers, models) must be YAML text, and a key given twice in one mapping
-of the block is an error (:func:`check_si_duplicate_keys`).
+of the block is an error (:func:`check_si_duplicate_keys`); outside the block it loads, the last one
+winning, with a warning (:func:`duplicate_key_warnings`, :attr:`Project.load_warnings`). The
+stimulus and the receiver thresholds have one schema, shared by load, save and the engine's build:
+:func:`check_si_stimulus`, :func:`check_si_thresholds`.
 """
 
 from __future__ import annotations
@@ -85,6 +88,7 @@ import hashlib
 import math
 import os
 import re
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeVar, Union
@@ -107,6 +111,12 @@ RIPPLE_SUMS = ("linear", "rss")
 
 class ProjectError(ValueError):
     """The project file is malformed."""
+
+
+class ProjectWarning(UserWarning):
+    """Something in a project file that loads but deserves a look (a key given twice outside
+    ``si:``; two copper temperatures that differ). :meth:`Project.load` issues it, and
+    :attr:`Project.load_warnings` keeps the same texts."""
 
 
 def tolerance_pair(value: Any, what: str) -> Optional[Tuple[float, float]]:
@@ -1351,7 +1361,7 @@ SI_THRESHOLD_PRESETS = ("jesd8_lvcmos33", "jesd8_25", "jesd8_18", "jesd8_15", "j
 SI_LIMIT_KEYS = ("overshoot_v", "undershoot_v", "ringback_margin_v", "settling_band_v",
                  "settling_time_s", "delay_max_s", "delay_min_s", "rise_time_max_s", "fall_time_max_s")
 # The line-impedance limits ``si extract`` judges (Task 1.8 fix round), apart from the waveform
-# limits above (engine/si/verdicts.py checks only those): ohms, above 0, the minimum below the maximum.
+# limits above (coppernicus/si_verdicts.py checks only those): ohms, above 0, the minimum below the maximum.
 SI_Z0_LIMIT_KEYS = ("z0_min_ohm", "z0_max_ohm")
 # Limits that are a band or a time span and so cannot be 0 (a zero band or time is never met).
 _SI_LIMITS_ABOVE_ZERO = ("settling_band_v", "settling_time_s", "rise_time_max_s", "fall_time_max_s")
@@ -1366,6 +1376,11 @@ SI_STIMULUS_KINDS = {
     "prbs": ("order", "seed", "bits", "ui_s", "delay_s", "stop_s"),
 }
 SI_PRBS_ORDERS = (7, 9, 15)
+# Work bounds of a stimulus (a project file may ask for any number: bounded work). The stimulus
+# builder (engine.si.stimulus) uses these, so the load and the build refuse the same (one schema,
+# Step C fix wave I1).
+SI_MAX_EDGES = 100_000
+SI_MAX_BITS = 1_000_000
 ONE_DRIVER_HINT = "several drivers on one net arrive after 0.6"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _REFERENCE_ENTRY = "{net: NAME, confirmed: true|false}"
@@ -1548,7 +1563,9 @@ class SiStimulus:
     :data:`SI_STIMULUS_KINDS`, with that kind's keys only. ``values_fraction``: the pwl's levels
     as fractions of the swing. ``bits``: a string of 0 and 1 (sequence); the prbs's ``bits`` key
     is its length, held here as ``bit_count``. ``seed`` and ``duty`` hold their defaults when not
-    written. Times in s, ``frequency_hz`` in Hz."""
+    written: duty 0.5 (a square clock), seed 1 (any seed of a maximal-length register gives a
+    cyclic shift of one sequence). Times in s, ``frequency_hz`` in Hz. The ONE schema of a
+    stimulus (load, save and the engine's build): :func:`check_si_stimulus`."""
     kind: str
     delay_s: float = 0.0
     stop_s: Optional[float] = None
@@ -1563,6 +1580,11 @@ class SiStimulus:
     values_fraction: List[float] = field(default_factory=list)
     order: Optional[int] = None
     seed: int = 1
+
+
+# The SiStimulus fields each kind's keys are held in (the prbs's ``bits`` is its ``bit_count``).
+_SI_STIMULUS_ATTRS = {kind: tuple("bit_count" if (k == "bits" and kind == "prbs") else k for k in keys)
+                      for kind, keys in SI_STIMULUS_KINDS.items()}
 
 
 @dataclass
@@ -1679,10 +1701,11 @@ class SiOptions:
     extraction_error_pct: float = 0.5
     waveform_error_pct_of_swing: float = 1.0
     window_mm: Optional[float] = None
-    # ``copper_temp_c``: the copper's temperature for its resistivity; 20 degC is the reference
-    # temperature of the resistivity default (stackup.DEFAULTS). ``timestep_factor``: multiplies
-    # the transient's start step, so at most 1: a user can only tighten (A4).
-    copper_temp_c: float = 20.0
+    # ``copper_temp_c``: the copper's temperature for its resistivity, degC. None (not written):
+    # PI's ``settings.copper_temp_c``, one temperature for one board (Step C fix wave V-M9; see
+    # :meth:`Project.si_copper_temp_c`). ``timestep_factor``: multiplies the transient's start
+    # step, so at most 1: a user can only tighten (A4).
+    copper_temp_c: Optional[float] = None
     timestep_factor: float = 1.0
 
 
@@ -1796,43 +1819,74 @@ _YAML_MERGE = "tag:yaml.org,2002:merge"
 def check_si_duplicate_keys(text: str) -> None:
     """Refuse a key given twice in one mapping of a project file's ``si:`` section (or ``si:``
     itself twice), naming the key and both lines: YAML keeps the last of two equal keys without
-    a word, so a second ``driver:`` would drop the first, a second ``R7:`` the first R7. Only the
-    ``si:`` subtree is checked; the rest of the file loads as YAML loads it (PI unchanged). The
-    file is composed with PyYAML's SafeLoader (nodes only: nothing is constructed). Raises
+    a word, so a second ``driver:`` would drop the first, a second ``R7:`` the first R7. Outside
+    ``si:`` a key given twice is not refused (see :func:`duplicate_key_warnings`). The file is
+    composed with PyYAML's SafeLoader (nodes only: nothing is constructed). Raises
     :class:`ProjectError`."""
+    _duplicate_keys(text)
+
+
+def duplicate_key_warnings(text: str) -> List[str]:
+    """The keys given twice in one mapping OUTSIDE a project file's ``si:`` section, one text
+    each naming the key, where it is and both lines (owner decision 2026-12-03: the file still
+    loads, the last of the two winning as YAML loads it, PI's behaviour; the user is told). Inside
+    ``si:`` a key given twice stays an error: this raises it as :func:`check_si_duplicate_keys`
+    does."""
+    return _duplicate_keys(text)
+
+
+def _duplicate_keys(text: str) -> List[str]:
+    """One pass over the composed file: raise for a key given twice inside ``si:`` (or ``si:``
+    twice), return the warnings for the keys given twice elsewhere."""
     try:
         root = yaml.compose(text, Loader=yaml.SafeLoader)
     except yaml.YAMLError as e:
         raise ProjectError(f"invalid project file: {e}") from None
     if not isinstance(root, yaml.MappingNode):
-        return
+        return []
     si = [(k, v) for k, v in root.value if isinstance(k, yaml.ScalarNode) and k.value == "si"]
     if len(si) > 1:
         raise ProjectError(f"invalid project file: si is given twice (line {si[0][0].start_mark.line + 1} "
                            f"and again line {si[1][0].start_mark.line + 1}); YAML would keep only the "
                            "last without a word: give one si section")
-    seen: set = set()
-    stack = [(v, "si") for _, v in si]
+    for where, key, first, again in _repeated_keys([(v, "si") for _, v in si]):
+        raise ProjectError(
+            f"invalid project file: {where}: the key {key} is given twice (line {first} and again line "
+            f"{again}); YAML would keep only the last without a word: remove or rename one")
+    si_nodes = {id(v) for _, v in si}
+    outside = [(root, "the file")]
+    return [f"{where}: the key {key} is given twice (line {first} and again line {again}); the last one "
+            "is used, as YAML reads it: remove or rename one"
+            for where, key, first, again in _repeated_keys(outside, skip=si_nodes)]
+
+
+def _repeated_keys(start, skip=frozenset()):
+    """``(where, key, first line, again line)`` for each key given twice in one mapping under the
+    ``(node, where)`` pairs of ``start``, skipping the nodes whose id is in ``skip`` (and what is
+    under them). A merge key ``<<`` is not a key; an alias of a node already seen is not walked
+    again."""
+    seen: set = set(skip)
+    stack = list(reversed(start))
     while stack:
         node, where = stack.pop()
         if id(node) in seen:              # an alias of a node already checked
             continue
         seen.add(id(node))
         if isinstance(node, yaml.SequenceNode):
-            stack += [(item, f"{where}[{i}]") for i, item in enumerate(node.value)]
+            stack += [(item, f"{where}[{i}]") for i, item in reversed(list(enumerate(node.value)))]
         elif isinstance(node, yaml.MappingNode):
             lines: Dict[Tuple[str, str], int] = {}
+            below = []
             for k, v in node.value:
                 if isinstance(k, yaml.ScalarNode) and k.tag != _YAML_MERGE:
                     key = (k.tag, k.value)
                     if key in lines:
-                        raise ProjectError(
-                            f"invalid project file: {where}: the key {k.value} is given twice (line "
-                            f"{lines[key]} and again line {k.start_mark.line + 1}); YAML would keep "
-                            "only the last without a word: remove or rename one")
-                    lines[key] = k.start_mark.line + 1
+                        yield where, k.value, lines[key], k.start_mark.line + 1
+                    else:
+                        lines[key] = k.start_mark.line + 1
                 label = k.value if isinstance(k, yaml.ScalarNode) else "?"
-                stack.append((v, f"{where}.{label}"))
+                below.append((v, label if where == "the file" else f"{where}.{label}"))
+            stack += reversed(below)
 
 
 def _si_block(value: Any, owner: str, keys: Sequence[str], what: str) -> Dict[str, Any]:
@@ -2281,8 +2335,25 @@ def _si_simple_driver_in(value: Any, end: str) -> SiSimpleDriver:
     return SiSimpleDriver(r_out, high, edge, low, c_comp)
 
 
+def check_si_thresholds(value: Any, end: str = "") -> SiThresholds:
+    """A receiver's thresholds checked by the ONE rule (Step C fix wave I1): a preset name of
+    :data:`SI_THRESHOLD_PRESETS`, a mapping ``{vinl_v, vinh_v}`` (any finite volts, vinl_v below
+    vinh_v: a negative level is a level), or an :class:`SiThresholds` (one or the other, never
+    both: the file holds one). Project load and save and the engine's resolver
+    (``engine.si.ibis.simple.thresholds``) call it. ``end`` names the place in messages. Raises
+    ValueError (the loader reports it as a ProjectError)."""
+    if isinstance(value, SiThresholds):
+        owner = f"{end}: thresholds" if end else "thresholds"
+        values = [k for k in SI_THRESHOLD_KEYS if getattr(value, k) is not None]
+        if value.preset and values:
+            raise ValueError(f"{owner} give a preset ({value.preset}) and values ({', '.join(values)}): "
+                             "the file holds one or the other; keep one")
+        value = value.preset if value.preset else {k: getattr(value, k) for k in SI_THRESHOLD_KEYS}
+    return _si_thresholds_in(value, end)
+
+
 def _si_thresholds_in(value: Any, end: str) -> SiThresholds:
-    owner = f"{end}: thresholds"
+    owner = f"{end}: thresholds" if end else "thresholds"
     if isinstance(value, str):
         name = value.strip()
         if name not in SI_THRESHOLD_PRESETS:
@@ -2292,7 +2363,7 @@ def _si_thresholds_in(value: Any, end: str) -> SiThresholds:
     if not isinstance(value, dict):
         raise ValueError(f"{owner} is a preset name ({', '.join(SI_THRESHOLD_PRESETS)}) or "
                          f"{{vinl_v, vinh_v}}, not {value!r}")
-    _nested_keys(value, SI_THRESHOLD_KEYS, "thresholds", end)
+    _nested_keys(value, SI_THRESHOLD_KEYS, "thresholds", end or "receiver")
     if value.get("vinl_v") is None or value.get("vinh_v") is None:
         raise ValueError(f"{owner} needs vinl_v and vinh_v (V), or a preset name")
     vinl = _si_number(value["vinl_v"], f"{owner} vinl_v")
@@ -2320,8 +2391,44 @@ def _si_limits_in(value: Any, owner: str) -> SiLimits:
     return SiLimits(**out)
 
 
+def check_si_stimulus(value: Any, owner: str = "") -> SiStimulus:
+    """The ONE stimulus schema (Step C fix wave I1; ruling: the project keys are the source of
+    truth): a stimulus as the project file writes it (a mapping of its kind's keys,
+    :data:`SI_STIMULUS_KINDS`) or an :class:`SiStimulus`, checked and returned as an SiStimulus.
+    Project load, save and the engine's build (``engine.si.stimulus.build_stimulus``) call it, so
+    the three refuse the same. An SiStimulus is checked as it would be written: a field of another
+    kind away from its default is refused (the file could not hold it, so saving would lose it).
+    The build's bounds that need no edge time are here: a sequence of 2 or more bits with a
+    transition, a prbs of 2 or more bits, at most :data:`SI_MAX_BITS` bits and
+    :data:`SI_MAX_EDGES` edges, a pwl that changes level and never in zero time. What needs the
+    driver's edge (ramps that overlap, a stop before the last ramp ends) is the build's. Defaults
+    as the file omits them: delay_s 0, duty 0.5, seed 1. ``owner`` names the place in messages
+    ("si channel C"). Raises ValueError (the loader reports it as a ProjectError)."""
+    if isinstance(value, SiStimulus):
+        value = _si_stimulus_as_written(value, owner)
+    return _si_stimulus_in(value, owner)
+
+
+def _si_stimulus_as_written(st: SiStimulus, owner: str) -> Dict[str, Any]:
+    """An SiStimulus as the file would hold it, refusing a field of another kind away from its
+    default (written, it would be lost)."""
+    where = f"{owner}: stimulus" if owner else "stimulus"
+    if not isinstance(st.kind, str) or st.kind not in SI_STIMULUS_KINDS:
+        raise ValueError(f"{where}: kind must be one of {', '.join(SI_STIMULUS_KINDS)}, not {st.kind!r}")
+    defaults = SiStimulus(st.kind)
+    own = _SI_STIMULUS_ATTRS[st.kind]
+    for f in dataclasses.fields(SiStimulus):
+        if f.name == "kind" or f.name in own:
+            continue
+        if getattr(st, f.name) != getattr(defaults, f.name):
+            raise ValueError(f"{where} {st.kind}: {f.name} ({getattr(st, f.name)!r}) is not a {st.kind} "
+                             f"stimulus key (its keys: {', '.join(SI_STIMULUS_KINDS[st.kind])}); the file "
+                             f"could not hold it: leave it at its default ({getattr(defaults, f.name)!r})")
+    return _si_stimulus_out(st)
+
+
 def _si_stimulus_in(value: Any, owner: str) -> SiStimulus:
-    where = f"{owner}: stimulus"
+    where = f"{owner}: stimulus" if owner else "stimulus"
     if not isinstance(value, dict):
         raise ValueError(f"{where} is a mapping {{kind, ...}} (kinds: {', '.join(SI_STIMULUS_KINDS)}), "
                          f"not {value!r}")
@@ -2329,7 +2436,7 @@ def _si_stimulus_in(value: Any, owner: str) -> SiStimulus:
     if not isinstance(kind, str) or kind not in SI_STIMULUS_KINDS:
         raise ValueError(f"{where}: kind must be one of {', '.join(SI_STIMULUS_KINDS)}, not {kind!r}")
     keys = SI_STIMULUS_KINDS[kind]
-    _nested_keys(value, ("kind", *keys), f"{kind} stimulus", owner)
+    _nested_keys(value, ("kind", *keys), f"{kind} stimulus", owner or "stimulus")
     where = f"{where} {kind}"
     need = {"step": ("stop_s",), "pulse": ("width_s",), "clock": ("frequency_hz", "periods"),
             "sequence": ("bits", "ui_s"), "pwl": ("times_s", "values_fraction", "stop_s"),
@@ -2347,6 +2454,9 @@ def _si_stimulus_in(value: Any, owner: str) -> SiStimulus:
         out["duty"] = duty
     if "periods" in keys:
         out["periods"] = _si_int(value["periods"], f"{where}: periods", 1)
+        if 2 * out["periods"] > SI_MAX_EDGES:
+            raise ValueError(f"{where}: {out['periods']} periods are {2 * out['periods']} edges, more than "
+                             f"the {SI_MAX_EDGES} edges a stimulus may have (bounded work)")
     if kind == "sequence":
         bits = value["bits"]
         if isinstance(bits, list) and bits and all(b in (0, 1) and not isinstance(b, bool) for b in bits):
@@ -2354,6 +2464,17 @@ def _si_stimulus_in(value: Any, owner: str) -> SiStimulus:
         if not isinstance(bits, str) or not bits or set(bits) - {"0", "1"}:
             raise ValueError(f"{where}: bits is a string of 0 and 1 (quote it: '0110', as YAML reads "
                              f"an unquoted 0110 as a number), not {bits!r}")
+        if len(bits) > SI_MAX_BITS:
+            raise ValueError(f"{where}: bits has {len(bits)} bits, more than the {SI_MAX_BITS} a sequence "
+                             "may have (bounded work)")
+        if len(bits) < 2:
+            raise ValueError(f"{where}: bits needs at least 2 bits (an edge sits between two), not {bits!r}")
+        toggles = sum(a != b for a, b in zip(bits, bits[1:]))
+        if not toggles:
+            raise ValueError(f"{where}: bits has no transition (nothing to simulate), not {bits!r}")
+        if toggles > SI_MAX_EDGES:
+            raise ValueError(f"{where}: bits has {toggles} transitions, more than the {SI_MAX_EDGES} edges a "
+                             "stimulus may have (bounded work)")
         out["bits"] = bits
     if kind == "prbs":
         order = _si_int(value["order"], f"{where}: order", 1)
@@ -2364,7 +2485,13 @@ def _si_stimulus_in(value: Any, owner: str) -> SiStimulus:
         if not 1 <= seed < 2 ** order:
             raise ValueError(f"{where}: seed must be from 1 to {2 ** order - 1} (0 locks the "
                              f"register at all zeros), not {value['seed']!r}")
-        out.update(order=order, seed=seed, bit_count=_si_int(value["bits"], f"{where}: bits", 1))
+        count = _si_int(value["bits"], f"{where}: bits", 2)
+        if count > SI_MAX_EDGES + 1:
+            # n bits have at most n - 1 transitions; how many a PRBS has is known only once it is
+            # generated, so the edge bound is kept by bounding the length (declared)
+            raise ValueError(f"{where}: bits ({count}) is more than the {SI_MAX_EDGES + 1} bits a prbs may "
+                             f"have: at most {SI_MAX_EDGES} edges (bounded work)")
+        out.update(order=order, seed=seed, bit_count=count)
     if kind == "pwl":
         times = value["times_s"]
         levels = value["values_fraction"]
@@ -2376,8 +2503,17 @@ def _si_stimulus_in(value: Any, owner: str) -> SiStimulus:
         v = [_si_number(x, f"{where}: values_fraction", 0.0) for x in levels]
         if any(x > 1.0 for x in v):
             raise ValueError(f"{where}: values_fraction are fractions of the swing, 0 to 1, not {levels!r}")
-        if any(b <= a for a, b in zip(t, t[1:])):
-            raise ValueError(f"{where}: times_s must increase strictly, not {times!r}")
+        for k, (a, b) in enumerate(zip(t, t[1:])):
+            if b <= a and b == a and v[k] != v[k + 1]:
+                raise ValueError(
+                    f"{where}: times_s must increase strictly: the level changes from {v[k]:g} to "
+                    f"{v[k + 1]:g} at {a:g} s in zero time (an ideal step, refused: through a line it "
+                    "gives an artefact of the size of the swing); give the change a rise time, its "
+                    "end at a later time")
+            if b <= a:
+                raise ValueError(f"{where}: times_s must increase strictly, not {times!r}")
+        if all(x == v[0] for x in v):
+            raise ValueError(f"{where}: values_fraction never change (nothing to simulate), not {levels!r}")
         if out["stop_s"] < t[-1]:
             raise ValueError(f"{where}: stop_s ({out['stop_s']:g}) is before the last time ({t[-1]:g})")
         out.update(times_s=t, values_fraction=v)
@@ -2636,8 +2772,20 @@ class Project:
     tree_reference: Optional[Dict[str, Any]] = None
     # Signal integrity (Task 1.7): materials, IBIS models, channels, options. Saved only when set.
     si: SiProject = field(default_factory=SiProject)
+    # What the file loads with but deserves a look (ProjectWarning texts: a key given twice outside
+    # si:, two copper temperatures that differ). Not saved, not part of the project's equality.
+    load_warnings: List[str] = field(default_factory=list, compare=False, repr=False)
 
     # ------------------------------------------------------------------ queries
+
+    def si_copper_temp_c(self) -> Tuple[float, str]:
+        """The copper temperature (degC) the SI analysis uses and where it comes from (Step C fix
+        wave V-M9): ``si.options.copper_temp_c`` when set, else PI's ``settings.copper_temp_c``
+        (one board, one temperature)."""
+        if self.si.options.copper_temp_c is None:
+            return (self.settings.copper_temp_c,
+                    "settings.copper_temp_c (the project's; si.options.copper_temp_c is not set)")
+        return self.si.options.copper_temp_c, "si.options.copper_temp_c"
     def board_path(self) -> Path:
         p = _portable_path(self.board).expanduser()
         if not p.is_absolute() and self.path is not None:
@@ -2760,24 +2908,47 @@ class Project:
             si = _si_in(data.get("si"))
         except (KeyError, TypeError, ValueError) as e:
             raise ProjectError(f"invalid project file: {e}") from e
+        notes = []
+        if si.options.copper_temp_c is not None and si.options.copper_temp_c != settings.copper_temp_c:
+            notes.append(f"si.options.copper_temp_c ({si.options.copper_temp_c:g} degC) differs from "
+                         f"settings.copper_temp_c ({settings.copper_temp_c:g} degC): the SI analysis uses "
+                         f"{si.options.copper_temp_c:g} degC, the PI solves {settings.copper_temp_c:g} degC; "
+                         "one board has one temperature: remove si.options.copper_temp_c to use the "
+                         "settings' one")
         return cls(board=str(data.get("board", "")), rails=rails, settings=settings, path=path,
                    marked_rails=[str(n) for n in marked], links=links, engine_options=dict(options),
                    use_board_fields=use_fields, thermal=thermal, tolerance=tolerance,
-                   tree_reference=tree_reference, si=si, **ac, **noise)
+                   tree_reference=tree_reference, si=si, load_warnings=notes, **ac, **noise)
 
     @classmethod
     def load(cls, path) -> "Project":
+        """The project in the file at ``path``. A key given twice inside ``si:`` is an error; one
+        given twice elsewhere loads (the last wins, as YAML reads it) with a warning. Each warning
+        is issued as a :class:`ProjectWarning` and kept in :attr:`load_warnings`."""
         path = Path(path)
         text = path.read_text(encoding="utf-8")
         data = yaml.safe_load(text) or {}
-        if isinstance(data, dict) and "si" in data:
-            check_si_duplicate_keys(text)
-        return cls.from_dict(data, path)
+        repeats = duplicate_key_warnings(text) if isinstance(data, dict) else []
+        project = cls.from_dict(data, path)
+        project.load_warnings[:0] = repeats
+        for note in project.load_warnings:
+            warnings.warn(f"{path.name}: {note}", ProjectWarning, stacklevel=2)
+        return project
 
     def _check_si_writable(self) -> None:
-        """Refuse to write an ``si:`` section that :meth:`load` would refuse (M1 carry): the
-        section as it would be written is read back through the same checks."""
+        """Refuse to write an ``si:`` section that :meth:`load` would refuse (M1 carry), or that
+        the file cannot hold (Step C fix wave V-M12: refused, never normalised): each stimulus and
+        each receiver's thresholds go through the one schema (a field of another kind, or a preset
+        with values, would be lost in writing), then the section as it would be written is read
+        back through the same checks."""
         try:
+            for channel in self.si.channels:
+                owner = f"si channel {channel.name}"
+                if channel.stimulus is not None:
+                    check_si_stimulus(channel.stimulus, owner)
+                for r in channel.receivers:
+                    if r.thresholds is not None:
+                        check_si_thresholds(r.thresholds, f"{owner}: receiver {r.pin}")
             _si_in(_si_out(self.si))
         except (KeyError, TypeError, ValueError, AttributeError) as e:
             raise ProjectError(f"refusing to save an invalid si section (nothing written): {e}") from e

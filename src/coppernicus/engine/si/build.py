@@ -37,18 +37,22 @@ Physics and method (spec A2, D5 revised)
     shorter one into one (a warning when the criterion above asks for more), so the subsections never
     set the start step below t_r/20 or the line's own delay.
     Centre line (ruling 0). Task 1.4's regions (track over a pad's, via's or branch's copper) cut the
-    path's track length out of the line sections; the track over a pad or a T region (any region without
-    a via) is given back to the line segments beside it, split at the region's node (a region holding
-    several nodes is one circuit node: the track between its first and last node goes half to each
-    side): its delay at that segment's own L' and C' (its delay per metre; same impedance, so no merge
-    bound), no R_dc (over the pad's or junction's copper, wider than the track: DC stays the track
-    between region edges). Its capacitance is counted once: C' × that length comes off the C of the pad
-    whose node it is next to (floored at 0; next to a T node there is no lumped C to take it from, and
-    the three lines meeting at a T overlap over the junction, as the nominal centre-to-centre model
-    does). Where no segment touches the region on that side (two regions abut), the run of region track
-    between their nodes is a line of its own at the nearest segment's Z and delay per metre (then
-    judged as any line with no neighbour). A via region keeps no line delay: the via's π (its barrel's
-    L and C) stands for it; its length is reported.
+    path's track length out of the line sections; the track over a region is given back to the line
+    segments beside it, split at the region's node (a region holding several nodes is one circuit node:
+    the track between its first and last node goes half to each side): its delay at that segment's own
+    L' and C' (its delay per metre; same impedance, so no merge bound), no R_dc (over the pad's or
+    junction's copper, wider than the track: DC stays the track between region edges). Its capacitance
+    is counted once: C' × that length comes off the C of the pad whose node it is next to (floored at
+    0; next to a T node there is no lumped C to take it from, and the three lines meeting at a T overlap
+    over the junction, as the nominal centre-to-centre model does). A via region follows the same rule
+    (Step C fix wave, queued item): the track over the via's pad on each side keeps its delay, at its
+    adjacent segment's delay per metre, and its C' × length comes off that side's end C of the via's π
+    (C/2 each; the side by the track's layer: the entry layer's to the entry end, the exit layer's to
+    the exit end, any other layer's to the nearer end in the stackup), floored at 0; the barrel stays
+    in the π (its L untouched). A via with no π (no model, or passed on one layer: its stub only) keeps
+    the delay and has no C to take the track's from, as at a T (said). Where no segment touches the
+    region on that side (two regions abut), the run of region track between their nodes is a line of its
+    own at the nearest segment's Z and delay per metre (then judged as any line with no neighbour).
     Short sections (delay τ_s < t_r/20, the t_r term of rule B, so a longer line never sets the start
     step below it; ruling Q13 (a)), shortest first, τ_s with its region track: MERGED into a
     neighbouring line segment of its path that meets it end to end (no region between them, so a merge
@@ -78,10 +82,11 @@ Physics and method (spec A2, D5 revised)
     estimate). Lines kept this way are not under the ε t_r/4 floor: they are the price of the budget,
     reported (``kept_by_budget``) and seen by the start step.
     Discontinuities (Task 1.6b's models at its regions): a pad is a C to 0 V (less the track's C' above);
-    a via its π C/2-L-C/2 between the region's entry and exit nodes; a via stub an open line, or a
-    lumped C = τ/Z when its delay is below t_r/20 (θ = 2π·0.35·τ/t_r < 2π·0.35/20 ≈ 0.11 rad, inside
-    Task 1.6a's MAX_ELECTRICAL_LENGTH_RAD = π/5); a slot a series L at the gap; a T node a node (no
-    junction C).
+    a via its π C/2-L-C/2 between the region's entry and exit nodes (each C less the track's C' on its
+    side, above); a via stub an open line, or a lumped C = τ/Z when its delay is below t_r/20 (with the
+    knee frequency of a 0-100 % ramp t_r, f_k = 0.35/t_10_90 = 0.35/(0.8 t_r), θ = 2π f_k τ =
+    2π·0.35·τ/(0.8 t_r) < 2π·0.35/(0.8·20) ≈ 0.137 rad, inside Task 1.6a's MAX_ELECTRICAL_LENGTH_RAD =
+    π/5); a slot a series L at the gap; a T node a node (no junction C).
     Plane splits, notches, reference changes and copper with no junction have no model in
     0.6: warnings, the references joined as one ideal 0 V (spec 1.3 item 5).
     Parts. Confirmed series R and L in line between their pads (0 Ω: the pads joined); a series C (a
@@ -202,11 +207,14 @@ ISSUE_KINDS = (UNCONFIRMED, NO_DRIVER, NO_VALUE, SERIES_CAPACITOR, SHUNT_NEEDS_R
 POSITION_TOL_MM = 1e-6
 #: The fraction of the waveform error budget a short section may take (the rest is the timestep's)
 MERGE_SHARE = 0.5
-#: Knee frequency of an edge of 0-100 % time t_r: f_k = KNEE / t_r (spec A2, D5)
+#: Knee frequency of an edge: f_k = KNEE / t_10_90 (spec A2, D5), the 10-90 % time; with the 0-100 % ramp
+#: t_r this builder takes, t_10_90 = 0.8 t_r, so f_k = KNEE / (0.8 t_r) (Step C fix wave E-M10)
 KNEE = 0.35
 #: A line is short when its delay is below t_r / RISE_STEPS: rule B's t_r term (G0), so a line at least
 #: that long never sets Task 2.2's start step below it
 RISE_STEPS = 20.0
+#: A linear edge's 10-90 % time per unit of its 0-100 % ramp
+EDGE_10_90_OF_RAMP = 0.8
 
 _PIECE_SUFFIX = re.compile(r" \(piece \d+\)$")
 
@@ -222,10 +230,11 @@ ASSUMPTIONS = (
     "G = 0 in the transient (D5 revised): dielectric loss is not simulated (Task 2.8 estimates it).",
     "Internal inductance, the return path's resistance and frequency-dependent conductor loss are neglected "
     "(spec A2).",
-    "Track over a pad's or branch's copper (Task 1.4's regions without a via) is given its delay at the "
-    "adjacent line segment's L' and C', split at the region's node (the centre line is conserved), with no "
-    "R_dc; C' x that length comes off the pad's C (counted once, floored at 0). Track over a via's region "
-    "has no line delay: the via pi stands for it. A T node has no junction capacitance (as bends, spec A2).",
+    "Track over a pad's, via's or branch's copper (Task 1.4's regions) is given its delay at the adjacent "
+    "line segment's L' and C', split at the region's node (the centre line is conserved), with no R_dc; "
+    "C' x that length comes off the pad's C, or off the via pi's end C on that side (counted once, floored "
+    "at 0; the barrel's L untouched); next to a T node, or a via with no pi, there is no C to take it from. "
+    "A T node has no junction capacitance (as bends, spec A2).",
     "Plane splits, notches, reference changes and copper with no junction have no model in 0.6: the line's "
     "references are one ideal 0 V (each is a warning naming it).",
     "Parts: series R and L, shunt R, L and C are ideal lumped elements at their pads; a shunt part to a "
@@ -401,7 +410,8 @@ class BuiltChannel:
     ``ball_nodes``: receiver pin -> its pad node; ``pin_nodes``: every pin on the circuit -> its pad
     node; ``sections``: per line segment how it was modelled; ``lumped``: the lumped elements placed;
     ``shortest_line_delay_s`` / ``limiting_line``: the shortest TLine in the circuit (what rule B's start
-    step sees; no step is chosen here: Task 2.2's ``start_step`` owns h0); ``rise_s`` and ``eps`` used;
+    step sees; no step is chosen here: Task 2.2's ``start_step`` owns h0); ``rise_s`` and
+    ``eps_fraction_of_swing`` (ε, the waveform target / 100; alias ``eps``) used;
     ``merge_bound_pct_of_swing``: the largest sum of merge bounds inside a window of t_r (at most half
     the budget, ruling 3); ``subcircuits``: the ends' Subcircuits; ``tau_min``: not computed here (Task
     2.2's ``start_step`` reports it from this circuit; under rule B it does not set h0)."""
@@ -414,7 +424,7 @@ class BuiltChannel:
     shortest_line_delay_s: Optional[float]
     limiting_line: Optional[str]
     rise_s: Optional[float]
-    eps: float
+    eps_fraction_of_swing: float
     merge_bound_pct_of_swing: float
     subcircuits: Tuple[Subcircuit, ...]
     assumptions: Tuple[str, ...]
@@ -424,6 +434,12 @@ class BuiltChannel:
     @property
     def blocked(self) -> bool:
         return self.circuit is None
+
+    @property
+    def eps(self) -> float:
+        """The waveform target as a fraction of the swing: :attr:`eps_fraction_of_swing` (the name before
+        Step C's fix wave)."""
+        return self.eps_fraction_of_swing
 
 
 # ---------------------------------------------------------------------------------------------- helpers
@@ -986,6 +1002,10 @@ class _Builder:
         self.start_coord: Dict[int, float] = {}
         self.pad_cut: Dict[str, float] = {}             # pad items -> C' x the track over it (F)
         self.pad_mm: Dict[str, float] = {}              # pad items -> that track's length (mm)
+        self.via_cut: Dict[Tuple[str, str], float] = {}  # (via items, track layer) -> C' x the track (F)
+        self.via_cut_mm: Dict[Tuple[str, str], float] = {}
+        self._vias: List[Tuple[int, int, str, str, str, str]] = []   # (element index, lumped index,
+        #                                                   via items, entry, exit layer, net)
         self.region_given_mm = 0.0
         self.via_mm = 0.0
         self.pinned: Dict[Tuple[int, int], float] = {}  # kept as lines by the window budget -> bound
@@ -1031,37 +1051,38 @@ class _Builder:
         pos = _node_positions(P.path)
         self.pos[P.index] = pos
         tol = POSITION_TOL_MM
-        orphans: List[Tuple[float, float, int, bool, set]] = []   # (boundary, mm, region, past its node,
-        #                                                             the items of the node it is next to)
+        orphans: List[Tuple[float, float, int, bool, set, str]] = []  # (boundary, mm, region, past its node,
+        #                                       the items and the layer of the node it is next to)
         for ri, reg in enumerate(ex.sections.regions):
-            if KIND_VIA in reg.kinds:
-                if P.skip_region != ri:
-                    self.via_mm += reg.length_mm
-                continue
-            at = sorted((min(max(pos[n], reg.start_mm), reg.end_mm), set(items))
-                        for n, items in zip(reg.nodes, reg.node_items) if n in pos)
+            if KIND_VIA in reg.kinds and P.skip_region != ri:
+                self.via_mm += reg.length_mm
+            # the region's nodes in path order (ties by their order in the region): position, items, layer
+            at = sorted(((min(max(pos[n], reg.start_mm), reg.end_mm), k), set(items), P.graph.nodes[n].layer)
+                        for k, (n, items) in enumerate(zip(reg.nodes, reg.node_items)) if n in pos)
             if at:
-                (a, first), (b, last) = at[0], at[-1]
+                ((a, _), first, lay_a), ((b, _), last, lay_b) = at[0], at[-1]
             else:
                 a = b = 0.5 * (reg.start_mm + reg.end_mm)
                 first = last = set()
+                lay_a = lay_b = ""
             inner = 0.5 * (b - a)
-            for mm, boundary, past, near in ((a - reg.start_mm + inner, reg.start_mm, False, first),
-                                             (reg.end_mm - b + inner, reg.end_mm, True, last)):
+            sides = ((a - reg.start_mm + inner, reg.start_mm, False, first, lay_a),
+                     (reg.end_mm - b + inner, reg.end_mm, True, last, lay_b))
+            for mm, boundary, past, near, lay in sides:
                 if mm <= tol:
                     continue
                 m = next((x for x in lines
                           if abs((x.seg.start_mm if past else x.seg.end_mm) - boundary) <= tol), None)
                 if m is None:
-                    orphans.append((boundary, mm, ri, past, near))
+                    orphans.append((boundary, mm, ri, past, near, lay))
                     continue
                 m.give(mm, at_start=past)
-                self._cut(P, ri, near, m.c_per_m * mm * 1e-3, mm)
+                self._cut(P, ri, near, m.c_per_m * mm * 1e-3, mm, m.layer)
         orphans.sort(key=lambda o: (o[0], not o[3]))          # at a boundary: the part ending there first
         runs: List[_Line] = []
         i = 0
         while i < len(orphans):
-            x, mm, ri, past, _ = orphans[i]
+            x, mm, ri, past, _, _ = orphans[i]
             parts = [orphans[i]]
             if past and i + 1 < len(orphans) and not orphans[i + 1][3] and abs(orphans[i + 1][0] - x) <= tol:
                 parts.append(orphans[i + 1])
@@ -1075,9 +1096,9 @@ class _Builder:
             ref = min(lines, key=lambda m: (max(m.seg.start_mm - x, x - m.seg.end_mm, 0.0), m.index))
             run = _Line(None, -1 - len(runs), ref.z0, 0.0, 0.0, ref.dpm, ref.layer, [x, x], region=ri,
                         at_mm=x)
-            for _, p_mm, p_ri, p_past, p_near in parts:
+            for _, p_mm, p_ri, p_past, p_near, p_lay in parts:
                 run.give(p_mm, at_start=p_past)
-                self._cut(P, p_ri, p_near, run.c_per_m * p_mm * 1e-3, p_mm)
+                self._cut(P, p_ri, p_near, run.c_per_m * p_mm * 1e-3, p_mm, p_lay)
             self.assumptions.append(
                 f"net {P.net}, path {P.index}: {total:.4g} mm of track over regions at {x:.4f} mm has no "
                 f"line segment beside it: a line of its own, at segment {ref.index}'s Z ({ref.z0:.4g} ohm) "
@@ -1087,14 +1108,27 @@ class _Builder:
         self.plines[P.index] = out
         return out
 
-    def _cut(self, P: PathInputs, ri: int, near: set, c_f: float, mm: float) -> None:
-        """A line now holds ``mm`` of track over region ``ri``, next to the region node whose items are
-        ``near``, and its capacitance ``c_f``: take it off that node's pad C (count it once; shared in
-        proportion to their C if it holds several pads); next to a T node, there is no C to take it from."""
+    def _cut(self, P: PathInputs, ri: int, near: set, c_f: float, mm: float, layer: str = "") -> None:
+        """A line now holds ``mm`` of track over region ``ri`` on ``layer``, next to the region node whose
+        items are ``near``, and its capacitance ``c_f``: take it off that node's pad C (count it once;
+        shared in proportion to their C if it holds several pads), or, next to a via's node, off the end C
+        of the via's pi on that layer's side (a via with no pi, its stub only: no C, said) (:meth:`_pad_cuts`
+        applies both, for every path that reaches the region: an arm's track over its parent's via counts
+        too); next to a T node, there is no C to take it from."""
         self.region_given_mm += mm
         pads = [d for d in P.discontinuities.discontinuities
                 if d.region == ri and d.kind == KIND_PAD and isinstance(d.model, PadCapacitance)
                 and set(d.items) & near]
+        if KIND_VIA in P.extraction.sections.regions[ri].kinds:
+            vias = [d for d in P.discontinuities.discontinuities
+                    if d.region == ri and d.kind in (KIND_VIA, KIND_VIA_STUB) and set(d.items) & near]
+            keys = list(dict.fromkeys(", ".join(d.items) for d in vias))
+            if keys and not pads:          # the via's node (a via in a pad: the pad's C takes it, below)
+                for key in keys:           # a via with no pi (its stub only) keeps it unclaimed: said
+                    share = 1.0 / len(keys)
+                    self.via_cut[(key, layer)] = self.via_cut.get((key, layer), 0.0) + c_f * share
+                    self.via_cut_mm[(key, layer)] = self.via_cut_mm.get((key, layer), 0.0) + mm * share
+                return
         total = math.fsum(d.model.c_f for d in pads)
         for d in pads:
             share = d.model.c_f / total if total > 0 else 1.0 / len(pads)
@@ -1292,7 +1326,7 @@ class _Builder:
             self.assumptions.append(
                 f"net {P.net}, {what}): the only line of an open stub, delay {m.tau:.3g} s < "
                 f"t_r/{RISE_STEPS:g}: a lumped C = sum of tau/Z = {c:.4g} F at its root (theta = 2 pi 0.35 "
-                f"tau/t_r = {2 * math.pi * KNEE * m.tau / self.rise:.3g} rad)")
+                f"tau/(0.8 t_r) = {2 * math.pi * KNEE * m.tau / (EDGE_10_90_OF_RAMP * self.rise):.3g} rad)")
             self.lumped.append(LumpedModel("line_c", f"segment {m.index}", P.index, (el.name,), (cur,),
                                            {"c_f": c, "delay_s": m.tau, "z0_ohm": m.z0}))
             self.sections.append(SectionModel(**base, how=LUMPED_C, line_delay_s=m.tau, elements=(el.name,),
@@ -1364,6 +1398,7 @@ class _Builder:
                 vm = via.model
                 item = ", ".join(via.items)
                 names = (f"cvia:{tag}:{item}.a", f"lvia:{tag}:{item}", f"cvia:{tag}:{item}.b")
+                self._vias.append((len(self.elements), len(self.lumped), item, entry, exit_, P.net))
                 self.elements += [Capacitor(names[0], left, GROUND, vm.c_end_f),
                                   Inductor(names[1], left, right, vm.l_h),
                                   Capacitor(names[2], right, GROUND, vm.c_end_f)]
@@ -1438,10 +1473,57 @@ class _Builder:
                 pass                                           # its warning is the discontinuity's
         return right
 
+    def _via_side(self, layer: str, entry: str, exit_: str) -> str:
+        """The end of a via's pi ("a": entry, "b": exit) that track on ``layer`` joins: its own layer's,
+        else the nearer in the stackup (as :meth:`_region` joins copper to the pi)."""
+        if layer == entry:
+            return "a"
+        if layer == exit_:
+            return "b"
+        order = self.inputs.layer_order
+        if layer in order and entry in order and exit_ in order:
+            k, ka, kb = order.index(layer), order.index(entry), order.index(exit_)
+            return "a" if abs(k - ka) <= abs(k - kb) else "b"
+        return "a"
+
     def _pad_cuts(self) -> None:
-        """Each pad's C less the line's C' over the track on it (from every path that reaches it),
-        floored at 0 (a pad at 0 has no element)."""
+        """Each pad's C, and each end C of a via's pi, less the line's C' over the track on it (from every
+        path that reaches it), floored at 0 (a C at 0 has no element)."""
         drop = set()
+        claimed = set()
+        for ei, li, key, entry, exit_, net in self._vias:
+            lm = self.lumped[li]
+            cut = {"a": 0.0, "b": 0.0}
+            mm = {"a": 0.0, "b": 0.0}
+            for (k, layer), c in self.via_cut.items():
+                if k == key:
+                    side = self._via_side(layer, entry, exit_)
+                    cut[side] += c
+                    mm[side] += self.via_cut_mm[(k, layer)]
+                    claimed.add((k, layer))
+            values = dict(lm.values)
+            kept = list(lm.elements)
+            for side, idx in (("a", ei), ("b", ei + 2)):
+                cap = self.elements[idx]
+                c = max(0.0, cap.c_f - cut[side])
+                values.update({f"c_end_{side}_f": c, f"c_track_{side}_f": cut[side],
+                               f"track_{side}_mm": mm[side]})
+                if c > 0.0:
+                    self.elements[idx] = Capacitor(cap.name, cap.a, cap.b, c)
+                else:
+                    drop.add(idx)
+                    kept.remove(cap.name)
+                    self.warnings.append(f"net {net}: via {key}: the track over its "
+                                         f"{entry if side == 'a' else exit_} side holds {cut[side]:.4g} F "
+                                         f"(C' x {mm[side]:.4g} mm), at least its end C {cap.c_f:.4g} F: "
+                                         "that C floored at 0")
+            self.lumped[li] = LumpedModel(lm.kind, lm.item, lm.path, tuple(kept), lm.nodes, values)
+        for (key, layer), c in sorted(self.via_cut.items()):
+            if (key, layer) not in claimed:
+                self.assumptions.append(
+                    f"via {key}: {self.via_cut_mm[(key, layer)]:.4g} mm of track over it on {layer} keeps "
+                    "its delay; it has no pi (no model, or passed on one layer: its stub only), so its C' x "
+                    f"that length ({c:.4g} F) is taken from no lumped C (as at a T)")
         for ei, li, key in self._pads:
             cap = self.elements[ei]
             cut, mm = self.pad_cut.get(key, 0.0), self.pad_mm.get(key, 0.0)
@@ -1616,8 +1698,9 @@ def build_channel(inputs: ChannelInputs, *, ends: ChannelEnds, copper_temp_c: fl
     issues of the result (``circuit`` None), never exceptions; :class:`BuildError` for unusable
     arguments."""
     target = waveform_error_pct_of_swing
-    if not (isinstance(target, (int, float)) and math.isfinite(target) and target > 0):
-        raise BuildError(f"waveform_error_pct_of_swing must be > 0, not {waveform_error_pct_of_swing!r}")
+    if not (isinstance(target, (int, float)) and math.isfinite(target) and 0 < target < 100):
+        raise BuildError("waveform_error_pct_of_swing must be above 0 and below 100 (as channel_inputs "
+                         f"takes it), not {waveform_error_pct_of_swing!r}")
     if not (isinstance(copper_temp_c, (int, float)) and math.isfinite(copper_temp_c)):
         raise BuildError(f"copper_temp_c must be a finite temperature, not {copper_temp_c!r}")
     rise = ends.rise_s
@@ -1651,10 +1734,11 @@ def build_channel(inputs: ChannelInputs, *, ends: ChannelEnds, copper_temp_c: fl
     own = list(ASSUMPTIONS) + [
         f"R_dc at {copper_temp_c:g} degC: rho = {b.rho:.6g} ohm m (the stackup's resistivity and temperature "
         "coefficient)",
-        f"track over pad, T and other regions without a via: {b.region_given_mm:.4g} mm in all, given its "
-        "delay at the adjacent line's L' and C' (split at each region's node), no R_dc; each pad's C less "
-        "that track's C'",
-        f"track over via regions: {b.via_mm:.4g} mm in all, as the via pi (no line delay of its own)"]
+        f"track over pad, via, T and other regions: {b.region_given_mm:.4g} mm in all, given its delay at "
+        "the adjacent line's L' and C' (split at each region's node: the centre line is conserved), no R_dc; "
+        "each pad's C, and each via pi's end C on that track's side, less that track's C'",
+        f"track over via regions: {b.via_mm:.4g} mm of it (the via pi keeps its barrel: L and C/2 at each "
+        "end, each end less the track's C' on its side)"]
     if rise is not None:
         own.append(f"short sections (delay < t_r/{RISE_STEPS:g} = {rise / RISE_STEPS:.4g} s; t_r = "
                    f"{rise:.4g} s, the 0-100 % ramp; eps {eps:g}): merged when |G| x 2 tau/t_r <= eps/2 "

@@ -396,10 +396,28 @@ NEWTON_LU_CACHE = 8             # Jacobian factorizations kept (least recently u
 NEWTON_BACKTRACK_HALVINGS = 10  # halvings of a step whose residual does not shrink enough (then taken)
 
 
+def _checked_kernel(kernel):
+    """``kernel`` (SciPy's private ``csr_matvec``) when a probe on a 1x1 CSR gives what ``a @ x``
+    gives, else None (Step C fix wave E-M7: the kernel is private, so a later SciPy may change it;
+    any exception, a TypeError from a changed signature say, or another result falls back to the
+    operator, the same arithmetic)."""
+    if kernel is None:
+        return None
+    try:
+        a = sp.csr_matrix(np.array([[3.0]]))
+        x = np.array([0.5])
+        y = np.zeros(1)
+        kernel(1, 1, a.indptr, a.indices, a.data, x, y)
+        return kernel if np.array_equal(y, a @ x) else None
+    except Exception:           # noqa: BLE001 - any failure of a private kernel: the operator
+        return None
+
+
 try:                            # SciPy's own CSR kernel, called without its dispatch (task 2.2)
     from scipy.sparse._sparsetools import csr_matvec as _csr_matvec
 except ImportError:             # pragma: no cover - a SciPy without it: the operator, same result
     _csr_matvec = None
+_csr_matvec = _checked_kernel(_csr_matvec)     # probed once, here
 
 
 _max0 = functools.partial(np.maximum.reduce, initial=0.0)   # a.max(initial=0.0), without the wrapper

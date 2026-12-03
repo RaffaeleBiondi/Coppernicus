@@ -7,8 +7,12 @@ Units: s, V, A, ohm, F, H; the error target in % of the swing.
 Start step (rule B, :func:`start_step`)
     h0 = min(t_r/20, shortest line delay) x ``timestep_factor`` (<= 1); without a line, t_r/20.
     t_r is the 0-100 % edge: a simple driver's (10-90 %) / 0.8 (:func:`rise_0_100_s`), an IBIS
-    driver's fastest used corner's 20-80 % time ([Ramp], or the V-T tables where [Ramp] lacks
-    the corner) / 0.6 (:func:`ibis_rise_0_100_s`), both linear-edge equivalents, declared. The
+    driver's fastest used corner's 20-80 % time ([Ramp], or, where [Ramp] lacks the corner, each
+    edge's full-swing V-T table, rising into the pull-down reference and falling into the pull-up
+    one: the quantity [Ramp] gives) / 0.6 (:func:`ibis_rise_0_100_s`;
+    every corner unless fewer are named, D9), both linear-edge equivalents, declared. A channel's
+    t_r is the SHORTEST declared edge among its stimulus (a pwl's shortest level change) and its
+    drivers, conservative and stated (:func:`shortest_rise_0_100_s`, Step C ruling E-I2). The
     line delay bound is the engine's own (Branin's method needs delay >= h). Lumped parasitics,
     however small their time constants, no longer lower h0 (G0: the old rule min(t_r/20,
     tau_min/2, ...) passed every accuracy gate and failed only the speed gate); the circuit's
@@ -36,7 +40,9 @@ Time constants (:func:`time_constants`)
     largest |mu| otherwise). sigma = 0 unless G is singular. tau_min = min 1/|s| over the finite
     nonzero s. Dense (``scipy.linalg.eigvals`` of M) up to :data:`DENSE_EIG_MAX_UNKNOWNS`
     unknowns, above it ARPACK on the operator M^-1 (shift-invert at 0), applied by one sparse
-    solve of the bordered system [[G + sigma C, -E], [S, 0]].
+    solve of the bordered system [[G + sigma C, -E], [S, 0]]. tau_min is reported, never used for
+    the step: when it cannot be computed (ARPACK, or G + sigma C singular for every shift) the
+    start step, the acceptance and rule D go on with tau_min = nan and a warning (E-M8).
 
 Acceptance by halving (:func:`accept_transient`)
     The run at h and the run at h/2 of the same circuit are compared at the common samples (every
@@ -68,8 +74,12 @@ Ringing (:func:`ringing_scan`)
     difference with both differences above the solver's resolution of a node voltage (twice
     ``transient.NEWTON_UPDATE_TOL_V``); more than MAX_FLIP_RUN = 4 consecutive flips is sustained
     alternation (an isolated disturbance flips at most twice in a row; the trapezoidal response of
-    a mode with h/tau > 2 flips at every step). Detected in the accepted run: one more halving;
-    still detected then (or at the budget): a warning naming the node and the time.
+    a mode with h/tau > 2 flips at every step). Detected in the accepted run with an amplitude at
+    or above the floor, :data:`RINGING_FLOOR_SHARE` (0.1) of the error target (0.1 x
+    ``waveform_error_pct_of_swing`` % of the swing, Step C queued ruling): one more halving; still
+    detected then (or at the budget): a warning naming the node and the time. Below the floor
+    (an alternation a tenth of what the estimate may already carry) it is reported (``ringing``,
+    an assumption) and never costs a halving; the same floor holds in rule D's reused run.
 
 Budget (:class:`RunBudget`)
     A pair (with its third run) is run only when its grid steps and its memory, estimated before
@@ -103,7 +113,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 import numpy as np
 import scipy.linalg as sla
 import scipy.sparse as sp
-from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigs, splu
+from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, LinearOperator, eigs, splu
 
 from coppernicus.engine.si import mtl as _mtl
 from coppernicus.engine.si import tline
@@ -123,6 +133,8 @@ from coppernicus.engine.si.circuit import (
 from coppernicus.engine.solve import Cancelled
 
 RISE_FRACTION = 20                     # rule B: h0 <= t_r / 20
+RINGING_FLOOR_SHARE = 0.1              # queued ruling: an alternation below 0.1 of the error target is
+                                       # reported, never halved
 EDGE_10_90_OF_0_100 = 0.8              # a linear edge's 10-90 % time is 0.8 of its 0-100 % time
 RAMP_20_80_OF_0_100 = 0.6              # ... and its 20-80 % time 0.6 of it
 WAVEFORM_ERROR_PCT_OF_SWING = 1.0      # A3's default target
@@ -270,6 +282,8 @@ class AcceptedTransient:
     target_pct_of_swing: float = WAVEFORM_ERROR_PCT_OF_SWING
     runs: Tuple[RunRecord, ...] = ()
     reused: bool = False
+    # the ringing floor, V: an alternation below it is reported, never halved (RINGING_FLOOR_SHARE)
+    ringing_floor_v: float = math.nan
 
 
 # ------------------------------------------------------------------------- edges and swings
@@ -283,12 +297,17 @@ def rise_0_100_s(edge_10_90_s: float) -> float:
     return t / EDGE_10_90_OF_0_100
 
 
-def ibis_rise_0_100_s(model, corners: Sequence[str] = ("typ",)) -> Tuple[float, str]:
+def ibis_rise_0_100_s(model, corners: Sequence[str] = ("typ", "min", "max")) -> Tuple[float, str]:
     """An IBIS driver's 0-100 % edge for the start step: the fastest 20-80 % time over the used
-    ``corners`` and both edges, from [Ramp] (dV/dt_r, dV/dt_f: dt is the 20-80 % time), or, for a
-    corner [Ramp] lacks, from the V-T tables (each table's 20-80 % crossings of its own first to
-    last value), divided by 0.6 (a linear edge's 20-80 % share). Returns (t_r_s, the note to
-    declare)."""
+    ``corners`` (default every corner, D9; Step C ruling E-M2) and both edges, from [Ramp] (dV/dt_r,
+    dV/dt_f: dt is the 20-80 % time), or, for a corner [Ramp] lacks, from that edge's full-swing
+    V-T table: the rising table whose fixture voltage is nearest the pull-down reference
+    ([Pulldown Reference], else 0 V), the falling one nearest the pull-up reference ([Pullup
+    Reference], else [Voltage Range]), the quantity [Ramp] gives (Step C review E-M2: on the
+    synthetic file the rising typ table into 0 V equals [Ramp] dV/dt_r); its 20-80 % crossings of its
+    own first to last value. Where no reference is known, every table of the edge is taken and the
+    fastest kept (conservative, said). Divided by 0.6 (a linear edge's 20-80 % share). Returns
+    (t_r_s, the note to declare)."""
     found: List[Tuple[float, str]] = []
     for corner in corners:
         if corner not in ("typ", "min", "max"):
@@ -298,11 +317,7 @@ def ibis_rise_0_100_s(model, corners: Sequence[str] = ("typ",)) -> Tuple[float, 
             if ramp is not None and ramp.dt_s > 0:
                 found.append((float(ramp.dt_s), f"[Ramp] dV/dt_{edge} {corner}"))
                 continue
-            for w in (model.rising_waveforms if edge == "r" else model.falling_waveforms):
-                dt = _crossing_20_80_s(np.asarray(w.time_s, dtype=float),
-                                       np.asarray(getattr(w, f"v_{corner}_v"), dtype=float))
-                if dt is not None:
-                    found.append((dt, f"{w.edge} V-T table {corner} (line {w.line})"))
+            found += _full_swing_tables(model, edge, corner)
     if not found:
         raise ValueError(f"model {getattr(model, 'name', '?')!r}: no [Ramp] or V-T table gives a 20-80 % "
                          f"time for corner(s) {', '.join(corners)}")
@@ -310,6 +325,69 @@ def ibis_rise_0_100_s(model, corners: Sequence[str] = ("typ",)) -> Tuple[float, 
     t_r = dt / RAMP_20_80_OF_0_100
     return t_r, (f"rise time t_r = {t_r:.6g} s: the fastest 20-80 % time of the used corner(s) "
                  f"({dt:.6g} s, {where}) / 0.6, the 0-100 % time of a linear edge")
+
+
+def _corner(c, corner: str) -> Optional[float]:
+    """A ``Corners`` value at ``corner`` (NA: typ), None when absent."""
+    if c is None:
+        return None
+    v = getattr(c, corner)
+    return float(v) if v is not None else (None if c.typ is None else float(c.typ))
+
+
+def _full_swing_tables(model, edge: str, corner: str) -> List[Tuple[float, str]]:
+    """(20-80 % time, note) of ``edge``'s ("r" | "f") full-swing V-T table at ``corner``: the table
+    whose fixture voltage is nearest the pull-down reference (rising) or the pull-up reference
+    (falling); every table of the edge when the reference is not known (said)."""
+    tables = model.rising_waveforms if edge == "r" else model.falling_waveforms
+    if edge == "r":
+        ref = _corner(getattr(model, "pulldown_reference_v", None), corner)
+        ref = 0.0 if ref is None else ref
+        what = "pull-down reference"
+    else:
+        ref = _corner(getattr(model, "pullup_reference_v", None), corner)
+        ref = _corner(getattr(model, "voltage_range_v", None), corner) if ref is None else ref
+        what = "pull-up reference"
+    timed = []
+    for w in tables:
+        dt = _crossing_20_80_s(np.asarray(w.time_s, dtype=float),
+                               np.asarray(getattr(w, f"v_{corner}_v"), dtype=float))
+        if dt is None:
+            continue
+        fixture = getattr(w, f"v_fixture_{corner}_v", None) if corner != "typ" else None
+        fixture = w.v_fixture_v if fixture is None else fixture
+        timed.append((dt, w, fixture))
+    if not timed:
+        return []
+    if ref is None or any(f is None for _, _, f in timed):
+        return [(dt, f"{w.edge} V-T table {corner} (line {w.line}; no {what} or fixture voltage known, so "
+                     "every table of the edge was taken, the fastest kept: conservative)")
+                for dt, w, _ in timed]
+    dt, w, fixture = min(timed, key=lambda x: (abs(x[2] - ref), x[0]))
+    return [(dt, f"{w.edge} V-T table {corner} (line {w.line}, the full-swing table: fixture {fixture:g} V "
+                 f"at the {what} {ref:g} V, the quantity [Ramp] gives)")]
+
+
+def shortest_rise_0_100_s(edges) -> Tuple[float, str]:
+    """A channel's t_r (0-100 %) for the builder's merge decisions and the start step: the SHORTEST
+    of the declared edges (Step C ruling E-I2, conservative): ``edges`` maps a name (the stimulus,
+    each driver) to its 0-100 % edge in s, None for one that declares none (skipped). Returns
+    (t_r_s, the note naming which edge set it and every edge considered). Raises ValueError when no
+    edge is given or one is not finite and > 0."""
+    given = []
+    for name, value in dict(edges).items():
+        if value is None:
+            continue
+        t = float(value)
+        if not (math.isfinite(t) and t > 0):
+            raise ValueError(f"the edge of {name} must be finite and > 0 s, got {value!r}")
+        given.append((t, str(name)))
+    if not given:
+        raise ValueError("no edge given: the stimulus or a driver must declare its 0-100 % edge")
+    t_r, name = min(given)
+    listed = ", ".join(f"{n} {t:.6g} s" for t, n in given)
+    return t_r, (f"t_r = {t_r:.6g} s (0-100 %): the shortest declared edge, {name}'s, among {listed} "
+                 "(conservative: the step and merge rules follow the fastest edge)")
 
 
 def _crossing_20_80_s(t: np.ndarray, v: np.ndarray) -> Optional[float]:
@@ -364,7 +442,7 @@ def start_step(circuit: Circuit, t_r_s: float, factor: float = 1.0) -> StartStep
         name, d = min(delays, key=lambda x: x[1])
         if d < h0:
             h0, limiting = d, f"{name} (delay {d:.6g} s, the shortest)"
-    return StartStep(h0 * f, time_constants(circuit).tau_min_s, limiting)
+    return StartStep(h0 * f, _time_constants_or_nan(circuit).tau_min_s, limiting)
 
 
 # --------------------------------------------------------------------------- time constants
@@ -448,6 +526,25 @@ def time_constants(circuit: Circuit, *, dense_max_unknowns: int = DENSE_EIG_MAX_
     out = TimeConstants(tau, method, n, m, tuple(assumptions), tuple(warnings))
     _remember(circuit, out, dense_max_unknowns)
     return out
+
+
+def _time_constants_or_nan(circuit: Circuit) -> TimeConstants:
+    """:func:`time_constants`, or tau_min = nan with a warning when it cannot be computed (E-M8):
+    tau_min is reported, never used for the step, so its failure blocks nothing."""
+    try:
+        return time_constants(circuit)
+    except (tr.CircuitError, ArpackError, np.linalg.LinAlgError) as exc:
+        return TimeConstants(math.nan, "failed", 0, 0, (), (
+            f"tau_min could not be computed ({exc}); reported as nan, it does not set the step (rule B): "
+            "the h vs h/2 acceptance stands",))
+
+
+def _tau_note(tau: float, h: float) -> str:
+    if math.isnan(tau):
+        return "tau_min: not computed (see the warnings); it does not set the step (rule B)"
+    if math.isfinite(tau) and tau > 0:
+        return f"tau_min = {tau:.6g} s (h/tau_min = {h / tau:.3g}): reported, not used for the step (rule B)"
+    return "tau_min: no time constant (no capacitor or inductor)"
 
 
 def _remember(circuit: Circuit, out: TimeConstants, dense_max_unknowns: int) -> None:
@@ -744,7 +841,8 @@ def reuse_transient(circuit: Circuit, accepted: AcceptedTransient, start_step_s:
                              f"({est.steps} steps, {est.memory_bytes} bytes)", est)
     res = runner.run(h_acc)
     ring = ringing_scan(res)
-    if ring is not None:
+    floor_v = RINGING_FLOOR_SHARE * pct / 100.0 * swing
+    if ring is not None and ring.amplitude_v >= floor_v:
         out = _accept(runner, h_acc, swing, pct, budget, first=res)
         runner.finish()
         return replace(out, warnings=out.warnings + (
@@ -753,17 +851,19 @@ def reuse_transient(circuit: Circuit, accepted: AcceptedTransient, start_step_s:
     runner.finish()
     bound_v, bound_col, bound_t = interpolation_bound(res.line_waves)
     error_v = max(float(accepted.error_v), bound_v)
-    tau = time_constants(circuit).tau_min_s
+    taus = _time_constants_or_nan(circuit)
+    tau = taus.tau_min_s
     assumptions = (
         f"rule D: the step {h_acc:.6g} s accepted at the first corner reused (one run, no halving); the "
         f"error is the first corner's estimate ({accepted.error_v:.4g} V, "
         f"{accepted.error_pct_of_swing:.3g} % "
         f"of its swing) with this run's own line-interpolation bound ({bound_v:.4g} V) included",
-        f"tau_min = {tau:.6g} s (h/tau_min = {h_acc / tau:.3g}): reported, not used for the step (rule B)"
-        if math.isfinite(tau) and tau > 0 else "tau_min: no time constant (no capacitor or inductor)")
+        _tau_note(tau, h_acc))
+    if ring is not None:
+        assumptions += (_below_floor_note(ring, floor_v, pct, h_acc),)
     pct_own = 100.0 * error_v / swing
     within = accepted.within_target and pct_own <= pct
-    warnings: Tuple[str, ...] = ()
+    warnings: Tuple[str, ...] = tuple(taus.warnings)
     if not accepted.within_target:
         warnings += (f"waveform error target not reached at the first corner "
                      f"({accepted.error_pct_of_swing:.3g} % "
@@ -775,10 +875,17 @@ def reuse_transient(circuit: Circuit, accepted: AcceptedTransient, start_step_s:
     return AcceptedTransient(
         result=res, step_s=h_acc, error_v=error_v, error_pct_of_swing=pct_own,
         within_target=within, halvings=0,
-        interpolation_bound_v=bound_v, third_run=None, ringing=None,
+        interpolation_bound_v=bound_v, third_run=None, ringing=ring,
         estimate=RunEstimate(runner.steps_done, est.memory_bytes, runner.seconds), assumptions=assumptions,
         warnings=warnings, difference_v=float(accepted.difference_v), tau_min_s=tau,
-        swing_v=swing, target_pct_of_swing=pct, runs=tuple(runner.records), reused=True)
+        swing_v=swing, target_pct_of_swing=pct, runs=tuple(runner.records), reused=True,
+        ringing_floor_v=floor_v)
+
+
+def _below_floor_note(ring: Ringing, floor_v: float, pct: float, h: float) -> str:
+    return (f"ringing below the floor: alternation at {ring.node!r} from {ring.time_s:.6g} s ({ring.flips} "
+            f"flips, amplitude {ring.amplitude_v:.3g} V) in the run at h = {h:.6g} s, below the floor "
+            f"{floor_v:.3g} V (0.1 of the {pct:g} % target): reported, no halving")
 
 
 def _check(start_step_s, stop_s, swing_v, pct) -> Tuple[float, float, float]:
@@ -869,9 +976,10 @@ def _difference(a: tr.TransientResult, b: tr.TransientResult, every_a: int,
 def _accept(runner: _Runner, h0: float, swing: float, pct: float, budget: RunBudget,
             first: Optional[tr.TransientResult]) -> AcceptedTransient:
     circuit = runner.circuit
-    taus = time_constants(circuit)
+    taus = _time_constants_or_nan(circuit)
     delays = [d for _, d in line_delays(circuit)]
     target_v = pct / 100.0 * swing
+    floor_v = RINGING_FLOOR_SHARE * target_v
 
     def blind(h: float) -> bool:
         return bool(delays) and all(tline.multiple_of(d, h) for d in delays)
@@ -919,7 +1027,7 @@ def _accept(runner: _Runner, h0: float, swing: float, pct: float, budget: RunBud
         if estimate_v <= target_v:
             ring = ringing_scan(coarse)
             nxt = pair_estimate(h / 2)
-            if ring is not None and not ring_extra and budget.allows(nxt):
+            if ring is not None and ring.amplitude_v >= floor_v and not ring_extra and budget.allows(nxt):
                 ring_extra = True
                 assumptions.append(f"ringing found at h = {h:.6g} s ({ring.node!r} at {ring.time_s:.6g} s, "
                                    f"{ring.flips} flips, {ring.amplitude_v:.3g} V): one more halving")
@@ -941,7 +1049,9 @@ def _accept(runner: _Runner, h0: float, swing: float, pct: float, budget: RunBud
             break
         peak_mem = max(peak_mem, nxt.memory_bytes)
         coarse, h, halvings = fine, h / 2, halvings + 1
-    if ring is not None:
+    if ring is not None and ring.amplitude_v < floor_v:
+        assumptions.append(_below_floor_note(ring, floor_v, pct, h))
+    elif ring is not None:
         warnings.append(f"ringing: sustained alternation at {ring.node!r} from {ring.time_s:.6g} s "
                         f"({ring.flips} consecutive sign flips of the step-to-step change, amplitude "
                         f"{ring.amplitude_v:.3g} V) in the accepted run at h = {h:.6g} s"
@@ -958,8 +1068,7 @@ def _accept(runner: _Runner, h0: float, swing: float, pct: float, budget: RunBud
         f"the lines' linear-interpolation bound dt^2 |w''| / 8 from the recorded waves ({bound_v:.4g} V"
         + (f", {bound_col} at t = {bound_t:.6g} s" if bound_col else "") + ")"
         + (f" and the third run's difference ({third.difference_v:.4g} V)" if third is not None else ""),
-        f"tau_min = {tau:.6g} s (h/tau_min = {h / tau:.3g}): reported, not used for the step (rule B)"
-        if math.isfinite(tau) and tau > 0 else "tau_min: no time constant (no capacitor or inductor)",
+        _tau_note(tau, h),
     ] + assumptions
     if third is not None:
         assumptions.append(
@@ -973,13 +1082,13 @@ def _accept(runner: _Runner, h0: float, swing: float, pct: float, budget: RunBud
         within_target=within, halvings=halvings, interpolation_bound_v=bound_v, third_run=third, ringing=ring,
         estimate=RunEstimate(runner.steps_done, peak_mem, runner.seconds), assumptions=tuple(assumptions),
         warnings=tuple(warnings), difference_v=diff_v, tau_min_s=tau, swing_v=swing, target_pct_of_swing=pct,
-        runs=tuple(runner.records), reused=False)
+        runs=tuple(runner.records), reused=False, ringing_floor_v=floor_v)
 
 
 __all__ = [
     "AcceptedTransient", "BudgetExceeded", "Ringing", "RunBudget", "RunEstimate", "RunRecord", "StartStep",
     "ThirdRun", "TimeConstants", "accept_transient", "estimate_run", "first_pair_estimate",
     "ibis_rise_0_100_s", "ibis_swing_v", "interpolation_bound", "line_delays", "reuse_transient",
-    "ringing_scan", "rise_0_100_s", "start_step", "time_constants",
+    "ringing_scan", "rise_0_100_s", "shortest_rise_0_100_s", "start_step", "time_constants",
 ]
 
