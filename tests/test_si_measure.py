@@ -380,6 +380,19 @@ def test_stated_absolute_levels_are_named():
     assert "0.8 V" in m.crossings and "2 V" in m.crossings
 
 
+def test_limit_levels_are_crossed_and_listed_by_name():
+    """Extra named levels (the model's S_overshoot limits) get their crossings listed like the
+    others; a name that clashes with a built-in level is refused."""
+    v = _pwl(T1, RING)
+    m = measure_edge(T1, v, Edge(RISING, 1e-9, 5e-9), v_low_v=0.0, v_high_v=3.3,
+                     limit_levels_v={"S_overshoot_high": 3.5})
+    assert m.level_v["S_overshoot_high"] == 3.5
+    want = [1.0e-9 + 3.5 / 3.6 * 0.2e-9, 1.2e-9 + 0.1 / 1.0 * 0.15e-9]
+    assert [c.time_s for c in m.crossings["S_overshoot_high"]] == pytest.approx(want, rel=REL)
+    with pytest.raises(ValueError):
+        measure_edge(T1, v, Edge(RISING, 1e-9, 5e-9), v_low_v=0.0, v_high_v=3.3, limit_levels_v={"50 %": 1.0})
+
+
 # ---------------------------------------------------------------------------- windows, validation
 
 def test_edge_windows_split_a_run_at_each_edge():

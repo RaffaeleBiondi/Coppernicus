@@ -5,7 +5,7 @@ a JESD8 preset the user chose (name and citation), the user's ``limits`` and thr
 a source an item is not judged: thresholds absent -> levels, crossings, noise margins
 ``not_judged`` (exact reason, D8 refinement: the IBIS 0.8/2.0 V default is never used); delay,
 settling, ringback, rise/fall time without a user limit -> ranked and ``not_judged``.
-[Model Spec] D_overshoot (dynamic) is not judged in 0.6.
+[Model Spec] D_overshoot (dynamic): beyond D fails; between S and D the IBIS 4.2 time rule.
 
 The IBIS citations come from the invented synthetic file ``tests/data/ibis/synthetic_io33.ibs``
 (read, never changed) and from small inline invented fixtures. The waveforms are piecewise-linear
@@ -15,6 +15,8 @@ by construction (exact comparisons on verdict and source fields).
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +24,7 @@ import pytest
 
 from coppernicus.engine.si.ibis.parser import parse_ibis_file, parse_ibis_text
 from coppernicus.engine.si.measure import FALLING, RISING, Edge, measure_edge, pad_to_pad_delay
-from coppernicus.engine.si.verdicts import (
+from coppernicus.si_verdicts import (
     ASSUMPTIONS,
     FAIL,
     LIMIT_KEYS,
@@ -38,6 +40,7 @@ from coppernicus.engine.si.verdicts import (
     ibis_thresholds,
     judge_delay,
     judge_edge,
+    overshoot_levels,
     preset_thresholds,
     ranked,
     resolve_thresholds,
@@ -61,10 +64,11 @@ def _ring(peak_v=3.6, dip_v=2.6, v_high=3.3):
                  (1.65e-9, v_high - 0.05), (1.8e-9, v_high)])
 
 
-def _measure(v, th: Thresholds | None, band=None, edge=EDGE):
+def _measure(v, th: Thresholds | None, band=None, edge=EDGE, lim=None):
     return measure_edge(T1, v, edge, v_low_v=0.0, v_high_v=3.3,
                         vinl_v=None if th is None else th.vinl_v,
-                        vinh_v=None if th is None else th.vinh_v, settle_band_v=band)
+                        vinh_v=None if th is None else th.vinh_v, settle_band_v=band,
+                        limit_levels_v=None if lim is None else overshoot_levels(lim))
 
 
 def _by_item(verdicts):
@@ -94,6 +98,10 @@ C_pkg 0 NA NA
 2  IN_PLAIN rx_plain
 3  IN_HYST rx_hyst
 4  IN_HALF rx_half
+5  IN_FAST rx_fast
+6  IN_NOTIME rx_notime
+7  IN_AREA rx_area
+8  IN_DONLY rx_donly
 [Model] rx_dyn
 Model_type Input
 C_comp 1p NA NA
@@ -133,6 +141,48 @@ C_comp 1p NA NA
 [Model Spec]
 | sub  typ  min  max
 Vinh+  2.0  NA   NA
+[Voltage Range] 3.3 3.0 3.6
+[Model] rx_fast
+Model_type Input
+Vinl = 0.8
+Vinh = 2.0
+C_comp 1p NA NA
+[Model Spec]
+| sub  typ  min  max
+S_overshoot_high 3.8 NA NA
+D_overshoot_high 4.3 NA NA
+D_overshoot_time 10p NA NA
+[Voltage Range] 3.3 3.0 3.6
+[Model] rx_notime
+Model_type Input
+Vinl = 0.8
+Vinh = 2.0
+C_comp 1p NA NA
+[Model Spec]
+| sub  typ  min  max
+S_overshoot_high 3.8 NA NA
+D_overshoot_high 4.3 NA NA
+[Voltage Range] 3.3 3.0 3.6
+[Model] rx_area
+Model_type Input
+Vinl = 0.8
+Vinh = 2.0
+C_comp 1p NA NA
+[Model Spec]
+| sub  typ  min  max
+S_overshoot_high 3.8 NA NA
+D_overshoot_high 4.3 NA NA
+D_overshoot_time 1n NA NA
+D_overshoot_area_h 1e-10 NA NA
+[Voltage Range] 3.3 3.0 3.6
+[Model] rx_donly
+Model_type Input
+Vinl = 0.8
+Vinh = 2.0
+C_comp 1p NA NA
+[Model Spec]
+| sub  typ  min  max
+D_overshoot_high 4.3 NA NA
 [Voltage Range] 3.3 3.0 3.6
 [End]
 """
@@ -357,30 +407,200 @@ def test_delay_limits_judge_50_percent_and_threshold_delays():
                                                         ("delay_threshold_s", NOT_JUDGED)}
 
 
-def test_dynamic_overshoot_is_not_judged_in_0_6(invented, synthetic):
-    """[Model Spec] D_overshoot: a peak within S_overshoot_high passes; between S (3.8 V) and
-    D (4.3 V) the static limit may be exceeded for D_overshoot_time, which 0.6 does not judge:
-    not_judged with the reason (the limit is the static one, so it holds back a pass); without
-    D_overshoot the same peak fails (the synthetic model, S 3.85 V)."""
-    dyn = invented.models["rx_dyn"]
-    th, _ = ibis_thresholds(dyn, file=invented.file, corner="typ")
-    lim = ibis_overshoot_limits(dyn, file=invented.file, corner="typ")
+def _dyn(model, invented, v, edge=EDGE):
+    m = invented.models[model]
+    th, _ = ibis_thresholds(m, file=invented.file, corner="typ")
+    lim = ibis_overshoot_limits(m, file=invented.file, corner="typ")
+    return _by_item(judge_edge(_measure(v, th, edge=edge, lim=lim), probe="R", edge_index=0, thresholds=th,
+                               overshoot_limits=lim))
+
+
+def test_dynamic_overshoot_amplitude_and_time_rule(invented, synthetic):
+    """[Model Spec] D_overshoot (rx_dyn: S 3.8 V, D 4.3 V, D_overshoot_time 1 ns), the IBIS 4.2 rule
+    read from its text and figure: from the first crossing beyond S_overshoot_high the pad may stay
+    beyond it for D_overshoot_time, below D_overshoot_high; after that window it must be back within
+    S. A peak within S passes on S. A peak of 4.0 V is beyond S from 1.19 ns to 1.2214 ns (31.4 ps,
+    exact on the piecewise-linear edge): within D (pass, cites D_overshoot_high) and within
+    D_overshoot_time (pass, cites D_overshoot_time). The same peak against a 10 ps D_overshoot_time
+    fails. A peak beyond D (4.5 V) fails whatever its duration. Without D_overshoot (the synthetic
+    model, S 3.85 V) a 4.0 V peak fails on S."""
+    lim = ibis_overshoot_limits(invented.models["rx_dyn"], file=invented.file, corner="typ")
     assert lim.dynamic_high_v == 4.3 and lim.dynamic_high_source.keyword == "[Model Spec] D_overshoot_high"
-    ok = _by_item(judge_edge(_measure(_ring(peak_v=3.7), th), probe="R", edge_index=0, thresholds=th,
-                             overshoot_limits=lim))
-    assert ok["v_max_v"][0].verdict == PASS
-    mid = _by_item(judge_edge(_measure(_ring(peak_v=4.0), th), probe="R", edge_index=0, thresholds=th,
-                              overshoot_limits=lim))
-    x = mid["v_max_v"][0]
-    assert x.verdict == NOT_JUDGED and x.limit == 3.8 and x.source.keyword == "[Model Spec] S_overshoot_high"
-    assert "not judged in 0.6" in x.reason and "D_overshoot_high" in x.reason
-    assert combine([*ok["levels_reached_v"], x])[0] == NOT_JUDGED
+    assert lim.dynamic_time_s == 1e-9 and lim.dynamic_time_source.keyword == "[Model Spec] D_overshoot_time"
+    ok = _dyn("rx_dyn", invented, _ring(peak_v=3.7))
+    assert [(x.verdict, x.limit, x.source.keyword) for x in ok["v_max_v"]] == \
+        [(PASS, 3.8, "[Model Spec] S_overshoot_high")]
+    assert "overshoot_high_time_s" not in ok
+    mid = _dyn("rx_dyn", invented, _ring(peak_v=4.0))
+    (amp,) = mid["v_max_v"]
+    assert (amp.verdict, amp.limit, amp.source.keyword) == (PASS, 4.3, "[Model Spec] D_overshoot_high")
+    (dur,) = mid["overshoot_high_time_s"]
+    assert (dur.verdict, dur.limit, dur.source.keyword) == (PASS, 1e-9, "[Model Spec] D_overshoot_time")
+    assert dur.value == pytest.approx((1.2 + 0.2 / 1.4 * 0.15 - 1.19) * 1e-9, rel=REL)
+    fast = _dyn("rx_fast", invented, _ring(peak_v=4.0))
+    assert fast["overshoot_high_time_s"][0].verdict == FAIL and fast["v_max_v"][0].verdict == PASS
+    high = _dyn("rx_dyn", invented, _ring(peak_v=4.5))
+    (x,) = high["v_max_v"]
+    assert (x.verdict, x.limit, x.source.keyword) == (FAIL, 4.3, "[Model Spec] D_overshoot_high")
+    assert "whatever its duration" in x.reason
     s = synthetic.models["SYN_LVC33_DRV12"]
     sth, _ = ibis_thresholds(s, file=synthetic.file, corner="typ")
     plain = _by_item(judge_edge(_measure(_ring(peak_v=4.0), sth), probe="R", edge_index=0, thresholds=sth,
                                 overshoot_limits=ibis_overshoot_limits(s, file=synthetic.file, corner="typ")))
     assert plain["v_max_v"][0].verdict == FAIL
-    assert any("D_overshoot" in a and "0.6" in a for a in ASSUMPTIONS)
+    assert any("D_overshoot_time" in a and "IBIS 4.2" in a for a in ASSUMPTIONS)
+
+
+def test_dynamic_overshoot_beyond_s_at_the_window_end(invented):
+    """A pad that stays at 3.9 V (beyond S 3.8 V, within D 4.3 V): at the end of a 4 ns window it has
+    been beyond S for 3.8 ns, more than D_overshoot_time (1 ns): a certain fail, the value a lower
+    bound. In a 0.5 ns window it has been beyond S for only 0.31 ns: not judged, "lengthen the
+    simulation window"."""
+    v = _pwl([(1.0e-9, 0.0), (1.2e-9, 3.9)])
+    long = _dyn("rx_dyn", invented, v)["overshoot_high_time_s"][0]
+    assert long.verdict == FAIL
+    assert long.value == pytest.approx(5e-9 - (1.0 + 3.8 / 3.9 * 0.2) * 1e-9, rel=REL)
+    short = _dyn("rx_dyn", invented, v, edge=Edge(RISING, 1e-9, 1.5e-9))["overshoot_high_time_s"][0]
+    assert short.verdict == NOT_JUDGED and short.limit == 1e-9
+    assert "lengthen the simulation window" in short.reason
+
+
+def test_dynamic_overshoot_not_judged_without_its_time_or_with_later_rules(invented):
+    """D_overshoot_high without D_overshoot_time ("required for dynamic overshoot testing", IBIS
+    4.2), or with D_overshoot_area/ampl (rules of IBIS versions after 4.2, not checked): a peak
+    between S and D is not judged, with the reason; the entry keeps the static limit and source, so
+    it holds back a pass. Measuring without the S levels while a D_overshoot rule applies is an error."""
+    for model, words in (("rx_notime", "D_overshoot_time"), ("rx_area", "D_overshoot_area")):
+        x = _dyn(model, invented, _ring(peak_v=4.0))["v_max_v"][0]
+        want = (NOT_JUDGED, 3.8, "[Model Spec] S_overshoot_high")
+        assert (x.verdict, x.limit, x.source.keyword) == want, model
+        assert words in x.reason, model
+        assert combine([x])[0] == NOT_JUDGED
+    m = invented.models["rx_dyn"]
+    th, _ = ibis_thresholds(m, file=invented.file, corner="typ")
+    with pytest.raises(ValueError):
+        judge_edge(_measure(_ring(peak_v=4.0), th), probe="R", edge_index=0, thresholds=th,
+                   overshoot_limits=ibis_overshoot_limits(m, file=invented.file, corner="typ"))
+
+
+def test_dynamic_overshoot_window_opens_once_at_the_first_crossing(invented):
+    """The IBIS 4.2 figure's failing case: after D_overshoot_time, counted from the FIRST crossing
+    beyond S, a later excursion beyond S fails even when each excursion alone is short. rx_dyn
+    (1 ns): beyond S 1.19-1.2214 ns, then again 2.4833-2.5167 ns: 1.3267 ns from the first crossing
+    to the last return -> fail."""
+    v = _pwl([(1.0e-9, 0.0), (1.2e-9, 4.0), (1.35e-9, 2.6), (2.4e-9, 3.3), (2.5e-9, 3.9), (2.6e-9, 3.3),
+              (3.0e-9, 3.3)])
+    (x,) = _dyn("rx_dyn", invented, v)["overshoot_high_time_s"]
+    assert x.verdict == FAIL
+    assert x.value == pytest.approx((2.5 + 0.1 / 0.6 * 0.1 - 1.19) * 1e-9, rel=REL)
+
+
+def test_dynamic_overshoot_already_beyond_at_the_window_start(invented):
+    """A window that starts while the pad is beyond S (an excursion begun before it): the time from
+    the window's start is a lower bound: beyond D_overshoot_time (rx_fast, 10 ps; here 21.4 ps) it
+    fails; within it (rx_dyn, 1 ns) not judged, "began before this edge's window"."""
+    late = Edge(RISING, 1.2e-9, 5e-9)
+    fast = _dyn("rx_fast", invented, _ring(peak_v=4.0), edge=late)["overshoot_high_time_s"][0]
+    assert fast.verdict == FAIL and fast.value == pytest.approx(0.2 / 1.4 * 0.15e-9, rel=REL)
+    slow = _dyn("rx_dyn", invented, _ring(peak_v=4.0), edge=late)["overshoot_high_time_s"][0]
+    assert slow.verdict == NOT_JUDGED and slow.limit == 1e-9
+    assert "began before this edge's window" in slow.reason
+
+
+def test_beyond_d_fails_first_whatever_else_the_model_gives(invented):
+    """Ruling: a peak beyond D_overshoot_high fails whatever its duration, also without
+    D_overshoot_time, with later-version rules, or without S_overshoot_high (which IBIS 4.2 needs to
+    test beyond the static limit: within D such a peak is not judged, citing D)."""
+    for model in ("rx_notime", "rx_area", "rx_donly"):
+        (x,) = _dyn(model, invented, _ring(peak_v=4.5))["v_max_v"]
+        assert (x.verdict, x.limit, x.source.keyword) == (FAIL, 4.3, "[Model Spec] D_overshoot_high"), model
+    (y,) = _dyn("rx_donly", invented, _ring(peak_v=4.0))["v_max_v"]
+    assert (y.verdict, y.limit, y.source.keyword) == (NOT_JUDGED, 4.3, "[Model Spec] D_overshoot_high")
+    assert "S_overshoot_high" in y.reason
+
+
+def test_dynamic_overshoot_low_side_mirrors(invented):
+    """Falling edge on rx_dyn (S_overshoot_low -0.5 V, D_overshoot_low -1.0 V, 1 ns): a dip to
+    -0.7 V is beyond S from 1.19 ns to 1.225 ns: within D and within D_overshoot_time (pass, kind
+    "min"); a dip to -1.2 V fails on D_overshoot_low."""
+    fall = Edge(FALLING, 1e-9, 5e-9)
+
+    def dip(v_min):
+        return _pwl([(1.0e-9, 3.3), (1.2e-9, v_min), (1.35e-9, 0.5), (1.6e-9, 0.0)])
+
+    def got(v_min):
+        return _dyn("rx_dyn", invented, dip(v_min), edge=fall)
+
+    ok = got(-0.7)
+    (amp,) = ok["v_min_v"]
+    assert (amp.verdict, amp.limit, amp.limit_kind, amp.source.keyword) == \
+        (PASS, -1.0, "min", "[Model Spec] D_overshoot_low")
+    (dur,) = ok["overshoot_low_time_s"]
+    assert dur.verdict == PASS and dur.source.keyword == "[Model Spec] D_overshoot_time"
+    assert dur.value == pytest.approx((1.2 + 0.2 / 1.2 * 0.15 - 1.19) * 1e-9, rel=REL)
+    (bad,) = got(-1.2)["v_min_v"]
+    assert (bad.verdict, bad.limit, bad.source.keyword) == (FAIL, -1.0, "[Model Spec] D_overshoot_low")
+
+
+def test_levels_reached_fails_when_settled_below_and_is_not_judged_unsettled():
+    """VIH not reached: settled below it by the window's end -> fail; still moving at the window's
+    end -> not judged with the hint "lengthen the simulation window" (the limit and source kept, so
+    it holds back a pass). Mirrored on a falling edge (VIL)."""
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    low = _pwl([(1.0e-9, 0.0), (1.2e-9, 1.9)])
+    (x,) = _by_item(judge_edge(_measure(low, th), probe="R", edge_index=0, thresholds=th))["levels_reached_v"]
+    assert (x.verdict, x.limit, x.source.key) == (FAIL, 2.0, "thresholds.vinh_v") and "settled" in x.reason
+    slow = _pwl([(1.0e-9, 0.0), (5.0e-9, 1.9)])
+    meas = _measure(slow, th)
+    assert meas.settled is False
+    (y,) = _by_item(judge_edge(meas, probe="R", edge_index=0, thresholds=th))["levels_reached_v"]
+    assert (y.verdict, y.limit) == (NOT_JUDGED, 2.0) and "lengthen the simulation window" in y.reason
+    assert combine([y])[0] == NOT_JUDGED
+    fall = 3.3 - _pwl([(1.0e-9, 0.0), (1.2e-9, 1.9)])           # settles at 1.4 V, VIL 0.8 V
+    mf = measure_edge(T1, fall, Edge(FALLING, 1e-9, 5e-9), v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
+    (z,) = _by_item(judge_edge(mf, probe="R", edge_index=1, thresholds=th))["levels_reached_v"]
+    assert (z.verdict, z.limit, z.limit_kind) == (FAIL, 0.8, "max")
+
+
+def test_settling_is_judged_only_with_the_users_settling_time():
+    """The default band (5 % of the swing) serves the measurement only: without limits.settling_time_s
+    the settling time is ranked and not judged, with the default band or with the user's band alone
+    (D8); with settling_time_s it is judged."""
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    for band, limits, words in ((None, None, "default: 5 % of the stated swing"),
+                                (0.1, {"settling_band_v": 0.1}, "settling_band_v (user)")):
+        got = _by_item(judge_edge(_measure(_ring(), th, band=band), probe="R", edge_index=0, thresholds=th,
+                                  limits=limits))
+        (x,) = got["settling_time_s"]
+        assert (x.verdict, x.limit, x.source) == (NOT_JUDGED, None, None) and words in x.reason
+    judged = _by_item(judge_edge(_measure(_ring(), th, band=0.1), probe="R", edge_index=0, thresholds=th,
+                                 limits={"settling_band_v": 0.1, "settling_time_s": 1e-9}))
+    assert judged["settling_time_s"][0].verdict == PASS
+
+
+def test_si_verdicts_lives_above_the_engine_and_never_loads_kipi():
+    """signal_integrity.py imports these rules: importing them (in a fresh interpreter) loads
+    neither kipi nor coppernicus.engine (spec A1: no engine there)."""
+    import coppernicus.si_verdicts as here
+    code = ("import sys, coppernicus.si_verdicts as v; "
+            "print(v.__file__); "
+            "print(any(m == 'kipi' or m.startswith('kipi.') for m in sys.modules), "
+            "any(m == 'coppernicus.engine' or m.startswith('coppernicus.engine.') for m in sys.modules))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                         timeout=120).stdout.splitlines()
+    assert out[0] == here.__file__                  # the same checkout's module
+    assert out[1].split() == ["False", "False"]
+
+
+def test_assumptions_state_the_accepted_choices():
+    """Each choice the coordinator accepted is stated in the assumptions returned with the results."""
+    from coppernicus.engine.si import measure
+    text = " ".join(ASSUMPTIONS) + " " + " ".join(measure.ASSUMPTIONS)
+    for words in ("first peak that follows the first VIH crossing", "as long as it took to enter it",
+                  "5 % of the stated swing", "measurement only", "replace the model's IBIS Vinh/Vinl",
+                  "delay_max_s judges the 50 % delay and the last threshold crossing",
+                  "value and limit carry no unit"):
+        assert words in text, words
 
 
 def test_entered_thresholds_replace_the_ibis_ones_with_a_note(synthetic):
@@ -482,3 +702,46 @@ def test_verdict_dict_shape_and_units():
     assert d["verdict"] == PASS and d["limit"] == 0.5
     units = ("_v", "_s", "_crossings")
     assert all(x.item.endswith(units) for x in got)
+
+
+# ---------------------------------------------------------------------------- signal_integrity glue
+
+def test_corner_and_solve_verdict_blocks_of_the_solve_document():
+    """signal_integrity's glue (A1: verdicts there, no engine): one corner's block holds every entry
+    as a dict with its source, the ranked measurements worst first, the corner's verdict and note
+    (si_verdicts.combine); the channel's verdict over corners lists the failed entries and the not
+    judged ones that are not merely ranked, each with its corner, as extraction_verdict does."""
+    from coppernicus.signal_integrity import SOLVE_NOTE, corner_verdicts, solve_verdict
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    good = judge_edge(_measure(_ring(), th), probe="R", edge_index=0, thresholds=th,
+                      limits={"overshoot_v": 0.5})
+    low = judge_edge(_measure(_pwl([(1.0e-9, 0.0), (1.2e-9, 1.9)]), th), probe="R", edge_index=0,
+                     thresholds=th, limits={"overshoot_v": 0.5})
+    block = corner_verdicts(good)
+    assert (block["verdict"], block["verdict_note"]) == combine(good)
+    assert block["verdicts"] == [v.to_dict() for v in good]
+    assert block["ranked"] == [v.to_dict() for v in ranked(good)]
+    over = next(d for d in block["verdicts"] if d["item"] == "overshoot_v")
+    assert over["source"] == {"kind": "user", "key": "limits.overshoot_v", "text": "user limits.overshoot_v"}
+    assert {"item", "value", "limit", "source", "verdict"} <= set(over)
+
+    verdict, note, failed, not_judged = solve_verdict({"typ": good, "min": low})
+    assert (verdict, note) == ("fail", SOLVE_NOTE)
+    assert [(f["corner"], f["item"]) for f in failed] == [("min", "levels_reached_v"),
+                                                          ("min", "noise_margin_v")]
+    ranked_ids = {id(v) for v in ranked(good)} | {id(v) for v in ranked(low)}
+    want = [(c, v.item) for c, vs in (("typ", good), ("min", low)) for v in vs
+            if v.verdict == NOT_JUDGED and id(v) not in ranked_ids]
+    assert [(n["corner"], n["item"]) for n in not_judged] == want
+    assert solve_verdict({"typ": good})[0] == combine(good)[0] == PASS
+    assert solve_verdict({})[0] == NOT_JUDGED
+
+
+def test_signal_integrity_never_loads_the_engine():
+    """Spec A1: signal_integrity.py (with the verdict glue) imports neither coppernicus.engine nor kipi."""
+    code = ("import sys, coppernicus.signal_integrity; "
+            "print(any(m == 'kipi' or m.startswith('kipi.') for m in sys.modules), "
+            "any(m == 'coppernicus.engine' or m.startswith('coppernicus.engine.') for m in sys.modules))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                         timeout=120).stdout.split()
+    assert out == ["False", "False"]
