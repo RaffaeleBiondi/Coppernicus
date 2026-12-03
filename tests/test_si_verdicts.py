@@ -702,3 +702,46 @@ def test_verdict_dict_shape_and_units():
     assert d["verdict"] == PASS and d["limit"] == 0.5
     units = ("_v", "_s", "_crossings")
     assert all(x.item.endswith(units) for x in got)
+
+
+# ---------------------------------------------------------------------------- signal_integrity glue
+
+def test_corner_and_solve_verdict_blocks_of_the_solve_document():
+    """signal_integrity's glue (A1: verdicts there, no engine): one corner's block holds every entry
+    as a dict with its source, the ranked measurements worst first, the corner's verdict and note
+    (si_verdicts.combine); the channel's verdict over corners lists the failed entries and the not
+    judged ones that are not merely ranked, each with its corner, as extraction_verdict does."""
+    from coppernicus.signal_integrity import SOLVE_NOTE, corner_verdicts, solve_verdict
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    good = judge_edge(_measure(_ring(), th), probe="R", edge_index=0, thresholds=th,
+                      limits={"overshoot_v": 0.5})
+    low = judge_edge(_measure(_pwl([(1.0e-9, 0.0), (1.2e-9, 1.9)]), th), probe="R", edge_index=0,
+                     thresholds=th, limits={"overshoot_v": 0.5})
+    block = corner_verdicts(good)
+    assert (block["verdict"], block["verdict_note"]) == combine(good)
+    assert block["verdicts"] == [v.to_dict() for v in good]
+    assert block["ranked"] == [v.to_dict() for v in ranked(good)]
+    over = next(d for d in block["verdicts"] if d["item"] == "overshoot_v")
+    assert over["source"] == {"kind": "user", "key": "limits.overshoot_v", "text": "user limits.overshoot_v"}
+    assert {"item", "value", "limit", "source", "verdict"} <= set(over)
+
+    verdict, note, failed, not_judged = solve_verdict({"typ": good, "min": low})
+    assert (verdict, note) == ("fail", SOLVE_NOTE)
+    assert [(f["corner"], f["item"]) for f in failed] == [("min", "levels_reached_v"),
+                                                          ("min", "noise_margin_v")]
+    ranked_ids = {id(v) for v in ranked(good)} | {id(v) for v in ranked(low)}
+    want = [(c, v.item) for c, vs in (("typ", good), ("min", low)) for v in vs
+            if v.verdict == NOT_JUDGED and id(v) not in ranked_ids]
+    assert [(n["corner"], n["item"]) for n in not_judged] == want
+    assert solve_verdict({"typ": good})[0] == combine(good)[0] == PASS
+    assert solve_verdict({})[0] == NOT_JUDGED
+
+
+def test_signal_integrity_never_loads_the_engine():
+    """Spec A1: signal_integrity.py (with the verdict glue) imports neither coppernicus.engine nor kipi."""
+    code = ("import sys, coppernicus.signal_integrity; "
+            "print(any(m == 'kipi' or m.startswith('kipi.') for m in sys.modules), "
+            "any(m == 'coppernicus.engine' or m.startswith('coppernicus.engine.') for m in sys.modules))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                         timeout=120).stdout.split()
+    assert out == ["False", "False"]

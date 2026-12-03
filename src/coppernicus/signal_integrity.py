@@ -26,6 +26,11 @@ timing or waveform limit is judged in M1.
 A route places the legs of the driver-to-receiver path end to end; a series part is a zero-length
 marker between two legs (its own length and parasitics are not in the line); a branch point's
 discontinuity, found at the end of the leg into it and at the start of each leg out, is one marker.
+
+Solve verdicts (M2, Task 2.5, spec D8): :func:`corner_verdicts` and :func:`solve_verdict` put the
+entries of ``coppernicus.si_verdicts`` (the rules; above the engine, like this module) into the
+``si solve`` document: per corner every entry with its source, the ranked measurements and the
+corner's verdict; over the corners the channel's verdict, the failed and the not judged entries.
 """
 
 from __future__ import annotations
@@ -46,6 +51,7 @@ from coppernicus.results import (
     SiRoute,
     SiSegment,
 )
+from coppernicus.si_verdicts import FAIL, Verdict, combine, ranked
 
 WITHIN, SHORT, ABOVE, NOT_JUDGED = "within", "short", "above", "not_judged"
 CLASSES = (WITHIN, SHORT, ABOVE, NOT_JUDGED)
@@ -328,6 +334,42 @@ def si_summary(result: SiExtractionResult, files: Dict[str, Tuple[str, str]]) ->
         "estimate": {"channels": [dict(ch.estimate, channel=ch.name) for ch in result.channels]},
         "stats": dict(result.stats),
     }
+
+
+# ---------------------------------------------------------------------- solve verdicts (D8)
+
+SOLVE_NOTE = ("Judged (D8): only against the receiver model's IBIS Vinh/Vinl and [Model Spec] overshoot "
+              "limits, a JESD8 preset the user chose, or the user's thresholds and limits; every judged item "
+              "cites its source. Without a limit an item is ranked and not judged.")
+
+
+def corner_verdicts(entries: Sequence[Verdict]) -> Dict[str, Any]:
+    """One corner's verdict block of the ``si solve`` document (rules: ``coppernicus.si_verdicts``):
+    ``verdicts``, every entry as {item, probe, edge, edge_index, value, limit, limit_kind, source,
+    verdict, reason} (the unit in the item's name); ``ranked``, the measurements nothing judges, worst
+    first; ``verdict`` and ``verdict_note`` (fail > not_judged with a limit > pass > not_judged)."""
+    verdict, note = combine(entries)
+    return {"verdict": verdict, "verdict_note": note, "verdicts": [v.to_dict() for v in entries],
+            "ranked": [v.to_dict() for v in ranked(entries)]}
+
+
+def solve_verdict(corners: Dict[str, Sequence[Verdict]]) -> Tuple[str, str, List[Dict[str, Any]],
+                                                                  List[Dict[str, Any]]]:
+    """The channel's verdict over its corners (as :func:`extraction_verdict`): (verdict, note, failed,
+    not_judged); each listed entry carries its ``corner``. ``not_judged``: the entries not judged that
+    are not merely ranked (a limit held back, or nothing measured, or no thresholds)."""
+    entries = [v for vs in corners.values() for v in vs]
+    verdict, _ = combine(entries)
+    failed: List[Dict[str, Any]] = []
+    not_judged: List[Dict[str, Any]] = []
+    for corner, vs in corners.items():
+        merely_ranked = {id(v) for v in ranked(vs)}
+        for v in vs:
+            if v.verdict == FAIL:
+                failed.append({"corner": corner, **v.to_dict()})
+            elif v.verdict == NOT_JUDGED and id(v) not in merely_ranked:
+                not_judged.append({"corner": corner, **v.to_dict()})
+    return verdict, SOLVE_NOTE, failed, not_judged
 
 
 # ---------------------------------------------------------------------- text
