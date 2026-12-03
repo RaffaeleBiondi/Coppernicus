@@ -1,0 +1,418 @@
+"""SI sections, performance pass: the batched cut evaluation, the shared copper and walks, and the
+batched cuts of the path cutter give the same sections, cuts and keys as the cut-by-cut walk.
+
+The reference is the walk as it was: :func:`sections._evaluate` called once per cut, in the walk's
+order (``sections._BATCHED = False``). The batched walk evaluates the same cuts, at the same
+positions, with the same floating-point operations on the same operands (only how many cuts one
+NumPy call computes changes), so the comparison here is EXACT: ``==`` on every position, interval
+end, cut, section, region, issue, assumption and warning, and on every key, with no tolerance.
+(Global constraint 9 asks for tolerances; the brief allows exact values when stated, and exact is
+what "identical" means here. The one difference ``==`` cannot see: an interval end that is exactly
+zero may come out as -0.0 where the reference has 0.0 or the reverse, both being 0 to ``==``, to
+the keys, which quantize, and to every later comparison.)
+
+The boards: every board of Task 1.4's invariants (``ALL`` in test_si_sections.py: straight, via,
+layer change, stub and T branches, series part, arcs with a tight arc, no reference, trap, width
+step, neighbour, plane edge across an arc), the reference-plane holes and split planes of Task
+1.6b, the rotated neighbour with a via beside the line (tangent round ends and discs), floating
+copper, a stackup whose layers have different default windows, and a dense board made here (a
+pour around the line with a long outline, a plane with rows of clearance holes, neighbours
+parallel, diverging and crossing, vias of other nets), each walked both ways at the default
+window and at 1, 2, 4 and 8 times it (the windows the extractor's growth asks for).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+
+import numpy as np
+import pytest
+import shapely
+from shapely.geometry import LineString, Point, box
+
+from coppernicus.engine import synthetic as syn
+from coppernicus.engine.si import sections as sec
+from coppernicus.engine.si.stackup import (
+    DEFAULTS,
+    Dielectric,
+    Material,
+    SiStackup,
+    SubLayer,
+    default_window_mm,
+)
+from coppernicus.engine.si.topology import net_graph
+from coppernicus.engine.synthetic import IN1, IN2, B, F, SyntheticBoard
+
+REFS = ("GND",)
+
+
+# ---------------------------------------------------------------------- boards
+
+def _stackup_materials(thicknesses):
+    names = ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu")
+    src = "synthetic SI stackup (test)"
+    er = Material(syn.AC_ER, "board", src, DEFAULTS["fr4_epsilon_r"].typical_range)
+    tand = Material(0.02, "board", src, DEFAULTS["fr4_loss_tangent"].typical_range)
+    return SiStackup(tuple(Dielectric(f"dielectric {i}", (names[i - 1], names[i]),
+                                      (SubLayer(t, "FR4", er, tand),)) for i, t in enumerate(thicknesses, 1)))
+
+
+UNEQUAL = (0.1, 0.2, 0.3)       # F.Cu, In2.Cu and B.Cu lines get 3, 6 and 9 mm default windows
+
+
+def unequal_layer_change_board():
+    """:func:`syn.layer_change_board`'s line on a stackup whose dielectrics differ (``UNEQUAL``):
+    its F.Cu and B.Cu pieces have different default windows (3 and 9 mm)."""
+    g = syn.LayerChange
+    b = SyntheticBoard("unequal_layer_change", syn.four_layer_stackup(copper=(syn.OZ1,) * 4, diel=UNEQUAL))
+    syn._ends(b, g.NET, (0.0, 0.0), (g.X1, 0.0), receiver_layer=B)
+    b.track(g.NET, F, g.W, (0.0, 0.0), (g.X_VIA, 0.0))
+    b.typed_via(g.NET, g.X_VIA, 0.0, g.LAYERS, "through", g.DRILL, g.VIA)
+    b.track(g.NET, B, g.W, (g.X_VIA, 0.0), (g.X1, 0.0))
+    for layer in (IN1, IN2):
+        syn._si_plane(b, layer, g.PLANE, holes=[(g.X_VIA, 0.0)])
+    b.typed_via(g.GND, *g.STITCH, g.LAYERS, "through", g.DRILL, g.VIA)
+    b.track("AGG", F, 0.2, (5.0, 1.0), (15.0, 2.5))
+    return b.snapshot()
+
+
+def floating_board():
+    b = SyntheticBoard("floating", syn.si_stackup())
+    syn._ends(b, "SIG", (0.0, 0.0), (20.0, 0.0))
+    b.track("SIG", F, 0.35, (0.0, 0.0), (20.0, 0.0))
+    b.zone("", F, box(5.0, 1.0, 15.0, 2.0))
+    b.zone("GND", IN1, box(-5.0, -5.0, 25.0, 5.0))
+    return b.snapshot()
+
+
+def rotated_neighbour_board(theta=0.3):
+    """The neighbour board turned by ``theta`` about the origin, with an AGG through via 1.5 mm
+    beside the line at x = 20 and its clearance hole in the plane (tangent discs and round ends
+    off the frame's axes)."""
+    from shapely import affinity
+    g = syn.Neighbour
+    c, s = math.cos(theta), math.sin(theta)
+
+    def r(x, y):
+        return (c * x - s * y, s * x + c * y)
+    b = SyntheticBoard("rotated", syn.si_stackup())
+    for ref, x in (("U1", g.X0), ("U2", g.X1)):
+        b.pad(ref, "1", g.NET, affinity.rotate(box(x - 0.3, -0.3, x + 0.3, 0.3), theta, origin=(0, 0),
+                                               use_radians=True))
+    b.track(g.NET, F, g.W, r(g.X0, 0.0), r(g.X1, 0.0))
+    b.track(g.NET_AGG, F, g.W, r(g.X_AGG[0], g.Y_AGG), r(g.X_AGG[1], g.Y_AGG))
+    b.typed_via("AGG", *r(20.0, 1.5), syn.SiLine.LAYERS, "through")
+    plane = box(*g.PLANE).difference(Point(20.0, 1.5).buffer(0.5, quad_segs=16))
+    b.zone("GND", IN1, affinity.rotate(plane, theta, origin=(0, 0), use_radians=True))
+    return b.snapshot()
+
+
+def dense_board(n_nb=6, seed=1):
+    """A line (straight, quarter arc, straight; F.Cu, 0.2 mm) in dense copper: a GND pour on F.Cu
+    around the line and its neighbours (one polygon, a long outline: the outlines' STRtree), a GND
+    plane on In1.Cu with rows of 64-gon clearance holes beside and under the line, a whole plane on
+    In2.Cu, and per neighbour net a track parallel to the first straight (slightly diverging for
+    some), a via past its end, a track along the second straight and a B.Cu track crossing under
+    the line."""
+    rnd = random.Random(seed)
+    b = SyntheticBoard("dense", syn.si_stackup())
+    w, s, r = 0.2, 12.0, 4.0
+    h = r * math.sqrt(0.5)
+    syn._ends(b, "SIG", (0.0, 0.0), (s + r, r + s))
+    b.track("SIG", F, w, (0.0, 0.0), (s, 0.0))
+    b.arc("SIG", F, w, (s, 0.0), (s + h, r - h), (s + r, r))
+    b.track("SIG", F, w, (s + r, r), (s + r, r + s))
+    keep = [LineString([(0, 0), (s, 0)]).buffer(0.5), LineString([(s + r, r), (s + r, r + s)]).buffer(0.5),
+            Point(s, r).buffer(r + 0.5).difference(Point(s, r).buffer(r - 0.5))]
+    for k in range(n_nb):
+        net = f"N{k}"
+        y = (0.45 + 0.35 * k) * (1 if k % 2 else -1)
+        x0, x1 = rnd.uniform(-1.0, 4.0), rnd.uniform(6.0, 11.0)
+        y1 = y + rnd.uniform(-0.2, 0.2) * (k % 3)
+        b.track(net, F, 0.15, (x0, y), (x1, y1))
+        keep.append(LineString([(x0, y), (x1, y1)]).buffer(0.3))
+        b.via(net, x1 + 0.4, y1, 0.2, 0.45)
+        keep.append(Point(x1 + 0.4, y1).buffer(0.5))
+        xx = s + r + (0.5 + 0.4 * k) * (1 if k % 2 else -1)
+        ya, yb = rnd.uniform(r, r + 4.0), rnd.uniform(r + 6.0, r + s)
+        b.track(net, F, 0.15, (xx, ya), (xx + 0.1 * (k % 2), yb))
+        keep.append(LineString([(xx, ya), (xx + 0.1 * (k % 2), yb)]).buffer(0.3))
+        b.track(net, B, 0.15, (rnd.uniform(0.0, 11.0), -4.0), (rnd.uniform(0.0, 11.0), 4.0))
+    holes = [Point(x, y).buffer(0.35, quad_segs=16) for x in [0.8 * i for i in range(1, 15)]
+             for y in (-1.6, 1.6)]
+    holes += [Point(x, y).buffer(0.35, quad_segs=16) for y in [r + 0.8 * i for i in range(1, 15)]
+              for x in (s + r - 1.6, s + r + 1.6)]
+    holes += [Point(3.0 + 2.0 * i, 0.0).buffer(0.3, quad_segs=16) for i in range(4)]
+    b.zone("GND", IN1, box(-5, -8, 25, 25).difference(shapely.union_all(holes)))
+    b.zone("GND", IN2, box(-5, -8, 25, 25))
+    b.zone("GND", F, box(-5, -8, 25, 25).difference(shapely.union_all(keep).buffer(0.2, quad_segs=16)))
+    return b.snapshot()
+
+
+U = (("U1", "1"), ("U2", "1"))
+BOARDS = [
+    ("microstrip", syn.microstrip_board, "SIG", U, REFS, None),
+    ("stripline", syn.stripline_board, "SIG", U, REFS, None),
+    ("layer_change", syn.layer_change_board, "SIG", U, REFS, None),
+    ("stub", syn.stub_board, "SIG", U, REFS, None),
+    ("t_branch_u2", syn.t_branch_board, "SIG", U, REFS, None),
+    ("t_branch_u3", syn.t_branch_board, "SIG", (("U1", "1"), ("U3", "1")), REFS, None),
+    ("series_r", syn.series_r_board, "SIG_A", (("U1", "1"), ("R1", "1")), REFS, None),
+    ("arcs", syn.arcs_board, "SIG", U, REFS, None),
+    ("no_reference", syn.no_reference_board, "SIG", U, REFS, None),
+    ("trap", lambda: syn.trap_board("through"), "SIG", U, (), None),
+    ("width_step", syn.width_step_board, "SIG", U, REFS, None),
+    ("neighbour", syn.neighbour_board, "SIG", U, REFS, None),
+    ("arc_edge", syn.arc_edge_board, "SIG", U, REFS, None),
+    ("slot_closed", syn.slot_board, "SIG", U, REFS, None),
+    ("slot_offset_stitched", lambda: syn.slot_board(syn.Slot.OFFSET, stitches=True), "SIG", U, REFS, None),
+    ("slot_notch", lambda: syn.slot_board(syn.Slot.NOTCH), "SIG", U, REFS, None),
+    ("slot_split", lambda: syn.slot_board(syn.Slot.SPLIT), "SIG", U, REFS, None),
+    ("split_nets", syn.split_nets_board, "SIG", U, ("GND", "+3V3"), None),
+    ("rotated_via", rotated_neighbour_board, "SIG", U, REFS, None),
+    ("floating", floating_board, "SIG", U, REFS, None),
+    ("unequal_windows", unequal_layer_change_board, "SIG", U, REFS, UNEQUAL),
+    ("dense", dense_board, "SIG", U, REFS, None),
+]
+FACTORS = (None, 1.0, 2.0, 4.0, 8.0)        # None: the default window; f: f x the first piece's default
+
+
+def _setup(make, net, ends, thick):
+    board = make()
+    g = net_graph(board, net)
+    na = g.pad_nodes(*ends[0])[0].id
+    nb = g.pad_nodes(*ends[1])[0].id
+    materials = syn.si_materials() if thick is None else _stackup_materials(thick)
+    return board, g, na, nb, materials
+
+
+def _window(board, path, factor):
+    if factor is None:
+        return None
+    first = next(st.edge for st in path.steps if st.edge.kind in ("track", "arc"))
+    return factor * default_window_mm(board, first.layer_id)
+
+
+def _same(a: sec.ChannelSections, b: sec.ChannelSections):
+    """Exact equality of two results (module docstring), field by field for a readable failure."""
+    assert len(a.sections) == len(b.sections)
+    for x, y in zip(a.sections, b.sections):
+        assert x == y, (x.index, x.start_mm, x.end_mm)
+        assert x.keys == y.keys
+    assert a.regions == b.regions
+    assert a.issues == b.issues
+    assert a.assumptions == b.assumptions
+    assert a.warnings == b.warnings
+    assert a.window_mm == b.window_mm and a.reference_nets == b.reference_nets
+    assert a == b
+
+
+@pytest.fixture
+def scalar(monkeypatch):
+    """Run the walk cut by cut (the reference) inside the ``with`` block."""
+    class _Ctx:
+        def __enter__(self):
+            monkeypatch.setattr(sec, "_BATCHED", False)
+
+        def __exit__(self, *exc):
+            monkeypatch.setattr(sec, "_BATCHED", True)
+    return _Ctx()
+
+
+# ---------------------------------------------------------------------- the walk
+
+@pytest.mark.parametrize("name, make, net, ends, refs, thick", BOARDS, ids=[b[0] for b in BOARDS])
+def test_batched_walk_is_identical_to_the_cut_by_cut_walk(name, make, net, ends, refs, thick, scalar):
+    """Every board, both directions, the default window and 1, 2, 4, 8 x it: the sections (bounds,
+    pieces, boundaries, uniform flag, the three cuts and their keys, references), regions, issues,
+    assumptions and warnings are equal, exactly (module docstring)."""
+    assert sec._BATCHED
+    board, g, na, nb, materials = _setup(make, net, ends, thick)
+    for a, b in ((na, nb), (nb, na)):
+        path = g.path(a, b)
+        for factor in FACTORS:
+            w = _window(board, path, factor)
+            new = sec.channel_sections(board, g, path, refs, materials, window_mm=w)
+            with scalar:
+                old = sec.channel_sections(board, g, path, refs, materials, window_mm=w)
+            _same(new, old)
+
+
+def test_the_comparison_covers_long_outlines_arc_frames_one_sided_limits_and_many_cuts():
+    """The boards above exercise what the batched kernel does differently per case: an outline of
+    more than _TREE_MIN_SEGS segments searched with its STRtree, arc frames, one-sided limits
+    (non-uniform sections) and a walk of many cuts."""
+    board, g, na, nb, materials = _setup(dense_board, "SIG", U, None)
+    cs = sec.channel_sections(board, g, g.path(na, nb), REFS, materials)
+    assert sum(1 for s in cs.sections if not s.uniform) >= 20
+    assert any(p.kind == "arc" for s in cs.sections for p in s.pieces)
+    cutter = sec.PathCutter(board, g, g.path(na, nb), REFS, materials)
+    shapes = cutter._piece(0, None)[3]
+    assert max(len(sh.segs) for sh in shapes) > sec._TREE_MIN_SEGS
+    assert len(cs.sections) >= 50
+
+
+# ---------------------------------------------------------------------- the kernel
+
+def _samples(L, rnd, n=60):
+    ss = sorted({0.0, L, *(rnd.uniform(0.0, L) for _ in range(n))})
+    out = []
+    for s in ss:
+        out.append((s, None))
+        step = min(sec.EVENT_TOL_MM, L / 4)
+        if s + step <= L:
+            out.append((s, s + step))
+        if s - step >= 0:
+            out.append((s, s - step))
+    return out
+
+
+@pytest.mark.parametrize("name, make, net, ends, refs, thick",
+                         [b for b in BOARDS if b[0] in ("arcs", "arc_edge", "rotated_via", "slot_closed",
+                                                        "unequal_windows", "dense", "floating",
+                                                        "split_nets")],
+                         ids=lambda x: x if isinstance(x, str) else "")
+def test_evaluate_many_is_identical_to_evaluate(name, make, net, ends, refs, thick):
+    """The batched kernel against the cut-by-cut one, on every piece of the path, at random
+    positions, the piece's ends and, at each, both one-sided limits; with and without the shapes'
+    STRtree; at the default window and 4 x it; with the signatures it computes alongside (the walk's
+    crits) against _signature. Exact (module docstring)."""
+    board, g, na, nb, materials = _setup(make, net, ends, thick)
+    rnd = random.Random(7)
+    cutter = sec.PathCutter(board, g, g.path(na, nb), refs, materials)
+    for factor in (None, 4.0):
+        w = _window(board, cutter._path, factor)
+        for k, (e, _, _) in enumerate(cutter._pieces):
+            frame, lo, hi, shapes, tree = cutter._piece(k, w)
+            reqs = _samples(e.length_mm, rnd)
+            for t in (tree, None):
+                many = sec._evaluate_many(frame, [s for s, _ in reqs], [x for _, x in reqs], shapes, lo, hi,
+                                          t)
+                one = [sec._evaluate(frame, s, shapes, lo, hi, t, toward=x) for s, x in reqs]
+                assert many == one
+                assert [list(d) for d in many] == [list(d) for d in one]     # same key order too
+                w2 = e.width_mm / 2
+                crits = sorted({lo, -w2, 0.0, w2, hi})
+                again, sigs = sec._evaluate_many(frame, [s for s, _ in reqs], [x for _, x in reqs], shapes,
+                                                 lo, hi, t, crits)
+                assert again == one
+                assert sigs == [sec._signature(d, crits) for d in one]
+
+
+def test_evaluate_many_of_nothing():
+    board, g, na, nb, materials = _setup(syn.microstrip_board, "SIG", U, None)
+    cutter = sec.PathCutter(board, g, g.path(na, nb), REFS, materials)
+    frame, lo, hi, shapes, tree = cutter._piece(0, None)
+    assert sec._evaluate_many(frame, [], [], shapes, lo, hi, tree) == []
+    assert sec._evaluate_many(frame, [1.0, 2.0], [None, 2.5], [], lo, hi, None) == [{}, {}]
+    assert sec._evaluate_many(frame, [1.0], [None], [], lo, hi, None, [lo, 0.0, hi]) == ([{}], [()])
+
+
+# ---------------------------------------------------------------------- the path cutter
+
+@pytest.mark.parametrize("name, make, net, ends, refs, thick",
+                         [b for b in BOARDS if b[0] in ("arcs", "layer_change", "unequal_windows", "dense",
+                                                        "rotated_via")],
+                         ids=lambda x: x if isinstance(x, str) else "")
+def test_cutter_cuts_are_the_cut_by_cut_cuts(name, make, net, ends, refs, thick):
+    """PathCutter.cuts (batched, kept) gives, request by request, the cut a fresh cutter's cut
+    makes one at a time: same cut, same key; at joints with toward on either side; at the
+    default window and 2 x it."""
+    board, g, na, nb, materials = _setup(make, net, ends, thick)
+    path = g.path(na, nb)
+    batched = sec.PathCutter(board, g, path, refs, materials)
+    single = sec.PathCutter(board, g, path, refs, materials)
+    rnd = random.Random(3)
+    L = path.track_length_mm
+    joints = [off for _, _, off in batched._pieces[1:]]
+    for factor in (None, 2.0):
+        w = _window(board, path, factor)
+        reqs = [(x, w, None) for x in sorted(rnd.uniform(0.0, L) for _ in range(40))]
+        reqs += [(x, w, x + 0.5) for x in joints] + [(x, w, x - 0.5) for x in joints]
+        reqs += [(0.0, w, 1.0), (L, w, L - 1.0), (L / 3, w, L / 3)]
+        got = batched.cuts(reqs)
+        want = [single.cut(p, wi, toward_mm=t) for p, wi, t in reqs]
+        assert got == want
+        assert [c.key for c in got] == [c.key for c in want]
+        assert batched.cuts(reqs[:5]) == got[:5]                  # kept: asked again
+        assert all(batched.cut(p, wi, toward_mm=t) is c for (p, wi, t), c in zip(reqs, got))
+
+
+@pytest.mark.parametrize("name, make, net, ends, refs, thick",
+                         [b for b in BOARDS if b[0] in ("arcs", "layer_change", "unequal_windows", "dense")],
+                         ids=lambda x: x if isinstance(x, str) else "")
+def test_cutter_sections_are_channel_sections_at_each_window(name, make, net, ends, refs, thick):
+    """PathCutter.sections(w) (its copper shared with its cuts, its walk shared between windows that
+    give every piece the same window) is channel_sections at w, exactly, assumptions included."""
+    board, g, na, nb, materials = _setup(make, net, ends, thick)
+    path = g.path(na, nb)
+    cutter = sec.PathCutter(board, g, path, refs, materials)
+    for factor in FACTORS:
+        w = _window(board, path, factor)
+        _same(cutter.sections(w), sec.channel_sections(board, g, path, refs, materials, window_mm=w))
+    assert cutter.sections(None) is cutter.default
+
+
+def test_a_window_equal_to_every_piece_s_default_shares_the_default_walk():
+    """On si_stackup() every layer's default window is 6 mm: sections(6.0) reuses the default walk
+    (the same Section objects), only its window assumption says "given"; on a stackup whose layers'
+    defaults differ (3 and 9 mm) the 3 mm walk is its own."""
+    board, g, na, nb, materials = _setup(syn.layer_change_board, "SIG", U, None)
+    cutter = sec.PathCutter(board, g, g.path(na, nb), REFS, materials)
+    given = cutter.sections(6.0)
+    assert given.sections is cutter.default.sections
+    assert given.assumptions != cutter.default.assumptions
+    assert any("6 mm each side (given)" in a for a in given.assumptions)
+    board, g, na, nb, materials = _setup(unequal_layer_change_board, "SIG", U, UNEQUAL)
+    cutter = sec.PathCutter(board, g, g.path(na, nb), REFS, materials)
+    assert cutter.default.window_mm == {"F.Cu": 3.0, "B.Cu": 9.0}
+    assert cutter.sections(3.0).sections is not cutter.default.sections
+    assert np.isclose(cutter.sections(3.0).window_mm["B.Cu"], 3.0)
+
+
+# ---------------------------------------------------------------------- the extraction
+
+def _untimed(d: dict) -> str:
+    return json.dumps({k: v for k, v in d.items() if k != "solve_s"}, sort_keys=True)
+
+
+def _doc(ch) -> dict:
+    """An extraction's document (its summary, as the report takes it) without its times (the
+    channel's timing_s, each cut's solve_s), with every segment's cut keys, every cut's extraction,
+    the issues, assumptions, warnings and counts."""
+    d = ch.summary()
+    d.pop("timing_s")
+    d["cut_keys"] = [s.cut_keys for s in ch.segments]
+    d["windows"] = [(s.window_mm, s.default_window_mm, s.window_reasons, s.depth) for s in ch.segments]
+    d["cuts"] = {k: _untimed(v.to_json()) for k, v in ch.cuts.items()}
+    d["assumptions"], d["warnings"] = ch.assumptions, ch.warnings
+    return d
+
+
+@pytest.mark.parametrize("make, window", [(syn.neighbour_board, 0.7), (syn.neighbour_board, 0.5),
+                                          (syn.arc_edge_board, None), (rotated_neighbour_board, None)],
+                         ids=["neighbour_cut_by_window", "neighbour_coupling_beyond", "arc_edge",
+                              "rotated_via"])
+def test_extraction_documents_are_identical(make, window, scalar, tmp_path):
+    """extract_channel with the batched walk and the batched window-growth cuts against the cut-by-cut
+    reference, each with its own fresh cache: the same document (segments, windows and why they grew,
+    Z, delay, Kb, error texts, cut keys, every cut's extraction, issues, assumptions, warnings, cache
+    counts), exactly. The boards grow the window (a neighbour cut by it; a neighbour coupling beyond
+    it) and subdivide non-uniform sections (a plane edge across an arc; tangent round ends and discs)."""
+    from coppernicus.engine import meshing
+    from coppernicus.engine.si import extract as X
+    if "rust" not in meshing.available():
+        pytest.skip("the rust mesher (coppermesh) is not built")
+    board = make()
+    g = net_graph(board, "SIG")
+    path = g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id)
+
+    def run(folder):
+        return X.extract_channel(board, g, path, REFS, syn.si_materials(), window_mm=window,
+                                 cache=X.ExtractionCache(tmp_path / folder))
+    new = run("batched")
+    with scalar:
+        old = run("reference")
+    assert _doc(new) == _doc(old)

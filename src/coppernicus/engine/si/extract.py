@@ -1254,11 +1254,16 @@ class _Window:
     failed: Optional[str] = None
 
 
+_CUTS, _PROBES = "cuts", "probes"           # what a _grow generator asks for
+
+
 def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings):
-    """Spec A9's window of section ``s`` (module docstring), as a generator: each round it yields the
-    probes it needs (the doubled cut and the window, per sample cut in order, up to the first copper
-    cut by the window's edge) and is sent their results (each net's Kb) in the same order; it returns
-    the :class:`_Window`."""
+    """Spec A9's window of section ``s`` (module docstring), as a generator: each round it first
+    yields (_CUTS, the cuts it will take: (position, window, toward) each), to be sent None once the
+    driver may have evaluated them together with other sections' (the cutter keeps them); then, when
+    it needs probes, (_PROBES, the probes: the doubled cut and the window, per sample cut in order, up
+    to the first copper cut by the window's edge), to be sent their results (each net's Kb) in the
+    same order; it returns the :class:`_Window`."""
     w, reasons = w0, []
     cap = settings.max_window_factor * w0 * (1 + 1e-12)
     while True:
@@ -1268,9 +1273,11 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
         samples = sorted({p_ for p in pieces + pieces2 for p_ in p.samples()},
                          key=lambda x: (x[0], -1 if x[1] is None else x[1]))
         clipped, beyond, ref_beyond, probes = set(), {}, False, []
-        for pos, toward in samples:
-            cut_w = cutter.cut(pos, w, toward_mm=toward)
-            cut_2 = cutter.cut(pos, w2, toward_mm=toward)
+        wanted = [(pos, win, toward) for win in (w, w2) for pos, toward in samples]
+        yield _CUTS, wanted                 # every sample's cut at both windows
+        both = cutter.cuts(wanted)
+        for i in range(len(samples)):
+            cut_w, cut_2 = both[i], both[len(samples) + i]
             clipped |= {c.net or "floating copper" for c in cut_w.clipped()
                         if c.role in (ROLE_NEIGHBOUR, ROLE_FLOATING)}
             if not _reaches_side_wall(cut_w) and _reaches_side_wall(cut_2):
@@ -1278,7 +1285,7 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
             if clipped:
                 continue
             probes.append((cut_2, cut_w.window_mm))
-        found = (yield probes) if probes else []
+        found = (yield _PROBES, probes) if probes else []
         for kb_by_net in found:
             for net, kb in kb_by_net.items():
                 beyond[net] = max(beyond.get(net, 0.0), kb)
@@ -1302,11 +1309,13 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
 def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Optional[float],
               settings: ExtractorSettings, cache: ExtractionCache, counts: Dict[str, int],
               runner: "_Runner") -> List[Tuple[Section, float, Optional[_Window], Optional[Exception]]]:
-    """:func:`_grow` for every section, in rounds: the probes every section needs in a round are solved
-    together (:func:`_probe_all`, in the pool when there is one), then each section takes its own.
-    Per section: (section, default window, its window or None, the error that stopped it or None)."""
+    """:func:`_grow` for every section, in rounds: the cuts every section will take are evaluated
+    together first (:meth:`PathCutter.cuts`, one batch per piece and window: the same cuts as one at a
+    time), then the probes every section needs in a round are solved together (:func:`_probe_all`, in
+    the pool when there is one), and each section takes its own. Per section: (section, default
+    window, its window or None, the error that stopped it or None)."""
     rows: List[list] = []
-    live: Dict[int, Tuple[object, list]] = {}           # section index -> (generator, the probes it asked)
+    live: Dict[int, Tuple[object, Tuple[str, list]]] = {}     # section index -> (generator, what it asked)
 
     def advance(k: int, gen, sent) -> None:
         try:
@@ -1323,10 +1332,19 @@ def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Option
         rows.append([s, w0, None, None])
         advance(k, _grow(cutter, s, w0, settings), None)
     while live:
+        waiting = [k for k in sorted(live) if live[k][1][0] == _CUTS]
+        if waiting:
+            try:
+                cutter.cuts([c for k in waiting for c in live[k][1][1]])
+            except (ValueError, RuntimeError):
+                pass                # each section takes its cuts itself next: an error stops only its own
+            for k in waiting:
+                advance(k, live.pop(k)[0], None)
+            continue
         order = sorted(live)
-        results = iter(_probe_all([t for k in order for t in live[k][1]], settings, cache, counts, runner))
+        results = iter(_probe_all([t for k in order for t in live[k][1][1]], settings, cache, counts, runner))
         for k in order:
-            gen, asked = live.pop(k)
+            gen, (_, asked) = live.pop(k)
             mine = [next(results) for _ in asked]
             err = next((e for _, e in mine if e is not None), None)
             if err is not None:                         # e.g. a probe the solver refuses

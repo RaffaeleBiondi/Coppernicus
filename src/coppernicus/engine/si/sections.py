@@ -92,7 +92,11 @@ Events and sections
     edges, ±w/2 and 0; the circles' tangent and extreme points; same-net outlines' mutual
     intersections); between two candidates the cut's structure is constant and its interval
     ends monotone, so each stretch is classified from two evaluations inside it, and stretches
-    are joined where nothing changes.
+    are joined where nothing changes. The cuts a walk needs are evaluated in batches (every
+    stretch's two, then the cuts either side of the joints between varying stretches, then the
+    varying sections' middle and end cuts), each shape's chords on all of a batch's cut lines in
+    one NumPy pass: the same arithmetic on the same operands as one cut at a time, so the same
+    values (tested against the cut-by-cut walk, exactly).
 
 Keys
     Identical cuts share one key: the SHA-256 of a canonical form, the cut in its own frame (u
@@ -115,7 +119,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
@@ -192,6 +196,9 @@ _EPS = 1e-12
 _TWO_PI = 2.0 * math.pi
 _TREE_MIN_SEGS = 64             # outlines longer than this are searched with an STRtree
 _VERTEX_TOL = 1e-9              # an edge with |ds| or |du| below this x its length is along s or u
+#: The walk evaluates its cuts in batches (:func:`_evaluate_many`); False: one at a time
+#: (:func:`_evaluate`), the reference the batched walk is tested against (identical results).
+_BATCHED = True
 XY = Tuple[float, float]
 
 
@@ -489,6 +496,7 @@ class _Shape:
         self.circs: List[Tuple[float, float, float, float, float]] = list(circs)
         self.bbox = bbox
         self._tree: Optional[STRtree] = None
+        self._E: Optional[np.ndarray] = None
 
     def contains(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
         raise NotImplementedError
@@ -538,6 +546,92 @@ class _Shape:
         q0, qd = probe if probe is not None else (p0, d)
         inside = self.contains(q0[0] + mids * qd[0], q0[1] + mids * qd[1])
         return _runs(us, inside)
+
+    # ---- the same, for many lines at once (_evaluate_many): the same operations on the same
+    # operands per line (only the array shapes differ), so the same values, bit for bit
+
+    def _line_hits_many(self, P0: np.ndarray, D: np.ndarray, lo: float, hi: float
+                        ) -> Tuple[np.ndarray, np.ndarray]:
+        """:meth:`line_hits` on the lines P0[k] + u D[k]: (k, u) of every crossing."""
+        K = len(P0)
+        ks: List[np.ndarray] = [np.zeros(0, dtype=np.intp)]
+        us: List[np.ndarray] = [np.zeros(0)]
+        n = len(self.segs)
+        if n:
+            if n <= _TREE_MIN_SEGS:
+                ki, si = np.repeat(np.arange(K), n), np.tile(np.arange(n), K)
+            else:       # the segments whose boxes meet each cut line, as _segs_near finds them
+                if self._tree is None:
+                    self._tree = STRtree(shapely.linestrings(self.segs.reshape(-1, 2, 2)))
+                ki, si = self._tree.query(shapely.linestrings(np.stack([P0 + lo * D, P0 + hi * D], axis=1)))
+            if self._E is None:     # each segment's end minus its start, as line_hits takes it
+                self._E = self.segs[:, 2:] - self.segs[:, :2]
+            ex, ey = self._E[si, 0], self._E[si, 1]
+            dx, dy = D[ki, 0], D[ki, 1]
+            den = ex * dy - ey * dx
+            wx, wy = P0[ki, 0] - self.segs[si, 0], P0[ki, 1] - self.segs[si, 1]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                t = (wx * dy - wy * dx) / den
+            hit = np.nonzero((np.abs(den) > 1e-300) & (t >= -1e-12) & (t <= 1 + 1e-12))[0]
+            ks.append(ki[hit])
+            us.append((wx[hit] * ey[hit] - wy[hit] * ex[hit]) / den[hit])
+        for cx, cy, r, a0, sw in self.circs:
+            kc, uc = _line_circle_u_many(P0, D, cx, cy, r)
+            if len(kc) and abs(sw) < _TWO_PI - _EPS:        # an arc: the crossings on it
+                on = _on_arc(P0[kc, 0] + uc * D[kc, 0], P0[kc, 1] + uc * D[kc, 1], cx, cy, a0, sw)
+                kc, uc = kc[on], uc[on]
+            ks.append(kc)
+            us.append(uc)
+        return np.concatenate(ks), np.concatenate(us)
+
+    def chords_many(self, P0: np.ndarray, D: np.ndarray, Q0: np.ndarray, QD: np.ndarray,
+                    probe: np.ndarray, lo: float, hi: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """:meth:`chords` on the lines P0[k] + u D[k], inside/outside decided on Q0[k] + u QD[k]
+        (the line itself where ``probe[k]`` is False: Q0[k], QD[k] are then P0[k], D[k]): (k, u0,
+        u1) of every interval, by k, then u. Per line, as :meth:`chords`: the crossings strictly
+        inside (lo, hi) with lo and hi, sorted, exact repeats dropped, then every value within
+        _EPS of the one before it; the gaps' midpoints tested; the runs inside joined."""
+        K = len(P0)
+        ks, us = self._line_hits_many(P0, D, lo, hi)
+        inner = (us > lo) & (us < hi)
+        kk = np.concatenate([np.arange(K), np.arange(K), ks[inner]])
+        uu = np.concatenate([np.full(K, float(lo)), np.full(K, float(hi)), us[inner]])
+        order = np.lexsort((uu, kk))
+        kk, uu = kk[order], uu[order]
+        same = np.zeros(len(kk), dtype=bool)                 # the same line as the value before
+        same[1:] = kk[1:] == kk[:-1]
+        dup = np.zeros(len(kk), dtype=bool)
+        dup[1:] = same[1:] & (uu[1:] == uu[:-1])
+        kk, uu, same = kk[~dup], uu[~dup], same[~dup]        # np.unique, per line
+        step = np.zeros(len(uu))
+        step[1:] = uu[1:] - uu[:-1]
+        keep = ~same | (step > _EPS)                         # np.diff(us) > _EPS, per line
+        kk, uu = kk[keep], uu[keep]
+        pair = np.nonzero(kk[:-1] == kk[1:])[0]              # each gap: uu[pair], uu[pair + 1]
+        mids = 0.5 * (uu[pair] + uu[pair + 1])
+        mk = kk[pair]
+        inside = np.asarray(self.contains(Q0[mk, 0] + mids * QD[mk, 0], Q0[mk, 1] + mids * QD[mk, 1]),
+                            dtype=bool)
+        cont = mk[1:] == mk[:-1]
+        prev_in = np.zeros(len(inside), dtype=bool)
+        prev_in[1:] = inside[:-1] & cont
+        next_in = np.zeros(len(inside), dtype=bool)
+        next_in[:-1] = inside[1:] & cont
+        first, last = np.nonzero(inside & ~prev_in)[0], np.nonzero(inside & ~next_in)[0]
+        return mk[first], uu[pair[first]], uu[pair[last] + 1]
+
+
+def _line_circle_u_many(P0: np.ndarray, D: np.ndarray, cx, cy, r) -> Tuple[np.ndarray, np.ndarray]:
+    """:func:`_line_circle_u` on the lines P0[k] + u D[k]: (k, u) of both crossings of every line
+    that meets the circle (the smaller u first, line by line, after all the lines' smaller ones)."""
+    fx, fy = P0[:, 0] - cx, P0[:, 1] - cy
+    b = fx * D[:, 0] + fy * D[:, 1]
+    c = fx * fx + fy * fy - r * r
+    disc = b * b - c
+    m = np.nonzero(~(disc < 0))[0]
+    sq = np.sqrt(disc[m])
+    nb = -b[m]
+    return np.concatenate([m, m]), np.concatenate([nb - sq, nb + sq])
 
 
 def _runs(us: np.ndarray, inside: np.ndarray) -> List[Tuple[float, float]]:
@@ -599,6 +693,26 @@ class _DiscShape(_Shape):
             if not self.contains(q0[0] + m * qd[0], q0[1] + m * qd[1]):
                 return []
         return [(a, b)]
+
+    def chords_many(self, P0, D, Q0, QD, probe, lo, hi):
+        fx, fy = P0[:, 0] - self.c[0], P0[:, 1] - self.c[1]
+        b = fx * D[:, 0] + fy * D[:, 1]
+        c = fx * fx + fy * fy - self.r * self.r
+        disc = b * b - c
+        k = np.nonzero(~(disc < 0))[0]
+        sq = np.sqrt(disc[k])
+        nb = -b[k]
+        u0, u1 = np.maximum(nb - sq, lo), np.minimum(nb + sq, hi)
+        ok = (u1 - u0) > _EPS
+        k, u0, u1 = k[ok], u0[ok], u1[ok]
+        at = np.nonzero(probe[k])[0]                # the one-sided limits: decided on the probe line
+        if len(at):
+            m, kq = 0.5 * (u0[at] + u1[at]), k[at]
+            out = ~np.asarray(self.contains(Q0[kq, 0] + m * QD[kq, 0], Q0[kq, 1] + m * QD[kq, 1]), dtype=bool)
+            keep = np.ones(len(k), dtype=bool)
+            keep[at[out]] = False
+            k, u0, u1 = k[keep], u0[keep], u1[keep]
+        return k, u0, u1
 
 
 class _TrackShape(_Shape):
@@ -936,6 +1050,103 @@ def _evaluate(frame: _Frame, s: float, shapes: Sequence[_Shape], lo: float, hi: 
     return out
 
 
+def _evaluate_many(frame: _Frame, ss: Sequence[float], towards: Sequence[Optional[float]],
+                   shapes: Sequence[_Shape], lo: float, hi: float, tree: Optional[STRtree] = None,
+                   crits: Optional[Sequence[float]] = None):
+    """:func:`_evaluate` at each ``ss[k]`` (with ``towards[k]``), all at once, the same values: each
+    cut line from ``frame.line`` as there; the shapes each line meets from one bulk query of
+    ``tree`` (the same boxes as one query per line); each shape's chords on all its lines in one
+    pass (:meth:`_Shape.chords_many`, the same operations per line as :meth:`_Shape.chords`); per
+    line and group, the chords sorted and joined where they meet within _EPS, the groups in the
+    order of their first shape, as :func:`_evaluate` does. Only the number of cuts one NumPy call
+    computes changes: the walk's cost per cut no longer has a Python loop over its shapes.
+    With ``crits``: (the cuts, their :func:`_signature` at ``crits``, the same tuples), the interval
+    ends tagged all at once."""
+    K = len(ss)
+    out: List[_Ivs] = [{} for _ in range(K)]
+    if not K or not len(shapes):
+        return out if crits is None else (out, [() for _ in range(K)])
+    P0, D, Q0, QD = (np.empty((K, 2)) for _ in range(4))
+    probe = np.zeros(K, dtype=bool)
+    for k, (s, toward) in enumerate(zip(ss, towards)):
+        p0, d = frame.line(s)
+        P0[k], D[k] = p0, d
+        if toward is None:
+            Q0[k], QD[k] = p0, d
+        else:
+            Q0[k], QD[k] = frame.line(toward)
+            probe[k] = True
+    if tree is not None:
+        ks, js = tree.query(shapely.linestrings(np.stack([P0 + lo * D, P0 + hi * D], axis=1)))
+    else:
+        ks, js = np.repeat(np.arange(K), len(shapes)), np.tile(np.arange(len(shapes)), K)
+    if not len(ks):
+        return out if crits is None else (out, [() for _ in range(K)])
+    order = np.lexsort((ks, js))
+    ks, js = ks[order], js[order]
+    cuts = np.concatenate([[0], np.nonzero(js[1:] != js[:-1])[0] + 1, [len(js)]])
+    groups: Dict[tuple, int] = {}
+    parts: List[Tuple[np.ndarray, int, int, np.ndarray, np.ndarray]] = []
+    for i0, i1 in zip(cuts[:-1], cuts[1:]):
+        j = int(js[i0])
+        sh, kk = shapes[j], ks[i0:i1]
+        k, a, b = sh.chords_many(P0[kk], D[kk], Q0[kk], QD[kk], probe[kk], lo, hi)
+        if len(k):
+            parts.append((kk[k], groups.setdefault(sh.gkey, len(groups)), j, a, b))
+    if not parts:
+        return out if crits is None else (out, [() for _ in range(K)])
+    Kc = np.concatenate([p[0] for p in parts])
+    G = np.concatenate([np.full(len(p[0]), p[1]) for p in parts])
+    J = np.concatenate([np.full(len(p[0]), p[2]) for p in parts])
+    A = np.concatenate([p[3] for p in parts])
+    Bv = np.concatenate([p[4] for p in parts])
+    # per line and group, chords by (a, b) (ivs.sort()), joined where a <= the end so far + _EPS
+    order = np.lexsort((Bv, A, G, Kc))
+    Kc, G, J, A, Bv = Kc[order], G[order], J[order], A[order], Bv[order]
+    n = len(A)
+    new_block = np.ones(n, dtype=bool)
+    new_block[1:] = (Kc[1:] != Kc[:-1]) | (G[1:] != G[:-1])
+    block = np.cumsum(new_block) - 1
+    # the end so far: the running maximum of b within the block (a chord that starts a new joined
+    # interval ends past every chord before it, so the running maximum is that interval's end),
+    # taken on b's ranks offset per block, so that it never carries over from the block before
+    by_b = np.argsort(Bv, kind="stable")
+    rank = np.empty(n, dtype=np.int64)
+    rank[by_b] = np.arange(n)
+    offset = block.astype(np.int64) * n
+    end_so_far = Bv[by_b[np.maximum.accumulate(offset + rank) - offset]]
+    new_run = new_block.copy()
+    new_run[1:] |= ~(A[1:] <= end_so_far[:-1] + _EPS)
+    first = np.nonzero(new_run)[0]
+    last = np.concatenate([first[1:] - 1, [n - 1]])
+    run_a, run_b, run_block = A[first], end_so_far[last], block[first]
+    starts = np.nonzero(new_block)[0]
+    n_blocks = len(starts)
+    r0 = np.searchsorted(run_block, np.arange(n_blocks), side="left").tolist()
+    r1 = np.searchsorted(run_block, np.arange(n_blocks), side="right").tolist()
+    first_shape = np.minimum.reduceat(J, starts)
+    lines, gids = Kc[starts], G[starts]
+    block_order = np.lexsort((first_shape, lines)).tolist()        # per line, its groups in shape order
+    lines, gids, keys = lines.tolist(), gids.tolist(), list(groups)
+    runs = list(zip(run_a.tolist(), run_b.tolist()))
+    for bi in block_order:
+        out[lines[bi]][keys[gids[bi]]] = tuple(runs[r0[bi]:r1[bi]])
+    if crits is None:
+        return out
+    # _signature: each interval end x tagged 2 x #{c < x - _EPS} + (any |x - c| <= _EPS), the same
+    # comparisons of the same differences; per line, its groups by key, each with its ends' tags
+    c = np.asarray(crits, dtype=float)
+    ends = np.stack([run_a, run_b], axis=1).ravel()                      # a, b of each run, in order
+    tags = (2 * (c[None, :] < (ends - _EPS)[:, None]).sum(axis=1)
+            + (np.abs(ends[:, None] - c[None, :]) <= _EPS).any(axis=1)).tolist()
+    rank = {g: i for i, g in enumerate(sorted(groups))}
+    key_rank = np.array([rank[g] for g in keys])[G[starts]]
+    sigs: List[list] = [[] for _ in range(K)]
+    for bi in np.lexsort((key_rank, Kc[starts])).tolist():
+        sigs[lines[bi]].append((keys[gids[bi]], tuple(tags[2 * r0[bi]:2 * r1[bi]])))
+    return out, [tuple(x) for x in sigs]
+
+
 def _signature(ivs: _Ivs, crits: Sequence[float]) -> tuple:
     def tag(x: float) -> int:
         on = any(abs(x - c) <= _EPS for c in crits)
@@ -1020,17 +1231,39 @@ def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
     lo, hi = frame.lo, frame.hi
     cands = _candidates(frame, shapes, crits, s0, s1, lo, hi)
     tree = STRtree([shapely.box(*sh.bbox) for sh in shapes]) if len(shapes) > 4 else None
+    # The cuts each pass below needs are evaluated ahead in one batch (:func:`_evaluate_many`, the
+    # same values as :func:`_evaluate`); a cut not fetched (a bisection's) is evaluated alone.
+    fetched: Dict[Tuple[float, Optional[float]], _Ivs] = {}
+    signed: Dict[float, tuple] = {}                 # the fetched cuts' signatures (toward None)
 
-    def ev(s):
-        return _evaluate(frame, s, shapes, lo, hi, tree)
+    def fetch(wanted: Sequence[Tuple[float, Optional[float]]]) -> None:
+        if not _BATCHED:
+            return
+        todo = [w for w in dict.fromkeys(wanted) if w not in fetched]
+        if todo:
+            found, sigs = _evaluate_many(frame, [s for s, _ in todo], [t for _, t in todo], shapes, lo, hi,
+                                         tree, crits)
+            fetched.update(zip(todo, found))
+            signed.update((s, g) for (s, t), g in zip(todo, sigs) if t is None)
 
+    def ev(s, toward=None):
+        got = fetched.get((s, toward))
+        return got if got is not None else _evaluate(frame, s, shapes, lo, hi, tree, toward)
+
+    def sig(s, ivs):
+        """The signature of the cut ``ivs`` at ``s`` (toward None)."""
+        got = signed.get(s)
+        return got if got is not None else _signature(ivs, crits)
+
+    fetch([w for a, b in zip(cands, cands[1:])
+           for w in ((a + (b - a) / 3, None), (a + 2 * (b - a) / 3, None))])
     subs: List[_Sub] = []
     i = 0
     while i < len(cands) - 1:
         a, b = cands[i], cands[i + 1]
         t1, t2 = a + (b - a) / 3, a + 2 * (b - a) / 3
         e1, e2 = ev(t1), ev(t2)
-        sig1, sig2 = _signature(e1, crits), _signature(e2, crits)
+        sig1, sig2 = sig(t1, e1), sig(t2, e2)
         if sig1 != sig2 and b - a > 4 * EVENT_TOL_MM:
             # a structure change no candidate caught: locate it by bisection (reported)
             x0, x1 = t1, t2
@@ -1045,6 +1278,13 @@ def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
             continue
         subs.append(_Sub(a, b, sig1, sig1 == sig2 and _close(e1, e2, EVENT_TOL_MM), e1, e2))
         i += 1
+    joins = []                          # the cuts either side of a joint between two varying stretches
+    for prev, cur in zip(subs, subs[1:]):
+        if prev.sig == cur.sig and not prev.const and not cur.const:
+            c = cur.s0
+            delta = min(EVENT_TOL_MM, (c - prev.s0) / 4, (cur.s1 - c) / 4)
+            joins += [(c - delta, None), (c + delta, None)]
+    fetch(joins)
     runs = [_Run(subs[0].s0, subs[0].s1, subs[0].const, subs[0].e1)]
     for prev, cur in zip(subs, subs[1:]):
         c = cur.s0
@@ -1055,7 +1295,7 @@ def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
             elif not prev.const and not cur.const:
                 delta = min(EVENT_TOL_MM, (c - prev.s0) / 4, (cur.s1 - c) / 4)
                 left, right = ev(c - delta), ev(c + delta)
-                same = (_signature(left, crits) == _signature(right, crits)
+                same = (sig(c - delta, left) == sig(c + delta, right)
                         and _close(left, right, STEP_TOL_MM))
         if same:
             runs[-1].s1 = cur.s1
@@ -1066,12 +1306,18 @@ def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
             if not sub.const:
                 nets |= _differing_nets(sub.e1, sub.e2, EVENT_TOL_MM)
         runs.append(_Run(cur.s0, cur.s1, cur.const, cur.e1, tuple(sorted(nets))))
+    ends = []                           # a varying run's middle cut and its limits at both ends
+    for r in runs:
+        if not r.uniform:
+            step = min(EVENT_TOL_MM, (r.s1 - r.s0) / 4)
+            ends += [(0.5 * (r.s0 + r.s1), None), (r.s0, r.s0 + step), (r.s1, r.s1 - step)]
+    fetch(ends)
     for r in runs:
         if not r.uniform:
             r.ivs = ev(0.5 * (r.s0 + r.s1))
             step = min(EVENT_TOL_MM, (r.s1 - r.s0) / 4)
-            r.ivs_start = _evaluate(frame, r.s0, shapes, lo, hi, tree, toward=r.s0 + step)
-            r.ivs_end = _evaluate(frame, r.s1, shapes, lo, hi, tree, toward=r.s1 - step)
+            r.ivs_start = ev(r.s0, toward=r.s0 + step)
+            r.ivs_end = ev(r.s1, toward=r.s1 - step)
     return runs
 
 
@@ -1353,6 +1599,33 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     :class:`SectionsError` on a path not of this graph, an unknown layer, an unknown or own
     reference net, a window not wider than a track, or a stackup without the board's
     dielectrics."""
+    return _channel_sections(board, graph, path, reference_nets, stackup, window_mm, {})
+
+
+def _corridor_key(pieces: Sequence[Tuple[Edge, float, float]]) -> tuple:
+    """What the copper clipped to a path's corridor depends on: each piece (edge, lo, hi), in order."""
+    return tuple((e.id, lo, hi) for e, lo, hi in pieces)
+
+
+def _corridor_copper(snap: BoardSnapshot, net: str, pieces: Sequence[Tuple[Edge, float, float]],
+                     coppers: Dict[tuple, "_Copper"]) -> "_Copper":
+    """The board's copper clipped to the corridor of ``pieces`` ((edge, lo, hi) in walk order: each
+    centre-line buffered by its window x (1 + CORRIDOR_MARGIN) + CORRIDOR_MARGIN_MM), kept in
+    ``coppers`` by :func:`_corridor_key` (the same pieces and windows, the same corridor)."""
+    key = _corridor_key(pieces)
+    if key not in coppers:
+        corridor = shapely.union_all([
+            _edge_line(e).buffer(max(-lo, hi) * (1 + CORRIDOR_MARGIN) + CORRIDOR_MARGIN_MM, quad_segs=16)
+            for e, lo, hi in pieces]) if pieces else Polygon()
+        coppers[key] = _Copper(snap, net, [], corridor)
+    return coppers[key]
+
+
+def _channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: Path,
+                      reference_nets: ReferenceNets, stackup: SiStackup, window_mm: Optional[float],
+                      coppers: Dict[tuple, "_Copper"]) -> ChannelSections:
+    """:func:`channel_sections`, the copper clipped to the corridor taken from (and kept in)
+    ``coppers`` (:func:`_corridor_copper`; :class:`PathCutter` shares it with its cuts)."""
     snap = board.snapshot if isinstance(board, Board) else board
     net = graph.net
     names = set(snap.net_names())
@@ -1436,10 +1709,8 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
         nodes_at.append((pos, b))
 
     # ---- the board's copper near the line: clipped to the path's corridor
-    corridor = shapely.union_all([
-        _edge_line(pw.edge).buffer(max(-pw.lo, pw.hi) * (1 + CORRIDOR_MARGIN) + CORRIDOR_MARGIN_MM,
-                                   quad_segs=16) for pw in walks]) if walks else Polygon()
-    copper = _Copper(snap, net, warnings, corridor)
+    copper = _corridor_copper(snap, net, [(pw.edge, pw.lo, pw.hi) for pw in walks], coppers)
+    warnings.extend(copper.warnings)
 
     # ---- node clusters (barrels and contacts) and region shapes
     def cluster(n: int) -> Set[int]:
@@ -1648,13 +1919,7 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     _section_issues(sections, walks, graph, copper, cluster, net, ref_map, issues, redundant)
 
     assumptions = list(_ASSUMPTIONS)
-    assumptions.append(
-        "Coupling window: " + (f"{window_mm:g} mm each side (given)" if window_mm is not None else
-                               f"{DEFAULT_WINDOW_H_FACTOR:g} x the height of the dielectric between the "
-                               "signal's layer and its nearest copper layer (Task 0.3b: an open line needs "
-                               "about 30·h of clearance): "
-                               + ", ".join(f"{k} {v:g} mm" for k, v in windows.items()))
-        + "; the extractor (Task 1.5) grows it per section per spec A9 and reports the window used")
+    assumptions.append(_window_assumption(window_mm, windows))
     assumptions.append("Reference nets as given (confirmed by the user, never classified here), per copper "
                        "layer: " + "; ".join(f"{k} {', '.join(v) or 'none'}" for k, v in ref_map.items())
                        + ("" if refs else " (none, so every section has no reference)"))
@@ -1676,6 +1941,19 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     warnings.extend(notes)
     return ChannelSections(net, path, ref_map, tuple(sections), tuple(regions), tuple(issues),
                            tuple(assumptions), tuple(warnings), windows)
+
+
+def _window_assumption(window_mm: Optional[float], windows: Mapping[str, float]) -> str:
+    """The assumption naming the coupling window (the one entry of a result's assumptions that
+    differs between a window given and the same windows by default)."""
+    if window_mm is not None:
+        how = f"{window_mm:g} mm each side (given)"
+    else:
+        how = (f"{DEFAULT_WINDOW_H_FACTOR:g} x the height of the dielectric between the signal's layer and "
+               "its nearest copper layer (Task 0.3b: an open line needs about 30·h of clearance): "
+               + ", ".join(f"{k} {v:g} mm" for k, v in windows.items()))
+    return ("Coupling window: " + how
+            + "; the extractor (Task 1.5) grows it per section per spec A9 and reports the window used")
 
 
 def _reference_map(snap: BoardSnapshot, reference_nets: ReferenceNets) -> Dict[str, Tuple[str, ...]]:
@@ -1903,14 +2181,23 @@ class PathCutter:
     the path's corridor at that window, the piece's frame is taken at that window, and the chords
     are evaluated at the position (or, with ``toward_mm``, as the one-sided limit from that side).
     ``sections(window_mm)`` is :func:`channel_sections` at that window (kept per window). The inputs
-    are those of :func:`channel_sections`, which validates them."""
+    are those of :func:`channel_sections`, which validates them.
+
+    What is computed once and shared (each the same values as computed afresh): the copper clipped
+    to a corridor, between the walks and the cuts at the windows that give the same corridor; the
+    walk of two windows that give every piece the same window (a window equal to every piece's
+    default and the default), the results differing only in their window assumption; every cut
+    asked (by position, window and toward), :meth:`cuts` evaluating those not yet kept in one batch
+    per piece and window."""
 
     def __init__(self, board: Union[Board, BoardSnapshot], graph: NetGraph, path: Path,
                  reference_nets: ReferenceNets, stackup: SiStackup):
         snap = board.snapshot if isinstance(board, Board) else board
         self._board, self._snap, self._graph, self._path = board, snap, graph, path
         self._reference_input, self._stackup = reference_nets, stackup
-        self._default = channel_sections(board, graph, path, reference_nets, stackup)   # validates
+        self._coppers: Dict[tuple, _Copper] = {}         # by corridor (_corridor_key), walks' and cuts'
+        self._default = _channel_sections(board, graph, path, reference_nets, stackup, None,
+                                          self._coppers)                                    # validates
         self._sections: Dict[Optional[float], ChannelSections] = {None: self._default}
         self.net = graph.net
         self.reference_nets = dict(self._default.reference_nets)
@@ -1926,8 +2213,9 @@ class PathCutter:
             if st.edge.kind in TRACK_KINDS:
                 self._pieces.append((st.edge, st.forward, offset))
                 offset += st.edge.length_mm
-        self._copper: Dict[Optional[float], _Copper] = {}
+        self._walks: Dict[Tuple[float, ...], ChannelSections] = {self._piece_windows(None): self._default}
         self._frames: Dict[Tuple[int, Optional[float]], tuple] = {}
+        self._cuts: Dict[Tuple[float, Optional[float], Optional[float]], Cut] = {}
 
     @property
     def default(self) -> ChannelSections:
@@ -1935,12 +2223,27 @@ class PathCutter:
         return self._default
 
     def sections(self, window_mm: Optional[float] = None) -> ChannelSections:
-        """:func:`channel_sections` of the path at ``window_mm`` (None: the default), kept per window."""
+        """:func:`channel_sections` of the path at ``window_mm`` (None: the default), kept per window;
+        the walk shared with a window that gives every piece the same window (class docstring)."""
         if window_mm not in self._sections:
-            self._sections[window_mm] = channel_sections(self._board, self._graph, self._path,
-                                                         self._reference_input, self._stackup,
-                                                         window_mm=window_mm)
+            key = self._piece_windows(window_mm)
+            walk = self._walks.get(key)
+            if walk is None:
+                walk = self._walks[key] = _channel_sections(self._board, self._graph, self._path,
+                                                            self._reference_input, self._stackup, window_mm,
+                                                            self._coppers)
+                self._sections[window_mm] = walk
+            else:       # the same walk; only the window assumption says how the window was set
+                assumptions = list(walk.assumptions)
+                assumptions[len(_ASSUMPTIONS)] = _window_assumption(window_mm, walk.window_mm)
+                self._sections[window_mm] = replace(walk, assumptions=tuple(assumptions),
+                                                    reference_nets=dict(walk.reference_nets),
+                                                    window_mm=dict(walk.window_mm))
         return self._sections[window_mm]
+
+    def _piece_windows(self, window_mm: Optional[float]) -> Tuple[float, ...]:
+        """Each piece's window at ``window_mm``: what a walk depends on the window through."""
+        return tuple(self._window(e, window_mm) for e, _, _ in self._pieces)
 
     def layer_window_mm(self, layer_id: int) -> float:
         """The default coupling window of a line on ``layer_id`` (:func:`default_window_mm`)."""
@@ -1950,15 +2253,11 @@ class PathCutter:
         return window_mm if window_mm is not None else default_window_mm(self._snap, e.layer_id)
 
     def _copper_at(self, window_mm: Optional[float]) -> _Copper:
-        if window_mm not in self._copper:
-            parts = []
-            for e, forward, _ in self._pieces:
-                _, (lo, hi) = _frame(e, forward, self._window(e, window_mm))
-                parts.append(_edge_line(e).buffer(max(-lo, hi) * (1 + CORRIDOR_MARGIN) + CORRIDOR_MARGIN_MM,
-                                                  quad_segs=16))
-            corridor = shapely.union_all(parts) if parts else Polygon()
-            self._copper[window_mm] = _Copper(self._snap, self.net, [], corridor)
-        return self._copper[window_mm]
+        pieces = []
+        for e, forward, _ in self._pieces:
+            _, (lo, hi) = _frame(e, forward, self._window(e, window_mm))
+            pieces.append((e, lo, hi))
+        return _corridor_copper(self._snap, self.net, pieces, self._coppers)
 
     def _piece(self, k: int, window_mm: Optional[float]):
         if (k, window_mm) not in self._frames:
@@ -1989,16 +2288,49 @@ class PathCutter:
         """The cut at path position ``path_mm`` with the coupling window ``window_mm`` (None: the
         default of the piece's layer); with ``toward_mm`` (the other end of a section), the one-sided
         limit from that side (the outlines' crossings at the position, inside/outside decided one step
-        of min(EVENT_TOL_MM, distance / 4) toward it, as :func:`channel_sections` takes end cuts)."""
+        of min(EVENT_TOL_MM, distance / 4) toward it, as :func:`channel_sections` takes end cuts).
+        Kept: asked again, the same object."""
+        req = (path_mm, window_mm, toward_mm)
+        got = self._cuts.get(req)
+        if got is None:
+            k, s, toward = self._request(path_mm, toward_mm)
+            frame, lo, hi, shapes, tree = self._piece(k, window_mm)
+            got = self._cuts[req] = self._cut_of(k, window_mm, _evaluate(frame, s, shapes, lo, hi, tree,
+                                                                         toward=toward))
+        return got
+
+    def cuts(self, requests: Sequence[Tuple[float, Optional[float], Optional[float]]]) -> List[Cut]:
+        """:meth:`cut` of each (path_mm, window_mm, toward_mm) of ``requests``, in order: the cuts not
+        yet kept evaluated together, one batch per piece and window (:func:`_evaluate_many`, the
+        same cuts as one at a time)."""
+        if not _BATCHED:            # the reference: one at a time
+            return [self.cut(*req) for req in requests]
+        todo: Dict[Tuple[int, Optional[float]], List[Tuple[tuple, float, Optional[float]]]] = {}
+        for req in dict.fromkeys(requests):
+            if req not in self._cuts:
+                k, s, toward = self._request(req[0], req[2])
+                todo.setdefault((k, req[1]), []).append((req, s, toward))
+        for (k, window_mm), items in todo.items():
+            frame, lo, hi, shapes, tree = self._piece(k, window_mm)
+            found = _evaluate_many(frame, [s for _, s, _ in items], [t for _, _, t in items], shapes, lo, hi,
+                                   tree)
+            for (req, _, _), ivs in zip(items, found):
+                self._cuts[req] = self._cut_of(k, window_mm, ivs)
+        return [self._cuts[req] for req in requests]
+
+    def _request(self, path_mm: float, toward_mm: Optional[float]) -> Tuple[int, float, Optional[float]]:
+        """The piece, the position along it and the probe's (one step toward ``toward_mm``, as
+        channel_sections takes a section's end cuts; None without) of a cut at ``path_mm``."""
         k, s = self.locate(path_mm, toward_mm)
-        e, _, off = self._pieces[k]
-        frame, lo, hi, shapes, tree = self._piece(k, window_mm)
         toward = None
         if toward_mm is not None and toward_mm != path_mm:
-            # the probe one step toward the other end, as channel_sections takes a section's end cuts
             step = min(EVENT_TOL_MM, abs(toward_mm - path_mm) / 4)
             toward = s + step if toward_mm > path_mm else s - step
-        ivs = _evaluate(frame, s, shapes, lo, hi, tree, toward=toward)
+        return k, s, toward
+
+    def _cut_of(self, k: int, window_mm: Optional[float], ivs: _Ivs) -> Cut:
+        e = self._pieces[k][0]
+        _, lo, hi, _, _ = self._piece(k, window_mm)
         layer = self._layers[e.layer_id]
         w2 = e.width_mm / 2.0
         signal = CutCopper(ROLE_SIGNAL, self.net, layer.name, -w2, w2, layer.z_bottom_mm, layer.z_top_mm)
