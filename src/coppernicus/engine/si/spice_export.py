@@ -6,8 +6,10 @@ for the developer/CI oracle (the tests run it in ngspice, never the application)
 want to simulate the channel elsewhere. Coppernicus never executes a netlist (D1: no netlist-execution
 surface in the app).
 
-Mapping (ngspice User's Manual, chapters "Circuit Elements and Models", "Transmission Lines",
-"Behavioral Sources", "Independent Sources"; SPICE sign conventions are the IR's):
+Mapping (ngspice User's Manual: the element, lossless transmission line, behavioural source and
+independent source chapters; chapter names and numbers UNVERIFIED, written from recall, the manual was
+not consulted for this module; what was MEASURED with ngspice 47 is said so below; SPICE sign
+conventions are the IR's):
 
 * :class:`Resistor`, :class:`Capacitor`, :class:`Inductor`: ``R``, ``C``, ``L`` (initial conditions as
   ``IC=``; with any of them the ``.tran`` line takes ``uic``, which makes ngspice start every OTHER
@@ -36,9 +38,11 @@ Mapping (ngspice User's Manual, chapters "Circuit Elements and Models", "Transmi
   extrapolates linearly itself, measured).
 
 Stated choices (in every netlist's header): SPICE has no zero-time edge (a ``PULSE`` with TR = 0
-takes TSTEP), so an ideal jump of a waveform at t (the IR's two PWL points at one time, a zero
-rise/fall) is written as a linear ramp from t to t + :data:`JUMP_RISE_FRACTION` × step: the value at t
-is the one before the jump, as the IR's left-continuous waveforms have it. ``.tran step stop 0 step``:
+takes TSTEP: UNVERIFIED, from recall; ngspice 47 accepted two PWL points at one time with a warning,
+"non-increasing PWL time points", measured), so an ideal jump of a waveform at t (the IR's two PWL
+points at one time, a zero rise/fall) is written as a linear ramp from t to
+t + :data:`JUMP_RISE_FRACTION` × step: the value at t is the one before the jump, as the IR's
+left-continuous waveforms have it. ``.tran step stop 0 step``:
 the maximum internal step is the native step h (the oracle compares at h). Names are rebuilt from an
 index and the IR name's letters, digits and underscores (``n<i>_<name>`` for nodes, ``<letter><i>_<name>``
 for elements), so no IR name can reach the netlist's syntax; the maps are returned.

@@ -4,7 +4,8 @@ imported by the application.
 ``ngspice -b -n -r <raw> <netlist>`` in a fresh temporary directory, with a timeout: ``-b`` batch
 mode (the netlist's ``.tran`` runs and every vector goes to the raw file), ``-n`` no ``.spiceinit``
 or ``spinit`` (nothing outside the netlist runs), ``-r`` the raw file, written in ASCII
-(``SPICE_ASCIIRAWFILE=1``, ngspice User's Manual, "Environmental variables"). The netlist comes from
+(``SPICE_ASCIIRAWFILE=1``, ngspice User's Manual, environment variables; the section name is
+UNVERIFIED, the effect is measured: ngspice 47 writes an ASCII raw file with it). The netlist comes from
 :mod:`coppernicus.engine.si.spice_export`, which never writes ``.control`` or shell-capable lines; it
 is checked again here before it runs. The ASCII raw reader follows the format ngspice writes (header
 lines, ``Variables:``, ``Values:`` with one point per block: index, then one value per line).
