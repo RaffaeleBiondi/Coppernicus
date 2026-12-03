@@ -710,8 +710,14 @@ def test_too_many_r_dc_subsections_for_a_short_line_are_capped_with_a_warning():
 def _branch_on_stub_board():
     """The stripline (F.Cu -> through via -> In2.Cu -> through via -> F.Cu) with one more track: B.Cu
     from the first via to an open end 3 mm away, past the layers the path uses through that via."""
+    return _stripline_with_arm("si_build_branch_on_stub", syn.B)
+
+
+def _stripline_with_arm(name, arm_layer):
+    """The stripline with one more track: on ``arm_layer``, from the first via to an open end 3 mm away
+    (syn.SiLine.W wide on an outer layer, W_INNER on In2.Cu)."""
     g = syn.Stripline
-    b = SyntheticBoard("si_build_branch_on_stub", syn.si_stackup())
+    b = SyntheticBoard(name, syn.si_stackup())
     b.square_pad("U1", "1", g.NET, g.X_PAD[0], 0.0, g.PAD, value="DRIVER")
     b.square_pad("U2", "1", g.NET, g.X_PAD[1], 0.0, g.PAD, value="RECEIVER")
     (p0, p1), (v0, v1) = g.X_PAD, g.X_VIA
@@ -720,7 +726,7 @@ def _branch_on_stub_board():
     b.track(g.NET, syn.IN2, g.W_INNER, (v0, 0.0), (v1, 0.0))
     b.typed_via(g.NET, v1, 0.0, g.LAYERS, "through", g.DRILL, g.VIA)
     b.track(g.NET, F, g.W, (v1, 0.0), (p1, 0.0))
-    b.track(g.NET, syn.B, g.W, (v0, 0.0), (v0, 3.0))
+    b.track(g.NET, arm_layer, g.W_INNER if arm_layer == syn.IN2 else g.W, (v0, 0.0), (v0, 3.0))
     for layer in (IN1, syn.B):
         plane = box(*g.PLANE)
         for x in g.X_VIA:
@@ -738,6 +744,44 @@ def test_an_arm_through_the_barrels_stub_is_refused():
     assert "past the layers the path traverses" in issue.message and len(issue.items) == 2
 
 
+@needs_rust
+@pytest.mark.parametrize("arm_layer, side", [(F, "a"), (syn.IN2, "b")])
+def test_an_arms_track_over_its_parents_via_comes_off_that_side(arm_layer, side):
+    """Step C fix wave (via regions): an open arm leaving the stripline's first via on a layer the path
+    traverses (F.Cu, the entry; In2.Cu, the exit) starts in its parent's via region: its track over the
+    via pad (half the pad, 0.3 mm) keeps its delay on the arm's first line (each path's centre line
+    conserved, 1e-9) and its C' x length comes off the pi's end on the arm's side, with the parent's own
+    track there: that end holds 2 x 0.3 mm of track, C = C/2 less both lines' C' x 0.3 mm (1e-9)."""
+    inp = B.channel_inputs(_stripline_with_arm("si_build_arm_at_via", arm_layer), _channel(),
+                           syn.si_materials(), t_r_s=RISE_S)
+    built = B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))]))
+    assert built.circuit is not None, built.issues
+    parent, arm = inp.paths
+    assert arm.parent == parent.index and arm.skip_region is not None
+    for P in (parent, arm):
+        secs = [s for s in built.sections if s.path == P.index]
+        own = math.fsum(s.end_mm - s.start_mm for s in secs if s.segment >= 0)
+        given = math.fsum(s.region_track_mm for s in secs)
+        assert own + given == pytest.approx(P.path.track_length_mm, rel=EXACT, abs=0.0)
+    half_pad = syn.Stripline.VIA / 2
+    disc = next(d for d in parent.discontinuities.discontinuities if d.kind == "via" and d.items == ("v0",))
+    r = parent.extraction.sections.regions[disc.region]
+    boundary = r.start_mm if side == "a" else r.end_mm
+    own_seg = next(x for x in parent.extraction.segments
+                   if abs((x.end_mm if side == "a" else x.start_mm) - boundary) <= 1e-6)
+    arm_r = arm.extraction.sections.regions[arm.skip_region]
+    arm_seg = next(x for x in arm.extraction.segments if abs(x.start_mm - arm_r.end_mm) <= 1e-6)
+    c_track = math.fsum(x.extraction.delay_s_per_m / x.extraction.z_line_ohm * half_pad * 1e-3
+                        for x in (own_seg, arm_seg))
+    (via,) = [m for m in built.lumped if m.kind == "via" and m.item == "v0"]
+    v = via.values
+    assert v[f"track_{side}_mm"] == pytest.approx(2 * half_pad, rel=EXACT, abs=0.0)
+    assert v[f"c_track_{side}_f"] == pytest.approx(c_track, rel=EXACT, abs=0.0)
+    assert v[f"c_end_{side}_f"] == pytest.approx(v["c_end_f"] - c_track, rel=EXACT, abs=0.0)
+    assert not any("has no pi" in a for a in built.assumptions)
+
+
+@needs_rust
 @pytest.mark.parametrize("end", ["path", "loop"])
 def test_an_arm_coming_back_is_refused_by_the_walker_itself(end):
     """E-M6 (_arm's own refusal): an arm that comes back to the path or to itself is refused as LOOP_ARM

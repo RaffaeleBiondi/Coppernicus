@@ -1361,7 +1361,7 @@ SI_THRESHOLD_PRESETS = ("jesd8_lvcmos33", "jesd8_25", "jesd8_18", "jesd8_15", "j
 SI_LIMIT_KEYS = ("overshoot_v", "undershoot_v", "ringback_margin_v", "settling_band_v",
                  "settling_time_s", "delay_max_s", "delay_min_s", "rise_time_max_s", "fall_time_max_s")
 # The line-impedance limits ``si extract`` judges (Task 1.8 fix round), apart from the waveform
-# limits above (engine/si/verdicts.py checks only those): ohms, above 0, the minimum below the maximum.
+# limits above (coppernicus/si_verdicts.py checks only those): ohms, above 0, the minimum below the maximum.
 SI_Z0_LIMIT_KEYS = ("z0_min_ohm", "z0_max_ohm")
 # Limits that are a band or a time span and so cannot be 0 (a zero band or time is never met).
 _SI_LIMITS_ABOVE_ZERO = ("settling_band_v", "settling_time_s", "rise_time_max_s", "fall_time_max_s")
