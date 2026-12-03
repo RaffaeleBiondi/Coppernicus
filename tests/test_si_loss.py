@@ -28,6 +28,7 @@ from coppernicus.engine.si import loss
 from coppernicus.engine.si.stackup import SiStackup
 from coppernicus.engine.si.xsection import (
     Conductor,
+    ConformalCoat,
     CrossSection,
     DielectricBand,
     DomainBox,
@@ -345,6 +346,39 @@ def test_unreliable_extraction_marks_the_skin_estimate_unreliable():
     e = loss.loss_estimate(_microstrip(), STACKUP, t_r_s=T_R, temp_c=20.0, control=ErrorControl(levels=2))
     assert e.r_ac_estimated and e.r_ac_reliable is False
     assert any("not reliable" in w for w in e.warnings)
+
+
+@needs_rust
+def test_fast_edge_leaves_the_skin_difference_unresolved():
+    """R' grows as sqrt(f_k), its propagated error as f_k: at t_r 100 ps on the microstrip the error
+    reaches R' itself (measured 1.97 R'), so R' is marked not reliable, the warning says why, and the
+    upper end still carries R' plus its error (conservative)."""
+    e = loss.loss_estimate(_microstrip(), STACKUP, t_r_s=100e-12, temp_c=20.0)
+    print(f"t_r 100 ps: R' {e.r_ac_ohm_per_m:.4g} +- {e.r_ac_error_ohm_per_m:.4g} ohm/m")
+    assert e.r_ac_estimated and e.r_ac_reliable is False
+    assert e.r_ac_error_ohm_per_m >= e.r_ac_ohm_per_m
+    assert any("reaches R' itself" in w for w in e.warnings)
+    assert e.alpha_c_upper_np_per_m == pytest.approx(
+        max(0.0, e.r_ac_ohm_per_m + e.r_ac_error_ohm_per_m - e.r_dc_ohm_per_m) / (2 * e.z0_ohm), rel=1e-12)
+
+
+@needs_rust
+def test_estimate_with_a_neighbour_and_a_solder_mask():
+    """A neighbour signal conductor (row 1) and a conformal mask: the line is row 0, Z0 = sqrt(L00/C00)
+    and alpha_d from C_tand,00 (the mask is lossless, so tan_d,eff stays below the substrate's), the
+    neighbour receded with the rest; the estimate runs and stays self-consistent."""
+    base = _microstrip()
+    neighbour = Conductor("neighbour:N", "signal", (PolygonShape.rectangle(0.45, 0.75, 0.2, 0.235),), "N")
+    coat = ConformalCoat(surface_z_mm=0.2, side="top", thickness_mm=0.02, epsilon_r=3.5)
+    section = CrossSection((*base.conductors, neighbour), base.dielectrics, base.box, coats=(coat,))
+    e = loss.loss_estimate(section, STACKUP, t_r_s=T_R, temp_c=20.0)
+    print(f"neighbour + mask: Z0 {e.z0_ohm:.4g} ohm, R' {e.r_ac_ohm_per_m:.4g} "
+          f"+- {e.r_ac_error_ohm_per_m:.4g}, reliable {e.r_ac_reliable}, "
+          f"tan_d,eff {e.effective_loss_tangent:.4g}")
+    assert e.r_ac_estimated and e.r_ac_ohm_per_m > e.r_dc_ohm_per_m
+    assert 0 < e.effective_loss_tangent < TAND
+    assert e.alpha_d_np_per_m == pytest.approx(math.pi * e.f_k_hz * e.c_tand_f_per_m * e.z0_ohm, rel=1e-12)
+    assert e.r_dc_ohm_per_m == pytest.approx(loss.r_dc_ohm_per_m(base, RHO), rel=1e-12)
 
 
 @needs_rust

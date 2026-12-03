@@ -348,7 +348,8 @@ def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float
     Wheeler's rule).
 
     Raises ValueError for a non-positive or non-finite ``t_r_s``, a non-finite ``temp_c``, a resistivity
-    at ``temp_c`` that is not positive, a line with no copper area, or a line with no reference (no Z0);
+    at ``temp_c`` that is not positive, a line with no copper area, or a line with no reference (no Z0; a
+    neighbour with none only makes the extraction's estimate not reliable, said in the warnings);
     the extraction's errors as :func:`~coppernicus.engine.si.xsection_accuracy.extract` raises them."""
     _check_section(section)
     f_k = knee_frequency_hz(t_r_s)
@@ -364,9 +365,8 @@ def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float
     mesh = resolved(section, MeshSettings() if settings is None else settings)
 
     ext = extract(section, mesh, control)
-    if ext.no_reference:
-        raise ValueError(f"the line has no reference ({', '.join(ext.no_reference)}): no Z0, no loss "
-                         "estimate")
+    if ext.names[0] in ext.no_reference:
+        raise ValueError(f"the line {ext.names[0]!r} has no reference: no Z0, no loss estimate")
     l00, c00 = float(ext.l_h_per_m[0, 0]), float(ext.c_f_per_m[0, 0])
     ct00 = float(ext.c_tand_f_per_m[0, 0])
     z0 = math.sqrt(l00 / c00)
