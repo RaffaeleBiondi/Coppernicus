@@ -619,8 +619,10 @@ def _node_owner(pts: np.ndarray, tris: np.ndarray, verts, segs, owner, prep: _Pr
         raise ValueError("a mesh node lies on two conductors")
     node[node == n_c + 1] = -1
     edges = np.sort(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1)
-    uniq, count = np.unique(edges, axis=0, return_counts=True)
-    loose = np.unique(uniq[count == 1])
+    keys = edges[:, 0].astype(np.int64) * len(pts) + edges[:, 1]      # one integer per edge (fast unique)
+    uniq, count = np.unique(keys, return_counts=True)
+    boundary = uniq[count == 1]
+    loose = np.unique(np.concatenate([boundary // len(pts), boundary % len(pts)]))
     loose = loose[node[loose] < 0]
     if len(loose):
         x, z = pts[loose[0]]
