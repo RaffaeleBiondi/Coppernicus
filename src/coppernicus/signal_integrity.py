@@ -63,7 +63,7 @@ from coppernicus.results import (
     SiRoute,
     SiSegment,
 )
-from coppernicus.si_verdicts import FAIL, Verdict, combine, ranked
+from coppernicus.si_verdicts import Verdict, combine, ranked
 
 # Accuracy classes (reported, never a verdict).
 WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE = (
