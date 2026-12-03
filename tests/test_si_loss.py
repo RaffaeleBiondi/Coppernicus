@@ -139,8 +139,11 @@ def test_r_dc_needs_a_cross_section():
 
 
 def test_knee_frequency_and_skin_depth_formulas():
-    """f_k = 0.35 / t_r (spec D5, A2) and delta = sqrt(rho / (pi f mu0)) (exact, 1e-12)."""
-    assert loss.knee_frequency_hz(1e-9) == pytest.approx(3.5e8, rel=1e-12)
+    """f_k = 0.35 / t_10_90 (spec D5, A2) with t_10_90 = 0.8 t_r, t_r the 0-100 % ramp (ruling E-M10 = V-M11:
+    t_r_s is the 0-100 % ramp everywhere, loss.py converts explicitly; a linear ramp's 10-90 % time is 0.8
+    of it), and delta = sqrt(rho / (pi f mu0)) (exact, 1e-12)."""
+    assert loss.EDGE_10_90_PER_RAMP == 0.8
+    assert loss.knee_frequency_hz(1e-9) == pytest.approx(0.35 / 0.8e-9, rel=1e-12)
     d = loss.skin_depth_m(RHO, 1e9)
     assert d == pytest.approx(math.sqrt(RHO / (math.pi * 1e9 * mu_0)), rel=1e-12)
     for bad in (0.0, -1e-9, math.nan, math.inf):
@@ -286,7 +289,12 @@ def test_vacuum_surface_charge_accessor():
 @pytest.fixture(scope="module", params=[1e9, 1e8], ids=["1GHz", "100MHz"])
 def coax(request):
     f_k = request.param
-    return f_k, loss.loss_estimate(_coax(), STACKUP, t_r_s=0.35 / f_k, temp_c=20.0)
+    return f_k, loss.loss_estimate(_coax(), STACKUP, t_r_s=_ramp_for(f_k), temp_c=20.0)
+
+
+def _ramp_for(f_k: float) -> float:
+    """The 0-100 % ramp whose knee is f_k: t_r = 0.35 / (0.8 f_k) (the gates below aim at f_k)."""
+    return loss.KNEE_FACTOR / (loss.EDGE_10_90_PER_RAMP * f_k)
 
 
 def _closed(f_k: float):
@@ -464,7 +472,7 @@ def test_wheeler_cross_check_agrees_where_it_is_reliable():
     R_s/(2 pi)(1/a + 1/b) (omega mu0 delta/2 = R_s); their difference, (delta/4)(1/a - 1/b) relative to
     first order, is neither method's error. The primary without its return term would fail it."""
     f_k = 1e6
-    e = loss.loss_estimate(_coax(), STACKUP, t_r_s=0.35 / f_k, temp_c=20.0, cross_check=True)
+    e = loss.loss_estimate(_coax(), STACKUP, t_r_s=_ramp_for(f_k), temp_c=20.0, cross_check=True)
     rs, delta, exact_p = _closed(f_k)
     a, b = A_MM * 1e-3, B_MM * 1e-3
     exact_w = 2 * math.pi * f_k * mu_0 / (2 * math.pi) * (math.log((b + delta / 2) / (a - delta / 2))
@@ -512,6 +520,12 @@ def test_copper_thinner_than_the_skin_limit_is_not_estimated():
     assert e.alpha_c_np_per_m == 0.0 == e.alpha_c_upper_np_per_m
     assert e.alpha_u_np_per_m == e.alpha_d_np_per_m > 0
     assert any("conductor loss above DC is not estimated" in a for a in e.assumptions)
+    # V-M10 with the queued 2.8 item: never quiet. Even a 1 mm channel (A_u far below 1 %) warns, with the
+    # reason (the copper thinner than 2.284 delta), and the estimate says why too.
+    assert "thinner than" in e.r_ac_reason and any("not estimated" in w for w in e.warnings)
+    ch = loss.channel_loss([e], [1.0], waveform_error_pct_of_swing=1.0)
+    assert ch.lost_upper_pct < 1.0 and ch.warn and ch.not_estimated == (0,)
+    assert any("not estimated on section(s) [0]" in w and "thinner than" in w for w in ch.warnings)
 
 
 @needs_rust
@@ -533,6 +547,12 @@ def test_unreliable_levels_mark_the_skin_estimate_unreliable():
     assert e.r_ac_estimated and e.r_ac_reliable is False
     assert e.skin.order_source == "declared" and e.skin.order == pytest.approx(1 / 3, rel=1e-12)
     assert any("not reliable" in w for w in e.warnings)
+    # the queued 2.8 item: an unreliable estimate makes the channel's warning conservative (it warns, with
+    # the reason), however small A_u's upper end is
+    assert "two mesh levels" in e.r_ac_reason
+    ch = loss.channel_loss([e], [1.0], waveform_error_pct_of_swing=1.0)
+    assert ch.lost_upper_pct < 1.0 and ch.warn and ch.unreliable == (0,)
+    assert any("not reliable on section(s) [0]" in w and "two mesh levels" in w for w in ch.warnings)
 
 
 @needs_rust
@@ -672,3 +692,28 @@ def test_channel_refuses_bad_input(microstrip):
     other = dataclasses.replace(microstrip, t_r_s=2 * T_R, f_k_hz=microstrip.f_k_hz / 2)
     with pytest.raises(ValueError, match="rise time"):
         loss.channel_loss([microstrip, other], [1.0, 1.0], waveform_error_pct_of_swing=1.0)
+
+
+@needs_rust
+def test_the_knee_comes_from_the_0_100_ramp(microstrip):
+    """Ruling E-M10 = V-M11: loss_estimate's t_r_s is the 0-100 % ramp (the builder's and the extractor's
+    t_r_s); f_k = 0.35 / (0.8 t_r), the 10-90 % edge given back, and the conversion stated."""
+    assert microstrip.f_k_hz == pytest.approx(0.35 / (0.8 * T_R), rel=1e-12)
+    assert microstrip.edge_10_90_s == pytest.approx(0.8 * T_R, rel=1e-12)
+    assert any("0-100 %" in a and "0.8" in a for a in microstrip.assumptions)
+
+
+@needs_rust
+def test_a_cut_without_its_skin_factor_is_not_estimated_with_the_cuts_reason():
+    """M1 fix-wave concern FA-2: a cut extraction whose skin factor was not computed is a section whose
+    conductor loss above DC is not estimated, with the cut's own reason (not a fixed one), and the
+    channel warns (V-M10)."""
+    settings = ExtractorSettings()
+    cut_ext = extract_cut(_cut(), settings, cache=ExtractionCache(memory=False, disk=False))
+    reason = "RuntimeError: an invented failure"
+    no_skin = dataclasses.replace(cut_ext, skin=None, skin_reason=reason)
+    section = cut_cross_section(_cut(), settings).section
+    e = loss.loss_estimate(section, STACKUP, t_r_s=T_R, temp_c=20.0, extraction=no_skin)
+    assert not e.r_ac_estimated and e.r_ac_ohm_per_m == e.r_dc_ohm_per_m and reason in e.r_ac_reason
+    assert any(reason in a and "not estimated" in a for a in e.assumptions)
+    assert loss.channel_loss([e], [1.0], waveform_error_pct_of_swing=1.0).warn

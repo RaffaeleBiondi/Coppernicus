@@ -13,9 +13,12 @@ path's resistance is neglected; the transient carries R_dc as lumped series resi
 lines (Task 2.1) and no shunt G (D5 REVISED).
 
 The loss estimate (spec D5 REVISED, A2). The transient's lines are lossless plus R_dc; what they leave
-out is estimated at one frequency, the stimulus knee f_k = 0.35/t_r (spec D5; t_r the 10-90 % edge;
-0.35 ≈ ln 9/(2π) = 0.3497 is the -3 dB bandwidth of a first-order response with that rise time:
-t_r = τ ln 9 and f_3dB = 1/(2πτ), derived here), per section:
+out is estimated at one frequency, the stimulus knee f_k = 0.35/t_10_90 (spec D5; t_10_90 the 10-90 %
+edge; 0.35 ≈ ln 9/(2π) = 0.3497 is the -3 dB bandwidth of a first-order response with that rise time:
+t_10_90 = τ ln 9 and f_3dB = 1/(2πτ), derived here), per section. The argument ``t_r_s`` is the 0-100 %
+ramp, as every t_r_s of the SI engine (build, extract, solve; ruling E-M10 = V-M11), converted here in
+one place: t_10_90 = 0.8·t_r (:data:`EDGE_10_90_PER_RAMP`; exact for a linear ramp, declared for any
+other edge shape):
 
 - Skin depth δ = √(ρ/(π f_k μ0)) (copper non-magnetic, μr = 1, declared) and surface resistance
   R_s = ρ/δ = √(π f_k μ0 ρ). Source: D. M. Pozar, Microwave Engineering, 4th ed., Wiley 2012, ch. 1,
@@ -89,8 +92,16 @@ t_r = τ ln 9 and f_3dB = 1/(2πτ), derived here), per section:
   (:data:`SKIN_MIN_THICKNESS_PER_DELTA` = 2.284 δ; the inscribed-disc test is an erosion); otherwise,
   and for zero-thickness copper (a segment: its two faces are not separated, and a knife edge's
   ρ_s² ~ 1/r is not integrable), R' = R_dc and an assumption says the conductor loss above DC is not
-  estimated (in the slab model the excess left out is below (u* − 1)·R_dc = 14 % of R_dc, f increasing
-  from 1).
+  estimated (in the slab model the line's own excess left out is below (u* − 1)·R_dc = 14 % of R_dc, f
+  increasing from 1; the return's resistance at f_k is not bounded). A cut extraction whose skin factor
+  could not be computed (:attr:`~coppernicus.engine.si.extract.CutExtraction.skin` None, its reason in
+  ``skin_reason``) is not estimated in the same way, with that reason. Either way, and when R' is
+  estimated but not reliable (its error is not a bound), the channel's accuracy warning is given, with
+  the reason (Step C fix-wave rulings: never quiet; cost: more warnings than needed, never fewer).
+  The thickness test covers every conductor, not only the line and its references: a thin neighbour's
+  induced currents are not shown to lose less than the thick-copper estimate (for an antisymmetric
+  slab current Re[(1+j)u·tanh((1+j)u)]/u peaks at 1.09, near u = π/2), so narrowing the test could
+  quieten a warning.
 - Dielectric: G = ω_k·C_tand (C_tand the energy-weighted Φᵀ K(ε tanδ) Φ of Task 0.3a, frequency-
   independent tanδ), and for a low-loss line α_d = G·Z0/2 (Pozar, ch. 2, sec. 2.7 "The low-loss
   line", α ≈ ½(R/Z0 + G·Z0); UNVERIFIED: from memory); in a homogeneous medium this is the TEM
@@ -106,7 +117,9 @@ t_r = τ ln 9 and f_3dB = 1/(2πτ), derived here), per section:
   ruling (a): the same 1 % of swing budget as the timestep, spec A3), every estimate at its error's
   end (follow-up ruling 3): R' plus its error, Z0 low by the extraction's estimate e (α_c ∝ 1/Z0), α_d
   high by 2e (the delay √(L C) within e, and tanδ_eff = C_tand/C, an energy-weighted mean of tanδ, exact
-  in one medium, taken within e too): "results optimistic". Never a verdict change (D5 REVISED).
+  in one medium, taken within e too): "results optimistic". When a section's R' is not estimated or
+  not reliable that upper end is no bound, so the warning is given whatever A_u, with the reason
+  (Step C fix-wave rulings, V-M10: never quiet). Never a verdict change (D5 REVISED).
 
 Not modelled, declared: copper surface roughness (it raises the conductor loss above the smooth-copper
 value: the estimate is optimistic there), the spread of the edge's spectrum beyond f_k, the frequency
@@ -164,8 +177,11 @@ R_DC_ASSUMPTION = ("R_dc = ρ(T)/A of the line's copper area in the cut (uniform
                    "etched shape when the cut is etched); the return path's resistance is neglected "
                    "(spec A2)")
 
-#: The stimulus knee f_k = KNEE_FACTOR / t_r (spec D5, A2).
+#: The stimulus knee f_k = KNEE_FACTOR / t_10_90 (spec D5, A2).
 KNEE_FACTOR = 0.35
+#: A linear ramp's 10-90 % time over its 0-100 % time: t_r_s (the 0-100 % ramp, ruling E-M10) to the
+#: 10-90 % edge of the knee, converted here only.
+EDGE_10_90_PER_RAMP = 0.8
 
 
 def slab_resistance_ratio(u):
@@ -204,8 +220,10 @@ ORDER_FLOOR_SHARE = ORDER_FLOOR / P1_ORDER_RANGE[0]
 
 #: The assumptions of every estimate (numbers per section are in the fields).
 ASSUMPTIONS = (
-    f"loss estimate at the stimulus knee f_k = {KNEE_FACTOR:g}/t_r only (spec D5; the -3 dB bandwidth of a "
-    "first-order edge of 10-90 % rise time t_r); the edge's spectrum beyond f_k is not estimated",
+    f"loss estimate at the stimulus knee f_k = {KNEE_FACTOR:g}/t_10_90 only (spec D5; the -3 dB bandwidth of "
+    "a first-order edge of 10-90 % rise time t_10_90); the edge's spectrum beyond f_k is not estimated",
+    f"t_r is the 0-100 % ramp (ruling E-M10); t_10_90 = {EDGE_10_90_PER_RAMP:g}·t_r, exact for a linear "
+    "ramp, declared for any other edge shape",
     "skin depth δ = √(ρ/(π f_k μ0)) and R_s = ρ/δ, copper non-magnetic (Pozar, Microwave Engineering, 4th "
     "ed., ch. 1, sec. 1.7; UNVERIFIED)",
     "conductor loss by the perturbation (power-loss) method on the extraction's vacuum solve: TEM surface "
@@ -289,8 +307,9 @@ def r_dc_ohm_per_m(section: CrossSection, rho_ohm_m: float) -> float:
 
 
 def knee_frequency_hz(t_r_s: float) -> float:
-    """f_k = 0.35 / t_r (spec D5, A2), ``t_r_s`` the 10-90 % edge."""
-    return KNEE_FACTOR / _positive("t_r_s", t_r_s)
+    """f_k = 0.35 / t_10_90 (spec D5, A2) with t_10_90 = :data:`EDGE_10_90_PER_RAMP`·``t_r_s``, ``t_r_s``
+    the 0-100 % ramp (s; the convention of every t_r_s in the SI engine, ruling E-M10)."""
+    return KNEE_FACTOR / (EDGE_10_90_PER_RAMP * _positive("t_r_s", t_r_s))
 
 
 def skin_depth_m(rho_ohm_m: float, f_hz: float) -> float:
@@ -445,20 +464,27 @@ class SkinFactor:
         return cls(**d)
 
 
+class SkinNotApplicable(ValueError):
+    """The skin factor does not apply to this input (a solve without the vacuum surface charge, or
+    zero-thickness copper, which has no surface charge density): a property of the section, so an
+    extraction without its skin factor may be stored. Any other error from :func:`skin_factor` is
+    unexpected (the extractor then does not store the result: a later run computes it again)."""
+
+
 def _level_factors(result: CrossSectionResult) -> Tuple[np.ndarray, np.ndarray, Tuple[str, ...], int]:
     """Per conductor of one solve (the box last): Σ q²/l (1/m) and Σ q (C/m) for a unit charge on the
     line (the first signal) and zero net charge on the other signals; the names; the line's index."""
     surf = result.vacuum_surface
     if surf is None:
-        raise ValueError("the solve carries no vacuum surface charge (xsection.SurfaceCharge)")
+        raise SkinNotApplicable("the solve carries no vacuum surface charge (xsection.SurfaceCharge)")
     line = surf.excitation_conductor[0]
     if surf.conductor_names[line] != result.names[0]:
         raise ValueError("the surface charge's first excitation is not the line")
     zero = surf.dual_length_mm <= 0.0
     if np.any(zero):
         k = int(surf.owner[np.flatnonzero(zero)[0]])
-        raise ValueError(f"conductor {surf.conductor_names[k]!r} holds zero-thickness copper: no surface "
-                         "charge density (its two faces are not separated)")
+        raise SkinNotApplicable(f"conductor {surf.conductor_names[k]!r} holds zero-thickness copper: no "
+                                "surface charge density (its two faces are not separated)")
     unit = np.zeros(len(result.names))
     unit[0] = 1.0
     q = surf.charge_f_per_m @ np.linalg.solve(np.asarray(result.c0_f_per_m, dtype=float), unit)
@@ -577,7 +603,9 @@ class ConductorLoss:
 class LossEstimate:
     """The loss of one section the transient does not model, at f_k (module docstring).
 
-    ``f_k_hz`` = 0.35/``t_r_s``; ``temp_c``, ``rho_ohm_m`` (ρ at it), ``skin_depth_m``,
+    ``f_k_hz`` = 0.35/(0.8·``t_r_s``), ``t_r_s`` the 0-100 % ramp (:attr:`edge_10_90_s` its 10-90 %
+    edge); ``r_ac_reason``: why R' is not estimated or not reliable (None when it is both; the channel
+    then warns, :func:`channel_loss`); ``temp_c``, ``rho_ohm_m`` (ρ at it), ``skin_depth_m``,
     ``surface_resistance_ohm`` (R_s = ρ/δ); ``r_dc_ohm_per_m`` (the line's, modelled);
     ``r_ac_ohm_per_m`` the perturbational R' (the line's and its returns'; = R_dc when not estimated),
     ``r_ac_error_ohm_per_m`` its estimated error (0 when not estimated), ``r_ac_estimated`` (False: δ
@@ -621,14 +649,24 @@ class LossEstimate:
     alpha_u_upper_np_per_m: float
     assumptions: Tuple[str, ...]
     warnings: Tuple[str, ...]
+    r_ac_reason: Optional[str] = None
+
+    @property
+    def edge_10_90_s(self) -> float:
+        """The 10-90 % edge the knee is taken from: :data:`EDGE_10_90_PER_RAMP`·``t_r_s`` (s)."""
+        return EDGE_10_90_PER_RAMP * self.t_r_s
+
+
+SkinSource = Callable[[], Tuple[Optional[SkinFactor], Optional[str]]]
 
 
 def _source(section: CrossSection, extraction, settings: Optional[MeshSettings],
-            control: Optional[ErrorControl]) -> Tuple[object, bool, float, bool, Callable[[], SkinFactor]]:
+            control: Optional[ErrorControl]) -> Tuple[object, bool, float, bool, SkinSource]:
     """(the extraction, the line has no reference, the extraction's estimate %, reliable, the skin factor
-    on demand) from ``extraction``: None (extract ``section`` once), an
-    :class:`~coppernicus.engine.si.xsection_accuracy.Extraction` or a
-    :class:`~coppernicus.engine.si.extract.CutExtraction` of ``section``."""
+    on demand as (factor, None) or (None, why it is missing)) from ``extraction``: None (extract
+    ``section`` once), an :class:`~coppernicus.engine.si.xsection_accuracy.Extraction` or a
+    :class:`~coppernicus.engine.si.extract.CutExtraction` of ``section`` (whose skin factor may be
+    missing: its ``skin_reason`` says why, M1 fix-wave FA-2)."""
     from coppernicus.engine.si.extract import CutExtraction  # extract imports this module
 
     if extraction is None:
@@ -640,18 +678,18 @@ def _source(section: CrossSection, extraction, settings: Optional[MeshSettings],
         line_no_ref = ext.names[0] in ext.no_reference
         estimate, reliable = float(ext.error_estimate_pct), bool(ext.estimate_reliable)
 
-        def skin() -> SkinFactor:
-            return skin_factor(section, ext)
+        def skin() -> Tuple[Optional[SkinFactor], Optional[str]]:
+            return skin_factor(section, ext), None
     elif isinstance(extraction, CutExtraction):
         cut = extraction
         line_no_ref = bool(cut.no_reference)
         estimate, reliable = float(cut.estimate_pct), bool(cut.estimate_reliable)
 
-        def skin() -> SkinFactor:
+        def skin() -> Tuple[Optional[SkinFactor], Optional[str]]:
             if cut.skin is None:
-                raise ValueError("the cut's extraction carries no skin factor (its copper has no surface "
-                                 "charge density): no conductor loss estimate")
-            return cut.skin
+                why = getattr(cut, "skin_reason", None) or "no reason recorded"
+                return None, f"the cut's extraction carries no skin factor ({why})"
+            return cut.skin, None
     else:
         raise ValueError(f"extraction must be an xsection_accuracy.Extraction or an extract.CutExtraction of "
                          f"the section, not {type(extraction).__name__}")
@@ -678,7 +716,8 @@ def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float
                   settings: Optional[MeshSettings] = None, control: Optional[ErrorControl] = None,
                   cross_check: bool = False) -> LossEstimate:
     """The loss of ``section`` (a :class:`~coppernicus.engine.si.xsection.CrossSection`, the line its first
-    signal conductor) that the transient does not model, at f_k = 0.35/``t_r_s`` (module docstring).
+    signal conductor) that the transient does not model, at f_k = 0.35/(0.8·``t_r_s``), ``t_r_s`` the 0-100 %
+    ramp (module docstring).
     ``stackup``: the board's :class:`~coppernicus.engine.si.stackup.SiStackup` (ρ at ``temp_c`` degC from
     ``copper_resistivity_at``; the dielectrics come with the section). ``extraction``: the section's
     extraction, reused (no solve): an :class:`~coppernicus.engine.si.xsection_accuracy.Extraction`, or
@@ -728,15 +767,25 @@ def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float
                         "an unknown error")
     limit = skin_limit(section, delta * 1e3)
     skin: Optional[SkinFactor] = None
+    missing: Optional[str] = None
+    if limit is None:
+        skin, missing = skin_of()
     split: Tuple[ConductorLoss, ...] = ()
     r_line = r_return = w_r = w_err = None
+    r_ac_reason: Optional[str] = None
     if limit is not None:
+        r_ac_reason = limit
         assumptions.append(f"the conductor loss above DC is not estimated (R' = R_dc): {limit}; the skin "
                            "estimate needs δ ≪ the copper (the slab model leaves out less than "
-                           f"{SLAB_CROSSOVER_U - 1:.3g} × R_dc there)")
+                           f"{SLAB_CROSSOVER_U - 1:.3g} × R_dc of the line's own resistance there)")
+    elif skin is None:
+        r_ac_reason = missing
+        assumptions.append(f"the conductor loss above DC is not estimated (R' = R_dc): {missing}")
+    if skin is None:
+        warnings.append(f"the conductor loss above DC is not estimated ({r_ac_reason}): A_u leaves it out, "
+                        "so the channel's accuracy warning is given whatever A_u")
         r_ac, r_err, reliable = r_dc, 0.0, None
     else:
-        skin = skin_of()
         r_ac = rs * skin.factor_per_m
         r_err = r_ac * skin.error_pct / 100.0
         split = tuple(ConductorLoss(p.name, p.current_share, rs * p.factor_per_m) for p in skin.parts)
@@ -754,8 +803,10 @@ def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float
             f"{p.name} {p.current_share:.4g}, {p.r_ohm_per_m:.4g} ohm/m" for p in split))
         if not reliable:
             why = list(skin.warnings) or ["the error reaches R' itself"]
-            warnings.append(f"the skin estimate R' {r_ac:.4g} ohm/m is not reliable ({'; '.join(why)}): the "
-                            f"warning uses its upper end R' + {r_err:.3g} ohm/m")
+            r_ac_reason = "; ".join(why)
+            warnings.append(f"the skin estimate R' {r_ac:.4g} ohm/m is not reliable ({r_ac_reason}): A_u "
+                            f"uses its upper end R' + {r_err:.3g} ohm/m, which is no bound, so the channel's "
+                            "accuracy warning is given whatever A_u")
         if cross_check:
             w, err_w, rel_w = _wheeler(section, omega, delta * 1e3, settings, control)
             share = err_w / r_ac
@@ -784,14 +835,14 @@ def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float
     return LossEstimate(
         f_k_hz=f_k, t_r_s=float(t_r_s), temp_c=float(temp_c), rho_ohm_m=rho, skin_depth_m=delta,
         surface_resistance_ohm=rs, r_dc_ohm_per_m=r_dc, r_ac_ohm_per_m=r_ac, r_ac_error_ohm_per_m=r_err,
-        r_ac_estimated=limit is None, r_ac_reliable=reliable, r_ac_line_ohm_per_m=r_line,
+        r_ac_estimated=skin is not None, r_ac_reliable=reliable, r_ac_line_ohm_per_m=r_line,
         r_ac_return_ohm_per_m=r_return, current_split=split, skin=skin, wheeler_r_ohm_per_m=w_r,
         wheeler_error_ohm_per_m=w_err, z0_ohm=z0, c_tand_f_per_m=ct00, effective_loss_tangent=ct00 / c00,
         extraction_error_pct=e_pct, extraction_reliable=ext_reliable,
         alpha_c_np_per_m=alpha_c, alpha_c_upper_np_per_m=alpha_c_upper, alpha_d_np_per_m=alpha_d,
         alpha_d_upper_np_per_m=alpha_d_upper, alpha_u_np_per_m=alpha_c + alpha_d,
         alpha_u_upper_np_per_m=alpha_c_upper + alpha_d_upper,
-        assumptions=tuple(assumptions), warnings=tuple(warnings))
+        assumptions=tuple(assumptions), warnings=tuple(warnings), r_ac_reason=r_ac_reason)
 
 
 # ---- the channel -------------------------------------------------------------------------------------------
@@ -805,9 +856,10 @@ class ChannelLoss:
     end (follow-up ruling 3); ``conductor_lost_pct`` / ``conductor_lost_upper_pct`` and
     ``dielectric_lost_pct`` / ``dielectric_lost_upper_pct`` the same for each part alone;
     ``length_mm`` the sections' total; ``threshold_pct`` = waveform_error_pct_of_swing (the
-    threshold is that over 100, Q10 ruling (a)); ``warn``: ``lost_upper_pct`` > ``threshold_pct`` (the
-    warning is in ``warnings``; never a verdict change); ``not_estimated`` / ``unreliable``: the indices
-    of the sections whose R' was not estimated / is not reliable."""
+    threshold is that over 100, Q10 ruling (a)); ``warn``: ``lost_upper_pct`` > ``threshold_pct``, or a
+    section whose R' was not estimated or is not reliable (``lost_upper_pct`` is then no bound; Step C
+    fix-wave rulings: never quiet; the warning and its reason are in ``warnings``; never a verdict
+    change); ``not_estimated`` / ``unreliable``: the indices of those sections."""
     f_k_hz: float
     t_r_s: float
     length_mm: float
@@ -833,7 +885,8 @@ def channel_loss(estimates: Sequence[LossEstimate], lengths_mm: Sequence[float],
                  waveform_error_pct_of_swing: float) -> ChannelLoss:
     """A_u = 1 − exp(−Σ α_u,k l_k) over the sections (``estimates`` with their ``lengths_mm``), and the
     accuracy warning when its upper end exceeds ``waveform_error_pct_of_swing`` / 100 (the project's
-    option, required: part-2 Q10 ruling (a); module docstring). Raises ValueError for no section,
+    option, required: part-2 Q10 ruling (a); module docstring), or when a section's R' is not estimated
+    or not reliable (its upper end then no bound), with the reason. Raises ValueError for no section,
     mismatched or negative lengths, a non-positive threshold, or estimates at different rise times."""
     estimates = list(estimates)
     lengths = [float(x) for x in lengths_mm]
@@ -863,15 +916,28 @@ def channel_loss(estimates: Sequence[LossEstimate], lengths_mm: Sequence[float],
         "channel: A_u = 1 − exp(−Σ α_u,k l_k), the share of the edge amplitude at f_k lost in the copper "
         "above DC and in the dielectric, which the transient does not model; warning when its upper end "
         "(every estimate at its error's end: R' + its error, Z0 low and α_d high by the extraction's "
-        "estimates) exceeds waveform_error_pct_of_swing / 100 (part-2 Q10 ruling (a)); never a verdict "
+        "estimates) exceeds waveform_error_pct_of_swing / 100 (part-2 Q10 ruling (a)), and whenever a "
+        "section's conductor loss above DC is not estimated or not reliable (no bound then); never a verdict "
         "change (spec D5 REVISED)",
     ]
     warnings = [f"section {k}: {w}" for k, e in enumerate(estimates) for w in e.warnings]
     if not_estimated:
+        why = "; ".join(f"{k}: {estimates[k].r_ac_reason}" for k in not_estimated)
         warnings.append(f"the conductor loss above DC is not estimated on section(s) {list(not_estimated)} "
-                        "(δ comparable to the copper): A_u leaves it out")
-    warn = lost_upper > pct
-    if warn:
+                        f"({why}): A_u leaves it out, so its upper end is no bound")
+    if unreliable:
+        why = "; ".join(f"{k}: {estimates[k].r_ac_reason}" for k in unreliable)
+        warnings.append(f"the skin estimate is not reliable on section(s) {list(unreliable)} ({why}): A_u's "
+                        "upper end is no bound")
+    unbounded = bool(not_estimated or unreliable)
+    warn = lost_upper > pct or unbounded
+    if warn and lost_upper <= pct:
+        warnings.append(
+            f"A_u's upper end {lost_upper:.2g} % at f_k {f_k / 1e6:.4g} MHz is below the threshold {pct:g} % "
+            "but is no bound (the conductor loss above DC not estimated or not reliable on a section, said "
+            "above): the accuracy warning is given, results may be optimistic (Step C fix-wave rulings: "
+            "never quiet; verdicts unchanged)")
+    elif warn:
         warnings.append(
             f"about {lost_upper:.2g} % of the edge amplitude at f_k {f_k / 1e6:.4g} MHz is lost in the "
             f"copper and dielectric and is not modelled: results optimistic (estimate {lost:.2g} %, "
