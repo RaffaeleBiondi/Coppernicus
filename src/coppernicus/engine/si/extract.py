@@ -76,10 +76,11 @@ version, the mesher and its version, Task 1.4's cut key (quantized geometry, rol
 the line's, materials, masks) and the extractor settings that change the solve (etch, mesh, error
 control); in memory and as JSON in the user cache dir (``COPPERNICUS_CACHE_DIR`` redirects it); a
 corrupt or unreadable entry, or one of the wrong shape or types, is a miss. The line's net label is not
-in the key: a hit carries the current one. Both copies are bounded by :data:`CACHE_MAX_BYTES` of the
-entries' JSON: past it the disk copy drops the entries least recently written or read, down to
-:data:`CACHE_PRUNE_FRACTION` of the bound; the memory copy drops the least recently stored or read
-entry until it is within the bound (an LRU).
+in the key: a hit carries the current one. Both copies are bounded by bytes of the entries' JSON: the
+disk copy by :data:`CACHE_MAX_BYTES` (past it, it drops the entries least recently written or read, down
+to :data:`CACHE_PRUNE_FRACTION` of the bound), the memory copy by :data:`CACHE_MEMORY_MAX_BYTES`, a
+quarter of that (it drops the least recently stored or read entry until it is within its bound: an LRU;
+its Python objects take about 2.2 x their JSON, so about 140 MiB when full).
 
 Electrically short pieces (``t_r_s`` given, Q13 of the SI plan's part 2). A non-uniform piece of
 Task 1.4 whose delay τ (its middle cut's delay per metre × its length) gives 2τ/t_r ≤ ε/2 (ε the
@@ -196,12 +197,15 @@ ELECTRICALLY_SHORT = "electrically_short"
 SHORT_RUN_OVER_BOUND = "short_run_over_bound"
 VARIATION_UNMEASURED = "variation_unmeasured"
 
-#: The cache's bound (bytes of the entries' JSON), on each of its copies. It only saves time, so it must
-#: not grow without limit in the user's cache dir nor in a long-lived process: an entry is about 8 kB of
-#: JSON (7.7-8.4 kB measured on the synthetic boards' cuts), so 256 MiB holds about 32 000 cuts, hundreds
-#: of channels (a dense net is 80-100 cuts). The memory copy's Python objects take about 2.2 × their JSON
-#: (2.16-2.24 measured with tracemalloc on the synthetic neighbour board's cuts): about 560 MiB when full.
+#: The disk cache's bound (bytes of the entries' JSON). It only saves time, so it must not grow without
+#: limit in the user's cache dir: an entry is about 8 kB of JSON (7.7-8.4 kB measured on the synthetic
+#: boards' cuts), so 256 MiB holds about 32 000 cuts, hundreds of channels (a dense net is 80-100 cuts).
 CACHE_MAX_BYTES = 256 * 2 ** 20
+#: The memory copy's bound (bytes of the entries' JSON): a quarter of the disk's (owner ruling FA-3 of the
+#: Step C fix wave), about 8 000 cuts. Its Python objects take about 2.2 × their JSON (2.16-2.24 measured
+#: with tracemalloc on the synthetic neighbour board's cuts, M1 fix wave A): about 140 MiB of heap when
+#: full, in a long-lived process (the MCP server, the GUI).
+CACHE_MEMORY_MAX_BYTES = CACHE_MAX_BYTES // 4
 #: Past the bound, entries are dropped down to this fraction of it (not one per write).
 CACHE_PRUNE_FRACTION = 0.8
 #: The waveform error budget (% of the swing) of the electrically-short rule, the project's default
@@ -246,7 +250,8 @@ ASSUMPTIONS = (
     "cuts with neighbours lie outside that validation",
     "cache: by the cut's key (Task 1.4: quantized geometry, roles, nets, materials, masks), the extractor "
     "settings, this module's and Coppernicus's versions and the mesher's; in memory and in the user cache "
-    "dir, each copy bounded by the same size (the entries' JSON)",
+    "dir, each copy bounded by the entries' JSON size (the disk copy by CACHE_MAX_BYTES, the memory copy "
+    "by a quarter of it, about 2.2 × that in heap)",
 )
 
 
@@ -512,18 +517,24 @@ def default_cache_dir() -> Path:
 class ExtractionCache:
     """Cut extractions by key, in memory and/or as JSON files under ``directory`` (None: the default
     cache dir, resolved now). ``stats``: memory hits, disk hits, misses, writes, write errors, evictions
-    (disk files deleted), memory evictions. ``max_bytes``: each copy's bound, in bytes of the entries'
-    JSON (None: none): past it the disk copy drops the entries least recently written or read, the memory
-    copy the least recently stored or read (module docstring); :attr:`memory_bytes` is the memory copy's
-    size by that measure."""
+    (disk files deleted), memory evictions. Bounds, in bytes of the entries' JSON (None: none), each
+    lifted on its own: ``max_bytes`` the disk copy's (default :data:`CACHE_MAX_BYTES`; past it the entries
+    least recently written or read are dropped), ``memory_max_bytes`` the memory copy's (default
+    :data:`CACHE_MEMORY_MAX_BYTES` = CACHE_MAX_BYTES / 4; past it the least recently stored or read). The
+    memory copy's Python objects take about 2.2 × their JSON (measured), so its heap is about 2.2 ×
+    ``memory_max_bytes`` when full (about 140 MiB by default). :attr:`memory_bytes` is the memory copy's
+    size in JSON bytes."""
 
     def __init__(self, directory: Union[str, Path, None] = None, *, memory: bool = True, disk: bool = True,
-                 max_bytes: Optional[int] = CACHE_MAX_BYTES):
+                 max_bytes: Optional[int] = CACHE_MAX_BYTES,
+                 memory_max_bytes: Optional[int] = CACHE_MEMORY_MAX_BYTES):
         self.directory = (Path(directory) if directory is not None else default_cache_dir()) / CACHE_SUBDIR
         self.memory, self.disk = memory, disk
-        if max_bytes is not None and not (isinstance(max_bytes, int) and max_bytes > 0):
-            raise ValueError(f"max_bytes must be a positive int or None, not {max_bytes!r}")
+        for name, bound in (("max_bytes", max_bytes), ("memory_max_bytes", memory_max_bytes)):
+            if bound is not None and not (isinstance(bound, int) and bound > 0):
+                raise ValueError(f"{name} must be a positive int or None, not {bound!r}")
         self.max_bytes = max_bytes
+        self.memory_max_bytes = memory_max_bytes
         self._disk_bytes: Optional[int] = None        # the entries' size, scanned on the first write
         self._items: "OrderedDict[str, Tuple[dict, int]]" = OrderedDict()   # key -> (data, JSON bytes)
         self._memory_bytes = 0
@@ -540,15 +551,16 @@ class ExtractionCache:
 
     def _remember(self, key: str, data: dict, size: int) -> None:
         """Hold ``data`` (``size`` bytes of JSON) in memory as the most recent entry, then drop the least
-        recently stored or read ones while the copy exceeds :attr:`max_bytes` (the one just stored stays)."""
+        recently stored or read ones while the copy exceeds :attr:`memory_max_bytes` (the one just stored
+        stays)."""
         old = self._items.pop(key, None)
         if old is not None:
             self._memory_bytes -= old[1]
         self._items[key] = (data, size)
         self._memory_bytes += size
-        if self.max_bytes is None:
+        if self.memory_max_bytes is None:
             return
-        while self._memory_bytes > self.max_bytes and len(self._items) > 1:
+        while self._memory_bytes > self.memory_max_bytes and len(self._items) > 1:
             _, (_, gone) = self._items.popitem(last=False)
             self._memory_bytes -= gone
             self.stats["memory_evictions"] += 1

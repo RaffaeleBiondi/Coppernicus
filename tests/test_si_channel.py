@@ -1040,3 +1040,48 @@ def test_teardrop_zones_are_left_out_everywhere():
 def test_bad_input_is_an_error(kw, words):
     with pytest.raises(ChannelError, match=words):
         propose_channel(series_r_board(), **kw)
+
+
+# ---------------------------------------------------------------------- Step C fix wave (part S)
+
+def _line_over(line_layer, planes, pour_gap_mm=None, width=0.35):
+    """U1.1 (0, 0) -> a SIG track on ``line_layer`` -> U2.1 (40, 0), the pads on that layer; ``planes``:
+    {layer id: net} of planes under the whole line; ``pour_gap_mm``: a SHLD pour on the line's layer
+    beside it, that far from the track's edge."""
+    b = SyntheticBoard("line_over", si_stackup())
+    b.square_pad("U1", "1", "SIG", 0, 0, 0.6, layers=(line_layer,), value="DRIVER")
+    b.square_pad("U2", "1", "SIG", 40, 0, 0.6, layers=(line_layer,), value="RECEIVER")
+    b.track("SIG", line_layer, width, (0, 0), (40, 0))
+    for layer, net in planes.items():
+        b.zone(net, layer, box(-5, -5, 45, 5))
+    if pour_gap_mm is not None:
+        y = width / 2 + pour_gap_mm
+        b.zone("SHLD", line_layer, box(-5, y, 45, y + 3))
+    return b.snapshot()
+
+
+COVERS = [  # (line layer, planes, pour gap) -> covers {(layer, net, line layer): mm}
+    (F, {IN1: "SHLD", IN2: "GND"}, None, {("In1.Cu", "SHLD", "F.Cu"): 40.0}),
+    (IN2, {IN1: "SHLD", B: "GND"}, None,
+     {("In1.Cu", "SHLD", "In2.Cu"): 40.0, ("B.Cu", "GND", "In2.Cu"): 40.0}),
+    (IN2, {IN1: "GND", B: "VCC"}, None,
+     {("In1.Cu", "GND", "In2.Cu"): 40.0, ("B.Cu", "VCC", "In2.Cu"): 40.0}),
+    (F, {IN1: "GND", IN2: "SHLD"}, None, {("In1.Cu", "GND", "F.Cu"): 40.0}),      # In2.Cu: not next to F.Cu
+    (F, {IN1: "GND", B: "SHLD"}, None, {("In1.Cu", "GND", "F.Cu"): 40.0}),
+    (F, {IN1: "GND"}, 0.3, {("In1.Cu", "GND", "F.Cu"): 40.0}),                     # coplanar: never
+]
+
+
+@pytest.mark.parametrize("line,planes,gap,expected", COVERS)
+def test_the_proposal_measures_other_copper_under_the_line_on_the_next_copper_layers(line, planes, gap,
+                                                                                      expected):
+    """FS-1: ``covers`` gives, per copper layer next to a layer the channel's tracks are on (stackup
+    order: In2.Cu's next layers are In1.Cu and B.Cu), the length of those tracks' centre-lines over each
+    other net's copper there, seen from above; the line's own layer and layers further away are not in
+    it. The proposal's references and overlaps are unchanged."""
+    prop = propose_channel(_line_over(line, planes, gap), driver="U1.1")
+    got = {(a, n, lay): mm for a, n, lay, mm in prop.covers}
+    assert got.keys() == expected.keys()
+    for k, mm in expected.items():
+        assert got[k] == pytest.approx(mm, rel=1e-9)
+    assert {(lay, n) for lay, n, _ in prop.overlaps} >= {(a, n) for a, n, _ in got}

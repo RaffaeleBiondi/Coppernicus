@@ -73,6 +73,16 @@ Rules (each also returned in ``assumptions``)
     :func:`~coppernicus.engine.si.stackup.default_window_mm` (30 x h_near, the sections' coupling
     window, task 1.4) over the layers the channel's copper is on: the widest window proposes more
     candidates, never fewer. Which copper lies under which part of the line is for the sections.
+    Copper under the line (:attr:`ChannelProposal.covers`, for the caller's checks; owner ruling
+    FS-1 of the Step C fix wave): per copper layer next to one the channel's tracks are on (the
+    next copper layer above or below in the stackup's order, only dielectric between), the length
+    of those tracks' centre-lines lying over each other net's copper there, seen from above (more
+    than ``TOLERANCE_MM``, the topology's contact band). Such copper acts as a reference for that
+    stretch (the extraction holds every conductor not the line's at 0 V). The copper measured is
+    the reference search's: every other net's filled zones, and the tracks, pads and vias of the
+    ground/power nets and of ``measure_nets``; another signal net's tracks and pads are not (a
+    crossing signal is a neighbour, its coupling crosstalk). Copper on the line's own layer
+    (coplanar) and on layers further away is not in it. The line's pads and vias are not the line.
     Topology issues of each channel net are passed on, the net named: as warnings, except
     ``zero_length`` (info), ``loop`` (classified above) and ``islands``: an ERROR when no one
     piece of the net's copper holds all its pins (the channel is broken), else a warning (copper
@@ -257,6 +267,11 @@ class ChannelProposal:
     # window_mm of none of the channel's track centre-lines). For the caller's checks; the
     # proposal's ``references`` stay the ground/power seed.
     overlaps: Tuple[Tuple[str, str, float], ...] = ()
+    # (layer name, net, line layer name, covered_length_mm): the length of the channel's track
+    # centre-lines on ``line layer`` lying over that net's copper on ``layer``, the next copper layer
+    # above or below it, seen from above (module docstring, "Copper under the line"); the same copper
+    # as ``overlaps``. For the caller's checks.
+    covers: Tuple[Tuple[str, str, str, float], ...] = ()
 
     @property
     def blocked(self) -> bool:
@@ -494,12 +509,12 @@ class _Proposer:
             self._loops(g)
         if window_mm is None:
             window_mm = self._default_window(graphs)
-        references, overlaps = self._references(graphs, window_mm, measure_nets)
+        references, overlaps, covers = self._references(graphs, window_mm, measure_nets)
         order = {s: k for k, s in enumerate(SEVERITIES)}
         issues = tuple(sorted(self.issues, key=lambda i: order[i.severity]))
         return ChannelProposal(driver if driver is not None else start, tuple(nets), tuple(series),
                                tuple(shunt), endpoints, drv, candidates, receivers, references, issues,
-                               ASSUMPTIONS, window_mm, graphs, overlaps)
+                               ASSUMPTIONS, window_mm, graphs, overlaps, covers)
 
     def _walk(self, start: str):
         """Breadth-first from ``start`` through the series parts. Returns the nets in order, the
@@ -818,12 +833,15 @@ class _Proposer:
         return max(windows)
 
     def _references(self, graphs: Sequence[NetGraph], window_mm: float, measure_nets: Tuple[str, ...] = ()
-                    ) -> Tuple[Tuple[LayerReferences, ...], Tuple[Tuple[str, str, float], ...]]:
+                    ) -> Tuple[Tuple[LayerReferences, ...], Tuple[Tuple[str, str, float], ...],
+                               Tuple[Tuple[str, str, str, float], ...]]:
         """Per copper layer, the ground/power nets whose copper there lies within ``window_mm`` of
-        the channel's copper seen from above, the longest overlap first; and the overlap of every
-        net's copper found there (:attr:`ChannelProposal.overlaps`)."""
+        the channel's copper seen from above, the longest overlap first; the overlap of every net's
+        copper found there (:attr:`ChannelProposal.overlaps`); and that copper under the line on the
+        copper layers next to the line's (:attr:`ChannelProposal.covers`)."""
         channel = {g.net for g in graphs}
         pieces, lines = [], []
+        lines_on: Dict[int, List[LineString]] = {}      # the track centre-lines per copper layer
         for g in graphs:
             for e in g.edges:
                 if e.kind in TRACK_KINDS:
@@ -831,6 +849,7 @@ class _Proposer:
                     points, _ = _centreline(e)
                     if math.dist(points[0], points[-1]) > TOLERANCE_MM or len(points) > 2:
                         lines.append(LineString(points))
+                        lines_on.setdefault(e.layer_id, []).append(lines[-1])
             pieces += [c for node in g.nodes if (c := self._node_copper(g, node.id)) is not None]
         copper = sorted(self.snap.stackup.copper, key=lambda c: c.index)
         near: Dict[Tuple[int, str], list] = {}
@@ -848,6 +867,9 @@ class _Proposer:
         others: Dict[int, set] = {}
         name_of = {c.id: c.name for c in copper}
         overlaps: List[Tuple[str, str, float]] = []
+        covers: List[Tuple[str, str, str, float]] = []
+        stack = [c.id for c in copper]                  # top to bottom: the next layers by position
+        centre_on = {lid: shapely.union_all(ls) for lid, ls in lines_on.items()}
         for (lid, net), geoms in near.items():
             ref = shapely.union_all(geoms).intersection(window)
             overlap = 0.0
@@ -855,6 +877,12 @@ class _Proposer:
                 overlap = float(centre.intersection(ref.buffer(window_mm, quad_segs=_QUAD_SEGS)).length)
             if lid in name_of:
                 overlaps.append((name_of[lid], net, overlap))
+                k = stack.index(lid)
+                for j in (k - 1, k + 1):                # the copper layers next to this one
+                    if 0 <= j < len(stack) and stack[j] in centre_on and not ref.is_empty:
+                        mm = float(centre_on[stack[j]].intersection(ref).length)
+                        if mm > TOLERANCE_MM:
+                            covers.append((name_of[lid], net, name_of[stack[j]], mm))
             kind = self.classes.get(net, "signal")
             if kind not in (GROUND, POWER):
                 if (lid, net) in zoned:                   # the info issue names signal zones only (not
@@ -879,7 +907,8 @@ class _Proposer:
             out.append(LayerReferences(c.name, c.id, tuple(refs)))
         rank = {c.name: k for k, c in enumerate(copper)}
         overlaps.sort(key=lambda t: (rank[t[0]], _natural(t[1])))
-        return tuple(out), tuple(overlaps)
+        covers.sort(key=lambda t: (rank[t[0]], _natural(t[1]), rank[t[2]]))
+        return tuple(out), tuple(overlaps), tuple(covers)
 
     def _other_copper(self, channel: set, bounds, measure_nets: Tuple[str, ...] = ()):
         """(layer, net, copper, from a zone) of every other net's zone, and of every ground/power
