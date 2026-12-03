@@ -42,7 +42,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from shapely.geometry import box
+from shapely.geometry import Point, box
 from si_ngspice import NGSPICE, needs_ngspice, read_ascii_raw
 from si_refs import lattice
 
@@ -160,6 +160,17 @@ _INPUTS = {}
 TWO_RX = ("U2.1", "U3.1")
 
 
+def _budget_pieces(narrow_mm, gap_mm):
+    """U1 -- 20 mm of W -- pieces of 0.1 mm track of the lengths ``narrow_mm``, ``gap_mm`` of W apart --
+    W to U2 at 40 mm: short mismatched pieces close together (well inside one window of t_r)."""
+    pieces = [(W, (0, 0), (20, 0))]
+    x = 20.0
+    for n in narrow_mm:
+        pieces += [(0.1, (x, 0), (x + n, 0)), (W, (x + n, 0), (x + n + gap_mm, 0))]
+        x += n + gap_mm
+    return pieces + [(W, (x, 0), (40, 0))]
+
+
 def inputs(key):
     """The channel inputs of the named test case (extracted once per module), with the edge passed to
     the extraction (electrically short pieces flagged, as in production)."""
@@ -186,6 +197,9 @@ CASES = {
     "near": lambda: (_tee("si_build_near", NEAR_T_MM, (20.0, 25.0)), _channel(TWO_RX)),
     "stub": lambda: (syn.stub_board(), _channel()),
     "stripline": lambda: (syn.stripline_board(), _channel()),
+    # three pieces of 0.1 mm track (0.13, 0.15, 0.17 mm) 0.3 mm apart: each merges within eps/2, together
+    # they do not
+    "budget": lambda: (_line("si_build_budget", _budget_pieces((0.13, 0.15, 0.17), 0.3)), _channel()),
     "slot": lambda: (syn.slot_board(), _channel()),
     "series_r": lambda: (syn.series_r_board(),
                          _channel(series={"R1": {"from_value": "33R", "resistance_ohm": 33.0}})),
@@ -291,8 +305,8 @@ def test_lossy_line_layout():
     rs = [e for e in els if isinstance(e, Resistor)]
     lines = [e for e in els if isinstance(e, TLine)]
     assert len(rs) == len(lines) == 4 and isinstance(els[0], Resistor) and els[-1].p2 == "b"
-    assert math.fsum(r.r_ohm for r in rs) == pytest.approx(2.0, rel=EXACT)
-    assert math.fsum(t.delay_s for t in lines) == pytest.approx(1e-9, rel=EXACT)
+    assert math.fsum(r.r_ohm for r in rs) == pytest.approx(2.0, rel=EXACT, abs=0.0)
+    assert math.fsum(t.delay_s for t in lines) == pytest.approx(1e-9, rel=EXACT, abs=0.0)
     assert len({frozenset((t.p1, t.p2)) for t in lines}) == 4 and "a" not in nodes and "b" not in nodes
 
 
@@ -427,11 +441,12 @@ EXPECTED_PAD_TRACK_MM = {"u1_1": PAD / 2, "u2_1": PAD / 2, "u3_1": PAD / 2, "r1_
 
 
 @needs_rust
-@pytest.mark.parametrize("key", ["tee", "sym", "stub", "dc", "series_r", "near"])
+@pytest.mark.parametrize("key", ["tee", "sym", "stub", "dc", "series_r", "near", "stripline"])
 def test_centre_line_is_conserved(key):
-    """Boards without vias, with and without an edge: on every path the line segments plus the track over
-    pad and T regions given to them add up to the path's centre-to-centre track length (1e-9), that track
-    carries its delay at its line's own delay per metre, and the circuit's lines hold exactly those delays;
+    """Boards with and without vias (the stripline's two since Step C's fix wave), with and without an
+    edge: on every path the line segments plus the track over pad, via and T regions given to them add
+    up to the path's centre-to-centre track length (1e-9), that track carries its delay at its line's own
+    delay per metre, and the circuit's lines (the via stubs' own lines aside) hold exactly those delays;
     each pad's C is Task 1.6b's less the line's C' x the track over it (half the pad's side where a path
     ends on it, the whole side where it passes through: the board's geometry), floored at 0. "near": the
     T within the pad's region, one circuit node for both: the track between them goes half to each side
@@ -446,7 +461,7 @@ def test_centre_line_is_conserved(key):
             secs = [s for s in built.sections if s.path == P.index]
             own = math.fsum(s.end_mm - s.start_mm for s in secs if s.segment >= 0)
             given = math.fsum(s.region_track_mm for s in secs)
-            assert own + given == pytest.approx(P.path.track_length_mm, rel=EXACT)
+            assert own + given == pytest.approx(P.path.track_length_mm, rel=EXACT, abs=0.0)
             for s in secs:
                 if s.segment >= 0:
                     dpm = seg[(P.index, s.segment)].extraction.delay_s_per_m
@@ -456,8 +471,10 @@ def test_centre_line_is_conserved(key):
                     per_m = s.region_delay_s / (s.region_track_mm * 1e-3)
                     assert any(abs(per_m - x.extraction.delay_s_per_m) <= EXACT * per_m
                                for x in P.extraction.segments)
-        assert math.fsum(tline_delays(built)) == pytest.approx(
-            math.fsum(s.delay_s + s.region_delay_s for s in built.sections), rel=EXACT)
+        path_lines = [e.delay_s for e in built.circuit.elements
+                      if isinstance(e, TLine) and not e.name.startswith("stub:")]
+        assert math.fsum(path_lines) == pytest.approx(
+            math.fsum(s.delay_s + s.region_delay_s for s in built.sections), rel=EXACT, abs=0.0)
         pads = [m for m in built.lumped if m.kind == "pad"]
         assert pads
         expected = dict(EXPECTED_PAD_TRACK_MM, **({"u1_1": NEAR_T_MM / 2} if key == "near" else {}))
@@ -474,9 +491,291 @@ def test_centre_line_is_conserved(key):
                        if abs(s.end_mm - r.start_mm) <= 1e-6 or abs(s.start_mm - r.end_mm) <= 1e-6]
             per_mm = v["c_track_f"] / (v["track_mm"] * 1e-3)
             assert min(c_per_m) * (1 - EXACT) <= per_mm <= max(c_per_m) * (1 + EXACT), m.item
-            assert v["c_f"] == pytest.approx(max(0.0, v["c_model_f"] - v["c_track_f"]), rel=EXACT)
+            assert v["c_f"] == pytest.approx(max(0.0, v["c_model_f"] - v["c_track_f"]), rel=EXACT, abs=0.0)
             cap = next(e for e in built.circuit.elements if e.name == m.elements[0])
-            assert isinstance(cap, Capacitor) and cap.c_f == pytest.approx(v["c_f"], rel=EXACT)
+            assert isinstance(cap, Capacitor) and cap.c_f == pytest.approx(v["c_f"], rel=EXACT, abs=0.0)
+
+
+@needs_rust
+@pytest.mark.parametrize("rise", [None, RISE_S])
+def test_via_region_track_keeps_its_delay_and_comes_off_the_via_c(rise):
+    """Step C fix wave (queued item): the pad/T centre-line rule reaches via regions. On the stripline
+    (through vias of pad syn.Stripline.VIA, the path F.Cu -> In2.Cu -> F.Cu) the track over each via's
+    pad is given its delay at the adjacent segment's own delay per metre, on its own side: the entry
+    layer's track to the entry side of the via pi, the exit layer's to the exit side, half the pad on
+    each (the board's geometry); the centre line is conserved (1e-9); C' x that track comes off that
+    side's end C of the pi (C/2 each, floored at 0), the barrel's L untouched, and the circuit holds
+    those C."""
+    inp = inputs("stripline")
+    built = B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))], rise_s=rise))
+    assert built.circuit is not None, built.issues
+    P = inp.paths[0]
+    secs = [s for s in built.sections if s.path == P.index]
+    own = math.fsum(s.end_mm - s.start_mm for s in secs if s.segment >= 0)
+    given = math.fsum(s.region_track_mm for s in secs)
+    assert own + given == pytest.approx(P.path.track_length_mm, rel=EXACT, abs=0.0)
+    path_lines = [e.delay_s for e in built.circuit.elements                # the via stubs' own lines aside
+                  if isinstance(e, TLine) and not e.name.startswith("stub:")]
+    assert math.fsum(path_lines) == pytest.approx(
+        math.fsum(s.delay_s + s.region_delay_s for s in built.sections), rel=EXACT, abs=0.0)
+    vias = [m for m in built.lumped if m.kind == "via"]
+    assert len(vias) == 2
+    elements = {e.name: e for e in built.circuit.elements}
+    half_pad = syn.Stripline.VIA / 2
+    for m in vias:
+        v = m.values
+        disc = next(d for d in P.discontinuities.discontinuities if d.kind == "via" and d.items == (m.item,))
+        r = P.extraction.sections.regions[disc.region]
+        for side, boundary, layer in (("a", r.start_mm, disc.layers[0]), ("b", r.end_mm, disc.layers[-1])):
+            assert v[f"track_{side}_mm"] == pytest.approx(half_pad, abs=1e-9), (m.item, side)
+            seg = next(x for x in P.extraction.segments
+                       if abs((x.end_mm if side == "a" else x.start_mm) - boundary) <= 1e-6)
+            assert seg.layer == layer
+            c_per_m = seg.extraction.delay_s_per_m / seg.extraction.z_line_ohm
+            assert v[f"c_track_{side}_f"] == pytest.approx(c_per_m * half_pad * 1e-3, rel=EXACT, abs=0.0)
+            assert v[f"c_end_{side}_f"] == pytest.approx(max(0.0, v["c_end_f"] - v[f"c_track_{side}_f"]),
+                                                         rel=EXACT, abs=0.0)
+            lname = next(n for n in m.elements if n.startswith("lvia:"))
+            cap = elements[f"c{lname[1:]}.{side}"]                     # cvia:<tag>:<item>.a / .b
+            assert isinstance(cap, Capacitor)
+            assert cap.c_f == pytest.approx(v[f"c_end_{side}_f"], rel=EXACT, abs=0.0)
+        lvia = elements[next(n for n in m.elements if n.startswith("lvia:"))]
+        assert isinstance(lvia, Inductor) and lvia.l_h == pytest.approx(v["l_h"], rel=EXACT, abs=0.0)
+    assert any("via" in a and "centre line" in a for a in built.assumptions)
+    assert not any("as the via pi (no line delay of its own)" in a for a in built.assumptions)
+
+
+def _one_via_board(name, width_in_mm, via_pad_mm, drill_mm, exit_layer):
+    """U1.1 (F.Cu, 0, 0; a 2 mm pad) -- F.Cu track ``width_in_mm`` wide -- a through via at (20, 0) of pad
+    ``via_pad_mm`` and drill ``drill_mm`` -- ``exit_layer`` track syn.SiLine.W wide -- U2.1 at (40, 0) on
+    that layer (F.Cu or B.Cu); GND planes on In1.Cu and In2.Cu with the via's clearance hole, joined by a
+    GND stitch via (as syn.layer_change_board)."""
+    g = syn.LayerChange
+    b = SyntheticBoard(name, syn.si_stackup())
+    b.square_pad("U1", "1", g.NET, 0.0, 0.0, 2.0, value="DRIVER")
+    b.square_pad("U2", "1", g.NET, 40.0, 0.0, g.PAD, layers=(exit_layer,), value="RECEIVER")
+    b.track(g.NET, F, width_in_mm, (0.0, 0.0), (20.0, 0.0))
+    b.typed_via(g.NET, 20.0, 0.0, g.LAYERS, "through", drill_mm, via_pad_mm)
+    b.track(g.NET, exit_layer, g.W, (20.0, 0.0), (40.0, 0.0))
+    for layer in (IN1, syn.IN2):
+        b.zone(g.GND, layer, box(-5.0, -5.0, 45.0, 5.0).difference(
+            Point(20.0, 0.0).buffer(g.ANTIPAD / 2, quad_segs=16)))
+    b.typed_via(g.GND, *g.STITCH, g.LAYERS, "through", g.DRILL, g.VIA)
+    return b.snapshot()
+
+
+@needs_rust
+def test_a_via_end_c_the_track_over_it_exceeds_is_floored_at_0_and_dropped():
+    """Step C fix wave (via regions): a 2.0 mm F.Cu track into a 0.5 mm via pad holds more C' x length on
+    the entry side (0.25 mm, half the pad) than that end's C/2: that C is floored at 0, its element dropped
+    (the barrel's L and the exit end's C stay), its values kept, and a warning names the via and side."""
+    board = _one_via_board("si_build_wide_into_via", 2.0, 0.5, 0.3, syn.B)
+    inp = B.channel_inputs(board, _channel(), syn.si_materials(), t_r_s=RISE_S)
+    built = B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))]))
+    assert built.circuit is not None, built.issues
+    (via,) = [m for m in built.lumped if m.kind == "via"]
+    v = via.values
+    assert v["c_track_a_f"] >= v["c_end_f"] > 0.0 and v["c_end_a_f"] == 0.0      # floored: exactly 0
+    assert v["track_a_mm"] == pytest.approx(0.5 / 2, rel=EXACT, abs=0.0)
+    assert 0.0 < v["c_end_b_f"] == pytest.approx(v["c_end_f"] - v["c_track_b_f"], rel=EXACT, abs=0.0)
+    names = {e.name for e in built.circuit.elements}
+    assert [n for n in via.elements if n.startswith("cvia:")] == [f"cvia:SIG/0:{via.item}.b"]
+    assert f"cvia:SIG/0:{via.item}.a" not in names and f"lvia:SIG/0:{via.item}" in names
+    assert any(f"via {via.item}: the track over its F.Cu side" in w and "floored at 0" in w
+               for w in built.warnings)
+
+
+@needs_rust
+def test_track_over_a_via_with_no_pi_keeps_its_delay_and_says_so():
+    """Step C fix wave (via regions): a via passed on one layer (F.Cu in and out: its barrel only a stub,
+    no pi) keeps the track over its pad on the line beside it (the centre line conserved, 1e-9) and has no
+    C to take that track's C' from: an assumption names the via, the length and that C."""
+    board = _one_via_board("si_build_via_on_one_layer", W, syn.SiLine.VIA, syn.SiLine.DRILL, F)
+    inp = B.channel_inputs(board, _channel(), syn.si_materials(), t_r_s=RISE_S)
+    built = B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))]))
+    assert built.circuit is not None, built.issues
+    P = inp.paths[0]
+    kinds = [m.kind for m in built.lumped]
+    assert "via" not in kinds and "via_stub" in kinds
+    own = math.fsum(s.end_mm - s.start_mm for s in built.sections if s.segment >= 0)
+    given = math.fsum(s.region_track_mm for s in built.sections)
+    assert own + given == pytest.approx(P.path.track_length_mm, rel=EXACT, abs=0.0)
+    via_mm = math.fsum(r.length_mm for r in P.extraction.sections.regions if "via" in r.kinds)
+    assert via_mm > 0.0
+    text = next(a for a in built.assumptions if a.startswith("via v0:") and "has no pi" in a)
+    assert f"{via_mm:.4g} mm of track over it on F.Cu keeps its delay" in text
+
+
+# Step C fix wave E-M5: the chain from the project's stimulus to an accepted transient
+CHAIN_EDGE_10_90_S = 0.8 * RISE_S      # the driver's 10-90 % edge: its 0-100 % ramp is RISE_S (/0.8)
+CHAIN_V = 3.3                          # the driver's swing (V), the review's probe (30 ohm, 3.3 V)
+CHAIN_R_OUT_OHM, CHAIN_C_IN_F = 30.0, 2e-12
+CHAIN_STOP_S = 3e-9                    # ~5 round trips of the longest case (the tee's 50 mm, ~0.3 ns one way)
+
+
+@needs_rust
+@pytest.mark.parametrize("key", ["tee", "stripline", "dc", "stub"])
+def test_project_stimulus_to_an_accepted_transient(key):
+    """E-M5 (ruling C: 2.6 joins build_channel and solve.start_step): a project SiStimulus -> build_stimulus
+    -> shortest_rise_0_100_s (the stimulus and the driver's edge) -> build_channel -> start_step ->
+    accept_transient, with a simple driver (30 ohm, 3.3 V) and simple receivers (2 pF, a preset), as the
+    review's probe ran it. h0 is min(t_r/20, the built channel's shortest line) (1e-9), that shortest line
+    is the solver's own (solve.line_delays), and the accepted transient is within the target."""
+    from coppernicus.engine.si import solve as so
+    from coppernicus.engine.si.ibis.simple import simple_receiver
+    from coppernicus.engine.si.stimulus import build_stimulus
+    from coppernicus.project import SiStimulus
+
+    stim = build_stimulus(SiStimulus(kind="step", delay_s=0.1e-9, stop_s=CHAIN_STOP_S),
+                          edge_10_90_s=CHAIN_EDGE_10_90_S)
+    t_r, _ = so.shortest_rise_0_100_s({"stimulus": stim.ramp_s, "U1.1": CHAIN_EDGE_10_90_S / 0.8})
+    assert t_r == pytest.approx(RISE_S, rel=EXACT, abs=0.0)
+
+    def driver(name, node):
+        return simple_driver(name, node, r_out_ohm=CHAIN_R_OUT_OHM, v_high_v=CHAIN_V,
+                             edge_10_90_s=CHAIN_EDGE_10_90_S, stimulus=stim)
+
+    def receiver(name, node):
+        return simple_receiver(name, node, c_in_f=CHAIN_C_IN_F, thresholds="jesd8_lvcmos33").subcircuit
+
+    inp = inputs(key)
+    the_ends = B.ChannelEnds(B.ChannelEnd("U1.1", driver),
+                             tuple(B.ChannelEnd(p, receiver) for p in inp.receiver_pins), rise_s=t_r)
+    built = B.build_channel(inp, ends=the_ends)
+    assert built.circuit is not None, built.issues
+    shortest = min(d for _, d in so.line_delays(built.circuit))
+    assert shortest == pytest.approx(built.shortest_line_delay_s, rel=EXACT, abs=0.0)
+    st = so.start_step(built.circuit, t_r)
+    assert st.h0_s == pytest.approx(min(t_r / so.RISE_FRACTION, built.shortest_line_delay_s),
+                                    rel=EXACT, abs=0.0)
+    acc = so.accept_transient(built.circuit, st.h0_s, CHAIN_STOP_S, swing_v=CHAIN_V)
+    assert acc.within_target, (acc.error_pct_of_swing, acc.warnings)
+    print(f"\n{key}: h0 {st.h0_s:.4g} s ({st.limiting}), tau_min {st.tau_min_s:.3g} s, accepted h "
+          f"{acc.step_s:.4g} s after {acc.halvings} halvings, estimate {acc.error_pct_of_swing:.3g} %")
+
+
+# Step C fix wave E-M6: builder rules no test reached before
+SHORT_STUB_MM = 0.5     # an open stub this long: its one line ~3.0 ps, below t_r/20 = 5 ps at RISE_S
+
+
+@needs_rust
+def test_an_open_stubs_only_short_line_is_a_lumped_c():
+    """E-M6 (LUMPED_C): an open stub whose only line is shorter than t_r/20, with no line beside it to
+    merge into, is a lumped C = tau/Z (1e-9) at its root, no line of its own; the assumption prints
+    theta at the knee of the 10-90 % edge (E-M10: 2 pi 0.35 tau/(0.8 t_r)), below Task 1.6a's pi/5."""
+    board = _line("si_build_short_stub", [(W, (0, 0), (40, 0)), (W, (20, 0), (20, SHORT_STUB_MM))])
+    inp = B.channel_inputs(board, _channel(), syn.si_materials(), t_r_s=RISE_S)
+    built = B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))]))
+    assert built.circuit is not None, built.issues
+    stub = [s for s in built.sections if s.path == 1]
+    assert [s.how for s in stub] == [B.LUMPED_C]
+    sec = stub[0]
+    assert sec.line_delay_s < RISE_S / B.RISE_STEPS
+    lump = next(m for m in built.lumped if m.kind == "line_c")
+    assert lump.values["c_f"] == pytest.approx(sec.line_delay_s / sec.z0_ohm, rel=EXACT, abs=0.0)
+    elements = {e.name: e for e in built.circuit.elements}
+    (name,) = sec.elements
+    assert isinstance(elements[name], Capacitor) and elements[name].a == sec.nodes[0]
+    assert elements[name].c_f == pytest.approx(lump.values["c_f"], rel=EXACT, abs=0.0)
+    assert not any(isinstance(e, TLine) and e.name.startswith("line:SIG/1.")      # the stub (path 1)
+                   for e in built.circuit.elements)
+    theta = 2 * math.pi * B.KNEE * sec.line_delay_s / (0.8 * RISE_S)
+    text = next(a for a in built.assumptions if "the only line of an open stub" in a)
+    assert f"tau/(0.8 t_r) = {theta:.3g} rad" in text
+    assert theta < math.pi / 5
+
+
+@needs_rust
+def test_too_many_r_dc_subsections_for_a_short_line_are_capped_with_a_warning():
+    """E-M6 (R_dc cap): on the microstrip with a 2 ns edge and a 0.01 % target, the line's R_dc needs
+    n_subsections(R/(2Z), eps) = 6 pieces, but its delay (~0.24 ns) allows only floor(tau/(t_r/20)) = 2 of
+    at least t_r/20: it is built in 2, and the warning says both numbers."""
+    target_pct, rise = 0.01, SLOW_RISE_S
+    inp = B.channel_inputs(syn.microstrip_board(), _channel(), syn.si_materials(), t_r_s=rise,
+                           waveform_error_pct_of_swing=target_pct)
+    built = B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))], rise_s=rise),
+                            waveform_error_pct_of_swing=target_pct)
+    assert built.circuit is not None, built.issues
+    (sec,) = [s for s in built.sections if s.how == B.LINE]
+    need = B.n_subsections(sec.line_r_dc_ohm / (2 * sec.z0_ohm), target_pct / 100)
+    cap = math.floor(sec.line_delay_s / (rise / B.RISE_STEPS))
+    assert need > cap >= 1
+    assert sec.n_subsections == cap
+    elements = {e.name: e for e in built.circuit.elements}
+    assert sum(isinstance(elements[n], TLine) for n in sec.elements) == cap
+    assert any(f"{need} R_dc subsections are needed" in w and f"allows {cap} pieces" in w
+               for w in built.warnings)
+
+
+def _branch_on_stub_board():
+    """The stripline (F.Cu -> through via -> In2.Cu -> through via -> F.Cu) with one more track: B.Cu
+    from the first via to an open end 3 mm away, past the layers the path uses through that via."""
+    g = syn.Stripline
+    b = SyntheticBoard("si_build_branch_on_stub", syn.si_stackup())
+    b.square_pad("U1", "1", g.NET, g.X_PAD[0], 0.0, g.PAD, value="DRIVER")
+    b.square_pad("U2", "1", g.NET, g.X_PAD[1], 0.0, g.PAD, value="RECEIVER")
+    (p0, p1), (v0, v1) = g.X_PAD, g.X_VIA
+    b.track(g.NET, F, g.W, (p0, 0.0), (v0, 0.0))
+    b.typed_via(g.NET, v0, 0.0, g.LAYERS, "through", g.DRILL, g.VIA)
+    b.track(g.NET, syn.IN2, g.W_INNER, (v0, 0.0), (v1, 0.0))
+    b.typed_via(g.NET, v1, 0.0, g.LAYERS, "through", g.DRILL, g.VIA)
+    b.track(g.NET, F, g.W, (v1, 0.0), (p1, 0.0))
+    b.track(g.NET, syn.B, g.W, (v0, 0.0), (v0, 3.0))
+    for layer in (IN1, syn.B):
+        plane = box(*g.PLANE)
+        for x in g.X_VIA:
+            plane = plane.difference(Point(x, 0.0).buffer(g.ANTIPAD / 2, quad_segs=16))
+        b.zone(g.GND, layer, plane)
+    return b.snapshot()
+
+
+@needs_rust
+def test_an_arm_through_the_barrels_stub_is_refused():
+    """E-M6 (BRANCH_ON_STUB): an arm leaving a via on a layer past those the path traverses through it
+    (here B.Cu, the path F.Cu -> In2.Cu) is refused, naming the arm and the via; the channel is blocked."""
+    inp = B.channel_inputs(_branch_on_stub_board(), _channel(), syn.si_materials(), t_r_s=RISE_S)
+    issue = _refused(inp, B.BRANCH_ON_STUB, "v0")
+    assert "past the layers the path traverses" in issue.message and len(issue.items) == 2
+
+
+@pytest.mark.parametrize("end", ["path", "loop"])
+def test_an_arm_coming_back_is_refused_by_the_walker_itself(end):
+    """E-M6 (_arm's own refusal): an arm that comes back to the path or to itself is refused as LOOP_ARM
+    by the walker, naming its items, with no path added (the proposal's PARALLEL_PATH flags such rings
+    first on real boards; this checks the walker's own guard directly)."""
+    from coppernicus.engine.si.discontinuities import BranchArm
+
+    inp = inputs("tee")
+    P = inp.paths[0]
+    node = P.path.nodes[1]
+    walker = B._Walker.__new__(B._Walker)                   # only the refusal's state is needed
+    walker.issues, walker.paths = [], []
+    arm = BranchArm(node=node, layer="F.Cu", items=("track#9",), length_mm=1.0, end=end, end_item="",
+                    end_node=node)
+    walker._arm(P.index, P.net, P.graph, P.path, arm, None)
+    assert [i.kind for i in walker.issues] == [B.LOOP_ARM]
+    assert walker.issues[0].items == ("track#9",) and walker.paths == []
+    assert ("the path" if end == "path" else "itself") in walker.issues[0].message
+
+
+@needs_rust
+def test_a_pad_c_the_track_over_it_exceeds_is_floored_at_0_and_dropped():
+    """E-M6 (pad C floored): a 1.0 mm track into a 0.2 mm driver pad holds more C' x length over the pad
+    (0.1 mm of it) than the pad's own C: the pad's C is floored at 0, its element dropped from the
+    circuit, its values kept (model C, track C, track length), and a warning says so."""
+    board = _board("si_build_small_pad", [("SIG", 1.0, (0, 0), (40, 0))],
+                   [("U1", "1", "SIG", 0.0, 0.0, 0.2, "DRIVER"),
+                    ("U2", "1", "SIG", 40.0, 0.0, PAD, "RECEIVER")])
+    inp = B.channel_inputs(board, _channel(), syn.si_materials(), t_r_s=RISE_S)
+    built = B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))]))
+    assert built.circuit is not None, built.issues
+    pad = next(m for m in built.lumped if m.kind == "pad" and m.item == "u1_1")
+    v = pad.values
+    assert v["c_track_f"] >= v["c_model_f"] > 0.0
+    assert v["track_mm"] == pytest.approx(0.2 / 2, rel=EXACT, abs=0.0)        # half the pad, centre to edge
+    assert v["c_f"] == 0.0 and pad.elements == ()                    # floored: exactly 0 by max(0, .)
+    assert not any(e.name.startswith("cpad:") and e.name.endswith(":u1_1") for e in built.circuit.elements)
+    assert any(w.startswith("pad u1_1:") and "floored at 0" in w for w in built.warnings)
 
 
 # ------------------------------------------------------------------------------------------------------ DC
@@ -565,13 +864,13 @@ def test_short_section_is_merged_from_the_edge_alone():
     assert any("merged into segment" in a for a in merged.assumptions)
     into = next(s for s in merged.sections if s.segment == short[0].into and s.how == B.LINE)
     assert into.line_delay_s == pytest.approx(into.delay_s + into.region_delay_s + short[0].delay_s
-                                              + short[0].region_delay_s, rel=EXACT)
+                                              + short[0].region_delay_s, rel=EXACT, abs=0.0)
     assert min(tline_delays(merged)) >= RISE_S / 20
     h0 = rule_b_step(merged)
-    assert h0 == pytest.approx(RISE_S / 20, rel=EXACT)
+    assert h0 == pytest.approx(RISE_S / 20, rel=EXACT, abs=0.0)
     assert all(s.how == B.LINE for s in kept.sections)
     tau_s = kept.shortest_line_delay_s
-    assert tau_s == pytest.approx(short[0].delay_s, rel=EXACT) and tau_s < h0
+    assert tau_s == pytest.approx(short[0].delay_s, rel=EXACT, abs=0.0) and tau_s < h0
     stop = 0.6e-9
     m = math.ceil(h0 / tau_s)                    # the kept run's step: <= its delay, on the merged grid
     a, a2 = run(merged, h0, stop), run(merged, h0 / 2, stop)
@@ -591,13 +890,13 @@ def test_short_mismatched_section_is_kept_as_the_shortest_line():
     built = B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))]))
     kept = [s for s in built.sections if s.bound_pct_of_swing is not None]
     assert len(kept) == 1 and kept[0].how == B.LINE and kept[0].bound_pct_of_swing / 100 > EPS / 2
-    assert built.shortest_line_delay_s == pytest.approx(kept[0].line_delay_s, rel=EXACT)
+    assert built.shortest_line_delay_s == pytest.approx(kept[0].line_delay_s, rel=EXACT, abs=0.0)
     assert built.shortest_line_delay_s < RISE_S / 20
     assert built.shortest_line_delay_s >= EPS * RISE_S / 4
     assert built.limiting_line in kept[0].elements
     assert any("kept as a line" in a for a in built.assumptions)
     h = rule_b_step(built)
-    assert h == pytest.approx(kept[0].line_delay_s, rel=EXACT)
+    assert h == pytest.approx(kept[0].line_delay_s, rel=EXACT, abs=0.0)
     simulate(built.circuit, h, 50 * h)                                  # the engine takes it at that step
 
 
@@ -619,15 +918,15 @@ def test_short_line_with_no_neighbour_floor(key, x_t):
     trunk = [s for s in built.sections if s.path == 0 and s.end_mm <= x_t + 1e-9]
     assert len(trunk) == 1
     s = trunk[0]
-    assert s.delay_s + s.region_delay_s == pytest.approx(tau, rel=EXACT)
+    assert s.delay_s + s.region_delay_s == pytest.approx(tau, rel=EXACT, abs=0.0)
     bound = 3 * tau / SLOW_RISE_S
-    assert s.bound_pct_of_swing / 100 == pytest.approx(bound, rel=EXACT)
+    assert s.bound_pct_of_swing / 100 == pytest.approx(bound, rel=EXACT, abs=0.0)
     if key == "floor_drop":
         assert tau <= EPS * SLOW_RISE_S / 6 and bound <= EPS / 2 and s.how == B.DROPPED
         assert any("dropped" in a for a in built.assumptions)
         lines = B.build_channel(inp, ends=ends(drv, rx, rise_s=None))
         h = rule_b_step(lines, SLOW_RISE_S)
-        assert h == pytest.approx(tau, rel=EXACT)
+        assert h == pytest.approx(tau, rel=EXACT, abs=0.0)
         stop = 3e-9
         a, a2 = run(built, h, stop), run(built, h / 2, stop)
         k, k2 = run(lines, h, stop), run(lines, h / 2, stop)
@@ -637,7 +936,7 @@ def test_short_line_with_no_neighbour_floor(key, x_t):
         assert worst <= EPS / 2 + err_a + err_k, (worst, err_a, err_k)
     else:
         assert tau > EPS * SLOW_RISE_S / 6 and bound > EPS / 2 and s.how == B.LINE
-        assert built.shortest_line_delay_s == pytest.approx(s.line_delay_s, rel=EXACT)
+        assert built.shortest_line_delay_s == pytest.approx(s.line_delay_s, rel=EXACT, abs=0.0)
         assert s.line_delay_s >= EPS * SLOW_RISE_S / 6
 
 
@@ -649,13 +948,16 @@ def _window_sums(points, width_s):
 
 @needs_rust
 def test_merge_budget_per_rise_time_window():
-    """The stripline's two via transitions, each ringed by short pieces over the clearance holes: merged
-    one by one within eps/2 each, they summed to 1.42 % of the swing before the window rule. Now the merge
-    bounds (each merged piece's |Gamma| 2 tau/t_r against the line it ends up in, recomputed here from
-    the sections; a dropped line's 3 tau/t_r) inside any window of t_r, in delay from the driver, add up to
-    <= eps/2; the largest contributors were kept as lines, each at least as large as any bound left
-    within t_r of it, and without them the window would exceed eps/2."""
-    inp = inputs("stripline")
+    """Short mismatched pieces close together (the "budget" board: three pieces of 0.1 mm track, 0.13,
+    0.15 and 0.17 mm long, 0.3 mm apart), each merging within eps/2: the merge bounds (each merged piece's
+    |Gamma| 2 tau/t_r against the line it ends up in, recomputed here from the sections; a dropped line's
+    3 tau/t_r) inside any window of t_r, in delay from the driver, add up to <= eps/2; the largest
+    contributors were kept as lines, each at least as large as any bound left within t_r of it, and without
+    them the window would exceed eps/2. (Until Step C's fix wave this ran on the stripline's via
+    transitions; with the track over the via pads now given to the segments beside them, that board no
+    longer needs the window rule: see
+    test_stripline_needs_no_window_rule_since_the_via_track_keeps_its_delay.)"""
+    inp = inputs("budget")
     built = B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))]))
     assert built.circuit is not None, built.issues
     by_key = {(s.path, s.segment): s for s in built.sections}
@@ -678,6 +980,21 @@ def test_merge_budget_per_rise_time_window():
     before = left + [(s.delay_from_driver_s, s.budget_pct_of_swing / 100) for s in kept]
     assert max(_window_sums(before, RISE_S)) > EPS / 2
     assert any("window" in a for a in built.assumptions)
+
+
+@needs_rust
+def test_stripline_needs_no_window_rule_since_the_via_track_keeps_its_delay():
+    """Step C fix wave (via regions): the 0.3 mm of track over each via pad, now kept on the segments
+    beside the via, makes those segments' bounds exceed eps/2 (kept as lines), so the pieces that still
+    merge sum to less than eps/2 in every window: no line is kept by the window rule (it kept 2 before,
+    largest window 0.40 % of the swing), and the shortest line is no shorter than before (1.30 ps)."""
+    built = B.build_channel(inputs("stripline"), ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))]))
+    assert built.circuit is not None, built.issues
+    assert not any(s.kept_by_budget for s in built.sections)
+    assert built.merge_bound_pct_of_swing / 100 <= EPS / 2
+    assert built.shortest_line_delay_s >= 1.30e-12
+    print(f"\nstripline: largest window {built.merge_bound_pct_of_swing:.3g} % of the swing, shortest line "
+          f"{built.shortest_line_delay_s:.4g} s ({built.limiting_line})")
 
 
 @needs_rust
@@ -753,7 +1070,7 @@ def test_every_piece_of_copper_once_and_distinct_line_nodes(key):
         g = next(p.graph for p in inp.paths if p.net == net)
         board = math.fsum(e.length_mm for e in g.edges if e.kind in TRACK_KINDS)
         paths = [p for p in inp.paths if p.net == net]
-        assert math.fsum(p.path.track_length_mm for p in paths) == pytest.approx(board, rel=EXACT)
+        assert math.fsum(p.path.track_length_mm for p in paths) == pytest.approx(board, rel=EXACT, abs=0.0)
         for p in paths:
             ex = p.extraction
             spans = sorted([(s.start_mm, s.end_mm) for s in ex.segments]
@@ -798,7 +1115,7 @@ def test_open_stub_via_stub_and_slot_models():
     assert all(isinstance(by_name[m.elements[0]], TLine) for m in stubs_line)
     for m in stubs_c:
         assert m.values["delay_s"] < RISE_S / 20
-        assert m.values["c_f"] == pytest.approx(m.values["delay_s"] / m.values["z0_ohm"], rel=EXACT)
+        assert m.values["c_f"] == pytest.approx(m.values["delay_s"] / m.values["z0_ohm"], rel=EXACT, abs=0.0)
     vias = [m for m in lumped.lumped if m.kind == "via"]
     assert len(vias) == 2 and all(len(m.elements) == 3 for m in vias)
     assert any("reference change" in w for w in lumped.warnings)
@@ -868,3 +1185,21 @@ def test_end_models_must_match_the_channel():
             B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))], rise_s=bad))
     with pytest.raises(ValueError):
         B.channel_inputs(syn.series_r_board(), _channel(), syn.si_materials(), t_r_s=0.0)
+
+
+@needs_rust
+def test_build_takes_the_same_waveform_targets_as_the_inputs():
+    """Step C fix wave E-M11: build_channel refused only a target <= 0 and took 100 % or more, which
+    channel_inputs refuses; it now refuses the same range (above 0, below 100 %). The result names its
+    eps as a fraction of the swing (GC3), the old name kept as an alias."""
+    inp = inputs("series_r")
+    the_ends = ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))])
+    for bad in (100.0, 150.0, 0.0, -1.0, math.nan):
+        with pytest.raises(B.BuildError, match="below 100"):
+            B.build_channel(inp, ends=the_ends, waveform_error_pct_of_swing=bad)
+        with pytest.raises(ValueError, match="below 100"):
+            B.channel_inputs(syn.series_r_board(), _channel(), syn.si_materials(),
+                             waveform_error_pct_of_swing=bad)
+    built = B.build_channel(inp, ends=the_ends, waveform_error_pct_of_swing=99.0)
+    assert built.eps_fraction_of_swing == pytest.approx(0.99, rel=EXACT, abs=0.0)
+    assert built.eps == pytest.approx(built.eps_fraction_of_swing, rel=EXACT, abs=0.0)
