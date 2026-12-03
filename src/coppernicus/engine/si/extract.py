@@ -1217,7 +1217,7 @@ class _Piece:
 def _pieces(cutter: PathCutter, window: Optional[float], a: float, b: float) -> List[_Piece]:
     """The sections at ``window`` over [a, b] (path positions), cut at a and b."""
     out = []
-    for t in cutter.sections(window).sections:
+    for t in cutter.sections_over(window, a, b):        # those that may overlap [a, b], in order
         lo, hi = max(a, t.start_mm), min(b, t.end_mm)
         if hi - lo <= EVENT_TOL_MM:
             continue
@@ -1273,11 +1273,11 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
         samples = sorted({p_ for p in pieces + pieces2 for p_ in p.samples()},
                          key=lambda x: (x[0], -1 if x[1] is None else x[1]))
         clipped, beyond, ref_beyond, probes = set(), {}, False, []
-        wanted = [(pos, win, toward) for win in (w, w2) for pos, toward in samples]
-        yield _CUTS, wanted                 # every sample's cut at both windows
+        wanted = [(pos, win, toward) for pos, toward in samples for win in (w, w2)]
+        yield _CUTS, wanted                 # every sample's cut at both windows, in the order taken
         both = cutter.cuts(wanted)
         for i in range(len(samples)):
-            cut_w, cut_2 = both[i], both[len(samples) + i]
+            cut_w, cut_2 = both[2 * i], both[2 * i + 1]
             clipped |= {c.net or "floating copper" for c in cut_w.clipped()
                         if c.role in (ROLE_NEIGHBOUR, ROLE_FLOATING)}
             if not _reaches_side_wall(cut_w) and _reaches_side_wall(cut_2):

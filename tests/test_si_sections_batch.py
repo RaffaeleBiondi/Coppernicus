@@ -243,7 +243,7 @@ def test_batched_walk_is_identical_to_the_cut_by_cut_walk(name, make, net, ends,
 def test_the_comparison_covers_long_outlines_arc_frames_one_sided_limits_and_many_cuts():
     """The boards above exercise what the batched kernel does differently per case: an outline of
     more than _TREE_MIN_SEGS segments searched with its STRtree, arc frames, one-sided limits
-    (non-uniform sections) and a walk of many cuts."""
+    (non-uniform sections), a walk of many cuts and the bisection branch (arc_edge at 2 x)."""
     board, g, na, nb, materials = _setup(dense_board, "SIG", U, None)
     cs = sec.channel_sections(board, g, g.path(na, nb), REFS, materials)
     assert sum(1 for s in cs.sections if not s.uniform) >= 20
@@ -252,6 +252,11 @@ def test_the_comparison_covers_long_outlines_arc_frames_one_sided_limits_and_man
     shapes = cutter._piece(0, None)[3]
     assert max(len(sh.segs) for sh in shapes) > sec._TREE_MIN_SEGS
     assert len(cs.sections) >= 50
+    # and a structure change no candidate catches, located by bisection (its cuts taken one by one)
+    board, g, na, nb, materials = _setup(syn.arc_edge_board, "SIG", U, None)
+    path = g.path(na, nb)
+    cs = sec.channel_sections(board, g, path, REFS, materials, window_mm=_window(board, path, 2.0))
+    assert any("found by bisection" in w for w in cs.warnings)
 
 
 # ---------------------------------------------------------------------- the kernel
@@ -341,6 +346,52 @@ def test_cutter_cuts_are_the_cut_by_cut_cuts(name, make, net, ends, refs, thick)
 
 
 @pytest.mark.parametrize("name, make, net, ends, refs, thick",
+                         [b for b in BOARDS if b[0] in ("arcs", "t_branch_u3", "layer_change", "dense")],
+                         ids=lambda x: x if isinstance(x, str) else "")
+def test_sections_over_keeps_every_section_overlapping_the_span(name, make, net, ends, refs, thick):
+    """PathCutter.sections_over(w, a, b), in walk order, holds every section of sections(w) that
+    overlaps [a, b] by more than EVENT_TOL_MM (what _pieces keeps of them), the same objects."""
+    board, g, na, nb, materials = _setup(make, net, ends, thick)
+    path = g.path(na, nb)
+    cutter = sec.PathCutter(board, g, path, refs, materials)
+    rnd = random.Random(5)
+    L = path.track_length_mm
+    for factor in (None, 2.0):
+        w = _window(board, path, factor)
+        secs = cutter.sections(w).sections
+        spans = [sorted((rnd.uniform(0.0, L), rnd.uniform(0.0, L))) for _ in range(30)]
+        spans += [(t.start_mm, t.end_mm) for t in secs] + [(0.0, L), (L / 2, L / 2)]
+        for a, b in spans:
+            want = [t for t in secs if min(b, t.end_mm) - max(a, t.start_mm) > sec.EVENT_TOL_MM]
+            got = cutter.sections_over(w, a, b)
+            mine = [t for t in got if min(b, t.end_mm) - max(a, t.start_mm) > sec.EVENT_TOL_MM]
+            assert len(mine) == len(want) and all(x is y for x, y in zip(mine, want))
+            assert len(got) <= len(want) + 2
+
+
+def test_cutter_cuts_raise_the_error_of_the_first_failing_request(scalar):
+    """A batch with failing requests raises what taking them one at a time, in order, raises: here
+    the too-narrow window of the second request, not the off-track position of the third (which a
+    batch locating every request first would meet first); the cuts before it are kept."""
+    board, g, na, nb, materials = _setup(syn.layer_change_board, "SIG", U, None)
+    path = g.path(na, nb)
+    reqs = [(1.0, None, None), (2.0, 0.01, None), (-50.0, None, None)]
+    errors = []
+    for batched in (True, False):
+        cutter = sec.PathCutter(board, g, path, REFS, materials)
+        if batched:
+            with pytest.raises(sec.SectionsError) as err:
+                cutter.cuts(reqs)
+            assert (1.0, None, None) in cutter._cuts
+        else:
+            with scalar, pytest.raises(sec.SectionsError) as err:
+                cutter.cuts(reqs)
+        errors.append(str(err.value))
+    assert errors[0] == errors[1]
+    assert "must be wider than half the track" in errors[0]
+
+
+@pytest.mark.parametrize("name, make, net, ends, refs, thick",
                          [b for b in BOARDS if b[0] in ("arcs", "layer_change", "unequal_windows", "dense")],
                          ids=lambda x: x if isinstance(x, str) else "")
 def test_cutter_sections_are_channel_sections_at_each_window(name, make, net, ends, refs, thick):
@@ -370,6 +421,19 @@ def test_a_window_equal_to_every_piece_s_default_shares_the_default_walk():
     assert cutter.default.window_mm == {"F.Cu": 3.0, "B.Cu": 9.0}
     assert cutter.sections(3.0).sections is not cutter.default.sections
     assert np.isclose(cutter.sections(3.0).window_mm["B.Cu"], 3.0)
+
+
+@pytest.mark.parametrize("window", [0.0, -1.0, float("nan")])
+def test_an_invalid_window_is_refused_not_shared(window):
+    """sections() refuses a window that is not > 0 as channel_sections does, also where the shared
+    walks' key (each piece's window) would match: a path of no pieces has the key () at any window."""
+    board, g, na, nb, materials = _setup(syn.microstrip_board, "SIG", U, None)
+    cutter = sec.PathCutter(board, g, g.path(na, nb), REFS, materials)
+    with pytest.raises(sec.SectionsError, match="window_mm must be > 0"):
+        cutter.sections(window)
+    cutter._pieces, cutter._walks = [], {(): cutter.default}        # as on a path of no pieces
+    with pytest.raises(sec.SectionsError, match="window_mm must be > 0"):
+        cutter.sections(window)
 
 
 # ---------------------------------------------------------------------- the extraction

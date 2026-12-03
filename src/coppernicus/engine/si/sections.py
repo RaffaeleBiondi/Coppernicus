@@ -117,6 +117,7 @@ clearance for the 0.5 % target); growing it (spec A9) is Task 1.5's.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import math
 from dataclasses import dataclass, field, replace
@@ -1241,8 +1242,11 @@ def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
             return
         todo = [w for w in dict.fromkeys(wanted) if w not in fetched]
         if todo:
-            found, sigs = _evaluate_many(frame, [s for s, _ in todo], [t for _, t in todo], shapes, lo, hi,
-                                         tree, crits)
+            try:
+                found, sigs = _evaluate_many(frame, [s for s, _ in todo], [t for _, t in todo], shapes, lo,
+                                             hi, tree, crits)
+            except Exception:       # noqa: BLE001 - evaluated one at a time when needed, as the reference
+                return
             fetched.update(zip(todo, found))
             signed.update((s, g) for (s, t), g in zip(todo, sigs) if t is None)
 
@@ -2216,6 +2220,7 @@ class PathCutter:
         self._walks: Dict[Tuple[float, ...], ChannelSections] = {self._piece_windows(None): self._default}
         self._frames: Dict[Tuple[int, Optional[float]], tuple] = {}
         self._cuts: Dict[Tuple[float, Optional[float], Optional[float]], Cut] = {}
+        self._bounds: Dict[Optional[float], Tuple[List[float], List[float], bool]] = {}
 
     @property
     def default(self) -> ChannelSections:
@@ -2227,7 +2232,8 @@ class PathCutter:
         the walk shared with a window that gives every piece the same window (class docstring)."""
         if window_mm not in self._sections:
             key = self._piece_windows(window_mm)
-            walk = self._walks.get(key)
+            # an invalid window is never shared: _channel_sections refuses it (a path of no pieces too)
+            walk = self._walks.get(key) if window_mm is None or window_mm > 0 else None
             if walk is None:
                 walk = self._walks[key] = _channel_sections(self._board, self._graph, self._path,
                                                             self._reference_input, self._stackup, window_mm,
@@ -2240,6 +2246,23 @@ class PathCutter:
                                                     reference_nets=dict(walk.reference_nets),
                                                     window_mm=dict(walk.window_mm))
         return self._sections[window_mm]
+
+    def sections_over(self, window_mm: Optional[float], a: float, b: float) -> Sequence[Section]:
+        """The sections of :meth:`sections` at ``window_mm`` that may overlap the path positions
+        [a, b], in walk order: every one that overlaps it by more than 0 (and none that ends by a or
+        starts from b), found by bisection on their ends; all of them if the walk's ends were not in
+        order."""
+        secs = self.sections(window_mm).sections
+        got = self._bounds.get(window_mm)
+        if got is None:
+            starts, ends = [t.start_mm for t in secs], [t.end_mm for t in secs]
+            ordered = (all(x <= y for x, y in zip(starts, starts[1:]))
+                       and all(x <= y for x, y in zip(ends, ends[1:])))
+            got = self._bounds[window_mm] = (starts, ends, ordered)
+        starts, ends, ordered = got
+        if not ordered:
+            return secs
+        return secs[bisect.bisect_right(ends, a):bisect.bisect_left(starts, b)]
 
     def _piece_windows(self, window_mm: Optional[float]) -> Tuple[float, ...]:
         """Each piece's window at ``window_mm``: what a walk depends on the window through."""
@@ -2302,9 +2325,16 @@ class PathCutter:
     def cuts(self, requests: Sequence[Tuple[float, Optional[float], Optional[float]]]) -> List[Cut]:
         """:meth:`cut` of each (path_mm, window_mm, toward_mm) of ``requests``, in order: the cuts not
         yet kept evaluated together, one batch per piece and window (:func:`_evaluate_many`, the
-        same cuts as one at a time)."""
-        if not _BATCHED:            # the reference: one at a time
-            return [self.cut(*req) for req in requests]
+        same cuts as one at a time). A request that fails raises what :meth:`cut` raises, the first
+        failing one in order, as taking them one at a time does (the cuts before it kept)."""
+        if _BATCHED:
+            try:
+                self._cuts_together(requests)
+            except Exception:       # noqa: BLE001 - taken one at a time next, which raises in order
+                pass
+        return [self.cut(*req) for req in requests]
+
+    def _cuts_together(self, requests: Sequence[Tuple[float, Optional[float], Optional[float]]]) -> None:
         todo: Dict[Tuple[int, Optional[float]], List[Tuple[tuple, float, Optional[float]]]] = {}
         for req in dict.fromkeys(requests):
             if req not in self._cuts:
@@ -2316,7 +2346,6 @@ class PathCutter:
                                    tree)
             for (req, _, _), ivs in zip(items, found):
                 self._cuts[req] = self._cut_of(k, window_mm, ivs)
-        return [self._cuts[req] for req in requests]
 
     def _request(self, path_mm: float, toward_mm: Optional[float]) -> Tuple[int, float, Optional[float]]:
         """The piece, the position along it and the probe's (one step toward ``toward_mm``, as
