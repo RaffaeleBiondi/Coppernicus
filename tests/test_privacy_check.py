@@ -3,13 +3,16 @@
 Gates: on a temporary git repository with planted hits each generic class is found (in an added
 line, in a file name, in a commit message and in a commit whose line a later commit removed); a
 clean repository exits 0; a deny-list hit is reported by pattern number and place, never with the
-word, and a deny-list or revision that cannot be used is exit 2, not a pass.
+word, and a deny-list or revision that cannot be used is exit 2, not a pass. The file classes
+(binary, board, IBIS, large) are found anywhere and cleared only by the committed allowlist's path
+and sha256 (Step C fix-wave ruling V-I2).
 
 Every planted string here is invented and built from pieces at run time, so this file itself
 holds no home path, address, key header or notice for the tool to find in the pushed diff (a
 test checks that the tool and this file are clean).
 """
 
+import hashlib
 import importlib.util
 import os
 import subprocess
@@ -38,13 +41,20 @@ DENY_WORD = "frobnicatorium"
 
 
 AUTHOR = "1234+tester" + "@" + "users.noreply.github.com"
+IBIS_HEAD = "|" + " an invented model\n|\n" + "[IBIS " + "Ver]   5.0\n[File Name]  s.ibs\n"
 
 
-def git(repo: Path, *args: str, author: str = "") -> str:
+def sha(content) -> str:
+    return hashlib.sha256(content if isinstance(content, bytes) else content.encode("utf-8")).hexdigest()
+
+
+def git(repo: Path, *args: str, author: str = "", name: str = "") -> str:
     env = {**os.environ, "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": AUTHOR,
            "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": AUTHOR}
     if author:
         env.update(GIT_AUTHOR_EMAIL=author, GIT_COMMITTER_EMAIL=author)
+    if name:
+        env.update(GIT_AUTHOR_NAME=name, GIT_COMMITTER_NAME=name)
     done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env,
                           check=True)
     return done.stdout.strip()
@@ -89,17 +99,25 @@ def run_cli(repo: Path, *args: str, env=None):
 # ---------------------------------------------------------------------- generic classes
 
 @pytest.mark.parametrize("text", [f"path = '{USERS}'", f"see {HOME}/x", f"dir {WIN}", f"cd {TILDE}",
-                                  "C:/" + "Users" + "/wibblet/x"])
+                                  "C:/" + "Users" + "/wibblet/x",
+                                  # review V-M2: the encoded form of agent folders, WSL, ~NAME/, and a
+                                  # private folder under an OS-standard one
+                                  "in /private/tmp/agent-1/-" + "Users" + "-zorblax-Desktop-x",
+                                  "see .agent/projects/-" + "home" + "-quuxine-work",
+                                  "at /mnt/c/" + "Users" + "/zorblax/x", "cd ~" + "zorblax" + "/x",
+                                  "in ~" + "/Documents/Tool/IBIS", "~" + "/Downloads/acme-files/x"])
 def test_a_home_path_is_found(repo, text):
     commit(repo, {"a.txt": f"x\n{text}\n"})
     hits = pc.check(str(repo), "base")
     assert kinds(hits) == ["home path"] and hits[0].where.endswith("a.txt:2")
 
 
-@pytest.mark.parametrize("text", ["see ~/Library/Caches and ~/.cache/x", "in ~/Documents/Tool/IBIS",
+@pytest.mark.parametrize("text", ["see ~/Library/Caches and ~/.cache/x", "~/Documents/KiCad/9.0/x",
                                   "~/.config/app", "/" + "Users" + "/<name>/x", "/" + "home" + "/runner/work",
                                   "C:" + "\\" + "Users" + "\\Public", "/" + "Users" + "/you/x",
-                                  "see ~ and ~/ alone", "a/b/c", "/usr/local/bin"])
+                                  "see ~ and ~/ alone", "a/b/c", "/usr/local/bin", "save to ~/Documents",
+                                  "a x-home-run-y here", "about ~5/10", "/mnt/c/" + "Users" + "/Public",
+                                  "~" + "user/x", "/-" + "Users" + "-NAME-x"])
 def test_placeholders_and_system_paths_are_not_hits(repo, text):
     commit(repo, {"a.txt": text + "\n"})
     assert pc.check(str(repo), "base") == []
@@ -133,22 +151,106 @@ def test_a_denylist_word_in_an_author_address_is_found_by_number(repo, tmp_path)
     assert any(h.kind == "deny-list" and "author" in h.where for h in hits) and DENY_WORD not in repr(hits)
 
 
-def test_an_ibis_file_outside_the_synthetic_folders_is_found(repo):
-    commit(repo, {"models/vendor.ibs": "x\n", "tools/part.PKG": "x\n", "docs/e.ebd": "x\n"})
+def where(hits):
+    return sorted(h.where.split(" ", 1)[1] for h in hits)
+
+
+def test_an_ibis_file_is_found_anywhere_by_name_or_content(repo):
+    """Ruling V-I2: an IBIS file is found by its suffix or by its first keyword ([IBIS Ver], after
+    comment lines), in any folder, the synthetic ones too; IBIS lines after other text are not one."""
+    commit(repo, {"models/vendor.ibs": "x\n", "tools/part.PKG": "x\n", "docs/e.ebd": "x\n",
+                  "tests/data/ibis/s.ibs": "x\n", "models/renamed.txt": IBIS_HEAD,
+                  "src/p.py": "def f():\n    return 1\n" + IBIS_HEAD})
     hits = pc.check(str(repo), "base")
-    assert kinds(hits) == ["ibis file"] and len(hits) == 3
+    assert kinds(hits) == ["ibis file"]
+    assert where(hits) == ["docs/e.ebd", "models/renamed.txt", "models/vendor.ibs", "tests/data/ibis/s.ibs",
+                           "tools/part.PKG"]
 
 
-def test_synthetic_ibis_files_are_allowed_where_we_keep_them(repo):
-    commit(repo, {"tests/data/ibis/s.ibs": "[Disclaimer] Synthetic data\n",
-                  "tests/si_refs/s.pkg": "x\n", "examples/si/s.ibs": "x\n"})
+def test_synthetic_files_pass_only_by_path_and_sha256_in_the_committed_allowlist(repo):
+    """Ruling V-I2: the synthetic folders exempt nothing by name; the allowlist committed at the head
+    (tools/privacy_allowlist.txt, "sha256  path" lines) clears a file whose path and content match an
+    entry. A changed file no longer matches: found again. ``allowlist=`` replaces the committed one."""
+    files = {"tests/data/ibis/s.ibs": "[Disc" + "laimer] Synthetic data\n", "tests/si_refs/s.pkg": "x\n",
+             "examples/si/s.ibs": "y\n"}
+    commit(repo, files)
+    assert kinds(pc.check(str(repo), "base")) == ["ibis file"] and len(pc.check(str(repo), "base")) == 3
+    listed = "".join(f"{sha(c)}  {p}\n" for p, c in files.items())
+    commit(repo, {pc.ALLOWLIST_PATH: "# our synthetic files\n\n" + listed}, "allowlist")
     assert pc.check(str(repo), "base") == []
+    assert len(pc.check(str(repo), "base", allowlist=())) == 3
+    commit(repo, {"examples/si/s.ibs": "changed\n"}, "change")
+    hits = pc.check(str(repo), "base")
+    assert kinds(hits) == ["ibis file"] and where(hits) == ["examples/si/s.ibs"]
+    moved = {("elsewhere/s.ibs", sha("changed\n"))}
+    assert len(pc.check(str(repo), "base", allowlist=moved)) == 4
 
 
-def test_an_allow_glob_skips_a_reviewed_path(repo):
-    commit(repo, {"fixtures/kept.ibs": "x\n"})
-    assert kinds(pc.check(str(repo), "base")) == ["ibis file"]
-    assert pc.check(str(repo), "base", allow=["fixtures/*"]) == []
+def test_a_malformed_allowlist_is_exit_2(repo):
+    commit(repo, {pc.ALLOWLIST_PATH: "not a sha256 and a path\n"})
+    with pytest.raises(pc.CheckError, match="allowlist line 1"):
+        pc.check(str(repo), "base")
+    assert run_cli(repo).returncode == 2
+
+
+def test_an_allow_glob_skips_the_line_classes_never_a_file_class(repo):
+    """Ruling V-I2: --allow skips the line classes on a reviewed path; a file class needs the
+    allowlist."""
+    commit(repo, {"fixtures/kept.ibs": "x\n", "fixtures/notes.txt": f"{USERS}\n"})
+    assert kinds(pc.check(str(repo), "base")) == ["home path", "ibis file"]
+    assert kinds(pc.check(str(repo), "base", allow=["fixtures/*"])) == ["ibis file"]
+
+
+def test_a_board_file_is_found_by_name_or_content(repo):
+    """Ruling V-I2: board and fabrication files (KiCad, gerber and drill, Allegro/Altium, HyperLynx,
+    IPC-2581, ODB++) by suffix or by their opening (a KiCad board or schematic, a gerber format
+    statement, an Excellon header, an IPC-2581 root element), in any folder."""
+    by_name = ["b/x.kicad_pcb", "b/x.kicad_sch", "b/x.kicad_pro", "fab/x.gbr", "fab/x.GTL", "fab/x.g2",
+               "fab/x.drl", "alt/x.brd", "alt/x.PcbDoc", "ipc/x.cvg", "odb/x/matrix/matrix", "hl/x.hyp"]
+    by_content = {"b/renamed.txt": "(kicad_pcb (version 20240108)\n",
+                  "fab/renamed.txt": "G04 an invented header*\n%FSLAX46Y46*%\n",
+                  "fab/drill.txt": "M48\n;an invented drill file\n",
+                  "ipc/renamed.xml": '<?xml version="1.0"?>\n<IPC-2581 revision="C">\n'}
+    clean = {"src/k.py": "SEXPR = '(kicad_pcb'\n", "docs/g.md": "# gerber\nuse %FSLA here\n"}
+    commit(repo, {**{n: "x\n" for n in by_name}, **by_content, **clean})
+    hits = pc.check(str(repo), "base")
+    assert kinds(hits) == ["board file"] and where(hits) == sorted(by_name + list(by_content))
+
+
+def test_a_binary_or_large_file_is_found_anywhere(repo):
+    """Ruling V-I2: a binary file in any folder, and a file over --max-kb (default 256) in any folder."""
+    commit(repo, {"tests/data/blob.bin": b"\x00\x01\x02" * 100,
+                  "tests/data/big.txt": "0123456789\n" * 30000, "tests/data/small.txt": "fine\n",
+                  "other/blob.bin": b"\x00" * 10, "docs/render.png": b"\x89PNG\r\n\x1a\n\x00" + b"x" * 20,
+                  "docs/big.md": "word\n" * 60000})
+    hits = pc.check(str(repo), "base")
+    assert sorted((h.kind, h.where.split(" ", 1)[1]) for h in hits) == [
+        ("binary file", "docs/render.png"), ("binary file", "other/blob.bin"),
+        ("binary file", "tests/data/blob.bin"), ("large file", "docs/big.md"),
+        ("large file", "tests/data/big.txt")]
+    assert kinds(pc.check(str(repo), "base", max_kb=1024)) == ["binary file"]
+
+
+def test_the_denylist_searches_the_bytes_of_a_binary_file_even_an_allowlisted_one(repo, tmp_path):
+    """Review V-I2: a binary blob's bytes (as latin-1) go through the deny-list; the allowlist clears
+    the file classes only. Reported by number, never with the word."""
+    deny = pc.load_denylist(_denylist(tmp_path, DENY_WORD))
+    blob = b"\x00\x01 " + DENY_WORD.encode() + b" \x02"
+    commit(repo, {"docs/r.png": blob, pc.ALLOWLIST_PATH: f"{sha(blob)}  docs/r.png\n"})
+    hits = pc.check(str(repo), "base", denylist=deny)
+    assert [(h.kind, h.detail) for h in hits] == [("deny-list", "pattern #1")]
+    assert hits[0].where.endswith("docs/r.png (content)") and DENY_WORD not in repr(hits)
+
+
+def test_a_denylist_word_in_an_author_or_committer_name_is_found_by_role(repo, tmp_path):
+    """Review V-M1: the author and committer names go through the deny-list too (the role printed,
+    never the name)."""
+    deny = pc.load_denylist(_denylist(tmp_path, DENY_WORD))
+    commit(repo, {"a.txt": "x\n"})
+    git(repo, "commit", "-q", "--amend", "--no-edit", "--reset-author", name="Jo " + DENY_WORD)
+    hits = pc.check(str(repo), "base", denylist=deny)
+    assert where(hits) == ["author name", "committer name"] and {h.detail for h in hits} == {"pattern #1"}
+    assert DENY_WORD not in repr(hits)
 
 
 def test_an_ibis_copyright_or_disclaimer_notice_is_found_unless_synthetic(repo):
@@ -163,27 +265,19 @@ def test_a_keyword_inside_code_is_not_a_notice(repo):
 
 
 def test_an_email_is_found_except_noreply_and_reserved_domains(repo):
-    commit(repo, {"a.txt": f"{MAIL}\n"})
-    assert kinds(pc.check(str(repo), "base")) == ["e-mail"]
+    """Review V-M2: a noreply address passes only at GitHub's noreply domain, anthropic.com or a
+    reserved domain."""
+    commit(repo, {"a.txt": f"{MAIL}\nnoreply" + "@" + "acme-widgets.org\n"})
+    assert kinds(pc.check(str(repo), "base")) == ["e-mail"] and len(pc.check(str(repo), "base")) == 2
     ok = ("noreply@anthropic.com", "12345+someone@users.noreply.github.com", "a@example.com",
           "b@host.example", "pkg@1.2.3", "@types/node", "x@y")
     commit(repo, {"b.txt": "\n".join(ok) + "\n"})
-    assert len(pc.check(str(repo), "base")) == 1
+    assert len(pc.check(str(repo), "base")) == 2
 
 
 def test_a_private_key_header_is_found(repo):
     commit(repo, {"k.txt": f"{KEY}\nabc\n"})
     assert kinds(pc.check(str(repo), "base")) == ["private key"]
-
-
-def test_a_binary_or_large_file_under_tests_data_is_found(repo):
-    commit(repo, {"tests/data/blob.bin": b"\x00\x01\x02" * 100,
-                  "tests/data/big.txt": "0123456789\n" * 30000,
-                  "tests/data/small.txt": "fine\n", "other/blob.bin": b"\x00" * 10})
-    hits = pc.check(str(repo), "base")
-    assert kinds(hits) == ["data file"]
-    assert sorted(h.where.split(" ", 1)[1] for h in hits) == ["tests/data/big.txt", "tests/data/blob.bin"]
-    assert pc.check(str(repo), "base", max_kb=1024, allow=["tests/data/blob.bin"]) == []
 
 
 # ---------------------------------------------------------------------- the whole range
