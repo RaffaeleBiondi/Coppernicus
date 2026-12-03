@@ -1066,7 +1066,10 @@ class LineSegment:
     at its middle and no subdivision (module docstring); never within the target.
     ``variation_unmeasured``: why the variation along a non-uniform piece could not be measured (an end
     cut not extracted, or without a reference while the middle cut has one; module docstring), None
-    otherwise: unknown, never 0, so no reliable estimate and never within the target (it also blocks)."""
+    otherwise: unknown, never 0, so no reliable estimate and never within the target (it also blocks).
+    ``cut``: the middle cut itself (key ``cut_keys[1]``), for a re-extraction of the same cut with other
+    materials (Task 4.1's ranges, :mod:`coppernicus.engine.si.variants`); None only for a segment built
+    by hand."""
     index: int
     section: int
     start_mm: float
@@ -1088,6 +1091,7 @@ class LineSegment:
     electrically_short: bool = False
     reflection_bound_pct_of_swing: Optional[float] = None
     variation_unmeasured: Optional[str] = None
+    cut: Optional[Cut] = field(default=None, repr=False)
 
     @property
     def length_mm(self) -> float:
@@ -1450,6 +1454,7 @@ class _Batch:
         self.done: Dict[str, CutExtraction] = {}
         self.failed: Dict[str, str] = {}
         self.solves = 0
+        self.hits = 0                   # cuts read from the cache (A9 probes are not counted here)
 
     def get(self, cut: Cut) -> Optional[CutExtraction]:
         return self.done.get(cut.key)
@@ -1468,6 +1473,7 @@ class _Batch:
             if stored is not None:
                 try:
                     self.done[cut.key] = CutExtraction.from_json(stored, line_net=cut.signal.net)
+                    self.hits += 1
                     continue
                 except (KeyError, TypeError, ValueError, AttributeError):
                     pass
@@ -1494,6 +1500,40 @@ class _Batch:
                 continue
             self.done[cut.key] = e
             self.solves += 1
+
+
+@dataclass(frozen=True, eq=False)
+class CutBatch:
+    """The extractions of a set of cuts (:func:`extract_cuts`): by cut key the extracted ones and why the
+    others failed; ``counts``: ``solves`` (cuts solved here), ``cut_hits`` (cuts read from the cache),
+    ``distinct_cuts`` (distinct keys asked), and the cache's own counters over the call (``memory_hits``,
+    ``disk_hits``, ``misses``, ``writes``, ...)."""
+    extractions: Dict[str, CutExtraction]
+    failed: Dict[str, str]
+    counts: Dict[str, int]
+
+
+def extract_cuts(cuts: Sequence[Cut], settings: Optional[ExtractorSettings] = None, *,
+                 cache: Optional[ExtractionCache] = None, workers: int = 1) -> CutBatch:
+    """Every distinct cut of ``cuts`` extracted once (:func:`extract_cut`'s rules), through ``cache`` (None:
+    the default cache), the uncached ones in ``workers`` processes when there are several (the same results,
+    bit for bit). A cut the solver refuses (ValueError, RuntimeError) is listed in ``failed`` with the
+    reason, the others go on. Used to re-extract a channel's own cuts with other materials (Task 4.1)."""
+    if not (isinstance(workers, int) and workers >= 1):
+        raise ValueError(f"workers must be an int >= 1, not {workers!r}")
+    settings = ExtractorSettings() if settings is None else settings
+    cache = default_cache() if cache is None else cache
+    before = dict(cache.stats)
+    runner = _Runner(workers)
+    try:
+        batch = _Batch(settings, cache, runner)
+        batch.run(list(cuts))
+    finally:
+        runner.close()
+    after = cache.stats
+    counts = {k: after[k] - before.get(k, 0) for k in after}
+    counts.update(solves=batch.solves, cut_hits=batch.hits, distinct_cuts=len(batch.done) + len(batch.failed))
+    return CutBatch(dict(batch.done), dict(batch.failed), counts)
 
 
 def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: NetPath,
@@ -1708,11 +1748,12 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                 cut_keys=(p.cut_start.key, p.cut.key, p.cut_end.key), extraction=e,
                 variation_pct=p.variation_pct, next_neighbour=nxt[0], next_kb=nxt[1],
                 blocking=tuple(dict.fromkeys(block)), electrically_short=p.electrically_short,
-                reflection_bound_pct_of_swing=bound, variation_unmeasured=p.unmeasured))
+                reflection_bound_pct_of_swing=bound, variation_unmeasured=p.unmeasured, cut=p.cut))
     t_end = time.perf_counter()
     after = cache.stats
     counts.update({k: after[k] - before.get(k, 0) for k in after})
     counts["solves"] = batch.solves
+    counts["cut_hits"] = batch.hits
     counts["distinct_cuts"] = len(batch.done) + len(batch.failed)
     extracted = batch.done
     warnings = list(dict.fromkeys(list(base.warnings) + [w for e in extracted.values() for w in e.warnings]))

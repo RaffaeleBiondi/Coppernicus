@@ -182,19 +182,32 @@ def _q(text: str) -> str:
 
 
 def write_strip_kicad_pcb(path, fields: Optional[Dict[str, Dict[str, str]]] = None, net: str = Strip.NET,
-                          extra_parts: Sequence[tuple] = ()) -> Path:
+                          extra_parts: Sequence[tuple] = (), *, dielectric_mm: Optional[float] = None,
+                          copper_mm: float = OZ1, epsilon_r: Optional[float] = None,
+                          loss_tangent: Optional[float] = None, mask_mm: Optional[float] = None,
+                          ground_net: Optional[str] = None) -> Path:
     """Write the strip as a small ``.kicad_pcb`` at ``path``, with footprint fields: J1 at
     x=0 and U1 at x=40 joined by the track, and any ``extra_parts`` given as (ref, x, y, net),
     each with the fields ``fields`` gives for its reference, e.g. ``{"J1": {"PI_RAIL": "VCC",
-    "PI_SOURCE": "1V"}}``. Synthetic numbers only."""
+    "PI_SOURCE": "1V"}}``. Synthetic numbers only.
+
+    For signal integrity (keyword-only; without them the file is as before, byte for byte):
+    ``dielectric_mm`` writes a stackup section, F.Cu and B.Cu ``copper_mm`` thick on a core
+    ``dielectric_mm`` thick with ``epsilon_r`` and ``loss_tangent`` where given (else none written:
+    the SI stackup's cited defaults apply); ``mask_mm`` adds a solder mask on both sides, that thick
+    (0: the mask layers with no thickness, as a file may have them), with no epsilon_r (the cited
+    default); ``ground_net`` adds a filled B.Cu zone of that net over the board outline (the strip's
+    reference plane)."""
     g, path, fields = Strip, Path(path), fields or {}
     ids = (f"00000000-0000-4000-8000-{n:012d}" for n in itertools.count(1))
     parts = [("J1", g.X0, g.Y, net), ("U1", g.X1, g.Y, net), *extra_parts]
-    nets = sorted({p[3] for p in parts} | {net})
+    nets = sorted({p[3] for p in parts} | {net} | ({ground_net} if ground_net else set()))
     lines = ['(kicad_pcb (version 20240108) (generator "pcbnew") (generator_version "8.0")',
              "  (general (thickness 1.6))",
-             '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))',
-             '  (net 0 "")']
+             '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))']
+    if dielectric_mm is not None:
+        lines.append(_strip_stackup(dielectric_mm, copper_mm, epsilon_r, loss_tangent, mask_mm))
+    lines.append('  (net 0 "")')
     lines += [f"  (net {i} {_q(n)})" for i, n in enumerate(nets, start=1)]
     code = {n: i for i, n in enumerate(nets, start=1)}
     for ref, x, y, pnet in parts:
@@ -208,11 +221,34 @@ def write_strip_kicad_pcb(path, fields: Optional[Dict[str, Dict[str, str]]] = No
         lines.append("  )")
     lines.append(f'  (segment (start {g.X0} {g.Y}) (end {g.X1} {g.Y}) (width {g.W}) (layer "F.Cu") '
                  f'(net {code[net]}) (uuid "{next(ids)}"))')
+    if ground_net:
+        pts = "(pts (xy -5 -5) (xy 45 -5) (xy 45 5) (xy -5 5))"
+        lines += [f'  (zone (net {code[ground_net]}) (net_name {_q(ground_net)}) (layer "B.Cu") '
+                  f'(uuid "{next(ids)}") (hatch edge 0.5)',
+                  "    (connect_pads (clearance 0.2)) (min_thickness 0.2) (filled_areas_thickness no)",
+                  "    (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))",
+                  f'    (polygon {pts})', f'    (filled_polygon (layer "B.Cu") {pts}))']
     lines.append(f'  (gr_rect (start -5 -5) (end 45 5) (stroke (width 0.1) (type default)) '
                  f'(fill none) (layer "Edge.Cuts") (uuid "{next(ids)}"))')
     lines.append(")")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
+
+
+def _strip_stackup(dielectric_mm: float, copper_mm: float, epsilon_r: Optional[float],
+                   loss_tangent: Optional[float], mask_mm: Optional[float]) -> str:
+    """The strip's ``(setup (stackup ...))`` (:func:`write_strip_kicad_pcb`)."""
+    def mask(name: str, kind: str) -> str:
+        t = f" (thickness {mask_mm})" if mask_mm else ""
+        return f'    (layer "{name}" (type "{kind} Solder Mask"){t})'
+    core = f'    (layer "dielectric 1" (type "core") (thickness {dielectric_mm}) (material "FR4")'
+    core += (f" (epsilon_r {epsilon_r})" if epsilon_r is not None else "")
+    core += (f" (loss_tangent {loss_tangent})" if loss_tangent is not None else "") + ")"
+    body = ([mask("F.Mask", "Top")] if mask_mm is not None else []) + [
+        f'    (layer "F.Cu" (type "copper") (thickness {copper_mm}))', core,
+        f'    (layer "B.Cu" (type "copper") (thickness {copper_mm}))'] + (
+        [mask("B.Mask", "Bottom")] if mask_mm is not None else [])
+    return "  (setup (stackup\n" + "\n".join(body) + "))"
 
 
 def via_board() -> BoardSnapshot:
