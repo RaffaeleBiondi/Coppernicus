@@ -1865,3 +1865,24 @@ _ASSUMPTIONS = (
     "noding grid, materials to 12 significant digits, the smaller of the form and its mirror image "
     "(u -> -u) so that a reversed walk has the same keys.",
 )
+
+
+# ====================================================================== for the discontinuities (Task 1.6b)
+
+def cut_point_mm(edge: Edge, forward: bool, s_mm: float, u_mm: float = 0.0) -> XY:
+    """The board point (mm) at cut coordinates on a track or arc piece walked ``forward`` (from
+    ``edge.a`` to ``edge.b``) or back: ``s_mm`` along its centre-line from the walk's start,
+    ``u_mm`` across it, positive to the left of the walk (the cuts' own frame, module
+    docstring). Task 1.6b maps a cut's copper intervals back onto the board with it."""
+    frame, _ = _frame(edge, forward, abs(u_mm) + 1.0)
+    p, n = frame.line(s_mm)
+    return (float(p[0] + u_mm * n[0]), float(p[1] + u_mm * n[1]))
+
+
+def dielectric_bands(board: Union[Board, BoardSnapshot], stackup: SiStackup) -> Tuple[DielectricBand, ...]:
+    """The dielectric bands every cut of ``board`` carries (module docstring "The cut": each
+    dielectric between its copper layers at the board's z, an inner copper layer split at its
+    mid-plane, outer copper in air). Raises :class:`SectionsError` as :func:`channel_sections`
+    does; the stackup's warnings are :func:`channel_sections`'s to report."""
+    snap = board.snapshot if isinstance(board, Board) else board
+    return _bands(snap, stackup, [])
