@@ -26,6 +26,8 @@ comments, the forbidden commands) do not need ngspice, except the one that runs 
 from __future__ import annotations
 
 import dataclasses
+import math
+import os
 import re
 import subprocess
 import tempfile
@@ -33,12 +35,14 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import test_si_ibis_driver as drv_cases
 import test_si_mtl as mtl_cases
 import test_si_tline as tline_cases
 from si_ngspice import NGSPICE, needs_ngspice, ngspice_version, read_ascii_raw, run_ngspice
 from si_refs import crosstalk
 from si_refs import ibis_truth as it
 
+from coppernicus.engine.si import solve as si_solve
 from coppernicus.engine.si import transient as tr
 from coppernicus.engine.si.circuit import (
     MTL,
@@ -106,6 +110,48 @@ def test_gate_lattice_cases_native_vs_ngspice(case, rs, rl):
     print(f"\n{case}: max |native - ngspice| = {worst:.3e} of the swing (at {where}; {len(raw.times_s)} "
           "ngspice points)")
     assert worst <= GATE_SWING
+
+
+# The ideal step cannot show a line delay off by a fraction of h in the matched and parallel-termination
+# cases (M1 review C, M10: +0.1...0.5 h gave 3.5e-14 there): an ideal step is sampled at h, so a late
+# arrival lands on the same sample. A ramped source closes it. The ramp time is chosen from that
+# criterion, before measuring: a delay error dt moves a ramp of the launched wave by launched x dt /
+# ramp; the smallest launched wave of the six cases is V1/2 (matched), and the smallest error the review
+# probed is 0.1 h, so a ramp of 2 h moves it by 0.5 x 0.1 / 2 = 2.5 % of V1, 2.5 times the gate.
+LATTICE_RAMP_S = 2 * tline_cases.H
+DELAY_FAULT_OF_H = 0.1                # the smallest sub-step delay error of the review's probe
+
+
+@needs_ngspice
+@pytest.mark.parametrize("case, rs, rl", tline_cases.CASES, ids=[c[0] for c in tline_cases.CASES])
+def test_gate_lattice_cases_ramped_source_native_vs_ngspice(case, rs, rl):
+    """The six lattice cases with the source ramped over LATTICE_RAMP_S (comment above); same gate."""
+    circuit = tline_cases.line_circuit(rs, rl, Step(0.0, tline_cases.V1, 0.0, LATTICE_RAMP_S))
+    worst, where, _, _, _ = compare(circuit, tline_cases.H, 11 * tline_cases.TD, circuit.probes,
+                                    tline_cases.V1)
+    print(f"\n{case}, ramped source: max |native - ngspice| = {worst:.3e} of the swing (at {where})")
+    assert worst <= GATE_SWING
+
+
+@needs_ngspice
+def test_ramped_lattice_sees_a_sub_step_delay_error():
+    """The ramped cases can fail where the ideal step cannot: the native line's delay DELAY_FAULT_OF_H
+    x h too long, the netlist's right, in the matched and parallel-termination cases."""
+    errs = {}
+    for case, rs, rl in (c for c in tline_cases.CASES if c[0] in ("matched", "parallel_termination")):
+        for label, rise in (("ramp", LATTICE_RAMP_S), ("ideal step", 0.0)):
+            wave = Step(0.0, tline_cases.V1, 0.0, rise)
+            good = tline_cases.line_circuit(rs, rl, wave)
+            td_late = tline_cases.TD + DELAY_FAULT_OF_H * tline_cases.H
+            late = tline_cases.line_circuit(rs, rl, wave, td=td_late)
+            native = tr.simulate(late, tline_cases.H, 11 * tline_cases.TD)
+            net = export_spice(good, step_s=tline_cases.H, stop_s=11 * tline_cases.TD, step_points=True)
+            raw = run_ngspice(net)
+            errs[case, label] = max(float(np.max(np.abs(native.node_voltages_v[p] - np.interp(
+                native.times_s, raw.times_s, raw.node_v(net, p))))) for p in good.probes) / tline_cases.V1
+    shown = ", ".join(f"{c} {lab} {e:.3g}" for (c, lab), e in errs.items())
+    print(f"\ndelay +0.1 h in the native line: {shown} (of the swing; gate {GATE_SWING:g})")
+    assert all(e > GATE_SWING for (_, lab), e in errs.items() if lab == "ramp")
 
 
 # ------------------------------------------------------------------------- gate: 0.2 coupled lines
@@ -195,6 +241,134 @@ def test_gate_synthetic_driver_into_its_fixtures_native_vs_ngspice(synthetic_mod
     assert worst_all <= GATE_SWING
 
 
+# ------------------------------------------------- gate: the driver with two edges, the first cut
+#
+# M1 review C, I1 and M10: every stimulus edge after the first is a k(t) value jump, written as a ramp;
+# a one-edge driver exports none. The falling edge comes at half the rising edge's settle time, so the
+# rising edge is cut there (Ku/Kd jump; the driver's warning says so). The step is the production start
+# step (G0 rule B, ``solve.start_step`` with ``solve.ibis_rise_0_100_s``: t_r/20, no line here); the
+# review's 17.26 ps (min corner) is the other reading, the [Ramp]'s 20-80 % time / 20, also exported
+# below. Two models: the synthetic file's (5 ps rows) and the same data re-tabulated on the driver tests'
+# invented non-uniform grids (``test_si_ibis_driver.retabulated``, first rows 2 and 3 ps), whose first
+# extraction-grid step, 0.125 ps, made the export fail from h = 12.5 ps up before the fix. Load: 50 ohm
+# to ground. Swing, fixed before measuring: the pad's own DC levels into that load at the rising and the
+# falling edge's final Ku/Kd (``Buffer.dc_pad_voltage_v``), the swing the waveform can show.
+
+R_LOAD_OHM = 50.0
+RISE_2080_OF_0100 = 0.6               # solve.RAMP_20_80_OF_0_100: the review's 20-80 % reading of t_r
+
+
+def two_edge_driver(model, corner):
+    """(items, circuit, production start step h, stop, swing, driver) of the cut two-edge case."""
+    dm = driver_model(model, corner)
+    t_cut = 0.5 * dm.rising.settle_s
+    driver = dm.element("U1", "pad", [(0.0, "rising"), (t_cut, "falling")])
+    items = [driver.subcircuit, Resistor("RL", "pad", "0", R_LOAD_OHM)]
+    circuit = assemble(("pad",), items, ("pad",))
+    t_r, _ = si_solve.ibis_rise_0_100_s(model, (corner,))
+    h = si_solve.start_step(circuit, t_r).h0_s
+    stop = t_cut + dm.falling.settle_s + 1e-9
+    b = dm.buffer
+    levels = [b.dc_pad_voltage_v(float(sw.ku[-1]), float(sw.kd[-1]), R_LOAD_OHM, 0.0)
+              for sw in (dm.rising, dm.falling)]
+    return items, circuit, h, stop, abs(levels[0] - levels[1]), driver
+
+
+def model_variant(model, variant, corner):
+    return model if variant == "file" else drv_cases.retabulated(model, corner)
+
+
+#: The k(t) jump at the cut must matter: at least 10 x the extraction's own Ku/Kd tolerance (task 0.4b
+#: gate (b)(2), 2 % of full scale), fixed before measuring (measured 0.85-0.90 in Ku, 0.17-0.23 in Kd).
+MIN_JUMP = 10 * drv_cases.GATE_B_KUKD
+
+
+def the_jump(k):
+    """(time, value before, value after) of a k(t) Pwl's one jump."""
+    ts, ls = k.times_s, k.levels
+    j = next(i for i in range(len(ts) - 1) if ts[i] == ts[i + 1])
+    return ts[j], ls[j], ls[j + 1]
+
+
+def jump_late(k, h):
+    """``k`` with its jump taken ``h`` late (the value before it held until t + h): a mishandled jump."""
+    t, before, _ = the_jump(k)
+    late = t + h
+    after = float(k.at(np.array([late]))[0])
+    pts = ([p for p in zip(k.times_s, k.levels) if p[0] < t] + [(t, before), (late, before), (late, after)]
+           + [p for p in zip(k.times_s, k.levels) if p[0] > late])
+    return Pwl(tuple(p[0] for p in pts), tuple(p[1] for p in pts))
+
+
+@pytest.mark.parametrize("corner", it.CORNERS)
+def test_two_edge_driver_exports_at_the_start_step(synthetic_model, corner):
+    """The non-uniform model's two-edge driver exports at the production start step and at the 20-80 %
+    reading (both failed before the fix): each jump keeps the value before it at its time and ramps
+    over min(JUMP_RISE_FRACTION x h, JUMP_GAP_FRACTION x the gap to the next point)."""
+    model = drv_cases.retabulated(synthetic_model, corner)
+    items, _, h_b, stop, _, driver = two_edge_driver(model, corner)
+    assert any("cut by the next edge" in w for w in driver.subcircuit.warnings)
+    for h in (h_b, RISE_2080_OF_0100 * h_b):
+        net = export_spice_items(("pad",), items, ("pad",), step_s=h, stop_s=stop)
+        assert netlist_problems(net.text) == []
+        assert any("ramps of min(" in a for a in net.assumptions)
+        from coppernicus.engine.si.spice_export import JUMP_GAP_FRACTION, _separate_jumps
+
+        for k in (driver.switching.ku, driver.switching.kd):
+            pts = waveform_points(k, stop)
+            out = _separate_jumps(pts, JUMP_RISE_FRACTION * h, "k")
+            jumps = [j for j in range(len(pts) - 1) if pts[j][0] == pts[j + 1][0]]
+            assert len(jumps) == 1 and len(out) == len(pts)
+            assert all(b[0] > a[0] for a, b in zip(out, out[1:]))
+            for j, ((t0, v0), (t1, v1)) in enumerate(zip(pts, out)):
+                if j - 1 in jumps:
+                    gap = pts[j + 1][0] - t0 if j + 1 < len(pts) else math.inf
+                    assert (t1, v1) == (t0 + min(JUMP_RISE_FRACTION * h, JUMP_GAP_FRACTION * gap), v0)
+                else:
+                    assert (t1, v1) == (t0, v0)                  # the value before the jump at its time
+
+
+def test_jump_ramps_are_sized_from_the_gap_and_errors_name_the_cause():
+    """A jump's ramp is min(the largest ramp, JUMP_GAP_FRACTION x the gap to the next point), the full
+    largest ramp for a jump at the last point; decreasing times and three points at one time are
+    refused with their own message (the old message called a ramp overtaking the next point
+    "non-decreasing")."""
+    from coppernicus.engine.si.spice_export import JUMP_GAP_FRACTION, _separate_jumps
+
+    pts = [(0.0, 0.0), (1e-12, 0.0), (1e-12, 1.0), (1.1e-12, 1.0), (5e-12, 1.0), (5e-12, 0.0)]
+    out = _separate_jumps(pts, 1e-12, "w")
+    assert out[2] == (1e-12 + JUMP_GAP_FRACTION * (1.1e-12 - 1e-12), 1.0)
+    assert out[5] == (5e-12 + 1e-12, 0.0)
+    moved = (2, 5)
+    assert [p for j, p in enumerate(out) if j not in moved] == [p for j, p in enumerate(pts)
+                                                                if j not in moved]
+    with pytest.raises(SpiceExportError, match="decrease"):
+        _separate_jumps([(0.0, 0.0), (2e-12, 1.0), (1e-12, 1.0)], 1e-13, "w")
+    with pytest.raises(SpiceExportError, match="three"):
+        _separate_jumps([(0.0, 0.0), (1e-12, 0.0), (1e-12, 1.0), (1e-12, 2.0)], 1e-13, "w")
+    with pytest.raises(SpiceExportError, match="closer than"):
+        _separate_jumps([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (math.nextafter(1.0, 2.0), 1.0)], 1e-13, "w")
+
+
+@needs_ngspice
+@pytest.mark.parametrize("variant", ["file", "non_uniform"])
+@pytest.mark.parametrize("corner", it.CORNERS)
+def test_gate_two_edge_driver_native_vs_ngspice(synthetic_model, variant, corner):
+    """The cut two-edge driver into 50 ohm at the production start step, native against ngspice: the
+    same 1 % gate, of the swing fixed above."""
+    model = model_variant(synthetic_model, variant, corner)
+    items, circuit, h, stop, swing, driver = two_edge_driver(model, corner)
+    assert any("cut by the next edge" in w for w in driver.subcircuit.warnings)
+    assert len(driver.switching.ku.jumps_s(stop)) == 1 and len(driver.switching.kd.jumps_s(stop)) == 1
+    jumps = [abs(a - b) for _, b, a in (the_jump(driver.switching.ku), the_jump(driver.switching.kd))]
+    worst, _, _, _, raw = compare(items, h, stop, ("pad",), swing, nodes=("pad",))
+    print(f"\ntwo-edge driver ({variant}, {corner}, h {h:.4g} s, Ku/Kd jump {jumps[0]:.3f}/{jumps[1]:.3f}): "
+          f"max |native - ngspice| = {worst:.3e} of the swing {swing:.4g} V ({len(raw.times_s)} ngspice "
+          "points)")
+    assert max(jumps) >= MIN_JUMP
+    assert worst <= GATE_SWING
+
+
 # ---------------------------------------------------------------------------- the gates can fail
 
 @needs_ngspice
@@ -203,7 +377,8 @@ def test_oracle_gates_can_fail(monkeypatch, synthetic_model):
     the lattice case with the native line's Z0 10 % high; the asymmetric pair with the NATIVE modal
     decomposition broken (one modal impedance 10 % high, task 0.2's ``scale_z`` fault: the exporter
     decomposes the line itself, so ngspice does not share the fault); the driver with C_comp missing
-    from the netlist only."""
+    from the netlist only; the two-edge driver (file model, typ) with the netlist's Ku/Kd jump taken
+    one step h late (a mishandled jump)."""
     rs, rl = 25.0, float("inf")
     wave = Step(0.0, tline_cases.V1)
     good = tline_cases.line_circuit(rs, rl, wave)
@@ -234,9 +409,20 @@ def test_oracle_gates_can_fail(monkeypatch, synthetic_model):
     swing = abs(w.v_typ_v[-1] - w.v_typ_v[0])
     spice = np.interp(native.times_s, raw.times_s, raw.node_v(net, "pad"))
     driver_err = float(np.max(np.abs(native.node_voltages_v["pad"] - spice))) / swing
+    items, circuit, h, stop, swing, two = two_edge_driver(synthetic_model, "typ")
+    late = dataclasses.replace(two.subcircuit, elements=tuple(
+        dataclasses.replace(e, k=jump_late(e.k, h)) if e.name in ("U1.pullup", "U1.pulldown") else e
+        for e in two.subcircuit.elements))
+    native = tr.simulate(circuit, h, stop)
+    net = export_spice_items(("pad",), [late, items[1]], ("pad",), step_s=h, stop_s=stop, step_points=True)
+    raw = run_ngspice(net)
+    spice = np.interp(native.times_s, raw.times_s, raw.node_v(net, "pad"))
+    jump_err = float(np.max(np.abs(native.node_voltages_v["pad"] - spice))) / swing
     print(f"\ncan fail: lattice Z0 +10 % {lattice_err:.3g}, native modal Z +10 % {pair_err:.3g}, driver "
-          f"without C_comp in the netlist {driver_err:.3g} (of the swing; gate {GATE_SWING:g})")
+          f"without C_comp in the netlist {driver_err:.3g}, two-edge driver with the netlist's k(t) jump one "
+          f"step late {jump_err:.3g} (of the swing; gate {GATE_SWING:g})")
     assert lattice_err > GATE_SWING and pair_err > GATE_SWING and driver_err > GATE_SWING
+    assert jump_err > GATE_SWING
 
 
 # --------------------------------------------------------------------------- security and syntax
@@ -371,3 +557,66 @@ def test_runner_refuses_an_unsafe_netlist():
     bad = SpiceNetlist("* t\n*# shell echo x\n.end\n", {}, {}, 1e-12, 1e-9)
     with pytest.raises(ValueError, match="unsafe"):
         run_ngspice(bad)
+
+
+# ------------------------------------------------------------------- the runner's environment (M1)
+
+HOSTILE_ENV = {"PATH": "/p", "HOME": "/h", "TMPDIR": "/t", "TMP": "/t2", "TEMP": "/t3", "LANG": "C",
+               "LC_ALL": "C", "LC_NUMERIC": "C", "SYSTEMROOT": "C:\\Windows", "SPICE_SCRIPTS": "/evil",
+               "SPICE_LIB_DIR": "/evil", "SPICE_ASCIIRAWFILE": "0", "NGSPICE_INPUT_DIR": "/evil",
+               "NGSPICE_MEAS_PRECISION": "9", "PYTHONPATH": "/x", "LD_PRELOAD": "/x.so",
+               "DYLD_INSERT_LIBRARIES": "/x.dylib", "SPICE_EDITOR": "rm"}
+ENV_KEPT = {"PATH": "/p", "HOME": "/h", "TMPDIR": "/t", "TMP": "/t2", "TEMP": "/t3", "LANG": "C",
+            "LC_ALL": "C", "LC_NUMERIC": "C"}
+
+
+def one_resistor():
+    return Circuit(nodes=("a",), elements=(VoltageSource("V", "a", "0", 1.0), Resistor("R", "a", "0", 1.0)))
+
+
+def test_runner_environment_is_an_allowlist():
+    """ngspice gets PATH, HOME, the temporary folders, LANG and LC_*, SYSTEMROOT on Windows only, and
+    SPICE_ASCIIRAWFILE=1 (the runner's own): never SPICE_SCRIPTS, SPICE_LIB_DIR or any other variable,
+    which could point ngspice at another spinit (``-n`` does not stop it)."""
+    from si_ngspice import ngspice_env
+
+    assert ngspice_env(HOSTILE_ENV, windows=False) == {**ENV_KEPT, "SPICE_ASCIIRAWFILE": "1"}
+    assert ngspice_env(HOSTILE_ENV, windows=True) == {**ENV_KEPT, "SYSTEMROOT": "C:\\Windows",
+                                                      "SPICE_ASCIIRAWFILE": "1"}
+
+
+@needs_ngspice
+def test_runner_does_not_let_an_inherited_spice_scripts_run(monkeypatch, tmp_path):
+    """The review's probe (M1): a spinit in a folder named by SPICE_SCRIPTS runs even with ``-n``; the
+    runner does not pass the variable, so it never runs there. The check can fail: the same netlist
+    run with the inherited environment does run it."""
+    (tmp_path / "spinit").write_text("* spinit\necho SPINIT_RAN\n", encoding="ascii")
+    monkeypatch.setenv("SPICE_SCRIPTS", str(tmp_path))
+    net = export_spice(one_resistor(), step_s=1e-12, stop_s=1e-11)
+    raw = run_ngspice(net)
+    assert "SPINIT_RAN" not in raw.log and len(raw.times_s) > 2
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "c.cir").write_text(net.text, encoding="ascii")
+        log = subprocess.run([NGSPICE, "-b", "-n", "-r", "o.raw", "c.cir"], cwd=tmp, capture_output=True,
+                             text=True, timeout=60, env=dict(os.environ))
+    assert "SPINIT_RAN" in log.stdout + log.stderr
+
+
+def test_ngspice_is_there_when_required():
+    """CI sets COPPERNICUS_REQUIRE_NGSPICE=1 where it installs ngspice (the ubuntu leg): the oracle
+    gates skip when the executable is missing, so a missing ngspice must fail this test instead of
+    passing as skips (as COPPERNICUS_REQUIRE_RUST does for the rust mesher)."""
+    if os.environ.get("COPPERNICUS_REQUIRE_NGSPICE") != "1":
+        pytest.skip("COPPERNICUS_REQUIRE_NGSPICE is not 1")
+    assert NGSPICE is not None, "COPPERNICUS_REQUIRE_NGSPICE=1 but ngspice is not on PATH"
+    assert re.fullmatch(r"ngspice-[0-9]+.*", ngspice_version()), ngspice_version()
+
+
+def test_netlist_header_says_how_to_run_it():
+    """M5: the netlist has no .print or .plot (the grammar allows neither), so a plain ``ngspice -b``
+    runs nothing; the header names the command that does (batch with a raw file, or interactive)."""
+    net = export_spice(one_resistor(), step_s=1e-12, stop_s=1e-11)
+    head = [ln for ln in net.text.splitlines() if ln.startswith("*")]
+    assert any(ln.startswith("* Run: ngspice -b -r ") for ln in head)
+    assert any("interactive" in ln and "run" in ln for ln in head)
+    assert netlist_problems(net.text) == []

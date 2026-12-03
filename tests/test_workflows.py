@@ -71,3 +71,22 @@ def test_the_pytest_jobs_test_this_repositorys_mesher_and_one_job_pypis_wheel():
     no_rust = jobs["no-rust"]
     assert no_rust["env"]["COPPERNICUS_REQUIRE_RUST"] == ""
     assert any("uv sync --frozen --no-install-package coppermesh" in r for r in _runs(no_rust))
+
+
+def test_the_si_oracle_must_run_on_ubuntu_and_logs_its_version():
+    """The SI oracle's tests skip where ngspice is missing (tests/si_ngspice.py), so on ubuntu, where
+    the job installs it, the step that installs it sets COPPERNICUS_REQUIRE_NGSPICE=1 for the later
+    steps (a missing ngspice then fails tests/test_si_ngspice_oracle.py's guard, as
+    COPPERNICUS_REQUIRE_RUST does for the rust mesher) and logs the package and program versions. Not
+    at workflow level: the macOS and Windows legs have no ngspice."""
+    doc = yaml.safe_load((WORKFLOWS / "tests.yml").read_text(encoding="utf-8"))
+    assert "COPPERNICUS_REQUIRE_NGSPICE" not in doc["env"]
+    steps = doc["jobs"]["test"]["steps"]
+    k = next(i for i, s in enumerate(steps) if "apt-get install" in str(s.get("run", ""))
+             and "ngspice" in str(s.get("run", "")))
+    run = steps[k]["run"]
+    assert steps[k]["if"] == "runner.os == 'Linux'"
+    assert 'echo "COPPERNICUS_REQUIRE_NGSPICE=1" >> "$GITHUB_ENV"' in run
+    assert "dpkg-query" in run and "ngspice --version" in run
+    tests = next(i for i, s in enumerate(steps) if "pytest" in str(s.get("run", "")))
+    assert k < tests

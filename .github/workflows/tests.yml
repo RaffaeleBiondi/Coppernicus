@@ -40,13 +40,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3
       # The SI oracle (spec D1, D13): ngspice runs tests/test_si_ngspice_oracle.py on ubuntu only, a
-      # developer/CI tool, never bundled; the version apt gives is printed here and by the tests (it is
-      # not the dev Mac's 47: differences are handled in the OS pass, plan Global Constraint 10).
+      # developer/CI tool, never bundled; the package and program versions apt gives are logged here
+      # (not the dev Mac's 47, and not pinned: differences are handled in the OS pass, plan Global
+      # Constraint 10). The oracle's tests skip where ngspice is missing: COPPERNICUS_REQUIRE_NGSPICE=1
+      # (for the later steps, this leg only) makes a missing ngspice fail their guard instead.
       - name: ngspice, the SI oracle (ubuntu)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y --no-install-recommends ngspice
+          dpkg-query -W ngspice
           ngspice --version | head -3
+          echo "COPPERNICUS_REQUIRE_NGSPICE=1" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           python-version: "3.12"
