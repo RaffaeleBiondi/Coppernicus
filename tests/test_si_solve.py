@@ -204,7 +204,8 @@ def test_interpolation_bound_is_zero_when_every_query_is_on_a_sample():
         TLine("T", "a", "b", 50.0, 0.7e-9), Resistor("RL", "b", "0", 50.0)])
     acc = so.accept_transient(c, 10e-12, 3e-9, swing_v=1.0)
     assert acc.interpolation_bound_v == 0.0
-    assert acc.third_run is not None and acc.third_run.step_s == pytest.approx(10e-12 * 15 / 16, rel=1e-12)
+    assert acc.third_run is not None
+    assert acc.third_run.step_s == pytest.approx(10e-12 * 15 / 16, rel=1e-12, abs=0.0)
     assert acc.within_target and acc.halvings == 0
 
 
@@ -213,7 +214,7 @@ def test_interpolation_bound_is_zero_when_every_query_is_on_a_sample():
 def test_gate_tau_min_rc_exact():
     tc = so.time_constants(rc_circuit())
     assert tc.method == "dense" and tc.states == 1
-    assert tc.tau_min_s == pytest.approx(RC_R * RC_C, rel=1e-9)
+    assert tc.tau_min_s == pytest.approx(RC_R * RC_C, rel=1e-9, abs=0.0)
 
 
 def test_gate_tau_min_conductance_into_c_exact():
@@ -223,7 +224,7 @@ def test_gate_tau_min_conductance_into_c_exact():
     c = Circuit(nodes=["n"], probes=["n"], elements=[
         CurrentSource("I", "0", "n", Step(0.0, 1e-3)), TableConductance("G", "n", "0", (-1.0, 1.0), (-g, g)),
         Capacitor("C", "n", "0", c_f)])
-    assert so.time_constants(c).tau_min_s == pytest.approx(c_f / g, rel=1e-9)
+    assert so.time_constants(c).tau_min_s == pytest.approx(c_f / g, rel=1e-9, abs=0.0)
 
 
 def test_tau_min_takes_a_table_at_its_largest_slope_inside_the_rails_and_excludes_clamps():
@@ -236,24 +237,24 @@ def test_tau_min_takes_a_table_at_its_largest_slope_inside_the_rails_and_exclude
             Capacitor("C", "n", "0", c_f)]
     no_table = Circuit(nodes=["r", "n"], probes=["n"], elements=base)
     tau_r = so.time_constants(no_table).tau_min_s
-    assert tau_r == pytest.approx(100.0 * c_f, rel=1e-9)
+    assert tau_r == pytest.approx(100.0 * c_f, rel=1e-9, abs=0.0)
     # rails [0, 0] V: the table across n-0 sees V in [0, 0], slope 0 there
     off = Circuit(nodes=["r", "n"], probes=["n"], elements=base + [
         TableConductance("D", "n", "0", clamp_v, clamp_i)])
-    assert so.time_constants(off).tau_min_s == pytest.approx(tau_r, rel=1e-9)
+    assert so.time_constants(off).tau_min_s == pytest.approx(tau_r, rel=1e-9, abs=0.0)
     # a 1 V source raises the rails to [0, 1] V: the steep segment (2 S) counts, times k max 0.5
     k = Step(0.0, 0.5, t0_s=1e-10)
     on = Circuit(nodes=["r", "n"], probes=["n"], elements=[
         VoltageSource("VR", "r", "0", Step(0.0, 1.0)), Resistor("R", "r", "n", 100.0),
         Capacitor("C", "n", "0", c_f),
         TableConductance("D", "n", "0", clamp_v, clamp_i, k=k)])
-    assert so.time_constants(on).tau_min_s == pytest.approx(c_f / (0.01 + 2.0 * 0.5), rel=1e-9)
+    assert so.time_constants(on).tau_min_s == pytest.approx(c_f / (0.01 + 2.0 * 0.5), rel=1e-9, abs=0.0)
     named = Circuit(nodes=["r", "n"], probes=["n"], elements=[
         VoltageSource("VR", "r", "0", Step(0.0, 1.0)), Resistor("R", "r", "n", 100.0),
         Capacitor("C", "n", "0", c_f),
         TableConductance("U1.power_clamp", "n", "0", clamp_v, clamp_i)])
     tc = so.time_constants(named)
-    assert tc.tau_min_s == pytest.approx(tau_r, rel=1e-9)
+    assert tc.tau_min_s == pytest.approx(tau_r, rel=1e-9, abs=0.0)
     assert any("clamps excluded" in a and "U1.power_clamp" in a for a in tc.assumptions)
 
 
@@ -262,7 +263,7 @@ def test_tau_min_lines_are_their_z0_and_a_source_held_capacitor_has_no_time_cons
         VoltageSource("V", "s", "0", Step(0.0, 1.0)), Capacitor("CS", "s", "0", 1e-12),
         Resistor("RS", "s", "a", 50.0), TLine("T", "a", "b", 50.0, 1e-9), Capacitor("CL", "b", "0", 0.2e-12)])
     tc = so.time_constants(c)
-    assert tc.tau_min_s == pytest.approx(50.0 * 0.2e-12, rel=1e-9)
+    assert tc.tau_min_s == pytest.approx(50.0 * 0.2e-12, rel=1e-9, abs=0.0)
     assert any("held by voltage sources" in a for a in tc.assumptions)
 
 
@@ -287,7 +288,7 @@ def test_tau_min_sparse_path_agrees_with_dense():
     dense = so.time_constants(c, dense_max_unknowns=10_000)
     sparse = so.time_constants(c, dense_max_unknowns=0)
     assert dense.method == "dense" and sparse.method == "sparse"
-    assert sparse.tau_min_s == pytest.approx(dense.tau_min_s, rel=1e-8)
+    assert sparse.tau_min_s == pytest.approx(dense.tau_min_s, rel=1e-8, abs=0.0)
 
 
 def test_tau_min_sparse_path_on_a_5000_unknown_ladder():
@@ -313,7 +314,7 @@ def test_gate_ringing_flagged_at_h_over_tau_6():
         Resistor("RS", "s", "a", 50.0),
         TLine("T", "a", "b", 50.0, 1e-9), Capacitor("CL", "b", "0", 0.2e-12)])
     tau = so.time_constants(c).tau_min_s
-    assert tau == pytest.approx(10e-12, rel=1e-9)
+    assert tau == pytest.approx(10e-12, rel=1e-9, abs=0.0)
     ring = so.ringing_scan(tr.simulate(c, step_s=6 * tau, stop_s=4e-9))
     print(f"\nh/tau = 6: {ring}")
     assert ring is not None and ring.node == "b" and ring.flips > so.MAX_FLIP_RUN
@@ -352,12 +353,12 @@ def test_ringing_found_in_an_accepted_run_halves_once_more_then_warns():
     c = stiff_rc(0.1013e-9)
     acc = so.accept_transient(c, 10e-12, 1e-9, swing_v=1.0)
     assert acc.within_target
-    assert acc.halvings == 1 and acc.step_s == pytest.approx(5e-12, rel=1e-12)
+    assert acc.halvings == 1 and acc.step_s == pytest.approx(5e-12, rel=1e-12, abs=0.0)
     assert acc.ringing is not None and acc.ringing.node == "n"
     assert any("one more halving" in a for a in acc.assumptions)
     warn = [w for w in acc.warnings if w.startswith("ringing")]
     assert warn and "'n'" in warn[0] and "still there after one more halving" in warn[0]
-    assert acc.ringing.amplitude_v >= acc.ringing_floor_v == pytest.approx(1e-3, rel=1e-9)
+    assert acc.ringing.amplitude_v >= acc.ringing_floor_v == pytest.approx(1e-3, rel=1e-9, abs=0.0)
 
 
 def test_ringing_below_the_floor_is_reported_not_halved():
@@ -368,7 +369,7 @@ def test_ringing_below_the_floor_is_reported_not_halved():
     acc = so.accept_transient(stiff_rc(0.1037e-9), 5e-12, 1e-9, swing_v=1.0)
     assert acc.within_target and acc.halvings == 0
     assert acc.ringing is not None and acc.ringing.amplitude_v < acc.ringing_floor_v
-    assert acc.ringing_floor_v == pytest.approx(0.1 * TARGET_PCT / 100 * 1.0, rel=1e-9)
+    assert acc.ringing_floor_v == pytest.approx(0.1 * TARGET_PCT / 100 * 1.0, rel=1e-9, abs=0.0)
     assert any("below the floor" in a for a in acc.assumptions)
     assert not any("ringing" in w for w in acc.warnings)
     assert not any("one more halving" in a for a in acc.assumptions)
@@ -378,7 +379,7 @@ def test_rule_d_reports_a_ring_below_the_floor_without_repeating():
     """E-M1: the floor reaches rule D too: a reused run alternating below it stays a single run at the
     reused step (no full acceptance), its alternation reported."""
     first = so.accept_transient(rc_circuit(), 5e-12, 1e-9, swing_v=1.0)
-    assert first.step_s == pytest.approx(5e-12, rel=1e-12)
+    assert first.step_s == pytest.approx(5e-12, rel=1e-12, abs=0.0)
     again = so.reuse_transient(stiff_rc(0.1037e-9), first, 20e-12, 1e-9, swing_v=1.0)
     assert again.reused and len(again.runs) == 1
     assert again.ringing is not None and again.ringing.amplitude_v < again.ringing_floor_v
@@ -429,19 +430,19 @@ def test_gate_start_step_pad_c_between_lines_does_not_lower_h0(td2_s, limit):
     lower h0 = min(t_r/20, shortest line delay); the limiting element is named; tau_min reported."""
     t_r = 0.1e-9
     st = so.start_step(pad_between_lines(td2_s), t_r)
-    assert st.h0_s == pytest.approx(min(t_r / 20, td2_s), rel=1e-9)
+    assert st.h0_s == pytest.approx(min(t_r / 20, td2_s), rel=1e-9, abs=0.0)
     assert limit in st.limiting
-    assert st.tau_min_s == pytest.approx(Z0 / 2 * 0.2e-12, rel=1e-9)
+    assert st.tau_min_s == pytest.approx(Z0 / 2 * 0.2e-12, rel=1e-9, abs=0.0)
     assert st.tau_min_s < t_r / 10
     half = so.start_step(pad_between_lines(td2_s), t_r, factor=0.5)
-    assert half.h0_s == pytest.approx(st.h0_s / 2, rel=1e-12)
+    assert half.h0_s == pytest.approx(st.h0_s / 2, rel=1e-12, abs=0.0)
 
 
 def test_start_step_without_a_line_is_t_r_over_20():
     st = so.start_step(rc_circuit(), 0.3e-9)
-    assert st.h0_s == pytest.approx(0.3e-9 / 20, rel=1e-12)
+    assert st.h0_s == pytest.approx(0.3e-9 / 20, rel=1e-12, abs=0.0)
     assert "rise time" in st.limiting
-    assert st.tau_min_s == pytest.approx(RC_R * RC_C, rel=1e-9)
+    assert st.tau_min_s == pytest.approx(RC_R * RC_C, rel=1e-9, abs=0.0)
     with pytest.raises(ValueError):
         so.start_step(rc_circuit(), 0.3e-9, factor=1.5)
 
@@ -465,7 +466,7 @@ def test_ibis_rise_time_from_the_v_t_tables_when_ramp_lacks_the_corner():
         t20 = np.interp(lo, sorted([v[k20 - 1], v[k20]]), [t[k20 - 1], t[k20]][:: int(sign)])
         t80 = np.interp(hi, sorted([v[k80 - 1], v[k80]]), [t[k80 - 1], t[k80]][:: int(sign)])
         times.append(t80 - t20)
-    assert t_r == pytest.approx(min(times) / 0.6, rel=1e-12)
+    assert t_r == pytest.approx(min(times) / 0.6, rel=1e-12, abs=0.0)
     ramp_t_r, _ = so.ibis_rise_0_100_s(model, ("typ",))
     print(f"\nV-T t_r {t_r:.4g} s against [Ramp] t_r {ramp_t_r:.4g} s")
 
@@ -483,7 +484,7 @@ def test_coupled_line_channel_through_start_step_and_acceptance():
     delays = so.line_delays(c)
     assert len(delays) == 2 and all("mode" in name for name, _ in delays)
     st = so.start_step(c, 0.2e-9)
-    assert st.h0_s == pytest.approx(min(0.2e-9 / 20, min(d for _, d in delays)), rel=1e-12)
+    assert st.h0_s == pytest.approx(min(0.2e-9 / 20, min(d for _, d in delays)), rel=1e-12, abs=0.0)
     assert st.tau_min_s == math.inf             # a sentinel (no capacitor or inductor), not arithmetic
     acc = so.accept_transient(c, st.h0_s, 4e-9, swing_v=1.0)
     assert acc.within_target
@@ -518,7 +519,7 @@ def test_ibis_v_t_fallback_takes_the_full_swing_table():
                              full.line))
         dt, line = min(per_edge)
         t_r, note = so.ibis_rise_0_100_s(no_ramp, (corner,))
-        assert t_r == pytest.approx(dt / 0.6, rel=1e-12)
+        assert t_r == pytest.approx(dt / 0.6, rel=1e-12, abs=0.0)
         assert f"line {line}" in note and "full-swing" in note
     rising_full = next(w for w in model.rising_waveforms if w.v_fixture_v == 0.0)
     falling_full = next(w for w in model.falling_waveforms if w.v_fixture_v > 0.0)
@@ -528,14 +529,14 @@ def test_ibis_v_t_fallback_takes_the_full_swing_table():
 
 
 def test_rise_times_and_swing():
-    assert so.rise_0_100_s(0.16e-9) == pytest.approx(0.2e-9, rel=1e-12)
+    assert so.rise_0_100_s(0.16e-9) == pytest.approx(0.2e-9, rel=1e-12, abs=0.0)
     model = index_ibis_file(IBS).parse_model(IBIS_MODEL)
     t_r, note = so.ibis_rise_0_100_s(model, ("typ",))
     fastest = min(model.ramp.dv_dt_r.typ.dt_s, model.ramp.dv_dt_f.typ.dt_s)
-    assert t_r == pytest.approx(fastest / 0.6, rel=1e-12) and "/ 0.6" in note
+    assert t_r == pytest.approx(fastest / 0.6, rel=1e-12, abs=0.0) and "/ 0.6" in note
     t_all, _ = so.ibis_rise_0_100_s(model, ("typ", "min", "max"))
     fastest_max = min(model.ramp.dv_dt_r.max.dt_s, model.ramp.dv_dt_f.max.dt_s)
-    assert t_all == pytest.approx(fastest_max / 0.6, rel=1e-12)
+    assert t_all == pytest.approx(fastest_max / 0.6, rel=1e-12, abs=0.0)
     buf = resolve_buffer(model, "typ")
     assert so.ibis_swing_v(buf) == pytest.approx(buf.pullup_ref_v - buf.pulldown_ref_v)
 
@@ -813,7 +814,7 @@ def test_shortest_rise_is_the_channels_t_r():
     among the stimulus and the drivers (conservative), stated with every edge it was taken from."""
     t_r, note = so.shortest_rise_0_100_s({"stimulus (pwl)": 0.05e-9, "driver U1 (simple)": 0.25e-9,
                                           "driver U7 (IBIS, max)": None})
-    assert t_r == pytest.approx(0.05e-9, rel=1e-12)
+    assert t_r == pytest.approx(0.05e-9, rel=1e-12, abs=0.0)
     assert "shortest" in note and "stimulus (pwl)" in note and "driver U1 (simple)" in note
     for bad in ({}, {"a": None}, {"a": 0.0}, {"a": -1e-12}, {"a": float("nan")}):
         with pytest.raises(ValueError):
@@ -829,7 +830,7 @@ def test_an_uncomputable_tau_min_does_not_block_the_solve(monkeypatch):
     monkeypatch.setattr(so, "time_constants", broken)
     c = rc_circuit()
     st = so.start_step(c, 0.3e-9)
-    assert st.h0_s == pytest.approx(0.3e-9 / 20, rel=1e-12) and math.isnan(st.tau_min_s)
+    assert st.h0_s == pytest.approx(0.3e-9 / 20, rel=1e-12, abs=0.0) and math.isnan(st.tau_min_s)
     acc = so.accept_transient(c, 10e-12, 1e-9, swing_v=1.0)
     assert math.isnan(acc.tau_min_s) and acc.within_target
     assert any("tau_min could not be computed" in w and "ARPACK" in w for w in acc.warnings)

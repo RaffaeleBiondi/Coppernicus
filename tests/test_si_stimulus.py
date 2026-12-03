@@ -320,9 +320,9 @@ def test_every_project_kind_loads_saves_loads_and_builds(kind, tmp_path):
     assert a.kind == b.kind == kind and a.edges == b.edges and a.pwl == b.pwl and a.stop_s == b.stop_s
     spec = PROJECT_KINDS[kind]
     if kind in ("step", "pulse"):
-        assert a.edges[0][0] == pytest.approx(spec["delay_s"], rel=REL)
+        assert a.edges[0][0] == pytest.approx(spec["delay_s"], rel=REL, abs=0.0)
     if kind == "sequence":
-        assert a.bits == (0, 1, 1, 0) and a.edges[0][0] == pytest.approx(0.3e-9 + 1e-9, rel=REL)
+        assert a.bits == (0, 1, 1, 0) and a.edges[0][0] == pytest.approx(0.3e-9 + 1e-9, rel=REL, abs=0.0)
     if kind == "pwl":
         assert a.pwl.levels[:4] == tuple(spec["values_fraction"])
 
@@ -348,7 +348,8 @@ def test_an_edge_kind_takes_the_drivers_edge():
         st.build_stimulus(spec, edge_10_90_s=TR, ramp_0_100_s=TR / 0.8)
     ramp = 0.3837e-9
     s = st.build_stimulus(spec, ramp_0_100_s=ramp)
-    assert s.ramp_s == pytest.approx(ramp, rel=REL) and s.edge_10_90_s == pytest.approx(0.8 * ramp, rel=REL)
+    assert s.ramp_s == pytest.approx(ramp, rel=REL, abs=0.0)
+    assert s.edge_10_90_s == pytest.approx(0.8 * ramp, rel=REL, abs=0.0)
     assert any("0-100 %" in a and "driver" in a for a in s.assumptions)
     p = st.build_stimulus(PROJECT_KINDS["pwl"])
     assert p.kind == "pwl" and p.edge_10_90_s is None
@@ -371,11 +372,11 @@ def test_pwl_rise_time_is_its_shortest_level_change():
     segment is no edge); 1e-9 relative (an identity of its points)."""
     s = st.pwl(times_s=(0.0, 1e-9, 1.2e-9, 3e-9, 3.05e-9, 4e-9), values=(0.0, 0.0, 1.0, 1.0, 0.5, 0.5),
                stop_s=5e-9)
-    assert s.ramp_s == pytest.approx(0.05e-9, rel=REL)
+    assert s.ramp_s == pytest.approx(0.05e-9, rel=REL, abs=0.0)
     assert s.edge_10_90_s is None                         # no single edge: the simple driver's check skips
     assert any("shortest" in a and "0-100 %" in a for a in s.assumptions)
     fast = st.pwl(times_s=[0.0, 1e-9, 1e-9 + 1e-15, 3e-9], values=[0.0, 0.0, 1.0, 1.0], stop_s=4e-9)
-    assert fast.ramp_s == pytest.approx(1e-15, rel=1e-6)   # the review's probe: honest, not hidden
+    assert fast.ramp_s == pytest.approx(1e-15, rel=1e-6, abs=0.0)   # the review's probe: honest, not hidden
 
 
 def test_a_zero_time_pwl_change_is_refused_with_a_hint():
