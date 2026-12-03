@@ -1653,7 +1653,7 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                                "signal's layer and its nearest copper layer (Task 0.3b: an open line needs "
                                "about 30·h of clearance): "
                                + ", ".join(f"{k} {v:g} mm" for k, v in windows.items()))
-        + "; growing it until the next neighbour's coupling is below 1e-3 (spec A9) is Task 1.5's")
+        + "; the extractor (Task 1.5) grows it per section per spec A9 and reports the window used")
     assumptions.append("Reference nets as given (confirmed by the user, never classified here), per copper "
                        "layer: " + "; ".join(f"{k} {', '.join(v) or 'none'}" for k, v in ref_map.items())
                        + ("" if refs else " (none, so every section has no reference)"))
@@ -1832,13 +1832,14 @@ _ASSUMPTIONS = (
     "line), within the coupling window; every other net's copper on it is a rectangle over its layer's "
     "copper thickness (round track ends, arcs, vias and pads exact; zones as filled); a via's or plated "
     "pad's hole is a solid barrel of the drill's width between its outer copper layers; the line itself "
-    "is a rectangle (no etch trapezoid: Task 1.5).",
+    "is a rectangle in the cut (the extractor, Task 1.5, applies its etch model to every layer chord).",
     "Copper of the line's own net is never in a cut; where it lies in a section's coupling window it is "
     "listed as self_coupling (its coupling not modelled); pieces meeting at the section's end nodes only "
     "where they reach back past half the widest piece there (a folded-back stub or hairpin). Net-less "
-    "copper is floating (listed; Task 1.5). "
-    "Neighbour copper reaching the window's edge is cut there and listed (window_edge): not solver input "
-    "until the window grows (Task 1.5). Same-net track lying wholly on the path's own copper is redundant "
+    "copper is floating (listed; the extractor, Task 1.5, solves it as charge-neutral conductors). "
+    "Neighbour copper reaching the window's edge is cut there and listed (window_edge): the extractor "
+    "grows the window or, at its maximum, holds that copper at 0 V. Same-net track lying wholly on the "
+    "path's own copper is redundant "
     "(the line itself).",
     "Regions: the track's slice (its own width across the centre-line, on every copper layer) over copper "
     "of its own net (pads, vias, zones and tracks not on the path on its layer; the end nodes' pads and "

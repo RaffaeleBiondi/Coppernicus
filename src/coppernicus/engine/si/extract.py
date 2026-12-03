@@ -154,6 +154,7 @@ BASES = ("bottom", "top")
 WINDOW_CAP = "window_cap"
 COUPLING_BEYOND_WINDOW = "coupling_beyond_window"
 SUBDIVISION_LIMIT = "subdivision_limit"
+WINDOW_FAILED = "window_check_failed"
 NOT_EXTRACTED = "not_extracted"
 NO_REFERENCE = "no_reference"
 WEAK_REFERENCE = "weak_reference"
@@ -172,7 +173,9 @@ ASSUMPTIONS = (
     "the copper beyond a conductor of the matrix, the rest at 0 V; floating copper probed as if a net, a "
     "conservative proxy); a reference that reaches "
     "no side wall otherwise is judged by Task 0.3b's decay test (weak reference) (coordinator ruling "
-    "2026-12-03)",
+    "2026-12-03); copper beyond twice the window is not probed (at the default window, 30 × h, that is "
+    "beyond 60 × h; with a caller's window under about 15 × h a neighbour coupling ≥ the limit just beyond "
+    "twice the window can be missed)",
     "non-uniform sections: a piece's constants are its middle cut's; its variation (the largest relative "
     "change of Z or delay from the middle cut to either end cut: a bound when they vary monotonically "
     "between the cuts) is added to the middle cut's estimate; split at the middle while the variation "
@@ -350,11 +353,16 @@ def cut_cross_section(cut: Cut, settings: Optional[ExtractorSettings] = None, *,
     notes: List[str] = []
     if beyond is not None:
         groups: Dict[str, List[CutCopper]] = {}
+        by_net: Dict[Tuple[str, str], List[CutCopper]] = {}
         for c in cut.copper:
-            far = c.u0_mm >= beyond[1] - GRID_MM or c.u1_mm <= beyond[0] + GRID_MM
-            out = c.role != ROLE_REFERENCE and far
-            name = c.net if c.net else "floating"
-            groups.setdefault(f"{'beyond' if out else 'other'}:{name}", []).append(c)
+            by_net.setdefault((c.role, c.net), []).append(c)
+        for (role, net), rects in by_net.items():
+            name = net if net else "floating"
+            for island in _islands(rects):          # an island is beyond only when all of it is
+                mine = [rects[i] for i in island]
+                far = role != ROLE_REFERENCE and all(c.u0_mm >= beyond[1] - GRID_MM or c.u1_mm <= beyond[0]
+                                                     + GRID_MM for c in mine)
+                groups.setdefault(f"{'beyond' if far else 'other'}:{name}", []).extend(mine)
         for name in sorted(groups):
             # copper beyond the window, inside the cut's: a signal conductor (the mesh refines at its
             # edges, its coupling is its matrix element); the rest 0 V references
@@ -759,7 +767,11 @@ class LineSegment:
 
     @property
     def error_text(self) -> str:
-        return _error_text(self.estimate_pct, self.estimate_reliable)
+        text = _error_text(self.estimate_pct, self.estimate_reliable)
+        if self.variation_pct is not None and self.estimate_reliable:
+            text += (f"; includes the {self.variation_pct:.2g} % variation along the segment (a bound when Z "
+                     "and delay vary monotonically; outside that validation)")
+        return text
 
     @property
     def within_target(self) -> bool:
@@ -864,6 +876,7 @@ class _Window:
     clipped: List[str]
     beyond_kb: Dict[str, float]           # at the final window
     reference_beyond: bool
+    failed: Optional[str] = None
 
 
 def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings,
@@ -1012,8 +1025,16 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
     grown: List[Tuple[Section, float, _Window, List[str]]] = []
     for s in base.sections:
         w0 = window_mm if window_mm is not None else cutter.layer_window_mm(s.layer_id)
-        g = _grow(cutter, s, w0, settings, cache, counts)
         blocking = []
+        try:
+            g = _grow(cutter, s, w0, settings, cache, counts)
+        except (ValueError, RuntimeError) as err:            # e.g. a probe the solver refuses
+            g = _Window(w0, [_Piece(s.start_mm, s.end_mm, s.uniform, s.cut_start, s.cut, s.cut_end)], [], [],
+                        [], {}, False, str(err))
+            issues.append(ExtractIssue(WINDOW_FAILED, f"section {s.index}: the coupling window could not be "
+                                       f"checked ({err}); extracted at {w0:g} mm, spec A9 not confirmed",
+                                       section=s.index))
+            blocking.append("coupling window not checked")
         for r in g.left:
             beyond = r.startswith("copper beyond")
             issues.append(ExtractIssue(COUPLING_BEYOND_WINDOW if beyond else WINDOW_CAP,

@@ -470,6 +470,19 @@ def test_window_grows_for_a_neighbour_coupling_beyond_it(tmp_path):
     assert probe["AGG"] == pytest.approx(kb_extracted, rel=0.05)
 
 
+def test_probe_decides_beyond_per_island(tmp_path):
+    """A neighbour via whose pad straddles the inner window's edge and whose barrel lies beyond it is one
+    island, not beyond (no touching conductors in the probe); a separate island of the net is beyond."""
+    pad = CutCopper("neighbour", "V", "F.Cu", 0.9, 1.3, 0.4, 0.435)
+    barrel = CutCopper("neighbour", "V", "", 1.05, 1.15, 0.25, 0.435)
+    cut = _band_cut(extra=(pad, barrel), window=(-2.0, 2.0))
+    assert X.probe_beyond(cut, (-1.0, 1.0), CHEAP, cache=_fresh(tmp_path)) == {}
+    far = CutCopper("neighbour", "V", "F.Cu", 1.5, 1.7, 0.4, 0.435)
+    kb = X.probe_beyond(_band_cut(extra=(pad, barrel, far), window=(-2.0, 2.0)), (-1.0, 1.0), CHEAP,
+                        cache=_fresh(tmp_path))
+    assert set(kb) == {"V"} and 0 < kb["V"] < 1
+
+
 def _path(board):
     g = net_graph(board, "SIG")
     return g, g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id)
@@ -581,6 +594,26 @@ def test_a_reliable_estimate_carries_its_validation_scope(neighbour_default):
     a = seg.extraction.assumptions
     assert any("0.648" in s and "same box's discretisation" in s and "masks, trapezoids" in s for s in a)
     assert any("Kb_j = ¼(|C_0j|/C_00 + |C0_0j|/C0_00)" in s for s in a)
+
+
+def test_the_variation_is_named_in_a_split_segments_error_text(neighbour_default):
+    split = next(s for s in neighbour_default.segments if s.variation_pct is not None)
+    assert "validated ≥ 0.648" in split.error_text and "variation along the segment" in split.error_text
+    whole = next(s for s in neighbour_default.segments if s.uniform)
+    assert "variation" not in whole.error_text
+
+
+def test_a_window_check_that_fails_is_an_issue_not_an_abort(tmp_path, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise ValueError("conductors touch")
+    monkeypatch.setattr(X, "probe_beyond", refuse)
+    ch = _channel(syn.neighbour_board(), 0.5, cache=_fresh(tmp_path))
+    failed = [i for i in ch.issues if i.kind == X.WINDOW_FAILED]
+    assert failed and all("conductors touch" in i.message for i in failed)
+    _tiles(ch)
+    for s in ch.segments:
+        assert s.extraction is not None and s.window_mm == pytest.approx(0.5)
+        assert "coupling window not checked" in s.blocking and not s.within_target
 
 
 def test_warm_cache_solves_nothing_and_gives_the_same_segments(neighbour_default):
