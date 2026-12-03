@@ -1148,9 +1148,13 @@ SOLVE_ASSUMPTIONS = (
     "delay "
     "(the sum of the delays of its lines, a bound on any route's), at least "
     f"{SETTLE_ROUND_TRIPS} 0-100 % ramps; a shorter stop_s is extended, with a warning. Each edge is "
-    "measured in "
-    "its own window (its start to the next edge's start, the last one to the window's end); an edge that has "
-    "not arrived or not settled at a probe inside its window is not judged there (ruling C1).",
+    "measured at each probe in its own window, anchored at the edge's arrival there (Step D review S I3): "
+    "from the stimulus' edge time plus the probe's arrival_delay_s to the next edge's (the last one to the "
+    "window's end). arrival_delay_s is the built circuit's shortest line delay from the driver's pad to the "
+    "probe (TLine delays summed along the fastest path, lumped elements counted as 0: a lower bound on the "
+    "arrival; 0 at the driver's pad); a delay pairs the driver's crossing in its window with the "
+    "receiver's in the receiver's. An edge that has not arrived or not settled at a probe inside its "
+    "window is not judged there (ruling C1).",
     "Edge time t_r: the shortest declared 0-100 % edge among the stimulus and the drivers (one stimulus "
     "schema): the extraction's electrically-short rule, the builder's merge decisions and the start step use "
     "it.",
@@ -1210,6 +1214,7 @@ class _Ready:
     waveform_error_pct_of_swing: float = 1.0
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    arrival_s: Dict[str, float] = field(default_factory=dict)
 
 
 def _cannot_simulate(ch: SiChannel, project: Project) -> List[str]:
@@ -1376,6 +1381,8 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
     if built.blocked:
         raise _Blocked(E.SI_CHANNEL_BLOCKED, "cannot be built: " + "; ".join(i.message for i in built.issues))
     thresholds, th_notes = _thresholds_of(ch)
+    reach = so.arrival_delays(built.circuit, built.probes[ch.driver.pin])
+    arrival = {pin: reach.get(node, 0.0) for pin, node in built.probes.items()}
     start = so.start_step(built.circuit, t_r, opts.timestep_factor)
     total = math.fsum(t for _, t in so.line_delays(built.circuit))
     allowance = SETTLE_ROUND_TRIPS * max(2.0 * total, t_r)
@@ -1406,9 +1413,12 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
     assumptions = [t_r_note, f"copper at {temp_c:g} degC "
                              f"({temp_from})", *stim.assumptions, *built.assumptions,
                    *loss_notes, *th_notes]
+    warnings += [f"probe {pin}: not reached from the driver's pad through the circuit's elements: its "
+                 "windows start at the stimulus' edge times" for pin, node in built.probes.items()
+                 if node not in reach]
     warnings += list(stim.warnings) + list(inputs.warnings) + list(built.warnings) + loss_warn
     return _Ready(plan, ch, extraction, built, stim, t_r, t_r_note, start, window, allowance, total, corners,
-                  thresholds, d.v_low_v, d.v_high_v, loss, estimate, pct, assumptions, warnings)
+                  thresholds, d.v_low_v, d.v_high_v, loss, estimate, pct, assumptions, warnings, arrival)
 
 
 def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[Any]]:
@@ -1421,8 +1431,9 @@ def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[A
     built, ch = r.built, r.channel
     limits = {k: v for k, v in dataclasses.asdict(ch.limits).items() if v is not None and k in V.LIMIT_KEYS}
     band = limits.get("settling_band_v")
-    edges = M.edge_windows([e[0] for e in r.stimulus.edges], [e[1] for e in r.stimulus.edges],
-                           float(t[-1]))
+    times, directions = [e[0] for e in r.stimulus.edges], [e[1] for e in r.stimulus.edges]
+    windows = {pin: M.edge_windows(times, directions, float(t[-1]), delay_s=r.arrival_s.get(pin, 0.0))
+               for pin in built.probes}                    # each anchored at the edge's arrival there (I3)
     receivers = [x.pin for x in ch.receivers]
     roles = {ch.driver.pin: "driver", **{p: "receiver" for p in receivers}}
     probes: Dict[str, Any] = {}
@@ -1432,9 +1443,11 @@ def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[A
         th = r.thresholds.get(pin) if roles.get(pin) == "receiver" else None
         ms = [M.measure_edge(t, v, e, v_low_v=r.v_low_v, v_high_v=r.v_high_v,
                              vinl_v=None if th is None else th.vinl_v,
-                             vinh_v=None if th is None else th.vinh_v, settle_band_v=band) for e in edges]
+                             vinh_v=None if th is None else th.vinh_v, settle_band_v=band)
+              for e in windows[pin]]
         measured[pin] = ms
         probes[pin] = {"node": node, "role": roles.get(pin, "observe"),
+                       "arrival_delay_s": r.arrival_s.get(pin, 0.0),
                        "edges": [dataclasses.asdict(m) for m in ms]}
     entries: List[Any] = []
     delays = []
@@ -1442,11 +1455,11 @@ def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[A
     for pin in receivers:
         th = r.thresholds.get(pin)
         v_rx = res.node_voltages_v[built.probes[pin]]
-        for k, (e, m) in enumerate(zip(edges, measured[pin])):
+        for k, (e, m) in enumerate(zip(windows[ch.driver.pin], measured[pin])):
             entries += V.judge_edge(m, probe=pin, edge_index=k, thresholds=th, limits=limits)
             dm = M.pad_to_pad_delay(t, v_drv, v_rx, e, v_low_v=r.v_low_v, v_high_v=r.v_high_v,
                                     vinl_v=None if th is None else th.vinl_v,
-                                    vinh_v=None if th is None else th.vinh_v)
+                                    vinh_v=None if th is None else th.vinh_v, to_edge=m.edge)
             delays.append({"receiver": pin, "edge_index": k, **dataclasses.asdict(dm)})
             entries += V.judge_delay(dm, probe=pin, edge_index=k, thresholds=th, limits=limits, receiver=m)
     block = SI.corner_verdicts(entries)

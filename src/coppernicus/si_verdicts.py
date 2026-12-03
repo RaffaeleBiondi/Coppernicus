@@ -100,7 +100,8 @@ LENGTHEN_HINT = "lengthen the simulation window"
 NOT_ARRIVED_REASON = ("the edge has not arrived at the probe in its window (its end value is not more than "
                       "the settling band beyond both its start value and the level the edge leaves): "
                       "nothing on this edge is judged; "
-                      f"{LENGTHEN_HINT} (or end each probe's window at the next edge's arrival there)")
+                      f"{LENGTHEN_HINT} (the last edge), or give the edges more time apart (an earlier "
+                      "one: each probe's window ends at the next edge's arrival there)")
 
 ASSUMPTIONS: Tuple[str, ...] = (
     "verdicts only against manufacturer data (the model's IBIS Vinh/Vinl and [Model Spec] "
@@ -694,9 +695,10 @@ def judge_delay(d: "DelayMeasurement", *, probe: str, edge_index: int,
     lim = check_limits(limits)
     rising = d.edge.direction == RISING
     if receiver is not None:
-        if receiver.edge != d.edge:
-            raise ValueError(f"the receiver was measured over {receiver.edge}, not the delay's window "
-                             f"{d.edge}")
+        rx_window = getattr(d, "to_edge", None) or d.edge      # the receiver's own window when shifted
+        if receiver.edge != rx_window:
+            raise ValueError(f"the receiver was measured over {receiver.edge}, not the delay's receiver "
+                             f"window {rx_window}")
         if receiver_settled is not None and bool(receiver_settled) != receiver.settled:
             raise ValueError("receiver_settled disagrees with the receiver's measurement")
         receiver_settled = receiver.settled

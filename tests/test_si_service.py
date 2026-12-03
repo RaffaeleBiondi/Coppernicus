@@ -318,6 +318,47 @@ def test_a_limit_exceeded_fails_with_its_source(tmp_path):
     assert f["source"]["kind"] == "user" and "delay_max_s" in f["source"]["text"]
 
 
+def _example_line_copy(tmp_path, **changes) -> Path:
+    """The examples' si-line project (LINE: U3.1 -> 40 mm of F.Cu -> U4.1) beside a copy of its board,
+    its channel's keys replaced by ``changes``."""
+    import shutil
+    shutil.copy(EXAMPLE_LINE.parent / "si.kicad_pcb", tmp_path / "si.kicad_pcb")
+    data = yaml.safe_load(EXAMPLE_LINE.read_text(encoding="utf-8"))
+    data["si"]["channels"][0].update(changes)
+    path = tmp_path / "line.coppernicus.yml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def test_receiver_windows_start_at_the_edges_arrival(tmp_path):
+    """Review S I3 (ruling: each probe's windows are anchored at the edge's arrival there). The
+    review's case: the examples' LINE (40 mm, a 50 % pad-to-pad delay of about 200 ps) driven by a clock
+    of 130 ps half-period, 4 periods, delay_max_s 1e-10 s. With the windows at the stimulus' edge times
+    the receiver's window k held edge k-2's response, and delay_50_s PASSED on edges 2..7 with values
+    down to -59.2 ps. Anchored at the arrival (the edge time plus the built channel's line delay to the
+    receiver), every delay is that edge's own: none is negative and none passes 1e-10 s (the line alone
+    delays the edge by more). The receiver's window shift is the model's line delay (one route: the sum
+    of its lines), to 1e-9 relative (exact by construction); the driver's pad is not shifted."""
+    half = 130e-12
+    path = _example_line_copy(tmp_path, stimulus={"kind": "clock", "frequency_hz": 1 / (2 * half),
+                                                  "periods": 4, "delay_s": 1e-10},
+                              limits={"delay_max_s": 1e-10})
+    doc = _solve(path)
+    (ch,) = doc["channels"]
+    corner = ch["corners"]["nominal"]
+    line_s = math.fsum(x["delay_s"] for x in ch["model"]["lines"])
+    assert corner["probes"]["U3.1"]["arrival_delay_s"] == 0.0
+    assert corner["probes"]["U4.1"]["arrival_delay_s"] == pytest.approx(line_s, rel=1e-9)
+    edges = [e["t_s"] for e in ch["stimulus"]["edges"]]
+    for k, m in enumerate(corner["probes"]["U4.1"]["edges"]):
+        assert m["edge"]["t_start_s"] == pytest.approx(edges[k] + line_s, rel=1e-9)
+    delays = [v for v in corner["verdicts"] if v["item"] == "delay_50_s"]
+    assert len(delays) == 8
+    assert not [v for v in delays if v["verdict"] == "pass"], delays
+    assert all(v["value"] is None or v["value"] > 0 for v in delays), [v["value"] for v in delays]
+    assert doc["verdict"] == "fail"
+
+
 def test_a_value_changed_since_confirmation_blocks_the_solve(tmp_path):
     """D7 (Step D note): the solve goes through the service loader, which blocks a confirmed series part
     whose board Value changed since (si_value_changed, both Values named)."""
