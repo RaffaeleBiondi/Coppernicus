@@ -6,9 +6,9 @@ corner, as plain data, without building a circuit or extracting Ku/Kd:
 
 * the buffer: the [Model] named by the pad's [Pin] row or by the project (a [Model] or a [Model
   Selector] name), parsed and resolved at the corner (``driver.resolve_buffer``); a [Model
-  Selector] gives its first entry unless the project names another (IBIS 8.0 section 5 [Model
-  Selector]: "the first model listed ... is the default"); the other entries are listed as the
-  alternatives (the buffer sweep of task 3.6);
+  Selector] gives its first entry unless the project names another (the first entry is the
+  default: the design spec's IBIS research notes, ``ModelSelector.default_model_name``); the other
+  entries are listed as the alternatives (the buffer sweep of task 3.6);
 * the package: lumped R, L, C of the pad by IBIS 8.0 section 7.2 precedence, [Package Model] (the
   [Define Package Model]'s diagonal, in the .ibs or an external .pkg) > [Pin] R/L/C > [Package]
   (``driver.package_for_pin``, which also warns that the package model's mutual terms are ignored
@@ -53,8 +53,9 @@ D_overshoot_area_h/l (V*s) and D_overshoot_ampl_h/l (V) are UNVERIFIED against t
 values are those the parser read, in SI base units.
 
 Sources: IBIS Version 8.0 (ibis.org/ver8.0) sections 5 ([Pin], [Package], [Model Selector]), 6.1
-([Model], [Model Spec], waveforms), 7.2 ([Package Model] precedence), 9 (corners); IBIS 4.2 [Model
-Spec] usage rules as quoted in ``coppernicus.si_verdicts``.
+([Model], [Model Spec], waveforms), 7.2 ([Package Model] precedence), 9 (corners), as the parser,
+the driver and the design spec cite them (this module did not re-read the specification's text);
+IBIS 4.2 [Model Spec] usage rules as quoted in ``coppernicus.si_verdicts``.
 """
 
 from __future__ import annotations
@@ -86,8 +87,9 @@ from .parser import IbisIndex
 
 #: [Package] column used at each corner (coordinator's ruling: conservative, as C_comp in section 9).
 PACKAGE_COLUMN = MappingProxyType({"typ": "typ", "min": "max", "max": "min"})
-#: [Pin] model names that are not buffers (IBIS 8.0 section 5 [Pin]: reserved words, any case), and
-#: CIRCUITCALL ([Circuit Call], not supported in 0.6).
+#: [Pin] model names that are not buffers: the reserved words POWER, GND, NC of [Pin] (IBIS 8.0
+#: section 5) and CIRCUITCALL ([Circuit Call], not supported in 0.6). Matched in any case: a choice
+#: (UNVERIFIED that the specification makes them case-insensitive; a buffer named so is unlikely).
 NOT_BUFFERS = ("POWER", "GND", "NC", "CIRCUITCALL")
 #: Names listed in a message before "...".
 MAX_LISTED = 8
@@ -335,7 +337,7 @@ def assemble_pin(index: IbisIndex, component: Optional[str], pin: str, *, corner
     if not rows:
         out["pin_layout"] = "unrecognised"
         issue("ibis_pin_layout_unrecognised", f"{where} has no [Pin] rows: no pad can be mapped to a buffer",
-              hint="check the file (IBIS 8.0 section 5 requires [Pin]) or use another one")
+              hint="check the file (a component lists its pins in [Pin]) or use another one")
         return done()
     layout = _layout(rows, pads, pkg_pins, named, where, pin, notes, warns)
     out["pin_layout"] = layout
@@ -453,8 +455,8 @@ def _buffer(index: IbisIndex, row: Optional[Pin], model_name: Optional[str], cor
         entries = tuple((e.model_name, e.description) for e in sel.entries)
         out["selector"] = SelectorChoice(sel.name, sel.default_model_name, entries, chosen, chosen_by)
         out["alternatives"] = tuple(dict.fromkeys(m for m, _ in entries if m != chosen))
-        notes.append(f"[Model Selector] {sel.name} of IBIS {index.file} (IBIS 8.0 section 5: the first entry "
-                     f"is the default): {chosen}, "
+        notes.append(f"[Model Selector] {sel.name} of IBIS {index.file} (the first entry is the default): "
+                     f"{chosen}, "
                      + ("its default" if chosen_by == "default" else "named by the project")
                      + (f"; alternatives {', '.join(out['alternatives'])}" if out["alternatives"] else ""))
     if model_name and row is not None and chosen != row.model_name and chosen not in row_entries:

@@ -322,6 +322,38 @@ def test_issues_instead_of_exceptions(index):
         assemble_pin(index, COMP, "A1", corner="slow")
 
 
+def test_rarer_issue_paths_are_issues_too(index, pkg_index):
+    """The unrecognised layout (a component without [Pin] rows), a package that cannot be made (no
+    [Package] and no [Pin] R/L/C), a model ``resolve_buffer`` refuses (no [Voltage Range] nor
+    reference), a model the parser could not read (a waveform without R_fixture) are issues; a package
+    model the parser lists unsupported ([Number Of Sections]) falls back to [Pin] with a warning."""
+    empty = index_ibis_text(variant("[End]\n", "[Component] EMPTY\n[Manufacturer] none\n[Package]\n"
+                                    "R_pkg 1 NA NA\nL_pkg 1n NA NA\nC_pkg 1p NA NA\n"
+                                    "[Pin] signal_name model_name\n[End]\n"), FILE)
+    p = assemble_pin(empty, "EMPTY", "A1", corner="typ", model_name=DRV12)
+    (issue,) = p.issues
+    assert issue.code == "ibis_pin_layout_unrecognised" and p.pin_layout == "unrecognised"
+    assert "EMPTY" in issue.message and FILE in issue.message
+    start = TEXT.index("[Package]\n")
+    no_package = TEXT[:start] + TEXT[TEXT.index(PIN_BLOCK_START):]
+    p = assemble_pin(index_ibis_text(no_package, FILE), COMP, "A2", corner="typ")
+    (issue,) = p.issues
+    assert issue.code == "ibis_package_error" and p.package is None and p.buffer is not None
+    vr = "[Voltage Range]       3.3V         3.135V       3.465V\n"
+    head, tail = TEXT.rsplit(vr, 1)                                  # DRV8's (the second) only
+    p = assemble_pin(index_ibis_text(head + tail, FILE), COMP, "A3", corner="typ")
+    (issue,) = p.issues
+    assert issue.code == "ibis_model_error" and "Voltage Range" in issue.message and p.buffer is None
+    no_fixture = TEXT.replace("[Rising Waveform]\nR_fixture = 50\n", "[Rising Waveform]\n", 1)
+    (issue,) = assemble_pin(index_ibis_text(no_fixture, FILE), COMP, "A1", corner="typ").issues
+    assert issue.code == "ibis_model_error" and "R_fixture" in issue.message
+    pkg_text = PKG.read_text().replace("[Number Of Pins] 8\n", "[Number Of Pins] 8\n[Number Of Sections] 2\n")
+    sections = index_ibis_text(pkg_text, PKG.name)
+    p = assemble_pin(index, COMP, "A1", corner="typ", package_indexes=[sections])
+    assert p.ok and rlc(p) == pytest.approx((0.180, 3.20e-9, 0.55e-12), rel=REL)
+    assert any(PKG_MODEL in w and "cannot be used" in w for w in p.package.warnings)
+
+
 # ------------------------------------------------------------------------------ reduced accuracy
 
 @pytest.mark.parametrize("corner", it.CORNERS)
