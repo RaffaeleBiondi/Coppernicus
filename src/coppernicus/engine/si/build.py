@@ -1,0 +1,1364 @@
+"""The channel circuit builder: a confirmed SI channel as a circuit of the native engine (SI Task 2.1).
+
+Two steps. :func:`channel_inputs` walks the channel's copper and extracts it (board level, slow, cached):
+per net, from the driver's pad (or a series part's pin), the main path to the first receiver
+(``NetGraph.path``), then every arm Task 1.6b finds at a T node, a pad or a via, each arm extracted as
+its own path from the node it leaves (Tasks 1.4 / 1.5 / 1.6b on that path), recursively; each series
+part leads into the next net. :func:`build_channel` turns those inputs into a :class:`Circuit` (circuit
+level, fast, pure): it runs once with every section as a line, and again at the start step h0, where
+the short-section rule below may lower the step; the driver and receivers arrive as Subcircuit
+factories (IBIS, Task 0.4b; simple models, Task 2.4), so the builder is model-agnostic.
+
+Physics and method (spec A2, D5 revised)
+    Lines. Each line segment (Task 1.5: one set of constants) is a lossless, dispersionless line of
+    its extracted impedance Z = √(L00/C00) and delay τ = √(L00·C00) × length, referenced to the
+    ideal 0 V (``TLine``, Branin's method of characteristics), with its DC resistance
+    R_dc = ρ(T)/A × length (A the signal conductor's area in the segment's cut as extracted, the
+    etched shape of Task 1.5; ρ(T) the stackup's copper resistivity at the copper temperature) as N
+    lumped series resistors R_dc/N, one before each of N equal line pieces of delay τ/N, with
+        N = max(1, ⌈x/ε⌉, ⌈x²/(2ε)⌉),  x = R_dc/(2Z),  ε = waveform_error_pct_of_swing/100.
+    Derivation: a series R_k between two Z lines (or between a Z line and a matched lumped end)
+    transmits 2Z/(2Z + R_k) = 1/(1 + R_k/(2Z)) of an incident wave and reflects R_k/(2Z + R_k) ≈ x/N;
+    N of them transmit (1 + x/N)^−N, whose logarithm is −x + x²/(2N) − x³/(3N²) + …, so the front
+    differs from the distributed line's e^−x (the RLC line's wave front decays as e^{−Rℓ/(2Z)}) by
+    about x²/(2N) relative, and each reflection is about x/N; both are kept ≤ ε. G = 0 (D5 revised:
+    a constant G is a DC shunt that does not exist); internal inductance, the return path's resistance
+    and frequency-dependent losses are neglected (A2; Task 2.8 estimates what that leaves out).
+    Order of operations (shared with Task 2.2, G0 rule B): (1) every section a line (``step_s=None``);
+    (2) Task 2.2's start step h0 = min(t_r/20, shortest line delay) × timestep_factor; lumped
+    parasitics, however small their time constants, do not set it; (3) this builder applied at h0
+    (``step_s=h0``): the sections shorter than h0 are merged or kept (below), which may lower the step
+    to a kept section's delay; (4) Task 2.2 halves from there on the same circuit (h only decreases,
+    so no line becomes shorter than the step). The h0 of (3) is the step the rise time asks for
+    (t_r/20 × factor) and the lines not shorter than it: a section shorter than h0 is exactly what (3)
+    decides on, so it must not have set h0 (see the task report). The builder reports the shortest
+    line it built (what rule B's start step sees) but not tau_min, the circuit's smallest time
+    constant: Task 2.2's ``start_step`` computes it from the built circuit (its linearized matrices,
+    nonlinear tables at their steepest slope), and under rule B it sets nothing. With a step given, a
+    line of delay τ ≥ h0 is cut into at most ⌊τ/h0⌋ pieces (a warning when the criterion above asks
+    for more).
+    Short sections (delay τ_s < h0; ruling Q13 (a)), shortest first: MERGED into a neighbouring line
+    segment of its path that meets it end to end (no region between them, so a merge never moves a
+    lumped model along the line; its delay and R_dc added to the neighbour's, its impedance step
+    neglected) when |Γ| × 2τ_s/t_r ≤ ε/2, Γ = (Z_s − Z_n)/(Z_s + Z_n), into the neighbour of the
+    smaller bound (the peak first-order reflection of a 0-100 % ramp of time t_r from a uniform piece
+    of delay τ_s, valid for 2τ_s < t_r, true since τ_s < h0 ≤ t_r/20; half the error budget is left
+    to the timestep). A short section that already holds merged pieces is judged with all of them,
+    each against the new neighbour's Z (their first-order reflections add). The sum over the channel
+    of these bounds is reported, with a warning when it passes ε/2 (each merge alone is within it).
+    Otherwise it stays a line and the step becomes min(h0, τ_s); such a section has
+    τ_s > ε t_r/(4|Γ|) ≥ ε t_r/4, so the step never falls below ε t_r/4. A short section with no other
+    line segment on its path (Coppernicus's extension, declared): the only line of an open stub is a
+    lumped C = τ_s/Z_s at its root (the via-stub rule below); otherwise it is DROPPED (its two ends
+    joined through its R_dc as a lumped resistor, its delay and impedance neglected) when
+    (2|Γ| + 1)τ_s/t_r ≤ ε/2 with |Γ| ≤ 1 (the reflection bound plus the lost delay τ_s/t_r), i.e.
+    τ_s ≤ ε t_r/6, else kept (step ≥ ε t_r/6). Why not a lumped π: a C/2-L-C/2 π of delay τ_s
+    between Z ends has both natural modes at 1/|λ| = τ_s/2, so honouring them would force
+    h ≤ τ_s/4 (worse than keeping the line, h = τ_s), and leaving them out of the start step risks
+    the trapezoidal alternation measured in M0.
+    Discontinuities (Task 1.6b's models at its regions): a pad is a C to 0 V; a via its π C/2-L-C/2
+    between the region's entry and exit nodes; a via stub an open line, or a lumped C = τ/Z when its
+    delay is below h0 (θ = 2π·0.35·τ/t_r < 2π·0.35/20 ≈ 0.11 rad, inside Task 1.6a's
+    MAX_ELECTRICAL_LENGTH_RAD = π/5); a slot a series L at the gap; a T node a node (no junction C).
+    Track over a region's copper carries no line delay of its own: the region's lumped model stands
+    for it. Plane splits, notches, reference changes and copper with no junction have no model in
+    0.6: warnings, the references joined as one ideal 0 V (spec 1.3 item 5).
+    Parts. Confirmed series R and L in line between their pads (0 Ω: the pads joined); a series C (a
+    DC block) is refused in 0.6 (Q12: the transient's DC point would have a floating node). A shunt R,
+    L or C to a confirmed reference net goes to 0 V, to any other net to an ideal rail at its
+    ``rail_v`` (Task P, ``SiChannel.shunt_rail_v``), else the build is blocked. Unconfirmed values,
+    references, driver or receivers block the build (D7), named.
+    Tree. Rings (an arm that comes back to the path or to itself) are refused (not single-line SI in
+    0.6), and so is a branch that leaves a via's barrel past the layers the path traverses (Task 1.6b
+    leaves that stub without a model). Paths are edge-disjoint by construction; the builder checks
+    that every track piece of each channel net is in exactly one path (redundant copper aside), so
+    no copper is counted twice or left out, and that no two lines join the same pair of nodes.
+    Probes: the driver's pad; every receiver at its die node (IBIS thresholds apply at the die), its
+    ball (pad) node recorded too; every observe pin's pad.
+
+Sources: spec A2 (lines in the time domain, discontinuities), A3, D5 revised, D7; plan Task 2.1 and
+ruling Q13 (a); Task 1.6a for the models' validity; the series-R transmission is the lattice algebra of
+``tests/si_refs/lattice.py`` (Paul, Analysis of MTL, 2nd ed., ch. 4; not re-read, no equation
+number claimed).
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from coppernicus.engine.board import Board
+from coppernicus.engine.si.channel import (
+    BEAD_VALUE,
+    CAPACITOR,
+    ERROR,
+    FERRITE_BEAD,
+    INDUCTOR,
+    PARALLEL_PATH,
+    RESISTOR,
+    UNPARSEABLE_VALUE,
+    ChannelProposal,
+    Part,
+    propose_channel,
+)
+from coppernicus.engine.si.circuit import (
+    GROUND,
+    Capacitor,
+    Circuit,
+    CircuitError,
+    Dc,
+    Inductor,
+    Resistor,
+    Subcircuit,
+    TLine,
+    VoltageSource,
+    assemble,
+)
+from coppernicus.engine.si.discontinuities import (
+    KIND_BRANCH,
+    KIND_COPPER,
+    KIND_NOTCH,
+    KIND_PAD,
+    KIND_PLANE_SPLIT,
+    KIND_REFERENCE_CHANGE,
+    KIND_SLOT,
+    KIND_VIA,
+    KIND_VIA_STUB,
+    BranchArm,
+    ChannelDiscontinuities,
+    Discontinuity,
+    PadCapacitance,
+    SlotInductance,
+    ViaModel,
+    ViaStub,
+    channel_discontinuities,
+)
+from coppernicus.engine.si.extract import (
+    ChannelExtraction,
+    ExtractionCache,
+    ExtractorSettings,
+    LineSegment,
+    cut_cross_section,
+    extract_channel,
+)
+from coppernicus.engine.si.loss import r_dc_ohm_per_m
+from coppernicus.engine.si.sections import REDUNDANT_COPPER, Region
+from coppernicus.engine.si.stackup import SiStackup
+from coppernicus.engine.si.topology import PAD, POINT, TRACK_KINDS, NetGraph
+from coppernicus.engine.si.topology import Path as NetPath
+from coppernicus.engine.si.xsection import CrossSection
+
+# How a line segment was modelled
+LINE, MERGED, DROPPED, LUMPED_C = "line", "merged", "dropped", "lumped_c"
+HOWS = (LINE, MERGED, DROPPED, LUMPED_C)
+
+# Issue kinds (every issue blocks the build: no circuit)
+UNCONFIRMED = "unconfirmed"
+NO_DRIVER = "no_driver"
+NO_VALUE = "no_value"
+SERIES_CAPACITOR = "series_capacitor"
+SHUNT_NEEDS_RAIL = "shunt_needs_rail_v"
+ZERO_SHUNT = "zero_ohm_shunt"
+RAIL_CONFLICT = "rail_conflict"
+LOOP_ARM = "loop_arm"
+BRANCH_ON_STUB = "branch_on_stub"
+NOT_REACHED = "not_reached"
+UNMODELLED_COPPER = "unmodelled_copper"
+COUNTED_TWICE = "counted_twice"
+NO_LINE_MODEL = "no_line_model"
+TOPOLOGY = "topology"
+NETS = "nets"
+END_MODEL = "end_model"
+INVALID_CIRCUIT = "invalid_circuit"
+ISSUE_KINDS = (UNCONFIRMED, NO_DRIVER, NO_VALUE, SERIES_CAPACITOR, SHUNT_NEEDS_RAIL, ZERO_SHUNT,
+               RAIL_CONFLICT, LOOP_ARM, BRANCH_ON_STUB, NOT_REACHED, UNMODELLED_COPPER, COUNTED_TWICE,
+               NO_LINE_MODEL, TOPOLOGY, NETS, END_MODEL, INVALID_CIRCUIT)
+
+#: Positions along a path closer than this (mm) are the same point (Task 1.4 tiles to 1 nm)
+POSITION_TOL_MM = 1e-6
+#: The fraction of the waveform error budget a short section may take (the rest is the timestep's)
+MERGE_SHARE = 0.5
+#: Knee frequency of an edge of 0-100 % time t_r: f_k = KNEE / t_r (spec A2, D5)
+KNEE = 0.35
+
+_PIECE_SUFFIX = re.compile(r" \(piece \d+\)$")
+
+EndFactory = Callable[[str, str], Subcircuit]
+
+ASSUMPTIONS = (
+    "Lines: each line segment is a lossless TLine (Branin's method of characteristics) of its extracted "
+    "Z = sqrt(L00/C00) and delay sqrt(L00*C00) x length, referenced to the ideal 0 V; its DC resistance "
+    "R_dc = rho(T)/A x length (A: the signal conductor's area in its cut as extracted, the etched shape) as "
+    "N lumped series resistors R_dc/N, one before each of N equal line pieces, N = max(1, ceil(x/eps), "
+    "ceil(x^2/(2 eps))), x = R_dc/(2Z), eps the waveform target: the front within x^2/(2N) of the "
+    "distributed line's exp(-x), each reflection about x/N.",
+    "G = 0 in the transient (D5 revised): dielectric loss is not simulated (Task 2.8 estimates it).",
+    "Internal inductance, the return path's resistance and frequency-dependent conductor loss are neglected "
+    "(spec A2).",
+    "Track over a pad's, via's or branch's copper (Task 1.4's regions) carries no line delay of its own: the "
+    "region's lumped model stands for it (pad C, via pi, T node); a T node has no junction capacitance "
+    "(as bends, spec A2).",
+    "Plane splits, notches, reference changes and copper with no junction have no model in 0.6: the line's "
+    "references are one ideal 0 V (each is a warning naming it).",
+    "Parts: series R and L, shunt R, L and C are ideal lumped elements at their pads; a shunt part to a "
+    "confirmed reference net goes to 0 V, to another net to an ideal rail at its rail_v; a 0 ohm series "
+    "part joins its two pads.",
+    "Driver and receivers are the given models, joined at their pads; a receiver is probed at its die node "
+    "(its Subcircuit's '<name>.die', else its pad) and its pad (ball) node is recorded.",
+)
+
+
+class BuildError(ValueError):
+    """Arguments the builder cannot use (not a channel problem: those are issues)."""
+
+
+@dataclass(frozen=True)
+class BuildIssue:
+    """A reason the channel cannot be built (every issue blocks it): ``kind`` (one of
+    :data:`ISSUE_KINDS`), the message, the parts, pins, arms or items it names."""
+    kind: str
+    message: str
+    items: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ChannelEnd:
+    """A driver or receiver: its pin "REF.PIN" and its model, a factory ``model(name, pad_node)`` that
+    returns a :class:`Subcircuit` whose one port is ``pad_node`` (IBIS: ``ibis_driver(name, pad_node,
+    ...).subcircuit``); its die node is ``f"{name}.die"`` when the Subcircuit has one (Task 0.4b's
+    package chain), else the pad."""
+    pin: str
+    model: EndFactory
+
+
+@dataclass(frozen=True)
+class ChannelEnds:
+    """The channel's driver and receivers, and ``rise_s``: the driver's 0-100 % edge time t_r (s), used by
+    the short-section rule (needed when :func:`build_channel` is given a step)."""
+    driver: ChannelEnd
+    receivers: Tuple[ChannelEnd, ...] = ()
+    rise_s: Optional[float] = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "receivers", tuple(self.receivers))
+
+
+@dataclass(frozen=True)
+class PartInputs:
+    """A confirmed part on the channel: ``kind`` ("resistor", "inductor", "capacitor", "ferrite_bead"),
+    ``role`` ("series" | "shunt"); the value used, ``element`` ("R", "L" or "C") and ``value`` (ohm, H or
+    F); a series part's ``pins`` (near, far) as "REF.PIN", near on the net walked first; a shunt part's
+    ``pins`` (channel side, other side), the other side's ``other_net``, and the rail it goes to:
+    ``rail_v`` None means 0 V (a confirmed reference net)."""
+    ref: str
+    kind: str
+    role: str
+    element: str
+    value: float
+    pins: Tuple[str, str]
+    nets: Tuple[str, str]
+    other_net: str = ""
+    rail_v: Optional[float] = None
+
+
+@dataclass(frozen=True, eq=False)
+class PathInputs:
+    """One extracted path of the channel's tree: its net and graph, the path, its extraction (Task 1.5)
+    and discontinuities (Task 1.6b), the cross-section of each Task 1.4 section (for R_dc); where it
+    hangs: ``parent`` (index of the path it leaves, None for a net's main path) at graph node
+    ``attach_node``, or ``entry_pin`` (the driver's pin or a series part's pin a net's main path starts
+    at); ``skip_region``: the region at its start that belongs to its parent (its models are the
+    parent's); ``open_end``: it ends at a track end with nothing there."""
+    index: int
+    net: str
+    graph: NetGraph
+    path: NetPath
+    extraction: ChannelExtraction
+    discontinuities: ChannelDiscontinuities
+    cross_sections: Tuple[Optional[CrossSection], ...]
+    parent: Optional[int] = None
+    attach_node: Optional[int] = None
+    entry_pin: Optional[str] = None
+    skip_region: Optional[int] = None
+    open_end: bool = False
+
+
+@dataclass(frozen=True, eq=False)
+class ChannelInputs:
+    """What :func:`build_channel` needs, from :func:`channel_inputs`: the channel's pins, its extracted
+    paths (parents before their arms; each net's main path before the nets its series parts lead to),
+    the confirmed parts, the reference nets, the copper layers top to bottom, the stackup (copper
+    resistivity), the issues (any blocks the build), assumptions and warnings."""
+    name: str
+    driver_pin: str
+    receiver_pins: Tuple[str, ...]
+    observe_pins: Tuple[str, ...]
+    paths: Tuple[PathInputs, ...]
+    series_parts: Tuple[PartInputs, ...]
+    shunt_parts: Tuple[PartInputs, ...]
+    reference_nets: Tuple[str, ...]
+    layer_order: Tuple[str, ...]
+    stackup: SiStackup
+    issues: Tuple[BuildIssue, ...] = ()
+    assumptions: Tuple[str, ...] = ()
+    warnings: Tuple[str, ...] = ()
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.issues)
+
+
+@dataclass(frozen=True)
+class SectionModel:
+    """How one line segment was modelled: its path and segment index, net, span (mm), layer, its own
+    ``z0_ohm``, ``delay_s`` and ``r_dc_ohm``; ``how`` (line, merged, dropped, lumped_c), ``into`` (the
+    segment index a merged one went into), ``bound_pct_of_swing`` (a short section's reflection bound,
+    the merge or drop criterion's left side, x 100); a line's ``n_subsections`` and the delay and R_dc it
+    was built with (its own plus those merged into it), its ``elements`` and end ``nodes``."""
+    path: int
+    segment: int
+    net: str
+    start_mm: float
+    end_mm: float
+    layer: str
+    z0_ohm: float
+    delay_s: float
+    r_dc_ohm: float
+    how: str
+    into: Optional[int] = None
+    bound_pct_of_swing: Optional[float] = None
+    n_subsections: int = 0
+    line_delay_s: float = 0.0
+    line_r_dc_ohm: float = 0.0
+    elements: Tuple[str, ...] = ()
+    nodes: Tuple[str, str] = ("", "")
+
+
+@dataclass(frozen=True)
+class LumpedModel:
+    """A lumped element the builder placed: ``kind`` ("pad", "via", "via_stub", "slot", "part", "rail",
+    "line_c"), the board item, its path (None for parts), its ``elements`` (names in the circuit), the
+    ``nodes`` it joins and its ``values`` (unit in each key)."""
+    kind: str
+    item: str
+    path: Optional[int]
+    elements: Tuple[str, ...]
+    nodes: Tuple[str, ...]
+    values: Dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, eq=False)
+class BuiltChannel:
+    """The channel as a circuit (:func:`build_channel`). ``circuit`` None when an issue blocks it.
+    ``probes``: pin -> node (the driver's pad, each receiver's die, each observe pin's pad);
+    ``ball_nodes``: receiver pin -> its pad node; ``pin_nodes``: every pin on the circuit -> its pad
+    node; ``sections``: per line segment how it was modelled; ``lumped``: the lumped elements placed;
+    ``step_s``: the step to start from (None without a step: every section a line), the given h0 or a
+    kept short section's delay; ``shortest_line_delay_s`` / ``limiting_line``: the shortest TLine in
+    the circuit (what rule B's start step sees); ``rise_s`` and ``eps`` used; ``merge_bound_pct_of_swing``:
+    the sum of the merged and dropped sections' bounds (each is within half the budget; the sum is
+    reported, a warning above it); ``subcircuits``: the ends' Subcircuits; ``tau_min``: not computed
+    here (Task 2.2's ``start_step`` reports it from this circuit; under rule B it does not set h0)."""
+    circuit: Optional[Circuit]
+    probes: Dict[str, str]
+    ball_nodes: Dict[str, str]
+    pin_nodes: Dict[str, str]
+    sections: Tuple[SectionModel, ...]
+    lumped: Tuple[LumpedModel, ...]
+    step_s: Optional[float]
+    shortest_line_delay_s: Optional[float]
+    limiting_line: Optional[str]
+    rise_s: Optional[float]
+    eps: float
+    merge_bound_pct_of_swing: float
+    subcircuits: Tuple[Subcircuit, ...]
+    assumptions: Tuple[str, ...]
+    warnings: Tuple[str, ...]
+    issues: Tuple[BuildIssue, ...]
+
+    @property
+    def blocked(self) -> bool:
+        return self.circuit is None
+
+
+# ---------------------------------------------------------------------------------------------- helpers
+
+
+def n_subsections(x: float, eps: float) -> int:
+    """The number of lumped R_dc subsections of a line with x = R_dc/(2Z) for the waveform target eps
+    (a fraction of the swing): max(1, ceil(x/eps), ceil(x²/(2 eps))) (module docstring)."""
+    if not (math.isfinite(x) and x >= 0.0 and math.isfinite(eps) and eps > 0.0):
+        raise BuildError(f"x must be >= 0 and eps > 0, not {x!r}, {eps!r}")
+    return max(1, math.ceil(x / eps), math.ceil(x * x / (2.0 * eps)))
+
+
+def lossy_line(prefix: str, a: str, b: str, *, z0_ohm: float, delay_s: float, r_ohm: float,
+               n: int) -> Tuple[List[str], List[object]]:
+    """A line of impedance ``z0_ohm``, delay ``delay_s`` and DC resistance ``r_ohm`` from node ``a`` to node
+    ``b`` as ``n`` pieces, each a resistor ``r_ohm/n`` followed by a TLine of delay ``delay_s/n``
+    (module docstring): (the new internal nodes, the elements), all named after ``prefix``."""
+    if not (isinstance(n, int) and n >= 1):
+        raise BuildError(f"n must be an int >= 1, not {n!r}")
+    nodes: List[str] = []
+    elements: List[object] = []
+    cur = a
+    for i in range(n):
+        mid = f"{prefix}.r{i}"
+        end = b if i == n - 1 else f"{prefix}.n{i}"
+        nodes.append(mid)
+        if end != b:
+            nodes.append(end)
+        elements.append(Resistor(f"rdc:{prefix}.{i}", cur, mid, r_ohm / n))
+        elements.append(TLine(f"line:{prefix}.{i}", mid, end, z0_ohm, delay_s / n))
+        cur = end
+    return nodes, elements
+
+
+def reflection_bound(z_s: float, z_n: float, tau_s: float, rise_s: float) -> float:
+    """|Γ| × 2τ_s/t_r, Γ = (Z_s − Z_n)/(Z_s + Z_n): the peak first-order reflection (a fraction of the
+    swing) of a 0-100 % ramp of time t_r from a uniform piece of delay τ_s and impedance Z_s in a line
+    of impedance Z_n (valid for 2τ_s < t_r)."""
+    return abs((z_s - z_n) / (z_s + z_n)) * 2.0 * tau_s / rise_s
+
+
+def die_node(sub: Subcircuit) -> str:
+    """The die node of an end's Subcircuit: ``f"{name}.die"`` when it has one, else its port."""
+    die = f"{sub.name}.die"
+    return die if die in sub.nodes else sub.ports[0]
+
+
+def _split_pin(pin: str) -> Tuple[str, str]:
+    ref, _, num = pin.partition(".")
+    return ref, num
+
+
+def _item(name: str) -> str:
+    return _PIECE_SUFFIX.sub("", name)
+
+
+# ------------------------------------------------------------------------------------------ the walk
+
+
+class _Walker:
+    def __init__(self, snap, channel, stackup: SiStackup, proposal: ChannelProposal, refs, flat_refs,
+                 terminals: Dict[str, str], receivers: Sequence[str], series: Sequence[PartInputs],
+                 settings, cache, window_mm, workers, f_max_hz):
+        self.snap, self.channel, self.stackup, self.proposal = snap, channel, stackup, proposal
+        self.refs, self.flat_refs = refs, flat_refs
+        self.terminals = terminals            # pin -> net
+        self.receivers = tuple(receivers)
+        self.series = series
+        self.settings = settings if settings is not None else ExtractorSettings()
+        self.cache, self.window_mm, self.workers, self.f_max = cache, window_mm, workers, f_max_hz
+        self.graphs = {g.net: g for g in proposal.graphs}
+        self.paths: List[PathInputs] = []
+        self.issues: List[BuildIssue] = []
+        self.warnings: List[str] = []
+        self.assumptions: List[str] = []
+        self.built_edges: Dict[str, Dict[int, int]] = {}      # net -> edge id -> path index
+        self.redundant: Dict[str, set] = {}
+
+    def issue(self, kind: str, message: str, items=()) -> None:
+        self.issues.append(BuildIssue(kind, message, tuple(items)))
+
+    # -------------------------------------------------------------- nets
+    def walk(self, driver_pin: str):
+        driver_net = self.terminals[driver_pin]
+        queue: List[Tuple[str, str, Optional[str]]] = [(driver_net, driver_pin, None)]
+        visited: set = set()
+        while queue:
+            net, entry_pin, via_ref = queue.pop(0)
+            if net in visited:
+                self.issue(TOPOLOGY, f"net {net} is reached twice through series parts (a "
+                           "ring of nets): not single-line SI in 0.6", (net,))
+                continue
+            visited.add(net)
+            self._walk_net(net, entry_pin)
+            for p in self.series:
+                if p.ref == via_ref:
+                    continue
+                for k in (0, 1):
+                    if p.nets[k] == net:
+                        queue.append((p.nets[1 - k], p.pins[1 - k], p.ref))
+        for net in visited:
+            self._coverage(net)
+
+    def _pin_nodes(self, g: NetGraph, pin: str) -> List[int]:
+        ref, num = _split_pin(pin)
+        return [n.id for n in g.pad_nodes(ref, num)]
+
+    def _walk_net(self, net: str, entry_pin: str):
+        g = self.graphs.get(net)
+        if g is None:
+            self.issue(TOPOLOGY, f"net {net} has no graph in the channel proposal", (net,))
+            return
+        self.built_edges.setdefault(net, {})
+        entries = self._pin_nodes(g, entry_pin)
+        if not entries:
+            self.issue(NOT_REACHED, f"pin {entry_pin} has no pad on net {net}", (entry_pin,))
+            return
+        mine = [p for p, n in self.terminals.items() if n == net and p != entry_pin]
+        order = ([p for p in mine if p in self.receivers]
+                 + [p for p in mine if any(p in s.pins for s in self.series)]
+                 + [p for p in mine if p not in self.receivers and not any(p in s.pins for s in self.series)])
+        best = None
+        for group in (order[:sum(p in self.receivers for p in mine)], order):
+            for pin in group:
+                for e in entries:
+                    for t in self._pin_nodes(g, pin):
+                        if t != e and g.connected(e, t):
+                            p = g.path(e, t)
+                            length = p.track_length_mm + p.barrel_length_mm
+                            if best is None or length < best[0]:
+                                best = (length, p)
+            if best is not None:
+                break
+        if best is None:
+            far = self._farthest(g, entries[0], set())
+            if far is None or far == entries[0]:
+                self.warnings.append(f"net {net}: no copper beyond the pad of {entry_pin}: nothing to "
+                                     "extract (its pad capacitance is not modelled)")
+                return
+            best = (0.0, g.path(entries[0], far))
+        self._add_path(net, g, best[1], entry_pin=entry_pin)
+
+    # -------------------------------------------------------------- paths
+    def _add_path(self, net: str, g: NetGraph, path: NetPath, *, entry_pin: Optional[str] = None,
+                  parent: Optional[int] = None, attach: Optional[int] = None) -> None:
+        built = self.built_edges[net]
+        twice = sorted({built[s.edge.id] for s in path.steps if s.edge.id in built})
+        if twice:
+            items = tuple(dict.fromkeys(s.edge.item for s in path.steps if s.edge.id in built))
+            self.issue(COUNTED_TWICE, f"net {net}: copper {', '.join(items)} would be built "
+                       f"twice (already in path {twice[0]})", items)
+            return
+        index = len(self.paths)
+        for s in path.steps:
+            built[s.edge.id] = index
+        ex = extract_channel(self.snap, g, path, self.refs, self.stackup, window_mm=self.window_mm,
+                             settings=self.settings, cache=self.cache, workers=self.workers)
+        disc = channel_discontinuities(self.snap, g, ex.sections, self.stackup, f_max_hz=self.f_max)
+        self.redundant.setdefault(net, set()).update(
+            _item(it) for i in ex.issues if i.kind == REDUNDANT_COPPER for it in getattr(i, "items", ()))
+        xs: List[Optional[CrossSection]] = []
+        for s in ex.sections.sections:
+            try:
+                xs.append(cut_cross_section(s.cut, ex.settings).section)
+            except (ValueError, RuntimeError) as err:
+                xs.append(None)
+                self.warnings.append(f"net {net}, section {s.index}: no cross-section for R_dc ({err})")
+        skip = None
+        if parent is not None:
+            start = path.nodes[0]
+            skip = next((ri for ri, r in enumerate(ex.sections.regions) if start in r.nodes), None)
+        end = g.nodes[path.nodes[-1]]
+        open_end = end.kind == POINT and g.degree(end.id) == 1
+        self.paths.append(PathInputs(index, net, g, path, ex, disc, tuple(xs), parent, attach, entry_pin,
+                                     skip, open_end))
+        for d in disc.discontinuities:
+            if d.kind != KIND_BRANCH or (skip is not None and d.region == skip):
+                continue
+            via = next((v for v in disc.discontinuities if v.kind == KIND_VIA and v.region == d.region), None)
+            for arm in d.arms:
+                self._arm(index, net, g, path, arm, via)
+
+    def _arm(self, index: int, net: str, g: NetGraph, path: NetPath, arm: BranchArm,
+             via: Optional[Discontinuity]):
+        where = f"arm {', '.join(arm.items)} of net {net} (from {g.nodes[arm.node].layer} at " \
+                f"({g.nodes[arm.node].x_mm:g}, {g.nodes[arm.node].y_mm:g}) mm)"
+        if arm.end in ("path", "loop"):
+            self.issue(LOOP_ARM, f"{where} comes back to {'the path' if arm.end == 'path' else 'itself'}"
+                       ": a ring is not single-line SI in 0.6", arm.items)
+            return
+        if via is not None and via.layers:
+            k = [self._k(lay) for lay in via.layers]
+            ka = self._k(arm.layer)
+            if None not in k and ka is not None and not min(k) <= ka <= max(k):
+                self.issue(BRANCH_ON_STUB, f"{where} leaves via {', '.join(via.items)} past the "
+                           "layers the path traverses (through the barrel's stub): not "
+                           "modelled in 0.6", arm.items + via.items)
+                return
+        if arm.end in ("pad", "open_end"):
+            target = arm.end_node
+        else:
+            reach = g.path(arm.node, arm.end_node)
+            blocked = set(path.nodes) | set(reach.nodes[:-1])
+            target = self._farthest(g, arm.end_node, blocked, prefer_pins=True)
+            if target is None:
+                target = arm.end_node
+        sub = g.path(arm.node, target)
+        first = sub.steps[0].edge.item if sub.steps else None
+        if first is None or (first not in arm.items and _item(first) not in arm.items):
+            self.issue(COUNTED_TWICE, f"{where}: the path to its end does not run along it "
+                       "(a loop in the copper)", arm.items)
+            return
+        self._add_path(net, g, sub, parent=index, attach=arm.node)
+
+    def _k(self, layer: str) -> Optional[int]:
+        names = [c.name for c in self.snap.stackup.copper]
+        return names.index(layer) if layer in names else None
+
+    def _farthest(self, g: NetGraph, start: int, blocked: set, prefer_pins: bool = False) -> Optional[int]:
+        """The node beyond ``start`` (not through ``blocked``) a path should go to: a receiver's pad, else
+        another channel pin's pad, else any pad, else a track end, else the farthest node (with
+        ``prefer_pins`` False: the farthest node)."""
+        dist = {start: 0.0}
+        order = [start]
+        for u in order:
+            for e in g.incident(u):
+                v = e.b if e.a == u else e.a
+                if v in blocked or v in dist:
+                    continue
+                dist[v] = dist[u] + e.length_mm
+                order.append(v)
+        if not prefer_pins:
+            return max(dist, key=lambda n: (dist[n], -n)) if dist else None
+        pins = {}
+        for n in dist:
+            node = g.nodes[n]
+            if node.kind == PAD:
+                pins[n] = f"{node.ref}.{node.pin}"
+
+        def rank(n: int):
+            node = g.nodes[n]
+            if n in pins and pins[n] in self.receivers:
+                c = 0
+            elif n in pins and pins[n] in self.terminals:
+                c = 1
+            elif n in pins:
+                c = 2
+            elif node.kind == POINT and g.degree(n) == 1:
+                c = 3
+            else:
+                c = 4
+            return (c, dist[n] if c < 3 else -dist[n], n)
+        return min(dist, key=rank)
+
+    def _coverage(self, net: str):
+        g = self.graphs[net]
+        built = self.built_edges.get(net, {})
+        if not built:
+            return
+        comp = None
+        any_edge = g.edges[next(iter(built))]
+        for c in g.components():
+            if any_edge.a in c:
+                comp = set(c)
+        missing = [e for e in g.edges if e.kind in TRACK_KINDS and e.a in comp and e.id not in built
+                   and _item(e.item) not in self.redundant.get(net, set())]
+        if missing:
+            items = tuple(dict.fromkeys(e.item for e in missing))
+            self.issue(UNMODELLED_COPPER, f"net {net}: copper {', '.join(items)} is joined to "
+                       "the channel but on no path built (not modelled)", items)
+
+
+def _value(part: Part, v) -> Tuple[Optional[str], Optional[float], Optional[str]]:
+    """(element, value, problem) of a confirmed part value by the part's kind."""
+    choices = {RESISTOR: (("R", v.resistance_ohm),), INDUCTOR: (("L", v.inductance_h),),
+               CAPACITOR: (("C", v.capacitance_f),),
+               FERRITE_BEAD: (("L", v.inductance_h), ("R", v.resistance_ohm), ("C", v.capacitance_f))}
+    given = [(el, x) for el, x in choices.get(part.kind, ()) if x is not None]
+    if not given:
+        return None, None, f"{part.role} part {part.ref} ({part.kind}) has no value entered (D7)"
+    if len(given) > 1:
+        return None, None, f"{part.role} part {part.ref} ({part.kind}) has more than one value entered"
+    el, x = given[0]
+    if not (isinstance(x, (int, float)) and math.isfinite(x) and x >= 0):
+        return None, None, f"{part.role} part {part.ref}: value {x!r} must be finite and >= 0"
+    if x == 0 and el != "R":
+        return None, None, f"{part.role} part {part.ref}: a 0 {'H' if el == 'L' else 'F'} value is not a part"
+    return el, float(x), None
+
+
+def channel_inputs(board, channel, stackup: SiStackup, *, proposal: Optional[ChannelProposal] = None,
+                   observe: Optional[Sequence[str]] = None, settings: Optional[ExtractorSettings] = None,
+                   cache: Optional[ExtractionCache] = None, window_mm: Optional[float] = None,
+                   workers: int = 1, f_max_hz: Optional[float] = None) -> ChannelInputs:
+    """The inputs of :func:`build_channel` for the confirmed channel ``channel`` (a
+    ``coppernicus.project.SiChannel``) on ``board``: its configuration checked (D7: anything unconfirmed,
+    a part without a value, a series C, a shunt to a net that is not a confirmed reference without
+    ``rail_v`` blocks it, before any extraction), then its copper walked and extracted (module docstring:
+    "Tree"). ``proposal``: the channel proposal walked from the driver's pin (None: proposed here);
+    ``observe``: extra pins to probe (None: the channel's ``observe``, if it has one); ``settings``,
+    ``cache``, ``window_mm``, ``workers``: the extractor's; ``f_max_hz``: Task 1.6b's. Channel problems are
+    issues of the result, never exceptions."""
+    snap = board.snapshot if isinstance(board, Board) else board
+    issues: List[BuildIssue] = []
+    warnings: List[str] = []
+
+    def flag(kind: str, message: str, items=()) -> None:
+        issues.append(BuildIssue(kind, message, tuple(items)))
+    layers = tuple(c.name for c in snap.stackup.copper)
+    refs = channel.confirmed_reference_nets()
+    flat = tuple(sorted({n for v in refs.values() for n in v})) if isinstance(refs, dict) else tuple(refs)
+    receivers = tuple(r.pin for r in channel.receivers)
+    observe = tuple(observe if observe is not None else (getattr(channel, "observe", None) or ()))
+    name = getattr(channel, "name", "")
+
+    def result(paths=(), series=(), shunt=(), extra_assumptions=(), driver=""):
+        return ChannelInputs(name, driver, receivers, observe, tuple(paths), tuple(series), tuple(shunt),
+                             flat, layers, stackup, tuple(issues), tuple(extra_assumptions), tuple(warnings))
+
+    for what in channel.unconfirmed():
+        words = what.split()                   # "series part R1", "reference net GND on F.Cu", ...
+        item = words[2] if what.startswith("reference net") else words[-1]
+        flag(UNCONFIRMED, f"{what} is not confirmed (D7: nothing unconfirmed is used)",
+             (item,))
+    if channel.driver is None:
+        flag(NO_DRIVER, "the channel has no driver", ())
+        return result()
+    driver = channel.driver.pin
+    if proposal is None:
+        proposal = propose_channel(snap, driver=driver, window_mm=window_mm)
+    nets = proposal.nets
+    if channel.nets and set(channel.nets) != set(proposal.nets):
+        flag(NETS, f"the channel lists nets {', '.join(channel.nets)}, the walk from {driver} "
+             f"gives {', '.join(proposal.nets)}: nets added or removed by hand are not "
+             "built in 0.6", tuple(channel.nets))
+    for i in proposal.issues:
+        if i.kind == PARALLEL_PATH:
+            flag(LOOP_ARM, f"{i.message}: a ring is not single-line SI in 0.6", i.items)
+        elif i.severity == ERROR and i.kind not in (UNPARSEABLE_VALUE, BEAD_VALUE):
+            flag(TOPOLOGY, i.message, i.items)
+        elif i.severity == "warning":
+            warnings.append(f"channel: {i.message}")
+
+    series: List[PartInputs] = []
+    shunt: List[PartInputs] = []
+    for p in proposal.series_parts:
+        if not (p.nets[0] in nets and p.nets[1] in nets):
+            continue
+        v = channel.series_parts.get(p.ref)
+        if v is None:
+            flag(NO_VALUE, f"series part {p.ref} has no entry in the channel's series parts "
+                 "(D7: enter and confirm its value)", (p.ref,))
+            continue
+        el, x, why = _value(p, v)
+        if why:
+            flag(NO_VALUE, why, (p.ref,))
+            continue
+        if el == "C":
+            flag(SERIES_CAPACITOR, f"series part {p.ref} is a capacitor (a DC block): refused in "
+                 "0.6 (Q12: the transient's DC operating point would have a floating node)",
+                 (p.ref,))
+            continue
+        order = (0, 1) if nets.index(p.nets[0]) <= nets.index(p.nets[1]) else (1, 0)
+        pins = tuple(f"{p.ref}.{p.pins[k]}" for k in order)
+        series.append(PartInputs(p.ref, p.kind, "series", el, x, pins, tuple(p.nets[k] for k in order)))
+    rails: Dict[str, float] = {}
+    for p in proposal.shunt_parts:
+        if p.nets[0] not in nets:
+            continue
+        v = channel.shunt_parts.get(p.ref)
+        if v is None:
+            flag(NO_VALUE, f"shunt part {p.ref} has no entry in the channel's shunt parts "
+                 "(D7: enter and confirm its value)", (p.ref,))
+            continue
+        el, x, why = _value(p, v)
+        if why:
+            flag(NO_VALUE, why, (p.ref,))
+            continue
+        if el == "R" and x == 0:
+            flag(ZERO_SHUNT, f"shunt part {p.ref} is 0 ohm: it shorts the channel to "
+                 f"{p.nets[1]}", (p.ref,))
+            continue
+        other = p.nets[1]
+        try:                                   # Task P: 0 V for a confirmed reference, else rail_v
+            volts = channel.shunt_rail_v(p.ref, other)
+        except ValueError as err:              # project.ProjectError, with its hint
+            flag(SHUNT_NEEDS_RAIL, str(err), (p.ref,))
+            continue
+        rail_v = None
+        if other not in flat:
+            if not (isinstance(volts, (int, float)) and math.isfinite(volts)):
+                flag(SHUNT_NEEDS_RAIL, f"shunt part {p.ref}: rail_v {volts!r} is not a "
+                     "finite voltage", (p.ref,))
+                continue
+            rail_v = float(volts)
+            if other in rails and rails[other] != rail_v:
+                flag(RAIL_CONFLICT, f"shunt part {p.ref}: rail {other} is given "
+                     f"{rails[other]:g} V and {rail_v:g} V", (p.ref,))
+                continue
+            rails[other] = rail_v
+        pins = (f"{p.ref}.{p.pins[0]}", f"{p.ref}.{p.pins[1]}")
+        shunt.append(PartInputs(p.ref, p.kind, "shunt", el, x, pins, tuple(p.nets), other, rail_v))
+    known = {p.ref for p in proposal.series_parts + proposal.shunt_parts}
+    for ref in list(channel.series_parts) + list(channel.shunt_parts):
+        if ref not in known:
+            warnings.append(f"part {ref} is in the channel but not on the walk from {driver}: not used")
+
+    terminals: Dict[str, str] = {}
+    pin_net = {f"{n.ref}.{n.pin}": g.net for g in proposal.graphs for n in g.nodes if n.kind == PAD and n.ref}
+    for pin in (driver,) + receivers + observe:
+        if pin not in pin_net:
+            flag(NOT_REACHED, f"pin {pin} is not a pin on the channel's nets", (pin,))
+        else:
+            terminals[pin] = pin_net[pin]
+    for p in series + shunt:
+        for k, pin in enumerate(p.pins):
+            if p.role == "series" or k == 0:
+                terminals[pin] = p.nets[k]
+    if issues:
+        return result(series=series, shunt=shunt, driver=driver)
+
+    walker = _Walker(snap, channel, stackup, proposal, refs, flat, terminals, receivers, series, settings,
+                     cache, window_mm, workers, f_max_hz)
+    walker.walk(driver)
+    issues.extend(walker.issues)
+    warnings.extend(walker.warnings)
+    reached = {(p.net, n) for p in walker.paths for n in p.path.nodes}
+    for pin, net in terminals.items():
+        g = walker.graphs.get(net)
+        nodes = walker._pin_nodes(g, pin) if g is not None else []
+        if not any((net, n) in reached for n in nodes) and not any(
+                p.entry_pin == pin for p in walker.paths):
+            flag(NOT_REACHED, f"pin {pin} on net {net} is on no path of the channel walk",
+                 (pin,))
+    return result(walker.paths, series, shunt, walker.assumptions, driver)
+
+
+# --------------------------------------------------------------------------------------- the circuit
+
+
+@dataclass
+class _Line:
+    seg: LineSegment
+    index: int
+    z0: float
+    tau: float
+    r: float
+    how: str = LINE
+    into: Optional["_Line"] = None
+    bound: Optional[float] = None
+    group: List[Tuple[float, float]] = field(default_factory=list)     # (Z, delay) of every piece in it
+    merged: List["_Line"] = field(default_factory=list)                # the segments merged into it
+
+    def __post_init__(self):
+        self.group = [(self.z0, self.tau)]
+
+    def bound_into(self, z_n: float, rise_s: float) -> float:
+        """The reflection bound of this line's pieces (itself and those merged into it) in a line of
+        impedance ``z_n``: the sum of each piece's |Γ| × 2τ/t_r (first order: the reflections of
+        adjacent short pieces add, each at most its own peak)."""
+        return math.fsum(reflection_bound(z, z_n, tau, rise_s) for z, tau in self.group)
+
+    def final(self) -> "_Line":
+        m = self
+        while m.into is not None:
+            m = m.into
+        return m
+
+
+def _touch(a: _Line, b: _Line) -> bool:
+    """Two line segments of one path meet end to end (no region between them): a short one merges
+    only into such a neighbour, so no lumped model moves along the line."""
+    return (abs(_end_mm(a) - _start_mm(b)) <= POSITION_TOL_MM          # a merged line's span grows by
+            or abs(_end_mm(b) - _start_mm(a)) <= POSITION_TOL_MM)       # the pieces merged into it
+
+
+def _start_mm(m: _Line) -> float:
+    return min([m.seg.start_mm] + [x.seg.start_mm for x in m.merged])
+
+
+def _end_mm(m: _Line) -> float:
+    return max([m.seg.end_mm] + [x.seg.end_mm for x in m.merged])
+
+
+class _Builder:
+    def __init__(self, inputs: ChannelInputs, ends: ChannelEnds, step_s: Optional[float], temp_c: float,
+                 eps: float):
+        self.inputs, self.ends, self.step, self.eps = inputs, ends, step_s, eps
+        self.rise = ends.rise_s
+        self.rho = inputs.stackup.copper_resistivity_at(temp_c)
+        self.temp_c = temp_c
+        self.nodes: List[str] = []
+        self.elements: List[object] = []
+        self.lumped: List[LumpedModel] = []
+        self.sections: List[SectionModel] = []
+        self.issues: List[BuildIssue] = []
+        self.warnings: List[str] = []
+        self.assumptions: List[str] = []
+        self.pin_nodes: Dict[str, str] = {}
+        self.bounds: List[float] = []
+        self._count = 0
+
+    def issue(self, kind: str, message: str, items=()) -> None:
+        self.issues.append(BuildIssue(kind, message, tuple(items)))
+
+    def node(self, name: str) -> str:
+        self.nodes.append(name)
+        return name
+
+    def fresh(self, prefix: str) -> str:
+        self._count += 1
+        return self.node(f"{prefix}.{self._count}")
+
+    # -------------------------------------------------------------- per path: the line models
+    def lines(self, P: PathInputs) -> List[_Line]:
+        out: List[_Line] = []
+        for k, s in enumerate(P.extraction.segments):
+            e = s.extraction
+            if e is None or e.z_line_ohm is None or e.delay_s_per_m is None:
+                why = "not extracted" if e is None else "no reference: no line impedance"
+                self.issue(NO_LINE_MODEL, f"net {P.net}, segment {s.index} ({s.start_mm:.3f} to "
+                           f"{s.end_mm:.3f} mm along path {P.index}): {why}", ())
+                continue
+            xs = P.cross_sections[s.section] if s.section < len(P.cross_sections) else None
+            if xs is None:
+                self.issue(NO_LINE_MODEL, f"net {P.net}, segment {s.index}: no cross-section for "
+                           "its DC resistance", ())
+                continue
+            length_m = s.length_mm * 1e-3
+            out.append(_Line(s, k, float(e.z_line_ohm), e.delay_s_per_m * length_m,
+                             r_dc_ohm_per_m(xs, self.rho) * length_m))
+        if self.step is None:
+            return out
+        h, t_r, half = self.step, self.rise, MERGE_SHARE * self.eps
+        for m in sorted(out, key=lambda m: (m.tau, m.index)):
+            if m.how != LINE or m.tau >= h:
+                continue
+            alive = [x for x in out if x.how == LINE]
+            i = alive.index(m)
+            nbrs = [alive[j] for j in (i - 1, i + 1) if 0 <= j < len(alive)
+                    and _touch(alive[j], m)]
+            if nbrs:
+                best = min(nbrs, key=lambda n: (m.bound_into(n.z0, t_r), n.index))
+                m.bound = m.bound_into(best.z0, t_r)
+                if m.bound <= half:
+                    best.tau += m.tau
+                    best.r += m.r
+                    best.group += m.group
+                    best.merged += [m] + m.merged
+                    m.how, m.into = MERGED, best
+            elif P.open_end and len(alive) == 1:
+                m.how, m.bound = LUMPED_C, None
+            else:
+                m.bound = 3.0 * m.tau / t_r
+                if m.bound <= half:
+                    m.how = DROPPED
+        for m in out:                           # the first-order sum, each piece against its final line
+            if m.how == LINE and len(m.group) > 1:
+                self.bounds.append(math.fsum(reflection_bound(z, m.z0, tau, t_r) for z, tau in m.group[1:]))
+            elif m.how == DROPPED:
+                self.bounds.append(m.bound)
+        return out
+
+    # -------------------------------------------------------------- per path: emit
+    def path(self, P: PathInputs, start: str, gmaps: Dict[int, Dict[int, str]]):
+        ex, disc = P.extraction, P.discontinuities
+        lines = self.lines(P)
+        by_seg = {m.index: m for m in lines}
+        gmap: Dict[int, str] = {P.path.nodes[0]: start}
+        gmaps[P.index] = gmap
+        regions = ex.sections.regions
+        items: List[Tuple[float, int, str, int]] = [(r.start_mm, 0, "region", i)
+                                                    for i, r in enumerate(regions)]
+        items += [(s.start_mm, 1, "line", k) for k, s in enumerate(ex.segments)]
+        items.sort()
+        slots = sorted((d for d in disc.discontinuities if d.kind == KIND_SLOT), key=lambda d: d.start_mm)
+        cur, pos = start, 0.0
+        tag = f"{P.net}/{P.index}"
+        for at, _, kind, i in items:
+            if abs(at - pos) > POSITION_TOL_MM:
+                self.issue(NO_LINE_MODEL, f"net {P.net}, path {P.index}: the sections and regions "
+                           f"do not tile the path at {pos:.6f} mm (next starts at {at:.6f} mm)",
+                           ())
+            while slots and slots[0].start_mm <= at + POSITION_TOL_MM:
+                cur = self._slot(P, slots.pop(0), cur, tag, at)
+            if kind == "region":
+                cur = self._region(P, i, regions[i], cur, gmap, tag)
+                pos = regions[i].end_mm
+            else:
+                s = ex.segments[i]
+                m = by_seg.get(i)
+                if m is not None:
+                    cur = self._line(P, m, cur, tag)
+                pos = s.end_mm
+        for d in slots:
+            cur = self._slot(P, d, cur, tag, pos)
+        gmap.setdefault(P.path.nodes[-1], cur)
+        for d in disc.discontinuities:
+            unplaced = d.kind == KIND_REFERENCE_CHANGE and d.region is None
+            if d.kind in (KIND_NOTCH, KIND_PLANE_SPLIT) or unplaced:
+                what = d.kind.replace("_", " ")
+                self.warnings.append(f"net {P.net}, path {P.index}: {what} at {d.start_mm:.3f} to "
+                                     f"{d.end_mm:.3f} mm: no model in 0.6 (the references joined as one "
+                                     "ideal 0 V)")
+
+    def _line(self, P: PathInputs, m: _Line, cur: str, tag: str) -> str:
+        s = m.seg
+        base = dict(path=P.index, segment=m.index, net=P.net, start_mm=s.start_mm, end_mm=s.end_mm,
+                    layer=s.layer, z0_ohm=m.z0, delay_s=m.seg.extraction.delay_s_per_m * s.length_mm * 1e-3,
+                    r_dc_ohm=r_dc_ohm_per_m(P.cross_sections[s.section], self.rho) * s.length_mm * 1e-3,
+                    bound_pct_of_swing=None if m.bound is None else 100.0 * m.bound)
+        prefix = f"{tag}.{m.index}"
+        if m.how == MERGED:
+            self.assumptions.append(
+                f"net {P.net}, segment {m.index} ({s.start_mm:.4f} to {s.end_mm:.4f} mm, delay "
+                f"{base['delay_s']:.3g} s < step {self.step:.3g} s) merged into segment {m.into.index}"
+                + (f" (and with it into segment {m.final().index})" if m.final() is not m.into else "")
+                + f": its delay and R_dc added there, its impedance step ({m.z0:.4g} ohm against "
+                f"{m.into.z0:.4g} ohm) neglected; reflection bound {100 * m.bound:.3g} % of the swing")
+            self.sections.append(SectionModel(**base, how=MERGED, into=m.final().index, nodes=(cur, cur)))
+            return cur
+        if m.how == DROPPED:
+            end = self.fresh(f"{tag}.n")
+            el = Resistor(f"rdc:{prefix}", cur, end, m.r)
+            self.elements.append(el)
+            self.assumptions.append(
+                f"net {P.net}, segment {m.index} ({s.start_mm:.4f} to {s.end_mm:.4f} mm, delay {m.tau:.3g} s "
+                f"< step {self.step:.3g} s, no other line on its path) dropped: its ends joined through its "
+                f"R_dc {m.r:.3g} ohm, its delay and impedance neglected; bound (2|G| + 1) tau/t_r <= "
+                f"{100 * m.bound:.3g} % of the swing")
+            self.sections.append(SectionModel(**base, how=DROPPED, line_r_dc_ohm=m.r, elements=(el.name,),
+                                              nodes=(cur, end)))
+            return end
+        if m.how == LUMPED_C:
+            c = math.fsum(tau / z for z, tau in m.group)
+            el = Capacitor(f"cline:{prefix}", cur, GROUND, c)
+            self.elements.append(el)
+            self.assumptions.append(
+                f"net {P.net}, segment {m.index}: the only line of an open stub, delay {m.tau:.3g} s < step "
+                f"{self.step:.3g} s: a lumped C = sum of tau/Z = {c:.4g} F at its root (theta = 2 pi 0.35 "
+                f"tau/t_r = {2 * math.pi * KNEE * m.tau / self.rise:.3g} rad)")
+            self.lumped.append(LumpedModel("line_c", f"segment {m.index}", P.index, (el.name,), (cur,),
+                                           {"c_f": c, "delay_s": m.tau, "z0_ohm": m.z0}))
+            self.sections.append(SectionModel(**base, how=LUMPED_C, elements=(el.name,), nodes=(cur, cur)))
+            return cur
+        n = n_subsections(m.r / (2.0 * m.z0), self.eps)
+        if self.step is not None:
+            cap = max(1, int(math.floor(m.tau / self.step * (1 + 1e-12)))) if m.tau >= self.step else 1
+            if n > cap:
+                self.warnings.append(
+                    f"net {P.net}, segment {m.index}: {n} R_dc subsections are needed for the waveform "
+                    f"target but its delay {m.tau:.3g} s allows {cap} at the step {self.step:.3g} s: x/N = "
+                    f"{m.r / (2 * m.z0) / cap:.3g}, x^2/(2N) = "
+                    f"{(m.r / (2 * m.z0)) ** 2 / (2 * cap):.3g}")
+                n = cap
+        end = self.fresh(f"{tag}.n")
+        nodes, elements = lossy_line(prefix, cur, end, z0_ohm=m.z0, delay_s=m.tau, r_ohm=m.r, n=n)
+        for x in nodes:
+            self.node(x)
+        self.elements.extend(elements)
+        if m.bound is not None:
+            self.assumptions.append(
+                f"net {P.net}, segment {m.index} ({s.start_mm:.4f} to {s.end_mm:.4f} mm): delay {m.tau:.3g} "
+                f"s < step {self.step:.3g} s kept as a line (reflection bound {100 * m.bound:.3g} % of the "
+                f"swing > {100 * MERGE_SHARE * self.eps:.3g} %): the step becomes its delay")
+        self.sections.append(SectionModel(**base, how=LINE, n_subsections=n, line_delay_s=m.tau,
+                                          line_r_dc_ohm=m.r, elements=tuple(e.name for e in elements),
+                                          nodes=(cur, end)))
+        return end
+
+    def _slot(self, P: PathInputs, d: Discontinuity, cur: str, tag: str, at: float) -> str:
+        m = d.model
+        if not isinstance(m, SlotInductance):
+            self.warnings.append(f"net {P.net}, path {P.index}: slot at {d.start_mm:.3f} mm: no model "
+                                 "(its inductance is not counted)")
+            return cur
+        if m.l_h <= 0.0:
+            return cur
+        if abs(at - d.start_mm) > POSITION_TOL_MM:
+            self.warnings.append(f"net {P.net}, path {P.index}: slot L placed at {at:.4f} mm, the next "
+                                 f"section boundary after the gap's start at {d.start_mm:.4f} mm")
+        end = self.fresh(f"{tag}.slot")
+        name = f"lslot:{tag}.{len(self.lumped)}"
+        self.elements.append(Inductor(name, cur, end, m.l_h))
+        self.lumped.append(LumpedModel("slot", ", ".join(d.items) or f"slot at {d.start_mm:.3f} mm", P.index,
+                                       (name,), (cur, end),
+                                       {"l_h": m.l_h, "slot_length_mm": m.slot_length_mm}))
+        return end
+
+    def _region(self, P: PathInputs, ri: int, region: Region, cur: str, gmap: Dict[int, str],
+                tag: str) -> str:
+        g, disc = P.graph, P.discontinuities
+        mine = [d for d in disc.discontinuities if d.region == ri]
+        skip = P.skip_region == ri
+        via = next((d for d in mine if d.kind == KIND_VIA), None)
+        left = right = cur
+        entry = exit_ = None
+        if via is not None and not skip:
+            entry, exit_ = via.layers[0], via.layers[-1]
+            if isinstance(via.model, ViaModel):
+                right = self.fresh(f"{tag}.via")
+                vm = via.model
+                item = ", ".join(via.items)
+                names = (f"cvia:{tag}:{item}.a", f"lvia:{tag}:{item}", f"cvia:{tag}:{item}.b")
+                self.elements += [Capacitor(names[0], left, GROUND, vm.c_end_f),
+                                  Inductor(names[1], left, right, vm.l_h),
+                                  Capacitor(names[2], right, GROUND, vm.c_end_f)]
+                self.lumped.append(LumpedModel("via", item, P.index, names, (left, right),
+                                               {"l_h": vm.l_h, "c_f": vm.c_f, "c_end_f": vm.c_end_f,
+                                                "length_mm": vm.length_mm}))
+
+        def side(layer: str) -> str:
+            if entry is None or left == right:
+                return left
+            if layer == entry:
+                return left
+            if layer == exit_:
+                return right
+            order = self.inputs.layer_order
+            if layer in order and entry in order and exit_ in order:
+                k, ka, kb = order.index(layer), order.index(entry), order.index(exit_)
+                self.warnings.append(f"net {P.net}, path {P.index}: copper on {layer} joined at the "
+                                     f"{entry if abs(k - ka) <= abs(k - kb) else exit_} end of via "
+                                     f"{', '.join(via.items)}'s pi model (it has two nodes)")
+                return left if abs(k - ka) <= abs(k - kb) else right
+            return left
+
+        for n in region.nodes:
+            node = g.nodes[n]
+            gmap.setdefault(n, side(node.layer))
+            if node.kind == PAD and node.ref:
+                self.pin_nodes.setdefault(f"{node.ref}.{node.pin}", side(node.layer))
+        if skip:
+            return right
+        for d in mine:
+            if d.kind == KIND_PAD:
+                if isinstance(d.model, PadCapacitance):
+                    at = side(d.layers[0])
+                    name = f"cpad:{tag}:{', '.join(d.items)}"
+                    self.elements.append(Capacitor(name, at, GROUND, d.model.c_f))
+                    self.lumped.append(LumpedModel("pad", ", ".join(d.items), P.index, (name,), (at,),
+                                                   {"c_f": d.model.c_f}))
+                else:
+                    self.warnings.append(f"net {P.net}, path {P.index}: pad {', '.join(d.items)}: no model "
+                                         "(its capacitance is not counted)")
+            elif d.kind == KIND_VIA_STUB:
+                if not isinstance(d.model, ViaStub):
+                    continue                                   # its warning is the discontinuity's
+                at = side(d.layers[0])
+                st = d.model
+                key = f"{tag}:{', '.join(d.items)}.{d.layers[-1]}"
+                if self.step is not None and st.delay_s < self.step:
+                    name = f"cstub:{key}"
+                    self.elements.append(Capacitor(name, at, GROUND, st.c_f))
+                    self.lumped.append(LumpedModel("via_stub", ", ".join(d.items), P.index, (name,), (at,),
+                                                   {"c_f": st.c_f, "delay_s": st.delay_s,
+                                                    "z0_ohm": st.z0_ohm}))
+                    self.assumptions.append(f"net {P.net}: via {', '.join(d.items)} stub to {d.layers[-1]} "
+                                            f"(delay {st.delay_s:.3g} s < step {self.step:.3g} s): a lumped "
+                                            f"C = tau/Z = {st.c_f:.4g} F")
+                else:
+                    end = self.fresh(f"{tag}.stub")
+                    name = f"stub:{key}"
+                    self.elements.append(TLine(name, at, end, st.z0_ohm, st.delay_s))
+                    self.lumped.append(LumpedModel("via_stub", ", ".join(d.items), P.index, (name,),
+                                                   (at, end), {"z0_ohm": st.z0_ohm, "delay_s": st.delay_s}))
+            elif d.kind == KIND_VIA and not isinstance(d.model, ViaModel):
+                self.warnings.append(f"net {P.net}, path {P.index}: via {', '.join(d.items)}: no model, its "
+                                     "two ends joined (its L and C are not counted)")
+            elif d.kind in (KIND_REFERENCE_CHANGE, KIND_PLANE_SPLIT, KIND_NOTCH):
+                self.warnings.append(f"net {P.net}, path {P.index}: {d.kind.replace('_', ' ')} at "
+                                     f"{', '.join(d.items) or f'{d.start_mm:.3f} mm'}: no model in 0.6 (the "
+                                     "references joined as one ideal 0 V)")
+            elif d.kind == KIND_COPPER:
+                pass                                           # its warning is the discontinuity's
+        return right
+
+    # -------------------------------------------------------------- the whole channel
+    def run(self) -> Tuple[Optional[Circuit], Dict[str, str], Dict[str, str], List[Subcircuit]]:
+        inp = self.inputs
+        gmaps: Dict[int, Dict[int, str]] = {}
+        series_far = {p.pins[1]: p for p in inp.series_parts}
+        for P in inp.paths:
+            if P.parent is not None:
+                start = gmaps.get(P.parent, {}).get(P.attach_node)
+                if start is None:
+                    self.issue(NOT_REACHED, f"net {P.net}, path {P.index}: the node its arm "
+                               f"leaves from is not on path {P.parent}'s circuit", ())
+                    continue
+            elif (P.entry_pin in series_far and series_far[P.entry_pin].element == "R"
+                  and series_far[P.entry_pin].value == 0.0
+                  and series_far[P.entry_pin].pins[0] in self.pin_nodes):
+                start = self.pin_nodes[series_far[P.entry_pin].pins[0]]           # a 0 ohm part: one node
+            else:
+                start = self.node(P.entry_pin)
+            if P.entry_pin is not None:
+                self.pin_nodes.setdefault(P.entry_pin, start)
+            self.path(P, start, gmaps)
+        for p in inp.series_parts:
+            a, b = (self.pin_nodes.get(x) for x in p.pins)
+            if a is None or b is None:
+                self.issue(NOT_REACHED, f"series part {p.ref}: its pads are not both on the "
+                           "circuit", (p.ref,))
+                continue
+            if a == b:
+                self.lumped.append(LumpedModel("part", p.ref, None, (), (a,), {"r_ohm": 0.0}))
+                continue
+            name = f"part:{p.ref}"
+            el = Resistor(name, a, b, p.value) if p.element == "R" else Inductor(name, a, b, p.value)
+            self.elements.append(el)
+            self.lumped.append(LumpedModel("part", p.ref, None, (name,), (a, b),
+                                           {"r_ohm" if p.element == "R" else "l_h": p.value}))
+        rails: Dict[str, str] = {}
+        for p in inp.shunt_parts:
+            a = self.pin_nodes.get(p.pins[0])
+            if a is None:
+                self.issue(NOT_REACHED, f"shunt part {p.ref}: its pad {p.pins[0]} is not on the "
+                           "circuit", (p.ref,))
+                continue
+            b = GROUND
+            if p.rail_v is not None:
+                if p.other_net not in rails:
+                    rails[p.other_net] = self.node(f"rail:{p.other_net}")
+                    src = VoltageSource(f"vrail:{p.other_net}", rails[p.other_net], GROUND, Dc(p.rail_v))
+                    self.elements.append(src)
+                    self.lumped.append(LumpedModel("rail", p.other_net, None, (src.name,),
+                                                   (rails[p.other_net],), {"rail_v": p.rail_v}))
+                b = rails[p.other_net]
+            name = f"part:{p.ref}"
+            cls = {"R": Resistor, "L": Inductor, "C": Capacitor}[p.element]
+            self.elements.append(cls(name, a, b, p.value))
+            key = {"R": "r_ohm", "L": "l_h", "C": "c_f"}[p.element]
+            self.lumped.append(LumpedModel("part", p.ref, None, (name,), (a, b), {key: p.value}))
+        probes: Dict[str, str] = {}
+        balls: Dict[str, str] = {}
+        subs: List[Subcircuit] = []
+        drv = self.pin_nodes.get(inp.driver_pin)
+        if self.ends.driver.pin != inp.driver_pin:
+            self.issue(END_MODEL, f"the driver model is for {self.ends.driver.pin}, the channel's "
+                       f"driver is {inp.driver_pin}", (self.ends.driver.pin,))
+        elif drv is None:
+            self.issue(NOT_REACHED, f"driver {inp.driver_pin} is not on the circuit",
+                       (inp.driver_pin,))
+        else:
+            sub = self._end(self.ends.driver, f"drv.{inp.driver_pin}", drv)
+            if sub is not None:
+                subs.append(sub)
+                probes[inp.driver_pin] = drv
+        models = {e.pin: e for e in self.ends.receivers}
+        for pin in inp.receiver_pins:
+            node = self.pin_nodes.get(pin)
+            if pin not in models:
+                self.issue(END_MODEL, f"receiver {pin} has no model", (pin,))
+            elif node is None:
+                self.issue(NOT_REACHED, f"receiver {pin} is not on the circuit", (pin,))
+            else:
+                sub = self._end(models[pin], f"rx.{pin}", node)
+                if sub is not None:
+                    subs.append(sub)
+                    probes[pin] = die_node(sub)
+                    balls[pin] = node
+        for pin in models:
+            if pin not in inp.receiver_pins:
+                self.issue(END_MODEL, f"a receiver model is given for {pin}, which is not a "
+                           "receiver of the channel", (pin,))
+        for pin in inp.observe_pins:
+            node = self.pin_nodes.get(pin)
+            if node is None:
+                self.issue(NOT_REACHED, f"observe pin {pin} is not on the circuit", (pin,))
+            else:
+                probes.setdefault(pin, node)
+        self._check_pairs()
+        if self.issues:
+            return None, probes, balls, subs
+        try:
+            circuit = assemble(self.nodes, self.elements + subs,
+                               tuple(dict.fromkeys(list(probes.values()) + list(balls.values()))))
+        except CircuitError as err:
+            self.issue(INVALID_CIRCUIT, f"the built circuit is invalid: {err}", ())
+            return None, probes, balls, subs
+        return circuit, probes, balls, subs
+
+    def _end(self, end: ChannelEnd, name: str, node: str) -> Optional[Subcircuit]:
+        try:
+            sub = end.model(name, node)
+        except (ValueError, RuntimeError) as err:
+            self.issue(END_MODEL, f"{end.pin}: its model could not be built ({err})", (end.pin,))
+            return None
+        if not isinstance(sub, Subcircuit) or tuple(sub.ports) != (node,):
+            self.issue(END_MODEL, f"{end.pin}: its model must be a Subcircuit with the one port "
+                       f"{node!r}", (end.pin,))
+            return None
+        return sub
+
+    def _check_pairs(self):
+        seen: Dict[frozenset, str] = {}
+        for e in self.elements:
+            if isinstance(e, TLine):
+                key = frozenset((e.p1, e.p2))
+                if key in seen:
+                    self.issue(COUNTED_TWICE, f"lines {seen[key]} and {e.name} join the same "
+                               "nodes (the engine refuses two lines between one node pair)",
+                               (seen[key], e.name))
+                seen[key] = e.name
+
+
+def build_channel(inputs: ChannelInputs, *, ends: ChannelEnds, step_s: Optional[float] = None,
+                  copper_temp_c: float = 20.0, waveform_error_pct_of_swing: float = 1.0) -> BuiltChannel:
+    """The channel ``inputs`` (:func:`channel_inputs`) as a circuit with the driver and receivers of
+    ``ends``. ``step_s`` None: every section a line (step (1) of the module docstring); a step h0 (s):
+    the short-section rule applied at h0, with ``ends.rise_s`` as t_r (step (3)), the step to start from
+    returned in ``step_s``. ``copper_temp_c``: the copper temperature for R_dc (°C);
+    ``waveform_error_pct_of_swing``: the waveform target (A3), ε = it / 100. Channel problems are issues
+    of the result (``circuit`` None), never exceptions; :class:`BuildError` for unusable arguments."""
+    target = waveform_error_pct_of_swing
+    if not (isinstance(target, (int, float)) and math.isfinite(target) and target > 0):
+        raise BuildError(f"waveform_error_pct_of_swing must be > 0, not {waveform_error_pct_of_swing!r}")
+    if not (isinstance(copper_temp_c, (int, float)) and math.isfinite(copper_temp_c)):
+        raise BuildError(f"copper_temp_c must be a finite temperature, not {copper_temp_c!r}")
+    if step_s is not None:
+        if not (isinstance(step_s, (int, float)) and math.isfinite(step_s) and step_s > 0):
+            raise BuildError(f"step_s must be > 0, not {step_s!r}")
+        r = ends.rise_s
+        if r is None or not (math.isfinite(r) and r > 0):
+            raise BuildError("ends.rise_s (the driver's 0-100 % edge, > 0) is needed with a step")
+    eps = waveform_error_pct_of_swing / 100.0
+    if inputs.blocked:
+        return BuiltChannel(None, {}, {}, {}, (), (), None, None, None, ends.rise_s, eps, 0.0, (),
+                            tuple(inputs.assumptions), tuple(inputs.warnings), tuple(inputs.issues))
+    b = _Builder(inputs, ends, None if step_s is None else float(step_s), float(copper_temp_c), eps)
+    circuit, probes, balls, subs = b.run()
+    lines = [e for e in b.elements if isinstance(e, TLine)]
+    shortest = min(lines, key=lambda e: (e.delay_s, e.name)) if lines else None
+    step = None
+    if step_s is not None:
+        step = min([float(step_s)] + [e.delay_s for e in lines])
+    total = math.fsum(b.bounds)
+    warnings = list(inputs.warnings) + list(b.warnings)
+    if total > MERGE_SHARE * eps:
+        half_pct = 100 * MERGE_SHARE * eps
+        warnings.append(f"the merged and dropped short sections' bounds add up to {100 * total:.3g} % of the "
+                        f"swing, above half the waveform target ({half_pct:.3g} %); each alone is within it")
+    seen = set()
+    extra: List[str] = []
+    for P in inputs.paths:
+        for text in list(P.extraction.assumptions) + list(P.discontinuities.assumptions):
+            if text not in seen:
+                seen.add(text)
+                extra.append(text)
+        for w in list(P.extraction.warnings) + list(P.discontinuities.warnings):
+            warnings.append(f"net {P.net}, path {P.index}: {w}")
+    region_mm = math.fsum(r.length_mm for P in inputs.paths for r in P.extraction.sections.regions)
+    own = list(ASSUMPTIONS) + [
+        f"R_dc at {copper_temp_c:g} degC: rho = {b.rho:.6g} ohm m (the stackup's resistivity and temperature "
+        "coefficient)",
+        f"track over regions (pads, vias, branches): {region_mm:.4g} mm in all, as their lumped models"]
+    if step_s is not None:
+        own.append(f"short sections at the step {float(step_s):.4g} s, t_r {ends.rise_s:.4g} s, eps {eps:g}: "
+                   "merged when |G| x 2 tau/t_r <= eps/2 (ruling Q13 (a)), else kept as lines (the step "
+                   "their delay); with no other line on the path, an open stub's line is a lumped C = tau/Z "
+                   "and another is dropped when 3 tau/t_r <= eps/2; via stubs shorter than the step are "
+                   "lumped C = tau/Z")
+    for s in subs:
+        own += [f"{s.name} ({s.kind}): {a}" for a in s.assumptions]
+        warnings += [f"{s.name} ({s.kind}): {w}" for w in s.warnings]
+    assumptions = tuple(dict.fromkeys(own + list(inputs.assumptions) + b.assumptions + extra))
+    return BuiltChannel(circuit, probes, balls, dict(b.pin_nodes), tuple(b.sections), tuple(b.lumped),
+                        step if circuit is not None else None,
+                        None if shortest is None else shortest.delay_s,
+                        None if shortest is None else shortest.name, ends.rise_s, eps, 100.0 * total,
+                        tuple(subs), assumptions, tuple(dict.fromkeys(warnings)), tuple(b.issues))
+
+
+__all__ = [
+    "ASSUMPTIONS", "BuildError", "BuildIssue", "BuiltChannel", "ChannelEnd", "ChannelEnds", "ChannelInputs",
+    "DROPPED", "HOWS", "ISSUE_KINDS", "LINE", "LUMPED_C", "LumpedModel", "MERGED", "PartInputs", "PathInputs",
+    "SectionModel", "build_channel", "channel_inputs", "die_node", "lossy_line", "n_subsections",
+    "reflection_bound",
+]
+
