@@ -70,10 +70,14 @@ Electrically short pieces (``t_r_s`` given, Q13 of the SI plan's part 2). A non-
 Task 1.4 whose delay τ (its middle cut's delay per metre × its length) gives 2τ/t_r ≤ ε/2 (ε the
 waveform error budget as a fraction of the swing) reflects at most ε/2 of the swing whatever its
 impedance (the peak first-order reflection |Γ|·2τ/t_r of a linear ramp of 0-100 % time t_r, with
-|Γ| ≤ 1): its impedance does not need the extraction target. It is extracted at its middle cut only,
-not subdivided, and flagged (``electrically_short``) with that cut's estimate; its variation along it
-is not measured, so it is never within the target. Task 2.1 merges such pieces into a neighbour.
-Without ``t_r_s`` nothing changes.
+|Γ| ≤ 1): its impedance does not need the extraction target. A maximal run of adjacent such pieces
+must also meet the bound as a whole, with the sum of their delays (their reflections can add
+coherently: the worst case); otherwise its pieces are subdivided as without ``t_r_s`` (an issue says
+so). A short piece is extracted at its middle cut only, not subdivided, and flagged
+(``electrically_short``) with that cut's estimate; its variation along it is not measured, so it is
+never within the target. Task 2.1 merges such pieces into a neighbour. ``t_r_s`` is the 0-100 % ramp
+time: a measured 20-80 % or 10-90 % time converts with :func:`ramp_time_0_100_s`. Without ``t_r_s``
+nothing changes.
 """
 
 from __future__ import annotations
@@ -171,6 +175,7 @@ NOT_EXTRACTED = "not_extracted"
 NO_REFERENCE = "no_reference"
 WEAK_REFERENCE = "weak_reference"
 ELECTRICALLY_SHORT = "electrically_short"
+SHORT_RUN_OVER_BOUND = "short_run_over_bound"
 
 #: The disk cache's bound (bytes). It only saves time, so it must not grow without limit in the user's
 #: cache dir: an entry is about 8 kB (7.7-8.4 kB measured on the synthetic boards' cuts), so 256 MiB
@@ -181,6 +186,8 @@ CACHE_PRUNE_FRACTION = 0.8
 #: The waveform error budget (% of the swing) of the electrically-short rule, the project's default
 #: (spec options ``waveform_error_pct_of_swing``).
 DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING = 1.0
+#: A linear ramp's 20-80 % and 10-90 % times as fractions of its 0-100 % time.
+RAMP_FRACTIONS = {"20-80": 0.6, "10-90": 0.8, "0-100": 1.0}
 _CACHE_DIR_NAME = re.compile(r"[0-9a-f]{2}")
 _CACHE_FILE_NAME = re.compile(r"[0-9a-f]{64}\.json")
 
@@ -1138,6 +1145,32 @@ def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Option
     return [tuple(r) for r in rows]                     # type: ignore[misc]
 
 
+def ramp_time_0_100_s(measured_s: float, levels: str = "20-80") -> float:
+    """The 0-100 % ramp time (s) that :func:`extract_channel`'s ``t_r_s`` takes, from an edge time measured
+    between ``levels`` ("20-80", the IBIS [Ramp] dt; "10-90"; "0-100"), for a linear ramp: the 20-80 %
+    time is 0.6 and the 10-90 % time 0.8 of the 0-100 % time."""
+    if levels not in RAMP_FRACTIONS:
+        raise ValueError(f"levels must be one of {', '.join(RAMP_FRACTIONS)}, not {levels!r}")
+    if not (math.isfinite(measured_s) and measured_s > 0):
+        raise ValueError(f"measured_s must be a positive time in seconds, not {measured_s!r}")
+    return measured_s / RAMP_FRACTIONS[levels]
+
+
+def _short_runs(pieces: Sequence[Tuple[int, _Piece]]) -> List[List[Tuple[int, _Piece]]]:
+    """Maximal runs of adjacent (touching along the track) electrically short pieces, from (section
+    index, piece) in path order."""
+    runs: List[List[Tuple[int, _Piece]]] = []
+    cur: List[Tuple[int, _Piece]] = []
+    for k, p in pieces:
+        if p.electrically_short and cur and abs(p.start_mm - cur[-1][1].end_mm) <= GRID_MM:
+            cur.append((k, p))
+            continue
+        if cur:
+            runs.append(cur)
+        cur = [(k, p)] if p.electrically_short else []
+    return runs + ([cur] if cur else [])
+
+
 def _reflection_bound(length_mm: float, e: Optional[CutExtraction], t_r_s: float) -> Optional[float]:
     """2τ/t_r of a piece, τ its middle cut's delay per metre × its length (|Γ| ≤ 1 bounds its reflection,
     as a fraction of the swing, by this); None when the cut has no delay (no reference)."""
@@ -1269,10 +1302,10 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
     per section the coupling window grown per spec A9, non-uniform pieces split to the error target,
     every distinct cut extracted once with error control, through ``cache`` (None: the default cache);
     ``workers`` > 1 extracts the uncached cuts and solves the coupling probes in that many processes
-    (the results are the same, bit for bit). ``t_r_s``: the edge's 0-100 % ramp time (s; a 20-80 %
-    time is shorter, so conservative); given, electrically short pieces take one cut and no subdivision
-    (module docstring), ``waveform_error_pct_of_swing`` being the budget ε (% of the swing). See the
-    module docstring for every rule."""
+    (the results are the same, bit for bit). ``t_r_s``: the edge's 0-100 % ramp time (s; convert a
+    measured 20-80 % or 10-90 % time with :func:`ramp_time_0_100_s`); given, electrically short pieces
+    take one cut and no subdivision (module docstring), ``waveform_error_pct_of_swing`` being the budget
+    ε (% of the swing). See the module docstring for every rule."""
     if not (isinstance(workers, int) and workers >= 1):
         raise ValueError(f"workers must be an int >= 1, not {workers!r}")
     if t_r_s is not None and not (math.isfinite(t_r_s) and t_r_s > 0):
@@ -1343,6 +1376,20 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                 if not p.uniform:
                     bound = _reflection_bound(p.end_mm - p.start_mm, batch.get(p.cut), t_r_s)
                     p.electrically_short = bound is not None and bound <= short_limit
+        # a run of adjacent short pieces must meet the bound as a whole (coherent reflections, worst case)
+        for run in _short_runs([(s.index, p) for s, _, g, _ in grown for p in g.pieces]):
+            total = math.fsum(_reflection_bound(p.end_mm - p.start_mm, batch.get(p.cut), t_r_s)  # type: ignore
+                              for _, p in run)
+            if total > short_limit:
+                for _, p in run:
+                    p.electrically_short = False
+                sections = sorted({k for k, _ in run})
+                issues.append(ExtractIssue(
+                    SHORT_RUN_OVER_BOUND, f"section(s) {', '.join(map(str, sections))}: {len(run)} adjacent "
+                    f"pieces of {_spans([p for _, p in run])}, each electrically short alone, reflect up to "
+                    f"{100 * total:.2g} % of the swing together (2Στ/t_r, coherent, |Γ| ≤ 1), above half the "
+                    f"{waveform_error_pct_of_swing:g} % budget: subdivided as without an edge time",
+                    section=sections[0]))
         batch.run([c for _, _, g, _ in grown for p in g.pieces if not (p.uniform or p.electrically_short)
                    for c in (p.cut_start, p.cut_end)])
     final: List[List[_Piece]] = [list(g.pieces) for _, _, g, _ in grown]
@@ -1455,13 +1502,14 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     if t_r_s is not None:
         assumptions.append(
             f"electrically short pieces (Q13's merge bound): edge t_r = {t_r_s * 1e12:g} ps (its 0-100 % "
-            "ramp time; a 20-80 % time is shorter, so conservative), "
+            "ramp time; a measured 20-80 % or 10-90 % time converts with ramp_time_0_100_s), "
             f"ε = {waveform_error_pct_of_swing:g} % of the swing; a non-uniform piece of Task 1.4 whose "
             "delay τ (its middle cut's delay per metre × its length) gives 2τ/t_r ≤ ε/2 reflects at most ε/2 "
             "of the swing whatever its impedance (|Γ| ≤ 1): one cut at its middle, no subdivision, its "
-            "estimate the cut's and its variation along it not measured (not within the target); each piece "
-            "is judged alone (adjacent short pieces are not summed); Task 2.1 merges such pieces into a "
-            "neighbour")
+            "estimate the cut's and its variation along it not measured (not within the target); a maximal "
+            "run of adjacent short pieces must meet the bound with the sum of their delays too (coherent "
+            "reflections, worst case), else its pieces are subdivided as without an edge time; Task 2.1 "
+            "merges short pieces into a neighbour")
     return ChannelExtraction(
         net=base.net, sections=base, segments=tuple(segments), regions=base.regions, cuts=dict(extracted),
         issues=tuple(issues), assumptions=tuple(assumptions), warnings=tuple(warnings),
