@@ -111,6 +111,7 @@ this module (either import order works: each module is complete when the other n
 
 from __future__ import annotations
 
+import math
 from typing import List, Tuple
 
 import numpy as np
@@ -170,17 +171,29 @@ class History:
         the DC state) the first value holds; up to ``late_tol_s`` after the last one the last holds."""
         ts = self.times()
         n = self.count
-        if np.any(q > ts[-1] + late_tol_s):
+        # (task 2.2: fewer NumPy calls, the same values) "any q above" is "the largest q above"; the
+        # former clips are maxima: searchsorted(side="right") − 1 is at most n − 1, and a fraction is
+        # at most 1 (ts[lo] <= q < ts[hi] when span > 0, and rounding is monotonic), below 0 only for
+        # a query before the first sample (then 0, as the clip gave)
+        if q.max(initial=-np.inf) > ts[-1] + late_tol_s:
             raise RuntimeError(f"internal error: a line's history was asked for t = {q.max():.17g} s, "
                                f"after its last sample at {ts[-1]:.17g} s (delay < step?)")
-        if ts[0] > 0.0 and np.any(q < ts[0]):
+        if ts[0] > 0.0 and q.min(initial=np.inf) < ts[0]:
             raise RuntimeError(f"internal error: a line's history was asked for t = {q.min():.17g} s, "
                                f"before its oldest sample kept at {ts[0]:.17g} s")
-        lo = np.clip(np.searchsorted(ts, q, side="right") - 1, 0, n - 1)
-        hi = np.minimum(lo + 1, n - 1)
-        span = ts[hi] - ts[lo]
-        frac = np.divide(q - ts[lo], span, out=np.zeros(q.shape), where=span > 0.0)
-        return lo, hi, np.clip(frac, 0.0, 1.0)
+        lo = ts.searchsorted(q, side="right")
+        lo -= 1
+        np.maximum(lo, 0, out=lo)
+        hi = lo + 1
+        np.minimum(hi, n - 1, out=hi)
+        t_lo = ts[lo]
+        span = ts[hi] - t_lo
+        if span.all():                                      # every span > 0 (times increase): no guard
+            frac = q - t_lo
+            frac /= span
+        else:
+            frac = np.divide(q - t_lo, span, out=np.zeros(q.shape), where=span > 0.0)
+        return lo, hi, np.maximum(frac, 0.0, out=frac)
 
     def interpolate(self, q: np.ndarray, cols: np.ndarray, late_tol_s: float) -> np.ndarray:
         """The value of column ``cols[j]`` at time ``q[j]``, for every j: linear interpolation between
@@ -219,6 +232,15 @@ class TLineDevice(Device):
         self.w1_cols, self.w2_cols = np.arange(n), n + np.arange(n)
         self.h = None
         self.history = None
+        # per-step arrays built once (task 2.2): the queries of both ports, the wave columns they
+        # read, the port voltages' unknowns (ground read as unknown 0, then set to 0 V)
+        self._td2 = np.concatenate([self.td, self.td])
+        self._cols2 = np.concatenate([self.w2_cols, self.w1_cols])
+        ports = np.concatenate([self.i1, self.i2])
+        self._v_idx = np.where(ports >= 0, ports, 0)
+        self._v_gnd = np.flatnonzero(ports < 0)
+        self._z02 = np.concatenate([self.z0, self.z0])
+        self._td_max = float(self.td.max()) if n else 0.0
 
     def prepare(self, step_s):
         short = [f"{e.name!r} (delay_s {e.delay_s:.6g} s)" for e in self.elements if e.delay_s < step_s]
@@ -252,18 +274,29 @@ class TLineDevice(Device):
     def dc_paths(self):
         return [DcPath(e.name, e.p1, e.p2, True) for e in self.elements]
 
+    def branch_names(self):
+        return [f"i1({e.name})" for e in self.elements] + [f"i2({e.name})" for e in self.elements]
+
+    def wave_columns(self):
+        """w1 (at p1) of every line, then w2 (at p2): the other port reads each Td later."""
+        names = ([f"{e.name} at {e.p1}" for e in self.elements]
+                 + [f"{e.name} at {e.p2}" for e in self.elements])
+        return names, self._td2
+
+    def last_wave(self):
+        return self.history.values()[-1]
+
     def rhs(self, b, t_s, kind):
-        q = t_s - self.td
-        tol = QUERY_TOL * self.h + 4.0 * float(np.spacing(abs(t_s)))
+        tol = QUERY_TOL * self.h + 4.0 * math.ulp(abs(t_s))    # math.ulp is np.spacing for t >= 0
         # E1(t) = w2(t − Td) into the rows k1, E2(t) = w1(t − Td) into k2 (k = k1 then k2)
-        b[self.k] += self.history.interpolate(np.concatenate([q, q]),
-                                              np.concatenate([self.w2_cols, self.w1_cols]), tol)
+        b[self.k] += self.history.interpolate(t_s - self._td2, self._cols2, tol)
 
     def commit(self, x, t_s, on_grid):
-        v1 = np.where(self.i1 >= 0, x[self.i1], 0.0)                         # ground (−1) is 0 V
-        v2 = np.where(self.i2 >= 0, x[self.i2], 0.0)
-        w = np.concatenate([v1 + self.z0 * x[self.k1], v2 + self.z0 * x[self.k2]])
-        self.history.append(t_s, w, t_s - float(self.td.max()))
+        v = x[self._v_idx]                                  # v1 then v2; ground (−1) is 0 V
+        if self._v_gnd.size:
+            v[self._v_gnd] = 0.0
+        v += self._z02 * x[self.k]                          # w = v + Z0·i, per port
+        self.history.append(t_s, v, t_s - self._td_max)
 
     def assumptions(self) -> List[str]:
         names = [e.name for e in self.elements]
