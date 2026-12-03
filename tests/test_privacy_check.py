@@ -105,7 +105,7 @@ def run_cli(repo: Path, *args: str, env=None):
                                   "in /private/tmp/agent-1/-" + "Users" + "-zorblax-Desktop-x",
                                   "see .agent/projects/-" + "home" + "-quuxine-work",
                                   "at /mnt/c/" + "Users" + "/zorblax/x", "cd ~" + "zorblax" + "/x",
-                                  "in ~" + "/Documents/Tool/IBIS", "~" + "/Downloads/acme-files/x"])
+                                  "in ~" + "/Documents/snarfle-notes/x", "~" + "/Downloads/acme-files/x"])
 def test_a_home_path_is_found(repo, text):
     commit(repo, {"a.txt": f"x\n{text}\n"})
     hits = pc.check(str(repo), "base")
