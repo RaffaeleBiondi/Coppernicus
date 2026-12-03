@@ -30,8 +30,8 @@ HEADER = """\
 [Source]     invented for the tests
 [Notes]      free text
              goes on here | with a comment
-[Disclaimer] none
-[Copyright]  nobody
+[Disclaimer] synthetic test file
+[Copyright]  synthetic
 """
 
 COMPONENT = """\

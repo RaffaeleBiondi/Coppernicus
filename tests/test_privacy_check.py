@@ -37,9 +37,14 @@ DISCLAIMER = "[Disc" + "laimer] Acme Widgets makes no warranty"
 DENY_WORD = "frobnicatorium"
 
 
-def git(repo: Path, *args: str) -> str:
-    env = {**os.environ, "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
-           "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.com"}
+AUTHOR = "1234+tester" + "@" + "users.noreply.github.com"
+
+
+def git(repo: Path, *args: str, author: str = "") -> str:
+    env = {**os.environ, "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": AUTHOR,
+           "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": AUTHOR}
+    if author:
+        env.update(GIT_AUTHOR_EMAIL=author, GIT_COMMITTER_EMAIL=author)
     done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env,
                           check=True)
     return done.stdout.strip()
@@ -91,12 +96,41 @@ def test_a_home_path_is_found(repo, text):
     assert kinds(hits) == ["home path"] and hits[0].where.endswith("a.txt:2")
 
 
-@pytest.mark.parametrize("text", ["/" + "Users" + "/<name>/x", "/" + "home" + "/runner/work",
+@pytest.mark.parametrize("text", ["see ~/Library/Caches and ~/.cache/x", "in ~/Documents/Tool/IBIS",
+                                  "~/.config/app", "/" + "Users" + "/<name>/x", "/" + "home" + "/runner/work",
                                   "C:" + "\\" + "Users" + "\\Public", "/" + "Users" + "/you/x",
                                   "see ~ and ~/ alone", "a/b/c", "/usr/local/bin"])
 def test_placeholders_and_system_paths_are_not_hits(repo, text):
     commit(repo, {"a.txt": text + "\n"})
     assert pc.check(str(repo), "base") == []
+
+
+def test_a_tilde_path_to_another_folder_is_still_found(repo):
+    commit(repo, {"a.txt": "~" + "/Desktop/acme-files/x\n"})
+    assert kinds(pc.check(str(repo), "base")) == ["home path"]
+
+
+def test_author_and_committer_addresses_pass_only_when_github_noreply(repo):
+    assert pc.check(str(repo), "base") == []
+    (repo / "a.txt").write_text("x\n")
+    git(repo, "add", "-A")
+    env_commit = subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-m", "m"], capture_output=True, text=True,
+        env={**os.environ, "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": MAIL,
+             "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "x" + "@" + "corp-mail.test.org"})
+    assert env_commit.returncode == 0
+    hits = pc.check(str(repo), "base")
+    assert sorted(h.detail for h in hits) == ["author", "committer"] and kinds(hits) == ["e-mail"]
+    assert "acme" not in repr(hits) and "corp-mail" not in repr(hits)
+
+
+def test_a_denylist_word_in_an_author_address_is_found_by_number(repo, tmp_path):
+    deny = pc.load_denylist(_denylist(tmp_path, DENY_WORD))
+    commit(repo, {"a.txt": "x\n"})
+    git(repo, "commit", "-q", "--amend", "--no-edit", "--reset-author",
+        author="p@" + DENY_WORD + ".org")
+    hits = pc.check(str(repo), "base", denylist=deny)
+    assert any(h.kind == "deny-list" and "author" in h.where for h in hits) and DENY_WORD not in repr(hits)
 
 
 def test_an_ibis_file_outside_the_synthetic_folders_is_found(repo):
