@@ -13,12 +13,17 @@ Generic classes, built in (they hold no private word):
 
 * ``home path``: an absolute home folder of macOS (``/Users/NAME``), Linux (``/home/NAME``) or
   Windows (``C:\\Users\\NAME``), and a tilde path (``~/NAME``). A few placeholder names
-  (``runner``, ``user``, ``you``, ``NAME``...) and the Windows shared folders are not hits.
+  (``runner``, ``user``, ``you``, ``NAME``...) and the Windows shared folders are not hits; nor
+  is a tilde path into an OS-standard folder (``~/Library``, ``~/Documents``, ``~/Downloads``,
+  ``~/.cache``, ``~/.config``, ``~/.local``), which names no user.
 * ``ibis file``: a new ``.ibs``, ``.pkg`` or ``.ebd`` file outside the synthetic folders
   (:data:`SYNTHETIC_DIRS`) and the ``--allow`` globs: vendor IBIS models are not ours to publish.
 * ``ibis notice``: a line starting ``[Copyright]`` or ``[Disclaimer]`` that does not call itself
   synthetic: a vendor's notice, as our synthetic files carry theirs.
-* ``e-mail``: an address other than a ``noreply`` one or one of the reserved example domains.
+* ``e-mail``: an address other than a ``noreply`` one or one of the reserved example domains,
+  in added lines and messages; and the author and committer address of every commit, where only
+  GitHub noreply addresses (``...@users.noreply.github.com``) pass (reported as ``author`` or
+  ``committer``, never printing the address).
 * ``private key``: a PEM private-key header.
 * ``data file``: a binary file, or one over ``--max-kb`` (default 256), added or changed under
   ``tests/data``: test data are small and generated.
@@ -60,6 +65,8 @@ _PLACEHOLDER_USERS = {"runner", "user", "username", "name", "you", "yourname", "
 _HOME_UNIX = re.compile(r"(?<![\w.~-])/(?:Users|home)/([A-Za-z0-9_][A-Za-z0-9._-]*)")
 _HOME_WIN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]+Users[\\/]+([A-Za-z0-9_][A-Za-z0-9._-]*)",
                        re.IGNORECASE)
+# First folders of a home directory that every OS makes: a tilde path into them names no user.
+_OS_HOME_FOLDERS = {"library", "documents", "downloads", ".cache", ".config", ".local", "appdata"}
 _HOME_TILDE = re.compile(r"(?<![\w.~$])~/([A-Za-z0-9_.][A-Za-z0-9._-]*)")
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 _RESERVED_DOMAINS = ("example.com", "example.net", "example.org")
@@ -120,7 +127,8 @@ def generic_hits(text: str) -> List[str]:
     out: List[str] = []
     if any(m.group(1).strip().lower() not in _PLACEHOLDER_USERS
            for rx in (_HOME_UNIX, _HOME_WIN) for m in rx.finditer(text)) or any(
-            m.group(1).lower() not in _PLACEHOLDER_USERS for m in _HOME_TILDE.finditer(text)):
+            m.group(1).lower() not in _PLACEHOLDER_USERS | _OS_HOME_FOLDERS
+            for m in _HOME_TILDE.finditer(text)):
         out.append("home path")
     if any(not _email_ok(m.group(0)) for m in _EMAIL.finditer(text)):
         out.append("e-mail")
@@ -248,6 +256,13 @@ def check(repo: str, base: str, head: str = "HEAD", denylist: Optional[Sequence]
             where = f"{short} message line {i}"
             hits += [Hit(k, where, "") for k in generic_hits(line)]
             hits += [Hit("deny-list", where, f"pattern #{n}") for n in deny_hits(line)]
+        who = _git(repo, "show", "-s", "--format=%ae%n%ce", sha).split("\n")
+        for role, address in zip(("author", "committer"), who):
+            address = address.strip()
+            if not address.lower().endswith("@users.noreply.github.com") and not address.lower() \
+                    .endswith(".noreply.github.com"):
+                hits.append(Hit("e-mail", f"{short} {role}", role))
+            hits += [Hit("deny-list", f"{short} {role}", f"pattern #{n}") for n in deny_hits(address)]
         files, added = _commit_diff(repo, sha)
 
         def name_of(f: _File) -> str:
