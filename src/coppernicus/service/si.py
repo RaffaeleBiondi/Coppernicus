@@ -10,22 +10,31 @@ key name, or raising :class:`ServiceError` (``code``, ``message``, ``hint``):
 * :func:`si_extract_estimate`: what an extraction would cost: per channel its legs, the distinct
   cuts at the default window and how many are cached already;
 * :func:`si_extract`: Task 1.5's line constants and Task 1.6b's discontinuities of each channel,
-  the accuracy verdict (:mod:`coppernicus.signal_integrity`), the summary JSON, a CSV and a Z
-  profile PNG per channel.
+  each section's Z0 judged against the channel's limits and the extraction's accuracy
+  (:mod:`coppernicus.signal_integrity`), the summary JSON, a CSV and a Z profile PNG per channel.
 
-Method (owner rulings of Task 1.8):
+Method (owner rulings of Task 1.8 and of its fix round):
 
-* Nothing is classified silently (ruling 3): the reference nets are the channel's confirmed
-  entries. Before anything is solved, every channel asked for is checked and one error names every
-  blocker of every channel: an unconfirmed reference net (one confirmed on another layer is listed
-  as not used for that layer's verdict, not a blocker: the engine takes a net given on any layer as
-  reference copper wherever it lies), no confirmed reference at all, a series part on the channel
-  whose value is not confirmed or not entered (``si_not_confirmed``); a pin, part, net or layer the
-  channel cannot have (``si_channel_invalid``); the proposal's errors and ambiguities (broken
-  copper, a duplicate reference, a parallel path: ``si_channel_blocked``; an unparseable or bead
-  Value is settled by the confirmed value). Unconfirmed driver, receivers and shunt parts are
-  warnings: the driver and receivers only say where the routes start and end, shunt parts are not
-  used by the extraction.
+* Nothing is classified silently: the reference nets are the channel's confirmed entries. Before
+  anything is solved, every channel asked for is checked; a channel with a blocker is not extracted
+  (it blocks only itself: its entry in the document gives its code, every blocker in the message,
+  and the hint) and the others run; when every channel is blocked, one error names every blocker of
+  every channel and nothing runs. Blockers: an unconfirmed reference net on a copper layer the
+  channel uses (the proposal finds that net's copper there within the window of the channel's
+  copper; the message names the layer; on a layer the channel does not use it is a warning), no
+  confirmed reference at all, a series part on the channel whose value is not confirmed or not
+  entered (``si_not_confirmed``); a pin, part, net or layer the channel cannot have
+  (``si_channel_invalid``); the proposal's errors and ambiguities (broken copper, a duplicate
+  reference, a parallel path: ``si_channel_blocked``; an unparseable or bead Value is settled by the
+  confirmed value). Unconfirmed driver, receivers and shunt parts are warnings: the driver and
+  receivers only say where the routes start and end, shunt parts are not used by the extraction.
+* Verdicts: each section's Z0 with its estimate band against the channel's ``limits:
+  {z0_min_ohm, z0_max_ohm}``; short stretches (under 0.1 mm, or flagged electrically short by the
+  extractor) listed and never judged; an accuracy shortfall never a fail; without a Z0 limit nothing
+  judged (:mod:`coppernicus.signal_integrity`).
+* Edge time: ``si_extract``'s ``t_r_s`` reaches the extractor with ``si.options.
+  waveform_error_pct_of_swing`` (its electrically-short rule); the CLI passes none in M1 (no edge is
+  known before a driver model, M2).
 * The channel's copper is cut into legs: per net, the shortest copper path from the pin it is
   entered by (the driver, or a series part's pin) to each pin it is left by (a receiver, or the
   next series part's pin), split where these paths part (a branch point) or where one ends inside
@@ -126,12 +135,20 @@ PRIORITY = (E.SI_CHANNEL_INVALID, E.SI_CHANNEL_BLOCKED, E.SI_NOT_CONFIRMED)
 
 ASSUMPTIONS = (
     "Reference nets: only the channel's confirmed entries (A9); a net confirmed on any layer is reference "
-    "copper wherever it lies in a cut (Task 1.4).",
+    "copper wherever it lies in a cut (Task 1.4); an unconfirmed entry on a layer the channel uses blocks "
+    "the channel.",
     "Legs: per net the shortest copper path from the pin the channel enters it by to each pin it leaves "
     "it by, split at branch points; each leg is extracted once. A route is its legs end to end, a series "
     "part a zero-length marker between two (its length and parasitics are not in the line).",
-    "Accuracy: only the extraction's estimated error is judged, against si.options.extraction_error_pct, "
-    "length-weighted; short stretches at the subdivision limit are listed, not failures.",
+    "Z0 verdict: each section's Z0 with its estimated extraction error, the band Z0 x (1 +- estimate/100), "
+    "against the channel's z0_min_ohm / z0_max_ohm: inside passes, outside fails, across a limit or "
+    "without a reliable estimate not judged. The estimate is not a guaranteed bound (validated at 0.648 x "
+    "the true error or more on 9 LordOfTheOhms cuts, Task 0.3b); without a Z0 limit nothing is judged.",
+    "Short stretches: a section under 0.1 mm (about 0.6 ps at an effective permittivity of about 3, "
+    "electrically short for edges of 100 ps and slower) or flagged electrically short by the extractor is "
+    "listed with its length and estimate and never judged.",
+    "Accuracy: each section's estimate against si.options.extraction_error_pct, length-weighted (the "
+    "extractor's accuracy() of each leg); reported, never a fail.",
 )
 
 
@@ -244,6 +261,7 @@ class _Plan:
     routes: List[SiRoute] = field(default_factory=list)
     issues: List[Dict[str, Any]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    z0: Tuple[Optional[float], Optional[float]] = (None, None)
 
 
 def _split_pin(text: str) -> Tuple[str, str]:
@@ -327,32 +345,51 @@ def _net_legs(g: NetGraph, entry: str, exits: Sequence[str]) -> Tuple[int, Dict[
 
 
 def _check_references(ch: SiChannel, layer_names: Sequence[str], board_nets: set,
-                      bad: Callable[[str, str], None], warnings: List[str]):
-    conf, unconf = ch.confirmed_reference_nets(), ch.unconfirmed_reference_nets()
+                      bad: Callable[[str, str], None]):
+    """The checks that need no proposal: layers of the board, a confirmed reference at all, the
+    confirmed nets on the board. Returns the confirmed reference nets."""
+    conf = ch.confirmed_reference_nets()
     if isinstance(conf, dict):
         for layer in conf:
             if layer not in layer_names:
                 bad(E.SI_CHANNEL_INVALID, f"reference_nets names {layer}, not a copper layer of the board "
                     f"({', '.join(layer_names)})")
         every = {n for v in conf.values() for n in v}
-        for layer, nets in unconf.items():
-            for n in nets:
-                if n in every:
-                    warnings.append(f"reference net {n} on {layer} is not confirmed: not used for this "
-                                    "layer's reference verdict (being confirmed on another layer it is "
-                                    "reference copper wherever it lies)")
-                else:
-                    bad(E.SI_NOT_CONFIRMED, f"reference net {n} on {layer} is not confirmed")
     else:
         every = set(conf)
-        for n in unconf:
-            if n not in every:
-                bad(E.SI_NOT_CONFIRMED, f"reference net {n} is not confirmed")
     if not every:
         bad(E.SI_NOT_CONFIRMED, "no confirmed reference net")
     for n in sorted(every - board_nets):
         bad(E.SI_CHANNEL_INVALID, f"reference net {n} is not on the board")
     return conf
+
+
+def _check_reference_use(ch: SiChannel, prop: CH.ChannelProposal, bad: Callable[[str, str], None],
+                         warnings: List[str]) -> None:
+    """An unconfirmed reference net on a layer the channel uses blocks the channel, naming the
+    layer; elsewhere it is a warning. A layer is used when the proposal finds that net's copper on it
+    within the window of the channel's copper (``overlap_length_mm`` > 0)."""
+    overlap = {(r.layer, n.net): n.overlap_length_mm for r in prop.references for n in r.nets
+               if n.overlap_length_mm > 0}
+    unconf = ch.unconfirmed_reference_nets()
+    if isinstance(unconf, dict):
+        pairs = [(n, layer) for layer, nets in unconf.items() for n in nets]
+    else:                                  # one list for every layer: each layer its copper is on
+        pairs = []
+        for n in unconf:
+            pairs += [(n, lay) for lay in sorted(lay for lay, net in overlap if net == n)] or [(n, None)]
+    for n, layer in pairs:
+        used = overlap.get((layer, n))
+        if used:
+            bad(E.SI_NOT_CONFIRMED, f"reference net {n} on {layer} is not confirmed and the channel runs "
+                f"within its window there ({used:.4g} mm of the channel's centre-lines): confirm it on "
+                f"{layer} or take it off")
+        elif layer is not None:
+            warnings.append(f"reference net {n} on {layer} is not confirmed; not used: no copper of it on "
+                            f"{layer} within the window of the channel's copper")
+        else:
+            warnings.append(f"reference net {n} is not confirmed; not used: no copper of it within the "
+                            "window of the channel's copper on any layer")
 
 
 def _plan(board, ch: SiChannel, window_mm: Optional[float]) -> Tuple[Optional[_Plan], List[Tuple[str, str]]]:
@@ -364,7 +401,7 @@ def _plan(board, ch: SiChannel, window_mm: Optional[float]) -> Tuple[Optional[_P
         problems.append((code, text))
     layer_names = [lay.name for lay in board.layers()]
     board_nets = set(board.nets())
-    refs = _check_references(ch, layer_names, board_nets, bad, warnings)
+    refs = _check_references(ch, layer_names, board_nets, bad)
     if ch.driver is None or not ch.driver.pin:
         bad(E.SI_CHANNEL_INVALID, "no driver (driver: {pin: REF.PIN})")
     if not ch.receivers:
@@ -376,6 +413,7 @@ def _plan(board, ch: SiChannel, window_mm: Optional[float]) -> Tuple[Optional[_P
     except CH.ChannelError as e:
         bad(E.SI_CHANNEL_INVALID, f"driver {ch.driver.pin}: {e}")
         return None, problems
+    _check_reference_use(ch, prop, bad, warnings)
     nets = list(ch.nets) or list(prop.nets)
     for n in nets:
         if n not in board_nets:
@@ -445,7 +483,7 @@ def _plan(board, ch: SiChannel, window_mm: Optional[float]) -> Tuple[Optional[_P
     if problems:
         return None, problems
     plan = _Plan(ch.name, nets, ch.driver.pin, [r.pin for r in ch.receivers], parts, refs, issues=issues,
-                 warnings=warnings)
+                 warnings=warnings, z0=ch.limits.z0())
     try:
         _routes(plan, graphs, prop.nets[0], net_of)
     except _Blocked as b:
@@ -560,9 +598,19 @@ def _stackup(board, project: Project, name: str) -> SiStackup:
                            "KiCad (e.g. [F.Cu, In1.Cu])") from None
 
 
+def _blocked(name: str, problems: List[Tuple[str, str]]) -> Dict[str, Any]:
+    """A channel that is not extracted: ``{name, code, message, hint}``, the code the first of
+    :data:`PRIORITY` among its blockers, the hint covering each code present."""
+    codes = {c for c, _ in problems}
+    return {"name": name, "code": next(c for c in PRIORITY if c in codes),
+            "message": f"not extracted: {'; '.join(t for _, t in problems)}",
+            "hint": " Also: ".join(HINTS[c] for c in PRIORITY if c in codes)}
+
+
 def _load(project_path, channels: Optional[Sequence[str]], session: Session):
-    """The project, its board and the plans of the channels asked for (every one when None);
-    every blocker of every channel in one ServiceError."""
+    """The project, its board, the channels asked for (every one when None, in order), the plans
+    of those that can be extracted and the blocked ones (:func:`_blocked`); when every channel is
+    blocked, one ServiceError names every blocker of every channel."""
     path, project, _, entry = session._open_project(project_path)
     board = entry.board
     known = [c.name for c in project.si.channels]
@@ -585,14 +633,14 @@ def _load(project_path, channels: Optional[Sequence[str]], session: Session):
             blockers.append((n, problems))
         else:
             plans.append(plan)
-    if blockers:
+    if blockers and not plans:
         codes = {c for _, ps in blockers for c, _ in ps}
         code = next(c for c in PRIORITY if c in codes)
         text = " ".join(f"{n}: {'; '.join(t for _, t in ps)}." for n, ps in blockers)
         hint = " Also: ".join(HINTS[c] for c in PRIORITY if c in codes)
         raise ServiceError(code, f"{path.name}: SI channel(s) not extracted (nothing was solved). {text}",
                            hint)
-    return path, project, board, plans
+    return path, project, board, names, plans, [_blocked(n, ps) for n, ps in blockers]
 
 
 def _estimate(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings, window_mm, cache,
@@ -617,9 +665,10 @@ def _estimate(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSetting
 def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, workers: Optional[int] = None,
                         session: Optional[Session] = None) -> Dict[str, Any]:
     """What :func:`si_extract` would cost, channel by channel (module docstring "estimate"); the
-    same checks first (a blocked channel is the same error)."""
+    same checks first: a blocked channel is listed with its error ``{channel, error: {code, message,
+    hint}}``, and when every channel is blocked it is the same error as :func:`si_extract`'s."""
     session = session or Session()
-    path, proj, board, plans = _load(project, channels, session)
+    path, proj, board, names, plans, blocked = _load(project, channels, session)
     stackup, settings = _stackup(board, proj, path.name), _settings(proj)
     n, policy = _workers(workers)
     try:
@@ -628,6 +677,9 @@ def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, wo
     except (EngineError, ValueError) as e:
         raise ServiceError(E.SOLVE_FAILED, f"{path.name}: {e}",
                            "check the channel's copper and stackup") from None
+    out += [{"channel": b["name"], "error": SI.blocked_doc(b)["error"]} for b in blocked]
+    rank = {name: i for i, name in enumerate(names)}
+    out.sort(key=lambda e: rank[e["channel"]])
     return C.jsonable({"kind": "si_extract_estimate", "channels": out, "workers": n,
                        "workers_policy": policy})
 
@@ -675,7 +727,8 @@ def _segment(s, settings: ExtractorSettings) -> SiSegment:
         window_reasons=list(s.window_reasons), next_neighbour=s.next_neighbour, next_kb=_f(s.next_kb),
         kb={} if e is None else {k: float(v) for k, v in e.kb}, no_reference=bool(e and e.no_reference),
         weak_reference=bool(e and e.weak_reference), from_cache=bool(e and e.from_cache),
-        blocking=list(s.blocking))
+        blocking=list(s.blocking), electrically_short=bool(s.electrically_short),
+        reflection_bound_pct_of_swing=_f(s.reflection_bound_pct_of_swing))
 
 
 def _model(m) -> Dict[str, Any]:
@@ -708,8 +761,8 @@ def _discontinuity(d) -> SiDiscontinuity:
 
 
 def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings, window_mm, cache,
-             workers: int, estimate: Dict[str, Any], progress: Progress,
-             cancelled: Cancel) -> SiChannelResult:
+             workers: int, estimate: Dict[str, Any], progress: Progress, cancelled: Cancel, *,
+             t_r_s: Optional[float] = None, waveform_error_pct_of_swing: float = 1.0) -> SiChannelResult:
     legs: List[SiLeg] = []
     assumptions: List[str] = []
     warnings = list(plan.warnings)
@@ -728,7 +781,8 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
             progress(f"{plan.name}: leg {leg.index} on {leg.net}, {leg.start} → {leg.end} "
                      f"({leg.path.track_length_mm:.4g} mm)")
         ext = extract_channel(board, leg.graph, leg.path, plan.references, stackup, window_mm=window_mm,
-                              settings=settings, cache=cache, workers=workers)
+                              settings=settings, cache=cache, workers=workers, t_r_s=t_r_s,
+                              waveform_error_pct_of_swing=waveform_error_pct_of_swing)
         t0 = time.perf_counter()
         disc = channel_discontinuities(board, leg.graph, ext.sections, stackup)
         timing["discontinuities_s"] = timing.get("discontinuities_s", 0.0) + time.perf_counter() - t0
@@ -736,6 +790,11 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
             timing[k] = timing.get(k, 0.0) + v
         counts.update(ext.counts)
         out.segments = [_segment(s, settings) for s in ext.segments]
+        out.accuracy = dict(ext.accuracy())
+        for seg in out.segments:
+            if seg.blocking and not (SI.is_short(seg) or seg.electrically_short):
+                warnings.append(f"leg {leg.index} ({leg.net}) {seg.start_mm:.4g}..{seg.end_mm:.4g} mm: "
+                                f"{'; '.join(seg.blocking)}: no Z0 judged there")
         out.regions = [{"kinds": list(r.kinds), "start_mm": float(r.start_mm), "end_mm": float(r.end_mm),
                         "items": list(r.items)} for r in ext.regions]
         out.discontinuities = [_discontinuity(d) for d in disc.discontinuities]
@@ -748,22 +807,25 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
         series_parts=list(plan.parts), reference_nets=plan.references, legs=legs, routes=list(plan.routes),
         issues=list(plan.issues), assumptions=list(dict.fromkeys(assumptions)),
         warnings=list(dict.fromkeys(warnings)), target_pct=settings.control.target_error_pct,
-        short_stretch_mm=2.0 * settings.min_segment_mm, estimate=estimate, timing_s=timing,
-        counts=dict(counts))
+        short_stretch_mm=SI.SHORT_STRETCH_MM, estimate=estimate, timing_s=timing, counts=dict(counts),
+        z0_min_ohm=plan.z0[0], z0_max_ohm=plan.z0[1])
 
 
 def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=None,
                workers: Optional[int] = None, progress: Progress = None, cancelled: Cancel = None,
-               said: Said = None, session: Optional[Session] = None) -> Dict[str, Any]:
+               said: Said = None, session: Optional[Session] = None,
+               t_r_s: Optional[float] = None) -> Dict[str, Any]:
     """The line constants of the project's SI channels (every one, or ``channels``), as
     ``coppernicus si extract --json`` prints: ``<project>_si_summary.json`` with, per channel,
     ``<project>_<channel>_si.csv`` and ``<project>_<channel>_si_z0.png``, written into ``out_dir``
     (default: this session's folder, never next to the board). Every channel is checked before
-    anything is solved (module docstring). ``said(channel, estimate)`` hears each channel's cost
-    before it is solved; ``progress(text)`` each leg; ``cancelled()`` is asked between legs."""
+    anything is solved; a blocked channel is not extracted and blocks only itself (module
+    docstring). ``said(channel, estimate)`` hears each channel's cost before it is solved;
+    ``progress(text)`` each leg; ``cancelled()`` is asked between legs. ``t_r_s``: the edge's 0-100 %
+    time for the extractor's electrically-short rule (M2 gives the driver's; None in M1)."""
     t0 = time.perf_counter()
     session = session or Session()
-    path, proj, board, plans = _load(project, channels, session)
+    path, proj, board, names, plans, blocked = _load(project, channels, session)
     stackup, settings = _stackup(board, proj, path.name), _settings(proj)
     n, policy = _workers(workers)
     window_mm = proj.si.options.window_mm
@@ -775,7 +837,8 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
             if said is not None:
                 said(plan.name, est)
             results.append(_extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est,
-                                    progress, cancelled))
+                                    progress, cancelled, t_r_s=t_r_s,
+                                    waveform_error_pct_of_swing=proj.si.options.waveform_error_pct_of_swing))
     except meshing.MesherUnavailable as e:
         raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
     except (EngineError, ValueError, RuntimeError) as e:
@@ -793,7 +856,8 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     result = SiExtractionResult(
         channels=results, target_pct=settings.control.target_error_pct,
         settings={"workers": n, "workers_policy": policy, "window_mm": window_mm,
-                  "extraction_target_pct": settings.control.target_error_pct,
+                  "extraction_target_pct": settings.control.target_error_pct, "t_r_s": t_r_s,
+                  "waveform_error_pct_of_swing": proj.si.options.waveform_error_pct_of_swing,
                   "etch_top_width_reduction_mm_per_mm": settings.etch_top_width_reduction_mm_per_mm,
                   "etch_inner_base": settings.etch_inner_base, "kb_limit": settings.kb_limit,
                   "max_window_factor": settings.max_window_factor,
@@ -808,7 +872,8 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                "segments": sum(len(leg.segments) for ch in results for leg in ch.legs),
                **{k: sum(ch.counts.get(k, 0) for ch in results)
                   for k in ("solves", "distinct_cuts", "probes", "memory_hits", "disk_hits", "misses",
-                            "writes", "write_errors")}})
+                            "writes", "write_errors")}},
+        blocked=blocked, requested=names)
     doc = meshing.stamp(SI.si_summary(result, files), xsection.MESHER)
     summary_path = folder / f"{stem}_si_summary.json"
     doc["summary_file"] = summary_path.resolve().as_posix()

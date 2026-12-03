@@ -913,7 +913,12 @@ class SiSegment:
     piece, the coupling window used and why it grew, the strongest coupling beyond it, and why
     it is not within the target whatever the estimate (``blocking``). ``at_subdivision_limit``:
     a non-uniform piece the engine could split no further while its variation was above its
-    share of the target; ``depth``: how many halvings made it."""
+    share of the target; ``depth``: how many halvings made it. ``electrically_short``: the
+    extractor's own flag for a section too short to matter electrically, when it gives one (False
+    otherwise; only with an edge time, from M2), with ``reflection_bound_pct_of_swing`` (100 x
+    2 tau / t_r: its reflection at most that % of the swing whatever its impedance): its own
+    accuracy class, never within the target; like a length under
+    ``signal_integrity.SHORT_STRETCH_MM``, it is listed and never judged."""
     index: int
     start_mm: float
     end_mm: float
@@ -942,6 +947,8 @@ class SiSegment:
     weak_reference: bool = False
     from_cache: bool = False
     blocking: List[str] = field(default_factory=list)
+    electrically_short: bool = False
+    reflection_bound_pct_of_swing: Optional[float] = None
 
     @property
     def length_mm(self) -> float:
@@ -971,7 +978,9 @@ class SiDiscontinuity:
 class SiLeg:
     """One net's path between two ends of a channel (a pin, a series part's pin or a branch
     point): its segments and regions (the net's own pad, via or branch copper the line runs
-    over, modelled as discontinuities) tile ``track_length_mm``."""
+    over, modelled as discontinuities) tile ``track_length_mm``. ``accuracy``: the extractor's
+    ``ChannelExtraction.accuracy()`` of the leg (mm and % within the target, electrically short and
+    the rest); empty for a leg with no line."""
     index: int
     net: str
     start: str                       # "U1.1", or "branch at (x, y) mm on F.Cu"
@@ -983,6 +992,7 @@ class SiLeg:
     regions: List[Dict[str, Any]] = field(default_factory=list)       # {kinds, start_mm, end_mm, items}
     discontinuities: List[SiDiscontinuity] = field(default_factory=list)
     issues: List[Dict[str, Any]] = field(default_factory=list)        # {kind, message}
+    accuracy: Dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -1015,7 +1025,8 @@ class SiChannelResult:
     """One channel's extraction: its nets, ends, series parts, the reference nets used, its legs
     and routes, the issues of its proposal and extraction (``{kind, severity, message}``), the
     assumptions and warnings, the extraction target, the length of a stretch the subdivision
-    limit counts as short (``short_stretch_mm``: below it a piece can be split no further), the
+    limit counts as short (``short_stretch_mm``: ``signal_integrity.SHORT_STRETCH_MM``), the
+    channel's line-impedance limits (``z0_min_ohm`` / ``z0_max_ohm``, None: not set), the
     estimate made before solving, times and counts."""
     name: str
     nets: List[str]
@@ -1033,13 +1044,16 @@ class SiChannelResult:
     estimate: Dict[str, Any] = field(default_factory=dict)
     timing_s: Dict[str, float] = field(default_factory=dict)
     counts: Dict[str, int] = field(default_factory=dict)
+    z0_min_ohm: Optional[float] = None
+    z0_max_ohm: Optional[float] = None
 
 
 @dataclass
 class SiExtractionResult:
     """The channels of one ``si extract`` run, the settings it ran with (``workers`` and the
     policy that chose it, window, etch), the versions of what computed it, the assumptions and
-    warnings of the whole run and its stats."""
+    warnings of the whole run and its stats. ``blocked``: the channels asked for that were not
+    extracted, each ``{name, code, message, hint}`` (a blocked channel blocks only itself)."""
     channels: List[SiChannelResult] = field(default_factory=list)
     target_pct: float = 0.5
     settings: Dict[str, Any] = field(default_factory=dict)
@@ -1047,6 +1061,8 @@ class SiExtractionResult:
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     stats: Dict[str, Any] = field(default_factory=dict)
+    blocked: List[Dict[str, Any]] = field(default_factory=list)
+    requested: List[str] = field(default_factory=list)              # the channels asked for, in order
 
 
 @dataclass

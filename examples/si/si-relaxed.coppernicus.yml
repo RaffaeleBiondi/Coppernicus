@@ -22,3 +22,6 @@ si:
     receivers:
     - pin: U2.1
       confirmed: true
+    limits:
+      z0_min_ohm: 45.0
+      z0_max_ohm: 55.0

@@ -40,11 +40,13 @@ document ``--json`` prints. ``--html`` also writes an offline, interactive HTML 
 
 ``si`` (signal integrity, 0.6) calls only the service (``coppernicus.service.si``), as the MCP
 server will. ``si propose`` exits with 0 (its document says when the channel is blocked or
-ambiguous), 2 on an error. ``si extract`` judges only the extraction's accuracy against
-``si.options.extraction_error_pct``: 0 within it, 1 a segment above it, 3 a segment not judged
-(no reference, no reliable estimate...), 2 on an error (an unconfirmed reference net or series
-value blocks a channel before anything is solved); precedence 2, 1, 3, 0. It meshes with the rust
-mesher only (no ``--mesher``).
+ambiguous), 2 on an error. ``si extract`` judges each section's Z0, with its estimated extraction
+error, against the channel's ``limits: {z0_min_ohm, z0_max_ohm}``: 0 every judged section inside
+them (or no Z0 limit set: nothing judged), 1 a section's band outside them, 3 a section with a
+limit not judged (across a limit, no reference, no reliable estimate...), 2 on an error, a blocked
+channel included (an unconfirmed reference net or series value: that channel is not extracted, the
+others are); precedence 2, 1, 3, 0. Short stretches are listed, never judged; the extraction's
+accuracy is reported, never a fail. It meshes with the rust mesher only (no ``--mesher``).
 
 With ``--json`` a command prints one JSON document on stdout (the data the MCP tools
 return, units in every key name) and nothing else; an error is printed as
@@ -78,6 +80,12 @@ def _exit_for(doc) -> int:
     if doc.get("verdict") == "fail":
         return EXIT_LIMIT
     return EXIT_NOT_JUDGED if doc.get("not_judged") else EXIT_OK
+
+
+def _exit_for_si(doc) -> int:
+    """``si extract``'s exit code: 2 when a channel was blocked (the run's verdict ``error``), else
+    as :func:`_exit_for` (precedence 2, 1, 3, 0)."""
+    return EXIT_ERROR if doc.get("verdict") == "error" else _exit_for(doc)
 
 
 def _print_json(doc) -> None:
@@ -848,7 +856,7 @@ def _cmd_si_extract(args) -> int:
     else:
         print("\n".join(si_text(doc)))
         print(f"Summary: {doc['summary_file']}")
-    return _exit_for(doc)
+    return _exit_for_si(doc)
 
 
 def _cmd_mcp(args) -> int:

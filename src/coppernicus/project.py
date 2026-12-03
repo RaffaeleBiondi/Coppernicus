@@ -58,6 +58,10 @@ The copper's ``etch: {top_width_reduction_mm_per_mm: k}`` (Task 1.8) is the trap
 (W_top = W - k T; 0, the default, keeps rectangles; LordOfTheOhms' rule is 0.7); the base is
 the wide side on every layer (inner layers: the bottom, the extractor's default).
 
+A channel's ``limits`` also take ``z0_min_ohm`` and ``z0_max_ohm`` (Task 1.8's fix round), kept
+apart from the waveform limits (:data:`SI_Z0_LIMIT_KEYS`): ``si extract`` judges each section's
+line impedance, with its estimated extraction error, against them; either may be given alone.
+
 The block holds no path, so nothing in it depends on where the project or the user's library is.
 Not yet in it (0.6's M1; spec A4 sketches them): a channel's ``observe``, ``stimulus``,
 ``limits`` and ``sweep``, a receiver's ``thresholds``, a simple driver model, the timestep
@@ -1340,6 +1344,9 @@ SI_THRESHOLD_KEYS = ("vinl_v", "vinh_v")
 SI_THRESHOLD_PRESETS = ("jesd8_lvcmos33", "jesd8_25", "jesd8_18", "jesd8_15", "jesd8_12", "cmos5")
 SI_LIMIT_KEYS = ("overshoot_v", "undershoot_v", "ringback_margin_v", "settling_band_v",
                  "settling_time_s", "delay_max_s", "delay_min_s", "rise_time_max_s", "fall_time_max_s")
+# The line-impedance limits ``si extract`` judges (Task 1.8 fix round), apart from the waveform
+# limits above (engine/si/verdicts.py checks only those): ohms, above 0, the minimum below the maximum.
+SI_Z0_LIMIT_KEYS = ("z0_min_ohm", "z0_max_ohm")
 # Limits that are a band or a time span and so cannot be 0 (a zero band or time is never met).
 _SI_LIMITS_ABOVE_ZERO = ("settling_band_v", "settling_time_s", "rise_time_max_s", "fall_time_max_s")
 SI_SWEEP_KEYS = ("corners", "series_r_ohm", "buffers", "c_load_f")
@@ -1510,7 +1517,8 @@ class SiLimits:
     """The user's limits for a channel's verdicts (D8: only against limits the user gives). All
     optional; None is no limit. Voltages in V (``overshoot_v``, ``undershoot_v``: beyond the
     rails; ``ringback_margin_v``: kept from the threshold; ``settling_band_v``: around the final
-    value), times in s."""
+    value), times in s. ``z0_min_ohm`` / ``z0_max_ohm``: the line impedance ``si extract`` judges
+    each section's Z0 against (:data:`SI_Z0_LIMIT_KEYS`), in ohms."""
     overshoot_v: Optional[float] = None
     undershoot_v: Optional[float] = None
     ringback_margin_v: Optional[float] = None
@@ -1520,6 +1528,12 @@ class SiLimits:
     delay_min_s: Optional[float] = None
     rise_time_max_s: Optional[float] = None
     fall_time_max_s: Optional[float] = None
+    z0_min_ohm: Optional[float] = None
+    z0_max_ohm: Optional[float] = None
+
+    def z0(self) -> Tuple[Optional[float], Optional[float]]:
+        """The line-impedance limits ``(z0_min_ohm, z0_max_ohm)``, None where not set."""
+        return self.z0_min_ohm, self.z0_max_ohm
 
 
 @dataclass
@@ -2281,14 +2295,20 @@ def _si_thresholds_in(value: Any, end: str) -> SiThresholds:
 
 
 def _si_limits_in(value: Any, owner: str) -> SiLimits:
-    d = _si_block(value, f"{owner}: limits", SI_LIMIT_KEYS, "limits")
+    d = _si_block(value, f"{owner}: limits", SI_LIMIT_KEYS + SI_Z0_LIMIT_KEYS, "limits")
     out: Dict[str, float] = {}
     for key in SI_LIMIT_KEYS:
         if d.get(key) is not None:
             out[key] = _si_number(d[key], f"{owner}: limits {key}", 0.0, key in _SI_LIMITS_ABOVE_ZERO)
+    for key in SI_Z0_LIMIT_KEYS:
+        if d.get(key) is not None:
+            out[key] = _si_number(d[key], f"{owner}: limits {key}", 0.0, True)
     if "delay_min_s" in out and "delay_max_s" in out and out["delay_min_s"] > out["delay_max_s"]:
         raise ValueError(f"{owner}: limits delay_min_s ({out['delay_min_s']:g}) is above delay_max_s "
                          f"({out['delay_max_s']:g})")
+    if "z0_min_ohm" in out and "z0_max_ohm" in out and out["z0_min_ohm"] >= out["z0_max_ohm"]:
+        raise ValueError(f"{owner}: limits z0_max_ohm ({out['z0_max_ohm']:g}) must be above z0_min_ohm "
+                         f"({out['z0_min_ohm']:g})")
     return SiLimits(**out)
 
 
@@ -2503,7 +2523,7 @@ def _si_channel_out(c: SiChannel) -> Dict[str, Any]:
         d["observe"] = list(c.observe)
     if c.stimulus is not None:
         d["stimulus"] = _si_stimulus_out(c.stimulus)
-    if limits := _si_set((k, getattr(c.limits, k)) for k in SI_LIMIT_KEYS):
+    if limits := _si_set((k, getattr(c.limits, k)) for k in SI_LIMIT_KEYS + SI_Z0_LIMIT_KEYS):
         d["limits"] = limits
     if not c.sweep.is_empty():
         w = c.sweep
