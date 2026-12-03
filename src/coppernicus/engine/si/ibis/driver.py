@@ -184,8 +184,13 @@ EXTRACTION_SUBSTEPS = 16
 #: x waveforms used. The parser bounds each table (1000 rows, 100 waveforms per model) but not their
 #: product: 99 tables of 1000 rows on unshared times would make 1.6M grid points and arrays of GB. One
 #: million is 15x the largest realistic case measured (two 1000-row tables on unshared times: 31,953
-#: points x 2), about 24 MB for the KCL arrays and seconds for the per-point L_fixture loop at most;
-#: above it the extraction is refused before anything is allocated (IbisDriverError with a hint).
+#: points x 2), about 24 MB for the KCL arrays; above it the extraction is refused before anything is
+#: allocated (IbisDriverError with a hint). Time, measured with L_fixture (its per-point loop is the
+#: cost; tables of 1000 rows on unshared random times, L_fixture 2 nH, C_fixture 3 pF, one edge at one
+#: corner, on the dev Mac at load 1.8): 0.21 s for 2 tables (64k points x waveforms), 0.87 s for 4
+#: (256k), 1.8 s for 6 (575k), 2.5 s for 7 (783k, the most such tables under the budget); the M1
+#: review C measured up to 4.9 s per edge on a loaded machine. A driver extracts both edges at each
+#: corner, so a file at the budget can cost about 5 to 10 s per corner (15 to 30 s for three corners).
 MAX_EXTRACTION_POINTS = 1_000_000
 #: [Ramp] R_load when the file gives none (IBIS 8.0 section 6.1 [Ramp]: "the default 50-ohm load").
 DEFAULT_R_LOAD_OHM = 50.0
@@ -204,31 +209,32 @@ class IbisDriverError(ValueError):
 
 @dataclass(frozen=True)
 class CComp:
-    """The die capacitance used: ``pieces`` ((structure, value in F), ...) with structure
+    """The die capacitance used: ``pieces_f`` ((structure, value in F), ...) with structure
     ``"c_comp"`` for C_comp or one of pullup/pulldown/power_clamp/gnd_clamp for C_comp_*;
     ``total_f`` their sum (what the waveform extraction subtracts: with ideal rails the pieces act
     as one capacitance); ``source`` "C_comp" or "C_comp_*"; ``reason`` why, and which column."""
 
     total_f: float
-    pieces: tuple
+    pieces_f: tuple
     source: str
     reason: str
 
 
 @dataclass(frozen=True)
 class Buffer:
-    """One [Model] at one corner, as the driver and receiver use it: each I-V table as (table
-    voltages in V, currents into the pin in A) of the corner's column, or None when the model has
-    none; the four reference voltages (V); ``power_v`` the POWER rail of the [Ramp] falling-edge
+    """One [Model] at one corner, as the driver and receiver use it: each I-V table
+    (``pullup_v_a``, ``pulldown_v_a``, ``power_clamp_v_a``, ``gnd_clamp_v_a``) as (table voltages in
+    V, currents into the pin in A) of the corner's column, or None when the model has none; the four
+    reference voltages (V); ``power_v`` the POWER rail of the [Ramp] falling-edge
     load ([Voltage Range], else the pull-up reference); the C_comp used; what was assumed."""
 
     model_name: str
     model_type: str
     corner: str
-    pullup: Optional[tuple]
-    pulldown: Optional[tuple]
-    power_clamp: Optional[tuple]
-    gnd_clamp: Optional[tuple]
+    pullup_v_a: Optional[tuple]
+    pulldown_v_a: Optional[tuple]
+    power_clamp_v_a: Optional[tuple]
+    gnd_clamp_v_a: Optional[tuple]
     pullup_ref_v: float
     pulldown_ref_v: float
     power_clamp_ref_v: float
@@ -246,7 +252,7 @@ class Buffer:
         for key, ref, rel in (("pullup", self.pullup_ref_v, True), ("pulldown", self.pulldown_ref_v, False),
                               ("power_clamp", self.power_clamp_ref_v, True),
                               ("gnd_clamp", self.gnd_clamp_ref_v, False)):
-            table = getattr(self, key)
+            table = getattr(self, f"{key}_v_a")
             x = (ref - v) if rel else (v - ref)
             out[key] = np.zeros(v.shape) if table is None else _pwl(table[0], table[1], x)
         return out
@@ -370,7 +376,7 @@ def _c_comp(model: Model, corner: str, column: Optional[str], warns: list) -> CC
     for s, v, _ in values:
         if not (math.isfinite(v) and v >= 0.0):
             raise IbisDriverError(f"model {model.name!r}: C_comp {s} must be finite and >= 0, got {v!r}")
-    return CComp(total_f=float(sum(v for _, v, _ in values)), pieces=tuple((s, v) for s, v, _ in values),
+    return CComp(total_f=float(sum(v for _, v, _ in values)), pieces_f=tuple((s, v) for s, v, _ in values),
                  source=source, reason=f"{reason}; {cols}; {how}")
 
 
@@ -686,7 +692,7 @@ def extract_switching(model: Model, buffer: Buffer, edge: str) -> EdgeSwitching:
     at the buffer's corner, or from its [Ramp] when it has none."""
     if edge not in EDGES:
         raise IbisDriverError(f"edge must be 'rising' or 'falling', got {edge!r}")
-    if buffer.pullup is None or buffer.pulldown is None:
+    if buffer.pullup_v_a is None or buffer.pulldown_v_a is None:
         raise IbisDriverError(f"model {model.name!r}: a driver needs [Pullup] and [Pulldown] "
                               "(open-drain/source drivers are not supported in 0.6)")
     corner = buffer.corner
@@ -1126,7 +1132,7 @@ def _buffer_network(name: str, die: str, buffer: Buffer, nodes: list, elements: 
             "power_clamp": lambda: rail(buffer.power_clamp_ref_v, "vpc"),
             "gnd_clamp": lambda: rail(buffer.gnd_clamp_ref_v, "vgc")}
     for key, k in (("pullup", ku), ("pulldown", kd), ("power_clamp", None), ("gnd_clamp", None)):
-        table = getattr(buffer, key)
+        table = getattr(buffer, f"{key}_v_a")
         if table is None or (key in ("pullup", "pulldown") and k is None):
             continue
         v, i = tuple(float(x) for x in table[0]), tuple(float(x) for x in table[1])
@@ -1135,7 +1141,7 @@ def _buffer_network(name: str, die: str, buffer: Buffer, nodes: list, elements: 
             elements.append(TableConductance(f"{name}.{key}", ref, die, v, tuple(-x for x in i), k=k))
         else:
             elements.append(TableConductance(f"{name}.{key}", die, ref, v, i, k=k))
-    for structure, c in buffer.c_comp.pieces:
+    for structure, c in buffer.c_comp.pieces_f:
         if c <= 0.0:
             continue
         if structure == "c_comp":

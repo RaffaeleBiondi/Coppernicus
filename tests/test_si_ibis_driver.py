@@ -1198,3 +1198,37 @@ def test_subcircuit_assemble_and_names(drv):
         assemble([], [sub])                                          # the port must be declared
     circuit = assemble(["pad"], [sub, Resistor("R", "pad", "0", 50.0)], ["pad"])
     assert isinstance(circuit, Circuit) and "U1.vpu" in circuit.nodes
+
+
+def test_assemble_checks_each_subcircuits_ports_and_terminals():
+    """M1 review C, M8: a Subcircuit's ports must be among the given nodes (or ground), never another
+    Subcircuit's internal node, and each of its elements may touch only its ports, its own nodes and
+    ground (both passed silently before: the Circuit only knew the nodes existed). A port no element
+    uses is allowed: a receiver with no input capacitance has no element (``simple_receiver``)."""
+    ok = Subcircuit("X", "t", ("a",), ("X.n",), (Resistor("X.r", "a", "X.n", 1.0),
+                                                 Resistor("X.g", "X.n", "0", 1.0)))
+    load = Resistor("R", "a", "0", 1.0)
+    assemble(["a"], [ok, load])
+    on_internal = Subcircuit("Y", "t", ("X.n",), (), (Resistor("Y.r", "X.n", "0", 1.0),))
+    with pytest.raises(CircuitError, match="port 'X.n'"):
+        assemble(["a"], [ok, on_internal, load])
+    undeclared = Subcircuit("Z", "t", ("a",), (), (Resistor("Z.r", "a", "b", 1.0),))
+    with pytest.raises(CircuitError, match="'Z.r'.*'b'"):
+        assemble(["a", "b"], [undeclared, load])
+    to_ground = Subcircuit("G", "t", ("a", "0"), (), (Resistor("G.r", "a", "0", 1.0),))
+    unused_port = Subcircuit("E", "t", ("a",), (), ())
+    assert len(assemble(["a"], [to_ground, unused_port, load]).elements) == 2
+
+
+def test_buffer_and_c_comp_fields_carry_their_units(drv):
+    """GC3 (M1 review C, M9; open since the 0.4b review): every dimensional field of Buffer and CComp
+    carries its unit; the I-V tables are (table voltages in V, currents into the pin in A)."""
+    unitless = {"model_name", "model_type", "corner", "c_comp", "assumptions", "warnings", "source", "reason"}
+    for cls in (driver_module.Buffer, driver_module.CComp):
+        for f in dataclasses.fields(cls):
+            ok = f.name in unitless or f.name.endswith(("_v", "_a", "_f", "_v_a"))
+            assert ok, f"{cls.__name__}.{f.name}"
+    buf = resolve_buffer(drv, "typ")
+    v, i = buf.pulldown_v_a
+    assert v.tolist() == drv.pulldown.voltage_v.tolist() and i.tolist() == drv.pulldown.current_typ_a.tolist()
+    assert sum(c for _, c in buf.c_comp.pieces_f) == buf.c_comp.total_f

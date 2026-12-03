@@ -690,13 +690,28 @@ def assemble(nodes: Iterable[str], items: Iterable[object], probes: Iterable[str
     """Build a validated :class:`Circuit` from node names and ``items``, each an IR element or a
     :class:`Subcircuit`, whose internal nodes are appended to ``nodes`` and whose elements take its
     place in the element list (in its own order). A Subcircuit's ports must be among ``nodes`` (or
-    ground); probes may name internal nodes."""
+    ground), never another Subcircuit's internal node, and each of its elements may touch only its
+    ports, its own nodes and ground; :class:`CircuitError` names the Subcircuit, the element and the
+    node otherwise. A port no element uses is allowed (a receiver without input capacitance has no
+    element). Probes may name internal nodes."""
     all_nodes = list(nodes)
+    outer = set(all_nodes) | {GROUND}
     elements: List[object] = []
+    problems: List[str] = []
     for item in items:
         if isinstance(item, Subcircuit):
+            problems += [f"subcircuit {item.name!r}: port {p!r} is not one of the given nodes or ground"
+                         for p in item.ports if p not in outer]
+            own = set(item.ports) | set(item.nodes) | {GROUND}
+            for e in item.elements:
+                terminals = e.terminals() if hasattr(e, "terminals") else ()
+                problems += [f"subcircuit {item.name!r}: element {getattr(e, 'name', e)!r} touches node "
+                             f"{t!r}, which is not its port, its own node or ground"
+                             for t in terminals if t not in own]
             all_nodes.extend(item.nodes)
             elements.extend(item.elements)
         else:
             elements.append(item)
+    if problems:
+        raise CircuitError("invalid circuit: " + "; ".join(problems))
     return Circuit(tuple(all_nodes), tuple(elements), tuple(probes))
