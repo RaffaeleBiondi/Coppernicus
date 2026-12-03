@@ -40,12 +40,22 @@ conventions are the IR's):
 Stated choices (in every netlist's header): SPICE has no zero-time edge (a ``PULSE`` with TR = 0
 takes TSTEP: UNVERIFIED, from recall; ngspice 47 accepted two PWL points at one time with a warning,
 "non-increasing PWL time points", measured), so an ideal jump of a waveform at t (the IR's two PWL
-points at one time, a zero rise/fall) is written as a linear ramp from t to
-t + :data:`JUMP_RISE_FRACTION` × step: the value at t is the one before the jump, as the IR's
-left-continuous waveforms have it. ``.tran step stop 0 step``:
+points at one time, a zero rise/fall) is written as a linear ramp from t to t + r, with
+r = min(:data:`JUMP_RISE_FRACTION` × step, :data:`JUMP_GAP_FRACTION` × the time from t to the
+waveform's next point) (the first term alone when the jump is the last point): the value at t is the
+one before the jump, as the IR's left-continuous waveforms have it, and the ramp ends at most halfway
+to the next point, so every later point keeps its time and value whatever the step. Sized from the
+step alone, the ramp of an IBIS driver's k(t) jump overtook the next Ku/Kd point (one extraction-grid
+interval after an edge's start, e.g. 0.125 ps) at production steps (M1 review C, I1). The netlist's
+header gives the shortest and the longest ramp written. ``.tran step stop 0 step``:
 the maximum internal step is the native step h (the oracle compares at h). Names are rebuilt from an
 index and the IR name's letters, digits and underscores (``n<i>_<name>`` for nodes, ``<letter><i>_<name>``
 for elements), so no IR name can reach the netlist's syntax; the maps are returned.
+
+Running a netlist (in its header): ``ngspice -b -r <raw file> <netlist>`` (batch mode keeps the
+vectors only with ``-r``: the netlist has no ``.print`` or ``.plot`` line, which the grammar below
+does not allow; without ``-r`` ngspice 47 says "no simulations run"), or interactively
+``source <netlist>`` then ``run`` (both measured with ngspice 47).
 
 Security (spec A7): the netlist holds only element lines, ``.tran``, ``.options`` and ``.end``; never
 ``.control``, ``shell``, ``.include``, ``.lib``, ``codemodel`` or a file-writing command. Comments are
@@ -83,8 +93,11 @@ from coppernicus.engine.si.circuit import (
     assemble,
 )
 
-#: An ideal jump becomes a linear ramp of this fraction of the step (SPICE has no zero-time edge).
+#: An ideal jump becomes a linear ramp of at most this fraction of the step (SPICE has no zero-time edge).
 JUMP_RISE_FRACTION = 1e-2
+#: ... and of at most this fraction of the time from the jump to the waveform's next point: the ramp ends
+#: before that point (halfway at the latest), so the point keeps its time and value.
+JUMP_GAP_FRACTION = 0.5
 #: A table's end segments are extended by this much (V) on each side: the native linear extrapolation.
 TABLE_EXTENSION_V = 1000.0
 #: ``.options`` the caller may set (numeric values only).
@@ -149,18 +162,33 @@ def _pwl_list(points: Sequence[Tuple[float, float]]) -> List[str]:
     return lines
 
 
-def _separate_jumps(points: List[Tuple[float, float]], eps: float, what: str) -> List[Tuple[float, float]]:
-    """Two points at one time (a jump) → the second moved ``eps`` later (a linear ramp)."""
+def _separate_jumps(points: List[Tuple[float, float]], max_ramp_s: float, what: str,
+                    ramps: Optional[List[float]] = None) -> List[Tuple[float, float]]:
+    """Two points at one time (a jump) → the second moved later by its ramp, min(``max_ramp_s``,
+    :data:`JUMP_GAP_FRACTION` × the time to the next point), ``max_ramp_s`` for a jump at the last
+    point (module docstring); every other point is kept. The times are checked first, as given:
+    non-decreasing, at most two at one time. Each ramp is appended to ``ramps`` when given."""
+    for k in range(1, len(points)):
+        if points[k][0] < points[k - 1][0]:
+            raise SpiceExportError(f"{what}: PWL times decrease at point {k} ({points[k - 1][0]:.17g} s "
+                                   f"then {points[k][0]:.17g} s)")
+        if k > 1 and points[k][0] == points[k - 2][0]:
+            raise SpiceExportError(f"{what}: three PWL points at {points[k][0]:.17g} s (a jump takes exactly "
+                                   "two)")
     out: List[Tuple[float, float]] = []
-    for t, v in points:
-        if out and t <= out[-1][0]:
-            if t < out[-1][0] or (len(out) > 1 and out[-2][0] == out[-1][0]):
-                raise SpiceExportError(f"{what}: PWL times must be non-decreasing, at most two at one time")
-            t = out[-1][0] + eps
+    for k, (t, v) in enumerate(points):
+        if k and t == points[k - 1][0]:                 # the second point of a jump
+            ramp = max_ramp_s
+            if k + 1 < len(points):
+                ramp = min(ramp, JUMP_GAP_FRACTION * (points[k + 1][0] - t))
+            if ramps is not None:
+                ramps.append(ramp)
+            t = t + ramp
         out.append((t, v))
     for (t0, _), (t1, _) in zip(out, out[1:]):
-        if not t1 > t0:
-            raise SpiceExportError(f"{what}: a point follows a jump closer than the jump's ramp ({eps:g} s)")
+        if not t1 > t0:                                 # a gap below the double-precision resolution at t
+            raise SpiceExportError(f"{what}: a point follows a jump closer than the jump's ramp can be "
+                                   f"written ({t0:.17g} s and {t1:.17g} s are one time in double precision)")
     return out
 
 
@@ -215,13 +243,13 @@ def waveform_points(wave, stop_s: float) -> Optional[List[Tuple[float, float]]]:
     return _clip_at_zero([(float(t), float(v)) for t, v in pts])
 
 
-def _source_value(wave, stop_s: float, eps: float, what: str) -> List[str]:
+def _source_value(wave, stop_s: float, eps: float, what: str, ramps: List[float]) -> List[str]:
     pts = waveform_points(wave, stop_s)
     if pts is None:
         return [f"DC {_num(wave.level)}"]
     if len(pts) == 1:
         return [f"DC {_num(pts[0][1])}"]
-    return _pwl_list(_separate_jumps(pts, eps, what))
+    return _pwl_list(_separate_jumps(pts, eps, what, ramps))
 
 
 def _modal(l_h_per_m, c_f_per_m):
@@ -274,10 +302,9 @@ def export_spice(circuit: Circuit, *, step_s: float, stop_s: float, title: str =
         nodes[n] = f"n{i}_{_clean(n)}"
     names: Dict[str, str] = {}
     body: List[str] = []
+    ramps: List[float] = []
     own_assumptions = [
         "netlist exported from the Coppernicus circuit IR; ngspice syntax, SPICE sign conventions",
-        f"ideal jumps written as linear ramps of {JUMP_RISE_FRACTION:g} x step = {eps:.6g} s (SPICE has no "
-        "zero-time edge); the value at the jump time is the one before it, as in the IR",
         f".tran step {h:.6g} s, maximum internal step {h:.6g} s (the native step), stop {stop:.6g} s",
     ]
     own_warnings: List[str] = []
@@ -297,7 +324,7 @@ def export_spice(circuit: Circuit, *, step_s: float, stop_s: float, title: str =
         elif isinstance(el, (VoltageSource, CurrentSource)):
             letter = "V" if isinstance(el, VoltageSource) else "I"
             name = f"{letter}{idx}_{tag}"
-            value = _source_value(el.wave, stop, eps, f"source {el.name!r}")
+            value = _source_value(el.wave, stop, eps, f"source {el.name!r}", ramps)
             body.append(f"{name} {nodes[el.p]} {nodes[el.n]} {value[0]}")
             body += value[1:]
         elif isinstance(el, TLine):
@@ -321,7 +348,7 @@ def export_spice(circuit: Circuit, *, step_s: float, stop_s: float, title: str =
                     factor = f"{_num(el.k.level if kpts is None else kpts[0][1])} * "
                 else:
                     knode = f"x{idx}_k"
-                    value = _pwl_list(_separate_jumps(kpts, eps, f"k(t) of {el.name!r}"))
+                    value = _pwl_list(_separate_jumps(kpts, eps, f"k(t) of {el.name!r}", ramps))
                     body.append(f"V{idx}_k {knode} 0 {value[0]}")
                     body += value[1:]
                     factor = f"v({knode}) * "
@@ -335,6 +362,12 @@ def export_spice(circuit: Circuit, *, step_s: float, stop_s: float, title: str =
         else:
             raise SpiceExportError(f"element {el.name!r}: no SPICE form for {type(el).__name__}")
         names[el.name] = name
+    own_assumptions.insert(1, (
+        f"ideal jumps written as linear ramps of min({JUMP_RISE_FRACTION:g} x step = {eps:.6g} s, "
+        f"{JUMP_GAP_FRACTION:g} x the time to the waveform's next point) (SPICE has no zero-time edge); the "
+        "value at the jump time is the one before it, as in the IR, and every later point keeps its time; "
+        + (f"{len(ramps)} jump(s) written, ramps {min(ramps):.6g} to {max(ramps):.6g} s" if ramps
+           else "no jump written")))
     if any(isinstance(e, TableConductance) for e in circuit.elements):
         own_assumptions.append(f"table conductances: pwl() through the table points plus one point "
                                f"{TABLE_EXTENSION_V:g} V beyond each end on the end segments' lines (the "
@@ -362,6 +395,8 @@ def export_spice(circuit: Circuit, *, step_s: float, stop_s: float, title: str =
     all_warnings = tuple(own_warnings) + tuple(warnings)
     head = [f"* Coppernicus {__version__} signal-integrity netlist (circuit IR export, task 0.5)"]
     head += _comment_lines(title) if title else []
+    head += ["* Run: ngspice -b -r <raw file> <this file>  (batch mode keeps the vectors only with -r: this",
+             "* netlist has no .print or .plot line), or interactive ngspice: source <this file>, then run"]
     head.append("* Assumptions:")
     for a in all_assumptions:
         head += _comment_lines("  " + a)

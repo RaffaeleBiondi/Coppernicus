@@ -54,9 +54,17 @@ vias, branching to two receivers::
   samples, as a fraction of the swing.
 * ngspice (``--ngspice``, first corner only): the channel exported by task 0.5's
   ``spice_export`` (``.tran h stop 0 h``, no forced time points) and run as ``ngspice -b -n -r``
-  in a temporary directory (binary raw file, the default format); the subprocess's wall time at the
-  rule's and option B's start h, beside the native single run at that h, with checks that it
-  finished (exit code, end time, points) and its difference from the native run at the probes.
+  in a temporary directory (binary raw file, the default format), with only the environment
+  allowlist of the oracle runner (``tests/si_ngspice.py``: PATH, HOME, the temporary folders, LANG
+  and LC_*, SYSTEMROOT on Windows; ``-n`` does not stop a spinit that SPICE_SCRIPTS points to); the
+  subprocess's wall time at the rule's and option B's start h, beside the native single run at that
+  h, with checks that it finished (exit code, end time, points) and its difference from the native
+  run at the probes. NOT a like-for-like speed comparison (M1 review C, M2), and no ratio is
+  reported: the netlist writes each IBIS driver's Ku/Kd as PWL sources (``kt_pwl_points`` points in
+  all, thousands per source), every PWL point is a breakpoint where ngspice cuts its step and
+  restarts its integration order, and ngspice runs its own error control, finer than the native
+  fixed h; so most of ngspice's time points (``points``, against the native ``native_steps``) are
+  the exported k(t) representation, not the circuit. Each record says so in ``note``.
 * Timing: ``time.perf_counter`` in this process; ``--repeats N`` repeats everything (a fresh cache
   directory each time) and reports the median and the max of each quantity over the repeats, with
   the load average at each repeat's start and end (wall times on a shared machine vary). Memory:
@@ -99,11 +107,11 @@ from shapely.geometry import Point, box
 from coppernicus import __version__
 from coppernicus.engine.si import extract as X
 from coppernicus.engine.si import transient as tr
-from coppernicus.engine.si.circuit import Capacitor, Inductor, Resistor, TLine, assemble
+from coppernicus.engine.si.circuit import Capacitor, Inductor, Resistor, TableConductance, TLine, assemble
 from coppernicus.engine.si.discontinuities import via_model
 from coppernicus.engine.si.ibis import index_ibis_file
 from coppernicus.engine.si.ibis.driver import driver_model, ibis_receiver
-from coppernicus.engine.si.spice_export import export_spice_items, netlist_problems
+from coppernicus.engine.si.spice_export import export_spice_items, netlist_problems, waveform_points
 from coppernicus.engine.si.stackup import DEFAULTS, Dielectric, Material, SiStackup, SubLayer
 from coppernicus.engine.si.topology import net_graph
 from coppernicus.engine.synthetic import IN1, IN2, B, F, SyntheticBoard, four_layer_stackup
@@ -471,22 +479,52 @@ def ngspice_version() -> str | None:
     return found.group(0) if found else None
 
 
-def ngspice_run(nodes, items, probes, h: float, native, swing: float, native_s: float) -> dict:
-    """The channel in ngspice at max step ``h`` (module docstring): the subprocess's wall time only,
-    whether it finished, and its difference from ``native`` (the native run at ``h``) at the probes."""
+#: The environment variables ngspice gets: the oracle runner's allowlist (tests/si_ngspice.py), without
+#: its SPICE_ASCIIRAWFILE (the bench reads the binary raw file); SYSTEMROOT on Windows only.
+NGSPICE_ENV_KEEP = ("PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG")
+NGSPICE_ENV_KEEP_PREFIXES = ("LC_",)
+NGSPICE_ENV_KEEP_WINDOWS = ("SYSTEMROOT",)
+NGSPICE_NOTE = ("not a like-for-like speed comparison, and no ratio is given: the netlist writes each IBIS "
+                "driver's Ku/Kd as PWL sources (kt_pwl_points points in all), each PWL point is a breakpoint "
+                "where ngspice cuts its step and restarts its integration order, and ngspice runs its own "
+                "error control (finer than the native fixed h): most of its time points are the exported "
+                "k(t), not the circuit")
+
+
+def ngspice_env(environ=None, *, windows: bool = os.name == "nt") -> dict:
+    """The allowlisted part of ``environ`` (default ``os.environ``) for the ngspice subprocess."""
+    environ = os.environ if environ is None else environ
+    keep = NGSPICE_ENV_KEEP + (NGSPICE_ENV_KEEP_WINDOWS if windows else ())
+    return {k: v for k, v in environ.items() if k in keep or k.startswith(NGSPICE_ENV_KEEP_PREFIXES)}
+
+
+def kt_pwl_points(nodes, items, probes, stop_s: float) -> int:
+    """The PWL points of every table conductance's k(t) in the circuit (each one an ngspice breakpoint)."""
+    circuit = assemble(nodes, items, probes)
+    return sum(len(waveform_points(e.k, stop_s) or ()) for e in circuit.elements
+               if isinstance(e, TableConductance) and e.k is not None)
+
+
+def ngspice_run(nodes, items, probes, h: float, native, swing: float, native_s: float,
+                stop_s: float = STOP_S) -> dict:
+    """The channel in ngspice at max step ``h`` to ``stop_s`` (module docstring): the subprocess's wall
+    time only, whether it finished, its difference from ``native`` (the native run at ``h``) at the
+    probes, the ngspice points against the native steps and the k(t) PWL points (``note``: not a
+    like-for-like comparison)."""
     exe = shutil.which("ngspice")
     if exe is None:
         return {"ran": False, "why": "ngspice is not on PATH"}
-    netlist = export_spice_items(nodes, items, probes, step_s=h, stop_s=STOP_S, title="si_bench channel")
+    netlist = export_spice_items(nodes, items, probes, step_s=h, stop_s=stop_s, title="si_bench channel")
     problems = netlist_problems(netlist.text)
     if problems:
         return {"ran": False, "why": f"unsafe netlist: {problems[:2]}"}
-    out = {"ran": True, "h_s": h, "native_single_run_s": native_s,
+    out = {"ran": True, "h_s": h, "native_single_run_s": native_s, "native_steps": len(native.times_s) - 1,
+           "kt_pwl_points": kt_pwl_points(nodes, items, probes, stop_s), "note": NGSPICE_NOTE,
            "netlist_lines": len(netlist.text.splitlines())}
     with tempfile.TemporaryDirectory(prefix="coppernicus-si-bench-ngspice-") as tmp:
         folder = Path(tmp)
         (folder / "circuit.cir").write_text(netlist.text, encoding="ascii")
-        env = {k: v for k, v in os.environ.items() if k != "SPICE_ASCIIRAWFILE"}
+        env = ngspice_env()
         t0 = time.perf_counter()
         try:
             proc = subprocess.run([exe, "-b", "-n", "-r", "out.raw", "circuit.cir"], cwd=folder, env=env,
@@ -504,7 +542,7 @@ def ngspice_run(nodes, items, probes, h: float, native, swing: float, native_s: 
     t = data[:, names.index("time")]
     out["points"] = int(len(t))
     out["end_time_s"] = float(t[-1])
-    out["finished"] = bool(proc.returncode == 0 and t[-1] >= STOP_S * (1 - 1e-9))
+    out["finished"] = bool(proc.returncode == 0 and t[-1] >= stop_s * (1 - 1e-9))
     diffs = []
     for p in probes:
         v = data[:, names.index(f"v({netlist.node_names[p]})")]
