@@ -63,24 +63,29 @@ def _default(value_: float, rng: Tuple[float, float], citation: str) -> Material
 
 #: Cited defaults (source "default"). FR-4 epsilon_r and loss tangent are at 1 GHz; the solder
 #: mask epsilon_r is at 1 MHz (the vendor gives no 1 GHz value for that grade); each citation says so.
-#: Citations marked UNVERIFIED were written from memory and not checked against the source.
+#: Every citation ships labelled UNVERIFIED (owner decision D17): the copper ones were written from
+#: memory and not checked against the source; the laminate and mask ones were read from the vendors'
+#: web pages but not cross-checked against an independent source (plan Task 6.7), and their range
+#: ends are engineering judgement.
+_UNCHECKED = ("UNVERIFIED (D17: not cross-checked against an independent source; range ends engineering "
+              "judgement): ")
 DEFAULTS: Dict[str, Material] = {
     "fr4_epsilon_r": _default(
         3.95, (3.8, 4.6),
-        "Isola FR406 laminate data sheet, read from the Isola Group web page for FR406 (typical "
+        _UNCHECKED + "Isola FR406 laminate data sheet, read from the Isola Group web page for FR406 (typical "
         "values table, IPC-TM-650 methods): Dk 3.95 at 1 GHz (method 2.5.5.9); the same table gives "
         "4.00 at 100 MHz (2.5.5.3) and 3.92 at 5 and 10 GHz (2.5.5.5). FR-4 is a family: "
         "range ends are engineering judgement around that data sheet, not a standard's limits"),
     "fr4_loss_tangent": _default(
         0.0161, (0.012, 0.025),
-        "Isola FR406 laminate data sheet, read from the Isola Group web page for FR406 (typical "
+        _UNCHECKED + "Isola FR406 laminate data sheet, read from the Isola Group web page for FR406 (typical "
         "values table, IPC-TM-650 methods): Df 0.0161 at 1 GHz (method 2.5.5.9); the same table "
         "gives 0.0130 at 100 MHz (2.5.5.3) and 0.0172 at 5 and 10 GHz (2.5.5.5). Range: "
         "lower end near the 100 MHz value, upper end engineering judgement for ordinary FR-4"),
     "solder_mask_epsilon_r": _default(
         4.3, (3.5, 4.6),
-        "Taiyo Ink PSR-4000 SP19A technical data sheet (PSR4000SP19A/CA40SP19A TD E): dielectric "
-        "constant 4.3 initial, 4.6 after humidity conditioning, measured at 1 MHz (not 1 GHz) by "
+        _UNCHECKED + "Taiyo Ink PSR-4000 SP19A technical data sheet (PSR4000SP19A/CA40SP19A TD E): "
+        "dielectric constant 4.3 initial, 4.6 after humidity conditioning, measured at 1 MHz (not 1 GHz) by "
         "Taiyo's own method, as read in a web search excerpt of that data sheet. Range ends are "
         "engineering judgement"),
     "copper_resistivity_ohm_m": _default(
@@ -203,16 +208,32 @@ class MaterialOverrides:
     copper_tempco_per_k: Optional[float] = None
 
 
-def _project(old: Material, new: float, what: str, allow_zero: bool = False) -> Material:
+def _project(old: Material, new: float, what: str, allow_zero: bool = False,
+             citation: str = "project override", warnings: Optional[List[str]] = None) -> Material:
+    """``new`` as a project value replacing ``old`` (its typical range kept); a value outside that
+    range is appended to ``warnings`` (Task 1.1 minor: flagged, never refused)."""
     if not (new >= 0 if allow_zero else new > 0):
         raise EngineError(f"override of {what}: {new:g} must be "
                           f"{'not negative' if allow_zero else 'positive'}")
-    return Material(float(new), _PROJECT, "project override", old.typical_range)
+    lo, hi = old.typical_range
+    if warnings is not None and not lo <= new <= hi:
+        line = (f"{citation}: {what} = {new:g} lies outside its typical range {lo:g} to {hi:g} (used as "
+                "given)")
+        if line not in warnings:
+            warnings.append(line)
+    return Material(float(new), _PROJECT, citation, old.typical_range)
 
 
-def apply_overrides(stackup: SiStackup, overrides: MaterialOverrides) -> SiStackup:
-    """``stackup`` with the project's values, each marked source "project". A dielectric the
-    stackup does not have, or a value not positive, raises :class:`EngineError`."""
+def apply_overrides(stackup: SiStackup, overrides: MaterialOverrides, *,
+                    citation: str = "project override") -> SiStackup:
+    """``stackup`` with the project's values, each marked source "project" with ``citation`` (a
+    stackup variant names itself there, :mod:`coppernicus.engine.si.variants`). A dielectric the
+    stackup does not have, or a value not positive, raises :class:`EngineError`; a value outside the
+    typical range of the value it replaces is added to the stackup's warnings (Task 1.1 minor)."""
+    warn: List[str] = list(stackup.warnings)
+
+    def proj(old: Material, new: float, what: str, allow_zero: bool = False) -> Material:
+        return _project(old, new, what, allow_zero, citation, warn)
     dielectrics = list(stackup.dielectrics)
     for ov in overrides.dielectrics:
         idx = [i for i, d in enumerate(dielectrics) if d.between == tuple(ov.between)]
@@ -221,31 +242,38 @@ def apply_overrides(stackup: SiStackup, overrides: MaterialOverrides) -> SiStack
             raise EngineError(f"override names the dielectric between {ov.between[0]} and "
                               f"{ov.between[1]}, which the board does not have (it has: {have})")
         d = dielectrics[idx[0]]
+        where = f" of the dielectric between {d.between[0]} and {d.between[1]}"
         subs = tuple(replace(
             s,
-            epsilon_r=_project(s.epsilon_r, ov.epsilon_r, "epsilon_r") if ov.epsilon_r is not None
+            epsilon_r=proj(s.epsilon_r, ov.epsilon_r, "epsilon_r" + where) if ov.epsilon_r is not None
             else s.epsilon_r,
-            loss_tangent=_project(s.loss_tangent, ov.loss_tangent, "loss_tangent", allow_zero=True)
+            loss_tangent=proj(s.loss_tangent, ov.loss_tangent, "loss_tangent" + where, allow_zero=True)
             if ov.loss_tangent is not None else s.loss_tangent) for s in d.sublayers)
         dielectrics[idx[0]] = replace(d, sublayers=subs)
 
     def mask(m: Optional[SolderMask]) -> Optional[SolderMask]:
         if m is None or overrides.solder_mask_epsilon_r is None:
             return m
-        return replace(m, epsilon_r=_project(m.epsilon_r, overrides.solder_mask_epsilon_r,
-                                             "solder mask epsilon_r"))
+        return replace(m, epsilon_r=proj(m.epsilon_r, overrides.solder_mask_epsilon_r,
+                                         "solder mask epsilon_r"))
     if overrides.solder_mask_epsilon_r is not None and stackup.mask_top is None \
             and stackup.mask_bottom is None:
         raise EngineError("override of the solder mask epsilon_r, but the board stackup has no "
                           "solder mask layer to apply it to")
     rho, alpha = stackup.copper_resistivity_ohm_m, stackup.copper_tempco_per_k
     if overrides.copper_resistivity_ohm_m is not None:
-        rho = _project(rho, overrides.copper_resistivity_ohm_m, "copper resistivity")
+        rho = proj(rho, overrides.copper_resistivity_ohm_m, "copper resistivity")
     if overrides.copper_tempco_per_k is not None:
-        alpha = _project(alpha, overrides.copper_tempco_per_k, "copper temperature coefficient")
-    return replace(stackup, dielectrics=tuple(dielectrics), mask_top=mask(stackup.mask_top),
-                   mask_bottom=mask(stackup.mask_bottom), copper_resistivity_ohm_m=rho,
-                   copper_tempco_per_k=alpha)
+        alpha = proj(alpha, overrides.copper_tempco_per_k, "copper temperature coefficient")
+    mask_top, mask_bottom = mask(stackup.mask_top), mask(stackup.mask_bottom)
+    return replace(stackup, dielectrics=tuple(dielectrics), mask_top=mask_top, mask_bottom=mask_bottom,
+                   copper_resistivity_ohm_m=rho, copper_tempco_per_k=alpha, warnings=tuple(warn))
+
+
+#: The warning for a solder mask the board gives no thickness (Task 1.1 minor): kept with thickness
+#: None, which the extractor's conformal mask does not model (air over that surface).
+_NO_MASK_THICKNESS = ("solder mask {}: the board gives no thickness: kept without one, so the extractor "
+                      "does not model it (air over that surface) and its epsilon_r has no effect")
 
 
 def _pick(node, head: str, what: str, name: str) -> Material:
@@ -307,6 +335,8 @@ def read_si_stackup(path) -> SiStackup:
                 continue
             masks[side] = SolderMask(name, t if t > 0 else None,
                                      _pick(layer, "epsilon_r", "solder_mask_epsilon_r", name))
+            if not t > 0:
+                warnings.append(_NO_MASK_THICKNESS.format(name))
         elif name.startswith("dielectric") or ltype in ("core", "prepreg"):
             subs = tuple(
                 SubLayer(number(g, "thickness", 0.0), value(g, "material", "") or "",
@@ -388,8 +418,10 @@ def board_si_stackup(board: Union[Board, BoardSnapshot]) -> SiStackup:
     masks: Dict[str, SolderMask] = {}
     for c in st.coatings:
         if c.kind == "mask" and c.side in ("top", "bottom") and c.side not in masks:
-            masks[c.side] = SolderMask("F.Mask" if c.side == "top" else "B.Mask",
-                                       c.thickness_mm if c.thickness_mm > 0 else None,
+            name = "F.Mask" if c.side == "top" else "B.Mask"
+            masks[c.side] = SolderMask(name, c.thickness_mm if c.thickness_mm > 0 else None,
                                        DEFAULTS["solder_mask_epsilon_r"])
+            if not c.thickness_mm > 0:
+                warnings.append(_NO_MASK_THICKNESS.format(name))
     return SiStackup(tuple(dielectrics), masks.get("top"), masks.get("bottom"),
                      has_stackup=bool(dielectrics), warnings=tuple(warnings))
