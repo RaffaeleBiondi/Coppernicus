@@ -27,11 +27,24 @@ Rules (spec D8, owner 2026-12-01; the refinement by the author):
   (as in ``results.py``, ``impedance.py``, ``coupled_noise.py``). :func:`combine` follows
   ``coupled_noise._combine``: fail if one fails; else not_judged if an item with a limit was not
   judged; else pass if one passed; else not_judged.
+* Arrival (ruling C1, Step C review): an edge that has not reached the probe inside its window
+  (``EdgeMeasurement.arrived`` False: its end value is not more than the settling band beyond both its
+  start value and the level the edge leaves, in the edge's direction; ``engine/si/measure.py``) is
+  never pass or fail: every item of that probe and edge
+  is ``not_judged`` with that reason and the hint "lengthen the simulation window", its limit and
+  source kept, so the combined verdict is not judged. The window then holds the old level or another
+  edge, and any verdict on it would be attributed to the wrong edge.
 * Certainty: a fail already seen in the window stays a fail; a pass that needs the edge to have
   settled (threshold crossings, noise margin, ringback, settling time, the last threshold crossing)
   is ``not_judged`` when it has not settled. "Levels reached" passes once VIH (VIL) is reached in the
-  window; not reached, it fails when the edge has settled short of it by the window's end and is
-  ``not_judged`` ("lengthen the simulation window") when it has not settled.
+  window. Not reached, it fails only when the edge has settled and even v_final + band stays below VIH
+  (falling: v_final - band above VIL; band the settling band, the default 5 % or the user's): the
+  settled level is known only to within the band, so the default band alone never makes a fail
+  (coordinator's ruling, Step C fix wave). Otherwise it is ``not_judged`` with the hint. The same band
+  rule holds for the other items that fail on the settled level: a negative noise margin fails only
+  beyond the band, and a receiver with no last threshold crossing fails delay_max_s only when it settled
+  where v_final +/- band cannot reach its threshold, or when it is still short of it at the window's
+  end more than delay_max_s after the driver's 50 % crossing (a lower bound).
 
 IBIS source of these rules: IBIS Version 4.2 (ibis.org/ver4.2/ver4_2.txt), keyword [Model Spec],
 "Usage Rules", read verbatim in the public text file on 2026-12-03: the [Model Spec] Vinh/Vinl
@@ -56,7 +69,7 @@ models are read by attribute), so ``signal_integrity.py`` uses it without loadin
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 if TYPE_CHECKING:                                   # type hints only: no engine import at run time
@@ -71,6 +84,12 @@ LATER_DYNAMIC_KEYS = {"high": ("D_overshoot_area_h", "D_overshoot_ampl_h"),   # 
                       "low": ("D_overshoot_area_l", "D_overshoot_ampl_l")}
 LIMIT_KEYS = ("overshoot_v", "undershoot_v", "ringback_margin_v", "settling_band_v", "settling_time_s",
               "delay_max_s", "delay_min_s", "rise_time_max_s", "fall_time_max_s")
+# The line-impedance limits a channel's ``limits`` may also carry (judged by ``si extract``, not here):
+# accepted and checked by :func:`check_limits` with the project's bounds, never used by the waveform rules.
+Z0_LIMIT_KEYS = ("z0_min_ohm", "z0_max_ohm")
+# Limits that are a band, a time span or an impedance, so cannot be 0 (the project's bounds, one rule).
+LIMITS_ABOVE_ZERO = ("settling_band_v", "settling_time_s", "rise_time_max_s", "fall_time_max_s",
+                     *Z0_LIMIT_KEYS)
 SOURCE_KINDS = ("ibis", "preset", "user")
 
 NO_THRESHOLDS_REASON = ("no input thresholds (IBIS Vinh/Vinl, a JESD8 preset or the user's vinl_v/vinh_v): "
@@ -78,6 +97,10 @@ NO_THRESHOLDS_REASON = ("no input thresholds (IBIS Vinh/Vinl, a JESD8 preset or 
                         "(D8 refinement)")
 NOT_SETTLED_REASON = "not settled by the window's end: a pass here needs the edge settled"
 LENGTHEN_HINT = "lengthen the simulation window"
+NOT_ARRIVED_REASON = ("the edge has not arrived at the probe in its window (its end value is not more than "
+                      "the settling band beyond both its start value and the level the edge leaves): "
+                      "nothing on this edge is judged; "
+                      f"{LENGTHEN_HINT} (or end each probe's window at the next edge's arrival there)")
 
 ASSUMPTIONS: Tuple[str, ...] = (
     "verdicts only against manufacturer data (the model's IBIS Vinh/Vinl and [Model Spec] "
@@ -105,10 +128,16 @@ ASSUMPTIONS: Tuple[str, ...] = (
     "note naming the IBIS values replaced",
     "delay, settling time, ringback, rise/fall time and overshoot/undershoot beyond v_high/v_low are judged "
     "only against the user's limits; without one they are ranked and not judged (D8)",
+    "an edge that has not arrived at the probe in its window (its end value not more than the settling band "
+    "beyond both its start value and the level the edge leaves) is never pass or fail: every item on it is "
+    "not judged, its limit kept (ruling C1)",
     "a pass that needs the edge settled (threshold crossings, noise margin, ringback, settling time, the "
     "last threshold crossing) is not judged when it has not settled; a fail already seen in the window stays "
-    "a fail; levels reached pass once VIH (VIL) is reached; not reached, they fail when the edge has settled "
-    "short of it by the window's end, and are not judged (lengthen the simulation window) when it has not",
+    "a fail; levels reached pass once VIH (VIL) is reached; not reached, they fail only when the edge has "
+    "settled and even v_final + band stays below VIH (v_final - band above VIL), else they are not judged "
+    "(lengthen the simulation window); the same band rule for a negative noise margin and for a missing last "
+    "threshold crossing, which also fails when the receiver is still short of its threshold at the window's "
+    "end more than delay_max_s after the driver's 50 % crossing (a lower bound)",
     "the default settling band (5 % of the stated swing) is for the measurement only: settling time is "
     "judged only against the user's limits.settling_time_s (D8), never against a default; the band still "
     "decides whether an edge counts as settled, which the settled-dependent items above use",
@@ -337,24 +366,28 @@ def resolve_thresholds(*, entered: Optional[Thresholds] = None,
 
 
 def check_limits(limits: Optional[Mapping[str, Any]]) -> Dict[str, float]:
-    """The user's channel ``limits`` checked: known keys only (:data:`LIMIT_KEYS`), finite numbers
-    >= 0, settling_band_v > 0, delay_min_s <= delay_max_s."""
+    """The user's channel ``limits`` checked with the project's bounds (one rule per key): known keys
+    only (:data:`LIMIT_KEYS`, and :data:`Z0_LIMIT_KEYS`, which the waveform rules do not use), finite
+    numbers >= 0, those of :data:`LIMITS_ABOVE_ZERO` > 0, delay_min_s <= delay_max_s, z0_min_ohm <
+    z0_max_ohm."""
     if limits is None:
         return {}
     if not isinstance(limits, Mapping):
         raise ValueError("limits must be a mapping of limit names to numbers")
     out: Dict[str, float] = {}
     for key, value in limits.items():
-        if key not in LIMIT_KEYS:
-            raise ValueError(f"unknown limit {key!r}: one of {', '.join(LIMIT_KEYS)}")
+        if key not in LIMIT_KEYS + Z0_LIMIT_KEYS:
+            raise ValueError(f"unknown limit {key!r}: one of {', '.join(LIMIT_KEYS + Z0_LIMIT_KEYS)}")
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError(f"limits.{key} must be a finite number, got {value!r}")
-        if value < 0 or (key == "settling_band_v" and value == 0):
-            bound = "> 0" if key == "settling_band_v" else ">= 0"
-            raise ValueError(f"limits.{key} must be {bound}, got {value!r}")
+        above = key in LIMITS_ABOVE_ZERO
+        if value < 0 or (above and value == 0):
+            raise ValueError(f"limits.{key} must be {'> 0' if above else '>= 0'}, got {value!r}")
         out[key] = float(value)
     if "delay_min_s" in out and "delay_max_s" in out and out["delay_min_s"] > out["delay_max_s"]:
         raise ValueError("limits.delay_min_s must not exceed limits.delay_max_s")
+    if "z0_min_ohm" in out and "z0_max_ohm" in out and out["z0_min_ohm"] >= out["z0_max_ohm"]:
+        raise ValueError("limits.z0_max_ohm must be above limits.z0_min_ohm")
     return out
 
 
@@ -426,6 +459,21 @@ def _user(key: str) -> Source:
     return Source("user", key=f"limits.{key}")
 
 
+def _cannot_reach(v_final: float, band: float, threshold: float, rising: bool) -> bool:
+    """The band rule (module docstring): even v_final + band stays below the threshold (falling: v_final -
+    band above it)."""
+    return v_final + band < threshold if rising else v_final - band > threshold
+
+
+def _band_words(band: float, band_from: str) -> str:
+    return f"the settling band +-{band:.4g} V ({band_from})"
+
+
+def _not_arrived(entries: List[Verdict]) -> List[Verdict]:
+    """Ruling C1: every entry of an edge that has not arrived at the probe is not judged, its limit kept."""
+    return [replace(v, verdict=NOT_JUDGED, reason=NOT_ARRIVED_REASON) for v in entries]
+
+
 def judge_edge(m: "EdgeMeasurement", *, probe: str, edge_index: int, thresholds: Optional[Thresholds],
                overshoot_limits: Optional[OvershootLimits] = None,
                limits: Optional[Mapping[str, Any]] = None) -> List[Verdict]:
@@ -456,12 +504,18 @@ def judge_edge(m: "EdgeMeasurement", *, probe: str, edge_index: int, thresholds:
         name, th, src = ("VIH", thresholds.vinh_v, thresholds.vinh_source) if rising else \
             ("VIL", thresholds.vinl_v, thresholds.vinl_source)
         extreme = f"{'highest' if rising else 'lowest'} {reached:.4g} V"
+        band = _band_words(m.settle_band_v, m.settle_band_from)
         if _ok(reached, th, level_kind):
             e.add("levels_reached_v", reached, th, level_kind, src, PASS)
-        elif m.settled:
+        elif m.settled and _cannot_reach(m.v_final_v, m.settle_band_v, th, rising):
             e.add("levels_reached_v", reached, th, level_kind, src, FAIL,
-                  f"{name} {th:g} V not reached: the edge settled at {m.settled_level_v:.4g} V, "
-                  f"{'below' if rising else 'above'} it, by the window's end ({extreme})")
+                  f"{name} {th:g} V not reached: the edge settled at {m.v_final_v:.4g} V, "
+                  f"{'below' if rising else 'above'} it by more than {band}, by the window's end ({extreme})")
+        elif m.settled:
+            e.add("levels_reached_v", reached, th, level_kind, src, NOT_JUDGED,
+                  f"{name} {th:g} V not reached in the window ({extreme}); the edge settled at "
+                  f"{m.v_final_v:.4g} V, within {band} of it, so its level may still reach it: "
+                  f"{LENGTHEN_HINT} or narrow limits.settling_band_v")
         else:
             e.add("levels_reached_v", reached, th, level_kind, src, NOT_JUDGED,
                   f"{name} {th:g} V not reached in the window ({extreme}) and the edge has not settled "
@@ -478,8 +532,13 @@ def judge_edge(m: "EdgeMeasurement", *, probe: str, edge_index: int, thresholds:
             else:
                 e.add(item, n, 1, "max", source, PASS)
         nm = m.noise_margin_high_v if rising else m.noise_margin_low_v
-        e.judge("noise_margin_v", nm, 0.0, "min", src, "V", needs_settled=True,
-                missing=NOT_SETTLED_REASON if not m.settled else "no settled level")
+        if nm is not None and nm < 0.0 and nm + m.settle_band_v >= 0.0:
+            e.add("noise_margin_v", nm, 0.0, "min", src, NOT_JUDGED,
+                  f"{nm:.4g} V, below 0 but within {band} of the settled level, which is known only to "
+                  f"within it: {LENGTHEN_HINT} or narrow limits.settling_band_v")
+        else:
+            e.judge("noise_margin_v", nm, 0.0, "min", src, "V", needs_settled=True,
+                    missing=NOT_SETTLED_REASON if not m.settled else "no settled level")
 
     # the model's [Model Spec] overshoot limits (absolute pad voltages)
     if overshoot_limits is not None:
@@ -524,7 +583,7 @@ def judge_edge(m: "EdgeMeasurement", *, probe: str, edge_index: int, thresholds:
         e.judge(item, value, lim[key], "max", _user(key), "s", needs_settled=False, missing=why)
     else:
         e.ranked(item, value, "max", key, f"{m.levels_name}" + ("" if value is not None else f"; {why}"))
-    return e.out
+    return e.out if getattr(m, "arrived", True) else _not_arrived(e.out)
 
 
 def _judge_overshoot(e: _Edge, m: "EdgeMeasurement", ol: OvershootLimits) -> None:
@@ -615,22 +674,40 @@ def _ringback_words(m: "EdgeMeasurement") -> str:
     return "; ".join(n for n in m.notes if "ringback" in n) or "no ringback measured"
 
 
-def judge_delay(d: "DelayMeasurement", *, probe: str, edge_index: int, receiver_settled: bool,
-                thresholds: Optional[Thresholds] = None,
-                limits: Optional[Mapping[str, Any]] = None) -> List[Verdict]:
+def judge_delay(d: "DelayMeasurement", *, probe: str, edge_index: int,
+                receiver_settled: Optional[bool] = None, thresholds: Optional[Thresholds] = None,
+                limits: Optional[Mapping[str, Any]] = None,
+                receiver: Optional["EdgeMeasurement"] = None) -> List[Verdict]:
     """The delay entries of one receiver over one edge: the 50 % pad-to-pad delay against
     delay_max_s and delay_min_s; the delay to the receiver threshold, its last crossing against
-    delay_max_s (a pass needs the receiver settled, ``receiver_settled`` from its EdgeMeasurement) and
-    its first crossing against delay_min_s. Without a limit: ranked, not judged; without thresholds the
-    threshold delay is not judged (D8 refinement). ``d`` must have been measured with ``thresholds``."""
+    delay_max_s (a pass needs the receiver settled) and its first crossing against delay_min_s. Without
+    a limit: ranked, not judged; without thresholds the threshold delay is not judged (D8 refinement),
+    the user's delay limits kept (they hold back a pass). ``d`` must have been measured with
+    ``thresholds``.
+
+    ``receiver``: the receiver's EdgeMeasurement over the same window (give it): an edge that has not
+    arrived at the receiver is then never pass or fail (ruling C1), and a missing last threshold
+    crossing fails delay_max_s only when certain (module docstring: settled where v_final +/- band cannot
+    reach the threshold, or still short of it at the window's end more than delay_max_s after the
+    driver's 50 % crossing). ``receiver_settled`` alone (its ``settled``) cannot tell those apart, so
+    then a missing last crossing is not judged. One of the two is needed; given both, they must agree."""
     lim = check_limits(limits)
     rising = d.edge.direction == RISING
+    if receiver is not None:
+        if receiver.edge != d.edge:
+            raise ValueError(f"the receiver was measured over {receiver.edge}, not the delay's window "
+                             f"{d.edge}")
+        if receiver_settled is not None and bool(receiver_settled) != receiver.settled:
+            raise ValueError("receiver_settled disagrees with the receiver's measurement")
+        receiver_settled = receiver.settled
+    elif receiver_settled is None:
+        raise ValueError("give receiver (the receiver's EdgeMeasurement) or receiver_settled")
     if thresholds is not None:
         want = thresholds.vinh_v if rising else thresholds.vinl_v
         if d.threshold_v != want:
             raise ValueError(f"the delay was measured to the threshold {d.threshold_v}, not the one judged "
                              f"({want:g} V)")
-    e = _Edge(probe, d.edge.direction, edge_index, receiver_settled)
+    e = _Edge(probe, d.edge.direction, edge_index, bool(receiver_settled))
     why = "; ".join(d.notes) or "not measured"
     keyed = [(k, kind) for k, kind in (("delay_max_s", "max"), ("delay_min_s", "min")) if k in lim]
     for key, kind in keyed:
@@ -639,23 +716,64 @@ def judge_delay(d: "DelayMeasurement", *, probe: str, edge_index: int, receiver_
         e.ranked("delay_50_s", d.delay_50_s, "max", "delay_max_s", "" if d.delay_50_s is not None else why)
 
     if thresholds is None:
-        e.add("delay_threshold_s", None, None, "max", None, NOT_JUDGED, NO_THRESHOLDS_REASON)
-        return e.out
-    for key, kind in keyed:
-        if kind == "min":
-            e.judge("delay_threshold_s", d.delay_threshold_first_s, lim[key], kind, _user(key), "s",
-                    needs_settled=False, missing=why)
-        elif d.delay_threshold_last_s is None and d.t_from_50_s is not None and receiver_settled:
-            e.add("delay_threshold_s", None, lim[key], kind, _user(key), FAIL,
-                  f"the receiver is not beyond {d.threshold_name} at the end of the settled window: {why}")
-        else:
-            e.judge("delay_threshold_s", d.delay_threshold_last_s, lim[key], kind, _user(key), "s",
-                    needs_settled=True, missing=why if receiver_settled else f"{NOT_SETTLED_REASON}; {why}")
-    if not keyed:
-        e.ranked("delay_threshold_s", d.delay_threshold_last_s, "max", "delay_max_s",
-                 "to the last threshold crossing"
-                 + ("" if d.delay_threshold_last_s is not None else f"; {why}"))
-    return e.out
+        for key, kind in keyed:                     # one rule with ringback_margin_v: the limit is kept
+            e.add("delay_threshold_s", None, lim[key], kind, _user(key), NOT_JUDGED,
+                  NO_THRESHOLDS_REASON + "; the threshold delay is measured to VIH/VIL")
+        if not keyed:
+            e.add("delay_threshold_s", None, None, "max", None, NOT_JUDGED, NO_THRESHOLDS_REASON)
+    else:
+        for key, kind in keyed:
+            if kind == "min":
+                e.judge("delay_threshold_s", d.delay_threshold_first_s, lim[key], kind, _user(key), "s",
+                        needs_settled=False, missing=why)
+            elif d.delay_threshold_last_s is not None:
+                e.judge("delay_threshold_s", d.delay_threshold_last_s, lim[key], kind, _user(key), "s",
+                        needs_settled=True, missing=why)
+            else:
+                _missing_last_crossing(e, d, lim[key], receiver, why)
+        if not keyed:
+            e.ranked("delay_threshold_s", d.delay_threshold_last_s, "max", "delay_max_s",
+                     "to the last threshold crossing"
+                     + ("" if d.delay_threshold_last_s is not None else f"; {why}"))
+    return e.out if receiver is None or getattr(receiver, "arrived", True) else _not_arrived(e.out)
+
+
+def _missing_last_crossing(e: _Edge, d: "DelayMeasurement", limit: float,
+                           receiver: Optional["EdgeMeasurement"], why: str) -> None:
+    """No last threshold crossing in the window (the receiver never crossed, or ended back beyond its
+    threshold) against delay_max_s: a fail only when certain (module docstring), else not judged."""
+    item, src, name, th = "delay_threshold_s", _user("delay_max_s"), d.threshold_name, d.threshold_v
+    rising = d.edge.direction == RISING
+    if receiver is None or d.t_from_50_s is None:
+        need = ("the receiver's measurement (receiver=) is needed to fail it" if receiver is None
+                else "the driver does not cross 50 % in the window")
+        e.add(item, None, limit, "max", src, NOT_JUDGED,
+              f"no last {name} crossing in the window ({why}); {need}")
+        return
+    v_end, band = receiver.v_final_v, receiver.settle_band_v
+    short = v_end < th if rising else v_end > th          # on the wrong side of the threshold at the end
+    lower = receiver.t_final_s - d.t_from_50_s
+    words = _band_words(band, receiver.settle_band_from)
+    if receiver.settled and _cannot_reach(v_end, band, th, rising):
+        e.add(item, None, limit, "max", src, FAIL,
+              f"the receiver settled at {v_end:.4g} V, {'below' if rising else 'above'} {name} {th:g} V by "
+              f"more than {words}: it never crosses it")
+    elif short and lower > limit:
+        e.add(item, lower, limit, "max", src, FAIL,
+              f"the receiver is still {'below' if rising else 'above'} {name} {th:g} V at the window's end, "
+              f"{lower:.4g} s after the driver's 50 % crossing: its last crossing comes later, so the delay "
+              f"is at least that, above its limit {limit:.4g} s")
+    elif not short:
+        e.add(item, None, limit, "max", src, NOT_JUDGED,
+              f"the receiver is beyond {name} {th:g} V for the whole window: no crossing to time ({why})")
+    elif receiver.settled:
+        e.add(item, None, limit, "max", src, NOT_JUDGED,
+              f"the receiver settled at {v_end:.4g} V, within {words} of {name} {th:g} V, so it may still "
+              f"cross it: {LENGTHEN_HINT} or narrow limits.settling_band_v")
+    else:
+        e.add(item, None, limit, "max", src, NOT_JUDGED,
+              f"{NOT_SETTLED_REASON}; no last {name} crossing yet, {lower:.4g} s after the driver's 50 % "
+              f"crossing ({why}): {LENGTHEN_HINT}")
 
 
 # ---------------------------------------------------------------------------- combining, ranking
@@ -683,13 +801,14 @@ def combine(verdicts: Sequence[Verdict]) -> Tuple[str, str]:
 
 
 def ranked(verdicts: Sequence[Verdict]) -> List[Verdict]:
-    """The entries nothing judges (no limit) that have a value, item by item (in first-seen order),
-    worst first: largest first for a "max" item (delay, settling, overshoot), smallest first for a
-    "min" item (margins)."""
-    items: Dict[str, List[Verdict]] = {}
+    """The entries nothing judges (no limit) that have a value, one group per item and limit kind (in
+    first-seen order: ``levels_reached_v`` is a "min" item on rising edges and a "max" item on falling
+    ones, kept apart), worst first: largest first for a "max" item (delay, settling, overshoot),
+    smallest first for a "min" item (margins)."""
+    items: Dict[Tuple[str, str], List[Verdict]] = {}
     for v in verdicts:
         if v.verdict == NOT_JUDGED and v.limit is None and v.value is not None:
-            items.setdefault(v.item, []).append(v)
+            items.setdefault((v.item, v.limit_kind), []).append(v)
     out: List[Verdict] = []
     for group in items.values():
         out += sorted(group, key=lambda v: -v.value if v.limit_kind == "max" else v.value)

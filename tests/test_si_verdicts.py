@@ -306,15 +306,16 @@ def test_ibis_path_fails_on_peak_and_on_multiple_crossings(synthetic):
 
 def test_preset_path_cites_name_and_citation():
     """A JESD8 preset the user chose: the judged items cite its name and citation; a noise
-    margin below 0 fails (settled 1.9 V against VIH 2.0 V)."""
+    margin below 0 by more than the settling band fails (settled 1.8 V against VIH 2.0 V; default band
+    0.165 V; re-pitched from 1.9 V by the Step C fix-wave band rule, which makes 1.9 V not judged)."""
     th = preset_thresholds("jesd8_lvcmos33", vinl_v=0.8, vinh_v=2.0,
                            citation="JESD8C LVTTL/LVCMOS 3.3 V levels, KiPI LOGIC_LEVELS")
     assert th.vinh_source == Source(kind="preset", name="jesd8_lvcmos33",
                                     citation="JESD8C LVTTL/LVCMOS 3.3 V levels, KiPI LOGIC_LEVELS")
-    low = _ring(peak_v=2.4, dip_v=1.85, v_high=1.9)
+    low = _ring(peak_v=2.4, dip_v=1.75, v_high=1.8)
     got = _by_item(judge_edge(_measure(low, th), probe="U9.4", edge_index=1, thresholds=th))
     nm = got["noise_margin_v"][0]
-    assert nm.verdict == FAIL and nm.value == pytest.approx(-0.1, rel=REL) and nm.source.kind == "preset"
+    assert nm.verdict == FAIL and nm.value == pytest.approx(-0.2, rel=REL) and nm.source.kind == "preset"
     assert got["levels_reached_v"][0].verdict == PASS            # it did reach VIH (at its peak)
     assert "jesd8_lvcmos33" in nm.source.text() and "JESD8C" in nm.source.text()
 
@@ -498,11 +499,15 @@ def test_dynamic_overshoot_window_opens_once_at_the_first_crossing(invented):
 def test_dynamic_overshoot_already_beyond_at_the_window_start(invented):
     """A window that starts while the pad is beyond S (an excursion begun before it): the time from
     the window's start is a lower bound: beyond D_overshoot_time (rx_fast, 10 ps; here 21.4 ps) it
-    fails; within it (rx_dyn, 1 ns) not judged, "began before this edge's window"."""
-    late = Edge(RISING, 1.2e-9, 5e-9)
-    fast = _dyn("rx_fast", invented, _ring(peak_v=4.0), edge=late)["overshoot_high_time_s"][0]
+    fails; within it (rx_dyn, 1 ns) not judged, "began before this edge's window". The window is the
+    next (falling) edge's, which arrives in it at 2.5 ns (ruling C1: a window that holds no arrival of
+    its own edge is never judged, so the rising window starting at the peak used before is now not
+    judged)."""
+    late = Edge(FALLING, 1.2e-9, 5e-9)
+    v = np.minimum(_ring(peak_v=4.0), _pwl([(2.5e-9, 4.0), (2.7e-9, 0.0)]))
+    fast = _dyn("rx_fast", invented, v, edge=late)["overshoot_high_time_s"][0]
     assert fast.verdict == FAIL and fast.value == pytest.approx(0.2 / 1.4 * 0.15e-9, rel=REL)
-    slow = _dyn("rx_dyn", invented, _ring(peak_v=4.0), edge=late)["overshoot_high_time_s"][0]
+    slow = _dyn("rx_dyn", invented, v, edge=late)["overshoot_high_time_s"][0]
     assert slow.verdict == NOT_JUDGED and slow.limit == 1e-9
     assert "began before this edge's window" in slow.reason
 
@@ -543,11 +548,12 @@ def test_dynamic_overshoot_low_side_mirrors(invented):
 
 
 def test_levels_reached_fails_when_settled_below_and_is_not_judged_unsettled():
-    """VIH not reached: settled below it by the window's end -> fail; still moving at the window's
-    end -> not judged with the hint "lengthen the simulation window" (the limit and source kept, so
-    it holds back a pass). Mirrored on a falling edge (VIL)."""
+    """VIH not reached: settled below it by more than the band by the window's end -> fail (1.8 V; 1.9 V,
+    within the default band 0.165 V, is not judged since the Step C fix-wave band rule); still moving at
+    the window's end -> not judged with the hint "lengthen the simulation window" (the limit and source
+    kept, so it holds back a pass). Mirrored on a falling edge (VIL)."""
     th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
-    low = _pwl([(1.0e-9, 0.0), (1.2e-9, 1.9)])
+    low = _pwl([(1.0e-9, 0.0), (1.2e-9, 1.8)])
     (x,) = _by_item(judge_edge(_measure(low, th), probe="R", edge_index=0, thresholds=th))["levels_reached_v"]
     assert (x.verdict, x.limit, x.source.key) == (FAIL, 2.0, "thresholds.vinh_v") and "settled" in x.reason
     slow = _pwl([(1.0e-9, 0.0), (5.0e-9, 1.9)])
@@ -715,8 +721,8 @@ def test_corner_and_solve_verdict_blocks_of_the_solve_document():
     th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
     good = judge_edge(_measure(_ring(), th), probe="R", edge_index=0, thresholds=th,
                       limits={"overshoot_v": 0.5})
-    low = judge_edge(_measure(_pwl([(1.0e-9, 0.0), (1.2e-9, 1.9)]), th), probe="R", edge_index=0,
-                     thresholds=th, limits={"overshoot_v": 0.5})
+    low = judge_edge(_measure(_pwl([(1.0e-9, 0.0), (1.2e-9, 1.8)]), th), probe="R", edge_index=0,
+                     thresholds=th, limits={"overshoot_v": 0.5})             # 1.8 V: beyond the band of VIH
     block = corner_verdicts(good)
     assert (block["verdict"], block["verdict_note"]) == combine(good)
     assert block["verdicts"] == [v.to_dict() for v in good]
@@ -745,3 +751,190 @@ def test_signal_integrity_never_loads_the_engine():
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                          timeout=120).stdout.split()
     assert out == ["False", "False"]
+
+
+# ---------------------------------------------------------------------------- Step C fix wave (part V)
+
+ALL_LIMITS = {"overshoot_v": 0.5, "undershoot_v": 0.5, "ringback_margin_v": 0.2, "settling_time_s": 0.5e-9,
+              "rise_time_max_s": 1e-9, "fall_time_max_s": 1e-9, "delay_max_s": 2e-9, "delay_min_s": 0.1e-9}
+
+
+def _late_ramp(t, at_s):
+    """An ideal 0.1 ns ramp from 0 to 3.3 V starting at ``at_s``."""
+    return 3.3 * np.clip((t - at_s) / 0.1e-9, 0.0, 1.0)
+
+
+def _never_judged(entries):
+    assert entries, "no entries"
+    for x in entries:
+        assert x.verdict == NOT_JUDGED, (x.item, x.verdict, x.reason)
+        assert "not arrived" in x.reason and "lengthen the simulation window" in x.reason, (x.item, x.reason)
+    assert combine(entries)[0] == NOT_JUDGED
+
+
+def test_an_edge_not_arrived_at_the_probe_is_never_judged(invented):
+    """Review V-C1, ruling C1, with the review's probe (invented times): an edge that has not reached the
+    probe inside its window is never pass or fail, every item not judged with that reason and the hint,
+    every limit kept (so the combined verdict is not judged); the settling time of a waveform that never
+    moved never passes. (a) a step at 0, the run stopped at 1 ns, the receiver's flight delay 1.3 ns;
+    (b) a sequence 0001110 (UI 1 ns, the default stop one UI after the last edge, 7 ns) whose falling
+    edge reaches the receiver at 7.3 ns; (c) the same flat window with an IBIS receiver's S/D overshoot
+    limits, which a flat 0 V used to pass."""
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    t = np.linspace(0.0, 1e-9, 1001)
+    m = measure_edge(t, _late_ramp(t, 1.3e-9), Edge(RISING, 0.0, 1e-9), v_low_v=0.0, v_high_v=3.3,
+                     vinl_v=0.8, vinh_v=2.0)
+    got = judge_edge(m, probe="U2.1", edge_index=0, thresholds=th, limits=ALL_LIMITS)
+    _never_judged(got)
+    held = {x.item for x in got if x.limit is not None}
+    assert {"levels_reached_v", "noise_margin_v", "settling_time_s", "overshoot_v", "rise_time_s"} <= held
+    seq_t = np.linspace(0.0, 7e-9, 7001)
+    rx = _late_ramp(seq_t, 3e-9 + 1.3e-9) - _late_ramp(seq_t, 6e-9 + 1.3e-9)
+    drv = _late_ramp(seq_t, 3e-9) - _late_ramp(seq_t, 6e-9)
+    fall = Edge(FALLING, 6e-9, 7e-9)
+    mf = measure_edge(seq_t, rx, fall, v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
+    _never_judged(judge_edge(mf, probe="U2.1", edge_index=1, thresholds=th, limits=ALL_LIMITS))
+    d = pad_to_pad_delay(seq_t, drv, rx, fall, v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
+    _never_judged(judge_delay(d, probe="U2.1", edge_index=1, receiver_settled=mf.settled, receiver=mf,
+                              thresholds=th, limits=ALL_LIMITS))
+    rx_dyn = invented.models["rx_dyn"]
+    ith, _ = ibis_thresholds(rx_dyn, file=invented.file, corner="typ")
+    lim = ibis_overshoot_limits(rx_dyn, file=invented.file, corner="typ")
+    mi = measure_edge(t, _late_ramp(t, 1.3e-9), Edge(RISING, 0.0, 1e-9), v_low_v=0.0, v_high_v=3.3,
+                      vinl_v=ith.vinl_v, vinh_v=ith.vinh_v, limit_levels_v=overshoot_levels(lim))
+    ibis = judge_edge(mi, probe="U2.1", edge_index=0, thresholds=ith, overshoot_limits=lim, limits=ALL_LIMITS)
+    _never_judged(ibis)
+    assert {"v_max_v", "v_min_v"} <= {x.item for x in ibis if x.limit is not None}
+
+
+def test_levels_reached_fails_only_when_the_band_cannot_reach_the_threshold():
+    """Queued Step C fix-wave item (2.5) with ruling C1: VIH not reached and settled fails only when even
+    v_final + band stays below VIH (falling: v_final - band above VIL); otherwise not judged with the
+    lengthen hint. Default band 5 % of 3.3 V = 0.165 V: settled at 1.9 V (0.1 V short of VIH 2.0 V) is
+    not judged, at 1.8 V fails; with the user's band 0.05 V, 1.9 V fails. Falling, VIL 0.8 V: settled at
+    0.9 V is not judged, at 1.0 V fails."""
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+
+    def level(v, band=None, edge=EDGE):
+        lim = None if band is None else {"settling_band_v": band}
+        meas = measure_edge(T1, v, edge, v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0,
+                            settle_band_v=band)
+        assert meas.settled
+        got = judge_edge(meas, probe="R", edge_index=0, thresholds=th, limits=lim)
+        (x,) = _by_item(got)["levels_reached_v"]
+        return x
+
+    near = level(_pwl([(1.0e-9, 0.0), (1.2e-9, 1.9)]))
+    assert (near.verdict, near.limit) == (NOT_JUDGED, 2.0)
+    assert "lengthen the simulation window" in near.reason and "band" in near.reason
+    assert level(_pwl([(1.0e-9, 0.0), (1.2e-9, 1.8)])).verdict == FAIL
+    assert level(_pwl([(1.0e-9, 0.0), (1.2e-9, 1.9)]), band=0.05).verdict == FAIL
+    falling = Edge(FALLING, 1e-9, 5e-9)
+    assert level(3.3 - _pwl([(1.0e-9, 0.0), (1.2e-9, 2.4)]), edge=falling).verdict == NOT_JUDGED
+    assert level(3.3 - _pwl([(1.0e-9, 0.0), (1.2e-9, 2.3)]), edge=falling).verdict == FAIL
+
+
+def test_noise_margin_fails_only_beyond_the_band():
+    """The queued band rule for the items that need a settled edge: a noise margin below 0 but within the
+    band (settled 0.1 V below VIH, default band 0.165 V) is not judged with the hint; beyond the band
+    (the user's band 0.05 V) it fails."""
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    low = _ring(peak_v=2.4, dip_v=1.85, v_high=1.9)
+    (nm,) = _by_item(judge_edge(_measure(low, th), probe="R", edge_index=0, thresholds=th))["noise_margin_v"]
+    assert (nm.verdict, nm.limit) == (NOT_JUDGED, 0.0) and nm.value == pytest.approx(-0.1, rel=REL)
+    assert "lengthen the simulation window" in nm.reason
+    (tight,) = _by_item(judge_edge(_measure(low, th, band=0.05), probe="R", edge_index=0, thresholds=th,
+                                   limits={"settling_band_v": 0.05}))["noise_margin_v"]
+    assert tight.verdict == FAIL
+
+
+def test_the_last_threshold_crossing_fails_only_when_certain():
+    """Review V-C1 part 2 with the band rule: no last VIH crossing in the window fails delay_max_s only when
+    certain: the receiver arrived and settled where even v_final + band cannot reach VIH (1.8 V; limit 4 ns,
+    above the window's 3.4 ns), or it arrived and is still short of VIH at the window's end later than
+    delay_max_s after the driver's 50 % crossing (a lower bound, "at least": 3.4 ns > 2 ns). Settled within
+    the band (1.9 V) or the lower bound under the limit: not judged. Without the receiver's measurement
+    (receiver_settled alone) a missing crossing never fails."""
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    t = np.arange(0, 401) * 10e-12
+    drv = np.interp(t, [0.5e-9, 0.7e-9], [0.0, 3.3])
+    edge = Edge(RISING, 0.0, 4e-9)
+
+    def last(rcv, limit=2e-9, with_receiver=True):
+        m = measure_edge(t, rcv, edge, v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
+        d = pad_to_pad_delay(t, drv, rcv, edge, v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
+        kw = {"receiver": m} if with_receiver else {}
+        got = judge_delay(d, probe="R", edge_index=0, receiver_settled=m.settled, thresholds=th,
+                          limits={"delay_max_s": limit}, **kw)
+        (x,) = [x for x in got if x.item == "delay_threshold_s"]
+        return x
+
+    stuck = np.interp(t, [1.0e-9, 1.2e-9], [0.0, 1.8])
+    x = last(stuck, limit=4e-9)
+    assert x.verdict == FAIL and "settled" in x.reason and "never crosses" in x.reason
+    near = last(np.interp(t, [1.0e-9, 1.2e-9], [0.0, 1.9]), limit=4e-9)
+    assert near.verdict == NOT_JUDGED and "lengthen the simulation window" in near.reason
+    slow = np.interp(t, [1.0e-9, 6.0e-9], [0.0, 3.3])               # 1.98 V at 4 ns, VIH 2.0 V
+    y = last(slow)
+    assert y.verdict == FAIL and "at least" in y.reason
+    assert y.value == pytest.approx(4e-9 - 0.6e-9, rel=1e-9)        # t_final - the driver's 50 % crossing
+    assert last(slow, limit=4e-9).verdict == NOT_JUDGED
+    assert last(stuck, with_receiver=False).verdict == NOT_JUDGED
+
+
+def test_ranked_keeps_rising_and_falling_extremes_apart():
+    """Review V-M4: without thresholds levels_reached_v is a "min" item on rising edges and a "max" item on
+    falling ones; ranked() keeps the two apart (one group per item and limit kind, in first-seen order),
+    each worst first."""
+    def entry(probe, value, kind):
+        return Verdict(item="levels_reached_v", probe=probe, edge=RISING if kind == "min" else FALLING,
+                       edge_index=0, value=value, limit=None, limit_kind=kind, source=None,
+                       verdict=NOT_JUDGED)
+    got = ranked([entry("R1", 3.3, "min"), entry("F1", 0.0, "max"), entry("R2", 3.0, "min"),
+                  entry("F2", 0.4, "max")])
+    assert [x.probe for x in got] == ["R2", "R1", "F2", "F1"]
+
+
+def test_a_delay_limit_without_thresholds_holds_back_like_ringback():
+    """Review V-M5: one rule for a user limit on an item that needs thresholds: without thresholds the
+    threshold delay keeps the user's delay limits (cited), so the combined verdict says not judged (no
+    thresholds), as ringback_margin_v does; without a limit it stays ranked."""
+    t = np.arange(0, 401) * 10e-12
+    drv = np.interp(t, [0.5e-9, 0.7e-9], [0.0, 3.3])
+    rcv = np.interp(t, [1.5e-9, 1.7e-9], [0.0, 3.3])
+    d = pad_to_pad_delay(t, drv, rcv, Edge(RISING, 0, 4e-9), v_low_v=0.0, v_high_v=3.3)
+    got = judge_delay(d, probe="R", edge_index=0, receiver_settled=True, thresholds=None,
+                      limits={"delay_max_s": 2e-9, "delay_min_s": 0.1e-9})
+    thr = [x for x in got if x.item == "delay_threshold_s"]
+    assert sorted(x.source.key for x in thr) == ["limits.delay_max_s", "limits.delay_min_s"]
+    assert all(x.verdict == NOT_JUDGED and x.limit is not None for x in thr)
+    verdict, note = combine(got)
+    assert verdict == NOT_JUDGED and "no input thresholds" in note
+    (bare,) = [x for x in judge_delay(d, probe="R", edge_index=0, receiver_settled=True)
+               if x.item == "delay_threshold_s"]
+    assert bare.limit is None and bare.verdict == NOT_JUDGED
+
+
+def test_limit_keys_presets_and_bounds_have_one_rule_with_the_project():
+    """Review V-M8: the verdicts' limit keys equal the project's, the project's threshold presets equal the
+    simple models' table, and each key has one bound: check_limits accepts or refuses exactly what the
+    project's loader does (0, a negative value, a small positive one; the minimum above the maximum)."""
+    from coppernicus import project
+    from coppernicus.engine.si.ibis import simple
+    from coppernicus.si_verdicts import Z0_LIMIT_KEYS
+    assert LIMIT_KEYS == project.SI_LIMIT_KEYS and Z0_LIMIT_KEYS == project.SI_Z0_LIMIT_KEYS
+    assert set(project.SI_THRESHOLD_PRESETS) == set(simple.THRESHOLD_PRESETS)
+
+    def accepts(fn, limits):
+        try:
+            fn(limits)
+        except ValueError:
+            return False
+        return True
+
+    cases = [{key: value} for key in LIMIT_KEYS + Z0_LIMIT_KEYS for value in (0.0, -1.0, 1e-9)]
+    cases += [{"delay_min_s": 2e-9, "delay_max_s": 1e-9}, {"z0_min_ohm": 50.0, "z0_max_ohm": 50.0},
+              {"z0_min_ohm": 40.0, "z0_max_ohm": 60.0}]
+    for limits in cases:
+        loaded = accepts(lambda x: project._si_limits_in(x, "c"), limits)
+        assert accepts(check_limits, limits) == loaded, limits

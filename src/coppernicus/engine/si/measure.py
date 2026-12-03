@@ -2,7 +2,9 @@
 
 Input: a probe's samples ``v(t)`` (V at s, strictly increasing times, the transient's recorded grid)
 and an :class:`Edge`, the window from the edge's start to the next edge's start (or the run's end),
-with its direction. Nothing here knows the circuit: the levels it measures against are stated by the
+with its direction. Windows are half-open, [start, end): a sample or a crossing exactly on the
+boundary between two windows belongs to the later one; the run's last sample stays in the window
+that ends there. Nothing here knows the circuit: the levels it measures against are stated by the
 caller (``v_low_v``/``v_high_v``: the driver's rails or DC levels; the receiver's VIL/VIH when known).
 No Qt, no service, NumPy only; plain frozen dataclasses out.
 
@@ -19,6 +21,17 @@ Method (each choice is in :data:`ASSUMPTIONS`, returned with every result):
 * Levels reached (``v_max_v``, ``v_min_v``): the sampled extremes of the window. The nearest sample
   lies within h/2 of the true peak, where v' = 0, so v(t*) - v(t* +- d) = v''(xi) d^2 / 2 <= max|v''|
   h^2/8 (Taylor's theorem): sampled peaks are never refined, never extrapolated.
+* Arrival: the edge has arrived at the probe when the window's end value lies, in the edge's
+  direction, more than the settling band b beyond both its start value and the stated level the edge
+  leaves (rising: v_final - v_initial > b and v_final - v_low > b; falling: mirrored, from v_high).
+  Otherwise ("not arrived": the edge reaches the probe after the window's end, the window holds only
+  the old level or an earlier edge, or the probe does not follow the edge) the edge is not settled,
+  with a note, and no verdict is made on it (ruling C1; ``coppernicus.si_verdicts``). The net move is
+  used, not the largest excursion, so a bump that returns (coupled noise, an earlier edge's ringing)
+  is no arrival, and an earlier overshoot decaying back to the old level is none either (the second
+  test). A probe that settles part-way (a resistive divider) has arrived; a 50 %-crossing test would
+  call it not arrived. An arrived edge that ends its window back within b of where it started counts
+  as "not arrived" too (conservative: nothing on it is judged).
 * Settled level: the window's last sample L, ACCEPTED only when the waveform stays within the
   settling band b around L (|v - L| <= b) for at least as long as it took to enter it:
   t_end - t_settle >= t_settle - t_start. Derived bound (author): for an exponential approach of
@@ -34,7 +47,8 @@ Method (each choice is in :data:`ASSUMPTIONS`, returned with every result):
 * Rise / fall time: from the first crossing of the start level to the first crossing of the end level,
   both in the edge's direction; default levels 10 % and 90 % of the stated swing, or two stated
   absolute levels; the levels are named in the result. ``t_50_s`` is the first crossing of 50 % of the
-  stated swing in the edge's direction.
+  stated swing in the edge's direction. Percentages lie strictly between 0 and 100: a waveform
+  sitting exactly at the 0 % or 100 % level counts as at or above it and never crosses it.
 * Ringback (rising edge): the lowest value after the first peak that follows the first VIH crossing,
   up to the settling time (the window's end when not settled), and its margin ringback - VIH; mirrored
   on a falling edge (the highest value after the first trough that follows the first VIL crossing,
@@ -66,11 +80,19 @@ DEFAULT_BAND_FROM = "default: 5 % of the stated swing"
 USER_BAND_FROM = "settling_band_v (user)"
 RINGBACK_FOUND, RINGBACK_MONOTONIC, RINGBACK_NOT_MEASURED = "found", "monotonic", "not_measured"
 
+WINDOW_ASSUMPTION = ("windows are half-open [start, end): a sample or crossing on the boundary of two "
+                     "windows belongs to the later one; the run's last sample stays in the last window")
+
 ASSUMPTIONS: Tuple[str, ...] = (
     "threshold crossings by linear interpolation between samples (time error <= (h^2/8) max|v''| / |v'|); "
     "every crossing listed, no hysteresis; a sample exactly at a level counts as at or above it",
     "levels reached (v_max_v, v_min_v) are sampled values, at most max|v''| h^2/8 from the true peak (the "
     "nearest sample lies within h/2 of it); never refined or extrapolated",
+    WINDOW_ASSUMPTION,
+    "arrival: the edge has arrived at the probe when the window's end value lies more than the settling "
+    "band beyond both its start value and the stated level the edge leaves, in the edge's direction; "
+    "otherwise it is not settled and nothing on it is judged (a bump that returns, or an earlier overshoot "
+    "decaying to the old level, is no arrival)",
     "settled level: the window's last sample, accepted only when the waveform stays inside the settling band "
     "around it at least as long as it took to enter it (an exponential approach is then within band^2/swing "
     "of its asymptote); otherwise 'not settled' and nothing that needs a settled level is given (never "
@@ -168,6 +190,7 @@ class EdgeMeasurement:
     noise_margin_low_v: Optional[float]      # VIL - v_low_reached
     notes: Tuple[str, ...]
     assumptions: Tuple[str, ...]
+    arrived: bool = True               # False: the edge has not reached the probe in the window (notes)
 
     @property
     def direction(self) -> str:
@@ -229,13 +252,14 @@ def _thresholds(vinl_v, vinh_v) -> Tuple[Optional[float], Optional[float]]:
 
 
 def _crossings(t: np.ndarray, v: np.ndarray, level: float, t_from: Optional[float],
-               t_to: Optional[float]) -> Tuple[Crossing, ...]:
+               t_to: Optional[float], open_end: bool = False) -> Tuple[Crossing, ...]:
     above = v >= level
     out = []
     for i in np.flatnonzero(above[:-1] != above[1:]):
         v0, v1, t0, t1 = v[i], v[i + 1], t[i], t[i + 1]
         tc = min(max(t0 + (level - v0) * (t1 - t0) / (v1 - v0), t0), t1)
-        if (t_from is not None and tc < t_from) or (t_to is not None and tc > t_to):
+        late = t_to is not None and (tc > t_to or (open_end and tc >= t_to))
+        if (t_from is not None and tc < t_from) or late:
             continue
         out.append(Crossing(float(tc), RISING if above[i + 1] else FALLING))
     return tuple(out)
@@ -247,6 +271,16 @@ def _first(cs: Sequence[Crossing], direction: str) -> Optional[float]:
 
 def _interp_time(t0: float, v0: float, t1: float, v1: float, level: float) -> float:
     return float(min(max(t0 + (level - v0) * (t1 - t0) / (v1 - v0), t0), t1))
+
+
+def _open_end(t: np.ndarray, edge: Edge) -> bool:
+    """Whether the window leaves out its end (half-open): yes, unless it ends at or after the run's last
+    sample, which no later window can claim."""
+    return edge.t_end_s < float(t[-1])
+
+
+def _window_crossings(t: np.ndarray, v: np.ndarray, level: float, edge: Edge) -> Tuple[Crossing, ...]:
+    return _crossings(t, v, level, edge.t_start_s, edge.t_end_s, _open_end(t, edge))
 
 
 # ---------------------------------------------------------------------------- public API
@@ -300,9 +334,10 @@ def measure_edge(t_s, v_v, edge: Edge, *, v_low_v: float, v_high_v: float, vinl_
         levels_name = f"from {a:g} V to {b:g} V (stated)"
     else:
         pa, pb = (_finite("levels_pct", x) for x in levels_pct)
-        if not 0.0 <= pa < pb <= 100.0:
-            raise ValueError(f"levels_pct must be (low, high) with 0 <= low < high <= 100, "
-                             f"got {levels_pct!r}")
+        if not 0.0 < pa < pb < 100.0:
+            raise ValueError(f"levels_pct must be (low, high) with 0 < low < high < 100, got {levels_pct!r} "
+                             "(a waveform sitting exactly at the 0 % or 100 % level counts as at or above it "
+                             "and never crosses it)")
         a, b = lo_v + pa / 100.0 * swing, lo_v + pb / 100.0 * swing
         names = (f"{pa:g} %", f"{pb:g} %")
         levels_name = f"{pa:g}-{pb:g} % of the stated swing ({lo_v:g} V to {hi_v:g} V)"
@@ -313,7 +348,8 @@ def measure_edge(t_s, v_v, edge: Edge, *, v_low_v: float, v_high_v: float, vinl_
         band_from = USER_BAND_FROM
     else:
         band, band_from = DEFAULT_BAND_FRACTION * swing, DEFAULT_BAND_FROM
-    idx = np.flatnonzero((t >= edge.t_start_s) & (t <= edge.t_end_s))
+    before_end = (t < edge.t_end_s) if _open_end(t, edge) else (t <= edge.t_end_s)
+    idx = np.flatnonzero((t >= edge.t_start_s) & before_end)
     if idx.size < 2:
         raise ValueError(f"the edge window {edge.t_start_s:g}..{edge.t_end_s:g} s holds fewer than two "
                          "samples")
@@ -324,6 +360,14 @@ def measure_edge(t_s, v_v, edge: Edge, *, v_low_v: float, v_high_v: float, vinl_
     i_max, i_min = int(np.argmax(vw)), int(np.argmin(vw))
     v_max, v_min = float(vw[i_max]), float(vw[i_min])
 
+    # arrival (ruling C1): the end value beyond the start value and the level the edge leaves, by more
+    # than the band, in the edge's direction (module docstring)
+    v_initial = float(np.interp(edge.t_start_s, t, v))
+    t_final = min(edge.t_end_s, float(t[-1]))
+    v_final = float(np.interp(t_final, t, v))
+    moved = (v_final - v_initial) if rising else (v_initial - v_final)
+    left = (v_final - lo_v) if rising else (hi_v - v_final)
+    arrived = moved > band and left > band
     # settled level: the last sample, accepted by the dwell rule (module docstring)
     last = float(vw[-1])
     out = np.abs(vw - last) > band
@@ -333,9 +377,17 @@ def measure_edge(t_s, v_v, edge: Edge, *, v_low_v: float, v_high_v: float, vinl_
         j = int(np.flatnonzero(out)[-1])           # < len - 1: the last sample is in its own band
         edge_level = last + band if vw[j] > last else last - band
         t_settle = _interp_time(tw[j], vw[j], tw[j + 1], vw[j + 1], edge_level)
-    settled = (tw[-1] - t_settle) >= (t_settle - edge.t_start_s)
+    settled = arrived and (tw[-1] - t_settle) >= (t_settle - edge.t_start_s)
     settled_level = last if settled else None
-    if not settled:
+    if not arrived:
+        notes.append(f"not arrived at the probe in the window: in the edge's ({edge.direction}) direction "
+                     f"it ends {moved:g} V beyond its start value {v_initial:g} V and {left:g} V beyond the "
+                     f"level it leaves ({lo_v if rising else hi_v:g} V), not both more than the band "
+                     f"+-{band:g} V "
+                     "(the edge reaches the probe after the window's end, or the probe does not follow it): "
+                     "not settled; no settled level, settling time, overshoot beyond the settled level, "
+                     "reached level or noise margin, and no verdict on this edge")
+    elif not settled:
         notes.append(f"not settled within the window (band +-{band:g} V around its last value {last:g} V, "
                      f"entered at {t_settle:g} s): no settled level, settling time, overshoot beyond the "
                      "settled level, reached level or noise margin")
@@ -349,7 +401,7 @@ def measure_edge(t_s, v_v, edge: Edge, *, v_low_v: float, v_high_v: float, vinl_
             raise ValueError(f"a limit level needs a name of its own, not one of {', '.join(builtin)}, "
                              f"VIL, VIH: got {name!r}")
         level_v[name] = _finite(f"limit_levels_v[{name!r}]", lv)
-    cross = {name: _crossings(t, v, lv, edge.t_start_s, edge.t_end_s) for name, lv in level_v.items()}
+    cross = {name: _window_crossings(t, v, lv, edge) for name, lv in level_v.items()}
     multiple = tuple(name for name in builtin if len(cross[name]) > 1)
 
     if rising:
@@ -365,6 +417,9 @@ def measure_edge(t_s, v_v, edge: Edge, *, v_low_v: float, v_high_v: float, vinl_
                      f"{'rise' if rising else 'fall'} time")
     elif t_b >= t_a:
         transition = t_b - t_a
+    else:
+        notes.append(f"the {end_name} level is first crossed {edge.direction} at {t_b:g} s, before the "
+                     f"{start_name} level (at {t_a:g} s): no {'rise' if rising else 'fall'} time")
     t_50 = _first(cross["50 %"], edge.direction)
 
     ring_state, ring_v, ring_t, ring_margin = RINGBACK_NOT_MEASURED, None, None, None
@@ -401,11 +456,9 @@ def measure_edge(t_s, v_v, edge: Edge, *, v_low_v: float, v_high_v: float, vinl_
                 nm_low = vinl - settled_level
 
     assumptions = ASSUMPTIONS + ((DEFAULT_BAND_ASSUMPTION,) if band_from == DEFAULT_BAND_FROM else ())
-    t_final = min(edge.t_end_s, float(t[-1]))
     return EdgeMeasurement(
-        edge=edge, v_low_v=lo_v, v_high_v=hi_v, swing_v=swing,
-        v_initial_v=float(np.interp(edge.t_start_s, t, v)),
-        t_final_s=t_final, v_final_v=float(np.interp(t_final, t, v)),
+        edge=edge, v_low_v=lo_v, v_high_v=hi_v, swing_v=swing, v_initial_v=v_initial,
+        t_final_s=t_final, v_final_v=v_final,
         v_max_v=v_max, t_max_s=float(tw[i_max]), v_min_v=v_min, t_min_s=float(tw[i_min]),
         overshoot_v=v_max - hi_v, undershoot_v=lo_v - v_min,
         settle_band_v=band, settle_band_from=band_from, settled=bool(settled), settled_level_v=settled_level,
@@ -420,7 +473,7 @@ def measure_edge(t_s, v_v, edge: Edge, *, v_low_v: float, v_high_v: float, vinl_
         v_high_reached_v=settled_level if rising else None,
         v_low_reached_v=None if rising else settled_level,
         noise_margin_high_v=nm_high, noise_margin_low_v=nm_low,
-        notes=tuple(notes), assumptions=assumptions)
+        notes=tuple(notes), assumptions=assumptions, arrived=bool(arrived))
 
 
 def pad_to_pad_delay(t_s, v_from_v, v_to_v, edge: Edge, *, v_low_v: float, v_high_v: float,
@@ -441,11 +494,11 @@ def pad_to_pad_delay(t_s, v_from_v, v_to_v, edge: Edge, *, v_low_v: float, v_hig
     if not (hi > lo and to_hi > to_lo):
         raise ValueError("each pad's stated v_high must be above its v_low")
     vinl, vinh = _thresholds(vinl_v, vinh_v)
-    d, w0, w1 = edge.direction, edge.t_start_s, edge.t_end_s
+    d = edge.direction
     notes = []
     level_from, level_to = lo + 0.5 * (hi - lo), to_lo + 0.5 * (to_hi - to_lo)
-    t_from = _first(_crossings(t, v_from, level_from, w0, w1), d)
-    t_to = _first(_crossings(t, v_to, level_to, w0, w1), d)
+    t_from = _first(_window_crossings(t, v_from, level_from, edge), d)
+    t_to = _first(_window_crossings(t, v_to, level_to, edge), d)
     if t_from is None:
         notes.append(f"the driver pad does not cross 50 % of its swing ({level_from:g} V) {d} in the window")
     if t_to is None:
@@ -454,7 +507,7 @@ def pad_to_pad_delay(t_s, v_from_v, v_to_v, edge: Edge, *, v_low_v: float, v_hig
     th_name = th = t_first = t_last = None
     if vinl is not None:
         th_name, th = ("VIH", vinh) if d == RISING else ("VIL", vinl)
-        cs = _crossings(t, v_to, th, w0, w1)
+        cs = _window_crossings(t, v_to, th, edge)
         t_first = _first(cs, d)
         if not cs:
             notes.append(f"the receiver pad does not cross {th_name} ({th:g} V) in the window")
@@ -469,4 +522,5 @@ def pad_to_pad_delay(t_s, v_from_v, v_to_v, edge: Edge, *, v_low_v: float, v_hig
                             t_to_50_s=t_to, delay_50_s=delay_50, threshold_name=th_name, threshold_v=th,
                             t_threshold_first_s=t_first, t_threshold_last_s=t_last,
                             delay_threshold_first_s=first_delay, delay_threshold_last_s=last_delay,
-                            notes=tuple(notes), assumptions=(ASSUMPTIONS[0], ASSUMPTIONS[-1]))
+                            notes=tuple(notes),
+                            assumptions=(ASSUMPTIONS[0], WINDOW_ASSUMPTION, ASSUMPTIONS[-1]))

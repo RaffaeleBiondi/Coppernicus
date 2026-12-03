@@ -442,3 +442,72 @@ def test_assumptions_are_returned_as_data():
     for words in ("linear interpolation", "h^2/8", "as long as it took", "first crossings"):
         assert words in text
     assert set(measure.ASSUMPTIONS) <= set(m.assumptions)
+
+
+# ---------------------------------------------------------------------------- Step C fix wave (part V)
+
+def test_an_edge_that_has_not_arrived_is_not_settled_and_says_so():
+    """Review V-C1 (ruling C1): a probe whose edge arrives after its window's end (a step at 0, the
+    receiver's flight delay 1.3 ns, the run stopped at 1 ns) holds only the old level. It used to count
+    as settled (settling time 0). Arrival: the window's end value lies more than the settling band beyond
+    its start value and the level the edge leaves, in the edge's direction; here it has not moved, so the
+    edge has not arrived: not settled, no settled level, settling time or noise margin, and a note says
+    why. Nor has it in a window holding only an earlier edge, or an earlier overshoot decaying back to
+    the old level; a probe that settles at 40 % of the swing (a divider) has arrived."""
+    t = np.linspace(0.0, 1e-9, 1001)
+    v = 3.3 * np.clip((t - 1.3e-9) / 0.1e-9, 0.0, 1.0)                 # flat at 0 V inside the run
+    m = measure_edge(t, v, Edge(RISING, 0.0, 1e-9), v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
+    assert m.arrived is False and m.settled is False
+    assert m.settled_level_v is None and m.settling_time_s is None and m.noise_margin_high_v is None
+    assert any(n.startswith("not arrived") for n in m.notes)
+    # a window that holds only the previous edge (opposite direction) has not arrived either
+    t2 = np.arange(0, 3001) * 1e-12
+    falls = 3.3 - 3.3 * np.clip((t2 - 1.3e-9) / 0.1e-9, 0.0, 1.0)      # the earlier falling edge, late
+    m2 = measure_edge(t2, falls, Edge(RISING, 1e-9, 3e-9), v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
+    assert m2.arrived is False and m2.v_max_v == pytest.approx(3.3, rel=REL)
+    decay = _pwl(T1, [(1.0e-9, 4.0), (2.0e-9, 3.3)])                    # an overshoot decaying to 3.3 V
+    assert measure_edge(T1, decay, Edge(FALLING, 1e-9, 5e-9), v_low_v=0.0, v_high_v=3.3).arrived is False
+    # an edge that arrives inside its window has arrived, also one that settles part-way
+    ok = measure_edge(T1, _pwl(T1, RING), Edge(RISING, 1e-9, 5e-9), v_low_v=0.0, v_high_v=3.3)
+    assert ok.arrived is True and ok.settled is True
+    part = measure_edge(T1, _pwl(T1, [(1.0e-9, 0.0), (1.2e-9, 1.32)]), Edge(RISING, 1e-9, 5e-9), v_low_v=0.0,
+                        v_high_v=3.3)
+    assert part.arrived is True and part.settled is True
+
+
+def test_a_window_is_half_open_except_at_the_end_of_the_run():
+    """Review V-M7: windows are [t_start, t_end): a sample or a crossing exactly on the boundary
+    between two windows belongs to the later one only (a VIH crossing at a driver edge time is never
+    counted twice); the run's last sample stays in the last window. Times are small integers, so the
+    crossing at t = 5 is exact (v goes 1 -> 2 V there, VIH 2 V)."""
+    t = np.arange(0, 11) * 1.0
+    v = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0, 3.0])
+    first, second = edge_windows([0.0, 5.0], [RISING, FALLING], 10.0)
+    a = measure_edge(t, v, first, v_low_v=0.0, v_high_v=3.0, vinl_v=0.5, vinh_v=2.0)
+    b = measure_edge(t, v, second, v_low_v=0.0, v_high_v=3.0, vinl_v=0.5, vinh_v=2.0)
+    assert [c.time_s for c in a.crossings["VIH"]] == []
+    assert [c.time_s for c in b.crossings["VIH"]] == [5.0]
+    assert a.v_max_v == 1.0 and b.v_max_v == 3.0                       # the sample at t = 5 is the second's
+    assert (b.v_min_v, b.t_min_s) == (2.0, 5.0)
+    peak_last = measure_edge(t, np.append(v[:-1], 3.5), Edge(RISING, 5.0, 10.0), v_low_v=0.0, v_high_v=3.0)
+    assert (peak_last.v_max_v, peak_last.t_max_s) == (3.5, 10.0)      # the run's last sample is kept
+    d = pad_to_pad_delay(t, v, v, first, v_low_v=0.0, v_high_v=3.0, vinl_v=0.5, vinh_v=2.0)
+    assert d.t_threshold_first_s is None
+
+
+def test_a_rise_time_that_cannot_be_measured_says_why():
+    """Review V-M6: the end level crossed (in the edge's direction) before the start level gives no rise
+    time, with a note (the class contract: None, the reason in notes)."""
+    v = _pwl(T1, [(1.0e-9, 1.5), (1.2e-9, 3.2), (1.4e-9, 0.1), (1.6e-9, 3.3)])
+    m = measure_edge(T1, v, Edge(RISING, 0.5e-9, 5e-9), v_low_v=0.0, v_high_v=3.3)
+    assert m.rise_time_s is None
+    assert any("90 %" in n and "before" in n and "no rise time" in n for n in m.notes)
+
+
+@pytest.mark.parametrize("levels", [(0.0, 90.0), (10.0, 100.0), (0.0, 100.0)])
+def test_levels_at_0_or_100_percent_are_refused(levels):
+    """Review V-M6: a waveform sitting exactly at the 0 % (or 100 %) level counts as at or above it and so
+    never crosses it: an ideal 0-100 % edge would never give a rise time. Such levels are refused."""
+    v = _pwl(T1, [(1.0e-9, 0.0), (1.2e-9, 3.3)])
+    with pytest.raises(ValueError, match="0 < low < high < 100"):
+        measure_edge(T1, v, Edge(RISING, 0.5e-9, 5e-9), v_low_v=0.0, v_high_v=3.3, levels_pct=levels)
