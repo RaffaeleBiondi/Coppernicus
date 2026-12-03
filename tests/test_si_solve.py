@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -37,7 +38,7 @@ from coppernicus.engine.si.ibis import index_ibis_file
 from coppernicus.engine.si.ibis.driver import ibis_driver, ibis_receiver, resolve_buffer
 from coppernicus.engine.solve import Cancelled
 
-IBS = "tests/data/ibis/synthetic_io33.ibs"
+IBS = Path(__file__).parent / "data" / "ibis" / "synthetic_io33.ibs"
 IBIS_MODEL = "SYN_LVC33_DRV12"
 TARGET_PCT = 1.0                 # A3: the accepted waveform within 1 % of the swing
 HONEST = 0.5                     # 0.3b precedent: the estimate at least half the true error
@@ -455,6 +456,30 @@ def test_rule_d_repeats_the_acceptance_when_the_reused_run_rings():
     assert any("ringing scan fired at the reused step" in w for w in again.warnings)
 
 
+def test_rule_d_reused_run_outside_the_target_says_so():
+    """A reused run whose own swing is smaller (the first corner's error is then a larger share of it)
+    is not a silent accept: within_target False and the warning."""
+    c = lattice_circuit(25.0, math.inf)
+    first = so.accept_transient(c, 10e-12, LINE_STOP, swing_v=1.0)
+    assert first.within_target and first.error_pct_of_swing > 0.5
+    again = so.reuse_transient(c, first, 10e-12, LINE_STOP, swing_v=0.5)
+    assert again.reused and not again.within_target
+    assert any(w.startswith("waveform error target not reached") for w in again.warnings)
+
+
+def test_recording_line_waves_does_not_change_the_waveforms():
+    """Production runs record the line waves (for the interpolation bound): every waveform is
+    identical, bit for bit, with and without the recording (a line case and the IBIS channel)."""
+    for circuit, h in ((lattice_circuit(25.0, math.inf), 10e-12), (channel_ibis()[0], 19e-12)):
+        off = tr.simulate(circuit, step_s=h, stop_s=3e-9)
+        on = tr.simulate(circuit, step_s=h, stop_s=3e-9, record_line_waves=True)
+        assert off.line_waves is None and on.line_waves is not None
+        for p in off.node_voltages_v:
+            assert np.array_equal(off.node_voltages_v[p], on.node_voltages_v[p])
+        for name in off.source_currents_a:
+            assert np.array_equal(off.source_currents_a[name], on.source_currents_a[name])
+
+
 def test_cancel_and_progress():
     c = lattice_circuit(25.0, math.inf)
     seen = []
@@ -499,8 +524,8 @@ def channel_plain():
         Resistor("RF", "f", "0", 1e6)])
 
 
-def via_pi(name, a, b, length_mm):
-    v = via_model(length_mm, 0.3, 0.55, 0.9, 4.2, f_max_hz=F_KNEE_HZ)
+def via_pi(name, a, b, length_mm, barrel_mm=0.3, pad_mm=0.55, antipad_mm=0.9):
+    v = via_model(length_mm, barrel_mm, pad_mm, antipad_mm, 4.2, f_max_hz=F_KNEE_HZ)
     assert all(lim.ok for lim in v.limits if lim.name == "electrical_length_rad")
     theta = 2 * math.pi * F_KNEE_HZ * v.delay_s
     assert theta <= MAX_ELECTRICAL_LENGTH_RAD
@@ -543,38 +568,87 @@ def channel_series_r():
         TLine("T1", "n", "f", Z0, 0.9137e-9), Capacitor("CF", "f", "0", 2e-12)])
 
 
-def channel_ibis():
+def channel_ibis(corner="typ", parasitic=None):
+    """The synthetic IBIS driver into a line and the synthetic receiver; ``parasitic``: None, ("via",
+    length_mm) (a short via pi between the driver's pad and the line) or ("pad", c_f) (a pad C between
+    two halves of the line)."""
     model = index_ibis_file(IBS).parse_model(IBIS_MODEL)
-    c = assemble(["pad", "rx"], [ibis_driver("U1", "pad", model, "typ", [(T0, "rising")]).subcircuit,
-                                 TLine("T1", "pad", "rx", Z0, 0.6137e-9),
-                                 ibis_receiver("U2", "rx", model, "typ").subcircuit], ["pad", "rx"])
-    return c, so.ibis_rise_0_100_s(model, ("typ",))[0], so.ibis_swing_v(resolve_buffer(model, "typ"))
+    drv = ibis_driver("U1", "pad", model, corner, [(T0, "rising")]).subcircuit
+    rx = ibis_receiver("U2", "rx", model, corner).subcircuit
+    if parasitic is None:
+        items, nodes = [drv, TLine("T1", "pad", "rx", Z0, 0.6137e-9), rx], ["pad", "rx"]
+    elif parasitic[0] == "via":
+        items = [drv, *via_pi("V1", "pad", "q", parasitic[1], 0.2, 0.45, 0.7),
+                 TLine("T1", "q", "rx", Z0, 0.6137e-9), rx]
+        nodes = ["pad", "q", "rx"]
+    else:
+        items = [drv, TLine("T1", "pad", "p", Z0, 0.2911e-9), Capacitor("CPAD", "p", "0", parasitic[1]),
+                 TLine("T2", "p", "rx", Z0, 0.3473e-9), rx]
+        nodes = ["pad", "p", "rx"]
+    c = assemble(nodes, items, nodes)
+    return c, so.ibis_rise_0_100_s(model, (corner,))[0], so.ibis_swing_v(resolve_buffer(model, corner))
+
+
+def channel_fast_pad(c_pad_f):
+    """A pad C between two Z0 lines (its tau = (Z0/2) C), the far end a receiver C."""
+    return Circuit(nodes=["s", "n", "p", "f"], probes=["n", "p", "f"], elements=simple_source(Z0) + [
+        TLine("T1", "n", "p", Z0, 0.4129e-9), Capacitor("CPAD", "p", "0", c_pad_f),
+        TLine("T2", "p", "f", Z0, 0.5313e-9), Capacitor("CF", "f", "0", 1.5e-12)])
+
+
+def channel_short_via(length_mm):
+    """A short traversed via (its pi model's LC sets tau_min) between two Z0 lines; the via's h/d is
+    below [7.9]'s limit here (the model's own warning), which does not matter to the solve."""
+    return Circuit(nodes=["s", "n", "p", "q", "f"], probes=["n", "p", "q", "f"],
+                   elements=simple_source(Z0) + [
+        TLine("T1", "n", "p", Z0, 0.4129e-9), *via_pi("V1", "p", "q", length_mm, 0.2, 0.45, 0.7),
+        TLine("T2", "q", "f", Z0, 0.5313e-9), Capacitor("CF", "f", "0", 1.5e-12)])
+
+
+def channel_strong_driver():
+    """A strong driver (5 ohm) with a small output pad C (tau = (5 || 50) x 0.2 pF, about 0.9 ps)."""
+    return Circuit(nodes=["s", "n", "f"], probes=["n", "f"], elements=simple_source(5.0) + [
+        Capacitor("CPAD", "n", "0", 0.2e-12), TLine("T1", "n", "f", Z0, 0.8137e-9),
+        Capacitor("CF", "f", "0", 2e-12)])
 
 
 def reference_channels():
+    """Channels named by what they hold; the ``h0/tau`` ones put rule B's h0 at about 3, 6 and 10 (or
+    more) times the circuit's tau_min, the regime of M0's trapezoidal ringing (2 < h/tau < ~30)."""
     simple = so.rise_0_100_s(EDGE_10_90)
-    out = {"plain-line": (channel_plain(), simple, 1.0), "pad-c-via-pi": (channel_pad_via(), simple, 1.0),
-           "long-via": (channel_long_via(False), simple, 1.0),
-           "long-via-with-stub": (channel_long_via(True), simple, 1.0),
-           "branched": (channel_branched(), simple, 1.0),
-           "series-r-driver": (channel_series_r(), simple, 1.0)}
-    out["ibis-driver"] = channel_ibis()
+    pad_c = {3: 0.1333e-12, 6: 0.0667e-12, 10: 0.04e-12}                     # tau = (Z0/2) C, h0 = 10 ps
+    via_mm = {3: 0.4, 5: 0.25, 10: 0.15}
+    out = {"plain-line": lambda: (channel_plain(), simple, 1.0),
+           "pad-c-via-pi": lambda: (channel_pad_via(), simple, 1.0),
+           "long-via": lambda: (channel_long_via(False), simple, 1.0),
+           "long-via-with-stub": lambda: (channel_long_via(True), simple, 1.0),
+           "branched": lambda: (channel_branched(), simple, 1.0),
+           "series-r-driver": lambda: (channel_series_r(), simple, 1.0),
+           "ibis-driver": lambda: channel_ibis()}
+    for ratio, c_f in pad_c.items():
+        out[f"pad-c-h0/tau-{ratio}"] = lambda c_f=c_f: (channel_fast_pad(c_f), simple, 1.0)
+    for ratio, mm in via_mm.items():
+        out[f"short-via-h0/tau-{ratio}"] = lambda mm=mm: (channel_short_via(mm), simple, 1.0)
+    out["strong-driver-pad-c"] = lambda: (channel_strong_driver(), simple, 1.0)
+    out["ibis-via-0.4mm"] = lambda: channel_ibis("typ", ("via", 0.4))
+    out["ibis-via-0.15mm"] = lambda: channel_ibis("typ", ("via", 0.15))
+    out["ibis-max-pad-c"] = lambda: channel_ibis("max", ("pad", 0.04e-12))
     return out
 
 
-REFERENCE_STOP = 5e-9
+REFERENCE_CHANNELS = reference_channels()
+REFERENCE_STOP = 4e-9
 REFERENCE_TABLE = {}
 
 
-@pytest.mark.parametrize("name", ["plain-line", "pad-c-via-pi", "long-via", "long-via-with-stub", "branched",
-                                  "series-r-driver", "ibis-driver"])
+@pytest.mark.parametrize("name", list(REFERENCE_CHANNELS))
 def test_gate_reference_waveform(name):
     """Rule B's safety evidence: the accepted waveform (from rule B's h0) against a fine-step reference
     of the same circuit. h_ref = the accepted h / 2^k, the first at or below min(h0/16, tau_min/8)
     (a power of two, so the reference holds every accepted sample; at most the brief's h_ref). The
     reference's own h_ref vs h_ref/2 difference is within 0.1 % of the swing (reported), and the
     accepted waveform is within 0.99 % of the swing of it over every probe and every sample."""
-    circuit, t_r, swing = reference_channels()[name]
+    circuit, t_r, swing = REFERENCE_CHANNELS[name]()
     st = so.start_step(circuit, t_r)
     stop = math.ceil(REFERENCE_STOP / st.h0_s - 1e-9) * st.h0_s
     acc = so.accept_transient(circuit, st.h0_s, stop, swing_v=swing)
@@ -589,14 +663,16 @@ def test_gate_reference_waveform(name):
               for p in ref.node_voltages_v)
     row = {"h0_s": st.h0_s, "limiting": st.limiting, "tau_min_s": st.tau_min_s, "h_s": acc.step_s,
            "halvings": acc.halvings, "estimate_pct": acc.error_pct_of_swing, "h_ref_s": h_ref,
-           "ref_convergence_pct": 100 * ref_diff / swing, "accepted_vs_ref_pct": 100 * gap / swing}
+           "ref_convergence_pct": 100 * ref_diff / swing, "accepted_vs_ref_pct": 100 * gap / swing,
+           "ringing": acc.ringing, "ring_warning": [w for w in acc.warnings if w.startswith("ringing")]}
     REFERENCE_TABLE[name] = row
     print(f"\nreference {name}: h0 {st.h0_s:.4g} s ({st.limiting}), tau_min {st.tau_min_s:.4g} s, h0/tau_min "
           f"{st.h0_s / st.tau_min_s:.3g}; accepted h {acc.step_s:.4g} s after {acc.halvings} halving(s), "
           f"estimate "
           f"{acc.error_pct_of_swing:.4f} %; h_ref {h_ref:.4g} s; reference h_ref vs h_ref/2 "
           f"{row['ref_convergence_pct']:.4f} %; accepted vs reference {row['accepted_vs_ref_pct']:.4f} % "
-          f"of swing")
+          f"of swing; ringing {acc.ringing}; assumptions on ringing "
+          f"{[a for a in acc.assumptions if a.startswith('ringing')]}; warnings {row['ring_warning']}")
     assert acc.within_target
     assert row["ref_convergence_pct"] <= REF_CONVERGED_PCT
     assert row["accepted_vs_ref_pct"] <= REF_GATE_PCT

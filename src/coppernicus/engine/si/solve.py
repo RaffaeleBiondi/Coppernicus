@@ -419,7 +419,9 @@ def time_constants(circuit: Circuit, *, dense_max_unknowns: int = DENSE_EIG_MAX_
                 x = lu.solve(e_mat.toarray())
                 mu = sla.eigvals(s_mat @ x)
             else:
-                mu = _largest_inverse_eigs(a, e_mat, s_mat, m)
+                mu, partial = _largest_inverse_eigs(a, e_mat, s_mat, m)
+                if partial:
+                    warnings.append(partial)
         except RuntimeError as exc:          # SuperLU: singular
             last_error = exc
             continue
@@ -438,6 +440,7 @@ def time_constants(circuit: Circuit, *, dense_max_unknowns: int = DENSE_EIG_MAX_
         s = sigma - mu                        # mu here: eigenvalues of M^-1, 1/mu_M = sigma - s
     s = s[np.abs(s) > 0]
     tau = 1.0 / float(np.max(np.abs(s))) if s.size else math.inf
+
     if sigma:
         assumptions.append(f"G singular (a node held only by capacitors or zero-slope tables): the "
                            f"eigenvalues taken at the shift sigma = {sigma:g} 1/s")
@@ -455,9 +458,11 @@ def _remember(circuit: Circuit, out: TimeConstants, dense_max_unknowns: int) -> 
     _TAU_CACHE[id(circuit)] = (circuit, out)
 
 
-def _largest_inverse_eigs(a: sp.csc_matrix, e_mat: sp.csr_matrix, s_mat: sp.csr_matrix, m: int) -> np.ndarray:
+def _largest_inverse_eigs(a: sp.csc_matrix, e_mat: sp.csr_matrix, s_mat: sp.csr_matrix,
+                          m: int) -> Tuple[np.ndarray, str]:
     """The few largest eigenvalues of M^-1, M = S A^-1 E, by ARPACK: M^-1 y is z of the bordered
-    system [[A, -E], [S, 0]] [x; z] = [0; y] (x = A^-1 E z, S x = y)."""
+    system [[A, -E], [S, 0]] [x; z] = [0; y] (x = A^-1 E z, S x = y). Returns them with a warning
+    text ("" when ARPACK converged on all)."""
     n = a.shape[0]
     k = sp.bmat([[a, -e_mat], [s_mat, None]], format="csc")
     lu = splu(k)
@@ -475,16 +480,18 @@ def _largest_inverse_eigs(a: sp.csc_matrix, e_mat: sp.csr_matrix, s_mat: sp.csr_
     op = LinearOperator((m, m), matvec=apply, dtype=float)
     if m <= 3:                                 # ARPACK needs k < m - 1: small enough for dense
         dense = np.column_stack([apply(np.eye(m)[:, j]) for j in range(m)])
-        return np.linalg.eigvals(dense)
+        return np.linalg.eigvals(dense), ""
     k_eigs = min(ARPACK_EIGENVALUES, m - 2)
     ncv = min(m, max(2 * k_eigs + 1, ARPACK_NCV))
     try:
         v0 = np.random.default_rng(0).standard_normal(m)     # fixed start: the same run every time
         return eigs(op, k=k_eigs, which="LM", ncv=ncv, tol=ARPACK_TOL, maxiter=ARPACK_MAXITER, v0=v0,
-                    return_eigenvectors=False)
+                    return_eigenvectors=False), ""
     except ArpackNoConvergence as exc:
         if len(exc.eigenvalues):
-            return np.asarray(exc.eigenvalues)
+            return np.asarray(exc.eigenvalues), (
+                f"tau_min: ARPACK converged on {len(exc.eigenvalues)} of {k_eigs} eigenvalues only ({exc}); "
+                "the largest natural frequency may be missed, so tau_min may be too large")
         raise tr.CircuitError(f"tau_min: ARPACK did not converge on the largest natural frequency of this "
                               f"{n}-unknown circuit ({exc})") from exc
 
@@ -746,24 +753,31 @@ def reuse_transient(circuit: Circuit, accepted: AcceptedTransient, start_step_s:
     runner.finish()
     bound_v, bound_col, bound_t = interpolation_bound(res.line_waves)
     error_v = max(float(accepted.error_v), bound_v)
+    tau = time_constants(circuit).tau_min_s
     assumptions = (
         f"rule D: the step {h_acc:.6g} s accepted at the first corner reused (one run, no halving); the "
         f"error is the first corner's estimate ({accepted.error_v:.4g} V, "
         f"{accepted.error_pct_of_swing:.3g} % "
         f"of its swing) with this run's own line-interpolation bound ({bound_v:.4g} V) included",
-        f"tau_min = {accepted.tau_min_s:.6g} s (h/tau_min = {h_acc / accepted.tau_min_s:.3g})"
-        if math.isfinite(accepted.tau_min_s) and accepted.tau_min_s > 0 else "tau_min: no time constant")
+        f"tau_min = {tau:.6g} s (h/tau_min = {h_acc / tau:.3g}): reported, not used for the step (rule B)"
+        if math.isfinite(tau) and tau > 0 else "tau_min: no time constant (no capacitor or inductor)")
+    pct_own = 100.0 * error_v / swing
+    within = accepted.within_target and pct_own <= pct
     warnings: Tuple[str, ...] = ()
     if not accepted.within_target:
         warnings += (f"waveform error target not reached at the first corner "
                      f"({accepted.error_pct_of_swing:.3g} % "
                      f"of swing against {accepted.target_pct_of_swing:g} %): this reused run carries it",)
+    elif not within:
+        warnings += (f"waveform error target not reached: this run's estimate {error_v:.4g} V (the first "
+                     f"corner's error with this run's line-interpolation bound) is {pct_own:.3g} % of this "
+                     f"run's {swing:g} V swing, target {pct:g} %",)
     return AcceptedTransient(
-        result=res, step_s=h_acc, error_v=error_v, error_pct_of_swing=100.0 * error_v / swing,
-        within_target=accepted.within_target and 100.0 * error_v / swing <= pct, halvings=0,
+        result=res, step_s=h_acc, error_v=error_v, error_pct_of_swing=pct_own,
+        within_target=within, halvings=0,
         interpolation_bound_v=bound_v, third_run=None, ringing=None,
         estimate=RunEstimate(runner.steps_done, est.memory_bytes, runner.seconds), assumptions=assumptions,
-        warnings=warnings, difference_v=float(accepted.difference_v), tau_min_s=accepted.tau_min_s,
+        warnings=warnings, difference_v=float(accepted.difference_v), tau_min_s=tau,
         swing_v=swing, target_pct_of_swing=pct, runs=tuple(runner.records), reused=True)
 
 
