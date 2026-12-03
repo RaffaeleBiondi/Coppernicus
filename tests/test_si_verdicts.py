@@ -47,6 +47,7 @@ from coppernicus.engine.si.verdicts import (
 SYNTHETIC = Path(__file__).parent / "data" / "ibis" / "synthetic_io33.ibs"
 T1 = np.arange(0, 5001) * 1e-12                  # 1 ps samples, 0 .. 5 ns
 EDGE = Edge(RISING, 1e-9, 5e-9)
+REL = 1e-9          # exact-by-construction identities (global constraint 9)
 
 
 def _pwl(points) -> np.ndarray:
@@ -91,6 +92,8 @@ C_pkg 0 NA NA
 [Pin] signal_name model_name
 1  IN_DYN  rx_dyn
 2  IN_PLAIN rx_plain
+3  IN_HYST rx_hyst
+4  IN_HALF rx_half
 [Model] rx_dyn
 Model_type Input
 C_comp 1p NA NA
@@ -109,6 +112,27 @@ Model_type Input
 Vinl = 0.9
 Vinh = 1.9
 C_comp 1p NA NA
+[Voltage Range] 3.3 3.0 3.6
+[Model] rx_hyst
+Model_type Input
+Vinl = 0.8
+Vinh = 2.0
+C_comp 1p NA NA
+[Model Spec]
+| sub  typ  min  max
+Vinh+  2.0  NA   NA
+Vinh-  1.6  NA   NA
+Vinl+  1.1  NA   NA
+Vinl-  0.8  NA   NA
+[Voltage Range] 3.3 3.0 3.6
+[Model] rx_half
+Model_type Input
+Vinl = 0.8
+Vinh = 2.0
+C_comp 1p NA NA
+[Model Spec]
+| sub  typ  min  max
+Vinh+  2.0  NA   NA
 [Voltage Range] 3.3 3.0 3.6
 [End]
 """
@@ -149,6 +173,17 @@ def test_ibis_thresholds_corner_columns_and_model_keyword_fallback(invented):
     assert (plain.vinl_v, plain.vinh_v) == (0.9, 1.9)
     assert plain.vinh_source == Source(kind="ibis", file="invented_rx.ibs", model="rx_plain",
                                        keyword="[Model] Vinh")
+
+
+def test_hysteresis_thresholds_replace_vinl_vinh_and_are_not_judged(invented):
+    """IBIS 4.2 [Model Spec]: all four hysteresis thresholds (Vinh+, Vinh-, Vinl+, Vinl-) replace
+    Vinl/Vinh; 0.6 does not support hysteresis, so such a model gives no thresholds (not judged,
+    never judged against the replaced Vinl/Vinh). With only some of them, Vinl/Vinh stay in effect."""
+    th, notes = ibis_thresholds(invented.models["rx_hyst"], file=invented.file, corner="typ")
+    assert th is None and any("replace Vinl/Vinh" in n for n in notes)
+    half, notes = ibis_thresholds(invented.models["rx_half"], file=invented.file, corner="typ")
+    assert (half.vinl_v, half.vinh_v) == (0.8, 2.0) and half.vinh_source.keyword == "[Model] Vinh"
+    assert any("stay in effect" in n for n in notes)
 
 
 def test_ibis_model_without_thresholds_gives_none_and_says_why(synthetic):
@@ -229,7 +264,7 @@ def test_preset_path_cites_name_and_citation():
     low = _ring(peak_v=2.4, dip_v=1.85, v_high=1.9)
     got = _by_item(judge_edge(_measure(low, th), probe="U9.4", edge_index=1, thresholds=th))
     nm = got["noise_margin_v"][0]
-    assert nm.verdict == FAIL and nm.value == pytest.approx(-0.1, rel=1e-6) and nm.source.kind == "preset"
+    assert nm.verdict == FAIL and nm.value == pytest.approx(-0.1, rel=REL) and nm.source.kind == "preset"
     assert got["levels_reached_v"][0].verdict == PASS            # it did reach VIH (at its peak)
     assert "jesd8_lvcmos33" in nm.source.text() and "JESD8C" in nm.source.text()
 
@@ -251,7 +286,7 @@ def test_user_path_thresholds_and_every_limit():
         assert x.verdict == verdict, item
         key = "limits.rise_time_max_s" if item == "rise_time_s" else f"limits.{item}"
         assert x.source == Source(kind="user", key=key)
-    assert got["overshoot_v"][0].limit == 0.25 and got["overshoot_v"][0].value == pytest.approx(0.3, rel=1e-6)
+    assert got["overshoot_v"][0].limit == 0.25 and got["overshoot_v"][0].value == pytest.approx(0.3, rel=REL)
     assert got["ringback_margin_v"][0].limit_kind == "min"
     assert "fall_time_s" not in got                              # a rising edge has no fall time
 

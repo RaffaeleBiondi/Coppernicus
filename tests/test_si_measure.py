@@ -148,12 +148,14 @@ def _rc(h_s: float, length_tau: float = 20.0):
 
 @pytest.mark.parametrize("h_s", [TAU / 40, TAU / 160])
 def test_gate_rc_rise_time(h_s):
-    """Gate: the 10-90 % rise of an RC step is RC ln 9 within the sum of the two crossings'
-    bounds (each (h^2/8) max|v''| / |v'|, from the closed form); the levels are named and stated."""
+    """Gate: the 10-90 % rise of an RC step is RC ln 9 within the crossing bound: asserted against
+    the SMALLER of the two crossings' bounds ((h^2/8) max|v''| / |v'| each, from the closed form),
+    the stricter reading (the sum of both is the rigorous bound of a difference of two crossings);
+    the levels are named and stated."""
     t, v, t0, d1, d2 = _rc(h_s)
     m = measure_edge(t, v, Edge(RISING, t0, float(t[-1])), v_low_v=0.0, v_high_v=RC_V)
     t10, t90 = t0 + TAU * math.log(1 / 0.9), t0 + TAU * math.log(10.0)
-    bound = _crossing_bound(t, t10, d1, d2) + _crossing_bound(t, t90, d1, d2)
+    bound = min(_crossing_bound(t, t10, d1, d2), _crossing_bound(t, t90, d1, d2))
     assert abs(m.rise_time_s - TAU * math.log(9.0)) <= bound
     assert m.fall_time_s is None
     assert m.level_low_v == pytest.approx(0.1 * RC_V, rel=REL)
@@ -166,10 +168,10 @@ def test_gate_rc_rise_time(h_s):
 @pytest.mark.parametrize("band_v", [0.165, 0.033])
 def test_gate_rc_settling_time(band_v):
     """Gate: the settling time into the band b (the user's settling_band_v, a half-width) is
-    RC ln(swing / b) within the crossing bound. The settled level is the window's last sample, 20 RC
-    after the step: it differs from the asymptote by V e^-20 = 6.8e-9 V, which moves the band
-    crossing by tau (V/b) e^-20 <= 1.4e-7 tau, three orders below the bound (h^2/8)/tau = 4.9e-5 tau
-    at h = RC/160 (computed, not a tolerance)."""
+    RC ln(swing / b) within the crossing bound. The settled level is the window's last sample, 21.5 RC
+    after the step: it differs from the asymptote by V e^-21.5 = 1.5e-9 V, which moves the band
+    crossing by tau (V/b) e^-21.5 <= 4.6e-8 tau (b = 0.033 V), two orders below the bound
+    (h^2/8)/tau = 4.9e-6 tau at h = RC/160 (computed, not added to the tolerance)."""
     h = TAU / 160
     t, v, t0, d1, d2 = _rc(h)
     m = measure_edge(t, v, Edge(RISING, t0, float(t[-1])), v_low_v=0.0, v_high_v=RC_V, settle_band_v=band_v)
@@ -193,8 +195,8 @@ def test_rc_default_band_is_five_percent_of_the_stated_swing_and_declared():
 
 
 def test_rc_fall_time_on_a_falling_edge():
-    """A discharging RC: the fall time between 90 % and 10 % of the swing is RC ln 9 (crossing
-    bounds), reported as fall_time_s; rise_time_s is None."""
+    """A discharging RC: the fall time between 90 % and 10 % of the swing is RC ln 9 within the
+    smaller of the two crossings' bounds, reported as fall_time_s; rise_time_s is None."""
     h = TAU / 160
     t = np.arange(0, int(22 * TAU / h) + 1) * h
     t0 = 80 * h
@@ -204,8 +206,8 @@ def test_rc_fall_time_on_a_falling_edge():
     m = measure_edge(t, v, Edge(FALLING, t0, float(t[-1])), v_low_v=0.0, v_high_v=RC_V)
     t90, t10 = t0 + TAU * math.log(1 / 0.9), t0 + TAU * math.log(10.0)
     assert m.rise_time_s is None
-    assert abs(m.fall_time_s - TAU * math.log(9.0)) <= (_crossing_bound(t, t90, d1, d2)
-                                                        + _crossing_bound(t, t10, d1, d2))
+    assert abs(m.fall_time_s - TAU * math.log(9.0)) <= min(_crossing_bound(t, t90, d1, d2),
+                                                           _crossing_bound(t, t10, d1, d2))
 
 
 def test_not_settled_by_the_window_end_has_no_settled_level():
@@ -313,14 +315,14 @@ def test_rising_edge_overshoot_ringback_settling_and_noise_margin():
     v = _pwl(T1, RING)
     m = measure_edge(T1, v, Edge(RISING, 1e-9, 5e-9), v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
     assert m.v_max_v == pytest.approx(3.6, rel=REL) and m.t_max_s == pytest.approx(1.2e-9, rel=REL)
-    assert m.overshoot_v == pytest.approx(0.3, rel=1e-6)
+    assert m.overshoot_v == pytest.approx(0.3, rel=REL)
     assert m.undershoot_v == pytest.approx(0.0, abs=1e-12)
     assert m.settled and m.settled_level_v == pytest.approx(3.3, rel=REL)
-    assert m.overshoot_settled_v == pytest.approx(0.3, rel=1e-6) and m.undershoot_settled_v is None
+    assert m.overshoot_settled_v == pytest.approx(0.3, rel=REL) and m.undershoot_settled_v is None
     assert m.settling_time_s == pytest.approx(0.35e-9 + 0.535 / 0.8 * 0.15e-9, rel=1e-9)
     assert m.ringback_state == "found"
     assert m.ringback_v == pytest.approx(2.6, rel=REL) and m.t_ringback_s == pytest.approx(1.35e-9, rel=REL)
-    assert m.ringback_margin_v == pytest.approx(0.6, rel=1e-6)
+    assert m.ringback_margin_v == pytest.approx(0.6, rel=REL)
     assert m.v_high_reached_v == pytest.approx(3.3, rel=REL) and m.v_low_reached_v is None
     assert m.noise_margin_high_v == pytest.approx(1.3, rel=1e-9) and m.noise_margin_low_v is None
     assert len(m.crossings["VIH"]) == 1 and m.multiple_crossings == ("90 %",)
@@ -333,10 +335,10 @@ def test_falling_edge_mirrors_ringback_and_noise_margin():
     margin VIL - 0.7 = 0.6 V, settled at 0 V, low noise margin VIL - 0 = 1.3 V (VIL 1.3 V)."""
     v = 3.3 - _pwl(T1, RING)
     m = measure_edge(T1, v, Edge(FALLING, 1e-9, 5e-9), v_low_v=0.0, v_high_v=3.3, vinl_v=1.3, vinh_v=2.5)
-    assert m.v_min_v == pytest.approx(-0.3, rel=1e-6) and m.undershoot_v == pytest.approx(0.3, rel=1e-6)
-    assert m.undershoot_settled_v == pytest.approx(0.3, rel=1e-6) and m.overshoot_settled_v is None
-    assert m.ringback_state == "found" and m.ringback_v == pytest.approx(0.7, rel=1e-6)
-    assert m.ringback_margin_v == pytest.approx(0.6, rel=1e-6)
+    assert m.v_min_v == pytest.approx(-0.3, rel=REL) and m.undershoot_v == pytest.approx(0.3, rel=REL)
+    assert m.undershoot_settled_v == pytest.approx(0.3, rel=REL) and m.overshoot_settled_v is None
+    assert m.ringback_state == "found" and m.ringback_v == pytest.approx(0.7, rel=REL)
+    assert m.ringback_margin_v == pytest.approx(0.6, rel=REL)
     assert m.v_low_reached_v == pytest.approx(0.0, abs=1e-12)
     assert m.noise_margin_low_v == pytest.approx(1.3, rel=1e-9) and m.noise_margin_high_v is None
 
@@ -352,7 +354,7 @@ def test_multiple_crossings_are_flagged_and_listed():
     want = [1.0e-9 + 2.0 / 3.6 * 0.2e-9, 1.2e-9 + 1.6 / 1.8 * 0.15e-9, 1.35e-9 + 0.2 / 1.6 * 0.15e-9]
     assert [c.time_s for c in m.crossings["VIH"]] == pytest.approx(want, rel=1e-9)
     assert "VIH" in m.multiple_crossings and "VIL" not in m.multiple_crossings
-    assert m.ringback_margin_v == pytest.approx(-0.2, rel=1e-6)
+    assert m.ringback_margin_v == pytest.approx(-0.2, rel=REL)
     assert any("no hysteresis" in a for a in m.assumptions)
 
 

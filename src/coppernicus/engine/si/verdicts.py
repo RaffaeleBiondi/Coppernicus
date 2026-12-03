@@ -25,15 +25,19 @@ Rules (spec D8, owner 2026-12-01; the refinement by the author):
   is ``not_judged`` when it has not settled. "Levels reached" passes once VIH (VIL) is reached in the
   window and fails when it is not reached within the window.
 
-IBIS sources read for these rules: IBIS Version 4.2 (ibis.org/ver4.2/ver4_2.txt), [Model Spec]
-usage rules, read on 2026-12-03 through a page-summarising fetch: the [Model Spec] Vinh/Vinl typ
-values "would be expected to override the Vinh and Vinl subparameter values specified elsewhere";
-"if minimum and/or maximum values are not available, the reserved word NA must be used indicating
-the typical value by default"; the static overshoot values are "the DC voltage values for which the
-model is no longer guaranteed to function correctly" (its example: S_overshoot_high 5.5 V,
-S_overshoot_low -0.5 V for a 5 V part, i.e. absolute pad voltages); the dynamic values "provide a
-time window during which the overshoot may exceed the static overshoot limits but be below the
-dynamic overshoot limits". The parser follows IBIS 8.0; the 8.0 text of these rules was not re-read.
+IBIS source of these rules: IBIS Version 4.2 (ibis.org/ver4.2/ver4_2.txt), keyword [Model Spec],
+"Usage Rules", read verbatim in the public text file on 2026-12-03: the [Model Spec] Vinh/Vinl
+"typ column values are still required and would be expected to override the Vinh and Vinl
+subparameter values specified elsewhere"; "If minimum and/or maximum values are not available, the
+reserved word "NA" must be used indicating the typical value by default"; the four hysteresis
+subparameters "must all be defined before independent input thresholds for rising and falling edges
+of the hysteresis threshold rules become effective. Otherwise the standard threshold subparameters
+remain in effect"; "The static overshoot subparameters provide the DC voltage values for which the
+model is no longer guaranteed to function correctly" (the keyword's example: S_overshoot_high 5.5 V
+typ, S_overshoot_low -0.5 V, beside Vinh 3.5 V "70% of Vcc", so absolute pad voltages of a 5 V part);
+"The dynamic overshoot values provide a time window during which the overshoot may exceed the static
+overshoot limits but be below the dynamic overshoot limits". The parser follows IBIS 8.0; the 8.0
+text of these rules was not re-read.
 
 This module imports nothing from the engine at run time (measurements and IBIS models are read by
 attribute), so the rules can move unchanged above ``engine`` (``signal_integrity.py``).
@@ -52,6 +56,7 @@ if TYPE_CHECKING:                                   # type hints only: no engine
 PASS, FAIL, NOT_JUDGED = "pass", "fail", "not_judged"
 RISING = "rising"                                   # = measure.RISING
 CORNERS = ("typ", "min", "max")
+HYSTERESIS_KEYS = ("vinh+", "vinh-", "vinl+", "vinl-")
 LIMIT_KEYS = ("overshoot_v", "undershoot_v", "ringback_margin_v", "settling_band_v", "settling_time_s",
               "delay_max_s", "delay_min_s", "rise_time_max_s", "fall_time_max_s")
 SOURCE_KINDS = ("ibis", "preset", "user")
@@ -69,7 +74,9 @@ ASSUMPTIONS: Tuple[str, ...] = (
     "margins and ringback are not judged; the IBIS default 0.8/2.0 V is not manufacturer data (D8 "
     "refinement)",
     "[Model Spec] Vinh/Vinl override the [Model] ones; a [Model Spec] min or max column that is NA takes the "
-    "typ value (IBIS 4.2 [Model Spec] usage rules, read 2026-12-03; IBIS 8.0 not re-read)",
+    "typ value; all four hysteresis thresholds (Vinh+/-, Vinl+/-) replace Vinh/Vinl and are not supported in "
+    "0.6, so such a model gives no thresholds (IBIS 4.2 [Model Spec] usage rules, read 2026-12-03; IBIS 8.0 "
+    "not re-read)",
     "S_overshoot_high/low are absolute pad voltages, judged against each window's sampled highest/lowest "
     "value (IBIS 4.2 [Model Spec]: the DC voltages beyond which the model is no longer guaranteed to "
     "function)",
@@ -191,8 +198,9 @@ def ibis_thresholds(model: "Model", *, file: str,
                     corner: str) -> Tuple[Optional[Thresholds], Tuple[str, ...]]:
     """(thresholds, notes) of an IBIS model at ``corner`` ("typ", "min", "max"): [Model Spec]
     Vinl/Vinh at that column (NA -> typ, noted) where present, else the [Model] Vinl/Vinh. ``None``
-    when either is absent: the IBIS default 0.8/2.0 V is not used (D8 refinement). ``file``: the IBIS
-    file's name as cited (basename)."""
+    when either is absent (the IBIS default 0.8/2.0 V is not used, D8 refinement) or when all four
+    hysteresis thresholds Vinh+/Vinh-/Vinl+/Vinl- are given (they replace Vinl/Vinh; not supported in
+    0.6). ``file``: the IBIS file's name as cited (basename)."""
     _check_corner(corner)
     notes: List[str] = []
     found: Dict[str, Tuple[float, Source]] = {}
@@ -207,11 +215,15 @@ def ibis_thresholds(model: "Model", *, file: str,
         elif scalar is not None:
             found[sub] = (float(scalar),
                           Source("ibis", file=file, model=model.name, keyword=f"[Model] {sub}"))
-    hysteresis = [k for k in (getattr(model, "model_spec", None) or {}) if k.lower() in
-                  ("vinh+", "vinh-", "vinl+", "vinl-")]
+    hysteresis = [k for k in (getattr(model, "model_spec", None) or {}) if k.lower() in HYSTERESIS_KEYS]
+    if len(hysteresis) == len(HYSTERESIS_KEYS):
+        notes.append(f"IBIS {file}, model {model.name}: the four hysteresis thresholds "
+                     f"{', '.join(hysteresis)} replace Vinl/Vinh (IBIS 4.2 [Model Spec]); hysteresis is not "
+                     "supported in 0.6, so the model gives no thresholds (not judged)")
+        return None, tuple(notes)
     if hysteresis:
-        notes.append(f"IBIS {file}, model {model.name}: the hysteresis thresholds {', '.join(hysteresis)} "
-                     "are not used in 0.6 (Vinl/Vinh are)")
+        notes.append(f"IBIS {file}, model {model.name}: {', '.join(hysteresis)} without all four hysteresis "
+                     "thresholds: Vinl/Vinh stay in effect (IBIS 4.2 [Model Spec])")
     missing = [sub for sub in ("Vinl", "Vinh") if sub not in found]
     if missing:
         notes.append(f"IBIS {file}, model {model.name}: no {' and no '.join(missing)} ([Model] or "
