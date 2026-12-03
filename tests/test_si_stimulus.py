@@ -120,6 +120,17 @@ def test_edges_alternate_and_start_from_first_bit_level():
     assert s.pwl.levels[0] == 1.0
 
 
+def test_the_initial_level_names_its_unit():
+    """Step C fix wave E-M11 (GC3): the level at t = 0 is named as a fraction of the swing, the old name
+    kept as an alias reading the same field (a pwl starting at 0.25 of the swing, a sequence at 1)."""
+    p = st.pwl(times_s=(0.0, 1e-9, 2e-9), values=(0.25, 0.25, 1.0), stop_s=3e-9)
+    assert p.initial_level_fraction_of_swing == pytest.approx(0.25, rel=REL, abs=0.0)
+    q = st.sequence(bits=(1, 0), ui_s=1e-9, edge_10_90_s=TR)
+    assert q.initial_level_fraction_of_swing == pytest.approx(1.0, rel=REL, abs=0.0)
+    for s in (p, q):
+        assert s.initial_level == pytest.approx(s.initial_level_fraction_of_swing, rel=REL, abs=0.0)
+
+
 # ---------------------------------------------------------------------------------- ramps and Pwl
 
 def test_pwl_crosses_10_and_90_exactly_edge_10_90_apart():
