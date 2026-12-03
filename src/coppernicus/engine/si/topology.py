@@ -57,9 +57,12 @@ resolution)
     is one part). A join is one node; every track piece still starts and ends on its own
     centre-line (so lengths stay exact), and where the two centre-lines do not meet, the node lies
     on one of them (at the track end, or on the first track) and the other's pieces end
-    distance_mm away, inside the shared copper. A track joined to a pad or via where it does not
-    end is joined at the point of its contact stretch nearest their centre (of two stretch ends
-    as near within the tolerance, the one with the smaller (x, y)). A contact stretch is a part
+    distance_mm away, inside the shared copper. A track end whose round end lies inside a contact
+    joined elsewhere (its copper overlapping that copper by more than the tolerance) is part of
+    that joint, not a ``dangling_end``; the piece from the joint to it stays an edge. A track
+    joined to a pad or via where it does not end is joined at the point of its contact stretch
+    nearest their centre (of two stretch ends as near within the tolerance, the one with the
+    smaller (x, y)). A contact stretch is a part
     of the centre-line within half the track's width of that copper (nearer than that by more
     than the tolerance somewhere); its ends are exact at any length, in closed form from the
     copper's outline (a pad's polygon, a via's circle), and the same stretches place the junction,
@@ -104,7 +107,8 @@ resolution)
     |z_mid(a) - z_mid(b)| between the copper mid-planes of its two layers, kept apart from the
     track length.
 
-Issues (:class:`Issue`, ``kind``): ``dangling_end`` (a track end touching nothing), ``overlap``
+Issues (:class:`Issue`, ``kind``): ``dangling_end`` (a track end touching nothing: its round end
+overlaps no other copper of the net on its layer by more than the tolerance), ``overlap``
 (same-layer copper of the net overlapping where no contact joined it: joined by a copper join, and
 listed as unusual routing), ``zone`` (zones are not part
 of the SI graph in 0.6: listed, their copper ignored), ``coincident_xy`` (nodes at the same XY on
@@ -949,6 +953,12 @@ class _Builder:
             "the other's copper or a crossing found for the pair (both its places on the two tracks lie "
             "in that part, within the tolerance; two straight tracks' contact is one part) is that "
             "contact, else it is joined at its closest points.",
+            "A track end inside a contact joined elsewhere (its round end overlapping the other copper by "
+            "more than the tolerance; joined at the contact's closest points, at a crossing, or where the "
+            "track's stretch over a pad or via is nearest its centre) is part of that joint: not a "
+            "dangling_end, and the piece from the joint to it stays an edge of its centre-line length. A "
+            "dangling_end is a track end whose round end overlaps no other copper of the net on its layer "
+            "by more than the tolerance.",
             "Track over a pad or via: a track joined to a pad or via where it does not end is joined at "
             "the point of its contact stretch (the part of its centre-line within half its width of "
             "that copper, nearer than that by more than the tolerance somewhere; its ends exact, from "
@@ -1420,6 +1430,7 @@ class _Builder:
             if e.b != e.a:
                 self.adj[e.b].append(e)
         joins = []
+        self.end_touch: Dict[Tuple[int, int], List[tuple]] = {}
         for layer_id, items in sorted(self._copper_items(live).items(), key=lambda kv: self.order[kv[0]]):
             copper = [it.copper for it in items]
             margin = np.array([it.margin for it in items])
@@ -1430,8 +1441,29 @@ class _Builder:
             pairs = {(min(a, b), max(a, b)) for a, b in zip(a_idx.tolist(), b_idx.tolist()) if a != b}
             for a, b in sorted(pairs):
                 A, B = items[a], items[b]
+                self._end_touches(A, B)
                 joins.extend(self._pair_joins(layer_id, A, B, (A.size + B.size) / 2.0))
         return joins
+
+    def _end_touches(self, A: _Item, B: _Item):
+        """Records each free end (a point touching nothing else in the strict graph) of a track
+        among A and B whose round end overlaps the other's exact copper by more than the
+        tolerance, as the joins have it: that end touches that copper (:meth:`_dangling`)."""
+        for one, other in ((A, B), (B, A)):
+            if one.kind != TRACK:
+                continue
+            for which, p in ((0, one.geom.start), (1, one.geom.end)):
+                n = one.cuts[0][1] if which == 0 else one.cuts[-1][1]
+                if self.nodes[n].kind != POINT or self.degree[n] != 1:
+                    continue
+                if other.kind == TRACK:
+                    deep = other.geom.distance(p) < (one.size + other.size) / 2.0 - TOLERANCE_MM
+                    target = ("track", other.track)
+                else:
+                    deep = self._copper_distance(other.node, p) < one.size / 2.0 - TOLERANCE_MM
+                    target = ("anchor", other.node)
+                if deep:
+                    self.end_touch.setdefault((one.track, which), []).append(target)
 
     def _loop_mm(self, starts: Dict[int, float], targets: Dict[int, float], bound: float) -> float:
         """The shortest walk from ``starts`` (node -> mm already walked) to ``targets`` (node ->
@@ -1885,16 +1917,30 @@ class _Builder:
                         items=(z.id,))
 
     def _dangling(self):
+        """A track end that is a point of one edge and touches no other copper. An end whose
+        round end overlaps copper it is joined to through that contact (:meth:`_end_touches`;
+        joined elsewhere in it: at its closest points, a crossing, or a stretch over a pad or via)
+        is part of that joint, not dangling; its piece stays an edge of its centre-line length."""
         degree = [0] * len(self.nodes)
+        joined = _UnionFind(len(self.nodes))
         for e in self.edges:
             degree[e.a] += 1
             degree[e.b] += 1
+            joined.union(e.a, e.b)
         last_edge = {}
         for e in self.edges:
             last_edge[e.a] = last_edge[e.b] = e
+        touch = getattr(self, "end_touch", {})
         for n in self.nodes:
             if n.kind == POINT and degree[n.id] == 1:
                 e = last_edge[n.id]
+                cuts = self.track_cuts[e.index]
+                which = 0 if cuts[0][1] == n.id else 1
+                targets = [x if kind == "anchor" else self.track_cuts[x][0][1]
+                           for kind, x in touch.get((e.index, which), ())
+                           if kind == "anchor" or x in self.track_cuts]
+                if any(joined.find(t) == joined.find(n.id) for t in targets):
+                    continue                  # part of the joint its copper overlaps
                 self._issue(DANGLING_END, f"The end of {self.track_label[e.index]} at {_fmt(n.xy_mm)} "
                             "touches nothing", n.layer_id, n.xy_mm, (e.item,))
 

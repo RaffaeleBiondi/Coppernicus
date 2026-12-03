@@ -1471,6 +1471,99 @@ def test_two_arcs_are_joined_only_where_their_exact_copper_overlaps(side, at, re
             assert "0.002 mm apart" in miss.message and "NOT joined" in miss.message
 
 
+# A track end whose round end lies inside a contact that is joined elsewhere (at the contact's
+# closest points, or at a crossing) touches that copper: it is part of the joint, not a
+# dangling_end (coordinator ruling on task 1.2x, for straight tracks and arcs alike). The tracks'
+# own far ends touch nothing and stay dangling: the control in each graph.
+
+def _dangling_at(g: NetGraph):
+    return sorted((round(i.x_mm, 9), round(i.y_mm, 9)) for i in g.issues if i.kind == DANGLING_END)
+
+
+@pytest.mark.parametrize("how", ["parallel", "tilted", "crossing"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_track_ends_inside_a_straight_contact_joined_elsewhere_are_not_dangling(how, reverse):
+    """A 0.1 mm track from (-5, 0) to (5, 0), its ends touching nothing, and a short 0.1 mm track
+    over it (reach 0.1): parallel 0.08 mm off (joined mid-way, both ends' copper 0.02 mm deep in
+    the long track's), tilted from 0.09 to 0.07 mm off (joined at its nearer end; the farther end
+    0.01 mm deep), or crossing it from 0.09 below to 0.09 above (joined at the crossing; both
+    ends 0.01 mm deep). Only the long track's two ends are dangling; the lengths are the
+    centre-line lengths, unchanged."""
+    a, z = {"parallel": ((-0.3, 0.08), (0.3, 0.08)), "tilted": ((-0.3, 0.09), (0.3, 0.07)),
+            "crossing": ((-1.0, -0.09), (1.0, 0.09))}[how]
+    b = _board()
+    b.track("N", F, 0.1, (-5.0, 0.0), (5.0, 0.0))
+    b.track("N", F, 0.1, *((z, a) if reverse else (a, z)))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([DANGLING_END, DANGLING_END, OVERLAP])
+    assert _dangling_at(g) == [(-5.0, 0.0), (5.0, 0.0)]
+    left = node_at(g, -5.0, 0.0, F).id
+    if how == "parallel":
+        want = {a: 5.3, z: 5.3}
+    elif how == "tilted":
+        want = {a: 5.3 + math.dist(a, z), z: 5.3}
+    else:
+        want = {a: 5.0 + math.dist(a, (0.0, 0.0)), z: 5.0 + math.dist(z, (0.0, 0.0))}
+    for end, length in want.items():
+        assert abs(g.path(left, node_at(g, *end, F).id).track_length_mm - length) <= GATE_MM
+
+
+@pytest.mark.parametrize("piece", ["straight", "arc"])
+@pytest.mark.parametrize("reverse_arc", [False, True])
+@pytest.mark.parametrize("reverse_piece", [False, True])
+def test_track_ends_inside_an_arc_contact_joined_elsewhere_are_not_dangling(
+        piece, reverse_arc, reverse_piece):
+    """The r 10 arc (30 to 150 deg, w 0.2, its ends touching nothing) and a short 0.2 mm piece in
+    its bow (reach 0.2). A straight tangent to the circle of radius 9.85 at 90 deg, 0.3 mm each
+    way: its middle is the farthest from the arc, its ends the nearest (0.1454 mm off the arc's
+    centre-line, 0.0546 mm deep in its copper), so it is joined at one end (of the tie, the arc
+    point with the smaller x) and its other end lies inside that contact. Or an arc of radius
+    9.85 from 85 to 95 deg: joined mid-way at 90 deg, both ends 0.05 mm deep. Only the r 10 arc's
+    ends are dangling; the lengths are the centre-line lengths, unchanged."""
+    b = _board()
+    ends = (_deg(30, 10.0), _deg(90, 10.0), _deg(150, 10.0))
+    b.arc("N", F, 0.2, *(ends[::-1] if reverse_arc else ends))
+    if piece == "straight":
+        a, z = (0.3, 9.85), (-0.3, 9.85)
+        b.track("N", F, 0.2, *((z, a) if reverse_piece else (a, z)))
+    else:
+        a, z = _deg(85, 9.85), _deg(95, 9.85)
+        b.arc("N", F, 0.2, *((z, _deg(90, 9.85), a) if reverse_piece else (a, _deg(90, 9.85), z)))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([DANGLING_END, DANGLING_END, OVERLAP])
+    want = sorted((round(x, 9), round(y, 9)) for x, y in (_deg(30, 10.0), _deg(150, 10.0)))
+    assert _dangling_at(g) == want
+    over = next(i for i in g.issues if i.kind == OVERLAP)
+    start = node_at(g, *_deg(30, 10.0), F).id
+    if piece == "straight":
+        theta = math.degrees(math.atan2(z[1], z[0]))          # the joined end, (-0.3, 9.85)
+        assert abs(over.distance_mm - (10.0 - math.hypot(*z))) <= GATE_MM
+        assert math.dist((over.x_mm, over.y_mm), _deg(theta, 10.0)) <= GATE_MM
+        want = {z: 10.0 * math.radians(theta - 30.0), a: 10.0 * math.radians(theta - 30.0) + 0.6}
+    else:
+        assert abs(over.distance_mm - 0.15) <= GATE_MM
+        leg = 9.85 * math.radians(5.0)
+        want = {a: 10.0 * math.radians(60.0) + leg, z: 10.0 * math.radians(60.0) + leg}
+    for end, length in want.items():
+        assert abs(g.path(start, node_at(g, *end, F).id).track_length_mm - length) <= GATE_MM
+
+
+@pytest.mark.parametrize("piece", ["straight", "arc"])
+def test_track_ends_clear_of_other_copper_are_dangling(piece):
+    """Controls: the short pieces of the two tests above moved clear of the long track's or the
+    arc's copper (0.15 and 0.1 mm clear): all four ends touch nothing and are dangling."""
+    b = _board()
+    if piece == "straight":
+        b.track("N", F, 0.1, (-5.0, 0.0), (5.0, 0.0))
+        b.track("N", F, 0.1, (-0.3, 0.25), (0.3, 0.25))
+    else:
+        b.arc("N", F, 0.2, _deg(30, 10.0), _deg(90, 10.0), _deg(150, 10.0))
+        b.arc("N", F, 0.2, _deg(85, 9.7), _deg(90, 9.7), _deg(95, 9.7))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([DANGLING_END] * 4 + [ISLANDS])
+    assert (len(g.nodes), len(g.edges)) == (4, 2)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_two_straight_tracks_whose_round_ends_overlap_only_exactly_are_joined(reverse):
     """Straight tracks' round ends are drawn as 64-gons too (short of the circle by up to
