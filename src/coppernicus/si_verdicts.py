@@ -8,14 +8,21 @@ Rules (spec D8, owner 2026-12-01; the refinement by the author):
   levels reached, multiple threshold crossings and noise margins; the model's IBIS [Model Spec]
   S_overshoot_high/low (file, model, keyword, column) judge the pad's highest/lowest voltage; the
   user's ``limits`` judge overshoot/undershoot against v_high/v_low, ringback margin, settling time,
-  delay and rise/fall time.
+  delay and rise/fall time. ``value`` and ``limit`` carry no unit: the unit is in the item's name.
 * Without a source there is no verdict: an item is ``not_judged`` and, when it has a value, ranked
   (:func:`ranked`). D8 refinement: an IBIS model without Vinh/Vinl gives no thresholds; the IBIS
   specification's default 0.8/2.0 V is not manufacturer data and is never used (only the user's
   thresholds or a JESD8 preset then judge the levels).
-* [Model Spec] D_overshoot_* (dynamic overshoot) is not judged in 0.6 (declared): a peak beyond
-  S_overshoot in a model that has D_overshoot on that side is ``not_judged`` (the dynamic rules allow
-  a time window beyond the static limit), never a fail or a pass.
+* [Model Spec] D_overshoot (dynamic overshoot; coordinator's ruling, 2026-12-03): a peak beyond
+  D_overshoot_high/low fails, whatever its duration. A peak between S_overshoot and D_overshoot is
+  judged by the IBIS 4.2 time rule: from the first crossing beyond S_overshoot in the edge's window
+  the pad may stay beyond it for D_overshoot_time; after that it must be back within S_overshoot
+  (the window opening once, at the first crossing, is read from the keyword's figure, where the later
+  re-crossings beyond S_overshoot_low after the window are marked "Fails - Exceeds Bounds"; the prose
+  only says "a time window"; opening it afresh in each edge's window is the author's choice). Without
+  D_overshoot_time ("required for dynamic overshoot testing"), with the model's D_overshoot_area/ampl
+  (rules of IBIS versions after 4.2, not checked), or without S_overshoot on that side ("necessary for
+  testing beyond the static limit"), such a peak is ``not_judged`` with the reason.
 * "attention" is a severity, never a verdict: verdicts are only ``pass``, ``fail``, ``not_judged``
   (as in ``results.py``, ``impedance.py``, ``coupled_noise.py``). :func:`combine` follows
   ``coupled_noise._combine``: fail if one fails; else not_judged if an item with a limit was not
@@ -23,7 +30,8 @@ Rules (spec D8, owner 2026-12-01; the refinement by the author):
 * Certainty: a fail already seen in the window stays a fail; a pass that needs the edge to have
   settled (threshold crossings, noise margin, ringback, settling time, the last threshold crossing)
   is ``not_judged`` when it has not settled. "Levels reached" passes once VIH (VIL) is reached in the
-  window and fails when it is not reached within the window.
+  window; not reached, it fails when the edge has settled short of it by the window's end and is
+  ``not_judged`` ("lengthen the simulation window") when it has not settled.
 
 IBIS source of these rules: IBIS Version 4.2 (ibis.org/ver4.2/ver4_2.txt), keyword [Model Spec],
 "Usage Rules", read verbatim in the public text file on 2026-12-03: the [Model Spec] Vinh/Vinl
@@ -36,11 +44,13 @@ remain in effect"; "The static overshoot subparameters provide the DC voltage va
 model is no longer guaranteed to function correctly" (the keyword's example: S_overshoot_high 5.5 V
 typ, S_overshoot_low -0.5 V, beside Vinh 3.5 V "70% of Vcc", so absolute pad voltages of a 5 V part);
 "The dynamic overshoot values provide a time window during which the overshoot may exceed the static
-overshoot limits but be below the dynamic overshoot limits". The parser follows IBIS 8.0; the 8.0
-text of these rules was not re-read.
+overshoot limits but be below the dynamic overshoot limits.  D_overshoot_time is required for
+dynamic overshoot testing.  In addition, if D_overshoot_high is specified, then S_overshoot_high is
+necessary for testing beyond the static limit". The parser follows IBIS 8.0; the 8.0 text of these
+rules was not re-read (a carry).
 
-This module imports nothing from the engine at run time (measurements and IBIS models are read by
-attribute), so the rules can move unchanged above ``engine`` (``signal_integrity.py``).
+This module sits above ``engine`` and imports nothing from it at run time (measurements and IBIS
+models are read by attribute), so ``signal_integrity.py`` uses it without loading KiPI.
 """
 
 from __future__ import annotations
@@ -57,6 +67,8 @@ PASS, FAIL, NOT_JUDGED = "pass", "fail", "not_judged"
 RISING = "rising"                                   # = measure.RISING
 CORNERS = ("typ", "min", "max")
 HYSTERESIS_KEYS = ("vinh+", "vinh-", "vinl+", "vinl-")
+LATER_DYNAMIC_KEYS = {"high": ("D_overshoot_area_h", "D_overshoot_ampl_h"),   # after IBIS 4.2, not checked
+                      "low": ("D_overshoot_area_l", "D_overshoot_ampl_l")}
 LIMIT_KEYS = ("overshoot_v", "undershoot_v", "ringback_margin_v", "settling_band_v", "settling_time_s",
               "delay_max_s", "delay_min_s", "rise_time_max_s", "fall_time_max_s")
 SOURCE_KINDS = ("ibis", "preset", "user")
@@ -65,6 +77,7 @@ NO_THRESHOLDS_REASON = ("no input thresholds (IBIS Vinh/Vinl, a JESD8 preset or 
                         "not judged; the IBIS default 0.8/2.0 V is not manufacturer data and is not used "
                         "(D8 refinement)")
 NOT_SETTLED_REASON = "not settled by the window's end: a pass here needs the edge settled"
+LENGTHEN_HINT = "lengthen the simulation window"
 
 ASSUMPTIONS: Tuple[str, ...] = (
     "verdicts only against manufacturer data (the model's IBIS Vinh/Vinl and [Model Spec] "
@@ -80,15 +93,30 @@ ASSUMPTIONS: Tuple[str, ...] = (
     "S_overshoot_high/low are absolute pad voltages, judged against each window's sampled highest/lowest "
     "value (IBIS 4.2 [Model Spec]: the DC voltages beyond which the model is no longer guaranteed to "
     "function)",
-    "[Model Spec] D_overshoot_* (dynamic overshoot, a time window beyond the static limit) is not judged in "
-    "0.6: a peak beyond S_overshoot in a model that has D_overshoot on that side is not judged",
+    "[Model Spec] D_overshoot: a peak beyond D_overshoot_high/low fails whatever its duration; between "
+    "S_overshoot and D_overshoot the IBIS 4.2 time rule: from the first crossing beyond S_overshoot in the "
+    "edge's window the pad may stay beyond it for D_overshoot_time, after which it must be back within it "
+    "(opening the window once, at the first crossing, is read from the IBIS 4.2 figure; opening it afresh in "
+    "each edge's window is the author's choice); without D_overshoot_time, with D_overshoot_area/ampl (later "
+    "IBIS versions, not checked) or without S_overshoot on that side such a peak is not judged; a time that "
+    "starts before the window or runs past its end is a lower bound (a fail when already too long, otherwise "
+    "not judged)",
     "the receiver's entered thresholds (a preset or the user's) replace the model's IBIS Vinh/Vinl, with a "
-    "note",
+    "note naming the IBIS values replaced",
     "delay, settling time, ringback, rise/fall time and overshoot/undershoot beyond v_high/v_low are judged "
     "only against the user's limits; without one they are ranked and not judged (D8)",
     "a pass that needs the edge settled (threshold crossings, noise margin, ringback, settling time, the "
     "last threshold crossing) is not judged when it has not settled; a fail already seen in the window stays "
-    "a fail; levels reached pass once VIH (VIL) is reached and fail when it is not reached within the window",
+    "a fail; levels reached pass once VIH (VIL) is reached; not reached, they fail when the edge has settled "
+    "short of it by the window's end, and are not judged (lengthen the simulation window) when it has not",
+    "the default settling band (5 % of the stated swing) is for the measurement only: settling time is "
+    "judged only against the user's limits.settling_time_s (D8), never against a default; the band still "
+    "decides whether an edge counts as settled, which the settled-dependent items above use",
+    "ringback is judged from the first peak that follows the first VIH crossing (VIL, falling), and an edge "
+    "counts as settled when it stays in the band at least as long as it took to enter it (measurement "
+    "assumptions)",
+    "value and limit carry no unit: the unit is in the item's name (overshoot_v, settling_time_s; "
+    "vih_crossings is a count)",
     "delay limits: delay_max_s judges the 50 % delay and the last threshold crossing, delay_min_s the 50 % "
     "delay and the first threshold crossing",
 )
@@ -148,8 +176,10 @@ class Thresholds:
 
 @dataclass(frozen=True)
 class OvershootLimits:
-    """A model's [Model Spec] overshoot limits at one corner (absolute pad voltages, V): the static
-    ones judged, the dynamic ones (D_overshoot_*) reported and not judged in 0.6."""
+    """A model's [Model Spec] overshoot limits at one corner: S_overshoot (static) and D_overshoot
+    (dynamic) high/low as absolute pad voltages (V), D_overshoot_time (s), and the later-version
+    dynamic keys present on each side (``later_high``/``later_low``: D_overshoot_area/ampl, rules of
+    IBIS versions after 4.2, not checked)."""
 
     high_v: Optional[float] = None
     high_source: Optional[Source] = None
@@ -159,6 +189,10 @@ class OvershootLimits:
     dynamic_high_source: Optional[Source] = None
     dynamic_low_v: Optional[float] = None
     dynamic_low_source: Optional[Source] = None
+    dynamic_time_s: Optional[float] = None
+    dynamic_time_source: Optional[Source] = None
+    later_high: Tuple[str, ...] = ()
+    later_low: Tuple[str, ...] = ()
     notes: Tuple[str, ...] = ()
 
 
@@ -235,24 +269,42 @@ def ibis_thresholds(model: "Model", *, file: str,
 
 
 def ibis_overshoot_limits(model: "Model", *, file: str, corner: str) -> Optional[OvershootLimits]:
-    """The model's [Model Spec] S_overshoot_high/low (judged) and D_overshoot_high/low (not judged
-    in 0.6) at ``corner`` (NA -> typ, noted); ``None`` when the model has none of them."""
+    """The model's [Model Spec] S_overshoot_high/low, D_overshoot_high/low and D_overshoot_time at
+    ``corner`` (NA -> typ, noted), with the later-version D_overshoot_area/ampl keys it gives; ``None``
+    when the model has no S_overshoot or D_overshoot."""
     _check_corner(corner)
     notes: List[str] = []
     got = {name: _spec_value(model, file, name, corner, notes)
-           for name in ("S_overshoot_high", "S_overshoot_low", "D_overshoot_high", "D_overshoot_low")}
-    if all(v is None for v, _ in got.values()):
+           for name in ("S_overshoot_high", "S_overshoot_low", "D_overshoot_high", "D_overshoot_low",
+                        "D_overshoot_time")}
+    if all(got[k][0] is None for k in ("S_overshoot_high", "S_overshoot_low", "D_overshoot_high",
+                                        "D_overshoot_low")):
         return None
-    if got["D_overshoot_high"][0] is not None or got["D_overshoot_low"][0] is not None:
-        notes.append(f"IBIS {file}, model {model.name}: D_overshoot (dynamic overshoot) is given; it is not "
-                     "judged in 0.6")
+    later = {side: tuple(hit[0] for hit in (_spec(model, k) for k in keys) if hit is not None)
+             for side, keys in LATER_DYNAMIC_KEYS.items()}
+    for side, keys in later.items():
+        if keys:
+            notes.append(f"IBIS {file}, model {model.name}: {', '.join(keys)} are dynamic-overshoot "
+                         f"rules of an IBIS version after 4.2 (not checked): a {side}-side peak between "
+                         "S_overshoot and D_overshoot is not judged")
     return OvershootLimits(high_v=got["S_overshoot_high"][0], high_source=got["S_overshoot_high"][1],
                            low_v=got["S_overshoot_low"][0], low_source=got["S_overshoot_low"][1],
                            dynamic_high_v=got["D_overshoot_high"][0],
                            dynamic_high_source=got["D_overshoot_high"][1],
                            dynamic_low_v=got["D_overshoot_low"][0],
                            dynamic_low_source=got["D_overshoot_low"][1],
-                           notes=tuple(notes))
+                           dynamic_time_s=got["D_overshoot_time"][0],
+                           dynamic_time_source=got["D_overshoot_time"][1],
+                           later_high=later["high"], later_low=later["low"], notes=tuple(notes))
+
+
+def overshoot_levels(limits: Optional[OvershootLimits]) -> Dict[str, float]:
+    """The S_overshoot levels to measure crossings of (``measure_edge(..., limit_levels_v=...)``), for
+    the dynamic-overshoot time rule: {"S_overshoot_high": V, "S_overshoot_low": V}, those given."""
+    if limits is None:
+        return {}
+    return {name: v for name, v in (("S_overshoot_high", limits.high_v), ("S_overshoot_low", limits.low_v))
+            if v is not None}
 
 
 def preset_thresholds(name: str, *, vinl_v: float, vinh_v: float, citation: str) -> Thresholds:
@@ -401,13 +453,17 @@ def judge_edge(m: "EdgeMeasurement", *, probe: str, edge_index: int, thresholds:
     else:
         name, th, src = ("VIH", thresholds.vinh_v, thresholds.vinh_source) if rising else \
             ("VIL", thresholds.vinl_v, thresholds.vinl_source)
+        extreme = f"{'highest' if rising else 'lowest'} {reached:.4g} V"
         if _ok(reached, th, level_kind):
             e.add("levels_reached_v", reached, th, level_kind, src, PASS)
-        else:
+        elif m.settled:
             e.add("levels_reached_v", reached, th, level_kind, src, FAIL,
-                  f"{name} {th:g} V not reached within the edge's window "
-                  f"({'highest' if rising else 'lowest'} {reached:.4g} V)"
-                  + ("" if m.settled else "; not settled by the window's end"))
+                  f"{name} {th:g} V not reached: the edge settled at {m.settled_level_v:.4g} V, "
+                  f"{'below' if rising else 'above'} it, by the window's end ({extreme})")
+        else:
+            e.add("levels_reached_v", reached, th, level_kind, src, NOT_JUDGED,
+                  f"{name} {th:g} V not reached in the window ({extreme}) and the edge has not settled "
+                  f"by its end: {LENGTHEN_HINT}")
         for level, item, source in (("VIL", "vil_crossings", thresholds.vinl_source),
                                     ("VIH", "vih_crossings", thresholds.vinh_source)):
             n = len(m.crossings.get(level, ()))
@@ -423,29 +479,9 @@ def judge_edge(m: "EdgeMeasurement", *, probe: str, edge_index: int, thresholds:
         e.judge("noise_margin_v", nm, 0.0, "min", src, "V", needs_settled=True,
                 missing=NOT_SETTLED_REASON if not m.settled else "no settled level")
 
-    # the model's [Model Spec] static overshoot limits (absolute pad voltages)
+    # the model's [Model Spec] overshoot limits (absolute pad voltages)
     if overshoot_limits is not None:
-        ol = overshoot_limits
-        for item, value, s_v, s_src, d_v, d_src, kind, s_name, d_name in (
-                ("v_max_v", m.v_max_v, ol.high_v, ol.high_source, ol.dynamic_high_v, ol.dynamic_high_source,
-                 "max", "S_overshoot_high", "D_overshoot_high"),
-                ("v_min_v", m.v_min_v, ol.low_v, ol.low_source, ol.dynamic_low_v, ol.dynamic_low_source,
-                 "min", "S_overshoot_low", "D_overshoot_low")):
-            if s_v is None:
-                if d_v is not None:
-                    e.add(item, value, d_v, kind, d_src, NOT_JUDGED,
-                          f"{d_name} without {s_name}: dynamic overshoot is not judged in 0.6")
-                continue
-            if _ok(value, s_v, kind):
-                e.add(item, value, s_v, kind, s_src, PASS)
-            elif d_v is not None:
-                e.add(item, value, s_v, kind, s_src, NOT_JUDGED,
-                      f"{_beyond(value, s_v, kind, 'V')} ({s_name}); the model's {d_name} {d_v:g} V allows a "
-                      "time window beyond the static limit (D_overshoot_time), and dynamic overshoot is not "
-                      "judged in 0.6"
-                      + ("" if _ok(value, d_v, kind) else f"; the peak is beyond {d_name} too"))
-            else:
-                e.add(item, value, s_v, kind, s_src, FAIL, f"{_beyond(value, s_v, kind, 'V')} ({s_name})")
+        _judge_overshoot(e, m, overshoot_limits)
 
     # the user's limits
     for item, value in (("overshoot_v", m.overshoot_v), ("undershoot_v", m.undershoot_v)):
@@ -487,6 +523,88 @@ def judge_edge(m: "EdgeMeasurement", *, probe: str, edge_index: int, thresholds:
     else:
         e.ranked(item, value, "max", key, f"{m.levels_name}" + ("" if value is not None else f"; {why}"))
     return e.out
+
+
+def _judge_overshoot(e: _Edge, m: "EdgeMeasurement", ol: OvershootLimits) -> None:
+    """S_overshoot / D_overshoot entries of one edge, both sides (rules: module docstring)."""
+    t_v, t_src = ol.dynamic_time_s, ol.dynamic_time_source
+    for side, item, value, s_v, s_src, d_v, d_src, later, kind in (
+            ("high", "v_max_v", m.v_max_v, ol.high_v, ol.high_source, ol.dynamic_high_v,
+             ol.dynamic_high_source, ol.later_high, "max"),
+            ("low", "v_min_v", m.v_min_v, ol.low_v, ol.low_source, ol.dynamic_low_v, ol.dynamic_low_source,
+             ol.later_low, "min")):
+        s_name, d_name = f"S_overshoot_{side}", f"D_overshoot_{side}"
+        time_rule = s_v is not None and d_v is not None and t_v is not None and not later
+        if time_rule and m.level_v.get(s_name) != s_v:
+            raise ValueError(f"the edge was measured without the {s_name} level {s_v:g} V that the "
+                             "D_overshoot_time rule needs: measure with limit_levels_v=overshoot_levels(...)")
+        if s_v is None and d_v is None:
+            continue
+        if d_v is not None and not _ok(value, d_v, kind):
+            e.add(item, value, d_v, kind, d_src, FAIL,
+                  f"{_beyond(value, d_v, kind, 'V')} ({d_name}): a peak beyond the dynamic overshoot limit "
+                  "fails whatever its duration")
+            continue
+        if s_v is None:
+            e.add(item, value, d_v, kind, d_src, NOT_JUDGED,
+                  f"within {d_name} {d_v:g} V, but the model gives no {s_name}, which IBIS 4.2 makes "
+                  "necessary for testing beyond the static limit: not judged")
+            continue
+        if _ok(value, s_v, kind):
+            e.add(item, value, s_v, kind, s_src, PASS)
+            continue
+        beyond_s = f"{_beyond(value, s_v, kind, 'V')} ({s_name})"
+        if d_v is None:
+            e.add(item, value, s_v, kind, s_src, FAIL, beyond_s)
+        elif later:
+            e.add(item, value, s_v, kind, s_src, NOT_JUDGED,
+                  f"{beyond_s}, within {d_name} {d_v:g} V; the model's {', '.join(later)} are "
+                  "dynamic-overshoot rules of an IBIS version after 4.2, not checked: not judged")
+        elif t_v is None:
+            e.add(item, value, s_v, kind, s_src, NOT_JUDGED,
+                  f"{beyond_s}, within {d_name} {d_v:g} V; the model gives no D_overshoot_time, which IBIS "
+                  "4.2 requires for dynamic overshoot testing: not judged")
+        else:
+            e.add(item, value, d_v, kind, d_src, PASS,
+                  f"beyond {s_name} {s_v:g} V and within {d_name} {d_v:g} V: the time beyond {s_name} is "
+                  f"judged against D_overshoot_time (overshoot_{side}_time_s)")
+            _judge_time_beyond(e, m, side, s_name, s_v, kind, t_v, t_src)
+
+
+def _judge_time_beyond(e: _Edge, m: "EdgeMeasurement", side: str, s_name: str, s_v: float, kind: str,
+                       t_v: float, t_src: Optional[Source]) -> None:
+    """IBIS 4.2 D_overshoot_time: from the first crossing beyond S_overshoot in the window to the last
+    return within it (or the window's end), against D_overshoot_time."""
+    item = f"overshoot_{side}_time_s"
+    into, back = (RISING, "falling") if kind == "max" else ("falling", RISING)
+
+    def beyond(x: float) -> bool:
+        return x > s_v if kind == "max" else x < s_v
+
+    cs = m.crossings.get(s_name, ())
+    began_before, still_beyond = beyond(m.v_initial_v), beyond(m.v_final_v)
+    firsts = [c.time_s for c in cs if c.direction == into]
+    first = m.edge.t_start_s if began_before else (firsts[0] if firsts else None)
+    backs = [c.time_s for c in cs if c.direction == back and first is not None and c.time_s >= first]
+    last = m.t_final_s if still_beyond else (backs[-1] if backs else None)
+    if first is None or last is None:
+        e.add(item, None, t_v, "max", t_src, NOT_JUDGED,
+              f"no crossing of {s_name} {s_v:g} V found in the window to time the excursion from")
+        return
+    span = last - first
+    bound = [w for w, on in (
+        ("the pad was already beyond it at the window's start (it began before this edge's window)",
+         began_before),
+        (f"it is still beyond it at the window's end: {LENGTHEN_HINT}", still_beyond)) if on]
+    what = f"beyond {s_name} {s_v:g} V for {span:.4g} s from its first crossing"
+    if span > t_v:
+        e.add(item, span, t_v, "max", t_src, FAIL,
+              f"{what}{' (at least)' if bound else ''}, longer than D_overshoot_time {t_v:.4g} s"
+              + (f"; {'; '.join(bound)}" if bound else ""))
+    elif bound:
+        e.add(item, span, t_v, "max", t_src, NOT_JUDGED, f"{what} (at least); " + "; ".join(bound))
+    else:
+        e.add(item, span, t_v, "max", t_src, PASS)
 
 
 def _ringback_words(m: "EdgeMeasurement") -> str:

@@ -47,7 +47,7 @@ Method (each choice is in :data:`ASSUMPTIONS`, returned with every result):
   and last crossing of its threshold (VIH rising, VIL falling) in the edge's direction. No IBIS
   flight-time compensation (Vref/Rref/Cref/Vmeas test load): declared.
 
-Units: s, V. Verdicts are not made here (``verdicts.py``).
+Units: s, V. Verdicts are not made here (``coppernicus.si_verdicts``).
 """
 
 from __future__ import annotations
@@ -132,6 +132,8 @@ class EdgeMeasurement:
     v_high_v: float
     swing_v: float
     v_initial_v: float                 # at the window's start
+    t_final_s: float                   # the window's end (the run's last sample if it ends first)
+    v_final_v: float                   # at t_final_s
     v_max_v: float                     # levels reached in the window (sampled)
     t_max_s: float
     v_min_v: float
@@ -151,9 +153,9 @@ class EdgeMeasurement:
     rise_time_s: Optional[float]       # rising edges only
     fall_time_s: Optional[float]       # falling edges only
     t_50_s: Optional[float]            # first crossing of 50 % of the stated swing, edge direction
-    level_v: Mapping[str, float]       # each named level's voltage
+    level_v: Mapping[str, float]       # each named level's voltage (limit levels included)
     crossings: Mapping[str, Tuple[Crossing, ...]]   # every crossing of each named level
-    multiple_crossings: Tuple[str, ...]              # levels crossed more than once
+    multiple_crossings: Tuple[str, ...]              # levels crossed more than once (limit levels not)
     vinl_v: Optional[float]
     vinh_v: Optional[float]
     ringback_state: str                # "found", "monotonic", "not_measured"
@@ -270,14 +272,17 @@ def edge_windows(edge_times_s: Sequence[float], directions: Sequence[str], stop_
 def measure_edge(t_s, v_v, edge: Edge, *, v_low_v: float, v_high_v: float, vinl_v: Optional[float] = None,
                  vinh_v: Optional[float] = None, levels_pct: Tuple[float, float] = DEFAULT_LEVELS_PCT,
                  levels_v: Optional[Tuple[float, float]] = None,
-                 settle_band_v: Optional[float] = None) -> EdgeMeasurement:
+                 settle_band_v: Optional[float] = None,
+                 limit_levels_v: Optional[Mapping[str, float]] = None) -> EdgeMeasurement:
     """Measure one probe's waveform over one edge's window (method: module docstring).
 
     ``v_low_v``/``v_high_v``: the stated levels of the swing (V). ``vinl_v``/``vinh_v``: the
     receiver's input thresholds, both or neither (without them: no VIL/VIH crossings, ringback or
     noise margins). ``levels_pct``: the rise/fall levels in % of the stated swing (default 10/90), or
     ``levels_v``: two absolute levels (V). ``settle_band_v``: the user's settling band (half-width, V);
-    without it 5 % of the stated swing, declared.
+    without it 5 % of the stated swing, declared. ``limit_levels_v``: further named levels (V), e.g. a
+    model's S_overshoot_high/low (``si_verdicts.overshoot_levels``), whose crossings are listed like the
+    others (for the dynamic-overshoot time rule); not counted in ``multiple_crossings``.
     """
     if not isinstance(edge, Edge):
         raise ValueError("edge must be an Edge")
@@ -338,8 +343,14 @@ def measure_edge(t_s, v_v, edge: Edge, *, v_low_v: float, v_high_v: float, vinl_
     level_v: Dict[str, float] = {names[0]: a, names[1]: b, "50 %": lo_v + 0.5 * swing}
     if vinl is not None:
         level_v["VIL"], level_v["VIH"] = vinl, vinh
+    builtin = tuple(level_v)
+    for name, lv in (limit_levels_v or {}).items():
+        if not isinstance(name, str) or not name or name in builtin or name in ("VIL", "VIH"):
+            raise ValueError(f"a limit level needs a name of its own, not one of {', '.join(builtin)}, "
+                             f"VIL, VIH: got {name!r}")
+        level_v[name] = _finite(f"limit_levels_v[{name!r}]", lv)
     cross = {name: _crossings(t, v, lv, edge.t_start_s, edge.t_end_s) for name, lv in level_v.items()}
-    multiple = tuple(name for name, cs in cross.items() if len(cs) > 1)
+    multiple = tuple(name for name in builtin if len(cross[name]) > 1)
 
     if rising:
         t_a, t_b = _first(cross[names[0]], RISING), _first(cross[names[1]], RISING)
@@ -390,9 +401,11 @@ def measure_edge(t_s, v_v, edge: Edge, *, v_low_v: float, v_high_v: float, vinl_
                 nm_low = vinl - settled_level
 
     assumptions = ASSUMPTIONS + ((DEFAULT_BAND_ASSUMPTION,) if band_from == DEFAULT_BAND_FROM else ())
+    t_final = min(edge.t_end_s, float(t[-1]))
     return EdgeMeasurement(
         edge=edge, v_low_v=lo_v, v_high_v=hi_v, swing_v=swing,
         v_initial_v=float(np.interp(edge.t_start_s, t, v)),
+        t_final_s=t_final, v_final_v=float(np.interp(t_final, t, v)),
         v_max_v=v_max, t_max_s=float(tw[i_max]), v_min_v=v_min, t_min_s=float(tw[i_min]),
         overshoot_v=v_max - hi_v, undershoot_v=lo_v - v_min,
         settle_band_v=band, settle_band_from=band_from, settled=bool(settled), settled_level_v=settled_level,
