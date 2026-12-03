@@ -37,6 +37,7 @@ from coppernicus.engine import meshing
 from coppernicus.engine import synthetic as syn
 from coppernicus.engine.si import extract as X
 from coppernicus.engine.si import xsection as xs
+from coppernicus.engine.si.loss import SkinNotApplicable
 from coppernicus.engine.si.sections import Cut, CutCopper, CutMask, PathCutter
 from coppernicus.engine.si.topology import net_graph
 from coppernicus.engine.si.xsection import (
@@ -1214,6 +1215,72 @@ def test_the_skin_step_never_costs_the_z(error, tmp_path, monkeypatch):
     e = X.extract_cut(_materials_cut(), CHEAP, cache=_fresh(tmp_path))
     assert e.z_line_ohm > 0 and e.skin is None
     assert any("skin-effect factor not computed" in w and str(error) in w for w in e.warnings)
+
+
+@pytest.mark.parametrize("error", SKIN_ERRORS, ids=lambda e: type(e).__name__)
+def test_an_unexpected_skin_failure_is_not_stored(error, tmp_path, monkeypatch):
+    """M1 fix-wave concern FA-2 (Step C ruling): a skin factor failing unexpectedly (anything but
+    loss.SkinNotApplicable; a bare ValueError too, as numpy's LinAlgError is one) leaves skin None with
+    its reason in skin_reason, and the extraction is not stored: the next run solves the cut again and
+    gets the skin factor."""
+    def fail(*args, **kwargs):
+        raise error
+    cut, cache, real = _materials_cut(), _fresh(tmp_path), X.skin_factor
+    monkeypatch.setattr(X, "skin_factor", fail)
+    e = X.extract_cut(cut, CHEAP, cache=cache)
+    assert e.skin is None and type(error).__name__ in e.skin_reason and str(error) in e.skin_reason
+    assert any("not stored" in w for w in e.warnings)
+    assert cache.get(X.cache_key(cut, CHEAP)) is None
+    monkeypatch.setattr(X, "skin_factor", real)
+    again = X.extract_cut(cut, CHEAP, cache=cache)
+    assert not again.from_cache and again.skin is not None and again.skin_reason is None
+
+
+def test_an_expected_skin_failure_is_stored_with_its_reason(tmp_path, monkeypatch):
+    """SkinNotApplicable (a property of the section, as zero-thickness copper) is stored, its reason with
+    it, so the loss estimate gives that reason from the cache too."""
+    def fail(*args, **kwargs):
+        raise SkinNotApplicable("an invented reason")
+    cut, cache = _materials_cut(), _fresh(tmp_path)
+    monkeypatch.setattr(X, "skin_factor", fail)
+    e = X.extract_cut(cut, CHEAP, cache=cache)
+    assert e.skin is None and e.skin_reason == "an invented reason" and not e.from_cache
+    again = X.extract_cut(cut, CHEAP, cache=cache)
+    assert again.from_cache and again.skin is None and again.skin_reason == "an invented reason"
+
+
+def test_a_stored_extraction_without_its_skin_reason_is_solved_again(tmp_path):
+    """An entry of the layout before skin_reason whose skin is None may hide an unexpected failure that
+    was stored: it is a miss (solved again). With its skin factor such an entry still loads."""
+    cut, cache = _materials_cut(), _fresh(tmp_path)
+    e = X.extract_cut(cut, CHEAP, cache=cache)
+    old = e.to_json()
+    del old["skin_reason"]
+    cache.put(e.cache_key, old)
+    kept = X.extract_cut(cut, CHEAP, cache=cache)
+    assert kept.from_cache and kept.skin is not None and kept.skin_reason is None
+    old["skin"] = None
+    cache.put(e.cache_key, old)
+    again = X.extract_cut(cut, CHEAP, cache=cache)
+    assert not again.from_cache and again.skin is not None
+
+
+def test_the_pool_does_not_store_an_unexpected_skin_failure(tmp_path, monkeypatch):
+    """The pooled path stores the worker's result in this process: not when its skin factor failed
+    unexpectedly (a stand-in runner runs the "pool" here, so the patched skin_factor applies)."""
+    def fail(*args, **kwargs):
+        raise RuntimeError("an invented failure")
+
+    def in_process(self, fn, jobs):
+        return [(fn(*job), None) for job in jobs], True
+    monkeypatch.setattr(X, "skin_factor", fail)
+    monkeypatch.setattr(X._Runner, "pooled", lambda self, n_jobs: n_jobs > 0)
+    monkeypatch.setattr(X._Runner, "map", in_process)
+    cache = _fresh(tmp_path)
+    ch = _channel(syn.microstrip_board(), cache=cache, workers=2)
+    assert ch.counts["solves"] >= 1 and ch.cuts
+    assert not [e.cache_key for e in ch.cuts.values() if cache.get(e.cache_key) is not None]
+    assert all(e.skin is None and "an invented failure" in e.skin_reason for e in ch.cuts.values())
 
 
 def test_the_probe_keeps_floating_copper_inside_the_window_floating(tmp_path):

@@ -120,7 +120,7 @@ from scipy.constants import epsilon_0, mu_0
 import coppernicus
 from coppernicus.engine.board import Board
 from coppernicus.engine.meshing import session as mesher_session
-from coppernicus.engine.si.loss import SkinFactor, skin_factor
+from coppernicus.engine.si.loss import SkinFactor, SkinNotApplicable, skin_factor
 from coppernicus.engine.si.sections import (
     EVENT_TOL_MM,
     GRID_MM,
@@ -742,7 +742,9 @@ class CutExtraction:
     skin-effect factor from the same vacuum solves (:class:`coppernicus.engine.si.loss.SkinFactor`, an
     additive field for the loss estimate, Task 2.8; None when it could not be computed, e.g. zero-thickness
     copper has no surface charge density: a warning says why, the line constants are unaffected);
-    ``from_cache``: this result came from the cache."""
+    ``skin_reason``: why ``skin`` is None (None when it is not; an unexpected failure, anything but
+    :class:`~coppernicus.engine.si.loss.SkinNotApplicable`, is not stored: a later run solves the cut
+    again; M1 fix-wave FA-2); ``from_cache``: this result came from the cache."""
     cut_key: str
     cache_key: str
     names: Tuple[str, ...]
@@ -773,6 +775,7 @@ class CutExtraction:
     assumptions: Tuple[str, ...]
     warnings: Tuple[str, ...]
     skin: Optional[SkinFactor] = None
+    skin_reason: Optional[str] = None
     from_cache: bool = False
 
     @property
@@ -834,7 +837,12 @@ class CutExtraction:
             for p in d["kb"]), "kb")
         d["kb"] = tuple((n, float(v)) for n, v in d["kb"])
         d["pair"] = None if d["pair"] is None else PairModes(**d["pair"])
-        # no "skin" key: an older layout (KeyError: the callers solve again)
+        # no "skin" key: an older layout (KeyError: the callers solve again); no "skin_reason" key with
+        # no skin factor: an older layout that may hold an unexpected failure (solved again too)
+        if d["skin"] is None and "skin_reason" not in d:
+            raise KeyError("skin_reason")
+        d.setdefault("skin_reason", None)
+        _expect(d["skin_reason"] is None or isinstance(d["skin_reason"], str), "skin_reason")
         d["skin"] = None if d["skin"] is None else SkinFactor.from_json(d["skin"])
         return cls(**d, from_cache=from_cache)
 
@@ -872,8 +880,9 @@ def extract_cut(cut: Cut, settings: Optional[ExtractorSettings] = None, *,
     return _solve_cut(cut, settings, cache, key)
 
 
-def _solve_cut(cut: Cut, settings: ExtractorSettings, cache: ExtractionCache, key: str) -> CutExtraction:
-    """:func:`extract_cut` past the cache lookup: solve, store."""
+def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExtraction, bool]:
+    """One cut solved (no cache), and whether the result may be stored (not when its skin factor failed
+    unexpectedly: anything but SkinNotApplicable; M1 fix-wave FA-2)."""
     t0 = time.perf_counter()
     built = cut_cross_section(cut, settings)
     ex = extract_section(built.section, settings.mesh, settings.control)
@@ -891,12 +900,19 @@ def _solve_cut(cut: Cut, settings: ExtractorSettings, cache: ExtractionCache, ke
         j = refs.index(name)
         kb.append((name, 0.25 * (to_ref[0, j] / c_fin + to_ref0[0, j] / c0_fin)))
     warnings = list(built.warnings) + list(ex.warnings)
+    skin_reason: Optional[str] = None
+    store = True
     try:
         skin = skin_factor(built.section, ex)
+    except SkinNotApplicable as err:    # a property of the section: stored with its reason
+        skin, skin_reason = None, str(err)
+        warnings.append(f"skin-effect factor not computed ({skin_reason}): no conductor-loss estimate from "
+                        "this cut (its line constants are unaffected)")
     except Exception as err:            # the loss estimate's own step (Task 2.8): it never costs the Z
-        skin = None
-        warnings.append(f"skin-effect factor not computed ({type(err).__name__}: {err}): no conductor-loss "
-                        "estimate from this cut (its line constants are unaffected)")
+        skin, skin_reason, store = None, f"{type(err).__name__}: {err}", False
+        warnings.append(f"skin-effect factor not computed ({skin_reason}): no conductor-loss estimate from "
+                        "this cut (its line constants are unaffected); an unexpected failure, so the "
+                        "extraction is not stored: a later run solves the cut again")
     result = CutExtraction(
         cut_key=cut.key, cache_key=key, names=ex.names, nets=ex.nets,
         c_f_per_m=ex.c_f_per_m, c0_f_per_m=ex.c0_f_per_m, l_h_per_m=ex.l_h_per_m,
@@ -911,8 +927,15 @@ def _solve_cut(cut: Cut, settings: ExtractorSettings, cache: ExtractionCache, ke
                 built.section.box.z1_mm),
         mesh_nodes=tuple(int(r.mesh.nodes) for r in ex.levels), solve_s=time.perf_counter() - t0,
         assumptions=ASSUMPTIONS + built.assumptions + tuple(ex.assumptions), warnings=tuple(warnings),
-        skin=skin)
-    problem = cache.put(key, result.to_json())
+        skin=skin, skin_reason=skin_reason)
+    return result, store
+
+
+def _solve_cut(cut: Cut, settings: ExtractorSettings, cache: ExtractionCache, key: str) -> CutExtraction:
+    """:func:`extract_cut` past the cache lookup: solve (:func:`_cut_result`), store unless its skin factor
+    failed unexpectedly."""
+    result, store = _cut_result(cut, settings, key)
+    problem = cache.put(key, result.to_json()) if store else None
     if problem:
         result = replace(result, warnings=result.warnings + (problem,))
     return result
@@ -1368,9 +1391,10 @@ def _unmeasured(p: _Piece, batch: "_Batch") -> Optional[str]:
     return "; ".join(why) or None
 
 
-def _extract_worker(cut: Cut, settings: ExtractorSettings) -> dict:
-    """A pool worker's extraction (no cache: the caller stores it)."""
-    return extract_cut(cut, settings, cache=ExtractionCache(memory=False, disk=False)).to_json()
+def _extract_worker(cut: Cut, settings: ExtractorSettings) -> Tuple[dict, bool]:
+    """A pool worker's extraction and whether it may be stored (no cache: the caller stores it)."""
+    result, store = _cut_result(cut, settings, cache_key(cut, settings))
+    return result.to_json(), store
 
 
 class _Runner:
@@ -1450,12 +1474,13 @@ class _Batch:
             pending.append(cut)
         if self.runner.pooled(len(pending)):
             results, _ = self.runner.map(_extract_worker, [(cut, self.settings) for cut in pending])
-            for cut, (data, err) in zip(pending, results):
+            for cut, (out, err) in zip(pending, results):
                 if err is not None:
                     self.failed[cut.key] = str(err)
                     continue
+                data, store = out
                 e = CutExtraction.from_json(data, line_net=cut.signal.net, from_cache=False)
-                problem = self.cache.put(e.cache_key, data)
+                problem = self.cache.put(e.cache_key, data) if store else None
                 if problem:
                     e = replace(e, warnings=e.warnings + (problem,))
                 self.done[cut.key] = e
