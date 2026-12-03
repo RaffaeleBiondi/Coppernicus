@@ -194,7 +194,10 @@ def tr_mult(delay_s, step_s):
 
 def test_interpolation_bound_is_zero_when_every_query_is_on_a_sample():
     """A matched line whose delay is a multiple of h: every history query lands on a sample (to
-    rounding), so the bound is 0 and the h and h/2 runs agree; the third run is then made."""
+    rounding), so the bound is 0 and the h and h/2 runs agree; the third run is then made. The bound
+    is compared with 0.0 exactly: it is a sentinel, the value ``interpolation_bound`` assigns when no
+    query falls inside an interval (never computed arithmetic), so equality is its definition (GC9,
+    Step C fix wave E-M9)."""
     c = Circuit(nodes=["s", "a", "b"], probes=["a", "b"], elements=[
         VoltageSource("V", "s", "0", Step(0.0, 1.0, t0_s=0.1e-9, rise_s=0.2e-9)),
         Resistor("RS", "s", "a", 50.0),
@@ -330,13 +333,23 @@ def test_gate_physical_ring_not_flagged():
     assert not any("ringing" in w for w in acc.warnings)
 
 
-def test_ringing_found_in_an_accepted_run_halves_once_more_then_warns():
-    """A stiff RC (tau = 0.1 ps) behind a ramp: within target at h0 but alternating (h/tau = 100);
-    one more halving, still alternating: the warning names the node and the time."""
-    c = Circuit(nodes=["s", "n"], probes=["n"], elements=[
-        VoltageSource("V", "s", "0", Step(0.0, 1.0, t0_s=0.1037e-9, rise_s=0.2e-9)),
+def stiff_rc(t0_s):
+    """A stiff RC (tau = 0.1 ps) behind a 0.2 ns ramp starting at ``t0_s``: run at h = 5-10 ps (h/tau
+    50-100) the trapezoidal rule alternates; the alternation's size depends on where the ramp's
+    corners fall on the grid (measured: t0 0.1013 ns, 1.85 mV at 10 ps and 1.90 mV at 5 ps; t0 0.1037
+    ns, 4.78 mV at 10 ps and 0.22 mV at 5 ps)."""
+    return Circuit(nodes=["s", "n"], probes=["n"], elements=[
+        VoltageSource("V", "s", "0", Step(0.0, 1.0, t0_s=t0_s, rise_s=0.2e-9)),
         Resistor("R", "s", "n", 50.0),
         Capacitor("C", "n", "0", 0.1e-12 / 50.0)])
+
+
+def test_ringing_found_in_an_accepted_run_halves_once_more_then_warns():
+    """A stiff RC (tau = 0.1 ps) behind a ramp: within target at h0 but alternating (h/tau = 100)
+    above the floor (0.1 of the 1 % target: 1 mV of the 1 V swing); one more halving, still
+    alternating above it: the warning names the node and the time. (Step C fix wave E-M1: the ramp
+    starts at 0.1013 ns, where the alternation stays above the floor after the halving.)"""
+    c = stiff_rc(0.1013e-9)
     acc = so.accept_transient(c, 10e-12, 1e-9, swing_v=1.0)
     assert acc.within_target
     assert acc.halvings == 1 and acc.step_s == pytest.approx(5e-12, rel=1e-12)
@@ -344,6 +357,33 @@ def test_ringing_found_in_an_accepted_run_halves_once_more_then_warns():
     assert any("one more halving" in a for a in acc.assumptions)
     warn = [w for w in acc.warnings if w.startswith("ringing")]
     assert warn and "'n'" in warn[0] and "still there after one more halving" in warn[0]
+    assert acc.ringing.amplitude_v >= acc.ringing_floor_v == pytest.approx(1e-3, rel=1e-9)
+
+
+def test_ringing_below_the_floor_is_reported_not_halved():
+    """Step C fix wave (queued item, E-M1): an alternation below 0.1 of the error target (1 mV of the
+    1 V swing at 1 %) never costs a halving: at h0 = 5 ps the stiff RC alternates by 0.22 mV, so
+    the step is accepted as it is; the alternation is reported (``ringing``, an assumption), not
+    warned."""
+    acc = so.accept_transient(stiff_rc(0.1037e-9), 5e-12, 1e-9, swing_v=1.0)
+    assert acc.within_target and acc.halvings == 0
+    assert acc.ringing is not None and acc.ringing.amplitude_v < acc.ringing_floor_v
+    assert acc.ringing_floor_v == pytest.approx(0.1 * TARGET_PCT / 100 * 1.0, rel=1e-9)
+    assert any("below the floor" in a for a in acc.assumptions)
+    assert not any("ringing" in w for w in acc.warnings)
+    assert not any("one more halving" in a for a in acc.assumptions)
+
+
+def test_rule_d_reports_a_ring_below_the_floor_without_repeating():
+    """E-M1: the floor reaches rule D too: a reused run alternating below it stays a single run at the
+    reused step (no full acceptance), its alternation reported."""
+    first = so.accept_transient(rc_circuit(), 5e-12, 1e-9, swing_v=1.0)
+    assert first.step_s == pytest.approx(5e-12, rel=1e-12)
+    again = so.reuse_transient(stiff_rc(0.1037e-9), first, 20e-12, 1e-9, swing_v=1.0)
+    assert again.reused and len(again.runs) == 1
+    assert again.ringing is not None and again.ringing.amplitude_v < again.ringing_floor_v
+    assert any("below the floor" in a for a in again.assumptions)
+    assert not any("ringing" in w for w in again.warnings)
 
 
 # ----------------------------------------------------------------------------------- budget
@@ -408,14 +448,16 @@ def test_start_step_without_a_line_is_t_r_over_20():
 
 def test_ibis_rise_time_from_the_v_t_tables_when_ramp_lacks_the_corner():
     """Without [Ramp], t_r comes from the V-T tables' 20-80 % crossings (each table's own first to
-    last value), the fastest of them, / 0.6; declared with the table's edge and line."""
+    last value), per edge its full-swing table (Step C fix wave E-M2), the faster edge, / 0.6;
+    declared with the table's edge and line."""
     import dataclasses
     model = index_ibis_file(IBS).parse_model(IBIS_MODEL)
     no_ramp = dataclasses.replace(model, ramp=None)
     t_r, note = so.ibis_rise_0_100_s(no_ramp, ("typ",))
     assert "V-T table typ" in note and "/ 0.6" in note
     times = []
-    for w in list(model.rising_waveforms) + list(model.falling_waveforms):
+    for tables, low in ((model.rising_waveforms, True), (model.falling_waveforms, False)):
+        w = next(w for w in tables if (w.v_fixture_v == 0.0) == low)   # rising into 0 V, falling into 3.3 V
         t, v = np.asarray(w.time_s), np.asarray(w.v_typ_v)
         lo, hi = v[0] + 0.2 * (v[-1] - v[0]), v[0] + 0.8 * (v[-1] - v[0])
         sign = 1.0 if v[-1] > v[0] else -1.0                         # the first crossings, linear between
@@ -442,13 +484,47 @@ def test_coupled_line_channel_through_start_step_and_acceptance():
     assert len(delays) == 2 and all("mode" in name for name, _ in delays)
     st = so.start_step(c, 0.2e-9)
     assert st.h0_s == pytest.approx(min(0.2e-9 / 20, min(d for _, d in delays)), rel=1e-12)
-    assert st.tau_min_s == math.inf
+    assert st.tau_min_s == math.inf             # a sentinel (no capacitor or inductor), not arithmetic
     acc = so.accept_transient(c, st.h0_s, 4e-9, swing_v=1.0)
     assert acc.within_target
     assert acc.result.line_waves is not None and acc.result.line_waves.waves_v.shape[1] == 4
     assert acc.interpolation_bound_v > 0.0
     print(f"\nMTL: h0 {st.h0_s:.4g} s, estimate {acc.error_pct_of_swing:.4f} % (bound "
           f"{acc.interpolation_bound_v:.3g} V, difference {acc.difference_v:.3g} V)")
+
+
+def test_ibis_rise_time_defaults_to_every_corner():
+    """E-M2 ruling (D9): without corners named, every corner is used (the fastest, max, sets t_r)."""
+    model = index_ibis_file(IBS).parse_model(IBIS_MODEL)
+    assert so.ibis_rise_0_100_s(model) == so.ibis_rise_0_100_s(model, ("typ", "min", "max"))
+    assert so.ibis_rise_0_100_s(model)[0] < so.ibis_rise_0_100_s(model, ("typ",))[0]
+
+
+def test_ibis_v_t_fallback_takes_the_full_swing_table():
+    """E-M2: where [Ramp] lacks a corner, each edge's t_r comes from its full-swing V-T table (rising
+    into the fixture at the pull-down reference, 0 V here; falling into the one at the pull-up
+    reference, the 3.3 V supply), the quantity [Ramp] gives (the review's probe: rising typ 2.634e-10
+    s, equal to [Ramp] dV/dt_r), not from a partial-swing table of the other fixture; the table's
+    line is named."""
+    import dataclasses
+    model = index_ibis_file(IBS).parse_model(IBIS_MODEL)
+    no_ramp = dataclasses.replace(model, ramp=None)
+    for corner in ("typ", "min", "max"):
+        per_edge = []
+        for tables, low in ((model.rising_waveforms, True), (model.falling_waveforms, False)):
+            full = next(w for w in tables if (w.v_fixture_v == 0.0) == low)       # the full-swing fixture
+            per_edge.append((so._crossing_20_80_s(np.asarray(full.time_s, dtype=float),
+                                                 np.asarray(getattr(full, f"v_{corner}_v"), dtype=float)),
+                             full.line))
+        dt, line = min(per_edge)
+        t_r, note = so.ibis_rise_0_100_s(no_ramp, (corner,))
+        assert t_r == pytest.approx(dt / 0.6, rel=1e-12)
+        assert f"line {line}" in note and "full-swing" in note
+    rising_full = next(w for w in model.rising_waveforms if w.v_fixture_v == 0.0)
+    falling_full = next(w for w in model.falling_waveforms if w.v_fixture_v > 0.0)
+    _, note_r = so.ibis_rise_0_100_s(dataclasses.replace(no_ramp, falling_waveforms=()), ("typ",))
+    _, note_f = so.ibis_rise_0_100_s(dataclasses.replace(no_ramp, rising_waveforms=()), ("typ",))
+    assert f"line {rising_full.line}" in note_r and f"line {falling_full.line}" in note_f
 
 
 def test_rise_times_and_swing():
@@ -491,12 +567,10 @@ def test_rule_d_reuses_the_accepted_step_for_a_slower_corner_and_repeats_for_a_f
 
 
 def test_rule_d_repeats_the_acceptance_when_the_reused_run_rings():
-    stiff = Circuit(nodes=["s", "n"], probes=["n"], elements=[
-        VoltageSource("V", "s", "0", Step(0.0, 1.0, t0_s=0.1037e-9, rise_s=0.2e-9)),
-        Resistor("R", "s", "n", 50.0),
-        Capacitor("C", "n", "0", 0.1e-12 / 50.0)])
+    """The reused run alternates above the floor (4.78 mV at 10 ps against 1 mV): the full acceptance
+    is repeated."""
     first = so.accept_transient(rc_circuit(), 10e-12, 1e-9, swing_v=1.0)
-    again = so.reuse_transient(stiff, first, 20e-12, 1e-9, swing_v=1.0)
+    again = so.reuse_transient(stiff_rc(0.1037e-9), first, 20e-12, 1e-9, swing_v=1.0)
     assert not again.reused
     assert any("ringing scan fired at the reused step" in w for w in again.warnings)
 
@@ -696,13 +770,17 @@ def test_gate_reference_waveform(name):
     of the same circuit. h_ref = the accepted h / 2^k, the first at or below min(h0/16, tau_min/8)
     (a power of two, so the reference holds every accepted sample; at most the brief's h_ref). The
     reference's own h_ref vs h_ref/2 difference is within 0.1 % of the swing (reported), and the
-    accepted waveform is within 0.99 % of the swing of it over every probe and every sample."""
+    accepted waveform is within 0.99 % of the swing of it over every probe and every sample. Step C
+    fix wave E-M4: the reference is finer than the accepted run (k >= 1, never the run itself), and
+    the estimate is honest, at least HONEST (0.5, 0.3b's precedent) of the gap less the reference's
+    own convergence (the part of the gap the reference may carry)."""
     circuit, t_r, swing = REFERENCE_CHANNELS[name]()
     st = so.start_step(circuit, t_r)
     stop = math.ceil(REFERENCE_STOP / st.h0_s - 1e-9) * st.h0_s
     acc = so.accept_transient(circuit, st.h0_s, stop, swing_v=swing)
     bound_ref = min(st.h0_s / 16, st.tau_min_s / 8)
-    k = max(0, math.ceil(math.log2(acc.step_s / bound_ref) - 1e-12))
+    k = math.ceil(math.log2(acc.step_s / bound_ref) - 1e-12)
+    assert k >= 1, f"the reference would be the run itself (h {acc.step_s:.4g} s, bound {bound_ref:.4g} s)"
     h_ref = acc.step_s / 2 ** k
     ref = tr.simulate(circuit, step_s=h_ref, stop_s=stop)
     ref2 = tr.simulate(circuit, step_s=h_ref / 2, stop_s=stop)
@@ -725,3 +803,38 @@ def test_gate_reference_waveform(name):
     assert acc.within_target
     assert row["ref_convergence_pct"] <= REF_CONVERGED_PCT
     assert row["accepted_vs_ref_pct"] <= REF_GATE_PCT
+    assert acc.error_v >= HONEST * (gap - ref_diff), (acc.error_v, gap, ref_diff)
+
+
+# ------------------------------------------------------ Step C fix wave: shared t_r (E-I2), E-M8
+
+def test_shortest_rise_is_the_channels_t_r():
+    """E-I2 ruling: the t_r for the merge decisions and the start step is the SHORTEST declared edge
+    among the stimulus and the drivers (conservative), stated with every edge it was taken from."""
+    t_r, note = so.shortest_rise_0_100_s({"stimulus (pwl)": 0.05e-9, "driver U1 (simple)": 0.25e-9,
+                                          "driver U7 (IBIS, max)": None})
+    assert t_r == pytest.approx(0.05e-9, rel=1e-12)
+    assert "shortest" in note and "stimulus (pwl)" in note and "driver U1 (simple)" in note
+    for bad in ({}, {"a": None}, {"a": 0.0}, {"a": -1e-12}, {"a": float("nan")}):
+        with pytest.raises(ValueError):
+            so.shortest_rise_0_100_s(bad)
+
+
+def test_an_uncomputable_tau_min_does_not_block_the_solve(monkeypatch):
+    """E-M8: tau_min is reported, never used for the step (rule B): when it cannot be computed
+    (ARPACK, or G + sigma C singular for every shift), start_step, the acceptance and rule D go on
+    with tau_min = nan and a warning; the text does not claim there is no capacitor."""
+    def broken(circuit, **kw):
+        raise tr.CircuitError("tau_min: ARPACK did not converge (forced by the test)")
+    monkeypatch.setattr(so, "time_constants", broken)
+    c = rc_circuit()
+    st = so.start_step(c, 0.3e-9)
+    assert st.h0_s == pytest.approx(0.3e-9 / 20, rel=1e-12) and math.isnan(st.tau_min_s)
+    acc = so.accept_transient(c, 10e-12, 1e-9, swing_v=1.0)
+    assert math.isnan(acc.tau_min_s) and acc.within_target
+    assert any("tau_min could not be computed" in w and "ARPACK" in w for w in acc.warnings)
+    assert not any("no capacitor or inductor" in a for a in acc.assumptions)
+    again = so.reuse_transient(c, acc, 10e-12, 1e-9, swing_v=1.0)
+    assert again.reused and math.isnan(again.tau_min_s)
+    assert any("tau_min could not be computed" in w for w in again.warnings)
+    assert not any("no capacitor or inductor" in a for a in again.assumptions)

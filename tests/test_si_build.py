@@ -476,7 +476,7 @@ def test_centre_line_is_conserved(key):
             assert min(c_per_m) * (1 - EXACT) <= per_mm <= max(c_per_m) * (1 + EXACT), m.item
             assert v["c_f"] == pytest.approx(max(0.0, v["c_model_f"] - v["c_track_f"]), rel=EXACT)
             cap = next(e for e in built.circuit.elements if e.name == m.elements[0])
-            assert isinstance(cap, Capacitor) and cap.c_f == v["c_f"]
+            assert isinstance(cap, Capacitor) and cap.c_f == pytest.approx(v["c_f"], rel=EXACT)
 
 
 # ------------------------------------------------------------------------------------------------------ DC
@@ -568,7 +568,7 @@ def test_short_section_is_merged_from_the_edge_alone():
                                               + short[0].region_delay_s, rel=EXACT)
     assert min(tline_delays(merged)) >= RISE_S / 20
     h0 = rule_b_step(merged)
-    assert h0 == RISE_S / 20
+    assert h0 == pytest.approx(RISE_S / 20, rel=EXACT)
     assert all(s.how == B.LINE for s in kept.sections)
     tau_s = kept.shortest_line_delay_s
     assert tau_s == pytest.approx(short[0].delay_s, rel=EXACT) and tau_s < h0
@@ -591,12 +591,13 @@ def test_short_mismatched_section_is_kept_as_the_shortest_line():
     built = B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))]))
     kept = [s for s in built.sections if s.bound_pct_of_swing is not None]
     assert len(kept) == 1 and kept[0].how == B.LINE and kept[0].bound_pct_of_swing / 100 > EPS / 2
-    assert built.shortest_line_delay_s == kept[0].line_delay_s < RISE_S / 20
+    assert built.shortest_line_delay_s == pytest.approx(kept[0].line_delay_s, rel=EXACT)
+    assert built.shortest_line_delay_s < RISE_S / 20
     assert built.shortest_line_delay_s >= EPS * RISE_S / 4
     assert built.limiting_line in kept[0].elements
     assert any("kept as a line" in a for a in built.assumptions)
     h = rule_b_step(built)
-    assert h == kept[0].line_delay_s
+    assert h == pytest.approx(kept[0].line_delay_s, rel=EXACT)
     simulate(built.circuit, h, 50 * h)                                  # the engine takes it at that step
 
 
@@ -636,7 +637,8 @@ def test_short_line_with_no_neighbour_floor(key, x_t):
         assert worst <= EPS / 2 + err_a + err_k, (worst, err_a, err_k)
     else:
         assert tau > EPS * SLOW_RISE_S / 6 and bound > EPS / 2 and s.how == B.LINE
-        assert built.shortest_line_delay_s == s.line_delay_s >= EPS * SLOW_RISE_S / 6
+        assert built.shortest_line_delay_s == pytest.approx(s.line_delay_s, rel=EXACT)
+        assert s.line_delay_s >= EPS * SLOW_RISE_S / 6
 
 
 def _window_sums(points, width_s):

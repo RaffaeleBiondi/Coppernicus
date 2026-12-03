@@ -772,3 +772,30 @@ def test_a_device_plugs_in_through_the_registry_and_reads_history_at_arbitrary_t
     assert res.be_intervals >= 1                          # the PWL's jump: BE sub-steps ran
     called = np.array(DelayedCopyDevice.last.rhs_times) / 10e-12
     assert np.any(np.abs(called - np.round(called)) > 1e-3)   # history read between grid points
+
+
+# ----------------------------------------------------------- Step C fix wave E-M7: the CSR kernel
+
+def test_the_private_csr_kernel_is_checked_once_and_any_failure_falls_back():
+    """E-M7: SciPy's private CSR kernel (called without the operator's dispatch, task 2.2) is used
+    only when a probe on a 1x1 CSR at import gives what ``a @ x`` gives; any exception (a changed
+    signature in a later SciPy: TypeError) or a wrong result falls back to ``a @ x``, the same
+    arithmetic."""
+    import scipy.sparse as sp
+
+    from coppernicus.engine.si import transient as trn
+
+    def changed(*args):
+        raise TypeError("csr_matvec() takes 8 arguments (7 given)")
+
+    def wrong(n_row, n_col, indptr, indices, data, x, y):
+        y[:] = 0.5 * data[0] * x[0]
+
+    assert trn._checked_kernel(changed) is None
+    assert trn._checked_kernel(wrong) is None
+    assert trn._checked_kernel(None) is None
+    if trn._csr_matvec is not None:                       # this SciPy's kernel passed its probe
+        assert trn._checked_kernel(trn._csr_matvec) is trn._csr_matvec
+    a = sp.csr_matrix(np.array([[2.0, 0.0], [1.0, 3.0]]))
+    x = np.array([1.5, -0.25])
+    assert np.array_equal(trn._matvec(a, x), a @ x)

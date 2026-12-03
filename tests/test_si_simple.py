@@ -8,7 +8,8 @@ level, no board path).
   voltage divider; 1e-9 relative (lattice identity).
 * Ramp into r_out and C_comp: the analytic response of a first-order RC to a linear ramp
   (v = a (t - tau (1 - exp(-t/tau))) during the ramp, then an exponential toward the final level);
-  <= 1 % of the swing at the accepted step (spec A3: 1 % of swing for the transient), step h = ramp/100.
+  <= 1 % of the swing at the accepted step (spec A3: 1 % of swing for the transient): rule B's start
+  step and the h vs h/2 acceptance (``solve``), as production runs it (Step C fix wave E-M3).
 * Presets equal the KiPI ``LOGIC_LEVELS`` entries at the matching supply (exact).
 """
 
@@ -21,6 +22,7 @@ import numpy as np
 import pytest
 from kipi.noise.model import LOGIC_LEVELS
 
+from coppernicus.engine.si import solve as so
 from coppernicus.engine.si import stimulus as st
 from coppernicus.engine.si.circuit import Capacitor, Resistor, Subcircuit, TLine, assemble
 from coppernicus.engine.si.ibis import simple as sm
@@ -81,12 +83,17 @@ def test_ramp_into_rc_matches_analytic(c_comp_f):
     drv = _driver(stim, r_out_ohm=rout, c_comp_f=c_comp_f)
     circuit = assemble(["pad"], [drv], ["pad"])
     T = stim.ramp_s
-    h = T / 100
-    res = simulate(circuit, h, stim.stop_s)
+    start = so.start_step(circuit, T)                     # Step C fix wave E-M3: at the ACCEPTED step
+    acc = so.accept_transient(circuit, start.h0_s, stim.stop_s, swing_v=VH)
+    assert acc.within_target
+    res = acc.result
     tau = rout * c_comp_f
     a = VH / T
     want = _ramp_rc(np.maximum(res.times_s - t0, 0.0), a, tau, T, VH)
-    assert np.max(np.abs(res.node_voltages_v["pad"] - want)) <= 0.01 * VH
+    err = float(np.max(np.abs(res.node_voltages_v["pad"] - want)))
+    print(f"\nRC ramp c_comp {c_comp_f:g} F: accepted h {acc.step_s:.4g} s, true error "
+          f"{100 * err / VH:.4f} % of swing, estimate {acc.error_pct_of_swing:.4f} %")
+    assert err <= 0.01 * VH
 
 
 def test_driver_subcircuit_shape():
