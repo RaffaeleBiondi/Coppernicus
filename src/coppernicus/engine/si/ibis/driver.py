@@ -127,11 +127,15 @@ V_fixture_min/max are read from the corner's column; C_comp (whose min/max colum
 smallest/largest magnitudes) is paired conservatively: the largest with the slow/weak corner, the
 smallest with the fast/strong one (section 9: "The conservative approach to using IBIS data will
 associate large C_comp values with slow, weak models, and the small C_comp values with fast, strong
-models"); a caller may name the column instead (``c_comp_column``). [Package] R/L/C columns are
-used by the column of the same name (section 9 states no pairing for them; ``package_corner``
-overrides). Package precedence (section 7.2): [Package Model] > [Pin] R/L/C > [Package]; a
-[Define Package Model] gives its matrices' diagonal entries, with a warning when the mutual terms
-(which 0.6 ignores) are not zero.
+models"); a caller may name the column instead (``c_comp_column``). [Package] R/L/C are paired the
+same way, by magnitude (coordinator's ruling, Step D review I: section 9 orders their min/max columns
+by magnitude and states the conservative direction only for C_comp; the same direction is taken):
+the larger of min/max at the min (slow/weak) corner, the smaller at max (fast/strong), typ at typ,
+each quantity on its own (``LumpedPackage.columns`` says which column each took); a caller may name
+one column instead (``package_corner``). An NA min or max is the typ value, with a warning. Package
+precedence (section 7.2): [Package Model] > [Pin] R/L/C > [Package]; a [Define Package Model] gives
+its matrices' diagonal entries, with a warning when the mutual terms (which 0.6 ignores) are not
+zero.
 
 Refused, with the reason (IbisDriverError): a model listed unsupported by the parser; a driver type
 other than Output, I/O, 3-state (a receiver: Input, I/O, 3-state); a driver without [Pullup] or
@@ -329,13 +333,23 @@ _PAIRING = ("section 9 pairing (IBIS 8.0 section 9: the C_comp min/max columns h
             "magnitudes, and \"the conservative approach ... will associate large C_comp values with slow, "
             "weak models, and the small C_comp values with fast, strong models\"): typ column at typ, the "
             "larger of min/max at the min (slow/weak) corner, the smaller at max (fast/strong)")
+_PACKAGE_PAIRING = ("the [Package] values paired by magnitude, as C_comp (coordinator's ruling, Step D "
+                    "review I; IBIS 8.0 section 9 orders the min/max columns by magnitude and gives this "
+                    "conservative direction for C_comp, \"large C_comp values with slow, weak models\"): typ "
+                    "column at typ, the larger of min/max at the min (slow/weak) corner, the smaller at max "
+                    "(fast/strong), each of R, L, C on its own")
 
 
-def _c_value(c: Corners, corner: str, column: Optional[str], what: str, warns: list) -> tuple:
-    """(value in F, column used) of one C_comp subparameter."""
+def _paired_value(c: Corners, corner: str, column: Optional[str], what: str, warns: list) -> tuple:
+    """(value, column used) of one typ/min/max quantity (a C_comp subparameter, a [Package] R/L/C) at
+    ``corner``, paired by magnitude (section 9: the larger of min/max at the min corner, the smaller at
+    max, typ at typ; an NA min or max: typ, with a warning), or from ``column`` when the caller names
+    one (an NA there: typ, with a warning)."""
     if column is not None:
         v = getattr(c, column)
         if v is None:
+            if c.typ is None:
+                raise IbisDriverError(f"{what}: no typ value")
             warns.append(f"{what}: NA in the {column} column chosen by the caller; typ used")
             return float(c.typ), "typ"
         return float(v), column
@@ -355,7 +369,7 @@ def _c_comp(model: Model, corner: str, column: Optional[str], warns: list) -> CC
     how = (f"column {column!r} chosen by the caller (overrides the section 9 pairing)" if column is not None
            else _PAIRING)
     if pieces:
-        values = [(s, *_c_value(c, corner, column, f"model {model.name!r} C_comp_{s}", warns))
+        values = [(s, *_paired_value(c, corner, column, f"model {model.name!r} C_comp_{s}", warns))
                   for s, c in pieces]
         reason = ("C_comp_* used: IBIS 8.0 section 6.1 [Model] gives each structure's die capacitance, "
                   "\"connected in parallel with their corresponding I-V tables\" (between the pad and that "
@@ -365,7 +379,7 @@ def _c_comp(model: Model, corner: str, column: Optional[str], warns: list) -> CC
         source = "C_comp_*"
     elif model.c_comp_f is not None:
         what = f"model {model.name!r} C_comp"
-        values = [("c_comp", *_c_value(model.c_comp_f, corner, column, what, warns))]
+        values = [("c_comp", *_paired_value(model.c_comp_f, corner, column, what, warns))]
         reason = ("C_comp used (no C_comp_* given), between the die pad and ground (section 6.1 names no "
                   "reference for C_comp; with ideal DC rails every rail gives the same dynamics)")
         source = "C_comp"
@@ -987,7 +1001,9 @@ def driver_model(model: Model, corner: str, *, c_comp_column: Optional[str] = No
 @dataclass(frozen=True)
 class LumpedPackage:
     """Package R, L, C of one pin (ohm, H, F; zero = absent), where they came from (``source``), and
-    what was assumed or found."""
+    what was assumed or found. ``columns``: for each of R, L, C taken from [Package], the column it
+    took at the corner, as (("R", "max"), ("C", "max")) ("typ" for an NA min/max); empty when
+    [Package] gave nothing."""
 
     r_ohm: float
     l_h: float
@@ -995,6 +1011,7 @@ class LumpedPackage:
     source: str
     assumptions: tuple = ()
     warnings: tuple = ()
+    columns: tuple = ()
 
 
 def find_package_model(name: str, indexes: Iterable) -> Optional[PackageModel]:
@@ -1008,15 +1025,17 @@ def find_package_model(name: str, indexes: Iterable) -> Optional[PackageModel]:
 
 def package_for_pin(component: Component, pin_name: str, corner: str, *,
                     package_models: Iterable[PackageModel] = (),
-                    package_corner: Optional[str] = None) -> LumpedPackage:
+                    package_corner: Optional[str] = None, named_by: str = "") -> LumpedPackage:
     """Lumped R/L/C of ``pin_name`` by IBIS 8.0 section 7.2 precedence: the [Package Model] the
     component names (when supplied in ``package_models`` and listing the pin: its matrices' diagonal,
     a warning when mutual terms are ignored), else the pin's [Pin] R/L/C, each absent one ("NA") from
-    [Package] (section 5 [Pin]). [Package] columns: ``package_corner`` or the column named like
-    ``corner`` (section 9 orders them by magnitude and states no pairing)."""
+    [Package] (section 5 [Pin]). [Package] values: paired by magnitude at ``corner``, as C_comp (module
+    docstring; ``columns`` of the result), or all from the column ``package_corner`` when the caller
+    names one. ``named_by``: who named the [Package Model] when it is not the component's own (e.g.
+    "the project"), for the fallback warning."""
     _check_corner(corner)
-    col = package_corner or corner
-    _check_corner(col, "package_corner")
+    if package_corner is not None:
+        _check_corner(package_corner, "package_corner")
     pin = next((p for p in component.pins if p.pin_name == pin_name), None)
     if pin is None:
         raise IbisDriverError(f"pin {pin_name!r} is not in [Pin] of component {component.name!r}")
@@ -1050,10 +1069,11 @@ def package_for_pin(component: Component, pin_name: str, corner: str, *,
                          "diagonal, the pin's total capacitance with the other pins at AC ground")
             return _lumped(r, pm.inductance_h.diagonal(pin_name), pm.capacitance_f.diagonal(pin_name),
                            f"[Package Model] {named} diagonal, pin {pin_name}", notes, warns)
-        warns.append(f"component {component.name!r} names [Package Model] {named}, which {problem}: the "
-                     "lower-precedence [Pin]/[Package] values are used (IBIS 8.0 section 7.2)")
+        who = named_by or f"component {component.name!r}"
+        warns.append(f"[Package Model] {named}, named by {who}, {problem}: the lower-precedence "
+                     "[Pin]/[Package] values are used (IBIS 8.0 section 7.2)")
     pkg = component.package
-    values, parts = [], []
+    values, parts, columns = [], [], []
     for attr, pkg_attr, kw, pkw in (("r_pin_ohm", "r_pkg_ohm", "R_pin", "R_pkg"),
                                     ("l_pin_h", "l_pkg_h", "L_pin", "L_pkg"),
                                     ("c_pin_f", "c_pkg_f", "C_pin", "C_pkg")):
@@ -1065,22 +1085,24 @@ def package_for_pin(component: Component, pin_name: str, corner: str, *,
         if pkg is None:
             raise IbisDriverError(f"pin {pin_name!r}: no {kw} and component {component.name!r} has no "
                                   "[Package]")
-        values.append(_corner_value(getattr(pkg, pkg_attr), col, f"[Package] {pkw}", warns))
+        value, col = _paired_value(getattr(pkg, pkg_attr), corner, package_corner, f"[Package] {pkw}", warns)
+        values.append(value)
+        columns.append((kw[0], col))
         parts.append(f"{pkw} ([Package] {col} column)")
     notes.append(f"package of pin {pin_name}: {', '.join(parts)} (section 5: [Pin] R/L/C override "
                  "[Package], NA = the [Package] value)")
-    if any("[Package]" in p for p in parts) and package_corner is None:
-        notes.append(f"package of pin {pin_name}: the [Package] {col} column follows the corner's name "
-                     "(section 9 states no conservative pairing for package values, as it does for "
-                     "C_comp; a choice, package_corner overrides it)")
-    return _lumped(*values, "; ".join(parts), notes, warns)
+    if columns:
+        notes.append(f"package of pin {pin_name}: "
+                     + (f"the [Package] {package_corner} column chosen by the caller (overrides the pairing "
+                        "by magnitude)" if package_corner is not None else _PACKAGE_PAIRING))
+    return _lumped(*values, "; ".join(parts), notes, warns, columns)
 
 
-def _lumped(r, ell, c, source, notes, warns) -> LumpedPackage:
+def _lumped(r, ell, c, source, notes, warns, columns=()) -> LumpedPackage:
     for v, what in ((r, "R"), (ell, "L"), (c, "C")):
         if v is None or not (math.isfinite(v) and v >= 0.0):
             raise IbisDriverError(f"package {what} must be finite and >= 0, got {v!r} ({source})")
-    return LumpedPackage(float(r), float(ell), float(c), source, tuple(notes), tuple(warns))
+    return LumpedPackage(float(r), float(ell), float(c), source, tuple(notes), tuple(warns), tuple(columns))
 
 
 def _package_chain(name: str, pin: str, package: Optional[LumpedPackage]):

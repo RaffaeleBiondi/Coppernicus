@@ -1092,11 +1092,47 @@ def test_package_precedence_package_model_then_pin_then_package(component, pkg_m
     assert (q.r_ohm, q.l_h, q.c_f) == pytest.approx((0.180, 3.20e-9, 0.55e-12), rel=1e-12)
     assert any(it.PACKAGE_MODEL_NAME in w for w in q.warnings)
     a3 = package_for_pin(component, "A3", "max")                   # [Pin] L only, R and C from [Package]
-    assert (a3.r_ohm, a3.l_h, a3.c_f) == pytest.approx((0.250, 2.85e-9, 0.60e-12), rel=1e-12)
+    assert (a3.r_ohm, a3.l_h, a3.c_f) == pytest.approx((0.150, 2.85e-9, 0.40e-12), rel=1e-12)
+    assert a3.columns == (("R", "min"), ("C", "min"))
     a2 = package_for_pin(component, "A2", "min")
-    assert (a2.r_ohm, a2.l_h, a2.c_f) == pytest.approx((0.150, 2.50e-9, 0.40e-12), rel=1e-12)
+    assert (a2.r_ohm, a2.l_h, a2.c_f) == pytest.approx((0.250, 3.50e-9, 0.60e-12), rel=1e-12)
+    assert a2.columns == (("R", "max"), ("L", "max"), ("C", "max"))
+    assert p.columns == () and q.columns == ()                     # nothing from [Package]
     with pytest.raises(IbisDriverError, match="Z9"):
         package_for_pin(component, "Z9", "typ")
+
+
+def test_package_columns_pair_by_magnitude_as_c_comp(component):
+    """Coordinator's ruling (Step D review I, M4): [Package] R/L/C paired by magnitude as C_comp
+    (IBIS 8.0 section 9): the larger of min/max at the min (slow/weak) corner, the smaller at max, typ at
+    typ; stated in the assumptions. ``package_corner`` names one column instead (the caller's choice),
+    and an NA there is the typ value with a warning naming that column. Exact (copied values)."""
+    a2 = package_for_pin(component, "A2", "min")
+    assert any("by magnitude" in a and "larger of min/max at the min (slow/weak) corner" in a
+               for a in a2.assumptions)
+    assert not [a for a in a2.assumptions if "follows the corner's name" in a]
+    chosen = package_for_pin(component, "A2", "min", package_corner="min")
+    assert (chosen.r_ohm, chosen.l_h, chosen.c_f) == pytest.approx((0.150, 2.50e-9, 0.40e-12), rel=1e-12)
+    assert chosen.columns == (("R", "min"), ("L", "min"), ("C", "min"))
+    assert any("chosen by the caller" in a for a in chosen.assumptions)
+    na = dataclasses.replace(component, package=dataclasses.replace(
+        component.package, r_pkg_ohm=Corners(0.2, None, None)))
+    got = package_for_pin(na, "A2", "max", package_corner="max")
+    assert got.r_ohm == pytest.approx(0.2, rel=1e-12) and got.columns[0] == ("R", "typ")
+    assert any("R_pkg" in w and "NA in the max column" in w for w in got.warnings)
+    paired = package_for_pin(na, "A2", "max")
+    assert paired.r_ohm == pytest.approx(0.2, rel=1e-12) and paired.columns[0] == ("R", "typ")
+    assert any("R_pkg" in w and "NA in its min or max column" in w and "max corner" in w
+               for w in paired.warnings)
+
+
+def test_package_model_fallback_names_who_named_it(component):
+    """Review I I3: the [Pin]/[Package] fallback warning says who named the [Package Model] that was not
+    supplied: the component (default) or the caller's ``named_by``."""
+    q = package_for_pin(component, "A1", "typ")
+    assert any(f"named by component {component.name!r}" in w and "not supplied" in w for w in q.warnings)
+    r = package_for_pin(component, "A1", "typ", named_by="the project")
+    assert any("named by the project" in w and "not supplied" in w for w in r.warnings)
 
 
 def test_package_in_the_driver_subcircuit(drv, component, pkg_model):
