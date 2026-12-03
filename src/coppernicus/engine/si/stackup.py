@@ -20,6 +20,12 @@ each with a named citation and a typical range). Every default used is listed in
 :attr:`SiStackup.assumptions`; nothing is guessed silently. Typical ranges are the span over
 which a sensitivity run varies the value; where a range end is engineering judgement and not a
 published figure, its citation says so.
+
+Any board (:func:`board_si_stackup`, Task 1.8): a ``.kicad_pcb`` is read as above; any other
+board (a KiPI snapshot, ODB++, HyperLynx) gives what KiPI's board model keeps: each
+dielectric's thickness, material and epsilon_r (source "board" when KiPI read the stackup from
+the file and the value is positive, else the cited default), never a loss tangent (the cited
+default) and the solder masks' thicknesses, with the cited default epsilon_r.
 """
 
 from __future__ import annotations
@@ -347,3 +353,42 @@ def default_window_mm(board: Union[Board, BoardSnapshot], layer_id: int) -> floa
     if not gaps:
         raise EngineError(f"no dielectric next to {copper[idx].name}: give the window in mm")
     return round(DEFAULT_WINDOW_H_FACTOR * min(gaps), 3)
+
+
+# ---------------------------------------------------------------------- any board (Task 1.8)
+
+def board_si_stackup(board: Union[Board, BoardSnapshot]) -> SiStackup:
+    """The :class:`SiStackup` of ``board``: :func:`read_si_stackup` of its file when it is a
+    ``.kicad_pcb``, else built from KiPI's board model (module docstring "Any board"). Raises
+    :class:`EngineError` for a KiCad file that cannot be read."""
+    path = board.path if isinstance(board, Board) else None
+    if path is not None and Path(path).suffix.lower() == ".kicad_pcb":
+        return read_si_stackup(path)
+    snap = board.snapshot if isinstance(board, Board) else board
+    st = snap.stackup
+    names = {c.id: c.name for c in st.copper}
+    warnings: List[str] = []
+    if not st.from_board:
+        warnings.append("the board file has no stackup: KiPI's default thicknesses are used and "
+                        "every epsilon_r is the cited default")
+    dielectrics: List[Dielectric] = []
+    for i, d in enumerate(st.dielectrics, start=1):
+        upper, lower = names.get(d.above_layer), names.get(d.below_layer)
+        if upper is None or lower is None:
+            warnings.append(f"dielectric {i} ({d.thickness_mm:g} mm) is not between two copper layers "
+                            "and is ignored")
+            continue
+        where = f"board model, dielectric {i} ({upper} to {lower})"
+        eps = (Material(float(d.epsilon_r), _BOARD, where, DEFAULTS["fr4_epsilon_r"].typical_range)
+               if st.from_board and d.epsilon_r > 0 else DEFAULTS["fr4_epsilon_r"])
+        dielectrics.append(Dielectric(f"dielectric {i}", (upper, lower),
+                                      (SubLayer(float(d.thickness_mm), d.material or "", eps,
+                                                DEFAULTS["fr4_loss_tangent"]),)))
+    masks: Dict[str, SolderMask] = {}
+    for c in st.coatings:
+        if c.kind == "mask" and c.side in ("top", "bottom") and c.side not in masks:
+            masks[c.side] = SolderMask("F.Mask" if c.side == "top" else "B.Mask",
+                                       c.thickness_mm if c.thickness_mm > 0 else None,
+                                       DEFAULTS["solder_mask_epsilon_r"])
+    return SiStackup(tuple(dielectrics), masks.get("top"), masks.get("bottom"),
+                     has_stackup=bool(dielectrics), warnings=tuple(warnings))

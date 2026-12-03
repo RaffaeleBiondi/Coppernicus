@@ -896,3 +896,177 @@ class ToleranceResult:
 
     def row(self, load: str) -> Optional[ToleranceRow]:
         return next((r for r in self.rows if load in (r.load, r.name)), None)
+
+
+# ---------------------------------------------------------------------- signal integrity (SI 0.6, M1)
+# Plain data from the service (coppernicus.service.si), read by coppernicus.signal_integrity:
+# no engine object reaches these. Positions along a leg are mm of its track length from the leg's
+# start (barrels count no length there), as the engine's sections; a route places its legs end to
+# end from the driver.
+
+@dataclass
+class SiSegment:
+    """A stretch of line with one set of constants (the engine's LineSegment): its span on the
+    leg, layer and width, the line's own Z, delay and per-metre C and L with the neighbours
+    present (None: no reference), the extraction's error estimate (a bound only when
+    ``estimate_reliable``; ``error_text`` says it in words), the variation along a non-uniform
+    piece, the coupling window used and why it grew, the strongest coupling beyond it, and why
+    it is not within the target whatever the estimate (``blocking``). ``at_subdivision_limit``:
+    a non-uniform piece the engine could split no further while its variation was above its
+    share of the target; ``depth``: how many halvings made it."""
+    index: int
+    start_mm: float
+    end_mm: float
+    layer: str
+    width_mm: float
+    uniform: bool
+    depth: int
+    z_ohm: Optional[float]
+    delay_s_per_m: Optional[float]
+    eps_eff: Optional[float]
+    c_f_per_m: Optional[float]
+    l_h_per_m: Optional[float]
+    estimate_pct: Optional[float]
+    estimate_reliable: bool
+    error_text: str
+    variation_pct: Optional[float]
+    within_target: bool
+    at_subdivision_limit: bool
+    window_mm: float
+    default_window_mm: float
+    window_reasons: List[str] = field(default_factory=list)
+    next_neighbour: Optional[str] = None
+    next_kb: Optional[float] = None
+    kb: Dict[str, float] = field(default_factory=dict)
+    no_reference: bool = False
+    weak_reference: bool = False
+    from_cache: bool = False
+    blocking: List[str] = field(default_factory=list)
+
+    @property
+    def length_mm(self) -> float:
+        return self.end_mm - self.start_mm
+
+
+@dataclass
+class SiDiscontinuity:
+    """A discontinuity on a leg (the engine's channel_discontinuities): its kind (pad, via,
+    via_stub, branch, copper, slot, notch, plane_split, reference_change), span, layers and
+    items; ``model``: the closed form's numbers, a unit in each key ({} when it has no model);
+    ``values``: the measured inputs; ``returns``: where a return current would cross (reference
+    changes and splits); ``arms``: a branch's arms; ``warnings``."""
+    kind: str
+    start_mm: float
+    end_mm: float
+    layers: List[str] = field(default_factory=list)
+    items: List[str] = field(default_factory=list)
+    model: Dict[str, Any] = field(default_factory=dict)
+    values: Dict[str, float] = field(default_factory=dict)
+    returns: List[Dict[str, Any]] = field(default_factory=list)
+    arms: List[Dict[str, Any]] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+
+
+@dataclass
+class SiLeg:
+    """One net's path between two ends of a channel (a pin, a series part's pin or a branch
+    point): its segments and regions (the net's own pad, via or branch copper the line runs
+    over, modelled as discontinuities) tile ``track_length_mm``."""
+    index: int
+    net: str
+    start: str                       # "U1.1", or "branch at (x, y) mm on F.Cu"
+    end: str
+    track_length_mm: float
+    barrel_length_mm: float
+    unique: bool                     # False: a copper loop on the way (the shortest path taken)
+    segments: List[SiSegment] = field(default_factory=list)
+    regions: List[Dict[str, Any]] = field(default_factory=list)       # {kinds, start_mm, end_mm, items}
+    discontinuities: List[SiDiscontinuity] = field(default_factory=list)
+    issues: List[Dict[str, Any]] = field(default_factory=list)        # {kind, message}
+
+
+@dataclass
+class SiRoute:
+    """The driver to one receiver: ``legs`` (indices into the channel's legs) end to end, each at
+    its ``offsets_mm`` from the driver; ``joints[i]`` joins leg i to leg i + 1: a series part's
+    reference, or "" for a branch point."""
+    driver: str
+    receiver: str
+    legs: List[int] = field(default_factory=list)
+    offsets_mm: List[float] = field(default_factory=list)
+    joints: List[str] = field(default_factory=list)
+    length_mm: float = 0.0
+
+
+@dataclass
+class SiSeriesPart:
+    """A series part of a channel as the user confirmed it (D7)."""
+    ref: str
+    nets: Tuple[str, str]
+    pins: Tuple[str, str]
+    from_value: str = ""
+    resistance_ohm: Optional[float] = None
+    capacitance_f: Optional[float] = None
+    inductance_h: Optional[float] = None
+
+
+@dataclass
+class SiChannelResult:
+    """One channel's extraction: its nets, ends, series parts, the reference nets used, its legs
+    and routes, the issues of its proposal and extraction (``{kind, severity, message}``), the
+    assumptions and warnings, the extraction target, the length of a stretch the subdivision
+    limit counts as short (``short_stretch_mm``: below it a piece can be split no further), the
+    estimate made before solving, times and counts."""
+    name: str
+    nets: List[str]
+    driver: str
+    receivers: List[str]
+    series_parts: List[SiSeriesPart] = field(default_factory=list)
+    reference_nets: Any = field(default_factory=list)                 # tuple, or {layer: tuple}
+    legs: List[SiLeg] = field(default_factory=list)
+    routes: List[SiRoute] = field(default_factory=list)
+    issues: List[Dict[str, Any]] = field(default_factory=list)
+    assumptions: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    target_pct: float = 0.5
+    short_stretch_mm: float = 0.1
+    estimate: Dict[str, Any] = field(default_factory=dict)
+    timing_s: Dict[str, float] = field(default_factory=dict)
+    counts: Dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class SiExtractionResult:
+    """The channels of one ``si extract`` run, the settings it ran with (``workers`` and the
+    policy that chose it, window, etch), the versions of what computed it, the assumptions and
+    warnings of the whole run and its stats."""
+    channels: List[SiChannelResult] = field(default_factory=list)
+    target_pct: float = 0.5
+    settings: Dict[str, Any] = field(default_factory=dict)
+    versions: Dict[str, Any] = field(default_factory=dict)
+    assumptions: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    stats: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class SiProposal:
+    """A channel proposal (the engine's ChannelProposal) as plain data: nothing in it is
+    confirmed. Parts: ``{ref, kind, role, from_value, pins, nets, resistance_ohm,
+    capacitance_f, inductance_h, confirmed}``; pins: ``{pin, ref, net, x_mm, y_mm}``;
+    references: ``{layer, nets: [{net, kind, overlap_length_mm, confirmed}]}``; issues:
+    ``{kind, severity, message, net, items, layer, x_mm, y_mm}``."""
+    start: str
+    nets: List[str]
+    series_parts: List[Dict[str, Any]] = field(default_factory=list)
+    shunt_parts: List[Dict[str, Any]] = field(default_factory=list)
+    endpoints: List[Dict[str, Any]] = field(default_factory=list)
+    driver: Optional[Dict[str, Any]] = None
+    driver_candidates: List[Dict[str, Any]] = field(default_factory=list)
+    receivers: List[Dict[str, Any]] = field(default_factory=list)
+    references: List[Dict[str, Any]] = field(default_factory=list)
+    issues: List[Dict[str, Any]] = field(default_factory=list)
+    assumptions: List[str] = field(default_factory=list)
+    reference_window_mm: float = 0.0
+    blocked: bool = False
+    ambiguous: bool = False

@@ -53,13 +53,18 @@ without the keys at their default:
   and the models are the user's own entries);
 * ``options``: the extraction and waveform error targets and the window.
 
+The copper's ``etch: {top_width_reduction_mm_per_mm: k}`` (Task 1.8) is the trapezoid of
+``engine.si.extract``: a track's top is narrower than its base by k times the copper thickness
+(W_top = W - k T; 0, the default, keeps rectangles; LordOfTheOhms' rule is 0.7); the base is
+the wide side on every layer (inner layers: the bottom, the extractor's default).
+
 The block holds no path, so nothing in it depends on where the project or the user's library is.
 Not yet in it (0.6's M1; spec A4 sketches them): a channel's ``observe``, ``stimulus``,
 ``limits`` and ``sweep``, a receiver's ``thresholds``, a simple driver model, the timestep
-factor option (the M2 transient), the copper etch (Task 1.5 adds it with its own definition),
-crosstalk groups (0.7). The tasks that define them add them as new keys; until then each is an
-unknown key, refused by name. Names (nets, parts, pins, layers, models) must be YAML text, and
-a key given twice in one mapping of the block is an error (:func:`check_si_duplicate_keys`).
+factor option (the M2 transient), crosstalk groups (0.7). The tasks that define them add them
+as new keys; until then each is an unknown key, refused by name. Names (nets, parts, pins,
+layers, models) must be YAML text, and a key given twice in one mapping of the block is an error
+(:func:`check_si_duplicate_keys`).
 """
 
 from __future__ import annotations
@@ -1314,6 +1319,8 @@ SI_MATERIAL_KEYS = ("dielectrics", "solder_mask", "copper")
 SI_DIELECTRIC_KEYS = ("between", "epsilon_r", "loss_tangent", "source")
 SI_MASK_KEYS = ("epsilon_r", "source")
 SI_COPPER_KEYS = ("resistivity_ohm_m", "tempco_per_k", "source")
+SI_COPPER_READ_KEYS = SI_COPPER_KEYS + ("etch",)     # etch: {top_width_reduction_mm_per_mm} (1.8)
+SI_ETCH_KEYS = ("top_width_reduction_mm_per_mm",)
 SI_MODEL_KEYS = ("name", "ibis", "component", "package")
 SI_FILE_KEYS = ("library", "sha256")
 SI_PACKAGE_KEYS = ("pkg", "model")
@@ -1364,10 +1371,13 @@ class SiSolderMask:
 
 @dataclass
 class SiCopper:
-    """Overrides of the copper: its resistivity at 20 °C and its temperature coefficient."""
+    """Overrides of the copper: its resistivity at 20 °C and its temperature coefficient; and
+    the etch of its tracks, k of W_top = W - k T (saved as ``etch:
+    {top_width_reduction_mm_per_mm}``; None: rectangles, the extractor's default)."""
     resistivity_ohm_m: Optional[float] = None
     tempco_per_k: Optional[float] = None
     source: str = ""
+    etch_top_width_reduction_mm_per_mm: Optional[float] = None
 
 
 @dataclass
@@ -1781,12 +1791,22 @@ def _si_materials_in(value: Any) -> SiMaterials:
                             _si_text(m, "source", f"{owner}: solder_mask"))
     copper = SiCopper()
     if d.get("copper") is not None:
-        c = _si_block(d["copper"], f"{owner}: copper", SI_COPPER_KEYS, "copper")
+        c = _si_block(d["copper"], f"{owner}: copper", SI_COPPER_READ_KEYS, "copper")
+        etch = None
+        if c.get("etch") is not None:
+            e = _si_block(c["etch"], f"{owner}: copper etch", SI_ETCH_KEYS, "etch")
+            if e.get("top_width_reduction_mm_per_mm") is None:
+                raise ValueError(f"{owner}: copper etch needs top_width_reduction_mm_per_mm (k of "
+                                 "W_top = W - k T; 0.7 is LordOfTheOhms' rule)")
+            etch = _si_number(e["top_width_reduction_mm_per_mm"],
+                              f"{owner}: copper etch top_width_reduction_mm_per_mm", 0.0)
         copper = SiCopper(*(_si_optional(c, k, f"{owner}: copper {k}", 0.0, True)
                             for k in ("resistivity_ohm_m", "tempco_per_k")),
-                          _si_text(c, "source", f"{owner}: copper"))
-        if copper.resistivity_ohm_m is None and copper.tempco_per_k is None:
-            raise ValueError(f"{owner}: copper gives no value: set resistivity_ohm_m or tempco_per_k")
+                          _si_text(c, "source", f"{owner}: copper"),
+                          etch_top_width_reduction_mm_per_mm=etch)
+        if copper.resistivity_ohm_m is None and copper.tempco_per_k is None and etch is None:
+            raise ValueError(f"{owner}: copper gives no value: set resistivity_ohm_m, tempco_per_k "
+                             "or etch")
     return SiMaterials(dielectrics, mask, copper)
 
 
@@ -2113,7 +2133,10 @@ def _si_out(si: SiProject) -> Dict[str, Any]:
                                     for e in m.dielectrics]
     if mask := _si_set((k, getattr(m.solder_mask, k)) for k in SI_MASK_KEYS):
         materials["solder_mask"] = mask
-    if copper := _si_set((k, getattr(m.copper, k)) for k in SI_COPPER_KEYS):
+    copper = _si_set((k, getattr(m.copper, k)) for k in SI_COPPER_KEYS)
+    if m.copper.etch_top_width_reduction_mm_per_mm is not None:
+        copper["etch"] = {"top_width_reduction_mm_per_mm": m.copper.etch_top_width_reduction_mm_per_mm}
+    if copper:
         materials["copper"] = copper
     if materials:
         out["materials"] = materials
