@@ -87,6 +87,7 @@ from scipy.constants import epsilon_0, mu_0
 import coppernicus
 from coppernicus.engine.board import Board
 from coppernicus.engine.meshing import session as mesher_session
+from coppernicus.engine.si.loss import SkinFactor, skin_factor
 from coppernicus.engine.si.sections import (
     EVENT_TOL_MM,
     GRID_MM,
@@ -531,8 +532,10 @@ class CutExtraction:
     None when the line has no reference; ``z0_ohm``: the line alone (no neighbour); ``pair``: the line
     and one symmetric neighbour (even/odd modes); ``kb``: (name, Kb) of every other conductor (the
     neighbours and the held copper); ``estimate_pct``: Task 0.3b's estimate, a bound only when
-    ``estimate_reliable`` (use :attr:`error_estimate_pct` / :attr:`error_text`); ``from_cache``: this
-    result came from the cache."""
+    ``estimate_reliable`` (use :attr:`error_estimate_pct` / :attr:`error_text`); ``skin``: the line's
+    skin-effect factor from the same vacuum solves (:class:`coppernicus.engine.si.loss.SkinFactor`, an
+    additive field for the loss estimate, Task 2.8; None when the copper has no surface charge density,
+    zero-thickness copper); ``from_cache``: this result came from the cache."""
     cut_key: str
     cache_key: str
     names: Tuple[str, ...]
@@ -562,6 +565,7 @@ class CutExtraction:
     solve_s: float
     assumptions: Tuple[str, ...]
     warnings: Tuple[str, ...]
+    skin: Optional[SkinFactor] = None
     from_cache: bool = False
 
     @property
@@ -583,6 +587,7 @@ class CutExtraction:
             d[k] = d[k].tolist()
         d["pair"] = None if self.pair is None else {k: getattr(self.pair, k) for k in
                                                      self.pair.__dataclass_fields__}
+        d["skin"] = None if self.skin is None else self.skin.to_json()
         return json.loads(json.dumps(d))
 
     @classmethod
@@ -598,6 +603,8 @@ class CutExtraction:
             d["nets"] = (line_net,) + d["nets"][1:]
         d["kb"] = tuple((str(n), float(v)) for n, v in d["kb"])
         d["pair"] = None if d["pair"] is None else PairModes(**d["pair"])
+        # no "skin" key: an older layout (KeyError: the callers solve again)
+        d["skin"] = None if d["skin"] is None else SkinFactor.from_json(d["skin"])
         return cls(**d, from_cache=from_cache)
 
 
@@ -653,6 +660,10 @@ def _solve_cut(cut: Cut, settings: ExtractorSettings, cache: ExtractionCache, ke
         j = refs.index(name)
         kb.append((name, 0.25 * (to_ref[0, j] / c_fin + to_ref0[0, j] / c0_fin)))
     warnings = list(built.warnings) + list(ex.warnings)
+    try:
+        skin = skin_factor(built.section, ex)
+    except ValueError:                                      # zero-thickness copper: no surface density
+        skin = None
     result = CutExtraction(
         cut_key=cut.key, cache_key=key, names=ex.names, nets=ex.nets,
         c_f_per_m=ex.c_f_per_m, c0_f_per_m=ex.c0_f_per_m, l_h_per_m=ex.l_h_per_m,
@@ -666,7 +677,8 @@ def _solve_cut(cut: Cut, settings: ExtractorSettings, cache: ExtractionCache, ke
         box_mm=(built.section.box.x0_mm, built.section.box.x1_mm, built.section.box.z0_mm,
                 built.section.box.z1_mm),
         mesh_nodes=tuple(int(r.mesh.nodes) for r in ex.levels), solve_s=time.perf_counter() - t0,
-        assumptions=ASSUMPTIONS + built.assumptions + tuple(ex.assumptions), warnings=tuple(warnings))
+        assumptions=ASSUMPTIONS + built.assumptions + tuple(ex.assumptions), warnings=tuple(warnings),
+        skin=skin)
     problem = cache.put(key, result.to_json())
     if problem:
         result = replace(result, warnings=result.warnings + (problem,))

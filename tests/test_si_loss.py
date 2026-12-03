@@ -1,11 +1,13 @@
 """Task 2.8 gates: the line's DC resistance and the D5 loss estimate, ``coppernicus.engine.si.loss``.
 
-Gates (owner-approved numbers, plan Task 2.8):
+Gates (owner-approved numbers, plan Task 2.8 and its follow-up ruling):
 - R_dc of a rectangle = rho / (w t) to 1e-9 relative (exact by construction: the area of the
   signal conductor's polygon);
-- coax: Wheeler's FEM R' against the closed form R_s/(2 pi) (1/a + 1/b), within delta/(4a) relative
-  (the second-order term of the one-sided delta/2 recession, derived in
-  :func:`test_coax_wheeler_resistance_against_the_closed_form`) plus the propagated extraction error;
+- coax: the perturbational R' = R_s sum(rho_s^2 dl)/Q^2 against the exact R_s/(2 pi)(1/a + 1/b), within
+  its own reported error (plus the 720-gons' 3e-6 offset); able to fail (the return's term dropped);
+- microstrip at t_r 1 ns and 0.3 ns: reported error below 10 % of R', reliable;
+- Wheeler's cross-check, where its error is below 10 % of R' (coax, 1 MHz), agrees with the primary
+  within both errors plus the methods' exact second-order difference;
 - homogeneous medium: alpha_d = pi f sqrt(eps_r) tan_d / c to 1e-9 relative (C_tand = tan_d C exactly
   on the same mesh);
 - the warning appears and does not appear on two synthetic channels either side of the threshold
@@ -25,8 +27,17 @@ from scipy.constants import mu_0
 
 from coppernicus.engine import meshing
 from coppernicus.engine.si import loss
+from coppernicus.engine.si.extract import (
+    CutExtraction,
+    ExtractionCache,
+    ExtractorSettings,
+    cut_cross_section,
+    extract_cut,
+)
+from coppernicus.engine.si.sections import Cut, CutCopper
 from coppernicus.engine.si.stackup import SiStackup
 from coppernicus.engine.si.xsection import (
+    BOX_NAME,
     Conductor,
     ConformalCoat,
     CrossSection,
@@ -34,6 +45,7 @@ from coppernicus.engine.si.xsection import (
     DomainBox,
     PolygonShape,
     SegmentShape,
+    solve,
 )
 from coppernicus.engine.si.xsection_accuracy import ErrorControl
 
@@ -165,7 +177,7 @@ def test_slab_crossover_is_where_wheeler_stops_under_estimating():
     print("slab: u* =", u_star, "worst f/u - 1 above u*:", worst, "margin", loss.SLAB_MARGIN)
     assert worst <= loss.SLAB_MARGIN
     assert loss.SLAB_MARGIN < 0.005
-    assert loss.WHEELER_MIN_THICKNESS_PER_DELTA == pytest.approx(2 * u_star, rel=1e-15)
+    assert loss.SKIN_MIN_THICKNESS_PER_DELTA == pytest.approx(2 * u_star, rel=1e-15)
 
 
 # ---- the recession (geometry only) ---------------------------------------------------------------------
@@ -228,36 +240,92 @@ def _coax() -> CrossSection:
 STACKUP = SiStackup.empty()         # the copper defaults: rho(20 degC) = 1.7241e-8 ohm m
 
 
+def _perimeter(r: float, n: int = 720) -> float:
+    return 2 * n * r * math.sin(math.pi / n)
+
+
+@needs_rust
+def test_vacuum_surface_charge_accessor():
+    """The additive accessor the skin estimate reads (xsection.SurfaceCharge, CrossSectionResult.
+    vacuum_surface): per mesh node on the copper or the box, the vacuum solve's charge (the q = K0·Φ0
+    residual, F/m per excitation) and the surface length it stands for (half of each mesh-boundary edge
+    to each end). Its sums per conductor are C0 and C0-to-reference (the same residual, 1e-9); the dual
+    lengths add up to each meshed outline's perimeter (1e-6: the 1 nm snap rounding); the nodes lie on
+    their outlines; a floating conductor's charges sum to zero (charge-neutral) but not node by node;
+    zero-thickness copper (a segment, two faces not separated) has dual length 0."""
+    r = solve(_coax())
+    s = r.vacuum_surface
+    assert s.conductor_names == ("signal", "shield", BOX_NAME) and s.excitation_conductor == (0,)
+    q = s.charge_f_per_m[:, 0]
+    by = np.bincount(s.owner, weights=q, minlength=3)
+    c0 = r.c0_f_per_m[0, 0]
+    assert by[0] == pytest.approx(c0, rel=1e-9)
+    assert -by[1] == pytest.approx(r.c0_to_reference_f_per_m[0, 0], rel=1e-9)
+    assert abs(by[2] + r.c0_to_reference_f_per_m[0, 1]) <= 1e-9 * c0
+    dual = np.bincount(s.owner, weights=s.dual_length_mm, minlength=3)
+    np.testing.assert_allclose(dual, [_perimeter(A_MM), _perimeter(B_MM) + _perimeter(1.2), 12.0], rtol=1e-6)
+    radius = np.hypot(s.xz_mm[:, 0], s.xz_mm[:, 1])
+    inner = s.owner == 0
+    assert np.all(np.abs(radius[inner] - A_MM) <= 3e-6)
+    assert s.charge_f_per_m.flags.writeable is False
+
+    float_ = Conductor("floating:F", "floating", (PolygonShape.rectangle(0.5, 0.8, 0.5, 0.535),))
+    seg = Conductor("reference:G2", "reference", (SegmentShape((-2.0, 1.5), (2.0, 1.5)),), "GND")
+    base = _microstrip()
+    r2 = solve(CrossSection((*base.conductors, float_, seg), base.dielectrics, base.box))
+    s2 = r2.vacuum_surface
+    k_float = s2.conductor_names.index("floating:F")
+    on_float = s2.owner == k_float
+    qf = s2.charge_f_per_m[on_float, 0]
+    assert abs(qf.sum()) <= 1e-9 * r2.c0_f_per_m[0, 0] < np.max(np.abs(qf))
+    on_seg = s2.owner == s2.conductor_names.index("reference:G2")
+    assert np.any(on_seg) and np.all(s2.dual_length_mm[on_seg] == 0.0)
+    assert np.all(s2.dual_length_mm[~on_seg] > 0.0)
+
+
 @pytest.fixture(scope="module", params=[1e9, 1e8], ids=["1GHz", "100MHz"])
 def coax(request):
     f_k = request.param
     return f_k, loss.loss_estimate(_coax(), STACKUP, t_r_s=0.35 / f_k, temp_c=20.0)
 
 
-@needs_rust
-def test_coax_wheeler_resistance_against_the_closed_form(coax):
-    """Gate: Wheeler's R' = omega (L_receded - L) against R_s/(2 pi) (1/a + 1/b) (the coax's surface
-    resistance on both walls, R_s = rho/delta), within delta/(4a) relative plus the propagated error.
-
-    The bound: receding both walls by delta/2 gives exactly R' = omega mu0/(2 pi) ln((b + delta/2) /
-    (a - delta/2)) - (the same at delta = 0). With ln(1 + x) = x - x^2/2 + ..., R' = omega mu0/(2 pi)
-    [(delta/2)(1/a + 1/b) + (delta/2)^2/2 (1/a^2 - 1/b^2) + O(delta^3)], and since omega mu0 delta/2 =
-    R_s the first term is the closed form; the relative remainder is (delta/4)(1/a - 1/b) <= delta/(4a).
-    The 720-gons stand for the circles (their equivalent radius differs by ~1e-5 relative: a shift of
-    the closed form far below delta/(4a))."""
-    f_k, est = coax
+def _closed(f_k: float):
+    """R_s = rho/delta, delta, and the coax's exact R' = R_s/(2 pi) (1/a + 1/b) (uniform surface currents
+    I/(2 pi a) on the core and I/(2 pi b) on the shield: the power-loss integral in closed form)."""
     rho = STACKUP.copper_resistivity_at(20.0)
     delta = math.sqrt(rho / (math.pi * f_k * mu_0))
+    rs = rho / delta
     a, b = A_MM * 1e-3, B_MM * 1e-3
-    closed = rho / delta / (2 * math.pi) * (1 / a + 1 / b)
-    analytic = closed * delta / (4 * a)
-    err = abs(est.r_ac_ohm_per_m - closed)
-    print(f"coax {f_k:.3g} Hz: R' {est.r_ac_ohm_per_m:.6g} ohm/m, closed form {closed:.6g}, relative error "
-          f"{err / closed:.3e}; bound delta/(4a) {analytic / closed:.3e} + propagated "
-          f"{est.r_ac_error_ohm_per_m / closed:.3e} (reliable {est.r_ac_reliable})")
-    assert est.r_ac_estimated
+    return rs, delta, rs / (2 * math.pi) * (1 / a + 1 / b)
+
+
+@needs_rust
+def test_coax_skin_resistance_against_the_exact_value(coax):
+    """Gate (follow-up ruling 4): the perturbational R' = R_s sum(rho_s^2 dl)/Q^2 of the vacuum solve
+    against the coax's exact R_s/(2 pi)(1/a + 1/b), within the estimate's own reported error plus the
+    polygons' offset: the 720-gons' uniform-density value R_s (1/P_a + 1/P_b), P = 2 n r sin(pi/n), lies
+    pi^2/(6 n^2) = 3.2e-6 above the circles' (their 179.5 degree vertices carry a field singularity of
+    order r^-0.003, negligible). The gate can fail: the line's own term (the return dropped) misses by
+    a/(a + b) = 1/6, far outside the tolerance (asserted; the code mutation is in the Task 2.8 report)."""
+    f_k, est = coax
+    rs, delta, exact = _closed(f_k)
+    polygon = rs * (1 / (_perimeter(A_MM) * 1e-3) + 1 / (_perimeter(B_MM) * 1e-3))
+    tol = est.r_ac_error_ohm_per_m + abs(polygon - exact)
+    err = abs(est.r_ac_ohm_per_m - exact)
+    print(f"coax {f_k:.3g} Hz: R' {est.r_ac_ohm_per_m:.9g} ohm/m, exact {exact:.9g}, error {err / exact:.3e} "
+          f"relative; tolerance {tol / exact:.3e} (reported {est.r_ac_error_ohm_per_m / exact:.3e}, polygon "
+          f"{abs(polygon - exact) / exact:.2e}); order observed {est.skin.observed_order}, used "
+          f"{est.skin.order:.3g}; levels {est.skin.levels_per_m}")
+    assert est.r_ac_estimated and est.r_ac_reliable
     assert est.skin_depth_m == pytest.approx(delta, rel=1e-12)
-    assert err <= analytic + est.r_ac_error_ohm_per_m
+    assert est.surface_resistance_ohm == pytest.approx(rs, rel=1e-12)
+    assert err <= tol
+    assert abs(est.r_ac_line_ohm_per_m - exact) > tol
+    assert est.r_ac_line_ohm_per_m + est.r_ac_return_ohm_per_m == pytest.approx(est.r_ac_ohm_per_m, rel=1e-12)
+    shares = {p.name: p.current_share for p in est.current_split}
+    assert shares["signal"] == pytest.approx(1.0, rel=1e-9)
+    assert shares["shield"] == pytest.approx(1.0, rel=1e-9)
+    assert abs(shares[BOX_NAME]) <= 1e-9
 
 
 @needs_rust
@@ -289,25 +357,55 @@ def microstrip():
     return loss.loss_estimate(_microstrip(), STACKUP, t_r_s=T_R, temp_c=20.0)
 
 
+def test_corner_order_of_the_copper():
+    """The lowest asymptotic order of sum(q^2/l) (module docstring): at a convex copper corner of angle
+    theta the field fills the angle 2 pi - theta, rho_s ~ r^(pi/(2 pi - theta) - 1), and the cell at the
+    corner errs by ~ h^(theta/(2 pi - theta)): 1/3 for a rectangle (1e-12), the etched trapezoid's acute
+    base corners lower, a regular n-gon's vertices (theta = pi - 2 pi/n) near 1; copper corners on the box
+    wall are no corner of the field (excluded: the plane's four corners lie on the side walls)."""
+    assert loss.corner_order(_microstrip()) == pytest.approx(1 / 3, rel=1e-12)
+    inset, t = 0.0245 / 2, 0.035
+    shape = PolygonShape.trapezoid(-0.15, 0.15, 0.2, 0.2 + t, inset_left_mm=inset, inset_right_mm=inset)
+    etched = dataclasses.replace(_microstrip(), conductors=(
+        _microstrip().conductors[0], Conductor("signal", "signal", (shape,), "SIG")))
+    theta = math.atan2(t, inset)
+    assert loss.corner_order(etched) == pytest.approx(theta / (2 * math.pi - theta), rel=1e-12)
+    n_theta = math.pi - 2 * math.pi / 720
+    expected = n_theta / (2 * math.pi - n_theta)
+    assert loss.corner_order(_coax()) == pytest.approx(expected, rel=1e-9)
+    wire = Conductor("signal", "signal", (PolygonShape(tuple((x, z + 0.5) for x, z in _ngon(0.1))),), "SIG")
+    over_plane = dataclasses.replace(_microstrip(), conductors=(_microstrip().conductors[0], wire))
+    assert loss.corner_order(over_plane) == pytest.approx(expected, rel=1e-9)
+
+
 @needs_rust
 def test_microstrip_estimate_is_consistent(microstrip):
-    """The parts add up (alpha_u = max(0, R' - R_dc)/(2 Z0) + alpha_d, the upper end with R' + its
-    error), R_dc is r_dc_ohm_per_m's, and the assumptions name the model."""
+    """The parts add up: alpha_c = max(0, R' - R_dc)/(2 Z0), alpha_d = omega C_tand Z0/2; the upper ends
+    take every estimate at its error's end (follow-up ruling 3): R' + its error, Z0 low by the
+    extraction's estimate e, alpha_d high by 2e (the delay and tan_d,eff each within e); R_dc is
+    r_dc_ohm_per_m's; the assumptions name the model."""
     e = microstrip
     assert e.r_ac_estimated and e.r_ac_reliable
     assert e.r_dc_ohm_per_m == pytest.approx(loss.r_dc_ohm_per_m(_microstrip(), RHO), rel=1e-12)
     assert e.r_ac_ohm_per_m > e.r_dc_ohm_per_m > 0
     assert 0 < e.r_ac_error_ohm_per_m < e.r_ac_ohm_per_m
+    assert e.r_ac_ohm_per_m == pytest.approx(e.surface_resistance_ohm * e.skin.factor_per_m, rel=1e-12)
+    k = 1 - e.extraction_error_pct / 100
     assert e.alpha_c_np_per_m == pytest.approx((e.r_ac_ohm_per_m - e.r_dc_ohm_per_m) / (2 * e.z0_ohm),
                                                rel=1e-12)
     assert e.alpha_c_upper_np_per_m == pytest.approx(
-        (e.r_ac_ohm_per_m + e.r_ac_error_ohm_per_m - e.r_dc_ohm_per_m) / (2 * e.z0_ohm), rel=1e-12)
-    assert e.alpha_u_np_per_m == pytest.approx(e.alpha_c_np_per_m + e.alpha_d_np_per_m, rel=1e-12)
-    assert e.alpha_u_upper_np_per_m == pytest.approx(e.alpha_c_upper_np_per_m + e.alpha_d_np_per_m, rel=1e-12)
+        (e.r_ac_ohm_per_m + e.r_ac_error_ohm_per_m - e.r_dc_ohm_per_m) / (2 * e.z0_ohm * k), rel=1e-12)
     assert e.alpha_d_np_per_m == pytest.approx(math.pi * e.f_k_hz * e.c_tand_f_per_m * e.z0_ohm, rel=1e-12)
+    assert e.alpha_d_upper_np_per_m == pytest.approx(
+        e.alpha_d_np_per_m * (1 + 2 * e.extraction_error_pct / 100), rel=1e-12)
+    assert e.alpha_u_np_per_m == pytest.approx(e.alpha_c_np_per_m + e.alpha_d_np_per_m, rel=1e-12)
+    assert e.alpha_u_upper_np_per_m == pytest.approx(e.alpha_c_upper_np_per_m + e.alpha_d_upper_np_per_m,
+                                                     rel=1e-12)
     assert 0 < e.effective_loss_tangent < TAND
+    assert e.wheeler_r_ohm_per_m is None and e.wheeler_error_ohm_per_m is None
     text = " ".join(e.assumptions)
-    for phrase in ("0.35", "Wheeler", "δ/2", "roughness", "UNVERIFIED", "G = 0"):
+    for phrase in ("0.35", "perturbation", "Pozar", "UNVERIFIED", "return current", "2.284", "roughness",
+                   "G = 0", "Wheeler's cross-check not run", "curvature"):
         assert phrase in text, phrase
     print(f"microstrip t_r 1 ns: Z0 {e.z0_ohm:.4g} ohm, R_dc {e.r_dc_ohm_per_m:.4g}, "
           f"R' {e.r_ac_ohm_per_m:.4g} +- {e.r_ac_error_ohm_per_m:.3g} ohm/m, "
@@ -315,23 +413,111 @@ def test_microstrip_estimate_is_consistent(microstrip):
 
 
 @needs_rust
-def test_copper_thinner_than_the_wheeler_limit_is_not_estimated():
+def test_microstrip_skin_error_at_1_ns_and_0p3_ns(microstrip):
+    """Gate (follow-up ruling 4): on the microstrip at t_r 1 ns and 0.3 ns the reported error of R' is
+    below 10 % of R' (the bound fixed before running: the ruling's cross-check bound, for the same
+    reason, CROSS_CHECK_MAX_ERROR_SHARE) and reliable; Wheeler's difference carried 62 % at 1 ns. The
+    factor sum(rho_s^2 dl)/Q^2 is geometric, so R' scales as sqrt(f_k) exactly (R_s does) and the relative
+    error is the same at both edges (1e-12)."""
+    slow = microstrip
+    fast = loss.loss_estimate(_microstrip(), STACKUP, t_r_s=0.3e-9, temp_c=20.0)
+    for e in (slow, fast):
+        print(f"t_r {e.t_r_s * 1e9:.3g} ns: R' {e.r_ac_ohm_per_m:.5g} +- {e.r_ac_error_ohm_per_m:.3g} ohm/m "
+              f"({100 * e.r_ac_error_ohm_per_m / e.r_ac_ohm_per_m:.3g} %: discretisation "
+              f"{e.skin.discretisation_error_pct:.3g} %, truncation {e.skin.truncation_error_pct:.3g} %), "
+              f"order observed {e.skin.observed_order:.3g} (corner order {e.skin.corner_order:.3g}), "
+              f"levels {e.skin.levels_per_m}")
+        assert e.r_ac_estimated and e.r_ac_reliable
+        assert e.r_ac_error_ohm_per_m < 0.10 * e.r_ac_ohm_per_m
+    assert fast.r_ac_ohm_per_m / slow.r_ac_ohm_per_m == pytest.approx(math.sqrt(1 / 0.3), rel=1e-12)
+    assert fast.r_ac_error_ohm_per_m / fast.r_ac_ohm_per_m == pytest.approx(
+        slow.r_ac_error_ohm_per_m / slow.r_ac_ohm_per_m, rel=1e-12)
+
+
+@needs_rust
+def test_current_split_of_the_microstrip(microstrip):
+    """Follow-up ruling 1: the return current splits across the reference copper as the vacuum solve's
+    return charge does, for a unit charge on the line and zero net charge on the other signal
+    conductors (the excitation behind L00 = mu0 eps0 (C0^-1)00): the line carries share 1, the plane
+    and the box the rest (1e-9); each conductor's term of R'; the terms add up to R' (1e-12); the box
+    (an artificial wall, counted with the copper's R_s) takes a small share."""
+    e = microstrip
+    parts = {p.name: p for p in e.current_split}
+    assert list(parts) == ["signal", "reference:GND", BOX_NAME]
+    assert parts["signal"].current_share == pytest.approx(1.0, rel=1e-9)
+    returned = parts["reference:GND"].current_share + parts[BOX_NAME].current_share
+    assert returned == pytest.approx(1.0, rel=1e-9)
+    assert 0 < parts[BOX_NAME].current_share < 0.5
+    assert sum(p.r_ohm_per_m for p in parts.values()) == pytest.approx(e.r_ac_ohm_per_m, rel=1e-12)
+    assert parts["signal"].r_ohm_per_m == pytest.approx(e.r_ac_line_ohm_per_m, rel=1e-12)
+    print("current split:", [(p.name, round(p.current_share, 4), round(p.r_ohm_per_m, 4))
+                             for p in e.current_split])
+
+
+@needs_rust
+def test_wheeler_cross_check_agrees_where_it_is_reliable():
+    """Gate (follow-up ruling 4): at f_k 1 MHz (delta 66 um, inside the thickness criterion on the coax's
+    0.4 mm core and 0.2 mm shield) Wheeler's error falls below 10 % of R', so it is reported (asserted:
+    the gate is not vacuous). It agrees with the primary within both errors plus the two methods' exact
+    difference on this geometry: receding the circles by delta/2 gives Wheeler's R_W = (omega mu0/(2 pi))
+    [ln((b + delta/2)/(a - delta/2)) - ln(b/a)] exactly, the perturbation method its first-order term
+    R_s/(2 pi)(1/a + 1/b) (omega mu0 delta/2 = R_s); their difference, (delta/4)(1/a - 1/b) relative to
+    first order, is neither method's error. The primary without its return term would fail it."""
+    f_k = 1e6
+    e = loss.loss_estimate(_coax(), STACKUP, t_r_s=0.35 / f_k, temp_c=20.0, cross_check=True)
+    rs, delta, exact_p = _closed(f_k)
+    a, b = A_MM * 1e-3, B_MM * 1e-3
+    exact_w = 2 * math.pi * f_k * mu_0 / (2 * math.pi) * (math.log((b + delta / 2) / (a - delta / 2))
+                                                          - math.log(b / a))
+    assert e.wheeler_r_ohm_per_m is not None
+    assert e.wheeler_error_ohm_per_m < 0.10 * e.r_ac_ohm_per_m
+    tol = e.wheeler_error_ohm_per_m + e.r_ac_error_ohm_per_m + abs(exact_w - exact_p)
+    diff = abs(e.wheeler_r_ohm_per_m - e.r_ac_ohm_per_m)
+    print(f"1 MHz: R' {e.r_ac_ohm_per_m:.6g} +- {e.r_ac_error_ohm_per_m:.3g}, Wheeler "
+          f"{e.wheeler_r_ohm_per_m:.6g} +- {e.wheeler_error_ohm_per_m:.3g} ohm/m; difference {diff:.4g}, "
+          f"tolerance {tol:.4g} (exact difference {abs(exact_w - exact_p):.4g})")
+    assert diff <= tol
+    assert abs(e.wheeler_r_ohm_per_m - e.r_ac_line_ohm_per_m) > tol
+    assert any("Wheeler's cross-check reported" in a for a in e.assumptions)
+    # delta/a = 0.33 here: the second-order difference exceeds both errors, and the estimate says so
+    assert diff > e.wheeler_error_ohm_per_m + e.r_ac_error_ohm_per_m
+    assert any("differs from R'" in w and "second order" in w for w in e.warnings)
+
+
+@needs_rust
+def test_wheeler_cross_check_is_not_reported_when_its_error_is_large(microstrip):
+    """At t_r 1 ns on the microstrip Wheeler's difference of the two extrapolated L00 carries an error
+    above 10 % of R' (the extractions' estimates times omega L, against a small difference): not
+    reported (None), an assumption gives its error; the cross-check leaves the primary as it is."""
+    e = loss.loss_estimate(_microstrip(), STACKUP, t_r_s=T_R, temp_c=20.0, cross_check=True)
+    assert e.wheeler_r_ohm_per_m is None and e.wheeler_error_ohm_per_m is None
+    (note,) = [a for a in e.assumptions if "Wheeler's cross-check not reported" in a]
+    print(note)
+    assert "% of R'" in note
+    assert e.r_ac_ohm_per_m == microstrip.r_ac_ohm_per_m
+    assert e.r_ac_error_ohm_per_m == microstrip.r_ac_error_ohm_per_m
+
+
+@needs_rust
+def test_copper_thinner_than_the_skin_limit_is_not_estimated():
     """delta comparable to the copper (T < 2 u* delta, the slab criterion): R' = R_dc, no conductor
-    term above DC, and an assumption says so (spec D5; Wheeler assumes delta << T)."""
+    term above DC, and an assumption says so (spec D5; the skin estimate assumes delta << T)."""
     rho = STACKUP.copper_resistivity_at(20.0)
     delta_mm = math.sqrt(rho / (math.pi * loss.knee_frequency_hz(T_R) * mu_0)) * 1e3
-    t = 0.9 * loss.WHEELER_MIN_THICKNESS_PER_DELTA * delta_mm
+    t = 0.9 * loss.SKIN_MIN_THICKNESS_PER_DELTA * delta_mm
     e = loss.loss_estimate(_microstrip(t=t), STACKUP, t_r_s=T_R, temp_c=20.0)
     assert not e.r_ac_estimated and e.r_ac_reliable is None
     assert e.r_ac_ohm_per_m == e.r_dc_ohm_per_m and e.r_ac_error_ohm_per_m == 0.0
+    assert e.skin is None and e.current_split == () and e.r_ac_line_ohm_per_m is None
     assert e.alpha_c_np_per_m == 0.0 == e.alpha_c_upper_np_per_m
     assert e.alpha_u_np_per_m == e.alpha_d_np_per_m > 0
     assert any("conductor loss above DC is not estimated" in a for a in e.assumptions)
 
 
 @needs_rust
-def test_zero_thickness_reference_is_not_receded():
-    """A zero-thickness reference (a segment) cannot be receded: R' = R_dc, said in the assumptions."""
+def test_zero_thickness_reference_is_not_estimated():
+    """A zero-thickness reference (a segment): its two faces are not separated, the knife edge's rho_s^2
+    is not integrable: R' = R_dc, said in the assumptions."""
     plane = Conductor("reference:GND", "reference", (SegmentShape((-3.0, 0.0), (3.0, 0.0)),), "GND")
     section = dataclasses.replace(_microstrip(), conductors=(plane, _microstrip().conductors[1]))
     e = loss.loss_estimate(section, STACKUP, t_r_s=T_R, temp_c=20.0)
@@ -340,33 +526,20 @@ def test_zero_thickness_reference_is_not_receded():
 
 
 @needs_rust
-def test_unreliable_extraction_marks_the_skin_estimate_unreliable():
-    """Two mesh levels give no measured order (no reliable extraction estimate): R' is marked not
-    reliable and a warning says the upper end is used."""
+def test_unreliable_levels_mark_the_skin_estimate_unreliable():
+    """Two mesh levels give no measured order: R' is marked not reliable (the declared corner order is
+    used) and a warning says the upper end is used."""
     e = loss.loss_estimate(_microstrip(), STACKUP, t_r_s=T_R, temp_c=20.0, control=ErrorControl(levels=2))
     assert e.r_ac_estimated and e.r_ac_reliable is False
+    assert e.skin.order_source == "declared" and e.skin.order == pytest.approx(1 / 3, rel=1e-12)
     assert any("not reliable" in w for w in e.warnings)
-
-
-@needs_rust
-def test_fast_edge_leaves_the_skin_difference_unresolved():
-    """R' grows as sqrt(f_k), its propagated error as f_k: at t_r 100 ps on the microstrip the error
-    reaches R' itself (measured 1.97 R'), so R' is marked not reliable, the warning says why, and the
-    upper end still carries R' plus its error (conservative)."""
-    e = loss.loss_estimate(_microstrip(), STACKUP, t_r_s=100e-12, temp_c=20.0)
-    print(f"t_r 100 ps: R' {e.r_ac_ohm_per_m:.4g} +- {e.r_ac_error_ohm_per_m:.4g} ohm/m")
-    assert e.r_ac_estimated and e.r_ac_reliable is False
-    assert e.r_ac_error_ohm_per_m >= e.r_ac_ohm_per_m
-    assert any("reaches R' itself" in w for w in e.warnings)
-    assert e.alpha_c_upper_np_per_m == pytest.approx(
-        max(0.0, e.r_ac_ohm_per_m + e.r_ac_error_ohm_per_m - e.r_dc_ohm_per_m) / (2 * e.z0_ohm), rel=1e-12)
 
 
 @needs_rust
 def test_estimate_with_a_neighbour_and_a_solder_mask():
     """A neighbour signal conductor (row 1) and a conformal mask: the line is row 0, Z0 = sqrt(L00/C00)
-    and alpha_d from C_tand,00 (the mask is lossless, so tan_d,eff stays below the substrate's), the
-    neighbour receded with the rest; the estimate runs and stays self-consistent."""
+    and alpha_d from C_tand,00 (the mask is lossless, so tan_d,eff stays below the substrate's); the
+    neighbour carries no net current (zero net charge) but its own induced loss, counted in R'."""
     base = _microstrip()
     neighbour = Conductor("neighbour:N", "signal", (PolygonShape.rectangle(0.45, 0.75, 0.2, 0.235),), "N")
     coat = ConformalCoat(surface_z_mm=0.2, side="top", thickness_mm=0.02, epsilon_r=3.5)
@@ -374,11 +547,49 @@ def test_estimate_with_a_neighbour_and_a_solder_mask():
     e = loss.loss_estimate(section, STACKUP, t_r_s=T_R, temp_c=20.0)
     print(f"neighbour + mask: Z0 {e.z0_ohm:.4g} ohm, R' {e.r_ac_ohm_per_m:.4g} "
           f"+- {e.r_ac_error_ohm_per_m:.4g}, reliable {e.r_ac_reliable}, "
-          f"tan_d,eff {e.effective_loss_tangent:.4g}")
+          f"tan_d,eff {e.effective_loss_tangent:.4g}; split {e.current_split}")
     assert e.r_ac_estimated and e.r_ac_ohm_per_m > e.r_dc_ohm_per_m
     assert 0 < e.effective_loss_tangent < TAND
     assert e.alpha_d_np_per_m == pytest.approx(math.pi * e.f_k_hz * e.c_tand_f_per_m * e.z0_ohm, rel=1e-12)
     assert e.r_dc_ohm_per_m == pytest.approx(loss.r_dc_ohm_per_m(base, RHO), rel=1e-12)
+    (n,) = [p for p in e.current_split if p.name == "neighbour:N"]
+    assert abs(n.current_share) <= 1e-9 and n.r_ohm_per_m > 0
+    assert sum(p.r_ohm_per_m for p in e.current_split) == pytest.approx(e.r_ac_ohm_per_m, rel=1e-12)
+
+
+def _cut() -> Cut:
+    """A cut as the extractor's tests build it: F.Cu line 0.3 x 0.035 on 0.2 mm eps_r 4.3 over a plane."""
+    line = CutCopper("signal", "S", "F.Cu", -0.15, 0.15, 0.4, 0.435)
+    plane = CutCopper("reference", "GND", "In1.Cu", -2.0, 2.0, 0.165, 0.2)
+    bands = (DielectricBand(0.2, 0.4, 4.3, 0.02, "d1"), DielectricBand(0.0, 0.165, 4.3, 0.02, "d2"))
+    return Cut(line, (plane,), bands, (-2.0, 2.0), ())
+
+
+@needs_rust
+def test_estimate_from_the_cut_extraction_solves_nothing(monkeypatch):
+    """Follow-up ruling 1, no extra extractions: extract_cut keeps the skin factor of the cut's own vacuum
+    solves with its result (an additive CutExtraction field, cached with it); loss_estimate given that
+    CutExtraction solves nothing (the extraction is not called) and returns what the section's own
+    extraction gives (1e-12). A cached entry without the field is another layout (KeyError: extract_cut
+    solves again)."""
+    settings = ExtractorSettings()
+    cut_ext = extract_cut(_cut(), settings, cache=ExtractionCache(memory=False, disk=False))
+    assert cut_ext.skin is not None
+    section = cut_cross_section(_cut(), settings).section
+    ref = loss.loss_estimate(section, STACKUP, t_r_s=T_R, temp_c=20.0)
+
+    def no_solve(*args, **kwargs):
+        raise AssertionError("loss_estimate solved again")
+
+    monkeypatch.setattr(loss, "extract", no_solve)
+    got = loss.loss_estimate(section, STACKUP, t_r_s=T_R, temp_c=20.0, extraction=cut_ext)
+    for k in ("r_ac_ohm_per_m", "r_ac_error_ohm_per_m", "z0_ohm", "alpha_c_upper_np_per_m",
+              "alpha_d_upper_np_per_m", "alpha_u_np_per_m"):
+        assert getattr(got, k) == pytest.approx(getattr(ref, k), rel=1e-12), k
+    assert got.skin == ref.skin
+    stale = {k: v for k, v in cut_ext.to_json().items() if k != "skin"}
+    with pytest.raises(KeyError):
+        CutExtraction.from_json(stale)
 
 
 @needs_rust
@@ -389,6 +600,8 @@ def test_estimate_refuses_bad_input(microstrip):
         loss.loss_estimate(_microstrip(), STACKUP, t_r_s=T_R, temp_c=math.nan)
     with pytest.raises(ValueError, match="resistivity"):
         loss.loss_estimate(_microstrip(), STACKUP, t_r_s=T_R, temp_c=-400.0)
+    with pytest.raises(ValueError, match="extraction"):
+        loss.loss_estimate(_microstrip(), STACKUP, t_r_s=T_R, temp_c=20.0, extraction=object())
 
 
 # ---- the channel and its warning -----------------------------------------------------------------------
@@ -416,7 +629,7 @@ def test_warning_either_side_of_the_threshold(microstrip):
 @needs_rust
 def test_the_upper_end_decides(microstrip):
     """Between the lengths where the central estimate and the upper end reach the threshold, the
-    warning fires (conservative: R' plus its propagated error)."""
+    warning fires (follow-up ruling 3: the upper end of the total, every estimate at its error's end)."""
     pct = 1.0
     lo = -math.log(1 - pct / 100) / microstrip.alpha_u_upper_np_per_m
     hi = -math.log(1 - pct / 100) / microstrip.alpha_u_np_per_m
@@ -428,10 +641,10 @@ def test_the_upper_end_decides(microstrip):
 @needs_rust
 def test_channel_sums_the_exponents(microstrip):
     """A_u = 1 - exp(-sum alpha_k l_k) over sections (1e-12), the conductor and dielectric shares too."""
-    a_d = 2 * microstrip.alpha_d_np_per_m
-    other = dataclasses.replace(microstrip, alpha_d_np_per_m=a_d,
+    a_d, a_du = 2 * microstrip.alpha_d_np_per_m, 2 * microstrip.alpha_d_upper_np_per_m
+    other = dataclasses.replace(microstrip, alpha_d_np_per_m=a_d, alpha_d_upper_np_per_m=a_du,
                                 alpha_u_np_per_m=microstrip.alpha_c_np_per_m + a_d,
-                                alpha_u_upper_np_per_m=microstrip.alpha_c_upper_np_per_m + a_d)
+                                alpha_u_upper_np_per_m=microstrip.alpha_c_upper_np_per_m + a_du)
     res = loss.channel_loss([microstrip, other], [30.0, 12.5], waveform_error_pct_of_swing=1.0)
     x = microstrip.alpha_u_np_per_m * 0.030 + other.alpha_u_np_per_m * 0.0125
     xu = microstrip.alpha_u_upper_np_per_m * 0.030 + other.alpha_u_upper_np_per_m * 0.0125
@@ -439,6 +652,8 @@ def test_channel_sums_the_exponents(microstrip):
     assert res.lost_upper_pct == pytest.approx(100 * (1 - math.exp(-xu)), rel=1e-12)
     xd = microstrip.alpha_d_np_per_m * 0.030 + other.alpha_d_np_per_m * 0.0125
     assert res.dielectric_lost_pct == pytest.approx(100 * (1 - math.exp(-xd)), rel=1e-12)
+    xdu = microstrip.alpha_d_upper_np_per_m * 0.030 + other.alpha_d_upper_np_per_m * 0.0125
+    assert res.dielectric_lost_upper_pct == pytest.approx(100 * (1 - math.exp(-xdu)), rel=1e-12)
     assert res.length_mm == pytest.approx(42.5, rel=1e-15)
 
 
