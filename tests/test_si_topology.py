@@ -1217,6 +1217,399 @@ def test_arc_whose_exact_copper_reaches_a_pad_corner_is_joined_at_the_graze(reve
     assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 20.0 * math.pi / 3.0) <= GATE_MM
 
 
+# ---------------------------------------------------------------------- exact arc contact (task 1.2x)
+# An arc is drawn as a polygon of chords (64 per full circle), which reaches past the arc on its
+# inner side and falls short of it on its outer side by up to the chords' sagitta. Contact is
+# decided on the exact copper (re-review 5, X1 and X2): each probe below sits at a chord middle,
+# where the drawn polygon is furthest off, and again slid to where it is not (a chord vertex, or
+# rotated by half a chord): the joins and lengths must not move.
+
+def _deg(deg: float, r: float):
+    return (r * math.cos(math.radians(deg)), r * math.sin(math.radians(deg)))
+
+
+def _arc_angles(r: float, a0: float, a1: float):
+    """The angles (deg) of the vertices of the polygon the engine draws for an arc of radius r
+    about the origin from a0 to a1 through the middle (no kipi import: the engine's own line)."""
+    probe = _board()
+    probe.arc("N", F, 0.2, _deg(a0, r), _deg(0.5 * (a0 + a1), r), _deg(a1, r))
+    builder = topology._Builder(probe.snapshot(), "N")
+    builder.build()
+    return [math.degrees(math.atan2(y, x)) for x, y in builder.track_geom[0][0].line().coords]
+
+
+def _r10_arc(b, reverse=False):
+    """r 10 about the origin, 30 to 150 deg, w 0.2; U2 at 30 deg, U3 at 150 deg."""
+    ends = (_deg(30, 10.0), _deg(90, 10.0), _deg(150, 10.0))
+    b.arc("N", F, 0.2, *(ends[::-1] if reverse else ends))
+    b.square_pad("U2", "1", "N", *_deg(30, 10.0), 0.6)
+    b.square_pad("U3", "1", "N", *_deg(150, 10.0), 0.6)
+
+
+@pytest.mark.parametrize("at", ["chord middle", "chord vertex"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_track_inside_an_arcs_bow_whose_exact_copper_does_not_touch_it_is_not_joined(at, reverse):
+    """X1 (1): a 0.2 mm track tangent to the circle of radius 10 - 0.2057 inside an r 10 arc's
+    bow, its middle on the radius through a chord middle (or vertex) nearest 90 deg. Its exact
+    copper is 10 - sqrt((10 - 0.2057)^2 + 0.1^2) - 0.2 = 5.19e-3 mm clear of the arc's: NOT
+    joined (HEAD joined it at the chords' closest points, "0.205199 mm apart"). Where the chords'
+    polygon overlaps it (chord middle) the difference is a near_miss naming both tracks."""
+    angles = _arc_angles(10.0, 30.0, 150.0)
+    middles = [0.5 * (p + q) for p, q in zip(angles, angles[1:])]
+    phi = min(middles if at == "chord middle" else angles, key=lambda a: abs(a - 90.0))
+    rc = 10.0 - 0.2057
+    c, t = _deg(phi, rc), _deg(phi + 90.0, 1.0)
+    b = _board()
+    _r10_arc(b, reverse)
+    b.track("N", F, 0.2, (c[0] - 0.1 * t[0], c[1] - 0.1 * t[1]), (c[0] + 0.1 * t[0], c[1] + 0.1 * t[1]))
+    g = net_graph(b.snapshot(), "N")
+    want = [DANGLING_END, DANGLING_END, ISLANDS] + ([topology.NEAR_MISS] if at == "chord middle" else [])
+    assert kinds(g) == sorted(want)
+    assert (len(g.nodes), len(g.edges)) == (4, 2)
+    track = next(e for e in g.edges if e.kind == "track")
+    assert not g.connected(pad(g, "U2"), track.a)
+    p = g.path(pad(g, "U2"), pad(g, "U3"))
+    assert abs(p.track_length_mm - 20.0 * math.pi / 3.0) <= GATE_MM and p.unique
+    if at == "chord middle":
+        miss = next(i for i in g.issues if i.kind == topology.NEAR_MISS)
+        arc = next(e for e in g.edges if e.kind == "arc")
+        assert set(miss.items) == {arc.item, track.item}
+        assert "NOT joined" in miss.message
+
+
+@pytest.mark.parametrize("rotate", [0.0, 0.5])
+@pytest.mark.parametrize("reverse_arc", [False, True])
+@pytest.mark.parametrize("reverse_track", [False, True])
+def test_a_track_whose_round_end_overlaps_an_arc_is_joined_there(rotate, reverse_arc, reverse_track):
+    """X1 (2): an r 60 arc (60 to 120 deg, w 0.2) and a 0.2 mm track inside its bow from P1, 0.195
+    mm in from the arc's centre-line on the radius through the sixth chord vertex (rotate 0.5:
+    half a chord further, a chord middle), to P2, 0.237 mm in, half a chord further on. Only P1's
+    round end touches the arc's exact copper (0.195 < 0.2; P2's is 0.037 mm clear). Joined at the
+    closest points, P1 and the arc's point on its radius (HEAD joined at P2, 2.85 mm away, and
+    called P1 a dangling end that "touches nothing"); P2 is the dangling end."""
+    angles = _arc_angles(60.0, 60.0, 120.0)
+    step = angles[1] - angles[0]
+    a1 = angles[5] + rotate * step
+    p1, p2 = _deg(a1, 60.0 - 0.195), _deg(a1 + 0.5 * step, 60.0 - 0.237)
+    b = _board()
+    ends = (_deg(60, 60.0), _deg(90, 60.0), _deg(120, 60.0))
+    b.arc("N", F, 0.2, *(ends[::-1] if reverse_arc else ends))
+    b.square_pad("U2", "1", "N", *_deg(60, 60.0), 0.6)
+    b.square_pad("U3", "1", "N", *_deg(120, 60.0), 0.6)
+    b.track("N", F, 0.2, *((p2, p1) if reverse_track else (p1, p2)))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([DANGLING_END, OVERLAP])
+    dangling = next(i for i in g.issues if i.kind == DANGLING_END)
+    assert math.hypot(dangling.x_mm - p2[0], dangling.y_mm - p2[1]) <= GATE_MM
+    over = next(i for i in g.issues if i.kind == OVERLAP)
+    assert abs(over.distance_mm - 0.195) <= GATE_MM
+    on_arc = _deg(a1, 60.0)
+    assert math.hypot(over.x_mm - on_arc[0], over.y_mm - on_arc[1]) <= GATE_MM
+    assert (len(g.nodes), len(g.edges)) == (4, 3)
+    n1, n2 = node_at(g, *p1, F), node_at(g, *p2, F)
+    assert g.degree(n1.id) == 3
+    leg = math.dist(p1, p2)
+    p = g.path(pad(g, "U2"), pad(g, "U3"))
+    assert abs(p.track_length_mm - 20.0 * math.pi) <= GATE_MM and p.unique
+    to_u2 = g.path(pad(g, "U2"), n2.id).track_length_mm
+    to_u3 = g.path(pad(g, "U3"), n2.id).track_length_mm
+    assert abs(to_u2 - (60.0 * math.radians(a1 - 60.0) + leg)) <= GATE_MM
+    assert abs(to_u3 - (60.0 * math.radians(120.0 - a1) + leg)) <= GATE_MM
+
+
+def _outer_corner_phi(at: str) -> float:
+    """The angle (deg) of the chord middle (or vertex) nearest 100 deg of the r 10 arc's polygon."""
+    angles = _arc_angles(10.0, 30.0, 150.0)
+    middles = [0.5 * (p + q) for p, q in zip(angles, angles[1:])]
+    return min(middles if at == "chord middle" else angles, key=lambda a: abs(a - 100.0))
+
+
+@pytest.mark.parametrize("at", ["chord middle", "chord vertex"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_an_arc_whose_exact_copper_reaches_a_pad_corner_on_its_outer_side_is_joined(at, reverse):
+    """X2: the mirror of I1 on the arc's outer side. A 4 x 0.5 mm pad, one corner 2 um inside the
+    r 10 arc's exact copper (radius 10.1 - 0.002) on the radius through a chord middle (where the
+    chords' polygon falls short by its sagitta, 11 um: HEAD saw no overlap, so islands) or a
+    vertex; its long edge runs 30 deg outward from the tangent. The arc's contact stretch is
+    where it is within 0.1 of the corner: phi +- delta, cos delta = (10^2 + rc^2 - 0.1^2) /
+    (2 10 rc); the junction is the end nearer the pad's centre (phi + delta)."""
+    phi = math.radians(_outer_corner_phi(at))
+    rc = 10.0 + 0.1 - 0.002
+    c = (rc * math.cos(phi), rc * math.sin(phi))
+    tang, out = (-math.sin(phi), math.cos(phi)), (math.cos(phi), math.sin(phi))
+    k, s = math.cos(math.radians(30.0)), math.sin(math.radians(30.0))
+    u = (k * tang[0] + s * out[0], k * tang[1] + s * out[1])
+    v = (k * out[0] - s * tang[0], k * out[1] - s * tang[1])
+    b = _board()
+    b.pad("U1", "1", "N", Polygon([c, (c[0] + 4.0 * u[0], c[1] + 4.0 * u[1]),
+                                   (c[0] + 4.0 * u[0] + 0.5 * v[0], c[1] + 4.0 * u[1] + 0.5 * v[1]),
+                                   (c[0] + 0.5 * v[0], c[1] + 0.5 * v[1])]))
+    _r10_arc(b, reverse)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP]
+    delta = math.acos((100.0 + rc * rc - 0.01) / (20.0 * rc))
+    assert abs(g.path(pad(g, "U2"), pad(g, "U1")).track_length_mm
+               - 10.0 * (phi + delta - math.pi / 6.0)) <= GATE_MM
+    assert abs(g.path(pad(g, "U1"), pad(g, "U3")).track_length_mm
+               - 10.0 * (5.0 * math.pi / 6.0 - phi - delta)) <= GATE_MM
+    assert abs(g.path(pad(g, "U2"), pad(g, "U3")).track_length_mm - 20.0 * math.pi / 3.0) <= GATE_MM
+
+
+@pytest.mark.parametrize("at", ["chord middle", "chord vertex"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_track_whose_round_end_reaches_an_arcs_outer_side_is_joined(at, reverse):
+    """X2 for two tracks: a radial 0.2 mm track from radius 10.198 (its round end 2 um into the
+    r 10 arc's exact copper, through a chord middle or vertex near 100 deg) out to U4 at radius
+    12. Joined at the closest points, its end and the arc's point on that radius: U2-U4 =
+    10 (phi - 30 deg) + 1.802."""
+    phi = _outer_corner_phi(at)
+    b = _board()
+    _r10_arc(b, reverse)
+    end = _deg(phi, 10.198)
+    b.track("N", F, 0.2, end, _deg(phi, 12.0))
+    b.square_pad("U4", "1", "N", *_deg(phi, 12.0), 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP]
+    over = g.issues[0]
+    assert abs(over.distance_mm - 0.198) <= GATE_MM
+    assert g.degree(node_at(g, *end, F).id) == 3
+    assert abs(g.path(pad(g, "U2"), pad(g, "U4")).track_length_mm
+               - (10.0 * math.radians(phi - 30.0) + 1.802)) <= GATE_MM
+    assert abs(g.path(pad(g, "U3"), pad(g, "U4")).track_length_mm
+               - (10.0 * math.radians(150.0 - phi) + 1.802)) <= GATE_MM
+
+
+@pytest.mark.parametrize("at", ["chord middle", "chord vertex"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_track_crossing_an_arc_between_two_chord_vertices_is_joined_at_both_crossings(at, reverse):
+    """A straight track at distance rc from the r 10 arc's centre, perpendicular to the radius
+    through a chord middle near 100 deg, with rc between the chords' inradius and 10 (rc = 10 -
+    sagitta / 2): it crosses the arc twice, at phi +- alpha (cos alpha = rc / 10), and never
+    crosses the chords (HEAD: one join at the chords' closest points, no loop). Slid to a vertex,
+    the chords cross it too. Both crossings are joined (each alone only joins the two tracks), and
+    the loop between them is listed."""
+    angles = _arc_angles(10.0, 30.0, 150.0)
+    middles = [0.5 * (p + q) for p, q in zip(angles, angles[1:])]
+    sagitta = 10.0 * (1.0 - math.cos(math.radians(0.5 * (angles[1] - angles[0]))))
+    phi = min(middles if at == "chord middle" else angles, key=lambda a: abs(a - 100.0))
+    rc = 10.0 - 0.5 * sagitta
+    alpha = math.degrees(math.acos(rc / 10.0))
+    h = math.sqrt(100.0 - rc * rc)
+    c, t = _deg(phi, rc), _deg(phi + 90.0, 1.0)
+    e4, e5 = (c[0] - 4.0 * t[0], c[1] - 4.0 * t[1]), (c[0] + 4.0 * t[0], c[1] + 4.0 * t[1])
+    b = _board()
+    _r10_arc(b, reverse)
+    b.track("N", F, 0.2, e4, e5)
+    b.square_pad("U4", "1", "N", *e4, 0.6)
+    b.square_pad("U5", "1", "N", *e5, 0.6)
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([LOOP, OVERLAP, OVERLAP])
+    at_ = sorted((i.x_mm, i.y_mm) for i in g.issues if i.kind == OVERLAP)
+    want = sorted((_deg(phi - alpha, 10.0), _deg(phi + alpha, 10.0)))
+    assert all(math.dist(p, q) <= GATE_MM for p, q in zip(at_, want))
+    assert all(i.distance_mm <= GATE_MM for i in g.issues if i.kind == OVERLAP)
+    p = g.path(pad(g, "U4"), pad(g, "U5"))
+    assert abs(p.track_length_mm - 8.0) <= GATE_MM and not p.unique
+    assert abs(g.path(pad(g, "U2"), pad(g, "U4")).track_length_mm
+               - (10.0 * math.radians(phi - alpha - 30.0) + 4.0 - h)) <= GATE_MM
+    assert abs(g.path(pad(g, "U3"), pad(g, "U5")).track_length_mm
+               - (10.0 * math.radians(150.0 - phi - alpha) + 4.0 - h)) <= GATE_MM
+
+
+@pytest.mark.parametrize("side", ["outer", "inner"])
+@pytest.mark.parametrize("at", ["chord middle", "chord vertex"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_two_arcs_are_joined_only_where_their_exact_copper_overlaps(side, at, reverse):
+    """Arc against arc: an r 5 arc (w 0.2, 40 deg, U4 and U5 at its ends) whose middle faces the
+    r 10 arc on the radius through a chord middle (or vertex) nearest 90 deg. Outer: from outside,
+    its centre 10 + 5 + 0.2 - 2e-3 from the origin, so their exact copper overlaps by 2e-3 mm,
+    which the drawn polygons, both short of their arcs there, miss at a chord middle: joined on
+    the line through the two centres, centre-lines 0.198 mm apart. Inner: inside the bow, centre
+    10 - 0.2 - 2e-3 - 5 from the origin, 2e-3 mm clear: NOT joined, a near_miss where the r 10
+    arc's chords reach past it (chord middle)."""
+    angles = _arc_angles(10.0, 30.0, 150.0)
+    middles = [0.5 * (p + q) for p, q in zip(angles, angles[1:])]
+    phi = min(middles if at == "chord middle" else angles, key=lambda a: abs(a - 90.0))
+    gap = 2e-3
+    if side == "outer":
+        d, face = 10.0 + 5.0 + 0.2 - gap, phi + 180.0
+    else:
+        d, face = 10.0 - 0.2 - gap - 5.0, phi
+    cb = _deg(phi, d)
+
+    def on_b(a):
+        return (cb[0] + 5.0 * math.cos(math.radians(a)), cb[1] + 5.0 * math.sin(math.radians(a)))
+    ends = (on_b(face - 20.0), on_b(face), on_b(face + 20.0))
+    b = _board()
+    _r10_arc(b, reverse)
+    b.arc("N", F, 0.2, *(ends[::-1] if reverse else ends))
+    b.square_pad("U4", "1", "N", *ends[0], 0.3)
+    b.square_pad("U5", "1", "N", *ends[2], 0.3)
+    g = net_graph(b.snapshot(), "N")
+    p = g.path(pad(g, "U2"), pad(g, "U3"))
+    assert abs(p.track_length_mm - 20.0 * math.pi / 3.0) <= GATE_MM and p.unique
+    if side == "outer":
+        assert kinds(g) == [OVERLAP]
+        over = g.issues[0]
+        assert abs(over.distance_mm - (0.2 - gap)) <= GATE_MM
+        assert math.dist((over.x_mm, over.y_mm), _deg(phi, 10.0)) <= GATE_MM
+        assert (len(g.nodes), len(g.edges)) == (5, 4)
+        leg = 5.0 * math.radians(20.0)
+        near_u2 = min(("U4", "U5"), key=lambda ref: math.dist(g.nodes[pad(g, ref)].xy_mm, _deg(30, 10.0)))
+        far_u2 = "U5" if near_u2 == "U4" else "U4"
+        assert abs(g.path(pad(g, "U2"), pad(g, near_u2)).track_length_mm
+                   - (10.0 * math.radians(phi - 30.0) + leg)) <= GATE_MM
+        assert abs(g.path(pad(g, "U3"), pad(g, far_u2)).track_length_mm
+                   - (10.0 * math.radians(150.0 - phi) + leg)) <= GATE_MM
+    else:
+        assert kinds(g) == sorted([ISLANDS] + ([topology.NEAR_MISS] if at == "chord middle" else []))
+        assert (len(g.nodes), len(g.edges)) == (4, 2)
+        assert not g.connected(pad(g, "U2"), pad(g, "U4"))
+        if at == "chord middle":
+            miss = next(i for i in g.issues if i.kind == topology.NEAR_MISS)
+            assert set(miss.items) == {e.item for e in g.edges if e.kind == "arc"}
+            assert "0.002 mm apart" in miss.message and "NOT joined" in miss.message
+
+
+# A track end whose round end lies inside a contact that is joined elsewhere (at the contact's
+# closest points, or at a crossing) touches that copper: it is part of the joint, not a
+# dangling_end (coordinator ruling on task 1.2x, for straight tracks and arcs alike). The tracks'
+# own far ends touch nothing and stay dangling: the control in each graph.
+
+def _dangling_at(g: NetGraph):
+    return sorted((round(i.x_mm, 9), round(i.y_mm, 9)) for i in g.issues if i.kind == DANGLING_END)
+
+
+@pytest.mark.parametrize("how", ["parallel", "tilted", "crossing"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_track_ends_inside_a_straight_contact_joined_elsewhere_are_not_dangling(how, reverse):
+    """A 0.1 mm track from (-5, 0) to (5, 0), its ends touching nothing, and a short 0.1 mm track
+    over it (reach 0.1): parallel 0.08 mm off (joined mid-way, both ends' copper 0.02 mm deep in
+    the long track's), tilted from 0.09 to 0.07 mm off (joined at its nearer end; the farther end
+    0.01 mm deep), or crossing it from 0.09 below to 0.09 above (joined at the crossing; both
+    ends 0.01 mm deep). Only the long track's two ends are dangling; the lengths are the
+    centre-line lengths, unchanged."""
+    a, z = {"parallel": ((-0.3, 0.08), (0.3, 0.08)), "tilted": ((-0.3, 0.09), (0.3, 0.07)),
+            "crossing": ((-1.0, -0.09), (1.0, 0.09))}[how]
+    b = _board()
+    b.track("N", F, 0.1, (-5.0, 0.0), (5.0, 0.0))
+    b.track("N", F, 0.1, *((z, a) if reverse else (a, z)))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([DANGLING_END, DANGLING_END, OVERLAP])
+    assert _dangling_at(g) == [(-5.0, 0.0), (5.0, 0.0)]
+    left = node_at(g, -5.0, 0.0, F).id
+    if how == "parallel":
+        want = {a: 5.3, z: 5.3}
+    elif how == "tilted":
+        want = {a: 5.3 + math.dist(a, z), z: 5.3}
+    else:
+        want = {a: 5.0 + math.dist(a, (0.0, 0.0)), z: 5.0 + math.dist(z, (0.0, 0.0))}
+    for end, length in want.items():
+        assert abs(g.path(left, node_at(g, *end, F).id).track_length_mm - length) <= GATE_MM
+
+
+@pytest.mark.parametrize("piece", ["straight", "arc"])
+@pytest.mark.parametrize("reverse_arc", [False, True])
+@pytest.mark.parametrize("reverse_piece", [False, True])
+def test_track_ends_inside_an_arc_contact_joined_elsewhere_are_not_dangling(
+        piece, reverse_arc, reverse_piece):
+    """The r 10 arc (30 to 150 deg, w 0.2, its ends touching nothing) and a short 0.2 mm piece in
+    its bow (reach 0.2). A straight tangent to the circle of radius 9.85 at 90 deg, 0.3 mm each
+    way: its middle is the farthest from the arc, its ends the nearest (0.1454 mm off the arc's
+    centre-line, 0.0546 mm deep in its copper), so it is joined at one end (of the tie, the arc
+    point with the smaller x) and its other end lies inside that contact. Or an arc of radius
+    9.85 from 85 to 95 deg: joined mid-way at 90 deg, both ends 0.05 mm deep. Only the r 10 arc's
+    ends are dangling; the lengths are the centre-line lengths, unchanged."""
+    b = _board()
+    ends = (_deg(30, 10.0), _deg(90, 10.0), _deg(150, 10.0))
+    b.arc("N", F, 0.2, *(ends[::-1] if reverse_arc else ends))
+    if piece == "straight":
+        a, z = (0.3, 9.85), (-0.3, 9.85)
+        b.track("N", F, 0.2, *((z, a) if reverse_piece else (a, z)))
+    else:
+        a, z = _deg(85, 9.85), _deg(95, 9.85)
+        b.arc("N", F, 0.2, *((z, _deg(90, 9.85), a) if reverse_piece else (a, _deg(90, 9.85), z)))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([DANGLING_END, DANGLING_END, OVERLAP])
+    want = sorted((round(x, 9), round(y, 9)) for x, y in (_deg(30, 10.0), _deg(150, 10.0)))
+    assert _dangling_at(g) == want
+    over = next(i for i in g.issues if i.kind == OVERLAP)
+    start = node_at(g, *_deg(30, 10.0), F).id
+    if piece == "straight":
+        theta = math.degrees(math.atan2(z[1], z[0]))          # the joined end, (-0.3, 9.85)
+        assert abs(over.distance_mm - (10.0 - math.hypot(*z))) <= GATE_MM
+        assert math.dist((over.x_mm, over.y_mm), _deg(theta, 10.0)) <= GATE_MM
+        want = {z: 10.0 * math.radians(theta - 30.0), a: 10.0 * math.radians(theta - 30.0) + 0.6}
+    else:
+        assert abs(over.distance_mm - 0.15) <= GATE_MM
+        leg = 9.85 * math.radians(5.0)
+        want = {a: 10.0 * math.radians(60.0) + leg, z: 10.0 * math.radians(60.0) + leg}
+    for end, length in want.items():
+        assert abs(g.path(start, node_at(g, *end, F).id).track_length_mm - length) <= GATE_MM
+
+
+@pytest.mark.parametrize("piece", ["straight", "arc"])
+def test_track_ends_clear_of_other_copper_are_dangling(piece):
+    """Controls: the short pieces of the two tests above moved clear of the long track's or the
+    arc's copper (0.15 and 0.1 mm clear): all four ends touch nothing and are dangling."""
+    b = _board()
+    if piece == "straight":
+        b.track("N", F, 0.1, (-5.0, 0.0), (5.0, 0.0))
+        b.track("N", F, 0.1, (-0.3, 0.25), (0.3, 0.25))
+    else:
+        b.arc("N", F, 0.2, _deg(30, 10.0), _deg(90, 10.0), _deg(150, 10.0))
+        b.arc("N", F, 0.2, _deg(85, 9.7), _deg(90, 9.7), _deg(95, 9.7))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == sorted([DANGLING_END] * 4 + [ISLANDS])
+    assert (len(g.nodes), len(g.edges)) == (4, 2)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_two_straight_tracks_whose_round_ends_overlap_only_exactly_are_joined(reverse):
+    """Straight tracks' round ends are drawn as 64-gons too (short of the circle by up to
+    0.1 (1 - cos(pi/64)) = 1.2e-4 mm here): two 0.2 mm tracks whose ends are 0.2 - 5e-5 mm apart
+    in a direction pi/64 off their axis, the middle of a cap chord, overlap by 5e-5 mm in exact
+    copper while their drawn polygons are 1.9e-4 mm apart (HEAD: two dangling ends, islands).
+    Joined at their ends: U1-U2 = 20."""
+    gap, a = 0.2 - 5e-5, math.pi / 64.0
+    p = (gap * math.cos(a), gap * math.sin(a))
+    q = (p[0] + 10.0, p[1])
+    b = _board()
+    b.square_pad("U1", "1", "N", -10.0, 0.0, 0.6)
+    b.square_pad("U2", "1", "N", *q, 0.6)
+    b.track("N", F, 0.2, *(((0.0, 0.0), (-10.0, 0.0)) if reverse else ((-10.0, 0.0), (0.0, 0.0))))
+    b.track("N", F, 0.2, *((q, p) if reverse else (p, q)))
+    g = net_graph(b.snapshot(), "N")
+    assert kinds(g) == [OVERLAP]
+    assert abs(g.issues[0].distance_mm - gap) <= GATE_MM
+    assert (len(g.nodes), len(g.edges)) == (3, 2)
+    assert abs(g.path(pad(g, "U1"), pad(g, "U2")).track_length_mm - 20.0) <= GATE_MM
+
+
+def test_a_via_ring_overlapping_a_pad_corner_only_exactly_is_joined():
+    """A via's ring is drawn as a 64-gon (short of its circle by up to 0.3 (1 - cos(pi/64)) =
+    3.6e-4 mm here): a pad corner 2e-5 mm inside the r 0.3 ring, in a direction pi/64 off the
+    gon's vertices, overlaps the exact ring only (HEAD: islands). Joined by a contact: U1-U2 is
+    the via's barrel and the 5 mm B.Cu track."""
+    a = math.pi + math.pi / 64.0
+    d = 0.3 - 2e-5
+    corner = (d * math.cos(a), d * math.sin(a))
+    out, side = (math.cos(a), math.sin(a)), (-math.sin(a), math.cos(a))
+    b = _board()
+    far = (corner[0] + 0.5 * (out[0] + side[0]), corner[1] + 0.5 * (out[1] + side[1]))
+    b.pad("U1", "1", "N", Polygon([corner, (corner[0] + 0.5 * out[0], corner[1] + 0.5 * out[1]), far,
+                                   (corner[0] + 0.5 * side[0], corner[1] + 0.5 * side[1])]))
+    b.via("N", 0.0, 0.0, 0.3, 0.6)
+    b.track("N", B, 0.2, (0.0, 0.0), (5.0, 0.0))
+    b.square_pad("U2", "1", "N", 5.0, 0.0, 0.6, layers=(B,))
+    snap = b.snapshot()
+    g = net_graph(snap, "N")
+    assert kinds(g) == [OVERLAP]
+    p = g.path(pad(g, "U1"), pad(g, "U2"))
+    assert abs(p.track_length_mm - 5.0) <= GATE_MM
+    assert abs(p.barrel_length_mm - (z_mid(snap.stackup, F) - z_mid(snap.stackup, B))) <= GATE_MM
+
+
 @pytest.mark.parametrize("ys", [(-1.0, 1.0), (-1.0, 2.0), (2.0, -1.0)])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_cuts_in_a_contact_stretch_with_no_junction_keep_the_one_nearest_the_centre(ys, reverse):
@@ -1329,16 +1722,23 @@ def test_short_chamfer_at_a_corner_is_not_an_overlap():
     assert abs(p.track_length_mm - (10.0 + math.hypot(0.1, 0.1) + 9.9)) <= GATE_MM
     # the rules that leave it out are returned as data, with their numbers (GC4)
     assert any(a.startswith("Corner copper:") and "half the two tracks' widths" in a for a in g.assumptions)
-    assert any(a.startswith("Same contact:") and "1 % of the reach" in a for a in g.assumptions)
+    assert any(a.startswith("Same contact:") and "within the tolerance" in a
+               and "two straight tracks' contact is one part" in a for a in g.assumptions)
     assert any(a.startswith("Track over a pad or via:") and "up to the length of its contact region" in a
                and "beside or over that copper" in a and "else its junction there" in a
+               and "near_miss" in a for a in g.assumptions)
+    # contact is exact (task 1.2x): the drawn polygons only screen, and the limits that remain are
+    # stated; the polygon limits that are gone are no longer stated
+    assert any(a.startswith("Same-net copper overlapping") and "decided on the exact copper" in a
                for a in g.assumptions)
-    # the drawn polygons' limits are stated: an arc's outer side can miss a real contact, and two
-    # tracks' closest points can leave the true contact unjoined, its end listed as dangling
-    assert any(a.startswith("Track over a pad or via:") and "Drawn and exact copper:" in a
-               and "falls short of it on its outer side" in a and "near_miss" in a for a in g.assumptions)
-    assert any(a.startswith("Same-net copper overlapping") and "Two tracks' closest points" in a
-               and 'dangling_end that "touches nothing"' in a for a in g.assumptions)
+    assert any(a.startswith("Exact and drawn copper:") and "only screens the pairs" in a and "near_miss" in a
+               for a in g.assumptions)
+    assert any(a.startswith("Exact tangency is decided by rounding") for a in g.assumptions)
+    assert any(a.startswith("A pad's copper is KiPI's polygon") for a in g.assumptions)
+    assert any("nearly a full circle" in a for a in g.assumptions)
+    gone = ("1 % of the reach", "falls short of it on its outer side", 'dangling_end that "touches nothing"',
+            "Two tracks' closest points are found")
+    assert not any(old in a for old in gone for a in g.assumptions)
     assert not any("no length is counted" in a for a in g.assumptions)
 
 
