@@ -1,0 +1,484 @@
+"""Verdicts under spec D8 and its refinement (Task 2.5): every judged item cites its source.
+
+Sources: IBIS Vinh/Vinl and [Model Spec] S_overshoot_high/low (file, model, keyword, column),
+a JESD8 preset the user chose (name and citation), the user's ``limits`` and thresholds. Without
+a source an item is not judged: thresholds absent -> levels, crossings, noise margins
+``not_judged`` (exact reason, D8 refinement: the IBIS 0.8/2.0 V default is never used); delay,
+settling, ringback, rise/fall time without a user limit -> ranked and ``not_judged``.
+[Model Spec] D_overshoot (dynamic) is not judged in 0.6.
+
+The IBIS citations come from the invented synthetic file ``tests/data/ibis/synthetic_io33.ibs``
+(read, never changed) and from small inline invented fixtures. The waveforms are piecewise-linear
+with breakpoints on the samples, so every measured number is exact and each verdict is decided
+by construction (exact comparisons on verdict and source fields).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from coppernicus.engine.si.ibis.parser import parse_ibis_file, parse_ibis_text
+from coppernicus.engine.si.measure import FALLING, RISING, Edge, measure_edge, pad_to_pad_delay
+from coppernicus.engine.si.verdicts import (
+    ASSUMPTIONS,
+    FAIL,
+    LIMIT_KEYS,
+    NO_THRESHOLDS_REASON,
+    NOT_JUDGED,
+    PASS,
+    Source,
+    Thresholds,
+    Verdict,
+    check_limits,
+    combine,
+    ibis_overshoot_limits,
+    ibis_thresholds,
+    judge_delay,
+    judge_edge,
+    preset_thresholds,
+    ranked,
+    resolve_thresholds,
+    user_thresholds,
+)
+
+SYNTHETIC = Path(__file__).parent / "data" / "ibis" / "synthetic_io33.ibs"
+T1 = np.arange(0, 5001) * 1e-12                  # 1 ps samples, 0 .. 5 ns
+EDGE = Edge(RISING, 1e-9, 5e-9)
+REL = 1e-9          # exact-by-construction identities (global constraint 9)
+
+
+def _pwl(points) -> np.ndarray:
+    tp, vp = zip(*points)
+    return np.interp(T1, np.asarray(tp, float), np.asarray(vp, float))
+
+
+def _ring(peak_v=3.6, dip_v=2.6, v_high=3.3):
+    """A rising edge from 0 at 1 ns: peak at 1.2 ns, ringback dip at 1.35 ns, settles at v_high."""
+    return _pwl([(1.0e-9, 0.0), (1.2e-9, peak_v), (1.35e-9, dip_v), (1.5e-9, v_high + 0.1),
+                 (1.65e-9, v_high - 0.05), (1.8e-9, v_high)])
+
+
+def _measure(v, th: Thresholds | None, band=None, edge=EDGE):
+    return measure_edge(T1, v, edge, v_low_v=0.0, v_high_v=3.3,
+                        vinl_v=None if th is None else th.vinl_v,
+                        vinh_v=None if th is None else th.vinh_v, settle_band_v=band)
+
+
+def _by_item(verdicts):
+    out = {}
+    for x in verdicts:
+        out.setdefault(x.item, []).append(x)
+    return out
+
+
+@pytest.fixture(scope="module")
+def synthetic():
+    return parse_ibis_file(SYNTHETIC)
+
+
+INVENTED = """\
+[IBIS Ver]   4.2
+[File Name]  invented_rx.ibs
+[File Rev]   1.0
+[Component]  INVENTED_RX
+[Manufacturer] nobody
+[Package]
+R_pkg 0 NA NA
+L_pkg 0 NA NA
+C_pkg 0 NA NA
+[Pin] signal_name model_name
+1  IN_DYN  rx_dyn
+2  IN_PLAIN rx_plain
+3  IN_HYST rx_hyst
+4  IN_HALF rx_half
+[Model] rx_dyn
+Model_type Input
+C_comp 1p NA NA
+[Model Spec]
+| sub  typ  min  max
+Vinh   2.1  2.0  2.2
+Vinl   0.7  NA   0.75
+S_overshoot_high 3.8 NA NA
+S_overshoot_low  -0.5 NA NA
+D_overshoot_high 4.3 NA NA
+D_overshoot_low  -1.0 NA NA
+D_overshoot_time 1n NA NA
+[Voltage Range] 3.3 3.0 3.6
+[Model] rx_plain
+Model_type Input
+Vinl = 0.9
+Vinh = 1.9
+C_comp 1p NA NA
+[Voltage Range] 3.3 3.0 3.6
+[Model] rx_hyst
+Model_type Input
+Vinl = 0.8
+Vinh = 2.0
+C_comp 1p NA NA
+[Model Spec]
+| sub  typ  min  max
+Vinh+  2.0  NA   NA
+Vinh-  1.6  NA   NA
+Vinl+  1.1  NA   NA
+Vinl-  0.8  NA   NA
+[Voltage Range] 3.3 3.0 3.6
+[Model] rx_half
+Model_type Input
+Vinl = 0.8
+Vinh = 2.0
+C_comp 1p NA NA
+[Model Spec]
+| sub  typ  min  max
+Vinh+  2.0  NA   NA
+[Voltage Range] 3.3 3.0 3.6
+[End]
+"""
+
+
+@pytest.fixture(scope="module")
+def invented():
+    return parse_ibis_text(INVENTED, "invented_rx.ibs")
+
+
+# ---------------------------------------------------------------------------- IBIS sources
+
+def test_ibis_thresholds_from_model_spec_with_file_model_keyword_and_column(synthetic):
+    """The synthetic file's SYN_LVC33_DRV12 has Vinh/Vinl under [Model] and under [Model Spec]:
+    [Model Spec] overrides (IBIS 4.2 [Model Spec] usage rules); its min/max columns are NA, so
+    the typ column is used at every corner, and that is noted."""
+    m = synthetic.models["SYN_LVC33_DRV12"]
+    th, notes = ibis_thresholds(m, file=synthetic.file, corner="typ")
+    assert (th.vinl_v, th.vinh_v) == (0.8, 2.0)
+    assert th.vinh_source == Source(kind="ibis", file="synthetic_io33.ibs", model="SYN_LVC33_DRV12",
+                                    keyword="[Model Spec] Vinh", corner="typ")
+    assert th.vinl_source.keyword == "[Model Spec] Vinl"
+    th_min, notes_min = ibis_thresholds(m, file=synthetic.file, corner="min")
+    assert th_min.vinh_v == 2.0 and th_min.vinh_source.corner == "typ"
+    assert any("NA in the min column" in n and "Vinh" in n for n in notes_min)
+    assert "synthetic_io33.ibs" in th.vinh_source.text() and "SYN_LVC33_DRV12" in th.vinh_source.text()
+
+
+def test_ibis_thresholds_corner_columns_and_model_keyword_fallback(invented):
+    """[Model Spec] columns follow the corner (min 2.0, max 2.2 for Vinh; Vinl min NA -> typ);
+    a model with Vinh/Vinl only under [Model] cites "[Model] Vinh" with no column."""
+    dyn = invented.models["rx_dyn"]
+    assert ibis_thresholds(dyn, file=invented.file, corner="min")[0].vinh_v == 2.0
+    th_max, _ = ibis_thresholds(dyn, file=invented.file, corner="max")
+    assert (th_max.vinl_v, th_max.vinh_v) == (0.75, 2.2)
+    assert th_max.vinh_source.corner == "max"
+    plain, _ = ibis_thresholds(invented.models["rx_plain"], file=invented.file, corner="max")
+    assert (plain.vinl_v, plain.vinh_v) == (0.9, 1.9)
+    assert plain.vinh_source == Source(kind="ibis", file="invented_rx.ibs", model="rx_plain",
+                                       keyword="[Model] Vinh")
+
+
+def test_hysteresis_thresholds_replace_vinl_vinh_and_are_not_judged(invented):
+    """IBIS 4.2 [Model Spec]: all four hysteresis thresholds (Vinh+, Vinh-, Vinl+, Vinl-) replace
+    Vinl/Vinh; 0.6 does not support hysteresis, so such a model gives no thresholds (not judged,
+    never judged against the replaced Vinl/Vinh). With only some of them, Vinl/Vinh stay in effect."""
+    th, notes = ibis_thresholds(invented.models["rx_hyst"], file=invented.file, corner="typ")
+    assert th is None and any("replace Vinl/Vinh" in n for n in notes)
+    half, notes = ibis_thresholds(invented.models["rx_half"], file=invented.file, corner="typ")
+    assert (half.vinl_v, half.vinh_v) == (0.8, 2.0) and half.vinh_source.keyword == "[Model] Vinh"
+    assert any("stay in effect" in n for n in notes)
+
+
+def test_ibis_model_without_thresholds_gives_none_and_says_why(synthetic):
+    """SYN_LVC33_DRV8 (3-state) has no Vinh/Vinl: no thresholds, and the IBIS default 0.8/2.0 V
+    is not used (D8 refinement)."""
+    th, notes = ibis_thresholds(synthetic.models["SYN_LVC33_DRV8"], file=synthetic.file, corner="typ")
+    assert th is None
+    assert any("no Vinh" in n for n in notes)
+    with pytest.raises(ValueError):
+        ibis_thresholds(synthetic.models["SYN_LVC33_DRV8"], file=synthetic.file, corner="nominal")
+
+
+def test_ibis_static_overshoot_limits_follow_the_corner(synthetic):
+    """S_overshoot_high has all three columns (3.85 / 3.685 / 4.015); S_overshoot_low only typ
+    (-0.55 at every corner, the NA columns noted). No D_overshoot in this model."""
+    m = synthetic.models["SYN_LVC33_DRV12"]
+    lim = ibis_overshoot_limits(m, file=synthetic.file, corner="typ")
+    assert (lim.high_v, lim.low_v) == (3.85, -0.55)
+    assert lim.high_source == Source(kind="ibis", file="synthetic_io33.ibs", model="SYN_LVC33_DRV12",
+                                     keyword="[Model Spec] S_overshoot_high", corner="typ")
+    assert ibis_overshoot_limits(m, file=synthetic.file, corner="min").high_v == 3.685
+    mx = ibis_overshoot_limits(m, file=synthetic.file, corner="max")
+    assert mx.high_v == 4.015 and mx.low_v == -0.55 and mx.low_source.corner == "typ"
+    assert lim.dynamic_high_v is None and lim.dynamic_low_v is None
+    drv8 = synthetic.models["SYN_LVC33_DRV8"]
+    assert ibis_overshoot_limits(drv8, file=synthetic.file, corner="typ") is None
+
+
+# ---------------------------------------------------------------------------- the four paths
+
+def test_ibis_path_pass_with_every_source_cited(synthetic):
+    """IBIS thresholds and static overshoot limits, a clean edge (peak 3.6 V <= 3.85 V, dip 2.6 V
+    above VIH): levels reached, one crossing of each threshold, noise margin 1.3 V, peak within
+    S_overshoot_high, trough within S_overshoot_low: all pass, each citing file, model, keyword."""
+    m = synthetic.models["SYN_LVC33_DRV12"]
+    th, _ = ibis_thresholds(m, file=synthetic.file, corner="typ")
+    lim = ibis_overshoot_limits(m, file=synthetic.file, corner="typ")
+    meas = _measure(_ring(), th)
+    got = _by_item(judge_edge(meas, probe="U9.4", edge_index=0, thresholds=th, overshoot_limits=lim))
+    for item in ("levels_reached_v", "vil_crossings", "vih_crossings", "noise_margin_v", "v_max_v",
+                 "v_min_v"):
+        assert [x.verdict for x in got[item]] == [PASS], item
+    assert got["levels_reached_v"][0].source == th.vinh_source and got["levels_reached_v"][0].limit == 2.0
+    assert got["vil_crossings"][0].source == th.vinl_source
+    nm = got["noise_margin_v"][0]
+    assert nm.value == pytest.approx(1.3, rel=1e-9) and nm.limit == 0.0
+    vmax = got["v_max_v"][0]
+    assert vmax.source == lim.high_source and vmax.limit == 3.85 and vmax.limit_kind == "max"
+    assert vmax.value == pytest.approx(3.6, rel=1e-9)
+    assert got["v_min_v"][0].source == lim.low_source and got["v_min_v"][0].limit_kind == "min"
+    assert all((x.probe, x.edge, x.edge_index) == ("U9.4", RISING, 0) for xs in got.values() for x in xs)
+
+
+def test_ibis_path_fails_on_peak_and_on_multiple_crossings(synthetic):
+    """A peak of 4.0 V is above S_overshoot_high 3.85 V (no D_overshoot in the model): fail. A dip
+    to 1.8 V crosses VIH three times: vih_crossings fails (value 3, limit 1), the levels still pass."""
+    m = synthetic.models["SYN_LVC33_DRV12"]
+    th, _ = ibis_thresholds(m, file=synthetic.file, corner="typ")
+    lim = ibis_overshoot_limits(m, file=synthetic.file, corner="typ")
+    got = _by_item(judge_edge(_measure(_ring(peak_v=4.0), th), probe="U9.4", edge_index=0,
+                              thresholds=th, overshoot_limits=lim))
+    vmax = got["v_max_v"][0]
+    assert vmax.verdict == FAIL and vmax.source.keyword == "[Model Spec] S_overshoot_high"
+    dip = _by_item(judge_edge(_measure(_ring(dip_v=1.8), th), probe="U9.4", edge_index=0,
+                              thresholds=th, overshoot_limits=lim))
+    assert dip["vih_crossings"][0].verdict == FAIL and dip["vih_crossings"][0].value == 3
+    assert dip["vih_crossings"][0].limit == 1 and dip["levels_reached_v"][0].verdict == PASS
+    assert combine([*got["v_max_v"], *dip["levels_reached_v"]])[0] == FAIL
+
+
+def test_preset_path_cites_name_and_citation():
+    """A JESD8 preset the user chose: the judged items cite its name and citation; a noise
+    margin below 0 fails (settled 1.9 V against VIH 2.0 V)."""
+    th = preset_thresholds("jesd8_lvcmos33", vinl_v=0.8, vinh_v=2.0,
+                           citation="JESD8C LVTTL/LVCMOS 3.3 V levels, KiPI LOGIC_LEVELS")
+    assert th.vinh_source == Source(kind="preset", name="jesd8_lvcmos33",
+                                    citation="JESD8C LVTTL/LVCMOS 3.3 V levels, KiPI LOGIC_LEVELS")
+    low = _ring(peak_v=2.4, dip_v=1.85, v_high=1.9)
+    got = _by_item(judge_edge(_measure(low, th), probe="U9.4", edge_index=1, thresholds=th))
+    nm = got["noise_margin_v"][0]
+    assert nm.verdict == FAIL and nm.value == pytest.approx(-0.1, rel=REL) and nm.source.kind == "preset"
+    assert got["levels_reached_v"][0].verdict == PASS            # it did reach VIH (at its peak)
+    assert "jesd8_lvcmos33" in nm.source.text() and "JESD8C" in nm.source.text()
+
+
+def test_user_path_thresholds_and_every_limit():
+    """The user's thresholds and limits: each judged item cites its key. Overshoot 0.3 V vs 0.25 V
+    fails; undershoot 0 vs 0.2 passes; ringback margin 0.6 V vs 0.5 V passes; settling time
+    (band 0.165 V) 0.4503 ns vs 0.5 ns passes; rise time (10-90 %) 0.1467 ns vs 0.2 ns passes."""
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    assert th.vinh_source == Source(kind="user", key="thresholds.vinh_v")
+    limits = {"overshoot_v": 0.25, "undershoot_v": 0.2, "ringback_margin_v": 0.5, "settling_band_v": 0.165,
+              "settling_time_s": 0.5e-9, "rise_time_max_s": 0.2e-9, "fall_time_max_s": 1e-9}
+    meas = _measure(_ring(), th, band=0.165)
+    got = _by_item(judge_edge(meas, probe="U9.4", edge_index=0, thresholds=th, limits=limits))
+    expect = {"overshoot_v": FAIL, "undershoot_v": PASS, "ringback_margin_v": PASS, "settling_time_s": PASS,
+              "rise_time_s": PASS}
+    for item, verdict in expect.items():
+        (x,) = got[item]
+        assert x.verdict == verdict, item
+        key = "limits.rise_time_max_s" if item == "rise_time_s" else f"limits.{item}"
+        assert x.source == Source(kind="user", key=key)
+    assert got["overshoot_v"][0].limit == 0.25 and got["overshoot_v"][0].value == pytest.approx(0.3, rel=REL)
+    assert got["ringback_margin_v"][0].limit_kind == "min"
+    assert "fall_time_s" not in got                              # a rising edge has no fall time
+
+
+def test_absent_thresholds_are_not_judged_exactly():
+    """No IBIS Vinh/Vinl, no preset, no user thresholds: levels reached, both crossings, noise
+    margin and ringback are not_judged with no limit and no source, the reason is exactly the D8
+    refinement text; the overall verdict of nothing judged is not_judged."""
+    meas = _measure(_ring(), None)
+    got = judge_edge(meas, probe="U9.4", edge_index=0, thresholds=None)
+    items = _by_item(got)
+    for item in ("levels_reached_v", "vil_crossings", "vih_crossings", "noise_margin_v", "ringback_margin_v"):
+        (x,) = items[item]
+        want = (NOT_JUDGED, None, None, NO_THRESHOLDS_REASON)
+        assert (x.verdict, x.limit, x.source, x.reason) == want, item
+    assert "0.8/2.0 V" in NO_THRESHOLDS_REASON and "D8" in NO_THRESHOLDS_REASON
+    assert combine(got) == (NOT_JUDGED, combine(got)[1])
+    assert all(x.verdict == NOT_JUDGED for x in got)
+
+
+def test_without_limits_delay_settling_ringback_rise_are_ranked_not_judged():
+    """With thresholds but no user limits: delay, settling time, ringback margin, rise time,
+    overshoot and undershoot are not_judged without a limit (ranked); ranked() orders them worst
+    first per item (larger delay, longer settling, smaller margin first)."""
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    a = judge_edge(_measure(_ring(dip_v=2.6), th), probe="A", edge_index=0, thresholds=th)
+    b = judge_edge(_measure(_ring(dip_v=2.3), th), probe="B", edge_index=0, thresholds=th)
+    for x in a:
+        if x.item in ("settling_time_s", "ringback_margin_v", "rise_time_s", "overshoot_v", "undershoot_v"):
+            assert (x.verdict, x.limit, x.source) == (NOT_JUDGED, None, None), x.item
+            assert x.reason.startswith("no limit set"), x.reason
+    order = [(x.item, x.probe) for x in ranked([*a, *b]) if x.item == "ringback_margin_v"]
+    assert order == [("ringback_margin_v", "B"), ("ringback_margin_v", "A")]
+    assert combine([*a, *b])[0] == PASS          # ranked items do not hold back the judged passes
+    t = np.arange(0, 401) * 10e-12
+    drv = np.interp(t, [0.5e-9, 0.7e-9], [0.0, 3.3])
+    late = pad_to_pad_delay(t, drv, np.interp(t, [1.5e-9, 1.7e-9], [0.0, 3.3]), Edge(RISING, 0, 4e-9),
+                            v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
+    early = pad_to_pad_delay(t, drv, np.interp(t, [1.0e-9, 1.2e-9], [0.0, 3.3]), Edge(RISING, 0, 4e-9),
+                             v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
+    d = [*judge_delay(early, probe="E", edge_index=0, receiver_settled=True, thresholds=th),
+         *judge_delay(late, probe="L", edge_index=0, receiver_settled=True, thresholds=th)]
+    assert {x.verdict for x in d} == {NOT_JUDGED} and all(x.limit is None for x in d)
+    assert [x.probe for x in ranked(d) if x.item == "delay_50_s"] == ["L", "E"]
+
+
+def test_delay_limits_judge_50_percent_and_threshold_delays():
+    """delay_max_s judges the 50 % delay and the LAST threshold crossing; delay_min_s the 50 % delay
+    and the FIRST threshold crossing; each entry cites its key."""
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    t = np.arange(0, 401) * 10e-12
+    drv = np.interp(t, [0.5e-9, 0.7e-9], [0.0, 3.3])
+    rcv = np.interp(t, [1.5e-9, 1.7e-9], [0.0, 3.3])
+    d = pad_to_pad_delay(t, drv, rcv, Edge(RISING, 0, 4e-9), v_low_v=0.0, v_high_v=3.3, vinl_v=0.8,
+                         vinh_v=2.0)
+    got = judge_delay(d, probe="U9.4", edge_index=0, receiver_settled=True, thresholds=th,
+                      limits={"delay_max_s": 1.02e-9, "delay_min_s": 0.98e-9})
+    table = {(x.item, x.limit_kind): (x.verdict, x.source.key, x.value) for x in got}
+    assert table[("delay_50_s", "max")][:2] == (PASS, "limits.delay_max_s")
+    assert table[("delay_50_s", "min")][:2] == (PASS, "limits.delay_min_s")
+    thr_last = 1e-9 + (2.0 / 3.3 - 0.5) * 0.2e-9                 # 1.0212 ns > 1.02 ns
+    assert table[("delay_threshold_s", "max")][0] == FAIL
+    assert table[("delay_threshold_s", "max")][2] == pytest.approx(thr_last, rel=1e-9)
+    assert table[("delay_threshold_s", "min")][0] == PASS
+    unsettled = judge_delay(d, probe="U9.4", edge_index=0, receiver_settled=False, thresholds=th,
+                            limits={"delay_max_s": 2e-9})
+    assert {(x.item, x.verdict) for x in unsettled} == {("delay_50_s", PASS),
+                                                        ("delay_threshold_s", NOT_JUDGED)}
+
+
+def test_dynamic_overshoot_is_not_judged_in_0_6(invented, synthetic):
+    """[Model Spec] D_overshoot: a peak within S_overshoot_high passes; between S (3.8 V) and
+    D (4.3 V) the static limit may be exceeded for D_overshoot_time, which 0.6 does not judge:
+    not_judged with the reason (the limit is the static one, so it holds back a pass); without
+    D_overshoot the same peak fails (the synthetic model, S 3.85 V)."""
+    dyn = invented.models["rx_dyn"]
+    th, _ = ibis_thresholds(dyn, file=invented.file, corner="typ")
+    lim = ibis_overshoot_limits(dyn, file=invented.file, corner="typ")
+    assert lim.dynamic_high_v == 4.3 and lim.dynamic_high_source.keyword == "[Model Spec] D_overshoot_high"
+    ok = _by_item(judge_edge(_measure(_ring(peak_v=3.7), th), probe="R", edge_index=0, thresholds=th,
+                             overshoot_limits=lim))
+    assert ok["v_max_v"][0].verdict == PASS
+    mid = _by_item(judge_edge(_measure(_ring(peak_v=4.0), th), probe="R", edge_index=0, thresholds=th,
+                              overshoot_limits=lim))
+    x = mid["v_max_v"][0]
+    assert x.verdict == NOT_JUDGED and x.limit == 3.8 and x.source.keyword == "[Model Spec] S_overshoot_high"
+    assert "not judged in 0.6" in x.reason and "D_overshoot_high" in x.reason
+    assert combine([*ok["levels_reached_v"], x])[0] == NOT_JUDGED
+    s = synthetic.models["SYN_LVC33_DRV12"]
+    sth, _ = ibis_thresholds(s, file=synthetic.file, corner="typ")
+    plain = _by_item(judge_edge(_measure(_ring(peak_v=4.0), sth), probe="R", edge_index=0, thresholds=sth,
+                                overshoot_limits=ibis_overshoot_limits(s, file=synthetic.file, corner="typ")))
+    assert plain["v_max_v"][0].verdict == FAIL
+    assert any("D_overshoot" in a and "0.6" in a for a in ASSUMPTIONS)
+
+
+def test_entered_thresholds_replace_the_ibis_ones_with_a_note(synthetic):
+    """The receiver's entered thresholds (a preset or the user's) replace the model's Vinh/Vinl;
+    the note names the IBIS values replaced. Only IBIS: the IBIS ones; none: None."""
+    ib, _ = ibis_thresholds(synthetic.models["SYN_LVC33_DRV12"], file=synthetic.file, corner="typ")
+    user = user_thresholds(vinl_v=1.0, vinh_v=2.2)
+    th, notes = resolve_thresholds(entered=user, ibis=ib)
+    assert th is user and any("replace" in n and "2 V" in n and "synthetic_io33.ibs" in n for n in notes)
+    assert resolve_thresholds(entered=None, ibis=ib) == (ib, ())
+    assert resolve_thresholds(entered=None, ibis=None) == (None, ())
+
+
+def test_unsettled_edge_holds_back_settling_dependent_passes():
+    """An RC-like edge that has not settled by the window's end: noise margin and settling time
+    (with a limit) are not_judged; the crossings' pass needs the edge settled, so not_judged too;
+    VIH was reached, so levels pass; a fail already seen (overshoot over its limit) stays a fail."""
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    v = _pwl([(1.0e-9, 0.0), (1.2e-9, 2.6), (2.9e-9, 2.62), (3.0e-9, 3.5)])
+    meas = measure_edge(T1, v, Edge(RISING, 1e-9, 3.0e-9), v_low_v=0.0, v_high_v=3.3, vinl_v=0.8,
+                        vinh_v=2.0, settle_band_v=0.1)
+    assert meas.settled is False
+    got = _by_item(judge_edge(meas, probe="U9.4", edge_index=0, thresholds=th,
+                              limits={"settling_band_v": 0.1, "settling_time_s": 5e-9, "overshoot_v": 0.1}))
+    assert got["noise_margin_v"][0].verdict == NOT_JUDGED and got["noise_margin_v"][0].limit == 0.0
+    assert got["settling_time_s"][0].verdict == NOT_JUDGED and got["settling_time_s"][0].limit == 5e-9
+    assert got["vih_crossings"][0].verdict == NOT_JUDGED
+    assert got["levels_reached_v"][0].verdict == PASS
+    assert got["overshoot_v"][0].verdict == FAIL
+    assert all("not settled" in x.reason for x in (got["noise_margin_v"][0], got["settling_time_s"][0]))
+
+
+def test_falling_edge_judges_vil_and_fall_time():
+    """Falling edge: levels reached against VIL (kind max), noise margin VIL - settled low, the
+    fall-time limit; no rise-time entry."""
+    th = user_thresholds(vinl_v=1.3, vinh_v=2.5)
+    v = 3.3 - _ring()
+    meas = measure_edge(T1, v, Edge(FALLING, 1e-9, 5e-9), v_low_v=0.0, v_high_v=3.3, vinl_v=1.3, vinh_v=2.5)
+    got = _by_item(judge_edge(meas, probe="U9.4", edge_index=1, thresholds=th,
+                              limits={"fall_time_max_s": 0.05e-9, "rise_time_max_s": 1e-9}))
+    lv = got["levels_reached_v"][0]
+    assert (lv.verdict, lv.limit, lv.limit_kind, lv.source.key) == (PASS, 1.3, "max", "thresholds.vinl_v")
+    assert got["noise_margin_v"][0].value == pytest.approx(1.3, rel=1e-9)
+    assert got["fall_time_s"][0].verdict == FAIL and "rise_time_s" not in got
+
+
+# ---------------------------------------------------------------------------- combine, checks, shape
+
+def _v(verdict, limit=1.0):
+    src = None if limit is None else Source(kind="user", key="limits.x")
+    return Verdict(item="x_v", probe="P", edge=RISING, edge_index=0, value=0.5, limit=limit, limit_kind="max",
+                   source=src, verdict=verdict, reason="r")
+
+
+def test_combine_fail_then_not_judged_then_pass():
+    """As coupled_noise._combine: fail if one fails; else not_judged if one with a limit was not
+    judged; else pass if one passed; else not_judged (nothing to judge). Ranked items (no limit)
+    never hold back a pass."""
+    assert combine([_v(PASS), _v(FAIL), _v(NOT_JUDGED)])[0] == FAIL
+    assert combine([_v(PASS), _v(NOT_JUDGED)])[0] == NOT_JUDGED
+    assert combine([_v(PASS), _v(NOT_JUDGED, limit=None)])[0] == PASS
+    assert combine([_v(NOT_JUDGED, limit=None)])[0] == NOT_JUDGED
+    assert combine([])[0] == NOT_JUDGED
+    verdict, note = combine([_v(FAIL)])
+    assert note.startswith("Fail: ")
+
+
+def test_limits_and_consistency_are_checked():
+    """Unknown limit keys, non-finite or negative values are refused; measurement and judgement
+    must use the same thresholds and settling band (a mismatch is an error, not a silent mix)."""
+    assert set(LIMIT_KEYS) == {"overshoot_v", "undershoot_v", "ringback_margin_v", "settling_band_v",
+                               "settling_time_s", "delay_max_s", "delay_min_s", "rise_time_max_s",
+                               "fall_time_max_s"}
+    assert check_limits(None) == {}
+    for bad in ({"overshoot": 0.1}, {"overshoot_v": float("nan")}, {"settling_band_v": 0.0},
+                {"delay_max_s": -1e-9}, {"overshoot_v": "0.1"}):
+        with pytest.raises(ValueError):
+            check_limits(bad)
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    meas = _measure(_ring(), th)
+    with pytest.raises(ValueError):
+        judge_edge(meas, probe="P", edge_index=0, thresholds=user_thresholds(vinl_v=0.9, vinh_v=2.0))
+    with pytest.raises(ValueError):
+        judge_edge(meas, probe="P", edge_index=0, thresholds=th, limits={"settling_band_v": 0.1})
+    with pytest.raises(ValueError):
+        user_thresholds(vinl_v=2.0, vinh_v=0.8)
+
+
+def test_verdict_dict_shape_and_units():
+    """The entry shape Task 2.6 documents ({item, value, limit, source, verdict}) plus probe, edge,
+    limit kind and reason; the item name carries the unit of value and limit."""
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    got = judge_edge(_measure(_ring(), th), probe="U9.4", edge_index=0, thresholds=th,
+                     limits={"overshoot_v": 0.5})
+    d = next(x for x in got if x.item == "overshoot_v").to_dict()
+    assert set(d) == {"item", "probe", "edge", "edge_index", "value", "limit", "limit_kind", "source",
+                      "verdict", "reason"}
+    assert d["source"] == {"kind": "user", "key": "limits.overshoot_v", "text": "user limits.overshoot_v"}
+    assert d["verdict"] == PASS and d["limit"] == 0.5
+    units = ("_v", "_s", "_crossings")
+    assert all(x.item.endswith(units) for x in got)
