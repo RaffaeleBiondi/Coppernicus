@@ -1,0 +1,564 @@
+"""Verdicts on SI measurements under spec D8 and its refinement (Task 2.5): pure functions.
+
+Rules (spec D8, owner 2026-12-01; the refinement by the author):
+
+* Verdicts only against MANUFACTURER data and the USER's limits, and every judged item cites its
+  source: the receiver model's IBIS Vinh/Vinl (file, model, keyword, column) or a JESD8 preset the
+  user chose for a simplified model (name and citation), or the user's own thresholds, judge the
+  levels reached, multiple threshold crossings and noise margins; the model's IBIS [Model Spec]
+  S_overshoot_high/low (file, model, keyword, column) judge the pad's highest/lowest voltage; the
+  user's ``limits`` judge overshoot/undershoot against v_high/v_low, ringback margin, settling time,
+  delay and rise/fall time.
+* Without a source there is no verdict: an item is ``not_judged`` and, when it has a value, ranked
+  (:func:`ranked`). D8 refinement: an IBIS model without Vinh/Vinl gives no thresholds; the IBIS
+  specification's default 0.8/2.0 V is not manufacturer data and is never used (only the user's
+  thresholds or a JESD8 preset then judge the levels).
+* [Model Spec] D_overshoot_* (dynamic overshoot) is not judged in 0.6 (declared): a peak beyond
+  S_overshoot in a model that has D_overshoot on that side is ``not_judged`` (the dynamic rules allow
+  a time window beyond the static limit), never a fail or a pass.
+* "attention" is a severity, never a verdict: verdicts are only ``pass``, ``fail``, ``not_judged``
+  (as in ``results.py``, ``impedance.py``, ``coupled_noise.py``). :func:`combine` follows
+  ``coupled_noise._combine``: fail if one fails; else not_judged if an item with a limit was not
+  judged; else pass if one passed; else not_judged.
+* Certainty: a fail already seen in the window stays a fail; a pass that needs the edge to have
+  settled (threshold crossings, noise margin, ringback, settling time, the last threshold crossing)
+  is ``not_judged`` when it has not settled. "Levels reached" passes once VIH (VIL) is reached in the
+  window and fails when it is not reached within the window.
+
+IBIS sources read for these rules: IBIS Version 4.2 (ibis.org/ver4.2/ver4_2.txt), [Model Spec]
+usage rules, read on 2026-12-03 through a page-summarising fetch: the [Model Spec] Vinh/Vinl typ
+values "would be expected to override the Vinh and Vinl subparameter values specified elsewhere";
+"if minimum and/or maximum values are not available, the reserved word NA must be used indicating
+the typical value by default"; the static overshoot values are "the DC voltage values for which the
+model is no longer guaranteed to function correctly" (its example: S_overshoot_high 5.5 V,
+S_overshoot_low -0.5 V for a 5 V part, i.e. absolute pad voltages); the dynamic values "provide a
+time window during which the overshoot may exceed the static overshoot limits but be below the
+dynamic overshoot limits". The parser follows IBIS 8.0; the 8.0 text of these rules was not re-read.
+
+This module imports nothing from the engine at run time (measurements and IBIS models are read by
+attribute), so the rules can move unchanged above ``engine`` (``signal_integrity.py``).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+if TYPE_CHECKING:                                   # type hints only: no engine import at run time
+    from coppernicus.engine.si.ibis.model import Model
+    from coppernicus.engine.si.measure import DelayMeasurement, EdgeMeasurement
+
+PASS, FAIL, NOT_JUDGED = "pass", "fail", "not_judged"
+RISING = "rising"                                   # = measure.RISING
+CORNERS = ("typ", "min", "max")
+LIMIT_KEYS = ("overshoot_v", "undershoot_v", "ringback_margin_v", "settling_band_v", "settling_time_s",
+              "delay_max_s", "delay_min_s", "rise_time_max_s", "fall_time_max_s")
+SOURCE_KINDS = ("ibis", "preset", "user")
+
+NO_THRESHOLDS_REASON = ("no input thresholds (IBIS Vinh/Vinl, a JESD8 preset or the user's vinl_v/vinh_v): "
+                        "not judged; the IBIS default 0.8/2.0 V is not manufacturer data and is not used "
+                        "(D8 refinement)")
+NOT_SETTLED_REASON = "not settled by the window's end: a pass here needs the edge settled"
+
+ASSUMPTIONS: Tuple[str, ...] = (
+    "verdicts only against manufacturer data (the model's IBIS Vinh/Vinl and [Model Spec] "
+    "S_overshoot_high/low), a JESD8 preset the user chose, or the user's thresholds and limits; every judged "
+    "item cites its source (D8)",
+    "without input thresholds (IBIS Vinh/Vinl, a JESD8 preset or the user's) levels, crossings, noise "
+    "margins and ringback are not judged; the IBIS default 0.8/2.0 V is not manufacturer data (D8 "
+    "refinement)",
+    "[Model Spec] Vinh/Vinl override the [Model] ones; a [Model Spec] min or max column that is NA takes the "
+    "typ value (IBIS 4.2 [Model Spec] usage rules, read 2026-12-03; IBIS 8.0 not re-read)",
+    "S_overshoot_high/low are absolute pad voltages, judged against each window's sampled highest/lowest "
+    "value (IBIS 4.2 [Model Spec]: the DC voltages beyond which the model is no longer guaranteed to "
+    "function)",
+    "[Model Spec] D_overshoot_* (dynamic overshoot, a time window beyond the static limit) is not judged in "
+    "0.6: a peak beyond S_overshoot in a model that has D_overshoot on that side is not judged",
+    "the receiver's entered thresholds (a preset or the user's) replace the model's IBIS Vinh/Vinl, with a "
+    "note",
+    "delay, settling time, ringback, rise/fall time and overshoot/undershoot beyond v_high/v_low are judged "
+    "only against the user's limits; without one they are ranked and not judged (D8)",
+    "a pass that needs the edge settled (threshold crossings, noise margin, ringback, settling time, the "
+    "last threshold crossing) is not judged when it has not settled; a fail already seen in the window stays "
+    "a fail; levels reached pass once VIH (VIL) is reached and fail when it is not reached within the window",
+    "delay limits: delay_max_s judges the 50 % delay and the last threshold crossing, delay_min_s the 50 % "
+    "delay and the first threshold crossing",
+)
+
+
+# ---------------------------------------------------------------------------- sources, thresholds
+
+@dataclass(frozen=True)
+class Source:
+    """Where a limit or threshold comes from. ``kind``: ``"ibis"`` (``file`` basename, ``model``,
+    ``keyword`` as "[Model Spec] Vinh" or "[Model] Vinh", ``corner`` the column used, "" for a
+    [Model] scalar), ``"preset"`` (``name``, ``citation``) or ``"user"`` (``key``, e.g.
+    "limits.overshoot_v" or "thresholds.vinh_v")."""
+
+    kind: str
+    file: str = ""
+    model: str = ""
+    keyword: str = ""
+    corner: str = ""
+    name: str = ""
+    citation: str = ""
+    key: str = ""
+
+    def __post_init__(self):
+        if self.kind not in SOURCE_KINDS:
+            raise ValueError(f"source kind must be one of {', '.join(SOURCE_KINDS)}, not {self.kind!r}")
+
+    def text(self) -> str:
+        if self.kind == "ibis":
+            return (f"IBIS {self.file}, model {self.model}, {self.keyword}"
+                    + (f" ({self.corner} column)" if self.corner else ""))
+        if self.kind == "preset":
+            return f"preset {self.name}" + (f" ({self.citation})" if self.citation else "")
+        return f"user {self.key}"
+
+    def to_dict(self) -> Dict[str, str]:
+        return {**{k: v for k, v in asdict(self).items() if v}, "text": self.text()}
+
+
+@dataclass(frozen=True)
+class Thresholds:
+    """A receiver's input thresholds (V) and the source of each."""
+
+    vinl_v: float
+    vinh_v: float
+    vinl_source: Source
+    vinh_source: Source
+
+    def __post_init__(self):
+        for name in ("vinl_v", "vinh_v"):
+            x = getattr(self, name)
+            if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
+                raise ValueError(f"{name} must be a finite number, got {x!r}")
+        if not self.vinl_v < self.vinh_v:
+            raise ValueError(f"Vinl ({self.vinl_v:g} V) must be below Vinh ({self.vinh_v:g} V)")
+
+
+@dataclass(frozen=True)
+class OvershootLimits:
+    """A model's [Model Spec] overshoot limits at one corner (absolute pad voltages, V): the static
+    ones judged, the dynamic ones (D_overshoot_*) reported and not judged in 0.6."""
+
+    high_v: Optional[float] = None
+    high_source: Optional[Source] = None
+    low_v: Optional[float] = None
+    low_source: Optional[Source] = None
+    dynamic_high_v: Optional[float] = None
+    dynamic_high_source: Optional[Source] = None
+    dynamic_low_v: Optional[float] = None
+    dynamic_low_source: Optional[Source] = None
+    notes: Tuple[str, ...] = ()
+
+
+def _check_corner(corner: str) -> None:
+    if corner not in CORNERS:
+        raise ValueError(f"an IBIS corner is one of {', '.join(CORNERS)}, not {corner!r}")
+
+
+def _spec(model: "Model", name: str):
+    """The [Model Spec] entry ``name`` (keys as in the file, matched without case): (key, Corners)."""
+    for key, value in (getattr(model, "model_spec", None) or {}).items():
+        if key.lower() == name.lower():
+            return key, value
+    return None
+
+
+def _spec_value(model: "Model", file: str, name: str, corner: str,
+                notes: List[str]) -> Tuple[Optional[float], Optional[Source]]:
+    """[Model Spec] ``name`` at ``corner`` and its source; a NA min/max column takes typ (noted)."""
+    hit = _spec(model, name)
+    if hit is None:
+        return None, None
+    key, c = hit
+    value, column = getattr(c, corner), corner
+    if value is None and corner != "typ":
+        value, column = c.typ, "typ"
+        if value is not None:
+            notes.append(f"IBIS {file}, model {model.name}: [Model Spec] {key} is NA in the {corner} column: "
+                         "its typ value is used (IBIS 4.2: NA means the typical value)")
+    if value is None:
+        return None, None
+    return float(value), Source("ibis", file=file, model=model.name, keyword=f"[Model Spec] {key}",
+                                corner=column)
+
+
+def ibis_thresholds(model: "Model", *, file: str,
+                    corner: str) -> Tuple[Optional[Thresholds], Tuple[str, ...]]:
+    """(thresholds, notes) of an IBIS model at ``corner`` ("typ", "min", "max"): [Model Spec]
+    Vinl/Vinh at that column (NA -> typ, noted) where present, else the [Model] Vinl/Vinh. ``None``
+    when either is absent: the IBIS default 0.8/2.0 V is not used (D8 refinement). ``file``: the IBIS
+    file's name as cited (basename)."""
+    _check_corner(corner)
+    notes: List[str] = []
+    found: Dict[str, Tuple[float, Source]] = {}
+    for sub in ("Vinl", "Vinh"):
+        value, source = _spec_value(model, file, sub, corner, notes)
+        scalar = getattr(model, f"{sub.lower()}_v", None)
+        if value is not None:
+            if scalar is not None:
+                notes.append(f"IBIS {file}, model {model.name}: [Model Spec] {sub} overrides the [Model] "
+                             f"{sub} {scalar:g} V (IBIS 4.2 [Model Spec] usage rules)")
+            found[sub] = (value, source)
+        elif scalar is not None:
+            found[sub] = (float(scalar),
+                          Source("ibis", file=file, model=model.name, keyword=f"[Model] {sub}"))
+    hysteresis = [k for k in (getattr(model, "model_spec", None) or {}) if k.lower() in
+                  ("vinh+", "vinh-", "vinl+", "vinl-")]
+    if hysteresis:
+        notes.append(f"IBIS {file}, model {model.name}: the hysteresis thresholds {', '.join(hysteresis)} "
+                     "are not used in 0.6 (Vinl/Vinh are)")
+    missing = [sub for sub in ("Vinl", "Vinh") if sub not in found]
+    if missing:
+        notes.append(f"IBIS {file}, model {model.name}: no {' and no '.join(missing)} ([Model] or "
+                     "[Model Spec]): the model gives no thresholds; the IBIS default 0.8/2.0 V is not "
+                     "manufacturer data and is not used (D8 refinement)")
+        return None, tuple(notes)
+    (vl, sl), (vh, sh) = found["Vinl"], found["Vinh"]
+    return Thresholds(vinl_v=vl, vinh_v=vh, vinl_source=sl, vinh_source=sh), tuple(notes)
+
+
+def ibis_overshoot_limits(model: "Model", *, file: str, corner: str) -> Optional[OvershootLimits]:
+    """The model's [Model Spec] S_overshoot_high/low (judged) and D_overshoot_high/low (not judged
+    in 0.6) at ``corner`` (NA -> typ, noted); ``None`` when the model has none of them."""
+    _check_corner(corner)
+    notes: List[str] = []
+    got = {name: _spec_value(model, file, name, corner, notes)
+           for name in ("S_overshoot_high", "S_overshoot_low", "D_overshoot_high", "D_overshoot_low")}
+    if all(v is None for v, _ in got.values()):
+        return None
+    if got["D_overshoot_high"][0] is not None or got["D_overshoot_low"][0] is not None:
+        notes.append(f"IBIS {file}, model {model.name}: D_overshoot (dynamic overshoot) is given; it is not "
+                     "judged in 0.6")
+    return OvershootLimits(high_v=got["S_overshoot_high"][0], high_source=got["S_overshoot_high"][1],
+                           low_v=got["S_overshoot_low"][0], low_source=got["S_overshoot_low"][1],
+                           dynamic_high_v=got["D_overshoot_high"][0],
+                           dynamic_high_source=got["D_overshoot_high"][1],
+                           dynamic_low_v=got["D_overshoot_low"][0],
+                           dynamic_low_source=got["D_overshoot_low"][1],
+                           notes=tuple(notes))
+
+
+def preset_thresholds(name: str, *, vinl_v: float, vinh_v: float, citation: str) -> Thresholds:
+    """Thresholds of a JESD8 preset the user chose (values and citation from the preset table,
+    ``ibis/simple.py``; this module keeps no table of its own)."""
+    if not (name and citation):
+        raise ValueError("a preset needs its name and its citation (D8: every verdict cites its source)")
+    src = Source("preset", name=name, citation=citation)
+    return Thresholds(vinl_v=vinl_v, vinh_v=vinh_v, vinl_source=src, vinh_source=src)
+
+
+def user_thresholds(*, vinl_v: float, vinh_v: float) -> Thresholds:
+    """Thresholds the user entered (a receiver's ``thresholds: {vinl_v, vinh_v}``)."""
+    return Thresholds(vinl_v=vinl_v, vinh_v=vinh_v, vinl_source=Source("user", key="thresholds.vinl_v"),
+                      vinh_source=Source("user", key="thresholds.vinh_v"))
+
+
+def resolve_thresholds(*, entered: Optional[Thresholds] = None,
+                       ibis: Optional[Thresholds] = None) -> Tuple[Optional[Thresholds], Tuple[str, ...]]:
+    """The thresholds that judge a receiver, and a note: the entered ones (a preset or the user's)
+    replace the model's IBIS Vinl/Vinh (declared, the IBIS values named); else the IBIS ones; else
+    ``None`` (not judged)."""
+    if entered is None:
+        return ibis, ()
+    if ibis is None:
+        return entered, ()
+    return entered, (f"the receiver's entered thresholds ({entered.vinh_source.text()}: Vinl "
+                     f"{entered.vinl_v:g} V, Vinh {entered.vinh_v:g} V) replace the IBIS Vinl "
+                     f"{ibis.vinl_v:g} V / Vinh {ibis.vinh_v:g} V ({ibis.vinh_source.text()})",)
+
+
+def check_limits(limits: Optional[Mapping[str, Any]]) -> Dict[str, float]:
+    """The user's channel ``limits`` checked: known keys only (:data:`LIMIT_KEYS`), finite numbers
+    >= 0, settling_band_v > 0, delay_min_s <= delay_max_s."""
+    if limits is None:
+        return {}
+    if not isinstance(limits, Mapping):
+        raise ValueError("limits must be a mapping of limit names to numbers")
+    out: Dict[str, float] = {}
+    for key, value in limits.items():
+        if key not in LIMIT_KEYS:
+            raise ValueError(f"unknown limit {key!r}: one of {', '.join(LIMIT_KEYS)}")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"limits.{key} must be a finite number, got {value!r}")
+        if value < 0 or (key == "settling_band_v" and value == 0):
+            bound = "> 0" if key == "settling_band_v" else ">= 0"
+            raise ValueError(f"limits.{key} must be {bound}, got {value!r}")
+        out[key] = float(value)
+    if "delay_min_s" in out and "delay_max_s" in out and out["delay_min_s"] > out["delay_max_s"]:
+        raise ValueError("limits.delay_min_s must not exceed limits.delay_max_s")
+    return out
+
+
+# ---------------------------------------------------------------------------- verdict entries
+
+@dataclass(frozen=True)
+class Verdict:
+    """One judged (or not judged) item of one probe and edge. The item's name carries the unit of
+    ``value`` and ``limit`` ("overshoot_v", "settling_time_s"; "vih_crossings" is a count).
+    ``limit_kind``: "max" (value must be <= limit) or "min" (>= limit). ``limit`` and ``source`` are
+    ``None`` when nothing judges the item (ranked)."""
+
+    item: str
+    probe: str
+    edge: str
+    edge_index: int
+    value: Optional[float]
+    limit: Optional[float]
+    limit_kind: str
+    source: Optional[Source]
+    verdict: str
+    reason: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"item": self.item, "probe": self.probe, "edge": self.edge, "edge_index": self.edge_index,
+                "value": self.value, "limit": self.limit, "limit_kind": self.limit_kind,
+                "source": None if self.source is None else self.source.to_dict(), "verdict": self.verdict,
+                "reason": self.reason}
+
+
+def _ok(value: float, limit: float, kind: str) -> bool:
+    return value <= limit if kind == "max" else value >= limit
+
+
+def _beyond(value: float, limit: float, kind: str, unit: str) -> str:
+    return f"{value:.4g} {unit} is {'above' if kind == 'max' else 'below'} its limit {limit:.4g} {unit}"
+
+
+class _Edge:
+    """Builds one probe and edge's entries."""
+
+    def __init__(self, probe: str, edge: str, edge_index: int, settled: bool):
+        self.base = {"probe": probe, "edge": edge, "edge_index": edge_index}
+        self.settled = settled
+        self.out: List[Verdict] = []
+
+    def add(self, item, value, limit, kind, source, verdict, reason=""):
+        self.out.append(Verdict(item=item, value=value, limit=limit, limit_kind=kind, source=source,
+                                verdict=verdict, reason=reason, **self.base))
+
+    def ranked(self, item, value, kind, key, extra=""):
+        self.add(item, value, None, kind, None, NOT_JUDGED,
+                 f"no limit set (limits.{key}): ranked, not judged" + (f"; {extra}" if extra else ""))
+
+    def judge(self, item, value, limit, kind, source, unit, *, needs_settled, missing=""):
+        """pass / fail against a limit; ``None`` value: not judged (``missing`` says why); a pass
+        that needs the edge settled is not judged when it has not."""
+        if value is None:
+            self.add(item, None, limit, kind, source, NOT_JUDGED, missing)
+        elif not _ok(value, limit, kind):
+            self.add(item, value, limit, kind, source, FAIL, _beyond(value, limit, kind, unit))
+        elif needs_settled and not self.settled:
+            self.add(item, value, limit, kind, source, NOT_JUDGED, NOT_SETTLED_REASON)
+        else:
+            self.add(item, value, limit, kind, source, PASS)
+
+
+def _user(key: str) -> Source:
+    return Source("user", key=f"limits.{key}")
+
+
+def judge_edge(m: "EdgeMeasurement", *, probe: str, edge_index: int, thresholds: Optional[Thresholds],
+               overshoot_limits: Optional[OvershootLimits] = None,
+               limits: Optional[Mapping[str, Any]] = None) -> List[Verdict]:
+    """Every verdict entry of one probe over one edge (rules: module docstring). ``m`` must have been
+    measured with the same thresholds (``vinl_v``/``vinh_v``) and, when ``limits`` has
+    settling_band_v, with that band; a mismatch is an error."""
+    lim = check_limits(limits)
+    if thresholds is not None and (m.vinl_v != thresholds.vinl_v or m.vinh_v != thresholds.vinh_v):
+        raise ValueError(f"the edge was measured with VIL/VIH {m.vinl_v}/{m.vinh_v}, not the thresholds "
+                         f"judged ({thresholds.vinl_v:g}/{thresholds.vinh_v:g} V)")
+    if "settling_band_v" in lim and m.settle_band_v != lim["settling_band_v"]:
+        raise ValueError(f"the edge was measured with a settling band of {m.settle_band_v:g} V, not "
+                         f"limits.settling_band_v {lim['settling_band_v']:g} V")
+    rising = m.edge.direction == RISING
+    e = _Edge(probe, m.edge.direction, edge_index, m.settled)
+
+    # thresholds: levels reached, multiple crossings, noise margin (D8)
+    reached = m.v_max_v if rising else m.v_min_v
+    level_kind = "min" if rising else "max"
+    if thresholds is None:
+        e.add("levels_reached_v", reached, None, level_kind, None, NOT_JUDGED, NO_THRESHOLDS_REASON)
+        e.add("vil_crossings", None, None, "max", None, NOT_JUDGED, NO_THRESHOLDS_REASON)
+        e.add("vih_crossings", None, None, "max", None, NOT_JUDGED, NO_THRESHOLDS_REASON)
+        e.add("noise_margin_v", None, None, "min", None, NOT_JUDGED, NO_THRESHOLDS_REASON)
+    else:
+        name, th, src = ("VIH", thresholds.vinh_v, thresholds.vinh_source) if rising else \
+            ("VIL", thresholds.vinl_v, thresholds.vinl_source)
+        if _ok(reached, th, level_kind):
+            e.add("levels_reached_v", reached, th, level_kind, src, PASS)
+        else:
+            e.add("levels_reached_v", reached, th, level_kind, src, FAIL,
+                  f"{name} {th:g} V not reached within the edge's window "
+                  f"({'highest' if rising else 'lowest'} {reached:.4g} V)"
+                  + ("" if m.settled else "; not settled by the window's end"))
+        for level, item, source in (("VIL", "vil_crossings", thresholds.vinl_source),
+                                    ("VIH", "vih_crossings", thresholds.vinh_source)):
+            n = len(m.crossings.get(level, ()))
+            if n > 1:
+                e.add(item, n, 1, "max", source, FAIL,
+                      f"{level} crossed {n} times in the window (no hysteresis): the receiver may see "
+                      "several edges")
+            elif not m.settled:
+                e.add(item, n, 1, "max", source, NOT_JUDGED, NOT_SETTLED_REASON)
+            else:
+                e.add(item, n, 1, "max", source, PASS)
+        nm = m.noise_margin_high_v if rising else m.noise_margin_low_v
+        e.judge("noise_margin_v", nm, 0.0, "min", src, "V", needs_settled=True,
+                missing=NOT_SETTLED_REASON if not m.settled else "no settled level")
+
+    # the model's [Model Spec] static overshoot limits (absolute pad voltages)
+    if overshoot_limits is not None:
+        ol = overshoot_limits
+        for item, value, s_v, s_src, d_v, d_src, kind, s_name, d_name in (
+                ("v_max_v", m.v_max_v, ol.high_v, ol.high_source, ol.dynamic_high_v, ol.dynamic_high_source,
+                 "max", "S_overshoot_high", "D_overshoot_high"),
+                ("v_min_v", m.v_min_v, ol.low_v, ol.low_source, ol.dynamic_low_v, ol.dynamic_low_source,
+                 "min", "S_overshoot_low", "D_overshoot_low")):
+            if s_v is None:
+                if d_v is not None:
+                    e.add(item, value, d_v, kind, d_src, NOT_JUDGED,
+                          f"{d_name} without {s_name}: dynamic overshoot is not judged in 0.6")
+                continue
+            if _ok(value, s_v, kind):
+                e.add(item, value, s_v, kind, s_src, PASS)
+            elif d_v is not None:
+                e.add(item, value, s_v, kind, s_src, NOT_JUDGED,
+                      f"{_beyond(value, s_v, kind, 'V')} ({s_name}); the model's {d_name} {d_v:g} V allows a "
+                      "time window beyond the static limit (D_overshoot_time), and dynamic overshoot is not "
+                      "judged in 0.6"
+                      + ("" if _ok(value, d_v, kind) else f"; the peak is beyond {d_name} too"))
+            else:
+                e.add(item, value, s_v, kind, s_src, FAIL, f"{_beyond(value, s_v, kind, 'V')} ({s_name})")
+
+    # the user's limits
+    for item, value in (("overshoot_v", m.overshoot_v), ("undershoot_v", m.undershoot_v)):
+        if item in lim:
+            e.judge(item, value, lim[item], "max", _user(item), "V", needs_settled=False)
+        else:
+            e.ranked(item, value, "max", item)
+
+    rb = lim.get("ringback_margin_v")
+    if thresholds is None:
+        e.add("ringback_margin_v", None, rb, "min", None if rb is None else _user("ringback_margin_v"),
+              NOT_JUDGED,
+              NO_THRESHOLDS_REASON + ("" if rb is None else "; the ringback is measured against VIH/VIL"))
+    elif rb is None:
+        e.ranked("ringback_margin_v", m.ringback_margin_v, "min", "ringback_margin_v",
+                 "" if m.ringback_state == "found" else _ringback_words(m))
+    elif m.ringback_state == "found":
+        e.judge("ringback_margin_v", m.ringback_margin_v, rb, "min", _user("ringback_margin_v"), "V",
+                needs_settled=True)
+    elif m.ringback_state == "monotonic" and m.settled:
+        e.add("ringback_margin_v", None, rb, "min", _user("ringback_margin_v"), PASS, _ringback_words(m))
+    else:
+        e.add("ringback_margin_v", None, rb, "min", _user("ringback_margin_v"), NOT_JUDGED,
+              NOT_SETTLED_REASON if m.ringback_state == "monotonic" else _ringback_words(m))
+
+    band = f"band +-{m.settle_band_v:.4g} V ({m.settle_band_from})"
+    if "settling_time_s" in lim:
+        e.judge("settling_time_s", m.settling_time_s, lim["settling_time_s"], "max", _user("settling_time_s"),
+                "s", needs_settled=True, missing=f"{NOT_SETTLED_REASON}; {band}")
+    else:
+        e.ranked("settling_time_s", m.settling_time_s, "max", "settling_time_s",
+                 band + ("" if m.settled else "; not settled"))
+
+    item, value, key = (("rise_time_s", m.rise_time_s, "rise_time_max_s") if rising
+                        else ("fall_time_s", m.fall_time_s, "fall_time_max_s"))
+    why = "; ".join(n for n in m.notes if "rise time" in n or "fall time" in n) or "not measured"
+    if key in lim:
+        e.judge(item, value, lim[key], "max", _user(key), "s", needs_settled=False, missing=why)
+    else:
+        e.ranked(item, value, "max", key, f"{m.levels_name}" + ("" if value is not None else f"; {why}"))
+    return e.out
+
+
+def _ringback_words(m: "EdgeMeasurement") -> str:
+    if m.ringback_state == "monotonic":
+        return "no ringback: monotonic after the first threshold crossing"
+    return "; ".join(n for n in m.notes if "ringback" in n) or "no ringback measured"
+
+
+def judge_delay(d: "DelayMeasurement", *, probe: str, edge_index: int, receiver_settled: bool,
+                thresholds: Optional[Thresholds] = None,
+                limits: Optional[Mapping[str, Any]] = None) -> List[Verdict]:
+    """The delay entries of one receiver over one edge: the 50 % pad-to-pad delay against
+    delay_max_s and delay_min_s; the delay to the receiver threshold, its last crossing against
+    delay_max_s (a pass needs the receiver settled, ``receiver_settled`` from its EdgeMeasurement) and
+    its first crossing against delay_min_s. Without a limit: ranked, not judged; without thresholds the
+    threshold delay is not judged (D8 refinement). ``d`` must have been measured with ``thresholds``."""
+    lim = check_limits(limits)
+    rising = d.edge.direction == RISING
+    if thresholds is not None:
+        want = thresholds.vinh_v if rising else thresholds.vinl_v
+        if d.threshold_v != want:
+            raise ValueError(f"the delay was measured to the threshold {d.threshold_v}, not the one judged "
+                             f"({want:g} V)")
+    e = _Edge(probe, d.edge.direction, edge_index, receiver_settled)
+    why = "; ".join(d.notes) or "not measured"
+    keyed = [(k, kind) for k, kind in (("delay_max_s", "max"), ("delay_min_s", "min")) if k in lim]
+    for key, kind in keyed:
+        e.judge("delay_50_s", d.delay_50_s, lim[key], kind, _user(key), "s", needs_settled=False, missing=why)
+    if not keyed:
+        e.ranked("delay_50_s", d.delay_50_s, "max", "delay_max_s", "" if d.delay_50_s is not None else why)
+
+    if thresholds is None:
+        e.add("delay_threshold_s", None, None, "max", None, NOT_JUDGED, NO_THRESHOLDS_REASON)
+        return e.out
+    for key, kind in keyed:
+        if kind == "min":
+            e.judge("delay_threshold_s", d.delay_threshold_first_s, lim[key], kind, _user(key), "s",
+                    needs_settled=False, missing=why)
+        elif d.delay_threshold_last_s is None and d.t_from_50_s is not None and receiver_settled:
+            e.add("delay_threshold_s", None, lim[key], kind, _user(key), FAIL,
+                  f"the receiver is not beyond {d.threshold_name} at the end of the settled window: {why}")
+        else:
+            e.judge("delay_threshold_s", d.delay_threshold_last_s, lim[key], kind, _user(key), "s",
+                    needs_settled=True, missing=why if receiver_settled else f"{NOT_SETTLED_REASON}; {why}")
+    if not keyed:
+        e.ranked("delay_threshold_s", d.delay_threshold_last_s, "max", "delay_max_s",
+                 "to the last threshold crossing"
+                 + ("" if d.delay_threshold_last_s is not None else f"; {why}"))
+    return e.out
+
+
+# ---------------------------------------------------------------------------- combining, ranking
+
+def _entry_text(v: Verdict) -> str:
+    what = v.reason or (f"{v.value:.4g} against {v.limit:.4g}" if v.value is not None and v.limit is not None
+                        else "")
+    src = f" [{v.source.text()}]" if v.source is not None else ""
+    return f"{v.item} at {v.probe} ({v.edge} edge {v.edge_index}){src}: {what}"
+
+
+def combine(verdicts: Sequence[Verdict]) -> Tuple[str, str]:
+    """(verdict, note) over entries, as ``coupled_noise._combine``: ``fail`` if one fails; else
+    ``not_judged`` if an entry with a limit was not judged; else ``pass`` if one passed; else
+    ``not_judged`` (nothing judged: the measurements are ranked)."""
+    failed = [v for v in verdicts if v.verdict == FAIL]
+    held = [v for v in verdicts if v.verdict == NOT_JUDGED and v.limit is not None]
+    if failed:
+        return FAIL, "Fail: " + "; ".join(_entry_text(v) for v in failed)
+    if held:
+        return NOT_JUDGED, "Not judged: " + "; ".join(_entry_text(v) for v in held)
+    if any(v.verdict == PASS for v in verdicts):
+        return PASS, "Pass: every item with a limit or threshold is within it"
+    return NOT_JUDGED, "No limits or thresholds set: nothing is judged; the measurements are ranked"
+
+
+def ranked(verdicts: Sequence[Verdict]) -> List[Verdict]:
+    """The entries nothing judges (no limit) that have a value, item by item (in first-seen order),
+    worst first: largest first for a "max" item (delay, settling, overshoot), smallest first for a
+    "min" item (margins)."""
+    items: Dict[str, List[Verdict]] = {}
+    for v in verdicts:
+        if v.verdict == NOT_JUDGED and v.limit is None and v.value is not None:
+            items.setdefault(v.item, []).append(v)
+    out: List[Verdict] = []
+    for group in items.values():
+        out += sorted(group, key=lambda v: -v.value if v.limit_kind == "max" else v.value)
+    return out
