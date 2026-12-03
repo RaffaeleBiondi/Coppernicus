@@ -645,6 +645,10 @@ class IbisIndex:
         self.models: dict[str, ModelRef] = {}
         self.packages: dict[str, PackageRef] = {}
         self.diagnostics: list[Diagnostic] = []
+        # stored matrix entries of each package model parsed so far: the file-wide budget
+        # MAX_FILE_MATRIX_ENTRIES is their sum, so it holds across single parse_package_model calls;
+        # parsing one again replaces its count, a failed parse holds none
+        self._package_entries: dict[str, int] = {}
 
     @staticmethod
     def _check_mode(on_error: str) -> None:
@@ -670,14 +674,20 @@ class IbisIndex:
                 line=ref.line,
             )
 
-    def parse_package_model(
-        self, name: str, *, on_error: str = "raise", _entries_used: list[int] | None = None
-    ) -> PackageModel:
-        """Parse one package model's pins and matrices (same ``on_error`` as ``parse_model``)."""
+    def parse_package_model(self, name: str, *, on_error: str = "raise") -> PackageModel:
+        """Parse one package model's pins and matrices (same ``on_error`` as ``parse_model``).
+        The file-wide matrix-entry budget (``MAX_FILE_MATRIX_ENTRIES``) is shared by every package
+        model of this index, whether parsed one by one or by ``parse_all``: each counts once, with
+        the entries of its latest parse."""
         self._check_mode(on_error)
         ref = self.packages[name]
+        self._package_entries.pop(name, None)
+        used = [sum(self._package_entries.values())]
+        before = used[0]
         try:
-            return _guard(_parse_package, self._src, ref, _entries_used if _entries_used is not None else [0])
+            pm = _guard(_parse_package, self._src, ref, used)
+            self._package_entries[name] = used[0] - before
+            return pm
         except IbisParseError as e:
             if on_error != "collect":
                 raise
@@ -691,13 +701,10 @@ class IbisIndex:
         does not pile them up)."""
         self._check_mode(on_error)
         out = IbisFile(self.file, self.header, self.components, self.model_selectors, {}, {}, [])
-        entries_used = [0]
         for name in self.models:
             out.models[name] = self.parse_model(name, on_error=on_error)
         for name in self.packages:
-            out.package_models[name] = self.parse_package_model(
-                name, on_error=on_error, _entries_used=entries_used
-            )
+            out.package_models[name] = self.parse_package_model(name, on_error=on_error)
         out.diagnostics = list(self.diagnostics)
         for m in out.models.values():
             out.diagnostics.extend(m.diagnostics)
@@ -1203,15 +1210,20 @@ class _PackageParser:
                 "number of pins",
             )
         if not self.sections:
-            for which, kind in (("inductance_h", "Inductance"), ("capacitance_f", "Capacitance")):
-                if getattr(pkg, which) is None:
-                    raise _err(
-                        "ibis_missing_matrix",
-                        f"[{kind} Matrix] is required (spec 7.3) and missing",
-                        self.file,
-                        pkg.line,
-                        "define package model",
-                    )
+            missing = [
+                f"[{kind} Matrix]"
+                for which, kind in (("inductance_h", "Inductance"), ("capacitance_f", "Capacitance"))
+                if getattr(pkg, which) is None
+            ]
+            if missing:
+                raise _err(
+                    "ibis_missing_matrix",
+                    f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} required (spec 7.3) "
+                    "and missing",
+                    self.file,
+                    pkg.line,
+                    "define package model",
+                )
             if pkg.resistance_ohm is None:
                 _note(
                     self.diags,
@@ -1645,15 +1657,16 @@ def _waveform(src: _Source, i: int, edge: str) -> Waveform:
         for c in (2, 3):
             v = parse_number(tok[c], file=src.file, line=line, allow_na=True, keyword=kw.name)
             cols[c, r] = np.nan if v is None else v
-    for needed in ("r_fixture_ohm", "v_fixture_v"):
-        if sub.get(needed) is None:
-            raise _err(
-                "ibis_bad_waveform",
-                f"{needed[:-2].upper()} is required (spec 6.1) and missing",
-                src.file,
-                kw.line,
-                kw.name,
-            )
+    spelled = (("r_fixture_ohm", "R_fixture"), ("v_fixture_v", "V_fixture"))  # spec 6.1 spelling
+    missing = [name for field_name, name in spelled if sub.get(field_name) is None]
+    if missing:
+        raise _err(
+            "ibis_bad_waveform",
+            f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} required (spec 6.1) and missing",
+            src.file,
+            kw.line,
+            kw.name,
+        )
     if np.any(np.diff(cols[0]) <= 0):
         raise _err(
             "ibis_bad_waveform", "waveform times are not strictly increasing", src.file, kw.line, kw.name
