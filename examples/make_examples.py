@@ -11,6 +11,7 @@ then try them:
     uv run coppernicus ac examples/pdn/pdn.coppernicus.yml --out results/pdn
     uv run coppernicus noise examples/noise/noise.coppernicus.yml --out results/noise
     uv run coppernicus tolerance examples/tolerance/tolerance.coppernicus.yml --out results/tolerance
+    uv run coppernicus si extract examples/si/si-relaxed.coppernicus.yml --out results/si
 
 ``demo``: one rail, three loads, a tight drop budget. ``power_chain``: a whole power tree
 (12 V input, switcher, ferrite, remote-sensed LDO, ground pins), copied from KiPI's
@@ -49,11 +50,26 @@ LOAD with a 1 A step at 1 A/µs and U1's bandwidth 100 kHz for KiPI's transient 
 shown, never judged). From one run: DC drop 27.05 mV below, accuracy 18 mV, ripple at LOAD
 7.88 / 10.57 mV, so the total is 82.94 / 58.57 mV; ``tolerance.coppernicus.yml``'s ±6 % (108 mV)
 holds with every part known, and ``tolerance-tight.coppernicus.yml``'s ±3 % (54 mV) fails.
+
+``si``: signal integrity (0.6, Tasks 1.8 and 1.9) on a synthetic board: a clock from U1.1
+through the series resistor R1 (Value 33R, a 0402 by the driver) to U2.1, 0.35 mm F.Cu tracks
+0.2 mm over a GND plane on In1.Cu (εr 4.5), the board saved as a plain KiPI snapshot
+(``si.kipi.json``: JSON, so it regenerates byte for byte). The channel CLK is entered as
+``coppernicus si propose examples/si/si.kipi.json --driver U1.1`` suggests it, with R1's value
+and the GND reference on In1.Cu confirmed. Only the extraction's accuracy is judged in 0.6 M1: the line is
+about 49.7 Ω with an estimated error of about 0.21 % on every segment, so
+``si-relaxed.coppernicus.yml`` (the default 0.5 % target) passes and ``si-tight.coppernicus.yml``
+(0.08 %, below what the extraction's mesh reaches) fails, each by more than a factor of 2.
 """
 
 from pathlib import Path
 
+from shapely.geometry import box
+
 from coppernicus.engine.synthetic import (
+    IN1,
+    F,
+    SyntheticBoard,
     ac_decap_board,
     ac_decap_project,
     coupled_noise_board,
@@ -62,6 +78,7 @@ from coppernicus.engine.synthetic import (
     power_chain_board,
     power_chain_project,
     save_snapshot,
+    si_stackup,
     write_strip_kicad_pcb,
 )
 from coppernicus.project import AcOptions, Limits, Load, Project, Rail, Source, ThermalOptions
@@ -127,6 +144,46 @@ def write_tolerance_example(folder: Path, board: bool = True) -> None:
         tolerance_project(tol_pct).save(folder / f"{name}.coppernicus.yml")
 
 
+SI_NETS = ("CLK_DRV", "CLK")               # the driver's side of R1, the line to the receiver
+SI_R_X = (4.5, 5.5)                         # R1's pads (mm): by the driver
+SI_X1 = 40.0                                # the receiver U2.1 (mm)
+
+
+def si_example_board():
+    """The SI example's board (module docstring ``si``), synthetic: U1.1 (0, 0) -> R1 -> U2.1."""
+    drv, clk = SI_NETS
+    b = SyntheticBoard("si_example", si_stackup())
+    b.square_pad("U1", "1", drv, 0.0, 0.0, 0.6, value="DRIVER")
+    for pin, net, x in (("1", drv, SI_R_X[0]), ("2", clk, SI_R_X[1])):
+        b.square_pad("R1", pin, net, x, 0.0, 0.5, value="33R", lib_id="Resistor_SMD:R_0402_1005Metric")
+    b.square_pad("U2", "1", clk, SI_X1, 0.0, 0.6, value="RECEIVER")
+    b.track(drv, F, 0.35, (0.0, 0.0), (SI_R_X[0], 0.0))
+    b.track(clk, F, 0.35, (SI_R_X[1], 0.0), (SI_X1, 0.0))
+    b.zone("GND", IN1, box(-5.0, -5.0, SI_X1 + 5.0, 5.0))
+    return b.snapshot()
+
+
+def si_project(target_pct: float) -> Project:
+    """The SI example's project: the channel CLK as confirmed from ``si propose``."""
+    channel = {"name": "CLK",
+               "series_parts": {"R1": {"resistance_ohm": 33.0, "from_value": "33R", "confirmed": True}},
+               "reference_nets": {"In1.Cu": [{"net": "GND", "confirmed": True}]},
+               "driver": {"pin": "U1.1", "confirmed": True},
+               "receivers": [{"pin": "U2.1", "confirmed": True}]}
+    si = {"channels": [channel]}
+    if target_pct != 0.5:                   # the default target is not written
+        si["options"] = {"extraction_error_pct": target_pct}
+    return Project.from_dict({"board": "si.kipi.json", "si": si})
+
+
+def write_si_example(folder: Path) -> None:
+    """``si.kipi.json`` and the pair ``si-relaxed`` (passes) and ``si-tight`` (fails)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    save_snapshot(si_example_board(), folder / "si.kipi.json")
+    for name, target_pct in (("si-relaxed", 0.5), ("si-tight", 0.08)):
+        si_project(target_pct).save(folder / f"{name}.coppernicus.yml")
+
+
 def main(board: bool = True):
     HERE.mkdir(exist_ok=True)
     if board:
@@ -170,6 +227,10 @@ def main(board: bool = True):
     # Tolerance stack-up: the noise board's load U2 with every part of its stack-up known.
     write_tolerance_example(ROOT / "tolerance")
     print(f"Wrote {ROOT / 'tolerance'}")
+
+    # Signal integrity: a series-terminated clock, its extraction accuracy judged (0.6 M1).
+    write_si_example(ROOT / "si")
+    print(f"Wrote {ROOT / 'si'}")
 
 
 if __name__ == "__main__":

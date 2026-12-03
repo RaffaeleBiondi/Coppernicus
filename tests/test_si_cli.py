@@ -12,10 +12,14 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 from coppernicus import cli
 from coppernicus import signal_integrity as SI
@@ -549,3 +553,54 @@ def test_the_service_imports_no_kipi():
 def test_bare_si_command_prints_its_usage_and_exits_2(capsys):
     assert cli.main(["si"]) == 2
     assert "propose" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------- examples (Task 1.9)
+
+SI_EXAMPLES = ROOT / "examples" / "si"
+
+
+def _write_examples(folder: Path) -> None:
+    code = ("import runpy, sys; from pathlib import Path; "
+            f"m = runpy.run_path({str(ROOT / 'examples' / 'make_examples.py')!r}); "
+            "m['write_si_example'](Path(sys.argv[1]))")
+    subprocess.run([sys.executable, "-c", code, str(folder)], check=True, capture_output=True)
+
+
+def test_the_si_examples_regenerate_byte_identically(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    _write_examples(a)
+    _write_examples(b)                                             # another process
+    names = sorted(p.name for p in a.iterdir())
+    assert names == sorted(p.name for p in SI_EXAMPLES.iterdir() if p.is_file())
+    for name in names:
+        assert (a / name).read_bytes() == (b / name).read_bytes(), name
+
+        def lf(path):                         # a Windows checkout or save may use CRLF
+            return path.read_bytes().replace(b"\r\n", b"\n")
+        assert lf(a / name) == lf(SI_EXAMPLES / name), name
+
+
+@pytest.mark.parametrize("name,code,verdict", [("si-relaxed", 0, "pass"), ("si-tight", 1, "fail")])
+def test_the_si_examples_exit_as_designed(tmp_path, capsys, name, code, verdict):
+    path = SI_EXAMPLES / f"{name}.coppernicus.yml"
+    rc, out = _cli(["si", "extract", str(path), "--workers", "1", "--out", str(tmp_path), "--json"], capsys)
+    doc = json.loads(out)
+    assert (rc, doc["verdict"]) == (code, verdict)
+    target = doc["accuracy"]["extraction_target_pct"]
+    est = [s["estimate_pct"] for ch in doc["channels"] for leg in ch["legs"] for s in leg["segments"]]
+    if verdict == "pass":
+        assert max(est) * 2 <= target
+    else:
+        assert min(est) >= 2 * target
+    assert not list(SI_EXAMPLES.glob("*.png")) and not list(SI_EXAMPLES.glob("*.csv"))   # nothing beside
+
+
+def test_the_si_example_board_proposes_its_channel():
+    board = Project.load(SI_EXAMPLES / "si-relaxed.coppernicus.yml").board_path()
+    doc = service.si_propose_channel(board, driver="U1.1")
+    assert doc["nets"] == ["CLK_DRV", "CLK"] and not doc["blocked"] and not doc["ambiguous"]
+    saved = yaml.safe_load((SI_EXAMPLES / "si-relaxed.coppernicus.yml").read_text(encoding="utf-8"))
+    entry = saved["si"]["channels"][0]
+    assert entry["series_parts"]["R1"]["resistance_ohm"] == doc["series_parts"][0]["resistance_ohm"]
+    assert math.isclose(doc["references"][1]["nets"][0]["overlap_length_mm"], 39.0, rel_tol=1e-9)
