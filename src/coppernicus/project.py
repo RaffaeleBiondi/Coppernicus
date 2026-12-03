@@ -36,7 +36,7 @@ The tolerance stack-up (Task 11) adds a load's tolerances (``tol_pct``, ``dc_tol
 adds, full band or 20 MHz), each omitted while unset or at its default.
 
 Signal integrity (SI, Task 1.7; design spec A4, D7, D15) adds one ``si:`` block, omitted while
-empty, with four optional parts, each strict (an unknown key is an error naming it) and saved
+empty, with five optional parts, each strict (an unknown key is an error naming it) and saved
 without the keys at their default:
 
 * ``materials``: overrides of the board's stackup values (dielectrics between two copper
@@ -51,7 +51,10 @@ without the keys at their default:
   nets, one driver and the receivers; part values, reference nets, the driver and the
   receivers carry ``confirmed`` (D7, A9: nothing unconfirmed is used; the nets a user lists
   and the models are the user's own entries);
-* ``options``: the extraction and waveform error targets and the window.
+* ``stackup_variants``: named sets of material overrides the stackup sweep runs next to the base
+  case (D9; Task P);
+* ``options``: the extraction and waveform error targets, the window, the copper's temperature
+  and the transient's timestep factor.
 
 The copper's ``etch: {top_width_reduction_mm_per_mm: k}`` (Task 1.8) is the trapezoid of
 ``engine.si.extract``: a track's top is narrower than its base by k times the copper thickness
@@ -62,13 +65,16 @@ A channel's ``limits`` also take ``z0_min_ohm`` and ``z0_max_ohm`` (Task 1.8's f
 apart from the waveform limits (:data:`SI_Z0_LIMIT_KEYS`): ``si extract`` judges each section's
 line impedance, with its estimated extraction error, against them; either may be given alone.
 
+Task P added what the M2 transient reads (spec A4): a channel's ``observe``, ``stimulus``,
+``limits`` (the waveform limits, :data:`SI_LIMIT_KEYS`) and ``sweep``, a receiver's
+``thresholds``, the simple driver and receiver models, a shunt part's ``rail_v``, the
+``stackup_variants`` and the options ``copper_temp_c`` and ``timestep_factor``. Not yet in it:
+crosstalk groups (0.7); the task that defines them adds them as new keys, until then an unknown
+key, refused by name.
+
 The block holds no path, so nothing in it depends on where the project or the user's library is.
-Not yet in it (0.6's M1; spec A4 sketches them): a channel's ``observe``, ``stimulus``,
-``limits`` and ``sweep``, a receiver's ``thresholds``, a simple driver model, the timestep
-factor option (the M2 transient), crosstalk groups (0.7). The tasks that define them add them
-as new keys; until then each is an unknown key, refused by name. Names (nets, parts, pins,
-layers, models) must be YAML text, and a key given twice in one mapping of the block is an error
-(:func:`check_si_duplicate_keys`).
+Names (nets, parts, pins, layers, models) must be YAML text, and a key given twice in one mapping
+of the block is an error (:func:`check_si_duplicate_keys`).
 """
 
 from __future__ import annotations
@@ -1666,8 +1672,10 @@ class SiOptions:
     """``si: options:``. The error targets are the design spec's (A3, A9): the extraction's
     estimated error at most 0.5 % (an order below the usual ±10 % controlled-impedance
     tolerance), the waveform's h vs h/2 difference at most 1 % of the swing. ``window_mm``: the
-    window around the channel's copper for its reference nets and sections; None: the largest
-    ``engine.si.stackup.default_window_mm`` (30 × h_near) over the layers of the channel."""
+    window around the channel's copper for its reference nets and sections; None: the default,
+    ``engine.si.stackup.default_window_mm`` (30 × h_near): the extraction takes each section's
+    own layer's (Task 1.5), the channel proposal the largest over the channel's layers (Task 1.3,
+    the widest window proposes more candidates)."""
     extraction_error_pct: float = 0.5
     waveform_error_pct_of_swing: float = 1.0
     window_mm: Optional[float] = None

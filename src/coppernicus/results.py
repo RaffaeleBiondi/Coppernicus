@@ -1010,7 +1010,9 @@ class SiRoute:
 
 @dataclass
 class SiSeriesPart:
-    """A series part of a channel as the user confirmed it (D7)."""
+    """A series part of a channel as the user confirmed it (D7): ``from_value``, the Value it was
+    confirmed from (the project's), and ``board_value``, the Value on the board now (the same, or
+    the channel is not extracted)."""
     ref: str
     nets: Tuple[str, str]
     pins: Tuple[str, str]
@@ -1018,6 +1020,7 @@ class SiSeriesPart:
     resistance_ohm: Optional[float] = None
     capacitance_f: Optional[float] = None
     inductance_h: Optional[float] = None
+    board_value: str = ""
 
 
 @dataclass

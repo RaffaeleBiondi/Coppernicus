@@ -44,8 +44,9 @@ ambiguous), 2 on an error. ``si extract`` judges each section's Z0, with its est
 error, against the channel's ``limits: {z0_min_ohm, z0_max_ohm}``: 0 every judged section inside
 them (or no Z0 limit set: nothing judged), 1 a section's band outside them, 3 a section with a
 limit not judged (across a limit, no reference, no reliable estimate...), 2 on an error, a blocked
-channel included (an unconfirmed reference net or series value: that channel is not extracted, the
-others are; with ``--json`` the full document is printed, each blocked channel's entry carrying
+channel included (an unconfirmed reference net or series value, a series value whose board Value
+changed since it was confirmed, an engine error while it was solved: that channel is not extracted,
+the others are; with ``--json`` the full document is printed, each blocked channel's entry carrying
 its error); precedence 2, 1, 3, 0. Short stretches are listed, never judged; the extraction's
 accuracy is reported, never a fail. It meshes with the rust mesher only (no ``--mesher``).
 
@@ -72,6 +73,13 @@ MESHER_HELP = ("the mesher: rust (the default) or triangle (KiPI's own); wins ov
 EXIT_CODES = ("exit codes: 0 no limit exceeded (or none set), 1 a limit exceeded, 3 a limit that "
               "was set could not judge something (listed as NOT JUDGED), 2 an error; "
               "precedence 2, 1, 3, 0")
+# ``si extract`` (Task 1.8's fix round, module docstring): Z0 judged with its estimate band against the
+# channel's limits; the extraction's accuracy is reported, never a fail.
+SI_EXTRACT_EXIT_CODES = ("exit codes: 0 every judged section's Z0 band inside the channel's limits (or no "
+                         "Z0 limit set: nothing judged), 1 a section's band outside them, 3 a section with a "
+                         "limit not judged (across a limit, no reference, no reliable estimate), 2 an error "
+                         "or a blocked channel; precedence 2, 1, 3, 0. The extraction's accuracy is "
+                         "reported, never a fail.")
 
 
 def _exit_for(doc) -> int:
@@ -1029,9 +1037,9 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--json", action="store_true",
                    help="print a JSON document on stdout (for scripts and agents)")
     q.set_defaults(func=_cmd_si_propose)
-    q = si.add_parser("extract", help="the SI channels' line constants and the accuracy of their extraction",
-                      epilog="exit codes: 0 every segment within the extraction target, 1 a segment above "
-                             "it, 3 a segment not judged, 2 an error; precedence 2, 1, 3, 0")
+    q = si.add_parser("extract", help="the SI channels' line constants, each section's Z0 judged against the "
+                                      "channel's limits, and the accuracy of their extraction",
+                      epilog=SI_EXTRACT_EXIT_CODES)
     q.add_argument("project")
     q.add_argument("--channel", action="append", metavar="NAME", help="a channel to extract (default: all)")
     q.add_argument("--out",

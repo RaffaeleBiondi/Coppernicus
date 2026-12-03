@@ -227,7 +227,8 @@ def main(board: bool = True):
     write_tolerance_example(ROOT / "tolerance")
     print(f"Wrote {ROOT / 'tolerance'}")
 
-    # Signal integrity: a series-terminated clock, its extraction accuracy judged (0.6 M1).
+    # Signal integrity: a series-terminated clock, each section's Z0 judged against the channel's
+    # limits, the extraction's accuracy reported (0.6 M1).
     write_si_example(ROOT / "si")
     print(f"Wrote {ROOT / 'si'}")
 

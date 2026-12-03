@@ -251,6 +251,12 @@ class ChannelProposal:
     assumptions: Tuple[str, ...]
     reference_window_mm: float                           # the window the references were found in
     graphs: Tuple[NetGraph, ...] = field(default=())     # each net's graph, as ``nets``
+    # (layer name, net, overlap_length_mm) of every other net's copper within the window, whatever
+    # the seed calls the net: every net's zones, and the tracks, pads and vias of the ground/power
+    # nets and of ``propose_channel``'s ``measure_nets`` (0 mm: copper in the window, but within
+    # window_mm of none of the channel's track centre-lines). For the caller's checks; the
+    # proposal's ``references`` stay the ground/power seed.
+    overlaps: Tuple[Tuple[str, str, float], ...] = ()
 
     @property
     def blocked(self) -> bool:
@@ -324,18 +330,23 @@ ASSUMPTIONS = (
 
 def propose_channel(board: Union[Board, BoardSnapshot], net: Optional[str] = None,
                     driver: Optional[str] = None,
-                    window_mm: Optional[float] = None) -> ChannelProposal:
+                    window_mm: Optional[float] = None, *,
+                    measure_nets: Sequence[str] = ()) -> ChannelProposal:
     """The channel of ``net``, or of the net of the driver pin ``driver`` ("REF.PIN", e.g. "U3.F8"),
     through its 2-pin series parts (rules: module docstring); reference nets within ``window_mm``
-    of its copper. Raises :class:`ChannelError` for a net or pin the board does not have, for both
-    or neither given, for a window that is not positive, and for a driver pin that is a series or
-    shunt part's; everything else the user must see is an issue of the proposal."""
+    of its copper. ``measure_nets``: nets whose tracks, pads and vias are measured in
+    :attr:`ChannelProposal.overlaps` too, whatever the seed calls them (the nets a channel's
+    ``reference_nets`` names); proposed or not, nothing else changes. Raises :class:`ChannelError`
+    for a net or pin the board does not have, for both or neither given, for a window that is not
+    positive, and for a driver pin that is a series or shunt part's; everything else the user must
+    see is an issue of the proposal."""
     snap = board.snapshot if isinstance(board, Board) else board
     if (net is None) == (driver is None):
         raise ChannelError("Give a net or a driver pin (REF.PIN), not both")
     if window_mm is not None and not window_mm > 0.0:
         raise ChannelError(f"The reference window must be more than 0 mm, not {window_mm!r}")
-    return _Proposer(snap).propose(net, driver, None if window_mm is None else float(window_mm))
+    return _Proposer(snap).propose(net, driver, None if window_mm is None else float(window_mm),
+                                   tuple(measure_nets))
 
 
 # ---------------------------------------------------------------------- the walk
@@ -420,7 +431,7 @@ class _Proposer:
                                         None if xy is None else float(xy[1])))
 
     def propose(self, net: Optional[str], driver: Optional[str],
-                window_mm: Optional[float]) -> ChannelProposal:
+                window_mm: Optional[float], measure_nets: Tuple[str, ...] = ()) -> ChannelProposal:
         snap = self.snap
         if driver is not None:
             ref, dot, pin = driver.partition(".")
@@ -483,12 +494,12 @@ class _Proposer:
             self._loops(g)
         if window_mm is None:
             window_mm = self._default_window(graphs)
-        references = self._references(graphs, window_mm)
+        references, overlaps = self._references(graphs, window_mm, measure_nets)
         order = {s: k for k, s in enumerate(SEVERITIES)}
         issues = tuple(sorted(self.issues, key=lambda i: order[i.severity]))
         return ChannelProposal(driver if driver is not None else start, tuple(nets), tuple(series),
                                tuple(shunt), endpoints, drv, candidates, receivers, references, issues,
-                               ASSUMPTIONS, window_mm, graphs)
+                               ASSUMPTIONS, window_mm, graphs, overlaps)
 
     def _walk(self, start: str):
         """Breadth-first from ``start`` through the series parts. Returns the nets in order, the
@@ -806,9 +817,11 @@ class _Proposer:
             raise ChannelError("No dielectric next to any layer of the channel: give window_mm")
         return max(windows)
 
-    def _references(self, graphs: Sequence[NetGraph], window_mm: float) -> Tuple[LayerReferences, ...]:
+    def _references(self, graphs: Sequence[NetGraph], window_mm: float, measure_nets: Tuple[str, ...] = ()
+                    ) -> Tuple[Tuple[LayerReferences, ...], Tuple[Tuple[str, str, float], ...]]:
         """Per copper layer, the ground/power nets whose copper there lies within ``window_mm`` of
-        the channel's copper seen from above, the longest overlap first."""
+        the channel's copper seen from above, the longest overlap first; and the overlap of every
+        net's copper found there (:attr:`ChannelProposal.overlaps`)."""
         channel = {g.net for g in graphs}
         pieces, lines = [], []
         for g in graphs:
@@ -821,24 +834,32 @@ class _Proposer:
             pieces += [c for node in g.nodes if (c := self._node_copper(g, node.id)) is not None]
         copper = sorted(self.snap.stackup.copper, key=lambda c: c.index)
         near: Dict[Tuple[int, str], list] = {}
+        zoned: set = set()                              # (layer, net) pairs with zone copper among them
         if pieces:
             window = shapely.union_all(pieces).buffer(window_mm, quad_segs=_QUAD_SEGS)
             shapely.prepare(window)
-            for lid, net, geom in self._other_copper(channel, window.bounds):
+            for lid, net, geom, zone in self._other_copper(channel, window.bounds, measure_nets):
                 if window.intersects(geom):
                     near.setdefault((lid, net), []).append(geom)
+                    if zone:
+                        zoned.add((lid, net))
         centre = shapely.union_all(lines) if lines else None
         planes: Dict[int, List[ReferenceNet]] = {}
         others: Dict[int, set] = {}
+        name_of = {c.id: c.name for c in copper}
+        overlaps: List[Tuple[str, str, float]] = []
         for (lid, net), geoms in near.items():
-            kind = self.classes.get(net, "signal")
-            if kind not in (GROUND, POWER):
-                others.setdefault(lid, set()).add(net)
-                continue
             ref = shapely.union_all(geoms).intersection(window)
             overlap = 0.0
             if centre is not None and not ref.is_empty:
                 overlap = float(centre.intersection(ref.buffer(window_mm, quad_segs=_QUAD_SEGS)).length)
+            if lid in name_of:
+                overlaps.append((name_of[lid], net, overlap))
+            kind = self.classes.get(net, "signal")
+            if kind not in (GROUND, POWER):
+                if (lid, net) in zoned:                   # the info issue names signal zones only (not
+                    others.setdefault(lid, set()).add(net)   # a measured net's tracks, pads and vias)
+                continue
             planes.setdefault(lid, []).append(ReferenceNet(net, kind, overlap))
         if others:
             where = "; ".join(f"{', '.join(sorted(others[c.id], key=_natural))} on {c.name}"
@@ -856,17 +877,21 @@ class _Proposer:
                             f"channel's copper (seen from above) on {c.name}: no reference net proposed "
                             "there", layer_id=c.id)
             out.append(LayerReferences(c.name, c.id, tuple(refs)))
-        return tuple(out)
+        rank = {c.name: k for k, c in enumerate(copper)}
+        overlaps.sort(key=lambda t: (rank[t[0]], _natural(t[1])))
+        return tuple(out), tuple(overlaps)
 
-    def _other_copper(self, channel: set, bounds):
-        """(layer, net, copper) of every other net's zone, and of every ground/power net's track,
-        pad and via, whose box meets ``bounds`` (signal nets: zones only)."""
+    def _other_copper(self, channel: set, bounds, measure_nets: Tuple[str, ...] = ()):
+        """(layer, net, copper, from a zone) of every other net's zone, and of every ground/power
+        net's (and every ``measure_nets`` net's) track, pad and via, whose box meets ``bounds``
+        (other signal nets: zones only)."""
         x0, y0, x1, y1 = bounds
 
         def meets(b) -> bool:
             return b[0] <= x1 and b[2] >= x0 and b[1] <= y1 and b[3] >= y0
 
-        reference = {n for n, k in self.classes.items() if k in (GROUND, POWER)} - channel
+        reference = {n for n, k in self.classes.items() if k in (GROUND, POWER)} | set(measure_nets)
+        reference -= channel
         for z in self.snap.zones:
             if not z.net or z.net in channel:
                 continue
@@ -874,28 +899,28 @@ class _Proposer:
                 for q in polys:
                     geom = poly_to_shapely(q)
                     if geom is not None and not geom.is_empty and meets(geom.bounds):
-                        yield lid, z.net, geom
+                        yield lid, z.net, geom, True
         for t in self.snap.tracks:
             if t.net in reference:
                 points = [t.start, *arc_points(t.start, t.mid, t.end)] if t.is_arc else [t.start, t.end]
                 xs, ys = [q[0] for q in points], [q[1] for q in points]
                 h = t.width_mm / 2.0
                 if meets((min(xs) - h, min(ys) - h, max(xs) + h, max(ys) + h)):
-                    yield t.layer, t.net, LineString(points).buffer(h, quad_segs=_QUAD_SEGS)
+                    yield t.layer, t.net, LineString(points).buffer(h, quad_segs=_QUAD_SEGS), False
         for p in self.snap.pads:
             if p.net in reference:
                 for lid, polys in p.shapes.items():
                     for q in polys:
                         geom = poly_to_shapely(q)
                         if geom is not None and not geom.is_empty and meets(geom.bounds):
-                            yield lid, p.net, geom
+                            yield lid, p.net, geom, False
         for v in self.snap.vias:
             if v.net in reference:
                 for lid in v.layers:
                     r = v.pad_diameter(lid) / 2.0
                     x, y = v.position
                     if r > 0.0 and meets((x - r, y - r, x + r, y + r)):
-                        yield lid, v.net, Point(v.position).buffer(r, quad_segs=_QUAD_SEGS)
+                        yield lid, v.net, Point(v.position).buffer(r, quad_segs=_QUAD_SEGS), False
 
 
 # ---------------------------------------------------------------------- geometry

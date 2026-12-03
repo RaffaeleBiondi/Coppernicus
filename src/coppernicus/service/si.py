@@ -20,14 +20,20 @@ Method (owner rulings of Task 1.8 and of its fix round):
   (it blocks only itself: its entry in the document gives its code, every blocker in the message,
   and the hint) and the others run; when every channel is blocked, one error names every blocker of
   every channel and nothing runs. Blockers: an unconfirmed reference net on a copper layer the
-  channel uses (the proposal finds that net's copper there within the window of the channel's
-  copper; the message names the layer; on a layer the channel does not use it is a warning), no
-  confirmed reference at all, a series part on the channel whose value is not confirmed or not
-  entered (``si_not_confirmed``); a pin, part, net or layer the channel cannot have
-  (``si_channel_invalid``); the proposal's errors and ambiguities (broken copper, a duplicate
-  reference, a parallel path: ``si_channel_blocked``; an unparseable or bead Value is settled by the
-  confirmed value). Unconfirmed driver, receivers and shunt parts are warnings: the driver and
-  receivers only say where the routes start and end, shunt parts are not used by the extraction.
+  channel uses (the proposal measures the copper of every net ``reference_nets`` names, whatever
+  its name, within the window of the channel's copper; the message names the layer; on a layer the
+  channel does not use it is a warning), no confirmed reference at all, a series part on the
+  channel whose value is not confirmed or not entered (``si_not_confirmed``); a confirmed series
+  part whose Value on the board is no longer the one it was confirmed from, ``from_value``
+  (``si_value_changed``, both Values named; a shunt part's: a warning); a pin, part, net or layer
+  the channel cannot have, a reference net (confirmed or not) the board does not have or that is
+  one of the channel's own nets (``si_channel_invalid``); the proposal's errors and ambiguities
+  (broken copper, a duplicate reference, a parallel path: ``si_channel_blocked``; an unparseable or
+  bead Value is settled by the confirmed value). Unconfirmed driver, receivers and shunt parts are
+  warnings: the driver and receivers only say where the routes start and end, shunt parts are not
+  used by the extraction. An engine error while one channel is estimated or extracted is that
+  channel's entry (``solve_failed``, the channel named) and the others run; when no channel is
+  left, one error names each.
 * Verdicts: each section's Z0 with its estimate band against the channel's ``limits:
   {z0_min_ohm, z0_max_ohm}``; short stretches (under 0.1 mm, or flagged electrically short by the
   extractor) listed and never judged; an accuracy shortfall never a fail; without a Z0 limit nothing
@@ -45,6 +51,11 @@ Method (owner rulings of Task 1.8 and of its fix round):
   ``si.materials`` overrides; the extraction target and window are ``si.options``'
   (``extraction_error_pct``; ``window_mm``, None: Task 1.5's per-layer default); the etch is
   ``si.materials.copper.etch`` (0: rectangles).
+* Files: the output folder is created before anything is solved (a file of its name is an input
+  error); a channel's CSV and PNG are named by its name as a file name, and a name equal to an
+  earlier channel's of the project (case aside) takes the first free ``_2``, ``_3``... (a warning
+  says so), the same in a run of some of the channels.
+* ``settings.copper_thickness_mm`` (a PI what-if) is not applied to SI: a warning says so.
 * Workers (ruling 2): 1 in the packaged app whatever is asked; else the caller's count (at most
   the CPU count), else :func:`default_workers` (the CPUs but one, at most :data:`MAX_WORKERS`); a
   channel with fewer than :data:`POOL_MIN_CUTS` cuts to solve is extracted in one process. The
@@ -130,8 +141,14 @@ HINTS = {
                            "series_parts between two of its nets, reference nets and layers of the board"),
     E.SI_CHANNEL_BLOCKED: ("fix the board, or resolve the proposal's errors and ambiguities: `coppernicus si "
                            "propose BOARD --driver REF.PIN` lists them"),
+    E.SI_VALUE_CHANGED: ("confirm the part again (D7): check its value against the Value now on the board "
+                         "(`coppernicus si propose BOARD --driver REF.PIN` reads it), then set from_value to "
+                         "that Value, the value to use, and confirmed: true in series_parts"),
+    E.SOLVE_FAILED: ("check the channel's copper, stackup and reference nets (`coppernicus si propose BOARD "
+                     "--driver REF.PIN` shows them)"),
 }
-PRIORITY = (E.SI_CHANNEL_INVALID, E.SI_CHANNEL_BLOCKED, E.SI_NOT_CONFIRMED)
+PRIORITY = (E.SI_CHANNEL_INVALID, E.SI_CHANNEL_BLOCKED, E.SI_NOT_CONFIRMED, E.SI_VALUE_CHANGED,
+            E.SOLVE_FAILED)
 
 ASSUMPTIONS = (
     "Reference nets: only the channel's confirmed entries (A9); a net confirmed on any layer is reference "
@@ -148,7 +165,9 @@ ASSUMPTIONS = (
     "electrically short for edges of 100 ps and slower) or flagged electrically short by the extractor is "
     "listed with its length and estimate and never judged.",
     "Accuracy: each section's estimate against si.options.extraction_error_pct, length-weighted (the "
-    "extractor's accuracy() of each leg); reported, never a fail.",
+    "extractor's accuracy() of each leg); reported, never a fail. Its headline extraction_err_pct is the "
+    "largest estimate among the sections within or above the target only: short stretches (each listed "
+    "with its own estimate) and sections without a reliable estimate are not in it.",
 )
 
 
@@ -227,7 +246,13 @@ def si_propose_channel(board, net: Optional[str] = None, driver: Optional[str] =
     except EngineError as e:
         raise ServiceError(E.SOLVE_FAILED, f"{b.name}: {e}",
                            "the board's copper could not be walked") from None
-    doc = SI.proposal_doc(_proposal(b, p), b.name)
+    proposal = _proposal(b, p)
+    missing = _no_stackup(b, window_mm, p.reference_window_mm)
+    if missing is not None:                # after the errors, ambiguities and warnings, before the info
+        at = next((k for k, i in enumerate(proposal.issues) if i["severity"] == CH.INFO),
+                  len(proposal.issues))
+        proposal.issues.insert(at, missing)
+    doc = SI.proposal_doc(proposal, b.name)
     try:                                   # what we suggest must load as the user would paste it
         Project.from_dict({"board": b.name, "si": {"channels": [doc["project_entry"]]}})
     except ProjectError as e:
@@ -235,6 +260,27 @@ def si_propose_channel(board, net: Optional[str] = None, driver: Optional[str] =
                            "this is a bug in Coppernicus: please report it with the command you "
                            "ran") from None
     return json.loads(json.dumps(C.jsonable(doc), ensure_ascii=False, allow_nan=False))
+
+
+def _no_stackup(board, window_mm: Optional[float], used_mm: float) -> Optional[Dict[str, Any]]:
+    """The proposal's warning for a board without a stackup (no dielectric thickness and
+    epsilon_r: ``si extract`` refuses it, :func:`_stackup`): KiPI's made-up thicknesses then set the
+    default reference window; None for a board with one."""
+    try:
+        if board_si_stackup(board).dielectrics:
+            return None
+        why = "no stackup in the board file"
+    except EngineError as e:
+        why = f"the board's stackup could not be read ({e})"
+    fix = "set the stackup in KiCad (Board Setup, Physical Stackup) and save the board"
+    if window_mm is None:
+        text = (f"{why}: the reference window ({used_mm:g} mm) comes from made-up thicknesses; give "
+                f"--window-mm, or {fix}; si extract refuses this board until then")
+    else:
+        text = f"{why}: the reference window is the one given ({used_mm:g} mm); si extract refuses this " \
+               f"board until you {fix}"
+    return {"kind": "no_stackup", "severity": CH.WARNING, "message": text, "net": "", "items": [],
+            "layer": None, "x_mm": None, "y_mm": None}
 
 
 # ---------------------------------------------------------------------- the plan of a channel
@@ -344,10 +390,17 @@ def _net_legs(g: NetGraph, entry: str, exits: Sequence[str]) -> Tuple[int, Dict[
     return root, per_exit, legs
 
 
+def _listed_nets(ch: SiChannel) -> List[str]:
+    """Every net the channel's ``reference_nets`` names, confirmed or not, in the order written."""
+    refs = ch.reference_nets
+    entries = [r for v in refs.values() for r in v] if isinstance(refs, dict) else list(refs)
+    return list(dict.fromkeys(r.net for r in entries))
+
+
 def _check_references(ch: SiChannel, layer_names: Sequence[str], board_nets: set,
                       bad: Callable[[str, str], None]):
-    """The checks that need no proposal: layers of the board, a confirmed reference at all, the
-    confirmed nets on the board. Returns the confirmed reference nets."""
+    """The checks that need no proposal: layers of the board, a confirmed reference at all, every
+    net named (confirmed or not) on the board. Returns the confirmed reference nets."""
     conf = ch.confirmed_reference_nets()
     if isinstance(conf, dict):
         for layer in conf:
@@ -359,8 +412,9 @@ def _check_references(ch: SiChannel, layer_names: Sequence[str], board_nets: set
         every = set(conf)
     if not every:
         bad(E.SI_NOT_CONFIRMED, "no confirmed reference net")
-    for n in sorted(every - board_nets):
-        bad(E.SI_CHANNEL_INVALID, f"reference net {n} is not on the board")
+    for n in sorted(set(_listed_nets(ch)) - board_nets):
+        bad(E.SI_CHANNEL_INVALID, f"reference net {n}{'' if n in every else ' (not confirmed)'} is not on "
+            "the board")
     return conf
 
 
@@ -368,11 +422,14 @@ def _check_reference_use(ch: SiChannel, prop: CH.ChannelProposal, bad: Callable[
                          warnings: List[str]) -> None:
     """An unconfirmed reference net on a layer the channel uses blocks the channel, naming the
     layer; elsewhere it is a warning. A layer is used when the proposal finds that net's copper on it
-    within the window of the channel's copper (``overlap_length_mm`` > 0). In the per-layer form a
-    confirmed net is reference copper wherever it lies (Task 1.4), so a layer it is used on with no
-    confirmed entry for it there blocks too: deleting an unconfirmed entry is no way around it."""
-    overlap = {(r.layer, n.net): n.overlap_length_mm for r in prop.references for n in r.nets
-               if n.overlap_length_mm > 0}
+    within the window of the channel's copper (``overlap_length_mm`` > 0). The overlap is measured
+    for every net ``reference_nets`` names, whatever its name (``propose_channel``'s
+    ``measure_nets``; :attr:`~coppernicus.engine.si.channel.ChannelProposal.overlaps`), not only for
+    the nets the seed calls ground or power. In the per-layer form a confirmed net is reference
+    copper wherever it lies (Task 1.4), so a layer it is used on with no confirmed entry for it there
+    blocks too: deleting an unconfirmed entry is no way around it."""
+    measured = {(layer, net): mm for layer, net, mm in prop.overlaps}
+    overlap = {k: mm for k, mm in measured.items() if mm > 0}
     unconf = ch.unconfirmed_reference_nets()
     if isinstance(unconf, dict):
         pairs = [(n, layer) for layer, nets in unconf.items() for n in nets]
@@ -380,6 +437,14 @@ def _check_reference_use(ch: SiChannel, prop: CH.ChannelProposal, bad: Callable[
         pairs = []
         for n in unconf:
             pairs += [(n, lay) for lay in sorted(lay for lay, net in overlap if net == n)] or [(n, None)]
+
+    def none_there(n: str, layer: Optional[str]) -> str:
+        where = [lay for lay, net in measured if net == n and (layer is None or lay == layer)]
+        if where:                          # copper in the window, along none of the centre-lines
+            return (f"its copper on {', '.join(where)} lies within the window of the channel's copper but "
+                    "within the window of none of its track centre-lines")
+        return (f"no copper of it on {layer} within the window of the channel's copper" if layer is not None
+                else "no copper of it within the window of the channel's copper on any layer")
     for n, layer in pairs:
         used = overlap.get((layer, n))
         if used:
@@ -387,11 +452,10 @@ def _check_reference_use(ch: SiChannel, prop: CH.ChannelProposal, bad: Callable[
                 f"within its window there ({used:.4g} mm of the channel's centre-lines): confirm it on "
                 f"{layer} or take it off")
         elif layer is not None:
-            warnings.append(f"reference net {n} on {layer} is not confirmed; not used: no copper of it on "
-                            f"{layer} within the window of the channel's copper")
+            warnings.append(f"reference net {n} on {layer} is not confirmed; not used: "
+                            f"{none_there(n, layer)}")
         else:
-            warnings.append(f"reference net {n} is not confirmed; not used: no copper of it within the "
-                            "window of the channel's copper on any layer")
+            warnings.append(f"reference net {n} is not confirmed; not used: {none_there(n, None)}")
     conf = ch.confirmed_reference_nets()
     if isinstance(conf, dict):
         every = {n for nets in conf.values() for n in nets}
@@ -403,6 +467,20 @@ def _check_reference_use(ch: SiChannel, prop: CH.ChannelProposal, bad: Callable[
                     f"channel runs within its window there ({overlap[(layer, n)]:.4g} mm) and {n}, "
                     f"confirmed on {where}, is reference copper wherever it lies; add it confirmed under "
                     f"{layer}")
+
+
+def _value_changed(confirmed_from: str, board_value: str) -> bool:
+    """Whether a part confirmed from the Value ``confirmed_from`` (its ``from_value``) now has
+    another Value on the board (D7: a confirmation of one Value is not one of another). The text
+    is compared (a bead's Value never parses), spaces at the ends aside; an entry with no
+    ``from_value`` recorded has nothing to compare (a warning, :func:`_plan`)."""
+    a, b = (confirmed_from or "").strip(), (board_value or "").strip()
+    return bool(a) and a != b
+
+
+def _value_text(v) -> str:
+    units = (("resistance_ohm", "ohm"), ("capacitance_f", "F"), ("inductance_h", "H"))
+    return next((f"{k} {getattr(v, k):g}" for k, _ in units if getattr(v, k) is not None), "no value")
 
 
 def _plan(board, ch: SiChannel, window_mm: Optional[float]) -> Tuple[Optional[_Plan], List[Tuple[str, str]]]:
@@ -422,7 +500,8 @@ def _plan(board, ch: SiChannel, window_mm: Optional[float]) -> Tuple[Optional[_P
     if ch.driver is None or not ch.driver.pin:
         return None, problems
     try:
-        prop = CH.propose_channel(board, driver=ch.driver.pin, window_mm=window_mm)
+        prop = CH.propose_channel(board, driver=ch.driver.pin, window_mm=window_mm,
+                                  measure_nets=[n for n in _listed_nets(ch) if n in board_nets])
     except CH.ChannelError as e:
         bad(E.SI_CHANNEL_INVALID, f"driver {ch.driver.pin}: {e}")
         return None, problems
@@ -431,6 +510,11 @@ def _plan(board, ch: SiChannel, window_mm: Optional[float]) -> Tuple[Optional[_P
     for n in nets:
         if n not in board_nets:
             bad(E.SI_CHANNEL_INVALID, f"net {n} is not on the board")
+    own = set(nets) | set(prop.nets)               # the listed nets and the walk's
+    for n in _listed_nets(ch):
+        if n in own:
+            bad(E.SI_CHANNEL_INVALID, f"reference net {n} is one of the channel's own nets: a line is not "
+                f"its own reference; take {n} off reference_nets")
     if prop.nets[0] not in nets:
         bad(E.SI_CHANNEL_INVALID, f"the driver's net {prop.nets[0]} is not among the channel's nets")
     graphs = dict(zip(prop.nets, prop.graphs))
@@ -460,9 +544,18 @@ def _plan(board, ch: SiChannel, window_mm: Optional[float]) -> Tuple[Optional[_P
                 "and has no entry in series_parts")
         elif not v.confirmed:
             bad(E.SI_NOT_CONFIRMED, f"series part {p.ref}'s value is not confirmed")
+        elif _value_changed(v.from_value, p.from_value):
+            bad(E.SI_VALUE_CHANGED, f"series part {p.ref}'s Value on the board is now "
+                f"{p.from_value.strip() or '(empty)'}; it was confirmed from {v.from_value.strip()} "
+                f"({_value_text(v)}): check its value and confirm it again")
         else:
-            parts.append(SiSeriesPart(p.ref, tuple(p.nets), tuple(p.pins), v.from_value or p.from_value,
-                                      v.resistance_ohm, v.capacitance_f, v.inductance_h))
+            if not (v.from_value or "").strip() and (p.from_value or "").strip():
+                warnings.append(f"series part {p.ref} was confirmed with no from_value: its Value on the "
+                                f"board, {p.from_value.strip()}, is not recorded as confirmed (D7); check "
+                                f"its value ({_value_text(v)}) and add from_value: {p.from_value.strip()}")
+            parts.append(SiSeriesPart(p.ref, tuple(p.nets), tuple(p.pins), v.from_value,
+                                      v.resistance_ohm, v.capacitance_f, v.inductance_h,
+                                      board_value=p.from_value))
     issues: List[Dict[str, Any]] = []
     series_refs = {p.ref for p in on_channel}
     for i in prop.issues:
@@ -475,9 +568,15 @@ def _plan(board, ch: SiChannel, window_mm: Optional[float]) -> Tuple[Optional[_P
             bad(E.SI_CHANNEL_BLOCKED, f"{i.kind}: {i.message}")
         elif i.severity == CH.WARNING:
             warnings.append(i.message)
+    on_board = {p.ref: p for p in prop.shunt_parts + prop.series_parts}
     for ref, v in ch.shunt_parts.items():
         if not v.confirmed:
             warnings.append(f"shunt part {ref} is not confirmed (shunt parts are not used by the extraction)")
+        elif ref in on_board and _value_changed(v.from_value, on_board[ref].from_value):
+            warnings.append(f"shunt part {ref}'s Value on the board is now "
+                            f"{on_board[ref].from_value.strip() or '(empty)'}; it was confirmed from "
+                            f"{v.from_value.strip()} ({_value_text(v)}): confirm it again before a "
+                            "simulation (shunt parts are not used by the extraction)")
     if not ch.driver.confirmed:
         warnings.append(f"driver {ch.driver.pin} is not confirmed: the routes start there; confirm it "
                         "before a simulation")
@@ -620,6 +719,23 @@ def _blocked(name: str, problems: List[Tuple[str, str]]) -> Dict[str, Any]:
             "hint": " Also: ".join(HINTS[c] for c in PRIORITY if c in codes)}
 
 
+def _failed(name: str, e: Exception) -> Dict[str, Any]:
+    """A channel whose extraction (or estimate) failed in the engine: its error entry, as
+    :func:`_blocked`'s (``solve_failed``, the channel named); the other channels run."""
+    return {"name": name, "code": E.SOLVE_FAILED, "message": f"{name}: {e}", "hint": HINTS[E.SOLVE_FAILED]}
+
+
+def _none_left(path: Path, entries: Sequence[Dict[str, Any]]) -> ServiceError:
+    """The one error when no channel asked for is left (each blocked or failed): every entry's
+    message, the code the first of :data:`PRIORITY` among them, the hint covering each code."""
+    codes = {b["code"] for b in entries}
+    text = " ".join(f"{b['message'] if b['code'] == E.SOLVE_FAILED else b['name'] + ': ' + b['message']}."
+                    for b in entries)
+    return ServiceError(next(c for c in PRIORITY if c in codes),
+                        f"{path.name}: SI channel(s) not extracted. {text}",
+                        " Also: ".join(HINTS[c] for c in PRIORITY if c in codes))
+
+
 def _load(project_path, channels: Optional[Sequence[str]], session: Session):
     """The project, its board, the channels asked for (every one when None, in order), the plans
     of those that can be extracted and the blocked ones (:func:`_blocked`); when every channel is
@@ -678,18 +794,22 @@ def _estimate(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSetting
 def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, workers: Optional[int] = None,
                         session: Optional[Session] = None) -> Dict[str, Any]:
     """What :func:`si_extract` would cost, channel by channel (module docstring "estimate"); the
-    same checks first: a blocked channel is listed with its error ``{channel, error: {code, message,
-    hint}}``, and when every channel is blocked it is the same error as :func:`si_extract`'s."""
+    same checks first: a blocked channel, or one whose estimate fails in the engine, is listed with
+    its error ``{channel, error: {code, message, hint}}``, and when no channel is left it is one
+    error, as :func:`si_extract`'s."""
     session = session or Session()
     path, proj, board, names, plans, blocked = _load(project, channels, session)
     stackup, settings = _stackup(board, proj, path.name), _settings(proj)
     n, policy = _workers(workers)
-    try:
-        out = [dict(_estimate(board, p, stackup, settings, proj.si.options.window_mm, default_cache(), n),
-                    channel=p.name) for p in plans]
-    except (EngineError, ValueError) as e:
-        raise ServiceError(E.SOLVE_FAILED, f"{path.name}: {e}",
-                           "check the channel's copper and stackup") from None
+    out = []
+    for p in plans:
+        try:
+            out.append(dict(_estimate(board, p, stackup, settings, proj.si.options.window_mm, default_cache(),
+                                      n), channel=p.name))
+        except (EngineError, ValueError, RuntimeError) as e:
+            blocked.append(_failed(p.name, e))
+    if not out:
+        raise _none_left(path, blocked)
     out += [{"channel": b["name"], "error": SI.blocked_doc(b)["error"]} for b in blocked]
     rank = {name: i for i, name in enumerate(names)}
     out.sort(key=lambda e: rank[e["channel"]])
@@ -831,41 +951,52 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     """The line constants of the project's SI channels (every one, or ``channels``), as
     ``coppernicus si extract --json`` prints: ``<project>_si_summary.json`` with, per channel,
     ``<project>_<channel>_si.csv`` and ``<project>_<channel>_si_z0.png``, written into ``out_dir``
-    (default: this session's folder, never next to the board). Every channel is checked before
-    anything is solved; a blocked channel is not extracted and blocks only itself (module
-    docstring). ``said(channel, estimate)`` hears each channel's cost before it is solved;
-    ``progress(text)`` each leg; ``cancelled()`` is asked between legs. ``t_r_s``: the edge's 0-100 %
-    time for the extractor's electrically-short rule (M2 gives the driver's; None in M1)."""
+    (default: this session's folder, never next to the board), created before anything is solved.
+    Every channel is checked before anything is solved; a blocked channel is not extracted and
+    blocks only itself, and so does one whose extraction fails in the engine (module docstring).
+    ``said(channel, estimate)`` hears each channel's cost before it is solved; ``progress(text)``
+    each leg; ``cancelled()`` is asked between legs. ``t_r_s``: the edge's 0-100 % time for the
+    extractor's electrically-short rule (M2 gives the driver's; None in M1)."""
     t0 = time.perf_counter()
     session = session or Session()
     path, proj, board, names, plans, blocked = _load(project, channels, session)
     stackup, settings = _stackup(board, proj, path.name), _settings(proj)
     n, policy = _workers(workers)
     window_mm = proj.si.options.window_mm
+    folder = _out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
     cache = default_cache()
     results: List[SiChannelResult] = []
-    try:
-        for plan in plans:
+    for plan in plans:                     # an engine error is that channel's (it blocks only itself)
+        try:
             est = _estimate(board, plan, stackup, settings, window_mm, cache, n)
             if said is not None:
                 said(plan.name, est)
             results.append(_extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est,
                                     progress, cancelled, t_r_s=t_r_s,
                                     waveform_error_pct_of_swing=proj.si.options.waveform_error_pct_of_swing))
-    except meshing.MesherUnavailable as e:
-        raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
-    except (EngineError, ValueError, RuntimeError) as e:
-        raise ServiceError(E.SOLVE_FAILED, f"{path.name}: {e}",
-                           "check the channel's copper, stackup and reference nets") from None
-    folder = Path(out_dir) if out_dir else session.out_dir() / "si"
-    folder.mkdir(parents=True, exist_ok=True)
+        except meshing.MesherUnavailable as e:
+            raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
+        except (EngineError, ValueError, RuntimeError) as e:
+            blocked.append(_failed(plan.name, e))
+    if not results:
+        raise _none_left(path, blocked)
     stem = safe_file_name(path.stem)
+    bases, name_warn = _file_bases(stem, [c.name for c in proj.si.channels], {ch.name for ch in results})
     files: Dict[str, Tuple[str, str]] = {}
-    for ch in results:
-        base = f"{stem}_{safe_name(ch.name)}_si"          # the stem keeps its dots: no with_suffix
-        files[ch.name] = (SI.write_csv(ch, folder / f"{base}.csv").resolve().as_posix(),
-                          SI.write_png(ch, folder / f"{base}_z0.png").resolve().as_posix())
+    try:
+        for ch in results:
+            base = f"{stem}_{bases[ch.name]}_si"          # the stem keeps its dots: no with_suffix
+            files[ch.name] = (SI.write_csv(ch, folder / f"{base}.csv").resolve().as_posix(),
+                              SI.write_png(ch, folder / f"{base}_z0.png").resolve().as_posix())
+    except OSError as e:
+        raise _write_error(folder, e) from None
     stack_warn = [f"stackup: {w}" for w in stackup.warnings]
+    if proj.settings.copper_thickness_mm:
+        stack_warn.append("settings.copper_thickness_mm (" + ", ".join(proj.settings.copper_thickness_mm)
+                          + ") is a PI what-if, not applied to SI: the extraction uses the board's own "
+                          "copper thicknesses (an SI stackup what-if is a stackup variant, "
+                          "si.stackup_variants: M4)")
+    stack_warn += name_warn
     result = SiExtractionResult(
         channels=results, target_pct=settings.control.target_error_pct,
         settings={"workers": n, "workers_policy": policy, "window_mm": window_mm,
@@ -891,5 +1022,55 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     summary_path = folder / f"{stem}_si_summary.json"
     doc["summary_file"] = summary_path.resolve().as_posix()
     text = json.dumps(C.jsonable(doc), indent=1, ensure_ascii=False, allow_nan=False)
-    summary_path.write_text(text, encoding="utf-8")
+    try:
+        summary_path.write_text(text, encoding="utf-8")
+    except OSError as e:
+        raise _write_error(folder, e) from None
     return json.loads(text)
+
+
+def _out_folder(folder: Path) -> Path:
+    """The output folder, created (with its parents) before anything is solved; one that cannot be
+    (a file of that name, no permission) is an input error."""
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise ServiceError(E.INVALID_INPUT, f"the output folder {folder} cannot be used: "
+                           f"{e.strerror or e} (nothing was solved)",
+                           "give --out a folder (it is created when missing), not a file, where you can "
+                           "write") from None
+    return folder
+
+
+def _write_error(folder: Path, e: OSError) -> ServiceError:
+    return ServiceError(E.INVALID_INPUT, f"could not write into the output folder {folder}: "
+                        f"{e.strerror or e}", "check the folder (free space, permissions) or give another "
+                        "--out")
+
+
+def _file_bases(stem: str, project_channels: Sequence[str],
+                extracted: set) -> Tuple[Dict[str, str], List[str]]:
+    """Each channel's part of its file names (``<stem>_<part>_si.csv``, ``..._si_z0.png``), derived
+    over the project's channels in their order, so a run of some of them (``--channel``) names
+    them as a run of all does: the channel's name as a file name (``maps.safe_name``), and where
+    that equals an earlier channel's, compared without case (a case-insensitive file system holds
+    one of them), the first free ``_2``, ``_3``... that is no other channel's name; plus a warning
+    for each extracted channel so renamed."""
+    natural = {n: safe_name(n) for n in project_channels}
+    names_taken = {b.casefold() for b in natural.values()}
+    holder: Dict[str, str] = {}
+    bases: Dict[str, str] = {}
+    notes: List[str] = []
+    for n in project_channels:
+        b = natural[n]
+        if b.casefold() in holder:
+            k = 2
+            while f"{b}_{k}".casefold() in holder or f"{b}_{k}".casefold() in names_taken:
+                k += 1
+            if n in extracted:
+                notes.append(f"{n}: its files are {stem}_{b}_{k}_si.csv and {stem}_{b}_{k}_si_z0.png: its "
+                             f"name as a file name, {b}, is channel {holder[b.casefold()]}'s too")
+            b = f"{b}_{k}"
+        holder[b.casefold()] = n
+        bases[n] = b
+    return bases, notes
