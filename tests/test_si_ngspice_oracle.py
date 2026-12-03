@@ -8,9 +8,13 @@ other tasks' own circuits, imported from their test modules so they are the same
 
 * the six lattice cases of task 0.1b (``test_si_tline.CASES``: ideal step behind Rs into a 50 ohm,
   1 ns line, h = Td/20, 11·Td); swing: the source step V1;
-* two coupled lines of task 0.2: the asymmetric inhomogeneous pair (``test_si_mtl.RECIP_CASES["pair"]``,
-  always) and the FEM coupled microstrip (needs the rust mesher, as task 0.2's gate), every port in
-  50 ohm, the aggressor driven by a ramp; swing: the aggressor near end's largest |v| in the native run;
+* two coupled lines of task 0.2: its analytic homogeneous coupler (the plan's 2-line gate: ideal step,
+  every port in sqrt(Z_e·Z_o), h = Td/40; degenerate modes, so the exporter's own decomposition takes
+  an arbitrary modal basis) and its FEM coupled microstrip (needs the rust mesher, as task 0.2's gate;
+  50 ohm ports, 0.5 ns ramp), both with task 0.2's swing, the aggressor's launched swing (coordinator
+  ruling 2026-12-02); and task 0.2's asymmetric inhomogeneous pair (``RECIP_CASES["pair"]``, 50 ohm,
+  0.15 ns ramp, h = 6.1 ps not commensurate with either modal delay), whose swing is the aggressor
+  near end's largest |v| in the native run (task 0.2 defines no launched swing for it);
 * the synthetic IBIS driver of task 0.4b (``tests/data/ibis``) into each of its waveforms' fixtures at
   every corner, h = 1 ps (gate (a)'s); swing: the table's (first to last row), as gate (a).
 
@@ -32,6 +36,7 @@ import pytest
 import test_si_mtl as mtl_cases
 import test_si_tline as tline_cases
 from si_ngspice import NGSPICE, needs_ngspice, ngspice_version, read_ascii_raw, run_ngspice
+from si_refs import crosstalk
 from si_refs import ibis_truth as it
 
 from coppernicus.engine.si import transient as tr
@@ -108,32 +113,51 @@ def test_gate_lattice_cases_native_vs_ngspice(case, rs, rl):
 MTL_PAIR_RISE_S = 0.15e-9             # task 0.2's reciprocity ramp
 
 
-def mtl_case(ll, cc, length, rise, h, stop):
+def mtl_case(ll, cc, length, rise, h, stop, swing=None):
     circuit = mtl_cases.pair_circuit(ll, cc, length, Step(0.0, mtl_cases.V_S, 0.0, rise), r_ohm=50.0)
-    res = tr.simulate(circuit, step_s=h, stop_s=stop)
-    swing = float(np.max(np.abs(res.node_voltages_v["n1"])))
+    if swing is None:
+        res = tr.simulate(circuit, step_s=h, stop_s=stop)
+        swing = float(np.max(np.abs(res.node_voltages_v["n1"])))
     return compare(circuit, h, stop, circuit.probes, swing)
+
+
+@needs_ngspice
+def test_gate_analytic_coupler_native_vs_ngspice():
+    """Task 0.2's analytic homogeneous coupler (C11 100 pF/m, Cm 20 pF/m, er 4.0, 0.1 m; L = mu0 eps0
+    er C^-1), ideal 1 V step, every port in sqrt(Z_e·Z_o), h = Td/40, 10·Td; swing v_s/2."""
+    z0 = crosstalk.symmetric_pair(mtl_cases.AN_L, mtl_cases.AN_C).z0_ohm
+    circuit = mtl_cases.pair_circuit(mtl_cases.AN_L, mtl_cases.AN_C, mtl_cases.AN_LEN,
+                                     Step(0.0, mtl_cases.V_S), r_ohm=z0)
+    worst, where, net, _, _ = compare(circuit, mtl_cases.AN_H, 10 * mtl_cases.AN_TD, circuit.probes,
+                                      mtl_cases.V_S / 2)
+    print(f"\nanalytic coupler: max |native - ngspice| = {worst:.3e} of the swing (at {where})")
+    assert any("modal decomposition" in a for a in net.assumptions)
+    assert worst <= GATE_SWING
 
 
 @needs_ngspice
 def test_gate_asymmetric_pair_native_vs_ngspice():
     """Task 0.2's asymmetric, inhomogeneous pair (L11 != L22, C11 != C22), 70 mm, h = 6.1 ps (not a
-    divisor of either modal delay), 0.15 ns ramp, every port in 50 ohm, 4 ns."""
+    divisor of either modal delay), 0.15 ns ramp, every port in 50 ohm, 4 ns. Its difference is the
+    two engines' history interpolation at a step not commensurate with the modal delays: at h/4 it is
+    smaller (measured 4.6e-3 at h, 6.3e-4 at h/2, 4.9e-4 at h/4, 2.6e-4 at h/8: no floor, so no
+    decomposition error); h/4 is asserted smaller, nothing tighter."""
     ll, cc = mtl_cases.RECIP_CASES["pair"]
-    worst, where, net, _, _ = mtl_case(ll, cc, mtl_cases.RECIP_LEN, MTL_PAIR_RISE_S, mtl_cases.RECIP_H, 4e-9)
-    print(f"\nasymmetric pair: max |native - ngspice| = {worst:.3e} of the swing (at {where})")
-    assert any("modal decomposition" in a for a in net.assumptions)
-    assert worst <= GATE_SWING
+    worst, where, _, _, _ = mtl_case(ll, cc, mtl_cases.RECIP_LEN, MTL_PAIR_RISE_S, mtl_cases.RECIP_H, 4e-9)
+    finer, _, _, _, _ = mtl_case(ll, cc, mtl_cases.RECIP_LEN, MTL_PAIR_RISE_S, mtl_cases.RECIP_H / 4, 4e-9)
+    print(f"\nasymmetric pair: max |native - ngspice| = {worst:.3e} of the swing (at {where}); at h/4 "
+          f"{finer:.3e}")
+    assert worst <= GATE_SWING and finer < worst
 
 
 @needs_ngspice
 @mtl_cases.needs_rust
 def test_gate_fem_coupled_microstrip_native_vs_ngspice():
     """Task 0.2's FEM coupled microstrip (w = s = 0.3 mm, h 0.2 mm, er 4.3, 50 mm, 0.5 ns ramp, 50 ohm
-    everywhere) at its gate step, the smallest modal delay / 50."""
+    everywhere) at its gate step, the smallest modal delay / 50; swing: task 0.2's launched swing."""
     ll, cc, _ = mtl_cases.fem_matrices()
     worst, where, _, _, _ = mtl_case(ll, cc, mtl_cases.FEM_LEN, mtl_cases.FEM_RISE, mtl_cases.fem_h0()[0],
-                                     mtl_cases.FEM_STOP)
+                                     mtl_cases.FEM_STOP, swing=mtl_cases.fem_launched_swing_v())
     print(f"\nFEM coupled microstrip: max |native - ngspice| = {worst:.3e} of the swing (at {where})")
     assert worst <= GATE_SWING
 
