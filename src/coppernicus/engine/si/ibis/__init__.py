@@ -1,5 +1,6 @@
 """IBIS and .pkg reading for signal integrity: plain dataclasses (``model``) and the parser
-(``parser``). The IBIS driver built on them is a later task."""
+(``parser``). The driver and receiver elements built on them are in ``driver`` (imported from there,
+not re-exported here)."""
 
 from .model import (
     Component,
