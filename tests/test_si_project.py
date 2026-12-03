@@ -26,6 +26,7 @@ from coppernicus.project import (
     SiCopper,
     SiDielectric,
     SiDriver,
+    SiLimits,
     SiMaterials,
     SiModel,
     SiOptions,
@@ -33,7 +34,12 @@ from coppernicus.project import (
     SiProject,
     SiReceiver,
     SiReferenceNet,
+    SiSimpleDriver,
     SiSolderMask,
+    SiStackupVariant,
+    SiStimulus,
+    SiSweep,
+    SiThresholds,
     file_sha256,
     ibis_library_file,
     resolve_si_models,
@@ -78,7 +84,8 @@ def _full_si() -> SiProject:
                               "R8": SiPartValue("0", resistance_ohm=0.0, confirmed=True),
                               "FB1": SiPartValue("600R@100MHz", inductance_h=1e-6, confirmed=True),
                               "C3": SiPartValue("DNP")},
-                shunt_parts={"R9": SiPartValue("49R9", resistance_ohm=49.9, confirmed=True),
+                shunt_parts={"R9": SiPartValue("49R9", resistance_ohm=49.9, confirmed=True, rail_v=1.65),
+                             "R10": SiPartValue("0", resistance_ohm=0.0, rail_v=0.0),
                              "C5": SiPartValue("10p", capacitance_f=1e-11)},
                 reference_nets={"F.Cu": [SiReferenceNet("GND", True)],
                                 "In1.Cu": [SiReferenceNet("GND", True), SiReferenceNet("+3V3")],
@@ -86,12 +93,35 @@ def _full_si() -> SiProject:
                 driver=SiDriver("U3.F8", model="fpga", buffer="LVCMOS33_SLOW_12MA",
                                 corners=("typ", "max"), confirmed=True),
                 receivers=[SiReceiver("U9.4", c_in_f=3e-12, confirmed=True),
-                           SiReceiver("U10.2", model="adc", buffer="IN_3V3"),
-                           SiReceiver("J1.1")]),
+                           SiReceiver("U10.2", model="adc", buffer="IN_3V3",
+                                      thresholds=SiThresholds(vinl_v=0.8, vinh_v=2.0)),
+                           SiReceiver("J1.1", thresholds=SiThresholds(preset="jesd8_lvcmos33"))],
+                observe=["U9.4", "R7.1"],
+                stimulus=SiStimulus("clock", frequency_hz=2.5e7, duty=0.4, periods=3, delay_s=1e-9,
+                                    stop_s=2e-7),
+                limits=SiLimits(0.5, 0.4, 0.1, 0.1, 5e-9, 2e-9, 1e-10, 3e-9, 4e-9),
+                sweep=SiSweep(corners=("typ", "max"), series_r_ohm={"R7": [0.0, 22.0, 33.0]},
+                              buffers=["LVCMOS33_SLOW_8MA", "LVCMOS33_FAST_12MA"],
+                              c_load_f=[0.0, 5e-12])),
             SiChannel("DATA0", reference_nets=[SiReferenceNet("GND", True)],
-                      driver=SiDriver("U3.A1"), receivers=[SiReceiver("U9.5", c_in_f=0.0)]),
+                      driver=SiDriver("U3.A1", simple=SiSimpleDriver(
+                          r_out_ohm=25.0, v_high_v=3.3, edge_10_90_s=1e-9, v_low_v=0.1, c_comp_f=2e-12)),
+                      receivers=[SiReceiver("U9.5", c_in_f=0.0)],
+                      stimulus=SiStimulus("prbs", order=9, seed=5, bit_count=100, ui_s=1e-9),
+                      sweep=SiSweep(c_load_f=[1e-12])),
+            SiChannel("DATA1", driver=SiDriver("U3.A2", simple=SiSimpleDriver(10.0, 1.8, 2e-10)),
+                      stimulus=SiStimulus("step", stop_s=1e-8)),
+            SiChannel("DATA2", stimulus=SiStimulus("pulse", width_s=2e-9)),
+            SiChannel("DATA3", stimulus=SiStimulus("sequence", bits="0110", ui_s=1e-9, delay_s=5e-10)),
+            SiChannel("DATA4", stimulus=SiStimulus("pwl", times_s=[0.0, 1e-9, 2e-9],
+                                                   values_fraction=[0.0, 1.0, 0.5], stop_s=4e-9)),
         ],
-        options=SiOptions(extraction_error_pct=0.25, waveform_error_pct_of_swing=0.5, window_mm=4.0))
+        stackup_variants=[SiStackupVariant("low_k", SiMaterials(
+                              dielectrics=[SiDielectric(("F.Cu", "In1.Cu"), epsilon_r=3.8)])),
+                          SiStackupVariant("hot_copper", SiMaterials(
+                              copper=SiCopper(resistivity_ohm_m=1.8e-8)))],
+        options=SiOptions(extraction_error_pct=0.25, waveform_error_pct_of_swing=0.5, window_mm=4.0,
+                          copper_temp_c=85.0, timestep_factor=0.5))
 
 
 def _save(tmp_path: Path, si: SiProject, name="p.coppernicus.yml") -> Path:
@@ -130,7 +160,7 @@ def test_the_saved_section_reads_as_the_spec_sketch(tmp_path):
     data = yaml.safe_load(_save(tmp_path, _full_si()).read_text())
     si = data["si"]
     assert list(data)[-1] == "si"                               # appended after the PI keys
-    assert list(si) == ["materials", "models", "channels", "options"]
+    assert list(si) == ["materials", "models", "channels", "stackup_variants", "options"]
     assert si["materials"] == {
         "dielectrics": [{"between": ["F.Cu", "In1.Cu"], "epsilon_r": 4.2, "loss_tangent": 0.018,
                          "source": "laminate data sheet"},
@@ -145,7 +175,7 @@ def test_the_saved_section_reads_as_the_spec_sketch(tmp_path):
                                "package": {"model": "adc_pkg"}}
     ch = si["channels"][0]
     assert list(ch) == ["name", "nets", "series_parts", "shunt_parts", "reference_nets", "driver",
-                        "receivers"]
+                        "receivers", "observe", "stimulus", "limits", "sweep"]
     assert ch["series_parts"]["R7"] == {"resistance_ohm": 33.0, "from_value": "33R", "confirmed": True}
     assert ch["series_parts"]["R8"] == {"resistance_ohm": 0.0, "from_value": "0", "confirmed": True}
     assert ch["series_parts"]["C3"] == {"from_value": "DNP"}     # pending: no value, not confirmed
@@ -155,14 +185,19 @@ def test_the_saved_section_reads_as_the_spec_sketch(tmp_path):
                                     "B.Cu": []}
     assert ch["driver"] == {"pin": "U3.F8", "model": "fpga", "buffer": "LVCMOS33_SLOW_12MA",
                             "corners": ["typ", "max"], "confirmed": True}
-    assert ch["receivers"] == [{"pin": "U9.4", "simple": {"c_in_f": 3e-12}, "confirmed": True},
-                               {"pin": "U10.2", "model": "adc", "buffer": "IN_3V3"},
-                               {"pin": "J1.1"}]
-    assert si["channels"][1] == {"name": "DATA0", "reference_nets": [{"net": "GND", "confirmed": True}],
-                                 "driver": {"pin": "U3.A1"},
-                                 "receivers": [{"pin": "U9.5", "simple": {"c_in_f": 0.0}}]}
+    assert ch["receivers"] == [
+        {"pin": "U9.4", "simple": {"c_in_f": 3e-12}, "confirmed": True},
+        {"pin": "U10.2", "model": "adc", "buffer": "IN_3V3", "thresholds": {"vinl_v": 0.8, "vinh_v": 2.0}},
+        {"pin": "J1.1", "thresholds": "jesd8_lvcmos33"}]
+    assert si["channels"][1] == {
+        "name": "DATA0", "reference_nets": [{"net": "GND", "confirmed": True}],
+        "driver": {"pin": "U3.A1", "simple": {"r_out_ohm": 25.0, "v_high_v": 3.3, "v_low_v": 0.1,
+                                              "edge_10_90_s": 1e-9, "c_comp_f": 2e-12}},
+        "receivers": [{"pin": "U9.5", "simple": {"c_in_f": 0.0}}],
+        "stimulus": {"kind": "prbs", "order": 9, "seed": 5, "bits": 100, "ui_s": 1e-9},
+        "sweep": {"c_load_f": [1e-12]}}
     assert si["options"] == {"extraction_error_pct": 0.25, "waveform_error_pct_of_swing": 0.5,
-                             "window_mm": 4.0}
+                             "window_mm": 4.0, "copper_temp_c": 85.0, "timestep_factor": 0.5}
 
 
 def test_a_channel_written_in_json_syntax_loads(tmp_path):
@@ -229,7 +264,7 @@ UNKNOWN_KEY_CASES = {      # case: (the si block, the level the message names, t
     "pkg": ({"models": [{"name": "m", "ibis": {"library": "a.ibs", "sha256": SHA_IBS},
                          "package": {"model": "p", "pkg": {"library": "a.pkg", "sha256": SHA_PKG,
                                                            "md5": "x"}}}]}, "pkg", "md5"),
-    "channel": ({"channels": [{"name": "C", "stimulus": {"kind": "clock"}}]}, "channel", "stimulus"),
+    "channel": ({"channels": [{"name": "C", "terminations": {"kind": "clock"}}]}, "channel", "terminations"),
     "series part": ({"channels": [{"name": "C", "series_parts": {"R1": {"resistance_ohm": 1,
                                                                         "tol_pct": 1}}}]},
                     "series part", "tol_pct"),
@@ -240,8 +275,8 @@ UNKNOWN_KEY_CASES = {      # case: (the si block, the level the message names, t
     "reference net on a layer": ({"channels": [{"name": "C", "reference_nets": {
         "F.Cu": [{"net": "GND", "ok": True}]}}]}, "reference net", "ok"),
     "driver": ({"channels": [{"name": "C", "driver": {"pin": "U1.1", "slew": 1}}]}, "driver", "slew"),
-    "receiver": ({"channels": [{"name": "C", "receivers": [{"pin": "U1.1", "thresholds": "x"}]}]},
-                 "receiver", "thresholds"),
+    "receiver": ({"channels": [{"name": "C", "receivers": [{"pin": "U1.1", "slew": "x"}]}]},
+                 "receiver", "slew"),
     "simple": ({"channels": [{"name": "C", "receivers": [{"pin": "U1.1", "simple": {"c_in_pf": 3}}]}]},
                "simple", "c_in_pf"),
     "options": ({"options": {"frobnicate_pct": 2}}, "options", "frobnicate_pct"),
@@ -257,7 +292,7 @@ def test_an_unknown_key_is_an_error_naming_it(case):
 
 
 def test_an_unknown_key_names_its_owner():
-    assert "si channel C: unknown channel key stimulus" in _error(UNKNOWN_KEY_CASES["channel"][0])
+    assert "si channel C: unknown channel key terminations" in _error(UNKNOWN_KEY_CASES["channel"][0])
     assert "si channel C, series part R1: unknown series part key tol_pct" in \
         _error(UNKNOWN_KEY_CASES["series part"][0])
     assert "si model m: unknown model key file" in _error(UNKNOWN_KEY_CASES["model"][0])
@@ -269,7 +304,7 @@ def test_the_section_must_be_a_mapping():
 
 
 def test_an_unknown_key_is_reported_through_project_load(tmp_path):
-    with pytest.raises(ProjectError, match="unknown channel key stimulus"):
+    with pytest.raises(ProjectError, match="unknown channel key terminations"):
         Project.load(_write(tmp_path, UNKNOWN_KEY_CASES["channel"][0]))
 
 
@@ -380,14 +415,14 @@ def test_write_project_keeps_the_si_section(tmp_path):
 
 
 def test_write_project_refuses_an_invalid_si_section_before_writing(tmp_path):
-    path = _strip_project(tmp_path, {"channels": [{"name": "C", "stimulus": {"kind": "clock"}}]})
+    path = _strip_project(tmp_path, {"channels": [{"name": "C", "terminations": {"kind": "clock"}}]})
     before = path.read_bytes()
-    with pytest.raises(ServiceError, match="unknown channel key stimulus"):
+    with pytest.raises(ServiceError, match="unknown channel key terminations"):
         Session(out_dir=tmp_path / "out").write_project(path, settings={"max_edge_mm": 0.4},
                                                         overwrite=True)
     assert path.read_bytes() == before
     out = tmp_path / "copy.coppernicus.yml"
-    with pytest.raises(ServiceError, match="unknown channel key stimulus"):
+    with pytest.raises(ServiceError, match="unknown channel key terminations"):
         Session(out_dir=tmp_path / "out").write_project(out, from_project=path)
     assert not out.exists()
 
@@ -566,8 +601,8 @@ def test_reference_nets_are_checked(refs, words):
 
 def test_unconfirmed_items_are_listed():
     ch = _full_si().channels[0]
-    assert ch.unconfirmed() == ["series part C3", "shunt part C5", "reference net +3V3 on In1.Cu",
-                                "receiver U10.2", "receiver J1.1"]
+    assert ch.unconfirmed() == ["series part C3", "shunt part R10", "shunt part C5",
+                                "reference net +3V3 on In1.Cu", "receiver U10.2", "receiver J1.1"]
     assert SiChannel("X", driver=SiDriver("U1.1")).unconfirmed() == ["driver U1.1"]
 
 
@@ -787,3 +822,337 @@ def test_null_blocks_are_empty():
                                    "options": None}}).si
     assert si == SiProject()
     assert Project.from_dict({"si": None}).si == SiProject()
+
+
+# ---------------------------------------------------------------------- Task P: keys for the transient
+
+def _ch(**keys) -> dict:
+    return {"channels": [{"name": "C", **keys}]}
+
+
+def _loaded(block) -> SiProject:
+    return Project.from_dict({"board": "b.kicad_pcb", "si": block}).si
+
+
+def test_the_new_keys_are_written_only_when_set(tmp_path):
+    full = Project(si=_full_si()).to_dict()["si"]
+    c = full["channels"][0]
+    assert c["stimulus"] == {"kind": "clock", "frequency_hz": 2.5e7, "duty": 0.4, "periods": 3,
+                             "delay_s": 1e-9, "stop_s": 2e-7}
+    assert c["observe"] == ["U9.4", "R7.1"] and c["sweep"]["corners"] == ["typ", "max"]
+    assert c["shunt_parts"]["R10"] == {"resistance_ohm": 0.0, "from_value": "0", "rail_v": 0.0}
+    assert full["options"]["timestep_factor"] == 0.5 and full["options"]["copper_temp_c"] == 85.0
+    d1 = full["channels"][1]
+    assert d1["driver"]["simple"] == {"r_out_ohm": 25.0, "v_high_v": 3.3, "v_low_v": 0.1,
+                                      "edge_10_90_s": 1e-9, "c_comp_f": 2e-12}
+    assert d1["stimulus"] == {"kind": "prbs", "order": 9, "seed": 5, "bits": 100, "ui_s": 1e-9}
+    # defaults: duty 0.5, seed 1, delay 0, v_low 0, c_comp 0 and the options at 20 degC / 1 are omitted
+    out = Project(si=SiProject(
+        channels=[SiChannel("X", driver=SiDriver("U1.1", simple=SiSimpleDriver(10.0, 3.3, 1e-9)),
+                            stimulus=SiStimulus("clock", frequency_hz=1e6, periods=2))],
+        options=SiOptions(copper_temp_c=20.0, timestep_factor=1.0))).to_dict()["si"]
+    assert out == {"channels": [{"name": "X",
+                                 "driver": {"pin": "U1.1", "simple": {"r_out_ohm": 10.0, "v_high_v": 3.3,
+                                                                      "edge_10_90_s": 1e-9}},
+                                 "stimulus": {"kind": "clock", "frequency_hz": 1e6, "periods": 2}}]}
+    assert "si" not in Project(si=SiProject(channels=[], stackup_variants=[])).to_dict()
+
+
+def test_round_trip_of_the_new_keys_through_a_file_is_stable(tmp_path):
+    path = _save(tmp_path, _full_si())
+    first = path.read_bytes()
+    again = Project.load(path)
+    assert again.si == _full_si()
+    again.save()
+    assert path.read_bytes() == first
+    assert yaml.safe_load(first)["si"]["channels"][4]["stimulus"]["bits"] == "0110"   # a string stays one
+
+
+NEW_UNKNOWN = {
+    "stimulus": (_ch(stimulus={"kind": "clock", "frequency_hz": 1, "periods": 1, "slew": 1}),
+                 "clock stimulus", "slew"),
+    "stimulus key of another kind": (_ch(stimulus={"kind": "step", "stop_s": 1e-8, "frequency_hz": 1}),
+                                     "step stimulus", "frequency_hz"),
+    "limits": (_ch(limits={"overshoot_v": 0.5, "ringing_v": 1}), "limits", "ringing_v"),
+    "sweep": (_ch(sweep={"slew": [1]}), "sweep", "slew"),
+    "simple driver": (_ch(driver={"pin": "U1.1", "simple": {"r_out_ohm": 1, "v_high_v": 3, "edge_10_90_s": 1,
+                                                            "slew": 2}}), "simple", "slew"),
+    "thresholds": (_ch(receivers=[{"pin": "U1.1", "thresholds": {"vinl_v": 1, "vinh_v": 2, "vref": 1}}]),
+                   "thresholds", "vref"),
+    "variant": ({"stackup_variants": [{"name": "v", "thickness_mm": 1}]}, "stackup variant", "thickness_mm"),
+    "series part rail": (_ch(series_parts={"R1": {"resistance_ohm": 1, "rail_v": 3.3}}),
+                         "series part", "rail_v"),
+    "channel": (_ch(terminations=[]), "channel", "terminations"),
+}
+
+
+@pytest.mark.parametrize("case", list(NEW_UNKNOWN))
+def test_an_unknown_key_in_the_new_blocks_names_it_and_the_known_keys(case):
+    block, level, key = NEW_UNKNOWN[case]
+    message = _error(block)
+    assert f"unknown {level} key {key}" in message and "the keys:" in message
+
+
+def test_keys_are_checked_before_values_in_the_new_blocks():
+    # a bad value next to an unknown key: the unknown key is what is named
+    assert "unknown limits key bad" in _error(_ch(limits={"overshoot_v": "x", "bad": 1}))
+    assert "unknown sweep key bad" in _error(_ch(sweep={"c_load_f": "x", "bad": 1}))
+
+
+@pytest.mark.parametrize("stimulus, words", [
+    ({}, "kind must be one of"),
+    ({"kind": "chirp"}, "kind must be one of"),
+    ({"kind": "step"}, "needs stop_s"),
+    ({"kind": "pulse", "stop_s": 1e-8}, "needs width_s"),
+    ({"kind": "clock", "frequency_hz": 1e6}, "needs periods"),
+    ({"kind": "clock", "frequency_hz": 0, "periods": 1}, "frequency_hz"),
+    ({"kind": "clock", "frequency_hz": 1e6, "periods": 1, "duty": 1.0}, "duty"),
+    ({"kind": "clock", "frequency_hz": 1e6, "periods": 1.5}, "periods"),
+    ({"kind": "clock", "frequency_hz": 1e6, "periods": 0}, "periods"),
+    ({"kind": "clock", "frequency_hz": 1e6, "periods": 1, "delay_s": -1e-9}, "delay_s"),
+    ({"kind": "step", "stop_s": 1e-9, "delay_s": 2e-9}, "after delay_s"),
+    ({"kind": "sequence", "bits": 110, "ui_s": 1e-9}, "quote it"),
+    ({"kind": "sequence", "bits": "012", "ui_s": 1e-9}, "string of 0 and 1"),
+    ({"kind": "sequence", "bits": "", "ui_s": 1e-9}, "string of 0 and 1"),
+    ({"kind": "sequence", "bits": "01", "ui_s": 0}, "ui_s"),
+    ({"kind": "pwl", "times_s": [0, 1e-9], "values_fraction": [0], "stop_s": 2e-9}, "same length"),
+    ({"kind": "pwl", "times_s": [0, 0], "values_fraction": [0, 1], "stop_s": 2e-9}, "increase strictly"),
+    ({"kind": "pwl", "times_s": [0, 1e-9], "values_fraction": [0, 1.5], "stop_s": 2e-9}, "fractions"),
+    ({"kind": "pwl", "times_s": [0, 3e-9], "values_fraction": [0, 1], "stop_s": 2e-9}, "before the last"),
+    ({"kind": "prbs", "order": 8, "bits": 10, "ui_s": 1e-9}, "order must be one of 7, 9, 15"),
+    ({"kind": "prbs", "order": 9, "bits": 10, "ui_s": 1e-9, "seed": 0}, "seed must be from 1 to 511"),
+    ({"kind": "prbs", "order": 7, "bits": 10, "ui_s": 1e-9, "seed": 128}, "seed must be from 1 to 127"),
+    ({"kind": "prbs", "order": 9, "bits": 0, "ui_s": 1e-9}, "bits"),
+    ({"kind": "prbs", "order": 9, "bits": "10", "ui_s": 1e-9}, "whole number"),
+    ("clock", "mapping"),
+])
+def test_stimulus_errors_say_what_to_fix(stimulus, words):
+    message = _error(_ch(stimulus=stimulus))
+    assert "si channel C: stimulus" in message and words in message
+
+
+def test_a_sequence_may_be_written_as_a_list_of_bits():
+    st = _loaded(_ch(stimulus={"kind": "sequence", "bits": [0, 1, 1, 0], "ui_s": 1e-9})).channels[0].stimulus
+    assert st.bits == "0110"
+
+
+@pytest.mark.parametrize("limits, words", [
+    ({"overshoot_v": -0.1}, "overshoot_v"),
+    ({"settling_band_v": 0}, "settling_band_v"),
+    ({"rise_time_max_s": 0}, "rise_time_max_s"),
+    ({"delay_max_s": "fast"}, "delay_max_s"),
+    ({"delay_min_s": 3e-9, "delay_max_s": 2e-9}, "delay_min_s"),
+    ([1], "mapping"),
+])
+def test_limits_are_checked(limits, words):
+    message = _error(_ch(limits=limits))
+    assert "si channel C: limits" in message and words in message or "must be a mapping" in message
+
+
+def test_zero_limits_that_can_be_zero_are_kept():
+    lim = _loaded(_ch(limits={"overshoot_v": 0, "delay_min_s": 0})).channels[0].limits
+    assert lim.overshoot_v == 0.0 and lim.delay_min_s == 0.0 and lim.settling_band_v is None
+
+
+def test_observe_is_a_list_of_pins_each_once():
+    assert _loaded(_ch(observe=["U9.4", "R7.1"])).channels[0].observe == ["U9.4", "R7.1"]
+    assert "not REF.PIN" in _error(_ch(observe=["U9"]))
+    assert "twice" in _error(_ch(observe=["U9.4", "U9.4"]))
+    assert "list of pins" in _error(_ch(observe="U9.4"))
+
+
+@pytest.mark.parametrize("thresholds, words", [
+    ("jesd8_99", "unknown preset"),
+    ({"vinl_v": 2, "vinh_v": 1}, "below vinh_v"),
+    ({"vinl_v": 1}, "needs vinl_v and vinh_v"),
+    (3, "preset name"),
+])
+def test_thresholds_are_a_known_preset_or_two_levels(thresholds, words):
+    message = _error(_ch(receivers=[{"pin": "U1.1", "thresholds": thresholds}]))
+    assert "thresholds" in message and words in message
+
+
+def test_a_preset_error_lists_the_presets():
+    message = _error(_ch(receivers=[{"pin": "U1.1", "thresholds": "lvcmos"}]))
+    for name in ("jesd8_lvcmos33", "jesd8_25", "jesd8_18", "jesd8_15", "jesd8_12", "cmos5"):
+        assert name in message
+
+
+def test_a_receiver_takes_thresholds_with_a_simple_or_an_ibis_model():
+    r = _loaded(_ch(receivers=[{"pin": "U1.1", "simple": {"c_in_f": 1e-12}, "thresholds": "cmos5"}])
+                ).channels[0].receivers[0]
+    assert r.thresholds == SiThresholds(preset="cmos5") and r.c_in_f == 1e-12
+
+
+@pytest.mark.parametrize("simple, words", [
+    ({"v_high_v": 3.3, "edge_10_90_s": 1e-9}, "needs r_out_ohm"),
+    ({"r_out_ohm": 25, "edge_10_90_s": 1e-9}, "needs v_high_v"),
+    ({"r_out_ohm": 25, "v_high_v": 3.3}, "needs edge_10_90_s"),
+    ({"r_out_ohm": 0, "v_high_v": 3.3, "edge_10_90_s": 1e-9}, "r_out_ohm"),
+    ({"r_out_ohm": 25, "v_high_v": 3.3, "edge_10_90_s": 0}, "edge_10_90_s"),
+    ({"r_out_ohm": 25, "v_high_v": 0.0, "edge_10_90_s": 1e-9}, "above v_low_v"),
+    ({"r_out_ohm": 25, "v_high_v": 3.3, "edge_10_90_s": 1e-9, "c_comp_f": -1e-12}, "c_comp_f"),
+])
+def test_a_simple_driver_is_checked(simple, words):
+    message = _error(_ch(driver={"pin": "U1.1", "simple": simple}))
+    assert "driver U1.1: simple" in message and words in message
+
+
+def test_a_driver_with_simple_and_model_is_refused():
+    block = {"models": [{"name": "m", "ibis": {"library": "a.ibs", "sha256": SHA_IBS}}],
+             "channels": [{"name": "C", "driver": {
+                 "pin": "U1.1", "model": "m", "buffer": "B",
+                 "simple": {"r_out_ohm": 25, "v_high_v": 3.3, "edge_10_90_s": 1e-9}}}]}
+    message = _error(block)
+    assert "an IBIS model (model, buffer) or a simple one (simple), not both" in message
+
+
+def test_corners_stay_an_ibis_models_not_a_simple_drivers():
+    assert "need model and buffer" in _error(_ch(driver={
+        "pin": "U1.1", "corners": ["typ"], "simple": {"r_out_ohm": 25, "v_high_v": 3.3,
+                                                      "edge_10_90_s": 1e-9}}))
+
+
+def test_rail_v_is_a_shunt_part_key_and_zero_is_a_value():
+    parts = _loaded(_ch(shunt_parts={"R9": {"resistance_ohm": 49.9, "rail_v": 0}})).channels[0].shunt_parts
+    assert parts["R9"].rail_v == 0.0
+    assert "rail_v" in _error(_ch(shunt_parts={"R9": {"resistance_ohm": 1, "rail_v": "3v3"}}))
+
+
+def _channel_with_shunt(rail_v=None, refs=(("GND", True),)) -> SiChannel:
+    return SiChannel("C", shunt_parts={"R9": SiPartValue("49R9", resistance_ohm=49.9, confirmed=True,
+                                                         rail_v=rail_v)},
+                     reference_nets=[SiReferenceNet(n, c) for n, c in refs])
+
+
+def test_a_shunt_to_a_non_reference_net_needs_rail_v():
+    c = _channel_with_shunt()
+    with pytest.raises(ProjectError) as e:
+        c.shunt_rail_v("R9", "+3V3")
+    assert "give rail_v" in str(e.value) and "+3V3" in str(e.value) and "R9" in str(e.value)
+    assert _channel_with_shunt(rail_v=1.65).shunt_rail_v("R9", "+3V3") == 1.65
+
+
+def test_a_shunt_to_a_confirmed_reference_net_is_0_v_and_an_unconfirmed_one_is_not():
+    assert _channel_with_shunt().shunt_rail_v("R9", "GND") == 0.0
+    assert _channel_with_shunt(rail_v=0.0).shunt_rail_v("R9", "GND") == 0.0
+    with pytest.raises(ProjectError, match="gives rail_v 3.3"):
+        _channel_with_shunt(rail_v=3.3).shunt_rail_v("R9", "GND")
+    with pytest.raises(ProjectError, match="not a confirmed reference net"):
+        _channel_with_shunt(refs=(("GND", False),)).shunt_rail_v("R9", "GND")
+    layered = SiChannel("C", shunt_parts={"R9": SiPartValue(resistance_ohm=1.0)},
+                        reference_nets={"F.Cu": [SiReferenceNet("GND", True)], "B.Cu": []})
+    assert layered.shunt_rail_v("R9", "GND") == 0.0
+    with pytest.raises(ProjectError, match="not a shunt part"):
+        layered.shunt_rail_v("R1", "GND")
+
+
+@pytest.mark.parametrize("sweep, words", [
+    ({"corners": []}, "corners"),
+    ({"corners": ["slow"]}, "corners"),
+    ({"corners": ["typ", "typ"]}, "twice"),
+    ({"series_r_ohm": [0, 22]}, "maps a part reference"),
+    ({"series_r_ohm": {"R7": []}}, "non-empty list"),
+    ({"series_r_ohm": {"R7": [-1]}}, "series_r_ohm R7"),
+    ({"series_r_ohm": {"R7": [22, 22]}}, "twice"),
+    ({"series_r_ohm": {"U1.2": [22]}}, "not a part reference"),
+    ({"buffers": []}, "non-empty list"),
+    ({"buffers": ["A", "A"]}, "twice"),
+    ({"c_load_f": [-1e-12]}, "c_load_f"),
+    ({"c_load_f": "5p"}, "non-empty list"),
+])
+def test_sweeps_are_checked(sweep, words):
+    message = _error(_ch(sweep=sweep))
+    assert "si channel C: sweep" in message and words in message
+
+
+def test_a_sweep_of_a_shunt_part_or_of_a_simple_drivers_buffers_is_refused():
+    assert "a shunt part" in _error(_ch(shunt_parts={"R9": {"resistance_ohm": 1}},
+                                        sweep={"series_r_ohm": {"R9": [0]}}))
+    simple = {"pin": "U1.1", "simple": {"r_out_ohm": 25, "v_high_v": 3.3, "edge_10_90_s": 1e-9}}
+    assert "an IBIS model's" in _error(_ch(driver=simple, sweep={"buffers": ["B"]}))
+    assert "an IBIS model's" in _error(_ch(driver=simple, sweep={"corners": ["typ"]}))
+    ok = _loaded(_ch(driver=simple, sweep={"c_load_f": [0, 1e-12], "series_r_ohm": {"R7": [0]}}))
+    assert ok.channels[0].sweep.c_load_f == [0.0, 1e-12]
+
+
+def test_stackup_variants_are_named_override_sets():
+    v = _loaded({"stackup_variants": [{"name": "low_k", "dielectrics": [
+        {"between": ["F.Cu", "In1.Cu"], "epsilon_r": 3.8}], "copper": {"resistivity_ohm_m": 1.8e-8}}]}
+                ).stackup_variants
+    assert v[0].name == "low_k" and v[0].materials.dielectrics[0].epsilon_r == 3.8
+    assert v[0].materials.copper.resistivity_ohm_m == 1.8e-8
+    assert "needs a name" in _error({"stackup_variants": [{"dielectrics": []}]})
+    assert "overrides nothing" in _error({"stackup_variants": [{"name": "v"}]})
+    assert "unique" in _error({"stackup_variants": [{"name": "v", "copper": {"tempco_per_k": 0.004}},
+                                                    {"name": "v", "copper": {"tempco_per_k": 0.003}}]})
+    assert "si stackup variant v" in _error({"stackup_variants": [
+        {"name": "v", "dielectrics": [{"between": ["F.Cu", "In1.Cu"]}]}]})
+    assert "must be a list" in _error({"stackup_variants": {"name": "v"}})
+
+
+@pytest.mark.parametrize("options, words", [
+    ({"timestep_factor": 2}, "at most 1"),
+    ({"timestep_factor": 1.0001}, "can only tighten"),
+    ({"timestep_factor": 0}, "timestep_factor"),
+    ({"timestep_factor": "half"}, "timestep_factor"),
+    ({"copper_temp_c": -300}, "copper_temp_c"),
+    ({"copper_temp_c": "hot"}, "copper_temp_c"),
+])
+def test_the_new_options_are_checked(options, words):
+    message = _error({"options": options})
+    assert "si options" in message and words in message
+
+
+def test_the_options_defaults_and_a_tightened_step():
+    o = SiOptions()
+    assert o.copper_temp_c == 20.0 and o.timestep_factor == 1.0
+    assert _loaded({"options": {"timestep_factor": 0.25, "copper_temp_c": 0}}).options == SiOptions(
+        copper_temp_c=0.0, timestep_factor=0.25)
+    assert _loaded({"options": {"timestep_factor": 1}}).options.timestep_factor == 1.0
+
+
+def test_a_file_without_si_loads_unchanged(tmp_path):
+    path = tmp_path / "p.coppernicus.yml"
+    path.write_text("board: b.kicad_pcb\nrails: []\n")
+    p = Project.load(path)
+    assert p.si == SiProject() and "si" not in p.to_dict()
+
+
+def test_save_refuses_a_state_load_would_refuse_and_writes_nothing(tmp_path):
+    path = tmp_path / "p.coppernicus.yml"
+    path.write_text("board: b.kicad_pcb\nrails: []\n")
+    before = path.read_bytes()
+    bad = {
+        "negative sweep value": SiProject(channels=[SiChannel("C", sweep=SiSweep(c_load_f=[-1.0]))]),
+        "confirmed part without a value": SiProject(channels=[SiChannel(
+            "C", series_parts={"R1": SiPartValue(confirmed=True)})]),
+        "step factor above 1": SiProject(options=SiOptions(timestep_factor=2.0)),
+        "unknown preset": SiProject(channels=[SiChannel("C", receivers=[
+            SiReceiver("U1.1", thresholds=SiThresholds(preset="nope"))])]),
+        "two channels, one name": SiProject(channels=[SiChannel("C"), SiChannel("C")]),
+        "stimulus of an unknown kind": SiProject(channels=[SiChannel("C", stimulus=SiStimulus("chirp"))]),
+    }
+    for name, si in bad.items():
+        project = Project(board="b.kicad_pcb", si=si)
+        with pytest.raises(ProjectError, match="refusing to save"):
+            project.save(path)
+        assert path.read_bytes() == before, name
+    fresh = tmp_path / "new.coppernicus.yml"
+    with pytest.raises(ProjectError, match="nothing written"):
+        Project(board="b.kicad_pcb", si=bad["step factor above 1"]).save(fresh)
+    assert not fresh.exists()
+
+
+def test_a_refused_save_leaves_the_project_untouched(tmp_path):
+    project = Project(board="sub/b.kicad_pcb", si=SiProject(options=SiOptions(timestep_factor=3.0)))
+    with pytest.raises(ProjectError):
+        project.save(tmp_path / "p.coppernicus.yml")
+    assert project.board == "sub/b.kicad_pcb" and project.path is None
+
+
+def test_the_new_keys_are_strict_through_a_file(tmp_path):
+    path = _write(tmp_path, _ch(stimulus={"kind": "clock", "frequency_hz": 1e6, "periods": 2,
+                                          "frequency": 3}))
+    with pytest.raises(ProjectError, match="unknown clock stimulus key frequency "):
+        Project.load(path)

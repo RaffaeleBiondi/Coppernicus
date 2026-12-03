@@ -1309,7 +1309,7 @@ def _noise_out(project: "Project") -> Dict[str, Any]:
 # IBIS corners (IBIS 8.0 section 9: min = slow/weak, max = fast/strong); D9: every IBIS
 # simulation runs all three unless the user picks fewer.
 SI_CORNERS = ("typ", "min", "max")
-SI_KEYS = ("materials", "models", "channels", "options")
+SI_KEYS = ("materials", "models", "channels", "stackup_variants", "options")
 SI_MATERIAL_KEYS = ("dielectrics", "solder_mask", "copper")
 SI_DIELECTRIC_KEYS = ("between", "epsilon_r", "loss_tangent", "source")
 SI_MASK_KEYS = ("epsilon_r", "source")
@@ -1318,13 +1318,34 @@ SI_MODEL_KEYS = ("name", "ibis", "component", "package")
 SI_FILE_KEYS = ("library", "sha256")
 SI_PACKAGE_KEYS = ("pkg", "model")
 SI_CHANNEL_KEYS = ("name", "nets", "series_parts", "shunt_parts", "reference_nets", "driver",
-                   "receivers")
+                   "receivers", "observe", "stimulus", "limits", "sweep")
 SI_PART_VALUE_KEYS = ("resistance_ohm", "capacitance_f", "inductance_h")
 SI_PART_KEYS = (*SI_PART_VALUE_KEYS, "from_value", "confirmed")
+SI_SHUNT_PART_KEYS = (*SI_PART_KEYS, "rail_v")
 SI_REFERENCE_KEYS = ("net", "confirmed")
-SI_DRIVER_KEYS = ("pin", "model", "buffer", "corners", "confirmed")
-SI_RECEIVER_KEYS = ("pin", "model", "buffer", "simple", "confirmed")
+SI_DRIVER_KEYS = ("pin", "model", "buffer", "corners", "simple", "confirmed")
+SI_RECEIVER_KEYS = ("pin", "model", "buffer", "simple", "thresholds", "confirmed")
 SI_SIMPLE_KEYS = ("c_in_f",)
+SI_SIMPLE_DRIVER_KEYS = ("r_out_ohm", "v_high_v", "v_low_v", "edge_10_90_s", "c_comp_f")
+SI_THRESHOLD_KEYS = ("vinl_v", "vinh_v")
+# Logic-level presets a simplified receiver may name (D8; Task 2.4 reads their values from KiPI's
+# JESD8 table): the project only checks the name, so loading needs no engine.
+SI_THRESHOLD_PRESETS = ("jesd8_lvcmos33", "jesd8_25", "jesd8_18", "jesd8_15", "jesd8_12", "cmos5")
+SI_LIMIT_KEYS = ("overshoot_v", "undershoot_v", "ringback_margin_v", "settling_band_v",
+                 "settling_time_s", "delay_max_s", "delay_min_s", "rise_time_max_s", "fall_time_max_s")
+# Limits that are a band or a time span and so cannot be 0 (a zero band or time is never met).
+_SI_LIMITS_ABOVE_ZERO = ("settling_band_v", "settling_time_s", "rise_time_max_s", "fall_time_max_s")
+SI_SWEEP_KEYS = ("corners", "series_r_ohm", "buffers", "c_load_f")
+SI_VARIANT_KEYS = ("name", *SI_MATERIAL_KEYS)
+SI_STIMULUS_KINDS = {
+    "step": ("delay_s", "stop_s"),
+    "pulse": ("delay_s", "width_s", "stop_s"),
+    "clock": ("frequency_hz", "duty", "periods", "delay_s", "stop_s"),
+    "sequence": ("bits", "ui_s", "delay_s", "stop_s"),
+    "pwl": ("times_s", "values_fraction", "stop_s"),
+    "prbs": ("order", "seed", "bits", "ui_s", "delay_s", "stop_s"),
+}
+SI_PRBS_ORDERS = (7, 9, 15)
 ONE_DRIVER_HINT = "several drivers on one net arrive after 0.6"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _REFERENCE_ENTRY = "{net: NAME, confirmed: true|false}"
@@ -1412,6 +1433,7 @@ class SiPartValue:
     capacitance_f: Optional[float] = None
     inductance_h: Optional[float] = None
     confirmed: bool = False
+    rail_v: Optional[float] = None      # shunt parts only: the DC voltage of the net the part ends on
 
 
 @dataclass
@@ -1426,6 +1448,7 @@ class SiDriver:
     """The channel's one driver (D15: one per channel in 0.6): its pin "REF.PIN", its IBIS model
     (an ``si.models`` name) and buffer (a [Model] or [Model Selector] name in that file, checked
     by the consumer), both or neither, and the ``corners`` the channel is simulated at.
+    ``simple``: the alternative to model + buffer, a linear driver (saved as ``simple: {...}``).
     ``confirmed``: the user confirmed this pin as the driver (D15); the model is the user's
     entry, checked by the consumer before a simulation."""
     pin: str
@@ -1433,18 +1456,106 @@ class SiDriver:
     buffer: str = ""
     corners: Tuple[str, ...] = SI_CORNERS
     confirmed: bool = False
+    simple: Optional["SiSimpleDriver"] = None
 
 
 @dataclass
 class SiReceiver:
     """A receiver: its pin "REF.PIN" and either an IBIS model and buffer, or a simple model,
     its input capacitance ``c_in_f`` (saved as ``simple: {c_in_f}``), or neither yet.
+    ``thresholds``: the levels that judge it (a preset name or the user's Vinl and Vinh, D8).
     ``confirmed``: the user confirmed this pin as a receiver."""
     pin: str
     model: str = ""
     buffer: str = ""
     c_in_f: Optional[float] = None
     confirmed: bool = False
+    thresholds: Optional["SiThresholds"] = None
+
+
+@dataclass
+class SiSimpleDriver:
+    """A linear driver (``driver: simple:``): a Thevenin source swinging from ``v_low_v`` to
+    ``v_high_v`` with the 10-90 % edge time ``edge_10_90_s`` behind the output resistance
+    ``r_out_ohm``, with ``c_comp_f`` at the pad. An approximation (one resistance for both
+    directions); IBIS models are for the asymmetric truth."""
+    r_out_ohm: float
+    v_high_v: float
+    edge_10_90_s: float
+    v_low_v: float = 0.0
+    c_comp_f: float = 0.0
+
+
+@dataclass
+class SiThresholds:
+    """A receiver's levels: a preset name (:data:`SI_THRESHOLD_PRESETS`) or the user's own
+    ``vinl_v`` and ``vinh_v`` (volts)."""
+    preset: str = ""
+    vinl_v: Optional[float] = None
+    vinh_v: Optional[float] = None
+
+
+@dataclass
+class SiLimits:
+    """The user's limits for a channel's verdicts (D8: only against limits the user gives). All
+    optional; None is no limit. Voltages in V (``overshoot_v``, ``undershoot_v``: beyond the
+    rails; ``ringback_margin_v``: kept from the threshold; ``settling_band_v``: around the final
+    value), times in s."""
+    overshoot_v: Optional[float] = None
+    undershoot_v: Optional[float] = None
+    ringback_margin_v: Optional[float] = None
+    settling_band_v: Optional[float] = None
+    settling_time_s: Optional[float] = None
+    delay_max_s: Optional[float] = None
+    delay_min_s: Optional[float] = None
+    rise_time_max_s: Optional[float] = None
+    fall_time_max_s: Optional[float] = None
+
+
+@dataclass
+class SiStimulus:
+    """What the driver does in a transient (Task 2.3's kinds): ``kind`` one of
+    :data:`SI_STIMULUS_KINDS`, with that kind's keys only. ``values_fraction``: the pwl's levels
+    as fractions of the swing. ``bits``: a string of 0 and 1 (sequence); the prbs's ``bits`` key
+    is its length, held here as ``bit_count``. ``seed`` and ``duty`` hold their defaults when not
+    written. Times in s, ``frequency_hz`` in Hz."""
+    kind: str
+    delay_s: float = 0.0
+    stop_s: Optional[float] = None
+    width_s: Optional[float] = None
+    frequency_hz: Optional[float] = None
+    duty: float = 0.5
+    periods: Optional[int] = None
+    bits: str = ""
+    bit_count: Optional[int] = None
+    ui_s: Optional[float] = None
+    times_s: List[float] = field(default_factory=list)
+    values_fraction: List[float] = field(default_factory=list)
+    order: Optional[int] = None
+    seed: int = 1
+
+
+@dataclass
+class SiSweep:
+    """A channel's parameter sweeps (D9; the stackup sweep is ``si.stackup_variants``): IBIS
+    ``corners`` (None: the driver's), the series resistors' values ``series_r_ohm`` per part
+    reference, the driver ``buffers`` (IBIS [Model] or [Model Selector] names) and the receiver's
+    extra load ``c_load_f``."""
+    corners: Optional[Tuple[str, ...]] = None
+    series_r_ohm: Dict[str, List[float]] = field(default_factory=dict)
+    buffers: List[str] = field(default_factory=list)
+    c_load_f: List[float] = field(default_factory=list)
+
+    def is_empty(self) -> bool:
+        return self.corners is None and not (self.series_r_ohm or self.buffers or self.c_load_f)
+
+
+@dataclass
+class SiStackupVariant:
+    """A named set of material overrides the stackup sweep runs next to the base case (D9);
+    the same overrides as ``si.materials``."""
+    name: str
+    materials: SiMaterials = field(default_factory=SiMaterials)
 
 
 ReferenceNets = Union[List[SiReferenceNet], Dict[str, List[SiReferenceNet]]]
@@ -1464,6 +1575,32 @@ class SiChannel:
     reference_nets: ReferenceNets = field(default_factory=list)
     driver: Optional[SiDriver] = None
     receivers: List[SiReceiver] = field(default_factory=list)
+    observe: List[str] = field(default_factory=list)
+    stimulus: Optional[SiStimulus] = None
+    limits: SiLimits = field(default_factory=SiLimits)
+    sweep: SiSweep = field(default_factory=SiSweep)
+
+    def shunt_rail_v(self, ref: str, net: str) -> float:
+        """The DC voltage of the net the shunt part ``ref`` ends on (``net``, found from the
+        board by the caller): 0 V for a confirmed reference net of the channel, else the part's
+        ``rail_v``, which then must be given. Raises :class:`ProjectError` with a hint otherwise
+        (the transient has no supply model, so a rail's voltage is the user's entry)."""
+        part = self.shunt_parts.get(ref)
+        if part is None:
+            raise ProjectError(f"channel {self.name}: {ref} is not a shunt part of it")
+        refs = self.confirmed_reference_nets()
+        confirmed = {n for v in refs.values() for n in v} if isinstance(refs, dict) else set(refs)
+        if net in confirmed:
+            if part.rail_v not in (None, 0.0):
+                raise ProjectError(f"channel {self.name}: shunt part {ref} ends on the reference net "
+                                   f"{net} (0 V) but gives rail_v {part.rail_v:g}; remove rail_v or "
+                                   "take the net off the reference nets")
+            return 0.0
+        if part.rail_v is None:
+            raise ProjectError(f"channel {self.name}: shunt part {ref} ends on {net}, which is not a "
+                               f"confirmed reference net; give rail_v for {ref} (the DC voltage of "
+                               f"{net}, V) or confirm {net} as a reference net")
+        return part.rail_v
 
     def confirmed_reference_nets(self) -> Union[Tuple[str, ...], Dict[str, Tuple[str, ...]]]:
         """The confirmed reference nets in the shape ``engine.si.sections.channel_sections``
@@ -1510,6 +1647,11 @@ class SiOptions:
     extraction_error_pct: float = 0.5
     waveform_error_pct_of_swing: float = 1.0
     window_mm: Optional[float] = None
+    # ``copper_temp_c``: the copper's temperature for its resistivity; 20 degC is the reference
+    # temperature of the resistivity default (stackup.DEFAULTS). ``timestep_factor``: multiplies
+    # the transient's start step, so at most 1: a user can only tighten (A4).
+    copper_temp_c: float = 20.0
+    timestep_factor: float = 1.0
 
 
 @dataclass
@@ -1519,6 +1661,7 @@ class SiProject:
     models: List[SiModel] = field(default_factory=list)
     channels: List[SiChannel] = field(default_factory=list)
     options: SiOptions = field(default_factory=SiOptions)
+    stackup_variants: List[SiStackupVariant] = field(default_factory=list)
 
     def model(self, name: str) -> Optional[SiModel]:
         return next((m for m in self.models if m.name == name), None)
@@ -1745,8 +1888,7 @@ def _si_place(d: Dict[str, Any], key: str, what: str, i: int) -> str:
     return f"{what} {raw.strip()}" if isinstance(raw, str) and raw.strip() else f"{what} #{i}"
 
 
-def _si_materials_in(value: Any) -> SiMaterials:
-    owner = "si materials"
+def _si_materials_in(value: Any, owner: str = "si materials") -> SiMaterials:
     d = _si_block(value, owner, SI_MATERIAL_KEYS, "materials")
     dielectrics: List[SiDielectric] = []
     for e in _si_list(d.get("dielectrics"), f"{owner}: dielectrics",
@@ -1871,8 +2013,8 @@ def _si_driver_in(d: Any, owner: str, models: Sequence[str]) -> SiDriver:
     if isinstance(d, list) and len(d) > 1:
         raise _one_driver(owner, d)
     if not isinstance(d, dict):
-        raise ValueError(f"{owner}: driver is one mapping {{pin, model, buffer, corners, confirmed}}, "
-                         f"not {d!r}")
+        raise ValueError(f"{owner}: driver is one mapping {{pin, model, buffer | simple, corners, "
+                         f"confirmed}}, not {d!r}")
     fields = _si_end_in(d, "driver", owner, models, f"{owner}, driver")
     end = f"{owner}, driver {fields['pin']}"
     corners = SI_CORNERS
@@ -1891,7 +2033,12 @@ def _si_driver_in(d: Any, owner: str, models: Sequence[str]) -> SiDriver:
         corners = tuple(raw)
     if corners != SI_CORNERS and not fields["model"]:
         raise ValueError(f"{end}: corners are an IBIS model's: they need model and buffer")
-    return SiDriver(corners=corners, **fields)
+    simple = None
+    if d.get("simple") is not None:
+        if fields["model"]:
+            raise ValueError(f"{end}: an IBIS model (model, buffer) or a simple one (simple), not both")
+        simple = _si_simple_driver_in(d["simple"], end)
+    return SiDriver(corners=corners, simple=simple, **fields)
 
 
 def _si_receiver_in(d: Any, owner: str, models: Sequence[str], i: int) -> SiReceiver:
@@ -1908,11 +2055,13 @@ def _si_receiver_in(d: Any, owner: str, models: Sequence[str], i: int) -> SiRece
         c_in = _si_number(s["c_in_f"], f"{end}: simple c_in_f", 0.0)
         if fields["model"]:
             raise ValueError(f"{end}: an IBIS model (model, buffer) or a simple one (simple), not both")
-    return SiReceiver(c_in_f=c_in, **fields)
+    thresholds = None if d.get("thresholds") is None else _si_thresholds_in(d["thresholds"], end)
+    return SiReceiver(c_in_f=c_in, thresholds=thresholds, **fields)
 
 
 def _si_parts_in(value: Any, key: str, what: str, owner: str) -> Dict[str, SiPartValue]:
-    """``series_parts`` / ``shunt_parts``: part reference -> its value (:class:`SiPartValue`)."""
+    """``series_parts`` / ``shunt_parts``: part reference -> its value (:class:`SiPartValue`);
+    only a shunt part has ``rail_v``."""
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -1929,7 +2078,7 @@ def _si_parts_in(value: Any, key: str, what: str, owner: str) -> Dict[str, SiPar
         if not isinstance(entry, dict):
             raise ValueError(f"{part} must be a mapping {{resistance_ohm | capacitance_f | inductance_h, "
                              f"from_value, confirmed}}, not {entry!r}")
-        _nested_keys(entry, SI_PART_KEYS, what, part)
+        _nested_keys(entry, SI_SHUNT_PART_KEYS if key == "shunt_parts" else SI_PART_KEYS, what, part)
         values = {k: _si_number(entry[k], f"{part}: {k}", 0.0, k == "capacitance_f")
                   for k in SI_PART_VALUE_KEYS if entry.get(k) is not None}
         if len(values) > 1:
@@ -1939,7 +2088,9 @@ def _si_parts_in(value: Any, key: str, what: str, owner: str) -> Dict[str, SiPar
         if confirmed and not values:
             raise ValueError(f"{part}: confirmed with no value: enter {', '.join(SI_PART_VALUE_KEYS)} (D7: "
                              "the value the channel uses), or leave it unconfirmed")
-        out[ref] = SiPartValue(_si_text(entry, "from_value", part), confirmed=confirmed, **values)
+        rail = None if entry.get("rail_v") is None else _si_number(entry["rail_v"], f"{part}: rail_v")
+        out[ref] = SiPartValue(_si_text(entry, "from_value", part), confirmed=confirmed, rail_v=rail,
+                               **values)
     return out
 
 
@@ -2013,8 +2164,20 @@ def _si_channel_in(d: Any, models: Sequence[str], i: int) -> SiChannel:
     if twice:
         raise ValueError(f"{owner}: pin {', '.join(twice)} is on the channel more than once (one driver, "
                          "each receiver once)")
+    observe = [_si_pin(p, f"{owner}, observe") for p in _si_list(d.get("observe"), f"{owner}: observe",
+                                                                  "pins REF.PIN")]
+    if twice := sorted({p for p in observe if observe.count(p) > 1}):
+        raise ValueError(f"{owner}: observe lists {', '.join(twice)} twice: each pin once")
+    stimulus = None if d.get("stimulus") is None else _si_stimulus_in(d["stimulus"], owner)
+    limits = _si_limits_in(d.get("limits"), owner)
+    sweep = _si_sweep_in(d.get("sweep"), owner)
+    if driver is not None and driver.simple is not None and (sweep.buffers or sweep.corners):
+        raise ValueError(f"{owner}: sweep corners and buffers are an IBIS model's: the simple driver "
+                         "has neither (sweep series_r_ohm or c_load_f, or use model and buffer)")
+    if both := [ref for ref in sweep.series_r_ohm if ref in shunt]:
+        raise ValueError(f"{owner}: sweep series_r_ohm names {', '.join(both)}, a shunt part")
     return SiChannel(name, nets, series, shunt, _si_references_in(d.get("reference_nets"), owner),
-                     driver, receivers)
+                     driver, receivers, observe, stimulus, limits, sweep)
 
 
 def _si_options_in(value: Any) -> SiOptions:
@@ -2023,9 +2186,215 @@ def _si_options_in(value: Any) -> SiOptions:
     d = _si_block(value, owner, keys, "options")
     out: Dict[str, Any] = {}
     for key in keys:
-        if d.get(key) is not None:
-            out[key] = _si_number(d[key], f"{owner}: {key}", 0.0, True)
+        if d.get(key) is None:
+            continue
+        what = f"{owner}: {key}"
+        if key == "copper_temp_c":      # a temperature: any finite value above absolute zero
+            out[key] = _si_number(d[key], what, -273.15, True)
+        elif key == "timestep_factor":
+            x = _si_number(d[key], what, 0.0, True)
+            if x > 1.0:
+                raise ValueError(f"{what} is {x:g}: it multiplies the start step, so it is at most 1 (a "
+                                 "user can only tighten the step); use a value in (0, 1], e.g. 0.5")
+            out[key] = x
+        else:
+            out[key] = _si_number(d[key], what, 0.0, True)
     return SiOptions(**out)
+
+
+def _si_int(value: Any, what: str, low: int, high: Optional[int] = None) -> int:
+    """A whole number (not true/false, not 2.0) from ``low`` to ``high``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{what} must be a whole number, not {value!r}")
+    if value < low or (high is not None and value > high):
+        span = f"from {low} to {high}" if high is not None else f"at least {low}"
+        raise ValueError(f"{what} must be {span}, not {value!r}")
+    return value
+
+
+def _si_numbers(value: Any, what: str, low: float, above: bool, owner: str) -> List[float]:
+    """A non-empty list of distinct finite numbers (each at least ``low``, above it with ``above``)."""
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"{owner}: {what} must be a non-empty list of numbers, not {value!r}")
+    out = [_si_number(x, f"{owner}: {what}", low, above) for x in value]
+    if len(set(out)) != len(out):
+        raise ValueError(f"{owner}: {what} lists a value twice: {value!r}")
+    return out
+
+
+def _si_simple_driver_in(value: Any, end: str) -> SiSimpleDriver:
+    owner = f"{end}: simple"
+    d = _si_block(value, owner, SI_SIMPLE_DRIVER_KEYS, "simple")
+    missing = [k for k in ("r_out_ohm", "v_high_v", "edge_10_90_s") if d.get(k) is None]
+    if missing:
+        raise ValueError(f"{owner} needs {', '.join(missing)} (a linear driver: r_out_ohm, v_high_v, "
+                         "edge_10_90_s, optionally v_low_v and c_comp_f)")
+    r_out = _si_number(d["r_out_ohm"], f"{owner} r_out_ohm", 0.0, True)
+    edge = _si_number(d["edge_10_90_s"], f"{owner} edge_10_90_s", 0.0, True)
+    high = _si_number(d["v_high_v"], f"{owner} v_high_v")
+    low = 0.0 if d.get("v_low_v") is None else _si_number(d["v_low_v"], f"{owner} v_low_v")
+    if not high > low:
+        raise ValueError(f"{owner}: v_high_v ({high:g}) must be above v_low_v ({low:g})")
+    c_comp = 0.0 if d.get("c_comp_f") is None else _si_number(d["c_comp_f"], f"{owner} c_comp_f", 0.0)
+    return SiSimpleDriver(r_out, high, edge, low, c_comp)
+
+
+def _si_thresholds_in(value: Any, end: str) -> SiThresholds:
+    owner = f"{end}: thresholds"
+    if isinstance(value, str):
+        name = value.strip()
+        if name not in SI_THRESHOLD_PRESETS:
+            raise ValueError(f"{owner}: unknown preset {value!r} (the presets: "
+                             f"{', '.join(SI_THRESHOLD_PRESETS)}; or give {{vinl_v, vinh_v}})")
+        return SiThresholds(preset=name)
+    if not isinstance(value, dict):
+        raise ValueError(f"{owner} is a preset name ({', '.join(SI_THRESHOLD_PRESETS)}) or "
+                         f"{{vinl_v, vinh_v}}, not {value!r}")
+    _nested_keys(value, SI_THRESHOLD_KEYS, "thresholds", end)
+    if value.get("vinl_v") is None or value.get("vinh_v") is None:
+        raise ValueError(f"{owner} needs vinl_v and vinh_v (V), or a preset name")
+    vinl = _si_number(value["vinl_v"], f"{owner} vinl_v")
+    vinh = _si_number(value["vinh_v"], f"{owner} vinh_v")
+    if not vinl < vinh:
+        raise ValueError(f"{owner}: vinl_v ({vinl:g}) must be below vinh_v ({vinh:g})")
+    return SiThresholds(vinl_v=vinl, vinh_v=vinh)
+
+
+def _si_limits_in(value: Any, owner: str) -> SiLimits:
+    d = _si_block(value, f"{owner}: limits", SI_LIMIT_KEYS, "limits")
+    out: Dict[str, float] = {}
+    for key in SI_LIMIT_KEYS:
+        if d.get(key) is not None:
+            out[key] = _si_number(d[key], f"{owner}: limits {key}", 0.0, key in _SI_LIMITS_ABOVE_ZERO)
+    if "delay_min_s" in out and "delay_max_s" in out and out["delay_min_s"] > out["delay_max_s"]:
+        raise ValueError(f"{owner}: limits delay_min_s ({out['delay_min_s']:g}) is above delay_max_s "
+                         f"({out['delay_max_s']:g})")
+    return SiLimits(**out)
+
+
+def _si_stimulus_in(value: Any, owner: str) -> SiStimulus:
+    where = f"{owner}: stimulus"
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} is a mapping {{kind, ...}} (kinds: {', '.join(SI_STIMULUS_KINDS)}), "
+                         f"not {value!r}")
+    kind = value.get("kind")
+    if not isinstance(kind, str) or kind not in SI_STIMULUS_KINDS:
+        raise ValueError(f"{where}: kind must be one of {', '.join(SI_STIMULUS_KINDS)}, not {kind!r}")
+    keys = SI_STIMULUS_KINDS[kind]
+    _nested_keys(value, ("kind", *keys), f"{kind} stimulus", owner)
+    where = f"{where} {kind}"
+    need = {"step": ("stop_s",), "pulse": ("width_s",), "clock": ("frequency_hz", "periods"),
+            "sequence": ("bits", "ui_s"), "pwl": ("times_s", "values_fraction", "stop_s"),
+            "prbs": ("order", "bits", "ui_s")}[kind]
+    if missing := [k for k in need if value.get(k) is None]:
+        raise ValueError(f"{where} needs {', '.join(missing)} (its keys: {', '.join(keys)})")
+    out: Dict[str, Any] = {"kind": kind}
+    for key in ("delay_s", "stop_s", "width_s", "frequency_hz", "ui_s"):
+        if key in keys and value.get(key) is not None:
+            out[key] = _si_number(value[key], f"{where}: {key}", 0.0, key != "delay_s")
+    if "duty" in keys and value.get("duty") is not None:
+        duty = _si_number(value["duty"], f"{where}: duty")
+        if not 0.0 < duty < 1.0:
+            raise ValueError(f"{where}: duty must be between 0 and 1 (exclusive), not {value['duty']!r}")
+        out["duty"] = duty
+    if "periods" in keys:
+        out["periods"] = _si_int(value["periods"], f"{where}: periods", 1)
+    if kind == "sequence":
+        bits = value["bits"]
+        if isinstance(bits, list) and bits and all(b in (0, 1) and not isinstance(b, bool) for b in bits):
+            bits = "".join(str(b) for b in bits)
+        if not isinstance(bits, str) or not bits or set(bits) - {"0", "1"}:
+            raise ValueError(f"{where}: bits is a string of 0 and 1 (quote it: '0110', as YAML reads "
+                             f"an unquoted 0110 as a number), not {bits!r}")
+        out["bits"] = bits
+    if kind == "prbs":
+        order = _si_int(value["order"], f"{where}: order", 1)
+        if order not in SI_PRBS_ORDERS:
+            raise ValueError(f"{where}: order must be one of {', '.join(map(str, SI_PRBS_ORDERS))}, "
+                             f"not {value['order']!r}")
+        seed = 1 if value.get("seed") is None else _si_int(value["seed"], f"{where}: seed", 0)
+        if not 1 <= seed < 2 ** order:
+            raise ValueError(f"{where}: seed must be from 1 to {2 ** order - 1} (0 locks the "
+                             f"register at all zeros), not {value['seed']!r}")
+        out.update(order=order, seed=seed, bit_count=_si_int(value["bits"], f"{where}: bits", 1))
+    if kind == "pwl":
+        times = value["times_s"]
+        levels = value["values_fraction"]
+        if not (isinstance(times, list) and isinstance(levels, list) and len(times) == len(levels)
+                and len(times) >= 2):
+            raise ValueError(f"{where}: times_s and values_fraction are lists of the same length, at "
+                             "least 2 points")
+        t = [_si_number(x, f"{where}: times_s", 0.0) for x in times]
+        v = [_si_number(x, f"{where}: values_fraction", 0.0) for x in levels]
+        if any(x > 1.0 for x in v):
+            raise ValueError(f"{where}: values_fraction are fractions of the swing, 0 to 1, not {levels!r}")
+        if any(b <= a for a, b in zip(t, t[1:])):
+            raise ValueError(f"{where}: times_s must increase strictly, not {times!r}")
+        if out["stop_s"] < t[-1]:
+            raise ValueError(f"{where}: stop_s ({out['stop_s']:g}) is before the last time ({t[-1]:g})")
+        out.update(times_s=t, values_fraction=v)
+    if "stop_s" in out and out["stop_s"] <= out.get("delay_s", 0.0):
+        raise ValueError(f"{where}: stop_s ({out['stop_s']:g}) must be after delay_s "
+                         f"({out.get('delay_s', 0.0):g})")
+    return SiStimulus(**out)
+
+
+def _si_sweep_in(value: Any, owner: str) -> SiSweep:
+    where = f"{owner}: sweep"
+    d = _si_block(value, where, SI_SWEEP_KEYS, "sweep")
+    corners = None
+    if d.get("corners") is not None:
+        raw = d["corners"]
+        if not isinstance(raw, list) or not raw or any(c not in SI_CORNERS for c in raw):
+            raise ValueError(f"{where}: corners is a non-empty list of typ, min or max, not {raw!r}")
+        if len(set(raw)) != len(raw):
+            raise ValueError(f"{where}: corners lists a corner twice")
+        corners = tuple(raw)
+    series: Dict[str, List[float]] = {}
+    if d.get("series_r_ohm") is not None:
+        raw = d["series_r_ohm"]
+        if not isinstance(raw, dict) or not raw:
+            raise ValueError(f"{where}: series_r_ohm maps a part reference to its list of values, e.g. "
+                             f"{{R7: [0, 22, 33]}}, not {raw!r}")
+        refs = [(_si_name(k, f"{where}: series_r_ohm"), k) for k in raw]
+        if twice := _si_repeats(refs):
+            raise ValueError(f"{where}: series_r_ohm gives {', '.join(twice)} twice")
+        for (ref, _), values in zip(refs, raw.values()):
+            if not ref or "." in ref:
+                raise ValueError(f"{where}: {ref!r} in series_r_ohm is not a part reference (e.g. R7)")
+            series[ref] = _si_numbers(values, f"series_r_ohm {ref}", 0.0, False, where)
+    buffers: List[str] = []
+    if d.get("buffers") is not None:
+        raw = d["buffers"]
+        if not isinstance(raw, list) or not raw:
+            raise ValueError(f"{where}: buffers is a non-empty list of IBIS buffer names, not {raw!r}")
+        buffers = [_si_name(b, f"{where}: buffers") for b in raw]
+        if not all(buffers):
+            raise ValueError(f"{where}: buffers are IBIS buffer names, not {raw!r}")
+        if twice := _si_repeats(list(zip(buffers, raw))):
+            raise ValueError(f"{where}: buffers lists {', '.join(twice)} twice")
+    c_load = [] if d.get("c_load_f") is None else _si_numbers(d["c_load_f"], "c_load_f", 0.0, False, where)
+    return SiSweep(corners, series, buffers, c_load)
+
+
+def _si_variants_in(value: Any) -> List[SiStackupVariant]:
+    out: List[SiStackupVariant] = []
+    raws = _si_list(value, "si stackup_variants", "{name, dielectrics, solder_mask, copper}")
+    for i, d in enumerate(raws, 1):
+        if not isinstance(d, dict):
+            raise ValueError(f"each si stackup variant must be a mapping, not {d!r}")
+        owner = _si_place(d, "name", "si stackup variant", i)
+        _nested_keys(d, SI_VARIANT_KEYS, "stackup variant", owner)
+        name = _si_name(d.get("name"), f"{owner}: name")
+        if not name:
+            raise ValueError(f"each si stackup variant needs a name ({owner} has none)")
+        materials = _si_materials_in({k: d[k] for k in SI_MATERIAL_KEYS if k in d}, owner)
+        if materials == SiMaterials():
+            raise ValueError(f"{owner} overrides nothing: give dielectrics, solder_mask or copper")
+        out.append(SiStackupVariant(name, materials))
+    if twice := _si_repeats([(v.name, r["name"]) for v, r in zip(out, raws)]):
+        raise ValueError(f"si stackup variant names must be unique: {', '.join(twice)}")
+    return out
 
 
 def _si_in(value: Any) -> SiProject:
@@ -2045,7 +2414,8 @@ def _si_in(value: Any) -> SiProject:
     for what, items, raws in (("model", models, models_raw), ("channel", channels, channels_raw)):
         if twice := _si_repeats([(x.name, raw["name"]) for x, raw in zip(items, raws)]):
             raise ValueError(f"si {what} names must be unique: {', '.join(twice)}")
-    return SiProject(materials, models, channels, _si_options_in(value.get("options")))
+    variants = _si_variants_in(value.get("stackup_variants"))
+    return SiProject(materials, models, channels, _si_options_in(value.get("options")), variants)
 
 
 def _si_file_out(ref: IbisFileRef) -> Dict[str, Any]:
@@ -2060,6 +2430,8 @@ def _si_set(pairs) -> Dict[str, Any]:
 def _si_part_out(p: SiPartValue) -> Dict[str, Any]:
     d = _si_set((k, getattr(p, k)) for k in SI_PART_VALUE_KEYS)
     d.update(_si_set([("from_value", p.from_value)]))
+    if p.rail_v is not None:
+        d["rail_v"] = p.rail_v
     if p.confirmed:
         d["confirmed"] = True
     return d
@@ -2087,6 +2459,12 @@ def _si_channel_out(c: SiChannel) -> Dict[str, Any]:
         d["driver"] = {"pin": dr.pin, **_si_set([("model", dr.model), ("buffer", dr.buffer)])}
         if tuple(dr.corners) != SI_CORNERS:
             d["driver"]["corners"] = list(dr.corners)
+        if dr.simple is not None:
+            sd = dr.simple
+            d["driver"]["simple"] = {"r_out_ohm": sd.r_out_ohm, "v_high_v": sd.v_high_v,
+                                     **({"v_low_v": sd.v_low_v} if sd.v_low_v != 0.0 else {}),
+                                     "edge_10_90_s": sd.edge_10_90_s,
+                                     **({"c_comp_f": sd.c_comp_f} if sd.c_comp_f != 0.0 else {})}
         if dr.confirmed:
             d["driver"]["confirmed"] = True
     if c.receivers:
@@ -2095,17 +2473,43 @@ def _si_channel_out(c: SiChannel) -> Dict[str, Any]:
             rd = {"pin": r.pin, **_si_set([("model", r.model), ("buffer", r.buffer)])}
             if r.c_in_f is not None:
                 rd["simple"] = {"c_in_f": r.c_in_f}
+            if r.thresholds is not None:
+                t = r.thresholds
+                rd["thresholds"] = (t.preset if t.preset else {"vinl_v": t.vinl_v, "vinh_v": t.vinh_v})
             if r.confirmed:
                 rd["confirmed"] = True
             d["receivers"].append(rd)
+    if c.observe:
+        d["observe"] = list(c.observe)
+    if c.stimulus is not None:
+        d["stimulus"] = _si_stimulus_out(c.stimulus)
+    if limits := _si_set((k, getattr(c.limits, k)) for k in SI_LIMIT_KEYS):
+        d["limits"] = limits
+    if not c.sweep.is_empty():
+        w = c.sweep
+        d["sweep"] = {**({"corners": list(w.corners)} if w.corners is not None else {}),
+                      **({"series_r_ohm": {ref: list(v) for ref, v in w.series_r_ohm.items()}}
+                         if w.series_r_ohm else {}),
+                      **({"buffers": list(w.buffers)} if w.buffers else {}),
+                      **({"c_load_f": list(w.c_load_f)} if w.c_load_f else {})}
     return d
 
 
-def _si_out(si: SiProject) -> Dict[str, Any]:
-    """The ``si:`` block as written: each part, and each key, only when set or away from its
-    default (empty at the defaults, and then not written)."""
-    out: Dict[str, Any] = {}
-    m = si.materials
+def _si_stimulus_out(st: SiStimulus) -> Dict[str, Any]:
+    """A stimulus as written: its kind's keys, ``delay_s`` / ``duty`` / ``seed`` only when away
+    from their defaults, the prbs's length under ``bits``."""
+    defaults = SiStimulus(st.kind)
+    out: Dict[str, Any] = {"kind": st.kind}
+    for key in SI_STIMULUS_KINDS[st.kind]:
+        attr = "bit_count" if (key == "bits" and st.kind == "prbs") else key
+        value = getattr(st, attr)
+        if value is None or value == getattr(defaults, attr) and key in ("delay_s", "duty", "seed"):
+            continue
+        out[key] = list(value) if isinstance(value, list) else value
+    return out
+
+
+def _si_materials_out(m: SiMaterials) -> Dict[str, Any]:
     materials: Dict[str, Any] = {}
     if m.dielectrics:
         keys = [k for k in SI_DIELECTRIC_KEYS if k != "between"]
@@ -2115,7 +2519,14 @@ def _si_out(si: SiProject) -> Dict[str, Any]:
         materials["solder_mask"] = mask
     if copper := _si_set((k, getattr(m.copper, k)) for k in SI_COPPER_KEYS):
         materials["copper"] = copper
-    if materials:
+    return materials
+
+
+def _si_out(si: SiProject) -> Dict[str, Any]:
+    """The ``si:`` block as written: each part, and each key, only when set or away from its
+    default (empty at the defaults, and then not written)."""
+    out: Dict[str, Any] = {}
+    if materials := _si_materials_out(si.materials):
         out["materials"] = materials
     if si.models:
         out["models"] = []
@@ -2128,6 +2539,9 @@ def _si_out(si: SiProject) -> Dict[str, Any]:
             out["models"].append(md)
     if si.channels:
         out["channels"] = [_si_channel_out(c) for c in si.channels]
+    if si.stackup_variants:
+        out["stackup_variants"] = [{"name": v.name, **_si_materials_out(v.materials)}
+                                   for v in si.stackup_variants]
     default = SiOptions()
     if options := {k: v for k, v in vars(si.options).items() if v != getattr(default, k)}:
         out["options"] = options
@@ -2309,10 +2723,19 @@ class Project:
             check_si_duplicate_keys(text)
         return cls.from_dict(data, path)
 
+    def _check_si_writable(self) -> None:
+        """Refuse to write an ``si:`` section that :meth:`load` would refuse (M1 carry): the
+        section as it would be written is read back through the same checks."""
+        try:
+            _si_in(_si_out(self.si))
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            raise ProjectError(f"refusing to save an invalid si section (nothing written): {e}") from e
+
     def save(self, path=None) -> Path:
         path = Path(path) if path is not None else self.path
         if path is None:
             raise ProjectError("no path to save the project to")
+        self._check_si_writable()         # before anything changes: save never writes what load refuses
         if self.board:                    # keep the board relative to the project file
             board = _portable_path(self.board).expanduser()
             if not board.is_absolute():   # relative to where the project was, or will be
