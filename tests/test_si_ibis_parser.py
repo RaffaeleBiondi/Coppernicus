@@ -919,11 +919,11 @@ def test_waveform_needs_r_fixture_and_v_fixture():
     assert nov != MODEL
     with pytest.raises(IbisParseError) as e:
         parse_ibis_text(full(nov), "demo.ibs")
-    assert e.value.code == "ibis_bad_waveform" and "V_FIXTURE" in e.value.message
+    assert e.value.code == "ibis_bad_waveform" and "V_fixture is required" in e.value.message
     nor = MODEL.replace("R_fixture = 50\nV_fixture = 3.3\n|time", "V_fixture = 3.3\n|time")
     with pytest.raises(IbisParseError) as e:
         parse_ibis_text(full(nor), "demo.ibs")
-    assert e.value.code == "ibis_bad_waveform" and "R_FIXTURE" in e.value.message
+    assert e.value.code == "ibis_bad_waveform" and "R_fixture is required" in e.value.message
 
 
 def test_termination_network_keywords_make_the_model_unsupported():
@@ -990,6 +990,63 @@ def test_file_wide_budgets(monkeypatch):
     with pytest.raises(IbisParseError) as e:
         parse_ibis_text(two, "d.pkg")
     assert e.value.code == "ibis_too_many_rows"
+
+
+def _two_packages() -> str:
+    return (
+        pkg_text(BANDED_R, SPARSE_L, FULL_C).replace("[End]\n", "")
+        + PKG_HEAD.split("\n", 4)[4].replace("PKG1", "PKG2")
+        + "[Model Data]\n"
+        + BANDED_R
+        + SPARSE_L
+        + FULL_C
+        + "[End Model Data]\n[End Package Model]\n[End]\n"
+    )
+
+
+def test_file_wide_matrix_budget_holds_for_package_models_parsed_one_by_one(monkeypatch):
+    """Task 3.1 leftover (0.4a re-review minor): the file-wide matrix-entry budget also holds when the
+    package models are parsed one at a time (``parse_package_model``), not only through ``parse_all``;
+    parsing one package model again replaces its own count (it is not added twice)."""
+    text = _two_packages()
+    one = index_ibis_text(text, "d.pkg").parse_package_model("PKG1")
+    n_one = sum(len(m.entries) for m in (one.resistance_ohm, one.inductance_h, one.capacitance_f))
+    monkeypatch.setattr(ibis_parser, "MAX_FILE_MATRIX_ENTRIES", n_one)
+    idx = index_ibis_text(text, "d.pkg")
+    for _ in range(3):  # the same package again and again: its count is replaced, never summed
+        idx.parse_package_model("PKG1")
+    with pytest.raises(IbisParseError) as e:
+        idx.parse_package_model("PKG2")
+    assert e.value.code == "ibis_matrix_too_large"
+    pm = idx.parse_package_model("PKG2", on_error="collect")
+    assert pm.unsupported and "ibis_matrix_too_large" in pm.unsupported[0]
+    idx.parse_package_model("PKG1")  # the failed one holds nothing
+    monkeypatch.setattr(ibis_parser, "MAX_FILE_MATRIX_ENTRIES", 2 * n_one)
+    idx.parse_package_model("PKG2")
+    f = idx.parse_all()  # parse_all after single parses: each package counted once
+    assert set(f.package_models) == {"PKG1", "PKG2"}
+    f = idx.parse_all()
+    assert not any(pm.unsupported for pm in f.package_models.values())
+
+
+def test_every_missing_matrix_is_reported_and_fixture_names_are_spelled_as_the_spec():
+    """Task 3.1 leftovers (0.4a re-review minors): a package model without its inductance AND its
+    capacitance matrix names both in one error (not only the first); a waveform without R_fixture or
+    V_fixture names it as IBIS 8.0 section 6.1 spells it (no stray "_O" from the field name)."""
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(pkg_text(BANDED_R, "", ""), "d.pkg")
+    assert e.value.code == "ibis_missing_matrix"
+    assert e.value.message == (
+        "[Inductance Matrix] and [Capacitance Matrix] are required (spec 7.3) and missing"
+    )
+    nor = MODEL.replace("R_fixture = 50\nV_fixture = 3.3\n|time", "V_fixture = 3.3\n|time")
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(full(nor), "demo.ibs")
+    assert e.value.message == "R_fixture is required (spec 6.1) and missing"
+    neither = MODEL.replace("R_fixture = 50\nV_fixture = 3.3\n|time", "|time")
+    with pytest.raises(IbisParseError) as e:
+        parse_ibis_text(full(neither), "demo.ibs")
+    assert e.value.message == "R_fixture and V_fixture are required (spec 6.1) and missing"
 
 
 def test_package_model_keyword_names_the_package_without_an_unsupported_diagnostic():
