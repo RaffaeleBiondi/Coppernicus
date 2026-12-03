@@ -1,6 +1,6 @@
 """IBIS and .pkg reading for signal integrity: plain dataclasses (``model``) and the parser
-(``parser``). The driver and receiver elements built on them are in ``driver`` (imported from there,
-not re-exported here)."""
+(``parser``). The driver and receiver elements built on them are in ``driver``, the assembly of one
+board pin (buffer, package, thresholds) in ``assembly`` (imported from there, not re-exported here)."""
 
 from .model import (
     Component,

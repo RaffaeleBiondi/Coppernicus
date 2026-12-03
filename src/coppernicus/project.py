@@ -44,8 +44,10 @@ without the keys at their default:
 * ``models``: IBIS models by name, each a file of the user's IBIS library (D15) given by its
   name there and its sha256, never a path. Loading checks only the form of the entries, so a
   project loads without the library (a PI user, a CI runner); before any SI use,
-  :func:`resolve_si_models` finds the files, and a file missing from the library, or with
-  another sha256, is an error with a hint; nothing is re-resolved;
+  :func:`coppernicus.ibis_library.resolve_si_models` finds the files (the library, its folder,
+  import and listing are that module's, Task 3.5; the name is still importable from here), and a
+  file missing from the library, or with another sha256, is an error with a hint; nothing is
+  re-resolved;
 * ``channels``: the lines to analyse, as the user confirmed them from the channel proposal
   (``coppernicus.engine.si.channel``): nets, series and shunt parts with their values, reference
   nets, one driver and the receivers; part values, reference nets, the driver and the
@@ -83,8 +85,6 @@ stimulus and the receiver thresholds have one schema, shared by load, save and t
 from __future__ import annotations
 
 import dataclasses
-import glob
-import hashlib
 import math
 import os
 import re
@@ -1384,20 +1384,48 @@ SI_MAX_BITS = 1_000_000
 ONE_DRIVER_HINT = "several drivers on one net arrive after 0.6"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _REFERENCE_ENTRY = "{net: NAME, confirmed: true|false}"
-# Names Windows reserves for devices, whatever the extension (Microsoft, "Naming Files, Paths,
-# and Namespaces"): a library file name must be portable.
+# Names Windows reserves for devices, whatever the extension, and the characters it refuses in a
+# file name (Microsoft, "Naming Files, Paths, and Namespaces", which also lists the superscript
+# digits): a library file name must be portable.
 _WINDOWS_DEVICES = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
-                              *(f"LPT{i}" for i in range(1, 10))})
+                              *(f"LPT{i}" for i in range(1, 10)),
+                              *(f"{d}{s}" for d in ("COM", "LPT") for s in "\u00b9\u00b2\u00b3")})
+_WINDOWS_FORBIDDEN = frozenset('<>:"/\\|?*')
 
 
 class IbisLibraryError(ProjectError):
     """A file of ``si.models`` that the IBIS library does not hold as the project references it
-    (D15): missing, another version only, or changed since it was imported. ``hint`` says what
-    to do; the message ends with it."""
+    (D15): missing, another version only, or changed since it was imported; or the library itself
+    cannot be used as asked (``coppernicus.ibis_library``). ``message`` is what went wrong, ``hint``
+    what to do; the exception's text is both, the message first."""
 
     def __init__(self, message: str, hint: str = ""):
         super().__init__(f"{message}; {hint}" if hint else message)
+        self.message = message
         self.hint = hint
+
+
+def library_file_name_problem(name: Any) -> Optional[str]:
+    """Why ``name`` cannot be a file of the user's IBIS library, or None: it must be a bare file
+    name, the same on Windows, macOS and Linux (no folder, drive, '..', leading '~' or '.', control
+    character, character Windows refuses (``< > : " / \\ | ? *``), leading or trailing space,
+    trailing dot, or Windows device name such as CON or nul.ibs). One rule for a project's
+    ``library`` entries and for the library's import (Task 3.5)."""
+    if not isinstance(name, str) or name in ("", ".", ".."):
+        return "is empty or not a file name"
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return "holds a control character"
+    if any(c in _WINDOWS_FORBIDDEN for c in name):
+        return 'holds a folder, a drive or a character Windows refuses (< > : " / \\ | ? *)'
+    if name != name.strip() or name.endswith("."):
+        return "starts or ends with a space, or ends with a dot"
+    if name.startswith(("~", ".")):
+        return "starts with '~' or '.'"
+    if name.split(".")[0].rstrip(" ").upper() in _WINDOWS_DEVICES:
+        return "is a Windows device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, whatever the extension)"
+    if PurePosixPath(name).name != name or PureWindowsPath(name).name != name:
+        return "is not a bare file name"
+    return None
 
 
 @dataclass
@@ -1725,92 +1753,19 @@ class SiProject:
         return next((c for c in self.channels if c.name == name), None)
 
 
-def ibis_library_file(library, ref: IbisFileRef) -> Path:
-    """Where the IBIS library folder ``library`` holds the file ``ref``:
-    ``<library>/<sha256>/<name>``, the layout this check assumes (the library itself, its import
-    and its folder, is Task 3.5's)."""
-    return Path(library) / ref.sha256 / ref.library
+# The IBIS library's file functions (Task 1.7) live in coppernicus.ibis_library since Task 3.5 (the
+# 1.7 carry: no library file I/O in this module); these names still import from here. Looked up on
+# first use, so this module loads without that one (which imports this one).
+_IN_IBIS_LIBRARY = frozenset({"ResolvedSiModel", "file_sha256", "ibis_library_file", "resolve_si_models"})
 
 
-def file_sha256(path) -> str:
-    """The sha256 of a file's bytes, lower-case hex."""
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-@dataclass(frozen=True)
-class ResolvedSiModel:
-    """An ``si.models`` entry with its files found in the IBIS library: ``ibis_path`` and, when
-    it names a .pkg file, ``pkg_path``."""
-    model: SiModel
-    ibis_path: Path
-    pkg_path: Optional[Path] = None
-
-
-def _library_path(library, model: SiModel, ref: IbisFileRef) -> Path:
-    """The library file of ``ref`` (:func:`ibis_library_file`), checked: it is there with that
-    sha256. Raises :class:`IbisLibraryError` with a hint otherwise."""
-    owner = f"si model {model.name}"
-    path = ibis_library_file(library, ref)
-    if path.is_file():
-        try:
-            got = file_sha256(path)
-        except OSError as e:
-            raise IbisLibraryError(f"{owner}: {ref.library} in the IBIS library cannot be read ({e})",
-                                   "check the file's permissions in the IBIS library folder") from None
-        if got != ref.sha256:
-            raise IbisLibraryError(
-                f"{owner}: {ref.library} in the IBIS library has changed since it was imported "
-                f"(its sha256 is now {got}, not {ref.sha256})",
-                f"import {ref.library} again from the file the project was made with")
-        return path
-    others = sorted(p.parent.name for p in Path(library).glob(f"*/{glob.escape(ref.library)}")
-                    if p.is_file())
-    if others:
-        raise IbisLibraryError(
-            f"{owner}: the IBIS library has {ref.library} only with another sha256 "
-            f"({', '.join(others)}), not the one this project was made with ({ref.sha256})",
-            f"import that version of {ref.library}, or choose the library's version for model "
-            f"{model.name} (nothing is re-resolved silently)")
-    raise IbisLibraryError(f"{owner}: {ref.library} (sha256 {ref.sha256}) is not in the IBIS library",
-                           f"import {ref.library} into the IBIS library")
-
-
-def resolve_si_models(project: Union["Project", SiProject], library,
-                      names: Optional[Sequence[str]] = None) -> Dict[str, ResolvedSiModel]:
-    """The files of the project's ``si.models`` (only those named in ``names``, if given) in the
-    IBIS library folder ``library`` (D15), by model name; called before any SI use (loading a
-    project checks only the form of its entries, so it loads without the library). Each file
-    must be at :func:`ibis_library_file` with the sha256 the project gives: a file missing, held
-    only with another sha256, or changed since it was imported raises
-    :class:`IbisLibraryError` with a hint; nothing is re-resolved. Models to resolve and no
-    ``library`` (None): an error too. No models to resolve: {}, nothing read. A name that is no
-    ``si.models`` entry raises :class:`ProjectError`."""
-    si = project.si if isinstance(project, Project) else project
-    if names is None:
-        models = list(si.models)
-    else:
-        unknown = [n for n in names if si.model(n) is None]
-        if unknown:
-            raise ProjectError(f"no si model {', '.join(unknown)} (si models: "
-                               f"{', '.join(m.name for m in si.models) or 'none'})")
-        models = [si.model(n) for n in dict.fromkeys(names)]
-    if not models:
-        return {}
-    if library is None:
-        raise IbisLibraryError(
-            f"si models {', '.join(m.name for m in models)} reference files of the IBIS library, "
-            "but no IBIS library folder was given: they cannot be resolved",
-            "give the IBIS library folder the files were imported into")
-    if not Path(library).is_dir():
-        raise IbisLibraryError(f"there is no IBIS library folder at {library}",
-                               "give the folder the IBIS files were imported into (is its name right?)")
-    return {m.name: ResolvedSiModel(m, _library_path(library, m, m.ibis), None if m.package_pkg is None
-                                    else _library_path(library, m, m.package_pkg))
-            for m in models}
+def __getattr__(name: str) -> Any:
+    """``resolve_si_models``, ``ibis_library_file``, ``file_sha256`` and ``ResolvedSiModel`` of
+    :mod:`coppernicus.ibis_library`, under their 1.7 names here (PEP 562)."""
+    if name in _IN_IBIS_LIBRARY:
+        from coppernicus import ibis_library
+        return getattr(ibis_library, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 _YAML_MERGE = "tag:yaml.org,2002:merge"
@@ -2033,14 +1988,10 @@ def _si_file_in(value: Any, owner: str, what: str) -> IbisFileRef:
     '..' or '~': the project names no path) and the file's sha256."""
     d = _si_block(value, f"{owner}: {what}", SI_FILE_KEYS, what.split()[-1])
     name = d.get("library")
-    if (not isinstance(name, str) or name != name.strip() or name in ("", ".", "..")
-            or any(c in name for c in "/\\:") or any(ord(c) < 32 or ord(c) == 127 for c in name)
-            or name.startswith("~") or name.endswith((".", " "))
-            or name.split(".")[0].upper() in _WINDOWS_DEVICES
-            or PurePosixPath(name).name != name or PureWindowsPath(name).name != name):
-        raise ValueError(f"{owner}: {what} library {name!r} must be a bare file name in the IBIS library "
-                         "(no folder, drive, '..', '~', control character, trailing dot or space, or "
-                         "Windows device name such as CON), e.g. fpga.ibs")
+    problem = library_file_name_problem(name)
+    if problem:
+        raise ValueError(f"{owner}: {what} library {name!r} must be a bare file name in the IBIS library, "
+                         f"the same on every OS: it {problem} (e.g. fpga.ibs)")
     sha = d.get("sha256")
     if not (isinstance(sha, str) and _SHA256.match(sha.strip().lower())):
         raise ValueError(f"{owner}: {what} sha256 must be the file's SHA-256, 64 hex digits, not {sha!r}")
@@ -2583,7 +2534,7 @@ def _si_variants_in(value: Any) -> List[SiStackupVariant]:
 
 def _si_in(value: Any) -> SiProject:
     """The ``si:`` block of a project file, its form checked; no file is read (the IBIS
-    library's files are found by :func:`resolve_si_models`, before any SI use)."""
+    library's files are found by :func:`coppernicus.ibis_library.resolve_si_models`, before any SI use)."""
     if value is None:
         return SiProject()
     if not isinstance(value, dict):
