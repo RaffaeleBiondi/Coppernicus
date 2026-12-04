@@ -64,8 +64,9 @@ Signal integrity (0.6): si_propose_channel (nothing confirmed: the user confirms
 and reference nets, saved with write_project's si) -> si_extract (Z0 per section) -> si_solve
 (heavy: waveforms, measurements, receivers judged only against thresholds and limits the user
 set or a JESD8 preset the user chose; accuracy reported, never a fail). si_sweep (heavy): one
-channel solved per value of the sweeps the project defines (the channel's sweep: series_r_ohm,
-c_load_f; si.stackup_variants), one kind at a time around the nominal, compared run by run.
+channel solved per value of the sweeps the project defines (the channel's sweep: corners,
+series_r_ohm, buffers, c_load_f; si.stackup_variants), one kind at a time around the nominal, each
+IBIS run over its corners, compared run by run.
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in
 KiCad's frame (y down); layer names as in KiCad. Board files are only read.
 Verdicts (pass/fail) only against the limits the user gives; without limits results are
@@ -499,8 +500,9 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                  channel: Annotated[Optional[str], Field(
                      description="The channel (needed when the project has several).")] = None,
                  kinds: Annotated[Optional[list[str]], Field(
-                     description="The kinds to sweep: series_r_ohm, c_load_f, stackup_variants (default: "
-                                 "every kind the project defines for the channel).")] = None,
+                     description="The kinds to sweep: corners, series_r_ohm, buffers, c_load_f, "
+                                 "stackup_variants (default: every kind the project defines for the "
+                                 "channel; corners for a channel with an IBIS end).")] = None,
                  confirm_large: Annotated[bool, Field(
                      description="Sweep even when the estimate (the sum of the runs) exceeds this machine's "
                                  "memory or the run budget's steps (otherwise refused with the estimate: "
@@ -508,14 +510,18 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                  ) -> dict[str, Any]:
         """One SI channel solved per sweep value, as `coppernicus si sweep --json` (D9): the nominal channel,
         then each value of each kind the project defines (the channel's sweep: series_r_ohm per series
-        resistor, c_load_f at the receivers; si.stackup_variants, re-extracted), one kind at a time. Per run:
+        resistor, buffers for the IBIS driver (a [Model Selector] runs each entry), c_load_f at the
+        receivers; si.stackup_variants, re-extracted), one kind at a time; a channel with an IBIS end runs
+        every run over its corners (corners, its default kind: the nominal compared across them). Per run:
         its measurements, verdicts (as si_solve: only against thresholds and limits the user set) and
         accuracy, and its extraction counts (the series R and C load runs reuse the nominal extraction); a
         comparison table, one overlay PNG per kind, the waveforms CSV. Rule D: the step accepted on the first
         run is reused by the others (their timestep error is the first run's). Heavy: the estimate (the sum
         of the runs) is in the result; over this machine's memory or the run budget's steps nothing is solved
         and the call is refused (solve_too_large) unless confirm_large. A run that fails is that run's error,
-        the others kept. To sweep other values, write them into the project first (write_project)."""
+        the others kept; a channel whose IBIS model file is not in the library is not swept
+        (si_ibis_not_in_library, with the import hint). To sweep other values, write them into the project
+        first (write_project)."""
         bridge = _Bridge(ctx)
         return _call("si_sweep", service.solve_si, project_path, channel, kinds or True,
                      confirm_large=confirm_large, progress=bridge.progress, cancelled=bridge.cancelled,

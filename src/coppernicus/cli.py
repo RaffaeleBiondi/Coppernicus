@@ -75,10 +75,13 @@ nominal) as an ngspice netlist at its accepted step (Task 2.7): element lines, `
 only, never ``.control``, ``shell`` or ``.include``; Coppernicus never runs it. Exit 0, or 2 on an
 error (a path not ending in .cir, .sp or .spice, a blocked channel...). ``si sweep`` solves one
 channel (``--channel``, needed when the project has several) once per sweep value (Task 3.6, D9):
-the nominal channel, then each kind the project defines for it (or each ``--kind``: ``series_r_ohm``,
-``c_load_f``, ``stackup_variants``), one kind at a time; its estimate is the sum of the runs (beyond
+the nominal channel, then each kind the project defines for it (or each ``--kind``: ``corners``,
+``series_r_ohm``, ``buffers``, ``c_load_f``, ``stackup_variants``), one kind at a time, each run of a
+channel with an IBIS end over its corners (``corners``, the default kind of such a channel, adds no
+run: the nominal compared across its corners); its estimate is the sum of the runs (beyond
 this machine's memory or the run budget's steps it needs ``--confirm-large``). Exit codes as ``si
-solve``'s over every run (a run that failed is 2, the others kept); it writes
+solve``'s over every run (a run that failed is 2, the others kept; 3 when the channel's IBIS model
+file is not in the IBIS library: nothing is swept); it writes
 ``<project>_<channel>_si_sweep.json`` (the document ``--json`` prints), the comparison CSV, every run's
 waveforms and one overlay PNG per kind; ``--csv`` the verdict table with a run column, ``--html`` the
 offline report.
@@ -993,7 +996,8 @@ def _cmd_si_sweep(args) -> int:
             doc["report_file"] = write_si_sweep_report(doc, html_path, project=doc["project"],
                                                        board_name=doc.get("board", "")).resolve().as_posix()
     except ServiceError as e:
-        return _fail(args, e.code, e.message, e.hint)
+        code = _fail(args, e.code, e.message, e.hint)
+        return EXIT_NOT_JUDGED if e.code == "si_ibis_not_in_library" else code     # as si solve (3.3)
     except OSError as e:
         return _fail(args, "invalid_input", f"cannot write the report: {e.strerror or e}",
                      "choose another --csv / --html path")
@@ -1456,14 +1460,16 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")
     q.set_defaults(func=_cmd_si_export)
-    q = si.add_parser("sweep", help="one SI channel solved per sweep value (series R, receiver C load, "
-                                    "stackup variants), one kind at a time around the nominal, and compared",
+    q = si.add_parser("sweep", help="one SI channel solved per sweep value (IBIS corners, series R, driver "
+                                    "buffers, receiver C load, stackup variants), one kind at a time around "
+                                    "the nominal, and compared",
                       epilog=SI_SOLVE_EXIT_CODES)
     q.add_argument("project")
     q.add_argument("--channel", metavar="NAME", help="the channel (needed when the project has several)")
     q.add_argument("--kind", action="append", metavar="KIND",
-                   help="a kind to sweep: series_r_ohm, c_load_f or stackup_variants (default: every kind "
-                        "the project defines for the channel)")
+                   help="a kind to sweep: corners, series_r_ohm, buffers, c_load_f or stackup_variants "
+                        "(default: every kind the project defines for the channel; corners for a channel "
+                        "with an IBIS end)")
     q.add_argument("--out",
                    help="folder for the CSVs, PNGs and summary (default: results/ next to the project)")
     q.add_argument("--csv", metavar="PATH",

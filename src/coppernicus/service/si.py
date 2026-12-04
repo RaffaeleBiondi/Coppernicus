@@ -1498,7 +1498,8 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
         raise _Blocked(E.SI_CHANNEL_INVALID, "cannot be simulated: " + "; ".join(why))
     if _uses_ibis(ch):                     # Task 3.3: the IBIS production path
         return _prepare_ibis(board, project, plan, stackup, settings, window_mm, cache, workers, progress,
-                             cancelled, said)
+                             cancelled, said, reuse=reuse, edit_inputs=edit_inputs, edit_built=edit_built,
+                             raw=raw)              # Task 3.6's hooks
     opts = project.si.options
     d = ch.driver.simple
     try:
@@ -2156,12 +2157,16 @@ def _overshoot_doc(ol) -> Optional[Dict[str, Any]]:
 
 def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings,
                   window_mm, cache, workers: int, progress: Progress, cancelled: Cancel,
-                  said: Said = None) -> _Ready:
+                  said: Said = None, *, reuse: Optional[_Ready] = None,
+                  edit_inputs: Optional[Callable[[Any], Any]] = None,
+                  edit_built: Optional[Callable[[Any], Any]] = None,
+                  raw: Optional[List[Any]] = None) -> _Ready:
     """:func:`_prepare` for a channel with an IBIS end (module section above, :data:`IBIS_ASSUMPTIONS`):
     every model resolved and every end assembled at every corner before anything is extracted, then one
     extraction at the shortest t_r of the corners and one circuit per corner. Returns the _Ready of the
     corner run first (the shortest edge) carrying every corner's own (``views``), the run order and the
-    ends' document; raises _Blocked / :class:`_IbisProblem`."""
+    ends' document; raises _Blocked / :class:`_IbisProblem`. Task 3.6's hooks as :func:`_prepare`'s (the
+    reuse when the shortest t_r is the earlier run's; ``edit_built`` on every corner's built channel)."""
     from coppernicus.engine.si import build as B
     from coppernicus.engine.si import solve as so
     from coppernicus.engine.si.ibis.driver import IbisDriverError, ibis_receiver
@@ -2218,25 +2223,36 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
     pct = float(opts.waveform_error_pct_of_swing)
     what = f"SI solve of {plan.name}"
     _check_cancel(cancelled, what)
-    cutters: Dict[int, PathCutter] = {}
-    est = _estimate(board, plan, stackup, settings, window_mm, cache, workers, cancelled=cancelled,
-                    cutters=cutters)
-    if said is not None:
-        said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
-                         "text": f"{plan.name}: extraction {est['text']}"})
-    extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
-                          cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters)
+    reused = reuse.extracted if reuse is not None and reuse.t_r_s == t_r else None    # Task 3.6
+    if reused is not None:
+        est, extraction, inputs = dict(reused[0], cuts_to_solve=0, time_s=0.0, reused=True), *reused[1:3]
+    else:
+        cutters: Dict[int, PathCutter] = {}
+        est = _estimate(board, plan, stackup, settings, window_mm, cache, workers, cancelled=cancelled,
+                        cutters=cutters)
+        if said is not None:
+            said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
+                             "text": f"{plan.name}: extraction {est['text']}"})
+        extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
+                              cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters, raw=raw)
     _check_cancel(cancelled, what)
     if progress is not None:
         progress(f"{plan.name}: building the circuit (corners {', '.join(corners)})")
-    inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
-                              workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct)
-    _check_cancel(cancelled, what)
-    if inputs.blocked:
-        raise _Blocked(E.SI_CHANNEL_BLOCKED,
-                       "cannot be built: " + "; ".join(i.message for i in inputs.issues))
+    if reused is None:
+        inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
+                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct)
+        _check_cancel(cancelled, what)
+        if inputs.blocked:
+            raise _Blocked(E.SI_CHANNEL_BLOCKED,
+                           "cannot be built: " + "; ".join(i.message for i in inputs.issues))
     temp_c, temp_from = project.si_copper_temp_c()
-    loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct)
+    if reused is not None:
+        loss, loss_notes, loss_warn = reused[3:6]
+    else:
+        loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct)
+    extracted = reused or (est, extraction, inputs, loss, loss_notes, loss_warn)
+    if edit_inputs is not None:
+        inputs = edit_inputs(inputs)
 
     def driver_of(c: str):
         stim = stims[c]
@@ -2271,6 +2287,8 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
         if built[c].blocked:
             raise _Blocked(E.SI_CHANNEL_BLOCKED,
                            "cannot be built: " + "; ".join(i.message for i in built[c].issues))
+        if edit_built is not None:                                  # Task 3.6
+            built[c] = edit_built(built[c])
         thresholds[c], overshoot[c] = {}, {}
         for x in ch.receivers:
             ap = ends[c][x.pin].assembled if x.model else None
@@ -2347,7 +2365,8 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
                           allowance, total, corners, thresholds[c], levels[c][0], levels[c][1], loss,
                           estimate, pct, assumptions, warnings, arrival, overshoot=overshoot[c])
     doc = _ibis_ends_doc(ch, files, ends, corners, stims, t_r_c, notes, levels, thresholds, overshoot)
-    return dataclasses.replace(views[first], t_r_s=t_r, t_r_note=t_r_note, views=views, order=order, ibis=doc)
+    return dataclasses.replace(views[first], t_r_s=t_r, t_r_note=t_r_note, views=views, order=order, ibis=doc,
+                               extracted=extracted)
 
 
 def _ibis_ends_doc(ch: SiChannel, files, ends, corners, stims, t_r_c, notes, levels, thresholds,

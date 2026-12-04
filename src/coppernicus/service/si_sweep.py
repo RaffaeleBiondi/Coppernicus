@@ -7,22 +7,33 @@ time around the nominal (Q1 a: the kinds are not combined, so the runs grow line
 kind in the project's order. The values come from the project: the channel's ``sweep:`` and
 ``si.stackup_variants``. Kinds (:data:`KINDS`, the project's keys):
 
+- ``corners`` (a channel with an IBIS end; its default kind, D9): every IBIS run is solved over its
+  corners (Q1 a), so the kind adds no run of its own: it is the nominal compared across its corners (the
+  rows and overlay per corner). The corners are the channel's sweep corners (``sweep: corners``) for every
+  run of the sweep, else the driver's (Task 3.3: typ, min and max by default; a channel with only simple
+  ends runs one corner, nominal, and has no corners kind).
 - ``series_r_ohm``: per series resistor (a part of the channel's ``series_parts`` with ``resistance_ohm``),
   each value replaces the part's in the built circuit (the channel inputs' value; 0 ohm joins its pads).
+- ``buffers`` (an IBIS driver; D9 drive/slew, spec: a list of model names): each named buffer replaces
+  the driver's, resolved as the driver's ``buffer:`` key is (Task 3.2's ``assemble_pin``); a [Model
+  Selector] of the driver's file named there runs each of its entries ("Model Selector alternatives or
+  named", brief 3.6), each run naming the [Model] it used (label and value).
 - ``c_load_f``: each value is a capacitor from every receiver's pad to ground, on top of the receiver
-  model's own input capacitance (a value of 0 adds nothing).
+  model's own input capacitance (a value of 0 adds nothing; on an IBIS channel at every corner).
 - ``stackup_variants``: each ``si.stackup_variants`` entry as the engine's
   :class:`~coppernicus.engine.si.variants.StackupVariant` (:func:`engine_variant`: its materials, the
   dielectric and copper thicknesses, the copper etch as the variant's extractor setting) applied together
   (``apply_variant``: the variant's board model and SI stackup; ``variant_settings``); for a thickness the
   legs' graphs are rebuilt on the variant board and each path re-expressed on them (``variant_path``).
 
-Extraction (A3). The kinds that change no geometry (series R, C load) take the nominal run's extraction,
-channel inputs and loss estimate as they are: no cut is walked or solved again, and each such run's
-``counts`` reports the nominal's distinct cuts as its ``cut_hits`` (reused from the nominal run,
-``extraction_from``). A stackup variant is extracted on its own board, stackup and settings through the
-content-addressed cache (a cut's key is its content: cuts a variant does not change are shared with the
-nominal and the other variants); its ``counts`` are its own (``engine.si.variants`` "Cache": ``solves``,
+Extraction (A3). The kinds that change no geometry (series R, C load; a buffer whose shortest edge is the
+nominal's) take the nominal run's extraction, channel inputs and loss estimate as they are: no cut is
+walked or solved again, and each such run's ``counts`` reports the nominal's distinct cuts as its
+``cut_hits`` (``extraction_from: nominal``). A buffer with another edge is extracted again at its own
+t_r (the extractor's electrically-short rule takes it), through the cache: its ``counts`` are its own.
+A stackup variant is extracted on its own board, stackup and settings through the content-addressed
+cache (a cut's key is its content: cuts a variant does not change are shared with the nominal and the
+other variants); its ``counts`` are its own (``engine.si.variants`` "Cache": ``solves``,
 ``cut_hits``, ``distinct_cuts`` and the cache's counters), so a second sweep of the same variants solves
 nothing (E4 M4).
 
@@ -43,6 +54,7 @@ error) is that run's error; the finished runs are kept and written, and the swee
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import math
@@ -70,16 +82,23 @@ from coppernicus.service.errors import ServiceError
 from coppernicus.service.session import Session
 
 NOMINAL_RUN = "nominal"
-SERIES_R, C_LOAD, STACKUP = "series_r_ohm", "c_load_f", "stackup_variants"
+CORNERS, SERIES_R, BUFFERS = "corners", "series_r_ohm", "buffers"
+C_LOAD, STACKUP = "c_load_f", "stackup_variants"
 #: Every sweep kind, in the order a sweep of every kind runs them: the channel's ``sweep:`` keys and the
-#: stackup variants. :data:`KINDS` are the ones this part runs (part 2, after Task 3.3: the IBIS corners and
-#: buffers, each a runs function in :data:`_RUNS`).
-ALL_KINDS = ("corners", SERIES_R, "buffers", C_LOAD, STACKUP)
-KINDS = (SERIES_R, C_LOAD, STACKUP)
+#: stackup variants (each a runs function in :data:`_RUNS`).
+ALL_KINDS = (CORNERS, SERIES_R, BUFFERS, C_LOAD, STACKUP)
+KINDS = ALL_KINDS
 
 SWEEP_ASSUMPTIONS = (
     "Sweeps (spec D9, Q1 a): one kind at a time around the nominal channel, each run changing one value of "
     "one kind (the project's values: the channel's sweep: and si.stackup_variants); kinds are not combined.",
+    "Corners (D9, Q1 a): a channel with an IBIS end runs every sweep run over its corners (the channel's "
+    "sweep corners, else the driver's: typ, min and max by default); the corners kind adds no run: it is the "
+    "nominal compared across its corners. A channel with only simple ends runs one corner, nominal.",
+    "Buffers (D9 drive/slew): each named buffer replaces the driver's, resolved as the driver's buffer: key "
+    "is; a [Model Selector] named runs each of its entries, each run naming the [Model] it used. A buffer "
+    "whose shortest edge differs from the nominal's is extracted again at its own edge (through the "
+    "cache).",
     "Series R and C load change no geometry: their runs take the nominal run's extraction, channel inputs "
     "and loss estimate as they are (A3: no cut walked or solved again; counts.cut_hits = the nominal's "
     "distinct cuts). A series R run replaces the part's value in the built circuit; a C load run adds a "
@@ -103,9 +122,10 @@ class SweepRun:
     """One run of a sweep: its ``kind`` (:data:`NOMINAL_RUN` or one of :data:`KINDS`), ``label`` (unique in
     the sweep), ``value`` (the swept value, a unit in each key; {} for the nominal) and ``changes`` (in
     words). How it differs from the nominal: ``variant``, re-extract on the variant's board, stackup and
-    settings; else the nominal's extraction is reused and ``edit_inputs(ChannelInputs)`` /
-    ``edit_built(BuiltChannel)`` change the channel before and after the build (``service.si._prepare``).
-    Part 2 adds the IBIS kinds as further run makers (:data:`_RUNS`) over the same fields."""
+    settings; else the run is offered the nominal's extraction (taken when its shortest edge is the
+    nominal's) and ``edit_channel(SiChannel)`` (the project's channel entry, e.g. another buffer),
+    ``edit_inputs(ChannelInputs)`` / ``edit_built(BuiltChannel)`` (each corner's) change the channel before
+    and after the build (``service.si._prepare``)."""
     kind: str
     label: str
     value: Dict[str, Any]
@@ -113,10 +133,7 @@ class SweepRun:
     variant: Optional[V.StackupVariant] = None
     edit_inputs: Optional[Callable[[Any], Any]] = None
     edit_built: Optional[Callable[[Any], Any]] = None
-
-    @property
-    def reuses_extraction(self) -> bool:
-        return self.kind != NOMINAL_RUN and self.variant is None
+    edit_channel: Optional[Callable[[SiChannel], SiChannel]] = None
 
 
 @dataclass
@@ -126,6 +143,7 @@ class _Done:
     run: SweepRun
     counts: Dict[str, int]
     ready: Optional[S._Ready] = None
+    reused: bool = False                   # it took the nominal run's extraction as it is
     error: Optional[Dict[str, str]] = None
     warnings: List[str] = field(default_factory=list)
     docs: Optional[Dict[str, Any]] = None
@@ -219,23 +237,83 @@ def _variant_runs(project: Project, ch: SiChannel) -> List[SweepRun]:
     return out
 
 
-#: The runs of each kind this part runs (part 2 adds "corners" and "buffers").
+def _corner_runs(project: Project, ch: SiChannel) -> List[SweepRun]:
+    """None: every IBIS run is solved over its corners (Q1 a); the kind is the nominal across them."""
+    return []
+
+
+def _with_buffer(model: str) -> Callable[[SiChannel], SiChannel]:
+    def edit(ch: SiChannel) -> SiChannel:
+        return dataclasses.replace(ch, driver=dataclasses.replace(ch.driver, buffer=model))
+    return edit
+
+
+def _selectors(project: Project, model: str) -> Dict[str, List[str]]:
+    """The [Model Selector]s of si model ``model``'s file: {name: its entries' [Model] names}; {} when the
+    file cannot be read (the nominal run says why)."""
+    try:
+        files = S._ibis_files(project, [model])
+    except S._Blocked:
+        return {}
+    return {name: [e.model_name for e in sel.entries]
+            for name, sel in files[model].index.model_selectors.items()}
+
+
+def _buffer_runs(project: Project, ch: SiChannel) -> List[SweepRun]:
+    d = ch.driver
+    selectors = _selectors(project, d.model)
+    runs: Dict[str, SweepRun] = {}
+    for name in ch.sweep.buffers:
+        entries = selectors.get(name)
+        for model in entries or [name]:
+            label = f"buffer {model}" + (f" ({name})" if entries else "")
+            via = f", an entry of [Model Selector] {name}," if entries else ""
+            runs.setdefault(label, SweepRun(
+                BUFFERS, label, {"buffer": model, **({"model_selector": name} if entries else {})},
+                (f"driver buffer {model}{via} in place of {d.buffer} (si model {d.model}): its tables, "
+                 "levels and edge at each corner; the extraction is the nominal run's when its shortest "
+                 "edge is the nominal's, else its own at its edge (through the cache)",),
+                edit_channel=_with_buffer(model)))
+    return list(runs.values())
+
+
+#: The runs each kind adds to the nominal.
 _RUNS: Dict[str, Callable[[Project, SiChannel], List[SweepRun]]] = {
-    SERIES_R: _series_r_runs, C_LOAD: _c_load_runs, STACKUP: _variant_runs}
+    CORNERS: _corner_runs, SERIES_R: _series_r_runs, BUFFERS: _buffer_runs, C_LOAD: _c_load_runs,
+    STACKUP: _variant_runs}
 
 
 def _defined(project: Project, ch: SiChannel) -> List[str]:
     s = ch.sweep
-    have = {"corners": s.corners is not None, SERIES_R: bool(s.series_r_ohm), "buffers": bool(s.buffers),
-            C_LOAD: bool(s.c_load_f), STACKUP: bool(project.si.stackup_variants)}
+    have = {CORNERS: s.corners is not None or S._uses_ibis(ch), SERIES_R: bool(s.series_r_ohm),
+            BUFFERS: bool(s.buffers), C_LOAD: bool(s.c_load_f), STACKUP: bool(project.si.stackup_variants)}
     return [k for k in ALL_KINDS if have[k]]
+
+
+def _with_channel(project: Project, ch: SiChannel) -> Project:
+    """``project`` with ``ch`` in place of its namesake (a shallow copy: the board, the models and every
+    other entry are the project's own)."""
+    out = copy.copy(project)
+    out.si = dataclasses.replace(project.si, channels=[ch if c.name == ch.name else c
+                                                       for c in project.si.channels])
+    return out
+
+
+def _sweep_corners(project: Project, ch: SiChannel) -> Project:
+    """The project whose channel runs the sweep's corners (``sweep: corners``, an IBIS driver's: the
+    project refuses them on a simple one) in every run; else as it is (the driver's)."""
+    if ch.sweep.corners is None or not ch.driver.model:
+        return project
+    return _with_channel(project, dataclasses.replace(
+        ch, driver=dataclasses.replace(ch.driver, corners=tuple(ch.sweep.corners))))
 
 
 def _kinds(sweep, project: Project, ch: SiChannel, name: str) -> List[str]:
     """The kinds asked for, in :data:`ALL_KINDS`'s order: ``sweep`` True (every kind the project defines for
     the channel), a kind or a list of kinds."""
-    how = (f"set the values in the project (the channel's sweep: {SERIES_R}, {C_LOAD}; si.stackup_variants) "
-           "and name the kinds to run, or true for every kind the channel defines")
+    how = (f"set the values in the project (the channel's sweep: {CORNERS}, {SERIES_R}, {BUFFERS}, "
+           f"{C_LOAD}; si.stackup_variants) and name the kinds to run, or true for every kind the channel "
+           f"defines ({CORNERS} by default for a channel with an IBIS end)")
     if sweep is True:
         wanted = None
     elif isinstance(sweep, str):
@@ -256,12 +334,10 @@ def _kinds(sweep, project: Project, ch: SiChannel, name: str) -> List[str]:
                            f"{', '.join(ALL_KINDS)})", how)
     missing = [k for k in wanted if k not in defined]
     if missing:
+        why = (": its ends are simple models, solved at one corner, nominal (corners are an IBIS model's, "
+               "D9)" if CORNERS in missing and not S._uses_ibis(ch) else "")
         raise ServiceError(E.INVALID_INPUT,
-                           f"{name}: channel {ch.name} defines no {', '.join(missing)} sweep", how)
-    later = [k for k in wanted if k not in KINDS]
-    if later:                                           # part 2, after Task 3.3 (the IBIS production path)
-        raise ServiceError(E.INVALID_INPUT, f"{name}: the {', '.join(later)} sweep (IBIS models) is not "
-                           "available yet (Task 3.6 part 2)", f"sweep the kinds {', '.join(KINDS)}")
+                           f"{name}: channel {ch.name} defines no {', '.join(missing)} sweep{why}", how)
     return [k for k in ALL_KINDS if k in wanted]
 
 
@@ -298,6 +374,7 @@ def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S._Plan,
     keys = V.count_keys(cache)
     done: List[_Done] = []
     nominal: Optional[S._Ready] = None
+    ch = proj.si.channel(plan.name)
     for k, run in enumerate(runs, 1):
         S._check_cancel(cancelled, f"SI sweep of {plan.name}")
         if progress is not None:
@@ -322,14 +399,18 @@ def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S._Plan,
                 d.warnings = ([f"stackup: {w}" for w in stack_v.warnings if w not in stackup.warnings]
                               + V._mask_warnings(stack_v, run.variant))
             else:
-                d.ready = S._prepare(board, proj, plan, stackup, settings, window_mm, cache, workers,
+                proj_r = proj if run.edit_channel is None else _with_channel(proj, run.edit_channel(ch))
+                d.ready = S._prepare(board, proj_r, plan, stackup, settings, window_mm, cache, workers,
                                      progress, cancelled, said, reuse=nominal, edit_inputs=run.edit_inputs,
-                                     edit_built=run.edit_built)
+                                     edit_built=run.edit_built, raw=raw)
         except S._Blocked as b:
+            hint = getattr(b, "hint", "") or S.HINTS[b.code]        # an IBIS problem's own (Task 3.3)
             if run.kind == NOMINAL_RUN:
+                held = ("; nothing is swept: the sweep is not judged"
+                        if b.code == E.SI_IBIS_NOT_IN_LIBRARY else "")
                 raise ServiceError(b.code, f"{path.name}: SI sweep of {plan.name}: the nominal channel "
-                                   f"{b.text}", S.HINTS[b.code]) from None
-            d.error = _error(b.code, f"{plan.name}, {run.label}: {b.text}", S.HINTS[b.code])
+                                   f"{b.text}{held}", hint) from None
+            d.error = _error(b.code, f"{plan.name}, {run.label}: {b.text}", hint)
         except meshing.MesherUnavailable as e:
             raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
         except Cancelled:
@@ -340,7 +421,9 @@ def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S._Plan,
                                    f"channel: {e}", S.HINTS[E.SOLVE_FAILED]) from None
             d.error = _error(E.SOLVE_FAILED, f"{plan.name}, {run.label}: {e}", S.HINTS[E.SOLVE_FAILED])
         if d.ready is not None:
-            if run.reuses_extraction:
+            d.reused = (nominal is not None and d.ready is not nominal
+                        and d.ready.extracted is nominal.extracted)
+            if d.reused:
                 cuts = done[0].counts.get("distinct_cuts", 0)
                 d.counts.update(distinct_cuts=cuts, cut_hits=cuts)
             else:
@@ -463,6 +546,8 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
     (plan,) = plans
     ch = proj.si.channel(plan.name)
     kinds = _kinds(sweep, proj, ch, path.name)
+    proj = _sweep_corners(proj, ch)                 # every run at the sweep's corners (Q1 a)
+    ch = proj.si.channel(plan.name)
     runs = [SweepRun(NOMINAL_RUN, NOMINAL_RUN, {}, ("the nominal channel: the project's values",))]
     for kind in kinds:
         runs += _RUNS[kind](proj, ch)
@@ -528,7 +613,7 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
                               title=f"{plan.name}: sweep of {kind}", v_low_v=ref.ready.v_low_v,
                               v_high_v=ref.ready.v_high_v)
         for k, d in enumerate(done):
-            if d.ready is not None and not d.run.reuses_extraction:
+            if d.ready is not None and not d.reused:
                 z0_png[d.run.label] = SI.write_png(d.ready.extraction, base.with_name(
                     f"{base.name}_z0.png" if k == 0 else f"{base.name}_z0_run{k}.png"))
     except OSError as e:
@@ -542,7 +627,7 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
     for d in done:
         doc: Dict[str, Any] = {"label": d.run.label, "kind": d.run.kind, "value": dict(d.run.value),
                                "changes": list(d.run.changes),
-                               "extraction_from": NOMINAL_RUN if d.run.reuses_extraction else None,
+                               "extraction_from": NOMINAL_RUN if d.reused else None,
                                "counts": dict(d.counts)}
         own = list(d.warnings)
         if d.ready is not None:

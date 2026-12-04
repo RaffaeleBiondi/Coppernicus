@@ -1,6 +1,8 @@
-"""SI sweeps, Task 3.6 part 1 (spec D9, A3 "sweeps reuse the accepted h", A5 ``solve_si(..., sweep=...)``,
+"""SI sweeps, Task 3.6 (spec D9, A3 "sweeps reuse the accepted h", A5 ``solve_si(..., sweep=...)``,
 CLI ``si sweep``, MCP ``si_sweep``, E4 M3 and M4): the non-IBIS kinds (series R per part, receiver C load,
-stackup variants), one kind at a time around the nominal (Q1 a), the extraction done once for the kinds
+stackup variants) and, part 2, the IBIS kinds (the corners every IBIS run is solved at, the driver's
+buffers: named, or a [Model Selector]'s entries), one kind at a time around the nominal (Q1 a), each IBIS
+run over its corners, the extraction done once for the kinds
 that change no geometry, each stackup variant re-extracted through the content-addressed cache with its
 hits reported, rule D across runs, the estimate as the sum of the runs, a cancel between runs, a failing
 run kept as its error; the document, the CSVs, the overlays and the HTML section. And the 4.1 material
@@ -8,8 +10,9 @@ ranges in the ``si extract`` document. Synthetic boards only.
 
 Gates (brief 3.6): the series-R plateau (the lattice identity to 1e-9, from the built circuit's own
 elements), the cut solves of a non-geometry sweep (solves = one run's, hits = (n - 1) x cuts), the stackup
-sweep's hits per variant, and the C-load sweep's rise time (sign only). The corner ordering gate is part 2
-(after Task 3.3)."""
+sweep's hits per variant, the C-load sweep's rise time (sign only), and the corner sweep's ordering from
+``ibis_truth`` (ordering only; the synthetic IBIS file imported into a temporary COPPERNICUS_IBIS_LIBRARY,
+never the user's)."""
 
 from __future__ import annotations
 
@@ -21,6 +24,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from shapely.geometry import box
+from test_si_ibis_production import DRV8, DRV12, IBS_SRC, PKG_SRC, TRUTH, file_ramp_t_r, it, model_entry
 from test_si_service import (
     R_OUT_OHM,
     SWING_V,
@@ -33,7 +37,10 @@ from test_si_service import (
 
 from coppernicus import cli
 from coppernicus.engine import synthetic as S
+from coppernicus.engine.si.ibis import index_ibis_file
+from coppernicus.ibis_library import ENV_LIBRARY
 from coppernicus.service import ServiceError
+from coppernicus.service import ibis as service_ibis
 from coppernicus.service import si as service
 
 EXACT = 1e-9                     # GC9: the lattice identity's tolerance (brief 3.6), relative
@@ -48,19 +55,20 @@ def _cache_in_tmp(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path_factory.mktemp("si-cache")))
 
 
-def _r_board():
+def _r_board(end_pad="1", line_mm=R_LINE_MM):
     """U1.1 (0, 0) -> 1.5 mm of F.Cu -> R1 (pads at 1.5 and 2.5 mm, Value 33R) -> R_LINE_MM of F.Cu -> U2.1,
     over a GND plane on In1.Cu (the synthetic microstrip's stackup and widths): the series resistor at
-    the driver, so the wave the line takes is set by r_out, the short stub's R_dc and R."""
+    the driver, so the wave the line takes is set by r_out, the short stub's R_dc and R. ``end_pad``: the
+    ends' pad number (an IBIS [Pin] row for the IBIS tests), ``line_mm`` the long line."""
     g, w, pad = S.SiLine, S.SiLine.W, S.SeriesR.R_PAD
     b = S.SyntheticBoard("si_sweep_r", S.si_stackup())
-    b.square_pad("U1", "1", "SIG_A", 0.0, 0.0, g.PAD, value="DRIVER")
+    b.square_pad("U1", end_pad, "SIG_A", 0.0, 0.0, g.PAD, value="DRIVER")
     for pin, net, x in (("1", "SIG_A", 1.5), ("2", "SIG_B", 2.5)):
         b.square_pad("R1", pin, net, x, 0.0, pad, value="33R", lib_id=S.SeriesR.LIB_ID)
-    b.square_pad("U2", "1", "SIG_B", 2.5 + R_LINE_MM, 0.0, g.PAD, layers=(S.F,), value="RECEIVER")
+    b.square_pad("U2", end_pad, "SIG_B", 2.5 + line_mm, 0.0, g.PAD, layers=(S.F,), value="RECEIVER")
     b.track("SIG_A", S.F, w, (0.0, 0.0), (1.5, 0.0))
-    b.track("SIG_B", S.F, w, (2.5, 0.0), (2.5 + R_LINE_MM, 0.0))
-    b.zone("GND", S.IN1, box(-5.0, -5.0, R_LINE_MM + 8.0, 5.0))
+    b.track("SIG_B", S.F, w, (2.5, 0.0), (2.5 + line_mm, 0.0))
+    b.zone("GND", S.IN1, box(-5.0, -5.0, line_mm + 8.0, 5.0))
     return b.snapshot()
 
 
@@ -426,6 +434,8 @@ def test_a_failing_run_is_its_error_and_the_finished_runs_are_kept(tmp_path, mon
 @pytest.mark.parametrize("sweep, channel_sweep, words", [
     (["bogus"], None, "no sweep kind bogus"),
     (["corners"], None, "defines no corners"),
+    (["corners"], None, "simple"),
+    (["buffers"], None, "defines no buffers"),
     (["c_load_f"], None, "defines no c_load_f"),
     (True, {}, "defines no sweep"),
     ({"series_r_ohm": {"R1": [22.0]}}, None, "kinds"),
@@ -524,3 +534,199 @@ def test_si_extract_shows_each_assumed_material_s_range(tmp_path):
     assert set(tan["low_end"]["counts"]) == set(tan["high_end"]["counts"])
     assert any("material ranges (spec D6)" in a for a in doc["assumptions"])
     assert not extract_unit_problems(doc), extract_unit_problems(doc)
+
+
+# ---------------------------------------------------------------------- part 2: the IBIS kinds
+
+IBIS_PAD = "A2"                  # a [Pin] row of the synthetic component without R/L/C (its [Package])
+IBIS_LINE_MM = 40.0
+SELECTOR = "SYN_IO33_SEL"        # a [Model Selector] of DRV12 then DRV8, written into a temp copy only
+
+
+@pytest.fixture(scope="module")
+def ibis_library(tmp_path_factory):
+    """A temporary IBIS library with the synthetic .ibs (and its .pkg) imported, as a user does; and a copy
+    of the file with a [Model Selector] (as test_si_ibis_assembly builds one), imported too."""
+    folder = tmp_path_factory.mktemp("sweep-ibis") / "library"
+    src = tmp_path_factory.mktemp("sweep-ibis-selector")
+    text = IBS_SRC.read_text(encoding="utf-8")
+    model = f"[Model]          {DRV12}\n"
+    assert text.count(model) == 1
+    selector = src / "synthetic_io33_sel.ibs"
+    block = f"[Model Selector] {SELECTOR}\n{DRV12}   12 mA\n{DRV8}    8 mA\n|\n"
+    selector.write_text(text.replace(model, block + model), encoding="utf-8")
+    (src / PKG_SRC.name).write_bytes(PKG_SRC.read_bytes())
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(ENV_LIBRARY, str(folder))
+        service_ibis.import_ibis(IBS_SRC)
+        service_ibis.import_ibis(selector)
+    return {"folder": folder, "selector": selector}
+
+
+@pytest.fixture
+def ibis(ibis_library, monkeypatch):
+    monkeypatch.setenv(ENV_LIBRARY, str(ibis_library["folder"]))
+    return ibis_library
+
+
+def _ibis_channel(sweep=None, *, buffer=DRV12, corners=None, **kw):
+    """The series-R channel with the synthetic IBIS buffer at both ends (model ``io``)."""
+    ch = _line_channel("IO", series=R1_33, driver_pin=f"U1.{IBIS_PAD}", receiver_pin=f"U2.{IBIS_PAD}", **kw)
+    ch["driver"] = {"pin": f"U1.{IBIS_PAD}", "confirmed": True, "model": "io", "buffer": buffer}
+    if corners is not None:
+        ch["driver"]["corners"] = list(corners)
+    ch["receivers"] = [{"pin": f"U2.{IBIS_PAD}", "confirmed": True, "model": "io", "buffer": DRV12,
+                        "thresholds": "jesd8_lvcmos33"}]
+    ch["observe"] = ["R1.2"]
+    if sweep is not None:
+        ch["sweep"] = sweep
+    return ch
+
+
+def _ibis_project(tmp_path, sweep=None, *, models=None, **kw):
+    return _project(tmp_path, [], board=lambda: _r_board(IBIS_PAD, IBIS_LINE_MM),
+                    extra={"si": {"models": models or [model_entry()],
+                                  "channels": [_ibis_channel(sweep, **kw)]}})
+
+
+def _probe_edge(run, corner, pin, key):
+    return run["channel"]["corners"][corner]["probes"][pin]["edges"][0][key]
+
+
+def test_gate_the_corner_sweep_orders_the_corners_as_the_truth_ramp(ibis, tmp_path):
+    """Gate (brief 3.6): the corner sweep's ordering from ``ibis_truth`` (ordering only). Corners are the
+    default kind of an IBIS channel (D9: every IBIS simulation runs typ, min and max) and, each IBIS run
+    being solved over its corners (Q1 a), the kind adds no run: it is the nominal compared across its
+    corners. The corners fastest to slowest: the production t_r of each and the driver pad's 10-90 % rise
+    in the comparison rows, against the truth's [Ramp] 20-80 % times; rule D: the shortest edge's corner
+    (max) accepts, the others reuse."""
+    doc = _solve(_ibis_project(tmp_path), sweep=True)
+    assert doc["kinds"] == ["corners"] and [r["label"] for r in doc["runs"]] == ["nominal"]
+    (run,) = doc["runs"]
+    assert list(run["channel"]["corners"]) == list(it.CORNERS)
+    truth = {c: min(TRUTH.ramp(e, c).dt_s for e in it.EDGES) for c in it.CORNERS}
+    order = sorted(it.CORNERS, key=truth.get)
+    assert order == ["max", "typ", "min"]
+    drv = run["channel"]["model"]["driver"]
+    assert sorted(it.CORNERS, key=lambda c: drv["corners"][c]["t_r_s"]) == order
+    rise = {r["corner"]: r["rise_time_s"] for r in doc["comparison"]
+            if r["probe"] == drv["pin"] and r["edge_index"] == 0}
+    assert set(rise) == set(it.CORNERS)
+    assert sorted(it.CORNERS, key=rise.get) == sorted(it.CORNERS, key=lambda c: TRUTH.ramp("rising", c).dt_s)
+    corners = run["channel"]["corners"]
+    assert corners["max"]["reused"] is False and corners["typ"]["reused"] and corners["min"]["reused"]
+    assert Path(doc["files"]["overlay_png"]["corners"]).is_file()
+
+
+def test_the_sweep_corners_are_every_run_s_corners(ibis, tmp_path):
+    """The channel's sweep corners (``sweep: corners``, None: the driver's) are the corners every run of
+    the sweep is solved at, whatever kinds run: the rows compare like for like."""
+    path = _ibis_project(tmp_path, {"corners": ["min", "max"], "c_load_f": [5e-12]})
+    for kinds, out in ((True, "all"), (["c_load_f"], "c_load")):
+        doc = _solve(path, sweep=kinds, out_dir=tmp_path / out)
+        assert [r["label"] for r in doc["runs"]] == ["nominal", "c_load = 5e-12 F"]
+        assert all(list(r["channel"]["corners"]) == ["min", "max"] for r in doc["runs"])
+        assert doc["kinds"] == (["corners", "c_load_f"] if kinds is True else ["c_load_f"])
+
+
+def test_the_part_1_kinds_change_an_ibis_channel_and_solve_its_cuts_once(ibis, tmp_path, monkeypatch):
+    """Series R and C load on an IBIS channel (GC4: the run solves what its document says): each run's
+    circuit has its value (the model's lumped part and C load), its waveform differs from the nominal's
+    at every corner, and the cuts are solved once for the sweep (the single run's count), each later run
+    reusing the nominal extraction (solves 0, hits = the nominal's distinct cuts); rule D across the runs
+    and corners."""
+    from coppernicus.engine.si import extract as X
+    solved = []
+    real = X._cut_result
+
+    def counted(cut, settings, key):
+        solved.append(key)
+        return real(cut, settings, key)
+    monkeypatch.setattr(X, "_cut_result", counted)
+    path = _ibis_project(tmp_path, {"series_r_ohm": {"R1": [5.0]}, "c_load_f": [5e-12]})
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache-single"))
+    single = _solve(path, workers=1)
+    one_run = len(solved)
+    assert one_run > 0 and single["channels"][0]["verdict"] != "error"
+    solved.clear()
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache-sweep"))
+    doc = _solve(path, sweep=["series_r_ohm", "c_load_f"], workers=1, out_dir=tmp_path / "sweep")
+    assert len(solved) == one_run
+    runs = _by_label(doc)
+    assert list(runs) == ["nominal", "R1 = 5 ohm", "c_load = 5e-12 F"]
+    cuts = runs["nominal"]["counts"]["distinct_cuts"]
+    for label in ("R1 = 5 ohm", "c_load = 5e-12 F"):
+        run = runs[label]
+        assert run["extraction_from"] == "nominal" and run["counts"]["solves"] == 0
+        assert run["counts"]["cut_hits"] == cuts
+        assert list(run["channel"]["corners"]) == list(it.CORNERS)
+        assert all(c["reused"] for c in run["channel"]["corners"].values()), label
+    (part,) = [x for x in runs["R1 = 5 ohm"]["channel"]["model"]["lumped"] if x["kind"] == "part"]
+    assert part["values"]["r_ohm"] == pytest.approx(5.0, rel=EXACT)
+    assert any(x["kind"] == "c_load" for x in runs["c_load = 5e-12 F"]["channel"]["model"]["lumped"])
+    rx = f"U2.{IBIS_PAD}"
+    for c in it.CORNERS:
+        r_nom = _probe_edge(runs["nominal"], c, "R1.2", "v_max_v")
+        assert abs(_probe_edge(runs["R1 = 5 ohm"], c, "R1.2", "v_max_v") - r_nom) > 1e-3, c
+        assert (_probe_edge(runs["c_load = 5e-12 F"], c, rx, "rise_time_s")
+                > _probe_edge(runs["nominal"], c, rx, "rise_time_s")), c
+
+
+def test_a_buffer_sweep_runs_each_named_buffer(ibis, tmp_path):
+    """Buffers (D9 drive/slew, spec: a list of model names): each named buffer replaces the driver's,
+    resolved as the driver's ``buffer:`` key is; the run names the [Model] it used, its edge is that
+    model's (the file's [Ramp] per corner, exact) and its extraction is the nominal's when the edge is
+    the same, else its own through the cache (the geometry unchanged: nothing solved again)."""
+    doc = _solve(_ibis_project(tmp_path, {"buffers": [DRV8]}), sweep=["buffers"])
+    runs = _by_label(doc)
+    assert list(runs) == ["nominal", f"buffer {DRV8}"]
+    run = runs[f"buffer {DRV8}"]
+    assert run["kind"] == "buffers" and run["value"] == {"buffer": DRV8}
+    drv = run["channel"]["model"]["driver"]
+    assert drv["buffer"] == DRV8 and runs["nominal"]["channel"]["model"]["driver"]["buffer"] == DRV12
+    model = index_ibis_file(IBS_SRC).parse_model(DRV8)
+    for c in it.CORNERS:
+        assert drv["corners"][c]["t_r_s"] == pytest.approx(file_ramp_t_r(model, c), rel=EXACT)
+    same_edge = math.isclose(drv["corners"]["max"]["t_r_s"],
+                             runs["nominal"]["channel"]["model"]["driver"]["corners"]["max"]["t_r_s"],
+                             rel_tol=EXACT)
+    assert run["extraction_from"] == ("nominal" if same_edge else None)
+    assert run["counts"]["solves"] == 0 and run["counts"]["cut_hits"] == run["counts"]["distinct_cuts"]
+
+
+def test_a_model_selector_in_the_buffers_runs_each_of_its_entries(ibis, tmp_path):
+    """"Model Selector alternatives or named" (brief 3.6): a [Model Selector] named in sweep: buffers runs
+    each of its entries (the [Model] each run used named in its label and value, the selector beside it);
+    a [Model] name runs itself."""
+    sel = ibis["selector"]
+    models = [model_entry(sha=__import__("hashlib").sha256(sel.read_bytes()).hexdigest())]
+    models[0]["ibis"]["library"] = sel.name
+    doc = _solve(_ibis_project(tmp_path, {"buffers": [SELECTOR]}, models=models), sweep=["buffers"])
+    runs = _by_label(doc)
+    labels = [f"buffer {DRV12} ({SELECTOR})", f"buffer {DRV8} ({SELECTOR})"]
+    assert list(runs) == ["nominal", *labels], list(runs)
+    for label, model in zip(labels, (DRV12, DRV8)):
+        assert runs[label]["value"] == {"buffer": model, "model_selector": SELECTOR}
+        assert runs[label]["channel"]["model"]["driver"]["buffer"] == model
+
+
+def test_a_buffer_the_file_does_not_give_is_that_run_s_error(ibis, tmp_path):
+    """A buffer that cannot be built is that run's error with the IBIS problem's own hint; the others are
+    kept."""
+    doc = _solve(_ibis_project(tmp_path, {"buffers": ["NO_SUCH_BUFFER", DRV8]}), sweep=["buffers"])
+    runs = _by_label(doc)
+    err = runs["buffer NO_SUCH_BUFFER"]["error"]
+    assert doc["verdict"] == "error" and err["code"] == "si_ibis_invalid"
+    assert "NO_SUCH_BUFFER" in err["message"] and err["hint"] != service.HINTS["si_ibis_invalid"]
+    assert "channel" in runs["nominal"] and "channel" in runs[f"buffer {DRV8}"]
+
+
+def test_a_sweep_whose_model_is_not_in_the_library_is_not_judged(ibis, tmp_path, capsys):
+    """Task 3.3's rule for a model whose file is not in the IBIS library (not judged, exit 3, the import
+    hint): the sweep has nothing to run, so the call says so with that code and hint; the CLI exits 3."""
+    path = _ibis_project(tmp_path, {"c_load_f": [1e-12]}, models=[model_entry(sha="0" * 64)])
+    with pytest.raises(ServiceError) as e:
+        _solve(path, sweep=True)
+    assert e.value.code == "si_ibis_not_in_library" and "import" in e.value.hint
+    assert "not judged" in e.value.message
+    assert cli.main(["si", "sweep", str(path), "--out", str(tmp_path / "o")]) == 3
