@@ -70,7 +70,7 @@ from coppernicus.results import (
     SiRoute,
     SiSegment,
 )
-from coppernicus.si_verdicts import Verdict, combine, ranked
+from coppernicus.si_verdicts import Source, Verdict, combine, ranked
 
 # Accuracy classes (reported, never a verdict).
 WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE = (
@@ -296,9 +296,12 @@ def _accuracy_text(acc: Dict[str, Any], n_short: int) -> str:
 
 def channel_verdict(ch: SiChannelResult) -> Tuple[str, str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """The channel's Z0 verdict (module docstring), its note, the failed sections ``{item, channel,
-    net, leg, start_mm, end_mm, layer, limit, limit_ohm, z_ohm, z_low_ohm, z_high_ohm, estimate_pct,
-    reason}`` and the sections with a limit not judged ``{item, channel, net, leg, start_mm, end_mm,
-    limit, reason}``."""
+    net, leg, start_mm, end_mm, layer, limit, limit_ohm, limit_kind, z_ohm, value, z_low_ohm, z_high_ohm,
+    estimate_pct, source, verdict, reason}`` and the sections with a limit not judged ``{item, channel,
+    net, leg, start_mm, end_mm, limit, limit_ohm, limit_kind, z_ohm, value, source, verdict, reason}``.
+    ``limit`` is the limit's key name ("z0_min_ohm", None when no one limit is concerned), ``limit_ohm``
+    its value; ``value`` is the section's Z0 (Ω, None when not extracted) and ``source`` the user's limit
+    in the waveform entries' form (D8; Step D review S M9)."""
     failed: List[Dict[str, Any]] = []
     held: List[Dict[str, Any]] = []
     passed = 0
@@ -310,17 +313,18 @@ def channel_verdict(ch: SiChannelResult) -> Tuple[str, str, List[Dict[str, Any]]
                      "start_mm": seg.start_mm, "end_mm": seg.end_mm}
             if verdict == FAIL:
                 lo, hi = z0_band(seg.z_ohm, seg.estimate_pct)          # type: ignore[arg-type]
-                failed.append({**where, "layer": seg.layer, "limit": key,
-                               "limit_ohm": ch.z0_min_ohm if key == "z0_min_ohm" else ch.z0_max_ohm,
-                               "z_ohm": seg.z_ohm, "z_low_ohm": lo, "z_high_ohm": hi,
-                               "estimate_pct": seg.estimate_pct, "reason": reason})
+                failed.append({**where, "layer": seg.layer, **_z0_limit(ch, key), "z_ohm": seg.z_ohm,
+                               "value": seg.z_ohm, "z_low_ohm": lo, "z_high_ohm": hi,
+                               "estimate_pct": seg.estimate_pct, "verdict": FAIL, "reason": reason})
             elif verdict == NOT_JUDGED and limited:
-                held.append({**where, "limit": key, "reason": reason})
+                held.append({**where, **_z0_limit(ch, key), "z_ohm": seg.z_ohm, "value": seg.z_ohm,
+                             "verdict": NOT_JUDGED, "reason": reason})
             elif verdict == PASS:
                 passed += 1
     if limited and not (failed or held or passed):
         held.append({"item": f"{ch.name}: no section to judge", "channel": ch.name, "net": "", "leg": None,
-                     "start_mm": None, "end_mm": None, "limit": None,
+                     "start_mm": None, "end_mm": None, **_z0_limit(ch, None), "z_ohm": None, "value": None,
+                     "verdict": NOT_JUDGED,
                      "reason": f"Z0 limits are set but no section of line is {SHORT_STRETCH_MM:g} mm or "
                                "longer (or none was extracted)"})
     if failed:
@@ -330,6 +334,15 @@ def channel_verdict(ch: SiChannelResult) -> Tuple[str, str, List[Dict[str, Any]]
     if passed:
         return PASS, RULE, failed, held
     return NOT_JUDGED, NO_LIMIT_NOTE, failed, held
+
+
+def _z0_limit(ch: SiChannelResult, key: Optional[str]) -> Dict[str, Any]:
+    """A Z0 entry's limit: its key name, value (Ω), kind ("min"/"max") and source (the user's
+    ``limits.<key>``; every limit set when no one limit is concerned, ``limit`` and ``limit_ohm`` None)."""
+    keys = [key] if key else [k for k in ("z0_min_ohm", "z0_max_ohm") if getattr(ch, k) is not None]
+    return {"limit": key, "limit_ohm": getattr(ch, key) if key else None,
+            "limit_kind": {"z0_min_ohm": "min", "z0_max_ohm": "max"}.get(key or ""),
+            "source": Source("user", key=", ".join(f"limits.{k}" for k in keys)).to_dict()}
 
 
 def extraction_verdict(channels: Sequence[SiChannelResult], blocked: Sequence[Dict[str, Any]] = ()
@@ -613,6 +626,17 @@ def solve_summary(channels: Sequence[Tuple[Dict[str, Any], Dict[str, Sequence[Ve
             "versions": dict(versions), "estimate": dict(estimate), "stats": dict(stats)}
 
 
+def ranked_keys(corner: Dict[str, Any]) -> set:
+    """The (probe, edge_index, item) of a corner's merely ranked entries (no limit, a value): the only
+    entries the verdict tables leave out (the measurements hold them; Step D review S I1)."""
+    return {(v["probe"], v["edge_index"], v["item"]) for v in corner.get("ranked", [])}
+
+
+def z0_entries(ch: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """A solved channel's Z0 entries that decide its verdict: its failed, then its not judged."""
+    return [x for x in list(ch.get("failed", [])) + list(ch.get("not_judged", [])) if x.get("check") == "z0"]
+
+
 def _num(x: Any, fmt: str = ".4g", scale: float = 1.0, unit: str = "") -> str:
     if x is None:
         return "–"
@@ -649,14 +673,20 @@ def solve_text(doc: Dict[str, Any]) -> List[str]:
                              "50 % "
                              f"{_num(d['delay_50_s'], '.4g', 1e12)} ps, to the threshold "
                              f"{_num(d['delay_threshold_last_s'], '.4g', 1e12)} ps")
+            skip = ranked_keys(c)
             for v in c["verdicts"]:
-                if v["verdict"] == NOT_JUDGED and v["limit"] is None:
+                if (v["probe"], v["edge_index"], v["item"]) in skip:
                     continue
                 src = (v.get("source") or {}).get("text", "")
                 lines.append(f"    {v['verdict'].upper():10s} {v['probe']} edge {v['edge_index']} "
                              f"{v['item']}: "
                              f"{_num(v['value'])} (limit {_num(v['limit'])}{', ' + src if src else ''})"
                              + (f" — {v['reason']}" if v.get("reason") else ""))
+        for x in z0_entries(ch):
+            src = (x.get("source") or {}).get("text", "")
+            lines.append(f"  {x['verdict'].upper():10s} Z0 {x['item']}: {_num(x.get('value'), unit='Ω')} "
+                         f"(limit {_num(x.get('limit_ohm'), unit='Ω')}{', ' + src if src else ''}) — "
+                         f"{x['reason']}")
         loss = ch.get("loss") or {}
         if loss.get("estimated"):
             lines.append(f"  unmodelled loss at {_num(loss['f_k_hz'], '.3g', 1e-9)} GHz: "
@@ -670,22 +700,29 @@ def solve_text(doc: Dict[str, Any]) -> List[str]:
     return lines
 
 
-SOLVE_CSV_HEADER = ["channel", "corner", "probe", "edge", "edge_index", "item", "value", "limit",
+SOLVE_CSV_HEADER = ["channel", "check", "corner", "probe", "edge", "edge_index", "item", "value", "limit",
                     "limit_kind", "source", "verdict", "reason"]
 
 
 def write_solve_csv(doc: Dict[str, Any], path) -> Path:
-    """The ``si solve`` verdict table (``--csv``): one row per verdict entry of every channel and corner
-    (ranked ones included), the unit in each item's name."""
+    """The ``si solve`` verdict table (``--csv``): one row per verdict entry of every channel, the unit
+    in each item's name. ``check`` "z0": the Z0 sections that decide the verdict (failed or not judged,
+    Step D review S I1), ``probe`` the section's place, ``item`` "z0_ohm", ``value`` its Z0 and ``limit``
+    the limit's value; ``check`` "waveform": every entry of every corner, ranked ones included."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(SOLVE_CSV_HEADER)
         for ch in doc["channels"]:
+            for x in z0_entries(ch):
+                w.writerow([ch["name"], "z0", "", x["item"], "", "", "z0_ohm", _cell(x.get("value")),
+                            _cell(x.get("limit_ohm")), x.get("limit_kind") or "",
+                            (x.get("source") or {}).get("text", ""), x["verdict"], x.get("reason") or ""])
             for corner, c in ch.get("corners", {}).items():
                 for v in c["verdicts"]:
-                    w.writerow([ch["name"], corner, v["probe"], v["edge"], v["edge_index"], v["item"],
+                    w.writerow([ch["name"], "waveform", corner, v["probe"], v["edge"], v["edge_index"],
+                                v["item"],
                                 _cell(v["value"]), _cell(v["limit"]), v["limit_kind"],
                                 (v.get("source") or {}).get("text", ""), v["verdict"], v.get("reason") or ""])
     return path

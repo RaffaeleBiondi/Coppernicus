@@ -11,9 +11,13 @@ import re
 from pathlib import Path
 
 import pytest
-from test_si_service import _line_channel, _project, _solve
+from test_si_service import _example_line_copy, _line_channel, _project, _solve
 
 from coppernicus.report import write_si_report
+from coppernicus.service import si as service
+from coppernicus.signal_integrity import solve_text, write_solve_csv
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "si"
 
 
 @pytest.fixture(autouse=True)
@@ -50,9 +54,10 @@ def test_the_report_holds_every_verdict_with_its_source_and_the_accuracy_line(so
     text = html.unescape(write_si_report(doc, tmp / "v.html").read_text(encoding="utf-8"))
     (ch,) = doc["channels"]
     corner = ch["corners"]["nominal"]
+    merely_ranked = {(v["probe"], v["edge_index"], v["item"]) for v in corner["ranked"]}
     for v in corner["verdicts"]:
-        if v["verdict"] == "not_judged" and v["limit"] is None:
-            continue
+        if (v["probe"], v["edge_index"], v["item"]) in merely_ranked:
+            continue                                      # in the measurement table (review S I1)
         row = re.search(rf"<tr data-item=\"{re.escape(v['item'])}\" data-edge=\"{v['edge_index']}\" "
                         rf"data-probe=\"{re.escape(v['probe'])}\"[^>]*>(.*?)</tr>", text, re.S)
         assert row, v["item"]
@@ -76,3 +81,70 @@ def test_the_report_has_a_measurement_table_per_probe_and_edge(solved):
     for pin, probe in ch["corners"]["nominal"]["probes"].items():
         for k, _ in enumerate(probe["edges"]):
             assert f'data-measure="nominal:{pin}:{k}"' in text
+
+
+def _three_outputs(doc, folder):
+    """The solve document's HTML page, its text report and its ``--csv`` rows (header first)."""
+    import csv
+    page = html.unescape(write_si_report(doc, folder / "r.html").read_text(encoding="utf-8"))
+    text = "\n".join(solve_text(doc))
+    with open(write_solve_csv(doc, folder / "r.csv"), encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    return page, text, rows
+
+
+@pytest.fixture(scope="module")
+def tight_doc(tmp_path_factory):
+    """The examples' si-tight project (exit 1): its Z0 section 49.7 ohm against z0_min_ohm 50.5 fails."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path_factory.mktemp("si-cache-tight")))
+        return service.solve_si(EXAMPLES / "si-tight.coppernicus.yml",
+                                out_dir=tmp_path_factory.mktemp("tight"))
+
+
+def test_every_listed_verdict_is_in_the_html_text_and_csv_z0_included(tight_doc, tmp_path):
+    """Review S I1 (si-tight): the document's failed and not judged entries decide the verdict; each
+    one, Z0 sections included, is in all three outputs with its value, limit, source and reason. Only
+    the merely ranked entries (no limit, a value: in neither list) stay out of the verdict tables."""
+    doc = tight_doc
+    z0 = [x for x in doc["failed"] + doc["not_judged"] if x["check"] == "z0"]
+    assert z0 and all(x["source"]["key"].startswith("limits.z0_") for x in z0)          # M9
+    page, text, rows = _three_outputs(doc, tmp_path)
+    for out in (page, text):
+        assert "49.7" in out and "50.5" in out and "below z0_min_ohm" in out
+    z0_rows = [r for r in rows if r["check"] == "z0"]
+    assert len(z0_rows) == len(z0)
+    for x, r in zip(z0, z0_rows):
+        assert r["item"] == "z0_ohm" and r["probe"] == x["item"] and float(r["value"]) == x["z_ohm"]
+        assert float(r["limit"]) == x["limit_ohm"] == 50.5 and r["limit_kind"] == "min"
+        assert r["source"] == x["source"]["text"] and r["verdict"] == x["verdict"]
+        assert r["reason"] == x["reason"]
+    for x in z0:
+        assert x["reason"] in page and x["reason"] in text and x["source"]["text"] in page
+    for x in doc["failed"] + doc["not_judged"]:
+        if x["check"] == "waveform":
+            assert any(r["check"] == "waveform" and r["item"] == x["item"] and r["probe"] == x["probe"]
+                       and r["edge_index"] == str(x["edge_index"]) and r["verdict"] == x["verdict"]
+                       for r in rows), x["item"]
+
+
+def test_a_channel_without_thresholds_says_why_it_is_not_judged_in_every_output(tmp_path):
+    """Review S I1 (si-line without thresholds and limits, exit 3): the 5 entries not judged for want of
+    input thresholds are in the HTML, the text and the CSV with their reason, so a reader can tell
+    why the run exited 3."""
+    path = _example_line_copy(tmp_path, receivers=[{"pin": "U4.1", "simple": {"c_in_f": 0.0},
+                                                    "confirmed": True}], limits={})
+    doc = service.solve_si(path, out_dir=tmp_path / "out")
+    assert doc["verdict"] == "not_judged" and not doc["failed"]
+    held = doc["not_judged"]
+    assert {x["item"] for x in held} == {"vil_crossings", "vih_crossings", "noise_margin_v",
+                                         "ringback_margin_v", "delay_threshold_s"}
+    page, text, rows = _three_outputs(doc, tmp_path)
+    reason = held[0]["reason"]
+    assert reason.startswith("no input thresholds") and all(x["reason"] == reason for x in held)
+    for x in held:
+        assert re.search(rf'<tr data-item="{re.escape(x["item"])}" data-edge="{x["edge_index"]}"', page)
+        assert re.search(rf"NOT_JUDGED +{re.escape(x['probe'])} edge {x['edge_index']} {x['item']}:", text)
+        assert any(r["item"] == x["item"] and r["verdict"] == "not_judged" and r["reason"] == reason
+                   for r in rows)
+    assert reason in page and reason in text
