@@ -458,20 +458,27 @@ def library_folder(*, project_dir: Union[str, Path, None] = None, env: Optional[
 
 def ensure_library_folder(folder: LibraryFolder) -> LibraryFolder:
     """The folder, made now (with its parents) if it is not there yet: ``created`` says so. A
-    folder already there is left as it is (nothing in it is touched)."""
+    folder already there, or made meanwhile by another import, is left as it is (nothing in it is
+    touched); a file there is refused."""
     path = folder.path
     if path.is_dir():
         return replace(folder, exists=True, created=False)
-    if path.exists():
-        raise IbisLibraryError(f"the IBIS library folder {path} is a file, not a folder",
-                               _refusal_hint(folder.source))
     try:
-        path.mkdir(parents=True, exist_ok=True)
+        path.mkdir(parents=True)
+    except FileExistsError as e:
+        if path.is_dir():               # made meanwhile by another import (two at once): use it
+            return replace(folder, exists=True, created=False)
+        if path.exists():
+            raise IbisLibraryError(f"the IBIS library folder {path} is a file, not a folder",
+                                   _refusal_hint(folder.source)) from None
+        error = e
     except OSError as e:
-        raise IbisLibraryError(f"the IBIS library folder {path} cannot be created ({e})",
-                               "check the permissions of its parent folder, or choose another folder: "
-                               f"{_SET_COMMAND}") from None
-    return replace(folder, exists=True, created=True)
+        error = e
+    else:
+        return replace(folder, exists=True, created=True)
+    raise IbisLibraryError(f"the IBIS library folder {path} cannot be created ({error})",
+                           "check the permissions of its parent folder, or choose another folder: "
+                           f"{_SET_COMMAND}")
 
 
 # ------------------------------------------------------------------------------------ the files

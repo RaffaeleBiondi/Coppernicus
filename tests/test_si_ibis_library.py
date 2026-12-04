@@ -167,6 +167,27 @@ def test_imports_of_the_same_file_at_once_are_safe(tmp_path, src):
     assert _files(tmp_path / "lib") == sorted([f"{SHA_IBS}/{IBS.name}", f"{SHA_PKG}/{PKG.name}"])
 
 
+def test_a_folder_made_meanwhile_by_another_import_is_used(tmp_path, monkeypatch):
+    """Found by the concurrent-import gate above under load (not in the review): a folder another
+    import makes between this one's "is it there" and its own creation is used as it is, not refused
+    as "a file, not a folder". Forced here: the first look says "not there", the folder then exists."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    real_is_dir, looks = Path.is_dir, []
+
+    def first_not_there(self):
+        looks.append(self)
+        return False if len(looks) == 1 else real_is_dir(self)
+    monkeypatch.setattr(Path, "is_dir", first_not_there)
+    folder = L.ensure_library_folder(L.LibraryFolder(lib, "environment", False))
+    assert (folder.exists, folder.created) == (True, False)
+    monkeypatch.setattr(Path, "is_dir", real_is_dir)
+    blocker = tmp_path / "blocker"
+    blocker.write_text("")
+    with pytest.raises(IbisLibraryError, match="is a file, not a folder"):
+        L.ensure_library_folder(L.LibraryFolder(blocker, "environment", False))
+
+
 # ------------------------------------------------------------------------ the folder, on first need
 
 def test_the_folder_is_created_once_and_only_on_first_need(tmp_path, src, capsys):
