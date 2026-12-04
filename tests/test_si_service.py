@@ -185,6 +185,8 @@ def test_the_estimate_is_returned_with_time_and_memory(line_doc):
     tr = est["transient"]
     assert tr["steps"] > 0 and tr["memory_bytes"] > 0 and tr["exceeds_memory"] is False
     assert tr["machine_memory_bytes"] is None or tr["machine_memory_bytes"] > tr["memory_bytes"]
+    assert tr["exceeds_steps"] is False and tr["max_steps"] >= tr["steps"]            # review S I2
+    assert tr["time_s"] == pytest.approx(tr["steps"] * tr["seconds_per_step"], rel=1e-9)   # M3 (one corner)
     assert est["text"]
 
 
@@ -436,6 +438,104 @@ def test_a_transient_beyond_the_machine_memory_needs_confirm_large(tmp_path, mon
     doc = _solve(path, confirm_large=True)
     (est,) = doc["estimate"]["channels"]
     assert est["transient"]["exceeds_memory"] is True and doc["channels"][0]["corners"]
+
+
+def test_steps_beyond_the_run_budget_are_estimated_and_lifted_by_confirm_large(tmp_path, monkeypatch):
+    """Review S I2: the estimate counts the first pair's steps against the run budget (exceeds_steps); over
+    it the solve is refused before anything runs (solve_too_large, a hint that names confirm_large), and
+    confirm_large lifts the step budget so the same channel solves (the review's probe: a long stimulus
+    passed the memory gate, then failed in the engine with a hint that confirm_large could not cure). The
+    budget is made small here (1000 steps) instead of the stimulus long: same rule, a fast test."""
+    from coppernicus.engine.si import solve as so
+    monkeypatch.setattr(so, "DEFAULT_MAX_STEPS", 1000)
+    path = _project(tmp_path, [_line_channel()])
+    with pytest.raises(ServiceError) as e:
+        _solve(path)
+    assert e.value.code == "solve_too_large" and "run budget of 1000 steps: over it" in e.value.message
+    assert "confirm_large" in e.value.hint
+    doc = _solve(path, confirm_large=True)
+    (est,) = doc["estimate"]["channels"]
+    assert est["transient"]["exceeds_steps"] is True and est["transient"]["max_steps"] == 1000
+    assert doc["channels"][0]["corners"]["nominal"]["verdicts"]
+
+
+def test_a_channel_over_the_budget_while_it_runs_loses_no_other_channel(tmp_path, monkeypatch):
+    """Review S I2 and M1: without confirm_large each pair may use the engine's half of this machine's
+    memory; a channel whose first pair is over it (past the estimate's gate at the whole machine) is that
+    channel's error, solve_too_large with a hint that helps, and the channel already solved is kept and
+    written (exit 2 through the error verdict)."""
+    from coppernicus.engine import ac
+    short = _line_channel("SHORT")
+    long_stim = {"kind": "clock", "frequency_hz": 1e8, "periods": 40, "delay_s": T0_S}
+    path = _project(tmp_path, [short, _line_channel("LONG", stimulus=long_stim)])
+    sized = {c["channel"]: c["transient"]["memory_bytes"] for c in _solve(path)["estimate"]["channels"]}
+    assert sized["LONG"] > 2 * sized["SHORT"]
+    half = (sized["SHORT"] + sized["LONG"]) // 2                   # between the two first pairs
+    monkeypatch.setattr(ac, "total_memory_bytes", lambda: 2 * half)
+    monkeypatch.setattr(service, "machine_memory_bytes", lambda: 10 ** 15)
+    doc = _solve(path, out_dir=tmp_path / "budget")
+    by_name = {c["name"]: c for c in doc["channels"]}
+    assert doc["verdict"] == "error" and "corners" in by_name["SHORT"]
+    assert Path(by_name["SHORT"]["waveform_csv"]).is_file()
+    err = by_name["LONG"]["error"]
+    assert err["code"] == "solve_too_large" and "run budget" in err["message"]
+    assert "confirm_large" in err["hint"]
+
+
+def test_said_hears_the_extraction_estimate_before_the_extraction(tmp_path):
+    """Review S M2 and M3: the extraction's estimate is heard before any leg is extracted and the
+    transient's (with its time, a measured per-step figure) once the circuit is built; the transient's
+    progress comes as whole percents (M4)."""
+    events = []
+    doc = _solve(_project(tmp_path, [_line_channel()]),
+                 said=lambda name, est: events.append(("said", est["stage"], est)),
+                 progress=lambda text: events.append(("progress", text, None)))
+    stages = [e[1] for e in events if e[0] == "said"]
+    assert stages == ["extraction", "transient"]
+    first_leg = next(i for i, e in enumerate(events) if e[0] == "progress" and ": leg " in e[1])
+    assert events.index(next(e for e in events if e[1] == "extraction")) < first_leg
+    tr = next(e[2] for e in events if e[1] == "transient")["transient"]
+    assert tr["time_s"] > 0 and tr["seconds_per_step"] > 0
+    assert doc["estimate"]["channels"][0]["transient"]["time_s"] == pytest.approx(tr["time_s"])
+    percents = [e[1] for e in events if e[0] == "progress" and e[1].endswith(" %")]
+    assert percents and percents[-1].endswith(": 100 %") and len(percents) <= 2 * 101
+
+
+def test_cancelling_inside_the_transient_stops_the_solve(tmp_path):
+    """Review S M13: a cancel asked once the transient has started is heard there (cancelled)."""
+    started = []
+
+    def progress(text):
+        if "transient" in text:
+            started.append(text)
+    with pytest.raises(ServiceError) as e:
+        _solve(_project(tmp_path, [_line_channel()]), progress=progress, cancelled=lambda: bool(started))
+    assert e.value.code == "cancelled" and started
+
+
+def test_si_extract_takes_the_session_solve_lock(tmp_path):
+    """Review S M13: si_extract (an MCP tool) holds the session's solve lock, as solve_si and the PDN
+    solves do, so two calls never share the extraction cache at once."""
+    session = Session(out_dir=tmp_path / "out")
+    held = []
+
+    class Lock:
+        def __enter__(self):
+            held.append(True)
+
+        def __exit__(self, *exc):
+            return False
+    session._solve_lock = Lock()
+    service.si_extract(_project(tmp_path, [_line_channel()]), session=session, workers=1)
+    assert held
+
+
+def test_the_pi_copper_thickness_warning_reaches_the_solve(tmp_path):
+    """Review S M5: si_solve warns, as si_extract does, that settings.copper_thickness_mm (a PI what-if)
+    is not applied to SI."""
+    path = _project(tmp_path, [_line_channel()], extra={"settings": {"copper_thickness_mm": {"F.Cu": 0.07}}})
+    doc = _solve(path)
+    assert any("copper_thickness_mm" in w and "not applied to SI" in w for w in doc["warnings"])
 
 
 # ---------------------------------------------------------------------- project-load warnings
