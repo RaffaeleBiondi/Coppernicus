@@ -1,6 +1,7 @@
-"""The user's IBIS library as documents (Task 3.5; spec D15, D17, A7): the one entry of the CLI
-``coppernicus si ibis import|list``, the MCP tools ``si_ibis_import`` and ``si_ibis_list`` and,
-later, the app's library window. The folder, the layout and the atomic copy are
+"""The user's IBIS library as documents (Task 3.5; spec D15, D17, A7) and IBIS inspect (Task 3.4; spec
+A5, E4 M3): the one entry of the CLI ``coppernicus si ibis import|list|library|inspect``, the MCP tools
+``si_ibis_import``, ``si_ibis_list`` and ``si_ibis_inspect`` and, later, the app's library window.
+The folder, the layout and the atomic copy are
 :mod:`coppernicus.ibis_library`'s; this module reads the files with the IBIS parser
 (``coppernicus.engine.si.ibis.parser``), which is why it sits in the service layer.
 
@@ -20,7 +21,11 @@ raising :class:`~coppernicus.service.errors.ServiceError` (``code``, ``message``
 * :func:`list_ibis`: every file of the library with its name, sha256, size, components, models and
   package models, and ``intact`` (its bytes still have the sha256 it is filed under; False: changed
   since it was imported, which resolve refuses). A file that cannot be read is listed with its
-  ``error``. Nothing is created.
+  ``error``. Nothing is created;
+* :func:`ibis_inspect`: what Coppernicus reads and uses of one .ibs or .pkg file, given by its path or
+  by its name in the library (``coppernicus.engine.si.ibis.check``: every keyword used or ignored with
+  the reason, the models, each pin's package, the package models, the diagnostics and limits hit), with
+  the .pkg files its [Package Model]s need (next to it, or in the library). Nothing is created.
 
 The source file is read once (at most the parser's ``MAX_FILE_BYTES``); those bytes are parsed,
 hashed and written, so what is stored is what was checked. Reading indexes the file (header,
@@ -331,3 +336,215 @@ def list_ibis() -> Dict[str, Any]:
                         f"{'was' if len(other) == 1 else 'were'} passed over: {', '.join(other[:10])}"
                         + (" ..." if len(other) > 10 else ""))
     return {**_folder_doc(folder), "files": files, "warnings": warnings}
+
+
+# ------------------------------------------------------------------ inspect (Task 3.4; spec A5, E4 M3)
+
+def _library_matches(name: str, sha256: Optional[str]) -> List[LIB.LibraryEntry]:
+    """The library files called ``name`` (and with that ``sha256`` when given); nothing is created."""
+    folder = _folder()
+    entries, _ = LIB.library_entries(folder.path)
+    return [e for e in entries if e.name == name and (sha256 is None or e.sha256 == sha256)]
+
+
+def _library_pkg_indexes(index: IbisIndex, ibs_name: str,
+                         warnings: List[str]) -> List[Tuple[str, str, IbisIndex]]:
+    """The library's .pkg files (intact ones: their bytes have the sha256 they are filed under) that
+    define the package models the .ibs names and does not define, as (name, sha256, index): the one
+    named like the .ibs first, then by name (the rule of the import, :func:`_pkg_candidates`)."""
+    needed = [c.package_model_name for c in index.components
+              if c.package_model_name and c.package_model_name not in index.packages]
+    if not needed:
+        return []
+    entries, _ = LIB.library_entries(_folder().path)
+    stem = Path(ibs_name).stem.casefold()
+    pkgs = sorted((e for e in entries if _kind(e.name) == "pkg"),
+                  key=lambda e: (Path(e.name).stem.casefold() != stem, e.name.casefold(), e.name, e.sha256))
+    out: List[Tuple[str, str, IbisIndex]] = []
+    found: set = set()
+    for e in pkgs:
+        if all(n in found for n in needed):
+            break
+        try:
+            data = _read(e.path)
+            if hashlib.sha256(data).hexdigest() != e.sha256:
+                warnings.append(f"{e.name} ({e.sha256}) in the IBIS library has changed since it was "
+                                "imported: not read for its package models")
+                continue
+            pkg = _index(data, e.name)
+        except ServiceError as err:
+            warnings.append(f"{e.name} in the IBIS library was not read for its package models: "
+                            f"{err.message}")
+            continue
+        if any(n in pkg.packages and n not in found for n in needed):
+            found.update(n for n in needed if n in pkg.packages)
+            out.append((e.name, e.sha256, pkg))
+    return out
+
+
+def _path_pkg_indexes(source: Path, index: IbisIndex,
+                      warnings: List[str]) -> List[Tuple[str, str, IbisIndex]]:
+    """The .pkg files next to ``source`` that define the package models it names and does not define
+    (the import's rule: :func:`_pkg_candidates`), as (name, sha256, index); nothing is copied."""
+    needed = [c.package_model_name for c in index.components
+              if c.package_model_name and c.package_model_name not in index.packages]
+    if not needed:
+        return []
+    out: List[Tuple[str, str, IbisIndex]] = []
+    found: set = set()
+    for path in _pkg_candidates(source, warnings):
+        if all(n in found for n in needed):
+            break
+        try:
+            data = _read(path)
+            pkg = _index(data, path.name)
+        except ServiceError as e:
+            warnings.append(f"{path.name} next to {source.name} was not read for its package models: "
+                            f"{e.message}")
+            continue
+        if any(n in pkg.packages and n not in found for n in needed):
+            found.update(n for n in needed if n in pkg.packages)
+            out.append((path.name, hashlib.sha256(data).hexdigest(), pkg))
+    return out
+
+
+def _diag_doc(d) -> Dict[str, Any]:
+    return {"severity": d.severity, "code": d.code, "message": d.message, "file": d.file, "line": d.line,
+            "keyword": d.keyword}
+
+
+_SPEC_SUFFIX = {"V": "v", "s": "s", "ohm": "ohm", "F": "f", "A": "a", "V*s": "v_s"}
+
+
+def _spec_doc(s) -> Dict[str, Any]:
+    """A [Model Spec] entry: every value key names its unit (GC3); an entry of unknown unit is flagged,
+    without values (a unitless key is never written)."""
+    suffix = _SPEC_SUFFIX.get(s.unit)
+    if suffix is None:
+        return {"subparameter": s.subparameter, "unit_known": False,
+                "note": "a [Model Spec] subparameter Coppernicus does not know: its unit is unknown, so its "
+                        "values are not listed (every value key names its unit)"}
+    return {"subparameter": s.subparameter, "unit_known": True, f"typ_{suffix}": s.typ,
+            f"min_{suffix}": s.min, f"max_{suffix}": s.max}
+
+
+def _ramp_doc(c) -> Dict[str, Any]:
+    return {"edge": c.edge, "corner": c.corner, "waveform": c.waveform, "line": c.line,
+            "table_rate_v_per_s": c.table_rate_v_per_s, "ramp_rate_v_per_s": c.ramp_rate_v_per_s,
+            "relative_difference_fraction": c.relative_difference, "tolerance_fraction": c.tolerance,
+            "consistent": c.consistent}
+
+
+def _keyword_doc(k) -> Dict[str, Any]:
+    return {"keyword": k.keyword, "name": k.name, "occurrences": k.occurrences, "first_line": k.first_line,
+            "category": k.category, "reason": k.reason, "main_occurrences": k.main_occurrences,
+            "other_occurrences": [{"occurrences": u.occurrences, "category": u.category, "reason": u.reason,
+                                   "first_line": u.first_line} for u in k.others]}
+
+
+def _model_doc(m) -> Dict[str, Any]:
+    return {"name": m.name, "line": m.line, "model_type": m.model_type, "status": m.status,
+            "unsupported": list(m.unsupported),
+            "error": None if m.error is None else {"code": m.error.code, "message": m.error.message,
+                                                   "line": m.error.line},
+            "can_drive": m.can_drive, "can_receive": m.can_receive, "reduced_accuracy": m.reduced_accuracy,
+            "corners": {c.corner: {"error": c.error, "can_drive": c.can_drive,
+                                   "reduced_accuracy_reasons": list(c.reduced_accuracy_reasons),
+                                   "ramp_checks": [_ramp_doc(r) for r in c.ramp_checks],
+                                   "warnings": list(c.warnings)} for c in m.corners},
+            "model_spec": [_spec_doc(s) for s in m.model_spec]}
+
+
+def _pin_doc(p) -> Dict[str, Any]:
+    package = {corner: None if pk is None else {"source": pk.source, "r_ohm": pk.r_ohm, "l_h": pk.l_h,
+                                                "c_f": pk.c_f,
+                                                "package_columns": [list(c) for c in pk.columns]}
+               for corner, pk in zip(("typ", "min", "max"), p.packages)}
+    return {"pin": p.pin, "signal_name": p.signal_name, "model_name": p.model_name,
+            "pin_layout": p.pin_layout, "pin_mapping": p.pin_mapping, "package_model": p.package_model,
+            "package": package,
+            "warnings": list(p.warnings), "issues": [{"code": c, "message": m} for c, m in p.issues]}
+
+
+def _package_model_doc(p) -> Dict[str, Any]:
+    return {"name": p.name, "file": p.file, "line": p.line, "pin_count": p.pin_count,
+            "matrices": dict(p.matrices), "coupling": list(p.coupling), "status": p.status,
+            "unsupported": list(p.unsupported),
+            "error": None if p.error is None else {"code": p.error.code, "message": p.error.message,
+                                                   "line": p.error.line}}
+
+
+def ibis_inspect(source: str, *, sha256: Optional[str] = None, library_only: bool = False) -> Dict[str, Any]:
+    """What Coppernicus reads and uses of one .ibs or .pkg file (spec A5, E4 M3; the listing is
+    ``coppernicus.engine.si.ibis.check``'s): every keyword as used or ignored with the reason, the
+    models (unsupported, reduced accuracy, [Ramp] consistency, [Model Spec] with units), the package of
+    each [Pin] row at each corner, the package models (mutual terms used as the diagonal: a warning),
+    the reader's diagnostics and the limits hit. Nothing is written or created.
+
+    ``source``: a file path, or the name of a file in the user's IBIS library. A file at that path wins
+    (precedence: the path, then the library); a bare file name that is not a file there is looked up
+    in the library, where a name held under several sha256 must be given its ``sha256`` (giving one
+    looks in the library only, as does ``library_only``, the MCP tool's choice for a name). For a .ibs,
+    the .pkg files that define the [Package Model]s it names are read too: next to the file (the
+    import's rule), or, for a library file, among the library's .pkg files (the one named like the .ibs
+    first). Errors: ``file_not_found``, ``ibis_invalid`` (the reader refuses the file: its error, with
+    the code and line), ``ibis_library`` (an ambiguous name, an unusable library)."""
+    from coppernicus.engine.si.ibis.check import inspect_ibis
+
+    warnings: List[str] = []
+    path = Path(source).expanduser()
+    reference = None
+    intact: Optional[bool] = None
+    if sha256 is None and not library_only and path.is_file():
+        data = _read(path)
+        index = _index(data, path.name)
+        found_from = "path"
+        digest = hashlib.sha256(data).hexdigest()
+        pkgs = _path_pkg_indexes(path, index, warnings) if _kind(path.name) == "ibs" else []
+    else:
+        if Path(source).name != source or not source:
+            raise ServiceError(E.FILE_NOT_FOUND, f"no file {source}",
+                               "give the path of a .ibs or .pkg file, or the name of a file in the IBIS "
+                               "library (coppernicus si ibis list)")
+        matches = _library_matches(source, sha256)
+        if not matches:
+            what = f"{source} with sha256 {sha256}" if sha256 else source
+            raise ServiceError(E.FILE_NOT_FOUND, f"no file {what} here nor in the IBIS library",
+                               "give the path of a .ibs or .pkg file, or the name of a file in the IBIS "
+                               "library (coppernicus si ibis list)")
+        if len(matches) > 1:
+            raise ServiceError(IBIS_LIBRARY, f"the IBIS library holds {len(matches)} files called {source}: "
+                               + ", ".join(e.sha256 for e in matches),
+                               "give the sha256 of the one to inspect (coppernicus si ibis list shows them)")
+        entry = matches[0]
+        data = _read(entry.path)
+        index = _index(data, entry.name)
+        found_from = "library"
+        digest = hashlib.sha256(data).hexdigest()
+        intact = digest == entry.sha256
+        if not intact:
+            warnings.append(f"{entry.name} ({entry.sha256}) has changed since it was imported: these are "
+                            "its bytes now; a project that uses it is refused (import it again from the "
+                            "original)")
+        reference = {"library": entry.name, "sha256": entry.sha256}
+        pkgs = _library_pkg_indexes(index, entry.name, warnings) if _kind(entry.name) == "ibs" else []
+    report = inspect_ibis(index, package_indexes=[pkg for _, _, pkg in pkgs])
+    used_pkgs = {c.package_model_file for c in report.components}
+    package_files = [{"name": name, "sha256": sha, "package_models": list(pkg.packages)}
+                     for name, sha, pkg in pkgs if name in used_pkgs]
+    return {"file": index.file, "kind": _kind(index.file), "from": found_from, "sha256": digest,
+            "size_bytes": len(data), "reference": reference, "intact": intact,
+            "ibis_ver": report.ibis_ver, "keyword_lines": report.keyword_lines,
+            "keywords_used": [_keyword_doc(k) for k in report.used],
+            "keywords_ignored": [_keyword_doc(k) for k in report.ignored],
+            "components": [{"name": c.name, "package_model": c.package_model,
+                            "package_model_file": c.package_model_file, "pins": [_pin_doc(p) for p in c.pins]}
+                           for c in report.components],
+            "model_selectors": [{"name": n, "default_model": d, "models": list(ms)}
+                                for n, d, ms in report.model_selectors],
+            "models": [_model_doc(m) for m in report.models],
+            "package_models": [_package_model_doc(p) for p in report.package_models],
+            "package_files": package_files,
+            "diagnostics": [_diag_doc(d) for d in report.diagnostics],
+            "limits_hit": [_diag_doc(d) for d in report.limits_hit],
+            "assumptions": list(report.assumptions), "warnings": warnings + list(report.warnings)}

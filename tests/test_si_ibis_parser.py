@@ -799,6 +799,67 @@ def test_private_vendor_files_parse():
     assert math.isfinite(t_index) and t_index < 2.0
 
 
+def _keyword_names(path: Path) -> list:
+    """The keyword names of a file, one per keyword line, computed here (as tests/test_si_ibis_inspect.py
+    does, independently of the reader's scan)."""
+    out = []
+    for raw in path.read_bytes().decode("latin-1").split("\n"):
+        if raw.startswith("[") and "]" in raw:
+            out.append(" ".join(raw[1:raw.index("]")].replace("_", " ").lower().split()))
+    return out
+
+
+@pytest.mark.skipif(not PRIVATE, reason="COPPERNICUS_PRIVATE_IBIS not set")
+def test_private_vendor_files_inspect_without_an_exception():
+    """Task 3.4 (IBIS inspect) on every user .ibs/.pkg (with the .pkg files next to each): no exception,
+    and the listing's gate holds on each file (used + ignored names == the file's keyword names; the
+    occurrences add up to its keyword lines). Confidential: only integer counts and our own category
+    and status words leave :func:`_private_inspect_counts`; an exception is counted, never shown."""
+    counts = _private_inspect_counts(PRIVATE)
+    print("\nPRIVATE inspect:", dict(sorted(counts.items())))
+    assert counts["files"] > 0
+    assert counts["exceptions"] == 0
+    assert counts["gate_failed"] == 0 and counts["gate_held"] == counts["files"]
+
+
+def _private_inspect_counts(folder: str) -> collections.Counter:
+    from coppernicus.service.ibis import ibis_inspect
+
+    counts = collections.Counter()
+    t0 = time.perf_counter()
+    for path in sorted(p for p in Path(folder).rglob("*") if p.suffix.lower() in (".ibs", ".pkg")):
+        counts["files"] += 1
+        try:
+            doc = ibis_inspect(str(path))
+            names = _keyword_names(path)
+            used = {e["name"] for e in doc["keywords_used"]}
+            ignored = {e["name"] for e in doc["keywords_ignored"]}
+            total = sum(e["occurrences"] for e in doc["keywords_used"] + doc["keywords_ignored"])
+            held = (used | ignored == set(names) and not used & ignored and total == len(names)
+                    == doc["keyword_lines"])
+        except Exception:                                           # noqa: BLE001 (confidential)
+            counts["exceptions"] += 1
+            continue
+        counts["gate_held" if held else "gate_failed"] += 1
+        counts["keyword_lines"] += len(names)
+        counts["names_used"] += len(used)
+        for e in doc["keywords_ignored"]:
+            counts[f"names_ignored_{e['category']}"] += 1
+        for m in doc["models"]:
+            counts[f"models_{m['status']}"] += 1
+            counts["models_reduced_accuracy"] += m["reduced_accuracy"]
+            counts["ramp_checks"] += sum(len(c["ramp_checks"]) for c in m["corners"].values())
+            counts["ramp_checks_inconsistent"] += sum(not r["consistent"] for c in m["corners"].values()
+                                                      for r in c["ramp_checks"])
+        counts["pins"] += sum(len(c["pins"]) for c in doc["components"])
+        counts["pins_without_package"] += sum(p["package"]["typ"] is None for c in doc["components"]
+                                              for p in c["pins"])
+        counts["package_models_coupled"] += sum(bool(p["coupling"]) for p in doc["package_models"])
+        counts["limits_hit"] += len(doc["limits_hit"])
+    counts["seconds"] = round(time.perf_counter() - t0, 1)
+    return counts
+
+
 # -------------------------------------------------------------------- robustness
 
 
