@@ -82,8 +82,10 @@ def test_a_cutter_batch_is_not_taken_one_at_a_time_after_a_cancel():
 
 
 def test_cancel_during_window_growth_stops_within_one_walk(monkeypatch, tmp_path):
-    """A cancel when the window growth starts its second walk (a wider window): no further walk is
-    started, nothing more is solved, and the error is the cancel (not one section's failure)."""
+    """A cancel when the window growth starts its first walk (walks: the cutter's default window,
+    the given 0.7 mm, then 1.4 mm for the growth's doubled cuts): that walk stops at once, no
+    further walk is started, nothing is solved, and the error is the cancel (not one section's
+    failure)."""
     _rust()
     board = syn.neighbour_board()
     g, path = _path(board)
@@ -99,8 +101,8 @@ def test_cancel_during_window_growth_stops_within_one_walk(monkeypatch, tmp_path
     monkeypatch.setattr(X, "_solve_cut", lambda *a, **k: (solves.append(1), real_solve(*a, **k))[1])
     with pytest.raises(Cancelled):
         X.extract_channel(board, g, path, REFS, syn.si_materials(), window_mm=0.7,
-                          cache=X.ExtractionCache(tmp_path / "cache"), cancelled=lambda: len(walks) >= 2)
-    assert len(walks) == 2
+                          cache=X.ExtractionCache(tmp_path / "cache"), cancelled=lambda: len(walks) >= 3)
+    assert len(walks) == 3
     assert not solves
 
 
