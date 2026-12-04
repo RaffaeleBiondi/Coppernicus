@@ -19,7 +19,7 @@ TOOLS = {"open_board", "list_nets", "net_parts", "solve_rail", "get_problems", "
          "cut_current", "compare_results", "solve_project", "solve_tree", "report",
          "board_fields", "read_project", "write_project", "propose_fields", "copper_step",
          "compare_revisions", "solve_ac", "solve_noise", "solve_tolerance",
-         "si_ibis_import", "si_ibis_list", "si_propose_channel", "si_extract", "si_solve",
+         "si_ibis_import", "si_ibis_list", "si_ibis_inspect", "si_propose_channel", "si_extract", "si_solve",
          "si_export_spice"}
 
 

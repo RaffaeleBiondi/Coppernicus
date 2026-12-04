@@ -147,18 +147,18 @@ def test_file_package_differs_from_the_part_warning(index):
 def test_package_precedence_package_model_then_pin_then_package(index, pkg_index):
     """IBIS 8.0 section 7.2: [Package Model] (the .pkg's diagonal) > [Pin] R/L/C > [Package]."""
     a1 = assemble_pin(index, COMP, "A1", corner="typ", package_indexes=[pkg_index])
-    assert rlc(a1) == pytest.approx(pkg_diag("A1"), rel=REL)
+    assert rlc(a1) == pytest.approx(pkg_diag("A1"), rel=REL, abs=0.0)
     assert a1.package_model == PKG_MODEL and PKG_MODEL in a1.package.source
     assert any("mutual" in w for w in a1.package.warnings) and a1.package_columns == ()
     no_pkg = assemble_pin(index, COMP, "A1", corner="max")         # the .pkg not supplied: [Pin]
-    assert rlc(no_pkg) == pytest.approx((0.180, 3.20e-9, 0.55e-12), rel=REL)
+    assert rlc(no_pkg) == pytest.approx((0.180, 3.20e-9, 0.55e-12), rel=REL, abs=0.0)
     assert any(PKG_MODEL in w and "not supplied" in w for w in no_pkg.package.warnings)
     a3 = assemble_pin(index, COMP, "A3", corner="max")             # [Pin] L only, R and C from [Package]
-    assert rlc(a3) == pytest.approx((0.150, 2.85e-9, 0.40e-12), rel=REL)
+    assert rlc(a3) == pytest.approx((0.150, 2.85e-9, 0.40e-12), rel=REL, abs=0.0)
     # no [Pin] values: [Package], by magnitude (the file's max column is the larger)
     for corner, column in (("typ", "typ"), ("min", "max"), ("max", "min")):
         a2 = assemble_pin(index, COMP, "A2", corner=corner)
-        assert rlc(a2) == pytest.approx(package_value(column), rel=REL)
+        assert rlc(a2) == pytest.approx(package_value(column), rel=REL, abs=0.0)
 
 
 def test_package_corner_pairing_is_by_magnitude(index):
@@ -168,11 +168,11 @@ def test_package_corner_pairing_is_by_magnitude(index):
     and the pairing stated in the package's assumptions. On the synthetic file the max column is the
     larger one."""
     a2 = assemble_pin(index, COMP, "A2", corner="min")
-    assert rlc(a2) == pytest.approx((0.250, 3.50e-9, 0.60e-12), rel=REL)
+    assert rlc(a2) == pytest.approx((0.250, 3.50e-9, 0.60e-12), rel=REL, abs=0.0)
     assert a2.package_columns == (("R", "max"), ("L", "max"), ("C", "max"))
     assert any("larger of min/max at the min (slow/weak) corner" in a for a in a2.package.assumptions)
     a2 = assemble_pin(index, COMP, "A2", corner="max")
-    assert rlc(a2) == pytest.approx((0.150, 2.50e-9, 0.40e-12), rel=REL)
+    assert rlc(a2) == pytest.approx((0.150, 2.50e-9, 0.40e-12), rel=REL, abs=0.0)
     assert a2.package_columns == (("R", "min"), ("L", "min"), ("C", "min"))
     assert assemble_pin(index, COMP, "A2", corner="typ").package_columns == (("R", "typ"), ("L", "typ"),
                                                                            ("C", "typ"))
@@ -189,14 +189,15 @@ def test_package_and_c_comp_take_the_same_direction_on_swapped_columns():
                    "L_pkg            3.00nH       3.50nH       2.50nH\n")
     idx = index_ibis_text(text, FILE)
     slow = assemble_pin(idx, COMP, "A2", corner="min")
-    assert slow.ok and slow.package.l_h == pytest.approx(3.5e-9, rel=REL)
+    assert slow.ok and slow.package.l_h == pytest.approx(3.5e-9, rel=REL, abs=0.0)
     assert dict(slow.package_columns)["L"] == "min"
-    assert slow.buffer.c_comp.total_f == pytest.approx(2.40e-12, rel=REL)
+    assert slow.buffer.c_comp.total_f == pytest.approx(2.40e-12, rel=REL, abs=0.0)
     assert any("L_pkg" in w and "below its min column" in w and "magnitude" in w
                for w in slow.package.warnings)
     fast = assemble_pin(idx, COMP, "A2", corner="max")
-    assert fast.package.l_h == pytest.approx(2.5e-9, rel=REL) and dict(fast.package_columns)["L"] == "max"
-    assert fast.buffer.c_comp.total_f == pytest.approx(1.60e-12, rel=REL)
+    assert fast.package.l_h == pytest.approx(2.5e-9, rel=REL,
+                                             abs=0.0) and dict(fast.package_columns)["L"] == "max"
+    assert fast.buffer.c_comp.total_f == pytest.approx(1.60e-12, rel=REL, abs=0.0)
 
 
 def test_an_na_package_column_is_reported_as_typ():
@@ -206,7 +207,7 @@ def test_an_na_package_column_is_reported_as_typ():
     text = variant("R_pkg            200.0m       150.0m       250.0m\n",
                    "R_pkg            200.0m       NA           NA\n")
     p = assemble_pin(index_ibis_text(text, FILE), COMP, "A2", corner="min")
-    assert p.ok and p.package.r_ohm == pytest.approx(0.200, rel=REL)
+    assert p.ok and p.package.r_ohm == pytest.approx(0.200, rel=REL, abs=0.0)
     assert p.package_columns == (("R", "typ"), ("L", "max"), ("C", "max"))
     assert "R_pkg ([Package] typ column)" in p.package.source
     assert any("R_pkg" in w and "NA in its min or max column" in w and "min corner" in w
@@ -218,13 +219,13 @@ def test_project_package_model_replaces_the_component_one(index, pkg_index):
     """The project's package model (si.models package) wins over the component's [Package Model], with
     a warning when they differ; the same name gives no warning."""
     same = assemble_pin(index, COMP, "A1", corner="typ", package_model=PKG_MODEL, package_indexes=[pkg_index])
-    assert same.ok and rlc(same) == pytest.approx(pkg_diag("A1"), rel=REL)
+    assert same.ok and rlc(same) == pytest.approx(pkg_diag("A1"), rel=REL, abs=0.0)
     assert not [w for w in same.warnings if "replaces" in w]
     other_pkg = index_ibis_text(PKG.read_text().replace(PKG_MODEL, "OTHER_PKG8"), PKG.name)
     other = assemble_pin(index, COMP, "A1", corner="typ", package_model="OTHER_PKG8",
                          package_indexes=[other_pkg])
     assert other.ok and other.package_model == "OTHER_PKG8" and rlc(other) == pytest.approx(pkg_diag("A1"),
-                                                                                             rel=REL)
+                                                                                             rel=REL, abs=0.0)
     assert any("OTHER_PKG8" in w and "replaces" in w and PKG_MODEL in w for w in other.warnings)
 
 
@@ -240,7 +241,7 @@ def test_a_package_model_the_project_names_that_no_file_defines_is_an_issue(inde
     assert (issue.file, issue.component, issue.pin) == (FILE, COMP, "A1")
     assert "TYPO" in issue.message and "project" in issue.message and PKG.name in issue.message
     assert "import" in issue.hint
-    assert p.package_model == PKG_MODEL and rlc(p) == pytest.approx(pkg_diag("A1"), rel=REL)
+    assert p.package_model == PKG_MODEL and rlc(p) == pytest.approx(pkg_diag("A1"), rel=REL, abs=0.0)
     assert not [w for w in p.all_warnings if "TYPO" in w]           # the issue says it, once
     alone = assemble_pin(index, COMP, "A1", corner="typ", package_model="TYPO")
     (issue,) = alone.issues
@@ -257,7 +258,7 @@ def test_the_package_fallback_warning_says_who_named_the_package_model(index):
     sections = index_ibis_text(pkg_text, PKG.name)
     by_project = assemble_pin(index, COMP, "A1", corner="typ", package_model=PKG_MODEL,
                               package_indexes=[sections])
-    assert by_project.ok and rlc(by_project) == pytest.approx((0.180, 3.20e-9, 0.55e-12), rel=REL)
+    assert by_project.ok and rlc(by_project) == pytest.approx((0.180, 3.20e-9, 0.55e-12), rel=REL, abs=0.0)
     assert any("named by the project" in w and "cannot be used" in w for w in by_project.package.warnings)
     by_file = assemble_pin(index, COMP, "A1", corner="typ", package_indexes=[sections])
     assert any(f"named by component '{COMP}'" in w and "cannot be used" in w
@@ -278,9 +279,9 @@ def test_the_pkg_the_project_names_wins_over_a_package_model_in_the_ibs(pkg_inde
                           FILE)
     project = assemble_pin(idx, COMP, "A1", corner="typ", package_model=PKG_MODEL,
                            package_indexes=[pkg_index])
-    assert project.ok and project.package.r_ohm == pytest.approx(pkg_diag("A1")[0], rel=REL)
+    assert project.ok and project.package.r_ohm == pytest.approx(pkg_diag("A1")[0], rel=REL, abs=0.0)
     own = assemble_pin(idx, COMP, "A1", corner="typ", package_indexes=[pkg_index])
-    assert own.package.r_ohm == pytest.approx(0.999, rel=REL)
+    assert own.package.r_ohm == pytest.approx(0.999, rel=REL, abs=0.0)
 
 
 # ------------------------------------------------------------------------------ model selector
@@ -320,21 +321,22 @@ def test_vinh_vinl_and_model_spec_values_with_citations(index):
     for corner in it.CORNERS:
         p = assemble_pin(index, COMP, "A1", corner=corner)
         assert (p.vinh.name, p.vinh.unit, p.vinl.name, p.vinl.unit) == ("Vinh", "V", "Vinl", "V")
-        assert p.vinh.value == pytest.approx(2.0, rel=REL) and p.vinl.value == pytest.approx(0.8, rel=REL)
+        assert p.vinh.value == pytest.approx(2.0, rel=REL, abs=0.0)
+        assert p.vinl.value == pytest.approx(0.8, rel=REL, abs=0.0)
         assert p.vinh.citation == cite(DRV12, "[Model Spec] Vinh", "typ")
         assert p.vinl.citation == cite(DRV12, "[Model Spec] Vinl", "typ")
-        assert (p.thresholds.vinl_v, p.thresholds.vinh_v) == pytest.approx((0.8, 2.0), rel=REL)
+        assert (p.thresholds.vinl_v, p.thresholds.vinh_v) == pytest.approx((0.8, 2.0), rel=REL, abs=0.0)
         spec = {e.name: e for e in p.model_spec}
         assert list(spec) == ["Vinh", "Vinl", "S_overshoot_high", "S_overshoot_low"]
         high = {"typ": 3.85, "min": 3.685, "max": 4.015}[corner]
-        assert spec["S_overshoot_high"].value == pytest.approx(high, rel=REL)
+        assert spec["S_overshoot_high"].value == pytest.approx(high, rel=REL, abs=0.0)
         assert spec["S_overshoot_high"].citation == cite(DRV12, "[Model Spec] S_overshoot_high", corner)
         assert (spec["S_overshoot_high"].typ, spec["S_overshoot_high"].min,
-                spec["S_overshoot_high"].max) == pytest.approx((3.85, 3.685, 4.015), rel=REL)
-        assert spec["S_overshoot_low"].value == pytest.approx(-0.55, rel=REL)
+                spec["S_overshoot_high"].max) == pytest.approx((3.85, 3.685, 4.015), rel=REL, abs=0.0)
+        assert spec["S_overshoot_low"].value == pytest.approx(-0.55, rel=REL, abs=0.0)
         assert spec["S_overshoot_low"].citation == cite(DRV12, "[Model Spec] S_overshoot_low", "typ")
         assert spec["S_overshoot_low"].min is None and spec["S_overshoot_low"].unit == "V"
-        assert p.overshoot.high_v == pytest.approx(high, rel=REL)
+        assert p.overshoot.high_v == pytest.approx(high, rel=REL, abs=0.0)
     assert cite(DRV12, "[Model Spec] Vinh", "typ").text() == (
         f"IBIS {FILE}, component {COMP}, model {DRV12}, [Model Spec] Vinh (typ column)")
 
@@ -344,8 +346,10 @@ def test_model_vinh_without_model_spec_and_no_thresholds(index):
     thresholds (D8 refinement: the IBIS default 0.8/2.0 V is not manufacturer data)."""
     idx = index_ibis_text(variant(MODEL_SPEC_BLOCK, ""), FILE)
     p = assemble_pin(idx, COMP, "A1", corner="min")
-    assert p.vinh.value == pytest.approx(2.0, rel=REL) and p.vinh.citation == cite(DRV12, "[Model] Vinh", "")
-    assert p.vinl.value == pytest.approx(0.8, rel=REL) and p.vinl.citation == cite(DRV12, "[Model] Vinl", "")
+    assert p.vinh.value == pytest.approx(2.0, rel=REL, abs=0.0)
+    assert p.vinh.citation == cite(DRV12, "[Model] Vinh", "")
+    assert p.vinl.value == pytest.approx(0.8, rel=REL, abs=0.0)
+    assert p.vinl.citation == cite(DRV12, "[Model] Vinl", "")
     assert p.model_spec == () and p.overshoot is None
     q = assemble_pin(index, COMP, "A3", corner="typ")                 # DRV8: no Vinh/Vinl anywhere
     assert q.ok and q.vinh is None and q.vinl is None and q.thresholds is None
@@ -386,11 +390,11 @@ def test_pseudo_pin_file_with_the_users_buffer_and_the_parts_pkg(pseudo_index, p
                      package_indexes=[pkg_index], board_pins=BALLS)
     assert p.ok and (p.model_name, p.model_from) == (DRV12, "project")
     assert (p.pin_layout, p.pin_mapping, p.ibis_pin) == ("pseudo_pins", "package_pin_numbers", None)
-    assert rlc(p) == pytest.approx(pkg_diag("B1"), rel=REL)
+    assert rlc(p) == pytest.approx(pkg_diag("B1"), rel=REL, abs=0.0)
     assert not [w for w in p.warnings if "differs from your part" in w]
     q = assemble_pin(pseudo_index, COMP, "B1", corner="min", model_name=DRV12, board_pins=BALLS)
     assert q.ok and q.pin_mapping == "none"
-    assert rlc(q) == pytest.approx(package_value("max"), rel=REL)
+    assert rlc(q) == pytest.approx(package_value("max"), rel=REL, abs=0.0)
     assert any("default package" in w and "A12" in w for w in q.package.warnings)
 
 
@@ -447,7 +451,7 @@ def test_rarer_issue_paths_are_issues_too(index, pkg_index):
     pkg_text = PKG.read_text().replace("[Number Of Pins] 8\n", "[Number Of Pins] 8\n[Number Of Sections] 2\n")
     sections = index_ibis_text(pkg_text, PKG.name)
     p = assemble_pin(index, COMP, "A1", corner="typ", package_indexes=[sections])
-    assert p.ok and rlc(p) == pytest.approx((0.180, 3.20e-9, 0.55e-12), rel=REL)
+    assert p.ok and rlc(p) == pytest.approx((0.180, 3.20e-9, 0.55e-12), rel=REL, abs=0.0)
     assert any(PKG_MODEL in w and "cannot be used" in w for w in p.package.warnings)
 
 

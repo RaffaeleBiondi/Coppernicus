@@ -17,7 +17,7 @@ def _c_over_eps_h(a_over_h):
 def test_converged_in_node_count():
     for kappa in (0.02, 0.2, 1.0, 20.0):
         n = nodes_for(kappa)
-        assert love_pair(kappa, n) == pytest.approx(love_pair(kappa, 2 * n), rel=1e-9)
+        assert love_pair(kappa, n) == pytest.approx(love_pair(kappa, 2 * n), rel=1e-9, abs=0.0)
 
 
 def test_small_disk_far_from_plane_is_isolated_disk():
@@ -25,7 +25,8 @@ def test_small_disk_far_from_plane_is_isolated_disk():
     (the image disk's potential Q/(4 pi eps 2h) at the disk)."""
     assert _c_over_eps_h(0.001) / (8 * 0.001) == pytest.approx(1.0, abs=1e-3)
     for a_over_h in (0.01, 0.04):
-        assert _c_over_eps_h(a_over_h) == pytest.approx(8 * a_over_h / (1 - a_over_h / math.pi), rel=1e-5)
+        assert _c_over_eps_h(a_over_h) == pytest.approx(8 * a_over_h / (1 - a_over_h / math.pi), rel=1e-5,
+                                                        abs=0.0)
 
 
 def test_large_disk_tends_to_plate_plus_kirchhoff_fringe():

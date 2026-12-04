@@ -21,6 +21,10 @@ from coppernicus.engine.synthetic import Microstrip
 from coppernicus.project import Project, ProjectWarning
 from coppernicus.service import ServiceError, Session
 from coppernicus.service import si as service
+from coppernicus.service.convert import SIG_DIGITS
+
+EXACT = 1e-9        # GC9: exact-by-construction identities (the same arithmetic, a stored or parsed
+                    # value, a sum of exact inputs): 1e-9 relative, no absolute floor
 
 SWING_V = 3.3
 EDGE_10_90_S = 100e-12          # the closed-form channel's driver edge (0-100 % ramp 125 ps)
@@ -159,7 +163,7 @@ def test_every_corner_reports_its_timestep_error(line_doc):
             acc = corner["accuracy"]
             assert acc["timestep_err_v"] >= 0.0 and math.isfinite(acc["timestep_err_v"])
             assert acc["timestep_err_pct_of_swing"] == pytest.approx(100 * acc["timestep_err_v"] / SWING_V,
-                                                                     rel=1e-6)
+                                                                     rel=1e-6, abs=0.0)
             assert acc["target_pct_of_swing"] == 1.0
             assert acc["within_target"] is (acc["timestep_err_pct_of_swing"] <= 1.0)
             assert acc["extraction_err_pct"] is not None
@@ -186,7 +190,8 @@ def test_the_estimate_is_returned_with_time_and_memory(line_doc):
     assert tr["steps"] > 0 and tr["memory_bytes"] > 0 and tr["exceeds_memory"] is False
     assert tr["machine_memory_bytes"] is None or tr["machine_memory_bytes"] > tr["memory_bytes"]
     assert tr["exceeds_steps"] is False and tr["max_steps"] >= tr["steps"]            # review S I2
-    assert tr["time_s"] == pytest.approx(tr["steps"] * tr["time_per_step_s"], rel=1e-9)   # M3 (one corner)
+    assert tr["time_s"] == pytest.approx(tr["steps"] * tr["time_per_step_s"], rel=1e-9,
+                                         abs=0.0)   # M3 (one corner)
     assert est["text"]
 
 
@@ -261,7 +266,7 @@ def test_the_closed_form_channel_matches_its_known_answer(request, which):
     z, n, r_dc = sec["z0_ohm"], sec["n_subsections"], sec["line_r_dc_ohm"]
     r_k = r_dc / n
     t_line = math.fsum(x["delay_s"] for x in model["lines"])
-    assert t_line == pytest.approx(sec["line_delay_s"], rel=DOC)
+    assert t_line == pytest.approx(sec["line_delay_s"], rel=DOC, abs=0.0)
     drv = model["driver"]
     assert drv["r_out_ohm"] == R_OUT_OHM and drv["v_high_v"] - drv["v_low_v"] == SWING_V
     t_r = drv["edge_10_90_s"] / 0.8
@@ -273,7 +278,7 @@ def test_the_closed_form_channel_matches_its_known_answer(request, which):
     t, v_drv = waves[drv_pin]
     _, v_rx = waves[rx_pin]
     h = corner["step_s"]
-    assert t[1] - t[0] == pytest.approx(h, rel=1e-9)
+    assert t[1] - t[0] == pytest.approx(h, rel=1e-9, abs=0.0)
 
     v_pad = SWING_V * (z + r_k) / (R_OUT_OHM + r_k + z)
     v_far = 2 * SWING_V * z / (R_OUT_OHM + r_k + z) * (1 + r_k / (2 * z)) ** -(n - 1)
@@ -303,7 +308,7 @@ def test_the_closed_form_channel_matches_its_known_answer(request, which):
     t_d, b_d, s_d = _crossing(t, v_drv, half, T0_S)
     t_x, b_x, s_x = _crossing(t, v_rx, half, T0_S + t_line)
     (d,) = [m for m in corner["delays"] if m["receiver"] == rx_pin]
-    assert d["delay_50_s"] == pytest.approx(t_x - t_d, rel=DOC)
+    assert d["delay_50_s"] == pytest.approx(t_x - t_d, rel=DOC, abs=0.0)
     r_drv = R_OUT_OHM * (z + r_k) / (R_OUT_OHM + z + r_k)
     drv_node = model["probes"][drv_pin]                            # the pads' C by circuit node
     tau_pads = (r_drv * c_pad.get(drv_node, 0.0)
@@ -328,9 +333,9 @@ def test_the_window_runs_past_the_last_edge_by_the_settling_allowance(tmp_path):
     t_line = math.fsum(x["delay_s"] for x in ch["model"]["lines"])
     t_r = EDGE_10_90_S / 0.8
     allowance = service.SETTLE_ROUND_TRIPS * max(2 * t_line, t_r)
-    assert st["stop_s"] == pytest.approx(0.4e-9)
-    assert st["settling_allowance_s"] == pytest.approx(allowance, rel=DOC)
-    assert st["window_stop_s"] == pytest.approx(T0_S + t_r + allowance, rel=DOC)
+    assert st["stop_s"] == pytest.approx(0.4e-9, rel=EXACT, abs=0.0)
+    assert st["settling_allowance_s"] == pytest.approx(allowance, rel=DOC, abs=0.0)
+    assert st["window_stop_s"] == pytest.approx(T0_S + t_r + allowance, rel=DOC, abs=0.0)
     assert any("extended" in w and "stop_s" in w for w in doc["warnings"])
     assert any("round trips" in a for a in doc["assumptions"])
 
@@ -366,6 +371,9 @@ def _example_line_copy(tmp_path, **changes) -> Path:
     return path
 
 
+DOC_REL = 0.5 * 10.0 ** (1 - SIG_DIGITS)     # a document float's rounding bound, relative to itself
+
+
 def test_receiver_windows_start_at_the_edges_arrival(tmp_path):
     """Review S I3 (ruling: each probe's windows are anchored at the edge's arrival there). The
     review's case: the examples' LINE (40 mm, a 50 % pad-to-pad delay of about 200 ps) driven by a clock
@@ -374,7 +382,10 @@ def test_receiver_windows_start_at_the_edges_arrival(tmp_path):
     down to -59.2 ps. Anchored at the arrival (the edge time plus the built channel's line delay to the
     receiver), every delay is that edge's own: none is negative and none passes 1e-10 s (the line alone
     delays the edge by more). The receiver's window shift is the model's line delay (one route: the sum
-    of its lines), to 1e-9 relative (exact by construction); the driver's pad is not shifted."""
+    of its lines); the driver's pad is not shifted. Tolerance (GC9): the document writes every float
+    rounded once to SIG_DIGITS (7) significant digits, within DOC_REL = 5e-7 of itself, so documented
+    values agree to the sum of their rounding bounds (DOC_REL x each magnitude; a sum of rounded
+    positive delays is within DOC_REL x the sum). The arithmetic behind them is exact to ~1e-16."""
     half = 130e-12
     path = _example_line_copy(tmp_path, stimulus={"kind": "clock", "frequency_hz": 1 / (2 * half),
                                                   "periods": 4, "delay_s": 1e-10},
@@ -384,10 +395,12 @@ def test_receiver_windows_start_at_the_edges_arrival(tmp_path):
     corner = ch["corners"]["nominal"]
     line_s = math.fsum(x["delay_s"] for x in ch["model"]["lines"])
     assert corner["probes"]["U3.1"]["arrival_delay_s"] == 0.0
-    assert corner["probes"]["U4.1"]["arrival_delay_s"] == pytest.approx(line_s, rel=1e-9)
+    arrival = corner["probes"]["U4.1"]["arrival_delay_s"]
+    assert arrival == pytest.approx(line_s, rel=0.0, abs=DOC_REL * (arrival + line_s))
     edges = [e["t_s"] for e in ch["stimulus"]["edges"]]
     for k, m in enumerate(corner["probes"]["U4.1"]["edges"]):
-        assert m["edge"]["t_start_s"] == pytest.approx(edges[k] + line_s, rel=1e-9)
+        t0 = m["edge"]["t_start_s"]
+        assert t0 == pytest.approx(edges[k] + line_s, rel=0.0, abs=DOC_REL * (t0 + edges[k] + line_s))
     delays = [v for v in corner["verdicts"] if v["item"] == "delay_50_s"]
     assert len(delays) == 8
     assert not [v for v in delays if v["verdict"] == "pass"], delays
@@ -542,7 +555,8 @@ def test_said_hears_the_extraction_estimate_before_the_extraction(tmp_path):
     assert events.index(next(e for e in events if e[1] == "extraction")) < first_leg
     tr = next(e[2] for e in events if e[1] == "transient")["transient"]
     assert tr["time_s"] > 0 and tr["time_per_step_s"] > 0
-    assert doc["estimate"]["channels"][0]["transient"]["time_s"] == pytest.approx(tr["time_s"])
+    assert doc["estimate"]["channels"][0]["transient"]["time_s"] == pytest.approx(tr["time_s"], rel=EXACT,
+                                                                                  abs=0.0)
     percents = [e[1] for e in events if e[0] == "progress" and e[1].endswith(" %")]
     assert percents and percents[-1].endswith(": 100 %") and len(percents) <= 2 * 101
 

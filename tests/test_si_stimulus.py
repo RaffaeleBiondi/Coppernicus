@@ -140,12 +140,13 @@ def test_pwl_crosses_10_and_90_exactly_edge_10_90_apart():
         lambda: st.sequence(bits=(0, 1, 0, 1), ui_s=1e-9, edge_10_90_s=TR),
     ):
         s = build()
-        assert s.ramp_s == pytest.approx(TR / 0.8, rel=REL)
+        assert s.ramp_s == pytest.approx(TR / 0.8, rel=REL, abs=0.0)
         t10, t90 = _cross(s.pwl, 0.1), _cross(s.pwl, 0.9)
-        assert t90 - t10 == pytest.approx(TR, rel=REL)
+        assert t90 - t10 == pytest.approx(TR, rel=REL, abs=0.0)
         # a falling edge too
     s = st.sequence(bits=(1, 0), ui_s=2e-9, edge_10_90_s=TR)
-    assert _cross(s.pwl, 0.1, rising=False) - _cross(s.pwl, 0.9, rising=False) == pytest.approx(TR, rel=REL)
+    assert _cross(s.pwl, 0.1, rising=False) - _cross(s.pwl, 0.9, rising=False) == pytest.approx(TR, rel=REL,
+                                                                                                abs=0.0)
 
 
 def test_pwl_levels_are_fractions_of_swing_and_start_at_edge_time():
@@ -153,7 +154,7 @@ def test_pwl_levels_are_fractions_of_swing_and_start_at_edge_time():
     assert s.edges == ((1e-9, "rising"),)
     assert min(s.pwl.levels) == 0.0 and max(s.pwl.levels) == 1.0
     assert s.pwl.at(np.array([1e-9]))[0] == 0.0                    # ramp starts at the edge time
-    assert s.pwl.at(np.array([1e-9 + TR / 0.8]))[0] == pytest.approx(1.0, rel=REL)
+    assert s.pwl.at(np.array([1e-9 + TR / 0.8]))[0] == pytest.approx(1.0, rel=REL, abs=0.0)
     assert s.stop_s == 5e-9
 
 
@@ -164,30 +165,31 @@ def test_clock_high_time_is_duty_times_period():
     for k in range(4):
         rise = [t for t, d in s.edges if d == "rising"][k]
         fall = [t for t, d in s.edges if d == "falling"][k]
-        assert fall - rise == pytest.approx(duty * T, rel=REL)
-        assert rise == pytest.approx(3e-9 + k * T, rel=REL)
+        assert fall - rise == pytest.approx(duty * T, rel=REL, abs=0.0)
+        assert rise == pytest.approx(3e-9 + k * T, rel=REL, abs=0.0)
     # 50 % crossings of the Pwl (equal ramps): high time = duty x period
     up, dn = _cross(s.pwl, 0.5), _cross(s.pwl, 0.5, rising=False)
-    assert dn - up == pytest.approx(duty * T, rel=REL)
-    assert s.stop_s == pytest.approx(3e-9 + 3 * T + duty * T + T, rel=REL)       # one period after last edge
+    assert dn - up == pytest.approx(duty * T, rel=REL, abs=0.0)
+    assert s.stop_s == pytest.approx(3e-9 + 3 * T + duty * T + T, rel=REL,
+                                     abs=0.0)       # one period after last edge
 
 
 def test_pulse_edges_and_default_stop():
     s = st.pulse(width_s=2e-9, edge_10_90_s=TR, delay_s=1e-9)
     assert [d for _, d in s.edges] == ["rising", "falling"]
-    assert [t for t, _ in s.edges] == pytest.approx([1e-9, 3e-9], rel=REL)
-    assert s.stop_s == pytest.approx(3e-9 + 2e-9, rel=REL)
+    assert [t for t, _ in s.edges] == pytest.approx([1e-9, 3e-9], rel=REL, abs=0.0)
+    assert s.stop_s == pytest.approx(3e-9 + 2e-9, rel=REL, abs=0.0)
     assert any("pulse" in a and "stop" in a for a in s.assumptions)
     assert st.pulse(width_s=2e-9, edge_10_90_s=TR, stop_s=9e-9).stop_s == 9e-9
 
 
 def test_sequence_stop_defaults():
     s = st.sequence(bits=(0, 1, 0, 0, 0), ui_s=1e-9, edge_10_90_s=TR)
-    assert s.stop_s == pytest.approx(5e-9, rel=REL)               # not before the last bit ends
+    assert s.stop_s == pytest.approx(5e-9, rel=REL, abs=0.0)               # not before the last bit ends
     s2 = st.sequence(bits=(0, 1, 0), ui_s=1e-9, edge_10_90_s=TR, stop_s=7e-9)
     assert s2.stop_s == 7e-9
     s3 = st.sequence(bits=(0, 1), ui_s=1e-9, edge_10_90_s=TR)
-    assert s3.stop_s == pytest.approx(2e-9, rel=REL)               # last edge + one UI
+    assert s3.stop_s == pytest.approx(2e-9, rel=REL, abs=0.0)               # last edge + one UI
 
 
 def test_step_and_pwl_require_stop():

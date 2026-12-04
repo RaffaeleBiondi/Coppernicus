@@ -38,6 +38,9 @@ from coppernicus.engine.si.ibis import index_ibis_file
 from coppernicus.engine.si.ibis.driver import ibis_driver, ibis_receiver, resolve_buffer
 from coppernicus.engine.solve import Cancelled
 
+EXACT = 1e-9        # GC9: exact-by-construction identities (the same arithmetic, a stored or parsed
+                    # value, a sum of exact inputs): 1e-9 relative, no absolute floor
+
 IBS = Path(__file__).parent / "data" / "ibis" / "synthetic_io33.ibs"
 IBIS_MODEL = "SYN_LVC33_DRV12"
 TARGET_PCT = 1.0                 # A3: the accepted waveform within 1 % of the swing
@@ -538,7 +541,7 @@ def test_rise_times_and_swing():
     fastest_max = min(model.ramp.dv_dt_r.max.dt_s, model.ramp.dv_dt_f.max.dt_s)
     assert t_all == pytest.approx(fastest_max / 0.6, rel=1e-12, abs=0.0)
     buf = resolve_buffer(model, "typ")
-    assert so.ibis_swing_v(buf) == pytest.approx(buf.pullup_ref_v - buf.pulldown_ref_v)
+    assert so.ibis_swing_v(buf) == pytest.approx(buf.pullup_ref_v - buf.pulldown_ref_v, rel=EXACT, abs=0.0)
 
 
 # ------------------------------------------------------------------- rule D, cancel, progress

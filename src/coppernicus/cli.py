@@ -73,8 +73,11 @@ error (a path not ending in .cir, .sp or .spice, a blocked channel...).
 ``si ibis import FILE [--json]`` copies a .ibs (with the .pkg its [Package Model] names) or a .pkg
 file into the user's IBIS library after reading it; ``si ibis list [--library] [--json]`` shows the
 library's folder (made or not) and files; ``si ibis library [--set FOLDER | --reset] [--json]`` shows
-the folder and where it comes from, or sets or removes the folder setting first
-(``coppernicus.service.ibis``, ``coppernicus.ibis_library``). Each exits 0, or 2 on an error.
+the folder and where it comes from, or sets or removes the folder setting first; ``si ibis inspect
+FILE [--sha256 SHA] [--json]`` lists what Coppernicus reads and uses of a .ibs or .pkg file (a path,
+or the name of a library file): every keyword used or ignored with the reason, the models, each pin's
+package, the limits hit (``coppernicus.service.ibis``, ``coppernicus.ibis_library``). Each exits 0, or 2
+on an error.
 
 With ``--json`` a command prints one JSON document on stdout (the data the MCP tools
 return, units in every key name) and nothing else; an error is printed as
@@ -89,7 +92,7 @@ import math
 import sys
 import traceback
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from coppernicus import __version__
 
@@ -980,10 +983,11 @@ _IBIS_JSON_HELP = "print a JSON document on stdout (for scripts and agents)"
 
 
 def _add_si_ibis_parsers(si) -> None:
-    """``si ibis import FILE``, ``si ibis list [--library]`` and ``si ibis library [--set FOLDER |
-    --reset]``, over :mod:`coppernicus.service.ibis`. Exit 0, or 2 on an error."""
+    """``si ibis import FILE``, ``si ibis list [--library]``, ``si ibis library [--set FOLDER |
+    --reset]`` and ``si ibis inspect FILE [--sha256 SHA]``, over :mod:`coppernicus.service.ibis`. Exit 0,
+    or 2 on an error."""
     p = si.add_parser("ibis", help="the user's IBIS library: import a .ibs or .pkg file, list the library, "
-                                   "show or set its folder")
+                                   "show or set its folder; inspect a file")
     sub = p.add_subparsers(dest="si_ibis_command")
     p.set_defaults(func=_cmd_si_ibis_usage, si_ibis_parser=p)
     q = sub.add_parser("import", help="copy a .ibs file (with the .pkg its [Package Model] names) or a .pkg "
@@ -1008,6 +1012,15 @@ def _add_si_ibis_parsers(si) -> None:
                             "Documents)")
     q.add_argument("--json", action="store_true", help=_IBIS_JSON_HELP)
     q.set_defaults(func=_cmd_si_ibis_library)
+    q = sub.add_parser("inspect", help="what Coppernicus reads and uses of a .ibs or .pkg file: every "
+                                       "keyword used or ignored with the reason, the models, each pin's "
+                                       "package")
+    q.add_argument("file", help="the .ibs or .pkg file (only read), or the name of a file in the IBIS "
+                                "library (a file at that path wins)")
+    q.add_argument("--sha256", help="the sha256 of the library file, when the library holds several of that "
+                                    "name (looks in the library only)")
+    q.add_argument("--json", action="store_true", help=_IBIS_JSON_HELP)
+    q.set_defaults(func=_cmd_si_ibis_inspect)
 
 
 def _cmd_si_ibis_usage(args) -> int:
@@ -1099,6 +1112,68 @@ def _cmd_si_ibis_library(args) -> int:
         _print_json(doc)
         return EXIT_OK
     print("\n".join(_ibis_folder_lines(doc) + [f"  warning: {w}" for w in doc["warnings"]]))
+    return EXIT_OK
+
+
+def _ibis_inspect_lines(doc) -> List[str]:
+    """``si ibis inspect`` as text: the keywords (used, then ignored with the category and reason), the
+    models, the package models, the pins' package sources (counted), the limits hit and the warnings."""
+    where = (f"from the IBIS library, sha256 {doc['sha256']}" if doc["from"] == "library"
+             else f"sha256 {doc['sha256']}")
+    lines = [f"IBIS file: {doc['file']} (IBIS {doc['ibis_ver']}; {doc['keyword_lines']} keyword lines; "
+             f"{where})",
+             f"  keywords used ({len(doc['keywords_used'])}):"]
+    for k in doc["keywords_used"]:
+        others = "; ".join(f"{o['occurrences']} {o['category']}: {o['reason']}"
+                           for o in k["other_occurrences"])
+        lines.append(f"    {k['keyword']} x{k['occurrences']}: {k['reason']}"
+                     + (f" (also {others})" if others else ""))
+    lines.append(f"  keywords ignored ({len(doc['keywords_ignored'])}):")
+    for k in doc["keywords_ignored"]:
+        lines.append(f"    {k['keyword']} x{k['occurrences']}: {k['category']}: {k['reason']}")
+    lines.append(f"  models ({len(doc['models'])}):")
+    for m in doc["models"]:
+        text = f"    {m['name']} ({m['model_type']}): {m['status']}"
+        if m["unsupported"]:
+            text += f": {'; '.join(m['unsupported'])}"
+        if m["error"]:
+            text += f": {m['error']['code']} at line {m['error']['line']}"
+        reduced = [c for c, v in m["corners"].items() if v["reduced_accuracy_reasons"]]
+        if reduced:
+            text += f"; reduced accuracy at {', '.join(reduced)}"
+        bad = sum(not r["consistent"] for v in m["corners"].values() for r in v["ramp_checks"])
+        if bad:
+            text += f"; [Ramp] inconsistent with its waveforms in {bad} check(s)"
+        lines.append(text)
+    for p in doc["package_models"]:
+        lines.append(f"  package model {p['name']} ({p['file']}): {p['status']}, {p['pin_count']} pins"
+                     + (f", mutual terms in {'/'.join(p['coupling'])} (the diagonal is used)"
+                        if p["coupling"] else ""))
+    for c in doc["components"]:
+        sources: Dict[str, int] = {}
+        for pin in c["pins"]:
+            typ = pin["package"]["typ"]
+            key = "no package" if typ is None else typ["source"].split(",")[0].split(" (")[0]
+            sources[key] = sources.get(key, 0) + 1
+        lines.append(f"  component {c['name']}: {len(c['pins'])} pins; package (typ) from "
+                     + ", ".join(f"{k} x{n}" for k, n in sources.items()))
+    lines += [f"  limit: {d['code']} line {d['line']}: {d['message']}" for d in doc["limits_hit"]]
+    lines += [f"  warning: {w}" for w in doc["warnings"]]
+    return lines
+
+
+def _cmd_si_ibis_inspect(args) -> int:
+    """``si ibis inspect FILE``: :func:`coppernicus.service.ibis.ibis_inspect`."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import ibis as service
+    try:
+        doc = service.ibis_inspect(args.file, sha256=args.sha256)
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+        return EXIT_OK
+    print("\n".join(_ibis_inspect_lines(doc)))
     return EXIT_OK
 
 
@@ -1260,7 +1335,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("si", help="signal integrity (0.6): propose a channel, extract its lines")
     si = p.add_subparsers(dest="si_command")
     p.set_defaults(func=_cmd_si_usage, si_parser=p)
-    _add_si_ibis_parsers(si)                     # si ibis import|list (Task 3.5)
+    _add_si_ibis_parsers(si)                     # si ibis import|list|library (3.5), inspect (3.4)
     q = si.add_parser("propose",help="the channel of a net or driver pin, and the project entry to paste")
     q.add_argument("board", help="a board file (.kicad_pcb, ...)")
     q.add_argument("--net", help="the channel's start net")

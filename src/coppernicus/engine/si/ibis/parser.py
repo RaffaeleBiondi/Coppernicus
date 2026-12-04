@@ -617,6 +617,26 @@ class PackageRef:
     last_kw: int  # exclusive
 
 
+@dataclass(frozen=True)
+class KeywordLine:
+    """One keyword line of the file, as the reader's pass met it (:meth:`IbisIndex.keyword_lines`).
+
+    ``name``: normalised by spec 3.2 rule 7 (any case, ``_`` equals a space, runs of spaces as one);
+    ``spelled``: as written between the brackets; ``line``: 1-based. ``block``: where the pass put
+    it: ``"top"`` (header, component level, model selectors, [End]; ``in_component`` after the first
+    [Component]), ``"model"`` (a [Model] block, its [Model] line included; ``block_name`` the model),
+    ``"submodel"`` (a [Submodel] block: not read in 0.6), ``"package"`` (a [Define Package Model]
+    block; ``block_name`` the package model) or ``"after_end"`` (after [End]: not read)."""
+
+    index: int
+    name: str
+    spelled: str
+    line: int
+    block: str
+    block_name: str = ""
+    in_component: bool = False
+
+
 def _guard(fn, *args):
     """Run a parse step; any exception that is not an IbisParseError (a bug, or a shape of hostile
     input nobody foresaw) is reported as ``ibis_internal`` so callers see one exception type."""
@@ -645,10 +665,41 @@ class IbisIndex:
         self.models: dict[str, ModelRef] = {}
         self.packages: dict[str, PackageRef] = {}
         self.diagnostics: list[Diagnostic] = []
+        # the [Submodel] blocks the pass skipped, as keyword index ranges [first, last): keyword_lines
+        self.submodel_blocks: list[tuple[int, int]] = []
         # stored matrix entries of each package model parsed so far: the file-wide budget
         # MAX_FILE_MATRIX_ENTRIES is their sum, so it holds across single parse_package_model calls;
         # parsing one again replaces its count, a failed parse holds none
         self._package_entries: dict[str, int] = {}
+
+    def keyword_lines(self) -> list[KeywordLine]:
+        """Every keyword line of the file in order, each with the block the reader's pass put it in
+        (:class:`KeywordLine`): what was read and what was not can be listed without losing one,
+        unlike ``diagnostics`` (summarised after ``MAX_DIAGNOSTICS_PER_CODE`` per code, one entry for
+        a whole [Submodel] block or for everything after [End])."""
+        src = self._src
+        kws = src.kws
+        n = len(kws)
+        block, owner = ["top"] * n, [""] * n
+        for kind, refs in (("model", self.models.values()), ("package", self.packages.values())):
+            for ref in refs:
+                for k in range(ref.first_kw, ref.last_kw):
+                    block[k], owner[k] = kind, ref.name
+        for first, last in self.submodel_blocks:
+            for k in range(first, last):
+                block[k] = "submodel"
+        names = [kw.name for kw in kws]
+        end = names.index("end") if "end" in names else n   # the pass stops at the first [End]
+        for k in range(end + 1, n):
+            block[k], owner[k] = "after_end", ""
+        comp = names.index("component") if "component" in names[:end] else n
+        out = []
+        for k, kw in enumerate(kws):
+            close = src.data.find(b"]", kw.start)
+            spelled = src.data[kw.start + 1: close].decode("latin-1")
+            out.append(KeywordLine(k, kw.name, spelled, kw.line, block[k], owner[k],
+                                   block[k] == "top" and k > comp))
+        return out
 
     @staticmethod
     def _check_mode(on_error: str) -> None:
@@ -889,6 +940,7 @@ class _TopLevel:
                 if name == "model":
                     self._model(i, j)
                 else:
+                    self.idx.submodel_blocks.append((i, j))
                     self._unsupported(
                         i, "a [Submodel] block is not supported in 0.6 (its tables are ignored)"
                     )

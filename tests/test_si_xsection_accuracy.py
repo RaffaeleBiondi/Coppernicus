@@ -313,29 +313,32 @@ def test_default_extraction_reports_its_parts():
           ex.discretisation_error_pct, "truncation", ex.truncation_error_pct, "domain", ex.domain)
     assert ex.estimate_reliable and ex.within_target and ex.error_estimate_pct <= ex.target_error_pct == 0.5
     assert ex.error_estimate_pct == pytest.approx(ex.discretisation_error_pct + ex.truncation_error_pct,
-                                                  rel=1e-12)
+                                                  rel=1e-12, abs=0.0)
     richardson_pct = 0.5 * (ex.c_extrapolation.correction_pct + ex.c0_extrapolation.correction_pct)
-    assert ex.discretisation_error_pct == pytest.approx(richardson_pct, rel=1e-12)    # measured: no floor
+    assert ex.discretisation_error_pct == pytest.approx(richardson_pct, rel=1e-12,
+                                                        abs=0.0)    # measured: no floor
     assert ex.box_delta_pct == pytest.approx(0.5 * (ex.domain.delta_c_pct + ex.domain.delta_c0_pct),
-                                             rel=1e-12)
+                                             rel=1e-12, abs=0.0)
     d = ex.domain                                   # a resolved first change: a second doubling (R1)
     assert ex.box_delta_pct > TRUNCATION_RESOLVED_PCT
     assert d.box_2 is not None and ex.box_check_2 is not None
-    assert d.decay_ratio == pytest.approx(d.delta_2_pct / ex.box_delta_pct, rel=1e-12)
+    assert d.decay_ratio == pytest.approx(d.delta_2_pct / ex.box_delta_pct, rel=1e-12, abs=0.0)
     assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct + d.delta_2_pct / (1 - d.decay_ratio),
-                                                    rel=1e-12)
+                                                    rel=1e-12, abs=0.0)
     edges = [r.mesh.field_edge_mm for r in ex.levels]
     assert edges[-1] <= MAX_FIELD_EDGE_RATIO * edges[-2]   # the field region refines (NB1)
     assert ex.c_extrapolation.order_source == "measured" and 1.0 <= ex.c_extrapolation.order <= 2.0
     assert len(ex.c_extrapolation.level_changes_pct) == 2
     assert len(ex.levels) == 3
     hs = [r.settings.h_near_mm for r in ex.levels]
-    assert hs[0] == pytest.approx(4 * hs[2], rel=1e-12) and hs[1] == pytest.approx(2 * hs[2], rel=1e-12)
+    assert hs[0] == pytest.approx(4 * hs[2], rel=1e-12, abs=0.0)
+    assert hs[1] == pytest.approx(2 * hs[2], rel=1e-12, abs=0.0)
     assert ex.box_check.settings == ex.levels[1].settings          # the 2h level's mesh, resolved
-    assert ex.levels[2].settings.h_near_mm == pytest.approx(0.035 / 30, rel=1e-12)   # finest = 0.3a default
-    assert ex.l_h_per_m[0, 0] == pytest.approx(mu_0 * epsilon_0 / ex.c0_f_per_m[0, 0], rel=1e-12)
-    assert ex.z0_ohm == pytest.approx(math.sqrt(ex.l_h_per_m[0, 0] / ex.c_f_per_m[0, 0]), rel=1e-12)
-    assert ex.eps_eff == pytest.approx(ex.c_f_per_m[0, 0] / ex.c0_f_per_m[0, 0], rel=1e-12)
+    assert ex.levels[2].settings.h_near_mm == pytest.approx(0.035 / 30, rel=1e-12,
+                                                            abs=0.0)   # finest = 0.3a default
+    assert ex.l_h_per_m[0, 0] == pytest.approx(mu_0 * epsilon_0 / ex.c0_f_per_m[0, 0], rel=1e-12, abs=0.0)
+    assert ex.z0_ohm == pytest.approx(math.sqrt(ex.l_h_per_m[0, 0] / ex.c_f_per_m[0, 0]), rel=1e-12, abs=0.0)
+    assert ex.eps_eff == pytest.approx(ex.c_f_per_m[0, 0] / ex.c0_f_per_m[0, 0], rel=1e-12, abs=0.0)
     assert ex.assumptions and isinstance(ex.warnings, tuple)
 
 
@@ -421,7 +424,7 @@ def test_measured_order_uses_the_richardson_correction(label):
     for e in (ex.c_extrapolation, ex.c0_extrapolation):
         assert e.reliable and e.order == e.measured_order
     richardson_pct = 0.5 * (ex.c_extrapolation.correction_pct + ex.c0_extrapolation.correction_pct)
-    assert ex.discretisation_error_pct == pytest.approx(richardson_pct, rel=1e-12)
+    assert ex.discretisation_error_pct == pytest.approx(richardson_pct, rel=1e-12, abs=0.0)
     assert discretisation_error_pct(ex.c_extrapolation, ex.c0_extrapolation) == ex.discretisation_error_pct
 
 
@@ -436,10 +439,11 @@ def test_untrusted_orders_are_floored_by_the_level_changes():
         floored = max(info.correction_pct, max(info.level_changes_pct))
         print(f"{label}: correction {info.correction_pct:.4g} %, level floor "
               f"{max(info.level_changes_pct):.4g} %")
-        assert discretisation_error_pct(info, info) == pytest.approx(floored, rel=1e-12), label
+        assert discretisation_error_pct(info, info) == pytest.approx(floored, rel=1e-12, abs=0.0), label
         assert discretisation_error_pct(info, trusted) == pytest.approx(
-            0.5 * (floored + trusted.correction_pct), rel=1e-12), label
-    assert discretisation_error_pct(trusted, trusted) == pytest.approx(trusted.correction_pct, rel=1e-12)
+            0.5 * (floored + trusted.correction_pct), rel=1e-12, abs=0.0), label
+    assert discretisation_error_pct(trusted, trusted) == pytest.approx(trusted.correction_pct, rel=1e-12,
+                                                                       abs=0.0)
 
 
 def _over_narrow_plane(height_mm: float, clearance_mm: float, eps_r: Optional[float],
@@ -502,8 +506,9 @@ def test_second_doubling_on_a_dipole_line_measures_its_decay():
     assert d.box_2 is not None and not d.weak_reference and ex.estimate_reliable
     assert 0.1 <= d.decay_ratio <= 0.4
     r = d.decay_ratio
-    assert r == pytest.approx(d.delta_2_pct / ex.box_delta_pct, rel=1e-12)
-    assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct + d.delta_2_pct / (1 - r), rel=1e-12)
+    assert r == pytest.approx(d.delta_2_pct / ex.box_delta_pct, rel=1e-12, abs=0.0)
+    assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct + d.delta_2_pct / (1 - r), rel=1e-12,
+                                                    abs=0.0)
 
 
 def test_coarse_symmetric_pair_keeps_its_modes():
@@ -615,7 +620,8 @@ def test_noise_level_box_changes_do_not_judge_the_decay(build):
     assert d.box_2 is not None
     assert ex.box_delta_pct + d.delta_2_pct <= TRUNCATION_RESOLVED_PCT
     assert d.decay_resolved is False and not d.weak_reference
-    assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct + d.delta_2_pct * 4 / 3, rel=1e-12)
+    assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct + d.delta_2_pct * 4 / 3, rel=1e-12,
+                                                    abs=0.0)
     assert ex.estimate_reliable and ex.within_target
     assert not any("weak reference" in w for w in ex.warnings)
     assert any("not judged" in a for a in ex.assumptions)
@@ -697,7 +703,7 @@ def test_noise_level_box_change_keeps_the_dipole_factor():
     assert ex.box_delta_pct <= TRUNCATION_RESOLVED_PCT
     assert ex.domain.box_2 is None and ex.box_check_2 is None and ex.domain.decay_ratio is None
     assert not ex.domain.weak_reference and ex.estimate_reliable
-    assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct / 0.75, rel=1e-12)
+    assert ex.truncation_error_pct == pytest.approx(ex.box_delta_pct / 0.75, rel=1e-12, abs=0.0)
 
 
 def test_homogeneous_identity_survives_the_extrapolation():
@@ -706,7 +712,7 @@ def test_homogeneous_identity_survives_the_extrapolation():
     lc = ex.l_h_per_m @ ex.c_f_per_m
     target = mu_0 * epsilon_0 * STRIPLINE_ER
     assert np.max(np.abs(lc - target * np.eye(2))) / target <= 1e-9
-    assert ex.c_extrapolation.order == pytest.approx(ex.c0_extrapolation.order, rel=1e-9)
+    assert ex.c_extrapolation.order == pytest.approx(ex.c0_extrapolation.order, rel=1e-9, abs=0.0)
 
 
 def test_richardson_recovers_a_power_law_and_its_order():
@@ -715,7 +721,8 @@ def test_richardson_recovers_a_power_law_and_its_order():
     vals = [exact + a * h ** 1.5 for h in (4.0, 2.0, 1.0)]
     ext, info = richardson(vals, declared_order=1.0)
     assert info.order_source == "measured"
-    assert info.measured_order == pytest.approx(1.5, rel=1e-9) and info.order == pytest.approx(1.5, rel=1e-9)
+    assert info.measured_order == pytest.approx(1.5, rel=1e-9, abs=0.0)
+    assert info.order == pytest.approx(1.5, rel=1e-9, abs=0.0)
     assert np.max(np.abs(ext - exact)) <= 1e-9 * np.max(np.abs(exact))
     # the correction is the finest mesh's error, all modes: max |λ(ext − finest, ext)|
     assert info.correction_pct > 0 and not info.warnings
@@ -725,7 +732,7 @@ def test_richardson_order_outside_the_p1_range_is_clipped_with_a_warning():
     exact = np.array([[1.0]])
     vals = [exact + 0.1 * h ** 3.0 for h in (4.0, 2.0, 1.0)]
     _, info = richardson(vals, declared_order=1.0)
-    assert info.measured_order == pytest.approx(3.0, rel=1e-9)
+    assert info.measured_order == pytest.approx(3.0, rel=1e-9, abs=0.0)
     assert info.order == 2.0 and info.order_source == "measured"
     assert any("clipped" in w for w in info.warnings)
 
@@ -735,15 +742,15 @@ def test_richardson_order_below_one_is_used_not_raised():
     exact = np.array([[1.0]])
     vals = [exact + 0.1 * h ** 0.7 for h in (4.0, 2.0, 1.0)]
     ext, info = richardson(vals, declared_order=1.0)
-    assert info.order == pytest.approx(0.7, rel=1e-9) and info.reliable
-    assert ext[0, 0] == pytest.approx(1.0, rel=1e-9)
+    assert info.order == pytest.approx(0.7, rel=1e-9, abs=0.0) and info.reliable
+    assert ext[0, 0] == pytest.approx(1.0, rel=1e-9, abs=0.0)
 
 
 def test_richardson_order_below_half_is_floored_and_not_reliable():
     exact = np.array([[1.0]])
     vals = [exact + 0.1 * h ** 0.3 for h in (4.0, 2.0, 1.0)]
     _, info = richardson(vals, declared_order=1.0)
-    assert info.measured_order == pytest.approx(0.3, rel=1e-9) and info.order == 0.5
+    assert info.measured_order == pytest.approx(0.3, rel=1e-9, abs=0.0) and info.order == 0.5
     assert not info.reliable
     assert any("no reliable error estimate" in w for w in info.warnings)
 
@@ -761,9 +768,9 @@ def test_richardson_non_monotone_levels_fall_back_to_the_declared_order():
     ext, info = richardson(vals, declared_order=1.0)
     assert info.order_source == "declared" and info.order == 1.0 and info.measured_order is None
     assert not info.reliable
-    assert ext[0, 0] == pytest.approx(1.1 + (1.1 - 1.2) / (2 ** 1.0 - 1), rel=1e-12)
+    assert ext[0, 0] == pytest.approx(1.1 + (1.1 - 1.2) / (2 ** 1.0 - 1), rel=1e-12, abs=0.0)
     assert any("declared" in w for w in info.warnings)
-    assert info.level_changes_pct == pytest.approx((100 * 0.2 / 1.2, 100 * 0.1 / 1.1), rel=1e-12)
+    assert info.level_changes_pct == pytest.approx((100 * 0.2 / 1.2, 100 * 0.1 / 1.1), rel=1e-12, abs=0.0)
 
 
 def test_enlarged_box_doubles_the_clearance_and_continues_copper_and_bands_at_the_wall():
@@ -779,16 +786,16 @@ def test_enlarged_box_doubles_the_clearance_and_continues_copper_and_bands_at_th
     big = enlarged(sec)
     b = big.box
     # clearance from the signal copper (x −0.15…0.15, z 0.2…0.235) doubled on every side
-    assert (b.x0_mm, b.x1_mm) == pytest.approx((-5.85, 5.85), rel=1e-12)
-    assert (b.z0_mm, b.z1_mm) == pytest.approx((-1.2, 5.765), rel=1e-12)
+    assert (b.x0_mm, b.x1_mm) == pytest.approx((-5.85, 5.85), rel=1e-12, abs=0.0)
+    assert (b.z0_mm, b.z1_mm) == pytest.approx((-1.2, 5.765), rel=1e-12, abs=0.0)
     by_name = {c.name: c for c in big.conductors}
     assert by_name["S"] == trace and by_name["ISL"] == island
     gnd = shapely.union_all([shapely.Polygon(s.exterior_mm) for s in by_name["GND"].shapes])
-    assert gnd.bounds == pytest.approx((-5.0, -0.035, 5.0, 0.0), rel=1e-12)
-    assert gnd.area == pytest.approx(10.0 * 0.035, rel=1e-9)
+    assert gnd.bounds == pytest.approx((-5.0, -0.035, 5.0, 0.0), rel=1e-12, abs=0.0)
+    assert gnd.area == pytest.approx(10.0 * 0.035, rel=1e-9, abs=0.0)
     names = {d.name: d for d in big.dielectrics}
     assert set(names) == {"core", "cover"}
-    assert (names["core"].z0_mm, names["core"].z1_mm) == pytest.approx((-1.2, 0.2), rel=1e-12)
+    assert (names["core"].z0_mm, names["core"].z1_mm) == pytest.approx((-1.2, 0.2), rel=1e-12, abs=0.0)
     assert names["cover"] == bands[2]
 
 
@@ -798,8 +805,9 @@ def test_enlarged_box_continues_a_plane_at_the_bottom_wall_and_its_corners():
     gnd = shapely.union_all([shapely.Polygon(s.exterior_mm) for c in big.conductors if c.name == "GND"
                              for s in c.shapes])
     b = big.box
-    assert gnd.bounds == pytest.approx((b.x0_mm, b.z0_mm, b.x1_mm, 0.0), rel=1e-12)
-    assert gnd.area == pytest.approx((b.x1_mm - b.x0_mm) * (0.0 - b.z0_mm), rel=1e-9)   # no corner notch
+    assert gnd.bounds == pytest.approx((b.x0_mm, b.z0_mm, b.x1_mm, 0.0), rel=1e-12, abs=0.0)
+    assert gnd.area == pytest.approx((b.x1_mm - b.x0_mm) * (0.0 - b.z0_mm), rel=1e-9,
+                                     abs=0.0)   # no corner notch
 
 
 def test_enlarged_box_continues_a_reference_segment_on_the_wall_along_itself():
@@ -813,7 +821,7 @@ def test_enlarged_box_continues_a_reference_segment_on_the_wall_along_itself():
     gnd = next(c for c in big.conductors if c.name == "GND")
     lines = shapely.union_all([shapely.LineString([s.a_mm, s.b_mm]) for s in gnd.shapes])
     assert lines.bounds == pytest.approx((b.x0_mm, 0.0, b.x1_mm, 0.0), abs=1e-12)
-    assert lines.length == pytest.approx(b.x1_mm - b.x0_mm, rel=1e-12)
+    assert lines.length == pytest.approx(b.x1_mm - b.x0_mm, rel=1e-12, abs=0.0)
 
 
 def _held_beside_a_short_plane(prefix: str) -> CrossSection:
@@ -839,7 +847,7 @@ def test_held_copper_is_no_reference_reaching_a_wall_and_is_not_continued():
     plane = enlarged(_held_beside_a_short_plane("reference:"))
     agg = next(c for c in plane.conductors if c.name == "reference:AGG")
     assert shapely.union_all([shapely.Polygon(s.exterior_mm) for s in agg.shapes]).bounds[2] == \
-        pytest.approx(plane.box.x1_mm, rel=1e-12)
+        pytest.approx(plane.box.x1_mm, rel=1e-12, abs=0.0)
     ex = extract(held)
     assert ex.domain.box_2 is not None and ex.box_check_2 is not None
 
@@ -848,12 +856,12 @@ def test_pair_modes_need_a_symmetric_pair():
     c = np.array([[1.0e-10, -2.0e-11], [-2.0e-11, 1.0e-10]])
     c0 = c / 3.0
     modes = pair_modes(c, c0, max_asymmetry_rel=1e-3)
-    assert modes.z_diff_ohm == pytest.approx(2 * modes.z_odd_ohm, rel=1e-12)
-    assert modes.z_common_ohm == pytest.approx(modes.z_even_ohm / 2, rel=1e-12)
-    assert modes.eps_eff_even == pytest.approx(3.0, rel=1e-12)
-    assert modes.eps_eff_odd == pytest.approx(3.0, rel=1e-12)
+    assert modes.z_diff_ohm == pytest.approx(2 * modes.z_odd_ohm, rel=1e-12, abs=0.0)
+    assert modes.z_common_ohm == pytest.approx(modes.z_even_ohm / 2, rel=1e-12, abs=0.0)
+    assert modes.eps_eff_even == pytest.approx(3.0, rel=1e-12, abs=0.0)
+    assert modes.eps_eff_odd == pytest.approx(3.0, rel=1e-12, abs=0.0)
     l_odd = mu_0 * epsilon_0 / (c0[0, 0] - c0[0, 1])
-    assert modes.z_odd_ohm == pytest.approx(math.sqrt(l_odd / (c[0, 0] - c[0, 1])), rel=1e-12)
+    assert modes.z_odd_ohm == pytest.approx(math.sqrt(l_odd / (c[0, 0] - c[0, 1])), rel=1e-12, abs=0.0)
     skew = c.copy()
     skew[1, 1] *= 1.01
     assert pair_modes(skew, c0, max_asymmetry_rel=1e-3) is None

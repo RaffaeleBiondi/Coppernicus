@@ -19,6 +19,9 @@ from coppernicus.engine.si.stackup import (
     read_si_stackup,
 )
 
+EXACT = 1e-9        # GC9: exact-by-construction identities (the same arithmetic, a stored or parsed
+                    # value, a sum of exact inputs): 1e-9 relative, no absolute floor
+
 HEAD = '(kicad_pcb (version 20240108) (generator "pcbnew")\n  (general (thickness 1.6))\n'
 LAYERS = '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
 
@@ -102,7 +105,7 @@ def test_sublayers_and_two_dielectrics(tmp_path):
     assert (a.thickness_mm, a.epsilon_r.value, a.loss_tangent.source) == (0.1, 4.0, "board")
     assert (b.thickness_mm, b.material, b.epsilon_r.value) == (0.05, "B", 3.6)
     assert b.loss_tangent.source == "default"
-    assert d1.thickness_mm == pytest.approx(0.15)
+    assert d1.thickness_mm == pytest.approx(0.15, rel=EXACT, abs=0.0)
 
 
 def test_no_stackup_block_is_reported(tmp_path):
@@ -140,8 +143,9 @@ def test_override_naming_unknown_dielectric_is_an_error(tmp_path):
 
 def test_copper_resistivity_temperature():
     s = SiStackup.empty()
-    assert s.copper_resistivity_at(20.0) == pytest.approx(1.7241e-8, rel=1e-12)
-    assert s.copper_resistivity_at(120.0) == pytest.approx(1.7241e-8 * (1 + 0.00393 * 100), rel=1e-12)
+    assert s.copper_resistivity_at(20.0) == pytest.approx(1.7241e-8, rel=1e-12, abs=0.0)
+    assert s.copper_resistivity_at(120.0) == pytest.approx(1.7241e-8 * (1 + 0.00393 * 100), rel=1e-12,
+                                                           abs=0.0)
 
 
 def test_every_default_is_cited_and_in_range():

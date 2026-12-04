@@ -72,12 +72,12 @@ def test_crossings_listed_with_direction_by_linear_interpolation():
             (8.5e-9, RISING), (9.25e-9, FALLING)]
     assert [c.direction for c in got] == [d for _, d in want]
     for c, (tc, _) in zip(got, want):
-        assert c.time_s == pytest.approx(tc, rel=REL)
+        assert c.time_s == pytest.approx(tc, rel=REL, abs=0.0)
     touching = crossings(t, np.array([0, 0.5, 1, 0.5, 0, 0, 0, 0, 0, 0, 0.0]), 1.0)
     assert [c.direction for c in touching] == [RISING, FALLING]
-    assert [c.time_s for c in touching] == pytest.approx([2e-9, 2e-9], rel=REL)
+    assert [c.time_s for c in touching] == pytest.approx([2e-9, 2e-9], rel=REL, abs=0.0)
     windowed = crossings(t, v, 0.75, t_from_s=3e-9, t_to_s=8e-9)
-    assert [c.time_s for c in windowed] == pytest.approx([3.25e-9, 5.25e-9, 7.75e-9], rel=REL)
+    assert [c.time_s for c in windowed] == pytest.approx([3.25e-9, 5.25e-9, 7.75e-9], rel=REL, abs=0.0)
     assert isinstance(got[0], Crossing)
 
 
@@ -158,8 +158,8 @@ def test_gate_rc_rise_time(h_s):
     bound = min(_crossing_bound(t, t10, d1, d2), _crossing_bound(t, t90, d1, d2))
     assert abs(m.rise_time_s - TAU * math.log(9.0)) <= bound
     assert m.fall_time_s is None
-    assert m.level_low_v == pytest.approx(0.1 * RC_V, rel=REL)
-    assert m.level_high_v == pytest.approx(0.9 * RC_V, rel=REL)
+    assert m.level_low_v == pytest.approx(0.1 * RC_V, rel=REL, abs=0.0)
+    assert m.level_high_v == pytest.approx(0.9 * RC_V, rel=REL, abs=0.0)
     assert m.levels_name == "10-90 % of the stated swing (0 V to 3.3 V)"
     t50 = t0 + TAU * math.log(2.0)
     assert m.t_50_s == pytest.approx(t50, abs=_crossing_bound(t, t50, d1, d2))
@@ -187,7 +187,7 @@ def test_rc_default_band_is_five_percent_of_the_stated_swing_and_declared():
     h = TAU / 160
     t, v, t0, d1, d2 = _rc(h)
     m = measure_edge(t, v, Edge(RISING, t0, float(t[-1])), v_low_v=0.0, v_high_v=RC_V)
-    assert m.settle_band_v == pytest.approx(0.05 * RC_V, rel=REL)
+    assert m.settle_band_v == pytest.approx(0.05 * RC_V, rel=REL, abs=0.0)
     assert m.settle_band_from == "default: 5 % of the stated swing"
     true = TAU * math.log(20.0)
     assert abs(m.settling_time_s - true) <= _crossing_bound(t, t0 + true, d1, d2)
@@ -224,7 +224,8 @@ def test_not_settled_by_the_window_end_has_no_settled_level():
     assert m.settled_level_v is None and m.settling_time_s is None
     assert m.overshoot_settled_v is None and m.v_high_reached_v is None and m.noise_margin_high_v is None
     assert any(n.startswith("not settled") for n in m.notes)
-    assert m.v_max_v == pytest.approx(float(v[-1]), rel=REL)      # the levels reached are still measured
+    assert m.v_max_v == pytest.approx(float(v[-1]), rel=REL,
+                                      abs=0.0)      # the levels reached are still measured
 
 
 # ---------------------------------------------------------------------------- series RLC
@@ -254,7 +255,8 @@ def test_gate_series_rlc_overshoot(zeta):
     bound = _interval_max(d2, tp - h, tp + h) * h * h / 8
     want = vstep * math.exp(-zeta * math.pi / math.sqrt(1 - zeta * zeta))
     assert abs(m.overshoot_v - want) <= bound
-    assert m.settled and m.overshoot_settled_v == pytest.approx(m.v_max_v - m.settled_level_v, rel=REL)
+    assert m.settled and m.overshoot_settled_v == pytest.approx(m.v_max_v - m.settled_level_v, rel=REL,
+                                                                abs=0.0)
 
 
 # ---------------------------------------------------------------------------- matched line delay
@@ -273,14 +275,14 @@ def test_gate_matched_lossless_line_pad_to_pad_delay():
     far = lattice.line_voltage_v(t, position=1.0, **line)
     d = pad_to_pad_delay(t, near, far, Edge(RISING, 0.0, float(t[-1])), v_low_v=0.0, v_high_v=vs,
                          vinl_v=0.8, vinh_v=2.0)
-    assert d.delay_50_s == pytest.approx(td, rel=REL)
+    assert d.delay_50_s == pytest.approx(td, rel=REL, abs=0.0)
     want = td + (2.0 / vs - 0.5) * rise
     assert d.threshold_name == "VIH" and d.threshold_v == 2.0
-    assert d.delay_threshold_first_s == pytest.approx(want, rel=REL)
-    assert d.delay_threshold_last_s == pytest.approx(want, rel=REL)
+    assert d.delay_threshold_first_s == pytest.approx(want, rel=REL, abs=0.0)
+    assert d.delay_threshold_last_s == pytest.approx(want, rel=REL, abs=0.0)
     nothr = pad_to_pad_delay(t, near, far, Edge(RISING, 0.0, float(t[-1])), v_low_v=0.0, v_high_v=vs)
     assert nothr.threshold_name is None and nothr.delay_threshold_first_s is None
-    assert nothr.delay_50_s == pytest.approx(td, rel=REL)
+    assert nothr.delay_50_s == pytest.approx(td, rel=REL, abs=0.0)
 
 
 def test_delay_falling_edge_uses_vil_and_a_receiver_that_never_crosses_gives_none():
@@ -291,9 +293,9 @@ def test_delay_falling_edge_uses_vil_and_a_receiver_that_never_crosses_gives_non
     rcv = _pwl(t, [(1.5e-9, 3.3), (1.7e-9, 0.0)])
     d = pad_to_pad_delay(t, drv, rcv, Edge(FALLING, 0.0, float(t[-1])), v_low_v=0.0, v_high_v=3.3,
                          vinl_v=0.8, vinh_v=2.0)
-    assert d.delay_50_s == pytest.approx(1e-9, rel=REL)
+    assert d.delay_50_s == pytest.approx(1e-9, rel=REL, abs=0.0)
     assert d.threshold_name == "VIL"
-    assert d.delay_threshold_first_s == pytest.approx(1e-9 + (1 - 0.8 / 3.3 - 0.5) * 0.2e-9, rel=REL)
+    assert d.delay_threshold_first_s == pytest.approx(1e-9 + (1 - 0.8 / 3.3 - 0.5) * 0.2e-9, rel=REL, abs=0.0)
     stuck = pad_to_pad_delay(t, drv, np.full_like(t, 3.3), Edge(FALLING, 0.0, float(t[-1])), v_low_v=0.0,
                              v_high_v=3.3)
     assert stuck.delay_50_s is None and stuck.notes
@@ -314,20 +316,22 @@ def test_rising_edge_overshoot_ringback_settling_and_noise_margin():
     times, which is flagged."""
     v = _pwl(T1, RING)
     m = measure_edge(T1, v, Edge(RISING, 1e-9, 5e-9), v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
-    assert m.v_max_v == pytest.approx(3.6, rel=REL) and m.t_max_s == pytest.approx(1.2e-9, rel=REL)
-    assert m.overshoot_v == pytest.approx(0.3, rel=REL)
+    assert m.v_max_v == pytest.approx(3.6, rel=REL, abs=0.0) and m.t_max_s == pytest.approx(1.2e-9, rel=REL,
+                                                                                            abs=0.0)
+    assert m.overshoot_v == pytest.approx(0.3, rel=REL, abs=0.0)
     assert m.undershoot_v == pytest.approx(0.0, abs=1e-12)
-    assert m.settled and m.settled_level_v == pytest.approx(3.3, rel=REL)
-    assert m.overshoot_settled_v == pytest.approx(0.3, rel=REL) and m.undershoot_settled_v is None
-    assert m.settling_time_s == pytest.approx(0.35e-9 + 0.535 / 0.8 * 0.15e-9, rel=1e-9)
+    assert m.settled and m.settled_level_v == pytest.approx(3.3, rel=REL, abs=0.0)
+    assert m.overshoot_settled_v == pytest.approx(0.3, rel=REL, abs=0.0) and m.undershoot_settled_v is None
+    assert m.settling_time_s == pytest.approx(0.35e-9 + 0.535 / 0.8 * 0.15e-9, rel=1e-9, abs=0.0)
     assert m.ringback_state == "found"
-    assert m.ringback_v == pytest.approx(2.6, rel=REL) and m.t_ringback_s == pytest.approx(1.35e-9, rel=REL)
-    assert m.ringback_margin_v == pytest.approx(0.6, rel=REL)
-    assert m.v_high_reached_v == pytest.approx(3.3, rel=REL) and m.v_low_reached_v is None
-    assert m.noise_margin_high_v == pytest.approx(1.3, rel=1e-9) and m.noise_margin_low_v is None
+    assert m.ringback_v == pytest.approx(2.6, rel=REL, abs=0.0)
+    assert m.t_ringback_s == pytest.approx(1.35e-9, rel=REL, abs=0.0)
+    assert m.ringback_margin_v == pytest.approx(0.6, rel=REL, abs=0.0)
+    assert m.v_high_reached_v == pytest.approx(3.3, rel=REL, abs=0.0) and m.v_low_reached_v is None
+    assert m.noise_margin_high_v == pytest.approx(1.3, rel=1e-9, abs=0.0) and m.noise_margin_low_v is None
     assert len(m.crossings["VIH"]) == 1 and m.multiple_crossings == ("90 %",)
     assert [c.direction for c in m.crossings["90 %"]] == [RISING, FALLING, RISING]
-    assert m.level_v["VIH"] == 2.0 and m.level_v["50 %"] == pytest.approx(1.65, rel=REL)
+    assert m.level_v["VIH"] == 2.0 and m.level_v["50 %"] == pytest.approx(1.65, rel=REL, abs=0.0)
 
 
 def test_falling_edge_mirrors_ringback_and_noise_margin():
@@ -335,12 +339,13 @@ def test_falling_edge_mirrors_ringback_and_noise_margin():
     margin VIL - 0.7 = 0.6 V, settled at 0 V, low noise margin VIL - 0 = 1.3 V (VIL 1.3 V)."""
     v = 3.3 - _pwl(T1, RING)
     m = measure_edge(T1, v, Edge(FALLING, 1e-9, 5e-9), v_low_v=0.0, v_high_v=3.3, vinl_v=1.3, vinh_v=2.5)
-    assert m.v_min_v == pytest.approx(-0.3, rel=REL) and m.undershoot_v == pytest.approx(0.3, rel=REL)
-    assert m.undershoot_settled_v == pytest.approx(0.3, rel=REL) and m.overshoot_settled_v is None
-    assert m.ringback_state == "found" and m.ringback_v == pytest.approx(0.7, rel=REL)
-    assert m.ringback_margin_v == pytest.approx(0.6, rel=REL)
+    assert m.v_min_v == pytest.approx(-0.3, rel=REL, abs=0.0)
+    assert m.undershoot_v == pytest.approx(0.3, rel=REL, abs=0.0)
+    assert m.undershoot_settled_v == pytest.approx(0.3, rel=REL, abs=0.0) and m.overshoot_settled_v is None
+    assert m.ringback_state == "found" and m.ringback_v == pytest.approx(0.7, rel=REL, abs=0.0)
+    assert m.ringback_margin_v == pytest.approx(0.6, rel=REL, abs=0.0)
     assert m.v_low_reached_v == pytest.approx(0.0, abs=1e-12)
-    assert m.noise_margin_low_v == pytest.approx(1.3, rel=1e-9) and m.noise_margin_high_v is None
+    assert m.noise_margin_low_v == pytest.approx(1.3, rel=1e-9, abs=0.0) and m.noise_margin_high_v is None
 
 
 def test_multiple_crossings_are_flagged_and_listed():
@@ -352,9 +357,9 @@ def test_multiple_crossings_are_flagged_and_listed():
     m = measure_edge(T1, v, Edge(RISING, 1e-9, 5e-9), v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
     assert [c.direction for c in m.crossings["VIH"]] == [RISING, FALLING, RISING]
     want = [1.0e-9 + 2.0 / 3.6 * 0.2e-9, 1.2e-9 + 1.6 / 1.8 * 0.15e-9, 1.35e-9 + 0.2 / 1.6 * 0.15e-9]
-    assert [c.time_s for c in m.crossings["VIH"]] == pytest.approx(want, rel=1e-9)
+    assert [c.time_s for c in m.crossings["VIH"]] == pytest.approx(want, rel=1e-9, abs=0.0)
     assert "VIH" in m.multiple_crossings and "VIL" not in m.multiple_crossings
-    assert m.ringback_margin_v == pytest.approx(-0.2, rel=REL)
+    assert m.ringback_margin_v == pytest.approx(-0.2, rel=REL, abs=0.0)
     assert any("no hysteresis" in a for a in m.assumptions)
 
 
@@ -375,7 +380,7 @@ def test_stated_absolute_levels_are_named():
     the levels are named in volts."""
     v = _pwl(T1, [(1e-9, 0.0), (1.33e-9, 3.3)])
     m = measure_edge(T1, v, Edge(RISING, 0.5e-9, 5e-9), v_low_v=0.0, v_high_v=3.3, levels_v=(0.8, 2.0))
-    assert m.rise_time_s == pytest.approx(1.2 / 3.3 * 0.33e-9, rel=1e-9)
+    assert m.rise_time_s == pytest.approx(1.2 / 3.3 * 0.33e-9, rel=1e-9, abs=0.0)
     assert m.levels_name == "from 0.8 V to 2 V (stated)"
     assert "0.8 V" in m.crossings and "2 V" in m.crossings
 
@@ -388,7 +393,7 @@ def test_limit_levels_are_crossed_and_listed_by_name():
                      limit_levels_v={"S_overshoot_high": 3.5})
     assert m.level_v["S_overshoot_high"] == 3.5
     want = [1.0e-9 + 3.5 / 3.6 * 0.2e-9, 1.2e-9 + 0.1 / 1.0 * 0.15e-9]
-    assert [c.time_s for c in m.crossings["S_overshoot_high"]] == pytest.approx(want, rel=REL)
+    assert [c.time_s for c in m.crossings["S_overshoot_high"]] == pytest.approx(want, rel=REL, abs=0.0)
     with pytest.raises(ValueError):
         measure_edge(T1, v, Edge(RISING, 1e-9, 5e-9), v_low_v=0.0, v_high_v=3.3, limit_levels_v={"50 %": 1.0})
 
@@ -464,7 +469,7 @@ def test_an_edge_that_has_not_arrived_is_not_settled_and_says_so():
     t2 = np.arange(0, 3001) * 1e-12
     falls = 3.3 - 3.3 * np.clip((t2 - 1.3e-9) / 0.1e-9, 0.0, 1.0)      # the earlier falling edge, late
     m2 = measure_edge(t2, falls, Edge(RISING, 1e-9, 3e-9), v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
-    assert m2.arrived is False and m2.v_max_v == pytest.approx(3.3, rel=REL)
+    assert m2.arrived is False and m2.v_max_v == pytest.approx(3.3, rel=REL, abs=0.0)
     decay = _pwl(T1, [(1.0e-9, 4.0), (2.0e-9, 3.3)])                    # an overshoot decaying to 3.3 V
     assert measure_edge(T1, decay, Edge(FALLING, 1e-9, 5e-9), v_low_v=0.0, v_high_v=3.3).arrived is False
     # an edge that arrives inside its window has arrived, also one that settles part-way

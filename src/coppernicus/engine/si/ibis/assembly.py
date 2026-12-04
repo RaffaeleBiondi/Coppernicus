@@ -532,13 +532,42 @@ def _cited(file: str, component: str, model: Model, corner: str, out: dict, note
             typ_used.append(key)
         if value is None:
             column = ""
-        entries.append(ModelSpecEntry(key, _SPEC_UNITS.get(key.lower(), ""), c.typ, c.min, c.max,
+        entries.append(ModelSpecEntry(key, model_spec_unit(key), c.typ, c.min, c.max,
                                       None if value is None else float(value), column,
                                       Citation(file, component, model.name, f"[Model Spec] {key}", column)))
     out["model_spec"] = tuple(entries)
     if typ_used:
         notes.append(f"IBIS {file}, model {model.name}: [Model Spec] {', '.join(typ_used)} NA in the "
                      f"{corner} column: the typ value is listed (NA means the typical value)")
+
+
+def model_spec_unit(name: str) -> str:
+    """The unit of [Model Spec] subparameter ``name`` (any case): "V", "s", "ohm", "F", "A" or "V*s"
+    (module docstring); "" for a subparameter this module does not know."""
+    return _SPEC_UNITS.get(name.lower(), "")
+
+
+@dataclass(frozen=True)
+class DriverFlags:
+    """A driver model's flags at one corner (:func:`driver_flags`): ``can_drive`` False when an edge
+    has neither a waveform with data at the corner nor a [Ramp]; the reduced-accuracy reasons; the
+    [Ramp] consistency checks (``driver.RampCheck``); the warnings (an edge that cannot drive, a file
+    inconsistent with itself)."""
+
+    can_drive: bool
+    reduced_accuracy_reasons: tuple
+    ramp_checks: tuple
+    warnings: tuple
+
+
+def driver_flags(model: Model, buffer: Buffer, corner: str) -> DriverFlags:
+    """Reduced accuracy as a driver (one waveform or [Ramp] only for an edge at the corner, as the
+    extraction closes it with Kd = 1 - Ku) and the file's own [Ramp] against its waveforms, for the
+    resolved ``buffer`` of ``model`` at ``corner``: what :func:`assemble_pin` reports for a driver."""
+    out: dict = {"can_drive": True}
+    warns: list = []
+    _driver_flags(model, buffer, corner, out, warns)
+    return DriverFlags(out["can_drive"], out["reduced_accuracy_reasons"], out["ramp_checks"], tuple(warns))
 
 
 def _driver_flags(model: Model, buffer: Buffer, corner: str, out: dict, warns: list) -> None:

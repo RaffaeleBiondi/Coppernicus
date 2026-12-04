@@ -322,8 +322,8 @@ def _dump(model: Optional[BaseModel]) -> Optional[dict]:
 # ------------------------------------------------- si ibis (Task 3.5: the user's IBIS library, D15, D17)
 
 def _register_si_ibis_tools(mcp: MCPServer) -> None:
-    """si_ibis_import (WRITES_FILE: it copies into the user's IBIS library only, D17) and
-    si_ibis_list (READ_ONLY), over :mod:`coppernicus.service.ibis`."""
+    """si_ibis_import (WRITES_FILE: it copies into the user's IBIS library only, D17), si_ibis_list and
+    si_ibis_inspect (READ_ONLY; Task 3.4), over :mod:`coppernicus.service.ibis`."""
 
     @mcp.tool(annotations=WRITES_FILE)
     def si_ibis_import(path: Annotated[str, Field(
@@ -352,6 +352,33 @@ def _register_si_ibis_tools(mcp: MCPServer) -> None:
         imported again. Nothing is written."""
         from coppernicus.service import ibis as service
         return _call("si_ibis_list", service.list_ibis)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def si_ibis_inspect(
+            file: Annotated[str, Field(description=(
+                "Absolute path of a .ibs or .pkg file the user gave (only read), or the bare name of a file "
+                "in the user's IBIS library (as si_ibis_list shows it)."))],
+            sha256: Annotated[Optional[str], Field(description=(
+                "The sha256 of the library file, when the library holds several files of that name "
+                "(si_ibis_list shows them); looks in the library only."))] = None) -> dict[str, Any]:
+        """What Coppernicus reads and uses of one IBIS (.ibs) or package (.pkg) file: every keyword of
+        the file listed used or ignored, with the reason (informational, unsupported in 0.6, out of
+        scope, not read where it stands, unknown: never dropped); each model's status (unsupported
+        and why, reduced accuracy with one waveform or [Ramp] only, [Ramp] inconsistent with the
+        waveforms, with the numbers) and [Model Spec] (units in the keys); each [Pin] row's package at
+        each corner and where it comes from; the package models (mutual terms: the diagonal is used);
+        the reader's diagnostics and the limits hit. For a .ibs, the .pkg files that define its
+        [Package Model]s are read too (next to it, or in the library). Nothing is written. Vendor IBIS
+        files are often confidential: never quote their contents."""
+        from coppernicus.service import ibis as service
+        if Path(file).is_absolute():
+            return _call("si_ibis_inspect", service.ibis_inspect, file, sha256=sha256)
+        if Path(file).name != file:
+            return _error_result({"code": E.INVALID_INPUT, "message": f"{file!r} is not an absolute path nor "
+                                  "a library file name",
+                                  "hint": "give the absolute path of the .ibs or .pkg file, or the name of a "
+                                          "file in the IBIS library (si_ibis_list)"})
+        return _call("si_ibis_inspect", service.ibis_inspect, file, sha256=sha256, library_only=True)
 
 
 # ------------------------------------------------------------- si (Task 2.6: propose, extract, solve)
@@ -466,7 +493,7 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
     session = session or Session()
     mcp = MCPServer("coppernicus", title="Coppernicus", version=__version__,
                     instructions=INSTRUCTIONS, log_level=log_level)
-    _register_si_ibis_tools(mcp)                 # si_ibis_import, si_ibis_list (Task 3.5)
+    _register_si_ibis_tools(mcp)                 # si_ibis_import, si_ibis_list (3.5), si_ibis_inspect (3.4)
     _register_si_tools(mcp, session)             # si_propose_channel, si_extract, si_solve, si_export_spice
 
     @mcp.tool(annotations=READ_ONLY)

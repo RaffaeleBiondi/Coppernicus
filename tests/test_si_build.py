@@ -480,7 +480,7 @@ def test_centre_line_is_conserved(key):
         expected = dict(EXPECTED_PAD_TRACK_MM, **({"u1_1": NEAR_T_MM / 2} if key == "near" else {}))
         if key == "near":
             runs = [s.region_track_mm for s in built.sections if s.segment < 0]
-            assert runs == [pytest.approx(NEAR_T_MM / 2)]
+            assert runs == [pytest.approx(NEAR_T_MM / 2, rel=EXACT, abs=0.0)]
         for m in pads:
             v = m.values
             assert v["track_mm"] == pytest.approx(expected[m.item], abs=1e-9), m.item
@@ -779,6 +779,130 @@ def test_an_arms_track_over_its_parents_via_comes_off_that_side(arm_layer, side)
     assert v[f"c_track_{side}_f"] == pytest.approx(c_track, rel=EXACT, abs=0.0)
     assert v[f"c_end_{side}_f"] == pytest.approx(v["c_end_f"] - c_track, rel=EXACT, abs=0.0)
     assert not any("has no pi" in a for a in built.assumptions)
+
+
+ARM_CLEARANCE_MM = 0.3      # half-width of the arm's clearance in its own layer's plane (0.225 mm each side)
+
+
+def _layer_change_with_arm(name, arm_layer):
+    """syn.layer_change_board (F.Cu -> through via v0 at (X_VIA, 0) -> B.Cu) with one more track: on the
+    inner ``arm_layer``, from the via to an open end 3 mm away (W_INNER wide); that layer's GND plane is
+    cleared around it (ARM_CLEARANCE_MM), so it references the other inner layer's plane."""
+    g = syn.LayerChange
+    b = SyntheticBoard(name, syn.si_stackup())
+    b.square_pad("U1", "1", g.NET, 0.0, 0.0, g.PAD, value="DRIVER")
+    b.square_pad("U2", "1", g.NET, g.X1, 0.0, g.PAD, layers=(syn.B,), value="RECEIVER")
+    b.track(g.NET, F, g.W, (0.0, 0.0), (g.X_VIA, 0.0))
+    b.typed_via(g.NET, g.X_VIA, 0.0, g.LAYERS, "through", g.DRILL, g.VIA)
+    b.track(g.NET, syn.B, g.W, (g.X_VIA, 0.0), (g.X1, 0.0))
+    b.track(g.NET, arm_layer, g.W_INNER, (g.X_VIA, 0.0), (g.X_VIA, -3.0))
+    for layer in (IN1, syn.IN2):
+        plane = box(*g.PLANE).difference(Point(g.X_VIA, 0.0).buffer(g.ANTIPAD / 2, quad_segs=16))
+        if layer == arm_layer:
+            plane = plane.difference(box(g.X_VIA - ARM_CLEARANCE_MM, -3.0 - ARM_CLEARANCE_MM,
+                                         g.X_VIA + ARM_CLEARANCE_MM, 0.0))
+        b.zone(g.GND, layer, plane)
+    b.typed_via(g.GND, *g.STITCH, g.LAYERS, "through", g.DRILL, g.VIA)
+    return b.snapshot()
+
+
+@needs_rust
+@pytest.mark.parametrize("arm_layer, layer_name, side, end_name",
+                         [(IN1, "In1.Cu", "a", "F.Cu"), (syn.IN2, "In2.Cu", "b", "B.Cu")],
+                         ids=["in1_nearer_entry", "in2_nearer_exit"])
+def test_an_arm_on_a_layer_neither_entry_nor_exit_joins_the_nearer_end_of_the_pi(arm_layer, layer_name,
+                                                                                 side, end_name):
+    """Step C fix E concern 5 (first branch): the path F.Cu -> via v0 -> B.Cu, and an open arm leaving v0
+    on an inner layer, neither the via's entry nor its exit. The arm joins the pi end nearer in the
+    stackup (F, In1, In2, B: In1.Cu is nearer F.Cu, side "a"; In2.Cu nearer B.Cu, side "b"), in both
+    places the builder decides it: ``_region``'s ``side()`` starts the arm at that end's node (with the
+    warning naming the layer and the end), and ``_via_side`` takes the arm's track over the via pad
+    (half the pad, 0.3 mm) off that end's C, with the parent's own track there: that end holds 2 x 0.3
+    mm, C = C/2 less both lines' C' x 0.3 mm, the other end only its own 0.3 mm (1e-9: sums of the
+    same products)."""
+    inp = B.channel_inputs(_layer_change_with_arm(f"si_build_arm_{side}", arm_layer), _channel(),
+                           syn.si_materials(), t_r_s=RISE_S)
+    built = B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))]))
+    assert built.circuit is not None, built.issues
+    parent, arm = inp.paths
+    assert arm.parent == parent.index and arm.skip_region is not None
+    assert parent.graph.nodes[arm.attach_node].layer == layer_name
+    (via,) = [m for m in built.lumped if m.kind == "via" and m.item == "v0"]
+    first = min((s for s in built.sections if s.path == arm.index), key=lambda s: s.start_mm)
+    assert first.nodes[0] == via.nodes[0 if side == "a" else 1]                 # side(): the nearer end
+    assert any(f"copper on {layer_name} joined at the {end_name} end of via v0's pi model" in w
+               for w in built.warnings)
+    half_pad = syn.LayerChange.VIA / 2
+    disc = next(d for d in parent.discontinuities.discontinuities if d.kind == "via" and d.items == ("v0",))
+    r = parent.extraction.sections.regions[disc.region]
+    boundary = r.start_mm if side == "a" else r.end_mm
+    own_seg = next(x for x in parent.extraction.segments
+                   if abs((x.end_mm if side == "a" else x.start_mm) - boundary) <= 1e-6)
+    arm_r = arm.extraction.sections.regions[arm.skip_region]
+    arm_seg = next(x for x in arm.extraction.segments if abs(x.start_mm - arm_r.end_mm) <= 1e-6)
+    assert own_seg.layer == end_name and arm_seg.layer == layer_name
+    c_track = math.fsum(x.extraction.delay_s_per_m / x.extraction.z_line_ohm * half_pad * 1e-3
+                        for x in (own_seg, arm_seg))
+    other = "b" if side == "a" else "a"
+    v = via.values
+    assert v[f"track_{side}_mm"] == pytest.approx(2 * half_pad, rel=EXACT, abs=0.0)    # _via_side
+    assert v[f"track_{other}_mm"] == pytest.approx(half_pad, rel=EXACT, abs=0.0)
+    assert v[f"c_track_{side}_f"] == pytest.approx(c_track, rel=EXACT, abs=0.0)
+    assert v[f"c_end_{side}_f"] == pytest.approx(v["c_end_f"] - c_track, rel=EXACT, abs=0.0)
+
+
+def _via_in_pad_board(name):
+    """syn.layer_change_board with test pad TP1 (F.Cu, 0.6 mm, at (X_VIA, 0)) on the path: the F.Cu track
+    ends at the pad's centre and the through via v0 (drill 0.2, pad 0.4 mm) sits inside the pad, 0.1 mm
+    past its centre (the pad and the via are one region, joined by a via-in-pad contact), then B.Cu to
+    U2. The planes' holes are around the via, so most of TP1 lies over the In1.Cu plane's hole."""
+    g = syn.LayerChange
+    x_via = g.X_VIA + 0.1
+    b = SyntheticBoard(name, syn.si_stackup())
+    b.square_pad("U1", "1", g.NET, 0.0, 0.0, g.PAD, value="DRIVER")
+    b.square_pad("U2", "1", g.NET, g.X1, 0.0, g.PAD, layers=(syn.B,), value="RECEIVER")
+    b.square_pad("TP1", "1", g.NET, g.X_VIA, 0.0, g.PAD, value="TP")
+    b.track(g.NET, F, g.W, (0.0, 0.0), (g.X_VIA, 0.0))
+    b.typed_via(g.NET, x_via, 0.0, g.LAYERS, "through", 0.2, 0.4)
+    b.track(g.NET, syn.B, g.W, (x_via, 0.0), (g.X1, 0.0))
+    for layer in (IN1, syn.IN2):
+        b.zone(g.GND, layer, box(*g.PLANE).difference(Point(x_via, 0.0).buffer(g.ANTIPAD / 2, quad_segs=16)))
+    b.typed_via(g.GND, *g.STITCH, g.LAYERS, "through", g.DRILL, g.VIA)
+    return b.snapshot()
+
+
+@needs_rust
+def test_in_a_via_in_pad_region_the_pads_node_cuts_the_pads_c():
+    """Step C fix E concern 5 (second branch): in a region holding a pad and a via (a via in TP1's pad,
+    the path F.Cu -> TP1 -> v0 -> B.Cu), the F.Cu track over the region beside the pad's node (half the
+    pad, 0.3 mm) comes off the pad's C, not the via's: the pad's C is its model C less that line's C' x
+    0.3 mm (1e-9), and the via's entry end C stays C/2 with nothing taken (exactly: no cut is added to
+    it, max(0, c - 0.0) is c); the B.Cu track beside the via's B.Cu node comes off the via's exit end."""
+    inp = B.channel_inputs(_via_in_pad_board("si_build_via_in_pad"), _channel(), syn.si_materials(),
+                           t_r_s=RISE_S)
+    built = B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))]))
+    assert built.circuit is not None, built.issues
+    (P,) = inp.paths
+    disc = next(d for d in P.discontinuities.discontinuities if d.kind == "via" and d.items == ("v0",))
+    r = P.extraction.sections.regions[disc.region]
+    assert set(r.kinds) == {"pad", "via"} and r.node_items[0] == ("tp1_1",)
+    seg_in = next(x for x in P.extraction.segments if abs(x.end_mm - r.start_mm) <= 1e-6)
+    assert seg_in.layer == "F.Cu"
+    half_pad = syn.LayerChange.PAD / 2
+    c_in = seg_in.extraction.delay_s_per_m / seg_in.extraction.z_line_ohm * half_pad * 1e-3
+    pad = next(m for m in built.lumped if m.kind == "pad" and m.item == "tp1_1")
+    p = pad.values
+    assert p["track_mm"] == pytest.approx(half_pad, rel=EXACT, abs=0.0)
+    assert p["c_track_f"] == pytest.approx(c_in, rel=EXACT, abs=0.0)
+    assert 0.0 < p["c_f"] == pytest.approx(p["c_model_f"] - c_in, rel=EXACT, abs=0.0)
+    (via,) = [m for m in built.lumped if m.kind == "via" and m.item == "v0"]
+    v = via.values
+    assert v["track_a_mm"] == 0.0 and v["c_track_a_f"] == 0.0                   # no cut added: exactly 0
+    assert v["c_end_a_f"] == v["c_end_f"]                                          # max(0, c - 0.0) is c
+    assert v["track_b_mm"] > 0.0 and v["c_track_b_f"] > 0.0
+    elements = {e.name: e for e in built.circuit.elements}
+    assert elements["cvia:SIG/0:v0.a"].c_f == v["c_end_f"]                     # the same double, untouched
+    assert elements["cpad:SIG/0:tp1_1"].c_f == pytest.approx(p["c_f"], rel=EXACT, abs=0.0)
 
 
 @needs_rust

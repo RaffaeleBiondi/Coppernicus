@@ -62,16 +62,16 @@ def test_coax_worked_example_johnson_coax_mcd():
 def test_coax_z0_function_matches_stub():
     z = dc.coax_z0_ohm(inner_diameter_mm=0.3, outer_diameter_mm=0.9, eps_r=4.0)
     stub = dc.via_stub(length_mm=1.0, barrel_diameter_mm=0.3, antipad_diameter_mm=0.9, eps_r=4.0)
-    assert z == pytest.approx(stub.z0_ohm, rel=1e-9)
-    assert z == pytest.approx(ETA0_OVER_2PI / 2.0 * math.log(3.0), rel=1e-9)
+    assert z == pytest.approx(stub.z0_ohm, rel=1e-9, abs=0.0)
+    assert z == pytest.approx(ETA0_OVER_2PI / 2.0 * math.log(3.0), rel=1e-9, abs=0.0)
 
 
 def test_open_stub_identities():
     """An open TL stub: low-frequency input impedance = its total C; first null at 1/(4 delay)."""
     stub = dc.via_stub(length_mm=1.2, barrel_diameter_mm=0.25, antipad_diameter_mm=0.7, eps_r=3.8)
-    assert stub.c_f == pytest.approx(stub.delay_s / stub.z0_ohm, rel=1e-9)
-    assert stub.l_h == pytest.approx(stub.delay_s * stub.z0_ohm, rel=1e-9)
-    assert stub.f_quarter_wave_hz == pytest.approx(1.0 / (4.0 * stub.delay_s), rel=1e-9)
+    assert stub.c_f == pytest.approx(stub.delay_s / stub.z0_ohm, rel=1e-9, abs=0.0)
+    assert stub.l_h == pytest.approx(stub.delay_s * stub.z0_ohm, rel=1e-9, abs=0.0)
+    assert stub.f_quarter_wave_hz == pytest.approx(1.0 / (4.0 * stub.delay_s), rel=1e-9, abs=0.0)
     f = stub.f_quarter_wave_hz / 1000.0
     z_cap = 1.0 / (1j * 2 * math.pi * f * stub.c_f)
     assert abs(stub.z_in_ohm(f) / z_cap - 1.0) < 1e-5
@@ -87,7 +87,7 @@ def test_stub_te11_warning():
     ok = dc.via_stub(**kw, f_max_hz=0.5 * fc)
     bad = dc.via_stub(**kw, f_max_hz=1.2 * fc)
     lim = {v.name: v for v in bad.limits}["f_max_over_te11_cutoff"]
-    assert lim.value == pytest.approx(1.2, rel=1e-9) and not lim.ok
+    assert lim.value == pytest.approx(1.2, rel=1e-9, abs=0.0) and not lim.ok
     assert ok.warnings == () and len(bad.warnings) == 1 and "TE11" in bad.warnings[0]
     none = dc.via_stub(**kw)
     assert any("f_max_hz" in a for a in none.assumptions)
@@ -126,9 +126,10 @@ def test_via_inductance_is_johnsons_coaxial_reading():
     h, d = 1.3, 0.25
     s = 2 * math.e * h
     lcoax = MU0 / (2 * math.pi) * h * 1e-3 * math.log(2 * s / d)
-    assert dc.via_barrel_inductance_h(length_mm=h, barrel_diameter_mm=d) == pytest.approx(lcoax, rel=1e-9)
+    assert dc.via_barrel_inductance_h(length_mm=h, barrel_diameter_mm=d) == pytest.approx(lcoax, rel=1e-9,
+                                                                                          abs=0.0)
     # 5.08 nH/in is mu0/2pi
-    assert MU0 / (2 * math.pi) * INCH_M == pytest.approx(5.08e-9, rel=1e-6)
+    assert MU0 / (2 * math.pi) * INCH_M == pytest.approx(5.08e-9, rel=1e-6, abs=0.0)
 
 
 def test_via_capacitance_tends_to_coax_with_pad_as_inner():
@@ -161,11 +162,12 @@ def test_via_pi_model():
     v = dc.via_model(length_mm=1.6, barrel_diameter_mm=0.3, pad_diameter_mm=0.6,
                      antipad_diameter_mm=1.0, eps_r=4.2)
     l_h = dc.via_barrel_inductance_h(length_mm=1.6, barrel_diameter_mm=0.3)
-    assert v.l_h == pytest.approx(l_h, rel=1e-9)
+    assert v.l_h == pytest.approx(l_h, rel=1e-9, abs=0.0)
     assert v.c_f == pytest.approx(dc.via_pad_capacitance_f(length_mm=1.6, pad_diameter_mm=0.6,
-                                                           antipad_diameter_mm=1.0, eps_r=4.2), rel=1e-9)
-    assert v.c_end_f == pytest.approx(v.c_f / 2, rel=1e-9)
-    assert v.delay_s == pytest.approx(1.6e-3 * math.sqrt(4.2) / C0, rel=1e-9)
+                                                           antipad_diameter_mm=1.0, eps_r=4.2),
+                                  rel=1e-9, abs=0.0)
+    assert v.c_end_f == pytest.approx(v.c_f / 2, rel=1e-9, abs=0.0)
+    assert v.delay_s == pytest.approx(1.6e-3 * math.sqrt(4.2) / C0, rel=1e-9, abs=0.0)
     assert v.warnings == ()                              # h/d = 5.3, no f_max: nothing exceeded
     assert any("2e" in a or "2·e" in a for a in v.assumptions)        # Johnson's return-path caveat
     assert any("order of magnitude" in a for a in v.assumptions)      # Johnson's [7.6] caveat
@@ -200,14 +202,14 @@ def test_via_warnings():
     short = dc.via_model(length_mm=0.8, barrel_diameter_mm=0.3, pad_diameter_mm=0.6,
                          antipad_diameter_mm=1.0, eps_r=4.2)
     lim = {v.name: v for v in short.limits}["length_over_diameter"]
-    assert lim.value == pytest.approx(0.8 / 0.3) and not lim.ok and lim.low == 5.0
+    assert lim.value == pytest.approx(0.8 / 0.3, rel=TOL, abs=0.0) and not lim.ok and lim.low == 5.0
     assert len(short.warnings) == 1 and "length_over_diameter" in short.warnings[0]
     kw = dict(length_mm=1.6, barrel_diameter_mm=0.3, pad_diameter_mm=0.6, antipad_diameter_mm=1.0, eps_r=4.0)
     f_lambda10 = C0 / (10 * 1.6e-3 * 2.0)            # length = lambda/10 in er = 4
     assert dc.via_model(**kw, f_max_hz=0.9 * f_lambda10).warnings == ()
     hot = dc.via_model(**kw, f_max_hz=1.1 * f_lambda10)
     el = {v.name: v for v in hot.limits}["electrical_length_rad"]
-    assert el.value == pytest.approx(1.1 * math.pi / 5, rel=1e-9) and not el.ok
+    assert el.value == pytest.approx(1.1 * math.pi / 5, rel=1e-9, abs=0.0) and not el.ok
     assert len(hot.warnings) == 1 and "electrical_length_rad" in hot.warnings[0]
 
 
@@ -235,7 +237,7 @@ def test_numeric_input_types():
     """M-3: numpy scalars are real numbers; bool is not a size."""
     v = dc.via_model(length_mm=np.float32(1.6), barrel_diameter_mm=np.float64(0.3),
                      pad_diameter_mm=np.int64(1), antipad_diameter_mm=2, eps_r=np.float32(4.0))
-    assert v.length_mm == pytest.approx(1.6, rel=1e-6) and isinstance(v.length_mm, float)
+    assert v.length_mm == pytest.approx(1.6, rel=1e-6, abs=0.0) and isinstance(v.length_mm, float)
     with pytest.raises(dc.InvalidInputError):
         dc.via_stub(length_mm=True, barrel_diameter_mm=0.3, antipad_diameter_mm=0.8, eps_r=4.0)
     with pytest.raises(dc.InvalidInputError):
@@ -251,7 +253,7 @@ def test_plate_worked_example_johnson_capac_mcd():
     (printed to two significant figures: +-5 pF)."""
     p = dc.pad_capacitance(height_mm=0.010 * INCH_MM, eps_r=4.5, width_mm=INCH_MM, length_mm=INCH_MM)
     assert abs(p.c_plate_f - 100e-12) <= 5e-12
-    assert p.c_plate_f == pytest.approx(EPS0 * 4.5 * INCH_M ** 2 / (0.010 * INCH_M), rel=1e-9)
+    assert p.c_plate_f == pytest.approx(EPS0 * 4.5 * INCH_M ** 2 / (0.010 * INCH_M), rel=1e-9, abs=0.0)
 
 
 def test_pad_fringing_against_love_table_pinned():
@@ -300,22 +302,23 @@ def test_pad_fringing_identities():
     a, h, er = 0.5, 0.12, 4.3
     p1 = dc.pad_capacitance(height_mm=h, eps_r=er, diameter_mm=2 * a, eps_r_fringe=1.0)
     a_e = a * math.sqrt(1 + 2 * h / (math.pi * a * er) * (math.log(math.pi * a / (2 * h)) + 1.7726))
-    assert p1.c_f == pytest.approx(EPS0 * er * math.pi * (a_e * 1e-3) ** 2 / (h * 1e-3), rel=1e-6)
+    assert p1.c_f == pytest.approx(EPS0 * er * math.pi * (a_e * 1e-3) ** 2 / (h * 1e-3), rel=1e-6, abs=0.0)
     ph = dc.pad_capacitance(height_mm=h, eps_r=er, diameter_mm=2 * a)
     d = 2 * h
     kirchhoff_pair = EPS0 * er * 1e-3 * (math.pi * a * a / d + a * (math.log(16 * math.pi * a / d) - 1))
-    assert ph.c_f == pytest.approx(2 * kirchhoff_pair, rel=1e-9)
-    assert ph.c_f == pytest.approx(ph.c_plate_f + ph.c_fringe_f, rel=1e-9)
+    assert ph.c_f == pytest.approx(2 * kirchhoff_pair, rel=1e-9, abs=0.0)
+    assert ph.c_f == pytest.approx(ph.c_plate_f + ph.c_fringe_f, rel=1e-9, abs=0.0)
     assert any("eps_r_fringe" in s for s in ph.assumptions)
 
 
 def test_pad_rectangle_and_warnings():
     p = dc.pad_capacitance(height_mm=0.2, eps_r=4.0, width_mm=1.2, length_mm=1.0)
-    assert p.c_plate_f == pytest.approx(EPS0 * 4.0 * 1.2e-3 * 1.0e-3 / 0.2e-3, rel=1e-9)
+    assert p.c_plate_f == pytest.approx(EPS0 * 4.0 * 1.2e-3 * 1.0e-3 / 0.2e-3, rel=1e-9, abs=0.0)
     # the stated estimate: perimeter x the disk's edge term per unit length at the equal-area radius
     a_eq = math.sqrt(1.2 * 1.0 / math.pi)
     edge = math.log(math.pi * a_eq / (2 * 0.2)) + math.log(16.0) - 1.0
-    assert p.c_fringe_f == pytest.approx(EPS0 * 4.0 * 2 * (1.2 + 1.0) * 1e-3 / math.pi * edge, rel=1e-9)
+    assert p.c_fringe_f == pytest.approx(EPS0 * 4.0 * 2 * (1.2 + 1.0) * 1e-3 / math.pi * edge, rel=1e-9,
+                                         abs=0.0)
     assert p.warnings == ()                                    # a_eq/h = 3.09, aspect 1.2
     small = dc.pad_capacitance(height_mm=0.2, eps_r=4.0, diameter_mm=0.6)          # a/h = 1.5
     assert len(small.warnings) == 1 and "radius_over_height" in small.warnings[0]
@@ -339,11 +342,11 @@ def test_slot_inductance_form_and_constant():
     (open item). L = 0.197 nH/mm * D * ln(D/W): KiPI's constant. The notes quoting J&G print
     "5 D ln(D/W)" without units; KiPI's comment reads it as 5 nH/in (0.19685 nH/mm). Our
     inference, checked only dimensionally: 5 nH/in is within 2 % of mu0/2pi (5.08 nH/in)."""
-    assert dc.SLOT_H_PER_M == pytest.approx(0.197e-9 / 1e-3, rel=1e-9)
+    assert dc.SLOT_H_PER_M == pytest.approx(0.197e-9 / 1e-3, rel=1e-9, abs=0.0)
     assert _rel(dc.SLOT_H_PER_M, 5e-9 / INCH_M) < 1e-3
     assert _rel(5e-9 / INCH_M, MU0 / (2 * math.pi)) < 0.02
     s = dc.slot_inductance(slot_length_mm=10.0, trace_width_mm=0.2)
-    assert s.l_h == pytest.approx(0.197e-9 * 10.0 * math.log(50.0), rel=1e-9)
+    assert s.l_h == pytest.approx(0.197e-9 * 10.0 * math.log(50.0), rel=1e-9, abs=0.0)
     assert s.warnings == () and s.eps_r is None
     assert any("middle" in a for a in s.assumptions)
 
@@ -351,7 +354,7 @@ def test_slot_inductance_form_and_constant():
 def test_slot_scaling_and_limits():
     a = dc.slot_inductance(slot_length_mm=8.0, trace_width_mm=0.25)
     b = dc.slot_inductance(slot_length_mm=24.0, trace_width_mm=0.75)
-    assert b.l_h == pytest.approx(3.0 * a.l_h, rel=1e-9)            # L(kD, kW) = k L(D, W)
+    assert b.l_h == pytest.approx(3.0 * a.l_h, rel=1e-9, abs=0.0)            # L(kD, kW) = k L(D, W)
     z = dc.slot_inductance(slot_length_mm=0.2, trace_width_mm=0.25)
     assert z.l_h == 0.0 and len(z.warnings) == 1 and "slot_over_trace_width" in z.warnings[0]
     eq = dc.slot_inductance(slot_length_mm=0.25, trace_width_mm=0.25)  # M-2: D = W is outside, "> 1"
@@ -426,8 +429,9 @@ def test_microstrip_pads_are_lumped_c_to_the_plane_below():
     for x, item in zip(d.discontinuities, ("u1_1", "u2_1")):
         assert x.items == (item,) and x.layers == ("F.Cu", "In1.Cu")
         assert isinstance(x.model, dc.PadCapacitance)
-        assert x.model.c_f == pytest.approx(want.c_f, rel=1e-9)
-        assert x.model.shape == "rectangle" and x.model.eps_r_fringe == pytest.approx((ER + 1) / 2, rel=1e-9)
+        assert x.model.c_f == pytest.approx(want.c_f, rel=1e-9, abs=0.0)
+        assert x.model.shape == "rectangle" and x.model.eps_r_fringe == pytest.approx((ER + 1) / 2,
+                                                                                      rel=1e-9, abs=0.0)
         # a/h = sqrt(PAD^2/π)/H = 1.69 < 3: the limit is named in the warning
         assert has(x.warnings, "radius_over_height")
     at(d.discontinuities[0], 0.0, g.PAD / 2)
@@ -450,19 +454,19 @@ def test_stripline_vias_stubs_and_the_reference_change_at_each_via():
     traversed = 2 * (H + T_CU)
     want = dc.via_model(traversed, g.DRILL, g.VIA, ANTIPAD_EQ, ER)
     assert via.layers == ("F.Cu", "In2.Cu") and via.items == ("v0",)
-    assert via.model.length_mm == pytest.approx(traversed, rel=1e-9)
-    assert via.model.antipad_diameter_mm == pytest.approx(ANTIPAD_EQ, rel=1e-9)
-    assert via.model.eps_r == pytest.approx(ER, rel=1e-9)
-    assert via.model.l_h == pytest.approx(want.l_h, rel=1e-9)
-    assert via.model.c_f == pytest.approx(want.c_f, rel=1e-9)
+    assert via.model.length_mm == pytest.approx(traversed, rel=1e-9, abs=0.0)
+    assert via.model.antipad_diameter_mm == pytest.approx(ANTIPAD_EQ, rel=1e-9, abs=0.0)
+    assert via.model.eps_r == pytest.approx(ER, rel=1e-9, abs=0.0)
+    assert via.model.l_h == pytest.approx(want.l_h, rel=1e-9, abs=0.0)
+    assert via.model.c_f == pytest.approx(want.c_f, rel=1e-9, abs=0.0)
     assert has(via.warnings, "length_over_diameter")            # h/d = 0.47/0.3 < 5
     # the stub: In2.Cu mid-plane to the barrel's end at B.Cu's lower face (z = 0)
     stub_len = H + T_CU + T_CU / 2
     want_stub = dc.via_stub(stub_len, g.DRILL, ANTIPAD_EQ, ER)
     assert stub.layers == ("In2.Cu", "B.Cu")
-    assert stub.model.length_mm == pytest.approx(stub_len, rel=1e-9)
-    assert stub.model.z0_ohm == pytest.approx(want_stub.z0_ohm, rel=1e-9)
-    assert stub.model.c_f == pytest.approx(want_stub.c_f, rel=1e-9)
+    assert stub.model.length_mm == pytest.approx(stub_len, rel=1e-9, abs=0.0)
+    assert stub.model.z0_ohm == pytest.approx(want_stub.z0_ohm, rel=1e-9, abs=0.0)
+    assert stub.model.c_f == pytest.approx(want_stub.c_f, rel=1e-9, abs=0.0)
     # the reference: F.Cu lead over GND In1.Cu; stripline between GND In1.Cu and GND B.Cu. In1.Cu
     # carries on; B.Cu's return needs a GND via joining In1.Cu and B.Cu: there is none.
     at(ref, v0 - g.VIA / 2, v0 + g.VIA / 2)
@@ -474,7 +478,7 @@ def test_stripline_vias_stubs_and_the_reference_change_at_each_via():
     # the second via, walked In2.Cu -> F.Cu: the mirror
     via1, stub1, ref1 = d.discontinuities[4:7]
     assert via1.layers == ("In2.Cu", "F.Cu") and stub1.layers == ("In2.Cu", "B.Cu")
-    assert via1.model.c_f == pytest.approx(want.c_f, rel=1e-9)
+    assert via1.model.c_f == pytest.approx(want.c_f, rel=1e-9, abs=0.0)
     r1 = ref1.returns[0]
     assert (r1.from_ref, r1.to_ref, r1.stitch) == (("GND", "B.Cu"), ("GND", "In1.Cu"), None)
 
@@ -500,14 +504,16 @@ def test_layer_change_names_the_stitching_via_and_its_distance():
     regions_covered(cs, d)
     via, ref = d.discontinuities[1:3]
     full = 3 * (H + T_CU)                                   # F.Cu to B.Cu mid-planes: no stub
-    assert via.layers == ("F.Cu", "B.Cu") and via.model.length_mm == pytest.approx(full, rel=1e-9)
-    assert via.model.c_f == pytest.approx(dc.via_model(full, g.DRILL, g.VIA, ANTIPAD_EQ, ER).c_f, rel=1e-9)
+    assert via.layers == ("F.Cu", "B.Cu") and via.model.length_mm == pytest.approx(full, rel=1e-9, abs=0.0)
+    assert via.model.c_f == pytest.approx(dc.via_model(full, g.DRILL, g.VIA, ANTIPAD_EQ, ER).c_f, rel=1e-9,
+                                          abs=0.0)
     assert not d.of_kind(dc.KIND_VIA_STUB)
     (r,) = ref.returns
     assert (r.from_ref, r.to_ref) == (("GND", "In1.Cu"), ("GND", "In2.Cu"))
     assert (r.x_mm, r.y_mm) == (g.X_VIA, 0.0)
     assert r.stitch.kind == "via" and r.stitch.item == "v1"
-    assert r.stitch.distance_mm == pytest.approx(math.hypot(g.STITCH[0] - g.X_VIA, g.STITCH[1]), rel=1e-12)
+    assert r.stitch.distance_mm == pytest.approx(math.hypot(g.STITCH[0] - g.X_VIA, g.STITCH[1]), rel=1e-12,
+                                                 abs=0.0)
     assert has(ref.warnings, "v0", "v1", "1.5 mm", "ideal")
     # a search radius below the stitching via's distance: none found, said with the radius
     _, d = found(syn.layer_change_board(), ("U1", "1"), ("U2", "1"), search_radius_mm=1.0)
@@ -526,7 +532,7 @@ def test_reversed_path_gives_the_mirrored_discontinuities():
     assert via.layers == ("B.Cu", "F.Cu")
     (r,) = ref.returns
     assert (r.from_ref, r.to_ref) == (("GND", "In2.Cu"), ("GND", "In1.Cu"))
-    assert r.stitch.item == "v1" and r.stitch.distance_mm == pytest.approx(g.STITCH[1], rel=1e-12)
+    assert r.stitch.item == "v1" and r.stitch.distance_mm == pytest.approx(g.STITCH[1], rel=1e-12, abs=0.0)
 
 
 def test_closed_slot_gets_johnsons_slot_inductance():
@@ -538,16 +544,16 @@ def test_closed_slot_gets_johnsons_slot_inductance():
     D = g.CLOSED[1] - g.CLOSED[0]
     want = dc.slot_inductance(D, g.W, eps_r=ER)
     assert isinstance(slot.model, dc.SlotInductance)
-    assert slot.model.slot_length_mm == pytest.approx(D, rel=1e-9)
-    assert slot.model.trace_width_mm == pytest.approx(g.W, rel=1e-9)
-    assert slot.model.l_h == pytest.approx(want.l_h, rel=1e-9)
+    assert slot.model.slot_length_mm == pytest.approx(D, rel=1e-9, abs=0.0)
+    assert slot.model.trace_width_mm == pytest.approx(g.W, rel=1e-9, abs=0.0)
+    assert slot.model.l_h == pytest.approx(want.l_h, rel=1e-9, abs=0.0)
     assert slot.layers == ("F.Cu", "In1.Cu") and slot.warnings == ()
     v = slot.values
-    assert v["slot_length_mm"] == pytest.approx(D, rel=1e-9)
-    assert v["slot_width_mm"] == pytest.approx(g.X_SLOT[1] - g.X_SLOT[0], rel=1e-9)
-    assert v["nearer_end_mm"] == pytest.approx(D / 2, rel=1e-9)
+    assert v["slot_length_mm"] == pytest.approx(D, rel=1e-9, abs=0.0)
+    assert v["slot_width_mm"] == pytest.approx(g.X_SLOT[1] - g.X_SLOT[0], rel=1e-9, abs=0.0)
+    assert v["nearer_end_mm"] == pytest.approx(D / 2, rel=1e-9, abs=0.0)
     # KiPI's noise/splits.py passes half the gap's longest extent: reported beside, not used
-    assert v["kipi_detour_mm"] == pytest.approx(D / 2, rel=1e-9)
+    assert v["kipi_detour_mm"] == pytest.approx(D / 2, rel=1e-9, abs=0.0)
     assert not d.of_kind(dc.KIND_REFERENCE_CHANGE)
 
 
@@ -556,8 +562,8 @@ def test_off_centre_slot_reports_its_crossing():
     _, d = found(syn.slot_board(g.OFFSET), ("U1", "1"), ("U2", "1"))
     (slot,) = d.of_kind(dc.KIND_SLOT)
     D = g.OFFSET[1] - g.OFFSET[0]
-    assert slot.model.l_h == pytest.approx(dc.slot_inductance(D, g.W, eps_r=ER).l_h, rel=1e-9)
-    assert slot.values["nearer_end_mm"] == pytest.approx(0.0 - g.OFFSET[0], rel=1e-9)
+    assert slot.model.l_h == pytest.approx(dc.slot_inductance(D, g.W, eps_r=ER).l_h, rel=1e-9, abs=0.0)
+    assert slot.values["nearer_end_mm"] == pytest.approx(0.0 - g.OFFSET[0], rel=1e-9, abs=0.0)
     assert any("upper estimate" in a for a in slot.assumptions)
 
 
@@ -578,9 +584,9 @@ def test_notch_and_cut_through_plane_have_no_slot_model():
     assert a.from_ref == a.to_ref == b.from_ref == b.to_ref == ("GND", "In1.Cu")
     (sa, sb) = g.STITCHES
     assert a.stitch.item == "v0" and (a.x_mm, a.y_mm) == (g.X_SLOT[0], 0.0)
-    assert a.stitch.distance_mm == pytest.approx(math.hypot(sa[0] - g.X_SLOT[0], sa[1]), rel=1e-12)
+    assert a.stitch.distance_mm == pytest.approx(math.hypot(sa[0] - g.X_SLOT[0], sa[1]), rel=1e-12, abs=0.0)
     assert b.stitch.item == "v1" and (b.x_mm, b.y_mm) == (g.X_SLOT[1], 0.0)
-    assert b.stitch.distance_mm == pytest.approx(math.hypot(sb[0] - g.X_SLOT[1], sb[1]), rel=1e-12)
+    assert b.stitch.distance_mm == pytest.approx(math.hypot(sb[0] - g.X_SLOT[1], sb[1]), rel=1e-12, abs=0.0)
     assert has(split.warnings, "v0", "v1", "ideal")
     _, d = found(syn.slot_board(g.SPLIT), ("U1", "1"), ("U2", "1"))
     (split,) = d.of_kind(dc.KIND_PLANE_SPLIT)
@@ -613,7 +619,7 @@ def test_reference_change_between_nets_names_the_nearest_capacitor():
     (c1, (cx, cy)) = g.CAPS[0]
     assert r.stitch.kind == "capacitor" and r.stitch.item == c1
     assert (r.stitch.x_mm, r.stitch.y_mm) == (cx, cy)
-    assert r.stitch.distance_mm == pytest.approx(math.hypot(cx - mid[0], cy), rel=1e-12)
+    assert r.stitch.distance_mm == pytest.approx(math.hypot(cx - mid[0], cy), rel=1e-12, abs=0.0)
     assert has(ref.warnings, "C1", "GND (In1.Cu)", "+3V3 (In1.Cu)", "ideal")
     # radius below C1's distance and above none: none named
     _, d = found(syn.split_nets_board(), ("U1", "1"), ("U2", "1"), refs=refs, search_radius_mm=2.0)
@@ -643,7 +649,7 @@ def test_branches_are_t_nodes_with_their_arms():
     assert br.model is None
     (arm,) = br.arms
     assert arm.items == ("track#1",) and arm.end == "open_end"
-    assert arm.length_mm == pytest.approx(g.Y_END, rel=1e-12)
+    assert arm.length_mm == pytest.approx(g.Y_END, rel=1e-12, abs=0.0)
     t = syn.TBranch
     cs, d = found(syn.t_branch_board(), ("U1", "1"), ("U2", "1"))
     regions_covered(cs, d)
@@ -652,7 +658,7 @@ def test_branches_are_t_nodes_with_their_arms():
     down = t.JUNCTION[1] - t.CORNERS[1][1]
     run = t.U3[0] - t.CORNERS[1][0]
     assert arm.items == ("track#3", "track#4") and arm.end == "pad" and arm.end_item == "U3.1"
-    assert arm.length_mm == pytest.approx(down + run, rel=1e-12)
+    assert arm.length_mm == pytest.approx(down + run, rel=1e-12, abs=0.0)
 
 
 def test_via_without_reference_copper_has_no_model_and_says_so():
@@ -683,9 +689,9 @@ def test_via_passed_on_one_layer_is_all_stub():
     (stub,) = d.of_kind(dc.KIND_VIA_STUB)
     length = 3 * (H + T_CU) + T_CU / 2
     assert stub.layers == ("F.Cu", "B.Cu")
-    assert stub.model.length_mm == pytest.approx(length, rel=1e-9)
+    assert stub.model.length_mm == pytest.approx(length, rel=1e-9, abs=0.0)
     # the only wall is In1.Cu's hole: the stub's coaxial wall
-    assert stub.model.antipad_diameter_mm == pytest.approx(ANTIPAD_EQ, rel=1e-9)
+    assert stub.model.antipad_diameter_mm == pytest.approx(ANTIPAD_EQ, rel=1e-9, abs=0.0)
     assert not d.of_kind(dc.KIND_REFERENCE_CHANGE) and not d.of_kind(dc.KIND_SLOT)
 
 
@@ -780,7 +786,7 @@ def test_track_on_a_via_stub_is_a_branch_and_the_stub_has_no_model():
     assert stub0.model is None and has(stub0.warnings, "v0", "B.Cu", "not an open stub")
     (arm,) = br.arms
     assert arm.items == ("track#3",) and arm.layer == "B.Cu" and arm.end == "open_end"
-    assert arm.length_mm == pytest.approx(4.0, rel=1e-12)
+    assert arm.length_mm == pytest.approx(4.0, rel=1e-12, abs=0.0)
     assert any("through the barrel's stub" in a for a in br.assumptions)
     assert stub1.model is None and has(stub1.warnings, "v1", "no antipad wall")
     assert not d.of_kind(dc.KIND_REFERENCE_CHANGE)       # In1.Cu above the line all along
@@ -793,7 +799,7 @@ def test_series_resistor_net_ends_on_the_resistor_pad():
     regions_covered(cs, d)
     r1 = d.discontinuities[1]
     want = dc.pad_capacitance(**{**PAD_C, "width_mm": g.R_PAD, "length_mm": g.R_PAD})
-    assert r1.items == ("r1_1",) and r1.model.c_f == pytest.approx(want.c_f, rel=1e-9)
+    assert r1.items == ("r1_1",) and r1.model.c_f == pytest.approx(want.c_f, rel=1e-9, abs=0.0)
 
 
 def test_antipad_walls_are_only_the_layers_own_confirmed_nets():
@@ -805,9 +811,9 @@ def test_antipad_walls_are_only_the_layers_own_confirmed_nets():
     regions_covered(cs, d)
     via, stub = d.of_kind(dc.KIND_VIA)[0], d.of_kind(dc.KIND_VIA_STUB)[0]
     assert via.model is None and has(via.warnings, "v0", "no antipad wall")
-    assert stub.model.antipad_diameter_mm == pytest.approx(ANTIPAD_EQ, rel=1e-9)
+    assert stub.model.antipad_diameter_mm == pytest.approx(ANTIPAD_EQ, rel=1e-9, abs=0.0)
     want = dc.via_stub(H + T_CU + T_CU / 2, g.DRILL, ANTIPAD_EQ, ER)
-    assert stub.model.c_f == pytest.approx(want.c_f, rel=1e-9)
+    assert stub.model.c_f == pytest.approx(want.c_f, rel=1e-9, abs=0.0)
     assert not d.of_kind(dc.KIND_REFERENCE_CHANGE)       # B.Cu below the line on both sides
 
 

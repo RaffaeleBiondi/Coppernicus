@@ -119,7 +119,7 @@ def test_series_resistor_between_two_nets_is_a_series_part():
     assert len(p.series_parts) == 1 and p.shunt_parts == ()
     r = p.series_parts[0]
     assert (r.ref, r.kind, r.role, r.from_value) == ("R1", "resistor", "series", SeriesR.VALUE)
-    assert r.resistance_ohm == pytest.approx(33.0, rel=REL)
+    assert r.resistance_ohm == pytest.approx(33.0, rel=REL, abs=0.0)
     assert (r.capacitance_f, r.inductance_h) == (None, None)
     assert r.pins == ("1", "2") and r.nets == SeriesR.NETS
     assert r.confirmed is False
@@ -656,7 +656,7 @@ def test_a_termination_to_ground_is_a_shunt_part_and_the_walk_stops_there():
     assert len(p.shunt_parts) == 1
     t = p.shunt_parts[0]
     assert (t.ref, t.role, t.nets) == ("R2", "shunt", ("SIG_B", "GND"))
-    assert t.resistance_ohm == pytest.approx(50.0, rel=REL) and t.confirmed is False
+    assert t.resistance_ohm == pytest.approx(50.0, rel=REL, abs=0.0) and t.confirmed is False
     assert names(p.receivers) == ["U2.1"]
     assert any("classify_nets" in a for a in p.assumptions)
     # ruling 4: the stop is an info issue naming the net and the reason
@@ -701,7 +701,7 @@ def test_a_rail_reached_through_a_part_is_not_crossed(rail, rail_pads, zone, rea
     assert p.nets == SeriesR.NETS
     assert [r.ref for r in p.series_parts] == ["R1"]
     assert [(r.ref, r.role, r.nets) for r in p.shunt_parts] == [("R5", "shunt", ("SIG_B", rail))]
-    assert p.shunt_parts[0].resistance_ohm == pytest.approx(10e3, rel=REL)
+    assert p.shunt_parts[0].resistance_ohm == pytest.approx(10e3, rel=REL, abs=0.0)
     assert names(p.receivers) == ["U2.1"]
     stop = [i for i in p.issues if i.kind == channel.NOT_CROSSED]
     assert len(stop) == 1 and stop[0].severity == INFO and stop[0].items == (rail, "R5")
@@ -914,7 +914,7 @@ def test_reference_nets_are_seeded_per_layer_and_unconfirmed():
     assert list(by_layer) == ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
     assert all(v == [("GND", "ground")] for v in by_layer.values())
     overlap = {r.layer: r.nets[0].overlap_length_mm for r in p.references}
-    assert overlap["In1.Cu"] == pytest.approx(40.0, rel=1e-9) == overlap["In2.Cu"]
+    assert overlap["In1.Cu"] == pytest.approx(40.0, rel=1e-9, abs=0.0) == overlap["In2.Cu"]
     assert 12.2 < overlap["F.Cu"] < 2 * (6.3 ** 2 - 1.5 ** 2) ** 0.5 and overlap["B.Cu"] == overlap["F.Cu"]
     assert [r.layer_id for r in p.references] == [F, IN1, IN2, B]
     assert all(n.confirmed is False for r in p.references for n in r.nets)
@@ -957,7 +957,7 @@ def test_reference_nets_are_only_those_within_the_window_of_the_channel():
     by_layer = {r.layer: [n.net for n in r.nets] for r in p.references}
     assert by_layer == {"F.Cu": [], "In1.Cu": ["GND"], "In2.Cu": [], "B.Cu": ["+3V3"]}
     (b_ref,) = [r for r in p.references if r.layer == "B.Cu"][0].nets
-    assert b_ref.overlap_length_mm == pytest.approx(39.0, rel=1e-9)
+    assert b_ref.overlap_length_mm == pytest.approx(39.0, rel=1e-9, abs=0.0)
     assert b_ref.kind == "power" and b_ref.confirmed is False
     # ruling 5: a layer with no candidate is an info entry
     none = [i for i in p.issues if i.kind == channel.NO_REFERENCE]
@@ -976,8 +976,8 @@ def test_reference_nets_are_ordered_by_overlapping_length():
     p = propose_channel(b.snapshot(), driver="U1.1", window_mm=3.0)
     refs = [r for r in p.references if r.layer == "In2.Cu"][0].nets
     assert [n.net for n in refs] == ["+3V3", "GND"]
-    assert [n.overlap_length_mm for n in refs] == [pytest.approx(28.0, rel=1e-9),
-                                                   pytest.approx(13.0, rel=1e-9)]
+    assert [n.overlap_length_mm for n in refs] == [pytest.approx(28.0, rel=1e-9, abs=0.0),
+                                                   pytest.approx(13.0, rel=1e-9, abs=0.0)]
 
 
 def test_ground_copper_beside_the_line_on_its_layer_is_a_candidate():
@@ -1084,7 +1084,7 @@ def test_the_proposal_measures_other_copper_under_the_line_on_the_next_copper_la
     got = {(a, n, lay): mm for a, n, lay, mm in prop.covers}
     assert got.keys() == expected.keys()
     for k, mm in expected.items():
-        assert got[k] == pytest.approx(mm, rel=1e-9)
+        assert got[k] == pytest.approx(mm, rel=1e-9, abs=0.0)
     assert {(lay, n) for lay, n, _ in prop.overlaps} >= {(a, n) for a, n, _ in got}
 
 
@@ -1114,8 +1114,8 @@ def test_copper_beyond_a_gap_in_the_next_layer_covers_the_line_there(far_layer):
     got = {(a, n, lay): mm for a, n, lay, mm in prop.covers}
     gap = GAP[1] - GAP[0]
     assert got.keys() == {("In1.Cu", "GND", "F.Cu"), (name, "SHLD", "F.Cu")}
-    assert got[("In1.Cu", "GND", "F.Cu")] == pytest.approx(40.0 - gap, rel=1e-9)
-    assert got[(name, "SHLD", "F.Cu")] == pytest.approx(gap, rel=1e-9)
+    assert got[("In1.Cu", "GND", "F.Cu")] == pytest.approx(40.0 - gap, rel=1e-9, abs=0.0)
+    assert got[(name, "SHLD", "F.Cu")] == pytest.approx(gap, rel=1e-9, abs=0.0)
 
 
 def test_copper_on_a_nearer_layer_shields_every_layer_beyond_it():
@@ -1130,6 +1130,6 @@ def test_copper_on_a_nearer_layer_shields_every_layer_beyond_it():
     b.zone("VCC", IN2, box(-5, -5, 45, 5))
     got = {(a, n, lay): mm for a, n, lay, mm in propose_channel(b.snapshot(), driver="U1.1").covers}
     assert got.keys() == {("In1.Cu", "GND", "F.Cu"), ("In1.Cu", "SHLD", "F.Cu"), ("In2.Cu", "VCC", "F.Cu")}
-    assert got[("In1.Cu", "GND", "F.Cu")] == pytest.approx(20.0, rel=1e-9)
-    assert got[("In1.Cu", "SHLD", "F.Cu")] == pytest.approx(19.5, rel=1e-9)
-    assert got[("In2.Cu", "VCC", "F.Cu")] == pytest.approx(0.5, rel=1e-9)     # the 0.5 mm split only
+    assert got[("In1.Cu", "GND", "F.Cu")] == pytest.approx(20.0, rel=1e-9, abs=0.0)
+    assert got[("In1.Cu", "SHLD", "F.Cu")] == pytest.approx(19.5, rel=1e-9, abs=0.0)
+    assert got[("In2.Cu", "VCC", "F.Cu")] == pytest.approx(0.5, rel=1e-9, abs=0.0)     # the 0.5 mm split only

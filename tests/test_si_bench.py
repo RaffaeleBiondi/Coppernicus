@@ -19,6 +19,9 @@ import pytest
 
 from coppernicus.engine import meshing
 
+EXACT = 1e-9        # GC9: exact-by-construction identities (the same arithmetic, a stored or parsed
+                    # value, a sum of exact inputs): 1e-9 relative, no absolute floor
+
 ROOT = Path(__file__).resolve().parents[1]
 needs_rust = pytest.mark.skipif("rust" not in meshing.available(),
                                 reason="the rust mesher (coppermesh, tools/mesher_rs) is not built here")
@@ -39,7 +42,8 @@ def test_benchmark_channel_runs_and_switches_both_receivers():
     bench = _si_bench()
     doc = bench.run(("typ",), memory=False)
     channel, ex, typ = doc["channel"], doc["trials"][0]["extraction"], doc["trials"][0]["corners"]["typ"]
-    assert len(channel["sections"]) == 12 and channel["total_length_mm"] == pytest.approx(150.0)
+    assert len(channel["sections"]) == 12 and channel["total_length_mm"] == pytest.approx(150.0, rel=EXACT,
+                                                                                          abs=0.0)
     assert {s["layer"] for s in channel["sections"]} == {"L1", "L3"} and len(channel["vias"]) == 4
     assert channel["r_series_ohm"] == 33.0 and len(channel["receivers"]) == 2
     assert len(ex["sections"]) == 12 and all(s["within_target"] for s in ex["sections"])

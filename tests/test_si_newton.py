@@ -52,6 +52,9 @@ from coppernicus.engine.si.circuit import (
     VoltageSource,
 )
 
+EXACT = 1e-9        # GC9: exact-by-construction identities (the same arithmetic, a stored or parsed
+                    # value, a sum of exact inputs): 1e-9 relative, no absolute floor
+
 TD = 1e-9
 Z0 = 50.0
 ZERO_FLOOR_V = 1e-12             # relative errors are taken over max(|reference|, this floor)
@@ -733,7 +736,7 @@ def test_jump_of_k_is_listed_and_damped():
         VoltageSource("VS", "s", "0", Dc(2.0)), Resistor("R1", "s", "m", 100.0),
         TableConductance("G1", "m", "0", (-1.0, 1.0), (-0.01, 0.01), k=k)])
     res = tr.simulate(c, step_s=10e-12, stop_s=1e-9)
-    assert res.jumps_s == pytest.approx((t_j,)) and res.be_intervals == 1
+    assert res.jumps_s == pytest.approx((t_j,), rel=EXACT, abs=0.0) and res.be_intervals == 1
     assert relative_error(res.node_voltages_v["m"], 2.0 / (1.0 + k.at(res.times_s))) <= 1e-9
     assert any("k(t)" in a and "jump" in a for a in res.assumptions)
 

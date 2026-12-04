@@ -123,7 +123,7 @@ def test_an_override_outside_its_typical_range_is_a_warning(tmp_path):
     assert any("epsilon_r" in w and "6" in w and f"{lo:g} to {hi:g}" in w for w in new)
     assert any("loss_tangent" in w for w in new) and any("resistivity" in w for w in new)
     # applied, not refused: the stored override, exact by construction (GC9's 1e-9)
-    assert out.dielectrics[0].sublayers[0].epsilon_r.value == pytest.approx(6.0, rel=EXACT)
+    assert out.dielectrics[0].sublayers[0].epsilon_r.value == pytest.approx(6.0, rel=EXACT, abs=0.0)
 
 
 def test_material_default_citations_ship_labelled_unverified():
@@ -164,9 +164,9 @@ def test_stackup_variant_sets_materials_and_scales_sublayers(tmp_path):
     v = V.StackupVariant("thin", over, dielectric_thickness_mm=((("F.Cu", "In1.Cu"), 0.3),))
     out = V.stackup_variant(s, v)
     d1, d2 = out.dielectrics
-    assert d1.thickness_mm == pytest.approx(0.3, rel=EXACT)
+    assert d1.thickness_mm == pytest.approx(0.3, rel=EXACT, abs=0.0)
     assert [x.thickness_mm for x in d1.sublayers] == pytest.approx([0.2, 0.1], rel=EXACT, abs=0.0)
-    assert all(x.epsilon_r.value == pytest.approx(4.1, rel=EXACT) and x.epsilon_r.source == "project"
+    assert all(x.epsilon_r.value == pytest.approx(4.1, rel=EXACT, abs=0.0) and x.epsilon_r.source == "project"
                for x in d1.sublayers)                                      # stored as given (GC9)
     assert all("thin" in x.epsilon_r.citation for x in d1.sublayers)
     assert d1.sublayers[0].loss_tangent == s.dielectrics[0].sublayers[0].loss_tangent   # untouched
@@ -195,9 +195,9 @@ def test_variant_board_restacks_every_z():
     cu = {c.name: c for c in new.stackup.copper}
     old = {c.name: c for c in snap.stackup.copper}
     # restack keeps the thicknesses it is given: exact by construction (GC9's 1e-9)
-    assert cu["F.Cu"].thickness_mm == pytest.approx(0.07, rel=EXACT)
-    assert cu["In1.Cu"].thickness_mm == pytest.approx(old["In1.Cu"].thickness_mm, rel=EXACT)
-    assert cu["F.Cu"].z_bottom_mm - cu["In1.Cu"].z_top_mm == pytest.approx(0.3, rel=EXACT)
+    assert cu["F.Cu"].thickness_mm == pytest.approx(0.07, rel=EXACT, abs=0.0)
+    assert cu["In1.Cu"].thickness_mm == pytest.approx(old["In1.Cu"].thickness_mm, rel=EXACT, abs=0.0)
+    assert cu["F.Cu"].z_bottom_mm - cu["In1.Cu"].z_top_mm == pytest.approx(0.3, rel=EXACT, abs=0.0)
     assert cu["B.Cu"].z_bottom_mm == pytest.approx(0.0, abs=1e-12)
     assert cu["In1.Cu"].z_bottom_mm == pytest.approx(old["In1.Cu"].z_bottom_mm, abs=1e-12)
     assert new.tracks is snap.tracks and snap.stackup.copper[0].thickness_mm == t0     # not mutated
@@ -221,7 +221,7 @@ def test_a_thickness_variant_moves_the_barrels_not_the_routing():
     g2 = net_graph(board_v, g.net)
     q = V.variant_path(p, g2)
     st = board_v.stackup
-    assert q.track_length_mm == pytest.approx(p.track_length_mm, rel=EXACT) and q.nodes == p.nodes
+    assert q.track_length_mm == pytest.approx(p.track_length_mm, rel=EXACT, abs=0.0) and q.nodes == p.nodes
     assert q.barrel_length_mm == pytest.approx(st.layer(syn.F).z_mid_mm - st.layer(syn.B).z_mid_mm, abs=1e-12)
     assert q.barrel_length_mm > p.barrel_length_mm
     other = net_graph(syn.stripline_board(), syn.Stripline.NET)
@@ -376,7 +376,7 @@ def test_an_etch_variant_is_applied_through_the_extractor_settings(tmp_path):
     assert any("etch" in line and "0.7" in line for line in V.describe(v))
     (got,) = V.extract_variants(board, _legs(board), STRIP_REFS, st, [v], cache=_fresh(tmp_path, "a"))
     ext = got.legs[0].extraction
-    assert ext.settings.etch_top_width_reduction_mm_per_mm == pytest.approx(0.7, rel=EXACT)
+    assert ext.settings.etch_top_width_reduction_mm_per_mm == pytest.approx(0.7, rel=EXACT, abs=0.0)
     settings = X.ExtractorSettings(etch_top_width_reduction_mm_per_mm=0.7)
     want = X.extract_channel(board, *_legs(board)[0], STRIP_REFS, st, settings=settings,
                              cache=_fresh(tmp_path, "b"))
@@ -536,10 +536,10 @@ def test_a_default_epsilon_r_range_is_re_extracted_on_the_nominal_cuts(default_s
     assert seg.cut.key == seg.cut_keys[1] and varied.key != seg.cut.key
     s = r.sections[0]
     assert s.z_low_end_ohm > s.z_ohm > s.z_high_end_ohm and s.delay_low_end_s < s.delay_s < s.delay_high_end_s
-    assert r.z_minus_pct == pytest.approx(100 * (1 - s.z_high_end_ohm / s.z_ohm), rel=EXACT)
-    assert r.z_plus_pct == pytest.approx(100 * (s.z_low_end_ohm / s.z_ohm - 1), rel=EXACT)
+    assert r.z_minus_pct == pytest.approx(100 * (1 - s.z_high_end_ohm / s.z_ohm), rel=EXACT, abs=0.0)
+    assert r.z_plus_pct == pytest.approx(100 * (s.z_low_end_ohm / s.z_ohm - 1), rel=EXACT, abs=0.0)
     assert f"over {r.low:g}-{r.high:g}" in r.text and "delay -" in r.text
-    assert s.z_pct == pytest.approx((r.z_minus_pct, r.z_plus_pct), rel=EXACT)     # one section
+    assert s.z_pct == pytest.approx((r.z_minus_pct, r.z_plus_pct), rel=EXACT, abs=0.0)     # one section
     (line,) = r.section_texts
     assert line.startswith(f"assumed {r.what} = 3.95 (default, range UNVERIFIED): leg 0 segment 0")   # V-M6
     assert "Z0 -" in line
@@ -564,12 +564,13 @@ def test_a_loss_tangent_range_feeds_only_the_loss_estimate(tmp_path):
     assert r.loss_minus_pct > 0 and r.loss_plus_pct > 0 and "dielectric loss -" in r.text
     lo, hi = r.low, r.high
     v = st.dielectrics[0].sublayers[0].loss_tangent.value
-    assert r.loss_plus_pct == pytest.approx(100 * (hi / v - 1), rel=EXACT)  # one lossy band: α_d ∝ tanδ
-    assert r.loss_minus_pct == pytest.approx(100 * (1 - lo / v), rel=EXACT)
+    assert r.loss_plus_pct == pytest.approx(100 * (hi / v - 1), rel=EXACT,
+                                            abs=0.0)  # one lossy band: α_d ∝ tanδ
+    assert r.loss_minus_pct == pytest.approx(100 * (1 - lo / v), rel=EXACT, abs=0.0)
     (no_edge,) = [x for x in V.material_ranges(ext, st, temp_c=20.0, cache=cache)
                   if x.key == "loss_tangent:dielectric 1"]
     assert no_edge.sections[0].alpha_d_np_per_m is None and no_edge.loss_plus_pct == pytest.approx(
-        r.loss_plus_pct, rel=EXACT)
+        r.loss_plus_pct, rel=EXACT, abs=0.0)
     assert (no_edge.counts["low"]["solves"], no_edge.counts["high"]["solves"]) == (0, 0)
     assert lo < v < hi
 
@@ -584,8 +585,8 @@ def test_copper_ranges_move_r_dc_and_the_conductor_loss(default_strip):
     board, st, ext, ranges, cache = default_strip
     rho = ranges["copper_resistivity_ohm_m"]
     v, (lo, hi) = st.copper_resistivity_ohm_m.value, st.copper_resistivity_ohm_m.typical_range
-    assert rho.r_dc_minus_pct == pytest.approx(100 * (1 - lo / v), rel=EXACT)
-    assert rho.r_dc_plus_pct == pytest.approx(100 * (hi / v - 1), rel=EXACT)
+    assert rho.r_dc_minus_pct == pytest.approx(100 * (1 - lo / v), rel=EXACT, abs=0.0)
+    assert rho.r_dc_plus_pct == pytest.approx(100 * (hi / v - 1), rel=EXACT, abs=0.0)
     s = rho.sections[0]
     assert s.r_dc_low_end_ohm_per_m < s.r_dc_ohm_per_m < s.r_dc_high_end_ohm_per_m
     # Z0 not re-extracted: the range's literal 0 (exact by construction, GC9)
@@ -602,8 +603,10 @@ def test_copper_ranges_move_r_dc_and_the_conductor_loss(default_strip):
     assert _rel(s.alpha_c_np_per_m, est.alpha_c_np_per_m) <= EXACT
     assert _rel(s.alpha_c_low_end_np_per_m, alpha_c(lo)) <= EXACT
     assert _rel(s.alpha_c_high_end_np_per_m, alpha_c(hi)) <= EXACT
-    assert rho.conductor_loss_plus_pct == pytest.approx(100 * (alpha_c(hi) / alpha_c(v) - 1), rel=EXACT)
-    assert rho.conductor_loss_minus_pct == pytest.approx(100 * (1 - alpha_c(lo) / alpha_c(v)), rel=EXACT)
+    assert rho.conductor_loss_plus_pct == pytest.approx(100 * (alpha_c(hi) / alpha_c(v) - 1), rel=EXACT,
+                                                        abs=0.0)
+    assert rho.conductor_loss_minus_pct == pytest.approx(100 * (1 - alpha_c(lo) / alpha_c(v)), rel=EXACT,
+                                                         abs=0.0)
     assert rho.conductor_loss_plus_pct > 0 and rho.conductor_loss_minus_pct > 0
     alpha = ranges["copper_tempco_per_k"]
     assert (alpha.r_dc_minus_pct, alpha.r_dc_plus_pct) == pytest.approx((0.0, 0.0), abs=100 * EXACT)
@@ -613,7 +616,7 @@ def test_copper_ranges_move_r_dc_and_the_conductor_loss(default_strip):
                   if r.key == "copper_resistivity_ohm_m"]
     assert no_edge.conductor_loss_minus_pct is None and no_edge.conductor_loss_plus_pct is None
     assert no_edge.sections[0].alpha_c_np_per_m is None and "conductor loss not estimated" in no_edge.text
-    assert no_edge.r_dc_plus_pct == pytest.approx(rho.r_dc_plus_pct, rel=EXACT)
+    assert no_edge.r_dc_plus_pct == pytest.approx(rho.r_dc_plus_pct, rel=EXACT, abs=0.0)
 
 
 def test_one_default_carried_by_several_dielectrics_is_one_combined_range(tmp_path):
@@ -638,10 +641,10 @@ def test_one_default_carried_by_several_dielectrics_is_one_combined_range(tmp_pa
     assert "dielectric 2" in r.text and "dielectric 3" in r.text and "together" in r.text
     v, (lo, hi) = dflt.value, dflt.typical_range
     assert r.sections and all(s.layer == "In2.Cu" for s in r.sections)
-    assert r.z_minus_pct == pytest.approx(100 * (1 - math.sqrt(v / hi)), rel=EXACT)
-    assert r.z_plus_pct == pytest.approx(100 * (math.sqrt(v / lo) - 1), rel=EXACT)
-    assert r.delay_minus_pct == pytest.approx(100 * (1 - math.sqrt(lo / v)), rel=EXACT)
-    assert r.delay_plus_pct == pytest.approx(100 * (math.sqrt(hi / v) - 1), rel=EXACT)
+    assert r.z_minus_pct == pytest.approx(100 * (1 - math.sqrt(v / hi)), rel=EXACT, abs=0.0)
+    assert r.z_plus_pct == pytest.approx(100 * (math.sqrt(v / lo) - 1), rel=EXACT, abs=0.0)
+    assert r.delay_minus_pct == pytest.approx(100 * (1 - math.sqrt(lo / v)), rel=EXACT, abs=0.0)
+    assert r.delay_plus_pct == pytest.approx(100 * (math.sqrt(hi / v) - 1), rel=EXACT, abs=0.0)
     ranged = {s.cut.key for s in ext.segments if s.extraction.z_line_ohm}
     assert r.counts["low"]["distinct_cuts"] == len(ranged)               # one batch per end, both bands
 

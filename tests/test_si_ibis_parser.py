@@ -21,6 +21,9 @@ from coppernicus.engine.si.ibis.parser import (
     parse_number,
 )
 
+EXACT = 1e-9        # GC9: exact-by-construction identities (the same arithmetic, a stored or parsed
+                    # value, a sum of exact inputs): 1e-9 relative, no absolute floor
+
 HEADER = """\
 | a leading comment
 [IBIS Ver]   4.2
@@ -164,7 +167,7 @@ def c3(typ, mn=None, mx=None):
     ],
 )
 def test_parse_number_accepts_scale_and_unit_suffixes(token, expected):
-    assert parse_number(token, file="t", line=1) == pytest.approx(expected, rel=1e-12)
+    assert parse_number(token, file="t", line=1) == pytest.approx(expected, rel=1e-12, abs=0.0)
 
 
 def test_scale_factor_is_case_sensitive_and_one_letter_only():
@@ -172,7 +175,7 @@ def test_scale_factor_is_case_sensitive_and_one_letter_only():
     assert parse_number("2M", file="t", line=1) == 2e6
     assert parse_number("2m", file="t", line=1) == 2e-3
     assert parse_number("3F", file="t", line=1) == 3.0
-    assert parse_number("3fF", file="t", line=1) == pytest.approx(3e-15)
+    assert parse_number("3fF", file="t", line=1) == pytest.approx(3e-15, rel=EXACT, abs=0.0)
 
 
 @pytest.mark.parametrize(
@@ -232,7 +235,8 @@ def test_component_package_and_pins():
     assert list(pins) == ["A1", "A2", "B1", "B2"]
     a1 = pins["A1"]
     assert (a1.signal_name, a1.model_name) == ("IO_A", "buf_a")
-    assert a1.r_pin_ohm == pytest.approx(0.2) and a1.l_pin_h == pytest.approx(2.5e-9)
+    assert a1.r_pin_ohm == pytest.approx(0.2, rel=EXACT, abs=0.0)
+    assert a1.l_pin_h == pytest.approx(2.5e-9, rel=EXACT, abs=0.0)
     assert a1.c_pin_f is None
     assert pins["A2"].r_pin_ohm is None and pins["A2"].model_name == "buf_sel"
     assert pins["B1"].model_name == "POWER" and pins["B1"].l_pin_h is None
@@ -244,7 +248,8 @@ def test_pin_columns_follow_the_header_in_any_order():
         + "[Component] C\n[Manufacturer] M\n[Pin] signal_name model_name C_pin R_pin L_pin\n1 s m 2pF 1 3nH\n"
     )
     pin = parse_ibis_text(text, "x.ibs").components[0].pins[0]
-    assert (pin.c_pin_f, pin.r_pin_ohm, pin.l_pin_h) == (pytest.approx(2e-12), 1.0, pytest.approx(3e-9))
+    assert (pin.c_pin_f, pin.r_pin_ohm, pin.l_pin_h) == (pytest.approx(2e-12, rel=EXACT, abs=0.0), 1.0,
+                                                         pytest.approx(3e-9, rel=EXACT, abs=0.0))
 
 
 def test_pin_rows_with_wrong_column_count_and_duplicates_are_errors():
@@ -270,9 +275,10 @@ def test_model_selector_first_entry_is_the_default():
 def test_model_scalars_and_corners():
     m = parse_ibis_text(full(), "demo.ibs").models["buf_a"]
     assert (m.model_type, m.polarity, m.enable) == ("I/O", "Non-Inverting", "Active-High")
-    assert m.vinl_v == pytest.approx(0.8) and m.vinh_v == pytest.approx(2.0)
-    assert m.vmeas_v == pytest.approx(1.5) and m.vref_v == 0.0
-    assert m.cref_f == pytest.approx(5e-12) and m.rref_ohm == 500.0
+    assert m.vinl_v == pytest.approx(0.8, rel=EXACT, abs=0.0) and m.vinh_v == pytest.approx(2.0, rel=EXACT,
+                                                                                            abs=0.0)
+    assert m.vmeas_v == pytest.approx(1.5, rel=EXACT, abs=0.0) and m.vref_v == 0.0
+    assert m.cref_f == pytest.approx(5e-12, rel=EXACT, abs=0.0) and m.rref_ohm == 500.0
     assert m.c_comp_f == c3(4e-12, 3.5e-12, None)
     assert m.c_comp_pullup_f is None
     assert m.temperature_range_c == c3(27.0, 100.0, 0.0)
@@ -297,20 +303,22 @@ def test_iv_tables_exclude_nothing_and_keep_na_as_nan():
     m = parse_ibis_text(full(), "demo.ibs").models["buf_a"]
     pd = m.pulldown
     assert pd.voltage_v.tolist() == [-3.3, 0.0, 3.3]
-    assert pd.current_typ_a.tolist() == pytest.approx([-0.08, 0.0, 0.08])
-    assert np.isnan(pd.current_min_a[2]) and pd.current_max_a[2] == pytest.approx(0.1)
-    assert m.pullup.current_typ_a[0] == pytest.approx(0.08)
-    assert m.gnd_clamp.current_typ_a.tolist() == pytest.approx([-1.0, -1e-6, 0.0])
+    assert pd.current_typ_a.tolist() == pytest.approx([-0.08, 0.0, 0.08], rel=EXACT, abs=0.0)
+    assert np.isnan(pd.current_min_a[2]) and pd.current_max_a[2] == pytest.approx(0.1, rel=EXACT, abs=0.0)
+    assert m.pullup.current_typ_a[0] == pytest.approx(0.08, rel=EXACT, abs=0.0)
+    assert m.gnd_clamp.current_typ_a.tolist() == pytest.approx([-1.0, -1e-6, 0.0], rel=EXACT, abs=0.0)
     assert np.isnan(m.gnd_clamp.current_min_a).all()
     assert m.power_clamp.voltage_v.tolist() == [-3.3, 0.0]
 
 
 def test_ramp_keeps_the_fraction_unreduced_and_na_corners():
     r = parse_ibis_text(full(), "demo.ibs").models["buf_a"].ramp
-    assert (r.dv_dt_r.typ.dv_v, r.dv_dt_r.typ.dt_s) == (pytest.approx(1.98), pytest.approx(1.5e-9))
-    assert (r.dv_dt_r.min.dv_v, r.dv_dt_r.min.dt_s) == (pytest.approx(1.8), pytest.approx(2e-9))
-    assert r.dv_dt_r.max.dt_s == pytest.approx(1.1e-9)
-    assert r.dv_dt_f.max is None and r.dv_dt_f.typ.dv_v == pytest.approx(1.9)
+    assert (r.dv_dt_r.typ.dv_v, r.dv_dt_r.typ.dt_s) == (pytest.approx(1.98, rel=EXACT, abs=0.0),
+                                                        pytest.approx(1.5e-9, rel=EXACT, abs=0.0))
+    assert (r.dv_dt_r.min.dv_v, r.dv_dt_r.min.dt_s) == (pytest.approx(1.8, rel=EXACT, abs=0.0),
+                                                        pytest.approx(2e-9, rel=EXACT, abs=0.0))
+    assert r.dv_dt_r.max.dt_s == pytest.approx(1.1e-9, rel=EXACT, abs=0.0)
+    assert r.dv_dt_f.max is None and r.dv_dt_f.typ.dv_v == pytest.approx(1.9, rel=EXACT, abs=0.0)
     assert r.r_load_ohm == 300.0
 
 
@@ -326,15 +334,15 @@ def test_waveforms_with_asymmetric_fixture_voltages():
     r1, r2 = m.rising_waveforms
     assert r1.r_fixture_ohm == 50.0 and r1.v_fixture_v == 0.0
     assert r1.v_fixture_min_v == 0.0 and r1.v_fixture_max_v == 0.0
-    assert r1.c_fixture_f == pytest.approx(2e-12) and r1.l_fixture_h is None
-    assert r1.time_s.tolist() == pytest.approx([0.0, 1e-9, 2e-9])
-    assert r1.v_typ_v.tolist() == pytest.approx([0.0, 1.0, 3.3])
-    assert np.isnan(r1.v_max_v[1]) and r1.v_max_v[2] == pytest.approx(3.6)
+    assert r1.c_fixture_f == pytest.approx(2e-12, rel=EXACT, abs=0.0) and r1.l_fixture_h is None
+    assert r1.time_s.tolist() == pytest.approx([0.0, 1e-9, 2e-9], rel=EXACT, abs=0.0)
+    assert r1.v_typ_v.tolist() == pytest.approx([0.0, 1.0, 3.3], rel=EXACT, abs=0.0)
+    assert np.isnan(r1.v_max_v[1]) and r1.v_max_v[2] == pytest.approx(3.6, rel=EXACT, abs=0.0)
     # the second table has V_fixture_min/max on neither (and the first has both): not paired
     assert r2.v_fixture_v == 3.3 and r2.v_fixture_min_v is None and r2.v_fixture_max_v is None
     assert np.isnan(r2.v_min_v).all()
     (f1,) = m.falling_waveforms
-    assert f1.r_fixture_ohm == 50.0 and f1.v_min_v.tolist() == pytest.approx([3.0, 0.5])
+    assert f1.r_fixture_ohm == 50.0 and f1.v_min_v.tolist() == pytest.approx([3.0, 0.5], rel=EXACT, abs=0.0)
 
 
 def test_one_sided_fixture_voltage_pair():
@@ -655,12 +663,14 @@ def test_define_package_model_with_all_three_matrix_formats():
     assert (r.kind, r.bandwidth) == ("banded", 0) and (l_.kind, c.kind) == ("sparse", "full")
     assert [r.diagonal("A1"), r.diagonal("D1")] == [0.1, 0.4]
     assert not r.has_coupling()
-    assert l_.diagonal("B1") == pytest.approx(2e-9) and l_.value("A1", "B1") == pytest.approx(0.1e-9)
-    assert l_.value("B1", "A1") == pytest.approx(0.1e-9)  # symmetric
-    assert l_.value("A1", "D1") == pytest.approx(20e-12) and l_.value("A1", "C1") == 0.0
+    assert l_.diagonal("B1") == pytest.approx(2e-9, rel=EXACT, abs=0.0)
+    assert l_.value("A1", "B1") == pytest.approx(0.1e-9, rel=EXACT, abs=0.0)
+    assert l_.value("B1", "A1") == pytest.approx(0.1e-9, rel=EXACT, abs=0.0)  # symmetric
+    assert l_.value("A1", "D1") == pytest.approx(20e-12, rel=EXACT, abs=0.0) and l_.value("A1", "C1") == 0.0
     assert l_.has_coupling()
-    assert c.diagonal("C1") == pytest.approx(3e-12)
-    assert c.value("A1", "B1") == pytest.approx(-0.1e-12) and c.value("D1", "A1") == pytest.approx(-0.01e-12)
+    assert c.diagonal("C1") == pytest.approx(3e-12, rel=EXACT, abs=0.0)
+    assert c.value("A1", "B1") == pytest.approx(-0.1e-12, rel=EXACT, abs=0.0)
+    assert c.value("D1", "A1") == pytest.approx(-0.01e-12, rel=EXACT, abs=0.0)
     assert c.value("B1", "D1") == 0.0
 
 
@@ -677,9 +687,9 @@ def test_banded_matrix_both_row_conventions():
     )
     wrap = shrink.replace("[Row] D1\n4\n", "[Row] D1\n4 .4\n")
     a = parse_ibis_text(pkg_text(shrink, SPARSE_L, FULL_C), "d.pkg").package_models["PKG1"].resistance_ohm
-    assert a.value("B1", "C1") == pytest.approx(0.2) and a.value("A1", "D1") == 0.0
+    assert a.value("B1", "C1") == pytest.approx(0.2, rel=EXACT, abs=0.0) and a.value("A1", "D1") == 0.0
     b = parse_ibis_text(pkg_text(wrap, SPARSE_L, FULL_C), "d.pkg").package_models["PKG1"].resistance_ohm
-    assert b.value("D1", "A1") == pytest.approx(0.4)
+    assert b.value("D1", "A1") == pytest.approx(0.4, rel=EXACT, abs=0.0)
     wrong = shrink.replace("[Row] B1\n2 .2\n", "[Row] B1\n2 .2 .3\n")
     with pytest.raises(IbisParseError) as e:
         parse_ibis_text(pkg_text(wrong, SPARSE_L, FULL_C), "d.pkg")
@@ -797,6 +807,67 @@ def test_private_vendor_files_parse():
     assert not failures, dict(failures)
     assert not errors, errors
     assert math.isfinite(t_index) and t_index < 2.0
+
+
+def _keyword_names(path: Path) -> list:
+    """The keyword names of a file, one per keyword line, computed here (as tests/test_si_ibis_inspect.py
+    does, independently of the reader's scan)."""
+    out = []
+    for raw in path.read_bytes().decode("latin-1").split("\n"):
+        if raw.startswith("[") and "]" in raw:
+            out.append(" ".join(raw[1:raw.index("]")].replace("_", " ").lower().split()))
+    return out
+
+
+@pytest.mark.skipif(not PRIVATE, reason="COPPERNICUS_PRIVATE_IBIS not set")
+def test_private_vendor_files_inspect_without_an_exception():
+    """Task 3.4 (IBIS inspect) on every user .ibs/.pkg (with the .pkg files next to each): no exception,
+    and the listing's gate holds on each file (used + ignored names == the file's keyword names; the
+    occurrences add up to its keyword lines). Confidential: only integer counts and our own category
+    and status words leave :func:`_private_inspect_counts`; an exception is counted, never shown."""
+    counts = _private_inspect_counts(PRIVATE)
+    print("\nPRIVATE inspect:", dict(sorted(counts.items())))
+    assert counts["files"] > 0
+    assert counts["exceptions"] == 0
+    assert counts["gate_failed"] == 0 and counts["gate_held"] == counts["files"]
+
+
+def _private_inspect_counts(folder: str) -> collections.Counter:
+    from coppernicus.service.ibis import ibis_inspect
+
+    counts = collections.Counter()
+    t0 = time.perf_counter()
+    for path in sorted(p for p in Path(folder).rglob("*") if p.suffix.lower() in (".ibs", ".pkg")):
+        counts["files"] += 1
+        try:
+            doc = ibis_inspect(str(path))
+            names = _keyword_names(path)
+            used = {e["name"] for e in doc["keywords_used"]}
+            ignored = {e["name"] for e in doc["keywords_ignored"]}
+            total = sum(e["occurrences"] for e in doc["keywords_used"] + doc["keywords_ignored"])
+            held = (used | ignored == set(names) and not used & ignored and total == len(names)
+                    == doc["keyword_lines"])
+        except Exception:                                           # noqa: BLE001 (confidential)
+            counts["exceptions"] += 1
+            continue
+        counts["gate_held" if held else "gate_failed"] += 1
+        counts["keyword_lines"] += len(names)
+        counts["names_used"] += len(used)
+        for e in doc["keywords_ignored"]:
+            counts[f"names_ignored_{e['category']}"] += 1
+        for m in doc["models"]:
+            counts[f"models_{m['status']}"] += 1
+            counts["models_reduced_accuracy"] += m["reduced_accuracy"]
+            counts["ramp_checks"] += sum(len(c["ramp_checks"]) for c in m["corners"].values())
+            counts["ramp_checks_inconsistent"] += sum(not r["consistent"] for c in m["corners"].values()
+                                                      for r in c["ramp_checks"])
+        counts["pins"] += sum(len(c["pins"]) for c in doc["components"])
+        counts["pins_without_package"] += sum(p["package"]["typ"] is None for c in doc["components"]
+                                              for p in c["pins"])
+        counts["package_models_coupled"] += sum(bool(p["coupling"]) for p in doc["package_models"])
+        counts["limits_hit"] += len(doc["limits_hit"])
+    counts["seconds"] = round(time.perf_counter() - t0, 1)
+    return counts
 
 
 # -------------------------------------------------------------------- robustness
@@ -1086,7 +1157,8 @@ def test_sparse_twins_and_duplicates_and_banded_edge_rules():
     assert e.value.code == "ibis_duplicate_matrix_entry"
     same = SPARSE_L.replace("[Row] B1\nB1 2nH\n", "[Row] B1\nA1 0.1n\nB1 2nH\n")
     m = parse_ibis_text(pkg_text(BANDED_R, same, FULL_C), "d.pkg").package_models["PKG1"].inductance_h
-    assert m.value("A1", "B1") == m.value("B1", "A1") == pytest.approx(0.1e-9) and m.unit == "H"
+    assert m.value("A1", "B1") == m.value("B1", "A1") == pytest.approx(0.1e-9, rel=EXACT,
+                                                                       abs=0.0) and m.unit == "H"
     wide = (
         "[Resistance Matrix] Banded_matrix\n[Bandwidth] 2\n[Row] A1\n1 .1 .1\n[Row] B1\n1 .1 .1\n"
         "[Row] C1\n1 .1 .1\n[Row] D1\n1 .1 .1\n"
