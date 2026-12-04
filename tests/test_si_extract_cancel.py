@@ -49,6 +49,7 @@ class _After:
 
 
 def test_a_callback_that_never_cancels_changes_nothing():
+    # exact ==: the criterion is bit-identity, so constraint 9's tolerance does not apply
     board = syn.neighbour_board()
     g, path = _path(board)
     asked = _After()

@@ -1344,7 +1344,7 @@ def test_a_cut_and_its_mirror_image_give_the_same_extraction_whichever_is_solved
     jb = X.extract_cut(b, CHEAP, cache=X.ExtractionCache(tmp_path / "b")).to_json()
     for j in (ja, jb):
         del j["solve_s"], j["nets"]
-    assert ja == jb
+    assert ja == jb                 # exact: the criterion is bit-identity (constraint 9 met by it)
 
 
 def test_a_probe_and_its_mirror_image_share_a_key_and_a_result_with_an_asymmetric_window(tmp_path):
