@@ -68,9 +68,10 @@ only, never ``.control``, ``shell`` or ``.include``; Coppernicus never runs it. 
 error (a path not ending in .cir, .sp, .spice or .net, a blocked channel...).
 
 ``si ibis import FILE [--json]`` copies a .ibs (with the .pkg its [Package Model] names) or a .pkg
-file into the user's IBIS library after reading it; ``si ibis list [--library] [--set-library FOLDER |
---reset-library] [--json]`` shows the library's folder (made or not) and files, and sets or removes the
-folder setting (``coppernicus.service.ibis``, ``coppernicus.ibis_library``). Both exit 0, or 2 on an error.
+file into the user's IBIS library after reading it; ``si ibis list [--library] [--json]`` shows the
+library's folder (made or not) and files; ``si ibis library [--set FOLDER | --reset] [--json]`` shows
+the folder and where it comes from, or sets or removes the folder setting first
+(``coppernicus.service.ibis``, ``coppernicus.ibis_library``). Each exits 0, or 2 on an error.
 
 With ``--json`` a command prints one JSON document on stdout (the data the MCP tools
 return, units in every key name) and nothing else; an error is printed as
@@ -971,9 +972,10 @@ _IBIS_JSON_HELP = "print a JSON document on stdout (for scripts and agents)"
 
 
 def _add_si_ibis_parsers(si) -> None:
-    """``si ibis import FILE`` and ``si ibis list [--library] [--set-library FOLDER | --reset-library]``,
-    over :mod:`coppernicus.service.ibis`. Exit 0, or 2 on an error."""
-    p = si.add_parser("ibis", help="the user's IBIS library: import a .ibs or .pkg file, list the library")
+    """``si ibis import FILE``, ``si ibis list [--library]`` and ``si ibis library [--set FOLDER |
+    --reset]``, over :mod:`coppernicus.service.ibis`. Exit 0, or 2 on an error."""
+    p = si.add_parser("ibis", help="the user's IBIS library: import a .ibs or .pkg file, list the library, "
+                                   "show or set its folder")
     sub = p.add_subparsers(dest="si_ibis_command")
     p.set_defaults(func=_cmd_si_ibis_usage, si_ibis_parser=p)
     q = sub.add_parser("import", help="copy a .ibs file (with the .pkg its [Package Model] names) or a .pkg "
@@ -984,16 +986,20 @@ def _add_si_ibis_parsers(si) -> None:
     q = sub.add_parser("list", help="the IBIS library's folder and files (its folder is shown, made or not)")
     q.add_argument("--library", action="store_true",
                    help="show only the library folder, where it comes from and whether it is made yet")
+    q.add_argument("--json", action="store_true", help=_IBIS_JSON_HELP)
+    q.set_defaults(func=_cmd_si_ibis_list)
+    q = sub.add_parser("library", help="the IBIS library folder and where it comes from; --set or --reset "
+                                       "change the folder setting first")
     which = q.add_mutually_exclusive_group()
-    which.add_argument("--set-library", metavar="FOLDER",
-                       help="save FOLDER as your IBIS library folder (a user setting, outside every project "
-                            "and repository; COPPERNICUS_IBIS_LIBRARY still wins); it is made on first "
-                            "import")
-    which.add_argument("--reset-library", action="store_true",
+    which.add_argument("--set", metavar="FOLDER", dest="set_folder",
+                       help="save FOLDER (made absolute) as your IBIS library folder: a user setting, "
+                            "outside every project and repository (COPPERNICUS_IBIS_LIBRARY still wins); "
+                            "it is made on first import")
+    which.add_argument("--reset", action="store_true",
                        help="remove that setting: the default folder again (Coppernicus/IBIS in your "
                             "Documents)")
     q.add_argument("--json", action="store_true", help=_IBIS_JSON_HELP)
-    q.set_defaults(func=_cmd_si_ibis_list)
+    q.set_defaults(func=_cmd_si_ibis_library)
 
 
 def _cmd_si_ibis_usage(args) -> int:
@@ -1050,12 +1056,10 @@ def _cmd_si_ibis_import(args) -> int:
 
 def _cmd_si_ibis_list(args) -> int:
     """``si ibis list``: the library (:func:`coppernicus.service.ibis.list_ibis`); ``--library``
-    only its folder; ``--set-library`` / ``--reset-library`` change the user setting first."""
+    only its folder."""
     from coppernicus.service import ServiceError
     from coppernicus.service import ibis as service
     try:
-        if args.set_library is not None or args.reset_library:
-            service.set_library(None if args.reset_library else args.set_library)
         doc = service.library_info() if args.library else service.list_ibis()
     except ServiceError as e:
         return _fail(args, e.code, e.message, e.hint)
@@ -1067,6 +1071,26 @@ def _cmd_si_ibis_list(args) -> int:
         lines += [line for f in doc["files"] for line in _ibis_file_lines(f)] or ["  no file imported yet"]
     lines += [f"  warning: {w}" for w in doc["warnings"]]
     print("\n".join(lines))
+    return EXIT_OK
+
+
+def _cmd_si_ibis_library(args) -> int:
+    """``si ibis library``: the folder and where it comes from
+    (:func:`coppernicus.service.ibis.library_info`); ``--set FOLDER`` / ``--reset`` change the user
+    setting first (:func:`coppernicus.service.ibis.set_library`)."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import ibis as service
+    try:
+        if args.set_folder is not None or args.reset:
+            doc = service.set_library(None if args.reset else args.set_folder)
+        else:
+            doc = service.library_info()
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+        return EXIT_OK
+    print("\n".join(_ibis_folder_lines(doc) + [f"  warning: {w}" for w in doc["warnings"]]))
     return EXIT_OK
 
 
