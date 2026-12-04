@@ -379,12 +379,29 @@ def test_a_model_not_in_the_library_is_not_judged_with_the_import_hint(tmp_path)
     assert io["error"]["code"] == "si_ibis_not_in_library"
     assert "coppernicus si ibis import" in io["error"]["hint"]
     assert doc["verdict"] == "not_judged"
-    assert any(x.get("channel") == "IO" for x in doc["not_judged"])
-    from coppernicus import cli
-    assert cli._exit_for_si(doc) == 3
+    assert any(x.get("channel") == "IO" and x["check"] == "model" for x in doc["not_judged"])
     alone = write_project(tmp_path / "alone", [io_channel()], models)
     doc = solve(alone)                     # the only channel: a document, not an error
-    assert doc["verdict"] == "not_judged" and cli._exit_for_si(doc) == 3
+    assert doc["verdict"] == "not_judged" and doc["channels"][0]["verdict"] == "not_judged"
+
+
+@pytest.mark.parametrize("only", [False, True], ids=["with_another_channel", "the_only_channel"])
+def test_the_cli_exits_3_for_a_model_not_in_the_library(tmp_path, capsys, only):
+    """The same through `coppernicus si solve` with --csv and --html: exit 3; the text says NOT JUDGED,
+    the verdict table has the channel's row with check "model", the report says "Not judged"."""
+    from coppernicus import cli
+    channels = [io_channel()] if only else [io_channel(), simple_channel()]
+    path = write_project(tmp_path, channels, [model_entry(sha="0" * 64)])
+    rc = cli.main(["si", "solve", str(path), "--out", str(tmp_path / "out"), "--csv", str(tmp_path / "v.csv"),
+                   "--html", str(tmp_path / "r.html")])
+    text = capsys.readouterr().out
+    assert rc == 3
+    assert "NOT JUDGED IO (si_ibis_not_in_library)" in text and "coppernicus si ibis import" in text
+    with open(tmp_path / "v.csv", encoding="utf-8") as f:
+        rows = [r for r in csv.DictReader(f) if r["channel"] == "IO"]
+    assert [(r["check"], r["item"], r["verdict"]) for r in rows] == [("model", "si_ibis_not_in_library",
+                                                                     "not_judged")]
+    assert "Not judged (si_ibis_not_in_library)" in (tmp_path / "r.html").read_text(encoding="utf-8")
 
 
 def test_an_unknown_package_model_blocks_the_channel_naming_the_model_entry(tmp_path):
