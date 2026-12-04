@@ -32,8 +32,9 @@ The cut as a cross-section (:func:`cut_cross_section`):
 - box: the window across; up and down the copper and bands plus half the window's width.
 
 Coupling window (spec A9, :func:`extract_channel`). Each section starts at its layer's default window
-(Task 1.3: 30 × the nearest dielectric height) or the caller's, and is doubled, up to
-``max_window_factor`` × that, while one of these holds anywhere along it: neighbour or floating copper
+(Task 1.3: 30 × the nearest dielectric height) or the caller's, and is doubled, while its doubled
+window stays within ``max_window_factor`` × that (the cap), while one of these holds anywhere along it
+(each checked with the doubled window's cuts): neighbour or floating copper
 is cut by the window's edge; the doubled cut brings reference copper to a side wall where the cut at
 the window has none (otherwise a reference that reaches no side wall is judged by Task 0.3b's decay
 test, "weak reference"; coordinator ruling 2026-12-03); copper of another net (or floating) lies in
@@ -44,7 +45,16 @@ copper at 0 V (the Maxwell matrix's definition), floating islands inside the win
 in the extraction (one the doubled window cuts held at 0 V, as there): Kb_n of the formula above
 (floating copper beyond is probed as if it were a net: a conservative proxy for a charge-neutral
 island). The window used, why it grew, and the largest Kb beyond it (the next neighbour) are reported
-per segment; a reason left at the maximum window is an issue.
+per segment. The cap (owner ruling 2026-12-04) is a run-time bound, not a physical one: each doubling
+walks the whole path at a wider window, and on a real board the walk at 4 × took 21-47 s against
+86-604 s at 8 × (the default, :data:`DEFAULT_MAX_WINDOW_FACTOR`, is the largest window whose walk that
+measurement kept under a minute). No window beyond the cap is walked or probed: a section whose window
+reaches the cap (it grew because a reason held below it; or the cap is its starting window, below 2 ×)
+stops there: the reason that needs no doubled cut (copper cut by the window's edge, from the cuts at
+the window) is evaluated and, holding, is a ``window_cap`` issue as before; the coupling of copper
+beyond the cap and reference copper reaching beyond it are not checked (``next_neighbour`` None, never
+a Kb of 0). It is flagged (``window_capped``, the reason "capped at ...") and counted
+(``counts["window_capped_sections"]``); the not-checked coupling blocks nothing by itself.
 
 Non-uniform sections (Task 1.4 gives their cuts at both ends and the middle). A piece's constants are
 its middle cut's; its variation e_var = max over its two ends of |Z_end − Z_mid|/Z_mid and
@@ -76,11 +86,17 @@ version, the mesher and its version, Task 1.4's cut key (quantized geometry, rol
 the line's, materials, masks) and the extractor settings that change the solve (etch, mesh, error
 control); in memory and as JSON in the user cache dir (``COPPERNICUS_CACHE_DIR`` redirects it); a
 corrupt or unreadable entry, or one of the wrong shape or types, is a miss. The line's net label is not
-in the key: a hit carries the current one. Both copies are bounded by bytes of the entries' JSON: the
-disk copy by :data:`CACHE_MAX_BYTES` (past it, it drops the entries least recently written or read, down
-to :data:`CACHE_PRUNE_FRACTION` of the bound), the memory copy by :data:`CACHE_MEMORY_MAX_BYTES`, a
-quarter of that (it drops the least recently stored or read entry until it is within its bound: an LRU;
-its Python objects take about 2.2 x their JSON, so about 140 MiB when full).
+in the key: a hit carries the current one. The cut key is shared by a cut and its mirror image (a path
+and its reverse), so every cut is solved in the orientation its key stands for (``Cut.oriented``:
+:func:`cut_cross_section` mirrors it, with a probe's window, when the key is the mirror's form; a
+probe's key holds its window in that orientation): the mesh is not mirror-invariant, and a result
+must not depend on which image a cache or a batch met first. Stored entries (``box_mm``, the
+floating islands' numbers) are in the key's orientation. Both copies are bounded by bytes of the
+entries' JSON: the disk copy by :data:`CACHE_MAX_BYTES` (past it, it drops the entries least recently
+written or read, down to :data:`CACHE_PRUNE_FRACTION` of the bound), the memory copy by
+:data:`CACHE_MEMORY_MAX_BYTES`, a quarter of that (it drops the least recently stored or read entry
+until it is within its bound: an LRU; its Python objects take about 2.2 x their JSON, so about 140 MiB
+when full).
 
 Electrically short pieces (``t_r_s`` given, Q13 of the SI plan's part 2). A non-uniform piece of
 Task 1.4 whose delay τ (its middle cut's delay per metre × its length) gives 2τ/t_r ≤ ε/2 (ε the
@@ -126,6 +142,7 @@ from coppernicus.engine.si.sections import (
     GRID_MM,
     ROLE_FLOATING,
     ROLE_NEIGHBOUR,
+    Cancel,
     ChannelSections,
     Cut,
     CutCopper,
@@ -134,6 +151,7 @@ from coppernicus.engine.si.sections import (
     Region,
     Section,
     SectionIssue,
+    check_cancelled,
 )
 from coppernicus.engine.si.stackup import SiStackup
 from coppernicus.engine.si.topology import NetGraph
@@ -159,12 +177,15 @@ from coppernicus.engine.si.xsection_accuracy import (
     PairModes,
 )
 from coppernicus.engine.si.xsection_accuracy import extract as extract_section
+from coppernicus.engine.solve import Cancelled
 
 #: Bumped whenever this module's results change for the same inputs (it is in every cache key).
-EXTRACTOR_VERSION = "si-extract-2"
+EXTRACTOR_VERSION = "si-extract-3"
 #: The near-end coupling below which copper beyond the window is negligible (spec A9).
 DEFAULT_KB_LIMIT = 1e-3
-#: The window grows by doubling up to this factor × its default.
+#: The window grows by doubling up to this factor × its default (the cap: no wider window is walked).
+#: A run-time bound, not a physical one: the largest window whose walk a real-board measurement kept
+#: under a minute (21-47 s per walk at 4 ×, against 86-604 s at 8 ×; module docstring).
 DEFAULT_MAX_WINDOW_FACTOR = 4.0
 WINDOW_GROWTH = 2.0
 #: Non-uniform pieces: at most this many halvings, pieces of at least this length (mm).
@@ -187,6 +208,7 @@ BASES = ("bottom", "top")
 
 # Issue kinds (in addition to Task 1.4's, passed through)
 WINDOW_CAP = "window_cap"
+#: No longer raised since the cap bounds the walks (copper beyond the cap is not checked): kept for callers.
 COUPLING_BEYOND_WINDOW = "coupling_beyond_window"
 SUBDIVISION_LIMIT = "subdivision_limit"
 WINDOW_FAILED = "window_check_failed"
@@ -266,7 +288,8 @@ class ExtractorSettings:
     0.7); ``etch_inner_base``: the wide side of inner-layer copper ("bottom" or "top"), per layer name
     in ``etch_base_by_layer``; ``mesh``: the finest mesh level (Task 0.3b adds 2h and 4h);
     ``control``: Task 0.3b's error control; ``kb_limit``: spec A9's coupling limit;
-    ``max_window_factor``: the window's growth cap (× its default); ``max_subdivision_depth``,
+    ``max_window_factor``: the window's growth cap (× its default; no wider window is walked: a run-time
+    bound, :data:`DEFAULT_MAX_WINDOW_FACTOR`); ``max_subdivision_depth``,
     ``min_segment_mm``, ``variation_share``: the subdivision of non-uniform sections."""
     etch_top_width_reduction_mm_per_mm: float = 0.0
     etch_inner_base: str = "bottom"
@@ -406,8 +429,14 @@ def cut_cross_section(cut: Cut, settings: Optional[ExtractorSettings] = None, *,
     per net the non-reference copper entirely outside ``beyond`` is "beyond:NET" (a signal conductor, or a
     reference when the cut's window cuts it), each floating island not entirely outside it a floating
     conductor "floating:K" as in the extraction ("held:floating K" at 0 V when the cut's window cuts it),
-    every other copper a 0 V reference "other:NET"."""
+    every other copper a 0 V reference "other:NET". The cut is built in the orientation its key stands
+    for (:meth:`~coppernicus.engine.si.sections.Cut.oriented`; ``beyond`` mirrored with it), so that
+    both images of a key give one section (module docstring "Cache")."""
     settings = ExtractorSettings() if settings is None else settings
+    if cut.key_is_mirror:            # the key's orientation: the mesh is not mirror-invariant
+        cut = cut.mirror()
+        if beyond is not None:
+            beyond = (-beyond[1], -beyond[0])
     bottom, top = _surfaces(cut)
     shapes = {id(c): _etched(c, cut, settings, bottom, top) for c in cut.all_copper()}
     clipped = {id(c) for c in cut.clipped()}
@@ -984,7 +1013,12 @@ def _has_beyond(cut: Cut, window_mm: Tuple[float, float]) -> bool:
 
 
 def _probe_key(cut: Cut, window_mm: Tuple[float, float], settings: ExtractorSettings) -> str:
+    """The probe's cache key: the window in the orientation the cut's key stands for (the probe is
+    solved there: :func:`cut_cross_section`), so that a cut's probe and its mirror's mirrored probe are
+    one key, and the mirror's probe at the same (asymmetric) window another."""
     lo, hi = window_mm
+    if cut.key_is_mirror:
+        lo, hi = -hi, -lo
     return cache_key(cut, settings, kind=f"probe {_f(lo)} {_f(hi)}")
 
 
@@ -1057,8 +1091,10 @@ class LineSegment:
     path's track length (mm). ``extraction``: its middle cut's (None: not extracted, see the issues);
     ``variation_pct``: of a non-uniform piece (module docstring), None for a uniform one;
     ``window_mm``: the coupling window used (each side), ``default_window_mm`` where it started,
-    ``window_reasons``: why it grew; ``next_neighbour`` / ``next_kb``: the copper beyond the window with
-    the largest near-end coupling into the line (spec A9; None: none within twice the window);
+    ``window_reasons``: why it grew (and, at the cap, that it stopped there); ``window_capped``: its window
+    stopped at the cap (``max_window_factor``) with spec A9 not confirmed, copper beyond it not checked;
+    ``next_neighbour`` / ``next_kb``: the copper beyond the window with the largest near-end coupling into
+    the line (spec A9; None: none within twice the window, or not checked: a capped window);
     ``blocking``: why it is not within the target whatever the estimate. With an edge time
     (:func:`extract_channel`'s ``t_r_s``): ``reflection_bound_pct_of_swing``, 100 · 2τ/t_r of a
     non-uniform piece (τ its delay: |Γ| ≤ 1 bounds its reflection by this), and
@@ -1092,6 +1128,7 @@ class LineSegment:
     reflection_bound_pct_of_swing: Optional[float] = None
     variation_unmeasured: Optional[str] = None
     cut: Optional[Cut] = field(default=None, repr=False)
+    window_capped: bool = False
 
     @property
     def length_mm(self) -> float:
@@ -1180,7 +1217,7 @@ class ChannelExtraction:
             out.append({
                 "index": s.index, "start_mm": s.start_mm, "end_mm": s.end_mm, "layer": s.layer,
                 "window_mm": s.window_mm, "window_reasons": list(s.window_reasons),
-                "z_ohm": None if e is None else e.z_line_ohm,
+                "window_capped": s.window_capped, "z_ohm": None if e is None else e.z_line_ohm,
                 "delay_ps_per_mm": None if e is None or e.delay_s_per_m is None else e.delay_s_per_m * 1e9,
                 "error": s.error_text, "within_target": s.within_target,
                 "next_neighbour": s.next_neighbour, "next_kb": s.next_kb,
@@ -1217,7 +1254,7 @@ class _Piece:
 def _pieces(cutter: PathCutter, window: Optional[float], a: float, b: float) -> List[_Piece]:
     """The sections at ``window`` over [a, b] (path positions), cut at a and b."""
     out = []
-    for t in cutter.sections(window).sections:
+    for t in cutter.sections_over(window, a, b):        # those that may overlap [a, b], in order
         lo, hi = max(a, t.start_mm), min(b, t.end_mm)
         if hi - lo <= EVENT_TOL_MM:
             continue
@@ -1247,30 +1284,52 @@ class _Window:
     window: float
     pieces: List[_Piece]
     reasons: List[str]
-    left: List[str]                       # reasons still holding at the final window
-    clipped: List[str]
-    beyond_kb: Dict[str, float]           # at the final window
+    left: List[str]                       # reasons known to hold at the final window (at the cap)
+    clipped: List[str]                    # cut by the final window's edge
+    beyond_kb: Dict[str, float]           # at the final window ({} at the cap: not checked)
     reference_beyond: bool
     failed: Optional[str] = None
+    capped: bool = False                  # stopped at the cap, spec A9 not confirmed there
+
+
+_CUTS, _PROBES = "cuts", "probes"           # what a _grow generator asks for
 
 
 def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings):
-    """Spec A9's window of section ``s`` (module docstring), as a generator: each round it yields the
-    probes it needs (the doubled cut and the window, per sample cut in order, up to the first copper
-    cut by the window's edge) and is sent their results (each net's Kb) in the same order; it returns
-    the :class:`_Window`."""
+    """Spec A9's window of section ``s`` (module docstring), as a generator: each round it first
+    yields (_CUTS, the cuts it will take: (position, window, toward) each), to be sent None once the
+    driver may have evaluated them together with other sections' (the cutter keeps them); then, when
+    it needs probes, (_PROBES, the probes: the doubled cut and the window, per sample cut in order, up
+    to the first copper cut by the window's edge), to be sent their results (each net's Kb) in the
+    same order; it returns the :class:`_Window`. A window whose doubled window would pass the cap is
+    final, its doubled window never walked (module docstring: a capped section)."""
     w, reasons = w0, []
     cap = settings.max_window_factor * w0 * (1 + 1e-12)
     while True:
-        pieces = _pieces(cutter, w, s.start_mm, s.end_mm)
         w2 = WINDOW_GROWTH * w
+        if w2 > cap:                        # the cap: spec A9 is not checked here (no wider walk)
+            pieces = _pieces(cutter, w, s.start_mm, s.end_mm)
+            samples = sorted({p_ for p in pieces for p_ in p.samples()},
+                             key=lambda x: (x[0], -1 if x[1] is None else x[1]))
+            wanted = [(pos, w, toward) for pos, toward in samples]
+            yield _CUTS, wanted
+            clipped = {c.net or "floating copper" for cut in cutter.cuts(wanted) for c in cut.clipped()
+                       if c.role in (ROLE_NEIGHBOUR, ROLE_FLOATING)}
+            left = [f"copper of {', '.join(sorted(clipped))} cut by the {w:g} mm window's edge"] \
+                if clipped else []                  # today's text, the one reason that needs no doubled cut
+            reasons.append(f"capped at {w:g} mm ({settings.max_window_factor:g} × {w0:g} mm, the "
+                           "max_window_factor cap): coupling of copper beyond it not checked")
+            return _Window(w, pieces, reasons, left, sorted(clipped), {}, False, capped=True)
+        pieces = _pieces(cutter, w, s.start_mm, s.end_mm)
         pieces2 = _pieces(cutter, w2, s.start_mm, s.end_mm)
         samples = sorted({p_ for p in pieces + pieces2 for p_ in p.samples()},
                          key=lambda x: (x[0], -1 if x[1] is None else x[1]))
         clipped, beyond, ref_beyond, probes = set(), {}, False, []
-        for pos, toward in samples:
-            cut_w = cutter.cut(pos, w, toward_mm=toward)
-            cut_2 = cutter.cut(pos, w2, toward_mm=toward)
+        wanted = [(pos, win, toward) for pos, toward in samples for win in (w, w2)]
+        yield _CUTS, wanted                 # every sample's cut at both windows, in the order taken
+        both = cutter.cuts(wanted)
+        for i in range(len(samples)):
+            cut_w, cut_2 = both[2 * i], both[2 * i + 1]
             clipped |= {c.net or "floating copper" for c in cut_w.clipped()
                         if c.role in (ROLE_NEIGHBOUR, ROLE_FLOATING)}
             if not _reaches_side_wall(cut_w) and _reaches_side_wall(cut_2):
@@ -1278,7 +1337,7 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
             if clipped:
                 continue
             probes.append((cut_2, cut_w.window_mm))
-        found = (yield probes) if probes else []
+        found = (yield _PROBES, probes) if probes else []
         for kb_by_net in found:
             for net, kb in kb_by_net.items():
                 beyond[net] = max(beyond.get(net, 0.0), kb)
@@ -1293,8 +1352,8 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
             now.append("copper beyond the window couples into the line: "
                        + ", ".join(f"{n} Kb {k:.3g}" for n, k in sorted(strong.items()))
                        + f" ≥ {settings.kb_limit:g}")
-        if not now or w2 > cap:
-            return _Window(w, pieces, reasons, now, sorted(clipped), beyond, ref_beyond)
+        if not now:
+            return _Window(w, pieces, reasons, [], sorted(clipped), beyond, ref_beyond)
         reasons += [f"{r}: grown to {w2:g} mm" for r in now]
         w = w2
 
@@ -1302,17 +1361,21 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
 def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Optional[float],
               settings: ExtractorSettings, cache: ExtractionCache, counts: Dict[str, int],
               runner: "_Runner") -> List[Tuple[Section, float, Optional[_Window], Optional[Exception]]]:
-    """:func:`_grow` for every section, in rounds: the probes every section needs in a round are solved
-    together (:func:`_probe_all`, in the pool when there is one), then each section takes its own.
-    Per section: (section, default window, its window or None, the error that stopped it or None)."""
+    """:func:`_grow` for every section, in rounds: the cuts every section will take are evaluated
+    together first (:meth:`PathCutter.cuts`, one batch per piece and window: the same cuts as one at a
+    time), then the probes every section needs in a round are solved together (:func:`_probe_all`, in
+    the pool when there is one), and each section takes its own. Per section: (section, default
+    window, its window or None, the error that stopped it or None)."""
     rows: List[list] = []
-    live: Dict[int, Tuple[object, list]] = {}           # section index -> (generator, the probes it asked)
+    live: Dict[int, Tuple[object, Tuple[str, list]]] = {}     # section index -> (generator, what it asked)
 
     def advance(k: int, gen, sent) -> None:
         try:
             asked = next(gen) if sent is None else gen.send(sent)
         except StopIteration as stop:
             rows[k][2] = stop.value
+        except Cancelled:
+            raise                       # the caller's, not this section's error
         except (ValueError, RuntimeError) as err:
             rows[k][3] = err
         else:
@@ -1323,10 +1386,22 @@ def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Option
         rows.append([s, w0, None, None])
         advance(k, _grow(cutter, s, w0, settings), None)
     while live:
+        runner.check()
+        waiting = [k for k in sorted(live) if live[k][1][0] == _CUTS]
+        if waiting:
+            try:
+                cutter.cuts([c for k in waiting for c in live[k][1][1]])
+            except Cancelled:
+                raise
+            except (ValueError, RuntimeError):
+                pass                # each section takes its cuts itself next: an error stops only its own
+            for k in waiting:
+                advance(k, live.pop(k)[0], None)
+            continue
         order = sorted(live)
-        results = iter(_probe_all([t for k in order for t in live[k][1]], settings, cache, counts, runner))
+        results = iter(_probe_all([t for k in order for t in live[k][1][1]], settings, cache, counts, runner))
         for k in order:
-            gen, asked = live.pop(k)
+            gen, (_, asked) = live.pop(k)
             mine = [next(results) for _ in asked]
             err = next((e for _, e in mine if e is not None), None)
             if err is not None:                         # e.g. a probe the solver refuses
@@ -1404,11 +1479,19 @@ def _extract_worker(cut: Cut, settings: ExtractorSettings) -> Tuple[dict, bool]:
 class _Runner:
     """The jobs of one channel extraction: in a process pool (spawn) when ``workers`` > 1, started for
     the first batch of more than one job and reused for every later one, closed at the end; else in
-    this process. Results in job order, each with its ValueError or RuntimeError (None: it ran)."""
+    this process. Results in job order, each with its ValueError or RuntimeError (None: it ran).
+    ``cancelled()`` (optional) is asked before each job run here and before each pool result taken;
+    True raises :class:`~coppernicus.engine.solve.Cancelled` (the pool's jobs not started are
+    dropped)."""
 
-    def __init__(self, workers: int):
+    def __init__(self, workers: int, cancelled: Cancel = None):
         self.workers = workers
+        self.cancelled = cancelled
         self._pool = None
+
+    def check(self) -> None:
+        """Raise :class:`~coppernicus.engine.solve.Cancelled` when ``cancelled()`` says True."""
+        check_cancelled(self.cancelled, "SI extraction")
 
     def pooled(self, n_jobs: int) -> bool:
         """Whether a batch of ``n_jobs`` runs in the pool."""
@@ -1419,6 +1502,7 @@ class _Runner:
         if not self.pooled(len(jobs)):
             out = []
             for job in jobs:
+                self.check()
                 try:
                     out.append((fn(*job), None))
                 except (ValueError, RuntimeError) as err:
@@ -1432,11 +1516,17 @@ class _Runner:
                                              mp_context=multiprocessing.get_context("spawn"))
         futures = [self._pool.submit(fn, *job) for job in jobs]
         out = []
-        for f in futures:
-            try:
-                out.append((f.result(), None))
-            except (ValueError, RuntimeError) as err:
-                out.append((None, err))
+        try:
+            for f in futures:
+                self.check()
+                try:
+                    out.append((f.result(), None))
+                except (ValueError, RuntimeError) as err:
+                    out.append((None, err))
+        except Cancelled:
+            for f in futures:
+                f.cancel()
+            raise
         return out, True
 
     def close(self) -> None:
@@ -1493,6 +1583,7 @@ class _Batch:
                 self.solves += 1
             return
         for cut in pending:
+            self.runner.check()
             try:
                 e = _solve_cut(cut, self.settings, self.cache, cache_key(cut, self.settings))
             except (ValueError, RuntimeError) as err:
@@ -1540,8 +1631,8 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
                     reference_nets: ReferenceNets, stackup: SiStackup, *, window_mm: Optional[float] = None,
                     settings: Optional[ExtractorSettings] = None, cache: Optional[ExtractionCache] = None,
                     workers: int = 1, t_r_s: Optional[float] = None,
-                    waveform_error_pct_of_swing: float = DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING
-                    ) -> ChannelExtraction:
+                    waveform_error_pct_of_swing: float = DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING,
+                    cancelled: Cancel = None, cutter: Optional[PathCutter] = None) -> ChannelExtraction:
     """The line constants of ``path`` (its sections by Task 1.4, inputs as :func:`channel_sections`):
     per section the coupling window grown per spec A9, non-uniform pieces split to the error target,
     every distinct cut extracted once with error control, through ``cache`` (None: the default cache);
@@ -1549,7 +1640,17 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
     (the results are the same, bit for bit). ``t_r_s``: the edge's 0-100 % ramp time (s; convert a
     measured 20-80 % or 10-90 % time with :func:`ramp_time_0_100_s`); given, electrically short pieces
     take one cut and no subdivision (module docstring), ``waveform_error_pct_of_swing`` being the budget
-    ε (% of the swing). See the module docstring for every rule."""
+    ε (% of the swing). ``cancelled()`` (optional) is asked inside every section walk (before each
+    piece and cut batch), before each window-growth round and cut batch, before each cut solved in
+    this process and before each result taken from the pool: True raises
+    :class:`~coppernicus.engine.solve.Cancelled` there (within one walk or one cut batch). ``cutter``
+    (optional): a :class:`~coppernicus.engine.si.sections.PathCutter` of these very board, graph, path,
+    reference nets and stackup (the same objects), e.g. the one an estimate walked: its walks and cuts
+    are reused (the results are the same, bit for bit); its walks ask its own ``cancelled``. See the
+    module docstring for every rule."""
+    if cutter is not None and not cutter.made_from(board, graph, path, reference_nets, stackup):
+        raise ValueError("cutter is a PathCutter of another board, net graph, path, reference nets or "
+                         "stackup: give the one made from these (the same objects)")
     if not (isinstance(workers, int) and workers >= 1):
         raise ValueError(f"workers must be an int >= 1, not {workers!r}")
     if t_r_s is not None and not (math.isfinite(t_r_s) and t_r_s > 0):
@@ -1557,10 +1658,10 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
     if not (math.isfinite(waveform_error_pct_of_swing) and 0 < waveform_error_pct_of_swing < 100):
         raise ValueError("waveform_error_pct_of_swing must be a percentage above 0 and below 100, not "
                          f"{waveform_error_pct_of_swing!r}")
-    runner = _Runner(workers)
+    runner = _Runner(workers, cancelled)
     try:
         return _extract_channel(board, graph, path, reference_nets, stackup, window_mm, settings, cache,
-                                runner, t_r_s, waveform_error_pct_of_swing)
+                                runner, t_r_s, waveform_error_pct_of_swing, cutter)
     finally:
         runner.close()
 
@@ -1568,14 +1669,16 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
 def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: NetPath,
                      reference_nets: ReferenceNets, stackup: SiStackup, window_mm: Optional[float],
                      settings: Optional[ExtractorSettings], cache: Optional[ExtractionCache], runner: _Runner,
-                     t_r_s: Optional[float], waveform_error_pct_of_swing: float) -> ChannelExtraction:
+                     t_r_s: Optional[float], waveform_error_pct_of_swing: float,
+                     cutter: Optional[PathCutter] = None) -> ChannelExtraction:
     """:func:`extract_channel` past its argument checks."""
     t0 = time.perf_counter()
     workers = runner.workers
     settings = ExtractorSettings() if settings is None else settings
     cache = default_cache() if cache is None else cache
     before = dict(cache.stats)
-    cutter = PathCutter(board, graph, path, reference_nets, stackup)
+    if cutter is None:
+        cutter = PathCutter(board, graph, path, reference_nets, stackup, cancelled=runner.cancelled)
     base = cutter.sections(window_mm)
     t_sections = time.perf_counter()
     counts = {"probes": 0, "probes_parallel": 0}
@@ -1598,14 +1701,11 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                                        f"checked ({err}); extracted at {w0:g} mm, spec A9 not confirmed",
                                        section=s.index))
             blocking.append("coupling window not checked")
-        for r in g.left:
-            beyond = r.startswith("copper beyond")
-            issues.append(ExtractIssue(COUPLING_BEYOND_WINDOW if beyond else WINDOW_CAP,
-                                       f"section {s.index} at the maximum window {g.window:g} mm "
+        for r in g.left:                    # at the cap, a reason known to hold there (no doubled cut)
+            issues.append(ExtractIssue(WINDOW_CAP, f"section {s.index} at the maximum window {g.window:g} mm "
                                        f"({settings.max_window_factor:g} × {w0:g} mm): {r}", section=s.index))
-            if beyond:
-                blocking.append(r)
         grown.append((s, w0, g, blocking))
+    counts["window_capped_sections"] = sum(1 for _, _, g, _ in grown if g.capped)
     t_grow = time.perf_counter()
 
     # B: every cut of every piece; C: split non-uniform pieces while they vary too much
@@ -1748,7 +1848,8 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                 cut_keys=(p.cut_start.key, p.cut.key, p.cut_end.key), extraction=e,
                 variation_pct=p.variation_pct, next_neighbour=nxt[0], next_kb=nxt[1],
                 blocking=tuple(dict.fromkeys(block)), electrically_short=p.electrically_short,
-                reflection_bound_pct_of_swing=bound, variation_unmeasured=p.unmeasured, cut=p.cut))
+                reflection_bound_pct_of_swing=bound, variation_unmeasured=p.unmeasured, cut=p.cut,
+                window_capped=g.capped))
     t_end = time.perf_counter()
     after = cache.stats
     counts.update({k: after[k] - before.get(k, 0) for k in after})
@@ -1760,7 +1861,9 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     assumptions = list(dict.fromkeys(list(base.assumptions) + list(ASSUMPTIONS)
                                      + [a for e in extracted.values() for a in e.assumptions]))
     assumptions.append(f"settings: coupling limit {settings.kb_limit:g}, window up to "
-                       f"{settings.max_window_factor:g} × its default, subdivision up to "
+                       f"{settings.max_window_factor:g} × its default (the cap: no wider window walked, a "
+                       "run-time bound: the largest window whose walk a real-board measurement kept under a "
+                       "minute, 21-47 s at 4 × against 86-604 s at 8 ×), subdivision up to "
                        f"{settings.max_subdivision_depth} halvings and {settings.min_segment_mm:g} mm "
                        f"pieces, variation share {settings.variation_share:g} of the {target:g} % target")
     if workers > 1:

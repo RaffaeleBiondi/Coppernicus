@@ -644,3 +644,99 @@ def test_a_save_never_names_its_temporary_file(tmp_path):
 def test_the_closed_form_board_is_the_microstrip():
     """The closed-form channel runs on the synthetic microstrip (U1.1 -> 40 mm F.Cu -> U2.1)."""
     assert Microstrip.X1 - Microstrip.X0 == 40.0
+
+
+# ---------------------------------------------------------------------- cancel inside a leg; walk reuse
+
+def _leg_started(events):
+    """A progress callback recording when a leg's extraction starts (``"<channel>: leg N on ..."``)."""
+    def progress(text):
+        if ": leg " in text:
+            events.append(text)
+    return progress
+
+
+@pytest.mark.parametrize("verb", ["si_extract", "solve_si"])
+def test_a_cancel_during_a_leg_s_extraction_is_cancelled_not_a_blocked_channel(tmp_path, monkeypatch, verb):
+    """A cancel once a leg's extraction has started is heard inside it (the engine raises Cancelled
+    within one walk or cut batch) and is the call's E.CANCELLED: never that channel's failure, and the
+    leg's extraction does not run to its end (its discontinuities are never looked for)."""
+    started, failed, ended = [], [], []
+    real_failed, real_disc = service._failed, service.channel_discontinuities
+    monkeypatch.setattr(service, "_failed", lambda *a: (failed.append(a), real_failed(*a))[1])
+    monkeypatch.setattr(service, "channel_discontinuities", lambda *a, **k: (ended.append(1),
+                                                                             real_disc(*a, **k))[1])
+    path = _project(tmp_path, [_line_channel()])
+    run = getattr(service, verb)
+    with pytest.raises(ServiceError) as e:
+        run(path, out_dir=tmp_path / "out", workers=1, progress=_leg_started(started),
+            cancelled=lambda: bool(started))
+    assert e.value.code == "cancelled" and started
+    assert not failed and not ended
+
+
+def test_the_extraction_reuses_the_estimate_s_walk_with_the_same_document(tmp_path, monkeypatch):
+    """One PathCutter per leg, built by the estimate and handed to the extraction: one walk fewer per
+    leg, and the document is the same, bit for bit (bar the times), as with a walk of its own."""
+    from coppernicus.engine.si import sections as sec
+    walks = []
+    real_walk = sec._channel_sections
+    monkeypatch.setattr(sec, "_channel_sections", lambda *a, **k: (walks.append(1), real_walk(*a, **k))[1])
+    path = _project(tmp_path, [_line_channel()])
+
+    def run(tag):
+        monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / f"cache-{tag}"))      # each one cold
+        walks.clear()
+        doc = service.si_extract(path, out_dir=tmp_path / "out", workers=1)
+        doc["stats"].pop("total_s")
+        for ch in doc["channels"]:
+            ch.pop("timing_s")
+        return doc, len(walks)
+
+    shared, n_shared = run("shared")
+    real_extract = service._extract
+    monkeypatch.setattr(service, "_extract", lambda *a, **k: real_extract(*a, **{**k, "cutters": None}))
+    own, n_own = run("own")
+    # exact: the claim is bit-identity (constraint 9's tolerance does not apply to it)
+    assert shared == own
+    assert n_shared == n_own - shared["stats"]["legs"] and n_shared >= 1
+
+
+# ---------------------------------------------------------------------- the coupling window's cap
+
+def _capped_project(tmp_path):
+    """The neighbour board's line from a 0.5 mm window, capped at 2 ×: AGG beyond 0.5 mm couples, so
+    the window doubles to 1 mm and stops there (si.options.max_window_factor)."""
+    data = {"channels": [_line_channel()], "options": {"window_mm": 0.5, "max_window_factor": 2}}
+    return _project(tmp_path, [], board=S.neighbour_board, extra={"si": data})
+
+
+def _cap_warnings(warnings):
+    return [w for w in warnings if "reached the coupling-window cap" in w]
+
+
+def test_a_capped_window_is_one_warning_per_channel_with_its_count_and_never_a_fail(tmp_path):
+    """Owner ruling 2026-12-04: sections whose window stops at the cap are counted per channel in the
+    extraction document and said once per channel (the window reached, that copper beyond it is not
+    checked, how to raise the cap); they block nothing, in si_extract and in solve_si."""
+    path = _capped_project(tmp_path)
+    doc = service.si_extract(path, out_dir=tmp_path / "out", workers=1)
+    (ch,) = doc["channels"]
+    n = ch["counts"]["window_capped_sections"]
+    assert n >= 1 and doc["stats"]["window_capped_sections"] == n
+    (w,) = _cap_warnings(ch["warnings"])
+    assert w.startswith(f"{n} section(s)") and "coupling of copper beyond 1 mm on F.Cu not checked" in w
+    assert "max_window_factor = 2" in w and "raise si.options.max_window_factor" in w
+    assert len(_cap_warnings(doc["warnings"])) == 1
+    assert not any(s["blocking"] for leg in ch["legs"] for s in leg["segments"])
+    solved = _solve(path, workers=1)
+    assert solved["verdict"] != "fail" and not solved.get("blocked")
+    (sch,) = solved["channels"]
+    assert len(_cap_warnings(sch["extraction"]["warnings"])) == 1
+    assert len(_cap_warnings(solved["warnings"])) == 1             # the build's re-read adds no second one
+
+
+def test_the_cap_reaches_the_extraction_settings(tmp_path):
+    path = _capped_project(tmp_path)
+    doc = service.si_extract(path, out_dir=tmp_path / "out", workers=1)
+    assert doc["settings"]["max_window_factor"] == 2.0

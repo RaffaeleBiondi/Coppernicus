@@ -1744,6 +1744,13 @@ class SiOptions:
     # step, so at most 1: a user can only tighten (A4).
     copper_temp_c: Optional[float] = None
     timestep_factor: float = 1.0
+    # ``max_window_factor``: the coupling window's cap, × its starting window (the layer's default, or
+    # ``window_mm``), at least 1; the extraction's ``ExtractorSettings.max_window_factor``, default 4
+    # (not written then). A run-time bound, not a physical one: each doubling walks the whole path at a
+    # wider window, and the default is the largest window whose walk a real-board measurement kept under
+    # a minute (21-47 s per walk at 4 ×, against 86-604 s at 8 ×). A section that reaches the cap stops
+    # there, the coupling of copper beyond it not checked: a warning per channel says how many.
+    max_window_factor: float = 4.0
 
 
 @dataclass
@@ -2247,6 +2254,8 @@ def _si_options_in(value: Any) -> SiOptions:
         what = f"{owner}: {key}"
         if key == "copper_temp_c":      # a temperature: any finite value above absolute zero
             out[key] = _si_number(d[key], what, -273.15, True)
+        elif key == "max_window_factor":    # a multiple of the starting window: never below it
+            out[key] = _si_number(d[key], what, 1.0, False)
         elif key == "timestep_factor":
             x = _si_number(d[key], what, 0.0, True)
             if x > 1.0:

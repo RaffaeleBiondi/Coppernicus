@@ -165,12 +165,21 @@ def test_default_etch_is_the_declared_rectangle():
     assert any("rectangular copper" in a for a in built.assumptions)
 
 
+def _key_oriented(cut: Cut) -> Cut:
+    """``cut``, checked to be in the orientation its key stands for: cut_cross_section builds a cut in
+    that orientation (a mirror-keyed one mirrored), so a test of its geometry writes the cut so."""
+    assert not cut.key_is_mirror, "write the test's cut in its key's orientation (Cut.oriented)"
+    return cut
+
+
 def test_trapezoid_etch_geometry():
     k, t = 0.7, 0.035
-    under = CutCopper("neighbour", "B", "B.Cu", 0.5, 0.8, -0.035, 0.0)
-    inner = CutCopper("neighbour", "I", "In2.Cu", -1.0, -0.6, 0.1, 0.135)
-    cut = _band_cut(extra=(under, inner))
+    under = CutCopper("neighbour", "B", "B.Cu", -0.8, -0.5, -0.035, 0.0)
+    inner = CutCopper("neighbour", "I", "In2.Cu", 0.6, 1.0, 0.1, 0.135)
+    cut = _key_oriented(_band_cut(extra=(under, inner)))
     built = X.cut_cross_section(cut, X.ExtractorSettings(etch_top_width_reduction_mm_per_mm=k))
+    mirrored = X.cut_cross_section(cut.mirror(), X.ExtractorSettings(etch_top_width_reduction_mm_per_mm=k))
+    assert mirrored.section == built.section                  # the mirror image: built in the key's
     inset = 0.5 * k * t
 
     def same(got, want):
@@ -179,28 +188,29 @@ def test_trapezoid_etch_geometry():
     (top,) = _outline(built, "signal")                       # top layer: wide side at the bottom
     same(top, ((-0.15, 0.4), (0.15, 0.4), (0.15 - inset, 0.435), (-0.15 + inset, 0.435)))
     (bot,) = _outline(built, "neighbour:B")                  # bottom layer: wide side at the top
-    same(bot, ((0.5 + inset, -0.035), (0.8 - inset, -0.035), (0.8, 0.0), (0.5, 0.0)))
+    same(bot, ((-0.8 + inset, -0.035), (-0.5 - inset, -0.035), (-0.5, 0.0), (-0.8, 0.0)))
     (mid,) = _outline(built, "neighbour:I")                  # inner layer: the default, bottom
-    same((mid[0], mid[2]), ((-1.0, 0.1), (-0.6 - inset, 0.135)))
+    same((mid[0], mid[2]), ((0.6, 0.1), (1.0 - inset, 0.135)))
     (plane,) = _outline(built, "reference:GND")              # cut by the window on both sides: vertical
     same(plane, PolygonShape.rectangle(-2.0, 2.0, 0.165, 0.2).exterior_mm)
     flipped = X.cut_cross_section(cut, X.ExtractorSettings(etch_top_width_reduction_mm_per_mm=k,
                                                            etch_base_by_layer=(("In2.Cu", "top"),)))
     (mid,) = _outline(flipped, "neighbour:I")
-    same((mid[0], mid[2]), ((-1.0 + inset, 0.1), (-0.6, 0.135)))
+    same((mid[0], mid[2]), ((0.6 + inset, 0.1), (1.0, 0.135)))
     assert any("W_top = W − 0.7·T" in a for a in built.assumptions)
 
 
 def test_etch_keeps_half_a_sliver_and_a_window_edge_vertical():
-    sliver = CutCopper("reference", "GND", "F.Cu", 1.0, 1.02, 0.4, 0.435)
-    edge = CutCopper("reference", "GND", "F.Cu", 1.5, 2.0, 0.4, 0.435)          # cut by the window at 2.0
-    built = X.cut_cross_section(_band_cut(extra=(sliver, edge)),
+    sliver = CutCopper("reference", "GND", "F.Cu", -1.02, -1.0, 0.4, 0.435)
+    edge = CutCopper("reference", "GND", "F.Cu", -2.0, -1.5, 0.4, 0.435)        # cut by the window at -2.0
+    built = X.cut_cross_section(_key_oriented(_band_cut(extra=(sliver, edge))),
                                 X.ExtractorSettings(etch_top_width_reduction_mm_per_mm=0.7))
     outlines = _outline(built, "reference:GND")
-    s = next(o for o in outlines if o[0] == (1.0, 0.4))
+    s = next(o for o in outlines if o[0] == (-1.02, 0.4))
     assert s[2][0] - s[3][0] == pytest.approx(0.5 * 0.02, rel=1e-12)
-    e = next(o for o in outlines if o[0] == (1.5, 0.4))
-    assert e[1] == (2.0, 0.4) and e[2] == (2.0, 0.435) and e[3][0] == pytest.approx(1.5 + 0.5 * 0.7 * 0.035)
+    e = next(o for o in outlines if o[0] == (-2.0, 0.4))
+    assert e[3] == (-2.0, 0.435) and e[1] == (-1.5, 0.4)                     # the window's edge: vertical
+    assert e[2][0] == pytest.approx(-1.5 - 0.5 * 0.7 * 0.035)
 
 
 def test_conformal_mask_region():
@@ -270,12 +280,12 @@ def test_floating_copper_of_a_cut_through_the_production_builder():
     nets, Kron-reduced; a floating island cut by the window is held at 0 V."""
     left = CutCopper("floating", "", "F.Cu", -0.8, -0.5, 0.4, 0.435)
     right = CutCopper("floating", "", "F.Cu", 0.5, 0.8, 0.4, 0.435)
-    clipped = CutCopper("floating", "", "F.Cu", 1.6, 2.0, 0.4, 0.435)
-    built = X.cut_cross_section(_band_cut(extra=(left, right, clipped)))
-    assert built.floating == ("floating:1", "floating:2") and built.held == ("held:floating 3",)
+    clipped = CutCopper("floating", "", "F.Cu", -2.0, -1.6, 0.4, 0.435)
+    built = X.cut_cross_section(_key_oriented(_band_cut(extra=(left, right, clipped))))
+    assert built.floating == ("floating:2", "floating:3") and built.held == ("held:floating 1",)
     named = _band_cut(extra=(CutCopper("neighbour", "L", "F.Cu", -0.8, -0.5, 0.4, 0.435),
                              CutCopper("neighbour", "R", "F.Cu", 0.5, 0.8, 0.4, 0.435), clipped))
-    ref = X.cut_cross_section(named)
+    ref = X.cut_cross_section(_key_oriented(named))
     a = solve(built.section)
     b = solve(ref.section, a.settings)
     assert b.names == ("signal", "neighbour:L", "neighbour:R")
@@ -449,6 +459,7 @@ def test_window_cap_holds_a_cut_neighbour_at_zero_volts():
     ch = _channel(syn.neighbour_board(), 0.7, settings=X.ExtractorSettings(max_window_factor=1.0))
     caps = [i for i in ch.issues if i.kind == X.WINDOW_CAP]
     assert caps and all("maximum window 0.7 mm" in i.message for i in caps)
+    assert ch.counts["window_capped_sections"] == len({s.section for s in ch.segments})     # 1 ×: all
     held = [s for s in ch.segments if s.extraction.held]
     assert held
     for s in held:
@@ -1308,3 +1319,94 @@ def test_a_section_without_a_confirmed_reference_is_not_within_the_target(tmp_pa
     assert ch.sections.sections[0].no_reference and seg.extraction.z_line_ohm is not None
     assert any("no confirmed reference" in b for b in seg.blocking)
     assert not seg.within_target and not ch.within_target
+
+
+# ---------------------------------------------------------------------- the key's orientation
+
+def _plane_ending_in_the_window(sign: float, extra=(), window=(-2.0, 2.0)) -> Cut:
+    """_band_cut's line over a plane ending 0.5 mm to one side of it (the other side cut by the window),
+    mirrored when ``sign`` is -1 (``extra`` and ``window`` given for sign +1 and mirrored with it)."""
+    line = CutCopper("signal", "S", "F.Cu", -0.15, 0.15, 0.4, 0.435)
+    lo, hi = sorted((-2.0 * sign, 0.5 * sign))
+    plane = CutCopper("reference", "GND", "In1.Cu", lo, hi, 0.165, 0.2)
+    bands = (DielectricBand(0.2, 0.4, 4.3, 0.02, "d1"), DielectricBand(0.0, 0.165, 4.3, 0.02, "d2"))
+    more = tuple(c if sign > 0 else c.mirrored() for c in extra)
+    w = window if sign > 0 else (-window[1], -window[0])
+    return Cut(line, (plane,) + more, bands, w)
+
+
+def test_a_cut_and_its_mirror_image_give_the_same_extraction_whichever_is_solved(tmp_path):
+    """The key is mirror-canonical (sections.Cut.canonical), so the solve must be too: each image on its own
+    fresh cache stores the same entry (bar the line's net and the time). Found by the cache-order
+    diagnosis: at si-extract-2 the two images gave S 2929 against 3043 1/m."""
+    a, b = _plane_ending_in_the_window(1.0), _plane_ending_in_the_window(-1.0)
+    assert a.key == b.key and a._canonical(1.0) != b._canonical(1.0)      # an asymmetric cut: two images
+    ja = X.extract_cut(a, CHEAP, cache=X.ExtractionCache(tmp_path / "a")).to_json()
+    jb = X.extract_cut(b, CHEAP, cache=X.ExtractionCache(tmp_path / "b")).to_json()
+    for j in (ja, jb):
+        del j["solve_s"], j["nets"]
+    assert ja == jb                 # exact: the criterion is bit-identity (constraint 9 met by it)
+
+
+def test_a_probe_and_its_mirror_image_share_a_key_and_a_result_with_an_asymmetric_window(tmp_path):
+    """The probe's key holds its window in the key's orientation: a cut's probe at (lo, hi) and its
+    mirror's at (-hi, -lo) are one problem, one key, one result; the mirror's probe at (lo, hi), a
+    different problem when the window is asymmetric (an arc's frame), has a key of its own."""
+    nb = CutCopper("neighbour", "N", "F.Cu", 1.3, 1.5, 0.4, 0.435)       # beyond the window, one side
+    win = (-1.2, 1.0)
+    a = _plane_ending_in_the_window(1.0, extra=(nb,), window=(-2.0, 2.0))
+    b = _plane_ending_in_the_window(-1.0, extra=(nb,), window=(-2.0, 2.0))
+    mirrored = (-win[1], -win[0])
+    assert X._probe_key(a, win, CHEAP) == X._probe_key(b, mirrored, CHEAP)
+    assert X._probe_key(a, win, CHEAP) != X._probe_key(b, win, CHEAP)
+    ka = X.probe_beyond(a, win, CHEAP, cache=X.ExtractionCache(tmp_path / "a"))
+    kb = X.probe_beyond(b, mirrored, CHEAP, cache=X.ExtractionCache(tmp_path / "b"))
+    assert ka and ka == kb
+
+
+def test_cut_oriented_is_the_cut_its_key_stands_for():
+    a, b = _plane_ending_in_the_window(1.0), _plane_ending_in_the_window(-1.0)
+    oa, ob = a.oriented(), b.oriented()
+    assert oa.key == ob.key == a.key and oa.canonical() == ob.canonical()
+    assert oa._canonical(1.0) == ob._canonical(1.0) == a.canonical()       # each as its key's own form
+    assert (a.oriented() is a) != (b.oriented() is b)                       # exactly one is mirrored
+    sym = _band_cut()
+    assert sym.oriented() is sym                                           # a symmetric cut: itself
+
+
+# ---------------------------------------------------------------------- the window's cap (a run-time bound)
+
+def test_the_window_stops_at_the_cap_and_never_walks_beyond_it(monkeypatch):
+    """Owner ruling 2026-12-04: the cap bounds the walks. AGG beyond a 0.5 mm window couples (Kb ≥
+    1e-3), so the window doubles to 1 mm, the cap at max_window_factor 2: there it stops without
+    walking or probing the doubled 2 mm window. Every section at the cap is flagged and counted, its
+    reasons say so, the coupling beyond is unknown (no next neighbour, never a Kb of 0), nothing
+    blocks for it, and no window_cap issue (no reason is known to hold at the cap: AGG is inside)."""
+    from coppernicus.engine.si import sections as sec
+    windows = []
+    real = sec._channel_sections
+
+    def walked(board, graph, path, refs, stackup, window_mm, *a, **k):
+        windows.append(window_mm)
+        return real(board, graph, path, refs, stackup, window_mm, *a, **k)
+    monkeypatch.setattr(sec, "_channel_sections", walked)
+    ch = _channel(syn.neighbour_board(), 0.5, settings=X.ExtractorSettings(max_window_factor=2.0))
+    _tiles(ch)
+    assert max(w for w in windows if w is not None) == pytest.approx(1.0)      # never the 2 mm window
+    capped = {s.section for s in ch.segments if s.window_capped}
+    assert capped and capped == {s.section for s in ch.segments}
+    assert ch.counts["window_capped_sections"] == len(capped)
+    for s in ch.segments:
+        assert s.window_mm == pytest.approx(1.0) and s.next_neighbour is None and not s.blocking
+        assert any("grown to 1 mm" in r for r in s.window_reasons)
+        assert any("capped at 1 mm" in r and "not checked" in r for r in s.window_reasons)
+    assert not [i for i in ch.issues if i.kind in (X.WINDOW_CAP, X.COUPLING_BEYOND_WINDOW)]
+    assert ch.summary()["segments"][0]["window_capped"] is True
+
+
+def test_a_window_settled_below_the_cap_is_not_capped(neighbour_07):
+    """The 0.7 mm window grows once (AGG cut by its edge) and settles at 1.4 mm, under the default cap
+    (4 × 0.7 = 2.8 mm, whose walk the check at 1.4 mm takes): nothing capped, no window_cap issue."""
+    assert neighbour_07.counts["window_capped_sections"] == 0
+    assert not any(s.window_capped for s in neighbour_07.segments)
+    assert X.WINDOW_CAP not in {i.kind for i in neighbour_07.issues}
