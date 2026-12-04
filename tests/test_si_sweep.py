@@ -583,10 +583,11 @@ def _ibis_channel(sweep=None, *, buffer=DRV12, corners=None, **kw):
     return ch
 
 
-def _ibis_project(tmp_path, sweep=None, *, models=None, **kw):
-    return _project(tmp_path, [], board=lambda: _r_board(IBIS_PAD, IBIS_LINE_MM),
-                    extra={"si": {"models": models or [model_entry()],
-                                  "channels": [_ibis_channel(sweep, **kw)]}})
+def _ibis_project(tmp_path, sweep=None, *, models=None, variants=None, **kw):
+    si = {"models": models or [model_entry()], "channels": [_ibis_channel(sweep, **kw)]}
+    if variants:
+        si["stackup_variants"] = variants
+    return _project(tmp_path, [], board=lambda: _r_board(IBIS_PAD, IBIS_LINE_MM), extra={"si": si})
 
 
 def _probe_edge(run, corner, pin, key):
@@ -616,6 +617,35 @@ def test_gate_the_corner_sweep_orders_the_corners_as_the_truth_ramp(ibis, tmp_pa
     corners = run["channel"]["corners"]
     assert corners["max"]["reused"] is False and corners["typ"]["reused"] and corners["min"]["reused"]
     assert Path(doc["files"]["overlay_png"]["corners"]).is_file()
+    problems = _unit_problems(doc)       # GC3; 3.3's model document counts the elements per corner (a count)
+    assert all(".channel.model.circuit_elements_per_corner." in p for p in problems), problems
+
+
+def test_a_variant_needing_a_smaller_step_searches_once_and_its_corners_reuse_it(ibis, tmp_path):
+    """Notes, rule D: a variant whose shortest line delay needs a smaller start step gets its own h search,
+    stated in its run: once, at its first corner (the shortest edge), its later corners reusing that
+    run's own step, as its estimate row counts it (its own first pair and its later corners). And the
+    stackup kind on an IBIS channel: the variant extracted on its own (its counts), a lower εr raising Z0."""
+    doc = _solve(_ibis_project(tmp_path, variants=[VARIANTS[1]]), sweep=["stackup_variants"])
+    runs = _by_label(doc)
+    nominal, low_k = runs["nominal"], runs["variant low_k"]
+    h_first = doc["rule_d"]["accepted_step_s"]
+    corners = low_k["channel"]["corners"]
+    first = corners["max"]
+    assert first["reused"] is False and first["step_s"] < h_first
+    assert any("rule D" in w and "below" in w for w in first["warnings"])
+    for c in ("typ", "min"):
+        assert corners[c]["reused"] is True, c
+        assert corners[c]["step_s"] == pytest.approx(first["step_s"], rel=EXACT), c
+    assert all(nominal["channel"]["corners"][c]["step_s"] == pytest.approx(h_first, rel=EXACT)
+               for c in it.CORNERS)
+    (row,) = [r for r in doc["estimate"]["runs"] if r["run"] == "variant low_k"]
+    assert row["repeats_acceptance"] is True and row["start_step_s"] < h_first
+    assert low_k["extraction_from"] is None and low_k["counts"]["solves"] >= 1
+    z0 = {r["label"]: [x["z0_ohm"] for x in r["channel"]["model"]["sections"] if x["how"] == "line"]
+          for r in (nominal, low_k)}
+    assert len(z0["nominal"]) == len(z0["variant low_k"]) == 2
+    assert all(v > n for v, n in zip(z0["variant low_k"], z0["nominal"]))
 
 
 def test_the_sweep_corners_are_every_run_s_corners(ibis, tmp_path):

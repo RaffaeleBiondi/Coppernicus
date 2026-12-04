@@ -1720,6 +1720,8 @@ def _run(r: _Ready, confirm_large: bool, progress: Progress, cancelled: Cancel, 
                 first = r.accepted = acc
             else:
                 acc = so.reuse_transient(v.built.circuit, first, v.start.h0_s, v.window_stop_s, **kw)
+                if first is reuse and not acc.reused:      # Task 3.6: this run's own search (rule D), once:
+                    first = acc                            # its later corners reuse its step
         except Cancelled:
             raise ServiceError(E.CANCELLED, f"SI solve of {r.plan.name} cancelled") from None
         except so.BudgetExceeded as e:
