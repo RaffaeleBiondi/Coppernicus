@@ -16,6 +16,7 @@ The default coupling window is 30 x the height of the dielectric next to the sig
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -449,6 +450,29 @@ def test_the_solder_mask_is_carried_in_the_cut_and_its_key():
     cut = channel(syn.microstrip_board(), ("U1", "1"), ("U2", "1"), materials=masked).sections[0].cut
     assert cut.masks == (sec.CutMask("F.Mask", 0.02, 3.8),) and plain.masks == ()
     assert cut.dielectrics == plain.dielectrics and cut.key != plain.key
+
+
+def test_the_key_holds_each_mask_s_epsilon_r_and_thickness_even_without_a_thickness():
+    """Step D review V-M1: the key describes the cut's materials exactly, so a mask whose thickness
+    is None (the file gives none) or 0 still puts its εr and that thickness in the key: a mask-εr
+    variant on such a mask is a key of its own, never the base cut's (the variant warns it changes
+    nothing physically). Two cuts with the same masks share a key, in either order."""
+    plain = channel(syn.microstrip_board(), ("U1", "1"), ("U2", "1")).sections[0].cut
+
+    def with_masks(*masks):
+        return sec.Cut(plain.signal, plain.copper, plain.dielectrics, plain.window_mm, masks)
+    keys = {}
+    for t in (None, 0.0, 0.02):
+        for er in (3.3, 3.8, 4.0):
+            keys[(t, er)] = with_masks(sec.CutMask("F.Mask", t, er)).key
+    assert len(set(keys.values())) == len(keys)                 # every (thickness, εr) its own key
+    assert plain.key not in keys.values()                       # and none the unmasked cut's
+    assert with_masks(sec.CutMask("F.Mask", None, 3.3)).key == keys[(None, 3.3)]
+    top, bottom = sec.CutMask("F.Mask", None, 3.3), sec.CutMask("B.Mask", None, 3.8)
+    assert with_masks(top, bottom).key == with_masks(bottom, top).key
+    assert with_masks(top, bottom).key != with_masks(top, replace(bottom, epsilon_r=4.0)).key
+    canon = with_masks(top).canonical()
+    assert ("F.Mask", None, 3.3) in canon[-1]                   # the mask's own entry, εr included
 
 
 def test_identical_cuts_share_one_key_and_the_key_ignores_the_walk_s_direction():
