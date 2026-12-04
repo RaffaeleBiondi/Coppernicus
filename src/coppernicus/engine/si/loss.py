@@ -46,22 +46,47 @@ other edge shape):
   leaves out. No solve beyond the extraction: the factor S = Σ q²/l / Q² (1/m) is geometric, R' = R_s·S
   at every f_k and temperature (:class:`SkinFactor`, :func:`skin_factor`), and the cut's extraction
   (:func:`coppernicus.engine.si.extract.extract_cut`) keeps it with its cached result.
-- Its error, as the extractor's for C (Task 0.3b): Richardson over the mesh levels with S's own order,
-  plus the truncation from the extraction's box ×2 (and ×4) checks under the extractor's tail rules.
-  The order (derived here): at a convex copper corner of angle θ the field fills the angle 2π − θ,
-  ρ_s ~ r^(π/(2π − θ) − 1) (square-integrable for θ > 0), and the corner's cell errs by
-  ~h^(θ/(2π − θ)): 1/3 at a rectangle's corner, lower at an etched trapezoid's acute base. So S's
-  order range is [p_c, 2], p_c = :func:`corner_order` (the sharpest convex copper corner off the box
-  wall; 2 for smooth copper, the P1 ceiling): p_c is the declared order, a measured order is floored at
-  p_c/2 (the extractor's floor is half its range's low end) and clipped at 2, and the level floor
-  applies when the order is not trusted (the extractor's rules). S is one total over terms that need
-  not converge alike: on a 0.3 × 0.035 mm microstrip (default mesh) the line's terms fall with
-  refinement (observed order 0.55) and the plane's rise (1.6), and the total's observed 0.29 is that
-  mixture, not the corner order (p_c = 1/3). The total's lower order gives the larger correction: each
-  term with its own order would give S 0.8 % higher, inside the 1.7 % estimate. The per-conductor terms
-  are extrapolated with the total's order (there about 1 % off: the line's low, the plane's high). The
-  perfect-conductor ρ_s is integrated into the corners, where the true current is bounded within ~δ (a
-  higher-order correction in δ, not modelled).
+- Its value and error: Richardson over the mesh levels with S's declared order, the level floor added,
+  plus the truncation from the extraction's box ×2 (and ×4) checks under the extractor's tail rules
+  (Task 0.3b's rules for C, adapted to S's mesh noise by the lossrobust fix). The order (derived here):
+  at a convex copper corner of angle θ the field fills the angle 2π − θ, ρ_s ~ r^(π/(2π − θ) − 1)
+  (square-integrable for θ > 0), and the corner's cell errs by ~h^(θ/(2π − θ)): 1/3 at a rectangle's
+  corner, lower at an etched trapezoid's acute base. So S's order range is [p_c, 2], p_c =
+  :func:`corner_order` (the sharpest convex copper corner off the box wall; 2 for smooth copper, the P1
+  ceiling). S's order is not measured: S sums q² over the boundary nodes, corner singularities included,
+  and re-meshing moves it by a few 0.1 % per level, the size of its level changes. Measured for this rule
+  (the lossrobust fix): on the SI example's line cut (both boards, with and without masks) a 0.3 % change
+  of the size field, or the cut's mirror image, moved the observed order between "not monotone", 0.03,
+  0.74, 1.71 and 6.2 and the finest level by up to 0.4 % (the mirror image the 2h level by 0.8 %); on the
+  0.3 × 0.035 mm microstrip ±1 % of the size field moved it between 0.26 and 2.75. An observed order is
+  reported (``observed_order``), never used:
+
+  - value: the extrapolation with p_c, S = S_h + (S_h − S_2h)/(2^p_c − 1), the lowest order of the range
+    (the largest correction; the extractor's declared order, for a measurement that is not one);
+  - discretisation error: that correction plus the level floor, the largest change between successive
+    levels (``LEVEL_FLOOR_FACTOR`` times it). The correction covers the order: every extrapolation with an
+    order in [p_c, 2] lies between S_h and S. The floor stands for the noise, which moves S_h itself, in
+    either direction, by up to about a level change, independently of the convergence the correction
+    extrapolates, so the two add (the extractor takes the larger of the two for C, whose re-meshing
+    noise, ~0.02 %, is far below its level changes). Measured, against S on the size field refined ×8
+    (about 1.2 M nodes): with the larger of the two, the interval S ± error of the example's cut before
+    its masks missed the refined values of the cut's two images (S within 2625.6..2627.0 1/m) at 8 of
+    21 size fields within ±1 %, by up to 0.034 %; with the sum, every interval of the example's cuts
+    (both boards, both images) and of the microstrip holds them at all 21. The noise is seen through the
+    levels only: three levels that agree by chance understate it (more solves would measure it);
+  - reliable (else ``reasons`` and ``warnings`` say why) when: three distinct levels; the extrapolations
+    at the ends of the order range, p_c and 2, agree within :data:`ORDER_SPREAD_MAX_SHARE` = 10 % of S
+    (the order is not known, so its effect must be small against the accuracy R' needs: follow-up
+    ruling 4's 10 % of R', :data:`CROSS_CHECK_MAX_ERROR_SHARE`'s criterion, an R' error that moves the
+    warning's conductor part by a tenth of its budget at the threshold; measured at most 4 % on the
+    default meshes above, so there the levels, the field refinement and the box decay decide); the field
+    region refining (the extractor's MAX_FIELD_EDGE_RATIO); the box changes of S decaying. None of these
+    reads the observed order: the mesh noise moves the value and the error, not the verdict.
+
+  S is one total over terms that need not converge alike (on the microstrip the line's terms fall with
+  refinement, observed order 0.55, and the plane's rise, 1.6): every term is extrapolated with p_c, so
+  the terms add up to S, their split indicative. The perfect-conductor ρ_s is integrated into the
+  corners, where the true current is bounded within ~δ (a higher-order correction in δ, not modelled).
 - Cross-check (``cross_check=True``, two more extractions): Wheeler's incremental-inductance rule (H. A.
   Wheeler, "Formulas for the skin effect", Proc. IRE 30 (9), 1942, pp. 412-424; Pozar, ch. 2, sec. 2.7,
   "The Wheeler incremental inductance rule"; both UNVERIFIED: from memory): a good conductor's surface
@@ -157,9 +182,6 @@ from coppernicus.engine.si.xsection_accuracy import (
     MAX_FIELD_EDGE_RATIO,
     ORDER_CEILING,
     ORDER_DECLARED,
-    ORDER_FLOOR,
-    ORDER_MEASURED,
-    P1_ORDER_RANGE,
     SAME_LEVEL_REL,
     TRUNCATION_DECAY,
     TRUNCATION_RESOLVED_PCT,
@@ -214,9 +236,17 @@ SKIN_MIN_THICKNESS_PER_DELTA = 2.0 * SLAB_CROSSOVER_U
 #: Wheeler's cross-check is reported only when its error is below this share of R' (module docstring:
 #: a gross error of the primary is tens of per cent; 10 % of R' is a tenth of the warning's budget).
 CROSS_CHECK_MAX_ERROR_SHARE = 0.10
-#: A measured order of S is floored at this share of the corner order: the extractor's floor (0.5) over
-#: the low end of its order range (1).
-ORDER_FLOOR_SHARE = ORDER_FLOOR / P1_ORDER_RANGE[0]
+#: S's extrapolations with the two ends of its order range (the corner order and 2) must agree within
+#: this share of S for a reliable estimate (module docstring): the R' accuracy of follow-up ruling 4, the
+#: same criterion as :data:`CROSS_CHECK_MAX_ERROR_SHARE` (an R' error moving the warning's conductor part
+#: by a tenth of its budget at the threshold).
+ORDER_SPREAD_MAX_SHARE = CROSS_CHECK_MAX_ERROR_SHARE
+#: Why a skin factor is not reliable (:attr:`SkinFactor.reasons`).
+SKIN_TWO_LEVELS = "two_levels"
+SKIN_SAME_LEVELS = "same_levels"
+SKIN_ORDER_SPREAD = "order_spread"
+SKIN_FIELD_NOT_REFINING = "field_not_refining"
+SKIN_WEAK_TRUNCATION = "weak_truncation"
 
 #: The assumptions of every estimate (numbers per section are in the fields).
 ASSUMPTIONS = (
@@ -234,10 +264,16 @@ ASSUMPTIONS = (
     "return current splits across the reference copper as the vacuum return charge (the high-frequency "
     "split, crowding under the line); neighbours and floating copper carry no net current, their induced "
     "currents' loss is counted; the domain box is counted as copper with the same R_s",
-    "R' error as the extractor's for C: Richardson over the mesh levels with S = Σ q²/l / Q²'s own order "
-    "(declared: the sharpest convex copper corner's θ/(2π − θ), 1/3 for a rectangle; a measured order "
-    "floored at half of it and clipped at 2; the level floor when not trusted), plus the box ×2 "
-    "truncation; corners integrated with the perfect-conductor field (bounded within ~δ in reality)",
+    "R' value and error: Richardson over the mesh levels of S = Σ q²/l / Q² with its declared order, the "
+    "sharpest convex copper corner's θ/(2π − θ) (1/3 for a rectangle), the low end of its range [θ/(2π − θ), "
+    "2]: the largest correction, covering every order of the range; S's observed order is reported, not "
+    "used (S's re-meshing noise is of the size of its level changes, so the observed order is noise); error "
+    "= that correction + the largest change between levels (the noise moves the finest level by up to about "
+    "a level change, independently of the convergence) + the box ×2 truncation; reliable on three distinct "
+    "levels whose extrapolations with the range's two ends agree within "
+    f"{100 * ORDER_SPREAD_MAX_SHARE:g} % of S (follow-up ruling 4's R' accuracy: a tenth of the warning's "
+    "budget), the field region refining and the box changes decaying; corners integrated with the "
+    "perfect-conductor field (bounded within ~δ in reality)",
     "flat copper: a round conductor's own curvature correction (δ/(2a) relative for a wire of radius a) is "
     "outside the skin estimate (and Wheeler's rule); PCB cuts are rectangles and trapezoids",
     f"the skin estimate assumes δ ≪ the copper thickness: made when every copper part holds a disc of "
@@ -425,13 +461,16 @@ class CurrentPart:
 class SkinFactor:
     """S = Σ q²/l / Q² (1/m) of a section's extraction: R' = R_s·S at every f_k (module docstring).
 
-    ``factor_per_m`` extrapolated (Richardson, ``order`` from ``order_source`` "measured" or
-    "declared", ``observed_order`` the raw one, None when not measured; ``corner_order`` the declared
-    order and twice the floor); ``levels_per_m`` per mesh level, coarsest first; ``box_per_m`` /
-    ``box_2_per_m`` the box ×2 / ×4 checks (on the 2h level's mesh; None: not done);
-    ``discretisation_error_pct`` + ``truncation_error_pct`` = :attr:`error_pct`; ``reliable``: the
-    order measured on distinct levels and not below the floor, the field region refining, the box
-    changes decaying; ``parts`` per conductor; ``warnings``."""
+    ``factor_per_m`` extrapolated with ``order`` = ``corner_order``, the declared order (``order_source``
+    "declared": S's order is not measured, module docstring); ``observed_order`` the levels' observed
+    order, reported only (None: two levels, or levels not monotone and convergent); ``levels_per_m`` per
+    mesh level, coarsest first; ``box_per_m`` / ``box_2_per_m`` the box ×2 / ×4 checks (on the 2h
+    level's mesh; None: not done); ``discretisation_error_pct`` (the Richardson correction plus the level
+    floor) + ``truncation_error_pct`` = :attr:`error_pct`; ``order_spread_pct``: how far apart the
+    extrapolations with the order range's ends (the corner order and 2) are, % of S; ``reliable``: no
+    ``reasons`` (codes ``SKIN_*``: two levels, identical levels, the order spread above
+    :data:`ORDER_SPREAD_MAX_SHARE`, a field region that barely refines, box changes that do not decay),
+    each said in ``warnings``; ``parts`` per conductor."""
     factor_per_m: float
     levels_per_m: Tuple[float, ...]
     box_per_m: float
@@ -442,7 +481,9 @@ class SkinFactor:
     corner_order: float
     discretisation_error_pct: float
     truncation_error_pct: float
+    order_spread_pct: float
     reliable: bool
+    reasons: Tuple[str, ...]
     parts: Tuple[CurrentPart, ...]
     warnings: Tuple[str, ...]
 
@@ -454,13 +495,19 @@ class SkinFactor:
         d = {k: getattr(self, k) for k in self.__dataclass_fields__}
         d["parts"] = [[p.name, p.current_share, p.factor_per_m] for p in self.parts]
         d["levels_per_m"], d["warnings"] = list(self.levels_per_m), list(self.warnings)
+        d["reasons"] = list(self.reasons)
         return d
 
     @classmethod
     def from_json(cls, d: dict) -> "SkinFactor":
+        """The factor of :meth:`to_json`'s dict. A dict of the layout before the lossrobust fix (no
+        ``reasons``, no ``order_spread_pct``: a verdict of the old rule) raises TypeError, a cache miss
+        for the extractor (it solves the cut again)."""
         d = dict(d)
         d["parts"] = tuple(CurrentPart(str(n), float(c), float(f)) for n, c, f in d["parts"])
         d["levels_per_m"], d["warnings"] = tuple(float(x) for x in d["levels_per_m"]), tuple(d["warnings"])
+        if "reasons" in d:
+            d["reasons"] = tuple(str(r) for r in d["reasons"])
         return cls(**d)
 
 
@@ -494,97 +541,104 @@ def _level_factors(result: CrossSectionResult) -> Tuple[np.ndarray, np.ndarray, 
     return s_k, q_k / q_k[line], surf.conductor_names, line
 
 
-def _richardson_scalar(values: Sequence[float], *, floor: float, declared: float):
-    """The extractor's Richardson rules (xsection_accuracy.richardson) for one positive scalar with its
-    own order range [floor, ORDER_CEILING] and declared order: (extrapolated, order, source, measured,
-    correction %, level changes %, reliable, warnings)."""
+def _richardson_scalar(values: Sequence[float], *, declared: float):
+    """S's extrapolation over its mesh levels (coarsest first), order-free (module docstring): with the
+    ``declared`` order (the corner order, the low end of S's range [declared, ORDER_CEILING]). Returns
+    (extrapolated, the observed order or None (reported only, never used), the Richardson correction %,
+    the level floor %, the order spread % (the extrapolations with the range's two ends), reasons,
+    warnings); all % of the extrapolated value except the level changes behind the floor (of the finer
+    level of each pair, as the extractor's)."""
     v = [float(x) for x in values]
     changes = tuple(100.0 * abs(v[k + 1] - v[k]) / abs(v[k + 1]) for k in range(len(v) - 1))
-    measured, order, source, reliable = None, declared, ORDER_DECLARED, False
+    observed: Optional[float] = None
+    reasons: List[str] = []
     warnings: List[str] = []
     if any(d <= 100.0 * SAME_LEVEL_REL for d in changes):
-        warnings.append(f"mesh levels give the same S: no measured order; the declared {declared:.3g} is "
-                        "used")
+        reasons.append(SKIN_SAME_LEVELS)
+        warnings.append("mesh levels give the same S (the size field did not refine the mesh where the field "
+                        "is): the levels show neither the convergence nor the noise, no reliable error "
+                        "estimate")
     elif len(v) == 3:
         d1, d2 = v[1] - v[0], v[2] - v[1]
         if d1 * d2 > 0 and abs(d2) < abs(d1):
-            measured = math.log(d1 / d2) / math.log(LEVEL_RATIO)
-            order, source = min(max(measured, floor), ORDER_CEILING), ORDER_MEASURED
-            reliable = measured >= floor
-            if measured < floor:
-                warnings.append(f"measured order {measured:.3g} below the floor {floor:.3g} (half the corner "
-                                "order; pre-asymptotic mesh levels): floored, no reliable error estimate")
-            elif measured > ORDER_CEILING:
-                warnings.append(f"measured order {measured:.3g} above {ORDER_CEILING:g}: clipped")
-        else:
-            warnings.append(f"mesh levels not monotone and convergent (S {v[0]:.6g}, {v[1]:.6g}, {v[2]:.6g} "
-                            f"1/m): no measured order, no reliable error estimate; the declared order "
-                            f"{declared:.3g} (the corner order) is used on the two finest levels")
+            observed = math.log(d1 / d2) / math.log(LEVEL_RATIO)
     else:
-        warnings.append(f"two mesh levels: the order is declared ({declared:.3g}, the corner order), not "
-                        "measured: no reliable error estimate")
-    ext = v[-1] + (v[-1] - v[-2]) / (LEVEL_RATIO ** order - 1.0)
-    return ext, order, source, measured, 100.0 * abs(ext - v[-1]) / abs(ext), changes, reliable, warnings
+        reasons.append(SKIN_TWO_LEVELS)
+        warnings.append(f"two mesh levels: one change only, the noise between levels not seen (S "
+                        f"extrapolated with the declared order {declared:.3g}, the corner order): no "
+                        "reliable error estimate")
+
+    def extrapolated(order: float) -> float:
+        return v[-1] + (v[-1] - v[-2]) / (LEVEL_RATIO ** order - 1.0)
+
+    ext = extrapolated(declared)
+    spread = 100.0 * abs(extrapolated(ORDER_CEILING) - ext) / abs(ext)
+    if spread > 100.0 * ORDER_SPREAD_MAX_SHARE:
+        reasons.append(SKIN_ORDER_SPREAD)
+        warnings.append(f"S extrapolated with the corner order {declared:.3g} and with {ORDER_CEILING:g}, "
+                        f"the ends of its order range, differs by {spread:.3g} % (above "
+                        f"{100 * ORDER_SPREAD_MAX_SHARE:g} %, the R' accuracy needed): the mesh is too "
+                        "coarse for S, no reliable error estimate")
+    floor = LEVEL_FLOOR_FACTOR * max(changes)
+    return ext, observed, 100.0 * abs(ext - v[-1]) / abs(ext), floor, spread, reasons, warnings
 
 
-def _truncation_pct(s_2h: float, s_box: float, s_box_2: Optional[float]) -> Tuple[float, bool, List[str]]:
-    """The extractor's truncation rules on S's box changes (xsection_accuracy.extract): (truncation %,
-    weak, warnings)."""
+def _truncation_pct(s_2h: float, s_box: float, s_box_2: Optional[float]) -> Tuple[float, Optional[str]]:
+    """The extractor's truncation rules on S's box changes (xsection_accuracy.extract): (truncation %, why
+    it is not reliable: box changes that do not decay, else None). Without the box ×4 check (the
+    extraction's own change at the noise level) the dipole tail is assumed: said in the estimate's
+    assumptions (:func:`loss_estimate`), not a warning (it decides nothing)."""
     d1 = 100.0 * abs(s_box - s_2h) / abs(s_2h)
     dipole = 1.0 / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY)
     if s_box_2 is None:
-        notes = [] if d1 <= TRUNCATION_RESOLVED_PCT else [
-            f"the box ×{BOX_FACTOR:g} change of S ({d1:.3g} %) is resolved but its decay was not measured "
-            "(no second doubling: the extraction's own change was at the noise level): a dipole tail assumed"]
-        return d1 * dipole, False, notes
+        return d1 * dipole, None
     d2 = 100.0 * abs(s_box_2 - s_box) / abs(s_box)
     if d1 + d2 <= TRUNCATION_RESOLVED_PCT:
-        return d1 + d2 * dipole, False, []
+        return d1 + d2 * dipole, None
     ratio = d2 / d1 if d1 > 0.0 else math.inf
     if ratio >= WEAK_REFERENCE_DECAY_RATIO:
-        return d1 + d2, True, [f"the box changes of S decay by only {ratio:.3g} per doubling ({d1:.3g} %, "
-                               f"then {d2:.3g} %): no reliable truncation estimate (the measured changes "
-                               "only)"]
-    return d1 + d2 / (1.0 - ratio), False, []
+        return d1 + d2, (f"the box changes of S decay by only {ratio:.3g} per doubling ({d1:.3g} %, then "
+                         f"{d2:.3g} %): no reliable truncation estimate (the measured changes only)")
+    return d1 + d2 / (1.0 - ratio), None
 
 
 def skin_factor(section: CrossSection, extraction: Extraction) -> SkinFactor:
     """S = Σ q²/l / Q² of ``extraction`` (:func:`~coppernicus.engine.si.xsection_accuracy.extract` of
     ``section``) from its mesh levels' and box checks' vacuum surface charge, with its error (module
-    docstring). No solve. Raises ValueError for zero-thickness copper or solves without the surface
+    docstring: the declared corner order, the level floor added, the verdict independent of the observed
+    order). No solve. Raises ValueError for zero-thickness copper or solves without the surface
     charge."""
     levels = extraction.levels
     per = [_level_factors(r) for r in levels]
     names, line = per[-1][2], per[-1][3]
     totals = [float(np.sum(f[0])) for f in per]
     p_c = corner_order(section)
-    ext, order, source, measured, corr, changes, reliable, warnings = _richardson_scalar(
-        totals, floor=ORDER_FLOOR_SHARE * p_c, declared=p_c)
+    ext, observed, corr, floor, spread, reasons, warnings = _richardson_scalar(totals, declared=p_c)
     fine, coarse = per[-1][0], per[-2][0]
-    parts_s = fine + (fine - coarse) / (LEVEL_RATIO ** order - 1.0)
+    parts_s = fine + (fine - coarse) / (LEVEL_RATIO ** p_c - 1.0)
     edges = (levels[-2].mesh.field_edge_mm, levels[-1].mesh.field_edge_mm)
     if None not in edges and edges[1] / edges[0] > MAX_FIELD_EDGE_RATIO:
-        reliable = False
+        reasons.append(SKIN_FIELD_NOT_REFINING)
         warnings.append(f"the mesh where the field is barely refines (field-energy-weighted edge "
-                        f"{edges[0]:.4g} → {edges[1]:.4g} mm): the order is not trusted, the level floor "
-                        "applied")
-    trusted = reliable and source == ORDER_MEASURED and order == measured
-    disc = corr if trusted else max(corr, LEVEL_FLOOR_FACTOR * max(changes))
+                        f"{edges[0]:.4g} → {edges[1]:.4g} mm): the level changes are re-meshing, not "
+                        "convergence, no reliable error estimate")
     s_box = float(np.sum(_level_factors(extraction.box_check)[0]))
     s_box_2 = (None if extraction.box_check_2 is None
                else float(np.sum(_level_factors(extraction.box_check_2)[0])))
-    trunc, weak, notes = _truncation_pct(totals[-2], s_box, s_box_2)
-    warnings += notes
-    reliable = reliable and not weak
+    trunc, weak = _truncation_pct(totals[-2], s_box, s_box_2)
+    if weak is not None:
+        reasons.append(SKIN_WEAK_TRUNCATION)
+        warnings.append(weak)
     order_of = [line] + [k for k in range(len(names)) if k != line]
     shares = per[-1][1]
     parts = tuple(CurrentPart(names[k], 1.0 if k == line else float(-shares[k]), float(parts_s[k]))
                   for k in order_of)
     return SkinFactor(factor_per_m=float(ext), levels_per_m=tuple(totals), box_per_m=s_box,
-                      box_2_per_m=s_box_2, order=float(order), order_source=source,
-                      observed_order=None if measured is None else float(measured), corner_order=p_c,
-                      discretisation_error_pct=float(disc), truncation_error_pct=float(trunc),
-                      reliable=bool(reliable), parts=parts, warnings=tuple(warnings))
+                      box_2_per_m=s_box_2, order=float(p_c), order_source=ORDER_DECLARED,
+                      observed_order=None if observed is None else float(observed), corner_order=p_c,
+                      discretisation_error_pct=float(corr + floor), truncation_error_pct=float(trunc),
+                      order_spread_pct=float(spread), reliable=not reasons, reasons=tuple(reasons),
+                      parts=parts, warnings=tuple(warnings))
 
 
 # ---- the estimate ------------------------------------------------------------------------------------------
@@ -792,13 +846,18 @@ def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float
         r_line = split[0].r_ohm_per_m
         r_return = rs * sum(p.factor_per_m for p in skin.parts[1:])
         reliable = skin.reliable and r_err < r_ac
-        observed = "not measured" if skin.observed_order is None else f"{skin.observed_order:.3g}"
+        observed = ("none (levels not monotone and convergent, or two)" if skin.observed_order is None
+                    else f"{skin.observed_order:.3g}")
         levels = ", ".join(f"{x:.6g}" for x in skin.levels_per_m)
+        tail = ("" if skin.box_2_per_m is not None else
+                f"; no box ×{BOX_FACTOR ** 2:g} check (the extraction's own box change at its noise level): "
+                "a dipole tail assumed")
         assumptions.append(
-            f"R' = R_s·S, S {skin.factor_per_m:.6g} 1/m (mesh levels {levels}; order observed {observed}, "
-            f"used {skin.order:.3g} ({skin.order_source}), corner order {skin.corner_order:.3g}); error "
-            f"{skin.error_pct:.3g} % (discretisation {skin.discretisation_error_pct:.3g} %, truncation "
-            f"{skin.truncation_error_pct:.3g} %)")
+            f"R' = R_s·S, S {skin.factor_per_m:.6g} 1/m (mesh levels {levels}; extrapolated with the corner "
+            f"order {skin.order:.3g} ({skin.order_source}); the order range's ends give S "
+            f"{skin.order_spread_pct:.3g} % apart; order observed {observed}, reported only); error "
+            f"{skin.error_pct:.3g} % (discretisation {skin.discretisation_error_pct:.3g} %: the Richardson "
+            f"correction plus the largest level change; truncation {skin.truncation_error_pct:.3g} %{tail})")
         assumptions.append("current split (share of the line's current, R' term): " + "; ".join(
             f"{p.name} {p.current_share:.4g}, {p.r_ohm_per_m:.4g} ohm/m" for p in split))
         if not reliable:
