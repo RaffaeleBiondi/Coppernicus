@@ -162,11 +162,12 @@ def test_header_component_and_pins(ibs):
         assert (len(row) == 6) == truth.six_columns
         got = [None if t == "NA" else num(t) for t in row[3:]] if len(row) == 6 else [None] * 3
         for value, want in zip(got, (truth.r_pin_ohm, truth.l_pin_h, truth.c_pin_f), strict=True):
-            assert value == want if want is None else value == pytest.approx(want, rel=1e-9)
+            assert value == want if want is None else value == pytest.approx(want, rel=1e-9, abs=0.0)
     assert any("NA" in r for r in pins[2])
     package = {r[0]: [num(t) for t in r[1:]] for r in one(ibs, "package")[2]}
     for key, values in it.PACKAGE_RLC.items():
-        assert package[it.PACKAGE_KEYWORD[key]] == pytest.approx([values[c] for c in it.CORNERS], rel=1e-9)
+        assert package[it.PACKAGE_KEYWORD[key]] == pytest.approx([values[c] for c in it.CORNERS], rel=1e-9,
+                                                                 abs=0.0)
         assert values["min"] <= values["typ"] <= values["max"]      # Section 9: by magnitude
 
 
@@ -213,16 +214,16 @@ def test_corner_columns_follow_section_9(ibs):
     for name, blocks in models(ibs).items():
         truth = it.MODELS[name]
         vr = [num(t) for t in one(blocks, "voltage range")[1].split()]
-        assert vr == pytest.approx([it.VCC_V[c] for c in it.CORNERS], rel=1e-9)
+        assert vr == pytest.approx([it.VCC_V[c] for c in it.CORNERS], rel=1e-9, abs=0.0)
         assert vr[1] < vr[0] < vr[2]                                # smallest magnitude in min
         tr = [num(t) for t in one(blocks, "temperature range")[1].split()]
         assert tr[1] > tr[0] > tr[2]                                # CMOS: min column is the hottest
         c_comp = [num(t) for t in subparams(blocks[0][2])["C_comp"]]
-        assert c_comp == pytest.approx(list(truth.c_comp_columns_f), rel=1e-9)
+        assert c_comp == pytest.approx(list(truth.c_comp_columns_f), rel=1e-9, abs=0.0)
         assert c_comp[1] < c_comp[0] < c_comp[2]                    # by magnitude (Section 9)
         # conservative pairing (Section 9): large C_comp with slow/weak, small with fast/strong
         assert [truth.c_comp_f(c) for c in it.CORNERS] == pytest.approx(
-            [c_comp[0], c_comp[2], c_comp[1]], rel=1e-9)
+            [c_comp[0], c_comp[2], c_comp[1]], rel=1e-9, abs=0.0)
         for kind, sign in (("pulldown", 1.0), ("pullup", -1.0)):
             t = table(one(blocks, kind))
             at_vcc = t[np.argmin(abs(t[:, 0] - 3.3))]
@@ -364,7 +365,7 @@ def test_ramp_rows_match_the_truth(ibs):
                 assert truth.v_load_v == (0.0 if edge == "rising" else it.VCC_V[c])  # Section 9 3)b
                 assert num(a) == pytest.approx(truth.dv_v, abs=5e-7)
                 assert num(a) == pytest.approx(0.6 * abs(truth.v_final_v - truth.v_initial_v), abs=5e-7)
-                assert num(b) == pytest.approx(truth.dt_s, rel=1e-5)
+                assert num(b) == pytest.approx(truth.dt_s, rel=1e-5, abs=0.0)
 
 
 def test_ramp_from_the_waveform_rows(ibs):
@@ -382,7 +383,7 @@ def test_ramp_from_the_waveform_rows(ibs):
             t20 = np.interp(s * lo, s * v, t[:, 0])
             t80 = np.interp(s * hi, s * v, t[:, 0])
             truth = m.ramp(edge, c)
-            assert t80 - t20 == pytest.approx(truth.dt_s, rel=2e-3), (edge, c)
+            assert t80 - t20 == pytest.approx(truth.dt_s, rel=2e-3, abs=0.0), (edge, c)
 
 
 # --- the files support the Ku/Kd extraction (0.4b gate b) -------------------------------------------------

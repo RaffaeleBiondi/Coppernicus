@@ -115,7 +115,7 @@ def test_driver_levels_scale_pwl():
     stim = _stim_step()
     d = _driver(stim, v_low_v=0.5)
     src = next(e for e in d.elements if e.name == "U1.vsrc")
-    assert min(src.wave.levels) == 0.5 and max(src.wave.levels) == pytest.approx(VH, rel=1e-12)
+    assert min(src.wave.levels) == 0.5 and max(src.wave.levels) == pytest.approx(VH, rel=1e-12, abs=0.0)
     assert src.wave.times_s == stim.pwl.times_s
 
 
@@ -206,7 +206,7 @@ def test_driver_receiver_assemble_and_rc_load():
     rx = sm.simple_receiver("U2", "pad", c_in_f=5e-12, thresholds="jesd8_lvcmos33")
     circuit = assemble(["pad"], [drv, rx.subcircuit], ["pad"])
     res = simulate(circuit, stim.ramp_s / 100, stim.stop_s)
-    assert res.node_voltages_v["pad"][-1] == pytest.approx(VH, rel=1e-6)
+    assert res.node_voltages_v["pad"][-1] == pytest.approx(VH, rel=1e-6, abs=0.0)
 
 
 # ------------------------------------------------------- one threshold rule (Step C fix wave, I1)

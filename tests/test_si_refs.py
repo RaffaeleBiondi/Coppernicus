@@ -341,7 +341,8 @@ def test_fd_homogeneous_shortcut_is_exact():
     two = fd.solve(nx, ny, d, lambda X, Y: np.full_like(X, 3.9), cond)
     air = fd.solve(nx, ny, d, lambda X, Y: np.ones_like(X), cond)
     assert two == approx(3.9 * air, rel=1e-12)
-    assert fd.line_impedance(nx, ny, d, lambda X, Y: np.full_like(X, 3.9), cond).eps_eff == 3.9
+    eps_eff = fd.line_impedance(nx, ny, d, lambda X, Y: np.full_like(X, 3.9), cond).eps_eff
+    assert eps_eff == approx(3.9, rel=1e-12)          # (3.9 C_air)/C_air: 3.9 to rounding, not bit-exact
 
 
 def test_fd_richardson_and_grid_guards():

@@ -204,12 +204,12 @@ def test_result_units_and_physics_of_a_microstrip():
     c, c0, ell, ct = (res.c_f_per_m[0, 0], res.c0_f_per_m[0, 0], res.l_h_per_m[0, 0],
                       res.c_tand_f_per_m[0, 0])
     assert 1.0 < c / c0 < 4.3
-    assert ell == pytest.approx(mu_0 * epsilon_0 / c0, rel=1e-12)
+    assert ell == pytest.approx(mu_0 * epsilon_0 / c0, rel=1e-12, abs=0.0)
     assert 45.0 < math.sqrt(ell / c) < 65.0
     assert 0.0 < ct < 0.02 * c
     assert res.reference_names == ("GND", xs.BOX_NAME)
     # Gauss: the signal's charge returns on the references (plane + box).
-    assert res.c_to_reference_f_per_m[0].sum() == pytest.approx(c, rel=1e-9)
+    assert res.c_to_reference_f_per_m[0].sum() == pytest.approx(c, rel=1e-9, abs=0.0)
     assert res.mesh.status == "ok" and res.mesh.backend == "rust"
     assert res.settings.h_near_mm is not None and res.settings.h_far_mm is not None
     assert res.assumptions and isinstance(res.warnings, tuple)
@@ -261,7 +261,7 @@ def test_reference_wider_than_the_box_is_clipped_with_a_warning():
     wide = solve(CrossSection((_plane(-5.0, 5.0), _trace("A", -0.15, 0.15)), (SUBSTRATE,), box))
     fit = solve(CrossSection((_plane(), _trace("A", -0.15, 0.15)), (SUBSTRATE,), box))
     assert any("clipped" in w for w in wide.warnings) and not fit.warnings
-    assert wide.c_f_per_m[0, 0] == pytest.approx(fit.c_f_per_m[0, 0], rel=1e-6)
+    assert wide.c_f_per_m[0, 0] == pytest.approx(fit.c_f_per_m[0, 0], rel=1e-6, abs=0.0)
 
 
 def test_dielectric_interface_through_copper_is_cut_out():
@@ -271,7 +271,7 @@ def test_dielectric_interface_through_copper_is_cut_out():
     res = solve(CrossSection((_plane(), _trace("A", -0.15, 0.15, z0=0.18)), (SUBSTRATE, coating), BOX))
     alone = solve(CrossSection((_plane(), _trace("A", -0.15, 0.15, z0=0.18)), (SUBSTRATE,), BOX))
     assert res.c_f_per_m[0, 0] > alone.c_f_per_m[0, 0]        # more dielectric above, more C
-    assert res.c0_f_per_m[0, 0] == pytest.approx(alone.c0_f_per_m[0, 0], rel=2e-3)
+    assert res.c0_f_per_m[0, 0] == pytest.approx(alone.c0_f_per_m[0, 0], rel=2e-3, abs=0.0)
 
 
 def test_inputs_are_hashable_tuples():

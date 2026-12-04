@@ -279,10 +279,10 @@ def test_ibis_path_pass_with_every_source_cited(synthetic):
     assert got["levels_reached_v"][0].source == th.vinh_source and got["levels_reached_v"][0].limit == 2.0
     assert got["vil_crossings"][0].source == th.vinl_source
     nm = got["noise_margin_v"][0]
-    assert nm.value == pytest.approx(1.3, rel=1e-9) and nm.limit == 0.0
+    assert nm.value == pytest.approx(1.3, rel=1e-9, abs=0.0) and nm.limit == 0.0
     vmax = got["v_max_v"][0]
     assert vmax.source == lim.high_source and vmax.limit == 3.85 and vmax.limit_kind == "max"
-    assert vmax.value == pytest.approx(3.6, rel=1e-9)
+    assert vmax.value == pytest.approx(3.6, rel=1e-9, abs=0.0)
     assert got["v_min_v"][0].source == lim.low_source and got["v_min_v"][0].limit_kind == "min"
     assert all((x.probe, x.edge, x.edge_index) == ("U9.4", RISING, 0) for xs in got.values() for x in xs)
 
@@ -315,7 +315,8 @@ def test_preset_path_cites_name_and_citation():
     low = _ring(peak_v=2.4, dip_v=1.75, v_high=1.8)
     got = _by_item(judge_edge(_measure(low, th), probe="U9.4", edge_index=1, thresholds=th))
     nm = got["noise_margin_v"][0]
-    assert nm.verdict == FAIL and nm.value == pytest.approx(-0.2, rel=REL) and nm.source.kind == "preset"
+    assert nm.verdict == FAIL and nm.value == pytest.approx(-0.2, rel=REL,
+                                                            abs=0.0) and nm.source.kind == "preset"
     assert got["levels_reached_v"][0].verdict == PASS            # it did reach VIH (at its peak)
     assert "jesd8_lvcmos33" in nm.source.text() and "JESD8C" in nm.source.text()
 
@@ -337,7 +338,8 @@ def test_user_path_thresholds_and_every_limit():
         assert x.verdict == verdict, item
         key = "limits.rise_time_max_s" if item == "rise_time_s" else f"limits.{item}"
         assert x.source == Source(kind="user", key=key)
-    assert got["overshoot_v"][0].limit == 0.25 and got["overshoot_v"][0].value == pytest.approx(0.3, rel=REL)
+    assert got["overshoot_v"][0].limit == 0.25
+    assert got["overshoot_v"][0].value == pytest.approx(0.3, rel=REL, abs=0.0)
     assert got["ringback_margin_v"][0].limit_kind == "min"
     assert "fall_time_s" not in got                              # a rising edge has no fall time
 
@@ -400,7 +402,7 @@ def test_delay_limits_judge_50_percent_and_threshold_delays():
     assert table[("delay_50_s", "min")][:2] == (PASS, "limits.delay_min_s")
     thr_last = 1e-9 + (2.0 / 3.3 - 0.5) * 0.2e-9                 # 1.0212 ns > 1.02 ns
     assert table[("delay_threshold_s", "max")][0] == FAIL
-    assert table[("delay_threshold_s", "max")][2] == pytest.approx(thr_last, rel=1e-9)
+    assert table[("delay_threshold_s", "max")][2] == pytest.approx(thr_last, rel=1e-9, abs=0.0)
     assert table[("delay_threshold_s", "min")][0] == PASS
     unsettled = judge_delay(d, probe="U9.4", edge_index=0, receiver_settled=False, thresholds=th,
                             limits={"delay_max_s": 2e-9})
@@ -437,7 +439,7 @@ def test_dynamic_overshoot_amplitude_and_time_rule(invented, synthetic):
     assert (amp.verdict, amp.limit, amp.source.keyword) == (PASS, 4.3, "[Model Spec] D_overshoot_high")
     (dur,) = mid["overshoot_high_time_s"]
     assert (dur.verdict, dur.limit, dur.source.keyword) == (PASS, 1e-9, "[Model Spec] D_overshoot_time")
-    assert dur.value == pytest.approx((1.2 + 0.2 / 1.4 * 0.15 - 1.19) * 1e-9, rel=REL)
+    assert dur.value == pytest.approx((1.2 + 0.2 / 1.4 * 0.15 - 1.19) * 1e-9, rel=REL, abs=0.0)
     fast = _dyn("rx_fast", invented, _ring(peak_v=4.0))
     assert fast["overshoot_high_time_s"][0].verdict == FAIL and fast["v_max_v"][0].verdict == PASS
     high = _dyn("rx_dyn", invented, _ring(peak_v=4.5))
@@ -460,7 +462,7 @@ def test_dynamic_overshoot_beyond_s_at_the_window_end(invented):
     v = _pwl([(1.0e-9, 0.0), (1.2e-9, 3.9)])
     long = _dyn("rx_dyn", invented, v)["overshoot_high_time_s"][0]
     assert long.verdict == FAIL
-    assert long.value == pytest.approx(5e-9 - (1.0 + 3.8 / 3.9 * 0.2) * 1e-9, rel=REL)
+    assert long.value == pytest.approx(5e-9 - (1.0 + 3.8 / 3.9 * 0.2) * 1e-9, rel=REL, abs=0.0)
     short = _dyn("rx_dyn", invented, v, edge=Edge(RISING, 1e-9, 1.5e-9))["overshoot_high_time_s"][0]
     assert short.verdict == NOT_JUDGED and short.limit == 1e-9
     assert "lengthen the simulation window" in short.reason
@@ -493,7 +495,7 @@ def test_dynamic_overshoot_window_opens_once_at_the_first_crossing(invented):
               (3.0e-9, 3.3)])
     (x,) = _dyn("rx_dyn", invented, v)["overshoot_high_time_s"]
     assert x.verdict == FAIL
-    assert x.value == pytest.approx((2.5 + 0.1 / 0.6 * 0.1 - 1.19) * 1e-9, rel=REL)
+    assert x.value == pytest.approx((2.5 + 0.1 / 0.6 * 0.1 - 1.19) * 1e-9, rel=REL, abs=0.0)
 
 
 def test_dynamic_overshoot_already_beyond_at_the_window_start(invented):
@@ -506,7 +508,7 @@ def test_dynamic_overshoot_already_beyond_at_the_window_start(invented):
     late = Edge(FALLING, 1.2e-9, 5e-9)
     v = np.minimum(_ring(peak_v=4.0), _pwl([(2.5e-9, 4.0), (2.7e-9, 0.0)]))
     fast = _dyn("rx_fast", invented, v, edge=late)["overshoot_high_time_s"][0]
-    assert fast.verdict == FAIL and fast.value == pytest.approx(0.2 / 1.4 * 0.15e-9, rel=REL)
+    assert fast.verdict == FAIL and fast.value == pytest.approx(0.2 / 1.4 * 0.15e-9, rel=REL, abs=0.0)
     slow = _dyn("rx_dyn", invented, v, edge=late)["overshoot_high_time_s"][0]
     assert slow.verdict == NOT_JUDGED and slow.limit == 1e-9
     assert "began before this edge's window" in slow.reason
@@ -542,7 +544,7 @@ def test_dynamic_overshoot_low_side_mirrors(invented):
         (PASS, -1.0, "min", "[Model Spec] D_overshoot_low")
     (dur,) = ok["overshoot_low_time_s"]
     assert dur.verdict == PASS and dur.source.keyword == "[Model Spec] D_overshoot_time"
-    assert dur.value == pytest.approx((1.2 + 0.2 / 1.2 * 0.15 - 1.19) * 1e-9, rel=REL)
+    assert dur.value == pytest.approx((1.2 + 0.2 / 1.2 * 0.15 - 1.19) * 1e-9, rel=REL, abs=0.0)
     (bad,) = got(-1.2)["v_min_v"]
     assert (bad.verdict, bad.limit, bad.source.keyword) == (FAIL, -1.0, "[Model Spec] D_overshoot_low")
 
@@ -649,7 +651,7 @@ def test_falling_edge_judges_vil_and_fall_time():
                               limits={"fall_time_max_s": 0.05e-9, "rise_time_max_s": 1e-9}))
     lv = got["levels_reached_v"][0]
     assert (lv.verdict, lv.limit, lv.limit_kind, lv.source.key) == (PASS, 1.3, "max", "thresholds.vinl_v")
-    assert got["noise_margin_v"][0].value == pytest.approx(1.3, rel=1e-9)
+    assert got["noise_margin_v"][0].value == pytest.approx(1.3, rel=1e-9, abs=0.0)
     assert got["fall_time_s"][0].verdict == FAIL and "rise_time_s" not in got
 
 
@@ -841,7 +843,7 @@ def test_noise_margin_fails_only_beyond_the_band():
     th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
     low = _ring(peak_v=2.4, dip_v=1.85, v_high=1.9)
     (nm,) = _by_item(judge_edge(_measure(low, th), probe="R", edge_index=0, thresholds=th))["noise_margin_v"]
-    assert (nm.verdict, nm.limit) == (NOT_JUDGED, 0.0) and nm.value == pytest.approx(-0.1, rel=REL)
+    assert (nm.verdict, nm.limit) == (NOT_JUDGED, 0.0) and nm.value == pytest.approx(-0.1, rel=REL, abs=0.0)
     assert "lengthen the simulation window" in nm.reason
     (tight,) = _by_item(judge_edge(_measure(low, th, band=0.05), probe="R", edge_index=0, thresholds=th,
                                    limits={"settling_band_v": 0.05}))["noise_margin_v"]
@@ -877,7 +879,8 @@ def test_the_last_threshold_crossing_fails_only_when_certain():
     slow = np.interp(t, [1.0e-9, 6.0e-9], [0.0, 3.3])               # 1.98 V at 4 ns, VIH 2.0 V
     y = last(slow)
     assert y.verdict == FAIL and "at least" in y.reason
-    assert y.value == pytest.approx(4e-9 - 0.6e-9, rel=1e-9)        # t_final - the driver's 50 % crossing
+    assert y.value == pytest.approx(4e-9 - 0.6e-9, rel=1e-9,
+                                    abs=0.0)        # t_final - the driver's 50 % crossing
     assert last(slow, limit=4e-9).verdict == NOT_JUDGED
     assert last(stuck, with_receiver=False).verdict == NOT_JUDGED
 

@@ -60,7 +60,7 @@ def test_the_export_is_the_channel_at_its_accepted_step_with_a_safe_header(tmp_p
     assert doc["step_s"] == ch["corners"]["nominal"]["step_s"]
     assert doc["stop_s"] == ch["stimulus"]["window_stop_s"]
     tran = [ln for ln in text.splitlines() if ln.startswith(".tran ")]
-    assert len(tran) == 1 and float(tran[0].split()[1]) == pytest.approx(doc["step_s"], rel=1e-12)
+    assert len(tran) == 1 and float(tran[0].split()[1]) == pytest.approx(doc["step_s"], rel=1e-12, abs=0.0)
     head = [ln for ln in text.splitlines() if ln.startswith("*")]
     assert head[0].startswith("* Coppernicus ") and any(f"channel {channel}" in ln for ln in head)
     assert any("Assumptions" in ln for ln in head) and len(head) > 10
@@ -186,7 +186,7 @@ def test_gate_the_exported_example_channels_run_in_ngspice_as_natively(tmp_path,
     solved = service.solve_si(path, channel, out_dir=tmp_path / "solve")
     (ch,) = solved["channels"]
     t, native = _native(ch)
-    assert t[1] - t[0] == pytest.approx(doc["step_s"], rel=1e-9)
+    assert t[1] - t[0] == pytest.approx(doc["step_s"], rel=1e-9, abs=0.0)
     text = Path(doc["netlist_file"]).read_text(encoding="ascii")
     names = {pin: vector[2:-1] for pin, vector in doc["probes"].items()}
     net = SpiceNetlist(text, names, {}, doc["step_s"], doc["stop_s"])

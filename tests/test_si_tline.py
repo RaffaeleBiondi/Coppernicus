@@ -225,7 +225,7 @@ def test_gate_long_run_settles_to_the_dc_divider(case, rs, rl):
     stop = 200 * TD
     res = tr.simulate(line_circuit(rs, rl, Step(0.0, V1)), step_s=H, stop_s=stop)
     final = lattice.line_final_value_v(rs_ohm=rs, rl_ohm=rl, source=lattice.step(V1))
-    assert final == pytest.approx(V1 * lattice.dc_divider(rs, rl), rel=1e-15)
+    assert final == pytest.approx(V1 * lattice.dc_divider(rs, rl), rel=1e-15, abs=0.0)
     tail = res.times_s >= stop - 2 * TD
     worst = 0.0
     for probe, _ in ends_of(rl):
@@ -466,6 +466,6 @@ def test_declared_step_through_a_line_into_a_capacitor_rings_undamped():
     direct_overshoot = (direct.node_voltages_v["n2"].max() - final) / final
     print(f"\nstep through a line into {CAP_F:g} F at h = Td/20 (h/τ = {r:g}): overshoot {overshoot:.4%}, "
           f"successive deviation ratios {ratios}; stepped directly (BE): {direct_overshoot:.4%}")
-    assert overshoot == pytest.approx((2 * r - 4) / (2 + r) ** 2, rel=1e-6)
+    assert overshoot == pytest.approx((2 * r - 4) / (2 + r) ** 2, rel=1e-6, abs=0.0)
     np.testing.assert_allclose(ratios, (2 - r) / (2 + r), rtol=1e-6)
     assert direct_overshoot < 1e-3

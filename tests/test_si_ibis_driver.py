@@ -69,6 +69,9 @@ from coppernicus.engine.si.ibis.driver import (
 )
 from coppernicus.engine.si.ibis.model import Corners, IVTable, Waveform
 
+EXACT = 1e-9        # GC9: exact-by-construction identities (the same arithmetic, a stored or parsed
+                    # value, a sum of exact inputs): 1e-9 relative, no absolute floor
+
 IBS = it.DATA_DIR / it.IBS_FILE_NAME
 PKG = it.DATA_DIR / it.PKG_FILE_NAME
 TRUTH = it.MODELS[it.MODEL_WAVEFORMS]
@@ -212,7 +215,7 @@ def test_gate_b_ramp_rate_into_the_ramp_load(drv, corner, edge):
     :func:`ramp_tolerance` (h = 1 ps, 4 ns run; the levels are the run's first and last samples)."""
     sim, file_rate, t2080, driver, crossings = simulated_ramp(drv, corner, edge)
     dt_sample = bracketing_step_s(drv, edge, corner, driver, crossings)
-    assert dt_sample == pytest.approx(5e-12, rel=1e-6)          # the synthetic tables are uniform
+    assert dt_sample == pytest.approx(5e-12, rel=1e-6, abs=0.0)          # the synthetic tables are uniform
     tol = ramp_tolerance(dt_sample, t2080)
     err = abs(sim - file_rate) / file_rate
     print(f"\ngate (b)(1) {corner} {edge}: dV/dt {sim:.6e} vs [Ramp] {file_rate:.6e} V/s, "
@@ -291,9 +294,11 @@ def test_file_ramp_consistent_with_its_own_waveform(drv, corner, edge):
     assert check is not None and check.consistent
     assert check.waveform == (1 if edge == "rising" else 2)   # 50 ohm to 0 V / to the corner's Vcc
     w = waveforms_of(drv, edge)[check.waveform - 1]
-    assert check.table_rate_v_per_s == pytest.approx(table_ramp_rate(w, corner), rel=1e-12)  # own reading
+    assert check.table_rate_v_per_s == pytest.approx(table_ramp_rate(w, corner), rel=1e-12,
+                                                     abs=0.0)  # own reading
     rate = getattr(drv.ramp.dv_dt_r if edge == "rising" else drv.ramp.dv_dt_f, corner)
-    assert check.tolerance == pytest.approx(ramp_tolerance(5e-12, rate.dt_s), rel=1e-12)  # uniform 5 ps rows
+    assert check.tolerance == pytest.approx(ramp_tolerance(5e-12, rate.dt_s), rel=1e-12,
+                                            abs=0.0)  # uniform 5 ps rows
     print(f"\n[Ramp] vs table {corner} {edge}: relative difference {check.relative_difference:.2e}, "
           f"tolerance {check.tolerance:.2e}")
     assert check.relative_difference <= 0.1 * check.tolerance
@@ -806,7 +811,8 @@ def test_flip_bursts_on_known_series():
     ringing = smooth + 0.05 * (-0.9) ** t           # its steps beat the sine's for ~17 samples
     bursts = flip_bursts(ringing, keep, 1e-9)
     assert bursts[0][0] > MAX_FLIP_RUN and [k for k, _ in bursts[1:]] == [1]   # then the extremum
-    assert bursts[0][1] == pytest.approx(0.05 * 3.61 / 4.0, rel=1e-3)   # (-0.9)^t: second difference 3.61
+    assert bursts[0][1] == pytest.approx(0.05 * 3.61 / 4.0, rel=1e-3,
+                                         abs=0.0)   # (-0.9)^t: second difference 3.61
     tiny = 1.0 + 1e-12 * (-0.9) ** t                # alternating, but below the resolution
     assert flip_bursts(tiny, keep, 1e-9) == []
     spike = np.zeros(20)
@@ -1039,10 +1045,10 @@ def test_fixture_with_inductance_and_capacitance_round_trip(drv):
 def test_c_comp_section_9_pairing_and_column_override(drv):
     for corner, want in (("typ", 2.0e-12), ("min", 2.4e-12), ("max", 1.6e-12)):
         cc = resolve_buffer(drv, corner).c_comp
-        assert cc.total_f == pytest.approx(want, rel=1e-12) and cc.source == "C_comp"
+        assert cc.total_f == pytest.approx(want, rel=1e-12, abs=0.0) and cc.source == "C_comp"
         assert "section 9" in cc.reason
     cc = resolve_buffer(drv, "min", c_comp_column="min").c_comp
-    assert cc.total_f == pytest.approx(1.6e-12, rel=1e-12) and "caller" in cc.reason
+    assert cc.total_f == pytest.approx(1.6e-12, rel=1e-12, abs=0.0) and "caller" in cc.reason
 
 
 def test_c_comp_pieces_are_used_never_together_with_c_comp(drv):
@@ -1053,14 +1059,15 @@ def test_c_comp_pieces_are_used_never_together_with_c_comp(drv):
                   c_comp_gnd_clamp_f=Corners(0.3e-12, 0.2e-12, 0.4e-12))
     both = dataclasses.replace(drv, **pieces)
     cc = resolve_buffer(both, "min").c_comp
-    assert cc.source == "C_comp_*" and cc.total_f == pytest.approx(0.6e-12 + 0.8e-12 + 0.4e-12, rel=1e-12)
+    assert cc.source == "C_comp_*" and cc.total_f == pytest.approx(0.6e-12 + 0.8e-12 + 0.4e-12, rel=1e-12,
+                                                                   abs=0.0)
     assert "C_comp" in cc.reason and "not used" in cc.reason
     sub = ibis_driver("U1", "pad", both, "typ", [(0.0, "rising")]).subcircuit
     caps = {e.name: e for e in sub.elements if isinstance(e, Capacitor)}
     assert set(caps) == {"U1.c_comp_pullup", "U1.c_comp_pulldown", "U1.c_comp_gnd_clamp"}
     assert caps["U1.c_comp_pullup"].b == "U1.vpu" and caps["U1.c_comp_pulldown"].b == "0"
     only = dataclasses.replace(both, c_comp_f=None)
-    assert resolve_buffer(only, "typ").c_comp.total_f == pytest.approx(1.5e-12, rel=1e-12)
+    assert resolve_buffer(only, "typ").c_comp.total_f == pytest.approx(1.5e-12, rel=1e-12, abs=0.0)
     with pytest.raises(IbisDriverError, match="C_comp"):
         resolve_buffer(dataclasses.replace(drv, c_comp_f=None), "typ")
 
@@ -1085,17 +1092,17 @@ def test_package_precedence_package_model_then_pin_then_package(component, pkg_m
     k = it.PKG_PIN_ORDER.index("A1")
     p = package_for_pin(component, "A1", "typ", package_models=[pkg_model])
     want = (mats["r_ohm"][k, k], mats["l_h"][k, k], mats["c_f"][k, k])
-    assert (p.r_ohm, p.l_h, p.c_f) == pytest.approx(want, rel=1e-12)
+    assert (p.r_ohm, p.l_h, p.c_f) == pytest.approx(want, rel=1e-12, abs=0.0)
     assert it.PACKAGE_MODEL_NAME in p.source
     assert any("mutual" in w for w in p.warnings)
     q = package_for_pin(component, "A1", "typ")                    # the .pkg not supplied
-    assert (q.r_ohm, q.l_h, q.c_f) == pytest.approx((0.180, 3.20e-9, 0.55e-12), rel=1e-12)
+    assert (q.r_ohm, q.l_h, q.c_f) == pytest.approx((0.180, 3.20e-9, 0.55e-12), rel=1e-12, abs=0.0)
     assert any(it.PACKAGE_MODEL_NAME in w for w in q.warnings)
     a3 = package_for_pin(component, "A3", "max")                   # [Pin] L only, R and C from [Package]
-    assert (a3.r_ohm, a3.l_h, a3.c_f) == pytest.approx((0.150, 2.85e-9, 0.40e-12), rel=1e-12)
+    assert (a3.r_ohm, a3.l_h, a3.c_f) == pytest.approx((0.150, 2.85e-9, 0.40e-12), rel=1e-12, abs=0.0)
     assert a3.columns == (("R", "min"), ("C", "min"))
     a2 = package_for_pin(component, "A2", "min")
-    assert (a2.r_ohm, a2.l_h, a2.c_f) == pytest.approx((0.250, 3.50e-9, 0.60e-12), rel=1e-12)
+    assert (a2.r_ohm, a2.l_h, a2.c_f) == pytest.approx((0.250, 3.50e-9, 0.60e-12), rel=1e-12, abs=0.0)
     assert a2.columns == (("R", "max"), ("L", "max"), ("C", "max"))
     assert p.columns == () and q.columns == ()                     # nothing from [Package]
     with pytest.raises(IbisDriverError, match="Z9"):
@@ -1112,16 +1119,17 @@ def test_package_columns_pair_by_magnitude_as_c_comp(component):
                for a in a2.assumptions)
     assert not [a for a in a2.assumptions if "follows the corner's name" in a]
     chosen = package_for_pin(component, "A2", "min", package_corner="min")
-    assert (chosen.r_ohm, chosen.l_h, chosen.c_f) == pytest.approx((0.150, 2.50e-9, 0.40e-12), rel=1e-12)
+    assert (chosen.r_ohm, chosen.l_h, chosen.c_f) == pytest.approx((0.150, 2.50e-9, 0.40e-12), rel=1e-12,
+                                                                   abs=0.0)
     assert chosen.columns == (("R", "min"), ("L", "min"), ("C", "min"))
     assert any("chosen by the caller" in a for a in chosen.assumptions)
     na = dataclasses.replace(component, package=dataclasses.replace(
         component.package, r_pkg_ohm=Corners(0.2, None, None)))
     got = package_for_pin(na, "A2", "max", package_corner="max")
-    assert got.r_ohm == pytest.approx(0.2, rel=1e-12) and got.columns[0] == ("R", "typ")
+    assert got.r_ohm == pytest.approx(0.2, rel=1e-12, abs=0.0) and got.columns[0] == ("R", "typ")
     assert any("R_pkg" in w and "NA in the max column" in w for w in got.warnings)
     paired = package_for_pin(na, "A2", "max")
-    assert paired.r_ohm == pytest.approx(0.2, rel=1e-12) and paired.columns[0] == ("R", "typ")
+    assert paired.r_ohm == pytest.approx(0.2, rel=1e-12, abs=0.0) and paired.columns[0] == ("R", "typ")
     assert any("R_pkg" in w and "NA in its min or max column" in w and "max corner" in w
                for w in paired.warnings)
 
@@ -1150,7 +1158,7 @@ def test_package_in_the_driver_subcircuit(drv, component, pkg_model):
     res = tr.simulate(circuit, 2e-12, 3e-9)
     v_pin, v_die = res.node_voltages_v["pin"][-1], res.node_voltages_v["U1.die"][-1]
     # settled (3 ns): the load current crosses R_pkg (L_pkg and C_pkg carry nothing at DC)
-    assert v_die - v_pin == pytest.approx(v_pin / 50.0 * p.r_ohm, rel=1e-3)
+    assert v_die - v_pin == pytest.approx(v_pin / 50.0 * p.r_ohm, rel=1e-3, abs=0.0)
 
 
 # -------------------------------------------------------------------------------- stimulus
@@ -1158,9 +1166,10 @@ def test_package_in_the_driver_subcircuit(drv, component, pkg_model):
 def test_stimulus_edges_chain_and_cut(drv):
     model = driver_model(drv, "typ")
     sw = model.switching([(0.5e-9, "rising"), (5e-9, "falling")])
-    assert sw.ku.at(np.array([0.0]))[0] == pytest.approx(model.rising.ku[0])     # low before
-    assert sw.kd.at(np.array([4.9e-9]))[0] == pytest.approx(model.rising.kd[-1])
-    assert sw.ku.at(np.array([20e-9]))[0] == pytest.approx(model.falling.ku[-1])
+    assert sw.ku.at(np.array([0.0]))[0] == pytest.approx(model.rising.ku[0], rel=EXACT,
+                                                         abs=0.0)     # low before
+    assert sw.kd.at(np.array([4.9e-9]))[0] == pytest.approx(model.rising.kd[-1], rel=EXACT, abs=0.0)
+    assert sw.ku.at(np.array([20e-9]))[0] == pytest.approx(model.falling.ku[-1], rel=EXACT, abs=0.0)
     assert not any("before it settled" in w for w in sw.warnings)
     cut = model.switching([(0.0, "rising"), (0.6e-9, "falling")])
     assert any("before it settled" in w for w in cut.warnings)
@@ -1215,7 +1224,8 @@ def test_fixture_voltage_per_corner(drv):
     every corner, above the min corner's 3.135 V supply)."""
     rise_vcc, fall_vcc = drv.rising_waveforms[1], drv.falling_waveforms[1]
     assert [v_fixture_for(rise_vcc, c) for c in it.CORNERS] == [3.3, 3.3, 3.3]
-    assert [v_fixture_for(fall_vcc, c) for c in it.CORNERS] == pytest.approx([3.3, 3.135, 3.465], rel=1e-12)
+    assert [v_fixture_for(fall_vcc, c) for c in it.CORNERS] == pytest.approx([3.3, 3.135, 3.465], rel=1e-12,
+                                                                             abs=0.0)
 
 
 # ------------------------------------------------------------------------------- IR pieces

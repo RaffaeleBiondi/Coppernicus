@@ -57,7 +57,6 @@ reader cites them; spec E1 (non-goals) and A12 (the vendor file's lessons).
 
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
@@ -162,10 +161,11 @@ PACKAGE_KEYWORDS = {
 KNOWN_KEYWORDS = frozenset(TOP_KEYWORDS) | frozenset(MODEL_KEYWORDS) | frozenset(PACKAGE_KEYWORDS) | {
     "submodel", "submodel spec"}
 
-#: The reader's diagnostic codes that report a limit (spec or Coppernicus's own) being reached.
+#: The reader's diagnostic codes that report a limit (spec or Coppernicus's own) being reached (a
+#: table below the specification's minimum rows is a content error, not a limit).
 LIMIT_CODES = frozenset({
-    "ibis_name_over_spec", "ibis_text_truncated", "ibis_too_many_rows", "ibis_too_few_rows",
-    "ibis_too_many_waveforms", "ibis_matrix_too_large", "ibis_line_too_long", "ibis_name_too_long",
+    "ibis_name_over_spec", "ibis_text_truncated", "ibis_too_many_rows", "ibis_too_many_waveforms",
+    "ibis_matrix_too_large", "ibis_line_too_long", "ibis_name_too_long",
     "ibis_too_many_keywords", "ibis_too_many_models", "ibis_too_many_components", "ibis_file_too_large",
 })
 _SUMMARY = "further diagnostics of this kind are not listed"
@@ -539,20 +539,3 @@ def inspect_ibis(index: IbisIndex, *, package_indexes: Sequence[IbisIndex] = (),
     return IbisInspection(file, index.header.ibis_ver, len(lines), keywords, tuple(components),
                           selectors, models, package_models, tuple(diagnostics), limits, tuple(assumptions),
                           tuple(warnings))
-
-
-def counter_of(report: IbisInspection) -> Counter:
-    """Counts only, for private runs: keyword names used / ignored by category, models by status,
-    reduced-accuracy models, inconsistent [Ramp] checks, pins, package models with coupling."""
-    c = Counter()
-    for k in report.keywords:
-        c[f"keywords_{k.category}"] += 1
-    c["keyword_lines"] = report.keyword_lines
-    for m in report.models:
-        c[f"models_{m.status}"] += 1
-        c["models_reduced_accuracy"] += m.reduced_accuracy
-        c["ramp_checks_inconsistent"] += sum(not r.consistent for x in m.corners for r in x.ramp_checks)
-    c["pins"] = sum(len(comp.pins) for comp in report.components)
-    c["package_models_coupled"] = sum(bool(p.coupling) for p in report.package_models)
-    c["limits_hit"] = len(report.limits_hit)
-    return c

@@ -196,7 +196,7 @@ def test_an_electrically_short_piece_is_listed_and_never_judged(z):
 
 
 def test_the_band_is_z0_times_one_plus_or_minus_the_estimate():
-    assert SI.z0_band(50.0, 2.0) == pytest.approx((49.0, 51.0), rel=REL)
+    assert SI.z0_band(50.0, 2.0) == pytest.approx((49.0, 51.0), rel=REL, abs=0.0)
 
 
 def test_the_short_stretch_threshold_is_a_named_constant_electrically_short_for_100_ps_edges():
@@ -228,16 +228,17 @@ def test_channel_accuracy_is_length_weighted_and_lists_the_short_stretches():
                 _seg(3, 10.55, 20.0, est=None, rel=False, within=False, z=None, blocking=["no reference"]),
                 _seg(4, 20.0, 30.0, est=0.8, within=False), _seg(5, 30.0, 40.0)])
     acc = SI.channel_accuracy(ch)
-    assert acc["line_length_mm"] == pytest.approx(40.0, rel=REL)
-    assert acc["within_target_length_mm"] == pytest.approx(20.0, rel=REL)
-    assert acc["electrically_short_length_mm"] == pytest.approx(0.5, rel=1e-6)
-    assert acc["not_within_target_length_mm"] == pytest.approx(19.5, rel=1e-6)
-    assert acc["short_length_mm"] == pytest.approx(0.05, rel=1e-6)           # the rest, split
-    assert acc["no_estimate_length_mm"] == pytest.approx(9.45, rel=1e-6)
-    assert acc["above_target_length_mm"] == pytest.approx(10.0, rel=REL)
-    assert acc["within_target_pct"] == pytest.approx(50.0, rel=REL)
+    assert acc["line_length_mm"] == pytest.approx(40.0, rel=REL, abs=0.0)
+    assert acc["within_target_length_mm"] == pytest.approx(20.0, rel=REL, abs=0.0)
+    assert acc["electrically_short_length_mm"] == pytest.approx(0.5, rel=1e-6, abs=0.0)
+    assert acc["not_within_target_length_mm"] == pytest.approx(19.5, rel=1e-6, abs=0.0)
+    assert acc["short_length_mm"] == pytest.approx(0.05, rel=1e-6, abs=0.0)           # the rest, split
+    assert acc["no_estimate_length_mm"] == pytest.approx(9.45, rel=1e-6, abs=0.0)
+    assert acc["above_target_length_mm"] == pytest.approx(10.0, rel=REL, abs=0.0)
+    assert acc["within_target_pct"] == pytest.approx(50.0, rel=REL, abs=0.0)
     assert [(s["kind"], s["length_mm"]) for s in acc["short_stretches"]] == [
-        ("short", pytest.approx(0.05, rel=1e-6)), ("electrically_short", pytest.approx(0.5, rel=1e-6))]
+        ("short", pytest.approx(0.05, rel=1e-6, abs=0.0)),
+        ("electrically_short", pytest.approx(0.5, rel=1e-6, abs=0.0))]
     assert [s["estimate_pct"] for s in acc["short_stretches"]] == [6.0, 1.0]
     assert acc["short_stretches"][1]["reflection_bound_pct_of_swing"] == 0.3
     assert acc["extraction_err_pct"] == 0.8                        # the judged segments' largest
@@ -251,7 +252,7 @@ def test_the_channel_summary_takes_the_extractors_accuracy_of_each_leg():
     acc = SI.channel_accuracy(ch)
     assert (acc["within_target_length_mm"], acc["electrically_short_length_mm"],
             acc["not_within_target_length_mm"]) == (30.0, 4.0, 6.0)
-    assert acc["within_target_pct"] == pytest.approx(75.0, rel=REL)
+    assert acc["within_target_pct"] == pytest.approx(75.0, rel=REL, abs=0.0)
 
 
 CASES = [
@@ -326,8 +327,10 @@ def test_si_extract_passes_no_edge_in_m1_and_carries_one_for_m2(tmp_path, monkey
     for key, leg_key in (("within_target_length_mm", "within_target_mm"),
                          ("electrically_short_length_mm", "electrically_short_mm"),
                          ("not_within_target_length_mm", "not_within_target_mm")):
-        assert acc[key] == pytest.approx(sum(leg["accuracy"][leg_key] for leg in ch["legs"]), rel=DOC)
-    assert acc["electrically_short_length_mm"] == pytest.approx(sum(s["length_mm"] for s in flagged), rel=DOC)
+        assert acc[key] == pytest.approx(sum(leg["accuracy"][leg_key] for leg in ch["legs"]), rel=DOC,
+                                         abs=0.0)
+    assert acc["electrically_short_length_mm"] == pytest.approx(sum(s["length_mm"] for s in flagged),
+                                                                rel=DOC, abs=0.0)
     assert doc["verdict"] == "pass" and doc["failed"] == []
 
 
@@ -418,8 +421,8 @@ def test_extract_judges_each_section_z0_with_its_estimate_band(tmp_path, capsys)
     segs = [s for leg in doc["channels"][0]["legs"] for s in leg["segments"]]
     assert segs and all(s["verdict"] == "pass" for s in segs)
     for s in segs:
-        assert s["z_low_ohm"] == pytest.approx(s["z_ohm"] * (1 - s["estimate_pct"] / 100), rel=DOC)
-        assert s["z_high_ohm"] == pytest.approx(s["z_ohm"] * (1 + s["estimate_pct"] / 100), rel=DOC)
+        assert s["z_low_ohm"] == pytest.approx(s["z_ohm"] * (1 - s["estimate_pct"] / 100), rel=DOC, abs=0.0)
+        assert s["z_high_ohm"] == pytest.approx(s["z_ohm"] * (1 + s["estimate_pct"] / 100), rel=DOC, abs=0.0)
     assert doc["channels"][0]["z0_limits"] == {"z0_min_ohm": 45.0, "z0_max_ohm": 55.0}
     code, doc = run("low", (52.0, 58.0))                            # the line is below a 52 ohm minimum
     assert code == 1 and doc["verdict"] == "fail"
@@ -443,15 +446,16 @@ def test_a_line_over_a_gap_in_its_plane_is_not_judged_only_against_a_limit(tmp_p
                    "o")
     assert rc == code and doc["verdict"] == "not_judged"
     (ch,) = doc["channels"]
-    assert ch["accuracy"]["no_estimate_length_mm"] == pytest.approx(10.0, rel=DOC)
+    assert ch["accuracy"]["no_estimate_length_mm"] == pytest.approx(10.0, rel=DOC, abs=0.0)
     gap = [s for s in ch["legs"][0]["segments"] if s["z_ohm"] is None]
-    assert len(gap) == 1 and gap[0]["start_mm"] == pytest.approx(15.0) and gap[0]["accuracy"] == "no_estimate"
+    assert len(gap) == 1 and gap[0]["start_mm"] == pytest.approx(15.0, rel=REL, abs=0.0)
+    assert gap[0]["accuracy"] == "no_estimate"
     assert "no reference" in gap[0]["accuracy_reason"] and "no reference" in gap[0]["verdict_reason"]
     assert any("no reference" in w and "15" in w for w in doc["warnings"])
     if z0 is None:
         assert doc["not_judged"] == [] and "nothing is judged" in doc["verdict_note"]
     else:
-        assert [n["start_mm"] for n in doc["not_judged"]] == [pytest.approx(15.0)]
+        assert [n["start_mm"] for n in doc["not_judged"]] == [pytest.approx(15.0, rel=REL, abs=0.0)]
     kinds = [d["kind"] for d in ch["legs"][0]["discontinuities"]]
     assert "plane_split" in kinds
     assert not _unit_problems(doc), _unit_problems(doc)                # returns of the split
@@ -467,12 +471,13 @@ def test_short_stretches_are_listed_with_length_and_estimate_and_left_out_of_the
     assert max(s["estimate_pct"] for s in acc["short_stretches"]) > 0.5     # above the target: no matter
     total = (acc["within_target_length_mm"] + acc["electrically_short_length_mm"] + acc["short_length_mm"]
              + acc["above_target_length_mm"] + acc["no_estimate_length_mm"])
-    assert total == pytest.approx(acc["line_length_mm"], rel=DOC)
+    assert total == pytest.approx(acc["line_length_mm"], rel=DOC, abs=0.0)
     assert acc["short_length_mm"] + acc["above_target_length_mm"] + acc["no_estimate_length_mm"] == \
-        pytest.approx(acc["not_within_target_length_mm"], rel=DOC)
+        pytest.approx(acc["not_within_target_length_mm"], rel=DOC, abs=0.0)
     segs = [s for leg in ch["legs"] for s in leg["segments"]]
     within = sum(s["length_mm"] for s in segs if s["accuracy"] == "within")
-    assert within == pytest.approx(acc["within_target_length_mm"], rel=DOC)   # = accuracy() of the legs
+    assert within == pytest.approx(acc["within_target_length_mm"], rel=DOC,
+                                   abs=0.0)   # = accuracy() of the legs
     assert {s["verdict"] for s in segs if s["length_mm"] < SI.SHORT_STRETCH_MM} == {"short"}
     assert all(s["kind"] == "short" for s in acc["short_stretches"])
     assert {s["verdict"] for s in segs if s["length_mm"] >= SI.SHORT_STRETCH_MM} == {"pass"}
@@ -653,16 +658,16 @@ def test_t_branch_legs_tile_the_copper_once_and_routes_share_the_trunk(tmp_path)
     assert sorted(round(leg["track_length_mm"], 6) for leg in legs) == [15.0, 20.0, 30.0]
     line = sum(s["length_mm"] for leg in legs for s in leg["segments"])
     regions = sum(r["end_mm"] - r["start_mm"] for leg in legs for r in leg["regions"])
-    assert line + regions == pytest.approx(65.0, rel=DOC)          # the net's copper, once
-    assert ch["accuracy"]["line_length_mm"] == pytest.approx(line, rel=DOC)
+    assert line + regions == pytest.approx(65.0, rel=DOC, abs=0.0)          # the net's copper, once
+    assert ch["accuracy"]["line_length_mm"] == pytest.approx(line, rel=DOC, abs=0.0)
     routes = {r["receiver"]: r for r in ch["routes"]}
-    assert routes["U2.1"]["length_mm"] == pytest.approx(50.0, rel=DOC)
-    assert routes["U3.1"]["length_mm"] == pytest.approx(35.0, rel=DOC)
+    assert routes["U2.1"]["length_mm"] == pytest.approx(50.0, rel=DOC, abs=0.0)
+    assert routes["U3.1"]["length_mm"] == pytest.approx(35.0, rel=DOC, abs=0.0)
     assert routes["U2.1"]["legs"][0] == routes["U3.1"]["legs"][0]   # one trunk
     assert routes["U2.1"]["joints"] == [""]                         # a branch point, no part
     branches = [m for m in routes["U2.1"]["markers"] if m["kind"] == "branch"]
-    assert len(branches) == 1 and branches[0]["start_mm"] == pytest.approx(19.825)
-    assert branches[0]["end_mm"] == pytest.approx(20.175)
+    assert len(branches) == 1 and branches[0]["start_mm"] == pytest.approx(19.825, rel=REL, abs=0.0)
+    assert branches[0]["end_mm"] == pytest.approx(20.175, rel=REL, abs=0.0)
     assert not _unit_problems(doc), _unit_problems(doc)                # the branch's arms
 
 
@@ -674,7 +679,7 @@ def test_a_series_part_joins_two_legs_on_the_route(tmp_path):
     assert route["joints"] == ["R1"]
     part = [m for m in route["markers"] if m["kind"] == "series_part"]
     assert len(part) == 1 and part[0]["items"] == ["R1"] and part[0]["resistance_ohm"] == 33.0
-    assert part[0]["start_mm"] == pytest.approx(ch["legs"][0]["track_length_mm"], rel=DOC)
+    assert part[0]["start_mm"] == pytest.approx(ch["legs"][0]["track_length_mm"], rel=DOC, abs=0.0)
     assert ch["series_parts"][0]["nets"] == ["SIG_A", "SIG_B"]
 
 
@@ -1358,8 +1363,8 @@ def test_a_blocked_short_piece_holds_the_channel_not_judged_with_its_reason():
     assert h["start_mm"] == 20.0 and UNKNOWN in h["reason"]
     acc = SI.channel_accuracy(ch)
     assert [s["start_mm"] for s in acc["short_stretches"]] == [20.0875]
-    assert acc["no_estimate_length_mm"] == pytest.approx(0.0875, rel=1e-6)
-    assert acc["short_length_mm"] == pytest.approx(0.0875, rel=1e-6)
+    assert acc["no_estimate_length_mm"] == pytest.approx(0.0875, rel=1e-6, abs=0.0)
+    assert acc["short_length_mm"] == pytest.approx(0.0875, rel=1e-6, abs=0.0)
     assert SI.extraction_verdict([_chan(segs)])[0] == SI.NOT_JUDGED          # no limit: nothing judged
 
 

@@ -79,7 +79,7 @@ def test_r_dc_of_a_rectangle_is_rho_over_w_t():
     r = loss.r_dc_ohm_per_m(_section(_plane(), line), RHO)
     expected = RHO / (w * 1e-3 * t * 1e-3)
     print("R_dc rectangle (ohm/m):", r, "expected", expected)
-    assert r == pytest.approx(expected, rel=1e-9)
+    assert r == pytest.approx(expected, rel=1e-9, abs=0.0)
 
 
 def test_r_dc_of_an_etched_trapezoid_is_rho_over_its_area():
@@ -90,7 +90,7 @@ def test_r_dc_of_an_etched_trapezoid_is_rho_over_its_area():
     line = Conductor("signal", "signal", (shape,), "SIG")
     r = loss.r_dc_ohm_per_m(_section(_plane(), line), RHO)
     area_m2 = (w + (w - 2 * inset)) / 2 * t * 1e-6
-    assert r == pytest.approx(RHO / area_m2, rel=1e-9)
+    assert r == pytest.approx(RHO / area_m2, rel=1e-9, abs=0.0)
 
 
 def test_r_dc_takes_the_line_the_first_signal_conductor():
@@ -102,7 +102,7 @@ def test_r_dc_takes_the_line_the_first_signal_conductor():
     line = Conductor("signal", "signal", halves, "SIG")
     neighbour = Conductor("neighbour:N", "signal", (PolygonShape.rectangle(0.5, 1.5, 0.2, 0.2 + t),), "N")
     r = loss.r_dc_ohm_per_m(_section(_plane(), line, neighbour), RHO)
-    assert r == pytest.approx(RHO / (0.2e-3 * t * 1e-3), rel=1e-9)
+    assert r == pytest.approx(RHO / (0.2e-3 * t * 1e-3), rel=1e-9, abs=0.0)
 
 
 def test_r_dc_subtracts_holes():
@@ -111,7 +111,7 @@ def test_r_dc_subtracts_holes():
     hole = ((-0.1, 0.2), (0.1, 0.2), (0.1, 0.4), (-0.1, 0.4))
     line = Conductor("signal", "signal", (PolygonShape(outer, holes_mm=(hole,)),), "SIG")
     r = loss.r_dc_ohm_per_m(_section(_plane(), line), RHO)
-    assert r == pytest.approx(RHO / ((0.16 - 0.04) * 1e-6), rel=1e-9)
+    assert r == pytest.approx(RHO / ((0.16 - 0.04) * 1e-6), rel=1e-9, abs=0.0)
 
 
 @pytest.mark.parametrize("shapes", [
@@ -146,9 +146,9 @@ def test_knee_frequency_and_skin_depth_formulas():
     t_r_s is the 0-100 % ramp everywhere, loss.py converts explicitly; a linear ramp's 10-90 % time is 0.8
     of it), and delta = sqrt(rho / (pi f mu0)) (exact, 1e-12)."""
     assert loss.EDGE_10_90_PER_RAMP == 0.8
-    assert loss.knee_frequency_hz(1e-9) == pytest.approx(0.35 / 0.8e-9, rel=1e-12)
+    assert loss.knee_frequency_hz(1e-9) == pytest.approx(0.35 / 0.8e-9, rel=1e-12, abs=0.0)
     d = loss.skin_depth_m(RHO, 1e9)
-    assert d == pytest.approx(math.sqrt(RHO / (math.pi * 1e9 * mu_0)), rel=1e-12)
+    assert d == pytest.approx(math.sqrt(RHO / (math.pi * 1e9 * mu_0)), rel=1e-12, abs=0.0)
     for bad in (0.0, -1e-9, math.nan, math.inf):
         with pytest.raises(ValueError):
             loss.knee_frequency_hz(bad)
@@ -171,7 +171,7 @@ def test_slab_crossover_is_where_wheeler_stops_under_estimating():
     is under (u* - 1) R_dc."""
     u_star = loss.SLAB_CROSSOVER_U
     assert math.exp(-2 * u_star) == pytest.approx(math.sin(2 * u_star) + math.cos(2 * u_star), abs=1e-12)
-    assert float(_slab_ratio(u_star)) == pytest.approx(u_star, rel=1e-10)
+    assert float(_slab_ratio(u_star)) == pytest.approx(u_star, rel=1e-10, abs=0.0)
     u = np.linspace(0.01, 30.0, 300001)
     f = _slab_ratio(u)
     np.testing.assert_allclose(loss.slab_resistance_ratio(u), f, rtol=1e-12)
@@ -183,7 +183,7 @@ def test_slab_crossover_is_where_wheeler_stops_under_estimating():
     print("slab: u* =", u_star, "worst f/u - 1 above u*:", worst, "margin", loss.SLAB_MARGIN)
     assert worst <= loss.SLAB_MARGIN
     assert loss.SLAB_MARGIN < 0.005
-    assert loss.SKIN_MIN_THICKNESS_PER_DELTA == pytest.approx(2 * u_star, rel=1e-15)
+    assert loss.SKIN_MIN_THICKNESS_PER_DELTA == pytest.approx(2 * u_star, rel=1e-15, abs=0.0)
 
 
 # ---- the recession (geometry only) ---------------------------------------------------------------------
@@ -216,7 +216,7 @@ def test_recession_grows_holes_and_refuses_what_it_cannot_recede():
     rec = loss.receded(CrossSection((line, shield), (), DomainBox(-1, 1, -1, 1)), 0.01)
     (ring,) = rec.conductors[1].shapes
     assert shapely.Polygon(ring.exterior_mm, ring.holes_mm).area == pytest.approx(0.98 ** 2 - 0.62 ** 2,
-                                                                                    rel=1e-12)
+                                                                                    rel=1e-12, abs=0.0)
     seg = Conductor("GND", "reference", (SegmentShape((-1.0, -0.5), (1.0, -0.5)),))
     with pytest.raises(ValueError, match="zero-thickness"):
         loss.receded(CrossSection((line, seg), (), DomainBox(-1, 1, -1, 1)), 0.01)
@@ -265,8 +265,8 @@ def test_vacuum_surface_charge_accessor():
     q = s.charge_f_per_m[:, 0]
     by = np.bincount(s.owner, weights=q, minlength=3)
     c0 = r.c0_f_per_m[0, 0]
-    assert by[0] == pytest.approx(c0, rel=1e-9)
-    assert -by[1] == pytest.approx(r.c0_to_reference_f_per_m[0, 0], rel=1e-9)
+    assert by[0] == pytest.approx(c0, rel=1e-9, abs=0.0)
+    assert -by[1] == pytest.approx(r.c0_to_reference_f_per_m[0, 0], rel=1e-9, abs=0.0)
     assert abs(by[2] + r.c0_to_reference_f_per_m[0, 1]) <= 1e-9 * c0
     dual = np.bincount(s.owner, weights=s.dual_length_mm, minlength=3)
     np.testing.assert_allclose(dual, [_perimeter(A_MM), _perimeter(B_MM) + _perimeter(1.2), 12.0], rtol=1e-6)
@@ -328,14 +328,15 @@ def test_coax_skin_resistance_against_the_exact_value(coax):
           f"{abs(polygon - exact) / exact:.2e}); order observed {est.skin.observed_order}, used "
           f"{est.skin.order:.3g}; levels {est.skin.levels_per_m}")
     assert est.r_ac_estimated and est.r_ac_reliable
-    assert est.skin_depth_m == pytest.approx(delta, rel=1e-12)
-    assert est.surface_resistance_ohm == pytest.approx(rs, rel=1e-12)
+    assert est.skin_depth_m == pytest.approx(delta, rel=1e-12, abs=0.0)
+    assert est.surface_resistance_ohm == pytest.approx(rs, rel=1e-12, abs=0.0)
     assert err <= tol
     assert abs(est.r_ac_line_ohm_per_m - exact) > tol
-    assert est.r_ac_line_ohm_per_m + est.r_ac_return_ohm_per_m == pytest.approx(est.r_ac_ohm_per_m, rel=1e-12)
+    assert est.r_ac_line_ohm_per_m + est.r_ac_return_ohm_per_m == pytest.approx(est.r_ac_ohm_per_m,
+                                                                                rel=1e-12, abs=0.0)
     shares = {p.name: p.current_share for p in est.current_split}
-    assert shares["signal"] == pytest.approx(1.0, rel=1e-9)
-    assert shares["shield"] == pytest.approx(1.0, rel=1e-9)
+    assert shares["signal"] == pytest.approx(1.0, rel=1e-9, abs=0.0)
+    assert shares["shield"] == pytest.approx(1.0, rel=1e-9, abs=0.0)
     assert abs(shares[BOX_NAME]) <= 1e-9
 
 
@@ -348,8 +349,8 @@ def test_homogeneous_dielectric_attenuation_is_the_tem_formula(coax):
     f_k, est = coax
     expected = math.pi * f_k * math.sqrt(ER) * TAND / C0_M_PER_S
     print(f"alpha_d {est.alpha_d_np_per_m:.12g} Np/m, TEM formula {expected:.12g}")
-    assert est.alpha_d_np_per_m == pytest.approx(expected, rel=1e-9)
-    assert est.f_k_hz == pytest.approx(f_k, rel=1e-12)
+    assert est.alpha_d_np_per_m == pytest.approx(expected, rel=1e-9, abs=0.0)
+    assert est.f_k_hz == pytest.approx(f_k, rel=1e-12, abs=0.0)
 
 
 def _microstrip(t=0.035, tand=TAND) -> CrossSection:
@@ -374,19 +375,19 @@ def test_corner_order_of_the_copper():
     corner errs by ~ h^(theta/(2 pi - theta)): 1/3 for a rectangle (1e-12), the etched trapezoid's acute
     base corners lower, a regular n-gon's vertices (theta = pi - 2 pi/n) near 1; copper corners on the box
     wall are no corner of the field (excluded: the plane's four corners lie on the side walls)."""
-    assert loss.corner_order(_microstrip()) == pytest.approx(1 / 3, rel=1e-12)
+    assert loss.corner_order(_microstrip()) == pytest.approx(1 / 3, rel=1e-12, abs=0.0)
     inset, t = 0.0245 / 2, 0.035
     shape = PolygonShape.trapezoid(-0.15, 0.15, 0.2, 0.2 + t, inset_left_mm=inset, inset_right_mm=inset)
     etched = dataclasses.replace(_microstrip(), conductors=(
         _microstrip().conductors[0], Conductor("signal", "signal", (shape,), "SIG")))
     theta = math.atan2(t, inset)
-    assert loss.corner_order(etched) == pytest.approx(theta / (2 * math.pi - theta), rel=1e-12)
+    assert loss.corner_order(etched) == pytest.approx(theta / (2 * math.pi - theta), rel=1e-12, abs=0.0)
     n_theta = math.pi - 2 * math.pi / 720
     expected = n_theta / (2 * math.pi - n_theta)
-    assert loss.corner_order(_coax()) == pytest.approx(expected, rel=1e-9)
+    assert loss.corner_order(_coax()) == pytest.approx(expected, rel=1e-9, abs=0.0)
     wire = Conductor("signal", "signal", (PolygonShape(tuple((x, z + 0.5) for x, z in _ngon(0.1))),), "SIG")
     over_plane = dataclasses.replace(_microstrip(), conductors=(_microstrip().conductors[0], wire))
-    assert loss.corner_order(over_plane) == pytest.approx(expected, rel=1e-9)
+    assert loss.corner_order(over_plane) == pytest.approx(expected, rel=1e-9, abs=0.0)
 
 
 @needs_rust
@@ -397,21 +398,24 @@ def test_microstrip_estimate_is_consistent(microstrip):
     r_dc_ohm_per_m's; the assumptions name the model."""
     e = microstrip
     assert e.r_ac_estimated and e.r_ac_reliable
-    assert e.r_dc_ohm_per_m == pytest.approx(loss.r_dc_ohm_per_m(_microstrip(), RHO), rel=1e-12)
+    assert e.r_dc_ohm_per_m == pytest.approx(loss.r_dc_ohm_per_m(_microstrip(), RHO), rel=1e-12, abs=0.0)
     assert e.r_ac_ohm_per_m > e.r_dc_ohm_per_m > 0
     assert 0 < e.r_ac_error_ohm_per_m < e.r_ac_ohm_per_m
-    assert e.r_ac_ohm_per_m == pytest.approx(e.surface_resistance_ohm * e.skin.factor_per_m, rel=1e-12)
+    assert e.r_ac_ohm_per_m == pytest.approx(e.surface_resistance_ohm * e.skin.factor_per_m, rel=1e-12,
+                                             abs=0.0)
     k = 1 - e.extraction_error_pct / 100
     assert e.alpha_c_np_per_m == pytest.approx((e.r_ac_ohm_per_m - e.r_dc_ohm_per_m) / (2 * e.z0_ohm),
-                                               rel=1e-12)
+                                               rel=1e-12, abs=0.0)
     assert e.alpha_c_upper_np_per_m == pytest.approx(
-        (e.r_ac_ohm_per_m + e.r_ac_error_ohm_per_m - e.r_dc_ohm_per_m) / (2 * e.z0_ohm * k), rel=1e-12)
-    assert e.alpha_d_np_per_m == pytest.approx(math.pi * e.f_k_hz * e.c_tand_f_per_m * e.z0_ohm, rel=1e-12)
+        (e.r_ac_ohm_per_m + e.r_ac_error_ohm_per_m - e.r_dc_ohm_per_m) / (2 * e.z0_ohm * k), rel=1e-12,
+        abs=0.0)
+    assert e.alpha_d_np_per_m == pytest.approx(math.pi * e.f_k_hz * e.c_tand_f_per_m * e.z0_ohm, rel=1e-12,
+                                               abs=0.0)
     assert e.alpha_d_upper_np_per_m == pytest.approx(
-        e.alpha_d_np_per_m * (1 + 2 * e.extraction_error_pct / 100), rel=1e-12)
-    assert e.alpha_u_np_per_m == pytest.approx(e.alpha_c_np_per_m + e.alpha_d_np_per_m, rel=1e-12)
+        e.alpha_d_np_per_m * (1 + 2 * e.extraction_error_pct / 100), rel=1e-12, abs=0.0)
+    assert e.alpha_u_np_per_m == pytest.approx(e.alpha_c_np_per_m + e.alpha_d_np_per_m, rel=1e-12, abs=0.0)
     assert e.alpha_u_upper_np_per_m == pytest.approx(e.alpha_c_upper_np_per_m + e.alpha_d_upper_np_per_m,
-                                                     rel=1e-12)
+                                                     rel=1e-12, abs=0.0)
     assert 0 < e.effective_loss_tangent < TAND
     assert e.wheeler_r_ohm_per_m is None and e.wheeler_error_ohm_per_m is None
     text = " ".join(e.assumptions)
@@ -440,9 +444,9 @@ def test_microstrip_skin_error_at_1_ns_and_0p3_ns(microstrip):
               f"levels {e.skin.levels_per_m}")
         assert e.r_ac_estimated and e.r_ac_reliable
         assert e.r_ac_error_ohm_per_m < 0.10 * e.r_ac_ohm_per_m
-    assert fast.r_ac_ohm_per_m / slow.r_ac_ohm_per_m == pytest.approx(math.sqrt(1 / 0.3), rel=1e-12)
+    assert fast.r_ac_ohm_per_m / slow.r_ac_ohm_per_m == pytest.approx(math.sqrt(1 / 0.3), rel=1e-12, abs=0.0)
     assert fast.r_ac_error_ohm_per_m / fast.r_ac_ohm_per_m == pytest.approx(
-        slow.r_ac_error_ohm_per_m / slow.r_ac_ohm_per_m, rel=1e-12)
+        slow.r_ac_error_ohm_per_m / slow.r_ac_ohm_per_m, rel=1e-12, abs=0.0)
 
 
 @needs_rust
@@ -455,12 +459,12 @@ def test_current_split_of_the_microstrip(microstrip):
     e = microstrip
     parts = {p.name: p for p in e.current_split}
     assert list(parts) == ["signal", "reference:GND", BOX_NAME]
-    assert parts["signal"].current_share == pytest.approx(1.0, rel=1e-9)
+    assert parts["signal"].current_share == pytest.approx(1.0, rel=1e-9, abs=0.0)
     returned = parts["reference:GND"].current_share + parts[BOX_NAME].current_share
-    assert returned == pytest.approx(1.0, rel=1e-9)
+    assert returned == pytest.approx(1.0, rel=1e-9, abs=0.0)
     assert 0 < parts[BOX_NAME].current_share < 0.5
-    assert sum(p.r_ohm_per_m for p in parts.values()) == pytest.approx(e.r_ac_ohm_per_m, rel=1e-12)
-    assert parts["signal"].r_ohm_per_m == pytest.approx(e.r_ac_line_ohm_per_m, rel=1e-12)
+    assert sum(p.r_ohm_per_m for p in parts.values()) == pytest.approx(e.r_ac_ohm_per_m, rel=1e-12, abs=0.0)
+    assert parts["signal"].r_ohm_per_m == pytest.approx(e.r_ac_line_ohm_per_m, rel=1e-12, abs=0.0)
     print("current split:", [(p.name, round(p.current_share, 4), round(p.r_ohm_per_m, 4))
                              for p in e.current_split])
 
@@ -548,7 +552,7 @@ def test_unreliable_levels_mark_the_skin_estimate_unreliable():
     used) and a warning says the upper end is used."""
     e = loss.loss_estimate(_microstrip(), STACKUP, t_r_s=T_R, temp_c=20.0, control=ErrorControl(levels=2))
     assert e.r_ac_estimated and e.r_ac_reliable is False
-    assert e.skin.order_source == "declared" and e.skin.order == pytest.approx(1 / 3, rel=1e-12)
+    assert e.skin.order_source == "declared" and e.skin.order == pytest.approx(1 / 3, rel=1e-12, abs=0.0)
     assert any("not reliable" in w for w in e.warnings)
     # the queued 2.8 item: an unreliable estimate makes the channel's warning conservative (it warns, with
     # the reason), however small A_u's upper end is
@@ -620,14 +624,14 @@ def test_the_skin_rule_reads_no_observed_order():
     k_c, k_2 = 1.0 / (2.0 ** p_c - 1.0), 1.0 / 3.0
     monotone = loss._richardson_scalar([2635.0, 2610.0, 2600.0], declared=p_c)
     oscillating = loss._richardson_scalar([2585.0, 2610.0, 2600.0], declared=p_c)
-    assert monotone[1] == pytest.approx(math.log2(2.5), rel=1e-12) and oscillating[1] is None
+    assert monotone[1] == pytest.approx(math.log2(2.5), rel=1e-12, abs=0.0) and oscillating[1] is None
     for a, b in zip(monotone[:1] + monotone[2:], oscillating[:1] + oscillating[2:]):
-        assert a == pytest.approx(b, rel=1e-12) if isinstance(a, float) else a == b
+        assert a == pytest.approx(b, rel=1e-12, abs=0.0) if isinstance(a, float) else a == b
     s, _, corr, floor, spread, reasons, warnings = monotone
-    assert s == pytest.approx(2600.0 - 10.0 * k_c, rel=1e-12)
-    assert corr == pytest.approx(100.0 * 10.0 * k_c / s, rel=1e-12)
-    assert floor == pytest.approx(100.0 * 25.0 / 2610.0, rel=1e-12)
-    assert spread == pytest.approx(100.0 * 10.0 * (k_c - k_2) / s, rel=1e-12)
+    assert s == pytest.approx(2600.0 - 10.0 * k_c, rel=1e-12, abs=0.0)
+    assert corr == pytest.approx(100.0 * 10.0 * k_c / s, rel=1e-12, abs=0.0)
+    assert floor == pytest.approx(100.0 * 25.0 / 2610.0, rel=1e-12, abs=0.0)
+    assert spread == pytest.approx(100.0 * 10.0 * (k_c - k_2) / s, rel=1e-12, abs=0.0)
     assert reasons == [] and warnings == []
     # the spread at 10 % of S: d (k_c - k_2) / (v - d k_c) = 0.1 for d = 0.1 v / (k_c - k_2 + 0.1 k_c)
     edge = 0.1 * 2600.0 / (k_c - k_2 + 0.1 * k_c)
@@ -671,11 +675,12 @@ def test_estimate_with_a_neighbour_and_a_solder_mask():
           f"tan_d,eff {e.effective_loss_tangent:.4g}; split {e.current_split}")
     assert e.r_ac_estimated and e.r_ac_ohm_per_m > e.r_dc_ohm_per_m
     assert 0 < e.effective_loss_tangent < TAND
-    assert e.alpha_d_np_per_m == pytest.approx(math.pi * e.f_k_hz * e.c_tand_f_per_m * e.z0_ohm, rel=1e-12)
-    assert e.r_dc_ohm_per_m == pytest.approx(loss.r_dc_ohm_per_m(base, RHO), rel=1e-12)
+    assert e.alpha_d_np_per_m == pytest.approx(math.pi * e.f_k_hz * e.c_tand_f_per_m * e.z0_ohm, rel=1e-12,
+                                               abs=0.0)
+    assert e.r_dc_ohm_per_m == pytest.approx(loss.r_dc_ohm_per_m(base, RHO), rel=1e-12, abs=0.0)
     (n,) = [p for p in e.current_split if p.name == "neighbour:N"]
     assert abs(n.current_share) <= 1e-9 and n.r_ohm_per_m > 0
-    assert sum(p.r_ohm_per_m for p in e.current_split) == pytest.approx(e.r_ac_ohm_per_m, rel=1e-12)
+    assert sum(p.r_ohm_per_m for p in e.current_split) == pytest.approx(e.r_ac_ohm_per_m, rel=1e-12, abs=0.0)
 
 
 def _cut() -> Cut:
@@ -706,7 +711,7 @@ def test_estimate_from_the_cut_extraction_solves_nothing(monkeypatch):
     got = loss.loss_estimate(section, STACKUP, t_r_s=T_R, temp_c=20.0, extraction=cut_ext)
     for k in ("r_ac_ohm_per_m", "r_ac_error_ohm_per_m", "z0_ohm", "alpha_c_upper_np_per_m",
               "alpha_d_upper_np_per_m", "alpha_u_np_per_m"):
-        assert getattr(got, k) == pytest.approx(getattr(ref, k), rel=1e-12), k
+        assert getattr(got, k) == pytest.approx(getattr(ref, k), rel=1e-12, abs=0.0), k
     assert got.skin == ref.skin
     stale = {k: v for k, v in cut_ext.to_json().items() if k != "skin"}
     with pytest.raises(KeyError):
@@ -769,13 +774,13 @@ def test_channel_sums_the_exponents(microstrip):
     res = loss.channel_loss([microstrip, other], [30.0, 12.5], waveform_error_pct_of_swing=1.0)
     x = microstrip.alpha_u_np_per_m * 0.030 + other.alpha_u_np_per_m * 0.0125
     xu = microstrip.alpha_u_upper_np_per_m * 0.030 + other.alpha_u_upper_np_per_m * 0.0125
-    assert res.lost_pct == pytest.approx(100 * (1 - math.exp(-x)), rel=1e-12)
-    assert res.lost_upper_pct == pytest.approx(100 * (1 - math.exp(-xu)), rel=1e-12)
+    assert res.lost_pct == pytest.approx(100 * (1 - math.exp(-x)), rel=1e-12, abs=0.0)
+    assert res.lost_upper_pct == pytest.approx(100 * (1 - math.exp(-xu)), rel=1e-12, abs=0.0)
     xd = microstrip.alpha_d_np_per_m * 0.030 + other.alpha_d_np_per_m * 0.0125
-    assert res.dielectric_lost_pct == pytest.approx(100 * (1 - math.exp(-xd)), rel=1e-12)
+    assert res.dielectric_lost_pct == pytest.approx(100 * (1 - math.exp(-xd)), rel=1e-12, abs=0.0)
     xdu = microstrip.alpha_d_upper_np_per_m * 0.030 + other.alpha_d_upper_np_per_m * 0.0125
-    assert res.dielectric_lost_upper_pct == pytest.approx(100 * (1 - math.exp(-xdu)), rel=1e-12)
-    assert res.length_mm == pytest.approx(42.5, rel=1e-15)
+    assert res.dielectric_lost_upper_pct == pytest.approx(100 * (1 - math.exp(-xdu)), rel=1e-12, abs=0.0)
+    assert res.length_mm == pytest.approx(42.5, rel=1e-15, abs=0.0)
 
 
 @needs_rust
@@ -799,8 +804,8 @@ def test_channel_refuses_bad_input(microstrip):
 def test_the_knee_comes_from_the_0_100_ramp(microstrip):
     """Ruling E-M10 = V-M11: loss_estimate's t_r_s is the 0-100 % ramp (the builder's and the extractor's
     t_r_s); f_k = 0.35 / (0.8 t_r), the 10-90 % edge given back, and the conversion stated."""
-    assert microstrip.f_k_hz == pytest.approx(0.35 / (0.8 * T_R), rel=1e-12)
-    assert microstrip.edge_10_90_s == pytest.approx(0.8 * T_R, rel=1e-12)
+    assert microstrip.f_k_hz == pytest.approx(0.35 / (0.8 * T_R), rel=1e-12, abs=0.0)
+    assert microstrip.edge_10_90_s == pytest.approx(0.8 * T_R, rel=1e-12, abs=0.0)
     assert any("0-100 %" in a and "0.8" in a for a in microstrip.assumptions)
 
 

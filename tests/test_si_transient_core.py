@@ -41,6 +41,9 @@ from coppernicus.engine.si.circuit import (
 )
 from coppernicus.engine.solve import Cancelled
 
+EXACT = 1e-9        # GC9: exact-by-construction identities (the same arithmetic, a stored or parsed
+                    # value, a sum of exact inputs): 1e-9 relative, no absolute floor
+
 
 def observed_orders(errors):
     """log2 of successive error ratios for runs whose step halves each time."""
@@ -478,7 +481,8 @@ def test_step_rounding_just_below_a_grid_time_is_taken_there():
     c = Circuit(nodes=["a"], elements=[VoltageSource("V1", "a", "0", Step(0.25, 1.0, t0_s=t0)),
                                       Resistor("R1", "a", "0", 10.0)], probes=["a"])
     v = tr.simulate(c, step_s=h, stop_s=3502 * h).node_voltages_v["a"]
-    assert v[3500] == pytest.approx(0.25, rel=1e-9) and v[3501] == pytest.approx(1.0, rel=1e-9)
+    assert v[3500] == pytest.approx(0.25, rel=1e-9, abs=0.0) and v[3501] == pytest.approx(1.0, rel=1e-9,
+                                                                                          abs=0.0)
 
 
 def rc_with_input(wave, h, stop):
@@ -679,7 +683,7 @@ def test_waveforms_through_a_resistive_divider():
                                [0, 0.5, 0.25, -0.5], rtol=1e-9, atol=1e-9)
     assert pulse.jumps_s(9e-9) == [] and pwl.jumps_s(9e-9) == []      # finite edges: no value jump
     ideal = Pulse(0.0, 2.0, delay_s=1e-9, rise_s=0.0, fall_s=0.0, width_s=1e-9, period_s=4e-9)
-    assert ideal.jumps_s(9e-9) == pytest.approx([1e-9, 2e-9, 5e-9, 6e-9])
+    assert ideal.jumps_s(9e-9) == pytest.approx([1e-9, 2e-9, 5e-9, 6e-9], rel=EXACT, abs=0.0)
     # source current of the pulse source: −v/(R1 + R2), SPICE sign
     np.testing.assert_allclose(res.source_currents_a["VP"], -pulse.at(t) / 400.0, rtol=1e-9,
                                atol=1e-9 * 2.0 / 400.0)
