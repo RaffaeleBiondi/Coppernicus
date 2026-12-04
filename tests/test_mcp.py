@@ -20,7 +20,7 @@ TOOLS = {"open_board", "list_nets", "net_parts", "solve_rail", "get_problems", "
          "board_fields", "read_project", "write_project", "propose_fields", "copper_step",
          "compare_revisions", "solve_ac", "solve_noise", "solve_tolerance",
          "si_ibis_import", "si_ibis_list", "si_ibis_inspect", "si_propose_channel", "si_extract", "si_solve",
-         "si_export_spice"}
+         "si_export_spice", "si_sweep"}
 
 
 def run_with_client(tmp_path, scenario):

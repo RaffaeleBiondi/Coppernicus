@@ -111,6 +111,9 @@ UNITLESS = {"index", "depth", "leg", "next_kb", "eps_eff", "eps_r", "eps_r_fring
             "distinct_cuts", "legs", "sections", "cuts", "cached_cuts", "cuts_to_solve", "segments",
             "channels", "routes", "covered_fraction", "end_node", "node", "kb_limit", "max_window_factor",
             "max_subdivision_depth", "variation_share", "window_capped_sections"}
+# Task 3.6: a material range's assumed εr or loss tangent and its range's ends (ratios, no unit)
+UNITLESS |= {"epsilon_r", "epsilon_r_low", "epsilon_r_high", "loss_tangent", "loss_tangent_low",
+             "loss_tangent_high"}
 
 
 def _unit_problems(doc, path="$"):

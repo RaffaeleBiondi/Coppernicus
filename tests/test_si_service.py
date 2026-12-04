@@ -453,11 +453,15 @@ def test_an_ibis_driver_whose_file_is_not_in_the_library_is_not_judged(tmp_path)
     assert "coppernicus si ibis import" in ch["error"]["hint"]
 
 
-def test_a_sweep_is_refused_until_task_3_6(tmp_path):
-    path = _project(tmp_path, [_line_channel()])
+def test_a_sweep_runs_the_project_s_kinds(tmp_path):
+    """Task 3.6 (tests/test_si_sweep.py): solve_si(sweep=...) is the sweep's document; its values come from
+    the project (a mapping of values is refused: name the kinds)."""
+    ch = _line_channel()
+    path = _project(tmp_path, [dict(ch, sweep={"c_load_f": [1e-12]})])
     with pytest.raises(ServiceError) as e:
         _solve(path, sweep={"series_r_ohm": {"R1": [22.0]}})
     assert e.value.code == "invalid_input" and "sweep" in e.value.message
+    assert _solve(path, sweep=True)["kind"] == "si_sweep"
 
 
 def test_an_unknown_channel_is_an_error(tmp_path):

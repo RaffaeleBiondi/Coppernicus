@@ -1103,6 +1103,58 @@ def test_stackup_variants_are_named_override_sets():
     assert "must be a list" in _error({"stackup_variants": {"name": "v"}})
 
 
+VARIANT_THICKNESS = {"stackup_variants": [
+    {"name": "thin", "dielectrics": [{"between": ["F.Cu", "In1.Cu"], "thickness_mm": 0.15}]},
+    {"name": "heavy", "copper": {"thickness_mm": {"F.Cu": 0.07, "B.Cu": 0.07}}},
+    {"name": "etched", "copper": {"etch": {"top_width_reduction_mm_per_mm": 0.7}}},
+    {"name": "all", "dielectrics": [{"between": ["F.Cu", "In1.Cu"], "epsilon_r": 4.0, "thickness_mm": 0.18}],
+     "copper": {"resistivity_ohm_m": 1.8e-8, "thickness_mm": {"F.Cu": 0.05}}}]}
+
+
+def test_a_stackup_variant_takes_thicknesses_and_an_etch_alone(tmp_path):
+    """Task 3.6 (4.1's proposed keys, the Step D fix V carry): a variant's dielectric takes
+    ``thickness_mm`` (its new total) and its copper ``thickness_mm: {layer: mm}``; a thickness alone or an
+    etch alone is an override; strict keys; the round trip keeps them; save writes them."""
+    v = _loaded(VARIANT_THICKNESS).stackup_variants
+    assert [x.name for x in v] == ["thin", "heavy", "etched", "all"]
+    m = [x.materials for x in v]
+    assert m[0].dielectrics[0].thickness_mm == 0.15 and m[0].dielectrics[0].epsilon_r is None
+    assert m[1].copper.thickness_mm == {"F.Cu": 0.07, "B.Cu": 0.07}
+    assert m[2].copper.etch_top_width_reduction_mm_per_mm == 0.7 and not m[2].copper.thickness_mm
+    assert m[3].dielectrics[0].thickness_mm == 0.18 and m[3].copper.thickness_mm == {"F.Cu": 0.05}
+    path = tmp_path / "p.coppernicus.yml"
+    Project.from_dict({"board": "b.kicad_pcb", "si": VARIANT_THICKNESS}, path).save(path)
+    assert Project.load(path).si.stackup_variants == v
+    assert yaml.safe_load(path.read_text())["si"] == VARIANT_THICKNESS
+
+
+@pytest.mark.parametrize("block, words", [
+    ({"materials": {"copper": {"thickness_mm": {"F.Cu": 0.07}}}}, "unknown copper key thickness_mm"),
+    ({"materials": {"dielectrics": [{"between": ["F.Cu", "In1.Cu"], "thickness_mm": 0.1}]}},
+     "unknown dielectric key thickness_mm"),
+    ({"stackup_variants": [{"name": "v", "thickness_mm": 0.1}]}, "unknown stackup variant key thickness_mm"),
+    ({"stackup_variants": [{"name": "v", "copper": {"thickness_mm": 0.07}}]}, "maps copper layer names"),
+    ({"stackup_variants": [{"name": "v", "copper": {"thickness_mm": {}}}]}, "maps copper layer names"),
+    ({"stackup_variants": [{"name": "v", "copper": {"thickness_mm": {"F.Cu": 0}}}]}, "above 0"),
+    ({"stackup_variants": [{"name": "v", "copper": {"thickness_mm": {"F.Cu": "1oz"}}}]}, "F.Cu"),
+    ({"stackup_variants": [{"name": "v", "dielectrics": [{"between": ["F.Cu", "In1.Cu"],
+                                                           "thickness_mm": -0.1}]}]}, "above 0"),
+    ({"stackup_variants": [{"name": "v", "dielectrics": [{"between": ["F.Cu", "In1.Cu"]}]}]},
+     "epsilon_r or loss_tangent or thickness_mm"),
+])
+def test_the_variant_thicknesses_are_checked_and_only_a_variant_takes_them(block, words):
+    """``si.materials`` never takes a thickness (a thickness what-if re-stacks the board: a variant)."""
+    assert words in _error(block)
+
+
+def test_save_never_writes_a_thickness_into_si_materials(tmp_path):
+    """Save never writes what load refuses: a thickness set on ``si.materials`` is refused at save."""
+    si = SiProject(materials=SiMaterials(copper=SiCopper(thickness_mm={"F.Cu": 0.07})))
+    with pytest.raises(ProjectError, match="thickness_mm"):
+        Project(si=si).save(tmp_path / "p.coppernicus.yml")
+    assert not (tmp_path / "p.coppernicus.yml").exists()
+
+
 @pytest.mark.parametrize("options, words", [
     ({"timestep_factor": 2}, "at most 1"),
     ({"timestep_factor": 1.0001}, "can only tighten"),

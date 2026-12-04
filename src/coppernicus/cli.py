@@ -29,6 +29,9 @@
     coppernicus si export PROJECT --spice PATH [--channel NAME] [--corner NAME] [--workers N]
                               [--confirm-large] [--json] [-v]
                                                 a channel's circuit as an ngspice netlist
+    coppernicus si sweep PROJECT [--channel NAME] [--kind KIND ...] [--out DIR] [--workers N] [--json]
+                             [--html [PATH]] [--csv PATH] [--confirm-large] [-v]
+                                                a channel solved per sweep value, compared
 
 ``solve``, ``ac``, ``noise`` and ``tolerance`` take ``--mesher NAME``: ``rust`` (the default,
 Coppernicus's coppermesh) or ``triangle`` (KiPI's own meshing). It wins over the project's
@@ -70,7 +73,18 @@ The time step's accuracy is reported, never a fail. It writes ``<project>_si_sol
 channel's built circuit (``--channel``, needed when the project has several; ``--corner``, default
 nominal) as an ngspice netlist at its accepted step (Task 2.7): element lines, ``.tran`` and ``.end``
 only, never ``.control``, ``shell`` or ``.include``; Coppernicus never runs it. Exit 0, or 2 on an
-error (a path not ending in .cir, .sp or .spice, a blocked channel...).
+error (a path not ending in .cir, .sp or .spice, a blocked channel...). ``si sweep`` solves one
+channel (``--channel``, needed when the project has several) once per sweep value (Task 3.6, D9):
+the nominal channel, then each kind the project defines for it (or each ``--kind``: ``corners``,
+``series_r_ohm``, ``buffers``, ``c_load_f``, ``stackup_variants``), one kind at a time, each run of a
+channel with an IBIS end over its corners (``corners``, the default kind of such a channel, adds no
+run: the nominal compared across its corners); its estimate is the sum of the runs (beyond
+this machine's memory or the run budget's steps it needs ``--confirm-large``). Exit codes as ``si
+solve``'s over every run (a run that failed is 2, the others kept; 3 when the channel's IBIS model
+file is not in the IBIS library: nothing is swept); it writes
+``<project>_<channel>_si_sweep.json`` (the document ``--json`` prints), the comparison CSV, every run's
+waveforms and one overlay PNG per kind; ``--csv`` the verdict table with a run column, ``--html`` the
+offline report.
 
 ``si ibis import FILE [--json]`` copies a .ibs (with the .pkg its [Package Model] names) or a .pkg
 file into the user's IBIS library after reading it; ``si ibis list [--library] [--json]`` shows the
@@ -951,6 +965,53 @@ def _cmd_si_solve(args) -> int:
     return _exit_for_si(doc)
 
 
+def _cmd_si_sweep(args) -> int:
+    """``si sweep PROJECT``: one channel solved per sweep value (``coppernicus.service.si_sweep``); the
+    document, comparison CSV, waveforms and overlays in ``--out`` (default: results/ next to the project);
+    ``--csv`` the verdict table, ``--html`` the offline report. Exit codes: module docstring."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as service
+    from coppernicus.signal_integrity import sweep_text, write_sweep_verdict_csv
+    for opt, value, suffixes in (("--csv", args.csv, (".csv",)), ("--html", args.html, (".html", ".htm"))):
+        if value and Path(value).suffix.lower() not in suffixes:   # never the board or the project (S M10)
+            return _fail(args, "invalid_input", f"{Path(value).name}: {opt} writes only a file named "
+                         + " or ".join("*" + x for x in suffixes) + " (checked before the sweep)",
+                         f"give a path ending in {suffixes[0]}")
+    stream = sys.stderr if args.json else sys.stdout
+    out_dir = Path(args.out) if args.out else Path(args.project).resolve().parent / "results"
+    progress = (lambda m: print(f"    … {m}", file=stream, flush=True)) if args.verbose else None
+
+    def said(name, estimate):
+        print(f"Estimate: {estimate['text']}", file=stream, flush=True)
+    try:
+        doc = service.solve_si(args.project, channel=args.channel, sweep=args.kind or True,
+                               confirm_large=args.confirm_large, out_dir=out_dir, workers=args.workers,
+                               progress=progress, said=said)
+        if args.csv:
+            doc["csv_file"] = write_sweep_verdict_csv(doc, args.csv).resolve().as_posix()
+        if args.html is not None:
+            from coppernicus.report import write_si_sweep_report
+            summary = Path(doc["summary_file"])
+            html_path = Path(args.html) if args.html else summary.with_name(summary.stem + "_report.html")
+            doc["report_file"] = write_si_sweep_report(doc, html_path, project=doc["project"],
+                                                       board_name=doc.get("board", "")).resolve().as_posix()
+    except ServiceError as e:
+        code = _fail(args, e.code, e.message, e.hint)
+        return EXIT_NOT_JUDGED if e.code == "si_ibis_not_in_library" else code     # as si solve (3.3)
+    except OSError as e:
+        return _fail(args, "invalid_input", f"cannot write the report: {e.strerror or e}",
+                     "choose another --csv / --html path")
+    if args.json:
+        _print_json(doc)
+    else:
+        print("\n".join(sweep_text(doc)))
+        print(f"Summary: {doc['summary_file']}")
+        for key, label in (("csv_file", "Verdicts"), ("report_file", "Report")):
+            if key in doc:
+                print(f"{label}: {doc[key]}")
+    return _exit_for_si(doc)
+
+
 def _cmd_si_export(args) -> int:
     """``si export PROJECT --spice PATH``: :func:`coppernicus.service.si.si_export_spice`."""
     from coppernicus.service import ServiceError
@@ -1399,6 +1460,31 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")
     q.set_defaults(func=_cmd_si_export)
+    q = si.add_parser("sweep", help="one SI channel solved per sweep value (IBIS corners, series R, driver "
+                                    "buffers, receiver C load, stackup variants), one kind at a time around "
+                                    "the nominal, and compared",
+                      epilog=SI_SOLVE_EXIT_CODES)
+    q.add_argument("project")
+    q.add_argument("--channel", metavar="NAME", help="the channel (needed when the project has several)")
+    q.add_argument("--kind", action="append", metavar="KIND",
+                   help="a kind to sweep: corners, series_r_ohm, buffers, c_load_f or stackup_variants "
+                        "(default: every kind the project defines for the channel; corners for a channel "
+                        "with an IBIS end)")
+    q.add_argument("--out",
+                   help="folder for the CSVs, PNGs and summary (default: results/ next to the project)")
+    q.add_argument("--csv", metavar="PATH",
+                   help="also write the verdict table (one row per item and run; a .csv file)")
+    q.add_argument("--html", nargs="?", const="", default=None, metavar="PATH",
+                   help="also write an offline HTML report (a .html or .htm file; default path: "
+                        "<out>/<project>_<channel>_si_sweep_report.html)")
+    q.add_argument("--confirm-large", action="store_true",
+                   help="solve even when the sweep's estimate exceeds this machine's memory or the run "
+                        "budget's steps")
+    q.add_argument("--workers", type=int, metavar="N", help="processes for the cuts to solve")
+    q.add_argument("-v", "--verbose", action="store_true", help="show each run and stage")
+    q.add_argument("--json", action="store_true",
+                   help="print the JSON document on stdout (for scripts and agents)")
+    q.set_defaults(func=_cmd_si_sweep)
     return ap
 
 
