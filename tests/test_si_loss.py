@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import re
 
 import numpy as np
 import pytest
@@ -43,11 +44,13 @@ from coppernicus.engine.si.xsection import (
     CrossSection,
     DielectricBand,
     DomainBox,
+    MeshSettings,
     PolygonShape,
     SegmentShape,
+    resolved,
     solve,
 )
-from coppernicus.engine.si.xsection_accuracy import ErrorControl
+from coppernicus.engine.si.xsection_accuracy import ErrorControl, extract
 
 needs_rust = pytest.mark.skipif("rust" not in meshing.available(),
                                 reason="the rust mesher (coppermesh, tools/mesher_rs) is not built here")
@@ -553,6 +556,104 @@ def test_unreliable_levels_mark_the_skin_estimate_unreliable():
     ch = loss.channel_loss([e], [1.0], waveform_error_pct_of_swing=1.0)
     assert ch.lost_upper_pct < 1.0 and ch.warn and ch.unreliable == (0,)
     assert any("not reliable on section(s) [0]" in w and "two mesh levels" in w for w in ch.warnings)
+
+
+def _example_line_cut(mirrored: bool) -> CrossSection:
+    """The SI example's line cut (examples/si, channels LINE and CLK, as the extractor builds it at the
+    lossrobust fix): a 0.35 x 0.035 mm line on F.Cu over the GND plane on In1.Cu, three bands of eps_r 4.5,
+    both masks, the box +-6 mm; the plane ends 1 mm inside the window on one side, so the cut seen from
+    either end of the path gives two mirror images (``mirrored``), the same physics on two meshes."""
+    lo, hi = (-6.0, 5.0) if mirrored else (-5.0, 6.0)
+    line = Conductor("signal", "signal", (PolygonShape.rectangle(-0.175, 0.175, 0.705, 0.74),), "SIG")
+    plane = Conductor("reference:GND", "reference", (PolygonShape.rectangle(lo, hi, 0.47, 0.505),), "GND")
+    bands = (DielectricBand(0.035, 0.2525, 4.5, 0.02, "dielectric 3"),
+             DielectricBand(0.2525, 0.4875, 4.5, 0.02, "dielectric 2"),
+             DielectricBand(0.4875, 0.705, 4.5, 0.02, "dielectric 1"))
+    coats = (ConformalCoat(0.705, "top", 0.01, 4.3, 0.0, "F.Mask"),
+             ConformalCoat(0.035, "bottom", 0.01, 4.3, 0.0, "B.Mask"))
+    return CrossSection((line, plane), bands, DomainBox(-6.0, 6.0, -5.965, 6.74), coats)
+
+
+def _masked(warnings) -> tuple:
+    """The warnings with every number replaced: what each says, not the values it quotes."""
+    return tuple(sorted(re.sub(r"\d+(\.\d+)?(e[-+]?\d+)?", "#", w) for w in warnings))
+
+
+@needs_rust
+def test_the_skin_verdict_does_not_follow_the_mesh_noise():
+    """lossrobust gate: S = sum(q^2/l)/Q^2 carries a re-meshing noise of the size of its level changes (a
+    few 0.1 %, measured on this cut), so its observed order is noise (0.03 with the size field 0.3 % finer,
+    0.74 at the default, above 4 on the mirror image). The verdict must not follow it: on the
+    example's line cut, both mirror images, the whole size field scaled by 1 -0.3 %, 1 and 1 +0.3 %
+    (MeshSettings.refined, the extractor's knob), the reliable flag, the reasons and the warnings (their
+    numbers masked) are the same on all six meshes; set equality, exact. The intervals S (1 +- error) of
+    the six overlap (a stable rule must stay honest: each mesh's estimate covers what the others find).
+    Before the fix the reasons differed (the order "below the floor" on one mesh, "clipped" on the other
+    image, none on a third)."""
+    runs = []
+    for mirrored in (False, True):
+        section = _example_line_cut(mirrored)
+        base = resolved(section, MeshSettings())
+        for pct in (-0.3, 0.0, 0.3):
+            ex = extract(section, base.refined(1.0 / (1.0 + pct / 100.0)), None)
+            runs.append((mirrored, pct, loss.skin_factor(section, ex)))
+    for mirrored, pct, s in runs:
+        print(f"mirrored {mirrored}, h {pct:+.1f} %: S {s.factor_per_m:.5g} 1/m +- {s.error_pct:.3g} %, "
+              f"levels {s.levels_per_m}, observed order {s.observed_order}, reliable {s.reliable}, "
+              f"warnings {list(s.warnings)}")
+    assert len({s.reliable for *_, s in runs}) == 1
+    assert len({_masked(s.warnings) for *_, s in runs}) == 1
+    assert len({s.reasons for *_, s in runs}) == 1
+    low = max(s.factor_per_m * (1.0 - s.error_pct / 100.0) for *_, s in runs)
+    high = min(s.factor_per_m * (1.0 + s.error_pct / 100.0) for *_, s in runs)
+    assert low <= high
+
+
+def test_the_skin_rule_reads_no_observed_order():
+    """lossrobust: S's value, error and verdict do not depend on the observed order (module docstring).
+    Two level triples share the finest pair and |S_4h - S_2h|, one monotone and convergent (observed order
+    log2 2.5), one not (no order): the same S = S_h + (S_h - S_2h)/(2^p_c - 1), correction, level floor,
+    order spread and reasons, exactly (1e-12: the same arithmetic), only observed_order differs. The
+    spread |S(2) - S(p_c)| / S decides at ORDER_SPREAD_MAX_SHARE (10 %) on either side; two levels and
+    identical levels are not reliable. Values as the closed forms (1e-12, the same expressions)."""
+    p_c = 1.0 / 3.0
+    k_c, k_2 = 1.0 / (2.0 ** p_c - 1.0), 1.0 / 3.0
+    monotone = loss._richardson_scalar([2635.0, 2610.0, 2600.0], declared=p_c)
+    oscillating = loss._richardson_scalar([2585.0, 2610.0, 2600.0], declared=p_c)
+    assert monotone[1] == pytest.approx(math.log2(2.5), rel=1e-12) and oscillating[1] is None
+    for a, b in zip(monotone[:1] + monotone[2:], oscillating[:1] + oscillating[2:]):
+        assert a == pytest.approx(b, rel=1e-12) if isinstance(a, float) else a == b
+    s, _, corr, floor, spread, reasons, warnings = monotone
+    assert s == pytest.approx(2600.0 - 10.0 * k_c, rel=1e-12)
+    assert corr == pytest.approx(100.0 * 10.0 * k_c / s, rel=1e-12)
+    assert floor == pytest.approx(100.0 * 25.0 / 2610.0, rel=1e-12)
+    assert spread == pytest.approx(100.0 * 10.0 * (k_c - k_2) / s, rel=1e-12)
+    assert reasons == [] and warnings == []
+    # the spread at 10 % of S: d (k_c - k_2) / (v - d k_c) = 0.1 for d = 0.1 v / (k_c - k_2 + 0.1 k_c)
+    edge = 0.1 * 2600.0 / (k_c - k_2 + 0.1 * k_c)
+    for d2, flagged in ((0.99 * edge, False), (1.01 * edge, True)):
+        out = loss._richardson_scalar([2600.0 + 3.0 * d2, 2600.0 + d2, 2600.0], declared=p_c)
+        assert (loss.SKIN_ORDER_SPREAD in out[5]) is flagged, (d2, out[4])
+    assert loss._richardson_scalar([2610.0, 2600.0], declared=p_c)[5] == [loss.SKIN_TWO_LEVELS]
+    assert loss._richardson_scalar([2620.0, 2600.0, 2600.0], declared=p_c)[5] == [loss.SKIN_SAME_LEVELS]
+
+
+@needs_rust
+def test_a_skin_factor_of_the_old_rule_is_solved_again(tmp_path):
+    """lossrobust: the verdict is stored with the cut's extraction, and the cache key does not change with
+    loss.py; a stored skin factor of the layout before the fix (no reasons, no order spread: the old rule's
+    verdict) does not load (TypeError, a miss), so extract_cut solves the cut again."""
+    cache = ExtractionCache(tmp_path)
+    e = extract_cut(_cut(), ExtractorSettings(), cache=cache)
+    assert e.skin is not None and isinstance(e.skin.reasons, tuple)
+    assert loss.SkinFactor.from_json(e.skin.to_json()) == e.skin
+    old = e.to_json()
+    del old["skin"]["reasons"], old["skin"]["order_spread_pct"]
+    with pytest.raises(TypeError):
+        loss.SkinFactor.from_json(old["skin"])
+    cache.put(e.cache_key, old)
+    again = extract_cut(_cut(), ExtractorSettings(), cache=cache)
+    assert not again.from_cache and again.skin == e.skin
 
 
 @needs_rust
