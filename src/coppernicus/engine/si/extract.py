@@ -76,11 +76,17 @@ version, the mesher and its version, Task 1.4's cut key (quantized geometry, rol
 the line's, materials, masks) and the extractor settings that change the solve (etch, mesh, error
 control); in memory and as JSON in the user cache dir (``COPPERNICUS_CACHE_DIR`` redirects it); a
 corrupt or unreadable entry, or one of the wrong shape or types, is a miss. The line's net label is not
-in the key: a hit carries the current one. Both copies are bounded by bytes of the entries' JSON: the
-disk copy by :data:`CACHE_MAX_BYTES` (past it, it drops the entries least recently written or read, down
-to :data:`CACHE_PRUNE_FRACTION` of the bound), the memory copy by :data:`CACHE_MEMORY_MAX_BYTES`, a
-quarter of that (it drops the least recently stored or read entry until it is within its bound: an LRU;
-its Python objects take about 2.2 x their JSON, so about 140 MiB when full).
+in the key: a hit carries the current one. The cut key is shared by a cut and its mirror image (a path
+and its reverse), so every cut is solved in the orientation its key stands for (``Cut.oriented``:
+:func:`cut_cross_section` mirrors it, with a probe's window, when the key is the mirror's form; a
+probe's key holds its window in that orientation): the mesh is not mirror-invariant, and a result
+must not depend on which image a cache or a batch met first. Stored entries (``box_mm``, the
+floating islands' numbers) are in the key's orientation. Both copies are bounded by bytes of the
+entries' JSON: the disk copy by :data:`CACHE_MAX_BYTES` (past it, it drops the entries least recently
+written or read, down to :data:`CACHE_PRUNE_FRACTION` of the bound), the memory copy by
+:data:`CACHE_MEMORY_MAX_BYTES`, a quarter of that (it drops the least recently stored or read entry
+until it is within its bound: an LRU; its Python objects take about 2.2 x their JSON, so about 140 MiB
+when full).
 
 Electrically short pieces (``t_r_s`` given, Q13 of the SI plan's part 2). A non-uniform piece of
 Task 1.4 whose delay τ (its middle cut's delay per metre × its length) gives 2τ/t_r ≤ ε/2 (ε the
@@ -164,7 +170,7 @@ from coppernicus.engine.si.xsection_accuracy import extract as extract_section
 from coppernicus.engine.solve import Cancelled
 
 #: Bumped whenever this module's results change for the same inputs (it is in every cache key).
-EXTRACTOR_VERSION = "si-extract-2"
+EXTRACTOR_VERSION = "si-extract-3"
 #: The near-end coupling below which copper beyond the window is negligible (spec A9).
 DEFAULT_KB_LIMIT = 1e-3
 #: The window grows by doubling up to this factor × its default.
@@ -409,8 +415,14 @@ def cut_cross_section(cut: Cut, settings: Optional[ExtractorSettings] = None, *,
     per net the non-reference copper entirely outside ``beyond`` is "beyond:NET" (a signal conductor, or a
     reference when the cut's window cuts it), each floating island not entirely outside it a floating
     conductor "floating:K" as in the extraction ("held:floating K" at 0 V when the cut's window cuts it),
-    every other copper a 0 V reference "other:NET"."""
+    every other copper a 0 V reference "other:NET". The cut is built in the orientation its key stands
+    for (:meth:`~coppernicus.engine.si.sections.Cut.oriented`; ``beyond`` mirrored with it), so that
+    both images of a key give one section (module docstring "Cache")."""
     settings = ExtractorSettings() if settings is None else settings
+    if cut.key_is_mirror:            # the key's orientation: the mesh is not mirror-invariant
+        cut = cut.mirror()
+        if beyond is not None:
+            beyond = (-beyond[1], -beyond[0])
     bottom, top = _surfaces(cut)
     shapes = {id(c): _etched(c, cut, settings, bottom, top) for c in cut.all_copper()}
     clipped = {id(c) for c in cut.clipped()}
@@ -987,7 +999,12 @@ def _has_beyond(cut: Cut, window_mm: Tuple[float, float]) -> bool:
 
 
 def _probe_key(cut: Cut, window_mm: Tuple[float, float], settings: ExtractorSettings) -> str:
+    """The probe's cache key: the window in the orientation the cut's key stands for (the probe is
+    solved there: :func:`cut_cross_section`), so that a cut's probe and its mirror's mirrored probe are
+    one key, and the mirror's probe at the same (asymmetric) window another."""
     lo, hi = window_mm
+    if cut.key_is_mirror:
+        lo, hi = -hi, -lo
     return cache_key(cut, settings, kind=f"probe {_f(lo)} {_f(hi)}")
 
 

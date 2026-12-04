@@ -108,7 +108,9 @@ Keys
     significant digits; the smaller of the form and its mirror image (u -> -u), so that a path
     and its reverse share keys. Two cuts closer than the grid may fall either side of a grid
     step: a cache miss, never a wrong hit. Task 1.5 hashes it with the solver settings and the
-    engine version.
+    engine version, and solves every cut in the orientation its key stands for
+    (:meth:`Cut.oriented`): the mesh is not mirror-invariant, so a solve of the cut as given
+    would make a key's result depend on which image was solved first.
 
 The window: ``window_mm``, default 30 x the height of the dielectric between the signal's
 layer and its nearest copper layer, rounded to 1 µm (Task 0.3b: an open line needs ~30·h of box
@@ -297,6 +299,23 @@ class Cut:
     def canonical(self) -> tuple:
         """The canonical form (module docstring "Keys"): the smaller of the cut's and its mirror's."""
         return min(self._canonical(1.0), self._canonical(-1.0))
+
+    @property
+    def key_is_mirror(self) -> bool:
+        """Whether the key stands for the cut's mirror image (u -> -u): the mirror's form is the smaller."""
+        return self._canonical(-1.0) < self._canonical(1.0)
+
+    def mirror(self) -> "Cut":
+        """The cut's mirror image (u -> -u): the same key."""
+        lo, hi = self.window_mm
+        return Cut(self.signal.mirrored(), tuple(c.mirrored() for c in self.copper), self.dielectrics,
+                   (-hi, -lo), self.masks)
+
+    def oriented(self) -> "Cut":
+        """The cut in the orientation its key stands for (module docstring "Keys"): its mirror image
+        when the key is the mirror's form, else the cut itself. Both images of a key give the same
+        oriented cut, so a solve of it is a function of the key alone."""
+        return self.mirror() if self.key_is_mirror else self
 
     def _canonical(self, sign: float) -> tuple:
         def iv(a: float, b: float) -> Tuple[int, int]:
