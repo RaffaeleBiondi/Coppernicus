@@ -367,6 +367,16 @@ def propose_channel(board: Union[Board, BoardSnapshot], net: Optional[str] = Non
                                    tuple(measure_nets))
 
 
+def footprint_pins(board: Union[Board, BoardSnapshot], ref: str) -> Tuple[str, ...]:
+    """Every pad number of part ``ref`` (its footprint's pads and any pad naming it, with or without a
+    net), each once, in natural order; () for a part the board does not have. Plain strings: what the
+    IBIS assembly checks a component's [Pin] layout against (Task 3.3, spec A12)."""
+    snap = board.snapshot if isinstance(board, Board) else board
+    ids = {i for fp in snap.footprints if fp.reference == ref for i in fp.pad_ids}
+    numbers = {p.number for p in snap.pads if p.number and (p.id in ids or p.footprint == ref)}
+    return tuple(sorted(numbers, key=_natural))
+
+
 # ---------------------------------------------------------------------- the walk
 
 def _natural(text: str) -> tuple:

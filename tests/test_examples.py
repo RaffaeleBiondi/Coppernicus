@@ -70,8 +70,8 @@ def test_the_si_examples_board_is_a_kicad_file_giving_its_dielectrics_eps_r_and_
     from coppernicus.engine.board import Board
     from coppernicus.engine.si.stackup import board_si_stackup
     si = sorted((ROOT / "examples" / "si").glob("*.coppernicus.yml"))
-    assert [p.name for p in si] == ["si-line.coppernicus.yml", "si-relaxed.coppernicus.yml",
-                                    "si-tight.coppernicus.yml"]
+    assert [p.name for p in si] == ["si-ibis.coppernicus.yml", "si-line.coppernicus.yml",
+                                    "si-relaxed.coppernicus.yml", "si-tight.coppernicus.yml"]
     assert {Project.load(p).board_path().name for p in si} == {"si.kicad_pcb"}
     stackup = board_si_stackup(Board.open(ROOT / "examples" / "si" / "si.kicad_pcb"))
     assert len(stackup.dielectrics) == 3

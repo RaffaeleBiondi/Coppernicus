@@ -50,4 +50,6 @@ SI_NOT_CONFIRMED = "si_not_confirmed"      # a reference net or series-part valu
 SI_VALUE_CHANGED = "si_value_changed"      # a confirmed series part whose board Value changed since
 SI_CHANNEL_INVALID = "si_channel_invalid"  # a pin, part, net or layer the channel cannot have
 SI_CHANNEL_BLOCKED = "si_channel_blocked"  # the proposal's errors or ambiguities (copper, paths)
+SI_IBIS_NOT_IN_LIBRARY = "si_ibis_not_in_library"  # an IBIS channel's model file is not in the library
+SI_IBIS_INVALID = "si_ibis_invalid"        # an IBIS model, package or file that cannot be used as named
 INTERNAL_ERROR = "internal_error"
