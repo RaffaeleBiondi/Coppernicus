@@ -473,6 +473,18 @@ def test_the_key_holds_each_mask_s_epsilon_r_and_thickness_even_without_a_thickn
     assert with_masks(top, bottom).key != with_masks(top, replace(bottom, epsilon_r=4.0)).key
     canon = with_masks(top).canonical()
     assert ("F.Mask", None, 3.3) in canon[-1]                   # the mask's own entry, εr included
+    # the reported case, through the real path: a board stackup whose masks have no thickness, and
+    # the same with a solder-mask εr override (a mask-εr variant): different keys on every section
+    full = syn.si_materials()
+    er = Material(3.8, "board", "test", (3.3, 4.0))
+    bare = SiStackup(full.dielectrics, mask_top=SolderMask("F.Mask", None, er),
+                     mask_bottom=SolderMask("B.Mask", None, er))
+    varied = stackup.apply_overrides(bare, stackup.MaterialOverrides(solder_mask_epsilon_r=4.0))
+    base = channel(syn.microstrip_board(), ("U1", "1"), ("U2", "1"), materials=bare)
+    other = channel(syn.microstrip_board(), ("U1", "1"), ("U2", "1"), materials=varied)
+    assert [s.cut.masks[0].thickness_mm for s in base.sections] == [None] * len(base.sections)
+    assert len(base.sections) == len(other.sections)
+    assert all(a.key != b.key for a, b in zip(base.sections, other.sections))
 
 
 def test_identical_cuts_share_one_key_and_the_key_ignores_the_walk_s_direction():
