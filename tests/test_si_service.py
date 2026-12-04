@@ -516,6 +516,18 @@ def test_a_channel_over_the_budget_while_it_runs_loses_no_other_channel(tmp_path
     assert "confirm_large" in err["hint"]
 
 
+def test_every_channel_over_the_budget_while_it_runs_is_one_solve_too_large(tmp_path, monkeypatch):
+    """Review S I2: when the only channel goes over the run budget while it runs, the one error is
+    solve_too_large (not a StopIteration from the codes' priority) with the hint that helps."""
+    from coppernicus.engine import ac
+    monkeypatch.setattr(ac, "total_memory_bytes", lambda: 2000)
+    monkeypatch.setattr(service, "machine_memory_bytes", lambda: 10 ** 15)
+    with pytest.raises(ServiceError) as e:
+        _solve(_project(tmp_path, [_line_channel()]))
+    assert e.value.code == "solve_too_large" and "LINE" in e.value.message and "run budget" in e.value.message
+    assert "confirm_large" in e.value.hint
+
+
 def test_said_hears_the_extraction_estimate_before_the_extraction(tmp_path):
     """Review S M2 and M3: the extraction's estimate is heard before any leg is extracted and the
     transient's (with its time, a measured per-step figure) once the circuit is built; the transient's

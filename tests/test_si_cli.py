@@ -1514,20 +1514,22 @@ def test_coplanar_or_non_adjacent_unlisted_copper_stays_a_neighbour(tmp_path, ca
 
 def test_z0_entries_cite_their_source_in_the_waveform_entries_form():
     """Review S M9: one schema for failed / not_judged. A Z0 entry carries ``source`` {kind user, key
-    limits.z0_...}, ``value`` (its Z0, ohm), ``limit_kind`` and ``verdict`` beside ``limit`` (the key
-    name) and ``limit_ohm``; a held section with no one limit concerned cites every limit set."""
+    limits.z0_...}, ``limit_kind`` and ``verdict`` beside ``limit`` (the key name), ``limit_ohm`` and
+    ``z_ohm`` (no bare ``value``: GC3); a held section with no one limit concerned cites every limit
+    set; the si extract document keeps a unit in every key with such entries in it."""
     failed = SI.channel_verdict(_chan([_seg(0, 0.0, 40.0, z=44.0)], Z0_OK))[2]
     (f,) = failed
     assert f["source"] == {"kind": "user", "key": "limits.z0_min_ohm", "text": "user limits.z0_min_ohm"}
-    assert (f["value"], f["limit"], f["limit_ohm"], f["limit_kind"], f["verdict"]) == (
+    assert (f["z_ohm"], f["limit"], f["limit_ohm"], f["limit_kind"], f["verdict"]) == (
         44.0, "z0_min_ohm", 45.0, "min", "fail")
     straddle = SI.channel_verdict(_chan([_seg(0, 0.0, 40.0, z=55.0, est=1.0)], Z0_OK))[3]
     assert (straddle[0]["limit"], straddle[0]["limit_ohm"], straddle[0]["limit_kind"]) == (
         "z0_max_ohm", 55.0, "max")
     held = SI.channel_verdict(_chan([_seg(0, 0.0, 40.0, est=None, rel=False, within=False)], Z0_OK))[3]
     (h,) = held
-    assert h["limit"] is None and h["limit_ohm"] is None and h["value"] == 50.0
+    assert h["limit"] is None and h["limit_ohm"] is None and h["z_ohm"] == 50.0
     assert h["source"]["key"] == "limits.z0_min_ohm, limits.z0_max_ohm" and h["verdict"] == "not_judged"
+    assert not _unit_problems({"failed": failed, "not_judged": held + straddle})
 
 
 def test_si_solve_writes_its_csv_and_html_only_to_their_own_file_types(tmp_path, capsys, monkeypatch):

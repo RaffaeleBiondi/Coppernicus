@@ -124,6 +124,24 @@ def test_the_export_carries_what_the_solve_reports_once_each(tmp_path):
     assert "radius_over_height" in text and "?" not in text          # every sign spelled in ASCII
 
 
+def test_a_duplicate_key_project_exports_each_warning_once(tmp_path):
+    """The queued de-duplication, the review's probe: a project with a duplicate top-level key gave
+    repeated warning lines in the export's document and header."""
+    import yaml
+    path = SI_EXAMPLES / "si-line.coppernicus.yml"
+    text = path.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    data["board"] = str((SI_EXAMPLES / "si.kicad_pcb").resolve())
+    dup = tmp_path / "dup.coppernicus.yml"
+    dup.write_text(yaml.safe_dump(data, sort_keys=False) + "rails: []\n", encoding="utf-8")
+    doc = service.si_export_spice(dup, None, tmp_path / "d.cir")
+    assert any("key rails is given twice" in w for w in doc["warnings"]), doc["warnings"]
+    assert len(doc["warnings"]) == len(set(doc["warnings"]))
+    head = [ln for ln in Path(doc["netlist_file"]).read_text(encoding="ascii").splitlines()
+            if ln.startswith("* ") and "given twice" in ln]
+    assert len(head) == len(set(head)) >= 1
+
+
 def test_the_export_checks_its_path_and_channel_before_any_work(tmp_path, monkeypatch):
     """Review S M7 and M8: ``.net`` (KiCad's netlist) is no netlist name here; a bad path or an unnamed
     channel of a multi-channel project is refused before the project's channels are planned or

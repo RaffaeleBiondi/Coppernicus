@@ -296,12 +296,13 @@ def _accuracy_text(acc: Dict[str, Any], n_short: int) -> str:
 
 def channel_verdict(ch: SiChannelResult) -> Tuple[str, str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """The channel's Z0 verdict (module docstring), its note, the failed sections ``{item, channel,
-    net, leg, start_mm, end_mm, layer, limit, limit_ohm, limit_kind, z_ohm, value, z_low_ohm, z_high_ohm,
+    net, leg, start_mm, end_mm, layer, limit, limit_ohm, limit_kind, z_ohm, z_low_ohm, z_high_ohm,
     estimate_pct, source, verdict, reason}`` and the sections with a limit not judged ``{item, channel,
-    net, leg, start_mm, end_mm, limit, limit_ohm, limit_kind, z_ohm, value, source, verdict, reason}``.
+    net, leg, start_mm, end_mm, limit, limit_ohm, limit_kind, z_ohm, source, verdict, reason}``.
     ``limit`` is the limit's key name ("z0_min_ohm", None when no one limit is concerned), ``limit_ohm``
-    its value; ``value`` is the section's Z0 (Ω, None when not extracted) and ``source`` the user's limit
-    in the waveform entries' form (D8; Step D review S M9)."""
+    its value; ``z_ohm`` is the section's Z0 (None when not extracted; no bare ``value``: the item is a
+    place, so GC3 wants the unit in the key) and ``source`` the user's limit in the waveform entries'
+    form (D8; Step D review S M9)."""
     failed: List[Dict[str, Any]] = []
     held: List[Dict[str, Any]] = []
     passed = 0
@@ -314,16 +315,16 @@ def channel_verdict(ch: SiChannelResult) -> Tuple[str, str, List[Dict[str, Any]]
             if verdict == FAIL:
                 lo, hi = z0_band(seg.z_ohm, seg.estimate_pct)          # type: ignore[arg-type]
                 failed.append({**where, "layer": seg.layer, **_z0_limit(ch, key), "z_ohm": seg.z_ohm,
-                               "value": seg.z_ohm, "z_low_ohm": lo, "z_high_ohm": hi,
+                               "z_low_ohm": lo, "z_high_ohm": hi,
                                "estimate_pct": seg.estimate_pct, "verdict": FAIL, "reason": reason})
             elif verdict == NOT_JUDGED and limited:
-                held.append({**where, **_z0_limit(ch, key), "z_ohm": seg.z_ohm, "value": seg.z_ohm,
-                             "verdict": NOT_JUDGED, "reason": reason})
+                held.append({**where, **_z0_limit(ch, key), "z_ohm": seg.z_ohm, "verdict": NOT_JUDGED,
+                             "reason": reason})
             elif verdict == PASS:
                 passed += 1
     if limited and not (failed or held or passed):
         held.append({"item": f"{ch.name}: no section to judge", "channel": ch.name, "net": "", "leg": None,
-                     "start_mm": None, "end_mm": None, **_z0_limit(ch, None), "z_ohm": None, "value": None,
+                     "start_mm": None, "end_mm": None, **_z0_limit(ch, None), "z_ohm": None,
                      "verdict": NOT_JUDGED,
                      "reason": f"Z0 limits are set but no section of line is {SHORT_STRETCH_MM:g} mm or "
                                "longer (or none was extracted)"})
@@ -627,9 +628,14 @@ def solve_summary(channels: Sequence[Tuple[Dict[str, Any], Dict[str, Sequence[Ve
 
 
 def ranked_keys(corner: Dict[str, Any]) -> set:
-    """The (probe, edge_index, item) of a corner's merely ranked entries (no limit, a value): the only
-    entries the verdict tables leave out (the measurements hold them; Step D review S I1)."""
-    return {(v["probe"], v["edge_index"], v["item"]) for v in corner.get("ranked", [])}
+    """The (probe, edge_index, item, limit_kind) of a corner's merely ranked entries (no limit, a value):
+    the only entries the verdict tables leave out (the measurements hold them; Step D review S I1)."""
+    return {ranked_key(v) for v in corner.get("ranked", [])}
+
+
+def ranked_key(v: Dict[str, Any]) -> Tuple[Any, ...]:
+    """A verdict entry's identity among its corner's entries (as :func:`ranked_keys`)."""
+    return (v.get("probe"), v.get("edge_index"), v.get("item"), v.get("limit_kind"))
 
 
 def z0_entries(ch: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -675,7 +681,7 @@ def solve_text(doc: Dict[str, Any]) -> List[str]:
                              f"{_num(d['delay_threshold_last_s'], '.4g', 1e12)} ps")
             skip = ranked_keys(c)
             for v in c["verdicts"]:
-                if (v["probe"], v["edge_index"], v["item"]) in skip:
+                if ranked_key(v) in skip:
                     continue
                 src = (v.get("source") or {}).get("text", "")
                 lines.append(f"    {v['verdict'].upper():10s} {v['probe']} edge {v['edge_index']} "
@@ -684,7 +690,7 @@ def solve_text(doc: Dict[str, Any]) -> List[str]:
                              + (f" — {v['reason']}" if v.get("reason") else ""))
         for x in z0_entries(ch):
             src = (x.get("source") or {}).get("text", "")
-            lines.append(f"  {x['verdict'].upper():10s} Z0 {x['item']}: {_num(x.get('value'), unit='Ω')} "
+            lines.append(f"  {x['verdict'].upper():10s} Z0 {x['item']}: {_num(x.get('z_ohm'), unit='Ω')} "
                          f"(limit {_num(x.get('limit_ohm'), unit='Ω')}{', ' + src if src else ''}) — "
                          f"{x['reason']}")
         loss = ch.get("loss") or {}
@@ -716,7 +722,7 @@ def write_solve_csv(doc: Dict[str, Any], path) -> Path:
         w.writerow(SOLVE_CSV_HEADER)
         for ch in doc["channels"]:
             for x in z0_entries(ch):
-                w.writerow([ch["name"], "z0", "", x["item"], "", "", "z0_ohm", _cell(x.get("value")),
+                w.writerow([ch["name"], "z0", "", x["item"], "", "", "z0_ohm", _cell(x.get("z_ohm")),
                             _cell(x.get("limit_ohm")), x.get("limit_kind") or "",
                             (x.get("source") or {}).get("text", ""), x["verdict"], x.get("reason") or ""])
             for corner, c in ch.get("corners", {}).items():

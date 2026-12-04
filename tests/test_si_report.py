@@ -95,7 +95,7 @@ def _three_outputs(doc, folder):
 
 @pytest.fixture(scope="module")
 def tight_doc(tmp_path_factory):
-    """The examples' si-tight project (exit 1): its Z0 section 49.7 ohm against z0_min_ohm 50.5 fails."""
+    """The examples' si-tight project (exit 1): its Z0 sections fail against z0_min_ohm 50.5."""
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path_factory.mktemp("si-cache-tight")))
         return service.solve_si(EXAMPLES / "si-tight.coppernicus.yml",
@@ -103,15 +103,19 @@ def tight_doc(tmp_path_factory):
 
 
 def test_every_listed_verdict_is_in_the_html_text_and_csv_z0_included(tight_doc, tmp_path):
-    """Review S I1 (si-tight): the document's failed and not judged entries decide the verdict; each
-    one, Z0 sections included, is in all three outputs with its value, limit, source and reason. Only
-    the merely ranked entries (no limit, a value: in neither list) stay out of the verdict tables."""
+    """Review S I1 (si-tight; the review's probe: Z0 49.7 ohm below z0_min_ohm 50.5 was in no output): the
+    document's failed and not judged entries decide the verdict; each one, Z0 sections and waveform
+    entries alike, is in all three outputs with its value, limit, source and reason, read straight from
+    the document's lists (the numbers are the document's own: the example board's Z0 may move)."""
     doc = tight_doc
-    z0 = [x for x in doc["failed"] + doc["not_judged"] if x["check"] == "z0"]
+    listed = doc["failed"] + doc["not_judged"]
+    z0 = [x for x in listed if x["check"] == "z0"]
     assert z0 and all(x["source"]["key"].startswith("limits.z0_") for x in z0)          # M9
     page, text, rows = _three_outputs(doc, tmp_path)
-    for out in (page, text):
-        assert "49.7" in out and "50.5" in out and "below z0_min_ohm" in out
+    for x in z0:
+        for out in (page, text):
+            assert f"{x['z_ohm']:.4g}" in out and f"{x['limit_ohm']:.4g}" in out and x["reason"] in out
+        assert x["source"]["text"] in page and "below z0_min_ohm 50.5" in x["reason"]
     z0_rows = [r for r in rows if r["check"] == "z0"]
     assert len(z0_rows) == len(z0)
     for x, r in zip(z0, z0_rows):
@@ -119,13 +123,16 @@ def test_every_listed_verdict_is_in_the_html_text_and_csv_z0_included(tight_doc,
         assert float(r["limit"]) == x["limit_ohm"] == 50.5 and r["limit_kind"] == "min"
         assert r["source"] == x["source"]["text"] and r["verdict"] == x["verdict"]
         assert r["reason"] == x["reason"]
-    for x in z0:
-        assert x["reason"] in page and x["reason"] in text and x["source"]["text"] in page
-    for x in doc["failed"] + doc["not_judged"]:
-        if x["check"] == "waveform":
-            assert any(r["check"] == "waveform" and r["item"] == x["item"] and r["probe"] == x["probe"]
-                       and r["edge_index"] == str(x["edge_index"]) and r["verdict"] == x["verdict"]
-                       for r in rows), x["item"]
+    waveform = [x for x in listed if x["check"] == "waveform"]
+    assert waveform
+    for x in waveform:
+        assert re.search(rf'<tr data-item="{re.escape(x["item"])}" data-edge="{x["edge_index"]}" '
+                         rf'data-probe="{re.escape(x["probe"])}"', page), x["item"]
+        assert re.search(rf"{x['verdict'].upper()} +{re.escape(x['probe'])} edge {x['edge_index']} "
+                         rf"{re.escape(x['item'])}:", text), x["item"]
+        assert any(r["check"] == "waveform" and r["item"] == x["item"] and r["probe"] == x["probe"]
+                   and r["edge_index"] == str(x["edge_index"]) and r["verdict"] == x["verdict"]
+                   for r in rows), x["item"]
 
 
 def test_a_channel_without_thresholds_says_why_it_is_not_judged_in_every_output(tmp_path):

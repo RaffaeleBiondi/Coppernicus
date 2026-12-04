@@ -71,10 +71,9 @@ only, never ``.control``, ``shell`` or ``.include``; Coppernicus never runs it. 
 error (a path not ending in .cir, .sp or .spice, a blocked channel...).
 
 ``si ibis import FILE [--json]`` copies a .ibs (with the .pkg its [Package Model] names) or a .pkg
-file into the user's IBIS library after reading it; ``si ibis list [--library] [--json]`` shows the
-library's folder (made or not) and files, and ``coppernicus si ibis library [--set PATH | --reset]`` sets
-or removes the folder setting (``coppernicus.service.ibis``, ``coppernicus.ibis_library``). They exit 0,
-or 2 on an error.
+file into the user's IBIS library after reading it; ``si ibis list [--library] [--set-library FOLDER |
+--reset-library] [--json]`` shows the library's folder (made or not) and files, and sets or removes the
+folder setting (``coppernicus.service.ibis``, ``coppernicus.ibis_library``). Both exit 0, or 2 on an error.
 
 With ``--json`` a command prints one JSON document on stdout (the data the MCP tools
 return, units in every key name) and nothing else; an error is printed as

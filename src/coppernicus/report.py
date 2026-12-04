@@ -921,11 +921,11 @@ def _si_delay_rows(c: Mapping[str, Any]) -> List[str]:
 
 
 def _si_verdict_rows(c: Mapping[str, Any]) -> List[str]:
-    from coppernicus.signal_integrity import ranked_keys
+    from coppernicus.signal_integrity import ranked_key, ranked_keys
     rows = []
     skip = ranked_keys(dict(c))
     for v in c.get("verdicts", []):
-        if (v.get("probe"), v.get("edge_index"), v.get("item")) in skip:
+        if ranked_key(v) in skip:
             continue                                     # merely ranked: the measurement table holds it
         verdict = str(v.get("verdict")).upper().replace("_", " ")
         src = (v.get("source") or {}).get("text", "")
@@ -947,7 +947,7 @@ def _si_z0_rows(ch: Mapping[str, Any]) -> List[str]:
     for x in z0_entries(dict(ch)):
         verdict = str(x.get("verdict")).upper().replace("_", " ")
         rows.append(f'<tr data-check="z0" data-item="{e(x.get("item"))}"><td>{e(x.get("item"))}</td>'
-                    f"<td class=num>{e(_si_num(x.get('value')))}</td>"
+                    f"<td class=num>{e(_si_num(x.get('z_ohm')))}</td>"
                     f"<td class=num>{e(_si_num(x.get('limit_ohm')))}</td>"
                     f"<td{' class=fail' if verdict == 'FAIL' else ''}>{e(verdict)}</td>"
                     f"<td>{e((x.get('source') or {}).get('text', ''))}</td>"
