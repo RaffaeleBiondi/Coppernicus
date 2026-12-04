@@ -1,0 +1,5 @@
+# IBIS files are named by their sha256 (D15: the IBIS library, the projects' si.models, the example's
+# copies of the synthetic file): checked out byte for byte on every system, never their line endings
+# converted (a Windows checkout would otherwise change their sha256).
+*.ibs -text
+*.pkg -text
