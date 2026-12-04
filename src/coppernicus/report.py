@@ -921,11 +921,12 @@ def _si_delay_rows(c: Mapping[str, Any]) -> List[str]:
 
 
 def _si_verdict_rows(c: Mapping[str, Any]) -> List[str]:
-    from coppernicus.signal_integrity import NOT_JUDGED
+    from coppernicus.signal_integrity import ranked_key, ranked_keys
     rows = []
+    skip = ranked_keys(dict(c))
     for v in c.get("verdicts", []):
-        if v.get("verdict") == NOT_JUDGED and v.get("limit") is None:
-            continue                                     # ranked: the measurement table holds it
+        if ranked_key(v) in skip:
+            continue                                     # merely ranked: the measurement table holds it
         verdict = str(v.get("verdict")).upper().replace("_", " ")
         src = (v.get("source") or {}).get("text", "")
         e = _si_esc
@@ -936,6 +937,21 @@ def _si_verdict_rows(c: Mapping[str, Any]) -> List[str]:
                     f"<td class=num>{e(_si_num(v.get('limit')))}</td>"
                     f"<td{' class=fail' if verdict == 'FAIL' else ''}>{e(verdict)}</td>"
                     f"<td>{e(src)}</td><td>{e(v.get('reason') or '')}</td></tr>")
+    return rows
+
+
+def _si_z0_rows(ch: Mapping[str, Any]) -> List[str]:
+    """The Z0 sections that decide the channel's verdict (failed or not judged; Step D review S I1)."""
+    from coppernicus.signal_integrity import z0_entries
+    e, rows = _si_esc, []
+    for x in z0_entries(dict(ch)):
+        verdict = str(x.get("verdict")).upper().replace("_", " ")
+        rows.append(f'<tr data-check="z0" data-item="{e(x.get("item"))}"><td>{e(x.get("item"))}</td>'
+                    f"<td class=num>{e(_si_num(x.get('z_ohm')))}</td>"
+                    f"<td class=num>{e(_si_num(x.get('limit_ohm')))}</td>"
+                    f"<td{' class=fail' if verdict == 'FAIL' else ''}>{e(verdict)}</td>"
+                    f"<td>{e((x.get('source') or {}).get('text', ''))}</td>"
+                    f"<td>{e(x.get('reason') or '')}</td></tr>")
     return rows
 
 
@@ -955,6 +971,13 @@ def _si_channel_html(ch: Mapping[str, Any]) -> List[str]:
            _si_figure(ch.get("waveform_png"), "Waveforms per probe (corners overlaid, thresholds dashed)",
                       name),
            _si_figure(ch.get("z0_png"), "Z0 profile along each route (si extract's)", name)]
+    z0_rows = _si_z0_rows(ch)
+    if z0_rows:
+        out.append(_si_table("Z0 sections that decide the verdict", ["Section", "Z0 (Ω)", "Limit (Ω)",
+                                                                      "Verdict", "Source", "Reason"],
+                             z0_rows, note="Each section failed or not judged against the channel's Z0 "
+                                           "limits (si extract's rule); the passing ones are in the Z0 "
+                                           "profile."))
     measure_cols = ["Probe", "Role", "Edge", "Arrived", "Settled",
                     *[f"{label} ({unit})" for _, label, _, unit in SI_MEASURE_KEYS]]
     for corner, c in ch.get("corners", {}).items():
@@ -965,8 +988,9 @@ def _si_channel_html(ch: Mapping[str, Any]) -> List[str]:
                           _si_delay_rows(c)),
                 _si_table(f"Verdicts ({corner})", ["Probe", "Edge", "Item", "Value (–)", "Limit (–)",
                                                    "Verdict", "Source", "Reason"], _si_verdict_rows(c),
-                          note="Every item with a limit or threshold; the items nothing judges are ranked "
-                               "in the measurements. The unit is in each item's name.")]
+                          note="Every item judged, or not judged for a stated reason (no thresholds, not "
+                               "arrived, ...); the items nothing judges (no limit) are ranked in the "
+                               "measurements. The unit is in each item's name.")]
     loss = ch.get("loss") or {}
     if loss.get("estimated"):
         warn = ": WARNING" if loss.get("warn") else ""

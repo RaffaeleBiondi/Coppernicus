@@ -126,7 +126,7 @@ def test_the_solve_document_has_its_parts_with_a_unit_in_every_key(line_doc):
 SOLVE_UNITLESS = UNITLESS | {"value", "limit", "edge_index", "halvings", "path", "segment", "into", "region",
                              "n_subsections", "steps", "runs", "be_substeps", "n_factorizations", "n_solves",
                              "newton_iterations", "newton_max_iterations", "not_estimated", "unreliable",
-                             "circuit_elements", "corner_count"}
+                             "circuit_elements", "corner_count", "max_steps", "steps_later_corners"}
 
 
 def _unit_problems(doc, path="$", parent=""):
@@ -185,6 +185,8 @@ def test_the_estimate_is_returned_with_time_and_memory(line_doc):
     tr = est["transient"]
     assert tr["steps"] > 0 and tr["memory_bytes"] > 0 and tr["exceeds_memory"] is False
     assert tr["machine_memory_bytes"] is None or tr["machine_memory_bytes"] > tr["memory_bytes"]
+    assert tr["exceeds_steps"] is False and tr["max_steps"] >= tr["steps"]            # review S I2
+    assert tr["time_s"] == pytest.approx(tr["steps"] * tr["time_per_step_s"], rel=1e-9)   # M3 (one corner)
     assert est["text"]
 
 
@@ -213,7 +215,30 @@ def example_line_doc(tmp_path_factory):
         return service.solve_si(EXAMPLE_LINE, out_dir=tmp_path_factory.mktemp("example-line"))
 
 
-@pytest.mark.parametrize("which", ["microstrip", "example"])
+LONG_LINE_MM, LONG_LINE_W_MM = 300.0, 0.075      # review S M11: R_dc ~2 ohm, so 2 R_dc subsections
+
+
+def _long_line_board():
+    """U1.1 (0, 0) -> U2.1 (LONG_LINE_MM, 0): one straight, narrow F.Cu track over a GND plane on In1.Cu
+    (the synthetic microstrip's stackup and pads), long and narrow enough that its R_dc matters."""
+    from shapely.geometry import box
+    b, g = S.SyntheticBoard("si_long_line", S.si_stackup()), S.SiLine
+    b.square_pad("U1", "1", g.NET, 0.0, 0.0, g.PAD, value="DRIVER")
+    b.square_pad("U2", "1", g.NET, LONG_LINE_MM, 0.0, g.PAD, layers=(S.F,), value="RECEIVER")
+    b.track(g.NET, S.F, LONG_LINE_W_MM, (0.0, 0.0), (LONG_LINE_MM, 0.0))
+    b.zone(g.GND, S.IN1, box(-5.0, -5.0, LONG_LINE_MM + 5.0, 5.0))
+    return b.snapshot()
+
+
+@pytest.fixture(scope="module")
+def long_line_doc(tmp_path_factory):
+    """The closed-form channel on the long, narrow line (_long_line_board), solved."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path_factory.mktemp("si-cache-long")))
+        return _solve(_project(tmp_path_factory.mktemp("long"), [_line_channel()], board=_long_line_board))
+
+
+@pytest.mark.parametrize("which", ["microstrip", "example", "long"])
 def test_the_closed_form_channel_matches_its_known_answer(request, which):
     """E4 M2 gate (brief 2.6): a simple driver, one uniform line, an open receiver. From the built
     circuit's own elements (the document's model: the line's Z0, delay, R_dc and subsections, the pads'
@@ -221,9 +246,14 @@ def test_the_closed_form_channel_matches_its_known_answer(request, which):
     2 swing Z0/(R + r + Z0) (1 + r/(2 Z0))^-(N-1) (r = R_dc/N: the lattice of N R-then-TLine pieces, the
     brief's swing Z0/(Z0 + R) (1 + x/N)^-N doubled to within x/N), and the 50 % pad-to-pad delay T + (f_r
     - f_d) t_r of the linear ramp, within the 2.5 bounds plus the corner's reported timestep error, the
-    pads' C time constants added to the crossing tolerance. On the synthetic microstrip and on the
-    examples' channel LINE (si-line: U3.1 -> 40 mm of F.Cu -> U4.1, the same driver)."""
-    doc = request.getfixturevalue("line_doc" if which == "microstrip" else "example_line_doc")
+    pads' C time constants added to the crossing tolerance. On the synthetic microstrip, on the
+    examples' channel LINE (si-line: U3.1 -> 40 mm of F.Cu -> U4.1, the same driver) and on a long,
+    narrow line where R_dc matters (review S M11: N = 2 subsections; there the R_dc effect and the
+    (N-1) factor's alone are each at least twice the plateau's tolerance, so ignoring or doubling R_dc
+    fails the gate). Each plateau ends before the first R_dc piece's reflection reaches it: at the pad
+    2 t_line/N after the edge, at the receiver t_line + 2 t_line/N (N = 1: 2 and 3 t_line)."""
+    doc = request.getfixturevalue({"microstrip": "line_doc", "example": "example_line_doc",
+                                   "long": "long_line_doc"}[which])
     (ch,) = doc["channels"]
     model = ch["model"]
     drv_pin, (rx_pin,) = model["driver"]["pin"], [x["pin"] for x in model["receivers"]]
@@ -255,9 +285,15 @@ def test_the_closed_form_channel_matches_its_known_answer(request, which):
         bound = np.max(np.abs(np.diff(v[sel], 2))) / 8.0
         return v[sel], bound
     tau = 10 * max(c_pad.values()) * z                                # the pads' C settled (e^-10)
-    drv_v, drv_b = plateau(v_drv, T0_S + t_r + tau, T0_S + 2 * t_line - tau)
-    rx_v, rx_b = plateau(v_rx, T0_S + t_line + t_r + tau, T0_S + 3 * t_line - tau)
+    drv_v, drv_b = plateau(v_drv, T0_S + t_r + tau, T0_S + 2 * t_line / n - tau)
+    rx_v, rx_b = plateau(v_rx, T0_S + t_line + t_r + tau, T0_S + t_line + 2 * t_line / n - tau)
     assert drv_v.size > 10 and rx_v.size > 10
+    if which == "long":                  # the gate can fail on R_dc here (criterion: docstring)
+        tol_v = err_v + rx_b
+        lossless = 2 * SWING_V * z / (R_OUT_OHM + z)
+        one_piece = 2 * SWING_V * z / (R_OUT_OHM + r_k + z)          # the (N-1) factor left out
+        assert n == 2 and lossless - v_far >= 2 * tol_v and one_piece - v_far >= 2 * tol_v, (
+            lossless - v_far, one_piece - v_far, tol_v)
     assert np.max(np.abs(drv_v - v_pad)) <= err_v + drv_b + 1e-9 * SWING_V, (drv_v.min(), drv_v.max(), v_pad)
     assert np.max(np.abs(rx_v - v_far)) <= err_v + rx_b + 1e-9 * SWING_V, (rx_v.min(), rx_v.max(), v_far)
 
@@ -316,6 +352,47 @@ def test_a_limit_exceeded_fails_with_its_source(tmp_path):
     (f,) = [x for x in doc["failed"] if x["item"] == "delay_50_s"]
     assert f["corner"] == "nominal" and f["channel"] == "LINE" and f["limit"] == 50e-12
     assert f["source"]["kind"] == "user" and "delay_max_s" in f["source"]["text"]
+
+
+def _example_line_copy(tmp_path, **changes) -> Path:
+    """The examples' si-line project (LINE: U3.1 -> 40 mm of F.Cu -> U4.1) beside a copy of its board,
+    its channel's keys replaced by ``changes``."""
+    import shutil
+    shutil.copy(EXAMPLE_LINE.parent / "si.kicad_pcb", tmp_path / "si.kicad_pcb")
+    data = yaml.safe_load(EXAMPLE_LINE.read_text(encoding="utf-8"))
+    data["si"]["channels"][0].update(changes)
+    path = tmp_path / "line.coppernicus.yml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def test_receiver_windows_start_at_the_edges_arrival(tmp_path):
+    """Review S I3 (ruling: each probe's windows are anchored at the edge's arrival there). The
+    review's case: the examples' LINE (40 mm, a 50 % pad-to-pad delay of about 200 ps) driven by a clock
+    of 130 ps half-period, 4 periods, delay_max_s 1e-10 s. With the windows at the stimulus' edge times
+    the receiver's window k held edge k-2's response, and delay_50_s PASSED on edges 2..7 with values
+    down to -59.2 ps. Anchored at the arrival (the edge time plus the built channel's line delay to the
+    receiver), every delay is that edge's own: none is negative and none passes 1e-10 s (the line alone
+    delays the edge by more). The receiver's window shift is the model's line delay (one route: the sum
+    of its lines), to 1e-9 relative (exact by construction); the driver's pad is not shifted."""
+    half = 130e-12
+    path = _example_line_copy(tmp_path, stimulus={"kind": "clock", "frequency_hz": 1 / (2 * half),
+                                                  "periods": 4, "delay_s": 1e-10},
+                              limits={"delay_max_s": 1e-10})
+    doc = _solve(path)
+    (ch,) = doc["channels"]
+    corner = ch["corners"]["nominal"]
+    line_s = math.fsum(x["delay_s"] for x in ch["model"]["lines"])
+    assert corner["probes"]["U3.1"]["arrival_delay_s"] == 0.0
+    assert corner["probes"]["U4.1"]["arrival_delay_s"] == pytest.approx(line_s, rel=1e-9)
+    edges = [e["t_s"] for e in ch["stimulus"]["edges"]]
+    for k, m in enumerate(corner["probes"]["U4.1"]["edges"]):
+        assert m["edge"]["t_start_s"] == pytest.approx(edges[k] + line_s, rel=1e-9)
+    delays = [v for v in corner["verdicts"] if v["item"] == "delay_50_s"]
+    assert len(delays) == 8
+    assert not [v for v in delays if v["verdict"] == "pass"], delays
+    assert all(v["value"] is None or v["value"] > 0 for v in delays), [v["value"] for v in delays]
+    assert doc["verdict"] == "fail"
 
 
 def test_a_value_changed_since_confirmation_blocks_the_solve(tmp_path):
@@ -395,6 +472,116 @@ def test_a_transient_beyond_the_machine_memory_needs_confirm_large(tmp_path, mon
     doc = _solve(path, confirm_large=True)
     (est,) = doc["estimate"]["channels"]
     assert est["transient"]["exceeds_memory"] is True and doc["channels"][0]["corners"]
+
+
+def test_steps_beyond_the_run_budget_are_estimated_and_lifted_by_confirm_large(tmp_path, monkeypatch):
+    """Review S I2: the estimate counts the first pair's steps against the run budget (exceeds_steps); over
+    it the solve is refused before anything runs (solve_too_large, a hint that names confirm_large), and
+    confirm_large lifts the step budget so the same channel solves (the review's probe: a long stimulus
+    passed the memory gate, then failed in the engine with a hint that confirm_large could not cure). The
+    budget is made small here (1000 steps) instead of the stimulus long: same rule, a fast test."""
+    from coppernicus.engine.si import solve as so
+    monkeypatch.setattr(so, "DEFAULT_MAX_STEPS", 1000)
+    path = _project(tmp_path, [_line_channel()])
+    with pytest.raises(ServiceError) as e:
+        _solve(path)
+    assert e.value.code == "solve_too_large" and "run budget of 1000 steps: over it" in e.value.message
+    assert "confirm_large" in e.value.hint
+    doc = _solve(path, confirm_large=True)
+    (est,) = doc["estimate"]["channels"]
+    assert est["transient"]["exceeds_steps"] is True and est["transient"]["max_steps"] == 1000
+    assert doc["channels"][0]["corners"]["nominal"]["verdicts"]
+
+
+def test_a_channel_over_the_budget_while_it_runs_loses_no_other_channel(tmp_path, monkeypatch):
+    """Review S I2 and M1: without confirm_large each pair may use the engine's half of this machine's
+    memory; a channel whose first pair is over it (past the estimate's gate at the whole machine) is that
+    channel's error, solve_too_large with a hint that helps, and the channel already solved is kept and
+    written (exit 2 through the error verdict)."""
+    from coppernicus.engine import ac
+    short = _line_channel("SHORT")
+    long_stim = {"kind": "clock", "frequency_hz": 1e8, "periods": 40, "delay_s": T0_S}
+    path = _project(tmp_path, [short, _line_channel("LONG", stimulus=long_stim)])
+    sized = {c["channel"]: c["transient"]["memory_bytes"] for c in _solve(path)["estimate"]["channels"]}
+    assert sized["LONG"] > 2 * sized["SHORT"]
+    half = (sized["SHORT"] + sized["LONG"]) // 2                   # between the two first pairs
+    monkeypatch.setattr(ac, "total_memory_bytes", lambda: 2 * half)
+    monkeypatch.setattr(service, "machine_memory_bytes", lambda: 10 ** 15)
+    doc = _solve(path, out_dir=tmp_path / "budget")
+    by_name = {c["name"]: c for c in doc["channels"]}
+    assert doc["verdict"] == "error" and "corners" in by_name["SHORT"]
+    assert Path(by_name["SHORT"]["waveform_csv"]).is_file()
+    err = by_name["LONG"]["error"]
+    assert err["code"] == "solve_too_large" and "run budget" in err["message"]
+    assert "confirm_large" in err["hint"]
+
+
+def test_every_channel_over_the_budget_while_it_runs_is_one_solve_too_large(tmp_path, monkeypatch):
+    """Review S I2: when the only channel goes over the run budget while it runs, the one error is
+    solve_too_large (not a StopIteration from the codes' priority) with the hint that helps."""
+    from coppernicus.engine import ac
+    monkeypatch.setattr(ac, "total_memory_bytes", lambda: 2000)
+    monkeypatch.setattr(service, "machine_memory_bytes", lambda: 10 ** 15)
+    with pytest.raises(ServiceError) as e:
+        _solve(_project(tmp_path, [_line_channel()]))
+    assert e.value.code == "solve_too_large" and "LINE" in e.value.message and "run budget" in e.value.message
+    assert "confirm_large" in e.value.hint
+
+
+def test_said_hears_the_extraction_estimate_before_the_extraction(tmp_path):
+    """Review S M2 and M3: the extraction's estimate is heard before any leg is extracted and the
+    transient's (with its time, a measured per-step figure) once the circuit is built; the transient's
+    progress comes as whole percents (M4)."""
+    events = []
+    doc = _solve(_project(tmp_path, [_line_channel()]),
+                 said=lambda name, est: events.append(("said", est["stage"], est)),
+                 progress=lambda text: events.append(("progress", text, None)))
+    stages = [e[1] for e in events if e[0] == "said"]
+    assert stages == ["extraction", "transient"]
+    first_leg = next(i for i, e in enumerate(events) if e[0] == "progress" and ": leg " in e[1])
+    assert events.index(next(e for e in events if e[1] == "extraction")) < first_leg
+    tr = next(e[2] for e in events if e[1] == "transient")["transient"]
+    assert tr["time_s"] > 0 and tr["time_per_step_s"] > 0
+    assert doc["estimate"]["channels"][0]["transient"]["time_s"] == pytest.approx(tr["time_s"])
+    percents = [e[1] for e in events if e[0] == "progress" and e[1].endswith(" %")]
+    assert percents and percents[-1].endswith(": 100 %") and len(percents) <= 2 * 101
+
+
+def test_cancelling_inside_the_transient_stops_the_solve(tmp_path):
+    """Review S M13: a cancel asked once the transient has started is heard there (cancelled)."""
+    started = []
+
+    def progress(text):
+        if "transient" in text:
+            started.append(text)
+    with pytest.raises(ServiceError) as e:
+        _solve(_project(tmp_path, [_line_channel()]), progress=progress, cancelled=lambda: bool(started))
+    assert e.value.code == "cancelled" and started
+
+
+def test_si_extract_takes_the_session_solve_lock(tmp_path):
+    """Review S M13: si_extract (an MCP tool) holds the session's solve lock, as solve_si and the PDN
+    solves do, so two calls never share the extraction cache at once."""
+    session = Session(out_dir=tmp_path / "out")
+    held = []
+
+    class Lock:
+        def __enter__(self):
+            held.append(True)
+
+        def __exit__(self, *exc):
+            return False
+    session._solve_lock = Lock()
+    service.si_extract(_project(tmp_path, [_line_channel()]), session=session, workers=1)
+    assert held
+
+
+def test_the_pi_copper_thickness_warning_reaches_the_solve(tmp_path):
+    """Review S M5: si_solve warns, as si_extract does, that settings.copper_thickness_mm (a PI what-if)
+    is not applied to SI."""
+    path = _project(tmp_path, [_line_channel()], extra={"settings": {"copper_thickness_mm": {"F.Cu": 0.07}}})
+    doc = _solve(path)
+    assert any("copper_thickness_mm" in w and "not applied to SI" in w for w in doc["warnings"])
 
 
 # ---------------------------------------------------------------------- project-load warnings

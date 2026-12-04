@@ -160,6 +160,16 @@ def test_preset_table_and_citations_cover_known_presets():
     assert set(sm.THRESHOLD_PRESETS) == set(PRESETS) == set(SI_THRESHOLD_PRESETS)   # one list, two places
 
 
+def test_every_preset_citation_is_labelled_unverified():
+    """Review S M12 (D17): the JESD8 document numbers are quoted from KiPI, not checked against the
+    standards; each preset's citation, so each verdict's source text and the solve's threshold
+    assumption, says UNVERIFIED."""
+    for name, (_, cite) in sm.THRESHOLD_PRESETS.items():
+        assert "UNVERIFIED" in cite, name
+        th = sm.simple_receiver("U2", "pad", c_in_f=3e-12, thresholds=name).thresholds
+        assert "UNVERIFIED" in th.source, name
+
+
 def test_unknown_preset_is_an_error_no_fallback():
     for bad in ("jesd8_33", "jesd8_lvcmos18", "", "CMOS5", "lvttl"):
         with pytest.raises(sm.SimpleModelError, match="preset"):

@@ -244,6 +244,7 @@ def test_si_tools_give_the_service_numbers_and_write_project_keeps_si(tmp_path, 
     direct_extract = service.si_extract(path, out_dir=tmp_path / "x")
 
     async def scenario(client):
+        tools = {t.name: t.annotations for t in (await client.list_tools()).tools}
         proposal = await call(client, "si_propose_channel", board_path=str(board), driver="U1.1")
         written = await call(client, "write_project", project_path=str(tmp_path / "w.coppernicus.yml"),
                              board_path=str(board), si={"channels": [channel]})
@@ -258,9 +259,17 @@ def test_si_tools_give_the_service_numbers_and_write_project_keeps_si(tmp_path, 
         monkeypatch.setattr(service, "machine_memory_bytes", lambda: 1000)
         large = await client.call_tool("si_solve", {"project_path": str(path)})
         confirmed = await call(client, "si_solve", project_path=str(path), confirm_large=True)
-        return proposal, written, read, extracted, solved, large, confirmed
+        return tools, progress, proposal, written, read, extracted, solved, large, confirmed
 
-    proposal, written, read, extracted, solved, large, confirmed = run_with_client(tmp_path, scenario)
+    tools, progress, proposal, written, read, extracted, solved, large, confirmed = run_with_client(
+        tmp_path, scenario)
+    # the PDN solve tools' convention (queued item): a tool that writes into the output folder is
+    # WRITES_FILE, as solve_ac and solve_noise; si_propose_channel only reads
+    for name in ("si_extract", "si_solve"):
+        assert tools[name] == tools["solve_ac"] == tools["solve_noise"], name
+    assert tools["si_propose_channel"].read_only_hint is True
+    # review S M4: the transient's progress is forwarded (whole percents), not one message then silence
+    assert any("transient, corner nominal: " in m and m.endswith(" %") for m in progress), progress
     assert proposal == service.si_propose_channel(board, driver="U1.1")
     assert proposal["nets"] and not proposal["blocked"]
     assert written["path"] and yaml_si(tmp_path / "w.coppernicus.yml")["channels"][0]["name"] == "WRITTEN"

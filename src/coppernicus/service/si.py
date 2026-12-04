@@ -80,6 +80,7 @@ import dataclasses
 import json
 import math
 import os
+import re
 import time
 import warnings
 from collections import Counter
@@ -146,6 +147,10 @@ POOL_MIN_CUTS = 8               # fewer cuts to solve: one process (a pool's sta
 SECONDS_PER_CUT = 0.25          # Tasks 1.5/1.8 synthetic boards, one process: 0.21 to 0.25 s per cut
 EPS_MM = 1e-9
 VALUE_ISSUES = ("unparseable_value", "bead_value")
+TOO_LARGE_HINT = ("pass confirm_large: true to solve it anyway (ask the user first), or a slower edge or a "
+                  "shorter stimulus")
+TOO_LARGE_CONFIRMED_HINT = ("a slower edge or a shorter stimulus (confirm_large already lifted the run "
+                            "budget to the estimate that was confirmed)")
 
 HINTS = {
     E.SI_NOT_CONFIRMED: ("check each entry against `coppernicus si propose BOARD --driver REF.PIN`, then set "
@@ -160,9 +165,10 @@ HINTS = {
                          "that Value, the value to use, and confirmed: true in series_parts"),
     E.SOLVE_FAILED: ("check the channel's copper, stackup and reference nets (`coppernicus si propose BOARD "
                      "--driver REF.PIN` shows them)"),
+    E.SOLVE_TOO_LARGE: TOO_LARGE_HINT,
 }
 PRIORITY = (E.SI_CHANNEL_INVALID, E.SI_CHANNEL_BLOCKED, E.SI_NOT_CONFIRMED, E.SI_VALUE_CHANGED,
-            E.SOLVE_FAILED)
+            E.SOLVE_FAILED, E.SOLVE_TOO_LARGE)
 
 ASSUMPTIONS = (
     "Reference nets: only the channel's confirmed entries (A9); a net confirmed on any layer is reference "
@@ -781,23 +787,28 @@ def _failed(name: str, e: Exception) -> Dict[str, Any]:
     return {"name": name, "code": E.SOLVE_FAILED, "message": f"{name}: {e}", "hint": HINTS[E.SOLVE_FAILED]}
 
 
+OWN_TEXT = (E.SOLVE_FAILED, E.SOLVE_TOO_LARGE)       # entries whose message names the channel already
+
+
 def _none_left(path: Path, entries: Sequence[Dict[str, Any]], verb: str = "extracted") -> ServiceError:
     """The one error when no channel asked for is left (each blocked or failed): every entry's
     message, the code the first of :data:`PRIORITY` among them, the hint covering each code
     (``verb``: what the run does, "extracted" or "solved")."""
     codes = {b["code"] for b in entries}
-    text = " ".join(f"{b['message'] if b['code'] == E.SOLVE_FAILED else b['name'] + ': ' + b['message']}."
+    text = " ".join(f"{b['message'] if b['code'] in OWN_TEXT else b['name'] + ': ' + b['message']}."
                     for b in entries)
+    own = {b["code"]: b["hint"] for b in entries if b["code"] == E.SOLVE_TOO_LARGE}   # it says which limit
     return ServiceError(next(c for c in PRIORITY if c in codes),
                         f"{path.name}: SI channel(s) not {verb}. {text}",
-                        " Also: ".join(HINTS[c] for c in PRIORITY if c in codes))
+                        " Also: ".join(own.get(c, HINTS[c]) for c in PRIORITY if c in codes))
 
 
-def _load(project_path, channels: Optional[Sequence[str]], session: Session):
+def _load(project_path, channels: Optional[Sequence[str]], session: Session, *, one: bool = False):
     """The project, its board, the channels asked for (every one when None, in order), the plans
     of those that can be extracted, the blocked ones (:func:`_blocked`) and the project loader's
     warnings (Project.load's Python warnings are kept for the document, never issued: Step D); when
-    every channel is blocked, one ServiceError names every blocker of every channel."""
+    every channel is blocked, one ServiceError names every blocker of every channel. ``one``: exactly
+    one channel is wanted; none named on a project of several is refused before any is planned."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProjectWarning)
         path, project, _, entry = session._open_project(project_path)
@@ -809,6 +820,9 @@ def _load(project_path, channels: Optional[Sequence[str]], session: Session):
                            "run `coppernicus si propose BOARD --driver REF.PIN`, paste its entry under si: "
                            "channels: and confirm it")
     names = list(dict.fromkeys(str(n) for n in channels)) if channels else known
+    if one and len(names) != 1:
+        raise ServiceError(E.INVALID_INPUT, f"{path.name}: name the channel to export (its channels: "
+                           f"{', '.join(known)})", "give channel (--channel NAME)")
     unknown = [n for n in names if n not in known]
     if unknown:
         raise ServiceError(E.INVALID_INPUT, f"{path.name}: no SI channel named {', '.join(unknown)}",
@@ -1027,18 +1041,20 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     folder = _out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
     cache = default_cache()
     results: List[SiChannelResult] = []
-    for plan in plans:                     # an engine error is that channel's (it blocks only itself)
-        try:
-            est = _estimate(board, plan, stackup, settings, window_mm, cache, n)
-            if said is not None:
-                said(plan.name, est)
-            results.append(_extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est,
-                                    progress, cancelled, t_r_s=t_r_s,
-                                    waveform_error_pct_of_swing=proj.si.options.waveform_error_pct_of_swing))
-        except meshing.MesherUnavailable as e:
-            raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
-        except (EngineError, ValueError, RuntimeError) as e:
-            blocked.append(_failed(plan.name, e))
+    with session._solve_lock:              # one solve at a time per session, as solve_si and the PDN solves
+        for plan in plans:                 # an engine error is that channel's (it blocks only itself)
+            _check_cancel(cancelled, f"SI extraction of {plan.name}")
+            try:
+                est = _estimate(board, plan, stackup, settings, window_mm, cache, n)
+                if said is not None:
+                    said(plan.name, est)
+                results.append(_extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est,
+                                        progress, cancelled, t_r_s=t_r_s,
+                                        waveform_error_pct_of_swing=proj.si.options.waveform_error_pct_of_swing))
+            except meshing.MesherUnavailable as e:
+                raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
+            except (EngineError, ValueError, RuntimeError) as e:
+                blocked.append(_failed(plan.name, e))
     if not results:
         raise _none_left(path, blocked)
     stem = safe_file_name(path.stem)
@@ -1051,12 +1067,7 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                               SI.write_png(ch, folder / f"{base}_z0.png").resolve().as_posix())
     except OSError as e:
         raise _write_error(folder, e) from None
-    stack_warn = load_warn + [f"stackup: {w}" for w in stackup.warnings]
-    if proj.settings.copper_thickness_mm:
-        stack_warn.append("settings.copper_thickness_mm (" + ", ".join(proj.settings.copper_thickness_mm)
-                          + ") is a PI what-if, not applied to SI: the extraction uses the board's own "
-                          "copper thicknesses (an SI stackup what-if is a stackup variant, "
-                          "si.stackup_variants: M4)")
+    stack_warn = load_warn + [f"stackup: {w}" for w in stackup.warnings] + _pi_copper_warning(proj)
     stack_warn += name_warn
     result = SiExtractionResult(
         channels=results, target_pct=settings.control.target_error_pct,
@@ -1088,6 +1099,20 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     except OSError as e:
         raise _write_error(folder, e) from None
     return json.loads(text)
+
+
+def _pi_copper_warning(proj: Project) -> List[str]:
+    """``settings.copper_thickness_mm`` (a PI what-if) is not applied to SI: the warning, or none."""
+    if not proj.settings.copper_thickness_mm:
+        return []
+    return ["settings.copper_thickness_mm (" + ", ".join(proj.settings.copper_thickness_mm) + ") is a PI "
+            "what-if, not applied to SI: the extraction uses the board's own copper thicknesses (an SI "
+            "stackup what-if is a stackup variant, si.stackup_variants: M4)"]
+
+
+def _check_cancel(cancelled: Cancel, what: str) -> None:
+    if cancelled is not None and cancelled():
+        raise ServiceError(E.CANCELLED, f"{what} cancelled")
 
 
 def _out_folder(folder: Path) -> Path:
@@ -1141,6 +1166,12 @@ def _file_bases(stem: str, project_channels: Sequence[str],
 
 SETTLE_ROUND_TRIPS = 10         # the window's settling allowance after the last edge (stop-time rule)
 NOMINAL = "nominal"             # a simple model's one corner
+# The transient's time estimate: seconds per grid step = SECONDS_PER_STEP + SECONDS_PER_STEP_PER_ELEMENT x
+# the circuit's elements, measured on the author's machine (one process): the examples' channels (6 and 12
+# elements, 16.3 to 16.7 us per step) and synthetic line ladders of 6 to 258 elements (16.1 to 31.2 us).
+# A figure, not a bound: another machine, or nonlinear (IBIS) elements, differ.
+SECONDS_PER_STEP = 16e-6
+SECONDS_PER_STEP_PER_ELEMENT = 0.06e-6
 
 SOLVE_ASSUMPTIONS = (
     f"Window (stop-time rule): the transient runs to the later of the stimulus' stop_s and the last edge's "
@@ -1148,9 +1179,13 @@ SOLVE_ASSUMPTIONS = (
     "delay "
     "(the sum of the delays of its lines, a bound on any route's), at least "
     f"{SETTLE_ROUND_TRIPS} 0-100 % ramps; a shorter stop_s is extended, with a warning. Each edge is "
-    "measured in "
-    "its own window (its start to the next edge's start, the last one to the window's end); an edge that has "
-    "not arrived or not settled at a probe inside its window is not judged there (ruling C1).",
+    "measured at each probe in its own window, anchored at the edge's arrival there (Step D review S I3): "
+    "from the stimulus' edge time plus the probe's arrival_delay_s to the next edge's (the last one to the "
+    "window's end). arrival_delay_s is the built circuit's shortest line delay from the driver's pad to the "
+    "probe (TLine delays summed along the fastest path, lumped elements counted as 0: a lower bound on the "
+    "arrival; 0 at the driver's pad); a delay pairs the driver's crossing in its window with the "
+    "receiver's in the receiver's. An edge that has not arrived or not settled at a probe inside its "
+    "window is not judged there (ruling C1).",
     "Edge time t_r: the shortest declared 0-100 % edge among the stimulus and the drivers (one stimulus "
     "schema): the extraction's electrically-short rule, the builder's merge decisions and the start step use "
     "it.",
@@ -1169,6 +1204,16 @@ SOLVE_ASSUMPTIONS = (
     "z0_max_ohm) "
     "together with the waveform verdicts of every corner: fail if one fails, else not judged if an item with "
     "a limit or threshold was not judged, else pass if one passed.",
+    "Estimate and run budget (Q11 a, Step D review S I2): before a transient runs, its first pair's grid "
+    "steps (stop time / start step for h0 and h0/2, and the blind-spot run when needed) and memory are "
+    "estimated, "
+    f"with its time at {SECONDS_PER_STEP * 1e6:g} us + {SECONDS_PER_STEP_PER_ELEMENT * 1e6:g} us per circuit "
+    "element per step (measured on the author's machine; a figure, not a bound). Steps beyond the engine's "
+    "run budget or memory beyond this machine's is solve_too_large unless confirm_large, which lifts the "
+    "step budget to the confirmed first pair's steps (a later halving beyond it stops with 'waveform error "
+    "target not reached', never silently) and the memory cap; without it each pair may use half of this "
+    "machine's memory (the engine's default). A channel that exceeds the budget while it runs is that "
+    "channel's error; the channels already solved are kept and written.",
     "Simple models: one corner, nominal. IBIS models are simulated from Task 3.3: until then a channel "
     "naming "
     "one is refused (si_channel_invalid).",
@@ -1210,6 +1255,7 @@ class _Ready:
     waveform_error_pct_of_swing: float = 1.0
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    arrival_s: Dict[str, float] = field(default_factory=dict)
 
 
 def _cannot_simulate(ch: SiChannel, project: Project) -> List[str]:
@@ -1320,9 +1366,10 @@ def _model_doc(r: _Ready) -> Dict[str, Any]:
 
 
 def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings, window_mm,
-             cache, workers: int, progress: Progress, cancelled: Cancel) -> _Ready:
+             cache, workers: int, progress: Progress, cancelled: Cancel, said: Said = None) -> _Ready:
     """Extract (the cache), check, build and size one channel (raises _Blocked for a channel that cannot
-    be simulated)."""
+    be simulated). ``said`` hears the extraction's estimate before the extraction and the transient's
+    once the circuit is built (each with ``stage`` and ``text``)."""
     from coppernicus.engine.si import build as B
     from coppernicus.engine.si import solve as so
     from coppernicus.engine.si.ibis.simple import SimpleModelError, simple_driver, simple_receiver
@@ -1344,15 +1391,20 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
     t_r, t_r_note = so.shortest_rise_0_100_s({"stimulus": stim.ramp_s,
                                               ch.driver.pin: so.rise_0_100_s(d.edge_10_90_s)})
     pct = float(opts.waveform_error_pct_of_swing)
+    what = f"SI solve of {plan.name}"
+    _check_cancel(cancelled, what)
     est = _estimate(board, plan, stackup, settings, window_mm, cache, workers)
+    if said is not None:                   # before the extraction runs (review S M2)
+        said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
+                         "text": f"{plan.name}: extraction {est['text']}"})
     extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
                           cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct)
-    if cancelled is not None and cancelled():
-        raise ServiceError(E.CANCELLED, f"SI solve of {plan.name} cancelled")
+    _check_cancel(cancelled, what)
     if progress is not None:
         progress(f"{plan.name}: building the circuit")
     inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
                               workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct)
+    _check_cancel(cancelled, what)
     if inputs.blocked:
         raise _Blocked(E.SI_CHANNEL_BLOCKED,
                        "cannot be built: " + "; ".join(i.message for i in inputs.issues))
@@ -1376,6 +1428,8 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
     if built.blocked:
         raise _Blocked(E.SI_CHANNEL_BLOCKED, "cannot be built: " + "; ".join(i.message for i in built.issues))
     thresholds, th_notes = _thresholds_of(ch)
+    reach = so.arrival_delays(built.circuit, built.probes[ch.driver.pin])
+    arrival = {pin: reach.get(node, 0.0) for pin, node in built.probes.items()}
     start = so.start_step(built.circuit, t_r, opts.timestep_factor)
     total = math.fsum(t for _, t in so.line_delays(built.circuit))
     allowance = SETTLE_ROUND_TRIPS * max(2.0 * total, t_r)
@@ -1388,27 +1442,42 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
                         f"{SETTLE_ROUND_TRIPS} "
                         f"round trips of the channel's {total:.4g} s of line): the window is extended to "
                         f"{window:.4g} s")
+    corners = [NOMINAL]
+    per_step = SECONDS_PER_STEP + SECONDS_PER_STEP_PER_ELEMENT * len(built.circuit.elements)
     run = so.first_pair_estimate(built.circuit, start.h0_s, window)
+    later = (len(corners) - 1) * int(math.ceil(window / start.h0_s - 1e-9))   # rule D: one run per corner
     machine = machine_memory_bytes()
     exceeds = machine is not None and run.memory_bytes > machine
-    corners = [NOMINAL]
+    max_steps = so.DEFAULT_MAX_STEPS
+    over_steps = run.steps > max_steps
+    seconds = (run.steps + later) * per_step
     x_text = est["text"]
     t_text = (f"transient: {run.steps} grid steps for the first pair (h0 {start.h0_s:.4g} s and h0/2 to "
-              f"{window:.4g} s; halvings add more), about {run.memory_bytes / 2 ** 20:.3g} MB"
+              f"{window:.4g} s; halvings add more) against a run budget of {max_steps} steps"
+              + (": over it" if over_steps else "")
+              + f", about {run.memory_bytes / 2 ** 20:.3g} MB"
               + (f" against this machine's {machine / 2 ** 30:.3g} GB" if machine else "")
               + (": it could exceed this machine's memory" if exceeds else "")
-              + "; its time is not estimated before it runs (the run's own time is in stats)")
+              + f"; about {seconds:.3g} s ({per_step * 1e6:.3g} us per step, a measured figure, not a bound; "
+              f"halvings add more)")
     estimate = {"channel": plan.name, "extraction": dict(est),
                 "transient": {"start_step_s": start.h0_s, "stop_s": window, "steps": run.steps,
-                              "memory_bytes": run.memory_bytes, "machine_memory_bytes": machine,
-                              "exceeds_memory": exceeds, "time_s": None, "corner_count": len(corners)},
+                              "max_steps": max_steps, "exceeds_steps": over_steps,
+                              "steps_later_corners": later, "memory_bytes": run.memory_bytes,
+                              "machine_memory_bytes": machine, "exceeds_memory": exceeds, "time_s": seconds,
+                              "time_per_step_s": per_step, "corner_count": len(corners)},
                 "text": f"{plan.name}: extraction {x_text}; {t_text}"}
+    if said is not None:                   # once the circuit is built, before its transient
+        said(plan.name, dict(estimate, stage="transient", text=f"{plan.name}: {t_text}"))
     assumptions = [t_r_note, f"copper at {temp_c:g} degC "
                              f"({temp_from})", *stim.assumptions, *built.assumptions,
                    *loss_notes, *th_notes]
+    warnings += [f"probe {pin}: not reached from the driver's pad through the circuit's elements: its "
+                 "windows start at the stimulus' edge times" for pin, node in built.probes.items()
+                 if node not in reach]
     warnings += list(stim.warnings) + list(inputs.warnings) + list(built.warnings) + loss_warn
     return _Ready(plan, ch, extraction, built, stim, t_r, t_r_note, start, window, allowance, total, corners,
-                  thresholds, d.v_low_v, d.v_high_v, loss, estimate, pct, assumptions, warnings)
+                  thresholds, d.v_low_v, d.v_high_v, loss, estimate, pct, assumptions, warnings, arrival)
 
 
 def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[Any]]:
@@ -1421,8 +1490,9 @@ def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[A
     built, ch = r.built, r.channel
     limits = {k: v for k, v in dataclasses.asdict(ch.limits).items() if v is not None and k in V.LIMIT_KEYS}
     band = limits.get("settling_band_v")
-    edges = M.edge_windows([e[0] for e in r.stimulus.edges], [e[1] for e in r.stimulus.edges],
-                           float(t[-1]))
+    times, directions = [e[0] for e in r.stimulus.edges], [e[1] for e in r.stimulus.edges]
+    windows = {pin: M.edge_windows(times, directions, float(t[-1]), delay_s=r.arrival_s.get(pin, 0.0))
+               for pin in built.probes}                    # each anchored at the edge's arrival there (I3)
     receivers = [x.pin for x in ch.receivers]
     roles = {ch.driver.pin: "driver", **{p: "receiver" for p in receivers}}
     probes: Dict[str, Any] = {}
@@ -1432,9 +1502,11 @@ def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[A
         th = r.thresholds.get(pin) if roles.get(pin) == "receiver" else None
         ms = [M.measure_edge(t, v, e, v_low_v=r.v_low_v, v_high_v=r.v_high_v,
                              vinl_v=None if th is None else th.vinl_v,
-                             vinh_v=None if th is None else th.vinh_v, settle_band_v=band) for e in edges]
+                             vinh_v=None if th is None else th.vinh_v, settle_band_v=band)
+              for e in windows[pin]]
         measured[pin] = ms
         probes[pin] = {"node": node, "role": roles.get(pin, "observe"),
+                       "arrival_delay_s": r.arrival_s.get(pin, 0.0),
                        "edges": [dataclasses.asdict(m) for m in ms]}
     entries: List[Any] = []
     delays = []
@@ -1442,11 +1514,11 @@ def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[A
     for pin in receivers:
         th = r.thresholds.get(pin)
         v_rx = res.node_voltages_v[built.probes[pin]]
-        for k, (e, m) in enumerate(zip(edges, measured[pin])):
+        for k, (e, m) in enumerate(zip(windows[ch.driver.pin], measured[pin])):
             entries += V.judge_edge(m, probe=pin, edge_index=k, thresholds=th, limits=limits)
             dm = M.pad_to_pad_delay(t, v_drv, v_rx, e, v_low_v=r.v_low_v, v_high_v=r.v_high_v,
                                     vinl_v=None if th is None else th.vinl_v,
-                                    vinh_v=None if th is None else th.vinh_v)
+                                    vinh_v=None if th is None else th.vinh_v, to_edge=m.edge)
             delays.append({"receiver": pin, "edge_index": k, **dataclasses.asdict(dm)})
             entries += V.judge_delay(dm, probe=pin, edge_index=k, thresholds=th, limits=limits, receiver=m)
     block = SI.corner_verdicts(entries)
@@ -1464,6 +1536,21 @@ def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[A
     return doc, entries
 
 
+def _percent(progress: Progress, text: str) -> Optional[Callable[[float], None]]:
+    """The engine's progress fraction as ``progress(text: N %)``, only when the whole percent grows (the
+    engine reports every 1000 steps; over MCP each report is a notification)."""
+    if progress is None:
+        return None
+    last = [-1]
+
+    def report(fraction: float) -> None:
+        n = int(100 * max(0.0, min(1.0, fraction)))
+        if n > last[0]:
+            last[0] = n
+            progress(f"{text}: {n} %")
+    return report
+
+
 def _run(r: _Ready, confirm_large: bool, progress: Progress, cancelled: Cancel):
     """The accepted transient of every corner (rule D: the later ones reuse the first's step), each
     measured and judged: ({corner: doc}, {corner: entries}, {corner: (times, {pin: volts})})."""
@@ -1471,27 +1558,30 @@ def _run(r: _Ready, confirm_large: bool, progress: Progress, cancelled: Cancel):
     from coppernicus.engine.si import solve as so
     swing = r.v_high_v - r.v_low_v
     pct = r.waveform_error_pct_of_swing
-    machine = r.estimate["transient"]["machine_memory_bytes"]
-    budget = so.RunBudget(max_memory_bytes=(2 ** 62 if confirm_large else machine))
+    tr_est = r.estimate["transient"]
+    if confirm_large:                      # the confirmed estimate is the budget (review S I2)
+        budget = so.RunBudget(max_steps=max(so.DEFAULT_MAX_STEPS, int(tr_est["steps"])),
+                              max_memory_bytes=2 ** 62)
+    else:                                  # the engine's own: half of this machine's memory (review S M1)
+        budget = so.RunBudget(max_steps=so.DEFAULT_MAX_STEPS, max_memory_bytes=None)
     docs, entries, waves = {}, {}, {}
     first = None
     for corner in r.corners:
         if progress is not None:
             progress(f"{r.plan.name}: transient, corner {corner}")
         try:
+            kw = dict(swing_v=swing, waveform_error_pct_of_swing=pct, budget=budget, cancel=cancelled,
+                      progress=_percent(progress, f"{r.plan.name}: transient, corner {corner}"))
             if first is None:
-                acc = so.accept_transient(r.built.circuit, r.start.h0_s, r.window_stop_s, swing_v=swing,
-                                          waveform_error_pct_of_swing=pct, budget=budget, cancel=cancelled)
+                acc = so.accept_transient(r.built.circuit, r.start.h0_s, r.window_stop_s, **kw)
                 first = acc
             else:
-                acc = so.reuse_transient(r.built.circuit, first, r.start.h0_s, r.window_stop_s, swing_v=swing,
-                                         waveform_error_pct_of_swing=pct, budget=budget, cancel=cancelled)
+                acc = so.reuse_transient(r.built.circuit, first, r.start.h0_s, r.window_stop_s, **kw)
         except Cancelled:
             raise ServiceError(E.CANCELLED, f"SI solve of {r.plan.name} cancelled") from None
         except so.BudgetExceeded as e:
             raise ServiceError(E.SOLVE_TOO_LARGE, f"{r.plan.name}, corner {corner}: {e}",
-                               "pass confirm_large: true to solve it anyway (ask the user first), or a "
-                               "slower edge or a shorter stimulus") from None
+                               TOO_LARGE_CONFIRMED_HINT if confirm_large else TOO_LARGE_HINT) from None
         docs[corner], entries[corner] = _measure_corner(r, acc, corner)
         waves[corner] = SiCornerWaves(corner, acc.step_s, acc.result.times_s,
                                       {pin: acc.result.node_voltages_v[node]
@@ -1511,11 +1601,14 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
     ``<project>_si_solve.json`` and, per channel, ``<project>_<channel>_si_waves.csv`` (the waveforms),
     ``..._si_waves.png`` and ``..._si_z0.png``. Every channel is checked first; a blocked channel blocks
     only itself (its entry carries the error), and when none is left one error names each. Before any
-    transient runs, each channel's estimate (the extraction's cuts and time, the transient's steps and
-    memory) is made; memory beyond this machine's is ``solve_too_large`` unless ``confirm_large``
-    (Q11 a: the estimate is always in the document). ``sweep`` is Task 3.6's: refused until then.
-    ``said(channel, estimate)`` hears each channel's estimate once it is made (before its transient);
-    ``progress(text)`` hears each stage, ``cancelled()`` is asked between legs and inside the runs."""
+    transient runs, each channel's estimate (the extraction's cuts and time, the transient's steps, memory
+    and time) is made; memory beyond this machine's or steps beyond the run budget is ``solve_too_large``
+    unless ``confirm_large`` (Q11 a: the estimate is always in the document; :data:`SOLVE_ASSUMPTIONS`). A
+    channel that exceeds the budget while it runs is that channel's error, the others kept. ``sweep`` is
+    Task 3.6's: refused until then. ``said(channel, estimate)`` hears each channel's extraction estimate
+    before its extraction (``stage`` "extraction") and its transient estimate once it is built (``stage``
+    "transient"); ``progress(text)`` hears each stage and the transient's whole percents, ``cancelled()``
+    is asked between the stages, between legs and inside the runs."""
     t0 = time.perf_counter()
     if sweep is not None:
         raise ServiceError(E.INVALID_INPUT, "sweep is not available yet (Task 3.6, the sweeps of D9)",
@@ -1533,7 +1626,7 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
         for plan in plans:
             try:
                 ready.append(_prepare(board, proj, plan, stackup, settings, window_mm, cache, n, progress,
-                                      cancelled))
+                                      cancelled, said))
             except _Blocked as b:
                 blocked.append(_blocked(plan.name, [(b.code, b.text)]))
             except meshing.MesherUnavailable as e:
@@ -1542,18 +1635,19 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
                 blocked.append(_failed(plan.name, e))
         if not ready:
             raise _none_left(path, blocked, "solved")
-        for r in ready:
-            if said is not None:
-                said(r.plan.name, r.estimate)
-        big = [r for r in ready if r.estimate["transient"]["exceeds_memory"]]
+        big = [r for r in ready if _too_large(r.estimate)]
         if big and not confirm_large:
             raise ServiceError(E.SOLVE_TOO_LARGE, f"{path.name}: SI solve of {big[0].estimate['text']}",
-                               "pass confirm_large: true to solve it anyway (ask the user first), or a "
-                               "slower edge or a shorter stimulus")
+                               TOO_LARGE_HINT)
         solved = []
-        for r in ready:
+        for r in ready:                    # one channel's failure never loses the others (review S I2)
+            _check_cancel(cancelled, f"SI solve of {r.plan.name}")
             try:
                 solved.append((r, *_run(r, confirm_large, progress, cancelled)))
+            except ServiceError as e:
+                if e.code != E.SOLVE_TOO_LARGE:
+                    raise
+                blocked.append({"name": r.plan.name, "code": e.code, "message": e.message, "hint": e.hint})
             except (EngineError, ValueError, RuntimeError) as e:
                 blocked.append(_failed(r.plan.name, e))
     if not solved:
@@ -1572,13 +1666,13 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
             channels.append((_channel_solve_doc(r, docs, csv_path, png, z0), entries, r.extraction))
     except OSError as e:
         raise _write_error(folder, e) from None
-    stack_warn = [f"stackup: {w}" for w in stackup.warnings] + name_warn
+    stack_warn = [f"stackup: {w}" for w in stackup.warnings] + _pi_copper_warning(proj) + name_warn
     doc = SI.solve_summary(
         channels, [SI.blocked_doc(b) for b in blocked], names,
         assumptions=list(SOLVE_ASSUMPTIONS) + list(ASSUMPTIONS) + list(stackup.assumptions)
         + [a for r, *_ in solved for a in r.assumptions + r.extraction.assumptions],
         warnings=load_warn + stack_warn + [f"{r.plan.name}: {w}" for r, *_ in solved
-                                           for w in r.warnings + r.extraction.warnings],
+                                           for w in _channel_warnings(r)],
         versions={"coppernicus": coppernicus.__version__, "extractor": EXTRACTOR_VERSION},
         estimate={"channels": [r.estimate for r in ready]},
         stats={"total_s": time.perf_counter() - t0, "channels": len(solved)},
@@ -1593,6 +1687,25 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
     except OSError as e:
         raise _write_error(folder, e) from None
     return json.loads(text)
+
+
+_PATH_WARNING = re.compile(r"net (?P<net>.+?), path \d+: (?P<body>.*)", re.S)   # a channel input's
+_LEG_WARNING = re.compile(r"leg \d+ \((?P<net>.+?)\): (?P<body>.*)", re.S)        # the extraction's
+
+
+def _channel_warnings(r: _Ready) -> List[str]:
+    """The channel's own warnings, then its extraction's, each once: a channel input's "net X, path N:
+    words" is left out when the extraction says "leg M (X): words", the same net and words (the queued
+    de-duplication: the pads' closed forms were said twice)."""
+    said = {(m["net"], m["body"]) for w in r.extraction.warnings if (m := _LEG_WARNING.fullmatch(w))}
+    own = [w for w in r.warnings if not ((m := _PATH_WARNING.fullmatch(w)) and (m["net"], m["body"]) in said)]
+    return list(dict.fromkeys(own + list(r.extraction.warnings)))
+
+
+def _too_large(estimate: Dict[str, Any]) -> bool:
+    """The estimate's transient exceeds this machine's memory or the run budget's steps (confirm_large)."""
+    t = estimate["transient"]
+    return bool(t["exceeds_memory"] or t["exceeds_steps"])
 
 
 def _threshold_lines(r: _Ready) -> Dict[str, Dict[str, float]]:
@@ -1622,7 +1735,7 @@ def _channel_solve_doc(r: _Ready, docs: Dict[str, Any], csv_path: Path, png: Pat
 # ------------------------------------------------------------- SPICE export (Task 2.7, spec D13, A7)
 
 #: The file names a netlist may be written to (never a board, a project or anything else).
-SPICE_SUFFIXES = (".cir", ".sp", ".spice", ".net")
+SPICE_SUFFIXES = (".cir", ".sp", ".spice")   # never .net, KiCad's netlist (Step D review S M7)
 #: Non-ASCII signs of the assumptions, spelled in ASCII for the netlist's comments (the exporter
 #: writes printable ASCII only and turns anything else into "?").
 _ASCII = {"Ω": "ohm", "µ": "u", "μ": "u", "ε": "eps", "δ": "delta", "Δ": "Delta", "≤": "<=", "≥": ">=",
@@ -1637,14 +1750,19 @@ def _ascii(text: str) -> str:
     return "".join(_ASCII.get(ch, ch) for ch in str(text))
 
 
-def _spice_path(path, folder_default: Path, stem: str, base: str, corner: str) -> Path:
-    if path is None:
-        return _out_folder(folder_default) / f"{stem}_{base}_si_{safe_file_name(corner)}.cir"
+def _check_spice_suffix(path) -> None:
     out = Path(path)
     if out.suffix.lower() not in SPICE_SUFFIXES:
         raise ServiceError(E.INVALID_INPUT, f"{out.name}: a netlist is written only to a file named "
                            f"{', '.join('*' + x for x in SPICE_SUFFIXES)}",
                            f"give a path ending in .cir (or {', '.join(SPICE_SUFFIXES[1:])})")
+
+
+def _spice_path(path, folder_default: Path, stem: str, base: str, corner: str) -> Path:
+    if path is None:
+        return _out_folder(folder_default) / f"{stem}_{base}_si_{safe_file_name(corner)}.cir"
+    out = Path(path)
+    _check_spice_suffix(out)
     _out_folder(out.parent)
     return out
 
@@ -1659,8 +1777,9 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     corner's accepted step h by :func:`coppernicus.engine.si.spice_export.export_spice` (Subcircuits
     flattened; ``.tran h window 0 h``: the maximum internal step is h): only element lines, ``.tran``
     and ``.end`` (A7: never ``.control``, ``shell``, ``.include``), the header carrying Coppernicus's
-    version, the channel, the corner and the assumptions in ASCII, never a path. ``path``: a ``.cir``,
-    ``.sp``, ``.spice`` or ``.net`` file (replaced if it exists), by default
+    version, the channel, the corner and what the solve reports (its assumptions and warnings, each
+    once) in ASCII, never a path. The path and the channel are checked before any work. ``path``: a
+    ``.cir``, ``.sp`` or ``.spice`` file (replaced if it exists; never ``.net``), by default
     ``<project>_<channel>_si_<corner>.cir`` in ``out_dir`` (default: this session's folder). Returns
     {kind, project, channel, corner, netlist_file, size_bytes, step_s, stop_s, probes {pin: the
     netlist's vector, e.g. "v(n3_clk)"}, accuracy (the native run's), assumptions, warnings,
@@ -1669,11 +1788,10 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     from coppernicus.engine.si.spice_export import SpiceExportError, export_spice
     t0 = time.perf_counter()
     session = session or Session()
+    if path is not None:                   # before any work (review S M8)
+        _check_spice_suffix(path)
     path_p, proj, board, names, plans, blocked, load_warn = _load(project, [channel] if channel else None,
-                                                                  session)
-    if channel is None and len(names) != 1:
-        raise ServiceError(E.INVALID_INPUT, f"{path_p.name}: name the channel to export (its channels: "
-                           f"{', '.join(names)})", "give channel (--channel NAME)")
+                                                                  session, one=True)
     if blocked:
         raise _none_left(path_p, blocked, "solved")
     (plan,) = plans
@@ -1681,6 +1799,8 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     n, _ = _workers(workers)
     stem = safe_file_name(path_p.stem)
     bases, _ = _file_bases(stem, [c.name for c in proj.si.channels], {plan.name})
+    out = _spice_path(path, Path(out_dir) if out_dir else session.out_dir() / "si", stem, bases[plan.name],
+                      corner)
     with session._solve_lock:
         try:
             r = _prepare(board, proj, plan, stackup, settings, proj.si.options.window_mm, default_cache(), n,
@@ -1694,12 +1814,9 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
         if corner not in r.corners:
             raise ServiceError(E.INVALID_INPUT, f"{plan.name} has no corner {corner!r} (its corners: "
                                f"{', '.join(r.corners)})", f"give one of {', '.join(r.corners)}")
-        if r.estimate["transient"]["exceeds_memory"] and not confirm_large:
+        if _too_large(r.estimate) and not confirm_large:
             raise ServiceError(E.SOLVE_TOO_LARGE, f"{path_p.name}: SI solve of {r.estimate['text']}",
-                               "pass confirm_large: true to solve it anyway (ask the user first), or a "
-                               "slower edge or a shorter stimulus")
-        out = _spice_path(path, Path(out_dir) if out_dir else session.out_dir() / "si", stem,
-                          bases[plan.name], corner)
+                               TOO_LARGE_HINT)
         try:
             docs, _, _ = _run(r, confirm_large, progress, cancelled)
         except (EngineError, ValueError, RuntimeError) as e:
@@ -1709,8 +1826,12 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     assumptions = [f"channel {plan.name}, corner {corner}, of {path_p.name}: written at the accepted step "
                    f"{step:.6g} s (the native run's timestep error {acc['timestep_err_v']:.3g} V, "
                    f"{acc['timestep_err_pct_of_swing']:.3g} % of the swing) to the window's end "
-                   f"{r.window_stop_s:.6g} s"] + [_ascii(a) for a in r.assumptions + r.extraction.assumptions]
-    warnings = [_ascii(w) for w in load_warn + r.warnings]
+                   f"{r.window_stop_s:.6g} s"]
+    assumptions += list(SOLVE_ASSUMPTIONS) + list(ASSUMPTIONS) + list(stackup.assumptions)   # S M6
+    assumptions = list(dict.fromkeys(_ascii(a) for a in assumptions + r.assumptions
+                                     + r.extraction.assumptions))
+    stack_warn = [f"stackup: {w}" for w in stackup.warnings] + _pi_copper_warning(proj)
+    warnings = list(dict.fromkeys(_ascii(w) for w in load_warn + stack_warn + _channel_warnings(r)))
     try:
         net = export_spice(r.built.circuit, step_s=step, stop_s=r.window_stop_s,
                            title=f"channel {plan.name}, corner {corner} ({path_p.name})",

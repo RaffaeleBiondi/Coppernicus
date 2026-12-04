@@ -2,7 +2,10 @@
 
 Input: a probe's samples ``v(t)`` (V at s, strictly increasing times, the transient's recorded grid)
 and an :class:`Edge`, the window from the edge's start to the next edge's start (or the run's end),
-with its direction. Windows are half-open, [start, end): a sample or a crossing exactly on the
+with its direction. The caller anchors the windows: at the stimulus' edge times, or at the edge's
+arrival at that probe (:func:`edge_windows` with ``delay_s``, the delay to the probe; the SI solve
+does so, Step D review S I3, so a probe's window k never holds an earlier edge's response).
+Windows are half-open, [start, end): a sample or a crossing exactly on the
 boundary between two windows belongs to the later one; the run's last sample stays in the window
 that ends there. Nothing here knows the circuit: the levels it measures against are stated by the
 caller (``v_low_v``/``v_high_v``: the driver's rails or DC levels; the receiver's VIL/VIH when known).
@@ -129,7 +132,8 @@ class Crossing:
 @dataclass(frozen=True)
 class Edge:
     """One edge's window: its direction and the times it runs between (s): the edge's start (the
-    stimulus' edge time) to the next edge's start or the end of the run."""
+    stimulus' edge time, plus the delay to the probe when the window is anchored at the edge's arrival
+    there) to the next edge's start (likewise) or the end of the run."""
 
     direction: str
     t_start_s: float
@@ -215,6 +219,7 @@ class DelayMeasurement:
     delay_threshold_last_s: Optional[float]
     notes: Tuple[str, ...]
     assumptions: Tuple[str, ...]
+    to_edge: Optional[Edge] = None     # the receiver's own window, when it is not ``edge`` (the driver's)
 
 
 # ---------------------------------------------------------------------------- helpers
@@ -294,13 +299,20 @@ def crossings(t_s, v_v, level_v: float, *, t_from_s: Optional[float] = None,
     return _crossings(t, v, _finite("level_v", level_v), t_from_s, t_to_s)
 
 
-def edge_windows(edge_times_s: Sequence[float], directions: Sequence[str], stop_s: float) -> Tuple[Edge, ...]:
-    """The window of each edge: from its start to the next edge's start; the last one to ``stop_s``."""
+def edge_windows(edge_times_s: Sequence[float], directions: Sequence[str], stop_s: float, *,
+                 delay_s: float = 0.0) -> Tuple[Edge, ...]:
+    """The window of each edge: from its start to the next edge's start; the last one to ``stop_s``.
+    ``delay_s`` (>= 0): the edge's delay to the probe, which shifts every start (the edge's arrival
+    there) but not ``stop_s``."""
     times = [_finite("edge time", x) for x in edge_times_s]
     if len(times) != len(directions):
         raise ValueError("one direction per edge time")
-    ends = times[1:] + [_finite("stop_s", stop_s)]
-    return tuple(Edge(d, a, b) for d, a, b in zip(directions, times, ends))
+    d = _finite("delay_s", delay_s)
+    if d < 0.0:
+        raise ValueError(f"delay_s must be >= 0, got {delay_s!r}")
+    starts = [t + d for t in times]
+    ends = starts[1:] + [_finite("stop_s", stop_s)]
+    return tuple(Edge(e, a, b) for e, a, b in zip(directions, starts, ends))
 
 
 def measure_edge(t_s, v_v, edge: Edge, *, v_low_v: float, v_high_v: float, vinl_v: Optional[float] = None,
@@ -478,14 +490,20 @@ def measure_edge(t_s, v_v, edge: Edge, *, v_low_v: float, v_high_v: float, vinl_
 
 def pad_to_pad_delay(t_s, v_from_v, v_to_v, edge: Edge, *, v_low_v: float, v_high_v: float,
                      to_v_low_v: Optional[float] = None, to_v_high_v: Optional[float] = None,
-                     vinl_v: Optional[float] = None, vinh_v: Optional[float] = None) -> DelayMeasurement:
+                     vinl_v: Optional[float] = None, vinh_v: Optional[float] = None,
+                     to_edge: Optional[Edge] = None) -> DelayMeasurement:
     """Pad-to-pad delays of one edge (plan Q5 a): from the driver pad's (``v_from_v``) first crossing
     of 50 % of its stated swing (``v_low_v``..``v_high_v``) to the receiver pad's (``v_to_v``) first
     crossing of 50 % of its stated swing (``to_v_low_v``..``to_v_high_v``, by default the same), and
     to the receiver's first and last crossing of its threshold (VIH on a rising edge, VIL on a falling
-    one) in the edge's direction. ``None`` where a crossing does not happen in the window (notes)."""
-    if not isinstance(edge, Edge):
-        raise ValueError("edge must be an Edge")
+    one) in the edge's direction. The driver's crossings are taken in ``edge``, the receiver's in
+    ``to_edge`` (its own window, e.g. anchored at the edge's arrival there; default ``edge``), of the
+    same direction. ``None`` where a crossing does not happen in its window (notes)."""
+    if not isinstance(edge, Edge) or not (to_edge is None or isinstance(to_edge, Edge)):
+        raise ValueError("edge (and to_edge, when given) must be an Edge")
+    if to_edge is not None and to_edge.direction != edge.direction:
+        raise ValueError(f"to_edge is {to_edge.direction}, the driver's edge {edge.direction}")
+    rx_edge = edge if to_edge is None else to_edge
     t, v_from = _arrays(t_s, v_from_v)
     _, v_to = _arrays(t, v_to_v)
     lo, hi = _finite("v_low_v", v_low_v), _finite("v_high_v", v_high_v)
@@ -498,7 +516,7 @@ def pad_to_pad_delay(t_s, v_from_v, v_to_v, edge: Edge, *, v_low_v: float, v_hig
     notes = []
     level_from, level_to = lo + 0.5 * (hi - lo), to_lo + 0.5 * (to_hi - to_lo)
     t_from = _first(_window_crossings(t, v_from, level_from, edge), d)
-    t_to = _first(_window_crossings(t, v_to, level_to, edge), d)
+    t_to = _first(_window_crossings(t, v_to, level_to, rx_edge), d)
     if t_from is None:
         notes.append(f"the driver pad does not cross 50 % of its swing ({level_from:g} V) {d} in the window")
     if t_to is None:
@@ -507,7 +525,7 @@ def pad_to_pad_delay(t_s, v_from_v, v_to_v, edge: Edge, *, v_low_v: float, v_hig
     th_name = th = t_first = t_last = None
     if vinl is not None:
         th_name, th = ("VIH", vinh) if d == RISING else ("VIL", vinl)
-        cs = _window_crossings(t, v_to, th, edge)
+        cs = _window_crossings(t, v_to, th, rx_edge)
         t_first = _first(cs, d)
         if not cs:
             notes.append(f"the receiver pad does not cross {th_name} ({th:g} V) in the window")
@@ -523,4 +541,5 @@ def pad_to_pad_delay(t_s, v_from_v, v_to_v, edge: Edge, *, v_low_v: float, v_hig
                             t_threshold_first_s=t_first, t_threshold_last_s=t_last,
                             delay_threshold_first_s=first_delay, delay_threshold_last_s=last_delay,
                             notes=tuple(notes),
-                            assumptions=(ASSUMPTIONS[0], WINDOW_ASSUMPTION, ASSUMPTIONS[-1]))
+                            assumptions=(ASSUMPTIONS[0], WINDOW_ASSUMPTION, ASSUMPTIONS[-1]),
+                            to_edge=to_edge)

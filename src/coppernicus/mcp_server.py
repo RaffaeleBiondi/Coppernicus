@@ -357,8 +357,9 @@ def _register_si_ibis_tools(mcp: MCPServer) -> None:
 # ------------------------------------------------------------- si (Task 2.6: propose, extract, solve)
 
 def _register_si_tools(mcp: MCPServer, session: Session) -> None:
-    """si_propose_channel, si_extract and si_solve (READ_ONLY: they read the board and the project;
-    their CSV, PNG and summary files go to this server's output folder), over
+    """si_propose_channel (READ_ONLY: it reads the board), si_extract and si_solve (WRITES_FILE, as the
+    PDN solve tools: they read the board and the project and write their CSV, PNG and summary files
+    into this server's output folder) and si_export_spice (WRITES_FILE: the netlist), over
     :mod:`coppernicus.service.si`, the path the CLI takes (A1)."""
     from coppernicus.service import si as service
 
@@ -382,7 +383,7 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         return _call("si_propose_channel", service.si_propose_channel, board_path, net=net, driver=driver,
                      window_mm=window_mm, session=session)
 
-    @mcp.tool(annotations=READ_ONLY)
+    @mcp.tool(annotations=WRITES_FILE)
     def si_extract(project_path: Annotated[str, Field(description="Absolute path to a "
                                                                   "*.coppernicus.yml project file.")],
                    ctx: Context,
@@ -400,15 +401,16 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         return _call("si_extract", service.si_extract, project_path, channels, progress=bridge.progress,
                      cancelled=bridge.cancelled, session=session)
 
-    @mcp.tool(annotations=READ_ONLY)
+    @mcp.tool(annotations=WRITES_FILE)
     def si_solve(project_path: Annotated[str, Field(description="Absolute path to a "
                                                                 "*.coppernicus.yml project file.")],
                  ctx: Context,
                  channels: Annotated[Optional[list[str]], Field(
                      description="Channels to solve (default: every one).")] = None,
                  confirm_large: Annotated[bool, Field(
-                     description="Solve even when the estimate exceeds this machine's memory (otherwise "
-                                 "refused with the estimate: solve_too_large). Ask the user first.")] = False,
+                     description="Solve even when the estimate exceeds this machine's memory or the run "
+                                 "budget's steps (otherwise refused with the estimate: solve_too_large). Ask "
+                                 "the user first.")] = False,
                  ) -> dict[str, Any]:
         """The SI channels' transient, as `coppernicus si solve --json`: each channel extracted, built
         and solved at an accepted time step per corner (simple models: one corner, nominal), every
@@ -418,9 +420,11 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         corner gives its accuracy (timestep_err_v, the extraction's error): reported, never a fail.
         Without thresholds or limits nothing is judged (do not invent them: ask the user, or a
         JESD8 preset the user chooses). Heavy: the estimate (extraction cuts and time, transient
-        steps and memory) is in the result; over this machine's memory nothing is solved and the
-        call is refused (solve_too_large) unless confirm_large. Waveform CSV and PNG and the Z0
-        PNG go to this server's output folder (paths in the result)."""
+        steps, memory and time) is in the result; over this machine's memory or the run budget's
+        steps nothing is solved and the call is refused (solve_too_large) unless confirm_large; a
+        channel over the budget while it runs is that channel's error, the others kept. Progress
+        reports each stage and the transient's percent. Waveform CSV and PNG and the Z0 PNG go to
+        this server's output folder (paths in the result)."""
         bridge = _Bridge(ctx)
         return _call("si_solve", service.solve_si, project_path, channels, confirm_large=confirm_large,
                      progress=bridge.progress, cancelled=bridge.cancelled, session=session)
@@ -432,14 +436,14 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                         channel: Annotated[Optional[str], Field(
                             description="The channel (needed when the project has several).")] = None,
                         path: Annotated[Optional[str], Field(
-                            description="Absolute path of the netlist to write (.cir, .sp, .spice or "
-                                        ".net; replaced if it exists); default: this server's output "
+                            description="Absolute path of the netlist to write (.cir, .sp or .spice; "
+                                        "replaced if it exists); default: this server's output "
                                         "folder.")] = None,
                         corner: Annotated[str, Field(
                             description="The corner (simple models: nominal).")] = "nominal",
                         confirm_large: Annotated[bool, Field(
-                            description="Solve even when the estimate exceeds this machine's memory. Ask the "
-                                        "user first.")] = False,
+                            description="Solve even when the estimate exceeds this machine's memory or the "
+                                        "run budget's steps. Ask the user first.")] = False,
                         ) -> dict[str, Any]:
         """One SI channel's built circuit as an ngspice netlist, as `coppernicus si export --json`: the
         channel solved as si_solve does, then written at the corner's accepted step (.tran h window 0

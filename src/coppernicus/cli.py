@@ -23,9 +23,11 @@
                                                 an SI channel proposal and the project entry to paste
     coppernicus si extract PROJECT [--channel NAME ...] [--out DIR] [--workers N] [--json] [-v]
                                                 the SI channels' line constants and their accuracy
-    coppernicus si solve PROJECT [--channel NAME ...] [--out DIR] [--json] [--html PATH] [--csv PATH]
-                             [--confirm-large] [-v]   the SI channels' waveforms, measured and judged
-    coppernicus si export PROJECT --spice PATH [--channel NAME] [--corner NAME] [--json]
+    coppernicus si solve PROJECT [--channel NAME ...] [--out DIR] [--workers N] [--json]
+                             [--html [PATH]] [--csv PATH] [--confirm-large] [-v]
+                                                the SI channels' waveforms, measured and judged
+    coppernicus si export PROJECT --spice PATH [--channel NAME] [--corner NAME] [--workers N]
+                              [--confirm-large] [--json] [-v]
                                                 a channel's circuit as an ngspice netlist
 
 ``solve``, ``ac``, ``noise`` and ``tolerance`` take ``--mesher NAME``: ``rust`` (the default,
@@ -58,14 +60,15 @@ thresholds and the channel's limits, with its Z0 sections as ``si extract`` judg
 judged item passed, 1 a limit or threshold failed, 3 an item not judged (a receiver without
 thresholds, an edge that has not arrived or settled in its window, a limit held back...), 2
 on an error or a blocked channel (one that cannot be simulated yet, an IBIS model before Task 3.3,
-a run beyond this machine's memory without ``--confirm-large``); precedence 2, 1, 3, 0. The time
-step's accuracy is reported, never a fail. It writes ``<project>_si_solve.json`` (the document
-``--json`` prints) and, per channel, the waveforms' CSV and PNG and the Z0 profile PNG; ``--csv``
-writes the verdict table and ``--html`` an offline report. ``si export --spice PATH`` writes one
+a run beyond this machine's memory or the run budget's steps without ``--confirm-large``); precedence
+2, 1, 3, 0. The time step's accuracy is reported, never a fail. It writes ``<project>_si_solve.json``
+(the document ``--json`` prints) and, per channel, the waveforms' CSV and PNG and the Z0 profile PNG;
+``--csv`` writes the verdict table (a ``.csv`` file) and ``--html`` an offline report (a ``.html`` or
+``.htm`` file), both checked before the solve. ``si export --spice PATH`` writes one
 channel's built circuit (``--channel``, needed when the project has several; ``--corner``, default
 nominal) as an ngspice netlist at its accepted step (Task 2.7): element lines, ``.tran`` and ``.end``
 only, never ``.control``, ``shell`` or ``.include``; Coppernicus never runs it. Exit 0, or 2 on an
-error (a path not ending in .cir, .sp, .spice or .net, a blocked channel...).
+error (a path not ending in .cir, .sp or .spice, a blocked channel...).
 
 ``si ibis import FILE [--json]`` copies a .ibs (with the .pkg its [Package Model] names) or a .pkg
 file into the user's IBIS library after reading it; ``si ibis list [--library] [--json]`` shows the
@@ -904,6 +907,11 @@ def _cmd_si_solve(args) -> int:
     from coppernicus.service import ServiceError
     from coppernicus.service import si as service
     from coppernicus.signal_integrity import solve_text, write_solve_csv
+    for opt, value, suffixes in (("--csv", args.csv, (".csv",)), ("--html", args.html, (".html", ".htm"))):
+        if value and Path(value).suffix.lower() not in suffixes:   # never the board or the project (S M10)
+            return _fail(args, "invalid_input", f"{Path(value).name}: {opt} writes only a file named "
+                         + " or ".join("*" + x for x in suffixes) + " (checked before the solve)",
+                         f"give a path ending in {suffixes[0]}")
     stream = sys.stderr if args.json else sys.stdout
     out_dir = Path(args.out) if args.out else Path(args.project).resolve().parent / "results"
     progress = (lambda m: print(f"    … {m}", file=stream, flush=True)) if args.verbose else None
@@ -1285,11 +1293,14 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--channel", action="append", metavar="NAME", help="a channel to solve (default: all)")
     q.add_argument("--out",
                    help="folder for the waveforms, PNGs and summary (default: results/ next to the project)")
-    q.add_argument("--csv", metavar="PATH", help="also write the verdict table (one row per item)")
+    q.add_argument("--csv", metavar="PATH",
+                   help="also write the verdict table (one row per item; a .csv file)")
     q.add_argument("--html", nargs="?", const="", default=None, metavar="PATH",
-                   help="also write an offline HTML report (default path: <out>/<project>_si_report.html)")
+                   help="also write an offline HTML report (a .html or .htm file; default path: "
+                        "<out>/<project>_si_report.html)")
     q.add_argument("--confirm-large", action="store_true",
-                   help="solve even when the estimate exceeds this machine's memory")
+                   help="solve even when the estimate exceeds this machine's memory or the run budget's "
+                        "steps")
     q.add_argument("--workers", type=int, metavar="N",
                    help="processes for the cuts to solve (as si extract)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
@@ -1300,11 +1311,12 @@ def build_parser() -> argparse.ArgumentParser:
                                      "Coppernicus)")
     q.add_argument("project")
     q.add_argument("--spice", required=True, metavar="PATH",
-                   help="the netlist file to write (.cir, .sp, .spice or .net; replaced if it exists)")
+                   help="the netlist file to write (.cir, .sp or .spice; replaced if it exists)")
     q.add_argument("--channel", metavar="NAME", help="the channel (needed when the project has several)")
     q.add_argument("--corner", default="nominal", help="the corner (default: nominal)")
     q.add_argument("--confirm-large", action="store_true",
-                   help="solve even when the estimate exceeds this machine's memory")
+                   help="solve even when the estimate exceeds this machine's memory or the run budget's "
+                        "steps")
     q.add_argument("--workers", type=int, metavar="N", help="processes for the cuts to solve")
     q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
     q.add_argument("--json", action="store_true",
