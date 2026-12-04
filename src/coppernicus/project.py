@@ -1391,6 +1391,10 @@ _WINDOWS_DEVICES = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in r
                               *(f"LPT{i}" for i in range(1, 10)),
                               *(f"{d}{s}" for d in ("COM", "LPT") for s in "\u00b9\u00b2\u00b3")})
 _WINDOWS_FORBIDDEN = frozenset('<>:"/\\|?*')
+#: The files the IBIS library takes (0.6: IBIS and package files; spec A7), matched in any case.
+LIBRARY_SUFFIXES = (".ibs", ".pkg")
+#: The longest file name in bytes (UTF-8): ext4's limit (NTFS and APFS count 255 characters).
+MAX_NAME_BYTES = 255
 
 
 class IbisLibraryError(ProjectError):
@@ -1409,8 +1413,9 @@ def library_file_name_problem(name: Any) -> Optional[str]:
     """Why ``name`` cannot be a file of the user's IBIS library, or None: it must be a bare file
     name, the same on Windows, macOS and Linux (no folder, drive, '..', leading '~' or '.', control
     character, character Windows refuses (``< > : " / \\ | ? *``), leading or trailing space,
-    trailing dot, or Windows device name such as CON or nul.ibs). One rule for a project's
-    ``library`` entries and for the library's import (Task 3.5)."""
+    trailing dot, or Windows device name such as CON or nul.ibs), a .ibs or .pkg file
+    (:data:`LIBRARY_SUFFIXES`), at most :data:`MAX_NAME_BYTES` bytes in UTF-8. One rule for a
+    project's ``library`` entries and for the library's import (Task 3.5; Step D review I M7)."""
     if not isinstance(name, str) or name in ("", ".", ".."):
         return "is empty or not a file name"
     if any(ord(c) < 32 or ord(c) == 127 for c in name):
@@ -1425,6 +1430,10 @@ def library_file_name_problem(name: Any) -> Optional[str]:
         return "is a Windows device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, whatever the extension)"
     if PurePosixPath(name).name != name or PureWindowsPath(name).name != name:
         return "is not a bare file name"
+    if not name.lower().endswith(LIBRARY_SUFFIXES):
+        return "is not a .ibs or .pkg file (0.6 imports IBIS and package files)"
+    if len(name.encode("utf-8", errors="surrogatepass")) > MAX_NAME_BYTES:
+        return f"is longer than {MAX_NAME_BYTES} bytes in UTF-8"
     return None
 
 
