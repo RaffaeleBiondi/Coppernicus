@@ -9,7 +9,13 @@ Gates (plan Tasks 4.1 + 4.2, owner-approved):
 - a dielectric-thickness variant equals a direct extraction of a synthetic board written with that
   thickness (``write_strip_kicad_pcb``) to 1e-9 (same geometry, same mesh: an identity, GC9);
 - re-running a variant set does 0 new solves (hits = cuts x variants);
-- on the examples, the assumed materials show their Z0 range (E4 M4).
+- on the examples, the assumed materials show their Z0 range (E4 M4): on the board the example projects
+  use (examples/si/si.kicad_pcb), the solder masks' cited default εr shows a computed, non-zero range.
+
+Step D fix wave (review V): one combined range per cited default (I3), the copper ranges report R_dc and
+the conductor loss (I2), first-run counts without leg reuse (M2), a copper-thickness and an etch variant
+through extraction (M3, M5), a mask-εr variant on masks without thickness warns (M1), the variant hands
+the service an engine Board (M7).
 
 Synthetic boards only (GC7).
 """
@@ -17,6 +23,7 @@ Synthetic boards only (GC7).
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +35,7 @@ from coppernicus.engine import synthetic as syn
 from coppernicus.engine.board import Board, EngineError
 from coppernicus.engine.si import extract as X
 from coppernicus.engine.si import variants as V
+from coppernicus.engine.si.loss import loss_estimate
 from coppernicus.engine.si.sections import dielectric_bands
 from coppernicus.engine.si.stackup import (
     DEFAULTS,
@@ -46,6 +54,9 @@ pytestmark = pytest.mark.skipif("rust" not in meshing.available(),
 EXACT = 1e-9
 REPO = Path(__file__).resolve().parents[1]
 STRIP_REFS = {"B.Cu": ("GND",)}
+SI_BOARD = REPO / "examples" / "si" / "si.kicad_pcb"
+SI_REFS = {"In1.Cu": ("GND",)}
+MASKS = "solder_mask_epsilon_r:F.Mask + B.Mask"   # the masks' one cited default (ruling V-I3)
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -111,7 +122,8 @@ def test_an_override_outside_its_typical_range_is_a_warning(tmp_path):
     lo, hi = DEFAULTS["fr4_epsilon_r"].typical_range
     assert any("epsilon_r" in w and "6" in w and f"{lo:g} to {hi:g}" in w for w in new)
     assert any("loss_tangent" in w for w in new) and any("resistivity" in w for w in new)
-    assert out.dielectrics[0].sublayers[0].epsilon_r.value == 6.0          # applied, not refused
+    # applied, not refused: the stored override, exact by construction (GC9's 1e-9)
+    assert out.dielectrics[0].sublayers[0].epsilon_r.value == pytest.approx(6.0, rel=EXACT)
 
 
 def test_material_default_citations_ship_labelled_unverified():
@@ -154,7 +166,8 @@ def test_stackup_variant_sets_materials_and_scales_sublayers(tmp_path):
     d1, d2 = out.dielectrics
     assert d1.thickness_mm == pytest.approx(0.3, rel=EXACT)
     assert [x.thickness_mm for x in d1.sublayers] == pytest.approx([0.2, 0.1], rel=EXACT, abs=0.0)
-    assert all(x.epsilon_r.value == 4.1 and x.epsilon_r.source == "project" for x in d1.sublayers)
+    assert all(x.epsilon_r.value == pytest.approx(4.1, rel=EXACT) and x.epsilon_r.source == "project"
+               for x in d1.sublayers)                                      # stored as given (GC9)
     assert all("thin" in x.epsilon_r.citation for x in d1.sublayers)
     assert d1.sublayers[0].loss_tangent == s.dielectrics[0].sublayers[0].loss_tangent   # untouched
     assert d2 == s.dielectrics[1]
@@ -181,7 +194,9 @@ def test_variant_board_restacks_every_z():
     new = V.variant_board(snap, v)
     cu = {c.name: c for c in new.stackup.copper}
     old = {c.name: c for c in snap.stackup.copper}
-    assert cu["F.Cu"].thickness_mm == 0.07 and cu["In1.Cu"].thickness_mm == old["In1.Cu"].thickness_mm
+    # restack keeps the thicknesses it is given: exact by construction (GC9's 1e-9)
+    assert cu["F.Cu"].thickness_mm == pytest.approx(0.07, rel=EXACT)
+    assert cu["In1.Cu"].thickness_mm == pytest.approx(old["In1.Cu"].thickness_mm, rel=EXACT)
     assert cu["F.Cu"].z_bottom_mm - cu["In1.Cu"].z_top_mm == pytest.approx(0.3, rel=EXACT)
     assert cu["B.Cu"].z_bottom_mm == pytest.approx(0.0, abs=1e-12)
     assert cu["In1.Cu"].z_bottom_mm == pytest.approx(old["In1.Cu"].z_bottom_mm, abs=1e-12)
@@ -206,7 +221,7 @@ def test_a_thickness_variant_moves_the_barrels_not_the_routing():
     g2 = net_graph(board_v, g.net)
     q = V.variant_path(p, g2)
     st = board_v.stackup
-    assert q.track_length_mm == p.track_length_mm and q.nodes == p.nodes
+    assert q.track_length_mm == pytest.approx(p.track_length_mm, rel=EXACT) and q.nodes == p.nodes
     assert q.barrel_length_mm == pytest.approx(st.layer(syn.F).z_mid_mm - st.layer(syn.B).z_mid_mm, abs=1e-12)
     assert q.barrel_length_mm > p.barrel_length_mm
     other = net_graph(syn.stripline_board(), syn.Stripline.NET)
@@ -319,6 +334,127 @@ def test_variant_names_must_be_unique(tmp_path):
                            syn.si_materials(), [v, v])
 
 
+def test_a_copper_thickness_variant_equals_the_board_written_with_that_copper(tmp_path):
+    """Review V-M3: copper thickness → cut → Z0 / R_dc through extraction. The strip written with 1 oz
+    copper, varied to 0.07 mm on F.Cu and B.Cu, against the strip written with 0.07 mm copper: same cut
+    keys, same mesh, the extraction equal to 1e-9 relative (an identity, GC9). The line's R_dc from the ρ
+    range on the variant's legs is half the nominal's to 1e-9: R_dc = ρ/(W·T), rectangles (no etch)."""
+    thin = Board.open(_strip(tmp_path, "cu1", epsilon_r=4.3, loss_tangent=0.02))
+    thick = Board.open(_strip(tmp_path, "cu2", copper_mm=0.07, epsilon_r=4.3, loss_tangent=0.02))
+    v = V.StackupVariant("2 oz", copper_thickness_mm={"F.Cu": 0.07, "B.Cu": 0.07})
+    st = board_si_stackup(thin)
+    (got,) = V.extract_variants(thin, _legs(thin), STRIP_REFS, st, [v], cache=_fresh(tmp_path, "a"))
+    want = X.extract_channel(thick, *_legs(thick)[0], STRIP_REFS, board_si_stackup(thick),
+                             cache=_fresh(tmp_path, "b"))
+    ext = got.legs[0].extraction
+    assert ext.counts["solves"] > 0 and want.counts["solves"] > 0
+    for s, t in _seg_pairs(ext, want):
+        assert s.cut_keys == t.cut_keys and s.window_mm == t.window_mm
+        e, f = s.extraction, t.extraction
+        assert e.mesh_nodes == f.mesh_nodes
+        assert _rel(e.z_line_ohm, f.z_line_ohm) <= EXACT and _rel(e.delay_s_per_m, f.delay_s_per_m) <= EXACT
+    cache = _fresh(tmp_path, "c")
+    nominal = X.extract_channel(thin, *_legs(thin)[0], STRIP_REFS, st, cache=cache)
+
+    def r_dc(exts, stackup):
+        (rho,) = [r for r in V.material_ranges(exts, stackup, temp_c=20.0, cache=cache)
+                  if r.key == "copper_resistivity_ohm_m"]
+        return [s.r_dc_ohm_per_m for s in rho.sections]
+    for a, b in zip(r_dc([leg.extraction for leg in got.legs], got.stackup), r_dc(nominal, st), strict=True):
+        assert _rel(a, b / 2.0) <= EXACT
+
+
+def test_an_etch_variant_is_applied_through_the_extractor_settings(tmp_path):
+    """Review V-M5 (ruling: an etch-only variant is applied through the extractor settings, never a silent
+    "no change"): the variant's etch k replaces the run's own in its extraction's settings, equal to a
+    direct extraction with that setting to 1e-9 (same settings, same mesh: an identity, GC9); a narrower
+    top raises Z0; describe() names it."""
+    board = Board.open(_strip(tmp_path, epsilon_r=4.3, loss_tangent=0.02))
+    st = board_si_stackup(board)
+    v = V.StackupVariant("etched", etch_top_width_reduction_mm_per_mm=0.7)
+    assert not any("no change" in line for line in V.describe(v))
+    assert any("etch" in line and "0.7" in line for line in V.describe(v))
+    (got,) = V.extract_variants(board, _legs(board), STRIP_REFS, st, [v], cache=_fresh(tmp_path, "a"))
+    ext = got.legs[0].extraction
+    assert ext.settings.etch_top_width_reduction_mm_per_mm == pytest.approx(0.7, rel=EXACT)
+    settings = X.ExtractorSettings(etch_top_width_reduction_mm_per_mm=0.7)
+    want = X.extract_channel(board, *_legs(board)[0], STRIP_REFS, st, settings=settings,
+                             cache=_fresh(tmp_path, "b"))
+    base = X.extract_channel(board, *_legs(board)[0], STRIP_REFS, st, cache=_fresh(tmp_path, "c"))
+    for s, t in _seg_pairs(ext, want):
+        assert s.cut_keys == t.cut_keys and _rel(s.extraction.z_line_ohm, t.extraction.z_line_ohm) <= EXACT
+    assert ext.segments[0].extraction.z_line_ohm > base.segments[0].extraction.z_line_ohm
+    assert ext.counts["solves"] > 0                                  # a new solve key: not the nominal's
+
+
+def test_a_mask_epsilon_r_variant_on_masks_without_thickness_warns_it_changes_nothing(tmp_path):
+    """Review V-M1: a solder mask without thickness is not modelled, so a variant's mask εr changes
+    nothing there: the variant says so in its warnings (masks with a thickness: no such warning); and
+    describe() says what a tanδ, ρ or α change reaches."""
+    v = V.StackupVariant("mask 4.0", MaterialOverrides(solder_mask_epsilon_r=4.0))     # inside its range
+    out = {}
+    for name, mm in (("bare", 0.0), ("masked", 0.02)):
+        board = Board.open(_strip(tmp_path, name, epsilon_r=4.3, loss_tangent=0.02, mask_mm=mm))
+        (out[name],) = V.extract_variants(board, _legs(board), STRIP_REFS, board_si_stackup(board), [v],
+                                          cache=_fresh(tmp_path, name))
+    (w,) = out["bare"].warnings
+    assert "changes nothing" in w and "F.Mask" in w and "B.Mask" in w and "thickness" in w
+    assert not any("changes nothing" in x or "no effect" in x for x in out["masked"].warnings)
+    d = ("F.Cu", "B.Cu")
+    tand = V.describe(V.StackupVariant("t", MaterialOverrides(
+        dielectrics=(DielectricOverride(d, None, 0.01),))))
+    assert any("dielectric-loss estimate" in line and "transient" in line for line in tand)
+    rho = V.describe(V.StackupVariant("r", MaterialOverrides(copper_resistivity_ohm_m=1.8e-8)))
+    alpha = V.describe(V.StackupVariant("a", MaterialOverrides(copper_tempco_per_k=0.0039)))
+    assert all(any("R_dc and the conductor-loss estimate" in line for line in x) for x in (rho, alpha))
+
+
+def _example_legs(board):
+    """The SI example's channel CLK: CLK_DRV (U1.1 → R1.1) and CLK (R1.2 → U2.1)."""
+    return [_legs(board, "CLK_DRV", ("U1", "1"), ("R1", "1"))[0],
+            _legs(board, "CLK", ("R1", "2"), ("U2", "1"))[0]]
+
+
+def test_first_run_counts_a_cut_shared_by_two_legs_once(tmp_path):
+    """Review V-M2: on the example's two-leg channel (both legs 0.35 mm F.Cu over the same plane, so they
+    share their cut), the first run of a variant on an empty cache solves each distinct cut once and reports
+    no cut hit (a leg reading another leg's fresh solve is not reuse across runs); distinct_cuts counts the
+    shared cut once (the union of the legs' cut keys); the re-run hits every distinct cut."""
+    board = Board.open(SI_BOARD)
+    st = board_si_stackup(board)
+    v = V.StackupVariant("εr 4.4", MaterialOverrides(
+        dielectrics=(DielectricOverride(("F.Cu", "In1.Cu"), 4.4),)))
+    cache = _fresh(tmp_path)
+    (first,) = V.extract_variants(board, _example_legs(board), SI_REFS, st, [v], cache=cache)
+    union = set().union(*(leg.extraction.cuts for leg in first.legs))
+    assert sum(leg.extraction.counts["distinct_cuts"] for leg in first.legs) > len(union)     # shared
+    c = first.counts
+    assert (c["cut_hits"], c["distinct_cuts"], c["solves"]) == (0, len(union), len(union))
+    (again,) = V.extract_variants(board, _example_legs(board), SI_REFS, st, [v], cache=cache)
+    c = again.counts
+    assert (c["solves"], c["cut_hits"], c["distinct_cuts"]) == (0, len(union), len(union))
+    assert set(first.counts) == set(again.counts)
+
+
+def test_a_variant_hands_the_service_an_engine_board_without_a_path(tmp_path):
+    """Review V-M7 (GC8): the variant's board is an engine Board, never a kipi type, with no path (so the
+    nominal file is never read for it), for a materials-only variant too; the downstream steps take it
+    (here the extraction: the variant's own cut keys)."""
+    board = Board.open(_strip(tmp_path, epsilon_r=4.3, loss_tangent=0.02))
+    st = board_si_stackup(board)
+    d = ("F.Cu", "B.Cu")
+    variants = [V.StackupVariant("εr 4.6", MaterialOverrides(dielectrics=(DielectricOverride(d, 4.6),))),
+                V.StackupVariant("0.25 mm", dielectric_thickness_mm=((d, 0.25),))]
+    cache = _fresh(tmp_path)
+    for ve in V.extract_variants(board, _legs(board), STRIP_REFS, st, variants, cache=cache):
+        assert isinstance(ve.board, Board) and ve.board.path is None
+        again = X.extract_channel(ve.board, *_legs(ve.board)[0], STRIP_REFS, ve.stackup, cache=cache)
+        assert [s.cut_keys for s in again.segments] == [s.cut_keys for s in ve.legs[0].extraction.segments]
+    b, s = V.apply_variant(board, st, variants[0])
+    assert isinstance(b, Board) and b.path is None
+    assert s.dielectrics[0].sublayers[0].epsilon_r.source == "project"
+
+
 # ====================================================================== Task 4.1: material ranges
 
 
@@ -337,9 +473,13 @@ def default_strip(tmp_path_factory):
 
 
 def test_every_default_used_gets_a_range_and_nothing_else(default_strip):
+    """One range per cited default used (ruling V-I3: the two masks carry the same default, one range);
+    every range's counts have the same keys, at both ends (review V-M2)."""
     _, st, _, ranges, _ = default_strip
-    assert set(ranges) == {"epsilon_r:dielectric 1", "solder_mask_epsilon_r:F.Mask",
-                           "solder_mask_epsilon_r:B.Mask", "copper_resistivity_ohm_m", "copper_tempco_per_k"}
+    assert set(ranges) == {"epsilon_r:dielectric 1", MASKS, "copper_resistivity_ohm_m", "copper_tempco_per_k"}
+    assert ranges[MASKS].targets == ("F.Mask", "B.Mask")
+    keys = {frozenset(c) for r in ranges.values() for c in r.counts.values()}
+    assert len(keys) == 1 and {"solves", "cut_hits", "distinct_cuts", "misses"} <= next(iter(keys))
     for r in ranges.values():
         assert r.source == "default"
         assert any((m.value, m.typical_range) == (r.value, (r.low, r.high)) for m in DEFAULTS.values())
@@ -349,14 +489,37 @@ def test_every_default_used_gets_a_range_and_nothing_else(default_strip):
 
 def test_masked_microstrip_a_higher_mask_epsilon_r_lowers_z0(default_strip):
     """Gate (sign only): the top mask over the F.Cu line, at the high end of its range, gives a strictly
-    lower Z0 than at the low end, and the value between them."""
-    _, _, ext, ranges, _ = default_strip
-    r = ranges["solder_mask_epsilon_r:F.Mask"]
+    lower Z0 than at the low end, and the value between them: the top mask alone (cut_with on F.Mask), and
+    the range of the masks' one cited default (both masks together, ruling V-I3)."""
+    _, _, ext, ranges, cache = default_strip
+    r = ranges[MASKS]
     assert r.sections
     for s in r.sections:
         assert s.z_high_end_ohm < s.z_ohm < s.z_low_end_ohm
         assert s.delay_high_end_s > s.delay_s > s.delay_low_end_s
     assert r.z_minus_pct > 0 and r.z_plus_pct > 0
+    seg = ext.segments[0]
+    cuts = {end: V.cut_with(seg.cut, "solder_mask_epsilon_r:F.Mask", v)
+            for end, v in (("lo", r.low), ("hi", r.high))}
+    done = X.extract_cuts(list(cuts.values()), ext.settings, cache=cache).extractions
+    z = {end: done[c.key].z_line_ohm for end, c in cuts.items()}
+    assert z["hi"] < seg.extraction.z_line_ohm < z["lo"]
+
+
+def test_a_mask_without_thickness_is_not_named_in_the_masks_range(default_strip, tmp_path):
+    """A mask without thickness is not modelled, so the masks' combined range (ruling V-I3) names and varies
+    only the masks that have one (never a line claiming a change that does nothing, review V-M1); each
+    range has its own counts dicts."""
+    board, st, _, ranges, _ = default_strip
+    st2 = replace(st, mask_bottom=replace(st.mask_bottom, thickness_mm=None))
+    cache = _fresh(tmp_path)
+    ext = X.extract_channel(board, *_legs(board)[0], STRIP_REFS, st2, cache=cache)
+    (mask,) = [r for r in V.material_ranges(ext, st2, temp_c=20.0, cache=cache)
+               if r.key.startswith("solder_mask_epsilon_r:")]
+    assert mask.key == "solder_mask_epsilon_r:F.Mask" and mask.targets == ("F.Mask",)
+    assert "together" not in mask.text and "B.Mask" not in mask.text
+    rho, alpha = ranges["copper_resistivity_ohm_m"], ranges["copper_tempco_per_k"]
+    assert rho.counts is not alpha.counts and rho.counts["low"] is not alpha.counts["low"]
 
 
 def test_a_default_epsilon_r_range_is_re_extracted_on_the_nominal_cuts(default_strip):
@@ -378,7 +541,8 @@ def test_a_default_epsilon_r_range_is_re_extracted_on_the_nominal_cuts(default_s
     assert f"over {r.low:g}-{r.high:g}" in r.text and "delay -" in r.text
     assert s.z_pct == pytest.approx((r.z_minus_pct, r.z_plus_pct), rel=EXACT)     # one section
     (line,) = r.section_texts
-    assert line.startswith(f"assumed {r.what} = 3.95 (default): leg 0 segment 0") and "Z0 -" in line
+    assert line.startswith(f"assumed {r.what} = 3.95 (default, range UNVERIFIED): leg 0 segment 0")   # V-M6
+    assert "Z0 -" in line
     assert r.counts["low"]["solves"] + r.counts["low"]["cut_hits"] == r.counts["low"]["distinct_cuts"] == 1
     assert r.loss_minus_pct is None and r.r_dc_minus_pct is None
 
@@ -410,20 +574,76 @@ def test_a_loss_tangent_range_feeds_only_the_loss_estimate(tmp_path):
     assert lo < v < hi
 
 
-def test_copper_ranges_scale_r_dc_only(default_strip):
-    """ρ20 and α: no extraction (Z0 and the delay do not depend on them); R_dc ∝ ρ(T) = ρ20 (1 + α (T −
-    20 °C)), so at 20 °C α moves nothing."""
-    _, st, _, ranges, _ = default_strip
+def test_copper_ranges_move_r_dc_and_the_conductor_loss(default_strip):
+    """ρ20 and α (ruling V-I2: "R_dc and conductor loss move"): no extraction (Z0 and the delay do not
+    depend on them); R_dc ∝ ρ(T) = ρ20 (1 + α (T − 20 °C)), and Task 2.8's conductor-loss estimate α_c =
+    (R' − R_dc)/(2 Z0) with R' = R_s·S, R_s = √(ω μ0 ρ / 2) ∝ √ρ at f_k (probe p3), the section's own
+    extraction and skin factor reused. Both to 1e-9 against loss_estimate at the value, scaled analytically
+    (exact by construction, GC9). At 20 °C α moves nothing. Without an edge time the conductor loss is not
+    estimated: None, never 0, and the text says why."""
+    board, st, ext, ranges, cache = default_strip
     rho = ranges["copper_resistivity_ohm_m"]
     v, (lo, hi) = st.copper_resistivity_ohm_m.value, st.copper_resistivity_ohm_m.typical_range
     assert rho.r_dc_minus_pct == pytest.approx(100 * (1 - lo / v), rel=EXACT)
     assert rho.r_dc_plus_pct == pytest.approx(100 * (hi / v - 1), rel=EXACT)
     s = rho.sections[0]
     assert s.r_dc_low_end_ohm_per_m < s.r_dc_ohm_per_m < s.r_dc_high_end_ohm_per_m
-    assert (rho.z_minus_pct, rho.z_plus_pct) == (0.0, 0.0) and "R_dc -" in rho.text
+    # Z0 not re-extracted: the range's literal 0 (exact by construction, GC9)
+    assert (rho.z_minus_pct, rho.z_plus_pct) == pytest.approx((0.0, 0.0), abs=1e-12) and "R_dc -" in rho.text
+    assert "R_dc and conductor loss move" in rho.text and "conductor loss -" in rho.text
     assert rho.counts["low"]["solves"] == 0 and rho.counts["high"]["solves"] == 0
+    seg = ext.segments[0]
+    est = loss_estimate(X.cut_cross_section(seg.cut, ext.settings).section, st, t_r_s=1e-9, temp_c=20.0,
+                        extraction=seg.extraction)
+    assert est.r_ac_estimated
+
+    def alpha_c(x: float) -> float:                         # R' ∝ √ρ, R_dc ∝ ρ, Z0 fixed
+        return (est.r_ac_ohm_per_m * math.sqrt(x / v) - est.r_dc_ohm_per_m * x / v) / (2 * est.z0_ohm)
+    assert _rel(s.alpha_c_np_per_m, est.alpha_c_np_per_m) <= EXACT
+    assert _rel(s.alpha_c_low_end_np_per_m, alpha_c(lo)) <= EXACT
+    assert _rel(s.alpha_c_high_end_np_per_m, alpha_c(hi)) <= EXACT
+    assert rho.conductor_loss_plus_pct == pytest.approx(100 * (alpha_c(hi) / alpha_c(v) - 1), rel=EXACT)
+    assert rho.conductor_loss_minus_pct == pytest.approx(100 * (1 - alpha_c(lo) / alpha_c(v)), rel=EXACT)
+    assert rho.conductor_loss_plus_pct > 0 and rho.conductor_loss_minus_pct > 0
     alpha = ranges["copper_tempco_per_k"]
-    assert (alpha.r_dc_minus_pct, alpha.r_dc_plus_pct) == (0.0, 0.0)
+    assert (alpha.r_dc_minus_pct, alpha.r_dc_plus_pct) == pytest.approx((0.0, 0.0), abs=100 * EXACT)
+    assert (alpha.conductor_loss_minus_pct, alpha.conductor_loss_plus_pct) == pytest.approx((0.0, 0.0),
+                                                                                         abs=100 * EXACT)
+    (no_edge,) = [r for r in V.material_ranges(ext, st, temp_c=20.0, cache=cache)
+                  if r.key == "copper_resistivity_ohm_m"]
+    assert no_edge.conductor_loss_minus_pct is None and no_edge.conductor_loss_plus_pct is None
+    assert no_edge.sections[0].alpha_c_np_per_m is None and "conductor loss not estimated" in no_edge.text
+    assert no_edge.r_dc_plus_pct == pytest.approx(rho.r_dc_plus_pct, rel=EXACT)
+
+
+def test_one_default_carried_by_several_dielectrics_is_one_combined_range(tmp_path):
+    """Ruling V-I3 (probe p4): the inner stripline (In2.Cu between GND planes on In1.Cu and B.Cu, window
+    2 mm: the field confined to dielectrics 2 and 3) with both those dielectrics at the cited default εr.
+    The one assumption "FR-4 εr unknown over its range" is one range, both bands varied together, and on
+    this homogeneous line it is an identity of the FEM on the same mesh (C ∝ εr, C0 fixed): Z0 ∝ 1/√εr and
+    the delay ∝ √εr to 1e-9 (GC9). Varied band by band, each line would show about half of it."""
+    snap = _inner_stripline()
+    base = syn.si_materials()
+    dflt = DEFAULTS["fr4_epsilon_r"]
+    st = replace(base, dielectrics=tuple(
+        d if d.name == "dielectric 1" else
+        replace(d, sublayers=tuple(replace(s, epsilon_r=dflt) for s in d.sublayers))
+        for d in base.dielectrics))
+    cache = _fresh(tmp_path)
+    ext = X.extract_channel(snap, *_legs(snap, "SIG", ("U1", "1"), ("U2", "1"))[0], ("GND",), st,
+                            window_mm=2.0, cache=cache)
+    ranges = V.material_ranges(ext, st, temp_c=20.0, cache=cache)
+    (r,) = [x for x in ranges if x.key.startswith("epsilon_r:")]
+    assert r.key == "epsilon_r:dielectric 2 + dielectric 3" and r.targets == ("dielectric 2", "dielectric 3")
+    assert "dielectric 2" in r.text and "dielectric 3" in r.text and "together" in r.text
+    v, (lo, hi) = dflt.value, dflt.typical_range
+    assert r.sections and all(s.layer == "In2.Cu" for s in r.sections)
+    assert r.z_minus_pct == pytest.approx(100 * (1 - math.sqrt(v / hi)), rel=EXACT)
+    assert r.z_plus_pct == pytest.approx(100 * (math.sqrt(v / lo) - 1), rel=EXACT)
+    assert r.delay_minus_pct == pytest.approx(100 * (1 - math.sqrt(lo / v)), rel=EXACT)
+    assert r.delay_plus_pct == pytest.approx(100 * (math.sqrt(hi / v) - 1), rel=EXACT)
+    ranged = {s.cut.key for s in ext.segments if s.extraction.z_line_ohm}
+    assert r.counts["low"]["distinct_cuts"] == len(ranged)               # one batch per end, both bands
 
 
 def test_a_section_without_a_reference_is_not_ranged_never_zero(tmp_path):
@@ -482,24 +702,37 @@ def test_ranges_rerun_solve_nothing(default_strip):
 
 
 def test_examples_show_the_z0_range_of_every_assumed_material():
-    """Gate (E4 M4): on the SI example (examples/si/si.kipi.json, the channel CLK: U1.1 → R1 → U2.1 over
-    GND on In1.Cu) every material the result assumes (a "default" in its assumptions) shows its Z0 range.
-    There εr is the board's, so the assumed ones are the three tanδ and the copper's ρ and α: none moves
-    Z0 (tanδ re-extracted, ρ and α by construction), their effects are on the loss and R_dc."""
-    board = Board.open(REPO / "examples" / "si" / "si.kipi.json")
+    """Gate (E4 M4, ruling V-I1): on the board the SI example projects use (examples/si/si.kicad_pcb, the
+    channel CLK: U1.1 → R1 → U2.1 over GND on In1.Cu, two legs) every material the result assumes (a
+    "default" in the stackup's assumptions) is covered by a range, and the assumed material that moves Z0
+    shows a computed, non-zero range. The file gives every dielectric's εr and tanδ; its two solder masks
+    have a thickness (KiCad's default, 0.01 mm) and no εr, so the masks' εr is the cited default, ranged
+    together (ruling V-I3) and re-extracted on both legs at both ends: a higher mask εr lowers Z0 strictly,
+    by more than the extraction's round-off between two solves on the same mesh (1e-9 relative, the
+    identity gates' bound, GC9), and the text prints the range. The copper's ρ and α are the other
+    assumed ones: R_dc and the conductor loss move (not re-extracted)."""
+    board = Board.open(SI_BOARD)
     st = board_si_stackup(board)
-    refs = {"In1.Cu": ("GND",)}
-    exts = [X.extract_channel(board, g, p, refs, st)
-            for g, p in (_legs(board, "CLK_DRV", ("U1", "1"), ("R1", "1"))[0],
-                         _legs(board, "CLK", ("R1", "2"), ("U2", "1"))[0])]
+    exts = [X.extract_channel(board, g, p, SI_REFS, st) for g, p in _example_legs(board)]
     ranges = V.material_ranges(exts, st, temp_c=20.0, t_r_s=1e-9)
     assumed = [a for a in st.assumptions if "is a default" in a]
-    assert len(ranges) == len(assumed) == 5
-    for r in ranges:
-        assert r.z_minus_pct is not None and r.z_minus_pct <= 100 * EXACT and r.z_plus_pct <= 100 * EXACT
-        assert "Z0 -0/+0 %" in r.text and "UNVERIFIED" in r.text
-        assert {s.leg for s in r.sections} == {0, 1}
     by = {r.key: r for r in ranges}
-    d1 = by["loss_tangent:dielectric 1"]
-    assert d1.loss_minus_pct > 0 and d1.loss_plus_pct > 0
-    assert len(d1.leg_delays_s) == 2
+    assert set(by) == {MASKS, "copper_resistivity_ohm_m", "copper_tempco_per_k"}
+    covered = {*by[MASKS].targets, "the copper layers"}
+    assert len(assumed) == 4 and all(any(f" of {c} is a default" in a for c in covered) for a in assumed)
+    mask = by[MASKS]
+    assert mask.source == "default" and mask.value == DEFAULTS["solder_mask_epsilon_r"].value
+    assert {s.leg for s in mask.sections} == {0, 1} and all(s.layer == "F.Cu" for s in mask.sections)
+    for end in ("low", "high"):
+        c = mask.counts[end]
+        assert c["distinct_cuts"] >= 1 and c["solves"] + c["cut_hits"] == c["distinct_cuts"]   # re-extracted
+    for s in mask.sections:
+        assert s.z_high_end_ohm < s.z_ohm * (1 - EXACT) and s.z_low_end_ohm > s.z_ohm * (1 + EXACT)
+    assert mask.z_minus_pct > 100 * EXACT and mask.z_plus_pct > 100 * EXACT
+    z_text = mask.text.split(" over ")[0]
+    assert "Z0 -0/" not in z_text and "/+0 %" not in z_text and "UNVERIFIED" in mask.text
+    rho = by["copper_resistivity_ohm_m"]
+    assert rho.r_dc_plus_pct > 0 and rho.conductor_loss_plus_pct > 0
+    assert {s.leg for s in rho.sections} == {0, 1}
+    assert len(mask.leg_delays_s) == 2
+    print(f"\n{mask.text}\n{rho.text}")
