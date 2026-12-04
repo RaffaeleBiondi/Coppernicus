@@ -426,6 +426,48 @@ def line_delays(circuit: Circuit) -> List[Tuple[str, float]]:
     return out
 
 
+def arrival_delays(circuit: Circuit, from_node: str) -> Dict[str, float]:
+    """The earliest a change at ``from_node`` can reach each node of ``circuit`` (s; Step D review S
+    I3: a probe's measurement window starts at the edge's arrival there). The shortest path in line
+    delay (Dijkstra): a TLine's ends are its delay apart, an MTL's near and far ends its fastest
+    modal delay apart (its near ends joined at 0 among themselves, and so its far ends: coupling at an
+    end is immediate), any other element's terminals 0 apart (a lumped element's own delay is not
+    counted, so this is a lower bound on the arrival: the lossless lines carry nothing faster); never
+    through ground (node "0"). A node not reached from ``from_node`` is left out."""
+    import heapq
+    adj: Dict[str, List[Tuple[str, float]]] = {}
+
+    def join(a: str, b: str, d: float) -> None:
+        if a != GROUND and b != GROUND and a != b:
+            adj.setdefault(a, []).append((b, d))
+            adj.setdefault(b, []).append((a, d))
+    for e in circuit.elements:
+        if isinstance(e, TLine):
+            join(e.p1, e.p2, float(e.delay_s))
+        elif isinstance(e, MTL):
+            fastest = float(min(_mtl.modal_decomposition(e.l_h_per_m, e.c_f_per_m, e.length_m).delay_s))
+            for ends in (e.near_nodes, e.far_nodes):
+                for a in ends[1:]:
+                    join(ends[0], a, 0.0)
+            for a, b in zip(e.near_nodes, e.far_nodes):
+                join(a, b, fastest)
+        else:
+            terms = [t for t in getattr(e, "terminals", lambda: ())() if t != GROUND]
+            for a in terms[1:]:
+                join(terms[0], a, 0.0)
+    best: Dict[str, float] = {from_node: 0.0}
+    heap = [(0.0, from_node)]
+    while heap:
+        d, n = heapq.heappop(heap)
+        if d > best.get(n, math.inf):
+            continue
+        for m, w in adj.get(n, ()):
+            if d + w < best.get(m, math.inf):
+                best[m] = d + w
+                heapq.heappush(heap, (d + w, m))
+    return best
+
+
 def start_step(circuit: Circuit, t_r_s: float, factor: float = 1.0) -> StartStep:
     """Rule B (module docstring): h0 = min(t_r/20, shortest line delay) x ``factor`` (0 < factor
     <= 1, the project's ``timestep_factor``), t_r/20 x factor without a line; ``limiting`` names
@@ -1087,7 +1129,8 @@ def _accept(runner: _Runner, h0: float, swing: float, pct: float, budget: RunBud
 
 __all__ = [
     "AcceptedTransient", "BudgetExceeded", "Ringing", "RunBudget", "RunEstimate", "RunRecord", "StartStep",
-    "ThirdRun", "TimeConstants", "accept_transient", "estimate_run", "first_pair_estimate",
+    "ThirdRun", "TimeConstants", "accept_transient", "arrival_delays", "estimate_run",
+    "first_pair_estimate",
     "ibis_rise_0_100_s", "ibis_swing_v", "interpolation_bound", "line_delays", "reuse_transient",
     "ringing_scan", "rise_0_100_s", "shortest_rise_0_100_s", "start_step", "time_constants",
 ]

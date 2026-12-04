@@ -17,7 +17,9 @@ Where it is (:func:`library_folder`), the first that is set:
    settings.json`` (``~/.config``) on Linux; inside ``COPPERNICUS_SETTINGS_DIR`` when that is set,
    as the app's own settings are). A plain JSON file rather than the app's QSettings: the CLI and
    the MCP server read it without Qt, and QSettings keeps a per-process file under
-   ``COPPERNICUS_SETTINGS_DIR``;
+   ``COPPERNICUS_SETTINGS_DIR``. Set with ``coppernicus si ibis library --set FOLDER`` (a relative
+   folder is made absolute then), removed with ``--reset``; a value that is not an absolute folder
+   (after ``~`` is expanded) is refused, never taken relative to the current folder;
 3. the default, ``Coppernicus/IBIS`` in the user's Documents folder (D17;
    :func:`documents_folder`): on macOS ``~/Documents``; on Windows the Known Folder API's
    FOLDERID_Documents (``SHGetKnownFolderPath``, so a redirected or cloud-synced Documents is
@@ -28,7 +30,11 @@ Where it is (:func:`library_folder`), the first that is set:
 The folder is refused (:class:`~coppernicus.project.IbisLibraryError` with a hint) when a
 Coppernicus project file (``*.coppernicus.yml``) is in it or in one of its ancestors, or when it is
 inside the analysed project's folder or that project's Git repository; inside another Git
-repository it is used with a warning (Step D coordinator notes). Nothing is created by reading:
+repository it is used with a warning (Step D coordinator notes). "Inside" compares folders by
+identity (device and inode of each existing ancestor), so another spelling of the same folder (its
+case on a case-insensitive file system, a macOS firmlink such as ``/System/Volumes/Data/...``, a
+symbolic link) is still inside; a folder not created yet is compared by its spelling, case-folded on
+a case-insensitive volume. Nothing is created by reading:
 the folder is made on first need (an import, or a resolve of a project with models;
 :func:`ensure_library_folder`), and every result says where it is.
 
@@ -36,13 +42,20 @@ Storing (:func:`store_file_bytes`): the bytes are written to a temporary file in
 and moved over the final name with ``os.replace`` (atomic on one file system: a reader sees the old
 file or the new one, never a part; two imports of one file at once both write the same bytes).
 A copy already there with the right sha256 is left alone (re-importing is a no-op); one whose bytes
-changed is replaced. Windows refuses ``os.replace`` onto a file another process holds open: the
-move is retried a few times (:data:`REPLACE_TRIES`), then an error says to close that program.
+changed is replaced. A copy whose name differs only in case (or Unicode normalisation) is the same
+file on Windows and macOS, so on every OS the import refers to that name on disk and says so.
+Windows refuses ``os.replace`` onto a file another process holds open: the move is retried a few
+times (:data:`REPLACE_TRIES`), then an error says to close that program.
 
 File names (:func:`check_library_file_name`) follow the Windows rules on every OS, so a library can
-move between machines: the project's rule (:func:`coppernicus.project.library_file_name_problem`),
-a .ibs or .pkg extension, at most 255 characters, and the stored file's path (and its temporary's)
-within Windows' 259-character MAX_PATH.
+move between machines: the project's rule, shared by the loader and the import
+(:func:`coppernicus.project.library_file_name_problem`: a bare portable name, a .ibs or .pkg
+extension, at most 255 bytes in UTF-8), and the stored file's path (and its temporary's) within
+Windows' 259-character MAX_PATH.
+
+Reading (:func:`read_verified`): a consumer that parses a library file reads it once, through
+``read_verified(ref, library)``, which returns those bytes only when they have the reference's
+sha256 (so what is parsed is what was checked: no window between a check and a later read).
 
 This module reads and copies files only; it parses nothing (``coppernicus.service.ibis`` validates
 a file with the IBIS parser before storing it), and it imports neither the engine nor KiPI (spec A1),
@@ -61,11 +74,14 @@ import re
 import sys
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from coppernicus.project import (
+from coppernicus.project import (  # noqa: F401 - LIBRARY_SUFFIXES and MAX_NAME_BYTES re-exported
+    LIBRARY_SUFFIXES,
+    MAX_NAME_BYTES,
     IbisFileRef,
     IbisLibraryError,
     Project,
@@ -85,11 +101,11 @@ SETTINGS_FILE_NAME = "settings.json"
 SETTING_KEY = "ibis_library"
 #: The default library, inside the Documents folder (D17).
 DEFAULT_SUBFOLDERS = ("Coppernicus", "IBIS")
-#: The files the library takes (0.6: IBIS and package files; A7).
-LIBRARY_SUFFIXES = (".ibs", ".pkg")
-#: Windows' MAX_PATH (260) less the terminating NUL; and the longest file name on NTFS, APFS, ext4.
+#: Windows' MAX_PATH (260) less the terminating NUL.
 MAX_PATH_CHARS = 259
-MAX_NAME_CHARS = 255
+#: The largest library file :func:`read_verified` reads (the IBIS reader's own limit,
+#: ``engine.si.ibis.parser.MAX_FILE_BYTES``, not imported here: this module loads no engine).
+MAX_READ_BYTES = 64 * 1024 * 1024
 #: A project file (``*.coppernicus.yml``): a folder holding one, or under one, is a project's.
 PROJECT_SUFFIX = ".coppernicus.yml"
 #: The temporary file an import writes before its atomic move (mkstemp adds 8 characters).
@@ -207,8 +223,9 @@ def user_settings_file(env: Optional[Mapping[str, str]] = None, system: Optional
     return base / "coppernicus" / SETTINGS_FILE_NAME
 
 
-_SETTING_HINT = ("set it with `coppernicus si ibis list --set-library FOLDER`, or remove it with "
-                 "`coppernicus si ibis list --reset-library`")
+_SET_COMMAND = "`coppernicus si ibis library --set FOLDER`"
+_RESET_COMMAND = "`coppernicus si ibis library --reset`"
+_SETTING_HINT = f"set it with {_SET_COMMAND}, or remove it with {_RESET_COMMAND}"
 
 
 def _read_settings(path: Path) -> Dict[str, Any]:
@@ -249,7 +266,9 @@ def _write_settings(path: Path, data: Dict[str, Any]) -> None:
 
 
 def library_setting(settings_file: Optional[Path] = None) -> Optional[Path]:
-    """The library folder the user set (``ibis_library`` in :func:`user_settings_file`), or None."""
+    """The library folder the user set (``ibis_library`` in :func:`user_settings_file`), or None. A
+    value that is not an absolute folder once ``~`` is expanded (a setting written by hand) is
+    refused: it would follow the current folder (:func:`set_library_setting` stores it absolute)."""
     path = settings_file or user_settings_file()
     value = _read_settings(path).get(SETTING_KEY)
     if value is None:
@@ -257,7 +276,11 @@ def library_setting(settings_file: Optional[Path] = None) -> Optional[Path]:
     if not isinstance(value, str) or not value.strip():
         raise IbisLibraryError(f"the IBIS library setting in {path} is not a folder ({value!r})",
                                _SETTING_HINT)
-    return Path(value)
+    folder = Path(value).expanduser()
+    if not folder.is_absolute():
+        raise IbisLibraryError(f"the IBIS library setting in {path} is not an absolute folder ({value!r}): "
+                               "it would depend on the current folder", _SETTING_HINT)
+    return folder
 
 
 def set_library_setting(folder: Union[str, Path, None], settings_file: Optional[Path] = None) -> List[str]:
@@ -311,8 +334,43 @@ def _real(folder: Union[str, Path]) -> Path:
     return _absolute(folder).resolve(strict=False)
 
 
+def _identity(folder: Path) -> Optional[Tuple[int, int]]:
+    """(device, inode) of an existing folder, None when it cannot be looked at."""
+    try:
+        st = folder.stat()
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def _case_insensitive(path: Path) -> bool:
+    """Whether the volume of ``path`` (its nearest existing ancestor with a letter in its name) tells
+    no case apart: that ancestor spelled in the other case is the same folder."""
+    for d in (path, *path.parents):
+        if d.name != d.name.swapcase() and d.exists():
+            other = d.with_name(d.name.swapcase())
+            try:
+                return other.exists() and os.path.samefile(d, other)
+            except OSError:
+                return False
+    return False
+
+
+def _spelling(path: Path, fold: bool) -> Path:
+    text = unicodedata.normalize("NFC", os.path.normcase(str(path)))
+    return Path(text.casefold() if fold else text)
+
+
 def _inside(child: Path, parent: Path) -> bool:
-    c, p = Path(os.path.normcase(str(child))), Path(os.path.normcase(str(parent)))
+    """Whether ``child`` is ``parent`` or below it. Where ``parent`` exists the folders are compared
+    by identity: some existing ancestor of ``child`` (``child`` included) has the device and inode of
+    ``parent``, whatever its spelling (case, firmlink, link). Otherwise by spelling (normcase, NFC),
+    case-folded when the volume tells no case apart."""
+    target = _identity(parent)
+    if target is not None:
+        return any(_identity(d) == target for d in (child, *child.parents))
+    fold = _case_insensitive(parent)
+    c, p = _spelling(child, fold), _spelling(parent, fold)
     return c == p or p in c.parents
 
 
@@ -338,11 +396,9 @@ def _refusal_hint(source: str) -> str:
     if source == "environment":
         return f"set {ENV_LIBRARY} to a folder outside every project and repository"
     if source == "setting":
-        return ("choose a folder outside every project and repository with `coppernicus si ibis list "
-                "--set-library FOLDER`, or go back to the default with `coppernicus si ibis list "
-                "--reset-library`")
-    return ("choose an IBIS library folder outside every project and repository with `coppernicus si ibis "
-            "list --set-library FOLDER`")
+        return (f"choose a folder outside every project and repository with {_SET_COMMAND}, or go back to "
+                f"the default with {_RESET_COMMAND}")
+    return f"choose an IBIS library folder outside every project and repository with {_SET_COMMAND}"
 
 
 def check_library_folder(folder: Union[str, Path], *, project_dir: Union[str, Path, None] = None,
@@ -402,20 +458,27 @@ def library_folder(*, project_dir: Union[str, Path, None] = None, env: Optional[
 
 def ensure_library_folder(folder: LibraryFolder) -> LibraryFolder:
     """The folder, made now (with its parents) if it is not there yet: ``created`` says so. A
-    folder already there is left as it is (nothing in it is touched)."""
+    folder already there, or made meanwhile by another import, is left as it is (nothing in it is
+    touched); a file there is refused."""
     path = folder.path
     if path.is_dir():
         return replace(folder, exists=True, created=False)
-    if path.exists():
-        raise IbisLibraryError(f"the IBIS library folder {path} is a file, not a folder",
-                               _refusal_hint(folder.source))
     try:
-        path.mkdir(parents=True, exist_ok=True)
+        path.mkdir(parents=True)
+    except FileExistsError as e:
+        if path.is_dir():               # made meanwhile by another import (two at once): use it
+            return replace(folder, exists=True, created=False)
+        if path.exists():
+            raise IbisLibraryError(f"the IBIS library folder {path} is a file, not a folder",
+                                   _refusal_hint(folder.source)) from None
+        error = e
     except OSError as e:
-        raise IbisLibraryError(f"the IBIS library folder {path} cannot be created ({e})",
-                               "check the permissions of its parent folder, or choose another folder: "
-                               "`coppernicus si ibis list --set-library FOLDER`") from None
-    return replace(folder, exists=True, created=True)
+        error = e
+    else:
+        return replace(folder, exists=True, created=True)
+    raise IbisLibraryError(f"the IBIS library folder {path} cannot be created ({error})",
+                           "check the permissions of its parent folder, or choose another folder: "
+                           f"{_SET_COMMAND}")
 
 
 # ------------------------------------------------------------------------------------ the files
@@ -437,24 +500,22 @@ def file_sha256(path) -> str:
 
 def check_library_file_name(name: str, library: Union[str, Path, None] = None) -> None:
     """Raise :class:`IbisLibraryError` with a hint when ``name`` cannot be a file of the library
-    (module docstring: the project's rule, the extension, the length; with ``library``, the stored
-    file's path and its temporary's within Windows' MAX_PATH). Checked on every OS."""
+    (module docstring: the project's rule, shared with the loader, which includes the extension and
+    the length in bytes; with ``library``, the stored file's path and its temporary's within
+    Windows' MAX_PATH). Checked on every OS."""
     problem = library_file_name_problem(name)
     hint = ("rename the file and import it again: a library file name must be valid on Windows, macOS "
             "and Linux (e.g. fpga.ibs)")
-    if problem is None and not name.lower().endswith(LIBRARY_SUFFIXES):
-        problem = "is not a .ibs or .pkg file (0.6 imports IBIS and package files)"
+    if problem is not None and problem.startswith("is not a .ibs or .pkg file"):
         hint = ("import the .ibs file (its .pkg comes with it), or a .pkg file; rename the file if its "
                 "extension is wrong")
-    if problem is None and len(name) > MAX_NAME_CHARS:
-        problem = f"is longer than {MAX_NAME_CHARS} characters"
     if problem is None and library is not None:
         folder = _absolute(library) / ("0" * 64)
         longest = len(str(folder)) + 1 + max(len(name), _TEMP_NAME_CHARS)
         if longest > MAX_PATH_CHARS:
             problem = (f"would be stored at a path of {longest} characters, over Windows' limit of "
                        f"{MAX_PATH_CHARS}")
-            hint = ("choose an IBIS library folder with a shorter path (--set-library), or rename the "
+            hint = (f"choose an IBIS library folder with a shorter path ({_SET_COMMAND}), or rename the "
                     "file shorter")
     if problem:
         raise IbisLibraryError(f"{name!r} cannot be a file of the IBIS library: it {problem}", hint)
@@ -463,12 +524,32 @@ def check_library_file_name(name: str, library: Union[str, Path, None] = None) -
 @dataclass(frozen=True)
 class StoredFile:
     """A file put into the library: ``status`` "imported", "already in the library" (the same
-    bytes were there: nothing written) or "replaced a changed copy"."""
+    bytes were there: nothing written) or "replaced a changed copy". ``name`` is the name on disk;
+    ``requested_name`` the name asked for when it differs from that only in case or Unicode
+    normalisation (a copy already there under the other spelling, which ``name`` refers to), else
+    ""."""
     name: str
     sha256: str
     size_bytes: int
     path: Path
     status: str
+    requested_name: str = ""
+
+
+def _name_key(name: str) -> str:
+    """A name as a case- and normalisation-insensitive file system sees it (APFS's default, NTFS)."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _stored_spelling(folder: Path, name: str) -> Optional[str]:
+    """The name of the entry of ``folder`` that is ``name`` up to case and normalisation, or None."""
+    key = _name_key(name)
+    try:
+        with os.scandir(folder) as entries:
+            found = [e.name for e in entries if _name_key(e.name) == key]
+    except OSError:
+        return None
+    return name if name in found else (sorted(found)[0] if found else None)
 
 
 def _remove_quietly(path) -> None:
@@ -502,6 +583,10 @@ def store_file_bytes(data: bytes, name: str, library: Union[str, Path]) -> Store
     check_library_file_name(name, library)
     sha = hashlib.sha256(data).hexdigest()
     folder = Path(library) / sha
+    requested = ""
+    on_disk = _stored_spelling(folder, name)
+    if on_disk is not None and on_disk != name:   # one file on Windows and macOS: keep the one there
+        requested, name = name, on_disk
     target = folder / name
     status = "imported"
     if target.is_file():
@@ -510,7 +595,7 @@ def store_file_bytes(data: bytes, name: str, library: Union[str, Path]) -> Store
         except OSError:
             same = False
         if same:
-            return StoredFile(name, sha, len(data), target, "already in the library")
+            return StoredFile(name, sha, len(data), target, "already in the library", requested)
         status = "replaced a changed copy"
     try:
         folder.mkdir(exist_ok=True)
@@ -531,7 +616,7 @@ def store_file_bytes(data: bytes, name: str, library: Union[str, Path]) -> Store
     except BaseException:
         _remove_quietly(tmp)
         raise
-    return StoredFile(name, sha, len(data), target, status)
+    return StoredFile(name, sha, len(data), target, status, requested)
 
 
 @dataclass(frozen=True)
@@ -581,33 +666,72 @@ class ResolvedSiModel:
     pkg_path: Optional[Path] = None
 
 
+def _unreadable(owner: str, ref: IbisFileRef, e: OSError) -> IbisLibraryError:
+    return IbisLibraryError(f"{owner}{ref.library} in the IBIS library cannot be read ({e})",
+                            "check the file's permissions in the IBIS library folder")
+
+
+def _changed(owner: str, ref: IbisFileRef, got: str) -> IbisLibraryError:
+    return IbisLibraryError(f"{owner}{ref.library} in the IBIS library has changed since it was imported "
+                            f"(its sha256 is now {got}, not {ref.sha256})",
+                            f"import {ref.library} again from the file the project was made with")
+
+
+def _missing(library, ref: IbisFileRef, owner: str, model: str) -> IbisLibraryError:
+    """The error for a ``ref`` that is not at its place: held only with another sha256, or absent."""
+    others = sorted(p.parent.name for p in Path(library).glob(f"*/{glob.escape(ref.library)}")
+                    if p.is_file())
+    if others:
+        choose = f"the library's version for model {model}" if model else "the library's version"
+        return IbisLibraryError(
+            f"{owner}the IBIS library has {ref.library} only with another sha256 "
+            f"({', '.join(others)}), not the one this project was made with ({ref.sha256})",
+            f"import that version of {ref.library}, or choose {choose} (nothing is re-resolved silently)")
+    return IbisLibraryError(f"{owner}{ref.library} (sha256 {ref.sha256}) is not in the IBIS library",
+                            f"import {ref.library} into the IBIS library")
+
+
 def _library_path(library, model: SiModel, ref: IbisFileRef) -> Path:
     """The library file of ``ref`` (:func:`ibis_library_file`), checked: it is there with that
     sha256. Raises :class:`IbisLibraryError` with a hint otherwise."""
-    owner = f"si model {model.name}"
+    owner = f"si model {model.name}: "
     path = ibis_library_file(library, ref)
     if path.is_file():
         try:
             got = file_sha256(path)
         except OSError as e:
-            raise IbisLibraryError(f"{owner}: {ref.library} in the IBIS library cannot be read ({e})",
-                                   "check the file's permissions in the IBIS library folder") from None
+            raise _unreadable(owner, ref, e) from None
         if got != ref.sha256:
-            raise IbisLibraryError(
-                f"{owner}: {ref.library} in the IBIS library has changed since it was imported "
-                f"(its sha256 is now {got}, not {ref.sha256})",
-                f"import {ref.library} again from the file the project was made with")
+            raise _changed(owner, ref, got)
         return path
-    others = sorted(p.parent.name for p in Path(library).glob(f"*/{glob.escape(ref.library)}")
-                    if p.is_file())
-    if others:
-        raise IbisLibraryError(
-            f"{owner}: the IBIS library has {ref.library} only with another sha256 "
-            f"({', '.join(others)}), not the one this project was made with ({ref.sha256})",
-            f"import that version of {ref.library}, or choose the library's version for model "
-            f"{model.name} (nothing is re-resolved silently)")
-    raise IbisLibraryError(f"{owner}: {ref.library} (sha256 {ref.sha256}) is not in the IBIS library",
-                           f"import {ref.library} into the IBIS library")
+    raise _missing(library, ref, owner, model.name)
+
+
+def read_verified(ref: IbisFileRef, library, *, owner: str = "") -> bytes:
+    """The bytes of the library file ``ref`` (``<library>/<sha256>/<name>``), read once and returned
+    only when they have ``ref.sha256``: a consumer parses exactly the bytes checked (no window between
+    a check and a later read; Step D review I M8). Raises :class:`IbisLibraryError` with a hint, as
+    :func:`resolve_si_models` does, when the file is missing, held only with another sha256, changed
+    since it was imported or unreadable, and when it is larger than :data:`MAX_READ_BYTES` (refused
+    unread). ``owner`` prefixes the messages (e.g. "si model fpga")."""
+    prefix = f"{owner}: " if owner else ""
+    path = ibis_library_file(library, ref)
+    if not path.is_file():
+        raise _missing(library, ref, prefix, "")
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if size > MAX_READ_BYTES:
+                raise IbisLibraryError(f"{prefix}{ref.library} in the IBIS library is {size} bytes, larger "
+                                       f"than the {MAX_READ_BYTES} bytes an IBIS file may be",
+                                       f"import {ref.library} again from the file the project was made with")
+            data = f.read(MAX_READ_BYTES + 1)
+    except OSError as e:
+        raise _unreadable(prefix, ref, e) from None
+    got = hashlib.sha256(data).hexdigest()
+    if got != ref.sha256:
+        raise _changed(prefix, ref, got)
+    return data
 
 
 def _models_to_resolve(si: SiProject, names: Optional[Sequence[str]]) -> List[SiModel]:

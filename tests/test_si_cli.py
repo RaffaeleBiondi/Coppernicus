@@ -957,6 +957,44 @@ def test_the_si_examples_exit_as_designed(tmp_path, capsys, name, code, verdict)
     assert not list(SI_EXAMPLES.glob("*.png")) and not list(SI_EXAMPLES.glob("*.csv"))   # nothing beside
 
 
+@pytest.mark.parametrize("name,code,verdict", [("si-relaxed", 0, "pass"), ("si-tight", 1, "fail"),
+                                               ("si-line", 0, "pass")])
+def test_the_si_examples_solve_as_designed(tmp_path, capsys, monkeypatch, name, code, verdict):
+    """Brief 2.6: si-relaxed passes (exit 0), si-tight fails (exit 1: its Z0 band below the minimum and
+    its delays above 0.1 ns), si-line (the closed-form channel) passes; nothing is written beside them."""
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache"))
+    path = SI_EXAMPLES / f"{name}.coppernicus.yml"
+    rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path), "--json"], capsys)
+    doc = json.loads(out)
+    assert (rc, doc["verdict"]) == (code, verdict)
+    (ch,) = doc["channels"]
+    corner = ch["corners"]["nominal"]
+    assert corner["accuracy"]["within_target"] and corner["verdicts"]
+    if name == "si-tight":
+        assert {x["check"] for x in doc["failed"]} == {"z0", "waveform"}
+        waveform = {x["item"] for x in doc["failed"] if x["check"] == "waveform"}
+        assert waveform == {"delay_50_s", "delay_threshold_s"}
+    else:
+        assert not doc["failed"] and not doc["not_judged"]
+    assert not list(SI_EXAMPLES.glob("*.png")) and not list(SI_EXAMPLES.glob("*.csv"))
+
+
+def test_the_si_examples_give_the_same_numbers_in_service_cli_and_mcp(tmp_path, capsys, monkeypatch):
+    """Brief 2.6 gate: service, CLI and MCP give the same numbers on the examples (one code path; exact
+    equality of every number, the paths, wall times and cache counts aside)."""
+    from test_mcp import call, run_with_client, si_numbers
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache"))
+    for name in ("si-relaxed", "si-tight"):
+        path = SI_EXAMPLES / f"{name}.coppernicus.yml"
+        direct = service.solve_si(path, out_dir=tmp_path / name / "service")
+        _, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / name / "cli"), "--json"], capsys)
+
+        async def scenario(client, path=path):
+            return await call(client, "si_solve", project_path=str(path))
+        mcp = run_with_client(tmp_path / name, scenario)
+        assert si_numbers(json.loads(out)) == si_numbers(direct) == si_numbers(mcp), name
+
+
 def test_the_si_example_board_proposes_its_channel():
     board = Project.load(SI_EXAMPLES / "si-relaxed.coppernicus.yml").board_path()
     doc = service.si_propose_channel(board, driver="U1.1")
@@ -965,6 +1003,82 @@ def test_the_si_example_board_proposes_its_channel():
     entry = saved["si"]["channels"][0]
     assert entry["series_parts"]["R1"]["resistance_ohm"] == doc["series_parts"][0]["resistance_ohm"]
     assert math.isclose(doc["references"][1]["nets"][0]["overlap_length_mm"], 39.0, rel_tol=1e-9)
+
+
+# ---------------------------------------------------------------------- si solve (Task 2.6)
+
+def _solve_channel(name="LINE", *, thresholds="jesd8_lvcmos33", limits=None):
+    """A simple driver (20 ohm, 3.3 V, 100 ps) into the microstrip, an open receiver."""
+    rx = {"pin": "U2.1", "confirmed": True, "simple": {"c_in_f": 0.0}}
+    if thresholds is not None:
+        rx["thresholds"] = thresholds
+    ch = {"name": name, "reference_nets": {"In1.Cu": [{"net": "GND", "confirmed": True}]},
+          "driver": {"pin": "U1.1", "confirmed": True,
+                     "simple": {"r_out_ohm": 20.0, "v_high_v": 3.3, "edge_10_90_s": 100e-12}},
+          "receivers": [rx], "stimulus": {"kind": "step", "delay_s": 0.1e-9, "stop_s": 3e-9}}
+    if limits is not None:
+        ch["limits"] = limits
+    return ch
+
+
+SOLVE_CASES = [  # (limits, thresholds) -> exit code, verdict
+    ({"overshoot_v": 2.0, "delay_max_s": 1e-9}, "jesd8_lvcmos33", 0, "pass"),
+    ({"delay_max_s": 50e-12}, "jesd8_lvcmos33", 1, "fail"),
+    (None, None, 3, "not_judged"),
+]
+
+
+@pytest.mark.parametrize("limits,thresholds,code,verdict", SOLVE_CASES, ids=["pass", "fail", "no threshold"])
+def test_si_solve_exits_as_the_other_clis(tmp_path, capsys, limits, thresholds, code, verdict):
+    """Brief 2.6: exit 0 pass, 1 a limit exceeded, 3 a channel without any threshold or limit (nothing
+    judged, its measurements ranked), 2 an error; precedence 2 > 1 > 3 > 0. --json prints the service's
+    document (same numbers); --csv writes the verdict table and --html the offline report."""
+    path = _project(tmp_path, S.microstrip_board, [_solve_channel(thresholds=thresholds, limits=limits)])
+    out_dir = tmp_path / "out"
+    rc, out = _cli(["si", "solve", str(path), "--out", str(out_dir), "--json",
+                    "--csv", str(tmp_path / "v.csv"), "--html", str(tmp_path / "r.html")], capsys)
+    doc = json.loads(out)
+    assert (rc, doc["verdict"]) == (code, verdict)
+    assert Path(doc["csv_file"]).is_file() and Path(doc["report_file"]).is_file()
+    rows = list(csv.DictReader(open(doc["csv_file"], encoding="utf-8")))
+    (ch,) = doc["channels"]
+    assert len(rows) == len(ch["corners"]["nominal"]["verdicts"])
+    service_doc = json.loads(Path(doc["summary_file"]).read_text(encoding="utf-8"))
+    assert {k: v for k, v in doc.items() if k not in ("csv_file", "report_file")} == service_doc
+
+
+def test_si_solve_text_report_and_errors(tmp_path, capsys):
+    path = _project(tmp_path, S.microstrip_board, [_solve_channel(limits={"delay_max_s": 50e-12})])
+    rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / "out")], capsys)
+    assert rc == 1 and "Channel LINE: FAIL" in out and "timestep error" in out and "Summary:" in out
+    rc, out = _cli(["si", "solve", str(tmp_path / "missing.coppernicus.yml"), "--json"], capsys)
+    assert rc == 2 and json.loads(out)["error"]["code"] == "file_not_found"
+    broken = tmp_path / "broken.coppernicus.yml"
+    broken.write_text("board: board.kipi.json\nsi: {channels: [{name: X, driver: 3}]}\n", encoding="utf-8")
+    rc, out = _cli(["si", "solve", str(broken), "--json"], capsys)
+    assert rc == 2 and json.loads(out)["error"]["code"] == "invalid_project"
+    rc, out = _cli(["si", "solve", str(path), "--channel", "NOPE", "--json"], capsys)
+    assert rc == 2 and "NOPE" in json.loads(out)["error"]["message"]
+
+
+def test_si_solve_with_a_blocked_channel_exits_2_and_solves_the_others(tmp_path, capsys):
+    bad = {**_solve_channel("BAD"), "stimulus": None}
+    bad.pop("stimulus")
+    path = _project(tmp_path, S.microstrip_board, [_solve_channel(limits={"delay_max_s": 50e-12}), bad])
+    rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / "out"), "--json"], capsys)
+    doc = json.loads(out)
+    assert rc == 2 and doc["verdict"] == "error"
+    assert [c["name"] for c in doc["channels"]] == ["LINE", "BAD"] and "error" in doc["channels"][1]
+
+
+def test_si_solve_too_large_needs_confirm_large(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(service, "machine_memory_bytes", lambda: 1000)
+    path = _project(tmp_path, S.microstrip_board, [_solve_channel()])
+    rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / "out"), "--json"], capsys)
+    assert rc == 2 and json.loads(out)["error"]["code"] == "solve_too_large"
+    rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / "out"), "--json", "--confirm-large"],
+                   capsys)
+    assert rc == 0 and json.loads(out)["verdict"] == "pass"
 
 
 # ---------------------------------------------------------------------- M1 fix wave (review S)
@@ -1354,6 +1468,30 @@ def test_an_unlisted_net_entered_only_under_another_layer_blocks_too(tmp_path):
     assert e.value.code == "si_not_confirmed" and "net SHLD on In1.Cu" in e.value.message
 
 
+def _gap_board(far_layer):
+    """U1.1 -> SIG on F.Cu -> U2.1 (40 mm); In1.Cu: a GND plane with a gap across the line at x 15..25
+    mm; ``far_layer``: a SHLD plane under the whole line."""
+    b = S.SyntheticBoard("gap", S.si_stackup())
+    b.square_pad("U1", "1", "SIG", 0, 0, 0.6, value="DRIVER")
+    b.square_pad("U2", "1", "SIG", 40, 0, 0.6, value="RECEIVER")
+    b.track("SIG", S.F, 0.35, (0, 0), (40, 0))
+    b.zone("GND", S.IN1, box(-5, -5, 45, 5).difference(box(15, -5, 25, 5)))
+    b.zone("SHLD", far_layer, box(-5, -5, 45, 5))
+    return b.snapshot()
+
+
+@pytest.mark.parametrize("far_layer,where", [(S.IN2, "In2.Cu"), (S.B, "B.Cu")], ids=["In2.Cu", "B.Cu"])
+def test_an_unlisted_net_seen_through_a_gap_in_the_next_layer_blocks(tmp_path, far_layer, where):
+    """FS-1 gap (Step D coordinator note): the unlisted-reference check uses, on each side of the line's
+    layer, the first copper layer with copper under each stretch: an unlisted SHLD plane behind a gap
+    in the In1.Cu GND plane lies under the line there, so the channel blocks naming SHLD and its layer."""
+    path = _project(tmp_path, lambda: _gap_board(far_layer), [_channel(refs=[GND_OK], z0=Z0_OK)])
+    with pytest.raises(ServiceError) as e:
+        _extract(path)
+    assert e.value.code == "si_not_confirmed"
+    assert f"net SHLD on {where}" in e.value.message and "F.Cu (10 mm" in e.value.message
+
+
 NEIGHBOURS = [
     ("far side, not adjacent", {S.IN1: "GND", S.IN2: "SHLD"}, None),
     ("far side, not adjacent, B.Cu", {S.IN1: "GND", S.B: "SHLD"}, None),
@@ -1370,3 +1508,42 @@ def test_coplanar_or_non_adjacent_unlisted_copper_stays_a_neighbour(tmp_path, ca
     path = _project(tmp_path, lambda: _unlisted_board(S.F, planes, gap), [_channel(refs=[GND_OK])])
     (ch,) = _extract(path)["channels"]
     assert "error" not in ch and ch["legs"] and ch["legs"][0]["segments"]
+
+
+# ---------------------------------------------------------------------- Step D fix wave (part S)
+
+def test_z0_entries_cite_their_source_in_the_waveform_entries_form():
+    """Review S M9: one schema for failed / not_judged. A Z0 entry carries ``source`` {kind user, key
+    limits.z0_...}, ``limit_kind`` and ``verdict`` beside ``limit`` (the key name), ``limit_ohm`` and
+    ``z_ohm`` (no bare ``value``: GC3); a held section with no one limit concerned cites every limit
+    set; the si extract document keeps a unit in every key with such entries in it."""
+    failed = SI.channel_verdict(_chan([_seg(0, 0.0, 40.0, z=44.0)], Z0_OK))[2]
+    (f,) = failed
+    assert f["source"] == {"kind": "user", "key": "limits.z0_min_ohm", "text": "user limits.z0_min_ohm"}
+    assert (f["z_ohm"], f["limit"], f["limit_ohm"], f["limit_kind"], f["verdict"]) == (
+        44.0, "z0_min_ohm", 45.0, "min", "fail")
+    straddle = SI.channel_verdict(_chan([_seg(0, 0.0, 40.0, z=55.0, est=1.0)], Z0_OK))[3]
+    assert (straddle[0]["limit"], straddle[0]["limit_ohm"], straddle[0]["limit_kind"]) == (
+        "z0_max_ohm", 55.0, "max")
+    held = SI.channel_verdict(_chan([_seg(0, 0.0, 40.0, est=None, rel=False, within=False)], Z0_OK))[3]
+    (h,) = held
+    assert h["limit"] is None and h["limit_ohm"] is None and h["z_ohm"] == 50.0
+    assert h["source"]["key"] == "limits.z0_min_ohm, limits.z0_max_ohm" and h["verdict"] == "not_judged"
+    assert not _unit_problems({"failed": failed, "not_judged": held + straddle})
+
+
+def test_si_solve_writes_its_csv_and_html_only_to_their_own_file_types(tmp_path, capsys, monkeypatch):
+    """Review S M10 (the review's probe: --csv onto the board and --html onto the project overwrote
+    both, exit 0): --csv takes only a .csv file and --html only a .html or .htm file, checked before
+    the solve, so the board and the project file (and an IBIS model) are never written."""
+    path = _project(tmp_path, S.microstrip_board, [_solve_channel(limits={"delay_max_s": 1e-9})])
+    board = tmp_path / "board.kipi.json"
+    before = (board.read_bytes(), path.read_bytes())
+    ran = []
+    monkeypatch.setattr(service, "solve_si", lambda *a, **k: ran.append(1))
+    for opt, target in (("--csv", board), ("--html", path), ("--csv", tmp_path / "m.ibs"),
+                        ("--html", tmp_path / "r.csv")):
+        rc, out = _cli(["si", "solve", str(path), "--json", opt, str(target)], capsys)
+        err = json.loads(out)["error"]
+        assert rc == 2 and err["code"] == "invalid_input" and opt in err["message"], (opt, target)
+    assert ran == [] and (board.read_bytes(), path.read_bytes()) == before

@@ -61,14 +61,15 @@ class SimpleModelError(ValueError):
     """A simplified driver or receiver that is refused, with the reason."""
 
 
-#: Preset name -> (supply V, citation as in the KiPI LOGIC_LEVELS table, quoted not verified).
+#: Preset name -> (supply V, citation as in the KiPI LOGIC_LEVELS table, quoted not verified: each says
+#: UNVERIFIED, so every result citing it does; Step D review S M12, D17).
 THRESHOLD_PRESETS: Dict[str, Tuple[float, str]] = {
-    "jesd8_lvcmos33": (3.3, "JESD8C (LVTTL / LVCMOS, 3.3 V) as listed in KiPI LOGIC_LEVELS"),
-    "jesd8_25": (2.5, "JESD8-5 (2.5 V) as listed in KiPI LOGIC_LEVELS"),
-    "jesd8_18": (1.8, "JESD8-7 (1.8 V) as listed in KiPI LOGIC_LEVELS"),
-    "jesd8_15": (1.5, "JESD8-11 (1.5 V) as listed in KiPI LOGIC_LEVELS"),
-    "jesd8_12": (1.2, "JESD8-12 (1.2 V) as listed in KiPI LOGIC_LEVELS"),
-    "cmos5": (5.0, "5 V CMOS as listed in KiPI LOGIC_LEVELS (the table names no JESD8 document)"),
+    "jesd8_lvcmos33": (3.3, "JESD8C (LVTTL / LVCMOS, 3.3 V) as listed in KiPI LOGIC_LEVELS, UNVERIFIED"),
+    "jesd8_25": (2.5, "JESD8-5 (2.5 V) as listed in KiPI LOGIC_LEVELS, UNVERIFIED"),
+    "jesd8_18": (1.8, "JESD8-7 (1.8 V) as listed in KiPI LOGIC_LEVELS, UNVERIFIED"),
+    "jesd8_15": (1.5, "JESD8-11 (1.5 V) as listed in KiPI LOGIC_LEVELS, UNVERIFIED"),
+    "jesd8_12": (1.2, "JESD8-12 (1.2 V) as listed in KiPI LOGIC_LEVELS, UNVERIFIED"),
+    "cmos5": (5.0, "5 V CMOS as listed in KiPI LOGIC_LEVELS (the table names no JESD8 document), UNVERIFIED"),
 }
 
 

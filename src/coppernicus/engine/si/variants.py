@@ -2,15 +2,18 @@
 
 Material ranges (:func:`material_ranges`, D6). A value the board does not give is a cited default
 (:data:`coppernicus.engine.si.stackup.DEFAULTS`, source "default"), each with a typical range. Its effect
-is estimated, not guessed: each default that a section's cut carries is varied ALONE to the low and to
-the high end of its range, everything else fixed (the nominal segments of the channel's extraction,
+is estimated, not guessed: each cited default that a section's cut carries is varied ALONE to the low and
+to the high end of its range, everything else fixed (the nominal segments of the channel's extraction,
 their coupling windows and their cuts: the same geometry, hence the same mesh; the other materials at
-their values), and the cut is extracted again (Task 1.5's extractor, through the cache). Per section the
-line's Z0 = √(L00/C00) and delay at the value and at both ends; per channel "assumed X = v (default):
-Z0 −a/+b % over lo-hi", a and b the largest fall and rise over the sections (computed from the extremes,
-whatever the direction), and the delay range, the largest fall and rise of a leg's line delay (the sum
-of its sections' delays; the pads', vias' and branches' regions are not lines). Not a worst case:
-several defaults varied together can add.
+their values), and the cut is extracted again (Task 1.5's extractor, through the cache). A default that
+several dielectric bands (or both solder masks) carry is ONE assumption ("FR-4 εr unknown over its
+range"), so it is varied in all of them together, one range per cited default (Step D review V, ruling
+I3): varied band by band, each line would show only that band's share. Per section the line's Z0 =
+√(L00/C00) and delay at the value and at both ends; per channel "assumed X = v (default): Z0 −a/+b % over
+lo-hi", a and b the largest fall and rise over the sections (computed from the extremes, whatever the
+direction), and the delay range, the largest fall and rise of a leg's line delay (the sum of its
+sections' delays; the pads', vias' and branches' regions are not lines). Not a worst case: several
+defaults varied together can add.
 
 - εr of a dielectric (sublayer) and of a solder mask: Z0 and delay, as above. A mask without thickness
   is not modelled by the extractor (air over that surface), so its εr has no range (Task 1.1's stackup
@@ -20,15 +23,22 @@ several defaults varied together can add.
   dielectric-loss estimate: α_d = ω_k·C_tand,00·Z0/2 (``loss.loss_estimate``). The range is the change
   of the channel's Σ α_d·l, whose ratio does not depend on the knee f_k (α_d ∝ C_tand,00·Z0 at one
   f_k); with an edge time ``t_r_s`` each section's α_d at f_k is given too.
-- Copper resistivity ρ20 and its temperature coefficient α: only R_dc moves (spec A2: R_dc = ρ(T)/A,
-  ρ(T) = ρ20 (1 + α (T − 20 degC))), so no extraction: R_dc per section at the value and at both ends
-  (at 20 degC α moves nothing).
+- Copper resistivity ρ20 and its temperature coefficient α: R_dc and conductor loss move (ruling I2);
+  Z0 and the delay do not, so no extraction. R_dc = ρ(T)/A, ρ(T) = ρ20 (1 + α (T − 20 degC)) (spec A2),
+  per section at the value and at both ends; and, with an edge time ``t_r_s``, Task 2.8's conductor-loss
+  estimate α_c = (R' − R_dc)/(2 Z0) at f_k (``loss.loss_estimate`` with the section's own extraction and
+  skin factor S reused: R' = R_s·S, R_s = √(ω_k μ0 ρ(T)/2), so R' ∝ √ρ when skin-limited); the range is
+  the change of the channel's Σ α_c·l. Without an edge time, or where R' is not estimated, the conductor
+  loss is not ranged (None, never 0; the text says why). At 20 degC α moves nothing.
 
 Stackup variants (:func:`stackup_variant`, :func:`variant_board`, :func:`extract_variants`, D9). A
 :class:`StackupVariant` is a named set of changes: the project's material overrides
 (:class:`~coppernicus.engine.si.stackup.MaterialOverrides`: dielectric εr and tanδ, mask εr, copper ρ
 and α), dielectric thicknesses (by the two copper layers a dielectric lies between, upper first) and
-copper thicknesses (by layer name). Materials and dielectric thicknesses change the SI stackup
+copper thicknesses (by layer name), and the etch of the tracks (k of W_top = W − k·T: the extractor's
+setting for that variant, :class:`~coppernicus.engine.si.extract.ExtractorSettings`; it changes every
+cut's cross-section and its solve key, not the board). Materials and dielectric thicknesses change the SI
+stackup
 (:func:`stackup_variant`: values marked source "project" with the variant's name as citation; a
 dielectric of several sublayers keeps their proportions). Thicknesses also change the GEOMETRY: a cut's
 z comes from the board's copper positions, so a thickness changed only in the SI stackup would be
@@ -38,17 +48,22 @@ z, hence every cut, follows. :func:`apply_variant` gives both, and :func:`extrac
 channel's legs per variant: the default coupling windows follow the new dielectric heights (30 × h,
 Task 1.3), and for a thickness variant the net graphs are rebuilt on the variant board (a barrel's
 length is the distance of its copper mid-planes) and each leg's path re-expressed on them, edge by edge.
-The board file is never written. Never take the SI stackup of a variant board from its file
-(``board_si_stackup``): that reads the nominal values; the variant's is :func:`stackup_variant`'s.
+The board file is never written. The variant's board is handed on as an engine
+:class:`~coppernicus.engine.board.Board` with no path (:func:`apply_variant`,
+:attr:`VariantExtraction.board`: no kipi type leaves the engine, GC8), so ``board_si_stackup`` never reads
+the nominal file for it; the variant's SI stackup is :func:`stackup_variant`'s, never the file's.
 
 Cache (spec A3, "per-variant caches"). A cut's cache key holds its quantized geometry and its materials
 (Task 1.4's cut key) with the extractor's settings and versions (Task 1.5), so every variant and every
 range end has its own keys wherever it changes something, and identical cuts are shared across
 variants: the key is the content, never a variant's name. Hits and misses are reported per variant
-(:attr:`VariantExtraction.counts`) and per range end (:attr:`MaterialRange.counts`): ``solves``,
-``cut_hits`` (cuts read from the cache), ``distinct_cuts``, and the cache's own counters over the run
-(A9 probe look-ups included in ``memory_hits``, ``disk_hits`` and ``misses``; the probes solved in
-``probes``). A second run of the same variants solves nothing: its cut hits are its distinct cuts.
+(:attr:`VariantExtraction.counts`) and per range end (:attr:`MaterialRange.counts`), always with the same
+keys (:func:`count_keys`): ``solves`` (solver runs), ``cut_hits`` (distinct cuts read from the cache that
+no leg of this run solved: reuse across runs, never one leg reading another's fresh solve),
+``distinct_cuts`` (a cut shared by several legs counted once), ``probes`` / ``probes_parallel`` (A9), and
+the cache's own counters over the run (every look-up, leg reuse and A9 probes included, in
+``memory_hits``, ``disk_hits`` and ``misses``). A second run of the same variants solves nothing: its cut
+hits are its distinct cuts.
 """
 
 from __future__ import annotations
@@ -87,9 +102,10 @@ Z0_DELAY, LOSS, R_DC = "z0_delay", "loss", "r_dc"
 TEXT_ZERO_PCT = 1e-6
 
 ASSUMPTIONS = (
-    "material ranges (spec D6): each value with source 'default' that a section's cut carries is varied "
-    "alone to the low and to the high end of its typical range, everything else fixed (the nominal "
-    "segments, their coupling windows and cuts, hence the same mesh; the other materials at their "
+    "material ranges (spec D6): each cited default (a value with source 'default') that a section's cut "
+    "carries is varied alone to the low and to the high end of its typical range, in every dielectric band "
+    "or solder mask that carries it together (one assumption, one range), everything else fixed (the "
+    "nominal segments, their coupling windows and cuts, hence the same mesh; the other materials at their "
     "values) and the cut extracted again; −a/+b is the largest fall and rise of Z0 over the sections, the "
     "delay's of a leg's line delay over the legs; not a worst case (several defaults varied together can "
     "add)",
@@ -97,8 +113,10 @@ ASSUMPTIONS = (
     "loss tangent: C, L, Z0 and the delay do not depend on it; its range is the change of the channel's "
     "Σ α_d·l, α_d = ω_k C_tand Z0 / 2 (Task 2.8; the ratio does not depend on f_k), with α_d at f_k when an "
     "edge time is given",
-    "copper resistivity and temperature coefficient: only R_dc moves (R_dc = ρ(T)/A, ρ(T) = ρ20 (1 + α (T "
-    "− 20 degC))): not re-extracted",
+    "copper resistivity and temperature coefficient: R_dc and conductor loss move, Z0 and the delay do not "
+    "(not re-extracted): R_dc = ρ(T)/A, ρ(T) = ρ20 (1 + α (T − 20 degC)), and with an edge time Task 2.8's "
+    "conductor-loss estimate α_c = (R' − R_dc)/(2 Z0) at f_k, R' = R_s·S, R_s = √(ω_k μ0 ρ(T)/2) ∝ √ρ (the "
+    "section's own extraction and skin factor S reused); its range is the change of the channel's Σ α_c·l",
     "a solder mask without thickness is not modelled by the extractor, so its εr has no range",
 )
 
@@ -111,13 +129,16 @@ class StackupVariant:
     """A named stackup variant (module docstring): ``materials``, the project's overrides (the same as
     ``si.materials``); ``dielectric_thickness_mm``: ((upper copper, lower copper), mm) pairs, the
     dielectric's new total thickness (its sublayers keep their proportions); ``copper_thickness_mm``:
-    (copper layer name, mm) pairs. A mapping is accepted for either thickness and kept as pairs. No
-    change at all is the nominal case. Checked when applied (:func:`stackup_variant`,
-    :func:`variant_board`), not here."""
+    (copper layer name, mm) pairs. A mapping is accepted for either thickness and kept as pairs.
+    ``etch_top_width_reduction_mm_per_mm``: the variant's etch, k of W_top = W − k·T (the extractor's
+    setting, :class:`~coppernicus.engine.si.extract.ExtractorSettings`; it replaces the run's own for this
+    variant), None: the run's own. No change at all is the nominal case. Checked when applied
+    (:func:`stackup_variant`, :func:`variant_board`, :func:`variant_settings`), not here."""
     name: str
     materials: MaterialOverrides = field(default_factory=MaterialOverrides)
     dielectric_thickness_mm: Tuple[Tuple[Tuple[str, str], float], ...] = ()
     copper_thickness_mm: Tuple[Tuple[str, float], ...] = ()
+    etch_top_width_reduction_mm_per_mm: Optional[float] = None
 
     def __post_init__(self):
         for name in ("dielectric_thickness_mm", "copper_thickness_mm"):
@@ -225,12 +246,30 @@ def variant_board(board: Union[Board, BoardSnapshot], variant: StackupVariant) -
     return replace(snap, stackup=restack(st, new_mm, edited=True))
 
 
+def _engine_board(board: Union[Board, BoardSnapshot], snap: BoardSnapshot) -> Board:
+    """``snap`` (a variant's board model) as an engine Board with no path (GC8: no kipi type leaves the
+    engine; no path, so the nominal file is never read for it), the nominal board's warnings and file
+    thicknesses kept."""
+    if isinstance(board, Board):
+        return Board(snap, None, board.warnings, file_thickness_mm=board.file_thickness_mm)
+    return Board(snap, None)
+
+
 def apply_variant(board: Union[Board, BoardSnapshot], stackup: SiStackup,
-                  variant: StackupVariant) -> Tuple[BoardSnapshot, SiStackup]:
-    """The variant's board model and SI stackup together (:func:`variant_board`, :func:`stackup_variant`),
-    so that half a variant is never applied: pass both to the extraction, the discontinuities and the
-    builder."""
-    return variant_board(board, variant), stackup_variant(stackup, variant)
+                  variant: StackupVariant) -> Tuple[Board, SiStackup]:
+    """The variant's board and SI stackup together (:func:`variant_board`, :func:`stackup_variant`), so that
+    half a variant is never applied: pass both to the extraction, the discontinuities and the builder (with
+    :func:`variant_settings`). The board is an engine :class:`~coppernicus.engine.board.Board` with no path
+    (module docstring), for a variant that changes no thickness too."""
+    return _engine_board(board, variant_board(board, variant)), stackup_variant(stackup, variant)
+
+
+def variant_settings(settings: Optional[ExtractorSettings], variant: StackupVariant) -> ExtractorSettings:
+    """The extractor settings of ``variant``: ``settings`` (None: the defaults) with the variant's etch when
+    it gives one. Raises ValueError for an etch the settings refuse (negative or not finite)."""
+    settings = ExtractorSettings() if settings is None else settings
+    k = variant.etch_top_width_reduction_mm_per_mm
+    return settings if k is None else replace(settings, etch_top_width_reduction_mm_per_mm=float(k))
 
 
 def variant_path(path: NetPath, graph: NetGraph) -> NetPath:
@@ -252,20 +291,39 @@ def variant_path(path: NetPath, graph: NetGraph) -> NetPath:
                    math.fsum(s.edge.length_mm for s in steps if s.edge.kind in BARREL_KINDS), path.unique)
 
 
+#: What each material change reaches (:func:`describe`, review V-M1).
+_REACHES = {
+    "epsilon_r": "Z0 and the delay",
+    "loss tangent": "reaches only Task 2.8's dielectric-loss estimate (the transient, Z0 and the delay do "
+                    "not depend on it)",
+    "mask": "Z0 and the delay of the lines under a mask with a thickness (a mask without one is not "
+            "modelled: no effect there)",
+    "rho": "R_dc and the conductor-loss estimate move (R_dc in the transient, Task 2.8's α_c with R' ∝ √ρ); "
+           "Z0 and the delay do not",
+    "alpha": "ρ(T) at the run's copper temperature, so R_dc and the conductor-loss estimate move (nothing at "
+             "20 degC); Z0 and the delay do not",
+}
+
+
 def describe(variant: StackupVariant) -> Tuple[str, ...]:
-    """One line per change of ``variant`` and, for a thickness change, what follows from it."""
+    """One line per change of ``variant`` with what it reaches and, for a thickness change, what follows
+    from it."""
     out: List[str] = []
     m = variant.materials
     for d in m.dielectrics:
         for what, v in (("epsilon_r", d.epsilon_r), ("loss tangent", d.loss_tangent)):
             if v is not None:
                 out.append(f"{variant.citation}: {what} of the dielectric between {d.between[0]} and "
-                           f"{d.between[1]} = {v:g} (all its sublayers)")
-    for what, v in (("solder mask epsilon_r (both sides)", m.solder_mask_epsilon_r),
-                    ("copper resistivity at 20 degC", m.copper_resistivity_ohm_m),
-                    ("copper temperature coefficient", m.copper_tempco_per_k)):
+                           f"{d.between[1]} = {v:g} (all its sublayers): {_REACHES[what]}")
+    for what, v, reach in (("solder mask epsilon_r (both sides)", m.solder_mask_epsilon_r, "mask"),
+                           ("copper resistivity at 20 degC", m.copper_resistivity_ohm_m, "rho"),
+                           ("copper temperature coefficient", m.copper_tempco_per_k, "alpha")):
         if v is not None:
-            out.append(f"{variant.citation}: {what} = {v:g}")
+            out.append(f"{variant.citation}: {what} = {v:g}: {_REACHES[reach]}")
+    if variant.etch_top_width_reduction_mm_per_mm is not None:
+        k = variant.etch_top_width_reduction_mm_per_mm
+        out.append(f"{variant.citation}: etch k = {k:g} mm/mm (W_top = W − k·T, the extractor's setting for "
+                   "this variant): every cut's cross-section, hence Z0, the delay and the losses")
     for between, mm in variant.dielectric_thickness_mm:
         out.append(f"{variant.citation}: the dielectric between {between[0]} and {between[1]} {mm:g} mm "
                    "thick (its sublayers in proportion)")
@@ -290,17 +348,78 @@ class VariantLeg:
 
 @dataclass(frozen=True, eq=False)
 class VariantExtraction:
-    """A channel's legs extracted under one variant (:func:`extract_variants`): the variant board model and
-    SI stackup (what the discontinuities and the builder take for that variant), the legs, the counts
-    summed over the legs (module docstring "Cache"), the variant's description and its new warnings (a
-    value outside its typical range)."""
+    """A channel's legs extracted under one variant (:func:`extract_variants`): the variant's board (an
+    engine Board with no path), SI stackup and extractor settings (what the discontinuities, the builder
+    and the loss estimate take for that variant), the legs, the counts over the legs (module docstring
+    "Cache": a cut two legs share counted once, a leg reading another's fresh solve not a hit), the
+    variant's description and its new warnings (a value outside its typical range; a mask εr where no
+    mask is modelled)."""
     variant: StackupVariant
-    board: BoardSnapshot
+    board: Board
     stackup: SiStackup
+    settings: ExtractorSettings
     legs: Tuple[VariantLeg, ...]
     counts: Dict[str, int]
     assumptions: Tuple[str, ...]
     warnings: Tuple[str, ...]
+
+
+#: The counts every variant and range end reports, besides the cache's own counters (module docstring).
+_OWN_COUNTS = ("solves", "cut_hits", "distinct_cuts", "probes", "probes_parallel")
+
+
+def count_keys(cache: ExtractionCache) -> Tuple[str, ...]:
+    """The keys of every count this module reports for ``cache``: :data:`_OWN_COUNTS` and the cache's own
+    counters (``ExtractionCache.stats``)."""
+    return (*_OWN_COUNTS, *(k for k in cache.stats if k not in _OWN_COUNTS))
+
+
+def _counts(raw: Mapping[str, int], keys: Sequence[str]) -> Dict[str, int]:
+    return {k: int(raw.get(k, 0)) for k in keys}
+
+
+def _no_counts(keys: Sequence[str]) -> Dict[str, Dict[str, int]]:
+    """A range's counts when nothing is extracted (its own dicts, the same keys)."""
+    return {"low": _counts({}, keys), "high": _counts({}, keys)}
+
+
+def _legs_counts(exts: Sequence[ChannelExtraction], keys: Sequence[str]) -> Dict[str, int]:
+    """The counts of one variant's legs (module docstring "Cache"): the solver runs and the cache's
+    counters summed; ``distinct_cuts`` the union of the legs' cut keys (a cut that failed in a leg counted
+    once by its key when it is a segment's own, else once per leg: its key is not kept); ``cut_hits`` the
+    distinct cuts read from the cache that no leg of this run solved."""
+    total: Counter = Counter()
+    for e in exts:
+        total.update(e.counts)
+    done: Dict[str, bool] = {}                      # key -> solved in this run
+    failed: set = set()
+    other_failed = 0
+    for e in exts:
+        for k, c in e.cuts.items():
+            done[k] = done.get(k, False) or not c.from_cache
+        mine = {s.cut_keys[1] for s in e.segments if s.extraction is None and s.cut_keys[1] not in e.cuts}
+        failed |= mine
+        other_failed += max(0, int(e.counts.get("distinct_cuts", 0)) - len(e.cuts) - len(mine))
+    failed -= set(done)
+    out = _counts(total, keys)
+    out.update(cut_hits=sum(1 for solved in done.values() if not solved),
+               distinct_cuts=len(done) + len(failed) + other_failed)
+    return out
+
+
+def _mask_warnings(stackup: SiStackup, variant: StackupVariant) -> List[str]:
+    """Review V-M1: a variant's mask εr on masks the board gives no thickness changes nothing there."""
+    eps = variant.materials.solder_mask_epsilon_r
+    masks = [m for m in (stackup.mask_top, stackup.mask_bottom) if m is not None]
+    bare = [m.layer for m in masks if not (m.thickness_mm is not None and m.thickness_mm > 0)]
+    if eps is None or not bare:
+        return []
+    where = " and ".join(bare)
+    if len(bare) == len(masks):
+        return [f"{variant.citation}: solder mask epsilon_r = {eps:g} changes nothing: the board gives "
+                f"{where} no thickness, so the extractor models no mask (air over those surfaces)"]
+    return [f"{variant.citation}: solder mask epsilon_r = {eps:g} has no effect on {where}: the board gives "
+            "it no thickness, so the extractor does not model it"]
 
 
 def extract_variants(board: Union[Board, BoardSnapshot], legs: Sequence[Tuple[NetGraph, NetPath]],
@@ -313,32 +432,35 @@ def extract_variants(board: Union[Board, BoardSnapshot], legs: Sequence[Tuple[Ne
     (:func:`apply_variant`) and the channel's ``legs`` ((graph, path) of the nominal board, as
     ``extract_channel`` takes them) extracted under it, in order, through one ``cache`` (None: the
     default). A thickness variant rebuilds each leg's graph on its board and re-expresses the path on it
-    (:func:`variant_path`). ``window_mm``: None follows each variant's own default window (30 × h); the
-    other arguments are ``extract_channel``'s. The nominal case is the caller's own extraction (or a
-    variant with no change). Raises ValueError for repeated names, :class:`EngineError` as
+    (:func:`variant_path`); an etch variant extracts with its own settings (:func:`variant_settings`).
+    ``window_mm``: None follows each variant's own default window (30 × h); the other arguments are
+    ``extract_channel``'s. The nominal case is the caller's own extraction (or a variant with no change).
+    Raises ValueError for repeated names or an etch the settings refuse, :class:`EngineError` as
     :func:`apply_variant`, and what ``extract_channel`` raises."""
     names = [v.name for v in variants]
     twice = sorted(n for n in set(names) if names.count(n) > 1)
     if twice:
         raise ValueError(f"stackup variant names must be unique: {', '.join(twice)}")
     cache = default_cache() if cache is None else cache
+    keys = count_keys(cache)
     out: List[VariantExtraction] = []
     for v in variants:
         board_v, stack_v = apply_variant(board, stackup, v)
+        settings_v = variant_settings(settings, v)
         got: List[VariantLeg] = []
-        counts: Counter = Counter()
         for graph, path in legs:
             g, p = graph, path
             if v.geometry:
                 g = net_graph(board_v, graph.net)
                 p = variant_path(path, g)
             ext = extract_channel(board_v, g, p, reference_nets, stack_v, window_mm=window_mm,
-                                  settings=settings, cache=cache, workers=workers, t_r_s=t_r_s,
+                                  settings=settings_v, cache=cache, workers=workers, t_r_s=t_r_s,
                                   waveform_error_pct_of_swing=waveform_error_pct_of_swing)
-            counts.update(ext.counts)
             got.append(VariantLeg(g, p, ext))
-        new = tuple(w for w in stack_v.warnings if w not in stackup.warnings)
-        out.append(VariantExtraction(v, board_v, stack_v, tuple(got), dict(counts), describe(v), new))
+        new = [w for w in stack_v.warnings if w not in stackup.warnings] + _mask_warnings(stack_v, v)
+        out.append(VariantExtraction(v, board_v, stack_v, settings_v, tuple(got),
+                                     _legs_counts([leg.extraction for leg in got], keys), describe(v),
+                                     tuple(dict.fromkeys(new))))
     return tuple(out)
 
 
@@ -349,8 +471,9 @@ def extract_variants(board: Union[Board, BoardSnapshot], legs: Sequence[Tuple[Ne
 class SectionRange:
     """One section (a segment of a leg's extraction) at a default's value and at both ends of its range:
     Z0 (the line's √(L00/C00)) and the segment's delay (s; τ per metre × its length); for a loss tangent
-    C_tand,00 (F/m) and, with an edge time, α_d at f_k (Np/m); for the copper R_dc (ohm/m). The fields a
-    range does not move hold the value's (Z0, delay of a copper range: not re-extracted) or None."""
+    C_tand,00 (F/m) and, with an edge time, α_d at f_k (Np/m); for the copper R_dc (ohm/m) and, with an
+    edge time and R' estimated, Task 2.8's α_c at f_k (Np/m). The fields a range does not move hold the
+    value's (Z0, delay of a copper range: not re-extracted) or None."""
     leg: int
     segment: int
     start_mm: float
@@ -371,6 +494,9 @@ class SectionRange:
     r_dc_ohm_per_m: Optional[float] = None
     r_dc_low_end_ohm_per_m: Optional[float] = None
     r_dc_high_end_ohm_per_m: Optional[float] = None
+    alpha_c_np_per_m: Optional[float] = None
+    alpha_c_low_end_np_per_m: Optional[float] = None
+    alpha_c_high_end_np_per_m: Optional[float] = None
 
     @property
     def z_pct(self) -> Tuple[float, float]:
@@ -386,17 +512,20 @@ class SectionRange:
 
 @dataclass(frozen=True)
 class MaterialRange:
-    """The effect of one default over its typical range (module docstring). ``key`` names it for
-    :func:`cut_with` ("epsilon_r:<band>", "loss_tangent:<band>", "solder_mask_epsilon_r:<mask layer>", a
-    band being a dielectric's name, " sublayer i" added when it has several) or "copper_resistivity_ohm_m"
-    / "copper_tempco_per_k"; ``what`` in words; ``value``, ``source``, ``citation`` and the range
-    ``low``..``high`` as the stackup has them; ``affects``: :data:`Z0_DELAY`, :data:`LOSS` or
-    :data:`R_DC`. The percentages are a fall (minus) and a rise (plus), both >= 0, from the value: Z0 over
-    the sections, the delay over the legs' line delays (``leg_delays_s``: leg, at the value, at the low
-    end, at the high end, s), the dielectric loss (Σ α_d·l) and R_dc over the channel; None where the range
-    does not apply. ``sections``: per section; ``not_ranged``: the sections left out and why; ``counts``:
-    per end ("low", "high"), the extraction's counts (module docstring "Cache"); ``text``: the one line
-    for a report ("assumed X = v (default, range UNVERIFIED): Z0 −a/+b % over lo-hi, ...")."""
+    """The effect of one cited default over its typical range (module docstring). ``key`` names it for
+    :func:`cut_with`: "epsilon_r:<bands>", "loss_tangent:<bands>" or "solder_mask_epsilon_r:<mask
+    layers>", the bands or masks that carry it (``targets``, in the stackup's order) joined by
+    :data:`TARGET_SEP` (a band is a dielectric's name, " sublayer i" added when it has several); or
+    "copper_resistivity_ohm_m" / "copper_tempco_per_k". ``what`` in words; ``value``, ``source``,
+    ``citation`` and the range ``low``..``high`` as the stackup has them; ``affects``: :data:`Z0_DELAY`,
+    :data:`LOSS` or :data:`R_DC`. The percentages are a fall (minus) and a rise (plus), both >= 0, from the
+    value: Z0 over the sections, the delay over the legs' line delays (``leg_delays_s``: leg, at the value,
+    at the low end, at the high end, s), the dielectric loss (Σ α_d·l), R_dc and the conductor loss (Σ
+    α_c·l) over the channel; None where the range does not apply or was not estimated. ``sections``: per
+    section; ``not_ranged``: the sections left out and why (for the copper also those whose conductor loss
+    is not estimated); ``counts``: per end ("low", "high"), the extraction's counts, the same keys for
+    every range (module docstring "Cache"); ``text``: the one line for a report ("assumed X = v (default,
+    range UNVERIFIED): Z0 −a/+b % over lo-hi, ...")."""
     key: str
     what: str
     value: float
@@ -413,6 +542,9 @@ class MaterialRange:
     loss_plus_pct: Optional[float] = None
     r_dc_minus_pct: Optional[float] = None
     r_dc_plus_pct: Optional[float] = None
+    conductor_loss_minus_pct: Optional[float] = None
+    conductor_loss_plus_pct: Optional[float] = None
+    targets: Tuple[str, ...] = ()
     sections: Tuple[SectionRange, ...] = ()
     leg_delays_s: Tuple[Tuple[int, float, float, float], ...] = ()
     not_ranged: Tuple[str, ...] = ()
@@ -421,12 +553,14 @@ class MaterialRange:
 
     @property
     def section_texts(self) -> Tuple[str, ...]:
-        """One line per section: "assumed X = v (default): leg i segment j (a..b mm, layer): Z0 -a/+b %,
-        delay -c/+d %" over this range (``text`` is the channel's)."""
+        """One line per section: "assumed X = v (default, range UNVERIFIED): leg i segment j (a..b mm,
+        layer): Z0 -a/+b %, delay -c/+d %" over this range (``text`` is the channel's; D17's label on
+        every line, review V-M6)."""
         out = []
         for s in self.sections:
             (za, zb), (da, db) = s.z_pct, s.delay_pct
-            out.append(f"assumed {self.what} = {self.value:g} ({self.source}): leg {s.leg} segment "
+            out.append(f"assumed {self.what} = {self.value:g} ({_label(self.source, self.targets)}): leg "
+                       f"{s.leg} segment "
                        f"{s.segment} ({s.start_mm:.6g}..{s.end_mm:.6g} mm, {s.layer}): "
                        f"Z0 -{_pct(za)}/+{_pct(zb)} % over "
                        f"{self.low:g}-{self.high:g}, delay -{_pct(da)}/+{_pct(db)} %")
@@ -438,12 +572,24 @@ class _Default:
     key: str
     what: str
     material: Material
-    kind: str               # "epsilon_r" | "loss_tangent" | "solder_mask_epsilon_r" | "rho" | "alpha"
-    target: str = ""        # the band's name or the mask's layer
+    kind: str                       # "epsilon_r" | "loss_tangent" | "solder_mask_epsilon_r" | "rho" | "alpha"
+    targets: Tuple[str, ...] = ()   # the bands' names or the masks' layers that carry it
 
 
 _BAND_KINDS = ("epsilon_r", "loss_tangent")
 _MASK = "solder_mask_epsilon_r"
+#: Joins the bands or masks of one range's key (KiCad's dielectric and mask names never hold it).
+TARGET_SEP = " + "
+
+
+def _label(source: str, targets: Sequence[str]) -> str:
+    """The label of a range's lines (D17): "default, range UNVERIFIED", and "varied together" when the
+    default is carried by several bands or masks (ruling V-I3)."""
+    return f"{source}, range UNVERIFIED" + (", varied together" if len(targets) > 1 else "")
+
+
+def _words(items: Sequence[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
 def band_name(dielectric: Dielectric, sublayer: int) -> str:
@@ -453,20 +599,27 @@ def band_name(dielectric: Dielectric, sublayer: int) -> str:
 
 
 def _defaults(stackup: SiStackup) -> List[_Default]:
-    out: List[_Default] = []
+    """One entry per cited default the stackup's bands, masks and copper carry (ruling V-I3: the bands or
+    masks carrying the same default Material, of the same kind, are one entry), in the stackup's order. A
+    mask without thickness is left out: the extractor does not model it, so its εr has no range (and a
+    range never names it as varied)."""
+    groups: Dict[Tuple[str, Material], List[Tuple[str, str]]] = {}     # (kind, default) -> [(target, where)]
     for d in stackup.dielectrics:
         for i, s in enumerate(d.sublayers, start=1):
-            name = band_name(d, i)
             where = f"{d.name} ({d.between[0]} to {d.between[1]})" + (
                 f" sublayer {i}" if len(d.sublayers) > 1 else "")
-            for kind, m, words in (("epsilon_r", s.epsilon_r, "epsilon_r"),
-                                   ("loss_tangent", s.loss_tangent, "loss tangent")):
+            for kind, m in (("epsilon_r", s.epsilon_r), ("loss_tangent", s.loss_tangent)):
                 if m.source == DEFAULT:
-                    out.append(_Default(f"{kind}:{name}", f"{words} of {where}", m, kind, name))
-    for mask in (stackup.mask_top, stackup.mask_bottom):
-        if mask is not None and mask.epsilon_r.source == DEFAULT:
-            out.append(_Default(f"{_MASK}:{mask.layer}", f"solder mask epsilon_r of {mask.layer}",
-                                mask.epsilon_r, _MASK, mask.layer))
+                    groups.setdefault((kind, m), []).append((band_name(d, i), where))
+    for mask in (stackup.mask_top, stackup.mask_bottom):       # a mask without thickness: not modelled
+        if mask is not None and mask.epsilon_r.source == DEFAULT and (mask.thickness_mm or 0.0) > 0:
+            groups.setdefault((_MASK, mask.epsilon_r), []).append((mask.layer, mask.layer))
+    words = {"epsilon_r": "epsilon_r", "loss_tangent": "loss tangent", _MASK: "solder mask epsilon_r"}
+    out: List[_Default] = []
+    for (kind, m), items in groups.items():
+        targets = tuple(t for t, _ in items)
+        out.append(_Default(f"{kind}:{TARGET_SEP.join(targets)}",
+                            f"{words[kind]} of {_words([w for _, w in items])}", m, kind, targets))
     if stackup.copper_resistivity_ohm_m.source == DEFAULT:
         out.append(_Default("copper_resistivity_ohm_m", "copper resistivity at 20 degC (ohm m)",
                             stackup.copper_resistivity_ohm_m, "rho"))
@@ -476,33 +629,35 @@ def _defaults(stackup: SiStackup) -> List[_Default]:
     return out
 
 
-def _parse(key: str) -> Tuple[str, str]:
+def _parse(key: str) -> Tuple[str, Tuple[str, ...]]:
     kind, sep, target = key.partition(":")
-    if not sep or kind not in (*_BAND_KINDS, _MASK) or not target:
-        raise ValueError(f"not a cut material key: {key!r} (epsilon_r:<band>, loss_tangent:<band> or "
-                         "solder_mask_epsilon_r:<mask layer>)")
-    return kind, target
+    targets = tuple(target.split(TARGET_SEP)) if target else ()
+    if not sep or kind not in (*_BAND_KINDS, _MASK) or not targets or not all(targets):
+        raise ValueError(f"not a cut material key: {key!r} (epsilon_r:<bands>, loss_tangent:<bands> or "
+                         f"solder_mask_epsilon_r:<mask layers>, several joined by {TARGET_SEP!r})")
+    return kind, targets
 
 
-def _uses(cut: Cut, kind: str, target: str) -> bool:
+def _uses(cut: Cut, kind: str, targets: Sequence[str]) -> bool:
     if kind in _BAND_KINDS:
-        return any(b.name == target for b in cut.dielectrics)
-    return any(m.layer == target and m.thickness_mm is not None and m.thickness_mm > 0 for m in cut.masks)
+        return any(b.name in targets for b in cut.dielectrics)
+    return any(m.layer in targets and m.thickness_mm is not None and m.thickness_mm > 0 for m in cut.masks)
 
 
 def cut_with(cut: Cut, key: str, value: float) -> Cut:
-    """``cut`` with one material set to ``value`` (``key`` as :attr:`MaterialRange.key`): the band's εr or
-    tanδ, or the mask's εr; everything else the same (a new cut, hence a new key when the value differs).
-    Raises ValueError for a key that names no band or mask of the cut."""
-    kind, target = _parse(key)
+    """``cut`` with one material set to ``value`` (``key`` as :attr:`MaterialRange.key`): the εr or tanδ of
+    the bands it names, or the εr of the masks it names (those of them the cut has); everything else the
+    same (a new cut, hence a new key when the value differs). Raises ValueError for a key that names no
+    band or mask of the cut."""
+    kind, targets = _parse(key)
     if kind in _BAND_KINDS:
-        if not any(b.name == target for b in cut.dielectrics):
-            raise ValueError(f"the cut has no dielectric band {target!r}")
-        bands = tuple(replace(b, **{kind: float(value)}) if b.name == target else b for b in cut.dielectrics)
+        if not any(b.name in targets for b in cut.dielectrics):
+            raise ValueError(f"the cut has no dielectric band {_words(list(targets))!r}")
+        bands = tuple(replace(b, **{kind: float(value)}) if b.name in targets else b for b in cut.dielectrics)
         return Cut(cut.signal, cut.copper, bands, cut.window_mm, cut.masks)
-    if not any(m.layer == target for m in cut.masks):
-        raise ValueError(f"the cut has no solder mask {target!r}")
-    masks = tuple(replace(m, epsilon_r=float(value)) if m.layer == target else m for m in cut.masks)
+    if not any(m.layer in targets for m in cut.masks):
+        raise ValueError(f"the cut has no solder mask {_words(list(targets))!r}")
+    masks = tuple(replace(m, epsilon_r=float(value)) if m.layer in targets else m for m in cut.masks)
     return Cut(cut.signal, cut.copper, cut.dielectrics, cut.window_mm, masks)
 
 
@@ -520,10 +675,6 @@ def _seg_label(leg: int, s: LineSegment) -> str:
     return f"leg {leg} segment {s.index} ({s.start_mm:.6g}..{s.end_mm:.6g} mm)"
 
 
-def _zero_counts() -> Dict[str, int]:
-    return {"solves": 0, "cut_hits": 0, "distinct_cuts": 0, "memory_hits": 0, "disk_hits": 0, "misses": 0}
-
-
 def _leg_delays(rows: Sequence[SectionRange]) -> Tuple[Tuple[int, float, float, float], ...]:
     out = []
     for leg in sorted({r.leg for r in rows}):
@@ -534,19 +685,19 @@ def _leg_delays(rows: Sequence[SectionRange]) -> Tuple[Tuple[int, float, float, 
 
 
 def _text(d: _Default, affects: str, z: Tuple[float, float], delay: Tuple[float, float],
-          extra: Optional[Tuple[str, Tuple[float, float], str]] = None) -> str:
+          extra: str = "") -> str:
     """The range's line: "assumed X = v (default, range UNVERIFIED): Z0 -a/+b % over lo-hi, delay -c/+d %",
-    or for a loss tangent or the copper, the quantity it moves after Z0 ("; R_dc -a/+b % at 20 degC")."""
+    or for a loss tangent or the copper, after Z0, what it moves (``extra``: "dielectric loss -a/+b %
+    (Σ α_d·l)", "R_dc and conductor loss move: R_dc -a/+b % at 20 degC, conductor loss ...")."""
     m = d.material
     lo, hi = m.typical_range
-    text = (f"assumed {d.what} = {m.value:g} ({m.source}, range UNVERIFIED): "
+    text = (f"assumed {d.what} = {m.value:g} ({_label(m.source, d.targets)}): "
             f"Z0 -{_pct(z[0])}/+{_pct(z[1])} % over {lo:g}-{hi:g}")
-    if affects == Z0_DELAY or extra is None:
+    if affects == Z0_DELAY or not extra:
         return text + f", delay -{_pct(delay[0])}/+{_pct(delay[1])} %"
     why = ("Z0 and delay do not depend on it" if affects == LOSS else
            "not re-extracted: Z0 and delay do not depend on it")
-    words, (a, b), suffix = extra
-    return text + f" ({why}); {words} -{_pct(a)}/+{_pct(b)} %{suffix}"
+    return text + f" ({why}); {extra}"
 
 
 def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtraction]], stackup: SiStackup,
@@ -561,9 +712,10 @@ def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtrac
     range as a ratio only); ``settings``: the legs' own by default (they must agree); ``cache``: None, the
     default cache; ``workers``: processes for the uncached cuts. A segment without a Z (not extracted, no
     reference) is left out and listed in each range's ``not_ranged``; a default that only such segments
-    use is still listed, with no percentage (None, never 0) and a "not ranged" text saying why. Raises
-    ValueError for no leg, legs
-    of different settings without ``settings``, a non-finite ``temp_c`` or a non-positive ``t_r_s``."""
+    use is still listed, with no percentage (None, never 0) and a "not ranged" text saying why. ``t_r_s``
+    also gives the copper ranges their conductor loss (None: not estimated, said in the text). Raises
+    ValueError for no leg, legs of different settings without ``settings``, a non-finite ``temp_c`` or a
+    non-positive ``t_r_s``."""
     legs = (extractions,) if isinstance(extractions, ChannelExtraction) else tuple(extractions)
     if not legs:
         raise ValueError("no channel extraction to take the ranges of")
@@ -576,6 +728,7 @@ def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtrac
     if t_r_s is not None and not (math.isfinite(t_r_s) and t_r_s > 0):
         raise ValueError(f"t_r_s must be a positive time in seconds, not {t_r_s!r}")
     cache = default_cache() if cache is None else cache
+    keys = count_keys(cache)
     segs: List[Tuple[int, LineSegment]] = []
     no_z: List[Tuple[int, LineSegment]] = []       # a cut kept but no Z: the default is used, not ranged
     skipped: List[str] = []
@@ -595,14 +748,15 @@ def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtrac
     for d in _defaults(stackup):
         if d.kind in ("rho", "alpha"):
             if segs or no_z:
-                out.append(_copper_range(d, stackup, segs, skipped, temp_c, settings))
+                out.append(_copper_range(d, stackup, segs, skipped, temp_c, t_r_s, settings,
+                                         _no_counts(keys)))
             continue
-        used = [(li, s) for li, s in segs if _uses(s.cut, d.kind, d.target)]   # type: ignore[arg-type]
+        used = [(li, s) for li, s in segs if _uses(s.cut, d.kind, d.targets)]   # type: ignore[arg-type]
         if used:
-            out.append(_cut_range(d, stackup, used, skipped, temp_c, t_r_s, settings, cache, workers))
-        elif any(_uses(s.cut, d.kind, d.target) for _, s in no_z):            # type: ignore[arg-type]
+            out.append(_cut_range(d, stackup, used, skipped, temp_c, t_r_s, settings, cache, workers, keys))
+        elif any(_uses(s.cut, d.kind, d.targets) for _, s in no_z):            # type: ignore[arg-type]
             out.append(_unranged(d, LOSS if d.kind == "loss_tangent" else Z0_DELAY, skipped,
-                                 {"low": _zero_counts(), "high": _zero_counts()}))
+                                 _no_counts(keys)))
     return out
 
 
@@ -616,15 +770,16 @@ def _unranged(d: _Default, affects: str, left: Sequence[str], counts: Dict[str, 
     return MaterialRange(
         key=d.key, what=d.what, value=m.value, source=m.source, citation=m.citation, low=lo, high=hi,
         affects=affects, z_minus_pct=None, z_plus_pct=None, delay_minus_pct=None, delay_plus_pct=None,
-        not_ranged=tuple(left), counts=counts,
-        text=(f"assumed {d.what} = {m.value:g} ({m.source}, range UNVERIFIED): not ranged over {lo:g}-{hi:g} "
-              f"({why or 'no section'})"))
+        targets=d.targets, not_ranged=tuple(left), counts=counts,
+        text=(f"assumed {d.what} = {m.value:g} ({_label(m.source, d.targets)}): not ranged over "
+              f"{lo:g}-{hi:g} ({why or 'no section'})"))
 
 
 def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSegment]],
                skipped: Sequence[str], temp_c: float, t_r_s: Optional[float], settings: ExtractorSettings,
-               cache: ExtractionCache, workers: int) -> MaterialRange:
-    """A band's or a mask's range: the used cuts extracted again at both ends (module docstring)."""
+               cache: ExtractionCache, workers: int, keys: Sequence[str]) -> MaterialRange:
+    """A default's range on its bands or masks (all of them together): the used cuts extracted again at
+    both ends (module docstring)."""
     lo, hi = d.material.typical_range
     ends: Dict[str, Tuple[Dict[str, Cut], Dict[str, CutExtraction], Dict[str, int]]] = {}
     for end, v in (("low", lo), ("high", hi)):
@@ -632,7 +787,7 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
         for _, s in used:
             varied.setdefault(s.cut.key, cut_with(s.cut, d.key, v))           # type: ignore[union-attr]
         batch = extract_cuts(list(varied.values()), settings, cache=cache, workers=workers)
-        ends[end] = (varied, batch.extractions, dict(batch.counts))
+        ends[end] = (varied, batch.extractions, _counts(batch.counts, keys))
     loss = d.kind == "loss_tangent"
     affects = LOSS if loss else Z0_DELAY
     rows: List[SectionRange] = []
@@ -675,7 +830,7 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
     z = _spread([x / r.z_ohm - 1.0 for r in rows for x in (r.z_low_end_ohm, r.z_high_end_ohm)])
     legs = _leg_delays(rows)
     delay = _spread([x / t - 1.0 for _, t, a, b in legs for x in (a, b) if t > 0])
-    extra: Optional[Tuple[str, Tuple[float, float], str]] = None
+    extra = ""
     loss_spread: Tuple[Optional[float], Optional[float]] = (None, None)
     if loss:
         # Σ α_d·l ∝ Σ C_tand,00·Z0·l at one f_k: the ratio needs no f_k
@@ -685,53 +840,85 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
         lo_t = total("c_tand_low_end_f_per_m", "z_low_end_ohm")
         hi_t = total("c_tand_high_end_f_per_m", "z_high_end_ohm")
         loss_spread = _spread([lo_t / base - 1.0, hi_t / base - 1.0]) if base > 0 else (None, None)
-        extra = ("dielectric loss", loss_spread if base > 0 else (0.0, 0.0), " (Σ α_d·l)")
+        a, b = loss_spread if base > 0 else (0.0, 0.0)
+        extra = f"dielectric loss -{_pct(a)}/+{_pct(b)} % (Σ α_d·l)"
     m_ = d.material
     return MaterialRange(
         key=d.key, what=d.what, value=m_.value, source=m_.source, citation=m_.citation, low=lo, high=hi,
         affects=affects, z_minus_pct=z[0], z_plus_pct=z[1], delay_minus_pct=delay[0], delay_plus_pct=delay[1],
-        loss_minus_pct=loss_spread[0], loss_plus_pct=loss_spread[1], sections=tuple(rows), leg_delays_s=legs,
-        not_ranged=tuple(left), counts={end: c for end, (_, _, c) in ends.items()},
+        loss_minus_pct=loss_spread[0], loss_plus_pct=loss_spread[1], targets=d.targets, sections=tuple(rows),
+        leg_delays_s=legs, not_ranged=tuple(left), counts={end: c for end, (_, _, c) in ends.items()},
         text=_text(d, affects, z, delay, extra))
 
 
 def _copper_range(d: _Default, stackup: SiStackup, segs: Sequence[Tuple[int, LineSegment]],
-                  skipped: Sequence[str], temp_c: float, settings: ExtractorSettings) -> MaterialRange:
-    """ρ20's or α's range: R_dc = ρ(T)/A per section at the value and at both ends; no extraction."""
+                  skipped: Sequence[str], temp_c: float, t_r_s: Optional[float], settings: ExtractorSettings,
+                  zero: Dict[str, Dict[str, int]]) -> MaterialRange:
+    """ρ20's or α's range (ruling V-I2: R_dc and conductor loss move): R_dc = ρ(T)/A per section at the value
+    and at both ends and, with ``t_r_s``, Task 2.8's α_c at f_k (``loss_estimate`` with the stackup at each
+    end and the section's own extraction and skin factor: R' ∝ √ρ); no extraction."""
     lo, hi = d.material.typical_range
     attr = "copper_resistivity_ohm_m" if d.kind == "rho" else "copper_tempco_per_k"
-
-    def rho(x: float) -> float:
-        return replace(stackup, **{attr: replace(d.material, value=float(x))}).copper_resistivity_at(temp_c)
-
-    r0, r_lo, r_hi = rho(d.material.value), rho(lo), rho(hi)
+    stacks = [replace(stackup, **{attr: replace(d.material, value=float(x))})
+              for x in (d.material.value, lo, hi)]
+    rhos = [s.copper_resistivity_at(temp_c) for s in stacks]
     rows: List[SectionRange] = []
     left = list(skipped)
+    why_not: List[str] = []                 # why the conductor loss is not estimated, per section
     for li, s in segs:
         e = s.extraction
         try:
             section = cut_cross_section(s.cut, settings).section                 # type: ignore[arg-type]
-            r_dc = [r_dc_ohm_per_m(section, r) for r in (r0, r_lo, r_hi)]
+            r_dc = [r_dc_ohm_per_m(section, r) for r in rhos]
         except ValueError as err:
             left.append(f"{_seg_label(li, s)}: no R_dc ({err})")
             continue
+        a_c: List[Optional[float]] = [None, None, None]
+        if t_r_s is not None:
+            try:
+                est = [loss_estimate(section, st, t_r_s=t_r_s, temp_c=temp_c, extraction=e) for st in stacks]
+            except ValueError as err:
+                why_not.append(f"{_seg_label(li, s)}: no conductor loss at f_k ({err})")
+            else:
+                if all(x.r_ac_estimated for x in est):
+                    a_c = [x.alpha_c_np_per_m for x in est]
+                else:
+                    reason = next(x.r_ac_reason for x in est if not x.r_ac_estimated)
+                    why_not.append(f"{_seg_label(li, s)}: conductor loss above DC not estimated ({reason})")
         t = e.delay_s_per_m * s.length_mm * 1e-3
         rows.append(SectionRange(li, s.index, s.start_mm, s.end_mm, s.layer, e.z_line_ohm, e.z_line_ohm,
                                  e.z_line_ohm, t, t, t, r_dc_ohm_per_m=r_dc[0],
-                                 r_dc_low_end_ohm_per_m=r_dc[1], r_dc_high_end_ohm_per_m=r_dc[2]))
+                                 r_dc_low_end_ohm_per_m=r_dc[1], r_dc_high_end_ohm_per_m=r_dc[2],
+                                 alpha_c_np_per_m=a_c[0], alpha_c_low_end_np_per_m=a_c[1],
+                                 alpha_c_high_end_np_per_m=a_c[2]))
     if not rows:
-        return _unranged(d, R_DC, left, {"low": _zero_counts(), "high": _zero_counts()})
+        return _unranged(d, R_DC, left, zero)
 
-    def total(attr: str) -> float:
-        return math.fsum(getattr(r, attr) * (r.end_mm - r.start_mm) for r in rows)
-    base, lo_t, hi_t = (total(a) for a in ("r_dc_ohm_per_m", "r_dc_low_end_ohm_per_m",
-                                          "r_dc_high_end_ohm_per_m"))
+    def total(attr: str, mine: Sequence[SectionRange]) -> float:
+        return math.fsum(getattr(r, attr) * (r.end_mm - r.start_mm) for r in mine)
+    base, lo_t, hi_t = (total(a, rows) for a in ("r_dc_ohm_per_m", "r_dc_low_end_ohm_per_m",
+                                                  "r_dc_high_end_ohm_per_m"))
     r_dc = _spread([lo_t / base - 1.0, hi_t / base - 1.0]) if base > 0 else (0.0, 0.0)
-    zero = (0.0, 0.0)
+    lossy = [r for r in rows if r.alpha_c_np_per_m is not None]
+    c_base = total("alpha_c_np_per_m", lossy) if lossy else 0.0
+    conductor: Tuple[Optional[float], Optional[float]] = (None, None)
+    if t_r_s is None:
+        c_text = "conductor loss not estimated (no edge time; Task 2.8's estimate, R' ∝ √ρ when skin-limited)"
+    elif c_base > 0:
+        conductor = _spread([total("alpha_c_low_end_np_per_m", lossy) / c_base - 1.0,
+                             total("alpha_c_high_end_np_per_m", lossy) / c_base - 1.0])
+        c_text = (f"conductor loss -{_pct(conductor[0])}/+{_pct(conductor[1])} % (Σ α_c·l at f_k, Task 2.8: "
+                  "α_c = (R' − R_dc)/(2 Z0), R' ∝ √ρ)")
+    else:
+        c_text = "conductor loss not estimated (" + ("; ".join(why_not[:3]) or "α_c is 0 at the value") + ")"
+    left += why_not
     m_ = d.material
     return MaterialRange(
         key=d.key, what=d.what, value=m_.value, source=m_.source, citation=m_.citation, low=lo, high=hi,
         affects=R_DC, z_minus_pct=0.0, z_plus_pct=0.0, delay_minus_pct=0.0, delay_plus_pct=0.0,
-        r_dc_minus_pct=r_dc[0], r_dc_plus_pct=r_dc[1], sections=tuple(rows), leg_delays_s=_leg_delays(rows),
-        not_ranged=tuple(left), counts={"low": _zero_counts(), "high": _zero_counts()},
-        text=_text(d, R_DC, zero, zero, ("R_dc", r_dc, f" at {temp_c:g} degC")))
+        r_dc_minus_pct=r_dc[0], r_dc_plus_pct=r_dc[1], conductor_loss_minus_pct=conductor[0],
+        conductor_loss_plus_pct=conductor[1], targets=d.targets, sections=tuple(rows),
+        leg_delays_s=_leg_delays(rows), not_ranged=tuple(left), counts=zero,
+        text=_text(d, R_DC, (0.0, 0.0), (0.0, 0.0),
+                   f"R_dc and conductor loss move: R_dc -{_pct(r_dc[0])}/+{_pct(r_dc[1])} % at {temp_c:g} "
+                   f"degC, {c_text}"))

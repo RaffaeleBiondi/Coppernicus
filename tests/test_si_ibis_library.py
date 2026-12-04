@@ -167,6 +167,27 @@ def test_imports_of_the_same_file_at_once_are_safe(tmp_path, src):
     assert _files(tmp_path / "lib") == sorted([f"{SHA_IBS}/{IBS.name}", f"{SHA_PKG}/{PKG.name}"])
 
 
+def test_a_folder_made_meanwhile_by_another_import_is_used(tmp_path, monkeypatch):
+    """Found by the concurrent-import gate above under load (not in the review): a folder another
+    import makes between this one's "is it there" and its own creation is used as it is, not refused
+    as "a file, not a folder". Forced here: the first look says "not there", the folder then exists."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    real_is_dir, looks = Path.is_dir, []
+
+    def first_not_there(self):
+        looks.append(self)
+        return False if len(looks) == 1 else real_is_dir(self)
+    monkeypatch.setattr(Path, "is_dir", first_not_there)
+    folder = L.ensure_library_folder(L.LibraryFolder(lib, "environment", False))
+    assert (folder.exists, folder.created) == (True, False)
+    monkeypatch.setattr(Path, "is_dir", real_is_dir)
+    blocker = tmp_path / "blocker"
+    blocker.write_text("")
+    with pytest.raises(IbisLibraryError, match="is a file, not a folder"):
+        L.ensure_library_folder(L.LibraryFolder(blocker, "environment", False))
+
+
 # ------------------------------------------------------------------------ the folder, on first need
 
 def test_the_folder_is_created_once_and_only_on_first_need(tmp_path, src, capsys):
@@ -222,7 +243,7 @@ def test_the_default_folder_under_a_project_file_is_refused(apart, monkeypatch, 
     (docs / "board.coppernicus.yml").write_text("")
     with pytest.raises(IbisLibraryError) as e:
         L.library_folder()
-    assert "board.coppernicus.yml" in str(e.value) and "--set-library" in e.value.hint
+    assert "board.coppernicus.yml" in str(e.value) and "si ibis library --set" in e.value.hint
     with pytest.raises(ServiceError) as e:
         S.import_ibis(str(src / IBS.name))
     assert e.value.code == S.IBIS_LIBRARY and not (docs / "Coppernicus").exists()
@@ -260,6 +281,48 @@ def test_a_folder_inside_the_analysed_project_or_its_repository_is_refused(tmp_p
     assert not (repo / "vendor").exists()
 
 
+def _repo_with_project(root: Path) -> Path:
+    """``Repo/.git`` and ``Repo/boards/b1/p.coppernicus.yml`` under ``root`` (probe P1's layout)."""
+    project_dir = root / "Repo" / "boards" / "b1"
+    project_dir.mkdir(parents=True)
+    (root / "Repo" / ".git").mkdir()
+    (project_dir / "p.coppernicus.yml").write_text("")
+    return project_dir
+
+
+def test_a_folder_in_the_project_repository_spelled_in_another_case_is_refused(tmp_path, monkeypatch):
+    """Review I I1 (probe P1; ruling: folders compared by identity): on a case-insensitive file system
+    (macOS, Windows) the project's repository spelled in another case is the same folder, so a library
+    there is refused, not accepted with a warning. A project folder not created yet is compared by its
+    spelling. Skipped where the file system tells the spellings apart."""
+    project_dir = _repo_with_project(tmp_path)
+    monkeypatch.setenv(L.ENV_LIBRARY, str(tmp_path / "later" / "b2" / "ibis"))
+    with pytest.raises(IbisLibraryError, match="inside the project folder"):
+        L.library_folder(project_dir=tmp_path / "later" / "b2")
+    if not Path(str(tmp_path).swapcase()).exists():
+        pytest.skip("case-sensitive file system: two spellings are two folders")
+    monkeypatch.setenv(L.ENV_LIBRARY, str(tmp_path / "repo" / "lib"))
+    with pytest.raises(IbisLibraryError, match="inside the project's repository"):
+        L.library_folder(project_dir=project_dir)
+    monkeypatch.setenv(L.ENV_LIBRARY, str(tmp_path / "REPO" / "BOARDS" / "B1" / "ibis"))
+    with pytest.raises(IbisLibraryError, match="inside the project folder"):
+        L.library_folder(project_dir=project_dir)
+
+
+def test_a_folder_in_the_project_repository_through_a_firmlink_is_refused(tmp_path, monkeypatch):
+    """Review I I1: macOS firmlinks name one folder twice (``/System/Volumes/Data/private/...`` and
+    ``/private/...``); neither realpath nor resolve maps one to the other, the identity does. Skipped
+    where no such second path exists."""
+    project_dir = _repo_with_project(tmp_path)
+    repo = (tmp_path / "Repo").resolve()
+    data = Path("/System/Volumes/Data" + str(repo))
+    if not (data.is_dir() and os.path.samefile(data, repo)):
+        pytest.skip("no firmlinked second path to this folder")
+    monkeypatch.setenv(L.ENV_LIBRARY, str(data / "lib"))
+    with pytest.raises(IbisLibraryError, match="inside the project's repository"):
+        L.library_folder(project_dir=project_dir)
+
+
 def test_a_configured_folder_inside_a_project_is_refused(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv(L.ENV_LIBRARY)
     proj = tmp_path / "proj"
@@ -268,13 +331,13 @@ def test_a_configured_folder_inside_a_project_is_refused(tmp_path, monkeypatch, 
     with pytest.raises(IbisLibraryError, match="p.coppernicus.yml"):
         L.set_library_setting(proj / "ibis")
     assert not L.user_settings_file().exists()
-    assert cli.main(["si", "ibis", "list", "--set-library", str(proj / "ibis")]) == 2
+    assert cli.main(["si", "ibis", "library", "--set", str(proj / "ibis")]) == 2
     assert "p.coppernicus.yml" in capsys.readouterr().err
     L.user_settings_file().parent.mkdir(parents=True)        # a setting written by hand: refused at use
     L.user_settings_file().write_text(json.dumps({L.SETTING_KEY: str(proj / "ibis")}))
     with pytest.raises(IbisLibraryError) as e:
         L.library_folder()
-    assert "--reset-library" in e.value.hint
+    assert "si ibis library --reset" in e.value.hint
 
 
 # ------------------------------------------------------------------------------ setting and override
@@ -297,18 +360,51 @@ def test_the_environment_wins_over_the_setting_and_the_setting_over_the_default(
 
 
 def test_the_cli_shows_sets_and_resets_the_setting(tmp_path, monkeypatch, apart, capsys):
+    """Ruling (3.5, queued for the Step D fix wave): the folder setting has its own verb,
+    ``si ibis library [--set PATH | --reset]``; with no option it prints the folder and where it comes
+    from. ``si ibis list`` keeps listing (and ``--library``); its old setting flags are gone."""
     monkeypatch.delenv(L.ENV_LIBRARY)
-    assert cli.main(["si", "ibis", "list", "--set-library", str(tmp_path / "mine"), "--json"]) == 0
+    assert cli.main(["si", "ibis", "library"]) == 0
+    out = capsys.readouterr().out
+    assert str(apart / "Documents" / "Coppernicus" / "IBIS") in out and "default" in out
+    assert cli.main(["si", "ibis", "library", "--set", str(tmp_path / "mine"), "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert (doc["library_folder"], doc["library_source"]) == (str(tmp_path / "mine"), "setting")
     assert doc["settings_file"] == str(L.user_settings_file()) and not (tmp_path / "mine").exists()
-    assert cli.main(["si", "ibis", "list", "--library"]) == 0
+    assert cli.main(["si", "ibis", "library"]) == 0
     out = capsys.readouterr().out
     assert str(tmp_path / "mine") in out and "setting" in out and "not created yet" in out
-    assert cli.main(["si", "ibis", "list", "--reset-library", "--json"]) == 0
+    assert cli.main(["si", "ibis", "list", "--library"]) == 0
+    assert str(tmp_path / "mine") in capsys.readouterr().out
+    assert cli.main(["si", "ibis", "library", "--reset", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert (doc["library_folder"], doc["library_source"]) == (
         str(apart / "Documents" / "Coppernicus" / "IBIS"), "default")
+    for argv in (["si", "ibis", "list", "--set-library", str(tmp_path / "x")],
+                 ["si", "ibis", "list", "--reset-library"],
+                 ["si", "ibis", "library", "--set", str(tmp_path / "x"), "--reset"]):
+        with pytest.raises(SystemExit) as e:
+            cli.main(argv)
+        assert e.value.code == 2
+    capsys.readouterr()
+    assert json.loads(L.user_settings_file().read_text()) == {}
+
+
+def test_no_hint_names_the_old_setting_flags(tmp_path, monkeypatch):
+    """The verb's hints in the library module (the setting, a refused folder, a folder that cannot be
+    made, a path too long) name ``si ibis library``, never the old ``list`` flags."""
+    import inspect
+    text = inspect.getsource(L)
+    assert "--set-library" not in text and "--reset-library" not in text
+    deep = tmp_path / ("d" * 120) / ("e" * 120)
+    with pytest.raises(IbisLibraryError) as e:
+        L.check_library_file_name("fpga.ibs", deep)
+    assert "si ibis library --set" in e.value.hint
+    blocker = tmp_path / "blocker"
+    blocker.write_text("")
+    with pytest.raises(IbisLibraryError) as e:
+        L.ensure_library_folder(L.LibraryFolder(blocker / "lib", "setting", False))
+    assert "si ibis library --set" in e.value.hint
 
 
 def test_a_setting_under_the_environment_override_says_it_does_not_apply(tmp_path):
@@ -485,7 +581,8 @@ def test_the_package_file_named_by_the_ibs_is_found_next_to_it(tmp_path):
     assert [f["name"] for f in alone["files"]] == [IBS.name]
     assert any(PACKAGE_MODEL in w and "not" in w for w in alone["warnings"])
     assert "package" not in alone["project_models"][0]
-    (folder / "broken.pkg").write_bytes(b"not an IBIS file\n")
+    (folder / "broken.pkg").write_bytes(b"[IBIS Ver] 5.1\n[Component] X\n[Pin] signal_name model_name\n"
+                                        b"A1 sig\n")                     # an IBIS header, then refused
     doc = S.import_ibis(str(folder / IBS.name))
     assert any("broken.pkg" in w for w in doc["warnings"])
     shutil.copy(PKG, folder / "another.pkg")
@@ -493,6 +590,147 @@ def test_the_package_file_named_by_the_ibs_is_found_next_to_it(tmp_path):
     doc = S.import_ibis(str(folder / IBS.name))
     assert [f["name"] for f in doc["files"]] == [IBS.name, PKG.name]
     assert any("another.pkg" in w for w in doc["warnings"])
+
+
+def test_the_pkg_lookup_reads_only_ibis_files_and_never_follows_a_link(tmp_path, monkeypatch):
+    """Review I M2 (probe P4; ruling): the .pkg files next to a .ibs are read only when they are regular
+    files (a symbolic link is never followed, A7: the .pkg next to the .ibs) whose first keyword is
+    [IBIS Ver]; any other .pkg (a macOS installer package) is skipped before a whole read, counted in
+    one warning, never named."""
+    folder, elsewhere = tmp_path / "src", tmp_path / "elsewhere"
+    folder.mkdir()
+    elsewhere.mkdir()
+    shutil.copy(IBS, folder)
+    shutil.copy(PKG, elsewhere / "real.pkg")
+    try:
+        (folder / PKG.name).symlink_to(elsewhere / "real.pkg")
+    except OSError:
+        pytest.skip("this system cannot make a symbolic link")
+    (folder / "Some Installer.pkg").write_bytes(b"xar!\x00\x1c\x00\x01" + bytes(200))
+    read = []
+    real_read = S._read
+    monkeypatch.setattr(S, "_read", lambda path: read.append(path.name) or real_read(path))
+    doc = S.import_ibis(str(folder / IBS.name))
+    assert [f["name"] for f in doc["files"]] == [IBS.name] and "package" not in doc["project_models"][0]
+    assert read == [IBS.name]                                    # neither .pkg was read whole
+    assert not [w for w in doc["warnings"] if "Installer" in w or "real.pkg" in w]
+    assert any("1 .pkg file" in w and "[IBIS Ver]" in w for w in doc["warnings"])
+    assert not (tmp_path / "lib" / SHA_PKG).exists()
+
+
+def test_the_suggested_package_entry_is_the_pkg_the_import_chose(tmp_path):
+    """Review I I2 (probe P5): x.ibs has two components naming PA and PB; a.pkg defines PB, b.pkg PA and
+    PB. The import chooses a.pkg for PB (by name) and b.pkg for PA, and says so; the paste-ready entry
+    of the component naming PB points at a.pkg (the import's own choice), not at the last .pkg read."""
+    folder = tmp_path / "src"
+    folder.mkdir()
+    text = IBS.read_text().replace(f"[Package Model]  {PACKAGE_MODEL}", "[Package Model]  PA")
+    text = text.replace("[End]\n", "[Component] SECOND\n[Manufacturer] none\n[Package]\nR_pkg 1 NA NA\n"
+                        "L_pkg 1n NA NA\nC_pkg 1p NA NA\n[Pin] signal_name model_name\n"
+                        f"X1 S {MODELS[1]}\n[Package Model] PB\n[End]\n")
+    (folder / "x.ibs").write_text(text)
+    pkg = PKG.read_text()
+    block = pkg[pkg.index("[Define Package Model]"):pkg.index("[End]\n")]
+    (folder / "a.pkg").write_text(pkg.replace(PACKAGE_MODEL, "PB"))
+    (folder / "b.pkg").write_text(pkg.replace(PACKAGE_MODEL, "PA").replace(
+        "[End]\n", block.replace(PACKAGE_MODEL, "PB") + "[End]\n"))
+    doc = S.import_ibis(str(folder / "x.ibs"))
+    files = {f["name"]: f for f in doc["files"]}
+    assert set(files) == {"x.ibs", "a.pkg", "b.pkg"}
+    assert "PB" in files["a.pkg"]["named_by"] and "PA" in files["b.pkg"]["named_by"]
+    assert any("PB" in w and "b.pkg" in w and "a.pkg was imported" in w for w in doc["warnings"])
+    entries = {m["name"]: m for m in doc["project_models"]}
+    assert entries[COMPONENT]["package"] == {"model": "PA", "pkg": {"library": "b.pkg",
+                                                                    "sha256": files["b.pkg"]["sha256"]}}
+    assert entries["SECOND"]["package"] == {"model": "PB", "pkg": {"library": "a.pkg",
+                                                                   "sha256": files["a.pkg"]["sha256"]}}
+
+
+def test_a_reimport_under_a_name_in_another_case_refers_to_the_name_on_disk(tmp_path, src):
+    """Review I M1 (probe P3; ruling): the same bytes imported again under a name differing only in case
+    refer to the copy on disk (on every OS: such names are one file on Windows and macOS, so a library
+    holds one of them); the result says so and nothing is written."""
+    lib = tmp_path / "lib"
+    S.import_ibis(str(src / IBS.name))
+    before = _snapshot(lib)
+    upper = tmp_path / "up"
+    upper.mkdir()
+    shutil.copy(IBS, upper / IBS.name.upper())
+    doc = S.import_ibis(str(upper / IBS.name.upper()))
+    (f,) = doc["files"]
+    assert (f["name"], f["status"]) == (IBS.name, "already in the library")
+    assert f["reference"] == {"library": IBS.name, "sha256": SHA_IBS}
+    assert doc["project_models"][0]["ibis"] == {"library": IBS.name, "sha256": SHA_IBS}
+    assert any(IBS.name.upper() in w and IBS.name in w and "case" in w for w in doc["warnings"])
+    assert _snapshot(lib) == before
+    stored = L.store_file_bytes(b"synthetic\n", "a.ibs", lib)
+    again = L.store_file_bytes(b"synthetic\n", "A.IBS", lib)
+    assert (again.name, again.requested_name, again.status) == ("a.ibs", "A.IBS", "already in the library")
+    assert again.path == stored.path and sorted(p.name for p in stored.path.parent.iterdir()) == ["a.ibs"]
+
+
+def test_a_relative_folder_is_made_absolute_and_a_relative_setting_is_refused(tmp_path, monkeypatch, apart):
+    """Review I M5 (probe P2; ruling): a relative ``--set`` folder is made absolute at set time and
+    stored absolute; a setting written by hand that is not absolute (after ~ is expanded) is refused
+    with the hint, never taken relative to the current folder."""
+    monkeypatch.delenv(L.ENV_LIBRARY)
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    assert cli.main(["si", "ibis", "library", "--set", "rel/lib", "--json"]) == 0
+    stored = json.loads(L.user_settings_file().read_text())[L.SETTING_KEY]
+    assert Path(stored).is_absolute() and Path(stored) == Path.cwd() / "rel" / "lib"
+    L.user_settings_file().write_text(json.dumps({L.SETTING_KEY: "rel/lib"}))
+    with pytest.raises(IbisLibraryError, match="absolute") as e:
+        L.library_folder()
+    assert "si ibis library --set" in e.value.hint
+    L.user_settings_file().write_text(json.dumps({L.SETTING_KEY: "~/Documents/Coppernicus/IBIS"}))
+    assert L.library_folder().path == apart / "Documents" / "Coppernicus" / "IBIS"     # ~ expanded
+
+
+def test_load_and_import_share_one_name_rule(tmp_path):
+    """Review I M7 (ruling: one shared validator): what import refuses, the project loader refuses too:
+    another extension, and a name over 255 bytes in UTF-8 (ext4's limit; a 67-character name of
+    4-byte characters is 256 bytes, which a count of characters let through)."""
+    wide = "\U0001F600" * 63 + ".ibs"
+    assert len(wide) == 67 and len(wide.encode("utf-8")) == 256
+    for name in ("notes.txt", wide):
+        assert P.library_file_name_problem(name)
+        with pytest.raises(IbisLibraryError):
+            L.check_library_file_name(name, tmp_path)
+        entry = {"name": "m", "ibis": {"library": name, "sha256": SHA_IBS}}
+        with pytest.raises(ProjectError, match="file name"):
+            Project.from_dict({"si": {"models": [entry]}})
+    fits = "\U0001F600" * 62 + ".ibs"                     # 252 bytes
+    assert P.library_file_name_problem(fits) is None
+    L.check_library_file_name(fits)
+
+
+def test_read_verified_returns_the_bytes_checked_against_the_sha256(tmp_path, src, monkeypatch):
+    """Review I M8 (ruling): ``read_verified(ref, library)`` reads the library file once and returns
+    those bytes only when they have the reference's sha256, so a consumer parses exactly the bytes it
+    verified (no window between a check and a later read); a changed, missing or other-version file
+    raises as resolve does; a file over the size bound is refused unread."""
+    lib = tmp_path / "lib"
+    S.import_ibis(str(src / IBS.name))
+    ref = IbisFileRef(IBS.name, SHA_IBS)
+    assert L.read_verified(ref, lib) == IBS.read_bytes()
+    si = SiProject(models=[SiModel("m", ref)])
+    assert L.resolve_si_models(si, lib)["m"].ibis_path == lib / SHA_IBS / IBS.name
+    copy = lib / SHA_IBS / IBS.name
+    copy.write_bytes(IBS.read_bytes() + b"| edited after resolve\n")     # changed after the resolve
+    with pytest.raises(IbisLibraryError, match="changed since it was imported") as e:
+        L.read_verified(ref, lib)
+    assert "import" in e.value.hint
+    with pytest.raises(IbisLibraryError, match="not in the IBIS library"):
+        L.read_verified(IbisFileRef("other.ibs", SHA_IBS), lib)
+    with pytest.raises(IbisLibraryError, match="another sha256"):
+        L.read_verified(IbisFileRef(IBS.name, "0" * 64), lib)
+    from coppernicus.engine.si.ibis.parser import MAX_FILE_BYTES
+    assert L.MAX_READ_BYTES == MAX_FILE_BYTES                   # the reader's limit, kept in step
+    monkeypatch.setattr(L, "MAX_READ_BYTES", 10)
+    with pytest.raises(IbisLibraryError, match="larger than"):
+        L.read_verified(ref, lib)
 
 
 # ------------------------------------------------------------------------- resolve and corruption

@@ -12,7 +12,10 @@ corner, as plain data, without building a circuit or extracting Ku/Kd:
 * the package: lumped R, L, C of the pad by IBIS 8.0 section 7.2 precedence, [Package Model] (the
   [Define Package Model]'s diagonal, in the .ibs or an external .pkg) > [Pin] R/L/C > [Package]
   (``driver.package_for_pin``, which also warns that the package model's mutual terms are ignored
-  in 0.6);
+  in 0.6). A package model the project names is looked up in the project's .pkg files first, then
+  in the .ibs (the .pkg the project names wins: ``SiModel``); one no file defines is an issue
+  (``ibis_unknown_package_model``, with the package models the files define as candidates), never
+  a silent fallback, and the component's own [Package Model] is kept for the package shown;
 * the input thresholds and the [Model Spec] entries with their citation (file, component, model,
   keyword, column): Vinh/Vinl by the rules already in ``coppernicus.si_verdicts`` ([Model Spec]
   Vinh/Vinl override the [Model] ones; NA min/max = typ; absent = no thresholds, the IBIS default
@@ -35,17 +38,19 @@ the part's. With neither the footprint's pads nor a package model the [Pin] name
 pad numbers, said in the assumptions. When the footprint's pads and [Pin] disagree (beyond the pins
 used) a warning says the file's package differs from the part, naming both sides.
 
-Corner pairing of [Package] (coordinator's ruling, Step D, conservative): the min (slow/weak)
-corner takes the MAX [Package] R/L/C column, the max (fast/strong) corner the MIN column, typ the
-typ column: the direction IBIS 8.0 section 9 gives for C_comp (large with slow/weak). Passed to
-``package_for_pin`` as ``package_corner`` (:data:`PACKAGE_COLUMN`) and stated in the package's
-assumptions. [Pin] R/L/C and package-model matrices have one value (no corners).
+Corner pairing of [Package] (coordinator's ruling, Step D review I, conservative): by MAGNITUDE, as
+C_comp (IBIS 8.0 section 9: large values with slow/weak): the min (slow/weak) corner takes the larger
+of the min/max columns, the max (fast/strong) corner the smaller, typ the typ column, each of R, L,
+C on its own (``driver.package_for_pin``'s pairing; ``package_columns`` reports the column each
+took, "typ" for an NA min/max), stated in the package's assumptions. A file whose max column is
+below its min column is paired by the values, with a warning. [Pin] R/L/C and package-model
+matrices have one value (no corners).
 
-Never an exception for the file's content: an unknown component or model, a POWER/GND/NC pad, a
-pad the file does not map without a named buffer, an unsupported or unusable model, an unusable
-package are :class:`AssemblyIssue` entries (code, message naming the file and component, candidates,
-hint) and ``AssembledPin.ok`` is False. Only a corner outside typ/min/max (a caller's mistake)
-raises ``ValueError``.
+Never an exception for the file's content: an unknown component or model, a package model the
+project names that no file defines, a POWER/GND/NC pad, a pad the file does not map without a named
+buffer, an unsupported or unusable model, an unusable package are :class:`AssemblyIssue` entries
+(code, message naming the file and component, candidates, hint) and ``AssembledPin.ok`` is False.
+Only a corner outside typ/min/max (a caller's mistake) raises ``ValueError``.
 
 Units: [Model Spec] entries carry their unit in ``unit`` ("V", "s", "ohm", "F", "A", "V*s"), by the
 subparameter's definition in the IBIS [Model Spec] keyword; the later dynamic-overshoot keys
@@ -62,7 +67,6 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import Collection, Iterable, Optional, Sequence
 
 import numpy as np
@@ -85,8 +89,6 @@ from .driver import (
 from .model import Component, Model, PackageModel, Pin
 from .parser import IbisIndex
 
-#: [Package] column used at each corner (coordinator's ruling: conservative, as C_comp in section 9).
-PACKAGE_COLUMN = MappingProxyType({"typ": "typ", "min": "max", "max": "min"})
 #: [Pin] model names that are not buffers: the reserved words POWER, GND, NC of [Pin] (IBIS 8.0
 #: section 5) and CIRCUITCALL ([Circuit Call], not supported in 0.6). Matched in any case: a choice
 #: (UNVERIFIED that the specification makes them case-insensitive; a buffer named so is unlikely).
@@ -106,9 +108,6 @@ _SPEC_UNITS = {
     **{k: "F" for k in ("cref", "cref_rising", "cref_falling", "cref_diff")},
     "weak_i": "A",
 }
-_PAIRING = ("the [Package] column by the conservative corner pairing (coordinator's ruling, Step D; the "
-            "direction IBIS 8.0 section 9 gives for C_comp): the min (slow/weak) corner takes the max "
-            "column, the max (fast/strong) corner the min column, typ the typ column")
 
 
 # ------------------------------------------------------------------------------------ results
@@ -191,7 +190,9 @@ class AssembledPin:
     ``pin_mapping``: "pin" (a [Pin] row), "package_pin_numbers" (the package model's [Pin Numbers]),
     "none" (neither: the file's [Package]), "" (not reached). ``model_from``: "[Pin]" or "project".
     ``model`` and ``buffer`` are None unless the buffer is usable; ``package`` None unless the package
-    is. ``package_column``: the [Package] column used at this corner, "" when [Package] gave nothing.
+    is; ``package_model``: the package model used for it ("" none). ``package_columns``: for each of
+    R, L, C taken from [Package], the column used at this corner (("R", "max"), ...; "typ" for an NA
+    min/max), () when [Package] gave nothing.
     ``thresholds`` / ``overshoot``: as ``si_verdicts`` judges them; ``vinl`` / ``vinh`` the same values
     with the component in their citation."""
 
@@ -213,7 +214,7 @@ class AssembledPin:
     alternatives: tuple = ()
     package: Optional[LumpedPackage] = None
     package_model: str = ""
-    package_column: str = ""
+    package_columns: tuple = ()
     thresholds: Optional[si_verdicts.Thresholds] = None
     overshoot: Optional[si_verdicts.OvershootLimits] = None
     vinl: Optional[CitedValue] = None
@@ -268,12 +269,6 @@ class AssemblyCache:
 
 # ----------------------------------------------------------------------------------- assembly
 
-def package_column(corner: str) -> str:
-    """The [Package] column used at ``corner`` (:data:`PACKAGE_COLUMN`)."""
-    _check_corner(corner)
-    return PACKAGE_COLUMN[corner]
-
-
 def _check_corner(corner: str) -> None:
     if corner not in CORNERS:
         raise ValueError(f"corner must be one of {', '.join(CORNERS)}, got {corner!r}")
@@ -299,11 +294,13 @@ def assemble_pin(index: IbisIndex, component: Optional[str], pin: str, *, corner
     ``index`` at ``corner`` ("typ" | "min" | "max").
 
     ``model_name``: the project's buffer (a [Model] or [Model Selector] name; None: the pad's [Pin]
-    row); ``package_model``: the project's [Define Package Model] name (None: the component's
-    [Package Model], if any), looked up in ``index`` and then in ``package_indexes`` (the indexes
-    of the .pkg files); ``board_pins``: the pad numbers of the part's footprint (checks the [Pin]
-    layout, A12); ``cache``: an :class:`AssemblyCache` to reuse parsed models across calls.
-    Problems of the file's content are issues in the result (module docstring), never raised."""
+    row); ``package_model``: the project's [Define Package Model] name, looked up in
+    ``package_indexes`` (the indexes of the project's .pkg files) and then in ``index`` (none
+    defines it: an ``ibis_unknown_package_model`` issue); None: the component's [Package Model], if
+    any, looked up in ``index`` and then in ``package_indexes``; ``board_pins``: the pad numbers of
+    the part's footprint (checks the [Pin] layout, A12); ``cache``: an :class:`AssemblyCache` to
+    reuse parsed models across calls. Problems of the file's content are issues in the result
+    (module docstring), never raised."""
     _check_corner(corner)
     cache = cache if cache is not None else AssemblyCache()
     file = index.file
@@ -326,11 +323,26 @@ def assemble_pin(index: IbisIndex, component: Optional[str], pin: str, *, corner
 
     # -- the package model and the [Pin] layout
     comp_pm = comp.package_model_name or ""
-    named = package_model or comp_pm
-    if package_model and comp_pm and package_model != comp_pm:
-        warns.append(f"the project's package model {package_model} replaces the [Package Model] {comp_pm} "
-                     f"of {where}")
-    pm = cache.package_model(named, [index, *package_indexes]) if named else None
+    named, pm, by_project = comp_pm, None, False
+    if package_model:
+        found = cache.package_model(package_model, [*package_indexes, index])
+        if found is not None:
+            named, pm, by_project = package_model, found, True
+            if comp_pm and package_model != comp_pm:
+                warns.append(f"the project's package model {package_model} replaces the [Package Model] "
+                             f"{comp_pm} of {where}")
+        else:
+            files = [index.file, *(i.file for i in package_indexes)]
+            shown = f" (the component's own [Package Model] {comp_pm} is shown)" if comp_pm else ""
+            issue("ibis_unknown_package_model",
+                  f"the package model {package_model} the project names for pad {pin} (si: models: package: "
+                  f"model) is defined in none of the files given ({', '.join(files)}); it is never replaced "
+                  f"silently{shown}",
+                  tuple(dict.fromkeys(n for i in (index, *package_indexes) for n in i.packages)),
+                  hint="name one of the candidates as the model's package model, or import the .pkg file "
+                       "that defines it (coppernicus si ibis import) and name it as the model's package pkg")
+    if pm is None and named:
+        pm = cache.package_model(named, [index, *package_indexes])
     pkg_pins = frozenset(pm.pin_numbers) if pm is not None and not pm.unsupported else None
     pads = frozenset(p for p in board_pins if p) if board_pins is not None else frozenset()
     rows = {p.pin_name: p for p in comp.pins}
@@ -368,7 +380,7 @@ def assemble_pin(index: IbisIndex, component: Optional[str], pin: str, *, corner
         _buffer(index, row, model_name, corner, cache, out, issue, notes, warns, where, pin)
 
     # -- the package
-    _package(comp, row, pin, corner, named, pm, mapping, where, out, issue)
+    _package(comp, row, pin, corner, named, pm, by_project, mapping, where, out, issue)
     return done()
 
 
@@ -564,35 +576,37 @@ def _driver_flags(model: Model, buffer: Buffer, corner: str, out: dict, warns: l
 
 
 def _package(comp: Component, row: Optional[Pin], pin: str, corner: str, named: str,
-             pm: Optional[PackageModel], mapping: str, where: str, out: dict, issue) -> None:
-    """The pad's package by section 7.2 precedence (``package_for_pin``), the [Package] column by the
-    conservative pairing, and the A12 default-package warning when the pad is not in [Pin]."""
-    column = PACKAGE_COLUMN[corner]
+             pm: Optional[PackageModel], by_project: bool, mapping: str, where: str, out: dict,
+             issue) -> None:
+    """The pad's package by section 7.2 precedence and the [Package] pairing by magnitude
+    (``package_for_pin``), a warning for [Package] columns written max below min, and the A12
+    default-package warning when the pad is not in [Pin]."""
     stand_in = dataclasses.replace(comp, package_model_name=named or None)
     if row is None:   # the pad is not a [Pin] row: no [Pin] R/L/C, the package model or [Package] only
         stand_in = dataclasses.replace(stand_in, pins=[Pin(pin, "", "")])
     out["package_model"] = named
     try:
         pkg = package_for_pin(stand_in, pin, corner, package_models=[pm] if pm is not None else [],
-                              package_corner=column)
+                              named_by="the project" if by_project else "")
     except IbisDriverError as e:
         issue("ibis_package_error", f"the package of pad {pin} ({where}): {e}",
               hint="give the part's package model (.pkg) or check the file's [Package] / [Pin]")
         return
-    if "[Package]" in pkg.source:
-        out["package_column"] = column
-        notes = [f"{_PAIRING}; at the {corner} corner the {column} column"]
+    if pkg.columns:
+        out["package_columns"] = pkg.columns
         warns = []
         p = comp.package
-        for kw, c in (("R_pkg", p.r_pkg_ohm), ("L_pkg", p.l_pkg_h), ("C_pkg", p.c_pkg_f)):
-            if c.min is not None and c.max is not None and c.max < c.min:
+        used = dict(pkg.columns)
+        for q, kw, c in (("R", "R_pkg", p.r_pkg_ohm), ("L", "L_pkg", p.l_pkg_h), ("C", "C_pkg", p.c_pkg_f)):
+            if q in used and c.min is not None and c.max is not None and c.max < c.min:
                 warns.append(f"[Package] {kw} of {where}: its max column ({c.max:g}) is below its min column "
-                             f"({c.min:g}); the columns are used as written")
+                             f"({c.min:g}): paired by magnitude (the larger value at the min corner), not by "
+                             "the column names")
         if mapping != "pin":
             warns.append(f"the [Package] values are the file's default package ({where}), which may not "
                          "be your part's (spec A12: a file's active [Package] can belong to another "
                          f"package); pad {pin} is not in its [Pin]: give the part's .pkg ([Define Package "
                          "Model] whose [Pin Numbers] are your pads) as the model's package")
-        pkg = dataclasses.replace(pkg, assumptions=pkg.assumptions + tuple(notes),
-                                  warnings=pkg.warnings + tuple(warns))
+        if warns:
+            pkg = dataclasses.replace(pkg, warnings=pkg.warnings + tuple(warns))
     out["package"] = pkg

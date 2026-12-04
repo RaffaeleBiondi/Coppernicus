@@ -91,6 +91,7 @@ boards_local/
 # ... except the synthetic examples, and small boards drawn on purpose for tests.
 !examples/*/*.kipi.json.gz
 !examples/fields/fields.kicad_pcb
+!examples/si/si.kicad_pcb
 !tests/boards/*.kicad_pcb
 !tests/boards/*.kicad_pro
 

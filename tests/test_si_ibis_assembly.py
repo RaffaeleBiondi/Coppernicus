@@ -26,7 +26,6 @@ from si_refs import ibis_truth as it
 
 from coppernicus.engine.si.ibis import index_ibis_file, index_ibis_text
 from coppernicus.engine.si.ibis.assembly import (
-    PACKAGE_COLUMN,
     AssemblyCache,
     Citation,
     assemble_pin,
@@ -150,40 +149,138 @@ def test_package_precedence_package_model_then_pin_then_package(index, pkg_index
     a1 = assemble_pin(index, COMP, "A1", corner="typ", package_indexes=[pkg_index])
     assert rlc(a1) == pytest.approx(pkg_diag("A1"), rel=REL)
     assert a1.package_model == PKG_MODEL and PKG_MODEL in a1.package.source
-    assert any("mutual" in w for w in a1.package.warnings) and a1.package_column == ""
+    assert any("mutual" in w for w in a1.package.warnings) and a1.package_columns == ()
     no_pkg = assemble_pin(index, COMP, "A1", corner="max")         # the .pkg not supplied: [Pin]
     assert rlc(no_pkg) == pytest.approx((0.180, 3.20e-9, 0.55e-12), rel=REL)
     assert any(PKG_MODEL in w and "not supplied" in w for w in no_pkg.package.warnings)
     a3 = assemble_pin(index, COMP, "A3", corner="max")             # [Pin] L only, R and C from [Package]
     assert rlc(a3) == pytest.approx((0.150, 2.85e-9, 0.40e-12), rel=REL)
-    for corner in it.CORNERS:                                       # no [Pin] values: [Package]
+    # no [Pin] values: [Package], by magnitude (the file's max column is the larger)
+    for corner, column in (("typ", "typ"), ("min", "max"), ("max", "min")):
         a2 = assemble_pin(index, COMP, "A2", corner=corner)
-        assert rlc(a2) == pytest.approx(package_value(PACKAGE_COLUMN[corner]), rel=REL)
+        assert rlc(a2) == pytest.approx(package_value(column), rel=REL)
 
 
-def test_package_corner_pairing_is_conservative(index):
-    """Coordinator's ruling (Step D notes): the slow/weak (min) corner takes the MAX [Package] column,
-    the fast/strong (max) corner the MIN column, typ the typ column (the direction of C_comp in IBIS
-    8.0 section 9); stated in the package's assumptions."""
-    assert PACKAGE_COLUMN == {"typ": "typ", "min": "max", "max": "min"}
+def test_package_corner_pairing_is_by_magnitude(index):
+    """Coordinator's ruling (Step D review I, M4): [Package] R/L/C are paired by MAGNITUDE, as C_comp
+    (IBIS 8.0 section 9): the slow/weak (min) corner takes the larger of the min/max columns, the
+    fast/strong (max) corner the smaller, typ the typ column; the column used is reported per quantity
+    and the pairing stated in the package's assumptions. On the synthetic file the max column is the
+    larger one."""
     a2 = assemble_pin(index, COMP, "A2", corner="min")
     assert rlc(a2) == pytest.approx((0.250, 3.50e-9, 0.60e-12), rel=REL)
-    assert a2.package_column == "max"
-    assert any("min (slow/weak) corner takes the max column" in a for a in a2.package.assumptions)
+    assert a2.package_columns == (("R", "max"), ("L", "max"), ("C", "max"))
+    assert any("larger of min/max at the min (slow/weak) corner" in a for a in a2.package.assumptions)
     a2 = assemble_pin(index, COMP, "A2", corner="max")
-    assert rlc(a2) == pytest.approx((0.150, 2.50e-9, 0.40e-12), rel=REL) and a2.package_column == "min"
+    assert rlc(a2) == pytest.approx((0.150, 2.50e-9, 0.40e-12), rel=REL)
+    assert a2.package_columns == (("R", "min"), ("L", "min"), ("C", "min"))
+    assert assemble_pin(index, COMP, "A2", corner="typ").package_columns == (("R", "typ"), ("L", "typ"),
+                                                                           ("C", "typ"))
+    a3 = assemble_pin(index, COMP, "A3", corner="min")                # [Pin] L: R and C only from [Package]
+    assert a3.package_columns == (("R", "max"), ("C", "max"))
+
+
+def test_package_and_c_comp_take_the_same_direction_on_swapped_columns():
+    """Review I M4 (probe P7): L_pkg written typ 3.0, min 3.5, max 2.5 nH (its max column below its min
+    column). By magnitude the min corner takes the larger L (3.5 nH, the file's min column), as C_comp
+    at that corner takes its largest value (2.40 pF); the max corner the smaller (2.5 nH). A warning
+    names the swapped columns. Values read from the file text: exact (1e-9)."""
+    text = variant("L_pkg            3.00nH       2.50nH       3.50nH\n",
+                   "L_pkg            3.00nH       3.50nH       2.50nH\n")
+    idx = index_ibis_text(text, FILE)
+    slow = assemble_pin(idx, COMP, "A2", corner="min")
+    assert slow.ok and slow.package.l_h == pytest.approx(3.5e-9, rel=REL)
+    assert dict(slow.package_columns)["L"] == "min"
+    assert slow.buffer.c_comp.total_f == pytest.approx(2.40e-12, rel=REL)
+    assert any("L_pkg" in w and "below its min column" in w and "magnitude" in w
+               for w in slow.package.warnings)
+    fast = assemble_pin(idx, COMP, "A2", corner="max")
+    assert fast.package.l_h == pytest.approx(2.5e-9, rel=REL) and dict(fast.package_columns)["L"] == "max"
+    assert fast.buffer.c_comp.total_f == pytest.approx(1.60e-12, rel=REL)
+
+
+def test_an_na_package_column_is_reported_as_typ():
+    """Review I M3 (probe P6): R_pkg NA in min and max. At the min corner R is the typ value, and the
+    column reported for R is typ (not the paired column); the warning names the NA columns and the
+    corner, never "NA at the max corner"."""
+    text = variant("R_pkg            200.0m       150.0m       250.0m\n",
+                   "R_pkg            200.0m       NA           NA\n")
+    p = assemble_pin(index_ibis_text(text, FILE), COMP, "A2", corner="min")
+    assert p.ok and p.package.r_ohm == pytest.approx(0.200, rel=REL)
+    assert p.package_columns == (("R", "typ"), ("L", "max"), ("C", "max"))
+    assert "R_pkg ([Package] typ column)" in p.package.source
+    assert any("R_pkg" in w and "NA in its min or max column" in w and "min corner" in w
+               for w in p.package.warnings)
+    assert not [w for w in p.package.warnings if "at the max corner" in w]
 
 
 def test_project_package_model_replaces_the_component_one(index, pkg_index):
     """The project's package model (si.models package) wins over the component's [Package Model], with
-    a warning; one that no supplied file defines falls back to [Pin]/[Package] with a warning."""
-    other = assemble_pin(index, COMP, "A1", corner="typ", package_model="NOT_THERE",
-                         package_indexes=[pkg_index])
-    assert any("NOT_THERE" in w and PKG_MODEL in w for w in other.warnings)
-    assert rlc(other) == pytest.approx((0.180, 3.20e-9, 0.55e-12), rel=REL)
+    a warning when they differ; the same name gives no warning."""
     same = assemble_pin(index, COMP, "A1", corner="typ", package_model=PKG_MODEL, package_indexes=[pkg_index])
-    assert rlc(same) == pytest.approx(pkg_diag("A1"), rel=REL)
+    assert same.ok and rlc(same) == pytest.approx(pkg_diag("A1"), rel=REL)
     assert not [w for w in same.warnings if "replaces" in w]
+    other_pkg = index_ibis_text(PKG.read_text().replace(PKG_MODEL, "OTHER_PKG8"), PKG.name)
+    other = assemble_pin(index, COMP, "A1", corner="typ", package_model="OTHER_PKG8",
+                         package_indexes=[other_pkg])
+    assert other.ok and other.package_model == "OTHER_PKG8" and rlc(other) == pytest.approx(pkg_diag("A1"),
+                                                                                             rel=REL)
+    assert any("OTHER_PKG8" in w and "replaces" in w and PKG_MODEL in w for w in other.warnings)
+
+
+def test_a_package_model_the_project_names_that_no_file_defines_is_an_issue(index, pkg_index):
+    """Review I I3 (ruling): a package model the project names that no supplied file defines is a
+    BLOCKING issue for the pin (ibis_unknown_package_model) naming the project's model, with the
+    package models the files define as candidates; nothing falls back silently, and the component's
+    own [Package Model] is kept for the package shown (not replaced by a name that is not there)."""
+    p = assemble_pin(index, COMP, "A1", corner="typ", package_model="TYPO", package_indexes=[pkg_index])
+    assert not p.ok
+    (issue,) = p.issues
+    assert issue.code == "ibis_unknown_package_model" and issue.candidates == (PKG_MODEL,)
+    assert (issue.file, issue.component, issue.pin) == (FILE, COMP, "A1")
+    assert "TYPO" in issue.message and "project" in issue.message and PKG.name in issue.message
+    assert "import" in issue.hint
+    assert p.package_model == PKG_MODEL and rlc(p) == pytest.approx(pkg_diag("A1"), rel=REL)
+    assert not [w for w in p.all_warnings if "TYPO" in w]           # the issue says it, once
+    alone = assemble_pin(index, COMP, "A1", corner="typ", package_model="TYPO")
+    (issue,) = alone.issues
+    assert issue.code == "ibis_unknown_package_model" and issue.candidates == ()
+    assert any(PKG_MODEL in w and "named by component" in w and "not supplied" in w
+               for w in alone.package.warnings)
+
+
+def test_the_package_fallback_warning_says_who_named_the_package_model(index):
+    """Review I I3: a package model that is found but cannot be used falls back to [Pin]/[Package]
+    (section 7.2) with a warning worded by who named it: the project, or the component's [Package
+    Model]."""
+    pkg_text = PKG.read_text().replace("[Number Of Pins] 8\n", "[Number Of Pins] 8\n[Number Of Sections] 2\n")
+    sections = index_ibis_text(pkg_text, PKG.name)
+    by_project = assemble_pin(index, COMP, "A1", corner="typ", package_model=PKG_MODEL,
+                              package_indexes=[sections])
+    assert by_project.ok and rlc(by_project) == pytest.approx((0.180, 3.20e-9, 0.55e-12), rel=REL)
+    assert any("named by the project" in w and "cannot be used" in w for w in by_project.package.warnings)
+    by_file = assemble_pin(index, COMP, "A1", corner="typ", package_indexes=[sections])
+    assert any(f"named by component '{COMP}'" in w and "cannot be used" in w
+               for w in by_file.package.warnings)
+
+
+def test_the_pkg_the_project_names_wins_over_a_package_model_in_the_ibs(pkg_index):
+    """Review I M6 (ruling): when the .ibs itself defines the package model the project names, the
+    project's .pkg (``package_indexes``) is searched first, as the SiModel docstring says; with no
+    package model named by the project the .ibs's own definition comes first (section 7.2). The .ibs
+    variant embeds the .pkg's model with A1's R diagonal changed to 999 mOhm."""
+    pkg_text = PKG.read_text()
+    block = pkg_text[pkg_text.index("[Define Package Model]"):pkg_text.index("[End Package Model]")
+                     + len("[End Package Model]\n")]
+    block = "".join(line for line in block.splitlines(True) if not line.startswith("|"))
+    assert block.count("160.0m  12.0m") == 1
+    idx = index_ibis_text(variant("[End]\n", block.replace("160.0m  12.0m", "999.0m  12.0m") + "[End]\n"),
+                          FILE)
+    project = assemble_pin(idx, COMP, "A1", corner="typ", package_model=PKG_MODEL,
+                           package_indexes=[pkg_index])
+    assert project.ok and project.package.r_ohm == pytest.approx(pkg_diag("A1")[0], rel=REL)
+    own = assemble_pin(idx, COMP, "A1", corner="typ", package_indexes=[pkg_index])
+    assert own.package.r_ohm == pytest.approx(0.999, rel=REL)
 
 
 # ------------------------------------------------------------------------------ model selector
@@ -283,8 +380,8 @@ def test_pseudo_pin_file_needs_the_users_buffer(pseudo_index, pkg_index):
 
 def test_pseudo_pin_file_with_the_users_buffer_and_the_parts_pkg(pseudo_index, pkg_index):
     """With the user's buffer, the pad maps through the .pkg's [Pin Numbers] (its diagonal); without
-    the .pkg the file's [Package] is used, paired by corner, with the A12 warning that it is the file's
-    default package, possibly not the part's."""
+    the .pkg the file's [Package] is used, paired by magnitude, with the A12 warning that it is the
+    file's default package, possibly not the part's."""
     p = assemble_pin(pseudo_index, COMP, "B1", corner="min", model_name=DRV12, package_model=PKG_MODEL,
                      package_indexes=[pkg_index], board_pins=BALLS)
     assert p.ok and (p.model_name, p.model_from) == (DRV12, "project")

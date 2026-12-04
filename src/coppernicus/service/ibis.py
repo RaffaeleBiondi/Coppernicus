@@ -31,9 +31,16 @@ The .pkg rule (A7: an external .pkg only next to the .ibs): a [Package Model] th
 define itself is looked for in the .pkg files of the .ibs's own folder (not below it), the one with
 the .ibs's name first, then by name, at most :data:`MAX_PKG_CANDIDATES` of them; the first that
 defines it is imported with the .ibs (as ``engine.si.ibis.driver.find_package_model`` takes the first
-index that defines a name). Others that define it too are named in a warning, not imported; a .pkg
-there that cannot be read is skipped with a warning; a package model no .pkg defines is a warning
-(import its .pkg file). The .ibs is imported in every case.
+index that defines a name), and the ``project_models`` entry of a component names the .pkg imported
+for its package model. Only regular files are looked at (a symbolic link is never followed), and only
+those whose first keyword, in their first :data:`PKG_HEADER_BYTES`, is [IBIS Ver] (IBIS 8.0 section
+4: the first keyword of every IBIS file) are read whole: another .pkg (a macOS installer package) is
+skipped unread, counted in one warning. Others that define the model too are named in a warning,
+not imported; a .pkg there that cannot be read is skipped with a warning; a package model no .pkg
+defines is a warning (import its .pkg file). The .ibs is imported in every case.
+
+A file already in the library under a name differing only in case is referred to by the name on
+disk (``ibis_library.store_file_bytes``), with a warning.
 
 Error codes (stable): ``file_not_found`` (no such file), ``ibis_invalid`` (the parser refuses the
 file, or it is over the size limit), ``ibis_library`` (the library cannot be used as asked: the folder
@@ -45,6 +52,8 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import os
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -58,6 +67,11 @@ IBIS_INVALID = "ibis_invalid"
 IBIS_LIBRARY = "ibis_library"
 #: .pkg files read next to a .ibs to find its package models (Coppernicus's own bound).
 MAX_PKG_CANDIDATES = 32
+#: Bytes read from the start of a .pkg file to find its first keyword before reading it whole (own).
+PKG_HEADER_BYTES = 64 * 1024
+#: A keyword at the start of a line, as the IBIS reader finds them (``[`` name ``]``).
+_KEYWORD_LINE = re.compile(rb"^\[([^\]\r\n]{0,80})\]", re.M)
+_NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
 
 
 @contextlib.contextmanager
@@ -131,25 +145,64 @@ def _contents(index: IbisIndex) -> Dict[str, List[str]]:
             "package_models": list(index.packages)}
 
 
+def _starts_as_ibis(path: Path) -> bool:
+    """Whether the first keyword in the first :data:`PKG_HEADER_BYTES` of ``path`` is [IBIS Ver]
+    (spaces and underscores alike, any case, as the reader matches keywords); the file is opened
+    without following a symbolic link where the OS can. False when it cannot be read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | _NO_FOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            head = f.read(PKG_HEADER_BYTES)
+    except OSError:
+        return False
+    m = _KEYWORD_LINE.search(head)
+    if m is None:
+        return False
+    return " ".join(m.group(1).decode("latin-1").replace("_", " ").lower().split()) == "ibis ver"
+
+
+def _pkg_candidates(source: Path, warnings: List[str]) -> List[Path]:
+    """The .pkg files next to ``source`` to read (module docstring): regular files, never a link, the
+    one named like the .ibs first, then by name, whose first keyword is [IBIS Ver]; at most
+    :data:`MAX_PKG_CANDIDATES`. What is passed over is counted in a warning, never named."""
+    try:
+        with os.scandir(source.parent) as entries:
+            found = [Path(e.path) for e in entries if Path(e.name).suffix.lower() == ".pkg"
+                     and not e.is_symlink() and e.is_file(follow_symlinks=False)]
+    except OSError as e:
+        warnings.append(f"the folder of {source.name} cannot be listed for its .pkg files ({e})")
+        return []
+    found.sort(key=lambda p: (p.stem.casefold() != source.stem.casefold(), p.name.casefold(), p.name))
+    candidates, not_ibis, looked = [], 0, 0
+    for path in found:
+        if len(candidates) == MAX_PKG_CANDIDATES:
+            break
+        looked += 1
+        if _starts_as_ibis(path):
+            candidates.append(path)
+        else:
+            not_ibis += 1
+    if not_ibis:
+        warnings.append(f"{not_ibis} .pkg file{'s' if not_ibis > 1 else ''} next to {source.name} "
+                        f"{'do' if not_ibis > 1 else 'does'} not begin with [IBIS Ver] (not an IBIS package "
+                        "file: an installer package, for one) and "
+                        f"{'were' if not_ibis > 1 else 'was'} not read")
+    if looked < len(found):
+        warnings.append(f"{len(found) - looked} more .pkg file(s) next to {source.name} were not looked at: "
+                        f"at most {MAX_PKG_CANDIDATES} IBIS .pkg files are read for its package models")
+    return candidates
+
+
 def _package_files(source: Path, index: IbisIndex, library: Path,
-                   warnings: List[str]) -> List[Tuple[str, bytes, IbisIndex, str]]:
+                   warnings: List[str]) -> List[Tuple[str, bytes, IbisIndex, str, List[str]]]:
     """The .pkg files next to ``source`` that define the package models its components name and it
-    does not define (module docstring), as (name, bytes, index, named_by)."""
+    does not define (module docstring), as (name, bytes, index, named_by, the package models it was
+    chosen for)."""
     needed = list(dict.fromkeys(c.package_model_name for c in index.components
                                 if c.package_model_name and c.package_model_name not in index.packages))
     if not needed:
         return []
-    try:
-        candidates = sorted(
-            (p for p in source.parent.iterdir() if p.suffix.lower() == ".pkg" and p.is_file()),
-            key=lambda p: (p.stem.casefold() != source.stem.casefold(), p.name.casefold(), p.name))
-    except OSError as e:
-        warnings.append(f"the folder of {source.name} cannot be listed for its .pkg files ({e})")
-        candidates = []
-    if len(candidates) > MAX_PKG_CANDIDATES:
-        warnings.append(f"{len(candidates)} .pkg files are next to {source.name}: only the first "
-                        f"{MAX_PKG_CANDIDATES} were read for its package models")
-        candidates = candidates[:MAX_PKG_CANDIDATES]
+    candidates = _pkg_candidates(source, warnings)
     chosen: Dict[str, Tuple[str, bytes, IbisIndex]] = {}      # package model -> its .pkg
     also: Dict[str, List[str]] = {}
     for path in candidates:
@@ -184,7 +237,7 @@ def _package_files(source: Path, index: IbisIndex, library: Path,
     out: Dict[str, Tuple[str, bytes, IbisIndex, List[str]]] = {}
     for model, (name, data, pkg) in chosen.items():
         out.setdefault(name, (name, data, pkg, []))[3].append(model)
-    return [(name, data, pkg, f"[Package Model] {', '.join(models)} of {source.name}")
+    return [(name, data, pkg, f"[Package Model] {', '.join(models)} of {source.name}", models)
             for name, data, pkg, models in out.values()]
 
 
@@ -236,11 +289,16 @@ def import_ibis(path) -> Dict[str, Any]:
     with _library_errors():
         folder = LIB.ensure_library_folder(folder)
         stored = LIB.store_file_bytes(data, source.name, folder.path)
-        stored_pkgs = [(LIB.store_file_bytes(d, name, folder.path), pkg, named_by)
-                       for name, d, pkg, named_by in packages]
+        stored_pkgs = [(LIB.store_file_bytes(d, name, folder.path), pkg, named_by, chosen_for)
+                       for name, d, pkg, named_by, chosen_for in packages]
+    for s in [stored, *(s for s, *_ in stored_pkgs)]:
+        if s.requested_name:
+            warnings.append(f"{s.requested_name} is in the IBIS library as {s.name} (names differing only "
+                            "in case are one file on Windows and macOS): the reference uses "
+                            f"{s.name}")
     files = [_file_doc(stored, index, None)]
-    files += [_file_doc(s, pkg, named_by) for s, pkg, named_by in stored_pkgs]
-    by_model = {model: s for s, pkg, _ in stored_pkgs for model in pkg.packages}
+    files += [_file_doc(s, pkg, named_by) for s, pkg, named_by, _ in stored_pkgs]
+    by_model = {model: s for s, _, _, chosen_for in stored_pkgs for model in chosen_for}   # the choice made
     models = _project_models(index, stored, by_model, warnings) if _kind(source.name) == "ibs" else []
     return {**_folder_doc(folder), "created_library_folder": folder.created, "files": files,
             "project_models": models, "warnings": warnings}
