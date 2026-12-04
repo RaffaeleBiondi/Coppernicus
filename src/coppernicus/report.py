@@ -959,8 +959,9 @@ def _si_channel_html(ch: Mapping[str, Any]) -> List[str]:
     e, n, name = _si_esc, _si_num, ch.get("name")
     if "error" in ch:
         err = ch["error"]
+        what = "Not judged" if ch.get("verdict") == "not_judged" else "Error"   # Task 3.3: a model not there
         return [f"<section><h2>Channel {e(name)}: not solved</h2>",
-                f"<p class=verdict>Error ({e(err.get('code'))}): {e(err.get('message'))}</p>",
+                f"<p class=verdict>{what} ({e(err.get('code'))}): {e(err.get('message'))}</p>",
                 f"<p class=muted>{e(err.get('hint'))}</p></section>"]
     st = ch.get("stimulus", {})
     out = [f"<section><h2>Channel {e(name)} <span class=muted>({e(st.get('kind'))} stimulus, t_r "

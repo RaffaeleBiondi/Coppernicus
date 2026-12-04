@@ -1,0 +1,49 @@
+board: si.kicad_pcb
+settings:
+  max_edge_mm: 0.5
+  via_plating_um: null
+  copper_temp_c: 20.0
+rails: []
+si:
+  models:
+  - name: SYNTHETIC_IO33
+    ibis:
+      library: synthetic_io33.ibs
+      sha256: 4c34dc1f64e9cc21f530ca01837fa35c1665a431293b2497e674895ea421cfd7
+    component: SYNTHETIC_IO33
+    package:
+      pkg:
+        library: synthetic_io33.pkg
+        sha256: fc3f09a97cb31b8777738f272cf436ff90c19407a8e08cbee0805616556fe144
+      model: SYN_IO33_PKG8
+  channels:
+  - name: CLK
+    series_parts:
+      R1:
+        resistance_ohm: 33.0
+        from_value: 33R
+        confirmed: true
+    reference_nets:
+      In1.Cu:
+      - net: GND
+        confirmed: true
+    driver:
+      pin: U1.1
+      model: SYNTHETIC_IO33
+      buffer: SYN_LVC33_DRV12
+      confirmed: true
+    receivers:
+    - pin: U2.1
+      model: SYNTHETIC_IO33
+      buffer: SYN_LVC33_DRV12
+      confirmed: true
+    stimulus:
+      kind: clock
+      frequency_hz: 50000000.0
+      periods: 2
+      delay_s: 1.0e-10
+    limits:
+      ringback_margin_v: 0.3
+      delay_max_s: 1.0e-09
+      z0_min_ohm: 45.0
+      z0_max_ohm: 55.0

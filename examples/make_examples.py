@@ -13,6 +13,8 @@ then try them:
     uv run coppernicus tolerance examples/tolerance/tolerance.coppernicus.yml --out results/tolerance
     uv run coppernicus si extract examples/si/si-relaxed.coppernicus.yml --out results/si
     uv run coppernicus si solve examples/si/si-relaxed.coppernicus.yml --out results/si --html
+    uv run coppernicus si ibis import examples/si/synthetic_io33.ibs
+    uv run coppernicus si solve examples/si/si-ibis.coppernicus.yml --out results/si
 
 ``demo``: one rail, three loads, a tight drop budget. ``power_chain``: a whole power tree
 (12 V input, switcher, ferrite, remote-sensed LDO, ground pins), copied from KiPI's
@@ -68,10 +70,20 @@ receiver sees a clean edge (overshoot about 0.02 V) about 294 ps after the drive
 ``si-tight.coppernicus.yml`` (50.5..51.5 Ω, delay at most 0.1 ns) fails on both (exit 1).
 ``si-line.coppernicus.yml``: the closed-form channel LINE on the same board (U3.1 -> 40 mm of
 F.Cu -> U4.1, the same driver, an open receiver), whose plateaus and delay the tests check
-against their known answer.
+against their known answer. ``si-ibis.coppernicus.yml`` (Task 3.3): the channel CLK with the I/O
+buffer SYN_LVC33_DRV12 of the tests' synthetic IBIS file (``synthetic_io33.ibs`` and its ``.pkg``,
+copied here: invented numbers, ``tests/si_refs/ibis_truth.py``) as its driver and its receiver, the
+si.models entry as ``coppernicus si ibis import`` suggests it, a 50 MHz clock of two periods, solved
+at the corners typ, min and max, the receiver's thresholds and overshoot limits the file's. Import the
+file into your IBIS library first (the second command above; its .pkg comes with it): it passes (exit
+0), the receiver about 0.31 ns after the driver's pad at typ. The board's pads (U1.1, U2.1) are not
+in the file's [Pin] (spec A12): the file's [Package] is used, with warnings saying so.
 """
 
 import itertools
+import os
+import shutil
+import tempfile
 from pathlib import Path
 
 from coppernicus.engine.synthetic import (
@@ -161,6 +173,12 @@ SI_THRESHOLDS = "jesd8_lvcmos33"            # JESD8 LVCMOS 3.3 V: VIL 0.8 V, VIH
 SI_CLOCK = {"kind": "clock", "frequency_hz": 100e6, "periods": 2, "delay_s": 0.1e-9}
 SI_LINE_Y = 20.0                            # the closed-form channel LINE: U3.1 -> U4.1 (mm)
 SI_ER, SI_TAN_D = 4.5, 0.02                 # the board file's dielectrics
+# The IBIS example (Task 3.3): the tests' synthetic file (invented numbers, tests/si_refs/ibis_truth.py)
+SI_IBIS_DATA = ROOT.parent / "tests" / "data" / "ibis"
+SI_IBIS_FILES = ("synthetic_io33.ibs", "synthetic_io33.pkg")
+SI_IBIS_BUFFER = "SYN_LVC33_DRV12"          # its I/O buffer: [Ramp], waveforms, Vinl/Vinh, S_overshoot
+SI_IBIS_CLOCK = {**SI_CLOCK, "frequency_hz": 50e6}   # half periods of 10 ns: the min corner settles
+SI_IBIS_LIMITS = {"z0_min_ohm": 45.0, "z0_max_ohm": 55.0, "delay_max_s": 1e-9, "ringback_margin_v": 0.3}
 # (z0 limits, waveform limits) per project: relaxed passes, tight fails on both
 SI_PROJECTS = {"si-relaxed": ((45.0, 55.0), {"overshoot_v": 1.0, "delay_max_s": 1e-9}),
                "si-tight": ((50.5, 51.5), {"overshoot_v": 1.0, "delay_max_s": 0.1e-9})}
@@ -260,14 +278,51 @@ def write_si_kicad_pcb(path: Path) -> Path:
     return path
 
 
+def si_ibis_models(ibs: Path) -> list:
+    """The si.models entries ``coppernicus si ibis import`` suggests for the IBIS file ``ibs``, made in
+    a temporary IBIS library (never the user's), so the example names the file by its sha256."""
+    from coppernicus.ibis_library import ENV_LIBRARY
+    from coppernicus.service.ibis import import_ibis
+    before = os.environ.get(ENV_LIBRARY)
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ[ENV_LIBRARY] = str(Path(tmp) / "library")
+        try:
+            return import_ibis(ibs)["project_models"]
+        finally:
+            if before is None:
+                os.environ.pop(ENV_LIBRARY, None)
+            else:
+                os.environ[ENV_LIBRARY] = before
+
+
+def si_ibis_project(models: list) -> Project:
+    """The IBIS example (Task 3.3): the channel CLK of ``si-relaxed`` with the synthetic file's I/O
+    buffer as its driver and its receiver (``models``: the import's suggestion), at the corners typ, min
+    and max (D9); the receiver's thresholds and overshoot limits are the file's."""
+    (model,) = models
+    ends = {"model": model["name"], "buffer": SI_IBIS_BUFFER}
+    channel = {"name": "CLK",
+               "series_parts": {"R1": {"resistance_ohm": 33.0, "from_value": "33R", "confirmed": True}},
+               "reference_nets": {"In1.Cu": [{"net": "GND", "confirmed": True}]},
+               "driver": {"pin": "U1.1", "confirmed": True, **ends},
+               "receivers": [{"pin": "U2.1", "confirmed": True, **ends}],
+               "stimulus": dict(SI_IBIS_CLOCK),
+               "limits": dict(SI_IBIS_LIMITS)}
+    return Project.from_dict({"board": "si.kicad_pcb", "si": {"models": models, "channels": [channel]}})
+
+
 def write_si_example(folder: Path) -> None:
     """``si.kicad_pcb`` (the board the projects name), the pair ``si-relaxed`` (passes) and
-    ``si-tight`` (fails), and ``si-line`` (the closed-form channel)."""
+    ``si-tight`` (fails), ``si-line`` (the closed-form channel) and ``si-ibis`` (the synthetic IBIS
+    driver and receiver), with its copies of the synthetic .ibs and .pkg."""
     folder.mkdir(parents=True, exist_ok=True)
     write_si_kicad_pcb(folder / "si.kicad_pcb")
     for name, (z0, limits) in SI_PROJECTS.items():
         si_project(*z0, limits).save(folder / f"{name}.coppernicus.yml")
     si_line_project().save(folder / "si-line.coppernicus.yml")
+    for name in SI_IBIS_FILES:
+        shutil.copyfile(SI_IBIS_DATA / name, folder / name)
+    si_ibis_project(si_ibis_models(folder / SI_IBIS_FILES[0])).save(folder / "si-ibis.coppernicus.yml")
 
 
 def main(board: bool = True):

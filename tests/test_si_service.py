@@ -436,8 +436,9 @@ def test_a_channel_that_cannot_be_simulated_blocks_only_itself(tmp_path, change,
     assert err["code"] == "si_channel_invalid" and words in err["message"] and err["hint"]
 
 
-def test_an_ibis_driver_is_refused_until_the_production_path(tmp_path):
-    """The IBIS production path is Task 3.3: a channel with an IBIS model blocks itself, saying so."""
+def test_an_ibis_driver_whose_file_is_not_in_the_library_is_not_judged(tmp_path):
+    """Task 3.3 (the IBIS production path, tests/test_si_ibis_production.py): a channel whose IBIS model
+    file is not in the library is not judged (exit 3), its hint naming the import, nothing extracted."""
     drv = {"pin": "U1.1", "confirmed": True, "model": "io", "buffer": "OUT"}
     path = tmp_path / "board.kipi.json"
     S.save_snapshot(S.microstrip_board(), path)
@@ -445,9 +446,11 @@ def test_an_ibis_driver_is_refused_until_the_production_path(tmp_path):
     data = {"board": path.name, "si": {"channels": [_line_channel(driver=drv)], "models": [model]}}
     proj = tmp_path / "p.coppernicus.yml"
     proj.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-    with pytest.raises(ServiceError) as e:
-        _solve(proj)
-    assert e.value.code == "si_channel_invalid" and "IBIS" in e.value.message
+    doc = _solve(proj)
+    (ch,) = doc["channels"]
+    assert doc["verdict"] == ch["verdict"] == "not_judged"
+    assert ch["error"]["code"] == "si_ibis_not_in_library" and "x.ibs" in ch["error"]["message"]
+    assert "coppernicus si ibis import" in ch["error"]["hint"]
 
 
 def test_a_sweep_runs_the_project_s_kinds(tmp_path):

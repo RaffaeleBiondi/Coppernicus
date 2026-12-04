@@ -61,10 +61,12 @@ accuracy is reported, never a fail. It meshes with the rust mesher only (no ``--
 ``si solve`` runs each channel's transient (Task 2.6) and judges its receivers against their
 thresholds and the channel's limits, with its Z0 sections as ``si extract`` judges them: 0 every
 judged item passed, 1 a limit or threshold failed, 3 an item not judged (a receiver without
-thresholds, an edge that has not arrived or settled in its window, a limit held back...), 2
-on an error or a blocked channel (one that cannot be simulated yet, an IBIS model before Task 3.3,
-a run beyond this machine's memory or the run budget's steps without ``--confirm-large``); precedence
-2, 1, 3, 0. The time step's accuracy is reported, never a fail. It writes ``<project>_si_solve.json``
+thresholds, an edge that has not arrived or settled in its window, a limit held back, an IBIS model
+whose file is not in the IBIS library...), 2 on an error or a blocked channel (one that cannot be
+simulated, an IBIS model, package or buffer the file does not give, a run beyond this machine's memory
+or the run budget's steps without ``--confirm-large``); precedence 2, 1, 3, 0. A channel with an IBIS
+end runs at its driver's corners (typ, min and max by default; ``si export --corner`` names one).
+The time step's accuracy is reported, never a fail. It writes ``<project>_si_solve.json``
 (the document ``--json`` prints) and, per channel, the waveforms' CSV and PNG and the Z0 profile PNG;
 ``--csv`` writes the verdict table (a ``.csv`` file) and ``--html`` an offline report (a ``.html`` or
 ``.htm`` file), both checked before the solve. ``si export --spice PATH`` writes one

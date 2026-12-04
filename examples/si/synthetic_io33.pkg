@@ -1,0 +1,114 @@
+[IBIS Ver]       5.1
+[File Name]      synthetic_io33.pkg
+[File Rev]       1.0
+[Date]           December 2, 2026
+[Source]         Synthetic package matrices, tests/si_refs/ibis_truth.py
+[Disclaimer]     Synthetic data for software tests. It does not describe any real device.
+|
+[Define Package Model]  SYN_IO33_PKG8
+[Manufacturer]   Coppernicus synthetic test data
+[OEM]            Coppernicus synthetic test data
+[Description]    8-pin synthetic package, coupled R/L/C matrices
+[Number Of Pins] 8
+[Pin Numbers]
+A1
+A2
+A3
+B1
+B2
+B3
+C1
+C2
+[Model Data]
+| Banded_matrix without circle-back coupling: row K lists [K,K] .. [K,min(K+B,N)].
+[Resistance Matrix]  Banded_matrix
+[Bandwidth]      1
+[Row]            A1
+160.0m  12.0m
+[Row]            A2
+172.0m  10.0m
+[Row]            A3
+185.0m  0
+[Row]            B1
+150.0m  8.0m
+[Row]            B2
+95.0m  15.0m
+[Row]            B3
+90.0m  14.0m
+[Row]            C1
+92.0m  0
+[Row]            C2
+140.0m
+[Inductance Matrix]  Sparse_matrix
+[Row]            A1
+| Index   Value
+A1       3.100nH
+A2       0.850nH
+B1       0.620nH
+[Row]            A2
+| Index   Value
+A2       3.250nH
+A3       0.800nH
+B2       0.550nH
+[Row]            A3
+| Index   Value
+A3       3.400nH
+B3       0.480nH
+[Row]            B1
+| Index   Value
+B1       2.950nH
+B2       0.700nH
+C1       0.450nH
+[Row]            B2
+| Index   Value
+B2       2.600nH
+B3       0.520nH
+C2       0.380nH
+[Row]            B3
+| Index   Value
+B3       2.400nH
+[Row]            C1
+| Index   Value
+C1       2.300nH
+C2       0.400nH
+[Row]            C2
+| Index   Value
+C2       2.800nH
+[Capacitance Matrix]  Sparse_matrix
+[Row]            A1
+| Index   Value
+A1       0.620pF
+A2       -0.120pF
+B1       -0.080pF
+[Row]            A2
+| Index   Value
+A2       0.680pF
+A3       -0.110pF
+B2       -0.070pF
+[Row]            A3
+| Index   Value
+A3       0.710pF
+B3       -0.060pF
+[Row]            B1
+| Index   Value
+B1       0.580pF
+B2       -0.100pF
+C1       -0.050pF
+[Row]            B2
+| Index   Value
+B2       0.750pF
+B3       -0.090pF
+C2       -0.040pF
+[Row]            B3
+| Index   Value
+B3       0.700pF
+[Row]            C1
+| Index   Value
+C1       0.660pF
+C2       -0.080pF
+[Row]            C2
+| Index   Value
+C2       0.550pF
+[End Model Data]
+[End Package Model]  | end of SYN_IO33_PKG8
+[End]

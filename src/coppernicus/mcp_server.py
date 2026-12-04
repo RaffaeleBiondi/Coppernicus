@@ -442,10 +442,12 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                  "the user first.")] = False,
                  ) -> dict[str, Any]:
         """The SI channels' transient, as `coppernicus si solve --json`: each channel extracted, built
-        and solved at an accepted time step per corner (simple models: one corner, nominal), every
-        probe measured (levels, overshoot, rise and fall, settling, ringback, noise margins) and
-        the delays pad to pad; the receivers judged against their thresholds and the channel's
-        limits, with the source of each limit (D8); its Z0 sections as si_extract judges them. Each
+        and solved at an accepted time step per corner (simple models: one corner, nominal; a channel
+        with an IBIS end: its driver's corners, typ, min and max by default, the model resolved in the
+        user's IBIS library, a model not there leaving its channel not judged), every probe measured
+        (levels, overshoot, rise and fall, settling, ringback, noise margins) and the delays pad to
+        pad; the receivers judged against their thresholds and the channel's limits, with the source
+        of each limit (D8); its Z0 sections as si_extract judges them. Each
         corner gives its accuracy (timestep_err_v, the extraction's error): reported, never a fail.
         Without thresholds or limits nothing is judged (do not invent them: ask the user, or a
         JESD8 preset the user chooses). Heavy: the estimate (extraction cuts and time, transient
@@ -469,7 +471,8 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                         "replaced if it exists); default: this server's output "
                                         "folder.")] = None,
                         corner: Annotated[str, Field(
-                            description="The corner (simple models: nominal).")] = "nominal",
+                            description="The corner (simple models: nominal; IBIS: typ, min or "
+                                        "max).")] = "nominal",
                         confirm_large: Annotated[bool, Field(
                             description="Solve even when the estimate exceeds this machine's memory or the "
                                         "run budget's steps. Ask the user first.")] = False,

@@ -507,9 +507,10 @@ def channel_doc(ch: SiChannelResult, files: Tuple[str, str] = ("", "")) -> Dict[
 
 
 def blocked_doc(b: Dict[str, Any]) -> Dict[str, Any]:
-    """A channel that was not extracted: its name, verdict ``error`` and the error (code, message,
-    hint), as a rail that could not be solved is in a project solve."""
-    return {"name": b["name"], "verdict": ERROR,
+    """A channel that was not extracted: its name, verdict ``error`` (``not_judged`` when the entry says
+    so: an IBIS model not in the library, Task 3.3) and the error (code, message, hint), as a rail that
+    could not be solved is in a project solve."""
+    return {"name": b["name"], "verdict": b.get("verdict", ERROR),
             "error": {"code": b["code"], "message": b["message"], "hint": b["hint"]}}
 
 
@@ -606,9 +607,12 @@ def solve_summary(channels: Sequence[Tuple[Dict[str, Any], Dict[str, Sequence[Ve
     docs = [_solve_channel(doc, entries, ext) for doc, entries, ext in channels]
     failed = [x for d in docs for x in d["failed"]]
     held = [x for d in docs for x in d["not_judged"]]
-    if blocked:
-        names = ", ".join(b["name"] for b in blocked)
-        verdict, note = ERROR, (f"Error: {len(blocked)} channel(s) not solved ({names}): each one's entry "
+    held += [{"channel": b["name"], "check": "model", "item": b["error"]["code"], "verdict": NOT_JUDGED,
+              "reason": b["error"]["message"]} for b in blocked if b.get("verdict") == NOT_JUDGED]
+    errors = [b for b in blocked if b.get("verdict", ERROR) == ERROR]     # a channel not judged is no error
+    if errors:
+        names = ", ".join(b["name"] for b in errors)
+        verdict, note = ERROR, (f"Error: {len(errors)} channel(s) not solved ({names}): each one's entry "
                                 "gives "
                                 f"its code and hint; the others ran. {SOLVE_NOTE}")
     elif failed:
@@ -657,7 +661,8 @@ def solve_text(doc: Dict[str, Any]) -> List[str]:
     for ch in doc["channels"]:
         if "error" in ch:
             e = ch["error"]
-            lines.append(f"BLOCKED {ch['name']} ({e['code']}): {e['message']}")
+            label = "NOT JUDGED" if ch.get("verdict") == NOT_JUDGED else "BLOCKED"   # Task 3.3
+            lines.append(f"{label} {ch['name']} ({e['code']}): {e['message']}")
             lines.append(f"  hint: {e['hint']}")
             continue
         st = ch["stimulus"]
@@ -721,6 +726,9 @@ def write_solve_csv(doc: Dict[str, Any], path) -> Path:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(SOLVE_CSV_HEADER)
         for ch in doc["channels"]:
+            if "error" in ch and ch.get("verdict") == NOT_JUDGED:    # Task 3.3: its model is not there
+                w.writerow([ch["name"], "model", "", "", "", "", ch["error"]["code"], "", "", "", "",
+                            NOT_JUDGED, ch["error"]["message"]])
             for x in z0_entries(ch):
                 w.writerow([ch["name"], "z0", "", x["item"], "", "", "z0_ohm", _cell(x.get("z_ohm")),
                             _cell(x.get("limit_ohm")), x.get("limit_kind") or "",
