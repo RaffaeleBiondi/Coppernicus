@@ -1030,6 +1030,91 @@ def write_si_report(doc: Mapping[str, Any], path, *, project: str = "", board_na
     return out
 
 
+#: The sweep's comparison table: (key of the comparison row, column, scale, unit), per run and receiver edge.
+SI_SWEEP_KEYS = (("delay_50_s", "delay 50 %", 1e12, "ps"), ("overshoot_v", "overshoot", 1.0, "V"),
+                 ("undershoot_v", "undershoot", 1.0, "V"), ("rise_time_s", "rise", 1e12, "ps"),
+                 ("fall_time_s", "fall", 1e12, "ps"), ("settling_time_s", "settling", 1e12, "ps"),
+                 ("ringback_margin_v", "ringback margin", 1.0, "V"),
+                 ("timestep_err_pct_of_swing", "timestep error", 1.0, "% of swing"))
+
+
+def write_si_sweep_report(doc: Mapping[str, Any], path, *, project: str = "", board_name: str = "",
+                          title: str = "") -> Path:
+    """One offline HTML page of an ``si sweep`` document (Task 3.6, D9): the sweep's verdict, its estimate
+    and rule D's statement, every error, failed and not judged item with its run (Step D review S I1: every
+    item that decides the exit), the comparison table (per run and receiver edge: the delay, levels, rise
+    and fall, settling, ringback, the accuracy and the run's verdict), the overlays (one per kind: the
+    nominal and that kind's runs), then each run's own section as ``si solve``'s page shows a channel, the
+    assumptions and the warnings. No Qt, no link out of the page."""
+    e, n = _si_esc, _si_num
+    head = title or f"Coppernicus SI sweep: {doc.get('channel')} ({project or board_name})"
+    where = " · ".join(x for x in (f"Project {project}" if project else "",
+                                   f"board {board_name}" if board_name else "",
+                                   f"channel {doc.get('channel')}") if x)
+    deciding = []
+    for x in doc.get("errors", []):
+        deciding.append(f"<tr><td>{e(x.get('run'))}</td><td>run</td><td>{e(x.get('code'))}</td>"
+                        f"<td class=fail>ERROR</td><td>{e(x.get('message'))}</td></tr>")
+    for tag, items in (("FAIL", doc.get("failed", [])), ("NOT JUDGED", doc.get("not_judged", []))):
+        for x in items:
+            item = " ".join(str(v) for v in (x.get("probe"), x.get("item")) if v)
+            deciding.append(f"<tr><td>{e(x.get('run'))}</td><td>{e(x.get('check'))}</td><td>{e(item)}</td>"
+                            f"<td{' class=fail' if tag == 'FAIL' else ''}>{tag}</td>"
+                            f"<td>{e(x.get('reason') or '')}</td></tr>")
+    rows = []
+    for r in doc.get("comparison", []):
+        if r.get("role") != "receiver":
+            continue
+        cells = "".join(f"<td class=num>{e(n(r.get(key), '.4g', scale))}</td>"
+                        for key, _, scale, _ in SI_SWEEP_KEYS)
+        verdict = str(r.get("verdict")).upper().replace("_", " ")
+        rows.append(f'<tr data-run="{e(r.get("run"))}"><td>{e(r.get("run"))}</td>'
+                    f"<td>{e(r.get('corner'))}</td><td>{e(r.get('probe'))}</td>"
+                    f"<td>{e(r.get('edge_index'))} ({e(r.get('direction'))})</td>"
+                    f"{cells}<td{' class=fail' if verdict == 'FAIL' else ''}>{e(verdict)}</td></tr>")
+    columns = ["Run", "Corner", "Receiver", "Edge",
+               *[f"{label} ({unit})" for _, label, _, unit in SI_SWEEP_KEYS], "Run verdict"]
+    overlays = (doc.get("files", {}).get("overlay_png") or {}).items()
+    figures = [_si_figure(png, f"Overlay of the {kind} sweep (the nominal and each run, per probe)",
+                          doc.get("channel")) for kind, png in overlays]
+    runs = []
+    for r in doc.get("runs", []):
+        changes = "".join(f"<li>{e(c)}</li>" for c in r.get("changes", []))
+        counts = r.get("counts", {})
+        inner = (_si_channel_html(r["channel"]) if "channel" in r
+                 else _si_channel_html({"name": r.get("label"), "error": r.get("error", {})}))
+        runs.append(f"<details><summary>Run {e(r.get('label'))}: {e(r.get('verdict'))} — cuts solved "
+                    f"{e(counts.get('solves', 0))}, hit {e(counts.get('cut_hits', 0))}"
+                    f"{' (the nominal extraction reused)' if r.get('extraction_from') else ''}</summary>"
+                    f"<ul>{changes}</ul>{''.join(inner)}</details>")
+    warns = "".join(f"<li>{e(w)}</li>" for w in doc.get("warnings", []))
+    notes = "".join(f"<li>{e(a)}</li>" for a in doc.get("assumptions", []))
+    est = doc.get("estimate", {})
+    page = "\n".join([
+        *_page_top(head, where, NOISE_PAGE_CSS),
+        f"<p class=verdict>Verdict: {e(doc.get('verdict'))}. {e(doc.get('verdict_note', ''))}</p>",
+        f"<p>Sweep of {e(', '.join(doc.get('kinds', [])))}, one kind at a time around the nominal (D9). "
+        f"Estimate: {e(est.get('text', ''))}</p>",
+        f"<p class=accuracy>{e((doc.get('rule_d') or {}).get('text', ''))}</p>",
+        _si_table("Items that decide the verdict", ["Run", "Check", "Item", "Verdict", "Reason"], deciding,
+                  note="Every run's error, failed and not judged item; the passing items are in each run's "
+                       "section.") if deciding else "",
+        f"<h3>Warnings</h3><ul>{warns}</ul>" if warns else "",
+        _si_table("Comparison", columns, rows,
+                  note="Per run, corner and receiver edge (si solve's measurements; the unit in each "
+                       "column)."),
+        *figures,
+        "<h2>Runs</h2>", *runs,
+        f"<details><summary>Assumptions</summary><ul>{notes}</ul></details>",
+        f"<p class=muted>Generated by Coppernicus {e(__version__)}. Board files were only read. This page "
+        "works offline: everything it shows is inside this file. Verdicts only against manufacturer data, a "
+        "JESD8 preset the user chose, or the user's thresholds and limits (D8).</p>", "</body></html>", ""])
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(page, encoding="utf-8")
+    return out
+
+
 TOLERANCE_PAGE_CSS = NOISE_PAGE_CSS + "\n" + "td.missing { color: var(--warn); font-style: italic; }"
 
 

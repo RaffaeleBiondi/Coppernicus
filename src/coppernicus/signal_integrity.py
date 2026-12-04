@@ -784,6 +784,140 @@ def write_wave_png(waves: Sequence[SiCornerWaves], thresholds: Dict[str, Dict[st
     return path
 
 
+# ---------------------------------------------------------------------- sweeps (Task 3.6, D9)
+
+#: The measurements the sweep's comparison gives per run, corner, probe and edge (a unit in each key).
+SWEEP_MEASURE_KEYS = ("v_max_v", "v_min_v", "overshoot_v", "undershoot_v", "rise_time_s", "fall_time_s",
+                      "t_50_s", "settling_time_s", "ringback_margin_v", "noise_margin_high_v",
+                      "noise_margin_low_v")
+SWEEP_CSV_HEADER = ["run", "kind", "corner", "probe", "role", "edge_index", "direction", *SWEEP_MEASURE_KEYS,
+                    "delay_50_s", "step_s", "timestep_err_pct_of_swing", "extraction_err_pct", "verdict"]
+
+
+def write_sweep_wave_csv(runs: Sequence[Tuple[str, Sequence[SiCornerWaves]]], path) -> Path:
+    """A sweep's waveforms: one row per sample of each run's corners (``run, corner, time_s``, then each
+    probe's ``<pin>_v``), full precision; ``runs``: (label, its corners' waves)."""
+    path = Path(path)
+    first = next((w for _, ws in runs for w in ws), None)
+    pins = list(first.voltages_v) if first is not None else []
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["run", "corner", "time_s", *[f"{p}_v" for p in pins]])
+        for label, waves in runs:
+            for c in waves:
+                cols = [c.voltages_v[p] for p in pins]
+                for k, t in enumerate(c.times_s):
+                    w.writerow([label, c.corner, repr(float(t)), *[repr(float(col[k])) for col in cols]])
+    return path
+
+
+def sweep_comparison(runs: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The sweep's comparison: per solved run, corner, probe and edge, the measurements
+    (:data:`SWEEP_MEASURE_KEYS`), the pad-to-pad 50 % delay at a receiver, the corner's step and accuracy and
+    the run's verdict (the keys of :data:`SWEEP_CSV_HEADER`)."""
+    rows = []
+    for r in runs:
+        if "channel" not in r:
+            continue
+        for corner, c in r["channel"]["corners"].items():
+            acc = c["accuracy"]
+            delays = {(d["receiver"], d["edge_index"]): d.get("delay_50_s") for d in c["delays"]}
+            for pin, probe in c["probes"].items():
+                for k, m in enumerate(probe["edges"]):
+                    rows.append({"run": r["label"], "kind": r["kind"], "corner": corner, "probe": pin,
+                                 "role": probe["role"], "edge_index": k,
+                                 "direction": (m.get("edge") or {}).get("direction"),
+                                 **{key: m.get(key) for key in SWEEP_MEASURE_KEYS},
+                                 "delay_50_s": delays.get((pin, k)), "step_s": c["step_s"],
+                                 "timestep_err_pct_of_swing": acc["timestep_err_pct_of_swing"],
+                                 "extraction_err_pct": acc["extraction_err_pct"], "verdict": r["verdict"]})
+    return rows
+
+
+def write_sweep_csv(rows: Sequence[Dict[str, Any]], path) -> Path:
+    """The sweep's comparison (:func:`sweep_comparison`) as CSV."""
+    path = Path(path)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(SWEEP_CSV_HEADER)
+        for r in rows:
+            w.writerow([_cell(r.get(k)) for k in SWEEP_CSV_HEADER])
+    return path
+
+
+def write_sweep_verdict_csv(doc: Dict[str, Any], path) -> Path:
+    """The sweep's verdict table (``si sweep --csv``): :data:`SOLVE_CSV_HEADER` after a ``run`` column, per
+    solved run every row ``si solve --csv`` writes for its channel (the Z0 sections that decide the verdict,
+    every waveform entry of every corner), and a row per failed run (``check`` "run", ``item`` "error",
+    ``source`` its code, ``verdict`` "error", ``reason`` its message): every item that decides the exit."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["run", *SOLVE_CSV_HEADER])
+        for r in doc["runs"]:
+            if "error" in r:
+                e = r["error"]
+                w.writerow([r["label"], doc.get("channel", ""), "run", "", "", "", "", "error", "", "", "",
+                            e["code"], ERROR, e["message"]])
+                continue
+            ch = r["channel"]
+            for x in z0_entries(ch):
+                w.writerow([r["label"], ch["name"], "z0", "", x["item"], "", "", "z0_ohm",
+                            _cell(x.get("z_ohm")), _cell(x.get("limit_ohm")), x.get("limit_kind") or "",
+                            (x.get("source") or {}).get("text", ""), x["verdict"], x.get("reason") or ""])
+            for corner, c in ch["corners"].items():
+                for v in c["verdicts"]:
+                    w.writerow([r["label"], ch["name"], "waveform", corner, v["probe"], v["edge"],
+                                v["edge_index"], v["item"], _cell(v["value"]), _cell(v["limit"]),
+                                v["limit_kind"], (v.get("source") or {}).get("text", ""), v["verdict"],
+                                v.get("reason") or ""])
+    return path
+
+
+def sweep_text(doc: Dict[str, Any]) -> List[str]:
+    """The ``si sweep`` report as lines of text: the estimate, rule D, per run its verdict, step and the
+    receivers' key measurements (or its error), every item that decides the exit, the verdict, the files."""
+    lines = [f"SI sweep (D9) of channel {doc['channel']}: {', '.join(doc['kinds'])}, one kind at a time "
+             "around the nominal.",
+             f"Estimate: {doc['estimate']['text']}", doc["rule_d"]["text"]]
+    for r in doc["runs"]:
+        if "error" in r:
+            e = r["error"]
+            lines.append(f"  RUN {r['label']}: ERROR ({e['code']}): {e['message']}")
+            lines.append(f"    hint: {e['hint']}")
+            continue
+        ch = r["channel"]
+        reused = " (extraction reused)" if r["extraction_from"] else ""
+        lines.append(f"  RUN {r['label']}: {r['verdict'].upper()} (Z0 {r['z0_verdict']}, waveforms "
+                     f"{r['waveform_verdict']}); cuts solved {r['counts'].get('solves', 0)}, hit "
+                     f"{r['counts'].get('cut_hits', 0)}{reused}")
+        for name, c in ch["corners"].items():
+            a = c["accuracy"]
+            lines.append(f"    corner {name}: step {_num(c['step_s'], '.4g', 1e12)} ps"
+                         f"{' (reused)' if c.get('reused') else ''}; timestep error "
+                         f"{_num(a['timestep_err_pct_of_swing'], '.3g')} % of the swing")
+            for d in c["delays"]:
+                m = c["probes"][d["receiver"]]["edges"][d["edge_index"]]
+                lines.append(f"      {d['receiver']} edge {d['edge_index']}: delay 50 % "
+                             f"{_num(d['delay_50_s'], '.4g', 1e12)} ps, overshoot "
+                             f"{_num(m.get('overshoot_v'), '.3g')} V, rise "
+                             f"{_num(m.get('rise_time_s'), '.4g', 1e12)} ps")
+    for x in doc["failed"]:
+        lines.append(f"  FAIL {x['run']}: {x.get('check')} {x.get('probe', '')} {x['item']}: "
+                     f"{x.get('reason') or ''}")
+    for x in doc["not_judged"]:
+        lines.append(f"  NOT JUDGED {x['run']}: {x.get('check')} {x.get('probe', '')} {x['item']}: "
+                     f"{x.get('reason') or ''}")
+    lines.append(f"Verdict: {doc['verdict']}. {doc['verdict_note']}")
+    f = doc["files"]
+    lines.append(f"Files: {f['comparison_csv']}, {f['waveform_csv']}, "
+                 + ", ".join(f["overlay_png"].values()))
+    for w in doc.get("warnings", []):
+        lines.append(f"warning: {w}")
+    return lines
+
+
 # ---------------------------------------------------------------------- text
 
 def _z(z: Optional[float]) -> str:
@@ -867,6 +1001,8 @@ def si_text(doc: Dict[str, Any]) -> List[str]:
             kind = "short stretch" if s["kind"] == SHORT else "electrically short"
             lines.append(f"    {kind}: leg {s['leg']} {s['start_mm']:.4g}..{s['end_mm']:.4g} mm, "
                          f"{s['length_mm']:.3g} mm, {est} (listed, never judged)")
+        for r in ch.get("material_ranges", []):                    # Task 3.6: the 4.1 ranges
+            lines.append(f"  {r['text']}")
         lines.append(f"  Channel verdict: {ch['verdict']}")
     acc = doc["accuracy"]
     lines.append(f"Accuracy: {acc['text']}")

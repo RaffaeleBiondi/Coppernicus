@@ -54,7 +54,8 @@ without the keys at their default:
   receivers carry ``confirmed`` (D7, A9: nothing unconfirmed is used; the nets a user lists
   and the models are the user's own entries);
 * ``stackup_variants``: named sets of material overrides the stackup sweep runs next to the base
-  case (D9; Task P);
+  case (D9; Task P), each also taking a dielectric's ``thickness_mm`` and the copper's
+  ``thickness_mm: {layer: mm}`` and ``etch`` (Task 3.6: ``coppernicus.service.si_sweep``);
 * ``options``: the extraction and waveform error targets, the window, the copper's temperature
   and the transient's timestep factor.
 
@@ -1367,6 +1368,11 @@ SI_Z0_LIMIT_KEYS = ("z0_min_ohm", "z0_max_ohm")
 _SI_LIMITS_ABOVE_ZERO = ("settling_band_v", "settling_time_s", "rise_time_max_s", "fall_time_max_s")
 SI_SWEEP_KEYS = ("corners", "series_r_ohm", "buffers", "c_load_f")
 SI_VARIANT_KEYS = ("name", *SI_MATERIAL_KEYS)
+# A stackup variant's dielectric and copper also take a thickness (Task 3.6; ``si.materials`` does not:
+# a thickness what-if is a variant, re-stacking the board model): a dielectric's new total thickness and
+# {copper layer: thickness}, mm.
+SI_VARIANT_DIELECTRIC_KEYS = (*SI_DIELECTRIC_KEYS, "thickness_mm")
+SI_VARIANT_COPPER_KEYS = (*SI_COPPER_READ_KEYS, "thickness_mm")
 SI_STIMULUS_KINDS = {
     "step": ("delay_s", "stop_s"),
     "pulse": ("delay_s", "width_s", "stop_s"),
@@ -1446,6 +1452,9 @@ class SiDielectric:
     epsilon_r: Optional[float] = None
     loss_tangent: Optional[float] = None
     source: str = ""
+    # A stackup variant's only (Task 3.6, proposed by 4.1): the dielectric's new total thickness, mm (its
+    # sublayers keep their proportions; ``engine.si.variants``). ``si.materials`` refuses it.
+    thickness_mm: Optional[float] = None
 
 
 @dataclass
@@ -1464,6 +1473,9 @@ class SiCopper:
     tempco_per_k: Optional[float] = None
     source: str = ""
     etch_top_width_reduction_mm_per_mm: Optional[float] = None
+    # A stackup variant's only (Task 3.6, proposed by 4.1): {copper layer name: thickness, mm}; the
+    # board model is re-stacked (``engine.si.variants.variant_board``). ``si.materials`` refuses it.
+    thickness_mm: Dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -1642,7 +1654,10 @@ class SiSweep:
 @dataclass
 class SiStackupVariant:
     """A named set of material overrides the stackup sweep runs next to the base case (D9);
-    the same overrides as ``si.materials``."""
+    the same overrides as ``si.materials``, plus the thicknesses only a variant takes (Task 3.6): a
+    dielectric's ``thickness_mm`` and the copper's ``thickness_mm`` {layer: mm}; the copper's ``etch``
+    is the variant's extractor setting. At least one override (an etch alone, or a thickness alone,
+    is one)."""
     name: str
     materials: SiMaterials = field(default_factory=SiMaterials)
 
@@ -1945,14 +1960,16 @@ def _si_place(d: Dict[str, Any], key: str, what: str, i: int) -> str:
     return f"{what} {raw.strip()}" if isinstance(raw, str) and raw.strip() else f"{what} #{i}"
 
 
-def _si_materials_in(value: Any, owner: str = "si materials") -> SiMaterials:
+def _si_materials_in(value: Any, owner: str = "si materials", variant: bool = False) -> SiMaterials:
+    """``si: materials:`` (or a stackup variant's overrides, ``variant``: then a dielectric's
+    ``thickness_mm`` and the copper's ``thickness_mm: {layer: mm}`` are read too, Task 3.6)."""
     d = _si_block(value, owner, SI_MATERIAL_KEYS, "materials")
     dielectrics: List[SiDielectric] = []
     for e in _si_list(d.get("dielectrics"), f"{owner}: dielectrics",
                       "{between: [UPPER, LOWER], epsilon_r, loss_tangent, source}"):
         if not isinstance(e, dict):
             raise ValueError(f"{owner}: each dielectric must be a mapping, not {e!r}")
-        _nested_keys(e, SI_DIELECTRIC_KEYS, "dielectric", owner)
+        _nested_keys(e, SI_VARIANT_DIELECTRIC_KEYS if variant else SI_DIELECTRIC_KEYS, "dielectric", owner)
         between = e.get("between")
         layers = ([_si_name(x, f"{owner}: a dielectric's between") for x in between]
                   if isinstance(between, list) and len(between) == 2 else [])
@@ -1966,11 +1983,14 @@ def _si_materials_in(value: Any, owner: str = "si materials") -> SiMaterials:
         where = f"{owner}: the dielectric between {upper} and {lower}"
         eps = _si_optional(e, "epsilon_r", f"{where}: epsilon_r", 1.0, False)
         tan = _si_optional(e, "loss_tangent", f"{where}: loss_tangent", 0.0, False)
-        if eps is None and tan is None:
-            raise ValueError(f"{where} gives no value: set epsilon_r or loss_tangent")
+        thick = _si_optional(e, "thickness_mm", f"{where}: thickness_mm", 0.0, True) if variant else None
+        if eps is None and tan is None and thick is None:
+            raise ValueError(f"{where} gives no value: set epsilon_r or loss_tangent"
+                             + (" or thickness_mm" if variant else ""))
         if any(x.between == (upper, lower) for x in dielectrics):
             raise ValueError(f"{where} is given twice")
-        dielectrics.append(SiDielectric((upper, lower), eps, tan, _si_text(e, "source", where)))
+        dielectrics.append(SiDielectric((upper, lower), eps, tan, _si_text(e, "source", where),
+                                        thickness_mm=thick))
     mask = SiSolderMask()
     if d.get("solder_mask") is not None:
         m = _si_block(d["solder_mask"], f"{owner}: solder_mask", SI_MASK_KEYS, "solder_mask")
@@ -1980,7 +2000,9 @@ def _si_materials_in(value: Any, owner: str = "si materials") -> SiMaterials:
                             _si_text(m, "source", f"{owner}: solder_mask"))
     copper = SiCopper()
     if d.get("copper") is not None:
-        c = _si_block(d["copper"], f"{owner}: copper", SI_COPPER_READ_KEYS, "copper")
+        c = _si_block(d["copper"], f"{owner}: copper",
+                      SI_VARIANT_COPPER_KEYS if variant else SI_COPPER_READ_KEYS, "copper")
+        thickness = _si_copper_thickness_in(c.get("thickness_mm"), f"{owner}: copper thickness_mm")
         etch = None
         if c.get("etch") is not None:
             e = _si_block(c["etch"], f"{owner}: copper etch", SI_ETCH_KEYS, "etch")
@@ -1992,11 +2014,29 @@ def _si_materials_in(value: Any, owner: str = "si materials") -> SiMaterials:
         copper = SiCopper(*(_si_optional(c, k, f"{owner}: copper {k}", 0.0, True)
                             for k in ("resistivity_ohm_m", "tempco_per_k")),
                           _si_text(c, "source", f"{owner}: copper"),
-                          etch_top_width_reduction_mm_per_mm=etch)
-        if copper.resistivity_ohm_m is None and copper.tempco_per_k is None and etch is None:
+                          etch_top_width_reduction_mm_per_mm=etch, thickness_mm=thickness)
+        if (copper.resistivity_ohm_m is None and copper.tempco_per_k is None and etch is None
+                and not thickness):
             raise ValueError(f"{owner}: copper gives no value: set resistivity_ohm_m, tempco_per_k "
-                             "or etch")
+                             "or etch" + (" or thickness_mm" if variant else ""))
     return SiMaterials(dielectrics, mask, copper)
+
+
+def _si_copper_thickness_in(value: Any, where: str) -> Dict[str, float]:
+    """A stackup variant's ``copper: thickness_mm: {LAYER: mm}`` (Task 3.6): copper layer names (checked
+    against the board when the variant is applied) to positive thicknesses in mm; None: none."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not value:
+        raise ValueError(f"{where} maps copper layer names to thicknesses in mm, e.g. {{F.Cu: 0.035}}, not "
+                         f"{value!r}")
+    layers = [(_si_name(k, where), k) for k in value]
+    if not all(name for name, _ in layers):
+        raise ValueError(f"{where}: the keys are copper layer names (e.g. F.Cu), not {list(value)!r}")
+    if twice := _si_repeats(layers):
+        raise ValueError(f"{where} gives {', '.join(twice)} twice")
+    return {name: _si_number(mm, f"{where} {name}", 0.0, True)
+            for (name, _), mm in zip(layers, value.values())}
 
 
 def _si_file_in(value: Any, owner: str, what: str) -> IbisFileRef:
@@ -2541,7 +2581,7 @@ def _si_variants_in(value: Any) -> List[SiStackupVariant]:
         name = _si_name(d.get("name"), f"{owner}: name")
         if not name:
             raise ValueError(f"each si stackup variant needs a name ({owner} has none)")
-        materials = _si_materials_in({k: d[k] for k in SI_MATERIAL_KEYS if k in d}, owner)
+        materials = _si_materials_in({k: d[k] for k in SI_MATERIAL_KEYS if k in d}, owner, variant=True)
         if materials == SiMaterials():
             raise ValueError(f"{owner} overrides nothing: give dielectrics, solder_mask or copper")
         out.append(SiStackupVariant(name, materials))
@@ -2665,7 +2705,7 @@ def _si_stimulus_out(st: SiStimulus) -> Dict[str, Any]:
 def _si_materials_out(m: SiMaterials) -> Dict[str, Any]:
     materials: Dict[str, Any] = {}
     if m.dielectrics:
-        keys = [k for k in SI_DIELECTRIC_KEYS if k != "between"]
+        keys = [k for k in SI_VARIANT_DIELECTRIC_KEYS if k != "between"]    # thickness_mm: a variant's
         materials["dielectrics"] = [{"between": list(e.between), **_si_set((k, getattr(e, k)) for k in keys)}
                                     for e in m.dielectrics]
     if mask := _si_set((k, getattr(m.solder_mask, k)) for k in SI_MASK_KEYS):
@@ -2673,6 +2713,8 @@ def _si_materials_out(m: SiMaterials) -> Dict[str, Any]:
     copper = _si_set((k, getattr(m.copper, k)) for k in SI_COPPER_KEYS)
     if m.copper.etch_top_width_reduction_mm_per_mm is not None:
         copper["etch"] = {"top_width_reduction_mm_per_mm": m.copper.etch_top_width_reduction_mm_per_mm}
+    if m.copper.thickness_mm:                                             # a stackup variant's (Task 3.6)
+        copper["thickness_mm"] = dict(m.copper.thickness_mm)
     if copper:
         materials["copper"] = copper
     return materials

@@ -63,7 +63,9 @@ compare_revisions. One standard copper weight up or down on a layer: copper_step
 Signal integrity (0.6): si_propose_channel (nothing confirmed: the user confirms series values
 and reference nets, saved with write_project's si) -> si_extract (Z0 per section) -> si_solve
 (heavy: waveforms, measurements, receivers judged only against thresholds and limits the user
-set or a JESD8 preset the user chose; accuracy reported, never a fail).
+set or a JESD8 preset the user chose; accuracy reported, never a fail). si_sweep (heavy): one
+channel solved per value of the sweeps the project defines (the channel's sweep: series_r_ohm,
+c_load_f; si.stackup_variants), one kind at a time around the nominal, compared run by run.
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in
 KiCad's frame (y down); layer names as in KiCad. Board files are only read.
 Verdicts (pass/fail) only against the limits the user gives; without limits results are
@@ -384,8 +386,8 @@ def _register_si_ibis_tools(mcp: MCPServer) -> None:
 # ------------------------------------------------------------- si (Task 2.6: propose, extract, solve)
 
 def _register_si_tools(mcp: MCPServer, session: Session) -> None:
-    """si_propose_channel (READ_ONLY: it reads the board), si_extract and si_solve (WRITES_FILE, as the
-    PDN solve tools: they read the board and the project and write their CSV, PNG and summary files
+    """si_propose_channel (READ_ONLY: it reads the board), si_extract, si_solve and si_sweep (WRITES_FILE, as
+    the PDN solve tools: they read the board and the project and write their CSV, PNG and summary files
     into this server's output folder) and si_export_spice (WRITES_FILE: the netlist), over
     :mod:`coppernicus.service.si`, the path the CLI takes (A1)."""
     from coppernicus.service import si as service
@@ -487,6 +489,35 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                      confirm_large=confirm_large, progress=bridge.progress, cancelled=bridge.cancelled,
                      session=session)
 
+    @mcp.tool(annotations=WRITES_FILE)
+    def si_sweep(project_path: Annotated[str, Field(description="Absolute path to a "
+                                                                "*.coppernicus.yml project file.")],
+                 ctx: Context,
+                 channel: Annotated[Optional[str], Field(
+                     description="The channel (needed when the project has several).")] = None,
+                 kinds: Annotated[Optional[list[str]], Field(
+                     description="The kinds to sweep: series_r_ohm, c_load_f, stackup_variants (default: "
+                                 "every kind the project defines for the channel).")] = None,
+                 confirm_large: Annotated[bool, Field(
+                     description="Sweep even when the estimate (the sum of the runs) exceeds this machine's "
+                                 "memory or the run budget's steps (otherwise refused with the estimate: "
+                                 "solve_too_large). Ask the user first.")] = False,
+                 ) -> dict[str, Any]:
+        """One SI channel solved per sweep value, as `coppernicus si sweep --json` (D9): the nominal channel,
+        then each value of each kind the project defines (the channel's sweep: series_r_ohm per series
+        resistor, c_load_f at the receivers; si.stackup_variants, re-extracted), one kind at a time. Per run:
+        its measurements, verdicts (as si_solve: only against thresholds and limits the user set) and
+        accuracy, and its extraction counts (the series R and C load runs reuse the nominal extraction); a
+        comparison table, one overlay PNG per kind, the waveforms CSV. Rule D: the step accepted on the first
+        run is reused by the others (their timestep error is the first run's). Heavy: the estimate (the sum
+        of the runs) is in the result; over this machine's memory or the run budget's steps nothing is solved
+        and the call is refused (solve_too_large) unless confirm_large. A run that fails is that run's error,
+        the others kept. To sweep other values, write them into the project first (write_project)."""
+        bridge = _Bridge(ctx)
+        return _call("si_sweep", service.solve_si, project_path, channel, kinds or True,
+                     confirm_large=confirm_large, progress=bridge.progress, cancelled=bridge.cancelled,
+                     session=session)
+
 
 def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> MCPServer:
     """The MCP server with Coppernicus's tools, over ``session`` (a new one by default)."""
@@ -494,7 +525,8 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
     mcp = MCPServer("coppernicus", title="Coppernicus", version=__version__,
                     instructions=INSTRUCTIONS, log_level=log_level)
     _register_si_ibis_tools(mcp)                 # si_ibis_import, si_ibis_list (3.5), si_ibis_inspect (3.4)
-    _register_si_tools(mcp, session)             # si_propose_channel, si_extract, si_solve, si_export_spice
+    _register_si_tools(mcp, session)             # si_propose_channel, si_extract, si_solve, si_export_spice,
+                                                 # si_sweep
 
     @mcp.tool(annotations=READ_ONLY)
     def open_board(path: Annotated[str, Field(description="Absolute path to a .kicad_pcb (or ODB++, "

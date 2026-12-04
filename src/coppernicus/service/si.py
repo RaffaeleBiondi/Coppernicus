@@ -980,11 +980,13 @@ def _discontinuity(d) -> SiDiscontinuity:
 def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings, window_mm, cache,
              workers: int, estimate: Dict[str, Any], progress: Progress, cancelled: Cancel, *,
              t_r_s: Optional[float] = None, waveform_error_pct_of_swing: float = 1.0,
-             cutters: Optional[Dict[int, PathCutter]] = None) -> SiChannelResult:
+             cutters: Optional[Dict[int, PathCutter]] = None,
+             raw: Optional[List[Any]] = None) -> SiChannelResult:
     """The channel's extraction, leg by leg. ``cutters``: the estimate's PathCutter per leg index
     (:func:`_estimate`), each taken out as its leg is extracted (its memory freed with the leg's);
     a leg without one walks its own. ``cancelled()`` is asked between legs and, by the engine,
-    inside each leg's extraction (the engine's Cancelled)."""
+    inside each leg's extraction (the engine's Cancelled). ``raw`` (Task 3.6, for the material ranges):
+    receives each leg's engine extraction, in order."""
     legs: List[SiLeg] = []
     assumptions: List[str] = []
     warnings = list(plan.warnings)
@@ -1007,6 +1009,8 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
                               settings=settings, cache=cache, workers=workers, t_r_s=t_r_s,
                               waveform_error_pct_of_swing=waveform_error_pct_of_swing, cancelled=cancelled,
                               cutter=None if cutters is None else cutters.pop(leg.index, None))
+        if raw is not None:
+            raw.append(ext)
         t0 = time.perf_counter()
         disc = channel_discontinuities(board, leg.graph, ext.sections, stackup)
         timing["discontinuities_s"] = timing.get("discontinuities_s", 0.0) + time.perf_counter() - t0
@@ -1052,10 +1056,49 @@ def _cap_warning(n: int, capped: set, factor: float) -> str:
             "longer walk")
 
 
+#: A material range's assumed value, ends and their key names (unit in the name; εr and tanδ have none),
+#: by the range key's kind (``engine.si.variants.MaterialRange.key``).
+_RANGE_VALUE = {"epsilon_r": ("epsilon_r", ""), "solder_mask_epsilon_r": ("epsilon_r", ""),
+                "loss_tangent": ("loss_tangent", ""), "copper_resistivity_ohm_m": ("resistivity", "_ohm_m"),
+                "copper_tempco_per_k": ("tempco", "_per_k")}
+
+
+def _range_doc(r) -> Dict[str, Any]:
+    """One material range (``engine.si.variants.MaterialRange``, Task 4.1) in the ``si extract`` document:
+    its key, what, source and citation, what it moves, the assumed value and the range's ends (named by the
+    quantity, the unit in the name), the falls and rises (%), what was not ranged, its line of text and the
+    sections' lines (labelled UNVERIFIED, D17), and each end's extraction counts."""
+    name, unit = _RANGE_VALUE[r.key.split(":", 1)[0]]
+    pct = ("z", "delay", "loss", "r_dc", "conductor_loss")
+    return {"key": r.key, "what": r.what, "source": r.source, "citation": r.citation, "affects": r.affects,
+            "targets": list(r.targets), f"{name}{unit}": r.value, f"{name}_low{unit}": r.low,
+            f"{name}_high{unit}": r.high,
+            **{f"{q}_{side}_pct": getattr(r, f"{q}_{side}_pct") for q in pct for side in ("minus", "plus")},
+            "not_ranged": list(r.not_ranged), "text": r.text, "section_texts": list(r.section_texts),
+            "low_end": {"counts": dict(r.counts.get("low", {}))},
+            "high_end": {"counts": dict(r.counts.get("high", {}))}}
+
+
+def _material_ranges(raw: Sequence[Any], stackup: SiStackup, project: Project, t_r_s: Optional[float],
+                     settings: ExtractorSettings, cache, workers: int, name: str
+                     ) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """The channel's material ranges (Task 4.1, D6: ``engine.si.variants.material_ranges`` over its legs'
+    extractions) as documents; one that fails in the engine is a warning, never the channel's error."""
+    from coppernicus.engine.si.variants import material_ranges
+    try:
+        found = material_ranges(list(raw), stackup, temp_c=project.si_copper_temp_c()[0], t_r_s=t_r_s,
+                                settings=settings, cache=cache, workers=workers)
+    except Cancelled:
+        raise
+    except (EngineError, ValueError, RuntimeError) as e:
+        return [], [f"{name}: the material ranges were not estimated: {e}"]
+    return [_range_doc(r) for r in found], []
+
+
 def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=None,
                workers: Optional[int] = None, progress: Progress = None, cancelled: Cancel = None,
                said: Said = None, session: Optional[Session] = None,
-               t_r_s: Optional[float] = None) -> Dict[str, Any]:
+               t_r_s: Optional[float] = None, material_ranges: bool = True) -> Dict[str, Any]:
     """The line constants of the project's SI channels (every one, or ``channels``), as
     ``coppernicus si extract --json`` prints: ``<project>_si_summary.json`` with, per channel,
     ``<project>_<channel>_si.csv`` and ``<project>_<channel>_si_z0.png``, written into ``out_dir``
@@ -1066,7 +1109,10 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     each leg; ``cancelled()`` is asked between legs and inside each leg's walks, cut batches and
     solves (a cancel there is the call's ``cancelled`` error, never a blocked channel). ``t_r_s``: the
     edge's 0-100 % time for the
-    extractor's electrically-short rule (M2 gives the driver's; None in M1)."""
+    extractor's electrically-short rule (M2 gives the driver's; None in M1). ``material_ranges`` (Task 3.6,
+    carrying Task 4.1 into the document): each channel's ``material_ranges``, the effect of every cited
+    default over its typical range (each re-extracting the cuts that carry it at both ends, through the
+    cache: up to two more solves per such cut on a first run), with ``engine.si.variants.ASSUMPTIONS``."""
     t0 = time.perf_counter()
     session = session or Session()
     path, proj, board, names, plans, blocked, load_warn = _load(project, channels, session)
@@ -1076,6 +1122,8 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     folder = _out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
     cache = default_cache()
     results: List[SiChannelResult] = []
+    ranges: Dict[str, List[Dict[str, Any]]] = {}                 # Task 3.6: the 4.1 ranges, per channel
+    range_warn: List[str] = []
     with session._solve_lock:              # one solve at a time per session, as solve_si and the PDN solves
         for plan in plans:                 # an engine error is that channel's (it blocks only itself)
             _check_cancel(cancelled, f"SI extraction of {plan.name}")
@@ -1085,10 +1133,17 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                                 cutters=cutters)
                 if said is not None:
                     said(plan.name, est)
+                raw: List[Any] = []
                 results.append(_extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est,
                                         progress, cancelled, t_r_s=t_r_s,
                                         waveform_error_pct_of_swing=proj.si.options.waveform_error_pct_of_swing,
-                                        cutters=cutters))
+                                        cutters=cutters, raw=raw))
+                if material_ranges and raw:
+                    if progress is not None:
+                        progress(f"{plan.name}: material ranges")
+                    ranges[plan.name], notes = _material_ranges(raw, stackup, proj, t_r_s, settings, cache,
+                                                                est["workers"], plan.name)
+                    range_warn += notes
             except meshing.MesherUnavailable as e:
                 raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
             except Cancelled:                  # a RuntimeError: the call's, never this channel's failure
@@ -1131,6 +1186,14 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                             "writes", "write_errors", "window_capped_sections")}},
         blocked=blocked, requested=names)
     doc = meshing.stamp(SI.si_summary(result, files), xsection.MESHER)
+    if material_ranges:                    # Task 3.6: the 4.1 ranges (additive keys)
+        from coppernicus.engine.si.variants import ASSUMPTIONS as RANGE_ASSUMPTIONS
+        for c in doc["channels"]:
+            if c["name"] in ranges:
+                c["material_ranges"] = ranges[c["name"]]
+        if any(ranges.values()):
+            doc["assumptions"] += [a for a in RANGE_ASSUMPTIONS if a not in doc["assumptions"]]
+        doc["warnings"] += [w for w in range_warn if w not in doc["warnings"]]
     summary_path = folder / f"{stem}_si_summary.json"
     doc["summary_file"] = summary_path.resolve().as_posix()
     text = json.dumps(C.jsonable(doc), indent=1, ensure_ascii=False, allow_nan=False)
@@ -1296,6 +1359,11 @@ class _Ready:
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     arrival_s: Dict[str, float] = field(default_factory=dict)
+    # Task 3.6 (sweeps): what a later sweep run of the same edge reuses (the extraction's estimate, the
+    # extraction, the channel inputs, the loss estimate with its notes and warnings), and the first
+    # corner's acceptance (rule D across runs).
+    extracted: Any = None
+    accepted: Any = None
 
 
 def _cannot_simulate(ch: SiChannel, project: Project) -> List[str]:
@@ -1406,10 +1474,17 @@ def _model_doc(r: _Ready) -> Dict[str, Any]:
 
 
 def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings, window_mm,
-             cache, workers: int, progress: Progress, cancelled: Cancel, said: Said = None) -> _Ready:
+             cache, workers: int, progress: Progress, cancelled: Cancel, said: Said = None, *,
+             reuse: Optional[_Ready] = None, edit_inputs: Optional[Callable[[Any], Any]] = None,
+             edit_built: Optional[Callable[[Any], Any]] = None, raw: Optional[List[Any]] = None) -> _Ready:
     """Extract (the cache), check, build and size one channel (raises _Blocked for a channel that cannot
     be simulated). ``said`` hears the extraction's estimate before the extraction and the transient's
-    once the circuit is built (each with ``stage`` and ``text``)."""
+    once the circuit is built (each with ``stage`` and ``text``). Task 3.6's hooks (a sweep run):
+    ``reuse``, an earlier run of the same board, stackup and settings whose extraction, channel inputs and
+    loss estimate are taken as they are when its edge t_r is this run's (the extraction's electrically-short
+    rule takes t_r), with no walk and no solve; ``edit_inputs(inputs)`` and ``edit_built(built)`` change the
+    channel inputs before the build and the built channel after it; ``raw`` receives each leg's engine
+    extraction (:func:`_extract`), for the sweep's hit counts."""
     from coppernicus.engine.si import build as B
     from coppernicus.engine.si import solve as so
     from coppernicus.engine.si.ibis.simple import SimpleModelError, simple_driver, simple_receiver
@@ -1433,25 +1508,35 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
     pct = float(opts.waveform_error_pct_of_swing)
     what = f"SI solve of {plan.name}"
     _check_cancel(cancelled, what)
-    cutters: Dict[int, PathCutter] = {}                 # the estimate's walks, reused by the extraction
-    est = _estimate(board, plan, stackup, settings, window_mm, cache, workers, cancelled=cancelled,
-                    cutters=cutters)
-    if said is not None:                   # before the extraction runs (review S M2)
-        said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
-                         "text": f"{plan.name}: extraction {est['text']}"})
-    extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
-                          cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters)
-    _check_cancel(cancelled, what)
-    if progress is not None:
-        progress(f"{plan.name}: building the circuit")
-    inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
-                              workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct)
-    _check_cancel(cancelled, what)
-    if inputs.blocked:
-        raise _Blocked(E.SI_CHANNEL_BLOCKED,
-                       "cannot be built: " + "; ".join(i.message for i in inputs.issues))
+    reused = reuse.extracted if reuse is not None and reuse.t_r_s == t_r else None    # Task 3.6
+    if reused is not None:
+        est, extraction, inputs = dict(reused[0], cuts_to_solve=0, time_s=0.0, reused=True), *reused[1:3]
+    else:
+        cutters: Dict[int, PathCutter] = {}                 # the estimate's walks, reused by the extraction
+        est = _estimate(board, plan, stackup, settings, window_mm, cache, workers, cancelled=cancelled,
+                        cutters=cutters)
+        if said is not None:                   # before the extraction runs (review S M2)
+            said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
+                             "text": f"{plan.name}: extraction {est['text']}"})
+        extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
+                              cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters, raw=raw)
+        _check_cancel(cancelled, what)
+        if progress is not None:
+            progress(f"{plan.name}: building the circuit")
+        inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
+                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct)
+        _check_cancel(cancelled, what)
+        if inputs.blocked:
+            raise _Blocked(E.SI_CHANNEL_BLOCKED,
+                           "cannot be built: " + "; ".join(i.message for i in inputs.issues))
     temp_c, temp_from = project.si_copper_temp_c()
-    loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct)
+    if reused is not None:
+        loss, loss_notes, loss_warn = reused[3:6]
+    else:
+        loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct)
+    extracted = reused or (est, extraction, inputs, loss, loss_notes, loss_warn)
+    if edit_inputs is not None:
+        inputs = edit_inputs(inputs)
 
     def driver(name, node):
         return simple_driver(name, node, r_out_ohm=d.r_out_ohm, v_high_v=d.v_high_v, v_low_v=d.v_low_v,
@@ -1469,6 +1554,8 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
         raise _Blocked(E.SI_CHANNEL_INVALID, f"cannot be built: {e}") from None
     if built.blocked:
         raise _Blocked(E.SI_CHANNEL_BLOCKED, "cannot be built: " + "; ".join(i.message for i in built.issues))
+    if edit_built is not None:                                      # Task 3.6
+        built = edit_built(built)
     thresholds, th_notes = _thresholds_of(ch)
     reach = so.arrival_delays(built.circuit, built.probes[ch.driver.pin])
     arrival = {pin: reach.get(node, 0.0) for pin, node in built.probes.items()}
@@ -1519,7 +1606,8 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
                  if node not in reach]
     warnings += list(stim.warnings) + list(inputs.warnings) + list(built.warnings) + loss_warn
     return _Ready(plan, ch, extraction, built, stim, t_r, t_r_note, start, window, allowance, total, corners,
-                  thresholds, d.v_low_v, d.v_high_v, loss, estimate, pct, assumptions, warnings, arrival)
+                  thresholds, d.v_low_v, d.v_high_v, loss, estimate, pct, assumptions, warnings, arrival,
+                  extracted=extracted)
 
 
 def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[Any]]:
@@ -1593,9 +1681,11 @@ def _percent(progress: Progress, text: str) -> Optional[Callable[[float], None]]
     return report
 
 
-def _run(r: _Ready, confirm_large: bool, progress: Progress, cancelled: Cancel):
+def _run(r: _Ready, confirm_large: bool, progress: Progress, cancelled: Cancel, reuse=None):
     """The accepted transient of every corner (rule D: the later ones reuse the first's step), each
-    measured and judged: ({corner: doc}, {corner: entries}, {corner: (times, {pin: volts})})."""
+    measured and judged: ({corner: doc}, {corner: entries}, {corner: (times, {pin: volts})}). ``reuse``
+    (Task 3.6): an earlier sweep run's first acceptance, reused by every corner here (rule D across runs);
+    else the first corner's acceptance is kept in ``r.accepted``."""
     from coppernicus.engine import Cancelled
     from coppernicus.engine.si import solve as so
     swing = r.v_high_v - r.v_low_v
@@ -1607,7 +1697,7 @@ def _run(r: _Ready, confirm_large: bool, progress: Progress, cancelled: Cancel):
     else:                                  # the engine's own: half of this machine's memory (review S M1)
         budget = so.RunBudget(max_steps=so.DEFAULT_MAX_STEPS, max_memory_bytes=None)
     docs, entries, waves = {}, {}, {}
-    first = None
+    first = reuse
     for corner in r.corners:
         if progress is not None:
             progress(f"{r.plan.name}: transient, corner {corner}")
@@ -1616,7 +1706,7 @@ def _run(r: _Ready, confirm_large: bool, progress: Progress, cancelled: Cancel):
                       progress=_percent(progress, f"{r.plan.name}: transient, corner {corner}"))
             if first is None:
                 acc = so.accept_transient(r.built.circuit, r.start.h0_s, r.window_stop_s, **kw)
-                first = acc
+                first = r.accepted = acc
             else:
                 acc = so.reuse_transient(r.built.circuit, first, r.start.h0_s, r.window_stop_s, **kw)
         except Cancelled:
@@ -1646,16 +1736,18 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
     transient runs, each channel's estimate (the extraction's cuts and time, the transient's steps, memory
     and time) is made; memory beyond this machine's or steps beyond the run budget is ``solve_too_large``
     unless ``confirm_large`` (Q11 a: the estimate is always in the document; :data:`SOLVE_ASSUMPTIONS`). A
-    channel that exceeds the budget while it runs is that channel's error, the others kept. ``sweep`` is
-    Task 3.6's: refused until then. ``said(channel, estimate)`` hears each channel's extraction estimate
+    channel that exceeds the budget while it runs is that channel's error, the others kept. ``sweep``
+    (Task 3.6, :func:`coppernicus.service.si_sweep.sweep_si`): True or the kinds to run gives the sweep's
+    document of one channel instead. ``said(channel, estimate)`` hears each channel's extraction estimate
     before its extraction (``stage`` "extraction") and its transient estimate once it is built (``stage``
     "transient"); ``progress(text)`` hears each stage and the transient's whole percents, ``cancelled()``
     is asked between the stages, between legs, inside each leg's extraction (its walks, cut batches and
     solves) and inside the runs: a cancel is the call's ``cancelled`` error, never a blocked channel."""
     t0 = time.perf_counter()
-    if sweep is not None:
-        raise ServiceError(E.INVALID_INPUT, "sweep is not available yet (Task 3.6, the sweeps of D9)",
-                           "solve without sweep: the channel's corners and its confirmed values are solved")
+    if sweep is not None:                  # Task 3.6: the sweeps of D9 (coppernicus.service.si_sweep)
+        from coppernicus.service.si_sweep import sweep_si
+        return sweep_si(project, channel, sweep, confirm_large=confirm_large, progress=progress,
+                        cancelled=cancelled, out_dir=out_dir, workers=workers, said=said, session=session)
     session = session or Session()
     names_in = [channel] if isinstance(channel, str) else (list(channel) if channel else None)
     path, proj, board, names, plans, blocked, load_warn = _load(project, names_in, session)
