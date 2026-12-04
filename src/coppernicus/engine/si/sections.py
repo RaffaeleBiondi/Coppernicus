@@ -1260,7 +1260,7 @@ def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
             try:
                 found, sigs = _evaluate_many(frame, [s for s, _ in todo], [t for _, t in todo], shapes, lo,
                                              hi, tree, crits)
-            except Exception:       # noqa: BLE001 - evaluated one at a time when needed, as the reference
+            except (ValueError, RuntimeError):      # evaluated one at a time when needed, as the reference
                 return
             fetched.update(zip(todo, found))
             signed.update((s, g) for (s, t), g in zip(todo, sigs) if t is None)
@@ -2356,7 +2356,7 @@ class PathCutter:
                 self._cuts_together(requests)
             except Cancelled:
                 raise
-            except Exception:       # noqa: BLE001 - taken one at a time next, which raises in order
+            except (ValueError, RuntimeError):      # the input errors: taken one at a time next, in order
                 pass
         return [self.cut(*req) for req in requests]
 

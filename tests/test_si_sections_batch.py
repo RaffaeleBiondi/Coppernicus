@@ -369,6 +369,27 @@ def test_sections_over_keeps_every_section_overlapping_the_span(name, make, net,
             assert len(got) <= len(want) + 2
 
 
+class _Foreign(Exception):
+    """An exception that is not an input error: a signal handler's, a caller's own."""
+
+
+def test_a_foreign_exception_in_a_batch_is_not_taken_for_an_input_error(monkeypatch):
+    """The batches fall back to one cut at a time only on the input errors one cut at a time raises
+    (ValueError, RuntimeError): another exception raised inside a batch (e.g. a time limit's, raised
+    from a SIGALRM handler) leaves the walk and PathCutter.cuts at once, as it left the original."""
+    board, g, na, nb, materials = _setup(syn.neighbour_board, "SIG", U, None)
+    path = g.path(na, nb)
+    cutter = sec.PathCutter(board, g, path, REFS, materials)
+
+    def boom(*a, **k):
+        raise _Foreign("stop")
+    monkeypatch.setattr(sec, "_evaluate_many", boom)
+    with pytest.raises(_Foreign):
+        sec.channel_sections(board, g, path, REFS, materials)
+    with pytest.raises(_Foreign):
+        cutter.cuts([(1.0, None, None), (2.0, None, None)])
+
+
 def test_cutter_cuts_raise_the_error_of_the_first_failing_request(scalar):
     """A batch with failing requests raises what taking them one at a time, in order, raises: here
     the too-narrow window of the second request, not the off-track position of the third (which a
