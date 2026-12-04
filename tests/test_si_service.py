@@ -700,3 +700,43 @@ def test_the_extraction_reuses_the_estimate_s_walk_with_the_same_document(tmp_pa
     # exact: the claim is bit-identity (constraint 9's tolerance does not apply to it)
     assert shared == own
     assert n_shared == n_own - shared["stats"]["legs"] and n_shared >= 1
+
+
+# ---------------------------------------------------------------------- the coupling window's cap
+
+def _capped_project(tmp_path):
+    """The neighbour board's line from a 0.5 mm window, capped at 2 ×: AGG beyond 0.5 mm couples, so
+    the window doubles to 1 mm and stops there (si.options.max_window_factor)."""
+    data = {"channels": [_line_channel()], "options": {"window_mm": 0.5, "max_window_factor": 2}}
+    return _project(tmp_path, [], board=S.neighbour_board, extra={"si": data})
+
+
+def _cap_warnings(warnings):
+    return [w for w in warnings if "reached the coupling-window cap" in w]
+
+
+def test_a_capped_window_is_one_warning_per_channel_with_its_count_and_never_a_fail(tmp_path):
+    """Owner ruling 2026-12-04: sections whose window stops at the cap are counted per channel in the
+    extraction document and said once per channel (the window reached, that copper beyond it is not
+    checked, how to raise the cap); they block nothing, in si_extract and in solve_si."""
+    path = _capped_project(tmp_path)
+    doc = service.si_extract(path, out_dir=tmp_path / "out", workers=1)
+    (ch,) = doc["channels"]
+    n = ch["counts"]["window_capped_sections"]
+    assert n >= 1 and doc["stats"]["window_capped_sections"] == n
+    (w,) = _cap_warnings(ch["warnings"])
+    assert w.startswith(f"{n} section(s)") and "coupling of copper beyond 1 mm on F.Cu not checked" in w
+    assert "max_window_factor = 2" in w and "raise si.options.max_window_factor" in w
+    assert len(_cap_warnings(doc["warnings"])) == 1
+    assert not any(s["blocking"] for leg in ch["legs"] for s in leg["segments"])
+    solved = _solve(path, workers=1)
+    assert solved["verdict"] != "fail" and not solved.get("blocked")
+    (sch,) = solved["channels"]
+    assert len(_cap_warnings(sch["extraction"]["warnings"])) == 1
+    assert len(_cap_warnings(solved["warnings"])) == 1             # the build's re-read adds no second one
+
+
+def test_the_cap_reaches_the_extraction_settings(tmp_path):
+    path = _capped_project(tmp_path)
+    doc = service.si_extract(path, out_dir=tmp_path / "out", workers=1)
+    assert doc["settings"]["max_window_factor"] == 2.0

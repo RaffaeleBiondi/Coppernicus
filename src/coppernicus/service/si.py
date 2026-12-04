@@ -745,7 +745,8 @@ def _routes(plan: _Plan, graphs: Dict[str, NetGraph], driver_net: str, net_of) -
 def _settings(project: Project) -> ExtractorSettings:
     o, k = project.si.options, project.si.materials.copper.etch_top_width_reduction_mm_per_mm
     return ExtractorSettings(etch_top_width_reduction_mm_per_mm=float(k or 0.0),
-                             control=ErrorControl(target_error_pct=float(o.extraction_error_pct)))
+                             control=ErrorControl(target_error_pct=float(o.extraction_error_pct)),
+                             max_window_factor=float(o.max_window_factor))
 
 
 def _stackup(board, project: Project, name: str) -> SiStackup:
@@ -989,6 +990,7 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
     warnings = list(plan.warnings)
     timing: Dict[str, float] = {}
     counts: Counter = Counter()
+    capped: set = set()                    # (layer, window) of the sections at the window's cap
     for leg in plan.legs:
         if cancelled is not None and cancelled():
             raise ServiceError(E.CANCELLED, f"SI extraction of {plan.name} cancelled")
@@ -1024,6 +1026,9 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
         assumptions += list(ext.assumptions) + list(disc.assumptions)
         assumptions += [a for d in disc.discontinuities for a in d.assumptions]
         warnings += [f"leg {leg.index} ({leg.net}): {w}" for w in list(ext.warnings) + list(disc.warnings)]
+        capped |= {(s.layer, float(s.window_mm)) for s in ext.segments if s.window_capped}
+    if counts.get("window_capped_sections"):
+        warnings.append(_cap_warning(counts["window_capped_sections"], capped, settings.max_window_factor))
     return SiChannelResult(
         name=plan.name, nets=list(plan.nets), driver=plan.driver, receivers=list(plan.receivers),
         series_parts=list(plan.parts), reference_nets=plan.references, legs=legs, routes=list(plan.routes),
@@ -1031,6 +1036,20 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
         warnings=list(dict.fromkeys(warnings)), target_pct=settings.control.target_error_pct,
         short_stretch_mm=SI.SHORT_STRETCH_MM, estimate=estimate, timing_s=timing, counts=dict(counts),
         z0_min_ohm=plan.z0[0], z0_max_ohm=plan.z0[1])
+
+
+def _cap_warning(n: int, capped: set, factor: float) -> str:
+    """The channel's one warning for its sections whose coupling window stopped at the cap (owner ruling
+    2026-12-04): how many, the window reached per layer, what is not checked, how to raise the cap."""
+    by_layer: Dict[str, set] = {}
+    for layer, w in capped:
+        by_layer.setdefault(layer, set()).add(w)
+    where = "; ".join(f"{', '.join(f'{w:g}' for w in sorted(ws))} mm on {layer}"
+                      for layer, ws in sorted(by_layer.items()))
+    return (f"{n} section(s) reached the coupling-window cap: coupling of copper beyond {where} not checked "
+            f"(window cap max_window_factor = {factor:g} × the starting window, a run-time bound); raise "
+            f"si.options.max_window_factor (e.g. to {2 * factor:g}) to check it, each doubling a wider and "
+            "longer walk")
 
 
 def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=None,
@@ -1109,7 +1128,7 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                "segments": sum(len(leg.segments) for ch in results for leg in ch.legs),
                **{k: sum(ch.counts.get(k, 0) for ch in results)
                   for k in ("solves", "distinct_cuts", "probes", "memory_hits", "disk_hits", "misses",
-                            "writes", "write_errors")}},
+                            "writes", "write_errors", "window_capped_sections")}},
         blocked=blocked, requested=names)
     doc = meshing.stamp(SI.si_summary(result, files), xsection.MESHER)
     summary_path = folder / f"{stem}_si_summary.json"

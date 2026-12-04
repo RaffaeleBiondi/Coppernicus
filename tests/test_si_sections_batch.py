@@ -545,3 +545,31 @@ def test_an_extraction_given_the_estimate_s_cutter_is_identical(make, window, tm
     with pytest.raises(ValueError, match="cutter"):
         X.extract_channel(board, g, path, list(REFS), stackup, window_mm=window, cutter=cutter,
                           cache=X.ExtractionCache(tmp_path / "other"))
+
+
+@pytest.mark.parametrize("make, window", [(syn.neighbour_board, 0.7), (syn.neighbour_board, 0.5),
+                                          (syn.arc_edge_board, None), (rotated_neighbour_board, None)],
+                         ids=["neighbour_cut_by_window", "neighbour_coupling_beyond", "arc_edge",
+                              "rotated_via"])
+def test_a_window_settled_below_the_cap_does_not_depend_on_the_cap(make, window, tmp_path):
+    """Owner ruling 2026-12-04 (the cap bounds the walks): where every section's window settles below
+    the default cap, a larger cap gives the same document, exactly (bar the settings assumption that
+    names the cap), and nothing is capped. A guard: the pre-cap code passes it too; the evidence that
+    these documents are those of the pre-cap code is the one-off comparison in the task report."""
+    from coppernicus.engine import meshing
+    from coppernicus.engine.si import extract as X
+    if "rust" not in meshing.available():
+        pytest.skip("the rust mesher (coppermesh) is not built")
+    board = make()
+    g = net_graph(board, "SIG")
+    path = g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id)
+
+    def run(factor):
+        ch = X.extract_channel(board, g, path, REFS, syn.si_materials(), window_mm=window,
+                               settings=X.ExtractorSettings(max_window_factor=factor),
+                               cache=X.ExtractionCache(tmp_path / f"f{factor:g}"))
+        assert ch.counts["window_capped_sections"] == 0
+        d = _doc(ch)
+        d["assumptions"] = [a for a in d["assumptions"] if not a.startswith("settings: ")]
+        return d
+    assert run(X.DEFAULT_MAX_WINDOW_FACTOR) == run(4 * X.DEFAULT_MAX_WINDOW_FACTOR)     # exact: bit-identity

@@ -1110,6 +1110,11 @@ def test_stackup_variants_are_named_override_sets():
     ({"timestep_factor": "half"}, "timestep_factor"),
     ({"copper_temp_c": -300}, "copper_temp_c"),
     ({"copper_temp_c": "hot"}, "copper_temp_c"),
+    ({"max_window_factor": 0.5}, "at least 1"),
+    ({"max_window_factor": 0}, "max_window_factor"),
+    ({"max_window_factor": "big"}, "max_window_factor"),
+    ({"max_window_factor": True}, "max_window_factor"),
+    ({"max_window_factor": float("inf")}, "max_window_factor"),
 ])
 def test_the_new_options_are_checked(options, words):
     message = _error({"options": options})
@@ -1140,6 +1145,7 @@ def test_save_refuses_a_state_load_would_refuse_and_writes_nothing(tmp_path):
         "confirmed part without a value": SiProject(channels=[SiChannel(
             "C", series_parts={"R1": SiPartValue(confirmed=True)})]),
         "step factor above 1": SiProject(options=SiOptions(timestep_factor=2.0)),
+        "window cap below 1": SiProject(options=SiOptions(max_window_factor=0.5)),
         "unknown preset": SiProject(channels=[SiChannel("C", receivers=[
             SiReceiver("U1.1", thresholds=SiThresholds(preset="nope"))])]),
         "two channels, one name": SiProject(channels=[SiChannel("C"), SiChannel("C")]),
@@ -1276,3 +1282,16 @@ def test_the_stimulus_bounds_are_the_engines(stimulus, words):
     refused with a hint)."""
     message = _error(_ch(stimulus=stimulus))
     assert "si channel C: stimulus" in message and words in message, message
+
+
+def test_the_window_cap_option_round_trips_and_is_omitted_at_its_default(tmp_path):
+    """si.options.max_window_factor (owner ruling 2026-12-04): the coupling window's cap, × its
+    starting window; default 4 (the extractor's), not written then; any number from 1 read back."""
+    from coppernicus.engine.si.extract import DEFAULT_MAX_WINDOW_FACTOR
+    assert SiOptions().max_window_factor == DEFAULT_MAX_WINDOW_FACTOR == 4.0
+    assert "si" not in Project(si=SiProject(options=SiOptions(max_window_factor=4.0))).to_dict()
+    for factor in (1, 2.5, 8):
+        path = _save(tmp_path, SiProject(options=SiOptions(max_window_factor=float(factor))))
+        assert Project.load(path).si.options.max_window_factor == factor
+        assert Project.load(path).to_dict()["si"]["options"] == {"max_window_factor": factor}
+    assert _loaded({"options": {"max_window_factor": 8}}).options == SiOptions(max_window_factor=8.0)

@@ -110,7 +110,7 @@ UNITLESS = {"index", "depth", "leg", "next_kb", "eps_eff", "eps_r", "eps_r_fring
             "solves", "probes", "memory_hits", "disk_hits", "misses", "writes", "write_errors",
             "distinct_cuts", "legs", "sections", "cuts", "cached_cuts", "cuts_to_solve", "segments",
             "channels", "routes", "covered_fraction", "end_node", "node", "kb_limit", "max_window_factor",
-            "max_subdivision_depth", "variation_share"}
+            "max_subdivision_depth", "variation_share", "window_capped_sections"}
 
 
 def _unit_problems(doc, path="$"):

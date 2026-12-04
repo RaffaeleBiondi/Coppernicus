@@ -32,8 +32,9 @@ The cut as a cross-section (:func:`cut_cross_section`):
 - box: the window across; up and down the copper and bands plus half the window's width.
 
 Coupling window (spec A9, :func:`extract_channel`). Each section starts at its layer's default window
-(Task 1.3: 30 × the nearest dielectric height) or the caller's, and is doubled, up to
-``max_window_factor`` × that, while one of these holds anywhere along it: neighbour or floating copper
+(Task 1.3: 30 × the nearest dielectric height) or the caller's, and is doubled, while its doubled
+window stays within ``max_window_factor`` × that (the cap), while one of these holds anywhere along it
+(each checked with the doubled window's cuts): neighbour or floating copper
 is cut by the window's edge; the doubled cut brings reference copper to a side wall where the cut at
 the window has none (otherwise a reference that reaches no side wall is judged by Task 0.3b's decay
 test, "weak reference"; coordinator ruling 2026-12-03); copper of another net (or floating) lies in
@@ -44,7 +45,16 @@ copper at 0 V (the Maxwell matrix's definition), floating islands inside the win
 in the extraction (one the doubled window cuts held at 0 V, as there): Kb_n of the formula above
 (floating copper beyond is probed as if it were a net: a conservative proxy for a charge-neutral
 island). The window used, why it grew, and the largest Kb beyond it (the next neighbour) are reported
-per segment; a reason left at the maximum window is an issue.
+per segment. The cap (owner ruling 2026-12-04) is a run-time bound, not a physical one: each doubling
+walks the whole path at a wider window, and on a real board the walk at 4 × took 21-47 s against
+86-604 s at 8 × (the default, :data:`DEFAULT_MAX_WINDOW_FACTOR`, is the largest window whose walk that
+measurement kept under a minute). No window beyond the cap is walked or probed: a section whose window
+reaches the cap (it grew because a reason held below it; or the cap is its starting window, below 2 ×)
+stops there: the reason that needs no doubled cut (copper cut by the window's edge, from the cuts at
+the window) is evaluated and, holding, is a ``window_cap`` issue as before; the coupling of copper
+beyond the cap and reference copper reaching beyond it are not checked (``next_neighbour`` None, never
+a Kb of 0). It is flagged (``window_capped``, the reason "capped at ...") and counted
+(``counts["window_capped_sections"]``); the not-checked coupling blocks nothing by itself.
 
 Non-uniform sections (Task 1.4 gives their cuts at both ends and the middle). A piece's constants are
 its middle cut's; its variation e_var = max over its two ends of |Z_end − Z_mid|/Z_mid and
@@ -173,7 +183,9 @@ from coppernicus.engine.solve import Cancelled
 EXTRACTOR_VERSION = "si-extract-3"
 #: The near-end coupling below which copper beyond the window is negligible (spec A9).
 DEFAULT_KB_LIMIT = 1e-3
-#: The window grows by doubling up to this factor × its default.
+#: The window grows by doubling up to this factor × its default (the cap: no wider window is walked).
+#: A run-time bound, not a physical one: the largest window whose walk a real-board measurement kept
+#: under a minute (21-47 s per walk at 4 ×, against 86-604 s at 8 ×; module docstring).
 DEFAULT_MAX_WINDOW_FACTOR = 4.0
 WINDOW_GROWTH = 2.0
 #: Non-uniform pieces: at most this many halvings, pieces of at least this length (mm).
@@ -196,6 +208,7 @@ BASES = ("bottom", "top")
 
 # Issue kinds (in addition to Task 1.4's, passed through)
 WINDOW_CAP = "window_cap"
+#: No longer raised since the cap bounds the walks (copper beyond the cap is not checked): kept for callers.
 COUPLING_BEYOND_WINDOW = "coupling_beyond_window"
 SUBDIVISION_LIMIT = "subdivision_limit"
 WINDOW_FAILED = "window_check_failed"
@@ -275,7 +288,8 @@ class ExtractorSettings:
     0.7); ``etch_inner_base``: the wide side of inner-layer copper ("bottom" or "top"), per layer name
     in ``etch_base_by_layer``; ``mesh``: the finest mesh level (Task 0.3b adds 2h and 4h);
     ``control``: Task 0.3b's error control; ``kb_limit``: spec A9's coupling limit;
-    ``max_window_factor``: the window's growth cap (× its default); ``max_subdivision_depth``,
+    ``max_window_factor``: the window's growth cap (× its default; no wider window is walked: a run-time
+    bound, :data:`DEFAULT_MAX_WINDOW_FACTOR`); ``max_subdivision_depth``,
     ``min_segment_mm``, ``variation_share``: the subdivision of non-uniform sections."""
     etch_top_width_reduction_mm_per_mm: float = 0.0
     etch_inner_base: str = "bottom"
@@ -1077,8 +1091,10 @@ class LineSegment:
     path's track length (mm). ``extraction``: its middle cut's (None: not extracted, see the issues);
     ``variation_pct``: of a non-uniform piece (module docstring), None for a uniform one;
     ``window_mm``: the coupling window used (each side), ``default_window_mm`` where it started,
-    ``window_reasons``: why it grew; ``next_neighbour`` / ``next_kb``: the copper beyond the window with
-    the largest near-end coupling into the line (spec A9; None: none within twice the window);
+    ``window_reasons``: why it grew (and, at the cap, that it stopped there); ``window_capped``: its window
+    stopped at the cap (``max_window_factor``) with spec A9 not confirmed, copper beyond it not checked;
+    ``next_neighbour`` / ``next_kb``: the copper beyond the window with the largest near-end coupling into
+    the line (spec A9; None: none within twice the window, or not checked: a capped window);
     ``blocking``: why it is not within the target whatever the estimate. With an edge time
     (:func:`extract_channel`'s ``t_r_s``): ``reflection_bound_pct_of_swing``, 100 · 2τ/t_r of a
     non-uniform piece (τ its delay: |Γ| ≤ 1 bounds its reflection by this), and
@@ -1112,6 +1128,7 @@ class LineSegment:
     reflection_bound_pct_of_swing: Optional[float] = None
     variation_unmeasured: Optional[str] = None
     cut: Optional[Cut] = field(default=None, repr=False)
+    window_capped: bool = False
 
     @property
     def length_mm(self) -> float:
@@ -1200,7 +1217,7 @@ class ChannelExtraction:
             out.append({
                 "index": s.index, "start_mm": s.start_mm, "end_mm": s.end_mm, "layer": s.layer,
                 "window_mm": s.window_mm, "window_reasons": list(s.window_reasons),
-                "z_ohm": None if e is None else e.z_line_ohm,
+                "window_capped": s.window_capped, "z_ohm": None if e is None else e.z_line_ohm,
                 "delay_ps_per_mm": None if e is None or e.delay_s_per_m is None else e.delay_s_per_m * 1e9,
                 "error": s.error_text, "within_target": s.within_target,
                 "next_neighbour": s.next_neighbour, "next_kb": s.next_kb,
@@ -1267,11 +1284,12 @@ class _Window:
     window: float
     pieces: List[_Piece]
     reasons: List[str]
-    left: List[str]                       # reasons still holding at the final window
-    clipped: List[str]
-    beyond_kb: Dict[str, float]           # at the final window
+    left: List[str]                       # reasons known to hold at the final window (at the cap)
+    clipped: List[str]                    # cut by the final window's edge
+    beyond_kb: Dict[str, float]           # at the final window ({} at the cap: not checked)
     reference_beyond: bool
     failed: Optional[str] = None
+    capped: bool = False                  # stopped at the cap, spec A9 not confirmed there
 
 
 _CUTS, _PROBES = "cuts", "probes"           # what a _grow generator asks for
@@ -1283,12 +1301,26 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
     driver may have evaluated them together with other sections' (the cutter keeps them); then, when
     it needs probes, (_PROBES, the probes: the doubled cut and the window, per sample cut in order, up
     to the first copper cut by the window's edge), to be sent their results (each net's Kb) in the
-    same order; it returns the :class:`_Window`."""
+    same order; it returns the :class:`_Window`. A window whose doubled window would pass the cap is
+    final, its doubled window never walked (module docstring: a capped section)."""
     w, reasons = w0, []
     cap = settings.max_window_factor * w0 * (1 + 1e-12)
     while True:
-        pieces = _pieces(cutter, w, s.start_mm, s.end_mm)
         w2 = WINDOW_GROWTH * w
+        if w2 > cap:                        # the cap: spec A9 is not checked here (no wider walk)
+            pieces = _pieces(cutter, w, s.start_mm, s.end_mm)
+            samples = sorted({p_ for p in pieces for p_ in p.samples()},
+                             key=lambda x: (x[0], -1 if x[1] is None else x[1]))
+            wanted = [(pos, w, toward) for pos, toward in samples]
+            yield _CUTS, wanted
+            clipped = {c.net or "floating copper" for cut in cutter.cuts(wanted) for c in cut.clipped()
+                       if c.role in (ROLE_NEIGHBOUR, ROLE_FLOATING)}
+            left = [f"copper of {', '.join(sorted(clipped))} cut by the {w:g} mm window's edge"] \
+                if clipped else []                  # today's text, the one reason that needs no doubled cut
+            reasons.append(f"capped at {w:g} mm ({settings.max_window_factor:g} × {w0:g} mm, the "
+                           "max_window_factor cap): coupling of copper beyond it not checked")
+            return _Window(w, pieces, reasons, left, sorted(clipped), {}, False, capped=True)
+        pieces = _pieces(cutter, w, s.start_mm, s.end_mm)
         pieces2 = _pieces(cutter, w2, s.start_mm, s.end_mm)
         samples = sorted({p_ for p in pieces + pieces2 for p_ in p.samples()},
                          key=lambda x: (x[0], -1 if x[1] is None else x[1]))
@@ -1320,8 +1352,8 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
             now.append("copper beyond the window couples into the line: "
                        + ", ".join(f"{n} Kb {k:.3g}" for n, k in sorted(strong.items()))
                        + f" ≥ {settings.kb_limit:g}")
-        if not now or w2 > cap:
-            return _Window(w, pieces, reasons, now, sorted(clipped), beyond, ref_beyond)
+        if not now:
+            return _Window(w, pieces, reasons, [], sorted(clipped), beyond, ref_beyond)
         reasons += [f"{r}: grown to {w2:g} mm" for r in now]
         w = w2
 
@@ -1669,14 +1701,11 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                                        f"checked ({err}); extracted at {w0:g} mm, spec A9 not confirmed",
                                        section=s.index))
             blocking.append("coupling window not checked")
-        for r in g.left:
-            beyond = r.startswith("copper beyond")
-            issues.append(ExtractIssue(COUPLING_BEYOND_WINDOW if beyond else WINDOW_CAP,
-                                       f"section {s.index} at the maximum window {g.window:g} mm "
+        for r in g.left:                    # at the cap, a reason known to hold there (no doubled cut)
+            issues.append(ExtractIssue(WINDOW_CAP, f"section {s.index} at the maximum window {g.window:g} mm "
                                        f"({settings.max_window_factor:g} × {w0:g} mm): {r}", section=s.index))
-            if beyond:
-                blocking.append(r)
         grown.append((s, w0, g, blocking))
+    counts["window_capped_sections"] = sum(1 for _, _, g, _ in grown if g.capped)
     t_grow = time.perf_counter()
 
     # B: every cut of every piece; C: split non-uniform pieces while they vary too much
@@ -1819,7 +1848,8 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                 cut_keys=(p.cut_start.key, p.cut.key, p.cut_end.key), extraction=e,
                 variation_pct=p.variation_pct, next_neighbour=nxt[0], next_kb=nxt[1],
                 blocking=tuple(dict.fromkeys(block)), electrically_short=p.electrically_short,
-                reflection_bound_pct_of_swing=bound, variation_unmeasured=p.unmeasured, cut=p.cut))
+                reflection_bound_pct_of_swing=bound, variation_unmeasured=p.unmeasured, cut=p.cut,
+                window_capped=g.capped))
     t_end = time.perf_counter()
     after = cache.stats
     counts.update({k: after[k] - before.get(k, 0) for k in after})
@@ -1831,7 +1861,9 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     assumptions = list(dict.fromkeys(list(base.assumptions) + list(ASSUMPTIONS)
                                      + [a for e in extracted.values() for a in e.assumptions]))
     assumptions.append(f"settings: coupling limit {settings.kb_limit:g}, window up to "
-                       f"{settings.max_window_factor:g} × its default, subdivision up to "
+                       f"{settings.max_window_factor:g} × its default (the cap: no wider window walked, a "
+                       "run-time bound: the largest window whose walk a real-board measurement kept under a "
+                       "minute, 21-47 s at 4 × against 86-604 s at 8 ×), subdivision up to "
                        f"{settings.max_subdivision_depth} halvings and {settings.min_segment_mm:g} mm "
                        f"pieces, variation share {settings.variation_share:g} of the {target:g} % target")
     if workers > 1:

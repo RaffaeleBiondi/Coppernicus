@@ -459,6 +459,7 @@ def test_window_cap_holds_a_cut_neighbour_at_zero_volts():
     ch = _channel(syn.neighbour_board(), 0.7, settings=X.ExtractorSettings(max_window_factor=1.0))
     caps = [i for i in ch.issues if i.kind == X.WINDOW_CAP]
     assert caps and all("maximum window 0.7 mm" in i.message for i in caps)
+    assert ch.counts["window_capped_sections"] == len({s.section for s in ch.segments})     # 1 ×: all
     held = [s for s in ch.segments if s.extraction.held]
     assert held
     for s in held:
@@ -1371,3 +1372,41 @@ def test_cut_oriented_is_the_cut_its_key_stands_for():
     assert (a.oriented() is a) != (b.oriented() is b)                       # exactly one is mirrored
     sym = _band_cut()
     assert sym.oriented() is sym                                           # a symmetric cut: itself
+
+
+# ---------------------------------------------------------------------- the window's cap (a run-time bound)
+
+def test_the_window_stops_at_the_cap_and_never_walks_beyond_it(monkeypatch):
+    """Owner ruling 2026-12-04: the cap bounds the walks. AGG beyond a 0.5 mm window couples (Kb ≥
+    1e-3), so the window doubles to 1 mm, the cap at max_window_factor 2: there it stops without
+    walking or probing the doubled 2 mm window. Every section at the cap is flagged and counted, its
+    reasons say so, the coupling beyond is unknown (no next neighbour, never a Kb of 0), nothing
+    blocks for it, and no window_cap issue (no reason is known to hold at the cap: AGG is inside)."""
+    from coppernicus.engine.si import sections as sec
+    windows = []
+    real = sec._channel_sections
+
+    def walked(board, graph, path, refs, stackup, window_mm, *a, **k):
+        windows.append(window_mm)
+        return real(board, graph, path, refs, stackup, window_mm, *a, **k)
+    monkeypatch.setattr(sec, "_channel_sections", walked)
+    ch = _channel(syn.neighbour_board(), 0.5, settings=X.ExtractorSettings(max_window_factor=2.0))
+    _tiles(ch)
+    assert max(w for w in windows if w is not None) == pytest.approx(1.0)      # never the 2 mm window
+    capped = {s.section for s in ch.segments if s.window_capped}
+    assert capped and capped == {s.section for s in ch.segments}
+    assert ch.counts["window_capped_sections"] == len(capped)
+    for s in ch.segments:
+        assert s.window_mm == pytest.approx(1.0) and s.next_neighbour is None and not s.blocking
+        assert any("grown to 1 mm" in r for r in s.window_reasons)
+        assert any("capped at 1 mm" in r and "not checked" in r for r in s.window_reasons)
+    assert not [i for i in ch.issues if i.kind in (X.WINDOW_CAP, X.COUPLING_BEYOND_WINDOW)]
+    assert ch.summary()["segments"][0]["window_capped"] is True
+
+
+def test_a_window_settled_below_the_cap_is_not_capped(neighbour_07):
+    """The 0.7 mm window grows once (AGG cut by its edge) and settles at 1.4 mm, under the default cap
+    (4 × 0.7 = 2.8 mm, whose walk the check at 1.4 mm takes): nothing capped, no window_cap issue."""
+    assert neighbour_07.counts["window_capped_sections"] == 0
+    assert not any(s.window_capped for s in neighbour_07.segments)
+    assert X.WINDOW_CAP not in {i.kind for i in neighbour_07.issues}
