@@ -7,9 +7,10 @@ positions, with the same floating-point operations on the same operands (only ho
 NumPy call computes changes), so the comparison here is EXACT: ``==`` on every position, interval
 end, cut, section, region, issue, assumption and warning, and on every key, with no tolerance.
 (Global constraint 9 asks for tolerances; the brief allows exact values when stated, and exact is
-what "identical" means here. The one difference ``==`` cannot see: an interval end that is exactly
-zero may come out as -0.0 where the reference has 0.0 or the reverse, both being 0 to ``==``, to
-the keys, which quantize, and to every later comparison.)
+what "identical" means here: the criterion is bit-identity, so exact ``==`` meets constraint 9.
+The one difference ``==`` cannot see: an interval end that is exactly zero may come out as -0.0
+where the reference has 0.0 or the reverse, both being 0 to ``==``, to the keys, which quantize,
+and to every later comparison.)
 
 The boards: every board of Task 1.4's invariants (``ALL`` in test_si_sections.py: straight, via,
 layer change, stub and T branches, series part, arcs with a tight arc, no reference, trap, width
@@ -501,3 +502,46 @@ def test_extraction_documents_are_identical(make, window, scalar, tmp_path):
     with scalar:
         old = run("reference")
     assert _doc(new) == _doc(old)
+
+
+@pytest.mark.parametrize("make, window", [(syn.neighbour_board, 0.7), (syn.arc_edge_board, None)],
+                         ids=["neighbour_cut_by_window", "arc_edge"])
+def test_an_extraction_given_the_estimate_s_cutter_is_identical(make, window, tmp_path):
+    """extract_channel(cutter=) with the PathCutter an estimate walked (its sections at the window
+    already kept) against one walking its own, each with a fresh cache: the same document, exactly,
+    and the default walk not repeated. A cutter of other inputs is refused."""
+    from coppernicus.engine import meshing
+    from coppernicus.engine.si import extract as X
+    if "rust" not in meshing.available():
+        pytest.skip("the rust mesher (coppermesh) is not built")
+    board = make()
+    g = net_graph(board, "SIG")
+    path = g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id)
+    stackup = syn.si_materials()
+    walks = []
+    real = sec._channel_sections
+
+    def counted(*a, **k):
+        walks.append(1)
+        return real(*a, **k)
+
+    def run(folder, cutter=None):
+        walks.clear()
+        got = X.extract_channel(board, g, path, REFS, stackup, window_mm=window, cutter=cutter,
+                                cache=X.ExtractionCache(tmp_path / folder))
+        return got, len(walks)
+    sec._channel_sections = counted
+    try:
+        own, n_own = run("own")
+        walks.clear()
+        cutter = sec.PathCutter(board, g, path, REFS, stackup)
+        cutter.sections(window)                                    # as the service's estimate does
+        n_estimate = len(walks)
+        given, n_given = run("given", cutter)
+    finally:
+        sec._channel_sections = real
+    assert _doc(given) == _doc(own)
+    assert n_estimate >= 1 and n_estimate + n_given == n_own            # the estimate's walks not repeated
+    with pytest.raises(ValueError, match="cutter"):
+        X.extract_channel(board, g, path, list(REFS), stackup, window_mm=window, cutter=cutter,
+                          cache=X.ExtractionCache(tmp_path / "other"))

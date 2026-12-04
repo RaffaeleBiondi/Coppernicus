@@ -90,7 +90,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import coppernicus
 from coppernicus import signal_integrity as SI
-from coppernicus.engine import EngineError
+from coppernicus.engine import Cancelled, EngineError
 from coppernicus.engine.meshing import session as meshing
 from coppernicus.engine.si import channel as CH
 from coppernicus.engine.si import xsection
@@ -102,7 +102,7 @@ from coppernicus.engine.si.extract import (
     default_cache,
     extract_channel,
 )
-from coppernicus.engine.si.sections import channel_sections
+from coppernicus.engine.si.sections import PathCutter
 from coppernicus.engine.si.stackup import (
     DielectricOverride,
     MaterialOverrides,
@@ -848,12 +848,20 @@ def _load(project_path, channels: Optional[Sequence[str]], session: Session, *, 
 
 
 def _estimate(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings, window_mm, cache,
-              max_workers: int) -> Dict[str, Any]:
+              max_workers: int, *, cancelled: Cancel = None,
+              cutters: Optional[Dict[int, PathCutter]] = None) -> Dict[str, Any]:
+    """The channel's extraction estimate (module docstring "estimate"). Each leg's sections at the
+    window are walked by a PathCutter (``channel_sections`` there, the same result); ``cutters``
+    (optional) receives them by leg index, for the extraction to reuse (one walk fewer per leg).
+    ``cancelled()`` is asked inside the walks (the engine's Cancelled)."""
     keys = set()
     for leg in plan.legs:
         if leg.path.track_length_mm <= EPS_MM:
             continue
-        cs = channel_sections(board, leg.graph, leg.path, plan.references, stackup, window_mm=window_mm)
+        cutter = PathCutter(board, leg.graph, leg.path, plan.references, stackup, cancelled=cancelled)
+        cs = cutter.sections(window_mm)
+        if cutters is not None:
+            cutters[leg.index] = cutter
         keys |= {cache_key(c, settings) for c in cs.cuts.values()}
     cached = sum(1 for k in keys if cache.get(k) is not None)
     todo = len(keys) - cached
@@ -970,7 +978,12 @@ def _discontinuity(d) -> SiDiscontinuity:
 
 def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings, window_mm, cache,
              workers: int, estimate: Dict[str, Any], progress: Progress, cancelled: Cancel, *,
-             t_r_s: Optional[float] = None, waveform_error_pct_of_swing: float = 1.0) -> SiChannelResult:
+             t_r_s: Optional[float] = None, waveform_error_pct_of_swing: float = 1.0,
+             cutters: Optional[Dict[int, PathCutter]] = None) -> SiChannelResult:
+    """The channel's extraction, leg by leg. ``cutters``: the estimate's PathCutter per leg index
+    (:func:`_estimate`), each taken out as its leg is extracted (its memory freed with the leg's);
+    a leg without one walks its own. ``cancelled()`` is asked between legs and, by the engine,
+    inside each leg's extraction (the engine's Cancelled)."""
     legs: List[SiLeg] = []
     assumptions: List[str] = []
     warnings = list(plan.warnings)
@@ -990,7 +1003,8 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
                      f"({leg.path.track_length_mm:.4g} mm)")
         ext = extract_channel(board, leg.graph, leg.path, plan.references, stackup, window_mm=window_mm,
                               settings=settings, cache=cache, workers=workers, t_r_s=t_r_s,
-                              waveform_error_pct_of_swing=waveform_error_pct_of_swing)
+                              waveform_error_pct_of_swing=waveform_error_pct_of_swing, cancelled=cancelled,
+                              cutter=None if cutters is None else cutters.pop(leg.index, None))
         t0 = time.perf_counter()
         disc = channel_discontinuities(board, leg.graph, ext.sections, stackup)
         timing["discontinuities_s"] = timing.get("discontinuities_s", 0.0) + time.perf_counter() - t0
@@ -1030,7 +1044,9 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     Every channel is checked before anything is solved; a blocked channel is not extracted and
     blocks only itself, and so does one whose extraction fails in the engine (module docstring).
     ``said(channel, estimate)`` hears each channel's cost before it is solved; ``progress(text)``
-    each leg; ``cancelled()`` is asked between legs. ``t_r_s``: the edge's 0-100 % time for the
+    each leg; ``cancelled()`` is asked between legs and inside each leg's walks, cut batches and
+    solves (a cancel there is the call's ``cancelled`` error, never a blocked channel). ``t_r_s``: the
+    edge's 0-100 % time for the
     extractor's electrically-short rule (M2 gives the driver's; None in M1)."""
     t0 = time.perf_counter()
     session = session or Session()
@@ -1045,14 +1061,19 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
         for plan in plans:                 # an engine error is that channel's (it blocks only itself)
             _check_cancel(cancelled, f"SI extraction of {plan.name}")
             try:
-                est = _estimate(board, plan, stackup, settings, window_mm, cache, n)
+                cutters: Dict[int, PathCutter] = {}         # the estimate's walks, reused by the extraction
+                est = _estimate(board, plan, stackup, settings, window_mm, cache, n, cancelled=cancelled,
+                                cutters=cutters)
                 if said is not None:
                     said(plan.name, est)
                 results.append(_extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est,
                                         progress, cancelled, t_r_s=t_r_s,
-                                        waveform_error_pct_of_swing=proj.si.options.waveform_error_pct_of_swing))
+                                        waveform_error_pct_of_swing=proj.si.options.waveform_error_pct_of_swing,
+                                        cutters=cutters))
             except meshing.MesherUnavailable as e:
                 raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
+            except Cancelled:                  # a RuntimeError: the call's, never this channel's failure
+                raise ServiceError(E.CANCELLED, f"SI extraction of {plan.name} cancelled") from None
             except (EngineError, ValueError, RuntimeError) as e:
                 blocked.append(_failed(plan.name, e))
     if not results:
@@ -1393,12 +1414,14 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
     pct = float(opts.waveform_error_pct_of_swing)
     what = f"SI solve of {plan.name}"
     _check_cancel(cancelled, what)
-    est = _estimate(board, plan, stackup, settings, window_mm, cache, workers)
+    cutters: Dict[int, PathCutter] = {}                 # the estimate's walks, reused by the extraction
+    est = _estimate(board, plan, stackup, settings, window_mm, cache, workers, cancelled=cancelled,
+                    cutters=cutters)
     if said is not None:                   # before the extraction runs (review S M2)
         said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
                          "text": f"{plan.name}: extraction {est['text']}"})
     extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
-                          cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct)
+                          cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters)
     _check_cancel(cancelled, what)
     if progress is not None:
         progress(f"{plan.name}: building the circuit")
@@ -1608,7 +1631,8 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
     Task 3.6's: refused until then. ``said(channel, estimate)`` hears each channel's extraction estimate
     before its extraction (``stage`` "extraction") and its transient estimate once it is built (``stage``
     "transient"); ``progress(text)`` hears each stage and the transient's whole percents, ``cancelled()``
-    is asked between the stages, between legs and inside the runs."""
+    is asked between the stages, between legs, inside each leg's extraction (its walks, cut batches and
+    solves) and inside the runs: a cancel is the call's ``cancelled`` error, never a blocked channel."""
     t0 = time.perf_counter()
     if sweep is not None:
         raise ServiceError(E.INVALID_INPUT, "sweep is not available yet (Task 3.6, the sweeps of D9)",
@@ -1631,6 +1655,8 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
                 blocked.append(_blocked(plan.name, [(b.code, b.text)]))
             except meshing.MesherUnavailable as e:
                 raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
+            except Cancelled:                  # a RuntimeError: the call's, never this channel's failure
+                raise ServiceError(E.CANCELLED, f"SI solve of {plan.name} cancelled") from None
             except (EngineError, ValueError, RuntimeError) as e:
                 blocked.append(_failed(plan.name, e))
         if not ready:

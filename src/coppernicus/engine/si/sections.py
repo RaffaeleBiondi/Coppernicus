@@ -2268,6 +2268,13 @@ class PathCutter:
         """The sections at the default window (:func:`channel_sections` with no window given)."""
         return self._default
 
+    def made_from(self, board, graph: NetGraph, path: Path, reference_nets: ReferenceNets,
+                  stackup: SiStackup) -> bool:
+        """Whether this cutter was made from these very inputs (the same objects: no comparison of
+        their contents), so that its walks and cuts are theirs."""
+        return (self._board is board and self._graph is graph and self._path is path
+                and self._reference_input is reference_nets and self._stackup is stackup)
+
     def sections(self, window_mm: Optional[float] = None) -> ChannelSections:
         """:func:`channel_sections` of the path at ``window_mm`` (None: the default), kept per window;
         the walk shared with a window that gives every piece the same window (class docstring)."""

@@ -1600,7 +1600,7 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
                     settings: Optional[ExtractorSettings] = None, cache: Optional[ExtractionCache] = None,
                     workers: int = 1, t_r_s: Optional[float] = None,
                     waveform_error_pct_of_swing: float = DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING,
-                    cancelled: Cancel = None) -> ChannelExtraction:
+                    cancelled: Cancel = None, cutter: Optional[PathCutter] = None) -> ChannelExtraction:
     """The line constants of ``path`` (its sections by Task 1.4, inputs as :func:`channel_sections`):
     per section the coupling window grown per spec A9, non-uniform pieces split to the error target,
     every distinct cut extracted once with error control, through ``cache`` (None: the default cache);
@@ -1611,8 +1611,14 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
     ε (% of the swing). ``cancelled()`` (optional) is asked inside every section walk (before each
     piece and cut batch), before each window-growth round and cut batch, before each cut solved in
     this process and before each result taken from the pool: True raises
-    :class:`~coppernicus.engine.solve.Cancelled` there (within one walk or one cut batch). See the
+    :class:`~coppernicus.engine.solve.Cancelled` there (within one walk or one cut batch). ``cutter``
+    (optional): a :class:`~coppernicus.engine.si.sections.PathCutter` of these very board, graph, path,
+    reference nets and stackup (the same objects), e.g. the one an estimate walked: its walks and cuts
+    are reused (the results are the same, bit for bit); its walks ask its own ``cancelled``. See the
     module docstring for every rule."""
+    if cutter is not None and not cutter.made_from(board, graph, path, reference_nets, stackup):
+        raise ValueError("cutter is a PathCutter of another board, net graph, path, reference nets or "
+                         "stackup: give the one made from these (the same objects)")
     if not (isinstance(workers, int) and workers >= 1):
         raise ValueError(f"workers must be an int >= 1, not {workers!r}")
     if t_r_s is not None and not (math.isfinite(t_r_s) and t_r_s > 0):
@@ -1623,7 +1629,7 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
     runner = _Runner(workers, cancelled)
     try:
         return _extract_channel(board, graph, path, reference_nets, stackup, window_mm, settings, cache,
-                                runner, t_r_s, waveform_error_pct_of_swing)
+                                runner, t_r_s, waveform_error_pct_of_swing, cutter)
     finally:
         runner.close()
 
@@ -1631,14 +1637,16 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
 def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: NetPath,
                      reference_nets: ReferenceNets, stackup: SiStackup, window_mm: Optional[float],
                      settings: Optional[ExtractorSettings], cache: Optional[ExtractionCache], runner: _Runner,
-                     t_r_s: Optional[float], waveform_error_pct_of_swing: float) -> ChannelExtraction:
+                     t_r_s: Optional[float], waveform_error_pct_of_swing: float,
+                     cutter: Optional[PathCutter] = None) -> ChannelExtraction:
     """:func:`extract_channel` past its argument checks."""
     t0 = time.perf_counter()
     workers = runner.workers
     settings = ExtractorSettings() if settings is None else settings
     cache = default_cache() if cache is None else cache
     before = dict(cache.stats)
-    cutter = PathCutter(board, graph, path, reference_nets, stackup, cancelled=runner.cancelled)
+    if cutter is None:
+        cutter = PathCutter(board, graph, path, reference_nets, stackup, cancelled=runner.cancelled)
     base = cutter.sections(window_mm)
     t_sections = time.perf_counter()
     counts = {"probes": 0, "probes_parallel": 0}
