@@ -21,6 +21,10 @@ only (task 0.4a's parser); the truth's closed forms are used only to judge it.
   waveform into the [Ramp] load disagrees with its [Ramp] beyond the tolerance, measured from the
   tables alone, it still passes (a) and the driver warns; counts pass / file inconsistent / fail
   only are printed, fail must be 0.
+* Gate (c) through the production path (Task 3.3, private, same skip): the same models' driver built by
+  the IBIS production path's seam (``service.si._ibis_end``: the pad assembled from its component,
+  Task 3.2, then ``driver_model``) from the file's bytes indexed in memory (never imported into a
+  library, never copied), passes the same gates (a) and (b)(1); counts only, fail must be 0.
 * Gate (d), C_comp under trapezoidal integration: the waveform at h and h/2 differs by <= 1 % of
   the swing; the integrator shows no sustained step-to-step sign alternation of the C_comp current
   after the backward-Euler steps, and what alternates with the extracted Ku/Kd (the forcing's) moves
@@ -193,10 +197,11 @@ def crossing_time(t, v, level, rising):
     return t[k - 1] + (t[k] - t[k - 1]) * (-s[k - 1]) / (s[k] - s[k - 1])
 
 
-def simulated_ramp(model, corner, edge, h=1e-12, stop=4e-9, **kw):
+def simulated_ramp(model, corner, edge, h=1e-12, stop=4e-9, driver=None, **kw):
     """(dV/dt simulated into the [Ramp] load, the file's dV/dt, the file's 20-80 % time, the
-    driver, the simulated (t20, t80) in s)."""
-    driver = ibis_driver("U1", "pad", model, corner, [(0.0, edge)], **kw)
+    driver, the simulated (t20, t80) in s). ``driver``: the element to simulate (Task 3.3's production
+    path gives its own); None: ``ibis_driver`` of ``model`` with ``kw``."""
+    driver = driver if driver is not None else ibis_driver("U1", "pad", model, corner, [(0.0, edge)], **kw)
     r_load = model.ramp.r_load_ohm if model.ramp.r_load_ohm is not None else 50.0
     res = run([driver.subcircuit, ramp_load("RL", "pad", driver.model.buffer, edge, r_load)], h, stop)
     v = res.node_voltages_v["pad"]
@@ -567,12 +572,15 @@ def own_ramp_reading(model, edge, corner, power_v):
     return None
 
 
-def _private_model_gates(model, counts) -> str:
-    """"pass", "file_inconsistent" or "fail" for one model (counts updated; nothing else leaves)."""
+def _private_model_gates(model, counts, driver_of=None) -> str:
+    """"pass", "file_inconsistent" or "fail" for one model (counts updated; nothing else leaves).
+    ``driver_of(corner, edge)``: the driver element under test (Task 3.3: the production path's); None:
+    ``ibis_driver`` of ``model``."""
     a_ok, b_ok, inconsistent = True, True, False
     for corner in it.CORNERS:
         for edge in it.EDGES:
-            driver = ibis_driver("U1", "pad", model, corner, [(0.0, edge)])
+            driver = (ibis_driver("U1", "pad", model, corner, [(0.0, edge)]) if driver_of is None
+                      else driver_of(corner, edge))
             counts["reduced"] += driver.reduced_accuracy
             for w in waveforms_of(model, edge):
                 if np.isnan(getattr(w, COL[corner])).all():
@@ -598,7 +606,8 @@ def _private_model_gates(model, counts) -> str:
                 continue
             h = min(float(np.diff(w.time_s).min()) for w in waveforms_of(model, edge)) / 5.0
             stop = max(float(w.time_s[-1]) for w in waveforms_of(model, edge)) * 1.3
-            sim, file_rate, t2080, drv_b, crossings = simulated_ramp(model, corner, edge, h=h, stop=stop)
+            sim, file_rate, t2080, drv_b, crossings = simulated_ramp(
+                model, corner, edge, h=h, stop=stop, driver=None if driver_of is None else driver)
             tol = ramp_tolerance(bracketing_step_s(model, edge, corner, drv_b, crossings), t2080)
             ok = abs(sim - file_rate) / file_rate <= tol
             counts["b_pass" if ok else "b_fail"] += 1
@@ -606,6 +615,95 @@ def _private_model_gates(model, counts) -> str:
     if not (a_ok and b_ok):
         return "fail"
     return "file_inconsistent" if inconsistent else "pass"
+
+
+def test_gate_c_private_lvcmos33_models_through_the_production_path():
+    """Task 3.3 gate 4: every LVCMOS33 model of the user's vendor files passes the 0.4b PoC gates
+    (a) and (b)(1) (or is "file inconsistent", as gate (c) rules) with the driver the IBIS production
+    path builds: the file's bytes indexed in memory, as the service parses the bytes the library
+    verified (the files are never imported into a library or copied), the model's pad assembled from
+    its component by the service's seam ``_ibis_end`` (Task 3.2's assembly, then ``driver_model``) at
+    each corner. The pad: a [Pin] row naming the model (directly or through a [Model Selector]), else
+    the component's first buffer row, the model named as the project's buffer. Confidential: counts
+    only; an exception (or an assembly that blocks) is a failure without its message."""
+    if not os.environ.get("COPPERNICUS_PRIVATE_IBIS"):
+        pytest.skip("COPPERNICUS_PRIVATE_IBIS is not set")
+    counts = _private_production_counts(os.environ["COPPERNICUS_PRIVATE_IBIS"])   # counts only here
+    print(f"\nproduction path: {counts['models']} LVCMOS33 models: {counts['pass']} pass, "
+          f"{counts['file_inconsistent']} file inconsistent, {counts['fail']} fail; gate (a) "
+          f"{counts['a_pass']} passed, {counts['a_fail']} failed; gate (b)(1) {counts['b_pass']} passed, "
+          f"{counts['b_fail']} failed, {counts['b_file_inconsistent']} not judged (file inconsistent), "
+          f"{counts['b_disagree']} where the two readings disagree (failures); {counts['blocked']} blocked "
+          f"by the assembly; {counts['errors']} errors; {counts['reduced']} reduced-accuracy drivers; "
+          f"{counts['unsupported']} unsupported (failures)")
+    assert counts["models"] > 0
+    assert counts["fail"] == 0
+
+
+def _production_pad(index, name: str):
+    """(component, pad) whose [Pin] row names model ``name`` (directly or through a selector), else the
+    first component's first buffer row; None when the file has none."""
+    from coppernicus.engine.si.ibis.assembly import NOT_BUFFERS
+    sels = {s: [e.model_name for e in sel.entries] for s, sel in index.model_selectors.items()}
+    for comp in index.components:
+        for row in comp.pins:
+            if row.model_name == name or name in sels.get(row.model_name, ()):
+                return comp.name, row.pin_name
+    for comp in index.components:
+        for row in comp.pins:
+            if row.model_name.upper() not in NOT_BUFFERS:
+                return comp.name, row.pin_name
+    return None
+
+
+def _private_production_counts(folder: str) -> dict:
+    """The production-path gate over the folder: as :func:`_private_counts` (names and paths stay in
+    this frame), each model's driver from ``service.si._ibis_end``."""
+    import types
+
+    from coppernicus.engine.si.ibis import index_ibis_text
+    from coppernicus.engine.si.ibis.assembly import AssemblyCache
+    from coppernicus.service import si as service
+    counts = {"models": 0, "pass": 0, "file_inconsistent": 0, "fail": 0, "a_pass": 0, "a_fail": 0,
+              "b_pass": 0, "b_fail": 0, "b_file_inconsistent": 0, "b_disagree": 0, "errors": 0, "reduced": 0,
+              "unsupported": 0, "blocked": 0}
+    for path in sorted(Path(folder).rglob("*")):
+        if path.suffix.lower() != ".ibs":
+            continue
+        try:
+            index = index_ibis_text(path.read_bytes(), path.name)      # in memory, never stored
+            refs = [(n, ref) for n, ref in index.models.items() if "LVCMOS33" in n.upper()]
+            names = [n for n, ref in refs if not ref.unsupported_reasons]
+            counts["unsupported"] += len(refs) - len(names)
+            counts["fail"] += len(refs) - len(names)
+        except Exception:                                           # noqa: BLE001 (confidential)
+            counts["errors"] += 1
+            counts["fail"] += 1
+            continue
+        for name in names:
+            counts["models"] += 1
+            try:
+                comp, pad = _production_pad(index, name)
+                entry = types.SimpleNamespace(component=comp, package_model="")   # the si.models entry's
+                files = service._IbisFiles("private", entry, index, (), AssemblyCache())
+                ends = {c: service._ibis_end(files, f"U1.{pad}", name, c, role="driver") for c in it.CORNERS}
+            except service._IbisProblem:
+                counts["blocked"] += 1
+                counts["fail"] += 1
+                continue
+            except Exception:                                       # noqa: BLE001 (confidential)
+                counts["errors"] += 1
+                counts["fail"] += 1
+                continue
+            try:
+                verdict = _private_model_gates(
+                    ends["typ"].assembled.model, counts,
+                    driver_of=lambda c, e, ends=ends: ends[c].driver.element("U1", "pad", [(0.0, e)]))
+            except Exception:                                       # noqa: BLE001 (confidential)
+                counts["errors"] += 1
+                verdict = "fail"
+            counts[verdict] += 1
+    return counts
 
 
 # --------------------------------------------------------------------------------------- gate (d)

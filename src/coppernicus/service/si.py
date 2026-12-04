@@ -166,9 +166,14 @@ HINTS = {
     E.SOLVE_FAILED: ("check the channel's copper, stackup and reference nets (`coppernicus si propose BOARD "
                      "--driver REF.PIN` shows them)"),
     E.SOLVE_TOO_LARGE: TOO_LARGE_HINT,
+    E.SI_IBIS_INVALID: ("check the channel's si.models entry, its component and package model and the buffer "
+                        "names against the file (`coppernicus si ibis inspect FILE` lists them), or choose "
+                        "another buffer; nothing is replaced silently"),
+    E.SI_IBIS_NOT_IN_LIBRARY: ("import the model's file into the IBIS library this solve uses (`coppernicus "
+                               "si ibis import FILE.ibs`, its .pkg comes with it), then solve again"),
 }
 PRIORITY = (E.SI_CHANNEL_INVALID, E.SI_CHANNEL_BLOCKED, E.SI_NOT_CONFIRMED, E.SI_VALUE_CHANGED,
-            E.SOLVE_FAILED, E.SOLVE_TOO_LARGE)
+            E.SOLVE_FAILED, E.SOLVE_TOO_LARGE, E.SI_IBIS_INVALID, E.SI_IBIS_NOT_IN_LIBRARY)
 
 ASSUMPTIONS = (
     "Reference nets: only the channel's confirmed entries (A9); a net confirmed on any layer is reference "
@@ -789,6 +794,7 @@ def _failed(name: str, e: Exception) -> Dict[str, Any]:
 
 
 OWN_TEXT = (E.SOLVE_FAILED, E.SOLVE_TOO_LARGE)       # entries whose message names the channel already
+OWN_HINT = (E.SOLVE_TOO_LARGE, E.SI_IBIS_INVALID, E.SI_IBIS_NOT_IN_LIBRARY)   # entries with their own hint
 
 
 def _none_left(path: Path, entries: Sequence[Dict[str, Any]], verb: str = "extracted") -> ServiceError:
@@ -798,7 +804,7 @@ def _none_left(path: Path, entries: Sequence[Dict[str, Any]], verb: str = "extra
     codes = {b["code"] for b in entries}
     text = " ".join(f"{b['message'] if b['code'] in OWN_TEXT else b['name'] + ': ' + b['message']}."
                     for b in entries)
-    own = {b["code"]: b["hint"] for b in entries if b["code"] == E.SOLVE_TOO_LARGE}   # it says which limit
+    own = {b["code"]: b["hint"] for b in entries if b["code"] in OWN_HINT}   # it says which limit or file
     return ServiceError(next(c for c in PRIORITY if c in codes),
                         f"{path.name}: SI channel(s) not {verb}. {text}",
                         " Also: ".join(own.get(c, HINTS[c]) for c in PRIORITY if c in codes))
@@ -1254,9 +1260,9 @@ SOLVE_ASSUMPTIONS = (
     "target not reached', never silently) and the memory cap; without it each pair may use half of this "
     "machine's memory (the engine's default). A channel that exceeds the budget while it runs is that "
     "channel's error; the channels already solved are kept and written.",
-    "Simple models: one corner, nominal. IBIS models are simulated from Task 3.3: until then a channel "
-    "naming "
-    "one is refused (si_channel_invalid).",
+    "Simple models: one corner, nominal. A channel with an IBIS end (si.models, resolved in the IBIS "
+    "library): the driver's corners, typ, min and max by default (D9); its own assumptions are listed with "
+    "it (Task 3.3).",
     "Unmodelled loss (Task 2.8): the conductor loss above DC and the dielectric loss at the stimulus knee "
     "are "
     "estimated per line segment from its extraction (or from its section's own extraction when the cut's is "
@@ -1296,6 +1302,10 @@ class _Ready:
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     arrival_s: Dict[str, float] = field(default_factory=dict)
+    overshoot: Dict[str, Any] = field(default_factory=dict)      # Task 3.3: receiver pin -> its S_overshoot
+    views: Dict[str, "_Ready"] = field(default_factory=dict)     # Task 3.3: corner -> that corner's _Ready
+    order: List[str] = field(default_factory=list)               # Task 3.3: the corners' run order (rule D)
+    ibis: Optional[Dict[str, Any]] = None                        # Task 3.3: the ends' model document
 
 
 def _cannot_simulate(ch: SiChannel, project: Project) -> List[str]:
@@ -1304,21 +1314,12 @@ def _cannot_simulate(ch: SiChannel, project: Project) -> List[str]:
     if ch.stimulus is None:
         out.append("no stimulus (si: channels: stimulus: {kind: step, delay_s, stop_s}, or pulse, clock, "
                    "sequence, pwl, prbs)")
-    d = ch.driver
-    if d is not None and d.model:
-        out.append(f"driver {d.pin} names the IBIS model {d.model}: IBIS models are simulated from Task 3.3 "
-                   "(the "
-                   "IBIS production path); give it a simple model (driver: simple: {r_out_ohm, v_high_v, "
-                   "edge_10_90_s}) for now")
-    elif d is not None and d.simple is None:
+    d = ch.driver                          # an IBIS model (model + buffer) is resolved by _prepare_ibis
+    if d is not None and not d.model and d.simple is None:
         out.append(f"driver {d.pin} has no driver model (driver: simple: "
                    "{r_out_ohm, v_high_v, edge_10_90_s})")
     for r in ch.receivers:
-        if r.model:
-            out.append(f"receiver {r.pin} names the IBIS model {r.model}: IBIS models are simulated from "
-                       "Task 3.3; "
-                       "give it a simple model (simple: {c_in_f}) for now")
-        elif r.c_in_f is None:
+        if not r.model and r.c_in_f is None:
             out.append(f"receiver {r.pin} has no receiver model (simple: {{c_in_f}}, 0 for an open input)")
     return out
 
@@ -1386,6 +1387,8 @@ def _section_doc(s) -> Dict[str, Any]:
 def _model_doc(r: _Ready) -> Dict[str, Any]:
     """The built circuit's own elements (BuiltChannel): what the closed-form checks and a reader need."""
     from coppernicus.engine.si import solve as so
+    if r.ibis is not None:                 # Task 3.3: the ends per corner
+        return _ibis_model_doc(r)
     b, ch = r.built, r.channel
     d = ch.driver.simple
     return {
@@ -1418,6 +1421,9 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
     why = _cannot_simulate(ch, project)
     if why:
         raise _Blocked(E.SI_CHANNEL_INVALID, "cannot be simulated: " + "; ".join(why))
+    if _uses_ibis(ch):                     # Task 3.3: the IBIS production path
+        return _prepare_ibis(board, project, plan, stackup, settings, window_mm, cache, workers, progress,
+                             cancelled, said)
     opts = project.si.options
     d = ch.driver.simple
     try:
@@ -1542,9 +1548,11 @@ def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[A
     for pin, node in built.probes.items():
         v = res.node_voltages_v[node]
         th = r.thresholds.get(pin) if roles.get(pin) == "receiver" else None
+        ol = r.overshoot.get(pin) if roles.get(pin) == "receiver" else None    # Task 3.3: [Model Spec]
         ms = [M.measure_edge(t, v, e, v_low_v=r.v_low_v, v_high_v=r.v_high_v,
                              vinl_v=None if th is None else th.vinl_v,
-                             vinh_v=None if th is None else th.vinh_v, settle_band_v=band)
+                             vinh_v=None if th is None else th.vinh_v, settle_band_v=band,
+                             limit_levels_v=V.overshoot_levels(ol) or None)
               for e in windows[pin]]
         measured[pin] = ms
         probes[pin] = {"node": node, "role": roles.get(pin, "observe"),
@@ -1557,7 +1565,8 @@ def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[A
         th = r.thresholds.get(pin)
         v_rx = res.node_voltages_v[built.probes[pin]]
         for k, (e, m) in enumerate(zip(windows[ch.driver.pin], measured[pin])):
-            entries += V.judge_edge(m, probe=pin, edge_index=k, thresholds=th, limits=limits)
+            entries += V.judge_edge(m, probe=pin, edge_index=k, thresholds=th, limits=limits,
+                                    overshoot_limits=r.overshoot.get(pin))
             dm = M.pad_to_pad_delay(t, v_drv, v_rx, e, v_low_v=r.v_low_v, v_high_v=r.v_high_v,
                                     vinl_v=None if th is None else th.vinl_v,
                                     vinh_v=None if th is None else th.vinh_v, to_edge=m.edge)
@@ -1598,7 +1607,6 @@ def _run(r: _Ready, confirm_large: bool, progress: Progress, cancelled: Cancel):
     measured and judged: ({corner: doc}, {corner: entries}, {corner: (times, {pin: volts})})."""
     from coppernicus.engine import Cancelled
     from coppernicus.engine.si import solve as so
-    swing = r.v_high_v - r.v_low_v
     pct = r.waveform_error_pct_of_swing
     tr_est = r.estimate["transient"]
     if confirm_large:                      # the confirmed estimate is the budget (review S I2)
@@ -1608,27 +1616,30 @@ def _run(r: _Ready, confirm_large: bool, progress: Progress, cancelled: Cancel):
         budget = so.RunBudget(max_steps=so.DEFAULT_MAX_STEPS, max_memory_bytes=None)
     docs, entries, waves = {}, {}, {}
     first = None
-    for corner in r.corners:
+    for corner in r.order or r.corners:    # Task 3.3: the shortest edge's corner first (rule D)
+        v = r.views.get(corner, r)         # that corner's circuit, stimulus and levels (Task 3.3)
+        swing = v.v_high_v - v.v_low_v
         if progress is not None:
             progress(f"{r.plan.name}: transient, corner {corner}")
         try:
             kw = dict(swing_v=swing, waveform_error_pct_of_swing=pct, budget=budget, cancel=cancelled,
                       progress=_percent(progress, f"{r.plan.name}: transient, corner {corner}"))
             if first is None:
-                acc = so.accept_transient(r.built.circuit, r.start.h0_s, r.window_stop_s, **kw)
+                acc = so.accept_transient(v.built.circuit, v.start.h0_s, v.window_stop_s, **kw)
                 first = acc
             else:
-                acc = so.reuse_transient(r.built.circuit, first, r.start.h0_s, r.window_stop_s, **kw)
+                acc = so.reuse_transient(v.built.circuit, first, v.start.h0_s, v.window_stop_s, **kw)
         except Cancelled:
             raise ServiceError(E.CANCELLED, f"SI solve of {r.plan.name} cancelled") from None
         except so.BudgetExceeded as e:
             raise ServiceError(E.SOLVE_TOO_LARGE, f"{r.plan.name}, corner {corner}: {e}",
                                TOO_LARGE_CONFIRMED_HINT if confirm_large else TOO_LARGE_HINT) from None
-        docs[corner], entries[corner] = _measure_corner(r, acc, corner)
+        docs[corner], entries[corner] = _measure_corner(v, acc, corner)
         waves[corner] = SiCornerWaves(corner, acc.step_s, acc.result.times_s,
                                       {pin: acc.result.node_voltages_v[node]
-                                       for pin, node in r.built.probes.items()})
-    return docs, entries, list(waves.values())
+                                       for pin, node in v.built.probes.items()})
+    docs, entries = {c: docs[c] for c in r.corners}, {c: entries[c] for c in r.corners}   # declared order
+    return docs, entries, [waves[c] for c in r.corners]
 
 
 def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=None, *,
@@ -1671,14 +1682,14 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
                 ready.append(_prepare(board, proj, plan, stackup, settings, window_mm, cache, n, progress,
                                       cancelled, said))
             except _Blocked as b:
-                blocked.append(_blocked(plan.name, [(b.code, b.text)]))
+                blocked.append(_blocked_of(plan.name, b))
             except meshing.MesherUnavailable as e:
                 raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
             except Cancelled:                  # a RuntimeError: the call's, never this channel's failure
                 raise ServiceError(E.CANCELLED, f"SI solve of {plan.name} cancelled") from None
             except (EngineError, ValueError, RuntimeError) as e:
                 blocked.append(_failed(plan.name, e))
-        if not ready:
+        if not ready and not _all_held(blocked):
             raise _none_left(path, blocked, "solved")
         big = [r for r in ready if _too_large(r.estimate)]
         if big and not confirm_large:
@@ -1695,7 +1706,7 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
                 blocked.append({"name": r.plan.name, "code": e.code, "message": e.message, "hint": e.hint})
             except (EngineError, ValueError, RuntimeError) as e:
                 blocked.append(_failed(r.plan.name, e))
-    if not solved:
+    if not solved and not _all_held(blocked):
         raise _none_left(path, blocked, "solved")
     stem = safe_file_name(path.stem)
     bases, name_warn = _file_bases(stem, [c.name for c in proj.si.channels],
@@ -1777,6 +1788,535 @@ def _channel_solve_doc(r: _Ready, docs: Dict[str, Any], csv_path: Path, png: Pat
     }
 
 
+# --------------------------------------------------------------- the IBIS production path (Task 3.3)
+#
+# A channel whose driver or a receiver names an si.models entry (model + buffer) is prepared here
+# (_prepare hands it over): each entry is resolved in the user's IBIS library (D15,
+# ibis_library.resolve_project_models) and exactly the bytes read_verified checked are parsed; each end's
+# pad is assembled at each corner (Task 3.2's assemble_pin: [Pin], buffer, package, thresholds, against
+# every pad of the part's footprint) and built as Task 0.4b's driver element / ibis_receiver into Task
+# 2.1's builder. Anything the file or the project's names do not give blocks the channel (si_ibis_invalid,
+# never a silent fallback); a file not in the library leaves it not judged (si_ibis_not_in_library).
+
+IBIS_CORNERS = ("typ", "min", "max")    # D9: an IBIS channel's corners when its driver lists none
+
+IBIS_ASSUMPTIONS = (
+    "IBIS models (Task 3.3): each si.models entry is resolved in the IBIS library (D15) and exactly the "
+    "bytes checked against its sha256 are parsed; each end's pad is assembled from its component (Task "
+    "3.2: its [Pin] row, buffer, package and thresholds, the [Pin] layout checked against every pad of the "
+    "part's footprint) and built as Task 0.4b's driver or receiver element at each corner. A problem of the "
+    "file or of the project's names blocks the channel (si_ibis_invalid; nothing is replaced silently); a "
+    "file that is not in the library leaves it not judged (si_ibis_not_in_library).",
+    "IBIS corners (D9, IBIS 8.0 section 9): typ, min and max unless the driver lists its own; min is "
+    "slow/weak, max fast/strong. C_comp and the [Package] R, L, C are paired with the corner by magnitude: "
+    "the min corner takes the larger of the min and max columns, the max corner the smaller, typ the typ "
+    "column (each end's columns are in its model document); a [Pin] row's R/L/C or a package model, when "
+    "given, replace [Package] (IBIS 8.0 [Package Model] > [Pin] > [Package]).",
+    "IBIS edge time and swing per corner (Task 2.2): the driver's t_r is its [Ramp] shorter 20-80 % time of "
+    "the two edges at the corner / 0.6 (extract.ramp_time_0_100_s; a corner without [Ramp] takes its "
+    "full-swing V-T tables, solve.ibis_rise_0_100_s), the stimulus' edges 0-100 % ramps of that t_r, and the "
+    "swing its pull-up minus pull-down reference at the corner. The extraction and the builder's merge "
+    "decisions use the shortest t_r of the corners: one circuit topology for every corner.",
+    "IBIS time step (rule D): the accepted step is found once, on the corner with the shortest edge (run "
+    "first), and reused by the other corners, each with its own start step (a corner whose own start step "
+    "is below the accepted step is accepted anew, said in its warnings).",
+    "IBIS verdict sources (D8): a receiver's Vinh/Vinl ([Model Spec] over [Model]) and its [Model Spec] "
+    "S_overshoot/D_overshoot limits at each corner come from its model, each verdict citing the file, the "
+    "model and the keyword; without Vinh/Vinl the levels are not judged (the IBIS default 0.8/2.0 V is not "
+    "manufacturer data) unless the receiver sets thresholds or a JESD8 preset, which replace the model's "
+    "(noted).",
+    "IBIS and simple ends together: a simple end is the same at every corner of the channel (an IBIS "
+    "driver's corners, or typ, min and max under a simple driver); a channel of simple ends only runs the "
+    "one corner nominal.",
+)
+
+
+class _IbisProblem(_Blocked):
+    """A channel the IBIS production path cannot solve: its code (si_ibis_invalid blocks it,
+    si_ibis_not_in_library leaves it not judged), the text and the hint of the problem itself."""
+
+    def __init__(self, code: str, text: str, hint: str = ""):
+        super().__init__(code, text)
+        self.hint = hint
+
+
+@dataclass
+class _IbisFiles:
+    """An si.models entry resolved: the .ibs index (exactly the bytes the library verified, cited by
+    its library name), the indexes of the .pkg it names, the warnings of the library folder; one
+    AssemblyCache for its pins (a model parsed once)."""
+    name: str
+    model: Any                             # project.SiModel
+    index: Any
+    package_indexes: Tuple[Any, ...] = ()
+    cache: Any = None
+    warnings: Tuple[str, ...] = ()
+
+    @property
+    def file(self) -> str:
+        return self.index.file
+
+
+@dataclass
+class _IbisEnd:
+    """One end's IBIS model at one corner: the assembled pin (Task 3.2) and, for the driver, its driver
+    model (Task 0.4b's ``driver_model``: the buffer and the Ku/Kd of both edges)."""
+    pin: str
+    role: str
+    corner: str
+    files: _IbisFiles
+    assembled: Any
+    driver: Any = None
+
+    @property
+    def buffer(self):
+        return self.driver.buffer if self.driver is not None else self.assembled.buffer
+
+
+def _uses_ibis(ch: SiChannel) -> bool:
+    return bool((ch.driver is not None and ch.driver.model) or any(r.model for r in ch.receivers))
+
+
+def _blocked_of(name: str, b: _Blocked) -> Dict[str, Any]:
+    """The entry of a channel ``b`` stops (:func:`_blocked`'s), an IBIS problem's with its own hint and,
+    for a file not in the library, verdict not_judged (Task 3.3)."""
+    if not isinstance(b, _IbisProblem):
+        return _blocked(name, [(b.code, b.text)])
+    entry = {"name": name, "code": b.code, "message": f"not solved: {b.text}",
+             "hint": b.hint or HINTS[b.code]}
+    if b.code == E.SI_IBIS_NOT_IN_LIBRARY:
+        entry["verdict"] = SI.NOT_JUDGED
+    return entry
+
+
+def _all_held(entries: Sequence[Dict[str, Any]]) -> bool:
+    """Every entry is a channel left not judged (no channel failed or was blocked): a document, not an
+    error, even when no channel was solved."""
+    return bool(entries) and all(b.get("verdict") == SI.NOT_JUDGED for b in entries)
+
+
+def _library_problem(name: str, model, e, project_dir) -> _IbisProblem:
+    """An IbisLibraryError of si model ``name`` as the channel's problem: a referenced file absent from
+    the library (not there, or only with another sha256) leaves the channel not judged with the import
+    hint; anything else (changed since it was imported, unreadable, a folder refused) blocks it."""
+    from coppernicus import ibis_library as LIB
+    from coppernicus.project import IbisLibraryError
+    refs = [model.ibis] + ([model.package_pkg] if model.package_pkg is not None else [])
+    try:
+        folder = LIB.library_folder(project_dir=project_dir).path
+        absent = [r for r in refs if not LIB.ibis_library_file(folder, r).is_file()]
+    except (IbisLibraryError, OSError):
+        absent = []
+    if not absent:
+        return _IbisProblem(E.SI_IBIS_INVALID, e.message, e.hint)
+    return _IbisProblem(E.SI_IBIS_NOT_IN_LIBRARY, f"{e.message}: the channel is not judged",
+                        f"{e.hint}: `coppernicus si ibis import FILE` with the path of your copy of "
+                        f"{absent[0].library} (a .ibs brings the .pkg its [Package Model] names), into the "
+                        "library this solve uses (COPPERNICUS_IBIS_LIBRARY or `coppernicus si ibis library` "
+                        "chooses it), then solve again")
+
+
+def _ibis_files(project: Project, names: Sequence[str], *, project_dir=None) -> Dict[str, _IbisFiles]:
+    """The si.models entries ``names`` resolved in the user's IBIS library (module section above): raises
+    :class:`_IbisProblem`."""
+    from coppernicus import ibis_library as LIB
+    from coppernicus.engine.si.ibis import IbisParseError, index_ibis_text
+    from coppernicus.engine.si.ibis.assembly import AssemblyCache
+    from coppernicus.project import IbisLibraryError
+    if project_dir is None and project.path is not None:   # the folder checks of resolve and of a problem
+        project_dir = Path(project.path).parent
+    out: Dict[str, _IbisFiles] = {}
+    for name in dict.fromkeys(names):
+        m = project.si.model(name)
+        refs = [m.ibis] + ([m.package_pkg] if m.package_pkg is not None else [])
+        try:
+            folder = LIB.resolve_project_models(project, [name], project_dir=project_dir).library
+            data = [LIB.read_verified(ref, folder.path, owner=f"si model {name}") for ref in refs]
+        except IbisLibraryError as e:
+            raise _library_problem(name, m, e, project_dir) from None
+        indexes = []
+        for ref, d in zip(refs, data):
+            try:
+                indexes.append(index_ibis_text(d, ref.library))
+            except IbisParseError as e:
+                raise _IbisProblem(E.SI_IBIS_INVALID, f"si model {name}: {ref.library} in the IBIS library "
+                                   f"is not a valid IBIS file: {e}",
+                                   "fix the file or ask its vendor for a valid one, then import it "
+                                   "again") from None
+        out[name] = _IbisFiles(name, m, indexes[0], tuple(indexes[1:]), AssemblyCache(),
+                               tuple(f"IBIS library: {w}" for w in folder.warnings))
+    return out
+
+
+def _ibis_end(files: _IbisFiles, pin: str, buffer: str, corner: str, *, role: str,
+              board_pins=None) -> _IbisEnd:
+    """Channel pin ``pin`` ("REF.PIN") of si model ``files`` with the project's ``buffer`` at ``corner``
+    as ``role`` ("driver" or "receiver"): the pad assembled (Task 3.2; ``board_pins``: every pad of the
+    part's footprint), the driver model built for a driver. Any assembly issue, a buffer that cannot take
+    the role, or a driver model that fails to build blocks the channel (:class:`_IbisProblem`, the si.models
+    entry, the pin and the corner named, each issue's candidates and hint kept)."""
+    from coppernicus.engine.si.ibis import driver as D
+    from coppernicus.engine.si.ibis.assembly import assemble_pin
+    _, pad = _split_pin(pin)
+    m = files.model
+    ap = assemble_pin(files.index, m.component or None, pad, corner=corner, model_name=buffer or None,
+                      package_model=m.package_model or None, package_indexes=files.package_indexes,
+                      board_pins=board_pins, cache=files.cache)
+    who = f"si model {files.name}, {role} {pin} at the {corner} corner"
+    if ap.issues:
+        text = "; ".join(f"{i.code}: {i.message}"
+                         + (f" (candidates: {', '.join(i.candidates)})" if i.candidates else "")
+                         for i in ap.issues)
+        hint = " Also: ".join(dict.fromkeys(i.hint for i in ap.issues if i.hint))
+        raise _IbisProblem(E.SI_IBIS_INVALID, f"{who}: {text}", hint)
+    if not (ap.can_drive if role == "driver" else ap.can_receive):
+        raise _IbisProblem(E.SI_IBIS_INVALID, f"{who}: model {ap.model_name} of IBIS {files.file} "
+                           f"(Model_type {ap.model.model_type}) cannot be a {role} in 0.6",
+                           f"name a buffer that can be a {role} (Model_type "
+                           f"{', '.join(D.DRIVER_TYPES if role == 'driver' else D.RECEIVER_TYPES)})")
+    end = _IbisEnd(pin, role, corner, files, ap)
+    if role == "driver":
+        try:
+            end.driver = D.driver_model(ap.model, corner)
+        except D.IbisDriverError as e:
+            raise _IbisProblem(E.SI_IBIS_INVALID, f"{who}: the driver model of {ap.model_name} cannot be "
+                               f"built ({e}); it is never replaced by another model",
+                               "choose another buffer, or check the file's tables for this corner") from None
+    return end
+
+
+def _ibis_ramp_0_100_s(model, corner: str) -> Tuple[float, str]:
+    """An IBIS driver's 0-100 % edge at ``corner`` (Task 2.2): its [Ramp] shorter 20-80 % time of the
+    two edges / 0.6 (``extract.ramp_time_0_100_s``); a corner without [Ramp] takes its full-swing V-T
+    tables (``solve.ibis_rise_0_100_s``). (t_r_s, the note)."""
+    from coppernicus.engine.si import solve as so
+    from coppernicus.engine.si.extract import ramp_time_0_100_s
+    found = []
+    for edge in ("r", "f"):
+        v = None if model.ramp is None else getattr(getattr(model.ramp, f"dv_dt_{edge}"), corner)
+        if v is not None and v.dt_s > 0:
+            found.append((float(v.dt_s), f"[Ramp] dV/dt_{edge} {corner}"))
+    if not found:
+        return so.ibis_rise_0_100_s(model, (corner,))
+    dt, where = min(found)
+    t_r = ramp_time_0_100_s(dt, "20-80")
+    return t_r, f"{corner}: t_r = {t_r:.6g} s, the shorter 20-80 % time of [Ramp] ({dt:.6g} s, {where}) / 0.6"
+
+
+def _ibis_end_warnings(built: Dict[str, Any], ends: Dict[str, Dict[str, _IbisEnd]]) -> Tuple[List[str], set]:
+    """The ends' warnings once each (notes: one entry per distinct message per channel): each pin's
+    assembly warnings and its element's (the builder's ``NAME (KIND): words``) over every corner, the ends
+    saying the same words named together. Returns (the warnings, the builder's lines they replace)."""
+    labels: Dict[str, List[str]] = {}
+    said = set()
+    for c, e in ends.items():
+        for end in e.values():
+            for w in end.assembled.all_warnings:
+                labels.setdefault(w, []).append(f"{end.role} {end.pin}")
+        for s in built[c].subcircuits:
+            if s.kind not in ("ibis_driver", "ibis_receiver"):
+                continue
+            label = next((f"{x.role} {x.pin}" for x in e.values()
+                          if s.name in (f"drv.{x.pin}", f"rx.{x.pin}")), s.name)
+            for w in s.warnings:
+                said.add(f"{s.name} ({s.kind}): {w}")
+                labels.setdefault(w, []).append(label)
+    return [f"{', '.join(dict.fromkeys(who))}: {w}" for w, who in labels.items()], said
+
+
+def _ibis_end_doc(end: _IbisEnd) -> Dict[str, Any]:
+    """One end's model at its corner, for the document: C_comp and the package with the columns used,
+    the levels, the pad's mapping; a receiver's thresholds and overshoot limits with their sources."""
+    ap, buf = end.assembled, end.buffer
+    pkg = ap.package
+    doc = {"c_comp_f": buf.c_comp.total_f, "c_comp_source": buf.c_comp.source,
+           "c_comp_reason": buf.c_comp.reason,
+           "package": None if pkg is None else {"r_ohm": pkg.r_ohm, "l_h": pkg.l_h, "c_f": pkg.c_f,
+                                                "source": pkg.source, "columns": dict(pkg.columns)},
+           "package_model": ap.package_model or None, "pin_layout": ap.pin_layout,
+           "pin_mapping": ap.pin_mapping,
+           "v_low_v": float(buf.pulldown_ref_v), "v_high_v": float(buf.pullup_ref_v)}
+    if end.role == "driver":
+        doc["reduced_accuracy_reasons"] = list(end.driver.reduced_accuracy_reasons)
+    return doc
+
+
+def _thresholds_doc(th) -> Optional[Dict[str, Any]]:
+    if th is None:
+        return None
+    return {"vinl_v": th.vinl_v, "vinh_v": th.vinh_v, "vinl_source": th.vinl_source.to_dict(),
+            "vinh_source": th.vinh_source.to_dict()}
+
+
+def _overshoot_doc(ol) -> Optional[Dict[str, Any]]:
+    if ol is None:
+        return None
+    out = {}
+    for key, value, src in (("s_overshoot_high_v", ol.high_v, ol.high_source),
+                            ("s_overshoot_low_v", ol.low_v, ol.low_source),
+                            ("d_overshoot_high_v", ol.dynamic_high_v, ol.dynamic_high_source),
+                            ("d_overshoot_low_v", ol.dynamic_low_v, ol.dynamic_low_source),
+                            ("d_overshoot_time_s", ol.dynamic_time_s, ol.dynamic_time_source)):
+        if value is not None:
+            out[key] = {"value": value, "source": src.to_dict()}
+    return out
+
+
+def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings,
+                  window_mm, cache, workers: int, progress: Progress, cancelled: Cancel,
+                  said: Said = None) -> _Ready:
+    """:func:`_prepare` for a channel with an IBIS end (module section above, :data:`IBIS_ASSUMPTIONS`):
+    every model resolved and every end assembled at every corner before anything is extracted, then one
+    extraction at the shortest t_r of the corners and one circuit per corner. Returns the _Ready of the
+    corner run first (the shortest edge) carrying every corner's own (``views``), the run order and the
+    ends' document; raises _Blocked / :class:`_IbisProblem`."""
+    from coppernicus.engine.si import build as B
+    from coppernicus.engine.si import solve as so
+    from coppernicus.engine.si.ibis.driver import IbisDriverError, ibis_receiver
+    from coppernicus.engine.si.ibis.simple import (
+        SimpleModelError,
+        receiver_thresholds,
+        simple_driver,
+        simple_receiver,
+    )
+    from coppernicus.engine.si.stimulus import StimulusError, build_stimulus
+    ch = project.si.channel(plan.name)
+    opts = project.si.options
+    d = ch.driver
+    corners = list(d.corners) if d.model else list(IBIS_CORNERS)
+    files = _ibis_files(project, [n for n in [d.model, *(x.model for x in ch.receivers)] if n])
+    pads: Dict[str, Tuple[str, ...]] = {}
+
+    def end(pin: str, model: str, buffer: str, corner: str, role: str) -> _IbisEnd:
+        ref, _ = _split_pin(pin)
+        if ref not in pads:
+            pads[ref] = CH.footprint_pins(board, ref)
+        return _ibis_end(files[model], pin, buffer, corner, role=role, board_pins=pads[ref])
+    ends: Dict[str, Dict[str, _IbisEnd]] = {}
+    for c in corners:                      # every corner assembled before anything is extracted
+        ends[c] = {**({d.pin: end(d.pin, d.model, d.buffer, c, "driver")} if d.model else {}),
+                   **{x.pin: end(x.pin, x.model, x.buffer, c, "receiver") for x in ch.receivers if x.model}}
+    stims, t_r_c, notes = {}, {}, {}
+    for c in corners:
+        if d.model:
+            try:
+                edge, notes[c] = _ibis_ramp_0_100_s(ends[c][d.pin].assembled.model, c)
+            except ValueError as e:
+                raise _IbisProblem(E.SI_IBIS_INVALID, f"si model {d.model}, driver {d.pin} at the {c} "
+                                   f"corner: {e}",
+                                   "choose another buffer: its edge time cannot be read") from None
+            kw = {"ramp_0_100_s": edge}
+        else:
+            edge, kw = so.rise_0_100_s(d.simple.edge_10_90_s), {"edge_10_90_s": d.simple.edge_10_90_s}
+            notes[c] = f"{c}: the simple driver's edge {edge:.6g} s (0-100 %)"
+        try:
+            stims[c] = build_stimulus(ch.stimulus, **kw)
+        except StimulusError as e:
+            raise _Blocked(E.SI_CHANNEL_INVALID, f"stimulus: {e}") from None
+        if not stims[c].edges:
+            raise _Blocked(E.SI_CHANNEL_INVALID, "the stimulus has no edge list (a pwl that is not a "
+                           "series of full-swing transitions): nothing to measure; use a step, pulse, clock, "
+                           "sequence or prbs, or a pwl of full-swing transitions")
+        t_r_c[c], _ = so.shortest_rise_0_100_s({"stimulus": stims[c].ramp_s, d.pin: edge})
+    order = sorted(corners, key=lambda c: t_r_c[c])        # stable: ties keep the declared order
+    first = order[0]
+    t_r = t_r_c[first]
+    t_r_note = (f"rise time t_r per corner ({'; '.join(notes[c] for c in corners)}): the extraction, the "
+                f"builder's merge decisions and the first run take the shortest, {t_r:.6g} s ({first})")
+    pct = float(opts.waveform_error_pct_of_swing)
+    what = f"SI solve of {plan.name}"
+    _check_cancel(cancelled, what)
+    cutters: Dict[int, PathCutter] = {}
+    est = _estimate(board, plan, stackup, settings, window_mm, cache, workers, cancelled=cancelled,
+                    cutters=cutters)
+    if said is not None:
+        said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
+                         "text": f"{plan.name}: extraction {est['text']}"})
+    extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
+                          cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters)
+    _check_cancel(cancelled, what)
+    if progress is not None:
+        progress(f"{plan.name}: building the circuit (corners {', '.join(corners)})")
+    inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
+                              workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct)
+    _check_cancel(cancelled, what)
+    if inputs.blocked:
+        raise _Blocked(E.SI_CHANNEL_BLOCKED,
+                       "cannot be built: " + "; ".join(i.message for i in inputs.issues))
+    temp_c, temp_from = project.si_copper_temp_c()
+    loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct)
+
+    def driver_of(c: str):
+        stim = stims[c]
+        if d.model:
+            e = ends[c][d.pin]
+            return lambda name, node: e.driver.element(name, node, stim.edges,
+                                                       package=e.assembled.package).subcircuit
+        s = d.simple
+        return lambda name, node: simple_driver(name, node, r_out_ohm=s.r_out_ohm, v_high_v=s.v_high_v,
+                                                v_low_v=s.v_low_v, edge_10_90_s=s.edge_10_90_s,
+                                                c_comp_f=s.c_comp_f, stimulus=stim)
+
+    def receiver_of(c: str, x):
+        if x.model:
+            e = ends[c][x.pin]
+            return lambda name, node: ibis_receiver(name, node, e.assembled.model, c,
+                                                    package=e.assembled.package).subcircuit
+        return lambda name, node: simple_receiver(name, node, c_in_f=float(x.c_in_f),
+                                                  thresholds=x.thresholds).subcircuit
+    built, thresholds, th_notes, overshoot, levels, starts = {}, {}, [], {}, {}, {}
+    for c in order:
+        try:
+            ce = B.ChannelEnds(B.ChannelEnd(d.pin, driver_of(c)),
+                               tuple(B.ChannelEnd(x.pin, receiver_of(c, x)) for x in ch.receivers),
+                               rise_s=t_r)
+            built[c] = B.build_channel(inputs, ends=ce, copper_temp_c=temp_c, waveform_error_pct_of_swing=pct)
+        except IbisDriverError as e:
+            raise _IbisProblem(E.SI_IBIS_INVALID, f"the {c} corner cannot be built: {e}",
+                               HINTS[E.SI_IBIS_INVALID]) from None
+        except (SimpleModelError, B.BuildError) as e:
+            raise _Blocked(E.SI_CHANNEL_INVALID, f"cannot be built: {e}") from None
+        if built[c].blocked:
+            raise _Blocked(E.SI_CHANNEL_BLOCKED,
+                           "cannot be built: " + "; ".join(i.message for i in built[c].issues))
+        thresholds[c], overshoot[c] = {}, {}
+        for x in ch.receivers:
+            ap = ends[c][x.pin].assembled if x.model else None
+            th, more = (receiver_thresholds(x.thresholds, model=ap.model, file=files[x.model].file, corner=c)
+                        if ap is not None else receiver_thresholds(x.thresholds))
+            thresholds[c][x.pin] = th
+            th_notes += [f"receiver {x.pin} ({c}): {n}" for n in more]
+            if ap is not None and ap.overshoot is not None:
+                overshoot[c][x.pin] = ap.overshoot
+        buf = ends[c][d.pin].buffer if d.model else None
+        levels[c] = ((float(buf.pulldown_ref_v), float(buf.pullup_ref_v)) if buf is not None
+                     else (d.simple.v_low_v, d.simple.v_high_v))
+        starts[c] = so.start_step(built[c].circuit, t_r_c[c], opts.timestep_factor)
+    circuit = built[first].circuit
+    total = math.fsum(t for _, t in so.line_delays(circuit))
+    allowance = max(SETTLE_ROUND_TRIPS * max(2.0 * total, t_r_c[c]) for c in corners)
+    stop_s = stims[first].stop_s
+    last_end = max(stims[c].edges[-1][0] + stims[c].ramp_s for c in corners)
+    window = max(max(stims[c].stop_s, stims[c].edges[-1][0] + stims[c].ramp_s
+                     + SETTLE_ROUND_TRIPS * max(2.0 * total, t_r_c[c])) for c in corners)
+    warnings: List[str] = []
+    if window > stop_s:
+        warnings.append(f"the stimulus' stop_s {stop_s:.4g} s is shorter than the last edge's ramp end "
+                        f"({last_end:.4g} s, the slowest corner) plus the settling allowance "
+                        f"({allowance:.4g} s, {SETTLE_ROUND_TRIPS} round trips of the channel's {total:.4g} "
+                        f"s of line): the window is extended to {window:.4g} s")
+    h0 = starts[first].h0_s
+    per_step = SECONDS_PER_STEP + SECONDS_PER_STEP_PER_ELEMENT * len(circuit.elements)
+    run = so.first_pair_estimate(circuit, h0, window)
+    later = (len(corners) - 1) * int(math.ceil(window / h0 - 1e-9))   # rule D: one run per later corner
+    machine = machine_memory_bytes()
+    exceeds = machine is not None and run.memory_bytes > machine
+    max_steps = so.DEFAULT_MAX_STEPS
+    over_steps = run.steps > max_steps
+    seconds = (run.steps + later) * per_step
+    t_text = (f"transient: {run.steps} grid steps for the first pair (corner {first}, h0 {h0:.4g} s and h0/2 "
+              f"to {window:.4g} s; halvings add more) and {later} for the {len(corners) - 1} later "
+              "corner(s), "
+              f"against a run budget of {max_steps} steps" + (": over it" if over_steps else "")
+              + f", about {run.memory_bytes / 2 ** 20:.3g} MB"
+              + (f" against this machine's {machine / 2 ** 30:.3g} GB" if machine else "")
+              + (": it could exceed this machine's memory" if exceeds else "")
+              + f"; about {seconds:.3g} s ({per_step * 1e6:.3g} us per step, a measured figure for simple "
+              "models, not a bound: IBIS elements are nonlinear and slower; halvings add more)")
+    estimate = {"channel": plan.name, "extraction": dict(est),
+                "transient": {"start_step_s": h0, "stop_s": window, "steps": run.steps,
+                              "max_steps": max_steps, "exceeds_steps": over_steps,
+                              "steps_later_corners": later, "memory_bytes": run.memory_bytes,
+                              "machine_memory_bytes": machine, "exceeds_memory": exceeds, "time_s": seconds,
+                              "time_per_step_s": per_step, "corner_count": len(corners)},
+                "text": f"{plan.name}: extraction {est['text']}; {t_text}"}
+    if said is not None:
+        said(plan.name, dict(estimate, stage="transient", text=f"{plan.name}: {t_text}"))
+    end_warn, replaced = _ibis_end_warnings(built, ends)
+    assumptions = list(dict.fromkeys(
+        [*IBIS_ASSUMPTIONS, t_r_note, f"copper at {temp_c:g} degC ({temp_from})",
+         *(a for c in order for a in stims[c].assumptions), *(a for c in order for a in built[c].assumptions),
+         *loss_notes, *th_notes,
+         *(a for c in corners for e in ends[c].values() for a in e.assembled.assumptions)]))
+    warnings += [w for f in files.values() for w in f.warnings] + end_warn
+    reach = so.arrival_delays(circuit, built[first].probes[d.pin])
+    warnings += [f"probe {pin}: not reached from the driver's pad through the circuit's elements: its "
+                 "windows start at the stimulus' edge times" for pin, node in built[first].probes.items()
+                 if node not in reach]
+    warnings += list(dict.fromkeys(w for c in order for w in list(stims[c].warnings) + list(built[c].warnings)
+                                   if w not in replaced))
+    warnings += list(inputs.warnings) + loss_warn
+    warnings = list(dict.fromkeys(warnings))
+    views = {}
+    for c in order:
+        arrival_reach = so.arrival_delays(built[c].circuit, built[c].probes[d.pin])
+        arrival = {pin: arrival_reach.get(node, 0.0) for pin, node in built[c].probes.items()}
+        views[c] = _Ready(plan, ch, extraction, built[c], stims[c], t_r_c[c], notes[c], starts[c], window,
+                          allowance, total, corners, thresholds[c], levels[c][0], levels[c][1], loss,
+                          estimate, pct, assumptions, warnings, arrival, overshoot=overshoot[c])
+    doc = _ibis_ends_doc(ch, files, ends, corners, stims, t_r_c, notes, levels, thresholds, overshoot)
+    return dataclasses.replace(views[first], t_r_s=t_r, t_r_note=t_r_note, views=views, order=order, ibis=doc)
+
+
+def _ibis_ends_doc(ch: SiChannel, files, ends, corners, stims, t_r_c, notes, levels, thresholds,
+                   overshoot) -> Dict[str, Any]:
+    """The ends of an IBIS channel per corner (the model document's driver and receivers)."""
+    d = ch.driver
+
+    def per_corner(c: str) -> Dict[str, Any]:
+        lo, hi = levels[c]
+        out = {"t_r_s": t_r_c[c], "t_r_note": notes[c], "ramp_s": stims[c].ramp_s,
+               "edge_10_90_s": stims[c].edge_10_90_s, "v_low_v": lo, "v_high_v": hi, "swing_v": hi - lo}
+        if d.model:
+            out.update(_ibis_end_doc(ends[c][d.pin]))
+        return out
+    if d.model:
+        ap = ends[corners[0]][d.pin].assembled
+        driver = {"pin": d.pin, "kind": "ibis", "model": d.model, "file": files[d.model].file,
+                  "component": ap.component, "buffer": ap.model_name}
+    else:
+        s = d.simple
+        driver = {"pin": d.pin, "kind": "simple", "r_out_ohm": s.r_out_ohm, "v_high_v": s.v_high_v,
+                  "v_low_v": s.v_low_v, "edge_10_90_s": s.edge_10_90_s, "c_comp_f": s.c_comp_f}
+    driver["corners"] = {c: per_corner(c) for c in corners}
+    receivers = []
+    for x in ch.receivers:
+        if x.model:
+            ap = ends[corners[0]][x.pin].assembled
+            rx = {"pin": x.pin, "kind": "ibis", "model": x.model, "file": files[x.model].file,
+                  "component": ap.component, "buffer": ap.model_name}
+        else:
+            rx = {"pin": x.pin, "kind": "simple", "c_in_f": x.c_in_f}
+        rx["corners"] = {c: {**(_ibis_end_doc(ends[c][x.pin]) if x.model else {}),
+                             "thresholds": _thresholds_doc(thresholds[c].get(x.pin)),
+                             "overshoot": _overshoot_doc(overshoot[c].get(x.pin))} for c in corners}
+        receivers.append(rx)
+    return {"driver": driver, "receivers": receivers, "corners": list(corners)}
+
+
+def _ibis_model_doc(r: _Ready) -> Dict[str, Any]:
+    """:func:`_model_doc` of an IBIS channel: its ends per corner (``r.ibis``), the receivers' nodes, and
+    the circuit of the corner run first (every corner's has the same lines; its ends differ)."""
+    from coppernicus.engine.si import solve as so
+    b = r.built
+    doc = dict(r.ibis)
+    doc["receivers"] = [{**x, "node": b.probes.get(x["pin"])} for x in doc["receivers"]]
+    doc.update({
+        "run_order": list(r.order),
+        "probes": dict(b.probes),
+        "sections": [_section_doc(s) for s in b.sections],
+        "lumped": [{"kind": m.kind, "item": m.item, "path": m.path, "elements": list(m.elements),
+                    "nodes": list(m.nodes), "values": dict(m.values)} for m in b.lumped],
+        "lines": [{"name": n, "delay_s": t} for n, t in so.line_delays(b.circuit)],
+        "line_delay_total_s": r.line_delay_total_s,
+        "shortest_line_delay_s": b.shortest_line_delay_s, "limiting_line": b.limiting_line,
+        "merge_bound_pct_of_swing": b.merge_bound_pct_of_swing,
+        "circuit_elements": len(b.circuit.elements),
+        "circuit_elements_per_corner": {c: len(v.built.circuit.elements) for c, v in r.views.items()},
+    })
+    return doc
+
+
 # ------------------------------------------------------------- SPICE export (Task 2.7, spec D13, A7)
 
 #: The file names a netlist may be written to (never a board, a project or anything else).
@@ -1851,7 +2391,7 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
             r = _prepare(board, proj, plan, stackup, settings, proj.si.options.window_mm, default_cache(), n,
                          progress, cancelled)
         except _Blocked as b:
-            raise _none_left(path_p, [_blocked(plan.name, [(b.code, b.text)])], "solved") from None
+            raise _none_left(path_p, [_blocked_of(plan.name, b)], "solved") from None
         except meshing.MesherUnavailable as e:
             raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
         except (EngineError, ValueError, RuntimeError) as e:
@@ -1877,8 +2417,9 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
                                      + r.extraction.assumptions))
     stack_warn = [f"stackup: {w}" for w in stackup.warnings] + _pi_copper_warning(proj)
     warnings = list(dict.fromkeys(_ascii(w) for w in load_warn + stack_warn + _channel_warnings(r)))
+    built = r.views.get(corner, r).built   # Task 3.3: the corner's own circuit
     try:
-        net = export_spice(r.built.circuit, step_s=step, stop_s=r.window_stop_s,
+        net = export_spice(built.circuit, step_s=step, stop_s=r.window_stop_s,
                            title=f"channel {plan.name}, corner {corner} ({path_p.name})",
                            assumptions=assumptions, warnings=warnings)
     except SpiceExportError as e:
@@ -1891,7 +2432,7 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     doc = {"kind": "si_export", "project": path_p.name, "channel": plan.name, "corner": corner,
            "netlist_file": out.resolve().as_posix(), "size_bytes": len(net.text.encode("ascii")),
            "step_s": net.step_s, "stop_s": net.stop_s,
-           "probes": {pin: f"v({net.node_names[node]})" for pin, node in r.built.probes.items()},
+           "probes": {pin: f"v({net.node_names[node]})" for pin, node in built.probes.items()},
            "accuracy": acc, "assumptions": list(net.assumptions), "warnings": list(net.warnings),
            "versions": {"coppernicus": coppernicus.__version__, "extractor": EXTRACTOR_VERSION},
            "stats": {"total_s": time.perf_counter() - t0}}
