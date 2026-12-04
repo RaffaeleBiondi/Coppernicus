@@ -90,3 +90,16 @@ def test_the_si_oracle_must_run_on_ubuntu_and_logs_its_version():
     assert "dpkg-query" in run and "ngspice --version" in run
     tests = next(i for i, s in enumerate(steps) if "pytest" in str(s.get("run", "")))
     assert k < tests
+
+
+def test_the_si_export_file_runs_once_on_each_leg():
+    """Review S M14: on ubuntu the SI export file (its ngspice gate included) runs once, in its own step
+    with -s; the full-suite step there leaves it out, and the macOS and Windows legs run the full suite."""
+    steps = yaml.safe_load((WORKFLOWS / "tests.yml").read_text(encoding="utf-8"))["jobs"]["test"]["steps"]
+    runs = [(s.get("if", ""), str(s.get("run", ""))) for s in steps if "pytest" in str(s.get("run", ""))]
+    linux = [r for cond, r in runs if cond == "runner.os == 'Linux'"]
+    others = [r for cond, r in runs if cond == "runner.os != 'Linux'"]
+    assert others == ["uv run --no-sync pytest -q"]
+    assert sorted(linux) == sorted(["uv run --no-sync pytest -q --ignore=tests/test_si_export.py",
+                                    "uv run --no-sync pytest -q -s tests/test_si_export.py"])
+    assert all(cond for cond, _ in runs)                                  # no step runs on every leg

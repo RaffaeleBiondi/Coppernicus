@@ -1528,3 +1528,20 @@ def test_z0_entries_cite_their_source_in_the_waveform_entries_form():
     (h,) = held
     assert h["limit"] is None and h["limit_ohm"] is None and h["value"] == 50.0
     assert h["source"]["key"] == "limits.z0_min_ohm, limits.z0_max_ohm" and h["verdict"] == "not_judged"
+
+
+def test_si_solve_writes_its_csv_and_html_only_to_their_own_file_types(tmp_path, capsys, monkeypatch):
+    """Review S M10 (the review's probe: --csv onto the board and --html onto the project overwrote
+    both, exit 0): --csv takes only a .csv file and --html only a .html or .htm file, checked before
+    the solve, so the board and the project file (and an IBIS model) are never written."""
+    path = _project(tmp_path, S.microstrip_board, [_solve_channel(limits={"delay_max_s": 1e-9})])
+    board = tmp_path / "board.kipi.json"
+    before = (board.read_bytes(), path.read_bytes())
+    ran = []
+    monkeypatch.setattr(service, "solve_si", lambda *a, **k: ran.append(1))
+    for opt, target in (("--csv", board), ("--html", path), ("--csv", tmp_path / "m.ibs"),
+                        ("--html", tmp_path / "r.csv")):
+        rc, out = _cli(["si", "solve", str(path), "--json", opt, str(target)], capsys)
+        err = json.loads(out)["error"]
+        assert rc == 2 and err["code"] == "invalid_input" and opt in err["message"], (opt, target)
+    assert ran == [] and (board.read_bytes(), path.read_bytes()) == before

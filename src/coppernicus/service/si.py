@@ -80,6 +80,7 @@ import dataclasses
 import json
 import math
 import os
+import re
 import time
 import warnings
 from collections import Counter
@@ -802,11 +803,12 @@ def _none_left(path: Path, entries: Sequence[Dict[str, Any]], verb: str = "extra
                         " Also: ".join(own.get(c, HINTS[c]) for c in PRIORITY if c in codes))
 
 
-def _load(project_path, channels: Optional[Sequence[str]], session: Session):
+def _load(project_path, channels: Optional[Sequence[str]], session: Session, *, one: bool = False):
     """The project, its board, the channels asked for (every one when None, in order), the plans
     of those that can be extracted, the blocked ones (:func:`_blocked`) and the project loader's
     warnings (Project.load's Python warnings are kept for the document, never issued: Step D); when
-    every channel is blocked, one ServiceError names every blocker of every channel."""
+    every channel is blocked, one ServiceError names every blocker of every channel. ``one``: exactly
+    one channel is wanted; none named on a project of several is refused before any is planned."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProjectWarning)
         path, project, _, entry = session._open_project(project_path)
@@ -818,6 +820,9 @@ def _load(project_path, channels: Optional[Sequence[str]], session: Session):
                            "run `coppernicus si propose BOARD --driver REF.PIN`, paste its entry under si: "
                            "channels: and confirm it")
     names = list(dict.fromkeys(str(n) for n in channels)) if channels else known
+    if one and len(names) != 1:
+        raise ServiceError(E.INVALID_INPUT, f"{path.name}: name the channel to export (its channels: "
+                           f"{', '.join(known)})", "give channel (--channel NAME)")
     unknown = [n for n in names if n not in known]
     if unknown:
         raise ServiceError(E.INVALID_INPUT, f"{path.name}: no SI channel named {', '.join(unknown)}",
@@ -1460,7 +1465,7 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
                               "max_steps": max_steps, "exceeds_steps": over_steps,
                               "steps_later_corners": later, "memory_bytes": run.memory_bytes,
                               "machine_memory_bytes": machine, "exceeds_memory": exceeds, "time_s": seconds,
-                              "seconds_per_step": per_step, "corner_count": len(corners)},
+                              "time_per_step_s": per_step, "corner_count": len(corners)},
                 "text": f"{plan.name}: extraction {x_text}; {t_text}"}
     if said is not None:                   # once the circuit is built, before its transient
         said(plan.name, dict(estimate, stage="transient", text=f"{plan.name}: {t_text}"))
@@ -1667,7 +1672,7 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
         assumptions=list(SOLVE_ASSUMPTIONS) + list(ASSUMPTIONS) + list(stackup.assumptions)
         + [a for r, *_ in solved for a in r.assumptions + r.extraction.assumptions],
         warnings=load_warn + stack_warn + [f"{r.plan.name}: {w}" for r, *_ in solved
-                                           for w in r.warnings + r.extraction.warnings],
+                                           for w in _channel_warnings(r)],
         versions={"coppernicus": coppernicus.__version__, "extractor": EXTRACTOR_VERSION},
         estimate={"channels": [r.estimate for r in ready]},
         stats={"total_s": time.perf_counter() - t0, "channels": len(solved)},
@@ -1682,6 +1687,19 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
     except OSError as e:
         raise _write_error(folder, e) from None
     return json.loads(text)
+
+
+_PATH_WARNING = re.compile(r"net (?P<net>.+?), path \d+: (?P<body>.*)", re.S)   # a channel input's
+_LEG_WARNING = re.compile(r"leg \d+ \((?P<net>.+?)\): (?P<body>.*)", re.S)        # the extraction's
+
+
+def _channel_warnings(r: _Ready) -> List[str]:
+    """The channel's own warnings, then its extraction's, each once: a channel input's "net X, path N:
+    words" is left out when the extraction says "leg M (X): words", the same net and words (the queued
+    de-duplication: the pads' closed forms were said twice)."""
+    said = {(m["net"], m["body"]) for w in r.extraction.warnings if (m := _LEG_WARNING.fullmatch(w))}
+    own = [w for w in r.warnings if not ((m := _PATH_WARNING.fullmatch(w)) and (m["net"], m["body"]) in said)]
+    return list(dict.fromkeys(own + list(r.extraction.warnings)))
 
 
 def _too_large(estimate: Dict[str, Any]) -> bool:
@@ -1717,7 +1735,7 @@ def _channel_solve_doc(r: _Ready, docs: Dict[str, Any], csv_path: Path, png: Pat
 # ------------------------------------------------------------- SPICE export (Task 2.7, spec D13, A7)
 
 #: The file names a netlist may be written to (never a board, a project or anything else).
-SPICE_SUFFIXES = (".cir", ".sp", ".spice", ".net")
+SPICE_SUFFIXES = (".cir", ".sp", ".spice")   # never .net, KiCad's netlist (Step D review S M7)
 #: Non-ASCII signs of the assumptions, spelled in ASCII for the netlist's comments (the exporter
 #: writes printable ASCII only and turns anything else into "?").
 _ASCII = {"Ω": "ohm", "µ": "u", "μ": "u", "ε": "eps", "δ": "delta", "Δ": "Delta", "≤": "<=", "≥": ">=",
@@ -1732,14 +1750,19 @@ def _ascii(text: str) -> str:
     return "".join(_ASCII.get(ch, ch) for ch in str(text))
 
 
-def _spice_path(path, folder_default: Path, stem: str, base: str, corner: str) -> Path:
-    if path is None:
-        return _out_folder(folder_default) / f"{stem}_{base}_si_{safe_file_name(corner)}.cir"
+def _check_spice_suffix(path) -> None:
     out = Path(path)
     if out.suffix.lower() not in SPICE_SUFFIXES:
         raise ServiceError(E.INVALID_INPUT, f"{out.name}: a netlist is written only to a file named "
                            f"{', '.join('*' + x for x in SPICE_SUFFIXES)}",
                            f"give a path ending in .cir (or {', '.join(SPICE_SUFFIXES[1:])})")
+
+
+def _spice_path(path, folder_default: Path, stem: str, base: str, corner: str) -> Path:
+    if path is None:
+        return _out_folder(folder_default) / f"{stem}_{base}_si_{safe_file_name(corner)}.cir"
+    out = Path(path)
+    _check_spice_suffix(out)
     _out_folder(out.parent)
     return out
 
@@ -1754,8 +1777,9 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     corner's accepted step h by :func:`coppernicus.engine.si.spice_export.export_spice` (Subcircuits
     flattened; ``.tran h window 0 h``: the maximum internal step is h): only element lines, ``.tran``
     and ``.end`` (A7: never ``.control``, ``shell``, ``.include``), the header carrying Coppernicus's
-    version, the channel, the corner and the assumptions in ASCII, never a path. ``path``: a ``.cir``,
-    ``.sp``, ``.spice`` or ``.net`` file (replaced if it exists), by default
+    version, the channel, the corner and what the solve reports (its assumptions and warnings, each
+    once) in ASCII, never a path. The path and the channel are checked before any work. ``path``: a
+    ``.cir``, ``.sp`` or ``.spice`` file (replaced if it exists; never ``.net``), by default
     ``<project>_<channel>_si_<corner>.cir`` in ``out_dir`` (default: this session's folder). Returns
     {kind, project, channel, corner, netlist_file, size_bytes, step_s, stop_s, probes {pin: the
     netlist's vector, e.g. "v(n3_clk)"}, accuracy (the native run's), assumptions, warnings,
@@ -1764,11 +1788,10 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     from coppernicus.engine.si.spice_export import SpiceExportError, export_spice
     t0 = time.perf_counter()
     session = session or Session()
+    if path is not None:                   # before any work (review S M8)
+        _check_spice_suffix(path)
     path_p, proj, board, names, plans, blocked, load_warn = _load(project, [channel] if channel else None,
-                                                                  session)
-    if channel is None and len(names) != 1:
-        raise ServiceError(E.INVALID_INPUT, f"{path_p.name}: name the channel to export (its channels: "
-                           f"{', '.join(names)})", "give channel (--channel NAME)")
+                                                                  session, one=True)
     if blocked:
         raise _none_left(path_p, blocked, "solved")
     (plan,) = plans
@@ -1776,6 +1799,8 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     n, _ = _workers(workers)
     stem = safe_file_name(path_p.stem)
     bases, _ = _file_bases(stem, [c.name for c in proj.si.channels], {plan.name})
+    out = _spice_path(path, Path(out_dir) if out_dir else session.out_dir() / "si", stem, bases[plan.name],
+                      corner)
     with session._solve_lock:
         try:
             r = _prepare(board, proj, plan, stackup, settings, proj.si.options.window_mm, default_cache(), n,
@@ -1792,8 +1817,6 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
         if _too_large(r.estimate) and not confirm_large:
             raise ServiceError(E.SOLVE_TOO_LARGE, f"{path_p.name}: SI solve of {r.estimate['text']}",
                                TOO_LARGE_HINT)
-        out = _spice_path(path, Path(out_dir) if out_dir else session.out_dir() / "si", stem,
-                          bases[plan.name], corner)
         try:
             docs, _, _ = _run(r, confirm_large, progress, cancelled)
         except (EngineError, ValueError, RuntimeError) as e:
@@ -1803,8 +1826,12 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     assumptions = [f"channel {plan.name}, corner {corner}, of {path_p.name}: written at the accepted step "
                    f"{step:.6g} s (the native run's timestep error {acc['timestep_err_v']:.3g} V, "
                    f"{acc['timestep_err_pct_of_swing']:.3g} % of the swing) to the window's end "
-                   f"{r.window_stop_s:.6g} s"] + [_ascii(a) for a in r.assumptions + r.extraction.assumptions]
-    warnings = [_ascii(w) for w in load_warn + r.warnings]
+                   f"{r.window_stop_s:.6g} s"]
+    assumptions += list(SOLVE_ASSUMPTIONS) + list(ASSUMPTIONS) + list(stackup.assumptions)   # S M6
+    assumptions = list(dict.fromkeys(_ascii(a) for a in assumptions + r.assumptions
+                                     + r.extraction.assumptions))
+    stack_warn = [f"stackup: {w}" for w in stackup.warnings] + _pi_copper_warning(proj)
+    warnings = list(dict.fromkeys(_ascii(w) for w in load_warn + stack_warn + _channel_warnings(r)))
     try:
         net = export_spice(r.built.circuit, step_s=step, stop_s=r.window_stop_s,
                            title=f"channel {plan.name}, corner {corner} ({path_p.name})",

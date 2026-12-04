@@ -103,6 +103,52 @@ def test_si_export_cli_and_a_default_path(tmp_path, capsys):
     assert Path(doc["netlist_file"]).suffix == ".cir"
 
 
+def test_the_export_carries_what_the_solve_reports_once_each(tmp_path):
+    """Review S M6 and the queued de-duplication: the netlist's header and the export document carry
+    the solve's assumptions (window rule, references, legs, ...) and its warnings (the pads' closed forms
+    outside their validity range bear on the exported circuit), in ASCII, each once; a channel input's
+    "net X, path N: words" is not repeated beside the extraction's "leg M (X): words"."""
+    path = SI_EXAMPLES / "si-relaxed.coppernicus.yml"
+    doc = service.si_export_spice(path, "CLK", tmp_path / "c.cir")
+    solved = service.solve_si(path, "CLK", out_dir=tmp_path / "solve")
+    ascii_ = service._ascii
+    for a in solved["assumptions"]:
+        assert ascii_(a) in doc["assumptions"], a[:60]
+    for w in solved["warnings"]:
+        assert ascii_(w.removeprefix("CLK: ")) in doc["warnings"], w[:60]
+    for out in (doc["assumptions"], doc["warnings"], solved["warnings"], solved["assumptions"]):
+        assert len(out) == len(set(out))
+    pads = [w for w in solved["warnings"] if "radius_over_height" in w]
+    assert len(pads) == 4 and all(": leg " in w for w in pads)          # 4 pads, each said once
+    text = Path(doc["netlist_file"]).read_text(encoding="ascii")
+    assert "radius_over_height" in text and "?" not in text          # every sign spelled in ASCII
+
+
+def test_the_export_checks_its_path_and_channel_before_any_work(tmp_path, monkeypatch):
+    """Review S M7 and M8: ``.net`` (KiCad's netlist) is no netlist name here; a bad path or an unnamed
+    channel of a multi-channel project is refused before the project's channels are planned or
+    extracted."""
+    planned = []
+    real = service._plan
+    monkeypatch.setattr(service, "_plan", lambda *a, **k: planned.append(1) or real(*a, **k))
+    assert ".net" not in service.SPICE_SUFFIXES
+    path = SI_EXAMPLES / "si-relaxed.coppernicus.yml"
+    for bad in ("board.net", "c.kicad_pcb"):
+        with pytest.raises(ServiceError) as e:
+            service.si_export_spice(path, "CLK", tmp_path / bad)
+        assert e.value.code == "invalid_input" and ".net" not in e.value.hint
+    two = tmp_path / "two.coppernicus.yml"
+    import yaml
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["board"] = str((SI_EXAMPLES / "si.kicad_pcb").resolve())
+    data["si"]["channels"].append(dict(data["si"]["channels"][0], name="CLK2"))
+    two.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ServiceError) as e:
+        service.si_export_spice(two, None, tmp_path / "c.cir")
+    assert e.value.code == "invalid_input" and "CLK2" in e.value.message
+    assert planned == []
+
+
 def test_ngspice_is_there_when_required():
     """The ubuntu CI leg sets COPPERNICUS_REQUIRE_NGSPICE=1: there the gate below must run, never skip."""
     if os.environ.get("COPPERNICUS_REQUIRE_NGSPICE") != "1":

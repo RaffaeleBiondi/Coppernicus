@@ -126,7 +126,7 @@ def test_the_solve_document_has_its_parts_with_a_unit_in_every_key(line_doc):
 SOLVE_UNITLESS = UNITLESS | {"value", "limit", "edge_index", "halvings", "path", "segment", "into", "region",
                              "n_subsections", "steps", "runs", "be_substeps", "n_factorizations", "n_solves",
                              "newton_iterations", "newton_max_iterations", "not_estimated", "unreliable",
-                             "circuit_elements", "corner_count"}
+                             "circuit_elements", "corner_count", "max_steps", "steps_later_corners"}
 
 
 def _unit_problems(doc, path="$", parent=""):
@@ -186,7 +186,7 @@ def test_the_estimate_is_returned_with_time_and_memory(line_doc):
     assert tr["steps"] > 0 and tr["memory_bytes"] > 0 and tr["exceeds_memory"] is False
     assert tr["machine_memory_bytes"] is None or tr["machine_memory_bytes"] > tr["memory_bytes"]
     assert tr["exceeds_steps"] is False and tr["max_steps"] >= tr["steps"]            # review S I2
-    assert tr["time_s"] == pytest.approx(tr["steps"] * tr["seconds_per_step"], rel=1e-9)   # M3 (one corner)
+    assert tr["time_s"] == pytest.approx(tr["steps"] * tr["time_per_step_s"], rel=1e-9)   # M3 (one corner)
     assert est["text"]
 
 
@@ -495,7 +495,7 @@ def test_said_hears_the_extraction_estimate_before_the_extraction(tmp_path):
     first_leg = next(i for i, e in enumerate(events) if e[0] == "progress" and ": leg " in e[1])
     assert events.index(next(e for e in events if e[1] == "extraction")) < first_leg
     tr = next(e[2] for e in events if e[1] == "transient")["transient"]
-    assert tr["time_s"] > 0 and tr["seconds_per_step"] > 0
+    assert tr["time_s"] > 0 and tr["time_per_step_s"] > 0
     assert doc["estimate"]["channels"][0]["transient"]["time_s"] == pytest.approx(tr["time_s"])
     percents = [e[1] for e in events if e[0] == "progress" and e[1].endswith(" %")]
     assert percents and percents[-1].endswith(": 100 %") and len(percents) <= 2 * 101
