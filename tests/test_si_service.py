@@ -215,7 +215,30 @@ def example_line_doc(tmp_path_factory):
         return service.solve_si(EXAMPLE_LINE, out_dir=tmp_path_factory.mktemp("example-line"))
 
 
-@pytest.mark.parametrize("which", ["microstrip", "example"])
+LONG_LINE_MM, LONG_LINE_W_MM = 300.0, 0.075      # review S M11: R_dc ~2 ohm, so 2 R_dc subsections
+
+
+def _long_line_board():
+    """U1.1 (0, 0) -> U2.1 (LONG_LINE_MM, 0): one straight, narrow F.Cu track over a GND plane on In1.Cu
+    (the synthetic microstrip's stackup and pads), long and narrow enough that its R_dc matters."""
+    from shapely.geometry import box
+    b, g = S.SyntheticBoard("si_long_line", S.si_stackup()), S.SiLine
+    b.square_pad("U1", "1", g.NET, 0.0, 0.0, g.PAD, value="DRIVER")
+    b.square_pad("U2", "1", g.NET, LONG_LINE_MM, 0.0, g.PAD, layers=(S.F,), value="RECEIVER")
+    b.track(g.NET, S.F, LONG_LINE_W_MM, (0.0, 0.0), (LONG_LINE_MM, 0.0))
+    b.zone(g.GND, S.IN1, box(-5.0, -5.0, LONG_LINE_MM + 5.0, 5.0))
+    return b.snapshot()
+
+
+@pytest.fixture(scope="module")
+def long_line_doc(tmp_path_factory):
+    """The closed-form channel on the long, narrow line (_long_line_board), solved."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path_factory.mktemp("si-cache-long")))
+        return _solve(_project(tmp_path_factory.mktemp("long"), [_line_channel()], board=_long_line_board))
+
+
+@pytest.mark.parametrize("which", ["microstrip", "example", "long"])
 def test_the_closed_form_channel_matches_its_known_answer(request, which):
     """E4 M2 gate (brief 2.6): a simple driver, one uniform line, an open receiver. From the built
     circuit's own elements (the document's model: the line's Z0, delay, R_dc and subsections, the pads'
@@ -223,9 +246,14 @@ def test_the_closed_form_channel_matches_its_known_answer(request, which):
     2 swing Z0/(R + r + Z0) (1 + r/(2 Z0))^-(N-1) (r = R_dc/N: the lattice of N R-then-TLine pieces, the
     brief's swing Z0/(Z0 + R) (1 + x/N)^-N doubled to within x/N), and the 50 % pad-to-pad delay T + (f_r
     - f_d) t_r of the linear ramp, within the 2.5 bounds plus the corner's reported timestep error, the
-    pads' C time constants added to the crossing tolerance. On the synthetic microstrip and on the
-    examples' channel LINE (si-line: U3.1 -> 40 mm of F.Cu -> U4.1, the same driver)."""
-    doc = request.getfixturevalue("line_doc" if which == "microstrip" else "example_line_doc")
+    pads' C time constants added to the crossing tolerance. On the synthetic microstrip, on the
+    examples' channel LINE (si-line: U3.1 -> 40 mm of F.Cu -> U4.1, the same driver) and on a long,
+    narrow line where R_dc matters (review S M11: N = 2 subsections; there the R_dc effect and the
+    (N-1) factor's alone are each at least twice the plateau's tolerance, so ignoring or doubling R_dc
+    fails the gate). Each plateau ends before the first R_dc piece's reflection reaches it: at the pad
+    2 t_line/N after the edge, at the receiver t_line + 2 t_line/N (N = 1: 2 and 3 t_line)."""
+    doc = request.getfixturevalue({"microstrip": "line_doc", "example": "example_line_doc",
+                                   "long": "long_line_doc"}[which])
     (ch,) = doc["channels"]
     model = ch["model"]
     drv_pin, (rx_pin,) = model["driver"]["pin"], [x["pin"] for x in model["receivers"]]
@@ -257,9 +285,15 @@ def test_the_closed_form_channel_matches_its_known_answer(request, which):
         bound = np.max(np.abs(np.diff(v[sel], 2))) / 8.0
         return v[sel], bound
     tau = 10 * max(c_pad.values()) * z                                # the pads' C settled (e^-10)
-    drv_v, drv_b = plateau(v_drv, T0_S + t_r + tau, T0_S + 2 * t_line - tau)
-    rx_v, rx_b = plateau(v_rx, T0_S + t_line + t_r + tau, T0_S + 3 * t_line - tau)
+    drv_v, drv_b = plateau(v_drv, T0_S + t_r + tau, T0_S + 2 * t_line / n - tau)
+    rx_v, rx_b = plateau(v_rx, T0_S + t_line + t_r + tau, T0_S + t_line + 2 * t_line / n - tau)
     assert drv_v.size > 10 and rx_v.size > 10
+    if which == "long":                  # the gate can fail on R_dc here (criterion: docstring)
+        tol_v = err_v + rx_b
+        lossless = 2 * SWING_V * z / (R_OUT_OHM + z)
+        one_piece = 2 * SWING_V * z / (R_OUT_OHM + r_k + z)          # the (N-1) factor left out
+        assert n == 2 and lossless - v_far >= 2 * tol_v and one_piece - v_far >= 2 * tol_v, (
+            lossless - v_far, one_piece - v_far, tol_v)
     assert np.max(np.abs(drv_v - v_pad)) <= err_v + drv_b + 1e-9 * SWING_V, (drv_v.min(), drv_v.max(), v_pad)
     assert np.max(np.abs(rx_v - v_far)) <= err_v + rx_b + 1e-9 * SWING_V, (rx_v.min(), rx_v.max(), v_far)
 
