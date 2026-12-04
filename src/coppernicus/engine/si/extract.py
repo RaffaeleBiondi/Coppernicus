@@ -126,6 +126,7 @@ from coppernicus.engine.si.sections import (
     GRID_MM,
     ROLE_FLOATING,
     ROLE_NEIGHBOUR,
+    Cancel,
     ChannelSections,
     Cut,
     CutCopper,
@@ -134,6 +135,7 @@ from coppernicus.engine.si.sections import (
     Region,
     Section,
     SectionIssue,
+    check_cancelled,
 )
 from coppernicus.engine.si.stackup import SiStackup
 from coppernicus.engine.si.topology import NetGraph
@@ -159,6 +161,7 @@ from coppernicus.engine.si.xsection_accuracy import (
     PairModes,
 )
 from coppernicus.engine.si.xsection_accuracy import extract as extract_section
+from coppernicus.engine.solve import Cancelled
 
 #: Bumped whenever this module's results change for the same inputs (it is in every cache key).
 EXTRACTOR_VERSION = "si-extract-2"
@@ -1322,6 +1325,8 @@ def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Option
             asked = next(gen) if sent is None else gen.send(sent)
         except StopIteration as stop:
             rows[k][2] = stop.value
+        except Cancelled:
+            raise                       # the caller's, not this section's error
         except (ValueError, RuntimeError) as err:
             rows[k][3] = err
         else:
@@ -1332,10 +1337,13 @@ def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Option
         rows.append([s, w0, None, None])
         advance(k, _grow(cutter, s, w0, settings), None)
     while live:
+        runner.check()
         waiting = [k for k in sorted(live) if live[k][1][0] == _CUTS]
         if waiting:
             try:
                 cutter.cuts([c for k in waiting for c in live[k][1][1]])
+            except Cancelled:
+                raise
             except (ValueError, RuntimeError):
                 pass                # each section takes its cuts itself next: an error stops only its own
             for k in waiting:
@@ -1422,11 +1430,19 @@ def _extract_worker(cut: Cut, settings: ExtractorSettings) -> Tuple[dict, bool]:
 class _Runner:
     """The jobs of one channel extraction: in a process pool (spawn) when ``workers`` > 1, started for
     the first batch of more than one job and reused for every later one, closed at the end; else in
-    this process. Results in job order, each with its ValueError or RuntimeError (None: it ran)."""
+    this process. Results in job order, each with its ValueError or RuntimeError (None: it ran).
+    ``cancelled()`` (optional) is asked before each job run here and before each pool result taken;
+    True raises :class:`~coppernicus.engine.solve.Cancelled` (the pool's jobs not started are
+    dropped)."""
 
-    def __init__(self, workers: int):
+    def __init__(self, workers: int, cancelled: Cancel = None):
         self.workers = workers
+        self.cancelled = cancelled
         self._pool = None
+
+    def check(self) -> None:
+        """Raise :class:`~coppernicus.engine.solve.Cancelled` when ``cancelled()`` says True."""
+        check_cancelled(self.cancelled, "SI extraction")
 
     def pooled(self, n_jobs: int) -> bool:
         """Whether a batch of ``n_jobs`` runs in the pool."""
@@ -1437,6 +1453,7 @@ class _Runner:
         if not self.pooled(len(jobs)):
             out = []
             for job in jobs:
+                self.check()
                 try:
                     out.append((fn(*job), None))
                 except (ValueError, RuntimeError) as err:
@@ -1450,11 +1467,17 @@ class _Runner:
                                              mp_context=multiprocessing.get_context("spawn"))
         futures = [self._pool.submit(fn, *job) for job in jobs]
         out = []
-        for f in futures:
-            try:
-                out.append((f.result(), None))
-            except (ValueError, RuntimeError) as err:
-                out.append((None, err))
+        try:
+            for f in futures:
+                self.check()
+                try:
+                    out.append((f.result(), None))
+                except (ValueError, RuntimeError) as err:
+                    out.append((None, err))
+        except Cancelled:
+            for f in futures:
+                f.cancel()
+            raise
         return out, True
 
     def close(self) -> None:
@@ -1511,6 +1534,7 @@ class _Batch:
                 self.solves += 1
             return
         for cut in pending:
+            self.runner.check()
             try:
                 e = _solve_cut(cut, self.settings, self.cache, cache_key(cut, self.settings))
             except (ValueError, RuntimeError) as err:
@@ -1558,8 +1582,8 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
                     reference_nets: ReferenceNets, stackup: SiStackup, *, window_mm: Optional[float] = None,
                     settings: Optional[ExtractorSettings] = None, cache: Optional[ExtractionCache] = None,
                     workers: int = 1, t_r_s: Optional[float] = None,
-                    waveform_error_pct_of_swing: float = DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING
-                    ) -> ChannelExtraction:
+                    waveform_error_pct_of_swing: float = DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING,
+                    cancelled: Cancel = None) -> ChannelExtraction:
     """The line constants of ``path`` (its sections by Task 1.4, inputs as :func:`channel_sections`):
     per section the coupling window grown per spec A9, non-uniform pieces split to the error target,
     every distinct cut extracted once with error control, through ``cache`` (None: the default cache);
@@ -1567,7 +1591,11 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
     (the results are the same, bit for bit). ``t_r_s``: the edge's 0-100 % ramp time (s; convert a
     measured 20-80 % or 10-90 % time with :func:`ramp_time_0_100_s`); given, electrically short pieces
     take one cut and no subdivision (module docstring), ``waveform_error_pct_of_swing`` being the budget
-    ε (% of the swing). See the module docstring for every rule."""
+    ε (% of the swing). ``cancelled()`` (optional) is asked inside every section walk (before each
+    piece and cut batch), before each window-growth round and cut batch, before each cut solved in
+    this process and before each result taken from the pool: True raises
+    :class:`~coppernicus.engine.solve.Cancelled` there (within one walk or one cut batch). See the
+    module docstring for every rule."""
     if not (isinstance(workers, int) and workers >= 1):
         raise ValueError(f"workers must be an int >= 1, not {workers!r}")
     if t_r_s is not None and not (math.isfinite(t_r_s) and t_r_s > 0):
@@ -1575,7 +1603,7 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
     if not (math.isfinite(waveform_error_pct_of_swing) and 0 < waveform_error_pct_of_swing < 100):
         raise ValueError("waveform_error_pct_of_swing must be a percentage above 0 and below 100, not "
                          f"{waveform_error_pct_of_swing!r}")
-    runner = _Runner(workers)
+    runner = _Runner(workers, cancelled)
     try:
         return _extract_channel(board, graph, path, reference_nets, stackup, window_mm, settings, cache,
                                 runner, t_r_s, waveform_error_pct_of_swing)
@@ -1593,7 +1621,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     settings = ExtractorSettings() if settings is None else settings
     cache = default_cache() if cache is None else cache
     before = dict(cache.stats)
-    cutter = PathCutter(board, graph, path, reference_nets, stackup)
+    cutter = PathCutter(board, graph, path, reference_nets, stackup, cancelled=runner.cancelled)
     base = cutter.sections(window_mm)
     t_sections = time.perf_counter()
     counts = {"probes": 0, "probes_parallel": 0}

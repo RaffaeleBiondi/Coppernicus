@@ -121,7 +121,7 @@ import bisect
 import hashlib
 import math
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import shapely
@@ -155,6 +155,7 @@ from coppernicus.engine.si.xsection import (
     DomainBox,
     PolygonShape,
 )
+from coppernicus.engine.solve import Cancelled
 
 #: Events closer than this (mm) are one; positions and lengths are exact to well within it.
 EVENT_TOL_MM = 1e-9
@@ -205,6 +206,18 @@ XY = Tuple[float, float]
 
 class SectionsError(EngineError):
     """Input the sections cannot be built from (path, nets, window, stackup)."""
+
+
+#: A caller's ``cancelled()``: asked before each piece of a walk and each of its cut batches (and
+#: each batch of :meth:`PathCutter.cuts`); True stops there with :class:`Cancelled` (a RuntimeError:
+#: whoever handles errors per section or per channel lets it through).
+Cancel = Optional[Callable[[], bool]]
+
+
+def check_cancelled(cancelled: Cancel, what: str = "SI sections") -> None:
+    """Raise :class:`~coppernicus.engine.solve.Cancelled` when ``cancelled()`` says True."""
+    if cancelled is not None and cancelled():
+        raise Cancelled(f"{what} cancelled")
 
 
 # ====================================================================== output
@@ -1227,8 +1240,9 @@ class _Run:
 
 
 def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float], s0: float, s1: float,
-                notes: List[str]) -> List[_Run]:
-    """The stretches of (s0, s1) with one cut (module docstring "Events and sections")."""
+                notes: List[str], cancelled: Cancel = None) -> List[_Run]:
+    """The stretches of (s0, s1) with one cut (module docstring "Events and sections");
+    ``cancelled()`` asked before each batch of cuts."""
     lo, hi = frame.lo, frame.hi
     cands = _candidates(frame, shapes, crits, s0, s1, lo, hi)
     tree = STRtree([shapely.box(*sh.bbox) for sh in shapes]) if len(shapes) > 4 else None
@@ -1238,6 +1252,7 @@ def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
     signed: Dict[float, tuple] = {}                 # the fetched cuts' signatures (toward None)
 
     def fetch(wanted: Sequence[Tuple[float, Optional[float]]]) -> None:
+        check_cancelled(cancelled)
         if not _BATCHED:
             return
         todo = [w for w in dict.fromkeys(wanted) if w not in fetched]
@@ -1590,7 +1605,7 @@ ReferenceNets = Union[Sequence[str], Mapping[Union[str, int], Sequence[str]]]
 
 def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: Path,
                      reference_nets: ReferenceNets, stackup: SiStackup, *,
-                     window_mm: Optional[float] = None) -> ChannelSections:
+                     window_mm: Optional[float] = None, cancelled: Cancel = None) -> ChannelSections:
     """The sections and regions of ``path`` (a path of ``graph``, Task 1.2's graph of one net of
     ``board``), with one cut per section. ``reference_nets``: the nets the user confirmed as
     references (Task 1.3 proposes them; never chosen here), either per copper layer
@@ -1602,8 +1617,9 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     ``window_mm``: the coupling window's half-width (default: module docstring). Raises
     :class:`SectionsError` on a path not of this graph, an unknown layer, an unknown or own
     reference net, a window not wider than a track, or a stackup without the board's
-    dielectrics."""
-    return _channel_sections(board, graph, path, reference_nets, stackup, window_mm, {})
+    dielectrics. ``cancelled()`` (optional) is asked before each piece of the walk and each of its
+    cut batches; True raises :class:`~coppernicus.engine.solve.Cancelled`."""
+    return _channel_sections(board, graph, path, reference_nets, stackup, window_mm, {}, cancelled)
 
 
 def _corridor_key(pieces: Sequence[Tuple[Edge, float, float]]) -> tuple:
@@ -1627,9 +1643,10 @@ def _corridor_copper(snap: BoardSnapshot, net: str, pieces: Sequence[Tuple[Edge,
 
 def _channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: Path,
                       reference_nets: ReferenceNets, stackup: SiStackup, window_mm: Optional[float],
-                      coppers: Dict[tuple, "_Copper"]) -> ChannelSections:
+                      coppers: Dict[tuple, "_Copper"], cancelled: Cancel = None) -> ChannelSections:
     """:func:`channel_sections`, the copper clipped to the corridor taken from (and kept in)
     ``coppers`` (:func:`_corridor_copper`; :class:`PathCutter` shares it with its cuts)."""
+    check_cancelled(cancelled)
     snap = board.snapshot if isinstance(board, Board) else board
     net = graph.net
     names = set(snap.net_names())
@@ -1849,7 +1866,8 @@ def _channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path:
         crits = sorted({pw.lo, -w2, 0.0, w2, pw.hi})
         others = copper.others_near(pw.frame.bbox())
         for s0, s1 in parts:
-            pw.runs.extend(_runs_along(pw.frame, others, crits, s0, s1, notes))
+            check_cancelled(cancelled)
+            pw.runs.extend(_runs_along(pw.frame, others, crits, s0, s1, notes, cancelled))
 
     # ---- sections
     slivers: Dict[int, int] = {}            # id(cut) -> its chords dropped (< MIN_CHORD_MM)
@@ -2192,16 +2210,20 @@ class PathCutter:
     walk of two windows that give every piece the same window (a window equal to every piece's
     default and the default), the results differing only in their window assumption; every cut
     asked (by position, window and toward), :meth:`cuts` evaluating those not yet kept in one batch
-    per piece and window."""
+    per piece and window.
+
+    ``cancelled()`` (optional) is asked by every walk (:func:`channel_sections`) and before each
+    batch of :meth:`cuts`; True raises :class:`~coppernicus.engine.solve.Cancelled`."""
 
     def __init__(self, board: Union[Board, BoardSnapshot], graph: NetGraph, path: Path,
-                 reference_nets: ReferenceNets, stackup: SiStackup):
+                 reference_nets: ReferenceNets, stackup: SiStackup, cancelled: Cancel = None):
         snap = board.snapshot if isinstance(board, Board) else board
         self._board, self._snap, self._graph, self._path = board, snap, graph, path
         self._reference_input, self._stackup = reference_nets, stackup
+        self.cancelled = cancelled
         self._coppers: Dict[tuple, _Copper] = {}         # by corridor (_corridor_key), walks' and cuts'
         self._default = _channel_sections(board, graph, path, reference_nets, stackup, None,
-                                          self._coppers)                                    # validates
+                                          self._coppers, cancelled)                         # validates
         self._sections: Dict[Optional[float], ChannelSections] = {None: self._default}
         self.net = graph.net
         self.reference_nets = dict(self._default.reference_nets)
@@ -2237,7 +2259,7 @@ class PathCutter:
             if walk is None:
                 walk = self._walks[key] = _channel_sections(self._board, self._graph, self._path,
                                                             self._reference_input, self._stackup, window_mm,
-                                                            self._coppers)
+                                                            self._coppers, self.cancelled)
                 self._sections[window_mm] = walk
             else:       # the same walk; only the window assumption says how the window was set
                 assumptions = list(walk.assumptions)
@@ -2326,10 +2348,14 @@ class PathCutter:
         """:meth:`cut` of each (path_mm, window_mm, toward_mm) of ``requests``, in order: the cuts not
         yet kept evaluated together, one batch per piece and window (:func:`_evaluate_many`, the
         same cuts as one at a time). A request that fails raises what :meth:`cut` raises, the first
-        failing one in order, as taking them one at a time does (the cuts before it kept)."""
+        failing one in order, as taking them one at a time does (the cuts before it kept).
+        ``cancelled()`` is asked first and before each batch."""
+        check_cancelled(self.cancelled)
         if _BATCHED:
             try:
                 self._cuts_together(requests)
+            except Cancelled:
+                raise
             except Exception:       # noqa: BLE001 - taken one at a time next, which raises in order
                 pass
         return [self.cut(*req) for req in requests]
@@ -2341,6 +2367,7 @@ class PathCutter:
                 k, s, toward = self._request(req[0], req[2])
                 todo.setdefault((k, req[1]), []).append((req, s, toward))
         for (k, window_mm), items in todo.items():
+            check_cancelled(self.cancelled)
             frame, lo, hi, shapes, tree = self._piece(k, window_mm)
             found = _evaluate_many(frame, [s for _, s, _ in items], [t for _, _, t in items], shapes, lo, hi,
                                    tree)
