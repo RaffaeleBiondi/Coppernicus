@@ -7,7 +7,7 @@ This page holds the technical background. To use the program, start from the
 
 ```mermaid
 flowchart LR
-    A[".kicad_pcb / ODB++ / HyperLynx"] --> B["engine.Board<br/>(read-only import)"]
+    A[".kicad_pcb / ODB++ / HyperLynx / EasyEDA Pro"] --> B["engine.Board<br/>(read-only import)"]
     P["Project file<br/>rails · sources · loads · limits"] --> S
     B --> S["engine.solve_rail<br/>mesh + 2.5D DC FEM"]
     S --> R["results<br/>plain arrays per layer"]

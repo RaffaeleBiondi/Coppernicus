@@ -1,4 +1,5 @@
-"""An opened board, read through KiPI's importers (``.kicad_pcb``, ODB++, HyperLynx, snapshots).
+"""An opened board, read through KiPI's importers (``.kicad_pcb``, ODB++, HyperLynx, EasyEDA Pro
+``.epro2`` (experimental), snapshots).
 
 The board file is only ever read. Everything the rest of Coppernicus needs to know about
 the board (nets, layers, parts and pins, net ties, outline, copper) is asked here.
@@ -81,6 +82,37 @@ class _Collect(logging.Handler):
             self.messages.append(record.getMessage())
 
 
+# An ODB++ copper layer thinner than this comes with a warning (mm; about a quarter ounce):
+# KiPI 1.0.2 reads a .copper_weight above 5 as micrometres (EasyEDA Pro writes them there,
+# kipi/sources/odbpp/reader.py:210-231), so a layer of 6 to 9 oz written in ounces comes in at
+# 6 to 9 µm.
+ODB_THIN_COPPER_MM = 0.009
+ODB_FORMATS = ("odbpp", "easyeda-odb")          # KiPI's source_format of an ODB++ job
+EPRO2_FORMAT = "easyeda-epro2"
+
+
+def format_notes(snap: BoardSnapshot) -> List[str]:
+    """The board's warnings that come from its file format: an EasyEDA Pro project is read
+    through KiPI's new reader (experimental here); an ODB++ copper layer thinner than
+    :data:`ODB_THIN_COPPER_MM` may be a heavy layer whose weight was read as micrometres."""
+    fmt = getattr(snap, "source_format", "")
+    out = []
+    if fmt == EPRO2_FORMAT:
+        out.append("EasyEDA Pro (.epro2) projects are experimental in Coppernicus: read through KiPI's "
+                   "new reader and tried only on KiPI's own small sample; check the stackup, nets and "
+                   "parts. Such a project has no KiCad fields: the rails, sources and loads come from "
+                   "the project file.")
+    if fmt in ODB_FORMATS:
+        for cu in snap.stackup.copper:
+            if cu.thickness_mm < ODB_THIN_COPPER_MM:
+                out.append(f"ODB++ copper layer {cu.name} comes in {cu.thickness_mm * 1000:.3g} µm thick, "
+                           f"thinner than about {ODB_THIN_COPPER_MM * 1000:g} µm: KiPI reads an ODB++ copper "
+                           "weight above 5 as micrometres (as EasyEDA Pro writes it), so a layer of 6 oz "
+                           "or more written in ounces comes in that many µm thick. Check the layer's "
+                           "copper in the export; the project file's copper_thickness_mm sets it.")
+    return out
+
+
 def _pin_key(pin: str):
     return (len(pin), pin)
 
@@ -114,7 +146,7 @@ class Board:
         finally:
             logger.removeHandler(collect)
         joined = zone_seams.join_touching_fills(snap)
-        return cls(snap, path, [*collect.messages, *joined])
+        return cls(snap, path, [*format_notes(snap), *collect.messages, *joined])
 
     # ------------------------------------------------------------------ basics
     @property
@@ -347,5 +379,6 @@ class Board:
 
 
 def board_file_filter() -> str:
-    """A Qt file-dialog filter for every board format the engine reads."""
-    return registry.file_filter()
+    """A Qt file-dialog filter for every board format the engine reads (KiPI's), EasyEDA Pro's
+    marked experimental."""
+    return registry.file_filter().replace("EasyEDA Pro (epro2) (", "EasyEDA Pro (epro2, experimental) (")

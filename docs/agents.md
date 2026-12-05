@@ -1180,8 +1180,8 @@ setting with the others.
 - **The HTML report's maps are sampled on cells** (see [HTML report](#html-report)). Features
   smaller than a cell, such as a hole or a very thin track, can look blocky or vanish in the
   map, while the numbers, the problems and the probes stay exact.
-- **KiCad footprint fields are read from `.kicad_pcb` files only**, not from ODB++, HyperLynx
-  or snapshots. Remote sense cannot be a field yet.
+- **KiCad footprint fields are read from `.kicad_pcb` files only**, not from ODB++, HyperLynx,
+  EasyEDA Pro or snapshots. Remote sense cannot be a field yet.
 - **Tested** on macOS, with synthetic boards and the SDK's own client (in memory and over stdio).
   Registration in Claude Code and Claude Desktop follows their documented commands but has not
   been run in those hosts yet. The tests run in CI on Ubuntu, macOS and Windows, all required.

@@ -323,7 +323,8 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
 
     @mcp.tool(annotations=READ_ONLY)
     def open_board(path: Annotated[str, Field(description="Absolute path to a .kicad_pcb (or ODB++, "
-                                                          "HyperLynx, KiPI snapshot) file.")]
+                                                          "HyperLynx, EasyEDA Pro .epro2 (experimental), "
+                                                          "KiPI snapshot) file.")]
                    ) -> dict[str, Any]:
         """Open a board read-only. Returns board_id, copper layers with thickness, counts,
         outline bounding box and import warnings. Reopening an unchanged file returns the
