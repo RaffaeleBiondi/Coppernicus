@@ -569,8 +569,9 @@ def test_assumptions_name_the_model_the_dielectric_and_the_open_loop(quick):
     a = r.assumptions
     assert a[0] == ("AC model (KiPI): rail and ground copper as 2.5D sheets with two faces; facing "
                     "copper gives the plane capacitance ε₀·εr/h·(1 − j·tanδ) and the loop inductance "
-                    "μ₀·h per square; plated barrels are resistors; capacitors, links and probes are "
-                    "lumped ports.")
+                    "μ₀·h per square, lowered to a microstrip's under copper narrower than about 2.3 "
+                    "times its distance to the wider copper it faces (a trace over a plane); plated "
+                    "barrels are resistors; capacitors, links and probes are lumped ports.")
     for line in (
             "Open-loop PDN impedance: the source U1 is left out of the AC model, so |Z| rises below "
             "its control loop bandwidth, 100 kHz; targets are judged only above it.",
