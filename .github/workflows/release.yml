@@ -120,6 +120,95 @@ jobs:
           echo "exit code $code (expected 1)"
           test "$code" -eq 1
           ls "$out"/*_tree_report.html "$out"/*_tree_summary.json "$out"/*_temperature_F.Cu.png
+      # Signal integrity on the same copy of examples/si: the line constants, the channel against
+      # relaxed limits and tight ones (si-tight fails on purpose), then the synthetic IBIS file
+      # imported (its .pkg comes with it) and the IBIS example solved. Each run has its own
+      # --out. The IBIS library is a folder under the runner's temporary one
+      # (COPPERNICUS_IBIS_LIBRARY, on every SI step): the smoke never touches the Documents
+      # folder. The packaged app extracts in one process; from a source install, one process and
+      # a cold cache, each step takes seconds (Task 6.2): the 10-minute floor.
+      - name: "si extract: the SI example's line constants (si-relaxed: Z0 inside the limits, exit 0)"
+        timeout-minutes: 10   # 2.5 s from a source install
+        env:
+          COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}/coppernicus-site-packages
+          COPPERNICUS_IBIS_LIBRARY: ${{ runner.temp }}/coppernicus-ibis-library
+        run: |
+          out="$RUNNER_TEMP/smoke/si-extract-relaxed"
+          code=0
+          dist/Coppernicus.app/Contents/MacOS/Coppernicus si extract \
+            "$RUNNER_TEMP/examples/si/si-relaxed.coppernicus.yml" --out "$out" || code=$?
+          echo "exit code $code (expected 0)"
+          test "$code" -eq 0
+          ls "$out"/*_si_summary.json "$out"/*_si.csv "$out"/*_si_z0.png
+      - name: "si extract: the same line against tight Z0 limits (si-tight: outside them on purpose, exit 1)"
+        timeout-minutes: 10   # 2.6 s from a source install
+        env:
+          COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}/coppernicus-site-packages
+          COPPERNICUS_IBIS_LIBRARY: ${{ runner.temp }}/coppernicus-ibis-library
+        run: |
+          out="$RUNNER_TEMP/smoke/si-extract-tight"
+          code=0
+          dist/Coppernicus.app/Contents/MacOS/Coppernicus si extract \
+            "$RUNNER_TEMP/examples/si/si-tight.coppernicus.yml" --out "$out" || code=$?
+          echo "exit code $code (expected 1)"
+          test "$code" -eq 1
+          ls "$out"/*_si_summary.json "$out"/*_si.csv "$out"/*_si_z0.png
+      - name: "si solve: the SI example's channel (si-relaxed: every limit holds, exit 0)"
+        timeout-minutes: 10   # 1.4 s from a source install
+        env:
+          COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}/coppernicus-site-packages
+          COPPERNICUS_IBIS_LIBRARY: ${{ runner.temp }}/coppernicus-ibis-library
+        run: |
+          out="$RUNNER_TEMP/smoke/si-relaxed"
+          code=0
+          dist/Coppernicus.app/Contents/MacOS/Coppernicus si solve \
+            "$RUNNER_TEMP/examples/si/si-relaxed.coppernicus.yml" --out "$out" --html || code=$?
+          echo "exit code $code (expected 0)"
+          test "$code" -eq 0
+          ls "$out"/*_si_solve.json "$out"/*_si_report.html "$out"/*_si_waves.csv "$out"/*_si_waves.png \
+            "$out"/*_si_z0.png
+      - name: "si solve: the same channel against tight limits (si-tight: fails on purpose, exit 1)"
+        timeout-minutes: 10   # 1.4 s from a source install
+        env:
+          COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}/coppernicus-site-packages
+          COPPERNICUS_IBIS_LIBRARY: ${{ runner.temp }}/coppernicus-ibis-library
+        run: |
+          out="$RUNNER_TEMP/smoke/si-tight"
+          code=0
+          dist/Coppernicus.app/Contents/MacOS/Coppernicus si solve \
+            "$RUNNER_TEMP/examples/si/si-tight.coppernicus.yml" --out "$out" --html || code=$?
+          echo "exit code $code (expected 1)"
+          test "$code" -eq 1
+          ls "$out"/*_si_solve.json "$out"/*_si_report.html "$out"/*_si_waves.csv "$out"/*_si_waves.png \
+            "$out"/*_si_z0.png
+      - name: "si ibis import: the example's synthetic IBIS file and its .pkg into a runner-temporary library"
+        timeout-minutes: 10   # 0.4 s from a source install
+        env:
+          COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}/coppernicus-site-packages
+          COPPERNICUS_IBIS_LIBRARY: ${{ runner.temp }}/coppernicus-ibis-library
+        run: |
+          code=0
+          dist/Coppernicus.app/Contents/MacOS/Coppernicus si ibis import \
+            "$RUNNER_TEMP/examples/si/synthetic_io33.ibs" || code=$?
+          echo "exit code $code (expected 0)"
+          test "$code" -eq 0
+          ls "$COPPERNICUS_IBIS_LIBRARY"/*/synthetic_io33.ibs "$COPPERNICUS_IBIS_LIBRARY"/*/synthetic_io33.pkg
+      - name: "si solve: the IBIS example (si-ibis, its models from that library: passes, exit 0)"
+        timeout-minutes: 10   # 2.6 s from a source install
+        env:
+          COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}/coppernicus-site-packages
+          COPPERNICUS_IBIS_LIBRARY: ${{ runner.temp }}/coppernicus-ibis-library
+        run: |
+          out="$RUNNER_TEMP/smoke/si-ibis"
+          code=0
+          dist/Coppernicus.app/Contents/MacOS/Coppernicus si solve \
+            "$RUNNER_TEMP/examples/si/si-ibis.coppernicus.yml" --out "$out" --html || code=$?
+          echo "exit code $code (expected 0)"
+          test "$code" -eq 0
+          ls "$out"/*_si_solve.json "$out"/*_si_report.html "$out"/*_si_waves.csv "$out"/*_si_waves.png \
+            "$out"/*_si_z0.png
+          # the library stayed under the runner's temporary folder: no default one (Documents/Coppernicus/IBIS)
+          test ! -e "$HOME/Documents/Coppernicus/IBIS"
       - uses: actions/upload-artifact@v7
         with:
           name: coppernicus-macos-arm64
@@ -238,6 +327,111 @@ jobs:
           foreach ($f in "*_tree_report.html", "*_tree_summary.json", "*_temperature_F.Cu.png") {
             if (-not (Test-Path (Join-Path $out $f))) { Write-Output "missing: $out\$f"; exit 1 }
           }
+          exit 0
+      # Signal integrity, as on macOS: each run its own --out, the IBIS library under the
+      # runner's temporary folder (never the Documents folder), the 10-minute floor (Task 6.2).
+      # The synthetic .ibs/.pkg are checked out byte for byte (.gitattributes: -text): their
+      # sha256 in si-ibis.coppernicus.yml holds on Windows too.
+      - name: "si extract: the SI example's line constants (si-relaxed: Z0 inside the limits, exit 0)"
+        shell: pwsh
+        timeout-minutes: 10   # 2.5 s from a source install
+        env:
+          COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}\coppernicus-site-packages
+          COPPERNICUS_IBIS_LIBRARY: ${{ runner.temp }}\coppernicus-ibis-library
+        run: |
+          $out = "$env:RUNNER_TEMP\smoke\si-extract-relaxed"
+          dist\Coppernicus\coppernicus-cli.exe si extract "$env:RUNNER_TEMP\examples\si\si-relaxed.coppernicus.yml" --out $out
+          $code = $LASTEXITCODE
+          Write-Output "exit code $code (expected 0)"
+          if ($code -ne 0) { exit 1 }
+          foreach ($f in "*_si_summary.json", "*_si.csv", "*_si_z0.png") {
+            if (-not (Test-Path (Join-Path $out $f))) { Write-Output "missing: $out\$f"; exit 1 }
+          }
+          exit 0
+      - name: "si extract: the same line against tight Z0 limits (si-tight: outside them on purpose, exit 1)"
+        shell: pwsh
+        timeout-minutes: 10   # 2.6 s from a source install
+        env:
+          COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}\coppernicus-site-packages
+          COPPERNICUS_IBIS_LIBRARY: ${{ runner.temp }}\coppernicus-ibis-library
+        run: |
+          $out = "$env:RUNNER_TEMP\smoke\si-extract-tight"
+          $PSNativeCommandUseErrorActionPreference = $false   # the exit 1 is checked below, not thrown
+          dist\Coppernicus\coppernicus-cli.exe si extract "$env:RUNNER_TEMP\examples\si\si-tight.coppernicus.yml" --out $out
+          $code = $LASTEXITCODE
+          Write-Output "exit code $code (expected 1)"
+          if ($code -ne 1) { exit 1 }
+          foreach ($f in "*_si_summary.json", "*_si.csv", "*_si_z0.png") {
+            if (-not (Test-Path (Join-Path $out $f))) { Write-Output "missing: $out\$f"; exit 1 }
+          }
+          exit 0
+      - name: "si solve: the SI example's channel (si-relaxed: every limit holds, exit 0)"
+        shell: pwsh
+        timeout-minutes: 10   # 1.4 s from a source install
+        env:
+          COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}\coppernicus-site-packages
+          COPPERNICUS_IBIS_LIBRARY: ${{ runner.temp }}\coppernicus-ibis-library
+        run: |
+          $out = "$env:RUNNER_TEMP\smoke\si-relaxed"
+          dist\Coppernicus\coppernicus-cli.exe si solve "$env:RUNNER_TEMP\examples\si\si-relaxed.coppernicus.yml" --out $out --html
+          $code = $LASTEXITCODE
+          Write-Output "exit code $code (expected 0)"
+          if ($code -ne 0) { exit 1 }
+          foreach ($f in "*_si_solve.json", "*_si_report.html", "*_si_waves.csv", "*_si_waves.png", "*_si_z0.png") {
+            if (-not (Test-Path (Join-Path $out $f))) { Write-Output "missing: $out\$f"; exit 1 }
+          }
+          exit 0
+      - name: "si solve: the same channel against tight limits (si-tight: fails on purpose, exit 1)"
+        shell: pwsh
+        timeout-minutes: 10   # 1.4 s from a source install
+        env:
+          COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}\coppernicus-site-packages
+          COPPERNICUS_IBIS_LIBRARY: ${{ runner.temp }}\coppernicus-ibis-library
+        run: |
+          $out = "$env:RUNNER_TEMP\smoke\si-tight"
+          $PSNativeCommandUseErrorActionPreference = $false   # the exit 1 is checked below, not thrown
+          dist\Coppernicus\coppernicus-cli.exe si solve "$env:RUNNER_TEMP\examples\si\si-tight.coppernicus.yml" --out $out --html
+          $code = $LASTEXITCODE
+          Write-Output "exit code $code (expected 1)"
+          if ($code -ne 1) { exit 1 }
+          foreach ($f in "*_si_solve.json", "*_si_report.html", "*_si_waves.csv", "*_si_waves.png", "*_si_z0.png") {
+            if (-not (Test-Path (Join-Path $out $f))) { Write-Output "missing: $out\$f"; exit 1 }
+          }
+          exit 0
+      - name: "si ibis import: the example's synthetic IBIS file and its .pkg into a runner-temporary library"
+        shell: pwsh
+        timeout-minutes: 10   # 0.4 s from a source install
+        env:
+          COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}\coppernicus-site-packages
+          COPPERNICUS_IBIS_LIBRARY: ${{ runner.temp }}\coppernicus-ibis-library
+        run: |
+          dist\Coppernicus\coppernicus-cli.exe si ibis import "$env:RUNNER_TEMP\examples\si\synthetic_io33.ibs"
+          $code = $LASTEXITCODE
+          Write-Output "exit code $code (expected 0)"
+          if ($code -ne 0) { exit 1 }
+          foreach ($f in "synthetic_io33.ibs", "synthetic_io33.pkg") {
+            if (-not (Test-Path (Join-Path $env:COPPERNICUS_IBIS_LIBRARY "*\$f"))) { Write-Output "not in the library: $f"; exit 1 }
+          }
+          exit 0
+      - name: "si solve: the IBIS example (si-ibis, its models from that library: passes, exit 0)"
+        shell: pwsh
+        timeout-minutes: 10   # 2.6 s from a source install
+        env:
+          COPPERNICUS_SITE_PACKAGES: ${{ runner.temp }}\coppernicus-site-packages
+          COPPERNICUS_IBIS_LIBRARY: ${{ runner.temp }}\coppernicus-ibis-library
+        run: |
+          $out = "$env:RUNNER_TEMP\smoke\si-ibis"
+          dist\Coppernicus\coppernicus-cli.exe si solve "$env:RUNNER_TEMP\examples\si\si-ibis.coppernicus.yml" --out $out --html
+          $code = $LASTEXITCODE
+          Write-Output "exit code $code (expected 0)"
+          if ($code -ne 0) { exit 1 }
+          foreach ($f in "*_si_solve.json", "*_si_report.html", "*_si_waves.csv", "*_si_waves.png", "*_si_z0.png") {
+            if (-not (Test-Path (Join-Path $out $f))) { Write-Output "missing: $out\$f"; exit 1 }
+          }
+          # the library stayed under the runner's temporary folder: no default one (Documents\Coppernicus\IBIS;
+          # GetFolderPath gives "" when the runner has no Documents folder)
+          $documents = [Environment]::GetFolderPath("MyDocuments")
+          if ($documents -and (Test-Path (Join-Path $documents "Coppernicus\IBIS"))) { Write-Output "a library in $documents"; exit 1 }
           exit 0
       - uses: actions/upload-artifact@v7
         with:
