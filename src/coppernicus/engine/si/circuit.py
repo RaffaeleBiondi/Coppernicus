@@ -391,8 +391,8 @@ class TLine:
     path to ground: the line is lossless with no conductance G), so it is a DC path for the
     floating-node check. Simulated by Branin's method of characteristics in
     :mod:`coppernicus.engine.si.tline` (registered with the engine when ``transient`` is imported),
-    which needs ``delay_s`` >= the step h; a shorter line is the IR builder's to replace by a lumped
-    π model (M2)."""
+    which needs ``delay_s`` >= the step h; the IR builder (``build.py``) merges or drops short sections
+    and the start step is at most the shortest line kept (rule B)."""
 
     name: str
     p1: str

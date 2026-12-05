@@ -1,5 +1,6 @@
-"""SI service (0.6, M1): the channel proposal and the line extraction as plain documents, the one
-entry point of the CLI (``coppernicus si propose|extract``), the MCP server and the GUI (spec A1).
+"""SI service (0.6): the channel proposal, the line extraction, the solve, the sweep and the netlist
+export as plain documents, the one entry point of the CLI (``coppernicus si propose|extract|solve|
+sweep|export``), the MCP server and the GUI (spec A1).
 
 Functions, each taking an optional :class:`~coppernicus.service.session.Session` (boards opened
 once and reused; a fresh one when None) and returning JSON-serialisable data with a unit in every
@@ -44,8 +45,8 @@ Method (owner rulings of Task 1.8 and of its fix round):
   the reason); an accuracy shortfall never a fail; without a Z0 limit nothing judged
   (:mod:`coppernicus.signal_integrity`).
 * Edge time: ``si_extract``'s ``t_r_s`` reaches the extractor with ``si.options.
-  waveform_error_pct_of_swing`` (its electrically-short rule); the CLI passes none in M1 (no edge is
-  known before a driver model, M2).
+  waveform_error_pct_of_swing`` (its electrically-short rule); the CLI's ``si extract`` passes none
+  (no edge is known before a driver model); ``solve_si`` passes the driver's.
 * The channel's copper is cut into legs: per net, the shortest copper path from the pin it is
   entered by (the driver, or a series part's pin) to each pin it is left by (a receiver, or the
   next series part's pin), split where these paths part (a branch point) or where one ends inside
@@ -1116,11 +1117,11 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     ``said(channel, estimate)`` hears each channel's cost before it is solved; ``progress(text)``
     each leg; ``cancelled()`` is asked between legs and inside each leg's walks, cut batches and
     solves (a cancel there is the call's ``cancelled`` error, never a blocked channel). ``t_r_s``: the
-    edge's 0-100 % time for the
-    extractor's electrically-short rule (M2 gives the driver's; None in M1). ``material_ranges`` (Task 3.6,
-    carrying Task 4.1 into the document): each channel's ``material_ranges``, the effect of every cited
-    default over its typical range (each re-extracting the cuts that carry it at both ends, through the
-    cache: up to two more solves per such cut on a first run), with ``engine.si.variants.ASSUMPTIONS``."""
+    edge's 0-100 % time for the extractor's electrically-short rule (None from the CLI; ``solve_si``
+    uses the driver's). ``material_ranges`` (Task 3.6, carrying Task 4.1 into the document): each
+    channel's ``material_ranges``, the effect of every cited default over its typical range (each
+    re-extracting the cuts that carry it at both ends, through the cache: up to two more solves per such
+    cut on a first run), with ``engine.si.variants.ASSUMPTIONS``."""
     t0 = time.perf_counter()
     session = session or Session()
     path, proj, board, names, plans, blocked, load_warn = _load(project, channels, session)

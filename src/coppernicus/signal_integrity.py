@@ -1,6 +1,6 @@
-"""SI results (0.6, M1): the channel proposal and the line extraction as documents, the
-judgement of each section's line impedance, the extraction's accuracy, text, CSV and the Z0
-profile PNG (no engine, no Qt).
+"""SI results (0.6): the channel proposal, the line extraction, the solve and the sweep as
+documents, the judgement of each section's line impedance and of each receiver's waveforms, the
+accuracy, text, CSV and the PNGs (no engine, no Qt).
 
 What is judged (owner rulings of Task 1.8's fix round): each section's Z0 with its estimated
 extraction error, against the channel's own ``limits: {z0_min_ohm, z0_max_ohm}``
@@ -14,7 +14,8 @@ limit nothing is judged and the sections are only reported, as everywhere in Cop
 
 Short stretches are never judged. A section under :data:`SHORT_STRETCH_MM` (``short``), or one
 the extractor flags ``electrically_short`` (its own class: one cut at its middle, its reflection
-bounded by 2 tau / t_r whatever its impedance; only when an edge time is given, from M2), is listed
+bounded by 2 tau / t_r whatever its impedance; only when an edge time is given: si solve's driver
+edge, or si extract's t_r_s), is listed
 with its length and estimate and left out of the channel's verdict, whatever its estimate. 0.1 mm
 of line at an effective permittivity of about 3 is a delay of about 0.6 ps (0.1 mm x sqrt(3) / c):
 electrically short for edges of 100 ps and slower. But a section under 0.1 mm that something blocks
@@ -374,7 +375,7 @@ def extraction_verdict(channels: Sequence[SiChannelResult], blocked: Sequence[Di
 
 def run_accuracy(channels: Sequence[SiChannelResult], target_pct: float) -> Dict[str, Any]:
     """The accuracy over every channel (``accuracy`` of the document): as :func:`channel_accuracy`,
-    summed; ``timestep_err_v`` is None (no transient in M1)."""
+    summed; ``timestep_err_v`` is None (si extract runs no transient; si solve gives each corner's)."""
     accs = [channel_accuracy(ch) for ch in channels]
     keys = ("line_length_mm", "within_target_length_mm", "electrically_short_length_mm",
             "not_within_target_length_mm", "short_length_mm", "above_target_length_mm",

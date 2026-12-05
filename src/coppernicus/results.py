@@ -898,7 +898,7 @@ class ToleranceResult:
         return next((r for r in self.rows if load in (r.load, r.name)), None)
 
 
-# ---------------------------------------------------------------------- signal integrity (SI 0.6, M1)
+# ---------------------------------------------------------------------- signal integrity (SI 0.6)
 # Plain data from the service (coppernicus.service.si), read by coppernicus.signal_integrity:
 # no engine object reaches these. Positions along a leg are mm of its track length from the leg's
 # start (barrels count no length there), as the engine's sections; a route places its legs end to
@@ -915,9 +915,9 @@ class SiSegment:
     a non-uniform piece the engine could split no further while its variation was above its
     share of the target; ``depth``: how many halvings made it. ``electrically_short``: the
     extractor's own flag for a section too short to matter electrically, when it gives one (False
-    otherwise; only with an edge time, from M2), with ``reflection_bound_pct_of_swing`` (100 x
-    2 tau / t_r: its reflection at most that % of the swing whatever its impedance): its own
-    accuracy class, never within the target; like a length under
+    otherwise; only with an edge time: si solve's driver edge, or si extract's t_r_s), with
+    ``reflection_bound_pct_of_swing`` (100 x 2 tau / t_r: its reflection at most that % of the swing
+    whatever its impedance): its own accuracy class, never within the target; like a length under
     ``signal_integrity.SHORT_STRETCH_MM``, it is listed and never judged."""
     index: int
     start_mm: float
