@@ -1406,7 +1406,9 @@ class _Builder:
                                                {"l_h": vm.l_h, "c_f": vm.c_f, "c_end_f": vm.c_end_f,
                                                 "length_mm": vm.length_mm}))
 
-        def side(layer: str) -> str:
+        def side(layer: str, copper: bool = True) -> str:
+            """The pi node of copper on ``layer``; ``copper`` False: a node with no copper of its own there
+            (the barrel's own node on an inner layer): mapped the same way, without the warning."""
             if entry is None or left == right:
                 return left
             if layer == entry:
@@ -1416,15 +1418,17 @@ class _Builder:
             order = self.inputs.layer_order
             if layer in order and entry in order and exit_ in order:
                 k, ka, kb = order.index(layer), order.index(entry), order.index(exit_)
-                self.warnings.append(f"net {P.net}, path {P.index}: copper on {layer} joined at the "
-                                     f"{entry if abs(k - ka) <= abs(k - kb) else exit_} end of via "
-                                     f"{', '.join(via.items)}'s pi model (it has two nodes)")
+                if copper:
+                    self.warnings.append(f"net {P.net}, path {P.index}: copper on {layer} joined at the "
+                                         f"{entry if abs(k - ka) <= abs(k - kb) else exit_} end of via "
+                                         f"{', '.join(via.items)}'s pi model (it has two nodes)")
                 return left if abs(k - ka) <= abs(k - kb) else right
             return left
 
         for n in region.nodes:
             node = g.nodes[n]
-            gmap.setdefault(n, side(node.layer))
+            own = node.kind == PAD or any(e.kind != "via" for e in g.incident(n))   # not only barrels
+            gmap.setdefault(n, side(node.layer, own))
             if node.kind == PAD and node.ref:
                 self.pin_nodes.setdefault(f"{node.ref}.{node.pin}", side(node.layer))
         if skip:

@@ -851,6 +851,21 @@ def test_an_arm_on_a_layer_neither_entry_nor_exit_joins_the_nearer_end_of_the_pi
     assert v[f"c_end_{side}_f"] == pytest.approx(v["c_end_f"] - c_track, rel=EXACT, abs=0.0)
 
 
+@needs_rust
+def test_a_through_via_with_no_copper_on_its_inner_layers_gives_no_join_warning():
+    """Task 3.4 concern 1 (Step E fix wave): ``_region``'s ``side()`` mapped every node of the via region,
+    the barrel's own In1.Cu / In2.Cu nodes included, and warned "copper on In1.Cu joined at the F.Cu end"
+    for every through via. syn.layer_change_board (F.Cu -> through via v0 -> B.Cu, nothing on the inner
+    layers but the planes of another net): no such warning; the pi model is built (the nodes still mapped).
+    The arm test above keeps the warning where an inner-layer track leaves the via."""
+    inp = B.channel_inputs(syn.layer_change_board(), _channel(), syn.si_materials(), t_r_s=RISE_S)
+    built = B.build_channel(inp, ends=ends(thevenin(1.0, 50.0), [("U2.1", load(50.0))]))
+    assert built.circuit is not None, built.issues
+    assert [m for m in built.lumped if m.kind == "via" and m.item == "v0"]
+    joins = [w for w in built.warnings if "joined at the" in w and "end of via" in w]
+    assert joins == [], joins
+
+
 def _via_in_pad_board(name):
     """syn.layer_change_board with test pad TP1 (F.Cu, 0.6 mm, at (X_VIA, 0)) on the path: the F.Cu track
     ends at the pad's centre and the through via v0 (drill 0.2, pad 0.4 mm) sits inside the pad, 0.1 mm
