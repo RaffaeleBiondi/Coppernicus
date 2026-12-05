@@ -379,7 +379,8 @@ def _register_si_ibis_tools(mcp: MCPServer) -> None:
                 "(si_ibis_list shows them); looks in the library only."))] = None) -> dict[str, Any]:
         """What Coppernicus reads and uses of one IBIS (.ibs) or package (.pkg) file: every keyword of
         the file listed used or ignored, with the reason (informational, unsupported in 0.6, out of
-        scope, not read where it stands, unknown: never dropped); each model's status (unsupported
+        scope, not read where it stands, unknown: never dropped; the lines that start with '[' and are
+        not keyword lines: one ignored entry, malformed, with a warning); each model's status (unsupported
         and why, reduced accuracy with one waveform or [Ramp] only, [Ramp] inconsistent with the
         waveforms, with the numbers) and [Model Spec] (units in the keys); each [Pin] row's package at
         each corner and where it comes from; the package models (mutual terms: the diagonal is used);
@@ -484,9 +485,10 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                             description="Absolute path of the netlist to write (.cir, .sp or .spice; "
                                         "replaced if it exists); default: this server's output "
                                         "folder.")] = None,
-                        corner: Annotated[str, Field(
-                            description="The corner (simple models: nominal; IBIS: typ, min or "
-                                        "max).")] = "nominal",
+                        corner: Annotated[Optional[str], Field(
+                            description="The corner (simple models: nominal; IBIS: typ, min or max); "
+                                        "default: typ for a channel with an IBIS end, nominal "
+                                        "otherwise.")] = None,
                         confirm_large: Annotated[bool, Field(
                             description="Solve even when the estimate exceeds this machine's memory or the "
                                         "run budget's steps. Ask the user first.")] = False,

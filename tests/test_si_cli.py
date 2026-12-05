@@ -1050,7 +1050,10 @@ def test_si_solve_exits_as_the_other_clis(tmp_path, capsys, limits, thresholds, 
     assert Path(doc["csv_file"]).is_file() and Path(doc["report_file"]).is_file()
     rows = list(csv.DictReader(open(doc["csv_file"], encoding="utf-8")))
     (ch,) = doc["channels"]
-    assert len(rows) == len(ch["corners"]["nominal"]["verdicts"])
+    nominal = ch["corners"]["nominal"]
+    assert len([r for r in rows if r["check"] == "waveform"]) == len(nominal["verdicts"])
+    warned = [r["reason"] for r in rows if r["check"] == "warning"]       # Step E fix I1: the corner's
+    assert warned == nominal["warnings"] and len(rows) == len(nominal["verdicts"]) + len(warned)
     service_doc = json.loads(Path(doc["summary_file"]).read_text(encoding="utf-8"))
     assert {k: v for k, v in doc.items() if k not in ("csv_file", "report_file")} == service_doc
 

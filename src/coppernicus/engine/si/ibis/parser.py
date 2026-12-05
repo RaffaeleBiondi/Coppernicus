@@ -107,11 +107,15 @@ SPEC_NAME_CHARS = 40
 SPEC_PIN_NAME_CHARS = 20
 MAX_NUMBER_CHARS = 32  # own: longest numeric token
 MAX_DIAGNOSTICS_PER_CODE = 200  # own: a repetitive diagnostic is summarised after this many
+MAX_MALFORMED_LISTED = 20  # own: line numbers kept of the '[' lines that are not keyword lines
 
 _COMMENT_CHARS = set("!\"#$%&'()*,:;<>?@\\^`{|}~")
 _SCALE = {"T": 12, "G": 9, "M": 6, "k": 3, "m": -3, "u": -6, "n": -9, "p": -12, "f": -15}  # powers of ten
 _NUM_RE = re.compile(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d{1,4})?)([A-Za-z]{0,16})", re.ASCII)
 _KW_RE = re.compile(rb"^\[([^\]\r\n]{0,80})\]([^\r\n]*)", re.M)
+# a line that starts with '[' and that _KW_RE does not take (no ']' on the line, or a name over 80
+# characters); anchored, the look-ahead at most 81 bytes: linear time
+_MALFORMED_KW_RE = re.compile(rb"^\[(?![^\]\r\n]{0,80}\])", re.M)
 _LONG_LINE_RE = re.compile(rb"^[^\r\n]{%d}" % (MAX_LINE_CHARS + 1), re.M)  # anchored: linear time
 _NUL_RE = re.compile(rb"\x00")
 _CTRL_RE = re.compile(rb"[\x01-\x08\x0b\x0c\x0e-\x1f]")
@@ -637,6 +641,19 @@ class KeywordLine:
     in_component: bool = False
 
 
+@dataclass(frozen=True)
+class MalformedLines:
+    """The lines of a file that start with ``[`` and are not keyword lines by the reader's rule (no
+    ``]`` on the line, or a name over 80 characters): how many (``count``), the 1-based line numbers
+    of the first :data:`MAX_MALFORMED_LISTED` (``lines``) and the first one's text, cut at 40
+    characters (``first_text``). The reader reads such a line, if at all, as part of the body of the
+    keyword line above it (:meth:`IbisIndex.malformed_keyword_lines`)."""
+
+    count: int = 0
+    lines: tuple = ()
+    first_text: str = ""
+
+
 def _guard(fn, *args):
     """Run a parse step; any exception that is not an IbisParseError (a bug, or a shape of hostile
     input nobody foresaw) is reported as ``ibis_internal`` so callers see one exception type."""
@@ -700,6 +717,26 @@ class IbisIndex:
             out.append(KeywordLine(k, kw.name, spelled, kw.line, block[k], owner[k],
                                    block[k] == "top" and k > comp))
         return out
+
+    def malformed_keyword_lines(self) -> MalformedLines:
+        """The lines that start with ``[`` and are not keyword lines (:class:`MalformedLines`): the
+        reader's keyword rule does not take them, so they are not in :meth:`keyword_lines`; listed here
+        so that nothing starting with ``[`` is dropped without a word (Step E fix M6)."""
+        data = self._src.data
+        count, lines, first = 0, [], ""
+        pos, line = 0, 1
+        for m in _MALFORMED_KW_RE.finditer(data):
+            count += 1
+            if len(lines) >= MAX_MALFORMED_LISTED:
+                continue
+            line += data.count(b"\n", pos, m.start())
+            pos = m.start()
+            lines.append(line)
+            if not first:
+                eol = data.find(b"\n", m.start())
+                text = data[m.start(): len(data) if eol < 0 else eol].decode("latin-1").rstrip("\r")
+                first = text if len(text) <= 40 else text[:40] + "..."
+        return MalformedLines(count, tuple(lines), first)
 
     @staticmethod
     def _check_mode(on_error: str) -> None:

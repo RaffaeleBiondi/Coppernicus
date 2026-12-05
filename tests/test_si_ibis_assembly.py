@@ -241,11 +241,22 @@ def test_a_package_model_the_project_names_that_no_file_defines_is_an_issue(inde
     assert (issue.file, issue.component, issue.pin) == (FILE, COMP, "A1")
     assert "TYPO" in issue.message and "project" in issue.message and PKG.name in issue.message
     assert "import" in issue.hint
+    # Step E fix M7: with candidates, the hint names them; the component's own [Package Model] is named
+    assert issue.hint.startswith(f"name one of {PKG_MODEL} as ") and "defines TYPO" in issue.hint
+    assert issue.message.endswith(f"(the component's own [Package Model] is {PKG_MODEL})")
     assert p.package_model == PKG_MODEL and rlc(p) == pytest.approx(pkg_diag("A1"), rel=REL, abs=0.0)
     assert not [w for w in p.all_warnings if "TYPO" in w]           # the issue says it, once
     alone = assemble_pin(index, COMP, "A1", corner="typ", package_model="TYPO")
     (issue,) = alone.issues
     assert issue.code == "ibis_unknown_package_model" and issue.candidates == ()
+    # Step E fix M7: no candidates: the hint says none is defined and what to do, names no candidate
+    assert issue.hint.startswith("the files given define no package model at all: import the .pkg file "
+                                 "that defines TYPO (coppernicus si ibis import)")
+    assert "name one of" not in issue.hint and "candidates" not in issue.hint
+    same = assemble_pin(index, COMP, "A1", corner="typ", package_model=PKG_MODEL)
+    (issue,) = same.issues
+    assert issue.candidates == () and issue.message.endswith("[Package Model] names it too)")
+    assert "is shown" not in issue.message
     assert any(PKG_MODEL in w and "named by component" in w and "not supplied" in w
                for w in alone.package.warnings)
 

@@ -48,8 +48,12 @@ from coppernicus.project import Project
 from coppernicus.service import ServiceError
 from coppernicus.service import ibis as service_ibis
 from coppernicus.service import si as service
+from coppernicus.service.convert import SIG_DIGITS
 
 EXACT = 1e-9        # GC9: exact-by-construction identities: 1e-9 relative (here of the swing)
+# A computed value read back from the JSON document: it is rounded to SIG_DIGITS significant digits
+# (service.convert), so it is within half a unit of the last digit, relative to itself (3.4 ruling 2).
+DOC_REL = 0.5 * 10.0 ** (1 - SIG_DIGITS)
 
 ROOT = Path(__file__).resolve().parents[1]
 IBS_SRC = it.DATA_DIR / it.IBS_FILE_NAME
@@ -275,7 +279,9 @@ def test_gate_edge_rate_ordering_across_corners_follows_the_truth_ramp(solved):
 def test_default_corners_pair_c_comp_and_package_by_magnitude(solved):
     """D9: typ, min, max by default. C_comp and [Package] paired by magnitude (spec sec. 9, Step D review
     I): the min (slow/weak) corner takes the larger column, the max (fast/strong) the smaller, typ the
-    typ; against the truth's columns (exact: parsed values of 3-4 significant digits)."""
+    typ; against the truth's columns (exact: parsed values of 3-4 significant digits, unchanged by the
+    document's 7-digit rounding; EXACT relative with no absolute floor, so a min/max swap at the pF scale
+    fails: Step E fix M4)."""
     _, doc = solved
     (ch,) = doc["channels"]
     assert list(ch["corners"]) == list(it.CORNERS)
@@ -283,10 +289,10 @@ def test_default_corners_pair_c_comp_and_package_by_magnitude(solved):
         end = ch["model"]["driver"] if role == "driver" else ch["model"]["receivers"][0]
         for c in it.CORNERS:
             e = end["corners"][c]
-            assert e["c_comp_f"] == pytest.approx(TRUTH.c_comp_f(c), rel=EXACT)
-            assert e["package"]["r_ohm"] == pytest.approx(paired("r_pkg_ohm", c), rel=EXACT)
-            assert e["package"]["l_h"] == pytest.approx(paired("l_pkg_h", c), rel=EXACT)
-            assert e["package"]["c_f"] == pytest.approx(paired("c_pkg_f", c), rel=EXACT)
+            assert e["c_comp_f"] == pytest.approx(TRUTH.c_comp_f(c), rel=EXACT, abs=0.0)
+            assert e["package"]["r_ohm"] == pytest.approx(paired("r_pkg_ohm", c), rel=EXACT, abs=0.0)
+            assert e["package"]["l_h"] == pytest.approx(paired("l_pkg_h", c), rel=EXACT, abs=0.0)
+            assert e["package"]["c_f"] == pytest.approx(paired("c_pkg_f", c), rel=EXACT, abs=0.0)
     words = " ".join(doc["assumptions"])
     assert "by magnitude" in words and "C_comp" in words
 
@@ -294,19 +300,66 @@ def test_default_corners_pair_c_comp_and_package_by_magnitude(solved):
 def test_t_r_swing_and_rule_d_per_corner(solved):
     """Per corner: t_r = the file's [Ramp] shorter 20-80 % time / 0.6 (extract.ramp_time_0_100_s), the
     swing the corner's [Voltage Range] (the truth's Vcc); rule D: the step accepted once on the corner
-    with the shortest edge (max) and reused at the others (stated)."""
+    with the shortest edge (max) and reused at the others (stated). Tolerances: t_r is computed (a
+    division), so the document's rounding bound DOC_REL; the swing is the file's 3-4 digit values
+    (exact after the rounding), EXACT."""
     _, doc = solved
     (ch,) = doc["channels"]
     model = index_ibis_file(IBS_SRC).parse_model(DRV12)
     for c in it.CORNERS:
         e = ch["model"]["driver"]["corners"][c]
-        assert e["t_r_s"] == pytest.approx(file_ramp_t_r(model, c), rel=EXACT)
-        assert e["v_high_v"] - e["v_low_v"] == pytest.approx(it.VCC_V[c], rel=EXACT)
-        assert e["swing_v"] == pytest.approx(it.VCC_V[c], rel=EXACT)
+        assert e["t_r_s"] == pytest.approx(file_ramp_t_r(model, c), rel=DOC_REL, abs=0.0)   # computed
+        assert e["v_high_v"] - e["v_low_v"] == pytest.approx(it.VCC_V[c], rel=EXACT, abs=0.0)
+        assert e["swing_v"] == pytest.approx(it.VCC_V[c], rel=EXACT, abs=0.0)
     corners = ch["corners"]
     assert corners["max"]["reused"] is False and corners["typ"]["reused"] and corners["min"]["reused"]
-    assert ch["stimulus"]["t_r_s"] == pytest.approx(file_ramp_t_r(model, "max"), rel=EXACT)
+    assert ch["stimulus"]["t_r_s"] == pytest.approx(file_ramp_t_r(model, "max"), rel=DOC_REL, abs=0.0)
     assert any("shortest edge" in a and "reused" in a for a in doc["assumptions"])
+    assert not any("[Ramp] dV/dt" in w and " is NA " in w for w in doc["warnings"])   # fix M1: none NA
+
+
+RAMP_F_LINE = "dV/dt_f   1.285502/229.641p       1.054183/345.161p       1.492541/158.763p"
+RAMP_R_LINE = "dV/dt_r   1.185982/263.428p       0.946081/395.966p       1.403273/181.844p"
+
+
+@pytest.mark.parametrize("edges", ["f", "rf"], ids=["one_edge", "both_edges"])
+def test_a_ramp_edge_na_at_a_corner_is_warned_naming_the_corner_and_the_edge(edges, tmp_path, monkeypatch):
+    """Step E fix M1 (review I M1): the synthetic file with SYN_LVC33_DRV12's [Ramp] dV/dt_f (and, in the
+    second case, dV/dt_r too) NA in its min and max columns (a copy in a temporary library of its own;
+    the .pkg beside it): the solve warns once per corner, naming the corner and the edge(s); typ, whose
+    columns are there, is not named. Both NA: t_r at that corner comes from the full-swing V-T tables,
+    as the warning says (the corner's t_r note names them) and the channel still solves."""
+    src = tmp_path / "src"
+    src.mkdir()
+    text = IBS_SRC.read_bytes().decode("ascii")
+    assert text.count(RAMP_F_LINE) == 1 and text.count(RAMP_R_LINE) == 1
+    text = text.replace(RAMP_F_LINE, "dV/dt_f   1.285502/229.641p       NA  NA")
+    if "r" in edges:
+        text = text.replace(RAMP_R_LINE, "dV/dt_r   1.185982/263.428p       NA  NA")
+    (src / IBS_SRC.name).write_bytes(text.encode("ascii"))
+    (src / PKG_SRC.name).write_bytes(PKG_SRC.read_bytes())
+    monkeypatch.setenv(ENV_LIBRARY, str(tmp_path / "library"))
+    service_ibis.import_ibis(src / IBS_SRC.name)
+    path = write_project(tmp_path / "p", [io_channel(corners=["typ", "min", "max"])],
+                         [model_entry(sha=sha256(src / IBS_SRC.name))])
+    doc = solve(path)
+    (ch,) = doc["channels"]
+    assert ch["verdict"] != "error", ch.get("error")
+    key = "[Ramp] dV/dt_f is NA" if edges == "f" else "[Ramp] dV/dt_r and dV/dt_f are both NA"
+    said = [w for w in doc["warnings"] if key in w]
+    assert len(said) == 2, said
+    for corner in ("min", "max"):
+        assert sum(f"at the {corner} corner" in w for w in said) == 1, (corner, said)
+    assert not any("at the typ corner" in w for w in said)
+    assert all(f"driver U1.{PAD}" in w for w in said)
+    if edges == "f":
+        assert all("V-T tables are not consulted" in w for w in said)
+    else:
+        assert all("full-swing V-T tables" in w for w in said)
+        notes = {c: ch["model"]["driver"]["corners"][c]["t_r_note"] for c in ("typ", "min", "max")}
+        assert "[Ramp] dV/dt_f typ" in notes["typ"], notes
+        for c in ("min", "max"):
+            assert f"V-T table {c} " in notes[c] and "the full-swing table" in notes[c], notes
 
 
 def test_thresholds_and_overshoot_cite_the_file(solved):
@@ -320,10 +373,12 @@ def test_thresholds_and_overshoot_cite_the_file(solved):
         level = next(v for v in entries if v["item"] == "levels_reached_v")
         src = level["source"]
         assert (src["kind"], src["file"], src["model"]) == ("ibis", IBS_SRC.name, DRV12)
-        assert src["keyword"] == "[Model Spec] Vinh" and level["limit"] == pytest.approx(2.0, rel=EXACT)
+        assert src["keyword"] == "[Model Spec] Vinh"
+        assert level["limit"] == pytest.approx(2.0, rel=EXACT, abs=0.0)
         peak = next(v for v in entries if v["item"] == "v_max_v")
         assert peak["source"]["keyword"] == "[Model Spec] S_overshoot_high"
-        assert peak["limit"] == pytest.approx({"typ": 3.85, "min": 3.685, "max": 4.015}[c], rel=EXACT)
+        s_high = {"typ": 3.85, "min": 3.685, "max": 4.015}[c]       # the file's values (exact)
+        assert peak["limit"] == pytest.approx(s_high, rel=EXACT, abs=0.0)
 
 
 def test_receiver_without_vinh_vinl_is_not_judged_unless_the_user_sets_thresholds(tmp_path):
@@ -354,7 +409,7 @@ def test_simple_and_ibis_ends_together_run_the_ibis_corners(tmp_path):
     assert drv["kind"] == "simple" and len({drv["corners"][c]["t_r_s"] for c in it.CORNERS}) == 1
     rx = doc["model"]["receivers"][0]
     for c in it.CORNERS:
-        assert rx["corners"][c]["c_comp_f"] == pytest.approx(TRUTH.c_comp_f(c), rel=EXACT)
+        assert rx["corners"][c]["c_comp_f"] == pytest.approx(TRUTH.c_comp_f(c), rel=EXACT, abs=0.0)
     ch = io_channel(name="SIMPLE_RX", corners=["typ", "max"], limits={"delay_max_s": 1e-9})
     ch["receivers"] = simple_channel()["receivers"]
     path = write_project(tmp_path / "b", [ch])
@@ -404,6 +459,24 @@ def test_the_cli_exits_3_for_a_model_not_in_the_library(tmp_path, capsys, only):
     assert "Not judged (si_ibis_not_in_library)" in (tmp_path / "r.html").read_text(encoding="utf-8")
 
 
+def test_export_of_a_model_not_in_the_library_exits_2_with_the_import_hint(tmp_path, capsys):
+    """Step E fix M5 (ruling): on the same project `si solve` leaves the channel not judged (exit 3), while
+    `si export` cannot write its netlist without the model: an error, exit 2, with the same hint naming
+    `coppernicus si ibis import`; no netlist file is written."""
+    from coppernicus import cli
+    path = write_project(tmp_path, [io_channel()], [model_entry(sha="0" * 64)])
+    rc_solve = cli.main(["si", "solve", str(path), "--out", str(tmp_path / "out")])
+    solve_out = capsys.readouterr().out
+    net = tmp_path / "n.cir"
+    rc_export = cli.main(["si", "export", str(path), "--spice", str(net), "--json"])
+    printed = capsys.readouterr()
+    error = json.loads(printed.out)["error"]
+    assert (rc_solve, rc_export) == (3, 2)
+    assert "coppernicus si ibis import" in solve_out
+    assert error["code"] == "si_ibis_not_in_library" and "coppernicus si ibis import" in error["hint"]
+    assert printed.err.startswith("error: ") and not net.exists()
+
+
 def test_an_unknown_package_model_blocks_the_channel_naming_the_model_entry(tmp_path):
     """Notes: a package model the project names that no file defines is a blocking issue (exit 2), the
     si.models entry named; the other channels run."""
@@ -415,6 +488,9 @@ def test_an_unknown_package_model_blocks_the_channel_naming_the_model_entry(tmp_
     assert by["IO"]["verdict"] == "error" and doc["verdict"] == "error"
     assert "ibis_unknown_package_model" in err["message"] and "si model io" in err["message"]
     assert "NOPE_PKG" in err["message"] and err["hint"]
+    # fix M7: the entry gives no .pkg, so the files define no package model: the hint says so, no candidate
+    assert err["hint"].startswith("the files given define no package model at all: import the .pkg file "
+                                  "that defines NOPE_PKG (coppernicus si ibis import)")
 
 
 def test_a_driver_model_that_fails_to_build_blocks_naming_the_pin(tmp_path, monkeypatch):
@@ -474,6 +550,76 @@ def test_the_ibis_example_solves_as_designed(library, tmp_path, capsys):
     assert not list(EXAMPLES.glob("*.png")) and not list(EXAMPLES.glob("*.csv"))
 
 
+def test_the_ibis_example_max_corner_warnings_and_attention_reach_every_output(library, tmp_path, capsys):
+    """Step E fix I1 (review I I1): at the example's max corner the clamps run outside their I-V tables
+    (the review's evidence: 4 tables). Each corner's run warnings reach the top-level warnings exactly
+    once, prefixed with the corner(s) that gave them, and the text, HTML and CSV of `si solve`. A measured
+    peak at whose solve a table is extrapolated has an attention note; the verdicts stay as designed
+    (exit 0, pass; no attention entry among failed or not judged).
+
+    Independent check of the attention rule: the receiver's probe is its die (``rx.U2.1.die``) and its
+    gnd clamp runs from the die to the 0 V rail, so that clamp's V is the probe's voltage. Every receiver
+    peak above the gnd clamp table's last point (read from the run's own warning) is therefore a solve at
+    which that table is extrapolated: it must carry an attention note naming the clamp. The typ and min
+    corners leave no table, so they carry none."""
+    import html as H
+
+    from coppernicus import cli
+    service_ibis.import_ibis(EXAMPLES / it.IBS_FILE_NAME)
+    out, csv_path, html_path = tmp_path / "out", tmp_path / "v.csv", tmp_path / "r.html"
+    rc = cli.main(["si", "solve", str(EXAMPLES / "si-ibis.coppernicus.yml"), "--out", str(out), "--csv",
+                   str(csv_path), "--html", str(html_path)])
+    text = capsys.readouterr().out
+    (summary,) = out.glob("*_si_solve.json")
+    doc = json.loads(summary.read_text(encoding="utf-8"))
+    assert (rc, doc["verdict"]) == (0, "pass")
+    (ch,) = doc["channels"]
+    name = ch["name"]
+    corners = ch["corners"]
+    extrapolated = [w for w in corners["max"]["warnings"] if "outside its table" in w]
+    assert len(extrapolated) == 4, extrapolated
+    assert not any("outside its table" in w for c in ("typ", "min") for w in corners[c]["warnings"])
+    for c, cd in corners.items():                      # once each, prefixed with the corner(s)
+        for w in cd["warnings"]:
+            lifted = [x for x in doc["warnings"] if x.endswith(f": {w}")]
+            assert len(lifted) == 1, (c, w, lifted)
+            prefix = lifted[0][len(f"{name}: "):-len(f": {w}")]
+            assert c in prefix.split(", "), (c, lifted[0])
+    page = html_path.read_text(encoding="utf-8")
+    for w in (x for x in doc["warnings"] if "outside its table" in x or "attention:" in x):
+        assert f"warning: {w}" in text and H.escape(w) in page, w
+    gnd = next(w for w in extrapolated if "'rx.U2.1.gnd_clamp'" in w)
+    table_last_v = float(gnd.split("outside its table [")[1].split("]")[0].split(",")[1])
+    rx = ch["model"]["receivers"][0]
+    assert rx["node"] == f"rx.{rx['pin']}.die"
+    attention = corners["max"]["attention"]
+    for k, m in enumerate(corners["max"]["probes"][rx["pin"]]["edges"]):
+        if m["v_max_v"] > table_last_v:
+            hit = [a for a in attention if (a["probe"], a["edge_index"], a["measurement"]) ==
+                   (rx["pin"], k, "v_max_v")]
+            assert len(hit) == 1 and "rx.U2.1.gnd_clamp" in hit[0]["tables"], (k, attention)
+            assert hit[0]["t_s"] == m["t_max_s"] and "v_max_v" in hit[0]["verdict_items"]
+    assert any(a["probe"] == rx["pin"] and a["measurement"] == "v_max_v" for a in attention)
+    assert not corners["typ"]["attention"] and not corners["min"]["attention"]
+    peak = next(v for v in corners["max"]["verdicts"] if v["probe"] == rx["pin"] and v["item"] == "v_max_v")
+    assert peak["verdict"] == "pass"
+    assert not any(x.get("check") == "attention" for x in doc["failed"] + doc["not_judged"])
+    with open(csv_path, encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    warned = [r["reason"] for r in rows if (r["check"], r["corner"]) == ("warning", "max")]
+    assert all(w in warned for w in extrapolated)
+    noted = [r for r in rows if (r["check"], r["corner"]) == ("attention", "max")]
+    assert len(noted) == len(attention) and all(r["verdict"] == "" for r in noted)
+    assert {(r["probe"], r["item"]) for r in noted} == {(a["probe"], a["measurement"]) for a in attention}
+    # `si sweep` (the example's default kind, corners: the nominal run over typ, min and max) lifts the
+    # same corner warnings and attention notes through the same path (_channel_warnings)
+    from coppernicus.service import si_sweep
+    swept = si_sweep.sweep_si(EXAMPLES / "si-ibis.coppernicus.yml", out_dir=tmp_path / "sweep")
+    lifted = [w for w in doc["warnings"] if "outside its table" in w or "attention:" in w]
+    assert len(lifted) == 4 + len(attention)
+    assert all(swept["warnings"].count(w) == 1 for w in lifted), swept["warnings"]
+
+
 def test_the_ibis_example_names_the_example_files_by_sha256():
     data = yaml.safe_load((EXAMPLES / "si-ibis.coppernicus.yml").read_text(encoding="utf-8"))
     (m,) = data["si"]["models"]
@@ -482,15 +628,61 @@ def test_the_ibis_example_names_the_example_files_by_sha256():
 
 # ------------------------------------------------------------------------------ export
 
-def test_export_writes_the_named_ibis_corner(solved, tmp_path):
-    """si export --corner min writes the min corner's circuit (its C_comp, the larger column)."""
-    path, _ = solved
-    with pytest.raises(ServiceError) as e:
-        service.si_export_spice(path, "IO", tmp_path / "n.cir")
-    assert "typ" in e.value.message                      # nominal is a simple model's corner
-    doc = service.si_export_spice(path, "IO", tmp_path / "min.cir", corner="min")
+def netlist_c_comp(doc: dict) -> list:
+    """The C_comp capacitors' values (F) of an exported netlist."""
     text = Path(doc["netlist_file"]).read_text(encoding="ascii")
     elements = [ln.split() for ln in text.splitlines() if ln[:1] not in ("", "*", ".")]
     c_comp = [float(x[3]) for x in elements if x[0].upper().startswith("C") and "c_comp" in x[0].lower()]
-    assert doc["corner"] == "min" and c_comp, [x[0] for x in elements]
-    assert all(math.isclose(c, TRUTH.c_comp_f("min"), rel_tol=1e-6) for c in c_comp), c_comp
+    assert c_comp, [x[0] for x in elements]
+    return c_comp
+
+
+def test_export_writes_the_named_ibis_corner(solved, tmp_path):
+    """si export --corner min writes the min corner's circuit (its C_comp, the larger column); with no
+    corner an IBIS channel exports typ (Step E fix M2), its C_comp the typ column. Tolerance 1e-6
+    relative: the netlist writes values to 7 significant digits."""
+    path, _ = solved
+    doc = service.si_export_spice(path, "IO", tmp_path / "default.cir")
+    assert doc["corner"] == "typ"
+    assert all(math.isclose(c, TRUTH.c_comp_f("typ"), rel_tol=1e-6) for c in netlist_c_comp(doc))
+    doc = service.si_export_spice(path, "IO", tmp_path / "min.cir", corner="min")
+    assert doc["corner"] == "min"
+    assert all(math.isclose(c, TRUTH.c_comp_f("min"), rel_tol=1e-6) for c in netlist_c_comp(doc))
+    # Step E fix M3: the header (the document's assumptions, written there one per line) carries only the
+    # min corner's C_comp and package notes, each naming the corner; no other corner's values.
+    header = Path(doc["netlist_file"]).read_text(encoding="ascii")
+    c_notes = [a for a in doc["assumptions"] if "(ibis_" in a and "c_comp " in a]
+    pkg_notes = [a for a in doc["assumptions"] if "(ibis_" in a and "as lumped elements" in a]
+    pkg = (f"R {paired('r_pkg_ohm', 'min'):g} ohm, L {paired('l_pkg_h', 'min'):g} H, "
+           f"C {paired('c_pkg_f', 'min'):g} F")
+    assert len(c_notes) == 2 and len(pkg_notes) == 2, (c_notes, pkg_notes)          # driver and receiver
+    for a in c_notes + pkg_notes:
+        assert a.startswith("min corner: ") and f"*   {a}" in header, a
+    assert all(f"c_comp {TRUTH.c_comp_f('min'):g} F" in a for a in c_notes)
+    assert all(pkg in a for a in pkg_notes)
+    others = [f"c_comp {TRUTH.c_comp_f(c):g} F" for c in ("typ", "max")]
+    assert not any(o in a for o in others for a in doc["assumptions"])
+
+
+@pytest.mark.parametrize("corners, corner, words", [(None, "nominal", "no corner 'nominal'"),
+                                                    (["min", "max"], None, "the default corner typ")],
+                         ids=["simple_corner_on_ibis", "default_typ_not_listed"])
+def test_export_checks_the_corner_before_the_library_and_the_extraction(tmp_path, monkeypatch, corners,
+                                                                         corner, words):
+    """Step E fix M2: the corner is checked from the project before any work. On a project whose model is
+    not even in the library, a corner the channel does not have (nominal on an IBIS channel; the default
+    typ when the driver lists only min and max) is invalid_input, never si_ibis_not_in_library, naming the
+    channel's corners; neither the library nor the preparation (extraction, build) is reached (counted),
+    and no netlist file is written."""
+    from coppernicus import ibis_library as LIB
+    calls = []
+    monkeypatch.setattr(LIB, "read_verified", lambda *a, **k: calls.append("read_verified"))
+    monkeypatch.setattr(LIB, "resolve_project_models", lambda *a, **k: calls.append("resolve"))
+    monkeypatch.setattr(service, "_prepare", lambda *a, **k: calls.append("prepare"))
+    path = write_project(tmp_path, [io_channel(corners=corners)], [model_entry(sha="0" * 64)])
+    with pytest.raises(ServiceError) as e:
+        service.si_export_spice(path, "IO", tmp_path / "n.cir", corner=corner)
+    assert e.value.code == "invalid_input" and words in e.value.message, e.value.message
+    listed = ", ".join(corners or it.CORNERS)
+    assert listed in e.value.message and listed in e.value.hint
+    assert calls == [] and not (tmp_path / "n.cir").exists()
