@@ -10,9 +10,10 @@ Each check module of this folder computes its numbers, records its row through :
 (a failing check records ``status`` "fail" before its assertion fails). :func:`record` appends one JSON line
 to the file named by :data:`ENV_OUT` when it is set (``tools/si_xcheck.py`` sets it); without it nothing
 is written. Rows of checks whose tool is removed after the run (atlc, darter) are kept in
-``recorded_rows.json`` (status "recorded", with their provenance; the format and the inputs' sha256 are
-tested by ``test_xcheck_recorded_rows.py``); :data:`STATIC_ROWS` are the items with no check to run (their
-verdict and reason). Synthetic inputs and public references only: no board, vendor model or path in a row.
+``recorded_rows.json`` (status "recorded", their run's status in ``status_at_run``, with their provenance;
+the format and the inputs' sha256 are tested by ``test_xcheck_recorded_rows.py``); :data:`STATIC_ROWS`
+are the items with no check to run (their verdict and reason). Synthetic inputs and public references only:
+no board, vendor model or path in a row.
 """
 
 from __future__ import annotations

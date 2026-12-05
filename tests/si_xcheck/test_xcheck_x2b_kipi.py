@@ -8,8 +8,9 @@ other group at 0 V, the charge from the stiffness residual; it returns C' (victi
 C11), Cm' per aggressor group (-C12) and C0' (vacuum), hence Z0 and eps_eff. Ours (``engine/si/xsection``
 + ``xsection_accuracy.extract``) is a separate implementation (rust mesher, its own size field, Richardson
 over three mesh levels). Only KiPI's PUBLIC names are used (``solve``, ``Rect``, ``Band``, the group
-names); its ``triangle`` import must be the real package (skipped where Triangle is absent, the stand-in is
-active, or a meshing backend's shim holds ``sys.modules["triangle"]``).
+names; the heavy investigation below also replaces the keyword default of ``mesh`` for its calls, KiPI's
+code unchanged); its ``triangle`` import must be the real package (skipped where Triangle is absent, the
+stand-in is active, or a meshing backend's shim holds ``sys.modules["triangle"]``).
 
 The same physical problem on both sides: the same rectangles (mm), the same dielectric bands, the same
 closed 0 V box (a physical boundary in both, so our truncation estimate does not apply: only our

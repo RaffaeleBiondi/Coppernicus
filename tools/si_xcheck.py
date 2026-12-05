@@ -9,9 +9,10 @@ and atlc named by ``COPPERNICUS_XCHECK_DARTER`` / ``_PYBIS`` / ``_DARTER_PYTHON`
 ``COPPERNICUS_XCHECK_ATLC``).
 The heavy checks (X4's PEEC plane, the X2b investigation: about 2 GB each) run unless ``--light``. Then adds
 the recorded rows (``tests/si_xcheck/recorded_rows.json``: checks whose tool was removed after their run,
-class "recorded") for every id no live row has, and the static rows (items with no check to run: their
-verdict and reason). Each row: ``id``, ``reference``, ``result``, ``acceptance``, ``status`` and ``class``
-(live, recorded or static). Writes them as JSON (``--out``, default standard output) and prints a summary.
+class "recorded", status the recorded run's) for every id no live row has, and the static rows (items with
+no check to run: their verdict and reason). Each row: ``id``, ``reference``, ``result``, ``acceptance``,
+``status`` and ``class`` (live, recorded or static). Writes them as JSON (``--out``, default standard
+output) and prints a summary.
 
 A failing check is a row with status "fail", not an error of this tool: exit 0 when pytest ran (whatever
 the checks found), 2 when it could not run.
@@ -50,7 +51,10 @@ def collect(live, recorded, static, check_row):
             if cls != "live" and r["id"] in seen:
                 continue
             seen.add(r["id"])
-            rows.append({**{k: r[k] for k in OUT_KEYS}, "class": cls})
+            out = {**{k: r[k] for k in OUT_KEYS}, "class": cls}
+            if cls == "recorded":                      # the verdict of the recorded run, not "recorded"
+                out["status"] = r.get("status_at_run", r["status"])
+            rows.append(out)
     return rows
 
 

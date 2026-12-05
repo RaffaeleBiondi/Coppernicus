@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 import pytest
-from xcheck_rows import RECORDED, RECORDED_FILE, check_row, sha256_bytes, sha256_file
+from xcheck_rows import RECORDED, RECORDED_FILE, STATUSES, check_row, sha256_bytes, sha256_file
 
 REPO = Path(__file__).resolve().parents[2]
 PROVENANCE = ("tool", "version", "date", "command", "inputs_sha256")
@@ -40,6 +40,7 @@ def test_xcheck_recorded_rows_format():
     for row in doc["rows"]:
         check_row(row)
         assert row["status"] == RECORDED, row["id"]
+        assert row.get("status_at_run") in STATUSES and row["status_at_run"] != RECORDED, row["id"]
         for k in PROVENANCE:
             assert row.get(k), f"{row['id']}: no {k}"
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", row["date"])
