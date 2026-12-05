@@ -319,18 +319,24 @@ def test_t_r_swing_and_rule_d_per_corner(solved):
 
 
 RAMP_F_LINE = "dV/dt_f   1.285502/229.641p       1.054183/345.161p       1.492541/158.763p"
+RAMP_R_LINE = "dV/dt_r   1.185982/263.428p       0.946081/395.966p       1.403273/181.844p"
 
 
-def test_a_ramp_edge_na_at_a_corner_is_warned_naming_the_corner_and_the_edge(tmp_path, monkeypatch):
-    """Step E fix M1 (review I M1): the synthetic file with SYN_LVC33_DRV12's [Ramp] dV/dt_f NA in its
-    min and max columns (a copy in a temporary library of its own; the .pkg beside it): the solve warns
-    once per corner, naming the corner and the edge; typ, whose column is there, is not named."""
+@pytest.mark.parametrize("edges", ["f", "rf"], ids=["one_edge", "both_edges"])
+def test_a_ramp_edge_na_at_a_corner_is_warned_naming_the_corner_and_the_edge(edges, tmp_path, monkeypatch):
+    """Step E fix M1 (review I M1): the synthetic file with SYN_LVC33_DRV12's [Ramp] dV/dt_f (and, in the
+    second case, dV/dt_r too) NA in its min and max columns (a copy in a temporary library of its own;
+    the .pkg beside it): the solve warns once per corner, naming the corner and the edge(s); typ, whose
+    columns are there, is not named. Both NA: t_r at that corner comes from the full-swing V-T tables,
+    as the warning says (the corner's t_r note names them) and the channel still solves."""
     src = tmp_path / "src"
     src.mkdir()
     text = IBS_SRC.read_bytes().decode("ascii")
-    assert text.count(RAMP_F_LINE) == 1
-    (src / IBS_SRC.name).write_bytes(text.replace(RAMP_F_LINE, "dV/dt_f   1.285502/229.641p       NA  NA")
-                                     .encode("ascii"))
+    assert text.count(RAMP_F_LINE) == 1 and text.count(RAMP_R_LINE) == 1
+    text = text.replace(RAMP_F_LINE, "dV/dt_f   1.285502/229.641p       NA  NA")
+    if "r" in edges:
+        text = text.replace(RAMP_R_LINE, "dV/dt_r   1.185982/263.428p       NA  NA")
+    (src / IBS_SRC.name).write_bytes(text.encode("ascii"))
     (src / PKG_SRC.name).write_bytes(PKG_SRC.read_bytes())
     monkeypatch.setenv(ENV_LIBRARY, str(tmp_path / "library"))
     service_ibis.import_ibis(src / IBS_SRC.name)
@@ -339,12 +345,21 @@ def test_a_ramp_edge_na_at_a_corner_is_warned_naming_the_corner_and_the_edge(tmp
     doc = solve(path)
     (ch,) = doc["channels"]
     assert ch["verdict"] != "error", ch.get("error")
-    said = [w for w in doc["warnings"] if "[Ramp] dV/dt_f is NA" in w]
+    key = "[Ramp] dV/dt_f is NA" if edges == "f" else "[Ramp] dV/dt_r and dV/dt_f are both NA"
+    said = [w for w in doc["warnings"] if key in w]
     assert len(said) == 2, said
     for corner in ("min", "max"):
         assert sum(f"at the {corner} corner" in w for w in said) == 1, (corner, said)
     assert not any("at the typ corner" in w for w in said)
-    assert all(f"driver U1.{PAD}" in w and "V-T tables are not consulted" in w for w in said)
+    assert all(f"driver U1.{PAD}" in w for w in said)
+    if edges == "f":
+        assert all("V-T tables are not consulted" in w for w in said)
+    else:
+        assert all("full-swing V-T tables" in w for w in said)
+        notes = {c: ch["model"]["driver"]["corners"][c]["t_r_note"] for c in ("typ", "min", "max")}
+        assert "[Ramp] dV/dt_f typ" in notes["typ"], notes
+        for c in ("min", "max"):
+            assert f"V-T table {c} " in notes[c] and "the full-swing table" in notes[c], notes
 
 
 def test_thresholds_and_overshoot_cite_the_file(solved):
