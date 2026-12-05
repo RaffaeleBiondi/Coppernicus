@@ -119,6 +119,15 @@ GATES: Tuple[Gate, ...] = (
        "an unknown key at any level is an error naming it", "exact", ANALYTIC),
     _g("1.7-examples", "test_si_project.py::test_examples_load_and_save_byte_identical",
        "the example projects load and save byte-identical", "exact (same bytes)", ANALYTIC),
+    # ---- Task 1.8 results, service, CLI si propose|extract
+    _g("1.8-json-shape", "test_si_cli.py::test_the_document_has_its_shape_and_units_in_every_key",
+       "the si extract document's shape, a unit in every key name", "exact", ANALYTIC),
+    _g("1.8-exit-codes", ("test_si_cli.py::test_the_verdict_maps_to_the_cli_exit_code",
+                          "test_si_cli.py::test_propose_errors_exit_2_with_code_and_hint",
+                          "test_si_cli.py::test_the_si_examples_exit_as_designed"),
+       "si extract and si propose exit codes; the examples' pass/fail pair (E8)", "exact", ANALYTIC),
+    _g("1.8-same-numbers", "test_si_cli.py::test_same_numbers_from_the_service_and_the_cli",
+       "si extract: the same numbers from the service and the CLI", "exact", ANALYTIC),
     # ---- Task 2.1 channel circuit builder
     _g("2.1-dc", "test_si_build.py::test_dc_operating_point_is_the_resistive_divider",
        "the t = 0 operating point = the resistive divider computed by hand from the board's geometry",
@@ -252,6 +261,114 @@ GATES: Tuple[Gate, ...] = (
        "a file without si: loads unchanged", "exact", ANALYTIC),
     _g("P-save-refuses", "test_si_project.py::test_save_refuses_a_state_load_would_refuse_and_writes_nothing",
        "save refuses a state load would refuse, and writes nothing", "exact", ANALYTIC),
+    # ---- Task 2.6 service, CLI, report
+    _g("2.6-same-numbers", "test_si_cli.py::"
+                           "test_the_si_examples_give_the_same_numbers_in_service_cli_and_mcp",
+       "service, CLI and MCP on the SI examples (one code path)", "exact (every number equal)", ANALYTIC),
+    _g("2.6-exit-codes", "test_si_cli.py::test_si_solve_exits_as_the_other_clis",
+       "si solve: tight 1, relaxed 0, no threshold 3, broken project 2", "exact", ANALYTIC),
+    _g("2.6-known-plateau", "test_si_service.py::test_the_closed_form_channel_matches_its_known_answer",
+       "E4 M2 known answer: lattice plateaus of the built circuit's own elements (simple driver, one "
+       "uniform line, open receiver)", "the 2.5 bounds + the corner's reported timestep error", ANALYTIC,
+       "V"),
+    _g("2.6-known-delay", "test_si_service.py::test_the_closed_form_channel_matches_its_known_answer",
+       "E4 M2 known answer: 50 % pad-to-pad delay T + (f_r - f_d) t_r", "the 2.5 crossing bounds + the "
+       "timestep error over the slopes + the pads' C time constants", ANALYTIC, "s"),
+    _g("2.6-timestep-reported", "test_si_service.py::test_every_corner_reports_its_timestep_error",
+       "E4 M2: every corner reports its h vs h/2 error", "exact (present, finite, consistent)", ANALYTIC),
+    _g("2.6-report", ("test_si_report.py::test_the_report_is_one_offline_page_with_only_its_own_pngs",
+                      "test_si_report.py::"
+                      "test_the_report_holds_every_verdict_with_its_source_and_the_accuracy_line"),
+       "the HTML report's structure", "exact", ANALYTIC),
+    # ---- Task 2.7 SPICE export
+    _g("2.7-ngspice", "test_si_export.py::test_gate_the_exported_example_channels_run_in_ngspice_as_natively",
+       "ngspice on the exported example channel, max step the native h", "1 % of the swing at every native "
+       "sample (0.5 precedent)", SPEC, "of the swing"),
+    _g("2.7-safety", "test_si_export.py::"
+                     "test_the_export_is_the_channel_at_its_accepted_step_with_a_safe_header",
+       "the 0.5 exporter-safety check on builder output", "exact (no .control, shell, .include, absolute "
+       "path)", ANALYTIC),
+    # ---- Task 3.2 IBIS model assembly
+    _g("3.2-mapping", "test_si_ibis_assembly.py::test_mapping_by_pin_name_with_the_buffer_of_its_row",
+       "the synthetic .ibs/.pkg (tests/data/ibis)", "exact (values read from the file text)", ANALYTIC),
+    _g("3.2-precedence", ("test_si_ibis_assembly.py::"
+                          "test_package_precedence_package_model_then_pin_then_package",
+                          "test_si_ibis_assembly.py::test_project_package_model_replaces_the_component_one",
+                          "test_si_ibis_assembly.py::"
+                          "test_the_pkg_the_project_names_wins_over_a_package_model_in_the_ibs"),
+       "the package precedence cases", "exact", ANALYTIC),
+    _g("3.2-model-selector", "test_si_ibis_assembly.py::test_model_selector_default_and_alternatives",
+       "[Model Selector] default and alternatives (a text variant of the synthetic file)", "exact", ANALYTIC),
+    _g("3.2-thresholds", "test_si_ibis_assembly.py::test_vinh_vinl_and_model_spec_values_with_citations",
+       "Vinh/Vinl and [Model Spec] values and citations", "exact", ANALYTIC),
+    _g("3.2-pseudo-pin", "test_si_ibis_assembly.py::test_pseudo_pin_file_needs_the_users_buffer",
+       "a pseudo-pin file: an issue with the candidates", "exact", ANALYTIC),
+    # ---- Task 3.5 IBIS library
+    _g("3.5-round-trip", "test_si_ibis_library.py::test_import_list_resolve_round_trip",
+       "import, list and resolve the synthetic files in a temporary library", "exact", ANALYTIC),
+    _g("3.5-reimport", "test_si_ibis_library.py::test_reimport_is_a_no_op",
+       "re-import of the same file", "exact (a no-op)", ANALYTIC),
+    _g("3.5-folder-once", "test_si_ibis_library.py::test_the_folder_is_created_once_and_only_on_first_need",
+       "the library folder", "exact (created once, only on first need)", ANALYTIC),
+    _g("3.5-never-inside", ("test_si_ibis_library.py::"
+                            "test_the_default_folder_under_a_project_file_is_refused",
+                            "test_si_ibis_library.py::test_a_configured_folder_inside_a_project_is_refused",
+                            "test_si_ibis_library.py::"
+                            "test_a_folder_inside_the_analysed_project_or_its_repository_is_refused"),
+       "the library is never inside a project or a repository", "exact (refused)", ANALYTIC),
+    _g("3.5-documents", ("test_si_ibis_library.py::test_documents_on_macos",
+                         "test_si_ibis_library.py::test_documents_on_windows_follow_the_known_folder",
+                         "test_si_ibis_library.py::test_documents_on_linux_follow_user_dirs",
+                         "test_si_ibis_library.py::test_the_real_lookup_of_this_os_gives_an_absolute_folder"),
+       "the Documents folder per OS (each OS's lookup mocked; the real one on this OS)", "exact", ANALYTIC),
+    _g("3.5-path-shown", "test_si_ibis_library.py::test_the_cli_imports_and_lists",
+       "si ibis list shows the library's path", "exact", ANALYTIC),
+    _g("3.5-corrupted", "test_si_ibis_library.py::"
+                        "test_a_corrupted_copy_is_found_at_resolve_and_by_the_listing",
+       "a copy whose sha256 no longer matches", "exact (detected at resolve)", ANALYTIC),
+    _g("3.5-env-override", "test_si_ibis_library.py::"
+                           "test_the_environment_wins_over_the_setting_and_the_setting_over_the_default",
+       "COPPERNICUS_IBIS_LIBRARY wins over the setting and the default", "exact", ANALYTIC),
+    _g("3.5-reexports", "test_si_ibis_library.py::"
+                        "test_the_moved_functions_are_still_found_in_the_project_module",
+       "the 1.7 names still found through the project module", "exact", ANALYTIC),
+    _g("3.5-windows-names", "test_si_ibis_library.py::test_windows_file_names_are_refused_on_every_os",
+       "Windows reserved and invalid file names, refused on every OS", "exact", ANALYTIC),
+    # ---- Task 3.3 IBIS production path
+    _g("3.3-identity", "test_si_ibis_production.py::"
+                       "test_gate_production_waveform_equals_the_direct_0_4b_circuit",
+       "the direct 0.4b circuit of the same channel (same circuit: integration identity)", "1e-9 of the "
+       "swing (exact by construction)", ANALYTIC, "V"),
+    _g("3.3-gate-a", "test_si_ibis_production.py::"
+                     "test_gate_synthetic_driver_into_its_own_fixture_through_the_production_path",
+       "each V-T table of the synthetic file into its own fixture, through the production path",
+       "the approved 0.4b gate (a), 1 % of the table's swing", M0M1, "of the swing"),
+    _g("3.3-corner-order", "test_si_ibis_production.py::"
+                           "test_gate_edge_rate_ordering_across_corners_follows_the_truth_ramp",
+       "edge-rate ordering across corners vs ibis_truth [Ramp]", "exact (ordering only)", ANALYTIC),
+    # ---- Task 3.4 IBIS inspect
+    _g("3.4-keywords", "test_si_ibis_inspect.py::"
+                       "test_every_keyword_of_the_synthetic_files_is_listed_used_or_ignored",
+       "the keyword lines of the synthetic files (IBIS 8.0 section 3.2 rule 7)", "exact (used + ignored = "
+       "every keyword)", ANALYTIC),
+    _g("3.4-unknown", ("test_si_ibis_inspect.py::test_unknown_keywords_are_listed_as_ignored_never_dropped",
+                       "test_si_ibis_inspect.py::"
+                       "test_more_unknown_keywords_than_the_readers_diagnostics_are_all_listed"),
+       "copies with unknown keywords added", "exact (listed as ignored, never dropped)", ANALYTIC),
+    # ---- Task 3.6 sweeps
+    _g("3.6-series-r", "test_si_sweep.py::test_the_series_r_sweep_launches_the_lattice_plateau",
+       "lattice identity: plateau = swing x Z0 / (Z0 + r_out + R) x the built R_dc factor", "1e-9 relative "
+       "(lattice identity)", ANALYTIC, "V"),
+    _g("3.6-solves-once", "test_si_sweep.py::test_a_non_geometry_sweep_solves_each_cut_once",
+       "a non-geometry sweep: solves = one run's, the later runs reuse the cuts", "exact (counts)", ANALYTIC),
+    _g("3.6-stackup-hits", "test_si_sweep.py::"
+                           "test_a_stackup_sweep_reextracts_each_variant_and_reports_its_hits",
+       "E4 M4: the stackup sweep's cache hits reported per variant", "exact (counts)", ANALYTIC),
+    _g("3.6-c-load", "test_si_sweep.py::test_the_c_load_sweep_slows_the_receiver_rise",
+       "the receiver rise time increases with C on an RC-dominated case", "exact (sign only)", ANALYTIC),
+    _g("3.6-corner-order", "test_si_sweep.py::"
+                           "test_gate_the_corner_sweep_orders_the_corners_as_the_truth_ramp",
+       "the corner sweep's ordering vs ibis_truth [Ramp]", "exact (ordering only)", ANALYTIC),
 )
 
 #: Gates in files another task is changing now (the section-merge work): no fixture call may be added to

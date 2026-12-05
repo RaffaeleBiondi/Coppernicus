@@ -44,11 +44,12 @@ def _native(doc_channel, corner="nominal"):
 
 
 @pytest.mark.parametrize("name,channel", EXAMPLES)
-def test_the_export_is_the_channel_at_its_accepted_step_with_a_safe_header(tmp_path, name, channel):
+def test_the_export_is_the_channel_at_its_accepted_step_with_a_safe_header(tmp_path, name, channel, si_row):
     """The netlist of the example channel: the grammar check of 0.5 passes on builder output (element
     lines, .tran, .end only; no .control, shell or .include), the .tran step is the corner's accepted
     step and the stop the solve's window, the header names the version, the channel and the
     assumptions, and no absolute path is written; each probe's netlist vector is returned."""
+    si_row("2.7-safety", case=f"{name} {channel}")
     path = SI_EXAMPLES / f"{name}.coppernicus.yml"
     doc = service.si_export_spice(path, channel, tmp_path / "net" / "c.cir")
     solved = service.solve_si(path, channel, out_dir=tmp_path / "solve")
@@ -176,7 +177,7 @@ def test_ngspice_is_there_when_required():
 
 @pytest.mark.skipif(NGSPICE is None, reason="ngspice is not installed (dev/CI oracle, spec D13)")
 @pytest.mark.parametrize("name,channel", EXAMPLES)
-def test_gate_the_exported_example_channels_run_in_ngspice_as_natively(tmp_path, name, channel):
+def test_gate_the_exported_example_channels_run_in_ngspice_as_natively(tmp_path, name, channel, si_row):
     """Gate (brief 2.7, E4 M2 "ngspice oracle job green"): ngspice on the exported example channel, its
     maximum internal step the native step h (the .tran line), agrees with the native waveform within
     1 % of the swing at every native sample of every probe. The export's size and ngspice's time are
@@ -200,4 +201,5 @@ def test_gate_the_exported_example_channels_run_in_ngspice_as_natively(tmp_path,
         worst = max(worst, float(np.max(np.abs(native[pin] - spice))) / swing)
     print(f"\nexport {name}/{channel}: {doc['size_bytes']} bytes, ngspice {seconds:.2f} s, worst "
           f"{100 * worst:.4f} % of the swing (gate {100 * GATE_SWING:g} %), h {doc['step_s']:.4g} s")
+    si_row("2.7-ngspice", worst, GATE_SWING, case=f"{name} {channel}")
     assert worst <= GATE_SWING

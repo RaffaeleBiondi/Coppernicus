@@ -155,9 +155,10 @@ def test_the_waveforms_stay_out_of_the_document(line_doc):
     assert "times_s" not in text and "node_voltages_v" not in text
 
 
-def test_every_corner_reports_its_timestep_error(line_doc):
+def test_every_corner_reports_its_timestep_error(line_doc, si_row):
     """E4 M2 "h/2 error reported": each corner gives the h vs h/2 estimate, in V and in % of the swing,
     and whether it is within the target (si.options.waveform_error_pct_of_swing, 1 % by default)."""
+    si_row("2.6-timestep-reported", case="every corner of the closed-form channel")
     for ch in line_doc["channels"]:
         for corner in ch["corners"].values():
             acc = corner["accuracy"]
@@ -244,7 +245,7 @@ def long_line_doc(tmp_path_factory):
 
 
 @pytest.mark.parametrize("which", ["microstrip", "example", "long"])
-def test_the_closed_form_channel_matches_its_known_answer(request, which):
+def test_the_closed_form_channel_matches_its_known_answer(request, which, si_row):
     """E4 M2 gate (brief 2.6): a simple driver, one uniform line, an open receiver. From the built
     circuit's own elements (the document's model: the line's Z0, delay, R_dc and subsections, the pads'
     lumped C): the driver pad's incident plateau swing (Z0 + r)/(R + r + Z0), the receiver's first plateau
@@ -299,7 +300,11 @@ def test_the_closed_form_channel_matches_its_known_answer(request, which):
         one_piece = 2 * SWING_V * z / (R_OUT_OHM + r_k + z)          # the (N-1) factor left out
         assert n == 2 and lossless - v_far >= 2 * tol_v and one_piece - v_far >= 2 * tol_v, (
             lossless - v_far, one_piece - v_far, tol_v)
+    si_row("2.6-known-plateau", np.max(np.abs(drv_v - v_pad)), err_v + drv_b + 1e-9 * SWING_V,
+           case=f"{which}, driver pad")
     assert np.max(np.abs(drv_v - v_pad)) <= err_v + drv_b + 1e-9 * SWING_V, (drv_v.min(), drv_v.max(), v_pad)
+    si_row("2.6-known-plateau", np.max(np.abs(rx_v - v_far)), err_v + rx_b + 1e-9 * SWING_V,
+           case=f"{which}, receiver")
     assert np.max(np.abs(rx_v - v_far)) <= err_v + rx_b + 1e-9 * SWING_V, (rx_v.min(), rx_v.max(), v_far)
 
     half = SWING_V / 2
@@ -314,6 +319,7 @@ def test_the_closed_form_channel_matches_its_known_answer(request, which):
     tau_pads = (r_drv * c_pad.get(drv_node, 0.0)
                 + z * sum(c for node, c in c_pad.items() if node != drv_node))
     tol = b_d + b_x + err_v / abs(s_d) + err_v / abs(s_x) + tau_pads
+    si_row("2.6-known-delay", abs(d["delay_50_s"] - expected), tol, case=which)
     assert abs(d["delay_50_s"] - expected) <= tol, (d["delay_50_s"], expected, tol)
     print(f"\nclosed form ({which}): plateau rx {rx_v.mean():.6g} V vs {v_far:.6g} V (brief {brief:.6g}), "
           f"pad {drv_v.mean():.6g} vs {v_pad:.6g} V, err_v {err_v:.3g} V; delay {d['delay_50_s']:.6g} s vs "

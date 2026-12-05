@@ -1179,7 +1179,7 @@ def test_save_never_writes_a_thickness_into_si_materials(tmp_path):
     ({"max_window_factor": float("inf")}, "max_window_factor"),
 ])
 def test_the_new_options_are_checked(options, words, si_row):
-    si_row("P-errors", case=f"options {options}")
+    si_row("P-errors", case="timestep_factor > 1 and the other option values")
     message = _error({"options": options})
     assert "si options" in message and words in message
 
