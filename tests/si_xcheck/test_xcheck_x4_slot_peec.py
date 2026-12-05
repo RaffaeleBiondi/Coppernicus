@@ -19,9 +19,16 @@ does that part:
   current law (a KKT system; resistance neglected, as in J&G's formula): L = I^T M I over every bar.
 
 Recorded: Delta L = L(slotted) - L(the same plane and trace without the slot) at pitch h = 0.5 and 0.25 mm
-(the discretisation measured by its change), against J&G's value. J&G state no accuracy (an approximation
-for a thin slot crossed at its middle): the rows are "deviation recorded" (acceptance fixed before the run,
-report section 2). KiPI's ``noise/splits.py`` (the source of our constant) is NOT used (circular).
+(the discretisation measured by its change), against J&G's value. Both are the series inductance the slot
+adds to the trace's loop (J&G: the inductance added in series with a trace crossing the slot; KiPI: "put
+in series with the segment"; here the whole loop's inductance with and without the slot), in henries, W the
+trace width on all sides. J&G's D is read two ways, both recorded (coordinator, 2026-12-05): the slot length
+(our ``slot_inductance``'s reading of the Furse notes, UNVERIFIED) and the distance the return current
+detours, half the slot's length for a crossing at its middle (KiPI's ``noise/splits.py``). J&G's form has
+neither the slot's width nor the trace's height: their effect on the PEEC value is recorded too (pitch 0.5
+mm). J&G state no accuracy (an approximation for a thin slot crossed at its middle): the rows are
+"deviation recorded" (acceptance fixed before the run, report section 2). KiPI's ``noise/splits.py`` (the
+source of our constant) is NOT used (circular): only its reading of D is quoted.
 
 Heavy (the finer pitch: about 8 300 bars, a dense 4 160 x 4 160 block per direction, about 1 GB): runs only
 with ``COPPERNICUS_XCHECK_HEAVY=1`` (``tools/si_xcheck.py`` sets it).
@@ -160,7 +167,8 @@ def test_xcheck_x4_harness_no_slot_loop_vs_image_method(models):
 @pytest.mark.parametrize("d_mm", SLOT_LENGTHS_MM)
 def test_xcheck_x4_slot_increment_vs_jg(models, d_mm):
     """X4: Delta L of the slot by PEEC (h and h/2) vs J&G (deviation recorded; module docstring)."""
-    jg = slot_inductance(d_mm, TRACE_W_MM).l_h
+    jg = slot_inductance(d_mm, TRACE_W_MM).l_h                 # D = the slot length (our reading)
+    jg_detour = slot_inductance(d_mm / 2, TRACE_W_MM).l_h      # D = the detour, half the slot (KiPI's)
     dl = {}
     for h, m in models.items():
         dl[h] = m.loop_l(d_mm) - m.loop_l(None)
@@ -170,12 +178,49 @@ def test_xcheck_x4_slot_increment_vs_jg(models, d_mm):
             "reference": "PEEC on a 16 x 16 mm synthetic plane from KiPI 1.0.1's public kernels "
                          "(kipi.noise.extract.peec.segment, mutual_matrix), HF current distribution solved "
                          "in the test (KCL, minimum energy)",
-            "result": f"J&G {jg * 1e9:.3f} nH; PEEC {dl[h2] * 1e9:.3f} nH at h {h2} mm "
-                      f"({dl[h1] * 1e9:.3f} nH at h {h1} mm: change {100 * change:.1f} %); "
-                      f"J&G / PEEC {jg / dl[h2]:.3f}",
+            "result": f"J&G {jg * 1e9:.3f} nH with D the slot length, {jg_detour * 1e9:.3f} nH with D the "
+                      f"detour (D/2); PEEC {dl[h2] * 1e9:.3f} nH at h {h2} mm ({dl[h1] * 1e9:.3f} nH at "
+                      f"h {h1} mm: change {100 * change:.1f} %); J&G / PEEC {jg / dl[h2]:.2f} and "
+                      f"{jg_detour / dl[h2]:.2f}",
             "acceptance": "deviation recorded (J&G state no accuracy; fixed before the run)",
             "status": DEVIATION, "tool": "KiPI PEEC kernels",
-            "measured": {"jg_h": jg, "peec_h": {str(h): v for h, v in dl.items()}, "pitch_change": change}})
-    print(f"\nX4 D {d_mm}: J&G {jg * 1e9:.3f} nH; PEEC " + ", ".join(f"h {h}: {v * 1e9:.3f} nH" for h, v in
-                                                                 dl.items()))
+            "measured": {"jg_h": jg, "jg_detour_h": jg_detour, "peec_h": {str(h): v for h, v in dl.items()},
+                         "pitch_change": change}})
+    print(f"\nX4 D {d_mm}: J&G {jg * 1e9:.3f} / {jg_detour * 1e9:.3f} nH; PEEC "
+          + ", ".join(f"h {h}: {v * 1e9:.3f} nH" for h, v in dl.items()))
     assert all(v > 0 for v in dl.values())
+
+
+def test_xcheck_x4_sensitivity_to_slot_width_and_trace_height(models, monkeypatch):
+    """What J&G's form leaves out, measured on the PEEC model at pitch 0.5 mm: Delta L for slot widths 0.5,
+    1 and 2 mm (trace 0.2 mm above), and for 0.1, 0.4 and 0.8 mm of dielectric under the trace (slot 0.5 mm
+    wide). Recorded (deviation), not gated."""
+    import test_xcheck_x4_slot_peec as mod
+    h = PITCHES_MM[0]
+    base = models[h]
+    l0 = base.loop_l(None)
+    widths, slot_x = {}, mod.SLOT_X_MM
+    for sw in (0.5, 1.0, 2.0):
+        monkeypatch.setattr(mod, "SLOT_X_MM", (0.0, sw))
+        widths[sw] = {d: base.loop_l(d) - l0 for d in SLOT_LENGTHS_MM}
+    monkeypatch.setattr(mod, "SLOT_X_MM", slot_x)              # the slot 0.5 mm wide again
+    heights = {}
+    for diel in (0.1, 0.4, 0.8):
+        monkeypatch.setattr(mod, "TRACE_Z_MM", diel + COPPER_T_MM)
+        m = PlaneModel(h)
+        lz = m.loop_l(None)
+        heights[diel] = {d: m.loop_l(d) - lz for d in SLOT_LENGTHS_MM}
+
+    def fmt(table, unit):
+        return "; ".join(f"{k:g} mm {unit}: " + ", ".join(f"D {d:g} {v * 1e9:.3f} nH" for d, v in row.items())
+                         for k, row in table.items())
+
+    record({"id": "X4 sensitivity of the PEEC slot increment (what J&G's form leaves out)",
+            "reference": f"the X4 PEEC model at pitch {h} mm",
+            "result": fmt(widths, "slot width") + " | " + fmt(heights, "under the trace"),
+            "acceptance": "recorded (J&G's form has no slot width or trace height)", "status": DEVIATION,
+            "measured": {"slot_width": {str(k): {str(d): v for d, v in r.items()} for k, r in widths.items()},
+                         "dielectric": {str(k): {str(d): v for d, v in r.items()}
+                                        for k, r in heights.items()}}})
+    print("\nX4 sensitivity: " + fmt(widths, "slot width") + " | " + fmt(heights, "under the trace"))
+    assert all(v > 0 for r in (*widths.values(), *heights.values()) for v in r.values())
