@@ -1531,7 +1531,8 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
         if progress is not None:
             progress(f"{plan.name}: building the circuit")
         inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
-                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct)
+                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct,
+                                  cancelled=cancelled)
         _check_cancel(cancelled, what)
         if inputs.blocked:
             raise _Blocked(E.SI_CHANNEL_BLOCKED,
@@ -2242,7 +2243,8 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
         progress(f"{plan.name}: building the circuit (corners {', '.join(corners)})")
     if reused is None:
         inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
-                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct)
+                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct,
+                                  cancelled=cancelled)
         _check_cancel(cancelled, what)
         if inputs.blocked:
             raise _Blocked(E.SI_CHANNEL_BLOCKED,

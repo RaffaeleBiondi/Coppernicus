@@ -1386,3 +1386,30 @@ def test_build_takes_the_same_waveform_targets_as_the_inputs():
     built = B.build_channel(inp, ends=the_ends, waveform_error_pct_of_swing=99.0)
     assert built.eps_fraction_of_swing == pytest.approx(0.99, rel=EXACT, abs=0.0)
     assert built.eps == pytest.approx(built.eps_fraction_of_swing, rel=EXACT, abs=0.0)
+
+
+@needs_rust
+def test_channel_inputs_asks_the_cancel_before_and_between_its_paths(monkeypatch):
+    """Step E fix wave (sectperf carry): the cooperative cancel reaches channel_inputs' loops, as it does
+    the extraction's. ``cancelled()`` True from the start: the engine's Cancelled, before any extraction
+    (never an issue of the result). On the series-R board (two nets, so two paths: SIG_A, then SIG_B through
+    R1), a cancel that turns True once the first path is extracted stops before the second path's
+    extraction: extract_channel is called once."""
+    from coppernicus.engine import Cancelled
+    board = syn.series_r_board()
+    channel = _channel(series={"R1": {"from_value": "33R", "resistance_ohm": 33.0}})
+    calls = []
+    real = B.extract_channel
+
+    def counted(*a, **kw):
+        calls.append(kw.get("cancelled"))
+        return real(*a, **kw)
+    monkeypatch.setattr(B, "extract_channel", counted)
+    with pytest.raises(Cancelled):
+        B.channel_inputs(board, channel, syn.si_materials(), t_r_s=RISE_S, cancelled=lambda: True)
+    assert calls == []
+    with pytest.raises(Cancelled):
+        B.channel_inputs(board, channel, syn.si_materials(), t_r_s=RISE_S, cancelled=lambda: bool(calls))
+    assert len(calls) == 1 and calls[0] is not None             # and the extraction was handed the cancel
+    inp = B.channel_inputs(board, channel, syn.si_materials(), t_r_s=RISE_S, cancelled=lambda: False)
+    assert not inp.blocked and len(inp.paths) == 2

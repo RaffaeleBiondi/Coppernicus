@@ -696,6 +696,27 @@ def test_a_cancel_during_a_leg_s_extraction_is_cancelled_not_a_blocked_channel(t
     assert not failed and not ended
 
 
+def test_a_cancel_while_the_circuit_is_built_is_cancelled_and_stops_the_channel_inputs(tmp_path, monkeypatch):
+    """Step E fix wave (sectperf carry): the cancel reaches build.channel_inputs (its walk re-extracts the
+    channel's paths through the cache). A cancel asked once the service says "building the circuit" is
+    the call's E.CANCELLED, never a blocked or failed channel, and channel_inputs extracts no path after
+    it (before, it ran to its end and the check after it said cancelled)."""
+    from coppernicus.engine.si import build as B
+    building, after, failed = [], [], []
+    real_extract, real_failed = B.extract_channel, service._failed
+    monkeypatch.setattr(B, "extract_channel", lambda *a, **k: (after.append(1), real_extract(*a, **k))[1])
+    monkeypatch.setattr(service, "_failed", lambda *a: (failed.append(a), real_failed(*a))[1])
+
+    def progress(text):
+        if "building the circuit" in text:
+            building.append(text)
+    with pytest.raises(ServiceError) as e:
+        _solve(_project(tmp_path, [_line_channel()]), workers=1, progress=progress,
+               cancelled=lambda: bool(building))
+    assert e.value.code == "cancelled" and building
+    assert after == [] and not failed
+
+
 def test_the_extraction_reuses_the_estimate_s_walk_with_the_same_document(tmp_path, monkeypatch):
     """One PathCutter per leg, built by the estimate and handed to the extraction: one walk fewer per
     leg, and the document is the same, bit for bit (bar the times), as with a walk of its own."""
