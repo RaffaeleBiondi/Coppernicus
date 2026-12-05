@@ -111,7 +111,7 @@ and the [SI skill](../skills/analyzing-si-with-coppernicus/SKILL.md).
 |---|---|---|
 | `si propose BOARD (--net NET \| --driver REF.PIN) [--window-mm W] [--json]` | The channel proposal and the entry to paste. `--window-mm`: how far from the channel's copper reference candidates are looked for (default 30 × the nearest dielectric height). | 0, or 2 on an error |
 | `si extract PROJECT [--channel NAME]... [--out DIR] [--workers N] [-v] [--json]` | Per channel: routes, legs and sections (Z0, delay, L, C, R per metre, error estimate), discontinuities, material ranges, Z0 verdicts. Writes `<project>_si_summary.json` and, per channel, a CSV and a Z0 profile PNG. Prints its estimate (cuts to solve, cached ones) first. | 0 every judged section's Z0 band inside the limits (or no Z0 limit set), 1 a band outside, 3 a section with a limit not judged, 2 an error or a blocked channel |
-| `si solve PROJECT [--channel NAME]... [--out DIR] [--csv PATH] [--html [PATH]] [--confirm-large] [--workers N] [-v] [--json]` | Extraction, build, accepted transient per corner, measurements, verdicts. Writes `<project>_si_solve.json` and, per channel, the waveforms CSV, a waveforms PNG and the Z0 PNG; `--csv` the verdict table, `--html` the offline page. Prints its estimate first. | 0 every judged item passed, 1 a limit or threshold failed, 3 an item not judged, 2 an error or a blocked channel |
+| `si solve PROJECT [--channel NAME]... [--out DIR] [--csv PATH] [--html [PATH]] [--confirm-large] [--workers N] [-v] [--json]` | Extraction, build, accepted transient per corner, measurements, verdicts. Writes `<project>_si_solve.json` and, per channel, the waveforms CSV, a waveforms PNG and the Z0 PNG; `--csv` the verdict table, `--html` the offline page. Prints its estimate first. | 0 every judged item passed, 1 a limit or threshold failed, 3 an item not judged (a receiver without thresholds, an edge not arrived or not settled in its window, a limit held back), 2 an error or a blocked channel |
 | `si sweep PROJECT [--channel NAME] [--kind KIND]... [--out DIR] [--csv PATH] [--html [PATH]] [--confirm-large] [--workers N] [-v] [--json]` | One channel solved per sweep value, one kind at a time (`corners`, `series_r_ohm`, `buffers`, `c_load_f`, `stackup_variants`; default every kind the project defines). A comparison table, one overlay PNG per kind, each run's own results. | as `si solve`, over the runs |
 | `si export PROJECT --spice PATH [--channel NAME] [--corner C] [--confirm-large] [--workers N] [-v] [--json]` | One channel's built circuit as an ngspice netlist (`.cir`, `.sp` or `.spice`), at the corner's accepted step. | 0, or 2 on an error |
 | `si ibis import FILE [--json]` | Copies a `.ibs` file (with the `.pkg` its [Package Model] names) or a `.pkg` file into your IBIS library, after reading it; prints the `si: models:` entries to paste. | 0, or 2 |
@@ -120,9 +120,11 @@ and the [SI skill](../skills/analyzing-si-with-coppernicus/SKILL.md).
 | `si ibis inspect FILE [--sha256 SHA] [--json]` | What Coppernicus reads and uses of a `.ibs` or `.pkg` file (a path, or the name of a library file): every keyword used or ignored with the reason, each model's status, each pin's package per corner. | 0, or 2 |
 
 Exit code precedence for `si extract`, `si solve` and `si sweep`: 2, then 1, then 3, then 0. The
-accuracy (extraction error, time step error, the loss estimate) never changes an exit code. Without
-any limit or threshold nothing is judged and the exit code is 0: having nothing to judge is not an
-error. `--json` prints one JSON document on stdout (the same data as the MCP tools; the summary file
+accuracy (extraction error, time step error, the loss estimate) never changes an exit code. Exit 3
+follows the result's `not_judged` list: every entry there gives it. A value measured without a limit
+is only ranked and is not in that list; an item with nothing to rank is (a receiver without
+thresholds, or, at 7e26ddf, a monotonic edge's ringback when `ringback_margin_v` is not set). `si
+extract` without a Z0 limit judges nothing and exits 0. `--json` prints one JSON document on stdout (the same data as the MCP tools; the summary file
 holds the same document); progress and estimates go to stderr. `--out` defaults to `results/` next
 to the project file; outputs never overwrite an input (board, project, IBIS file).
 
@@ -326,8 +328,8 @@ stimulus' edge time plus the built circuit's shortest line delay to the probe) t
   threshold; otherwise they are not judged.
 - Only the receivers are judged. The driver's pad and the `observe` pins are measured and shown.
 - A channel fails when one item fails (a Z0 section or a waveform item of any corner); else it is
-  not judged when an item with a limit or threshold was not judged; else it passes when one item
-  passed; else nothing was judged.
+  not judged when its `not_judged` list holds an entry (a limit or threshold held back, or an item
+  with nothing measured, as above); else it passes when one item passed; else nothing was judged.
 - Z0: each section's Z0 with its estimated error, the band Z0 × (1 ± estimate), against
   `z0_min_ohm` / `z0_max_ohm`: inside passes, outside fails, across a limit not judged. A section
   without a reliable estimate, or blocked (no reference, coupling not checked), is not judged with
