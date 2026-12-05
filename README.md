@@ -38,6 +38,14 @@ It solves the real copper geometry on every layer (planes, pours, tracks, pads a
 paints the results on the board. It is a **standalone program**: it reads the `.kicad_pcb` file
 directly, never changes it, and does not need KiCad to be running.
 
+**Signal integrity (new in 0.6, command line and AI agents; the app follows in 0.6.x).** For one
+line at a time, from a driver pin through series resistors to the receivers, Coppernicus extracts
+each section's impedance and delay from the real copper and stackup, simulates the waveforms with
+simplified or IBIS models, and measures overshoot, ringing, ringback, settling and delay at every
+receiver. It judges them only against the receiver's IBIS data, a JESD8 preset you choose or your
+own limits, and gives each number its estimated error. Crosstalk comes in 0.7. See
+[signal integrity](docs/signal-integrity.md).
+
 All the pictures on this page come from the synthetic demo board in `examples/demo`.
 
 ## Install
@@ -254,8 +262,20 @@ tree from U1's ground pins (verdicts stay from the solve's 0 V), and `--probe B.
 (repeatable) reads the group, voltage and drop at a point; see the
 [power tree guide](docs/power-tree.md).
 
-Add `--json` to `nets`, `parts`, `fields`, `solve`, `ac`, `noise` or `tolerance` to get one JSON
-document on stdout instead of text. The `*_summary.json` file that `solve` writes holds the
+**Signal integrity** has its own commands (no GUI before 0.6.x); the
+[signal integrity page](docs/signal-integrity.md) explains each:
+
+```sh
+uv run coppernicus si propose board.kicad_pcb --driver U1.1    # the channel to confirm
+uv run coppernicus si extract project.coppernicus.yml           # Z0 and delay per section
+uv run coppernicus si solve project.coppernicus.yml --html      # waveforms, measurements, verdicts
+uv run coppernicus si sweep project.coppernicus.yml             # corners, series R, buffers, load C, stackups
+uv run coppernicus si export project.coppernicus.yml --spice channel.cir   # an ngspice netlist
+uv run coppernicus si ibis import part.ibs                      # into your IBIS library
+```
+
+Add `--json` to `nets`, `parts`, `fields`, `solve`, `ac`, `noise` or `tolerance` (and to the `si`
+commands) to get one JSON document on stdout instead of text. The `*_summary.json` file that `solve` writes holds the
 same document.
 
 `solve` prints a report per rail and writes a PNG map per layer plus a JSON summary into
@@ -304,7 +324,8 @@ it solves the rails of your project files and writes a summary on the run's page
 drop, loss and verdict per rail. It attaches the maps and the interactive HTML report, and fails
 the check when a limit you wrote in a project file is exceeded. Opt-in inputs add the power
 tree (`tree`), the PDN impedance (`ac`), ripple and coupled noise (`noise`) and the tolerance
-stack-up (`tolerance`). See [docs/ci.md](docs/ci.md).
+stack-up (`tolerance`). See [docs/ci.md](docs/ci.md). Signal integrity is not in the Action or
+`coppernicus.ci` in 0.6.0: it runs locally.
 
 ## Use it from an AI agent
 
@@ -313,7 +334,8 @@ Claude Code, Claude Desktop or another MCP client can open a board, solve rails,
 and current density, render maps, probe a point and measure a cross-section (of a rail or of
 a group of the power tree), compare what-ifs, and solve a project's whole power tree (with
 the board temperature), its PDN impedance, its ripple and coupled noise, and each load's
-tolerance stack-up. An agent that only has a shell can use the
+tolerance stack-up, and analyse a signal line (`si_propose_channel`, `si_extract`, `si_solve`,
+`si_sweep`, `si_export_spice`, `si_ibis_*`). An agent that only has a shell can use the
 [command line](#command-line) with `--json` instead. Registration, the tools, conventions and
 a worked example are in [docs/agents.md](docs/agents.md).
 
@@ -331,6 +353,13 @@ cp -r skills/analyzing-pdn-with-coppernicus ~/.claude/skills/
 It starts by itself when you ask Claude whether a rail holds, about voltage drop, current
 density, via current or copper heating, PDN impedance, a switcher's ripple or coupled noise, or
 a chip's supply tolerance.
+
+For signal integrity there is a second skill, which starts when you ask about overshoot, ringing,
+reflections, termination, a series resistor, an impedance profile or an IBIS model:
+
+```sh
+cp -r skills/analyzing-si-with-coppernicus "$HOME/.claude/skills/"
+```
 
 ## Project file
 
@@ -440,6 +469,8 @@ warning lists the differences. Set `override_board_fields: true` on that rail to
 | Our own mesher, `rust` (coppermesh), the default: the same verdicts as Triangle on every example, the same mesh bit for bit on every platform; Triangle when chosen; the AC mesh edge by mesher (rust 0.5 mm, Triangle 1.0 mm) ([guide](docs/mesher.md)) | ✅ CLI, MCP, app (Mesher box), CI |
 | Packaged app: macOS `.dmg`, Windows `.zip`; the rust mesher built in; Triangle an optional download when chosen, checked against `uv.lock` ([install](docs/install.md)) | ✅ macOS built and tried; Windows built and smoke-tested by CI (the release workflow solves the examples with the built app), not yet tried on a real Windows PC; unsigned; from 0.5.1 the files and a `SHA256SUMS.txt` are attached to each GitHub release |
 | Speed: SuperLU's symmetric ordering for the board temperature and DC solves (about half the time and memory of the electro-thermal solve on a large board; `COPPERNICUS_SUPERLU_ORDER=off` restores KiPI's); a DC system above KiPI's 200,000-unknown direct limit factorized directly up to 400,000 unknowns instead of solved with AMG-CG (about half the time on large rails for about a quarter more memory, equal within 1e-9; `COPPERNICUS_DC_DIRECT_MAX=0` or empty restores KiPI's rule, any other value sets the ceiling); a faster bit-identical board opening (`COPPERNICUS_FAST_TRIM=0` restores KiPI's) ([details](docs/technical.md#physics)) | ✅ on by default, each factorization checked as KiPI checks its own |
+| Signal integrity for single lines: channel proposed from the board and confirmed by you, Z0 and delay per section with their estimated error, transient with simplified or IBIS models at the IBIS corners, measurements and delays pad to pad, verdicts only from IBIS data, a JESD8 preset you chose or your limits ([guide](docs/signal-integrity.md)). Example: `examples/si` | ✅ 0.6, CLI (`coppernicus si ...`), MCP and HTML report; the app in 0.6.x; not in the Action |
+| SI sweeps (IBIS corners, series resistor values, driver buffers, receiver load capacitance, stackup variants), the ngspice netlist export, and your own IBIS library outside every project | ✅ 0.6, CLI and MCP |
 | Benchmark harness for every step (`tools/bench`): wall time, CPU, peak memory and a fingerprint of the result per step, compared before and after a change ([README](tools/bench/README.md)) | ✅ developer tooling |
 
 Tested on macOS. The test suite runs in CI on Ubuntu, macOS and Windows, all required; the desktop app itself has not been tried on Windows yet (the Windows build is made and smoke-tested by CI only). The engine also reads ODB++
@@ -449,7 +480,7 @@ and HyperLynx files, which have not been tried through Coppernicus yet.
 
 - [Changelog](CHANGELOG.md): what changed in each release.
 - [Installing the packaged app](docs/install.md).
-- Feature guides: [power tree](docs/power-tree.md), [KiCad fields](docs/kicad-fields.md), [what-if and compare](docs/what-if-and-compare.md), [HTML report](docs/html-report.md), [board temperature](docs/thermal.md), [PDN impedance](docs/ac-impedance.md), [ripple and coupled noise](docs/noise.md), [tolerance stack-up](docs/tolerance.md), [the mesher](docs/mesher.md), [CI](docs/ci.md), [agents](docs/agents.md).
+- Feature guides: [signal integrity](docs/signal-integrity.md), [power tree](docs/power-tree.md), [KiCad fields](docs/kicad-fields.md), [what-if and compare](docs/what-if-and-compare.md), [HTML report](docs/html-report.md), [board temperature](docs/thermal.md), [PDN impedance](docs/ac-impedance.md), [ripple and coupled noise](docs/noise.md), [tolerance stack-up](docs/tolerance.md), [the mesher](docs/mesher.md), [CI](docs/ci.md), [agents](docs/agents.md).
 - [How it works](docs/technical.md): architecture, physics, validation, repository layout.
 - [Stage-1 analysis of KiPI](docs/kipi-analysis.md), the engine underneath.
 - [The road to 1.0](docs/superpowers/plans/2026-11-30-road-to-1.0.md): what 1.0 means, what is left and the tests still to do.
