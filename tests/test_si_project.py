@@ -636,7 +636,7 @@ def test_channels_need_unique_names_and_nets():
     ({"solder_mask": {"source": "x"}}, "epsilon_r"),
     ({"copper": {"resistivity_ohm_m": 0}}, "resistivity_ohm_m"),
     ({"copper": {"tempco_per_k": -1}}, "tempco_per_k"),
-    ({"copper": {"source": "fab"}}, "copper gives no value"),
+    ({"copper": {"source": "fab"}}, "copper gives no value: set resistivity_ohm_m, tempco_per_k or etch"),
     ({"dielectrics": {"between": ["F.Cu", "In1.Cu"]}}, "a list"),
 ])
 def test_material_overrides_are_checked(materials, words):
@@ -1141,6 +1141,8 @@ def test_a_stackup_variant_takes_thicknesses_and_an_etch_alone(tmp_path):
                                                            "thickness_mm": -0.1}]}]}, "above 0"),
     ({"stackup_variants": [{"name": "v", "dielectrics": [{"between": ["F.Cu", "In1.Cu"]}]}]},
      "epsilon_r or loss_tangent or thickness_mm"),
+    ({"stackup_variants": [{"name": "v", "copper": {"source": "fab"}}]},          # Step E review W M8
+     "copper gives no value: set resistivity_ohm_m, tempco_per_k, etch or thickness_mm"),
 ])
 def test_the_variant_thicknesses_are_checked_and_only_a_variant_takes_them(block, words):
     """``si.materials`` never takes a thickness (a thickness what-if re-stacks the board: a variant)."""

@@ -1,5 +1,6 @@
-"""SI service (0.6, M1): the channel proposal and the line extraction as plain documents, the one
-entry point of the CLI (``coppernicus si propose|extract``), the MCP server and the GUI (spec A1).
+"""SI service (0.6): the channel proposal, the line extraction, the solve, the sweep and the netlist
+export as plain documents, the one entry point of the CLI (``coppernicus si propose|extract|solve|
+sweep|export``), the MCP server and the GUI (spec A1).
 
 Functions, each taking an optional :class:`~coppernicus.service.session.Session` (boards opened
 once and reused; a fresh one when None) and returning JSON-serialisable data with a unit in every
@@ -44,8 +45,8 @@ Method (owner rulings of Task 1.8 and of its fix round):
   the reason); an accuracy shortfall never a fail; without a Z0 limit nothing judged
   (:mod:`coppernicus.signal_integrity`).
 * Edge time: ``si_extract``'s ``t_r_s`` reaches the extractor with ``si.options.
-  waveform_error_pct_of_swing`` (its electrically-short rule); the CLI passes none in M1 (no edge is
-  known before a driver model, M2).
+  waveform_error_pct_of_swing`` (its electrically-short rule); the CLI's ``si extract`` passes none
+  (no edge is known before a driver model); ``solve_si`` passes the driver's.
 * The channel's copper is cut into legs: per net, the shortest copper path from the pin it is
   entered by (the driver, or a series part's pin) to each pin it is left by (a receiver, or the
   next series part's pin), split where these paths part (a branch point) or where one ends inside
@@ -810,12 +811,14 @@ def _none_left(path: Path, entries: Sequence[Dict[str, Any]], verb: str = "extra
                         " Also: ".join(own.get(c, HINTS[c]) for c in PRIORITY if c in codes))
 
 
-def _load(project_path, channels: Optional[Sequence[str]], session: Session, *, one: bool = False):
+def _load(project_path, channels: Optional[Sequence[str]], session: Session, *, one: bool = False,
+          verb: str = "export"):
     """The project, its board, the channels asked for (every one when None, in order), the plans
     of those that can be extracted, the blocked ones (:func:`_blocked`) and the project loader's
     warnings (Project.load's Python warnings are kept for the document, never issued: Step D); when
     every channel is blocked, one ServiceError names every blocker of every channel. ``one``: exactly
-    one channel is wanted; none named on a project of several is refused before any is planned."""
+    one channel is wanted (``verb`` what it is wanted for, in the refusal); none named on a project of
+    several is refused before any is planned."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProjectWarning)
         path, project, _, entry = session._open_project(project_path)
@@ -828,7 +831,7 @@ def _load(project_path, channels: Optional[Sequence[str]], session: Session, *, 
                            "channels: and confirm it")
     names = list(dict.fromkeys(str(n) for n in channels)) if channels else known
     if one and len(names) != 1:
-        raise ServiceError(E.INVALID_INPUT, f"{path.name}: name the channel to export (its channels: "
+        raise ServiceError(E.INVALID_INPUT, f"{path.name}: name the channel to {verb} (its channels: "
                            f"{', '.join(known)})", "give channel (--channel NAME)")
     unknown = [n for n in names if n not in known]
     if unknown:
@@ -1114,11 +1117,11 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     ``said(channel, estimate)`` hears each channel's cost before it is solved; ``progress(text)``
     each leg; ``cancelled()`` is asked between legs and inside each leg's walks, cut batches and
     solves (a cancel there is the call's ``cancelled`` error, never a blocked channel). ``t_r_s``: the
-    edge's 0-100 % time for the
-    extractor's electrically-short rule (M2 gives the driver's; None in M1). ``material_ranges`` (Task 3.6,
-    carrying Task 4.1 into the document): each channel's ``material_ranges``, the effect of every cited
-    default over its typical range (each re-extracting the cuts that carry it at both ends, through the
-    cache: up to two more solves per such cut on a first run), with ``engine.si.variants.ASSUMPTIONS``."""
+    edge's 0-100 % time for the extractor's electrically-short rule (None from the CLI; ``solve_si``
+    uses the driver's). ``material_ranges`` (Task 3.6, carrying Task 4.1 into the document): each
+    channel's ``material_ranges``, the effect of every cited default over its typical range (each
+    re-extracting the cuts that carry it at both ends, through the cache: up to two more solves per such
+    cut on a first run), with ``engine.si.variants.ASSUMPTIONS``."""
     t0 = time.perf_counter()
     session = session or Session()
     path, proj, board, names, plans, blocked, load_warn = _load(project, channels, session)
@@ -1539,7 +1542,8 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
         if progress is not None:
             progress(f"{plan.name}: building the circuit")
         inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
-                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct)
+                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct,
+                                  cancelled=cancelled)
         _check_cancel(cancelled, what)
         if inputs.blocked:
             raise _Blocked(E.SI_CHANNEL_BLOCKED,
@@ -2336,7 +2340,8 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
         progress(f"{plan.name}: building the circuit (corners {', '.join(corners)})")
     if reused is None:
         inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
-                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct)
+                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct,
+                                  cancelled=cancelled)
         _check_cancel(cancelled, what)
         if inputs.blocked:
             raise _Blocked(E.SI_CHANNEL_BLOCKED,
@@ -2529,7 +2534,7 @@ def _ibis_model_doc(r: _Ready) -> Dict[str, Any]:
         "shortest_line_delay_s": b.shortest_line_delay_s, "limiting_line": b.limiting_line,
         "merge_bound_pct_of_swing": b.merge_bound_pct_of_swing,
         "circuit_elements": len(b.circuit.elements),
-        "circuit_elements_per_corner": {c: len(v.built.circuit.elements) for c, v in r.views.items()},
+        "circuit_element_count": {c: len(v.built.circuit.elements) for c, v in r.views.items()},  # per corner
     })
     return doc
 

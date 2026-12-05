@@ -519,9 +519,11 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                  "stackup_variants (default: every kind the project defines for the "
                                  "channel; corners for a channel with an IBIS end).")] = None,
                  confirm_large: Annotated[bool, Field(
-                     description="Sweep even when the estimate (the sum of the runs) exceeds this machine's "
-                                 "memory or the run budget's steps (otherwise refused with the estimate: "
-                                 "solve_too_large). Ask the user first.")] = False,
+                     description="Sweep even when a run's estimate (its first pair, as si_solve's channel) "
+                                 "exceeds this machine's memory or the run budget's steps (otherwise refused "
+                                 "with that run's estimate as soon as it is built, before any transient: "
+                                 "solve_too_large). The sweep's totals (expected and worst case) are "
+                                 "reported, never refused. Ask the user first.")] = False,
                  ) -> dict[str, Any]:
         """One SI channel solved per sweep value, as `coppernicus si sweep --json` (D9): the nominal channel,
         then each value of each kind the project defines (the channel's sweep: series_r_ohm per series
@@ -529,14 +531,18 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         receivers; si.stackup_variants, re-extracted), one kind at a time; a channel with an IBIS end runs
         every run over its corners (corners, its default kind: the nominal compared across them). Per run:
         its measurements, verdicts (as si_solve: only against thresholds and limits the user set) and
-        accuracy, and its extraction counts (the series R and C load runs reuse the nominal extraction); a
-        comparison table, one overlay PNG per kind, the waveforms CSV. Rule D: the step accepted on the first
-        run is reused by the others (their timestep error is the first run's). Heavy: the estimate (the sum
-        of the runs) is in the result; over this machine's memory or the run budget's steps nothing is solved
-        and the call is refused (solve_too_large) unless confirm_large. A run that fails is that run's error,
-        the others kept; a channel whose IBIS model file is not in the library is not swept
-        (si_ibis_not_in_library, with the import hint). To sweep other values, write them into the project
-        first (write_project)."""
+        accuracy, and its extraction counts (the series R and C load runs reuse the nominal extraction:
+        reused_cuts, none looked up); a buffer that is the nominal's own, or already run, adds no run
+        (skipped_runs); a comparison table, one overlay PNG per kind, the waveforms CSV. Rule D: the step
+        accepted on the first run is reused by the others (a reused run's timestep error is the first run's
+        estimate, or its own line-interpolation bound when larger). Heavy: the estimate is in the result,
+        the extractions (cuts to solve, at most) and the transients (grid steps expected and worst case);
+        each run is checked as si_solve checks a channel once it is built, and one over this machine's
+        memory or the run budget's steps stops the call before any transient (solve_too_large) unless
+        confirm_large. A run that fails is that run's error, the others kept; a cancel after a finished run
+        keeps the finished runs (verdict error, cancelled says after how many); a channel whose IBIS model
+        file is not in the library is not swept (si_ibis_not_in_library, with the import hint). To sweep
+        other values, write them into the project first (write_project)."""
         bridge = _Bridge(ctx)
         return _call("si_sweep", service.solve_si, project_path, channel, kinds or True,
                      confirm_large=confirm_large, progress=bridge.progress, cancelled=bridge.cancelled,

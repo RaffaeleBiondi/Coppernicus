@@ -171,7 +171,7 @@ from coppernicus.engine.si.extract import (
     extract_channel,
 )
 from coppernicus.engine.si.loss import r_dc_ohm_per_m
-from coppernicus.engine.si.sections import REDUNDANT_COPPER, Region
+from coppernicus.engine.si.sections import REDUNDANT_COPPER, Cancel, Region, check_cancelled
 from coppernicus.engine.si.stackup import SiStackup
 from coppernicus.engine.si.topology import PAD, POINT, TRACK_KINDS, NetGraph
 from coppernicus.engine.si.topology import Path as NetPath
@@ -506,8 +506,9 @@ def _item(name: str) -> str:
 class _Walker:
     def __init__(self, snap, channel, stackup: SiStackup, proposal: ChannelProposal, refs, flat_refs,
                  terminals: Dict[str, str], receivers: Sequence[str], series: Sequence[PartInputs],
-                 settings, cache, window_mm, workers, f_max_hz, t_r_s, target_pct):
+                 settings, cache, window_mm, workers, f_max_hz, t_r_s, target_pct, cancelled: Cancel = None):
         self.snap, self.channel, self.stackup, self.proposal = snap, channel, stackup, proposal
+        self.cancelled = cancelled            # asked before each net, path and section, and in extractions
         self.t_r_s, self.target_pct = t_r_s, target_pct
         self.refs, self.flat_refs = refs, flat_refs
         self.terminals = terminals            # pin -> net
@@ -533,6 +534,7 @@ class _Walker:
         visited: set = set()
         while queue:
             net, entry_pin, via_ref = queue.pop(0)
+            check_cancelled(self.cancelled, "SI channel inputs")
             if net in visited:
                 self.issue(TOPOLOGY, f"net {net} is reached twice through series parts (a "
                            "ring of nets): not single-line SI in 0.6", (net,))
@@ -597,17 +599,20 @@ class _Walker:
             self.issue(COUNTED_TWICE, f"net {net}: copper {', '.join(items)} would be built "
                        f"twice (already in path {twice[0]})", items)
             return
+        check_cancelled(self.cancelled, "SI channel inputs")
         index = len(self.paths)
         for s in path.steps:
             built[s.edge.id] = index
         ex = extract_channel(self.snap, g, path, self.refs, self.stackup, window_mm=self.window_mm,
                              settings=self.settings, cache=self.cache, workers=self.workers,
-                             t_r_s=self.t_r_s, waveform_error_pct_of_swing=self.target_pct)
+                             t_r_s=self.t_r_s, waveform_error_pct_of_swing=self.target_pct,
+                             cancelled=self.cancelled)
         disc = channel_discontinuities(self.snap, g, ex.sections, self.stackup, f_max_hz=self.f_max)
         self.redundant.setdefault(net, set()).update(
             _item(it) for i in ex.issues if i.kind == REDUNDANT_COPPER for it in getattr(i, "items", ()))
         xs: List[Optional[CrossSection]] = []
         for s in ex.sections.sections:
+            check_cancelled(self.cancelled, "SI channel inputs")      # outside the try: a RuntimeError
             try:
                 xs.append(cut_cross_section(s.cut, ex.settings).section)
             except (ValueError, RuntimeError) as err:
@@ -740,7 +745,7 @@ def channel_inputs(board, channel, stackup: SiStackup, *, proposal: Optional[Cha
                    observe: Optional[Sequence[str]] = None, settings: Optional[ExtractorSettings] = None,
                    cache: Optional[ExtractionCache] = None, window_mm: Optional[float] = None,
                    workers: int = 1, f_max_hz: Optional[float] = None, t_r_s: Optional[float] = None,
-                   waveform_error_pct_of_swing: float = 1.0) -> ChannelInputs:
+                   waveform_error_pct_of_swing: float = 1.0, cancelled: Cancel = None) -> ChannelInputs:
     """The inputs of :func:`build_channel` for the confirmed channel ``channel`` (a
     ``coppernicus.project.SiChannel``) on ``board``: its configuration checked (D7: anything unconfirmed,
     a part without a value, a series C, a shunt to a net that is not a confirmed reference without
@@ -752,7 +757,10 @@ def channel_inputs(board, channel, stackup: SiStackup, *, proposal: Optional[Cha
     ``waveform_error_pct_of_swing`` the budget, passed to the extraction (ruling 5): it flags the
     electrically short pieces, which :func:`build_channel` merges; give :func:`build_channel` the same
     edge and budget. Channel problems are issues of the result, never exceptions; :class:`BuildError` for
-    an unusable ``t_r_s`` or budget."""
+    an unusable ``t_r_s`` or budget. ``cancelled()`` (optional, the extraction's cooperative cancel) is
+    asked before each net and path of the walk, before each section's cross-section and inside each
+    path's extraction (:func:`~coppernicus.engine.si.extract.extract_channel`): True raises the engine's
+    ``Cancelled``, never an issue."""
     if t_r_s is not None and not (isinstance(t_r_s, (int, float)) and math.isfinite(t_r_s) and t_r_s > 0):
         raise BuildError(f"t_r_s must be a positive time in seconds, not {t_r_s!r}")
     target = waveform_error_pct_of_swing
@@ -878,8 +886,9 @@ def channel_inputs(board, channel, stackup: SiStackup, *, proposal: Optional[Cha
     if issues:
         return result(series=series, shunt=shunt, driver=driver)
 
+    check_cancelled(cancelled, "SI channel inputs")
     walker = _Walker(snap, channel, stackup, proposal, refs, flat, terminals, receivers, series, settings,
-                     cache, window_mm, workers, f_max_hz, t_r_s, float(target))
+                     cache, window_mm, workers, f_max_hz, t_r_s, float(target), cancelled)
     walker.walk(driver)
     issues.extend(walker.issues)
     warnings.extend(walker.warnings)
@@ -1406,7 +1415,9 @@ class _Builder:
                                                {"l_h": vm.l_h, "c_f": vm.c_f, "c_end_f": vm.c_end_f,
                                                 "length_mm": vm.length_mm}))
 
-        def side(layer: str) -> str:
+        def side(layer: str, copper: bool = True) -> str:
+            """The pi node of copper on ``layer``; ``copper`` False: a node with no copper of its own there
+            (the barrel's own node on an inner layer): mapped the same way, without the warning."""
             if entry is None or left == right:
                 return left
             if layer == entry:
@@ -1416,15 +1427,17 @@ class _Builder:
             order = self.inputs.layer_order
             if layer in order and entry in order and exit_ in order:
                 k, ka, kb = order.index(layer), order.index(entry), order.index(exit_)
-                self.warnings.append(f"net {P.net}, path {P.index}: copper on {layer} joined at the "
-                                     f"{entry if abs(k - ka) <= abs(k - kb) else exit_} end of via "
-                                     f"{', '.join(via.items)}'s pi model (it has two nodes)")
+                if copper:
+                    self.warnings.append(f"net {P.net}, path {P.index}: copper on {layer} joined at the "
+                                         f"{entry if abs(k - ka) <= abs(k - kb) else exit_} end of via "
+                                         f"{', '.join(via.items)}'s pi model (it has two nodes)")
                 return left if abs(k - ka) <= abs(k - kb) else right
             return left
 
         for n in region.nodes:
             node = g.nodes[n]
-            gmap.setdefault(n, side(node.layer))
+            own = node.kind == PAD or any(e.kind != "via" for e in g.incident(n))   # not only barrels
+            gmap.setdefault(n, side(node.layer, own))
             if node.kind == PAD and node.ref:
                 self.pin_nodes.setdefault(f"{node.ref}.{node.pin}", side(node.layer))
         if skip:

@@ -102,7 +102,8 @@ avoids it.
 Scope: one signal conductor over ground; coupled lines are the modal MTL of task 0.2 (``mtl.py``,
 which keeps its modal waves in this module's :class:`History`); losses
 (R_dc as series subsections) are the IR builder's (spec A2). A line shorter than h is refused
-here; the IR builder replaces it by a lumped π model (M2).
+here; the IR builder (``build.py``) merges or drops short sections and the start step is at most
+the shortest line kept (rule B), so a built channel never gives one.
 
 Registration: this module registers :class:`TLineDevice` for ``TLine`` when imported, and
 ``transient.py`` imports it at its end, so ``simulate`` handles lines without the caller importing
@@ -248,8 +249,8 @@ class TLineDevice(Device):
             raise ValueError(
                 f"transmission line(s) shorter than the step h = {step_s:.6g} s: {', '.join(short)}; "
                 f"Branin's method of characteristics needs delay_s >= h (its history at t - delay must "
-                f"be a solve already made): use a smaller h, or a lumped π model for a line this short "
-                f"(the IR builder's substitution, M2)")
+                f"be a solve already made): use a smaller h (the IR builder's start step is at most the "
+                f"shortest line it keeps: rule B)")
         self.h = float(step_s)
         self.history = History(2 * len(self.elements), int(np.ceil(self.td.max() / step_s)) + 3)
 

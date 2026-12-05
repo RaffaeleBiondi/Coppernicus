@@ -102,7 +102,14 @@ temporary library first (`COPPERNICUS_IBIS_LIBRARY`, [below](#where-the-library-
    per corner, simulates, measures and judges. The HTML page holds the waveforms, the Z0 profile,
    the measurements, every verdict with its source, and the accuracy.
 6. **Sweep.** `coppernicus si sweep PROJECT` runs the channel once per value of the sweeps the
-   project defines and compares the runs.
+   project defines and compares the runs. It prints its estimate in two parts: the extractions
+   before any (the nominal's and each stackup variant's cuts to solve, at most: cuts shared by runs
+   are counted in each), then the transients once every run is built, before any transient (grid
+   steps expected under rule D and worst case, every run repeating its acceptance). Each run is
+   checked as `si solve` checks a channel, as soon as it is built: one beyond this machine's memory
+   or the run budget's steps needs `--confirm-large`; the totals are reported, never refused. A
+   buffer that is the nominal's own, or one already run, adds no run (`skipped_runs` says why). A
+   cancel after a finished run keeps the finished runs and writes them (verdict error, exit 2).
 7. **Export.** `coppernicus si export PROJECT --spice channel.cir` writes the built circuit as an
    ngspice netlist.
 
@@ -126,11 +133,12 @@ and the [SI skill](../skills/analyzing-si-with-coppernicus/SKILL.md).
 
 Exit code precedence for `si extract`, `si solve` and `si sweep`: 2, then 1, then 3, then 0. The
 accuracy (extraction error, time step error, the loss estimate) never changes an exit code. Exit 3
-follows the result's `not_judged` list: every entry there gives it. A value measured without a limit
-is only ranked and is not in that list; an item with nothing to rank is (a receiver without
-thresholds, or, in the current build, a monotonic edge's ringback when `ringback_margin_v` is not
-set). `si
-extract` without a Z0 limit judges nothing and exits 0. `--json` prints one JSON document on stdout (the same data as the MCP tools; the summary file
+follows the result's `not_judged` list: every entry there gives it. An item you set no limit for is
+informational, with or without a value, and is never in that list (a value is ranked; a monotonic
+edge's ringback, with no value, is shown with its reason when `ringback_margin_v` is not set). An item
+with a limit or threshold that could not judge is in it (not settled, not arrived, not measured), and
+so is every threshold item of a receiver without thresholds. `si extract` without a Z0 limit judges
+nothing and exits 0. `--json` prints one JSON document on stdout (the same data as the MCP tools; the summary file
 holds the same document); progress and estimates go to stderr. `--out` defaults to `results/` next
 to the project file; outputs never overwrite an input (board, project, IBIS file).
 
@@ -388,7 +396,7 @@ When every line delay is a multiple of h, a third run at a non-commensurate step
 and h/2 agreeing while both are wrong. A sustained alternation above a tenth of the target costs
 one more halving, then a warning. Each corner reports `timestep_err_v` and its % of the swing; a
 later corner or sweep run reuses the accepted step (rule D) and carries the first corner's
-estimate. A run that would exceed its budget stops with "waveform error target not reached",
+estimate, or its own line-interpolation bound when larger. A run that would exceed its budget stops with "waveform error target not reached",
 never a silent accept.
 
 ### Losses the transient does not model

@@ -103,9 +103,10 @@ def _cli(argv, capsys):
 
 
 # Keys whose numbers carry no unit (counts, indices, ratios, flags) and keys whose value is
-# not a number: everything else holding a number must name its unit.
+# not a number: everything else holding a number must name its unit. "_count": a number of things (the
+# count is its unit; a mapping under such a key holds counts, e.g. the IBIS model's elements per corner).
 UNIT_SUFFIXES = ("_mm", "_mm2", "_ohm", "_s", "_s_per_m", "_f", "_f_per_m", "_h", "_h_per_m", "_hz",
-                 "_pct", "_v", "_mb", "_bytes", "_ohm_m", "_per_k", "_mm_per_mm", "_pct_of_swing")
+                 "_pct", "_v", "_mb", "_bytes", "_ohm_m", "_per_k", "_mm_per_mm", "_pct_of_swing", "_count")
 UNITLESS = {"index", "depth", "leg", "next_kb", "eps_eff", "eps_r", "eps_r_fringe", "workers",
             "solves", "probes", "memory_hits", "disk_hits", "misses", "writes", "write_errors",
             "distinct_cuts", "legs", "sections", "cuts", "cached_cuts", "cuts_to_solve", "segments",
@@ -985,6 +986,30 @@ def test_the_si_examples_solve_as_designed(tmp_path, capsys, monkeypatch, name, 
     else:
         assert not doc["failed"] and not doc["not_judged"]
     assert not list(SI_EXAMPLES.glob("*.png")) and not list(SI_EXAMPLES.glob("*.csv"))
+
+
+def test_a_clean_monotonic_edge_without_a_ringback_limit_exits_0(tmp_path, capsys, monkeypatch):
+    """Step E review W I4 (coordinator ruling): si-relaxed with a 7 pF receiver (the review's "c7" case)
+    gives a monotonic edge at U2.1: no ringback, and si-relaxed sets no ringback limit. That entry is
+    informational (no limit set, no value): it stays among the corner's verdicts with its reason and is
+    not listed as not judged, so the channel passes on its judged items: exit 0, as si-relaxed itself
+    (before the ruling: not judged, exit 3, while a ringing design exited 0)."""
+    import shutil
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache"))
+    shutil.copy(SI_EXAMPLES / "si.kicad_pcb", tmp_path / "si.kicad_pcb")
+    data = yaml.safe_load((SI_EXAMPLES / "si-relaxed.coppernicus.yml").read_text(encoding="utf-8"))
+    (rx,) = data["si"]["channels"][0]["receivers"]
+    rx["simple"]["c_in_f"] = 7e-12
+    path = tmp_path / "c7.coppernicus.yml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / "out"), "--json"], capsys)
+    doc = json.loads(out)
+    (ch,) = doc["channels"]
+    corner = ch["corners"]["nominal"]
+    rb = [v for v in corner["verdicts"] if v["item"] == "ringback_margin_v" and v["probe"] == "U2.1"]
+    assert rb and all(v["value"] is None and v["limit"] is None and "monotonic" in v["reason"] for v in rb)
+    assert (rc, doc["verdict"], ch["verdict"]) == (0, "pass", "pass")
+    assert doc["not_judged"] == [] and not doc["failed"] and corner["verdict"] == "pass"
 
 
 def test_the_si_examples_give_the_same_numbers_in_service_cli_and_mcp(tmp_path, capsys, monkeypatch):

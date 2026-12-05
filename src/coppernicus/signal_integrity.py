@@ -1,6 +1,6 @@
-"""SI results (0.6, M1): the channel proposal and the line extraction as documents, the
-judgement of each section's line impedance, the extraction's accuracy, text, CSV and the Z0
-profile PNG (no engine, no Qt).
+"""SI results (0.6): the channel proposal, the line extraction, the solve and the sweep as
+documents, the judgement of each section's line impedance and of each receiver's waveforms, the
+accuracy, text, CSV and the PNGs (no engine, no Qt).
 
 What is judged (owner rulings of Task 1.8's fix round): each section's Z0 with its estimated
 extraction error, against the channel's own ``limits: {z0_min_ohm, z0_max_ohm}``
@@ -14,7 +14,8 @@ limit nothing is judged and the sections are only reported, as everywhere in Cop
 
 Short stretches are never judged. A section under :data:`SHORT_STRETCH_MM` (``short``), or one
 the extractor flags ``electrically_short`` (its own class: one cut at its middle, its reflection
-bounded by 2 tau / t_r whatever its impedance; only when an edge time is given, from M2), is listed
+bounded by 2 tau / t_r whatever its impedance; only when an edge time is given: si solve's driver
+edge, or si extract's t_r_s), is listed
 with its length and estimate and left out of the channel's verdict, whatever its estimate. 0.1 mm
 of line at an effective permittivity of about 3 is a delay of about 0.6 ps (0.1 mm x sqrt(3) / c):
 electrically short for edges of 100 ps and slower. But a section under 0.1 mm that something blocks
@@ -70,7 +71,7 @@ from coppernicus.results import (
     SiRoute,
     SiSegment,
 )
-from coppernicus.si_verdicts import Source, Verdict, combine, ranked
+from coppernicus.si_verdicts import Source, Verdict, combine, held, ranked
 
 # Accuracy classes (reported, never a verdict).
 WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE = (
@@ -374,7 +375,7 @@ def extraction_verdict(channels: Sequence[SiChannelResult], blocked: Sequence[Di
 
 def run_accuracy(channels: Sequence[SiChannelResult], target_pct: float) -> Dict[str, Any]:
     """The accuracy over every channel (``accuracy`` of the document): as :func:`channel_accuracy`,
-    summed; ``timestep_err_v`` is None (no transient in M1)."""
+    summed; ``timestep_err_v`` is None (si extract runs no transient; si solve gives each corner's)."""
     accs = [channel_accuracy(ch) for ch in channels]
     keys = ("line_length_mm", "within_target_length_mm", "electrically_short_length_mm",
             "not_within_target_length_mm", "short_length_mm", "above_target_length_mm",
@@ -562,18 +563,22 @@ def corner_verdicts(entries: Sequence[Verdict]) -> Dict[str, Any]:
 def solve_verdict(corners: Dict[str, Sequence[Verdict]]) -> Tuple[str, str, List[Dict[str, Any]],
                                                                   List[Dict[str, Any]]]:
     """The channel's verdict over its corners (as :func:`extraction_verdict`): (verdict, note, failed,
-    not_judged); each listed entry carries its ``corner``. ``not_judged``: the entries not judged that
-    are not merely ranked (a limit held back, or nothing measured, or no thresholds)."""
+    not_judged); each listed entry carries its ``corner``. ``not_judged``: the entries that hold the
+    verdict back (``si_verdicts.held``): a limit or threshold set that could not judge (not settled, not
+    arrived, nothing measured) or an item that needs thresholds the receiver does not have. An item with
+    no limit set is informational, with or without a value (a monotonic edge's ringback with no
+    ringback limit), and never listed (Step E review W I4): it stays in the corner's ``verdicts`` with
+    its reason."""
     entries = [v for vs in corners.values() for v in vs]
     verdict, _ = combine(entries)
     failed: List[Dict[str, Any]] = []
     not_judged: List[Dict[str, Any]] = []
     for corner, vs in corners.items():
-        merely_ranked = {id(v) for v in ranked(vs)}
+        holding = {id(v) for v in held(vs)}
         for v in vs:
             if v.verdict == FAIL:
                 failed.append({"corner": corner, **v.to_dict()})
-            elif v.verdict == NOT_JUDGED and id(v) not in merely_ranked:
+            elif id(v) in holding:
                 not_judged.append({"corner": corner, **v.to_dict()})
     return verdict, SOLVE_NOTE, failed, not_judged
 
@@ -896,12 +901,28 @@ def write_sweep_verdict_csv(doc: Dict[str, Any], path) -> Path:
     return path
 
 
+def sweep_where(x: Dict[str, Any]) -> str:
+    """Where a sweep's deciding entry is (Step E review W M3): ``corner X, edge N (rising)`` from the
+    entry's ``corner``, ``edge_index`` and ``edge`` when it has them (a waveform entry), else ""."""
+    parts = []
+    if x.get("corner"):
+        parts.append(f"corner {x['corner']}")
+    if x.get("edge_index") is not None:
+        parts.append(f"edge {x['edge_index']}" + (f" ({x['edge']})" if x.get("edge") else ""))
+    return ", ".join(parts)
+
+
 def sweep_text(doc: Dict[str, Any]) -> List[str]:
-    """The ``si sweep`` report as lines of text: the estimate, rule D, per run its verdict, step and the
-    receivers' key measurements (or its error), every item that decides the exit, the verdict, the files."""
+    """The ``si sweep`` report as lines of text: rule D, the runs not run, per run its verdict, step and
+    the receivers' key measurements (or its error), every item that decides the exit with its corner and
+    edge, the verdict, the files. The estimate is said before the runs (the CLI prints each part as the
+    service says it: Step E review W M2), not again here (as ``si solve``'s text)."""
     lines = [f"SI sweep (D9) of channel {doc['channel']}: {', '.join(doc['kinds'])}, one kind at a time "
-             "around the nominal.",
-             f"Estimate: {doc['estimate']['text']}", doc["rule_d"]["text"]]
+             "around the nominal.", doc["rule_d"]["text"]]
+    if doc.get("cancelled"):
+        lines.append(f"Cancelled: {doc['cancelled']['text']}.")
+    for x in doc.get("skipped_runs", []):
+        lines.append(f"  NOT RUN {x['label']}: {x['reason']}")
     for r in doc["runs"]:
         if "error" in r:
             e = r["error"]
@@ -909,10 +930,11 @@ def sweep_text(doc: Dict[str, Any]) -> List[str]:
             lines.append(f"    hint: {e['hint']}")
             continue
         ch = r["channel"]
-        reused = " (extraction reused)" if r["extraction_from"] else ""
+        cuts = (f"the nominal's extraction reused ({r['counts'].get('reused_cuts', 0)} cut(s), none looked "
+                "up)" if r["extraction_from"] else f"cuts solved {r['counts'].get('solves', 0)}, cache hits "
+                f"{r['counts'].get('cut_hits', 0)}")
         lines.append(f"  RUN {r['label']}: {r['verdict'].upper()} (Z0 {r['z0_verdict']}, waveforms "
-                     f"{r['waveform_verdict']}); cuts solved {r['counts'].get('solves', 0)}, hit "
-                     f"{r['counts'].get('cut_hits', 0)}{reused}")
+                     f"{r['waveform_verdict']}); {cuts}")
         for name, c in ch["corners"].items():
             a = c["accuracy"]
             lines.append(f"    corner {name}: step {_num(c['step_s'], '.4g', 1e12)} ps"
@@ -924,12 +946,11 @@ def sweep_text(doc: Dict[str, Any]) -> List[str]:
                              f"{_num(d['delay_50_s'], '.4g', 1e12)} ps, overshoot "
                              f"{_num(m.get('overshoot_v'), '.3g')} V, rise "
                              f"{_num(m.get('rise_time_s'), '.4g', 1e12)} ps")
-    for x in doc["failed"]:
-        lines.append(f"  FAIL {x['run']}: {x.get('check')} {x.get('probe', '')} {x['item']}: "
-                     f"{x.get('reason') or ''}")
-    for x in doc["not_judged"]:
-        lines.append(f"  NOT JUDGED {x['run']}: {x.get('check')} {x.get('probe', '')} {x['item']}: "
-                     f"{x.get('reason') or ''}")
+    for tag, items in (("FAIL", doc["failed"]), ("NOT JUDGED", doc["not_judged"])):
+        for x in items:
+            where = sweep_where(x)
+            lines.append(f"  {tag} {x['run']}{', ' + where if where else ''}: {x.get('check')} "
+                         f"{x.get('probe', '')} {x['item']}: {x.get('reason') or ''}")
     lines.append(f"Verdict: {doc['verdict']}. {doc['verdict_note']}")
     f = doc["files"]
     lines.append(f"Files: {f['comparison_csv']}, {f['waveform_csv']}, "

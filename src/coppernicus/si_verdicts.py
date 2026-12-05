@@ -10,9 +10,13 @@ Rules (spec D8, owner 2026-12-01; the refinement by the author):
   user's ``limits`` judge overshoot/undershoot against v_high/v_low, ringback margin, settling time,
   delay and rise/fall time. ``value`` and ``limit`` carry no unit: the unit is in the item's name.
 * Without a source there is no verdict: an item is ``not_judged`` and, when it has a value, ranked
-  (:func:`ranked`). D8 refinement: an IBIS model without Vinh/Vinl gives no thresholds; the IBIS
-  specification's default 0.8/2.0 V is not manufacturer data and is never used (only the user's
-  thresholds or a JESD8 preset then judge the levels).
+  (:func:`ranked`). An item whose limit the user did not set (``Verdict.ranked_only``) is informational
+  with or without a value: it never holds a verdict back (:func:`held`; Step E review W I4, coordinator
+  ruling: a monotonic edge with no ringback limit is no reason for "not judged"). An item that needs
+  thresholds the receiver does not have stays held (Step D: threshold-less is exit 3). D8 refinement:
+  an IBIS model without Vinh/Vinl gives no thresholds; the IBIS specification's default 0.8/2.0 V is
+  not manufacturer data and is never used (only the user's thresholds or a JESD8 preset then judge the
+  levels).
 * [Model Spec] D_overshoot (dynamic overshoot; coordinator's ruling, 2026-12-03): a peak beyond
   D_overshoot_high/low fails, whatever its duration. A peak between S_overshoot and D_overshoot is
   judged by the IBIS 4.2 time rule: from the first crossing beyond S_overshoot in the edge's window
@@ -399,7 +403,9 @@ class Verdict:
     """One judged (or not judged) item of one probe and edge. The item's name carries the unit of
     ``value`` and ``limit`` ("overshoot_v", "settling_time_s"; "vih_crossings" is a count).
     ``limit_kind``: "max" (value must be <= limit) or "min" (>= limit). ``limit`` and ``source`` are
-    ``None`` when nothing judges the item (ranked)."""
+    ``None`` when nothing judges the item (ranked). ``ranked_only``: the user set no limit for the item
+    (built by ``_Edge.ranked``): informational, with or without a value, never held (:func:`held`); not
+    in :meth:`to_dict` (the reason says "no limit set")."""
 
     item: str
     probe: str
@@ -411,6 +417,7 @@ class Verdict:
     source: Optional[Source]
     verdict: str
     reason: str = ""
+    ranked_only: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {"item": self.item, "probe": self.probe, "edge": self.edge, "edge_index": self.edge_index,
@@ -435,13 +442,14 @@ class _Edge:
         self.settled = settled
         self.out: List[Verdict] = []
 
-    def add(self, item, value, limit, kind, source, verdict, reason=""):
+    def add(self, item, value, limit, kind, source, verdict, reason="", ranked_only=False):
         self.out.append(Verdict(item=item, value=value, limit=limit, limit_kind=kind, source=source,
-                                verdict=verdict, reason=reason, **self.base))
+                                verdict=verdict, reason=reason, ranked_only=ranked_only, **self.base))
 
     def ranked(self, item, value, kind, key, extra=""):
         self.add(item, value, None, kind, None, NOT_JUDGED,
-                 f"no limit set (limits.{key}): ranked, not judged" + (f"; {extra}" if extra else ""))
+                 f"no limit set (limits.{key}): ranked, not judged" + (f"; {extra}" if extra else ""),
+                 ranked_only=True)
 
     def judge(self, item, value, limit, kind, source, unit, *, needs_settled, missing=""):
         """pass / fail against a limit; ``None`` value: not judged (``missing`` says why); a pass
@@ -800,6 +808,16 @@ def combine(verdicts: Sequence[Verdict]) -> Tuple[str, str]:
     if any(v.verdict == PASS for v in verdicts):
         return PASS, "Pass: every item with a limit or threshold is within it"
     return NOT_JUDGED, "No limits or thresholds set: nothing is judged; the measurements are ranked"
+
+
+def held(verdicts: Sequence[Verdict]) -> List[Verdict]:
+    """The entries not judged that hold a verdict back ("not judged" lists), in order: every
+    ``not_judged`` entry but the informational ones, i.e. the merely ranked (no limit, a value:
+    :func:`ranked`) and those whose limit the user did not set (``ranked_only``, with or without a value;
+    Step E review W I4). Held: a limit or threshold set that could not judge (not settled, not arrived,
+    not measured), and an item that needs thresholds the receiver does not have (D8 refinement)."""
+    merely = {id(v) for v in ranked(verdicts)}
+    return [v for v in verdicts if v.verdict == NOT_JUDGED and not v.ranked_only and id(v) not in merely]
 
 
 def ranked(verdicts: Sequence[Verdict]) -> List[Verdict]:

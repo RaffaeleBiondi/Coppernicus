@@ -1056,9 +1056,12 @@ def write_si_sweep_report(doc: Mapping[str, Any], path, *, project: str = "", bo
     for x in doc.get("errors", []):
         deciding.append(f"<tr><td>{e(x.get('run'))}</td><td>run</td><td>{e(x.get('code'))}</td>"
                         f"<td class=fail>ERROR</td><td>{e(x.get('message'))}</td></tr>")
+    from coppernicus.signal_integrity import sweep_where
     for tag, items in (("FAIL", doc.get("failed", [])), ("NOT JUDGED", doc.get("not_judged", []))):
         for x in items:
             item = " ".join(str(v) for v in (x.get("probe"), x.get("item")) if v)
+            where = sweep_where(x)                         # corner, edge (Step E review W M3)
+            item = f"{item} ({where})" if where else item
             deciding.append(f"<tr><td>{e(x.get('run'))}</td><td>{e(x.get('check'))}</td><td>{e(item)}</td>"
                             f"<td{' class=fail' if tag == 'FAIL' else ''}>{tag}</td>"
                             f"<td>{e(x.get('reason') or '')}</td></tr>")
@@ -1084,18 +1087,25 @@ def write_si_sweep_report(doc: Mapping[str, Any], path, *, project: str = "", bo
         counts = r.get("counts", {})
         inner = (_si_channel_html(r["channel"]) if "channel" in r
                  else _si_channel_html({"name": r.get("label"), "error": r.get("error", {})}))
-        runs.append(f"<details><summary>Run {e(r.get('label'))}: {e(r.get('verdict'))} — cuts solved "
-                    f"{e(counts.get('solves', 0))}, hit {e(counts.get('cut_hits', 0))}"
-                    f"{' (the nominal extraction reused)' if r.get('extraction_from') else ''}</summary>"
+        cuts = (f"the nominal's extraction reused ({e(counts.get('reused_cuts', 0))} cut(s), none looked up)"
+                if r.get("extraction_from") else f"cuts solved {e(counts.get('solves', 0))}, cache hits "
+                f"{e(counts.get('cut_hits', 0))}")                  # Step E review W M5
+        runs.append(f"<details><summary>Run {e(r.get('label'))}: {e(r.get('verdict'))} — {cuts}</summary>"
                     f"<ul>{changes}</ul>{''.join(inner)}</details>")
     warns = "".join(f"<li>{e(w)}</li>" for w in doc.get("warnings", []))
     notes = "".join(f"<li>{e(a)}</li>" for a in doc.get("assumptions", []))
     est = doc.get("estimate", {})
+    said = [x for x in ((est.get("extraction") or {}).get("text"), est.get("text"),
+                        (est.get("revised") or {}).get("text")) if x]          # Step E review W I1
+    skipped = "".join(f"<li>{e(x.get('label'))}: {e(x.get('reason'))}</li>"
+                      for x in doc.get("skipped_runs", []))
     page = "\n".join([
         *_page_top(head, where, NOISE_PAGE_CSS),
         f"<p class=verdict>Verdict: {e(doc.get('verdict'))}. {e(doc.get('verdict_note', ''))}</p>",
-        f"<p>Sweep of {e(', '.join(doc.get('kinds', [])))}, one kind at a time around the nominal (D9). "
-        f"Estimate: {e(est.get('text', ''))}</p>",
+        (f"<p class=fail>Cancelled: {e(doc['cancelled'].get('text'))}.</p>" if doc.get("cancelled") else ""),
+        f"<p>Sweep of {e(', '.join(doc.get('kinds', [])))}, one kind at a time around the nominal (D9).</p>",
+        *(f"<p>Estimate: {e(x)}</p>" for x in said),
+        f"<p>Not run:</p><ul>{skipped}</ul>" if skipped else "",
         f"<p class=accuracy>{e((doc.get('rule_d') or {}).get('text', ''))}</p>",
         _si_table("Items that decide the verdict", ["Run", "Check", "Item", "Verdict", "Reason"], deciding,
                   note="Every run's error, failed and not judged item; the passing items are in each run's "

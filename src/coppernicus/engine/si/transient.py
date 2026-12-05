@@ -147,7 +147,7 @@ two checks name the elements at fault: a loop of branches that fix a voltage at 
 sources, inductors without ``i0_a``, capacitors with ``v0_v``) and a node held only by
 current-defining branches (current sources, capacitors without ``v0_v``, inductors with
 ``i0_a``). A node with no DC path to ground is rejected earlier, by the IR (``circuit.py``);
-AC-coupling capacitors are handled in M2.
+An AC-coupling (series) capacitor is refused by the IR builder in 0.6 (Q12: a floating node at DC).
 
 Time grid
 ---------
