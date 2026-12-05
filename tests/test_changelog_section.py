@@ -73,3 +73,12 @@ def test_the_real_changelog_0_5_0_section():
     assert done.returncode == 0, done.stderr
     assert done.stdout.startswith("### Added") and "## " not in done.stdout.replace("### ", "")
     assert "0.4.0" not in done.stdout.splitlines()[0]
+
+
+def test_the_real_changelog_0_6_0_section():
+    """The 0.6.0 notes (SI, Task 6.3) are one section the release workflow can read."""
+    done = subprocess.run([sys.executable, str(SCRIPT), "0.6.0"], capture_output=True,
+                          text=True, encoding="utf-8", cwd=ROOT)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.startswith("### Added") and "## " not in done.stdout.replace("### ", "")
+    assert "Signal integrity" in done.stdout and "0.5.2" not in done.stdout

@@ -5,6 +5,77 @@ line, the MCP server or the GitHub Action. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Coppernicus is pre-alpha: check its
 results against your own judgement.
 
+## 0.6.0 (unreleased)
+
+### Added
+
+- **Signal integrity for single lines** ([signal-integrity.md](docs/signal-integrity.md)). From a
+  driver pin, Coppernicus finds the channel (the nets through series parts to the receivers),
+  extracts each section's Z0, delay and R, L, C per metre from the real copper and stackup by a 2D
+  field solve, with its estimated extraction error, simulates the transient with simplified or
+  IBIS models at the IBIS corners typ, min and max, measures every receiver (levels, overshoot,
+  undershoot, rise and fall, settling, ringback, noise margins, threshold crossings, the delay pad
+  to pad) and judges it. Crosstalk, coupled lines and differential pairs come in 0.7.0.
+- **The `coppernicus si` commands:** `si propose BOARD --net NET | --driver REF.PIN` (the channel
+  and the project entry to paste, nothing confirmed), `si extract PROJECT`, `si solve PROJECT`
+  (`--csv`, `--html`), `si sweep PROJECT` (IBIS corners, series resistor values, driver buffers,
+  receiver capacitive load, stackup variants; one kind at a time around the nominal),
+  `si export PROJECT --spice FILE` (the built channel as an ngspice netlist, never run by
+  Coppernicus) and `si ibis import | list | library | inspect`. Exit codes 0, 1, 3 and 2 as for
+  the PDN solves; the accuracy never changes them.
+- **Eight MCP tools:** `si_propose_channel`, `si_extract`, `si_solve`, `si_sweep`,
+  `si_export_spice`, `si_ibis_import`, `si_ibis_list`, `si_ibis_inspect`, and `write_project`
+  takes the project's `si` section. `si_solve`, `si_sweep` and `si_export_spice` give their
+  estimate first and are refused over the machine's memory or the run budget (4,000,000 grid
+  steps) unless `confirm_large`. The server's instructions describe the SI flow and its rules
+  ([agents.md](docs/agents.md#signal-integrity)).
+- **The `si:` section of the project file**: channels (series and shunt parts, reference nets,
+  driver, receivers, stimulus, limits, sweep), models, materials, stackup variants and options
+  ([signal-integrity.md](docs/signal-integrity.md#project-keys)). A project without `si:` loads
+  and saves exactly as before. Nothing in a channel is used until you confirm it (`confirmed:
+  true`); a series part whose KiCad Value changes after it was confirmed blocks its channel.
+- **Verdicts only from a source** (D8): the receiver's IBIS Vinh/Vinl and [Model Spec]
+  overshoot limits, a JESD8 preset you chose, or your own thresholds and limits; every verdict
+  names its source. The IBIS default thresholds of 0.8 / 2.0 V are never used. An item without a
+  source is ranked, never failed.
+- **Accuracy in every result:** each section's extraction error (target 0.5 %,
+  `si.options.extraction_error_pct`), each corner's time step error (target 1 % of the swing,
+  `si.options.waveform_error_pct_of_swing`), the effect of each assumed material value over its
+  typical range, and a warning when the loss the transient leaves out (it keeps only the DC
+  resistance) exceeds the waveform target. Accuracy is reported, never a fail.
+- **The IBIS library:** `si ibis import` copies a vendor file into a folder of your own outside
+  every project (by default `Coppernicus/IBIS` in your Documents; `si ibis library --set FOLDER`
+  or `COPPERNICUS_IBIS_LIBRARY` to change it), and a project names the file by name and sha256,
+  never a path ([signal-integrity.md](docs/signal-integrity.md#the-ibis-library-and-privacy)).
+- **SI HTML pages** for a solve and a sweep: the waveforms, the Z0 profile, every verdict with its
+  source, the accuracy and the assumptions ([html-report.md](docs/html-report.md#the-signal-integrity-pages)).
+- **Synthetic SI examples** in `examples/si` (a four-layer board, a synthetic IBIS file and four
+  projects) and the **SI skill** for Claude Code
+  ([analyzing-si-with-coppernicus](skills/analyzing-si-with-coppernicus/SKILL.md)).
+
+<!-- TODO(sectmerge): the section merge (one solve per merged group, si.options.merge_tolerance_pct), the relevance distance d_rel, the opt-in --quick mode with its stated bound and a possible line-scoped error estimate are being built in parallel: add their entries here once merged. Not in 7e26ddf. -->
+
+### Not in 0.6.0
+
+- **No SI in the desktop app** (D16): its SI pages come in 0.6.x. SI runs from the command line
+  and the MCP server.
+- **No SI in `coppernicus.ci` or the GitHub Action** (D17).
+
+### Known limits
+
+- The conductor-loss estimate's box check is noisy near its threshold, so a small mesh change
+  can flip a cut's estimate between reliable and not reliable (an unreliable one always warns); a
+  fix is planned for 0.6.x. The central value can sit a few percent low on noisy cuts, inside its
+  error, and the warning uses the error's upper end.
+- The coupling window stops at `si.options.max_window_factor` (4 × the starting window): copper
+  beyond it is not checked, with a warning.
+- Material default citations, the JESD8 preset values, the PRBS polynomials and several
+  textbook formulas ship labelled UNVERIFIED until they are cross-checked
+  ([signal-integrity.md](docs/signal-integrity.md#validation)).
+
+<!-- TODO(6.4 table): link the generated validation table once Task 6.4 writes it. -->
+<!-- TODO(6.7): add the independent cross-checks with their numbers once their 6.4 rows exist; the rest stays UNVERIFIED. -->
+
 ## 0.5.2 (2026-12-02)
 
 ### Fixed
