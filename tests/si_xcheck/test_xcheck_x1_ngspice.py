@@ -57,6 +57,28 @@ X1A_CASES = [("si-ibis", "CLK", "typ"), ("si-ibis", "CLK", "min"), ("si-ibis", "
 X1B_CASES = [("si-relaxed", "CLK", "nominal"), ("si-line", "LINE", "nominal"), ("si-ibis", "CLK", "typ"),
              ("si-ibis", "CLK", "min"), ("si-ibis", "CLK", "max")]
 
+#: X1b's first run (2026-12-05) failed on these channels: ngspice's LTRA run did not finish within the
+#: oracle's 300 s (investigated: its time step collapses to about 1e-13 s near 18 ns on these near-lossless
+#: lines, x about 1e-4; NOCONTROL does not help; a run left 9.5 min reached 18.2 of 25.1 ns). Recorded as
+#: failed (a static row), not loosened; not re-run here (20 min of timeouts).
+X1B_TIMED_OUT = {("si-relaxed", "CLK", "nominal"), ("si-ibis", "CLK", "typ"), ("si-ibis", "CLK", "min"),
+                 ("si-ibis", "CLK", "max")}
+X1B_TIMED_OUT_REASON = ("X1b first run 2026-12-05: ngspice LTRA did not finish within 300 s (time step "
+                        "collapse on near-lossless lines; investigated); recorded as failed, not re-run")
+#: X1c's first run failed on the IBIS channels: ngspice's TXL output diverges from the first edge (the
+#: driver's pad swings -73 to +79 V at typ); the same circuit with the builder's lines (X1a) agrees within
+#: 0.16 %.
+X1C_DIVERGED = {("si-ibis", "CLK", c) for c in ("typ", "min", "max")}
+X1C_DIVERGED_REASON = ("X1c first run 2026-12-05: ngspice TXL diverges on the IBIS channels (driver pad -73 "
+                       "to +79 V); investigated: reference-side; acceptance kept")
+XFAIL_X1B = pytest.mark.xfail(run=False, reason=X1B_TIMED_OUT_REASON)
+XFAIL_X1C = pytest.mark.xfail(strict=True, reason=X1C_DIVERGED_REASON)
+
+
+def _params(cases, marked, mark):
+    return [pytest.param(*c, id="-".join(c), marks=[mark] if c in marked else []) for c in cases]
+
+
 needs_ngspice = pytest.mark.skipif(NGSPICE is None,
                                    reason="ngspice is not installed (dev/CI oracle, spec D13)")
 pytestmark = needs_ngspice
@@ -258,7 +280,7 @@ def _run_ltra(text: str):
     return {n: data[:, j] for j, n in enumerate(names)}
 
 
-@pytest.mark.parametrize("name,channel,corner", X1B_CASES, ids=[f"{n}-{c}-{k}" for n, c, k in X1B_CASES])
+@pytest.mark.parametrize("name,channel,corner", _params(X1B_CASES, X1B_TIMED_OUT, XFAIL_X1B))
 def test_xcheck_x1b_production_channel_with_ltra_lines(solved, name, channel, corner):
     """X1b: the production channel with its lossy lines as ngspice LTRA lines vs the native waveform: <= 1 %
     of the swing + the channel's subsection bound (module docstring)."""
@@ -285,7 +307,7 @@ def test_xcheck_x1b_production_channel_with_ltra_lines(solved, name, channel, co
     assert worst <= gate
 
 
-@pytest.mark.parametrize("name,channel,corner", X1B_CASES, ids=[f"{n}-{c}-{k}" for n, c, k in X1B_CASES])
+@pytest.mark.parametrize("name,channel,corner", _params(X1B_CASES, X1C_DIVERGED, XFAIL_X1C))
 def test_xcheck_x1c_production_channel_with_txl_lines(solved, name, channel, corner):
     """X1c (added after X1b's first run timed out on four channels; acceptance fixed before X1c's first run,
     report section 2): X1b with each lossy line as ONE ngspice TXL line: <= 1 % of the swing + the channel's

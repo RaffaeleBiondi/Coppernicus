@@ -76,6 +76,14 @@ STATIC_ROWS: List[Dict] = [
      "result": "see the rows of test_si_ngspice_oracle, test_si_export and test_si_build",
      "acceptance": "1 % of the swing (+ the subsection bound for the LTRA cases), fixed in M0/M2",
      "status": DONE_ELSEWHERE},
+    *[{"id": f"X1b {name} CLK {corner}",
+       "reference": "ngspice-47, LTRA distributed RLC lines in place of the builder's lossy lines",
+       "result": "no result: the ngspice LTRA run did not finish within the oracle's 300 s (first run "
+                 "2026-12-05; investigated: time step collapse to about 1e-13 s near 18 ns on these "
+                 "near-lossless lines; NOCONTROL does not help); not re-run (xfail, run=False)",
+       "acceptance": "<= 1 % of the swing + subsection bound (fixed before the run)", "status": FAIL}
+      for name, corner in (("si-relaxed", "nominal"), ("si-ibis", "typ"), ("si-ibis", "min"),
+                           ("si-ibis", "max"))],
     {"id": "X2a extraction vs LordOfTheOhms",
      "reference": "LordOfTheOhms validated numbers and its FD reference (ported to tests/si_refs in M1)",
      "result": "see the M1 rows (test_si_refs, test_si_xsection_accuracy)",
