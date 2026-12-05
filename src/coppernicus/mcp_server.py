@@ -60,13 +60,25 @@ ask the user before confirm_large. Set up a project for the user with
 write_project (read_project to see one); describe it as KiCad fields with propose_fields (the
 user pastes them; KiCad files are never written). Before/after a change in KiCad:
 compare_revisions. One standard copper weight up or down on a layer: copper_step.
-Signal integrity (0.6): si_propose_channel (nothing confirmed: the user confirms series values
-and reference nets, saved with write_project's si) -> si_extract (Z0 per section) -> si_solve
-(heavy: waveforms, measurements, receivers judged only against thresholds and limits the user
-set or a JESD8 preset the user chose; accuracy reported, never a fail). si_sweep (heavy): one
-channel solved per value of the sweeps the project defines (the channel's sweep: corners,
-series_r_ohm, buffers, c_load_f; si.stackup_variants), one kind at a time around the nominal, each
-IBIS run over its corners, compared run by run.
+Signal integrity (0.6, single lines): si_propose_channel (nothing in it is confirmed: show it; the
+user confirms each series value and reference net, saved with write_project's si) -> si_extract
+(Z0 and delay per section, each with its estimated extraction error) -> si_solve (waveforms,
+measurements, verdicts) -> si_sweep (one channel solved per value of the project's sweeps: corners,
+series_r_ohm, buffers, c_load_f, si.stackup_variants; one kind at a time around the nominal, each
+IBIS run over its corners, compared run by run) -> si_export_spice (the built channel as an ngspice
+netlist, never run by Coppernicus). IBIS models come from the user's IBIS library only:
+si_ibis_import copies a file the user gave into it (nothing else is written), si_ibis_list shows
+the library, si_ibis_inspect what Coppernicus reads and uses of a file; vendor files are often
+confidential: never quote their contents. A channel whose model file is not in the library is not
+solved (si_ibis_not_in_library); its hint says to import the file. si_solve, si_sweep and
+si_export_spice are heavy: each makes its estimate first and puts it in the result; over this
+machine's memory or the run budget's steps the call is refused (solve_too_large): tell the user the
+estimate and ask before confirm_large, never confirm on your own. Receivers are judged only against
+the IBIS model's Vinh/Vinl and [Model Spec] limits, a JESD8 preset the user chose, or thresholds
+and limits the user set, each verdict citing its source: never invent a threshold or a limit, nor
+write one into the project the user did not give. not_judged is an answer, never a pass: report
+each item with its reason and what would judge it. Accuracy (the extraction error, timestep_err_v,
+the unmodelled-loss warning) is reported, never a fail.
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in
 KiCad's frame (y down); layer names as in KiCad. Board files are only read.
 Verdicts (pass/fail) only against the limits the user gives; without limits results are
