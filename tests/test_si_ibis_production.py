@@ -596,6 +596,13 @@ def test_the_ibis_example_max_corner_warnings_and_attention_reach_every_output(l
     noted = [r for r in rows if (r["check"], r["corner"]) == ("attention", "max")]
     assert len(noted) == len(attention) and all(r["verdict"] == "" for r in noted)
     assert {(r["probe"], r["item"]) for r in noted} == {(a["probe"], a["measurement"]) for a in attention}
+    # `si sweep` (the example's default kind, corners: the nominal run over typ, min and max) lifts the
+    # same corner warnings and attention notes through the same path (_channel_warnings)
+    from coppernicus.service import si_sweep
+    swept = si_sweep.sweep_si(EXAMPLES / "si-ibis.coppernicus.yml", out_dir=tmp_path / "sweep")
+    lifted = [w for w in doc["warnings"] if "outside its table" in w or "attention:" in w]
+    assert len(lifted) == 4 + len(attention)
+    assert all(swept["warnings"].count(w) == 1 for w in lifted), swept["warnings"]
 
 
 def test_the_ibis_example_names_the_example_files_by_sha256():
