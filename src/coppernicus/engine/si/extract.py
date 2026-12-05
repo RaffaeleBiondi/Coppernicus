@@ -244,6 +244,35 @@ NEAR_QUANTUM_MM = 1e-4
 #: The section boundaries a join or merge may cross (no discontinuity: not a pad, via, branch, copper
 #: region or open end).
 JOINABLE = ("joint", "cut")
+#: The far hold (Task sectmerge; a departure from spec A2, stated in the per-channel warning): in the final
+#: cuts of a section whose coupling window grew to one of these multiples of its default (its window class,
+#: the nearest octave), other-net copper (neighbour or floating) lying wholly beyond the relevance distance
+#: d_rel of the line, not cut by the window, is held at 0 V (a reference) instead of being a matrix
+#: conductor: far fewer right-hand sides and a mesh graded beyond d_rel. Its coupling Kb is still reported.
+#: The classes are the ones whose held vs unheld line constants met |ΔZ|, |Δdelay| ≤ HOLD_BOUND_PCT and ΔZ ≤
+#: 0 on every sampled cut, with the line's own extrapolation order; a class not sampled (a wider window,
+#: with a raised cap) is not held. (): no hold.
+HOLD_WINDOW_FACTORS: Tuple[float, ...] = (4.0,)
+#: The net prefix of held far copper (its conductor is "reference:far:NET").
+FAR_PREFIX = "far:"
+#: The far hold's bound on the line's Z and delay (%): the criterion it was accepted on.
+HOLD_BOUND_PCT = 0.05
+
+
+def hold_text() -> str:
+    """The far hold's assumption (its departure from spec A2 and its bound)."""
+    return ("far hold (Task sectmerge; a departure from spec A2, where every other net's copper in the "
+            "coupling window is a matrix conductor): in the final cuts of a section whose window grew to "
+            f"{hold_factors_text()} × its default (the window classes it was accepted on; a wider window, "
+            "with a raised cap, is not held), other-net copper (neighbour or floating) lying wholly beyond "
+            "the relevance distance d_rel of the line and not cut by the window is held at 0 V (a reference "
+            "\"reference:far:NET\"); its coupling Kb is still reported. Bound: the line's capacitances "
+            "with that copper at 0 V instead of a free conductor lie between the copper absent and at 0 V, "
+            "and d_rel bounds that: filling or emptying 0 V copper beyond it changes Z and delay by at most "
+            f"{D_REL_THRESHOLD_PCT:g} %; with the mesh noise, {HOLD_BOUND_PCT:g} % (the criterion the hold "
+            "was accepted on, per window class, with the line's own extrapolation order)")
+
+
 #: The quick level's stated bound (%, opt-in ``ExtractorSettings.quick``): one solve on the 2h mesh per cut,
 #: no Richardson extrapolation, no box check, no skin factor, so no per-cut estimate. The 2h level's bias
 #: against full accuracy (the line-scoped values, :data:`_LINE_SCOPED`), |Z_2h / Z_full − 1|, measured on the
@@ -1021,7 +1050,7 @@ def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExt
     refs = list(finest.reference_names)
     to_ref, to_ref0 = finest.c_to_reference_f_per_m, finest.c0_to_reference_f_per_m
     c_fin, c0_fin = finest.c_f_per_m[0, 0], finest.c0_f_per_m[0, 0]
-    for name in built.held:
+    for name in built.held + tuple(n for n in refs if n.startswith(f"reference:{FAR_PREFIX}")):
         j = refs.index(name)
         kb.append((name, 0.25 * (to_ref[0, j] / c_fin + to_ref0[0, j] / c0_fin)))
     warnings = list(built.warnings) + list(ex.warnings)
@@ -1106,7 +1135,7 @@ def _quick_result(cut: Cut, settings: ExtractorSettings, key: str) -> CutExtract
     kb = [(n, _kb(c, c0, j)) for j, n in enumerate(names) if j > 0]
     refs = list(r.reference_names)
     to_ref0 = r.c0_to_reference_f_per_m
-    for name in built.held:
+    for name in built.held + tuple(n for n in refs if n.startswith(f"reference:{FAR_PREFIX}")):
         j = refs.index(name)
         kb.append((name, 0.25 * (to_ref[0, j] / c[0, 0] + to_ref0[0, j] / c0[0, 0])))
     warnings = list(built.warnings) + list(r.warnings)
@@ -1514,6 +1543,54 @@ def lateral_gap_mm(c: CutCopper, cut: Cut) -> float:
     """How far ``c`` lies across from the line's edge (0: over or under it)."""
     s = cut.signal
     return max(c.u0_mm - s.u1_mm, s.u0_mm - c.u1_mm, 0.0)
+
+
+def held_far(cut: Cut, d_rel_mm: float) -> Tuple[Cut, int]:
+    """``cut`` with other-net copper (neighbour or floating) lying wholly beyond ``d_rel_mm`` of the line held
+    at 0 V (role reference, net FAR_PREFIX + its net), and how many rectangles; ``cut`` itself when none.
+    Copper the window cuts is left as it is (the extraction holds its net at 0 V already, "held:NET")."""
+    cop, n = [], 0
+    clipped = {id(c) for c in cut.clipped()}
+    for c in cut.copper:
+        far = lateral_gap_mm(c, cut) > d_rel_mm
+        if c.role in (ROLE_NEIGHBOUR, ROLE_FLOATING) and id(c) not in clipped and far:
+            cop.append(replace(c, role=ROLE_REFERENCE, net=FAR_PREFIX + (c.net or "floating copper")))
+            n += 1
+        else:
+            cop.append(c)
+    return (cut, 0) if n == 0 else (Cut(cut.signal, tuple(cop), cut.dielectrics, cut.window_mm, cut.masks), n)
+
+
+def _hold_piece(p: "_Piece", d_rel_mm: float, window_mm: float, counts: Dict[str, int]) -> None:
+    """The far hold on a final piece's cuts whose window is ``window_mm`` either side (in place)."""
+    held = 0
+    for attr in ("cut_start", "cut", "cut_end"):
+        c0 = getattr(p, attr)
+        if abs(0.5 * (c0.window_mm[1] - c0.window_mm[0]) - window_mm) > GRID_MM:
+            continue
+        c, n = held_far(c0, d_rel_mm)
+        setattr(p, attr, c)
+        held = max(held, n)
+    if held:
+        counts["pieces_held_far"] = counts.get("pieces_held_far", 0) + 1
+
+
+def hold_factors_text() -> str:
+    """The held window classes as text ("4", "no")."""
+    return " or ".join(f"{f:g}" for f in HOLD_WINDOW_FACTORS) or "no"
+
+
+def _held_sections(grown, relevance: Dict[tuple, Relevance]) -> Dict[int, float]:
+    """The grown sections the far hold applies to (their window class in HOLD_WINDOW_FACTORS), with their
+    d_rel (mm)."""
+    out: Dict[int, float] = {}
+    for k, (s, w0, g, _) in enumerate(grown):
+        r = relevance.get(situation_key(s.cut))
+        if r is None or r.d_rel_mm is None or w0 <= 0.0:
+            continue
+        if any(abs(math.log2(g.window / w0) - math.log2(f)) < 0.5 for f in HOLD_WINDOW_FACTORS):
+            out[k] = r.d_rel_mm
+    return out
 
 
 def _d_rel_cuts(rep: Cut, w0: float, h: float) -> List[Tuple[float, Cut, Cut]]:
@@ -2409,6 +2486,16 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     if _SECTMERGE:
         _prune(grown, final, relevance, counts, runner)
         _merge(grown, final, settings, cache, runner, counts)
+    # H (section merging): the far hold on the final cuts of the held window classes (never on _grow's cuts;
+    # the pieces of final[k] all have section k's window: pruning and merging join one window only)
+    hold = _held_sections(grown, relevance) if _SECTMERGE else {}
+    for k, d_rel_mm in hold.items():
+        runner.check()
+        for p in final[k]:
+            _hold_piece(p, d_rel_mm, grown[k][2].window, counts)
+    if _SECTMERGE:
+        counts["sections_held_far"] = sum(1 for k in hold if any(
+            any(c.net and c.net.startswith(FAR_PREFIX) for c in p.cut.copper) for p in final[k]))
     t_merge = time.perf_counter()
 
     # B: every cut of every piece; C: split non-uniform pieces while they vary too much
@@ -2458,6 +2545,8 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                 if why is not None:                          # unknown, never 0 (M1 review A ruling)
                     if room and not p.unknown_split:         # split once more
                         a, b = _halves(p, cutter, g.window, unknown=True)
+                        for x in (a, b) if k in hold else ():
+                            _hold_piece(x, hold[k], g.window, counts)
                         out += [a, b]
                         new_cuts += [a.cut, b.cut]
                         changed = True
@@ -2475,6 +2564,8 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                     out.append(p)
                 else:
                     a, b = _halves(p, cutter, g.window)
+                    for x in (a, b) if k in hold else ():
+                        _hold_piece(x, hold[k], g.window, counts)
                     out += [a, b]
                     new_cuts += [a.cut, b.cut]
                     changed = True
@@ -2584,6 +2675,8 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                        "minute, 21-47 s at 4 × against 86-604 s at 8 ×), subdivision up to "
                        f"{settings.max_subdivision_depth} halvings and {settings.min_segment_mm:g} mm "
                        f"pieces, variation share {settings.variation_share:g} of the {target:g} % target")
+    if counts.get("sections_held_far"):
+        assumptions.append(hold_text())
     if workers > 1:
         assumptions.append(f"parallel: uncached cuts extracted and coupling probes solved in up to {workers} "
                            "processes (same results)")

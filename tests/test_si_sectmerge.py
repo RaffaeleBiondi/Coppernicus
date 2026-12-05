@@ -57,6 +57,23 @@ def merge_board():
     return b.snapshot()
 
 
+def hold_board():
+    """A board whose window grows to 4×: the microstrip line (F.Cu over the In1.Cu plane, h = 0.2 mm, d_rel
+    about 2.5 mm, default window 6 mm) with a WIDE pour from 1 to 18 mm beside its middle 30 mm (near
+    copper the 1× and 2× windows cut) and three FAR tracks at 5, 8 and 15 mm on the other side (beyond
+    d_rel, inside the 4× window). Held against no hold (2 workers, cold): ΔZ −0.0077 %, Δτ +0.0028 %, 5 → 2
+    matrix conductors, 178 → 16 s."""
+    g, b = syn.Microstrip, SyntheticBoard("si_hold", syn.si_stackup())
+    syn._ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    syn._si_plane(b, IN1, (-5.0, -30.0, 45.0, 30.0))
+    from shapely.geometry import box
+    b.zone("WIDE", F, box(g.X0 + 5.0, 1.0, g.X1 - 5.0, 18.0))
+    for k, y in enumerate((-5.0, -8.0, -15.0)):
+        b.track(f"FAR{k}", F, 0.15, (g.X0 + 5.0, y), (g.X1 - 5.0, y))
+    return b.snapshot()
+
+
 # ---- d_rel ------------------------------------------------------------------------------------------------
 
 
@@ -107,7 +124,7 @@ def test_the_growth_trigger_counts_clipped_copper_only_within_d_rel():
 # ---- exactness --------------------------------------------------------------------------------------------
 
 
-def _same_segments(a: X.ChannelExtraction, b: X.ChannelExtraction):
+def _same_segments(a: X.ChannelExtraction, b: X.ChannelExtraction, unmerged: bool = True):
     assert len(a.segments) == len(b.segments)
     for x, y in zip(a.segments, b.segments):
         for f in ("index", "section", "start_mm", "end_mm", "uniform", "depth", "window_mm", "cut_keys",
@@ -119,7 +136,8 @@ def _same_segments(a: X.ChannelExtraction, b: X.ChannelExtraction):
                 assert getattr(x.extraction, f) == getattr(y.extraction, f), f
             assert (x.extraction.c_f_per_m == y.extraction.c_f_per_m).all()
         assert x.estimate_pct == y.estimate_pct
-        assert x.merge_bound_pct is None and x.relevance_bound_pct is None
+        assert (x.merge_bound_pct, x.relevance_bound_pct) == ((None, None) if unmerged else (
+            y.merge_bound_pct, y.relevance_bound_pct))
     assert [(i.kind, i.message) for i in a.issues] == [(i.kind, i.message) for i in b.issues]
     assert a.cuts.keys() == b.cuts.keys()
 
@@ -163,6 +181,88 @@ def test_a_tolerance_at_or_below_the_threshold_and_noise_merges_nothing(tmp_path
     st = X.ExtractorSettings(merge_tolerance_pct=X.D_REL_THRESHOLD_PCT + X.COARSE_NOISE_PCT)
     ch = _channel(merge_board(), X.ExtractionCache(tmp_path / "c"), settings=st)
     assert ch.counts["merge_groups"] == 0 and ch.counts.get("coarse_solves", 0) == 0
+
+
+# ---- the far hold -----------------------------------------------------------------------------------------
+
+
+def test_held_far_holds_only_other_net_copper_wholly_beyond_d_rel_and_not_cut_by_the_window(tmp_path):
+    seg = next(x for x in _channel(merge_board(), X.ExtractionCache(tmp_path / "c")).segments
+               if any(c.net == "FAR" for c in x.cut.copper))
+    cut = seg.cut
+    held, n = X.held_far(cut, 2.5)              # FAR lies at 4 mm (beyond); the GND block is a reference
+    assert n == sum(1 for c in cut.copper if c.net == "FAR") >= 1
+    assert all(c.role == "reference" and c.net == X.FAR_PREFIX + "FAR" for c in held.copper
+               if c.net and c.net.endswith("FAR"))
+    assert [c for c in held.copper if not (c.net or "").endswith("FAR")] == \
+        [c for c in cut.copper if c.net != "FAR"]
+    assert X.held_far(cut, 5.0) == (cut, 0)            # nothing beyond 5 mm
+    lo, hi = cut.window_mm
+    s0 = cut.signal
+    edge = CutCopper("neighbour", "EDGE", s0.layer, lo, lo + 0.3, s0.z0_mm, s0.z1_mm)
+    clipped = Cut(cut.signal, cut.copper + (edge,), cut.dielectrics, cut.window_mm, cut.masks)
+    assert all(c.net == "EDGE" and c.role == "neighbour" for c in X.held_far(clipped, 2.5)[0].copper
+               if (c.net or "").endswith("EDGE"))    # cut by the window: held whole by the extraction already
+
+
+def test_only_windows_grown_to_the_hold_factor_with_a_d_rel_are_held(monkeypatch):
+    from types import SimpleNamespace as NS
+    cut = object()
+    monkeypatch.setattr(X, "situation_key", lambda c: "k" if c is cut else "none")
+    rel = {"k": X.Relevance(0.2, 2.5, ())}
+    grown = [(NS(cut=cut), 6.0, NS(window=24.0), []), (NS(cut=cut), 6.0, NS(window=12.0), []),
+             (NS(cut=object()), 6.0, NS(window=24.0), []), (NS(cut=cut), 6.0, NS(window=48.0), [])]
+    assert X._held_sections(grown, rel) == {0: 2.5}          # 4x only: not 2x, not without d_rel, not 8x
+    monkeypatch.setattr(X, "HOLD_WINDOW_FACTORS", ())
+    assert X._held_sections(grown, rel) == {}
+
+
+def test_the_far_hold_keeps_the_line_constants_within_its_bound_and_says_so(tmp_path, monkeypatch):
+    """The far hold forced on the merge board's 1x window (FAR at 4 mm, beyond d_rel ~2.5 mm) against no
+    hold: Z and delay within HOLD_BOUND_PCT, one conductor fewer, FAR's Kb still reported, the assumption
+    and the warning stated; at the default factor (4x) nothing on this board is held (bit-identical)."""
+    from coppernicus.service.si import _merge_warning
+    board = merge_board()
+    monkeypatch.setattr(X, "HOLD_WINDOW_FACTORS", ())
+    off = _channel(board, X.ExtractionCache(tmp_path / "off"))
+    assert off.counts["sections_held_far"] == 0
+    monkeypatch.setattr(X, "HOLD_WINDOW_FACTORS", (4.0,))
+    _same_segments(off, _channel(board, X.ExtractionCache(tmp_path / "four")), unmerged=False)
+    monkeypatch.setattr(X, "HOLD_WINDOW_FACTORS", (1.0,))
+    on = _channel(board, X.ExtractionCache(tmp_path / "on"))
+    assert on.counts["sections_held_far"] >= 1 and on.counts["pieces_held_far"] >= 1
+    held = [x for x in on.segments if any((c.net or "").startswith(X.FAR_PREFIX) for c in x.cut.copper)]
+    assert held
+    for s in held:
+        m = 0.5 * (s.start_mm + s.end_mm)
+        b = next(x for x in off.segments if x.start_mm - 1e-9 <= m <= x.end_mm + 1e-9)
+        assert 100 * abs(s.extraction.z_line_ohm / b.extraction.z_line_ohm - 1) <= X.HOLD_BOUND_PCT
+        assert 100 * abs(s.extraction.delay_s_per_m / b.extraction.delay_s_per_m - 1) <= X.HOLD_BOUND_PCT
+        assert len(s.extraction.names) == len(b.extraction.names) - 1
+        assert any(n == f"reference:{X.FAR_PREFIX}FAR" and 0.0 < k < 0.01 for n, k in s.extraction.kb)
+    assert X.hold_text() in on.assumptions and X.hold_text() not in off.assumptions
+    w = _merge_warning(on.counts, X.ExtractorSettings())
+    assert "departure from spec A2" in w and f"{X.HOLD_BOUND_PCT:g} %" in w
+
+
+def test_a_window_grown_to_4x_holds_its_far_copper_by_default(tmp_path):
+    ch = _channel(hold_board(), X.ExtractionCache(tmp_path / "c"))
+    assert ch.counts["sections_held_far"] == 1 and ch.counts["pieces_held_far"] >= 1
+    held = [x for x in ch.segments if any((c.net or "").startswith(X.FAR_PREFIX) for c in x.cut.copper)]
+    assert len(held) == 1
+    s = held[0]
+    lo, hi = s.cut.window_mm
+    assert s.window_mm == pytest.approx(0.5 * (hi - lo)) and s.window_mm == pytest.approx(4 * 6.0)
+    far = {c.net for c in s.cut.copper if (c.net or "").startswith(X.FAR_PREFIX)}
+    assert far == {f"{X.FAR_PREFIX}FAR{k}" for k in range(3)}
+    assert set(s.extraction.names) == {X.LINE, "neighbour:WIDE"}
+    kb = dict(s.extraction.kb)
+    assert all(0.0 < kb[f"reference:{n}"] < X.ExtractorSettings().kb_limit for n in far)
+    assert s.extraction.estimate_reliable and s.estimate_pct <= 0.5
+    assert X.hold_text() in ch.assumptions
+    from coppernicus.service.si import _segment
+    doc = _segment(s, X.ExtractorSettings())             # the document's Kb names the held far copper
+    assert set(doc.kb) == {"neighbour:WIDE"} | {f"reference:{n}" for n in far}
 
 
 # ---- the retry of a refused cut ----------------------------------------------------------------------------

@@ -99,10 +99,12 @@ from coppernicus.engine.si.extract import (
     COARSE_NOISE_PCT,
     D_REL_THRESHOLD_PCT,
     EXTRACTOR_VERSION,
+    HOLD_BOUND_PCT,
     ExtractorSettings,
     cache_key,
     default_cache,
     extract_channel,
+    hold_factors_text,
     merge_band_pct,
 )
 from coppernicus.engine.si.sections import PathCutter
@@ -1061,7 +1063,7 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
 #: The section-merging counts the document reports (per channel in its counts, summed in the stats).
 MERGE_COUNTS = ("d_rel_situations", "d_rel_solves", "pieces_before_pruning", "pieces_uniform_within_d_rel",
                 "pieces_joined", "pieces_after_pruning", "coarse_solves", "merge_groups", "pieces_merged",
-                "pieces_after_merging")
+                "pieces_after_merging", "sections_held_far", "pieces_held_far")
 
 
 def _quick_warning(n_segments: int) -> str:
@@ -1110,6 +1112,12 @@ def _merge_warning(counts, settings: ExtractorSettings) -> str:
         parts.append(f"{joined + uniform} pieces whose cuts differ only beyond the relevance distance "
                      f"(copper there moves Z by at most {rel:g} %) take one cut ({joined} joined, {uniform} "
                      "made uniform)")
+    if counts.get("sections_held_far"):
+        held = counts["sections_held_far"]
+        parts.append(f"far copper held at 0 V in {held} section(s) whose coupling window grew to "
+                     f"{hold_factors_text()} × its default (a departure from spec A2: other-net copper "
+                     f"wholly beyond the relevance distance; Z and delay within {HOLD_BOUND_PCT:g} %, see "
+                     "the assumptions)")
     if not parts:
         return ""
     before, after = counts.get("pieces_before_pruning", 0), counts.get("pieces_after_merging", 0)
