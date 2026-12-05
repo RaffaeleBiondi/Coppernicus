@@ -1774,26 +1774,36 @@ def _prune(grown, final: List[List[_Piece]], relevance: Dict[tuple, Relevance], 
     counts["pieces_joined"] = joined
 
 
-def _coarse_job(cut: Cut, settings: ExtractorSettings) -> Tuple[float, float]:
-    """A cut's line Z (Ω) and delay (s/m) on the 2h level (COARSE_REFINEMENT: the full extraction's own 2h
-    mesh), no extrapolation: also a pool worker's job."""
+def _coarse_job(cut: Cut, settings: ExtractorSettings) -> Tuple[float, float, float]:
+    """A cut's line Z (Ω), delay (s/m) and C_tanδ[0, 0] (F/m) on the 2h level (COARSE_REFINEMENT: the full
+    extraction's own 2h mesh), no extrapolation: also a pool worker's job."""
     sec = cut_cross_section(cut, settings).section
     r = solve(sec, resolved(sec, settings.mesh).refined(COARSE_REFINEMENT))
     z, d, _ = _line_terms(np.asarray(r.c_f_per_m), np.asarray(r.c0_f_per_m))
-    return float(z), float(d)
+    return float(z), float(d), float(np.asarray(r.c_tand_f_per_m)[0, 0])
 
 
-def _coarse_all(cuts: Sequence[Cut], settings: ExtractorSettings, cache: ExtractionCache, runner: "_Runner",
-                counts: Dict[str, int]) -> Dict[str, Optional[Tuple[float, float]]]:
+def _stored_coarse(stored: Optional[dict]) -> Optional[Tuple[float, float, float]]:
+    """A stored 2h entry's (Z, delay, C_tanδ[0, 0]), or None when the entry is not one (a miss)."""
+    line = _stored_line(stored)
+    ct = stored.get("c_tand_f_per_m") if line is not None else None        # type: ignore[union-attr]
+    if line is None or not (_real(ct) and ct >= 0):
+        return None
+    return line[0], line[1], float(ct)
+
+
+def coarse_lines(cuts: Sequence[Cut], settings: ExtractorSettings, cache: ExtractionCache, runner: "_Runner",
+                 counts: Dict[str, int]) -> Dict[str, Optional[Tuple[float, float, float]]]:
     """:func:`_coarse_job` of every distinct cut, by cut key, through ``cache`` (kind "2h": the same entry
-    for a cut and its mirror, solved in the key's orientation); None: not solved."""
-    got: Dict[str, Optional[Tuple[float, float]]] = {}
+    for a cut and its mirror, solved in the key's orientation); None: not solved. ``counts``
+    ``coarse_solves`` grows by the cuts solved."""
+    got: Dict[str, Optional[Tuple[float, float, float]]] = {}
     todo: Dict[str, Tuple[str, Cut]] = {}
     for c in cuts:
         if c.key in got or c.key in todo:
             continue
         key = cache_key(c, settings, kind="2h")
-        stored = _stored_line(cache.get(key))
+        stored = _stored_coarse(cache.get(key))
         if stored is not None:
             got[c.key] = stored
         else:
@@ -1802,7 +1812,8 @@ def _coarse_all(cuts: Sequence[Cut], settings: ExtractorSettings, cache: Extract
     for (ck, (key, _)), (zd, err) in zip(todo.items(), results):
         got[ck] = None if err is not None else zd                     # type: ignore[assignment]
         if err is None:
-            cache.put(key, {"z_line_ohm": zd[0], "delay_s_per_m": zd[1]})      # type: ignore[index]
+            cache.put(key, {"z_line_ohm": zd[0], "delay_s_per_m": zd[1],             # type: ignore[index]
+                            "c_tand_f_per_m": zd[2]})                                 # type: ignore[index]
     counts["coarse_solves"] = counts.get("coarse_solves", 0) + len(todo)
     return got
 
@@ -1850,7 +1861,7 @@ def _merge(grown, final: List[List[_Piece]], settings: ExtractorSettings, cache:
     cand = [i for i in range(len(flat)) if (i > 0 and fits(flat[i - 1], flat[i]))
             or (i + 1 < len(flat) and fits(flat[i], flat[i + 1]))]
     cuts_of = lambda p: [p.cut] if p.uniform else [p.cut_start, p.cut, p.cut_end]      # noqa: E731
-    coarse = _coarse_all([c for i in cand for c in cuts_of(flat[i][1])], settings, cache, runner, counts)
+    coarse = coarse_lines([c for i in cand for c in cuts_of(flat[i][1])], settings, cache, runner, counts)
     cand_set = set(cand)
     groups: List[List[int]] = []
     vals: List[List[Tuple[float, float]]] = []
@@ -1875,7 +1886,7 @@ def _merge(grown, final: List[List[_Piece]], settings: ExtractorSettings, cache:
         zmed = sorted(x[0] for x in v)[len(v) // 2]
         rep = min((c for m in members for c in cuts_of(m)),
                   key=lambda c: abs(coarse[c.key][0] - zmed))                              # type: ignore
-        zr, dr = coarse[rep.key]                                                                   # type: ignore
+        zr, dr = coarse[rep.key][:2]                                                               # type: ignore
         spread = 100.0 * max(max(abs(x[0] / zr - 1.0), abs(x[1] / dr - 1.0)) for x in v)
         secs = tuple(dict.fromkeys(kk for i in g for kk in (flat[i][1].sections or (flat[i][0],))))
         out[k].append(_Piece(p.start_mm, members[-1].end_mm, True, rep, rep, rep, sections=secs,
@@ -1951,18 +1962,54 @@ def _extract_worker(cut: Cut, settings: ExtractorSettings) -> Tuple[dict, bool]:
     return result.to_json(), store
 
 
+#: Memory admission (Task sectmerge): what the memory free at a batch's start keeps back (bytes) for this
+#: process and the rest of the machine.
+ADMISSION_MARGIN_BYTES = 2 * 2 ** 30
+
+
+def _peak_rss_bytes() -> Optional[int]:
+    """This process's peak resident memory so far (bytes; a high-water mark), None where it can't be read."""
+    try:
+        import resource
+    except ImportError:                 # Windows: no admission by weight, the workers' count only
+        return None
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return int(peak if sys.platform == "darwin" else peak * 1024)       # Linux: kB
+
+
+def _weighed(fn, *job):
+    """A pool job's result and its worker's peak resident memory so far (bytes, or None)."""
+    return fn(*job), _peak_rss_bytes()
+
+
+def _admission_class(fn, job: tuple) -> Tuple[str, int]:
+    """A job's admission class: its function and its cut's window width by octave (the mesh, and so the
+    memory, grows with the window)."""
+    lo, hi = job[0].window_mm
+    return fn.__name__, int(round(math.log2(max(hi - lo, 1e-6))))
+
+
 class _Runner:
     """The jobs of one channel extraction: in a process pool (spawn) when ``workers`` > 1, started for
     the first batch of more than one job and reused for every later one, closed at the end; else in
     this process. Results in job order, each with its ValueError or RuntimeError (None: it ran).
     ``cancelled()`` (optional) is asked before each job run here and before each pool result taken;
     True raises :class:`~coppernicus.engine.solve.Cancelled` (the pool's jobs not started are
-    dropped)."""
+    dropped).
+
+    Memory admission (Task sectmerge; the cut extractions and the 2h solves, :data:`_ADMITTED`): the jobs
+    run by class (:func:`_admission_class`), lightest first. A class's weight is measured here, at run
+    time: the largest peak resident memory a worker reports after one of its jobs (a high-water mark of
+    the worker, so never below the job's own). The first job of a class not yet weighed runs alone; then
+    the jobs of a weighed class run at once while their summed weights fit in the memory free at the
+    batch's start less :data:`ADMISSION_MARGIN_BYTES` (at least one at a time, at most ``workers``).
+    Where memory can't be read, the workers' count alone. The results do not depend on the order."""
 
     def __init__(self, workers: int, cancelled: Cancel = None):
         self.workers = workers
         self.cancelled = cancelled
         self._pool = None
+        self.weights: Dict[Tuple[str, int], int] = {}       # measured, by admission class (bytes)
 
     def check(self) -> None:
         """Raise :class:`~coppernicus.engine.solve.Cancelled` when ``cancelled()`` says True."""
@@ -1989,6 +2036,8 @@ class _Runner:
 
             self._pool = ProcessPoolExecutor(max_workers=self.workers,
                                              mp_context=multiprocessing.get_context("spawn"))
+        if _SECTMERGE and fn in _ADMITTED:
+            return self._admitted(fn, jobs), True
         futures = [self._pool.submit(fn, *job) for job in jobs]
         out = []
         try:
@@ -2004,10 +2053,60 @@ class _Runner:
             raise
         return out, True
 
+    def _admitted(self, fn, jobs: Sequence[tuple]) -> List[Tuple[object, Optional[Exception]]]:
+        """The pool's jobs under the memory admission (class docstring)."""
+        from concurrent.futures import FIRST_COMPLETED, wait
+
+        from kipi.core.memory import free_memory
+
+        cls = [_admission_class(fn, job) for job in jobs]
+        free = free_memory()
+        budget = None if free is None else free - ADMISSION_MARGIN_BYTES
+        order = sorted(range(len(jobs)), key=lambda i: (cls[i][1], i))
+        out: List[Tuple[object, Optional[Exception]]] = [(None, None)] * len(jobs)
+        running: Dict[object, int] = {}
+
+        def admit(c) -> bool:
+            if len(running) >= self.workers:
+                return False
+            if not running:
+                return True
+            if c not in self.weights or any(cls[i] not in self.weights for i in running.values()):
+                return False            # a class not yet weighed runs alone
+            return budget is None or sum(self.weights[cls[i]] for i in running.values()) \
+                + self.weights[c] <= budget
+        try:
+            while order or running:
+                self.check()
+                if order and admit(cls[order[0]]):
+                    i = order.pop(0)
+                    running[self._pool.submit(_weighed, fn, *jobs[i])] = i
+                    continue
+                done, _ = wait(list(running), return_when=FIRST_COMPLETED)
+                for f in done:
+                    i = running.pop(f)
+                    try:
+                        result, peak = f.result()
+                    except (ValueError, RuntimeError) as err:
+                        out[i] = (None, err)
+                        continue
+                    out[i] = (result, None)
+                    if peak is not None:
+                        self.weights[cls[i]] = max(self.weights.get(cls[i], 0), peak)
+        except Cancelled:
+            for f in running:
+                f.cancel()
+            raise
+        return out
+
     def close(self) -> None:
         if self._pool is not None:
             self._pool.shutdown()
             self._pool = None
+
+
+#: The pool jobs under the memory admission (:class:`_Runner`).
+_ADMITTED = (_extract_worker, _coarse_job)
 
 
 class _Batch:

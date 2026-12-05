@@ -117,7 +117,8 @@ def _same_segments(a: X.ChannelExtraction, b: X.ChannelExtraction):
             for f in ("z_line_ohm", "delay_s_per_m", "estimate_pct", "estimate_reliable", "kb", "held"):
                 assert getattr(x.extraction, f) == getattr(y.extraction, f), f
             assert (x.extraction.c_f_per_m == y.extraction.c_f_per_m).all()
-        assert x.estimate_pct == y.estimate_pct and x.merge_bound_pct is None and x.relevance_bound_pct is None
+        assert x.estimate_pct == y.estimate_pct
+        assert x.merge_bound_pct is None and x.relevance_bound_pct is None
     assert [(i.kind, i.message) for i in a.issues] == [(i.kind, i.message) for i in b.issues]
     assert a.cuts.keys() == b.cuts.keys()
 
@@ -130,7 +131,7 @@ def test_bit_identical_when_nothing_is_pruned_merged_or_retried(make, window, tm
     _same_segments(old, new)
 
 
-# ---- pruning and merging ------------------------------------------------------------------------------------
+# ---- pruning and merging -----------------------------------------------------------------------------------
 
 
 def test_copper_beyond_d_rel_is_pruned_and_the_line_keeps_its_constants(tmp_path, monkeypatch):
@@ -163,7 +164,7 @@ def test_a_tolerance_at_or_below_the_threshold_and_noise_merges_nothing(tmp_path
     assert ch.counts["merge_groups"] == 0 and ch.counts.get("coarse_solves", 0) == 0
 
 
-# ---- the retry of a refused cut ------------------------------------------------------------------------------
+# ---- the retry of a refused cut ----------------------------------------------------------------------------
 
 
 def test_a_cut_the_mesher_refuses_is_solved_once_more_on_the_grid(tmp_path, monkeypatch):
@@ -184,3 +185,107 @@ def test_a_cut_the_mesher_refuses_is_solved_once_more_on_the_grid(tmp_path, monk
     monkeypatch.setattr(X, "_SECTMERGE", False)
     with pytest.raises(RuntimeError, match="covers the copper"):
         X._cut_result(cut, X.ExtractorSettings(), X.cache_key(cut))
+
+
+# ---- memory admission --------------------------------------------------------------------------------------
+
+
+def test_admitted_jobs_give_the_serial_results_and_their_classes_are_weighed(tmp_path):
+    """The pool's cut extractions under the memory admission: the same extractions as one process, bit for
+    bit, and every class's weight measured (a peak resident memory, bytes) where it can be read."""
+    ch = _channel(syn.neighbour_board(), X.ExtractionCache(tmp_path / "a"), window_mm=0.7)
+    cuts = list({s.cut.key: s.cut for s in ch.segments if s.cut is not None}.values())
+    assert len(cuts) >= 3
+    serial = X.extract_cuts(cuts, cache=X.ExtractionCache(tmp_path / "s"))
+    runner = X._Runner(2)
+    try:
+        results, pooled = runner.map(X._extract_worker, [(c, X.ExtractorSettings()) for c in cuts])
+    finally:
+        runner.close()
+    assert pooled
+    for c, (out, err) in zip(cuts, results):
+        assert err is None
+        e = X.CutExtraction.from_json(out[0], line_net=c.signal.net, from_cache=False)
+        s = serial.extractions[c.key]
+        assert e.z_line_ohm == s.z_line_ohm and (e.c_f_per_m == s.c_f_per_m).all()
+    classes = {X._admission_class(X._extract_worker, (c,)) for c in cuts}
+    if X._peak_rss_bytes() is not None:
+        assert set(runner.weights) == classes and all(w > 0 for w in runner.weights.values())
+
+
+def test_a_class_not_yet_weighed_runs_alone(monkeypatch):
+    """Admission order: lightest class first; the first job of a class not yet weighed waits for an empty
+    pool, then the weighed class's jobs run together (a stand-in pool whose jobs end only when waited on)."""
+    import concurrent.futures as cf
+    live, submitted, running_at_submit = [], [], []
+
+    class Pool:
+        def submit(self, fn, *args):
+            f = cf.Future()
+            running_at_submit.append(len(live))
+            submitted.append(args[1].window_mm[1])
+            live.append(f)
+            return f
+
+    def wait(fs, return_when):
+        f = next(x for x in live if x in fs)
+        live.remove(f)
+        f.set_result((("ok",), 1000))
+        return {f}, set(fs) - {f}
+
+    class C:
+        def __init__(self, w):
+            self.window_mm = (-w, w)
+    monkeypatch.setattr(cf, "wait", wait)
+    runner = X._Runner(4)
+    runner._pool = Pool()
+    jobs = [(C(4.0), None), (C(1.0), None), (C(1.0), None), (C(2.0), None), (C(1.0), None)]
+    try:
+        out = runner._admitted(X._coarse_job, jobs)
+    finally:
+        runner._pool = None
+    assert [o for o, _ in out] == [("ok",)] * 5
+    assert submitted == [1.0, 1.0, 1.0, 2.0, 4.0]
+    assert running_at_submit == [0, 0, 1, 0, 0]
+    assert set(runner.weights.values()) == {1000}
+
+
+# ---- material ranges at the 2h level -------------------------------------------------------------------
+
+
+def test_material_ranges_at_2h_match_the_full_level(tmp_path, monkeypatch):
+    """The ranges' ends at the 2h level (variants.RANGE_LEVEL_ASSUMPTION) against the full extraction's,
+    within 0.005 % of the nominal Z0 and delay, α_d within 0.005 % of the nominal's: the masked strip of
+    test_si_variants.py (its dielectric and masks at their cited defaults) and the synthetic stripline (its
+    loss tangent's)."""
+    from coppernicus.engine.board import Board
+    from coppernicus.engine.si import variants as V
+    from coppernicus.engine.si.stackup import board_si_stackup
+    from coppernicus.engine.synthetic import write_strip_kicad_pcb
+    strip = Board.open(write_strip_kicad_pcb(tmp_path / "s.kicad_pcb", ground_net="GND", dielectric_mm=0.2,
+                                             loss_tangent=0.02, mask_mm=0.02))
+    kinds = set()
+    for board, net, a, z, refs in ((strip, syn.Strip.NET, ("J1", "1"), ("U1", "1"), {"B.Cu": ("GND",)}),
+                                   (syn.stripline_board(), "SIG", ("U1", "1"), ("U2", "1"), REFS)):
+        st = board_si_stackup(board)
+        cache = X.ExtractionCache(tmp_path / net)
+        g = net_graph(board, net)
+        ext = X.extract_channel(board, g, g.path(g.pad_nodes(*a)[0].id, g.pad_nodes(*z)[0].id), refs, st,
+                                cache=cache)
+        monkeypatch.setattr(X, "_SECTMERGE", False)
+        full = {r.key: r for r in V.material_ranges(ext, st, temp_c=20.0, t_r_s=1e-9, cache=cache)}
+        monkeypatch.setattr(X, "_SECTMERGE", True)
+        two = {r.key: r for r in V.material_ranges(ext, st, temp_c=20.0, t_r_s=1e-9, cache=cache)}
+        assert full.keys() == two.keys()
+        kinds |= {r.affects for r in full.values() if r.sections}
+        for k in full:
+            assert len(full[k].sections) == len(two[k].sections)
+            assert two[k].counts.keys() == full[k].counts.keys()
+            for x, y in zip(full[k].sections, two[k].sections):
+                for f, base in (("z_low_end_ohm", "z_ohm"), ("z_high_end_ohm", "z_ohm"),
+                                ("delay_low_end_s", "delay_s"), ("delay_high_end_s", "delay_s")):
+                    assert 100 * abs(getattr(x, f) - getattr(y, f)) / getattr(x, base) <= 0.005, (k, f)
+                if x.alpha_d_np_per_m is not None:
+                    for f in ("alpha_d_low_end_np_per_m", "alpha_d_high_end_np_per_m"):
+                        assert 100 * abs(getattr(x, f) - getattr(y, f)) / x.alpha_d_np_per_m <= 0.005, (k, f)
+    assert {V.Z0_DELAY, V.LOSS} <= kinds

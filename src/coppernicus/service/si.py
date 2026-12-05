@@ -1241,12 +1241,15 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
         blocked=blocked, requested=names)
     doc = meshing.stamp(SI.si_summary(result, files), xsection.MESHER)
     if material_ranges:                    # Task 3.6: the 4.1 ranges (additive keys)
+        from coppernicus.engine.si import extract as engine_extract
         from coppernicus.engine.si.variants import ASSUMPTIONS as RANGE_ASSUMPTIONS
+        from coppernicus.engine.si.variants import RANGE_LEVEL_ASSUMPTION
         for c in doc["channels"]:
             if c["name"] in ranges:
                 c["material_ranges"] = ranges[c["name"]]
         if any(ranges.values()):
-            doc["assumptions"] += [a for a in RANGE_ASSUMPTIONS if a not in doc["assumptions"]]
+            level = (RANGE_LEVEL_ASSUMPTION,) if engine_extract._SECTMERGE else ()
+            doc["assumptions"] += [a for a in RANGE_ASSUMPTIONS + level if a not in doc["assumptions"]]
         doc["warnings"] += [w for w in range_warn if w not in doc["warnings"]]
     summary_path = folder / f"{stem}_si_summary.json"
     doc["summary_file"] = summary_path.resolve().as_posix()
