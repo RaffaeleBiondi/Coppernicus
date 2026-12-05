@@ -16,7 +16,8 @@ JSON, CSV, PNG and an offline HTML page.
 Contents: [what 0.6.0 does and does not](#what-060-does-and-does-not) ·
 [try it](#try-it-on-the-examples) · [workflow](#workflow) · [commands](#commands) ·
 [project keys](#project-keys) · [verdicts](#measurements-and-verdicts-d8) · [accuracy](#accuracy) ·
-[IBIS library](#the-ibis-library-and-privacy) · [known limits](#known-limits-of-06) ·
+[IBIS library](#the-ibis-library-and-privacy) · [SPICE export](#the-spice-export) ·
+[HTML report](#the-html-report) · [known limits](#known-limits-of-06) ·
 [validation](#validation) · [for maintainers](#for-maintainers).
 
 ## What 0.6.0 does and does not
@@ -470,6 +471,29 @@ A library folder is refused when a project file (`*.coppernicus.yml`) is in it o
 above it, or when it lies inside the analysed project's folder or that project's Git repository;
 inside another Git repository it is used with a warning. File names
 follow the Windows rules on every OS, so a library can move between machines.
+
+## The SPICE export
+
+`coppernicus si export PROJECT --spice channel.cir` (MCP `si_export_spice`) solves the channel as
+`si solve` does, then writes its built circuit as a plain ngspice netlist at the corner's accepted
+step (`--corner`: `nominal` for simplified models; `typ`, `min` or `max` with IBIS). The header names
+the Coppernicus version, the channel and the assumptions, and the probes' netlist vectors are
+printed and returned (for example `v(n1_u3_1)`). The netlist holds only element lines, `.tran`,
+`.options` and `.end`: never `.control`, shell commands or `.include`. Coppernicus never runs it;
+run it in your own simulator, for example `ngspice -b -r channel.raw channel.cir` (batch mode keeps
+the vectors only with `-r`). The lines are ngspice's lossless `T` lines with their DC resistance as
+separate resistors, coupled lines as modes with controlled sources, the IBIS tables as behavioural
+sources; the project's ngspice test runs these netlists against the native engine
+([Validation](#validation)).
+
+## The HTML report
+
+`si solve --html` writes one offline page per run (`<project>_si_report.html` in `--out` by
+default): the verdict, the waveforms, the Z0 profile and the sections that decide its verdict, each
+corner's accuracy, the measurements and delays, every verdict with its source, the unmodelled-loss
+estimate, the assumptions and the warnings. `si sweep --html` writes the sweep's page
+(`<project>_<channel>_si_sweep_report.html`): the items that decide it, the comparison table, an
+overlay per kind and each run's own results. See [HTML report](html-report.md#the-signal-integrity-pages).
 
 ## Known limits of 0.6
 
