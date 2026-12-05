@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Dict, List
 
 ENV_OUT = "COPPERNICUS_SI_XCHECK_OUT"
+#: Set to run the heavy checks and investigations (about 1-2 GB each; ``tools/si_xcheck.py`` sets it).
+ENV_HEAVY = "COPPERNICUS_XCHECK_HEAVY"
 ROW_KEYS = ("id", "reference", "result", "acceptance", "status")
 PASS, FAIL = "pass", "fail"
 DEVIATION = "deviation recorded"

@@ -37,7 +37,7 @@ from typing import Optional
 
 import numpy as np
 import pytest
-from xcheck_rows import DEVIATION, record, status
+from xcheck_rows import DEVIATION, ENV_HEAVY, record, status
 
 #: Ceilings of the acceptance (KiPI's own test tolerances against closed forms); fixed before the first run.
 KIPI_Z0_TOL = 0.03
@@ -199,7 +199,7 @@ def test_xcheck_x2b_extraction_vs_kipi_xsection(case):
 
 # ------------------------------------------------------------------------------ investigation (recorded)
 
-ENV_INVESTIGATE = "COPPERNICUS_XCHECK_INVESTIGATE"
+ENV_INVESTIGATE = ENV_HEAVY
 
 
 @pytest.mark.skipif(not __import__("os").environ.get(ENV_INVESTIGATE),
