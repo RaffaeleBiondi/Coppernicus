@@ -1766,6 +1766,12 @@ class SiOptions:
     # a minute (21-47 s per walk at 4 ×, against 86-604 s at 8 ×). A section that reaches the cap stops
     # there, the coupling of copper beyond it not checked: a warning per channel says how many.
     max_window_factor: float = 4.0
+    # ``merge_tolerance_pct`` (Task sectmerge): the section merge's tolerance on Z0 and on the delay per
+    # unit length, %, at least 0; the extraction's ``ExtractorSettings.merge_tolerance_pct``, default 0.1
+    # (1/5 of the 0.5 % target; not written then). Sections merge while their 2h values stay within the band
+    # = the tolerance less the relevance threshold and the 2h noise; a value at or below those two merges
+    # nothing (a warning says so), a value above 0.5 % gets a warning.
+    merge_tolerance_pct: float = 0.1
 
 
 @dataclass
@@ -2296,6 +2302,8 @@ def _si_options_in(value: Any) -> SiOptions:
             out[key] = _si_number(d[key], what, -273.15, True)
         elif key == "max_window_factor":    # a multiple of the starting window: never below it
             out[key] = _si_number(d[key], what, 1.0, False)
+        elif key == "merge_tolerance_pct":  # 0 is allowed: no merge
+            out[key] = _si_number(d[key], what, 0.0, False)
         elif key == "timestep_factor":
             x = _si_number(d[key], what, 0.0, True)
             if x > 1.0:

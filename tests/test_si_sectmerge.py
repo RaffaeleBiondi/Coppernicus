@@ -374,3 +374,80 @@ def test_the_cut_extraction_takes_the_line_scoped_values_and_keeps_the_matrix_es
         assert abs(on.z_line_ohm / off.z_line_ohm - 1.0) * 100 <= on.estimate_pct + off.estimate_pct
         back = X.CutExtraction.from_json(on.to_json())
         assert back.matrix_estimate_pct == on.matrix_estimate_pct
+
+
+# ---- the merge tolerance option -------------------------------------------------------------------------
+
+
+def test_the_merge_tolerance_option_round_trips_and_is_omitted_at_its_default(tmp_path):
+    """si.options.merge_tolerance_pct: default the extractor's MERGE_TOL_PCT (not written then); any number
+    from 0 read back, written when set; below 0, not a number or true/false refused; the service passes it to
+    the extractor."""
+    from coppernicus.project import Project, SiOptions, SiProject
+    from coppernicus.service import si as S
+    assert SiOptions().merge_tolerance_pct == X.MERGE_TOL_PCT
+    assert "si" not in Project(si=SiProject(options=SiOptions(merge_tolerance_pct=X.MERGE_TOL_PCT))).to_dict()
+    for tol in (0, 0.05, 0.25, 1):
+        proj = Project(board="b.kicad_pcb", si=SiProject(options=SiOptions(merge_tolerance_pct=float(tol))))
+        path = tmp_path / f"p{tol}.coppernicus.yml"
+        proj.save(path)
+        back = Project.load(path)
+        assert back.si.options.merge_tolerance_pct == tol
+        assert back.to_dict()["si"]["options"] == {"merge_tolerance_pct": tol}
+        assert S._settings(back).merge_tolerance_pct == tol
+    for bad in (-0.1, "wide", True):
+        path = tmp_path / "bad.coppernicus.yml"
+        path.write_text(f"board: b.kicad_pcb\nsi:\n  options:\n    merge_tolerance_pct: {bad!r}\n")
+        with pytest.raises(ValueError, match="merge_tolerance_pct"):
+            Project.load(path)
+
+
+# ---- the quick level -------------------------------------------------------------------------------------
+
+
+def test_the_quick_level_is_one_2h_solve_flagged_and_cached_apart(tmp_path):
+    """ExtractorSettings.quick: every cut one 2h solve (one mesh level, no skin factor), its estimate the
+    stated bound QUICK_BOUND_PCT, flagged quick; never served from or into the full-accuracy entries; its Z
+    within the bound of the full extraction's (the microstrip, the neighbour board)."""
+    for make, window in ((syn.microstrip_board, None), (syn.neighbour_board, 0.7)):
+        cache = X.ExtractionCache(tmp_path / make.__name__)
+        full = _channel(make(), cache, window_mm=window)
+        quick = _channel(make(), cache, window_mm=window, settings=X.ExtractorSettings(quick=True))
+        assert quick.counts["cut_hits"] == 0 and quick.counts["solves"] == quick.counts["distinct_cuts"]
+        again = _channel(make(), cache, window_mm=window)
+        assert again.counts["solves"] == 0
+        for e in quick.cuts.values():
+            assert e.quick and len(e.mesh_nodes) == 1 and e.skin is None
+            assert e.estimate_pct == X.QUICK_BOUND_PCT and not e.within_target
+        for k, e in quick.cuts.items():
+            f = full.cuts.get(k)
+            if f is not None and f.z_line_ohm and e.z_line_ohm:
+                assert 100 * abs(e.z_line_ohm / f.z_line_ohm - 1.0) <= X.QUICK_BOUND_PCT
+        assert all(not e.quick for e in full.cuts.values())
+
+
+def test_quick_in_the_service_flags_every_section_and_warns_once_per_channel(tmp_path, monkeypatch):
+    """si_extract(quick=True): the document says quick, every section entry is flagged, one quick warning
+    per channel; without quick no "quick" key (the document as before)."""
+    from pathlib import Path
+
+    from coppernicus.engine.si.extract import QUICK_TEXT
+    from coppernicus.service import si as S
+    monkeypatch.setenv(X.CACHE_ENV, str(tmp_path / "cache"))
+    project = Path(__file__).resolve().parents[1] / "examples" / "si" / "si-line.coppernicus.yml"
+    doc = S.si_extract(project, out_dir=tmp_path / "q", quick=True, material_ranges=False)
+    plain = S.si_extract(project, out_dir=tmp_path / "p", material_ranges=False)
+    assert doc["quick"] is True and "quick" not in plain
+    segs = [s for c in doc["channels"] for leg in c["legs"] for s in leg["segments"]]
+    assert segs and all(s["quick"] is True for s in segs)
+    assert not any("quick" in s for c in plain["channels"] for leg in c["legs"] for s in leg["segments"])
+    for c in doc["channels"]:
+        assert sum(1 for w in c["warnings"] if QUICK_TEXT in w) == 1
+
+
+def test_the_quick_flag_on_the_command_line():
+    from coppernicus import cli
+    ap = cli.build_parser()
+    for cmd in ("extract", "solve", "sweep"):
+        assert ap.parse_args(["si", cmd, "p.coppernicus.yml", "--quick"]).quick is True
+        assert ap.parse_args(["si", cmd, "p.coppernicus.yml"]).quick is False

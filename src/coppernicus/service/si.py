@@ -750,11 +750,13 @@ def _routes(plan: _Plan, graphs: Dict[str, NetGraph], driver_net: str, net_of) -
 
 # ---------------------------------------------------------------------- inputs of the extraction
 
-def _settings(project: Project) -> ExtractorSettings:
+def _settings(project: Project, quick: bool = False) -> ExtractorSettings:
+    """The extractor's settings from the project; ``quick``: the quick level (Task sectmerge, opt-in)."""
     o, k = project.si.options, project.si.materials.copper.etch_top_width_reduction_mm_per_mm
-    return ExtractorSettings(etch_top_width_reduction_mm_per_mm=float(k or 0.0),
+    return ExtractorSettings(etch_top_width_reduction_mm_per_mm=float(k or 0.0), quick=bool(quick),
                              control=ErrorControl(target_error_pct=float(o.extraction_error_pct)),
-                             max_window_factor=float(o.max_window_factor))
+                             max_window_factor=float(o.max_window_factor),
+                             merge_tolerance_pct=float(o.merge_tolerance_pct))
 
 
 def _stackup(board, project: Project, name: str) -> SiStackup:
@@ -1045,6 +1047,8 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
     merged = _merge_warning(counts, settings)
     if merged:
         warnings.append(merged)
+    if settings.quick:
+        warnings.append(_quick_warning(sum(len(leg.segments) for leg in legs)))
     return SiChannelResult(
         name=plan.name, nets=list(plan.nets), driver=plan.driver, receivers=list(plan.receivers),
         series_parts=list(plan.parts), reference_nets=plan.references, legs=legs, routes=list(plan.routes),
@@ -1058,6 +1062,28 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
 MERGE_COUNTS = ("d_rel_situations", "d_rel_solves", "pieces_before_pruning", "pieces_uniform_within_d_rel",
                 "pieces_joined", "pieces_after_pruning", "coarse_solves", "merge_groups", "pieces_merged",
                 "pieces_after_merging")
+
+
+def _quick_warning(n_segments: int) -> str:
+    """The channel's one warning for the quick level (Task sectmerge, opt-in)."""
+    from coppernicus.engine.si.extract import QUICK_TEXT
+    return (f"{QUICK_TEXT}: every one of the channel's {n_segments} sections (each flagged quick in the "
+            "document); its results are kept apart from full-accuracy ones in the cache; run without quick "
+            "for the extraction's error control")
+
+
+def _flag_quick(doc: Any) -> None:
+    """Mark every section entry of ``doc`` (a dict in a "segments" list with a "z_ohm") quick, in place."""
+    if isinstance(doc, dict):
+        for k, v in doc.items():
+            if k == "segments" and isinstance(v, list):
+                for seg in v:
+                    if isinstance(seg, dict) and "z_ohm" in seg:
+                        seg["quick"] = True
+            _flag_quick(v)
+    elif isinstance(doc, list):
+        for v in doc:
+            _flag_quick(v)
 
 
 def _merge_warning(counts, settings: ExtractorSettings) -> str:
@@ -1149,7 +1175,8 @@ def _material_ranges(raw: Sequence[Any], stackup: SiStackup, project: Project, t
 def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=None,
                workers: Optional[int] = None, progress: Progress = None, cancelled: Cancel = None,
                said: Said = None, session: Optional[Session] = None,
-               t_r_s: Optional[float] = None, material_ranges: bool = True) -> Dict[str, Any]:
+               t_r_s: Optional[float] = None, material_ranges: bool = True,
+               quick: bool = False) -> Dict[str, Any]:
     """The line constants of the project's SI channels (every one, or ``channels``), as
     ``coppernicus si extract --json`` prints: ``<project>_si_summary.json`` with, per channel,
     ``<project>_<channel>_si.csv`` and ``<project>_<channel>_si_z0.png``, written into ``out_dir``
@@ -1163,11 +1190,14 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     extractor's electrically-short rule (M2 gives the driver's; None in M1). ``material_ranges`` (Task 3.6,
     carrying Task 4.1 into the document): each channel's ``material_ranges``, the effect of every cited
     default over its typical range (each re-extracting the cuts that carry it at both ends, through the
-    cache: up to two more solves per such cut on a first run), with ``engine.si.variants.ASSUMPTIONS``."""
+    cache: up to two more solves per such cut on a first run), with ``engine.si.variants.ASSUMPTIONS``.
+    ``quick`` (opt-in, Task sectmerge): the quick level (``engine.si.extract.QUICK_BOUND_PCT``: one 2h
+    solve per cut, no extrapolation, no box check, no skin factor), each section flagged ``quick``, one
+    warning per channel, cached apart from full-accuracy results."""
     t0 = time.perf_counter()
     session = session or Session()
     path, proj, board, names, plans, blocked, load_warn = _load(project, channels, session)
-    stackup, settings = _stackup(board, proj, path.name), _settings(proj)
+    stackup, settings = _stackup(board, proj, path.name), _settings(proj, quick)
     n, policy = _workers(workers)
     window_mm = proj.si.options.window_mm
     folder = _out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
@@ -1240,6 +1270,9 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                             "writes", "write_errors", "window_capped_sections") + MERGE_COUNTS}},
         blocked=blocked, requested=names)
     doc = meshing.stamp(SI.si_summary(result, files), xsection.MESHER)
+    if quick:                                  # Task sectmerge: the quick level, flagged section by section
+        doc["quick"] = True
+        _flag_quick(doc["channels"])
     if material_ranges:                    # Task 3.6: the 4.1 ranges (additive keys)
         from coppernicus.engine.si import extract as engine_extract
         from coppernicus.engine.si.variants import ASSUMPTIONS as RANGE_ASSUMPTIONS
@@ -1789,7 +1822,7 @@ def _run(r: _Ready, confirm_large: bool, progress: Progress, cancelled: Cancel, 
 def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=None, *,
              confirm_large: bool = False, progress: Progress = None, cancelled: Cancel = None, out_dir=None,
              workers: Optional[int] = None, said: Said = None,
-             session: Optional[Session] = None) -> Dict[str, Any]:
+             session: Optional[Session] = None, quick: bool = False) -> Dict[str, Any]:
     """The transient of the project's SI channels (``channel``: a name, several, or None for every
     one), as ``coppernicus si solve --json`` prints it (spec A5, Task 2.6): each channel extracted (the
     1.5 cache), its discontinuities and unmodelled loss estimated, built, and solved at an accepted step
@@ -1807,16 +1840,20 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
     before its extraction (``stage`` "extraction") and its transient estimate once it is built (``stage``
     "transient"); ``progress(text)`` hears each stage and the transient's whole percents, ``cancelled()``
     is asked between the stages, between legs, inside each leg's extraction (its walks, cut batches and
-    solves) and inside the runs: a cancel is the call's ``cancelled`` error, never a blocked channel."""
+    solves) and inside the runs: a cancel is the call's ``cancelled`` error, never a blocked channel.
+    ``quick`` (opt-in, Task sectmerge): the quick level (``engine.si.extract.QUICK_BOUND_PCT``: one 2h
+    solve per cut, no extrapolation, no box check, no skin factor), each section flagged ``quick``, one
+    warning per channel, cached apart from full-accuracy results."""
     t0 = time.perf_counter()
     if sweep is not None:                  # Task 3.6: the sweeps of D9 (coppernicus.service.si_sweep)
         from coppernicus.service.si_sweep import sweep_si
         return sweep_si(project, channel, sweep, confirm_large=confirm_large, progress=progress,
-                        cancelled=cancelled, out_dir=out_dir, workers=workers, said=said, session=session)
+                        cancelled=cancelled, out_dir=out_dir, workers=workers, said=said, session=session,
+                        quick=quick)
     session = session or Session()
     names_in = [channel] if isinstance(channel, str) else (list(channel) if channel else None)
     path, proj, board, names, plans, blocked, load_warn = _load(project, names_in, session)
-    stackup, settings = _stackup(board, proj, path.name), _settings(proj)
+    stackup, settings = _stackup(board, proj, path.name), _settings(proj, quick)
     n, _ = _workers(workers)
     window_mm = proj.si.options.window_mm
     folder = _out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
@@ -1880,6 +1917,9 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
         stats={"total_s": time.perf_counter() - t0, "channels": len(solved)},
         project=path.name)
     doc["board"] = proj.board_path().name
+    if quick:                                  # Task sectmerge: the quick level, flagged section by section
+        doc["quick"] = True
+        _flag_quick(doc.get("channels"))
     doc = meshing.stamp(doc, xsection.MESHER)
     summary_path = folder / f"{stem}_si_solve.json"
     doc["summary_file"] = summary_path.resolve().as_posix()
