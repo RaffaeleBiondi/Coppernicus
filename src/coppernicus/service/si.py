@@ -810,12 +810,14 @@ def _none_left(path: Path, entries: Sequence[Dict[str, Any]], verb: str = "extra
                         " Also: ".join(own.get(c, HINTS[c]) for c in PRIORITY if c in codes))
 
 
-def _load(project_path, channels: Optional[Sequence[str]], session: Session, *, one: bool = False):
+def _load(project_path, channels: Optional[Sequence[str]], session: Session, *, one: bool = False,
+          verb: str = "export"):
     """The project, its board, the channels asked for (every one when None, in order), the plans
     of those that can be extracted, the blocked ones (:func:`_blocked`) and the project loader's
     warnings (Project.load's Python warnings are kept for the document, never issued: Step D); when
     every channel is blocked, one ServiceError names every blocker of every channel. ``one``: exactly
-    one channel is wanted; none named on a project of several is refused before any is planned."""
+    one channel is wanted (``verb`` what it is wanted for, in the refusal); none named on a project of
+    several is refused before any is planned."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProjectWarning)
         path, project, _, entry = session._open_project(project_path)
@@ -828,7 +830,7 @@ def _load(project_path, channels: Optional[Sequence[str]], session: Session, *, 
                            "channels: and confirm it")
     names = list(dict.fromkeys(str(n) for n in channels)) if channels else known
     if one and len(names) != 1:
-        raise ServiceError(E.INVALID_INPUT, f"{path.name}: name the channel to export (its channels: "
+        raise ServiceError(E.INVALID_INPUT, f"{path.name}: name the channel to {verb} (its channels: "
                            f"{', '.join(known)})", "give channel (--channel NAME)")
     unknown = [n for n in names if n not in known]
     if unknown:

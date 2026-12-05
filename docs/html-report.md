@@ -200,9 +200,10 @@ accuracy, the measurements per probe and edge, the delays pad to pad, every verd
 source, the estimate of the loss the transient leaves out, the assumptions and the warnings.
 
 `coppernicus si sweep PROJECT --html [PATH]` writes the sweep's page (default
-`<out>/<project>_<channel>_si_sweep_report.html`): the verdict and the items that decide it, a
-table comparing the runs, one overlay plot per kind swept, each run's own results, and how the
-accepted time step was reused across the runs (rule D).
+`<out>/<project>_<channel>_si_sweep_report.html`): the verdict and the items that decide it (each
+with its run, corner and edge), the estimate (the extractions, then the transients expected and
+worst case), the runs not run and why, a table comparing the runs, one overlay plot per kind swept,
+each run's own results, and how the accepted time step was reused across the runs (rule D).
 
 The plots are embedded in the file, which holds everything as the other pages do. The desktop
 app has no SI pages before 0.6.x, and the MCP SI tools write the PNG and CSV files but no page.

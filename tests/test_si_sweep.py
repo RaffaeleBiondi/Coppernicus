@@ -4,12 +4,15 @@ stackup variants) and, part 2, the IBIS kinds (the corners every IBIS run is sol
 buffers: named, or a [Model Selector]'s entries), one kind at a time around the nominal (Q1 a), each IBIS
 run over its corners, the extraction done once for the kinds
 that change no geometry, each stackup variant re-extracted through the content-addressed cache with its
-hits reported, rule D across runs, the estimate as the sum of the runs, a cancel between runs, a failing
-run kept as its error; the document, the CSVs, the overlays and the HTML section. And the 4.1 material
+hits reported, rule D across runs, the estimate in two parts (the extractions before any, the transients
+expected and worst case once built; each run gated as si solve gates a channel), a cancel between runs
+keeping the finished runs, a failing run kept as its error; the document, the CSVs, the overlays and the
+HTML section. And the 4.1 material
 ranges in the ``si extract`` document. Synthetic boards only.
 
 Gates (brief 3.6): the series-R plateau (the lattice identity to 1e-9, from the built circuit's own
-elements), the cut solves of a non-geometry sweep (solves = one run's, hits = (n - 1) x cuts), the stackup
+elements), the cut solves of a non-geometry sweep (solves = one run's; each later run reuses the
+nominal's cuts, none looked up: Step E review W M5), the stackup
 sweep's hits per variant, the C-load sweep's rise time (sign only), and the corner sweep's ordering from
 ``ibis_truth`` (ordering only; the synthetic IBIS file imported into a temporary COPPERNICUS_IBIS_LIBRARY,
 never the user's)."""
@@ -26,6 +29,7 @@ import pytest
 from shapely.geometry import box
 from test_si_ibis_production import DRV8, DRV12, IBS_SRC, PKG_SRC, TRUTH, file_ramp_t_r, it, model_entry
 from test_si_service import (
+    DOC_REL,
     R_OUT_OHM,
     SWING_V,
     T0_S,
@@ -129,7 +133,7 @@ def test_the_series_r_sweep_launches_the_lattice_plateau(tmp_path, monkeypatch):
         (r_b,) = [x.r_ohm for x in pieces("SIG_B", "rdc")]
         (part,) = [m for m in built.lumped if m.kind == "part"]
         big_r = el[part.elements[0]].r_ohm
-        assert big_r == want_r
+        assert big_r == want_r       # exact: the run sets the part's value as the sweep gives it (copied)
         z0, r_out = line.z0_ohm, r.channel.driver.simple.r_out_ohm
         assert r_out == R_OUT_OHM
         expected = SWING_V * (z0 + r_b) / (r_out + r_a + big_r + r_b + z0)
@@ -188,8 +192,11 @@ def test_a_non_geometry_sweep_solves_each_cut_once(tmp_path, monkeypatch):
     assert len(solved) == one_run                                  # the cut solves of one run
     cuts = runs[0]["counts"]["distinct_cuts"]
     assert cuts > 0 and runs[0]["counts"]["solves"] == single["channels"][0]["extraction"]["counts"]["solves"]
-    assert all(r["counts"]["solves"] == 0 and r["extraction_from"] == "nominal" for r in runs[1:])
-    assert sum(r["counts"]["cut_hits"] for r in runs[1:]) == (len(runs) - 1) * cuts
+    for r in runs[1:]:              # reuse reported as reuse: no cut looked up (Step E review W M5)
+        c = r["counts"]
+        assert r["extraction_from"] == "nominal" and c["solves"] == 0 and c["cut_hits"] == 0, r["label"]
+        assert c["memory_hits"] == c["disk_hits"] == c["misses"] == 0 and c["reused_cuts"] == cuts, r["label"]
+    assert runs[0]["counts"]["reused_cuts"] == 0
 
 
 # ---------------------------------------------------------------------- gate: stackup variants (E4 M4)
@@ -328,16 +335,40 @@ def test_a_run_s_channel_document_states_its_own_extraction_and_resistance(sweep
     assert part["nominal_resistance_ohm"] == pytest.approx(33.0, rel=1e-9)
 
 
-def test_the_estimate_is_the_sum_of_the_runs(sweep_doc):
-    """Brief 3.6: the estimate is the sum of the runs: each run's steps, memory and time, and the total."""
+def test_the_estimate_gives_the_extractions_and_the_expected_and_worst_case_transients(sweep_doc):
+    """Step E review W I1: the estimate in two parts. The extractions (before any: the nominal's own, the
+    later runs reusing it) and, per run, its first pair, its expected steps (rule D: the first run's own
+    acceptance, each later run one run per corner at the first run's start step) and its worst case (it
+    repeats its acceptance), the totals of both (sums, exact integers), the largest run's memory, and no
+    revised total unless the first run's acceptance halved its step. Times: document floats, each rounded
+    once to 7 significant digits (DOC_REL of itself): a sum of rounded positive times, or a rounded product
+    of a rounded per-step figure, agrees within 2 x DOC_REL."""
     est = sweep_doc["estimate"]
-    assert [e["run"] for e in est["runs"]] == [r["label"] for r in sweep_doc["runs"]]
+    rows = est["runs"]
+    assert [e["run"] for e in rows] == [r["label"] for r in sweep_doc["runs"]]
     total = est["total"]
-    assert total["steps"] == sum(e["steps"] for e in est["runs"])
-    assert total["time_s"] == pytest.approx(math.fsum(e["time_s"] for e in est["runs"]), rel=1e-6, abs=0.0)
-    assert total["memory_bytes"] == max(e["memory_bytes"] for e in est["runs"])
-    assert total["exceeds_steps"] is False and total["exceeds_memory"] is False
-    assert "4 run(s)" in est["text"]
+    for key in ("expected", "worst_case"):
+        assert total[key]["steps"] == sum(e[key]["steps"] for e in rows)
+        assert total[key]["time_s"] == pytest.approx(math.fsum(e[key]["time_s"] for e in rows),
+                                                     rel=2 * DOC_REL, abs=0.0)
+    first, later = rows[0], rows[1:]
+    assert first["repeats_acceptance"] and first["expected"]["steps"] == first["worst_case"]["steps"]
+    for e in later:
+        assert not e["repeats_acceptance"] and e["expected"]["steps"] < e["worst_case"]["steps"], e["run"]
+        assert e["expected"]["steps"] == e["corner_count"] * math.ceil(e["stop_s"] / first["start_step_s"]
+                                                                        - 1e-9), e["run"]
+        assert e["worst_case"]["time_s"] == pytest.approx(e["worst_case"]["steps"] * e["time_per_step_s"],
+                                                          rel=2 * DOC_REL, abs=0.0)
+    assert total["memory_bytes"] == max(e["memory_bytes"] for e in rows)
+    assert total["runs_over_budget"] == []
+    assert "4 run(s)" in est["text"] and "expected" in est["text"] and "worst case" in est["text"]
+    ext = est["extraction"]
+    assert [r["run"] for r in ext["runs"]] == [r["label"] for r in sweep_doc["runs"]]
+    assert ext["runs"][0]["cuts_to_solve"] == ext["total"]["cuts_to_solve"] > 0      # a cold cache
+    assert all(r["extraction_from"] == "nominal" for r in ext["runs"][1:])
+    assert "before any run" in ext["text"] and "at most" in ext["text"]
+    halved = sweep_doc["rule_d"]["halvings"] > 0
+    assert (est["revised"] is not None) == halved
 
 
 def test_rule_d_reuses_the_first_run_s_step_and_says_so(sweep_doc):
@@ -383,31 +414,133 @@ def test_the_sweep_writes_its_comparison_waves_and_overlays(sweep_doc):
 
 # ---------------------------------------------------------------------- estimate, cancel, errors
 
-def test_a_sweep_over_the_run_budget_needs_confirm_large(tmp_path, monkeypatch):
-    """Brief 3.6 risks and review S I2: the sweep's steps (the sum of its runs) beyond the run budget are
-    refused before any transient runs (solve_too_large, the hint names confirm_large) even when each run
-    alone fits; confirm_large lifts it."""
+def _single_first_pair(path):
+    """The nominal channel's first pair as si solve sizes it (grid steps)."""
+    return _solve(path)["estimate"]["channels"][0]["transient"]["steps"]
+
+
+def test_runs_that_each_fit_the_run_budget_run_whatever_their_sum(tmp_path, monkeypatch):
+    """Step E review W I1: the sweep gates each run as si solve gates a channel (its first pair against
+    the one-run budget), never the sum of its runs: four runs that each fit run without confirm_large
+    even though their steps in all exceed the budget; the totals say so, ungated."""
     from coppernicus.engine.si import solve as so
     path = _r_project(tmp_path)
-    one = _solve(path)["estimate"]["channels"][0]["transient"]["steps"]
+    one = _single_first_pair(path)
     monkeypatch.setattr(so, "DEFAULT_MAX_STEPS", one + 1)
+    doc = _solve(path, sweep=True)
+    total = doc["estimate"]["total"]
+    assert len(doc["runs"]) == 4 and all("channel" in r for r in doc["runs"])
+    assert total["max_steps"] == one + 1 and total["runs_over_budget"] == []
+    assert total["worst_case"]["steps"] > total["expected"]["steps"] > one + 1        # the sum is over it
+
+
+def test_a_run_over_the_run_budget_is_refused_before_any_transient(tmp_path, monkeypatch):
+    """Step E review W I1: a run whose first pair exceeds the one-run budget is refused as soon as it is
+    built, before any transient runs (solve_too_large; the message names the run, the hint confirm_large);
+    confirm_large lifts it and the estimate lists the runs over the budget."""
+    from coppernicus.engine.si import solve as so
+    path = _r_project(tmp_path)
+    one = _single_first_pair(path)
+    monkeypatch.setattr(so, "DEFAULT_MAX_STEPS", one - 1)
+    ran = []
+    real = service._run
+    monkeypatch.setattr(service, "_run", lambda *a, **k: (ran.append(1), real(*a, **k))[1])
     with pytest.raises(ServiceError) as e:
         _solve(path, sweep=True)
-    assert e.value.code == "solve_too_large" and "sweep" in e.value.message
-    assert "confirm_large" in e.value.hint
+    assert e.value.code == "solve_too_large" and "run nominal" in e.value.message
+    assert "before any transient" in e.value.message and "confirm_large" in e.value.hint
+    assert ran == []
     doc = _solve(path, sweep=True, confirm_large=True)
-    assert doc["estimate"]["total"]["exceeds_steps"] is True
     assert all("channel" in r for r in doc["runs"])
+    assert doc["estimate"]["total"]["runs_over_budget"] == [r["label"] for r in doc["runs"]]
 
 
-def test_a_cancel_between_runs_stops_the_sweep(tmp_path):
-    """Brief 3.6: the sweep is cancelled between runs (the call's cancelled error)."""
+def test_the_extraction_estimate_is_said_before_any_extraction(tmp_path, monkeypatch):
+    """Step E review W I1 and M2: ``said`` hears the sweep's extraction estimate before any cut is solved
+    (the nominal and each stackup variant, each its own cuts to solve on a cold cache), then the
+    transients' once every run is built, before any transient, and a revised total only once the first
+    run's acceptance halved its step; no run's own estimate (one line per part of the sweep's)."""
+    from coppernicus.engine.si import extract as X
+    events = []
+    real_cut, real_run = X._cut_result, service._run
+    monkeypatch.setattr(X, "_cut_result", lambda *a, **k: (events.append("cut"), real_cut(*a, **k))[1])
+    monkeypatch.setattr(service, "_run", lambda *a, **k: (events.append("run"), real_run(*a, **k))[1])
+    path = _project(tmp_path, [_line_channel()],
+                    extra={"si": {"channels": [_line_channel()], "stackup_variants": VARIANTS[:2]}})
+    said = []
+
+    def hear(name, est):
+        events.append(est["stage"])
+        said.append(est)
+    doc = _solve(path, sweep=["stackup_variants"], said=hear, workers=1)
+    stages = [e for e in events if e not in ("cut", "run")]
+    revised = doc["estimate"]["revised"]
+    assert stages == ["sweep_extraction", "sweep"] + (["sweep_revised"] if revised else [])
+    assert (revised is not None) == (doc["rule_d"]["halvings"] > 0)
+    if revised:                                     # heard once the first run is solved, before the next
+        first = events.index("run")
+        assert first < events.index("sweep_revised") < events.index("run", first + 1)
+    assert events[0] == "sweep_extraction" and "cut" in events
+    assert events.index("sweep") > max(i for i, e in enumerate(events) if e == "cut")
+    assert events.index("sweep") < events.index("run")
+    ext = said[0]["extraction"]
+    assert [r["run"] for r in ext["runs"]] == ["nominal", "variant thin", "variant low_k"]
+    assert all(r["cuts_to_solve"] > 0 for r in ext["runs"])
+    assert ext["total"]["cuts_to_solve"] == sum(r["cuts_to_solve"] for r in ext["runs"])
+    assert doc["estimate"]["extraction"] == ext
+
+
+def test_the_revised_total_counts_the_halved_step():
+    """Step E review W I1: once the first run's acceptance halved its step, the expected total again:
+    the first run's acceptance as run and its later corners at the accepted step, each later run at the
+    accepted step (one run per corner), a run that repeats its acceptance at its own figure (exact
+    integers); none when the step was not halved."""
+    from types import SimpleNamespace as NS
+
+    from coppernicus.service import si_sweep as sw
+    rows = [{"run": "nominal", "stop_s": 10e-9, "corner_count": 3, "repeats_acceptance": True,
+             "expected": {"steps": 9000}, "time_per_step_s": 1e-6},
+            {"run": "a", "stop_s": 10e-9, "corner_count": 3, "repeats_acceptance": False,
+             "expected": {"steps": 3000}, "time_per_step_s": 1e-6},
+            {"run": "b", "stop_s": 10e-9, "corner_count": 3, "repeats_acceptance": True,
+             "expected": {"steps": 7000}, "time_per_step_s": 1e-6},
+            {"run": "c", "error": "solve_failed"}]
+    estimate = {"runs": rows, "total": {"expected": {"steps": 19000}}}
+    done = [NS(ready=NS(start=NS(h0_s=10e-12)))]
+    halved = NS(step_s=5e-12, halvings=1, estimate=NS(steps=6000))
+    r = sw._revised(estimate, done, halved, "CH")
+    assert r["expected"]["steps"] == (6000 + 2 * 2000) + 3 * 2000 + 7000
+    assert r["accepted_step_s"] == 5e-12 and r["halvings"] == 1             # copied, exact
+    assert "halved the step 1 time(s)" in r["text"] and "was 19000" in r["text"]
+    assert sw._revised(estimate, done, NS(step_s=10e-12, halvings=0, estimate=NS(steps=2000)), "CH") is None
+
+
+def test_a_cancel_between_runs_keeps_the_finished_runs(tmp_path):
+    """Step E review W M9 (a multi-run call never loses finished runs): a cancel between runs writes the
+    finished runs' document with the cancel stated, each run not solved a cancelled error, the sweep's
+    verdict error (exit 2)."""
+    heard = []
+    doc = _solve(_r_project(tmp_path), sweep=True, progress=heard.append,
+                 cancelled=lambda: any("run 2 of 4" in m for m in heard))
+    runs = doc["runs"]
+    assert doc["verdict"] == "error" and cli._exit_for_si(doc) == 2
+    assert doc["cancelled"]["finished_count"] == 1 and doc["cancelled"]["run_count"] == 4
+    assert "cancelled after 1 of 4" in doc["verdict_note"].lower()
+    assert "channel" in runs[0] and runs[0]["verdict"] != "error"
+    assert [r["error"]["code"] for r in runs[1:]] == ["cancelled"] * 3
+    assert [x["run"] for x in doc["errors"]] == [r["label"] for r in runs[1:]]
+    assert Path(doc["files"]["waveform_csv"]).is_file() and Path(doc["summary_file"]).is_file()
+    assert any("transient" in m for m in heard)
+
+
+def test_a_cancel_before_the_first_run_is_solved_is_the_call_s_cancelled(tmp_path):
+    """Nothing finished, nothing to keep: a cancel before the first run is solved (here while it is
+    prepared) is the call's cancelled error, as si solve's."""
     heard = []
     with pytest.raises(ServiceError) as e:
         _solve(_r_project(tmp_path), sweep=True, progress=heard.append,
-               cancelled=lambda: any("run 2 of 4" in m for m in heard))
+               cancelled=lambda: any("run 1 of 4" in m for m in heard))
     assert e.value.code == "cancelled"
-    assert any("run 1 of 4" in m for m in heard) and any("transient" in m for m in heard)
 
 
 def test_a_failing_run_is_its_error_and_the_finished_runs_are_kept(tmp_path, monkeypatch):
@@ -455,11 +588,17 @@ def test_a_sweep_the_channel_does_not_define_is_refused(tmp_path, sweep, channel
     assert e.value.code == "invalid_input" and words in e.value.message + e.value.hint, e.value.message
 
 
-def test_a_sweep_takes_one_channel(tmp_path):
+def test_a_sweep_takes_one_channel(tmp_path, monkeypatch):
+    """A sweep runs one channel: none named on a project of several is refused before any channel is
+    planned (Step E review W M7: no net graph built for the refusal)."""
     path = _project(tmp_path, [_r_channel("A"), _r_channel("B")], board=_r_board)
+    planned = []
+    real = service._plan
+    monkeypatch.setattr(service, "_plan", lambda *a, **k: (planned.append(1), real(*a, **k))[1])
     with pytest.raises(ServiceError) as e:
         _solve(path, sweep=True)
     assert e.value.code == "invalid_input" and "--channel" in e.value.hint
+    assert "name the channel to sweep" in e.value.message and planned == []
     doc = _solve(path, channel="B", sweep=["series_r_ohm"])
     assert doc["channel"] == "B" and len(doc["runs"]) == 4
 
@@ -481,14 +620,19 @@ def test_the_cli_runs_the_sweep_with_its_report_and_verdict_table(tmp_path, caps
     with open(tmp_path / "v.csv", encoding="utf-8") as f:
         table = list(csv.DictReader(f))
     assert {r["run"] for r in table} == {"nominal", "R1 = 22 ohm"}
-    assert any(r["verdict"] == "fail" and r["item"] == "delay_max_s" for r in table) or any(
-        r["verdict"] == "fail" for r in table)
+    assert any(r["verdict"] == "fail" and r["item"] == "delay_50_s" for r in table)      # delay_max_s's
     page = (tmp_path / "r.html").read_text(encoding="utf-8")
     assert "R1 = 22 ohm" in page and "data:image/png;base64," in page and "Comparison" in page
     assert doc["report_file"].endswith("r.html") and doc["csv_file"].endswith("v.csv")
+    assert "corner nominal, edge 0 (rising)" in page                       # Step E review W M3
     code = cli.main(["si", "sweep", str(path), "--out", str(out)])
     text = capsys.readouterr().out
     assert code == 1 and "SI sweep" in text and "c_load = 3e-12 F" in text and "Summary:" in text
+    fails = [x for x in text.splitlines() if x.lstrip().startswith("FAIL ")]
+    assert fails and all(", corner nominal, edge " in x and "(rising)" in x for x in fails)      # M3
+    estimates = [x for x in text.splitlines() if x.startswith("Estimate")]                    # M2: once each
+    assert len(estimates) == 2 + ("Estimate revised" in text), estimates
+    assert "its extractions before any run" in estimates[0] and "its transients" in estimates[1]
     assert cli.main(["si", "sweep", str(path), "--html", str(tmp_path / "r.txt")]) == 2
 
 
@@ -641,8 +785,8 @@ def test_a_variant_needing_a_smaller_step_searches_once_and_its_corners_reuse_it
     assert any("rule D" in w and "below" in w for w in first["warnings"])
     for c in ("typ", "min"):
         assert corners[c]["reused"] is True, c
-        assert corners[c]["step_s"] == pytest.approx(first["step_s"], rel=EXACT), c
-    assert all(nominal["channel"]["corners"][c]["step_s"] == pytest.approx(h_first, rel=EXACT)
+        assert corners[c]["step_s"] == pytest.approx(first["step_s"], rel=EXACT, abs=0.0), c
+    assert all(nominal["channel"]["corners"][c]["step_s"] == pytest.approx(h_first, rel=EXACT, abs=0.0)
                for c in it.CORNERS)
     (row,) = [r for r in doc["estimate"]["runs"] if r["run"] == "variant low_k"]
     assert row["repeats_acceptance"] is True and row["start_step_s"] < h_first
@@ -693,7 +837,7 @@ def test_the_part_1_kinds_change_an_ibis_channel_and_solve_its_cuts_once(ibis, t
     for label in ("R1 = 5 ohm", "c_load = 5e-12 F"):
         run = runs[label]
         assert run["extraction_from"] == "nominal" and run["counts"]["solves"] == 0
-        assert run["counts"]["cut_hits"] == cuts
+        assert run["counts"]["cut_hits"] == 0 and run["counts"]["reused_cuts"] == cuts      # W M5
         assert list(run["channel"]["corners"]) == list(it.CORNERS)
         assert all(c["reused"] for c in run["channel"]["corners"].values()), label
     (part,) = [x for x in runs["R1 = 5 ohm"]["channel"]["model"]["lumped"] if x["kind"] == "part"]
@@ -736,13 +880,21 @@ def test_a_model_selector_in_the_buffers_runs_each_of_its_entries(ibis, tmp_path
     sel = ibis["selector"]
     models = [model_entry(sha=__import__("hashlib").sha256(sel.read_bytes()).hexdigest())]
     models[0]["ibis"]["library"] = sel.name
-    doc = _solve(_ibis_project(tmp_path, {"buffers": [SELECTOR]}, models=models), sweep=["buffers"])
+    doc = _solve(_ibis_project(tmp_path, {"buffers": [SELECTOR, DRV8]}, models=models), sweep=["buffers"])
     runs = _by_label(doc)
-    labels = [f"buffer {DRV12} ({SELECTOR})", f"buffer {DRV8} ({SELECTOR})"]
-    assert list(runs) == ["nominal", *labels], list(runs)
-    for label, model in zip(labels, (DRV12, DRV8)):
-        assert runs[label]["value"] == {"buffer": model, "model_selector": SELECTOR}
-        assert runs[label]["channel"]["model"]["driver"]["buffer"] == model
+    label = f"buffer {DRV8} ({SELECTOR})"
+    assert list(runs) == ["nominal", label], list(runs)
+    assert runs[label]["value"] == {"buffer": DRV8, "model_selector": SELECTOR}
+    assert runs[label]["channel"]["model"]["driver"]["buffer"] == DRV8
+    # Step E review W M1: one run per [Model]: the nominal's own (DRV12, the selector's other entry) and
+    # DRV8 named again add no run; the document says which and why
+    assert runs["nominal"]["channel"]["model"]["driver"]["buffer"] == DRV12
+    skipped = {x["label"]: x for x in doc["skipped_runs"]}
+    assert set(skipped) == {f"buffer {DRV12} ({SELECTOR})", f"buffer {DRV8}"}
+    assert "nominal's own buffer" in skipped[f"buffer {DRV12} ({SELECTOR})"]["reason"]
+    assert f"run once, as {label}" in skipped[f"buffer {DRV8}"]["reason"]
+    assert skipped[f"buffer {DRV8}"]["kind"] == "buffers"
+    assert skipped[f"buffer {DRV8}"]["value"] == {"buffer": DRV8}
 
 
 def test_a_buffer_the_file_does_not_give_is_that_run_s_error(ibis, tmp_path):

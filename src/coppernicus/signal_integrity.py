@@ -887,12 +887,28 @@ def write_sweep_verdict_csv(doc: Dict[str, Any], path) -> Path:
     return path
 
 
+def sweep_where(x: Dict[str, Any]) -> str:
+    """Where a sweep's deciding entry is (Step E review W M3): ``corner X, edge N (rising)`` from the
+    entry's ``corner``, ``edge_index`` and ``edge`` when it has them (a waveform entry), else ""."""
+    parts = []
+    if x.get("corner"):
+        parts.append(f"corner {x['corner']}")
+    if x.get("edge_index") is not None:
+        parts.append(f"edge {x['edge_index']}" + (f" ({x['edge']})" if x.get("edge") else ""))
+    return ", ".join(parts)
+
+
 def sweep_text(doc: Dict[str, Any]) -> List[str]:
-    """The ``si sweep`` report as lines of text: the estimate, rule D, per run its verdict, step and the
-    receivers' key measurements (or its error), every item that decides the exit, the verdict, the files."""
+    """The ``si sweep`` report as lines of text: rule D, the runs not run, per run its verdict, step and
+    the receivers' key measurements (or its error), every item that decides the exit with its corner and
+    edge, the verdict, the files. The estimate is said before the runs (the CLI prints each part as the
+    service says it: Step E review W M2), not again here (as ``si solve``'s text)."""
     lines = [f"SI sweep (D9) of channel {doc['channel']}: {', '.join(doc['kinds'])}, one kind at a time "
-             "around the nominal.",
-             f"Estimate: {doc['estimate']['text']}", doc["rule_d"]["text"]]
+             "around the nominal.", doc["rule_d"]["text"]]
+    if doc.get("cancelled"):
+        lines.append(f"Cancelled: {doc['cancelled']['text']}.")
+    for x in doc.get("skipped_runs", []):
+        lines.append(f"  NOT RUN {x['label']}: {x['reason']}")
     for r in doc["runs"]:
         if "error" in r:
             e = r["error"]
@@ -900,10 +916,11 @@ def sweep_text(doc: Dict[str, Any]) -> List[str]:
             lines.append(f"    hint: {e['hint']}")
             continue
         ch = r["channel"]
-        reused = " (extraction reused)" if r["extraction_from"] else ""
+        cuts = (f"the nominal's extraction reused ({r['counts'].get('reused_cuts', 0)} cut(s), none looked "
+                "up)" if r["extraction_from"] else f"cuts solved {r['counts'].get('solves', 0)}, cache hits "
+                f"{r['counts'].get('cut_hits', 0)}")
         lines.append(f"  RUN {r['label']}: {r['verdict'].upper()} (Z0 {r['z0_verdict']}, waveforms "
-                     f"{r['waveform_verdict']}); cuts solved {r['counts'].get('solves', 0)}, hit "
-                     f"{r['counts'].get('cut_hits', 0)}{reused}")
+                     f"{r['waveform_verdict']}); {cuts}")
         for name, c in ch["corners"].items():
             a = c["accuracy"]
             lines.append(f"    corner {name}: step {_num(c['step_s'], '.4g', 1e12)} ps"
@@ -915,12 +932,11 @@ def sweep_text(doc: Dict[str, Any]) -> List[str]:
                              f"{_num(d['delay_50_s'], '.4g', 1e12)} ps, overshoot "
                              f"{_num(m.get('overshoot_v'), '.3g')} V, rise "
                              f"{_num(m.get('rise_time_s'), '.4g', 1e12)} ps")
-    for x in doc["failed"]:
-        lines.append(f"  FAIL {x['run']}: {x.get('check')} {x.get('probe', '')} {x['item']}: "
-                     f"{x.get('reason') or ''}")
-    for x in doc["not_judged"]:
-        lines.append(f"  NOT JUDGED {x['run']}: {x.get('check')} {x.get('probe', '')} {x['item']}: "
-                     f"{x.get('reason') or ''}")
+    for tag, items in (("FAIL", doc["failed"]), ("NOT JUDGED", doc["not_judged"])):
+        for x in items:
+            where = sweep_where(x)
+            lines.append(f"  {tag} {x['run']}{', ' + where if where else ''}: {x.get('check')} "
+                         f"{x.get('probe', '')} {x['item']}: {x.get('reason') or ''}")
     lines.append(f"Verdict: {doc['verdict']}. {doc['verdict_note']}")
     f = doc["files"]
     lines.append(f"Files: {f['comparison_csv']}, {f['waveform_csv']}, "

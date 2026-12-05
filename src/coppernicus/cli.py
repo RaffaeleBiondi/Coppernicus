@@ -78,10 +78,13 @@ channel (``--channel``, needed when the project has several) once per sweep valu
 the nominal channel, then each kind the project defines for it (or each ``--kind``: ``corners``,
 ``series_r_ohm``, ``buffers``, ``c_load_f``, ``stackup_variants``), one kind at a time, each run of a
 channel with an IBIS end over its corners (``corners``, the default kind of such a channel, adds no
-run: the nominal compared across its corners); its estimate is the sum of the runs (beyond
-this machine's memory or the run budget's steps it needs ``--confirm-large``). Exit codes as ``si
-solve``'s over every run (a run that failed is 2, the others kept; 3 when the channel's IBIS model
-file is not in the IBIS library: nothing is swept); it writes
+run: the nominal compared across its corners). Its estimate is printed in parts: the extractions
+before any (cuts to solve, at most), then the transients once every run is built (grid steps
+expected and worst case; a revised total when the first run halves its step); each run is checked
+as ``si solve`` checks a channel once it is built (beyond this machine's memory or the run budget's
+steps it needs ``--confirm-large``), the totals never. Exit codes as ``si solve``'s over every run
+(a run that failed is 2, the others kept; a cancel after a finished run keeps the finished runs,
+2; 3 when the channel's IBIS model file is not in the IBIS library: nothing is swept); it writes
 ``<project>_<channel>_si_sweep.json`` (the document ``--json`` prints), the comparison CSV, every run's
 waveforms and one overlay PNG per kind; ``--csv`` the verdict table with a run column, ``--html`` the
 offline report.
@@ -981,8 +984,10 @@ def _cmd_si_sweep(args) -> int:
     out_dir = Path(args.out) if args.out else Path(args.project).resolve().parent / "results"
     progress = (lambda m: print(f"    … {m}", file=stream, flush=True)) if args.verbose else None
 
-    def said(name, estimate):
-        print(f"Estimate: {estimate['text']}", file=stream, flush=True)
+    def said(name, estimate):            # each part of the sweep's estimate, once (Step E review W M2)
+        tag = {"sweep_extraction": "Estimate", "sweep": "Estimate",
+               "sweep_revised": "Estimate revised"}.get(estimate.get("stage"), "Estimate")
+        print(f"{tag}: {estimate['text']}", file=stream, flush=True)
     try:
         doc = service.solve_si(args.project, channel=args.channel, sweep=args.kind or True,
                                confirm_large=args.confirm_large, out_dir=out_dir, workers=args.workers,
@@ -1395,7 +1400,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help=MESHER_HELP)
     p.set_defaults(func=_cmd_tolerance)
 
-    p = sub.add_parser("si", help="signal integrity (0.6): propose a channel, extract its lines")
+    p = sub.add_parser("si", help="signal integrity (0.6): propose a channel, extract its lines, solve, "
+                                  "sweep and export it, manage the IBIS library")
     si = p.add_subparsers(dest="si_command")
     p.set_defaults(func=_cmd_si_usage, si_parser=p)
     _add_si_ibis_parsers(si)                     # si ibis import|list|library (3.5), inspect (3.4)
@@ -1478,8 +1484,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="also write an offline HTML report (a .html or .htm file; default path: "
                         "<out>/<project>_<channel>_si_sweep_report.html)")
     q.add_argument("--confirm-large", action="store_true",
-                   help="solve even when the sweep's estimate exceeds this machine's memory or the run "
-                        "budget's steps")
+                   help="solve even when a run's estimate (its first pair, as si solve's channel) exceeds "
+                        "this machine's memory or the run budget's steps; the sweep's totals are never "
+                        "refused")
     q.add_argument("--workers", type=int, metavar="N", help="processes for the cuts to solve")
     q.add_argument("-v", "--verbose", action="store_true", help="show each run and stage")
     q.add_argument("--json", action="store_true",

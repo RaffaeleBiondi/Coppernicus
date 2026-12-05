@@ -28,9 +28,12 @@ kind in the project's order. The values come from the project: the channel's ``s
 
 Extraction (A3). The kinds that change no geometry (series R, C load; a buffer whose shortest edge is the
 nominal's) take the nominal run's extraction, channel inputs and loss estimate as they are: no cut is
-walked or solved again, and each such run's ``counts`` reports the nominal's distinct cuts as its
-``cut_hits`` (``extraction_from: nominal``). A buffer with another edge is extracted again at its own
-t_r (the extractor's electrically-short rule takes it), through the cache: its ``counts`` are its own.
+walked, looked up or solved again, and each such run's ``counts`` says so (``extraction_from: nominal``;
+``reused_cuts``, the nominal's distinct cuts; ``solves`` and ``cut_hits`` 0: Step E review W M5). A
+buffer with another edge is extracted again at its own t_r (the extractor's electrically-short rule
+takes it), through the cache: its ``counts`` are its own. A buffer whose [Model] is the nominal's own,
+or one already run (a selector's entry also named), adds no run: the document lists it in
+``skipped_runs`` with the reason (review W M1).
 A stackup variant is extracted on its own board, stackup and settings through the content-addressed
 cache (a cut's key is its content: cuts a variant does not change are shared with the nominal and the
 other variants); its ``counts`` are its own (``engine.si.variants`` "Cache": ``solves``,
@@ -39,17 +42,27 @@ nothing (E4 M4).
 
 Rule D (A3, G0). The step accepted at the first corner of the first run is reused by every later run and
 corner, one run each (``solve.reuse_transient``); a run whose own start step is smaller than the accepted
-step, or whose ringing check fires, repeats the acceptance and says so in its warnings. Every reused
-run's timestep error is the first run's estimate at that step: the document states it (``rule_d``).
+step, or whose ringing check fires, repeats the acceptance and says so in its warnings. A reused run's
+timestep error is the first run's estimate at that step, or the run's own line-interpolation bound when
+larger (``solve.reuse_transient``): the document states it (``rule_d``).
 
-The estimate is the sum of the runs, made once every run is built and before any transient runs: the
-first run's first pair (and its later corners at h0), each later run at the reused step (its own first
-pair when its start step is smaller, so it repeats the acceptance), per run its memory and time. A run
-over this machine's memory or the run budget's steps, or the sweep's steps in all over the run budget, is
-``solve_too_large`` unless ``confirm_large`` (the sweep is the call: its total is what the user waits
-for). ``cancelled()`` is asked between the runs and inside each (``solve_si``'s points): a cancel is the
-call's ``cancelled`` error. A run that fails (cannot be built, over the run budget while it runs, an engine
-error) is that run's error; the finished runs are kept and written, and the sweep's verdict is ``error``.
+The estimate (Step E review W I1) comes in two parts, each said before what it costs. (1) Before any
+extraction: every extracting run's extraction (the nominal and each stackup variant, on its own board,
+stackup and settings: ``service.si._estimate``, its walks and cache look-ups; the other runs reuse the
+nominal's), summed: at most that many cuts to solve (cuts shared by runs are counted in each). (2) Once the
+runs are built, before any transient: per run its first pair, later corners, memory and time, and the
+totals, expected (rule D: each later run at the first run's start step, its own first pair when its start
+step is smaller) and worst case (every run repeats its acceptance; halvings add more to both). Each run is
+gated as ``si solve`` gates a channel, as soon as it is built (the nominal first): its first pair beyond
+the run budget's steps, or its memory beyond this machine's, is ``solve_too_large`` unless
+``confirm_large``; the totals are reported, never gated. When the first run's acceptance halves its step,
+a revised expected total is said and documented (``estimate.revised``). ``cancelled()`` is asked before
+and inside each extraction, between the runs and inside each (``solve_si``'s points): a cancel before the
+first run is solved is the call's ``cancelled`` error; after it, the finished runs are kept and written,
+each run not solved is a ``cancelled`` error and the sweep's verdict is ``error`` (review W M9: a
+multi-run call never loses finished runs). A run that fails (cannot be built, over the run budget while
+it runs, an engine error) is that run's error; the finished runs are kept and written, and the sweep's
+verdict is ``error``.
 """
 
 from __future__ import annotations
@@ -100,9 +113,10 @@ SWEEP_ASSUMPTIONS = (
     "whose shortest edge differs from the nominal's is extracted again at its own edge (through the "
     "cache).",
     "Series R and C load change no geometry: their runs take the nominal run's extraction, channel inputs "
-    "and loss estimate as they are (A3: no cut walked or solved again; counts.cut_hits = the nominal's "
-    "distinct cuts). A series R run replaces the part's value in the built circuit; a C load run adds a "
-    "capacitor from each receiver's pad to ground, on top of the receiver model's own input capacitance.",
+    "and loss estimate as they are (A3: no cut walked, looked up or solved again; counts.reused_cuts = the "
+    "nominal's distinct cuts, solves and cut_hits 0). A series R run replaces the part's value in the "
+    "built circuit; a C load run adds a capacitor from each receiver's pad to ground, on top of the "
+    "receiver model's own input capacitance.",
     "Stackup variants: each is extracted on the variant's board model, SI stackup and extractor settings "
     "(engine.si.variants: thicknesses re-stack the board model and rebuild the legs' graphs; the etch is "
     "the variant's extractor setting), through the content-addressed cache (identical cuts shared with the "
@@ -110,10 +124,15 @@ SWEEP_ASSUMPTIONS = (
     "Rule D (A3, G0): the step accepted at the first corner of the first run is reused by every later run "
     "and corner, one run each; a run whose own start step is smaller, or whose ringing check fires, repeats "
     "the acceptance (its corner says reused: false and its warnings say why). A reused run's timestep error "
-    "is the first run's estimate at that step.",
-    "The sweep's estimate is the sum of its runs (the first run's first pair, each later run at the reused "
-    "step, or its own first pair when it repeats the acceptance); a run over this machine's memory or the "
-    "run budget's steps, or the sum over the run budget's steps, needs confirm_large.",
+    "is the first run's estimate at that step, or the run's own line-interpolation bound when larger.",
+    "The sweep's estimate: before any extraction, the extracting runs' cuts to solve (the nominal and each "
+    "stackup variant; at most: cuts shared by runs counted in each); once built, before any transient, the "
+    "transient's grid steps expected (rule D: later runs at the first run's start step) and worst case "
+    "(every run repeats its acceptance; halvings add more). Each run is gated as si solve gates a channel "
+    "(its first pair against the run budget, its memory against this machine's), as soon as it is built: "
+    "over either needs confirm_large. The totals are reported, never gated.",
+    "Buffers: a buffer whose [Model] is the nominal's own, or one already run, adds no run (skipped_runs "
+    "says why).",
 )
 
 
@@ -134,6 +153,7 @@ class SweepRun:
     edit_inputs: Optional[Callable[[Any], Any]] = None
     edit_built: Optional[Callable[[Any], Any]] = None
     edit_channel: Optional[Callable[[SiChannel], SiChannel]] = None
+    skip: Optional[str] = None              # why the run is not run (review W M1: a buffer already run)
 
 
 @dataclass
@@ -149,6 +169,7 @@ class _Done:
     docs: Optional[Dict[str, Any]] = None
     entries: Optional[Dict[str, Any]] = None
     waves: List[SiCornerWaves] = field(default_factory=list)
+    skipped: Optional[str] = None          # not run, and why (review W M1)
 
 
 # ---------------------------------------------------------------------- the runs of each kind
@@ -260,21 +281,32 @@ def _selectors(project: Project, model: str) -> Dict[str, List[str]]:
 
 
 def _buffer_runs(project: Project, ch: SiChannel) -> List[SweepRun]:
+    """One run per [Model] (review W M1: a model named and also an entry of a named selector runs once;
+    the later one is listed as skipped, with the run that covers it). The nominal's own [Model] is known
+    once the nominal is built: :func:`_prepare_runs` skips it there."""
     d = ch.driver
     selectors = _selectors(project, d.model)
-    runs: Dict[str, SweepRun] = {}
+    first: Dict[str, SweepRun] = {}
+    out: List[SweepRun] = []
     for name in ch.sweep.buffers:
         entries = selectors.get(name)
         for model in entries or [name]:
             label = f"buffer {model}" + (f" ({name})" if entries else "")
             via = f", an entry of [Model Selector] {name}," if entries else ""
-            runs.setdefault(label, SweepRun(
-                BUFFERS, label, {"buffer": model, **({"model_selector": name} if entries else {})},
+            value = {"buffer": model, **({"model_selector": name} if entries else {})}
+            if model in first:
+                if first[model].label != label:
+                    out.append(SweepRun(BUFFERS, label, value, (), skip=f"[Model] {model} is run once, as "
+                                        f"{first[model].label}"))
+                continue
+            first[model] = SweepRun(
+                BUFFERS, label, value,
                 (f"driver buffer {model}{via} in place of {d.buffer} (si model {d.model}): its tables, "
                  "levels and edge at each corner; the extraction is the nominal run's when its shortest "
                  "edge is the nominal's, else its own at its edge (through the cache)",),
-                edit_channel=_with_buffer(model)))
-    return list(runs.values())
+                edit_channel=_with_buffer(model))
+            out.append(first[model])
+    return out
 
 
 #: The runs each kind adds to the nominal.
@@ -367,41 +399,114 @@ VARIANT_HINT = ("fix the stackup variant in the project (si.stackup_variants): n
                 "first), thicknesses in mm")
 
 
+def _variant_inputs(board, stackup, settings, plan: S._Plan, variant: V.StackupVariant):
+    """The variant's board model, SI stackup, extractor settings and plan (raises EngineError or
+    ValueError for a variant the board cannot take)."""
+    board_v, stack_v = V.apply_variant(board, stackup, variant)
+    return board_v, stack_v, V.variant_settings(settings, variant), _variant_plan(plan, board_v, variant)
+
+
+def _plan_extractions(runs: Sequence[SweepRun], board, plan: S._Plan, stackup, settings, window_mm, cache,
+                      workers: int, cancelled, path: Path, kinds: Sequence[str]
+                      ) -> Tuple[Dict[str, Any], Dict[int, Any]]:
+    """Part (1) of the estimate (module docstring; Step E review W I1), before any extraction: each
+    extracting run's extraction estimate (the nominal and each stackup variant: ``service.si._estimate``
+    on its own board, plan, stackup and settings, i.e. its walks and cache look-ups) and their sum. Returns
+    (the estimate, {run index: the variant's inputs, or the exception it raised}) for :func:`_prepare_runs`.
+    The nominal's estimate failing in the engine is the call's error; a variant's is that run's (its
+    preparation says it again)."""
+    rows: List[Dict[str, Any]] = []
+    variants: Dict[int, Any] = {}
+    for k, run in enumerate(runs):
+        if run.skip:
+            continue
+        row: Dict[str, Any] = {"run": run.label, "kind": run.kind}
+        if run.kind != NOMINAL_RUN and run.variant is None:
+            rows.append(dict(row, extraction_from=NOMINAL_RUN))       # reused, or through the cache (buffers)
+            continue
+        b, p, st, se = board, plan, stackup, settings
+        if run.variant is not None:
+            try:
+                b, st, se, p = variants[k] = _variant_inputs(board, stackup, settings, plan, run.variant)
+            except (EngineError, ValueError) as e:
+                variants[k] = e
+                rows.append(dict(row, error=E.INVALID_PROJECT))
+                continue
+        try:
+            est = S._estimate(b, p, st, se, window_mm, cache, workers, cancelled=cancelled)
+        except Cancelled:
+            raise ServiceError(E.CANCELLED, f"SI sweep of {plan.name} cancelled") from None
+        except (EngineError, ValueError, RuntimeError) as e:
+            if run.kind == NOMINAL_RUN:
+                raise ServiceError(E.SOLVE_FAILED, f"{path.name}: SI sweep of {plan.name}: the nominal "
+                                   f"channel: {e}", S.HINTS[E.SOLVE_FAILED]) from None
+            rows.append(dict(row, error=E.SOLVE_FAILED))
+            continue
+        rows.append(dict(row, **{key: est[key] for key in ("distinct_cuts", "cached_cuts", "cuts_to_solve",
+                                                             "time_s")}))
+    own = [r for r in rows if "cuts_to_solve" in r]
+    todo = sum(r["cuts_to_solve"] for r in own)
+    seconds = math.fsum(r["time_s"] for r in own)
+    each = ", ".join(f"{r['run']} {r['cuts_to_solve']}" for r in own)
+    reuse = len([r for r in rows if r.get("extraction_from")])
+    text = (f"{plan.name}: sweep of {len(rows)} run(s) ({', '.join(kinds)} around the nominal), its "
+            f"extractions before any run: at most {todo} cut(s) to solve ({each}; cuts shared by runs are "
+            f"counted in each; window growth and subdivision can add cuts), about {seconds:.0f} s in one "
+            f"process" + (f"; {reuse} run(s) reuse the nominal's extraction (a buffer with another edge "
+                           "through the cache)" if reuse else ""))
+    return ({"runs": rows, "total": {"cuts_to_solve": todo, "time_s": seconds}, "text": text}, variants)
+
+
 def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S._Plan, stackup, settings, window_mm,
-                  cache, workers: int, progress, cancelled, said, path: Path) -> List[_Done]:
-    """Every run prepared (extracted or reusing the nominal's, built, sized); the nominal's failure is the
-    call's, another run's is that run's error."""
+                  cache, workers: int, progress, cancelled, path: Path, variants: Dict[int, Any],
+                  confirm_large: bool) -> List[_Done]:
+    """Every run prepared (extracted or reusing the nominal's, built, sized), each gated as soon as it is
+    built (as ``si solve`` gates a channel: ``service.si._too_large``; Step E review W I1), the nominal
+    first; the nominal's failure is the call's, another run's is that run's error. ``service.si._prepare``
+    hears no ``said``: part (1) of the sweep's estimate said its extractions, part (2) says the transients
+    (review W M2)."""
     keys = V.count_keys(cache)
     done: List[_Done] = []
     nominal: Optional[S._Ready] = None
     ch = proj.si.channel(plan.name)
-    for k, run in enumerate(runs, 1):
+    for k, run in enumerate(runs):
+        d = _Done(run, {**{key: 0 for key in keys}, "reused_cuts": 0}, skipped=run.skip)
+        if run.skip:
+            done.append(d)
+            continue
+        if (run.kind == BUFFERS and nominal is not None and nominal.ibis is not None
+                and run.value.get("buffer") == nominal.ibis["driver"].get("buffer")):
+            d.skipped = f"the nominal's own buffer ([Model] {run.value['buffer']}): the nominal run"
+            done.append(d)
+            continue
         S._check_cancel(cancelled, f"SI sweep of {plan.name}")
         if progress is not None:
-            progress(f"{plan.name}: sweep, preparing {run.label} ({k}/{len(runs)})")
+            progress(f"{plan.name}: sweep, preparing {run.label} ({k + 1}/{len(runs)})")
         raw: List[Any] = []
-        d = _Done(run, {key: 0 for key in keys})
         try:
             if run.kind == NOMINAL_RUN:
                 d.ready = nominal = S._prepare(board, proj, plan, stackup, settings, window_mm, cache,
-                                               workers, progress, cancelled, said, raw=raw)
+                                               workers, progress, cancelled, None, raw=raw)
             elif run.variant is not None:
-                try:
-                    board_v, stack_v = V.apply_variant(board, stackup, run.variant)
-                    settings_v = V.variant_settings(settings, run.variant)
-                    plan_v = _variant_plan(plan, board_v, run.variant)
-                except (EngineError, ValueError) as e:
-                    d.error = _error(E.INVALID_PROJECT, f"{plan.name}, {run.label}: {e}", VARIANT_HINT)
+                inputs = variants.get(k)
+                if inputs is None:
+                    try:
+                        inputs = _variant_inputs(board, stackup, settings, plan, run.variant)
+                    except (EngineError, ValueError) as e:
+                        inputs = e
+                if isinstance(inputs, Exception):
+                    d.error = _error(E.INVALID_PROJECT, f"{plan.name}, {run.label}: {inputs}", VARIANT_HINT)
                     done.append(d)
                     continue
+                board_v, stack_v, settings_v, plan_v = inputs
                 d.ready = S._prepare(board_v, proj, plan_v, stack_v, settings_v, window_mm, cache, workers,
-                                     progress, cancelled, said, raw=raw)
+                                     progress, cancelled, None, raw=raw)
                 d.warnings = ([f"stackup: {w}" for w in stack_v.warnings if w not in stackup.warnings]
                               + V._mask_warnings(stack_v, run.variant))
             else:
                 proj_r = proj if run.edit_channel is None else _with_channel(proj, run.edit_channel(ch))
                 d.ready = S._prepare(board, proj_r, plan, stackup, settings, window_mm, cache, workers,
-                                     progress, cancelled, said, reuse=nominal, edit_inputs=run.edit_inputs,
+                                     progress, cancelled, None, reuse=nominal, edit_inputs=run.edit_inputs,
                                      edit_built=run.edit_built, raw=raw)
         except S._Blocked as b:
             hint = getattr(b, "hint", "") or S.HINTS[b.code]        # an IBIS problem's own (Task 3.3)
@@ -421,83 +526,147 @@ def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S._Plan,
                                    f"channel: {e}", S.HINTS[E.SOLVE_FAILED]) from None
             d.error = _error(E.SOLVE_FAILED, f"{plan.name}, {run.label}: {e}", S.HINTS[E.SOLVE_FAILED])
         if d.ready is not None:
+            if S._too_large(d.ready.estimate) and not confirm_large:      # as si solve, per run (I1)
+                later = len([r for r in runs[k + 1:] if not r.skip])
+                raise ServiceError(E.SOLVE_TOO_LARGE, f"{path.name}: SI sweep of {plan.name}, run "
+                                   f"{run.label} (checked once built, before any transient"
+                                   + (f"; the {later} later run(s) not prepared" if later else "")
+                                   + f"): {d.ready.estimate['text']}", S.TOO_LARGE_HINT)
             d.reused = (nominal is not None and d.ready is not nominal
                         and d.ready.extracted is nominal.extracted)
-            if d.reused:
+            if d.reused:                                                    # review W M5: no look-up made
                 cuts = done[0].counts.get("distinct_cuts", 0)
-                d.counts.update(distinct_cuts=cuts, cut_hits=cuts)
+                d.counts.update(distinct_cuts=cuts, reused_cuts=cuts)
             else:
-                d.counts = V._legs_counts(raw, keys)
+                d.counts = {**V._legs_counts(raw, keys), "reused_cuts": 0}
         done.append(d)
     return done
 
 
-def _estimate(done: Sequence[_Done], name: str, kinds: Sequence[str]) -> Dict[str, Any]:
-    """The sweep's estimate: per run its steps, memory and time (module docstring), and the sum."""
+def _transient_estimate(done: Sequence[_Done], name: str, kinds: Sequence[str]) -> Dict[str, Any]:
+    """Part (2) of the sweep's estimate (module docstring): per run its first pair, later corners, memory
+    and time, expected (rule D) and worst case (every run repeats its acceptance), and the totals; which
+    runs are over a run's budget (each was gated as it was built; listed here once confirm_large let it
+    through)."""
     from coppernicus.engine.si import solve as so
     first = done[0].ready
     h_first = first.start.h0_s
     rows = []
     for k, d in enumerate(done):
         if d.ready is None:
-            rows.append({"run": d.run.label, "kind": d.run.kind, "steps": 0, "memory_bytes": 0, "time_s": 0.0,
+            rows.append({"run": d.run.label, "kind": d.run.kind, "memory_bytes": 0,
+                         "expected": {"steps": 0, "time_s": 0.0}, "worst_case": {"steps": 0, "time_s": 0.0},
                          "error": d.error["code"]})
             continue
         t = d.ready.estimate["transient"]
         repeats = k == 0 or d.ready.start.h0_s < h_first
-        steps = (int(t["steps"]) + int(t["steps_later_corners"]) if repeats
-                 else int(t["corner_count"]) * int(math.ceil(t["stop_s"] / h_first - 1e-9)))
+        worst = int(t["steps"]) + int(t["steps_later_corners"])
+        steps = worst if repeats else int(t["corner_count"]) * int(math.ceil(t["stop_s"] / h_first - 1e-9))
+        per = t["time_per_step_s"]
         rows.append({"run": d.run.label, "kind": d.run.kind, "start_step_s": d.ready.start.h0_s,
-                     "stop_s": t["stop_s"], "steps": steps, "repeats_acceptance": repeats,
-                     "memory_bytes": int(t["memory_bytes"]), "time_s": steps * t["time_per_step_s"],
+                     "stop_s": t["stop_s"], "corner_count": int(t["corner_count"]),
+                     "first_pair_step_count": int(t["steps"]), "repeats_acceptance": repeats,
+                     "expected": {"steps": steps, "time_s": steps * per},
+                     "worst_case": {"steps": worst, "time_s": worst * per},
+                     "memory_bytes": int(t["memory_bytes"]), "time_per_step_s": per,
                      "exceeds_steps": bool(t["exceeds_steps"]), "exceeds_memory": bool(t["exceeds_memory"]),
                      "extraction": dict(d.ready.estimate["extraction"])})
     max_steps = so.DEFAULT_MAX_STEPS
     machine = S.machine_memory_bytes()
-    steps = sum(r["steps"] for r in rows)
+    total = {key: {"steps": sum(r[key]["steps"] for r in rows),
+                   "time_s": math.fsum(r[key]["time_s"] for r in rows)} for key in ("expected", "worst_case")}
     memory = max(r["memory_bytes"] for r in rows)
-    seconds = math.fsum(r["time_s"] for r in rows)
-    over_steps = steps > max_steps or any(r.get("exceeds_steps") for r in rows)
-    over_memory = any(r.get("exceeds_memory") for r in rows)
-    to_solve = sum(r.get("extraction", {}).get("cuts_to_solve", 0) for r in rows)
-    text = (f"{name}: sweep of {len(rows)} run(s) ({', '.join(kinds)} around the nominal): {steps} grid "
-            f"steps in all against a run budget of {max_steps} steps" + (": over it" if over_steps else "")
-            + f"; at most {memory / 2 ** 20:.3g} MB in one run"
-            + (f" against this machine's {machine / 2 ** 30:.3g} GB" if machine else "")
-            + (": it could exceed this machine's memory" if over_memory else "")
-            + f"; about {seconds:.3g} s of transient (a measured per-step figure, not a bound; halvings add "
-            f"more), after {to_solve} cut(s) to solve")
-    return {"runs": rows, "total": {"steps": steps, "time_s": seconds, "memory_bytes": memory,
-                                    "machine_memory_bytes": machine, "max_steps": max_steps,
-                                    "exceeds_steps": over_steps, "exceeds_memory": over_memory},
+    over = [r["run"] for r in rows if r.get("exceeds_steps") or r.get("exceeds_memory")]
+    text = (f"{name}: sweep of {len(rows)} run(s) ({', '.join(kinds)} around the nominal), its transients: "
+            f"expected {total['expected']['steps']} grid steps in all (rule D: the later runs at the first "
+            f"run's start step, one run per corner), worst case {total['worst_case']['steps']} (every run "
+            "repeats its acceptance; halvings add more to both); each run's first pair against the run "
+            f"budget of {max_steps} steps and its memory against this machine's"
+            + (f" ({machine / 2 ** 30:.3g} GB)" if machine else "")
+            + (f": over it in {', '.join(over)} (confirm_large)" if over else ": every run within them")
+            + f"; at most {memory / 2 ** 20:.3g} MB in one run; about {total['expected']['time_s']:.3g} s "
+            f"expected, {total['worst_case']['time_s']:.3g} s worst case (a measured per-step figure, not a "
+            "bound)")
+    return {"runs": rows, "total": {**total, "memory_bytes": memory, "machine_memory_bytes": machine,
+                                    "max_steps": max_steps, "runs_over_budget": over},
             "text": text}
 
 
-def _solve_runs(done: Sequence[_Done], confirm_large: bool, progress, cancelled, name: str):
+def _revised(estimate: Dict[str, Any], done: Sequence[_Done], accepted,
+             name: str) -> Optional[Dict[str, Any]]:
+    """The expected total again once the first run's acceptance halved its step (I1), None when it did
+    not: the first run's acceptance as run (``accepted.estimate.steps``) and its later corners at the
+    accepted step, the later runs that reuse it at the accepted step (each corner one run), a run that
+    repeats its acceptance at its own first figure (halvings add more)."""
+    rows = estimate["runs"]
+    h = accepted.step_s
+    if not h < done[0].ready.start.h0_s * (1.0 - 1e-9):
+        return None
+    steps, seconds = 0, 0.0
+    for k, r in enumerate(rows):
+        if "error" in r:
+            continue
+        at_h = int(math.ceil(r["stop_s"] / h - 1e-9))
+        n = (int(accepted.estimate.steps) + (r["corner_count"] - 1) * at_h if k == 0
+             else r["expected"]["steps"] if r["repeats_acceptance"] else r["corner_count"] * at_h)
+        steps += n
+        seconds += n * r["time_per_step_s"]
+    text = (f"{name}: the first run's acceptance halved the step {accepted.halvings} time(s), to {h:.4g} s: "
+            f"the later runs reuse it, expected {steps} grid steps in all now (was "
+            f"{estimate['total']['expected']['steps']}), about {seconds:.3g} s (a measured per-step figure, "
+            "not a bound)")
+    return {"accepted_step_s": h, "halvings": int(accepted.halvings),
+            "expected": {"steps": steps, "time_s": seconds}, "text": text}
+
+
+CANCEL_HINT = "run the sweep again to solve them (the finished runs' extractions are in the cache)"
+
+
+def _solve_runs(done: Sequence[_Done], confirm_large: bool, progress, cancelled, name: str, revise=None):
     """Each prepared run's transient, between them a cancel check (rule D: the first acceptance reused);
-    a run over the budget while it runs or failing in the engine is its error. Returns the acceptance and
-    the run it came from."""
+    a run over the budget while it runs or failing in the engine is its error. A cancel before the first
+    run is solved is the call's ``cancelled`` error; after it (review W M9) each run not solved becomes a
+    ``cancelled`` error and the finished runs are kept. ``revise(accepted)`` hears the first acceptance.
+    Returns the acceptance, the run it came from and how many runs had finished at a cancel (else None)."""
     accepted, accepted_in = None, None
+    stopped = None
+    todo = [d for d in done if d.ready is not None]
     for k, d in enumerate(done, 1):
-        S._check_cancel(cancelled, f"SI sweep of {name}")
         if d.ready is None:
             continue
-        if progress is not None:
-            progress(f"{name}: sweep run {k} of {len(done)} ({d.run.label})")
         try:
+            S._check_cancel(cancelled, f"SI sweep of {name}")
+            if progress is not None:
+                progress(f"{name}: sweep run {k} of {len(done)} ({d.run.label})")
             d.docs, d.entries, d.waves = S._run(d.ready, confirm_large, progress, cancelled, reuse=accepted)
         except ServiceError as e:
+            if e.code == E.CANCELLED:
+                stopped = k
+                break
             if e.code != E.SOLVE_TOO_LARGE:
                 raise
             d.error = _error(e.code, e.message, e.hint)
         except Cancelled:
-            raise ServiceError(E.CANCELLED, f"SI sweep of {name} cancelled") from None
+            stopped = k
+            break
         except (EngineError, ValueError, RuntimeError) as e:
             d.error = _error(E.SOLVE_FAILED, f"{name}, {d.run.label}: {e}", S.HINTS[E.SOLVE_FAILED])
         else:
             if accepted is None:
                 accepted, accepted_in = d.ready.accepted, d.run.label
-    return accepted, accepted_in
+                if revise is not None:
+                    revise(accepted)
+    if stopped is None:
+        return accepted, accepted_in, None
+    finished = [d for d in todo if d.docs is not None]
+    if not finished:
+        raise ServiceError(E.CANCELLED, f"SI sweep of {name} cancelled")
+    for d in todo:
+        if d.docs is None and d.error is None:
+            d.docs, d.entries, d.waves = None, None, []
+            d.error = _error(E.CANCELLED, f"{name}, {d.run.label}: not solved: the sweep was cancelled after "
+                             f"{len(finished)} of its {len(todo)} run(s)", CANCEL_HINT)
+    return accepted, accepted_in, (len(finished), len(todo))
 
 
 def _labelled(d: _Done) -> List[SiCornerWaves]:
@@ -533,16 +702,15 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
     this session's folder): ``<project>_<channel>_si_sweep.json`` (the document), ``..._si_sweep.csv``
     (the comparison: per run, corner, probe and edge), ``..._si_sweep_waves.csv`` (every run's waveforms),
     one overlay PNG per kind (``..._si_sweep_<kind>.png``: the nominal and that kind's runs) and the Z0
-    PNGs (the nominal's, and each stackup variant's). ``said(channel, estimate)`` hears each run's
-    estimates as ``solve_si``'s do and then the sweep's (``stage`` "sweep"); ``progress(text)`` each run
-    and stage."""
+    PNGs (the nominal's, and each stackup variant's). ``said(channel, estimate)`` hears the sweep's
+    estimate (module docstring): its extractions before any (``stage`` "sweep_extraction"), its transients
+    once the runs are built (``stage`` "sweep"), and a revised total when the first run's acceptance halved
+    its step (``stage`` "sweep_revised"); ``progress(text)`` each run and stage."""
     t0 = time.perf_counter()
     session = session or Session()
     names_in = [channel] if isinstance(channel, str) else (list(channel) if channel else None)
-    path, proj, board, names, plans, _, load_warn = S._load(project, names_in, session)
-    if len(names) != 1:
-        raise ServiceError(E.INVALID_INPUT, f"{path.name}: a sweep runs one channel; name it (its channels: "
-                           f"{', '.join(names)})", "give channel (--channel NAME)")
+    path, proj, board, names, plans, _, load_warn = S._load(project, names_in, session, one=True,
+                                                             verb="sweep")      # before any plan (M7)
     (plan,) = plans
     ch = proj.si.channel(plan.name)
     kinds = _kinds(sweep, proj, ch, path.name)
@@ -555,23 +723,34 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
     n, _ = S._workers(workers)
     folder = S._out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
     cache = default_cache()
+    window_mm = proj.si.options.window_mm
     with session._solve_lock:
-        done = _prepare_runs(runs, board, proj, plan, stackup, settings, proj.si.options.window_mm, cache, n,
-                             progress, cancelled, said, path)
-        estimate = _estimate(done, plan.name, kinds)
-        if said is not None:
+        extraction, variants = _plan_extractions(runs, board, plan, stackup, settings, window_mm, cache, n,
+                                                 cancelled, path, kinds)
+        if said is not None:                        # before any extraction (review W I1)
+            said(plan.name, {"channel": plan.name, "stage": "sweep_extraction", "extraction": extraction,
+                             "text": extraction["text"]})
+        done = _prepare_runs(runs, board, proj, plan, stackup, settings, window_mm, cache, n, progress,
+                             cancelled, path, variants, confirm_large)
+        skipped = [d for d in done if d.skipped]
+        done = [d for d in done if not d.skipped]
+        estimate = dict(_transient_estimate(done, plan.name, kinds), extraction=extraction, revised=None)
+        if said is not None:                        # once built, before any transient
             said(plan.name, dict(estimate, channel=plan.name, stage="sweep"))
-        total = estimate["total"]
-        if (total["exceeds_steps"] or total["exceeds_memory"]) and not confirm_large:
-            raise ServiceError(E.SOLVE_TOO_LARGE, f"{path.name}: SI {estimate['text']}", S.TOO_LARGE_HINT)
-        accepted, accepted_in = _solve_runs(done, confirm_large, progress, cancelled, plan.name)
+
+        def revise(accepted):
+            estimate["revised"] = _revised(estimate, done, accepted, plan.name)
+            if said is not None and estimate["revised"] is not None:
+                said(plan.name, dict(estimate["revised"], channel=plan.name, stage="sweep_revised"))
+        accepted, accepted_in, cancel = _solve_runs(done, confirm_large, progress, cancelled, plan.name,
+                                                    revise)
     finished = [d for d in done if d.docs is not None]
     if not finished:
         raise ServiceError(done[0].error["code"], f"{path.name}: SI sweep of {plan.name}: no run solved. "
                            + " ".join(f"{d.run.label}: {d.error['message']}." for d in done),
                            done[0].error["hint"])
     return _document(path, proj, plan, kinds, done, accepted, accepted_in, estimate, stackup, folder,
-                     load_warn, t0)
+                     load_warn, t0, skipped=skipped, cancel=cancel)
 
 
 def _own_extraction(chdoc: Dict[str, Any], d: _Done) -> None:
@@ -592,8 +771,10 @@ def _own_extraction(chdoc: Dict[str, Any], d: _Done) -> None:
 
 
 def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], accepted, accepted_in, estimate,
-              stackup, folder: Path, load_warn: List[str], t0: float) -> Dict[str, Any]:
-    """Write the sweep's files and its document (module docstring)."""
+              stackup, folder: Path, load_warn: List[str], t0: float, *, skipped: Sequence[_Done] = (),
+              cancel: Optional[Tuple[int, int]] = None) -> Dict[str, Any]:
+    """Write the sweep's files and its document (module docstring): ``skipped`` the runs not run (review
+    W M1), ``cancel`` (finished, of) when the sweep was cancelled after a finished run (review W M9)."""
     stem = safe_file_name(path.stem)
     bases, name_warn = S._file_bases(stem, [c.name for c in proj.si.channels], {plan.name})
     base = folder / f"{stem}_{bases[plan.name]}_si_sweep"
@@ -650,6 +831,12 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
         run_docs.append(doc)
     errors = [{"run": r["label"], **r["error"]} for r in run_docs if "error" in r]
     verdict, note = _verdict(run_docs, errors)
+    cancelled = None
+    if cancel is not None:
+        cancelled = {"finished_count": cancel[0], "run_count": cancel[1],
+                     "text": f"cancelled after {cancel[0]} of {cancel[1]} run(s): the finished runs are kept "
+                             "and written; each run not solved is a cancelled error"}
+        note = f"{cancelled['text'].capitalize()}. {note}"
     rows = SI.sweep_comparison(run_docs)
     try:
         SI.write_sweep_csv(rows, files["comparison_csv"])
@@ -659,13 +846,17 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
               "text": (f"Rule D (A3): the step accepted at the first corner of the first run solved "
                        f"({accepted_in}), h = {accepted.step_s:.4g} s, is reused by every later run and "
                        "corner, one run each; a reused run's timestep error is the first run's estimate at "
-                       "that step (a run that needed a smaller start step, or whose ringing check fired, "
-                       "repeated the acceptance: its corner says reused: false and its warnings say why).")}
+                       "that step, or the run's own line-interpolation bound when larger (a run that needed "
+                       "a smaller start step, or whose ringing check fired, repeated the acceptance: its "
+                       "corner says reused: false and its warnings say why).")}
     doc = {"kind": "si_sweep", "project": path.name, "board": proj.board_path().name, "channel": plan.name,
            "verdict": verdict, "verdict_note": note,
            "failed": [x for r in run_docs for x in r.get("failed", [])],
            "not_judged": [x for r in run_docs for x in r.get("not_judged", [])], "errors": errors,
            "kinds": list(kinds), "runs": run_docs, "comparison": rows, "rule_d": rule_d,
+           "skipped_runs": [{"label": d.run.label, "kind": d.run.kind, "value": dict(d.run.value),
+                             "reason": d.skipped} for d in skipped],
+           "cancelled": cancelled,
            "files": {"comparison_csv": files["comparison_csv"].resolve().as_posix(),
                      "waveform_csv": files["waveform_csv"].resolve().as_posix(),
                      "overlay_png": {k: p.resolve().as_posix() for k, p in files["overlay_png"].items()},
