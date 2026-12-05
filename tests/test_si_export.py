@@ -49,7 +49,7 @@ def test_the_export_is_the_channel_at_its_accepted_step_with_a_safe_header(tmp_p
     lines, .tran, .end only; no .control, shell or .include), the .tran step is the corner's accepted
     step and the stop the solve's window, the header names the version, the channel and the
     assumptions, and no absolute path is written; each probe's netlist vector is returned."""
-    si_row("2.7-safety", case=f"{name} {channel}")
+    si_row("2.7-safety", case="the example channels")
     path = SI_EXAMPLES / f"{name}.coppernicus.yml"
     doc = service.si_export_spice(path, channel, tmp_path / "net" / "c.cir")
     solved = service.solve_si(path, channel, out_dir=tmp_path / "solve")

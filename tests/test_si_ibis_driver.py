@@ -124,7 +124,7 @@ def test_gate_a_each_waveform_reproduced_into_its_own_fixture(drv, corner, edge,
     assert not driver.reduced_accuracy
     err = gate_a_error(driver, w, corner, 1e-12)
     print(f"\ngate (a) {corner} {edge} fixture {fixture}: max |sim - table| = {err:.3e} of swing")
-    si_row("0.4b-a", err, GATE_A_SWING, case=f"{corner} {edge} fixture {fixture}")
+    si_row("0.4b-a", err, GATE_A_SWING, case=f"{corner}, both edges and fixtures")
     assert err <= GATE_A_SWING
 
 
@@ -226,7 +226,7 @@ def test_gate_b_ramp_rate_into_the_ramp_load(drv, corner, edge, si_row):
     err = abs(sim - file_rate) / file_rate
     print(f"\ngate (b)(1) {corner} {edge}: dV/dt {sim:.6e} vs [Ramp] {file_rate:.6e} V/s, "
           f"rel err {err:.2e}, tol {tol:.2e}, (dt/T)^2 {tol * tol:.2e}")
-    si_row("0.4b-b-ramp", err, tol, case=f"{corner} {edge}")
+    si_row("0.4b-b-ramp", err, tol, case=f"{corner}, both edges")
     assert err <= tol
 
 
@@ -243,7 +243,7 @@ def test_gate_b_ku_kd_match_the_truth(drv, corner, edge, si_row):
               np.abs(sw.kd - TRUTH.kd(sw.times_s, edge, corner)).max())
     print(f"\ngate (b)(2) {corner} {edge}: max |K - K_true| = {err:.3e}; 2x2 condition <= "
           f"{sw.condition_max:.3g}")
-    si_row("0.4b-b-kukd", err, GATE_B_KUKD, case=f"{corner} {edge}")
+    si_row("0.4b-b-kukd", err, GATE_B_KUKD, case=f"{corner}, both edges")
     assert err <= GATE_B_KUKD
 
 
@@ -883,11 +883,11 @@ def test_gate_d_c_comp_under_trapezoidal_integration(index, case, corner, si_row
     assert len(res_h.jumps_s) > 0 and res_h.be_intervals > 0
     if case == "two_waveforms_cut_edge" or corner == "min":
         assert all(jumps > 0 and be > 0 for jumps, be in truth_be)
-    si_row("0.4b-d-h-half", diff, GATE_D_SWING, case=f"{case} {corner}")
+    si_row("0.4b-d-h-half", diff, GATE_D_SWING, case=f"{case}, every corner")
     assert diff <= GATE_D_SWING
-    si_row("0.4b-d-flips", truth_run, MAX_FLIP_RUN, case=f"{case} {corner}")
+    si_row("0.4b-d-flips", truth_run, MAX_FLIP_RUN, case=f"{case}, every corner")
     assert truth_run <= MAX_FLIP_RUN
-    si_row("0.4b-d-burst", effect, GATE_D_SWING, case=f"{case} {corner}")
+    si_row("0.4b-d-burst", effect, GATE_D_SWING, case=f"{case}, every corner")
     assert effect <= GATE_D_SWING
 
 

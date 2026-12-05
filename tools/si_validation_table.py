@@ -466,7 +466,9 @@ GATES: Tuple[Gate, ...] = (
     _g("2.6-same-numbers", "test_si_cli.py::"
                            "test_the_si_examples_give_the_same_numbers_in_service_cli_and_mcp",
        "service, CLI and MCP on the SI examples (one code path)", "exact (every number equal)", ANALYTIC),
-    _g("2.6-exit-codes", "test_si_cli.py::test_si_solve_exits_as_the_other_clis",
+    _g("2.6-exit-codes", ("test_si_cli.py::test_si_solve_exits_as_the_other_clis",
+                          "test_si_cli.py::test_the_si_examples_solve_as_designed",
+                          "test_si_cli.py::test_si_solve_text_report_and_errors"),
        "si solve: tight 1, relaxed 0, no threshold 3, broken project 2", "exact", ANALYTIC),
     _g("2.6-known-plateau", "test_si_service.py::test_the_closed_form_channel_matches_its_known_answer",
        "E4 M2 known answer: lattice plateaus of the built circuit's own elements (simple driver, one "
@@ -574,13 +576,75 @@ GATES: Tuple[Gate, ...] = (
 
 #: Gates in files another task is changing now (the section-merge work): no fixture call may be added to
 #: them until it merges; their rows come after. Gate id -> (test file, the plan's gate).
-PENDING: Dict[str, Tuple[str, str]] = {}
+PENDING: Dict[str, Tuple[str, str]] = {
+    "0.3a-coax": ("tests/test_si_xsection_core.py",
+                  "coax (720-gons): C within 0.2 % of 2 pi eps / ln(b/a), decreasing over 3 refinements"),
+    "0.3a-symmetric": ("tests/test_si_xsection_core.py",
+                       "C symmetric (|Cij - Cji| <= 1e-9 max|C|) and positive definite, 3 signal conductors"),
+    "0.3a-lc": ("tests/test_si_xsection_core.py",
+                "homogeneous dielectric: L C = mu0 eps0 eps_r I within 1e-9"),
+    "0.3a-tand": ("tests/test_si_xsection_core.py", "homogeneous tan d: C_tand = tan d C within 1e-9"),
+    "0.3a-thin": ("tests/test_si_xsection_core.py",
+                  "zero-thickness segment and thin polygons converge to the same C (monotone)"),
+    "0.3a-mesh-cap": ("tests/test_si_xsection_core.py", "a forced mesh cap raises"),
+    "0.3b-stripline": ("tests/test_si_xsection_accuracy.py",
+                       "T = 0 centred stripline vs Cohn exact <= 0.15 %"),
+    "0.3b-coupled-stripline": ("tests/test_si_xsection_accuracy.py",
+                               "T = 0 coupled stripline even/odd Z0 vs Cohn exact <= 0.15 %"),
+    "0.3b-microstrip": ("tests/test_si_xsection_accuracy.py",
+                        "T = 0 microstrip Z0 and eps_eff vs Hammerstad-Jensen <= 0.3 %"),
+    "0.3b-coupled-microstrip": ("tests/test_si_xsection_accuracy.py",
+                                "T = 0 coupled microstrip even/odd Z0 vs Kirschning-Jansen <= 0.6 %"),
+    "0.3b-thickness": ("tests/test_si_xsection_accuracy.py",
+                       "t 0.035 mm: the LordOfTheOhms cases and the ported FD reference <= 0.5 %"),
+    "0.3b-honest": ("tests/test_si_xsection_accuracy.py",
+                    "error_estimate_pct >= 0.5 x the true error on every Cohn case"),
+    "0.3b-no-reference": ("tests/test_si_xsection_accuracy.py", "an isolated trace is flagged no reference"),
+    "1.4-sections": ("tests/test_si_sections*.py",
+                     "the synthetic boards' sections (count, lengths to 1e-9 mm, "
+                     "layers); no reference marked"),
+    "1.5-lordoftheohms": ("tests/test_si_extract.py", "LordOfTheOhms cases with mask and trapezoid <= 0.5 %"),
+    "1.5-cache": ("tests/test_si_extract.py",
+                  "cache hit, miss and invalidation on a version or material change"),
+    "1.5-floating": ("tests/test_si_extract.py",
+                     "floating conductor vs the same geometry with its net charge constrained explicitly"),
+    "4.1-eps-r": ("tests/test_si_variants.py",
+                  "homogeneous stripline: Z0 proportional to 1/sqrt(eps_r) to 1e-9"),
+    "4.1-mask": ("tests/test_si_variants.py", "masked microstrip: a higher mask eps_r lowers Z0 (sign only)"),
+    "4.2-thickness": ("tests/test_si_variants.py",
+                      "a dielectric-thickness variant equals a direct extraction of that board to 1e-9"),
+    "4.2-no-new-solves": ("tests/test_si_variants.py", "re-running a variant set does 0 new solves"),
+    "4.1-examples-range": ("tests/test_si_variants.py",
+                           "on the examples, the assumed materials show their Z0 range"),
+}
 
 #: Private gates (spec E4: never in a public table; their pass/fail counts stay in the ledger).
-PRIVATE: Dict[str, str] = {}
+PRIVATE: Dict[str, str] = {
+    "0.4a-private": "every .ibs and .pkg of the user's folder parses or lists its model unsupported "
+                    "(tests/test_si_ibis_parser.py; COPPERNICUS_PRIVATE_IBIS)",
+    "0.4b-c-private": "every LVCMOS33 model of the user's files passes gates (a) and (b) "
+                      "(tests/test_si_ibis_driver.py; COPPERNICUS_PRIVATE_IBIS)",
+    "3.1-private": "every pin of the user's files assembles without an exception "
+                   "(tests/test_si_ibis_assembly.py; COPPERNICUS_PRIVATE_IBIS)",
+    "3.3-private": "the user's models through the production path (tests/test_si_ibis_driver.py; "
+                   "COPPERNICUS_PRIVATE_IBIS)",
+    "3.4-private": "inspect runs on every user file without an exception (tests/test_si_ibis_parser.py; "
+                   "COPPERNICUS_PRIVATE_IBIS)",
+}
 
 #: Gates of the plans that are not validation rows, with the reason.
-NOT_A_ROW: Dict[str, str] = {}
+NOT_A_ROW: Dict[str, str] = {
+    "0.3a-timing": "a solve time recorded in the task report: machine-dependent, never a row",
+    "6.0-privacy-tool": "release tooling, not an SI result (tests/test_privacy_check.py)",
+    "6.2-release-smoke": "a release-workflow check (tests/test_release_workflow.py and the dry run's times)",
+    "6.3-docs": "documentation checks (tests/test_docs_links.py, the MCP instructions test, the CHANGELOG "
+                "section)",
+    "6.4-table": "this table and its own test (tests/test_si_validation_table.py)",
+    "6.5-os-pass": "CI status on ubuntu, macOS and windows, not a validation result",
+    "6.6-release": "the release checklist (spec E4 M6, E8)",
+    "6.7-process": "the feasibility table, the install ledger and the privacy grep are process items; "
+                   "the cross-check results are the X rows merged from tools/si_xcheck.py",
+}
 
 
 # ------------------------------------------------------------------------------------------ helpers
@@ -598,6 +662,11 @@ def fmt(v: float) -> str:
 
 def gate_files(gates: Iterable[Gate] = GATES) -> List[str]:
     return sorted({f for g in gates for f in g.files})
+
+
+def gate_tests_of(path: str, gates: Iterable[Gate] = GATES) -> List[str]:
+    """The registered gate tests (``file::function``) of one test file: only these run, not the whole file."""
+    return sorted({t for g in gates for t in g.tests if t.split("::", 1)[0] == path})
 
 
 def _test_of(nodeid: str) -> str:
@@ -619,13 +688,15 @@ def child_env(extra: Dict[str, str]) -> Dict[str, str]:
 # ------------------------------------------------------------------------------------- run the gates
 
 def run_gate_tests(files: Sequence[str], pytest_args: Sequence[str] = ()) -> List[Dict]:
-    """Run each gate file in its own pytest process with ``COPPERNICUS_SI_VALIDATION_OUT``; return the
-    recorded lines (rows and skip lines). Raises when pytest could not run a file."""
+    """Run the registered gate tests of each file in its own pytest process (one file at a time) with
+    ``COPPERNICUS_SI_VALIDATION_OUT``; return the recorded lines (rows and skip lines). Raises when pytest
+    could not run a file."""
     with tempfile.TemporaryDirectory(prefix="coppernicus-si-validation-") as tmp:
         out = Path(tmp) / "rows.jsonl"
         env = child_env({ENV_OUT: str(out)})
         for f in files:
-            cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f, *pytest_args]
+            tests = gate_tests_of(f) or [f]
+            cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests, *pytest_args]
             proc = subprocess.run(cmd, cwd=ROOT, env=env)
             if proc.returncode not in PYTEST_OK:
                 raise RuntimeError(f"si_validation_table: pytest could not run {f} (exit {proc.returncode})")

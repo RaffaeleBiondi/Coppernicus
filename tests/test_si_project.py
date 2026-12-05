@@ -241,7 +241,7 @@ def test_defaults_write_nothing(tmp_path):
 @pytest.mark.parametrize("example", EXAMPLES, ids=lambda p: f"{p.parent.name}/{p.name}")
 def test_examples_load_and_save_byte_identical(example, tmp_path, si_row):
     """Gate: the example projects (no si: section) are the same bytes after a load and a save."""
-    si_row("1.7-examples", case=f"{example.parent.name}/{example.name}")
+    si_row("1.7-examples", case="every example project")
     copy = tmp_path / example.parent.name / example.name
     copy.parent.mkdir()
     copy.write_bytes(example.read_bytes())
@@ -297,7 +297,7 @@ UNKNOWN_KEY_CASES = {      # case: (the si block, the level the message names, t
 
 @pytest.mark.parametrize("case", list(UNKNOWN_KEY_CASES))
 def test_an_unknown_key_is_an_error_naming_it(case, si_row):
-    si_row("1.7-unknown-key", case=case)
+    si_row("1.7-unknown-key", case="every level of si:")
     block, level, key = UNKNOWN_KEY_CASES[case]
     message = _error(block)
     assert f"unknown {level} key {key}" in message
@@ -904,7 +904,7 @@ NEW_UNKNOWN = {
 
 @pytest.mark.parametrize("case", list(NEW_UNKNOWN))
 def test_an_unknown_key_in_the_new_blocks_names_it_and_the_known_keys(case, si_row):
-    si_row("P-errors", case=f"unknown key ({case})")
+    si_row("P-errors", case="an unknown key at every level")
     block, level, key = NEW_UNKNOWN[case]
     message = _error(block)
     assert f"unknown {level} key {key}" in message and "the keys:" in message

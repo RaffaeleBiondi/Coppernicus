@@ -243,7 +243,7 @@ def test_gate_synthetic_driver_into_its_fixtures_native_vs_ngspice(synthetic_mod
             print(f"\ndriver {corner} {edge} waveform {j + 1}: max |native - ngspice| = {worst:.3e} of the "
                   "swing")
             worst_all = max(worst_all, worst)
-    si_row("0.5-driver", worst_all, GATE_SWING, case=f"synthetic driver into its fixtures, {corner}")
+    si_row("0.5-driver", worst_all, GATE_SWING, case="synthetic driver into its fixtures, every corner")
     assert worst_all <= GATE_SWING
 
 
@@ -372,7 +372,7 @@ def test_gate_two_edge_driver_native_vs_ngspice(synthetic_model, variant, corner
           f"max |native - ngspice| = {worst:.3e} of the swing {swing:.4g} V ({len(raw.times_s)} ngspice "
           "points)")
     assert max(jumps) >= MIN_JUMP
-    si_row("0.5-driver", worst, GATE_SWING, case=f"two-edge driver, {variant}, {corner}")
+    si_row("0.5-driver", worst, GATE_SWING, case=f"two-edge driver, {variant}, every corner")
     assert worst <= GATE_SWING
 
 

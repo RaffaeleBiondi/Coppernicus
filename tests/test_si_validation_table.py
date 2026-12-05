@@ -82,22 +82,26 @@ def test_registry_is_consistent():
 
 
 def _plan_tasks_with_gates():
-    """The task ids of the plans' "### Task ..." sections that have a Gates paragraph."""
+    """The plans' "### Task ..." sections that have a Gates paragraph, each as the tuple of the task ids its
+    heading names ("3.1 leftovers and 3.2: ..." names 3.1 and 3.2)."""
     tasks = set()
     for plan in PLANS:
         for section in re.split(r"(?m)^### Task ", plan.read_text(encoding="utf-8"))[1:]:
             head, body = section.split("\n", 1)
             if re.search(r"(?m)^Gates?\b", body.split("\n## ", 1)[0]):
-                tasks.add(head.split(":", 1)[0].split()[0])
+                ids = re.findall(r"\b(\d\.\w+|[A-Z])\b", head.split(":", 1)[0])
+                tasks.add(tuple(ids))
     return tasks
 
 
 def test_every_plan_task_with_gates_is_registered():
     """Every task of the two SI plans with a Gates paragraph has its gates in the table, PENDING, PRIVATE
-    or NOT_A_ROW (by task id)."""
+    or NOT_A_ROW (by task id; a heading naming two tasks is covered by either)."""
+    tasks = _plan_tasks_with_gates()
+    assert len(tasks) >= 40 and all(tasks), sorted(tasks)          # the parse found the plans' tasks
     covered = {g.task for g in V.GATES}
     covered |= {gid.split("-", 1)[0] for gid in (*V.PENDING, *V.PRIVATE, *V.NOT_A_ROW)}
-    missing = sorted(_plan_tasks_with_gates() - covered)
+    missing = sorted(ids for ids in tasks if not covered & set(ids))
     assert not missing, f"plan tasks with gates but no registry entry: {missing}"
 
 

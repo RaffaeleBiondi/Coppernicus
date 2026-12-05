@@ -262,7 +262,7 @@ def test_gate_synthetic_driver_into_its_own_fixture_through_the_production_path(
     w = (model.rising_waveforms if edge == "rising" else model.falling_waveforms)[fixture]
     err = gate_a_error(driver, w, corner, 1e-12)
     print(f"\nproduction gate (a) {corner} {edge} fixture {fixture}: {err:.3e} of swing")
-    si_row("3.3-gate-a", err, GATE_A_SWING, case=f"{corner} {edge} fixture {fixture}")
+    si_row("3.3-gate-a", err, GATE_A_SWING, case=f"{corner}, both edges and fixtures")
     assert err <= GATE_A_SWING
 
 
