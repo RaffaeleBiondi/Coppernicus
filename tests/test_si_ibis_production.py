@@ -613,6 +613,20 @@ def test_export_writes_the_named_ibis_corner(solved, tmp_path):
     doc = service.si_export_spice(path, "IO", tmp_path / "min.cir", corner="min")
     assert doc["corner"] == "min"
     assert all(math.isclose(c, TRUTH.c_comp_f("min"), rel_tol=1e-6) for c in netlist_c_comp(doc))
+    # Step E fix M3: the header (the document's assumptions, written there one per line) carries only the
+    # min corner's C_comp and package notes, each naming the corner; no other corner's values.
+    header = Path(doc["netlist_file"]).read_text(encoding="ascii")
+    c_notes = [a for a in doc["assumptions"] if "(ibis_" in a and "c_comp " in a]
+    pkg_notes = [a for a in doc["assumptions"] if "(ibis_" in a and "as lumped elements" in a]
+    pkg = (f"R {paired('r_pkg_ohm', 'min'):g} ohm, L {paired('l_pkg_h', 'min'):g} H, "
+           f"C {paired('c_pkg_f', 'min'):g} F")
+    assert len(c_notes) == 2 and len(pkg_notes) == 2, (c_notes, pkg_notes)          # driver and receiver
+    for a in c_notes + pkg_notes:
+        assert a.startswith("min corner: ") and f"*   {a}" in header, a
+    assert all(f"c_comp {TRUTH.c_comp_f('min'):g} F" in a for a in c_notes)
+    assert all(pkg in a for a in pkg_notes)
+    others = [f"c_comp {TRUTH.c_comp_f(c):g} F" for c in ("typ", "max")]
+    assert not any(o in a for o in others for a in doc["assumptions"])
 
 
 @pytest.mark.parametrize("corners, corner, words", [(None, "nominal", "no corner 'nominal'"),

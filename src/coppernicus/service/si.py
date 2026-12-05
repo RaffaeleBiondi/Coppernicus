@@ -2369,6 +2369,7 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
         return lambda name, node: simple_receiver(name, node, c_in_f=float(x.c_in_f),
                                                   thresholds=x.thresholds).subcircuit
     built, thresholds, th_notes, overshoot, levels, starts = {}, {}, [], {}, {}, {}
+    th_by: Dict[str, List[str]] = {}      # Step E fix M3: each corner's threshold notes
     for c in order:
         try:
             ce = B.ChannelEnds(B.ChannelEnd(d.pin, driver_of(c)),
@@ -2391,6 +2392,7 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
             th, more = (receiver_thresholds(x.thresholds, model=ap.model, file=files[x.model].file, corner=c)
                         if ap is not None else receiver_thresholds(x.thresholds))
             thresholds[c][x.pin] = th
+            th_by.setdefault(c, []).extend(f"receiver {x.pin} ({c}): {n}" for n in more)
             th_notes += [f"receiver {x.pin} ({c}): {n}" for n in more]
             if ap is not None and ap.overshoot is not None:
                 overshoot[c][x.pin] = ap.overshoot
@@ -2444,6 +2446,14 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
          *(a for c in order for a in stims[c].assumptions), *(a for c in order for a in built[c].assumptions),
          *loss_notes, *th_notes,
          *(a for c in corners for e in ends[c].values() for a in e.assembled.assumptions)]))
+    common = [*IBIS_ASSUMPTIONS, t_r_note, f"copper at {temp_c:g} degC ({temp_from})", *loss_notes]
+
+    def corner_notes(c: str) -> List[str]:
+        """Step E fix M3: the corner's own view: the channel's common notes, then that corner's stimulus,
+        element (C_comp, package) and assembly notes, each naming the corner (the export's header)."""
+        own = [*stims[c].assumptions, *built[c].assumptions,
+               *(a for e in ends[c].values() for a in e.assembled.assumptions)]
+        return list(dict.fromkeys([*common, *th_by.get(c, []), *(f"{c} corner: {a}" for a in own)]))
     warnings += [w for f in files.values() for w in f.warnings] + end_warn + ramp_warn
     reach = so.arrival_delays(circuit, built[first].probes[d.pin])
     warnings += [f"probe {pin}: not reached from the driver's pad through the circuit's elements: its "
@@ -2459,10 +2469,10 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
         arrival = {pin: arrival_reach.get(node, 0.0) for pin, node in built[c].probes.items()}
         views[c] = _Ready(plan, ch, extraction, built[c], stims[c], t_r_c[c], notes[c], starts[c], window,
                           allowance, total, corners, thresholds[c], levels[c][0], levels[c][1], loss,
-                          estimate, pct, assumptions, warnings, arrival, overshoot=overshoot[c])
+                          estimate, pct, corner_notes(c), warnings, arrival, overshoot=overshoot[c])
     doc = _ibis_ends_doc(ch, files, ends, corners, stims, t_r_c, notes, levels, thresholds, overshoot)
     return dataclasses.replace(views[first], t_r_s=t_r, t_r_note=t_r_note, views=views, order=order, ibis=doc,
-                               extracted=extracted)
+                               extracted=extracted, assumptions=assumptions)     # every corner's: the solve's
 
 
 def _ibis_ends_doc(ch: SiChannel, files, ends, corners, stims, t_r_c, notes, levels, thresholds,
@@ -2634,8 +2644,8 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
                    f"{acc['timestep_err_pct_of_swing']:.3g} % of the swing) to the window's end "
                    f"{r.window_stop_s:.6g} s"]
     assumptions += list(SOLVE_ASSUMPTIONS) + list(ASSUMPTIONS) + list(stackup.assumptions)   # S M6
-    assumptions = list(dict.fromkeys(_ascii(a) for a in assumptions + r.assumptions
-                                     + r.extraction.assumptions))
+    own = r.views.get(corner, r).assumptions       # Step E fix M3: that corner's element notes only
+    assumptions = list(dict.fromkeys(_ascii(a) for a in assumptions + own + r.extraction.assumptions))
     stack_warn = [f"stackup: {w}" for w in stackup.warnings] + _pi_copper_warning(proj)
     warnings = list(dict.fromkeys(_ascii(w) for w in load_warn + stack_warn + _channel_warnings(r, [corner])))
     built = r.views.get(corner, r).built   # Task 3.3: the corner's own circuit
