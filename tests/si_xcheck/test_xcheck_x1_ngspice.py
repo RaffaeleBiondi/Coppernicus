@@ -50,6 +50,7 @@ GATE_X1A_SWING = 0.01
 #: X1b: max |native - ngspice LTRA| / swing <= this + the channel's subsection bound. Fixed before the
 #: first run.
 GATE_X1B_SWING = 0.01
+GATE_X1C_SWING = 0.01        # X1c (added after X1b's first run; fixed before X1c's first run): as X1b
 
 X1A_CASES = [("si-ibis", "CLK", "typ"), ("si-ibis", "CLK", "min"), ("si-ibis", "CLK", "max"),
              ("si-tight", "CLK", "nominal")]
@@ -217,10 +218,34 @@ def ltra_netlist(text: str):
     return "\n".join(out) + "\n", bound, len(groups)
 
 
+_TXL_ELEMENT = re.compile(r"^Y\d+_xc \w+ 0 \w+ 0 mxc\d+$")
+_TXL_MODEL = re.compile(rf"^\.model mxc\d+ txl R={_NUM} L={_NUM} G=0 C={_NUM} length=1$")
+
+
+def txl_netlist(text: str):
+    """X1c: :func:`ltra_netlist`'s regrouping, each line written as ONE ngspice TXL line (the single lossy
+    transmission line, R L G C per metre and its length: ``Y... a 0 b 0 m`` with ``.model m txl R= L= G=0
+    C= length=1``) instead of LTRA, the same R, L, C."""
+    ltra, bound, n = ltra_netlist(text)
+    out = []
+    for ln in ltra.splitlines():
+        if _LTRA_ELEMENT.match(ln):
+            ln = "Y" + ln[1:]
+        elif _LTRA_MODEL.match(ln):
+            m = re.match(r"^\.model (mxc\d+) LTRA R=(\S+) L=(\S+) C=(\S+) G=0 LEN=1$", ln)
+            name, r, ell, c = m.groups()
+            ln = f".model {name} txl R={r} L={ell} G=0 C={c} length=1"
+        out.append(ln)
+    for ln in out:
+        assert not (_LTRA_ELEMENT.match(ln) or _LTRA_MODEL.match(ln)), ln
+    return "\n".join(out) + "\n", bound, n
+
+
 def _run_ltra(text: str):
-    """Run a netlist of the exporter's grammar plus this module's LTRA lines (checked) in ngspice, as the
-    oracle runner does; returns the vectors by name."""
-    others = [ln for ln in text.splitlines() if not (_LTRA_ELEMENT.match(ln) or _LTRA_MODEL.match(ln))]
+    """Run a netlist of the exporter's grammar plus this module's LTRA or TXL lines (checked) in ngspice, as
+    the oracle runner does; returns the vectors by name."""
+    added = (_LTRA_ELEMENT, _LTRA_MODEL, _TXL_ELEMENT, _TXL_MODEL)
+    others = [ln for ln in text.splitlines() if not any(p.match(ln) for p in added)]
     assert netlist_problems("\n".join(others) + "\n") == []
     with tempfile.TemporaryDirectory(prefix="coppernicus-xcheck-ltra-") as tmp:
         folder = Path(tmp)
@@ -258,6 +283,44 @@ def test_xcheck_x1b_production_channel_with_ltra_lines(solved, name, channel, co
     print(f"\nX1b {name}/{channel}/{corner}: {100 * worst:.4f} % of {swing:g} V, gate "
           f"{100 * gate:.4f} % ({n_lines} LTRA lines, bound {bound:.3g}; {version})")
     assert worst <= gate
+
+
+@pytest.mark.parametrize("name,channel,corner", X1B_CASES, ids=[f"{n}-{c}-{k}" for n, c, k in X1B_CASES])
+def test_xcheck_x1c_production_channel_with_txl_lines(solved, name, channel, corner):
+    """X1c (added after X1b's first run timed out on four channels; acceptance fixed before X1c's first run,
+    report section 2): X1b with each lossy line as ONE ngspice TXL line: <= 1 % of the swing + the channel's
+    subsection bound."""
+    ch, doc, text = _export(solved, name, channel, corner)
+    txl, bound, n_lines = txl_netlist(text)
+    names = {pin: vector[2:-1] for pin, vector in doc["probes"].items()}
+    vectors = _run_ltra(txl)
+    t, native = _native(ch, corner)
+    swing = _swing(ch, corner)
+    worst = _worst(t, native, vectors, names, swing)
+    gate = GATE_X1C_SWING + bound
+    version = ngspice_version()
+    record({"id": f"X1c {name} {channel} {corner}",
+            "reference": f"{version}, TXL single lossy lines ({n_lines}) in place of the builder's lossy "
+                         f"lines, the rest of the exported netlist unchanged",
+            "result": f"{100 * worst:.4f} % of the swing ({swing:g} V), worst probe and sample",
+            "acceptance": f"<= {100 * GATE_X1C_SWING:g} % of the swing + subsection bound "
+                          f"{100 * bound:.3g} % (as X1b; fixed before the run)",
+            "status": status(worst <= gate), "tool": "ngspice", "version": version,
+            "measured": {"worst_fraction_of_swing": worst, "subsection_bound": bound, "lines": n_lines,
+                         "swing_v": swing}})
+    print(f"\nX1c {name}/{channel}/{corner}: {100 * worst:.4f} % of {swing:g} V, gate "
+          f"{100 * gate:.4f} % ({n_lines} TXL lines, bound {bound:.3g}; {version})")
+    assert worst <= gate
+
+
+def test_xcheck_x1c_txl_lines_replace_the_ltra_ones():
+    text = "\n".join([
+        "* t", "R1_rdc_a_0 n1 n2 1", "T2_line_a_0 n2 0 n3 0 Z0=50 TD=1e-10", "R5_load n3 0 50",
+        ".tran 1e-12 1e-9 0 1e-12", ".end"])
+    out, bound, n = txl_netlist(text)
+    assert n == 1 and "Y0_xc n1 0 n3 0 mxc0" in out
+    assert ".model mxc0 txl R=1 L=5e-09 G=0 C=2e-12 length=1" in out
+    assert "LTRA" not in out and "O0_xc" not in out
 
 
 def test_xcheck_x1b_regrouping_finds_the_builder_lines():
