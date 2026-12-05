@@ -81,7 +81,9 @@ X1C_DIVERGED = {("si-ibis", "CLK", c) for c in ("typ", "min", "max")}
 X1C_DIVERGED_REASON = ("X1c first run 2026-12-05: ngspice TXL diverges on the IBIS channels (driver pad -73 "
                        "to +79 V); investigated: reference-side; acceptance kept")
 XFAIL_X1B = pytest.mark.xfail(run=False, reason=X1B_TIMED_OUT_REASON)
-XFAIL_X1C = pytest.mark.xfail(strict=True, reason=X1C_DIVERGED_REASON)
+#: Not strict: the divergence is the reference's and may depend on the ngspice version (CI's apt ngspice is
+#: older than the brew ngspice-47 of the first run); a pass elsewhere is reported (XPASS), not an error.
+XFAIL_X1C = pytest.mark.xfail(strict=False, reason=X1C_DIVERGED_REASON)
 
 
 def _params(cases, marked, mark):
