@@ -2033,6 +2033,15 @@ def _uses_ibis(ch: SiChannel) -> bool:
     return bool((ch.driver is not None and ch.driver.model) or any(r.model for r in ch.receivers))
 
 
+def _channel_corners(ch: SiChannel) -> List[str]:
+    """The corners a channel runs at, from the project alone (as :func:`_prepare` and
+    :func:`_prepare_ibis` choose them): a channel of simple ends ``nominal``; with an IBIS end its IBIS
+    driver's corners, or typ, min and max under a simple driver (Step E fix M2: checked before any work)."""
+    if not _uses_ibis(ch):
+        return [NOMINAL]
+    return list(ch.driver.corners) if ch.driver is not None and ch.driver.model else list(IBIS_CORNERS)
+
+
 def _blocked_of(name: str, b: _Blocked) -> Dict[str, Any]:
     """The entry of a channel ``b`` stops (:func:`_blocked`'s), an IBIS problem's with its own hint and,
     for a file not in the library, verdict not_judged (Task 3.3)."""
@@ -2550,7 +2559,7 @@ def _spice_path(path, folder_default: Path, stem: str, base: str, corner: str) -
     return out
 
 
-def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner: str = NOMINAL,
+def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner: Optional[str] = None,
                     confirm_large: bool = False, out_dir=None, workers: Optional[int] = None,
                     progress: Progress = None, cancelled: Cancel = None,
                     session: Optional[Session] = None) -> Dict[str, Any]:
@@ -2561,10 +2570,15 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     flattened; ``.tran h window 0 h``: the maximum internal step is h): only element lines, ``.tran``
     and ``.end`` (A7: never ``.control``, ``shell``, ``.include``), the header carrying Coppernicus's
     version, the channel, the corner and what the solve reports (its assumptions and warnings, each
-    once) in ASCII, never a path. The path and the channel are checked before any work. ``path``: a
-    ``.cir``, ``.sp`` or ``.spice`` file (replaced if it exists; never ``.net``), by default
-    ``<project>_<channel>_si_<corner>.cir`` in ``out_dir`` (default: this session's folder). Returns
-    {kind, project, channel, corner, netlist_file, size_bytes, step_s, stop_s, probes {pin: the
+    once; the per-corner element notes and run warnings of that corner only) in ASCII, never a path. The
+    path, the channel and the corner are checked before any work (the library read, the extraction).
+    ``corner``: one of the channel's corners; None (the default) is ``typ`` for a channel with an IBIS
+    end and ``nominal`` for one of simple ends (Step E fix M2). A model not in the IBIS library is an
+    error here (``si_ibis_not_in_library``, exit 2 at the CLI, the hint naming ``coppernicus si ibis
+    import``), not a channel left not judged as in :func:`solve_si`: there is no netlist to write
+    without it. ``path``: a ``.cir``, ``.sp`` or ``.spice`` file (replaced if it exists; never ``.net``),
+    by default ``<project>_<channel>_si_<corner>.cir`` in ``out_dir`` (default: this session's folder).
+    Returns {kind, project, channel, corner, netlist_file, size_bytes, step_s, stop_s, probes {pin: the
     netlist's vector, e.g. "v(n3_clk)"}, accuracy (the native run's), assumptions, warnings,
     versions, stats}. The native solve's estimate gates as in :func:`solve_si` (``confirm_large``).
     Coppernicus never runs the netlist (D1)."""
@@ -2578,6 +2592,15 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     if blocked:
         raise _none_left(path_p, blocked, "solved")
     (plan,) = plans
+    ch = proj.si.channel(plan.name)
+    corners = _channel_corners(ch)        # Step E fix M2: before the library read and the extraction
+    default = corner is None
+    if default:
+        corner = "typ" if _uses_ibis(ch) else NOMINAL
+    if corner not in corners:
+        said = f"the default corner {corner}" if default else f"no corner {corner!r}"
+        raise ServiceError(E.INVALID_INPUT, f"{path_p.name}: channel {plan.name} has {said} (its corners: "
+                           f"{', '.join(corners)})", f"give one of {', '.join(corners)} (--corner)")
     stackup, settings = _stackup(board, proj, path_p.name), _settings(proj)
     n, _ = _workers(workers)
     stem = safe_file_name(path_p.stem)

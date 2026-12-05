@@ -434,6 +434,24 @@ def test_the_cli_exits_3_for_a_model_not_in_the_library(tmp_path, capsys, only):
     assert "Not judged (si_ibis_not_in_library)" in (tmp_path / "r.html").read_text(encoding="utf-8")
 
 
+def test_export_of_a_model_not_in_the_library_exits_2_with_the_import_hint(tmp_path, capsys):
+    """Step E fix M5 (ruling): on the same project `si solve` leaves the channel not judged (exit 3), while
+    `si export` cannot write its netlist without the model: an error, exit 2, with the same hint naming
+    `coppernicus si ibis import`; no netlist file is written."""
+    from coppernicus import cli
+    path = write_project(tmp_path, [io_channel()], [model_entry(sha="0" * 64)])
+    rc_solve = cli.main(["si", "solve", str(path), "--out", str(tmp_path / "out")])
+    solve_out = capsys.readouterr().out
+    net = tmp_path / "n.cir"
+    rc_export = cli.main(["si", "export", str(path), "--spice", str(net), "--json"])
+    printed = capsys.readouterr()
+    error = json.loads(printed.out)["error"]
+    assert (rc_solve, rc_export) == (3, 2)
+    assert "coppernicus si ibis import" in solve_out
+    assert error["code"] == "si_ibis_not_in_library" and "coppernicus si ibis import" in error["hint"]
+    assert printed.err.startswith("error: ") and not net.exists()
+
+
 def test_an_unknown_package_model_blocks_the_channel_naming_the_model_entry(tmp_path):
     """Notes: a package model the project names that no file defines is a blocking issue (exit 2), the
     si.models entry named; the other channels run."""
@@ -575,15 +593,47 @@ def test_the_ibis_example_names_the_example_files_by_sha256():
 
 # ------------------------------------------------------------------------------ export
 
-def test_export_writes_the_named_ibis_corner(solved, tmp_path):
-    """si export --corner min writes the min corner's circuit (its C_comp, the larger column)."""
-    path, _ = solved
-    with pytest.raises(ServiceError) as e:
-        service.si_export_spice(path, "IO", tmp_path / "n.cir")
-    assert "typ" in e.value.message                      # nominal is a simple model's corner
-    doc = service.si_export_spice(path, "IO", tmp_path / "min.cir", corner="min")
+def netlist_c_comp(doc: dict) -> list:
+    """The C_comp capacitors' values (F) of an exported netlist."""
     text = Path(doc["netlist_file"]).read_text(encoding="ascii")
     elements = [ln.split() for ln in text.splitlines() if ln[:1] not in ("", "*", ".")]
     c_comp = [float(x[3]) for x in elements if x[0].upper().startswith("C") and "c_comp" in x[0].lower()]
-    assert doc["corner"] == "min" and c_comp, [x[0] for x in elements]
-    assert all(math.isclose(c, TRUTH.c_comp_f("min"), rel_tol=1e-6) for c in c_comp), c_comp
+    assert c_comp, [x[0] for x in elements]
+    return c_comp
+
+
+def test_export_writes_the_named_ibis_corner(solved, tmp_path):
+    """si export --corner min writes the min corner's circuit (its C_comp, the larger column); with no
+    corner an IBIS channel exports typ (Step E fix M2), its C_comp the typ column. Tolerance 1e-6
+    relative: the netlist writes values to 7 significant digits."""
+    path, _ = solved
+    doc = service.si_export_spice(path, "IO", tmp_path / "default.cir")
+    assert doc["corner"] == "typ"
+    assert all(math.isclose(c, TRUTH.c_comp_f("typ"), rel_tol=1e-6) for c in netlist_c_comp(doc))
+    doc = service.si_export_spice(path, "IO", tmp_path / "min.cir", corner="min")
+    assert doc["corner"] == "min"
+    assert all(math.isclose(c, TRUTH.c_comp_f("min"), rel_tol=1e-6) for c in netlist_c_comp(doc))
+
+
+@pytest.mark.parametrize("corners, corner, words", [(None, "nominal", "no corner 'nominal'"),
+                                                    (["min", "max"], None, "the default corner typ")],
+                         ids=["simple_corner_on_ibis", "default_typ_not_listed"])
+def test_export_checks_the_corner_before_the_library_and_the_extraction(tmp_path, monkeypatch, corners,
+                                                                         corner, words):
+    """Step E fix M2: the corner is checked from the project before any work. On a project whose model is
+    not even in the library, a corner the channel does not have (nominal on an IBIS channel; the default
+    typ when the driver lists only min and max) is invalid_input, never si_ibis_not_in_library, naming the
+    channel's corners; neither the library nor the preparation (extraction, build) is reached (counted),
+    and no netlist file is written."""
+    from coppernicus import ibis_library as LIB
+    calls = []
+    monkeypatch.setattr(LIB, "read_verified", lambda *a, **k: calls.append("read_verified"))
+    monkeypatch.setattr(LIB, "resolve_project_models", lambda *a, **k: calls.append("resolve"))
+    monkeypatch.setattr(service, "_prepare", lambda *a, **k: calls.append("prepare"))
+    path = write_project(tmp_path, [io_channel(corners=corners)], [model_entry(sha="0" * 64)])
+    with pytest.raises(ServiceError) as e:
+        service.si_export_spice(path, "IO", tmp_path / "n.cir", corner=corner)
+    assert e.value.code == "invalid_input" and words in e.value.message, e.value.message
+    listed = ", ".join(corners or it.CORNERS)
+    assert listed in e.value.message and listed in e.value.hint
+    assert calls == [] and not (tmp_path / "n.cir").exists()

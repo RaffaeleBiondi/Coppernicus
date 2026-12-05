@@ -71,9 +71,11 @@ The time step's accuracy is reported, never a fail. It writes ``<project>_si_sol
 ``--csv`` writes the verdict table (a ``.csv`` file) and ``--html`` an offline report (a ``.html`` or
 ``.htm`` file), both checked before the solve. ``si export --spice PATH`` writes one
 channel's built circuit (``--channel``, needed when the project has several; ``--corner``, default
-nominal) as an ngspice netlist at its accepted step (Task 2.7): element lines, ``.tran`` and ``.end``
-only, never ``.control``, ``shell`` or ``.include``; Coppernicus never runs it. Exit 0, or 2 on an
-error (a path not ending in .cir, .sp or .spice, a blocked channel...). ``si sweep`` solves one
+typ for a channel with an IBIS end, nominal otherwise) as an ngspice netlist at its accepted step (Task
+2.7): element lines, ``.tran`` and ``.end`` only, never ``.control``, ``shell`` or ``.include``;
+Coppernicus never runs it. Exit 0, or 2 on an error (a path not ending in .cir, .sp or .spice, a corner
+the channel does not have, a blocked channel, an IBIS model not in the library: no netlist can be
+written without it...). ``si sweep`` solves one
 channel (``--channel``, needed when the project has several) once per sweep value (Task 3.6, D9):
 the nominal channel, then each kind the project defines for it (or each ``--kind``: ``corners``,
 ``series_r_ohm``, ``buffers``, ``c_load_f``, ``stackup_variants``), one kind at a time, each run of a
@@ -1451,7 +1453,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--spice", required=True, metavar="PATH",
                    help="the netlist file to write (.cir, .sp or .spice; replaced if it exists)")
     q.add_argument("--channel", metavar="NAME", help="the channel (needed when the project has several)")
-    q.add_argument("--corner", default="nominal", help="the corner (default: nominal)")
+    q.add_argument("--corner", default=None, help="the corner (default: typ for a channel with an IBIS end, "
+                                                  "nominal for simple models)")
     q.add_argument("--confirm-large", action="store_true",
                    help="solve even when the estimate exceeds this machine's memory or the run budget's "
                         "steps")

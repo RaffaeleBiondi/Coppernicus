@@ -483,7 +483,10 @@ follow the Windows rules on every OS, so a library can move between machines.
 
 `coppernicus si export PROJECT --spice channel.cir` (MCP `si_export_spice`) solves the channel as
 `si solve` does, then writes its built circuit as a plain ngspice netlist at the corner's accepted
-step (`--corner`: `nominal` for simplified models; `typ`, `min` or `max` with IBIS). The header names
+step (`--corner`: `nominal` for simplified models; `typ`, `min` or `max` with IBIS, `typ` by
+default). A channel whose IBIS file is not in your library is an error here (exit 2, with the
+`coppernicus si ibis import` hint), not a channel left not judged as in `si solve` and `si sweep`
+(exit 3): without the model there is no netlist to write. The header names
 the Coppernicus version, the channel and the assumptions, and the probes' netlist vectors are
 printed and returned (for example `v(n1_u3_1)`). The netlist holds only element lines, `.tran`,
 `.options` and `.end`: never `.control`, shell commands or `.include`. Coppernicus never runs it;

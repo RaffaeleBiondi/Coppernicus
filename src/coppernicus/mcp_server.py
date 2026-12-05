@@ -484,9 +484,10 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                             description="Absolute path of the netlist to write (.cir, .sp or .spice; "
                                         "replaced if it exists); default: this server's output "
                                         "folder.")] = None,
-                        corner: Annotated[str, Field(
-                            description="The corner (simple models: nominal; IBIS: typ, min or "
-                                        "max).")] = "nominal",
+                        corner: Annotated[Optional[str], Field(
+                            description="The corner (simple models: nominal; IBIS: typ, min or max); "
+                                        "default: typ for a channel with an IBIS end, nominal "
+                                        "otherwise.")] = None,
                         confirm_large: Annotated[bool, Field(
                             description="Solve even when the estimate exceeds this machine's memory or the "
                                         "run budget's steps. Ask the user first.")] = False,
