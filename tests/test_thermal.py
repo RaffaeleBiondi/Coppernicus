@@ -175,23 +175,106 @@ def test_thermal_follows_the_project_unless_forced(strip):
 
 # ---------------------------------------------------------------------- drift test
 
-@pytest.mark.parametrize("which", ["demo", "chain"])
-def test_our_loop_is_bit_identical_to_kipis(which, demo, kipis_method):
+@pytest.mark.parametrize("which, load_heat", [("demo", False), ("demo", True), ("chain", True)])
+def test_our_loop_is_bit_identical_to_kipis(which, load_heat, demo, kipis_method):
     """With KiPI's regulator-heat placement our copy of the loop gives KiPI's own
-    solve_electrothermal to the last bit: temperatures, history and every load drop (both with
-    KiPI's own factorizations: ``kipis_method`` takes superlu_order's default out)."""
+    solve_electrothermal to the last bit: temperatures, history, heat and every load drop (both
+    with KiPI's own factorizations: ``kipis_method`` takes superlu_order's default out). KiPI
+    1.0.2 heats the board with the links and the regulators only with its Component heat on,
+    which Coppernicus's load_heat sets: the power chain (a switcher, an LDO, a ferrite) is a
+    reference with load_heat on; the demo (a plain supply, no link) either way."""
     if which == "demo":
-        board, project = demo, demo_thermal_project()
+        board, project = demo, demo_thermal_project(load_heat=load_heat)
     else:
         board, project = Board(power_chain_board()), power_chain_project()
-        project.thermal = ThermalOptions(enabled=True)
+        project.thermal = ThermalOptions(enabled=True, load_heat=load_heat)
     ours, kipi = solve_project_tree(board, project), solve_kipi_reference(board, project)
     for a, b in zip(ours.thermal.maps, kipi.thermal.maps, strict=True):
         assert np.array_equal(np.isnan(a.t_c), np.isnan(b.t_c))
         assert np.array_equal(a.t_c, b.t_c, equal_nan=True)
     assert ours.thermal.history == kipi.thermal.history
+    assert ours.thermal.heat_by_kind_w == kipi.thermal.heat_by_kind_w
     assert [ld.drop_v for ld in ours.loads] == [ld.drop_v for ld in kipi.loads]
     assert [r.t_max_c for r in ours.thermal.copper] == [r.t_max_c for r in kipi.thermal.copper]
+
+
+def test_kipis_function_is_no_reference_where_its_component_heat_differs():
+    """load_heat off: Coppernicus still heats the board with the power chain's link and
+    regulator losses, KiPI 1.0.2's Component heat off leaves them out: refused, not compared."""
+    from coppernicus.engine.board import EngineError
+    project = power_chain_project()
+    project.thermal = ThermalOptions(enabled=True, iterations=1)
+    with pytest.raises(EngineError, match="load_heat"):
+        solve_kipi_reference(Board(power_chain_board()), project)
+
+
+# ---------------------------------------------------------------------- the heat (KiPI 1.0.2)
+
+@pytest.fixture(scope="module")
+def chain_kipi():
+    """The power chain with KiPI's tree of one plain solve: (board, setup, KiPI's tree)."""
+    from kipi.dc.pi.tree import solve_tree
+
+    from coppernicus.engine.pisetup import to_pisetup
+    board, project = Board(power_chain_board()), power_chain_project()
+    setup = to_pisetup(board, project)
+    return board, setup, solve_tree(board.snapshot, setup)
+
+
+@pytest.mark.parametrize("mode", ["output_pads", "part_pads"])
+def test_links_and_regulators_heat_the_board_without_load_heat(mode):
+    """Coppernicus's semantics, kept on KiPI 1.0.2 (whose Component heat switch, off by
+    default, leaves both out): the links' I²R and every regulator's conversion loss always
+    heat the board, the loads' own power only with load_heat."""
+    project = power_chain_project()
+    project.thermal = ThermalOptions(enabled=True, iterations=1, regulator_heat=mode)
+    tree = solve_project_tree(Board(power_chain_board()), project)
+    kinds, temp = tree.thermal.heat_by_kind_w, tree.thermal
+    vrm = sum(v.p_loss_w for v in tree.vrms if v.p_loss_w)
+    links = sum(k["power_w"] for k in tree.links)
+    assert vrm > 0.1 and kinds["VRM conversion"] == pytest.approx(vrm, rel=1e-12)
+    assert links > 0 and kinds["DC connections"] == pytest.approx(links, rel=1e-12)
+    assert "loads" not in kinds and temp.load_heat is False
+    assert temp.heat_w == pytest.approx(sum(kinds.values()), rel=1e-12)
+    heat = next(a for a in temp.assumptions if a.startswith("Heat: "))
+    assert "link losses at their pads" in heat and "conversion loss" in heat
+
+
+@pytest.mark.parametrize("load_heat", [False, True])
+def test_our_heat_is_kipis_with_component_heat_on_less_the_loads(load_heat, chain_kipi):
+    """KiPI's placement: our heat is KiPI's own heat_sources with Component heat on, point for
+    point and bit for bit, the loads' points (added last) left out with load_heat off."""
+    from kipi.dc.thermal.cosim import heat_sources
+    from kipi.dc.thermal.model import ThermalSettings
+
+    from coppernicus.engine.thermal import _heat, thermal_settings
+    board, setup, kt = chain_kipi
+    ts = thermal_settings(ThermalOptions(enabled=True, load_heat=load_heat))
+    xy, w, layers, kinds = _heat(kt, board.snapshot, setup, ts, "output_pads")
+    kxy, kw, klayers, kkinds = heat_sources(kt, board.snapshot, setup, ThermalSettings(component_heat=True))
+    n = len(w)
+    assert kkinds["loads"] > 0 and kinds["VRM conversion"] > 0 and kinds["DC connections"] > 0
+    if load_heat:
+        assert n == len(kw) and kinds == kkinds
+    else:
+        assert 0 < n < len(kw) and kinds == {k: v for k, v in kkinds.items() if k != "loads"}
+    assert np.array_equal(xy, kxy[:n]) and np.array_equal(w, kw[:n]) and np.array_equal(layers, klayers[:n])
+
+
+def test_the_kipi_functions_the_heat_is_built_with_are_checked(strip, monkeypatch):
+    """The heat is built from KiPI's private functions (kipi/dc/thermal/cosim.py): one of
+    another shape, or another KiPI, stops the solve with the reason, never a heat built from a
+    guess."""
+    from coppernicus.engine import thermal
+    from coppernicus.engine.board import EngineError
+    assert thermal.heat_seam_problem() is None
+    monkeypatch.setattr(thermal, "_copper_heat", lambda heat, tree: None)
+    assert "_copper_heat" in thermal.heat_seam_problem()
+    with pytest.raises(EngineError, match="_copper_heat"):
+        solve_project_tree(strip, strip_project(iterations=1))
+    monkeypatch.undo()
+    monkeypatch.setattr(thermal.kipi, "__version__", "9.9.9")
+    assert thermal.heat_seam_problem() == "written for KiPI 1.0.2, this is KiPI 9.9.9"
 
 
 # ---------------------------------------------------------------------- physics (KiPI's tests)
@@ -504,15 +587,32 @@ def _board_with(stackup) -> Board:
 
 
 def test_an_unrecognized_laminate_is_named_and_kipis_thermal_tab_advice_is_not_shown():
-    """KiPI's prepreg patterns need a word boundary (materials.py:47-48): a prefixed prepreg
-    name falls back to FR4 core, and the assumptions say so."""
+    """A laminate name KiPI's patterns miss (materials.py:35-53) falls back to FR4 core, and
+    the assumptions say so."""
     stackup = two_layer_stackup()
-    stackup.dielectrics[0].material = "PP2116"
+    stackup.dielectrics[0].material = "Mystery laminate"
     said = []
     tree = solve_project_tree(_board_with(stackup), strip_project(iterations=1), progress=said.append)
-    line = "Laminate PP2116 (1.5 mm) not recognized: taken as FR4 core, 0.8 / 0.3 W/m·K."
+    line = "Laminate Mystery laminate (1.5 mm) not recognized: taken as FR4 core, 0.8 / 0.3 W/m·K."
     assert line in tree.thermal.assumptions
     assert any("not recognized" in m for m in said) and not any("Thermal tab" in m for m in said)
+
+
+@pytest.mark.parametrize("name", ["PP2116", "PP7628", "1080RC65"])
+def test_a_prepreg_named_with_letters_glued_on_is_read_as_prepreg(name):
+    """KiPI 1.0.2 (#260) reads a glass style or resin content with letters glued to it as FR4
+    prepreg, which KiPI 1.0.1 took for an unrecognized FR4 core: the laminate conducts less heat
+    than the core it was read as, so the strip runs hotter than on an FR4 core."""
+    stackup = two_layer_stackup()
+    stackup.dielectrics[0].material = name
+    tree = solve_project_tree(_board_with(stackup), strip_project(iterations=1))
+    line = f"Laminate {name} (1.5 mm): taken as FR4 prepreg, k = 0.6 W/m·K in-plane, 0.25 through."
+    assert line in tree.thermal.assumptions
+    core = two_layer_stackup()
+    core.dielectrics[0].material = "FR4"
+    fr4 = solve_project_tree(_board_with(core), strip_project(iterations=1)).thermal
+    assert "Laminate FR4 (1.5 mm): taken as FR4 core, k = 0.8 W/m·K in-plane, 0.3 through." in fr4.assumptions
+    assert tree.thermal.peak_c > fr4.peak_c
 
 
 def test_a_solder_mask_is_named_and_holds_heat_in(strip):
