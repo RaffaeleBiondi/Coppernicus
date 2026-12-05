@@ -75,10 +75,13 @@ EXPECTED_FAIL = (
     re.compile(r"^X2b (?!investigation)"),         # KiPI's fixed mesh grading (xfail strict in 6.7)
 )
 #: A "deviation recorded" row names its independent second reference (spec E4); the cross-check rows
-#: that do not carry one get this note (the X4 rows: J&G against PEEC alone).
+#: that do not carry one get this note, keyed by the longest id prefix (the X4 rows: J&G against PEEC alone;
+#: the X2b investigation rows: KiPI, then the FD reference).
 SECOND_REFERENCE = {
     "X4": "second reference: none for the slot increment (KiPI's image method checks the PEEC harness on "
           "the unslotted loop only, row X4 harness)",
+    "X2b investigation": "second reference: KiPI's own cross-section solve (the X2b rows); third: the "
+                         "LordOfTheOhms FD reference (tests/si_refs/fd.py, stated uncertainty +-0.1 %)",
 }
 #: The acceptance class of each cross-check family (Task 6.7 report, section 2).
 XCHECK_CLASS = {"X1a": SPEC, "X1b": SPEC, "X1c": SPEC, "X2b": ANALYTIC, "X2c": ANALYTIC, "X3": RECORDED,
@@ -838,7 +841,8 @@ def xcheck_rows(rows: Sequence[Dict]) -> List[Dict]:
     for r in rows:
         family = r["id"].split(" ", 1)[0]
         ref = r["reference"]
-        note = SECOND_REFERENCE.get(family)
+        note = next((SECOND_REFERENCE[k] for k in sorted(SECOND_REFERENCE, key=len, reverse=True)
+                     if r["id"].startswith(k + " ")), None)
         if r["status"] == "deviation recorded" and "second reference" not in ref and note:
             ref = f"{ref}; {note}"
         cls = XCHECK_CLASS.get(family, "n/a") if r["class"] != "static" else "n/a"
