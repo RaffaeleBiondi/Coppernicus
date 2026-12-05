@@ -199,11 +199,11 @@ def test_xcheck_x4_sensitivity_to_slot_width_and_trace_height(models, monkeypatc
     h = PITCHES_MM[0]
     base = models[h]
     l0 = base.loop_l(None)
-    widths = {}
+    widths, slot_x = {}, mod.SLOT_X_MM
     for sw in (0.5, 1.0, 2.0):
         monkeypatch.setattr(mod, "SLOT_X_MM", (0.0, sw))
         widths[sw] = {d: base.loop_l(d) - l0 for d in SLOT_LENGTHS_MM}
-    monkeypatch.setattr(mod, "SLOT_X_MM", SLOT_X_MM)
+    monkeypatch.setattr(mod, "SLOT_X_MM", slot_x)              # the slot 0.5 mm wide again
     heights = {}
     for diel in (0.1, 0.4, 0.8):
         monkeypatch.setattr(mod, "TRACE_Z_MM", diel + COPPER_T_MM)
