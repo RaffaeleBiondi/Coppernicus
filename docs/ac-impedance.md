@@ -88,8 +88,14 @@ It is heavy: minutes and gigabytes on a large board. Before each rail, Coppernic
 will cost, from the same estimate the app shows:
 
 ```text
-Impedance of +3V3: 74,054 triangles × 2 ports, the copper solved at 111 frequencies: no earlier solve on this computer to time it from. About 74,054 unknowns: one factorization, with the mesh and the model, needs up to 1.24 GB of this machine's ...
+Impedance of +3V3: 74,054 triangles × 2 ports, the copper solved at 111 frequencies: no earlier solve on this computer to time it from. About 74,054 unknowns: one factorization, with the mesh and the model, needs up to 1.24 GB of this machine's ... KiPI then solves further frequencies side by side, as many as fit in half the memory free (up to 6.44 GB more here), so the run's peak is higher.
 ```
+
+The 1.24 GB is one factorization, not the run. After the first frequency KiPI solves others
+side by side, each with its own factorization, in up to half the memory it counts as free (on
+macOS it counts half of all memory, so a quarter of it goes to them). On a Mac with 25.8 GB
+(24 GiB) the pdn example, meshed with rust at its default 0.5 mm AC edge, peaks at about 5.7 GB
+in about a minute (measured with Coppernicus 0.5.2).
 
 A coarser AC mesh (`ac: max_edge_mm`) lowers the memory and the time; fewer copper solves per
 decade (`field_points_per_decade`) lower the time. An agent's
