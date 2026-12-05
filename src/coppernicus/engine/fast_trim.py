@@ -44,8 +44,9 @@ import kipi
 import kipi.sources.kicad_pcb.reader as reader
 from kipi.core.geometry.copper import poly_to_shapely
 
+from coppernicus.engine.kipi_version import KIPI_VERSION
+
 ENV = "COPPERNICUS_FAST_TRIM"
-KIPI_VERSION = "1.0.1"
 # The padding of a polygon's coordinate box, mm (1 nm): wider than any rounding of the points a
 # repair (make_valid) can add, which lie on the polygon's own edges.
 BOX_PAD_MM = 1e-6

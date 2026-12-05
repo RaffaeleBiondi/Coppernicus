@@ -36,8 +36,8 @@ import kipi.dc.pi.tree as tree
 from kipi.dc.pi.model import PinRef
 
 from coppernicus.engine.board import EngineError
+from coppernicus.engine.kipi_version import KIPI_VERSION
 
-KIPI_VERSION = "1.0.1"
 #: The parameters of KiPI's ``_Pads.__call__`` that :func:`_pad_ids` stands in for.
 PARAMETERS = ["self", "ref"]
 

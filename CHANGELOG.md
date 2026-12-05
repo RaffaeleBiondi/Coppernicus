@@ -5,6 +5,12 @@ line, the MCP server or the GitHub Action. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Coppernicus is pre-alpha: check its
 results against your own judgement.
 
+## 0.5.3 (unreleased)
+
+### Changed
+
+- **The engine is KiPI 1.0.2** (from 1.0.1).
+
 ## 0.5.2 (2026-12-02)
 
 ### Fixed

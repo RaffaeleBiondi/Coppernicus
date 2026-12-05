@@ -116,13 +116,14 @@ from kipi.core.memory import free_memory
 from kipi.core.solver import direct, spd
 from scipy.sparse.linalg import splu
 
+from coppernicus.engine.kipi_version import KIPI_VERSION
+
 ENV = "COPPERNICUS_SUPERLU_ORDER"
 PARTS = ("thermal", "ac", "dc")
 # On with the variable unset (the owner's decision); ac waits for a real-board check.
 DEFAULT_PARTS = ("thermal", "dc")
 # The variable's value that turns every part off (as does an empty value): KiPI's method.
 OFF = "off"
-KIPI_VERSION = "1.0.1"
 # SuperLU's symmetric mode: the column order and, for symmetric positive definite matrices,
 # the diagonal as pivot (threshold 0).
 ORDER = "MMD_AT_PLUS_A"
