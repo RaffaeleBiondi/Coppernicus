@@ -48,8 +48,10 @@ from coppernicus.project import Project
 from coppernicus.service import ServiceError
 from coppernicus.service import ibis as service_ibis
 from coppernicus.service import si as service
+from coppernicus.service.convert import SIG_DIGITS
 
 EXACT = 1e-9        # GC9: exact-by-construction identities: 1e-9 relative (here of the swing)
+DOC_REL = 0.5 * 10.0 ** (1 - SIG_DIGITS)     # a document float's rounding bound, relative to itself
 
 ROOT = Path(__file__).resolve().parents[1]
 IBS_SRC = it.DATA_DIR / it.IBS_FILE_NAME
@@ -190,8 +192,11 @@ def test_gate_production_waveform_equals_the_direct_0_4b_circuit(solved, corner)
     """Integration identity (module docstring): the waves CSV of the production solve against the
     channel rebuilt from the 0.4b and 2.1 functions alone (the file read from tests/data, the package
     stated from the truth's [Package] paired by magnitude, the C_comp pairing the driver's own), simulated
-    at the document's accepted step to the CSV's last time: max difference <= 1e-9 of the swing at the
-    driver's pad and the receiver's die."""
+    at the production's accepted step to the CSV's last time: max difference <= 1e-9 of the swing at the
+    driver's pad and the receiver's die. The step is the CSV's first time step (its times are full
+    precision, the first 0): the document's ``step_s`` is rounded to 7 significant digits (within DOC_REL
+    of itself, checked), so simulating at it held only while the step had 7 digits (Step E fix wave W:
+    the doc-float pass)."""
     path, doc = solved
     (ch,) = doc["channels"]
     assert ch["verdict"] != "error", ch.get("error")
@@ -221,7 +226,10 @@ def test_gate_production_waveform_equals_the_direct_0_4b_circuit(solved, corner)
                             waveform_error_pct_of_swing=pct)
     assert not built.blocked
     t, v = waves(ch, corner)
-    step = ch["corners"][corner]["step_s"]
+    assert t[0] == 0.0
+    step = float(t[1])                                     # the production's own step, full precision
+    doc_step = ch["corners"][corner]["step_s"]
+    assert doc_step == pytest.approx(step, rel=0.0, abs=DOC_REL * step)      # the document's, rounded
     direct = tr.simulate(built.circuit, step_s=step, stop_s=float(t[-1]))
     assert len(direct.times_s) == len(t)
     swing = it.VCC_V[corner]
