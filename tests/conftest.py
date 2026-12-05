@@ -6,6 +6,10 @@ from pathlib import Path
 
 import pytest
 
+# The SI validation table's row fixture and the hook that gives it its test's outcome (Task 6.4,
+# tests/si_validation.py): rows are written only when COPPERNICUS_SI_VALIDATION_OUT is set.
+from si_validation import pytest_runtest_makereport, si_row  # noqa: F401
+
 from coppernicus.triangle_standin import ensure_triangle_importable
 
 # As the engine package does, before any test module imports KiPI (whose mesher imports triangle):

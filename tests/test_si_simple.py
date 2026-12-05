@@ -41,7 +41,7 @@ def _driver(stim, **kw):
     return sm.simple_driver("U1", "pad", stimulus=stim, **kw)
 
 
-def test_open_load_pad_equals_pwl():
+def test_open_load_pad_equals_pwl(si_row):
     stim = st.clock(frequency_hz=1e8, duty=0.4, periods=3, edge_10_90_s=TR)
     drv = _driver(stim, v_low_v=0.2)
     circuit = assemble(["pad"], [drv], ["pad"])
@@ -49,10 +49,11 @@ def test_open_load_pad_equals_pwl():
     res = simulate(circuit, h, stim.stop_s)
     want = 0.2 + (VH - 0.2) * stim.pwl.at(res.times_s)
     err = np.max(np.abs(res.node_voltages_v["pad"] - want))
+    si_row("2.4-open-load", err, 1e-9 * (VH - 0.2), case="clock, c_comp 0")
     assert err <= 1e-9 * (VH - 0.2)
 
 
-def test_matched_line_incident_plateau():
+def test_matched_line_incident_plateau(si_row):
     stim = _stim_step(t0=0.5e-9, stop=12e-9)
     z0, rout = 50.0, 17.0
     drv = _driver(stim, r_out_ohm=rout)
@@ -62,6 +63,8 @@ def test_matched_line_incident_plateau():
     t = res.times_s
     plateau = VH * z0 / (z0 + rout)
     sel = t > 0.5e-9 + stim.ramp_s + 0.2e-9
+    si_row("2.4-matched-plateau", np.max(np.abs(res.node_voltages_v["pad"][sel] - plateau)), 1e-9 * plateau,
+           case="Z0 50 ohm, r_out 17 ohm")
     assert np.max(np.abs(res.node_voltages_v["pad"][sel] - plateau)) <= 1e-9 * plateau
     far = res.node_voltages_v["far"]
     assert abs(far[-1] - plateau) <= 1e-9 * plateau        # matched: no reflection
@@ -76,7 +79,7 @@ def _ramp_rc(t, a, tau, T, v1):
 
 
 @pytest.mark.parametrize("c_comp_f", [2e-12, 10e-12])
-def test_ramp_into_rc_matches_analytic(c_comp_f):
+def test_ramp_into_rc_matches_analytic(c_comp_f, si_row):
     t0 = 1e-9
     stim = _stim_step(t0=t0, stop=40e-9)
     rout = 50.0
@@ -93,6 +96,7 @@ def test_ramp_into_rc_matches_analytic(c_comp_f):
     err = float(np.max(np.abs(res.node_voltages_v["pad"] - want)))
     print(f"\nRC ramp c_comp {c_comp_f:g} F: accepted h {acc.step_s:.4g} s, true error "
           f"{100 * err / VH:.4f} % of swing, estimate {acc.error_pct_of_swing:.4f} %")
+    si_row("2.4-ramp-rc", err, 0.01 * VH, case=f"c_comp {c_comp_f * 1e12:g} pF")
     assert err <= 0.01 * VH
 
 
@@ -145,9 +149,10 @@ PRESETS = {"jesd8_lvcmos33": 3.3, "jesd8_25": 2.5, "jesd8_18": 1.8, "jesd8_15": 
 
 
 @pytest.mark.parametrize("preset,supply", sorted(PRESETS.items()))
-def test_presets_equal_logic_levels(preset, supply):
+def test_presets_equal_logic_levels(preset, supply, si_row):
     r = sm.simple_receiver("U2", "pad", c_in_f=3e-12, thresholds=preset)
     vil, vih, vol, voh = LOGIC_LEVELS[supply]
+    si_row("2.4-presets", case=preset)
     th = r.thresholds
     assert (th.vinl_v, th.vinh_v) == (vil, vih)
     assert (th.vol_v, th.voh_v) == (vol, voh)

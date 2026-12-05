@@ -39,7 +39,7 @@ def _cross(pwl: Pwl, level: float, rising: bool = True) -> float:
 
 @pytest.mark.parametrize("order", [7, 9, 15])
 @pytest.mark.parametrize("inverted", [False, True])
-def test_prbs_period_and_ones(order, inverted):
+def test_prbs_period_and_ones(order, inverted, si_row):
     n = 2 ** order - 1
     bits = st.prbs_bits(order, seed=1, count=2 * n, inverted=inverted)
     assert bits[:n] == bits[n:]                              # period divides 2^n - 1
@@ -47,6 +47,7 @@ def test_prbs_period_and_ones(order, inverted):
         if n % p == 0:
             assert bits[p:p + n] != bits[:n]
     ones = sum(bits[:n])
+    si_row("2.3-prbs-period", case=f"PRBS{order} {'inverted' if inverted else 'non-inverted'}")
     assert ones == (2 ** (order - 1) - 1 if inverted else 2 ** (order - 1))
 
 
@@ -60,9 +61,10 @@ def test_prbs_maximal_length_every_state_once(order):
 
 
 @pytest.mark.parametrize("order", [7, 9, 15])
-def test_prbs_same_seed_identical_other_seed_cyclic_shift(order):
+def test_prbs_same_seed_identical_other_seed_cyclic_shift(order, si_row):
     n = 2 ** order - 1
     a = st.prbs_bits(order, seed=1, count=n)
+    si_row("2.3-prbs-seed", case=f"PRBS{order}")
     assert st.prbs_bits(order, seed=1, count=n) == a
     for seed in (2, 0x55 % n + 1, n):
         b = st.prbs_bits(order, seed=seed, count=n)
@@ -94,7 +96,7 @@ def test_prbs_polynomials_recorded():
 
 # --------------------------------------------------------------------------------------- edge times
 
-def test_sequence_edge_times_are_delay_plus_k_ui():
+def test_sequence_edge_times_are_delay_plus_k_ui(si_row):
     ui, delay = 0.37e-9, 1.3e-9
     bits = (0, 1, 1, 0, 1, 0, 0, 1)
     s = st.sequence(bits=bits, ui_s=ui, edge_10_90_s=0.1e-9, delay_s=delay)
@@ -102,14 +104,16 @@ def test_sequence_edge_times_are_delay_plus_k_ui():
             if bits[k] != bits[k - 1]]
     assert len(s.edges) == len(want)
     for (t, d), (tw, dw) in zip(s.edges, want):
+        si_row("2.3-edge-times", abs(t - tw) / abs(tw), REL, case="sequence")
         assert d == dw and t == pytest.approx(tw, rel=REL, abs=0)
 
 
-def test_prbs_edge_times_no_drift_over_many_bits():
+def test_prbs_edge_times_no_drift_over_many_bits(si_row):
     ui = 0.1e-9 / 3
     s = st.prbs(order=9, seed=7, bits=500, ui_s=ui, edge_10_90_s=0.02e-9, delay_s=2e-9)
     for t, _ in s.edges:
         k = round((t - 2e-9) / ui)
+        si_row("2.3-edge-times", abs(t - (2e-9 + k * ui)) / (2e-9 + k * ui), REL, case="PRBS9 500 bits")
         assert t == pytest.approx(2e-9 + k * ui, rel=REL, abs=0)
 
 
@@ -133,7 +137,7 @@ def test_the_initial_level_names_its_unit():
 
 # ---------------------------------------------------------------------------------- ramps and Pwl
 
-def test_pwl_crosses_10_and_90_exactly_edge_10_90_apart():
+def test_pwl_crosses_10_and_90_exactly_edge_10_90_apart(si_row):
     for build in (
         lambda: st.step(edge_10_90_s=TR, stop_s=5e-9, t0_s=1e-9),
         lambda: st.clock(frequency_hz=1e8, duty=0.4, periods=3, edge_10_90_s=TR),
@@ -142,6 +146,7 @@ def test_pwl_crosses_10_and_90_exactly_edge_10_90_apart():
         s = build()
         assert s.ramp_s == pytest.approx(TR / 0.8, rel=REL, abs=0.0)
         t10, t90 = _cross(s.pwl, 0.1), _cross(s.pwl, 0.9)
+        si_row("2.3-pwl-10-90", abs((t90 - t10) - TR) / TR, REL, case="step, clock, sequence")
         assert t90 - t10 == pytest.approx(TR, rel=REL, abs=0.0)
         # a falling edge too
     s = st.sequence(bits=(1, 0), ui_s=2e-9, edge_10_90_s=TR)
@@ -158,7 +163,7 @@ def test_pwl_levels_are_fractions_of_swing_and_start_at_edge_time():
     assert s.stop_s == 5e-9
 
 
-def test_clock_high_time_is_duty_times_period():
+def test_clock_high_time_is_duty_times_period(si_row):
     f, duty = 2.5e7, 0.3
     s = st.clock(frequency_hz=f, duty=duty, periods=4, edge_10_90_s=TR, delay_s=3e-9)
     T = 1 / f
@@ -169,6 +174,7 @@ def test_clock_high_time_is_duty_times_period():
         assert rise == pytest.approx(3e-9 + k * T, rel=REL, abs=0.0)
     # 50 % crossings of the Pwl (equal ramps): high time = duty x period
     up, dn = _cross(s.pwl, 0.5), _cross(s.pwl, 0.5, rising=False)
+    si_row("2.3-clock-duty", abs((dn - up) - duty * T) / (duty * T), REL, case="duty 0.3, 50 % crossings")
     assert dn - up == pytest.approx(duty * T, rel=REL, abs=0.0)
     assert s.stop_s == pytest.approx(3e-9 + 3 * T + duty * T + T, rel=REL,
                                      abs=0.0)       # one period after last edge
