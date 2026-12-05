@@ -337,19 +337,122 @@ def test_with_everything_entered_the_victims_are_judged(entered):
     assert lvds.passed == (lvds.peak_v <= 0.1)
 
 
-def test_a_line_already_past_its_threshold_is_never_judged(entered):
-    """KiPI's hiz at 3.3 V sits at 1.65 V held high, under VIH 2.0 V, yet keeps a 0.35 V
-    margin (model.py:131-133) and would pass: Coppernicus never judges such a line."""
+def test_a_high_impedance_victim_on_a_jesd8_logic_v_is_judged_at_voh_and_vol(entered):
+    """KiPI 1.0.2 (#261) takes an undriven line at the logic family's VOH and VOL, where its
+    last driver left it: a hiz victim at 3.3 V sits at 2.4 V held high (VIH 2.0 V) and 0.4 V
+    held low (VIL 0.8 V), a 0.4 V margin, and is judged. KiPI 1.0.1 put it at 1.65 V held high,
+    under VIH, and Coppernicus did not judge it."""
     hiz = entered.victim("buried hiz")
-    assert hiz.margin_v == pytest.approx(0.35)
-    assert hiz.passed is None
-    assert hiz.not_judged.startswith("held high it sits at 1.65 V, beyond its 2 V threshold: no "
-                                     "margin left")
-    assert entered.verdict == "not_judged"
-    assert {e["item"] for e in entered.not_judged} == {"buried hiz"} | (
-        set() if entered.victim("sw lvds").passed is not None else {"sw lvds"})
-    high = next(s for s in hiz.states if s["name"] == "high")
-    assert high["level_v"] == pytest.approx(1.65) and high["threshold_v"] == pytest.approx(2.0)
+    assert hiz.margin_v == pytest.approx(0.4) and hiz.ratio == pytest.approx(hiz.peak_v / 0.4)
+    assert hiz.passed is (hiz.peak_v <= 0.4) and hiz.not_judged == ""
+    high, low = (next(s for s in hiz.states if s["name"] == n) for n in ("high", "low"))
+    assert (high["level_v"], high["threshold_v"], high["margin_v"]) == \
+        (pytest.approx(2.4), pytest.approx(2.0), pytest.approx(0.4))
+    assert (low["level_v"], low["threshold_v"], low["margin_v"]) == \
+        (pytest.approx(0.4), pytest.approx(0.8), pytest.approx(0.4))
+    assert "buried hiz" not in {e["item"] for e in entered.not_judged}
+    line = next(a for a in entered.assumptions if a.startswith("Victim buried hiz: undriven"))
+    assert "VOH and VOL" in line and "held high 2.4 V, held low 0.4 V" in line
+
+
+@pytest.fixture(scope="module")
+def past():
+    """Two victims whose held-high level is already under VIH at 2.5 V (KiPI's parallel
+    terminations: 25 Ω into 50 Ω, 1.67 V under VIH 1.7 V): one on the parallel preset, one
+    with the same terminations entered (custom). Every other value entered (Qrr 5 nC)."""
+    from coppernicus.engine.noise import solve_aggressor
+    from coppernicus.engine.synthetic import coupled_noise_project
+    p = coupled_noise_project(qrr_nc=5.0, logic_v=2.5)
+    p.victims = [Victim("SIG_LOOP", name="preset", preset="parallel", driver_ref="U5", driver_pins=["1"],
+                        receiver_ref="U6", receiver_pins=["1"], logic_v=2.5),
+                 Victim("SIG_SW", name="entered", preset="custom", driver_ohm=25.0, receiver_ohm=1e6,
+                        receiver_pf=3.0, termination_ohm=50.0, driver_ref="U3", driver_pins=["1"],
+                        receiver_ref="U4", receiver_pins=["1"], logic_v=2.5)]
+    return solve_aggressor(_board(), p, "U1")
+
+
+PAST = "held high it sits at 1.67 V, under its 1.7 V threshold"
+
+
+def test_a_line_already_past_its_threshold_fails_when_entered_and_is_not_judged_on_a_preset(past):
+    """KiPI 1.0.2's margins are signed (#261): a held state already past its threshold has a
+    margin under zero. The owner's decision (2026-11-30): with the terminations the user
+    entered the victim fails (no noise is needed); on a preset's table it is not judged, with
+    the reason. Neither has a ratio."""
+    preset, entered = past.victim("preset"), past.victim("entered")
+    load = 1 / (1 / 50 + 1 / 1e6)                       # the termination ∥ the receiver
+    for v in (preset, entered):
+        assert v.margin_v == pytest.approx(2.5 * load / (25 + load) - 1.7) and v.margin_v < 0
+        assert v.ratio is None
+        high = next(s for s in v.states if s["name"] == "high")
+        assert high["margin_v"] == pytest.approx(v.margin_v)
+        assert not any("so the victim fails" in w for w in v.warnings)
+        assert any(w.endswith("threshold: no margin left") for w in v.warnings)
+    assert preset.passed is None and preset.not_judged == (
+        f"{PAST}: no margin left on the parallel preset's terminations, which may not be this "
+        "line's (enter its own as a custom victim to judge it)")
+    assert entered.passed is False and entered.not_judged == ""
+    assert past.verdict == "fail"
+    [failed] = past.failed
+    assert failed["item"] == "entered" and failed["reason"].startswith(
+        f"{PAST}: no margin left, so it fails with no noise at all (the terminations entered; peak ")
+    assert [e["item"] for e in past.not_judged] == ["preset"]
+    lines = {v: next(a for a in past.assumptions if a.startswith(f"Victim {v}: {PAST}"))
+             for v in ("preset", "entered")}
+    assert lines["entered"].endswith("no margin left, so no noise is needed to cross it; it fails "
+                                     "(the terminations entered).")
+    assert "not judged: the parallel preset's terminations" in lines["preset"]
+
+
+def test_an_entered_line_past_its_threshold_fails_whatever_the_stand_ins(past):
+    """The stand-ins (Qrr, Coss, guessed ends...) change the noise, not the held level: an
+    entered victim with no margin left fails even while one is in play."""
+    import dataclasses
+
+    from coppernicus.coupled_noise import victim_verdict
+    entered = dataclasses.replace(past.victim("entered"), stand_ins=["Qrr not entered on phase 1"])
+    preset = dataclasses.replace(past.victim("preset"), stand_ins=["Qrr not entered on phase 1"])
+    assert victim_verdict(entered) == (False, "")
+    assert victim_verdict(preset)[0] is None and victim_verdict(preset)[1].startswith(PAST)
+    zero = dataclasses.replace(entered, margin_v=0.0, states=[{**entered.states[0], "margin_v": 0.0},
+                                                              entered.states[1]])
+    assert victim_verdict(zero) == (False, "")          # exactly 0: no division, a fail
+
+
+def test_no_output_gives_a_ratio_or_percentage_of_a_margin_that_is_gone(past, tmp_path):
+    """The summary (CLI --json, MCP), the CLI text, the HTML page, the CI summary, the PNG
+    plot and the app's rows, cards and notes: no ratio, no percentage, no "inf" for the two
+    victims with no margin left; the margin itself reads "none left"."""
+    import json
+    import re
+
+    from coppernicus.ci import noise_markdown
+    from coppernicus.coupled_noise import noise_summary, noise_text, write_png
+    from coppernicus.report import write_noise_report
+    doc = noise_summary([past])
+    for v in doc["aggressors"][0]["victims"]:
+        assert v["ratio"] is None and v["margin_mv"] < 0 and v["passed"] in (False, None)
+    texts = {"json": json.dumps(doc, ensure_ascii=False), "text": "\n".join(noise_text(doc)),
+             "ci": "\n".join(noise_markdown("p", doc)),
+             "html": write_noise_report(doc, tmp_path / "n.html").read_text(encoding="utf-8")}
+    try:
+        from coppernicus.app.noise_panel import notes_text, victim_rows
+        from coppernicus.app.verdict import noise_cards
+        texts["rows"] = repr(victim_rows(past))
+        texts["notes"] = notes_text(past)
+        cards = noise_cards(past)
+        texts["cards"] = repr(cards)
+        assert cards[0].value.startswith("entered ") and cards[0].detail.startswith("no margin left")
+        assert [r[3] for r in victim_rows(past)] == ["none left: past its threshold"] * 2
+    except ImportError:              # no Qt here: the app's words are checked where it is
+        pass
+    write_png(past, tmp_path / "n.png")
+    for where, text in texts.items():
+        assert not re.search(r"-\s*\d[\d.]*\s*%", text), where
+        assert "% of its margin" not in text and "% of the margin" not in text, where
+        assert not re.search(r"\binf\b", text, re.IGNORECASE), where
+    assert "margin none left: past its threshold" in texts["text"]
+    assert "none left: past its threshold" in texts["html"] and "none left: past its threshold" in texts["ci"]
 
 
 # ---------------------------------------------------------------------- mapping

@@ -3,9 +3,11 @@
 A victim is judged only against a margin the user gave (``noise_margin_v``, a named preset's
 own margin, or the JESD8 levels of an entered ``logic_v``), and only while no KiPI stand-in
 is in play (Coss, Qrr, a capacitor without a model, assumed εr, guessed ends, a coupling
-mechanism left out, harmonics cut short, a line already past its threshold). Ripple and the
-radiated estimate are never judged here. Rules: ``docs/engine-mapping.md`` (Task 10,
-Verdicts).
+mechanism left out, harmonics cut short). A line whose held level is already past its
+threshold (KiPI's margin of zero or less) fails when its terminations were entered (a custom
+victim) and is not judged on a preset's terminations; no ratio or percentage of such a margin
+is given. Ripple and the radiated estimate are never judged here. Rules:
+``docs/engine-mapping.md`` (Task 10, Verdicts).
 """
 
 from __future__ import annotations
@@ -17,17 +19,40 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from coppernicus.project import CUSTOM_PRESET
 from coppernicus.results import NoiseResult, VictimResult
 
 # ---------------------------------------------------------------------- verdicts
 
+def past_text(v: VictimResult) -> str:
+    """"held high it sits at 1.67 V, under its 1.7 V threshold" for each held state already
+    past its threshold (a margin of zero or less)."""
+    return "; ".join(f"held {s['name']} it sits at {s['level_v']:.3g} V, "
+                     f"{'under' if s['name'] == 'high' else 'over'} its {s['threshold_v']:.3g} V threshold"
+                     for s in v.states if s.get("margin_v") is not None and s["margin_v"] <= 0)
+
+
+def no_margin(v: VictimResult) -> bool:
+    """A margin that is zero or less: a held state already past its threshold (KiPI 1.0.2's
+    signed margin, kipi/noise/model.py:131-153), which no noise is needed to cross."""
+    return v.margin_v is not None and v.margin_v <= 0
+
+
 def victim_verdict(v: VictimResult) -> Tuple[Optional[bool], str]:
     """(passed, why not judged): ``(None, "")`` without a margin (ranked); ``(None, reason)``
-    when the margin the user meant cannot be had (a logic_v off KiPI's JESD8 table) or while a
-    stand-in is in play, whatever the peak; else ``peak_v <= margin_v`` (KiPI's rule,
-    kipi/noise/result.py:76-82)."""
+    when the margin the user meant cannot be had (a logic_v off KiPI's JESD8 table); with no
+    margin left (a held state already past its threshold) a fail when the user entered the
+    terminations (a custom victim), whatever the stand-ins (they change the noise, not the
+    level), and ``(None, reason)`` on a preset's; ``(None, reason)`` while a stand-in is in
+    play, whatever the peak; else ``peak_v <= margin_v`` (KiPI's rule,
+    kipi/noise/result.py:83-91)."""
     if v.margin_v is None:
         return None, v.margin_note
+    if no_margin(v):
+        if v.preset == CUSTOM_PRESET:
+            return False, ""
+        return None, (f"{past_text(v)}: no margin left on the {v.preset} preset's terminations, "
+                      "which may not be this line's (enter its own as a custom victim to judge it)")
     if v.stand_ins:
         return None, (f"{'; '.join(v.stand_ins)}; peak {v.peak_v * 1e3:.4g} mV = "
                       f"{100.0 * v.peak_v / v.margin_v:.3g} % of the margin")
@@ -35,6 +60,10 @@ def victim_verdict(v: VictimResult) -> Tuple[Optional[bool], str]:
 
 
 def _fail_reason(v: VictimResult) -> str:
+    if no_margin(v):
+        return (f"{past_text(v)}: no margin left, so it fails with no noise at all (the terminations "
+                f"entered; peak {v.peak_v * 1e3:.4g} mV at {v.receiver or 'the receiver'}, mostly "
+                f"{v.dominant or '-'})")
     return (f"peak {v.peak_v * 1e3:.4g} mV at {v.receiver or 'the receiver'}, above its margin "
             f"{v.margin_v * 1e3:.4g} mV ({100.0 * v.peak_v / v.margin_v:.3g} %; mostly {v.dominant})")
 
@@ -230,6 +259,18 @@ def _hz(f) -> str:
     return f"{f:.4g} Hz"
 
 
+NO_MARGIN_WORDS = "none left: past its threshold"
+
+
+def margin_words(margin_mv) -> str:
+    """A victim's margin as the tables show it: "12.3 mV", "none left: past its threshold" when
+    it is zero or less (a held state already past its threshold)."""
+    x = _num(margin_mv)
+    if x is not None and x <= 0:
+        return NO_MARGIN_WORDS
+    return _mv_text(margin_mv)
+
+
 def _mv_text(x) -> str:
     """A voltage given in mV, in mV below 1 V and in V above."""
     if x is None:
@@ -263,6 +304,8 @@ def noise_text(doc: Dict[str, Any]) -> List[str]:
         for v in a["victims"]:
             if v["margin_mv"] is not None and v["ratio"] is not None:
                 margin = f", margin {_mv_text(v['margin_mv'])} ({100 * v['ratio']:.3g} %)"
+            elif v["margin_mv"] is not None and v["margin_mv"] <= 0:
+                margin = f", margin {NO_MARGIN_WORDS}"
             else:
                 margin = ", not judged" if v["not_judged"] else ", no margin set"
             tag = {True: "  PASS", False: "  FAIL"}.get(v["passed"], "")
@@ -346,7 +389,7 @@ def draw_waveforms(fig, r: NoiseResult) -> None:
     for k, v in enumerate(r.victims):
         c = COLORS[k % len(COLORS)]
         axes[3].plot(*_two(r, v.receiver_v * 1e3), color=c, lw=1.0, label=v.name)
-        if v.margin_v is not None:
+        if v.margin_v is not None and v.margin_v > 0:          # none left: no line to draw
             for sign in (1, -1):
                 axes[3].axhline(sign * v.margin_v * 1e3, color=c, lw=0.8, ls="--")
     axes[3].set_ylabel("victims (mV)")

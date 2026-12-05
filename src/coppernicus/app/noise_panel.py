@@ -77,6 +77,7 @@ from coppernicus.app.panels import (
 from coppernicus.app.units import UNIT_TIP, Unit, UnitValidator
 from coppernicus.app.verdict import VerdictHeader, noise_cards
 from coppernicus.app.worker import add_fallback
+from coppernicus.coupled_noise import NO_MARGIN_WORDS
 from coppernicus.engine.meshing import session as meshing
 from coppernicus.engine.pisetup import terminal_names  # engine names; fsw_default mirrors the engine
 from coppernicus.impedance import hz_text
@@ -638,7 +639,8 @@ def victim_rows(r, stale: bool = False) -> List[Tuple[str, ...]]:
         else:
             why = "no noise margin set: ranked, not judged"
         ends = f"{v.driver} → {v.receiver} ({'entered' if v.ends_entered else 'guessed by KiPI'})"
-        rows.append((v.name, v.net, _volts(v.peak_v), _volts(v.margin_v),
+        margin = NO_MARGIN_WORDS if v.margin_v is not None and v.margin_v <= 0 else _volts(v.margin_v)
+        rows.append((v.name, v.net, _volts(v.peak_v), margin,
                      f"{100 * v.ratio:.3g}" if v.ratio is not None else "-",
                      _verdict_word(v) + (STALE_MARK if stale else ""),
                      v.dominant or "-", *(_volts(v.peak_by_v[k]) if k in v.peak_by_v else "-"

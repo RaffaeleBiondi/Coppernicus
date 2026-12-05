@@ -61,6 +61,32 @@ def test_noise_exit_codes_and_json(write, tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["verdict"] == "not_judged"
 
 
+def test_a_line_already_past_its_threshold_exits_1_when_entered_and_3_on_a_preset(write, tmp_path, capsys):
+    """KiPI's parallel terminations at 2.5 V hold the line at 1.67 V, under VIH 1.7 V: entered
+    as a custom victim it fails (exit 1); on the parallel preset it is not judged (exit 3).
+    The JSON has no ratio for it and no percentage in any reason."""
+    from coppernicus.project import Victim
+    path = write(board_model=False)
+    out = ["--json", "--out", str(tmp_path / "o")]
+    p = Project.load(path)
+    entered = Victim("SIG_SW", name="entered", preset="custom", driver_ohm=25.0, receiver_ohm=1e6,
+                     receiver_pf=3.0, termination_ohm=50.0, driver_ref="U3", driver_pins=["1"],
+                     receiver_ref="U4", receiver_pins=["1"], logic_v=2.5)
+    preset = Victim("SIG_LOOP", name="preset", preset="parallel", driver_ref="U5", driver_pins=["1"],
+                    receiver_ref="U6", receiver_pins=["1"], logic_v=2.5)
+    for victims, code, verdict in (([entered], EXIT_LIMIT, "fail"),
+                                   ([preset], EXIT_NOT_JUDGED, "not_judged")):
+        p.victims = victims
+        p.save(path)
+        assert main(["noise", str(path), *out]) == code
+        doc = json.loads(capsys.readouterr().out)
+        (v,) = doc["aggressors"][0]["victims"]
+        assert doc["verdict"] == verdict and v["ratio"] is None and v["margin_mv"] < 0
+        [entry] = doc["failed"] or doc["not_judged"]
+        assert entry["reason"].startswith("held high it sits at 1.67 V, under its 1.7 V threshold: "
+                                          "no margin left") and "%" not in entry["reason"]
+
+
 def test_noise_errors(write, tmp_path, capsys):
     path = write(board_model=False)
     assert main(["noise", str(tmp_path / "missing.coppernicus.yml")]) == EXIT_ERROR

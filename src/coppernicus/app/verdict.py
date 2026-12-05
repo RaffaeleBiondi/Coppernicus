@@ -303,9 +303,15 @@ def noise_cards(r) -> List[CardData]:
     from coppernicus.impedance import hz_text
     cards: List[CardData] = []
     if r.victims:
-        v = max(r.victims, key=lambda x: (x.ratio if x.ratio is not None else -1.0, x.peak_v))
-        detail = (f"{100 * v.ratio:.3g} % of its {v.margin_v * 1e3:.4g} mV margin" if v.ratio is not None
-                  else "no margin set: ranked")
+        # A failed victim first (one with no margin left has no ratio), then the largest ratio.
+        v = max(r.victims, key=lambda x: (x.passed is False, x.ratio if x.ratio is not None else -1.0,
+                                          x.peak_v))
+        if v.ratio is not None:
+            detail = f"{100 * v.ratio:.3g} % of its {v.margin_v * 1e3:.4g} mV margin"
+        elif v.margin_v is not None and v.margin_v <= 0:
+            detail = "no margin left: a held state is already past its threshold"
+        else:
+            detail = "no margin set: ranked"
         cards.append(CardData("Worst victim", f"{v.name} {v.peak_v * 1e3:.4g} mV", detail,
                               "fail" if v.passed is False else ""))
     if r.ripple:
