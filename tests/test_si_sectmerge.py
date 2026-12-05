@@ -505,10 +505,11 @@ def test_the_merge_tolerance_option_round_trips_and_is_omitted_at_its_default(tm
 # ---- the quick level -------------------------------------------------------------------------------------
 
 
-def test_the_quick_level_is_one_2h_solve_flagged_and_cached_apart(tmp_path):
-    """ExtractorSettings.quick: every cut one 2h solve (one mesh level, no skin factor), its estimate the
-    stated bound QUICK_BOUND_PCT, flagged quick; never served from or into the full-accuracy entries; its Z
-    within the bound of the full extraction's (the microstrip, the neighbour board)."""
+def test_the_quick_level_is_a_4h_and_a_2h_solve_flagged_and_cached_apart(tmp_path):
+    """ExtractorSettings.quick: every cut a 4h and a 2h solve (no extrapolation, no skin factor), its Z and
+    delay the 2h ones, its estimate the 4h → 2h change × QUICK_FACTOR, flagged quick; never served from or
+    into the full-accuracy entries; the full extraction's Z and delay within that estimate (the microstrip,
+    the neighbour board)."""
     for make, window in ((syn.microstrip_board, None), (syn.neighbour_board, 0.7)):
         cache = X.ExtractionCache(tmp_path / make.__name__)
         full = _channel(make(), cache, window_mm=window)
@@ -517,12 +518,14 @@ def test_the_quick_level_is_one_2h_solve_flagged_and_cached_apart(tmp_path):
         again = _channel(make(), cache, window_mm=window)
         assert again.counts["solves"] == 0
         for e in quick.cuts.values():
-            assert e.quick and len(e.mesh_nodes) == 1 and e.skin is None
-            assert e.estimate_pct == X.QUICK_BOUND_PCT and not e.within_target
+            assert e.quick and len(e.mesh_nodes) == 2 and e.mesh_nodes[0] < e.mesh_nodes[1] and e.skin is None
+            assert e.estimate_pct == e.discretisation_error_pct > 0.0
+            assert e.within_target == (e.estimate_reliable and e.estimate_pct <= e.target_error_pct)
         for k, e in quick.cuts.items():
             f = full.cuts.get(k)
             if f is not None and f.z_line_ohm and e.z_line_ohm:
-                assert 100 * abs(e.z_line_ohm / f.z_line_ohm - 1.0) <= X.QUICK_BOUND_PCT
+                assert 100 * abs(e.z_line_ohm / f.z_line_ohm - 1.0) <= e.estimate_pct
+                assert 100 * abs(e.delay_s_per_m / f.delay_s_per_m - 1.0) <= e.estimate_pct
         assert all(not e.quick for e in full.cuts.values())
 
 
@@ -543,6 +546,146 @@ def test_quick_in_the_service_flags_every_section_and_warns_once_per_channel(tmp
     assert not any("quick" in s for c in plain["channels"] for leg in c["legs"] for s in leg["segments"])
     for c in doc["channels"]:
         assert sum(1 for w in c["warnings"] if QUICK_TEXT in w) == 1
+
+
+def test_the_quick_target_defaults_to_5_round_trips_and_is_refused_above_10(tmp_path):
+    """si.options.quick_error_pct (owner ruling 2026-12-05): default the extractor's QUICK_TARGET_PCT, 5 (not
+    written then); a set value read back, written and passed to the extractor; 0 or below, above 10 (the
+    usual fabrication tolerance), not a number or true/false refused; the extractor refuses the same."""
+    from coppernicus.project import QUICK_ERROR_MAX_PCT, Project, SiOptions, SiProject
+    from coppernicus.service import si as S
+    assert SiOptions().quick_error_pct == X.QUICK_TARGET_PCT == 5.0
+    assert QUICK_ERROR_MAX_PCT == X.QUICK_TARGET_MAX_PCT == 10.0
+    assert X.ExtractorSettings().quick_error_pct == 5.0
+    assert "si" not in Project(si=SiProject(options=SiOptions(quick_error_pct=5.0))).to_dict()
+    for t in (0.5, 2, 10):
+        proj = Project(board="b.kicad_pcb", si=SiProject(options=SiOptions(quick_error_pct=float(t))))
+        path = tmp_path / f"p{t}.coppernicus.yml"
+        proj.save(path)
+        back = Project.load(path)
+        assert back.si.options.quick_error_pct == t
+        assert back.to_dict()["si"]["options"] == {"quick_error_pct": t}
+        assert S._settings(back, quick=True).quick_error_pct == t
+        assert S._settings(back).control.target_error_pct == 0.5        # the full level's stays its own
+    for bad, why in ((0, "above 0"), (-1, "above 0"), (10.5, "fabrication tolerance"), ("wide", "number"),
+                     (True, "number")):
+        path = tmp_path / "bad.coppernicus.yml"
+        path.write_text(f"board: b.kicad_pcb\nsi:\n  options:\n    quick_error_pct: {bad!r}\n")
+        with pytest.raises(ValueError, match="quick_error_pct") as e:
+            Project.load(path)
+        assert why in str(e.value)
+    for bad in (0.0, 10.5, float("nan"), True):
+        with pytest.raises(ValueError, match="quick_error_pct"):
+            X.ExtractorSettings(quick_error_pct=bad)
+
+
+def test_the_quick_target_is_a_judgement_only(tmp_path):
+    """The quick target judges, never extracts: not in the cache key; a second run at another target reads
+    every cut from the cache with the same numbers and judges them again; a section whose estimate lies
+    between the full level's 0.5 % and the quick level's 5 % is within the target in quick mode and above it
+    against the full level's target."""
+    board = syn.microstrip_board()
+    cache = X.ExtractionCache(tmp_path / "c")
+    at5 = _channel(board, cache, settings=X.ExtractorSettings(quick=True))
+    ests = [s.error_estimate_pct for s in at5.segments if s.error_estimate_pct is not None]
+    assert ests and all(0.5 < e <= 5.0 for e in ests)          # the synthetic microstrip's: about 1.8 %
+    assert all(s.within_target for s in at5.segments) and at5.within_target
+    at_full = _channel(board, cache, settings=X.ExtractorSettings(quick=True, quick_error_pct=0.5))
+    assert at_full.counts["solves"] == 0 and at_full.counts["cut_hits"] == at5.counts["distinct_cuts"]
+    assert not any(s.within_target for s in at_full.segments)
+    for a, b in zip(at5.segments, at_full.segments):
+        ea, eb = a.extraction, b.extraction
+        assert (ea.z_line_ohm, ea.delay_s_per_m, a.error_estimate_pct) == (eb.z_line_ohm, eb.delay_s_per_m,
+                                                                           b.error_estimate_pct)
+        assert b.extraction.target_error_pct == 0.5 and a.extraction.target_error_pct == 5.0
+    cut = next(iter(at5.segments)).cut
+    assert X.cache_key(cut, X.ExtractorSettings(quick=True)) == \
+        X.cache_key(cut, X.ExtractorSettings(quick=True, quick_error_pct=0.5))
+    e = X.extract_cut(cut, X.ExtractorSettings(quick=True, quick_error_pct=1.0), cache=cache)
+    assert e.from_cache and e.target_error_pct == 1.0 and e.within_target == (e.estimate_pct <= 1.0)
+
+
+def _quick_project(tmp_path, example: str, target=None):
+    """A copy of examples/si/<example> (with its board) whose si.options.quick_error_pct is ``target``."""
+    import shutil
+    from pathlib import Path
+
+    from coppernicus.project import Project
+    src = Path(__file__).resolve().parents[1] / "examples" / "si"
+    folder = tmp_path / f"{example}-{target}"
+    folder.mkdir(exist_ok=True)
+    shutil.copy(src / "si.kicad_pcb", folder / "si.kicad_pcb")
+    proj = Project.load(src / f"{example}.coppernicus.yml")
+    if target is not None:
+        proj.si.options.quick_error_pct = float(target)
+    path = folder / f"{example}.coppernicus.yml"
+    proj.save(path)
+    return path
+
+
+def test_the_quick_target_shows_in_the_document_and_never_changes_a_verdict(tmp_path, monkeypatch):
+    """si_extract(quick=True): the document, its text and the solve's page give the mode and the target in
+    use (default or set); a section above the quick target is reported, never a fail: the verdicts, the
+    failed and not-judged items and the exit code are the same at either target, and the second run reads
+    every cut from the cache."""
+    from coppernicus import cli
+    from coppernicus.engine.si.extract import QUICK_TEXT
+    from coppernicus.report import write_si_report
+    from coppernicus.service import si as S
+    from coppernicus.signal_integrity import si_text, solve_text
+    monkeypatch.setenv(X.CACHE_ENV, str(tmp_path / "cache"))
+    docs = {}
+    for target in (None, 1.0):
+        docs[target] = S.si_extract(_quick_project(tmp_path, "si-tight", target),
+                                    out_dir=tmp_path / f"o{target}", quick=True, material_ranges=False)
+    d5, d1 = docs[None], docs[1.0]
+    assert d5["extraction_mode"] == {"mode": "quick", "target_pct": 5.0, "target_default": True,
+                                     "target_key": "si.options.quick_error_pct",
+                                     "text": "quick: target 5 % (default), per-section estimate, pessimistic"}
+    assert d1["extraction_mode"]["text"] == "quick: target 1 % (set), per-section estimate, pessimistic"
+    assert "Extraction: quick: target 5 % (default)" in "\n".join(si_text(d5))
+    assert d1["stats"]["solves"] == 0
+    segs = {t: [s for c in d["channels"] for leg in c["legs"] for s in leg["segments"]]
+            for t, d in docs.items()}
+    assert all(1.0 < s["estimate_pct"] <= 5.0 for s in segs[None])
+    assert all(s["within_target"] for s in segs[None]) and not any(s["within_target"] for s in segs[1.0])
+    assert all("above the 1 % target (reported, not a fail)" in s["accuracy_reason"] for s in segs[1.0])
+    for key in ("verdict", "failed", "not_judged"):
+        assert d5[key] == d1[key]
+    assert [s["verdict"] for s in segs[None]] == [s["verdict"] for s in segs[1.0]]
+    assert cli._exit_for_si(d5) == cli._exit_for_si(d1)
+    warn = next(w for c in d1["channels"] for w in c["warnings"] if QUICK_TEXT in w)
+    assert "quick target 1 % (set; default 5 %" in warn and "the full level" in warn
+    assert "never a fail" in warn
+    plain = S.si_extract(_quick_project(tmp_path, "si-tight"), out_dir=tmp_path / "full",
+                         material_ranges=False)
+    assert plain["extraction_mode"]["text"] == "full: target 0.5 % (default)"
+    solved = S.solve_si(_quick_project(tmp_path, "si-line", 2.0), out_dir=tmp_path / "solve", quick=True)
+    assert solved["extraction_mode"]["text"].startswith("quick: target 2 % (set)")
+    assert "Extraction: quick: target 2 % (set)" in "\n".join(solve_text(solved))
+    page = write_si_report(solved, tmp_path / "page.html").read_text(encoding="utf-8")
+    assert "Extraction: quick: target 2 % (set), per-section estimate, pessimistic" in page
+
+
+def test_the_quick_estimate_covers_the_layer_change_cut_the_old_constant_did_not():
+    """The reason the quick level's constant bound (2.25 %) could not stay: on the synthetic layer change one
+    cut's 2h value lies more than 2.25 % from the full extraction's; the per-cut estimate covers it, as every
+    cut of the board."""
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = X.ExtractionCache(Path(tmp))
+        full = _channel(syn.layer_change_board(), cache, workers=2)
+        quick = _channel(syn.layer_change_board(), cache, settings=X.ExtractorSettings(quick=True), workers=2)
+    errs = []
+    for k, q in quick.cuts.items():
+        f = full.cuts.get(k)
+        if f is None or not f.z_line_ohm or not q.z_line_ohm:
+            continue
+        err = 100 * max(abs(q.z_line_ohm / f.z_line_ohm - 1.0), abs(q.delay_s_per_m / f.delay_s_per_m - 1.0))
+        assert err <= q.estimate_pct
+        errs.append(err)
+    assert errs and max(errs) > 2.25
 
 
 def test_the_quick_flag_on_the_command_line():

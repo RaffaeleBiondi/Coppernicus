@@ -172,6 +172,7 @@ from coppernicus.engine.si.xsection import (
 )
 from coppernicus.engine.si.xsection_accuracy import (
     HELD_PREFIX,
+    LEVEL_RATIO,
     VALIDATED_ESTIMATE_FACTOR,
     ErrorControl,
     PairModes,
@@ -273,17 +274,31 @@ def hold_text() -> str:
             "was accepted on, per window class, with the line's own extrapolation order)")
 
 
-#: The quick level's stated bound (%, opt-in ``ExtractorSettings.quick``): one solve on the 2h mesh per cut,
-#: no Richardson extrapolation, no box check, no skin factor, so no per-cut estimate. The 2h level's bias
-#: against full accuracy (the line-scoped values, :data:`_LINE_SCOPED`), |Z_2h / Z_full − 1|, measured on the
-#: synthetic dense board (test_si_sections_batch.py's dense_board, its 251 final cuts with section merging):
-#: at most 1.69 % on Z (median 0.43 %), 0.30 % on the delay per unit length, Z_2h below full accuracy on
-#: every cut; plus a third: 2.25 %. A stated bound, not a per-cut estimate.
-QUICK_BOUND_PCT = 2.25
+#: The quick level (opt-in ``ExtractorSettings.quick``): per cut, solves on the 4h and 2h meshes of the full
+#: extraction's sequence, the 2h values as they come (no Richardson extrapolation, no box check, no skin
+#: factor). Its per-cut estimate: the 4h → 2h change of the line's Z and delay × QUICK_FACTOR, the error left
+#: at 2h when the convergence is monotone with an order of at least the extraction's floor (0.5):
+#: |v_2h − v_full| = |v_4h − v_2h| / (2^p − 1) ≤ |v_4h − v_2h| / (√2 − 1). Coordinator ruling 2026-12-05
+#: (it replaces a constant bound).
+QUICK_FACTOR = 1.0 / (2.0 ** 0.5 - 1.0)
+#: The quick level's own target (owner ruling 2026-12-05; ``ExtractorSettings.quick_error_pct``, the project's
+#: ``si.options.quick_error_pct``): half the usual ±10 % controlled-impedance fabrication tolerance, for
+#: exploring and comparing variants, not for sign-off near a limit (the full level, 0.5 %, is the reference
+#: there). At most QUICK_TARGET_MAX_PCT: a target above that tolerance says nothing about the line. A
+#: judgement only: never in a cache key, and quick's extraction (its subdivision included) never depends on
+#: it.
+QUICK_TARGET_PCT = 5.0
+QUICK_TARGET_MAX_PCT = 10.0
 #: The text of a quick cut's estimate and of its warning.
-QUICK_TEXT = (f"quick level: one solve on the 2h mesh, no extrapolation, no box check, no skin factor; the "
-              f"Z0 and delay carry the stated bound {QUICK_BOUND_PCT:g} % (the 2h level's bias on the "
-              "synthetic dense board plus a third), not a per-cut estimate")
+QUICK_TEXT = ("quick level: solves on the 4h and 2h meshes, the 2h values as they come (no extrapolation, no "
+              f"box check, no skin factor); each cut's estimate is its 4h → 2h change × {QUICK_FACTOR:.3g} = "
+              "1/(2^0.5 − 1) (the error left at 2h when the convergence is monotone with an order of at "
+              "least the extraction's floor 0.5)")
+#: What backs the quick estimate (ruling 2026-12-05), for the warning: synthetic and run-time statements only.
+QUICK_EVIDENCE = ("each section's own estimate is its bound: it covered the full extraction's value on "
+                  "every cut of the synthetic test boards and of the Task 0.3 reference cases, and on every "
+                  "cut of a private sample (checked privately); it is pessimistic, about 6 × the actual "
+                  "error (median)")
 CACHE_ENV = "COPPERNICUS_CACHE_DIR"
 CACHE_SUBDIR = "si-xsection"
 CACHE_FORMAT = 1
@@ -381,7 +396,9 @@ class ExtractorSettings:
     bound, :data:`DEFAULT_MAX_WINDOW_FACTOR`); ``max_subdivision_depth``,
     ``min_segment_mm``, ``variation_share``: the subdivision of non-uniform sections;
     ``merge_tolerance_pct``: the section merge's tolerance (:data:`MERGE_TOL_PCT`); ``quick``: the quick
-    level (:data:`QUICK_BOUND_PCT`: one 2h solve per cut, stored apart from full-accuracy results)."""
+    level (:data:`QUICK_FACTOR`: 4h and 2h solves per cut, stored apart from full-accuracy results);
+    ``quick_error_pct``: the quick level's target (:data:`QUICK_TARGET_PCT`; a judgement only, not in
+    :meth:`solve_key`: the subdivision keeps ``control.target_error_pct`` in both levels)."""
     etch_top_width_reduction_mm_per_mm: float = 0.0
     etch_inner_base: str = "bottom"
     etch_base_by_layer: Tuple[Tuple[str, str], ...] = ()
@@ -394,6 +411,7 @@ class ExtractorSettings:
     variation_share: float = DEFAULT_VARIATION_SHARE
     merge_tolerance_pct: float = MERGE_TOL_PCT
     quick: bool = False
+    quick_error_pct: float = QUICK_TARGET_PCT
 
     def __post_init__(self):
         object.__setattr__(self, "etch_base_by_layer", tuple(tuple(p) for p in self.etch_base_by_layer))
@@ -418,6 +436,10 @@ class ExtractorSettings:
             raise ValueError(f"merge_tolerance_pct must be >= 0, not {self.merge_tolerance_pct!r}")
         if not isinstance(self.quick, bool):
             raise ValueError(f"quick must be True or False, not {self.quick!r}")
+        q = self.quick_error_pct
+        if isinstance(q, bool) or not (isinstance(q, (int, float)) and math.isfinite(q)
+                                       and 0 < q <= QUICK_TARGET_MAX_PCT):
+            raise ValueError(f"quick_error_pct must be in (0, {QUICK_TARGET_MAX_PCT:g}], not {q!r}")
 
     def base_of(self, layer: str) -> str:
         return dict(self.etch_base_by_layer).get(layer, self.etch_inner_base)
@@ -1012,10 +1034,20 @@ def extract_cut(cut: Cut, settings: Optional[ExtractorSettings] = None, *,
     stored = cache.get(key)
     if stored is not None:
         try:
-            return CutExtraction.from_json(stored, line_net=cut.signal.net)
+            return _judged(CutExtraction.from_json(stored, line_net=cut.signal.net), settings)
         except (KeyError, TypeError, ValueError, AttributeError):
             pass                                            # an entry of another layout: solve again
     return _solve_cut(cut, settings, cache, key)
+
+
+def _judged(e: CutExtraction, settings: ExtractorSettings) -> CutExtraction:
+    """``e`` judged against ``settings``' own target: a quick cut's target is ``quick_error_pct``, which is
+    not in its cache key (a judgement), so a stored one is judged again; any other cut as it is."""
+    if not e.quick:
+        return e
+    target = float(settings.quick_error_pct)
+    return replace(e, target_error_pct=target,
+                   within_target=bool(e.estimate_reliable and e.estimate_pct <= target))
 
 
 def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExtraction, bool]:
@@ -1096,22 +1128,24 @@ def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExt
 
 
 def _quick_result(cut: Cut, settings: ExtractorSettings, key: str) -> CutExtraction:
-    """One cut on the quick level (:data:`QUICK_BOUND_PCT`): one solve on the 2h mesh, its matrices as
-    they come (no extrapolation), no box check, no skin factor; the estimate the stated bound, the
-    discretisation part; a line with more than half its charge on the box has no reference (Task 0.3's
-    rule on one level)."""
+    """One cut on the quick level (:data:`QUICK_FACTOR`): solves on the 4h and 2h meshes, the 2h matrices
+    as they come (no extrapolation), no box check, no skin factor; the estimate the 4h → 2h change of the
+    line's Z and delay × QUICK_FACTOR (the discretisation part); a line with more than half its charge on the
+    box at 2h has no reference (Task 0.3's rule on one level)."""
     from coppernicus.engine.si.xsection_accuracy import ASYMMETRY_WARN, NO_REFERENCE_BOX_SHARE, pair_modes
     t0 = time.perf_counter()
     retried: Optional[str] = None
 
     def one(c: Cut):
         b = cut_cross_section(c, settings)
-        return b, solve(b.section, resolved(b.section, settings.mesh).refined(COARSE_REFINEMENT))
+        s = resolved(b.section, settings.mesh)
+        return b, solve(b.section, s.refined(COARSE_REFINEMENT)), solve(b.section, s.refined(
+            COARSE_REFINEMENT / LEVEL_RATIO))
     try:
-        built, r = one(cut)
+        built, r, r4 = one(cut)
     except RuntimeError as first:
         try:
-            built, r = one(_snapped(cut.oriented()))
+            built, r, r4 = one(_snapped(cut.oriented()))
         except (ValueError, RuntimeError):
             raise first from None
         retried = str(first)
@@ -1121,6 +1155,9 @@ def _quick_result(cut: Cut, settings: ExtractorSettings, key: str) -> CutExtract
     names = tuple(r.names)
     no_refs = {n for n, sh in zip(names, share) if sh > NO_REFERENCE_BOX_SHARE}
     no_ref = LINE in no_refs
+    z2, d2, _ = _line_terms(c, c0)
+    z4, d4, _ = _line_terms(np.asarray(r4.c_f_per_m, dtype=float), np.asarray(r4.c0_f_per_m, dtype=float))
+    est = QUICK_FACTOR * 100.0 * max(abs(z2 / z4 - 1.0), abs(d2 / d4 - 1.0))
     z_line = delay = eps_line = z0 = None
     pair = None
     if not no_ref:
@@ -1129,7 +1166,7 @@ def _quick_result(cut: Cut, settings: ExtractorSettings, key: str) -> CutExtract
             z0 = z_line
         elif len(names) == 2 and not no_refs:
             try:
-                pair = pair_modes(c, c0, max_asymmetry_rel=max(QUICK_BOUND_PCT / 100.0, ASYMMETRY_WARN))
+                pair = pair_modes(c, c0, max_asymmetry_rel=max(est / 100.0, ASYMMETRY_WARN))
             except ValueError:
                 pair = None
     kb = [(n, _kb(c, c0, j)) for j, n in enumerate(names) if j > 0]
@@ -1142,19 +1179,19 @@ def _quick_result(cut: Cut, settings: ExtractorSettings, key: str) -> CutExtract
     if retried is not None:
         warnings.append(f"{SNAPPED_TEXT} ({retried}): solved on the second try, a shift below half a "
                         "nanometre")
-    target = float(settings.control.target_error_pct)
+    target = float(settings.quick_error_pct)      # the quick level's own target: a judgement (_judged)
     return CutExtraction(
         cut_key=cut.key, cache_key=key, names=names, nets=tuple(r.nets),
         c_f_per_m=_frozen(c), c0_f_per_m=_frozen(c0), l_h_per_m=_frozen(r.l_h_per_m),
         c_tand_f_per_m=_frozen(r.c_tand_f_per_m), z_line_ohm=z_line, delay_s_per_m=delay,
         eps_eff_line=eps_line, z0_ohm=z0, pair=pair, kb=tuple(kb), held=built.held, floating=built.floating,
-        estimate_pct=QUICK_BOUND_PCT, estimate_reliable=not no_refs,
-        discretisation_error_pct=QUICK_BOUND_PCT, truncation_error_pct=0.0, target_error_pct=target,
-        within_target=not no_refs and QUICK_BOUND_PCT <= target,
+        estimate_pct=est, estimate_reliable=not no_refs,
+        discretisation_error_pct=est, truncation_error_pct=0.0, target_error_pct=target,
+        within_target=not no_refs and est <= target,
         no_reference=no_ref, weak_reference=False,
         box_mm=(built.section.box.x0_mm, built.section.box.x1_mm, built.section.box.z0_mm,
                 built.section.box.z1_mm),
-        mesh_nodes=(int(r.mesh.nodes),), solve_s=time.perf_counter() - t0,
+        mesh_nodes=(int(r4.mesh.nodes), int(r.mesh.nodes)), solve_s=time.perf_counter() - t0,
         assumptions=ASSUMPTIONS + built.assumptions + tuple(r.assumptions) + (QUICK_TEXT,),
         warnings=tuple(warnings), skin=None, skin_reason="quick level: no skin factor", quick=True)
 
@@ -2329,7 +2366,8 @@ class _Batch:
             stored = self.cache.get(cache_key(cut, self.settings))
             if stored is not None:
                 try:
-                    self.done[cut.key] = CutExtraction.from_json(stored, line_net=cut.signal.net)
+                    self.done[cut.key] = _judged(CutExtraction.from_json(stored, line_net=cut.signal.net),
+                                                 self.settings)
                     self.hits += 1
                     continue
                 except (KeyError, TypeError, ValueError, AttributeError):

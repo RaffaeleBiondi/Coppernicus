@@ -1430,8 +1430,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="processes for the cuts to solve (default: 1 in the app, else the CPUs but one, at "
                         "most 6; one for a channel with few cuts)")
     q.add_argument("--quick", action="store_true",
-                   help="the quick level: one 2h solve per section, no extrapolation, box check or skin "
-                        "factor; each Z0 and delay carries a stated bound, not an estimate (flagged)")
+                   help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check or "
+                        "skin factor; each Z0 and delay estimated from its 4h -> 2h change, within the "
+                        "target when at most si.options.quick_error_pct (default 5 %%; flagged)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each leg as it is extracted")
     q.add_argument("--json", action="store_true",
                    help="print a JSON summary on stdout (for scripts and agents)")
@@ -1454,8 +1455,9 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--workers", type=int, metavar="N",
                    help="processes for the cuts to solve (as si extract)")
     q.add_argument("--quick", action="store_true",
-                   help="the quick level: one 2h solve per section, no extrapolation, box check or skin "
-                        "factor; each Z0 and delay carries a stated bound, not an estimate (flagged)")
+                   help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check or "
+                        "skin factor; each Z0 and delay estimated from its 4h -> 2h change, within the "
+                        "target when at most si.options.quick_error_pct (default 5 %%; flagged)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")
@@ -1499,8 +1501,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "refused")
     q.add_argument("--workers", type=int, metavar="N", help="processes for the cuts to solve")
     q.add_argument("--quick", action="store_true",
-                   help="the quick level: one 2h solve per section, no extrapolation, box check or skin "
-                        "factor; each Z0 and delay carries a stated bound, not an estimate (flagged)")
+                   help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check or "
+                        "skin factor; each Z0 and delay estimated from its 4h -> 2h change, within the "
+                        "target when at most si.options.quick_error_pct (default 5 %%; flagged)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each run and stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")

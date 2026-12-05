@@ -434,10 +434,11 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                    channels: Annotated[Optional[list[str]], Field(
                        description="Channels to extract (default: every one).")] = None,
                    quick: Annotated[bool, Field(
-                       description="The quick level (opt-in): one 2h solve per section, no extrapolation, "
-                                   "box check or skin factor; each Z0 and delay carries a stated bound, not "
-                                   "an estimate; each section flagged quick, one warning per "
-                                   "channel.")] = False,
+                       description="The quick level (opt-in): a 4h and a 2h solve per section, no "
+                                   "extrapolation, box check or skin factor; each Z0 and delay estimated "
+                                   "from its 4h -> 2h change, within the target when at most the "
+                                   "project's si.options.quick_error_pct (default 5 %, at most 10); each "
+                                   "section flagged quick, one warning per channel.")] = False,
                    ) -> dict[str, Any]:
         """The line constants of the project's SI channels, as `coppernicus si extract --json`: per
         channel its routes and sections (Z0, delay, R, L, C, G per length) with each one's estimated
@@ -461,9 +462,11 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                  "budget's steps (otherwise refused with the estimate: solve_too_large). Ask "
                                  "the user first.")] = False,
                  quick: Annotated[bool, Field(
-                     description="The quick level (opt-in): one 2h solve per section, no extrapolation, box "
-                                 "check or skin factor; each Z0 and delay carries a stated bound, not an "
-                                 "estimate; each section flagged quick, one warning per channel.")] = False,
+                     description="The quick level (opt-in): a 4h and a 2h solve per section, no "
+                                 "extrapolation, box check or skin factor; each Z0 and delay estimated from "
+                                 "its 4h -> 2h change, within the target when at most the project's "
+                                 "si.options.quick_error_pct (default 5 %, at most 10); each section "
+                                 "flagged quick, one warning per channel.")] = False,
                  ) -> dict[str, Any]:
         """The SI channels' transient, as `coppernicus si solve --json`: each channel extracted, built
         and solved at an accepted time step per corner (simple models: one corner, nominal; a channel
@@ -534,9 +537,11 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                  "solve_too_large). The sweep's totals (expected and worst case) are "
                                  "reported, never refused. Ask the user first.")] = False,
                  quick: Annotated[bool, Field(
-                     description="The quick level (opt-in): one 2h solve per section, no extrapolation, box "
-                                 "check or skin factor; each Z0 and delay carries a stated bound, not an "
-                                 "estimate; each section flagged quick, one warning per channel.")] = False,
+                     description="The quick level (opt-in): a 4h and a 2h solve per section, no "
+                                 "extrapolation, box check or skin factor; each Z0 and delay estimated from "
+                                 "its 4h -> 2h change, within the target when at most the project's "
+                                 "si.options.quick_error_pct (default 5 %, at most 10); each section "
+                                 "flagged quick, one warning per channel.")] = False,
                  ) -> dict[str, Any]:
         """One SI channel solved per sweep value, as `coppernicus si sweep --json` (D9): the nominal channel,
         then each value of each kind the project defines (the channel's sweep: series_r_ohm per series

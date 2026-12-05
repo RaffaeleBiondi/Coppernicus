@@ -101,6 +101,8 @@ from coppernicus.engine.si.extract import (
     D_REL_THRESHOLD_PCT,
     EXTRACTOR_VERSION,
     HOLD_BOUND_PCT,
+    QUICK_EVIDENCE,
+    QUICK_TARGET_PCT,
     ExtractorSettings,
     cache_key,
     default_cache,
@@ -759,7 +761,27 @@ def _settings(project: Project, quick: bool = False) -> ExtractorSettings:
     return ExtractorSettings(etch_top_width_reduction_mm_per_mm=float(k or 0.0), quick=bool(quick),
                              control=ErrorControl(target_error_pct=float(o.extraction_error_pct)),
                              max_window_factor=float(o.max_window_factor),
-                             merge_tolerance_pct=float(o.merge_tolerance_pct))
+                             merge_tolerance_pct=float(o.merge_tolerance_pct),
+                             quick_error_pct=float(o.quick_error_pct))
+
+
+def _target(settings: ExtractorSettings) -> float:
+    """The target the sections are judged against: the quick level's own (``quick_error_pct``) on a quick
+    run, else the extraction's (``control.target_error_pct``)."""
+    return float(settings.quick_error_pct if settings.quick else settings.control.target_error_pct)
+
+
+def extraction_mode(project: Project, quick: bool = False) -> Dict[str, Any]:
+    """The extraction's mode and the target in use (owner ruling 2026-12-05): ``{mode, target_pct,
+    target_default, target_key, text}``, in every document (``extraction_mode``) and its text and page."""
+    settings = _settings(project, quick)
+    target = _target(settings)
+    key = "quick_error_pct" if quick else "extraction_error_pct"
+    default = target == (QUICK_TARGET_PCT if quick else getattr(type(project.si.options)(), key))
+    text = (f"{'quick' if quick else 'full'}: target {target:g} % ({'default' if default else 'set'})"
+            + (", per-section estimate, pessimistic" if quick else ""))
+    return {"mode": "quick" if quick else "full", "target_pct": target, "target_default": default,
+            "target_key": f"si.options.{key}", "text": text}
 
 
 def _stackup(board, project: Project, name: str) -> SiStackup:
@@ -1053,12 +1075,12 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
     if merged:
         warnings.append(merged)
     if settings.quick:
-        warnings.append(_quick_warning(sum(len(leg.segments) for leg in legs)))
+        warnings.append(_quick_warning(sum(len(leg.segments) for leg in legs), settings))
     return SiChannelResult(
         name=plan.name, nets=list(plan.nets), driver=plan.driver, receivers=list(plan.receivers),
         series_parts=list(plan.parts), reference_nets=plan.references, legs=legs, routes=list(plan.routes),
         issues=list(plan.issues), assumptions=list(dict.fromkeys(assumptions)),
-        warnings=list(dict.fromkeys(warnings)), target_pct=settings.control.target_error_pct,
+        warnings=list(dict.fromkeys(warnings)), target_pct=_target(settings),
         short_stretch_mm=SI.SHORT_STRETCH_MM, estimate=estimate, timing_s=timing, counts=dict(counts),
         z0_min_ohm=plan.z0[0], z0_max_ohm=plan.z0[1])
 
@@ -1069,12 +1091,19 @@ MERGE_COUNTS = ("d_rel_situations", "d_rel_solves", "pieces_before_pruning", "pi
                 "pieces_after_merging", "sections_held_far", "pieces_held_far")
 
 
-def _quick_warning(n_segments: int) -> str:
-    """The channel's one warning for the quick level (Task sectmerge, opt-in)."""
+def _quick_warning(n_segments: int, settings: ExtractorSettings) -> str:
+    """The channel's one warning for the quick level (Task sectmerge, opt-in; its target: owner ruling
+    2026-12-05)."""
     from coppernicus.engine.si.extract import QUICK_TEXT
+    t = settings.quick_error_pct
+    which = "the default" if t == QUICK_TARGET_PCT else f"set; default {QUICK_TARGET_PCT:g} %"
     return (f"{QUICK_TEXT}: every one of the channel's {n_segments} sections (each flagged quick in the "
-            "document); its results are kept apart from full-accuracy ones in the cache; run without quick "
-            "for the extraction's error control")
+            f"document), each within the quick target {t:g} % ({which}, si.options.quick_error_pct: half the "
+            "usual ±10 % fabrication tolerance, for exploring and comparing variants) when its own estimate "
+            f"is at most that, else above it (reported, never a fail); {QUICK_EVIDENCE}; where a result lies "
+            "close to a limit, the full level (run without quick, its error control and its "
+            f"{settings.control.target_error_pct:g} % target) is the reference; quick results are kept apart "
+            "from full-accuracy ones in the cache")
 
 
 def _flag_quick(doc: Any) -> None:
@@ -1202,9 +1231,10 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     channel's ``material_ranges``, the effect of every cited default over its typical range (each
     re-extracting the cuts that carry it at both ends, through the cache: up to two more solves per such
     cut on a first run), with ``engine.si.variants.ASSUMPTIONS``. ``quick`` (opt-in, Task sectmerge): the
-    quick level (``engine.si.extract.QUICK_BOUND_PCT``: one 2h solve per cut, no extrapolation, no box
-    check, no skin factor), each section flagged ``quick``, one warning per channel, cached apart from
-    full-accuracy results."""
+    quick level (``engine.si.extract.QUICK_FACTOR``: a 4h and a 2h solve per cut, no extrapolation, no box
+    check, no skin factor, the estimate from the 4h -> 2h change), each section judged against
+    ``si.options.quick_error_pct`` (a judgement, not in the cache key) and flagged ``quick``, one warning per
+    channel, cached apart from full-accuracy results; ``extraction_mode`` gives the mode and target."""
     t0 = time.perf_counter()
     session = session or Session()
     path, proj, board, names, plans, blocked, load_warn = _load(project, channels, session)
@@ -1257,9 +1287,10 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     stack_warn = load_warn + [f"stackup: {w}" for w in stackup.warnings] + _pi_copper_warning(proj)
     stack_warn += name_warn
     result = SiExtractionResult(
-        channels=results, target_pct=settings.control.target_error_pct,
+        channels=results, target_pct=_target(settings),
         settings={"workers": n, "workers_policy": policy, "window_mm": window_mm,
                   "extraction_target_pct": settings.control.target_error_pct, "t_r_s": t_r_s,
+                  "quick": settings.quick, "quick_error_pct": settings.quick_error_pct,
                   "waveform_error_pct_of_swing": proj.si.options.waveform_error_pct_of_swing,
                   "etch_top_width_reduction_mm_per_mm": settings.etch_top_width_reduction_mm_per_mm,
                   "etch_inner_base": settings.etch_inner_base, "kb_limit": settings.kb_limit,
@@ -1281,6 +1312,7 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                             "writes", "write_errors", "window_capped_sections") + MERGE_COUNTS}},
         blocked=blocked, requested=names)
     doc = meshing.stamp(SI.si_summary(result, files), xsection.MESHER)
+    doc["extraction_mode"] = extraction_mode(proj, quick)
     if quick:                                  # Task sectmerge: the quick level, flagged section by section
         doc["quick"] = True
         _flag_quick(doc["channels"])
@@ -1913,9 +1945,10 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
     "transient"); ``progress(text)`` hears each stage and the transient's whole percents, ``cancelled()``
     is asked between the stages, between legs, inside each leg's extraction (its walks, cut batches and
     solves) and inside the runs: a cancel is the call's ``cancelled`` error, never a blocked channel.
-    ``quick`` (opt-in, Task sectmerge): the quick level (``engine.si.extract.QUICK_BOUND_PCT``: one 2h
-    solve per cut, no extrapolation, no box check, no skin factor), each section flagged ``quick``, one
-    warning per channel, cached apart from full-accuracy results."""
+    ``quick`` (opt-in, Task sectmerge): the quick level (``engine.si.extract.QUICK_FACTOR``: a 4h and a 2h
+    solve per cut, no extrapolation, no box check, no skin factor), each section judged against
+    ``si.options.quick_error_pct`` and flagged ``quick``, one warning per channel, cached apart from
+    full-accuracy results; ``extraction_mode`` gives the mode and target."""
     t0 = time.perf_counter()
     if sweep is not None:                  # Task 3.6: the sweeps of D9 (coppernicus.service.si_sweep)
         from coppernicus.service.si_sweep import sweep_si
@@ -1989,6 +2022,7 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
         stats={"total_s": time.perf_counter() - t0, "channels": len(solved)},
         project=path.name)
     doc["board"] = proj.board_path().name
+    doc["extraction_mode"] = extraction_mode(proj, quick)
     if quick:                                  # Task sectmerge: the quick level, flagged section by section
         doc["quick"] = True
         _flag_quick(doc.get("channels"))

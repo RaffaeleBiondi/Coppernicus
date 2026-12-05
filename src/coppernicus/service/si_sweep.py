@@ -871,7 +871,8 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
                      "z0_png": {k: p.resolve().as_posix() for k, p in z0_png.items()}},
            "assumptions": list(dict.fromkeys(assumptions)), "warnings": list(dict.fromkeys(warnings)),
            "versions": {"coppernicus": coppernicus.__version__, "extractor": EXTRACTOR_VERSION},
-           "estimate": estimate, "stats": {"total_s": time.perf_counter() - t0, "runs": len(done)}}
+           "estimate": estimate, "stats": {"total_s": time.perf_counter() - t0, "runs": len(done)},
+           "extraction_mode": S.extraction_mode(proj, quick)}
     if quick:                                  # Task sectmerge: the quick level, flagged section by section
         doc["quick"] = True
         S._flag_quick(doc)

@@ -119,6 +119,8 @@ UNITLESS |= {"epsilon_r", "epsilon_r_low", "epsilon_r_high", "loss_tangent", "lo
 UNITLESS |= {"d_rel_situations", "d_rel_solves", "pieces_before_pruning", "pieces_uniform_within_d_rel",
              "pieces_joined", "pieces_after_pruning", "coarse_solves", "merge_groups", "pieces_merged",
              "pieces_after_merging"}
+# Task sectmerge: the far hold's counts (per channel and in the stats)
+UNITLESS |= {"sections_held_far", "pieces_held_far"}
 
 
 def _unit_problems(doc, path="$"):
