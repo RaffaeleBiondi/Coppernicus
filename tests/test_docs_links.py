@@ -74,6 +74,13 @@ def test_every_relative_link_in_the_docs_resolves():
     assert broken == []
 
 
+def test_the_si_and_pdn_skills_link_each_other():
+    pdn = ROOT / "skills" / "analyzing-pdn-with-coppernicus" / "SKILL.md"
+    si = ROOT / "skills" / "analyzing-si-with-coppernicus" / "SKILL.md"
+    assert "../analyzing-si-with-coppernicus/SKILL.md" in list(_links(pdn))
+    assert "../analyzing-pdn-with-coppernicus/SKILL.md" in list(_links(si))
+
+
 def test_the_checker_finds_links_and_catches_a_broken_one(tmp_path):
     """The check can fail: a missing file and a missing heading are found, a good link is not."""
     (tmp_path / "b.md").write_text("# A heading: here\n\n## Repeat\n\n## Repeat\n", encoding="utf-8")
