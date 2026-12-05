@@ -297,8 +297,8 @@ QUICK_TEXT = ("quick level: solves on the 4h and 2h meshes, the 2h values as the
 #: What backs the quick estimate (ruling 2026-12-05), for the warning: synthetic and run-time statements only.
 QUICK_EVIDENCE = ("each section's own estimate is its bound: it covered the full extraction's value on "
                   "every cut of the synthetic test boards and of the Task 0.3 reference cases, and on every "
-                  "cut of a private sample (checked privately); it is pessimistic, about 6 × the actual "
-                  "error (median)")
+                  "cut of a private sample (checked privately); it is pessimistic, about 5 to 6 × the "
+                  "actual error (median)")
 CACHE_ENV = "COPPERNICUS_CACHE_DIR"
 CACHE_SUBDIR = "si-xsection"
 CACHE_FORMAT = 1
