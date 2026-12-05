@@ -895,6 +895,8 @@ def test_a_model_selector_in_the_buffers_runs_each_of_its_entries(ibis, tmp_path
     assert f"run once, as {label}" in skipped[f"buffer {DRV8}"]["reason"]
     assert skipped[f"buffer {DRV8}"]["kind"] == "buffers"
     assert skipped[f"buffer {DRV8}"]["value"] == {"buffer": DRV8}
+    planned = {r["run"]: r for r in doc["estimate"]["extraction"]["runs"]}   # skipped before planning
+    assert list(planned) == ["nominal", label] and planned[label]["extraction_from"] == "nominal_or_cache"
 
 
 def test_a_buffer_the_file_does_not_give_is_that_run_s_error(ibis, tmp_path):

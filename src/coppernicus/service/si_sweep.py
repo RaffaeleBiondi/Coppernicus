@@ -282,8 +282,9 @@ def _selectors(project: Project, model: str) -> Dict[str, List[str]]:
 
 def _buffer_runs(project: Project, ch: SiChannel) -> List[SweepRun]:
     """One run per [Model] (review W M1: a model named and also an entry of a named selector runs once;
-    the later one is listed as skipped, with the run that covers it). The nominal's own [Model] is known
-    once the nominal is built: :func:`_prepare_runs` skips it there."""
+    the later one is listed as skipped, with the run that covers it). The nominal's own [Model] adds no
+    run: skipped here when the driver's ``buffer:`` names it, else (a selector the driver names) once the
+    nominal is built (:func:`_prepare_runs`)."""
     d = ch.driver
     selectors = _selectors(project, d.model)
     first: Dict[str, SweepRun] = {}
@@ -294,6 +295,10 @@ def _buffer_runs(project: Project, ch: SiChannel) -> List[SweepRun]:
             label = f"buffer {model}" + (f" ({name})" if entries else "")
             via = f", an entry of [Model Selector] {name}," if entries else ""
             value = {"buffer": model, **({"model_selector": name} if entries else {})}
+            if model == d.buffer:
+                out.append(SweepRun(BUFFERS, label, value, (), skip=f"{NOMINAL_OWN} ([Model] {model}): "
+                                    "the nominal run"))
+                continue
             if model in first:
                 if first[model].label != label:
                     out.append(SweepRun(BUFFERS, label, value, (), skip=f"[Model] {model} is run once, as "
@@ -394,6 +399,7 @@ def _error(code: str, message: str, hint: str) -> Dict[str, str]:
     return {"code": code, "message": message, "hint": hint}
 
 
+NOMINAL_OWN = "the nominal's own buffer"
 VARIANT_HINT = ("fix the stackup variant in the project (si.stackup_variants): name copper layers and "
                 "dielectrics as KiCad does (a dielectric by the two copper layers it lies between, upper "
                 "first), thicknesses in mm")
@@ -421,8 +427,8 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S._Plan, stackup, s
         if run.skip:
             continue
         row: Dict[str, Any] = {"run": run.label, "kind": run.kind}
-        if run.kind != NOMINAL_RUN and run.variant is None:
-            rows.append(dict(row, extraction_from=NOMINAL_RUN))       # reused, or through the cache (buffers)
+        if run.kind != NOMINAL_RUN and run.variant is None:      # reused; a buffer with another edge: cache
+            rows.append(dict(row, extraction_from=NOMINAL_RUN if run.kind != BUFFERS else "nominal_or_cache"))
             continue
         b, p, st, se = board, plan, stackup, settings
         if run.variant is not None:
@@ -476,7 +482,7 @@ def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S._Plan,
             continue
         if (run.kind == BUFFERS and nominal is not None and nominal.ibis is not None
                 and run.value.get("buffer") == nominal.ibis["driver"].get("buffer")):
-            d.skipped = f"the nominal's own buffer ([Model] {run.value['buffer']}): the nominal run"
+            d.skipped = f"{NOMINAL_OWN} ([Model] {run.value['buffer']}): the nominal run"
             done.append(d)
             continue
         S._check_cancel(cancelled, f"SI sweep of {plan.name}")
