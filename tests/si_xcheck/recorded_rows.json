@@ -1,0 +1,138 @@
+{
+ "format": 1,
+ "about": "Rows of the SI Task 6.7 cross-checks whose tool was removed after the run (owner rule: every tool added for a check is removed). Status 'recorded'; each row names the tool and version, the date, the command (the check module named in 'command') and the sha256 of each synthetic input; test_xcheck_recorded_rows.py fails when an input changed (stale row). tools/si_xcheck.py uses a row when its live check is skipped.",
+ "rows": [
+  {
+   "id": "X3 Ku/Kd vs darter typ rising",
+   "reference": "darter 61afe09 + pybis 67bc053 (Python Ku/Kd extraction, run in a temporary venv); second reference: ibis_truth Ku_true/Kd_true",
+   "result": "max |K_ours - K_darter| 1.50e-04; |K_darter - K_true| 1.26e-04; |K_ours - K_true| 2.51e-04 (full scale 1; 600 points)",
+   "acceptance": "deviation recorded (darter states no accuracy; coordinator 2026-12-05)",
+   "status": "recorded",
+   "status_at_run": "deviation recorded",
+   "tool": "darter + pybis",
+   "version": "darter 61afe09197383a751b5f38e432762310b1a4963c, pybis 67bc053f21875478bb3cbb2d114b84ffc00b065d; CPython 3.12, numpy 1.26.4, scipy 1.11.4, pyparsing 3.3.3",
+   "date": "2026-12-05",
+   "command": "tests/si_xcheck/test_xcheck_x3_darter.py with COPPERNICUS_XCHECK_DARTER, COPPERNICUS_XCHECK_PYBIS and COPPERNICUS_XCHECK_DARTER_PYTHON set (run_darter: darter.py in.ibs out.lib in a temporary folder of dump templates; module docstring)",
+   "inputs_sha256": {
+    "tests/data/ibis/synthetic_io33.ibs": "4c34dc1f64e9cc21f530ca01837fa35c1665a431293b2497e674895ea421cfd7",
+    "darter_input(tests/data/ibis/synthetic_io33.ibs)": "2ac3ae38c3e0821c251c965d647fbffcea1feee626a8263a19b0e0154fa75673"
+   },
+   "measured": {
+    "darter_vs_truth": 0.00012598724188972454,
+    "ours_vs_darter": 0.0001499604842554519,
+    "ours_vs_truth": 0.00025074364488342216,
+    "points": 600
+   }
+  },
+  {
+   "id": "X3 Ku/Kd vs darter typ falling",
+   "reference": "darter 61afe09 + pybis 67bc053 (Python Ku/Kd extraction, run in a temporary venv); second reference: ibis_truth Ku_true/Kd_true",
+   "result": "max |K_ours - K_darter| 1.95e-04; |K_darter - K_true| 1.39e-04; |K_ours - K_true| 2.76e-04 (full scale 1; 600 points)",
+   "acceptance": "deviation recorded (darter states no accuracy; coordinator 2026-12-05)",
+   "status": "recorded",
+   "status_at_run": "deviation recorded",
+   "tool": "darter + pybis",
+   "version": "darter 61afe09197383a751b5f38e432762310b1a4963c, pybis 67bc053f21875478bb3cbb2d114b84ffc00b065d; CPython 3.12, numpy 1.26.4, scipy 1.11.4, pyparsing 3.3.3",
+   "date": "2026-12-05",
+   "command": "tests/si_xcheck/test_xcheck_x3_darter.py with COPPERNICUS_XCHECK_DARTER, COPPERNICUS_XCHECK_PYBIS and COPPERNICUS_XCHECK_DARTER_PYTHON set (run_darter: darter.py in.ibs out.lib in a temporary folder of dump templates; module docstring)",
+   "inputs_sha256": {
+    "tests/data/ibis/synthetic_io33.ibs": "4c34dc1f64e9cc21f530ca01837fa35c1665a431293b2497e674895ea421cfd7",
+    "darter_input(tests/data/ibis/synthetic_io33.ibs)": "2ac3ae38c3e0821c251c965d647fbffcea1feee626a8263a19b0e0154fa75673"
+   },
+   "measured": {
+    "darter_vs_truth": 0.0001394314035908506,
+    "ours_vs_darter": 0.0001945850571354324,
+    "ours_vs_truth": 0.00027593533029779405,
+    "points": 600
+   }
+  },
+  {
+   "id": "X3 Ku/Kd vs darter min rising",
+   "reference": "darter 61afe09 + pybis 67bc053 (Python Ku/Kd extraction, run in a temporary venv); second reference: ibis_truth Ku_true/Kd_true",
+   "result": "max |K_ours - K_darter| 1.06e-04; |K_darter - K_true| 1.98e-04; |K_ours - K_true| 1.90e-04 (full scale 1; 600 points)",
+   "acceptance": "deviation recorded (darter states no accuracy; coordinator 2026-12-05)",
+   "status": "recorded",
+   "status_at_run": "deviation recorded",
+   "tool": "darter + pybis",
+   "version": "darter 61afe09197383a751b5f38e432762310b1a4963c, pybis 67bc053f21875478bb3cbb2d114b84ffc00b065d; CPython 3.12, numpy 1.26.4, scipy 1.11.4, pyparsing 3.3.3",
+   "date": "2026-12-05",
+   "command": "tests/si_xcheck/test_xcheck_x3_darter.py with COPPERNICUS_XCHECK_DARTER, COPPERNICUS_XCHECK_PYBIS and COPPERNICUS_XCHECK_DARTER_PYTHON set (run_darter: darter.py in.ibs out.lib in a temporary folder of dump templates; module docstring)",
+   "inputs_sha256": {
+    "tests/data/ibis/synthetic_io33.ibs": "4c34dc1f64e9cc21f530ca01837fa35c1665a431293b2497e674895ea421cfd7",
+    "darter_input(tests/data/ibis/synthetic_io33.ibs)": "2ac3ae38c3e0821c251c965d647fbffcea1feee626a8263a19b0e0154fa75673"
+   },
+   "measured": {
+    "darter_vs_truth": 0.0001982640000112168,
+    "ours_vs_darter": 0.00010570163378602796,
+    "ours_vs_truth": 0.00019000689496651013,
+    "points": 600
+   }
+  },
+  {
+   "id": "X3 Ku/Kd vs darter min falling",
+   "reference": "darter 61afe09 + pybis 67bc053 (Python Ku/Kd extraction, run in a temporary venv); second reference: ibis_truth Ku_true/Kd_true",
+   "result": "max |K_ours - K_darter| 1.04e-04; |K_darter - K_true| 1.40e-04; |K_ours - K_true| 2.19e-04 (full scale 1; 600 points)",
+   "acceptance": "deviation recorded (darter states no accuracy; coordinator 2026-12-05)",
+   "status": "recorded",
+   "status_at_run": "deviation recorded",
+   "tool": "darter + pybis",
+   "version": "darter 61afe09197383a751b5f38e432762310b1a4963c, pybis 67bc053f21875478bb3cbb2d114b84ffc00b065d; CPython 3.12, numpy 1.26.4, scipy 1.11.4, pyparsing 3.3.3",
+   "date": "2026-12-05",
+   "command": "tests/si_xcheck/test_xcheck_x3_darter.py with COPPERNICUS_XCHECK_DARTER, COPPERNICUS_XCHECK_PYBIS and COPPERNICUS_XCHECK_DARTER_PYTHON set (run_darter: darter.py in.ibs out.lib in a temporary folder of dump templates; module docstring)",
+   "inputs_sha256": {
+    "tests/data/ibis/synthetic_io33.ibs": "4c34dc1f64e9cc21f530ca01837fa35c1665a431293b2497e674895ea421cfd7",
+    "darter_input(tests/data/ibis/synthetic_io33.ibs)": "2ac3ae38c3e0821c251c965d647fbffcea1feee626a8263a19b0e0154fa75673"
+   },
+   "measured": {
+    "darter_vs_truth": 0.0001396402096190963,
+    "ours_vs_darter": 0.0001043759598998717,
+    "ours_vs_truth": 0.00021937116645143195,
+    "points": 600
+   }
+  },
+  {
+   "id": "X3 Ku/Kd vs darter max rising",
+   "reference": "darter 61afe09 + pybis 67bc053 (Python Ku/Kd extraction, run in a temporary venv); second reference: ibis_truth Ku_true/Kd_true",
+   "result": "max |K_ours - K_darter| 2.56e-04; |K_darter - K_true| 1.31e-04; |K_ours - K_true| 3.14e-04 (full scale 1; 600 points)",
+   "acceptance": "deviation recorded (darter states no accuracy; coordinator 2026-12-05)",
+   "status": "recorded",
+   "status_at_run": "deviation recorded",
+   "tool": "darter + pybis",
+   "version": "darter 61afe09197383a751b5f38e432762310b1a4963c, pybis 67bc053f21875478bb3cbb2d114b84ffc00b065d; CPython 3.12, numpy 1.26.4, scipy 1.11.4, pyparsing 3.3.3",
+   "date": "2026-12-05",
+   "command": "tests/si_xcheck/test_xcheck_x3_darter.py with COPPERNICUS_XCHECK_DARTER, COPPERNICUS_XCHECK_PYBIS and COPPERNICUS_XCHECK_DARTER_PYTHON set (run_darter: darter.py in.ibs out.lib in a temporary folder of dump templates; module docstring)",
+   "inputs_sha256": {
+    "tests/data/ibis/synthetic_io33.ibs": "4c34dc1f64e9cc21f530ca01837fa35c1665a431293b2497e674895ea421cfd7",
+    "darter_input(tests/data/ibis/synthetic_io33.ibs)": "2ac3ae38c3e0821c251c965d647fbffcea1feee626a8263a19b0e0154fa75673"
+   },
+   "measured": {
+    "darter_vs_truth": 0.00013053731738665864,
+    "ours_vs_darter": 0.00025564925597201544,
+    "ours_vs_truth": 0.0003140632973344104,
+    "points": 600
+   }
+  },
+  {
+   "id": "X3 Ku/Kd vs darter max falling",
+   "reference": "darter 61afe09 + pybis 67bc053 (Python Ku/Kd extraction, run in a temporary venv); second reference: ibis_truth Ku_true/Kd_true",
+   "result": "max |K_ours - K_darter| 3.19e-04; |K_darter - K_true| 1.31e-04; |K_ours - K_true| 3.69e-04 (full scale 1; 600 points)",
+   "acceptance": "deviation recorded (darter states no accuracy; coordinator 2026-12-05)",
+   "status": "recorded",
+   "status_at_run": "deviation recorded",
+   "tool": "darter + pybis",
+   "version": "darter 61afe09197383a751b5f38e432762310b1a4963c, pybis 67bc053f21875478bb3cbb2d114b84ffc00b065d; CPython 3.12, numpy 1.26.4, scipy 1.11.4, pyparsing 3.3.3",
+   "date": "2026-12-05",
+   "command": "tests/si_xcheck/test_xcheck_x3_darter.py with COPPERNICUS_XCHECK_DARTER, COPPERNICUS_XCHECK_PYBIS and COPPERNICUS_XCHECK_DARTER_PYTHON set (run_darter: darter.py in.ibs out.lib in a temporary folder of dump templates; module docstring)",
+   "inputs_sha256": {
+    "tests/data/ibis/synthetic_io33.ibs": "4c34dc1f64e9cc21f530ca01837fa35c1665a431293b2497e674895ea421cfd7",
+    "darter_input(tests/data/ibis/synthetic_io33.ibs)": "2ac3ae38c3e0821c251c965d647fbffcea1feee626a8263a19b0e0154fa75673"
+   },
+   "measured": {
+    "darter_vs_truth": 0.00013098705456116022,
+    "ours_vs_darter": 0.000319253572675488,
+    "ours_vs_truth": 0.00036850895924434024,
+    "points": 600
+   }
+  }
+ ]
+}

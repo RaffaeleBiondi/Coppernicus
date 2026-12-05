@@ -87,8 +87,9 @@ def _tools():
     return darter, pybis.parent, python
 
 
-pytestmark = pytest.mark.skipif(_tools() is None, reason=f"darter is not set up ({ENV_DARTER}, {ENV_PYBIS} "
-                                                         f"and {ENV_PYTHON}; dev-only cross-check)")
+needs_darter = pytest.mark.skipif(
+    _tools() is None, reason=f"darter is not set up ({ENV_DARTER}, {ENV_PYBIS} and {ENV_PYTHON}; dev-only "
+                             "cross-check: its rows are in recorded_rows.json)")
 
 
 def run_darter(darter: Path, pybis_dir: Path, python: Path, ibs_text: str) -> str:
@@ -147,6 +148,7 @@ def test_xcheck_x3_darter_input_keeps_the_model():
     assert it.MODEL_RAMP_ONLY not in src
 
 
+@needs_darter
 @pytest.mark.parametrize("corner", it.CORNERS)
 def test_xcheck_x3_ku_kd_vs_darter(darter_tables, corner):
     """X3: Ku/Kd of SYN_LVC33_DRV12 at ``corner``, both edges, ours vs darter vs the truth (deviation
@@ -173,8 +175,8 @@ def test_xcheck_x3_ku_kd_vs_darter(darter_tables, corner):
         record({"id": f"X3 Ku/Kd vs darter {corner} {edge}",
                 "reference": "darter 61afe09 + pybis 67bc053 (Python Ku/Kd extraction, run in a temporary "
                              "venv); second reference: ibis_truth Ku_true/Kd_true",
-                "result": f"max |K_ours - K_darter| {d_od:.4f}; |K_darter - K_true| {d_dt:.4f}; |K_ours - "
-                          f"K_true| {d_ot:.4f} (full scale 1; {int(inside.sum())} points)",
+                "result": f"max |K_ours - K_darter| {d_od:.2e}; |K_darter - K_true| {d_dt:.2e}; |K_ours - "
+                          f"K_true| {d_ot:.2e} (full scale 1; {int(inside.sum())} points)",
                 "acceptance": "deviation recorded (darter states no accuracy; coordinator 2026-12-05)",
                 "status": DEVIATION, "tool": "darter", "inputs_sha256": sha,
                 "measured": {"ours_vs_darter": float(d_od), "darter_vs_truth": float(d_dt),
