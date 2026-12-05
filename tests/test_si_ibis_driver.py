@@ -114,7 +114,7 @@ def run(items, h, stop, probes=("pad",), nodes=("pad",), be_substeps=tr.BE_SUBST
 @pytest.mark.parametrize("fixture", [0, 1])
 @pytest.mark.parametrize("edge", it.EDGES)
 @pytest.mark.parametrize("corner", it.CORNERS)
-def test_gate_a_each_waveform_reproduced_into_its_own_fixture(drv, corner, edge, fixture):
+def test_gate_a_each_waveform_reproduced_into_its_own_fixture(drv, corner, edge, fixture, si_row):
     """The driver (one stimulus edge at t = 0) into the fixture of one of its own waveform tables
     (R_fixture to V_fixture of that corner) reproduces the table at every table time within 1 % of
     the table's swing (h = 1 ps, a fifth of the table step; the run is 3 ns, the table's length). The
@@ -124,6 +124,7 @@ def test_gate_a_each_waveform_reproduced_into_its_own_fixture(drv, corner, edge,
     assert not driver.reduced_accuracy
     err = gate_a_error(driver, w, corner, 1e-12)
     print(f"\ngate (a) {corner} {edge} fixture {fixture}: max |sim - table| = {err:.3e} of swing")
+    si_row("0.4b-a", err, GATE_A_SWING, case=f"{corner}, both edges and fixtures")
     assert err <= GATE_A_SWING
 
 
@@ -215,7 +216,7 @@ def simulated_ramp(model, corner, edge, h=1e-12, stop=4e-9, driver=None, **kw):
 
 @pytest.mark.parametrize("edge", it.EDGES)
 @pytest.mark.parametrize("corner", it.CORNERS)
-def test_gate_b_ramp_rate_into_the_ramp_load(drv, corner, edge):
+def test_gate_b_ramp_rate_into_the_ramp_load(drv, corner, edge, si_row):
     """Gate (b)(1): 20-80 % dV/dt simulated into the [Ramp] load against the file's [Ramp], within
     :func:`ramp_tolerance` (h = 1 ps, 4 ns run; the levels are the run's first and last samples)."""
     sim, file_rate, t2080, driver, crossings = simulated_ramp(drv, corner, edge)
@@ -225,12 +226,13 @@ def test_gate_b_ramp_rate_into_the_ramp_load(drv, corner, edge):
     err = abs(sim - file_rate) / file_rate
     print(f"\ngate (b)(1) {corner} {edge}: dV/dt {sim:.6e} vs [Ramp] {file_rate:.6e} V/s, "
           f"rel err {err:.2e}, tol {tol:.2e}, (dt/T)^2 {tol * tol:.2e}")
+    si_row("0.4b-b-ramp", err, tol, case=f"{corner}, both edges")
     assert err <= tol
 
 
 @pytest.mark.parametrize("edge", it.EDGES)
 @pytest.mark.parametrize("corner", it.CORNERS)
-def test_gate_b_ku_kd_match_the_truth(drv, corner, edge):
+def test_gate_b_ku_kd_match_the_truth(drv, corner, edge, si_row):
     """Gate (b)(2): the recovered Ku(t)/Kd(t) at the table times against Ku_true/Kd_true, within 2 %
     of full scale (1). The C_comp column is the section 9 pairing (largest with slow/weak), chosen
     by the driver itself."""
@@ -241,15 +243,17 @@ def test_gate_b_ku_kd_match_the_truth(drv, corner, edge):
               np.abs(sw.kd - TRUTH.kd(sw.times_s, edge, corner)).max())
     print(f"\ngate (b)(2) {corner} {edge}: max |K - K_true| = {err:.3e}; 2x2 condition <= "
           f"{sw.condition_max:.3g}")
+    si_row("0.4b-b-kukd", err, GATE_B_KUKD, case=f"{corner}, both edges")
     assert err <= GATE_B_KUKD
 
 
 @pytest.mark.parametrize("corner", ["min", "max"])
-def test_gate_b_catches_the_same_named_c_comp_column_and_says_what_misses_it(drv, corner):
+def test_gate_b_catches_the_same_named_c_comp_column_and_says_what_misses_it(drv, corner, si_row):
     """Mutation: pairing the C_comp column of the corner's NAME (min column with the slow corner)
     instead of section 9's conservative pairing. Gate (b)(2) catches it (Ku/Kd off by more than
     2 %); gate (a) and gate (b)(1) do not (the wrong C_comp is used consistently, and the [Ramp]
     loads are waveform fixtures here)."""
+    si_row("0.4b-can-fail", case="gate (b) with the same-named C_comp column")
     model = driver_model(drv, corner, c_comp_column=corner)
     worst = 0.0
     for edge in it.EDGES:
@@ -261,9 +265,10 @@ def test_gate_b_catches_the_same_named_c_comp_column_and_says_what_misses_it(drv
     assert abs(sim - file_rate) / file_rate <= ramp_tolerance(5e-12, t2080)
 
 
-def test_gate_b_catches_swapped_ku_kd(drv, monkeypatch):
+def test_gate_b_catches_swapped_ku_kd(drv, monkeypatch, si_row):
     """Mutation: the extraction returns Ku and Kd swapped (applied inside the driver, so the element
     the engine simulates carries it). Gate (b)(2) and gate (a) catch it."""
+    si_row("0.4b-can-fail", case="gate (b) with Ku and Kd swapped")
     real = driver_module.extract_switching
 
     def swapped(model, buffer, edge):
@@ -860,7 +865,7 @@ def gate_d_measures(model, name, corner, edges, h, n):
 
 @pytest.mark.parametrize("corner", it.CORNERS)
 @pytest.mark.parametrize("case", sorted(GATE_D_CASES))
-def test_gate_d_c_comp_under_trapezoidal_integration(index, case, corner):
+def test_gate_d_c_comp_under_trapezoidal_integration(index, case, corner, si_row):
     """Gate (d) at spec A3's start step h (:func:`a3_step`) and h/2 (stop a multiple of h, so the
     h/2 run holds every h sample), the three checks of the section comment: (1) |v_h - v_h/2| <= 1 %
     of the swing at every common sample; (2) with the truth's Ku/Kd, no run of more than
@@ -878,17 +883,21 @@ def test_gate_d_c_comp_under_trapezoidal_integration(index, case, corner):
     assert len(res_h.jumps_s) > 0 and res_h.be_intervals > 0
     if case == "two_waveforms_cut_edge" or corner == "min":
         assert all(jumps > 0 and be > 0 for jumps, be in truth_be)
+    si_row("0.4b-d-h-half", diff, GATE_D_SWING, case=f"{case}, every corner")
     assert diff <= GATE_D_SWING
+    si_row("0.4b-d-flips", truth_run, MAX_FLIP_RUN, case=f"{case}, every corner")
     assert truth_run <= MAX_FLIP_RUN
+    si_row("0.4b-d-burst", effect, GATE_D_SWING, case=f"{case}, every corner")
     assert effect <= GATE_D_SWING
 
 
-def test_gate_d_detects_trapezoidal_ringing(index):
+def test_gate_d_detects_trapezoidal_ringing(index, si_row):
     """Mutation: the cut-edge run at h = 3*C_comp*R_load (h/tau >= 3 > 2 since tau <= C_comp*R_load:
     the trapezoidal rule's ringing range, each step multiplying the mode by (2 - h/tau)/(2 + h/tau)
     <= -0.2): each of the three checks fails, so none of them passes by construction. It shows the
     step-size failure; it does not isolate the BE sub-steps (at this step the numbers are the same
     with them on or off)."""
+    si_row("0.4b-can-fail", case="gate (d) at h = 3 C_comp R_load")
     name, edges = GATE_D_CASES["two_waveforms_cut_edge"]
     model = index.parse_model(name)
     h = 3.0 * resolve_buffer(model, "typ").c_comp.total_f * 50.0

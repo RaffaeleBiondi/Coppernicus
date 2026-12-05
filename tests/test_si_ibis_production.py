@@ -190,7 +190,7 @@ def file_ramp_t_r(model, corner: str) -> float:
 # --------------------------------------------------------------------------- the gates
 
 @pytest.mark.parametrize("corner", it.CORNERS)
-def test_gate_production_waveform_equals_the_direct_0_4b_circuit(solved, corner):
+def test_gate_production_waveform_equals_the_direct_0_4b_circuit(solved, corner, si_row):
     """Integration identity (module docstring): the waves CSV of the production solve against the
     channel rebuilt from the 0.4b and 2.1 functions alone (the file read from tests/data, the package
     stated from the truth's [Package] paired by magnitude, the C_comp pairing the driver's own), simulated
@@ -240,6 +240,7 @@ def test_gate_production_waveform_equals_the_direct_0_4b_circuit(solved, corner)
     print(f"\nidentity {corner}: max |production - direct| = {worst:.3e} V ({worst / swing:.3e} of the "
           "swing)")
     assert set(built.probes) == set(v)
+    si_row("3.3-identity", worst, EXACT * swing, case=corner)
     assert worst <= EXACT * swing
 
 
@@ -247,7 +248,7 @@ def test_gate_production_waveform_equals_the_direct_0_4b_circuit(solved, corner)
 @pytest.mark.parametrize("edge", it.EDGES)
 @pytest.mark.parametrize("corner", it.CORNERS)
 def test_gate_synthetic_driver_into_its_own_fixture_through_the_production_path(library, tmp_path, corner,
-                                                                                 edge, fixture):
+                                                                                 edge, fixture, si_row):
     """0.4b gate (a), cited (``test_si_ibis_driver``): the driver model the production path builds
     (library resolve, the verified bytes parsed, the pin assembled at the corner) reproduces each of its
     own waveform tables into the table's fixture within GATE_A_SWING of the table's swing (h = 1 ps), at
@@ -261,12 +262,14 @@ def test_gate_synthetic_driver_into_its_own_fixture_through_the_production_path(
     w = (model.rising_waveforms if edge == "rising" else model.falling_waveforms)[fixture]
     err = gate_a_error(driver, w, corner, 1e-12)
     print(f"\nproduction gate (a) {corner} {edge} fixture {fixture}: {err:.3e} of swing")
+    si_row("3.3-gate-a", err, GATE_A_SWING, case=f"{corner}, both edges and fixtures")
     assert err <= GATE_A_SWING
 
 
-def test_gate_edge_rate_ordering_across_corners_follows_the_truth_ramp(solved):
+def test_gate_edge_rate_ordering_across_corners_follows_the_truth_ramp(solved, si_row):
     """The corners' edges, fastest to slowest, in the order of the truth's [Ramp] 20-80 % times (ordering
     only): the production t_r of each corner and the 10-90 % rise time measured at the driver's pad."""
+    si_row("3.3-corner-order", case="max, typ, min")
     _, doc = solved
     (ch,) = doc["channels"]
     truth = {c: min(TRUTH.ramp(e, c).dt_s for e in it.EDGES) for c in it.CORNERS}

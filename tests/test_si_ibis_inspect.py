@@ -138,8 +138,9 @@ def insert_after(text: str, anchor: str, new: str, *, nth: int = 1) -> str:
 # ------------------------------------------------------------------------------------ the gates
 
 @pytest.mark.parametrize("path", [IBS, PKG], ids=["ibs", "pkg"])
-def test_every_keyword_of_the_synthetic_files_is_listed_used_or_ignored(path):
+def test_every_keyword_of_the_synthetic_files_is_listed_used_or_ignored(path, si_row):
     """Gate (E4 M3): used + ignored == the file's keyword names, exactly; occurrences add up."""
+    si_row("3.4-keywords", case=path.name)
     doc = S.ibis_inspect(str(path))
     check_listing(doc, path)
     assert doc["file"] == path.name and doc["from"] == "path"
@@ -181,10 +182,11 @@ def _unknown_copies(src: Path) -> tuple:
     return ibs, pkg
 
 
-def test_unknown_keywords_are_listed_as_ignored_never_dropped(src):
+def test_unknown_keywords_are_listed_as_ignored_never_dropped(src, si_row):
     """Gate: a keyword the reader does not know, in the header, in a [Model], in a [Submodel] block,
     after [End] and in a package model, is listed ignored with category "unknown"; the set equality
     holds on both copies."""
+    si_row("3.4-unknown", case="one unknown keyword in each place")
     ibs, pkg = _unknown_copies(src)
     doc = S.ibis_inspect(str(ibs))
     check_listing(doc, ibs)
@@ -201,9 +203,10 @@ def test_unknown_keywords_are_listed_as_ignored_never_dropped(src):
     assert (key, e["category"]) == ("keywords_ignored", "unknown")
 
 
-def test_more_unknown_keywords_than_the_readers_diagnostics_are_all_listed(src):
+def test_more_unknown_keywords_than_the_readers_diagnostics_are_all_listed(src, si_row):
     """Gate: 250 distinct unknown keywords (the reader lists at most 200 diagnostics of one code):
     every one is listed, none dropped."""
+    si_row("3.4-unknown", case="250 distinct unknown keywords")
     ibs = src / IBS.name
     ibs.write_text(insert_after(ibs.read_text(), "[File Rev]",
                                 "".join(f"[Invented {k:03d}]\n" for k in range(250))))

@@ -74,12 +74,14 @@ def rc_max_error(h):
     return float(np.max(np.abs(res.node_voltages_v["out"] - exact)))
 
 
-def test_gate_rc_charge_accuracy_and_order():
+def test_gate_rc_charge_accuracy_and_order(si_row):
     errors = [rc_max_error(RC_TAU / (100 * 2 ** k)) for k in range(4)]
     print(f"\nRC max abs error at h = RC/100, /200, /400, /800: {errors}; "
           f"orders {observed_orders(errors)}")
+    si_row("0.1a-rc-error", errors[0], 1e-4 * RC_V, case="h = RC/100")
     assert errors[0] <= 1e-4 * RC_V
     for order in observed_orders(errors):
+        si_row("0.1a-rc-order", abs(order - 2.0), 0.2, case="three halvings")
         assert abs(order - 2.0) <= 0.2
 
 
@@ -109,21 +111,23 @@ def rlc_max_error(h):
     return float(np.max(np.abs(res.node_voltages_v["out"] - rlc_exact(res.times_s))))
 
 
-def test_gate_series_rlc_underdamped():
+def test_gate_series_rlc_underdamped(si_row):
     alpha = RLC_R / (2 * RLC_L)
     assert alpha ** 2 < 1.0 / (RLC_L * RLC_C)            # underdamped, as the gate states
     steps = [1e-12 / 2 ** k for k in range(4)]            # 1, 0.5, 0.25, 0.125 ps
     errors = [rlc_max_error(h) for h in steps]
     print(f"\nRLC max abs error at h = 1, 0.5, 0.25, 0.125 ps: {errors}; "
           f"orders {observed_orders(errors)}")
+    si_row("0.1a-rlc-error", errors[0], 1e-4, case="h = 1 ps")
     assert errors[0] <= 1e-4
     for order in observed_orders(errors):
+        si_row("0.1a-rlc-order", abs(order - 2.0), 0.2, case="three halvings")
         assert abs(order - 2.0) <= 0.2
 
 
 # ---------------------------------------------------------------------------------- LC energy gate
 
-def test_gate_lc_free_oscillation_energy():
+def test_gate_lc_free_oscillation_energy(si_row):
     lv, cv = 10e-9, 10e-12
     period = 2 * math.pi * math.sqrt(lv * cv)
     c = Circuit(
@@ -144,12 +148,13 @@ def test_gate_lc_free_oscillation_energy():
           f"(largest over the run {np.max(np.abs(energy / e0 - 1)):.3e}); t_end/T = "
           f"{res.times_s[-1] / period:.4f}")
     assert res.times_s[-1] >= 100 * period * (1 - 1e-12)
+    si_row("0.1a-lc-energy", abs(energy[-1] / e0 - 1.0), 1e-9, case="after 100 periods")
     assert abs(energy[-1] / e0 - 1.0) <= 1e-9
 
 
 # ------------------------------------------------------------------- passive network, sources off
 
-def test_gate_passive_rlc_energy_never_increases():
+def test_gate_passive_rlc_energy_never_increases(si_row):
     c1, c2, l1, l2 = 5e-12, 2e-12, 8e-9, 4e-9
     t_off = 1.2e-9                                         # end of the source's fall to 0 V
     c = Circuit(
@@ -178,6 +183,7 @@ def test_gate_passive_rlc_energy_never_increases():
     print(f"\npassive RLC after the sources are off: largest step-to-step relative energy change "
           f"{growth:.3e}; energy {e[0]:.4e} J -> {e[-1]:.4e} J")
     assert energy[0] > 0 and e[-1] < 1e-3 * e[0]           # stored energy present, then dissipated
+    si_row("0.1a-passive", growth, 1e-12, case="sources off")
     assert np.all(e[1:] <= e[:-1] * (1.0 + 1e-12))
 
 
@@ -206,7 +212,7 @@ def sign_alternations(i, floor):
     return int(np.sum((i[:-1] * i[1:] < 0) & big[:-1] & big[1:]))
 
 
-def test_gate_stiff_step_no_ringing_after_be():
+def test_gate_stiff_step_no_ringing_after_be(si_row):
     """Ideal 1 V step through 1 mΩ into 10 pF (τ = 10 fs) at h = 1 ps. The BE sub-steps cover the
     first interval (0, h]; from t = h on the capacitor current must not alternate in sign.
     Trapezoidal multiplies any residual of this mode by (2 − h/τ)/(2 + h/τ) = −0.96 per step, so
@@ -216,6 +222,7 @@ def test_gate_stiff_step_no_ringing_after_be():
     post = i_c[1:]                                         # samples at t ≥ h, after the BE steps
     print(f"\nstiff step: largest |i_C| after the BE steps = {np.max(np.abs(post)):.3e} A "
           f"= {np.max(np.abs(post)) / (STIFF_V / STIFF_R):.3e} V/R (h = {STIFF_H:g} s)")
+    si_row("0.1a-stiff", sign_alternations(post, floor), 0, case="1 mohm into 10 pF, h/tau 100")
     assert sign_alternations(post, floor) == 0
     assert np.max(np.abs(post)) <= floor                  # what the count rests on: damped below it
 
@@ -262,7 +269,8 @@ def test_dc_paths_through_r_l_and_voltage_sources_are_accepted():
     (Inductor("R1", "a", "0", 0.0), "l_h"),
     (Inductor("R1", "a", "0", -1e-9), "l_h"),
 ])
-def test_non_positive_values_raise_with_the_element_named(element, field):
+def test_non_positive_values_raise_with_the_element_named(element, field, si_row):
+    si_row("0.1a-build-errors", case="non-positive values")
     others = [Resistor("Rg", "a", "0", 1.0)]
     with pytest.raises(CircuitError, match=f"'R1'.*{field}"):
         Circuit(nodes=["a"], elements=[element] + others)
@@ -284,7 +292,8 @@ class FourTerminal:
         return []
 
 
-def test_other_build_errors():
+def test_other_build_errors(si_row):
+    si_row("0.1a-build-errors", case="other build errors")
     with pytest.raises(CircuitError, match="'R1' is used twice"):
         Circuit(nodes=["a"], elements=[Resistor("R1", "a", "0", 1.0), Resistor("R1", "a", "0", 2.0)])
     with pytest.raises(CircuitError, match="probe 'zz'"):

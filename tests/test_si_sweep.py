@@ -106,7 +106,7 @@ def _by_label(doc):
 
 # ---------------------------------------------------------------------- gate: the series-R plateau
 
-def test_the_series_r_sweep_launches_the_lattice_plateau(tmp_path, monkeypatch):
+def test_the_series_r_sweep_launches_the_lattice_plateau(tmp_path, monkeypatch, si_row):
     """Gate (brief 3.6): a series-R sweep with a simple driver. For each R the wave the line takes, seen at
     R1.2 between its launch and the first reflection's return, is the lattice's plateau swing x Z0 / (Z0 +
     r_out + R) times the built circuit's R_dc factor, to 1e-9 relative. The expected value takes the
@@ -158,6 +158,7 @@ def test_the_series_r_sweep_launches_the_lattice_plateau(tmp_path, monkeypatch):
         sel = (t >= t_a) & (t <= t_b)
         assert sel.sum() > 50
         worst = float(np.max(np.abs(v[sel] - expected)))
+        si_row("3.6-series-r", worst, EXACT * expected, case=f"R {big_r:g} ohm")
         assert worst <= EXACT * expected, (want_r, worst / expected)
         print(f"\nR = {big_r:g} ohm: plateau {v[sel].mean():.12g} V vs {expected:.12g} V (brief "
               f"{brief:.12g} V x R_dc factor {factor:.9g}); worst {worst / expected:.3g} relative over "
@@ -166,10 +167,11 @@ def test_the_series_r_sweep_launches_the_lattice_plateau(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------------- gate: one extraction for R and C
 
-def test_a_non_geometry_sweep_solves_each_cut_once(tmp_path, monkeypatch):
+def test_a_non_geometry_sweep_solves_each_cut_once(tmp_path, monkeypatch, si_row):
     """Gate (brief 3.6, A3): a sweep of kinds that change no geometry (series R, C load) extracts once:
     its cut solves are one solve's, and each later run reuses the nominal's cuts, so the hits over the
     later runs are (n - 1) x the cuts. Solves counted at the solver itself (every cut solve, in process)."""
+    si_row("3.6-solves-once", case="series R and C load runs")
     from coppernicus.engine.si import extract as X
     solved = []
     real = X._cut_result
@@ -212,12 +214,13 @@ def _z0(run):
     return sec["z0_ohm"]
 
 
-def test_a_stackup_sweep_reextracts_each_variant_and_reports_its_hits(tmp_path):
+def test_a_stackup_sweep_reextracts_each_variant_and_reports_its_hits(tmp_path, si_row):
     """Gate (E4 M4): the stackup sweep re-extracts each variant through the content-addressed cache and
     reports its hit counts per variant (solves, cut hits, distinct cuts and the cache's counters); a second
     sweep solves nothing (its cut hits are its distinct cuts). Each variant reaches the extraction: a
     thinner dielectric or heavier copper lowers Z0, a lower εr or an etch (the variant's extractor setting,
     the Step D fix V carry) raises it."""
+    si_row("3.6-stackup-hits", case="four variants")
     path = _project(tmp_path, [_line_channel(limits={"delay_max_s": 1e-9})],
                     extra={"si": {"channels": [_line_channel(limits={"delay_max_s": 1e-9})],
                                   "stackup_variants": VARIANTS}})
@@ -255,10 +258,11 @@ def test_a_variant_the_board_cannot_take_is_that_run_s_error(tmp_path):
 
 # ---------------------------------------------------------------------- gate: C load (sign only)
 
-def test_the_c_load_sweep_slows_the_receiver_rise(tmp_path):
+def test_the_c_load_sweep_slows_the_receiver_rise(tmp_path, si_row):
     """Gate (brief 3.6, sign only): on an RC-dominated case (a 500 ohm driver into 40 mm of line, 2 t_line
     ~0.5 ns, against r_out x C of 1 to 16 ns) the receiver's rise time grows with the load C, added at the
     receiver's pad on top of its model's own input capacitance."""
+    si_row("3.6-c-load", case="RC-dominated receiver")
     driver = {"pin": "U1.1", "confirmed": True,
               "simple": {"r_out_ohm": 500.0, "v_high_v": SWING_V, "edge_10_90_s": 1e-9}}
     loads = [2e-12, 8e-12, 3.2e-11]
@@ -742,13 +746,14 @@ def _probe_edge(run, corner, pin, key):
     return run["channel"]["corners"][corner]["probes"][pin]["edges"][0][key]
 
 
-def test_gate_the_corner_sweep_orders_the_corners_as_the_truth_ramp(ibis, tmp_path):
+def test_gate_the_corner_sweep_orders_the_corners_as_the_truth_ramp(ibis, tmp_path, si_row):
     """Gate (brief 3.6): the corner sweep's ordering from ``ibis_truth`` (ordering only). Corners are the
     default kind of an IBIS channel (D9: every IBIS simulation runs typ, min and max) and, each IBIS run
     being solved over its corners (Q1 a), the kind adds no run: it is the nominal compared across its
     corners. The corners fastest to slowest: the production t_r of each and the driver pad's 10-90 % rise
     in the comparison rows, against the truth's [Ramp] 20-80 % times; rule D: the shortest edge's corner
     (max) accepts, the others reuse."""
+    si_row("3.6-corner-order", case="typ, min, max")
     doc = _solve(_ibis_project(tmp_path), sweep=True)
     assert doc["kinds"] == ["corners"] and [r["label"] for r in doc["runs"]] == ["nominal"]
     (run,) = doc["runs"]

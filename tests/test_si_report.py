@@ -34,7 +34,8 @@ def solved(tmp_path_factory):
     return tmp, doc
 
 
-def test_the_report_is_one_offline_page_with_only_its_own_pngs(solved):
+def test_the_report_is_one_offline_page_with_only_its_own_pngs(solved, si_row):
+    si_row("2.6-report", case="one offline page, only its own PNGs")
     tmp, doc = solved
     path = write_si_report(doc, tmp / "html" / "si.html", project="p.coppernicus.yml",
                            board_name="board.kipi.json")
@@ -49,7 +50,8 @@ def test_the_report_is_one_offline_page_with_only_its_own_pngs(solved):
     assert str(tmp) not in text and "/Users/" not in text and "\\\\" not in text
 
 
-def test_the_report_holds_every_verdict_with_its_source_and_the_accuracy_line(solved):
+def test_the_report_holds_every_verdict_with_its_source_and_the_accuracy_line(solved, si_row):
+    si_row("2.6-report", case="every verdict with its source, the accuracy line")
     tmp, doc = solved
     text = html.unescape(write_si_report(doc, tmp / "v.html").read_text(encoding="utf-8"))
     (ch,) = doc["channels"]

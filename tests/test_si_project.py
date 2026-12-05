@@ -150,7 +150,8 @@ def _error(si_block) -> str:
 
 # ---------------------------------------------------------------------- round trip
 
-def test_round_trip_keeps_every_key(tmp_path):
+def test_round_trip_keeps_every_key(tmp_path, si_row):
+    si_row("1.7-roundtrip", case="every key")
     si = _full_si()
     path = _save(tmp_path, si)
     loaded = Project.load(path)
@@ -238,8 +239,9 @@ def test_defaults_write_nothing(tmp_path):
 
 
 @pytest.mark.parametrize("example", EXAMPLES, ids=lambda p: f"{p.parent.name}/{p.name}")
-def test_examples_load_and_save_byte_identical(example, tmp_path):
+def test_examples_load_and_save_byte_identical(example, tmp_path, si_row):
     """Gate: the example projects (no si: section) are the same bytes after a load and a save."""
+    si_row("1.7-examples", case="every example project")
     copy = tmp_path / example.parent.name / example.name
     copy.parent.mkdir()
     copy.write_bytes(example.read_bytes())
@@ -294,7 +296,8 @@ UNKNOWN_KEY_CASES = {      # case: (the si block, the level the message names, t
 
 
 @pytest.mark.parametrize("case", list(UNKNOWN_KEY_CASES))
-def test_an_unknown_key_is_an_error_naming_it(case):
+def test_an_unknown_key_is_an_error_naming_it(case, si_row):
+    si_row("1.7-unknown-key", case="every level of si:")
     block, level, key = UNKNOWN_KEY_CASES[case]
     message = _error(block)
     assert f"unknown {level} key {key}" in message
@@ -870,7 +873,8 @@ def test_the_new_keys_are_written_only_when_set(tmp_path):
     assert "si" not in Project(si=SiProject(channels=[], stackup_variants=[])).to_dict()
 
 
-def test_round_trip_of_the_new_keys_through_a_file_is_stable(tmp_path):
+def test_round_trip_of_the_new_keys_through_a_file_is_stable(tmp_path, si_row):
+    si_row("P-roundtrip", case="every transient key, load-save-load")
     path = _save(tmp_path, _full_si())
     first = path.read_bytes()
     again = Project.load(path)
@@ -899,7 +903,8 @@ NEW_UNKNOWN = {
 
 
 @pytest.mark.parametrize("case", list(NEW_UNKNOWN))
-def test_an_unknown_key_in_the_new_blocks_names_it_and_the_known_keys(case):
+def test_an_unknown_key_in_the_new_blocks_names_it_and_the_known_keys(case, si_row):
+    si_row("P-errors", case="an unknown key at every level")
     block, level, key = NEW_UNKNOWN[case]
     message = _error(block)
     assert f"unknown {level} key {key}" in message and "the keys:" in message
@@ -984,7 +989,8 @@ def test_thresholds_are_a_known_preset_or_two_levels(thresholds, words):
     assert "thresholds" in message and words in message
 
 
-def test_a_preset_error_lists_the_presets():
+def test_a_preset_error_lists_the_presets(si_row):
+    si_row("P-errors", case="unknown preset")
     message = _error(_ch(receivers=[{"pin": "U1.1", "thresholds": "lvcmos"}]))
     for name in ("jesd8_lvcmos33", "jesd8_25", "jesd8_18", "jesd8_15", "jesd8_12", "cmos5"):
         assert name in message
@@ -1010,7 +1016,8 @@ def test_a_simple_driver_is_checked(simple, words):
     assert "driver U1.1: simple" in message and words in message
 
 
-def test_a_driver_with_simple_and_model_is_refused():
+def test_a_driver_with_simple_and_model_is_refused(si_row):
+    si_row("P-errors", case="a driver with simple and model")
     block = {"models": [{"name": "m", "ibis": {"library": "a.ibs", "sha256": SHA_IBS}}],
              "channels": [{"name": "C", "driver": {
                  "pin": "U1.1", "model": "m", "buffer": "B",
@@ -1037,7 +1044,8 @@ def _channel_with_shunt(rail_v=None, refs=(("GND", True),)) -> SiChannel:
                      reference_nets=[SiReferenceNet(n, c) for n, c in refs])
 
 
-def test_a_shunt_to_a_non_reference_net_needs_rail_v():
+def test_a_shunt_to_a_non_reference_net_needs_rail_v(si_row):
+    si_row("P-errors", case="shunt to a non-reference net without rail_v")
     c = _channel_with_shunt()
     with pytest.raises(ProjectError) as e:
         c.shunt_rail_v("R9", "+3V3")
@@ -1170,7 +1178,8 @@ def test_save_never_writes_a_thickness_into_si_materials(tmp_path):
     ({"max_window_factor": True}, "max_window_factor"),
     ({"max_window_factor": float("inf")}, "max_window_factor"),
 ])
-def test_the_new_options_are_checked(options, words):
+def test_the_new_options_are_checked(options, words, si_row):
+    si_row("P-errors", case="timestep_factor > 1 and the other option values")
     message = _error({"options": options})
     assert "si options" in message and words in message
 
@@ -1183,14 +1192,16 @@ def test_the_options_defaults_and_a_tightened_step():
     assert _loaded({"options": {"timestep_factor": 1}}).options.timestep_factor == 1.0
 
 
-def test_a_file_without_si_loads_unchanged(tmp_path):
+def test_a_file_without_si_loads_unchanged(tmp_path, si_row):
+    si_row("P-no-si", case="a file without si:")
     path = tmp_path / "p.coppernicus.yml"
     path.write_text("board: b.kicad_pcb\nrails: []\n")
     p = Project.load(path)
     assert p.si == SiProject() and "si" not in p.to_dict()
 
 
-def test_save_refuses_a_state_load_would_refuse_and_writes_nothing(tmp_path):
+def test_save_refuses_a_state_load_would_refuse_and_writes_nothing(tmp_path, si_row):
+    si_row("P-save-refuses", case="an invalid state")
     path = tmp_path / "p.coppernicus.yml"
     path.write_text("board: b.kicad_pcb\nrails: []\n")
     before = path.read_bytes()

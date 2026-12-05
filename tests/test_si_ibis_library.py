@@ -88,9 +88,10 @@ def _files(folder: Path):
 
 # ------------------------------------------------------------------------------------- round trip
 
-def test_import_list_resolve_round_trip(tmp_path, src):
+def test_import_list_resolve_round_trip(tmp_path, src, si_row):
     """Gate: import (the .pkg named by the .ibs comes with it), list, then a project made from the
     import's entries resolves to the library copies at ``<lib>/<sha256>/<name>``."""
+    si_row("3.5-round-trip", case="import, list, resolve")
     lib = tmp_path / "lib"
     doc = S.import_ibis(str(src / IBS.name))
     assert doc["library_folder"] == str(lib) and doc["library_source"] == "environment"
@@ -138,8 +139,9 @@ def test_a_package_file_imports_on_its_own(src):
     assert [f["name"] for f in doc["files"]] == [PKG.name] and doc["project_models"] == []
 
 
-def test_reimport_is_a_no_op(tmp_path, src):
+def test_reimport_is_a_no_op(tmp_path, src, si_row):
     """Gate: the same sha256 again changes nothing in the library (same inode, same time)."""
+    si_row("3.5-reimport", case="same file again")
     lib = tmp_path / "lib"
     S.import_ibis(str(src / IBS.name))
     before = _snapshot(lib)
@@ -190,9 +192,10 @@ def test_a_folder_made_meanwhile_by_another_import_is_used(tmp_path, monkeypatch
 
 # ------------------------------------------------------------------------ the folder, on first need
 
-def test_the_folder_is_created_once_and_only_on_first_need(tmp_path, src, capsys):
+def test_the_folder_is_created_once_and_only_on_first_need(tmp_path, src, capsys, si_row):
     """Gate: listing and showing never create it; the first import does; a second use neither
     recreates it nor changes its contents."""
+    si_row("3.5-folder-once", case="created once, on first need")
     lib = tmp_path / "lib"
     listed = S.list_ibis()
     assert listed["library_folder"] == str(lib) and listed["library_status"] == "not created yet"
@@ -234,9 +237,10 @@ def test_the_default_folder_is_in_the_documents_folder(apart, monkeypatch):
                                                                               "not created yet", ())
 
 
-def test_the_default_folder_under_a_project_file_is_refused(apart, monkeypatch, src):
+def test_the_default_folder_under_a_project_file_is_refused(apart, monkeypatch, src, si_row):
     """Gate: the resolved default is never used inside a project (a ``*.coppernicus.yml`` in it or in
     an ancestor): refused with a hint, and nothing is created."""
+    si_row("3.5-never-inside", case="default folder under a project")
     monkeypatch.delenv(L.ENV_LIBRARY)
     docs = apart / "Documents"
     docs.mkdir()
@@ -259,9 +263,10 @@ def test_a_repository_elsewhere_is_a_warning(apart, monkeypatch, src):
     assert any("Git repository" in w for w in doc["warnings"])
 
 
-def test_a_folder_inside_the_analysed_project_or_its_repository_is_refused(tmp_path, monkeypatch):
+def test_a_folder_inside_the_analysed_project_or_its_repository_is_refused(tmp_path, monkeypatch, si_row):
     """Coordinator notes: refused inside the analysed project's folder or its repository (a
     worktree's .git is a file); the same folder without a project is a warning."""
+    si_row("3.5-never-inside", case="inside the analysed project or its repository")
     repo = tmp_path / "repo"
     (repo / "boards").mkdir(parents=True)
     (repo / ".git").write_text("gitdir: elsewhere\n")
@@ -323,7 +328,8 @@ def test_a_folder_in_the_project_repository_through_a_firmlink_is_refused(tmp_pa
         L.library_folder(project_dir=project_dir)
 
 
-def test_a_configured_folder_inside_a_project_is_refused(tmp_path, monkeypatch, capsys):
+def test_a_configured_folder_inside_a_project_is_refused(tmp_path, monkeypatch, capsys, si_row):
+    si_row("3.5-never-inside", case="configured folder inside a project")
     monkeypatch.delenv(L.ENV_LIBRARY)
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -342,7 +348,9 @@ def test_a_configured_folder_inside_a_project_is_refused(tmp_path, monkeypatch, 
 
 # ------------------------------------------------------------------------------ setting and override
 
-def test_the_environment_wins_over_the_setting_and_the_setting_over_the_default(tmp_path, monkeypatch, apart):
+def test_the_environment_wins_over_the_setting_and_the_setting_over_the_default(tmp_path, monkeypatch, apart,
+                                                                                 si_row):
+    si_row("3.5-env-override", case="COPPERNICUS_IBIS_LIBRARY")
     monkeypatch.delenv(L.ENV_LIBRARY)
     assert L.library_folder().source == "default"
     L.set_library_setting(tmp_path / "mine")
@@ -448,13 +456,15 @@ def test_the_settings_folder_variable_is_the_apps():
 
 # --------------------------------------------------------------------------- the Documents folder
 
-def test_documents_on_macos(tmp_path):
+def test_documents_on_macos(tmp_path, si_row):
+    si_row("3.5-documents", case="macOS (mocked)")
     assert L.documents_folder("Darwin", env={}, home=tmp_path) == tmp_path / "Documents"
 
 
-def test_documents_on_windows_follow_the_known_folder(monkeypatch, tmp_path):
+def test_documents_on_windows_follow_the_known_folder(monkeypatch, tmp_path, si_row):
     """A redirected or cloud-synced Documents comes from the Known Folder API; ~/Documents only when
     the lookup gives nothing."""
+    si_row("3.5-documents", case="Windows (mocked)")
     monkeypatch.setattr(L, "_known_folder_documents", lambda: "D:\\Sync\\Documents")
     assert L.documents_folder("Windows", env={}, home=tmp_path) == Path("D:\\Sync\\Documents")
     assert L.default_library_folder("Windows", env={}, home=tmp_path) == (
@@ -469,7 +479,8 @@ def test_documents_on_windows_follow_the_known_folder(monkeypatch, tmp_path):
     ('XDG_DOCUMENTS_DIR="$HOME/a\\"b"', ('a"b',)),
     ('XDG_DOCUMENTS_DIR="$HOME/"', ()),
 ])
-def test_documents_on_linux_follow_user_dirs(tmp_path, line, want):
+def test_documents_on_linux_follow_user_dirs(tmp_path, line, want, si_row):
+    si_row("3.5-documents", case="Linux (mocked)")
     home = tmp_path / "h"
     (home / ".config").mkdir(parents=True)
     (home / ".config" / "user-dirs.dirs").write_text(
@@ -490,10 +501,11 @@ def test_documents_on_linux_absolute_xdg_config_and_fallbacks(tmp_path):
     assert L.documents_folder("FreeBSD", env={}, home=home) == home / "Documents"
 
 
-def test_the_real_lookup_of_this_os_gives_an_absolute_folder(monkeypatch):
+def test_the_real_lookup_of_this_os_gives_an_absolute_folder(monkeypatch, si_row):
     """The OS pass (6.5) runs this on each OS: the real lookup (Known Folder API on Windows,
     user-dirs.dirs on Linux, the home on macOS). It only computes the path: nothing under it is
     read or created."""
+    si_row("3.5-documents", case="this OS (real lookup)")
     monkeypatch.setattr(L, "_known_folder_documents", REAL_KNOWN_FOLDER)
     found = L.documents_folder(env=REAL_ENV, home=REAL_HOME)
     assert found.is_absolute()
@@ -512,9 +524,10 @@ WINDOWS_BAD_NAMES = ["CON.ibs", "con.pkg", "aux.ibs", "NUL.IBS", "nul .ibs", "PR
 
 
 @pytest.mark.parametrize("name", WINDOWS_BAD_NAMES)
-def test_windows_file_names_are_refused_on_every_os(tmp_path, name):
+def test_windows_file_names_are_refused_on_every_os(tmp_path, name, si_row):
     """Gate: reserved device names, trailing dots and spaces, Windows' forbidden characters; the
     project's ``library`` entries follow the same rule (one predicate)."""
+    si_row("3.5-windows-names", case="reserved or invalid names, on every OS")
     with pytest.raises(IbisLibraryError) as e:
         L.check_library_file_name(name, tmp_path / "lib")
     assert e.value.hint and "rename" in e.value.hint
@@ -735,9 +748,10 @@ def test_read_verified_returns_the_bytes_checked_against_the_sha256(tmp_path, sr
 
 # ------------------------------------------------------------------------- resolve and corruption
 
-def test_a_corrupted_copy_is_found_at_resolve_and_by_the_listing(tmp_path, src):
+def test_a_corrupted_copy_is_found_at_resolve_and_by_the_listing(tmp_path, src, si_row):
     """Gate: a library copy whose bytes no longer match its sha256 is an error at resolve; the
     listing marks it; importing the original again replaces it."""
+    si_row("3.5-corrupted", case="sha256 mismatch")
     lib = tmp_path / "lib"
     S.import_ibis(str(src / IBS.name))
     copy = lib / SHA_IBS / IBS.name
@@ -793,8 +807,9 @@ def test_a_file_held_open_is_retried_then_refused_with_a_hint(tmp_path, monkeypa
 
 # -------------------------------------------------------------------------- compatibility, layers
 
-def test_the_moved_functions_are_still_found_in_the_project_module():
+def test_the_moved_functions_are_still_found_in_the_project_module(si_row):
     """The 1.7 names stay importable from coppernicus.project (tests/test_si_project.py uses them)."""
+    si_row("3.5-reexports", case="1.7 names through project")
     for name in ("resolve_si_models", "ibis_library_file", "file_sha256", "ResolvedSiModel"):
         assert getattr(P, name) is getattr(L, name)
     with pytest.raises(AttributeError):
@@ -818,7 +833,8 @@ def test_the_library_and_the_project_load_in_any_order_without_the_engine(code):
 
 # ------------------------------------------------------------------------------------ CLI and MCP
 
-def test_the_cli_imports_and_lists(tmp_path, src, capsys):
+def test_the_cli_imports_and_lists(tmp_path, src, capsys, si_row):
+    si_row("3.5-path-shown", case="si ibis list")
     lib = tmp_path / "lib"
     assert cli.main(["si", "ibis", "import", str(src / IBS.name), "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)

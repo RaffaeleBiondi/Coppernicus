@@ -50,6 +50,15 @@ results against your own judgement.
   never a path ([signal-integrity.md](docs/signal-integrity.md#the-ibis-library-and-privacy)).
 - **SI HTML pages** for a solve and a sweep: the waveforms, the Z0 profile, every verdict with its
   source, the accuracy and the assumptions ([html-report.md](docs/html-report.md#the-signal-integrity-pages)).
+- **A validation table generated from the SI gate tests** (`tools/si_validation_table.py`): each
+  gate's reference, result, acceptance with its class, and status
+  ([signal-integrity.md](docs/signal-integrity.md#validation)).
+- **Independent cross-checks** on synthetic cases
+  ([signal-integrity.md](docs/signal-integrity.md#independent-cross-checks)): Z0 within 0.2 %
+  (stripline) and 0.33 % (shielded microstrip) of atlc; IBIS Ku/Kd within 3.2e-4 of full scale of
+  darter; the production channels run in ngspice, the same circuit within 0.31 % of the swing;
+  PRBS9 and PRBS15 verified against ITU-T O.150 §5.1 and §5.3. KiPI's own cross-section solve:
+  fail, investigated, reference-side. KiCad's KIBIS and openEMS: not feasible in 0.6.
 - **Synthetic SI examples** in `examples/si` (a four-layer board, a synthetic IBIS file and four
   projects) and the **SI skill** for Claude Code
   ([analyzing-si-with-coppernicus](skills/analyzing-si-with-coppernicus/SKILL.md)).
@@ -70,12 +79,12 @@ results against your own judgement.
   error, and the warning uses the error's upper end.
 - The coupling window stops at `si.options.max_window_factor` (4 × the starting window): copper
   beyond it is not checked, with a warning.
-- Material default citations, the JESD8 preset values, the PRBS polynomials and several
+- Material default citations, the JESD8 preset values, the PRBS7 polynomial and several
   textbook formulas ship labelled UNVERIFIED until they are cross-checked
   ([signal-integrity.md](docs/signal-integrity.md#validation)).
-
-<!-- TODO(6.4 table): link the generated validation table once Task 6.4 writes it. -->
-<!-- TODO(6.7): add the independent cross-checks with their numbers once their 6.4 rows exist; the rest stays UNVERIFIED. -->
+- The slot inductance is an order-of-magnitude estimate: an independent PEEC check on synthetic
+  slots gave values 2 to 12 times smaller
+  ([signal-integrity.md](docs/signal-integrity.md#independent-cross-checks)).
 
 ## 0.5.2 (2026-12-02)
 

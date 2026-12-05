@@ -109,8 +109,9 @@ def package_value(column):
 
 # ------------------------------------------------------------------------------------- mapping
 
-def test_mapping_by_pin_name_with_the_buffer_of_its_row(index, pkg_index):
+def test_mapping_by_pin_name_with_the_buffer_of_its_row(index, pkg_index, si_row):
     """The board pin number matched to a [Pin] name gives that row: its buffer, its signal name."""
+    si_row("3.2-mapping", case="pin name to its [Pin] row and buffer")
     p = assemble_pin(index, COMP, "A1", corner="typ")
     assert p.ok and not p.issues
     assert (p.file, p.component, p.pin, p.corner) == (FILE, COMP, "A1", "typ")
@@ -144,8 +145,9 @@ def test_file_package_differs_from_the_part_warning(index):
 
 # ---------------------------------------------------------------------------------- precedence
 
-def test_package_precedence_package_model_then_pin_then_package(index, pkg_index):
+def test_package_precedence_package_model_then_pin_then_package(index, pkg_index, si_row):
     """IBIS 8.0 section 7.2: [Package Model] (the .pkg's diagonal) > [Pin] R/L/C > [Package]."""
+    si_row("3.2-precedence", case="[Package Model], then [Pin], then [Package]")
     a1 = assemble_pin(index, COMP, "A1", corner="typ", package_indexes=[pkg_index])
     assert rlc(a1) == pytest.approx(pkg_diag("A1"), rel=REL, abs=0.0)
     assert a1.package_model == PKG_MODEL and PKG_MODEL in a1.package.source
@@ -215,9 +217,10 @@ def test_an_na_package_column_is_reported_as_typ():
     assert not [w for w in p.package.warnings if "at the max corner" in w]
 
 
-def test_project_package_model_replaces_the_component_one(index, pkg_index):
+def test_project_package_model_replaces_the_component_one(index, pkg_index, si_row):
     """The project's package model (si.models package) wins over the component's [Package Model], with
     a warning when they differ; the same name gives no warning."""
+    si_row("3.2-precedence", case="the project's package model")
     same = assemble_pin(index, COMP, "A1", corner="typ", package_model=PKG_MODEL, package_indexes=[pkg_index])
     assert same.ok and rlc(same) == pytest.approx(pkg_diag("A1"), rel=REL, abs=0.0)
     assert not [w for w in same.warnings if "replaces" in w]
@@ -276,11 +279,12 @@ def test_the_package_fallback_warning_says_who_named_the_package_model(index):
                for w in by_file.package.warnings)
 
 
-def test_the_pkg_the_project_names_wins_over_a_package_model_in_the_ibs(pkg_index):
+def test_the_pkg_the_project_names_wins_over_a_package_model_in_the_ibs(pkg_index, si_row):
     """Review I M6 (ruling): when the .ibs itself defines the package model the project names, the
     project's .pkg (``package_indexes``) is searched first, as the SiModel docstring says; with no
     package model named by the project the .ibs's own definition comes first (section 7.2). The .ibs
     variant embeds the .pkg's model with A1's R diagonal changed to 999 mOhm."""
+    si_row("3.2-precedence", case="the project's .pkg")
     pkg_text = PKG.read_text()
     block = pkg_text[pkg_text.index("[Define Package Model]"):pkg_text.index("[End Package Model]")
                      + len("[End Package Model]\n")]
@@ -297,9 +301,10 @@ def test_the_pkg_the_project_names_wins_over_a_package_model_in_the_ibs(pkg_inde
 
 # ------------------------------------------------------------------------------ model selector
 
-def test_model_selector_default_and_alternatives(selector_index):
+def test_model_selector_default_and_alternatives(selector_index, si_row):
     """IBIS 8.0 section 5 [Model Selector]: the first entry is the default; the other entries are the
     alternatives (the buffer sweep of task 3.6); the project may name another entry or the selector."""
+    si_row("3.2-model-selector", case="default and alternatives")
     p = assemble_pin(selector_index, COMP, "A2", corner="typ")
     assert p.ok and (p.model_name, p.model_from) == (DRV12, "[Pin]")
     s = p.selector
@@ -325,10 +330,11 @@ def cite(model, keyword, column):
     return Citation(file=FILE, component=COMP, model=model, keyword=keyword, column=column)
 
 
-def test_vinh_vinl_and_model_spec_values_with_citations(index):
+def test_vinh_vinl_and_model_spec_values_with_citations(index, si_row):
     """D8: Vinh/Vinl and every [Model Spec] entry with its citation (file, component, model, keyword,
     column). [Model Spec] Vinh/Vinl override [Model] Vinh/Vinl (IBIS 4.2 usage rules, as
     ``si_verdicts``); an NA min/max column is the typ value (cited as the typ column)."""
+    si_row("3.2-thresholds", case="Vinh/Vinl and [Model Spec] with citations")
     for corner in it.CORNERS:
         p = assemble_pin(index, COMP, "A1", corner=corner)
         assert (p.vinh.name, p.vinh.unit, p.vinl.name, p.vinl.unit) == ("Vinh", "V", "Vinl", "V")
@@ -379,9 +385,10 @@ def test_unusable_thresholds_are_a_warning_not_an_exception():
 
 # ------------------------------------------------------------------------------------ pseudo-pins
 
-def test_pseudo_pin_file_needs_the_users_buffer(pseudo_index, pkg_index):
+def test_pseudo_pin_file_needs_the_users_buffer(pseudo_index, pkg_index, si_row):
     """Spec A12: a [Pin] that lists buffers rather than balls cannot map a pad to its buffer: an issue
     naming the file and component with the candidate buffers, never a guess."""
+    si_row("3.2-pseudo-pin", case="issue with candidates")
     for kwargs in ({}, {"board_pins": BALLS}, {"package_model": PKG_MODEL, "package_indexes": [pkg_index]}):
         p = assemble_pin(pseudo_index, COMP, "A1", corner="typ", **kwargs)
         assert not p.ok and p.model is None and p.buffer is None

@@ -137,7 +137,7 @@ def accepted_oracles():
 # ------------------------------------------------------------------------- accuracy, honesty
 
 @pytest.mark.parametrize("name", list(ORACLES))
-def test_gate_accuracy_accepted_waveform_within_one_percent_of_swing(accepted_oracles, name):
+def test_gate_accuracy_accepted_waveform_within_one_percent_of_swing(accepted_oracles, name, si_row):
     """A3: on exact oracles with non-commensurate delays and edge corners off the grid, the accepted
     waveform's true max error is within 1 % of the swing."""
     acc, true, swing = accepted_oracles[name]
@@ -146,21 +146,23 @@ def test_gate_accuracy_accepted_waveform_within_one_percent_of_swing(accepted_or
           f"{acc.difference_v:.3g} V, interpolation bound {acc.interpolation_bound_v:.3g} V, third run "
           f"{acc.third_run}); {acc.estimate}")
     assert acc.within_target
+    si_row("2.2-accuracy", 100 * true / swing, TARGET_PCT, case=name)
     assert 100 * true / swing <= TARGET_PCT
 
 
 @pytest.mark.parametrize("name", list(ORACLES))
-def test_gate_honest_estimate_on_the_oracles(accepted_oracles, name):
+def test_gate_honest_estimate_on_the_oracles(accepted_oracles, name, si_row):
     """The reported estimate is at least half the true error (0.3b precedent)."""
     acc, true, swing = accepted_oracles[name]
     print(f"\n{name}: estimate {acc.error_v:.4g} V, true {true:.4g} V, ratio "
           f"{acc.error_v / true if true else math.inf:.3g}")
+    si_row("2.2-honest", acc.error_v, HONEST * true, rule="ge", case=name)
     assert acc.error_v >= HONEST * true
 
 
 @pytest.mark.parametrize("h", [pytest.param(4.7e-12, id="h-4.7ps-same-delayed-sample"),
                                pytest.param(5e-12, id="h-5ps-every-delay-a-multiple")])
-def test_gate_honest_estimate_on_the_0p1c_blind_case(h):
+def test_gate_honest_estimate_on_the_0p1c_blind_case(h, si_row):
     """0.1c's blind case: the clamp at the far end of an open line, 0 → 5 V with a 100 ps edge. At
     4.7 ps the h and h/2 runs read the same delayed sample (213·4.7 ps = 426·2.35 ps) and agree
     better than they are right; the interpolation bound must carry the estimate. At 5 ps every delay
@@ -180,6 +182,7 @@ def test_gate_honest_estimate_on_the_0p1c_blind_case(h):
     print(f"\nblind case h = {h:g} s: accepted h {acc.step_s:g} s, true {true * 1e3:.3f} mV, estimate "
           f"{acc.error_v * 1e3:.3f} mV (h vs h/2 {acc.difference_v * 1e3:.3f} mV, interpolation bound "
           f"{acc.interpolation_bound_v * 1e3:.3f} mV, third run {acc.third_run})")
+    si_row("2.2-honest", acc.error_v, HONEST * true, rule="ge", case=f"0.1c blind case h {h * 1e12:g} ps")
     assert acc.error_v >= HONEST * true
     if h == 5e-12:
         assert acc.third_run is not None and acc.third_run.k == 1
@@ -214,19 +217,22 @@ def test_interpolation_bound_is_zero_when_every_query_is_on_a_sample():
 
 # ------------------------------------------------------------------------------------ tau_min
 
-def test_gate_tau_min_rc_exact():
+def test_gate_tau_min_rc_exact(si_row):
     tc = so.time_constants(rc_circuit())
     assert tc.method == "dense" and tc.states == 1
+    si_row("2.2-tau-min", abs(tc.tau_min_s - RC_R * RC_C) / (RC_R * RC_C), 1e-9, case="RC")
     assert tc.tau_min_s == pytest.approx(RC_R * RC_C, rel=1e-9, abs=0.0)
 
 
-def test_gate_tau_min_conductance_into_c_exact():
+def test_gate_tau_min_conductance_into_c_exact(si_row):
     """A linear table conductance g into C (a current source drives it): tau = C/g, the table at its
     slope, exactly."""
     g, c_f = 0.02, 1e-12
     c = Circuit(nodes=["n"], probes=["n"], elements=[
         CurrentSource("I", "0", "n", Step(0.0, 1e-3)), TableConductance("G", "n", "0", (-1.0, 1.0), (-g, g)),
         Capacitor("C", "n", "0", c_f)])
+    si_row("2.2-tau-min", abs(so.time_constants(c).tau_min_s - c_f / g) / (c_f / g), 1e-9,
+           case="table conductance into C")
     assert so.time_constants(c).tau_min_s == pytest.approx(c_f / g, rel=1e-9, abs=0.0)
 
 
@@ -309,9 +315,10 @@ def test_tau_min_sparse_path_on_a_5000_unknown_ladder():
 
 # ---------------------------------------------------------------------------------- ringing
 
-def test_gate_ringing_flagged_at_h_over_tau_6():
+def test_gate_ringing_flagged_at_h_over_tau_6(si_row):
     """M0's risk: a ramp through a line into a small C (tau = Z0·C = 10 ps, the tau_min), run at
     h = 6·tau: the trapezoidal rule's alternation is flagged at the far end."""
+    si_row("2.2-ringing", case="h/tau = 6 flagged")
     c = Circuit(nodes=["s", "a", "b"], probes=["a", "b"], elements=[
         VoltageSource("V", "s", "0", Step(0.0, 1.0, t0_s=0.1e-9, rise_s=0.5e-9)),
         Resistor("RS", "s", "a", 50.0),
@@ -324,8 +331,9 @@ def test_gate_ringing_flagged_at_h_over_tau_6():
     assert so.ringing_scan(tr.simulate(c, step_s=tau, stop_s=4e-9)) is None
 
 
-def test_gate_physical_ring_not_flagged():
+def test_gate_physical_ring_not_flagged(si_row):
     """A physical damped ring (series RLC, zeta = 0.1) at the accepted h is not ringing."""
+    si_row("2.2-ringing", case="physical ring (zeta 0.1) not flagged")
     c, r, l_h, c_f, period = rlc(0.1)
     acc = so.accept_transient(c, period / 10, 6e-9, swing_v=1.0)
     true = true_error_v(acc.result, lambda t, p: lattice.series_rlc_step(
@@ -392,9 +400,10 @@ def test_rule_d_reports_a_ring_below_the_floor_without_repeating():
 
 # ----------------------------------------------------------------------------------- budget
 
-def test_gate_budget_allowing_one_pair_is_not_a_silent_accept():
+def test_gate_budget_allowing_one_pair_is_not_a_silent_accept(si_row):
     """The RC from h0 = 2·tau (well outside 1 %), with a budget of exactly one pair: within_target
     False and the warning with the measured estimate."""
+    si_row("2.2-budget", case="one pair allowed")
     c, h0 = rc_circuit(), 2 * RC_R * RC_C
     pair = so.first_pair_estimate(c, h0, 1e-9)
     acc = so.accept_transient(c, h0, 1e-9, swing_v=1.0, budget=so.RunBudget(max_steps=pair.steps))
@@ -428,11 +437,13 @@ def pad_between_lines(td2_s):
 
 
 @pytest.mark.parametrize("td2_s, limit", [(0.47e-9, "rise time"), (3.7e-12, "line 'T2'")])
-def test_gate_start_step_pad_c_between_lines_does_not_lower_h0(td2_s, limit):
+def test_gate_start_step_pad_c_between_lines_does_not_lower_h0(td2_s, limit, si_row):
     """Rule B: a pad C between two Z0 lines, tau = (Z0/2)·C = 5 ps below t_r/10 = 10 ps, does not
     lower h0 = min(t_r/20, shortest line delay); the limiting element is named; tau_min reported."""
     t_r = 0.1e-9
     st = so.start_step(pad_between_lines(td2_s), t_r)
+    si_row("2.2-start-step", abs(st.h0_s - min(t_r / 20, td2_s)) / min(t_r / 20, td2_s), 1e-9,
+           case=f"pad C between lines, limited by the {limit}")
     assert st.h0_s == pytest.approx(min(t_r / 20, td2_s), rel=1e-9, abs=0.0)
     assert limit in st.limiting
     assert st.tau_min_s == pytest.approx(Z0 / 2 * 0.2e-12, rel=1e-9, abs=0.0)
@@ -441,8 +452,9 @@ def test_gate_start_step_pad_c_between_lines_does_not_lower_h0(td2_s, limit):
     assert half.h0_s == pytest.approx(st.h0_s / 2, rel=1e-12, abs=0.0)
 
 
-def test_start_step_without_a_line_is_t_r_over_20():
+def test_start_step_without_a_line_is_t_r_over_20(si_row):
     st = so.start_step(rc_circuit(), 0.3e-9)
+    si_row("2.2-start-step", abs(st.h0_s - 0.3e-9 / 20) / (0.3e-9 / 20), 1e-12, case="no line")
     assert st.h0_s == pytest.approx(0.3e-9 / 20, rel=1e-12, abs=0.0)
     assert "rise time" in st.limiting
     assert st.tau_min_s == pytest.approx(RC_R * RC_C, rel=1e-9, abs=0.0)
@@ -769,7 +781,7 @@ REFERENCE_TABLE = {}
 
 
 @pytest.mark.parametrize("name", list(REFERENCE_CHANNELS))
-def test_gate_reference_waveform(name):
+def test_gate_reference_waveform(name, si_row):
     """Rule B's safety evidence: the accepted waveform (from rule B's h0) against a fine-step reference
     of the same circuit. h_ref = the accepted h / 2^k, the first at or below min(h0/16, tau_min/8)
     (a power of two, so the reference holds every accepted sample; at most the brief's h_ref). The
@@ -806,6 +818,7 @@ def test_gate_reference_waveform(name):
           f"{[a for a in acc.assumptions if a.startswith('ringing')]}; warnings {row['ring_warning']}")
     assert acc.within_target
     assert row["ref_convergence_pct"] <= REF_CONVERGED_PCT
+    si_row("2.2-reference", row["accepted_vs_ref_pct"], REF_GATE_PCT, case=name)
     assert row["accepted_vs_ref_pct"] <= REF_GATE_PCT
     assert acc.error_v >= HONEST * (gap - ref_diff), (acc.error_v, gap, ref_diff)
 

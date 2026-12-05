@@ -88,7 +88,7 @@ def ends_of(rl):
 # ------------------------------------------------------------------------- gate: lattice plateaus
 
 @pytest.mark.parametrize("case, rs, rl", CASES, ids=[c[0] for c in CASES])
-def test_gate_lattice_plateaus(case, rs, rl):
+def test_gate_lattice_plateaus(case, rs, rl, si_row):
     """GATE: Z0 50 Ω, Td 1 ns, ideal step 0 → 3.3 V at t = 0 (BE start), h = Td/20: every plateau
     value at its mid-plateau time within 1e-6 relative of the lattice oracle. Plateaus change at
     2n·Td at the near end and (2n+1)·Td at the far end, so their middles are (2n+1)·Td and
@@ -107,6 +107,7 @@ def test_gate_lattice_plateaus(case, rs, rl):
         expected = oracle(mids, rs, rl, lattice.step(V1), pos)
         rel = relative_errors(res.node_voltages_v[probe][k], expected)
         worst = max(worst, float(rel.max()))
+        si_row("0.1b-lattice", rel.max(), 1e-6, case=case)
         assert np.all(rel <= 1e-6), (probe, mids[rel > 1e-6], rel.max())
     print(f"\n{case}: worst plateau error {worst:.3g} relative")
 
@@ -152,7 +153,7 @@ def interpolation_bound_per_h(rs, rl, swing_v, rise_s, stop_s, td=TD, z0=Z0):
     return {"n1": k_near, "n2": k_far}
 
 
-def test_gate_noncommensurate_delay_error_within_first_order_bound():
+def test_gate_noncommensurate_delay_error_within_first_order_bound(si_row):
     """GATE (amended by coordinator ruling, plan commit 8ea49be): Td 1 ns, source ramp 0.3 ns,
     h ∈ {0.037, 0.0185, 0.00925, 0.004625, 0.001, 0.00025, 0.00007} ns: max error vs the oracle's
     exact piecewise-linear response <= K·h at every h, K the analytic linear-interpolation bound,
@@ -186,6 +187,7 @@ def test_gate_noncommensurate_delay_error_within_first_order_bound():
                      + ", ".join(f"{p} err {err[p] * 1e3:.4g} mV, err/h {err[p] / h:.3e} V/s "
                                  f"= {err[p] / h / k[p]:.3f} K" for p in ("n1", "n2")))
         for p in ("n1", "n2"):
+            si_row("0.1b-noncommensurate", err[p], k[p] * h, case="near and far ends, every h")
             assert err[p] <= k[p] * h, (h_ns, p, err[p] / h, k[p])
     print(f"\nnon-commensurate: K near {k['n1']:.4e} V/s, K far {k['n2']:.4e} V/s\n" + "\n".join(lines))
 
@@ -193,7 +195,7 @@ def test_gate_noncommensurate_delay_error_within_first_order_bound():
 # ------------------------------------------------------------------------ gate: 10 equal sections
 
 @pytest.mark.parametrize("case, rs, rl", CASES, ids=[c[0] for c in CASES])
-def test_gate_ten_sections_give_the_single_line_waveform(case, rs, rl):
+def test_gate_ten_sections_give_the_single_line_waveform(case, rs, rl, si_row):
     """GATE: the line split into 10 equal sections (Td/10 each = 2·h, commensurate) gives the
     single-line waveform within 1e-6 relative: against the oracle at every recorded sample except
     the arrival instants of the ideal step (left- vs right-continuous, module docstring), and, as an
@@ -209,6 +211,7 @@ def test_gate_ten_sections_give_the_single_line_waveform(case, rs, rl):
         rel = relative_errors(ten.node_voltages_v[probe][keep],
                               oracle(t[keep], rs, rl, lattice.step(V1), pos))
         worst = max(worst, float(rel.max()))
+        si_row("0.1b-ten-sections", rel.max(), 1e-6, case=case)
         assert np.all(rel <= 1e-6), (probe, t[keep][rel > 1e-6], rel.max())
         both = relative_errors(ten.node_voltages_v[probe], one.node_voltages_v[probe])
         assert np.all(both <= 1e-6), (probe, both.max())
@@ -219,7 +222,7 @@ def test_gate_ten_sections_give_the_single_line_waveform(case, rs, rl):
 
 @pytest.mark.parametrize("case, rs, rl", [CASES[4], CASES[5], CASES[1]], ids=[CASES[4][0], CASES[5][0],
                                                                               CASES[1][0]])
-def test_gate_long_run_settles_to_the_dc_divider(case, rs, rl):
+def test_gate_long_run_settles_to_the_dc_divider(case, rs, rl, si_row):
     """GATE: a 200·Td run with resistive terminations settles to the DC divider value within 1e-9
     (relative), at both ends, over its last 2·Td (settled, not passing through)."""
     stop = 200 * TD
@@ -231,6 +234,7 @@ def test_gate_long_run_settles_to_the_dc_divider(case, rs, rl):
     for probe, _ in ends_of(rl):
         rel = np.abs(res.node_voltages_v[probe][tail] - final) / abs(final)
         worst = max(worst, float(rel.max()))
+        si_row("0.1b-dc", rel.max(), 1e-9, case=case)
         assert np.all(rel <= 1e-9), (probe, rel.max())
     print(f"\n{case}: 200 Td, last 2 Td within {worst:.3g} of the DC divider {final:.6g} V")
 

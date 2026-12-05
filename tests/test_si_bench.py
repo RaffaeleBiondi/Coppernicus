@@ -38,7 +38,8 @@ def _si_bench():
 
 
 @needs_rust
-def test_benchmark_channel_runs_and_switches_both_receivers():
+def test_benchmark_channel_runs_and_switches_both_receivers(si_row):
+    si_row("0.6-functional", case="the benchmark channel, one corner")
     bench = _si_bench()
     doc = bench.run(("typ",), memory=False)
     channel, ex, typ = doc["channel"], doc["trials"][0]["extraction"], doc["trials"][0]["corners"]["typ"]

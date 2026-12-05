@@ -265,10 +265,11 @@ def test_ibis_static_overshoot_limits_follow_the_corner(synthetic):
 
 # ---------------------------------------------------------------------------- the four paths
 
-def test_ibis_path_pass_with_every_source_cited(synthetic):
+def test_ibis_path_pass_with_every_source_cited(synthetic, si_row):
     """IBIS thresholds and static overshoot limits, a clean edge (peak 3.6 V <= 3.85 V, dip 2.6 V
     above VIH): levels reached, one crossing of each threshold, noise margin 1.3 V, peak within
     S_overshoot_high, trough within S_overshoot_low: all pass, each citing file, model, keyword."""
+    si_row("2.5-verdict-sources", case="IBIS Vinh/Vinl and [Model Spec]")
     m = synthetic.models["SYN_LVC33_DRV12"]
     th, _ = ibis_thresholds(m, file=synthetic.file, corner="typ")
     lim = ibis_overshoot_limits(m, file=synthetic.file, corner="typ")
@@ -305,10 +306,11 @@ def test_ibis_path_fails_on_peak_and_on_multiple_crossings(synthetic):
     assert combine([*got["v_max_v"], *dip["levels_reached_v"]])[0] == FAIL
 
 
-def test_preset_path_cites_name_and_citation():
+def test_preset_path_cites_name_and_citation(si_row):
     """A JESD8 preset the user chose: the judged items cite its name and citation; a noise
     margin below 0 by more than the settling band fails (settled 1.8 V against VIH 2.0 V; default band
     0.165 V; re-pitched from 1.9 V by the Step C fix-wave band rule, which makes 1.9 V not judged)."""
+    si_row("2.5-verdict-sources", case="JESD8 preset")
     th = preset_thresholds("jesd8_lvcmos33", vinl_v=0.8, vinh_v=2.0,
                            citation="JESD8C LVTTL/LVCMOS 3.3 V levels, KiPI LOGIC_LEVELS")
     assert th.vinh_source == Source(kind="preset", name="jesd8_lvcmos33",
@@ -322,10 +324,11 @@ def test_preset_path_cites_name_and_citation():
     assert "jesd8_lvcmos33" in nm.source.text() and "JESD8C" in nm.source.text()
 
 
-def test_user_path_thresholds_and_every_limit():
+def test_user_path_thresholds_and_every_limit(si_row):
     """The user's thresholds and limits: each judged item cites its key. Overshoot 0.3 V vs 0.25 V
     fails; undershoot 0 vs 0.2 passes; ringback margin 0.6 V vs 0.5 V passes; settling time
     (band 0.165 V) 0.4503 ns vs 0.5 ns passes; rise time (10-90 %) 0.1467 ns vs 0.2 ns passes."""
+    si_row("2.5-verdict-sources", case="user thresholds and limits")
     th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
     assert th.vinh_source == Source(kind="user", key="thresholds.vinh_v")
     limits = {"overshoot_v": 0.25, "undershoot_v": 0.2, "ringback_margin_v": 0.5, "settling_band_v": 0.165,
@@ -345,10 +348,11 @@ def test_user_path_thresholds_and_every_limit():
     assert "fall_time_s" not in got                              # a rising edge has no fall time
 
 
-def test_absent_thresholds_are_not_judged_exactly():
+def test_absent_thresholds_are_not_judged_exactly(si_row):
     """No IBIS Vinh/Vinl, no preset, no user thresholds: levels reached, both crossings, noise
     margin and ringback are not_judged with no limit and no source, the reason is exactly the D8
     refinement text; the overall verdict of nothing judged is not_judged."""
+    si_row("2.5-not-judged", case="thresholds absent")
     meas = _measure(_ring(), None)
     got = judge_edge(meas, probe="U9.4", edge_index=0, thresholds=None)
     items = _by_item(got)

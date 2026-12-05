@@ -273,7 +273,8 @@ CASES = [
 
 
 @pytest.mark.parametrize("segments,z0,verdict,code", CASES)
-def test_the_verdict_maps_to_the_cli_exit_code(segments, z0, verdict, code):
+def test_the_verdict_maps_to_the_cli_exit_code(segments, z0, verdict, code, si_row):
+    si_row("1.8-exit-codes", case="si extract: verdict to exit code")
     verdict_, note, failed, not_judged = SI.extraction_verdict([_chan(segments, z0)])
     assert verdict_ == verdict
     assert cli._exit_for_si({"verdict": verdict_, "not_judged": not_judged, "failed": failed}) == code
@@ -393,7 +394,8 @@ def test_propose_cli_prints_the_service_document_and_exits_0(tmp_path, capsys):
     ([], "invalid_input"),
     (["--net", "SIG", "--driver", "U1.1"], "invalid_input"),
 ])
-def test_propose_errors_exit_2_with_code_and_hint(tmp_path, capsys, argv, code):
+def test_propose_errors_exit_2_with_code_and_hint(tmp_path, capsys, argv, code, si_row):
+    si_row("1.8-exit-codes", case="si propose errors exit 2")
     board = tmp_path / "board.kipi.json"
     S.save_snapshot(S.microstrip_board(), board)
     rc, out = _cli(["si", "propose", str(board), *argv, "--json"], capsys)
@@ -689,7 +691,8 @@ def test_a_series_part_joins_two_legs_on_the_route(tmp_path):
 
 # ---------------------------------------------------------------------- documents and files
 
-def test_the_document_has_its_shape_and_units_in_every_key(tmp_path):
+def test_the_document_has_its_shape_and_units_in_every_key(tmp_path, si_row):
+    si_row("1.8-json-shape", case="si extract --json")
     doc = _extract(_project(tmp_path, S.series_r_board, [_channel(series=R1_33, z0=Z0_OK)]))
     for key in ("kind", "verdict", "verdict_note", "failed", "not_judged", "accuracy", "channels",
                 "assumptions", "warnings", "mesher", "versions", "settings", "estimate", "stats",
@@ -727,7 +730,8 @@ def test_files_csv_png_and_summary_are_written(tmp_path):
     assert summary == doc
 
 
-def test_same_numbers_from_the_service_and_the_cli(tmp_path, capsys):
+def test_same_numbers_from_the_service_and_the_cli(tmp_path, capsys, si_row):
+    si_row("1.8-same-numbers", case="si extract")
     path = _project(tmp_path, S.series_r_board, [_channel(series=R1_33)])
     ours = _extract(path, out_dir=tmp_path / "svc")
     code, out = _cli(["si", "extract", str(path), "--workers", "1", "--out", str(tmp_path / "cli"), "--json"],
@@ -950,7 +954,8 @@ def test_the_si_examples_regenerate_byte_identically(tmp_path):
 
 
 @pytest.mark.parametrize("name,code,verdict", [("si-relaxed", 0, "pass"), ("si-tight", 1, "fail")])
-def test_the_si_examples_exit_as_designed(tmp_path, capsys, name, code, verdict):
+def test_the_si_examples_exit_as_designed(tmp_path, capsys, name, code, verdict, si_row):
+    si_row("1.8-exit-codes", case="the SI examples: relaxed 0, tight 1")
     path = SI_EXAMPLES / f"{name}.coppernicus.yml"
     rc, out = _cli(["si", "extract", str(path), "--workers", "1", "--out", str(tmp_path), "--json"], capsys)
     doc = json.loads(out)
@@ -968,9 +973,10 @@ def test_the_si_examples_exit_as_designed(tmp_path, capsys, name, code, verdict)
 
 @pytest.mark.parametrize("name,code,verdict", [("si-relaxed", 0, "pass"), ("si-tight", 1, "fail"),
                                                ("si-line", 0, "pass")])
-def test_the_si_examples_solve_as_designed(tmp_path, capsys, monkeypatch, name, code, verdict):
+def test_the_si_examples_solve_as_designed(tmp_path, capsys, monkeypatch, name, code, verdict, si_row):
     """Brief 2.6: si-relaxed passes (exit 0), si-tight fails (exit 1: its Z0 band below the minimum and
     its delays above 0.1 ns), si-line (the closed-form channel) passes; nothing is written beside them."""
+    si_row("2.6-exit-codes", case="the SI examples: tight 1, relaxed 0")
     monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache"))
     path = SI_EXAMPLES / f"{name}.coppernicus.yml"
     rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path), "--json"], capsys)
@@ -1012,9 +1018,10 @@ def test_a_clean_monotonic_edge_without_a_ringback_limit_exits_0(tmp_path, capsy
     assert doc["not_judged"] == [] and not doc["failed"] and corner["verdict"] == "pass"
 
 
-def test_the_si_examples_give_the_same_numbers_in_service_cli_and_mcp(tmp_path, capsys, monkeypatch):
+def test_the_si_examples_give_the_same_numbers_in_service_cli_and_mcp(tmp_path, capsys, monkeypatch, si_row):
     """Brief 2.6 gate: service, CLI and MCP give the same numbers on the examples (one code path; exact
     equality of every number, the paths, wall times and cache counts aside)."""
+    si_row("2.6-same-numbers", case="the SI examples")
     from test_mcp import call, run_with_client, si_numbers
     monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache"))
     for name in ("si-relaxed", "si-tight"):
@@ -1062,10 +1069,11 @@ SOLVE_CASES = [  # (limits, thresholds) -> exit code, verdict
 
 
 @pytest.mark.parametrize("limits,thresholds,code,verdict", SOLVE_CASES, ids=["pass", "fail", "no threshold"])
-def test_si_solve_exits_as_the_other_clis(tmp_path, capsys, limits, thresholds, code, verdict):
+def test_si_solve_exits_as_the_other_clis(tmp_path, capsys, limits, thresholds, code, verdict, si_row):
     """Brief 2.6: exit 0 pass, 1 a limit exceeded, 3 a channel without any threshold or limit (nothing
     judged, its measurements ranked), 2 an error; precedence 2 > 1 > 3 > 0. --json prints the service's
     document (same numbers); --csv writes the verdict table and --html the offline report."""
+    si_row("2.6-exit-codes", case="pass 0, fail 1, no threshold 3")
     path = _project(tmp_path, S.microstrip_board, [_solve_channel(thresholds=thresholds, limits=limits)])
     out_dir = tmp_path / "out"
     rc, out = _cli(["si", "solve", str(path), "--out", str(out_dir), "--json",
@@ -1083,7 +1091,8 @@ def test_si_solve_exits_as_the_other_clis(tmp_path, capsys, limits, thresholds, 
     assert {k: v for k, v in doc.items() if k not in ("csv_file", "report_file")} == service_doc
 
 
-def test_si_solve_text_report_and_errors(tmp_path, capsys):
+def test_si_solve_text_report_and_errors(tmp_path, capsys, si_row):
+    si_row("2.6-exit-codes", case="a broken project 2")
     path = _project(tmp_path, S.microstrip_board, [_solve_channel(limits={"delay_max_s": 50e-12})])
     rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / "out")], capsys)
     assert rc == 1 and "Channel LINE: FAIL" in out and "timestep error" in out and "Summary:" in out

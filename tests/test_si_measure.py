@@ -82,7 +82,7 @@ def test_crossings_listed_with_direction_by_linear_interpolation():
 
 
 @pytest.mark.parametrize("h_s", [20e-12, 5e-12])
-def test_gate_crossing_time_error_bound(h_s):
+def test_gate_crossing_time_error_bound(h_s, si_row):
     """Gate: on closed-form waveforms sampled at h, each crossing time lies within
     (h^2/8) max|v''| / |v'| of the true one (the linear-interpolation remainder over the sample
     interval divided by the slope). Waveforms: a 1 V tanh edge (time constant 120 ps) and a
@@ -97,6 +97,8 @@ def test_gate_crossing_time_error_bound(h_s):
         got = crossings(t, v, level)
         true = t0 + tau * math.atanh(2 * level - 1)
         assert len(got) == 1 and got[0].direction == RISING
+        si_row("2.5-crossing", abs(got[0].time_s - true), _crossing_bound(t, true, d1, d2),
+               case=f"h {h_s * 1e12:g} ps")
         assert abs(got[0].time_s - true) <= _crossing_bound(t, true, d1, d2)
     w, phase = 2 * math.pi * 0.4e9, 0.3711
     vs = np.sin(w * t + phase)
@@ -108,13 +110,15 @@ def test_gate_crossing_time_error_bound(h_s):
         while first_up < t[0]:
             first_up += 2 * math.pi / w
         ups = [c for c in got if c.direction == RISING]
+        si_row("2.5-crossing", abs(ups[0].time_s - first_up), _crossing_bound(t, first_up, s1, s2),
+               case=f"h {h_s * 1e12:g} ps")
         assert abs(ups[0].time_s - first_up) <= _crossing_bound(t, first_up, s1, s2)
 
 
 # ---------------------------------------------------------------------------- peaks
 
 @pytest.mark.parametrize("h_s", [10e-12, 3e-12])
-def test_gate_sampled_peak_error_bound(h_s):
+def test_gate_sampled_peak_error_bound(h_s, si_row):
     """Gate: the sampled peak (v_max_v, v_min_v) lies within max|v''| h^2/8 of the true one, the
     nearest sample being within h/2 of the true peak. A Gaussian pulse of 1.7 V peak (sigma 80 ps)
     centred off the grid, and its negative for the minimum."""
@@ -125,6 +129,7 @@ def test_gate_sampled_peak_error_bound(h_s):
     m2 = a / sig ** 2               # max |v''| of a Gaussian (at its centre)
     edge = Edge(RISING, 0.0, float(t[-1]))
     m = measure_edge(t, v, edge, v_low_v=0.0, v_high_v=1.0)
+    si_row("2.5-peak", a - m.v_max_v, m2 * h_s ** 2 / 8, case=f"h {h_s * 1e12:g} ps")
     assert 0.0 <= a - m.v_max_v <= m2 * h_s ** 2 / 8
     assert abs(m.t_max_s - tp) <= h_s / 2
     neg = measure_edge(t, -v, Edge(FALLING, 0.0, float(t[-1])), v_low_v=-1.0, v_high_v=0.0)
@@ -147,7 +152,7 @@ def _rc(h_s: float, length_tau: float = 20.0):
 
 
 @pytest.mark.parametrize("h_s", [TAU / 40, TAU / 160])
-def test_gate_rc_rise_time(h_s):
+def test_gate_rc_rise_time(h_s, si_row):
     """Gate: the 10-90 % rise of an RC step is RC ln 9 within the crossing bound: asserted against
     the SMALLER of the two crossings' bounds ((h^2/8) max|v''| / |v'| each, from the closed form),
     the stricter reading (the sum of both is the rigorous bound of a difference of two crossings);
@@ -156,6 +161,7 @@ def test_gate_rc_rise_time(h_s):
     m = measure_edge(t, v, Edge(RISING, t0, float(t[-1])), v_low_v=0.0, v_high_v=RC_V)
     t10, t90 = t0 + TAU * math.log(1 / 0.9), t0 + TAU * math.log(10.0)
     bound = min(_crossing_bound(t, t10, d1, d2), _crossing_bound(t, t90, d1, d2))
+    si_row("2.5-rc-rise", abs(m.rise_time_s - TAU * math.log(9.0)), bound, case=f"h RC/{TAU / h_s:.0f}")
     assert abs(m.rise_time_s - TAU * math.log(9.0)) <= bound
     assert m.fall_time_s is None
     assert m.level_low_v == pytest.approx(0.1 * RC_V, rel=REL, abs=0.0)
@@ -166,7 +172,7 @@ def test_gate_rc_rise_time(h_s):
 
 
 @pytest.mark.parametrize("band_v", [0.165, 0.033])
-def test_gate_rc_settling_time(band_v):
+def test_gate_rc_settling_time(band_v, si_row):
     """Gate: the settling time into the band b (the user's settling_band_v, a half-width) is
     RC ln(swing / b) within the crossing bound. The settled level is the window's last sample, 21.5 RC
     after the step: it differs from the asymptote by V e^-21.5 = 1.5e-9 V, which moves the band
@@ -177,6 +183,8 @@ def test_gate_rc_settling_time(band_v):
     m = measure_edge(t, v, Edge(RISING, t0, float(t[-1])), v_low_v=0.0, v_high_v=RC_V, settle_band_v=band_v)
     true = TAU * math.log(RC_V / band_v)
     assert m.settled and m.settle_band_v == band_v and m.settle_band_from == "settling_band_v (user)"
+    si_row("2.5-rc-settling", abs(m.settling_time_s - true), _crossing_bound(t, t0 + true, d1, d2),
+           case=f"band {band_v:g} V")
     assert abs(m.settling_time_s - true) <= _crossing_bound(t, t0 + true, d1, d2)
     assert m.settled_level_v == pytest.approx(RC_V, abs=1e-8)
 
@@ -231,7 +239,7 @@ def test_not_settled_by_the_window_end_has_no_settled_level():
 # ---------------------------------------------------------------------------- series RLC
 
 @pytest.mark.parametrize("zeta", [0.1, 0.3, 0.5, 0.7])
-def test_gate_series_rlc_overshoot(zeta):
+def test_gate_series_rlc_overshoot(zeta, si_row):
     """Gate: a series RLC step (L 10 nH, C 1 pF, R = 2 zeta sqrt(L/C)) overshoots its step V by
     V exp(-zeta pi / sqrt(1 - zeta^2)); the measured overshoot (volts above the stated v_high = V)
     is within the peak bound max|v''| h^2/8, max|v''| from the closed form over the samples
@@ -254,6 +262,7 @@ def test_gate_series_rlc_overshoot(zeta):
 
     bound = _interval_max(d2, tp - h, tp + h) * h * h / 8
     want = vstep * math.exp(-zeta * math.pi / math.sqrt(1 - zeta * zeta))
+    si_row("2.5-rlc-overshoot", abs(m.overshoot_v - want), bound, case=f"zeta {zeta:g}")
     assert abs(m.overshoot_v - want) <= bound
     assert m.settled and m.overshoot_settled_v == pytest.approx(m.v_max_v - m.settled_level_v, rel=REL,
                                                                 abs=0.0)
@@ -261,7 +270,7 @@ def test_gate_series_rlc_overshoot(zeta):
 
 # ---------------------------------------------------------------------------- matched line delay
 
-def test_gate_matched_lossless_line_pad_to_pad_delay():
+def test_gate_matched_lossless_line_pad_to_pad_delay(si_row):
     """Gate: an ideal source (Rs = 0) into a lossless 50 ohm line of delay 1 ns ending in 50 ohm:
     the far end is the source delayed by the line delay (lattice identity). With a 200 ps linear
     ramp the 50 % crossings lie inside the ramp (v'' = 0), so the crossing bound is 0 and the
@@ -275,6 +284,7 @@ def test_gate_matched_lossless_line_pad_to_pad_delay():
     far = lattice.line_voltage_v(t, position=1.0, **line)
     d = pad_to_pad_delay(t, near, far, Edge(RISING, 0.0, float(t[-1])), v_low_v=0.0, v_high_v=vs,
                          vinl_v=0.8, vinh_v=2.0)
+    si_row("2.5-delay", abs(d.delay_50_s - td) / td, REL, case="50 % crossings")
     assert d.delay_50_s == pytest.approx(td, rel=REL, abs=0.0)
     want = td + (2.0 / vs - 0.5) * rise
     assert d.threshold_name == "VIH" and d.threshold_v == 2.0

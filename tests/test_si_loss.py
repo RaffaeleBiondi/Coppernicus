@@ -71,7 +71,7 @@ def _section(*conductors) -> CrossSection:
 # ---- R_dc ----------------------------------------------------------------------------------------------
 
 
-def test_r_dc_of_a_rectangle_is_rho_over_w_t():
+def test_r_dc_of_a_rectangle_is_rho_over_w_t(si_row):
     """Gate: R_dc = rho / (w t) to 1e-9 relative (exact by construction, GC9: the shoelace area of a
     rectangle is w·t up to rounding)."""
     w, t = 0.2, 0.035
@@ -79,6 +79,7 @@ def test_r_dc_of_a_rectangle_is_rho_over_w_t():
     r = loss.r_dc_ohm_per_m(_section(_plane(), line), RHO)
     expected = RHO / (w * 1e-3 * t * 1e-3)
     print("R_dc rectangle (ohm/m):", r, "expected", expected)
+    si_row("2.8-r-dc", abs(r - expected) / expected, 1e-9, case="w 0.2 mm, t 0.035 mm")
     assert r == pytest.approx(expected, rel=1e-9, abs=0.0)
 
 
@@ -311,7 +312,7 @@ def _closed(f_k: float):
 
 
 @needs_rust
-def test_coax_skin_resistance_against_the_exact_value(coax):
+def test_coax_skin_resistance_against_the_exact_value(coax, si_row):
     """Gate (follow-up ruling 4): the perturbational R' = R_s sum(rho_s^2 dl)/Q^2 of the vacuum solve
     against the coax's exact R_s/(2 pi)(1/a + 1/b), within the estimate's own reported error plus the
     polygons' offset: the 720-gons' uniform-density value R_s (1/P_a + 1/P_b), P = 2 n r sin(pi/n), lies
@@ -330,6 +331,7 @@ def test_coax_skin_resistance_against_the_exact_value(coax):
     assert est.r_ac_estimated and est.r_ac_reliable
     assert est.skin_depth_m == pytest.approx(delta, rel=1e-12, abs=0.0)
     assert est.surface_resistance_ohm == pytest.approx(rs, rel=1e-12, abs=0.0)
+    si_row("2.8-coax-r", err, tol, case=f"f_k {f_k:.3g} Hz")
     assert err <= tol
     assert abs(est.r_ac_line_ohm_per_m - exact) > tol
     assert est.r_ac_line_ohm_per_m + est.r_ac_return_ohm_per_m == pytest.approx(est.r_ac_ohm_per_m,
@@ -341,7 +343,7 @@ def test_coax_skin_resistance_against_the_exact_value(coax):
 
 
 @needs_rust
-def test_homogeneous_dielectric_attenuation_is_the_tem_formula(coax):
+def test_homogeneous_dielectric_attenuation_is_the_tem_formula(coax, si_row):
     """Gate: alpha_d = omega C_tand Z0 / 2 equals pi f sqrt(eps_r) tan_d / c to 1e-9 relative in a
     homogeneous medium: C_tand = tan_d C and C = eps_r C0 hold on every mesh level (one material), so
     the extrapolated values keep them, and omega tan_d C sqrt(L/C)/2 = omega tan_d sqrt(mu0 eps0
@@ -349,6 +351,7 @@ def test_homogeneous_dielectric_attenuation_is_the_tem_formula(coax):
     f_k, est = coax
     expected = math.pi * f_k * math.sqrt(ER) * TAND / C0_M_PER_S
     print(f"alpha_d {est.alpha_d_np_per_m:.12g} Np/m, TEM formula {expected:.12g}")
+    si_row("2.8-alpha-d", abs(est.alpha_d_np_per_m - expected) / expected, 1e-9, case="coax")
     assert est.alpha_d_np_per_m == pytest.approx(expected, rel=1e-9, abs=0.0)
     assert est.f_k_hz == pytest.approx(f_k, rel=1e-12, abs=0.0)
 
@@ -428,7 +431,7 @@ def test_microstrip_estimate_is_consistent(microstrip):
 
 
 @needs_rust
-def test_microstrip_skin_error_at_1_ns_and_0p3_ns(microstrip):
+def test_microstrip_skin_error_at_1_ns_and_0p3_ns(microstrip, si_row):
     """Gate (follow-up ruling 4): on the microstrip at t_r 1 ns and 0.3 ns the reported error of R' is
     below 10 % of R' (the bound fixed before running: the ruling's cross-check bound, for the same
     reason, CROSS_CHECK_MAX_ERROR_SHARE) and reliable; Wheeler's difference carried 62 % at 1 ns. The
@@ -443,6 +446,8 @@ def test_microstrip_skin_error_at_1_ns_and_0p3_ns(microstrip):
               f"order observed {e.skin.observed_order:.3g} (corner order {e.skin.corner_order:.3g}), "
               f"levels {e.skin.levels_per_m}")
         assert e.r_ac_estimated and e.r_ac_reliable
+        si_row("2.8-microstrip-error", e.r_ac_error_ohm_per_m, 0.10 * e.r_ac_ohm_per_m,
+               case=f"t_r {e.t_r_s * 1e9:.3g} ns")
         assert e.r_ac_error_ohm_per_m < 0.10 * e.r_ac_ohm_per_m
     assert fast.r_ac_ohm_per_m / slow.r_ac_ohm_per_m == pytest.approx(math.sqrt(1 / 0.3), rel=1e-12, abs=0.0)
     assert fast.r_ac_error_ohm_per_m / fast.r_ac_ohm_per_m == pytest.approx(
@@ -470,7 +475,7 @@ def test_current_split_of_the_microstrip(microstrip):
 
 
 @needs_rust
-def test_wheeler_cross_check_agrees_where_it_is_reliable():
+def test_wheeler_cross_check_agrees_where_it_is_reliable(si_row):
     """Gate (follow-up ruling 4): at f_k 1 MHz (delta 66 um, inside the thickness criterion on the coax's
     0.4 mm core and 0.2 mm shield) Wheeler's error falls below 10 % of R', so it is reported (asserted:
     the gate is not vacuous). It agrees with the primary within both errors plus the two methods' exact
@@ -491,6 +496,7 @@ def test_wheeler_cross_check_agrees_where_it_is_reliable():
     print(f"1 MHz: R' {e.r_ac_ohm_per_m:.6g} +- {e.r_ac_error_ohm_per_m:.3g}, Wheeler "
           f"{e.wheeler_r_ohm_per_m:.6g} +- {e.wheeler_error_ohm_per_m:.3g} ohm/m; difference {diff:.4g}, "
           f"tolerance {tol:.4g} (exact difference {abs(exact_w - exact_p):.4g})")
+    si_row("2.8-wheeler", diff, tol, case="coax, f_k 1 MHz")
     assert diff <= tol
     assert abs(e.wheeler_r_ohm_per_m - e.r_ac_line_ohm_per_m) > tol
     assert any("Wheeler's cross-check reported" in a for a in e.assumptions)
@@ -734,10 +740,11 @@ def test_estimate_refuses_bad_input(microstrip):
 
 
 @needs_rust
-def test_warning_either_side_of_the_threshold(microstrip):
+def test_warning_either_side_of_the_threshold(microstrip, si_row):
     """Gate: with threshold eps = waveform_error_pct_of_swing / 100 (Q10 ruling (a)), the length at which
     the upper end reaches it is L* = -ln(1 - eps) / alpha_u,upper (A_u = 1 - exp(-alpha l)); a channel
     of 0.9 L* gives no warning, one of 1.1 L* gives it, with the numbers."""
+    si_row("2.8-warning", case="0.9 L* quiet, 1.1 L* warns")
     pct = 1.0
     eps = pct / 100
     l_star_mm = -math.log(1 - eps) / microstrip.alpha_u_upper_np_per_m * 1e3

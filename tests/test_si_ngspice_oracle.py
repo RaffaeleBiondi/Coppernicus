@@ -103,12 +103,13 @@ def compare(circuit_or_items, h, stop, probes, swing, nodes=()):
 
 @needs_ngspice
 @pytest.mark.parametrize("case, rs, rl", tline_cases.CASES, ids=[c[0] for c in tline_cases.CASES])
-def test_gate_lattice_cases_native_vs_ngspice(case, rs, rl):
+def test_gate_lattice_cases_native_vs_ngspice(case, rs, rl, si_row):
     circuit = tline_cases.line_circuit(rs, rl, Step(0.0, tline_cases.V1))
     worst, where, _, _, raw = compare(circuit, tline_cases.H, 11 * tline_cases.TD, circuit.probes,
                                       tline_cases.V1)
     print(f"\n{case}: max |native - ngspice| = {worst:.3e} of the swing (at {where}; {len(raw.times_s)} "
           "ngspice points)")
+    si_row("0.5-lattice", worst, GATE_SWING, case=f"{case}, ideal step")
     assert worst <= GATE_SWING
 
 
@@ -124,12 +125,13 @@ DELAY_FAULT_OF_H = 0.1                # the smallest sub-step delay error of the
 
 @needs_ngspice
 @pytest.mark.parametrize("case, rs, rl", tline_cases.CASES, ids=[c[0] for c in tline_cases.CASES])
-def test_gate_lattice_cases_ramped_source_native_vs_ngspice(case, rs, rl):
+def test_gate_lattice_cases_ramped_source_native_vs_ngspice(case, rs, rl, si_row):
     """The six lattice cases with the source ramped over LATTICE_RAMP_S (comment above); same gate."""
     circuit = tline_cases.line_circuit(rs, rl, Step(0.0, tline_cases.V1, 0.0, LATTICE_RAMP_S))
     worst, where, _, _, _ = compare(circuit, tline_cases.H, 11 * tline_cases.TD, circuit.probes,
                                     tline_cases.V1)
     print(f"\n{case}, ramped source: max |native - ngspice| = {worst:.3e} of the swing (at {where})")
+    si_row("0.5-lattice", worst, GATE_SWING, case=f"{case}, ramped source")
     assert worst <= GATE_SWING
 
 
@@ -168,7 +170,7 @@ def mtl_case(ll, cc, length, rise, h, stop, swing=None):
 
 
 @needs_ngspice
-def test_gate_analytic_coupler_native_vs_ngspice():
+def test_gate_analytic_coupler_native_vs_ngspice(si_row):
     """Task 0.2's analytic homogeneous coupler (C11 100 pF/m, Cm 20 pF/m, er 4.0, 0.1 m; L = mu0 eps0
     er C^-1), ideal 1 V step, every port in sqrt(Z_e·Z_o), h = Td/40, 10·Td; swing v_s/2."""
     z0 = crosstalk.symmetric_pair(mtl_cases.AN_L, mtl_cases.AN_C).z0_ohm
@@ -178,11 +180,12 @@ def test_gate_analytic_coupler_native_vs_ngspice():
                                       mtl_cases.V_S / 2)
     print(f"\nanalytic coupler: max |native - ngspice| = {worst:.3e} of the swing (at {where})")
     assert any("modal decomposition" in a for a in net.assumptions)
+    si_row("0.5-coupled", worst, GATE_SWING, case="analytic coupler")
     assert worst <= GATE_SWING
 
 
 @needs_ngspice
-def test_gate_asymmetric_pair_native_vs_ngspice():
+def test_gate_asymmetric_pair_native_vs_ngspice(si_row):
     """Task 0.2's asymmetric, inhomogeneous pair (L11 != L22, C11 != C22), 70 mm, h = 6.1 ps (not a
     divisor of either modal delay), 0.15 ns ramp, every port in 50 ohm, 4 ns. Its difference is the
     two engines' history interpolation at a step not commensurate with the modal delays: at h/4 it is
@@ -193,18 +196,20 @@ def test_gate_asymmetric_pair_native_vs_ngspice():
     finer, _, _, _, _ = mtl_case(ll, cc, mtl_cases.RECIP_LEN, MTL_PAIR_RISE_S, mtl_cases.RECIP_H / 4, 4e-9)
     print(f"\nasymmetric pair: max |native - ngspice| = {worst:.3e} of the swing (at {where}); at h/4 "
           f"{finer:.3e}")
+    si_row("0.5-coupled", worst, GATE_SWING, case="asymmetric pair")
     assert worst <= GATE_SWING and finer < worst
 
 
 @needs_ngspice
 @mtl_cases.needs_rust
-def test_gate_fem_coupled_microstrip_native_vs_ngspice():
+def test_gate_fem_coupled_microstrip_native_vs_ngspice(si_row):
     """Task 0.2's FEM coupled microstrip (w = s = 0.3 mm, h 0.2 mm, er 4.3, 50 mm, 0.5 ns ramp, 50 ohm
     everywhere) at its gate step, the smallest modal delay / 50; swing: task 0.2's launched swing."""
     ll, cc, _ = mtl_cases.fem_matrices()
     worst, where, _, _, _ = mtl_case(ll, cc, mtl_cases.FEM_LEN, mtl_cases.FEM_RISE, mtl_cases.fem_h0()[0],
                                      mtl_cases.FEM_STOP, swing=mtl_cases.fem_launched_swing_v())
     print(f"\nFEM coupled microstrip: max |native - ngspice| = {worst:.3e} of the swing (at {where})")
+    si_row("0.5-coupled", worst, GATE_SWING, case="FEM coupled microstrip")
     assert worst <= GATE_SWING
 
 
@@ -220,7 +225,7 @@ COL = {"typ": "v_typ_v", "min": "v_min_v", "max": "v_max_v"}
 
 @needs_ngspice
 @pytest.mark.parametrize("corner", it.CORNERS)
-def test_gate_synthetic_driver_into_its_fixtures_native_vs_ngspice(synthetic_model, corner):
+def test_gate_synthetic_driver_into_its_fixtures_native_vs_ngspice(synthetic_model, corner, si_row):
     """The 0.4b synthetic driver (its Subcircuit flattened by the exporter: TableConductances with the
     Ku/Kd PWLs as B sources) into each waveform's own fixture, one stimulus edge at t = 0."""
     model = driver_model(synthetic_model, corner)
@@ -238,6 +243,7 @@ def test_gate_synthetic_driver_into_its_fixtures_native_vs_ngspice(synthetic_mod
             print(f"\ndriver {corner} {edge} waveform {j + 1}: max |native - ngspice| = {worst:.3e} of the "
                   "swing")
             worst_all = max(worst_all, worst)
+    si_row("0.5-driver", worst_all, GATE_SWING, case="synthetic driver into its fixtures, every corner")
     assert worst_all <= GATE_SWING
 
 
@@ -353,7 +359,7 @@ def test_jump_ramps_are_sized_from_the_gap_and_errors_name_the_cause():
 @needs_ngspice
 @pytest.mark.parametrize("variant", ["file", "non_uniform"])
 @pytest.mark.parametrize("corner", it.CORNERS)
-def test_gate_two_edge_driver_native_vs_ngspice(synthetic_model, variant, corner):
+def test_gate_two_edge_driver_native_vs_ngspice(synthetic_model, variant, corner, si_row):
     """The cut two-edge driver into 50 ohm at the production start step, native against ngspice: the
     same 1 % gate, of the swing fixed above."""
     model = model_variant(synthetic_model, variant, corner)
@@ -366,19 +372,21 @@ def test_gate_two_edge_driver_native_vs_ngspice(synthetic_model, variant, corner
           f"max |native - ngspice| = {worst:.3e} of the swing {swing:.4g} V ({len(raw.times_s)} ngspice "
           "points)")
     assert max(jumps) >= MIN_JUMP
+    si_row("0.5-driver", worst, GATE_SWING, case=f"two-edge driver, {variant}, every corner")
     assert worst <= GATE_SWING
 
 
 # ---------------------------------------------------------------------------- the gates can fail
 
 @needs_ngspice
-def test_oracle_gates_can_fail(monkeypatch, synthetic_model):
+def test_oracle_gates_can_fail(monkeypatch, synthetic_model, si_row):
     """Each gate's metric exceeds 1 % of the swing when the two sides differ by a plausible fault:
     the lattice case with the native line's Z0 10 % high; the asymmetric pair with the NATIVE modal
     decomposition broken (one modal impedance 10 % high, task 0.2's ``scale_z`` fault: the exporter
     decomposes the line itself, so ngspice does not share the fault); the driver with C_comp missing
     from the netlist only; the two-edge driver (file model, typ) with the netlist's Ku/Kd jump taken
     one step h late (a mishandled jump)."""
+    si_row("0.5-can-fail", case="broken export or engine")
     rs, rl = 25.0, float("inf")
     wave = Step(0.0, tline_cases.V1)
     good = tline_cases.line_circuit(rs, rl, wave)
@@ -442,11 +450,12 @@ def hostile_circuit():
     return Circuit(nodes=nodes, elements=elements, probes=nodes)
 
 
-def test_exporter_rebuilds_every_name_and_never_writes_a_forbidden_command():
+def test_exporter_rebuilds_every_name_and_never_writes_a_forbidden_command(si_row):
     """Node and element names, the title, assumptions and warnings full of SPICE syntax (".control",
     newlines followed by "shell" or ".include", "*#" comment-commands, ";", "$", braces) never reach
     the netlist's syntax: names are rebuilt from an index and [a-z0-9_], comment text stays on "* "
     lines of printable ASCII, and every line passes the grammar check."""
+    si_row("0.5-exporter-safety", case="node names rebuilt, no forbidden command")
     net = export_spice(hostile_circuit(), step_s=1e-12, stop_s=1e-9,
                        title="t\n*# shell echo INJECTED\n.control",
                        assumptions=("a\n.include x", "b\r\n*#echo y"), warnings=("w\nshell z",))
@@ -468,8 +477,9 @@ def test_exporter_rebuilds_every_name_and_never_writes_a_forbidden_command():
     assert sum(1 for ln in lines if ln.startswith("*") and "INJECTED" in ln.upper()) >= 1   # kept, as text
 
 
-def test_grammar_check_rejects_the_forbidden_lines():
+def test_grammar_check_rejects_the_forbidden_lines(si_row):
     """The line check itself can fail: each forbidden line is reported."""
+    si_row("0.5-exporter-safety", case="grammar check")
     for bad in ("*# echo x", ".control", ".endc", ".include x.lib", ".lib x", "shell ls", "write out.raw",
                 ".param a=1", "Rx a b 1 ; c", "R1 a b {p}", "*\techo", ".options filetype=ascii\nshell"):
         assert netlist_problems("* title\n" + bad + "\n.end\n"), bad
@@ -525,9 +535,10 @@ def test_multiconductor_line_is_written_with_controlled_sources_and_one_line_per
 
 
 @needs_ngspice
-def test_injection_attempt_does_not_run_in_ngspice():
+def test_injection_attempt_does_not_run_in_ngspice(si_row):
     """The hostile circuit runs in ngspice: the "*# echo INJECTED" texts in its names and title stay
     comments (ngspice runs a "*#" line as a command: measured), so INJECTED never appears in the log."""
+    si_row("0.5-exporter-safety", case="injection attempt")
     net = export_spice(hostile_circuit(), step_s=1e-12, stop_s=1e-9, title="*# echo INJECTED")
     raw = run_ngspice(net)
     assert not any(line.strip().lower() == "injected" for line in raw.log.splitlines())

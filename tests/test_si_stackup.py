@@ -46,7 +46,8 @@ FULL = (
 )
 
 
-def test_values_read_from_board_have_board_source(tmp_path):
+def test_values_read_from_board_have_board_source(tmp_path, si_row):
+    si_row("1.1-board-values", case="loss tangent and mask er given")
     s = read_si_stackup(board(FULL, tmp_path))
     assert len(s.dielectrics) == 1
     d = s.dielectrics[0]
@@ -59,7 +60,8 @@ def test_values_read_from_board_have_board_source(tmp_path):
     assert s.mask_top.thickness_mm == 0.02
 
 
-def test_missing_loss_tangent_and_mask_er_use_cited_defaults_listed_in_assumptions(tmp_path):
+def test_missing_loss_tangent_and_mask_er_use_cited_defaults_listed_in_assumptions(tmp_path, si_row):
+    si_row("1.1-defaults", case="missing values")
     body = (
         '(layer "F.Cu" (type "copper") (thickness 0.035))'
         '(layer "dielectric 1" (type "core") (thickness 0.2) (material "FR4") (epsilon_r 4.2))'
@@ -148,7 +150,8 @@ def test_copper_resistivity_temperature():
                                                            abs=0.0)
 
 
-def test_every_default_is_cited_and_in_range():
+def test_every_default_is_cited_and_in_range(si_row):
+    si_row("1.1-defaults", case="every default cited, in its range")
     assert DEFAULTS
     for key, m in DEFAULTS.items():
         assert m.source == "default", key
