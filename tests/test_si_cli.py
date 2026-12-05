@@ -987,6 +987,30 @@ def test_the_si_examples_solve_as_designed(tmp_path, capsys, monkeypatch, name, 
     assert not list(SI_EXAMPLES.glob("*.png")) and not list(SI_EXAMPLES.glob("*.csv"))
 
 
+def test_a_clean_monotonic_edge_without_a_ringback_limit_exits_0(tmp_path, capsys, monkeypatch):
+    """Step E review W I4 (coordinator ruling): si-relaxed with a 7 pF receiver (the review's "c7" case)
+    gives a monotonic edge at U2.1: no ringback, and si-relaxed sets no ringback limit. That entry is
+    informational (no limit set, no value): it stays among the corner's verdicts with its reason and is
+    not listed as not judged, so the channel passes on its judged items: exit 0, as si-relaxed itself
+    (before the ruling: not judged, exit 3, while a ringing design exited 0)."""
+    import shutil
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache"))
+    shutil.copy(SI_EXAMPLES / "si.kicad_pcb", tmp_path / "si.kicad_pcb")
+    data = yaml.safe_load((SI_EXAMPLES / "si-relaxed.coppernicus.yml").read_text(encoding="utf-8"))
+    (rx,) = data["si"]["channels"][0]["receivers"]
+    rx["simple"]["c_in_f"] = 7e-12
+    path = tmp_path / "c7.coppernicus.yml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / "out"), "--json"], capsys)
+    doc = json.loads(out)
+    (ch,) = doc["channels"]
+    corner = ch["corners"]["nominal"]
+    rb = [v for v in corner["verdicts"] if v["item"] == "ringback_margin_v" and v["probe"] == "U2.1"]
+    assert rb and all(v["value"] is None and v["limit"] is None and "monotonic" in v["reason"] for v in rb)
+    assert (rc, doc["verdict"], ch["verdict"]) == (0, "pass", "pass")
+    assert doc["not_judged"] == [] and not doc["failed"] and corner["verdict"] == "pass"
+
+
 def test_the_si_examples_give_the_same_numbers_in_service_cli_and_mcp(tmp_path, capsys, monkeypatch):
     """Brief 2.6 gate: service, CLI and MCP give the same numbers on the examples (one code path; exact
     equality of every number, the paths, wall times and cache counts aside)."""

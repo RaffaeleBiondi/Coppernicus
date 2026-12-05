@@ -294,11 +294,15 @@ def test_the_sweep_document_has_its_parts_with_a_unit_in_every_key(sweep_doc):
         assert ch["corners"]["nominal"]["verdicts"] and run["verdict"] == ch["verdict"]
         assert ch["corners"]["nominal"]["accuracy"]["timestep_err_v"] is not None
         assert run["changes"] and run["counts"]["distinct_cuts"] > 0
-    # R = 22 and 47 ohm ring back (judged: pass); at 33 ohm and with the C load the edge is monotonic, so the
-    # ringback margin is not judged (no limit, nothing to rank): those runs and the sweep are not judged
-    assert [r["verdict"] for r in doc["runs"]] == ["not_judged", "pass", "pass", "not_judged"]
-    assert doc["verdict"] == "not_judged" and not doc["failed"]
-    assert {x["run"] for x in doc["not_judged"]} == {"nominal", "c_load = 3e-12 F"}
+    # R = 22 and 47 ohm ring back; at 33 ohm and with the C load the edge is monotonic: its ringback margin
+    # has no value and no limit is set for it, so it is informational (Step E review W I4, coordinator
+    # ruling) and holds nothing back: every run passes on its judged items, and so does the sweep
+    assert [r["verdict"] for r in doc["runs"]] == ["pass", "pass", "pass", "pass"]
+    assert doc["verdict"] == "pass" and not doc["failed"] and doc["not_judged"] == []
+    monotonic = [v for v in doc["runs"][0]["channel"]["corners"]["nominal"]["verdicts"]
+                 if v["item"] == "ringback_margin_v" and v["probe"] == "U2.1"]
+    assert monotonic and all(v["value"] is None and v["limit"] is None and "monotonic" in v["reason"]
+                             for v in monotonic)
     assert not _unit_problems(doc), _unit_problems(doc)
     assert json.loads(Path(doc["summary_file"]).read_text(encoding="utf-8")) == doc
     assert any("D9" in a and "one kind at a time" in a for a in doc["assumptions"])

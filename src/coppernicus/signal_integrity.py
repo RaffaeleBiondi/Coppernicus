@@ -70,7 +70,7 @@ from coppernicus.results import (
     SiRoute,
     SiSegment,
 )
-from coppernicus.si_verdicts import Source, Verdict, combine, ranked
+from coppernicus.si_verdicts import Source, Verdict, combine, held, ranked
 
 # Accuracy classes (reported, never a verdict).
 WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE = (
@@ -562,18 +562,22 @@ def corner_verdicts(entries: Sequence[Verdict]) -> Dict[str, Any]:
 def solve_verdict(corners: Dict[str, Sequence[Verdict]]) -> Tuple[str, str, List[Dict[str, Any]],
                                                                   List[Dict[str, Any]]]:
     """The channel's verdict over its corners (as :func:`extraction_verdict`): (verdict, note, failed,
-    not_judged); each listed entry carries its ``corner``. ``not_judged``: the entries not judged that
-    are not merely ranked (a limit held back, or nothing measured, or no thresholds)."""
+    not_judged); each listed entry carries its ``corner``. ``not_judged``: the entries that hold the
+    verdict back (``si_verdicts.held``): a limit or threshold set that could not judge (not settled, not
+    arrived, nothing measured) or an item that needs thresholds the receiver does not have. An item with
+    no limit set is informational, with or without a value (a monotonic edge's ringback with no
+    ringback limit), and never listed (Step E review W I4): it stays in the corner's ``verdicts`` with
+    its reason."""
     entries = [v for vs in corners.values() for v in vs]
     verdict, _ = combine(entries)
     failed: List[Dict[str, Any]] = []
     not_judged: List[Dict[str, Any]] = []
     for corner, vs in corners.items():
-        merely_ranked = {id(v) for v in ranked(vs)}
+        holding = {id(v) for v in held(vs)}
         for v in vs:
             if v.verdict == FAIL:
                 failed.append({"corner": corner, **v.to_dict()})
-            elif v.verdict == NOT_JUDGED and id(v) not in merely_ranked:
+            elif id(v) in holding:
                 not_judged.append({"corner": corner, **v.to_dict()})
     return verdict, SOLVE_NOTE, failed, not_judged
 
