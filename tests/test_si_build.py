@@ -311,7 +311,7 @@ def test_lossy_line_layout():
 
 
 @pytest.mark.parametrize("x", [0.01, 0.1, 0.5])
-def test_front_plateau(x):
+def test_front_plateau(x, si_row):
     """Matched lumped ends: the load sees (V/2)(1 + x/N)^-N once the edge has passed, until the first
     double reflection between neighbouring subsections returns (2 tau/N later)."""
     z0, tau, v = 50.0, 10e-9, 2.0
@@ -325,7 +325,9 @@ def test_front_plateau(x):
     plateau = res.node_voltages_v["b"][inside] / (v / 2)
     exact = (1 + x / n) ** -n
     assert inside.sum() >= 5
+    si_row("2.1-front-exact", np.max(np.abs(plateau - exact)), EXACT * exact, case=f"x {x:g}")
     assert np.max(np.abs(plateau - exact)) <= EXACT * exact
+    si_row("2.1-front-bound", abs(exact - math.exp(-x)) / math.exp(-x), x * x / (2 * n), case=f"x {x:g}")
     assert abs(exact - math.exp(-x)) / math.exp(-x) <= x * x / (2 * n)
 
 
@@ -370,7 +372,7 @@ def _ltra(name, a, b, *, z0, delay_per_m, r_per_m, length_m):
 
 @needs_ngspice
 @pytest.mark.parametrize("x,rl_ohm", [(0.1, 50.0), (0.5, 50.0), (0.5, 1e6)])
-def test_lossy_line_vs_ngspice_ltra(x, rl_ohm):
+def test_lossy_line_vs_ngspice_ltra(x, rl_ohm, si_row):
     """The lossy line (N lumped R_dc subsections on lossless pieces) against ngspice's distributed RLC
     line (LTRA, G = 0): matched source, matched or open end."""
     z0, tau, v, h = 50.0, 2e-9, 1.0, 5e-12
@@ -382,6 +384,7 @@ def test_lossy_line_vs_ngspice_ltra(x, rl_ohm):
     t, ref = _ngspice(body, h, stop)
     assert np.allclose(res.times_s, t, rtol=0, atol=1e-6 * h)
     worst = max(np.max(np.abs(res.node_voltages_v[k] - ref[k])) for k in ("a", "b")) / v
+    si_row("2.1-ngspice-line", worst, 0.01 + x * x / (2 * n), case=f"x {x:g}, R_load {rl_ohm:g} ohm")
     assert worst <= 0.01 + x * x / (2 * n), f"{100 * worst:.4f} % of the swing"
 
 
@@ -399,7 +402,7 @@ def uniform_z_ohm(inp):
 
 @needs_rust
 @needs_ngspice
-def test_branch_vs_ngspice_ltra_at_nominal_lengths():
+def test_branch_vs_ngspice_ltra_at_nominal_lengths(si_row):
     """The T branch built from the board against ngspice LTRA lines of the board's NOMINAL centre-to-centre
     lengths (pad centre to T node, ``TEE``: how the board is drawn here, never the builder's spans), with the
     extracted constants (Z and delay per metre of the one uniform line, R_dc = rho/(w t) per metre), Task
@@ -430,6 +433,7 @@ def test_branch_vs_ngspice_ltra_at_nominal_lengths():
     assert np.allclose(res.times_s, t, rtol=0, atol=1e-6 * h)
     probes = {"d": built.pin_nodes["U1.1"], "r2": built.ball_nodes["U2.1"], "r3": built.ball_nodes["U3.1"]}
     worst = {k: float(np.max(np.abs(res.node_voltages_v[n] - ref[k]))) for k, n in probes.items()}
+    si_row("2.1-ngspice-branch", max(worst.values()), 0.01 + _subsection_bound(built), case="T branch")
     assert max(worst.values()) <= 0.01 + _subsection_bound(built), worst
 
 
@@ -965,7 +969,7 @@ def test_a_pad_c_the_track_over_it_exceeds_is_floored_at_0_and_dropped():
 
 
 @needs_rust
-def test_dc_operating_point_is_the_resistive_divider():
+def test_dc_operating_point_is_the_resistive_divider(si_row):
     """Dc driver: the t = 0 operating point at every probe equals the divider computed here from the
     board's geometry (R_dc = rho(T)/(w t) x the track length between pad edges, lines and inductors
     short, capacitors open)."""
@@ -1017,6 +1021,7 @@ def test_dc_operating_point_is_the_resistive_divider():
     expect = {"U1.1": v[k["d"]], "U2.1": v[k["die"]], "R3.1": v[k["b2"]]}
     for pin, node in built.probes.items():
         got = res.node_voltages_v[node][0]
+        si_row("2.1-dc", abs(got - expect[pin]), EXACT * abs(expect[pin]), case="every probe")
         assert abs(got - expect[pin]) <= EXACT * abs(expect[pin]), (pin, got, expect[pin])
     ball = res.node_voltages_v[built.ball_nodes["U2.1"]][0]
     assert abs(ball - v[k["b4"]]) <= EXACT * abs(v[k["b4"]])
@@ -1033,7 +1038,7 @@ def test_the_builder_takes_no_step():
 
 
 @needs_rust
-def test_short_section_is_merged_from_the_edge_alone():
+def test_short_section_is_merged_from_the_edge_alone(si_row):
     """(i) A 0.01 mm narrow piece (delay ~ 0.06 ps < t_r/20): merged; no line of the circuit is below
     t_r/20, so rule B's start step is t_r/20; the waveform within eps/2 of the same channel with every
     section a line (no edge given), plus both runs' h vs h/2 differences."""
@@ -1061,11 +1066,12 @@ def test_short_section_is_merged_from_the_edge_alone():
     pins = ("U2.1", "U1.1")
     worst, err_m, err_k = compare_runs(a, a2, k, k2, m, [merged.probes[p] for p in pins],
                                        [kept.probes[p] for p in pins])
+    si_row("2.1-short-merged", worst, EPS / 2 + err_m + err_k, case="0.01 mm piece")
     assert worst <= EPS / 2 + err_m + err_k, (worst, err_m, err_k)
 
 
 @needs_rust
-def test_short_mismatched_section_is_kept_as_the_shortest_line():
+def test_short_mismatched_section_is_kept_as_the_shortest_line(si_row):
     """(ii) A 0.5 mm piece of 0.1 mm track (Gamma ~ 0.26, delay ~ 2.8 ps < t_r/20): its bound is over
     eps/2, so it stays a line: the circuit's shortest line is exactly its delay (what rule B's start
     step then takes), never below eps t_r/4."""
@@ -1075,6 +1081,8 @@ def test_short_mismatched_section_is_kept_as_the_shortest_line():
     assert len(kept) == 1 and kept[0].how == B.LINE and kept[0].bound_pct_of_swing / 100 > EPS / 2
     assert built.shortest_line_delay_s == pytest.approx(kept[0].line_delay_s, rel=EXACT, abs=0.0)
     assert built.shortest_line_delay_s < RISE_S / 20
+    si_row("2.1-short-kept", built.shortest_line_delay_s, EPS * RISE_S / 4, rule="ge",
+           case="0.5 mm of 0.1 mm track")
     assert built.shortest_line_delay_s >= EPS * RISE_S / 4
     assert built.limiting_line in kept[0].elements
     assert any("kept as a line" in a for a in built.assumptions)
@@ -1202,7 +1210,7 @@ def test_electrically_short_pieces_are_flagged_and_merged():
 
 
 @needs_rust
-def test_branch_lattice_plateaus():
+def test_branch_lattice_plateaus(si_row):
     """Rs = Z0, both receivers matched (R = Z0): the driver sees V/2 until the T's reflection returns
     (Gamma = (Z0/2 - Z0)/(Z0/2 + Z0) = -1/3), then V/3; each receiver V/3 (1 + Gamma) once its edge
     has arrived (``tests/si_refs/lattice``), the delays from the board's nominal centre-to-centre lengths.
@@ -1233,12 +1241,16 @@ def test_branch_lattice_plateaus():
         return res.node_voltages_v[node][sel]
     settle = 20e-12                                                  # pad C x Z0/2 is ~3 ps
     d = built.probes["U1.1"]
+    si_row("2.1-branch-lattice", np.max(np.abs(at(d, edge + settle, 2 * trunk - settle) - alpha)), tol,
+           case="driver")
     assert np.max(np.abs(at(d, edge + settle, 2 * trunk - settle) - alpha)) <= tol
     first = min(arms.values())
     second = at(d, 2 * trunk + edge + settle, 2 * trunk + 2 * first - settle)
+    si_row("2.1-branch-lattice", np.max(np.abs(second - alpha * (1 + gamma_t))), tol, case="driver")
     assert np.max(np.abs(second - alpha * (1 + gamma_t))) <= tol
     for pin, arm in arms.items():
         v = at(built.probes[pin], trunk + arm + edge + settle, trunk + arm + 2 * first - settle)
+        si_row("2.1-branch-lattice", np.max(np.abs(v - alpha * (1 + gamma_t))), tol, case="receivers")
         assert np.max(np.abs(v - alpha * (1 + gamma_t))) <= tol, pin
 
 
@@ -1323,7 +1335,8 @@ def _refused(inp, kind, item):
 
 
 @needs_rust
-def test_refuses_a_loop():
+def test_refuses_a_loop(si_row):
+    si_row("2.1-refusals", case="loop arm")
     board = _line("si_build_loop", [(W, (0, 0), (40, 0)), (W, (10, 0), (10, 5)), (W, (10, 5), (30, 5)),
                                     (W, (30, 5), (30, 0))])
     inp = B.channel_inputs(board, _channel(), syn.si_materials())
@@ -1332,7 +1345,8 @@ def test_refuses_a_loop():
 
 
 @needs_rust
-def test_refuses_a_series_capacitor():
+def test_refuses_a_series_capacitor(si_row):
+    si_row("2.1-refusals", case="series C")
     board = dc_board(series="C9", series_value="100n")
     channel = _channel(series={"C9": {"from_value": "100n", "capacitance_f": 100e-9}},
                        shunt={"R2": {"from_value": "100R", "resistance_ohm": 100.0},
@@ -1344,14 +1358,16 @@ def test_refuses_a_series_capacitor():
 
 
 @needs_rust
-def test_refuses_a_shunt_to_a_rail_without_rail_v():
+def test_refuses_a_shunt_to_a_rail_without_rail_v(si_row):
+    si_row("2.1-refusals", case="shunt without rail_v")
     inp = B.channel_inputs(dc_board(), dc_channel(rail_v=None), syn.si_materials())
     issue = _refused(inp, B.SHUNT_NEEDS_RAIL, "R3")
     assert "R3" in issue.message and "+3V3" in issue.message and "rail_v" in issue.message
 
 
 @needs_rust
-def test_refuses_an_unconfirmed_part():
+def test_refuses_an_unconfirmed_part(si_row):
+    si_row("2.1-refusals", case="unconfirmed part")
     channel = _channel(series={"R1": {"from_value": "33R", "resistance_ohm": 33.0}}, unconfirmed=("R1",))
     inp = B.channel_inputs(syn.series_r_board(), channel, syn.si_materials())
     issue = _refused(inp, B.UNCONFIRMED, "R1")

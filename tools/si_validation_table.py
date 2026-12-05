@@ -102,57 +102,156 @@ class Gate:
 
 
 def _g(gid, tests, reference, acceptance, cls, unit=""):
-    return Gate(gid, tuple(tests) if isinstance(tests, (list, tuple)) else (tests,), reference, acceptance,
-                cls, unit)
+    """A gate; ``tests`` one or several ``<file>::<function>`` under tests/."""
+    tests = tuple(tests) if isinstance(tests, (list, tuple)) else (tests,)
+    return Gate(gid, tuple(t if t.startswith("tests/") else "tests/" + t for t in tests), reference,
+                acceptance, cls, unit)
 
 
 EXACT = "exact by construction (global constraint 9)"
-T = "tests/"
 
 #: Every gate of the SI plans (M0-M1 and M2-M6) that a public test records, in plan order.
 GATES: Tuple[Gate, ...] = (
+    # ---- Task 1.7 project si: section
+    _g("1.7-roundtrip", "test_si_project.py::test_round_trip_keeps_every_key",
+       "load, save, load of every si: key", "exact (equal)", ANALYTIC),
+    _g("1.7-unknown-key", "test_si_project.py::test_an_unknown_key_is_an_error_naming_it",
+       "an unknown key at any level is an error naming it", "exact", ANALYTIC),
+    _g("1.7-examples", "test_si_project.py::test_examples_load_and_save_byte_identical",
+       "the example projects load and save byte-identical", "exact (same bytes)", ANALYTIC),
+    # ---- Task 2.1 channel circuit builder
+    _g("2.1-dc", "test_si_build.py::test_dc_operating_point_is_the_resistive_divider",
+       "the t = 0 operating point = the resistive divider computed by hand from the board's geometry",
+       "1e-9 relative (exact by construction)", ANALYTIC, "V"),
+    _g("2.1-front-exact", "test_si_build.py::test_front_plateau",
+       "lossy line between matched ends: first-arrival plateau = (1 + x/N)^-N", "1e-9 relative (exact "
+       "algebra once the edge has passed)", ANALYTIC, "of V/2"),
+    _g("2.1-front-bound", "test_si_build.py::test_front_plateau",
+       "the same plateau vs exp(-x)", "x^2/(2N) (the subsection criterion)", ANALYTIC, "relative"),
+    _g("2.1-ngspice-line", "test_si_build.py::test_lossy_line_vs_ngspice_ltra",
+       "ngspice LTRA line (R, L, C, G = 0), max step h", "1 % of the swing (0.5 precedent) + x^2/(2N)",
+       SPEC, "of the swing"),
+    _g("2.1-short-merged", "test_si_build.py::test_short_section_is_merged_from_the_edge_alone",
+       "the same channel with every section a line", "eps/2 (the merge bound) + both runs' h vs h/2 "
+       "differences", ANALYTIC, "of the swing"),
+    _g("2.1-short-kept", "test_si_build.py::test_short_mismatched_section_is_kept_as_the_shortest_line",
+       "a short mismatched section kept as a line: the shortest line delay", "at least eps t_r / 4 (the "
+       "derived floor; the step equals its delay exactly)", ANALYTIC, "s"),
+    _g("2.1-ngspice-branch", "test_si_build.py::test_branch_vs_ngspice_ltra_at_nominal_lengths",
+       "T branch vs ngspice LTRA lines of the nominal centre-to-centre lengths", "1 % of the swing (0.5 "
+       "precedent) + the subsection bound", SPEC, "of the swing"),
+    _g("2.1-branch-lattice", "test_si_build.py::test_branch_lattice_plateaus",
+       "lattice plateaus of a matched T (tests/si_refs/lattice): V/2 then V/3 at the driver, V/3 at the "
+       "receivers", "1 % of the swing + the subsection bound", SPEC, "of the swing"),
+    _g("2.1-refusals", ("test_si_build.py::test_refuses_a_loop",
+                        "test_si_build.py::test_refuses_a_series_capacitor",
+                        "test_si_build.py::test_refuses_a_shunt_to_a_rail_without_rail_v",
+                        "test_si_build.py::test_refuses_an_unconfirmed_part"),
+       "an issue naming the part or arm and no circuit", "exact", ANALYTIC),
+    # ---- Task 2.2 transient in production
+    _g("2.2-accuracy", "test_si_solve.py::"
+                           "test_gate_accuracy_accepted_waveform_within_one_percent_of_swing",
+       "exact oracles (lattice line_voltage_v, rc_step_v, series_rlc_step), non-commensurate delays",
+       "1 % of the swing (spec A3)", SPEC, "% of the swing"),
+    _g("2.2-honest", ("test_si_solve.py::test_gate_honest_estimate_on_the_oracles",
+                      "test_si_solve.py::test_gate_honest_estimate_on_the_0p1c_blind_case"),
+       "the true error on the same oracles and the 0.1c blind case", "at least 0.5 x the true error (the "
+       "0.3b honest-estimate precedent)", M0M1, "V"),
+    _g("2.2-tau-min", ("test_si_solve.py::test_gate_tau_min_rc_exact",
+                       "test_si_solve.py::test_gate_tau_min_conductance_into_c_exact"),
+       "analytic time constant (RC; C/g)", "1e-9 relative (exact eigenvalue)", ANALYTIC, "relative"),
+    _g("2.2-ringing", ("test_si_solve.py::test_gate_ringing_flagged_at_h_over_tau_6",
+                       "test_si_solve.py::test_gate_physical_ring_not_flagged"),
+       "a case forced to h/tau = 6, and a physical damped ring (series RLC, zeta 0.1)", "exact (flagged / "
+       "not flagged)", ANALYTIC),
+    _g("2.2-budget", "test_si_solve.py::test_gate_budget_allowing_one_pair_is_not_a_silent_accept",
+       "a budget allowing one pair: within_target False with the warning", "exact", ANALYTIC),
+    _g("2.2-start-step", ("test_si_solve.py::test_gate_start_step_pad_c_between_lines_does_not_lower_h0",
+                          "test_si_solve.py::test_start_step_without_a_line_is_t_r_over_20"),
+       "rule B: h0 = min(t_r/20, shortest line delay); a pad C does not lower it; no line gives t_r/20",
+       EXACT, ANALYTIC, "relative"),
+    _g("2.2-reference", "test_si_solve.py::test_gate_reference_waveform",
+       "a fine-step reference run of the same circuit (h_ref <= min(h0/16, tau_min/8), converged within "
+       "0.1 % of the swing)", "0.99 % of the swing (spec A3's 1 % less the reference's 0.1 %)", SPEC,
+       "% of the swing"),
     # ---- Task 2.3 stimuli
-    _g("2.3-prbs-period", T + "test_si_stimulus.py::test_prbs_period_and_ones",
+    _g("2.3-prbs-period", "test_si_stimulus.py::test_prbs_period_and_ones",
        "maximal-length LFSR: period 2^n - 1, 2^(n-1) ones (inverted: 2^(n-1) - 1) per period",
        "exact", ANALYTIC),
-    _g("2.3-prbs-seed", T + "test_si_stimulus.py::test_prbs_same_seed_identical_other_seed_cyclic_shift",
+    _g("2.3-prbs-seed", "test_si_stimulus.py::test_prbs_same_seed_identical_other_seed_cyclic_shift",
        "maximal-length LFSR: another seed is a cyclic shift of the same sequence", "exact", ANALYTIC),
-    _g("2.3-edge-times", (T + "test_si_stimulus.py::test_sequence_edge_times_are_delay_plus_k_ui",
-                          T + "test_si_stimulus.py::test_prbs_edge_times_no_drift_over_many_bits"),
+    _g("2.3-edge-times", ("test_si_stimulus.py::test_sequence_edge_times_are_delay_plus_k_ui",
+                          "test_si_stimulus.py::test_prbs_edge_times_no_drift_over_many_bits"),
        "edge times = delay + k x UI", EXACT, ANALYTIC, "relative"),
-    _g("2.3-pwl-10-90", T + "test_si_stimulus.py::test_pwl_crosses_10_and_90_exactly_edge_10_90_apart",
+    _g("2.3-pwl-10-90", "test_si_stimulus.py::test_pwl_crosses_10_and_90_exactly_edge_10_90_apart",
        "the Pwl crosses 10 % and 90 % of the swing edge_10_90_s apart", EXACT, ANALYTIC, "relative"),
-    _g("2.3-clock-duty", T + "test_si_stimulus.py::test_clock_high_time_is_duty_times_period",
+    _g("2.3-clock-duty", "test_si_stimulus.py::test_clock_high_time_is_duty_times_period",
        "clock high time = duty x period", EXACT, ANALYTIC, "relative"),
     # ---- Task 2.4 simplified driver and receiver
-    _g("2.4-open-load", T + "test_si_simple.py::test_open_load_pad_equals_pwl",
+    _g("2.4-open-load", "test_si_simple.py::test_open_load_pad_equals_pwl",
        "open load, c_comp 0: the pad waveform is the stimulus Pwl", "1e-9 of the swing (exact by "
        "construction)", ANALYTIC, "V"),
-    _g("2.4-matched-plateau", T + "test_si_simple.py::test_matched_line_incident_plateau",
+    _g("2.4-matched-plateau", "test_si_simple.py::test_matched_line_incident_plateau",
        "lattice identity: incident plateau = swing x Z0 / (Z0 + r_out)", "1e-9 relative (lattice identity)",
        ANALYTIC, "V"),
-    _g("2.4-ramp-rc", T + "test_si_simple.py::test_ramp_into_rc_matches_analytic",
+    _g("2.4-ramp-rc", "test_si_simple.py::test_ramp_into_rc_matches_analytic",
        "analytic ramp response of r_out and C_comp, at the accepted step", "1 % of the swing (spec A3)",
        SPEC, "V"),
-    _g("2.4-presets", T + "test_si_simple.py::test_presets_equal_logic_levels",
+    _g("2.4-presets", "test_si_simple.py::test_presets_equal_logic_levels",
        "KiPI LOGIC_LEVELS entries (citation UNVERIFIED)", "exact", ANALYTIC),
     # ---- Task 2.5 measurements and verdicts
-    _g("2.5-crossing", T + "test_si_measure.py::test_gate_crossing_time_error_bound",
+    _g("2.5-crossing", "test_si_measure.py::test_gate_crossing_time_error_bound",
        "closed-form waveforms (tanh edge, sine) sampled at h", "(h^2/8) max|v''| / |v'| (the "
        "linear-interpolation remainder over the slope)", ANALYTIC, "s"),
-    _g("2.5-peak", T + "test_si_measure.py::test_gate_sampled_peak_error_bound",
+    _g("2.5-peak", "test_si_measure.py::test_gate_sampled_peak_error_bound",
        "closed-form Gaussian pulse sampled at h", "max|v''| h^2 / 8 (nearest sample within h/2 of the peak)",
        ANALYTIC, "V"),
-    _g("2.5-rc-rise", T + "test_si_measure.py::test_gate_rc_rise_time",
+    _g("2.5-rc-rise", "test_si_measure.py::test_gate_rc_rise_time",
        "RC step (lattice.rc_step_v): 10-90 % rise = RC ln 9", "the crossing bound", ANALYTIC, "s"),
-    _g("2.5-rc-settling", T + "test_si_measure.py::test_gate_rc_settling_time",
+    _g("2.5-rc-settling", "test_si_measure.py::test_gate_rc_settling_time",
        "RC step: settling into the band b = RC ln(swing / b)", "the crossing bound", ANALYTIC, "s"),
-    _g("2.5-rlc-overshoot", T + "test_si_measure.py::test_gate_series_rlc_overshoot",
+    _g("2.5-rlc-overshoot", "test_si_measure.py::test_gate_series_rlc_overshoot",
        "series RLC step (lattice.series_rlc_step): overshoot = exp(-zeta pi / sqrt(1 - zeta^2))",
        "the peak bound max|v''| h^2 / 8", ANALYTIC, "V"),
-    _g("2.5-delay", T + "test_si_measure.py::test_gate_matched_lossless_line_pad_to_pad_delay",
+    _g("2.5-delay", "test_si_measure.py::test_gate_matched_lossless_line_pad_to_pad_delay",
        "matched lossless line (lattice.line_voltage_v): pad-to-pad delay = line delay", EXACT, ANALYTIC,
        "relative"),
+    _g("2.5-verdict-sources", ("test_si_verdicts.py::test_ibis_path_pass_with_every_source_cited",
+                               "test_si_verdicts.py::test_preset_path_cites_name_and_citation",
+                               "test_si_verdicts.py::test_user_path_thresholds_and_every_limit"),
+       "spec D8: each source path gives its verdict and names its source", "exact", ANALYTIC),
+    _g("2.5-not-judged", "test_si_verdicts.py::test_absent_thresholds_are_not_judged_exactly",
+       "spec D8 refinement: absent thresholds give not_judged with the exact reason", "exact", ANALYTIC),
+    # ---- Task 2.8 loss estimate
+    _g("2.8-r-dc", "test_si_loss.py::test_r_dc_of_a_rectangle_is_rho_over_w_t",
+       "R_dc of a rectangle = rho / (w t)", EXACT, ANALYTIC, "relative"),
+    _g("2.8-coax-r", "test_si_loss.py::test_coax_skin_resistance_against_the_exact_value",
+       "coax: perturbational R' vs the exact R_s / (2 pi) (1/a + 1/b)", "the estimate's own reported error "
+       "+ the 720-gons' offset (follow-up ruling 4)", ANALYTIC, "ohm/m"),
+    _g("2.8-microstrip-error", "test_si_loss.py::test_microstrip_skin_error_at_1_ns_and_0p3_ns",
+       "microstrip at t_r 1 ns and 0.3 ns: the reported error of R'", "10 % of R' (follow-up ruling 4)",
+       ANALYTIC, "ohm/m"),
+    _g("2.8-wheeler", "test_si_loss.py::test_wheeler_cross_check_agrees_where_it_is_reliable",
+       "Wheeler's incremental-inductance rule on the coax at 1 MHz", "both errors + the two methods' exact "
+       "second-order difference", ANALYTIC, "ohm/m"),
+    _g("2.8-alpha-d", "test_si_loss.py::test_homogeneous_dielectric_attenuation_is_the_tem_formula",
+       "homogeneous medium: alpha_d = pi f sqrt(eps_r) tan_d / c", EXACT, ANALYTIC, "relative"),
+    _g("2.8-warning", "test_si_loss.py::test_warning_either_side_of_the_threshold",
+       "two channels either side of the threshold length derived from the formula", "exact (no warning / "
+       "warning)", ANALYTIC),
+    # ---- Task P project keys for the transient
+    _g("P-roundtrip", "test_si_project.py::test_round_trip_of_the_new_keys_through_a_file_is_stable",
+       "load, save, load of every transient key", "exact (equal)", ANALYTIC),
+    _g("P-errors", ("test_si_project.py::test_a_driver_with_simple_and_model_is_refused",
+                    "test_si_project.py::test_a_preset_error_lists_the_presets",
+                    "test_si_project.py::test_a_shunt_to_a_non_reference_net_needs_rail_v",
+                    "test_si_project.py::test_the_new_options_are_checked",
+                    "test_si_project.py::test_an_unknown_key_in_the_new_blocks_names_it_and_the_known_keys"),
+       "an invalid key or value gives an error with a hint", "exact", ANALYTIC),
+    _g("P-no-si", "test_si_project.py::test_a_file_without_si_loads_unchanged",
+       "a file without si: loads unchanged", "exact", ANALYTIC),
+    _g("P-save-refuses", "test_si_project.py::test_save_refuses_a_state_load_would_refuse_and_writes_nothing",
+       "save refuses a state load would refuse, and writes nothing", "exact", ANALYTIC),
 )
 
 #: Gates in files another task is changing now (the section-merge work): no fixture call may be added to
