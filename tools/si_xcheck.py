@@ -2,7 +2,8 @@
 
     python tools/si_xcheck.py [--out FILE] [--light] [-- PYTEST_ARGS...]
 
-Runs ``pytest tests/si_xcheck`` with ``COPPERNICUS_SI_XCHECK_OUT`` set, so every check that runs records its
+Runs pytest on each module of ``tests/si_xcheck`` in turn (one process each: the heavy ones' memory is not
+held together) with ``COPPERNICUS_SI_XCHECK_OUT`` set, so every check that runs records its
 row; checks whose tool is absent skip cleanly (ngspice, the real Triangle package, and the dev-only darter
 and atlc named by ``COPPERNICUS_XCHECK_DARTER`` / ``_PYBIS`` / ``_DARTER_PYTHON`` and
 ``COPPERNICUS_XCHECK_ATLC``).
@@ -68,11 +69,15 @@ def main(argv=None) -> int:
             env.pop(xr.ENV_HEAVY, None)
         else:
             env[xr.ENV_HEAVY] = "1"
-        cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(XCHECK), *args.pytest_args]
-        proc = subprocess.run(cmd, cwd=ROOT, env=env)
-        if proc.returncode not in (0, 1):
-            print(f"si_xcheck: pytest could not run (exit {proc.returncode})", file=sys.stderr)
-            return 2
+        # one pytest process per module, so the heavy ones' memory (about 2 GB each) is not held together
+        for module in sorted(XCHECK.glob("test_xcheck_*.py")):
+            cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(module),
+                   *args.pytest_args]
+            proc = subprocess.run(cmd, cwd=ROOT, env=env)
+            if proc.returncode not in (0, 1, 5):          # 1: a check failed (a row), 5: nothing selected
+                print(f"si_xcheck: pytest could not run {module.name} (exit {proc.returncode})",
+                      file=sys.stderr)
+                return 2
         live = [json.loads(ln) for ln in live_file.read_text(encoding="utf-8").splitlines()] \
             if live_file.exists() else []
     recorded = json.loads(xr.RECORDED_FILE.read_text(encoding="utf-8"))["rows"]
