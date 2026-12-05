@@ -750,7 +750,8 @@ def test_richardson_order_below_half_is_floored_and_not_reliable():
     exact = np.array([[1.0]])
     vals = [exact + 0.1 * h ** 0.3 for h in (4.0, 2.0, 1.0)]
     _, info = richardson(vals, declared_order=1.0)
-    assert info.measured_order == pytest.approx(0.3, rel=1e-9, abs=0.0) and info.order == 0.5
+    assert info.measured_order == pytest.approx(0.3, rel=1e-9, abs=0.0)
+    assert info.order == 0.5                 # exact: the floor itself, assigned (a constant, no arithmetic)
     assert not info.reliable
     assert any("no reliable error estimate" in w for w in info.warnings)
 
