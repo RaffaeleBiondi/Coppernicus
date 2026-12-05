@@ -26,8 +26,7 @@ Contents: [what 0.6.0 does and does not](#what-060-does-and-does-not) ·
 
 - Proposes a channel from a net or a driver pin: nets through series parts (their values read from
   the KiCad Value field), shunt parts, the driver and receiver candidates, and the reference nets
-  per layer. Nothing in a proposal is confirmed: a reference net or series value you have not
-  confirmed blocks the channel (D7).
+  per layer. Nothing in a proposal is confirmed, and nothing unconfirmed is simulated (D7).
 - Extracts every section of the line: Z0, delay, L, C and R per metre, each with its estimated
   extraction error, by a 2D field solve of the real cross-section (trapezoidal etch and conformal
   solder mask included). Pads, vias, via stubs, branches and slots get closed-form models.
@@ -85,11 +84,13 @@ temporary library first (`COPPERNICUS_IBIS_LIBRARY`, [below](#where-the-library-
    the line. An unparseable Value, broken copper or a parallel path is listed as an issue.
 2. **Confirm.** Paste the entry, check each value and reference net against the design, and add
    `confirmed: true` to what you checked: series parts, reference nets, the driver and the
-   receivers. A reference net or series value that is not confirmed blocks the channel
-   (`si_not_confirmed`, D7); an unconfirmed driver, receiver or shunt part is a warning. A series
-   part whose Value on the board later changes from the one it was confirmed from (`from_value`)
-   blocks the channel until you confirm it again (`si_value_changed`); for a shunt part it is a
-   warning.
+   receivers (and shunt parts). `si extract` blocks a channel whose reference nets or series
+   values are not confirmed (`si_not_confirmed`) and only warns about an unconfirmed driver,
+   receiver or shunt part, which the extraction does not use; `si solve`, `si sweep` and
+   `si export` build the circuit only when everything in the channel is confirmed (otherwise
+   `si_channel_blocked`, naming each item, D7). A series part whose Value on the board later
+   changes from the one it was confirmed from (`from_value`) blocks the channel until you confirm
+   it again (`si_value_changed`); for a shunt part `si extract` warns.
 3. **Models.** Give the driver and each receiver a model: a simplified one (`simple:`), or an IBIS
    model from your [IBIS library](#the-ibis-library-and-privacy) (`model:` and `buffer:`, with the
    model listed under `si: models:`). Give the receivers thresholds when the model has none
@@ -127,7 +128,8 @@ Exit code precedence for `si extract`, `si solve` and `si sweep`: 2, then 1, the
 accuracy (extraction error, time step error, the loss estimate) never changes an exit code. Exit 3
 follows the result's `not_judged` list: every entry there gives it. A value measured without a limit
 is only ranked and is not in that list; an item with nothing to rank is (a receiver without
-thresholds, or, at 7e26ddf, a monotonic edge's ringback when `ringback_margin_v` is not set). `si
+thresholds, or, in the current build, a monotonic edge's ringback when `ringback_margin_v` is not
+set). `si
 extract` without a Z0 limit judges nothing and exits 0. `--json` prints one JSON document on stdout (the same data as the MCP tools; the summary file
 holds the same document); progress and estimates go to stderr. `--out` defaults to `results/` next
 to the project file; outputs never overwrite an input (board, project, IBIS file).
@@ -355,7 +357,8 @@ Each section's cross-section is solved on three mesh levels (h, 2h, 4h) and extr
 section's error estimate, compared with `extraction_error_pct` (0.5 % by default, spec A3). The
 estimate is the extraction's own, not a guaranteed bound: on 9 LordOfTheOhms cuts its reliable
 estimates were at least 0.648 × the true error (Task 0.3b, `engine/si/xsection_accuracy.py`), so
-the true error of a reliable result has been up to about 1.54 × its estimate. An estimate that is
+the true error of a reliable result has been up to 1/0.648 ≈ 1.54 × its estimate (both figures
+from that module). An estimate that is
 not reliable is shown as "no reliable estimate", never as a bare number. A non-uniform section is
 split while its Z0 or delay varies by more than half the target along it.
 
@@ -461,7 +464,8 @@ The first of these that is set:
 2. your setting, saved by `coppernicus si ibis library --set FOLDER` (a relative folder is made
    absolute) and removed by `--reset`. It lives in Coppernicus's per-user `settings.json` (in
    `Application Support/Coppernicus` on macOS, `%APPDATA%\Coppernicus` on Windows,
-   `$XDG_CONFIG_HOME/coppernicus` on Linux), which the 0.6.x app will read too;
+   `$XDG_CONFIG_HOME/coppernicus` on Linux; in `COPPERNICUS_SETTINGS_DIR` when that is set), a plain
+   JSON file the command line and the MCP server read;
 3. the default, `Coppernicus/IBIS` in your Documents folder (D17): `~/Documents` on macOS; the
    Documents known folder on Windows (a redirected or cloud-synced Documents is followed); the XDG
    documents folder on Linux, `~/Documents` when none is set.
