@@ -48,8 +48,12 @@ from coppernicus.project import Project
 from coppernicus.service import ServiceError
 from coppernicus.service import ibis as service_ibis
 from coppernicus.service import si as service
+from coppernicus.service.convert import SIG_DIGITS
 
 EXACT = 1e-9        # GC9: exact-by-construction identities: 1e-9 relative (here of the swing)
+# A computed value read back from the JSON document: it is rounded to SIG_DIGITS significant digits
+# (service.convert), so it is within half a unit of the last digit, relative to itself (3.4 ruling 2).
+DOC_REL = 0.5 * 10.0 ** (1 - SIG_DIGITS)
 
 ROOT = Path(__file__).resolve().parents[1]
 IBS_SRC = it.DATA_DIR / it.IBS_FILE_NAME
@@ -275,7 +279,9 @@ def test_gate_edge_rate_ordering_across_corners_follows_the_truth_ramp(solved):
 def test_default_corners_pair_c_comp_and_package_by_magnitude(solved):
     """D9: typ, min, max by default. C_comp and [Package] paired by magnitude (spec sec. 9, Step D review
     I): the min (slow/weak) corner takes the larger column, the max (fast/strong) the smaller, typ the
-    typ; against the truth's columns (exact: parsed values of 3-4 significant digits)."""
+    typ; against the truth's columns (exact: parsed values of 3-4 significant digits, unchanged by the
+    document's 7-digit rounding; EXACT relative with no absolute floor, so a min/max swap at the pF scale
+    fails: Step E fix M4)."""
     _, doc = solved
     (ch,) = doc["channels"]
     assert list(ch["corners"]) == list(it.CORNERS)
@@ -283,10 +289,10 @@ def test_default_corners_pair_c_comp_and_package_by_magnitude(solved):
         end = ch["model"]["driver"] if role == "driver" else ch["model"]["receivers"][0]
         for c in it.CORNERS:
             e = end["corners"][c]
-            assert e["c_comp_f"] == pytest.approx(TRUTH.c_comp_f(c), rel=EXACT)
-            assert e["package"]["r_ohm"] == pytest.approx(paired("r_pkg_ohm", c), rel=EXACT)
-            assert e["package"]["l_h"] == pytest.approx(paired("l_pkg_h", c), rel=EXACT)
-            assert e["package"]["c_f"] == pytest.approx(paired("c_pkg_f", c), rel=EXACT)
+            assert e["c_comp_f"] == pytest.approx(TRUTH.c_comp_f(c), rel=EXACT, abs=0.0)
+            assert e["package"]["r_ohm"] == pytest.approx(paired("r_pkg_ohm", c), rel=EXACT, abs=0.0)
+            assert e["package"]["l_h"] == pytest.approx(paired("l_pkg_h", c), rel=EXACT, abs=0.0)
+            assert e["package"]["c_f"] == pytest.approx(paired("c_pkg_f", c), rel=EXACT, abs=0.0)
     words = " ".join(doc["assumptions"])
     assert "by magnitude" in words and "C_comp" in words
 
@@ -294,18 +300,20 @@ def test_default_corners_pair_c_comp_and_package_by_magnitude(solved):
 def test_t_r_swing_and_rule_d_per_corner(solved):
     """Per corner: t_r = the file's [Ramp] shorter 20-80 % time / 0.6 (extract.ramp_time_0_100_s), the
     swing the corner's [Voltage Range] (the truth's Vcc); rule D: the step accepted once on the corner
-    with the shortest edge (max) and reused at the others (stated)."""
+    with the shortest edge (max) and reused at the others (stated). Tolerances: t_r is computed (a
+    division), so the document's rounding bound DOC_REL; the swing is the file's 3-4 digit values
+    (exact after the rounding), EXACT."""
     _, doc = solved
     (ch,) = doc["channels"]
     model = index_ibis_file(IBS_SRC).parse_model(DRV12)
     for c in it.CORNERS:
         e = ch["model"]["driver"]["corners"][c]
-        assert e["t_r_s"] == pytest.approx(file_ramp_t_r(model, c), rel=EXACT)
-        assert e["v_high_v"] - e["v_low_v"] == pytest.approx(it.VCC_V[c], rel=EXACT)
-        assert e["swing_v"] == pytest.approx(it.VCC_V[c], rel=EXACT)
+        assert e["t_r_s"] == pytest.approx(file_ramp_t_r(model, c), rel=DOC_REL, abs=0.0)   # computed
+        assert e["v_high_v"] - e["v_low_v"] == pytest.approx(it.VCC_V[c], rel=EXACT, abs=0.0)
+        assert e["swing_v"] == pytest.approx(it.VCC_V[c], rel=EXACT, abs=0.0)
     corners = ch["corners"]
     assert corners["max"]["reused"] is False and corners["typ"]["reused"] and corners["min"]["reused"]
-    assert ch["stimulus"]["t_r_s"] == pytest.approx(file_ramp_t_r(model, "max"), rel=EXACT)
+    assert ch["stimulus"]["t_r_s"] == pytest.approx(file_ramp_t_r(model, "max"), rel=DOC_REL, abs=0.0)
     assert any("shortest edge" in a and "reused" in a for a in doc["assumptions"])
     assert not any("[Ramp] dV/dt" in w and " is NA " in w for w in doc["warnings"])   # fix M1: none NA
 
@@ -350,10 +358,12 @@ def test_thresholds_and_overshoot_cite_the_file(solved):
         level = next(v for v in entries if v["item"] == "levels_reached_v")
         src = level["source"]
         assert (src["kind"], src["file"], src["model"]) == ("ibis", IBS_SRC.name, DRV12)
-        assert src["keyword"] == "[Model Spec] Vinh" and level["limit"] == pytest.approx(2.0, rel=EXACT)
+        assert src["keyword"] == "[Model Spec] Vinh"
+        assert level["limit"] == pytest.approx(2.0, rel=EXACT, abs=0.0)
         peak = next(v for v in entries if v["item"] == "v_max_v")
         assert peak["source"]["keyword"] == "[Model Spec] S_overshoot_high"
-        assert peak["limit"] == pytest.approx({"typ": 3.85, "min": 3.685, "max": 4.015}[c], rel=EXACT)
+        s_high = {"typ": 3.85, "min": 3.685, "max": 4.015}[c]       # the file's values (exact)
+        assert peak["limit"] == pytest.approx(s_high, rel=EXACT, abs=0.0)
 
 
 def test_receiver_without_vinh_vinl_is_not_judged_unless_the_user_sets_thresholds(tmp_path):
@@ -384,7 +394,7 @@ def test_simple_and_ibis_ends_together_run_the_ibis_corners(tmp_path):
     assert drv["kind"] == "simple" and len({drv["corners"][c]["t_r_s"] for c in it.CORNERS}) == 1
     rx = doc["model"]["receivers"][0]
     for c in it.CORNERS:
-        assert rx["corners"][c]["c_comp_f"] == pytest.approx(TRUTH.c_comp_f(c), rel=EXACT)
+        assert rx["corners"][c]["c_comp_f"] == pytest.approx(TRUTH.c_comp_f(c), rel=EXACT, abs=0.0)
     ch = io_channel(name="SIMPLE_RX", corners=["typ", "max"], limits={"delay_max_s": 1e-9})
     ch["receivers"] = simple_channel()["receivers"]
     path = write_project(tmp_path / "b", [ch])
