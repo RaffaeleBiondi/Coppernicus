@@ -57,7 +57,9 @@ PDN noise are the [PDN skill](../analyzing-pdn-with-coppernicus/SKILL.md)'s.
 
 Errors return `{"error": {code, message, hint}}`: follow the hint. `si_ibis_not_in_library`: the
 project names a file the library does not hold; ask the user for the file and import it.
-`si_not_confirmed` / `si_value_changed`: the user confirms, you do not.
+`si_not_confirmed` / `si_value_changed`, or a `si_channel_blocked` that names an unconfirmed item
+(a solve needs every part, reference net, driver and receiver confirmed): the user confirms, you
+do not.
 
 **Without MCP**, use the CLI (`uv run --project <Coppernicus repo> coppernicus si ...`):
 `si propose BOARD --driver U1.1 --json`, `si extract|solve|sweep PROJECT --json --out DIR`,

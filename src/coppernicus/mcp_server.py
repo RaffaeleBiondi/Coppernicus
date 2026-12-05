@@ -61,7 +61,8 @@ write_project (read_project to see one); describe it as KiCad fields with propos
 user pastes them; KiCad files are never written). Before/after a change in KiCad:
 compare_revisions. One standard copper weight up or down on a layer: copper_step.
 Signal integrity (0.6, single lines): si_propose_channel (nothing in it is confirmed: show it; the
-user confirms each series value and reference net, saved with write_project's si) -> si_extract
+user confirms each series value, reference net, driver and receiver, saved with write_project's
+si; nothing unconfirmed is simulated) -> si_extract
 (Z0 and delay per section, each with its estimated extraction error) -> si_solve (waveforms,
 measurements, verdicts) -> si_sweep (one channel solved per value of the project's sweeps: corners,
 series_r_ohm, buffers, c_load_f, si.stackup_variants; one kind at a time around the nominal, each
