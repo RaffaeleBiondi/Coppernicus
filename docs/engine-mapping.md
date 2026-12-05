@@ -1659,3 +1659,41 @@ board is the same to the last bit.
   board's zone fills, with three seeds.
 - The seam: installed only on KiPI 1.0.1 with the two functions of the expected signatures
   (otherwise a warning, once, and KiPI's own); `fast_trim.uninstall()` puts KiPI's back.
+
+## Signal integrity (0.6)
+
+Signal integrity does not map onto a KiPI setup: KiPI has no SI solver. The SI engine is
+Coppernicus's own (`src/coppernicus/engine/si/`), and KiPI gives it only these:
+
+| From KiPI | Used for | Where |
+|---|---|---|
+| `BoardSnapshot` and its footprints, pads, tracks, vias, copper layers | the board the channel is traced on | every `engine/si` module that reads the board |
+| `poly_to_shapely`, `arc_points`, `net_layer_copper` | copper outlines and arcs | `channel.py`, `topology.py`, `sections.py`, `discontinuities.py` |
+| `classify_nets`, `parse_resistance`, `parse_inductance`, `is_capacitor_ref` | net kinds and part values read from the KiCad Value field | `channel.py`, `discontinuities.py` |
+| the KiCad reader's S-expression functions (`load_tree`, `child`, `children`, `number`, `value`) | the stackup's dielectric, mask and copper values from the `.kicad_pcb` | `stackup.py` |
+| `restack`, `stack_order` | the stackup variants of the sweep | `variants.py` |
+| `LOGIC_LEVELS` (noise model) | the JESD8 preset thresholds (its citations labelled UNVERIFIED) | `ibis/simple.py` |
+
+The cross-sections are meshed by Coppernicus's rust mesher through its own meshing registry
+(`coppernicus.engine.meshing`), not by KiPI's pipeline. The project's `si:` keys reach the engine
+as follows:
+
+| Project keys (`si:`) | Engine |
+|---|---|
+| `channels[].nets`, `series_parts`, `shunt_parts`, `reference_nets`, `driver.pin`, `receivers[].pin`, `observe` | `channel.py` and `topology.py`: the proposal, the routes, legs and references; the confirmation checks are the service's (`service/si.py`) |
+| `materials`, the board's stackup | `stackup.py` (`SiStackup`: the board's values, your overrides, the cited defaults and their ranges) |
+| `stackup_variants` | `variants.py` (the board restacked per variant), run by `service/si_sweep.py` |
+| `options.window_mm`, `max_window_factor`, `extraction_error_pct` | `extract.py`, `sections.py`, `xsection.py`, `xsection_accuracy.py` (sections, coupling window, cross-sections and their error) |
+| pads, vias, stubs, branches, slots (from the board) | `discontinuities.py` (closed forms with their validity ranges) |
+| `models`, `driver.model` / `buffer` / `corners`, `receivers[].model` / `buffer` | the file resolved in the user's library (`ibis_library.py`), parsed by `ibis/parser.py` into `ibis/model.py`, built by `ibis/driver.py` and `ibis/assembly.py` |
+| `driver.simple`, `receivers[].simple`, `thresholds` | `ibis/simple.py` |
+| `stimulus` | `stimulus.py` |
+| `options.copper_temp_c` (else `settings.copper_temp_c`) | `build.py` (R_dc at that temperature) |
+| the built circuit | `build.py`, `circuit.py`, `tline.py`, `mtl.py` |
+| `options.waveform_error_pct_of_swing`, `timestep_factor` | `solve.py` and `transient.py` (the accepted step per corner, its error, the run budget) |
+| the unmodelled loss | `loss.py` |
+| `limits`, `thresholds` | measured by `measure.py`, judged by `si_verdicts.py` (no engine) |
+| `channels[].sweep` | `service/si_sweep.py` |
+| `si export --spice` | `spice_export.py` |
+
+The full key reference is in [signal-integrity.md](signal-integrity.md#project-keys).
