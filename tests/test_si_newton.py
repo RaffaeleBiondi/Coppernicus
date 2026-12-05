@@ -849,6 +849,63 @@ def test_extrapolation_is_declared_and_its_use_warned():
                    tr.simulate(loaded_line(inside, "0"), step_s=G1_H, stop_s=3 * TD).warnings)
 
 
+def pulsed_line(load):
+    """``loaded_line`` driven by two 0 -> 3.3 V -> 0 pulses (100 ps ramps), so the far end leaves a
+    +-0.5 V table and comes back to it, twice."""
+    pulse = Pwl((1e-9, 1.1e-9, 2.5e-9, 2.6e-9, 6e-9, 6.1e-9, 7.5e-9, 7.6e-9),
+                (0.0, 3.3, 3.3, 0.0, 0.0, 3.3, 3.3, 0.0))
+    return Circuit(nodes=["s", "n1", "f"], probes=["n1", "f"], elements=[
+        VoltageSource("VS", "s", "0", pulse), Resistor("RS", "s", "n1", 25.0), TLine("T1", "n1", "f", Z0, TD),
+        Capacitor("CF", "f", "0", 1e-12), load])
+
+
+@pytest.mark.parametrize("pulse", [False, True], ids=["step", "pulse"])
+def test_extrapolation_stretches_are_the_solves_outside_the_table(pulse):
+    """Step E fix I1: the result lists, per table used outside its points, each stretch of solves
+    outside. Reference: the same circuit with the 100 Ohm resistor the 2-point table equals (gate 1,
+    within 1e-12 relative): at every grid sample whose |v| is more than 1e-9 V from the table's end
+    (1e-9 V is far above the two runs' 1e-12 relative difference, so no sample near the edge is
+    misjudged), the sample lies in a stretch exactly when |v| is beyond the end. The range matches the
+    warning."""
+    end_v, stop_s = (0.5, 12 * TD) if pulse else (0.05, 6 * TD)
+
+    def circuit(load):
+        return pulsed_line(load) if pulse else loaded_line(load, "0")
+    res = tr.simulate(circuit(TableConductance("RL", "f", "0", (-end_v, end_v), (-end_v / 100, end_v / 100))),
+                      step_s=G1_H, stop_s=stop_s)
+    ref = tr.simulate(circuit(Resistor("RL", "f", "0", 100.0)), step_s=G1_H,
+                      stop_s=stop_s).node_voltages_v["f"]
+    (x,) = res.table_extrapolation
+    assert (x.element, x.table_first_v, x.table_last_v, x.spans_capped) == ("RL", -end_v, end_v, False)
+    v = res.node_voltages_v["f"]
+    assert x.v_min_v <= float(v.min()) and x.v_max_v >= float(v.max())
+    assert any(f"{x.v_max_v:.6g}" in w for w in res.warnings if "'RL'" in w)
+    clear = np.abs(np.abs(ref) - end_v) > 1e-9
+    tol = 1e-3 * G1_H                       # far below the h/16 sub-step spacing: no other solve is reached
+    within = np.array([any(a - tol <= t <= b + tol for a, b in x.spans_s) for t in res.times_s])
+    assert np.array_equal(within[clear], (np.abs(ref) > end_v)[clear])
+    assert all(a <= b for a, b in x.spans_s)
+    assert all(b < c for (_, b), (c, _) in zip(x.spans_s, x.spans_s[1:]))
+    if pulse:
+        assert len(x.spans_s) >= 2 and x.spans_s[-1][1] < res.end_s      # it left and came back, twice
+    else:
+        assert len(x.spans_s) == 1 and x.spans_s[0][1] == pytest.approx(res.end_s, rel=EXACT, abs=0.0)
+    inside = tr.simulate(loaded_line(TableConductance("RL", "f", "0", (-10.0, 10.0), (-0.1, 0.1)), "0"),
+                         step_s=G1_H, stop_s=3 * TD)
+    assert inside.table_extrapolation == ()
+
+
+def test_extrapolation_stretches_beyond_the_cap_widen_the_last(monkeypatch):
+    """Past MAX_EXTRAPOLATION_SPANS the last stretch widens to cover every later one (wider, never
+    narrower, than the solves outside), and the record says so."""
+    table = TableConductance("RL", "f", "0", (-0.5, 0.5), (-0.005, 0.005))
+    (full,) = tr.simulate(pulsed_line(table), step_s=G1_H, stop_s=12 * TD).table_extrapolation
+    monkeypatch.setattr(tr, "MAX_EXTRAPOLATION_SPANS", 1)
+    (capped,) = tr.simulate(pulsed_line(table), step_s=G1_H, stop_s=12 * TD).table_extrapolation
+    assert len(full.spans_s) >= 2 and not full.spans_capped
+    assert capped.spans_capped and capped.spans_s == ((full.spans_s[0][0], full.spans_s[-1][1]),)
+
+
 def test_singular_jacobian_names_the_time_and_the_elements():
     """A node held only by a table whose k(t) is 0 has no conductance at all: the operating point's
     Jacobian is singular, reported with the time and the element (no silent GMIN)."""

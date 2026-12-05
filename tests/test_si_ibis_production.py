@@ -474,6 +474,69 @@ def test_the_ibis_example_solves_as_designed(library, tmp_path, capsys):
     assert not list(EXAMPLES.glob("*.png")) and not list(EXAMPLES.glob("*.csv"))
 
 
+def test_the_ibis_example_max_corner_warnings_and_attention_reach_every_output(library, tmp_path, capsys):
+    """Step E fix I1 (review I I1): at the example's max corner the clamps run outside their I-V tables
+    (the review's evidence: 4 tables). Each corner's run warnings reach the top-level warnings exactly
+    once, prefixed with the corner(s) that gave them, and the text, HTML and CSV of `si solve`. A measured
+    peak at whose solve a table is extrapolated has an attention note; the verdicts stay as designed
+    (exit 0, pass; no attention entry among failed or not judged).
+
+    Independent check of the attention rule: the receiver's probe is its die (``rx.U2.1.die``) and its
+    gnd clamp runs from the die to the 0 V rail, so that clamp's V is the probe's voltage. Every receiver
+    peak above the gnd clamp table's last point (read from the run's own warning) is therefore a solve at
+    which that table is extrapolated: it must carry an attention note naming the clamp. The typ and min
+    corners leave no table, so they carry none."""
+    import html as H
+
+    from coppernicus import cli
+    service_ibis.import_ibis(EXAMPLES / it.IBS_FILE_NAME)
+    out, csv_path, html_path = tmp_path / "out", tmp_path / "v.csv", tmp_path / "r.html"
+    rc = cli.main(["si", "solve", str(EXAMPLES / "si-ibis.coppernicus.yml"), "--out", str(out), "--csv",
+                   str(csv_path), "--html", str(html_path)])
+    text = capsys.readouterr().out
+    (summary,) = out.glob("*_si_solve.json")
+    doc = json.loads(summary.read_text(encoding="utf-8"))
+    assert (rc, doc["verdict"]) == (0, "pass")
+    (ch,) = doc["channels"]
+    name = ch["name"]
+    corners = ch["corners"]
+    extrapolated = [w for w in corners["max"]["warnings"] if "outside its table" in w]
+    assert len(extrapolated) == 4, extrapolated
+    assert not any("outside its table" in w for c in ("typ", "min") for w in corners[c]["warnings"])
+    for c, cd in corners.items():                      # once each, prefixed with the corner(s)
+        for w in cd["warnings"]:
+            lifted = [x for x in doc["warnings"] if x.endswith(f": {w}")]
+            assert len(lifted) == 1, (c, w, lifted)
+            prefix = lifted[0][len(f"{name}: "):-len(f": {w}")]
+            assert c in prefix.split(", "), (c, lifted[0])
+    page = html_path.read_text(encoding="utf-8")
+    for w in (x for x in doc["warnings"] if "outside its table" in x or "attention:" in x):
+        assert f"warning: {w}" in text and H.escape(w) in page, w
+    gnd = next(w for w in extrapolated if "'rx.U2.1.gnd_clamp'" in w)
+    table_last_v = float(gnd.split("outside its table [")[1].split("]")[0].split(",")[1])
+    rx = ch["model"]["receivers"][0]
+    assert rx["node"] == f"rx.{rx['pin']}.die"
+    attention = corners["max"]["attention"]
+    for k, m in enumerate(corners["max"]["probes"][rx["pin"]]["edges"]):
+        if m["v_max_v"] > table_last_v:
+            hit = [a for a in attention if (a["probe"], a["edge_index"], a["measurement"]) ==
+                   (rx["pin"], k, "v_max_v")]
+            assert len(hit) == 1 and "rx.U2.1.gnd_clamp" in hit[0]["tables"], (k, attention)
+            assert hit[0]["t_s"] == m["t_max_s"] and "v_max_v" in hit[0]["verdict_items"]
+    assert any(a["probe"] == rx["pin"] and a["measurement"] == "v_max_v" for a in attention)
+    assert not corners["typ"]["attention"] and not corners["min"]["attention"]
+    peak = next(v for v in corners["max"]["verdicts"] if v["probe"] == rx["pin"] and v["item"] == "v_max_v")
+    assert peak["verdict"] == "pass"
+    assert not any(x.get("check") == "attention" for x in doc["failed"] + doc["not_judged"])
+    with open(csv_path, encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    warned = [r["reason"] for r in rows if (r["check"], r["corner"]) == ("warning", "max")]
+    assert all(w in warned for w in extrapolated)
+    noted = [r for r in rows if (r["check"], r["corner"]) == ("attention", "max")]
+    assert len(noted) == len(attention) and all(r["verdict"] == "" for r in noted)
+    assert {(r["probe"], r["item"]) for r in noted} == {(a["probe"], a["measurement"]) for a in attention}
+
+
 def test_the_ibis_example_names_the_example_files_by_sha256():
     data = yaml.safe_load((EXAMPLES / "si-ibis.coppernicus.yml").read_text(encoding="utf-8"))
     (m,) = data["si"]["models"]

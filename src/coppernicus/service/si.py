@@ -1332,6 +1332,13 @@ SOLVE_ASSUMPTIONS = (
     "another section's); a segment whose estimate cannot be made is listed and the channel's accuracy "
     "warning "
     "is given (never a verdict change).",
+    "Corner warnings (Step E fix I1): each corner's own run warnings (an I-V table used outside its points, "
+    "a state left out of tau_min, ...) are in that corner's document and in the channel's warnings, once "
+    "each, prefixed with the corner(s) that gave them. A measured peak (v_max_v at t_max_s, v_min_v at "
+    "t_min_s: grid samples) at whose solve some table conductance's V lies outside its table (the run's "
+    "recorded stretches of solves outside, within 1/1000 of the step) gets an attention note in the "
+    "corner's attention list and warnings, naming the tables and the verdict items that read that peak; "
+    "attention is never a verdict: those items keep theirs, on extrapolated data.",
 )
 
 
@@ -1374,6 +1381,7 @@ class _Ready:
     # corner's acceptance (rule D across runs).
     extracted: Any = None
     accepted: Any = None
+    corner_warnings: Dict[str, List[str]] = field(default_factory=dict)   # Step E fix I1: set by _run
 
 
 def _cannot_simulate(ch: SiChannel, project: Project) -> List[str]:
@@ -1662,6 +1670,7 @@ def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[A
             delays.append({"receiver": pin, "edge_index": k, **dataclasses.asdict(dm)})
             entries += V.judge_delay(dm, probe=pin, edge_index=k, thresholds=th, limits=limits, receiver=m)
     block = SI.corner_verdicts(entries)
+    attention = _peak_attention(res, acc.step_s, measured, entries)
     target = acc.target_pct_of_swing
     doc = {"step_s": acc.step_s, "start_step_s": r.start.h0_s, "start_step_limiting": r.start.limiting,
            "tau_min_s": r.start.tau_min_s, "halvings": acc.halvings, "reused": acc.reused,
@@ -1669,11 +1678,61 @@ def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[A
                         "timestep_err_v": acc.error_v, "timestep_err_pct_of_swing": acc.error_pct_of_swing,
                         "within_target": bool(acc.within_target), "target_pct_of_swing": target,
                         "difference_v": acc.difference_v, "interpolation_bound_v": acc.interpolation_bound_v},
-           "probes": probes, "delays": delays, **block,
-           "assumptions": list(acc.assumptions), "warnings": list(acc.warnings) + list(res.warnings),
+           "probes": probes, "delays": delays, **block, "attention": attention,
+           "assumptions": list(acc.assumptions),
+           "warnings": list(acc.warnings) + list(res.warnings) + [a["note"] for a in attention],
            "run": {"steps": acc.estimate.steps, "memory_bytes": acc.estimate.memory_bytes,
                    "time_s": acc.estimate.seconds}}
     return doc, entries
+
+
+#: The verdict items that read each measured peak (si_verdicts.judge_edge): the S_overshoot entry, the
+#: user's overshoot/undershoot, and the levels reached on the edge that ends at that peak.
+_PEAK_ITEMS = {"v_max_v": ("v_max_v", "overshoot_v"), "v_min_v": ("v_min_v", "undershoot_v")}
+
+
+def _peak_attention(res, step_s: float, measured: Dict[str, List[Any]], entries: Sequence[Any]
+                    ) -> List[Dict[str, Any]]:
+    """Step E fix I1: an attention note for each measured peak (v_max_v at t_max_s, v_min_v at t_min_s)
+    at whose solve some table conductance's V lies outside its table (``res.table_extrapolation``, a
+    tolerance of 1/1000 of the step around each stretch: far below the h/16 sub-step spacing, so it never
+    reaches another solve). Never a verdict (SOLVE_ASSUMPTIONS)."""
+    spans = [(x.element, x.spans_s) for x in getattr(res, "table_extrapolation", ())]
+    if not spans:
+        return []
+    tol = 1e-3 * float(step_s)
+    out = []
+    for pin, ms in measured.items():
+        for k, m in enumerate(ms):
+            rising = m.direction == "rising"
+            for item, value, t in (("v_max_v", m.v_max_v, m.t_max_s), ("v_min_v", m.v_min_v, m.t_min_s)):
+                tables = [name for name, ss in spans if any(a - tol <= t <= b + tol for a, b in ss)]
+                if not tables:
+                    continue
+                ends_here = rising == (item == "v_max_v")         # levels_reached reads this peak
+                reads = set(_PEAK_ITEMS[item]) | ({"levels_reached_v"} if ends_here else set())
+                items = list(dict.fromkeys(v.item for v in entries
+                                           if v.probe == pin and v.edge_index == k and v.item in reads))
+                out.append({
+                    "severity": "attention", "probe": pin, "edge": m.direction, "edge_index": k,
+                    "measurement": item, "value_v": value, "t_s": t, "tables": tables, "verdict_items": items,
+                    "note": (f"attention: {pin} edge {k} ({m.direction}): the peak {item} {value:.4g} V at "
+                             f"{t:.4g} s falls where table conductance(s) {', '.join(tables)} run outside "
+                             "their I-V tables (the current there is extrapolated linearly, not data); "
+                             + (f"the verdicts that read this peak ({', '.join(items)}) are unchanged and "
+                                "rest on that extrapolation" if items else "no verdict reads this peak"))})
+    return out
+
+
+def _corner_warnings(r: "_Ready", corners: Optional[Sequence[str]] = None) -> List[str]:
+    """Step E fix I1: every corner's own run warnings (``r.corner_warnings``, set by :func:`_run`; only
+    ``corners`` when given), each once, prefixed with the corner(s) that gave it ("typ, max: ...")."""
+    at: Dict[str, List[str]] = {}
+    for c, ws in r.corner_warnings.items():
+        if corners is None or c in corners:
+            for w in dict.fromkeys(ws):
+                at.setdefault(w, []).append(c)
+    return [f"{', '.join(cs)}: {w}" for w, cs in at.items()]
 
 
 def _percent(progress: Progress, text: str) -> Optional[Callable[[float], None]]:
@@ -1732,6 +1791,7 @@ def _run(r: _Ready, confirm_large: bool, progress: Progress, cancelled: Cancel, 
                                       {pin: acc.result.node_voltages_v[node]
                                        for pin, node in v.built.probes.items()})
     docs, entries = {c: docs[c] for c in r.corners}, {c: entries[c] for c in r.corners}   # declared order
+    r.corner_warnings = {c: list(docs[c]["warnings"]) for c in r.corners}   # Step E fix I1: lifted
     return docs, entries, [waves[c] for c in r.corners]
 
 
@@ -1844,13 +1904,14 @@ _PATH_WARNING = re.compile(r"net (?P<net>.+?), path \d+: (?P<body>.*)", re.S)   
 _LEG_WARNING = re.compile(r"leg \d+ \((?P<net>.+?)\): (?P<body>.*)", re.S)        # the extraction's
 
 
-def _channel_warnings(r: _Ready) -> List[str]:
-    """The channel's own warnings, then its extraction's, each once: a channel input's "net X, path N:
-    words" is left out when the extraction says "leg M (X): words", the same net and words (the queued
-    de-duplication: the pads' closed forms were said twice)."""
+def _channel_warnings(r: _Ready, corners: Optional[Sequence[str]] = None) -> List[str]:
+    """The channel's own warnings, then its extraction's, then its corners' run warnings once solved
+    (:func:`_corner_warnings`, Step E fix I1; only ``corners`` when given), each once: a channel input's
+    "net X, path N: words" is left out when the extraction says "leg M (X): words", the same net and words
+    (the queued de-duplication: the pads' closed forms were said twice)."""
     said = {(m["net"], m["body"]) for w in r.extraction.warnings if (m := _LEG_WARNING.fullmatch(w))}
     own = [w for w in r.warnings if not ((m := _PATH_WARNING.fullmatch(w)) and (m["net"], m["body"]) in said)]
-    return list(dict.fromkeys(own + list(r.extraction.warnings)))
+    return list(dict.fromkeys(own + list(r.extraction.warnings) + _corner_warnings(r, corners)))
 
 
 def _too_large(estimate: Dict[str, Any]) -> bool:
@@ -2529,7 +2590,7 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     assumptions = list(dict.fromkeys(_ascii(a) for a in assumptions + r.assumptions
                                      + r.extraction.assumptions))
     stack_warn = [f"stackup: {w}" for w in stackup.warnings] + _pi_copper_warning(proj)
-    warnings = list(dict.fromkeys(_ascii(w) for w in load_warn + stack_warn + _channel_warnings(r)))
+    warnings = list(dict.fromkeys(_ascii(w) for w in load_warn + stack_warn + _channel_warnings(r, [corner])))
     built = r.views.get(corner, r).built   # Task 3.3: the corner's own circuit
     try:
         net = export_spice(built.circuit, step_s=step, stop_s=r.window_stop_s,

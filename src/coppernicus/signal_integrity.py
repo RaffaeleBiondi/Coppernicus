@@ -719,7 +719,11 @@ def write_solve_csv(doc: Dict[str, Any], path) -> Path:
     """The ``si solve`` verdict table (``--csv``): one row per verdict entry of every channel, the unit
     in each item's name. ``check`` "z0": the Z0 sections that decide the verdict (failed or not judged,
     Step D review S I1), ``probe`` the section's place, ``item`` "z0_ohm", ``value`` its Z0 and ``limit``
-    the limit's value; ``check`` "waveform": every entry of every corner, ranked ones included."""
+    the limit's value; ``check`` "waveform": every entry of every corner, ranked ones included; then per
+    corner (Step E fix I1) ``check`` "attention": each measured peak at which an I-V table was
+    extrapolated (``item`` the measurement, ``value`` its V, ``reason`` the note; ``verdict`` empty:
+    attention is never a verdict) and ``check`` "warning": each of the corner's other run warnings
+    (``reason`` its text)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
@@ -739,6 +743,15 @@ def write_solve_csv(doc: Dict[str, Any], path) -> Path:
                                 v["item"],
                                 _cell(v["value"]), _cell(v["limit"]), v["limit_kind"],
                                 (v.get("source") or {}).get("text", ""), v["verdict"], v.get("reason") or ""])
+            for corner, c in ch.get("corners", {}).items():        # Step E fix I1
+                notes = set()
+                for a in c.get("attention", []):
+                    notes.add(a["note"])
+                    w.writerow([ch["name"], "attention", corner, a["probe"], a["edge"], a["edge_index"],
+                                a["measurement"], _cell(a["value_v"]), "", "", "", "", a["note"]])
+                for text in c.get("warnings", []):
+                    if text not in notes:
+                        w.writerow([ch["name"], "warning", corner, "", "", "", "", "", "", "", "", "", text])
     return path
 
 
