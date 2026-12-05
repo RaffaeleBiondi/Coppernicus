@@ -126,9 +126,11 @@ largest of those zones, and the others' fills on that layer are emptied (every r
 net's fills up by layer). This is done only where it changes the copper's shape: fewer parts,
 fewer hole rings, or an outline shorter by more than 1 nm. Each net and layer joined gets one
 line in the board's warnings: the app's board import notes, `coppernicus nets`, the MCP tools
-that read the board (`open_board`, `list_nets`, `net_parts`, `board_fields`) and the rail
-results (`solve_rail`, `solve_project`, the summary of `coppernicus solve`). Power-tree, AC,
-noise and tolerance results do not carry the board's warnings. Fills that meet cleanly or stay
+that read the board (`open_board`, `list_nets`, `net_parts`, `board_fields`) and every result
+that uses the board (since 0.5.3): rail, power-tree, AC, noise and tolerance results, in their
+JSON, the CLI text, the HTML page and the app's notes, first and once in each warnings list
+(an AC or noise document with several rails or aggressors says them in each one, as
+`solve_project` does per rail). Fills that meet cleanly or stay
 apart are left exactly as read; the examples have none to join. A gap of 2 nm or more is not a
 rounding to the grid and stays.
 

@@ -99,9 +99,10 @@ def format_notes(snap: BoardSnapshot) -> List[str]:
     out = []
     if fmt == EPRO2_FORMAT:
         out.append("EasyEDA Pro (.epro2) projects are experimental in Coppernicus: read through KiPI's "
-                   "new reader and tried only on KiPI's own small sample; check the stackup, nets and "
-                   "parts. Such a project has no KiCad fields: the rails, sources and loads come from "
-                   "the project file.")
+                   "new reader and tried only on KiPI's own small sample, which is not a routed board, "
+                   "so no solve on a routed EasyEDA Pro board has been tried; check the stackup, nets "
+                   "and parts. Such a project has no KiCad fields: the rails, sources and loads come "
+                   "from the project file.")
     if fmt in ODB_FORMATS:
         for cu in snap.stackup.copper:
             if cu.thickness_mm < ODB_THIN_COPPER_MM:
@@ -111,6 +112,13 @@ def format_notes(snap: BoardSnapshot) -> List[str]:
                            "or more written in ounces comes in that many µm thick. Check the layer's "
                            "copper in the export; the project file's copper_thickness_mm sets it.")
     return out
+
+
+def with_board_warnings(board: "Board", warnings: Sequence[str]) -> List[str]:
+    """The board's warnings first, then ``warnings`` without them: every result that uses the
+    board says what reading it said (an experimental format, joined fills, a thin ODB++ layer)."""
+    own = list(board.warnings)
+    return own + [w for w in warnings if w not in own]
 
 
 def _pin_key(pin: str):

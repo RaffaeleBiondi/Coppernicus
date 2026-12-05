@@ -740,7 +740,8 @@ the user enters: [Ripple and coupled noise](noise.md); every key:
   `aggressors`: each with its operating point (`vin_v`, `vout_v`, `iout_a`, `duty`, `fsw_hz`,
   edges), `hot_loops`, `ripple` (`pp_20mhz_mv`, `below_20mhz_mv`, `above_20mhz_mv`, `pp_mv`,
   `rms_mv`…), `victims` (`peak_mv`, `peak_by_mv` per mechanism, `dominant`, `margin_mv`,
-  `margin_from`, `ratio`, `passed`, `not_judged`, `stand_ins`…), `emi` (hotspots and the
+  `margin_from`, `ratio`, `passed`, `not_judged`, `stand_ins`…; a line already past its
+  threshold has a negative `margin_mv` and `ratio: null`), `emi` (hotspots and the
   radiated estimate), `stand_ins`, `assumptions`, `warnings`, `csv_file`, `png_files` (the
   waveforms, then the H and E field maps), `stats` with `memory_peak_mb`, and `estimate`. The
   files go into the server's output folder.

@@ -75,7 +75,7 @@ from coppernicus.engine.ac import (
     superlu_order_note,
     sweep_settings,
 )
-from coppernicus.engine.board import Board, EngineError
+from coppernicus.engine.board import Board, EngineError, with_board_warnings
 from coppernicus.engine.pisetup import _numbers, _pads, terminal_names, to_pisetup
 from coppernicus.engine.solve import Cancelled, _Progress, engine_settings, thickness_note
 from coppernicus.impedance import hz_text
@@ -702,8 +702,8 @@ def _convert(board: Board, project: Project, c: _Context, res, stats: Dict[str, 
     # A partial result comes before the board model has run: no stand-ins, no assumptions.
     common = [] if partial else _stand_ins(board, project, c, res, hot, capped, f_max, used, missing)
     edge_warning = [w for w in [c.edge.warning()] if w and used]     # the AC mesh: the board model's
-    warnings = list(dict.fromkeys(c.notes + list(res.warnings) + ([] if partial else _unlisted(board, c))
-                                  + edge_warning))
+    warnings = with_board_warnings(board, list(dict.fromkeys(
+        c.notes + list(res.warnings) + ([] if partial else _unlisted(board, c)) + edge_warning)))
     kv = {x.name: x for x in c.setup.victims}
     victims = [_victim(board, c, v, kv[v.label], vr, common, used, n, warnings)
                for v in c.victims for vr in res.victims if vr.name == v.label]

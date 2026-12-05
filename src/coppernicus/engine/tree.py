@@ -30,7 +30,7 @@ from kipi.dc.solver import SolveError
 from kipi.dc.solver.setup import REF_TEMP_C
 from scipy.sparse.csgraph import connected_components
 
-from coppernicus.engine.board import Board, EngineError
+from coppernicus.engine.board import Board, EngineError, with_board_warnings
 from coppernicus.engine.ground_terminal import PartsPinRef
 from coppernicus.engine.pisetup import ground_nets, ground_rails, terminal_names, to_pisetup
 from coppernicus.engine.solve import (
@@ -329,7 +329,8 @@ def convert_tree(board: Board, project: Project, setup, kt, seconds: float,
               "ground pins on it to solve it as a ground."
               for label, g in kt.groups.items() if g.kind == "rail"
               for net in [key_of[label]] if float(g.result.fields.v_ref) == 0.0]
-    out = TreeResult(assumptions=assumptions, warnings=notes + kipi_tree_warnings(kt),
+    out = TreeResult(assumptions=assumptions,
+                     warnings=with_board_warnings(board, notes + kipi_tree_warnings(kt)),
                      stats={"seconds": seconds, "groups": float(len(kt.groups))},
                      converged=outer_converged(kt))
     node_net: Dict[str, Tuple[np.ndarray, List[str]]] = {}     # each group's net per mesh node

@@ -735,7 +735,8 @@ class Session:
                                  layer_thickness, top=max(1, int(top)),
                                  pin_numbers=lambda pid: board.pad(pid).number,
                                  estimated=[t.name for t in res.loads[len(rail.loads):]])
-        summary["warnings"] = entry.warnings() + summary["warnings"]
+        own = entry.warnings()            # the board's (also first in the result's), and a stale file
+        summary["warnings"] = own + [w for w in summary["warnings"] if w not in own]
         summary["mesher"] = meshing.describe(mesher, fallback)
         summary["settings"]["mesher"] = mesher        # what meshed it, a fallback's too
         summary.update({"from_board_fields": False, "overrides_board_fields": False,

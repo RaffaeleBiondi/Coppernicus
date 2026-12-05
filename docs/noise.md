@@ -150,8 +150,10 @@ Only your margins judge.
   **fails**, whatever the stand-ins: no noise is needed. On a preset it is **not judged**: the
   preset's terminations are typical values and may not be the line's; enter its own as a
   custom victim to judge it. On KiPI's JESD8 table this happens to the `parallel` preset at
-  2.5 V and 5 V. No ratio or percentage is given for such a victim: its margin reads "none
-  left: past its threshold".
+  2.5 V and 5 V. No ratio or percentage is given for such a victim: the tables, the CLI text,
+  the HTML page and the app read its margin as "none left: past its threshold". In the JSON its
+  `margin_mv` is **negative**, by how far the idle level is past the threshold, and its `ratio`
+  is `null`.
 - **Not judged** while a **stand-in** is in play: a KiPI default standing in for a value
   you did not give, or a part of the coupling left out. Then the peak is reported with its
   share of the margin, but the victim is not passed, whatever its size. The stand-ins:

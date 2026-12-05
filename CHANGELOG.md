@@ -12,8 +12,9 @@ results against your own judgement.
 - **EasyEDA Pro projects (`.epro2`), experimental.** The board dialogs, `coppernicus nets`, the
   MCP `open_board` and every solve open them through KiPI 1.0.2's new reader. They have no KiCad
   fields: the rails, sources and loads come from the project file. Coppernicus has tried them
-  only on KiPI's own small sample (in the tests and in the packaged apps' release checks), so
-  the first board warning says they are experimental: check the stackup, nets and parts.
+  only on KiPI's own small sample (in the tests and in the packaged apps' release checks), which
+  is not a routed board: no solve on a routed EasyEDA Pro board has been tried. That is why the
+  first board warning says they are experimental: check the stackup, nets and parts.
 - **A warning for an ODB++ copper layer thinner than about 9 µm.** KiPI 1.0.2 reads an ODB++
   copper weight above 5 as micrometres, as EasyEDA Pro writes it, so a heavy layer of 6 oz or
   more written in ounces comes in that many µm thick. The warning names the layer; the
@@ -49,6 +50,14 @@ results against your own judgement.
 - **Glued prepreg names read as prepreg in the board temperature.** A laminate named `PP2116`,
   `PP7628` or `1080RC65` is now taken as FR4 prepreg (0.6 / 0.25 W/m·K), not as an unrecognized
   FR4 core (0.8 / 0.3); the assumptions name every laminate and what it was taken as.
+- **Every result says the board's warnings.** What reading the board said (an experimental
+  format, a thin ODB++ layer, joined zone fills, KiPI's reading notes) now comes first, once, in
+  the warnings of the power-tree, AC, noise and tolerance results too, in their JSON, the CLI
+  text, the HTML page and the app; before, only the rail results' JSON and text carried it (now
+  their HTML page and the app's notes too). The power tree's page now lists the tree's own
+  warnings. No example's JSON changes: only the `fields` example has board warnings, and its
+  rail results already carried them
+  ([technical.md](docs/technical.md#zone-fills-that-meet-along-an-edge)).
 
 ## 0.5.2 (2026-12-02)
 
