@@ -199,7 +199,7 @@ def test_xcheck_x2b_extraction_vs_kipi_xsection(case):
 
 # ------------------------------------------------------------------------------ investigation (recorded)
 
-ENV_INVESTIGATE = ENV_HEAVY
+ENV_INVESTIGATE = ENV_HEAVY            # COPPERNICUS_XCHECK_HEAVY (tools/si_xcheck.py sets it)
 
 
 @pytest.mark.skipif(not __import__("os").environ.get(ENV_INVESTIGATE),

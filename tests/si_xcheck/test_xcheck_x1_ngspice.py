@@ -19,6 +19,15 @@ The 0.5 oracle ran ngspice on M0 circuits; Task 2.7 ran the exported example cha
   channel's lines (x = R_dc / (2 Z0), N its pieces: Task 2.1's subsection bound, the test_si_build
   precedent). On these short example lines x is about 1e-4 (the loss is barely exercised: the strong-loss
   cases x = 0.1, 0.5 are test_si_build's).
+* X1c, a second line model (added after X1b's first run timed out on four channels; its acceptance, the same
+  as X1b's, written down before its first run): each lossy line as ONE ngspice TXL line (R, L, G = 0, C per
+  metre, length 1).
+
+First run (2026-12-05, report of Task 6.7): X1a all within; X1b within on si-line, and no result on
+si-relaxed and the three IBIS corners (ngspice's LTRA time step collapses on these near-lossless lines:
+timeout); X1c within on si-relaxed and si-line, and diverging on the IBIS corners (a TXL instability with the
+IBIS driver). Those failures are kept (``X1B_TIMED_OUT``, ``X1C_DIVERGED``: xfail with the reason; the
+acceptance unchanged).
 
 The netlists come from the exporter (its grammar check passes on them); the only lines this module adds are
 the LTRA element and model lines, each matched by a strict pattern before ngspice runs. ngspice runs as the
