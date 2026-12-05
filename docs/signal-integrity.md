@@ -450,7 +450,9 @@ repositories (D12, D15):
 - `si ibis list` marks a file whose bytes no longer match its sha256 (`intact: false`); projects
   that use it are refused until it is imported again.
 - `si ibis inspect` lists every keyword of a file as used or ignored, with the reason, so nothing
-  is dropped silently.
+  is dropped silently. A line that starts with `[` but is not a keyword line (no `]` on the line, or
+  a name over 80 characters) is listed as ignored, category `malformed`, with its line numbers, and
+  warned about.
 
 Never commit a vendor file or anything read from it. The examples and the tests use synthetic IBIS
 files written for the purpose (`examples/si/synthetic_io33.ibs`, `tests/data/ibis`).

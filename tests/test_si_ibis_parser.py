@@ -814,7 +814,7 @@ def _keyword_names(path: Path) -> list:
     does, independently of the reader's scan)."""
     out = []
     for raw in path.read_bytes().decode("latin-1").split("\n"):
-        if raw.startswith("[") and "]" in raw:
+        if raw.startswith("[") and "]" in raw and raw.index("]") <= 81:     # a name of 80 characters at most
             out.append(" ".join(raw[1:raw.index("]")].replace("_", " ").lower().split()))
     return out
 
@@ -842,9 +842,10 @@ def _private_inspect_counts(folder: str) -> collections.Counter:
         try:
             doc = ibis_inspect(str(path))
             names = _keyword_names(path)
+            listed = [e for e in doc["keywords_ignored"] if e["category"] != "malformed"]   # Step E fix M6
             used = {e["name"] for e in doc["keywords_used"]}
-            ignored = {e["name"] for e in doc["keywords_ignored"]}
-            total = sum(e["occurrences"] for e in doc["keywords_used"] + doc["keywords_ignored"])
+            ignored = {e["name"] for e in listed}
+            total = sum(e["occurrences"] for e in doc["keywords_used"] + listed)
             held = (used | ignored == set(names) and not used & ignored and total == len(names)
                     == doc["keyword_lines"])
         except Exception:                                           # noqa: BLE001 (confidential)

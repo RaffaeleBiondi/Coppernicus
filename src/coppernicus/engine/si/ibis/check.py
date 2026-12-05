@@ -24,7 +24,12 @@ What it lists:
   - ``not_read``: a known keyword where the reader does not read it (after [End], a package keyword
     outside a [Define Package Model], a [Model] keyword outside a [Model], [Manufacturer] outside
     a component, inside a model or package model that could not be read);
-  - ``unknown``: a name the reader does not know (:data:`KNOWN_KEYWORDS`), anywhere: never dropped.
+  - ``unknown``: a name the reader does not know (:data:`KNOWN_KEYWORDS`), anywhere: never dropped;
+  - ``malformed``: the lines that start with ``[`` and are not keyword lines by the reader's rule (no
+    ``]`` on the line, or a name over 80 characters; ``IbisIndex.malformed_keyword_lines``): one entry
+    for all of them, ``keyword`` :data:`MALFORMED_KEYWORD` and ``name`` None, their count, the first
+    line, the first line numbers in the reason, and a warning (Step E fix M6). They are not counted
+    in ``keyword_lines`` (the reader's keyword lines).
 
   A name used in one place and ignored in another is listed once, as used, with its other
   occurrences counted by category (``other_occurrences``); an ignored name lists its most frequent
@@ -63,7 +68,7 @@ from typing import Optional, Sequence
 from .assembly import AssemblyCache, assemble_pin, driver_flags, model_spec_unit
 from .driver import CORNERS, DRIVER_TYPES, RECEIVER_TYPES, IbisDriverError, resolve_buffer
 from .model import Diagnostic
-from .parser import IbisIndex, KeywordLine
+from .parser import IbisIndex, KeywordLine, MalformedLines
 
 USED = "used"
 INFORMATIONAL = "informational"
@@ -71,7 +76,9 @@ UNSUPPORTED = "unsupported"
 OUT_OF_SCOPE = "out_of_scope"
 NOT_READ = "not_read"
 UNKNOWN = "unknown"
-IGNORED_CATEGORIES = (INFORMATIONAL, UNSUPPORTED, OUT_OF_SCOPE, NOT_READ, UNKNOWN)
+MALFORMED = "malformed"
+IGNORED_CATEGORIES = (INFORMATIONAL, UNSUPPORTED, OUT_OF_SCOPE, NOT_READ, UNKNOWN, MALFORMED)
+MALFORMED_KEYWORD = "[ (malformed)"      # the listing's entry for them: no keyword name (name None)
 
 _INFO = "read and shown; not used by the 0.6 analysis"
 _FREE = "free text, kept and shown; not used by the 0.6 analysis"
@@ -193,7 +200,7 @@ class KeywordReport:
     other groups (``others``, :class:`KeywordUse`)."""
 
     keyword: str
-    name: str
+    name: Optional[str]                  # None: the malformed lines' entry (no keyword name)
     status: str
     category: str
     reason: str
@@ -371,6 +378,24 @@ def _fate(kw: KeywordLine, model_status: dict, package_status: dict) -> tuple:
     return category, reason
 
 
+def _malformed(bad: MalformedLines) -> tuple:
+    """The listing's entry and the warning for the lines that start with '[' and are not keyword lines
+    (module docstring; Step E fix M6)."""
+    shown = ", ".join(str(n) for n in bad.lines)
+    if bad.count > len(bad.lines):
+        shown += f" (the first {len(bad.lines)} of {bad.count})"
+    what = ("malformed: starts with '[' but is not a keyword line by the reader's rule (no ']' on the "
+            "line, or a name over 80 characters), so it is not read as a keyword: it falls in the body of "
+            "the keyword line above it")
+    report = KeywordReport(MALFORMED_KEYWORD, None, "ignored", MALFORMED, f"{what}; line(s) {shown}",
+                           bad.count, bad.count, bad.lines[0])
+    warning = (f"{bad.count} line(s) start with '[' but are not keyword lines (malformed: no ']' on the "
+               f"line, or a name over 80 characters), first at line {bad.lines[0]} "
+               f"({bad.first_text!r}): not read as keywords, each falls in the body of the keyword line "
+               "above it; fix the file, or ask its vendor, if one was meant as a keyword")
+    return report, warning
+
+
 def _keywords(lines: Sequence[KeywordLine], model_status: dict, package_status: dict) -> tuple:
     groups: dict = {}
     spelled: dict = {}
@@ -480,8 +505,10 @@ def inspect_ibis(index: IbisIndex, *, package_indexes: Sequence[IbisIndex] = (),
     file = index.file
     warnings: list = []
     assumptions = [
-        "keywords: every line that starts with '[' is a keyword line (the reader's rule); names compared "
-        "as IBIS 8.0 section 3.2 rule 7 (any case, '_' equals a space)",
+        "keywords: a keyword line is a line that starts with '[' and closes its name with ']' within 80 "
+        "characters on the same line (the reader's rule); a line that starts with '[' and does not is "
+        "listed as malformed, not as a keyword; names compared as IBIS 8.0 section 3.2 rule 7 (any case, "
+        "'_' equals a space)",
         "a keyword is used when the reader reads it and the 0.6 analysis uses what it holds; the reasons "
         "name the consumer or why it is ignored",
     ]
@@ -491,6 +518,11 @@ def inspect_ibis(index: IbisIndex, *, package_indexes: Sequence[IbisIndex] = (),
     package_status = {p.name: p.status for p in own}
     lines = index.keyword_lines()
     keywords = _keywords(lines, model_status, package_status)
+    bad = index.malformed_keyword_lines()
+    if bad.count:
+        report, warning = _malformed(bad)
+        keywords += (report,)
+        warnings.append(warning)
 
     components, external = [], {}
     for comp in index.components:
