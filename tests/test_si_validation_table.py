@@ -256,6 +256,15 @@ def test_the_fixture_keeps_the_least_margin_and_flags_a_call_that_does_not_mirro
 
 # --------------------------------------------------------------------------------------- regenerate
 
+def test_a_gate_test_that_fails_before_its_row_stops_the_regeneration(tmp_path):
+    """A gate test that fails before its si_row call records nothing: the run stops instead of writing a
+    table where that row is missing or shows the other cases' pass."""
+    f = tmp_path / "test_fails_early.py"
+    f.write_text("def test_fails_before_its_row():\n    assert False\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="failed without recording its row"):
+        V.run_gate_tests([str(f)])
+
+
 def test_a_fast_subset_regenerates_within_each_rows_limit(committed):
     """Two tool-free gate files regenerated through the tool (one pytest process each, the variable set):
     their rows equal the committed ones by value."""

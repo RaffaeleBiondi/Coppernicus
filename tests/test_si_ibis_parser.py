@@ -360,7 +360,7 @@ def test_one_sided_fixture_voltage_pair():
 
 
 def test_c_comp_pieces_alone_and_both_forms_stored_with_info(si_row):
-    si_row("0.4a-malformed", case="both C_comp forms")
+    si_row("0.4a-malformed", case="both C_comp forms (an info diagnostic)")
     pieces = MODEL.replace(
         "C_comp       4.0pF   3.5pF   NA",
         "C_comp_pullup 1pF 1pF 1pF\nC_comp_pulldown 2pF NA NA\n"

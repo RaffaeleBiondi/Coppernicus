@@ -567,9 +567,11 @@ test records its row; synthetic cases and public references only). One row per g
 - **Result:** the number the gate's assertion checks, with its unit, or whether the gate held
   when it has nothing to measure (a refusal, an exact equality).
 - **Acceptance:** the limit the assertion checks it against, and where the limit comes from. Its
-  **class** says how the number was set: a spec criterion (0.5 % for the extraction, 1 % of the
-  swing for the transient, spec A3), measured in M0-M1, analytic (a bound derived for the case, or
-  an exact identity) or recorded (not asserted).
+  **class** says how the number was set: a spec criterion (spec A3's 0.5 % for the extraction and
+  1 % of the swing for the transient, and the plans' approved gate numbers for a comparison with an
+  independent reference), measured in M0-M1 (a number an M0 or M1 gate fixed that a later gate
+  carries), analytic (a bound derived for the case, or 1e-9 for an identity that holds to rounding:
+  the same circuit, a property of the method) or recorded (no stated accuracy, not asserted).
 - **Source:** a gate test, or a cross-check row: live (run again), recorded (its tool was removed
   after the run) or static (no check to run).
 - **Status:** pass or fail (the test's own outcome), skipped (the tool it needs is absent), or a
