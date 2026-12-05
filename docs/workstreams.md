@@ -6,7 +6,7 @@ How the work was split, agreed with the owner (started 2026-11-24, brought up to
 
 ## Decisions taken
 
-- Coppernicus is GPL-3.0-or-later. It reuses KiPI's engine as a dependency pinned to v1.0.1,
+- Coppernicus is GPL-3.0-or-later. It reuses KiPI's engine as a dependency pinned to v1.0.2,
   and only `src/coppernicus/engine/` imports KiPI.
 - It is distributed free on GitHub. The repository is public since 2026-11-24, recreated with a
   clean history; the earlier private repository is kept as `Coppernicus-private`. Commits use

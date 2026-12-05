@@ -14,6 +14,13 @@ It is the **open-loop** impedance: the regulator is left out of the model, so be
 control-loop bandwidth |Z| keeps rising, where in reality the regulator holds the rail. Nothing
 is judged there.
 
+Copper facing copper is a plane pair: its capacitance and its loop inductance per square come
+from the gap between them. From 0.5.3 (KiPI 1.0.2), copper narrower than about 2.3 times its
+distance to the wider copper it faces (a trace over a plane) takes a microstrip's lower
+inductance, as its field fringes past its edges: |Z| along narrow traces is lower than before
+(on a test trace 0.2 mm wide, 0.2 mm over its plane, by 17 to 27 % between 1 and 100 MHz;
+0.3 mm wide, by 7 to 11 %), while planes and copper wider than that are unchanged.
+
 ## Set it up
 
 In the project file (the app's **Impedance** tab edits the same):

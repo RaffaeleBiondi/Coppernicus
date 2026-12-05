@@ -4,7 +4,7 @@
 
 Coppernicus keeps its own engine-independent project model (`src/coppernicus/project.py`).
 Only `src/coppernicus/engine/` imports KiPI. This file records, field by field, how the
-project maps onto KiPI v1.0.1's setup, so the mapping can be reviewed without reading the
+project maps onto KiPI v1.0.2's setup, so the mapping can be reviewed without reading the
 code and redone if the engine changes.
 
 Each Part B task appends its own section. Sources of truth: the KiPI module named in the
@@ -78,7 +78,7 @@ spread over several tied nets raise `EngineError`: pick the pins on one net.
 | `quiescent_a` | `quiescent_a` | A | `0.0` | Extra input current of an LDO or switcher. |
 | `input` (`input_ref`, `input_pins`, `input_net`) | `input` | — | none | KiPI requires it for `"ldo"` and `"smps"`: this is what connects the regulator into the power tree. It is dropped for `"source"`, which has no input. The project file still keeps it. |
 | `ground` (`ground_ref`, `ground_pins`, `ground_net`) | `ground` | — | none | Turns on the ground-net solve. A `"source"`'s ground pins are that ground's 0 V reference. |
-| `extra_ground_pins` (`["BT8.*"]`, "REF.PAD" on `ground_net`) | `ground`, as a `PartsPinRef` | — | `None` | A `"source"`'s ground terminal on several parts (KiCad `PI_GND_REF=BT4,BT8`), the twin of `extra_pins`. KiPI's tree holds a ground at 0 V with one voltage source per source VRM on `pads(v.ground)` (`tree.py` `_ground_system`), and a `PinRef` names one part, so the ground becomes `engine.ground_terminal.PartsPinRef` (a `PinRef` carrying the other parts) and the seam on `kipi.dc.pi.tree._Pads.__call__` resolves it to the union of every part's pads (each by KiPI's own function; any other `PinRef` exactly KiPI's). Every one of those pads is then held at 0 V, the copper setting how the return splits. Installed only when a setup holds one, only on KiPI 1.0.1 with `__call__(self, ref)`; elsewhere an `EngineError`, never a solve on the first part alone. Refused without `ground` and on an `"ldo"` / `"smps"` (KiPI returns a regulator's current at its ground pins, split evenly per pad: not one terminal). KiPI's AC and noise setups read only the ground's net. |
+| `extra_ground_pins` (`["BT8.*"]`, "REF.PAD" on `ground_net`) | `ground`, as a `PartsPinRef` | — | `None` | A `"source"`'s ground terminal on several parts (KiCad `PI_GND_REF=BT4,BT8`), the twin of `extra_pins`. KiPI's tree holds a ground at 0 V with one voltage source per source VRM on `pads(v.ground)` (`tree.py` `_ground_system`), and a `PinRef` names one part, so the ground becomes `engine.ground_terminal.PartsPinRef` (a `PinRef` carrying the other parts) and the seam on `kipi.dc.pi.tree._Pads.__call__` resolves it to the union of every part's pads (each by KiPI's own function; any other `PinRef` exactly KiPI's). Every one of those pads is then held at 0 V, the copper setting how the return splits. Installed only when a setup holds one, only on the KiPI it was written for (`engine/kipi_version.py`, 1.0.2) with `__call__(self, ref)`; elsewhere an `EngineError`, never a solve on the first part alone. Refused without `ground` and on an `"ldo"` / `"smps"` (KiPI returns a regulator's current at its ground pins, split evenly per pad: not one terminal). KiPI's AC and noise setups read only the ground's net. |
 | `sense` (`sense_ref`, `sense_pins`, `sense_net`) | `sense` | — | none | **Proposed (beyond the plan's field list).** Remote sense: the regulator holds its voltage at these pins. KiPI's power-chain validation board, which Task 7 copies, uses it. |
 | `ground_sense` (`ground_sense_ref`, `ground_sense_pins`, `ground_sense_net`) | `ground_sense` | — | none | **Proposed.** Negative remote sense: the regulator holds the voltage above these pins. |
 | `current_limit_a` | — (not passed) | A | `None` | The rated output current (KiCad field `PI_IMAX`, or the project file). Not passed to KiPI's `Vrm.current_limit_a`: Coppernicus judges it itself (Verdicts: regulator ratings). Passing it would change nothing else (the power-chain tree summary is identical with and without it: KiPI only sets `VrmReport.passed` from it, `tree.py:836-845`), but KiPI's `passed` is set whether or not the group converged, and its bare `abs(i_out) <= limit` fails a part rated exactly for what it delivers on round-off. |
@@ -323,7 +323,7 @@ Which limit judges what (`power_tree.LIMITS_RULE`, also an assumption line of ev
     voltage rule for loads (a load's drop is not judged behind a regulator that cannot hold its
     voltage, which the engine still holds at its set point).
   - A rated source on a rail the tree does not solve as a rail (excluded: KiPI makes its
-    regulator a load on its input, `model.py:975-994`; or on a net used as a ground, left out
+    regulator a load on its input, `model.py:974-993`; or on a net used as a ground, left out
     of the setup by `pisetup._mapped`) is not judged: `{"item": "U2", "net": "+1V8", "limit":
     "current_limit_a", "reason": "not solved in the power tree"}`, as a drop limit there
     (`TreeResult.unsolved_ratings`, through `unsolved_limits`; exit 3).
@@ -458,7 +458,7 @@ power-chain examples is byte-identical before and after this task. One rail (F5,
 --rail`) is never heated; with `thermal.enabled` set its result says "the board temperature is
 solved with the power tree only (Ctrl+T / solve --tree)".
 
-### `ThermalOptions` → `ThermalSettings` (model.py:84-98)
+### `ThermalOptions` → `ThermalSettings` (model.py:84-100)
 
 | Coppernicus (`thermal:` block) | KiPI | Default (KiPI's) | Checked on load |
 |---|---|---|---|
@@ -466,8 +466,8 @@ solved with the power tree only (Ctrl+T / solve --tree)".
 | `ambient_c` | `ambient_c` | 25 °C | finite |
 | `iterations` | `iterations` | 3 | a whole number ≥ 1 (KiPI clamps; we refuse) |
 | `airflow_m_s` | `airflow_m_s` | 0 m/s | finite, ≥ 0 |
-| `grid_mm` | `grid_mm` | 0 = automatic (max(span/250, 0.2 mm), model.py:182) | finite, ≥ 0; no floor |
-| `load_heat` | `load_power` | `false` | true or false |
+| `grid_mm` | `grid_mm` | 0 = automatic (max(span/250, 0.2 mm), model.py:197) | finite, ≥ 0; no floor |
+| `load_heat` | `component_heat` (KiPI 1.0.2's switch also heats its regulators and links; Coppernicus heats those always: below) | `false` | true or false |
 | `max_temp_c`, `max_rise_c` | not passed (judged by Coppernicus) | none | finite or empty |
 | `regulator_heat` | — (see below) | `output_pads` | `output_pads` or `part_pads` |
 | — | `edges` | none | not exposed |
@@ -475,25 +475,31 @@ solved with the power tree only (Ctrl+T / solve --tree)".
 The block is written only with the keys not at their default (`thermal:` is omitted while
 all are), so older files load and save unchanged. Unknown keys raise `ProjectError`.
 
-### The loop: a thin copy of `solve_electrothermal` (cosim.py:232-280)
+### The loop: a thin copy of `solve_electrothermal` (cosim.py:262-312)
 
 `engine.thermal._electrothermal` repeats KiPI's loop with KiPI's own pieces: one
 `BoardThermalModel` (grid, conductances, one factorization), every cell at `ambient_c`, then
 `iterations` passes of `solve_tree(temperature=model.sampler(temps), mesh_cache, factor_cache)`
-→ heat (`heat_sources`, or `_Heat` + `_copper_heat` for `part_pads`) → `model.deposit` →
+→ heat (Coppernicus's own, from KiPI's pieces: below) → `model.deposit` →
 `model.solve`, with KiPI's history entry per pass. Iteration 1 therefore solves the copper at
 the ambient, not at 20 °C; each later one at the temperature the last gave, each layer its own
-(`kipi.core.temperature.at` with `on_layers`). It differs from KiPI's function in three ways
+(`kipi.core.temperature.at` with `on_layers`). It differs from KiPI's function in four ways
 only:
 - it keeps iteration 1's load drops: the "drop at the ambient" baseline, with no extra solve;
+- it builds the heat itself, so links and regulators always heat and the loads only with
+  `load_heat` (KiPI 1.0.2 heats links and regulators only with its Component heat switch, which
+  heats the loads too);
 - `regulator_heat: part_pads` places the regulators' conversion loss differently (below);
 - its settling warning is Coppernicus's own (in `BoardTemperature.warnings`).
 
 **Drift test** (`tests/test_thermal.py::test_our_loop_is_bit_identical_to_kipis`): with
-`output_pads`, the temperatures, the history and every load drop equal KiPI's own
-`solve_electrothermal` to the last bit (`==`, NaN masks equal), on the demo board and on the
-power chain. `engine.thermal.solve_kipi_reference` runs KiPI's function through the same
-conversion for it. A KiPI upgrade that changes the loop fails this test.
+`output_pads`, the temperatures, the history, the heat by kind and every load drop equal KiPI's
+own `solve_electrothermal` to the last bit (`==`, NaN masks equal), wherever KiPI's function
+heats what Coppernicus heats: on the power chain with `load_heat` (KiPI's Component heat on),
+and on the demo board with and without it (no regulator or link dissipates there).
+`engine.thermal.solve_kipi_reference` runs KiPI's function through the same conversion for it,
+and refuses a project without `load_heat` whose regulators or links dissipate (KiPI's function
+would leave their heat out). A KiPI upgrade that changes the loop fails this test.
 
 `copper_temp_c` is not read by the electro-thermal solve (the copper's temperature comes from
 the loop); the assumption "Copper at … °C" is replaced by the electro-thermal one, and a line
@@ -501,16 +507,27 @@ says `copper_temp_c` is not used when it is not 20 °C. `copper_thickness_mm` re
 as for every solve, and the heat model reads the restacked thickness. `via_plating_um` (KiPI's
 `via_rules`) sizes the barrels that carry heat between layers as well as current.
 
-### Where the heat goes (cosim.py:190-229)
+### Where the heat goes (cosim.py:210-259)
+
+Coppernicus builds the heat itself (`engine.thermal._heat`) from KiPI's own pieces:
+`_copper_heat(heat, tree, True)` (copper, barrels and links, always), the regulators' loss
+placed by `regulator_heat` (`_vrm_heat`, or `_part_pads_heat`), and with `load_heat` the
+loads' power (`load_powers`). This keeps the 0.5.2 meaning across the KiPI 1.0.2 change (#253:
+its `heat_sources` heats regulators and links only with Component heat on, which heats the
+loads too); on the examples and the regulator test boards the result is bit-identical to 0.5.2.
+`heat_seam_problem()` checks the KiPI version (`engine/kipi_version.py`) and the signatures of
+those four functions and of the two `_Heat` methods called; a mismatch is an error that names
+them, before any solve. Tests compare this heat with KiPI's own `heat_sources` with Component
+heat on (the same, less the loads without `load_heat`) and check the series links' heat.
 
 - Copper losses: each triangle's loss at its centroid, on its own layer.
 - Via and plated-hole barrels: their loss shared by the layers the barrel spans.
 - Links (`DcLink`): their loss spread evenly over the link's pads.
 - Regulators: each phase's conversion loss (input − output power), split evenly over pads,
   each pad's share over its copper layers, as a point at the pad centre deposited into the one
-  grid cell that holds it (model.py:348-375; a point just outside the board goes to the
+  grid cell that holds it (model.py:363-390; a point just outside the board goes to the
   nearest inside cell). `regulator_heat` chooses the pads:
-  - `output_pads` (default): KiPI's placement, the phase's output pins (cosim.py:205-214);
+  - `output_pads` (default): KiPI's placement, the phase's output pins (cosim.py:233-242);
   - `part_pads`: every copper pad of the regulator's own part, all nets: the part with its
     input pins (`ph.input.ref`; a `source` has none, so its output's part), which for an
     external-inductor buck (`PI_SOURCE_REF`) is the IC, not the inductor at its output.
@@ -536,7 +553,7 @@ moved to the regulator's GND pad, copper of no solved net.
   layer, 0 on the pad; the nearest centre on a tie). Always given, with no threshold.
 - `BoardTemperature`: the maps, the rows, the grid peak (any layer; shown, never judged) with
   its nearest pad, `ambient_c`, `airflow_m_s`, `h_w_m2k` (KiPI's `h_w_mm2_k()·1e6`), the cell
-  size and count, `iterations`, `settled` (KiPI's rule, cosim.py:276: the last iteration
+  size and count, `iterations`, `settled` (KiPI's rule, cosim.py:308: the last iteration
   changed no cell by more than 5 % of the peak rise; `None` after one iteration), `history`
   (`iteration`, `heat_w`, `t_max_c`, `dt_max_c`), `heat_w` and `heat_by_kind_w`, the load
   drops at the ambient and electro-thermal, `regulator_heat`, `load_heat`, assumptions and
@@ -547,7 +564,7 @@ moved to the regulator's GND pad, copper of no solved net.
 ### Verdict (coordinator's rulings; `coppernicus.temperature`)
 
 Only the user's `max_temp_c` / `max_rise_c` judge, by KiPI's rule (`temp_passed`,
-model.py:114-120), and only the solved-copper rows. `apply_thermal_limits(tree, options)`
+model.py:129-135), and only the solved-copper rows. `apply_thermal_limits(tree, options)`
 re-judges without a solve.
 
 | Board temperature | When |
@@ -613,10 +630,11 @@ junction temperature; transients); what is judged (above).
 ### Known limitations
 
 - **Laminate names.** KiPI recognizes a laminate by a regular expression on its material name
-  (materials.py:33-51); the prepreg patterns need a word boundary (materials.py:47-48), so a
-  prepreg name with a prefix glued to it falls back to FR4 core (0.8 / 0.3 W/m·K in place of
-  prepreg's 0.6 / 0.25). The assumption line names every laminate and what it was taken as.
-  No override is exposed.
+  (materials.py:33-53). From KiPI 1.0.2 a glass style or resin content with letters glued to it
+  (`PP2116`, `1080RC65`) reads as prepreg (materials.py:47-50; before, it fell back to FR4 core);
+  a name no pattern matches still falls back to FR4 core (0.8 / 0.3 W/m·K in place of prepreg's
+  0.6 / 0.25). The assumption line names every laminate and what it was taken as. No override
+  is exposed.
 - **Regulator heat is a point deposit.** Each pad's share of a regulator's loss lands in the
   single grid cell holding the pad centre, with no package model: the temperature there grows
   slowly as the cell shrinks (+5-8 % from the automatic grid down to 0.05-0.1 mm on the test
@@ -641,11 +659,11 @@ and `ProbeImpedance`, `coppernicus ac` in `cli.py`.
 KiPI's entry point is `solve_ac(snap, setup, vrm_name, gnd, progress)` (sweep.py:390-511): its
 third argument names a VRM. The rail is that VRM's output net plus the nets series links join
 to it; the ground is `gnd` plus the nets links join to it (checks.py:53-69). The method is a
-2.5D FEM of rail and ground copper with two faces per sheet (fem.py:1-37); the port matrix is
+2.5D FEM of rail and ground copper with two faces per sheet (fem.py:1-40); the port matrix is
 solved at the field frequencies, PCHIP-interpolated as jω·Z on log f and terminated by the
 parts. VRMs carry no impedance (checks.py:6-7): the result is the **open-loop** impedance.
-The board snapshot carries each dielectric's thickness and εr (core/model/board.py:36-91),
-which the solve reads; where a stackup gives none, `ac.default_er` is used (fem.py:575-581).
+The board snapshot carries each dielectric's thickness and εr (core/model/board.py:38-93),
+which the solve reads; where a stackup gives none, `ac.default_er` is used (fem.py:651-657).
 
 ### Probe → `kipi.ac.model.Probe` (new: `probes:`)
 
@@ -786,7 +804,8 @@ said 0, 1 or 2: it predates exit code 3.)
 
 ### Assumption lines
 
-In order: the AC model; the open loop (with the bandwidth, or naming the source, "no control
+In order: the AC model (with KiPI 1.0.2's microstrip inductance under copper narrower than
+about 2.3 times its distance to the wider copper it faces, `physics.fringe_factor`); the open loop (with the bandwidth, or naming the source, "no control
 loop bandwidth is set for it (ac.bandwidth_hz)", the 50 kHz marked for the plot and that |Z|
 does not depend on it); KiPI's
 `dielectric_summary` (plus the `ac.default_er` sentence where εr was defaulted; a what-if
@@ -912,7 +931,7 @@ covers that case. T9's files are unchanged.
 |---|---|---|---|---|
 | `name` | `name` | — | required | Unique. |
 | `vrm` | `vrm` | — | `""` | A source by its engine name (`terminal_names`: the label, or "label (net)" when shared). Not a source of the project: `EngineError` listing the switchers. Not an `"smps"`: KiPI's message, as `EngineError`. |
-| `topology` | same | — | `"auto"` | auto / buck / boost; else `ProjectError` (KiPI silently takes auto, model.py:316). |
+| `topology` | same | — | `"auto"` | auto / buck / boost; else `ProjectError` (KiPI silently takes auto, model.py:343). |
 | `fsw_hz` | same | Hz | **required**, else the regulator's `Source.fsw_hz` | Coordinator's change to Q1: without its own value the aggressor takes its regulator's (KiCad field `PI_FSW`, or `fsw_hz` in the project file), with the assumption line "Switching frequency {f} from the source {s} (KiCad field PI_FSW \| the project file): the aggressor gives no fsw_hz of its own, which would win."; with neither, `EngineError` naming it. KiPI's 500 kHz (model.py:74) is never used. |
 | `rise_s`, `fall_s` | same | s | **required** | 0-100 % edges; missing at solve: `EngineError` naming them (KiPI's 2 ns never used). Edges as long as a period: KiPI's check, as `EngineError`. |
 | `vin_v`, `duty`, `load_a` | same | V, —, A | `None` | `None`: the voltage of the source feeding the input rail (checks.py:62-72), from the voltages and the entered losses (:114-125), the output rail's loads (:75-81). `duty` in (0, 1). |
@@ -933,7 +952,7 @@ The file may hold a draft (no `fsw_hz`, edges or phases): it loads and is refuse
 | `coss_f` | same | F | `None` → KiPI's 200 pF | Stand-in when empty (parasitics.py:670-674). |
 | `qrr_nc` | `qrr_c` (× 1e-9) | **nC** | `None` → KiPI's 5 nC | `_c` means °C in Coppernicus. 0 is entered (a Schottky or GaN low side) and kept on save (`is not None`). |
 | `rds_on_hs_ohm`, `rds_on_ls_ohm`, `package_l_h` | same | Ω, Ω, H | `None` → 10 mΩ (damping only), 0 | Entered Rds also raise a buck's duty (checks.py:114-120). An assumption line, not a stand-in. |
-| `inductor_axis`, `inductor_shielded` | same | — | `"vertical"`, `true` | Unknown axis: `ProjectError` (KiPI silently vertical, model.py:303-304). |
+| `inductor_axis`, `inductor_shielded` | same | — | `"vertical"`, `true` | Unknown axis: `ProjectError` (KiPI silently vertical, model.py:330-331). |
 
 ### Victim → `kipi.noise.model.Victim` (new: `victims:`)
 
@@ -949,7 +968,7 @@ The file may hold a draft (no `fsw_hz`, edges or phases): it loads and is refuse
 ### NoiseOptions (`noise:`) → `NoiseSettings` (keys omitted at KiPI's default)
 
 `f_max_hz` (`None` = automatic), `max_harmonics` 4000, `dead_time_ns` 20, `segment_mm` 0.5,
-`window_mm` 3.0, `board_model` true, `field_per_decade` 10 (model.py:244-264; a test checks
+`window_mm` 3.0, `board_model` true, `field_per_decade` 10 (model.py:271-291; a test checks
 they match). Not mapped: KiPI's GUI and report state, `victims` (always "all"), the net scan
 (`scan*`, brief Q5) and the picking and highlight of segments and loops (Q6).
 
@@ -996,7 +1015,7 @@ these defaults; `engine.noise.kipi_noise_choices()` reads KiPI's and a test comp
 ### Verdicts (brief Q2-Q4; only the user's margins)
 
 **Margin, in order:** `noise_margin_v`; else the named preset's own (lvds 0.1 V, analog 0.01 V;
-model.py:163, :165); else the JESD8 levels of an entered `logic_v` on KiPI's table
+model.py:181, :183); else the JESD8 levels of an entered `logic_v` on KiPI's table
 (model.py:96-103); else none: ranked, no verdict, no entry. The value is KiPI's own
 `Victim.margin()`, the smaller of the held-high and held-low state margins (0.8 V for 3.3 V
 logic), never `logic_margin()` (0.4 V there). KiPI's 35/65 % rule off its table is never used:
@@ -1034,8 +1053,7 @@ while any KiPI stand-in is in play:
 - per victim: "driver and receiver not both entered: KiPI guessed {d} and {r}"; "inductive
   coupling left out: no capacitor loops (set the switching device's pins and the capacitors)";
   "nothing coupled: {net} has no tracks"; "driver or receiver pins not on the board";
-  "shared-ground coupling left out: its driver or receiver has no pad on {gnd}"; "held {high |
-  low} it sits at {level} V, beyond its {threshold} V threshold: no margin left".
+  "shared-ground coupling left out: its driver or receiver has no pad on {gnd}".
 
 Stand-ins are taken from structured data (`coss_default`, `qrr_default`, `rail_caps`,
 `harmonic_count`, `loop_paths`, an empty `board_note`, T9's `_dielectric`), never from warning
@@ -1047,7 +1065,23 @@ A capacitor between the rails and the ground (KiPI's `rail_caps`) that no phase 
 loop): "{refs} is | are on the rails but in no phase's list: the hot loop does not include it |
 them".
 
-**Otherwise** `fail` if `peak_v > margin_v` (KiPI's rule, result.py:76-82: the largest receiver
+**No margin left** (owner's decision of 2026-11-30): KiPI 1.0.2's margins are signed (#261): a
+held state whose level is already past its threshold has a margin below zero (model.py:131-136),
+and the victim's margin is the smaller of its two states' (model.py:225-228). With the
+terminations the user entered (`preset: custom`) such a victim **fails**, whatever the stand-ins
+(they change the noise, not the level): "held high it sits at {level} V, under its {threshold} V
+threshold: no margin left, so it fails with no noise at all (the terminations entered; peak {p}
+mV at {receiver}, mostly {mechanism})". On a named preset it is **not judged**: "…: no margin
+left on the {preset} preset's terminations, which may not be this line's (enter its own as a
+custom victim to judge it)". Neither has a ratio (`ratio` null, never KiPI's infinite one), and
+KiPI's own victim verdict is left out of its progress lines and warnings ("… % of its margin,
+PASS", "no margin, so the victim fails" reads "no margin left"); every output gives the margin
+as "none left: past its threshold", never a negative ratio or percentage (`margin_mv` in the
+JSON keeps its sign). On KiPI's JESD8 table only the `parallel` preset is past its threshold,
+at 2.5 V (−33 mV) and 5 V (−167 mV). A margin set by hand or by the preset (lvds, analog) puts
+the threshold that far from the level (model.py:254-256), so it is never past.
+
+**Otherwise** `fail` if `peak_v > margin_v` (KiPI's rule, result.py:83-91: the largest receiver
 |v| over a period, held high or low), else `pass`. Entry: `{"item": victim, "net", "limit":
 "noise_margin_v (V)" | "preset {p} margin (V)" | "logic_v JESD8 margin (V)" | "logic_v margin
 (V)" (off the table), "reason"}` (plus
@@ -1069,8 +1103,10 @@ loop); the capacitors (modelled, and those without a model at their board value 
 5 mΩ, 0.5 nH, 10 µF fallback); the board model (rails, ground, unknowns, field solves) or why it
 is off; DC bias when a modelled part has a rating; KiPI's dielectric summary with its 3.5
 solder-mask εr; the victims' cross-sections and mechanisms; per victim its type, terminations
-and ends (entered or guessed), and its margin and source, or that its off-table `logic_v` gives
-no margin ("not judged"), or "no noise margin set: ranked, not judged"; per inductor its shield and axis; the near field and radiated estimate (an indicator,
+and ends (entered or guessed), and its margin and source (an undriven line: at the family's VOH
+and VOL; a line already past its threshold: no margin left, and whether it fails or is not
+judged), or that its off-table `logic_v` gives no margin ("not judged"), or "no noise margin
+set: ranked, not judged"; per inductor its shield and axis; the near field and radiated estimate (an indicator,
 never judged); the via plating and what-if thickness, as in DC; the copper temperature when
 ≠ 20 °C; per ripple where it is measured, the 20 MHz single pole and "never judged here".
 
@@ -1155,12 +1191,14 @@ LOAD, 1.697 mV without; KiPI's test_probe_ripple.py:48 allows 2 %). Every tolera
 
 ### Known limitations
 
-- **KiPI's false pass of a line already past its threshold** (owner's call: recorded here, not
-  reported upstream). KiPI's `LogicState.margin_v` is |level − threshold| (model.py:131-133), so
-  a state whose idle level is already beyond its threshold keeps a positive margin, and KiPI
-  only warns (victims.py:155-157): "hiz" on 3.3 V logic sits at 1.65 V held high, under VIH
-  2.0 V, with a 0.35 V margin, and passes any small noise; "parallel" at 2.5 V and 5 V likewise.
-  Coppernicus never judges such a line (a stand-in, above).
+- **A line already past its threshold.** Up to KiPI 1.0.1 its margin was |level − threshold|,
+  positive, so it could pass; Coppernicus 0.5.2 never judged it (a stand-in). From KiPI 1.0.2
+  (#261) the margin is signed and KiPI warns (victims.py:155-159); Coppernicus judges it as
+  above. A preset's terminations are KiPI's typical values, not the line's, hence not judged.
+- **An undriven (`hiz`) victim** is taken at the logic family's VOH and VOL, where its last
+  driver left it (KiPI 1.0.2, model.py:165-168, 244-248; before, at the driver's divider,
+  1.65 V held high on 3.3 V logic, under VIH, so not judged): with a JESD8 `logic_v` it is now
+  judged, 0.4 V margin at 3.3 V (held high 2.4 V over VIH 2.0 V, held low 0.4 V under VIL 0.8 V).
 - `dc_result` is `None`: capacitors are derated at the rails' nominal voltages, diode links take
   KiPI's estimate from the loads beyond them.
 - KiPI's net scan, the picking of ends and phase pins, and the highlight of segments and loops
@@ -1523,7 +1561,7 @@ until it is checked on a real board.
 |------|---------------------------------------|----------|
 | `thermal` | the board temperature's heat model (`BoardThermalModel`, model.py:282), marked on the calling thread around its construction in `engine/thermal.py` | none (symmetric positive definite) |
 | `dc` | every other real factorization (outside the heat model's marker): the DC copper's direct solves (`SpdSolver`, spd.py:117, with SuperLU up to 200,000 unknowns) and, at any size, its fallback after a CG that did not converge (spd.py:163) | none (symmetric positive definite) |
-| `ac` | every complex factorization: the AC field solves, one per field frequency (field.py, fem.py:648), and so the noise and tolerance solves; process-wide, since KiPI solves the frequencies in its own threads | partial, threshold 0.1 (KiPI: SciPy's 1.0): the systems are indefinite |
+| `ac` | every complex factorization: the AC field solves, one per field frequency (field.py, fem.py:724), and so the noise and tolerance solves; process-wide, since KiPI solves the frequencies in its own threads | partial, threshold 0.1 (KiPI: SciPy's 1.0): the systems are indefinite |
 
 Each factorization is checked as KiPI checks those it does not trust: a real one by its backward
 error for a right-hand side of ones against KiPI's `CHECK_TOL` (1e-12), a complex one by its
@@ -1583,7 +1621,8 @@ count reads (field.py `threads`). DC: on the rails of a 100 mm synthetic board (
 169,000 unknowns) the factors halve, the factorization takes 0.28 → 0.20 s and 0.58 → 0.42 s,
 each solve half the time.
 
-The seam: KiPI's private functions are replaced process-wide, once, only on KiPI 1.0.1 with
+The seam: KiPI's private functions are replaced process-wide, once, only on the KiPI they were
+written for (`engine/kipi_version.py`, 1.0.2) with
 those functions of the expected signature (otherwise a warning, once, and KiPI's path); a later
 `enable()` checks by identity that the installed functions are still ours. A part that is off
 hands its factorizations to KiPI's own function. `uninstall()` puts KiPI's back.
@@ -1652,10 +1691,10 @@ board is the same to the last bit.
   KiPI's own functions (read when `coppernicus.engine` is imported).
 - Proof: the snapshot's pickled bytes and a deep comparison of every field (floats to the bit) are
   identical with and without it, on the repository's example boards and on KiPI's reader test
-  boards (`tests/boards/kipi_features*.kicad_pcb`, copied from KiPI 1.0.1's tests). Where many vias
+  boards (`tests/boards/kipi_features*.kicad_pcb`, copied from KiPI 1.0.1's tests, unchanged in 1.0.2). Where many vias
   are set to remove unused layers over large zone fills, the conversion it skips is most of KiPI's
   trim time. The drift guard,
   `tests/test_fast_trim.py`, also adds vias and pads set to remove unused layers all over KiPI's
   board's zone fills, with three seeds.
-- The seam: installed only on KiPI 1.0.1 with the two functions of the expected signatures
+- The seam: installed only on the KiPI it was written for (`engine/kipi_version.py`, 1.0.2) with the two functions of the expected signatures
   (otherwise a warning, once, and KiPI's own); `fast_trim.uninstall()` puts KiPI's back.

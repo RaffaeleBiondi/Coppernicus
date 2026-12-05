@@ -633,7 +633,7 @@ def _victim(board: Board, c: _Context, v: Victim, kv: KipiVictim, vr, common: Li
         rcv = ground_pads(board.snapshot, r.ref, c.gnd) if r else []
         if not drv or not rcv:
             own.append(f"shared-ground coupling left out: its driver or receiver has no pad on {c.gnd}")
-    # KiPI's margins are signed (#261, kipi/noise/model.py:131-153): a held state whose level is
+    # KiPI's margins are signed (#261, kipi/noise/model.py:131-152): a held state whose level is
     # already past its threshold has a margin of zero or less, and so has the victim
     # (coupled_noise.victim_verdict: a custom victim fails, a preset's is not judged).
     states = []

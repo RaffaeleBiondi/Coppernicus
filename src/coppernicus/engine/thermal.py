@@ -220,7 +220,7 @@ class _Run:
 
 def _electrothermal(snap, setup, ts: ThermalSettings, progress, regulator_heat: str,
                     shares: Optional[Dict[str, float]] = None) -> _Run:
-    """KiPI's ``solve_electrothermal`` loop (cosim.py:262-313), copied: the same model, tree
+    """KiPI's ``solve_electrothermal`` loop (cosim.py:262-312), copied: the same model, tree
     solve, heat and temperature solve, in the same order. It differs only in the heat
     (:func:`_heat`: the links and regulators whatever ``load_heat``, the regulator heat of
     ``part_pads``), in keeping iteration 1's load drops, and in leaving the settling warning to
@@ -557,7 +557,7 @@ class ThermalSize:
 
 
 def thermal_size(board: Board, options: ThermalOptions) -> ThermalSize:
-    """The grid KiPI's ``BoardThermalModel`` will build (kipi/dc/thermal/model.py:194-203, the
+    """The grid KiPI's ``BoardThermalModel`` will build (kipi/dc/thermal/model.py:209-218, the
     board shape of ``board_geometry``), without building it."""
     geom = board_geometry(board.snapshot)
     minx, miny, maxx, maxy = geom.bounds

@@ -587,7 +587,7 @@ def _board_with(stackup) -> Board:
 
 
 def test_an_unrecognized_laminate_is_named_and_kipis_thermal_tab_advice_is_not_shown():
-    """A laminate name KiPI's patterns miss (materials.py:35-53) falls back to FR4 core, and
+    """A laminate name KiPI's patterns miss (materials.py:33-53) falls back to FR4 core, and
     the assumptions say so."""
     stackup = two_layer_stackup()
     stackup.dielectrics[0].material = "Mystery laminate"

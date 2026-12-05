@@ -20,7 +20,7 @@ flowchart LR
 ```
 
 **Engine.** The DC solver is [KiPI](https://github.com/drewsum/KiPI)'s engine, pinned to its
-v1.0.1 commit. Coppernicus only talks to it through `coppernicus.engine`, the one package that
+v1.0.2 commit. Coppernicus only talks to it through `coppernicus.engine`, the one package that
 imports KiPI. A different engine can be put in by rewriting that package alone.
 
 **Stack:** Python 3.12 · PySide6 (Qt) · pyvista/VTK for the board view · NumPy, SciPy, Shapely ·

@@ -34,7 +34,7 @@ def past_text(v: VictimResult) -> str:
 
 def no_margin(v: VictimResult) -> bool:
     """A margin that is zero or less: a held state already past its threshold (KiPI 1.0.2's
-    signed margin, kipi/noise/model.py:131-153), which no noise is needed to cross."""
+    signed margin, kipi/noise/model.py:131-152), which no noise is needed to cross."""
     return v.margin_v is not None and v.margin_v <= 0
 
 

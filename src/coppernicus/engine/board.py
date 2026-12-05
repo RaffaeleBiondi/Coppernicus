@@ -84,7 +84,7 @@ class _Collect(logging.Handler):
 
 # An ODB++ copper layer thinner than this comes with a warning (mm; about a quarter ounce):
 # KiPI 1.0.2 reads a .copper_weight above 5 as micrometres (EasyEDA Pro writes them there,
-# kipi/sources/odbpp/reader.py:210-231), so a layer of 6 to 9 oz written in ounces comes in at
+# kipi/sources/odbpp/reader.py:208-232), so a layer of 6 to 9 oz written in ounces comes in at
 # 6 to 9 µm.
 ODB_THIN_COPPER_MM = 0.009
 ODB_FORMATS = ("odbpp", "easyeda-odb")          # KiPI's source_format of an ODB++ job

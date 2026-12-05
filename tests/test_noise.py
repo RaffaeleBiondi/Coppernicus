@@ -31,7 +31,7 @@ def test_the_coupled_noise_board_is_kipis_buck_with_three_victims():
 
 def test_the_board_matches_kipis_validation_snapshot():
     """Counts and coordinates read from KiPI's examples/validation/coupled_noise/
-    coupled_noise.kipi.json.gz (v1.0.1)."""
+    coupled_noise.kipi.json.gz (v1.0.1, the same in v1.0.2)."""
     from coppernicus.engine.synthetic import coupled_noise_board
     snap = coupled_noise_board()
     assert (len(snap.pads), len(snap.vias), len(snap.tracks), len(snap.zones), len(snap.footprints)) == \
