@@ -307,6 +307,36 @@ def test_t_r_swing_and_rule_d_per_corner(solved):
     assert corners["max"]["reused"] is False and corners["typ"]["reused"] and corners["min"]["reused"]
     assert ch["stimulus"]["t_r_s"] == pytest.approx(file_ramp_t_r(model, "max"), rel=EXACT)
     assert any("shortest edge" in a and "reused" in a for a in doc["assumptions"])
+    assert not any("[Ramp] dV/dt" in w and " is NA " in w for w in doc["warnings"])   # fix M1: none NA
+
+
+RAMP_F_LINE = "dV/dt_f   1.285502/229.641p       1.054183/345.161p       1.492541/158.763p"
+
+
+def test_a_ramp_edge_na_at_a_corner_is_warned_naming_the_corner_and_the_edge(tmp_path, monkeypatch):
+    """Step E fix M1 (review I M1): the synthetic file with SYN_LVC33_DRV12's [Ramp] dV/dt_f NA in its
+    min and max columns (a copy in a temporary library of its own; the .pkg beside it): the solve warns
+    once per corner, naming the corner and the edge; typ, whose column is there, is not named."""
+    src = tmp_path / "src"
+    src.mkdir()
+    text = IBS_SRC.read_bytes().decode("ascii")
+    assert text.count(RAMP_F_LINE) == 1
+    (src / IBS_SRC.name).write_bytes(text.replace(RAMP_F_LINE, "dV/dt_f   1.285502/229.641p       NA  NA")
+                                     .encode("ascii"))
+    (src / PKG_SRC.name).write_bytes(PKG_SRC.read_bytes())
+    monkeypatch.setenv(ENV_LIBRARY, str(tmp_path / "library"))
+    service_ibis.import_ibis(src / IBS_SRC.name)
+    path = write_project(tmp_path / "p", [io_channel(corners=["typ", "min", "max"])],
+                         [model_entry(sha=sha256(src / IBS_SRC.name))])
+    doc = solve(path)
+    (ch,) = doc["channels"]
+    assert ch["verdict"] != "error", ch.get("error")
+    said = [w for w in doc["warnings"] if "[Ramp] dV/dt_f is NA" in w]
+    assert len(said) == 2, said
+    for corner in ("min", "max"):
+        assert sum(f"at the {corner} corner" in w for w in said) == 1, (corner, said)
+    assert not any("at the typ corner" in w for w in said)
+    assert all(f"driver U1.{PAD}" in w and "V-T tables are not consulted" in w for w in said)
 
 
 def test_thresholds_and_overshoot_cite_the_file(solved):

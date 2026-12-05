@@ -2159,6 +2159,27 @@ def _ibis_ramp_0_100_s(model, corner: str) -> Tuple[float, str]:
     return t_r, f"{corner}: t_r = {t_r:.6g} s, the shorter 20-80 % time of [Ramp] ({dt:.6g} s, {where}) / 0.6"
 
 
+def _ibis_ramp_na_warnings(model, corner: str, who: str) -> List[str]:
+    """Step E fix M1 (review I M1): each [Ramp] edge that is NA (or not a positive time) at ``corner``,
+    said, never silent: :func:`_ibis_ramp_0_100_s` then takes the other edge's [Ramp] alone, and that
+    edge's V-T tables are not consulted (both NA: the full-swing V-T tables). ``who`` names the driver."""
+    if model.ramp is None:
+        return []                          # no [Ramp] at all: the t_r note names the V-T tables used
+    missing = [e for e in ("r", "f")
+               if (v := getattr(getattr(model.ramp, f"dv_dt_{e}"), corner)) is None or not v.dt_s > 0]
+    if not missing:
+        return []
+    if len(missing) == 2:
+        return [f"{who}: [Ramp] dV/dt_r and dV/dt_f are both NA at the {corner} corner: t_r there comes from "
+                "the full-swing V-T tables (solve.ibis_rise_0_100_s)"]
+    (e,) = missing
+    other = "f" if e == "r" else "r"
+    return [f"{who}: [Ramp] dV/dt_{e} is NA at the {corner} corner: t_r there is the [Ramp] "
+            f"dV/dt_{other} edge alone; the dV/dt_{e} edge's V-T tables are not consulted, so a faster "
+            f"dV/dt_{e} edge would not set t_r (the extraction's short rule, the merge decisions, the start "
+            "step and the corner order read it)"]
+
+
 def _ibis_end_warnings(built: Dict[str, Any], ends: Dict[str, Dict[str, _IbisEnd]]) -> Tuple[List[str], set]:
     """The ends' warnings once each (notes: one entry per distinct message per channel): each pin's
     assembly warnings and its element's (the builder's ``NAME (KIND): words``) over every corner, the ends
@@ -2257,8 +2278,11 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
         ends[c] = {**({d.pin: end(d.pin, d.model, d.buffer, c, "driver")} if d.model else {}),
                    **{x.pin: end(x.pin, x.model, x.buffer, c, "receiver") for x in ch.receivers if x.model}}
     stims, t_r_c, notes = {}, {}, {}
+    ramp_warn: List[str] = []              # Step E fix M1
     for c in corners:
         if d.model:
+            ramp_warn += _ibis_ramp_na_warnings(ends[c][d.pin].assembled.model, c,
+                                                f"si model {d.model}, driver {d.pin}")
             try:
                 edge, notes[c] = _ibis_ramp_0_100_s(ends[c][d.pin].assembled.model, c)
             except ValueError as e:
@@ -2411,7 +2435,7 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
          *(a for c in order for a in stims[c].assumptions), *(a for c in order for a in built[c].assumptions),
          *loss_notes, *th_notes,
          *(a for c in corners for e in ends[c].values() for a in e.assembled.assumptions)]))
-    warnings += [w for f in files.values() for w in f.warnings] + end_warn
+    warnings += [w for f in files.values() for w in f.warnings] + end_warn + ramp_warn
     reach = so.arrival_delays(circuit, built[first].probes[d.pin])
     warnings += [f"probe {pin}: not reached from the driver's pad through the circuit's elements: its "
                  "windows start at the stimulus' edge times" for pin, node in built[first].probes.items()
