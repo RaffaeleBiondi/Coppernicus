@@ -286,6 +286,61 @@ class PairModes:
 
 
 @dataclass(frozen=True, eq=False)
+class LineExtrapolation:
+    """The first signal conductor's own line constants (an SI cut's line), extrapolated with the line's own
+    measured orders (the line-scoped estimate, sectmerge (b)): its self capacitance ``c_self`` = C[0, 0]
+    (the other conductors at 0 V) and its vacuum capacitance with the other conductors carrying no charge
+    ``c0_free`` = 1 / (C0⁻¹)[0, 0] (the Schur complement; L[0, 0] = μ0ε0 / c0_free), each by
+    :func:`richardson` on its own three levels, so that the convergence of other conductors' elements does
+    not set the order applied to the line's. Z = √(μ0ε0 / (c_self · c0_free)), delay = √(μ0ε0 · c_self /
+    c0_free) (L[0, 0] and C[0, 0], as the matrices' line terms); εeff = c_self / C0[0, 0], C0[0, 0] too by
+    its own order (in one dielectric C = εr·C0 on every level, so εeff = εr). Its estimate follows the
+    matrix rules on the first two scalars (εeff is not judged): the
+    discretisation part (correction, or the level floor when the order is not trusted), the box ×2 change
+    and its tail (the second doubling when the extraction made one), reliable on the same conditions.
+    One signal conductor: the same numbers as the matrices'."""
+    z_ohm: float
+    delay_s_per_m: float
+    eps_eff: float
+    c_extrapolation: Extrapolation
+    c0_extrapolation: Extrapolation
+    discretisation_error_pct: float
+    truncation_error_pct: float
+    box_delta_pct: float
+    error_estimate_pct: float
+    estimate_reliable: bool
+    weak_reference: bool
+
+
+def _line_scalars(c: np.ndarray, c0: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """[[C[0, 0]]] and [[1 / (C0⁻¹)[0, 0]]] (C0's Schur complement onto the line; C0[0, 0] itself for one
+    conductor, exactly)."""
+    c, c0 = np.asarray(c, dtype=float), np.asarray(c0, dtype=float)
+    if c0.shape[0] == 1:
+        return c[:1, :1].copy(), c0[:1, :1].copy()
+    rest = np.linalg.solve(c0[1:, 1:], c0[1:, :1])
+    return c[:1, :1].copy(), np.array([[c0[0, 0] - (c0[:1, 1:] @ rest)[0, 0]]])
+
+
+def _line_box(base: CrossSectionResult, box_res: CrossSectionResult,
+              box_res_2: Optional[CrossSectionResult]) -> Tuple[float, float, bool]:
+    """The line's box ×2 change ½(δc + δc0) and its truncation (and whether weak), by the matrix rules."""
+    a1, b1 = _line_scalars(base.c_f_per_m, base.c0_f_per_m)
+    a2, b2 = _line_scalars(box_res.c_f_per_m, box_res.c0_f_per_m)
+    delta = 50.0 * (_relative_change(a2 - a1, a1, "C") + _relative_change(b2 - b1, b1, "C0"))
+    if box_res_2 is None:
+        return delta, delta / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY), False
+    a3, b3 = _line_scalars(box_res_2.c_f_per_m, box_res_2.c0_f_per_m)
+    delta_2 = 50.0 * (_relative_change(a3 - a2, a2, "C") + _relative_change(b3 - b2, b2, "C0"))
+    ratio = delta_2 / delta if delta > 0.0 else math.inf
+    resolved = delta + delta_2 > TRUNCATION_RESOLVED_PCT
+    weak = resolved and ratio >= WEAK_REFERENCE_DECAY_RATIO
+    if not resolved:
+        return delta, delta + delta_2 / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY), False
+    return delta, delta + (delta_2 if weak else delta_2 / (1.0 - ratio)), weak
+
+
+@dataclass(frozen=True, eq=False)
 class Extraction:
     """A cross-section extracted with error control. Matrices (SI per metre, signal conductors in
     ``names`` order) are the extrapolated ones; ``l_h_per_m`` = μ0ε0·C0⁻¹ of them. ``z0_ohm`` /
@@ -327,6 +382,7 @@ class Extraction:
     timing_s: Dict[str, float]
     assumptions: Tuple[str, ...]
     warnings: Tuple[str, ...]
+    line: Optional[LineExtrapolation] = None
 
 
 # ---- Richardson -------------------------------------------------------------------------------------------
@@ -842,6 +898,26 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
                                f"{disc:.3g} %): Z = √(L_mode/C_mode), Zdiff = 2·Z_odd, Zcommon = Z_even/2")
     else:
         assumptions.append(f"{len(names)} signal conductors: no scalar impedance (use the matrices)")
+    line = None
+    if names and names[0] not in no_ref:
+        a_ext, a_info = richardson([_line_scalars(r.c_f_per_m, r.c0_f_per_m)[0] for r in levels],
+                                   declared_order=control.declared_order)
+        b_ext, b_info = richardson([_line_scalars(r.c_f_per_m, r.c0_f_per_m)[1] for r in levels],
+                                   declared_order=control.declared_order)
+        d_ext = b_ext if len(names) == 1 else richardson(
+            [np.asarray(r.c0_f_per_m, dtype=float)[:1, :1].copy() for r in levels],
+            declared_order=control.declared_order)[0]
+        if barely:
+            a_info, b_info = replace(a_info, reliable=False), replace(b_info, reliable=False)
+        l_disc = discretisation_error_pct(a_info, b_info)
+        l_delta, l_trunc, l_weak = _line_box(base, box_res, box_res_2)
+        l_ell = mu_0 * epsilon_0 * np.linalg.inv(b_ext)
+        line = LineExtrapolation(
+            z_ohm=math.sqrt(l_ell[0, 0] / a_ext[0, 0]), delay_s_per_m=math.sqrt(l_ell[0, 0] * a_ext[0, 0]),
+            eps_eff=float(a_ext[0, 0] / d_ext[0, 0]), c_extrapolation=a_info, c0_extrapolation=b_info,
+            discretisation_error_pct=l_disc, truncation_error_pct=l_trunc, box_delta_pct=l_delta,
+            error_estimate_pct=l_disc + l_trunc, estimate_reliable=a_info.reliable and b_info.reliable
+            and not l_weak and not no_ref, weak_reference=l_weak)
     t_end = time.perf_counter()
     return Extraction(
         names=names, nets=finest.nets,
@@ -853,4 +929,4 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
         c_extrapolation=c_info, c0_extrapolation=c0_info, domain=domain, no_reference=no_ref,
         levels=levels, box_check=box_res, box_check_2=box_res_2,
         timing_s={"levels_s": t_levels - t0, "box_check_s": t_box - t_box0, "total_s": t_end - t0},
-        assumptions=tuple(assumptions), warnings=tuple(warnings))
+        assumptions=tuple(assumptions), warnings=tuple(warnings), line=line)

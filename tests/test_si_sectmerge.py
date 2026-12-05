@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 
 import pytest
+from scipy.constants import epsilon_0, mu_0
 
 from coppernicus.engine import synthetic as syn
 from coppernicus.engine.si import extract as X
@@ -289,3 +290,87 @@ def test_material_ranges_at_2h_match_the_full_level(tmp_path, monkeypatch):
                     for f in ("alpha_d_low_end_np_per_m", "alpha_d_high_end_np_per_m"):
                         assert 100 * abs(getattr(x, f) - getattr(y, f)) / x.alpha_d_np_per_m <= 0.005, (k, f)
     assert {V.Z0_DELAY, V.LOSS} <= kinds
+
+
+# ---- (b) the line-scoped estimate ------------------------------------------------------------------------
+
+
+def _xsa():
+    import test_si_xsection_accuracy as xa
+    return xa
+
+
+def _line_ref(z_even: float, z_odd: float, eps_even: float, eps_odd: float):
+    """The line's own Z and delay of a symmetric pair from its modes: C[0, 0] = (C_e + C_o) / 2 and
+    L[0, 0] = (L_e + L_o) / 2, with C_m = √εm / (c·Z_m) and L_m = Z_m·√εm / c."""
+    c = 1.0 / math.sqrt(mu_0 * epsilon_0)
+    ce, co = math.sqrt(eps_even) / (c * z_even), math.sqrt(eps_odd) / (c * z_odd)
+    le, lo = z_even * math.sqrt(eps_even) / c, z_odd * math.sqrt(eps_odd) / c
+    c00, l00 = 0.5 * (ce + co), 0.5 * (le + lo)
+    return math.sqrt(l00 / c00), math.sqrt(l00 * c00)
+
+
+def test_one_conductor_the_line_scoped_result_is_the_matrices_bit_for_bit():
+    """Task 0.3's single-line references (Cohn stripline, Hammerstad-Jensen microstrip): no result moves."""
+    xa = _xsa()
+    for sec in [xa._cohn_single(w) for w in xa.COHN_SINGLE] + [xa._open_microstrip((("S", -0.15, 0.15),))]:
+        ex = xa._extract(sec)
+        assert ex.line is not None
+        assert ex.line.z_ohm == ex.z0_ohm and ex.line.eps_eff == ex.eps_eff
+        assert ex.line.error_estimate_pct == ex.error_estimate_pct
+        assert ex.line.estimate_reliable == ex.estimate_reliable
+
+
+@pytest.mark.parametrize("kind,s,gate", [("cohn", 0.1, 0.0015), ("cohn", 0.2, 0.0015), ("cohn", 0.4, 0.0015),
+                                         ("kj", 0.15, 0.006), ("kj", 0.3, 0.006), ("kj", 0.6, 0.006)])
+def test_the_line_of_a_coupled_pair_against_its_modes_reference(kind, s, gate):
+    """Task 0.3's coupled references (Cohn coupled stripline, Kirschning-Jansen coupled microstrip): the
+    line's own Z and delay (its neighbour present) from the reference modes, within the modes' own gates;
+    on the Cohn pairs (exact) the line-scoped estimate is at least half the true error, as Task 0.3's
+    estimate gate asks of the matrices."""
+    xa = _xsa()
+    if kind == "cohn":
+        ex = xa._extract(xa._cohn_pair(s))
+        ref = xa.cf.cohn_coupled_stripline(0.2, s, xa.STRIPLINE_B_MM, xa.STRIPLINE_ER)
+    else:
+        w = 0.3
+        ex = xa._extract(xa._open_microstrip((("P", -s / 2 - w, -s / 2), ("N", s / 2, s / 2 + w))))
+        ref = xa.cf.kirschning_jansen_coupled_microstrip(w, s, xa.MICROSTRIP_H_MM, xa.MICROSTRIP_ER)
+    z_ref, d_ref = _line_ref(ref.z_even_ohm, ref.z_odd_ohm, ref.eps_eff_even, ref.eps_eff_odd)
+    e_z, e_d = abs(ex.line.z_ohm / z_ref - 1.0), abs(ex.line.delay_s_per_m / d_ref - 1.0)
+    print(f"{kind} s {s}: line Z {ex.line.z_ohm:.4f} vs {z_ref:.4f} ({100 * e_z:.4f} %), delay "
+          f"{100 * e_d:.4f} %, line estimate {ex.line.error_estimate_pct:.4f} % (matrix "
+          f"{ex.error_estimate_pct:.4f} %), orders {ex.line.c_extrapolation.order:.3f}/"
+          f"{ex.line.c0_extrapolation.order:.3f}")
+    assert e_z <= gate and e_d <= gate
+    if kind == "cohn":
+        assert ex.line.error_estimate_pct >= 0.5 * 100 * max(e_z, e_d)
+
+
+def test_homogeneous_pair_the_line_eps_eff_is_the_dielectric_s():
+    """Task 0.3's homogeneous identity, line-scoped: in one dielectric C = εr·C0 on every mesh, so C[0, 0]
+    and C0[0, 0] converge with one order and the line's εeff is εr after the extrapolation."""
+    xa = _xsa()
+    ex = xa._extract(xa._cohn_pair(0.2))
+    assert abs(ex.line.eps_eff / xa.STRIPLINE_ER - 1.0) <= 1e-9
+
+
+def test_the_cut_extraction_takes_the_line_scoped_values_and_keeps_the_matrix_estimate(tmp_path, monkeypatch):
+    """extract._LINE_SCOPED: a cut with a neighbour gets the line's own Z, delay and estimate; the matrices'
+    estimate stays as information; one conductor: the same numbers with the flag off (bit for bit)."""
+    for make, window, many in ((syn.microstrip_board, None, False), (syn.neighbour_board, 0.7, True)):
+        cut = next(s.cut for s in _channel(make(), X.ExtractionCache(tmp_path / make.__name__),
+                                           window_mm=window).segments
+                   if s.cut is not None and (len(s.extraction.names) > 1) == many)
+        on, _ = X._cut_result(cut, X.ExtractorSettings(), X.cache_key(cut))
+        monkeypatch.setattr(X, "_LINE_SCOPED", False)
+        off, _ = X._cut_result(cut, X.ExtractorSettings(), X.cache_key(cut))
+        monkeypatch.setattr(X, "_LINE_SCOPED", True)
+        if not many:
+            assert (on.z_line_ohm, on.delay_s_per_m, on.estimate_pct) == (off.z_line_ohm, off.delay_s_per_m,
+                                                                          off.estimate_pct)
+            continue
+        assert on.matrix_estimate_pct == off.estimate_pct and off.matrix_estimate_pct is None
+        assert abs(on.z_line_ohm / off.z_line_ohm - 1.0) * 100 <= on.estimate_pct + off.estimate_pct
+        back = X.CutExtraction.from_json(on.to_json())
+        assert back.matrix_estimate_pct == on.matrix_estimate_pct

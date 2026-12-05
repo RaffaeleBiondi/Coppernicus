@@ -180,7 +180,11 @@ from coppernicus.engine.si.xsection_accuracy import extract as extract_section
 from coppernicus.engine.solve import Cancelled
 
 #: Bumped whenever this module's results change for the same inputs (it is in every cache key).
-EXTRACTOR_VERSION = "si-extract-3"
+#: si-extract-4 (Task sectmerge): the line's Z, delay, εeff and estimate are line-scoped
+#: (:data:`_LINE_SCOPED`), the stored extraction gains ``matrix_estimate_pct`` /
+#: ``matrix_estimate_reliable``, and a cut the mesher refuses is solved once more on the 1 nm grid; new
+#: entry kinds "d_rel" and "2h".
+EXTRACTOR_VERSION = "si-extract-4"
 #: The near-end coupling below which copper beyond the window is negligible (spec A9).
 DEFAULT_KB_LIMIT = 1e-3
 #: The window grows by doubling up to this factor × its default (the cap: no wider window is walked).
@@ -203,6 +207,12 @@ PROBE_REFINEMENT = 0.25
 #: (every probe of a growth round solved, no pruning, merging or held far copper), kept for the
 #: equivalence gates (tests/test_si_sectmerge.py). Not an option.
 _SECTMERGE = True
+#: The line-scoped estimate (internal, Task sectmerge (b)): a cut's line Z, delay, εeff and estimate from
+#: the line's own extrapolation (:class:`~coppernicus.engine.si.xsection_accuracy.LineExtrapolation`: the
+#: line's own measured orders, so that other conductors' convergence does not set the order applied to the
+#: line's); False: from the matrices, as before (kept for the equivalence gates). One conductor: the same
+#: numbers either way. The matrices' own estimate stays in ``matrix_estimate_pct`` (information, not judged).
+_LINE_SCOPED = True
 #: The relevance threshold (%, section merging): the spread of the line's Z and delay between the two
 #: extremes of copper beyond a lateral distance d from its edge (every copper layer of the cut filled with
 #: 0 V copper beyond d: the most capacitance; every plane cut at d: the least). Capacitance is monotone in
@@ -847,6 +857,8 @@ class CutExtraction:
     warnings: Tuple[str, ...]
     skin: Optional[SkinFactor] = None
     skin_reason: Optional[str] = None
+    matrix_estimate_pct: Optional[float] = None
+    matrix_estimate_reliable: Optional[bool] = None
     from_cache: bool = False
 
     @property
@@ -914,6 +926,11 @@ class CutExtraction:
             raise KeyError("skin_reason")
         d.setdefault("skin_reason", None)
         _expect(d["skin_reason"] is None or isinstance(d["skin_reason"], str), "skin_reason")
+        d.setdefault("matrix_estimate_pct", None)
+        d.setdefault("matrix_estimate_reliable", None)
+        _expect(d["matrix_estimate_pct"] is None or _real(d["matrix_estimate_pct"]), "matrix_estimate_pct")
+        _expect(d["matrix_estimate_reliable"] is None or isinstance(d["matrix_estimate_reliable"], bool),
+                "matrix_estimate_reliable")
         d["skin"] = None if d["skin"] is None else SkinFactor.from_json(d["skin"])
         return cls(**d, from_cache=from_cache)
 
@@ -972,7 +989,10 @@ def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExt
     c, c0 = np.asarray(ex.c_f_per_m), np.asarray(ex.c0_f_per_m)
     no_ref = LINE in ex.no_reference
     z_line = delay = eps_line = None
-    if not no_ref:
+    line = ex.line if (_LINE_SCOPED and not no_ref and ex.names and ex.names[0] == LINE) else None
+    if line is not None:                # the line's own orders (sectmerge (b)); one conductor: the same
+        z_line, delay, eps_line = line.z_ohm, line.delay_s_per_m, line.eps_eff
+    elif not no_ref:
         z_line, delay, eps_line = _line_terms(c, c0)
     kb = [(n, _kb(c, c0, j)) for j, n in enumerate(ex.names) if j > 0]
     refs = list(finest.reference_names)
@@ -1003,11 +1023,18 @@ def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExt
         c_f_per_m=ex.c_f_per_m, c0_f_per_m=ex.c0_f_per_m, l_h_per_m=ex.l_h_per_m,
         c_tand_f_per_m=ex.c_tand_f_per_m, z_line_ohm=z_line, delay_s_per_m=delay, eps_eff_line=eps_line,
         z0_ohm=ex.z0_ohm, pair=ex.pair, kb=tuple(kb), held=built.held, floating=built.floating,
-        estimate_pct=float(ex.error_estimate_pct), estimate_reliable=bool(ex.estimate_reliable),
-        discretisation_error_pct=float(ex.discretisation_error_pct),
-        truncation_error_pct=float(ex.truncation_error_pct), target_error_pct=float(ex.target_error_pct),
-        within_target=bool(ex.within_target), no_reference=no_ref,
-        weak_reference=bool(ex.domain.weak_reference),
+        estimate_pct=float(ex.error_estimate_pct if line is None else line.error_estimate_pct),
+        estimate_reliable=bool(ex.estimate_reliable if line is None else line.estimate_reliable),
+        discretisation_error_pct=float(ex.discretisation_error_pct if line is None
+                                       else line.discretisation_error_pct),
+        truncation_error_pct=float(ex.truncation_error_pct if line is None else line.truncation_error_pct),
+        target_error_pct=float(ex.target_error_pct),
+        within_target=bool(ex.within_target if line is None else
+                           line.estimate_reliable and line.error_estimate_pct <= ex.target_error_pct),
+        no_reference=no_ref,
+        weak_reference=bool(ex.domain.weak_reference if line is None else line.weak_reference),
+        matrix_estimate_pct=None if line is None else float(ex.error_estimate_pct),
+        matrix_estimate_reliable=None if line is None else bool(ex.estimate_reliable),
         box_mm=(built.section.box.x0_mm, built.section.box.x1_mm, built.section.box.z0_mm,
                 built.section.box.z1_mm),
         mesh_nodes=tuple(int(r.mesh.nodes) for r in ex.levels), solve_s=time.perf_counter() - t0,
@@ -1454,6 +1481,8 @@ def _d_rel_job(cut: Cut, settings: ExtractorSettings) -> Tuple[float, float]:
     """A d_rel cut's line Z (Ω) and delay (s/m), with full accuracy (3 levels, box; no skin): also a pool
     worker's job."""
     ex = extract_section(cut_cross_section(cut, settings).section, settings.mesh, settings.control)
+    if _LINE_SCOPED and ex.line is not None:          # the line's own orders, as the extraction's values
+        return float(ex.line.z_ohm), float(ex.line.delay_s_per_m)
     z, d, _ = _line_terms(np.asarray(ex.c_f_per_m), np.asarray(ex.c0_f_per_m))
     return float(z), float(d)
 
