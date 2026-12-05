@@ -600,7 +600,7 @@ PENDING: Dict[str, Tuple[str, str]] = {
     "0.3b-honest": ("tests/test_si_xsection_accuracy.py",
                     "error_estimate_pct >= 0.5 x the true error on every Cohn case"),
     "0.3b-no-reference": ("tests/test_si_xsection_accuracy.py", "an isolated trace is flagged no reference"),
-    "1.4-sections": ("tests/test_si_sections*.py",
+    "1.4-sections": ("tests/test_si_sections.py",
                      "the synthetic boards' sections (count, lengths to 1e-9 mm, "
                      "layers); no reference marked"),
     "1.5-lordoftheohms": ("tests/test_si_extract.py", "LordOfTheOhms cases with mask and trapezoid <= 0.5 %"),
