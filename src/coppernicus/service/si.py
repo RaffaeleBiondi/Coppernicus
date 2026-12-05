@@ -96,11 +96,14 @@ from coppernicus.engine.si import channel as CH
 from coppernicus.engine.si import xsection
 from coppernicus.engine.si.discontinuities import channel_discontinuities
 from coppernicus.engine.si.extract import (
+    COARSE_NOISE_PCT,
+    D_REL_THRESHOLD_PCT,
     EXTRACTOR_VERSION,
     ExtractorSettings,
     cache_key,
     default_cache,
     extract_channel,
+    merge_band_pct,
 )
 from coppernicus.engine.si.sections import PathCutter
 from coppernicus.engine.si.stackup import (
@@ -1039,6 +1042,9 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
         capped |= {(s.layer, float(s.window_mm)) for s in ext.segments if s.window_capped}
     if counts.get("window_capped_sections"):
         warnings.append(_cap_warning(counts["window_capped_sections"], capped, settings.max_window_factor))
+    merged = _merge_warning(counts, settings)
+    if merged:
+        warnings.append(merged)
     return SiChannelResult(
         name=plan.name, nets=list(plan.nets), driver=plan.driver, receivers=list(plan.receivers),
         series_parts=list(plan.parts), reference_nets=plan.references, legs=legs, routes=list(plan.routes),
@@ -1046,6 +1052,45 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
         warnings=list(dict.fromkeys(warnings)), target_pct=settings.control.target_error_pct,
         short_stretch_mm=SI.SHORT_STRETCH_MM, estimate=estimate, timing_s=timing, counts=dict(counts),
         z0_min_ohm=plan.z0[0], z0_max_ohm=plan.z0[1])
+
+
+#: The section-merging counts the document reports (per channel in its counts, summed in the stats).
+MERGE_COUNTS = ("d_rel_situations", "d_rel_solves", "pieces_before_pruning", "pieces_uniform_within_d_rel",
+                "pieces_joined", "pieces_after_pruning", "coarse_solves", "merge_groups", "pieces_merged",
+                "pieces_after_merging")
+
+
+def _merge_warning(counts, settings: ExtractorSettings) -> str:
+    """The channel's one warning for section merging (sectmerge): how many pieces were joined within the
+    relevance distance or merged at 2h, the tolerance and band used, and that each such segment's estimate
+    includes its bound; or why nothing merged. Empty when there is nothing to say."""
+    tol = settings.merge_tolerance_pct
+    band = merge_band_pct(tol)
+    rel, noise = D_REL_THRESHOLD_PCT, COARSE_NOISE_PCT
+    parts = []
+    if band <= 0.0:
+        parts.append(f"merge tolerance {tol:g} % is not above the relevance threshold {rel:g} % plus the 2h "
+                     f"noise {noise:g} %: no section merged")
+    elif counts.get("merge_groups"):
+        parts.append(f"{counts['pieces_merged']} pieces merged into {counts['merge_groups']} group(s), one "
+                     f"full extraction each: their Z and delay per unit length agree within the band "
+                     f"{band:.3g} % at the 2h level (tolerance {tol:g} % less the relevance threshold "
+                     f"{rel:g} % and the 2h noise {noise:g} %)")
+    if tol > 0.5:
+        parts.append(f"merge tolerance {tol:g} % is above 0.5 %: merged sections may exceed the extraction "
+                     "target")
+    joined, uniform = counts.get("pieces_joined", 0), counts.get("pieces_uniform_within_d_rel", 0)
+    if joined + uniform:
+        parts.append(f"{joined + uniform} pieces whose cuts differ only beyond the relevance distance "
+                     f"(copper there moves Z by at most {rel:g} %) take one cut ({joined} joined, {uniform} "
+                     "made uniform)")
+    if not parts:
+        return ""
+    before, after = counts.get("pieces_before_pruning", 0), counts.get("pieces_after_merging", 0)
+    total = f" ({before} pieces → {after})" if before else ""
+    bound = "; each such segment's estimate includes its bound" if joined + uniform or counts.get(
+        "merge_groups") else ""
+    return "section merging" + total + ": " + "; ".join(parts) + bound
 
 
 def _cap_warning(n: int, capped: set, factor: float) -> str:
@@ -1179,7 +1224,10 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                   "etch_inner_base": settings.etch_inner_base, "kb_limit": settings.kb_limit,
                   "max_window_factor": settings.max_window_factor,
                   "max_subdivision_depth": settings.max_subdivision_depth,
-                  "min_segment_mm": settings.min_segment_mm, "variation_share": settings.variation_share},
+                  "min_segment_mm": settings.min_segment_mm, "variation_share": settings.variation_share,
+                  "merge_tolerance_pct": settings.merge_tolerance_pct,
+                  "merge_band_pct": max(0.0, merge_band_pct(settings.merge_tolerance_pct)),
+                  "d_rel_threshold_pct": D_REL_THRESHOLD_PCT, "coarse_noise_pct": COARSE_NOISE_PCT},
         versions={"coppernicus": coppernicus.__version__, "extractor": EXTRACTOR_VERSION},
         assumptions=list(ASSUMPTIONS) + list(stackup.assumptions)
         + [a for ch in results for a in ch.assumptions],
@@ -1189,7 +1237,7 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                "segments": sum(len(leg.segments) for ch in results for leg in ch.legs),
                **{k: sum(ch.counts.get(k, 0) for ch in results)
                   for k in ("solves", "distinct_cuts", "probes", "memory_hits", "disk_hits", "misses",
-                            "writes", "write_errors", "window_capped_sections")}},
+                            "writes", "write_errors", "window_capped_sections") + MERGE_COUNTS}},
         blocked=blocked, requested=names)
     doc = meshing.stamp(SI.si_summary(result, files), xsection.MESHER)
     if material_ranges:                    # Task 3.6: the 4.1 ranges (additive keys)
