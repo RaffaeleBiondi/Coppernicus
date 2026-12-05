@@ -2023,8 +2023,8 @@ def _si_materials_in(value: Any, owner: str = "si materials", variant: bool = Fa
                           etch_top_width_reduction_mm_per_mm=etch, thickness_mm=thickness)
         if (copper.resistivity_ohm_m is None and copper.tempco_per_k is None and etch is None
                 and not thickness):
-            raise ValueError(f"{owner}: copper gives no value: set resistivity_ohm_m, tempco_per_k "
-                             "or etch" + (" or thickness_mm" if variant else ""))
+            raise ValueError(f"{owner}: copper gives no value: set resistivity_ohm_m, tempco_per_k"
+                             + (", etch or thickness_mm" if variant else " or etch"))
     return SiMaterials(dielectrics, mask, copper)
 
 

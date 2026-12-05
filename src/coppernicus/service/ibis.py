@@ -133,12 +133,16 @@ def _read(path: Path) -> bytes:
     return data
 
 
-def _index(data: bytes, name: str) -> IbisIndex:
+_IMPORT_HINT = "fix the file or ask its vendor for a valid one; nothing was imported"
+_INSPECT_HINT = ("the reader refuses the file, so there is nothing to inspect beyond this error: fix the "
+                 "file or ask its vendor for a valid one")       # Step E fix M6: inspect imports nothing
+
+
+def _index(data: bytes, name: str, hint: str = _IMPORT_HINT) -> IbisIndex:
     try:
         return index_ibis_text(data, name)
     except IbisParseError as e:
-        raise ServiceError(IBIS_INVALID, f"{name} is not a valid IBIS file: {e}",
-                           "fix the file or ask its vendor for a valid one; nothing was imported") from None
+        raise ServiceError(IBIS_INVALID, f"{name} is not a valid IBIS file: {e}", hint) from None
 
 
 def _kind(name: str) -> str:
@@ -476,7 +480,8 @@ def _package_model_doc(p) -> Dict[str, Any]:
 
 def ibis_inspect(source: str, *, sha256: Optional[str] = None, library_only: bool = False) -> Dict[str, Any]:
     """What Coppernicus reads and uses of one .ibs or .pkg file (spec A5, E4 M3; the listing is
-    ``coppernicus.engine.si.ibis.check``'s): every keyword as used or ignored with the reason, the
+    ``coppernicus.engine.si.ibis.check``'s): every keyword as used or ignored with the reason (the lines
+    that start with '[' and are not keyword lines: one ignored entry, category ``malformed``), the
     models (unsupported, reduced accuracy, [Ramp] consistency, [Model Spec] with units), the package of
     each [Pin] row at each corner, the package models (mutual terms used as the diagonal: a warning),
     the reader's diagnostics and the limits hit. Nothing is written or created.
@@ -497,7 +502,7 @@ def ibis_inspect(source: str, *, sha256: Optional[str] = None, library_only: boo
     intact: Optional[bool] = None
     if sha256 is None and not library_only and path.is_file():
         data = _read(path)
-        index = _index(data, path.name)
+        index = _index(data, path.name, _INSPECT_HINT)
         found_from = "path"
         digest = hashlib.sha256(data).hexdigest()
         pkgs = _path_pkg_indexes(path, index, warnings) if _kind(path.name) == "ibs" else []
@@ -518,7 +523,7 @@ def ibis_inspect(source: str, *, sha256: Optional[str] = None, library_only: boo
                                "give the sha256 of the one to inspect (coppernicus si ibis list shows them)")
         entry = matches[0]
         data = _read(entry.path)
-        index = _index(data, entry.name)
+        index = _index(data, entry.name, _INSPECT_HINT)
         found_from = "library"
         digest = hashlib.sha256(data).hexdigest()
         intact = digest == entry.sha256

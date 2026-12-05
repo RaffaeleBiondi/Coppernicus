@@ -60,13 +60,26 @@ ask the user before confirm_large. Set up a project for the user with
 write_project (read_project to see one); describe it as KiCad fields with propose_fields (the
 user pastes them; KiCad files are never written). Before/after a change in KiCad:
 compare_revisions. One standard copper weight up or down on a layer: copper_step.
-Signal integrity (0.6): si_propose_channel (nothing confirmed: the user confirms series values
-and reference nets, saved with write_project's si) -> si_extract (Z0 per section) -> si_solve
-(heavy: waveforms, measurements, receivers judged only against thresholds and limits the user
-set or a JESD8 preset the user chose; accuracy reported, never a fail). si_sweep (heavy): one
-channel solved per value of the sweeps the project defines (the channel's sweep: corners,
-series_r_ohm, buffers, c_load_f; si.stackup_variants), one kind at a time around the nominal, each
-IBIS run over its corners, compared run by run.
+Signal integrity (0.6, single lines): si_propose_channel (nothing in it is confirmed: show it; the
+user confirms each series value, reference net, driver and receiver, saved with write_project's
+si; nothing unconfirmed is simulated) -> si_extract
+(Z0 and delay per section, each with its estimated extraction error) -> si_solve (waveforms,
+measurements, verdicts) -> si_sweep (one channel solved per value of the project's sweeps: corners,
+series_r_ohm, buffers, c_load_f, si.stackup_variants; one kind at a time around the nominal, each
+IBIS run over its corners, compared run by run) -> si_export_spice (the built channel as an ngspice
+netlist, never run by Coppernicus). IBIS models come from the user's IBIS library only:
+si_ibis_import copies a file the user gave into it (nothing else is written), si_ibis_list shows
+the library, si_ibis_inspect what Coppernicus reads and uses of a file; vendor files are often
+confidential: never quote their contents. A channel whose model file is not in the library is not
+solved (si_ibis_not_in_library); its hint says to import the file. si_solve, si_sweep and
+si_export_spice are heavy: each makes its estimate first and puts it in the result; over this
+machine's memory or the run budget's steps the call is refused (solve_too_large): tell the user the
+estimate and ask before confirm_large, never confirm on your own. Receivers are judged only against
+the IBIS model's Vinh/Vinl and [Model Spec] limits, a JESD8 preset the user chose, or thresholds
+and limits the user set, each verdict citing its source: never invent a threshold or a limit, nor
+write one into the project the user did not give. not_judged is an answer, never a pass: report
+each item with its reason and what would judge it. Accuracy (the extraction error, timestep_err_v,
+the unmodelled-loss warning) is reported, never a fail.
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in
 KiCad's frame (y down); layer names as in KiCad. Board files are only read.
 Verdicts (pass/fail) only against the limits the user gives; without limits results are
@@ -366,7 +379,8 @@ def _register_si_ibis_tools(mcp: MCPServer) -> None:
                 "(si_ibis_list shows them); looks in the library only."))] = None) -> dict[str, Any]:
         """What Coppernicus reads and uses of one IBIS (.ibs) or package (.pkg) file: every keyword of
         the file listed used or ignored, with the reason (informational, unsupported in 0.6, out of
-        scope, not read where it stands, unknown: never dropped); each model's status (unsupported
+        scope, not read where it stands, unknown: never dropped; the lines that start with '[' and are
+        not keyword lines: one ignored entry, malformed, with a warning); each model's status (unsupported
         and why, reduced accuracy with one waveform or [Ramp] only, [Ramp] inconsistent with the
         waveforms, with the numbers) and [Model Spec] (units in the keys); each [Pin] row's package at
         each corner and where it comes from; the package models (mutual terms: the diagonal is used);
@@ -480,9 +494,10 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                             description="Absolute path of the netlist to write (.cir, .sp or .spice; "
                                         "replaced if it exists); default: this server's output "
                                         "folder.")] = None,
-                        corner: Annotated[str, Field(
-                            description="The corner (simple models: nominal; IBIS: typ, min or "
-                                        "max).")] = "nominal",
+                        corner: Annotated[Optional[str], Field(
+                            description="The corner (simple models: nominal; IBIS: typ, min or max); "
+                                        "default: typ for a channel with an IBIS end, nominal "
+                                        "otherwise.")] = None,
                         confirm_large: Annotated[bool, Field(
                             description="Solve even when the estimate exceeds this machine's memory or the "
                                         "run budget's steps. Ask the user first.")] = False,
@@ -513,9 +528,11 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                  "stackup_variants (default: every kind the project defines for the "
                                  "channel; corners for a channel with an IBIS end).")] = None,
                  confirm_large: Annotated[bool, Field(
-                     description="Sweep even when the estimate (the sum of the runs) exceeds this machine's "
-                                 "memory or the run budget's steps (otherwise refused with the estimate: "
-                                 "solve_too_large). Ask the user first.")] = False,
+                     description="Sweep even when a run's estimate (its first pair, as si_solve's channel) "
+                                 "exceeds this machine's memory or the run budget's steps (otherwise refused "
+                                 "with that run's estimate as soon as it is built, before any transient: "
+                                 "solve_too_large). The sweep's totals (expected and worst case) are "
+                                 "reported, never refused. Ask the user first.")] = False,
                  quick: Annotated[bool, Field(
                      description="The quick level (opt-in): one 2h solve per section, no extrapolation, box "
                                  "check or skin factor; each Z0 and delay carries a stated bound, not an "
@@ -527,14 +544,18 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         receivers; si.stackup_variants, re-extracted), one kind at a time; a channel with an IBIS end runs
         every run over its corners (corners, its default kind: the nominal compared across them). Per run:
         its measurements, verdicts (as si_solve: only against thresholds and limits the user set) and
-        accuracy, and its extraction counts (the series R and C load runs reuse the nominal extraction); a
-        comparison table, one overlay PNG per kind, the waveforms CSV. Rule D: the step accepted on the first
-        run is reused by the others (their timestep error is the first run's). Heavy: the estimate (the sum
-        of the runs) is in the result; over this machine's memory or the run budget's steps nothing is solved
-        and the call is refused (solve_too_large) unless confirm_large. A run that fails is that run's error,
-        the others kept; a channel whose IBIS model file is not in the library is not swept
-        (si_ibis_not_in_library, with the import hint). To sweep other values, write them into the project
-        first (write_project)."""
+        accuracy, and its extraction counts (the series R and C load runs reuse the nominal extraction:
+        reused_cuts, none looked up); a buffer that is the nominal's own, or already run, adds no run
+        (skipped_runs); a comparison table, one overlay PNG per kind, the waveforms CSV. Rule D: the step
+        accepted on the first run is reused by the others (a reused run's timestep error is the first run's
+        estimate, or its own line-interpolation bound when larger). Heavy: the estimate is in the result,
+        the extractions (cuts to solve, at most) and the transients (grid steps expected and worst case);
+        each run is checked as si_solve checks a channel once it is built, and one over this machine's
+        memory or the run budget's steps stops the call before any transient (solve_too_large) unless
+        confirm_large. A run that fails is that run's error, the others kept; a cancel after a finished run
+        keeps the finished runs (verdict error, cancelled says after how many); a channel whose IBIS model
+        file is not in the library is not swept (si_ibis_not_in_library, with the import hint). To sweep
+        other values, write them into the project first (write_project)."""
         bridge = _Bridge(ctx)
         return _call("si_sweep", service.solve_si, project_path, channel, kinds or True,
                      confirm_large=confirm_large, progress=bridge.progress, cancelled=bridge.cancelled,

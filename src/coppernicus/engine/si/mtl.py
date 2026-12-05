@@ -267,8 +267,8 @@ class MTLDevice(Device):
             raise ValueError(
                 f"multiconductor line(s) with a modal delay shorter than the step h = {step_s:.6g} s: "
                 f"{', '.join(short)}; the method of characteristics needs every modal delay >= h (its "
-                f"history at t - delay must be a solve already made): use a smaller h, or lumped "
-                f"sections for a line this short (the IR builder's, M2)")
+                f"history at t - delay must be a solve already made): use a smaller h (the IR builder's "
+                f"start step is at most the shortest line it keeps: rule B)")
         self.h = float(step_s)
         self.history = tline.History(2 * len(self.td), int(np.ceil(self.td.max() / step_s)) + 3)
 

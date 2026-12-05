@@ -26,6 +26,35 @@ imports KiPI. A different engine can be put in by rewriting that package alone.
 **Stack:** Python 3.12 · PySide6 (Qt) · pyvista/VTK for the board view · NumPy, SciPy, Shapely ·
 matplotlib for the PNG maps.
 
+**Signal integrity (0.6).** SI has its own engine in `coppernicus.engine.si`, with no new runtime
+dependency. KiPI gives it only the board (the snapshot, its geometry helpers, the stackup and its
+restacking, part values) and the JESD8 logic-level table. Everything else is Coppernicus's own:
+
+- the channel topology, layer by layer;
+- the quasi-static 2D cross-section extractor on the rust mesher, with its error estimate;
+- closed-form models of pads, vias, stubs, branches and slots;
+- the IBIS parser and its switching coefficients;
+- the fixed-step transient engine, using the method of characteristics, with modal decomposition
+  for coupled conductors;
+- the measurements and the verdicts.
+
+ngspice is only a test oracle and an export format. Coppernicus never runs it.
+
+```mermaid
+flowchart LR
+    B["engine.Board<br/>(KiPI snapshot)"] --> T["si.topology · si.channel<br/>routes, legs, references"]
+    P["Project file si:<br/>channels · models · limits"] --> T
+    T --> X["si.extract<br/>2D cross-sections on the rust mesher<br/>Z0, delay, R L C, error"]
+    L["IBIS library<br/>(user folder, by sha256)"] --> C
+    X --> C["si.build · si.solve<br/>circuit, accepted step per corner"]
+    C --> M["si.measure · si_verdicts<br/>measurements, verdicts with sources"]
+    M --> O["signal_integrity · service.si<br/>JSON, CSV, PNG, HTML · CLI · MCP"]
+```
+
+The whole SI design, its decisions D1-D17 and its accuracy rules are in
+[signal-integrity.md](signal-integrity.md) and the
+[SI design](superpowers/specs/2026-12-02-signal-integrity-design.md).
+
 ## Physics
 
 This is KiPI's DC model, checked in stage 1 (see [the analysis](kipi-analysis.md)).
@@ -271,6 +300,10 @@ Coppernicus/
 │   ├── problems.py      # ranking and limit checks
 │   ├── power_tree.py, temperature.py, impedance.py, coupled_noise.py, tolerance.py
 │   │                    #   verdicts, summaries, text and files of each analysis (no engine)
+│   ├── signal_integrity.py, si_verdicts.py
+│   │                    #   SI documents, text, measurements' verdicts (no engine); the SI
+│   │                    #   engine itself is engine/si/ (extraction, IBIS, transient)
+│   ├── ibis_library.py  # the user's IBIS library folder (outside every project)
 │   ├── fields.py        # field helpers: current vectors, arrows, isolines, point lookup
 │   ├── maps.py          # per-layer PNG maps
 │   ├── report.py        # offline HTML report (page, style and script in report_assets/)
@@ -281,17 +314,28 @@ Coppernicus/
 │   ├── bootstrap_triangle.py  # the packaged app's first-start download of Triangle
 │   └── app/             # desktop app: main window, panels, board view, background solve
 ├── tests/               # synthetic boards with closed-form answers; boards_local/ tests skip if absent
-├── examples/            # synthetic boards and projects: demo, power_chain, fields, pdn, noise, tolerance
+├── examples/            # synthetic boards and projects: demo, power_chain, fields, pdn, noise, tolerance,
+│                        #   si (with a synthetic IBIS file); make_examples.py writes them
 ├── packaging/           # PyInstaller spec and build scripts of the packaged app
 ├── action.yml           # the GitHub Action
 ├── tools/               # macOS launcher, scripted GUI check, docs screenshots
-├── skills/              # Claude Code skill for agents that use the MCP server
+├── skills/              # Claude Code skills for agents that use the MCP server (PDN and SI)
 ├── docs/                # this page, the KiPI analysis, plans, images
 └── Logo/
 ```
 
 Real boards go in `boards_local/`. That folder is git-ignored, and any
 `boards_local/**/*.coppernicus.yml` project in it is solved by the test suite.
+
+### Regenerating the examples
+
+`uv run python examples/make_examples.py` writes every example: the synthetic boards, their
+project files and, for `examples/si`, the board, the four projects and the synthetic IBIS and
+package files. A rerun rewrites the non-SI `*.kipi.json.gz` board snapshots even when their
+content is unchanged, and they then differ from the committed files only in the gzip header's
+timestamp (observed; the cause is not traced in the code). Before committing, compare the
+decompressed content (`gunzip -c`) and restore the files whose content did not change
+(`git restore`).
 
 ## Validation
 
@@ -308,6 +352,10 @@ During stage 1, KiPI's import was compared with KiCad's own `pcbnew` on three re
 worst difference in per-net, per-layer copper area was 1.04 %, and its sign flips when pcbnew's arc
 tolerance is refined, so it comes from how via rings are approximated by polygons. KiPI's accuracy
 suite (DC, AC, coupled noise) passes on macOS.
+
+Signal integrity has its own gates (closed-form and published cross-sections, lattice diagrams,
+the exported netlists run in ngspice, the synthetic IBIS files): see
+[signal-integrity.md](signal-integrity.md#validation).
 
 `tools/gui_check.py` drives the app from code on the synthetic examples (pad picking, solves,
 the power tree, the KiCad fields and the analysis tabs).

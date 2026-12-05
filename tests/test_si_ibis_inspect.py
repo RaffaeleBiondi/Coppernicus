@@ -71,25 +71,45 @@ def src(tmp_path):
     return folder
 
 
+def is_keyword_line(raw: str) -> bool:
+    """A line that starts with '[' and closes its name with ']' within 80 characters (IBIS keyword
+    names are short; the reader's rule, written here)."""
+    return raw.startswith("[") and "]" in raw and raw.index("]") <= 81
+
+
 def keyword_names(path) -> list:
     """The keyword names of the file, one per keyword line, computed here (module docstring)."""
     out = []
     for raw in Path(path).read_bytes().decode("latin-1").split("\n"):
-        if raw.startswith("[") and "]" in raw:
+        if is_keyword_line(raw):
             out.append(" ".join(raw[1:raw.index("]")].replace("_", " ").lower().split()))
     return out
 
 
+def malformed_lines(path) -> list:
+    """The 1-based numbers of the lines that start with '[' and are not keyword lines, computed here."""
+    return [k for k, raw in enumerate(Path(path).read_bytes().decode("latin-1").split("\n"), start=1)
+            if raw.startswith("[") and not is_keyword_line(raw)]
+
+
 def check_listing(doc, path) -> None:
     """The gate: used + ignored == the file's keyword names (set equality), each name in one list,
-    and the occurrences add up to the keyword lines."""
+    and the occurrences add up to the keyword lines; the malformed lines (Step E fix M6), if any, are
+    one ignored entry of their own with their count and first line, and no other entry."""
     names = keyword_names(path)
+    bad = malformed_lines(path)
+    malformed = [e for e in doc["keywords_ignored"] if e["category"] == C.MALFORMED]
+    if bad:
+        (m,) = malformed
+        assert (m["name"], m["occurrences"], m["first_line"]) == (None, len(bad), bad[0])
+    else:
+        assert not malformed
     used = [e["name"] for e in doc["keywords_used"]]
-    ignored = [e["name"] for e in doc["keywords_ignored"]]
+    ignored = [e["name"] for e in doc["keywords_ignored"] if e["category"] != C.MALFORMED]
     assert set(used) | set(ignored) == set(names)
     assert not set(used) & set(ignored)
     assert len(used) + len(ignored) == len(set(names))
-    entries = doc["keywords_used"] + doc["keywords_ignored"]
+    entries = doc["keywords_used"] + [e for e in doc["keywords_ignored"] if e["category"] != C.MALFORMED]
     total = sum(e["occurrences"] for e in entries)
     assert total == len(names) == doc["keyword_lines"]
     for e in entries:
@@ -448,11 +468,60 @@ def test_an_existing_path_wins_over_a_library_name_and_two_copies_need_the_sha25
 
 
 def test_an_invalid_file_is_refused_with_the_readers_error(tmp_path):
+    """The reader's error, code and line; the hint (Step E fix M6) is inspect's own: inspect imports
+    nothing, so it does not say "nothing was imported" (import does)."""
     bad = tmp_path / "bad.ibs"
     bad.write_text("[File Name] bad.ibs\n")
     with pytest.raises(ServiceError) as e:
         S.ibis_inspect(str(bad))
     assert e.value.code == "ibis_invalid" and "ibis_missing_ibis_ver" in e.value.message
+    assert "imported" not in e.value.hint and "fix the file" in e.value.hint
+    with pytest.raises(ServiceError) as e:
+        S.import_ibis(bad)
+    assert e.value.code == "ibis_invalid" and e.value.hint.endswith("nothing was imported")
+
+
+def _with_malformed(src: Path, lines: str) -> Path:
+    ibs = src / IBS.name
+    text = ibs.read_text()
+    assert text.count("[Component]") == 1
+    ibs.write_text(text.replace("[Component]", lines + "[Component]"))
+    return ibs
+
+
+def test_lines_that_start_with_a_bracket_and_are_not_keyword_lines_are_listed_malformed(src):
+    """Step E fix M6 (review I M6): a '[' line with no ']' and one whose name is over 80 characters
+    (before [Component]) are one ignored entry, category "malformed", with their line numbers (found
+    here, independently), and a warning; the keyword gate holds without them; the assumption states
+    the rule. The unmodified file has none: no entry, no warning."""
+    ibs = _with_malformed(src, "[Foo Bar  no close\n[" + "X" * 85 + "]\n")
+    bad = malformed_lines(ibs)
+    assert len(bad) == 2
+    doc = S.ibis_inspect(str(ibs))
+    check_listing(doc, ibs)
+    (e,) = [e for e in doc["keywords_ignored"] if e["category"] == "malformed"]
+    assert (e["keyword"], e["name"], e["occurrences"], e["first_line"]) == ("[ (malformed)", None, 2, bad[0])
+    assert e["reason"].startswith("malformed: ") and e["reason"].endswith(f"line(s) {bad[0]}, {bad[1]}")
+    (w,) = [w for w in doc["warnings"] if "are not keyword lines" in w]
+    assert w.startswith("2 line(s)") and f"first at line {bad[0]} ('[Foo Bar  no close')" in w
+    assert any("within 80 characters" in a and "malformed" in a for a in doc["assumptions"])
+    assert not any("every line that starts with '[' is a keyword line" in a for a in doc["assumptions"])
+    clean = S.ibis_inspect(str(IBS))
+    assert not any(e["category"] == "malformed" for e in clean["keywords_ignored"])
+    assert not any("are not keyword lines" in w for w in clean["warnings"])
+
+
+def test_malformed_lines_beyond_the_listed_ones_are_counted(src):
+    """More malformed lines than ``MAX_MALFORMED_LISTED``: all counted, the first ones' numbers given."""
+    n = ibis_parser.MAX_MALFORMED_LISTED + 5
+    ibs = _with_malformed(src, "".join(f"[Broken {k}\n" for k in range(n)))
+    bad = malformed_lines(ibs)
+    doc = S.ibis_inspect(str(ibs))
+    check_listing(doc, ibs)
+    (e,) = [e for e in doc["keywords_ignored"] if e["category"] == "malformed"]
+    listed = ", ".join(str(k) for k in bad[:ibis_parser.MAX_MALFORMED_LISTED])
+    assert e["occurrences"] == n == len(bad)
+    assert e["reason"].endswith(f"line(s) {listed} (the first {ibis_parser.MAX_MALFORMED_LISTED} of {n})")
 
 
 # ------------------------------------------------------------------------------------ CLI and MCP

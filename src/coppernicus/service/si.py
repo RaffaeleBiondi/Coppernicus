@@ -1,5 +1,6 @@
-"""SI service (0.6, M1): the channel proposal and the line extraction as plain documents, the one
-entry point of the CLI (``coppernicus si propose|extract``), the MCP server and the GUI (spec A1).
+"""SI service (0.6): the channel proposal, the line extraction, the solve, the sweep and the netlist
+export as plain documents, the one entry point of the CLI (``coppernicus si propose|extract|solve|
+sweep|export``), the MCP server and the GUI (spec A1).
 
 Functions, each taking an optional :class:`~coppernicus.service.session.Session` (boards opened
 once and reused; a fresh one when None) and returning JSON-serialisable data with a unit in every
@@ -44,8 +45,8 @@ Method (owner rulings of Task 1.8 and of its fix round):
   the reason); an accuracy shortfall never a fail; without a Z0 limit nothing judged
   (:mod:`coppernicus.signal_integrity`).
 * Edge time: ``si_extract``'s ``t_r_s`` reaches the extractor with ``si.options.
-  waveform_error_pct_of_swing`` (its electrically-short rule); the CLI passes none in M1 (no edge is
-  known before a driver model, M2).
+  waveform_error_pct_of_swing`` (its electrically-short rule); the CLI's ``si extract`` passes none
+  (no edge is known before a driver model); ``solve_si`` passes the driver's.
 * The channel's copper is cut into legs: per net, the shortest copper path from the pin it is
   entered by (the driver, or a series part's pin) to each pin it is left by (a receiver, or the
   next series part's pin), split where these paths part (a branch point) or where one ends inside
@@ -817,12 +818,14 @@ def _none_left(path: Path, entries: Sequence[Dict[str, Any]], verb: str = "extra
                         " Also: ".join(own.get(c, HINTS[c]) for c in PRIORITY if c in codes))
 
 
-def _load(project_path, channels: Optional[Sequence[str]], session: Session, *, one: bool = False):
+def _load(project_path, channels: Optional[Sequence[str]], session: Session, *, one: bool = False,
+          verb: str = "export"):
     """The project, its board, the channels asked for (every one when None, in order), the plans
     of those that can be extracted, the blocked ones (:func:`_blocked`) and the project loader's
     warnings (Project.load's Python warnings are kept for the document, never issued: Step D); when
     every channel is blocked, one ServiceError names every blocker of every channel. ``one``: exactly
-    one channel is wanted; none named on a project of several is refused before any is planned."""
+    one channel is wanted (``verb`` what it is wanted for, in the refusal); none named on a project of
+    several is refused before any is planned."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProjectWarning)
         path, project, _, entry = session._open_project(project_path)
@@ -835,7 +838,7 @@ def _load(project_path, channels: Optional[Sequence[str]], session: Session, *, 
                            "channels: and confirm it")
     names = list(dict.fromkeys(str(n) for n in channels)) if channels else known
     if one and len(names) != 1:
-        raise ServiceError(E.INVALID_INPUT, f"{path.name}: name the channel to export (its channels: "
+        raise ServiceError(E.INVALID_INPUT, f"{path.name}: name the channel to {verb} (its channels: "
                            f"{', '.join(known)})", "give channel (--channel NAME)")
     unknown = [n for n in names if n not in known]
     if unknown:
@@ -1194,14 +1197,14 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     ``said(channel, estimate)`` hears each channel's cost before it is solved; ``progress(text)``
     each leg; ``cancelled()`` is asked between legs and inside each leg's walks, cut batches and
     solves (a cancel there is the call's ``cancelled`` error, never a blocked channel). ``t_r_s``: the
-    edge's 0-100 % time for the
-    extractor's electrically-short rule (M2 gives the driver's; None in M1). ``material_ranges`` (Task 3.6,
-    carrying Task 4.1 into the document): each channel's ``material_ranges``, the effect of every cited
-    default over its typical range (each re-extracting the cuts that carry it at both ends, through the
-    cache: up to two more solves per such cut on a first run), with ``engine.si.variants.ASSUMPTIONS``.
-    ``quick`` (opt-in, Task sectmerge): the quick level (``engine.si.extract.QUICK_BOUND_PCT``: one 2h
-    solve per cut, no extrapolation, no box check, no skin factor), each section flagged ``quick``, one
-    warning per channel, cached apart from full-accuracy results."""
+    edge's 0-100 % time for the extractor's electrically-short rule (None from the CLI; ``solve_si``
+    uses the driver's). ``material_ranges`` (Task 3.6, carrying Task 4.1 into the document): each
+    channel's ``material_ranges``, the effect of every cited default over its typical range (each
+    re-extracting the cuts that carry it at both ends, through the cache: up to two more solves per such
+    cut on a first run), with ``engine.si.variants.ASSUMPTIONS``. ``quick`` (opt-in, Task sectmerge): the
+    quick level (``engine.si.extract.QUICK_BOUND_PCT``: one 2h solve per cut, no extrapolation, no box
+    check, no skin factor), each section flagged ``quick``, one warning per channel, cached apart from
+    full-accuracy results."""
     t0 = time.perf_counter()
     session = session or Session()
     path, proj, board, names, plans, blocked, load_warn = _load(project, channels, session)
@@ -1424,6 +1427,13 @@ SOLVE_ASSUMPTIONS = (
     "another section's); a segment whose estimate cannot be made is listed and the channel's accuracy "
     "warning "
     "is given (never a verdict change).",
+    "Corner warnings (Step E fix I1): each corner's own run warnings (an I-V table used outside its points, "
+    "a state left out of tau_min, ...) are in that corner's document and in the channel's warnings, once "
+    "each, prefixed with the corner(s) that gave them. A measured peak (v_max_v at t_max_s, v_min_v at "
+    "t_min_s: grid samples) at whose solve some table conductance's V lies outside its table (the run's "
+    "recorded stretches of solves outside, within 1/1000 of the step) gets an attention note in the "
+    "corner's attention list and warnings, naming the tables and the verdict items that read that peak; "
+    "attention is never a verdict: those items keep theirs, on extrapolated data.",
 )
 
 
@@ -1466,6 +1476,7 @@ class _Ready:
     # corner's acceptance (rule D across runs).
     extracted: Any = None
     accepted: Any = None
+    corner_warnings: Dict[str, List[str]] = field(default_factory=dict)   # Step E fix I1: set by _run
 
 
 def _cannot_simulate(ch: SiChannel, project: Project) -> List[str]:
@@ -1623,7 +1634,8 @@ def _prepare(board, project: Project, plan: _Plan, stackup: SiStackup, settings:
         if progress is not None:
             progress(f"{plan.name}: building the circuit")
         inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
-                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct)
+                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct,
+                                  cancelled=cancelled)
         _check_cancel(cancelled, what)
         if inputs.blocked:
             raise _Blocked(E.SI_CHANNEL_BLOCKED,
@@ -1754,6 +1766,7 @@ def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[A
             delays.append({"receiver": pin, "edge_index": k, **dataclasses.asdict(dm)})
             entries += V.judge_delay(dm, probe=pin, edge_index=k, thresholds=th, limits=limits, receiver=m)
     block = SI.corner_verdicts(entries)
+    attention = _peak_attention(res, acc.step_s, measured, entries)
     target = acc.target_pct_of_swing
     doc = {"step_s": acc.step_s, "start_step_s": r.start.h0_s, "start_step_limiting": r.start.limiting,
            "tau_min_s": r.start.tau_min_s, "halvings": acc.halvings, "reused": acc.reused,
@@ -1761,11 +1774,61 @@ def _measure_corner(r: _Ready, acc, corner: str) -> Tuple[Dict[str, Any], List[A
                         "timestep_err_v": acc.error_v, "timestep_err_pct_of_swing": acc.error_pct_of_swing,
                         "within_target": bool(acc.within_target), "target_pct_of_swing": target,
                         "difference_v": acc.difference_v, "interpolation_bound_v": acc.interpolation_bound_v},
-           "probes": probes, "delays": delays, **block,
-           "assumptions": list(acc.assumptions), "warnings": list(acc.warnings) + list(res.warnings),
+           "probes": probes, "delays": delays, **block, "attention": attention,
+           "assumptions": list(acc.assumptions),
+           "warnings": list(acc.warnings) + list(res.warnings) + [a["note"] for a in attention],
            "run": {"steps": acc.estimate.steps, "memory_bytes": acc.estimate.memory_bytes,
                    "time_s": acc.estimate.seconds}}
     return doc, entries
+
+
+#: The verdict items that read each measured peak (si_verdicts.judge_edge): the S_overshoot entry, the
+#: user's overshoot/undershoot, and the levels reached on the edge that ends at that peak.
+_PEAK_ITEMS = {"v_max_v": ("v_max_v", "overshoot_v"), "v_min_v": ("v_min_v", "undershoot_v")}
+
+
+def _peak_attention(res, step_s: float, measured: Dict[str, List[Any]], entries: Sequence[Any]
+                    ) -> List[Dict[str, Any]]:
+    """Step E fix I1: an attention note for each measured peak (v_max_v at t_max_s, v_min_v at t_min_s)
+    at whose solve some table conductance's V lies outside its table (``res.table_extrapolation``, a
+    tolerance of 1/1000 of the step around each stretch: far below the h/16 sub-step spacing, so it never
+    reaches another solve). Never a verdict (SOLVE_ASSUMPTIONS)."""
+    spans = [(x.element, x.spans_s) for x in getattr(res, "table_extrapolation", ())]
+    if not spans:
+        return []
+    tol = 1e-3 * float(step_s)
+    out = []
+    for pin, ms in measured.items():
+        for k, m in enumerate(ms):
+            rising = m.direction == "rising"
+            for item, value, t in (("v_max_v", m.v_max_v, m.t_max_s), ("v_min_v", m.v_min_v, m.t_min_s)):
+                tables = [name for name, ss in spans if any(a - tol <= t <= b + tol for a, b in ss)]
+                if not tables:
+                    continue
+                ends_here = rising == (item == "v_max_v")         # levels_reached reads this peak
+                reads = set(_PEAK_ITEMS[item]) | ({"levels_reached_v"} if ends_here else set())
+                items = list(dict.fromkeys(v.item for v in entries
+                                           if v.probe == pin and v.edge_index == k and v.item in reads))
+                out.append({
+                    "severity": "attention", "probe": pin, "edge": m.direction, "edge_index": k,
+                    "measurement": item, "value_v": value, "t_s": t, "tables": tables, "verdict_items": items,
+                    "note": (f"attention: {pin} edge {k} ({m.direction}): the peak {item} {value:.4g} V at "
+                             f"{t:.4g} s falls where table conductance(s) {', '.join(tables)} run outside "
+                             "their I-V tables (the current there is extrapolated linearly, not data); "
+                             + (f"the verdicts that read this peak ({', '.join(items)}) are unchanged and "
+                                "rest on that extrapolation" if items else "no verdict reads this peak"))})
+    return out
+
+
+def _corner_warnings(r: "_Ready", corners: Optional[Sequence[str]] = None) -> List[str]:
+    """Step E fix I1: every corner's own run warnings (``r.corner_warnings``, set by :func:`_run`; only
+    ``corners`` when given), each once, prefixed with the corner(s) that gave it ("typ, max: ...")."""
+    at: Dict[str, List[str]] = {}
+    for c, ws in r.corner_warnings.items():
+        if corners is None or c in corners:
+            for w in dict.fromkeys(ws):
+                at.setdefault(w, []).append(c)
+    return [f"{', '.join(cs)}: {w}" for w, cs in at.items()]
 
 
 def _percent(progress: Progress, text: str) -> Optional[Callable[[float], None]]:
@@ -1824,6 +1887,7 @@ def _run(r: _Ready, confirm_large: bool, progress: Progress, cancelled: Cancel, 
                                       {pin: acc.result.node_voltages_v[node]
                                        for pin, node in v.built.probes.items()})
     docs, entries = {c: docs[c] for c in r.corners}, {c: entries[c] for c in r.corners}   # declared order
+    r.corner_warnings = {c: list(docs[c]["warnings"]) for c in r.corners}   # Step E fix I1: lifted
     return docs, entries, [waves[c] for c in r.corners]
 
 
@@ -1943,13 +2007,14 @@ _PATH_WARNING = re.compile(r"net (?P<net>.+?), path \d+: (?P<body>.*)", re.S)   
 _LEG_WARNING = re.compile(r"leg \d+ \((?P<net>.+?)\): (?P<body>.*)", re.S)        # the extraction's
 
 
-def _channel_warnings(r: _Ready) -> List[str]:
-    """The channel's own warnings, then its extraction's, each once: a channel input's "net X, path N:
-    words" is left out when the extraction says "leg M (X): words", the same net and words (the queued
-    de-duplication: the pads' closed forms were said twice)."""
+def _channel_warnings(r: _Ready, corners: Optional[Sequence[str]] = None) -> List[str]:
+    """The channel's own warnings, then its extraction's, then its corners' run warnings once solved
+    (:func:`_corner_warnings`, Step E fix I1; only ``corners`` when given), each once: a channel input's
+    "net X, path N: words" is left out when the extraction says "leg M (X): words", the same net and words
+    (the queued de-duplication: the pads' closed forms were said twice)."""
     said = {(m["net"], m["body"]) for w in r.extraction.warnings if (m := _LEG_WARNING.fullmatch(w))}
     own = [w for w in r.warnings if not ((m := _PATH_WARNING.fullmatch(w)) and (m["net"], m["body"]) in said)]
-    return list(dict.fromkeys(own + list(r.extraction.warnings)))
+    return list(dict.fromkeys(own + list(r.extraction.warnings) + _corner_warnings(r, corners)))
 
 
 def _too_large(estimate: Dict[str, Any]) -> bool:
@@ -2069,6 +2134,15 @@ class _IbisEnd:
 
 def _uses_ibis(ch: SiChannel) -> bool:
     return bool((ch.driver is not None and ch.driver.model) or any(r.model for r in ch.receivers))
+
+
+def _channel_corners(ch: SiChannel) -> List[str]:
+    """The corners a channel runs at, from the project alone (as :func:`_prepare` and
+    :func:`_prepare_ibis` choose them): a channel of simple ends ``nominal``; with an IBIS end its IBIS
+    driver's corners, or typ, min and max under a simple driver (Step E fix M2: checked before any work)."""
+    if not _uses_ibis(ch):
+        return [NOMINAL]
+    return list(ch.driver.corners) if ch.driver is not None and ch.driver.model else list(IBIS_CORNERS)
 
 
 def _blocked_of(name: str, b: _Blocked) -> Dict[str, Any]:
@@ -2197,6 +2271,27 @@ def _ibis_ramp_0_100_s(model, corner: str) -> Tuple[float, str]:
     return t_r, f"{corner}: t_r = {t_r:.6g} s, the shorter 20-80 % time of [Ramp] ({dt:.6g} s, {where}) / 0.6"
 
 
+def _ibis_ramp_na_warnings(model, corner: str, who: str) -> List[str]:
+    """Step E fix M1 (review I M1): each [Ramp] edge that is NA (or not a positive time) at ``corner``,
+    said, never silent: :func:`_ibis_ramp_0_100_s` then takes the other edge's [Ramp] alone, and that
+    edge's V-T tables are not consulted (both NA: the full-swing V-T tables). ``who`` names the driver."""
+    if model.ramp is None:
+        return []                          # no [Ramp] at all: the t_r note names the V-T tables used
+    missing = [e for e in ("r", "f")
+               if (v := getattr(getattr(model.ramp, f"dv_dt_{e}"), corner)) is None or not v.dt_s > 0]
+    if not missing:
+        return []
+    if len(missing) == 2:
+        return [f"{who}: [Ramp] dV/dt_r and dV/dt_f are both NA at the {corner} corner: t_r there comes from "
+                "the full-swing V-T tables (solve.ibis_rise_0_100_s)"]
+    (e,) = missing
+    other = "f" if e == "r" else "r"
+    return [f"{who}: [Ramp] dV/dt_{e} is NA at the {corner} corner: t_r there is the [Ramp] "
+            f"dV/dt_{other} edge alone; the dV/dt_{e} edge's V-T tables are not consulted, so a faster "
+            f"dV/dt_{e} edge would not set t_r (the extraction's short rule, the merge decisions, the start "
+            "step and the corner order read it)"]
+
+
 def _ibis_end_warnings(built: Dict[str, Any], ends: Dict[str, Dict[str, _IbisEnd]]) -> Tuple[List[str], set]:
     """The ends' warnings once each (notes: one entry per distinct message per channel): each pin's
     assembly warnings and its element's (the builder's ``NAME (KIND): words``) over every corner, the ends
@@ -2295,8 +2390,11 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
         ends[c] = {**({d.pin: end(d.pin, d.model, d.buffer, c, "driver")} if d.model else {}),
                    **{x.pin: end(x.pin, x.model, x.buffer, c, "receiver") for x in ch.receivers if x.model}}
     stims, t_r_c, notes = {}, {}, {}
+    ramp_warn: List[str] = []              # Step E fix M1
     for c in corners:
         if d.model:
+            ramp_warn += _ibis_ramp_na_warnings(ends[c][d.pin].assembled.model, c,
+                                                f"si model {d.model}, driver {d.pin}")
             try:
                 edge, notes[c] = _ibis_ramp_0_100_s(ends[c][d.pin].assembled.model, c)
             except ValueError as e:
@@ -2341,7 +2439,8 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
         progress(f"{plan.name}: building the circuit (corners {', '.join(corners)})")
     if reused is None:
         inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
-                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct)
+                                  workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct,
+                                  cancelled=cancelled)
         _check_cancel(cancelled, what)
         if inputs.blocked:
             raise _Blocked(E.SI_CHANNEL_BLOCKED,
@@ -2374,6 +2473,7 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
         return lambda name, node: simple_receiver(name, node, c_in_f=float(x.c_in_f),
                                                   thresholds=x.thresholds).subcircuit
     built, thresholds, th_notes, overshoot, levels, starts = {}, {}, [], {}, {}, {}
+    th_by: Dict[str, List[str]] = {}      # Step E fix M3: each corner's threshold notes
     for c in order:
         try:
             ce = B.ChannelEnds(B.ChannelEnd(d.pin, driver_of(c)),
@@ -2396,6 +2496,7 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
             th, more = (receiver_thresholds(x.thresholds, model=ap.model, file=files[x.model].file, corner=c)
                         if ap is not None else receiver_thresholds(x.thresholds))
             thresholds[c][x.pin] = th
+            th_by.setdefault(c, []).extend(f"receiver {x.pin} ({c}): {n}" for n in more)
             th_notes += [f"receiver {x.pin} ({c}): {n}" for n in more]
             if ap is not None and ap.overshoot is not None:
                 overshoot[c][x.pin] = ap.overshoot
@@ -2449,7 +2550,15 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
          *(a for c in order for a in stims[c].assumptions), *(a for c in order for a in built[c].assumptions),
          *loss_notes, *th_notes,
          *(a for c in corners for e in ends[c].values() for a in e.assembled.assumptions)]))
-    warnings += [w for f in files.values() for w in f.warnings] + end_warn
+    common = [*IBIS_ASSUMPTIONS, t_r_note, f"copper at {temp_c:g} degC ({temp_from})", *loss_notes]
+
+    def corner_notes(c: str) -> List[str]:
+        """Step E fix M3: the corner's own view: the channel's common notes, then that corner's stimulus,
+        element (C_comp, package) and assembly notes, each naming the corner (the export's header)."""
+        own = [*stims[c].assumptions, *built[c].assumptions,
+               *(a for e in ends[c].values() for a in e.assembled.assumptions)]
+        return list(dict.fromkeys([*common, *th_by.get(c, []), *(f"{c} corner: {a}" for a in own)]))
+    warnings += [w for f in files.values() for w in f.warnings] + end_warn + ramp_warn
     reach = so.arrival_delays(circuit, built[first].probes[d.pin])
     warnings += [f"probe {pin}: not reached from the driver's pad through the circuit's elements: its "
                  "windows start at the stimulus' edge times" for pin, node in built[first].probes.items()
@@ -2464,10 +2573,10 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
         arrival = {pin: arrival_reach.get(node, 0.0) for pin, node in built[c].probes.items()}
         views[c] = _Ready(plan, ch, extraction, built[c], stims[c], t_r_c[c], notes[c], starts[c], window,
                           allowance, total, corners, thresholds[c], levels[c][0], levels[c][1], loss,
-                          estimate, pct, assumptions, warnings, arrival, overshoot=overshoot[c])
+                          estimate, pct, corner_notes(c), warnings, arrival, overshoot=overshoot[c])
     doc = _ibis_ends_doc(ch, files, ends, corners, stims, t_r_c, notes, levels, thresholds, overshoot)
     return dataclasses.replace(views[first], t_r_s=t_r, t_r_note=t_r_note, views=views, order=order, ibis=doc,
-                               extracted=extracted)
+                               extracted=extracted, assumptions=assumptions)     # every corner's: the solve's
 
 
 def _ibis_ends_doc(ch: SiChannel, files, ends, corners, stims, t_r_c, notes, levels, thresholds,
@@ -2524,7 +2633,7 @@ def _ibis_model_doc(r: _Ready) -> Dict[str, Any]:
         "shortest_line_delay_s": b.shortest_line_delay_s, "limiting_line": b.limiting_line,
         "merge_bound_pct_of_swing": b.merge_bound_pct_of_swing,
         "circuit_elements": len(b.circuit.elements),
-        "circuit_elements_per_corner": {c: len(v.built.circuit.elements) for c, v in r.views.items()},
+        "circuit_element_count": {c: len(v.built.circuit.elements) for c, v in r.views.items()},  # per corner
     })
     return doc
 
@@ -2564,7 +2673,7 @@ def _spice_path(path, folder_default: Path, stem: str, base: str, corner: str) -
     return out
 
 
-def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner: str = NOMINAL,
+def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner: Optional[str] = None,
                     confirm_large: bool = False, out_dir=None, workers: Optional[int] = None,
                     progress: Progress = None, cancelled: Cancel = None,
                     session: Optional[Session] = None) -> Dict[str, Any]:
@@ -2575,10 +2684,15 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     flattened; ``.tran h window 0 h``: the maximum internal step is h): only element lines, ``.tran``
     and ``.end`` (A7: never ``.control``, ``shell``, ``.include``), the header carrying Coppernicus's
     version, the channel, the corner and what the solve reports (its assumptions and warnings, each
-    once) in ASCII, never a path. The path and the channel are checked before any work. ``path``: a
-    ``.cir``, ``.sp`` or ``.spice`` file (replaced if it exists; never ``.net``), by default
-    ``<project>_<channel>_si_<corner>.cir`` in ``out_dir`` (default: this session's folder). Returns
-    {kind, project, channel, corner, netlist_file, size_bytes, step_s, stop_s, probes {pin: the
+    once; the per-corner element notes and run warnings of that corner only) in ASCII, never a path. The
+    path, the channel and the corner are checked before any work (the library read, the extraction).
+    ``corner``: one of the channel's corners; None (the default) is ``typ`` for a channel with an IBIS
+    end and ``nominal`` for one of simple ends (Step E fix M2). A model not in the IBIS library is an
+    error here (``si_ibis_not_in_library``, exit 2 at the CLI, the hint naming ``coppernicus si ibis
+    import``), not a channel left not judged as in :func:`solve_si`: there is no netlist to write
+    without it. ``path``: a ``.cir``, ``.sp`` or ``.spice`` file (replaced if it exists; never ``.net``),
+    by default ``<project>_<channel>_si_<corner>.cir`` in ``out_dir`` (default: this session's folder).
+    Returns {kind, project, channel, corner, netlist_file, size_bytes, step_s, stop_s, probes {pin: the
     netlist's vector, e.g. "v(n3_clk)"}, accuracy (the native run's), assumptions, warnings,
     versions, stats}. The native solve's estimate gates as in :func:`solve_si` (``confirm_large``).
     Coppernicus never runs the netlist (D1)."""
@@ -2592,6 +2706,15 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     if blocked:
         raise _none_left(path_p, blocked, "solved")
     (plan,) = plans
+    ch = proj.si.channel(plan.name)
+    corners = _channel_corners(ch)        # Step E fix M2: before the library read and the extraction
+    default = corner is None
+    if default:
+        corner = "typ" if _uses_ibis(ch) else NOMINAL
+    if corner not in corners:
+        said = f"the default corner {corner}" if default else f"no corner {corner!r}"
+        raise ServiceError(E.INVALID_INPUT, f"{path_p.name}: channel {plan.name} has {said} (its corners: "
+                           f"{', '.join(corners)})", f"give one of {', '.join(corners)} (--corner)")
     stackup, settings = _stackup(board, proj, path_p.name), _settings(proj)
     n, _ = _workers(workers)
     stem = safe_file_name(path_p.stem)
@@ -2625,10 +2748,10 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
                    f"{acc['timestep_err_pct_of_swing']:.3g} % of the swing) to the window's end "
                    f"{r.window_stop_s:.6g} s"]
     assumptions += list(SOLVE_ASSUMPTIONS) + list(ASSUMPTIONS) + list(stackup.assumptions)   # S M6
-    assumptions = list(dict.fromkeys(_ascii(a) for a in assumptions + r.assumptions
-                                     + r.extraction.assumptions))
+    own = r.views.get(corner, r).assumptions       # Step E fix M3: that corner's element notes only
+    assumptions = list(dict.fromkeys(_ascii(a) for a in assumptions + own + r.extraction.assumptions))
     stack_warn = [f"stackup: {w}" for w in stackup.warnings] + _pi_copper_warning(proj)
-    warnings = list(dict.fromkeys(_ascii(w) for w in load_warn + stack_warn + _channel_warnings(r)))
+    warnings = list(dict.fromkeys(_ascii(w) for w in load_warn + stack_warn + _channel_warnings(r, [corner])))
     built = r.views.get(corner, r).built   # Task 3.3: the corner's own circuit
     try:
         net = export_spice(built.circuit, step_s=step, stop_s=r.window_stop_s,

@@ -23,14 +23,22 @@ env:
   COPPERNICUS_REQUIRE_RUST: "1"
 
 jobs:
+  # The suite no longer fits one 40-minute job (about 43 min on ubuntu, over an hour on Windows): each
+  # leg runs in SHARD_COUNT shards. tools/ci_shards.py puts every tests/test_*.py in exactly one shard,
+  # balanced by measured durations (a new file is assigned too: tests/test_workflows.py checks it);
+  # tests/conftest.py collects only this shard's files from COPPERNICUS_TEST_SHARD. The checks that
+  # are not pytest (cargo, lint) run in shard 1 only.
   test:
-    name: pytest (${{ matrix.os }})
+    name: pytest (${{ matrix.os }}, shard ${{ matrix.shard }}/4)
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        shard: [1, 2, 3, 4]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      COPPERNICUS_TEST_SHARD: "${{ matrix.shard }}/4"
     steps:
       - uses: actions/checkout@v7
       - name: System libraries for Qt and VTK
@@ -63,7 +71,8 @@ jobs:
           rustup show active-toolchain
           rustc --version
           rustup component add llvm-tools
-      - name: coppermesh core tests (cargo)
+      - name: coppermesh core tests (cargo; shard 1)
+        if: matrix.shard == 1
         working-directory: tools/mesher_rs
         run: cargo test --release
       - name: Install, without PyPI's coppermesh
@@ -78,18 +87,23 @@ jobs:
         run: |
           uv run --no-sync python tools/mesher_rs/check_fma.py
           uv run --no-sync python tools/mesher_rs/check_digest.py
-      - name: Lint
-        if: runner.os == 'Linux'
+      - name: Lint (shard 1)
+        if: runner.os == 'Linux' && matrix.shard == 1
         run: uv run --no-sync ruff check src tests examples tools
+      - name: This shard's test files and the shards' estimated times
+        run: |
+          uv run --no-sync python tools/ci_shards.py
+          uv run --no-sync python tools/ci_shards.py --shard ${{ matrix.shard }}
       - name: Tests (the boards_local test skips by itself; the rust cases must not)
         if: runner.os != 'Linux'
         run: uv run --no-sync pytest -q
-      # On ubuntu tests/test_si_export.py runs once, in its own step below (-s: its log).
+      # On ubuntu tests/test_si_export.py runs once, in its own step below (-s: its log), in the shard
+      # that holds it (tools/ci_shards.py PINNED).
       - name: Tests but the SI export file (ubuntu; the boards_local test skips by itself)
         if: runner.os == 'Linux'
         run: uv run --no-sync pytest -q --ignore=tests/test_si_export.py
       - name: SI export tests and the example regression in ngspice, sizes and times in the log (ubuntu)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.shard == 1
         run: uv run --no-sync pytest -q -s tests/test_si_export.py
 
   # Intel macOS: Triangle publishes no x86_64 macOS wheel (and no sdist) for the version uv.lock

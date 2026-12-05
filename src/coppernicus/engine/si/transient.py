@@ -147,7 +147,7 @@ two checks name the elements at fault: a loop of branches that fix a voltage at 
 sources, inductors without ``i0_a``, capacitors with ``v0_v``) and a node held only by
 current-defining branches (current sources, capacitors without ``v0_v``, inductors with
 ``i0_a``). A node with no DC path to ground is rejected earlier, by the IR (``circuit.py``);
-AC-coupling capacitors are handled in M2.
+An AC-coupling (series) capacitor is refused by the IR builder in 0.6 (Q12: a floating node at DC).
 
 Time grid
 ---------
@@ -394,6 +394,7 @@ NEWTON_REL_TOL = 1e-9           # NEWTON_ABS_TOL_A + NEWTON_REL_TOL·|current|
 NEWTON_VOLTAGE_LIMIT_V = 0.5    # an iteration moves no nonlinear element's voltage by more than this
 NEWTON_LU_CACHE = 8             # Jacobian factorizations kept (least recently used dropped)
 NEWTON_BACKTRACK_HALVINGS = 10  # halvings of a step whose residual does not shrink enough (then taken)
+MAX_EXTRAPOLATION_SPANS = 1000  # own: stretches kept per table conductance; later ones widen the last (said)
 
 
 def _checked_kernel(kernel):
@@ -557,6 +558,11 @@ class Device:
         return []
 
     def warnings(self) -> List[str]:
+        return []
+
+    def extrapolations(self) -> List["TableExtrapolation"]:
+        """For a table device: each element used outside its table in the run, with when
+        (:class:`TableExtrapolation`, Step E fix I1). None by default."""
         return []
 
     def sampled(self, values: np.ndarray) -> None:
@@ -775,7 +781,8 @@ class TableConductanceDevice(_TwoTerminal):
     quantity so that every evaluation is vectorised over the elements. At a table point the slope
     is the one of the segment above it. No stamps: the element enters only through
     :meth:`linearize`. ``commit`` records the range of V over the accepted solutions, for the
-    extrapolation warning."""
+    extrapolation warning, and each stretch of consecutive accepted solves at which V lies outside
+    the table (:meth:`extrapolations`, Step E fix I1: when the data was left, not only that it was)."""
 
     nonlinear = True
     has_step_hooks = True
@@ -802,6 +809,12 @@ class TableConductanceDevice(_TwoTerminal):
         self.k = np.ones(m)                                 # k(t) of the current solve (1: none given)
         self.seen_lo = np.full(m, np.inf)
         self.seen_hi = np.full(m, -np.inf)
+        self._outside = np.zeros(m, dtype=bool)             # V outside the table at the last commit
+        self._n_outside = 0
+        self._since = np.zeros(m)                           # the open stretch's first solve time
+        self._t_last = 0.0                                  # the last commit's time
+        self._spans: List[List[Tuple[float, float]]] = [[] for _ in range(m)]
+        self._capped = np.zeros(m, dtype=bool)
         self.jumping: List[str] = []
         # index arrays and a flat table for the per-iterate work (task 2.2: fewer NumPy calls, the same
         # arithmetic). A ground (−1) terminal reads a 0.0 appended to the iterate: v(a) − 0.0 and
@@ -924,6 +937,39 @@ class TableConductanceDevice(_TwoTerminal):
         v = self.evaluate(x, t_s, None)[1]
         np.minimum(self.seen_lo, v, out=self.seen_lo)
         np.maximum(self.seen_hi, v, out=self.seen_hi)
+        out = (v < self.v_first) | (v > self.v_last)       # the warning's test, per solve
+        if self._n_outside or out.any():
+            for j in np.flatnonzero(out != self._outside).tolist():
+                if out[j]:                                  # a stretch begins at this solve
+                    self._since[j] = t_s
+                else:                                       # it ended at the previous solve
+                    self._close(j, self._t_last)
+            self._outside = out
+            self._n_outside = int(np.count_nonzero(out))
+        self._t_last = t_s
+
+    def _close(self, j: int, t_end: float) -> None:
+        spans = self._spans[j]
+        if len(spans) < MAX_EXTRAPOLATION_SPANS:
+            spans.append((float(self._since[j]), float(t_end)))
+        else:                                               # the cap: the last stretch widens to cover it
+            spans[-1] = (spans[-1][0], float(t_end))
+            self._capped[j] = True
+
+    def extrapolations(self) -> List["TableExtrapolation"]:
+        """Each element whose V left its table in the run: its range, its table's and the stretches
+        of accepted solves outside the table (:class:`TableExtrapolation`). Call once, after the run."""
+        for j in np.flatnonzero(self._outside).tolist():   # still outside at the run's last solve
+            self._close(j, self._t_last)
+        self._outside[:] = False
+        self._n_outside = 0
+        out = []
+        for j, e in enumerate(self.elements):
+            if self._spans[j]:
+                out.append(TableExtrapolation(e.name, float(self.seen_lo[j]), float(self.seen_hi[j]),
+                                              float(self.v_first[j]), float(self.v_last[j]),
+                                              tuple(self._spans[j]), bool(self._capped[j])))
+        return out
 
     def jumps_s(self, stop_s, start_s=0.0):
         """None of its own: k(t)'s jumps are its excitations', which the engine lists. Only notes
@@ -980,6 +1026,25 @@ def register_device(element_type: type, device_class: type) -> None:
     _DEVICES[element_type] = device_class
 
 
+@dataclass(frozen=True)
+class TableExtrapolation:
+    """A table conductance whose V = v(a) − v(b) left its table's points in the run (the extrapolation
+    warning as data, Step E fix I1): ``element`` its name, the range reached ``v_min_v`` … ``v_max_v``,
+    its table's first and last points ``table_first_v`` / ``table_last_v``, and ``spans_s``, each stretch
+    of consecutive accepted solves (grid and sub-step solves, the operating point at t = 0 included) at
+    which V lay outside the table, as (first, last) solve time in s (one solve: first == last). After
+    :data:`MAX_EXTRAPOLATION_SPANS` stretches the last one widens to cover every later one
+    (``spans_capped``): wider, never narrower, than the solves outside."""
+
+    element: str
+    v_min_v: float
+    v_max_v: float
+    table_first_v: float
+    table_last_v: float
+    spans_s: Tuple[Tuple[float, float], ...]
+    spans_capped: bool = False
+
+
 @dataclass
 class TransientResult:
     """Waveforms on the grid ``times_s`` (k·h): ``node_voltages_v`` per probe, ``source_currents_a``
@@ -990,7 +1055,9 @@ class TransientResult:
     ``n_factorizations`` (LU factorizations, the operating point included; with nonlinear devices
     one per distinct Newton Jacobian), ``n_solves`` (time-step solves), ``newton_iterations`` (linear
     solves of the Newton iterations, the operating point included; 0 without nonlinear devices) and
-    ``newton_max_iterations`` (the most in one solve); ``assumptions`` and ``warnings`` as data."""
+    ``newton_max_iterations`` (the most in one solve); ``assumptions`` and ``warnings`` as data;
+    ``table_extrapolation``: each table conductance used outside its table, with the stretches of
+    solves where it was (:class:`TableExtrapolation`; the warnings say the same in words)."""
 
     times_s: np.ndarray
     node_voltages_v: Dict[str, np.ndarray]
@@ -1007,6 +1074,7 @@ class TransientResult:
     newton_iterations: int = 0
     newton_max_iterations: int = 0
     line_waves: Optional["LineWaves"] = None
+    table_extrapolation: Tuple[TableExtrapolation, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1288,6 +1356,7 @@ def simulate(circuit: Circuit, step_s: float, stop_s: float, *, be_substeps: int
         n_solves=len(plan.times), assumptions=assumptions, warnings=warnings,
         newton_iterations=newton.iterations if newton else 0,
         newton_max_iterations=newton.max_iterations if newton else 0,
+        table_extrapolation=tuple(e for d in devices for e in d.extrapolations()),
         line_waves=None if waves is None else LineWaves(
             np.concatenate([[0.0], plan.times]), waves, tuple(wave_cols), np.concatenate(wave_delays)))
 

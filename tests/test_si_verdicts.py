@@ -36,6 +36,7 @@ from coppernicus.si_verdicts import (
     Verdict,
     check_limits,
     combine,
+    held,
     ibis_overshoot_limits,
     ibis_thresholds,
     judge_delay,
@@ -737,10 +738,10 @@ def test_corner_and_solve_verdict_blocks_of_the_solve_document():
     assert (verdict, note) == ("fail", SOLVE_NOTE)
     assert [(f["corner"], f["item"]) for f in failed] == [("min", "levels_reached_v"),
                                                           ("min", "noise_margin_v")]
-    ranked_ids = {id(v) for v in ranked(good)} | {id(v) for v in ranked(low)}
-    want = [(c, v.item) for c, vs in (("typ", good), ("min", low)) for v in vs
-            if v.verdict == NOT_JUDGED and id(v) not in ranked_ids]
+    held_ids = {id(v) for v in held(good)} | {id(v) for v in held(low)}
+    want = [(c, v.item) for c, vs in (("typ", good), ("min", low)) for v in vs if id(v) in held_ids]
     assert [(n["corner"], n["item"]) for n in not_judged] == want
+    assert not any(v.ranked_only for vs in (good, low) for v in vs if id(v) in held_ids)
     assert solve_verdict({"typ": good})[0] == combine(good)[0] == PASS
     assert solve_verdict({})[0] == NOT_JUDGED
 
@@ -941,3 +942,53 @@ def test_limit_keys_presets_and_bounds_have_one_rule_with_the_project():
     for limits in cases:
         loaded = accepts(lambda x: project._si_limits_in(x, "c"), limits)
         assert accepts(check_limits, limits) == loaded, limits
+
+
+def _monotonic(v_high=3.3):
+    """A clean rising edge from 0 at 1 ns to v_high at 1.2 ns, then flat: no ringback, settled."""
+    return _pwl([(1.0e-9, 0.0), (1.2e-9, v_high)])
+
+
+def test_an_item_with_no_limit_set_never_holds_the_verdict_back():
+    """Step E review W I4 (coordinator ruling): an entry the user set no limit for is informational, with
+    or without a value. A monotonic, settled edge with thresholds and an overshoot limit but no ringback
+    limit: its ringback entry has no value ("no ringback") and no limit; it stays among the verdicts with
+    its reason, is not ranked (no value to rank) and is never listed as not judged, so the channel's
+    verdict is the judged items' pass (before: not judged, exit 3). The same for a delay not measured."""
+    from coppernicus.signal_integrity import solve_verdict
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    got = judge_edge(_measure(_monotonic(), th), probe="R", edge_index=0, thresholds=th,
+                     limits={"overshoot_v": 0.5})
+    (rb,) = [x for x in got if x.item == "ringback_margin_v"]
+    assert (rb.verdict, rb.value, rb.limit, rb.ranked_only) == (NOT_JUDGED, None, None, True)
+    assert rb.reason.startswith("no limit set (limits.ringback_margin_v)") and "monotonic" in rb.reason
+    assert rb not in ranked(got) and rb not in held(got)
+    assert held(got) == []
+    assert solve_verdict({"typ": got})[:1] == (PASS,) and solve_verdict({"typ": got})[3] == []
+    assert combine(got)[0] == PASS
+    t = np.arange(0, 401) * 10e-12
+    flat = pad_to_pad_delay(t, np.interp(t, [0.5e-9, 0.7e-9], [0.0, 3.3]), np.zeros_like(t),
+                            Edge(RISING, 0, 4e-9), v_low_v=0.0, v_high_v=3.3, vinl_v=0.8, vinh_v=2.0)
+    (d50,) = [x for x in judge_delay(flat, probe="R", edge_index=0, receiver_settled=True, thresholds=th)
+              if x.item == "delay_50_s"]
+    assert d50.value is None and d50.ranked_only and held([d50]) == []
+
+
+def test_a_limit_or_threshold_that_could_not_judge_still_holds_the_verdict_back():
+    """The other side of the I4 ruling: an entry WITH a limit or threshold that could not be judged stays
+    held: a ringback limit on an edge that has not settled, and a receiver with no thresholds (Step D:
+    threshold-less is exit 3; its threshold items are held, never informational: the channel's verdict,
+    ``signal_integrity._solve_channel``, is not judged whenever this list is not empty)."""
+    from coppernicus.signal_integrity import solve_verdict
+    th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
+    unsettled = _pwl([(1.0e-9, 0.0), (1.2e-9, 3.3), (4.9e-9, 3.3), (5.0e-9, 2.9)])   # moves at the end
+    got = judge_edge(_measure(unsettled, th), probe="R", edge_index=0, thresholds=th,
+                     limits={"ringback_margin_v": 0.2})
+    (rb,) = [x for x in got if x.item == "ringback_margin_v"]
+    assert rb.verdict == NOT_JUDGED and rb.limit == 0.2 and not rb.ranked_only and rb in held(got)
+    bare = judge_edge(_measure(_monotonic(), None), probe="R", edge_index=0, thresholds=None,
+                      limits={"overshoot_v": 0.5})
+    _, _, _, not_judged = solve_verdict({"typ": bare})
+    assert {x["item"] for x in not_judged} >= {"vil_crossings", "vih_crossings", "noise_margin_v",
+                                                "ringback_margin_v"}
+    assert all(x["reason"].startswith("no input thresholds") for x in not_judged)

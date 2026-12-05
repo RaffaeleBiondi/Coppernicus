@@ -14,6 +14,11 @@ teaches an agent the workflow and the rules (verdicts only against the user's li
 current-density default as attention only, mean |J| rather than peaks).
 Install it with `cp -r skills/analyzing-pdn-with-coppernicus ~/.claude/skills/`.
 
+From 0.6 the server also analyses signal integrity (single lines; the app's SI pages come in
+0.6.x): see [Signal integrity](#signal-integrity). Its skill,
+[`skills/analyzing-si-with-coppernicus`](../skills/analyzing-si-with-coppernicus/SKILL.md),
+installs the same way (`cp -r skills/analyzing-si-with-coppernicus "$HOME/.claude/skills/"`).
+
 ## Register the server
 
 The server speaks MCP over stdio. It opens no network port. Use absolute paths everywhere,
@@ -85,7 +90,15 @@ input.
 | `solve_tolerance` | `project_path`, `skip_ac`?, `skip_noise`?, `confirm_large`?, `use_board_fields`?, `mesher`? | Each load's tolerance stack-up (DC drop + accuracy, ripple + transient, their total): the document of `coppernicus tolerance --json`, with its CSV, every AC and noise solve it needs sized first. Judged only against the tolerances the user set, and only when every part is known; KiPI's transient estimate is shown, never judged. See [Tolerance stack-up](#tolerance-stack-up). |
 | `propose_fields` | `project_path` or `result_id` | The KiCad `PI_*` field text that describes a project's rails and links (or one solved rail), part by part, to paste into KiCad (for a power tree, give its `project_path`: a tree's id is refused). See [Proposing fields](#proposing-fields). |
 | `read_project` | `project_path` | A project file as written (rails, sources, loads, limits, links, settings; unknown keys included), checked by the project loader, with the board it names. |
-| `write_project` | `project_path`, `board_path`?, `rails`?, `remove_rails`?, `links`?, `remove_links`?, `settings`?, `use_board_fields`?, `from_project`?, `overwrite`? | Creates or edits a project file for the user. See [Editing projects](#editing-projects). |
+| `write_project` | `project_path`, `board_path`?, `rails`?, `remove_rails`?, `links`?, `remove_links`?, `settings`?, `use_board_fields`?, `from_project`?, `overwrite`?, `si`? | Creates or edits a project file for the user. See [Editing projects](#editing-projects). `si` replaces the project's whole `si:` section (channels, models, materials, stackup variants, options), as `si_propose_channel`'s entry once the user confirmed it. |
+| `si_propose_channel` | `board_path`, `net`? or `driver`? (`REF.PIN`), `window_mm`? | A signal-integrity channel proposal, as `coppernicus si propose --json`: the nets through series parts (values read from their KiCad Value), shunt parts, the driver and receiver candidates, the reference nets per layer with their overlap, issues, and the `si: channels:` entry. Nothing in it is confirmed. Read-only. |
+| `si_extract` | `project_path`, `channels`? | The line constants of the project's SI channels, as `coppernicus si extract --json`: sections with Z0, delay, R, L, C, G per length and each one's estimated extraction error, discontinuities, material ranges, the Z0 verdict against `z0_min_ohm` / `z0_max_ohm`. A blocked channel gives its error, the others run. |
+| `si_solve` | `project_path`, `channels`?, `confirm_large`? | The SI transient, as `coppernicus si solve --json`: per channel and corner the accepted step and its error, every probe's measurements, the delays, the verdicts with their sources, the unmodelled-loss estimate, and the Z0 sections. Heavy: sized first. |
+| `si_sweep` | `project_path`, `channel`?, `kinds`?, `confirm_large`? | One channel solved per sweep value, as `coppernicus si sweep --json`: `corners`, `series_r_ohm`, `buffers`, `c_load_f`, `stackup_variants` (default: every kind the project defines), the comparison, one overlay PNG per kind. Heavy: the extractions are sized before any, the transients (expected and worst case) once built; each run is checked as `si_solve` checks a channel (`confirm_large`), the totals never. A cancel after a finished run keeps the finished runs. |
+| `si_export_spice` | `project_path`, `channel`?, `path`?, `corner`?, `confirm_large`? | One channel's built circuit as an ngspice netlist (`.cir`, `.sp`, `.spice`; by default in the server's output folder), as `coppernicus si export --json`: the file, its size, the step and stop, each probe's netlist vector. Never run by Coppernicus. Heavy: solved first. |
+| `si_ibis_import` | `path` | Copies a `.ibs` file (with the `.pkg` its [Package Model] names) or a `.pkg` file the user gave into the user's IBIS library, after parsing it; returns each file's `{library, sha256}` and `project_models`, the `si: models:` entries. Nothing else is written. |
+| `si_ibis_list` | none | The IBIS library's folder, where it comes from (`library_source`), its status, and each file (name, sha256, size, components, models, package models, `intact`). Read-only. |
+| `si_ibis_inspect` | `file` (an absolute path or a library file name), `sha256`? | What Coppernicus reads and uses of a `.ibs` or `.pkg` file: every keyword used or ignored with the reason, each model's status, [Model Spec], each pin's package per corner, the package models. Read-only. |
 | `report` | `result_ids`?, `path`? | Writes the offline HTML report (see [below](#html-report)) of the given results, by default every rail result still in memory, and returns its path, size and cell sizes. A tree's id alone (`["t1"]`) writes the power tree's page instead (every group, the VRM, load and link tables). It is meant for a person to open in a browser. |
 
 A summary's `problems` list is complete: every load, then the `top` current-crowding spots and
@@ -835,6 +848,54 @@ What it adds up and what the user enters: [Tolerance stack-up](tolerance.md); ev
   stderr with `--json`), and `--html [PATH]` writes one offline page with each load's parts and
   checks. In CI, the Action's `tolerance: true` input runs it (see [CI](ci.md)).
 
+### Signal integrity
+
+Single-line SI (0.6), through the same service as `coppernicus si`. The whole guide, with the
+project keys and the accuracy, is [signal-integrity.md](signal-integrity.md); the Claude Code
+skill is [analyzing-si-with-coppernicus](../skills/analyzing-si-with-coppernicus/SKILL.md).
+
+The flow: `si_propose_channel(board_path, driver="U1.1")` → show the proposal to the user, who
+confirms each series value, each reference net, the driver and the receivers → models (an IBIS
+file the user gives, through `si_ibis_import`, or simplified values the user gives) and the
+receivers' thresholds (the IBIS model's, a JESD8 preset the user chooses, or their own) →
+`write_project(..., si={...})` with `confirmed: true` only on what the user confirmed → `si_extract`
+→ `si_solve` → `si_sweep` → `si_export_spice`.
+
+- **Heavy calls.** `si_solve`, `si_sweep` and `si_export_spice` make their estimate first (the
+  extraction's cuts and time, the transient's grid steps, memory and time) and put it in the
+  result. Over this machine's memory or the run budget (4,000,000 grid steps per pair of runs,
+  `engine/si/solve.py`) nothing is solved and the call is refused with `solve_too_large`: tell the
+  user the estimate and ask before calling again with `confirm_large: true`; never confirm on
+  your own. A channel that goes over the budget while it runs is that channel's error, the
+  others kept. `si_extract` has no `confirm_large`.
+- **Verdicts (D8).** Receivers are judged only against the IBIS model's Vinh/Vinl and [Model
+  Spec] overshoot limits, a JESD8 preset the user chose, or the user's thresholds and `limits`;
+  each verdict names its source. Never invent a threshold or a limit, nor write one into the
+  project the user did not give. `not_judged` is an answer, never a pass: report each entry with
+  its reason and what would judge it (thresholds, a longer window, a limit, a model to import).
+- **Accuracy** (each section's extraction error, each corner's `timestep_err_v`, the
+  unmodelled-loss warning) is reported, never a fail.
+- **IBIS files.** Only from the user's IBIS library; a project names a file by name and sha256.
+  No MCP tool changes the library folder (the user runs `coppernicus si ibis library --set`).
+  Vendor IBIS files are often confidential: never quote their contents.
+- **Files** (CSV, PNG, summary JSON, netlist) go to the server's output folder; their paths are
+  in the result.
+
+Errors specific to SI, each with its hint:
+
+| Code | When |
+|---|---|
+| `si_not_confirmed` | `si_extract`: a reference net or a series value the channel needs is not confirmed (an unconfirmed driver, receiver or shunt part is only a warning there). |
+| `si_value_changed` | A confirmed series part's KiCad Value changed since it was confirmed (`from_value`). |
+| `si_channel_invalid` | A pin, part, net or layer the channel cannot have. |
+| `si_channel_blocked` | The channel's copper or paths are ambiguous or broken (the proposal's issues); in `si_solve`, `si_sweep` and `si_export_spice` also any part, reference net, driver or receiver not confirmed, each named. |
+| `si_ibis_not_in_library` | The model file the project names is not in the library (or only with another sha256): import it. |
+| `si_ibis_invalid` | A model, package or file that cannot be used as named. |
+| `ibis_invalid`, `ibis_library`, `file_not_found` | `si_ibis_import` / `si_ibis_inspect`: a file that does not parse or is over the reader's limit, a library folder that cannot be used, a missing file. |
+
+The shared codes (`solve_too_large`, `cancelled`, `solve_failed`, `mesher_unavailable`,
+`invalid_project`, `invalid_input`) mean what they mean for the PDN tools.
+
 ### Choosing the mesher
 
 The whole story, with how the two meshers compare: [the mesher](mesher.md).
@@ -1101,7 +1162,19 @@ uv run coppernicus noise project.coppernicus.yml --out results --json [--aggress
   [--no-board-fields]
 uv run coppernicus tolerance project.coppernicus.yml --out results --json [--skip-ac] [--skip-noise] \
   [--html [PATH]] [--no-board-fields]
+uv run coppernicus si propose board.kicad_pcb (--net NET | --driver REF.PIN) --json [--window-mm W]
+uv run coppernicus si extract project.coppernicus.yml --out results --json [--channel NAME]...
+uv run coppernicus si solve project.coppernicus.yml --out results --json [--channel NAME]... \
+  [--csv PATH] [--html [PATH]] [--confirm-large]
+uv run coppernicus si sweep project.coppernicus.yml --out results --json [--channel NAME] [--kind KIND]... \
+  [--csv PATH] [--html [PATH]] [--confirm-large]
+uv run coppernicus si export project.coppernicus.yml --spice channel.cir --json [--channel NAME] \
+  [--corner C] [--confirm-large]
+uv run coppernicus si ibis import|list|library|inspect ... --json
 ```
+
+The `si` commands also take `--json` (`si extract`, `si solve`, `si sweep` and `si export` take
+`--workers N` and `-v` as well); see [signal-integrity.md](signal-integrity.md#commands).
 
 `fields` lists a board's KiCad footprint fields and the rails they make, as the `board_fields`
 tool does. `solve` reads them by default; `--no-board-fields` ignores them for one run, as
@@ -1118,8 +1191,8 @@ Exit codes:
 | Code | Meaning |
 |---|---|
 | 0 | Done, and no limit you set was exceeded (or none was set). |
-| 1 | `solve`, `ac`, `noise`, `tolerance`: a limit you set was exceeded (a drop, a target, a noise margin, a tolerance). |
-| 3 | `solve`, `ac`, `noise`, `tolerance`: a limit you set could not judge something (the `not_judged` items). Precedence: 2, 1, 3, 0. |
+| 1 | `solve`, `ac`, `noise`, `tolerance`: a limit you set was exceeded (a drop, a target, a noise margin, a tolerance). `si extract`: a section's Z0 band outside the limits; `si solve`, `si sweep`: a limit or threshold failed. |
+| 3 | `solve`, `ac`, `noise`, `tolerance`: a limit you set could not judge something (the `not_judged` items). `si extract`, `si solve`, `si sweep`: an entry in `not_judged` (a receiver without thresholds, an edge not arrived or not settled, a limit held back). Precedence: 2, 1, 3, 0. |
 | 2 | Error, including a crash (a bug: code `internal_error`). stdout holds `{"error": {"code", "message", "hint"}}` with `--json`, and stderr a one-line message. A crash never exits 1. |
 
 `solve` writes the PNG maps and `<project>_summary.json` to `--out`, with or without `--json`.
@@ -1182,6 +1255,9 @@ setting with the others.
   map, while the numbers, the problems and the probes stay exact.
 - **KiCad footprint fields are read from `.kicad_pcb` files only**, not from ODB++, HyperLynx
   or snapshots. Remote sense cannot be a field yet.
+- **Signal integrity** is single-line in 0.6 (crosstalk in 0.7), has no app pages before 0.6.x
+  and no CI input (D17); its known limits are in
+  [signal-integrity.md](signal-integrity.md#known-limits-of-06).
 - **Tested** on macOS, with synthetic boards and the SDK's own client (in memory and over stdio).
   Registration in Claude Code and Claude Desktop follows their documented commands but has not
   been run in those hosts yet. The tests run in CI on Ubuntu, macOS and Windows, all required.
