@@ -1,5 +1,9 @@
 """Set-up shared by every test."""
 
+import importlib.util
+import os
+from pathlib import Path
+
 import pytest
 
 from coppernicus.triangle_standin import ensure_triangle_importable
@@ -7,6 +11,34 @@ from coppernicus.triangle_standin import ensure_triangle_importable
 # As the engine package does, before any test module imports KiPI (whose mesher imports triangle):
 # without Triangle, the stand-in takes its place.
 ensure_triangle_importable()
+
+TESTS = Path(__file__).resolve().parent
+_SHARD_FILES = None
+
+
+def ci_shards():
+    """tools/ci_shards.py (the CI's pytest shards), loaded by path: tools/ is not a package."""
+    spec = importlib.util.spec_from_file_location("ci_shards", TESTS.parent / "tools" / "ci_shards.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def pytest_ignore_collect(collection_path, config):
+    """With COPPERNICUS_TEST_SHARD="K/N" (the CI's matrix), collect only shard K's test files
+    (tools/ci_shards.py: every tests/test_*.py in exactly one shard). None, never False, for a file
+    kept: pytest's own --ignore still applies to it. Without the variable, every file."""
+    global _SHARD_FILES
+    value = os.environ.get("COPPERNICUS_TEST_SHARD")
+    path = Path(collection_path)
+    if not value or path.parent.resolve() != TESTS or not (path.name.startswith("test_")
+                                                            and path.suffix == ".py"):
+        return None
+    if _SHARD_FILES is None:
+        cs = ci_shards()
+        k, n = cs.parse(value)
+        _SHARD_FILES = frozenset(cs.shards(cs.test_files(TESTS.parent), n)[k - 1])
+    return True if f"tests/{path.name}" not in _SHARD_FILES else None
 
 
 @pytest.fixture(scope="session")
