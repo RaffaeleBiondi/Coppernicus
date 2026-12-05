@@ -1559,7 +1559,7 @@ until it is checked on a real board.
 
 | Part | What runs in SuperLU's symmetric mode | Pivoting |
 |------|---------------------------------------|----------|
-| `thermal` | the board temperature's heat model (`BoardThermalModel`, model.py:282), marked on the calling thread around its construction in `engine/thermal.py` | none (symmetric positive definite) |
+| `thermal` | the board temperature's heat model (`BoardThermalModel`, model.py:297), marked on the calling thread around its construction in `engine/thermal.py` | none (symmetric positive definite) |
 | `dc` | every other real factorization (outside the heat model's marker): the DC copper's direct solves (`SpdSolver`, spd.py:117, with SuperLU up to 200,000 unknowns) and, at any size, its fallback after a CG that did not converge (spd.py:163) | none (symmetric positive definite) |
 | `ac` | every complex factorization: the AC field solves, one per field frequency (field.py, fem.py:724), and so the noise and tolerance solves; process-wide, since KiPI solves the frequencies in its own threads | partial, threshold 0.1 (KiPI: SciPy's 1.0): the systems are indefinite |
 

@@ -451,6 +451,7 @@ def test_no_output_gives_a_ratio_or_percentage_of_a_margin_that_is_gone(past, tm
         assert not re.search(r"-\s*\d[\d.]*\s*%", text), where
         assert "% of its margin" not in text and "% of the margin" not in text, where
         assert not re.search(r"\binf\b", text, re.IGNORECASE), where
+        assert "so the victim fails" not in text and "of its margin, " not in text, where
     assert "margin none left: past its threshold" in texts["text"]
     assert "none left: past its threshold" in texts["html"] and "none left: past its threshold" in texts["ci"]
 

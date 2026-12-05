@@ -4,8 +4,8 @@ and ODB++ copper weights written in micrometres.
 tests/boards/kipi_features.epro2 is KiPI's own EasyEDA Pro sample (GPL-3.0 like this project),
 copied unchanged from KiPI 1.0.2's tests/data/easyeda/features.epro2 (built by its
 make_fixtures.py) and renamed: a small four-layer project made for its reader's tests. Its
-copper is not routed as a working board (no load reaches a source), so it is opened, listed and
-read, never solved."""
+copper is not wired as a working board (VOUT's two pads on F.Cu and B.Cu with no VOUT via, each
+GND pad on an island of its own), so a solve on it stops at KiPI's "no copper path" check."""
 
 import json
 from pathlib import Path
@@ -88,5 +88,25 @@ def test_an_odb_copper_layer_under_about_9_um_comes_with_a_warning(tmp_path, mon
 
 
 def test_a_thin_copper_layer_of_another_format_has_no_odb_warning(tmp_path, monkeypatch):
-    for fmt in ("kicad", "hyperlynx", "easyeda-epro2", ""):
+    for fmt in ("kicad-pcb", "kicad-ipc", "hyp", "easyeda-epro2", ""):
         assert not [w for w in _opened(tmp_path, monkeypatch, fmt, 0.006).warnings if w.startswith("ODB++")]
+
+
+def test_a_project_file_gives_the_rails_sources_and_loads_of_an_easyeda_pro_project(tmp_path, capsys):
+    """The project file names the board, the rail, its source and its load (no KiCad fields).
+    KiPI's sample is not wired as a working board: VOUT's two pads sit on F.Cu and B.Cu with no
+    VOUT via between them, so the solve reaches KiPI's own "no copper path" check and stops
+    there, as a solve error (exit 2), not an internal one."""
+    import shutil
+
+    from coppernicus.cli import EXIT_ERROR
+    from coppernicus.project import Load, Project, Rail, Source
+    shutil.copy(EPRO2, tmp_path / EPRO2.name)
+    path = Project(board=EPRO2.name, rails=[Rail("VOUT", sources=[Source("U1", 3.3, ["3"])],
+                                                loads=[Load("C1", 0.5, ["1"])])]).save(
+        tmp_path / "e.coppernicus.yml")
+    assert Project.load(path).rails[0].sources[0].ref == "U1"
+    assert main(["solve", str(path), "--json", "--out", str(tmp_path / "out")]) == EXIT_ERROR
+    err = json.loads(capsys.readouterr().out)["error"]
+    assert err["code"] == "solve_failed"
+    assert err["message"].startswith("VOUT: Load C1 has no copper path to the source (U1) on VOUT")

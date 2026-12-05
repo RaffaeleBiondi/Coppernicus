@@ -87,7 +87,7 @@ class _Collect(logging.Handler):
 # kipi/sources/odbpp/reader.py:208-232), so a layer of 6 to 9 oz written in ounces comes in at
 # 6 to 9 µm.
 ODB_THIN_COPPER_MM = 0.009
-ODB_FORMATS = ("odbpp", "easyeda-odb")          # KiPI's source_format of an ODB++ job
+ODB_FORMATS = ("odbpp", "easyeda-odb")          # an ODB++ job's source_format (odbpp/reader.py:510)
 EPRO2_FORMAT = "easyeda-epro2"
 
 
