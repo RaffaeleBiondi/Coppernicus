@@ -146,6 +146,18 @@ def acceptance(quantity: str, e_ours: float, e_k: float) -> float:
     return min(KIPI_C_TOL, 2 * e_ours + e_k)
 
 
+#: The first run (2026-12-05) failed on Z0, C11, C0_11, C12 of all three cuts (eps_eff within); investigated
+#: (the tests below, rows "X2b investigation"): a third reference (the FD port, +-0.1 %) agrees with ours to
+#: 0.009 % on the stripline, and KiPI itself converges to ours when its mesh grading is refined (its fixed
+#: GRADE 0.3: the element size at distance d from the trace is 0.3 d whatever ``fine_mm``, so halving
+#: ``fine_mm`` does not measure its far-field error and e_K under-estimated KiPI's error). The acceptance is
+#: not changed (Task 6.7: a failed check is never loosened): the check stays a recorded failure, expected
+#: here so that it alerts (strict) if it ever passes.
+X2B_FIRST_RUN_FAILED = ("X2b failed at its first run (2026-12-05) on Z0/C11/C0_11/C12; investigated: the "
+                        "reference's error estimate (KiPI's fixed mesh grading), not ours; acceptance kept")
+
+
+@pytest.mark.xfail(strict=True, reason=X2B_FIRST_RUN_FAILED)
 @pytest.mark.parametrize("case", CASES, ids=[c.name.split()[0] + "-" + c.name.split()[1] for c in CASES])
 def test_xcheck_x2b_extraction_vs_kipi_xsection(case):
     """X2b: every quantity of the cut within its pre-fixed acceptance (module docstring)."""
@@ -183,3 +195,70 @@ def test_xcheck_x2b_extraction_vs_kipi_xsection(case):
     assert reliable, "our discretisation estimate is not reliable on this cut (row: deviation recorded)"
     assert ok_all
     assert all(math.isfinite(r[1]) for r in rows)
+
+
+# ------------------------------------------------------------------------------ investigation (recorded)
+
+ENV_INVESTIGATE = "COPPERNICUS_XCHECK_INVESTIGATE"
+
+
+@pytest.mark.skipif(not __import__("os").environ.get(ENV_INVESTIGATE),
+                    reason=f"the X2b investigation is heavy (about 2 GB, a 1-million-node FD grid): set "
+                           f"{ENV_INVESTIGATE}=1 to run it")
+def test_xcheck_x2b_investigation_third_reference_on_the_stripline():
+    """Investigation of the X2b stripline result (Task 6.7 rule: a failed cross-check is investigated with a
+    third reference before blaming either): the LordOfTheOhms finite-difference reference ported in M1
+    (``tests/si_refs/fd.py``, MIT; its stated uncertainty +-0.1 % for striplines after extrapolation) on the
+    same cut (half domain of 1 mm with a zero-flux side: the field 0.9 mm from the trace's edge is below
+    1e-3 of the near field; the planes as the domain's bottom and top), grids 2.5, 1.25, 0.625 um (every
+    edge on the grid), Richardson at the observed order; and KiPI's own refinement f/1 .. f/16. Recorded
+    (deviation rows), not gated."""
+    from si_refs import fd
+    case = CASES[1]
+    vals = [fd.layered_line(d, width_mm=0.2, thickness_mm=T, trace_bottom_mm=0.2 - T / 2, height_mm=0.4,
+                            eps_bands=[(0.0, 0.4, 4.2)], mode="se", half_width_mm=1.0, top="ground").z_ohm
+            for d in (0.0025, 0.00125, 0.000625)]
+    z_fd = fd.richardson(vals)
+    ours, e_ours, _ = ours_extract(case)
+    f = kipi_default_fine(case)
+    kipi_z = [kipi_solve(case, f / 2 ** k)["Z0"] for k in range(5)]
+    d_ours = ours["Z0"] / z_fd.value - 1
+    d_kipi = [z / z_fd.value - 1 for z in kipi_z]
+    record({"id": f"X2b investigation {case.name} Z0 vs a third reference",
+            "reference": f"LordOfTheOhms FD reference (tests/si_refs/fd.py), grids 2.5/1.25/0.625 um, "
+                         f"observed order {z_fd.order:.3f}, Z0 {z_fd.value:.5f} ohm (stated uncertainty "
+                         f"+-0.1 %)",
+            "result": f"ours {100 * d_ours:+.3f} %; KiPI fine_mm f/1..f/16: "
+                      + ", ".join(f"{100 * x:+.3f} %" for x in d_kipi),
+            "acceptance": "recorded (investigation of a failed check)", "status": DEVIATION,
+            "measured": {"fd_z0": z_fd.value, "fd_order": z_fd.order, "ours_z0": ours["Z0"],
+                         "kipi_z0": kipi_z, "e_ours": e_ours}})
+    print(f"\nX2b investigation: FD {z_fd.value:.5f} (p {z_fd.order:.3f}); ours {100 * d_ours:+.3f} %; KiPI "
+          + ", ".join(f"{100 * x:+.3f}" for x in d_kipi))
+
+
+@pytest.mark.skipif(not __import__("os").environ.get(ENV_INVESTIGATE),
+                    reason=f"the X2b investigation is heavy (about 0.6 GB, 180 000 triangles): set "
+                           f"{ENV_INVESTIGATE}=1 to run it")
+@pytest.mark.parametrize("case", CASES, ids=[c.name.split()[0] + "-" + c.name.split()[1] for c in CASES])
+def test_xcheck_x2b_investigation_kipi_with_a_finer_grading(case, monkeypatch):
+    """Investigation of the X2b failure, second part: KiPI's own solve with its mesh grading refined.
+    KiPI's ``mesh(..., grade=GRADE)`` (GRADE 0.3, not an argument of ``solve``) is run with grade 0.3, 0.1
+    and 0.05 (its keyword default replaced for the call, its code unchanged), ``fine_mm`` its default / 8.
+    Recorded (deviation rows), not gated: the KiPI - ours difference per quantity at each grading."""
+    from kipi.noise.extract import xsection as kx
+    ours, e_ours, _ = ours_extract(case)
+    f = kipi_default_fine(case) / 8
+    by_grade = {}
+    for grade in (0.3, 0.1, 0.05):
+        monkeypatch.setattr(kx.mesh, "__defaults__", (grade,))
+        r = kipi_solve(case, f)
+        by_grade[grade] = ({q: r[q] / ours[q] - 1 for q in ours}, r["triangles"])
+    text = "; ".join(f"grade {g}: " + ", ".join(f"{q} {100 * d:+.3f} %" for q, d in dev.items())
+                     + f" ({n} triangles)" for g, (dev, n) in by_grade.items())
+    record({"id": f"X2b investigation {case.name}: KiPI vs ours as KiPI's grading is refined",
+            "reference": f"KiPI kipi.noise.extract.xsection.solve, fine_mm {f:g} (its default / 8), mesh "
+                         "grade 0.3 (its fixed value), 0.1, 0.05",
+            "result": text, "acceptance": "recorded (investigation of a failed check)", "status": DEVIATION,
+            "measured": {str(g): {"deviation": dev, "triangles": n} for g, (dev, n) in by_grade.items()}})
+    print(f"\nX2b investigation {case.name}: {text}")
