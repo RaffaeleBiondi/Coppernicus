@@ -333,14 +333,22 @@ def assemble_pin(index: IbisIndex, component: Optional[str], pin: str, *, corner
                              f"{comp_pm} of {where}")
         else:
             files = [index.file, *(i.file for i in package_indexes)]
-            shown = f" (the component's own [Package Model] {comp_pm} is shown)" if comp_pm else ""
+            if comp_pm == package_model:
+                own = " (the component's own [Package Model] names it too)"
+            else:
+                own = f" (the component's own [Package Model] is {comp_pm})" if comp_pm else ""
+            candidates = tuple(dict.fromkeys(n for i in (index, *package_indexes) for n in i.packages))
+            imp = (f"import the .pkg file that defines {package_model} (coppernicus si ibis import) and name "
+                   "it as the model's package pkg")
+            # Step E fix M7: the hint by case (no candidates: say none is defined)
+            if candidates:
+                hint = f"name one of {', '.join(candidates)} as the model's package model, or {imp}"
+            else:
+                hint = f"the files given define no package model at all: {imp}"
             issue("ibis_unknown_package_model",
                   f"the package model {package_model} the project names for pad {pin} (si: models: package: "
                   f"model) is defined in none of the files given ({', '.join(files)}); it is never replaced "
-                  f"silently{shown}",
-                  tuple(dict.fromkeys(n for i in (index, *package_indexes) for n in i.packages)),
-                  hint="name one of the candidates as the model's package model, or import the .pkg file "
-                       "that defines it (coppernicus si ibis import) and name it as the model's package pkg")
+                  f"silently{own}", candidates, hint=hint)
     if pm is None and named:
         pm = cache.package_model(named, [index, *package_indexes])
     pkg_pins = frozenset(pm.pin_numbers) if pm is not None and not pm.unsupported else None

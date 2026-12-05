@@ -473,6 +473,9 @@ def test_an_unknown_package_model_blocks_the_channel_naming_the_model_entry(tmp_
     assert by["IO"]["verdict"] == "error" and doc["verdict"] == "error"
     assert "ibis_unknown_package_model" in err["message"] and "si model io" in err["message"]
     assert "NOPE_PKG" in err["message"] and err["hint"]
+    # fix M7: the entry gives no .pkg, so the files define no package model: the hint says so, no candidate
+    assert err["hint"].startswith("the files given define no package model at all: import the .pkg file "
+                                  "that defines NOPE_PKG (coppernicus si ibis import)")
 
 
 def test_a_driver_model_that_fails_to_build_blocks_naming_the_pin(tmp_path, monkeypatch):
