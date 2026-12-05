@@ -285,8 +285,9 @@ driver's `edge_10_90_s`, an IBIS driver's [Ramp] or waveforms). Two edges closer
 ideal step and a sequence without a transition are refused. The transient runs to the later of
 `stop_s` and the last edge's ramp end plus a settling allowance of 10 round trips of the channel's
 total line delay, at least 10 ramps (`service.si.SETTLE_ROUND_TRIPS`); a shorter `stop_s` is
-extended, with a warning. The PRBS polynomials and the
-PRBS15 inversion are labelled UNVERIFIED (see [Validation](#validation)).
+extended, with a warning. The PRBS9 and PRBS15 registers, the PRBS15 inversion included, are
+verified against ITU-T O.150 §5.1 and §5.3; PRBS7 has no O.150 clause and stays UNVERIFIED (see
+[Validation](#validation)).
 
 ### Options
 
@@ -568,15 +569,44 @@ result's assumptions, until they are checked at the source or cross-checked inde
 
 - the material defaults and their ranges (above);
 - the JESD8 preset values (read from KiPI's table);
-- the ITU-T O.150 PRBS polynomials and the PRBS15 inversion (the period and balance of every PRBS
-  are checked exactly by the tests, independently of the citation);
-- the closed-form discontinuity models' worked examples (Johnson and Graham), the slot inductance
-  constant D, the Paul sections behind the multiconductor line model, Deuflhard (the Newton step's
+- the PRBS7 polynomial x^7 + x^6 + 1: ITU-T O.150 has no 127-bit sequence (the period and balance
+  of every PRBS are checked exactly by the tests, independently of the citation). PRBS9 and PRBS15
+  are verified ([below](#independent-cross-checks)), although a result's PRBS assumption line
+  still reads UNVERIFIED for every order in 0.6.0;
+- the closed-form discontinuity models' worked examples (Johnson and Graham), the slot
+  inductance's D (the slot length, as quoted from the book, which was not consulted; see the
+  [slot inductance](#independent-cross-checks) cross-check), the Paul sections behind the multiconductor line model, Deuflhard (the Newton step's
   monotonicity test for the IBIS buffers), Wang and Tan (the IBIS switching coefficients);
 - the textbook formulas behind the loss estimate (skin depth, the perturbation method, Wheeler's
   rule, the low-loss attenuation).
 
-<!-- TODO(6.7): Task 6.7 (independent cross-checks: ngspice on production circuits, KiPI's own cross-section solve, an open 2D field solver, an independent IBIS implementation, slot inductance, via closed forms, PRBS) is running. Add each "cross-checked against X within Y" statement here only with the number its 6.4 row records; items without a row stay UNVERIFIED. -->
+### Independent cross-checks
+
+Each check below compares Coppernicus with a tool or text written by others, on synthetic cases,
+against an acceptance fixed before its first run. Its rows (ids X1-X7) are in the table above. The
+tools are run by the developers' tests (`tests/si_xcheck/`, `tools/si_xcheck.py`), never bundled.
+
+- **Extraction vs atlc** (atlc 4.6.1, an open 2D field solver): Z0 cross-checked within 0.2 % on
+  a closed stripline and 0.33 % on a shielded microstrip (X2c).
+- **Extraction vs KiPI's own cross-section solve:** fail, investigated, reference-side (X2b). KiPI
+  grades its mesh at a fixed rate, so halving its finest element size underestimates its error.
+  On the stripline, Coppernicus agrees with the LordOfTheOhms finite-difference reference within
+  0.009 %.
+- **Transient vs ngspice:** the production channels (the IBIS example at typ, min and max, and
+  si-tight) exported and run in ngspice-47: the same circuit within 0.31 % of the swing (X1a).
+- **IBIS switching coefficients vs darter** (an independent IBIS implementation): Ku and Kd within
+  3.2e-4 of full scale on the synthetic file (X3). darter states no accuracy, so these rows are
+  deviations recorded, with the synthetic file's own generator as the second reference.
+- **PRBS:** PRBS9 and PRBS15 verified against ITU-T O.150 (05/96) §5.1 and §5.3 (X7). PRBS7
+  stays UNVERIFIED: the standard has no 127-bit sequence.
+- **Slot inductance:** an order-of-magnitude estimate (Johnson and Graham's closed form,
+  0.197 nH/mm × D × ln(D/W), D the slot length), which ignores the slot's width and the trace's
+  height. An independent PEEC check on synthetic slots (4 and 8 mm long, 0.5 to 2 mm wide, 0.1 to
+  0.8 mm under the trace) gave values 2 to 12 times smaller (X4).
+- **No feasible cross-check in 0.6:** KiCad's KIBIS (its command line has no simulator) and
+  openEMS for the via closed forms (its build is beyond this release); the via forms stay labelled
+  with their validity limits.
+- **Material defaults:** data citations, not solver-checkable: they stay UNVERIFIED (X6).
 
 ## For maintainers
 
