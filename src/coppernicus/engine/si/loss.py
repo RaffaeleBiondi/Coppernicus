@@ -596,9 +596,11 @@ def _truncation_pct(s_2h: float, s_box: float, s_box_2: Optional[float]) -> Tupl
     if d1 + d2 <= TRUNCATION_RESOLVED_PCT:
         return d1 + d2 * dipole, None
     ratio = d2 / d1 if d1 > 0.0 else math.inf
-    if ratio >= WEAK_REFERENCE_DECAY_RATIO:
-        return d1 + d2, (f"the box changes of S decay by only {ratio:.3g} per doubling ({d1:.3g} %, then "
-                         f"{d2:.3g} %): no reliable truncation estimate (the measured changes only)")
+    if ratio >= WEAK_REFERENCE_DECAY_RATIO:            # growing (>= 1) or decaying too slowly
+        how = "" if ratio >= 1.0 else " fast enough"
+        return d1 + d2, (f"the box changes of S do not decay{how} (ratio d2/d1 = {ratio:.3g} per box "
+                         f"doubling, at least {WEAK_REFERENCE_DECAY_RATIO:g} gives no estimate; {d1:.3g} %, "
+                         f"then {d2:.3g} %): no reliable truncation estimate (the measured changes only)")
     return d1 + d2 / (1.0 - ratio), None
 
 

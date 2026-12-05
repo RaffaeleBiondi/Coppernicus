@@ -823,3 +823,24 @@ def test_a_cut_without_its_skin_factor_is_not_estimated_with_the_cuts_reason():
     assert not e.r_ac_estimated and e.r_ac_ohm_per_m == e.r_dc_ohm_per_m and reason in e.r_ac_reason
     assert any(reason in a and "not estimated" in a for a in e.assumptions)
     assert loss.channel_loss([e], [1.0], waveform_error_pct_of_swing=1.0).warn
+
+
+def test_box_changes_that_grow_or_decay_slowly_are_said_so():
+    """Wording (Step E fix wave, carried from the sectperf merge): when the box changes of S decay too
+    slowly for a truncation estimate (ratio d2/d1 >= WEAK_REFERENCE_DECAY_RATIO, 0.5), the reason says
+    they do not decay, with the ratio: "decay by only 54.3" read as a decay when the changes grew 54x.
+    d1 = 0.1 %, d2 = 5.43 % (ratio 54.3, growing) and d2 = 0.07 % (ratio 0.7, decaying, too slowly); the
+    truncation is then the measured changes only, d1 + d2 (the relative changes as the function forms them:
+    1e-9 relative)."""
+    from coppernicus.engine.si.xsection_accuracy import WEAK_REFERENCE_DECAY_RATIO
+    s_2h = 1000.0
+    s_box = s_2h * 1.001                               # d1 = 0.1 %
+    for d2_pct, words in ((5.43, "do not decay (ratio d2/d1 = 54.3"),
+                          (0.07, "do not decay fast enough (ratio d2/d1 = 0.7")):
+        s_box_2 = s_box * (1.0 + d2_pct / 100.0)
+        trunc, weak = loss._truncation_pct(s_2h, s_box, s_box_2)
+        assert weak is not None and words in weak, weak
+        assert "decay by only" not in weak and f"at least {WEAK_REFERENCE_DECAY_RATIO:g}" in weak
+        assert trunc == pytest.approx(0.1 + d2_pct, rel=1e-9, abs=0.0)
+    trunc, weak = loss._truncation_pct(s_2h, s_box, s_box * 1.0002)       # ratio 0.2: estimated
+    assert weak is None
