@@ -621,8 +621,9 @@ def test_gate_the_corner_sweep_orders_the_corners_as_the_truth_ramp(ibis, tmp_pa
     corners = run["channel"]["corners"]
     assert corners["max"]["reused"] is False and corners["typ"]["reused"] and corners["min"]["reused"]
     assert Path(doc["files"]["overlay_png"]["corners"]).is_file()
-    problems = _unit_problems(doc)       # GC3; 3.3's model document counts the elements per corner (a count)
-    assert all(".channel.model.circuit_elements_per_corner." in p for p in problems), problems
+    assert not _unit_problems(doc), _unit_problems(doc)       # GC3, the elements per corner included
+    counts = run["channel"]["model"]["circuit_element_count"]
+    assert set(counts) == set(it.CORNERS) and all(isinstance(n, int) and n > 0 for n in counts.values())
 
 
 def test_a_variant_needing_a_smaller_step_searches_once_and_its_corners_reuse_it(ibis, tmp_path):

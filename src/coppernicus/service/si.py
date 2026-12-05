@@ -2425,7 +2425,7 @@ def _ibis_model_doc(r: _Ready) -> Dict[str, Any]:
         "shortest_line_delay_s": b.shortest_line_delay_s, "limiting_line": b.limiting_line,
         "merge_bound_pct_of_swing": b.merge_bound_pct_of_swing,
         "circuit_elements": len(b.circuit.elements),
-        "circuit_elements_per_corner": {c: len(v.built.circuit.elements) for c, v in r.views.items()},
+        "circuit_element_count": {c: len(v.built.circuit.elements) for c, v in r.views.items()},  # per corner
     })
     return doc
 

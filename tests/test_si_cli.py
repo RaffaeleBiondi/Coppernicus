@@ -103,9 +103,10 @@ def _cli(argv, capsys):
 
 
 # Keys whose numbers carry no unit (counts, indices, ratios, flags) and keys whose value is
-# not a number: everything else holding a number must name its unit.
+# not a number: everything else holding a number must name its unit. "_count": a number of things (the
+# count is its unit; a mapping under such a key holds counts, e.g. the IBIS model's elements per corner).
 UNIT_SUFFIXES = ("_mm", "_mm2", "_ohm", "_s", "_s_per_m", "_f", "_f_per_m", "_h", "_h_per_m", "_hz",
-                 "_pct", "_v", "_mb", "_bytes", "_ohm_m", "_per_k", "_mm_per_mm", "_pct_of_swing")
+                 "_pct", "_v", "_mb", "_bytes", "_ohm_m", "_per_k", "_mm_per_mm", "_pct_of_swing", "_count")
 UNITLESS = {"index", "depth", "leg", "next_kb", "eps_eff", "eps_r", "eps_r_fringe", "workers",
             "solves", "probes", "memory_hits", "disk_hits", "misses", "writes", "write_errors",
             "distinct_cuts", "legs", "sections", "cuts", "cached_cuts", "cuts_to_solve", "segments",
