@@ -153,7 +153,7 @@ from coppernicus.engine.si.sections import (
     SectionIssue,
     check_cancelled,
 )
-from coppernicus.engine.si.stackup import SiStackup
+from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR, SiStackup
 from coppernicus.engine.si.topology import NetGraph
 from coppernicus.engine.si.topology import Path as NetPath
 from coppernicus.engine.si.xsection import (
@@ -199,6 +199,25 @@ LOO_ETCH_TOP_WIDTH_REDUCTION = 0.7
 MIN_TOP_WIDTH_FRACTION = 0.5
 #: The probe of copper beyond the window is solved on this level (the coarsest of 3: 4h).
 PROBE_REFINEMENT = 0.25
+#: The section-merging path (internal): when False, the extraction takes the path as it was before it
+#: (every probe of a growth round solved, no pruning, merging or held far copper), kept for the
+#: equivalence gates (tests/test_si_sectmerge.py). Not an option.
+_SECTMERGE = True
+#: The relevance threshold (%, section merging): the spread of the line's Z and delay between the two
+#: extremes of copper beyond a lateral distance d from its edge (every copper layer of the cut filled with
+#: 0 V copper beyond d: the most capacitance; every plane cut at d: the least). Capacitance is monotone in
+#: grounded copper and floating or matrix copper lies between absent and grounded, so copper beyond d_rel,
+#: whatever it is, moves Z by at most this (delay is not bounded this way: the gates check it). 1/5 of the
+#: 0.1 % merge tolerance; at the noise floor of two full extractions (0.01-0.03 %), hence the grid check.
+D_REL_THRESHOLD_PCT = 0.02
+#: The distances from the line's edge at which the spread is solved, × h (the layer's default window /
+#: DEFAULT_WINDOW_H_FACTOR: the smallest dielectric gap next to the layer). Measured d_rel on the synthetic
+#: boards: about 12 h (microstrip) and 3 h (stripline).
+D_REL_GRID_H = (2.0, 3.0, 5.0, 8.0, 12.0, 16.0, 20.0)
+#: The net names of the d_rel cuts (the line and the 0 V copper): constant, so that one layer situation's
+#: cuts share their cache entries across nets and channels.
+D_REL_LINE_NET = "line (d_rel)"
+D_REL_ZERO_NET = "0 V (d_rel)"
 CACHE_ENV = "COPPERNICUS_CACHE_DIR"
 CACHE_SUBDIR = "si-xsection"
 CACHE_FORMAT = 1
@@ -1279,6 +1298,192 @@ def _reaches_side_wall(cut: Cut) -> bool:
                for c in cut.copper)
 
 
+@dataclass(frozen=True)
+class Relevance:
+    """The relevance distance of one layer situation (:func:`situation_key`): ``d_rel_mm`` from the line's
+    edge (None: not found on the grid, ``why`` says so; nothing is pruned, held or kept from growing
+    there), ``h_mm`` the layer's h, ``spreads`` the (d / h, |ΔZ| %, |Δτ| %) solved between the extremes
+    (None: a cut not extracted)."""
+    h_mm: float
+    d_rel_mm: Optional[float]
+    spreads: Tuple[Tuple[float, Optional[float], Optional[float]], ...]
+    why: str = ""
+
+    @property
+    def d_rel_h(self) -> Optional[float]:
+        return None if self.d_rel_mm is None else self.d_rel_mm / self.h_mm
+
+
+def _slabs(cut: Cut) -> List[CutCopper]:
+    """The reference copper on copper layers that spans the line's width (its planes in the cut)."""
+    s = cut.signal
+    return [c for c in cut.copper if c.role == ROLE_REFERENCE and c.layer
+            and c.u0_mm <= s.u0_mm + GRID_MM and c.u1_mm >= s.u1_mm - GRID_MM]
+
+
+def situation_key(cut: Cut) -> tuple:
+    """The layer situation of a cut, for d_rel: the line's layer, its z and width, and the facing z of the
+    nearest plane below and above it (None: none)."""
+    s = cut.signal
+    slabs = _slabs(cut)
+    below = max((c.z1_mm for c in slabs if c.z1_mm <= s.z0_mm + GRID_MM), default=None)
+    above = min((c.z0_mm for c in slabs if c.z0_mm >= s.z1_mm - GRID_MM), default=None)
+    r = lambda x: None if x is None else round(x, 6)          # noqa: E731
+    return (s.layer, r(s.z0_mm), r(s.z1_mm), r(s.u1_mm - s.u0_mm), r(below), r(above))
+
+
+def lateral_gap_mm(c: CutCopper, cut: Cut) -> float:
+    """How far ``c`` lies across from the line's edge (0: over or under it)."""
+    s = cut.signal
+    return max(c.u0_mm - s.u1_mm, s.u0_mm - c.u1_mm, 0.0)
+
+
+def _d_rel_cuts(rep: Cut, w0: float, h: float) -> List[Tuple[float, Cut, Cut]]:
+    """The two extremes at each grid distance d (D_REL_GRID_H) that fits the default window ``w0``: the
+    line of ``rep``, its planes across the whole window, the bands and masks of ``rep``; "fill" adds 0 V
+    copper beyond d on every copper layer of ``rep`` (both sides), "empty" cuts every plane at d."""
+    s = rep.signal
+    w = s.u1_mm - s.u0_mm
+    lo, hi = -w0, w0
+    sig = CutCopper(ROLE_SIGNAL, D_REL_LINE_NET, s.layer, -0.5 * w, 0.5 * w, s.z0_mm, s.z1_mm)
+    by_z = {}
+    for c in _slabs(rep):
+        by_z.setdefault((c.z0_mm, c.z1_mm), CutCopper(ROLE_REFERENCE, D_REL_ZERO_NET, c.layer, lo, hi,
+                                                       c.z0_mm, c.z1_mm))
+    planes = tuple(by_z[k] for k in sorted(by_z))
+    layers = sorted({(c.z0_mm, c.z1_mm, c.layer) for c in rep.copper if c.layer}
+                    | {(s.z0_mm, s.z1_mm, s.layer)})
+    out = []
+    for d in D_REL_GRID_H:
+        u, ul = sig.u1_mm + d * h, sig.u0_mm - d * h
+        if u + w >= hi - GRID_MM:
+            break
+        fill = planes + tuple(CutCopper(ROLE_REFERENCE, D_REL_ZERO_NET, lay, a, b, z0, z1)
+                              for z0, z1, lay in layers if (z0, z1) not in by_z
+                              for a, b in ((lo, ul), (u, hi)))
+        empty = tuple(CutCopper(ROLE_REFERENCE, D_REL_ZERO_NET, p.layer, ul, u, p.z0_mm, p.z1_mm)
+                      for p in planes)
+        out.append((d, Cut(sig, fill, rep.dielectrics, (lo, hi), rep.masks),
+                    Cut(sig, empty, rep.dielectrics, (lo, hi), rep.masks)))
+    return out
+
+
+def _d_rel_h(spreads: Sequence[Tuple[float, float]]) -> Optional[float]:
+    """d_rel / h from the (d / h, spread %) of the grid in order (inf: unknown): the first grid point whose
+    spread and the next one's are within D_REL_THRESHOLD_PCT (the grid check: a single point at the noise
+    floor does not decide); the decay between it and the point before (above the threshold) interpolated
+    log-linearly to the threshold. None: no such point."""
+    t = D_REL_THRESHOLD_PCT
+    for i in range(len(spreads) - 1):
+        d, x = spreads[i]
+        if x <= t and spreads[i + 1][1] <= t:
+            if i == 0:
+                return d
+            d0, x0 = spreads[i - 1]
+            if not math.isfinite(x0) or x <= 0.0:
+                return d
+            return d0 + (d - d0) * math.log(x0 / t) / math.log(x0 / x)
+    return None
+
+
+def _d_rel_job(cut: Cut, settings: ExtractorSettings) -> Tuple[float, float]:
+    """A d_rel cut's line Z (Ω) and delay (s/m), with full accuracy (3 levels, box; no skin): also a pool
+    worker's job."""
+    ex = extract_section(cut_cross_section(cut, settings).section, settings.mesh, settings.control)
+    z, d, _ = _line_terms(np.asarray(ex.c_f_per_m), np.asarray(ex.c0_f_per_m))
+    return float(z), float(d)
+
+
+def _stored_line(stored: Optional[dict]) -> Optional[Tuple[float, float]]:
+    """A stored d_rel cut's (Z, delay), or None when the entry is not one (a miss)."""
+    z = stored.get("z_line_ohm") if isinstance(stored, dict) else None
+    d = stored.get("delay_s_per_m") if isinstance(stored, dict) else None
+    if not (_real(z) and _real(d) and z > 0 and d > 0):
+        return None
+    return float(z), float(d)
+
+
+def _relevance(cutter: PathCutter, sections: Sequence[Section], settings: ExtractorSettings,
+               cache: ExtractionCache, runner: "_Runner", counts: Dict[str, int]) -> Dict[tuple, Relevance]:
+    """d_rel of every layer situation of ``sections`` (:class:`Relevance`): its cuts' line Z and delay
+    with full accuracy (:func:`_d_rel_job`) through ``cache`` (kind "d_rel"), the uncached ones in a pool
+    of its own when ``runner`` has several workers (closed here: the channel's own pool starts as it did
+    without), counted apart (``d_rel_solves``, ``d_rel_situations``)."""
+    reps: Dict[tuple, Tuple[float, Cut, List[Tuple[float, Cut, Cut]]]] = {}
+    for s in sections:
+        runner.check()
+        k = situation_key(s.cut)
+        if k in reps:
+            continue
+        w0 = cutter.layer_window_mm(s.layer_id)
+        h = w0 / DEFAULT_WINDOW_H_FACTOR
+        reps[k] = (h, s.cut, _d_rel_cuts(s.cut, w0, h) if _slabs(s.cut) else [])
+    got: Dict[str, Optional[Tuple[float, float]]] = {}
+    todo: Dict[str, Cut] = {}
+    for _, _, grid in reps.values():
+        for _, f, e in grid:
+            for c in (f, e):
+                key = cache_key(c, settings, kind="d_rel")
+                if key in got or key in todo:
+                    continue
+                stored = _stored_line(cache.get(key))
+                if stored is not None:
+                    got[key] = stored
+                else:
+                    todo[key] = c
+    own = _Runner(runner.workers, runner.cancelled)
+    try:
+        results, _ = own.map(_d_rel_job, [(c, settings) for c in todo.values()])
+    finally:
+        own.close()
+    for key, (zd, err) in zip(todo, results):
+        got[key] = None if err is not None else zd                  # type: ignore[assignment]
+        if err is None:
+            cache.put(key, {"z_line_ohm": zd[0], "delay_s_per_m": zd[1]})    # type: ignore[index]
+    counts["d_rel_solves"] = len(todo)
+    counts["d_rel_situations"] = len(reps)
+    out = {}
+    for k, (h, _, grid) in reps.items():
+        rows, spreads = [], []
+        for d, f, e in grid:
+            a, b = got[cache_key(f, settings, kind="d_rel")], got[cache_key(e, settings, kind="d_rel")]
+            if a is None or b is None:
+                rows.append((d, None, None))
+                spreads.append((d, math.inf))
+                continue
+            dz, dt = 100.0 * abs(b[0] / a[0] - 1.0), 100.0 * abs(b[1] / a[1] - 1.0)
+            rows.append((d, dz, dt))
+            spreads.append((d, max(dz, dt)))
+        dh = _d_rel_h(spreads)
+        why = "" if dh is not None else "no plane spans the line" if not grid else (
+            f"the spread is not within {D_REL_THRESHOLD_PCT:g} % at two grid points in a row up to "
+            f"{grid[-1][0]:g} h")
+        out[k] = Relevance(h, None if dh is None else dh * h, tuple(rows), why)
+    return out
+
+
+def _near_clipped(cut: Cut, d_rel_mm: Optional[float]) -> List[str]:
+    """The nets (and "floating copper") cut by the window's edge that count for spec A9's growth: all of
+    them without d_rel; with it, those of which some copper lies within d_rel of the line's edge (a net or
+    floating island cut by the edge is held at 0 V whole, so its near copper must not be)."""
+    clipped = [c for c in cut.clipped() if c.role in (ROLE_NEIGHBOUR, ROLE_FLOATING)]
+    if d_rel_mm is None or not clipped:
+        return sorted({c.net or "floating copper" for c in clipped})
+    near = set()
+    nets = {c.net for c in clipped if c.role == ROLE_NEIGHBOUR}
+    for net in nets:
+        if any(lateral_gap_mm(c, cut) <= d_rel_mm for c in cut.copper
+               if c.role == ROLE_NEIGHBOUR and c.net == net):
+            near.add(net)
+    loose = [c for c in cut.copper if c.role == ROLE_FLOATING]
+    cut_ids = {id(c) for c in clipped}
+    for island in _islands(loose):
+        mine = [loose[i] for i in island]
+        if any(id(c) in cut_ids for c in mine) and any(lateral_gap_mm(c, cut) <= d_rel_mm for c in mine):
+            near.add("floating copper")
+    return sorted(near)
+
+
 @dataclass
 class _Window:
     window: float
@@ -1295,14 +1500,17 @@ class _Window:
 _CUTS, _PROBES = "cuts", "probes"           # what a _grow generator asks for
 
 
-def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings):
+def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings,
+          d_rel_mm: Optional[float] = None):
     """Spec A9's window of section ``s`` (module docstring), as a generator: each round it first
     yields (_CUTS, the cuts it will take: (position, window, toward) each), to be sent None once the
     driver may have evaluated them together with other sections' (the cutter keeps them); then, when
     it needs probes, (_PROBES, the probes: the doubled cut and the window, per sample cut in order, up
     to the first copper cut by the window's edge), to be sent their results (each net's Kb) in the
     same order; it returns the :class:`_Window`. A window whose doubled window would pass the cap is
-    final, its doubled window never walked (module docstring: a capped section)."""
+    final, its doubled window never walked (module docstring: a capped section). With ``d_rel_mm``
+    (section merging), copper cut by the window's edge counts only when its net or floating island has
+    copper within d_rel of the line (:func:`_near_clipped`)."""
     w, reasons = w0, []
     cap = settings.max_window_factor * w0 * (1 + 1e-12)
     while True:
@@ -1313,8 +1521,7 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
                              key=lambda x: (x[0], -1 if x[1] is None else x[1]))
             wanted = [(pos, w, toward) for pos, toward in samples]
             yield _CUTS, wanted
-            clipped = {c.net or "floating copper" for cut in cutter.cuts(wanted) for c in cut.clipped()
-                       if c.role in (ROLE_NEIGHBOUR, ROLE_FLOATING)}
+            clipped = {n for cut in cutter.cuts(wanted) for n in _near_clipped(cut, d_rel_mm)}
             left = [f"copper of {', '.join(sorted(clipped))} cut by the {w:g} mm window's edge"] \
                 if clipped else []                  # today's text, the one reason that needs no doubled cut
             reasons.append(f"capped at {w:g} mm ({settings.max_window_factor:g} × {w0:g} mm, the "
@@ -1330,13 +1537,14 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
         both = cutter.cuts(wanted)
         for i in range(len(samples)):
             cut_w, cut_2 = both[2 * i], both[2 * i + 1]
-            clipped |= {c.net or "floating copper" for c in cut_w.clipped()
-                        if c.role in (ROLE_NEIGHBOUR, ROLE_FLOATING)}
+            clipped |= set(_near_clipped(cut_w, d_rel_mm))
             if not _reaches_side_wall(cut_w) and _reaches_side_wall(cut_2):
                 ref_beyond = True
             if clipped:
                 continue
             probes.append((cut_2, cut_w.window_mm))
+        if clipped and _SECTMERGE:          # the round grows anyway: its probes' Kb would not be used
+            probes = []
         found = (yield _PROBES, probes) if probes else []
         for kb_by_net in found:
             for net, kb in kb_by_net.items():
@@ -1360,7 +1568,8 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
 
 def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Optional[float],
               settings: ExtractorSettings, cache: ExtractionCache, counts: Dict[str, int],
-              runner: "_Runner") -> List[Tuple[Section, float, Optional[_Window], Optional[Exception]]]:
+              runner: "_Runner", relevance: Optional[Dict[tuple, Relevance]] = None,
+              ) -> List[Tuple[Section, float, Optional[_Window], Optional[Exception]]]:
     """:func:`_grow` for every section, in rounds: the cuts every section will take are evaluated
     together first (:meth:`PathCutter.cuts`, one batch per piece and window: the same cuts as one at a
     time), then the probes every section needs in a round are solved together (:func:`_probe_all`, in
@@ -1384,7 +1593,8 @@ def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Option
     for k, s in enumerate(sections):
         w0 = window_mm if window_mm is not None else cutter.layer_window_mm(s.layer_id)
         rows.append([s, w0, None, None])
-        advance(k, _grow(cutter, s, w0, settings), None)
+        rel = relevance.get(situation_key(s.cut)) if relevance else None
+        advance(k, _grow(cutter, s, w0, settings, None if rel is None else rel.d_rel_mm), None)
     while live:
         runner.check()
         waiting = [k for k in sorted(live) if live[k][1][0] == _CUTS]
@@ -1690,9 +1900,15 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     resolved_kinds = {"window_edge", "floating"}
     issues += [i for i in base.issues if i.kind not in resolved_kinds]
 
+    # 0: d_rel per layer situation (section merging; its cuts' cache traffic counted apart, d_rel_solves)
+    relevance = _relevance(cutter, base.sections, settings, cache, runner, counts) if _SECTMERGE else {}
+    before = dict(cache.stats)
+    t_rel = time.perf_counter()
+
     # A: the window of each section (spec A9), its pieces there
     grown: List[Tuple[Section, float, _Window, List[str]]] = []
-    for s, w0, g, err in _grow_all(cutter, base.sections, window_mm, settings, cache, counts, runner):
+    for s, w0, g, err in _grow_all(cutter, base.sections, window_mm, settings, cache, counts, runner,
+                                   relevance):
         blocking = []
         if g is None:                                        # e.g. a probe the solver refuses
             g = _Window(w0, [_Piece(s.start_mm, s.end_mm, s.uniform, s.cut_start, s.cut, s.cut_end)], [], [],
@@ -1883,7 +2099,8 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     return ChannelExtraction(
         net=base.net, sections=base, segments=tuple(segments), regions=base.regions, cuts=dict(extracted),
         issues=tuple(issues), assumptions=tuple(assumptions), warnings=tuple(warnings),
-        timing_s={"sections_s": t_sections - t0, "window_s": t_grow - t_sections, "extract_s": t_end - t_grow,
+        timing_s={"sections_s": t_sections - t0, "d_rel_s": t_rel - t_sections, "window_s": t_grow - t_rel,
+                  "extract_s": t_end - t_grow,
                   "total_s": t_end - t0},
         counts=counts, settings=settings)
 
