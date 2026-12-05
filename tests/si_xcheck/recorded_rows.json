@@ -133,6 +133,86 @@
     "ours_vs_truth": 0.00036850895924434024,
     "points": 600
    }
+  },
+  {
+   "id": "X2c shielded-microstrip Z0 vs atlc",
+   "reference": "atlc 4.6.1 (finite differences), pixel 0.0025 mm (and 0.005 mm: change 0.779 %), same closed box",
+   "result": "ours 52.9442 ohm vs atlc 53.1180 ohm: 0.327 %; eps_eff ours 3.112 atlc 3.11 (+0.06 %), C ours 1.1114e-10 atlc 1.107e-10 (+0.40 %), L ours 3.1154e-07 atlc 3.124e-07 (-0.27 %)",
+   "acceptance": "<= 1.803 % = atlc's stated 1.7 % + our discretisation estimate 0.103 %; fixed before the run",
+   "status": "recorded",
+   "status_at_run": "pass",
+   "tool": "atlc",
+   "version": "atlc 4.6.1 (Debian pool atlc_4.6.1.orig.tar.bz2, sha256 0ad8f9bb2a9c59ed452ffd8fdbad85a53d0c3022e69d479caa4ab9c0a6841321; built with clang, its make check: all 82 tests passed)",
+   "date": "2026-12-05",
+   "command": "tests/si_xcheck/test_xcheck_x2c_atlc.py with COPPERNICUS_XCHECK_ATLC set (run_atlc: atlc -s -S -d 123456=<er> cut.bmp on the module's own bitmaps; module docstring)",
+   "inputs_sha256": {
+    "atlc_bitmap(shielded-microstrip@0.0025)": "ab9fa30ae72e49a64c6ba8342a1795cd35ef6de7e04d89f90e888db2c9092663",
+    "atlc_bitmap(shielded-microstrip@0.005)": "45cb05a01bea03bca5ebac7974bba3fe639aaed0e556b3272999c338247b09ad"
+   },
+   "measured": {
+    "atlc_change": 0.007793968146390948,
+    "atlc_p": {
+     "C": 1.097e-10,
+     "L": 3.144e-07,
+     "Z0": 53.532,
+     "eps_eff": 3.1
+    },
+    "atlc_p2": {
+     "C": 1.107e-10,
+     "L": 3.124e-07,
+     "Z0": 53.118,
+     "eps_eff": 3.11
+    },
+    "deviation": 0.003271706380849582,
+    "e_ours": 0.0010304777440506127,
+    "ours": {
+     "C": 1.111425475570846e-10,
+     "L": 3.115425350884378e-07,
+     "Z0": 52.944213500462034,
+     "eps_eff": 3.111996519812467
+    },
+    "reliable": true
+   }
+  },
+  {
+   "id": "X2c stripline Z0 vs atlc",
+   "reference": "atlc 4.6.1 (finite differences), pixel 0.00125 mm (and 0.0025 mm: change 0.374 %), same closed box",
+   "result": "ours 41.3434 ohm vs atlc 41.4250 ohm: 0.197 %; eps_eff ours 4.2 atlc 4.2 (+0.00 %), C ours 1.6535e-10 atlc 1.65e-10 (+0.21 %), L ours 2.8262e-07 atlc 2.832e-07 (-0.20 %)",
+   "acceptance": "<= 1.088 % = atlc's stated 1 % + our discretisation estimate 0.088 %; fixed before the run",
+   "status": "recorded",
+   "status_at_run": "pass",
+   "tool": "atlc",
+   "version": "atlc 4.6.1 (Debian pool atlc_4.6.1.orig.tar.bz2, sha256 0ad8f9bb2a9c59ed452ffd8fdbad85a53d0c3022e69d479caa4ab9c0a6841321; built with clang, its make check: all 82 tests passed)",
+   "date": "2026-12-05",
+   "command": "tests/si_xcheck/test_xcheck_x2c_atlc.py with COPPERNICUS_XCHECK_ATLC set (run_atlc: atlc -s -S -d 123456=<er> cut.bmp on the module's own bitmaps; module docstring)",
+   "inputs_sha256": {
+    "atlc_bitmap(stripline@0.00125)": "c9431bef90b50c291f08f442b9b0f4c4be3a88ea138e56c86e168885e3a6f6c3",
+    "atlc_bitmap(stripline@0.0025)": "32dba8aee8762634a02ca135b0d92716f01f1d03a60ef331352060c4817c033a"
+   },
+   "measured": {
+    "atlc_change": 0.003741701870850963,
+    "atlc_p": {
+     "C": 1.644e-10,
+     "L": 2.842e-07,
+     "Z0": 41.58,
+     "eps_eff": 4.2
+    },
+    "atlc_p2": {
+     "C": 1.65e-10,
+     "L": 2.832e-07,
+     "Z0": 41.425,
+     "eps_eff": 4.2
+    },
+    "deviation": 0.00197093866101585,
+    "e_ours": 0.0008794627670761965,
+    "ours": {
+     "C": 1.6534773022384285e-10,
+     "L": 2.826243958175051e-07,
+     "Z0": 41.343353865967416,
+     "eps_eff": 4.200000000000149
+    },
+    "reliable": true
+   }
   }
  ]
 }
