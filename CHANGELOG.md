@@ -32,8 +32,9 @@ results against your own judgement.
 - **The `si:` section of the project file**: channels (series and shunt parts, reference nets,
   driver, receivers, stimulus, limits, sweep), models, materials, stackup variants and options
   ([signal-integrity.md](docs/signal-integrity.md#project-keys)). A project without `si:` loads
-  and saves exactly as before. Nothing in a channel is used until you confirm it (`confirmed:
-  true`); a series part whose KiCad Value changes after it was confirmed blocks its channel.
+  and saves exactly as before. A reference net or series value you have not confirmed
+  (`confirmed: true`) blocks its channel, and so does a series part whose KiCad Value changed
+  after it was confirmed; an unconfirmed driver or receiver is a warning.
 - **Verdicts only from a source** (D8): the receiver's IBIS Vinh/Vinl and [Model Spec]
   overshoot limits, a JESD8 preset you chose, or your own thresholds and limits; every verdict
   names its source. The IBIS default thresholds of 0.8 / 2.0 V are never used. An item without a

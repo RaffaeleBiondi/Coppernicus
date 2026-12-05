@@ -26,7 +26,8 @@ Contents: [what 0.6.0 does and does not](#what-060-does-and-does-not) ·
 
 - Proposes a channel from a net or a driver pin: nets through series parts (their values read from
   the KiCad Value field), shunt parts, the driver and receiver candidates, and the reference nets
-  per layer. Nothing in a proposal is used until you confirm it (D7).
+  per layer. Nothing in a proposal is confirmed: a reference net or series value you have not
+  confirmed blocks the channel (D7).
 - Extracts every section of the line: Z0, delay, L, C and R per metre, each with its estimated
   extraction error, by a 2D field solve of the real cross-section (trapezoidal etch and conformal
   solder mask included). Pads, vias, via stubs, branches and slots get closed-form models.
@@ -84,9 +85,11 @@ temporary library first (`COPPERNICUS_IBIS_LIBRARY`, [below](#where-the-library-
    the line. An unparseable Value, broken copper or a parallel path is listed as an issue.
 2. **Confirm.** Paste the entry, check each value and reference net against the design, and add
    `confirmed: true` to what you checked: series parts, reference nets, the driver and the
-   receivers. Nothing unconfirmed is used (D7). A series part whose Value on the board later
-   changes from the one it was confirmed from (`from_value`) blocks the channel until you confirm
-   it again (`si_value_changed`).
+   receivers. A reference net or series value that is not confirmed blocks the channel
+   (`si_not_confirmed`, D7); an unconfirmed driver, receiver or shunt part is a warning. A series
+   part whose Value on the board later changes from the one it was confirmed from (`from_value`)
+   blocks the channel until you confirm it again (`si_value_changed`); for a shunt part it is a
+   warning.
 3. **Models.** Give the driver and each receiver a model: a simplified one (`simple:`), or an IBIS
    model from your [IBIS library](#the-ibis-library-and-privacy) (`model:` and `buffer:`, with the
    model listed under `si: models:`). Give the receivers thresholds when the model has none
