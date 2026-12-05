@@ -207,7 +207,8 @@ jobs:
           test "$code" -eq 0
           ls "$out"/*_si_solve.json "$out"/*_si_report.html "$out"/*_si_waves.csv "$out"/*_si_waves.png \
             "$out"/*_si_z0.png
-          test ! -e "$HOME/Documents/Coppernicus"   # the library stayed under the runner's temporary folder
+          # the library stayed under the runner's temporary folder: no default one (Documents/Coppernicus/IBIS)
+          test ! -e "$HOME/Documents/Coppernicus/IBIS"
       - uses: actions/upload-artifact@v7
         with:
           name: coppernicus-macos-arm64
@@ -427,9 +428,10 @@ jobs:
           foreach ($f in "*_si_solve.json", "*_si_report.html", "*_si_waves.csv", "*_si_waves.png", "*_si_z0.png") {
             if (-not (Test-Path (Join-Path $out $f))) { Write-Output "missing: $out\$f"; exit 1 }
           }
-          # the library stayed under the runner's temporary folder
+          # the library stayed under the runner's temporary folder: no default one (Documents\Coppernicus\IBIS;
+          # GetFolderPath gives "" when the runner has no Documents folder)
           $documents = [Environment]::GetFolderPath("MyDocuments")
-          if (Test-Path (Join-Path $documents "Coppernicus")) { Write-Output "a Coppernicus folder in $documents"; exit 1 }
+          if ($documents -and (Test-Path (Join-Path $documents "Coppernicus\IBIS"))) { Write-Output "a library in $documents"; exit 1 }
           exit 0
       - uses: actions/upload-artifact@v7
         with:

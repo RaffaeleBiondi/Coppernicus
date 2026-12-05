@@ -88,7 +88,7 @@ def test_the_si_ibis_example_is_solved_after_importing_into_a_runner_temporary_l
     """si-ibis needs its synthetic IBIS file in the library: the import (the .ibs; the .pkg its
     [Package Model] names comes with it) runs first, into a library under the runner's temporary
     folder (COPPERNICUS_IBIS_LIBRARY, set on every SI step), never the Documents folder: the
-    last SI step checks that no Coppernicus folder appeared there."""
+    last SI step checks that the default library (Documents/Coppernicus/IBIS) did not appear."""
     doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     for job in (doc["jobs"]["macos"], doc["jobs"]["windows"]):
         steps = job["steps"]
@@ -103,7 +103,12 @@ def test_the_si_ibis_example_is_solved_after_importing_into_a_runner_temporary_l
         assert library.startswith("${{ runner.temp }}") and "Documents" not in library
         si_steps = [imp, *(_si_step(steps, c, e) for c, e, *_ in SI_RUNS)]
         assert all(s["env"][IBIS_LIBRARY] == library for s in si_steps)
-        assert "Documents" in str(solve["run"]) and "Coppernicus" in str(solve["run"])
+        # the default library (Documents/Coppernicus/IBIS) must not exist after the IBIS solve
+        if job is doc["jobs"]["macos"]:
+            assert 'test ! -e "$HOME/Documents/Coppernicus/IBIS"' in solve["run"]
+        else:
+            assert '[Environment]::GetFolderPath("MyDocuments")' in solve["run"]
+            assert '(Join-Path $documents "Coppernicus\\IBIS")' in solve["run"]
         assert not any("Documents" in str(s["run"]) for s in si_steps if s is not solve)
         # the SI steps come after the other smoke steps, before the upload
         uses = [str(s.get("uses", "")) for s in steps]
