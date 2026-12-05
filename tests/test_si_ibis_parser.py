@@ -214,7 +214,8 @@ def test_na_is_none_only_where_allowed():
 # -------------------------------------------------------------------- header, component
 
 
-def test_header_and_free_text_keywords():
+def test_header_and_free_text_keywords(si_row):
+    si_row("0.4a-keywords", case="header and free-text keywords")
     f = parse_ibis_text(full(), "demo.ibs")
     h = f.header
     assert (h.ibis_ver, h.file_name, h.file_rev) == ("4.2", "demo.ibs", "0.3")
@@ -224,7 +225,8 @@ def test_header_and_free_text_keywords():
     assert not [d for d in f.diagnostics if d.severity == "error"]
 
 
-def test_component_package_and_pins():
+def test_component_package_and_pins(si_row):
+    si_row("0.4a-keywords", case="[Component], [Package], [Pin]")
     comp = parse_ibis_text(full(), "demo.ibs").components[0]
     assert (comp.name, comp.manufacturer) == ("DEMOCHIP", "Demo Corp.")
     p = comp.package
@@ -262,7 +264,8 @@ def test_pin_rows_with_wrong_column_count_and_duplicates_are_errors():
     assert e.value.code == "ibis_duplicate_pin"
 
 
-def test_model_selector_first_entry_is_the_default():
+def test_model_selector_first_entry_is_the_default(si_row):
+    si_row("0.4a-keywords", case="[Model Selector]")
     sel = parse_ibis_text(full(), "demo.ibs").model_selectors["buf_sel"]
     assert [e.model_name for e in sel.entries] == ["buf_x", "buf_y"]
     assert sel.default_model_name == "buf_x"
@@ -272,7 +275,8 @@ def test_model_selector_first_entry_is_the_default():
 # -------------------------------------------------------------------- model
 
 
-def test_model_scalars_and_corners():
+def test_model_scalars_and_corners(si_row):
+    si_row("0.4a-keywords", case="[Model] scalars and corners")
     m = parse_ibis_text(full(), "demo.ibs").models["buf_a"]
     assert (m.model_type, m.polarity, m.enable) == ("I/O", "Non-Inverting", "Active-High")
     assert m.vinl_v == pytest.approx(0.8, rel=EXACT, abs=0.0) and m.vinh_v == pytest.approx(2.0, rel=EXACT,
@@ -293,13 +297,15 @@ def test_model_scalars_and_corners():
     )
 
 
-def test_model_spec_rows():
+def test_model_spec_rows(si_row):
+    si_row("0.4a-keywords", case="[Model Spec]")
     m = parse_ibis_text(full(), "demo.ibs").models["buf_a"]
     assert m.model_spec["Vinh"] == c3(2.0, 1.9, 2.1)
     assert m.model_spec["S_overshoot_high"] == c3(3.8, None, None)
 
 
-def test_iv_tables_exclude_nothing_and_keep_na_as_nan():
+def test_iv_tables_exclude_nothing_and_keep_na_as_nan(si_row):
+    si_row("0.4a-keywords", case="I-V tables")
     m = parse_ibis_text(full(), "demo.ibs").models["buf_a"]
     pd = m.pulldown
     assert pd.voltage_v.tolist() == [-3.3, 0.0, 3.3]
@@ -311,7 +317,8 @@ def test_iv_tables_exclude_nothing_and_keep_na_as_nan():
     assert m.power_clamp.voltage_v.tolist() == [-3.3, 0.0]
 
 
-def test_ramp_keeps_the_fraction_unreduced_and_na_corners():
+def test_ramp_keeps_the_fraction_unreduced_and_na_corners(si_row):
+    si_row("0.4a-keywords", case="[Ramp]")
     r = parse_ibis_text(full(), "demo.ibs").models["buf_a"].ramp
     assert (r.dv_dt_r.typ.dv_v, r.dv_dt_r.typ.dt_s) == (pytest.approx(1.98, rel=EXACT, abs=0.0),
                                                         pytest.approx(1.5e-9, rel=EXACT, abs=0.0))
@@ -329,7 +336,8 @@ def test_ramp_without_slash_is_an_error():
     assert e.value.code == "ibis_bad_ramp"
 
 
-def test_waveforms_with_asymmetric_fixture_voltages():
+def test_waveforms_with_asymmetric_fixture_voltages(si_row):
+    si_row("0.4a-keywords", case="V-T waveforms")
     m = parse_ibis_text(full(), "demo.ibs").models["buf_a"]
     r1, r2 = m.rising_waveforms
     assert r1.r_fixture_ohm == 50.0 and r1.v_fixture_v == 0.0
@@ -351,7 +359,8 @@ def test_one_sided_fixture_voltage_pair():
     assert r1.v_fixture_min_v is None and r1.v_fixture_max_v == 0.0
 
 
-def test_c_comp_pieces_alone_and_both_forms_stored_with_info():
+def test_c_comp_pieces_alone_and_both_forms_stored_with_info(si_row):
+    si_row("0.4a-malformed", case="both C_comp forms")
     pieces = MODEL.replace(
         "C_comp       4.0pF   3.5pF   NA",
         "C_comp_pullup 1pF 1pF 1pF\nC_comp_pulldown 2pF NA NA\n"
@@ -368,7 +377,8 @@ def test_c_comp_pieces_alone_and_both_forms_stored_with_info():
     assert d.severity == "info" and "6.1" in d.message and d.file == "demo.ibs" and d.line
 
 
-def test_bad_number_in_a_table_names_file_and_line():
+def test_bad_number_in_a_table_names_file_and_line(si_row):
+    si_row("0.4a-malformed", case="bad number")
     bad = MODEL.replace(" 0.0     0       0        0", " 0.0     x1      0        0")
     with pytest.raises(IbisParseError) as e:
         parse_ibis_text(full(bad), "demo.ibs")
@@ -378,7 +388,8 @@ def test_bad_number_in_a_table_names_file_and_line():
     assert "demo.ibs" in str(e.value) and str(expected_line) in str(e.value)
 
 
-def test_row_count_over_the_spec_limit():
+def test_row_count_over_the_spec_limit(si_row):
+    si_row("0.4a-malformed", case="row count over the limit")
     gnd = "-3.3   -1.0A   NA   NA\n-0.7   -1.0uA  NA   NA\n 0.0    0      NA   NA\n"
     assert gnd in MODEL
 
@@ -654,7 +665,8 @@ FULL_C = (
 )
 
 
-def test_define_package_model_with_all_three_matrix_formats():
+def test_define_package_model_with_all_three_matrix_formats(si_row):
+    si_row("0.4a-keywords", case="[Define Package Model], three matrix formats")
     f = parse_ibis_text(pkg_text(BANDED_R, SPARSE_L, FULL_C), "demo.pkg")
     pm = f.package_models["PKG1"]
     assert (pm.manufacturer, pm.oem, pm.description) == ("Demo Corp.", "Demo Pack", "invented 4-ball package")
@@ -696,7 +708,8 @@ def test_banded_matrix_both_row_conventions():
     assert e.value.code == "ibis_bad_matrix_row"
 
 
-def test_matrix_errors():
+def test_matrix_errors(si_row):
+    si_row("0.4a-malformed", case="unknown matrix type and other matrix errors")
     with pytest.raises(IbisParseError) as e:
         parse_ibis_text(
             pkg_text(BANDED_R.replace("Banded_matrix", "Triangular_matrix"), SPARSE_L, FULL_C), "d.pkg"

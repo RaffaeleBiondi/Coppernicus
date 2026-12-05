@@ -89,7 +89,7 @@ TWO_POINT = {"inside": (-10.0, 10.0), "extrapolated": (-0.05, 0.05)}
 
 @pytest.mark.parametrize("ref", ["0", "vdd"])
 @pytest.mark.parametrize("span", sorted(TWO_POINT))
-def test_gate_two_point_table_reproduces_the_resistor(span, ref):
+def test_gate_two_point_table_reproduces_the_resistor(span, ref, si_row):
     v_pts = TWO_POINT[span]
     table = TableConductance("RL", "f", ref, v_pts, tuple(v / 100.0 for v in v_pts))
     got = tr.simulate(loaded_line(table, ref), step_s=G1_H, stop_s=6 * TD)
@@ -99,6 +99,7 @@ def test_gate_two_point_table_reproduces_the_resistor(span, ref):
     print(f"\n2-point table ({span}, reference {ref!r}) vs 100 Ω resistor: max relative error {errors}; "
           f"Newton iterations {got.newton_iterations} (max {got.newton_max_iterations} per solve), "
           f"factorizations {got.n_factorizations} (resistor run {ref_run.n_factorizations})")
+    si_row("0.1c-two-point", max(errors.values()), 1e-12, case="every span and reference")
     assert max(errors.values()) <= 1e-12
 
 
@@ -116,7 +117,7 @@ def test_two_point_table_factorizes_once_per_step_kind_like_the_resistor():
 
 # --------------------------------------------------- gate 2: time-scaled table, time-varying divider
 
-def test_gate_time_scaled_table_is_the_time_varying_divider():
+def test_gate_time_scaled_table_is_the_time_varying_divider(si_row):
     k = Pwl((0.2e-9, 1.2e-9), (0.0, 1.0))                          # a ramp 0 → 1
     c = Circuit(nodes=["s", "m"], probes=["m"], elements=[
         VoltageSource("VS", "s", "0", Dc(2.0)), Resistor("R1", "s", "m", 100.0),
@@ -125,6 +126,7 @@ def test_gate_time_scaled_table_is_the_time_varying_divider():
     exact = 2.0 / (1.0 + k.at(res.times_s))
     err = relative_error(res.node_voltages_v["m"], exact)
     print(f"\ntime-scaled table k(t)·V/100 Ω (k ramp 0 → 1) vs Vs/(1 + k): max relative error {err:.3g}")
+    si_row("0.1c-time-scaled", err, 1e-9, case="k ramp 0 to 1")
     assert err <= 1e-9
 
 
@@ -365,7 +367,7 @@ def test_exact_clamp_waves_agree_with_the_bounce_recursion():
 @pytest.mark.parametrize("h, n_steps", [
     pytest.param(EDGE_S / 20, 2000, id="h-5ps-t_r-over-20"),
     pytest.param(4.7e-12, 2128, id="h-4.7ps-non-commensurate")])
-def test_gate_clamp_at_the_far_end_of_an_open_line(h, n_steps):
+def test_gate_clamp_at_the_far_end_of_an_open_line(h, n_steps, si_row):
     """The binding clamp gate: 0 → 5 V with a 100 ps linear edge, at h and h/2 (stop a multiple of
     h, so the h/2 run holds every h sample, about 10·Td). Converges at every solve; the far end
     never exceeds the first plateau (the rail plus the table's drop at the line's current, the
@@ -402,10 +404,11 @@ def test_gate_clamp_at_the_far_end_of_an_open_line(h, n_steps):
           f"{fine.newton_iterations} (max per solve {coarse.newton_max_iterations}/"
           f"{fine.newton_max_iterations}), factorizations {coarse.n_factorizations}/{fine.n_factorizations}")
     for p in diffs:
+        si_row("0.1c-clamp-h-half", diffs[p], 0.01 * swings[p], case=f"100 ps edge, h {h * 1e12:g} ps")
         assert diffs[p] <= 0.01 * swings[p]
 
 
-def test_gate_clamp_ideal_step_at_a_commensurate_h():
+def test_gate_clamp_ideal_step_at_a_commensurate_h(si_row):
     """The ideal 0 → 5 V step at h = 50 ps (h | Td; coordinator ruling: an ideal step through a line
     is checked at a commensurate h only, see the declared arrival artefact in ``transient.py``,
     "Nonlinear devices"). The plateau samples (more than h/2 from the arrivals) equal the
@@ -426,11 +429,14 @@ def test_gate_clamp_ideal_step_at_a_commensurate_h():
           f"independent root {plateau:.12g} V (rel {plateau_err:.3g}); every sample vs the exact solution "
           f"{off:.3g} V; h vs h/2 max diff {diffs} V; Newton iterations {coarse.newton_iterations} (max per "
           f"solve {coarse.newton_max_iterations}), factorizations {coarse.n_factorizations}")
+    si_row("0.1c-clamp-plateau", plateau_err, 1e-9, case="ideal step, h 50 ps")
     assert plateau_err <= 1e-9
+    si_row("0.1c-clamp-exact", off, 1e-9, case="ideal step, h 50 ps")
     assert off <= 1e-9
     assert far.max() <= plateau * (1 + 1e-9) and fine.node_voltages_v["f"].max() <= plateau * (1 + 1e-9)
     assert far.min() >= -1e-9
     for p in diffs:
+        si_row("0.1c-clamp-h-half", diffs[p], 0.01 * swings[p], case="ideal step, h 50 ps")
         assert diffs[p] <= 0.01 * swings[p]
 
 
@@ -458,7 +464,8 @@ def test_declared_clamp_behind_a_capacitor_alternates_undamped():
 
 # ---------------------------------------------------------- gate 4: a Newton that cannot converge
 
-def test_gate_newton_that_cannot_converge_raises_with_time_and_node():
+def test_gate_newton_that_cannot_converge_raises_with_time_and_node(si_row):
+    si_row("0.1c-no-converge", case="V-shaped table, no root")
     h = 1e-12
     c = Circuit(nodes=["n"], probes=["n"], elements=[
         CurrentSource("I1", "0", "n", Step(0.5, 0.0, t0_s=5 * h, rise_s=h)),   # 0.5 A, 0 A from 6h

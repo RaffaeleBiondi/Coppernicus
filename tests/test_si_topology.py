@@ -90,18 +90,20 @@ def assert_plain(value):
 
 # ---------------------------------------------------------------------- gate boards
 
-def test_microstrip_line():
+def test_microstrip_line(si_row):
     g = net_graph(microstrip_board(), Microstrip.NET)
     assert (len(g.nodes), len(g.edges)) == (2, 1)
     assert g.issues == ()
     p = g.path(pad(g, "U1"), pad(g, "U2"))
+    si_row("1.2-length", abs(p.track_length_mm - (Microstrip.X1 - Microstrip.X0)), GATE_MM, case="microstrip")
     assert abs(p.track_length_mm - (Microstrip.X1 - Microstrip.X0)) <= GATE_MM
     assert p.barrel_length_mm == 0.0
     assert p.unique
     assert g.edges[0].kind == "track" and g.edges[0].width_mm == SiLine.W and g.edges[0].layer_id == F
 
 
-def test_stripline_line():
+def test_stripline_line(si_row):
+    si_row("1.2-graph", case="stripline")
     snap = stripline_board()
     g = net_graph(snap, Stripline.NET)
     # two pads + a through via on each of the four layers, twice; 3 tracks + 2 x 3 barrel pieces
@@ -121,7 +123,8 @@ def test_stripline_line():
         assert stub.kind == "via" and g.degree(stub.id) == 1
 
 
-def test_layer_change_through_a_via():
+def test_layer_change_through_a_via(si_row):
+    si_row("1.2-graph", case="layer change through a via")
     snap = layer_change_board()
     g = net_graph(snap, LayerChange.NET)
     assert (len(g.nodes), len(g.edges)) == (6, 5)
@@ -135,7 +138,8 @@ def test_layer_change_through_a_via():
     assert not any((n.x_mm, n.y_mm) == LayerChange.STITCH for n in g.nodes)
 
 
-def test_stub():
+def test_stub(si_row):
+    si_row("1.2-graph", case="stub")
     g = net_graph(stub_board(), Stub.NET)
     # pads U1, U2; the stub lands on the main track's interior (split there); its open end
     assert (len(g.nodes), len(g.edges)) == (4, 3)
@@ -150,7 +154,8 @@ def test_stub():
     assert abs(to_end.track_length_mm - (Stub.X_STUB - Stub.X0 + abs(Stub.Y_END))) <= GATE_MM
 
 
-def test_t_branch_to_two_receivers():
+def test_t_branch_to_two_receivers(si_row):
+    si_row("1.2-graph", case="T branch")
     g = net_graph(t_branch_board(), TBranch.NET)
     assert (len(g.nodes), len(g.edges)) == (6, 5)
     assert g.issues == ()
@@ -163,7 +168,8 @@ def test_t_branch_to_two_receivers():
     assert g.path(u1, u2).unique and g.path(u1, u3).unique
 
 
-def test_series_resistor_between_two_nets():
+def test_series_resistor_between_two_nets(si_row):
+    si_row("1.2-graph", case="series resistor")
     snap = series_r_board()
     a, b = SeriesR.NETS
     ga, gb = net_graph(snap, a), net_graph(snap, b)
@@ -180,12 +186,13 @@ def test_series_resistor_between_two_nets():
     assert {f.value for f in snap.footprints if f.reference == "R1"} == {SeriesR.VALUE}
 
 
-def test_arc_segments_exact_length():
+def test_arc_segments_exact_length(si_row):
     g = net_graph(arcs_board(), Arcs.NET)
     assert (len(g.nodes), len(g.edges)) == (6, 5)
     assert g.issues == ()
     p = g.path(pad(g, "U1"), pad(g, "U2"))
     expected = 3 * Arcs.STRAIGHT + 2 * (math.pi / 2) * Arcs.R          # 30 + 5 pi
+    si_row("1.2-length", abs(p.track_length_mm - expected), GATE_MM, case="straight + arcs (S-bend)")
     assert abs(p.track_length_mm - expected) <= GATE_MM
     arcs = [e for e in g.edges if e.kind == "arc"]
     assert len(arcs) == 2
@@ -197,7 +204,8 @@ def test_arc_segments_exact_length():
     assert arcs[0].sweep_rad * arcs[1].sweep_rad < 0
 
 
-def test_section_with_no_reference_plane():
+def test_section_with_no_reference_plane(si_row):
+    si_row("1.2-issues", case="no reference plane")
     snap = no_reference_board()
     g = net_graph(snap, NoReference.NET)
     assert (len(g.nodes), len(g.edges)) == (2, 1)
@@ -218,7 +226,8 @@ def _bounds(ring):
     return min(xs), min(ys), max(xs), max(ys)
 
 
-def test_trap_same_xy_different_layers_is_not_connected():
+def test_trap_same_xy_different_layers_is_not_connected(si_row):
+    si_row("1.2-trap", case="same xy, different layers")
     g = net_graph(trap_board(), Trap.NET)
     u1, u2 = pad(g, "U1"), pad(g, "U2")
     assert not g.connected(u1, u2)
@@ -232,7 +241,8 @@ def test_trap_same_xy_different_layers_is_not_connected():
     assert len(g.components()) == 2
 
 
-def test_trap_blind_via_that_does_not_reach_is_not_connected():
+def test_trap_blind_via_that_does_not_reach_is_not_connected(si_row):
+    si_row("1.2-trap", case="blind via that does not reach")
     g = net_graph(trap_board(via="blind"), Trap.NET)
     assert not g.connected(pad(g, "U1"), pad(g, "U2"))
     # pads U1, U2; the blind via on F.Cu and In1.Cu; the B.Cu track end under it
@@ -242,7 +252,8 @@ def test_trap_blind_via_that_does_not_reach_is_not_connected():
     assert dangling.layer_id == B
 
 
-def test_trap_through_via_connects():
+def test_trap_through_via_connects(si_row):
+    si_row("1.2-trap", case="through via connects (control)")
     snap = trap_board(via="through")
     g = net_graph(snap, Trap.NET)
     assert (len(g.nodes), len(g.edges)) == (6, 5)

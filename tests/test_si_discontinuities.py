@@ -39,7 +39,7 @@ def _rel(a, b):
 
 # ---------------------------------------------------------------------- via stub: coaxial line
 
-def test_coax_worked_example_johnson_coax_mcd():
+def test_coax_worked_example_johnson_coax_mcd(si_row):
     """Johnson's coax.mcd p. 2: d1 = 0.01 in, d2 = 0.1 in, x = 20 in, er = 2.2 ->
     ZCOAX 93.144 ohm, LCOAX 233.943 nH, CCOAX 26.944 pF, PCOAX 84.72 ps/in * sqrt(er)."""
     stub = dc.via_stub(length_mm=20 * INCH_MM, barrel_diameter_mm=0.01 * INCH_MM,
@@ -47,15 +47,18 @@ def test_coax_worked_example_johnson_coax_mcd():
     # Z0: the worksheet's coefficient is 60 ohm, eta0/2pi = 59.958... (rounding 6.9e-4).
     k60 = 60.0 / ETA0_OVER_2PI
     assert stub.z0_ohm * k60 == pytest.approx(93.144, abs=5e-4)
+    si_row("1.6a-coax", _rel(stub.z0_ohm, 93.144), (k60 - 1.0) + 5e-4 / 93.144, case="Z0")
     assert _rel(stub.z0_ohm, 93.144) <= (k60 - 1.0) + 5e-4 / 93.144
     # L: the worksheet's 5.08 nH/in is mu0/2pi exactly; only the printed digits round.
     assert stub.l_h * 1e9 == pytest.approx(233.943, abs=5e-4)
     # C: the worksheet's 1.41 pF/in rounds 2*pi*eps0 = 1.41305 pF/in (rounding 2.2e-3).
     k141 = 1.41e-12 / (2 * math.pi * EPS0 * INCH_M)
     assert stub.c_f * k141 * 1e12 == pytest.approx(26.944, abs=5e-4)
+    si_row("1.6a-coax", _rel(stub.c_f, 26.944e-12), (1.0 - k141) + 5e-4 / 26.944, case="C")
     assert _rel(stub.c_f, 26.944e-12) <= (1.0 - k141) + 5e-4 / 26.944
     # Delay: the worksheet's 84.72 ps/in comes from c = 2.998e8 m/s, printed to 0.01 ps.
     per_inch_ps = stub.delay_s / 20 / math.sqrt(2.2) * 1e12
+    si_row("1.6a-coax", _rel(per_inch_ps, 84.72), abs(2.998e8 / C0 - 1.0) + 0.005 / 84.72, case="delay")
     assert _rel(per_inch_ps, 84.72) <= abs(2.998e8 / C0 - 1.0) + 0.005 / 84.72
 
 
@@ -80,8 +83,9 @@ def test_open_stub_identities():
         stub.z_in_ohm(0.0)
 
 
-def test_stub_te11_warning():
+def test_stub_te11_warning(si_row):
     """Quasi-TEM only below the coaxial TE11 cutoff, k_c ~ 2/(a+b) (Pozar)."""
+    si_row("1.6a-validity", case="stub TE11")
     kw = dict(length_mm=1.0, barrel_diameter_mm=0.3, antipad_diameter_mm=0.8, eps_r=4.0)
     fc = C0 / (math.pi * (0.15e-3 + 0.4e-3) * 2.0)
     ok = dc.via_stub(**kw, f_max_hz=0.5 * fc)
@@ -104,19 +108,22 @@ def test_stub_rejects_bad_geometry():
 
 # ---------------------------------------------------------------------- via barrel L, pad/antipad C
 
-def test_via_inductance_worked_example_ti():
+def test_via_inductance_worked_example_ti(si_row):
     """secondary source: TI SLYP173 p. 5-4 applying J&G [7.9]/[7.6]; book worked examples HSDD
     pp. 257-259, p. 194 not yet checked. 0.4 mm via, 1.6 mm board -> ~1.2 nH (two significant
     figures)."""
+    si_row("1.6a-via-l", abs(dc.via_barrel_inductance_h(length_mm=1.6, barrel_diameter_mm=0.4) - 1.2e-9),
+           0.05e-9, case="0.4 mm via, 1.6 mm board")
     assert abs(dc.via_barrel_inductance_h(length_mm=1.6, barrel_diameter_mm=0.4) - 1.2e-9) <= 0.05e-9
 
 
-def test_via_capacitance_worked_example_ti():
+def test_via_capacitance_worked_example_ti(si_row):
     """secondary source: TI SLYP173 p. 5-4 applying J&G [7.9]/[7.6]; book worked examples HSDD
     pp. 257-259, p. 194 not yet checked. 1.6 mm clearance round a 0.8 mm pad on FR-4 -> ~0.4 pF
     (one significant figure). Board 1.6 mm (the line above it) and er = 4.5 (the slide's FR-4)
     are inferred."""
     c = dc.via_pad_capacitance_f(length_mm=1.6, pad_diameter_mm=0.8, antipad_diameter_mm=1.6, eps_r=4.5)
+    si_row("1.6a-via-c", abs(c - 0.4e-12), 0.05e-12, case="0.8 mm pad, 1.6 mm clearance")
     assert abs(c - 0.4e-12) <= 0.05e-12
 
 
@@ -198,7 +205,8 @@ def test_via_split_declared_in_both_results():
     assert any("no positive value" in a for a in short.assumptions)
 
 
-def test_via_warnings():
+def test_via_warnings(si_row):
+    si_row("1.6a-validity", case="via")
     short = dc.via_model(length_mm=0.8, barrel_diameter_mm=0.3, pad_diameter_mm=0.6,
                          antipad_diameter_mm=1.0, eps_r=4.2)
     lim = {v.name: v for v in short.limits}["length_over_diameter"]
@@ -248,19 +256,21 @@ def test_numeric_input_types():
 
 # ---------------------------------------------------------------------- pad capacitance
 
-def test_plate_worked_example_johnson_capac_mcd():
+def test_plate_worked_example_johnson_capac_mcd(si_row):
     """Johnson's capac.mcd p. 1: planes 0.010 in apart in FR-4 (er 4.5) share "100 pF/in.^2"
     (printed to two significant figures: +-5 pF)."""
     p = dc.pad_capacitance(height_mm=0.010 * INCH_MM, eps_r=4.5, width_mm=INCH_MM, length_mm=INCH_MM)
+    si_row("1.6a-plate", abs(p.c_plate_f - 100e-12), 5e-12, case="0.010 in apart, er 4.5")
     assert abs(p.c_plate_f - 100e-12) <= 5e-12
     assert p.c_plate_f == pytest.approx(EPS0 * 4.5 * INCH_M ** 2 / (0.010 * INCH_M), rel=1e-9, abs=0.0)
 
 
-def test_pad_fringing_against_love_table_pinned():
+def test_pad_fringing_against_love_table_pinned(si_row):
     """Pad fringing: no worked example; Balanis ch. 14 (circular patch) worked examples not yet
     checked (open item). Independent check: Kirchhoff's disk (homogeneous dielectric) against
     the exact disk (Love's equation) at every a/h of PAD_KIRCHHOFF_ERROR_VS_EXACT, to the
     table's 4 decimals; within 11 % at the validity limit a/h = 3, beyond it at a/h = 2."""
+    si_row("1.6a-pad-fringing", case="Kirchhoff disk vs Love's exact disk")
     h, er = 0.1, 4.0
     for a_over_h, err in dc.PAD_KIRCHHOFF_ERROR_VS_EXACT:
         a = a_over_h * h
@@ -273,9 +283,10 @@ def test_pad_fringing_against_love_table_pinned():
     assert dc.PAD_MIN_RADIUS_OVER_HEIGHT == 3.0
 
 
-def test_pad_low_a_over_h_returns_with_quantified_warning():
+def test_pad_low_a_over_h_returns_with_quantified_warning(si_row):
     """I-2: below the limit the value is returned, its warning quantifying the error against
     the exact disk down to a/h = 0.1; no estimate only where the total is not positive."""
+    si_row("1.6a-validity", case="pad a/h")
     p = dc.pad_capacitance(height_mm=1.5, eps_r=4.0, diameter_mm=0.3)             # a/h = 0.1
     assert p.c_f > 0 and p.c_fringe_f < 0
     assert len(p.warnings) == 1
@@ -337,11 +348,12 @@ def test_pad_rectangle_and_warnings():
 
 # ---------------------------------------------------------------------- plane-split slot
 
-def test_slot_inductance_form_and_constant():
+def test_slot_inductance_form_and_constant(si_row):
     """Slot: no worked example; book worked example HSDD p. 194 (sec. 5.3) not yet checked
     (open item). L = 0.197 nH/mm * D * ln(D/W): KiPI's constant. The notes quoting J&G print
     "5 D ln(D/W)" without units; KiPI's comment reads it as 5 nH/in (0.19685 nH/mm). Our
     inference, checked only dimensionally: 5 nH/in is within 2 % of mu0/2pi (5.08 nH/in)."""
+    si_row("1.6a-slot", case="form and constant")
     assert dc.SLOT_H_PER_M == pytest.approx(0.197e-9 / 1e-3, rel=1e-9, abs=0.0)
     assert _rel(dc.SLOT_H_PER_M, 5e-9 / INCH_M) < 1e-3
     assert _rel(5e-9 / INCH_M, MU0 / (2 * math.pi)) < 0.02
@@ -351,7 +363,8 @@ def test_slot_inductance_form_and_constant():
     assert any("middle" in a for a in s.assumptions)
 
 
-def test_slot_scaling_and_limits():
+def test_slot_scaling_and_limits(si_row):
+    si_row("1.6a-validity", case="slot")
     a = dc.slot_inductance(slot_length_mm=8.0, trace_width_mm=0.25)
     b = dc.slot_inductance(slot_length_mm=24.0, trace_width_mm=0.75)
     assert b.l_h == pytest.approx(3.0 * a.l_h, rel=1e-9, abs=0.0)            # L(kD, kW) = k L(D, W)
@@ -439,7 +452,8 @@ def test_microstrip_pads_are_lumped_c_to_the_plane_below():
     assert has(d.warnings, "U1.1", "radius_over_height")
 
 
-def test_stripline_vias_stubs_and_the_reference_change_at_each_via():
+def test_stripline_vias_stubs_and_the_reference_change_at_each_via(si_row):
+    si_row("1.6b-boards", case="stripline vias, stubs, reference changes")
     g = syn.Stripline
     cs, d = found(syn.stripline_board(), ("U1", "1"), ("U2", "1"))
     K = dc
@@ -535,7 +549,8 @@ def test_reversed_path_gives_the_mirrored_discontinuities():
     assert r.stitch.item == "v1" and r.stitch.distance_mm == pytest.approx(g.STITCH[1], rel=1e-12, abs=0.0)
 
 
-def test_closed_slot_gets_johnsons_slot_inductance():
+def test_closed_slot_gets_johnsons_slot_inductance(si_row):
+    si_row("1.6b-boards", case="closed slot")
     g = syn.Slot
     cs, d = found(syn.slot_board(), ("U1", "1"), ("U2", "1"))
     assert kinds(d) == [dc.KIND_PAD, dc.KIND_SLOT, dc.KIND_PAD]
@@ -661,7 +676,8 @@ def test_branches_are_t_nodes_with_their_arms():
     assert arm.length_mm == pytest.approx(down + run, rel=1e-12, abs=0.0)
 
 
-def test_via_without_reference_copper_has_no_model_and_says_so():
+def test_via_without_reference_copper_has_no_model_and_says_so(si_row):
+    si_row("1.6b-warnings", case="via without reference copper")
     cs, d = found(syn.trap_board("through"), ("U1", "1"), ("U2", "1"), refs=())
     assert kinds(d) == [dc.KIND_PAD, dc.KIND_VIA, dc.KIND_PAD]
     regions_covered(cs, d)
@@ -701,7 +717,8 @@ def box_hole(rect, xy):
     return box(*rect).difference(Point(*xy).buffer(syn.SiLine.ANTIPAD / 2, quad_segs=16))
 
 
-def test_validity_limits_at_f_max_are_warnings_naming_the_limit():
+def test_validity_limits_at_f_max_are_warnings_naming_the_limit(si_row):
+    si_row("1.6b-warnings", case="validity limits at f_max")
     _, d = found(syn.stripline_board(), ("U1", "1"), ("U2", "1"), f_max_hz=100e9)
     assert d.f_max_hz == 100e9
     assert has(d.of_kind(dc.KIND_VIA)[0].warnings, "electrical_length_rad")
@@ -711,7 +728,8 @@ def test_validity_limits_at_f_max_are_warnings_naming_the_limit():
     assert any("not checked" in a for x in d.discontinuities for a in x.assumptions)
 
 
-def test_every_region_of_every_board_has_its_discontinuities():
+def test_every_region_of_every_board_has_its_discontinuities(si_row):
+    si_row("1.6b-boards", case="every region of every synthetic board")
     boards = [(syn.microstrip_board(), ("U2", "1")), (syn.stripline_board(), ("U2", "1")),
               (syn.layer_change_board(), ("U2", "1")), (syn.stub_board(), ("U2", "1")),
               (syn.t_branch_board(), ("U2", "1")), (syn.t_branch_board(), ("U3", "1")),

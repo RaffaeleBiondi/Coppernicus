@@ -113,7 +113,8 @@ def _series_board(ref="R1", value="33R", lib_id="Resistor_SMD:R_0402_1005Metric"
 
 # ---------------------------------------------------------------------- gate: series R between nets
 
-def test_series_resistor_between_two_nets_is_a_series_part():
+def test_series_resistor_between_two_nets_is_a_series_part(si_row):
+    si_row("1.3-series-r", case="series R between nets")
     p = propose_channel(series_r_board(), net="SIG_A")
     assert p.nets == SeriesR.NETS
     assert len(p.series_parts) == 1 and p.shunt_parts == ()
@@ -181,7 +182,8 @@ def test_a_value_with_its_unit_written_is_parsed(ref, value, field, want):
     ("L1", "2R2", "10nH"),      # RKM code: uH only by convention
     ("L1", "10", "10nH"),
 ])
-def test_an_unparseable_value_blocks_the_channel_naming_the_part(ref, value, example):
+def test_an_unparseable_value_blocks_the_channel_naming_the_part(ref, value, example, si_row):
+    si_row("1.3-unparseable", case="blocking, the part named")
     p = propose_channel(_series_board(ref, value).snapshot(), driver="U1.1")
     errors = [i for i in p.issues if i.severity == ERROR]
     assert [i.kind for i in errors] == [channel.UNPARSEABLE_VALUE]
@@ -230,7 +232,8 @@ def test_two_unparseable_values_are_both_named():
 
 # ---------------------------------------------------------------------- gate: parallel paths
 
-def test_two_series_parts_in_parallel_are_an_ambiguous_parallel_path():
+def test_two_series_parts_in_parallel_are_an_ambiguous_parallel_path(si_row):
+    si_row("1.3-parallel", case="two series parts in parallel")
     b = _series_board("R1", "33R")
     b.square_pad("R2", "1", "SIG_A", 19.5, 2.0, 0.5, value="33R")
     b.square_pad("R2", "2", "SIG_B", 20.5, 2.0, 0.5, value="33R")
@@ -266,8 +269,9 @@ def _two_pads(b, net="N", x1=20.0):
     _plane(b)
 
 
-def test_a_genuine_loop_is_an_ambiguous_parallel_path():
+def test_a_genuine_loop_is_an_ambiguous_parallel_path(si_row):
     """Two distinct routes from U1 to U2 (along y = 0 and round by y = 5): a hole between them."""
+    si_row("1.3-parallel", case="a genuine loop")
     b = _board()
     _two_pads(b)
     b.track("N", F, 0.2, (0, 0), (20, 0))
@@ -596,9 +600,10 @@ def test_the_hole_threshold_is_printed_alike_in_the_docstring_and_the_assumption
     (series_r_board, {"net": "SIG_A"}, 6),       # R1, 2 endpoints, 2 candidates, GND
     (t_branch_board, {"driver": "U1.1"}, 8),     # 3 endpoints, driver, candidate, 2 receivers, GND
 ])
-def test_nothing_is_marked_confirmed_by_the_proposal(make, start, count):
+def test_nothing_is_marked_confirmed_by_the_proposal(make, start, count, si_row):
     """Every confirmable field the proposal holds is walked (the count proves the walk sees
     them all), and every one is False."""
+    si_row("1.3-not-confirmed", case="every synthetic board")
     p = propose_channel(make(), **start)
     flags = confirmed_flags(dataclasses.asdict(p))
     assert len(flags) == count

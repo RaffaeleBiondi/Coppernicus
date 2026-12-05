@@ -125,7 +125,7 @@ def analytic_metrics():
     return res, inside, plateau, plateau_err, fext, z0
 
 
-def test_gate_analytic_homogeneous_coupler():
+def test_gate_analytic_homogeneous_coupler(si_row):
     """GATE (brief, amended 2026-12-02): homogeneous 2-line case, L = μ0ε0·εr·C⁻¹ (εr 4.0) built exactly
     from a chosen symmetric C (C11 100 pF/m, Cm 20 pF/m, 0.1 m), all four ports in √(Z_e·Z_o): far-end
     crosstalk ≤ 1e-6 of the swing (the launched swing V_A = v_s/2: the matched coupler presents the
@@ -135,7 +135,9 @@ def test_gate_analytic_homogeneous_coupler():
     assert inside.sum() == 79                                       # samples h … 79·h, 2·Td = 80·h
     print(f"\nanalytic coupler: plateau {plateau:.12g} V, max relative error {plateau_err:.3g}; far-end "
           f"crosstalk max |v| {fext:.3g} V ({fext / (V_S / 2):.3g} of V_A)")
+    si_row("0.2-analytic-plateau", plateau_err, 1e-6, case="victim near end")
     assert plateau_err <= 1e-6
+    si_row("0.2-analytic-fext", fext, 1e-6 * (V_S / 2), case="victim far end")
     assert fext <= 1e-6 * (V_S / 2)
     # sanity (not the gate): the matched coupler's aggressor near end reads V_A over the same window
     np.testing.assert_allclose(res.node_voltages_v["n1"][inside], V_S / 2, rtol=1e-9)
@@ -158,12 +160,13 @@ def test_analytic_coupler_matches_the_exact_pair_solution_at_every_sample():
 
 
 @pytest.mark.parametrize("fault", ["swap_z", "scale_z", "swap_delay", "ti_equals_tv"])
-def test_gate_analytic_can_fail(monkeypatch, fault):
+def test_gate_analytic_can_fail(monkeypatch, fault, si_row):
     """The analytic gate with a broken modal model. Modal impedances swapped (even ↔ odd): the plateau
     changes sign (error 2), but the far end stays 0, because the swapped model is still a matched
     homogeneous coupler (k → −k). One modal impedance 10 % high: both metrics fail. Swapped modal
     delays and T_I = T_V are no-ops here (homogeneous: one delay; a symmetric pair's T_V is orthogonal,
     so T_V⁻ᵀ = T_V): the gate cannot see them, the reciprocity gate sees T_I = T_V."""
+    si_row("0.2-can-fail", case="analytic coupler, broken modal model")
     broken(monkeypatch, fault)
     _, _, _, plateau_err, fext, _ = analytic_metrics()
     print(f"\nanalytic gate, fault {fault}: plateau error {plateau_err:.3g}, far end {fext:.3g} V")
@@ -212,7 +215,7 @@ def decoupled_errors():
     return got, ref, errs
 
 
-def test_gate_decoupled_lines_reproduce_two_tlines():
+def test_gate_decoupled_lines_reproduce_two_tlines(si_row):
     """GATE: off-diagonals 0 → the MTL reproduces two independent TLines within 1e-9 relative at every
     probe (two different lines, so a mode swapped between them shows; a capacitive load and an ideal
     step between grid times, so trapezoidal, BE sub-steps and interpolated history at sub-step times
@@ -226,12 +229,14 @@ def test_gate_decoupled_lines_reproduce_two_tlines():
     print(f"\ndecoupled lines vs two TLines, max relative difference per probe: "
           f"{ {p: f'{e:.3g}' for p, e in errs.items()} }; factorizations {got.n_factorizations} vs "
           f"{ref.n_factorizations}")
+    si_row("0.2-decoupled", max(errs.values()), 1e-9, case="every probe")
     assert max(errs.values()) <= 1e-9
     assert got.be_intervals >= 1 and got.n_solves == ref.n_solves
     assert got.n_factorizations == ref.n_factorizations
 
 
-def test_gate_decoupled_can_fail(monkeypatch):
+def test_gate_decoupled_can_fail(monkeypatch, si_row):
+    si_row("0.2-can-fail", case="decoupled lines, broken modal model")
     broken(monkeypatch, "swap_z")
     _, _, errs = decoupled_errors()
     print(f"\ndecoupled gate, impedances swapped: {max(errs.values()):.3g}")
@@ -268,18 +273,20 @@ def reciprocity_errors(ll, cc):
 
 
 @pytest.mark.parametrize("case", sorted(RECIP_CASES))
-def test_gate_reciprocity_swapping_aggressor_and_victim(case):
+def test_gate_reciprocity_swapping_aggressor_and_victim(case, si_row):
     """GATE: swapping aggressor and victim gives the same coupled waveform within 1e-9 relative, near
     and far end, for an asymmetric inhomogeneous pair (a symmetric pair would pass by geometry alone)
     and a 3-conductor line (every pair)."""
     errs = reciprocity_errors(*RECIP_CASES[case])
     print(f"\nreciprocity ({case}): {', '.join(f'{k} {v:.3g}' for k, v in errs.items())}")
+    si_row("0.2-reciprocity", max(errs.values()), 1e-9, case=case)
     assert max(errs.values()) <= 1e-9
 
 
-def test_gate_reciprocity_can_fail(monkeypatch):
+def test_gate_reciprocity_can_fail(monkeypatch, si_row):
     """T_I = T_V is exact for a symmetric pair and for decoupled lines (T_V orthogonal there), so the
     other gates cannot see it; for an asymmetric pair it breaks reciprocity, and this gate shows it."""
+    si_row("0.2-can-fail", case="reciprocity, broken modal model")
     broken(monkeypatch, "ti_equals_tv")
     errs = reciprocity_errors(*RECIP_CASES["pair"])
     print(f"\nreciprocity gate, T_I = T_V: {max(errs.values()):.3g}")
@@ -413,7 +420,7 @@ def bound_ratios(errors: dict, h: float) -> dict:
 
 
 @needs_rust
-def test_gate_fem_coupled_microstrip_against_the_exact_pair_solution():
+def test_gate_fem_coupled_microstrip_against_the_exact_pair_solution(si_row):
     """GATE (brief, amended 2026-12-02, coordinator ruling): FEM L and C of a coupled microstrip (task 0.3b's
     ``extract``: w 0.3 mm, s 0.3 mm, h 0.2 mm, εr 4.3, t 0, box 12 mm from the copper), symmetrised
     (``symmetrised``), 50 mm, 0 → 1 V ramp over 0.5 ns from t = 0 behind 50 Ω, every port in 50 Ω (pi
@@ -452,8 +459,11 @@ def test_gate_fem_coupled_microstrip_against_the_exact_pair_solution():
           f"(modal delay spread {crosstalk.modal_delay_spread_s(ll, cc, FEM_LEN) * 1e12:.3g} ps vs rise "
           f"{FEM_RISE * 1e12:.0f} ps); engine victim peaks: near {res.node_voltages_v['n2'].max():.4g} V, "
           f"far {res.node_voltages_v['f2'].min():.4g} V")
+    si_row("0.2-fem", errs[0], 1e-3 * swing, case="h0")
     assert errs[0] <= 1e-3 * swing
+    si_row("0.2-fem-bound", max(r for rr in ratios for r in rr.values()), 1.0, case="h0 to h0/8, both ends")
     assert all(r <= 1.0 for rr in ratios for r in rr.values())
+    si_row("0.2-fem-order", overall, 1.0, case="three halvings", rule="ge")
     assert overall >= 1.0
 
 
@@ -566,9 +576,10 @@ def test_several_mtls_in_one_circuit_two_sections_give_the_single_line():
 
 
 @needs_rust
-def test_gate_fem_can_fail(monkeypatch):
+def test_gate_fem_can_fail(monkeypatch, si_row):
     """The FEM gate's first clause with the two modal delays swapped (even ↔ odd): the error at h0 exceeds
     1e-3 of the launched swing."""
+    si_row("0.2-can-fail", case="FEM pair, modal delays swapped")
     h0, _, _ = fem_h0()
     swing = fem_launched_swing_v()
     broken(monkeypatch, "swap_delay")
@@ -578,11 +589,12 @@ def test_gate_fem_can_fail(monkeypatch):
 
 
 @needs_rust
-def test_gate_fem_bound_can_fail(monkeypatch):
+def test_gate_fem_bound_can_fail(monkeypatch, si_row):
     """The FEM gate with a deliberately wrong history interpolation: ``History.interpolate`` monkeypatched
     to a hold (the earlier sample's value, no interpolation). A hold errs by up to the wave's slope times
     h on every ramp, not only near a slope corner: both the first clause (e(h0) ≤ 1e-3 of the launched
     swing) and the K·h clause (some step above K·h) fail."""
+    si_row("0.2-can-fail", case="FEM pair, history held")
     def hold(self, q, cols, late_tol_s):
         lo, _, _ = self.brackets(q, late_tol_s)
         return self.values()[lo, cols]

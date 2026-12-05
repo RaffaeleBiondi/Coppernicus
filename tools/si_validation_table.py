@@ -112,6 +112,207 @@ EXACT = "exact by construction (global constraint 9)"
 
 #: Every gate of the SI plans (M0-M1 and M2-M6) that a public test records, in plan order.
 GATES: Tuple[Gate, ...] = (
+    # ---- Task 0.1a circuit IR and fixed-step nodal engine
+    _g("0.1a-rc-error", "test_si_transient_core.py::test_gate_rc_charge_accuracy_and_order",
+       "RC step, V (1 - e^(-t/RC)) (Nilsson and Riedel, Electric Circuits, ch. 7)",
+       "max abs error at h = RC/100", SPEC, "V"),
+    _g("0.1a-rc-order", "test_si_transient_core.py::test_gate_rc_charge_accuracy_and_order",
+       "RC step, h = RC/100 to RC/800", "|observed order - 2| (trapezoidal)", SPEC),
+    _g("0.1a-rlc-error", "test_si_transient_core.py::test_gate_series_rlc_underdamped",
+       "underdamped series RLC step (Nilsson and Riedel, ch. 8)", "max abs error at h = 1 ps", SPEC, "V"),
+    _g("0.1a-rlc-order", "test_si_transient_core.py::test_gate_series_rlc_underdamped",
+       "underdamped series RLC step, h = 1 to 0.125 ps", "|observed order - 2| (trapezoidal)", SPEC),
+    _g("0.1a-lc-energy", "test_si_transient_core.py::test_gate_lc_free_oscillation_energy",
+       "LC free oscillation: energy conserved by the trapezoidal rule", "relative energy change after 100 "
+       "periods", SPEC),
+    _g("0.1a-passive", "test_si_transient_core.py::test_gate_passive_rlc_energy_never_increases",
+       "passive RLC network, sources off: stored energy never increases", "largest step-to-step relative "
+       "energy change", SPEC),
+    _g("0.1a-stiff", "test_si_transient_core.py::test_gate_stiff_step_no_ringing_after_be",
+       "stiff step (h/tau = 100): no trapezoidal ringing after the BE sub-steps", "sign alternations of the "
+       "capacitor current above 1e-12 V/R", SPEC),
+    _g("0.1a-build-errors", ("test_si_transient_core.py::"
+                             "test_non_positive_values_raise_with_the_element_named",
+                             "test_si_transient_core.py::test_other_build_errors"),
+       "invalid circuits raise naming the element", "exact", ANALYTIC),
+    # ---- Task 0.1b lossless transmission line
+    _g("0.1b-lattice", "test_si_tline.py::test_gate_lattice_plateaus",
+       "lattice (bounce-diagram) plateaus, tests/si_refs/lattice.py", "max relative error at the plateau "
+       "mid-points", SPEC),
+    _g("0.1b-noncommensurate", "test_si_tline.py::"
+                               "test_gate_noncommensurate_delay_error_within_first_order_bound",
+       "lattice with a delay not a multiple of h", "the first-order interpolation bound K h", ANALYTIC, "V"),
+    _g("0.1b-ten-sections", "test_si_tline.py::test_gate_ten_sections_give_the_single_line_waveform",
+       "10 equal sections against the lattice oracle", "max relative error, every sample but the arrivals",
+       SPEC),
+    _g("0.1b-dc", "test_si_tline.py::test_gate_long_run_settles_to_the_dc_divider",
+       "200 Td run against the DC divider", "max relative error over the last 2 Td", SPEC),
+    # ---- Task 0.1c nonlinear devices and Newton iteration
+    _g("0.1c-two-point", "test_si_newton.py::test_gate_two_point_table_reproduces_the_resistor",
+       "a 2-point table against the same circuit with a linear resistor (no Newton)", "max relative error",
+       SPEC),
+    _g("0.1c-time-scaled", "test_si_newton.py::test_gate_time_scaled_table_is_the_time_varying_divider",
+       "time-scaled table against the time-varying divider Vs/(1 + k(t))", "max relative error", SPEC),
+    _g("0.1c-clamp-h-half", ("test_si_newton.py::test_gate_clamp_at_the_far_end_of_an_open_line",
+                             "test_si_newton.py::test_gate_clamp_ideal_step_at_a_commensurate_h"),
+       "clamp at the far end of an open line, h against h/2 (every sample also within the exact "
+       "solution's interpolation bound)", "1 % of the swing", SPEC, "V"),
+    _g("0.1c-clamp-plateau", "test_si_newton.py::test_gate_clamp_ideal_step_at_a_commensurate_h",
+       "the far-end plateau against the independent brentq root", "relative error", SPEC),
+    _g("0.1c-clamp-exact", "test_si_newton.py::test_gate_clamp_ideal_step_at_a_commensurate_h",
+       "every sample against the exact bounce recursion", "max abs error", SPEC, "V"),
+    _g("0.1c-no-converge", "test_si_newton.py::"
+                           "test_gate_newton_that_cannot_converge_raises_with_time_and_node",
+       "a table with no root: Newton raises naming the time and the node", "exact", ANALYTIC),
+    # ---- Task 0.2 multiconductor lines
+    _g("0.2-analytic-plateau", "test_si_mtl.py::test_gate_analytic_homogeneous_coupler",
+       "homogeneous matched coupler: NEXT plateau (tests/si_refs/crosstalk.py)", "relative error", SPEC),
+    _g("0.2-analytic-fext", "test_si_mtl.py::test_gate_analytic_homogeneous_coupler",
+       "homogeneous matched coupler: no far-end crosstalk", "1e-6 of the launched swing", SPEC, "V"),
+    _g("0.2-decoupled", "test_si_mtl.py::test_gate_decoupled_lines_reproduce_two_tlines",
+       "off-diagonals 0 against two independent 0.1b lines", "max relative difference", SPEC),
+    _g("0.2-reciprocity", "test_si_mtl.py::test_gate_reciprocity_swapping_aggressor_and_victim",
+       "aggressor and victim swapped", "max relative difference", SPEC),
+    _g("0.2-fem", "test_si_mtl.py::test_gate_fem_coupled_microstrip_against_the_exact_pair_solution",
+       "FEM coupled microstrip against the exact pair solution (symmetric_pair_voltages)", "1e-3 of the "
+       "launched swing at h0", SPEC, "V"),
+    _g("0.2-fem-bound", "test_si_mtl.py::test_gate_fem_coupled_microstrip_against_the_exact_pair_solution",
+       "FEM coupled microstrip, h0 to h0/8", "error / (K h), the analytic interpolation bound", ANALYTIC),
+    _g("0.2-fem-order", "test_si_mtl.py::test_gate_fem_coupled_microstrip_against_the_exact_pair_solution",
+       "FEM coupled microstrip, overall observed order over three halvings", "observed order", SPEC),
+    _g("0.2-can-fail", ("test_si_mtl.py::"
+                        "test_gate_analytic_can_fail", "test_si_mtl.py::test_gate_decoupled_can_fail",
+                        "test_si_mtl.py::"
+                        "test_gate_reciprocity_can_fail", "test_si_mtl.py::test_gate_fem_can_fail",
+                        "test_si_mtl.py::test_gate_fem_bound_can_fail"),
+       "each 0.2 gate with a deliberately broken model exceeds its tolerance", "exact (the gate fails)",
+       ANALYTIC),
+    # ---- Task 0.4a IBIS and .pkg parser
+    _g("0.4a-keywords", ("test_si_ibis_parser.py::test_header_and_free_text_keywords",
+                         "test_si_ibis_parser.py::test_component_package_and_pins",
+                         "test_si_ibis_parser.py::test_model_selector_first_entry_is_the_default",
+                         "test_si_ibis_parser.py::test_model_scalars_and_corners",
+                         "test_si_ibis_parser.py::test_model_spec_rows",
+                         "test_si_ibis_parser.py::test_iv_tables_exclude_nothing_and_keep_na_as_nan",
+                         "test_si_ibis_parser.py::test_ramp_keeps_the_fraction_unreduced_and_na_corners",
+                         "test_si_ibis_parser.py::test_waveforms_with_asymmetric_fixture_voltages",
+                         "test_si_ibis_parser.py::test_define_package_model_with_all_three_matrix_formats"),
+       "each keyword of the 0.6 subset from an inline fixture (invented values; IBIS 8.0)", "exact",
+       ANALYTIC),
+    _g("0.4a-malformed", ("test_si_ibis_parser.py::test_bad_number_in_a_table_names_file_and_line",
+                          "test_si_ibis_parser.py::test_c_comp_pieces_alone_and_both_forms_stored_with_info",
+                          "test_si_ibis_parser.py::test_row_count_over_the_spec_limit",
+                          "test_si_ibis_parser.py::test_matrix_errors"),
+       "malformed inputs give the specified errors", "exact", ANALYTIC),
+    # ---- Task 0.4b IBIS driver
+    _g("0.4b-a", "test_si_ibis_driver.py::test_gate_a_each_waveform_reproduced_into_its_own_fixture",
+       "each V-T table of the synthetic file into its own fixture (consistency, true by construction)",
+       "1 % of the table's swing", SPEC, "of the swing"),
+    _g("0.4b-b-ramp", "test_si_ibis_driver.py::test_gate_b_ramp_rate_into_the_ramp_load",
+       "20-80 % dV/dt into the [Ramp] load against the file's [Ramp] (non-circular)", "relative; the "
+       "sampling-step tolerance of the test docstring", ANALYTIC),
+    _g("0.4b-b-kukd", "test_si_ibis_driver.py::test_gate_b_ku_kd_match_the_truth",
+       "recovered Ku/Kd against the truth (tests/si_refs/ibis_truth.py)", "2 % of full scale", SPEC),
+    _g("0.4b-d-h-half", "test_si_ibis_driver.py::test_gate_d_c_comp_under_trapezoidal_integration",
+       "C_comp under trapezoidal integration, h against h/2", "1 % of the swing", SPEC, "of the swing"),
+    _g("0.4b-d-flips", "test_si_ibis_driver.py::test_gate_d_c_comp_under_trapezoidal_integration",
+       "C_comp current after the BE steps, the truth's Ku/Kd", "longest run of sign flips", SPEC),
+    _g("0.4b-d-burst", "test_si_ibis_driver.py::test_gate_d_c_comp_under_trapezoidal_integration",
+       "C_comp current bursts, the extracted Ku/Kd", "voltage effect a h / C_comp, 1 % of the swing", SPEC,
+       "of the swing"),
+    _g("0.4b-can-fail", ("test_si_ibis_driver.py::test_gate_b_catches_swapped_ku_kd",
+                         "test_si_ibis_driver.py::"
+                         "test_gate_b_catches_the_same_named_c_comp_column_and_says_what_misses_it",
+                         "test_si_ibis_driver.py::test_gate_d_detects_trapezoidal_ringing"),
+       "gates (b) and (d) with a deliberate fault", "exact (the gate fails)", ANALYTIC),
+    # ---- Task 0.5 SPICE export and ngspice oracle
+    _g("0.5-lattice", ("test_si_ngspice_oracle.py::test_gate_lattice_cases_native_vs_ngspice",
+                       "test_si_ngspice_oracle.py::test_gate_lattice_cases_ramped_source_native_vs_ngspice"),
+       "ngspice on the 0.1b lattice cases, max step the native h", "1 % of the swing at every sample", SPEC,
+       "of the swing"),
+    _g("0.5-coupled", ("test_si_ngspice_oracle.py::test_gate_analytic_coupler_native_vs_ngspice",
+                       "test_si_ngspice_oracle.py::test_gate_asymmetric_pair_native_vs_ngspice",
+                       "test_si_ngspice_oracle.py::test_gate_fem_coupled_microstrip_native_vs_ngspice"),
+       "ngspice on the 0.2 two-line cases", "1 % of the swing at every sample", SPEC, "of the swing"),
+    _g("0.5-driver", ("test_si_ngspice_oracle.py::"
+                      "test_gate_synthetic_driver_into_its_fixtures_native_vs_ngspice",
+                      "test_si_ngspice_oracle.py::test_gate_two_edge_driver_native_vs_ngspice"),
+       "ngspice on the 0.4b synthetic driver", "1 % of the swing at every sample", SPEC, "of the swing"),
+    _g("0.5-can-fail", "test_si_ngspice_oracle.py::test_oracle_gates_can_fail",
+       "the oracle gates with a deliberate fault", "exact (the gate fails)", ANALYTIC),
+    _g("0.5-exporter-safety", ("test_si_ngspice_oracle.py::"
+                               "test_exporter_rebuilds_every_name_and_never_writes_a_forbidden_command",
+                               "test_si_ngspice_oracle.py::test_grammar_check_rejects_the_forbidden_lines",
+                               "test_si_ngspice_oracle.py::test_injection_attempt_does_not_run_in_ngspice"),
+       "the exporter rejects or escapes node names, never emits a forbidden command", "exact", ANALYTIC),
+    # ---- Task 0.6 benchmark
+    _g("0.6-functional", "test_si_bench.py::test_benchmark_channel_runs_and_switches_both_receivers",
+       "the benchmark channel (tools/si_bench.py), one corner", "functional checks; the D1 time (< 5 s on "
+       "the owner's Mac) is recorded in the G0 report, never asserted", RECORDED),
+    # ---- Task 1.1 SI stackup
+    _g("1.1-board-values", "test_si_stackup.py::test_values_read_from_board_have_board_source",
+       "synthetic .kicad_pcb text with loss tangent and mask er", "exact (values and sources)", ANALYTIC),
+    _g("1.1-defaults", ("test_si_stackup.py::"
+                        "test_missing_loss_tangent_and_mask_er_use_cited_defaults_listed_in_assumptions",
+                        "test_si_stackup.py::test_every_default_is_cited_and_in_range"),
+       "a missing value: the default with its citation and range, in the assumptions", "exact", ANALYTIC),
+    # ---- Task 1.2 layer-aware topology
+    _g("1.2-length", ("test_si_topology.py::"
+                      "test_arc_segments_exact_length", "test_si_topology.py::test_microstrip_line"),
+       "path lengths of straight and arc geometry", "exact by construction", ANALYTIC, "mm"),
+    _g("1.2-graph", ("test_si_topology.py::"
+                     "test_stripline_line", "test_si_topology.py::test_layer_change_through_a_via",
+                     "test_si_topology.py::test_stub", "test_si_topology.py::test_t_branch_to_two_receivers",
+                     "test_si_topology.py::test_series_resistor_between_two_nets"),
+       "each synthetic board's graph (node and edge counts)", "exact", ANALYTIC),
+    _g("1.2-issues", "test_si_topology.py::test_section_with_no_reference_plane",
+       "the expected issues", "exact", ANALYTIC),
+    _g("1.2-trap", ("test_si_topology.py::test_trap_same_xy_different_layers_is_not_connected",
+                    "test_si_topology.py::test_trap_blind_via_that_does_not_reach_is_not_connected",
+                    "test_si_topology.py::test_trap_through_via_connects"),
+       "the trap boards are not connected (a through via is)", "exact", ANALYTIC),
+    # ---- Task 1.3 channel proposal
+    _g("1.3-series-r", "test_si_channel.py::test_series_resistor_between_two_nets_is_a_series_part",
+       "series R between nets", "exact", ANALYTIC),
+    _g("1.3-unparseable", "test_si_channel.py::test_an_unparseable_value_blocks_the_channel_naming_the_part",
+       "an unparseable Value is a blocking error naming the part", "exact", ANALYTIC),
+    _g("1.3-parallel", ("test_si_channel.py::"
+                        "test_two_series_parts_in_parallel_are_an_ambiguous_parallel_path",
+                        "test_si_channel.py::test_a_genuine_loop_is_an_ambiguous_parallel_path"),
+       "an ambiguous parallel path is an issue", "exact", ANALYTIC),
+    _g("1.3-not-confirmed", "test_si_channel.py::test_nothing_is_marked_confirmed_by_the_proposal",
+       "nothing marked confirmed by the proposal", "exact", ANALYTIC),
+    # ---- Task 1.6a discontinuity closed forms
+    _g("1.6a-coax", "test_si_discontinuities.py::test_coax_worked_example_johnson_coax_mcd",
+       "Johnson's coax.mcd worked example (Z0, C, delay per inch)", "relative; the worksheet's rounding and "
+       "coefficients", SPEC),
+    _g("1.6a-via-l", "test_si_discontinuities.py::test_via_inductance_worked_example_ti",
+       "TI SLYP173 p. 5-4 (secondary source applying J&G): ~1.2 nH", "two significant figures", SPEC, "H"),
+    _g("1.6a-via-c", "test_si_discontinuities.py::test_via_capacitance_worked_example_ti",
+       "TI SLYP173 p. 5-4 (secondary source applying J&G): ~0.4 pF", "one significant figure", SPEC, "F"),
+    _g("1.6a-plate", "test_si_discontinuities.py::test_plate_worked_example_johnson_capac_mcd",
+       "Johnson's capac.mcd: 100 pF/in^2", "two significant figures", SPEC, "F"),
+    _g("1.6a-pad-fringing", "test_si_discontinuities.py::test_pad_fringing_against_love_table_pinned",
+       "Kirchhoff's disk against the exact disk (Love's equation)", "the table's 4 decimals", SPEC),
+    _g("1.6a-slot", "test_si_discontinuities.py::test_slot_inductance_form_and_constant",
+       "J&G slot form 0.197 nH/mm D ln(D/W): no worked example (HSDD p. 194 not consulted); the independent "
+       "PEEC check is row X4", "exact (form and constant only)", RECORDED),
+    _g("1.6a-validity", ("test_si_discontinuities.py::test_stub_te11_warning",
+                         "test_si_discontinuities.py::test_via_warnings",
+                         "test_si_discontinuities.py::test_pad_low_a_over_h_returns_with_quantified_warning",
+                         "test_si_discontinuities.py::test_slot_scaling_and_limits"),
+       "validity-limit warnings emitted", "exact", ANALYTIC),
+    # ---- Task 1.6b discontinuity detection
+    _g("1.6b-boards", ("test_si_discontinuities.py::test_every_region_of_every_board_has_its_discontinuities",
+                       "test_si_discontinuities.py::"
+                       "test_stripline_vias_stubs_and_the_reference_change_at_each_via",
+                       "test_si_discontinuities.py::test_closed_slot_gets_johnsons_slot_inductance"),
+       "synthetic boards: the expected discontinuities", "exact", ANALYTIC),
+    _g("1.6b-warnings", ("test_si_discontinuities.py::"
+                         "test_validity_limits_at_f_max_are_warnings_naming_the_limit",
+                         "test_si_discontinuities.py::"
+                         "test_via_without_reference_copper_has_no_model_and_says_so"),
+       "synthetic boards: the expected warnings", "exact", ANALYTIC),
     # ---- Task 1.7 project si: section
     _g("1.7-roundtrip", "test_si_project.py::test_round_trip_keeps_every_key",
        "load, save, load of every si: key", "exact (equal)", ANALYTIC),
@@ -495,7 +696,7 @@ def _gate_row(rid: str, gate: Gate, ln: Dict) -> Dict:
         result = {"passed": "holds", "skipped": "not run here"}.get(outcome, "does not hold")
     if ln["limit"] is not None:
         sign = "≤" if ln["rule"] == "le" else "≥"
-        acceptance = f"{sign} {fmt(ln['limit'])} {gate.unit}: {gate.acceptance}"
+        acceptance = f"{sign} {fmt(ln['limit'])}{' ' + gate.unit if gate.unit else ''}: {gate.acceptance}"
     else:
         acceptance = gate.acceptance
     return {"id": rid, "reference": f"{gate.reference} (`{Path(gate.files[0]).name}`)", "result": result,
