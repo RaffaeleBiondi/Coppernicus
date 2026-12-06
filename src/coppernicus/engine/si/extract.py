@@ -2261,13 +2261,46 @@ ADMISSION_MARGIN_BYTES = 2 * 2 ** 30
 
 
 def _peak_rss_bytes() -> Optional[int]:
-    """This process's peak resident memory so far (bytes; a high-water mark), None where it can't be read."""
+    """This process's peak resident memory so far (bytes; a high-water mark), None where it can't be read:
+    ``resource`` (macOS: bytes; Linux: kB), else Windows' peak working set (:func:`_windows_peak_bytes`)."""
     try:
         import resource
-    except ImportError:                 # Windows: no admission by weight, the workers' count only
-        return None
+    except ImportError:                 # Windows: psapi's peak working set
+        return _windows_peak_bytes()
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return int(peak if sys.platform == "darwin" else peak * 1024)       # Linux: kB
+
+
+def _windows_peak_bytes(load=None) -> Optional[int]:
+    """Windows: this process's peak working set (bytes; ``PeakWorkingSetSize`` of psapi's
+    GetProcessMemoryInfo, through ctypes: no new dependency), None when it can't be read (not Windows, the
+    call fails, or a non-positive value). ``load(name)``: the DLL loader (``ctypes.WinDLL``; a stand-in in
+    the tests)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):           # PROCESS_MEMORY_COUNTERS
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                        *((name, ctypes.c_size_t) for name in (
+                            "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                            "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage"))]
+        load = load if load is not None else ctypes.WinDLL         # AttributeError off Windows: None
+        kernel32, psapi = load("kernel32"), load("psapi")
+        current = kernel32.GetCurrentProcess
+        current.argtypes, current.restype = [], wintypes.HANDLE      # a 64-bit pseudo handle
+        info = psapi.GetProcessMemoryInfo
+        info.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        info.restype = wintypes.BOOL
+        counters = Counters()
+        counters.cb = ctypes.sizeof(Counters)
+        if not info(current(), ctypes.byref(counters), counters.cb):
+            return None
+        peak = int(counters.PeakWorkingSetSize)
+    except Exception:                   # any failure: unknown, never a guess (the class is not weighed)
+        return None
+    return peak if peak > 0 else None
 
 
 def _weighed(fn, *job):
@@ -2295,8 +2328,11 @@ class _Runner:
     time: the largest peak resident memory a worker reports after one of its jobs (a high-water mark of
     the worker, so never below the job's own). The first job of a class not yet weighed runs alone; then
     the jobs of a weighed class run at once while their summed weights fit in the memory free at the
-    batch's start less :data:`ADMISSION_MARGIN_BYTES` (at least one at a time, at most ``workers``).
-    Where memory can't be read, the workers' count alone. The results do not depend on the order."""
+    batch's start less :data:`ADMISSION_MARGIN_BYTES` (at least one at a time, at most ``workers``). A
+    worker's peak is read with ``resource`` (macOS, Linux) or psapi's peak working set (Windows,
+    :func:`_windows_peak_bytes`); where it can't be read, no class is ever weighed, so its jobs run one at a
+    time (the conservative side: never more jobs than measured memory allows). Where the free memory can't
+    be read, the weighed classes run up to ``workers`` at once. The results do not depend on the order."""
 
     def __init__(self, workers: int, cancelled: Cancel = None):
         self.workers = workers
@@ -2781,7 +2817,9 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
         assumptions.append(hold_text())
     if workers > 1:
         assumptions.append(f"parallel: uncached cuts extracted and coupling probes solved in up to {workers} "
-                           "processes (same results)")
+                           "processes (same results); the cut extractions and 2h solves under the memory "
+                           "admission (by window class, lightest first: a class runs one job at a time until "
+                           "a worker's peak memory for it is measured, and always where it can't be read)")
     if t_r_s is not None:
         assumptions.append(
             f"electrically short pieces (Q13's merge bound): edge t_r = {t_r_s * 1e12:g} ps (its 0-100 % "

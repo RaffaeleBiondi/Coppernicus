@@ -399,6 +399,112 @@ def test_a_class_not_yet_weighed_runs_alone(monkeypatch):
     assert set(runner.weights.values()) == {1000}
 
 
+def test_a_worker_peak_is_read_on_windows_through_psapi(monkeypatch):
+    """Step F review I4: where ``resource`` is missing (Windows) the peak is psapi's PeakWorkingSetSize (a
+    stand-in DLL loader here: the first Windows CI run is the real check); any failure or a non-positive
+    value is None (unknown), and off Windows the reader says None."""
+    import sys
+    from types import SimpleNamespace as NS
+
+    def loader(peak, ok=True):
+        def info(handle, ref, cb):
+            ref._obj.PeakWorkingSetSize = peak
+            return 1 if ok else 0
+
+        def current():
+            return 2 ** 63                          # a pseudo handle beyond 32 bits
+        return lambda name: NS(GetCurrentProcess=current) if name == "kernel32" else NS(
+            GetProcessMemoryInfo=info)
+    assert X._windows_peak_bytes(loader(123456789)) == 123456789
+    assert X._windows_peak_bytes(loader(5, ok=False)) is None
+    assert X._windows_peak_bytes(loader(0)) is None
+
+    def broken(name):
+        raise OSError("no psapi")
+    assert X._windows_peak_bytes(broken) is None
+    if sys.platform != "win32":
+        assert X._windows_peak_bytes() is None
+    monkeypatch.setitem(sys.modules, "resource", None)        # import resource -> ImportError
+    monkeypatch.setattr(X, "_windows_peak_bytes", lambda: 4242)
+    assert X._peak_rss_bytes() == 4242
+
+
+class _StandInPool:
+    """A pool whose jobs end only when waited on (test_a_class_not_yet_weighed_runs_alone's pattern)."""
+
+    def __init__(self, peak):
+        self.live, self.submitted, self.running_at_submit, self.peak = [], [], [], peak
+
+    def submit(self, fn, *args):
+        import concurrent.futures as cf
+        f = cf.Future()
+        self.running_at_submit.append(len(self.live))
+        self.submitted.append(f)
+        self.live.append(f)
+        return f
+
+    def wait(self, fs, return_when):
+        f = next(x for x in self.live if x in fs)
+        self.live.remove(f)
+        f.set_result((("ok",), self.peak))
+        return {f}, set(fs) - {f}
+
+
+class _Win:
+    def __init__(self, w):
+        self.window_mm = (-w, w)
+
+
+def test_unreadable_worker_memory_runs_the_admitted_jobs_one_at_a_time(monkeypatch):
+    """I4's fallback (the ruling): a worker whose peak can't be read never weighs its class, so the
+    admitted jobs run one at a time (never more than measured memory allows), as the docstring says."""
+    import concurrent.futures as cf
+    pool = _StandInPool(None)
+    monkeypatch.setattr(cf, "wait", pool.wait)
+    runner = X._Runner(4)
+    runner._pool = pool
+    try:
+        out = runner._admitted(X._coarse_job, [(_Win(1.0), None)] * 6)
+    finally:
+        runner._pool = None
+    assert [o for o, _ in out] == [("ok",)] * 6
+    assert pool.running_at_submit == [0] * 6 and runner.weights == {}
+
+
+def test_a_cancel_inside_the_admission_stops_it_and_cancels_the_running_jobs(monkeypatch):
+    """Review M8: cancellation inside the memory admission (_Runner._admitted): asked before each job is
+    admitted; True raises Cancelled, nothing more is submitted and the running jobs are cancelled."""
+    import concurrent.futures as cf
+
+    from coppernicus.engine.solve import Cancelled
+    pool = _StandInPool(1000)
+    monkeypatch.setattr(cf, "wait", pool.wait)
+    runner = X._Runner(4, cancelled=lambda: len(pool.submitted) >= 1)
+    runner._pool = pool
+    try:
+        with pytest.raises(Cancelled):
+            runner._admitted(X._coarse_job, [(_Win(1.0), None)] * 5)
+    finally:
+        runner._pool = None
+    assert len(pool.submitted) == 1 and pool.submitted[0].cancelled()
+
+
+def test_a_cancel_stops_the_relevance_distance_before_any_solve(tmp_path):
+    """Review M8: cancellation inside _relevance (asked per section, and by its own pool's runner)."""
+    from coppernicus.engine.si.sections import PathCutter
+    from coppernicus.engine.solve import Cancelled
+    board = syn.microstrip_board()
+    g = net_graph(board, "SIG")
+    cutter = PathCutter(board, g, g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id), REFS,
+                        syn.si_materials())
+    base = cutter.sections(None)
+    counts = {}
+    cache = X.ExtractionCache(tmp_path / "c")
+    with pytest.raises(Cancelled):
+        X._relevance(cutter, base.sections, X.ExtractorSettings(), cache, X._Runner(1, lambda: True), counts)
+    assert "d_rel_solves" not in counts and cache.stats["writes"] == 0
+
+
 # ---- material ranges at the 2h level -------------------------------------------------------------------
 
 
