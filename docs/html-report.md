@@ -194,14 +194,15 @@ solve's estimate. In CI, the Action's `tolerance` input writes it with the other
 
 `coppernicus si solve PROJECT --html [PATH]` writes one page of the
 [signal integrity](signal-integrity.md) solve (default `<out>/<project>_si_report.html`): the
-run's verdict, and for each channel its verdict (Z0 and waveforms), the waveforms plot of every
+run's verdict, the extraction's mode and target (full, or [quick](signal-integrity.md#the-quick-level)
+with its own target), and for each channel its verdict (Z0 and waveforms), the waveforms plot of every
 probe, the Z0 profile with the sections that decide the Z0 verdict, each corner's step and its
 accuracy, the measurements per probe and edge, the delays pad to pad, every verdict with its
 source, the estimate of the loss the transient leaves out, the assumptions and the warnings.
 
 `coppernicus si sweep PROJECT --html [PATH]` writes the sweep's page (default
 `<out>/<project>_<channel>_si_sweep_report.html`): the verdict and the items that decide it (each
-with its run, corner and edge), the estimate (the extractions, then the transients expected and
+with its run, corner and edge), the extraction's mode and target, the estimate (the extractions, then the transients expected and
 worst case), the runs not run and why, a table comparing the runs, one overlay plot per kind swept,
 each run's own results, and how the accepted time step was reused across the runs (rule D).
 

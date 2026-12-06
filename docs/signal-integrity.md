@@ -10,7 +10,8 @@ JSON, CSV, PNG and an offline HTML page.
 - **No GUI yet.** The desktop app gets its SI pages in the 0.6.x release that follows 0.6.0
   (decision D16 of the [design](superpowers/specs/2026-12-02-signal-integrity-design.md)).
 - **No SI in CI.** `coppernicus.ci` and the GitHub Action have no SI input in 0.6.0 (D17): SI
-  runs locally. The project's own test workflow still checks the SI engine.
+  runs locally. SI there is planned for 0.6.x, with the app's SI pages. The project's own test
+  workflow still checks the SI engine.
 - **Crosstalk** (coupled lines, differential pairs, aggressor search) is 0.7.0.
 
 Contents: [what 0.6.0 does and does not](#what-060-does-and-does-not) ·
@@ -30,6 +31,9 @@ Contents: [what 0.6.0 does and does not](#what-060-does-and-does-not) ·
 - Extracts every section of the line: Z0, delay, L, C and R per metre, each with its estimated
   extraction error, by a 2D field solve of the real cross-section (trapezoidal etch and conformal
   solder mask included). Pads, vias, via stubs, branches and slots get closed-form models.
+  Adjacent sections that differ only in copper too far away to matter, or whose Z0 and delay agree
+  within a tolerance, are extracted once, each with its bound added to the estimate. An opt-in
+  quick level solves on two coarse meshes only, with a pessimistic estimate per section.
 - Estimates the effect of every material value the board does not give (a cited default): the
   extraction is repeated at both ends of its typical range (D6).
 - Solves the transient with a simplified driver and receiver, or IBIS models (I-V and V-T tables,
@@ -50,7 +54,8 @@ warned about, D5 revised); package mutual coupling (the diagonal is used, with a
 IBIS [Submodel], on-die termination and [Driver Schedule]; KiCad `SI_*` fields; several drivers on
 one net; a series capacitor in the channel (refused); a channel that closes a ring (refused). Plane
 splits, notches and reference changes are warnings: the references are joined as one ideal 0 V.
-The full list is spec section E1.
+The full list is spec section E1. Frequency-dependent losses, package mutual coupling, several
+drivers on one net and KiCad `SI_*` fields are planned after 1.0.
 
 ## Try it on the examples
 
@@ -122,9 +127,9 @@ and the [SI skill](../skills/analyzing-si-with-coppernicus/SKILL.md).
 | Command | What it does | Exit codes |
 |---|---|---|
 | `si propose BOARD (--net NET \| --driver REF.PIN) [--window-mm W] [--json]` | The channel proposal and the entry to paste. `--window-mm`: how far from the channel's copper reference candidates are looked for (default 30 × the nearest dielectric height). | 0, or 2 on an error |
-| `si extract PROJECT [--channel NAME]... [--out DIR] [--workers N] [-v] [--json]` | Per channel: routes, legs and sections (Z0, delay, L, C, R per metre, error estimate), discontinuities, material ranges, Z0 verdicts. Writes `<project>_si_summary.json` and, per channel, a CSV and a Z0 profile PNG. Prints its estimate (cuts to solve, cached ones) first. | 0 every judged section's Z0 band inside the limits (or no Z0 limit set), 1 a band outside, 3 a section with a limit not judged, 2 an error or a blocked channel |
-| `si solve PROJECT [--channel NAME]... [--out DIR] [--csv PATH] [--html [PATH]] [--confirm-large] [--workers N] [-v] [--json]` | Extraction, build, accepted transient per corner, measurements, verdicts. Writes `<project>_si_solve.json` and, per channel, the waveforms CSV, a waveforms PNG and the Z0 PNG; `--csv` the verdict table, `--html` the offline page. Prints its estimate first. | 0 every judged item passed, 1 a limit or threshold failed, 3 an item not judged (a receiver without thresholds, an edge not arrived or not settled in its window, a limit held back), 2 an error or a blocked channel |
-| `si sweep PROJECT [--channel NAME] [--kind KIND]... [--out DIR] [--csv PATH] [--html [PATH]] [--confirm-large] [--workers N] [-v] [--json]` | One channel solved per sweep value, one kind at a time (`corners`, `series_r_ohm`, `buffers`, `c_load_f`, `stackup_variants`; default every kind the project defines). A comparison table, one overlay PNG per kind, each run's own results. | as `si solve`, over the runs |
+| `si extract PROJECT [--channel NAME]... [--out DIR] [--workers N] [--quick] [-v] [--json]` | Per channel: routes, legs and sections (Z0, delay, L, C, R per metre, error estimate), discontinuities, material ranges, Z0 verdicts. Writes `<project>_si_summary.json` and, per channel, a CSV and a Z0 profile PNG. Prints its estimate (cuts to solve, cached ones) first. | 0 every judged section's Z0 band inside the limits (or no Z0 limit set), 1 a band outside, 3 a section with a limit not judged, 2 an error or a blocked channel |
+| `si solve PROJECT [--channel NAME]... [--out DIR] [--csv PATH] [--html [PATH]] [--confirm-large] [--workers N] [--quick] [-v] [--json]` | Extraction, build, accepted transient per corner, measurements, verdicts. Writes `<project>_si_solve.json` and, per channel, the waveforms CSV, a waveforms PNG and the Z0 PNG; `--csv` the verdict table, `--html` the offline page. Prints its estimate first. | 0 every judged item passed, 1 a limit or threshold failed, 3 an item not judged (a receiver without thresholds, an edge not arrived or not settled in its window, a limit held back), 2 an error or a blocked channel |
+| `si sweep PROJECT [--channel NAME] [--kind KIND]... [--out DIR] [--csv PATH] [--html [PATH]] [--confirm-large] [--workers N] [--quick] [-v] [--json]` | One channel solved per sweep value, one kind at a time (`corners`, `series_r_ohm`, `buffers`, `c_load_f`, `stackup_variants`; default every kind the project defines). A comparison table, one overlay PNG per kind, each run's own results. | as `si solve`, over the runs |
 | `si export PROJECT --spice PATH [--channel NAME] [--corner C] [--confirm-large] [--workers N] [-v] [--json]` | One channel's built circuit as an ngspice netlist (`.cir`, `.sp` or `.spice`), at the corner's accepted step. | 0, or 2 on an error |
 | `si ibis import FILE [--json]` | Copies a `.ibs` file (with the `.pkg` its [Package Model] names) or a `.pkg` file into your IBIS library, after reading it; prints the `si: models:` entries to paste. | 0, or 2 |
 | `si ibis list [--library] [--json]` | The library folder and its files (name, sha256, size, components, models, package models, intact or changed). `--library` prints only the folder, where it comes from and whether it exists: the same as `si ibis library`. | 0, or 2 |
@@ -144,9 +149,20 @@ to the project file; outputs never overwrite an input (board, project, IBIS file
 
 `--workers N`: processes for the cross-sections to solve. The default is the CPUs but one, at most
 6 (`service.si.MAX_WORKERS`); a channel with few cuts is extracted in one process; the packaged app
-uses one.
+uses one. With several processes, the cut extractions and the 2h solves of the
+[section merge](#the-relevance-distance-and-the-section-merge) run under a memory admission
+(`engine/si/extract.py`, `_Runner`): the jobs are grouped by kind and by the width of their window
+(one group per octave) and run narrowest first. A job of a group not yet weighed runs alone; the
+largest peak memory a worker reports after a job of the group becomes its weight. Jobs of weighed
+groups then run together while their weights add up to no more than the memory free at the start of
+the batch less 2 GiB, at least one and at most N at a time. The results do not depend on the order.
+<!-- TODO(fx-e): Windows admission -->
 
-<!-- TODO(sectmerge): the opt-in `--quick` flag of si extract / solve / sweep (one coarse solve per merged group, its stated bound, every section flagged outside the target, a separate cache kind) is being built in parallel; document it here once it is merged. Not in 7e26ddf. -->
+`--quick` (`si extract`, `si solve`, `si sweep`; the MCP tools' `quick`): the quick level, opt-in,
+for exploring and comparing variants. Each cut gets two solves, on the full extraction's 4h and 2h
+meshes, and the 2h values are used as they come, with a pessimistic estimate per section and its
+own target, `si.options.quick_error_pct` (default 5 %). The full level stays the default and the
+reference near a limit. See [the quick level](#the-quick-level).
 
 ## Project keys
 
@@ -297,10 +313,10 @@ verified against ITU-T O.150 §5.1 and §5.3; PRBS7 has no O.150 clause and stay
 | `waveform_error_pct_of_swing` | 1.0 | The time step's error target, in % of the swing (spec A3), and the threshold of the unmodelled-loss warning (plan Q10). |
 | `window_mm` | per layer | The window around the channel's copper for its sections; default 30 × the nearest dielectric height of each section's layer. |
 | `max_window_factor` | 4 | The coupling window's cap, as a multiple of the starting window, at least 1 ([below](#the-coupling-window-and-its-cap)). |
+| `merge_tolerance_pct` | 0.1 | The section merge's tolerance on Z0 and on the delay per unit length, at least 0 (1/5 of the 0.5 % target; [below](#the-relevance-distance-and-the-section-merge)). A tolerance at or below the d_rel threshold plus the 2h noise allowance merges nothing; above 0.5 a warning. |
+| `quick_error_pct` | 5 | The quick level's own target, above 0 and at most 10 (half the usual ±10 % controlled-impedance fabrication tolerance); used only by `--quick` runs, a judgement only ([below](#the-quick-level)). |
 | `copper_temp_c` | the project's `settings.copper_temp_c` | The copper temperature for its resistivity. |
 | `timestep_factor` | 1 | Multiplies the start step; at most 1 (you can only tighten it). |
-
-<!-- TODO(sectmerge): `si.options.merge_tolerance_pct` (section merge: adjacent sections whose Z0 and delay agree within it are extracted once per group; default 0.1 %, the document reports the value and the band; at or below the relevance-distance tolerance plus the noise floor nothing merges; above 0.5 % a warning) is being built in parallel. Not in 7e26ddf. -->
 
 `settings.copper_thickness_mm` (the PI what-if) is not applied to SI; a warning says so. A
 thickness what-if for SI is a stackup variant.
@@ -364,16 +380,121 @@ warned about, **never a fail**.
 Each section's cross-section is solved on three mesh levels (h, 2h, 4h) and extrapolated
 (Richardson), and the box around it is enlarged to estimate its truncation; the two make the
 section's error estimate, compared with `extraction_error_pct` (0.5 % by default, spec A3). The
+line's values and the estimate are the line's own ([below](#the-line-scoped-estimate)). The
 estimate is the extraction's own, not a guaranteed bound: on 9 LordOfTheOhms cuts its reliable
 estimates were at least 0.648 × the true error (Task 0.3b, `engine/si/xsection_accuracy.py`), so
 the true error of a reliable result has been up to 1/0.648 ≈ 1.54 × its estimate (both figures
-from that module). An estimate that is
-not reliable is shown as "no reliable estimate", never as a bare number. A non-uniform section is
-split while its Z0 or delay varies by more than half the target along it.
+from that module). Those figures were measured for the estimate over the whole matrices: on a cut
+with one conductor the line-scoped estimate is the same number, and on the coupled cuts it has not
+been measured again. An estimate that is not reliable is shown as "no reliable estimate", never as
+a bare number. A non-uniform section is split while its Z0 or delay varies by more than half the
+target along it.
 
 The `si extract` text gives, per channel, the share of the channel's length within the target.
 
-<!-- TODO(sectmerge): section merge (one coarse solve per distinct cut, adjacent sections whose Z0 and delay agree within si.options.merge_tolerance_pct extracted once per group, the merged counts and the tolerance reported), the relevance distance d_rel (copper beyond it makes no section events; far copper of other nets held at 0 V), and, if the matrix-wide estimate stays above target, a line-scoped error estimate: describe here, with their stated bounds, once merged. Not in 7e26ddf. -->
+### The line-scoped estimate
+
+Each cut's line values, and the estimate judged against the target, are the line's own
+(`LineExtrapolation` in `engine/si/xsection_accuracy.py`). Its self capacitance C[0,0] (the other
+conductors at 0 V) and its vacuum capacitance with the other conductors carrying no charge,
+1/(C0⁻¹)[0,0], are each extrapolated with their own measured order, so a neighbour's slower mesh
+convergence no longer sets the order applied to the line. The section's Z, delay, C and L per
+metre follow from these two, and its εeff from C[0,0] over C0[0,0], the latter extrapolated with
+its own order too; the box and reliability rules are those of the matrices. On a cut
+with one conductor the numbers are the matrices' own. The estimate over the whole matrices (one
+order for all their elements) is kept in the document as information: it is never judged, and it
+never makes a section "not within the target". Results cached by an earlier extractor are solved
+again (`si-extract-4`: the extractor's version is in every cache key).
+
+### The relevance distance and the section merge
+
+Dense copper multiplies the cross-sections: each change of the copper in a section's window starts
+a new piece. The steps below cut that work. Each adds its stated bound to the estimate of the
+segments it touches (`engine/si/extract.py`).
+
+- **The relevance distance d_rel**, per layer situation (the line's layer, height and width, and
+  the nearest planes above and below it). The line is solved between two extremes at distances d
+  from its edge of 2, 3, 5, 8, 12, 16 and 20 × h (h the smallest dielectric gap next to the
+  layer), within the default window: 0 V copper filling every copper layer of the cut beyond d
+  (the most capacitance), and every plane cut at d (the least). d_rel is the first of these
+  distances at which the spread of the line's Z and delay between the two extremes is at most
+  0.02 % (`D_REL_THRESHOLD_PCT`), there and at the next distance, interpolated log-linearly from
+  the distance before. Capacitance grows with grounded copper, and floating copper or another
+  conductor lies between absent and grounded, so copper beyond d_rel, whatever it is, moves Z by
+  at most 0.02 %; the delay is not bounded by this argument, and the gates check it. On the
+  synthetic boards d_rel is about 12 h for a microstrip and 3 h for a stripline. Its solves have
+  full accuracy (three mesh levels and the box, no skin factor) and are cached like the cuts. A situation with no plane across the line, or without
+  two distances in a row within 0.02 %, has no d_rel: nothing there is pruned or held. The document
+  gives each situation's d_rel and any of its solves that failed.
+- **Window growth.** Copper of another net, or a floating island, cut by the window's edge makes
+  the window grow (spec A9) only when some of it lies within d_rel of the line.
+- **Pruning.** A piece whose cuts agree within d_rel (the same copper there, to 0.1 µm, the same
+  dielectric bands and masks) is uniform; adjacent such pieces with the same copper within d_rel,
+  one window, one set of reference nets and no discontinuity between them are joined. One cut
+  stands for each, and its estimate includes 0.02 %.
+- **The merge.** Adjacent pieces on one layer, with one window, one set of reference nets, no
+  discontinuity between them and no blocking reason, are solved on the full extraction's 2h mesh.
+  A run of them whose 2h Z and delay per unit length all agree within the merge band becomes one
+  segment, extracted once with full accuracy from the member cut nearest the run's median Z; its
+  length is the members' sum. The band is `si.options.merge_tolerance_pct` less the d_rel threshold
+  (0.02 %) and the 2h level's noise allowance (`COARSE_NOISE_PCT`, 0.05 %): 0.03 % at the default
+  tolerance of 0.1 %. <!-- TODO(fx-e): confirm --> A merged segment's estimate includes its spread at
+  2h, the noise allowance and 0.02 %. When the band is not above 0, nothing merges, and the warning
+  says so; a tolerance above 0.5 % is warned about (merged segments may exceed the extraction
+  target).
+
+The document gives the tolerance, the band, the d_rel threshold and the noise allowance in the
+extraction's `settings` (`merge_tolerance_pct`, `merge_band_pct`, `d_rel_threshold_pct`,
+`coarse_noise_pct`), and per channel the counts of pieces before and after pruning and merging.
+One warning per channel says how many pieces were joined or merged, with the tolerance and the
+band, and that each such segment's estimate includes its bound.
+
+### The far hold
+
+In the cuts of a section whose coupling window grew to 4 × its default, the copper of another net,
+or a floating island, that lies wholly beyond d_rel of the line and is not cut by the window's edge
+is held at 0 V (a reference) instead of being a conductor of the matrices. Those cuts then have far
+fewer conductors, and their mesh coarsens beyond d_rel. A net or island with any copper within
+d_rel is not held, so no conductor is split in two. The held copper's coupling Kb is still
+reported.
+
+This is a departure from spec A2, where every other net's copper in the window is a conductor of
+the matrices. The assumptions and a per-channel warning state it whenever any cut is held (the
+end cuts and the halves of a split piece included). Its bound, 0.05 % on Z and delay, is the
+criterion the hold was accepted on: held against not held, with the line's own extrapolation
+order, the line's Z and delay agreed within the d_rel threshold (0.02 %) plus the mesh noise on
+every sampled cut of that window class. The 0.05 % is added to a held segment's estimate. Sections
+at 1 × or 2 × their window are not held (the check did not pass there), nor are windows wider than
+4 × (with a raised cap; never sampled).
+
+### The quick level
+
+`--quick` is opt-in; the full level stays the default. Each cut is solved on two of the full
+extraction's meshes, 4h and 2h, and the 2h values are used as they come: no extrapolation, no box
+check, no skin factor. Each section's estimate is its own: |v_2h − v_4h| / v_4h × 2.41, the larger
+over Z and delay. The factor 2.41 = 1/(√2 − 1) turns the 4h → 2h change into the error left at 2h
+when the mesh convergence is monotone with an order of at least 0.5 (the extraction's lowest). The
+4h solve costs about a quarter of the 2h one (0.26, measured).
+
+The estimate is pessimistic. Against the full extraction, it was at least the actual error on
+every cut of the synthetic test boards (350 cuts), on the 20 reference cases of Task 0.3 and on
+every cut of a private sample, and about 5 to 6 times the actual error (median ratio 5.31 on the
+boards, 5.63 on the references). At the default target, 342 of the 350 board cuts and all 20
+references were within it.
+
+A quick section is within the quick target when its own estimate is at most
+`si.options.quick_error_pct` (default 5 %, half the usual ±10 % fabrication tolerance; at most
+10). The target is a judgement only: it is in no cache key, the extraction does not depend
+on it (the subdivision of non-uniform pieces keeps `extraction_error_pct`), and changing it solves
+nothing again. A section above the target is a warning, never a fail; it holds back no verdict and
+changes no exit code. The Z0 verdict still uses each section's band Z0 × (1 ± estimate), and the
+quick estimate is wide, so near a Z0 limit a quick run leaves more sections not judged (exit 3).
+Close to a limit, run the full level: it is the reference.
+
+Every section of a quick run is flagged `quick`, each channel has one warning, and quick results
+are cached apart from full ones. Every document gives the mode and the target in use
+(`extraction_mode`: `mode`, `target_pct`, `target_default`, `target_key`, `text`), and its text
+report and HTML page show them on one line.
 
 ### The coupling window and its cap
 
@@ -532,16 +653,25 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   error, so it is not weakened.
 - **The coupling window stops at its cap** (`max_window_factor`, default 4): copper beyond it is not
   checked, with a warning ([above](#the-coupling-window-and-its-cap)).
+- **The far hold departs from spec A2.** On sections whose window grew to 4 ×, whole nets and
+  floating islands beyond d_rel are held at 0 V, within a stated 0.05 % that is added to the
+  estimate, with a warning ([above](#the-far-hold)).
+- **The quick level's estimate is pessimistic**, about 5 to 6 times the actual error on the
+  synthetic boards: near a Z0 limit a quick run leaves more sections not judged. The full level
+  is the reference there ([above](#the-quick-level)).
 - **Closed-form discontinuities have validity ranges.** A pad whose radius is under 3 × its
   height above the reference, for example, is outside the range of its capacitance formula: the
   result carries a warning with the formula's known error at that ratio.
+- **The slot inductance is an order of magnitude.** Every slot crossing warns that J&G's series L
+  may overstate the real one many times; stitch the slot or reroute rather than rely on the value
+  ([the cross-check](#independent-cross-checks)).
 - **The IBIS package is the diagonal** of a [Define Package Model] matrix (warning), and an IBIS
   file's default [Package] may describe another package than your part's (warning naming the pins).
 - **Real boards can be slow to extract.** Dense copper multiplies the cross-sections and the
   conductors in each; the estimate printed before the extraction is a measured figure, not a
   bound.
 
-<!-- TODO(sectmerge): once the section merge, d_rel and the quick mode are merged, restate the real-board cost limit above with their stated bounds. -->
+<!-- TODO(acceptance): restate the real-board cost with the measured times -->
 
 ## Validation
 
@@ -966,8 +1096,7 @@ result's assumptions, until they are checked at the source or cross-checked inde
 - the JESD8 preset values (read from KiPI's table);
 - the PRBS7 polynomial x^7 + x^6 + 1: ITU-T O.150 has no 127-bit sequence (the period and balance
   of every PRBS are checked exactly by the tests, independently of the citation). PRBS9 and PRBS15
-  are verified ([below](#independent-cross-checks)), although a result's PRBS assumption line
-  still reads UNVERIFIED for every order in 0.6.0;
+  are verified ([below](#independent-cross-checks)), and a result's PRBS assumption line says so;
 - the closed-form discontinuity models' worked examples (Johnson and Graham), the slot
   inductance's D (the slot length, as quoted from the book, which was not consulted; see the
   [slot inductance](#independent-cross-checks) cross-check), the Paul sections behind the multiconductor line model, Deuflhard (the Newton step's
@@ -997,7 +1126,10 @@ tools are run by the developers' tests (`tests/si_xcheck/`, `tools/si_xcheck.py`
 - **Slot inductance:** an order-of-magnitude estimate (Johnson and Graham's closed form,
   0.197 nH/mm × D × ln(D/W), D the slot length), which ignores the slot's width and the trace's
   height. An independent PEEC check on synthetic slots (4 and 8 mm long, 0.5 to 2 mm wide, 0.1 to
-  0.8 mm under the trace) gave values 2 to 12 times smaller (X4).
+  0.8 mm under the trace) gave values 2 to 12 times smaller (X4). That check is not converged
+  (about 15 % per halving of its mesh), and the slot increment has no independent second
+  reference (KiPI's image method checks the PEEC model only on the loop without a slot), so the
+  value stays an order of magnitude. Every slot crossing carries a warning that says so.
 - **No feasible cross-check in 0.6:** KiCad's KIBIS (its command line has no simulator) and
   openEMS for the via closed forms (its build is beyond this release); the via forms stay labelled
   with their validity limits.

@@ -68,12 +68,17 @@ inverted (O.150 states the 2^15 - 1 pattern inverted); each result carries its p
 
 Citations (status).
 
-* ITU-T Recommendation O.150 (05/96), PRBS generators. Section 5.1 (2^9 - 1, x^9 + x^5 + 1, stages 5
-  and 9) and the 2^15 - 1 pattern (x^15 + x^14 + 1, stated inverted) are taken from published summaries
-  of the text, not from the standard itself: UNVERIFIED at the source. The section number of the
-  2^15 - 1 pattern was not found. Plan item Q6.
-* PRBS7, x^7 + x^6 + 1: the common PRBS7 of serial-link test practice. O.150 is not known to list it;
-  no standard text was consulted: UNVERIFIED, and the polarity (non-inverted) is the author's default.
+* ITU-T Recommendation O.150 (05/96), PRBS generators, read at the source by Task 6.7 (X7,
+  ``tests/si_xcheck/test_xcheck_x7_prbs.py``; plan item Q6). Section 5.1, the 511-bit sequence: a
+  nine-stage register whose 5th and 9th stage outputs are fed back, non-inverted signal (x^9 + x^5 + 1).
+  Section 5.3, the 32 767-bit sequence: a fifteen-stage register whose 14th and 15th stage outputs are
+  fed back, inverted signal (x^15 + x^14 + 1). Verified: the register written from each clause's text
+  equals :func:`prbs_bits` over a whole period up to a cyclic shift, and the default polarity gives the
+  clause's longest zero run (8 and 15).
+* PRBS7, x^7 + x^6 + 1: the common PRBS7 of serial-link test practice. O.150 defines no 127-bit
+  sequence (its sections 5.1 to 5.8 run from 2^9 - 1 to 2^31 - 1): UNVERIFIED, and the polarity
+  (non-inverted) is the author's default. Its sequence is checked against SciPy's ``max_len_seq`` only.
+* :data:`PRBS_CITATIONS` gives each order's status in the stimulus's assumptions.
 """
 
 from __future__ import annotations
@@ -99,6 +104,16 @@ MAX_BITS = SI_MAX_BITS
 PRBS_POLYNOMIALS: Dict[int, Tuple[int, int]] = {7: (7, 6), 9: (9, 5), 15: (15, 14)}
 #: Default polarity per order (True = inverted); see the module docstring.
 PRBS_DEFAULT_INVERTED: Dict[int, bool] = {7: False, 9: False, 15: True}
+#: Each order's citation and its status (module docstring "Citations"), in every PRBS stimulus's assumptions.
+PRBS_CITATIONS: Dict[int, str] = {
+    7: "PRBS7 x^7 + x^6 + 1, the common PRBS7 of serial-link test practice: ITU-T O.150 defines no 127-bit "
+       "sequence, so its citation is UNVERIFIED (its period and balance are checked by the tests)",
+    9: "PRBS9 verified against ITU-T O.150 (05/96) §5.1, read at the source (Task 6.7, X7): the nine-stage "
+       "register with stages 5 and 9 fed back; the clause's signal is non-inverted, the default here",
+    15: "PRBS15 verified against ITU-T O.150 (05/96) §5.3, read at the source (Task 6.7, X7): the "
+        "fifteen-stage register with stages 14 and 15 fed back; the clause's signal is inverted, the "
+        "default here",
+}
 
 _TOL = 1e-9    # relative tolerance for "exactly one ramp apart" and stop-time comparisons
 
@@ -324,8 +339,7 @@ def prbs(*, order: int, seed: int, bits: int, ui_s: float, edge_10_90_s: float, 
             f"({2 ** (order - 1) - (1 if inv else 0)} ones per period of {2 ** order - 1} bits)")
     s = _sequence("prbs", seq, ui_s, edge_10_90_s, delay_s, stop_s, inverted=inv, polarity_text=text,
                   order=order, seed=seed)
-    cite = ("PRBS polynomials per ITU-T O.150 as quoted by secondary sources: UNVERIFIED at the standard"
-            + ("; PRBS7 is the common one, not known to be in O.150" if order == 7 else ""))
+    cite = PRBS_CITATIONS[order]
     return Stimulus(**{**s.__dict__, "assumptions": s.assumptions + (text, cite)})
 
 

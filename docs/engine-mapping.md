@@ -1683,7 +1683,8 @@ as follows:
 | `channels[].nets`, `series_parts`, `shunt_parts`, `reference_nets`, `driver.pin`, `receivers[].pin`, `observe` | `channel.py` and `topology.py`: the proposal, the routes, legs and references; the confirmation checks are the service's (`service/si.py`) |
 | `materials`, the board's stackup | `stackup.py` (`SiStackup`: the board's values, your overrides, the cited defaults and their ranges) |
 | `stackup_variants` | `variants.py` (the board restacked per variant), run by `service/si_sweep.py` |
-| `options.window_mm`, `max_window_factor`, `extraction_error_pct` | `extract.py`, `sections.py`, `xsection.py`, `xsection_accuracy.py` (sections, coupling window, cross-sections and their error) |
+| `options.window_mm`, `max_window_factor`, `extraction_error_pct` | `extract.py`, `sections.py`, `xsection.py`, `xsection_accuracy.py` (sections, coupling window, cross-sections and their line-scoped error) |
+| `options.merge_tolerance_pct`; `quick_error_pct` with `--quick` / MCP `quick` | `extract.py` (`ExtractorSettings`: the relevance distance, pruning, the 2h merge and its band, the far hold; the quick level's 4h and 2h solves and its per-section estimate, judged against `quick_error_pct` outside every cache key); the mode and target in each document's `extraction_mode` (`service/si.py`) |
 | pads, vias, stubs, branches, slots (from the board) | `discontinuities.py` (closed forms with their validity ranges) |
 | `models`, `driver.model` / `buffer` / `corners`, `receivers[].model` / `buffer` | the file resolved in the user's library (`ibis_library.py`), parsed by `ibis/parser.py` into `ibis/model.py`, built by `ibis/driver.py` and `ibis/assembly.py` |
 | `driver.simple`, `receivers[].simple`, `thresholds` | `ibis/simple.py` |

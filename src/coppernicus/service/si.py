@@ -2579,19 +2579,27 @@ def _prepare_ibis(board, project: Project, plan: _Plan, stackup: SiStackup, sett
     if said is not None:
         said(plan.name, dict(estimate, stage="transient", text=f"{plan.name}: {t_text}"))
     end_warn, replaced = _ibis_end_warnings(built, ends)
-    assumptions = list(dict.fromkeys(
-        [*IBIS_ASSUMPTIONS, t_r_note, f"copper at {temp_c:g} degC ({temp_from})",
-         *(a for c in order for a in stims[c].assumptions), *(a for c in order for a in built[c].assumptions),
-         *loss_notes, *th_notes,
-         *(a for c in corners for e in ends[c].values() for a in e.assembled.assumptions)]))
     common = [*IBIS_ASSUMPTIONS, t_r_note, f"copper at {temp_c:g} degC ({temp_from})", *loss_notes]
+
+    def own_notes(c: str) -> List[str]:
+        """The corner's own stimulus, element (C_comp, package) and assembly notes."""
+        return [*stims[c].assumptions, *built[c].assumptions,
+                *(a for e in ends[c].values() for a in e.assembled.assumptions)]
+
+    # FX-I ruling 3: the solve keeps every corner's own notes, each once, labelled with the corner(s) that
+    # give it ("min corner: ", "typ, max corners: "); a note every corner gives stays unlabelled.
+    at: Dict[str, List[str]] = {}
+    for c in corners:
+        for a in dict.fromkeys(own_notes(c)):
+            at.setdefault(a, []).append(c)
+    labelled = [a if len(cs) == len(corners) else f"{', '.join(cs)} corner{'s' if len(cs) > 1 else ''}: {a}"
+                for a, cs in at.items()]
+    assumptions = list(dict.fromkeys([*common, *th_notes, *labelled]))
 
     def corner_notes(c: str) -> List[str]:
         """Step E fix M3: the corner's own view: the channel's common notes, then that corner's stimulus,
         element (C_comp, package) and assembly notes, each naming the corner (the export's header)."""
-        own = [*stims[c].assumptions, *built[c].assumptions,
-               *(a for e in ends[c].values() for a in e.assembled.assumptions)]
-        return list(dict.fromkeys([*common, *th_by.get(c, []), *(f"{c} corner: {a}" for a in own)]))
+        return list(dict.fromkeys([*common, *th_by.get(c, []), *(f"{c} corner: {a}" for a in own_notes(c))]))
     warnings += [w for f in files.values() for w in f.warnings] + end_warn + ramp_warn
     reach = so.arrival_delays(circuit, built[first].probes[d.pin])
     warnings += [f"probe {pin}: not reached from the driver's pad through the circuit's elements: its "

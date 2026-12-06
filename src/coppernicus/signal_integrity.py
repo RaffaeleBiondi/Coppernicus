@@ -667,7 +667,7 @@ def mode_lines(doc: Dict[str, Any]) -> List[str]:
 
 def solve_text(doc: Dict[str, Any]) -> List[str]:
     """The ``si solve`` report as lines of text."""
-    lines = ["SI solve (0.6 M2): each channel's transient at an accepted time step, its measurements and "
+    lines = ["SI solve: each channel's transient at an accepted time step, its measurements and "
              "their "
              "verdicts against the receivers' thresholds and the channel's limits (D8)."] + mode_lines(doc)
     for ch in doc["channels"]:
@@ -998,7 +998,7 @@ def _segment_tag(s: Dict[str, Any], limited: bool) -> str:
 
 def si_text(doc: Dict[str, Any]) -> List[str]:
     """The ``si extract`` report as lines of text."""
-    lines = ["SI extraction (0.6 M1): the channels' line constants, each section's Z0 against the channel's "
+    lines = ["SI extraction: the channels' line constants, each section's Z0 against the channel's "
              "limits, and the accuracy of the extraction."] + mode_lines(doc)
     for ch in doc["channels"]:
         if "error" in ch:

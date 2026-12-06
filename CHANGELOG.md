@@ -22,7 +22,9 @@ results against your own judgement.
   receiver capacitive load, stackup variants; one kind at a time around the nominal),
   `si export PROJECT --spice FILE` (the built channel as an ngspice netlist, never run by
   Coppernicus) and `si ibis import | list | library | inspect`. Exit codes 0, 1, 3 and 2 as for
-  the PDN solves; the accuracy never changes them.
+  the PDN solves; the accuracy never changes them. The text reports begin "SI extraction" and
+  "SI solve"; in a solve, each IBIS corner's own element notes (C_comp, package, stimulus) name the
+  corner or corners they come from.
 - **Eight MCP tools:** `si_propose_channel`, `si_extract`, `si_solve`, `si_sweep`,
   `si_export_spice`, `si_ibis_import`, `si_ibis_list`, `si_ibis_inspect`, and `write_project`
   takes the project's `si` section. `si_solve`, `si_sweep` and `si_export_spice` give their
@@ -44,6 +46,31 @@ results against your own judgement.
   `si.options.waveform_error_pct_of_swing`), the effect of each assumed material value over its
   typical range, and a warning when the loss the transient leaves out (it keeps only the DC
   resistance) exceeds the waveform target. Accuracy is reported, never a fail.
+- **The line-scoped estimate:** each section's Z0, delay, C and L per metre and the estimate judged
+  against the target come from the line's own extrapolation, so a neighbour's mesh convergence no
+  longer sets the order applied to the line; the estimate over the whole matrices is kept as
+  information, never judged. Extractions cached by an earlier extractor are solved again
+  ([signal-integrity.md](docs/signal-integrity.md#the-line-scoped-estimate)).
+- **Fewer cross-sections on dense boards, each step with its bound in the estimate**
+  ([signal-integrity.md](docs/signal-integrity.md#the-relevance-distance-and-the-section-merge)):
+  the relevance distance d_rel, beyond which copper moves the line's Z by at most 0.02 %, so that
+  sections that differ only beyond it take one cut, and a net cut by the window's edge grows the
+  window only when some of it lies within d_rel; and the section merge, which extracts adjacent
+  sections once per group when their Z0 and delay agree at the 2h level within
+  `si.options.merge_tolerance_pct` (default 0.1 %, less the 0.02 % and the 2h noise), with the
+  counts, the tolerance and the band in the document. On sections whose window
+  grew to 4 ×, other nets' copper and floating islands lying wholly beyond d_rel are held at 0 V: a
+  departure from spec A2, stated in the assumptions and a warning, its 0.05 % added to the
+  estimate ([the far hold](docs/signal-integrity.md#the-far-hold)). The cut extractions run under a
+  memory admission sized by the workers' measured peaks.
+- **The quick level**, opt-in (`--quick` on `si extract`, `si solve` and `si sweep`, `quick` on the
+  MCP tools; [signal-integrity.md](docs/signal-integrity.md#the-quick-level)): two solves per cut, on
+  the 4h and 2h meshes, the 2h values as they come. Each section's estimate is
+  |v_2h − v_4h| / v_4h × 2.41, the larger over Z and delay: pessimistic, about 5 to 6 times the
+  actual error on the synthetic test boards. It is judged against `si.options.quick_error_pct`
+  (default 5 %, at most 10), a judgement outside every cache key: above it is a warning, never a
+  fail. Near a Z0 limit quick leaves more sections not judged (exit 3); the full level stays the
+  default and the reference there. Every document says which mode ran (`extraction_mode`).
 - **The IBIS library:** `si ibis import` copies a vendor file into a folder of your own outside
   every project (by default `Coppernicus/IBIS` in your Documents; `si ibis library --set FOLDER`
   or `COPPERNICUS_IBIS_LIBRARY` to change it), and a project names the file by name and sha256,
@@ -57,19 +84,21 @@ results against your own judgement.
   ([signal-integrity.md](docs/signal-integrity.md#independent-cross-checks)): Z0 within 0.2 %
   (stripline) and 0.33 % (shielded microstrip) of atlc; IBIS Ku/Kd within 3.2e-4 of full scale of
   darter; the production channels run in ngspice, the same circuit within 0.31 % of the swing;
-  PRBS9 and PRBS15 verified against ITU-T O.150 §5.1 and §5.3. KiPI's own cross-section solve:
+  PRBS9 and PRBS15 verified against ITU-T O.150 §5.1 and §5.3 (each PRBS stimulus's assumption
+  line says so; PRBS7 stays UNVERIFIED). KiPI's own cross-section solve:
   fail, investigated, reference-side. KiCad's KIBIS and openEMS: not feasible in 0.6.
 - **Synthetic SI examples** in `examples/si` (a four-layer board, a synthetic IBIS file and four
   projects) and the **SI skill** for Claude Code
   ([analyzing-si-with-coppernicus](skills/analyzing-si-with-coppernicus/SKILL.md)).
 
-<!-- TODO(sectmerge): the section merge (one solve per merged group, si.options.merge_tolerance_pct), the relevance distance d_rel, the opt-in --quick mode with its stated bound and a possible line-scoped error estimate are being built in parallel: add their entries here once merged. Not in 7e26ddf. -->
-
 ### Not in 0.6.0
 
 - **No SI in the desktop app** (D16): its SI pages come in 0.6.x. SI runs from the command line
   and the MCP server.
-- **No SI in `coppernicus.ci` or the GitHub Action** (D17).
+- **No SI in `coppernicus.ci` or the GitHub Action** (D17): planned for 0.6.x, with the app's SI
+  pages.
+- **Frequency-dependent losses, package mutual coupling, several drivers on one net and KiCad
+  `SI_*` fields:** after 1.0.
 
 ### Known limits
 
@@ -83,8 +112,9 @@ results against your own judgement.
   textbook formulas ship labelled UNVERIFIED until they are cross-checked
   ([signal-integrity.md](docs/signal-integrity.md#validation)).
 - The slot inductance is an order-of-magnitude estimate: an independent PEEC check on synthetic
-  slots gave values 2 to 12 times smaller
-  ([signal-integrity.md](docs/signal-integrity.md#independent-cross-checks)).
+  slots, itself not converged, gave values 2 to 12 times smaller, and the slot increment has no
+  second reference. Every slot crossing says so in a warning: stitch the slot or reroute rather
+  than rely on the value ([signal-integrity.md](docs/signal-integrity.md#independent-cross-checks)).
 
 ## 0.5.2 (2026-12-02)
 

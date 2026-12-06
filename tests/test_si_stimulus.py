@@ -94,6 +94,19 @@ def test_prbs_polynomials_recorded():
     assert st.PRBS_POLYNOMIALS == {7: (7, 6), 9: (9, 5), 15: (15, 14)}
 
 
+def test_prbs_citation_says_which_orders_are_verified():
+    """PRBS9 and PRBS15 are verified against O.150 §5.1 / §5.3 (Task 6.7, X7); PRBS7 has no O.150 clause."""
+    def cite(order):
+        notes = st.prbs(order=order, seed=1, bits=20, ui_s=1e-9, edge_10_90_s=TR).assumptions
+        (c,) = [a for a in notes if "O.150" in a]
+        return c
+    for order, clause in ((9, "§5.1"), (15, "§5.3")):
+        c = cite(order)
+        assert "UNVERIFIED" not in c and "verified" in c and clause in c and f"PRBS{order}" in c, c
+    c = cite(7)
+    assert "UNVERIFIED" in c and "no 127-bit sequence" in c, c
+
+
 # --------------------------------------------------------------------------------------- edge times
 
 def test_sequence_edge_times_are_delay_plus_k_ui(si_row):

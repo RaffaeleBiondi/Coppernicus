@@ -562,7 +562,12 @@ def test_closed_slot_gets_johnsons_slot_inductance(si_row):
     assert slot.model.slot_length_mm == pytest.approx(D, rel=1e-9, abs=0.0)
     assert slot.model.trace_width_mm == pytest.approx(g.W, rel=1e-9, abs=0.0)
     assert slot.model.l_h == pytest.approx(want.l_h, rel=1e-9, abs=0.0)
-    assert slot.layers == ("F.Cu", "In1.Cu") and slot.warnings == ()
+    # the X4 ruling (Task 6.7 follow-up): every modelled crossing says the value is an order of magnitude
+    assert slot.layers == ("F.Cu", "In1.Cu") and slot.warnings == (
+        f"slot crossing: series L {slot.model.l_h * 1e9:.3g} nH from J&G's closed form, an "
+        "order-of-magnitude estimate that may overstate it many times (independent PEEC check on synthetic "
+        "slots: 2-12× less); stitch the slot or reroute rather than rely on the value",)
+    assert slot.warnings[0] in d.warnings
     v = slot.values
     assert v["slot_length_mm"] == pytest.approx(D, rel=1e-9, abs=0.0)
     assert v["slot_width_mm"] == pytest.approx(g.X_SLOT[1] - g.X_SLOT[0], rel=1e-9, abs=0.0)
