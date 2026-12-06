@@ -966,8 +966,7 @@ result's assumptions, until they are checked at the source or cross-checked inde
 - the JESD8 preset values (read from KiPI's table);
 - the PRBS7 polynomial x^7 + x^6 + 1: ITU-T O.150 has no 127-bit sequence (the period and balance
   of every PRBS are checked exactly by the tests, independently of the citation). PRBS9 and PRBS15
-  are verified ([below](#independent-cross-checks)), although a result's PRBS assumption line
-  still reads UNVERIFIED for every order in 0.6.0;
+  are verified ([below](#independent-cross-checks)), and a result's PRBS assumption line says so;
 - the closed-form discontinuity models' worked examples (Johnson and Graham), the slot
   inductance's D (the slot length, as quoted from the book, which was not consulted; see the
   [slot inductance](#independent-cross-checks) cross-check), the Paul sections behind the multiconductor line model, Deuflhard (the Newton step's
