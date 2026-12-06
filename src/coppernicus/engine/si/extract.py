@@ -77,9 +77,12 @@ finds without a confirmed reference on its layer (the solver may still refer the
 net not confirmed there: a Z, but not the user's reference).
 
 Error display: an estimate that is not reliable is not a bound and is shown as "no reliable
-estimate", never bare; a reliable one carries its validation scope (Task 0.3b: ≥ 0.648 × the true
-error over the reliable results of 9 LordOfTheOhms cuts, the truth being the same box's
-discretisation; masks, trapezoids, floating copper and multi-conductor cuts lie outside those cuts).
+estimate", never bare; a reliable one carries its validation scope
+(:data:`~coppernicus.engine.si.xsection_accuracy.VALIDATED_ESTIMATE_FACTOR`, the S1 rerun of the Step F
+review: the line-scoped estimate ≥ 0.626 × the true error over the reliable results of 966 coarse
+extractions of 9 LordOfTheOhms cuts, unmasked rectangles and trapezoids, single and coupled, the truth
+being the same box's discretisation; masks, floating copper and cuts with more than one neighbour lie
+outside those cuts).
 
 Cache. Every cut's extraction is stored by a SHA-256 key of: this module's version, Coppernicus's
 version, the mesher and its version, Task 1.4's cut key (quantized geometry, roles, nets other than
@@ -164,6 +167,7 @@ from coppernicus.engine.si.xsection import (
     Conductor,
     ConformalCoat,
     CrossSection,
+    CrossSectionMeshError,
     DomainBox,
     MeshSettings,
     PolygonShape,
@@ -184,8 +188,11 @@ from coppernicus.engine.solve import Cancelled
 #: si-extract-4 (Task sectmerge): the line's Z, delay, εeff and estimate are line-scoped
 #: (:data:`_LINE_SCOPED`), the stored extraction gains ``matrix_estimate_pct`` /
 #: ``matrix_estimate_reliable``, and a cut the mesher refuses is solved once more on the 1 nm grid; new
-#: entry kinds "d_rel" and "2h".
-EXTRACTOR_VERSION = "si-extract-4"
+#: entry kinds "d_rel" and "2h". si-extract-5 (fix wave FX-E): a line-scoped cut's warnings are the line's
+#: own (the matrices' estimate said as information), its assumptions state the line-scoped rule, the weak-
+#: reference wording, a quick cut keeps its 4h solve's warnings. si-extract-6 (FX-E, Step F review S1): the
+#: stored assumptions carry the validated estimate factor of the line-scoped rerun (0.626, was 0.648).
+EXTRACTOR_VERSION = "si-extract-6"
 #: The near-end coupling below which copper beyond the window is negligible (spec A9).
 DEFAULT_KB_LIMIT = 1e-3
 #: The window grows by doubling up to this factor × its default (the cap: no wider window is walked).
@@ -235,8 +242,9 @@ D_REL_ZERO_NET = "0 V (d_rel)"
 MERGE_TOL_PCT = 0.1
 #: The 2h level's noise (%): two cuts that differ only far from the line (or mirror images) differ at 2h
 #: by up to this beyond their converged difference. Measured on the synthetic dense board (366 pairs, the
-#: largest 0.052 %; the coordinator's constant). The merge band is MERGE_TOL − D_REL_THRESHOLD − this.
-COARSE_NOISE_PCT = 0.05
+#: largest 0.052 %), rounded up so that it covers its own evidence (Step F review M2; it was 0.05). The merge
+#: band is MERGE_TOL − D_REL_THRESHOLD − this (0.02 % at the default 0.1 % tolerance).
+COARSE_NOISE_PCT = 0.06
 #: The level the merge compares (the full extraction's 2h level: the finest × 2).
 COARSE_REFINEMENT = 0.5
 #: The quantum (mm) of the copper positions compared by pruning (0.1 µm: a shift below it moves Z by far
@@ -247,12 +255,14 @@ NEAR_QUANTUM_MM = 1e-4
 JOINABLE = ("joint", "cut")
 #: The far hold (Task sectmerge; a departure from spec A2, stated in the per-channel warning): in the final
 #: cuts of a section whose coupling window grew to one of these multiples of its default (its window class,
-#: the nearest octave), other-net copper (neighbour or floating) lying wholly beyond the relevance distance
-#: d_rel of the line, not cut by the window, is held at 0 V (a reference) instead of being a matrix
-#: conductor: far fewer right-hand sides and a mesh graded beyond d_rel. Its coupling Kb is still reported.
-#: The classes are the ones whose held vs unheld line constants met |ΔZ|, |Δdelay| ≤ HOLD_BOUND_PCT and ΔZ ≤
-#: 0 on every sampled cut, with the line's own extrapolation order; a class not sampled (a wider window,
-#: with a raised cap) is not held. (): no hold.
+#: the nearest octave), a neighbour net or a floating island all of whose copper in the cut lies beyond the
+#: relevance distance d_rel of the line, none of it cut by the window, is held at 0 V whole (a reference)
+#: instead of being a matrix conductor (:func:`held_far`; a net with copper on both sides of d_rel is never
+#: split, Step F review C1): far fewer right-hand sides and a mesh graded beyond d_rel. Its coupling Kb is
+#: still reported. The classes are the ones whose held vs unheld line constants met |ΔZ|, |Δdelay| ≤
+#: HOLD_BOUND_PCT, and ΔZ within the measured same-mesh scatter (+0.0053 %), on every sampled cut whose
+#: unheld base was solved, with the line's own extrapolation order (rechecked with the whole-net hold); a
+#: class not sampled (a wider window, with a raised cap) is not held. (): no hold.
 HOLD_WINDOW_FACTORS: Tuple[float, ...] = (4.0,)
 #: The net prefix of held far copper (its conductor is "reference:far:NET").
 FAR_PREFIX = "far:"
@@ -265,13 +275,15 @@ def hold_text() -> str:
     return ("far hold (Task sectmerge; a departure from spec A2, where every other net's copper in the "
             "coupling window is a matrix conductor): in the final cuts of a section whose window grew to "
             f"{hold_factors_text()} × its default (the window classes it was accepted on; a wider window, "
-            "with a raised cap, is not held), other-net copper (neighbour or floating) lying wholly beyond "
-            "the relevance distance d_rel of the line and not cut by the window is held at 0 V (a reference "
+            "with a raised cap, is not held), other-net copper (a neighbour net or a floating island, held "
+            "whole or not at all: every rectangle of it in the cut) lying wholly beyond the relevance "
+            "distance d_rel of the line and not cut by the window is held at 0 V (a reference "
             "\"reference:far:NET\"); its coupling Kb is still reported. Bound: the line's capacitances "
-            "with that copper at 0 V instead of a free conductor lie between the copper absent and at 0 V, "
+            "with a whole conductor at 0 V instead of free lie between the copper absent and at 0 V, "
             "and d_rel bounds that: filling or emptying 0 V copper beyond it changes Z and delay by at most "
             f"{D_REL_THRESHOLD_PCT:g} %; with the mesh noise, {HOLD_BOUND_PCT:g} % (the criterion the hold "
-            "was accepted on, per window class, with the line's own extrapolation order)")
+            "was accepted on, per window class, with the line's own extrapolation order), added to the "
+            "estimate of every segment with a held cut (start, middle or end)")
 
 
 #: The quick level (opt-in ``ExtractorSettings.quick``): per cut, solves on the 4h and 2h meshes of the full
@@ -322,6 +334,20 @@ SNAPPED_RETRY = "snapped_retry"
 #: The warning of a cut solved on its second try (section merging): the mesher refused it, so its copper
 #: was put on the mesher's own 1 nm grid (GRID_MM) and solved again, a shift below 0.5 nm.
 SNAPPED_TEXT = "copper put on the mesher's 1 nm grid after the mesher refused the cut"
+#: The mesh checks that count as the mesher refusing a cut (xsection.py: the mesher's own status is a
+#: CrossSectionMeshError; these are its output checks): only these get the snapped retry (Step F review M7),
+#: any other failure is raised at once. The retry is applied to the cut extractions (full and quick); a
+#: refused probe blocks its segment as "coupling window not checked" (an issue with the error), a refused 2h
+#: solve leaves its piece unmerged (counted, a warning) and a refused d_rel solve leaves its situation without
+#: a d_rel (nothing pruned or held there; in the document).
+MESH_REFUSALS = ("the mesh covers the copper of", "mesh boundary node(s) on no conductor",
+                 "zero-area triangle(s) in the cross-section mesh")
+
+
+def _mesher_refused(err: BaseException) -> bool:
+    """Whether ``err`` is the mesher refusing a cut (:data:`MESH_REFUSALS`), not another failure."""
+    return isinstance(err, CrossSectionMeshError) or (
+        isinstance(err, RuntimeError) and any(m in str(err) for m in MESH_REFUSALS))
 
 #: The disk cache's bound (bytes of the entries' JSON). It only saves time, so it must not grow without
 #: limit in the user's cache dir: an entry is about 8 kB of JSON (7.7-8.4 kB measured on the synthetic
@@ -341,6 +367,15 @@ DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING = 1.0
 RAMP_FRACTIONS = {"20-80": 0.6, "10-90": 0.8, "0-100": 1.0}
 _CACHE_DIR_NAME = re.compile(r"[0-9a-f]{2}")
 _CACHE_FILE_NAME = re.compile(r"[0-9a-f]{64}\.json")
+
+#: The line-scoped rule (Task sectmerge (b), :data:`_LINE_SCOPED`), stated with every cut it applies to.
+LINE_SCOPED_TEXT = (
+    "line-scoped estimate (Task sectmerge): the line's Z = √(L00/C00), delay √(L00·C00) and εeff, and the "
+    "estimate judged against the target, come from the line's own extrapolation: C[0,0], 1/(C0⁻¹)[0,0] (its "
+    "vacuum capacitance with the other conductors uncharged: L[0,0] = μ0ε0 over it) and C0[0,0], each by "
+    "Richardson with its own measured order, and the box check on the same scalars; the matrices (every "
+    "conductor: the couplings Kb and the coupled model) keep their own extrapolation, one order per matrix, "
+    "and their estimate is information (matrix_estimate_pct), not judged; one conductor: the same numbers")
 
 ASSUMPTIONS = (
     "line constants per section from its 2-D cut (quasi-TEM, Task 0.3a), extrapolated over 3 mesh levels "
@@ -371,9 +406,10 @@ ASSUMPTIONS = (
     "reference) in the cut and reported with its coupling",
     "error estimate: shown only when reliable (Task 0.3b); otherwise 'no reliable estimate' (not a bound)",
     f"validated: a reliable estimate was ≥ {VALIDATED_ESTIMATE_FACTOR:g} × the true error over the reliable "
-    "results of 9 LordOfTheOhms cuts (single and coupled microstrips and striplines, rectangular, no mask), "
-    "the truth being the same box's discretisation (Task 0.3b); masks, trapezoids, floating copper and "
-    "cuts with neighbours lie outside that validation",
+    "results of 966 coarse extractions of 9 LordOfTheOhms cuts (single and coupled microstrips and "
+    "striplines, rectangular and trapezoidal, no mask), the truth being the same box's discretisation, for "
+    "the line-scoped estimate (the judged one; the matrices' too); masks, floating copper and cuts with "
+    "more than one neighbour lie outside that validation",
     "cache: by the cut's key (Task 1.4: quantized geometry, roles, nets, materials, masks), the extractor "
     "settings, this module's and Coppernicus's versions and the mesher's; in memory and in the user cache "
     "dir, each copy bounded by the entries' JSON size (the disk copy by CACHE_MAX_BYTES, the memory copy "
@@ -842,7 +878,10 @@ def default_cache() -> ExtractionCache:
 
 
 def cache_key(cut: Cut, settings: Optional[ExtractorSettings] = None, kind: str = "extraction") -> str:
-    """The cache key of ``cut``'s extraction (module docstring "Cache")."""
+    """The cache key of ``cut``'s extraction (module docstring "Cache"). Every kind carries the whole
+    :meth:`ExtractorSettings.solve_key`, the error control included, although the "2h", "quick" and "d_rel"
+    entries' numbers do not depend on the target or the levels: over-inclusive, so a changed setting re-solves
+    them, never serves a wrong entry (Step F review M9: left as it is, safe)."""
     settings = ExtractorSettings() if settings is None else settings
     if settings.quick and kind == "extraction":     # never served from or into the full-accuracy entries
         kind = "quick"
@@ -1011,7 +1050,7 @@ def _error_text(estimate: Optional[float], reliable: bool) -> str:
     if not reliable or estimate is None:
         return NO_RELIABLE_ESTIMATE
     return (f"{estimate:.2g} % estimated (validated ≥ {VALIDATED_ESTIMATE_FACTOR:g} × the true error on 9 "
-            "LordOfTheOhms cuts, same-box discretisation; see the assumptions)")
+            "LordOfTheOhms cuts, same-box discretisation, line-scoped; see the assumptions)")
 
 
 def _line_terms(c: np.ndarray, c0: np.ndarray) -> Tuple[float, float, float]:
@@ -1061,7 +1100,7 @@ def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExt
         built = cut_cross_section(cut, settings)
         ex = extract_section(built.section, settings.mesh, settings.control)
     except RuntimeError as first:
-        if not _SECTMERGE:
+        if not (_SECTMERGE and _mesher_refused(first)):
             raise
         try:                            # once: the copper on the PSLG's own grid (its outlines then exact)
             built = cut_cross_section(_snapped(cut.oriented()), settings)
@@ -1085,7 +1124,13 @@ def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExt
     for name in built.held + tuple(n for n in refs if n.startswith(f"reference:{FAR_PREFIX}")):
         j = refs.index(name)
         kb.append((name, 0.25 * (to_ref[0, j] / c_fin + to_ref0[0, j] / c0_fin)))
-    warnings = list(built.warnings) + list(ex.warnings)
+    if line is None:
+        warnings = list(built.warnings) + list(ex.warnings)
+    else:                               # the judged estimate is the line's: its own warnings (review I1)
+        matrix = set(ex.matrix_warnings)
+        warnings = list(built.warnings) + [w for w in ex.warnings if w not in matrix] + list(line.warnings)
+        if matrix:
+            warnings.append(_matrix_info(ex))
     if retried is not None:
         warnings.append(f"{SNAPPED_TEXT} ({retried}): solved on the second try, a shift below half a "
                         "nanometre")
@@ -1122,9 +1167,21 @@ def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExt
         box_mm=(built.section.box.x0_mm, built.section.box.x1_mm, built.section.box.z0_mm,
                 built.section.box.z1_mm),
         mesh_nodes=tuple(int(r.mesh.nodes) for r in ex.levels), solve_s=time.perf_counter() - t0,
-        assumptions=ASSUMPTIONS + built.assumptions + tuple(ex.assumptions), warnings=tuple(warnings),
+        assumptions=ASSUMPTIONS + built.assumptions + tuple(ex.assumptions)
+        + ((LINE_SCOPED_TEXT,) if line is not None else ()), warnings=tuple(warnings),
         skin=skin, skin_reason=skin_reason)
     return result, store
+
+
+def _matrix_info(ex) -> str:
+    """The matrices' own estimate as information (Step F review I1: the line's own is the one judged): its
+    value, whether reliable, and its own order and weak-reference notes (never "not within the target")."""
+    notes = [w for w in ex.matrix_warnings
+             if not w.startswith(("no reliable error estimate", "estimated error"))]
+    return (f"matrix estimate (information, not judged: the line's own estimate is the one judged, see the "
+            f"assumptions): {ex.error_estimate_pct:.3g} % over every mode of the cut's {len(ex.names)} "
+            f"conductors, {'reliable' if ex.estimate_reliable else 'not reliable'}"
+            + ("".join(f"; matrix {w}" for w in notes)))
 
 
 def _quick_result(cut: Cut, settings: ExtractorSettings, key: str) -> CutExtraction:
@@ -1144,6 +1201,8 @@ def _quick_result(cut: Cut, settings: ExtractorSettings, key: str) -> CutExtract
     try:
         built, r, r4 = one(cut)
     except RuntimeError as first:
+        if not _mesher_refused(first):
+            raise
         try:
             built, r, r4 = one(_snapped(cut.oriented()))
         except (ValueError, RuntimeError):
@@ -1175,7 +1234,7 @@ def _quick_result(cut: Cut, settings: ExtractorSettings, key: str) -> CutExtract
     for name in built.held + tuple(n for n in refs if n.startswith(f"reference:{FAR_PREFIX}")):
         j = refs.index(name)
         kb.append((name, 0.25 * (to_ref[0, j] / c[0, 0] + to_ref0[0, j] / c0[0, 0])))
-    warnings = list(built.warnings) + list(r.warnings)
+    warnings = list(built.warnings) + list(dict.fromkeys(list(r4.warnings) + list(r.warnings)))
     if retried is not None:
         warnings.append(f"{SNAPPED_TEXT} ({retried}): solved on the second try, a shift below half a "
                         "nanometre")
@@ -1349,7 +1408,11 @@ class LineSegment:
     otherwise: unknown, never 0, so no reliable estimate and never within the target (it also blocks).
     ``cut``: the middle cut itself (key ``cut_keys[1]``), for a re-extraction of the same cut with other
     materials (Task 4.1's ranges, :mod:`coppernicus.engine.si.variants`); None only for a segment built
-    by hand."""
+    by hand. Section merging: ``members`` the pieces it stands for, ``spans_sections`` the sections a
+    joined or merged segment spans (() its own), and the bounds added to its estimate (None: none):
+    ``merge_bound_pct`` (merged at 2h: its members' 2h spread about its cut + COARSE_NOISE_PCT +
+    D_REL_THRESHOLD_PCT), ``relevance_bound_pct`` (pruned: D_REL_THRESHOLD_PCT), ``hold_bound_pct`` (far
+    copper held in any of its cuts: HOLD_BOUND_PCT)."""
     index: int
     section: int
     start_mm: float
@@ -1377,6 +1440,7 @@ class LineSegment:
     spans_sections: Tuple[int, ...] = ()
     merge_bound_pct: Optional[float] = None
     relevance_bound_pct: Optional[float] = None
+    hold_bound_pct: Optional[float] = None
 
     @property
     def length_mm(self) -> float:
@@ -1391,6 +1455,8 @@ class LineSegment:
             e += self.merge_bound_pct
         if self.relevance_bound_pct is not None:
             e += self.relevance_bound_pct
+        if self.hold_bound_pct is not None:
+            e += self.hold_bound_pct
         return e
 
     @property
@@ -1421,6 +1487,9 @@ class LineSegment:
         elif self.relevance_bound_pct is not None:
             text += (f"; includes {self.relevance_bound_pct:.2g} % for copper beyond the relevance distance "
                      "(its cut stands for cuts that differ only there)")
+        if self.hold_bound_pct is not None:
+            text += (f"; includes {self.hold_bound_pct:.2g} % for far copper held at 0 V in its cuts (the "
+                     "far hold's bound, a departure from spec A2: see the assumptions)")
         return text
 
     @property
@@ -1435,7 +1504,8 @@ class ChannelExtraction:
     """The line constants of one path (:func:`extract_channel`): its segments in path order, the
     regions (Task 1.4's, for Task 1.6), every distinct cut's extraction by cut key, the issues (Task
     1.4's and the extractor's), the assumptions and warnings (data, global constraint 4), times and
-    cache counts."""
+    cache counts; ``relevance``: the relevance distance of each layer situation (section merging; review M4:
+    its d_rel, the spreads solved and any failure)."""
     net: str
     sections: ChannelSections
     segments: Tuple[LineSegment, ...]
@@ -1447,6 +1517,7 @@ class ChannelExtraction:
     timing_s: Dict[str, float]
     counts: Dict[str, int]
     settings: ExtractorSettings
+    relevance: Tuple[Relevance, ...] = ()
 
     @property
     def within_target(self) -> bool:
@@ -1547,11 +1618,14 @@ class Relevance:
     """The relevance distance of one layer situation (:func:`situation_key`): ``d_rel_mm`` from the line's
     edge (None: not found on the grid, ``why`` says so; nothing is pruned, held or kept from growing
     there), ``h_mm`` the layer's h, ``spreads`` the (d / h, |ΔZ| %, |Δτ| %) solved between the extremes
-    (None: a cut not extracted)."""
+    (None: a cut not extracted), ``layer`` the line's layer, ``failures`` the d_rel solves that failed (the
+    grid point and the error; review M4)."""
     h_mm: float
     d_rel_mm: Optional[float]
     spreads: Tuple[Tuple[float, Optional[float], Optional[float]], ...]
     why: str = ""
+    layer: str = ""
+    failures: Tuple[str, ...] = ()
 
     @property
     def d_rel_h(self) -> Optional[float]:
@@ -1566,14 +1640,37 @@ def _slabs(cut: Cut) -> List[CutCopper]:
 
 
 def situation_key(cut: Cut) -> tuple:
-    """The layer situation of a cut, for d_rel: the line's layer, its z and width, and the facing z of the
-    nearest plane below and above it (None: none)."""
+    """The layer situation of a cut, for d_rel: the line's layer, its z and width, the facing z of the
+    nearest plane below and above it (None: none), every plane spanning the line (z and layer), and the
+    cut's dielectric bands and solder masks: everything :func:`_d_rel_cuts` builds from, but the copper
+    layers it fills (their union over the situation's sections, :func:`_situation_layers`), so that one
+    situation's d_rel cuts do not depend on which of its sections comes first (Step F review M3)."""
     s = cut.signal
     slabs = _slabs(cut)
     below = max((c.z1_mm for c in slabs if c.z1_mm <= s.z0_mm + GRID_MM), default=None)
     above = min((c.z0_mm for c in slabs if c.z0_mm >= s.z1_mm - GRID_MM), default=None)
     r = lambda x: None if x is None else round(x, 6)          # noqa: E731
-    return (s.layer, r(s.z0_mm), r(s.z1_mm), r(s.u1_mm - s.u0_mm), r(below), r(above))
+    planes = tuple(sorted({(r(c.z0_mm), r(c.z1_mm), c.layer) for c in slabs}))
+    return (s.layer, r(s.z0_mm), r(s.z1_mm), r(s.u1_mm - s.u0_mm), r(below), r(above), planes,
+            cut.dielectrics, cut.masks)
+
+
+def _copper_layers(cut: Cut) -> set:
+    """The copper layers (z0, z1, layer) of ``cut``: its line's and every layer with copper in it."""
+    s = cut.signal
+    return {(c.z0_mm, c.z1_mm, c.layer) for c in cut.copper if c.layer} | {(s.z0_mm, s.z1_mm, s.layer)}
+
+
+def _situation_layers(sections: Sequence[Section]) -> Dict[tuple, set]:
+    """Per layer situation, the union of the copper layers over its sections' start, middle and end cuts
+    (review M3: the fill of d_rel's "most capacitance" extreme covers every copper layer any of them has,
+    whatever the order of the sections: the conservative side, filling more never lowers the spread)."""
+    out: Dict[tuple, set] = {}
+    for sec in sections:
+        k = situation_key(sec.cut)
+        for c in (sec.cut_start, sec.cut, sec.cut_end):
+            out.setdefault(k, set()).update(_copper_layers(c))
+    return out
 
 
 def lateral_gap_mm(c: CutCopper, cut: Cut) -> float:
@@ -1582,34 +1679,65 @@ def lateral_gap_mm(c: CutCopper, cut: Cut) -> float:
     return max(c.u0_mm - s.u1_mm, s.u0_mm - c.u1_mm, 0.0)
 
 
-def held_far(cut: Cut, d_rel_mm: float) -> Tuple[Cut, int]:
-    """``cut`` with other-net copper (neighbour or floating) lying wholly beyond ``d_rel_mm`` of the line held
-    at 0 V (role reference, net FAR_PREFIX + its net), and how many rectangles; ``cut`` itself when none.
-    Copper the window cuts is left as it is (the extraction holds its net at 0 V already, "held:NET")."""
-    cop, n = [], 0
-    clipped = {id(c) for c in cut.clipped()}
+def _owners(cut: Cut) -> Dict[tuple, List[CutCopper]]:
+    """``cut``'s other copper by owner: a neighbour or reference net by (role, net), floating copper by
+    connected island (:func:`_islands`): the conductors the extraction builds (a net, an island)."""
+    group: Dict[int, int] = {}
+    loose = [c for c in cut.copper if c.role == ROLE_FLOATING]
+    for g, island in enumerate(_islands(loose)):
+        for i in island:
+            group[id(loose[i])] = g
+    owners: Dict[tuple, List[CutCopper]] = {}
     for c in cut.copper:
-        far = lateral_gap_mm(c, cut) > d_rel_mm
-        if c.role in (ROLE_NEIGHBOUR, ROLE_FLOATING) and id(c) not in clipped and far:
-            cop.append(replace(c, role=ROLE_REFERENCE, net=FAR_PREFIX + (c.net or "floating copper")))
-            n += 1
-        else:
-            cop.append(c)
-    return (cut, 0) if n == 0 else (Cut(cut.signal, tuple(cop), cut.dielectrics, cut.window_mm, cut.masks), n)
+        owner = (c.role, c.net) if c.role != ROLE_FLOATING else ("island", group[id(c)])
+        owners.setdefault(owner, []).append(c)
+    return owners
 
 
-def _hold_piece(p: "_Piece", d_rel_mm: float, window_mm: float, counts: Dict[str, int]) -> None:
+def held_far(cut: Cut, d_rel_mm: float) -> Tuple[Cut, int]:
+    """``cut`` with other-net copper (a neighbour net or a floating island) lying wholly beyond ``d_rel_mm``
+    of the line held at 0 V (role reference, net FAR_PREFIX + its net), and how many rectangles; ``cut``
+    itself when none. A net or island is held whole or not at all (Step F review C1): only when every one of
+    its rectangles in the cut lies beyond d_rel and none is cut by the window (a net the window cuts is held
+    at 0 V whole by the extraction already, "held:NET"). Holding only its far part would leave its near part
+    a free conductor of its own: no longer one equipotential, so not bounded by d_rel (measured up to 1.5 %
+    on Z)."""
+    clipped = {id(c) for c in cut.clipped()}
+    hold = set()
+    for (role, _), rects in _owners(cut).items():
+        if role in (ROLE_NEIGHBOUR, "island") and all(
+                id(c) not in clipped and lateral_gap_mm(c, cut) > d_rel_mm for c in rects):
+            hold |= {id(c) for c in rects}
+    if not hold:
+        return cut, 0
+    cop = tuple(replace(c, role=ROLE_REFERENCE, net=FAR_PREFIX + (c.net or "floating copper"))
+                if id(c) in hold else c for c in cut.copper)
+    return Cut(cut.signal, cop, cut.dielectrics, cut.window_mm, cut.masks), len(hold)
+
+
+def _is_held(cut: Cut) -> bool:
+    """Whether ``cut`` holds far copper (:func:`held_far`)."""
+    return any(c.role == ROLE_REFERENCE and c.net and c.net.startswith(FAR_PREFIX) for c in cut.copper)
+
+
+def _hold_piece(p: "_Piece", d_rel_mm: float, window_mm: float) -> None:
     """The far hold on a final piece's cuts whose window is ``window_mm`` either side (in place)."""
-    held = 0
     for attr in ("cut_start", "cut", "cut_end"):
         c0 = getattr(p, attr)
         if abs(0.5 * (c0.window_mm[1] - c0.window_mm[0]) - window_mm) > GRID_MM:
             continue
-        c, n = held_far(c0, d_rel_mm)
-        setattr(p, attr, c)
-        held = max(held, n)
-    if held:
-        counts["pieces_held_far"] = counts.get("pieces_held_far", 0) + 1
+        setattr(p, attr, held_far(c0, d_rel_mm)[0])
+
+
+def _hold_counts(final: Sequence[Sequence["_Piece"]]) -> Tuple[int, int]:
+    """(the final pieces with far copper held in any of their cuts, start, middle or end; the sections they
+    lie in): Step F review I3, counted once the subdivision is done."""
+    pieces = sections = 0
+    for mine in final:
+        held = [p for p in mine if any(_is_held(c) for c in (p.cut_start, p.cut, p.cut_end))]
+        pieces += len(held)
+        sections += bool(held)
+    return pieces, sections
 
 
 def hold_factors_text() -> str:
@@ -1630,10 +1758,11 @@ def _held_sections(grown, relevance: Dict[tuple, Relevance]) -> Dict[int, float]
     return out
 
 
-def _d_rel_cuts(rep: Cut, w0: float, h: float) -> List[Tuple[float, Cut, Cut]]:
+def _d_rel_cuts(rep: Cut, w0: float, h: float, layers: Optional[set] = None) -> List[Tuple[float, Cut, Cut]]:
     """The two extremes at each grid distance d (D_REL_GRID_H) that fits the default window ``w0``: the
     line of ``rep``, its planes across the whole window, the bands and masks of ``rep``; "fill" adds 0 V
-    copper beyond d on every copper layer of ``rep`` (both sides), "empty" cuts every plane at d."""
+    copper beyond d on every copper layer of ``layers`` ((z0, z1, layer); None: those of ``rep``) not a
+    plane's (both sides), "empty" cuts every plane at d."""
     s = rep.signal
     w = s.u1_mm - s.u0_mm
     lo, hi = -w0, w0
@@ -1643,8 +1772,7 @@ def _d_rel_cuts(rep: Cut, w0: float, h: float) -> List[Tuple[float, Cut, Cut]]:
         by_z.setdefault((c.z0_mm, c.z1_mm), CutCopper(ROLE_REFERENCE, D_REL_ZERO_NET, c.layer, lo, hi,
                                                        c.z0_mm, c.z1_mm))
     planes = tuple(by_z[k] for k in sorted(by_z))
-    layers = sorted({(c.z0_mm, c.z1_mm, c.layer) for c in rep.copper if c.layer}
-                    | {(s.z0_mm, s.z1_mm, s.layer)})
+    layers = sorted(_copper_layers(rep) if layers is None else layers)
     out = []
     for d in D_REL_GRID_H:
         u, ul = sig.u1_mm + d * h, sig.u0_mm - d * h
@@ -1697,21 +1825,44 @@ def _stored_line(stored: Optional[dict]) -> Optional[Tuple[float, float]]:
     return float(z), float(d)
 
 
-def _relevance(cutter: PathCutter, sections: Sequence[Section], settings: ExtractorSettings,
-               cache: ExtractionCache, runner: "_Runner", counts: Dict[str, int]) -> Dict[tuple, Relevance]:
-    """d_rel of every layer situation of ``sections`` (:class:`Relevance`): its cuts' line Z and delay
-    with full accuracy (:func:`_d_rel_job`) through ``cache`` (kind "d_rel"), the uncached ones in a pool
-    of its own when ``runner`` has several workers (closed here: the channel's own pool starts as it did
-    without), counted apart (``d_rel_solves``, ``d_rel_situations``)."""
+def _relevance_plan(cutter: PathCutter, sections: Sequence[Section], check=None
+                    ) -> Dict[tuple, Tuple[float, Cut, List[Tuple[float, Cut, Cut]]]]:
+    """Per layer situation of ``sections``: its h, its first section's cut and its d_rel cuts
+    (:func:`_d_rel_cuts`, filled over :func:`_situation_layers`; none where no plane spans the line).
+    ``check()`` per section."""
+    union = _situation_layers(sections)
     reps: Dict[tuple, Tuple[float, Cut, List[Tuple[float, Cut, Cut]]]] = {}
     for s in sections:
-        runner.check()
+        if check is not None:
+            check()
         k = situation_key(s.cut)
         if k in reps:
             continue
         w0 = cutter.layer_window_mm(s.layer_id)
         h = w0 / DEFAULT_WINDOW_H_FACTOR
-        reps[k] = (h, s.cut, _d_rel_cuts(s.cut, w0, h) if _slabs(s.cut) else [])
+        reps[k] = (h, s.cut, _d_rel_cuts(s.cut, w0, h, union[k]) if _slabs(s.cut) else [])
+    return reps
+
+
+def relevance_cut_keys(cutter: PathCutter, sections: Sequence[Section], settings: ExtractorSettings
+                       ) -> set:
+    """The cache keys (kind "d_rel") of every d_rel cut that :func:`extract_channel` solves for ``sections``
+    (the sections at the starting window: an estimate's count; W I2 of the Step E review)."""
+    return {cache_key(c, settings, kind="d_rel") for _, _, grid in _relevance_plan(cutter, sections).values()
+            for _, f, e in grid for c in (f, e)}
+
+
+def _relevance(cutter: PathCutter, sections: Sequence[Section], settings: ExtractorSettings,
+               cache: ExtractionCache, runner: "_Runner", counts: Dict[str, int],
+               notes: Optional[List[str]] = None) -> Dict[tuple, Relevance]:
+    """d_rel of every layer situation of ``sections`` (:class:`Relevance`): its cuts' line Z and delay
+    with full accuracy (:func:`_d_rel_job`) through ``cache`` (kind "d_rel"), the uncached ones in a pool
+    of its own when ``runner`` has several workers (closed here: the channel's own pool starts as it did
+    without), counted apart (``d_rel_solves``, ``d_rel_failures``, ``d_rel_situations``, and the cache's
+    counters over them prefixed ``d_rel_``: review M12). A failed solve is in its situation's
+    ``Relevance.failures`` (its error) and in ``notes``, as a cache write problem is (never dropped)."""
+    before = dict(cache.stats)
+    reps = _relevance_plan(cutter, sections, runner.check)
     got: Dict[str, Optional[Tuple[float, float]]] = {}
     todo: Dict[str, Cut] = {}
     for _, _, grid in reps.values():
@@ -1730,18 +1881,28 @@ def _relevance(cutter: PathCutter, sections: Sequence[Section], settings: Extrac
         results, _ = own.map(_d_rel_job, [(c, settings) for c in todo.values()])
     finally:
         own.close()
+    errors: Dict[str, str] = {}
     for key, (zd, err) in zip(todo, results):
         got[key] = None if err is not None else zd                  # type: ignore[assignment]
         if err is None:
-            cache.put(key, {"z_line_ohm": zd[0], "delay_s_per_m": zd[1]})    # type: ignore[index]
-    counts["d_rel_solves"] = len(todo)
+            problem = cache.put(key, {"z_line_ohm": zd[0], "delay_s_per_m": zd[1]})   # type: ignore[index]
+            if problem and notes is not None:
+                notes.append(f"relevance distance: {problem}")
+        else:
+            errors[key] = str(err)
+    after = cache.stats
+    counts.update({f"d_rel_{k}": after[k] - before.get(k, 0) for k in after})
+    counts["d_rel_solves"] = len(todo) - len(errors)
+    counts["d_rel_failures"] = len(errors)
     counts["d_rel_situations"] = len(reps)
     out = {}
-    for k, (h, _, grid) in reps.items():
-        rows, spreads = [], []
+    for k, (h, rep, grid) in reps.items():
+        rows, spreads, failures = [], [], []
         for d, f, e in grid:
-            a, b = got[cache_key(f, settings, kind="d_rel")], got[cache_key(e, settings, kind="d_rel")]
+            kf, ke = cache_key(f, settings, kind="d_rel"), cache_key(e, settings, kind="d_rel")
+            a, b = got[kf], got[ke]
             if a is None or b is None:
+                failures += [f"{d:g} h: {errors[x]}" for x in (kf, ke) if x in errors]
                 rows.append((d, None, None))
                 spreads.append((d, math.inf))
                 continue
@@ -1751,8 +1912,12 @@ def _relevance(cutter: PathCutter, sections: Sequence[Section], settings: Extrac
         dh = _d_rel_h(spreads)
         why = "" if dh is not None else "no plane spans the line" if not grid else (
             f"the spread is not within {D_REL_THRESHOLD_PCT:g} % at two grid points in a row up to "
-            f"{grid[-1][0]:g} h")
-        out[k] = Relevance(h, None if dh is None else dh * h, tuple(rows), why)
+            f"{grid[-1][0]:g} h" + (f" ({len(failures)} d_rel solve(s) failed)" if failures else ""))
+        out[k] = Relevance(h, None if dh is None else dh * h, tuple(rows), why, rep.signal.layer,
+                           tuple(failures))
+        if failures and notes is not None:
+            notes.append(f"relevance distance on {rep.signal.layer}: {len(failures)} solve(s) failed ("
+                         + "; ".join(failures[:3]) + "): nothing pruned or held where it is not found")
     return out
 
 
@@ -1925,17 +2090,8 @@ def _near_signature(cut: Cut, d_rel_mm: float) -> tuple:
     lo, hi = s.u0_mm - d_rel_mm, s.u1_mm + d_rel_mm
     q = lambda x: round(x / NEAR_QUANTUM_MM)                    # noqa: E731
     cut_ids = {id(c) for c in cut.clipped()}
-    group: Dict[int, int] = {}
-    loose = [c for c in cut.copper if c.role == ROLE_FLOATING]
-    for g, island in enumerate(_islands(loose)):
-        for i in island:
-            group[id(loose[i])] = g
-    owners: Dict[tuple, List[CutCopper]] = {}
-    for c in cut.copper:
-        owner = (c.role, c.net) if c.role != ROLE_FLOATING else ("island", group[id(c)])
-        owners.setdefault(owner, []).append(c)
     items = []
-    for owner, rects in owners.items():
+    for owner, rects in _owners(cut).items():
         near = [c for c in rects if lateral_gap_mm(c, cut) <= d_rel_mm]
         if not near:
             continue
@@ -1958,9 +2114,10 @@ def _prune(grown, final: List[List[_Piece]], relevance: Dict[tuple, Relevance], 
            runner: "_Runner") -> None:
     """Strict pruning (section merging), in place: a piece whose cuts agree within d_rel
     (:func:`_near_signature`) is uniform there, one cut at its middle; adjacent such pieces with one
-    signature, one window and no discontinuity between them are joined, the middle cut of the member at
-    the joined span's middle standing for all (``pruned``: they differ only beyond d_rel). A section with
-    a blocking reason, a failed window or no d_rel is left as it is."""
+    signature, one window, one set of reference nets (Task 1.4's per-section verdict: a joined piece takes
+    its first section's) and no discontinuity between them are joined, the middle cut of the member at the
+    joined span's middle standing for all (``pruned``: they differ only beyond d_rel). A section with a
+    blocking reason, a failed window or no d_rel is left as it is."""
     flat: List[Tuple[int, _Piece, Optional[tuple]]] = []
     for k, ((s, _, g, blocking), pieces) in enumerate(zip(grown, final)):
         rel = relevance.get(situation_key(s.cut))
@@ -1978,7 +2135,8 @@ def _prune(grown, final: List[List[_Piece]], relevance: Dict[tuple, Relevance], 
     for k, p, sig in flat:
         if runs and sig is not None:
             k0, p0, sig0 = runs[-1][-1]
-            if sig0 == sig and grown[k0][2].window == grown[k][2].window and _joinable(grown, k0, k):
+            if (sig0 == sig and grown[k0][2].window == grown[k][2].window and _joinable(grown, k0, k)
+                    and grown[k0][0].references == grown[k][0].references):     # review M5
                 runs[-1].append((k, p, sig))
                 continue
         runs.append([(k, p, sig)])
@@ -2023,10 +2181,12 @@ def _stored_coarse(stored: Optional[dict]) -> Optional[Tuple[float, float, float
 
 
 def coarse_lines(cuts: Sequence[Cut], settings: ExtractorSettings, cache: ExtractionCache, runner: "_Runner",
-                 counts: Dict[str, int]) -> Dict[str, Optional[Tuple[float, float, float]]]:
+                 counts: Dict[str, int], notes: Optional[List[str]] = None
+                 ) -> Dict[str, Optional[Tuple[float, float, float]]]:
     """:func:`_coarse_job` of every distinct cut, by cut key, through ``cache`` (kind "2h": the same entry
     for a cut and its mirror, solved in the key's orientation); None: not solved. ``counts``
-    ``coarse_solves`` grows by the cuts solved."""
+    ``coarse_solves`` grows by the cuts solved, ``coarse_failures`` by those that failed; ``notes`` (optional)
+    receives each failure and each cache write problem (review M12: never dropped)."""
     got: Dict[str, Optional[Tuple[float, float, float]]] = {}
     todo: Dict[str, Tuple[str, Cut]] = {}
     for c in cuts:
@@ -2039,12 +2199,20 @@ def coarse_lines(cuts: Sequence[Cut], settings: ExtractorSettings, cache: Extrac
         else:
             todo[c.key] = (key, c)
     results, _ = runner.map(_coarse_job, [(c, settings) for _, c in todo.values()])
+    failed = 0
     for (ck, (key, _)), (zd, err) in zip(todo.items(), results):
         got[ck] = None if err is not None else zd                     # type: ignore[assignment]
         if err is None:
-            cache.put(key, {"z_line_ohm": zd[0], "delay_s_per_m": zd[1],             # type: ignore[index]
-                            "c_tand_f_per_m": zd[2]})                                 # type: ignore[index]
-    counts["coarse_solves"] = counts.get("coarse_solves", 0) + len(todo)
+            problem = cache.put(key, {"z_line_ohm": zd[0], "delay_s_per_m": zd[1],   # type: ignore[index]
+                                      "c_tand_f_per_m": zd[2]})                       # type: ignore[index]
+            if problem and notes is not None:
+                notes.append(f"2h solve: {problem}")
+        else:
+            failed += 1
+            if notes is not None:
+                notes.append(f"a 2h solve failed ({err}): its cut is not merged or ranged")
+    counts["coarse_solves"] = counts.get("coarse_solves", 0) + len(todo) - failed
+    counts["coarse_failures"] = counts.get("coarse_failures", 0) + failed
     return got
 
 
@@ -2061,11 +2229,12 @@ def merge_band_pct(tolerance_pct: float) -> float:
 
 
 def _merge(grown, final: List[List[_Piece]], settings: ExtractorSettings, cache: ExtractionCache,
-           runner: "_Runner", counts: Dict[str, int]) -> None:
-    """Section merging at 2h, in place: maximal runs of adjacent pieces on one layer, with one window and
-    one set of reference nets, no discontinuity between them and no blocking reason, whose every cut's 2h Z
-    and delay fit :func:`merge_band_pct` together, become one uniform piece: its cut the member cut nearest
-    the group's median 2h Z (one full extraction), its length the members' sum. Only pieces with a
+           runner: "_Runner", counts: Dict[str, int], notes: Optional[List[str]] = None) -> None:
+    """Section merging at 2h, in place: maximal runs of adjacent pieces on one layer, of one line width (a
+    merged segment takes its first section's width, hence its R_dc, for its whole length: review M6), with one
+    window and one set of reference nets, no discontinuity between them and no blocking reason, whose every
+    cut's 2h Z and delay fit :func:`merge_band_pct` together, become one uniform piece: its cut the member cut
+    nearest the group's median 2h Z (one full extraction), its length the members' sum. Only pieces with a
     candidate neighbour are solved at 2h."""
     band = merge_band_pct(settings.merge_tolerance_pct)
     flat = [(k, p) for k, pieces in enumerate(final) for p in pieces]
@@ -2081,6 +2250,7 @@ def _merge(grown, final: List[List[_Piece]], settings: ExtractorSettings, cache:
         (ka, pa), (kb, pb) = a, b
         sa, sb = grown[ka][0], grown[kb][0]
         return (ok(ka) and ok(kb) and sa.layer_id == sb.layer_id
+                and abs(sa.width_mm - sb.width_mm) <= NEAR_QUANTUM_MM          # one R_dc (review M6)
                 and grown[ka][2].window == grown[kb][2].window
                 and sa.references == sb.references and _joinable(grown, last_section(ka, pa), kb)
                 and abs(pa.end_mm - pb.start_mm) <= 1e-6)
@@ -2091,7 +2261,8 @@ def _merge(grown, final: List[List[_Piece]], settings: ExtractorSettings, cache:
     cand = [i for i in range(len(flat)) if (i > 0 and fits(flat[i - 1], flat[i]))
             or (i + 1 < len(flat) and fits(flat[i], flat[i + 1]))]
     cuts_of = lambda p: [p.cut] if p.uniform else [p.cut_start, p.cut, p.cut_end]      # noqa: E731
-    coarse = coarse_lines([c for i in cand for c in cuts_of(flat[i][1])], settings, cache, runner, counts)
+    coarse = coarse_lines([c for i in cand for c in cuts_of(flat[i][1])], settings, cache, runner, counts,
+                          notes)
     cand_set = set(cand)
     groups: List[List[int]] = []
     vals: List[List[Tuple[float, float]]] = []
@@ -2198,13 +2369,46 @@ ADMISSION_MARGIN_BYTES = 2 * 2 ** 30
 
 
 def _peak_rss_bytes() -> Optional[int]:
-    """This process's peak resident memory so far (bytes; a high-water mark), None where it can't be read."""
+    """This process's peak resident memory so far (bytes; a high-water mark), None where it can't be read:
+    ``resource`` (macOS: bytes; Linux: kB), else Windows' peak working set (:func:`_windows_peak_bytes`)."""
     try:
         import resource
-    except ImportError:                 # Windows: no admission by weight, the workers' count only
-        return None
+    except ImportError:                 # Windows: psapi's peak working set
+        return _windows_peak_bytes()
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return int(peak if sys.platform == "darwin" else peak * 1024)       # Linux: kB
+
+
+def _windows_peak_bytes(load=None) -> Optional[int]:
+    """Windows: this process's peak working set (bytes; ``PeakWorkingSetSize`` of psapi's
+    GetProcessMemoryInfo, through ctypes: no new dependency), None when it can't be read (not Windows, the
+    call fails, or a non-positive value). ``load(name)``: the DLL loader (``ctypes.WinDLL``; a stand-in in
+    the tests)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):           # PROCESS_MEMORY_COUNTERS
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                        *((name, ctypes.c_size_t) for name in (
+                            "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                            "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage"))]
+        load = load if load is not None else ctypes.WinDLL         # AttributeError off Windows: None
+        kernel32, psapi = load("kernel32"), load("psapi")
+        current = kernel32.GetCurrentProcess
+        current.argtypes, current.restype = [], wintypes.HANDLE      # a 64-bit pseudo handle
+        info = psapi.GetProcessMemoryInfo
+        info.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        info.restype = wintypes.BOOL
+        counters = Counters()
+        counters.cb = ctypes.sizeof(Counters)
+        if not info(current(), ctypes.byref(counters), counters.cb):
+            return None
+        peak = int(counters.PeakWorkingSetSize)
+    except Exception:                   # any failure: unknown, never a guess (the class is not weighed)
+        return None
+    return peak if peak > 0 else None
 
 
 def _weighed(fn, *job):
@@ -2232,8 +2436,11 @@ class _Runner:
     time: the largest peak resident memory a worker reports after one of its jobs (a high-water mark of
     the worker, so never below the job's own). The first job of a class not yet weighed runs alone; then
     the jobs of a weighed class run at once while their summed weights fit in the memory free at the
-    batch's start less :data:`ADMISSION_MARGIN_BYTES` (at least one at a time, at most ``workers``).
-    Where memory can't be read, the workers' count alone. The results do not depend on the order."""
+    batch's start less :data:`ADMISSION_MARGIN_BYTES` (at least one at a time, at most ``workers``). A
+    worker's peak is read with ``resource`` (macOS, Linux) or psapi's peak working set (Windows,
+    :func:`_windows_peak_bytes`); where it can't be read, no class is ever weighed, so its jobs run one at a
+    time (the conservative side: never more jobs than measured memory allows). Where the free memory can't
+    be read, the weighed classes run up to ``workers`` at once. The results do not depend on the order."""
 
     def __init__(self, workers: int, cancelled: Cancel = None):
         self.workers = workers
@@ -2496,7 +2703,9 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     issues += [i for i in base.issues if i.kind not in resolved_kinds]
 
     # 0: d_rel per layer situation (section merging; its cuts' cache traffic counted apart, d_rel_solves)
-    relevance = _relevance(cutter, base.sections, settings, cache, runner, counts) if _SECTMERGE else {}
+    notes: List[str] = []                    # d_rel and 2h failures and cache write problems (review M12)
+    relevance = (_relevance(cutter, base.sections, settings, cache, runner, counts, notes) if _SECTMERGE
+                 else {})
     before = dict(cache.stats)
     t_rel = time.perf_counter()
 
@@ -2523,17 +2732,14 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     final: List[List[_Piece]] = [list(g.pieces) for _, _, g, _ in grown]
     if _SECTMERGE:
         _prune(grown, final, relevance, counts, runner)
-        _merge(grown, final, settings, cache, runner, counts)
+        _merge(grown, final, settings, cache, runner, counts, notes)
     # H (section merging): the far hold on the final cuts of the held window classes (never on _grow's cuts;
     # the pieces of final[k] all have section k's window: pruning and merging join one window only)
     hold = _held_sections(grown, relevance) if _SECTMERGE else {}
     for k, d_rel_mm in hold.items():
         runner.check()
         for p in final[k]:
-            _hold_piece(p, d_rel_mm, grown[k][2].window, counts)
-    if _SECTMERGE:
-        counts["sections_held_far"] = sum(1 for k in hold if any(
-            any(c.net and c.net.startswith(FAR_PREFIX) for c in p.cut.copper) for p in final[k]))
+            _hold_piece(p, d_rel_mm, grown[k][2].window)
     t_merge = time.perf_counter()
 
     # B: every cut of every piece; C: split non-uniform pieces while they vary too much
@@ -2584,7 +2790,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                     if room and not p.unknown_split:         # split once more
                         a, b = _halves(p, cutter, g.window, unknown=True)
                         for x in (a, b) if k in hold else ():
-                            _hold_piece(x, hold[k], g.window, counts)
+                            _hold_piece(x, hold[k], g.window)
                         out += [a, b]
                         new_cuts += [a.cut, b.cut]
                         changed = True
@@ -2603,7 +2809,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                 else:
                     a, b = _halves(p, cutter, g.window)
                     for x in (a, b) if k in hold else ():
-                        _hold_piece(x, hold[k], g.window, counts)
+                        _hold_piece(x, hold[k], g.window)
                     out += [a, b]
                     new_cuts += [a.cut, b.cut]
                     changed = True
@@ -2611,6 +2817,8 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
         if not changed:
             break
         batch.run(new_cuts)
+    if _SECTMERGE:                  # every cut of every final piece, the halves included (Step F review I3)
+        counts["pieces_held_far"], counts["sections_held_far"] = _hold_counts(final)
     for sec_index, pieces in sorted(limited.items()):
         worst = max(p.variation_pct for p in pieces)        # type: ignore[type-var]
         issues.append(ExtractIssue(SUBDIVISION_LIMIT, f"section {sec_index}: the line varies by up to "
@@ -2696,7 +2904,9 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                 spans_sections=tuple(grown[kk][0].index for kk in p.sections),
                 merge_bound_pct=None if p.merge_spread_pct is None else
                 p.merge_spread_pct + COARSE_NOISE_PCT + D_REL_THRESHOLD_PCT,
-                relevance_bound_pct=D_REL_THRESHOLD_PCT if p.pruned and p.merge_spread_pct is None else None))
+                relevance_bound_pct=D_REL_THRESHOLD_PCT if p.pruned and p.merge_spread_pct is None else None,
+                hold_bound_pct=HOLD_BOUND_PCT if any(_is_held(c) for c in (p.cut_start, p.cut, p.cut_end))
+                else None))
     t_end = time.perf_counter()
     after = cache.stats
     counts.update({k: after[k] - before.get(k, 0) for k in after})
@@ -2704,7 +2914,8 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     counts["cut_hits"] = batch.hits
     counts["distinct_cuts"] = len(batch.done) + len(batch.failed)
     extracted = batch.done
-    warnings = list(dict.fromkeys(list(base.warnings) + [w for e in extracted.values() for w in e.warnings]))
+    warnings = list(dict.fromkeys(list(base.warnings) + [w for e in extracted.values() for w in e.warnings]
+                                  + notes))
     assumptions = list(dict.fromkeys(list(base.assumptions) + list(ASSUMPTIONS)
                                      + [a for e in extracted.values() for a in e.assumptions]))
     assumptions.append(f"settings: coupling limit {settings.kb_limit:g}, window up to "
@@ -2717,7 +2928,9 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
         assumptions.append(hold_text())
     if workers > 1:
         assumptions.append(f"parallel: uncached cuts extracted and coupling probes solved in up to {workers} "
-                           "processes (same results)")
+                           "processes (same results); the cut extractions and 2h solves under the memory "
+                           "admission (by window class, lightest first: a class runs one job at a time until "
+                           "a worker's peak memory for it is measured, and always where it can't be read)")
     if t_r_s is not None:
         assumptions.append(
             f"electrically short pieces (Q13's merge bound): edge t_r = {t_r_s * 1e12:g} ps (its 0-100 % "
@@ -2735,7 +2948,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
         timing_s={"sections_s": t_sections - t0, "d_rel_s": t_rel - t_sections, "window_s": t_grow - t_rel,
                   "merge_s": t_merge - t_grow, "extract_s": t_end - t_merge,
                   "total_s": t_end - t0},
-        counts=counts, settings=settings)
+        counts=counts, settings=settings, relevance=tuple(relevance.values()))
 
 
 def _halves(p: _Piece, cutter: PathCutter, window: float, unknown: bool = False) -> Tuple[_Piece, _Piece]:

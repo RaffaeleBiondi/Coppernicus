@@ -463,6 +463,10 @@ def _segment_doc(seg: SiSegment, ch: SiChannelResult) -> Dict[str, Any]:
         "next_kb": _f(seg.next_kb), "kb": {k: _f(v) for k, v in seg.kb.items()},
         "no_reference": seg.no_reference, "weak_reference": seg.weak_reference,
         "from_cache": seg.from_cache, "blocking": list(seg.blocking),
+        # information, not judged (FX-E: Step F review I1, M10)
+        "matrix_estimate_pct": _f(seg.matrix_estimate_pct),
+        "matrix_estimate_reliable": seg.matrix_estimate_reliable,
+        "matrix_c_f_per_m": _f(seg.matrix_c_f_per_m), "matrix_l_h_per_m": _f(seg.matrix_l_h_per_m),
     }
 
 
@@ -479,7 +483,8 @@ def _leg_doc(leg: SiLeg, ch: SiChannelResult) -> Dict[str, Any]:
             "unique": leg.unique, "segments": [_segment_doc(s, ch) for s in leg.segments],
             "regions": [dict(r, length_mm=r["end_mm"] - r["start_mm"]) for r in leg.regions],
             "discontinuities": [_discontinuity_doc(d) for d in leg.discontinuities],
-            "issues": list(leg.issues), "accuracy": dict(leg.accuracy)}
+            "issues": list(leg.issues), "accuracy": dict(leg.accuracy),
+            "relevance": [dict(r) for r in leg.relevance]}
 
 
 def channel_doc(ch: SiChannelResult, files: Tuple[str, str] = ("", "")) -> Dict[str, Any]:
@@ -583,7 +588,7 @@ def solve_verdict(corners: Dict[str, Sequence[Verdict]]) -> Tuple[str, str, List
     return verdict, SOLVE_NOTE, failed, not_judged
 
 
-def _solve_channel(doc: Dict[str, Any], entries: Dict[str, Sequence[Verdict]], ext: SiChannelResult
+def solve_channel_doc(doc: Dict[str, Any], entries: Dict[str, Sequence[Verdict]], ext: SiChannelResult
                    ) -> Dict[str, Any]:
     """One solved channel's document with its verdict: its Z0 sections (as ``si extract`` judges them)
     with every corner's waveform verdicts (fail > not judged with a limit > pass > nothing judged);
@@ -606,10 +611,10 @@ def solve_summary(channels: Sequence[Tuple[Dict[str, Any], Dict[str, Sequence[Ve
                   warnings: Sequence[str], versions: Dict[str, Any], estimate: Dict[str, Any],
                   stats: Dict[str, Any], project: str = "") -> Dict[str, Any]:
     """The ``si solve`` document (before the service stamps the mesher and the summary file): kind,
-    verdict (error when a channel was blocked, else as :func:`_solve_channel` over the channels) and
+    verdict (error when a channel was blocked, else as :func:`solve_channel_doc` over the channels) and
     note, failed, not_judged, channels (a blocked one as :func:`blocked_doc`, in the order asked for),
     assumptions, warnings, versions, estimate, stats. The CLI maps the verdict to exit codes 2, 1, 3, 0."""
-    docs = [_solve_channel(doc, entries, ext) for doc, entries, ext in channels]
+    docs = [solve_channel_doc(doc, entries, ext) for doc, entries, ext in channels]
     failed = [x for d in docs for x in d["failed"]]
     held = [x for d in docs for x in d["not_judged"]]
     held += [{"channel": b["name"], "check": "model", "item": b["error"]["code"], "verdict": NOT_JUDGED,

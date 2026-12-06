@@ -47,23 +47,21 @@ timestep error is the first run's estimate at that step, or the run's own line-i
 larger (``solve.reuse_transient``): the document states it (``rule_d``).
 
 The estimate (Step E review W I1) comes in two parts, each said before what it costs. (1) Before any
-extraction: every extracting run's extraction (the nominal and each stackup variant, on its own board,
-stackup and settings: ``service.si._estimate``, its walks and cache look-ups; the other runs reuse the
-nominal's), summed: at most that many cuts to solve (cuts shared by runs are counted in each). (2) Once the
-runs are built, before any transient: per run its first pair, later corners, memory and time, and the
-totals, expected (rule D: each later run at the first run's start step, its own first pair when its start
-step is smaller) and worst case (every run repeats its acceptance; halvings add more to both). Each run is
-gated as ``si solve`` gates a channel, as soon as it is built (the nominal first): its first pair beyond
-the run budget's steps, or its memory beyond this machine's, is ``solve_too_large`` unless
-``confirm_large``; the totals are reported, never gated. When the first run's acceptance halves its step,
-a revised expected total is said and documented (``estimate.revised``). ``cancelled()`` is asked before
+extraction: every extracting run's extraction (the nominal and each stackup variant, on its own board, stackup
+and settings: ``service.si.extraction_estimate``, its walks and cache look-ups, the walks then reused by that
+run's extraction; the other runs reuse the nominal's), summed: at most that many cuts to solve (cuts shared by
+runs are counted in each). (2) Once the runs are built, before any transient: per run its first pair, later
+corners, memory and time, and the totals, expected (rule D: each later run at the first run's start step, its
+own first pair when its start step is smaller) and worst case (every run repeats its acceptance; halvings add
+more to both). Each run is gated as ``si solve`` gates a channel, as soon as it is built (the nominal first):
+its first pair beyond the run budget's steps, or its memory beyond this machine's, is ``solve_too_large``
+unless ``confirm_large``; the totals are reported, never gated. When the first run's acceptance halves its
+step, a revised expected total is said and documented (``estimate.revised``). ``cancelled()`` is asked before
 and inside each extraction, between the runs and inside each (``solve_si``'s points): a cancel before the
-first run is solved is the call's ``cancelled`` error; after it, the finished runs are kept and written,
-each run not solved is a ``cancelled`` error and the sweep's verdict is ``error`` (review W M9: a
-multi-run call never loses finished runs). A run that fails (cannot be built, over the run budget while
-it runs, an engine error) is that run's error; the finished runs are kept and written, and the sweep's
-verdict is ``error``.
-"""
+first run is solved is the call's ``cancelled`` error; after it, the finished runs are kept and written, each
+run not solved is a ``cancelled`` error and the sweep's verdict is ``error`` (review W M9: a multi-run call
+never loses finished runs). A run that fails (cannot be built, over the run budget while it runs, an engine
+error) is that run's error; the finished runs are kept and written, and the sweep's verdict is ``error``. """
 
 from __future__ import annotations
 
@@ -83,8 +81,6 @@ from coppernicus.engine.meshing import session as meshing
 from coppernicus.engine.si import variants as V
 from coppernicus.engine.si import xsection
 from coppernicus.engine.si.extract import EXTRACTOR_VERSION, default_cache
-from coppernicus.engine.si.stackup import DielectricOverride, MaterialOverrides
-from coppernicus.engine.si.topology import net_graph
 from coppernicus.maps import safe_file_name
 from coppernicus.project import Project, SiChannel, SiStackupVariant
 from coppernicus.results import SiCornerWaves
@@ -144,7 +140,7 @@ class SweepRun:
     settings; else the run is offered the nominal's extraction (taken when its shortest edge is the
     nominal's) and ``edit_channel(SiChannel)`` (the project's channel entry, e.g. another buffer),
     ``edit_inputs(ChannelInputs)`` / ``edit_built(BuiltChannel)`` (each corner's) change the channel before
-    and after the build (``service.si._prepare``)."""
+    and after the build (``service.si.prepare_channel``)."""
     kind: str
     label: str
     value: Dict[str, Any]
@@ -162,7 +158,7 @@ class _Done:
     ``waves``)."""
     run: SweepRun
     counts: Dict[str, int]
-    ready: Optional[S._Ready] = None
+    ready: Optional[S.PreparedChannel] = None
     reused: bool = False                   # it took the nominal run's extraction as it is
     error: Optional[Dict[str, str]] = None
     warnings: List[str] = field(default_factory=list)
@@ -175,12 +171,13 @@ class _Done:
 # ---------------------------------------------------------------------- the runs of each kind
 
 def _with_r(ref: str, r_ohm: float) -> Callable[[Any], Any]:
-    """The channel inputs with series part ``ref``'s value ``r_ohm`` (a resistor's; raises _Blocked when
+    """The channel inputs with series part ``ref``'s value ``r_ohm`` (a resistor's; raises ChannelBlocked when
     the built channel does not carry it as one)."""
     def edit(inputs):
         hit = [p for p in inputs.series_parts if p.ref == ref]
         if not hit or hit[0].element != "R":
-            raise S._Blocked(E.SI_CHANNEL_INVALID, f"{ref} is not a series resistor of the built channel")
+            raise S.ChannelBlocked(E.SI_CHANNEL_INVALID,
+                                   f"{ref} is not a series resistor of the built channel")
         parts = tuple(dataclasses.replace(p, value=r_ohm) if p.ref == ref else p for p in inputs.series_parts)
         return dataclasses.replace(inputs, series_parts=parts)
     return edit
@@ -232,18 +229,14 @@ def _c_load_runs(project: Project, ch: SiChannel) -> List[SweepRun]:
 
 
 def engine_variant(v: SiStackupVariant) -> V.StackupVariant:
-    """A project stackup variant as the engine's: its material overrides (as ``service.si._stackup`` builds
-    ``si.materials``'), its dielectric thicknesses (new totals), copper thicknesses by layer and copper
-    etch (the variant's extractor setting; Step D fix V carry)."""
+    """A project stackup variant as the engine's: its material overrides (``service.si.material_overrides``,
+    as ``si.materials``' are built: only the dielectrics that set a material), its dielectric thicknesses
+    (new totals), copper thicknesses by layer and copper etch (the variant's extractor setting; Step D fix V
+    carry)."""
     m = v.materials
     return V.StackupVariant(
         v.name,
-        materials=MaterialOverrides(
-            dielectrics=tuple(DielectricOverride(tuple(d.between), d.epsilon_r, d.loss_tangent)
-                              for d in m.dielectrics
-                              if d.epsilon_r is not None or d.loss_tangent is not None),
-            solder_mask_epsilon_r=m.solder_mask.epsilon_r,
-            copper_resistivity_ohm_m=m.copper.resistivity_ohm_m, copper_tempco_per_k=m.copper.tempco_per_k),
+        materials=S.material_overrides(m, only_set=True),
         dielectric_thickness_mm=tuple((tuple(d.between), d.thickness_mm) for d in m.dielectrics
                                       if d.thickness_mm is not None),
         copper_thickness_mm=tuple(m.copper.thickness_mm.items()),
@@ -273,8 +266,8 @@ def _selectors(project: Project, model: str) -> Dict[str, List[str]]:
     """The [Model Selector]s of si model ``model``'s file: {name: its entries' [Model] names}; {} when the
     file cannot be read (the nominal run says why)."""
     try:
-        files = S._ibis_files(project, [model])
-    except S._Blocked:
+        files = S.ibis_files(project, [model])
+    except S.ChannelBlocked:
         return {}
     return {name: [e.model_name for e in sel.entries]
             for name, sel in files[model].index.model_selectors.items()}
@@ -322,7 +315,7 @@ _RUNS: Dict[str, Callable[[Project, SiChannel], List[SweepRun]]] = {
 
 def _defined(project: Project, ch: SiChannel) -> List[str]:
     s = ch.sweep
-    have = {CORNERS: s.corners is not None or S._uses_ibis(ch), SERIES_R: bool(s.series_r_ohm),
+    have = {CORNERS: s.corners is not None or S.uses_ibis(ch), SERIES_R: bool(s.series_r_ohm),
             BUFFERS: bool(s.buffers), C_LOAD: bool(s.c_load_f), STACKUP: bool(project.si.stackup_variants)}
     return [k for k in ALL_KINDS if have[k]]
 
@@ -372,25 +365,19 @@ def _kinds(sweep, project: Project, ch: SiChannel, name: str) -> List[str]:
     missing = [k for k in wanted if k not in defined]
     if missing:
         why = (": its ends are simple models, solved at one corner, nominal (corners are an IBIS model's, "
-               "D9)" if CORNERS in missing and not S._uses_ibis(ch) else "")
+               "D9)" if CORNERS in missing and not S.uses_ibis(ch) else "")
         raise ServiceError(E.INVALID_INPUT,
                            f"{name}: channel {ch.name} defines no {', '.join(missing)} sweep{why}", how)
     return [k for k in ALL_KINDS if k in wanted]
 
 
-def _variant_plan(plan: S._Plan, board_v, variant: V.StackupVariant) -> S._Plan:
-    """The channel's plan on a variant board: for a thickness, each leg's graph rebuilt on it and its path
-    re-expressed (``variant_path``); else the nominal plan."""
-    if not variant.geometry:
+def _variant_plan(plan: S.ChannelPlan, prepared: V.PreparedVariant) -> S.ChannelPlan:
+    """The channel's plan on a variant board (``engine.si.variants.prepare_variant``'s legs: for a thickness,
+    each leg's graph rebuilt on it and its path re-expressed); else the nominal plan."""
+    if not prepared.variant.geometry:
         return plan
-    graphs: Dict[str, Any] = {}
-    legs = []
-    for leg in plan.legs:
-        g = graphs.get(leg.net)
-        if g is None:
-            g = graphs[leg.net] = net_graph(board_v, leg.graph.net)
-        legs.append(dataclasses.replace(leg, graph=g, path=V.variant_path(leg.path, g)))
-    return dataclasses.replace(plan, legs=legs)
+    return dataclasses.replace(plan, legs=[dataclasses.replace(leg, graph=g, path=q)
+                                           for leg, (g, q) in zip(plan.legs, prepared.legs)])
 
 
 # ---------------------------------------------------------------------- the sweep
@@ -405,24 +392,29 @@ VARIANT_HINT = ("fix the stackup variant in the project (si.stackup_variants): n
                 "first), thicknesses in mm")
 
 
-def _variant_inputs(board, stackup, settings, plan: S._Plan, variant: V.StackupVariant):
-    """The variant's board model, SI stackup, extractor settings and plan (raises EngineError or
-    ValueError for a variant the board cannot take)."""
-    board_v, stack_v = V.apply_variant(board, stackup, variant)
-    return board_v, stack_v, V.variant_settings(settings, variant), _variant_plan(plan, board_v, variant)
+def _variant_inputs(board, stackup, settings, plan: S.ChannelPlan, variant: V.StackupVariant):
+    """The variant prepared (``engine.si.variants.prepare_variant``: its board model, SI stackup, extractor
+    settings, legs and warnings) and the channel's plan on it (raises EngineError or ValueError for a
+    variant the board cannot take)."""
+    prepared = V.prepare_variant(board, stackup, settings, [(leg.graph, leg.path) for leg in plan.legs],
+                                 variant)
+    return prepared, _variant_plan(plan, prepared)
 
 
-def _plan_extractions(runs: Sequence[SweepRun], board, plan: S._Plan, stackup, settings, window_mm, cache,
-                      workers: int, cancelled, path: Path, kinds: Sequence[str]
-                      ) -> Tuple[Dict[str, Any], Dict[int, Any]]:
+def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stackup, settings, window_mm,
+                      cache, workers: int, cancelled, path: Path, kinds: Sequence[str]
+                      ) -> Tuple[Dict[str, Any], Dict[int, Any], Dict[int, Dict[int, Any]]]:
     """Part (1) of the estimate (module docstring; Step E review W I1), before any extraction: each
-    extracting run's extraction estimate (the nominal and each stackup variant: ``service.si._estimate``
-    on its own board, plan, stackup and settings, i.e. its walks and cache look-ups) and their sum. Returns
-    (the estimate, {run index: the variant's inputs, or the exception it raised}) for :func:`_prepare_runs`.
-    The nominal's estimate failing in the engine is the call's error; a variant's is that run's (its
-    preparation says it again)."""
+    extracting run's extraction estimate (the nominal and each stackup variant:
+    ``service.si.extraction_estimate`` on its own board, plan, stackup and settings, i.e. its walks and
+    cache look-ups) and their sum. Returns (the estimate, {run index: the variant's inputs, or the exception
+    it raised}, {run index: the estimate's PathCutter per leg index}) for :func:`_prepare_runs`, whose
+    extraction reuses those walks (each leg walked once per run: Step E fix W ruling 2). The nominal's
+    estimate failing in the engine is the call's error; a variant's is that run's (its preparation says it
+    again)."""
     rows: List[Dict[str, Any]] = []
     variants: Dict[int, Any] = {}
+    walks: Dict[int, Dict[int, Any]] = {}
     for k, run in enumerate(runs):
         if run.skip:
             continue
@@ -433,13 +425,15 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S._Plan, stackup, s
         b, p, st, se = board, plan, stackup, settings
         if run.variant is not None:
             try:
-                b, st, se, p = variants[k] = _variant_inputs(board, stackup, settings, plan, run.variant)
+                prepared, p = variants[k] = _variant_inputs(board, stackup, settings, plan, run.variant)
             except (EngineError, ValueError) as e:
                 variants[k] = e
                 rows.append(dict(row, error=E.INVALID_PROJECT))
                 continue
+            b, st, se = prepared.board, prepared.stackup, prepared.settings
         try:
-            est = S._estimate(b, p, st, se, window_mm, cache, workers, cancelled=cancelled)
+            est = S.extraction_estimate(b, p, st, se, window_mm, cache, workers, cancelled=cancelled,
+                                        cutters=walks.setdefault(k, {}))
         except Cancelled:
             raise ServiceError(E.CANCELLED, f"SI sweep of {plan.name} cancelled") from None
         except (EngineError, ValueError, RuntimeError) as e:
@@ -449,31 +443,36 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S._Plan, stackup, s
             rows.append(dict(row, error=E.SOLVE_FAILED))
             continue
         rows.append(dict(row, **{key: est[key] for key in ("distinct_cuts", "cached_cuts", "cuts_to_solve",
-                                                             "time_s")}))
+                                                             "relevance_to_solve_count", "time_s")}))
     own = [r for r in rows if "cuts_to_solve" in r]
     todo = sum(r["cuts_to_solve"] for r in own)
+    rel = sum(r["relevance_to_solve_count"] for r in own)
     seconds = math.fsum(r["time_s"] for r in own)
     each = ", ".join(f"{r['run']} {r['cuts_to_solve']}" for r in own)
     reuse = len([r for r in rows if r.get("extraction_from")])
     text = (f"{plan.name}: sweep of {len(rows)} run(s) ({', '.join(kinds)} around the nominal), its "
             f"extractions before any run: at most {todo} cut(s) to solve ({each}; cuts shared by runs are "
-            f"counted in each; window growth and subdivision can add cuts), about {seconds:.0f} s in one "
-            f"process" + (f"; {reuse} run(s) reuse the nominal's extraction (a buffer with another edge "
-                           "through the cache)" if reuse else ""))
-    return ({"runs": rows, "total": {"cuts_to_solve": todo, "time_s": seconds}, "text": text}, variants)
+            f"counted in each; window growth and subdivision can add cuts)"
+            + (f" and {rel} relevance-distance cut(s) (section merging)" if rel else "")
+            + f", about {seconds:.0f} s in one process"
+            + (f"; {reuse} run(s) reuse the nominal's extraction (a buffer with another edge "
+               "through the cache)" if reuse else ""))
+    total = {"cuts_to_solve": todo, "relevance_to_solve_count": rel, "time_s": seconds}
+    return ({"runs": rows, "total": total, "text": text}, variants, walks)
 
 
-def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S._Plan, stackup, settings, window_mm,
-                  cache, workers: int, progress, cancelled, path: Path, variants: Dict[int, Any],
-                  confirm_large: bool) -> List[_Done]:
+def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S.ChannelPlan, stackup, settings,
+                  window_mm, cache, workers: int, progress, cancelled, path: Path, variants: Dict[int, Any],
+                  confirm_large: bool, walks: Optional[Dict[int, Dict[int, Any]]] = None) -> List[_Done]:
     """Every run prepared (extracted or reusing the nominal's, built, sized), each gated as soon as it is
-    built (as ``si solve`` gates a channel: ``service.si._too_large``; Step E review W I1), the nominal
-    first; the nominal's failure is the call's, another run's is that run's error. ``service.si._prepare``
-    hears no ``said``: part (1) of the sweep's estimate said its extractions, part (2) says the transients
-    (review W M2)."""
+    built (as ``si solve`` gates a channel: ``service.si.too_large``; Step E review W I1), the nominal
+    first; the nominal's failure is the call's, another run's is that run's error.
+    ``service.si.prepare_channel`` hears no ``said`` (each run's hooks: ``service.si.RunHooks``, with the
+    walks of its estimate, ``walks``): part (1) of the sweep's estimate said its extractions, part (2) says
+    the transients (review W M2)."""
     keys = V.count_keys(cache)
     done: List[_Done] = []
-    nominal: Optional[S._Ready] = None
+    nominal: Optional[S.PreparedChannel] = None
     ch = proj.si.channel(plan.name)
     for k, run in enumerate(runs):
         d = _Done(run, {**{key: 0 for key in keys}, "reused_cuts": 0}, skipped=run.skip)
@@ -485,14 +484,16 @@ def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S._Plan,
             d.skipped = f"{NOMINAL_OWN} ([Model] {run.value['buffer']}): the nominal run"
             done.append(d)
             continue
-        S._check_cancel(cancelled, f"SI sweep of {plan.name}")
+        S.check_cancel(cancelled, f"SI sweep of {plan.name}")
         if progress is not None:
             progress(f"{plan.name}: sweep, preparing {run.label} ({k + 1}/{len(runs)})")
         raw: List[Any] = []
         try:
+            walked = (walks or {}).pop(k, None)             # the estimate's walks (one walk per leg)
             if run.kind == NOMINAL_RUN:
-                d.ready = nominal = S._prepare(board, proj, plan, stackup, settings, window_mm, cache,
-                                               workers, progress, cancelled, None, raw=raw)
+                d.ready = nominal = S.prepare_channel(board, proj, plan, stackup, settings, window_mm, cache,
+                                                      workers, progress, cancelled, None,
+                                                      hooks=S.RunHooks(raw=raw, cutters=walked))
             elif run.variant is not None:
                 inputs = variants.get(k)
                 if inputs is None:
@@ -504,17 +505,19 @@ def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S._Plan,
                     d.error = _error(E.INVALID_PROJECT, f"{plan.name}, {run.label}: {inputs}", VARIANT_HINT)
                     done.append(d)
                     continue
-                board_v, stack_v, settings_v, plan_v = inputs
-                d.ready = S._prepare(board_v, proj, plan_v, stack_v, settings_v, window_mm, cache, workers,
-                                     progress, cancelled, None, raw=raw)
-                d.warnings = ([f"stackup: {w}" for w in stack_v.warnings if w not in stackup.warnings]
-                              + V._mask_warnings(stack_v, run.variant))
+                prepared, plan_v = inputs
+                d.ready = S.prepare_channel(prepared.board, proj, plan_v, prepared.stackup, prepared.settings,
+                                            window_mm, cache, workers, progress, cancelled, None,
+                                            hooks=S.RunHooks(raw=raw, cutters=walked))
+                d.warnings = ([f"stackup: {w}" for w in prepared.stackup_warnings]
+                              + list(prepared.mask_warnings))
             else:
                 proj_r = proj if run.edit_channel is None else _with_channel(proj, run.edit_channel(ch))
-                d.ready = S._prepare(board, proj_r, plan, stackup, settings, window_mm, cache, workers,
-                                     progress, cancelled, None, reuse=nominal, edit_inputs=run.edit_inputs,
-                                     edit_built=run.edit_built, raw=raw)
-        except S._Blocked as b:
+                d.ready = S.prepare_channel(board, proj_r, plan, stackup, settings, window_mm, cache, workers,
+                                            progress, cancelled, None,
+                                            hooks=S.RunHooks(reuse=nominal, edit_inputs=run.edit_inputs,
+                                                             edit_built=run.edit_built, raw=raw))
+        except S.ChannelBlocked as b:
             hint = getattr(b, "hint", "") or S.HINTS[b.code]        # an IBIS problem's own (Task 3.3)
             if run.kind == NOMINAL_RUN:
                 held = ("; nothing is swept: the sweep is not judged"
@@ -532,7 +535,7 @@ def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S._Plan,
                                    f"channel: {e}", S.HINTS[E.SOLVE_FAILED]) from None
             d.error = _error(E.SOLVE_FAILED, f"{plan.name}, {run.label}: {e}", S.HINTS[E.SOLVE_FAILED])
         if d.ready is not None:
-            if S._too_large(d.ready.estimate) and not confirm_large:      # as si solve, per run (I1)
+            if S.too_large(d.ready.estimate) and not confirm_large:      # as si solve, per run (I1)
                 later = len([r for r in runs[k + 1:] if not r.skip])
                 raise ServiceError(E.SOLVE_TOO_LARGE, f"{path.name}: SI sweep of {plan.name}, run "
                                    f"{run.label} (checked once built, before any transient"
@@ -544,7 +547,7 @@ def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S._Plan,
                 cuts = done[0].counts.get("distinct_cuts", 0)
                 d.counts.update(distinct_cuts=cuts, reused_cuts=cuts)
             else:
-                d.counts = {**V._legs_counts(raw, keys), "reused_cuts": 0}
+                d.counts = {**V.extraction_counts(raw, keys), "reused_cuts": 0}
         done.append(d)
     return done
 
@@ -641,10 +644,11 @@ def _solve_runs(done: Sequence[_Done], confirm_large: bool, progress, cancelled,
         if d.ready is None:
             continue
         try:
-            S._check_cancel(cancelled, f"SI sweep of {name}")
+            S.check_cancel(cancelled, f"SI sweep of {name}")
             if progress is not None:
                 progress(f"{name}: sweep run {k} of {len(done)} ({d.run.label})")
-            d.docs, d.entries, d.waves = S._run(d.ready, confirm_large, progress, cancelled, reuse=accepted)
+            d.docs, d.entries, d.waves = S.run_corners(d.ready, confirm_large, progress, cancelled,
+                                                       reuse=accepted)
         except ServiceError as e:
             if e.code == E.CANCELLED:
                 stopped = k
@@ -716,7 +720,7 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
     t0 = time.perf_counter()
     session = session or Session()
     names_in = [channel] if isinstance(channel, str) else (list(channel) if channel else None)
-    path, proj, board, names, plans, _, load_warn = S._load(project, names_in, session, one=True,
+    path, proj, board, names, plans, _, load_warn = S.load_channels(project, names_in, session, one=True,
                                                              verb="sweep")      # before any plan (M7)
     (plan,) = plans
     ch = proj.si.channel(plan.name)
@@ -726,19 +730,20 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
     runs = [SweepRun(NOMINAL_RUN, NOMINAL_RUN, {}, ("the nominal channel: the project's values",))]
     for kind in kinds:
         runs += _RUNS[kind](proj, ch)
-    stackup, settings = S._stackup(board, proj, path.name), S._settings(proj, quick)
-    n, _ = S._workers(workers)
-    folder = S._out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
+    stackup, settings = S.project_stackup(board, proj, path.name), S.project_settings(proj, quick)
+    n, _ = S.resolve_workers(workers)
+    folder = S.out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
     cache = default_cache()
     window_mm = proj.si.options.window_mm
-    with session._solve_lock:
-        extraction, variants = _plan_extractions(runs, board, plan, stackup, settings, window_mm, cache, n,
-                                                 cancelled, path, kinds)
+    with session.solving():
+        extraction, variants, walks = _plan_extractions(runs, board, plan, stackup, settings, window_mm,
+                                                        cache, n, cancelled, path, kinds)
         if said is not None:                        # before any extraction (review W I1)
             said(plan.name, {"channel": plan.name, "stage": "sweep_extraction", "extraction": extraction,
                              "text": extraction["text"]})
         done = _prepare_runs(runs, board, proj, plan, stackup, settings, window_mm, cache, n, progress,
-                             cancelled, path, variants, confirm_large)
+                             cancelled, path, variants, confirm_large, walks)
+        walks.clear()                               # any walk not taken (a skipped or failed run)
         skipped = [d for d in done if d.skipped]
         done = [d for d in done if not d.skipped]
         estimate = dict(_transient_estimate(done, plan.name, kinds), extraction=extraction, revised=None)
@@ -784,7 +789,7 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
     W M1), ``cancel`` (finished, of) when the sweep was cancelled after a finished run (review W M9);
     ``quick``: flag the quick level."""
     stem = safe_file_name(path.stem)
-    bases, name_warn = S._file_bases(stem, [c.name for c in proj.si.channels], {plan.name})
+    bases, name_warn = S.file_bases(stem, [c.name for c in proj.si.channels], {plan.name})
     base = folder / f"{stem}_{bases[plan.name]}_si_sweep"
     files = {"comparison_csv": base.with_name(base.name + ".csv"),
              "waveform_csv": base.with_name(base.name + "_waves.csv"),
@@ -798,7 +803,7 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
         SI.write_sweep_wave_csv([(d.run.label, d.waves) for d in finished], files["waveform_csv"])
         for kind, png in files["overlay_png"].items():
             shown = [d for d in finished if d.run.kind in (NOMINAL_RUN, kind)]
-            SI.write_wave_png([w for d in shown for w in _labelled(d)], S._threshold_lines(ref.ready), png,
+            SI.write_wave_png([w for d in shown for w in _labelled(d)], S.threshold_lines(ref.ready), png,
                               title=f"{plan.name}: sweep of {kind}", v_low_v=ref.ready.v_low_v,
                               v_high_v=ref.ready.v_high_v)
         for k, d in enumerate(done):
@@ -806,9 +811,9 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
                 z0_png[d.run.label] = SI.write_png(d.ready.extraction, base.with_name(
                     f"{base.name}_z0.png" if k == 0 else f"{base.name}_z0_run{k}.png"))
     except OSError as e:
-        raise S._write_error(folder, e) from None
-    nominal_warn = S._channel_warnings(nominal.ready) if nominal.ready is not None else []
-    warnings = load_warn + [f"stackup: {w}" for w in stackup.warnings] + S._pi_copper_warning(proj)
+        raise S.write_error(folder, e) from None
+    nominal_warn = S.channel_warnings(nominal.ready) if nominal.ready is not None else []
+    warnings = load_warn + [f"stackup: {w}" for w in stackup.warnings] + S.pi_copper_warning(proj)
     warnings += name_warn
     warnings += [f"{plan.name}: {w}" for w in nominal_warn]
     assumptions = list(SWEEP_ASSUMPTIONS) + list(S.SOLVE_ASSUMPTIONS) + list(S.ASSUMPTIONS)
@@ -820,7 +825,7 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
                                "counts": dict(d.counts)}
         own = list(d.warnings)
         if d.ready is not None:
-            own += [w for w in S._channel_warnings(d.ready) if w not in nominal_warn]
+            own += [w for w in S.channel_warnings(d.ready) if w not in nominal_warn]
             assumptions += d.ready.assumptions + list(d.ready.extraction.assumptions)
         warnings += [f"{plan.name}, {d.run.label}: {w}" for w in own]
         if d.docs is None:
@@ -828,7 +833,7 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
         else:
             z0 = z0_png.get(d.run.label) or z0_png.get(NOMINAL_RUN) or next(iter(z0_png.values()))
             png = files["overlay_png"].get(d.run.kind) or next(iter(files["overlay_png"].values()))
-            chdoc = SI._solve_channel(S._channel_solve_doc(d.ready, d.docs, files["waveform_csv"], png, z0),
+            chdoc = SI.solve_channel_doc(S.channel_document(d.ready, d.docs, files["waveform_csv"], png, z0),
                                       d.entries, d.ready.extraction)
             _own_extraction(chdoc, d)
             doc.update(verdict=chdoc["verdict"], z0_verdict=chdoc["z0_verdict"],
@@ -849,7 +854,7 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
     try:
         SI.write_sweep_csv(rows, files["comparison_csv"])
     except OSError as e:
-        raise S._write_error(folder, e) from None
+        raise S.write_error(folder, e) from None
     rule_d = {"accepted_step_s": accepted.step_s, "accepted_in": accepted_in, "halvings": accepted.halvings,
               "text": (f"Rule D (A3): the step accepted at the first corner of the first run solved "
                        f"({accepted_in}), h = {accepted.step_s:.4g} s, is reused by every later run and "
@@ -875,7 +880,7 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
            "extraction_mode": S.extraction_mode(proj, quick)}
     if quick:                                  # Task sectmerge: the quick level, flagged section by section
         doc["quick"] = True
-        S._flag_quick(doc)
+        S.flag_quick(doc)
     doc = meshing.stamp(doc, xsection.MESHER)
     summary_path = base.with_name(base.name + ".json")
     doc["summary_file"] = summary_path.resolve().as_posix()
@@ -883,5 +888,5 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
     try:
         summary_path.write_text(text, encoding="utf-8")
     except OSError as e:
-        raise S._write_error(folder, e) from None
+        raise S.write_error(folder, e) from None
     return json.loads(text)

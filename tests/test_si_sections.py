@@ -116,7 +116,8 @@ def test_the_planes_clearance_holes_are_64_gons_with_a_vertex_at_angle_0():
 
 # ---------------------------------------------------------------------- gates: the 1.2 boards
 
-def test_microstrip_is_one_section_between_its_two_pads():
+def test_microstrip_is_one_section_between_its_two_pads(si_row):
+    si_row("1.4-sections", case="microstrip")
     g = syn.Microstrip
     cs = channel(syn.microstrip_board(), ("U1", "1"), ("U2", "1"))
     p = g.PAD / 2
@@ -131,7 +132,8 @@ def test_microstrip_is_one_section_between_its_two_pads():
     assert abs(cut.signal.u0_mm + g.W / 2) <= TOL and abs(cut.signal.u1_mm - g.W / 2) <= TOL
 
 
-def test_stripline_sections_end_at_the_vias_and_at_the_clearance_holes():
+def test_stripline_sections_end_at_the_vias_and_at_the_clearance_holes(si_row):
+    si_row("1.4-sections", case="stripline")
     g = syn.Stripline
     cs = channel(syn.stripline_board(), ("U1", "1"), ("U2", "1"))
     (p0, p1), (v0, v1) = g.X_PAD, g.X_VIA
@@ -157,7 +159,8 @@ def test_stripline_sections_end_at_the_vias_and_at_the_clearance_holes():
     assert cs.sections[0].key == cs.sections[-1].key != cs.sections[5].key
 
 
-def test_layer_change_sections_change_layer_at_the_via():
+def test_layer_change_sections_change_layer_at_the_via(si_row):
+    si_row("1.4-sections", case="layer change")
     g = syn.LayerChange
     cs = channel(syn.layer_change_board(), ("U1", "1"), ("U2", "1"))
     pad, via, hole = g.PAD / 2, g.VIA / 2, g.ANTIPAD / 2
@@ -285,7 +288,8 @@ def test_arcs_at_the_default_window():
             assert abs(min(-lo, hi) - R) <= TOL     # 1.2's circumcentre radius: 5 - 1e-15
 
 
-def test_no_reference_section_is_marked():
+def test_no_reference_section_is_marked(si_row):
+    si_row("1.4-sections", case="no reference marked")
     g = syn.NoReference
     cs = channel(syn.no_reference_board(), ("U1", "1"), ("U2", "1"))
     pad = g.PAD / 2
@@ -523,8 +527,9 @@ def test_cross_section_conductors_roles_and_box():
     assert (xs.box.x0_mm, xs.box.x1_mm) == (lo, hi)
     zs = [z for c in cs.sections[2].cut.all_copper() for z in (c.z0_mm, c.z1_mm)]
     zs += [z for b in cs.sections[2].cut.dielectrics for z in (b.z0_mm, b.z1_mm)]
-    assert xs.box.z0_mm == pytest.approx(min(zs) - (hi - lo) / 2)
-    assert xs.box.z1_mm == pytest.approx(max(zs) + (hi - lo) / 2)
+    # the box's own formula (a min or max and a half width): 1e-12 relative (rounding only, every OS)
+    assert xs.box.z0_mm == pytest.approx(min(zs) - (hi - lo) / 2, rel=1e-12, abs=0.0)
+    assert xs.box.z1_mm == pytest.approx(max(zs) + (hi - lo) / 2, rel=1e-12, abs=0.0)
 
 
 def _needs_rust():

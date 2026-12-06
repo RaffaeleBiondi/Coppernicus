@@ -212,7 +212,7 @@ def test_gate_production_waveform_equals_the_direct_0_4b_circuit(solved, corner,
                             "the truth's [Package] paired by magnitude")
     stim = build_stimulus(sch.stimulus, ramp_0_100_s=file_ramp_t_r(model, corner))
     board = service.Session()._open_project(path)[3].board
-    stackup, settings = service._stackup(board, proj, path.name), service._settings(proj)
+    stackup, settings = service.project_stackup(board, proj, path.name), service.project_settings(proj)
     pct = proj.si.options.waveform_error_pct_of_swing
     inputs = B.channel_inputs(board, sch, stackup, settings=settings, cache=service.default_cache(),
                               window_mm=proj.si.options.window_mm, workers=1, t_r_s=t_r,
@@ -256,7 +256,7 @@ def test_gate_synthetic_driver_into_its_own_fixture_through_the_production_path(
     the die (module docstring)."""
     path = write_project(tmp_path, [io_channel()])
     proj = Project.load(path)
-    files = service._ibis_files(proj, ["io"], project_dir=path.parent)["io"]
+    files = service.ibis_files(proj, ["io"], project_dir=path.parent)["io"]
     end = service._ibis_end(files, f"U1.{PAD}", DRV12, corner, role="driver")
     driver = end.driver.element("U1", "pad", [(0.0, edge)])
     model = end.assembled.model
@@ -705,7 +705,7 @@ def test_export_checks_the_corner_before_the_library_and_the_extraction(tmp_path
     calls = []
     monkeypatch.setattr(LIB, "read_verified", lambda *a, **k: calls.append("read_verified"))
     monkeypatch.setattr(LIB, "resolve_project_models", lambda *a, **k: calls.append("resolve"))
-    monkeypatch.setattr(service, "_prepare", lambda *a, **k: calls.append("prepare"))
+    monkeypatch.setattr(service, "prepare_channel", lambda *a, **k: calls.append("prepare"))
     path = write_project(tmp_path, [io_channel(corners=corners)], [model_entry(sha="0" * 64)])
     with pytest.raises(ServiceError) as e:
         service.si_export_spice(path, "IO", tmp_path / "n.cir", corner=corner)

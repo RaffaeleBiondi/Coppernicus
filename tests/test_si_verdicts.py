@@ -982,7 +982,7 @@ def test_a_limit_or_threshold_that_could_not_judge_still_holds_the_verdict_back(
     """The other side of the I4 ruling: an entry WITH a limit or threshold that could not be judged stays
     held: a ringback limit on an edge that has not settled, and a receiver with no thresholds (Step D:
     threshold-less is exit 3; its threshold items are held, never informational: the channel's verdict,
-    ``signal_integrity._solve_channel``, is not judged whenever this list is not empty)."""
+    ``signal_integrity.solve_channel_doc``, is not judged whenever this list is not empty)."""
     from coppernicus.signal_integrity import solve_verdict
     th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
     unsettled = _pwl([(1.0e-9, 0.0), (1.2e-9, 3.3), (4.9e-9, 3.3), (5.0e-9, 2.9)])   # moves at the end

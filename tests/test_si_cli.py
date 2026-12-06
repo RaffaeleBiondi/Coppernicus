@@ -121,6 +121,8 @@ UNITLESS |= {"d_rel_situations", "d_rel_solves", "pieces_before_pruning", "piece
              "pieces_after_merging"}
 # Task sectmerge: the far hold's counts (per channel and in the stats)
 UNITLESS |= {"sections_held_far", "pieces_held_far"}
+# FX-E: the relevance distance in multiples of h (review M4), the d_rel and 2h failures (review M12)
+UNITLESS |= {"d_rel_over_h", "d_rel_failures", "coarse_failures"}
 
 
 def _unit_problems(doc, path="$"):
@@ -774,6 +776,32 @@ def test_estimate_counts_cuts_and_the_cache(tmp_path):
     assert again["cached_cuts"] == again["distinct_cuts"] and again["cuts_to_solve"] == 0
 
 
+def test_the_estimate_counts_the_relevance_and_range_solves_a_cold_run_makes(tmp_path):
+    """Step E review W I2: on a cold cache the estimate counts the D6 range solves (each cut carrying a
+    cited default, at both ends and its nominal, 2h) and the relevance-distance cuts the extraction then
+    makes (one segment, no merge candidate, no window growth: the counts are equal), and its total is their
+    sum with the cuts; quick and material_ranges reach it (M11)."""
+    path = _project(tmp_path, S.microstrip_board, [_channel()])
+    (est,) = service.si_extract_estimate(path)["channels"]
+    assert est["ranged_defaults_count"] >= 1 and est["range_solves_count"] >= 2
+    assert est["range_cached_count"] == 0
+    assert est["total_to_solve_count"] == (est["cuts_to_solve"] + est["relevance_to_solve_count"]
+                                           + est["range_solves_count"])
+    assert "material ranges" in est["text"]
+    doc = _extract(path)
+    (ch,) = doc["channels"]
+    solved = sum(r[end]["counts"].get("solves", 0) for r in ch["material_ranges"]
+                 for end in ("low_end", "high_end", "nominal_2h"))
+    assert solved == est["range_solves_count"]
+    (again,) = service.si_extract_estimate(path)["channels"]
+    assert again["range_solves_count"] == 0 and again["range_cached_count"] == est["range_solves_count"]
+    assert again["relevance_to_solve_count"] == 0
+    (bare,) = service.si_extract_estimate(path, material_ranges=False)["channels"]
+    assert bare["range_solves_count"] == 0 and "material ranges" not in bare["text"]
+    (quick,) = service.si_extract_estimate(path, quick=True)["channels"]
+    assert quick["cuts_to_solve"] == quick["distinct_cuts"]          # quick cuts are cached apart
+
+
 def test_said_hears_each_channel_cost_before_it_is_solved(tmp_path):
     heard = []
     _extract(_project(tmp_path, S.microstrip_board, [_channel()]), said=lambda name, e: heard.append(name))
@@ -798,14 +826,14 @@ def test_a_workers_count_given_is_one_when_frozen_and_at_most_the_cpus(monkeypat
     from coppernicus import bootstrap_triangle
     monkeypatch.setattr(os, "cpu_count", lambda: 10)
     monkeypatch.setattr(bootstrap_triangle, "frozen", lambda: False)
-    assert service._workers(4)[0] == 4 and service._workers(64)[0] == 10
+    assert service.resolve_workers(4)[0] == 4 and service.resolve_workers(64)[0] == 10
     monkeypatch.setattr(bootstrap_triangle, "frozen", lambda: True)
-    n, policy = service._workers(4)
+    n, policy = service.resolve_workers(4)
     assert n == 1 and "packaged app" in policy
     doc = _extract(_project(tmp_path, S.microstrip_board, [_channel()]), workers=4)
     assert doc["settings"]["workers"] == 1
     with pytest.raises(ServiceError) as e:
-        service._workers(0)
+        service.resolve_workers(0)
     assert e.value.code == "invalid_input"
 
 
@@ -1249,7 +1277,7 @@ def test_an_engine_error_in_one_channel_is_its_error_entry_and_the_others_run(tm
 
 
 def test_an_engine_error_in_one_channels_estimate_is_its_error_entry(tmp_path, monkeypatch):
-    _failing(monkeypatch, "B", "_estimate")
+    _failing(monkeypatch, "B", "extraction_estimate")
     path = _project(tmp_path, S.microstrip_board, [_channel(name="A"), _channel(name="B")])
     est = service.si_extract_estimate(path)
     a, b = est["channels"]
