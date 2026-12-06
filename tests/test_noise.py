@@ -374,6 +374,43 @@ def past():
 PAST = "held high it sits at 1.67 V, under its 1.7 V threshold"
 
 
+def test_kipis_own_victim_verdict_never_reaches_the_progress_lines():
+    """KiPI's progress line on each victim ends "(… % of its margin, PASS)" or "FAIL"
+    (kipi/noise/solver.py:317-320; "inf %" on a line past its threshold), and its warning on
+    such a line ends "no margin, so the victim fails" (kipi/noise/victims.py:155-159).
+    Coppernicus judges the victims itself: neither reaches --verbose, the app's log or the MCP
+    progress. Its exact strings first, then a light solve of two lines past their threshold."""
+    import re
+
+    from coppernicus.engine.noise import kipi_words, solve_aggressor
+    from coppernicus.engine.synthetic import coupled_noise_project
+    for ratio, ok in ((0.456, "PASS"), (math.inf, "FAIL"), (12.3, "FAIL")):   # solver.py's f-string
+        line = (f"Victim SIG: {0.6554 * 1e3:.4g} mV peak ({ratio * 100:.3g} % of its margin, {ok}); "
+                f"3 cross-section(s) solved")
+        assert kipi_words(line) == "Victim SIG: 655.4 mV peak; 3 cross-section(s) solved", line
+    side, level, threshold = "under", 1.67, 1.7                                # victims.py's f-string
+    warning = (f"Victim SIG: Driven high through {25.0:.4g} Ω it reaches only {level:.3g} V, {side} "
+               f"its {threshold:.3g} V threshold: no margin, so the victim fails")
+    assert kipi_words(warning) == ("Victim SIG: Driven high through 25 Ω it reaches only 1.67 V, under "
+                                   "its 1.7 V threshold: no margin left")
+    p = coupled_noise_project(qrr_nc=5.0, logic_v=2.5)
+    p.noise = NoiseOptions(board_model=False)          # light: the victims' own coupling only
+    p.victims = [Victim("SIG_LOOP", name="preset", preset="parallel", driver_ref="U5", driver_pins=["1"],
+                        receiver_ref="U6", receiver_pins=["1"], logic_v=2.5),
+                 Victim("SIG_SW", name="entered", preset="custom", driver_ohm=25.0, receiver_ohm=1e6,
+                        receiver_pf=3.0, termination_ohm=50.0, driver_ref="U3", driver_pins=["1"],
+                        receiver_ref="U4", receiver_pins=["1"], logic_v=2.5)]
+    lines = []
+    solve_aggressor(_board(), p, "U1", progress=lines.append)
+    peaks = [line for line in lines if line.startswith("Victim ") and " mV peak" in line]
+    assert len(peaks) == 2                             # KiPI's line on each victim came through
+    assert sum(line.endswith("threshold: no margin left") for line in lines) == 2   # its warning too
+    for line in lines:
+        assert "of its margin" not in line and "so the victim fails" not in line, line
+        assert not re.search(r"\binf\b", line, re.IGNORECASE), line
+    assert not [line for line in peaks if "PASS" in line or "FAIL" in line]
+
+
 def test_a_line_already_past_its_threshold_fails_when_entered_and_is_not_judged_on_a_preset(past):
     """KiPI 1.0.2's margins are signed (#261): a held state already past its threshold has a
     margin under zero. The owner's decision (2026-11-30): with the terminations the user

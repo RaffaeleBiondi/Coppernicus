@@ -183,8 +183,10 @@ class _BoardEntry:
         except OSError:
             return True
 
-    def warnings(self) -> List[str]:
-        out = list(self.board.warnings)
+    def warnings(self, thickness: Optional[Mapping[str, float]] = None) -> List[str]:
+        """The board's warnings (for a solve at the ``copper_thickness_mm`` setting
+        ``thickness``: :meth:`Board.warnings_at`), and one when its file changed since."""
+        out = self.board.warnings_at(dict(thickness)) if thickness else list(self.board.warnings)
         if self.stale():
             out.append(f"The board file {self.path.name} changed on disk (or is gone) since it "
                        "was opened; call open_board again to analyse the current file.")
@@ -735,7 +737,7 @@ class Session:
                                  layer_thickness, top=max(1, int(top)),
                                  pin_numbers=lambda pid: board.pad(pid).number,
                                  estimated=[t.name for t in res.loads[len(rail.loads):]])
-        own = entry.warnings()            # the board's (also first in the result's), and a stale file
+        own = entry.warnings(thickness)   # the board's (also first in the result's), and a stale file
         summary["warnings"] = own + [w for w in summary["warnings"] if w not in own]
         summary["mesher"] = meshing.describe(mesher, fallback)
         summary["settings"]["mesher"] = mesher        # what meshed it, a fallback's too
@@ -811,7 +813,10 @@ class Session:
                     continue
                 nets = tied_nets(board, rail.net)[0] if rail.follow_net_ties else [rail.net]
                 n_layers += len({lid for n in nets for lid in board.net_layers(n)})
-            on_board(board_info, len(selected), n_layers)
+            # Its warnings as every rail here is solved: with the project's copper_thickness_mm,
+            # a thin ODB++ layer's line says the thickness used (the CLI prints them once, here).
+            on_board({**board_info, "warnings": entry.warnings(project.settings.copper_thickness_mm)},
+                     len(selected), n_layers)
         out_rails, verdicts = [], []
         for i, rail in enumerate(selected, start=1):
             if progress is not None:
@@ -897,7 +902,8 @@ class Session:
             # spots above the current-density default, over the rails: never part of the verdict
             "attention": sum(r.get("attention", 0) for r in out_rails),
             "mesher": meshing.describe(mesher_name, fallback),
-            "assumptions": [], "warnings": entry.warnings() + [w for w in [fallback] if w],
+            "assumptions": [], "warnings": (entry.warnings(project.settings.copper_thickness_mm)
+                                            + [w for w in [fallback] if w]),
         })
 
     def _with_mesher(self, project: Project, explicit: Optional[str]) -> Tuple[Project, str, Optional[str]]:

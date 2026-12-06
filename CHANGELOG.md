@@ -16,9 +16,12 @@ results against your own judgement.
   is not a routed board: no solve on a routed EasyEDA Pro board has been tried. That is why the
   first board warning says they are experimental: check the stackup, nets and parts.
 - **A warning for an ODB++ copper layer thinner than about 9 µm.** KiPI 1.0.2 reads an ODB++
-  copper weight above 5 as micrometres, as EasyEDA Pro writes it, so a heavy layer of 6 oz or
-  more written in ounces comes in that many µm thick. The warning names the layer; the
-  project file's `copper_thickness_mm` sets it.
+  copper weight above 5 as micrometres, as EasyEDA Pro writes it, so a heavy layer of 6 or 8 oz
+  written in ounces comes in 6 or 8 µm thick: the warning names such a layer, and the project
+  file's `copper_thickness_mm` sets it. A limit: a layer of 9 oz or more written in ounces
+  comes in at 9 µm or more, and this warning does not catch it. With `copper_thickness_mm`
+  set for a warned layer, the warning stays (it says what the file gives) and one more line
+  says the setting is in effect and the thickness solved.
 
 ### Changed
 
@@ -37,7 +40,10 @@ results against your own judgement.
   stand-ins; on a preset, whose terminations may not be the line's, it stays **not judged**
   (exit 3) with the reason. On KiPI's JESD8 table this is the `parallel` preset at 2.5 V and
   5 V. No output gives a negative or infinite ratio or percentage for it: its margin reads "none
-  left: past its threshold" (`margin_mv` in the JSON keeps its sign, `ratio` is null).
+  left: past its threshold" (`margin_mv` in the JSON keeps its sign, `ratio` is null). Having
+  no ratio, such a line would rank last on the app's Worst victim card, under every line with
+  some margin left; it now ranks first, as worse than any share of a margin. The other lines
+  keep their order (the largest share of its margin first).
 - **Coupled noise: an undriven (`hiz`) victim on a JESD8 `logic_v` is judged.** KiPI 1.0.2 takes
   it at the family's VOH and VOL, where its last driver left it (0.4 V margin at 3.3 V). Before,
   it sat at 1.65 V held high, under VIH, and was not judged
@@ -45,15 +51,19 @@ results against your own judgement.
 - **PDN impedance along narrow copper is lower.** KiPI 1.0.2 gives copper narrower than about
   2.3 times its distance to the wider copper it faces (a trace over a plane) a microstrip's
   lower inductance. On a test trace 0.2 mm wide, 0.2 mm over its plane, |Z| is 17 to 27 % lower
-  between 1 and 100 MHz; planes and wider copper are unchanged. The AC model's assumption line
-  says so ([ac-impedance.md](docs/ac-impedance.md)).
+  between 1 and 100 MHz. KiPI measures the width locally, so this also reaches the narrow parts
+  of a plane: a neck narrower than about 2.3 times its gap to the facing plane, or the webs
+  between antipads (in a BGA field, for example). Wide planes and wider copper are unchanged.
+  The AC model's assumption line says so ([ac-impedance.md](docs/ac-impedance.md)). The noise
+  board model is the same AC model, so the ripple and the shared-ground coupling of
+  `coppernicus noise`, and the ripple in the tolerance stack-up, can move too on such copper.
 - **Glued prepreg names read as prepreg in the board temperature.** A laminate named `PP2116`,
   `PP7628` or `1080RC65` is now taken as FR4 prepreg (0.6 / 0.25 W/m·K), not as an unrecognized
   FR4 core (0.8 / 0.3); the assumptions name every laminate and what it was taken as.
 - **Every result says the board's warnings.** What reading the board said (an experimental
   format, a thin ODB++ layer, joined zone fills, KiPI's reading notes) now comes first, once, in
   the warnings of the power-tree, AC, noise and tolerance results too, in their JSON, the CLI
-  text, the HTML page and the app; before, only the rail results' JSON and text carried it (now
+  text (`solve`, `ac` and `noise` say them once, at the top), the HTML page and the app; before, only the rail results' JSON and text carried it (now
   their HTML page and the app's notes too). The power tree's page now lists the tree's own
   warnings. No example's JSON changes: only the `fields` example has board warnings, and its
   rail results already carried them
