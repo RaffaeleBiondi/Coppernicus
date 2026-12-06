@@ -750,7 +750,10 @@ the user enters: [Ripple and coupled noise](noise.md); every key:
   `logic_v`. A victim without one is ranked (`passed: null`, no entry). A KiPI default
   standing in for a value the user did not give (Coss, Qrr, a capacitor without a model,
   guessed ends, a coupling left out: listed in `stand_ins`) makes the victim **not judged,
-  never a pass**, whatever its peak; so does a `logic_v` off KiPI's table. Report each
+  never a pass**, whatever its peak; so does a `logic_v` off KiPI's table. A line already past
+  its threshold when idle (negative `margin_mv`, `ratio: null`) is the exception: with the
+  terminations entered (`custom`) it **fails** whatever the stand-ins, and on a preset it is
+  not judged, with the reason. Report each
   `not_judged` reason and what the user can enter to remove it. **The ripple and the radiated
   estimate are never judged**: give their numbers, never a pass or fail. Never invent a margin.
 - **Cost first.** It is heavy: minutes and gigabytes on a large board. Each aggressor is

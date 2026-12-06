@@ -1,6 +1,6 @@
 ---
 name: analyzing-pdn-with-coppernicus
-description: Use when asked whether a PCB power rail "is OK" or "holds", about IR drop / voltage drop at a chip, current density, current crowding, via current, copper heating, PDN impedance, DC-DC ripple or switching noise coupled into a signal net, a chip's supply tolerance stack-up, or a what-if on copper thickness, via plating or temperature, for a KiCad (.kicad_pcb), ODB++ or HyperLynx board, and the Coppernicus MCP tools (open_board, solve_rail, render_map, cut_current…) or the `coppernicus` CLI are available.
+description: Use when asked whether a PCB power rail "is OK" or "holds", about IR drop / voltage drop at a chip, current density, current crowding, via current, copper heating, PDN impedance, DC-DC ripple or switching noise coupled into a signal net, a chip's supply tolerance stack-up, or a what-if on copper thickness, via plating or temperature, for a KiCad (.kicad_pcb), ODB++, HyperLynx or EasyEDA Pro (.epro2, experimental) board, and the Coppernicus MCP tools (open_board, solve_rail, render_map, cut_current…) or the `coppernicus` CLI are available.
 ---
 
 # Analyzing a PDN with Coppernicus
@@ -112,7 +112,11 @@ and why, and ask for what is missing.
      user set (`noise_margin_v`, a preset's own, or the JESD8 levels of an entered `logic_v`);
      never invent a margin or pass one the user did not give. A victim with `stand_ins` (KiPI
      defaults for Coss, Qrr, a capacitor model, guessed ends, a coupling left out) is **not
-     judged**, never a pass: name each reason and what to enter. The ripple and the radiated
+     judged**, never a pass: name each reason and what to enter. One exception: a line already
+     past its threshold when idle has no margin left (`margin_mv` negative, `ratio: null`):
+     with the terminations the user entered (`custom`) it **fails** whatever the stand-ins; on
+     a preset it is not judged (the preset's terminations may not be the line's). Report its
+     margin as none left, never as a percentage. The ripple and the radiated
      estimate are never judged: report the numbers only. Point the user to `png_files` (the
      waveforms, then the H and E field maps), or `coppernicus noise PROJECT --html` for one page.
    - Tolerance stack-up: `solve_tolerance(project_path)` answers "does this chip's supply stay
