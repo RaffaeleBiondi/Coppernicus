@@ -755,6 +755,7 @@ def test_text_report_names_the_route_the_accuracy_and_the_verdict(tmp_path, caps
     path = _project(tmp_path, S.series_r_board, [_channel(series=R1_33, z0=Z0_OK)])
     code, out = _cli(["si", "extract", str(path), "--workers", "1", "--out", str(tmp_path / "o")], capsys)
     assert code == 0
+    assert "\nSI extraction: the channels' line constants" in "\n" + out and "0.6 M" not in out
     assert "U1.1 → U2.1" in out and "R1" in out and "within the 0.5 % target" in out
     assert "Verdict: pass" in out and "Z0 limits 45..55 Ω" in out and "[within; Z0 pass]" in out
     bare = _project(tmp_path, S.series_r_board, [_channel(series=R1_33)], name="bare")
@@ -1102,6 +1103,7 @@ def test_si_solve_text_report_and_errors(tmp_path, capsys, si_row):
     path = _project(tmp_path, S.microstrip_board, [_solve_channel(limits={"delay_max_s": 50e-12})])
     rc, out = _cli(["si", "solve", str(path), "--out", str(tmp_path / "out")], capsys)
     assert rc == 1 and "Channel LINE: FAIL" in out and "timestep error" in out and "Summary:" in out
+    assert "\nSI solve: each channel's transient" in "\n" + out and "0.6 M" not in out
     rc, out = _cli(["si", "solve", str(tmp_path / "missing.coppernicus.yml"), "--json"], capsys)
     assert rc == 2 and json.loads(out)["error"]["code"] == "file_not_found"
     broken = tmp_path / "broken.coppernicus.yml"
