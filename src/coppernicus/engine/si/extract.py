@@ -184,8 +184,10 @@ from coppernicus.engine.solve import Cancelled
 #: si-extract-4 (Task sectmerge): the line's Z, delay, εeff and estimate are line-scoped
 #: (:data:`_LINE_SCOPED`), the stored extraction gains ``matrix_estimate_pct`` /
 #: ``matrix_estimate_reliable``, and a cut the mesher refuses is solved once more on the 1 nm grid; new
-#: entry kinds "d_rel" and "2h".
-EXTRACTOR_VERSION = "si-extract-4"
+#: entry kinds "d_rel" and "2h". si-extract-5 (fix wave FX-E): a line-scoped cut's warnings are the line's
+#: own (the matrices' estimate said as information), its assumptions state the line-scoped rule, the weak-
+#: reference wording, a quick cut keeps its 4h solve's warnings.
+EXTRACTOR_VERSION = "si-extract-5"
 #: The near-end coupling below which copper beyond the window is negligible (spec A9).
 DEFAULT_KB_LIMIT = 1e-3
 #: The window grows by doubling up to this factor × its default (the cap: no wider window is walked).
@@ -343,6 +345,15 @@ DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING = 1.0
 RAMP_FRACTIONS = {"20-80": 0.6, "10-90": 0.8, "0-100": 1.0}
 _CACHE_DIR_NAME = re.compile(r"[0-9a-f]{2}")
 _CACHE_FILE_NAME = re.compile(r"[0-9a-f]{64}\.json")
+
+#: The line-scoped rule (Task sectmerge (b), :data:`_LINE_SCOPED`), stated with every cut it applies to.
+LINE_SCOPED_TEXT = (
+    "line-scoped estimate (Task sectmerge): the line's Z = √(L00/C00), delay √(L00·C00) and εeff, and the "
+    "estimate judged against the target, come from the line's own extrapolation: C[0,0], 1/(C0⁻¹)[0,0] (its "
+    "vacuum capacitance with the other conductors uncharged: L[0,0] = μ0ε0 over it) and C0[0,0], each by "
+    "Richardson with its own measured order, and the box check on the same scalars; the matrices (every "
+    "conductor: the couplings Kb and the coupled model) keep their own extrapolation, one order per matrix, "
+    "and their estimate is information (matrix_estimate_pct), not judged; one conductor: the same numbers")
 
 ASSUMPTIONS = (
     "line constants per section from its 2-D cut (quasi-TEM, Task 0.3a), extrapolated over 3 mesh levels "
@@ -1087,7 +1098,13 @@ def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExt
     for name in built.held + tuple(n for n in refs if n.startswith(f"reference:{FAR_PREFIX}")):
         j = refs.index(name)
         kb.append((name, 0.25 * (to_ref[0, j] / c_fin + to_ref0[0, j] / c0_fin)))
-    warnings = list(built.warnings) + list(ex.warnings)
+    if line is None:
+        warnings = list(built.warnings) + list(ex.warnings)
+    else:                               # the judged estimate is the line's: its own warnings (review I1)
+        matrix = set(ex.matrix_warnings)
+        warnings = list(built.warnings) + [w for w in ex.warnings if w not in matrix] + list(line.warnings)
+        if matrix:
+            warnings.append(_matrix_info(ex))
     if retried is not None:
         warnings.append(f"{SNAPPED_TEXT} ({retried}): solved on the second try, a shift below half a "
                         "nanometre")
@@ -1124,9 +1141,21 @@ def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExt
         box_mm=(built.section.box.x0_mm, built.section.box.x1_mm, built.section.box.z0_mm,
                 built.section.box.z1_mm),
         mesh_nodes=tuple(int(r.mesh.nodes) for r in ex.levels), solve_s=time.perf_counter() - t0,
-        assumptions=ASSUMPTIONS + built.assumptions + tuple(ex.assumptions), warnings=tuple(warnings),
+        assumptions=ASSUMPTIONS + built.assumptions + tuple(ex.assumptions)
+        + ((LINE_SCOPED_TEXT,) if line is not None else ()), warnings=tuple(warnings),
         skin=skin, skin_reason=skin_reason)
     return result, store
+
+
+def _matrix_info(ex) -> str:
+    """The matrices' own estimate as information (Step F review I1: the line's own is the one judged): its
+    value, whether reliable, and its own order and weak-reference notes (never "not within the target")."""
+    notes = [w for w in ex.matrix_warnings
+             if not w.startswith(("no reliable error estimate", "estimated error"))]
+    return (f"matrix estimate (information, not judged: the line's own estimate is the one judged, see the "
+            f"assumptions): {ex.error_estimate_pct:.3g} % over every mode of the cut's {len(ex.names)} "
+            f"conductors, {'reliable' if ex.estimate_reliable else 'not reliable'}"
+            + ("".join(f"; matrix {w}" for w in notes)))
 
 
 def _quick_result(cut: Cut, settings: ExtractorSettings, key: str) -> CutExtraction:
@@ -1177,7 +1206,7 @@ def _quick_result(cut: Cut, settings: ExtractorSettings, key: str) -> CutExtract
     for name in built.held + tuple(n for n in refs if n.startswith(f"reference:{FAR_PREFIX}")):
         j = refs.index(name)
         kb.append((name, 0.25 * (to_ref[0, j] / c[0, 0] + to_ref0[0, j] / c0[0, 0])))
-    warnings = list(built.warnings) + list(r.warnings)
+    warnings = list(built.warnings) + list(dict.fromkeys(list(r4.warnings) + list(r.warnings)))
     if retried is not None:
         warnings.append(f"{SNAPPED_TEXT} ({retried}): solved on the second try, a shift below half a "
                         "nanometre")

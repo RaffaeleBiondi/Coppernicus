@@ -965,16 +965,24 @@ def _f(x) -> Optional[float]:
 
 
 def _segment(s, settings: ExtractorSettings) -> SiSegment:
+    """The engine's LineSegment as the document's SiSegment: C and L per metre the line's own, consistent
+    with its Z and delay (C = delay / Z, L = delay · Z: review M10), the matrices' C[0,0], L[0,0] and their
+    estimate as information."""
     e = s.extraction
     z = None if e is None else _f(e.z_line_ohm)
+    d = None if z is None else _f(e.delay_s_per_m)
     limit = settings.variation_share * settings.control.target_error_pct
     return SiSegment(
         index=s.index, start_mm=float(s.start_mm), end_mm=float(s.end_mm), layer=s.layer,
         width_mm=float(s.width_mm), uniform=bool(s.uniform), depth=int(s.depth), z_ohm=z,
         delay_s_per_m=None if e is None else _f(e.delay_s_per_m),
         eps_eff=None if e is None else _f(e.eps_eff_line),
-        c_f_per_m=None if z is None else _f(e.c_f_per_m[0][0]),
-        l_h_per_m=None if z is None else _f(e.l_h_per_m[0][0]),
+        c_f_per_m=None if z is None or d is None else d / z,
+        l_h_per_m=None if z is None or d is None else d * z,
+        matrix_estimate_pct=None if e is None else _f(e.matrix_estimate_pct),
+        matrix_estimate_reliable=None if e is None else e.matrix_estimate_reliable,
+        matrix_c_f_per_m=None if z is None else _f(e.c_f_per_m[0][0]),
+        matrix_l_h_per_m=None if z is None else _f(e.l_h_per_m[0][0]),
         estimate_pct=_f(s.estimate_pct), estimate_reliable=bool(s.estimate_reliable), error_text=s.error_text,
         variation_pct=_f(s.variation_pct), within_target=bool(s.within_target),
         at_subdivision_limit=(not s.uniform and s.variation_pct is not None and s.variation_pct > limit),

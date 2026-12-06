@@ -298,7 +298,9 @@ class LineExtrapolation:
     matrix rules on the first two scalars (εeff is not judged): the
     discretisation part (correction, or the level floor when the order is not trusted), the box ×2 change
     and its tail (the second doubling when the extraction made one), reliable on the same conditions.
-    One signal conductor: the same numbers as the matrices'."""
+    One signal conductor: the same numbers as the matrices'. ``warnings``: the line's own (its orders, a weak
+    reference by its own box changes, no reliable estimate, an estimate above the target), each prefixed
+    "line"."""
     z_ohm: float
     delay_s_per_m: float
     eps_eff: float
@@ -310,6 +312,7 @@ class LineExtrapolation:
     error_estimate_pct: float
     estimate_reliable: bool
     weak_reference: bool
+    warnings: Tuple[str, ...] = ()
 
 
 def _line_scalars(c: np.ndarray, c0: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -323,21 +326,34 @@ def _line_scalars(c: np.ndarray, c0: np.ndarray) -> Tuple[np.ndarray, np.ndarray
 
 
 def _line_box(base: CrossSectionResult, box_res: CrossSectionResult,
-              box_res_2: Optional[CrossSectionResult]) -> Tuple[float, float, bool]:
-    """The line's box ×2 change ½(δc + δc0) and its truncation (and whether weak), by the matrix rules."""
+              box_res_2: Optional[CrossSectionResult]) -> Tuple[float, float, bool, Optional[float],
+                                                                 Optional[float]]:
+    """The line's box ×2 change ½(δc + δc0), its truncation, whether weak (by the matrix rules), and the
+    second doubling's change and decay ratio (None: no second doubling)."""
     a1, b1 = _line_scalars(base.c_f_per_m, base.c0_f_per_m)
     a2, b2 = _line_scalars(box_res.c_f_per_m, box_res.c0_f_per_m)
     delta = 50.0 * (_relative_change(a2 - a1, a1, "C") + _relative_change(b2 - b1, b1, "C0"))
     if box_res_2 is None:
-        return delta, delta / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY), False
+        return delta, delta / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY), False, None, None
     a3, b3 = _line_scalars(box_res_2.c_f_per_m, box_res_2.c0_f_per_m)
     delta_2 = 50.0 * (_relative_change(a3 - a2, a2, "C") + _relative_change(b3 - b2, b2, "C0"))
     ratio = delta_2 / delta if delta > 0.0 else math.inf
     resolved = delta + delta_2 > TRUNCATION_RESOLVED_PCT
     weak = resolved and ratio >= WEAK_REFERENCE_DECAY_RATIO
     if not resolved:
-        return delta, delta + delta_2 / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY), False
-    return delta, delta + (delta_2 if weak else delta_2 / (1.0 - ratio)), weak
+        return delta, delta + delta_2 / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY), False, delta_2, ratio
+    return delta, delta + (delta_2 if weak else delta_2 / (1.0 - ratio)), weak, delta_2, ratio
+
+
+def _weak_text(ratio: float, delta: float, delta_2: float, trunc: float, who: str = "") -> str:
+    """The weak-reference warning: the box changes do not decay (ratio ≥ 1, they grow) or not fast enough
+    (½ ≤ ratio < 1), with the ratio (Step E fix W's wording of ``loss._truncation_pct``)."""
+    how = "" if ratio >= 1.0 else " fast enough"
+    return (f"{who}weak reference: the box changes do not decay{how} (ratio δ2/δ1 = {ratio:.3g} per box "
+            f"doubling, at least {WEAK_REFERENCE_DECAY_RATIO:g} is weak; {delta:.3g} %, then "
+            f"{delta_2:.3g} %): the impedance depends on copper outside the window (the reference does not "
+            f"hold the return field); no reliable error estimate (the truncation {trunc:.3g} % is the "
+            "measured change only, a lower bound)")
 
 
 @dataclass(frozen=True, eq=False)
@@ -355,7 +371,11 @@ class Extraction:
     then not a bound (see the module docstring), said in ``warnings``;
     ``within_target``: reliable AND estimate ≤ ``target_error_pct``. ``levels``: the solves, coarsest
     first; ``box_check`` / ``box_check_2``: the enlarged-box solves (box ×2 and ×4, on the 2h level's
-    mesh; the second None when not done)."""
+    mesh; the second None when not done). ``line``: the first signal conductor's own extrapolation
+    (:class:`LineExtrapolation`, None for a conductor with no reference). ``matrix_warnings``: those of
+    ``warnings`` that describe the matrices' own estimate (their orders, a weak reference by the matrices'
+    box changes, no reliable estimate, above the target): a caller that judges the line's own estimate
+    instead reports them as information (``engine.si.extract``)."""
     names: Tuple[str, ...]
     nets: Tuple[Optional[str], ...]
     c_f_per_m: np.ndarray
@@ -383,6 +403,7 @@ class Extraction:
     assumptions: Tuple[str, ...]
     warnings: Tuple[str, ...]
     line: Optional[LineExtrapolation] = None
+    matrix_warnings: Tuple[str, ...] = ()
 
 
 # ---- Richardson -------------------------------------------------------------------------------------------
@@ -702,6 +723,18 @@ def _frozen(a: np.ndarray) -> np.ndarray:
     return a
 
 
+def _unreliable_text(estimate: float, who: str = "") -> str:
+    return (f"{who}no reliable error estimate: the {estimate:.3g} % shown is not a bound (it may be far "
+            "above or below the true error; see the warnings above); not within the target")
+
+
+def _over_target_text(estimate: float, target: float, disc: float, trunc: float, who: str = "") -> str:
+    cause = ("the domain truncation dominates: enlarge the box" if trunc >= disc else
+             "the discretisation dominates: refine the mesh (a smaller h_near_mm)")
+    return (f"{who}estimated error {estimate:.3g} % exceeds the target {target:g} % (discretisation "
+            f"{disc:.3g} %, domain truncation {trunc:.3g} %): {cause}")
+
+
 def _unique(items) -> List[str]:
     out: List[str] = []
     for s in items:
@@ -789,7 +822,9 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
 
     solves = (*levels, box_res) + ((box_res_2,) if box_res_2 is not None else ())
     warnings = _unique(w for r in solves for w in r.warnings)
-    warnings += [f"C: {w}" for w in c_info.warnings] + [f"C0: {w}" for w in c0_info.warnings]
+    orders = [f"C: {w}" for w in c_info.warnings] + [f"C0: {w}" for w in c0_info.warnings]
+    warnings += orders
+    matrix_warnings = list(orders)
     if barely:
         n = len(levels)
         warnings.append(f"mesh levels {n - 1} and {n} (coarsest first): the mesh where the field is barely "
@@ -810,21 +845,15 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
                             f"{100 * sh:.3g} % of the return charge, more than all the reference conductors "
                             f"together; enlarging the box ×{BOX_FACTOR:g} changes its C by {100 * d:.3g} %): "
                             "no Z0; give the section its reference copper")
+    judged = []
     if weak:
-        warnings.append(f"weak reference: the box changes decay by only {second['decay_ratio']:.3g} per "
-                        f"doubling ({box_delta:.3g} %, then {second['delta_2_pct']:.3g} %), slower than "
-                        "R^-1: "
-                        "the impedance depends on copper outside the window (the reference does not hold the "
-                        f"return field); no reliable error estimate (the truncation {trunc:.3g} % is the "
-                        "measured change only, a lower bound)")
+        judged.append(_weak_text(second["decay_ratio"], box_delta, second["delta_2_pct"], trunc))
     if not reliable:
-        warnings.append(f"no reliable error estimate: the {estimate:.3g} % shown is not a bound (it may be "
-                        "far above or below the true error; see the warnings above); not within the target")
+        judged.append(_unreliable_text(estimate))
     if estimate > target:
-        cause = ("the domain truncation dominates: enlarge the box" if trunc >= disc else
-                 "the discretisation dominates: refine the mesh (a smaller h_near_mm)")
-        warnings.append(f"estimated error {estimate:.3g} % exceeds the target {target:g} % (discretisation "
-                        f"{disc:.3g} %, domain truncation {trunc:.3g} %): {cause}")
+        judged.append(_over_target_text(estimate, target, disc, trunc))
+    warnings += judged
+    matrix_warnings += judged
 
     def order_note(what, e):
         if e.order_source == ORDER_DECLARED:
@@ -910,14 +939,24 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
         if barely:
             a_info, b_info = replace(a_info, reliable=False), replace(b_info, reliable=False)
         l_disc = discretisation_error_pct(a_info, b_info)
-        l_delta, l_trunc, l_weak = _line_box(base, box_res, box_res_2)
+        l_delta, l_trunc, l_weak, l_delta_2, l_ratio = _line_box(base, box_res, box_res_2)
         l_ell = mu_0 * epsilon_0 * np.linalg.inv(b_ext)
+        l_est = l_disc + l_trunc
+        l_reliable = a_info.reliable and b_info.reliable and not l_weak and not no_ref
+        l_warn = [f"line C[0,0]: {w}" for w in a_info.warnings]
+        l_warn += [f"line 1/(C0⁻¹)[0,0]: {w}" for w in b_info.warnings]
+        if l_weak:
+            l_warn.append(_weak_text(l_ratio, l_delta, l_delta_2, l_trunc, "line: "))  # type: ignore[arg-type]
+        if not l_reliable:
+            l_warn.append(_unreliable_text(l_est, "line: "))
+        if l_est > target:
+            l_warn.append(_over_target_text(l_est, target, l_disc, l_trunc, "line: "))
         line = LineExtrapolation(
             z_ohm=math.sqrt(l_ell[0, 0] / a_ext[0, 0]), delay_s_per_m=math.sqrt(l_ell[0, 0] * a_ext[0, 0]),
             eps_eff=float(a_ext[0, 0] / d_ext[0, 0]), c_extrapolation=a_info, c0_extrapolation=b_info,
             discretisation_error_pct=l_disc, truncation_error_pct=l_trunc, box_delta_pct=l_delta,
-            error_estimate_pct=l_disc + l_trunc, estimate_reliable=a_info.reliable and b_info.reliable
-            and not l_weak and not no_ref, weak_reference=l_weak)
+            error_estimate_pct=l_est, estimate_reliable=l_reliable, weak_reference=l_weak,
+            warnings=tuple(l_warn))
     t_end = time.perf_counter()
     return Extraction(
         names=names, nets=finest.nets,
@@ -929,4 +968,5 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
         c_extrapolation=c_info, c0_extrapolation=c0_info, domain=domain, no_reference=no_ref,
         levels=levels, box_check=box_res, box_check_2=box_res_2,
         timing_s={"levels_s": t_levels - t0, "box_check_s": t_box - t_box0, "total_s": t_end - t0},
-        assumptions=tuple(assumptions), warnings=tuple(warnings), line=line)
+        assumptions=tuple(assumptions), warnings=tuple(warnings), line=line,
+        matrix_warnings=tuple(matrix_warnings))

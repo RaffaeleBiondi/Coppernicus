@@ -463,6 +463,9 @@ def _segment_doc(seg: SiSegment, ch: SiChannelResult) -> Dict[str, Any]:
         "next_kb": _f(seg.next_kb), "kb": {k: _f(v) for k, v in seg.kb.items()},
         "no_reference": seg.no_reference, "weak_reference": seg.weak_reference,
         "from_cache": seg.from_cache, "blocking": list(seg.blocking),
+        # information, not judged (FX-E: Step F review I1, M10)
+        "matrix_estimate_pct": _f(seg.matrix_estimate_pct),
+        "matrix_estimate_reliable": seg.matrix_estimate_reliable, "matrix_c_f_per_m": _f(seg.matrix_c_f_per_m), "matrix_l_h_per_m": _f(seg.matrix_l_h_per_m),
     }
 
 

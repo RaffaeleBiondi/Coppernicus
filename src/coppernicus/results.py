@@ -949,6 +949,14 @@ class SiSegment:
     blocking: List[str] = field(default_factory=list)
     electrically_short: bool = False
     reflection_bound_pct_of_swing: Optional[float] = None
+    # Information, not judged (Step F review I1, M10): the matrices' own estimate (every conductor's modes;
+    # the judged estimate above is the line's own) and their C[0,0], L[0,0] (c_f_per_m and l_h_per_m are
+    # the line's own, consistent with z_ohm and delay_s_per_m: C = delay / Z, L = delay · Z). None: one
+    # conductor's cut solved before the line-scoped rule, or no reference.
+    matrix_estimate_pct: Optional[float] = None
+    matrix_estimate_reliable: Optional[bool] = None
+    matrix_c_f_per_m: Optional[float] = None
+    matrix_l_h_per_m: Optional[float] = None
 
     @property
     def length_mm(self) -> float:

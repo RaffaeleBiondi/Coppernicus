@@ -524,6 +524,39 @@ def test_the_cut_extraction_takes_the_line_scoped_values_and_keeps_the_matrix_es
         assert back.matrix_estimate_pct == on.matrix_estimate_pct
 
 
+def test_a_line_scoped_cut_states_its_own_estimate_and_the_matrices_as_information(tmp_path):
+    """Step F review I1: the review's cut (the synthetic microstrip with a neighbour 0.9 mm from the
+    window's edge: the line's estimate reliable and within the target, the matrices' not reliable) warns
+    with the line's own texts only; the matrices' estimate is one information line, never "not within the
+    target"; the line-scoped rule is an assumption. M10: the document's C and L are the line's own (C =
+    delay / Z, L = delay · Z, so √(L/C) is its Z to rounding), the matrices' as information."""
+    from coppernicus.service.si import _segment
+    ch = _channel(syn.microstrip_board(), X.ExtractionCache(tmp_path / "c"))
+    cut = ch.segments[0].cut
+    s = cut.signal
+    hi = cut.window_mm[1]
+    nb = CutCopper("neighbour", "N", s.layer, hi - 1.1, hi - 0.9, s.z0_mm, s.z1_mm)
+    c = Cut(s, cut.copper + (nb,), cut.dielectrics, cut.window_mm, cut.masks)
+    e, _ = X._cut_result(c, X.ExtractorSettings(), X.cache_key(c))
+    assert e.estimate_reliable and e.within_target
+    assert e.matrix_estimate_pct is not None and not (e.matrix_estimate_reliable
+                                                      and e.matrix_estimate_pct <= e.target_error_pct)
+    assert not any("not within the target" in w for w in e.warnings), e.warnings
+    assert not any(w.startswith(("weak reference", "estimated error", "no reliable", "C: ", "C0: "))
+                   for w in e.warnings), e.warnings
+    info = [w for w in e.warnings if w.startswith("matrix estimate (information, not judged")]
+    assert len(info) == 1 and f"{e.matrix_estimate_pct:.3g} %" in info[0]
+    assert X.LINE_SCOPED_TEXT in e.assumptions
+    seg = next(x for x in _channel(syn.neighbour_board(), X.ExtractionCache(tmp_path / "n"),
+                                   window_mm=0.7).segments if len(x.extraction.names) > 1)
+    doc = _segment(seg, X.ExtractorSettings())
+    assert doc.c_f_per_m == doc.delay_s_per_m / doc.z_ohm and doc.l_h_per_m == doc.delay_s_per_m * doc.z_ohm
+    # √(L/C) = Z to a few rounding steps (1e-12 relative: the floats of d/z and d·z)
+    assert math.sqrt(doc.l_h_per_m / doc.c_f_per_m) == pytest.approx(doc.z_ohm, rel=1e-12, abs=0.0)
+    assert doc.matrix_c_f_per_m == float(seg.extraction.c_f_per_m[0][0])
+    assert doc.matrix_estimate_pct == seg.extraction.matrix_estimate_pct is not None
+
+
 # ---- the merge tolerance option -------------------------------------------------------------------------
 
 
