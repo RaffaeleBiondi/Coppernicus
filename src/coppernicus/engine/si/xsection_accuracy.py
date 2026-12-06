@@ -90,13 +90,18 @@ Method.
   there the dipole tail applies, δ1 + δ2 + δ2·¼/(1 − ¼) = δ1 + 4/3·δ2, and ``decay_resolved`` is False.
 - Estimate: error_estimate_pct = discretisation + truncation; above the target (option, default
   0.5 %, spec A3), or not reliable, the result carries a warning and is not "within target".
-  Validated (:data:`VALIDATED_ESTIMATE_FACTOR`, Task 0.3b round 3): over 982 coarse extractions of 9
-  LordOfTheOhms cuts (the 7 rectangles and 2 unmasked trapezoids; h_near 0.004-0.04 mm, grading 0.1-0.8,
-  h_far default / 0.05 / 0.02 mm; truth: each cut re-extracted at h_near 0.0003 mm, grading 0.03), the 416
-  reliable estimates were ≥ 0.648 × the true error. "within_target" compares that estimate with the
-  target, so the true error of a reliable result has been up to 1/0.648 ≈ 1.54 × its estimate (the two
-  worst: field-edge ratios 0.69, just under the threshold, true 2.03 % and 0.82 % against estimates of
-  1.32 % and 0.60 %).
+  Validated (:data:`VALIDATED_ESTIMATE_FACTOR`, the Step F review's S1 rerun, 2026-12-06): over 966 coarse
+  extractions of 9 LordOfTheOhms cuts (the 7 unmasked rectangles and the 2 unmasked trapezoids, single and
+  coupled; h_near 0.004-0.04 mm, grading 0.1-0.8, h_far default / 0.05 / 0.02 mm; truth: each cut
+  re-extracted at h_near 0.0003 mm, grading 0.03, in the same box), the line-scoped estimate
+  (:class:`LineExtrapolation`, the one an SI cut is judged by) was reliable on 408 (190 on the 4 pairs) and
+  ≥ 0.6262 × the true error of its own two scalars, C[0, 0] and 1/(C0⁻¹)[0, 0] (≥ 0.6437 × that of Z and
+  delay); the matrix estimate was reliable on 400 and ≥ 0.6281 × the relative error of the diagonals of C
+  and C0. The factor is the lower, rounded down: 0.626, for both estimates. (Task 0.3b round 3 had
+  recorded 0.648 over 416 reliable of 982 matrix estimates, its true-error metric not on file; the rerun's
+  worst point has the same estimate and a larger true error.) "within_target" compares the estimate with
+  the target, so the true error of a reliable result has been up to 1/0.626 ≈ 1.60 × its estimate (the
+  worst: a coupled inner pair at h_near 0.01 mm, grading 0.7: line estimate 1.08 %, true 1.73 %).
 - "No reference" (spec A9): a signal conductor whose return charge goes more than half to the box
   (``c_to_reference_f_per_m``: the box against all the reference conductors together), a threshold
   independent of the error target. Such a box is the conductor's main 0 V conductor, so enlarging it
@@ -172,9 +177,10 @@ SAME_LEVEL_REL = 1e-12
 #: elements stay put).
 MAX_FIELD_EDGE_RATIO = 1.0 / math.sqrt(2.0)
 #: The least ratio estimate / true error measured over the reliable results of the coarse LordOfTheOhms
-#: envelope (416 of 982 extractions, Task 0.3b round 3; see the module docstring): what a reliable
-#: estimate has been validated to, for display ("within_target" compares the estimate itself).
-VALIDATED_ESTIMATE_FACTOR = 0.648
+#: envelope (966 extractions of 9 cuts, the S1 rerun; see the module docstring): 0.6262 for the line-scoped
+#: estimate, 0.6281 for the matrix one, rounded down to one floor for both (round 3's 0.648 superseded):
+#: what a reliable estimate has been validated to, for display ("within_target" compares the estimate).
+VALIDATED_ESTIMATE_FACTOR = 0.626
 #: The domain check's clearance factor (spec A3: "box ×2").
 BOX_FACTOR = 2.0
 #: The decay exponent of the truncation error with the box clearance (a 2-D dipole far field), used when
@@ -895,9 +901,10 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
         "reliable (a measured order on distinct levels, not below the floor, the mesh where the field is "
         f"refining by at least the ratio {MAX_FIELD_EDGE_RATIO:.3g} on the finest pair; no weak reference; "
         "every conductor referenced)",
-        f"validated: a reliable estimate was ≥ {VALIDATED_ESTIMATE_FACTOR:g} × the true error over 416 "
-        "reliable results of 982 coarse extractions of 9 LordOfTheOhms cuts; within_target compares that "
-        "estimate with the target",
+        f"validated: a reliable estimate was ≥ {VALIDATED_ESTIMATE_FACTOR:g} × the true error over the "
+        "reliable results of 966 coarse extractions of 9 LordOfTheOhms cuts (unmasked rectangles and "
+        "trapezoids, single and coupled; the truth the same box's discretisation), for the matrix estimate "
+        "and the line-scoped one; within_target compares that estimate with the target",
         f"no reference: the box takes more than {NO_REFERENCE_BOX_SHARE:g} of the conductor's return charge "
         "(against all the reference conductors together; independent of the target)",
     ]

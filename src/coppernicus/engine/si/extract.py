@@ -77,9 +77,12 @@ finds without a confirmed reference on its layer (the solver may still refer the
 net not confirmed there: a Z, but not the user's reference).
 
 Error display: an estimate that is not reliable is not a bound and is shown as "no reliable
-estimate", never bare; a reliable one carries its validation scope (Task 0.3b: ≥ 0.648 × the true
-error over the reliable results of 9 LordOfTheOhms cuts, the truth being the same box's
-discretisation; masks, trapezoids, floating copper and multi-conductor cuts lie outside those cuts).
+estimate", never bare; a reliable one carries its validation scope
+(:data:`~coppernicus.engine.si.xsection_accuracy.VALIDATED_ESTIMATE_FACTOR`, the S1 rerun of the Step F
+review: the line-scoped estimate ≥ 0.626 × the true error over the reliable results of 966 coarse
+extractions of 9 LordOfTheOhms cuts, unmasked rectangles and trapezoids, single and coupled, the truth
+being the same box's discretisation; masks, floating copper and cuts with more than one neighbour lie
+outside those cuts).
 
 Cache. Every cut's extraction is stored by a SHA-256 key of: this module's version, Coppernicus's
 version, the mesher and its version, Task 1.4's cut key (quantized geometry, roles, nets other than
@@ -400,9 +403,10 @@ ASSUMPTIONS = (
     "reference) in the cut and reported with its coupling",
     "error estimate: shown only when reliable (Task 0.3b); otherwise 'no reliable estimate' (not a bound)",
     f"validated: a reliable estimate was ≥ {VALIDATED_ESTIMATE_FACTOR:g} × the true error over the reliable "
-    "results of 9 LordOfTheOhms cuts (single and coupled microstrips and striplines, rectangular, no mask), "
-    "the truth being the same box's discretisation (Task 0.3b); masks, trapezoids, floating copper and "
-    "cuts with neighbours lie outside that validation",
+    "results of 966 coarse extractions of 9 LordOfTheOhms cuts (single and coupled microstrips and "
+    "striplines, rectangular and trapezoidal, no mask), the truth being the same box's discretisation, for "
+    "the line-scoped estimate (the judged one; the matrices' too); masks, floating copper and cuts with "
+    "more than one neighbour lie outside that validation",
     "cache: by the cut's key (Task 1.4: quantized geometry, roles, nets, materials, masks), the extractor "
     "settings, this module's and Coppernicus's versions and the mesher's; in memory and in the user cache "
     "dir, each copy bounded by the entries' JSON size (the disk copy by CACHE_MAX_BYTES, the memory copy "
@@ -1043,7 +1047,7 @@ def _error_text(estimate: Optional[float], reliable: bool) -> str:
     if not reliable or estimate is None:
         return NO_RELIABLE_ESTIMATE
     return (f"{estimate:.2g} % estimated (validated ≥ {VALIDATED_ESTIMATE_FACTOR:g} × the true error on 9 "
-            "LordOfTheOhms cuts, same-box discretisation; see the assumptions)")
+            "LordOfTheOhms cuts, same-box discretisation, line-scoped; see the assumptions)")
 
 
 def _line_terms(c: np.ndarray, c0: np.ndarray) -> Tuple[float, float, float]:

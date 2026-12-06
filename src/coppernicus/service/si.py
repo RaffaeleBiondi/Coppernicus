@@ -135,7 +135,7 @@ from coppernicus.engine.si.topology import (
     net_graph,
 )
 from coppernicus.engine.si.topology import Path as NetPath
-from coppernicus.engine.si.xsection_accuracy import ErrorControl
+from coppernicus.engine.si.xsection_accuracy import VALIDATED_ESTIMATE_FACTOR, ErrorControl
 from coppernicus.maps import safe_file_name, safe_name
 from coppernicus.project import Project, ProjectError, ProjectWarning, SiChannel
 from coppernicus.results import (
@@ -207,8 +207,9 @@ ASSUMPTIONS = (
     "part a zero-length marker between two (its length and parasitics are not in the line).",
     "Z0 verdict: each section's Z0 with its estimated extraction error, the band Z0 x (1 +- estimate/100), "
     "against the channel's z0_min_ohm / z0_max_ohm: inside passes, outside fails, across a limit or "
-    "without a reliable estimate not judged. The estimate is not a guaranteed bound (validated at 0.648 x "
-    "the true error or more on 9 LordOfTheOhms cuts, Task 0.3b); without a Z0 limit nothing is judged.",
+    "without a reliable estimate not judged. The estimate is not a guaranteed bound (validated at "
+    f"{VALIDATED_ESTIMATE_FACTOR:g} x the true error or more on 9 LordOfTheOhms cuts, the S1 rerun of the "
+    "line-scoped estimate); without a Z0 limit nothing is judged.",
     "Short stretches: a section under 0.1 mm (about 0.6 ps at an effective permittivity of about 3, "
     "electrically short for edges of 100 ps and slower) or flagged electrically short by the extractor is "
     "listed with its length and estimate and never judged; but a section under 0.1 mm that something "

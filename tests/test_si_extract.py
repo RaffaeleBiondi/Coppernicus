@@ -625,15 +625,18 @@ def test_no_reference_is_shown_without_an_estimate(tmp_path):
 def test_a_reliable_estimate_carries_its_validation_scope(neighbour_default):
     seg = neighbour_default.segments[0]
     assert seg.estimate_reliable
-    assert "validated ≥ 0.648" in seg.error_text and "same-box discretisation" in seg.error_text
+    factor = f"validated ≥ {X.VALIDATED_ESTIMATE_FACTOR:g}"
+    assert factor in seg.error_text and "same-box discretisation" in seg.error_text
     a = seg.extraction.assumptions
-    assert any("0.648" in s and "same box's discretisation" in s and "masks, trapezoids" in s for s in a)
+    assert any(f"{X.VALIDATED_ESTIMATE_FACTOR:g}" in s and "same box's discretisation" in s and "masks" in s
+               for s in a)
     assert any("Kb_j = ¼(|C_0j|/C_00 + |C0_0j|/C0_00)" in s for s in a)
 
 
 def test_the_variation_is_named_in_a_split_segments_error_text(neighbour_default):
     split = next(s for s in neighbour_default.segments if s.variation_pct is not None)
-    assert "validated ≥ 0.648" in split.error_text and "variation along the segment" in split.error_text
+    assert f"validated ≥ {X.VALIDATED_ESTIMATE_FACTOR:g}" in split.error_text
+    assert "variation along the segment" in split.error_text
     whole = next(s for s in neighbour_default.segments if s.uniform)
     assert "variation" not in whole.error_text
 
