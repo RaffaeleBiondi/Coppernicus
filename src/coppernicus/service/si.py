@@ -1146,16 +1146,17 @@ def _merge_warning(counts, settings: ExtractorSettings) -> str:
                      "made uniform)")
     if counts.get("sections_held_far"):
         held = counts["sections_held_far"]
-        parts.append(f"far copper held at 0 V in {held} section(s) whose coupling window grew to "
-                     f"{hold_factors_text()} × its default (a departure from spec A2: other-net copper "
-                     f"wholly beyond the relevance distance; Z and delay within {HOLD_BOUND_PCT:g} %, see "
-                     "the assumptions)")
+        parts.append(f"far copper held at 0 V in {counts.get('pieces_held_far', 0)} segment(s) of {held} "
+                     f"section(s) whose coupling window grew to {hold_factors_text()} × its default (a "
+                     "departure from spec A2: other nets and floating islands lying wholly beyond the "
+                     f"relevance distance, each held whole; Z and delay within {HOLD_BOUND_PCT:g} %, added "
+                     "to those segments' estimates; see the assumptions)")
     if not parts:
         return ""
     before, after = counts.get("pieces_before_pruning", 0), counts.get("pieces_after_merging", 0)
     total = f" ({before} pieces → {after})" if before else ""
     bound = "; each such segment's estimate includes its bound" if joined + uniform or counts.get(
-        "merge_groups") else ""
+        "merge_groups") or counts.get("sections_held_far") else ""
     return "section merging" + total + ": " + "; ".join(parts) + bound
 
 

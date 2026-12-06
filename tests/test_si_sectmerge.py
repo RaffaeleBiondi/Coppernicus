@@ -205,6 +205,39 @@ def test_held_far_holds_only_other_net_copper_wholly_beyond_d_rel_and_not_cut_by
                if (c.net or "").endswith("EDGE"))    # cut by the window: held whole by the extraction already
 
 
+def test_the_far_hold_never_splits_a_net_or_a_floating_island():
+    """Step F review C1: a net (or a floating island) with copper both within and beyond d_rel is held
+    whole or not at all: its near copper floating free while its far copper is held at 0 V moved Z by up to
+    1.5 % on the synthetic microstrip. Here nothing of net N (a trace within d_rel and a stretch beyond it)
+    and nothing of the island straddling d_rel is held; net M and the island wholly beyond are."""
+    plane = CutCopper("reference", "GND", "In1.Cu", -2.0, 2.0, -0.235, -0.2)
+    n_near = CutCopper("neighbour", "N", "F.Cu", 0.3, 0.65, 0.0, 0.035)       # gap 0.2: within d_rel 1
+    n_far = CutCopper("neighbour", "N", "F.Cu", -1.6, -1.2, 0.0, 0.035)       # gap 1.1: beyond it
+    m_far = CutCopper("neighbour", "M", "F.Cu", 1.3, 1.5, 0.0, 0.035)         # gap 1.2: wholly beyond
+    f_near = CutCopper("floating", None, "F.Cu", 0.8, 1.2, 0.0, 0.035)        # gap 0.7 ...
+    f_far = CutCopper("floating", None, "F.Cu", 1.2, 1.25, 0.0, 0.035)        # ... touching it, gap 1.1
+    f_alone = CutCopper("floating", None, "F.Cu", -1.9, -1.7, 0.0, 0.035)     # its own island, gap 1.6
+    cut = _cut([plane, n_near, n_far, m_far, f_near, f_far, f_alone])
+    held, n = X.held_far(cut, 1.0)
+    by = dict(zip(cut.copper, held.copper))
+    assert by[n_near] == n_near and by[n_far] == n_far                       # N: never split
+    assert by[f_near] == f_near and by[f_far] == f_far                       # the straddling island too
+    assert by[m_far].role == "reference" and by[m_far].net == X.FAR_PREFIX + "M"
+    assert by[f_alone].role == "reference" and by[f_alone].net == X.FAR_PREFIX + "floating copper"
+    assert by[plane] == plane and n == 2
+
+
+def test_the_hold_counts_take_every_cut_of_every_final_piece():
+    """Step F review I3: a piece held only in an end cut (or a subdivision half) counts, for the pieces and
+    for its section (the assumption and the warning key on them)."""
+    plane = CutCopper("reference", "GND", "In1.Cu", -2.0, 2.0, -0.235, -0.2)
+    mid = _cut([plane])
+    end = _cut([plane, CutCopper("reference", X.FAR_PREFIX + "M", "F.Cu", 1.3, 1.5, 0.0, 0.035)])
+    final = [[X._Piece(0.0, 1.0, False, mid, mid, end)], [X._Piece(1.0, 2.0, True, mid, mid, mid)]]
+    assert X._hold_counts(final) == (1, 1)
+    assert X._is_held(end) and not X._is_held(mid)
+
+
 def test_only_windows_grown_to_the_hold_factor_with_a_d_rel_are_held(monkeypatch):
     from types import SimpleNamespace as NS
     cut = object()
@@ -233,6 +266,21 @@ def test_the_far_hold_keeps_the_line_constants_within_its_bound_and_says_so(tmp_
     assert on.counts["sections_held_far"] >= 1 and on.counts["pieces_held_far"] >= 1
     held = [x for x in on.segments if any((c.net or "").startswith(X.FAR_PREFIX) for c in x.cut.copper)]
     assert held
+    # I2/I3 (Step F review): every segment with a held cut (any of its three) carries the hold's bound in
+    # its estimate, and the counts are those segments and their sections
+    bound = [x for x in on.segments if x.hold_bound_pct is not None]
+    assert set(map(id, held)) <= set(map(id, bound))
+    assert on.counts["pieces_held_far"] == len(bound)
+    assert on.counts["sections_held_far"] == len({x.section for x in bound})
+    for s in bound:
+        assert s.hold_bound_pct == X.HOLD_BOUND_PCT
+        expected = s.extraction.estimate_pct + (s.variation_pct or 0.0)       # the property's own order
+        for extra in (s.merge_bound_pct, s.relevance_bound_pct, X.HOLD_BOUND_PCT):
+            expected += extra or 0.0
+        assert s.estimate_pct == expected
+        if s.estimate_reliable:
+            assert "far copper held at 0 V" in s.error_text
+    assert all(x.hold_bound_pct is None for x in off.segments)
     for s in held:
         m = 0.5 * (s.start_mm + s.end_mm)
         b = next(x for x in off.segments if x.start_mm - 1e-9 <= m <= x.end_mm + 1e-9)
