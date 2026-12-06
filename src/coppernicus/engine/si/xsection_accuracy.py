@@ -730,11 +730,13 @@ def _frozen(a: np.ndarray) -> np.ndarray:
 
 
 def _unreliable_text(estimate: float, who: str = "") -> str:
+    """The no-reliable-estimate warning, prefixed ``who`` ("line: " for the line-scoped estimate)."""
     return (f"{who}no reliable error estimate: the {estimate:.3g} % shown is not a bound (it may be far "
             "above or below the true error; see the warnings above); not within the target")
 
 
 def _over_target_text(estimate: float, target: float, disc: float, trunc: float, who: str = "") -> str:
+    """The above-the-target warning with the part that dominates, prefixed ``who`` (as above)."""
     cause = ("the domain truncation dominates: enlarge the box" if trunc >= disc else
              "the discretisation dominates: refine the mesh (a smaller h_near_mm)")
     return (f"{who}estimated error {estimate:.3g} % exceeds the target {target:g} % (discretisation "
@@ -753,7 +755,9 @@ def extract(section: CrossSection, settings: Optional[MeshSettings] = None,
             control: Optional[ErrorControl] = None) -> Extraction:
     """Solve ``section`` on the mesh levels of ``control`` (``settings``, resolved, is the finest; None:
     the solver's defaults; ``control`` None: :class:`ErrorControl`'s defaults), extrapolate, check the
-    domain, and return the extrapolated matrices with their error estimate.
+    domain, and return the extrapolated matrices with their error estimate, the first signal conductor's
+    own line-scoped extrapolation (``line``) and which warnings are the matrices' own
+    (``matrix_warnings``; :class:`Extraction`).
 
     Raises as :func:`coppernicus.engine.si.xsection.solve` does; RuntimeError when an extrapolated
     matrix is not positive definite."""

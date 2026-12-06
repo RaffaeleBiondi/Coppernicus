@@ -2230,11 +2230,10 @@ def merge_band_pct(tolerance_pct: float) -> float:
 def _merge(grown, final: List[List[_Piece]], settings: ExtractorSettings, cache: ExtractionCache,
            runner: "_Runner", counts: Dict[str, int], notes: Optional[List[str]] = None) -> None:
     """Section merging at 2h, in place: maximal runs of adjacent pieces on one layer, of one line width (a
-    merged segment takes its first section's width, hence its R_dc, for its whole length: review M6), with
-    one window and one set of reference nets, no discontinuity between them and no blocking reason, whose
-    every cut's 2h Z
-    and delay fit :func:`merge_band_pct` together, become one uniform piece: its cut the member cut nearest
-    the group's median 2h Z (one full extraction), its length the members' sum. Only pieces with a
+    merged segment takes its first section's width, hence its R_dc, for its whole length: review M6), with one
+    window and one set of reference nets, no discontinuity between them and no blocking reason, whose every
+    cut's 2h Z and delay fit :func:`merge_band_pct` together, become one uniform piece: its cut the member cut
+    nearest the group's median 2h Z (one full extraction), its length the members' sum. Only pieces with a
     candidate neighbour are solved at 2h."""
     band = merge_band_pct(settings.merge_tolerance_pct)
     flat = [(k, p) for k, pieces in enumerate(final) for p in pieces]

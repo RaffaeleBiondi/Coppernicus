@@ -453,10 +453,10 @@ def extract_variants(board: Union[Board, BoardSnapshot], legs: Sequence[Tuple[Ne
                      cache: Optional[ExtractionCache] = None, workers: int = 1, t_r_s: Optional[float] = None,
                      waveform_error_pct_of_swing: float = DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING
                      ) -> Tuple[VariantExtraction, ...]:
-    """Each variant of ``variants`` (names unique) applied to ``board`` and ``stackup``
-    (:func:`apply_variant`) and the channel's ``legs`` ((graph, path) of the nominal board, as
-    ``extract_channel`` takes them) extracted under it, in order, through one ``cache`` (None: the
-    default). A thickness variant rebuilds each leg's graph on its board and re-expresses the path on it
+    """Each variant of ``variants`` (names unique) prepared (:func:`prepare_variant`: applied to ``board`` and
+    ``stackup`` by :func:`apply_variant`) and the channel's ``legs`` ((graph, path) of the nominal board, as
+    ``extract_channel`` takes them) extracted under it, in order, through one ``cache`` (None: the default). A
+    thickness variant rebuilds each leg's graph on its board and re-expresses the path on it
     (:func:`variant_path`); an etch variant extracts with its own settings (:func:`variant_settings`).
     ``window_mm``: None follows each variant's own default window (30 × h); the other arguments are
     ``extract_channel``'s. The nominal case is the caller's own extraction (or a variant with no change).
