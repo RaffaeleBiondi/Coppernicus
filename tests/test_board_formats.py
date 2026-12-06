@@ -361,6 +361,19 @@ def _read_and_set(lines):
     return sum(READ in w for w in lines), sum(SET in w for w in lines)
 
 
+def test_the_warnings_at_a_thickness_are_those_its_what_if_copy_says(tmp_path, monkeypatch):
+    """Board.warnings_at(t) is the what-if copy's warnings, line for line (the dedupe is by
+    string): none set gives the board's own; a copy's copy says only what its thickness does."""
+    board = _opened(tmp_path, monkeypatch, "odbpp", 0.006)
+    assert board.warnings_at({}) == board.warnings_at(None) == board.warnings
+    for t in ({"B.Cu": 0.035}, {"F.Cu": 0.07}, {"B.Cu": 0.035, "F.Cu": 0.07}, {"B.Cu": 0.006}):
+        copy = board.with_copper_thickness(t)
+        assert copy.warnings == board.warnings_at(t) and copy.warnings_at({}) == copy.warnings, t
+    set_b = board.with_copper_thickness({"B.Cu": 0.035})
+    assert sum("setting is in effect" in w for w in set_b.warnings) == 1
+    assert set_b.with_copper_thickness({"B.Cu": 0.006}).warnings == board.warnings    # back: none
+
+
 def test_a_thin_odb_layer_the_setting_changes_says_the_thickness_used_once(tmp_path, capsys, thin_odb):
     from coppernicus.project import Project
     folder = _copy(tmp_path, "power_chain")
