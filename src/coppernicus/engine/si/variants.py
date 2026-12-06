@@ -77,6 +77,7 @@ from kipi.core.model.board import BoardSnapshot, CopperLayer
 from kipi.core.model.stackup import restack, stack_order
 
 from coppernicus.engine.board import Board, EngineError
+from coppernicus.engine.si import extract as _extract
 from coppernicus.engine.si.extract import (
     DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING,
     ChannelExtraction,
@@ -119,6 +120,17 @@ ASSUMPTIONS = (
     "section's own extraction and skin factor S reused); its range is the change of the channel's Σ α_c·l",
     "a solder mask without thickness is not modelled by the extractor, so its εr has no range",
 )
+#: Task sectmerge: the level of a range's ends (and its added assumption). Each end's change is the ratio
+#: of the varied cut's line constants to the nominal cut's on the 2h mesh (the full extraction's own 2h
+#: level, no extrapolation; ``extract.coarse_lines``), applied to the nominal full extraction: a range is a
+#: ratio, and its discretisation error largely cancels between the two cuts of one mesh. Measured on the
+#: synthetic boards (the masked strip of test_si_variants.py, microstrip, stripline, neighbour): the ends
+#: differ from the full level's by at most 0.0007 % of the nominal Z0 and delay, on ranges up to 6.7 %;
+#: α_d's by under 1e-5 % (test_si_sectmerge.py gates 0.005 %).
+RANGE_LEVEL_ASSUMPTION = (
+    "material ranges at the 2h level (Task sectmerge): each end's Z0, delay and C_tand change is the ratio "
+    "of the varied cut to the nominal cut on the extraction's own 2h mesh (no extrapolation), applied to "
+    "the nominal extraction; one solve per distinct cut and end, plus the nominal cut's")
 
 
 # ====================================================================== stackup variants (Task 4.2)
@@ -781,13 +793,32 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
     """A default's range on its bands or masks (all of them together): the used cuts extracted again at
     both ends (module docstring)."""
     lo, hi = d.material.typical_range
-    ends: Dict[str, Tuple[Dict[str, Cut], Dict[str, CutExtraction], Dict[str, int]]] = {}
-    for end, v in (("low", lo), ("high", hi)):
-        varied: Dict[str, Cut] = {}
-        for _, s in used:
-            varied.setdefault(s.cut.key, cut_with(s.cut, d.key, v))           # type: ignore[union-attr]
-        batch = extract_cuts(list(varied.values()), settings, cache=cache, workers=workers)
-        ends[end] = (varied, batch.extractions, _counts(batch.counts, keys))
+    ends: Dict[str, Tuple[Dict[str, Cut], Dict[str, object], Dict[str, int]]] = {}
+    nominal: Dict[str, Optional[Tuple[float, float, float]]] = {}
+    coarse = _extract._SECTMERGE
+    runner = _extract._Runner(workers) if coarse else None
+    try:
+        if runner is not None:
+            nominal = _extract.coarse_lines([s.cut for _, s in used], settings, cache, runner, {})  # type: ignore
+        for end, v in (("low", lo), ("high", hi)):
+            varied: Dict[str, Cut] = {}
+            for _, s in used:
+                varied.setdefault(s.cut.key, cut_with(s.cut, d.key, v))           # type: ignore[union-attr]
+            if runner is None:
+                batch = extract_cuts(list(varied.values()), settings, cache=cache, workers=workers)
+                ends[end] = (varied, batch.extractions, _counts(batch.counts, keys))
+                continue
+            before, solved = dict(cache.stats), {}                 # type: ignore[var-annotated]
+            got = _extract.coarse_lines(list(varied.values()), settings, cache, runner, solved)
+            after = cache.stats
+            raw = {k: after[k] - before.get(k, 0) for k in after}
+            distinct = {c.key for c in varied.values()}
+            raw.update(solves=solved.get("coarse_solves", 0), distinct_cuts=len(distinct),
+                       cut_hits=len(distinct) - solved.get("coarse_solves", 0))
+            ends[end] = (varied, got, _counts(raw, keys))         # type: ignore[assignment]
+    finally:
+        if runner is not None:
+            runner.close()
     loss = d.kind == "loss_tangent"
     affects = LOSS if loss else Z0_DELAY
     rows: List[SectionRange] = []
@@ -802,26 +833,41 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
         got = {}
         for end, (varied, done, _) in ends.items():
             cut = varied[s.cut.key]                                            # type: ignore[union-attr]
-            got[end] = (cut, done.get(cut.key))
-        bad = [end for end, (_, x) in got.items() if x is None or x.z_line_ohm is None]
+            got[end] = (cut, done.get(cut.key))                                # type: ignore[attr-defined]
+        if coarse:
+            nom = nominal.get(s.cut.key)                                       # type: ignore[union-attr]
+            bad = [end for end, (_, x) in got.items() if x is None or nom is None]
+        else:
+            bad = [end for end, (_, x) in got.items() if x is None or x.z_line_ohm is None]   # type: ignore
         if bad:
             left.append(f"{_seg_label(li, s)}: not extracted at the {' and '.join(bad)} end")
             continue
         (cut_lo, x_lo), (cut_hi, x_hi) = got["low"], got["high"]
+        ct = float(e.c_tand_f_per_m[0, 0])
+        if coarse:
+            vals = {end: _coarse_end(e, nom, x) for end, (_, x) in got.items()}       # type: ignore[arg-type]
+        else:
+            vals = {end: (x.z_line_ohm, x.delay_s_per_m, float(x.c_tand_f_per_m[0, 0]))  # type: ignore
+                    for end, (_, x) in got.items()}
+        (z_lo, d_lo, ct_lo), (z_hi, d_hi, ct_hi) = vals["low"], vals["high"]
         m = s.length_mm * 1e-3
         row = dict(leg=li, segment=s.index, start_mm=s.start_mm, end_mm=s.end_mm, layer=s.layer,
-                   z_ohm=e.z_line_ohm, z_low_end_ohm=x_lo.z_line_ohm, z_high_end_ohm=x_hi.z_line_ohm,
-                   delay_s=e.delay_s_per_m * m, delay_low_end_s=x_lo.delay_s_per_m * m,
-                   delay_high_end_s=x_hi.delay_s_per_m * m)
+                   z_ohm=e.z_line_ohm, z_low_end_ohm=z_lo, z_high_end_ohm=z_hi,
+                   delay_s=e.delay_s_per_m * m, delay_low_end_s=d_lo * m, delay_high_end_s=d_hi * m)
         if loss:
-            row.update(c_tand_f_per_m=float(e.c_tand_f_per_m[0, 0]),
-                       c_tand_low_end_f_per_m=float(x_lo.c_tand_f_per_m[0, 0]),
-                       c_tand_high_end_f_per_m=float(x_hi.c_tand_f_per_m[0, 0]))
+            row.update(c_tand_f_per_m=ct, c_tand_low_end_f_per_m=ct_lo, c_tand_high_end_f_per_m=ct_hi)
             if t_r_s is not None:
                 try:
-                    row.update(alpha_d_np_per_m=alpha(s.cut, e),           # type: ignore[arg-type]
-                               alpha_d_low_end_np_per_m=alpha(cut_lo, x_lo),
-                               alpha_d_high_end_np_per_m=alpha(cut_hi, x_hi))
+                    a = alpha(s.cut, e)                                        # type: ignore[arg-type]
+                    if coarse:          # α_d = ω C_tand Z0 / 2: the nominal's, scaled by each end's ratios
+                        a_lo = a * (ct_lo / ct) * (z_lo / e.z_line_ohm) if ct > 0 else math.nan
+                        a_hi = a * (ct_hi / ct) * (z_hi / e.z_line_ohm) if ct > 0 else math.nan
+                    else:
+                        a_lo, a_hi = alpha(cut_lo, x_lo), alpha(cut_hi, x_hi)  # type: ignore[arg-type]
+                    if not (math.isfinite(a_lo) and math.isfinite(a_hi)):
+                        raise ValueError("no dielectric loss in the nominal cut to scale")
+                    row.update(alpha_d_np_per_m=a, alpha_d_low_end_np_per_m=a_lo,
+                               alpha_d_high_end_np_per_m=a_hi)
                 except ValueError as err:
                     left.append(f"{_seg_label(li, s)}: no α_d at f_k ({err})")
         rows.append(SectionRange(**row))
@@ -849,6 +895,16 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
         loss_minus_pct=loss_spread[0], loss_plus_pct=loss_spread[1], targets=d.targets, sections=tuple(rows),
         leg_delays_s=legs, not_ranged=tuple(left), counts={end: c for end, (_, _, c) in ends.items()},
         text=_text(d, affects, z, delay, extra))
+
+
+def _coarse_end(e: CutExtraction, nominal: Tuple[float, float, float], end: Tuple[float, float, float]
+                ) -> Tuple[float, float, float]:
+    """A range end's (Z, delay, C_tand[0, 0]) on the 2h level (:data:`RANGE_LEVEL_ASSUMPTION`): the nominal
+    extraction's, times the end's ratio to the nominal cut on the same mesh (C_tand: the end's own 2h
+    value where the nominal cut has none)."""
+    ct = float(e.c_tand_f_per_m[0, 0])
+    return (e.z_line_ohm * end[0] / nominal[0], e.delay_s_per_m * end[1] / nominal[1],   # type: ignore
+            ct * end[2] / nominal[2] if nominal[2] > 0 else end[2])
 
 
 def _copper_range(d: _Default, stackup: SiStackup, segs: Sequence[Tuple[int, LineSegment]],

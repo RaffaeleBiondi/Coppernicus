@@ -701,7 +701,7 @@ def _verdict(runs: Sequence[Dict[str, Any]], errors: Sequence[Dict[str, Any]]) -
 
 def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, progress=None, cancelled=None,
              out_dir=None, workers: Optional[int] = None, said=None,
-             session: Optional[Session] = None) -> Dict[str, Any]:
+             session: Optional[Session] = None, quick: bool = False) -> Dict[str, Any]:
     """The sweep of one SI channel (``channel``: its name, needed when the project has several), as
     ``coppernicus si sweep --json`` prints it (module docstring): ``sweep`` True (every kind the project
     defines for the channel) or the kinds to run (:data:`ALL_KINDS`). Written into ``out_dir`` (default:
@@ -711,7 +711,8 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
     PNGs (the nominal's, and each stackup variant's). ``said(channel, estimate)`` hears the sweep's
     estimate (module docstring): its extractions before any (``stage`` "sweep_extraction"), its transients
     once the runs are built (``stage`` "sweep"), and a revised total when the first run's acceptance halved
-    its step (``stage`` "sweep_revised"); ``progress(text)`` each run and stage."""
+    its step (``stage`` "sweep_revised"); ``progress(text)`` each run and stage. ``quick``: the quick level,
+    as ``solve_si``'s (Task sectmerge)."""
     t0 = time.perf_counter()
     session = session or Session()
     names_in = [channel] if isinstance(channel, str) else (list(channel) if channel else None)
@@ -725,7 +726,7 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
     runs = [SweepRun(NOMINAL_RUN, NOMINAL_RUN, {}, ("the nominal channel: the project's values",))]
     for kind in kinds:
         runs += _RUNS[kind](proj, ch)
-    stackup, settings = S._stackup(board, proj, path.name), S._settings(proj)
+    stackup, settings = S._stackup(board, proj, path.name), S._settings(proj, quick)
     n, _ = S._workers(workers)
     folder = S._out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
     cache = default_cache()
@@ -756,7 +757,7 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
                            + " ".join(f"{d.run.label}: {d.error['message']}." for d in done),
                            done[0].error["hint"])
     return _document(path, proj, plan, kinds, done, accepted, accepted_in, estimate, stackup, folder,
-                     load_warn, t0, skipped=skipped, cancel=cancel)
+                     load_warn, t0, skipped=skipped, cancel=cancel, quick=quick)
 
 
 def _own_extraction(chdoc: Dict[str, Any], d: _Done) -> None:
@@ -778,9 +779,10 @@ def _own_extraction(chdoc: Dict[str, Any], d: _Done) -> None:
 
 def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], accepted, accepted_in, estimate,
               stackup, folder: Path, load_warn: List[str], t0: float, *, skipped: Sequence[_Done] = (),
-              cancel: Optional[Tuple[int, int]] = None) -> Dict[str, Any]:
+              cancel: Optional[Tuple[int, int]] = None, quick: bool = False) -> Dict[str, Any]:
     """Write the sweep's files and its document (module docstring): ``skipped`` the runs not run (review
-    W M1), ``cancel`` (finished, of) when the sweep was cancelled after a finished run (review W M9)."""
+    W M1), ``cancel`` (finished, of) when the sweep was cancelled after a finished run (review W M9);
+    ``quick``: flag the quick level."""
     stem = safe_file_name(path.stem)
     bases, name_warn = S._file_bases(stem, [c.name for c in proj.si.channels], {plan.name})
     base = folder / f"{stem}_{bases[plan.name]}_si_sweep"
@@ -869,7 +871,11 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
                      "z0_png": {k: p.resolve().as_posix() for k, p in z0_png.items()}},
            "assumptions": list(dict.fromkeys(assumptions)), "warnings": list(dict.fromkeys(warnings)),
            "versions": {"coppernicus": coppernicus.__version__, "extractor": EXTRACTOR_VERSION},
-           "estimate": estimate, "stats": {"total_s": time.perf_counter() - t0, "runs": len(done)}}
+           "estimate": estimate, "stats": {"total_s": time.perf_counter() - t0, "runs": len(done)},
+           "extraction_mode": S.extraction_mode(proj, quick)}
+    if quick:                                  # Task sectmerge: the quick level, flagged section by section
+        doc["quick"] = True
+        S._flag_quick(doc)
     doc = meshing.stamp(doc, xsection.MESHER)
     summary_path = base.with_name(base.name + ".json")
     doc["summary_file"] = summary_path.resolve().as_posix()

@@ -887,6 +887,12 @@ def _si_table(head: str, columns: Sequence[str], rows: Sequence[str], note: str 
             "</tbody></table></div>")
 
 
+def _si_mode_line(doc: Mapping[str, Any]) -> str:
+    """The extraction's mode and target in use (owner ruling 2026-12-05), or "" for a document without."""
+    mode = doc.get("extraction_mode") or {}
+    return f"<p class=accuracy>Extraction: {_si_esc(mode['text'])}</p>" if mode.get("text") else ""
+
+
 def _si_accuracy_line(corner: str, c: Mapping[str, Any]) -> str:
     a, n = c.get("accuracy", {}), _si_num
     within = "within" if a.get("within_target") else "above: reported, never a fail"
@@ -1019,6 +1025,7 @@ def write_si_report(doc: Mapping[str, Any], path, *, project: str = "", board_na
     page = "\n".join([
         *_page_top(head, where, NOISE_PAGE_CSS),
         f"<p class=verdict>Verdict: {e(doc.get('verdict'))}. {e(doc.get('verdict_note', ''))}</p>",
+        _si_mode_line(doc),
         f"<h3>Warnings</h3><ul>{warns}</ul>" if warns else "",
         *parts,
         f"<details open><summary>Assumptions</summary><ul>{notes}</ul></details>",
@@ -1102,6 +1109,7 @@ def write_si_sweep_report(doc: Mapping[str, Any], path, *, project: str = "", bo
     page = "\n".join([
         *_page_top(head, where, NOISE_PAGE_CSS),
         f"<p class=verdict>Verdict: {e(doc.get('verdict'))}. {e(doc.get('verdict_note', ''))}</p>",
+        _si_mode_line(doc),
         (f"<p class=fail>Cancelled: {e(doc['cancelled'].get('text'))}.</p>" if doc.get("cancelled") else ""),
         f"<p>Sweep of {e(', '.join(doc.get('kinds', [])))}, one kind at a time around the nominal (D9).</p>",
         *(f"<p>Estimate: {e(x)}</p>" for x in said),

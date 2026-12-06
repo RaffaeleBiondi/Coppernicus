@@ -1,0 +1,696 @@
+"""SI section merging (Task sectmerge): the relevance distance d_rel, the growth trigger keyed on copper
+within it, strict pruning, merging at the 2h level, the retry of a cut the mesher refuses, and the probe
+skip of a growing round.
+
+Bit-identity: with nothing pruned, merged, retried or held, the extraction is the same as the path before
+section merging (``extract._SECTMERGE = False``), compared EXACTLY (``==`` on every value, key and issue,
+no tolerance), as test_si_sections_batch.py does: identical means bit for bit.
+
+Every criterion here comes from the synthetic boards of :mod:`coppernicus.engine.synthetic` (reproducible);
+none from a private board.
+"""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+from scipy.constants import epsilon_0, mu_0
+
+from coppernicus.engine import synthetic as syn
+from coppernicus.engine.si import extract as X
+from coppernicus.engine.si.sections import Cut, CutCopper
+from coppernicus.engine.si.topology import net_graph
+from coppernicus.engine.synthetic import IN1, F, SyntheticBoard
+
+REFS = ("GND",)
+
+
+def _channel(board, cache, window_mm=None, settings=None, workers=1):
+    g = net_graph(board, "SIG")
+    path = g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id)
+    return X.extract_channel(board, g, path, REFS, syn.si_materials(), window_mm=window_mm, settings=settings,
+                             cache=cache, workers=workers)
+
+
+def _both(board, tmp_path, monkeypatch, **kw):
+    """(the path before section merging, with section merging), each with a fresh cache."""
+    monkeypatch.setattr(X, "_SECTMERGE", False)
+    old = _channel(board, X.ExtractionCache(tmp_path / "old"), **kw)
+    monkeypatch.setattr(X, "_SECTMERGE", True)
+    new = _channel(board, X.ExtractionCache(tmp_path / "new"), **kw)
+    return old, new
+
+
+def merge_board():
+    """A board built to merge: the microstrip line (F.Cu, 40 mm over a GND plane on In1.Cu, h = 0.2 mm,
+    d_rel about 12.5 h = 2.5 mm) with copper that starts and ends along it beyond d_rel but inside the
+    default window (30 h = 6 mm): a GND pour block at 3.5-5 mm from x = 10 to 30 mm and a track of net FAR
+    at 4 mm from x = 15 to 25 mm. Without pruning their ends cut the line into five sections."""
+    g, b = syn.Microstrip, SyntheticBoard("si_merge", syn.si_stackup())
+    syn._ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    syn._si_plane(b, IN1, (-5.0, -8.0, 45.0, 8.0))
+    from shapely.geometry import box
+    b.zone("GND", F, box(10.0, 3.5, 30.0, 5.0))
+    b.track("FAR", F, 0.15, (15.0, -4.0), (25.0, -4.0))
+    return b.snapshot()
+
+
+def hold_board():
+    """A board whose window grows to 4×: the microstrip line (F.Cu over the In1.Cu plane, h = 0.2 mm, d_rel
+    about 2.5 mm, default window 6 mm) with a WIDE pour from 1 to 18 mm beside its middle 30 mm (near
+    copper the 1× and 2× windows cut) and three FAR tracks at 5, 8 and 15 mm on the other side (beyond
+    d_rel, inside the 4× window). Held against no hold (2 workers, cold): ΔZ −0.0077 %, Δτ +0.0028 %, 5 → 2
+    matrix conductors, 178 → 16 s."""
+    g, b = syn.Microstrip, SyntheticBoard("si_hold", syn.si_stackup())
+    syn._ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    syn._si_plane(b, IN1, (-5.0, -30.0, 45.0, 30.0))
+    from shapely.geometry import box
+    b.zone("WIDE", F, box(g.X0 + 5.0, 1.0, g.X1 - 5.0, 18.0))
+    for k, y in enumerate((-5.0, -8.0, -15.0)):
+        b.track(f"FAR{k}", F, 0.15, (g.X0 + 5.0, y), (g.X1 - 5.0, y))
+    return b.snapshot()
+
+
+# ---- d_rel ------------------------------------------------------------------------------------------------
+
+
+def test_d_rel_rule_takes_two_grid_points_in_a_row_and_interpolates_the_decay():
+    t = X.D_REL_THRESHOLD_PCT
+    assert X._d_rel_h([(2.0, 0.01), (3.0, 0.01)]) == 2.0
+    assert X._d_rel_h([(2.0, 1.0), (3.0, 0.01), (5.0, 0.03), (8.0, 0.01), (12.0, 0.01)]) == pytest.approx(
+        5.0 + 3.0 * math.log(0.03 / t) / math.log(0.03 / 0.01))
+    assert X._d_rel_h([(2.0, 1.0), (3.0, 0.01)]) is None             # one point below: not decided
+    assert X._d_rel_h([(2.0, math.inf), (3.0, 0.01), (5.0, 0.01)]) == 3.0
+
+
+def test_d_rel_of_the_synthetic_microstrip_and_stripline(tmp_path):
+    """Synthetic sources of D_REL_GRID_H's comment: microstrip about 12.5 h, stripline about 2.5-3 h."""
+    for make, lo, hi in ((syn.microstrip_board, 10.0, 16.0), (syn.stripline_board, 2.0, 5.0)):
+        board = make()
+        g = net_graph(board, "SIG")
+        from coppernicus.engine.si.sections import PathCutter
+        cutter = PathCutter(board, g, g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id),
+                            REFS, syn.si_materials())
+        base = cutter.sections(None)
+        counts = {}
+        rel = X._relevance(cutter, base.sections, X.ExtractorSettings(), X.ExtractionCache(tmp_path / "c"),
+                           X._Runner(1), counts)
+        longest = max(base.sections, key=lambda s: s.length_mm)
+        r = rel[X.situation_key(longest.cut)]
+        assert r.d_rel_h is not None and lo <= r.d_rel_h <= hi, (make.__name__, r.spreads)
+        assert counts["d_rel_situations"] == len(rel) and counts["d_rel_solves"] > 0
+
+
+def _cut(copper):
+    sig = CutCopper("signal", "SIG", "F.Cu", -0.1, 0.1, 0.0, 0.035)
+    return Cut(sig, tuple(copper), (), (-2.0, 2.0))
+
+
+def test_the_growth_trigger_counts_clipped_copper_only_within_d_rel():
+    plane = CutCopper("reference", "GND", "In1.Cu", -2.0, 2.0, -0.235, -0.2)
+    far = CutCopper("neighbour", "A", "F.Cu", 1.5, 2.0, 0.0, 0.035)          # cut by the edge, beyond 1 mm
+    near_a = CutCopper("neighbour", "A", "F.Cu", 0.3, 0.5, 0.0, 0.035)       # the same net within 1 mm
+    near_b = CutCopper("neighbour", "B", "F.Cu", -1.9, -1.0, 0.0, 0.035)     # within 1 mm, not cut
+    cut_far = _cut([plane, far])
+    assert X._near_clipped(cut_far, None) == ["A"]                         # without d_rel: as before
+    assert X._near_clipped(cut_far, 1.0) == []
+    assert X._near_clipped(_cut([plane, far, near_a]), 1.0) == ["A"]       # a net cut by the edge, held whole
+    assert X._near_clipped(_cut([plane, near_b]), 1.0) == []               # not cut by the edge at all
+
+
+# ---- exactness --------------------------------------------------------------------------------------------
+
+
+def _same_segments(a: X.ChannelExtraction, b: X.ChannelExtraction, unmerged: bool = True):
+    assert len(a.segments) == len(b.segments)
+    for x, y in zip(a.segments, b.segments):
+        for f in ("index", "section", "start_mm", "end_mm", "uniform", "depth", "window_mm", "cut_keys",
+                  "variation_pct", "blocking", "window_reasons", "next_neighbour", "next_kb"):
+            assert getattr(x, f) == getattr(y, f), f
+        assert (x.extraction is None) == (y.extraction is None)
+        if x.extraction is not None:
+            for f in ("z_line_ohm", "delay_s_per_m", "estimate_pct", "estimate_reliable", "kb", "held"):
+                assert getattr(x.extraction, f) == getattr(y.extraction, f), f
+            assert (x.extraction.c_f_per_m == y.extraction.c_f_per_m).all()
+        assert x.estimate_pct == y.estimate_pct
+        assert (x.merge_bound_pct, x.relevance_bound_pct) == ((None, None) if unmerged else (
+            y.merge_bound_pct, y.relevance_bound_pct))
+    assert [(i.kind, i.message) for i in a.issues] == [(i.kind, i.message) for i in b.issues]
+    assert a.cuts.keys() == b.cuts.keys()
+
+
+@pytest.mark.parametrize("make,window", [(syn.microstrip_board, None), (syn.neighbour_board, 0.7)])
+def test_bit_identical_when_nothing_is_pruned_merged_or_retried(make, window, tmp_path, monkeypatch):
+    old, new = _both(make(), tmp_path, monkeypatch, window_mm=window)
+    assert new.counts["pieces_joined"] == new.counts["pieces_uniform_within_d_rel"] == 0
+    assert new.counts["merge_groups"] == 0
+    _same_segments(old, new)
+
+
+# ---- pruning and merging -----------------------------------------------------------------------------------
+
+
+def test_copper_beyond_d_rel_is_pruned_and_the_line_keeps_its_constants(tmp_path, monkeypatch):
+    """Gates (brief): every original section's Z0 and delay against the segment that now covers it, within
+    0.1 % plus both estimates; the leg's total delay within 0.1 %."""
+    old, new = _both(merge_board(), tmp_path, monkeypatch)
+    assert new.counts["pieces_joined"] >= 3 and len(new.segments) < len(old.segments)
+    assert new.counts["pieces_after_merging"] == len(new.segments)
+    for s in old.segments:
+        m = 0.5 * (s.start_mm + s.end_mm)
+        t = next(x for x in new.segments if x.start_mm - 1e-9 <= m <= x.end_mm + 1e-9)
+        allow = X.MERGE_TOL_PCT + s.estimate_pct + t.estimate_pct
+        assert 100 * abs(t.extraction.z_line_ohm / s.extraction.z_line_ohm - 1) <= allow
+        assert 100 * abs(t.extraction.delay_s_per_m / s.extraction.delay_s_per_m - 1) <= allow
+    joined = [x for x in new.segments if x.relevance_bound_pct is not None]
+    assert joined and all(x.relevance_bound_pct == X.D_REL_THRESHOLD_PCT for x in joined)
+    assert all("relevance distance" in x.error_text for x in joined if x.estimate_reliable)
+
+    def total(ch):
+        return math.fsum(x.length_mm * x.extraction.delay_s_per_m for x in ch.segments)
+    assert 100 * abs(total(new) / total(old) - 1) <= X.MERGE_TOL_PCT
+    assert math.fsum(x.length_mm for x in new.segments) == pytest.approx(
+        math.fsum(x.length_mm for x in old.segments), abs=1e-9)
+
+
+def test_a_tolerance_at_or_below_the_threshold_and_noise_merges_nothing(tmp_path):
+    assert X.merge_band_pct(X.D_REL_THRESHOLD_PCT + X.COARSE_NOISE_PCT) <= 0.0
+    st = X.ExtractorSettings(merge_tolerance_pct=X.D_REL_THRESHOLD_PCT + X.COARSE_NOISE_PCT)
+    ch = _channel(merge_board(), X.ExtractionCache(tmp_path / "c"), settings=st)
+    assert ch.counts["merge_groups"] == 0 and ch.counts.get("coarse_solves", 0) == 0
+
+
+# ---- the far hold -----------------------------------------------------------------------------------------
+
+
+def test_held_far_holds_only_other_net_copper_wholly_beyond_d_rel_and_not_cut_by_the_window(tmp_path):
+    seg = next(x for x in _channel(merge_board(), X.ExtractionCache(tmp_path / "c")).segments
+               if any(c.net == "FAR" for c in x.cut.copper))
+    cut = seg.cut
+    held, n = X.held_far(cut, 2.5)              # FAR lies at 4 mm (beyond); the GND block is a reference
+    assert n == sum(1 for c in cut.copper if c.net == "FAR") >= 1
+    assert all(c.role == "reference" and c.net == X.FAR_PREFIX + "FAR" for c in held.copper
+               if c.net and c.net.endswith("FAR"))
+    assert [c for c in held.copper if not (c.net or "").endswith("FAR")] == \
+        [c for c in cut.copper if c.net != "FAR"]
+    assert X.held_far(cut, 5.0) == (cut, 0)            # nothing beyond 5 mm
+    lo, hi = cut.window_mm
+    s0 = cut.signal
+    edge = CutCopper("neighbour", "EDGE", s0.layer, lo, lo + 0.3, s0.z0_mm, s0.z1_mm)
+    clipped = Cut(cut.signal, cut.copper + (edge,), cut.dielectrics, cut.window_mm, cut.masks)
+    assert all(c.net == "EDGE" and c.role == "neighbour" for c in X.held_far(clipped, 2.5)[0].copper
+               if (c.net or "").endswith("EDGE"))    # cut by the window: held whole by the extraction already
+
+
+def test_only_windows_grown_to_the_hold_factor_with_a_d_rel_are_held(monkeypatch):
+    from types import SimpleNamespace as NS
+    cut = object()
+    monkeypatch.setattr(X, "situation_key", lambda c: "k" if c is cut else "none")
+    rel = {"k": X.Relevance(0.2, 2.5, ())}
+    grown = [(NS(cut=cut), 6.0, NS(window=24.0), []), (NS(cut=cut), 6.0, NS(window=12.0), []),
+             (NS(cut=object()), 6.0, NS(window=24.0), []), (NS(cut=cut), 6.0, NS(window=48.0), [])]
+    assert X._held_sections(grown, rel) == {0: 2.5}          # 4x only: not 2x, not without d_rel, not 8x
+    monkeypatch.setattr(X, "HOLD_WINDOW_FACTORS", ())
+    assert X._held_sections(grown, rel) == {}
+
+
+def test_the_far_hold_keeps_the_line_constants_within_its_bound_and_says_so(tmp_path, monkeypatch):
+    """The far hold forced on the merge board's 1x window (FAR at 4 mm, beyond d_rel ~2.5 mm) against no
+    hold: Z and delay within HOLD_BOUND_PCT, one conductor fewer, FAR's Kb still reported, the assumption
+    and the warning stated; at the default factor (4x) nothing on this board is held (bit-identical)."""
+    from coppernicus.service.si import _merge_warning
+    board = merge_board()
+    monkeypatch.setattr(X, "HOLD_WINDOW_FACTORS", ())
+    off = _channel(board, X.ExtractionCache(tmp_path / "off"))
+    assert off.counts["sections_held_far"] == 0
+    monkeypatch.setattr(X, "HOLD_WINDOW_FACTORS", (4.0,))
+    _same_segments(off, _channel(board, X.ExtractionCache(tmp_path / "four")), unmerged=False)
+    monkeypatch.setattr(X, "HOLD_WINDOW_FACTORS", (1.0,))
+    on = _channel(board, X.ExtractionCache(tmp_path / "on"))
+    assert on.counts["sections_held_far"] >= 1 and on.counts["pieces_held_far"] >= 1
+    held = [x for x in on.segments if any((c.net or "").startswith(X.FAR_PREFIX) for c in x.cut.copper)]
+    assert held
+    for s in held:
+        m = 0.5 * (s.start_mm + s.end_mm)
+        b = next(x for x in off.segments if x.start_mm - 1e-9 <= m <= x.end_mm + 1e-9)
+        assert 100 * abs(s.extraction.z_line_ohm / b.extraction.z_line_ohm - 1) <= X.HOLD_BOUND_PCT
+        assert 100 * abs(s.extraction.delay_s_per_m / b.extraction.delay_s_per_m - 1) <= X.HOLD_BOUND_PCT
+        assert len(s.extraction.names) == len(b.extraction.names) - 1
+        assert any(n == f"reference:{X.FAR_PREFIX}FAR" and 0.0 < k < 0.01 for n, k in s.extraction.kb)
+    assert X.hold_text() in on.assumptions and X.hold_text() not in off.assumptions
+    w = _merge_warning(on.counts, X.ExtractorSettings())
+    assert "departure from spec A2" in w and f"{X.HOLD_BOUND_PCT:g} %" in w
+
+
+def test_a_window_grown_to_4x_holds_its_far_copper_by_default(tmp_path):
+    ch = _channel(hold_board(), X.ExtractionCache(tmp_path / "c"))
+    assert ch.counts["sections_held_far"] == 1 and ch.counts["pieces_held_far"] >= 1
+    held = [x for x in ch.segments if any((c.net or "").startswith(X.FAR_PREFIX) for c in x.cut.copper)]
+    assert len(held) == 1
+    s = held[0]
+    lo, hi = s.cut.window_mm
+    assert s.window_mm == pytest.approx(0.5 * (hi - lo)) and s.window_mm == pytest.approx(4 * 6.0)
+    far = {c.net for c in s.cut.copper if (c.net or "").startswith(X.FAR_PREFIX)}
+    assert far == {f"{X.FAR_PREFIX}FAR{k}" for k in range(3)}
+    assert set(s.extraction.names) == {X.LINE, "neighbour:WIDE"}
+    kb = dict(s.extraction.kb)
+    assert all(0.0 < kb[f"reference:{n}"] < X.ExtractorSettings().kb_limit for n in far)
+    assert s.extraction.estimate_reliable and s.estimate_pct <= 0.5
+    assert X.hold_text() in ch.assumptions
+    from coppernicus.service.si import _segment
+    doc = _segment(s, X.ExtractorSettings())             # the document's Kb names the held far copper
+    assert set(doc.kb) == {"neighbour:WIDE"} | {f"reference:{n}" for n in far}
+
+
+# ---- the retry of a refused cut ----------------------------------------------------------------------------
+
+
+def test_a_cut_the_mesher_refuses_is_solved_once_more_on_the_grid(tmp_path, monkeypatch):
+    real = X.extract_section
+    calls = []
+
+    def refuse_first(section, mesh, control):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("the mesh covers the copper of 'reference:GND'")
+        return real(section, mesh, control)
+    cut = _channel(syn.microstrip_board(), X.ExtractionCache(tmp_path / "a")).segments[0].cut
+    monkeypatch.setattr(X, "extract_section", refuse_first)
+    e, _ = X._cut_result(cut, X.ExtractorSettings(), X.cache_key(cut))
+    assert len(calls) == 2 and e.cut_key == cut.key
+    assert any(w.startswith(X.SNAPPED_TEXT) for w in e.warnings)
+    calls.clear()
+    monkeypatch.setattr(X, "_SECTMERGE", False)
+    with pytest.raises(RuntimeError, match="covers the copper"):
+        X._cut_result(cut, X.ExtractorSettings(), X.cache_key(cut))
+
+
+# ---- memory admission --------------------------------------------------------------------------------------
+
+
+def test_admitted_jobs_give_the_serial_results_and_their_classes_are_weighed(tmp_path):
+    """The pool's cut extractions under the memory admission: the same extractions as one process, bit for
+    bit, and every class's weight measured (a peak resident memory, bytes) where it can be read."""
+    ch = _channel(syn.neighbour_board(), X.ExtractionCache(tmp_path / "a"), window_mm=0.7)
+    cuts = list({s.cut.key: s.cut for s in ch.segments if s.cut is not None}.values())
+    assert len(cuts) >= 3
+    serial = X.extract_cuts(cuts, cache=X.ExtractionCache(tmp_path / "s"))
+    runner = X._Runner(2)
+    try:
+        results, pooled = runner.map(X._extract_worker, [(c, X.ExtractorSettings()) for c in cuts])
+    finally:
+        runner.close()
+    assert pooled
+    for c, (out, err) in zip(cuts, results):
+        assert err is None
+        e = X.CutExtraction.from_json(out[0], line_net=c.signal.net, from_cache=False)
+        s = serial.extractions[c.key]
+        assert e.z_line_ohm == s.z_line_ohm and (e.c_f_per_m == s.c_f_per_m).all()
+    classes = {X._admission_class(X._extract_worker, (c,)) for c in cuts}
+    if X._peak_rss_bytes() is not None:
+        assert set(runner.weights) == classes and all(w > 0 for w in runner.weights.values())
+
+
+def test_a_class_not_yet_weighed_runs_alone(monkeypatch):
+    """Admission order: lightest class first; the first job of a class not yet weighed waits for an empty
+    pool, then the weighed class's jobs run together (a stand-in pool whose jobs end only when waited on)."""
+    import concurrent.futures as cf
+    live, submitted, running_at_submit = [], [], []
+
+    class Pool:
+        def submit(self, fn, *args):
+            f = cf.Future()
+            running_at_submit.append(len(live))
+            submitted.append(args[1].window_mm[1])
+            live.append(f)
+            return f
+
+    def wait(fs, return_when):
+        f = next(x for x in live if x in fs)
+        live.remove(f)
+        f.set_result((("ok",), 1000))
+        return {f}, set(fs) - {f}
+
+    class C:
+        def __init__(self, w):
+            self.window_mm = (-w, w)
+    monkeypatch.setattr(cf, "wait", wait)
+    runner = X._Runner(4)
+    runner._pool = Pool()
+    jobs = [(C(4.0), None), (C(1.0), None), (C(1.0), None), (C(2.0), None), (C(1.0), None)]
+    try:
+        out = runner._admitted(X._coarse_job, jobs)
+    finally:
+        runner._pool = None
+    assert [o for o, _ in out] == [("ok",)] * 5
+    assert submitted == [1.0, 1.0, 1.0, 2.0, 4.0]
+    assert running_at_submit == [0, 0, 1, 0, 0]
+    assert set(runner.weights.values()) == {1000}
+
+
+# ---- material ranges at the 2h level -------------------------------------------------------------------
+
+
+def test_material_ranges_at_2h_match_the_full_level(tmp_path, monkeypatch):
+    """The ranges' ends at the 2h level (variants.RANGE_LEVEL_ASSUMPTION) against the full extraction's,
+    within 0.005 % of the nominal Z0 and delay, α_d within 0.005 % of the nominal's: the masked strip of
+    test_si_variants.py (its dielectric and masks at their cited defaults) and the synthetic stripline (its
+    loss tangent's)."""
+    from coppernicus.engine.board import Board
+    from coppernicus.engine.si import variants as V
+    from coppernicus.engine.si.stackup import board_si_stackup
+    from coppernicus.engine.synthetic import write_strip_kicad_pcb
+    strip = Board.open(write_strip_kicad_pcb(tmp_path / "s.kicad_pcb", ground_net="GND", dielectric_mm=0.2,
+                                             loss_tangent=0.02, mask_mm=0.02))
+    kinds = set()
+    for board, net, a, z, refs in ((strip, syn.Strip.NET, ("J1", "1"), ("U1", "1"), {"B.Cu": ("GND",)}),
+                                   (syn.stripline_board(), "SIG", ("U1", "1"), ("U2", "1"), REFS)):
+        st = board_si_stackup(board)
+        cache = X.ExtractionCache(tmp_path / net)
+        g = net_graph(board, net)
+        ext = X.extract_channel(board, g, g.path(g.pad_nodes(*a)[0].id, g.pad_nodes(*z)[0].id), refs, st,
+                                cache=cache)
+        monkeypatch.setattr(X, "_SECTMERGE", False)
+        full = {r.key: r for r in V.material_ranges(ext, st, temp_c=20.0, t_r_s=1e-9, cache=cache)}
+        monkeypatch.setattr(X, "_SECTMERGE", True)
+        two = {r.key: r for r in V.material_ranges(ext, st, temp_c=20.0, t_r_s=1e-9, cache=cache)}
+        assert full.keys() == two.keys()
+        kinds |= {r.affects for r in full.values() if r.sections}
+        for k in full:
+            assert len(full[k].sections) == len(two[k].sections)
+            assert two[k].counts.keys() == full[k].counts.keys()
+            for x, y in zip(full[k].sections, two[k].sections):
+                for f, base in (("z_low_end_ohm", "z_ohm"), ("z_high_end_ohm", "z_ohm"),
+                                ("delay_low_end_s", "delay_s"), ("delay_high_end_s", "delay_s")):
+                    assert 100 * abs(getattr(x, f) - getattr(y, f)) / getattr(x, base) <= 0.005, (k, f)
+                if x.alpha_d_np_per_m is not None:
+                    for f in ("alpha_d_low_end_np_per_m", "alpha_d_high_end_np_per_m"):
+                        assert 100 * abs(getattr(x, f) - getattr(y, f)) / x.alpha_d_np_per_m <= 0.005, (k, f)
+    assert {V.Z0_DELAY, V.LOSS} <= kinds
+
+
+# ---- (b) the line-scoped estimate ------------------------------------------------------------------------
+
+
+def _xsa():
+    import test_si_xsection_accuracy as xa
+    return xa
+
+
+def _line_ref(z_even: float, z_odd: float, eps_even: float, eps_odd: float):
+    """The line's own Z and delay of a symmetric pair from its modes: C[0, 0] = (C_e + C_o) / 2 and
+    L[0, 0] = (L_e + L_o) / 2, with C_m = √εm / (c·Z_m) and L_m = Z_m·√εm / c."""
+    c = 1.0 / math.sqrt(mu_0 * epsilon_0)
+    ce, co = math.sqrt(eps_even) / (c * z_even), math.sqrt(eps_odd) / (c * z_odd)
+    le, lo = z_even * math.sqrt(eps_even) / c, z_odd * math.sqrt(eps_odd) / c
+    c00, l00 = 0.5 * (ce + co), 0.5 * (le + lo)
+    return math.sqrt(l00 / c00), math.sqrt(l00 * c00)
+
+
+def test_one_conductor_the_line_scoped_result_is_the_matrices_bit_for_bit():
+    """Task 0.3's single-line references (Cohn stripline, Hammerstad-Jensen microstrip): no result moves."""
+    xa = _xsa()
+    for sec in [xa._cohn_single(w) for w in xa.COHN_SINGLE] + [xa._open_microstrip((("S", -0.15, 0.15),))]:
+        ex = xa._extract(sec)
+        assert ex.line is not None
+        assert ex.line.z_ohm == ex.z0_ohm and ex.line.eps_eff == ex.eps_eff
+        assert ex.line.error_estimate_pct == ex.error_estimate_pct
+        assert ex.line.estimate_reliable == ex.estimate_reliable
+
+
+@pytest.mark.parametrize("kind,s,gate", [("cohn", 0.1, 0.0015), ("cohn", 0.2, 0.0015), ("cohn", 0.4, 0.0015),
+                                         ("kj", 0.15, 0.006), ("kj", 0.3, 0.006), ("kj", 0.6, 0.006)])
+def test_the_line_of_a_coupled_pair_against_its_modes_reference(kind, s, gate):
+    """Task 0.3's coupled references (Cohn coupled stripline, Kirschning-Jansen coupled microstrip): the
+    line's own Z and delay (its neighbour present) from the reference modes, within the modes' own gates;
+    on the Cohn pairs (exact) the line-scoped estimate is at least half the true error, as Task 0.3's
+    estimate gate asks of the matrices."""
+    xa = _xsa()
+    if kind == "cohn":
+        ex = xa._extract(xa._cohn_pair(s))
+        ref = xa.cf.cohn_coupled_stripline(0.2, s, xa.STRIPLINE_B_MM, xa.STRIPLINE_ER)
+    else:
+        w = 0.3
+        ex = xa._extract(xa._open_microstrip((("P", -s / 2 - w, -s / 2), ("N", s / 2, s / 2 + w))))
+        ref = xa.cf.kirschning_jansen_coupled_microstrip(w, s, xa.MICROSTRIP_H_MM, xa.MICROSTRIP_ER)
+    z_ref, d_ref = _line_ref(ref.z_even_ohm, ref.z_odd_ohm, ref.eps_eff_even, ref.eps_eff_odd)
+    e_z, e_d = abs(ex.line.z_ohm / z_ref - 1.0), abs(ex.line.delay_s_per_m / d_ref - 1.0)
+    print(f"{kind} s {s}: line Z {ex.line.z_ohm:.4f} vs {z_ref:.4f} ({100 * e_z:.4f} %), delay "
+          f"{100 * e_d:.4f} %, line estimate {ex.line.error_estimate_pct:.4f} % (matrix "
+          f"{ex.error_estimate_pct:.4f} %), orders {ex.line.c_extrapolation.order:.3f}/"
+          f"{ex.line.c0_extrapolation.order:.3f}")
+    assert e_z <= gate and e_d <= gate
+    if kind == "cohn":
+        assert ex.line.error_estimate_pct >= 0.5 * 100 * max(e_z, e_d)
+
+
+def test_homogeneous_pair_the_line_eps_eff_is_the_dielectric_s():
+    """Task 0.3's homogeneous identity, line-scoped: in one dielectric C = εr·C0 on every mesh, so C[0, 0]
+    and C0[0, 0] converge with one order and the line's εeff is εr after the extrapolation."""
+    xa = _xsa()
+    ex = xa._extract(xa._cohn_pair(0.2))
+    assert abs(ex.line.eps_eff / xa.STRIPLINE_ER - 1.0) <= 1e-9
+
+
+def test_the_cut_extraction_takes_the_line_scoped_values_and_keeps_the_matrix_estimate(tmp_path, monkeypatch):
+    """extract._LINE_SCOPED: a cut with a neighbour gets the line's own Z, delay and estimate; the matrices'
+    estimate stays as information; one conductor: the same numbers with the flag off (bit for bit)."""
+    for make, window, many in ((syn.microstrip_board, None, False), (syn.neighbour_board, 0.7, True)):
+        cut = next(s.cut for s in _channel(make(), X.ExtractionCache(tmp_path / make.__name__),
+                                           window_mm=window).segments
+                   if s.cut is not None and (len(s.extraction.names) > 1) == many)
+        on, _ = X._cut_result(cut, X.ExtractorSettings(), X.cache_key(cut))
+        monkeypatch.setattr(X, "_LINE_SCOPED", False)
+        off, _ = X._cut_result(cut, X.ExtractorSettings(), X.cache_key(cut))
+        monkeypatch.setattr(X, "_LINE_SCOPED", True)
+        if not many:
+            assert (on.z_line_ohm, on.delay_s_per_m, on.estimate_pct) == (off.z_line_ohm, off.delay_s_per_m,
+                                                                          off.estimate_pct)
+            continue
+        assert on.matrix_estimate_pct == off.estimate_pct and off.matrix_estimate_pct is None
+        assert abs(on.z_line_ohm / off.z_line_ohm - 1.0) * 100 <= on.estimate_pct + off.estimate_pct
+        back = X.CutExtraction.from_json(on.to_json())
+        assert back.matrix_estimate_pct == on.matrix_estimate_pct
+
+
+# ---- the merge tolerance option -------------------------------------------------------------------------
+
+
+def test_the_merge_tolerance_option_round_trips_and_is_omitted_at_its_default(tmp_path):
+    """si.options.merge_tolerance_pct: default the extractor's MERGE_TOL_PCT (not written then); any number
+    from 0 read back, written when set; below 0, not a number or true/false refused; the service passes it to
+    the extractor."""
+    from coppernicus.project import Project, SiOptions, SiProject
+    from coppernicus.service import si as S
+    assert SiOptions().merge_tolerance_pct == X.MERGE_TOL_PCT
+    assert "si" not in Project(si=SiProject(options=SiOptions(merge_tolerance_pct=X.MERGE_TOL_PCT))).to_dict()
+    for tol in (0, 0.05, 0.25, 1):
+        proj = Project(board="b.kicad_pcb", si=SiProject(options=SiOptions(merge_tolerance_pct=float(tol))))
+        path = tmp_path / f"p{tol}.coppernicus.yml"
+        proj.save(path)
+        back = Project.load(path)
+        assert back.si.options.merge_tolerance_pct == tol
+        assert back.to_dict()["si"]["options"] == {"merge_tolerance_pct": tol}
+        assert S._settings(back).merge_tolerance_pct == tol
+    for bad in (-0.1, "wide", True):
+        path = tmp_path / "bad.coppernicus.yml"
+        path.write_text(f"board: b.kicad_pcb\nsi:\n  options:\n    merge_tolerance_pct: {bad!r}\n")
+        with pytest.raises(ValueError, match="merge_tolerance_pct"):
+            Project.load(path)
+
+
+# ---- the quick level -------------------------------------------------------------------------------------
+
+
+def test_the_quick_level_is_a_4h_and_a_2h_solve_flagged_and_cached_apart(tmp_path):
+    """ExtractorSettings.quick: every cut a 4h and a 2h solve (no extrapolation, no skin factor), its Z and
+    delay the 2h ones, its estimate the 4h → 2h change × QUICK_FACTOR, flagged quick; never served from or
+    into the full-accuracy entries; the full extraction's Z and delay within that estimate (the microstrip,
+    the neighbour board)."""
+    for make, window in ((syn.microstrip_board, None), (syn.neighbour_board, 0.7)):
+        cache = X.ExtractionCache(tmp_path / make.__name__)
+        full = _channel(make(), cache, window_mm=window)
+        quick = _channel(make(), cache, window_mm=window, settings=X.ExtractorSettings(quick=True))
+        assert quick.counts["cut_hits"] == 0 and quick.counts["solves"] == quick.counts["distinct_cuts"]
+        again = _channel(make(), cache, window_mm=window)
+        assert again.counts["solves"] == 0
+        for e in quick.cuts.values():
+            assert e.quick and len(e.mesh_nodes) == 2 and e.mesh_nodes[0] < e.mesh_nodes[1] and e.skin is None
+            assert e.estimate_pct == e.discretisation_error_pct > 0.0
+            assert e.within_target == (e.estimate_reliable and e.estimate_pct <= e.target_error_pct)
+        for k, e in quick.cuts.items():
+            f = full.cuts.get(k)
+            if f is not None and f.z_line_ohm and e.z_line_ohm:
+                assert 100 * abs(e.z_line_ohm / f.z_line_ohm - 1.0) <= e.estimate_pct
+                assert 100 * abs(e.delay_s_per_m / f.delay_s_per_m - 1.0) <= e.estimate_pct
+        assert all(not e.quick for e in full.cuts.values())
+
+
+def test_quick_in_the_service_flags_every_section_and_warns_once_per_channel(tmp_path, monkeypatch):
+    """si_extract(quick=True): the document says quick, every section entry is flagged, one quick warning
+    per channel; without quick no "quick" key (the document as before)."""
+    from pathlib import Path
+
+    from coppernicus.engine.si.extract import QUICK_TEXT
+    from coppernicus.service import si as S
+    monkeypatch.setenv(X.CACHE_ENV, str(tmp_path / "cache"))
+    project = Path(__file__).resolve().parents[1] / "examples" / "si" / "si-line.coppernicus.yml"
+    doc = S.si_extract(project, out_dir=tmp_path / "q", quick=True, material_ranges=False)
+    plain = S.si_extract(project, out_dir=tmp_path / "p", material_ranges=False)
+    assert doc["quick"] is True and "quick" not in plain
+    segs = [s for c in doc["channels"] for leg in c["legs"] for s in leg["segments"]]
+    assert segs and all(s["quick"] is True for s in segs)
+    assert not any("quick" in s for c in plain["channels"] for leg in c["legs"] for s in leg["segments"])
+    for c in doc["channels"]:
+        assert sum(1 for w in c["warnings"] if QUICK_TEXT in w) == 1
+
+
+def test_the_quick_target_defaults_to_5_round_trips_and_is_refused_above_10(tmp_path):
+    """si.options.quick_error_pct (owner ruling 2026-12-05): default the extractor's QUICK_TARGET_PCT, 5 (not
+    written then); a set value read back, written and passed to the extractor; 0 or below, above 10 (the
+    usual fabrication tolerance), not a number or true/false refused; the extractor refuses the same."""
+    from coppernicus.project import QUICK_ERROR_MAX_PCT, Project, SiOptions, SiProject
+    from coppernicus.service import si as S
+    assert SiOptions().quick_error_pct == X.QUICK_TARGET_PCT == 5.0
+    assert QUICK_ERROR_MAX_PCT == X.QUICK_TARGET_MAX_PCT == 10.0
+    assert X.ExtractorSettings().quick_error_pct == 5.0
+    assert "si" not in Project(si=SiProject(options=SiOptions(quick_error_pct=5.0))).to_dict()
+    for t in (0.5, 2, 10):
+        proj = Project(board="b.kicad_pcb", si=SiProject(options=SiOptions(quick_error_pct=float(t))))
+        path = tmp_path / f"p{t}.coppernicus.yml"
+        proj.save(path)
+        back = Project.load(path)
+        assert back.si.options.quick_error_pct == t
+        assert back.to_dict()["si"]["options"] == {"quick_error_pct": t}
+        assert S._settings(back, quick=True).quick_error_pct == t
+        assert S._settings(back).control.target_error_pct == 0.5        # the full level's stays its own
+    for bad, why in ((0, "above 0"), (-1, "above 0"), (10.5, "fabrication tolerance"), ("wide", "number"),
+                     (True, "number")):
+        path = tmp_path / "bad.coppernicus.yml"
+        path.write_text(f"board: b.kicad_pcb\nsi:\n  options:\n    quick_error_pct: {bad!r}\n")
+        with pytest.raises(ValueError, match="quick_error_pct") as e:
+            Project.load(path)
+        assert why in str(e.value)
+    for bad in (0.0, 10.5, float("nan"), True):
+        with pytest.raises(ValueError, match="quick_error_pct"):
+            X.ExtractorSettings(quick_error_pct=bad)
+
+
+def test_the_quick_target_is_a_judgement_only(tmp_path):
+    """The quick target judges, never extracts: not in the cache key; a second run at another target reads
+    every cut from the cache with the same numbers and judges them again; a section whose estimate lies
+    between the full level's 0.5 % and the quick level's 5 % is within the target in quick mode and above it
+    against the full level's target."""
+    board = syn.microstrip_board()
+    cache = X.ExtractionCache(tmp_path / "c")
+    at5 = _channel(board, cache, settings=X.ExtractorSettings(quick=True))
+    ests = [s.error_estimate_pct for s in at5.segments if s.error_estimate_pct is not None]
+    assert ests and all(0.5 < e <= 5.0 for e in ests)          # the synthetic microstrip's: about 1.8 %
+    assert all(s.within_target for s in at5.segments) and at5.within_target
+    at_full = _channel(board, cache, settings=X.ExtractorSettings(quick=True, quick_error_pct=0.5))
+    assert at_full.counts["solves"] == 0 and at_full.counts["cut_hits"] == at5.counts["distinct_cuts"]
+    assert not any(s.within_target for s in at_full.segments)
+    for a, b in zip(at5.segments, at_full.segments):
+        ea, eb = a.extraction, b.extraction
+        assert (ea.z_line_ohm, ea.delay_s_per_m, a.error_estimate_pct) == (eb.z_line_ohm, eb.delay_s_per_m,
+                                                                           b.error_estimate_pct)
+        assert b.extraction.target_error_pct == 0.5 and a.extraction.target_error_pct == 5.0
+    cut = next(iter(at5.segments)).cut
+    assert X.cache_key(cut, X.ExtractorSettings(quick=True)) == \
+        X.cache_key(cut, X.ExtractorSettings(quick=True, quick_error_pct=0.5))
+    e = X.extract_cut(cut, X.ExtractorSettings(quick=True, quick_error_pct=1.0), cache=cache)
+    assert e.from_cache and e.target_error_pct == 1.0 and e.within_target == (e.estimate_pct <= 1.0)
+
+
+def _quick_project(tmp_path, example: str, target=None):
+    """A copy of examples/si/<example> (with its board) whose si.options.quick_error_pct is ``target``."""
+    import shutil
+    from pathlib import Path
+
+    from coppernicus.project import Project
+    src = Path(__file__).resolve().parents[1] / "examples" / "si"
+    folder = tmp_path / f"{example}-{target}"
+    folder.mkdir(exist_ok=True)
+    shutil.copy(src / "si.kicad_pcb", folder / "si.kicad_pcb")
+    proj = Project.load(src / f"{example}.coppernicus.yml")
+    if target is not None:
+        proj.si.options.quick_error_pct = float(target)
+    path = folder / f"{example}.coppernicus.yml"
+    proj.save(path)
+    return path
+
+
+def test_the_quick_target_shows_in_the_document_and_never_changes_a_verdict(tmp_path, monkeypatch):
+    """si_extract(quick=True): the document, its text and the solve's page give the mode and the target in
+    use (default or set); a section above the quick target is reported, never a fail: the verdicts, the
+    failed and not-judged items and the exit code are the same at either target, and the second run reads
+    every cut from the cache."""
+    from coppernicus import cli
+    from coppernicus.engine.si.extract import QUICK_TEXT
+    from coppernicus.report import write_si_report
+    from coppernicus.service import si as S
+    from coppernicus.signal_integrity import si_text, solve_text
+    monkeypatch.setenv(X.CACHE_ENV, str(tmp_path / "cache"))
+    docs = {}
+    for target in (None, 1.0):
+        docs[target] = S.si_extract(_quick_project(tmp_path, "si-tight", target),
+                                    out_dir=tmp_path / f"o{target}", quick=True, material_ranges=False)
+    d5, d1 = docs[None], docs[1.0]
+    assert d5["extraction_mode"] == {"mode": "quick", "target_pct": 5.0, "target_default": True,
+                                     "target_key": "si.options.quick_error_pct",
+                                     "text": "quick: target 5 % (default), per-section estimate, pessimistic"}
+    assert d1["extraction_mode"]["text"] == "quick: target 1 % (set), per-section estimate, pessimistic"
+    assert "Extraction: quick: target 5 % (default)" in "\n".join(si_text(d5))
+    assert d1["stats"]["solves"] == 0
+    segs = {t: [s for c in d["channels"] for leg in c["legs"] for s in leg["segments"]]
+            for t, d in docs.items()}
+    assert all(1.0 < s["estimate_pct"] <= 5.0 for s in segs[None])
+    assert all(s["within_target"] for s in segs[None]) and not any(s["within_target"] for s in segs[1.0])
+    assert all("above the 1 % target (reported, not a fail)" in s["accuracy_reason"] for s in segs[1.0])
+    for key in ("verdict", "failed", "not_judged"):
+        assert d5[key] == d1[key]
+    assert [s["verdict"] for s in segs[None]] == [s["verdict"] for s in segs[1.0]]
+    assert cli._exit_for_si(d5) == cli._exit_for_si(d1)
+    warn = next(w for c in d1["channels"] for w in c["warnings"] if QUICK_TEXT in w)
+    assert "quick target 1 % (set; default 5 %" in warn and "the full level" in warn
+    assert "never a fail" in warn
+    plain = S.si_extract(_quick_project(tmp_path, "si-tight"), out_dir=tmp_path / "full",
+                         material_ranges=False)
+    assert plain["extraction_mode"]["text"] == "full: target 0.5 % (default)"
+    solved = S.solve_si(_quick_project(tmp_path, "si-line", 2.0), out_dir=tmp_path / "solve", quick=True)
+    assert solved["extraction_mode"]["text"].startswith("quick: target 2 % (set)")
+    assert "Extraction: quick: target 2 % (set)" in "\n".join(solve_text(solved))
+    page = write_si_report(solved, tmp_path / "page.html").read_text(encoding="utf-8")
+    assert "Extraction: quick: target 2 % (set), per-section estimate, pessimistic" in page
+
+
+def test_the_quick_estimate_covers_the_layer_change_cut_the_old_constant_did_not():
+    """The reason the quick level's constant bound (2.25 %) could not stay: on the synthetic layer change one
+    cut's 2h value lies more than 2.25 % from the full extraction's; the per-cut estimate covers it, as every
+    cut of the board."""
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = X.ExtractionCache(Path(tmp))
+        full = _channel(syn.layer_change_board(), cache, workers=2)
+        quick = _channel(syn.layer_change_board(), cache, settings=X.ExtractorSettings(quick=True), workers=2)
+    errs = []
+    for k, q in quick.cuts.items():
+        f = full.cuts.get(k)
+        if f is None or not f.z_line_ohm or not q.z_line_ohm:
+            continue
+        err = 100 * max(abs(q.z_line_ohm / f.z_line_ohm - 1.0), abs(q.delay_s_per_m / f.delay_s_per_m - 1.0))
+        assert err <= q.estimate_pct
+        errs.append(err)
+    assert errs and max(errs) > 2.25
+
+
+def test_the_quick_flag_on_the_command_line():
+    from coppernicus import cli
+    ap = cli.build_parser()
+    for cmd in ("extract", "solve", "sweep"):
+        assert ap.parse_args(["si", cmd, "p.coppernicus.yml", "--quick"]).quick is True
+        assert ap.parse_args(["si", cmd, "p.coppernicus.yml"]).quick is False

@@ -911,7 +911,7 @@ def _cmd_si_extract(args) -> int:
         print(f"Extraction of {name}: {estimate['text']}", file=stream, flush=True)
     try:
         doc = service.si_extract(args.project, channels=args.channel, out_dir=out_dir, workers=args.workers,
-                                 progress=progress, said=said)
+                                 progress=progress, said=said, quick=args.quick)
     except ServiceError as e:
         return _fail(args, e.code, e.message, e.hint)
     if args.json:
@@ -944,7 +944,8 @@ def _cmd_si_solve(args) -> int:
         print(f"Estimate: {estimate['text']}", file=stream, flush=True)
     try:
         doc = service.solve_si(args.project, channel=args.channel, confirm_large=args.confirm_large,
-                               out_dir=out_dir, workers=args.workers, progress=progress, said=said)
+                               out_dir=out_dir, workers=args.workers, progress=progress, said=said,
+                               quick=args.quick)
         if args.csv:
             doc["csv_file"] = write_solve_csv(doc, args.csv).resolve().as_posix()
         if args.html is not None:
@@ -993,7 +994,7 @@ def _cmd_si_sweep(args) -> int:
     try:
         doc = service.solve_si(args.project, channel=args.channel, sweep=args.kind or True,
                                confirm_large=args.confirm_large, out_dir=out_dir, workers=args.workers,
-                               progress=progress, said=said)
+                               progress=progress, said=said, quick=args.quick)
         if args.csv:
             doc["csv_file"] = write_sweep_verdict_csv(doc, args.csv).resolve().as_posix()
         if args.html is not None:
@@ -1428,6 +1429,10 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--workers", type=int, metavar="N",
                    help="processes for the cuts to solve (default: 1 in the app, else the CPUs but one, at "
                         "most 6; one for a channel with few cuts)")
+    q.add_argument("--quick", action="store_true",
+                   help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check or "
+                        "skin factor; each Z0 and delay estimated from its 4h -> 2h change, within the "
+                        "target when at most si.options.quick_error_pct (default 5 %%; flagged)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each leg as it is extracted")
     q.add_argument("--json", action="store_true",
                    help="print a JSON summary on stdout (for scripts and agents)")
@@ -1449,6 +1454,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "steps")
     q.add_argument("--workers", type=int, metavar="N",
                    help="processes for the cuts to solve (as si extract)")
+    q.add_argument("--quick", action="store_true",
+                   help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check or "
+                        "skin factor; each Z0 and delay estimated from its 4h -> 2h change, within the "
+                        "target when at most si.options.quick_error_pct (default 5 %%; flagged)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")
@@ -1491,6 +1500,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "this machine's memory or the run budget's steps; the sweep's totals are never "
                         "refused")
     q.add_argument("--workers", type=int, metavar="N", help="processes for the cuts to solve")
+    q.add_argument("--quick", action="store_true",
+                   help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check or "
+                        "skin factor; each Z0 and delay estimated from its 4h -> 2h change, within the "
+                        "target when at most si.options.quick_error_pct (default 5 %%; flagged)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each run and stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")

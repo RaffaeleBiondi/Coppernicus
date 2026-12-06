@@ -115,6 +115,12 @@ UNITLESS = {"index", "depth", "leg", "next_kb", "eps_eff", "eps_r", "eps_r_fring
 # Task 3.6: a material range's assumed εr or loss tangent and its range's ends (ratios, no unit)
 UNITLESS |= {"epsilon_r", "epsilon_r_low", "epsilon_r_high", "loss_tangent", "loss_tangent_low",
              "loss_tangent_high"}
+# Task sectmerge: the section-merging counts (per channel and in the stats)
+UNITLESS |= {"d_rel_situations", "d_rel_solves", "pieces_before_pruning", "pieces_uniform_within_d_rel",
+             "pieces_joined", "pieces_after_pruning", "coarse_solves", "merge_groups", "pieces_merged",
+             "pieces_after_merging"}
+# Task sectmerge: the far hold's counts (per channel and in the stats)
+UNITLESS |= {"sections_held_far", "pieces_held_far"}
 
 
 def _unit_problems(doc, path="$"):
