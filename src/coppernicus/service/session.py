@@ -2100,6 +2100,11 @@ class Session:
         return compare_summaries(a.summary, b.summary)
 
     # ================================================================== misc
+    def solving(self):
+        """The session's solve lock, for service modules (``with session.solving():``): one solve at a
+        time per session, the PDN solves and the SI ones alike (Step E review W I3)."""
+        return self._solve_lock
+
     def out_dir(self) -> Path:
         """Where maps go unless a folder is given: the session's folder, created on first use
         (a fresh folder under the system temp directory by default, never a board's folder)."""

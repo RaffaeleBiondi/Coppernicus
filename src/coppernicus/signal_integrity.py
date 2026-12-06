@@ -588,7 +588,7 @@ def solve_verdict(corners: Dict[str, Sequence[Verdict]]) -> Tuple[str, str, List
     return verdict, SOLVE_NOTE, failed, not_judged
 
 
-def _solve_channel(doc: Dict[str, Any], entries: Dict[str, Sequence[Verdict]], ext: SiChannelResult
+def solve_channel_doc(doc: Dict[str, Any], entries: Dict[str, Sequence[Verdict]], ext: SiChannelResult
                    ) -> Dict[str, Any]:
     """One solved channel's document with its verdict: its Z0 sections (as ``si extract`` judges them)
     with every corner's waveform verdicts (fail > not judged with a limit > pass > nothing judged);
@@ -611,10 +611,10 @@ def solve_summary(channels: Sequence[Tuple[Dict[str, Any], Dict[str, Sequence[Ve
                   warnings: Sequence[str], versions: Dict[str, Any], estimate: Dict[str, Any],
                   stats: Dict[str, Any], project: str = "") -> Dict[str, Any]:
     """The ``si solve`` document (before the service stamps the mesher and the summary file): kind,
-    verdict (error when a channel was blocked, else as :func:`_solve_channel` over the channels) and
+    verdict (error when a channel was blocked, else as :func:`solve_channel_doc` over the channels) and
     note, failed, not_judged, channels (a blocked one as :func:`blocked_doc`, in the order asked for),
     assumptions, warnings, versions, estimate, stats. The CLI maps the verdict to exit codes 2, 1, 3, 0."""
-    docs = [_solve_channel(doc, entries, ext) for doc, entries, ext in channels]
+    docs = [solve_channel_doc(doc, entries, ext) for doc, entries, ext in channels]
     failed = [x for d in docs for x in d["failed"]]
     held = [x for d in docs for x in d["not_judged"]]
     held += [{"channel": b["name"], "check": "model", "item": b["error"]["code"], "verdict": NOT_JUDGED,

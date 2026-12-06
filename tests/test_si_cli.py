@@ -825,14 +825,14 @@ def test_a_workers_count_given_is_one_when_frozen_and_at_most_the_cpus(monkeypat
     from coppernicus import bootstrap_triangle
     monkeypatch.setattr(os, "cpu_count", lambda: 10)
     monkeypatch.setattr(bootstrap_triangle, "frozen", lambda: False)
-    assert service._workers(4)[0] == 4 and service._workers(64)[0] == 10
+    assert service.resolve_workers(4)[0] == 4 and service.resolve_workers(64)[0] == 10
     monkeypatch.setattr(bootstrap_triangle, "frozen", lambda: True)
-    n, policy = service._workers(4)
+    n, policy = service.resolve_workers(4)
     assert n == 1 and "packaged app" in policy
     doc = _extract(_project(tmp_path, S.microstrip_board, [_channel()]), workers=4)
     assert doc["settings"]["workers"] == 1
     with pytest.raises(ServiceError) as e:
-        service._workers(0)
+        service.resolve_workers(0)
     assert e.value.code == "invalid_input"
 
 
@@ -1275,7 +1275,7 @@ def test_an_engine_error_in_one_channel_is_its_error_entry_and_the_others_run(tm
 
 
 def test_an_engine_error_in_one_channels_estimate_is_its_error_entry(tmp_path, monkeypatch):
-    _failing(monkeypatch, "B", "_estimate")
+    _failing(monkeypatch, "B", "extraction_estimate")
     path = _project(tmp_path, S.microstrip_board, [_channel(name="A"), _channel(name="B")])
     est = service.si_extract_estimate(path)
     a, b = est["channels"]

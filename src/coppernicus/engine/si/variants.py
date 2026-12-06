@@ -396,8 +396,9 @@ def _no_counts(keys: Sequence[str]) -> Dict[str, Dict[str, int]]:
     return {"low": _counts({}, keys), "high": _counts({}, keys), "nominal": _counts({}, keys)}
 
 
-def _legs_counts(exts: Sequence[ChannelExtraction], keys: Sequence[str]) -> Dict[str, int]:
-    """The counts of one variant's legs (module docstring "Cache"): the solver runs and the cache's
+def extraction_counts(exts: Sequence[ChannelExtraction], keys: Sequence[str]) -> Dict[str, int]:
+    """The counts of one run's legs (module docstring "Cache"; a variant's, or a sweep run's, ``keys`` from
+    :func:`count_keys`): the solver runs and the cache's
     counters summed; ``distinct_cuts`` the union of the legs' cut keys (a cut that failed in a leg counted
     once by its key when it is a segment's own, else once per leg: its key is not kept); ``cut_hits`` the
     distinct cuts read from the cache that no leg of this run solved."""
@@ -458,23 +459,58 @@ def extract_variants(board: Union[Board, BoardSnapshot], legs: Sequence[Tuple[Ne
     keys = count_keys(cache)
     out: List[VariantExtraction] = []
     for v in variants:
-        board_v, stack_v = apply_variant(board, stackup, v)
-        settings_v = variant_settings(settings, v)
+        pv = prepare_variant(board, stackup, settings, legs, v)
         got: List[VariantLeg] = []
-        for graph, path in legs:
-            g, p = graph, path
-            if v.geometry:
-                g = net_graph(board_v, graph.net)
-                p = variant_path(path, g)
-            ext = extract_channel(board_v, g, p, reference_nets, stack_v, window_mm=window_mm,
-                                  settings=settings_v, cache=cache, workers=workers, t_r_s=t_r_s,
+        for g, p in pv.legs:
+            ext = extract_channel(pv.board, g, p, reference_nets, pv.stackup, window_mm=window_mm,
+                                  settings=pv.settings, cache=cache, workers=workers, t_r_s=t_r_s,
                                   waveform_error_pct_of_swing=waveform_error_pct_of_swing)
             got.append(VariantLeg(g, p, ext))
-        new = [w for w in stack_v.warnings if w not in stackup.warnings] + _mask_warnings(stack_v, v)
-        out.append(VariantExtraction(v, board_v, stack_v, settings_v, tuple(got),
-                                     _legs_counts([leg.extraction for leg in got], keys), describe(v),
-                                     tuple(dict.fromkeys(new))))
+        out.append(VariantExtraction(v, pv.board, pv.stackup, pv.settings, tuple(got),
+                                     extraction_counts([leg.extraction for leg in got], keys), describe(v),
+                                     tuple(dict.fromkeys(pv.stackup_warnings + pv.mask_warnings))))
     return tuple(out)
+
+
+@dataclass(frozen=True, eq=False)
+class PreparedVariant:
+    """A variant applied to a channel before its extraction (:func:`prepare_variant`): its board (an engine
+    Board with no path), SI stackup and extractor settings, the legs ((graph, path) on its board, the
+    nominal's objects when the variant changes no geometry), the stackup warnings the nominal does not have
+    and the mask notes (:func:`_mask_warnings`)."""
+    variant: StackupVariant
+    board: Board
+    stackup: SiStackup
+    settings: ExtractorSettings
+    legs: Tuple[Tuple[NetGraph, NetPath], ...]
+    stackup_warnings: Tuple[str, ...]
+    mask_warnings: Tuple[str, ...]
+
+
+def prepare_variant(board: Union[Board, BoardSnapshot], stackup: SiStackup,
+                    settings: Optional[ExtractorSettings], legs: Sequence[Tuple[NetGraph, NetPath]],
+                    variant: StackupVariant) -> PreparedVariant:
+    """``variant`` applied to ``board`` and ``stackup`` (:func:`apply_variant`) with its extractor settings
+    (:func:`variant_settings`) and the channel's ``legs`` ((graph, path) of the nominal board) on its
+    board: a thickness variant rebuilds each net's graph on it once and re-expresses each path
+    (:func:`variant_path`). What :func:`extract_variants` and the sweep (``service.si_sweep``) both extract
+    a variant from (Step E review W I3). Raises ValueError for an etch the settings refuse and
+    :class:`EngineError` as :func:`apply_variant`."""
+    board_v, stack_v = apply_variant(board, stackup, variant)
+    settings_v = variant_settings(settings, variant)
+    graphs: Dict[str, NetGraph] = {}
+    out: List[Tuple[NetGraph, NetPath]] = []
+    for graph, path in legs:
+        g, p = graph, path
+        if variant.geometry:
+            g = graphs.get(graph.net)
+            if g is None:
+                g = graphs[graph.net] = net_graph(board_v, graph.net)
+            p = variant_path(path, g)
+        out.append((g, p))
+    new = tuple(w for w in stack_v.warnings if w not in stackup.warnings)
+    return PreparedVariant(variant, board_v, stack_v, settings_v, tuple(out), new,
+                           tuple(_mask_warnings(stack_v, variant)))
 
 
 # ====================================================================== material ranges (Task 4.1)

@@ -90,13 +90,13 @@ def _r_project(tmp_path, sweep=None, extra=None, **kw):
 def _spy_runs(monkeypatch):
     """Record each transient run of the service: (the run's _Ready, its waves), full precision."""
     seen = []
-    real = service._run
+    real = service.run_corners
 
     def run(r, *a, **kw):
         out = real(r, *a, **kw)
         seen.append((r, out[2]))
         return out
-    monkeypatch.setattr(service, "_run", run)
+    monkeypatch.setattr(service, "run_corners", run)
     return seen
 
 
@@ -242,6 +242,47 @@ def test_a_stackup_sweep_reextracts_each_variant_and_reports_its_hits(tmp_path, 
         c = run["counts"]
         assert c["solves"] == 0 and c["cut_hits"] == c["distinct_cuts"] > 0, (label, c)
         assert _z0(run) == pytest.approx(_z0(runs[label]), rel=EXACT, abs=0.0)
+
+
+def test_each_extracting_run_walks_its_legs_once(tmp_path, monkeypatch):
+    """Step E fix W ruling 2 (review W I3): the sweep's estimate walks each extracting run's legs (the
+    nominal and each stackup variant) and that run's extraction reuses those walks: one PathCutter per leg
+    per run, and every leg extracted with one."""
+    made, given = [], []
+    real_cutter, real_extract = service.PathCutter, service.extract_channel
+
+    def cutter(*a, **k):
+        made.append(1)
+        return real_cutter(*a, **k)
+
+    def extract(*a, **k):
+        given.append(k.get("cutter") is not None)
+        return real_extract(*a, **k)
+    monkeypatch.setattr(service, "PathCutter", cutter)
+    monkeypatch.setattr(service, "extract_channel", extract)
+    path = _project(tmp_path, [_line_channel()],
+                    extra={"si": {"channels": [_line_channel()], "stackup_variants": VARIANTS[:2]}})
+    service.si_extract_estimate(path, material_ranges=False)
+    legs = len(made)
+    assert legs >= 1
+    made.clear()
+    _solve(path, sweep=["stackup_variants"], workers=1)
+    assert len(made) == 3 * legs                    # the nominal and two variants, each leg walked once
+    assert given and all(given)
+
+
+def test_the_sweep_uses_only_the_public_names_of_the_service_and_the_engine():
+    """Step E review W I3: ``service/si_sweep.py`` reaches ``service.si`` (S), ``engine.si.variants`` (V),
+    ``signal_integrity`` (SI) and the session through their documented names only: no attribute of theirs
+    that starts with an underscore."""
+    import ast
+
+    import coppernicus.service.si_sweep as sweep_module
+    tree = ast.parse(Path(sweep_module.__file__).read_text(encoding="utf-8"))
+    private = sorted({f"{n.value.id}.{n.attr}" for n in ast.walk(tree)
+                      if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+                      and n.value.id in ("S", "V", "SI", "session") and n.attr.startswith("_")})
+    assert private == []
 
 
 def test_a_variant_the_board_cannot_take_is_that_run_s_error(tmp_path):
@@ -447,8 +488,8 @@ def test_a_run_over_the_run_budget_is_refused_before_any_transient(tmp_path, mon
     one = _single_first_pair(path)
     monkeypatch.setattr(so, "DEFAULT_MAX_STEPS", one - 1)
     ran = []
-    real = service._run
-    monkeypatch.setattr(service, "_run", lambda *a, **k: (ran.append(1), real(*a, **k))[1])
+    real = service.run_corners
+    monkeypatch.setattr(service, "run_corners", lambda *a, **k: (ran.append(1), real(*a, **k))[1])
     with pytest.raises(ServiceError) as e:
         _solve(path, sweep=True)
     assert e.value.code == "solve_too_large" and "run nominal" in e.value.message
@@ -466,9 +507,9 @@ def test_the_extraction_estimate_is_said_before_any_extraction(tmp_path, monkeyp
     run's acceptance halved its step; no run's own estimate (one line per part of the sweep's)."""
     from coppernicus.engine.si import extract as X
     events = []
-    real_cut, real_run = X._cut_result, service._run
+    real_cut, real_run = X._cut_result, service.run_corners
     monkeypatch.setattr(X, "_cut_result", lambda *a, **k: (events.append("cut"), real_cut(*a, **k))[1])
-    monkeypatch.setattr(service, "_run", lambda *a, **k: (events.append("run"), real_run(*a, **k))[1])
+    monkeypatch.setattr(service, "run_corners", lambda *a, **k: (events.append("run"), real_run(*a, **k))[1])
     path = _project(tmp_path, [_line_channel()],
                     extra={"si": {"channels": [_line_channel()], "stackup_variants": VARIANTS[:2]}})
     said = []
@@ -550,7 +591,7 @@ def test_a_cancel_before_the_first_run_is_solved_is_the_call_s_cancelled(tmp_pat
 def test_a_failing_run_is_its_error_and_the_finished_runs_are_kept(tmp_path, monkeypatch):
     """Brief 3.6: a run that fails (over the run budget while it runs, or an engine error) is reported as
     that run's error; the finished runs are kept and written; the sweep's verdict is error (exit 2)."""
-    real = service._run
+    real = service.run_corners
 
     def run(r, *a, **kw):
         value = next((m.values.get("r_ohm") for m in r.built.lumped if m.kind == "part"), None)
@@ -559,7 +600,7 @@ def test_a_failing_run_is_its_error_and_the_finished_runs_are_kept(tmp_path, mon
         if value == 68.0:
             raise RuntimeError("the engine broke")
         return real(r, *a, **kw)
-    monkeypatch.setattr(service, "_run", run)
+    monkeypatch.setattr(service, "run_corners", run)
     doc = _solve(_r_project(tmp_path), sweep=True)
     runs = _by_label(doc)
     assert doc["verdict"] == "error"

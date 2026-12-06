@@ -787,7 +787,7 @@ def test_the_merge_tolerance_option_round_trips_and_is_omitted_at_its_default(tm
         back = Project.load(path)
         assert back.si.options.merge_tolerance_pct == tol
         assert back.to_dict()["si"]["options"] == {"merge_tolerance_pct": tol}
-        assert S._settings(back).merge_tolerance_pct == tol
+        assert S.project_settings(back).merge_tolerance_pct == tol
     for bad in (-0.1, "wide", True):
         path = tmp_path / "bad.coppernicus.yml"
         path.write_text(f"board: b.kicad_pcb\nsi:\n  options:\n    merge_tolerance_pct: {bad!r}\n")
@@ -858,8 +858,8 @@ def test_the_quick_target_defaults_to_5_round_trips_and_is_refused_above_10(tmp_
         back = Project.load(path)
         assert back.si.options.quick_error_pct == t
         assert back.to_dict()["si"]["options"] == {"quick_error_pct": t}
-        assert S._settings(back, quick=True).quick_error_pct == t
-        assert S._settings(back).control.target_error_pct == 0.5        # the full level's stays its own
+        assert S.project_settings(back, quick=True).quick_error_pct == t
+        assert S.project_settings(back).control.target_error_pct == 0.5      # the full level's stays its own
     for bad, why in ((0, "above 0"), (-1, "above 0"), (10.5, "fabrication tolerance"), ("wide", "number"),
                      (True, "number")):
         path = tmp_path / "bad.coppernicus.yml"
