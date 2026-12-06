@@ -80,8 +80,9 @@ def hold_board():
 def test_d_rel_rule_takes_two_grid_points_in_a_row_and_interpolates_the_decay():
     t = X.D_REL_THRESHOLD_PCT
     assert X._d_rel_h([(2.0, 0.01), (3.0, 0.01)]) == 2.0
+    # the rule's own interpolation written out: the same operations, 1e-12 relative covers their rounding
     assert X._d_rel_h([(2.0, 1.0), (3.0, 0.01), (5.0, 0.03), (8.0, 0.01), (12.0, 0.01)]) == pytest.approx(
-        5.0 + 3.0 * math.log(0.03 / t) / math.log(0.03 / 0.01))
+        5.0 + 3.0 * math.log(0.03 / t) / math.log(0.03 / 0.01), rel=1e-12, abs=0.0)
     assert X._d_rel_h([(2.0, 1.0), (3.0, 0.01)]) is None             # one point below: not decided
     assert X._d_rel_h([(2.0, math.inf), (3.0, 0.01), (5.0, 0.01)]) == 3.0
 
@@ -300,7 +301,10 @@ def test_a_window_grown_to_4x_holds_its_far_copper_by_default(tmp_path):
     assert len(held) == 1
     s = held[0]
     lo, hi = s.cut.window_mm
-    assert s.window_mm == pytest.approx(0.5 * (hi - lo)) and s.window_mm == pytest.approx(4 * 6.0)
+    # the default window 30 h = 6 mm doubled twice, and the cut's half width: exact doublings and one
+    # subtraction, so 1e-12 relative (rounding only, the same on every OS)
+    assert s.window_mm == pytest.approx(0.5 * (hi - lo), rel=1e-12, abs=0.0)
+    assert s.window_mm == pytest.approx(4 * 6.0, rel=1e-12, abs=0.0)
     far = {c.net for c in s.cut.copper if (c.net or "").startswith(X.FAR_PREFIX)}
     assert far == {f"{X.FAR_PREFIX}FAR{k}" for k in range(3)}
     assert set(s.extraction.names) == {X.LINE, "neighbour:WIDE"}
@@ -334,6 +338,108 @@ def test_a_cut_the_mesher_refuses_is_solved_once_more_on_the_grid(tmp_path, monk
     monkeypatch.setattr(X, "_SECTMERGE", False)
     with pytest.raises(RuntimeError, match="covers the copper"):
         X._cut_result(cut, X.ExtractorSettings(), X.cache_key(cut))
+
+
+def test_only_a_mesher_refusal_gets_the_snapped_retry(tmp_path, monkeypatch):
+    """Step F review M7: another failure (here a check of the extrapolated matrix) is raised at once, with no
+    second full extraction and no "the mesher refused" warning."""
+    cut = _channel(syn.microstrip_board(), X.ExtractionCache(tmp_path / "a")).segments[0].cut
+    calls = []
+
+    def fail(section, mesh, control):
+        calls.append(1)
+        raise RuntimeError("the extrapolated matrix is not positive definite")
+    monkeypatch.setattr(X, "extract_section", fail)
+    with pytest.raises(RuntimeError, match="not positive definite"):
+        X._cut_result(cut, X.ExtractorSettings(), X.cache_key(cut))
+    assert len(calls) == 1
+    assert X._mesher_refused(RuntimeError("the mesh covers the copper of 'signal'"))
+    assert not X._mesher_refused(RuntimeError("C is not positive definite"))
+
+
+# ---- review minors: the relevance situation, pruning and merging conditions, failures reported -------------
+
+
+def test_d_rel_fills_every_copper_layer_of_its_situation_whatever_the_order():
+    """Step F review M3: a situation's d_rel cuts fill every copper layer any of its sections' start, middle
+    or end cuts has (filling more never lowers the spread: conservative), the same in either order."""
+    from types import SimpleNamespace as NS
+    plane = CutCopper("reference", "GND", "In1.Cu", -2.0, 2.0, -0.235, -0.2)
+    a = _cut([plane])
+    inner = CutCopper("neighbour", "B", "In2.Cu", 1.0, 1.5, -0.5, -0.465)
+    b_end = _cut([plane, inner])
+    sa, sb = NS(cut=a, cut_start=a, cut_end=a), NS(cut=a, cut_start=a, cut_end=b_end)
+    assert X.situation_key(a) == X.situation_key(b_end)
+    for order in ((sa, sb), (sb, sa)):
+        layers = X._situation_layers(order)[X.situation_key(a)]
+        assert ("In2.Cu" in {x[2] for x in layers})
+        fill = X._d_rel_cuts(a, 2.0, 0.2, layers)[0][1]
+        assert any(c.layer == "In2.Cu" for c in fill.copper)
+
+
+def _sections_for(grown_spec):
+    """grown entries (section, w0, window, blocking) of stand-in sections for _prune/_merge's conditions."""
+    from types import SimpleNamespace as NS
+    out = []
+    for i, (refs, width) in enumerate(grown_spec):
+        sec = NS(index=i, layer_id=0, width_mm=width, references=refs, end=NS(kind="joint"), cut=None)
+        out.append((sec, 6.0, NS(window=6.0, failed=None, beyond_kb={}), []))
+    return out
+
+
+def test_pruning_joins_only_sections_with_one_set_of_references(monkeypatch):
+    """Step F review M5: two adjacent pieces with one signature but different confirmed references stay
+    apart (the joined piece would take its first section's no-reference verdict)."""
+    cut = _cut([CutCopper("reference", "GND", "In1.Cu", -2.0, 2.0, -0.235, -0.2)])
+    monkeypatch.setattr(X, "situation_key", lambda c: "k")
+    rel = {"k": X.Relevance(0.2, 1.0, ())}
+    for refs, joined in (((("GND",), ("GND",)), 2), ((("GND",), ("PWR",)), 0)):
+        grown = _sections_for([(refs[0], 0.2), (refs[1], 0.2)])
+        final = [[X._Piece(0.0, 1.0, True, cut, cut, cut)], [X._Piece(1.0, 2.0, True, cut, cut, cut)]]
+        counts = {}
+        X._prune(grown, final, rel, counts, X._Runner(1))
+        assert counts["pieces_joined"] == joined
+
+
+def test_merging_requires_one_line_width(tmp_path, monkeypatch):
+    """Step F review M6: pieces of two widths are not merged (a merged segment takes its first section's
+    width, hence its R_dc, for its whole length), however close their 2h values."""
+    cut = _cut([CutCopper("reference", "GND", "In1.Cu", -2.0, 2.0, -0.235, -0.2)])
+    monkeypatch.setattr(X, "coarse_lines", lambda cuts, *a, **k: {c.key: (50.0, 6e-9, 1e-12) for c in cuts})
+    for widths, groups in (((0.2, 0.2), 1), ((0.2, 0.25), 0)):
+        grown = _sections_for([(("GND",), widths[0]), (("GND",), widths[1])])
+        final = [[X._Piece(0.0, 1.0, True, cut, cut, cut)], [X._Piece(1.0, 2.0, True, cut, cut, cut)]]
+        counts = {}
+        X._merge(grown, final, X.ExtractorSettings(), X.ExtractionCache(tmp_path / "c"), X._Runner(1), counts)
+        assert counts["merge_groups"] == groups
+
+
+def test_d_rel_and_2h_failures_are_counted_and_said(tmp_path, monkeypatch):
+    """Step F review M4 and M12: a failed d_rel solve is in its situation's Relevance (with its error), in
+    the counts and in the notes (the channel's warnings), never dropped; a failed 2h solve likewise."""
+    from coppernicus.engine.si.sections import PathCutter
+    board = syn.microstrip_board()
+    g = net_graph(board, "SIG")
+    cutter = PathCutter(board, g, g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id), REFS,
+                        syn.si_materials())
+    base = cutter.sections(None)
+
+    def refuse(cut, settings):
+        raise RuntimeError("the mesh covers the copper of 'signal'")
+    monkeypatch.setattr(X, "_d_rel_job", refuse)
+    monkeypatch.setattr(X, "_coarse_job", refuse)
+    counts, notes = {}, []
+    rel = X._relevance(cutter, base.sections, X.ExtractorSettings(), X.ExtractionCache(tmp_path / "c"),
+                       X._Runner(1), counts, notes)
+    r = rel[X.situation_key(base.sections[0].cut)]
+    assert r.d_rel_mm is None and r.failures and "covers the copper" in r.failures[0]
+    assert counts["d_rel_failures"] > 0 and counts["d_rel_solves"] == 0
+    assert any("relevance distance" in n and "failed" in n for n in notes)
+    got = X.coarse_lines([base.sections[0].cut], X.ExtractorSettings(), X.ExtractionCache(tmp_path / "d"),
+                         X._Runner(1), counts, notes)
+    assert got == {base.sections[0].cut.key: None}
+    assert counts["coarse_failures"] == 1 and counts["coarse_solves"] == 0
+    assert any(n.startswith("a 2h solve failed") for n in notes)
 
 
 # ---- memory admission --------------------------------------------------------------------------------------

@@ -483,7 +483,8 @@ def _leg_doc(leg: SiLeg, ch: SiChannelResult) -> Dict[str, Any]:
             "unique": leg.unique, "segments": [_segment_doc(s, ch) for s in leg.segments],
             "regions": [dict(r, length_mm=r["end_mm"] - r["start_mm"]) for r in leg.regions],
             "discontinuities": [_discontinuity_doc(d) for d in leg.discontinuities],
-            "issues": list(leg.issues), "accuracy": dict(leg.accuracy)}
+            "issues": list(leg.issues), "accuracy": dict(leg.accuracy),
+            "relevance": [dict(r) for r in leg.relevance]}
 
 
 def channel_doc(ch: SiChannelResult, files: Tuple[str, str] = ("", "")) -> Dict[str, Any]:

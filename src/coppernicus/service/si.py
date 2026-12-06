@@ -1073,6 +1073,9 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
                         "items": list(r.items)} for r in ext.regions]
         out.discontinuities = [_discontinuity(d) for d in disc.discontinuities]
         out.issues = [{"kind": i.kind, "message": i.message} for i in ext.issues]
+        out.relevance = [{"layer": r.layer, "h_mm": float(r.h_mm), "d_rel_mm": _f(r.d_rel_mm),
+                          "d_rel_over_h": _f(r.d_rel_h), "why": r.why or None, "failures": list(r.failures)}
+                         for r in ext.relevance]                     # review M4
         assumptions += list(ext.assumptions) + list(disc.assumptions)
         assumptions += [a for d in disc.discontinuities for a in d.assumptions]
         warnings += [f"leg {leg.index} ({leg.net}): {w}" for w in list(ext.warnings) + list(disc.warnings)]
@@ -1096,7 +1099,8 @@ def _extract(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings
 #: The section-merging counts the document reports (per channel in its counts, summed in the stats).
 MERGE_COUNTS = ("d_rel_situations", "d_rel_solves", "pieces_before_pruning", "pieces_uniform_within_d_rel",
                 "pieces_joined", "pieces_after_pruning", "coarse_solves", "merge_groups", "pieces_merged",
-                "pieces_after_merging", "sections_held_far", "pieces_held_far")
+                "pieces_after_merging", "sections_held_far", "pieces_held_far", "d_rel_failures",
+                "coarse_failures")
 
 
 def _quick_warning(n_segments: int, settings: ExtractorSettings) -> str:

@@ -121,6 +121,8 @@ UNITLESS |= {"d_rel_situations", "d_rel_solves", "pieces_before_pruning", "piece
              "pieces_after_merging"}
 # Task sectmerge: the far hold's counts (per channel and in the stats)
 UNITLESS |= {"sections_held_far", "pieces_held_far"}
+# FX-E: the relevance distance in multiples of h (review M4), the d_rel and 2h failures (review M12)
+UNITLESS |= {"d_rel_over_h", "d_rel_failures", "coarse_failures"}
 
 
 def _unit_problems(doc, path="$"):

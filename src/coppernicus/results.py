@@ -1001,6 +1001,9 @@ class SiLeg:
     discontinuities: List[SiDiscontinuity] = field(default_factory=list)
     issues: List[Dict[str, Any]] = field(default_factory=list)        # {kind, message}
     accuracy: Dict[str, float] = field(default_factory=dict)
+    # section merging: the relevance distance per layer situation {layer, h_mm, d_rel_mm, d_rel_over_h, why,
+    # failures} (None d_rel: not found, ``why`` says so; nothing pruned or held there)
+    relevance: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
