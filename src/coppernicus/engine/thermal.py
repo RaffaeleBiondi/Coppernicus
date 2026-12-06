@@ -31,6 +31,7 @@ import inspect
 import math
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Callable, Dict, List, Optional, Tuple
 
 import kipi
@@ -44,15 +45,8 @@ from kipi.dc.pi.report import layer_temps
 from kipi.dc.pi.tree import solve_tree
 from kipi.dc.solver import SolveError
 from kipi.dc.solver.setup import REF_TEMP_C, RHO_CU_OHM_MM
-from kipi.dc.thermal.cosim import (
-    ThermalResult,
-    _copper_heat,
-    _Heat,
-    _link_loss,
-    _vrm_heat,
-    load_powers,
-    solve_electrothermal,
-)
+from kipi.dc.thermal import cosim as _cosim
+from kipi.dc.thermal.cosim import ThermalResult, solve_electrothermal
 from kipi.dc.thermal.materials import coating_k
 from kipi.dc.thermal.model import (
     H_NATURAL_W_M2K,
@@ -73,6 +67,15 @@ from coppernicus.project import Project, ThermalOptions
 from coppernicus.results import BoardTemperature, LayerTemperature, TemperatureMap, TreeResult
 from coppernicus.temperature import apply_thermal_limits
 
+# KiPI's heat functions :func:`_heat` builds the heat with, taken by name: on a KiPI without
+# one this module still imports (the app's thermal page imports it at start) and
+# :func:`heat_seam_problem` says which one is missing (None here), never an ImportError.
+_copper_heat = getattr(_cosim, "_copper_heat", None)
+_Heat = getattr(_cosim, "_Heat", None)
+_link_loss = getattr(_cosim, "_link_loss", None)
+_vrm_heat = getattr(_cosim, "_vrm_heat", None)
+load_powers = getattr(_cosim, "load_powers", None)
+
 # KiPI's settling rule (cosim.py:308): the last iteration changed no cell by more than this
 # share of the peak rise.
 SETTLE_SHARE = 0.05
@@ -80,7 +83,17 @@ SETTLE_SHARE = 0.05
 # :123-243), with their parameters, and the _Heat methods it calls.
 HEAT_SEAMS = {"_copper_heat": ["heat", "tree", "links"], "_vrm_heat": ["heat", "tree", "snap", "setup"],
               "load_powers": ["tree", "snap", "setup"], "_link_loss": ["tree"]}
-HEAT_METHODS = {"add_pads": ["self", "kind", "pad_ids", "watts"], "arrays": ["self"]}
+HEAT_METHODS = {"__init__": ["self", "snap"], "add_pads": ["self", "kind", "pad_ids", "watts"],
+                "arrays": ["self"]}
+# What :func:`_heat` reads of a built _Heat (its watts by kind: a dict)...
+HEAT_ATTRIBUTES = ("by_kind",)
+# ...and the fields :func:`_electrothermal` gives KiPI's ThermalResult: the first ones by
+# position, in this order, then the rest by keyword.
+THERMAL_RESULT_POSITIONAL = ("settings", "x", "y", "temps", "history")
+THERMAL_RESULT_KEYWORDS = ("heat_w", "heat_by_kind", "dielectrics", "load_heat_w", "layers", "edge_w",
+                           "vrm_loss_w", "link_loss_w")
+# A board with no pads, vias or copper: enough to build a _Heat and read its attributes.
+_NO_BOARD = SimpleNamespace(pads=[], vias=[], stackup=SimpleNamespace(copper=[]))
 
 
 def engine_defaults() -> ThermalOptions:
@@ -174,13 +187,15 @@ def _part_pads_heat(heat: _Heat, tree, snap, setup, shares: Dict[str, float]) ->
 
 def heat_seam_problem() -> Optional[str]:
     """Why :func:`_heat` can't build the heat from this KiPI's functions, or None: another KiPI
-    than the one it was written for, or one of :data:`HEAT_SEAMS` / :data:`HEAT_METHODS` with
-    other parameters."""
+    than the one it was written for; one of :data:`HEAT_SEAMS` / :data:`HEAT_METHODS` missing
+    or with other parameters; a built _Heat without :data:`HEAT_ATTRIBUTES`; or a ThermalResult
+    without the fields :func:`_electrothermal` gives it."""
     version = getattr(kipi, "__version__", None)
     if version != KIPI_VERSION:
         return f"written for KiPI {KIPI_VERSION}, this is KiPI {version}"
+    heat_class = globals().get("_Heat")
     found = {**{name: globals().get(name) for name in HEAT_SEAMS},
-             **{f"_Heat.{name}": getattr(_Heat, name, None) for name in HEAT_METHODS}}
+             **{f"_Heat.{name}": getattr(heat_class, name, None) for name in HEAT_METHODS}}
     wanted = {**HEAT_SEAMS, **{f"_Heat.{name}": params for name, params in HEAT_METHODS.items()}}
     for name, params in wanted.items():
         try:
@@ -189,6 +204,23 @@ def heat_seam_problem() -> Optional[str]:
             return f"KiPI's {name} is not a function here"
         if got != params:
             return f"KiPI's {name} takes ({', '.join(got)}), not ({', '.join(params)})"
+    try:
+        heat = heat_class(_NO_BOARD)
+    except Exception as e:            # any failure: this KiPI's _Heat is another one
+        return f"KiPI's _Heat cannot be built here ({type(e).__name__}: {e})"
+    missing = [a for a in HEAT_ATTRIBUTES if not isinstance(getattr(heat, a, None), dict)]
+    if missing:
+        return f"KiPI's _Heat has no {', '.join(missing)} here"
+    try:
+        fields = [f.name for f in dataclasses.fields(globals().get("ThermalResult"))]
+    except TypeError:
+        return "KiPI's ThermalResult is not a dataclass here"
+    if tuple(fields[:len(THERMAL_RESULT_POSITIONAL)]) != THERMAL_RESULT_POSITIONAL:
+        return (f"KiPI's ThermalResult starts ({', '.join(fields[:len(THERMAL_RESULT_POSITIONAL)])}), "
+                f"not ({', '.join(THERMAL_RESULT_POSITIONAL)})")
+    missing = [k for k in THERMAL_RESULT_KEYWORDS if k not in fields]
+    if missing:
+        return f"KiPI's ThermalResult has no {', '.join(missing)} here"
     return None
 
 
@@ -557,7 +589,7 @@ class ThermalSize:
 
 
 def thermal_size(board: Board, options: ThermalOptions) -> ThermalSize:
-    """The grid KiPI's ``BoardThermalModel`` will build (kipi/dc/thermal/model.py:209-218, the
+    """The grid KiPI's ``BoardThermalModel`` will build (kipi/dc/thermal/model.py:194-203, the
     board shape of ``board_geometry``), without building it."""
     geom = board_geometry(board.snapshot)
     minx, miny, maxx, maxy = geom.bounds

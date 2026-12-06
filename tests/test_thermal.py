@@ -277,6 +277,70 @@ def test_the_kipi_functions_the_heat_is_built_with_are_checked(strip, monkeypatc
     assert thermal.heat_seam_problem() == "written for KiPI 1.0.2, this is KiPI 9.9.9"
 
 
+def test_the_heat_check_covers_how_a_heat_is_built_and_what_it_gives_kipis_result(monkeypatch):
+    """Beyond the functions: _Heat built from the snapshot alone, its by_kind (the watts by
+    kind, read after the heat is built), and the fields given to KiPI's ThermalResult (the
+    first five by position)."""
+    import dataclasses
+
+    from coppernicus.engine import thermal
+    real = thermal._Heat
+
+    class TwoArgs(real):
+        def __init__(self, snap, grid):
+            super().__init__(snap)
+    monkeypatch.setattr(thermal, "_Heat", TwoArgs)
+    assert thermal.heat_seam_problem() == "KiPI's _Heat.__init__ takes (self, snap, grid), not (self, snap)"
+
+    class NoKinds(real):
+        def __init__(self, snap):
+            super().__init__(snap)
+            del self.by_kind
+    monkeypatch.setattr(thermal, "_Heat", NoKinds)
+    assert thermal.heat_seam_problem() == "KiPI's _Heat has no by_kind here"
+    monkeypatch.undo()
+
+    @dataclasses.dataclass
+    class OldResult:                  # without the two losses 0.5.3 reads
+        settings: object
+        x: object
+        y: object
+        temps: object
+        history: list
+        heat_w: float = 0.0
+        heat_by_kind: dict = None
+        dielectrics: list = None
+        load_heat_w: dict = None
+        layers: list = None
+        edge_w: list = None
+    monkeypatch.setattr(thermal, "ThermalResult", OldResult)
+    assert thermal.heat_seam_problem() == "KiPI's ThermalResult has no vrm_loss_w, link_loss_w here"
+    monkeypatch.setattr(thermal, "ThermalResult", dataclasses.make_dataclass(
+        "Swapped", ["x", "settings", "y", "temps", "history", *thermal.THERMAL_RESULT_KEYWORDS]))
+    assert thermal.heat_seam_problem().startswith("KiPI's ThermalResult starts (x, settings, y")
+    monkeypatch.undo()
+    assert thermal.heat_seam_problem() is None
+
+
+def test_a_kipi_without_one_of_the_heat_functions_still_imports_the_module_and_says_which(monkeypatch):
+    """thermal.py takes KiPI's private heat functions by name: on a KiPI without _link_loss it
+    still imports (the app's thermal page imports it at start), and the check names it."""
+    import importlib.util
+    import sys
+
+    from kipi.dc.thermal import cosim
+
+    from coppernicus.engine import thermal
+    monkeypatch.delattr(cosim, "_link_loss")
+    name = "coppernicus.engine._thermal_without_link_loss"
+    spec = importlib.util.spec_from_file_location(name, thermal.__file__)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)                    # no ImportError
+    assert module._link_loss is None
+    assert module.heat_seam_problem() == "KiPI's _link_loss is not a function here"
+
+
 # ---------------------------------------------------------------------- physics (KiPI's tests)
 
 def _convected_w(temp):

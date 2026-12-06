@@ -909,7 +909,7 @@ def check_ac(probes: Sequence[Probe], capacitors: Sequence[CapModel],
 
 # ---------------------------------------------------------------------- noise (Task 10)
 
-# KiPI's choices (kipi/noise/model.py:22-25, :153-174); a test checks they match.
+# KiPI's choices (kipi/noise/model.py:22-26, :171-193); a test checks they match.
 NOISE_TOPOLOGIES = ("auto", "buck", "boost")
 INDUCTOR_AXES = ("vertical", "along", "across")
 VICTIM_PRESETS = ("cmos", "open_drain", "series", "parallel", "lvds", "analog", "hiz")
