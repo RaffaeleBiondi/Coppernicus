@@ -70,6 +70,13 @@ def status(ok: bool) -> str:
     return PASS if ok else FAIL
 
 
+def kipi_version() -> str:
+    """The running KiPI's version, from its package metadata: the version a KiPI row names (the rows follow
+    the KiPI the environment runs, never a version written in the test)."""
+    from importlib.metadata import version
+    return version("kipi")
+
+
 #: Items with no check to run (the feasibility verdicts of Task 6.7, step 1).
 STATIC_ROWS: List[Dict] = [
     {"id": "X1 lattice, coupled lines, IBIS driver into fixtures, example channels, lossy line, T branch",
