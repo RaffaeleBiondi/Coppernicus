@@ -175,7 +175,7 @@ def _cohn_cases():
 
 
 @pytest.mark.parametrize("w", COHN_SINGLE)
-def test_cohn_stripline_within_0p15_percent(w):
+def test_cohn_stripline_within_0p15_percent(w, si_row):
     ex = _extract(_cohn_single(w))
     exact = cf.cohn_stripline_z0_ohm(w, STRIPLINE_B_MM, STRIPLINE_ER)
     err = _rel(ex.z0_ohm, exact)
@@ -184,24 +184,26 @@ def test_cohn_stripline_within_0p15_percent(w):
           f"{ex.c0_extrapolation.order:.3f} ({ex.c_extrapolation.order_source}), box delta "
           f"{ex.box_delta_pct:.4f} %, "
           f"{ex.timing_s['total_s']:.3f} s")
+    si_row("0.3b-stripline", abs(err), 0.0015, case=f"w {w} mm")
     assert abs(err) <= 0.0015
     assert not ex.no_reference
 
 
 @pytest.mark.parametrize("s", COHN_PAIR)
-def test_cohn_coupled_stripline_even_odd_within_0p15_percent(s):
+def test_cohn_coupled_stripline_even_odd_within_0p15_percent(s, si_row):
     ex = _extract(_cohn_pair(s))
     ref = cf.cohn_coupled_stripline(0.2, s, STRIPLINE_B_MM, STRIPLINE_ER)
     e_even, e_odd = _rel(ex.pair.z_even_ohm, ref.z_even_ohm), _rel(ex.pair.z_odd_ohm, ref.z_odd_ohm)
     print(f"Cohn pair s {s}: even {ex.pair.z_even_ohm:.5f} ({100 * e_even:+.4f} %), odd "
           f"{ex.pair.z_odd_ohm:.5f} ({100 * e_odd:+.4f} %), estimate {ex.error_estimate_pct:.4f} %, "
           f"{ex.timing_s['total_s']:.3f} s")
+    si_row("0.3b-coupled-stripline", max(abs(e_even), abs(e_odd)), 0.0015, case=f"s {s} mm, even and odd")
     assert abs(e_even) <= 0.0015
     assert abs(e_odd) <= 0.0015
 
 
 @pytest.mark.parametrize("w", (0.1, 0.3, 0.6, 1.0))
-def test_microstrip_vs_hammerstad_jensen_within_0p3_percent(w):
+def test_microstrip_vs_hammerstad_jensen_within_0p3_percent(w, si_row):
     ex = _extract(_open_microstrip((("S", -w / 2, w / 2),)))
     hj = cf.hammerstad_jensen_microstrip(w, MICROSTRIP_H_MM, MICROSTRIP_ER)
     e_z, e_eps = _rel(ex.z0_ohm, hj.z0_ohm), _rel(ex.eps_eff, hj.eps_eff)
@@ -210,12 +212,13 @@ def test_microstrip_vs_hammerstad_jensen_within_0p3_percent(w):
           f"{ex.error_estimate_pct:.4f} % (truncation {ex.truncation_error_pct:.4f} %), "
           f"{ex.timing_s['total_s']:.3f} s")
     assert ex.truncation_error_pct <= 0.3 / 3            # the box may use at most a third of the gate
+    si_row("0.3b-microstrip", max(abs(e_z), abs(e_eps)), 0.003, case=f"w {w} mm, Z0 and eps_eff")
     assert abs(e_z) <= 0.003
     assert abs(e_eps) <= 0.003
 
 
 @pytest.mark.parametrize("s", (0.15, 0.3, 0.6))
-def test_coupled_microstrip_vs_kirschning_jansen_within_0p6_percent(s):
+def test_coupled_microstrip_vs_kirschning_jansen_within_0p6_percent(s, si_row):
     w = 0.3
     ex = _extract(_open_microstrip((("P", -s / 2 - w, -s / 2), ("N", s / 2, s / 2 + w))))
     kj = cf.kirschning_jansen_coupled_microstrip(w, s, MICROSTRIP_H_MM, MICROSTRIP_ER)
@@ -226,18 +229,20 @@ def test_coupled_microstrip_vs_kirschning_jansen_within_0p6_percent(s):
           f"estimate {ex.error_estimate_pct:.4f} % (truncation {ex.truncation_error_pct:.4f} %), "
           f"{ex.timing_s['total_s']:.3f} s")
     assert ex.truncation_error_pct <= 0.6 / 3
+    si_row("0.3b-coupled-microstrip", max(abs(e_even), abs(e_odd)), 0.006, case=f"s {s} mm, even and odd")
     assert abs(e_even) <= 0.006
     assert abs(e_odd) <= 0.006
 
 
 @pytest.mark.parametrize("case", loo.FINITE_THICKNESS, ids=lambda c: c.case_id)
-def test_lordoftheohms_finite_thickness_within_0p5_percent(case):
+def test_lordoftheohms_finite_thickness_within_0p5_percent(case, si_row):
     ex = _extract(_loo_section(case))
     z = ex.z0_ohm if case.quantity == "z0" else ex.pair.z_diff_ohm
     e_loo, e_fd = _rel(z, case.z_ohm), _rel(z, case.fd.z_ohm)
     print(f"{case.case_id}: {case.quantity} {z:.4f} vs LoO {case.z_ohm} ({100 * e_loo:+.4f} %) vs FD "
           f"{case.fd.z_ohm} ({100 * e_fd:+.4f} %), estimate {ex.error_estimate_pct:.4f} %, "
           f"{ex.timing_s['total_s']:.3f} s")
+    si_row("0.3b-thickness", max(abs(e_loo), abs(e_fd)), 0.005, case=f"{case.case_id}, LoO and FD")
     assert abs(e_loo) <= 0.005
     assert abs(e_fd) <= 0.005
 
@@ -255,16 +260,18 @@ def test_lordoftheohms_other_plain_rectangles_within_0p5_percent(case):
     assert abs(e_loo) <= 0.005
 
 
-def test_error_estimate_is_honest_on_every_cohn_case():
+def test_error_estimate_is_honest_on_every_cohn_case(si_row):
     """error_estimate_pct ≥ 0.5 × the true error of every Z0 (both modes of a pair)."""
     for label, ex, pairs in _cohn_cases():
         for z, exact in pairs:
             true_pct = 100 * abs(_rel(z, exact))
             print(f"{label}: estimate {ex.error_estimate_pct:.4f} % vs true {true_pct:.4f} %")
+            si_row("0.3b-honest", ex.error_estimate_pct, 0.5 * true_pct, case=label, rule="ge")
             assert ex.error_estimate_pct >= 0.5 * true_pct, label
 
 
-def test_isolated_trace_is_flagged_no_reference_and_gives_no_z0():
+def test_isolated_trace_is_flagged_no_reference_and_gives_no_z0(si_row):
+    si_row("0.3b-no-reference", case="an isolated trace, no reference conductor")
     trace = Conductor("S", "signal", (PolygonShape.rectangle(-0.1, 0.1, 0.2, 0.235),))
     section = CrossSection((trace,), (DielectricBand(0.0, 0.2, 4.3),), DomainBox(-3.0, 3.0, -0.5, 3.0))
     ex = extract(section)

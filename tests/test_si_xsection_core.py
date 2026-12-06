@@ -74,7 +74,7 @@ def _microstrip() -> CrossSection:
 # ---- gates ------------------------------------------------------------------------------------------
 
 
-def test_coax_capacitance_within_0p2_percent_and_converging():
+def test_coax_capacitance_within_0p2_percent_and_converging(si_row):
     exact = 2 * math.pi * epsilon_0 * 4.3 / math.log(1.0 / 0.2)
     base = solve(_coax())
     errors = [base.c_f_per_m[0, 0] / exact - 1]
@@ -82,11 +82,12 @@ def test_coax_capacitance_within_0p2_percent_and_converging():
         res = solve(_coax(), base.settings.refined(factor))
         errors.append(res.c_f_per_m[0, 0] / exact - 1)
     print("coax relative errors (default, /2, /4, /8):", errors)
+    si_row("0.3a-coax", abs(errors[0]), 0.002, case="720-gon coax b/a 5, default mesh")
     assert abs(errors[0]) <= 0.002
     assert all(abs(b) < abs(a) for a, b in zip(errors, errors[1:])), errors
 
 
-def test_three_signal_conductors_c_symmetric_and_positive_definite():
+def test_three_signal_conductors_c_symmetric_and_positive_definite(si_row):
     section = CrossSection(
         conductors=(_plane(), _trace("A", -0.6, -0.45), _trace("B", -0.2, 0.1), _trace("C", 0.35, 0.55)),
         dielectrics=(SUBSTRATE,),
@@ -97,6 +98,7 @@ def test_three_signal_conductors_c_symmetric_and_positive_definite():
     assert c.shape == (3, 3)
     asym = np.max(np.abs(c - c.T))
     print("3-conductor C asymmetry / max|C|:", asym / np.max(np.abs(c)))
+    si_row("0.3a-symmetric", asym / np.max(np.abs(c)), 1e-9, case="3 signal conductors")
     assert asym <= 1e-9 * np.max(np.abs(c))
     assert np.all(np.linalg.eigvalsh(0.5 * (c + c.T)) > 0)
     assert res.c_asymmetry_rel == pytest.approx(asym / np.max(np.abs(c)), rel=1e-12, abs=1e-30)
@@ -112,26 +114,28 @@ def _homogeneous(er=4.3, tand=0.02) -> CrossSection:
         box=DomainBox(-2.0, 2.0, -0.5, 1.0))
 
 
-def test_homogeneous_dielectric_lc_is_mu0_eps0_er_identity():
+def test_homogeneous_dielectric_lc_is_mu0_eps0_er_identity(si_row):
     er = 4.3
     res = solve(_homogeneous(er=er))
     lc = res.l_h_per_m @ res.c_f_per_m
     target = mu_0 * epsilon_0 * er
     dev = np.max(np.abs(lc - target * np.eye(2))) / target
     print("homogeneous L·C deviation (relative):", dev)
+    si_row("0.3a-lc", dev, 1e-9, case="stripline pair, eps_r 4.3")
     assert dev <= 1e-9
 
 
-def test_homogeneous_loss_tangent_c_tand_is_tand_times_c():
+def test_homogeneous_loss_tangent_c_tand_is_tand_times_c(si_row):
     tand = 0.02
     res = solve(_homogeneous(tand=tand))
     c, ct = res.c_f_per_m, res.c_tand_f_per_m
     dev = np.max(np.abs(ct - tand * c)) / (tand * np.max(np.abs(c)))
     print("homogeneous C_tand deviation (relative):", dev)
+    si_row("0.3a-tand", dev, 1e-9, case="stripline pair, tan d 0.02")
     assert dev <= 1e-9
 
 
-def test_segment_conductor_is_the_thin_polygon_limit():
+def test_segment_conductor_is_the_thin_polygon_limit(si_row):
     """A zero-thickness strip (a fixed-potential mesh segment) against strips 8, 4 and 2 µm thick of
     the same width, standing on it, all on one explicit mesh: the thin strips' C falls monotonically
     toward the segment's, and to the SAME value.
@@ -156,11 +160,13 @@ def test_segment_conductor_is_the_thin_polygon_limit():
           "extrapolated to t = 0:", d0)
     assert c_t[0] > c_t[1] > c_t[2]
     assert abs(d[0]) > abs(d[1]) > abs(d[2])
+    si_row("0.3a-thin", abs(d0), 0.5 * d[2], case="8, 4, 2 um strips against the segment")
     assert abs(d0) <= 0.5 * d[2]
 
 
-def test_forced_mesh_cap_raises():
+def test_forced_mesh_cap_raises(si_row):
     section = _microstrip()
+    si_row("0.3a-mesh-cap", case="max_steiner_points 10")
     with pytest.raises(CrossSectionMeshError) as err:
         solve(section, MeshSettings(max_steiner_points=10))
     assert err.value.status == "cap"

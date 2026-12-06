@@ -115,7 +115,7 @@ def _loo_settings(case: loo.Case) -> X.ExtractorSettings:
 
 
 @pytest.mark.parametrize("case", loo.MASKED + loo.TRAPEZOID, ids=lambda c: c.case_id)
-def test_lordoftheohms_mask_and_trapezoid_within_half_a_percent(case, tmp_path):
+def test_lordoftheohms_mask_and_trapezoid_within_half_a_percent(case, tmp_path, si_row):
     e = X.extract_cut(_loo_cut(case), _loo_settings(case), cache=_fresh(tmp_path))
     if case.quantity == "z0":
         z = e.z0_ohm
@@ -125,6 +125,7 @@ def test_lordoftheohms_mask_and_trapezoid_within_half_a_percent(case, tmp_path):
     err = 100.0 * (z / case.z_ohm - 1.0)
     print(f"{case.case_id}: {z:.4f} vs {case.z_ohm:.4f} ohm ({err:+.3f} %), estimate {e.error_text}, "
           f"nodes {e.mesh_nodes}")
+    si_row("1.5-lordoftheohms", abs(err), GATE_PCT, case=case.case_id)
     assert abs(err) <= GATE_PCT
     assert e.estimate_reliable and e.within_target
     assert (e.z0_ohm is not None) == (case.quantity == "z0")
@@ -261,9 +262,10 @@ def _floating_microstrip(role: str) -> CrossSection:
     return CrossSection((plane, line, other, island), (DielectricBand(0.0, 0.2, 4.3, 0.02),), box)
 
 
-def test_floating_conductor_equals_the_explicit_charge_constraint():
+def test_floating_conductor_equals_the_explicit_charge_constraint(si_row):
     """Gate: the floating island (two pieces, one conductor) vs the same geometry with the island as a
     signal conductor and Q_f = 0 imposed on its (N+1) Maxwell system, on the identical mesh."""
+    si_row("1.5-floating", case="a two-piece floating island, the identical mesh")
     a = solve(_floating_microstrip("floating"))
     b = solve(_floating_microstrip("signal"), a.settings)
     assert (a.mesh.nodes, a.mesh.triangles) == (b.mesh.nodes, b.mesh.triangles)
@@ -327,7 +329,8 @@ def _materials_cut(er=4.3, tand=0.02, mask_er=3.3, mask_t=0.01, net="S") -> Cut:
     return Cut(line, c.copper, bands, c.window_mm, (CutMask("F.Mask", mask_t, mask_er),))
 
 
-def test_cache_miss_then_memory_and_disk_hits(tmp_path):
+def test_cache_miss_then_memory_and_disk_hits(tmp_path, si_row):
+    si_row("1.5-cache", case="a miss, then a memory and a disk hit")
     cache = _fresh(tmp_path)
     first = X.extract_cut(_materials_cut(), CHEAP, cache=cache)
     assert not first.from_cache and cache.stats["misses"] == 1 and cache.stats["writes"] == 1
@@ -354,7 +357,8 @@ def test_cache_hit_carries_the_current_line_net(tmp_path):
 
 
 @pytest.mark.parametrize("change", ["extractor", "coppernicus", "mesher"])
-def test_cache_misses_after_a_version_change(change, tmp_path, monkeypatch):
+def test_cache_misses_after_a_version_change(change, tmp_path, monkeypatch, si_row):
+    si_row("1.5-cache", case=f"a {change} version change")
     cache = _fresh(tmp_path)
     X.extract_cut(_materials_cut(), CHEAP, cache=cache)
     if change == "extractor":
@@ -370,7 +374,8 @@ def test_cache_misses_after_a_version_change(change, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("change", [dict(er=4.5), dict(tand=0.01), dict(mask_er=3.8), dict(mask_t=0.02)],
                          ids=["dielectric er", "dielectric tand", "mask er", "mask thickness"])
-def test_cache_misses_after_a_material_change(change, tmp_path):
+def test_cache_misses_after_a_material_change(change, tmp_path, si_row):
+    si_row("1.5-cache", case="a material change")
     cache = _fresh(tmp_path)
     base = X.extract_cut(_materials_cut(), CHEAP, cache=cache)
     e = X.extract_cut(_materials_cut(**change), CHEAP, cache=cache)

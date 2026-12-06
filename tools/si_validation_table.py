@@ -198,6 +198,50 @@ GATES: Tuple[Gate, ...] = (
                         "test_si_mtl.py::test_gate_fem_bound_can_fail"),
        "each 0.2 gate with a deliberately broken model exceeds its tolerance", "exact (the gate fails)",
        ANALYTIC),
+    # ---- Task 0.3a cross-section solver core
+    _g("0.3a-coax", "test_si_xsection_core.py::"
+                    "test_coax_capacitance_within_0p2_percent_and_converging",
+       "coax (720-gons, b/a 5): C = 2 pi eps0 eps_r / ln(b/a), exact", "relative C error at the default "
+       "mesh; decreasing over 3 refinements", SPEC),
+    _g("0.3a-symmetric", "test_si_xsection_core.py::"
+                         "test_three_signal_conductors_c_symmetric_and_positive_definite",
+       "3 signal conductors: the Maxwell C matrix is symmetric and positive definite", "max |Cij - Cji| / "
+       "max |C|; positive definite", ANALYTIC),
+    _g("0.3a-lc", "test_si_xsection_core.py::test_homogeneous_dielectric_lc_is_mu0_eps0_er_identity",
+       "homogeneous dielectric: L C = mu0 eps0 eps_r I (TEM)", "max relative deviation of L C (an identity, "
+       "global constraint 9)", ANALYTIC),
+    _g("0.3a-tand", "test_si_xsection_core.py::test_homogeneous_loss_tangent_c_tand_is_tand_times_c",
+       "homogeneous loss tangent: C_tand = tan d C", "max relative deviation (an identity, global constraint "
+       "9)", ANALYTIC),
+    _g("0.3a-thin", "test_si_xsection_core.py::test_segment_conductor_is_the_thin_polygon_limit",
+       "a zero-thickness segment against 8, 4 and 2 um strips of its width on one mesh", "|C(t)/C_seg - 1| "
+       "extrapolated to t = 0, against half the 2 um strip's; C monotone in t", SPEC),
+    _g("0.3a-mesh-cap", "test_si_xsection_core.py::test_forced_mesh_cap_raises",
+       "a forced mesh cap (max_steiner_points 10)", "exact (CrossSectionMeshError, status cap)", ANALYTIC),
+    # ---- Task 0.3b cross-section accuracy
+    _g("0.3b-stripline", "test_si_xsection_accuracy.py::test_cohn_stripline_within_0p15_percent",
+       "T = 0 centred stripline, Cohn's exact Z0", "relative Z0 error", SPEC),
+    _g("0.3b-coupled-stripline", "test_si_xsection_accuracy.py::"
+                                 "test_cohn_coupled_stripline_even_odd_within_0p15_percent",
+       "T = 0 coupled stripline, Cohn's exact even and odd Z0", "max relative error of the two modes", SPEC),
+    _g("0.3b-microstrip", "test_si_xsection_accuracy.py::"
+                          "test_microstrip_vs_hammerstad_jensen_within_0p3_percent",
+       "T = 0 microstrip, Hammerstad-Jensen Z0 and eps_eff", "max relative error of Z0 and eps_eff (the box "
+       "at most a third of the gate)", SPEC),
+    _g("0.3b-coupled-microstrip", "test_si_xsection_accuracy.py::"
+                                  "test_coupled_microstrip_vs_kirschning_jansen_within_0p6_percent",
+       "T = 0 coupled microstrip, Kirschning-Jansen even and odd Z0", "max relative error of the two modes "
+       "(the box at most a third of the gate)", SPEC),
+    _g("0.3b-thickness", "test_si_xsection_accuracy.py::"
+                         "test_lordoftheohms_finite_thickness_within_0p5_percent",
+       "t 0.035 mm: the LordOfTheOhms validated values and the ported FD reference (tests/si_refs)",
+       "max relative error against both", SPEC),
+    _g("0.3b-honest", "test_si_xsection_accuracy.py::test_error_estimate_is_honest_on_every_cohn_case",
+       "the Cohn cases' exact Z0 (both modes of a pair)", "error_estimate_pct against 0.5 x the true error",
+       SPEC, "%"),
+    _g("0.3b-no-reference", "test_si_xsection_accuracy.py::"
+                            "test_isolated_trace_is_flagged_no_reference_and_gives_no_z0",
+       "an isolated trace (no reference conductor)", "exact (flagged no reference, no Z0)", ANALYTIC),
     # ---- Task 0.4a IBIS and .pkg parser
     _g("0.4a-keywords", ("test_si_ibis_parser.py::test_header_and_free_text_keywords",
                          "test_si_ibis_parser.py::test_component_package_and_pins",
@@ -294,6 +338,24 @@ GATES: Tuple[Gate, ...] = (
        "an ambiguous parallel path is an issue", "exact", ANALYTIC),
     _g("1.3-not-confirmed", "test_si_channel.py::test_nothing_is_marked_confirmed_by_the_proposal",
        "nothing marked confirmed by the proposal", "exact", ANALYTIC),
+    # ---- Task 1.4 sections and cuts
+    _g("1.4-sections", ("test_si_sections.py::test_microstrip_is_one_section_between_its_two_pads",
+                        "test_si_sections.py::test_stripline_sections_end_at_the_vias_and_at_the_clearance_holes",
+                        "test_si_sections.py::test_layer_change_sections_change_layer_at_the_via",
+                        "test_si_sections.py::test_no_reference_section_is_marked"),
+       "the synthetic boards' sections (microstrip, stripline, layer change, no reference)", "exact (count, "
+       "lengths to 1e-9 mm, layers; no reference marked)", ANALYTIC),
+    # ---- Task 1.5 line extraction
+    _g("1.5-lordoftheohms", "test_si_extract.py::test_lordoftheohms_mask_and_trapezoid_within_half_a_percent",
+       "LordOfTheOhms validated values with solder mask and trapezoidal etch", "|Z error|", SPEC, "%"),
+    _g("1.5-cache", ("test_si_extract.py::test_cache_miss_then_memory_and_disk_hits",
+                     "test_si_extract.py::test_cache_misses_after_a_version_change",
+                     "test_si_extract.py::test_cache_misses_after_a_material_change"),
+       "the extraction cache", "exact (a miss, a memory and a disk hit; a miss after a version or material "
+       "change)", ANALYTIC),
+    _g("1.5-floating", "test_si_extract.py::test_floating_conductor_equals_the_explicit_charge_constraint",
+       "a floating conductor against the same geometry with Q_f = 0 imposed, on the identical mesh",
+       "C, C0 and V_f equal to 1e-9 relative (an identity, global constraint 9)", ANALYTIC),
     # ---- Task 1.6a discontinuity closed forms
     _g("1.6a-coax", "test_si_discontinuities.py::test_coax_worked_example_johnson_coax_mcd",
        "Johnson's coax.mcd worked example (Z0, C, delay per inch)", "relative; the worksheet's rounding and "
@@ -584,51 +646,27 @@ GATES: Tuple[Gate, ...] = (
     _g("3.6-corner-order", "test_si_sweep.py::"
                            "test_gate_the_corner_sweep_orders_the_corners_as_the_truth_ramp",
        "the corner sweep's ordering vs ibis_truth [Ramp]", "exact (ordering only)", ANALYTIC),
+    # ---- Task 4.1 material ranges and 4.2 stackup variants
+    _g("4.1-eps-r", "test_si_variants.py::test_homogeneous_stripline_z0_scales_as_one_over_root_epsilon_r",
+       "homogeneous stripline: Z0 proportional to 1/sqrt(eps_r) on one mesh", "relative deviation (an "
+       "identity, global constraint 9)", ANALYTIC),
+    _g("4.1-mask", "test_si_variants.py::test_masked_microstrip_a_higher_mask_epsilon_r_lowers_z0",
+       "masked microstrip: a higher mask eps_r lowers Z0", "exact (sign only)", ANALYTIC),
+    _g("4.1-examples-range", "test_si_variants.py::test_examples_show_the_z0_range_of_every_assumed_material",
+       "the SI examples' board: every assumed material shows its Z0 range", "exact (covered, non-zero)",
+       ANALYTIC),
+    _g("4.2-thickness", "test_si_variants.py::"
+                        "test_a_dielectric_thickness_variant_equals_the_board_written_with_that_thickness",
+       "a dielectric-thickness variant against the board written with that thickness", "relative deviation "
+       "of Z and delay (an identity, global constraint 9)", ANALYTIC),
+    _g("4.2-no-new-solves", "test_si_variants.py::"
+                            "test_rerunning_a_variant_set_solves_nothing_and_hits_every_cut",
+       "a variant set run twice on one cache", "exact (0 solves, every cut a hit)", ANALYTIC),
 )
 
 #: Gates in files another task is changing now (the section-merge work): no fixture call may be added to
 #: them until it merges; their rows come after. Gate id -> (test file, the plan's gate).
-PENDING: Dict[str, Tuple[str, str]] = {
-    "0.3a-coax": ("tests/test_si_xsection_core.py",
-                  "coax (720-gons): C within 0.2 % of 2 pi eps / ln(b/a), decreasing over 3 refinements"),
-    "0.3a-symmetric": ("tests/test_si_xsection_core.py",
-                       "C symmetric (|Cij - Cji| <= 1e-9 max|C|) and positive definite, 3 signal conductors"),
-    "0.3a-lc": ("tests/test_si_xsection_core.py",
-                "homogeneous dielectric: L C = mu0 eps0 eps_r I within 1e-9"),
-    "0.3a-tand": ("tests/test_si_xsection_core.py", "homogeneous tan d: C_tand = tan d C within 1e-9"),
-    "0.3a-thin": ("tests/test_si_xsection_core.py",
-                  "zero-thickness segment and thin polygons converge to the same C (monotone)"),
-    "0.3a-mesh-cap": ("tests/test_si_xsection_core.py", "a forced mesh cap raises"),
-    "0.3b-stripline": ("tests/test_si_xsection_accuracy.py",
-                       "T = 0 centred stripline vs Cohn exact <= 0.15 %"),
-    "0.3b-coupled-stripline": ("tests/test_si_xsection_accuracy.py",
-                               "T = 0 coupled stripline even/odd Z0 vs Cohn exact <= 0.15 %"),
-    "0.3b-microstrip": ("tests/test_si_xsection_accuracy.py",
-                        "T = 0 microstrip Z0 and eps_eff vs Hammerstad-Jensen <= 0.3 %"),
-    "0.3b-coupled-microstrip": ("tests/test_si_xsection_accuracy.py",
-                                "T = 0 coupled microstrip even/odd Z0 vs Kirschning-Jansen <= 0.6 %"),
-    "0.3b-thickness": ("tests/test_si_xsection_accuracy.py",
-                       "t 0.035 mm: the LordOfTheOhms cases and the ported FD reference <= 0.5 %"),
-    "0.3b-honest": ("tests/test_si_xsection_accuracy.py",
-                    "error_estimate_pct >= 0.5 x the true error on every Cohn case"),
-    "0.3b-no-reference": ("tests/test_si_xsection_accuracy.py", "an isolated trace is flagged no reference"),
-    "1.4-sections": ("tests/test_si_sections.py",
-                     "the synthetic boards' sections (count, lengths to 1e-9 mm, "
-                     "layers); no reference marked"),
-    "1.5-lordoftheohms": ("tests/test_si_extract.py", "LordOfTheOhms cases with mask and trapezoid <= 0.5 %"),
-    "1.5-cache": ("tests/test_si_extract.py",
-                  "cache hit, miss and invalidation on a version or material change"),
-    "1.5-floating": ("tests/test_si_extract.py",
-                     "floating conductor vs the same geometry with its net charge constrained explicitly"),
-    "4.1-eps-r": ("tests/test_si_variants.py",
-                  "homogeneous stripline: Z0 proportional to 1/sqrt(eps_r) to 1e-9"),
-    "4.1-mask": ("tests/test_si_variants.py", "masked microstrip: a higher mask eps_r lowers Z0 (sign only)"),
-    "4.2-thickness": ("tests/test_si_variants.py",
-                      "a dielectric-thickness variant equals a direct extraction of that board to 1e-9"),
-    "4.2-no-new-solves": ("tests/test_si_variants.py", "re-running a variant set does 0 new solves"),
-    "4.1-examples-range": ("tests/test_si_variants.py",
-                           "on the examples, the assumed materials show their Z0 range"),
-}
+PENDING: Dict[str, Tuple[str, str]] = {}
 
 #: Private gates (spec E4: never in a public table; their pass/fail counts stay in the ledger).
 PRIVATE: Dict[str, str] = {

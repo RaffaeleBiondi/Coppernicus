@@ -234,7 +234,7 @@ def _seg_pairs(a: X.ChannelExtraction, b: X.ChannelExtraction):
     return list(zip(a.segments, b.segments))
 
 
-def test_a_dielectric_thickness_variant_equals_the_board_written_with_that_thickness(tmp_path):
+def test_a_dielectric_thickness_variant_equals_the_board_written_with_that_thickness(tmp_path, si_row):
     """Gate: the strip written with a 0.2 mm core, varied to 0.3 mm, against the strip written with a
     0.3 mm core: same cut keys (geometry and materials quantized), and the extraction equal to 1e-9
     relative (same geometry, same mesh: an identity). Two fresh caches, so both are solved, not one read
@@ -253,6 +253,8 @@ def test_a_dielectric_thickness_variant_equals_the_board_written_with_that_thick
         assert s.cut_keys == t.cut_keys and s.window_mm == t.window_mm
         e, f = s.extraction, t.extraction
         assert e.mesh_nodes == f.mesh_nodes
+        si_row("4.2-thickness", max(_rel(e.z_line_ohm, f.z_line_ohm), _rel(e.delay_s_per_m, f.delay_s_per_m)),
+               EXACT, case="the strip's core 0.2 -> 0.3 mm, Z and delay")
         assert _rel(e.z_line_ohm, f.z_line_ohm) <= EXACT and _rel(e.delay_s_per_m, f.delay_s_per_m) <= EXACT
         for k in ("c_f_per_m", "c0_f_per_m", "l_h_per_m"):
             np.testing.assert_allclose(getattr(e, k), getattr(f, k), rtol=EXACT, atol=0.0)
@@ -276,7 +278,7 @@ def _inner_stripline():
     return b.snapshot()
 
 
-def test_homogeneous_stripline_z0_scales_as_one_over_root_epsilon_r(tmp_path):
+def test_homogeneous_stripline_z0_scales_as_one_over_root_epsilon_r(tmp_path, si_row):
     """Gate: dielectrics 2 and 3 (the whole closed region between the planes) from εr 4.5 to 3.0 by a
     variant: on the same mesh C scales by 3.0/4.5 exactly and C0 is unchanged, so Z0 scales by
     √(4.5/3.0) to 1e-9 relative (an identity, GC9)."""
@@ -295,13 +297,15 @@ def test_homogeneous_stripline_z0_scales_as_one_over_root_epsilon_r(tmp_path):
     for s, t in pairs:
         e, f = s.extraction, t.extraction
         assert s.cut_keys != t.cut_keys and e.mesh_nodes == f.mesh_nodes
+        si_row("4.1-eps-r", _rel(e.z_line_ohm, f.z_line_ohm * math.sqrt(1.0 / k)), EXACT,
+               case="inner stripline, eps_r 4.5 -> 3.0")
         assert _rel(e.z_line_ohm, f.z_line_ohm * math.sqrt(1.0 / k)) <= EXACT
         assert _rel(e.z0_ohm, f.z0_ohm * math.sqrt(1.0 / k)) <= EXACT
         np.testing.assert_allclose(e.c_f_per_m, k * f.c_f_per_m, rtol=EXACT, atol=0.0)
         np.testing.assert_allclose(e.c0_f_per_m, f.c0_f_per_m, rtol=EXACT, atol=0.0)
 
 
-def test_rerunning_a_variant_set_solves_nothing_and_hits_every_cut(tmp_path):
+def test_rerunning_a_variant_set_solves_nothing_and_hits_every_cut(tmp_path, si_row):
     """Gate: a set of three variants (εr, tanδ, core thickness) on the strip (no copper beyond the window,
     so no A9 probe: every cache lookup is a cut's), run twice on one cache: the first solves, the second
     solves nothing, misses nothing, and its cut hits are cuts × variants (each variant's distinct cuts)."""
@@ -316,6 +320,7 @@ def test_rerunning_a_variant_set_solves_nothing_and_hits_every_cut(tmp_path):
     first = V.extract_variants(board, _legs(board), STRIP_REFS, st, variants, cache=cache)
     assert all(r.counts["solves"] > 0 and r.counts["probes"] == 0 for r in first)
     again = V.extract_variants(board, _legs(board), STRIP_REFS, st, variants, cache=cache)
+    si_row("4.2-no-new-solves", case="three variants (eps_r, tan d, core thickness), run twice")
     cuts = [r.counts["distinct_cuts"] for r in again]
     assert cuts == [r.counts["distinct_cuts"] for r in first]
     for r in again:
@@ -487,12 +492,13 @@ def test_every_default_used_gets_a_range_and_nothing_else(default_strip):
         assert r.z_minus_pct is not None and r.z_plus_pct is not None and "Z0 -" in r.text
 
 
-def test_masked_microstrip_a_higher_mask_epsilon_r_lowers_z0(default_strip):
+def test_masked_microstrip_a_higher_mask_epsilon_r_lowers_z0(default_strip, si_row):
     """Gate (sign only): the top mask over the F.Cu line, at the high end of its range, gives a strictly
     lower Z0 than at the low end, and the value between them: the top mask alone (cut_with on F.Mask), and
     the range of the masks' one cited default (both masks together, ruling V-I3)."""
     _, _, ext, ranges, cache = default_strip
     r = ranges[MASKS]
+    si_row("4.1-mask", case="the masks' cited default over its range")
     assert r.sections
     for s in r.sections:
         assert s.z_high_end_ohm < s.z_ohm < s.z_low_end_ohm
@@ -742,7 +748,7 @@ def test_the_nominal_2h_solves_are_counted_failures_named_and_one_pool_serves_ev
                           cancelled=lambda: True)
 
 
-def test_examples_show_the_z0_range_of_every_assumed_material():
+def test_examples_show_the_z0_range_of_every_assumed_material(si_row):
     """Gate (E4 M4, ruling V-I1): on the board the SI example projects use (examples/si/si.kicad_pcb, the
     channel CLK: U1.1 → R1 → U2.1 over GND on In1.Cu, two legs) every material the result assumes (a
     "default" in the stackup's assumptions) is covered by a range, and the assumed material that moves Z0
@@ -752,6 +758,7 @@ def test_examples_show_the_z0_range_of_every_assumed_material():
     by more than the extraction's round-off between two solves on the same mesh (1e-9 relative, the
     identity gates' bound, GC9), and the text prints the range. The copper's ρ and α are the other
     assumed ones: R_dc and the conductor loss move (not re-extracted)."""
+    si_row("4.1-examples-range", case="examples/si: the channel CLK")
     board = Board.open(SI_BOARD)
     st = board_si_stackup(board)
     exts = [X.extract_channel(board, g, p, SI_REFS, st) for g, p in _example_legs(board)]
