@@ -7,8 +7,9 @@ extraction error, against the channel's own ``limits: {z0_min_ohm, z0_max_ohm}``
 (:func:`segment_verdict`). The band Z0 x (1 +- estimate/100) entirely inside the limits passes,
 entirely outside fails; a band across a limit, an estimate that is not reliable, or a section that
 something blocks (no reference, coupling beyond the largest window, ...) is not judged, with the
-reason. The estimate is the extraction's own, not a guaranteed bound (Task 0.3b validated it at
-0.648 x the true error or more on 9 LordOfTheOhms cuts); the assumptions say so. Without a Z0
+reason. The estimate is the extraction's own, not a guaranteed bound (validated at 0.626 x the true
+error or more on 966 coarse extractions of 9 LordOfTheOhms cuts:
+``engine.si.xsection_accuracy.VALIDATED_ESTIMATE_FACTOR``); the assumptions say so. Without a Z0
 limit nothing is judged and the sections are only reported, as everywhere in Coppernicus
 (verdicts only against the user's limits, spec D8).
 

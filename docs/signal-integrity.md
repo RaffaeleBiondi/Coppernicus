@@ -109,8 +109,9 @@ temporary library first (`COPPERNICUS_IBIS_LIBRARY`, [below](#where-the-library-
 6. **Sweep.** `coppernicus si sweep PROJECT` runs the channel once per value of the sweeps the
    project defines and compares the runs. It prints its estimate in two parts: the extractions
    before any (the nominal's and each stackup variant's cuts to solve, at most: cuts shared by runs
-   are counted in each), then the transients once every run is built, before any transient (grid
-   steps expected under rule D and worst case, every run repeating its acceptance). Each run is
+   are counted in each; and their relevance-distance cuts, `relevance_to_solve_count`), then the
+   transients once every run is built, before any transient (grid steps expected under rule D and
+   worst case, every run repeating its acceptance). Each run is
    checked as `si solve` checks a channel, as soon as it is built: one beyond this machine's memory
    or the run budget's steps needs `--confirm-large`; the totals are reported, never refused. A
    buffer that is the nominal's own, or one already run, adds no run (`skipped_runs` says why). A
@@ -156,7 +157,20 @@ uses one. With several processes, the cut extractions and the 2h solves of the
 largest peak memory a worker reports after a job of the group becomes its weight. Jobs of weighed
 groups then run together while their weights add up to no more than the memory free at the start of
 the batch less 2 GiB, at least one and at most N at a time. The results do not depend on the order.
-<!-- TODO(fx-e): Windows admission -->
+A worker's peak memory is read with `resource` on macOS and Linux, and on Windows as its peak
+working set through psapi (`GetProcessMemoryInfo`); where it cannot be read, no group is ever
+weighed, so every job runs alone.
+
+**The estimate**, printed before anything is solved and kept in each channel's `estimate` (in
+`si solve`, under the channel's `extraction`): the legs, the distinct cuts at the default window,
+those cached and those to solve (`distinct_cuts`, `cached_cuts`, `cuts_to_solve`), the relevance
+distance's cuts ([below](#the-relevance-distance-and-the-section-merge); `relevance_cut_count`,
+`relevance_to_solve_count`) and, in `si extract`, which runs the material ranges, their 2h solves:
+each cut that carries a cited dielectric or mask default, at both ends of its range and at its
+nominal (`ranged_defaults_count`, `range_solves_count`, `range_cached_count`).
+`total_to_solve_count` is their sum, and `time_s` counts each solve at a full cut's measured time
+(not a bound). The counts are per distinct cut at the default window: merging can lower the real
+count, and window growth or subdivision can raise it.
 
 `--quick` (`si extract`, `si solve`, `si sweep`; the MCP tools' `quick`): the quick level, opt-in,
 for exploring and comparing variants. Each cut gets two solves, on the full extraction's 4h and 2h
@@ -381,14 +395,16 @@ Each section's cross-section is solved on three mesh levels (h, 2h, 4h) and extr
 (Richardson), and the box around it is enlarged to estimate its truncation; the two make the
 section's error estimate, compared with `extraction_error_pct` (0.5 % by default, spec A3). The
 line's values and the estimate are the line's own ([below](#the-line-scoped-estimate)). The
-estimate is the extraction's own, not a guaranteed bound: on 9 LordOfTheOhms cuts its reliable
-estimates were at least 0.648 × the true error (Task 0.3b, `engine/si/xsection_accuracy.py`), so
-the true error of a reliable result has been up to 1/0.648 ≈ 1.54 × its estimate (both figures
-from that module). Those figures were measured for the estimate over the whole matrices: on a cut
-with one conductor the line-scoped estimate is the same number, and on the coupled cuts it has not
-been measured again. An estimate that is not reliable is shown as "no reliable estimate", never as
-a bare number. A non-uniform section is split while its Z0 or delay varies by more than half the
-target along it.
+estimate is the extraction's own, not a guaranteed bound. Over 966 coarse extractions of 9
+LordOfTheOhms cuts (single and coupled microstrips and striplines, rectangular and trapezoidal, no
+mask; the truth: each cut extracted again on a far finer mesh in the same box), the line-scoped
+estimate was reliable on 408 and at least 0.626 × the true error (`VALIDATED_ESTIMATE_FACTOR` in
+`engine/si/xsection_accuracy.py`: 0.6262 on the two capacitances it extrapolates, 0.6437 on Z and
+delay; the estimate over the whole matrices 0.6281 on the same extractions, one floor for both). So
+the true error of a reliable result has been up to 1/0.626 ≈ 1.60 × its estimate. Masks, floating
+copper and cuts with more than one neighbour lie outside that validation. An estimate that is not
+reliable is shown as "no reliable estimate", never as a bare number. A non-uniform section is split
+while its Z0 or delay varies by more than half the target along it.
 
 The `si extract` text gives, per channel, the share of the channel's length within the target.
 
@@ -398,13 +414,17 @@ Each cut's line values, and the estimate judged against the target, are the line
 (`LineExtrapolation` in `engine/si/xsection_accuracy.py`). Its self capacitance C[0,0] (the other
 conductors at 0 V) and its vacuum capacitance with the other conductors carrying no charge,
 1/(C0⁻¹)[0,0], are each extrapolated with their own measured order, so a neighbour's slower mesh
-convergence no longer sets the order applied to the line. The section's Z, delay, C and L per
-metre follow from these two, and its εeff from C[0,0] over C0[0,0], the latter extrapolated with
-its own order too; the box and reliability rules are those of the matrices. On a cut
-with one conductor the numbers are the matrices' own. The estimate over the whole matrices (one
-order for all their elements) is kept in the document as information: it is never judged, and it
-never makes a section "not within the target". Results cached by an earlier extractor are solved
-again (`si-extract-4`: the extractor's version is in every cache key).
+convergence no longer sets the order applied to the line. The section's Z, delay, C and L per metre
+follow from these two, and its εeff from C[0,0] over C0[0,0], the latter extrapolated with its own
+order too; the box and reliability rules are those of the matrices. On a cut with one conductor the
+numbers are the matrices' own. The estimate over the whole matrices (one order for all their
+elements) is kept in the document as information: it is never judged, and it never makes a section
+"not within the target". The estimate's warnings are the line's own too (they begin "line"); the
+matrices' estimate is one warning marked as information, and each section's document gives it with
+the matrices' own C and L (`matrix_estimate_pct`, `matrix_estimate_reliable`, `matrix_c_f_per_m`,
+`matrix_l_h_per_m`), while its `c_f_per_m` and `l_h_per_m` are the line's (delay / Z and delay × Z).
+Results cached by an earlier extractor are solved again (`si-extract-6`: the extractor's version is
+in every cache key).
 
 ### The relevance distance and the section merge
 
@@ -412,36 +432,49 @@ Dense copper multiplies the cross-sections: each change of the copper in a secti
 a new piece. The steps below cut that work. Each adds its stated bound to the estimate of the
 segments it touches (`engine/si/extract.py`).
 
-- **The relevance distance d_rel**, per layer situation (the line's layer, height and width, and
-  the nearest planes above and below it). The line is solved between two extremes at distances d
-  from its edge of 2, 3, 5, 8, 12, 16 and 20 × h (h the smallest dielectric gap next to the
-  layer), within the default window: 0 V copper filling every copper layer of the cut beyond d
-  (the most capacitance), and every plane cut at d (the least). d_rel is the first of these
-  distances at which the spread of the line's Z and delay between the two extremes is at most
-  0.02 % (`D_REL_THRESHOLD_PCT`), there and at the next distance, interpolated log-linearly from
-  the distance before. Capacitance grows with grounded copper, and floating copper or another
-  conductor lies between absent and grounded, so copper beyond d_rel, whatever it is, moves Z by
-  at most 0.02 %; the delay is not bounded by this argument, and the gates check it. On the
-  synthetic boards d_rel is about 12 h for a microstrip and 3 h for a stripline. Its solves have
-  full accuracy (three mesh levels and the box, no skin factor) and are cached like the cuts. A situation with no plane across the line, or without
-  two distances in a row within 0.02 %, has no d_rel: nothing there is pruned or held. The document
-  gives each situation's d_rel and any of its solves that failed.
+- **The relevance distance d_rel**, per layer situation (the line's layer, height and width, the
+  nearest planes above and below it, every plane spanning the line, the dielectric bands and the
+  solder masks). The line is solved between two extremes at distances d from its edge of 2, 3, 5, 8,
+  12, 16 and 20 × h (h the smallest dielectric gap next to the layer), within the default window:
+  0 V copper filling, beyond d, every copper layer that any start, middle or end cut of the
+  situation's sections has (the most capacitance, the same whatever the order of the sections), and
+  every plane cut at d (the least). d_rel is the first of these distances at which the spread of the
+  line's Z and delay between the two extremes is at most 0.02 % (`D_REL_THRESHOLD_PCT`), there and
+  at the next distance, interpolated log-linearly from the distance before. Capacitance grows with
+  grounded copper, and floating copper or another conductor lies between absent and grounded, so
+  copper beyond d_rel, whatever it is, moves Z by at most 0.02 %; the delay is not bounded by this
+  argument, and the gates check it. On the synthetic boards d_rel is about 12 h for a microstrip and
+  3 h for a stripline. Its solves have full accuracy (three mesh levels and the box, no skin factor)
+  and are cached like the cuts. A situation with no plane across the line, or without two distances
+  in a row within 0.02 %, has no d_rel: nothing there is pruned or held. A d_rel solve that fails
+  counts as a spread above 0.02 % at its distance; it is counted (`d_rel_failures`), listed with its
+  error and warned about. Each leg's document has a `relevance` entry per situation (`layer`,
+  `h_mm`, `d_rel_mm`, `d_rel_over_h`, `why`, `failures`), and each channel's counts give the d_rel
+  solves and their cache traffic (`d_rel_situations`, `d_rel_solves`, `d_rel_failures`, and the
+  cache's counters as `d_rel_<counter>`).
 - **Window growth.** Copper of another net, or a floating island, cut by the window's edge makes
   the window grow (spec A9) only when some of it lies within d_rel of the line.
 - **Pruning.** A piece whose cuts agree within d_rel (the same copper there, to 0.1 µm, the same
   dielectric bands and masks) is uniform; adjacent such pieces with the same copper within d_rel,
   one window, one set of reference nets and no discontinuity between them are joined. One cut
   stands for each, and its estimate includes 0.02 %.
-- **The merge.** Adjacent pieces on one layer, with one window, one set of reference nets, no
-  discontinuity between them and no blocking reason, are solved on the full extraction's 2h mesh.
+- **The merge.** Adjacent pieces on one layer, of one line width, with one window, one set of
+  reference nets, no discontinuity between them and no blocking reason, are solved on the full
+  extraction's 2h mesh.
   A run of them whose 2h Z and delay per unit length all agree within the merge band becomes one
   segment, extracted once with full accuracy from the member cut nearest the run's median Z; its
   length is the members' sum. The band is `si.options.merge_tolerance_pct` less the d_rel threshold
-  (0.02 %) and the 2h level's noise allowance (`COARSE_NOISE_PCT`, 0.05 %): 0.03 % at the default
-  tolerance of 0.1 %. <!-- TODO(fx-e): confirm --> A merged segment's estimate includes its spread at
-  2h, the noise allowance and 0.02 %. When the band is not above 0, nothing merges, and the warning
-  says so; a tolerance above 0.5 % is warned about (merged segments may exceed the extraction
-  target).
+  (0.02 %) and the 2h level's noise allowance (`COARSE_NOISE_PCT`, 0.06 %): 0.02 % at the default
+  tolerance of 0.1 %. A merged segment's estimate includes its spread at 2h, the noise allowance and
+  0.02 %. When the band is not above 0, nothing merges, and the warning says so; a tolerance above
+  0.5 % is warned about (merged segments may exceed the extraction target). A 2h solve that fails
+  leaves its piece unmerged; it is counted (`coarse_failures`) and warned about.
+
+A cut the mesher refuses is solved once more with its copper on the mesher's own 1 nm grid (a shift
+below half a nanometre, with a warning). Only a refusal by the mesher gets this retry; any other
+failure is reported as it is. The coupling probes, the 2h solves and the d_rel solves are not
+retried: a refused probe leaves its segment's coupling not checked, and the 2h and d_rel failures
+are counted and warned about, as above.
 
 The document gives the tolerance, the band, the d_rel threshold and the noise allowance in the
 extraction's `settings` (`merge_tolerance_pct`, `merge_band_pct`, `d_rel_threshold_pct`,
@@ -451,21 +484,23 @@ band, and that each such segment's estimate includes its bound.
 
 ### The far hold
 
-In the cuts of a section whose coupling window grew to 4 × its default, the copper of another net,
-or a floating island, that lies wholly beyond d_rel of the line and is not cut by the window's edge
-is held at 0 V (a reference) instead of being a conductor of the matrices. Those cuts then have far
-fewer conductors, and their mesh coarsens beyond d_rel. A net or island with any copper within
-d_rel is not held, so no conductor is split in two. The held copper's coupling Kb is still
-reported.
+In the cuts of a section whose coupling window grew to 4 × its default, another net or a floating
+island all of whose copper in the cut lies beyond d_rel of the line, none of it cut by the window's
+edge, is held at 0 V whole (a reference) instead of being a conductor of the matrices. Those cuts
+then have far fewer conductors, and their mesh coarsens beyond d_rel. A net or island with any
+copper within d_rel is not held, so no conductor is split in two. The held copper's coupling Kb is
+still reported.
 
 This is a departure from spec A2, where every other net's copper in the window is a conductor of
 the matrices. The assumptions and a per-channel warning state it whenever any cut is held (the
-end cuts and the halves of a split piece included). Its bound, 0.05 % on Z and delay, is the
+end cuts and the halves of a split piece included; `pieces_held_far` and `sections_held_far`
+count the segments and sections with a held cut). Its bound, 0.05 % on Z and delay, is the
 criterion the hold was accepted on: held against not held, with the line's own extrapolation
-order, the line's Z and delay agreed within the d_rel threshold (0.02 %) plus the mesh noise on
-every sampled cut of that window class. The 0.05 % is added to a held segment's estimate. Sections
-at 1 × or 2 × their window are not held (the check did not pass there), nor are windows wider than
-4 × (with a raised cap; never sampled).
+order, the line's Z and delay agree within the d_rel threshold (0.02 %) plus the mesh noise. On a
+private sample, 7 of 7 judged 4 × cuts held within 0.0042 % of their unheld base, with the
+whole-net hold. The 0.05 % is added to the estimate of every segment with a held cut (start,
+middle or end), and its error text says so. Sections at 1 × or 2 × their window are not held (the
+check did not pass there), nor are windows wider than 4 × (with a raised cap; never sampled).
 
 ### The quick level
 
@@ -552,9 +587,12 @@ f_k, the frequency dependence of εr and tanδ, the return path's DC resistance.
 ### Material defaults
 
 A value the board does not give is a cited default, named in the assumptions with its layer, and
-its effect is measured: the section is extracted again at both ends of the value's typical range,
+its effect is measured: the section is solved again at both ends of the value's typical range,
 and `si extract` prints "assumed X = v (default): Z0 −a/+b % over lo-hi" with the delay range
-(D6). Defaults that several layers share are varied together, as one assumption. Not a worst case:
+(D6). Each end is solved on the extraction's own 2h mesh and taken as its ratio to the nominal
+cut's 2h solve, applied to the nominal extraction; each range in the document gives the solve counts
+of its two ends and of those nominal 2h solves (`low_end`, `high_end`, `nominal_2h`). Defaults that
+several layers share are varied together, as one assumption. Not a worst case:
 several defaults varied together can add up. The defaults (`engine/si/stackup.py`): FR-4 εr 3.95
 (range 3.8-4.6) and loss tangent 0.0161 (0.012-0.025), solder mask εr 4.3 (3.5-4.6), copper
 resistivity 1.7241e-8 Ω·m (1.68e-8 to 2.0e-8) and its temperature coefficient 0.00393 /K
@@ -655,7 +693,7 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   checked, with a warning ([above](#the-coupling-window-and-its-cap)).
 - **The far hold departs from spec A2.** On sections whose window grew to 4 ×, whole nets and
   floating islands beyond d_rel are held at 0 V, within a stated 0.05 % that is added to the
-  estimate, with a warning ([above](#the-far-hold)).
+  estimate of every segment with a held cut, with a warning ([above](#the-far-hold)).
 - **The quick level's estimate is pessimistic**, about 5 to 6 times the actual error on the
   synthetic boards: near a Z0 limit a quick run leaves more sections not judged. The full level
   is the reference there ([above](#the-quick-level)).
@@ -713,7 +751,7 @@ within its row's own limit (`tools/si_validation_table.py --check`).
 
 <!-- BEGIN si-validation-table (generated by tools/si_validation_table.py: do not edit by hand) -->
 
-367 rows: 331 pass, 16 fail, 14 deviation recorded, 2 UNVERIFIED, 2 gated elsewhere, 2 no feasible cross-check in 0.6.
+424 rows: 388 pass, 16 fail, 14 deviation recorded, 2 UNVERIFIED, 2 gated elsewhere, 2 no feasible cross-check in 0.6.
 
 | Id | Reference | Result | Acceptance | Class | Source | Status |
 |---|---|---|---|---|---|---|
@@ -763,6 +801,37 @@ within its row's own limit (`tools/si_validation_table.py --check`).
 | 0.2-can-fail analytic coupler, broken modal model | each 0.2 gate with a deliberately broken model exceeds its tolerance (`test_si_mtl.py`) | holds | exact (the gate fails) | analytic | gate test | pass |
 | 0.2-can-fail decoupled lines, broken modal model | each 0.2 gate with a deliberately broken model exceeds its tolerance (`test_si_mtl.py`) | holds | exact (the gate fails) | analytic | gate test | pass |
 | 0.2-can-fail reciprocity, broken modal model | each 0.2 gate with a deliberately broken model exceeds its tolerance (`test_si_mtl.py`) | holds | exact (the gate fails) | analytic | gate test | pass |
+| 0.3a-coax 720-gon coax b/a 5, default mesh | coax (720-gons, b/a 5): C = 2 pi eps0 eps_r / ln(b/a), exact (`test_si_xsection_core.py`) | 0.000845 | ≤ 0.002: relative C error at the default mesh; decreasing over 3 refinements | spec criterion | gate test | pass |
+| 0.3a-symmetric 3 signal conductors | 3 signal conductors: the Maxwell C matrix is symmetric and positive definite (`test_si_xsection_core.py`) | 7.46e-17 | ≤ 1e-09: max \|Cij - Cji\| / max \|C\|; positive definite | analytic | gate test | pass |
+| 0.3a-lc stripline pair, eps_r 4.3 | homogeneous dielectric: L C = mu0 eps0 eps_r I (TEM) (`test_si_xsection_core.py`) | 1.95e-14 | ≤ 1e-09: max relative deviation of L C (an identity, global constraint 9) | analytic | gate test | pass |
+| 0.3a-tand stripline pair, tan d 0.02 | homogeneous loss tangent: C_tand = tan d C (`test_si_xsection_core.py`) | 6.03e-15 | ≤ 1e-09: max relative deviation (an identity, global constraint 9) | analytic | gate test | pass |
+| 0.3a-thin 8, 4, 2 um strips against the segment | a zero-thickness segment against 8, 4 and 2 um strips of its width on one mesh (`test_si_xsection_core.py`) | 0.000271 | ≤ 0.00139: \|C(t)/C_seg - 1\| extrapolated to t = 0, against half the 2 um strip's; C monotone in t | spec criterion | gate test | pass |
+| 0.3a-mesh-cap max_steiner_points 10 | a forced mesh cap (max_steiner_points 10) (`test_si_xsection_core.py`) | holds | exact (CrossSectionMeshError, status cap) | analytic | gate test | pass |
+| 0.3b-stripline w 0.2 mm | T = 0 centred stripline, Cohn's exact Z0 (`test_si_xsection_accuracy.py`) | 0.000222 | ≤ 0.0015: relative Z0 error | spec criterion | gate test | pass |
+| 0.3b-stripline w 0.35 mm | T = 0 centred stripline, Cohn's exact Z0 (`test_si_xsection_accuracy.py`) | 6.39e-05 | ≤ 0.0015: relative Z0 error | spec criterion | gate test | pass |
+| 0.3b-stripline w 0.6 mm | T = 0 centred stripline, Cohn's exact Z0 (`test_si_xsection_accuracy.py`) | 6.34e-05 | ≤ 0.0015: relative Z0 error | spec criterion | gate test | pass |
+| 0.3b-coupled-stripline s 0.1 mm, even and odd | T = 0 coupled stripline, Cohn's exact even and odd Z0 (`test_si_xsection_accuracy.py`) | 0.000315 | ≤ 0.0015: max relative error of the two modes | spec criterion | gate test | pass |
+| 0.3b-coupled-stripline s 0.2 mm, even and odd | T = 0 coupled stripline, Cohn's exact even and odd Z0 (`test_si_xsection_accuracy.py`) | 0.000253 | ≤ 0.0015: max relative error of the two modes | spec criterion | gate test | pass |
+| 0.3b-coupled-stripline s 0.4 mm, even and odd | T = 0 coupled stripline, Cohn's exact even and odd Z0 (`test_si_xsection_accuracy.py`) | 3.78e-05 | ≤ 0.0015: max relative error of the two modes | spec criterion | gate test | pass |
+| 0.3b-microstrip w 0.1 mm, Z0 and eps_eff | T = 0 microstrip, Hammerstad-Jensen Z0 and eps_eff (`test_si_xsection_accuracy.py`) | 0.000641 | ≤ 0.003: max relative error of Z0 and eps_eff (the box at most a third of the gate) | spec criterion | gate test | pass |
+| 0.3b-microstrip w 0.3 mm, Z0 and eps_eff | T = 0 microstrip, Hammerstad-Jensen Z0 and eps_eff (`test_si_xsection_accuracy.py`) | 0.000216 | ≤ 0.003: max relative error of Z0 and eps_eff (the box at most a third of the gate) | spec criterion | gate test | pass |
+| 0.3b-microstrip w 0.6 mm, Z0 and eps_eff | T = 0 microstrip, Hammerstad-Jensen Z0 and eps_eff (`test_si_xsection_accuracy.py`) | 0.000809 | ≤ 0.003: max relative error of Z0 and eps_eff (the box at most a third of the gate) | spec criterion | gate test | pass |
+| 0.3b-microstrip w 1.0 mm, Z0 and eps_eff | T = 0 microstrip, Hammerstad-Jensen Z0 and eps_eff (`test_si_xsection_accuracy.py`) | 0.0014 | ≤ 0.003: max relative error of Z0 and eps_eff (the box at most a third of the gate) | spec criterion | gate test | pass |
+| 0.3b-coupled-microstrip s 0.15 mm, even and odd | T = 0 coupled microstrip, Kirschning-Jansen even and odd Z0 (`test_si_xsection_accuracy.py`) | 0.00284 | ≤ 0.006: max relative error of the two modes (the box at most a third of the gate) | spec criterion | gate test | pass |
+| 0.3b-coupled-microstrip s 0.3 mm, even and odd | T = 0 coupled microstrip, Kirschning-Jansen even and odd Z0 (`test_si_xsection_accuracy.py`) | 0.00199 | ≤ 0.006: max relative error of the two modes (the box at most a third of the gate) | spec criterion | gate test | pass |
+| 0.3b-coupled-microstrip s 0.6 mm, even and odd | T = 0 coupled microstrip, Kirschning-Jansen even and odd Z0 (`test_si_xsection_accuracy.py`) | 0.00133 | ≤ 0.006: max relative error of the two modes (the box at most a third of the gate) | spec criterion | gate test | pass |
+| 0.3b-thickness V2/F.Cu no mask CPWG 0.20 G 0.15, LoO and FD | t 0.035 mm: the LordOfTheOhms validated values and the ported FD reference (tests/si_refs) (`test_si_xsection_accuracy.py`) | 0.000684 | ≤ 0.005: max relative error against both | spec criterion | gate test | pass |
+| 0.3b-thickness V2/F.Cu no mask SE 0.20, LoO and FD | t 0.035 mm: the LordOfTheOhms validated values and the ported FD reference (tests/si_refs) (`test_si_xsection_accuracy.py`) | 0.000509 | ≤ 0.005: max relative error against both | spec criterion | gate test | pass |
+| 0.3b-thickness V2/F.Cu no mask diff 0.17/0.27, LoO and FD | t 0.035 mm: the LordOfTheOhms validated values and the ported FD reference (tests/si_refs) (`test_si_xsection_accuracy.py`) | 0.000563 | ≤ 0.005: max relative error against both | spec criterion | gate test | pass |
+| 0.3b-thickness V7/inner SE 0.125, LoO and FD | t 0.035 mm: the LordOfTheOhms validated values and the ported FD reference (tests/si_refs) (`test_si_xsection_accuracy.py`) | 0.000238 | ≤ 0.005: max relative error against both | spec criterion | gate test | pass |
+| 0.3b-thickness V7/inner diff 0.125/0.2, LoO and FD | t 0.035 mm: the LordOfTheOhms validated values and the ported FD reference (tests/si_refs) (`test_si_xsection_accuracy.py`) | 0.000182 | ≤ 0.005: max relative error against both | spec criterion | gate test | pass |
+| 0.3b-honest pair s 0.1 | the Cohn cases' exact Z0 (both modes of a pair) (`test_si_xsection_accuracy.py`) | 0.172 % | ≥ 0.0158 %: error_estimate_pct against 0.5 x the true error | spec criterion | gate test | pass |
+| 0.3b-honest pair s 0.2 | the Cohn cases' exact Z0 (both modes of a pair) (`test_si_xsection_accuracy.py`) | 0.136 % | ≥ 0.0126 %: error_estimate_pct against 0.5 x the true error | spec criterion | gate test | pass |
+| 0.3b-honest pair s 0.4 | the Cohn cases' exact Z0 (both modes of a pair) (`test_si_xsection_accuracy.py`) | 0.148 % | ≥ 0.00189 %: error_estimate_pct against 0.5 x the true error | spec criterion | gate test | pass |
+| 0.3b-honest single w 0.2 | the Cohn cases' exact Z0 (both modes of a pair) (`test_si_xsection_accuracy.py`) | 0.112 % | ≥ 0.0111 %: error_estimate_pct against 0.5 x the true error | spec criterion | gate test | pass |
+| 0.3b-honest single w 0.35 | the Cohn cases' exact Z0 (both modes of a pair) (`test_si_xsection_accuracy.py`) | 0.0966 % | ≥ 0.00319 %: error_estimate_pct against 0.5 x the true error | spec criterion | gate test | pass |
+| 0.3b-honest single w 0.6 | the Cohn cases' exact Z0 (both modes of a pair) (`test_si_xsection_accuracy.py`) | 0.0636 % | ≥ 0.00317 %: error_estimate_pct against 0.5 x the true error | spec criterion | gate test | pass |
+| 0.3b-no-reference an isolated trace, no reference conductor | an isolated trace (no reference conductor) (`test_si_xsection_accuracy.py`) | holds | exact (flagged no reference, no Z0) | analytic | gate test | pass |
 | 0.4a-keywords I-V tables | each keyword of the 0.6 subset from an inline fixture (invented values; IBIS 8.0) (`test_si_ibis_parser.py`) | holds | exact | analytic | gate test | pass |
 | 0.4a-keywords V-T waveforms | each keyword of the 0.6 subset from an inline fixture (invented values; IBIS 8.0) (`test_si_ibis_parser.py`) | holds | exact | analytic | gate test | pass |
 | 0.4a-keywords [Component], [Package], [Pin] | each keyword of the 0.6 subset from an inline fixture (invented values; IBIS 8.0) (`test_si_ibis_parser.py`) | holds | exact | analytic | gate test | pass |
@@ -836,6 +905,27 @@ within its row's own limit (`tools/si_validation_table.py --check`).
 | 1.3-parallel a genuine loop | an ambiguous parallel path is an issue (`test_si_channel.py`) | holds | exact | analytic | gate test | pass |
 | 1.3-parallel two series parts in parallel | an ambiguous parallel path is an issue (`test_si_channel.py`) | holds | exact | analytic | gate test | pass |
 | 1.3-not-confirmed every synthetic board | nothing marked confirmed by the proposal (`test_si_channel.py`) | holds | exact | analytic | gate test | pass |
+| 1.4-sections layer change | the synthetic boards' sections (microstrip, stripline, layer change, no reference) (`test_si_sections.py`) | holds | exact (count, lengths to 1e-9 mm, layers; no reference marked) | analytic | gate test | pass |
+| 1.4-sections microstrip | the synthetic boards' sections (microstrip, stripline, layer change, no reference) (`test_si_sections.py`) | holds | exact (count, lengths to 1e-9 mm, layers; no reference marked) | analytic | gate test | pass |
+| 1.4-sections no reference marked | the synthetic boards' sections (microstrip, stripline, layer change, no reference) (`test_si_sections.py`) | holds | exact (count, lengths to 1e-9 mm, layers; no reference marked) | analytic | gate test | pass |
+| 1.4-sections stripline | the synthetic boards' sections (microstrip, stripline, layer change, no reference) (`test_si_sections.py`) | holds | exact (count, lengths to 1e-9 mm, layers; no reference marked) | analytic | gate test | pass |
+| 1.5-lordoftheohms V1/F.Cu SE 0.20 (mask) | LordOfTheOhms validated values with solder mask and trapezoidal etch (`test_si_extract.py`) | 0.0122 % | ≤ 0.5 %: \|Z error\| | spec criterion | gate test | pass |
+| 1.5-lordoftheohms V1/F.Cu diff 0.17/0.27 (mask) | LordOfTheOhms validated values with solder mask and trapezoidal etch (`test_si_extract.py`) | 0.0325 % | ≤ 0.5 %: \|Z error\| | spec criterion | gate test | pass |
+| 1.5-lordoftheohms V1/F.Cu diff 0.21/0.25 (mask) | LordOfTheOhms validated values with solder mask and trapezoidal etch (`test_si_extract.py`) | 0.0171 % | ≤ 0.5 %: \|Z error\| | spec criterion | gate test | pass |
+| 1.5-lordoftheohms V7/masked trapezoid SE (F.Cu) | LordOfTheOhms validated values with solder mask and trapezoidal etch (`test_si_extract.py`) | 0.0508 % | ≤ 0.5 %: \|Z error\| | spec criterion | gate test | pass |
+| 1.5-lordoftheohms V7/masked trapezoid diff + G (F.Cu) | LordOfTheOhms validated values with solder mask and trapezoidal etch (`test_si_extract.py`) | 0.0647 % | ≤ 0.5 %: \|Z error\| | spec criterion | gate test | pass |
+| 1.5-lordoftheohms V7/outer CPWG 0.22 G 0.15 (mask) | LordOfTheOhms validated values with solder mask and trapezoidal etch (`test_si_extract.py`) | 0.0103 % | ≤ 0.5 %: \|Z error\| | spec criterion | gate test | pass |
+| 1.5-lordoftheohms V7/outer SE 0.22 (mask) | LordOfTheOhms validated values with solder mask and trapezoidal etch (`test_si_extract.py`) | 0.0234 % | ≤ 0.5 %: \|Z error\| | spec criterion | gate test | pass |
+| 1.5-lordoftheohms V7/outer diff 0.15/0.2 (mask) | LordOfTheOhms validated values with solder mask and trapezoidal etch (`test_si_extract.py`) | 0.0187 % | ≤ 0.5 %: \|Z error\| | spec criterion | gate test | pass |
+| 1.5-lordoftheohms V7/outer diff 0.3/0.18 (mask) | LordOfTheOhms validated values with solder mask and trapezoidal etch (`test_si_extract.py`) | 0.0164 % | ≤ 0.5 %: \|Z error\| | spec criterion | gate test | pass |
+| 1.5-lordoftheohms V7/trapezoid SE (In5) | LordOfTheOhms validated values with solder mask and trapezoidal etch (`test_si_extract.py`) | 0.0232 % | ≤ 0.5 %: \|Z error\| | spec criterion | gate test | pass |
+| 1.5-lordoftheohms V7/trapezoid diff (In5) | LordOfTheOhms validated values with solder mask and trapezoidal etch (`test_si_extract.py`) | 0.0273 % | ≤ 0.5 %: \|Z error\| | spec criterion | gate test | pass |
+| 1.5-cache a coppernicus version change | the extraction cache (`test_si_extract.py`) | holds | exact (a miss, a memory and a disk hit; a miss after a version or material change) | analytic | gate test | pass |
+| 1.5-cache a extractor version change | the extraction cache (`test_si_extract.py`) | holds | exact (a miss, a memory and a disk hit; a miss after a version or material change) | analytic | gate test | pass |
+| 1.5-cache a material change | the extraction cache (`test_si_extract.py`) | holds | exact (a miss, a memory and a disk hit; a miss after a version or material change) | analytic | gate test | pass |
+| 1.5-cache a mesher version change | the extraction cache (`test_si_extract.py`) | holds | exact (a miss, a memory and a disk hit; a miss after a version or material change) | analytic | gate test | pass |
+| 1.5-cache a miss, then a memory and a disk hit | the extraction cache (`test_si_extract.py`) | holds | exact (a miss, a memory and a disk hit; a miss after a version or material change) | analytic | gate test | pass |
+| 1.5-floating a two-piece floating island, the identical mesh | a floating conductor against the same geometry with Q_f = 0 imposed, on the identical mesh (`test_si_extract.py`) | holds | C, C0 and V_f equal to 1e-9 relative (an identity, global constraint 9) | analytic | gate test | pass |
 | 1.6a-coax C | Johnson's coax.mcd worked example (Z0, C, delay per inch) (`test_si_discontinuities.py`) | 0.00216 | ≤ 0.00219: relative; the worksheet's rounding and coefficients | spec criterion | gate test | pass |
 | 1.6a-coax Z0 | Johnson's coax.mcd worked example (Z0, C, delay per inch) (`test_si_discontinuities.py`) | 0.00069 | ≤ 0.000698: relative; the worksheet's rounding and coefficients | spec criterion | gate test | pass |
 | 1.6a-coax delay | Johnson's coax.mcd worked example (Z0, C, delay per inch) (`test_si_discontinuities.py`) | 6.23e-05 | ≤ 8.42e-05: relative; the worksheet's rounding and coefficients | spec criterion | gate test | pass |
@@ -1034,6 +1124,11 @@ within its row's own limit (`tools/si_validation_table.py --check`).
 | 3.6-stackup-hits four variants | E4 M4: the stackup sweep's cache hits reported per variant (`test_si_sweep.py`) | holds | exact (counts) | analytic | gate test | pass |
 | 3.6-c-load RC-dominated receiver | the receiver rise time increases with C on an RC-dominated case (`test_si_sweep.py`) | holds | exact (sign only) | analytic | gate test | pass |
 | 3.6-corner-order typ, min, max | the corner sweep's ordering vs ibis_truth [Ramp] (`test_si_sweep.py`) | holds | exact (ordering only) | analytic | gate test | pass |
+| 4.1-eps-r inner stripline, eps_r 4.5 -> 3.0 | homogeneous stripline: Z0 proportional to 1/sqrt(eps_r) on one mesh (`test_si_variants.py`) | 9.81e-15 | ≤ 1e-09: relative deviation (an identity, global constraint 9) | analytic | gate test | pass |
+| 4.1-mask the masks' cited default over its range | masked microstrip: a higher mask eps_r lowers Z0 (`test_si_variants.py`) | holds | exact (sign only) | analytic | gate test | pass |
+| 4.1-examples-range examples/si: the channel CLK | the SI examples' board: every assumed material shows its Z0 range (`test_si_variants.py`) | holds | exact (covered, non-zero) | analytic | gate test | pass |
+| 4.2-thickness the strip's core 0.2 -> 0.3 mm, Z and delay | a dielectric-thickness variant against the board written with that thickness (`test_si_variants.py`) | 0 | ≤ 1e-09: relative deviation of Z and delay (an identity, global constraint 9) | analytic | gate test | pass |
+| 4.2-no-new-solves three variants (eps_r, tan d, core thickness), run twice | a variant set run twice on one cache (`test_si_variants.py`) | holds | exact (0 solves, every cut a hit) | analytic | gate test | pass |
 | X1a si-ibis CLK typ | ngspice-47, the exported netlist (same IR), max step h = 1.323e-11 s | 0.0483 % of the swing (3.3 V), worst probe and sample | <= 1 % of the swing (spec A3, 0.5 precedent; fixed before the run) | spec criterion | 6.7 live | pass |
 | X1a si-ibis CLK min | ngspice-47, the exported netlist (same IR), max step h = 1.323e-11 s | 0.0143 % of the swing (3.135 V), worst probe and sample | <= 1 % of the swing (spec A3, 0.5 precedent; fixed before the run) | spec criterion | 6.7 live | pass |
 | X1a si-ibis CLK max | ngspice-47, the exported netlist (same IR), max step h = 1.323e-11 s | 0.1599 % of the swing (3.465 V), worst probe and sample | <= 1 % of the swing (spec A3, 0.5 precedent; fixed before the run) | spec criterion | 6.7 live | pass |
@@ -1044,24 +1139,24 @@ within its row's own limit (`tools/si_validation_table.py --check`).
 | X1c si-ibis CLK typ | ngspice-47, TXL single lossy lines (2) in place of the builder's lossy lines, the rest of the exported netlist unchanged | 2404.7971 % of the swing (3.3 V), worst probe and sample | <= 1 % of the swing + subsection bound 1.2e-05 % (as X1b; fixed before the run) | spec criterion | 6.7 live | fail |
 | X1c si-ibis CLK min | ngspice-47, TXL single lossy lines (2) in place of the builder's lossy lines, the rest of the exported netlist unchanged | 951.6119 % of the swing (3.135 V), worst probe and sample | <= 1 % of the swing + subsection bound 1.2e-05 % (as X1b; fixed before the run) | spec criterion | 6.7 live | fail |
 | X1c si-ibis CLK max | ngspice-47, TXL single lossy lines (2) in place of the builder's lossy lines, the rest of the exported netlist unchanged | 26042.6605 % of the swing (3.465 V), worst probe and sample | <= 1 % of the swing + subsection bound 1.2e-05 % (as X1b; fixed before the run) | spec criterion | 6.7 live | fail |
-| X2b microstrip w0.3 h0.2 t0.035 er4.5 Z0 | KiPI 1.0.1 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.005 (h/2 of its default 0.01) | ours 54.0031 vs KiPI 53.605: 0.743 % | <= 0.530 % = min(KiPI test tolerance, our discretisation estimate 0.108 % (x2 for C, eps_eff) + KiPI h vs h/2 0.422 %); fixed before the run | analytic | 6.7 live | fail |
-| X2b microstrip w0.3 h0.2 t0.035 er4.5 eps_eff | KiPI 1.0.1 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.005 (h/2 of its default 0.01) | ours 3.19236 vs KiPI 3.19774: 0.168 % | <= 0.420 % = min(KiPI test tolerance, our discretisation estimate 0.108 % (x2 for C, eps_eff) + KiPI h vs h/2 0.204 %); fixed before the run | analytic | 6.7 live | pass |
-| X2b microstrip w0.3 h0.2 t0.035 er4.5 C11 | KiPI 1.0.1 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.005 (h/2 of its default 0.01) | ours 1.10361e-10 vs KiPI 1.11275e-10: 0.821 % | <= 0.742 % = min(KiPI test tolerance, our discretisation estimate 0.108 % (x2 for C, eps_eff) + KiPI h vs h/2 0.526 %); fixed before the run | analytic | 6.7 live | fail |
-| X2b microstrip w0.3 h0.2 t0.035 er4.5 C0_11 | KiPI 1.0.1 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.005 (h/2 of its default 0.01) | ours 3.45704e-11 vs KiPI 3.47979e-11: 0.654 % | <= 0.538 % = min(KiPI test tolerance, our discretisation estimate 0.108 % (x2 for C, eps_eff) + KiPI h vs h/2 0.322 %); fixed before the run | analytic | 6.7 live | fail |
-| X2b stripline w0.2 b0.4 t0.035 er4.2 Z0 | KiPI 1.0.1 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours 41.3433 vs KiPI 41.0853: 0.628 % | <= 0.368 % = min(KiPI test tolerance, our discretisation estimate 0.089 % (x2 for C, eps_eff) + KiPI h vs h/2 0.279 %); fixed before the run | analytic | 6.7 live | fail |
-| X2b stripline w0.2 b0.4 t0.035 er4.2 eps_eff | KiPI 1.0.1 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours 4.2 vs KiPI 4.2: 0.000 % | <= 0.178 % = min(KiPI test tolerance, our discretisation estimate 0.089 % (x2 for C, eps_eff) + KiPI h vs h/2 0.000 %); fixed before the run | analytic | 6.7 live | pass |
-| X2b stripline w0.2 b0.4 t0.035 er4.2 C11 | KiPI 1.0.1 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours 1.65348e-10 vs KiPI 1.66386e-10: 0.624 % | <= 0.458 % = min(KiPI test tolerance, our discretisation estimate 0.089 % (x2 for C, eps_eff) + KiPI h vs h/2 0.280 %); fixed before the run | analytic | 6.7 live | fail |
-| X2b stripline w0.2 b0.4 t0.035 er4.2 C0_11 | KiPI 1.0.1 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours 3.93686e-11 vs KiPI 3.96158e-11: 0.624 % | <= 0.458 % = min(KiPI test tolerance, our discretisation estimate 0.089 % (x2 for C, eps_eff) + KiPI h vs h/2 0.280 %); fixed before the run | analytic | 6.7 live | fail |
-| X2b coupled microstrip w0.2 s0.2 h0.2 t0.035 er4.5 C11 | KiPI 1.0.1 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours 9.07074e-11 vs KiPI 9.14228e-11: 0.783 % | <= 0.711 % = min(KiPI test tolerance, our discretisation estimate 0.146 % (x2 for C, eps_eff) + KiPI h vs h/2 0.419 %); fixed before the run | analytic | 6.7 live | fail |
-| X2b coupled microstrip w0.2 s0.2 h0.2 t0.035 er4.5 C0_11 | KiPI 1.0.1 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours 3.08799e-11 vs KiPI 3.10768e-11: 0.634 % | <= 0.537 % = min(KiPI test tolerance, our discretisation estimate 0.146 % (x2 for C, eps_eff) + KiPI h vs h/2 0.245 %); fixed before the run | analytic | 6.7 live | fail |
-| X2b coupled microstrip w0.2 s0.2 h0.2 t0.035 er4.5 C12 | KiPI 1.0.1 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours -1.06015e-11 vs KiPI -1.07923e-11: 1.768 % | <= 1.420 % = min(KiPI test tolerance, our discretisation estimate 0.146 % (x2 for C, eps_eff) + KiPI h vs h/2 1.128 %); fixed before the run | analytic | 6.7 live | fail |
+| X2b microstrip w0.3 h0.2 t0.035 er4.5 Z0 | KiPI 1.0.2 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.005 (h/2 of its default 0.01) | ours 54.0031 vs KiPI 53.605: 0.743 % | <= 0.530 % = min(KiPI test tolerance, our discretisation estimate 0.108 % (x2 for C, eps_eff) + KiPI h vs h/2 0.422 %); fixed before the run | analytic | 6.7 live | fail |
+| X2b microstrip w0.3 h0.2 t0.035 er4.5 eps_eff | KiPI 1.0.2 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.005 (h/2 of its default 0.01) | ours 3.19236 vs KiPI 3.19774: 0.168 % | <= 0.420 % = min(KiPI test tolerance, our discretisation estimate 0.108 % (x2 for C, eps_eff) + KiPI h vs h/2 0.204 %); fixed before the run | analytic | 6.7 live | pass |
+| X2b microstrip w0.3 h0.2 t0.035 er4.5 C11 | KiPI 1.0.2 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.005 (h/2 of its default 0.01) | ours 1.10361e-10 vs KiPI 1.11275e-10: 0.821 % | <= 0.742 % = min(KiPI test tolerance, our discretisation estimate 0.108 % (x2 for C, eps_eff) + KiPI h vs h/2 0.526 %); fixed before the run | analytic | 6.7 live | fail |
+| X2b microstrip w0.3 h0.2 t0.035 er4.5 C0_11 | KiPI 1.0.2 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.005 (h/2 of its default 0.01) | ours 3.45704e-11 vs KiPI 3.47979e-11: 0.654 % | <= 0.538 % = min(KiPI test tolerance, our discretisation estimate 0.108 % (x2 for C, eps_eff) + KiPI h vs h/2 0.322 %); fixed before the run | analytic | 6.7 live | fail |
+| X2b stripline w0.2 b0.4 t0.035 er4.2 Z0 | KiPI 1.0.2 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours 41.3433 vs KiPI 41.0853: 0.628 % | <= 0.368 % = min(KiPI test tolerance, our discretisation estimate 0.089 % (x2 for C, eps_eff) + KiPI h vs h/2 0.279 %); fixed before the run | analytic | 6.7 live | fail |
+| X2b stripline w0.2 b0.4 t0.035 er4.2 eps_eff | KiPI 1.0.2 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours 4.2 vs KiPI 4.2: 0.000 % | <= 0.178 % = min(KiPI test tolerance, our discretisation estimate 0.089 % (x2 for C, eps_eff) + KiPI h vs h/2 0.000 %); fixed before the run | analytic | 6.7 live | pass |
+| X2b stripline w0.2 b0.4 t0.035 er4.2 C11 | KiPI 1.0.2 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours 1.65348e-10 vs KiPI 1.66386e-10: 0.624 % | <= 0.458 % = min(KiPI test tolerance, our discretisation estimate 0.089 % (x2 for C, eps_eff) + KiPI h vs h/2 0.280 %); fixed before the run | analytic | 6.7 live | fail |
+| X2b stripline w0.2 b0.4 t0.035 er4.2 C0_11 | KiPI 1.0.2 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours 3.93686e-11 vs KiPI 3.96158e-11: 0.624 % | <= 0.458 % = min(KiPI test tolerance, our discretisation estimate 0.089 % (x2 for C, eps_eff) + KiPI h vs h/2 0.280 %); fixed before the run | analytic | 6.7 live | fail |
+| X2b coupled microstrip w0.2 s0.2 h0.2 t0.035 er4.5 C11 | KiPI 1.0.2 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours 9.07074e-11 vs KiPI 9.14228e-11: 0.783 % | <= 0.711 % = min(KiPI test tolerance, our discretisation estimate 0.146 % (x2 for C, eps_eff) + KiPI h vs h/2 0.419 %); fixed before the run | analytic | 6.7 live | fail |
+| X2b coupled microstrip w0.2 s0.2 h0.2 t0.035 er4.5 C0_11 | KiPI 1.0.2 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours 3.08799e-11 vs KiPI 3.10768e-11: 0.634 % | <= 0.537 % = min(KiPI test tolerance, our discretisation estimate 0.146 % (x2 for C, eps_eff) + KiPI h vs h/2 0.245 %); fixed before the run | analytic | 6.7 live | fail |
+| X2b coupled microstrip w0.2 s0.2 h0.2 t0.035 er4.5 C12 | KiPI 1.0.2 kipi.noise.extract.xsection.solve, same rectangles, bands and closed box, fine_mm 0.00333333 (h/2 of its default 0.00666667) | ours -1.06015e-11 vs KiPI -1.07923e-11: 1.768 % | <= 1.420 % = min(KiPI test tolerance, our discretisation estimate 0.146 % (x2 for C, eps_eff) + KiPI h vs h/2 1.128 %); fixed before the run | analytic | 6.7 live | fail |
 | X2b investigation stripline w0.2 b0.4 t0.035 er4.2 Z0 vs a third reference | LordOfTheOhms FD reference (tests/si_refs/fd.py), grids 2.5/1.25/0.625 um, observed order 1.329, Z0 41.34717 ohm (stated uncertainty +-0.1 %); second reference: the LordOfTheOhms FD solve (tests/si_refs/fd.py, stated +-0.1 % for striplines), the investigation's 'third reference' row (ours, KiPI, FD); KiPI is the reference under investigation | ours -0.009 %; KiPI fine_mm f/1..f/16: -0.911 %, -0.633 %, -0.471 %, -0.415 %, -0.425 % | recorded (investigation of a failed check) | analytic | 6.7 live | deviation recorded |
 | X2b investigation microstrip w0.3 h0.2 t0.035 er4.5: KiPI vs ours as KiPI's grading is refined | KiPI kipi.noise.extract.xsection.solve, fine_mm 0.00125 (its default / 8), mesh grade 0.3 (its fixed value), 0.1, 0.05; second reference: the LordOfTheOhms FD solve (tests/si_refs/fd.py, stated +-0.1 % for striplines), the investigation's 'third reference' row (ours, KiPI, FD); KiPI is the reference under investigation | grade 0.3: C11 +0.471 %, C0_11 +0.475 %, Z0 -0.471 %, eps_eff -0.004 % (11133 triangles); grade 0.1: C11 +0.116 %, C0_11 +0.078 %, Z0 -0.097 %, eps_eff +0.037 % (36457 triangles); grade 0.05: C11 +0.070 %, C0_11 +0.037 %, Z0 -0.053 %, eps_eff +0.034 % (98943 triangles) | recorded (investigation of a failed check) | analytic | 6.7 live | deviation recorded |
 | X2b investigation stripline w0.2 b0.4 t0.035 er4.2: KiPI vs ours as KiPI's grading is refined | KiPI kipi.noise.extract.xsection.solve, fine_mm 0.000833333 (its default / 8), mesh grade 0.3 (its fixed value), 0.1, 0.05; second reference: the LordOfTheOhms FD solve (tests/si_refs/fd.py, stated +-0.1 % for striplines), the investigation's 'third reference' row (ours, KiPI, FD); KiPI is the reference under investigation | grade 0.3: C11 +0.407 %, C0_11 +0.407 %, Z0 -0.405 %, eps_eff -0.000 % (9096 triangles); grade 0.1: C11 +0.046 %, C0_11 +0.046 %, Z0 -0.045 %, eps_eff -0.000 % (36768 triangles); grade 0.05: C11 +0.018 %, C0_11 +0.018 %, Z0 -0.018 %, eps_eff -0.000 % (94949 triangles) | recorded (investigation of a failed check) | analytic | 6.7 live | deviation recorded |
 | X2b investigation coupled microstrip w0.2 s0.2 h0.2 t0.035 er4.5: KiPI vs ours as KiPI's grading is refined | KiPI kipi.noise.extract.xsection.solve, fine_mm 0.000833333 (its default / 8), mesh grade 0.3 (its fixed value), 0.1, 0.05; second reference: the LordOfTheOhms FD solve (tests/si_refs/fd.py, stated +-0.1 % for striplines), the investigation's 'third reference' row (ours, KiPI, FD); KiPI is the reference under investigation | grade 0.3: C11 +0.470 %, C0_11 +0.468 %, C12 +1.089 % (19714 triangles); grade 0.1: C11 +0.104 %, C0_11 +0.064 %, C12 +0.226 % (70275 triangles); grade 0.05: C11 +0.074 %, C0_11 +0.029 %, C12 +0.140 % (179594 triangles) | recorded (investigation of a failed check) | analytic | 6.7 live | deviation recorded |
-| X4 harness: no-slot loop inductance vs the image method | KiPI 1.0.1 peec.loop_inductance (perfect infinite plane at the copper top face); second reference: none for the slot increment (KiPI's image method checks the PEEC harness on the unslotted loop only, row X4 harness) | image 5.165 nH; PEEC network h 0.5 mm: 4.948 nH (-4.19 %), h 0.25 mm: 5.150 nH (-0.29 %) | harness sanity bound 5 % (not an acceptance) | recorded | 6.7 live | deviation recorded |
-| X4 slot D 4 mm, trace W 0.2 mm: J&G vs PEEC | PEEC on a 16 x 16 mm synthetic plane from KiPI 1.0.1's public kernels (kipi.noise.extract.peec.segment, mutual_matrix), HF current distribution solved in the test (KCL, minimum energy); second reference: none for the slot increment (KiPI's image method checks the PEEC harness on the unslotted loop only, row X4 harness) | J&G 2.361 nH with D the slot length, 0.907 nH with D the detour (D/2); PEEC 0.504 nH at h 0.25 mm (0.427 nH at h 0.5 mm: change 15.2 %); J&G / PEEC 4.69 and 1.80 | deviation recorded (J&G state no accuracy; fixed before the run) | recorded | 6.7 live | deviation recorded |
-| X4 slot D 8 mm, trace W 0.2 mm: J&G vs PEEC | PEEC on a 16 x 16 mm synthetic plane from KiPI 1.0.1's public kernels (kipi.noise.extract.peec.segment, mutual_matrix), HF current distribution solved in the test (KCL, minimum energy); second reference: none for the slot increment (KiPI's image method checks the PEEC harness on the unslotted loop only, row X4 harness) | J&G 5.814 nH with D the slot length, 2.361 nH with D the detour (D/2); PEEC 0.980 nH at h 0.25 mm (0.842 nH at h 0.5 mm: change 14.1 %); J&G / PEEC 5.94 and 2.41 | deviation recorded (J&G state no accuracy; fixed before the run) | recorded | 6.7 live | deviation recorded |
+| X4 harness: no-slot loop inductance vs the image method | KiPI 1.0.2 peec.loop_inductance (perfect infinite plane at the copper top face); second reference: none for the slot increment (KiPI's image method checks the PEEC harness on the unslotted loop only, row X4 harness) | image 5.165 nH; PEEC network h 0.5 mm: 4.948 nH (-4.19 %), h 0.25 mm: 5.150 nH (-0.29 %) | harness sanity bound 5 % (not an acceptance) | recorded | 6.7 live | deviation recorded |
+| X4 slot D 4 mm, trace W 0.2 mm: J&G vs PEEC | PEEC on a 16 x 16 mm synthetic plane from KiPI 1.0.2's public kernels (kipi.noise.extract.peec.segment, mutual_matrix), HF current distribution solved in the test (KCL, minimum energy); second reference: none for the slot increment (KiPI's image method checks the PEEC harness on the unslotted loop only, row X4 harness) | J&G 2.361 nH with D the slot length, 0.907 nH with D the detour (D/2); PEEC 0.504 nH at h 0.25 mm (0.427 nH at h 0.5 mm: change 15.2 %); J&G / PEEC 4.69 and 1.80 | deviation recorded (J&G state no accuracy; fixed before the run) | recorded | 6.7 live | deviation recorded |
+| X4 slot D 8 mm, trace W 0.2 mm: J&G vs PEEC | PEEC on a 16 x 16 mm synthetic plane from KiPI 1.0.2's public kernels (kipi.noise.extract.peec.segment, mutual_matrix), HF current distribution solved in the test (KCL, minimum energy); second reference: none for the slot increment (KiPI's image method checks the PEEC harness on the unslotted loop only, row X4 harness) | J&G 5.814 nH with D the slot length, 2.361 nH with D the detour (D/2); PEEC 0.980 nH at h 0.25 mm (0.842 nH at h 0.5 mm: change 14.1 %); J&G / PEEC 5.94 and 2.41 | deviation recorded (J&G state no accuracy; fixed before the run) | recorded | 6.7 live | deviation recorded |
 | X4 sensitivity of the PEEC slot increment (what J&G's form leaves out) | the X4 PEEC model at pitch 0.5 mm; second reference: none for the slot increment (KiPI's image method checks the PEEC harness on the unslotted loop only, row X4 harness) | 0.5 mm slot width: D 4 0.427 nH, D 8 0.842 nH; 1 mm slot width: D 4 0.698 nH, D 8 1.287 nH; 2 mm slot width: D 4 1.190 nH, D 8 2.017 nH \| 0.1 mm under the trace: D 4 0.542 nH, D 8 0.971 nH; 0.4 mm under the trace: D 4 0.308 nH, D 8 0.696 nH; 0.8 mm under the trace: D 4 0.189 nH, D 8 0.528 nH | recorded (J&G's form has no slot width or trace height) | recorded | 6.7 live | deviation recorded |
 | X7 PRBS9 vs O.150 section 5.1 | ITU-T O.150 (05/96) section 5.1 (read at the source); scipy.signal.max_len_seq as a second implementation | equal up to a cyclic shift for seeds [1, 2, 85, 511] (shifts [130, 131, 159, 0]); scipy taps [4] equal (shift 0), taps [5] = time reverse (shift 502); longest zero run 8, ones 256/511, non-inverted | exact (fixed before the run) | analytic | 6.7 live | pass |
 | X7 PRBS15 vs O.150 section 5.3 | ITU-T O.150 (05/96) section 5.3 (read at the source); scipy.signal.max_len_seq as a second implementation | equal up to a cyclic shift for seeds [1, 2, 85, 32767] (shifts [15, 16, 105, 0]); scipy taps [1] equal (shift 0), taps [14] = time reverse (shift 32752); longest zero run 15, ones 16383/32767, inverted | exact (fixed before the run) | analytic | 6.7 live | pass |
@@ -1084,8 +1179,6 @@ within its row's own limit (`tools/si_validation_table.py --check`).
 | X5 via pi closed forms (J&G [7.9] L, [7.6] C) | openEMS (GPL-3.0), not installed | not run: no Homebrew core formula, the tap formula documented as broken; a source build (boost, CGAL, VTK, HDF5, fparser, CSXCAD) exceeds the 3 GB / 20 min envelope; Johnson calls [7.6] crude (within an order of magnitude) and [7.9] a gross approximation | n/a: the closed forms stay labelled with their validity limits | n/a | 6.7 static | no feasible cross-check in 0.6 |
 | X6 material defaults (eps_r, tan_d of mask and laminates, copper resistivity) | the cited documents (not solver-checkable) | not read at the source in 0.6 | verified against the cited text, else UNVERIFIED | n/a | 6.7 static | UNVERIFIED |
 | X7 PRBS7 x^7 + x^6 + 1 citation | ITU-T O.150 (05/96) has no 127-bit sequence (sections 5.1-5.8: 2^9-1 .. 2^31-1) | no standard text found for PRBS7; the sequence itself is checked against scipy (row X7 PRBS7) | verified against a standard's text, else UNVERIFIED | n/a | 6.7 static | UNVERIFIED |
-
-Not yet in the table (their files are being changed by the section-merge work; rows after its merge): 0.3a-coax, 0.3a-lc, 0.3a-mesh-cap, 0.3a-symmetric, 0.3a-tand, 0.3a-thin, 0.3b-coupled-microstrip, 0.3b-coupled-stripline, 0.3b-honest, 0.3b-microstrip, 0.3b-no-reference, 0.3b-stripline, 0.3b-thickness, 1.4-sections, 1.5-cache, 1.5-floating, 1.5-lordoftheohms, 4.1-eps-r, 4.1-examples-range, 4.1-mask, 4.2-no-new-solves, 4.2-thickness.
 
 <!-- END si-validation-table -->
 

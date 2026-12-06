@@ -81,7 +81,9 @@ entry), 2 an error; precedence 2, 1, 3, 0. See [Signal integrity](../../docs/sig
   a model file to import.
 - Accuracy is reported, never a fail: each section's extraction error, each corner's
   `timestep_err_v`, the unmodelled-loss warning (the transient keeps only the DC resistance, so
-  results are optimistic when it fires). Report them with the numbers.
+  results are optimistic when it fires). Report them with the numbers. A section's extraction
+  error is the line's own estimate; a "matrix estimate (information, not judged ...)" warning is
+  information, never that error.
 - **Quick level** (`quick: true` on `si_extract`, `si_solve`, `si_sweep`; opt-in): two coarse solves
   per cut and a pessimistic estimate per section (about 5 to 6 times the real error), judged against
   the project's `si.options.quick_error_pct` (default 5 %). Above it is a warning, never a fail.

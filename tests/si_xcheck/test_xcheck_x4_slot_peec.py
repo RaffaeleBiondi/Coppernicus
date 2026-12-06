@@ -2,8 +2,9 @@
 L = 0.197 nH/mm * D * ln(D/W), D the slot length, W the trace width) against a PEEC model of a synthetic
 slotted plane built from KiPI's public partial-inductance kernels (plan Task 6.7, X4; spec A6).
 
-KiPI 1.0.1 (already a dependency, GPL-3.0; run, not copied) gives the partial inductances of straight
-rectangular bars (``kipi.noise.extract.peec.segment`` and ``mutual_matrix``: Neumann's integral, a bar's
+KiPI (already a dependency, GPL-3.0; run, not copied; each row names the version that ran) gives the
+partial inductances of straight rectangular bars (``kipi.noise.extract.peec.segment`` and
+``mutual_matrix``: Neumann's integral, a bar's
 cross-section as its geometric-mean-distance radius; its own tests: Ruehli's bar within 0.5 %, Grover's
 filaments 1e-6, a square loop 2 %). It has no solver of the current distribution in a plane, so the TEST
 does that part:
@@ -41,7 +42,7 @@ import os
 import numpy as np
 import pytest
 import scipy.linalg as sla
-from xcheck_rows import DEVIATION, ENV_HEAVY, record
+from xcheck_rows import DEVIATION, ENV_HEAVY, kipi_version, record
 
 from coppernicus.engine.si.discontinuities import slot_inductance
 
@@ -153,7 +154,8 @@ def test_xcheck_x4_harness_no_slot_loop_vs_image_method(models):
     image = peec.loop_inductance(models[PITCHES_MM[0]].trace, z_plane=COPPER_T_MM / 2)
     loops = {h: m.loop_l(None) for h, m in models.items()}
     record({"id": "X4 harness: no-slot loop inductance vs the image method",
-            "reference": "KiPI 1.0.1 peec.loop_inductance (perfect infinite plane at the copper top face)",
+            "reference": f"KiPI {kipi_version()} peec.loop_inductance (perfect infinite plane at the copper "
+                         "top face)",
             "result": f"image {image * 1e9:.3f} nH; PEEC network " + ", ".join(
                 f"h {h} mm: {v * 1e9:.3f} nH ({100 * (v / image - 1):+.2f} %)" for h, v in loops.items()),
             "acceptance": "harness sanity bound 5 % (not an acceptance)", "status": DEVIATION,
@@ -175,7 +177,7 @@ def test_xcheck_x4_slot_increment_vs_jg(models, d_mm):
     h1, h2 = PITCHES_MM
     change = abs(dl[h2] - dl[h1]) / abs(dl[h2])
     record({"id": f"X4 slot D {d_mm:g} mm, trace W {TRACE_W_MM} mm: J&G vs PEEC",
-            "reference": "PEEC on a 16 x 16 mm synthetic plane from KiPI 1.0.1's public kernels "
+            "reference": f"PEEC on a 16 x 16 mm synthetic plane from KiPI {kipi_version()}'s public kernels "
                          "(kipi.noise.extract.peec.segment, mutual_matrix), HF current distribution solved "
                          "in the test (KCL, minimum energy)",
             "result": f"J&G {jg * 1e9:.3f} nH with D the slot length, {jg_detour * 1e9:.3f} nH with D the "

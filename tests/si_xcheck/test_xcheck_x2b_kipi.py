@@ -1,8 +1,9 @@
 """X2b (SI Task 6.7): our cross-section extractor against KiPI's own cross-section solve (spec A6; plan Task
 6.7, X2b).
 
-KiPI 1.0.1 (already a dependency, GPL-3.0) has a 2D quasi-static cut solver for its noise analysis,
-``kipi.noise.extract.xsection.solve(rects, bands, box, fine_mm)``: P1 triangles from Shewchuk's Triangle,
+KiPI (already a dependency, GPL-3.0; each row names the version that ran) has a 2D quasi-static cut
+solver for its noise analysis, ``kipi.noise.extract.xsection.solve(rects, bands, box, fine_mm)``: P1
+triangles from Shewchuk's Triangle,
 graded from ``fine_mm`` at the victim and aggressor copper, a grounded box, the victim at 1 V and every
 other group at 0 V, the charge from the stiffness residual; it returns C' (victim to everything: the Maxwell
 C11), Cm' per aggressor group (-C12) and C0' (vacuum), hence Z0 and eps_eff. Ours (``engine/si/xsection``
@@ -38,7 +39,7 @@ from typing import Optional
 
 import numpy as np
 import pytest
-from xcheck_rows import DEVIATION, ENV_HEAVY, record, status
+from xcheck_rows import DEVIATION, ENV_HEAVY, kipi_version, record, status
 
 #: Ceilings of the acceptance (KiPI's own test tolerances against closed forms); fixed before the first run.
 KIPI_Z0_TOL = 0.03
@@ -162,7 +163,6 @@ X2B_FIRST_RUN_FAILED = ("X2b failed at its first run (2026-12-05) on Z0/C11/C0_1
 @pytest.mark.parametrize("case", CASES, ids=[c.name.split()[0] + "-" + c.name.split()[1] for c in CASES])
 def test_xcheck_x2b_extraction_vs_kipi_xsection(case):
     """X2b: every quantity of the cut within its pre-fixed acceptance (module docstring)."""
-    import kipi
     f = kipi_default_fine(case)
     k_f, k_f2 = kipi_solve(case, f), kipi_solve(case, f / 2)
     ours, e_ours, reliable = ours_extract(case)
@@ -176,7 +176,7 @@ def test_xcheck_x2b_extraction_vs_kipi_xsection(case):
         ok = dev <= acc
         ok_all &= ok or not reliable
         rows.append((q, ours[q], k_f2[q], dev, e_k, acc, ok))
-        version = getattr(kipi, "__version__", "1.0.1")
+        version = kipi_version()
         record({"id": f"X2b {case.name} {q}",
                 "reference": f"KiPI {version} kipi.noise.extract.xsection.solve, same rectangles, bands and "
                              f"closed box, fine_mm {f / 2:g} (h/2 of its default {f:g})",
