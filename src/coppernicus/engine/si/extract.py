@@ -222,11 +222,12 @@ _SECTMERGE = True
 #: numbers either way. The matrices' own estimate stays in ``matrix_estimate_pct`` (information, not judged).
 _LINE_SCOPED = True
 #: The relevance threshold (%, section merging): the spread of the line's Z and delay between the two
-#: extremes of copper beyond a lateral distance d from its edge (every copper layer of the cut filled with
-#: 0 V copper beyond d: the most capacitance; every plane cut at d: the least). Capacitance is monotone in
-#: grounded copper and floating or matrix copper lies between absent and grounded, so copper beyond d_rel,
-#: whatever it is, moves Z by at most this (delay is not bounded this way: the gates check it). 1/5 of the
-#: 0.1 % merge tolerance; at the noise floor of two full extractions (0.01-0.03 %), hence the grid check.
+#: extremes of copper beyond a lateral distance d from its edge (every copper layer of the situation's cuts
+#: filled with 0 V copper beyond d: the most capacitance; every plane cut at d: the least). Capacitance is
+#: monotone in grounded copper and floating or matrix copper lies between absent and grounded, so copper
+#: beyond d_rel, whatever it is, moves Z by at most this (delay is not bounded this way: the gates check it).
+#: 1/5 of the 0.1 % merge tolerance; at the noise floor of two full extractions (0.01-0.03 %), hence the grid
+#: check.
 D_REL_THRESHOLD_PCT = 0.02
 #: The distances from the line's edge at which the spread is solved, × h (the layer's default window /
 #: DEFAULT_WINDOW_H_FACTOR: the smallest dielectric gap next to the layer). Measured d_rel on the synthetic

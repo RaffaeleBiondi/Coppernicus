@@ -46,10 +46,13 @@ results against your own judgement.
   `si.options.waveform_error_pct_of_swing`), the effect of each assumed material value over its
   typical range, and a warning when the loss the transient leaves out (it keeps only the DC
   resistance) exceeds the waveform target. Accuracy is reported, never a fail.
-- **The line-scoped estimate:** each section's Z0, delay, C and L per metre and the estimate judged
-  against the target come from the line's own extrapolation, so a neighbour's mesh convergence no
-  longer sets the order applied to the line; the estimate over the whole matrices is kept as
-  information, never judged. Extractions cached by an earlier extractor are solved again
+- **The line-scoped estimate:** each section's Z0, delay, C and L per metre, the estimate judged
+  against the target and its warnings come from the line's own extrapolation, so a neighbour's mesh
+  convergence no longer sets the order applied to the line; the estimate over the whole matrices
+  and their C and L are kept as information (the `matrix_*` keys and one information warning),
+  never judged. On 966 coarse extractions of 9 LordOfTheOhms cuts, a reliable estimate was at least
+  0.626 × the true error, so the true error has been up to 1.60 × the estimate. Extractions cached
+  by an earlier extractor are solved again
   ([signal-integrity.md](docs/signal-integrity.md#the-line-scoped-estimate)).
 - **Fewer cross-sections on dense boards, each step with its bound in the estimate**
   ([signal-integrity.md](docs/signal-integrity.md#the-relevance-distance-and-the-section-merge)):
@@ -57,12 +60,15 @@ results against your own judgement.
   sections that differ only beyond it take one cut, and a net cut by the window's edge grows the
   window only when some of it lies within d_rel; and the section merge, which extracts adjacent
   sections once per group when their Z0 and delay agree at the 2h level within
-  `si.options.merge_tolerance_pct` (default 0.1 %, less the 0.02 % and the 2h noise), with the
-  counts, the tolerance and the band in the document. On sections whose window
-  grew to 4 ×, other nets' copper and floating islands lying wholly beyond d_rel are held at 0 V: a
-  departure from spec A2, stated in the assumptions and a warning, its 0.05 % added to the
-  estimate ([the far hold](docs/signal-integrity.md#the-far-hold)). The cut extractions run under a
-  memory admission sized by the workers' measured peaks.
+  `si.options.merge_tolerance_pct` (default 0.1 %, less the 0.02 % and the 2h noise of 0.06 %: a
+  band of 0.02 %), with the counts, the tolerance, the band and each layer situation's d_rel in the
+  document. On sections whose window grew to 4 ×, other nets and floating islands lying wholly
+  beyond d_rel are held at 0 V, each one whole or not at all: a departure from spec A2, stated in
+  the assumptions and a warning, its 0.05 % added to the estimate of every segment with a held cut
+  ([the far hold](docs/signal-integrity.md#the-far-hold)). The cut extractions run under a memory
+  admission sized by the workers' measured peaks (on Windows, read through psapi). The estimate
+  printed first counts the relevance distance's cuts and, for `si extract`, the material ranges'
+  2h solves beside the cuts.
 - **The quick level**, opt-in (`--quick` on `si extract`, `si solve` and `si sweep`, `quick` on the
   MCP tools; [signal-integrity.md](docs/signal-integrity.md#the-quick-level)): two solves per cut, on
   the 4h and 2h meshes, the 2h values as they come. Each section's estimate is

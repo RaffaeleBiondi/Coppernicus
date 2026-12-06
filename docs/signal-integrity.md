@@ -109,8 +109,9 @@ temporary library first (`COPPERNICUS_IBIS_LIBRARY`, [below](#where-the-library-
 6. **Sweep.** `coppernicus si sweep PROJECT` runs the channel once per value of the sweeps the
    project defines and compares the runs. It prints its estimate in two parts: the extractions
    before any (the nominal's and each stackup variant's cuts to solve, at most: cuts shared by runs
-   are counted in each), then the transients once every run is built, before any transient (grid
-   steps expected under rule D and worst case, every run repeating its acceptance). Each run is
+   are counted in each; and their relevance-distance cuts, `relevance_to_solve_count`), then the
+   transients once every run is built, before any transient (grid steps expected under rule D and
+   worst case, every run repeating its acceptance). Each run is
    checked as `si solve` checks a channel, as soon as it is built: one beyond this machine's memory
    or the run budget's steps needs `--confirm-large`; the totals are reported, never refused. A
    buffer that is the nominal's own, or one already run, adds no run (`skipped_runs` says why). A
@@ -156,7 +157,20 @@ uses one. With several processes, the cut extractions and the 2h solves of the
 largest peak memory a worker reports after a job of the group becomes its weight. Jobs of weighed
 groups then run together while their weights add up to no more than the memory free at the start of
 the batch less 2 GiB, at least one and at most N at a time. The results do not depend on the order.
-<!-- TODO(fx-e): Windows admission -->
+A worker's peak memory is read with `resource` on macOS and Linux, and on Windows as its peak
+working set through psapi (`GetProcessMemoryInfo`); where it cannot be read, no group is ever
+weighed, so every job runs alone.
+
+**The estimate**, printed before anything is solved and kept in each channel's `estimate`: the
+legs, the distinct cuts at the default window, those cached and those to solve (`distinct_cuts`,
+`cached_cuts`, `cuts_to_solve`), the relevance distance's cuts
+([below](#the-relevance-distance-and-the-section-merge); `relevance_cut_count`,
+`relevance_to_solve_count`) and, in `si extract`, which runs the material ranges, their 2h solves:
+each cut that carries a cited dielectric or mask default, at both ends of its range and at its
+nominal (`ranged_defaults_count`, `range_solves_count`, `range_cached_count`).
+`total_to_solve_count` is their sum, and `time_s` counts each solve at a full cut's measured time
+(not a bound). The counts are per distinct cut at the default window: merging can lower the real
+count, and window growth or subdivision can raise it.
 
 `--quick` (`si extract`, `si solve`, `si sweep`; the MCP tools' `quick`): the quick level, opt-in,
 for exploring and comparing variants. Each cut gets two solves, on the full extraction's 4h and 2h
@@ -381,14 +395,16 @@ Each section's cross-section is solved on three mesh levels (h, 2h, 4h) and extr
 (Richardson), and the box around it is enlarged to estimate its truncation; the two make the
 section's error estimate, compared with `extraction_error_pct` (0.5 % by default, spec A3). The
 line's values and the estimate are the line's own ([below](#the-line-scoped-estimate)). The
-estimate is the extraction's own, not a guaranteed bound: on 9 LordOfTheOhms cuts its reliable
-estimates were at least 0.648 × the true error (Task 0.3b, `engine/si/xsection_accuracy.py`), so
-the true error of a reliable result has been up to 1/0.648 ≈ 1.54 × its estimate (both figures
-from that module). Those figures were measured for the estimate over the whole matrices: on a cut
-with one conductor the line-scoped estimate is the same number, and on the coupled cuts it has not
-been measured again. An estimate that is not reliable is shown as "no reliable estimate", never as
-a bare number. A non-uniform section is split while its Z0 or delay varies by more than half the
-target along it.
+estimate is the extraction's own, not a guaranteed bound. Over 966 coarse extractions of 9
+LordOfTheOhms cuts (single and coupled microstrips and striplines, rectangular and trapezoidal, no
+mask; the truth: each cut extracted again on a far finer mesh in the same box), the line-scoped
+estimate was reliable on 408 and at least 0.626 × the true error (`VALIDATED_ESTIMATE_FACTOR` in
+`engine/si/xsection_accuracy.py`: 0.6262 on the two capacitances it extrapolates, 0.6437 on Z and
+delay; the estimate over the whole matrices 0.6281 on the same extractions, one floor for both). So
+the true error of a reliable result has been up to 1/0.626 ≈ 1.60 × its estimate. Masks, floating
+copper and cuts with more than one neighbour lie outside that validation. An estimate that is not
+reliable is shown as "no reliable estimate", never as a bare number. A non-uniform section is split
+while its Z0 or delay varies by more than half the target along it.
 
 The `si extract` text gives, per channel, the share of the channel's length within the target.
 
@@ -403,8 +419,12 @@ metre follow from these two, and its εeff from C[0,0] over C0[0,0], the latter 
 its own order too; the box and reliability rules are those of the matrices. On a cut
 with one conductor the numbers are the matrices' own. The estimate over the whole matrices (one
 order for all their elements) is kept in the document as information: it is never judged, and it
-never makes a section "not within the target". Results cached by an earlier extractor are solved
-again (`si-extract-4`: the extractor's version is in every cache key).
+never makes a section "not within the target". The warnings are the line's own too (each begins
+"line"); the matrices' estimate is one warning marked as information, and each section's document
+gives it with the matrices' own C and L (`matrix_estimate_pct`, `matrix_estimate_reliable`,
+`matrix_c_f_per_m`, `matrix_l_h_per_m`), while its `c_f_per_m` and `l_h_per_m` are the line's
+(delay / Z and delay × Z). Results cached by an earlier extractor are solved again
+(`si-extract-6`: the extractor's version is in every cache key).
 
 ### The relevance distance and the section merge
 
@@ -412,36 +432,49 @@ Dense copper multiplies the cross-sections: each change of the copper in a secti
 a new piece. The steps below cut that work. Each adds its stated bound to the estimate of the
 segments it touches (`engine/si/extract.py`).
 
-- **The relevance distance d_rel**, per layer situation (the line's layer, height and width, and
-  the nearest planes above and below it). The line is solved between two extremes at distances d
-  from its edge of 2, 3, 5, 8, 12, 16 and 20 × h (h the smallest dielectric gap next to the
-  layer), within the default window: 0 V copper filling every copper layer of the cut beyond d
-  (the most capacitance), and every plane cut at d (the least). d_rel is the first of these
-  distances at which the spread of the line's Z and delay between the two extremes is at most
-  0.02 % (`D_REL_THRESHOLD_PCT`), there and at the next distance, interpolated log-linearly from
-  the distance before. Capacitance grows with grounded copper, and floating copper or another
-  conductor lies between absent and grounded, so copper beyond d_rel, whatever it is, moves Z by
-  at most 0.02 %; the delay is not bounded by this argument, and the gates check it. On the
-  synthetic boards d_rel is about 12 h for a microstrip and 3 h for a stripline. Its solves have
-  full accuracy (three mesh levels and the box, no skin factor) and are cached like the cuts. A situation with no plane across the line, or without
-  two distances in a row within 0.02 %, has no d_rel: nothing there is pruned or held. The document
-  gives each situation's d_rel and any of its solves that failed.
+- **The relevance distance d_rel**, per layer situation (the line's layer, height and width, the
+  nearest planes above and below it, every plane spanning the line, the dielectric bands and the
+  solder masks). The line is solved between two extremes at distances d from its edge of 2, 3, 5, 8,
+  12, 16 and 20 × h (h the smallest dielectric gap next to the layer), within the default window:
+  0 V copper filling, beyond d, every copper layer that any start, middle or end cut of the
+  situation's sections has (the most capacitance, the same whatever the order of the sections), and
+  every plane cut at d (the least). d_rel is the first of these distances at which the spread of the
+  line's Z and delay between the two extremes is at most 0.02 % (`D_REL_THRESHOLD_PCT`), there and
+  at the next distance, interpolated log-linearly from the distance before. Capacitance grows with
+  grounded copper, and floating copper or another conductor lies between absent and grounded, so
+  copper beyond d_rel, whatever it is, moves Z by at most 0.02 %; the delay is not bounded by this
+  argument, and the gates check it. On the synthetic boards d_rel is about 12 h for a microstrip and
+  3 h for a stripline. Its solves have full accuracy (three mesh levels and the box, no skin factor)
+  and are cached like the cuts. A situation with no plane across the line, or without two distances
+  in a row within 0.02 %, has no d_rel: nothing there is pruned or held. A d_rel solve that fails
+  counts as a spread above 0.02 % at its distance; it is counted (`d_rel_failures`), listed with its
+  error and warned about. Each leg's document has a `relevance` entry per situation (`layer`,
+  `h_mm`, `d_rel_mm`, `d_rel_over_h`, `why`, `failures`), and each channel's counts give the d_rel
+  solves and their cache traffic (`d_rel_situations`, `d_rel_solves`, `d_rel_failures`, and the
+  cache's counters as `d_rel_<counter>`).
 - **Window growth.** Copper of another net, or a floating island, cut by the window's edge makes
   the window grow (spec A9) only when some of it lies within d_rel of the line.
 - **Pruning.** A piece whose cuts agree within d_rel (the same copper there, to 0.1 µm, the same
   dielectric bands and masks) is uniform; adjacent such pieces with the same copper within d_rel,
   one window, one set of reference nets and no discontinuity between them are joined. One cut
   stands for each, and its estimate includes 0.02 %.
-- **The merge.** Adjacent pieces on one layer, with one window, one set of reference nets, no
-  discontinuity between them and no blocking reason, are solved on the full extraction's 2h mesh.
+- **The merge.** Adjacent pieces on one layer, of one line width, with one window, one set of
+  reference nets, no discontinuity between them and no blocking reason, are solved on the full
+  extraction's 2h mesh.
   A run of them whose 2h Z and delay per unit length all agree within the merge band becomes one
   segment, extracted once with full accuracy from the member cut nearest the run's median Z; its
   length is the members' sum. The band is `si.options.merge_tolerance_pct` less the d_rel threshold
-  (0.02 %) and the 2h level's noise allowance (`COARSE_NOISE_PCT`, 0.05 %): 0.03 % at the default
-  tolerance of 0.1 %. <!-- TODO(fx-e): confirm --> A merged segment's estimate includes its spread at
-  2h, the noise allowance and 0.02 %. When the band is not above 0, nothing merges, and the warning
-  says so; a tolerance above 0.5 % is warned about (merged segments may exceed the extraction
-  target).
+  (0.02 %) and the 2h level's noise allowance (`COARSE_NOISE_PCT`, 0.06 %): 0.02 % at the default
+  tolerance of 0.1 %. A merged segment's estimate includes its spread at 2h, the noise allowance and
+  0.02 %. When the band is not above 0, nothing merges, and the warning says so; a tolerance above
+  0.5 % is warned about (merged segments may exceed the extraction target). A 2h solve that fails
+  leaves its piece unmerged; it is counted (`coarse_failures`) and warned about.
+
+A cut the mesher refuses is solved once more with its copper on the mesher's own 1 nm grid (a shift
+below half a nanometre, with a warning). Only a refusal by the mesher gets this retry; any other
+failure is reported as it is. The coupling probes, the 2h solves and the d_rel solves are not
+retried: a refused probe leaves its segment's coupling not checked, and the 2h and d_rel failures
+are counted and warned about, as above.
 
 The document gives the tolerance, the band, the d_rel threshold and the noise allowance in the
 extraction's `settings` (`merge_tolerance_pct`, `merge_band_pct`, `d_rel_threshold_pct`,
@@ -451,21 +484,23 @@ band, and that each such segment's estimate includes its bound.
 
 ### The far hold
 
-In the cuts of a section whose coupling window grew to 4 × its default, the copper of another net,
-or a floating island, that lies wholly beyond d_rel of the line and is not cut by the window's edge
-is held at 0 V (a reference) instead of being a conductor of the matrices. Those cuts then have far
-fewer conductors, and their mesh coarsens beyond d_rel. A net or island with any copper within
-d_rel is not held, so no conductor is split in two. The held copper's coupling Kb is still
-reported.
+In the cuts of a section whose coupling window grew to 4 × its default, another net or a floating
+island all of whose copper in the cut lies beyond d_rel of the line, none of it cut by the window's
+edge, is held at 0 V whole (a reference) instead of being a conductor of the matrices. Those cuts
+then have far fewer conductors, and their mesh coarsens beyond d_rel. A net or island with any
+copper within d_rel is not held, so no conductor is split in two. The held copper's coupling Kb is
+still reported.
 
 This is a departure from spec A2, where every other net's copper in the window is a conductor of
 the matrices. The assumptions and a per-channel warning state it whenever any cut is held (the
-end cuts and the halves of a split piece included). Its bound, 0.05 % on Z and delay, is the
+end cuts and the halves of a split piece included; `pieces_held_far` and `sections_held_far`
+count the segments and sections with a held cut). Its bound, 0.05 % on Z and delay, is the
 criterion the hold was accepted on: held against not held, with the line's own extrapolation
-order, the line's Z and delay agreed within the d_rel threshold (0.02 %) plus the mesh noise on
-every sampled cut of that window class. The 0.05 % is added to a held segment's estimate. Sections
-at 1 × or 2 × their window are not held (the check did not pass there), nor are windows wider than
-4 × (with a raised cap; never sampled).
+order, the line's Z and delay agree within the d_rel threshold (0.02 %) plus the mesh noise. On a
+private sample, 7 of 7 judged 4 × cuts held within 0.0042 % of their unheld base, with the
+whole-net hold. The 0.05 % is added to the estimate of every segment with a held cut (start,
+middle or end), and its error text says so. Sections at 1 × or 2 × their window are not held (the
+check did not pass there), nor are windows wider than 4 × (with a raised cap; never sampled).
 
 ### The quick level
 
@@ -552,9 +587,12 @@ f_k, the frequency dependence of εr and tanδ, the return path's DC resistance.
 ### Material defaults
 
 A value the board does not give is a cited default, named in the assumptions with its layer, and
-its effect is measured: the section is extracted again at both ends of the value's typical range,
+its effect is measured: the section is solved again at both ends of the value's typical range,
 and `si extract` prints "assumed X = v (default): Z0 −a/+b % over lo-hi" with the delay range
-(D6). Defaults that several layers share are varied together, as one assumption. Not a worst case:
+(D6). Each end is solved on the extraction's own 2h mesh and taken as its ratio to the nominal
+cut's 2h solve, applied to the nominal extraction; each range in the document gives the solve counts
+of its two ends and of those nominal 2h solves (`low_end`, `high_end`, `nominal_2h`). Defaults that
+several layers share are varied together, as one assumption. Not a worst case:
 several defaults varied together can add up. The defaults (`engine/si/stackup.py`): FR-4 εr 3.95
 (range 3.8-4.6) and loss tangent 0.0161 (0.012-0.025), solder mask εr 4.3 (3.5-4.6), copper
 resistivity 1.7241e-8 Ω·m (1.68e-8 to 2.0e-8) and its temperature coefficient 0.00393 /K
@@ -655,7 +693,7 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   checked, with a warning ([above](#the-coupling-window-and-its-cap)).
 - **The far hold departs from spec A2.** On sections whose window grew to 4 ×, whole nets and
   floating islands beyond d_rel are held at 0 V, within a stated 0.05 % that is added to the
-  estimate, with a warning ([above](#the-far-hold)).
+  estimate of every segment with a held cut, with a warning ([above](#the-far-hold)).
 - **The quick level's estimate is pessimistic**, about 5 to 6 times the actual error on the
   synthetic boards: near a Z0 limit a quick run leaves more sections not judged. The full level
   is the reference there ([above](#the-quick-level)).
