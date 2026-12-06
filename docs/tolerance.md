@@ -130,9 +130,13 @@ the mesher's default (0.5 mm with rust, the default mesher; 1.0 mm with Triangle
 cost, with the same estimates as `coppernicus ac` and `coppernicus noise`:
 
 ```text
-Impedance of VOUT: 8,443 triangles × 2 ports, the copper solved at 111 frequencies: ... About 8,443 unknowns: one factorization, with the mesh and the model, needs up to 0.0974 GB of this machine's ...
+Impedance of VOUT: 8,443 triangles × 2 ports, the copper solved at 111 frequencies: ... About 8,443 unknowns: one factorization, with the mesh and the model, needs up to 0.0974 GB of this machine's ... KiPI then solves further frequencies side by side, as many as fit in half the memory free (up to 6.44 GB more here), so the run's peak is higher.
 Noise of U1: 19,139 triangles × 5 ports, the copper solved at 34 frequencies: ...; 1592 harmonics to 1.592 GHz. About 18,182 unknowns: the noise solve may peak at up to 0.855 GB of this machine's ...
 ```
+
+The AC figure is one factorization, not the run (see [PDN impedance](ac-impedance.md)). On a Mac
+with 25.8 GB (24 GiB) the whole tolerance example, the tree, the AC solve and the noise solve,
+peaks at about 0.85 GB in about 3 s (measured with Coppernicus 0.5.3).
 
 The command line only warns when a solve could exceed this machine's memory; an agent's call
 is refused (`solve_too_large`) until the user confirms, or until `skip_ac` / `skip_noise`
