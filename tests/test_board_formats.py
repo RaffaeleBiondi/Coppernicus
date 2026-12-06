@@ -92,7 +92,8 @@ def test_an_odb_copper_layer_under_about_9_um_comes_with_a_warning(tmp_path, mon
     assert read == pytest.approx({6: 0.006, 8: 0.008, 9: 0.009, 10: 0.010})   # KiPI 1.0.2: as µm
 
     def odb_notes(mm):
-        return [w for w in _opened(tmp_path, monkeypatch, source_format, mm).warnings if w.startswith("ODB++")]
+        board = _opened(tmp_path, monkeypatch, source_format, mm)
+        return [w for w in board.warnings if w.startswith("ODB++")]
     assert odb_notes(read[8])[0].startswith("ODB++ copper layer B.Cu comes in 8 µm thick")   # 8 oz
     assert not odb_notes(read[9]) and not odb_notes(read[10])   # 9 and 10 oz: not caught (the limit)
     assert not odb_notes(0.0175)                              # half an ounce: no warning
