@@ -19,7 +19,8 @@ from the gap between them. From 0.5.3 (KiPI 1.0.2), copper narrower than about 2
 distance to the wider copper it faces (a trace over a plane) takes a microstrip's lower
 inductance, as its field fringes past its edges: |Z| along narrow traces is lower than before
 (on a test trace 0.2 mm wide, 0.2 mm over its plane, by 17 to 27 % between 1 and 100 MHz;
-0.3 mm wide, by 7 to 11 %), while planes and copper wider than that are unchanged.
+0.3 mm wide, by 7 to 11 %). Wide plane areas are unchanged, but a plane's narrow necks and the
+webs of copper between its antipads count as narrow copper too, so |Z| there can move as well.
 
 ## Set it up
 
@@ -95,7 +96,9 @@ The 1.24 GB is one factorization, not the run. After the first frequency KiPI so
 side by side, each with its own factorization, in up to half the memory it counts as free (on
 macOS it counts half of all memory, so a quarter of it goes to them). On a Mac with 25.8 GB
 (24 GiB) the pdn example, meshed with rust at its default 0.5 mm AC edge, peaks at about 5.7 GB
-in about a minute (measured with Coppernicus 0.5.2).
+in about a minute (measured with Coppernicus 0.5.2; 0.5.3 measured the same). The estimate leaves
+out KiPI's search for narrow copper, run once per side and layer: on a synthetic 100 × 80 mm plane
+it took from about 1.4 s (2,900 antipads, 0.1 mm gap) to about 20 s (22,500 antipads, 1.0 mm gap).
 
 A coarser AC mesh (`ac: max_edge_mm`) lowers the memory and the time; fewer copper solves per
 decade (`field_points_per_decade`) lower the time. An agent's
