@@ -437,7 +437,7 @@ def _mv_cell(x: Any) -> str:
 def noise_markdown(project: str, doc: Dict[str, Any]) -> List[str]:
     """The ripple and coupled noise of a project, for the job summary: the verdict and each
     victim's peak against its margin, aggressor by aggressor."""
-    from coppernicus.coupled_noise import victim_verdict_words
+    from coppernicus.coupled_noise import NO_MARGIN_WORDS, victim_verdict_words
     lines = ["", f"### Ripple and noise: `{_cell(project)}`", ""]
     if "error" in doc:
         return lines + [f"**Error:** {_cell(doc['error'].get('message', ''))}"]
@@ -447,8 +447,10 @@ def noise_markdown(project: str, doc: Dict[str, Any]) -> List[str]:
         for v in a.get("victims", []):
             verdict, _reason = victim_verdict_words(v, a.get("failed", []))
             verdict = {"FAIL": "**FAIL**", "PASS": "pass"}.get(verdict, verdict)
+            margin = v.get("margin_mv")
+            margin = NO_MARGIN_WORDS if margin is not None and margin <= 0 else _mv_cell(margin)
             lines.append(f"| {_cell(a['aggressor'])} | {_cell(v['name'])} | {_mv_cell(v.get('peak_mv'))} | "
-                         f"{_mv_cell(v.get('margin_mv'))} | {verdict} |")
+                         f"{margin} | {verdict} |")
     lines += ["", "Judged only against the victims' noise margins. The ripple and the radiated "
               "estimate are never judged; a victim is not judged while a KiPI default stands in "
               "for a value (its reason is listed above)."]

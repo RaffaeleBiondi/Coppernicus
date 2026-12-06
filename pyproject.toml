@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "coppernicus"
-version = "0.5.2"
+version = "0.5.3"
 description = "Standalone DC power-integrity (IR drop & current density) analyzer for KiCad PCBs"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
@@ -22,8 +22,8 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
 ]
 dependencies = [
-    # The solver engine: KiPI, pinned to the v1.0.1 commit. Only coppernicus.engine imports it.
-    "kipi @ git+https://github.com/drewsum/KiPI@3ffce16aa5a0248ccdbdda8603c3c484ac99f570",
+    # The solver engine: KiPI, pinned to the v1.0.2 commit. Only coppernicus.engine imports it.
+    "kipi @ git+https://github.com/drewsum/KiPI@a8591905ca8cd378ede1202117b2f1e0d36de5bc",
     "numpy>=1.24",
     "scipy>=1.11",
     "shapely>=2.1",

@@ -183,7 +183,8 @@ def solve(board, plan: Plan, progress: Progress = None, cancelled: Cancel = None
         noise.append(res)
     merged.annotate(tree)
     result = compose(project, tree, impedance, noise, plan.pairs, ac_notes, noise_notes, warnings,
-                     plan.dropped, plan.lost_accuracy)
+                     plan.dropped, plan.lost_accuracy,
+                     board_warnings=board.warnings_at(project.settings.copper_thickness_mm))
     merged.annotate(result)               # the KiCad-field notes, as the other commands
     if impedance or noise:                # the AC mesh they solved with, and why that edge
         from coppernicus.engine.ac import ac_max_edge

@@ -269,9 +269,9 @@ def test_another_kipi_is_refused_and_nothing_is_patched(name, monkeypatch):
     import kipi.core.mesh.parallel as P
     import kipi.core.workers as W
     before = (M.mesh_polygon, P.mesh_layers, W._start, os.environ.get("KIPI_SERIAL"))
-    monkeypatch.setattr(kipi, "__version__", "1.0.2")
-    assert meshing.seam_problem() == "written for KiPI 1.0.1, this is KiPI 1.0.2"
-    with pytest.raises(RuntimeError, match="not installed: written for KiPI 1.0.1, this is KiPI 1.0.2"):
+    monkeypatch.setattr(kipi, "__version__", "9.9.9")
+    assert meshing.seam_problem() == "written for KiPI 1.0.2, this is KiPI 9.9.9"
+    with pytest.raises(RuntimeError, match="not installed: written for KiPI 1.0.2, this is KiPI 9.9.9"):
         meshing.install(name)
     assert meshing.installed() is None
     assert (M.mesh_polygon, P.mesh_layers, W._start, os.environ.get("KIPI_SERIAL")) == before

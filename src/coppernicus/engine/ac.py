@@ -3,10 +3,12 @@
 
 Physics (KiPI ``kipi/ac/solver/fem.py``): a 2.5D FEM of the rail's and the ground's copper,
 two faces per sheet; facing copper gives the plane capacitance ε₀·εr/h·(1 − j·tanδ) per area
-and the loop inductance μ₀·h per square; plated barrels are resistors; capacitors, links and
-probes are lumped ports. The port matrix is solved at the field frequencies, interpolated
-(PCHIP of jω·Z on log f) and terminated by the parts (``kipi/ac/solver/sweep.py``). The
-source (VRM) is left out: the result is the open-loop impedance. Field by field:
+and the loop inductance μ₀·h per square (KiPI 1.0.2: lowered to a microstrip's under copper
+narrower than about 2.3 gap heights facing wider copper, ``physics.fringe_factor``); plated
+barrels are resistors; capacitors, links and probes are lumped ports. The port matrix is
+solved at the field frequencies, interpolated (PCHIP of jω·Z on log f) and terminated by the
+parts (``kipi/ac/solver/sweep.py``). The source (VRM) is left out: the result is the
+open-loop impedance. Field by field:
 ``docs/engine-mapping.md`` (Task 9).
 """
 
@@ -31,7 +33,10 @@ from kipi.ac.model import CapModel as KipiCapModel
 from kipi.ac.model import Probe as KipiProbe
 from kipi.ac.solver.fem import ACError, dielectric_summary, mesh_rail_and_ground
 from kipi.ac.solver.field import MEMORY_SHARE
-from kipi.ac.solver.physics import EPS0_F_PER_MM  # noqa: F401  (re-exported for the tests)
+from kipi.ac.solver.physics import (
+    EPS0_F_PER_MM,  # noqa: F401  (re-exported for the tests)
+    FRINGE_NONE,
+)
 from kipi.ac.solver.sweep import build_ports, solve_ac
 from kipi.ac.target import judged_from, target_at, target_from_transient
 from kipi.ac.transient import bandwidth_limited
@@ -47,7 +52,7 @@ from kipi.dc.solver.setup import REF_TEMP_C
 from kipi.tolerance.gather import BW_LIMIT_HZ
 
 from coppernicus.engine import superlu_order
-from coppernicus.engine.board import Board, EngineError
+from coppernicus.engine.board import Board, EngineError, with_board_warnings
 from coppernicus.engine.pisetup import _numbers, _pads, terminal_names, to_pisetup
 from coppernicus.engine.pisetup import ground_nets as project_ground_nets
 from coppernicus.engine.solve import Cancelled, _Progress, engine_settings, thickness_note
@@ -533,7 +538,8 @@ def _convert(board: Board, project: Project, c: _Context, res, thickness,
         missing_caps=list(res.missing_caps), links=list(res.links),
         cap_gaps={r: project.capacitor_gaps[r] for r in res.missing_caps if r in project.capacitor_gaps},
         cap_derated_f={ref: float(farads) for ref, (_v, farads) in res.cap_bias.items()},
-        warnings=list(dict.fromkeys(c.notes + list(res.warnings) + [w for w in [c.edge.warning()] if w])),
+        warnings=with_board_warnings(board, list(dict.fromkeys(
+            c.notes + list(res.warnings) + [w for w in [c.edge.warning()] if w]))),
         assumed_bandwidth_hz=None if c.bandwidth_hz is not None else ASSUMED_BANDWIDTH_HZ,
         dielectric_assumed=assumed, ac_mesh=c.edge.summary())
     out.assumptions = _assumptions(board, project, c, res, summary, assumed, thickness) + notes
@@ -561,7 +567,9 @@ def _assumptions(board: Board, project: Project, c: _Context, res, summary: str,
     a, src, d = project.ac, c.source.label, ACSettings()
     out = ["AC model (KiPI): rail and ground copper as 2.5D sheets with two faces; facing copper "
            "gives the plane capacitance ε₀·εr/h·(1 − j·tanδ) and the loop inductance μ₀·h per "
-           "square; plated barrels are resistors; capacitors, links and probes are lumped ports."]
+           f"square, lowered to a microstrip's under copper narrower than about {FRINGE_NONE:g} times "
+           "its distance to the wider copper it faces (a trace over a plane); plated barrels are "
+           "resistors; capacitors, links and probes are lumped ports."]
     if c.bandwidth_hz is not None:
         out.append(f"Open-loop PDN impedance: the source {src} is left out of the AC model, so |Z| "
                    f"rises below its control loop bandwidth, {hz_text(c.bandwidth_hz)}; targets are "

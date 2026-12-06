@@ -224,7 +224,7 @@ def _after_complex_factor(rec: Recorder, args, kwargs, factor) -> None:
 
 
 def _thermal_factor(parent: Optional[str]) -> Optional[str]:
-    """KiPI's heat model factorizes its matrix itself (kipi/dc/thermal/model.py:282); elsewhere
+    """KiPI's heat model factorizes its matrix itself (kipi/dc/thermal/model.py:297); elsewhere
     a direct factorization is inside ``factor`` (SpdSolver) already."""
     return "thermal_factor" if parent == "thermal_model" else None
 

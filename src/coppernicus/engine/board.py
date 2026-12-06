@@ -1,4 +1,5 @@
-"""An opened board, read through KiPI's importers (``.kicad_pcb``, ODB++, HyperLynx, snapshots).
+"""An opened board, read through KiPI's importers (``.kicad_pcb``, ODB++, HyperLynx, EasyEDA Pro
+``.epro2`` (experimental), snapshots).
 
 The board file is only ever read. Everything the rest of Coppernicus needs to know about
 the board (nets, layers, parts and pins, net ties, outline, copper) is asked here.
@@ -81,19 +82,84 @@ class _Collect(logging.Handler):
             self.messages.append(record.getMessage())
 
 
+# An ODB++ copper layer thinner than this comes with a warning (mm; about a quarter ounce; the
+# owner's threshold, 2026-11-30): KiPI 1.0.2 reads a .copper_weight above 5 as micrometres
+# (EasyEDA Pro writes them there, kipi/sources/odbpp/reader.py:208-232), so a layer of 6 or 8 oz
+# written in ounces comes in at 6 or 8 µm and is warned. A layer of 9 oz or more written in
+# ounces comes in at 9 µm or more and is not caught (a limit the docs state).
+ODB_THIN_COPPER_MM = 0.009
+ODB_FORMATS = ("odbpp", "easyeda-odb")          # an ODB++ job's source_format (odbpp/reader.py:510)
+EPRO2_FORMAT = "easyeda-epro2"
+
+
+def format_notes(snap: BoardSnapshot) -> List[str]:
+    """The board's warnings that come from its file format: an EasyEDA Pro project is read
+    through KiPI's new reader (experimental here); an ODB++ copper layer thinner than
+    :data:`ODB_THIN_COPPER_MM` may be a heavy layer whose weight was read as micrometres."""
+    fmt = getattr(snap, "source_format", "")
+    out = []
+    if fmt == EPRO2_FORMAT:
+        out.append("EasyEDA Pro (.epro2) projects are experimental in Coppernicus: read through KiPI's "
+                   "new reader and tried only on KiPI's own small sample, which is not a routed board, "
+                   "so no solve on a routed EasyEDA Pro board has been tried; check the stackup, nets "
+                   "and parts. Such a project has no KiCad fields: the rails, sources and loads come "
+                   "from the project file.")
+    if fmt in ODB_FORMATS:
+        for cu in snap.stackup.copper:
+            if cu.thickness_mm < ODB_THIN_COPPER_MM:
+                out.append(f"ODB++ copper layer {cu.name} comes in {cu.thickness_mm * 1000:.3g} µm thick, "
+                           f"thinner than about {ODB_THIN_COPPER_MM * 1000:g} µm: KiPI reads an ODB++ copper "
+                           "weight above 5 as micrometres (as EasyEDA Pro writes it), so a layer of 6 or "
+                           "8 oz written in ounces comes in 6 or 8 µm thick. Check the layer's copper in "
+                           "the export; the project file's copper_thickness_mm sets it.")
+    return out
+
+
+def thin_copper_overrides(snap: BoardSnapshot, file_mm: Dict[str, float],
+                          solved_mm: Dict[str, float]) -> List[str]:
+    """For each ODB++ copper layer :func:`format_notes` warns of (thinner than
+    :data:`ODB_THIN_COPPER_MM` in the file, ``file_mm``) that the ``copper_thickness_mm``
+    setting solves at another thickness (``solved_mm``, by layer name): a line saying so and
+    which thickness is used. The board's own warning stays as it is, said of the file."""
+    if getattr(snap, "source_format", "") not in ODB_FORMATS:
+        return []
+    out = []
+    for cu in snap.stackup.copper:
+        read, solved = file_mm.get(cu.name), solved_mm.get(cu.name)
+        if read is None or solved is None or not read < ODB_THIN_COPPER_MM:
+            continue
+        if not math.isclose(solved, read, rel_tol=1e-9, abs_tol=1e-12):
+            out.append(f"ODB++ copper layer {cu.name}: the copper_thickness_mm setting is in effect, so "
+                       f"it is solved {solved * 1000:.4g} µm thick, not the {read * 1000:.3g} µm the "
+                       "file gives.")
+    return out
+
+
+def with_board_warnings(board: "Board", warnings: Sequence[str]) -> List[str]:
+    """The board's warnings first, then ``warnings`` without them: every result that uses the
+    board says what reading it said (an experimental format, joined fills, a thin ODB++ layer)."""
+    own = list(board.warnings)
+    return own + [w for w in warnings if w not in own]
+
+
 def _pin_key(pin: str):
     return (len(pin), pin)
 
 
 class Board:
     def __init__(self, snapshot: BoardSnapshot, path: Optional[Path] = None,
-                 warnings: Sequence[str] = (), file_thickness_mm: Optional[Dict[str, float]] = None):
+                 warnings: Sequence[str] = (), file_thickness_mm: Optional[Dict[str, float]] = None,
+                 file_warnings: Optional[Sequence[str]] = None):
         self._snap = snapshot
         self.path = Path(path) if path is not None else None
         # Copper thickness by layer name as the board file has it (kept by what-if copies).
         self.file_thickness_mm: Dict[str, float] = dict(file_thickness_mm) if file_thickness_mm else {
             c.name: c.thickness_mm for c in snapshot.stackup.copper}
         self.warnings: List[str] = list(dict.fromkeys([*warnings, *snapshot.assumed]))
+        # The warnings of the board as its file reads (kept by what-if copies, which add a line
+        # for a thin ODB++ layer their thickness changes: :meth:`warnings_at`).
+        self.file_warnings: List[str] = (list(file_warnings) if file_warnings is not None
+                                         else list(self.warnings))
         self._pads_by_id: Dict[str, Pad] = {p.id: p for p in snapshot.pads}
         self._kinds: Optional[Dict[str, str]] = None
         self._pad_index: Dict[Optional[int], tuple] = {}
@@ -114,7 +180,7 @@ class Board:
         finally:
             logger.removeHandler(collect)
         joined = zone_seams.join_touching_fills(snap)
-        return cls(snap, path, [*collect.messages, *joined])
+        return cls(snap, path, [*format_notes(snap), *collect.messages, *joined])
 
     # ------------------------------------------------------------------ basics
     @property
@@ -175,9 +241,23 @@ class Board:
             new_mm = [float(thickness_mm.get(e.name, e.thickness_mm)) if isinstance(e, CopperLayer)
                       else e.thickness_mm for e in stack_order(stack)]
             snap = dataclasses.replace(self._snap, stackup=restack(stack, new_mm, edited=True))
-            self._variants[key] = Board(snap, self.path, self.warnings,
-                                        file_thickness_mm=self.file_thickness_mm)
+            solved = {c.name: c.thickness_mm for c in snap.stackup.copper}
+            self._variants[key] = Board(
+                snap, self.path, [*self.file_warnings,
+                                  *thin_copper_overrides(snap, self.file_thickness_mm, solved)],
+                file_thickness_mm=self.file_thickness_mm, file_warnings=self.file_warnings)
         return self._variants[key]
+
+    def warnings_at(self, thickness_mm: Optional[Dict[str, float]]) -> List[str]:
+        """The warnings of a solve at the ``copper_thickness_mm`` setting ``thickness_mm`` (layer
+        name -> mm; None or empty: this board's thickness), the same lines, in the same order,
+        as :meth:`with_copper_thickness`'s copy says them: the file's, then one for each thin
+        ODB++ layer the setting changes. A layer name the board lacks is left out here (the
+        solve itself refuses it)."""
+        solved = {c.name: c.thickness_mm for c in self._snap.stackup.copper}
+        solved.update({n: float(mm) for n, mm in (thickness_mm or {}).items() if n in solved})
+        extra = thin_copper_overrides(self._snap, self.file_thickness_mm, solved)
+        return list(dict.fromkeys([*self.file_warnings, *extra, *self._snap.assumed]))
 
     # ------------------------------------------------------------------ parts and pins
     def parts_on_net(self, net: str) -> List[PartPins]:
@@ -347,5 +427,6 @@ class Board:
 
 
 def board_file_filter() -> str:
-    """A Qt file-dialog filter for every board format the engine reads."""
-    return registry.file_filter()
+    """A Qt file-dialog filter for every board format the engine reads (KiPI's), EasyEDA Pro's
+    marked experimental."""
+    return registry.file_filter().replace("EasyEDA Pro (epro2) (", "EasyEDA Pro (epro2, experimental) (")

@@ -203,8 +203,8 @@ def test_install_is_idempotent_and_uninstall_restores_kipi(kipi_superlu):
 
 
 def test_only_the_kipi_it_was_written_for(monkeypatch, kipi_superlu):
-    monkeypatch.setattr(so.kipi, "__version__", "1.0.2")
-    with pytest.warns(UserWarning, match="1.0.2"):
+    monkeypatch.setattr(so.kipi, "__version__", "9.9.9")
+    with pytest.warns(UserWarning, match="9.9.9"):
         assert not so.enable("thermal")
     assert direct._superlu is kipi_superlu and so.enabled() == frozenset()
 

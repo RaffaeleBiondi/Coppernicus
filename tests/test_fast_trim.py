@@ -1,10 +1,10 @@
 """The KiCad reader's "remove unused layers" trims (coppernicus.engine.fast_trim): our stand-in
 for KiPI's two functions gives the same board to the last bit, on every KiCad board KiPI's own
 reader tests use (tests/boards/kipi_features*.kicad_pcb and .kicad_pro: KiPI's features
-boards, GPL-3.0 like this project, copied unchanged from KiPI 1.0.1's tests/data/kicad_pcb and
-renamed), on the repository's example boards, and on KiPI's board with vias and pads set to
+boards, GPL-3.0 like this project, copied unchanged from KiPI 1.0.1's tests/data/kicad_pcb (the same in
+1.0.2) and renamed), on the repository's example boards, and on KiPI's board with vias and pads set to
 remove unused layers added all over its zone fills. This is the drift guard for a KiPI update:
-the stand-in only installs on KiPI 1.0.1."""
+the stand-in only installs on the KiPI it was written for (engine.kipi_version)."""
 
 import dataclasses
 import math
@@ -208,8 +208,8 @@ def test_uninstall_puts_kipis_back():
 
 def test_only_on_the_kipi_it_was_written_for(monkeypatch):
     ft.uninstall()
-    monkeypatch.setattr(ft.kipi, "__version__", "1.0.2")
-    with pytest.warns(UserWarning, match="1.0.2"):
+    monkeypatch.setattr(ft.kipi, "__version__", "9.9.9")
+    with pytest.warns(UserWarning, match="9.9.9"):
         assert not ft.install()
     assert R.trim_unused_via_pads is ft.KIPI["trim_unused_via_pads"]
 

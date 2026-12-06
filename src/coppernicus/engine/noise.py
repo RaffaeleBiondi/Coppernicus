@@ -63,6 +63,7 @@ from kipi.tolerance.gather import (
     ripple_peaks,  # noqa: F401  (re-exported for the tests)
 )
 
+from coppernicus.coupled_noise import past_text
 from coppernicus.engine.ac import (
     CostEstimate,
     RamEstimate,
@@ -74,7 +75,7 @@ from coppernicus.engine.ac import (
     superlu_order_note,
     sweep_settings,
 )
-from coppernicus.engine.board import Board, EngineError
+from coppernicus.engine.board import Board, EngineError, with_board_warnings
 from coppernicus.engine.pisetup import _numbers, _pads, terminal_names, to_pisetup
 from coppernicus.engine.solve import Cancelled, _Progress, engine_settings, thickness_note
 from coppernicus.impedance import hz_text
@@ -112,6 +113,19 @@ def kipi_noise_choices() -> Dict[str, Any]:
 _BOARD_STAGE = re.compile(r"Board model: (\d+) field solves, (\d+) ports, (\d+) unknowns")
 _MESH = re.compile(r"AC mesh: (\d+) nodes, (\d+) triangles")
 _FIELD_DONE = re.compile(r"Field solves done in ([0-9.]+) s")
+# KiPI's own verdict on a victim, in its progress line ("… mV peak (12.3 % of its margin, PASS);
+# …", kipi/noise/solver.py:317-320): Coppernicus judges the victims itself (coupled_noise).
+_KIPI_VICTIM_VERDICT = re.compile(r" \([^()]* % of its margin, (?:PASS|FAIL)\)")
+# KiPI's warning on a held state already past its threshold (kipi/noise/victims.py:155-159):
+# whether that fails is Coppernicus's verdict (a custom victim's) or not judged (a preset's).
+_KIPI_FAILS = ": no margin, so the victim fails"
+
+
+def kipi_words(text: str) -> str:
+    """A KiPI noise message without KiPI's own victim verdict: its percentage and PASS / FAIL
+    taken out of a victim's progress line, its "so the victim fails" out of the warning on a
+    line already past its threshold ("no margin left")."""
+    return _KIPI_VICTIM_VERDICT.sub("", str(text)).replace(_KIPI_FAILS, ": no margin left")
 
 
 class _NoiseProgress(_Progress):
@@ -131,7 +145,7 @@ class _NoiseProgress(_Progress):
             m = pattern.search(text)
             if m:
                 self.sizes.update({k: float(x) for k, x in zip(keys, m.groups())})
-        super().message(text, level)
+        super().message(kipi_words(text), level)
 
     def fraction(self, value):
         if self._fraction is not None:
@@ -619,14 +633,11 @@ def _victim(board: Board, c: _Context, v: Victim, kv: KipiVictim, vr, common: Li
         rcv = ground_pads(board.snapshot, r.ref, c.gnd) if r else []
         if not drv or not rcv:
             own.append(f"shared-ground coupling left out: its driver or receiver has no pad on {c.gnd}")
+    # KiPI's margins are signed (#261, kipi/noise/model.py:131-152): a held state whose level is
+    # already past its threshold has a margin of zero or less, and so has the victim
+    # (coupled_noise.victim_verdict: a custom victim fails, a preset's is not judged).
     states = []
     for st in vr.states:
-        if margin is not None and ((st.name == "high" and st.level_v < st.threshold_v)
-                                   or (st.name == "low" and st.level_v > st.threshold_v)):
-            # KiPI only warns here (victims.py:155-157) and keeps |level - threshold| as a
-            # positive margin (model.py:131-133): such a line is never judged.
-            own.append(f"held {st.name} it sits at {st.level_v:.3g} V, beyond its "
-                       f"{st.threshold_v:.3g} V threshold: no margin left")
         states.append({"name": st.name, "level_v": float(st.level_v),
                        "threshold_v": float(st.threshold_v) if margin is not None else None,
                        "driver_ohm": float(st.driver_ohm), "excursion_v": float(st.excursion_v),
@@ -637,12 +648,13 @@ def _victim(board: Board, c: _Context, v: Victim, kv: KipiVictim, vr, common: Li
         name=v.label, net=v.net, driver=vr.driver, receiver=vr.receiver, ends_entered=ends_entered,
         preset=v.preset, margin_v=margin, margin_from=source, limit=limit, peak_v=peak,
         peak_by_v={k: float(vr.peak_by[k]) for k in MECHANISMS if k in vr.peak_by},
-        dominant=vr.dominant, ratio=(peak / margin) if margin else None, states=states,
+        dominant=vr.dominant, ratio=(peak / margin) if margin is not None and margin > 0 else None,
+        states=states,
         length_mm=float(vr.length_mm), coupled_mm=float(vr.coupled_mm),
         cm_f={k: float(x) for k, x in vr.cm_f.items()}, m_h={k: float(x) for k, x in vr.m_h.items()},
         splits=[s.describe() for s in vr.splits],
         receiver_v=total.samples(n) if total is not None else np.zeros(n),
-        stand_ins=common + own, warnings=list(vr.warnings), margin_note=margin_note)
+        stand_ins=common + own, warnings=[kipi_words(w) for w in vr.warnings], margin_note=margin_note)
 
 
 def _near_field(emi) -> Optional[NearField]:
@@ -690,8 +702,8 @@ def _convert(board: Board, project: Project, c: _Context, res, stats: Dict[str, 
     # A partial result comes before the board model has run: no stand-ins, no assumptions.
     common = [] if partial else _stand_ins(board, project, c, res, hot, capped, f_max, used, missing)
     edge_warning = [w for w in [c.edge.warning()] if w and used]     # the AC mesh: the board model's
-    warnings = list(dict.fromkeys(c.notes + list(res.warnings) + ([] if partial else _unlisted(board, c))
-                                  + edge_warning))
+    warnings = with_board_warnings(board, list(dict.fromkeys(
+        c.notes + list(res.warnings) + ([] if partial else _unlisted(board, c)) + edge_warning)))
     kv = {x.name: x for x in c.setup.victims}
     victims = [_victim(board, c, v, kv[v.label], vr, common, used, n, warnings)
                for v in c.victims for vr in res.victims if vr.name == v.label]
@@ -798,7 +810,19 @@ def _assumptions(board: Board, project: Project, c: _Context, r: NoiseResult, ha
         out.append(f"Victim {v.name}: {label}, driver {k.driver_ohm:.4g} Ω{low}, receiver "
                    f"{k.receiver_ohm:.4g} Ω ∥ {k.receiver_pf:g} pF{term}; ends {v.driver} → "
                    f"{v.receiver} ({ends}).")
-        if v.margin_v is not None:
+        preset = VICTIM_PRESETS.get(v.preset)
+        undriven = preset is not None and getattr(preset, "undriven", False)
+        if undriven and v.margin_from.startswith("the JESD8"):
+            out.append(f"Victim {v.name}: undriven, so KiPI takes its levels at the logic family's VOH "
+                       f"and VOL, where its last driver left it (held high {v.states[0]['level_v']:.3g} V, "
+                       f"held low {v.states[1]['level_v']:.3g} V), not its driver's divider into the load.")
+        if v.margin_v is not None and v.margin_v <= 0:
+            out.append(f"Victim {v.name}: {past_text(v)} ({v.margin_from}): no margin left, so no noise "
+                       "is needed to cross it; " + (
+                           "it fails (the terminations entered)." if v.preset == CUSTOM_PRESET else
+                           f"not judged: the {v.preset} preset's terminations may not be this line's "
+                           "(enter its own as a custom victim to judge it)."))
+        elif v.margin_v is not None:
             out.append(f"Victim {v.name}: margin {v.margin_v * 1e3:.4g} mV from {v.margin_from}; judged "
                        "as KiPI does: the largest receiver |v|, held high or low, against the smaller "
                        "state margin.")

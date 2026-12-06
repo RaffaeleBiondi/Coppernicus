@@ -415,7 +415,7 @@ class ThermalOptions:
     iterations: int = 3            # electro-thermal passes, at least 1
     airflow_m_s: float = 0.0
     grid_mm: float = 0.0           # square cell size; 0 = automatic (KiPI: ~250 cells across)
-    load_heat: bool = False        # also the loads' own power, at their pins (KiPI: load_power)
+    load_heat: bool = False        # also the loads' own power, at their pins (KiPI 1.0.2: component_heat)
     max_temp_c: Optional[float] = None
     max_rise_c: Optional[float] = None      # above ambient_c
     regulator_heat: str = "output_pads"     # see REGULATOR_HEAT
@@ -964,7 +964,7 @@ def check_ac(probes: Sequence[Probe], capacitors: Sequence[CapModel],
 
 # ---------------------------------------------------------------------- noise (Task 10)
 
-# KiPI's choices (kipi/noise/model.py:22-25, :153-174); a test checks they match.
+# KiPI's choices (kipi/noise/model.py:22-26, :171-193); a test checks they match.
 NOISE_TOPOLOGIES = ("auto", "buck", "boost")
 INDUCTOR_AXES = ("vertical", "along", "across")
 VICTIM_PRESETS = ("cmos", "open_drain", "series", "parallel", "lvds", "analog", "hiz")
@@ -1055,7 +1055,7 @@ class Victim:
 @dataclass
 class NoiseOptions:
     """The noise solve (``noise:`` in the project file). Defaults are KiPI's
-    ``NoiseSettings`` (kipi/noise/model.py:244-264); keys at their default are omitted."""
+    ``NoiseSettings`` (kipi/noise/model.py:271-291); keys at their default are omitted."""
     f_max_hz: Optional[float] = None          # None: from the edges and the ringing, ≤ 3 GHz
     max_harmonics: int = 4000
     dead_time_ns: float = 20.0

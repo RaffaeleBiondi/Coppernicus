@@ -209,6 +209,20 @@ jobs:
             "$out"/*_si_z0.png
           # the library stayed under the runner's temporary folder: no default one (Documents/Coppernicus/IBIS)
           test ! -e "$HOME/Documents/Coppernicus/IBIS"
+      - name: "nets: KiPI's EasyEDA Pro sample, read by the frozen app (experimental reader)"
+        timeout-minutes: 5
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke"
+          dist/Coppernicus.app/Contents/MacOS/Coppernicus nets tests/boards/kipi_features.epro2 --json \
+            > "$RUNNER_TEMP/smoke/epro2_nets.json"
+          python3 - "$RUNNER_TEMP/smoke/epro2_nets.json" <<'PY'
+          import json, sys
+          doc = json.load(open(sys.argv[1], encoding="utf-8"))
+          names = sorted(n["name"] for n in doc["nets"])
+          print("nets:", names)
+          assert names == ["GND", "VIN", "VOUT"], names
+          assert doc["board"]["warnings"][0].startswith("EasyEDA Pro (.epro2) projects are experimental")
+          PY
       - uses: actions/upload-artifact@v7
         with:
           name: coppernicus-macos-arm64
@@ -433,6 +447,19 @@ jobs:
           $documents = [Environment]::GetFolderPath("MyDocuments")
           if ($documents -and (Test-Path (Join-Path $documents "Coppernicus\IBIS"))) { Write-Output "a library in $documents"; exit 1 }
           exit 0
+      - name: "nets: KiPI's EasyEDA Pro sample, read by the frozen app (experimental reader)"
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $text = dist\Coppernicus\coppernicus-cli.exe nets tests\boards\kipi_features.epro2 --json | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $doc = $text | ConvertFrom-Json
+          $names = ($doc.nets | ForEach-Object { $_.name } | Sort-Object) -join ","
+          Write-Output "nets: $names"
+          if ($names -ne "GND,VIN,VOUT") { throw "the frozen app does not read KiPI's EasyEDA Pro sample" }
+          if (-not "$($doc.board.warnings[0])".StartsWith("EasyEDA Pro (.epro2) projects are experimental")) {
+            throw "the EasyEDA Pro project is not said to be experimental"
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: coppernicus-windows-x64

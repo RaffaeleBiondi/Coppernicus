@@ -342,7 +342,8 @@ TREE_NOTE = ("the power tree is not solved, or the setup changed since its solve
 def compose_held(pairs: Dict[str, Optional[str]], own: Project, merged: BF.Merged, tree,
                  ac: Dict[str, Tuple[Any, Any]], noise: Dict[str, Tuple[Any, Any]], ac_now: Any,
                  noise_now: Any, misspelt: Sequence[Tuple[str, Dict[str, Any]]] = (),
-                 mesher: Optional[str] = None, fallback: Optional[str] = None):
+                 mesher: Optional[str] = None, fallback: Optional[str] = None,
+                 board_warnings: Sequence[str] = ()):
     """The stack-up of the merged project from what the app holds: ``tree`` (None: not solved
     or dropped), ``ac`` (rail -> (ImpedanceResult, the key it was solved at)), ``noise``
     (aggressor -> (NoiseResult, key)); a result whose key is not ``ac_now`` / ``noise_now`` is
@@ -350,7 +351,8 @@ def compose_held(pairs: Dict[str, Optional[str]], own: Project, merged: BF.Merge
     fields' rails could not take from it); ``misspelt``: the loaded file's (still standing).
     ``mesher``: what the app's solves mesh with, ``fallback`` its warning when the default
     cannot run here: with impedance or noise held, the AC mesh's assumption and warning and the
-    fallback's warning are the result's, as `coppernicus tolerance` writes them."""
+    fallback's warning are the result's, as `coppernicus tolerance` writes them.
+    ``board_warnings``: the open board's, first in the result's warnings (no tree held too)."""
     from coppernicus.tolerance import compose, fields_losses
     project = merged.project
     fresh = [r for r, key in ac.values() if key == ac_now]
@@ -383,7 +385,7 @@ def compose_held(pairs: Dict[str, Optional[str]], own: Project, merged: BF.Merge
     result = compose(project, tree, fresh, results, pairs, ac_notes, noise_notes,
                      list(merged.warnings) + [w for w, _e in live] + lost_warnings,
                      [dict(e) for _w, e in live] + dropped, lost_accuracy,
-                     tree_note=TREE_NOTE if tree is None else "")
+                     tree_note=TREE_NOTE if tree is None else "", board_warnings=board_warnings)
     merged.annotate(result)                  # where the rails came from, as the CLI says
     if fresh or results:                     # the AC mesh they solved with (service/tolerance)
         from coppernicus.engine.ac import ac_max_edge
@@ -776,9 +778,13 @@ class TolerancePanel(QWidget):
             pairs = self._load_probes()
         except EngineError as e:
             return None, f"nothing is judged until the setup can be read: {e}"
+        # The board's warnings as the held results were solved (a thin ODB++ layer the
+        # copper_thickness_mm setting changes says the thickness used).
+        board_warnings = win.board.warnings_at(merged.project.settings.copper_thickness_mm)
         result = compose_held(pairs, win.project, merged, win.tree, win.ac_panel.results,
                               win.noise_panel.results, ac_key(merged.project), noise_key(merged.project),
-                              getattr(win, "misspelt", []), win.mesher_name(), win.mesher_box.fallback())
+                              getattr(win, "misspelt", []), win.mesher_name(), win.mesher_box.fallback(),
+                              board_warnings=board_warnings)
         return result, ""
 
     def refresh(self):

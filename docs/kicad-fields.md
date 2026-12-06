@@ -7,7 +7,7 @@ board can be checked with an almost empty project file.
 Coppernicus reads **fields named `PI_*`** on the parts. You add them to the symbols in the
 schematic; KiCad copies a symbol's fields onto its footprint when you update the PCB from the
 schematic, so they reach the `.kicad_pcb` file that Coppernicus reads. Coppernicus only reads
-them, from `.kicad_pcb` files (ODB++, HyperLynx and snapshots have none), and never writes a
+them, from `.kicad_pcb` files (ODB++, HyperLynx, EasyEDA Pro and snapshots have none), and never writes a
 KiCad file.
 
 Try it on the synthetic example `examples/fields`: two parts on the net VCC carry the whole

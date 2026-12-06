@@ -58,7 +58,10 @@ thermal:
 What heats the board: each copper triangle's loss where it is, each via barrel's loss over the
 layers it spans, each link's loss at its pads, each regulator's conversion loss (input − output
 power) at its output pads (`output_pads`) or spread over all the pads of its own part
-(`part_pads`), and with `load_heat` the loads' own power.
+(`part_pads`), and with `load_heat` the loads' own power. Links and regulators heat the board
+whether `load_heat` is on or off. (KiPI 1.0.2's own Component heat switch turns the links',
+regulators' and loads' heat on together; Coppernicus builds the heat itself from KiPI's pieces
+and keeps this meaning, so its temperatures are those of 0.5.2.)
 
 With `part_pads`, a regulator's own part is the one with its input pins. For an
 external-inductor buck, whose output is held at the inductor (KiCad field `PI_SOURCE_REF`),
@@ -132,8 +135,9 @@ full table is in [engine-mapping.md](engine-mapping.md#verdict-coordinators-ruli
 Heat sinks, enclosures, mounting hardware and edge clamps (convection only); the packages of
 parts (a regulator's loss goes into the copper at its pads, as a point: read regulator-pad
 temperatures as rough; there is no junction temperature); transient heating. Each laminate is
-recognised by its material name, and an unknown name is taken as FR4 core; the assumptions name
-every laminate and what it was taken as.
+recognised by its material name (a glass style with letters glued to it, such as `PP2116` or
+`1080RC65`, is prepreg), and an unknown name is taken as FR4 core; the assumptions name every
+laminate and what it was taken as.
 
 ## Documentation
 

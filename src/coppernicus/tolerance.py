@@ -418,7 +418,8 @@ def compose(project: Project, tree: Optional[TreeResult], impedance: Sequence[Im
             noise: Sequence[NoiseResult] = (), pairs: Optional[Dict[str, Optional[str]]] = None,
             ac_notes: Optional[Dict[str, str]] = None, noise_notes: Optional[Dict[str, str]] = None,
             warnings: Sequence[str] = (), not_judged: Sequence[Dict[str, Any]] = (),
-            lost_accuracy: Optional[Dict[str, str]] = None, tree_note: str = "") -> ToleranceResult:
+            lost_accuracy: Optional[Dict[str, str]] = None, tree_note: str = "",
+            board_warnings: Sequence[str] = ()) -> ToleranceResult:
     """Every load's stack-up from the power ``tree``, the AC results (``impedance``: KiPI's
     transient estimate at each probe, shown), the ``noise`` results (the ripple at each probe)
     and what the project enters. ``pairs``: engine load name -> its probe
@@ -428,7 +429,9 @@ def compose(project: Project, tree: Optional[TreeResult], impedance: Sequence[Im
     not hold: a rail from KiCad fields); ``lost_accuracy``: rail net -> why the accuracy entered
     for its source in the project file was lost (the accuracy hint says so). ``tree`` None: no
     power tree is held (the app's, not solved or stale), so every DC part is missing with
-    ``tree_note`` (what to do) and each nominal is the set voltage of its rail's own source."""
+    ``tree_note`` (what to do) and each nominal is the set voltage of its rail's own source.
+    ``board_warnings``: the board's own (:attr:`coppernicus.engine.Board.warnings`), first in the
+    warnings and said once, even when no power tree is held."""
     from coppernicus.engine.pisetup import terminal_names
     from coppernicus.engine.tolerance import loads_by_name, mismatch_warnings
     pairs, ac_notes, noise_notes = pairs or {}, ac_notes or {}, noise_notes or {}
@@ -462,7 +465,7 @@ def compose(project: Project, tree: Optional[TreeResult], impedance: Sequence[Im
     # result used (named by aggressor), and the AC warnings behind each estimate shown.
     used = list(dict.fromkeys(a for r in out.rows for a in r.ripple_from))
     tree_assumptions = list(tree.assumptions) if tree is not None else []
-    tree_warnings = list(tree.warnings) if tree is not None else []
+    tree_warnings = list(board_warnings) + (list(tree.warnings) if tree is not None else [])
     carried = tree_assumptions + [f"{a}: {x}" for a in used for x in by_noise[a].assumptions
                                   if x not in tree_assumptions]
     negative = [r.load for r in out.rows if r.verdict and r.nominal_v is not None and r.nominal_v < 0]
@@ -480,7 +483,8 @@ def compose(project: Project, tree: Optional[TreeResult], impedance: Sequence[Im
             behind += [f"AC {z.rail}, behind KiPI's transient estimate at {r.probe} (shown, never "
                        f"judged): {w}" for w in z.warnings if w not in tree_warnings and w not in q9]
     noise_warnings = [f"{a}: {w}" for a in used for w in by_noise[a].warnings if w not in tree_warnings]
-    out.warnings = list(dict.fromkeys(list(warnings) + tree_warnings + noise_warnings + behind + q9))
+    out.warnings = list(dict.fromkeys(list(board_warnings) + list(warnings) + tree_warnings + noise_warnings
+                                      + behind + q9))
     return out
 
 

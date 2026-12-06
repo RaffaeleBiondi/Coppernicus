@@ -10,6 +10,7 @@ a theme switch needs no recolouring here.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
@@ -296,6 +297,16 @@ def _ac_target(p) -> str:
     return _target_text(p)
 
 
+def _share(victim) -> float:
+    """How a victim ranks for the Worst victim card: its share of its margin; one with no margin
+    left (``margin_v`` <= 0, no ratio) above any share; one with no margin set below."""
+    if victim.ratio is not None:
+        return victim.ratio
+    if victim.margin_v is not None and victim.margin_v <= 0:
+        return math.inf
+    return -1.0
+
+
 def noise_cards(r) -> List[CardData]:
     """The cards of a noise result: the worst victim (the only one judged, against its margin),
     the ripple, the first phase's hot loop and the radiated estimate (never judged: never a
@@ -303,9 +314,16 @@ def noise_cards(r) -> List[CardData]:
     from coppernicus.impedance import hz_text
     cards: List[CardData] = []
     if r.victims:
-        v = max(r.victims, key=lambda x: (x.ratio if x.ratio is not None else -1.0, x.peak_v))
-        detail = (f"{100 * v.ratio:.3g} % of its {v.margin_v * 1e3:.4g} mV margin" if v.ratio is not None
-                  else "no margin set: ranked")
+        # The largest share of its margin first, as before KiPI 1.0.2's signed margins. A line
+        # with no margin left (past its threshold) has no ratio: worse than any share, it ranks
+        # first (on a tie, a failed one before one not judged), never last; no margin set: last.
+        v = max(r.victims, key=lambda x: (_share(x), x.passed is False, x.peak_v))
+        if v.ratio is not None:
+            detail = f"{100 * v.ratio:.3g} % of its {v.margin_v * 1e3:.4g} mV margin"
+        elif v.margin_v is not None and v.margin_v <= 0:
+            detail = "no margin left: a held state is already past its threshold"
+        else:
+            detail = "no margin set: ranked"
         cards.append(CardData("Worst victim", f"{v.name} {v.peak_v * 1e3:.4g} mV", detail,
                               "fail" if v.passed is False else ""))
     if r.ripple:

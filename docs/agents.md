@@ -753,7 +753,8 @@ the user enters: [Ripple and coupled noise](noise.md); every key:
   `aggressors`: each with its operating point (`vin_v`, `vout_v`, `iout_a`, `duty`, `fsw_hz`,
   edges), `hot_loops`, `ripple` (`pp_20mhz_mv`, `below_20mhz_mv`, `above_20mhz_mv`, `pp_mv`,
   `rms_mv`…), `victims` (`peak_mv`, `peak_by_mv` per mechanism, `dominant`, `margin_mv`,
-  `margin_from`, `ratio`, `passed`, `not_judged`, `stand_ins`…), `emi` (hotspots and the
+  `margin_from`, `ratio`, `passed`, `not_judged`, `stand_ins`…; a line already past its
+  threshold has a negative `margin_mv` and `ratio: null`), `emi` (hotspots and the
   radiated estimate), `stand_ins`, `assumptions`, `warnings`, `csv_file`, `png_files` (the
   waveforms, then the H and E field maps), `stats` with `memory_peak_mb`, and `estimate`. The
   files go into the server's output folder.
@@ -762,7 +763,10 @@ the user enters: [Ripple and coupled noise](noise.md); every key:
   `logic_v`. A victim without one is ranked (`passed: null`, no entry). A KiPI default
   standing in for a value the user did not give (Coss, Qrr, a capacitor without a model,
   guessed ends, a coupling left out: listed in `stand_ins`) makes the victim **not judged,
-  never a pass**, whatever its peak; so does a `logic_v` off KiPI's table. Report each
+  never a pass**, whatever its peak; so does a `logic_v` off KiPI's table. A line already past
+  its threshold when idle (negative `margin_mv`, `ratio: null`) is the exception: with the
+  terminations entered (`custom`) it **fails** whatever the stand-ins, and on a preset it is
+  not judged, with the reason. Report each
   `not_judged` reason and what the user can enter to remove it. **The ripple and the radiated
   estimate are never judged**: give their numbers, never a pass or fail. Never invent a margin.
 - **Cost first.** It is heavy: minutes and gigabytes on a large board. Each aggressor is
@@ -1261,8 +1265,8 @@ setting with the others.
 - **The HTML report's maps are sampled on cells** (see [HTML report](#html-report)). Features
   smaller than a cell, such as a hole or a very thin track, can look blocky or vanish in the
   map, while the numbers, the problems and the probes stay exact.
-- **KiCad footprint fields are read from `.kicad_pcb` files only**, not from ODB++, HyperLynx
-  or snapshots. Remote sense cannot be a field yet.
+- **KiCad footprint fields are read from `.kicad_pcb` files only**, not from ODB++, HyperLynx,
+  EasyEDA Pro or snapshots. Remote sense cannot be a field yet.
 - **Signal integrity** is single-line in 0.6 (crosstalk in 0.7), has no app pages before 0.6.x
   and no CI input (D17); its known limits are in
   [signal-integrity.md](signal-integrity.md#known-limits-of-06).

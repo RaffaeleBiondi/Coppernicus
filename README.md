@@ -474,7 +474,10 @@ warning lists the differences. Set `override_board_fields: true` on that rail to
 | Benchmark harness for every step (`tools/bench`): wall time, CPU, peak memory and a fingerprint of the result per step, compared before and after a change ([README](tools/bench/README.md)) | ✅ developer tooling |
 
 Tested on macOS. The test suite runs in CI on Ubuntu, macOS and Windows, all required; the desktop app itself has not been tried on Windows yet (the Windows build is made and smoke-tested by CI only). The engine also reads ODB++
-and HyperLynx files, which have not been tried through Coppernicus yet.
+and HyperLynx files, which have not been tried through Coppernicus yet, and, experimental from 0.5.3,
+EasyEDA Pro projects (`.epro2`, through KiPI 1.0.2's new reader, tried only on KiPI's own small sample,
+which is not a routed board: no solve on a routed EasyEDA Pro board has been tried, which is why they
+are experimental; their rails, sources and loads come from the project file).
 
 ## More documentation
 

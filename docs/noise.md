@@ -71,6 +71,8 @@ noise:                     # optional; KiPI's defaults otherwise
 - **Victim**: a net, its type (`preset`), its driver and receiver pins, and a margin: your
   `noise_margin_v`, else the preset's own (lvds 0.1 V, analog 0.01 V), else the JESD8 levels of
   an entered `logic_v` (0.8 V for 3.3 V logic). Without any, the victim is ranked, not judged.
+  An undriven line (`hiz`) is taken at the family's VOH and VOL, where its last driver left it
+  (from 0.5.3, KiPI 1.0.2): with a JESD8 `logic_v` it is judged, a 0.4 V margin at 3.3 V.
 - **`noise:`**: the harmonics (`f_max_hz`, `max_harmonics`), the dead time, the victims'
   cross-section steps (`segment_mm`, `window_mm`), the board model on or off and its field
   solves per decade (`field_per_decade`). The board model's AC mesh is the project's `ac:
@@ -143,6 +145,15 @@ judged.
 Only your margins judge.
 
 - **Fail** when a victim's peak at its receiver is above its margin.
+- **A line already past its threshold** when idle (its driver into its termination holds it
+  under VIH, or over VIL) has no margin left. With the terminations you entered (`custom`) it
+  **fails**, whatever the stand-ins: no noise is needed. On a preset it is **not judged**: the
+  preset's terminations are typical values and may not be the line's; enter its own as a
+  custom victim to judge it. On KiPI's JESD8 table this happens to the `parallel` preset at
+  2.5 V and 5 V. No ratio or percentage is given for such a victim: the tables, the CLI text,
+  the HTML page and the app read its margin as "none left: past its threshold". In the JSON its
+  `margin_mv` is **negative**, by how far the idle level is past the threshold, and its `ratio`
+  is `null`.
 - **Not judged** while a **stand-in** is in play: a KiPI default standing in for a value
   you did not give, or a part of the coupling left out. Then the peak is reported with its
   share of the margin, but the victim is not passed, whatever its size. The stand-ins:
@@ -155,8 +166,7 @@ Only your margins judge.
   - harmonics cut short (`max_harmonics`, a low `f_max_hz`, or KiPI's 3 GHz ceiling);
   - the board model off or left out (no shared-ground coupling);
   - for one victim: its driver and receiver guessed, a coupling left out for it (no capacitor
-    loops, no tracks, no ground pad at its ends, pins off the board), or its line already past
-    its threshold when idle.
+    loops, no tracks, no ground pad at its ends, pins off the board).
 
   A `logic_v` that is not on KiPI's JESD8 table gives no margin: not judged, with "enter
   noise_margin_v", never a silent pass.
@@ -168,8 +178,9 @@ Only your margins judge.
 [tolerance stack-up](tolerance.md) adds up per load), the near field and the radiated estimate (an indicator, with CISPR 32 class B
 for scale, not a compliance result). Coppernicus invents no margin.
 
-`coppernicus noise` exits 0, 1 when a margin is exceeded, 3 when a margin could not judge
-(a stand-in, or an off-table `logic_v`), 2 on an error. The full rules are in
+`coppernicus noise` exits 0, 1 when a margin is exceeded (or an entered line is already past
+its threshold), 3 when a margin could not judge (a stand-in, an off-table `logic_v`, or a preset
+line already past its threshold), 2 on an error. The full rules are in
 [engine-mapping.md](engine-mapping.md#verdicts-brief-q2-q4-only-the-users-margins).
 
 ## Documentation

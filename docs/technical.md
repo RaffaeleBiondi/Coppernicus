@@ -7,7 +7,7 @@ This page holds the technical background. To use the program, start from the
 
 ```mermaid
 flowchart LR
-    A[".kicad_pcb / ODB++ / HyperLynx"] --> B["engine.Board<br/>(read-only import)"]
+    A[".kicad_pcb / ODB++ / HyperLynx / EasyEDA Pro"] --> B["engine.Board<br/>(read-only import)"]
     P["Project file<br/>rails · sources · loads · limits"] --> S
     B --> S["engine.solve_rail<br/>mesh + 2.5D DC FEM"]
     S --> R["results<br/>plain arrays per layer"]
@@ -20,7 +20,7 @@ flowchart LR
 ```
 
 **Engine.** The DC solver is [KiPI](https://github.com/drewsum/KiPI)'s engine, pinned to its
-v1.0.1 commit. Coppernicus only talks to it through `coppernicus.engine`, the one package that
+v1.0.2 commit. Coppernicus only talks to it through `coppernicus.engine`, the one package that
 imports KiPI. A different engine can be put in by rewriting that package alone.
 
 **Stack:** Python 3.12 · PySide6 (Qt) · pyvista/VTK for the board view · NumPy, SciPy, Shapely ·
@@ -155,9 +155,13 @@ largest of those zones, and the others' fills on that layer are emptied (every r
 net's fills up by layer). This is done only where it changes the copper's shape: fewer parts,
 fewer hole rings, or an outline shorter by more than 1 nm. Each net and layer joined gets one
 line in the board's warnings: the app's board import notes, `coppernicus nets`, the MCP tools
-that read the board (`open_board`, `list_nets`, `net_parts`, `board_fields`) and the rail
-results (`solve_rail`, `solve_project`, the summary of `coppernicus solve`). Power-tree, AC,
-noise and tolerance results do not carry the board's warnings. Fills that meet cleanly or stay
+that read the board (`open_board`, `list_nets`, `net_parts`, `board_fields`) and every result
+that uses the board (since 0.5.3): rail, power-tree, AC, noise and tolerance results, in their
+JSON, the CLI text, the HTML page and the app's notes, first and once in each warnings list
+(an AC or noise document with several rails or aggressors says them in each one, as
+`solve_project` does per rail). The CLI text says each once: `solve`, `ac` and `noise` at the
+top, under the board's name (not again under each rail or aggressor), `solve --tree` and
+`tolerance` with the result's own warnings. Fills that meet cleanly or stay
 apart are left exactly as read; the examples have none to join. A gap of 2 nm or more is not a
 rounding to the grid and stays.
 

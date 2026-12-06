@@ -432,6 +432,10 @@ if (M.tree) {                 // solve --tree --html: the tree's own tables, onc
   const T = M.tree, mw = (x) => (ok(x) ? sig(x * 1e3, 3) : "–");
   $("tree").hidden = false;
   $("tree-verdict").append(badge(T.verdict), " ", T.verdict_note || "");
+  if ((T.warnings || []).length) {   // the tree's own warnings (the board's first), once for the page
+    $("tree-warnings-box").hidden = false;
+    for (const w of T.warnings) $("tree-warnings").append(el("li", {}, w));
+  }
   // I max: a source's rated output current (PI_IMAX), beside I out; the tree judges it (verdict, problems).
   table("tree-vrms", [["VRM", ""], ["Kind", ""], ["Group", ""], ["V set (V)", "num"], ["V out (V)", "num"], ["I out (A)", "num"],
     ["I max (A)", "num"], ["V in (V)", "num"], ["I in (A)", "num"], ["Loss (mW)", "num"], ["", ""]],

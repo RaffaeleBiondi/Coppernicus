@@ -44,7 +44,7 @@ def apply_thermal_limits(tree, options) -> None:
 
 
 def temp_passed(t_c: float, ambient_c: float, limits: Optional[Mapping[str, float]]) -> Optional[bool]:
-    """KiPI's rule (``kipi/dc/thermal/model.py:114-120`` ``temp_passed``): within
+    """KiPI's rule (``kipi/dc/thermal/model.py:129-135`` ``temp_passed``): within
     ``max_temp_c`` and with a rise over ``ambient_c`` within ``max_rise_c``; None without
     limits."""
     if not limits:

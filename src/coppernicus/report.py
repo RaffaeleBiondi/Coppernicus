@@ -570,7 +570,8 @@ def write_tree_report(tree, doc: Mapping[str, Any], path, *, outline: Sequence[n
         items.append(RailReport(res, group_limits(tree, key)[0], find_tree_problems(tree, key, top=top),
                                 label=f"{key} ({res.kind} group)", notes=notes, judged=judged,
                                 tree_loads=tree_group_loads(tree, key), reference=reference))
-    meta = {k: doc.get(k) for k in ("verdict", "verdict_note", "not_judged", "vrms", "loads", "links")}
+    meta = {k: doc.get(k) for k in ("verdict", "verdict_note", "not_judged", "vrms", "loads", "links",
+                                    "warnings")}         # the tree's own warnings, the board's first
     if reference:                       # where the voltage maps are shown from (S2)
         meta["reference"] = dict(reference)
     if getattr(tree, "thermal", None) is not None and doc.get("thermal"):
@@ -751,7 +752,7 @@ def write_noise_report(doc: Mapping[str, Any], path, *, project: str = "", board
     verdict, and per aggressor its waveforms and field-map PNGs (the files the solve wrote, kept
     inside the page), the ripple (never judged), the victims with their peak, margin, verdict
     and reason, the stand-ins, the assumptions and the warnings."""
-    from coppernicus.coupled_noise import victim_verdict_words
+    from coppernicus.coupled_noise import margin_words, victim_verdict_words
     from coppernicus.impedance import hz_text
 
     def esc(x) -> str:
@@ -796,7 +797,7 @@ def write_noise_report(doc: Mapping[str, Any], path, *, project: str = "", board
             rows.append(f"<tr><td>{esc(v.get('name'))}</td><td>{esc(v.get('net'))}</td>"
                         f"<td class=num>{esc(_mv_text(v.get('peak_mv')))}</td>"
                         f"<td>{esc(v.get('dominant') or '–')}</td>"
-                        f"<td class=num>{esc(_mv_text(v.get('margin_mv')))}</td>"
+                        f"<td class=num>{esc(margin_words(v.get('margin_mv')))}</td>"
                         f"<td class=num>{esc(num(v.get('ratio'), '.3g', 100.0))}</td>"
                         f"<td{' class=fail' if verdict == 'FAIL' else ''}>{esc(verdict)}</td>"
                         f"<td>{esc(reason)}</td></tr>")

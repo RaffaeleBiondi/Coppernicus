@@ -52,6 +52,7 @@ import sys
 from functools import partial
 from typing import Callable, Dict, List, Optional
 
+from coppernicus.engine.kipi_version import KIPI_VERSION
 from coppernicus.engine.meshing import pool
 from coppernicus.engine.meshing.protocol import Backend
 
@@ -64,8 +65,6 @@ _factories: Dict[str, Callable[[], Backend]] = {}
 _state: Dict[str, object] = {}          # the installed name and what install() replaced
 _VIZ = "kipi.core.viz.meshes"
 
-#: The KiPI the seam was written for.
-KIPI_VERSION = "1.0.1"
 #: KiPI's functions the seam replaces or hooks into, with their parameters.
 _SEAMS = {
     ("kipi.core.mesh.mesher", "mesh_polygon"): ["poly", "constraints", "max_area", "min_angle", "size_fn",

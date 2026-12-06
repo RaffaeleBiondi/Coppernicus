@@ -7,24 +7,34 @@ conversion loss at its pads, the loads' own power when asked) and solves the boa
 temperature; the next iteration solves the copper at that temperature, each layer its own.
 
 The loop is a thin copy of KiPI's ``solve_electrothermal`` (``kipi/dc/thermal/cosim.py``
-:232-280), using KiPI's own model, tree solve and heat gathering, so that
+:262-313), using KiPI's own model, tree solve and heat functions, so that
 
 * iteration 1's load drops (copper at the ambient) are kept as the baseline: no extra solve;
 * ``regulator_heat: part_pads`` can spread a regulator's loss over every pad of its part (the
-  part with its input pins; ``output_part_heat_pct`` moves a share to its output part's pads).
+  part with its input pins; ``output_part_heat_pct`` moves a share to its output part's pads);
+* the links and the regulators always heat the board, the loads only with ``load_heat``.
+  KiPI 1.0.2 counts the links' I²R and the regulators' conversion loss only with its Component
+  heat switch on, which counts the loads too (``heat_sources``, cosim.py:245-259): Coppernicus
+  builds the heat itself from KiPI's functions (:func:`_heat`), in KiPI's order, and checks
+  them first (:func:`heat_seam_problem`).
 
 With ``regulator_heat: output_pads`` (KiPI's placement) it is bit-identical to KiPI's own
-function: :func:`solve_kipi_reference` runs that one for the drift test.
+function with Component heat set to ``load_heat``, wherever that heats the same: with
+``load_heat`` on, or on a board without regulator or link losses. :func:`solve_kipi_reference`
+runs KiPI's function for the drift test, and refuses the other cases.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import math
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Callable, Dict, List, Optional, Tuple
 
+import kipi
 import numpy as np
 import shapely
 from kipi.core.geometry.copper import poly_to_shapely
@@ -35,14 +45,8 @@ from kipi.dc.pi.report import layer_temps
 from kipi.dc.pi.tree import solve_tree
 from kipi.dc.solver import SolveError
 from kipi.dc.solver.setup import REF_TEMP_C, RHO_CU_OHM_MM
-from kipi.dc.thermal.cosim import (
-    ThermalResult,
-    _copper_heat,
-    _Heat,
-    heat_sources,
-    load_powers,
-    solve_electrothermal,
-)
+from kipi.dc.thermal import cosim as _cosim
+from kipi.dc.thermal.cosim import ThermalResult, solve_electrothermal
 from kipi.dc.thermal.materials import coating_k
 from kipi.dc.thermal.model import (
     H_NATURAL_W_M2K,
@@ -55,6 +59,7 @@ from kipi.dc.thermal.model import (
 from coppernicus.engine import superlu_order
 from coppernicus.engine.ac import peak_rss_bytes
 from coppernicus.engine.board import Board, EngineError
+from coppernicus.engine.kipi_version import KIPI_VERSION
 from coppernicus.engine.pisetup import to_pisetup
 from coppernicus.engine.solve import TCR_CU, Cancelled, _Progress
 from coppernicus.engine.tree import check_grounds, convert_tree, explain_tree_error, group_keys, load_drop
@@ -62,25 +67,51 @@ from coppernicus.project import Project, ThermalOptions
 from coppernicus.results import BoardTemperature, LayerTemperature, TemperatureMap, TreeResult
 from coppernicus.temperature import apply_thermal_limits
 
-# KiPI's settling rule (cosim.py:276): the last iteration changed no cell by more than this
+# KiPI's heat functions :func:`_heat` builds the heat with, taken by name: on a KiPI without
+# one this module still imports (the app's thermal page imports it at start) and
+# :func:`heat_seam_problem` says which one is missing (None here), never an ImportError.
+_copper_heat = getattr(_cosim, "_copper_heat", None)
+_Heat = getattr(_cosim, "_Heat", None)
+_link_loss = getattr(_cosim, "_link_loss", None)
+_vrm_heat = getattr(_cosim, "_vrm_heat", None)
+load_powers = getattr(_cosim, "load_powers", None)
+
+# KiPI's settling rule (cosim.py:308): the last iteration changed no cell by more than this
 # share of the peak rise.
 SETTLE_SHARE = 0.05
+# KiPI's private heat functions :func:`_heat` builds the heat with (kipi/dc/thermal/cosim.py
+# :123-243), with their parameters, and the _Heat methods it calls.
+HEAT_SEAMS = {"_copper_heat": ["heat", "tree", "links"], "_vrm_heat": ["heat", "tree", "snap", "setup"],
+              "load_powers": ["tree", "snap", "setup"], "_link_loss": ["tree"]}
+HEAT_METHODS = {"__init__": ["self", "snap"], "add_pads": ["self", "kind", "pad_ids", "watts"],
+                "arrays": ["self"]}
+# What :func:`_heat` reads of a built _Heat (its watts by kind: a dict)...
+HEAT_ATTRIBUTES = ("by_kind",)
+# ...and the fields :func:`_electrothermal` gives KiPI's ThermalResult: the first ones by
+# position, in this order, then the rest by keyword.
+THERMAL_RESULT_POSITIONAL = ("settings", "x", "y", "temps", "history")
+THERMAL_RESULT_KEYWORDS = ("heat_w", "heat_by_kind", "dielectrics", "load_heat_w", "layers", "edge_w",
+                           "vrm_loss_w", "link_loss_w")
+# A board with no pads, vias or copper: enough to build a _Heat and read its attributes.
+_NO_BOARD = SimpleNamespace(pads=[], vias=[], stackup=SimpleNamespace(copper=[]))
 
 
 def engine_defaults() -> ThermalOptions:
-    """KiPI's defaults (``ThermalSettings``, model.py:84-98) as thermal options; the regulator
-    heat at KiPI's own placement."""
+    """KiPI's defaults (``ThermalSettings``, model.py:85-100) as thermal options; the regulator
+    heat at KiPI's own placement. ``load_heat`` is KiPI's Component heat (off): the loads'
+    power; Coppernicus heats the board with the links and regulators whatever it is."""
     k = ThermalSettings()
     return ThermalOptions(enabled=k.enabled, ambient_c=k.ambient_c, iterations=k.iterations,
-                          airflow_m_s=k.airflow_m_s, grid_mm=k.grid_mm, load_heat=k.load_power,
+                          airflow_m_s=k.airflow_m_s, grid_mm=k.grid_mm, load_heat=k.component_heat,
                           max_temp_c=k.max_temp_c, max_rise_c=k.max_rise_c, regulator_heat="output_pads")
 
 
 def thermal_settings(options: ThermalOptions) -> ThermalSettings:
-    """KiPI's settings for ours. The limits are not passed: Coppernicus judges them."""
+    """KiPI's settings for ours. The limits are not passed: Coppernicus judges them. KiPI's
+    Component heat is ``load_heat``: :func:`_heat` reads it for the loads alone."""
     return ThermalSettings(enabled=True, ambient_c=float(options.ambient_c),
                            iterations=int(options.iterations), airflow_m_s=float(options.airflow_m_s),
-                           grid_mm=float(options.grid_mm), load_power=bool(options.load_heat))
+                           grid_mm=float(options.grid_mm), component_heat=bool(options.load_heat))
 
 
 class _ThermalProgress(_Progress):
@@ -133,7 +164,7 @@ def check_heat_shares(setup, options: ThermalOptions) -> List[str]:
 def _part_pads_heat(heat: _Heat, tree, snap, setup, shares: Dict[str, float]) -> None:
     """Each regulator phase's conversion loss spread evenly over every copper pad of its own
     part (all nets), each pad's share over its copper layers: KiPI's ``_vrm_heat``
-    (cosim.py:205-214) with the part's pads in place of its output pads. ``shares`` (regulator
+    (cosim.py:233-242) with the part's pads in place of its output pads. ``shares`` (regulator
     name -> %): that share on the output part's pads instead, when it is another part."""
     vrm_by_name = {v.name: v for v in setup.vrms}
 
@@ -154,15 +185,59 @@ def _part_pads_heat(heat: _Heat, tree, snap, setup, shares: Dict[str, float]) ->
                 heat.add_pads("VRM conversion", pads_of(out), loss * pct / 100.0)
 
 
+def heat_seam_problem() -> Optional[str]:
+    """Why :func:`_heat` can't build the heat from this KiPI's functions, or None: another KiPI
+    than the one it was written for; one of :data:`HEAT_SEAMS` / :data:`HEAT_METHODS` missing
+    or with other parameters; a built _Heat without :data:`HEAT_ATTRIBUTES`; or a ThermalResult
+    without the fields :func:`_electrothermal` gives it."""
+    version = getattr(kipi, "__version__", None)
+    if version != KIPI_VERSION:
+        return f"written for KiPI {KIPI_VERSION}, this is KiPI {version}"
+    heat_class = globals().get("_Heat")
+    found = {**{name: globals().get(name) for name in HEAT_SEAMS},
+             **{f"_Heat.{name}": getattr(heat_class, name, None) for name in HEAT_METHODS}}
+    wanted = {**HEAT_SEAMS, **{f"_Heat.{name}": params for name, params in HEAT_METHODS.items()}}
+    for name, params in wanted.items():
+        try:
+            got = list(inspect.signature(found[name]).parameters)
+        except (TypeError, ValueError):
+            return f"KiPI's {name} is not a function here"
+        if got != params:
+            return f"KiPI's {name} takes ({', '.join(got)}), not ({', '.join(params)})"
+    try:
+        heat = heat_class(_NO_BOARD)
+    except Exception as e:            # any failure: this KiPI's _Heat is another one
+        return f"KiPI's _Heat cannot be built here ({type(e).__name__}: {e})"
+    missing = [a for a in HEAT_ATTRIBUTES if not isinstance(getattr(heat, a, None), dict)]
+    if missing:
+        return f"KiPI's _Heat has no {', '.join(missing)} here"
+    try:
+        fields = [f.name for f in dataclasses.fields(globals().get("ThermalResult"))]
+    except TypeError:
+        return "KiPI's ThermalResult is not a dataclass here"
+    if tuple(fields[:len(THERMAL_RESULT_POSITIONAL)]) != THERMAL_RESULT_POSITIONAL:
+        return (f"KiPI's ThermalResult starts ({', '.join(fields[:len(THERMAL_RESULT_POSITIONAL)])}), "
+                f"not ({', '.join(THERMAL_RESULT_POSITIONAL)})")
+    missing = [k for k in THERMAL_RESULT_KEYWORDS if k not in fields]
+    if missing:
+        return f"KiPI's ThermalResult has no {', '.join(missing)} here"
+    return None
+
+
 def _heat(tree, snap, setup, ts: ThermalSettings, regulator_heat: str,
           shares: Optional[Dict[str, float]] = None):
-    """(xy, watts, layer ids, watts by kind) of every loss on the board (cosim.py:217-229)."""
-    if regulator_heat == "output_pads":
-        return heat_sources(tree, snap, setup, ts)            # KiPI's own placement
+    """(xy, watts, layer ids, watts by kind) of every loss on the board: KiPI's
+    ``heat_sources`` (cosim.py:245-259) with Component heat on, in its order, the loads left out
+    unless ``ts.component_heat`` (``load_heat``): the copper and via barrels, the links' I²R at
+    their pads, each regulator's conversion loss (at its output pins, KiPI's ``_vrm_heat``, or
+    over its part's pads, :func:`_part_pads_heat`), then the loads' power at their pins."""
     heat = _Heat(snap)
-    _copper_heat(heat, tree)
-    _part_pads_heat(heat, tree, snap, setup, shares or {})
-    if ts.load_power:
+    _copper_heat(heat, tree, True)                         # links always
+    if regulator_heat == "output_pads":
+        _vrm_heat(heat, tree, snap, setup)                 # KiPI's own placement
+    else:
+        _part_pads_heat(heat, tree, snap, setup, shares or {})
+    if ts.component_heat:
         for watts, pads in load_powers(tree, snap, setup).values():
             heat.add_pads("loads", pads, watts)
     xy, w, layers = heat.arrays()
@@ -177,10 +252,11 @@ class _Run:
 
 def _electrothermal(snap, setup, ts: ThermalSettings, progress, regulator_heat: str,
                     shares: Optional[Dict[str, float]] = None) -> _Run:
-    """KiPI's ``solve_electrothermal`` loop (cosim.py:232-280), copied: the same model, tree
-    solve, heat and temperature solve, in the same order. It differs only in the regulator
-    heat (``part_pads``), in keeping iteration 1's load drops, and in leaving the settling
-    warning to the caller."""
+    """KiPI's ``solve_electrothermal`` loop (cosim.py:262-312), copied: the same model, tree
+    solve, heat and temperature solve, in the same order. It differs only in the heat
+    (:func:`_heat`: the links and regulators whatever ``load_heat``, the regulator heat of
+    ``part_pads``), in keeping iteration 1's load drops, and in leaving the settling warning to
+    the caller."""
     with progress.timed("Building the board thermal model"), superlu_order.thermal_model():
         model = BoardThermalModel(snap, ts, progress, setup.settings.conductor_by_layer,
                                   setup.settings.via_rules)
@@ -207,7 +283,7 @@ def _electrothermal(snap, setup, ts: ThermalSettings, progress, regulator_heat: 
         heat = model.empty_heat()
         model.deposit(heat, xy, w, layers)
         heat_total = float(w.sum())
-        if ts.load_power:
+        if ts.component_heat:
             loads_w = {k: v[0] for k, v in load_powers(tree, snap, setup).items()}
             progress.info(f"  loads: {sum(max(v, 0.0) for v in loads_w.values()) * 1e3:.1f} mW "
                           f"({len(loads_w)} load(s))")
@@ -223,7 +299,9 @@ def _electrothermal(snap, setup, ts: ThermalSettings, progress, regulator_heat: 
                       f"max change {dt:.3f} °C")
     tree.thermal = ThermalResult(ts, model.x, model.y, temps, history, heat_w=heat_total,
                                  heat_by_kind=by_kind, dielectrics=model.dielectrics,
-                                 load_heat_w=loads_w, layers=model.layers, edge_w=edge_w)
+                                 load_heat_w=loads_w, layers=model.layers, edge_w=edge_w,
+                                 vrm_loss_w=sum(v.p_loss or 0.0 for v in tree.vrms),
+                                 link_loss_w=_link_loss(tree))
     return _Run(tree, first)
 
 
@@ -234,6 +312,10 @@ def solve_thermal_tree(board: Board, project: Project, setup, thickness: Dict[st
     checked the grounds and built the setup on the what-if board)."""
     options = project.thermal
     check_heat_shares(setup, options)                 # before the solve: a typo fails at once
+    problem = heat_seam_problem()
+    if problem:
+        raise EngineError(f"Board temperature: the heat is built from KiPI's own functions, and here "
+                          f"it cannot be: {problem}")
     peak0 = peak_rss_bytes()
     t0 = time.perf_counter()
     try:
@@ -258,7 +340,10 @@ def solve_thermal_tree(board: Board, project: Project, setup, thickness: Dict[st
 def solve_kipi_reference(board: Board, project: Project) -> TreeResult:
     """The same solve through KiPI's own ``solve_electrothermal``, converted as
     :func:`solve_thermal_tree` converts ours: the drift test compares the two (KiPI's
-    regulator-heat placement only; no ambient baseline, which KiPI does not keep)."""
+    regulator-heat placement only; no ambient baseline, which KiPI does not keep). KiPI's
+    Component heat is ``load_heat``; with it off KiPI leaves the links' and regulators' losses
+    out of the heat, which Coppernicus puts in: such a solve is refused (EngineError) as no
+    reference."""
     if project.thermal.regulator_heat != "output_pads":
         raise EngineError("KiPI places the regulator heat at the output pads only")
     check_grounds(project)
@@ -269,6 +354,10 @@ def solve_kipi_reference(board: Board, project: Project) -> TreeResult:
     with superlu_order.kipi_path():
         kt = solve_electrothermal(board.snapshot, setup, thermal_settings(project.thermal),
                                   _ThermalProgress(None, lambda: False))
+    if not project.thermal.load_heat and (kt.thermal.vrm_loss_w or kt.thermal.link_loss_w):
+        raise EngineError(f"KiPI leaves the regulators' ({kt.thermal.vrm_loss_w:.3g} W) and links' "
+                          f"({kt.thermal.link_loss_w:.3g} W) losses out of the heat with load_heat off "
+                          "(its Component heat): no reference for Coppernicus, which puts them in")
     return _finish(board, project, setup, thickness, kt, {}, 0.0)
 
 
@@ -299,7 +388,7 @@ class _PadIndex:
 
 
 def _settled(history: List[dict], ambient_c: float) -> Optional[bool]:
-    """KiPI's rule (cosim.py:276): settled when the last iteration changed no cell by more
+    """KiPI's rule (cosim.py:308): settled when the last iteration changed no cell by more
     than SETTLE_SHARE of the peak rise; None after a single iteration."""
     if len(history) < 2:
         return None
@@ -469,7 +558,7 @@ def _finish(board: Board, project: Project, setup, thickness: Dict[str, float], 
             f"Board temperature may not have settled: the last iteration still changed it by "
             f"{last['dt_max']:.2f} °C, more than {SETTLE_SHARE * 100:g} % of the "
             f"{last['t_max'] - ambient:.3g} °C peak rise; run more iterations.")
-        out.warnings.append(temp.warnings[-1])        # the tree's too, as KiPI warns (cosim.py:276-279)
+        out.warnings.append(temp.warnings[-1])        # the tree's too, as KiPI warns (cosim.py:308-311)
     out.thermal = temp
     apply_thermal_limits(out, options)
     return out
@@ -500,7 +589,7 @@ class ThermalSize:
 
 
 def thermal_size(board: Board, options: ThermalOptions) -> ThermalSize:
-    """The grid KiPI's ``BoardThermalModel`` will build (kipi/dc/thermal/model.py:179-188, the
+    """The grid KiPI's ``BoardThermalModel`` will build (kipi/dc/thermal/model.py:194-203, the
     board shape of ``board_geometry``), without building it."""
     geom = board_geometry(board.snapshot)
     minx, miny, maxx, maxy = geom.bounds

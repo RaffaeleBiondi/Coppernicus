@@ -67,7 +67,7 @@ coppernicus.engine.meshing
   - the packaged app is unchanged. Its programs (`Coppernicus`, `coppernicus-cli`) are not a Python, so KiPI's `can_spawn()` builds no pool and the hook is never pickled.
 
   A `register()`-ed backend, a `stats` list or unpicklable options still switch the pool off (`KIPI_SERIAL=1`). Upstream, a `mesh_polygon` backend argument or entry point in KiPI would replace the hook.
-- **KiPI version**: `install()` refuses any KiPI but 1.0.1, and any KiPI whose hooked functions have other signatures (`registry.seam_problem()`).
+- **KiPI version**: `install()` refuses any KiPI but the one it was written for (`engine/kipi_version.py`, 1.0.2), and any KiPI whose hooked functions have other signatures (`registry.seam_problem()`).
 - **`kipi/core/mesh/mesher.py` imports `triangle` at load.** A Triangle-free install must put a stand-in module in `sys.modules["triangle"]` before anything imports KiPI. This happens in the same early bootstrap step where `bootstrap_triangle.activate()` runs today.
 
 ## 2. Choosing the mesher

@@ -77,6 +77,7 @@ from coppernicus.app.panels import (
 from coppernicus.app.units import UNIT_TIP, Unit, UnitValidator
 from coppernicus.app.verdict import VerdictHeader, noise_cards
 from coppernicus.app.worker import add_fallback
+from coppernicus.coupled_noise import NO_MARGIN_WORDS
 from coppernicus.engine.meshing import session as meshing
 from coppernicus.engine.pisetup import terminal_names  # engine names; fsw_default mirrors the engine
 from coppernicus.impedance import hz_text
@@ -365,7 +366,7 @@ _OHM = Unit("Ω", None)        # an SI prefix for each value: 33 Ω, 1 MΩ
 _VICTIM_UNITS = {"logic_v": Unit("V"), "noise_margin_v": Unit("V", -3), "driver_ohm": _OHM,
                  "receiver_ohm": _OHM, "receiver_pf": Unit("F", -12, stored=-12), "termination_ohm": _OHM,
                  "driver_low_ohm": _OHM}
-# A custom victim's terminations start at KiPI's cmos preset (kipi/noise/model.py:153-173; a
+# A custom victim's terminations start at KiPI's cmos preset (kipi/noise/model.py:171-192; a
 # test checks them): the user enters the line's own.
 CUSTOM_START = {"driver_ohm": 33.0, "receiver_ohm": 1e6, "receiver_pf": 3.0}
 PRESET_CHOICES = (("", "choose…"), *((p, p) for p in VICTIM_PRESETS), (CUSTOM_PRESET, "custom"))
@@ -500,7 +501,7 @@ OPTION_FIELDS: Dict[str, Tuple[str, Unit, bool]] = {
     "segment_mm": ("Victim cut every (mm)", Unit("mm"), False),
     "window_mm": ("Copper within (mm)", Unit("mm"), False)}
 # The quick preset (Coppernicus's choice, as the Impedance tab's): the board model solved at
-# this many frequencies per decade instead of KiPI's 10 (kipi/noise/model.py:264). Applied only
+# this many frequencies per decade instead of KiPI's 10 (kipi/noise/model.py:291). Applied only
 # when pressed; the result's assumptions say how many were used.
 QUICK_FIELD_PER_DECADE = 5
 KIPI_FIELD_PER_DECADE = NoiseOptions().field_per_decade
@@ -638,7 +639,8 @@ def victim_rows(r, stale: bool = False) -> List[Tuple[str, ...]]:
         else:
             why = "no noise margin set: ranked, not judged"
         ends = f"{v.driver} → {v.receiver} ({'entered' if v.ends_entered else 'guessed by KiPI'})"
-        rows.append((v.name, v.net, _volts(v.peak_v), _volts(v.margin_v),
+        margin = NO_MARGIN_WORDS if v.margin_v is not None and v.margin_v <= 0 else _volts(v.margin_v)
+        rows.append((v.name, v.net, _volts(v.peak_v), margin,
                      f"{100 * v.ratio:.3g}" if v.ratio is not None else "-",
                      _verdict_word(v) + (STALE_MARK if stale else ""),
                      v.dominant or "-", *(_volts(v.peak_by_v[k]) if k in v.peak_by_v else "-"

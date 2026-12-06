@@ -25,7 +25,7 @@ from kipi.dc.solver import (
 from kipi.dc.solver.setup import REF_TEMP_C, RHO_CU_OHM_MM
 from kipi.dc.solver.via_barrel import ViaRule, default_via_rules
 
-from coppernicus.engine.board import Board, EngineError, NetTie
+from coppernicus.engine.board import Board, EngineError, NetTie, with_board_warnings
 from coppernicus.power_tree import EstimateError, estimate_note, estimated_draws
 from coppernicus.problems import density_default_note, density_mesh_note
 from coppernicus.project import SOURCE_PIN_REFS, Project, Rail, Settings, pins_text
@@ -320,9 +320,9 @@ def _convert(board: Board, rail: Rail, nets: List[str], result, src_names, load_
                               [tuple(board.pad(pid).position) for pid in t.pad_ids])
 
     sm = fields.summary
-    warnings = list(sol.warnings) + [
+    warnings = with_board_warnings(board, list(sol.warnings) + [
         f"Load {name}: pins with no copper path to a source draw nothing: {', '.join(pads)}"
-        for name, pads in sol.dead_pads.items()]
+        for name, pads in sol.dead_pads.items()])
     out = RailResult(
         net=rail.net, nets=list(nets), v_ref=float(fields.v_ref), layers=layers,
         sources=[terminal(n, "source") for n in src_names],

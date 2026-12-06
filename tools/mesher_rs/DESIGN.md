@@ -222,7 +222,7 @@ There are two passes, as in KiPI.
 The owner decided on a mesher selector: Triangle and coppermesh are swappable backends of one
 seam, `coppernicus.engine.meshing`. Nothing is installed unless a mesher is selected; Triangle
 stays the default.
-- `pipeline.py` keeps KiPI v1.0.1's pre-processing and fallbacks for every backend:
+- `pipeline.py` keeps KiPI's pre-processing (v1.0.1, unchanged in v1.0.2) and fallbacks for every backend:
   - clipping, the 1 nm snap, the guard, hole seeds;
   - the Steiner caps, the retry without pad outlines, the carve retry;
   - MeshError for copper that yields no triangle and for zero-area triangles.

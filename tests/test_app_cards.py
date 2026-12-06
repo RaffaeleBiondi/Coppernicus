@@ -45,6 +45,27 @@ def test_the_noise_cards_judge_only_the_victims():
     assert "never judged" in cards[1].detail and "never judged" in cards[3].detail
 
 
+def test_the_worst_victim_card_keeps_its_order_and_puts_a_line_past_its_threshold_first():
+    """The largest share of its margin first, judged or not, as before 0.5.3 (a not-judged line
+    at 300 % over a failed one at 120 %). A line with no margin left has no ratio: it ranks
+    above every share (it would have ranked last), a failed one before a not-judged one."""
+    def v(name, ratio, passed, margin_v=0.5, peak_v=0.6):
+        return SimpleNamespace(name=name, ratio=ratio, peak_v=peak_v, margin_v=margin_v, passed=passed)
+
+    def worst(*victims):
+        card = noise_cards(SimpleNamespace(victims=list(victims), ripple=[], hot_loops=[], emi=None))[0]
+        return card.value.split()[0], card.state, card.detail
+    stand_ins, failed = v("STAND_INS", 3.0, None), v("FAILED", 1.2, False)
+    assert worst(failed, stand_ins) == ("STAND_INS", "", "300 % of its 500 mV margin")
+    assert worst(v("PASSED", 0.05, True), v("UNSET", None, None, margin_v=None))[0] == "PASSED"
+    gone = v("GONE", None, False, margin_v=-0.0334, peak_v=0.01)
+    preset = v("PRESET", None, None, margin_v=-0.0334, peak_v=0.02)
+    assert worst(stand_ins, failed, gone) == ("GONE", "fail",
+                                             "no margin left: a held state is already past its threshold")
+    assert worst(preset, gone, stand_ins)[0] == "GONE"            # on a tie, the failed one
+    assert worst(preset, stand_ins)[:2] == ("PRESET", "")
+
+
 def test_a_stale_badge_keeps_its_verdict_and_carries_the_mark():
     assert badge("fail", stale=True) == ("fail", "FAIL", True)
     assert badge("fail") == ("fail", "FAIL") and badge(None, stale=True) == ("ns", "not solved")

@@ -164,7 +164,9 @@ and the warnings. Like the other pages, everything is inside the file.
 [ripple and coupled noise](noise.md) (default `<out>/<project>_noise_report.html`): the
 verdict, and for each aggressor its operating point and hot loops, the waveforms plot, the H
 and E field maps above the board, the ripple table (marked never judged), the victims table
-(peak, what dominates, margin, % of the margin, verdict and its reason), the stand-ins, the
+(peak, what dominates, margin, % of the margin, verdict and its reason; a line already past
+its threshold reads "none left: past its threshold" as its margin, and a dash as its %), the
+stand-ins, the
 radiated estimate (for scale, never judged), the assumptions and the warnings. Everything is
 inside the file. In CI, the Action's `noise` input writes it with the other results when `html`
 is on.

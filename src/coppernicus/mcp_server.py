@@ -582,7 +582,8 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
 
     @mcp.tool(annotations=READ_ONLY)
     def open_board(path: Annotated[str, Field(description="Absolute path to a .kicad_pcb (or ODB++, "
-                                                          "HyperLynx, KiPI snapshot) file.")]
+                                                          "HyperLynx, EasyEDA Pro .epro2 (experimental), "
+                                                          "KiPI snapshot) file.")]
                    ) -> dict[str, Any]:
         """Open a board read-only. Returns board_id, copper layers with thickness, counts,
         outline bounding box and import warnings. Reopening an unchanged file returns the
@@ -835,7 +836,10 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
         stand_ins, assumptions, warnings, csv_file and png_files). The verdict comes only from
         the noise margins the user set (noise_margin_v, a preset's own, or the JESD8 levels of
         an entered logic_v); a KiPI default standing in for a value (stand_ins) makes a victim
-        not judged, never a pass. The ripple and the radiated estimate are never judged. Heavy
+        not judged, never a pass. A line already past its threshold when idle has no margin
+        left (margin_mv negative, ratio null): with the terminations entered (custom) it fails
+        whatever the stand-ins; on a preset it is not judged, with the reason. The ripple and
+        the radiated estimate are never judged. Heavy
         (minutes and GBs on a large board): each aggressor is sized first, in `estimate`
         (harmonics, board model mesh, ports, field solves, unknowns, memory against this
         machine's); over this machine's memory nothing is solved and the call is refused

@@ -1,3 +1,3 @@
 """Coppernicus: standalone DC power-integrity analyzer for KiCad PCBs."""
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"

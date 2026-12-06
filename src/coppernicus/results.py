@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 # The resolution of the input: KiPI nodes the board geometry on a 1 nm grid before meshing
-# (NODING_GRID_MM = 1e-6 mm, kipi/core/mesh/mesher.py:83 in KiPI 1.0.1). A mesh triangle
+# (NODING_GRID_MM = 1e-6 mm, kipi/core/mesh/mesher.py:83 in KiPI 1.0.2). A mesh triangle
 # with an edge shorter than that is a degenerate triangle: Steiner points the mesher added
 # below the input's resolution. Its |J| is set by the last bits of the node voltages, so
 # every reported maximum or peak |J| leaves it out (docs/technical.md#current-density-default).

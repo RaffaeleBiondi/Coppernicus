@@ -132,6 +132,20 @@ def test_the_bundles_hold_the_si_example_and_its_synthetic_ibis_files():
     assert "Copy-Item -Recurse examples dist\\Coppernicus\\examples" in windows
 
 
+def test_the_frozen_app_reads_kipis_easyeda_pro_sample():
+    """EasyEDA Pro (experimental from 0.5.3): the frozen app lists the nets of KiPI's sample
+    (tests/boards/kipi_features.epro2) on both systems, its experimental note first."""
+    doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert (ROOT / "tests" / "boards" / "kipi_features.epro2").is_file()
+    for job in (doc["jobs"]["macos"], doc["jobs"]["windows"]):
+        runs = [str(s.get("run", "")) for s in job["steps"]]
+        [run] = [r for r in runs if "kipi_features.epro2" in r]
+        assert " nets " in run and "--json" in run and "GND" in run and "VOUT" in run
+        assert "projects are experimental" in run
+    names = [s.get("name", "") for s in doc["jobs"]["macos"]["steps"]]
+    assert names.index(next(n for n in names if "EasyEDA Pro" in n)) < len(names) - 1   # before the upload
+
+
 def test_the_build_scripts_keep_triangle_out():
     for script in ("build_macos.sh", "build_windows.ps1"):
         text = (ROOT / "packaging" / script).read_text(encoding="utf-8")

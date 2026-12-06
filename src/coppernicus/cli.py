@@ -327,12 +327,14 @@ def _cmd_solve(args) -> int:
         html_path = Path(args.html) if args.html else out_dir / f"{stem}_report.html"
     session = Session(out_dir=out_dir, max_results=1)        # one rail's arrays at a time
     report = {}
+    said: list = []                     # the board's warnings, printed once at the top
 
     def on_board(info, n_rails, n_layers):
         if not quiet:
             print(f"Board: {info['name']} ({len(info['layers'])} copper layers)")
             for w in info["warnings"]:
                 print(f"  board warning: {w}")
+            said.extend(info["warnings"])
         if html_path is not None:
             from coppernicus.report import ReportBuilder
             report["builder"] = ReportBuilder(
@@ -343,7 +345,7 @@ def _cmd_solve(args) -> int:
     def on_rail(rid, summary):
         res, problems = session.rail_result(rid), session.rail_problems(rid)
         if not quiet:
-            _print_rail(res, problems)
+            _print_rail(res, problems, skip=said)
             for u in summary.get("not_judged", []):
                 print(f"  NOT JUDGED {u['item']} ({u['limit']}): {u['reason']}")
             for m in summary.get("maps", []):
@@ -645,8 +647,8 @@ def _cmd_ac(args) -> int:
     if quiet:
         _print_json(doc)
     else:
-        print(f"Board: {board.name}")
-        print("\n".join(ac_text(doc)))
+        print(f"Board: {board.name}")             # its warnings once, then each rail's own
+        print("\n".join(ac_text(doc, board.warnings_at(project.settings.copper_thickness_mm))))
         print(f"Summary: {summary_path}")
         if "report_file" in doc:
             print(f"Report: {doc['report_file']}")
@@ -742,8 +744,8 @@ def _cmd_noise(args) -> int:
     if quiet:
         _print_json(doc)
     else:
-        print(f"Board: {board.name}")
-        print("\n".join(noise_text(doc)))
+        print(f"Board: {board.name}")             # its warnings once, then each aggressor's own
+        print("\n".join(noise_text(doc, board.warnings_at(project.settings.copper_thickness_mm))))
         print(f"Summary: {summary_path}")
         if "report_file" in doc:
             print(f"Report: {doc['report_file']}")
@@ -840,7 +842,9 @@ def _cmd_tolerance(args) -> int:
     return _exit_for(doc)
 
 
-def _print_rail(res, problems):
+def _print_rail(res, problems, skip=()):
+    """One rail's text; the warnings in ``skip`` (the board's, printed once at the top) are
+    left out."""
     from coppernicus.problems import ATTENTION, FAIL, max_drop_text
     others = [n for n in res.nets if n != res.net]
     nets = f" (with {', '.join(others)} via net ties)" if others else ""
@@ -868,7 +872,8 @@ def _print_rail(res, problems):
     for a in res.assumptions:
         print(f"  assumption: {a}")
     for w in res.warnings:
-        print(f"  warning: {w}")
+        if w not in skip:
+            print(f"  warning: {w}")
 
 
 def _cmd_si_usage(args) -> int:
