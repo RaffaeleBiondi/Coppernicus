@@ -118,30 +118,35 @@ def _test_job():
 
 
 def test_every_test_file_is_in_exactly_one_shard():
-    """tools/ci_shards.py: the shards' union is every tests/test_*.py, each file once; a new file (not
-    in the duration table) is assigned too, at the default weight, never left out; the same files give
-    the same shards (deterministic)."""
+    """tools/ci_shards.py: the shards' union is every test_*.py under tests/, the subfolders' too (they
+    once ran in every shard), each file once; a new file (not in the duration table) is assigned too,
+    at the default weight, never left out, in a subfolder as well; the same files give the same shards
+    (deterministic)."""
+    root = Path(conftest.TESTS)
     files = CS.test_files()
-    on_disk = sorted(f"tests/{p.name}" for p in Path(conftest.TESTS).glob("test_*.py"))
+    on_disk = sorted(p.relative_to(root.parent).as_posix() for p in root.rglob("test_*.py")
+                     if "__pycache__" not in p.parts)
     assert files == on_disk and len(files) > 100
+    assert any(f.startswith("tests/si_xcheck/") for f in files)
     split = CS.shards(files)
     assigned = [f for s in split for f in s]
     assert len(split) == CS.SHARD_COUNT and all(split)
     assert sorted(assigned) == files                                  # each once, none left out
-    new = "tests/test_zz_a_file_written_later.py"
-    grown = CS.shards(files + [new])
-    assert sum(s.count(new) for s in grown) == 1 and CS.weight(new) == CS.DEFAULT_S
-    assert sorted(f for s in grown for f in s) == sorted(files + [new])
+    for new in ("tests/test_zz_a_file_written_later.py", "tests/zz_folder/test_zz_later.py"):
+        grown = CS.shards(files + [new])
+        assert sum(s.count(new) for s in grown) == 1 and CS.weight(new) == CS.DEFAULT_S
+        assert sorted(f for s in grown for f in s) == sorted(files + [new])
     assert CS.shards(list(reversed(files))) == split
     for name, (seconds, source) in CS.SECONDS.items():                # GC4: each weight's source
-        assert seconds > 0 and source in ("w", "u", "l"), name
+        assert seconds >= CS.FLOOR_S and source in ("u", "m", "w"), name
 
 
 def test_each_shard_is_estimated_well_inside_the_job_limit():
-    """The shards balance the measured durations: each shard's estimated pytest time on Windows (the
-    slowest leg) is at most 25 minutes, leaving the 40-minute job room for its set-up (about 5 min:
-    install, the maturin build) and for the estimate's spread (per file the Windows/ubuntu ratio ran up
-    to about 2.4 against the 1.34 used)."""
+    """The shards balance the measured durations: each shard's estimated pytest time on the slowest leg
+    (each file weighs the most of its three legs' times) is at most 25 minutes, leaving the 40-minute
+    job room for its set-up (install, the maturin build: up to about 1.5 min in the run measured) and
+    for the estimate's spread (a progress line's time is shared out over its tests, so a file's figure
+    is rough)."""
     for k, names in enumerate(CS.shards(CS.test_files()), 1):
         assert sum(CS.weight(f) for f in names) <= 25 * 60, k
 
@@ -167,8 +172,9 @@ def test_the_workflow_runs_every_shard_of_every_leg():
 @pytest.mark.parametrize("k", range(1, CS.SHARD_COUNT + 1))
 def test_the_session_collects_only_its_shard(k, monkeypatch):
     """tests/conftest.py: with COPPERNICUS_TEST_SHARD="K/N" a test file of another shard is ignored and
-    one of this shard is left to pytest (None, never False: --ignore still applies to it); a file that
-    is not a test file, or a run without the variable, is never touched."""
+    one of this shard is left to pytest (None, never False: --ignore still applies to it), in tests/ and
+    in its subfolders alike; a folder, a file that is not a test file (a subfolder's conftest.py or
+    helper module), a file outside tests/, or a run without the variable, is never touched."""
     monkeypatch.setattr(conftest, "_SHARD_FILES", None)
     monkeypatch.setenv(CS.ENV, f"{k}/{CS.SHARD_COUNT}")
     root = Path(conftest.TESTS)
@@ -176,8 +182,10 @@ def test_the_session_collects_only_its_shard(k, monkeypatch):
     assert kept == set(CS.shard(k))
     ignored = {f for f in CS.test_files() if conftest.pytest_ignore_collect(root.parent / f, None)}
     assert ignored == set(CS.test_files()) - kept
-    assert conftest.pytest_ignore_collect(root / "data", None) is None
-    assert conftest.pytest_ignore_collect(root / "si_refs" / "ibis_truth.py", None) is None
+    for other in (root / "data", root / "si_refs" / "ibis_truth.py", root / "si_xcheck",
+                  root / "si_xcheck" / "xcheck_rows.py", root / "si_xcheck" / "conftest.py",
+                  root.parent / "tools" / "test_not_a_test_file.py"):
+        assert conftest.pytest_ignore_collect(other, None) is None, other
     monkeypatch.setattr(conftest, "_SHARD_FILES", None)
     monkeypatch.delenv(CS.ENV)
     assert all(conftest.pytest_ignore_collect(root.parent / f, None) is None for f in CS.test_files())

@@ -30,19 +30,27 @@ def ci_shards():
 
 def pytest_ignore_collect(collection_path, config):
     """With COPPERNICUS_TEST_SHARD="K/N" (the CI's matrix), collect only shard K's test files
-    (tools/ci_shards.py: every tests/test_*.py in exactly one shard). None, never False, for a file
-    kept: pytest's own --ignore still applies to it. Without the variable, every file."""
+    (tools/ci_shards.py: every test_*.py under tests/, subfolders included, in exactly one shard).
+    None, never False, for a file kept: pytest's own --ignore still applies to it. A folder, a file
+    that is not a test file (a subfolder's conftest.py or helper module) and anything outside tests/
+    are never touched, so a subfolder's fixtures load in every shard. Without the variable, every
+    file."""
     global _SHARD_FILES
     value = os.environ.get("COPPERNICUS_TEST_SHARD")
     path = Path(collection_path)
-    if not value or path.parent.resolve() != TESTS or not (path.name.startswith("test_")
-                                                            and path.suffix == ".py"):
+    if not value or not (path.name.startswith("test_") and path.suffix == ".py"):
+        return None
+    try:
+        name = path.resolve().relative_to(TESTS.parent).as_posix()
+    except ValueError:                      # not in this repository
+        return None
+    if not name.startswith("tests/"):
         return None
     if _SHARD_FILES is None:
         cs = ci_shards()
         k, n = cs.parse(value)
         _SHARD_FILES = frozenset(cs.shards(cs.test_files(TESTS.parent), n)[k - 1])
-    return True if f"tests/{path.name}" not in _SHARD_FILES else None
+    return True if name not in _SHARD_FILES else None
 
 
 @pytest.fixture(scope="session")

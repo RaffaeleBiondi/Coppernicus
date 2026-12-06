@@ -23,22 +23,23 @@ env:
   COPPERNICUS_REQUIRE_RUST: "1"
 
 jobs:
-  # The suite no longer fits one 40-minute job (about 43 min on ubuntu, over an hour on Windows): each
-  # leg runs in SHARD_COUNT shards. tools/ci_shards.py puts every tests/test_*.py in exactly one shard,
-  # balanced by measured durations (a new file is assigned too: tests/test_workflows.py checks it);
-  # tests/conftest.py collects only this shard's files from COPPERNICUS_TEST_SHARD. The checks that
-  # are not pytest (cargo, lint) run in shard 1 only.
+  # The suite no longer fits one 40-minute job (about 105 min of tests on ubuntu, about 90 on macOS and
+  # on Windows): each leg runs in SHARD_COUNT shards. tools/ci_shards.py puts every test file under
+  # tests/ (tests/**/test_*.py, the subfolders' too) in exactly one shard, balanced by measured
+  # durations (a new file is assigned too: tests/test_workflows.py checks it); tests/conftest.py
+  # collects only this shard's files from COPPERNICUS_TEST_SHARD. The checks that are not pytest
+  # (cargo, lint) run in shard 1 only.
   test:
-    name: pytest (${{ matrix.os }}, shard ${{ matrix.shard }}/4)
+    name: pytest (${{ matrix.os }}, shard ${{ matrix.shard }}/5)
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
-      COPPERNICUS_TEST_SHARD: "${{ matrix.shard }}/4"
+      COPPERNICUS_TEST_SHARD: "${{ matrix.shard }}/5"
     steps:
       - uses: actions/checkout@v7
       - name: System libraries for Qt and VTK
