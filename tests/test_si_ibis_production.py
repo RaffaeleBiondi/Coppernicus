@@ -306,6 +306,21 @@ def test_default_corners_pair_c_comp_and_package_by_magnitude(solved):
     assert "by magnitude" in words and "C_comp" in words
 
 
+def test_the_solve_labels_each_corners_own_element_notes(solved):
+    """FX-I ruling 3: the solve document keeps every corner's element notes, each once, labelled with the
+    corner(s) whose run it describes ("min corner: ..."), as the export labels its own corner's; a note
+    every corner shares stays unlabelled. Exact: the C_comp values are the file's 3-4 digit columns."""
+    _, doc = solved
+    for c in it.CORNERS:
+        mine = [a for a in doc["assumptions"] if "(ibis_" in a and f"c_comp {TRUTH.c_comp_f(c):g} F" in a]
+        assert len(mine) == 2 and all(a.startswith(f"{c} corner: ") for a in mine), (c, mine)   # driver, rx
+    c_notes = [a for a in doc["assumptions"] if "(ibis_" in a and "c_comp " in a]
+    assert len(c_notes) == 2 * len(it.CORNERS)
+    assert len(doc["assumptions"]) == len(set(doc["assumptions"]))
+    plain = {a for a in doc["assumptions"] if not any(a.startswith(f"{c} ") for c in it.CORNERS)}
+    assert any("by magnitude" in a for a in plain)                 # shared by every corner: unlabelled
+
+
 def test_t_r_swing_and_rule_d_per_corner(solved):
     """Per corner: t_r = the file's [Ramp] shorter 20-80 % time / 0.6 (extract.ramp_time_0_100_s), the
     swing the corner's [Voltage Range] (the truth's Vcc); rule D: the step accepted once on the corner
