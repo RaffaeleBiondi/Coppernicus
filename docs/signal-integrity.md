@@ -161,10 +161,10 @@ A worker's peak memory is read with `resource` on macOS and Linux, and on Window
 working set through psapi (`GetProcessMemoryInfo`); where it cannot be read, no group is ever
 weighed, so every job runs alone.
 
-**The estimate**, printed before anything is solved and kept in each channel's `estimate`: the
-legs, the distinct cuts at the default window, those cached and those to solve (`distinct_cuts`,
-`cached_cuts`, `cuts_to_solve`), the relevance distance's cuts
-([below](#the-relevance-distance-and-the-section-merge); `relevance_cut_count`,
+**The estimate**, printed before anything is solved and kept in each channel's `estimate` (in
+`si solve`, under the channel's `extraction`): the legs, the distinct cuts at the default window,
+those cached and those to solve (`distinct_cuts`, `cached_cuts`, `cuts_to_solve`), the relevance
+distance's cuts ([below](#the-relevance-distance-and-the-section-merge); `relevance_cut_count`,
 `relevance_to_solve_count`) and, in `si extract`, which runs the material ranges, their 2h solves:
 each cut that carries a cited dielectric or mask default, at both ends of its range and at its
 nominal (`ranged_defaults_count`, `range_solves_count`, `range_cached_count`).
@@ -414,17 +414,17 @@ Each cut's line values, and the estimate judged against the target, are the line
 (`LineExtrapolation` in `engine/si/xsection_accuracy.py`). Its self capacitance C[0,0] (the other
 conductors at 0 V) and its vacuum capacitance with the other conductors carrying no charge,
 1/(C0⁻¹)[0,0], are each extrapolated with their own measured order, so a neighbour's slower mesh
-convergence no longer sets the order applied to the line. The section's Z, delay, C and L per
-metre follow from these two, and its εeff from C[0,0] over C0[0,0], the latter extrapolated with
-its own order too; the box and reliability rules are those of the matrices. On a cut
-with one conductor the numbers are the matrices' own. The estimate over the whole matrices (one
-order for all their elements) is kept in the document as information: it is never judged, and it
-never makes a section "not within the target". The warnings are the line's own too (each begins
-"line"); the matrices' estimate is one warning marked as information, and each section's document
-gives it with the matrices' own C and L (`matrix_estimate_pct`, `matrix_estimate_reliable`,
-`matrix_c_f_per_m`, `matrix_l_h_per_m`), while its `c_f_per_m` and `l_h_per_m` are the line's
-(delay / Z and delay × Z). Results cached by an earlier extractor are solved again
-(`si-extract-6`: the extractor's version is in every cache key).
+convergence no longer sets the order applied to the line. The section's Z, delay, C and L per metre
+follow from these two, and its εeff from C[0,0] over C0[0,0], the latter extrapolated with its own
+order too; the box and reliability rules are those of the matrices. On a cut with one conductor the
+numbers are the matrices' own. The estimate over the whole matrices (one order for all their
+elements) is kept in the document as information: it is never judged, and it never makes a section
+"not within the target". The estimate's warnings are the line's own too (they begin "line"); the
+matrices' estimate is one warning marked as information, and each section's document gives it with
+the matrices' own C and L (`matrix_estimate_pct`, `matrix_estimate_reliable`, `matrix_c_f_per_m`,
+`matrix_l_h_per_m`), while its `c_f_per_m` and `l_h_per_m` are the line's (delay / Z and delay × Z).
+Results cached by an earlier extractor are solved again (`si-extract-6`: the extractor's version is
+in every cache key).
 
 ### The relevance distance and the section merge
 
