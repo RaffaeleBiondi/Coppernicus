@@ -190,8 +190,9 @@ from coppernicus.engine.solve import Cancelled
 #: ``matrix_estimate_reliable``, and a cut the mesher refuses is solved once more on the 1 nm grid; new
 #: entry kinds "d_rel" and "2h". si-extract-5 (fix wave FX-E): a line-scoped cut's warnings are the line's
 #: own (the matrices' estimate said as information), its assumptions state the line-scoped rule, the weak-
-#: reference wording, a quick cut keeps its 4h solve's warnings.
-EXTRACTOR_VERSION = "si-extract-5"
+#: reference wording, a quick cut keeps its 4h solve's warnings. si-extract-6 (FX-E, Step F review S1): the
+#: stored assumptions carry the validated estimate factor of the line-scoped rerun (0.626, was 0.648).
+EXTRACTOR_VERSION = "si-extract-6"
 #: The near-end coupling below which copper beyond the window is negligible (spec A9).
 DEFAULT_KB_LIMIT = 1e-3
 #: The window grows by doubling up to this factor × its default (the cap: no wider window is walked).
