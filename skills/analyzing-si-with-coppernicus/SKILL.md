@@ -82,6 +82,12 @@ entry), 2 an error; precedence 2, 1, 3, 0. See [Signal integrity](../../docs/sig
 - Accuracy is reported, never a fail: each section's extraction error, each corner's
   `timestep_err_v`, the unmodelled-loss warning (the transient keeps only the DC resistance, so
   results are optimistic when it fires). Report them with the numbers.
+- **Quick level** (`quick: true` on `si_extract`, `si_solve`, `si_sweep`; opt-in): two coarse solves
+  per cut and a pessimistic estimate per section (about 5 to 6 times the real error), judged against
+  the project's `si.options.quick_error_pct` (default 5 %). Above it is a warning, never a fail.
+  Near a Z0 limit quick leaves more sections not judged: there, run without `quick` (the full level
+  is the reference). Say which mode ran (`extraction_mode`). Do not change `quick_error_pct` or
+  `merge_tolerance_pct` (the section merge's tolerance, default 0.1 %) unless the user asks.
 
 | Rationalization | Reality |
 |---|---|
@@ -106,8 +112,9 @@ entry), 2 an error; precedence 2, 1, 3, 0. See [Signal integrity](../../docs/sig
    settling, delay pad to pad, threshold crossings.
 4. **Verdict:** each judged item with its source; `not_judged` entries with their reasons; ranked
    values apart, not judged.
-5. **Accuracy and warnings:** the time step error, the unmodelled-loss estimate, the coupling-window
-   cap, reference changes or plane splits, closed-form models outside their range.
+5. **Accuracy and warnings:** the extraction mode (full or quick), the time step error, the
+   unmodelled-loss estimate, the coupling-window cap, the far hold, reference changes, plane splits
+   and slot crossings, closed-form models outside their range.
 6. **Paths** of the report, PNGs and netlist, for the user.
 
 ## Common mistakes

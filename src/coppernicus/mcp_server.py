@@ -79,7 +79,11 @@ the IBIS model's Vinh/Vinl and [Model Spec] limits, a JESD8 preset the user chos
 and limits the user set, each verdict citing its source: never invent a threshold or a limit, nor
 write one into the project the user did not give. not_judged is an answer, never a pass: report
 each item with its reason and what would judge it. Accuracy (the extraction error, timestep_err_v,
-the unmodelled-loss warning) is reported, never a fail.
+the unmodelled-loss warning) is reported, never a fail. si_extract, si_solve and si_sweep take quick
+(opt-in): two coarse solves per cut and a pessimistic estimate per section, judged against the
+project's si.options.quick_error_pct (default 5 %); a section above it is a warning only, and near a
+limit quick leaves more not judged: use the full level (the default) there. extraction_mode in each
+result says which ran. Change quick_error_pct or merge_tolerance_pct only when the user asks.
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in
 KiCad's frame (y down); layer names as in KiCad. Board files are only read.
 Verdicts (pass/fail) only against the limits the user gives; without limits results are

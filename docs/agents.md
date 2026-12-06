@@ -875,6 +875,14 @@ receivers' thresholds (the IBIS model's, a JESD8 preset the user chooses, or the
   its reason and what would judge it (thresholds, a longer window, a limit, a model to import).
 - **Accuracy** (each section's extraction error, each corner's `timestep_err_v`, the
   unmodelled-loss warning) is reported, never a fail.
+- **Quick level.** `si_extract`, `si_solve` and `si_sweep` take `quick` (opt-in): two coarse
+  solves per cut and a pessimistic estimate per section, judged against the project's
+  `si.options.quick_error_pct` (default 5 %, at most 10). A section above that target is a warning,
+  never a fail, and changes no exit code; near a Z0 limit a quick run leaves more sections not
+  judged. Use it to explore or compare variants, and the full level (the default) near a limit;
+  `extraction_mode` in every result says which ran. The section merge's tolerance is
+  `si.options.merge_tolerance_pct` (default 0.1 %); both options are explained in
+  [signal-integrity.md](signal-integrity.md#the-relevance-distance-and-the-section-merge).
 - **IBIS files.** Only from the user's IBIS library; a project names a file by name and sha256.
   No MCP tool changes the library folder (the user runs `coppernicus si ibis library --set`).
   Vendor IBIS files are often confidential: never quote their contents.
@@ -1163,11 +1171,11 @@ uv run coppernicus noise project.coppernicus.yml --out results --json [--aggress
 uv run coppernicus tolerance project.coppernicus.yml --out results --json [--skip-ac] [--skip-noise] \
   [--html [PATH]] [--no-board-fields]
 uv run coppernicus si propose board.kicad_pcb (--net NET | --driver REF.PIN) --json [--window-mm W]
-uv run coppernicus si extract project.coppernicus.yml --out results --json [--channel NAME]...
+uv run coppernicus si extract project.coppernicus.yml --out results --json [--channel NAME]... [--quick]
 uv run coppernicus si solve project.coppernicus.yml --out results --json [--channel NAME]... \
-  [--csv PATH] [--html [PATH]] [--confirm-large]
+  [--csv PATH] [--html [PATH]] [--confirm-large] [--quick]
 uv run coppernicus si sweep project.coppernicus.yml --out results --json [--channel NAME] [--kind KIND]... \
-  [--csv PATH] [--html [PATH]] [--confirm-large]
+  [--csv PATH] [--html [PATH]] [--confirm-large] [--quick]
 uv run coppernicus si export project.coppernicus.yml --spice channel.cir --json [--channel NAME] \
   [--corner C] [--confirm-large]
 uv run coppernicus si ibis import|list|library|inspect ... --json
