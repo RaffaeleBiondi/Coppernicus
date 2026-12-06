@@ -23,7 +23,9 @@ Triangle and its result says so in a warning; one that names `rust` stops with
   - holes, pad outlines, interior points;
   - collinear points, duplicates and near-duplicates;
   - the 0.01 mm stub, the 4° spike, the slit, wedges;
-  - determinism, the cap, the size field.
+  - determinism, the cap, the size field;
+  - a segment across a dense fan, recovered without cubic work (the SI cross-sections' shape).
+- `src/mesh.rs` unit tests: the bounded walks end a corrupted ring with a fault or an error.
 - The Python side is the "rust" backend of the engine's mesher seam,
   `src/coppernicus/engine/meshing/rust_backend.py` (`RustBackend`). The seam's pipeline keeps
   KiPI's pre-processing and fallbacks for every backend.

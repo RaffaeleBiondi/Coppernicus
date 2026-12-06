@@ -5,6 +5,9 @@
 //!     pts, tris = m.export()                                    # (N,2) float64, (M,3) int64
 //!     ok = m.refine_sized(h, min_angle, max_area, cap, rule)    # h: one per exported node
 //!     m.stats() -> dict; m.check() raises ValueError if an invariant is broken
+//!
+//! Errors are ValueError: a PSLG the constructor cannot triangulate (crossing segments, a
+//! segment recovery that does not converge), and a corrupted triangulation met by a walk.
 
 use crate::{Graded, Mesh, RefineParams, Rule, Status};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
@@ -31,6 +34,17 @@ fn points(a: &PyReadonlyArray2<'_, f64>, what: &str) -> PyResult<Vec<[f64; 2]>> 
 #[pyclass(unsendable, module = "coppermesh")]
 struct Mesher {
     m: Mesh,
+}
+
+impl Mesher {
+    /// A refinement's result: False when the cap was hit; ValueError when a walk met a
+    /// corrupted triangulation (Mesh::fault), whose mesh is not to be used.
+    fn done(&self, st: Status) -> PyResult<bool> {
+        match self.m.fault() {
+            Some(f) => Err(PyValueError::new_err(format!("coppermesh: {}", f))),
+            None => Ok(st == Status::Done),
+        }
+    }
 }
 
 #[pymethods]
@@ -79,7 +93,8 @@ impl Mesher {
         prm.min_edge = min_edge;
         prm.tiny_angle_deg = tiny_angle;
         let m = &mut self.m;
-        Ok(py.detach(|| m.refine(&prm)) == Status::Done)
+        let st = py.detach(|| m.refine(&prm));
+        self.done(st)
     }
 
     /// Refine further to a size field h given at the nodes of the last export.
@@ -104,7 +119,8 @@ impl Mesher {
         prm.min_edge = min_edge;
         prm.tiny_angle_deg = tiny_angle;
         let m = &mut self.m;
-        Ok(py.detach(|| m.refine_sized(&hv, &prm)) == Status::Done)
+        let st = py.detach(|| m.refine_sized(&hv, &prm));
+        self.done(st)
     }
 
     /// Refine further to KiPI's graded size field (hole centres (K,2), radii (K,), h_min, h_max,
@@ -131,7 +147,8 @@ impl Mesher {
         prm.min_edge = min_edge;
         prm.tiny_angle_deg = tiny_angle;
         let m = &mut self.m;
-        Ok(py.detach(|| m.refine_graded(field, &prm)) == Status::Done)
+        let st = py.detach(|| m.refine_graded(field, &prm));
+        self.done(st)
     }
 
     /// Keep only the triangles of the last export flagged in `keep` (carving by centroid).

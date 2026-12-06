@@ -39,6 +39,30 @@ So nothing is taken from spade. The CDT is built in three steps.
   already there.
 - **Segments.** Recovered by Sloan's edge flips [Sloan 1993]. A vertex lying exactly on a
   segment splits the segment there.
+  - **Cost.** Sloan's two steps are kept, flip for flip, in the same order. What changed is how
+    much work each flip costs. Before, a segment crossing k edges of a fan could cost about k³
+    steps. That happens when a reference plane's edge spans an SI cross-section under copper split
+    every few µm: the vertices' triangulation then fans from the box's far corners through the
+    plane's strip. Measured: 5 200 vertices took 20 s; at about ×7 per doubling, tens of
+    thousands of vertices take hours (extrapolated).
+    - **The queue.** A crossing edge that is not convex goes to the back of the queue. That keeps
+      it in place in a ring of edges with a cursor, and a flip's new edge takes the place of the
+      edge it replaces. An edge found not convex stays so until a flip changes one of its two
+      triangles, so the cursor skips it.
+    - **Restoring the Delaunay property.** The passes over the new edges test only the edges a
+      flip has touched. Each such edge is a side of a flipped quadrilateral, or the flipped edge
+      itself in the next pass. Every other edge would give the same answer as at its last test.
+    - **Finding an edge.** It walks the rings of both of its ends by turns. Before carving, every
+      vertex's triangles form one fan, so the answer is the same.
+  - **Bit for bit.** Every mesh is identical to before, except one case. The restoration used to
+    stop after 10 000 passes, whether or not the mesh was Delaunay yet; it now runs until it is.
+    The flips Lawson's algorithm can make bound it (an edge flipped away never comes back).
+- **Bounded walks.** Every walk through the links is bounded: a vertex's ring, the walk along a
+  segment, Sloan's flips, the restoration, and the flips around an inserted vertex.
+  - A walk that goes past its bound means the triangulation is corrupted, which a consistent one
+    never is. The constructor then returns an error, which Python sees as `ValueError`.
+  - A walk inside the refinement records the fault (`Mesh::fault`), and the Python methods raise
+    `ValueError` from it.
 - **Carving.** A flood fill from the super-triangle and from KiPI's hole seeds, never
   crossing a segment (the semantics of KiPI's `holes`). Pad outlines therefore stay
   interior constraints. As in [Shewchuk 2002, App. A, line 2], the triangles outside the
