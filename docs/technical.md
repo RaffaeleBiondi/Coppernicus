@@ -130,7 +130,9 @@ that read the board (`open_board`, `list_nets`, `net_parts`, `board_fields`) and
 that uses the board (since 0.5.3): rail, power-tree, AC, noise and tolerance results, in their
 JSON, the CLI text, the HTML page and the app's notes, first and once in each warnings list
 (an AC or noise document with several rails or aggressors says them in each one, as
-`solve_project` does per rail). Fills that meet cleanly or stay
+`solve_project` does per rail). The CLI text says each once: `solve`, `ac` and `noise` at the
+top, under the board's name (not again under each rail or aggressor), `solve --tree` and
+`tolerance` with the result's own warnings. Fills that meet cleanly or stay
 apart are left exactly as read; the examples have none to join. A gap of 2 nm or more is not a
 rounding to the grid and stays.
 

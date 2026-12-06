@@ -778,10 +778,13 @@ class TolerancePanel(QWidget):
             pairs = self._load_probes()
         except EngineError as e:
             return None, f"nothing is judged until the setup can be read: {e}"
+        # The board's warnings as the held results were solved (a thin ODB++ layer the
+        # copper_thickness_mm setting changes says the thickness used).
+        board_warnings = win.board.warnings_at(merged.project.settings.copper_thickness_mm)
         result = compose_held(pairs, win.project, merged, win.tree, win.ac_panel.results,
                               win.noise_panel.results, ac_key(merged.project), noise_key(merged.project),
                               getattr(win, "misspelt", []), win.mesher_name(), win.mesher_box.fallback(),
-                              board_warnings=win.board.warnings)
+                              board_warnings=board_warnings)
         return result, ""
 
     def refresh(self):

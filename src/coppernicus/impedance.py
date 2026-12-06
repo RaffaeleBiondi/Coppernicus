@@ -288,9 +288,11 @@ def ac_mesh_of(results) -> Dict[str, Any]:
     return {"ac": mesh} if mesh else {}
 
 
-def ac_text(doc: Dict[str, Any]) -> List[str]:
-    """The human-readable report of an ``ac_impedance`` document."""
-    lines: List[str] = []
+def ac_text(doc: Dict[str, Any], board_warnings: Sequence[str] = ()) -> List[str]:
+    """The human-readable report of an ``ac_impedance`` document. ``board_warnings`` (the
+    board's, which start each rail's warnings): said once, first, and not again under each
+    rail (``coppernicus ac``); none given, each rail says all of its own (the app's one rail)."""
+    lines: List[str] = [f"  board warning: {w}" for w in board_warnings]
     for rail in doc["rails"]:
         others = [n for n in rail["rail_nets"] if n != rail["rail"]]
         joined = f" (with {', '.join(others)})" if others else ""
@@ -318,7 +320,8 @@ def ac_text(doc: Dict[str, Any]) -> List[str]:
         for a in rail["assumptions"]:
             lines.append(f"  assumption: {a}")
         for w in rail["warnings"]:
-            lines.append(f"  warning: {w}")
+            if w not in board_warnings:
+                lines.append(f"  warning: {w}")
         for key in ("csv_file", "png_file"):
             if rail[key]:
                 lines.append(f"    {key[:3]}: {rail[key]}")

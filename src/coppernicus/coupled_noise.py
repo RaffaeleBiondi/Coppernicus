@@ -278,9 +278,12 @@ def _mv_text(x) -> str:
     return f"{x / 1e3:.4g} V" if abs(x) >= 999.95 else f"{x:.4g} mV"
 
 
-def noise_text(doc: Dict[str, Any]) -> List[str]:
-    """The human-readable report of a ``noise`` document (the 20 MHz ripple first)."""
-    lines: List[str] = []
+def noise_text(doc: Dict[str, Any], board_warnings: Sequence[str] = ()) -> List[str]:
+    """The human-readable report of a ``noise`` document (the 20 MHz ripple first).
+    ``board_warnings`` (the board's, which start each aggressor's warnings): said once, first,
+    and not again under each aggressor (``coppernicus noise``); none given, each aggressor says
+    all of its own (the app's one result)."""
+    lines: List[str] = [f"  board warning: {w}" for w in board_warnings]
     for a in doc["aggressors"]:
         st = a["stats"]
         lines.append(f"\nAggressor {a['aggressor']} (source {a['vrm']}, {a['topology']}): "
@@ -322,7 +325,7 @@ def noise_text(doc: Dict[str, Any]) -> List[str]:
             lines.append(f"  radiated estimate at {e['distance_m']:g} m: {e['radiated_dbuv_m']:.1f} dBµV/m "
                          f"at {_hz(e['radiated_hz'])}{limit} (for scale, not judged)")
         lines += [f"  assumption: {x}" for x in a["assumptions"]]
-        lines += [f"  warning: {x}" for x in a["warnings"]]
+        lines += [f"  warning: {x}" for x in a["warnings"] if x not in board_warnings]
         if a["csv_file"]:
             lines.append(f"    csv: {a['csv_file']}")
         lines += [f"    png: {p}" for p in a["png_files"]]
