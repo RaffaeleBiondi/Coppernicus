@@ -532,6 +532,10 @@ def test_the_extraction_estimate_is_said_before_any_extraction(tmp_path, monkeyp
     assert [r["run"] for r in ext["runs"]] == ["nominal", "variant thin", "variant low_k"]
     assert all(r["cuts_to_solve"] > 0 for r in ext["runs"])
     assert ext["total"]["cuts_to_solve"] == sum(r["cuts_to_solve"] for r in ext["runs"])
+    # the time counts the relevance-distance solves too, so the rows and the text name them (FX-E)
+    rel = sum(r["relevance_to_solve_count"] for r in ext["runs"])
+    assert ext["total"]["relevance_to_solve_count"] == rel
+    assert (f"and {rel} relevance-distance cut(s)" in ext["text"]) == (rel > 0)
     assert doc["estimate"]["extraction"] == ext
 
 

@@ -443,19 +443,22 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
             rows.append(dict(row, error=E.SOLVE_FAILED))
             continue
         rows.append(dict(row, **{key: est[key] for key in ("distinct_cuts", "cached_cuts", "cuts_to_solve",
-                                                             "time_s")}))
+                                                             "relevance_to_solve_count", "time_s")}))
     own = [r for r in rows if "cuts_to_solve" in r]
     todo = sum(r["cuts_to_solve"] for r in own)
+    rel = sum(r["relevance_to_solve_count"] for r in own)
     seconds = math.fsum(r["time_s"] for r in own)
     each = ", ".join(f"{r['run']} {r['cuts_to_solve']}" for r in own)
     reuse = len([r for r in rows if r.get("extraction_from")])
     text = (f"{plan.name}: sweep of {len(rows)} run(s) ({', '.join(kinds)} around the nominal), its "
             f"extractions before any run: at most {todo} cut(s) to solve ({each}; cuts shared by runs are "
-            f"counted in each; window growth and subdivision can add cuts), about {seconds:.0f} s in one "
-            f"process" + (f"; {reuse} run(s) reuse the nominal's extraction (a buffer with another edge "
-                           "through the cache)" if reuse else ""))
-    return ({"runs": rows, "total": {"cuts_to_solve": todo, "time_s": seconds}, "text": text}, variants,
-            walks)
+            f"counted in each; window growth and subdivision can add cuts)"
+            + (f" and {rel} relevance-distance cut(s) (section merging)" if rel else "")
+            + f", about {seconds:.0f} s in one process"
+            + (f"; {reuse} run(s) reuse the nominal's extraction (a buffer with another edge "
+               "through the cache)" if reuse else ""))
+    total = {"cuts_to_solve": todo, "relevance_to_solve_count": rel, "time_s": seconds}
+    return ({"runs": rows, "total": total, "text": text}, variants, walks)
 
 
 def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S.ChannelPlan, stackup, settings,
