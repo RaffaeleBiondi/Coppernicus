@@ -254,12 +254,14 @@ NEAR_QUANTUM_MM = 1e-4
 JOINABLE = ("joint", "cut")
 #: The far hold (Task sectmerge; a departure from spec A2, stated in the per-channel warning): in the final
 #: cuts of a section whose coupling window grew to one of these multiples of its default (its window class,
-#: the nearest octave), other-net copper (neighbour or floating) lying wholly beyond the relevance distance
-#: d_rel of the line, not cut by the window, is held at 0 V (a reference) instead of being a matrix
-#: conductor: far fewer right-hand sides and a mesh graded beyond d_rel. Its coupling Kb is still reported.
-#: The classes are the ones whose held vs unheld line constants met |ΔZ|, |Δdelay| ≤ HOLD_BOUND_PCT and ΔZ ≤
-#: 0 on every sampled cut, with the line's own extrapolation order; a class not sampled (a wider window,
-#: with a raised cap) is not held. (): no hold.
+#: the nearest octave), a neighbour net or a floating island all of whose copper in the cut lies beyond the
+#: relevance distance d_rel of the line, none of it cut by the window, is held at 0 V whole (a reference)
+#: instead of being a matrix conductor (:func:`held_far`; a net with copper on both sides of d_rel is never
+#: split, Step F review C1): far fewer right-hand sides and a mesh graded beyond d_rel. Its coupling Kb is
+#: still reported. The classes are the ones whose held vs unheld line constants met |ΔZ|, |Δdelay| ≤
+#: HOLD_BOUND_PCT and ΔZ ≤ 0 on every sampled cut with a solved base, with the line's own extrapolation order
+#: (4×: 7 of the 15 sampled cuts, the others' bases over the memory a run may take; rechecked with the
+#: whole-net hold); a class not sampled (a wider window, with a raised cap) is not held. (): no hold.
 HOLD_WINDOW_FACTORS: Tuple[float, ...] = (4.0,)
 #: The net prefix of held far copper (its conductor is "reference:far:NET").
 FAR_PREFIX = "far:"

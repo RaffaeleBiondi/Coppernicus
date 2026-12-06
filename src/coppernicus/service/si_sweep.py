@@ -171,7 +171,7 @@ class _Done:
 # ---------------------------------------------------------------------- the runs of each kind
 
 def _with_r(ref: str, r_ohm: float) -> Callable[[Any], Any]:
-    """The channel inputs with series part ``ref``'s value ``r_ohm`` (a resistor's; raises _Blocked when
+    """The channel inputs with series part ``ref``'s value ``r_ohm`` (a resistor's; raises ChannelBlocked when
     the built channel does not carry it as one)."""
     def edit(inputs):
         hit = [p for p in inputs.series_parts if p.ref == ref]

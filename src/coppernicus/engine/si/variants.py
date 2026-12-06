@@ -64,6 +64,17 @@ no leg of this run solved: reuse across runs, never one leg reading another's fr
 the cache's own counters over the run (every look-up, leg reuse and A9 probes included, in
 ``memory_hits``, ``disk_hits`` and ``misses``). A second run of the same variants solves nothing: its cut
 hits are its distinct cuts.
+
+The 2h level (section merging, the default; :data:`RANGE_LEVEL_ASSUMPTION`): each range end is solved on
+the extraction's own 2h mesh and taken as its ratio to the nominal cut's 2h solve, applied to the nominal
+extraction; the nominal cuts' 2h solves are counted apart (``counts["nominal"]``), a nominal cut not solved
+at 2h leaves its section unranged (said as such), and every default's 2h solves share one pool, which asks
+``cancelled()``. :func:`range_solves` counts, from cache keys only, what that costs (an estimate's).
+
+Variants (:func:`prepare_variant`, :func:`extract_variants`): a variant applied to the board and the SI
+stackup, with its extractor settings and the channel's legs on its board, then extracted;
+:func:`extraction_counts` gives one run's counts. The sweep (``service.si_sweep``) prepares its variant
+runs through :func:`prepare_variant` too (Step E review W I3).
 """
 
 from __future__ import annotations
