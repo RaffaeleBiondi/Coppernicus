@@ -586,6 +586,17 @@ GAP_TOL_MM = GRID_MM
 SRC_SLOT_D = ("Slot D: Johnson & Graham, High-Speed Digital Design (1993), ch. 5, sec. 5.3 (slotted "
               "ground planes, fig. 5.8), as quoted by C. Furse, ECE 5320 notes 'Grounding': D the "
               "slot's length, the trace crossing its middle. UNVERIFIED (the book was not consulted)")
+
+
+def slot_crossing_warning(l_h: float) -> str:
+    """The warning of every slot crossing with a modelled series L (Task 6.7 X4 ruling): J&G's closed form is
+    an order-of-magnitude estimate, and an independent PEEC check on synthetic slots (4 and 8 mm long, 0.5
+    to 2 mm wide, 0.1 to 0.8 mm under the trace) gave 2 to 12 times less with D the slot length."""
+    return (f"slot crossing: series L {l_h * 1e9:.3g} nH from J&G's closed form, an order-of-magnitude "
+            "estimate that may overstate it many times (independent PEEC check on synthetic slots: 2-12× "
+            "less); stitch the slot or reroute rather than rely on the value")
+
+
 BRANCH_NOTE = ("a T node: its arms' lines are their own sections (Tasks 1.4/1.5 on each arm, 2.1); "
                "no junction capacitance")
 SRC_FRINGE = ("Pozar, Microwave Engineering, ch. 3 (microstrip: the effective permittivity's "
@@ -1532,6 +1543,8 @@ class _Finder:
                        f"KiPI's D (half the hole's longest bounding-box extent) would be {kipi:.6g} mm: "
                        "not used"]
         warnings = [why] if model is None else [f"slot in {where}: {w}" for w in model.warnings]
+        if model is not None and model.l_h > 0.0:
+            warnings.append(slot_crossing_warning(model.l_h))
         if model is not None:
             assumptions += list(model.assumptions)
         values = {"slot_length_mm": long, "slot_width_mm": short, "nearer_end_mm": nearer,
