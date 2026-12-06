@@ -149,13 +149,13 @@ to the project file; outputs never overwrite an input (board, project, IBIS file
 
 `--workers N`: processes for the cross-sections to solve. The default is the CPUs but one, at most
 6 (`service.si.MAX_WORKERS`); a channel with few cuts is extracted in one process; the packaged app
-uses one. The cut extractions and the 2h solves of the [section merge](#the-relevance-distance-and-the-section-merge)
-run under a memory admission (`engine/si/extract.py`, `_Runner`): the jobs are grouped by kind and
-by the width of their window (one group per octave) and run narrowest first. A job of a group not
-yet weighed runs alone; the largest peak memory a worker reports after a job of the group becomes
-its weight. Jobs of weighed groups then run together while their weights add up to no more than the
-memory free at the start of the batch less 2 GiB, at least one and at most N at a time. The results
-do not depend on the order.
+uses one. With several processes, the cut extractions and the 2h solves of the
+[section merge](#the-relevance-distance-and-the-section-merge) run under a memory admission
+(`engine/si/extract.py`, `_Runner`): the jobs are grouped by kind and by the width of their window
+(one group per octave) and run narrowest first. A job of a group not yet weighed runs alone; the
+largest peak memory a worker reports after a job of the group becomes its weight. Jobs of weighed
+groups then run together while their weights add up to no more than the memory free at the start of
+the batch less 2 GiB, at least one and at most N at a time. The results do not depend on the order.
 <!-- TODO(fx-e): Windows admission -->
 
 `--quick` (`si extract`, `si solve`, `si sweep`; the MCP tools' `quick`): the quick level, opt-in,
@@ -421,8 +421,8 @@ segments it touches (`engine/si/extract.py`).
   the distance before. Capacitance grows with grounded copper, and floating copper or another
   conductor lies between absent and grounded, so copper beyond d_rel, whatever it is, moves Z by
   at most 0.02 %; the delay is not bounded by this argument, and the gates check it. On the
-  synthetic boards d_rel is about 12 h for a microstrip and 3 h for a stripline. Its solves are
-  full extractions, cached like the cuts. A situation with no plane across the line, or without
+  synthetic boards d_rel is about 12 h for a microstrip and 3 h for a stripline. Its solves have
+  full accuracy (three mesh levels and the box, no skin factor) and are cached like the cuts. A situation with no plane across the line, or without
   two distances in a row within 0.02 %, has no d_rel: nothing there is pruned or held. The document
   gives each situation's d_rel and any of its solves that failed.
 - **Window growth.** Copper of another net, or a floating island, cut by the window's edge makes
@@ -454,7 +454,8 @@ In the cuts of a section whose coupling window grew to 4 × its default, the cop
 or a floating island, that lies wholly beyond d_rel of the line and is not cut by the window's edge
 is held at 0 V (a reference) instead of being a conductor of the matrices. Those cuts then have far
 fewer conductors, and their mesh coarsens beyond d_rel. A net or island with any copper within
-d_rel is not held, so no conductor is split in two. Its coupling Kb is still reported.
+d_rel is not held, so no conductor is split in two. The held copper's coupling Kb is still
+reported.
 
 This is a departure from spec A2, where every other net's copper in the window is a conductor of
 the matrices. The assumptions and a per-channel warning state it whenever any cut is held (the
@@ -470,9 +471,9 @@ at 1 × or 2 × their window are not held (the check did not pass there), nor ar
 `--quick` is opt-in; the full level stays the default. Each cut is solved on two of the full
 extraction's meshes, 4h and 2h, and the 2h values are used as they come: no extrapolation, no box
 check, no skin factor. Each section's estimate is its own: |v_2h − v_4h| / v_4h × 2.41, the larger
-over Z and delay, where 2.41 = 1/(√2 − 1) is the error left at 2h when the mesh convergence is
-monotone with an order of at least 0.5 (the extraction's lowest). The 4h solve costs about a
-quarter of the 2h one (0.26, measured).
+over Z and delay. The factor 2.41 = 1/(√2 − 1) turns the 4h → 2h change into the error left at 2h
+when the mesh convergence is monotone with an order of at least 0.5 (the extraction's lowest). The
+4h solve costs about a quarter of the 2h one (0.26, measured).
 
 The estimate is pessimistic. Against the full extraction, it was at least the actual error on
 every cut of the synthetic test boards (350 cuts), on the 20 reference cases of Task 0.3 and on
@@ -481,8 +482,8 @@ boards, 5.63 on the references). At the default target, 342 of the 350 board cut
 references were within it.
 
 A quick section is within the quick target when its own estimate is at most
-`si.options.quick_error_pct` (default 5 %, at most 10: half the usual ±10 % fabrication
-tolerance). The target is a judgement only: it is in no cache key, the extraction does not depend
+`si.options.quick_error_pct` (default 5 %, half the usual ±10 % fabrication tolerance; at most
+10). The target is a judgement only: it is in no cache key, the extraction does not depend
 on it (the subdivision of non-uniform pieces keeps `extraction_error_pct`), and changing it solves
 nothing again. A section above the target is a warning, never a fail; it holds back no verdict and
 changes no exit code. The Z0 verdict still uses each section's band Z0 × (1 ± estimate), and the
