@@ -10,8 +10,8 @@ JSON, CSV, PNG and an offline HTML page.
 - **No GUI yet.** The desktop app gets its SI pages in the 0.6.x release that follows 0.6.0
   (decision D16 of the [design](superpowers/specs/2026-12-02-signal-integrity-design.md)).
 - **No SI in CI.** `coppernicus.ci` and the GitHub Action have no SI input in 0.6.0 (D17): SI
-  runs locally. They get it in 0.6.x, with the app's SI pages. The project's own test workflow
-  still checks the SI engine.
+  runs locally. SI there is planned for 0.6.x, with the app's SI pages. The project's own test
+  workflow still checks the SI engine.
 - **Crosstalk** (coupled lines, differential pairs, aggressor search) is 0.7.0.
 
 Contents: [what 0.6.0 does and does not](#what-060-does-and-does-not) ·
@@ -313,7 +313,7 @@ verified against ITU-T O.150 §5.1 and §5.3; PRBS7 has no O.150 clause and stay
 | `waveform_error_pct_of_swing` | 1.0 | The time step's error target, in % of the swing (spec A3), and the threshold of the unmodelled-loss warning (plan Q10). |
 | `window_mm` | per layer | The window around the channel's copper for its sections; default 30 × the nearest dielectric height of each section's layer. |
 | `max_window_factor` | 4 | The coupling window's cap, as a multiple of the starting window, at least 1 ([below](#the-coupling-window-and-its-cap)). |
-| `merge_tolerance_pct` | 0.1 | The section merge's tolerance on Z0 and on the delay per unit length, at least 0 (1/5 of the 0.5 % target; [below](#the-relevance-distance-and-the-section-merge)). 0 merges nothing; above 0.5 a warning. |
+| `merge_tolerance_pct` | 0.1 | The section merge's tolerance on Z0 and on the delay per unit length, at least 0 (1/5 of the 0.5 % target; [below](#the-relevance-distance-and-the-section-merge)). A tolerance at or below the d_rel threshold plus the 2h noise allowance merges nothing; above 0.5 a warning. |
 | `quick_error_pct` | 5 | The quick level's own target, above 0 and at most 10 (half the usual ±10 % controlled-impedance fabrication tolerance); used only by `--quick` runs, a judgement only ([below](#the-quick-level)). |
 | `copper_temp_c` | the project's `settings.copper_temp_c` | The copper temperature for its resistivity. |
 | `timestep_factor` | 1 | Multiplies the start step; at most 1 (you can only tighten it). |
@@ -398,8 +398,9 @@ Each cut's line values, and the estimate judged against the target, are the line
 (`LineExtrapolation` in `engine/si/xsection_accuracy.py`). Its self capacitance C[0,0] (the other
 conductors at 0 V) and its vacuum capacitance with the other conductors carrying no charge,
 1/(C0⁻¹)[0,0], are each extrapolated with their own measured order, so a neighbour's slower mesh
-convergence no longer sets the order applied to the line. The section's Z, delay, εeff, C and L
-per metre follow from these two; the box and reliability rules are those of the matrices. On a cut
+convergence no longer sets the order applied to the line. The section's Z, delay, C and L per
+metre follow from these two, and its εeff from C[0,0] over C0[0,0], the latter extrapolated with
+its own order too; the box and reliability rules are those of the matrices. On a cut
 with one conductor the numbers are the matrices' own. The estimate over the whole matrices (one
 order for all their elements) is kept in the document as information: it is never judged, and it
 never makes a section "not within the target". Results cached by an earlier extractor are solved

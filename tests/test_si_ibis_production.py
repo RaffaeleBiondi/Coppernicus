@@ -28,6 +28,7 @@ import csv
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -317,8 +318,10 @@ def test_the_solve_labels_each_corners_own_element_notes(solved):
     c_notes = [a for a in doc["assumptions"] if "(ibis_" in a and "c_comp " in a]
     assert len(c_notes) == 2 * len(it.CORNERS)
     assert len(doc["assumptions"]) == len(set(doc["assumptions"]))
-    plain = {a for a in doc["assumptions"] if not any(a.startswith(f"{c} ") for c in it.CORNERS)}
+    label = re.compile(r"^(typ|min|max)(, (typ|min|max))* corners?: ")
+    plain = {a for a in doc["assumptions"] if not label.match(a)}
     assert any("by magnitude" in a for a in plain)                 # shared by every corner: unlabelled
+    assert not any(label.match(a) and a.startswith("typ, min, max") for a in doc["assumptions"])
 
 
 def test_t_r_swing_and_rule_d_per_corner(solved):
