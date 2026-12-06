@@ -259,9 +259,9 @@ JOINABLE = ("joint", "cut")
 #: instead of being a matrix conductor (:func:`held_far`; a net with copper on both sides of d_rel is never
 #: split, Step F review C1): far fewer right-hand sides and a mesh graded beyond d_rel. Its coupling Kb is
 #: still reported. The classes are the ones whose held vs unheld line constants met |ΔZ|, |Δdelay| ≤
-#: HOLD_BOUND_PCT and ΔZ ≤ 0 on every sampled cut with a solved base, with the line's own extrapolation order
-#: (4×: 7 of the 15 sampled cuts, the others' bases over the memory a run may take; rechecked with the
-#: whole-net hold); a class not sampled (a wider window, with a raised cap) is not held. (): no hold.
+#: HOLD_BOUND_PCT, and ΔZ within the measured same-mesh scatter (+0.0053 %), on every sampled cut whose
+#: unheld base was solved, with the line's own extrapolation order (rechecked with the whole-net hold); a
+#: class not sampled (a wider window, with a raised cap) is not held. (): no hold.
 HOLD_WINDOW_FACTORS: Tuple[float, ...] = (4.0,)
 #: The net prefix of held far copper (its conductor is "reference:far:NET").
 FAR_PREFIX = "far:"
