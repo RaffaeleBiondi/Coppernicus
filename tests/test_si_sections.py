@@ -523,8 +523,9 @@ def test_cross_section_conductors_roles_and_box():
     assert (xs.box.x0_mm, xs.box.x1_mm) == (lo, hi)
     zs = [z for c in cs.sections[2].cut.all_copper() for z in (c.z0_mm, c.z1_mm)]
     zs += [z for b in cs.sections[2].cut.dielectrics for z in (b.z0_mm, b.z1_mm)]
-    assert xs.box.z0_mm == pytest.approx(min(zs) - (hi - lo) / 2)
-    assert xs.box.z1_mm == pytest.approx(max(zs) + (hi - lo) / 2)
+    # the box's own formula (a min or max and a half width): 1e-12 relative (rounding only, every OS)
+    assert xs.box.z0_mm == pytest.approx(min(zs) - (hi - lo) / 2, rel=1e-12, abs=0.0)
+    assert xs.box.z1_mm == pytest.approx(max(zs) + (hi - lo) / 2, rel=1e-12, abs=0.0)
 
 
 def _needs_rust():

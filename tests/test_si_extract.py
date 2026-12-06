@@ -109,7 +109,8 @@ def _loo_settings(case: loo.Case) -> X.ExtractorSettings:
     if case.width_top_mm is None:
         return X.ExtractorSettings()
     k = (case.width_mm - case.width_top_mm) / case.thickness_mm
-    assert k == pytest.approx(X.LOO_ETCH_TOP_WIDTH_REDUCTION, rel=1e-12)     # the oracle's own rule
+    # the oracle's own rule; one subtraction and one division of mm values: 1e-12 relative is rounding only
+    assert k == pytest.approx(X.LOO_ETCH_TOP_WIDTH_REDUCTION, rel=1e-12, abs=0.0)
     return X.ExtractorSettings(etch_top_width_reduction_mm_per_mm=k)
 
 
@@ -207,10 +208,11 @@ def test_etch_keeps_half_a_sliver_and_a_window_edge_vertical():
                                 X.ExtractorSettings(etch_top_width_reduction_mm_per_mm=0.7))
     outlines = _outline(built, "reference:GND")
     s = next(o for o in outlines if o[0] == (-1.02, 0.4))
-    assert s[2][0] - s[3][0] == pytest.approx(0.5 * 0.02, rel=1e-12)
+    # coordinates of the built outline, a few float operations each: 1e-12 relative (rounding only)
+    assert s[2][0] - s[3][0] == pytest.approx(0.5 * 0.02, rel=1e-12, abs=0.0)
     e = next(o for o in outlines if o[0] == (-2.0, 0.4))
     assert e[3] == (-2.0, 0.435) and e[1] == (-1.5, 0.4)                     # the window's edge: vertical
-    assert e[2][0] == pytest.approx(-1.5 - 0.5 * 0.7 * 0.035)
+    assert e[2][0] == pytest.approx(-1.5 - 0.5 * 0.7 * 0.035, rel=1e-12, abs=0.0)     # as above
 
 
 def test_conformal_mask_region():
@@ -221,7 +223,8 @@ def test_conformal_mask_region():
     (coat,) = built.section.coats
     assert (coat.side, coat.surface_z_mm, coat.thickness_mm, coat.epsilon_r) == ("top", 0.4, t, 3.3)
     region = dict(xs._prepare(built.section).coats)[coat]
-    assert region.area == pytest.approx(4.0 * t + 2 * t * 0.035, rel=1e-9)
+    # a shapely area of rectangles (unions, no curves): 1e-9 relative covers its float sums on every OS
+    assert region.area == pytest.approx(4.0 * t + 2 * t * 0.035, rel=1e-9, abs=0.0)
     assert any("B.Mask" in w and "not modelled" in w for w in built.warnings)
     bottom = X.cut_cross_section(_band_cut(masks=(CutMask("B.Mask", t, 3.3),)))
     assert bottom.section.coats[0].side == "bottom" and bottom.section.coats[0].surface_z_mm == 0.0
@@ -446,11 +449,13 @@ def test_window_grows_until_a_cut_neighbour_is_inside(neighbour_07):
     far = [s for s in ch.segments if s.end_mm <= 9.9 or s.start_mm >= 30.1]
     assert near and far
     for s in near:
-        assert s.window_mm == pytest.approx(1.4) and s.default_window_mm == pytest.approx(0.7)
+        # the default window (30 h) and its doubling: products of mm values, 1e-12 relative (rounding only)
+        assert s.window_mm == pytest.approx(1.4, rel=1e-12, abs=0.0)
+        assert s.default_window_mm == pytest.approx(0.7, rel=1e-12, abs=0.0)
         assert any("AGG" in r and "cut by the 0.7 mm window" in r for r in s.window_reasons)
         assert "neighbour:AGG" in s.extraction.names and not s.extraction.held
     for s in far:
-        assert s.window_mm == pytest.approx(0.7) and not s.window_reasons
+        assert s.window_mm == pytest.approx(0.7, rel=1e-12, abs=0.0) and not s.window_reasons    # as above
     kinds = {i.kind for i in ch.issues}
     assert "window_edge" not in kinds and X.WINDOW_CAP not in kinds      # Task 1.4's issue is resolved
 
@@ -478,7 +483,7 @@ def test_window_grows_for_a_neighbour_coupling_beyond_it(tmp_path):
     _tiles(ch)
     assert ch.counts["probes"] >= 1
     for s in ch.segments:
-        assert s.window_mm == pytest.approx(1.0)
+        assert s.window_mm == pytest.approx(1.0, rel=1e-12, abs=0.0)       # a doubled window: rounding only
         assert any("couples into the line" in r and "AGG Kb" in r for r in s.window_reasons)
     mid = next(s for s in ch.segments if s.uniform and 10.0 <= s.start_mm and s.end_mm <= 30.0)
     kb_extracted = dict(mid.extraction.kb)["neighbour:AGG"]
@@ -491,8 +496,9 @@ def test_window_grows_for_a_neighbour_coupling_beyond_it(tmp_path):
     ex = extract_section(X.cut_cross_section(doubled, settings).section, settings.mesh, settings.control)
     j = ex.names.index("neighbour:AGG")
     kb_4h = X._kb(ex.levels[0].c_f_per_m, ex.levels[0].c0_f_per_m, j)
-    assert X._kb(ex.c_f_per_m, ex.c0_f_per_m, j) == pytest.approx(kb_extracted, rel=EXACT)
-    assert probe["AGG"] == pytest.approx(kb_4h, rel=EXACT)
+    # the same matrices through the same function (the cache's float round trip at most): EXACT relative
+    assert X._kb(ex.c_f_per_m, ex.c0_f_per_m, j) == pytest.approx(kb_extracted, rel=EXACT, abs=0.0)
+    assert probe["AGG"] == pytest.approx(kb_4h, rel=EXACT, abs=0.0)
     print(f"probe Kb {probe['AGG']:.6g} = the 4h level; extrapolated {kb_extracted:.6g} "
           f"({100 * (probe['AGG'] / kb_extracted - 1):.3g} %: the 4h level's discretisation)")
 
@@ -528,7 +534,7 @@ def _far_neighbour_board(y_agg):
 def test_a_weak_neighbour_beyond_the_window_is_reported_not_grown(tmp_path):
     ch = _channel(_far_neighbour_board(4.5), 2.5, cache=_fresh(tmp_path))
     (seg,) = ch.segments
-    assert seg.window_mm == pytest.approx(2.5) and not seg.window_reasons
+    assert seg.window_mm == pytest.approx(2.5, rel=1e-12, abs=0.0) and not seg.window_reasons     # given
     assert seg.next_neighbour == "AGG" and 0 < seg.next_kb < X.DEFAULT_KB_LIMIT
     assert ch.summary()["segments"][0]["next_kb"] == seg.next_kb
 
@@ -547,7 +553,7 @@ def _reference_beyond_board():
 def test_window_grows_when_the_doubled_cut_brings_reference_to_a_side_wall(tmp_path):
     ch = _channel(_reference_beyond_board(), 3.0, cache=_fresh(tmp_path))
     (seg,) = ch.segments
-    assert seg.window_mm == pytest.approx(6.0)
+    assert seg.window_mm == pytest.approx(6.0, rel=1e-12, abs=0.0)            # 3 mm doubled: rounding only
     assert any("reference copper reaches a side wall of the 6 mm window" in r for r in seg.window_reasons)
 
 
@@ -556,7 +562,7 @@ def test_a_reference_reaching_no_side_wall_is_judged_by_the_decay_test(tmp_path)
     Task 0.3b's decay test judges it (not weak here), and the ruling is in the assumptions."""
     ch = _channel(syn.microstrip_board(), cache=_fresh(tmp_path))
     (seg,) = ch.segments
-    assert seg.window_mm == pytest.approx(6.0) and not seg.window_reasons
+    assert seg.window_mm == pytest.approx(6.0, rel=1e-12, abs=0.0) and not seg.window_reasons   # 30 h
     assert not seg.extraction.weak_reference and seg.within_target
     assert any("decay test" in a and "ruling" in a for a in ch.assumptions)
 
@@ -582,7 +588,9 @@ def test_non_uniform_sections_are_split_to_the_target(neighbour_default):
             continue
         assert s.variation_pct <= limit
         assert s.cut_keys[1] == cutter.cut(0.5 * (s.start_mm + s.end_mm), s.window_mm).key
-        assert s.error_estimate_pct == pytest.approx(s.extraction.estimate_pct + s.variation_pct, rel=1e-12)
+        # one sum, as the code makes it: 1e-12 relative (rounding only)
+        assert s.error_estimate_pct == pytest.approx(s.extraction.estimate_pct + s.variation_pct, rel=1e-12,
+                                                     abs=0.0)
     assert ch.within_target
 
 
@@ -642,7 +650,7 @@ def test_a_window_check_that_fails_is_an_issue_not_an_abort(tmp_path, monkeypatc
     for s in ch.segments:
         assert s.extraction is not None
         if s.section in sections:
-            assert s.window_mm == pytest.approx(0.5)
+            assert s.window_mm == pytest.approx(0.5, rel=1e-12, abs=0.0)       # the given window
             assert "coupling window not checked" in s.blocking and not s.within_target
         else:
             assert "coupling window not checked" not in s.blocking
@@ -827,7 +835,8 @@ def test_electrically_short_pieces_get_one_cut_and_report_their_estimate(stripli
         e = s.extraction
         assert not s.uniform and s.depth == 0 and s.variation_pct is None
         tau = s.length_mm * 1e-3 * e.delay_s_per_m
-        assert s.reflection_bound_pct_of_swing == pytest.approx(100 * 2 * tau / EDGE_S, rel=1e-12)
+        # the bound's own formula, the same float operations: 1e-12 relative (rounding only)
+        assert s.reflection_bound_pct_of_swing == pytest.approx(100 * 2 * tau / EDGE_S, rel=1e-12, abs=0.0)
         assert s.reflection_bound_pct_of_swing <= limit
         assert s.estimate_pct == e.estimate_pct and not s.within_target
         assert "electrically short" in s.error_text and "not measured" in s.error_text
@@ -880,7 +889,7 @@ def test_the_short_rule_needs_a_delay_not_a_reliable_estimate(tmp_path):
     e = X.extract_cut(_band_cut(), CHEAP, cache=_fresh(tmp_path))
     weak = dataclasses.replace(e, weak_reference=True, estimate_reliable=False)
     assert X._reflection_bound(0.05, weak, EDGE_S) == pytest.approx(2 * 0.05e-3 * e.delay_s_per_m / EDGE_S,
-                                                                    rel=1e-12)
+                                                                    rel=1e-12, abs=0.0)     # as above
     blind = dataclasses.replace(e, delay_s_per_m=None, z_line_ohm=None, no_reference=True)
     assert X._reflection_bound(0.05, blind, EDGE_S) is None
     assert X._reflection_bound(0.05, None, EDGE_S) is None
@@ -919,16 +928,17 @@ def test_the_accuracy_summary_weighs_by_length(stripline_short):
     ch = stripline_short
     acc = ch.accuracy()
     total = sum(s.length_mm for s in ch.segments)
-    assert acc["length_mm"] == pytest.approx(total, rel=1e-12)
+    # sums of the same lengths in another order: 1e-12 relative (rounding only, a few dozen terms)
+    assert acc["length_mm"] == pytest.approx(total, rel=1e-12, abs=0.0)
     assert acc["within_target_mm"] + acc["electrically_short_mm"] + acc["not_within_target_mm"] == \
-        pytest.approx(total, rel=1e-12)
+        pytest.approx(total, rel=1e-12, abs=0.0)
     assert acc["electrically_short_mm"] == pytest.approx(sum(s.length_mm for s in ch.segments
-                                                             if s.electrically_short), rel=1e-12)
+                                                             if s.electrically_short), rel=1e-12, abs=0.0)
     assert acc["within_target_mm"] == pytest.approx(sum(s.length_mm for s in ch.segments if s.within_target),
-                                                    rel=1e-12)
+                                                    rel=1e-12, abs=0.0)
     assert acc["electrically_short_mm"] > 0
     pct = acc["within_target_pct"] + acc["electrically_short_pct"] + acc["not_within_target_pct"]
-    assert pct == pytest.approx(100.0, rel=1e-12)
+    assert pct == pytest.approx(100.0, rel=1e-12, abs=0.0)                 # three shares of one total
     summ = ch.summary()
     assert summ["accuracy"] == acc
     assert all("electrically_short" in seg for seg in summ["segments"])
@@ -939,10 +949,11 @@ def test_the_accuracy_summary_weighs_by_length(stripline_short):
 
 def test_measured_edge_times_convert_to_the_0_100_ramp_time():
     """For a linear ramp the 20-80 % time is 0.6 and the 10-90 % time 0.8 of the 0-100 % time."""
-    assert X.ramp_time_0_100_s(0.6e-9, "20-80") == pytest.approx(1e-9, rel=1e-12)
-    assert X.ramp_time_0_100_s(0.8e-9, "10-90") == pytest.approx(1e-9, rel=1e-12)
+    # one division each: 1e-12 relative (rounding only)
+    assert X.ramp_time_0_100_s(0.6e-9, "20-80") == pytest.approx(1e-9, rel=1e-12, abs=0.0)
+    assert X.ramp_time_0_100_s(0.8e-9, "10-90") == pytest.approx(1e-9, rel=1e-12, abs=0.0)
     assert X.ramp_time_0_100_s(1e-9, "0-100") == 1e-9
-    assert X.ramp_time_0_100_s(0.6e-9) == pytest.approx(1e-9, rel=1e-12)        # IBIS [Ramp]: 20-80 %
+    assert X.ramp_time_0_100_s(0.6e-9) == pytest.approx(1e-9, rel=1e-12, abs=0.0)    # IBIS [Ramp]: 20-80 %
     for bad in (dict(measured_s=1e-9, levels="30-70"), dict(measured_s=0.0), dict(measured_s=-1e-9),
                 dict(measured_s=float("nan"))):
         with pytest.raises(ValueError):
@@ -1308,7 +1319,9 @@ def test_the_probe_keeps_floating_copper_inside_the_window_floating(tmp_path):
     probe = X.probe_beyond(cut, window, CHEAP, cache=_fresh(tmp_path))
     ex = extract_section(X.cut_cross_section(cut, CHEAP).section, CHEAP.mesh, CHEAP.control)
     j = ex.names.index("neighbour:V")
-    assert probe["V"] == pytest.approx(X._kb(ex.levels[0].c_f_per_m, ex.levels[0].c0_f_per_m, j), rel=EXACT)
+    # the probe's 4h level re-solved with the same mesh and function: EXACT relative (rounding only)
+    assert probe["V"] == pytest.approx(X._kb(ex.levels[0].c_f_per_m, ex.levels[0].c0_f_per_m, j), rel=EXACT,
+                                       abs=0.0)
 
 
 def test_a_section_without_a_confirmed_reference_is_not_within_the_target(tmp_path):
@@ -1392,12 +1405,14 @@ def test_the_window_stops_at_the_cap_and_never_walks_beyond_it(monkeypatch):
     monkeypatch.setattr(sec, "_channel_sections", walked)
     ch = _channel(syn.neighbour_board(), 0.5, settings=X.ExtractorSettings(max_window_factor=2.0))
     _tiles(ch)
-    assert max(w for w in windows if w is not None) == pytest.approx(1.0)      # never the 2 mm window
+    # never the 2 mm window; a doubled window: 1e-12 relative (rounding only)
+    assert max(w for w in windows if w is not None) == pytest.approx(1.0, rel=1e-12, abs=0.0)
     capped = {s.section for s in ch.segments if s.window_capped}
     assert capped and capped == {s.section for s in ch.segments}
     assert ch.counts["window_capped_sections"] == len(capped)
     for s in ch.segments:
-        assert s.window_mm == pytest.approx(1.0) and s.next_neighbour is None and not s.blocking
+        assert s.window_mm == pytest.approx(1.0, rel=1e-12, abs=0.0)        # as above
+        assert s.next_neighbour is None and not s.blocking
         assert any("grown to 1 mm" in r for r in s.window_reasons)
         assert any("capped at 1 mm" in r and "not checked" in r for r in s.window_reasons)
     assert not [i for i in ch.issues if i.kind in (X.WINDOW_CAP, X.COUPLING_BEYOND_WINDOW)]
