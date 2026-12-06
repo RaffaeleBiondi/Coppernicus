@@ -446,7 +446,9 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         channel's limits z0_min_ohm / z0_max_ohm (inside passes, outside fails, across a limit not
         judged; without limits nothing is judged). The accuracy is reported, never a fail. A channel
         with an unconfirmed reference net or series value is blocked (its entry gives the error),
-        the others run. Files go to this server's output folder."""
+        the others run. Each channel's `estimate` counts what it solves: the cuts, the relevance
+        distance's cuts and the material ranges' 2h solves, less those cached (not refused: memory
+        per cut is small). Files go to this server's output folder."""
         bridge = _Bridge(ctx)
         return _call("si_extract", service.si_extract, project_path, channels, progress=bridge.progress,
                      cancelled=bridge.cancelled, session=session, quick=quick)

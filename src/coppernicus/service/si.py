@@ -9,7 +9,8 @@ key name, or raising :class:`ServiceError` (``code``, ``message``, ``hint``):
 * :func:`si_propose_channel`: Task 1.3's proposal from a net or a driver pin, with the
   ``si: channels:`` entry it suggests (nothing in it confirmed, validated as a project would load it);
 * :func:`si_extract_estimate`: what an extraction would cost: per channel its legs, the distinct
-  cuts at the default window and how many are cached already;
+  cuts at the default window, the relevance distance's cuts and the material ranges' solves, and how
+  many are cached already;
 * :func:`si_extract`: Task 1.5's line constants and Task 1.6b's discontinuities of each channel,
   each section's Z0 judged against the channel's limits and the extraction's accuracy
   (:mod:`coppernicus.signal_integrity`), the summary JSON, a CSV and a Z profile PNG per channel.
@@ -69,10 +70,15 @@ Method (owner rulings of Task 1.8 and of its fix round):
 * A board without a stackup (no dielectric thickness and epsilon_r to cut with) is refused
   (``invalid_input``), whatever its format: nothing is guessed.
 * The estimate counts the distinct cuts of each leg's sections at the default window (window
-  growth and subdivision can add some) and those already in the extraction cache; its time is
-  :data:`SECONDS_PER_CUT` per cut to solve, a figure measured on the synthetic boards of Tasks
-  1.5 and 1.8 (one process), not a bound. Memory per cut is small (one 2D cross-section), so no
-  extraction is refused as too large.
+  growth and subdivision can add some) and those already in the extraction cache; with section
+  merging, the relevance distance's cuts too (``relevance_cut_count``, ``relevance_to_solve_count``);
+  with the material ranges (si extract's D6, on by default), their 2h solves: each cut carrying a cited
+  dielectric or mask default, at both ends of its range and at its nominal, less those cached
+  (``range_solves_count``, ``range_cached_count``; Step E review W I2); ``total_to_solve_count`` is
+  the sum. ``quick`` counts the quick level's cuts (cached apart). Its time is
+  :data:`SECONDS_PER_CUT` per solve counted (a 2h solve takes less), a figure measured on the
+  synthetic boards of Tasks 1.5 and 1.8 (one process), not a bound. Memory per cut is small (one 2D
+  cross-section), so no extraction is refused as too large.
 """
 
 from __future__ import annotations
@@ -94,6 +100,7 @@ from coppernicus import signal_integrity as SI
 from coppernicus.engine import Cancelled, EngineError
 from coppernicus.engine.meshing import session as meshing
 from coppernicus.engine.si import channel as CH
+from coppernicus.engine.si import extract as engine_extract
 from coppernicus.engine.si import xsection
 from coppernicus.engine.si.discontinuities import channel_discontinuities
 from coppernicus.engine.si.extract import (
@@ -109,6 +116,7 @@ from coppernicus.engine.si.extract import (
     extract_channel,
     hold_factors_text,
     merge_band_pct,
+    relevance_cut_keys,
 )
 from coppernicus.engine.si.sections import PathCutter
 from coppernicus.engine.si.stackup import (
@@ -888,12 +896,17 @@ def _load(project_path, channels: Optional[Sequence[str]], session: Session, *, 
 
 def _estimate(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSettings, window_mm, cache,
               max_workers: int, *, cancelled: Cancel = None,
-              cutters: Optional[Dict[int, PathCutter]] = None) -> Dict[str, Any]:
+              cutters: Optional[Dict[int, PathCutter]] = None, material_ranges: bool = False
+              ) -> Dict[str, Any]:
     """The channel's extraction estimate (module docstring "estimate"). Each leg's sections at the
     window are walked by a PathCutter (``channel_sections`` there, the same result); ``cutters``
     (optional) receives them by leg index, for the extraction to reuse (one walk fewer per leg).
-    ``cancelled()`` is asked inside the walks (the engine's Cancelled)."""
-    keys = set()
+    ``cancelled()`` is asked inside the walks (the engine's Cancelled). Besides the cuts: the relevance
+    distance's cuts (section merging: full extractions, shared by every channel with that layer situation)
+    and, with ``material_ranges`` (si extract's D6 ranges), the 2h solves of the ranges (Step E review W I2;
+    ``engine.si.variants.range_solves``), each from cache keys only; ``total_to_solve_count`` is their sum."""
+    from coppernicus.engine.si.variants import range_solves
+    keys, rel_keys, cuts = set(), set(), {}
     for leg in plan.legs:
         if leg.path.track_length_mm <= EPS_MM:
             continue
@@ -902,32 +915,52 @@ def _estimate(board, plan: _Plan, stackup: SiStackup, settings: ExtractorSetting
         if cutters is not None:
             cutters[leg.index] = cutter
         keys |= {cache_key(c, settings) for c in cs.cuts.values()}
+        cuts.update({c.key: c for c in cs.cuts.values()})
+        if engine_extract._SECTMERGE:
+            rel_keys |= relevance_cut_keys(cutter, cs.sections, settings)
     cached = sum(1 for k in keys if cache.get(k) is not None)
     todo = len(keys) - cached
+    rel_todo = sum(1 for k in rel_keys if cache.get(k) is None)
+    ranges = (range_solves(list(cuts.values()), stackup, settings, cache) if material_ranges else
+              {"ranged_defaults_count": 0, "range_solves_count": 0, "range_cached_count": 0})
+    total = todo + rel_todo + ranges["range_solves_count"]
     workers = max_workers if todo >= POOL_MIN_CUTS else 1
-    seconds = todo * SECONDS_PER_CUT
+    seconds = total * SECONDS_PER_CUT
     text = (f"{len(plan.legs)} leg(s), {len(keys)} distinct cut(s) at the default window, {cached} cached: "
-            f"{todo} to solve, about {seconds:.0f} s in one process ({workers} used; window growth and "
-            "subdivision can add cuts)")
+            f"{todo} to solve")
+    if rel_keys:
+        text += (f"; {len(rel_keys)} relevance-distance cut(s) (section merging: full extractions, shared by "
+                 f"every channel with that layer situation), {rel_todo} to solve")
+    if ranges["ranged_defaults_count"]:
+        text += (f"; {ranges['range_solves_count']} 2h solve(s) for the material ranges of "
+                 f"{ranges['ranged_defaults_count']} cited default(s) (D6: each cut that carries one, at "
+                 "both ends of its range and at its nominal, the nominal shared with the merge; merging "
+                 f"lowers it), {ranges['range_cached_count']} cached")
+    text += (f": {total} solve(s) in all, about {seconds:.0f} s in one process ({workers} used; each "
+             f"counted at a full cut's {SECONDS_PER_CUT:g} s, a 2h solve takes less; window growth and "
+             "subdivision can add cuts and their solves)")
     return {"legs": len(plan.legs), "distinct_cuts": len(keys), "cached_cuts": cached, "cuts_to_solve": todo,
-            "time_s": seconds, "workers": workers, "text": text}
+            "relevance_cut_count": len(rel_keys), "relevance_to_solve_count": rel_todo, **ranges,
+            "total_to_solve_count": total, "time_s": seconds, "workers": workers, "text": text}
 
 
 def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, workers: Optional[int] = None,
-                        session: Optional[Session] = None) -> Dict[str, Any]:
+                        session: Optional[Session] = None, quick: bool = False,
+                        material_ranges: bool = True) -> Dict[str, Any]:
     """What :func:`si_extract` would cost, channel by channel (module docstring "estimate"); the
     same checks first: a blocked channel, or one whose estimate fails in the engine, is listed with
     its error ``{channel, error: {code, message, hint}}``, and when no channel is left it is one
-    error, as :func:`si_extract`'s."""
+    error, as :func:`si_extract`'s. ``quick`` and ``material_ranges`` as :func:`si_extract`'s (a quick
+    run's cuts are cached apart: Step F review M11)."""
     session = session or Session()
     path, proj, board, names, plans, blocked, _ = _load(project, channels, session)
-    stackup, settings = _stackup(board, proj, path.name), _settings(proj)
+    stackup, settings = _stackup(board, proj, path.name), _settings(proj, quick)
     n, policy = _workers(workers)
     out = []
     for p in plans:
         try:
             out.append(dict(_estimate(board, p, stackup, settings, proj.si.options.window_mm, default_cache(),
-                                      n), channel=p.name))
+                                      n, material_ranges=material_ranges), channel=p.name))
         except (EngineError, ValueError, RuntimeError) as e:
             blocked.append(_failed(p.name, e))
     if not out:
@@ -1206,18 +1239,19 @@ def _range_doc(r) -> Dict[str, Any]:
             **{f"{q}_{side}_pct": getattr(r, f"{q}_{side}_pct") for q in pct for side in ("minus", "plus")},
             "not_ranged": list(r.not_ranged), "text": r.text, "section_texts": list(r.section_texts),
             "low_end": {"counts": dict(r.counts.get("low", {}))},
-            "high_end": {"counts": dict(r.counts.get("high", {}))}}
+            "high_end": {"counts": dict(r.counts.get("high", {}))},
+            "nominal_2h": {"counts": dict(r.counts.get("nominal", {}))}}
 
 
 def _material_ranges(raw: Sequence[Any], stackup: SiStackup, project: Project, t_r_s: Optional[float],
-                     settings: ExtractorSettings, cache, workers: int, name: str
+                     settings: ExtractorSettings, cache, workers: int, name: str, cancelled: Cancel = None
                      ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """The channel's material ranges (Task 4.1, D6: ``engine.si.variants.material_ranges`` over its legs'
     extractions) as documents; one that fails in the engine is a warning, never the channel's error."""
     from coppernicus.engine.si.variants import material_ranges
     try:
         found = material_ranges(list(raw), stackup, temp_c=project.si_copper_temp_c()[0], t_r_s=t_r_s,
-                                settings=settings, cache=cache, workers=workers)
+                                settings=settings, cache=cache, workers=workers, cancelled=cancelled)
     except Cancelled:
         raise
     except (EngineError, ValueError, RuntimeError) as e:
@@ -1265,7 +1299,7 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
             try:
                 cutters: Dict[int, PathCutter] = {}         # the estimate's walks, reused by the extraction
                 est = _estimate(board, plan, stackup, settings, window_mm, cache, n, cancelled=cancelled,
-                                cutters=cutters)
+                                cutters=cutters, material_ranges=material_ranges)
                 if said is not None:
                     said(plan.name, est)
                 raw: List[Any] = []
@@ -1277,7 +1311,7 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                     if progress is not None:
                         progress(f"{plan.name}: material ranges")
                     ranges[plan.name], notes = _material_ranges(raw, stackup, proj, t_r_s, settings, cache,
-                                                                est["workers"], plan.name)
+                                                                est["workers"], plan.name, cancelled)
                     range_warn += notes
             except meshing.MesherUnavailable as e:
                 raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None

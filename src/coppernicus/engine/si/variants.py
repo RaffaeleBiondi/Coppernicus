@@ -391,8 +391,9 @@ def _counts(raw: Mapping[str, int], keys: Sequence[str]) -> Dict[str, int]:
 
 
 def _no_counts(keys: Sequence[str]) -> Dict[str, Dict[str, int]]:
-    """A range's counts when nothing is extracted (its own dicts, the same keys)."""
-    return {"low": _counts({}, keys), "high": _counts({}, keys)}
+    """A range's counts when nothing is extracted (its own dicts, the same keys): per end and for the
+    nominal cuts' 2h solves."""
+    return {"low": _counts({}, keys), "high": _counts({}, keys), "nominal": _counts({}, keys)}
 
 
 def _legs_counts(exts: Sequence[ChannelExtraction], keys: Sequence[str]) -> Dict[str, int]:
@@ -715,7 +716,7 @@ def _text(d: _Default, affects: str, z: Tuple[float, float], delay: Tuple[float,
 def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtraction]], stackup: SiStackup,
                     *, temp_c: float, t_r_s: Optional[float] = None,
                     settings: Optional[ExtractorSettings] = None, cache: Optional[ExtractionCache] = None,
-                    workers: int = 1) -> List[MaterialRange]:
+                    workers: int = 1, cancelled=None) -> List[MaterialRange]:
     """The range of every default of ``stackup`` (source "default") that the sections of ``extractions``
     use (a channel's legs, in order, or one leg), each varied alone to the ends of its typical range on the
     nominal cuts (module docstring), in the stackup's order (dielectrics, masks, copper). ``stackup``: the
@@ -727,7 +728,8 @@ def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtrac
     use is still listed, with no percentage (None, never 0) and a "not ranged" text saying why. ``t_r_s``
     also gives the copper ranges their conductor loss (None: not estimated, said in the text). Raises
     ValueError for no leg, legs of different settings without ``settings``, a non-finite ``temp_c`` or a
-    non-positive ``t_r_s``."""
+    non-positive ``t_r_s``. The 2h solves of every default share one pool (``workers``) and ask
+    ``cancelled()`` (optional) before each job and result (the engine's Cancelled)."""
     legs = (extractions,) if isinstance(extractions, ChannelExtraction) else tuple(extractions)
     if not legs:
         raise ValueError("no channel extraction to take the ranges of")
@@ -757,19 +759,55 @@ def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtrac
                 if s.cut is not None:
                     no_z.append((li, s))
     out: List[MaterialRange] = []
+    runner = _extract._Runner(workers, cancelled) if _extract._SECTMERGE else None     # one pool (M12)
+    try:
+        for d in _defaults(stackup):
+            if d.kind in ("rho", "alpha"):
+                if segs or no_z:
+                    out.append(_copper_range(d, stackup, segs, skipped, temp_c, t_r_s, settings,
+                                             _no_counts(keys)))
+                continue
+            used = [(li, s) for li, s in segs if _uses(s.cut, d.kind, d.targets)]   # type: ignore[arg-type]
+            if used:
+                out.append(_cut_range(d, stackup, used, skipped, temp_c, t_r_s, settings, cache, workers,
+                                      keys, runner))
+            elif any(_uses(s.cut, d.kind, d.targets) for _, s in no_z):            # type: ignore[arg-type]
+                out.append(_unranged(d, LOSS if d.kind == "loss_tangent" else Z0_DELAY, skipped,
+                                     _no_counts(keys)))
+    finally:
+        if runner is not None:
+            runner.close()
+    return out
+
+
+def range_solves(cuts: Sequence[Cut], stackup: SiStackup, settings: ExtractorSettings,
+                 cache: ExtractionCache) -> Dict[str, int]:
+    """What :func:`material_ranges` would solve for ``cuts`` (an estimate's: the distinct cuts at the starting
+    window, before window growth, merging and the no-reference check; W I2 of the Step E review), counted
+    from cache keys only: per cited default of a dielectric band or a solder mask (copper ρ and α are not
+    re-extracted), the 2h solves of each cut that carries it at both ends of its range, and each such cut's
+    nominal 2h solve (once), less those in ``cache``. ``{"ranged_defaults_count", "range_solves_count"
+    (to solve), "range_cached_count"}``. Without section merging (the full level): 0 nominal solves."""
+    coarse = _extract._SECTMERGE
+    distinct = list({c.key: c for c in cuts}.values())
+    keys: set = set()
+    n = 0
     for d in _defaults(stackup):
         if d.kind in ("rho", "alpha"):
-            if segs or no_z:
-                out.append(_copper_range(d, stackup, segs, skipped, temp_c, t_r_s, settings,
-                                         _no_counts(keys)))
             continue
-        used = [(li, s) for li, s in segs if _uses(s.cut, d.kind, d.targets)]   # type: ignore[arg-type]
-        if used:
-            out.append(_cut_range(d, stackup, used, skipped, temp_c, t_r_s, settings, cache, workers, keys))
-        elif any(_uses(s.cut, d.kind, d.targets) for _, s in no_z):            # type: ignore[arg-type]
-            out.append(_unranged(d, LOSS if d.kind == "loss_tangent" else Z0_DELAY, skipped,
-                                 _no_counts(keys)))
-    return out
+        used = [c for c in distinct if _uses(c, d.kind, d.targets)]
+        n += bool(used)
+        lo, hi = d.material.typical_range
+        for c in used:
+            if coarse:
+                keys.add(_extract.cache_key(c, settings, kind="2h"))
+            for v in (lo, hi):
+                v_cut = cut_with(c, d.key, v)
+                keys.add(_extract.cache_key(v_cut, settings, kind="2h") if coarse
+                         else _extract.cache_key(v_cut, settings))
+    cached = sum(1 for k in keys if cache.get(k) is not None)
+    return {"ranged_defaults_count": n, "range_solves_count": len(keys) - cached,
+            "range_cached_count": cached}
 
 
 def _unranged(d: _Default, affects: str, left: Sequence[str], counts: Dict[str, Dict[str, int]]
@@ -789,22 +827,35 @@ def _unranged(d: _Default, affects: str, left: Sequence[str], counts: Dict[str, 
 
 def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSegment]],
                skipped: Sequence[str], temp_c: float, t_r_s: Optional[float], settings: ExtractorSettings,
-               cache: ExtractionCache, workers: int, keys: Sequence[str]) -> MaterialRange:
+               cache: ExtractionCache, workers: int, keys: Sequence[str], runner=None) -> MaterialRange:
     """A default's range on its bands or masks (all of them together): the used cuts extracted again at
-    both ends (module docstring)."""
+    both ends (module docstring); at the 2h level (section merging) through ``runner`` (the caller's pool,
+    closed by the caller; None: one of its own), the nominal cuts' 2h solves counted apart ("nominal")."""
     lo, hi = d.material.typical_range
     ends: Dict[str, Tuple[Dict[str, Cut], Dict[str, object], Dict[str, int]]] = {}
     nominal: Dict[str, Optional[Tuple[float, float, float]]] = {}
+    nominal_counts = _counts({}, keys)
     coarse = _extract._SECTMERGE
-    runner = _extract._Runner(workers) if coarse else None
+    own = runner is None and coarse
+    if own:
+        runner = _extract._Runner(workers)
     try:
-        if runner is not None:
-            nominal = _extract.coarse_lines([s.cut for _, s in used], settings, cache, runner, {})  # type: ignore
+        if coarse:
+            before, solved = dict(cache.stats), {}                 # type: ignore[var-annotated]
+            nominal = _extract.coarse_lines([s.cut for _, s in used], settings, cache, runner,  # type: ignore
+                                            solved)
+            after = cache.stats
+            raw = {k: after[k] - before.get(k, 0) for k in after}
+            distinct = {s.cut.key for _, s in used}                                 # type: ignore[union-attr]
+            raw.update(solves=solved.get("coarse_solves", 0), distinct_cuts=len(distinct),
+                       cut_hits=len(distinct) - solved.get("coarse_solves", 0)
+                       - solved.get("coarse_failures", 0))
+            nominal_counts = _counts(raw, keys)
         for end, v in (("low", lo), ("high", hi)):
             varied: Dict[str, Cut] = {}
             for _, s in used:
                 varied.setdefault(s.cut.key, cut_with(s.cut, d.key, v))           # type: ignore[union-attr]
-            if runner is None:
+            if not coarse:
                 batch = extract_cuts(list(varied.values()), settings, cache=cache, workers=workers)
                 ends[end] = (varied, batch.extractions, _counts(batch.counts, keys))
                 continue
@@ -814,11 +865,12 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
             raw = {k: after[k] - before.get(k, 0) for k in after}
             distinct = {c.key for c in varied.values()}
             raw.update(solves=solved.get("coarse_solves", 0), distinct_cuts=len(distinct),
-                       cut_hits=len(distinct) - solved.get("coarse_solves", 0))
+                       cut_hits=len(distinct) - solved.get("coarse_solves", 0)
+                       - solved.get("coarse_failures", 0))
             ends[end] = (varied, got, _counts(raw, keys))         # type: ignore[assignment]
     finally:
-        if runner is not None:
-            runner.close()
+        if own:
+            runner.close()                                         # type: ignore[union-attr]
     loss = d.kind == "loss_tangent"
     affects = LOSS if loss else Z0_DELAY
     rows: List[SectionRange] = []
@@ -836,7 +888,11 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
             got[end] = (cut, done.get(cut.key))                                # type: ignore[attr-defined]
         if coarse:
             nom = nominal.get(s.cut.key)                                       # type: ignore[union-attr]
-            bad = [end for end, (_, x) in got.items() if x is None or nom is None]
+            if nom is None:                     # review M12: the nominal's own 2h solve, not an end's
+                left.append(f"{_seg_label(li, s)}: its nominal cut was not solved at 2h (the range's ends "
+                            "are ratios to it)")
+                continue
+            bad = [end for end, (_, x) in got.items() if x is None]
         else:
             bad = [end for end, (_, x) in got.items() if x is None or x.z_line_ohm is None]   # type: ignore
         if bad:
@@ -871,8 +927,9 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
                 except ValueError as err:
                     left.append(f"{_seg_label(li, s)}: no α_d at f_k ({err})")
         rows.append(SectionRange(**row))
+    counts = {**{end: c for end, (_, _, c) in ends.items()}, "nominal": nominal_counts}
     if not rows:
-        return _unranged(d, affects, left, {end: c for end, (_, _, c) in ends.items()})
+        return _unranged(d, affects, left, counts)
     z = _spread([x / r.z_ohm - 1.0 for r in rows for x in (r.z_low_end_ohm, r.z_high_end_ohm)])
     legs = _leg_delays(rows)
     delay = _spread([x / t - 1.0 for _, t, a, b in legs for x in (a, b) if t > 0])
@@ -893,8 +950,7 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
         key=d.key, what=d.what, value=m_.value, source=m_.source, citation=m_.citation, low=lo, high=hi,
         affects=affects, z_minus_pct=z[0], z_plus_pct=z[1], delay_minus_pct=delay[0], delay_plus_pct=delay[1],
         loss_minus_pct=loss_spread[0], loss_plus_pct=loss_spread[1], targets=d.targets, sections=tuple(rows),
-        leg_delays_s=legs, not_ranged=tuple(left), counts={end: c for end, (_, _, c) in ends.items()},
-        text=_text(d, affects, z, delay, extra))
+        leg_delays_s=legs, not_ranged=tuple(left), counts=counts, text=_text(d, affects, z, delay, extra))
 
 
 def _coarse_end(e: CutExtraction, nominal: Tuple[float, float, float], end: Tuple[float, float, float]

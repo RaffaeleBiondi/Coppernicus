@@ -704,6 +704,44 @@ def test_ranges_rerun_solve_nothing(default_strip):
             assert r.counts[end]["cut_hits"] == r.counts[end]["distinct_cuts"]
 
 
+def test_the_nominal_2h_solves_are_counted_failures_named_and_one_pool_serves_every_default(
+        default_strip, tmp_path, monkeypatch):
+    """Step F review M12: the nominal cuts' 2h solves are in each range's counts ("nominal"); a nominal cut
+    not solved at 2h is said as such (not as an end's failure); every default's 2h solves share one pool,
+    given ``cancelled`` (the engine's Cancelled stops it)."""
+    from coppernicus.engine import Cancelled
+    board, st, ext, ranges, cache = default_strip
+    if not X._SECTMERGE:
+        pytest.skip("the 2h ranges are the section-merging level's")
+    assert all("nominal" in r.counts for r in ranges.values())
+    fresh = _fresh(tmp_path)
+    runners = []
+    real = X._Runner
+
+    class Counted(real):
+        def __init__(self, *a, **k):
+            runners.append(1)
+            super().__init__(*a, **k)
+    monkeypatch.setattr(X, "_Runner", Counted)
+    got = V.material_ranges(ext, st, temp_c=20.0, t_r_s=1e-9, cache=fresh)
+    assert len(runners) == 1 and sum(1 for r in got if r.counts["nominal"]["solves"]) >= 1
+    nominal = {s.cut.key for s in ext.segments}
+    real_coarse = X.coarse_lines
+
+    def no_nominal(cuts, *a, **k):
+        out = real_coarse(cuts, *a, **k)
+        return {key: (None if key in nominal else v) for key, v in out.items()}
+    monkeypatch.setattr(X, "coarse_lines", no_nominal)
+    eps = V.material_ranges(ext, st, temp_c=20.0, t_r_s=1e-9, cache=_fresh(tmp_path / "b"))
+    r = next(x for x in eps if x.key.startswith("epsilon_r"))
+    assert any("its nominal cut was not solved at 2h" in t for t in r.not_ranged)
+    assert not any("not extracted at the" in t for t in r.not_ranged)
+    monkeypatch.setattr(X, "coarse_lines", real_coarse)
+    with pytest.raises(Cancelled):
+        V.material_ranges(ext, st, temp_c=20.0, t_r_s=1e-9, cache=_fresh(tmp_path / "c"),
+                          cancelled=lambda: True)
+
+
 def test_examples_show_the_z0_range_of_every_assumed_material():
     """Gate (E4 M4, ruling V-I1): on the board the SI example projects use (examples/si/si.kicad_pcb, the
     channel CLK: U1.1 → R1 → U2.1 over GND on In1.Cu, two legs) every material the result assumes (a

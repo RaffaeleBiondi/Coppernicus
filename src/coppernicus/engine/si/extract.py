@@ -1818,6 +1818,33 @@ def _stored_line(stored: Optional[dict]) -> Optional[Tuple[float, float]]:
     return float(z), float(d)
 
 
+def _relevance_plan(cutter: PathCutter, sections: Sequence[Section], check=None
+                    ) -> Dict[tuple, Tuple[float, Cut, List[Tuple[float, Cut, Cut]]]]:
+    """Per layer situation of ``sections``: its h, its first section's cut and its d_rel cuts
+    (:func:`_d_rel_cuts`, filled over :func:`_situation_layers`; none where no plane spans the line).
+    ``check()`` per section."""
+    union = _situation_layers(sections)
+    reps: Dict[tuple, Tuple[float, Cut, List[Tuple[float, Cut, Cut]]]] = {}
+    for s in sections:
+        if check is not None:
+            check()
+        k = situation_key(s.cut)
+        if k in reps:
+            continue
+        w0 = cutter.layer_window_mm(s.layer_id)
+        h = w0 / DEFAULT_WINDOW_H_FACTOR
+        reps[k] = (h, s.cut, _d_rel_cuts(s.cut, w0, h, union[k]) if _slabs(s.cut) else [])
+    return reps
+
+
+def relevance_cut_keys(cutter: PathCutter, sections: Sequence[Section], settings: ExtractorSettings
+                       ) -> set:
+    """The cache keys (kind "d_rel") of every d_rel cut that :func:`extract_channel` solves for ``sections``
+    (the sections at the starting window: an estimate's count; W I2 of the Step E review)."""
+    return {cache_key(c, settings, kind="d_rel") for _, _, grid in _relevance_plan(cutter, sections).values()
+            for _, f, e in grid for c in (f, e)}
+
+
 def _relevance(cutter: PathCutter, sections: Sequence[Section], settings: ExtractorSettings,
                cache: ExtractionCache, runner: "_Runner", counts: Dict[str, int],
                notes: Optional[List[str]] = None) -> Dict[tuple, Relevance]:
@@ -1828,16 +1855,7 @@ def _relevance(cutter: PathCutter, sections: Sequence[Section], settings: Extrac
     counters over them prefixed ``d_rel_``: review M12). A failed solve is in its situation's
     ``Relevance.failures`` (its error) and in ``notes``, as a cache write problem is (never dropped)."""
     before = dict(cache.stats)
-    union = _situation_layers(sections)
-    reps: Dict[tuple, Tuple[float, Cut, List[Tuple[float, Cut, Cut]]]] = {}
-    for s in sections:
-        runner.check()
-        k = situation_key(s.cut)
-        if k in reps:
-            continue
-        w0 = cutter.layer_window_mm(s.layer_id)
-        h = w0 / DEFAULT_WINDOW_H_FACTOR
-        reps[k] = (h, s.cut, _d_rel_cuts(s.cut, w0, h, union[k]) if _slabs(s.cut) else [])
+    reps = _relevance_plan(cutter, sections, runner.check)
     got: Dict[str, Optional[Tuple[float, float]]] = {}
     todo: Dict[str, Cut] = {}
     for _, _, grid in reps.values():
