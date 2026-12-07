@@ -69,7 +69,8 @@ def _not_this_build() -> str | None:
 
 _WHY = _not_this_build()
 if _WHY:
-    pytest.skip(f"{_WHY}: the segment recovery fix is in coppermesh 0.1.1 and in tools/mesher_rs", allow_module_level=True)
+    pytest.skip(f"{_WHY}: the segment recovery fix is in coppermesh 0.1.1 and in tools/mesher_rs",
+                allow_module_level=True)
 
 
 def _section(width_mm: float) -> CrossSection:
