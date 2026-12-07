@@ -248,6 +248,22 @@ MERGE_TOL_PCT = 0.1
 COARSE_NOISE_PCT = 0.06
 #: The level the merge compares (the full extraction's 2h level: the finest × 2).
 COARSE_REFINEMENT = 0.5
+#: The coarse levels a merge or a material range may compare, by name: the refinement of the finest mesh.
+COARSE_LEVELS = {"2h": 0.5, "4h": 0.25, "8h": 0.125}
+#: The 4h level's noise (%), measured as COARSE_NOISE_PCT was: the same 366 mirror pairs of the synthetic
+#: dense board (tests/test_si_sections_batch.py's dense_board, every asymmetric cut at the default window
+#: solved in both orientations), each solved on the 4h mesh: |ΔZ| median 0.025 %, p90 0.058 %, the largest
+#: 0.130 % (delay at most 0.038 %; the same run gave 0.052 % at 2h, as before), rounded up so that it covers
+#: its own evidence. The quick level's merge band is QUICK_MERGE_TOL_PCT − D_REL_THRESHOLD_PCT − this.
+COARSE_4H_NOISE_PCT = 0.15
+#: The quick level's merge tolerance (%, owner ruling 2026-12-07): 1/5 of the quick level's default 5 %
+#: target, as the full level's 0.1 % is 1/5 of its 0.5 %. A constant, not an option: quick's extraction never
+#: depends on ``quick_error_pct`` (nor on ``merge_tolerance_pct``, the full level's).
+QUICK_MERGE_TOL_PCT = 1.0
+#: The quick level's subdivision limit (%, owner ruling 2026-12-07): a non-uniform piece is split while its
+#: variation exceeds this. A constant (not tied to ``quick_error_pct``: the extraction does not depend on the
+#: judgement's target); the full level's limit stays ``variation_share`` × ``extraction_error_pct``.
+QUICK_VARIATION_LIMIT_PCT = 1.0
 #: The quantum (mm) of the copper positions compared by pruning (0.1 µm: a shift below it moves Z by far
 #: less than D_REL_THRESHOLD).
 NEAR_QUANTUM_MM = 1e-4
@@ -435,7 +451,7 @@ class ExtractorSettings:
     ``merge_tolerance_pct``: the section merge's tolerance (:data:`MERGE_TOL_PCT`); ``quick``: the quick
     level (:data:`QUICK_FACTOR`: 4h and 2h solves per cut, stored apart from full-accuracy results);
     ``quick_error_pct``: the quick level's target (:data:`QUICK_TARGET_PCT`; a judgement only, not in
-    :meth:`solve_key`: the subdivision keeps ``control.target_error_pct`` in both levels)."""
+    :meth:`solve_key`: quick's subdivision limit is :data:`QUICK_VARIATION_LIMIT_PCT`)."""
     etch_top_width_reduction_mm_per_mm: float = 0.0
     etch_inner_base: str = "bottom"
     etch_base_by_layer: Tuple[Tuple[str, str], ...] = ()
@@ -1973,13 +1989,14 @@ class _Window:
     reference_beyond: bool
     failed: Optional[str] = None
     capped: bool = False                  # stopped at the cap, spec A9 not confirmed there
+    probed: bool = True                   # coupling beyond the final window probed (not: quick with d_rel)
 
 
 _CUTS, _PROBES = "cuts", "probes"           # what a _grow generator asks for
 
 
 def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings,
-          d_rel_mm: Optional[float] = None):
+          d_rel_mm: Optional[float] = None, probe: bool = True):
     """Spec A9's window of section ``s`` (module docstring), as a generator: each round it first
     yields (_CUTS, the cuts it will take: (position, window, toward) each), to be sent None once the
     driver may have evaluated them together with other sections' (the cutter keeps them); then, when
@@ -1988,7 +2005,10 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
     same order; it returns the :class:`_Window`. A window whose doubled window would pass the cap is
     final, its doubled window never walked (module docstring: a capped section). With ``d_rel_mm``
     (section merging), copper cut by the window's edge counts only when its net or floating island has
-    copper within d_rel of the line (:func:`_near_clipped`)."""
+    copper within d_rel of the line (:func:`_near_clipped`). ``probe`` False (the quick level where d_rel is
+    known, owner ruling 2026-12-07): no probe is solved, the window grows for the two geometric reasons only
+    and the copper beyond it is not checked (its effect on the line's Z is within the d_rel bound: the window
+    is at least the default, beyond d_rel; its coupling Kb is not known)."""
     w, reasons = w0, []
     cap = settings.max_window_factor * w0 * (1 + 1e-12)
     while True:
@@ -2021,7 +2041,7 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
             if clipped:
                 continue
             probes.append((cut_2, cut_w.window_mm))
-        if clipped and _SECTMERGE:          # the round grows anyway: its probes' Kb would not be used
+        if (clipped and _SECTMERGE) or not probe:   # the round grows anyway, or quick with d_rel: no probe
             probes = []
         found = (yield _PROBES, probes) if probes else []
         for kb_by_net in found:
@@ -2039,7 +2059,7 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
                        + ", ".join(f"{n} Kb {k:.3g}" for n, k in sorted(strong.items()))
                        + f" ≥ {settings.kb_limit:g}")
         if not now:
-            return _Window(w, pieces, reasons, [], sorted(clipped), beyond, ref_beyond)
+            return _Window(w, pieces, reasons, [], sorted(clipped), beyond, ref_beyond, probed=probe)
         reasons += [f"{r}: grown to {w2:g} mm" for r in now]
         w = w2
 
@@ -2072,7 +2092,9 @@ def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Option
         w0 = window_mm if window_mm is not None else cutter.layer_window_mm(s.layer_id)
         rows.append([s, w0, None, None])
         rel = relevance.get(situation_key(s.cut)) if relevance else None
-        advance(k, _grow(cutter, s, w0, settings, None if rel is None else rel.d_rel_mm), None)
+        d_rel = None if rel is None else rel.d_rel_mm
+        probe = not (settings.quick and d_rel is not None)     # quick with d_rel: no probe (2026-12-07)
+        advance(k, _grow(cutter, s, w0, settings, d_rel, probe=probe), None)
     rounds = 0
     while live:
         runner.check()
@@ -2184,11 +2206,12 @@ def _prune(grown, final: List[List[_Piece]], relevance: Dict[tuple, Relevance], 
     counts["pieces_joined"] = joined
 
 
-def _coarse_job(cut: Cut, settings: ExtractorSettings) -> Tuple[float, float, float]:
-    """A cut's line Z (Ω), delay (s/m) and C_tanδ[0, 0] (F/m) on the 2h level (COARSE_REFINEMENT: the full
-    extraction's own 2h mesh), no extrapolation: also a pool worker's job."""
+def _coarse_job(cut: Cut, settings: ExtractorSettings, level: str = "2h") -> Tuple[float, float, float]:
+    """A cut's line Z (Ω), delay (s/m) and C_tanδ[0, 0] (F/m) on a coarse ``level`` of the full extraction's
+    own sequence (:data:`COARSE_LEVELS`; "2h": COARSE_REFINEMENT), no extrapolation: also a pool worker's
+    job."""
     sec = cut_cross_section(cut, settings).section
-    r = solve(sec, resolved(sec, settings.mesh).refined(COARSE_REFINEMENT))
+    r = solve(sec, resolved(sec, settings.mesh).refined(COARSE_LEVELS[level]))
     z, d, _ = _line_terms(np.asarray(r.c_f_per_m), np.asarray(r.c0_f_per_m))
     return float(z), float(d), float(np.asarray(r.c_tand_f_per_m)[0, 0])
 
@@ -2203,19 +2226,23 @@ def _stored_coarse(stored: Optional[dict]) -> Optional[Tuple[float, float, float
 
 
 def coarse_lines(cuts: Sequence[Cut], settings: ExtractorSettings, cache: ExtractionCache, runner: "_Runner",
-                 counts: Dict[str, int], notes: Optional[List[str]] = None, stage: str = "2h solves"
-                 ) -> Dict[str, Optional[Tuple[float, float, float]]]:
-    """:func:`_coarse_job` of every distinct cut, by cut key, through ``cache`` (kind "2h": the same entry
-    for a cut and its mirror, solved in the key's orientation), each stored as soon as it is solved; None:
-    not solved. ``counts`` ``coarse_solves`` grows by the cuts solved, ``coarse_failures`` by those that
-    failed; ``notes`` (optional) receives each failure and each cache write problem (review M12: never
-    dropped). The batch is counted to ``runner.progress`` as ``stage``."""
+                 counts: Dict[str, int], notes: Optional[List[str]] = None, stage: str = "2h solves",
+                 level: str = "2h") -> Dict[str, Optional[Tuple[float, float, float]]]:
+    """:func:`_coarse_job` of every distinct cut on ``level`` ("2h", "4h": :data:`COARSE_LEVELS`), by cut
+    key, through ``cache`` (the level's name is the entry's kind: the same entry for a cut and its mirror,
+    solved in the key's orientation, and for every run that asks that level: its numbers do not depend on the
+    run's level), each stored as soon as it is solved; None: not solved. ``counts`` ``coarse_solves`` grows by
+    the cuts solved, ``coarse_failures`` by those that failed; ``notes`` (optional) receives each failure and
+    each cache write problem (review M12: never dropped). The batch is counted to ``runner.progress`` as
+    ``stage``."""
+    if level not in COARSE_LEVELS:
+        raise ValueError(f"level must be one of {', '.join(COARSE_LEVELS)}, not {level!r}")
     got: Dict[str, Optional[Tuple[float, float, float]]] = {}
     todo: Dict[str, Tuple[str, Cut]] = {}
     for c in cuts:
         if c.key in got or c.key in todo:
             continue
-        key = cache_key(c, settings, kind="2h")
+        key = cache_key(c, settings, kind=level)
         stored = _stored_coarse(cache.get(key))
         if stored is not None:
             got[c.key] = stored
@@ -2231,18 +2258,18 @@ def coarse_lines(cuts: Sequence[Cut], settings: ExtractorSettings, cache: Extrac
                                               "c_tand_f_per_m": zd[2]})
         if tick is not None:
             tick()
-    results, _ = runner.map(_coarse_job, [(c, settings) for _, c in todo.values()], finished)
+    results, _ = runner.map(_coarse_job, [(c, settings, level) for _, c in todo.values()], finished)
     failed = 0
     for i, (ck, (zd, err)) in enumerate(zip(todo, results)):
         got[ck] = None if err is not None else zd                     # type: ignore[assignment]
         if err is None:
             problem = problems[i]
             if problem and notes is not None:
-                notes.append(f"2h solve: {problem}")
+                notes.append(f"{level} solve: {problem}")
         else:
             failed += 1
             if notes is not None:
-                notes.append(f"a 2h solve failed ({err}): its cut is not merged or ranged")
+                notes.append(f"a {level} solve failed ({err}): its cut is not merged or ranged")
     counts["coarse_solves"] = counts.get("coarse_solves", 0) + len(todo) - failed
     counts["coarse_failures"] = counts.get("coarse_failures", 0) + failed
     return got
@@ -2254,21 +2281,57 @@ def _spread_pct(values: Sequence[Tuple[float, float]]) -> float:
     return 100.0 * max(max(zs) / min(zs) - 1.0, max(ds) / min(ds) - 1.0)
 
 
-def merge_band_pct(tolerance_pct: float) -> float:
-    """The band the members of a merge group must fit at 2h: the tolerance less D_REL_THRESHOLD_PCT and
-    COARSE_NOISE_PCT (≤ 0: nothing merges)."""
-    return tolerance_pct - D_REL_THRESHOLD_PCT - COARSE_NOISE_PCT
+def merge_band_pct(tolerance_pct: float, noise_pct: float = COARSE_NOISE_PCT,
+                   relevance_pct: float = D_REL_THRESHOLD_PCT) -> float:
+    """The band the members of a merge group must fit at the merge's level: the tolerance less the relevance
+    threshold and the level's noise (the full level: D_REL_THRESHOLD_PCT and COARSE_NOISE_PCT at 2h; ≤ 0:
+    nothing merges)."""
+    return tolerance_pct - relevance_pct - noise_pct
+
+
+class MergeRules(NamedTuple):
+    """What a level's section merge compares (:func:`merge_rules`): the coarse ``level`` ("2h", "4h"), the
+    ``tolerance_pct``, that level's ``noise_pct`` and the relevance threshold ``relevance_pct``; ``band_pct``
+    the band the members must fit (:func:`merge_band_pct`)."""
+    level: str
+    tolerance_pct: float
+    noise_pct: float
+    relevance_pct: float
+
+    @property
+    def band_pct(self) -> float:
+        return merge_band_pct(self.tolerance_pct, self.noise_pct, self.relevance_pct)
+
+
+def merge_rules(settings: ExtractorSettings) -> MergeRules:
+    """The section merge of ``settings``' level: the full level at 2h with ``merge_tolerance_pct`` and
+    COARSE_NOISE_PCT; the quick level at 4h with QUICK_MERGE_TOL_PCT and COARSE_4H_NOISE_PCT (owner ruling
+    2026-12-07); both with D_REL_THRESHOLD_PCT."""
+    if settings.quick:
+        return MergeRules("4h", QUICK_MERGE_TOL_PCT, COARSE_4H_NOISE_PCT, D_REL_THRESHOLD_PCT)
+    return MergeRules("2h", settings.merge_tolerance_pct, COARSE_NOISE_PCT, D_REL_THRESHOLD_PCT)
+
+
+def variation_limit_pct(settings: ExtractorSettings) -> float:
+    """The variation along a non-uniform piece above which it is split: ``variation_share`` × the extraction
+    target on the full level, QUICK_VARIATION_LIMIT_PCT on the quick level (a constant: the extraction does
+    not depend on ``quick_error_pct``)."""
+    if settings.quick:
+        return QUICK_VARIATION_LIMIT_PCT
+    return settings.variation_share * settings.control.target_error_pct
 
 
 def _merge(grown, final: List[List[_Piece]], settings: ExtractorSettings, cache: ExtractionCache,
            runner: "_Runner", counts: Dict[str, int], notes: Optional[List[str]] = None) -> None:
-    """Section merging at 2h, in place: maximal runs of adjacent pieces on one layer, of one line width (a
-    merged segment takes its first section's width, hence its R_dc, for its whole length: review M6), with one
-    window and one set of reference nets, no discontinuity between them and no blocking reason, whose every
-    cut's 2h Z and delay fit :func:`merge_band_pct` together, become one uniform piece: its cut the member cut
-    nearest the group's median 2h Z (one full extraction), its length the members' sum. Only pieces with a
-    candidate neighbour are solved at 2h."""
-    band = merge_band_pct(settings.merge_tolerance_pct)
+    """Section merging at the level's coarse mesh (:func:`merge_rules`: 2h on the full level, 4h on the
+    quick one), in place: maximal runs of adjacent pieces on one layer, of one line width (a merged segment
+    takes its first section's width, hence its R_dc, for its whole length: review M6), with one window and one
+    set of reference nets, no discontinuity between them and no blocking reason, whose every cut's coarse Z
+    and delay fit the band together, become one uniform piece: its cut the member cut nearest the group's
+    median coarse Z (one extraction at the run's level), its length the members' sum. Only pieces with a
+    candidate neighbour are solved on the coarse mesh."""
+    rules = merge_rules(settings)
+    band = rules.band_pct
     flat = [(k, p) for k, pieces in enumerate(final) for p in pieces]
     counts["merge_groups"] = counts["pieces_merged"] = 0
 
@@ -2294,7 +2357,7 @@ def _merge(grown, final: List[List[_Piece]], settings: ExtractorSettings, cache:
             or (i + 1 < len(flat) and fits(flat[i], flat[i + 1]))]
     cuts_of = lambda p: [p.cut] if p.uniform else [p.cut_start, p.cut, p.cut_end]      # noqa: E731
     coarse = coarse_lines([c for i in cand for c in cuts_of(flat[i][1])], settings, cache, runner, counts,
-                          notes, "section merging, 2h solves")
+                          notes, f"section merging, {rules.level} solves", rules.level)
     cand_set = set(cand)
     groups: List[List[int]] = []
     vals: List[List[Tuple[float, float]]] = []
@@ -2450,10 +2513,11 @@ def _weighed(fn, *job):
 
 
 def _admission_class(fn, job: tuple) -> Tuple[str, int]:
-    """A job's admission class: its function and its cut's window width by octave (the mesh, and so the
-    memory, grows with the window)."""
+    """A job's admission class: its function (with a coarse job's level other than 2h: a coarser mesh takes
+    less memory) and its cut's window width by octave (the mesh, and so the memory, grows with the window)."""
     lo, hi = job[0].window_mm
-    return fn.__name__, int(round(math.log2(max(hi - lo, 1e-6))))
+    name = fn.__name__ if len(job) < 3 or job[2] == "2h" else f"{fn.__name__} {job[2]}"
+    return name, int(round(math.log2(max(hi - lo, 1e-6))))
 
 
 class BatchProgress(NamedTuple):
@@ -2840,7 +2904,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     t_sections = time.perf_counter()
     counts = {"probes": 0, "probes_parallel": 0}
     target = settings.control.target_error_pct
-    limit = settings.variation_share * target
+    limit = variation_limit_pct(settings)
     issues: List[Union[SectionIssue, ExtractIssue]] = []
     # Task 1.4's "window_edge" and "floating" issues say its cut is not yet solver input: here the
     # window grows (what is left is a window_cap issue) and floating copper is charge-neutral
@@ -2871,6 +2935,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                                        f"({settings.max_window_factor:g} × {w0:g} mm): {r}", section=s.index))
         grown.append((s, w0, g, blocking))
     counts["window_capped_sections"] = sum(1 for _, _, g, _ in grown if g.capped)
+    counts["sections_not_probed"] = sum(1 for _, _, g, _ in grown if not g.probed and not g.capped)
     t_grow = time.perf_counter()
 
     # P, M (section merging): strict pruning within d_rel, then merging at 2h
@@ -2986,6 +3051,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                                        "such pieces into a neighbour)", section=s.index))
 
     # D: the segments
+    rules = merge_rules(settings)
     segments: List[LineSegment] = []
     for (s, w0, g, blocking), pieces in zip(grown, final):
         nxt0 = max(g.beyond_kb.items(), key=lambda kv: kv[1]) if g.beyond_kb else (None, None)
@@ -3050,8 +3116,8 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                 window_capped=g.capped, members=p.members,
                 spans_sections=tuple(grown[kk][0].index for kk in p.sections),
                 merge_bound_pct=None if p.merge_spread_pct is None else
-                p.merge_spread_pct + COARSE_NOISE_PCT + D_REL_THRESHOLD_PCT,
-                relevance_bound_pct=D_REL_THRESHOLD_PCT if p.pruned and p.merge_spread_pct is None else None,
+                p.merge_spread_pct + rules.noise_pct + rules.relevance_pct,
+                relevance_bound_pct=rules.relevance_pct if p.pruned and p.merge_spread_pct is None else None,
                 hold_bound_pct=HOLD_BOUND_PCT if any(_is_held(c) for c in (p.cut_start, p.cut, p.cut_end))
                 else None))
     t_end = time.perf_counter()
@@ -3070,7 +3136,9 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                        "run-time bound: the largest window whose walk a real-board measurement kept under a "
                        "minute, 21-47 s at 4 × against 86-604 s at 8 ×), subdivision up to "
                        f"{settings.max_subdivision_depth} halvings and {settings.min_segment_mm:g} mm "
-                       f"pieces, variation share {settings.variation_share:g} of the {target:g} % target")
+                       "pieces, " + (f"variation limit {limit:g} % (the quick level's, a constant)"
+                                     if settings.quick else f"variation share {settings.variation_share:g} "
+                                     f"of the {target:g} % target"))
     if counts.get("sections_held_far"):
         assumptions.append(hold_text())
     if workers > 1:

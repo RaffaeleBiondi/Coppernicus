@@ -113,7 +113,6 @@ from coppernicus.engine.si import extract as engine_extract
 from coppernicus.engine.si import xsection
 from coppernicus.engine.si.discontinuities import channel_discontinuities
 from coppernicus.engine.si.extract import (
-    COARSE_NOISE_PCT,
     D_REL_THRESHOLD_PCT,
     EXTRACTOR_VERSION,
     HOLD_BOUND_PCT,
@@ -126,8 +125,9 @@ from coppernicus.engine.si.extract import (
     default_cache,
     extract_channel,
     hold_factors_text,
-    merge_band_pct,
+    merge_rules,
     relevance_cut_keys,
+    variation_limit_pct,
 )
 from coppernicus.engine.si.sections import PathCutter
 from coppernicus.engine.si.stackup import (
@@ -933,7 +933,7 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     distance's cuts (section merging: full extractions, shared by every channel with that layer situation)
     and, with ``material_ranges`` (si extract's D6 ranges), the 2h solves of the ranges (Step E review W I2;
     ``engine.si.variants.range_solves``), each from cache keys only; ``total_to_solve_count`` is their sum."""
-    from coppernicus.engine.si.variants import range_solves
+    from coppernicus.engine.si.variants import range_level, range_solves
     keys, rel_keys, cuts = set(), set(), {}
     for leg in plan.legs:
         if leg.path.track_length_mm <= EPS_MM:
@@ -962,7 +962,8 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
         text += (f"; {len(rel_keys)} relevance-distance cut(s) (section merging: full extractions, shared by "
                  f"every channel with that layer situation), {rel_todo} to solve")
     if ranges["ranged_defaults_count"]:
-        text += (f"; {ranges['range_solves_count']} 2h solve(s) for the material ranges of "
+        text += (f"; {ranges['range_solves_count']} {range_level(settings)} solve(s) for the material "
+                 "ranges of "
                  f"{ranges['ranged_defaults_count']} cited default(s) (D6: each cut that carries one, at "
                  "both ends of its range and at its nominal, the nominal shared with the merge; merging "
                  f"lowers it), {ranges['range_cached_count']} cached")
@@ -1035,7 +1036,7 @@ def _segment(s, settings: ExtractorSettings) -> SiSegment:
     e = s.extraction
     z = None if e is None else _f(e.z_line_ohm)
     d = None if z is None else _f(e.delay_s_per_m)
-    limit = settings.variation_share * settings.control.target_error_pct
+    limit = variation_limit_pct(settings)
     return SiSegment(
         index=s.index, start_mm=float(s.start_mm), end_mm=float(s.end_mm), layer=s.layer,
         width_mm=float(s.width_mm), uniform=bool(s.uniform), depth=int(s.depth), z_ohm=z,
@@ -1172,14 +1173,27 @@ MERGE_COUNTS = ("d_rel_situations", "d_rel_solves", "pieces_before_pruning", "pi
 def _quick_warning(n_segments: int, settings: ExtractorSettings) -> str:
     """The channel's one warning for the quick level (Task sectmerge, opt-in; its target: owner ruling
     2026-12-05)."""
-    from coppernicus.engine.si.extract import QUICK_TEXT
+    from coppernicus.engine.si.extract import (
+        COARSE_4H_NOISE_PCT,
+        QUICK_MERGE_TOL_PCT,
+        QUICK_TEXT,
+        QUICK_VARIATION_LIMIT_PCT,
+    )
     t = settings.quick_error_pct
     which = "the default" if t == QUICK_TARGET_PCT else f"set; default {QUICK_TARGET_PCT:g} %"
+    merged = (f"the quick level also merges sections on the 4h mesh (tolerance "
+              f"{QUICK_MERGE_TOL_PCT:g} %, its 4h noise allowance {COARSE_4H_NOISE_PCT:g} %, the bound "
+              "added to each merged section's estimate), splits a non-uniform piece while it varies by "
+              f"more than {QUICK_VARIATION_LIMIT_PCT:g} %, takes the material ranges on the 4h mesh, and "
+              "probes no coupling beyond the window where the relevance distance d_rel is known (the window "
+              "still grows for copper its edge cuts within d_rel and for reference copper reaching a side "
+              "wall): copper beyond the window moves Z by at most the d_rel threshold "
+              f"{D_REL_THRESHOLD_PCT:g} %, its near-end coupling is not checked")
     return (f"{QUICK_TEXT}: every one of the channel's {n_segments} sections (each flagged quick in the "
             f"document), each within the quick target {t:g} % ({which}, si.options.quick_error_pct: half the "
             "usual ±10 % fabrication tolerance, for exploring and comparing variants) when its own estimate "
-            f"is at most that, else above it (reported, never a fail); {QUICK_EVIDENCE}; where a result lies "
-            "close to a limit, the full level (run without quick, its error control and its "
+            f"is at most that, else above it (reported, never a fail); {QUICK_EVIDENCE}; {merged}; where a "
+            "result lies close to a limit, the full level (run without quick, its error control and its "
             f"{settings.control.target_error_pct:g} % target) is the reference; quick results are kept apart "
             "from full-accuracy ones in the cache")
 
@@ -1202,19 +1216,19 @@ def _merge_warning(counts, settings: ExtractorSettings) -> str:
     """The channel's one warning for section merging (sectmerge): how many pieces were joined within the
     relevance distance or merged at 2h, the tolerance and band used, and that each such segment's estimate
     includes its bound; or why nothing merged. Empty when there is nothing to say."""
-    tol = settings.merge_tolerance_pct
-    band = merge_band_pct(tol)
-    rel, noise = D_REL_THRESHOLD_PCT, COARSE_NOISE_PCT
+    rules = merge_rules(settings)
+    tol, band, rel, noise, level = (rules.tolerance_pct, rules.band_pct, rules.relevance_pct, rules.noise_pct,
+                                    rules.level)
     parts = []
     if band <= 0.0:
-        parts.append(f"merge tolerance {tol:g} % is not above the relevance threshold {rel:g} % plus the 2h "
-                     f"noise {noise:g} %: no section merged")
+        parts.append(f"merge tolerance {tol:g} % is not above the relevance threshold {rel:g} % plus the "
+                     f"{level} noise {noise:g} %: no section merged")
     elif counts.get("merge_groups"):
         parts.append(f"{counts['pieces_merged']} pieces merged into {counts['merge_groups']} group(s), one "
-                     f"full extraction each: their Z and delay per unit length agree within the band "
-                     f"{band:.3g} % at the 2h level (tolerance {tol:g} % less the relevance threshold "
-                     f"{rel:g} % and the 2h noise {noise:g} %)")
-    if tol > 0.5:
+                     f"{'quick' if settings.quick else 'full'} extraction each: their Z and delay per unit "
+                     f"length agree within the band {band:.3g} % at the {level} level (tolerance {tol:g} % "
+                     f"less the relevance threshold {rel:g} % and the {level} noise {noise:g} %)")
+    if tol > 0.5 and not settings.quick:
         parts.append(f"merge tolerance {tol:g} % is above 0.5 %: merged sections may exceed the extraction "
                      "target")
     joined, uniform = counts.get("pieces_joined", 0), counts.get("pieces_uniform_within_d_rel", 0)
@@ -1238,6 +1252,19 @@ def _merge_warning(counts, settings: ExtractorSettings) -> str:
     return "section merging" + total + ": " + "; ".join(parts) + bound
 
 
+def _merge_settings(settings: ExtractorSettings) -> Dict[str, Any]:
+    """The section merge's settings in a document: the full level's tolerance (``merge_tolerance_pct``, the
+    project's option) and, for the level that ran (:func:`engine.si.extract.merge_rules`), the band, the
+    relevance threshold, the coarse level and its noise allowance (the quick level: 4h, its own tolerance)."""
+    rules = merge_rules(settings)
+    out = {"merge_tolerance_pct": settings.merge_tolerance_pct, "merge_band_pct": max(0.0, rules.band_pct),
+           "d_rel_threshold_pct": rules.relevance_pct, "coarse_noise_pct": rules.noise_pct,
+           "merge_level": rules.level}
+    if settings.quick:
+        out["quick_merge_tolerance_pct"] = rules.tolerance_pct
+    return out
+
+
 def _cap_warning(n: int, capped: set, factor: float) -> str:
     """The channel's one warning for its sections whose coupling window stopped at the cap (owner ruling
     2026-12-04): how many, the window reached per layer, what is not checked, how to raise the cap."""
@@ -1259,11 +1286,12 @@ _RANGE_VALUE = {"epsilon_r": ("epsilon_r", ""), "solder_mask_epsilon_r": ("epsil
                 "copper_tempco_per_k": ("tempco", "_per_k")}
 
 
-def _range_doc(r) -> Dict[str, Any]:
+def _range_doc(r, level: str = "2h") -> Dict[str, Any]:
     """One material range (``engine.si.variants.MaterialRange``, Task 4.1) in the ``si extract`` document:
     its key, what, source and citation, what it moves, the assumed value and the range's ends (named by the
     quantity, the unit in the name), the falls and rises (%), what was not ranged, its line of text and the
-    sections' lines (labelled UNVERIFIED, D17), and each end's extraction counts."""
+    sections' lines (labelled UNVERIFIED, D17), and each end's extraction counts (the nominal cuts' under
+    ``nominal_<level>``, the coarse level of the ends: "nominal_2h", the quick level's "nominal_4h")."""
     name, unit = _RANGE_VALUE[r.key.split(":", 1)[0]]
     pct = ("z", "delay", "loss", "r_dc", "conductor_loss")
     return {"key": r.key, "what": r.what, "source": r.source, "citation": r.citation, "affects": r.affects,
@@ -1273,7 +1301,7 @@ def _range_doc(r) -> Dict[str, Any]:
             "not_ranged": list(r.not_ranged), "text": r.text, "section_texts": list(r.section_texts),
             "low_end": {"counts": dict(r.counts.get("low", {}))},
             "high_end": {"counts": dict(r.counts.get("high", {}))},
-            "nominal_2h": {"counts": dict(r.counts.get("nominal", {}))}}
+            f"nominal_{level}": {"counts": dict(r.counts.get("nominal", {}))}}
 
 
 def _material_ranges(raw: Sequence[Any], stackup: SiStackup, project: Project, t_r_s: Optional[float],
@@ -1291,7 +1319,8 @@ def _material_ranges(raw: Sequence[Any], stackup: SiStackup, project: Project, t
         raise
     except (EngineError, ValueError, RuntimeError) as e:
         return [], [f"{name}: the material ranges were not estimated: {e}"]
-    return [_range_doc(r) for r in found], []
+    from coppernicus.engine.si.variants import range_level
+    return [_range_doc(r, range_level(settings)) for r in found], []
 
 
 def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=None,
@@ -1382,9 +1411,7 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                   "max_window_factor": settings.max_window_factor,
                   "max_subdivision_depth": settings.max_subdivision_depth,
                   "min_segment_mm": settings.min_segment_mm, "variation_share": settings.variation_share,
-                  "merge_tolerance_pct": settings.merge_tolerance_pct,
-                  "merge_band_pct": max(0.0, merge_band_pct(settings.merge_tolerance_pct)),
-                  "d_rel_threshold_pct": D_REL_THRESHOLD_PCT, "coarse_noise_pct": COARSE_NOISE_PCT},
+                  **_merge_settings(settings)},
         versions={"coppernicus": coppernicus.__version__, "extractor": EXTRACTOR_VERSION},
         assumptions=list(ASSUMPTIONS) + list(stackup.assumptions)
         + [a for ch in results for a in ch.assumptions],
@@ -1404,12 +1431,12 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     if material_ranges:                    # Task 3.6: the 4.1 ranges (additive keys)
         from coppernicus.engine.si import extract as engine_extract
         from coppernicus.engine.si.variants import ASSUMPTIONS as RANGE_ASSUMPTIONS
-        from coppernicus.engine.si.variants import RANGE_LEVEL_ASSUMPTION
+        from coppernicus.engine.si.variants import range_level_assumption
         for c in doc["channels"]:
             if c["name"] in ranges:
                 c["material_ranges"] = ranges[c["name"]]
         if any(ranges.values()):
-            level = (RANGE_LEVEL_ASSUMPTION,) if engine_extract._SECTMERGE else ()
+            level = (range_level_assumption(settings),) if engine_extract._SECTMERGE else ()
             doc["assumptions"] += [a for a in RANGE_ASSUMPTIONS + level if a not in doc["assumptions"]]
         doc["warnings"] += [w for w in range_warn if w not in doc["warnings"]]
     summary_path = folder / f"{stem}_si_summary.json"

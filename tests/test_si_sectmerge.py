@@ -424,7 +424,7 @@ def test_d_rel_and_2h_failures_are_counted_and_said(tmp_path, monkeypatch):
                         syn.si_materials())
     base = cutter.sections(None)
 
-    def refuse(cut, settings):
+    def refuse(cut, settings, level="2h"):        # _coarse_job also takes its level (owner ruling 2026-12-07)
         raise RuntimeError("the mesh covers the copper of 'signal'")
     monkeypatch.setattr(X, "_d_rel_job", refuse)
     monkeypatch.setattr(X, "_coarse_job", refuse)
@@ -1099,3 +1099,149 @@ def test_the_quick_flag_on_the_command_line():
     for cmd in ("extract", "solve", "sweep"):
         assert ap.parse_args(["si", cmd, "p.coppernicus.yml", "--quick"]).quick is True
         assert ap.parse_args(["si", cmd, "p.coppernicus.yml"]).quick is False
+
+
+# ---- the faster quick level (owner ruling 2026-12-07, 2) ---------------------------------------------------
+
+
+def test_the_quick_level_merges_on_4h_with_its_own_tolerance_and_noise():
+    """Ruling 2b: the quick level's merge compares the 4h mesh, with QUICK_MERGE_TOL_PCT (1/5 of the 5 %
+    quick target, a constant: not the full level's option nor quick_error_pct) and the 4h noise allowance
+    measured as COARSE_NOISE_PCT was; the full level is unchanged (2h, its option, COARSE_NOISE_PCT)."""
+    assert X.QUICK_MERGE_TOL_PCT == 1.0 and X.COARSE_4H_NOISE_PCT == 0.15
+    full = X.merge_rules(X.ExtractorSettings(merge_tolerance_pct=0.3))
+    assert full == ("2h", 0.3, X.COARSE_NOISE_PCT, X.D_REL_THRESHOLD_PCT)
+    for quick in (X.ExtractorSettings(quick=True), X.ExtractorSettings(quick=True, quick_error_pct=1.0,
+                                                                        merge_tolerance_pct=0.3)):
+        rules = X.merge_rules(quick)
+        assert rules == ("4h", X.QUICK_MERGE_TOL_PCT, X.COARSE_4H_NOISE_PCT, X.D_REL_THRESHOLD_PCT)
+        assert rules.band_pct == pytest.approx(1.0 - 0.02 - 0.15, abs=1e-12)
+    assert X.COARSE_LEVELS == {"2h": X.COARSE_REFINEMENT, "4h": X.PROBE_REFINEMENT, "8h": 0.125}
+
+
+def test_a_quick_merge_reads_4h_entries_kept_apart_and_bounds_each_merged_section(tmp_path, monkeypatch):
+    """Ruling 2b on the neighbour board: the quick channel's merge solves its candidates on the 4h mesh (kind
+    "4h", never the 2h entries), merges pieces the full level's band keeps apart, and each merged section's
+    estimate carries its 4h spread + COARSE_4H_NOISE_PCT + D_REL_THRESHOLD_PCT (at most the quick tolerance);
+    the full extraction's Z and delay along the merged span lie within that estimate."""
+    asked = []
+    real = X.coarse_lines
+
+    def spy(cuts, settings, cache, runner, counts, notes=None, stage="2h solves", level="2h"):
+        asked.append(level)
+        return real(cuts, settings, cache, runner, counts, notes, stage, level)
+    monkeypatch.setattr(X, "coarse_lines", spy)
+    quick = _channel(syn.neighbour_board(), X.ExtractionCache(tmp_path / "q"),
+                     settings=X.ExtractorSettings(quick=True))
+    assert asked and set(asked) == {"4h"}
+    asked.clear()
+    full = _channel(syn.neighbour_board(), X.ExtractionCache(tmp_path / "f"))
+    assert set(asked) == {"2h"} and full.counts["merge_groups"] == 0
+    cut = next(s.cut for s in quick.segments if s.cut is not None)
+    assert X.cache_key(cut, X.ExtractorSettings(quick=True), kind="4h") != X.cache_key(
+        cut, X.ExtractorSettings(quick=True), kind="2h")
+    merged = [s for s in quick.segments if s.merge_bound_pct is not None]
+    assert quick.counts["merge_groups"] >= 1 and merged and len(quick.segments) < len(full.segments)
+    for s in merged:
+        assert X.COARSE_4H_NOISE_PCT + X.D_REL_THRESHOLD_PCT <= s.merge_bound_pct <= X.QUICK_MERGE_TOL_PCT
+        assert s.estimate_pct == pytest.approx(s.extraction.estimate_pct + (s.variation_pct or 0.0)
+                                               + s.merge_bound_pct, abs=1e-12)
+        for f in full.segments:
+            if min(f.end_mm, s.end_mm) - max(f.start_mm, s.start_mm) > 1e-6:
+                assert 100 * abs(s.extraction.z_line_ohm / f.extraction.z_line_ohm - 1) <= s.estimate_pct
+                d = s.extraction.delay_s_per_m / f.extraction.delay_s_per_m
+                assert 100 * abs(d - 1) <= s.estimate_pct
+
+
+def test_the_quick_level_probes_nothing_where_d_rel_is_known(tmp_path):
+    """Ruling 2a on a board whose full extraction probes (copper beyond the window, a window grown to 4x):
+    where the section's relevance distance is known the quick level solves no coupling probe, the windows grow
+    for their geometric reasons as in the full level, the sections are counted (sections_not_probed) and have
+    no next neighbour; a situation without a d_rel keeps its probes."""
+    from coppernicus.engine.si.sections import PathCutter
+    board = hold_board()
+    g = net_graph(board, "SIG")
+    path = g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id)
+    cache = X.ExtractionCache(tmp_path / "c")
+    full = _channel(board, cache)
+    quick = _channel(board, cache, settings=X.ExtractorSettings(quick=True))
+    assert full.counts["probes"] > 0 and quick.counts["probes"] == 0
+    assert any(s.next_neighbour for s in full.segments)
+    assert quick.counts["sections_not_probed"] >= 1
+    assert all(s.next_neighbour is None and s.next_kb is None for s in quick.segments)
+    assert [s.window_mm for s in quick.segments] == [s.window_mm for s in full.segments]
+    cutter = PathCutter(board, g, path, REFS, syn.si_materials())
+    counts = {"probes": 0}
+    X._grow_all(cutter, cutter.sections(None).sections, None, X.ExtractorSettings(quick=True),
+                X.ExtractionCache(tmp_path / "n"), counts, X._Runner(1), relevance={})
+    assert counts["probes"] > 0                               # no d_rel there: probed as before
+
+
+def test_the_quick_subdivision_limit_is_a_constant():
+    """Ruling 2d: the quick level splits a non-uniform piece while it varies by more than
+    QUICK_VARIATION_LIMIT_PCT, whatever quick_error_pct and the extraction target (the extraction does not
+    depend on the judgement's target); the full level keeps variation_share × extraction_error_pct."""
+    assert X.QUICK_VARIATION_LIMIT_PCT == 1.0
+    for q, t in ((5.0, 0.5), (1.0, 0.5), (10.0, 2.0)):
+        st = X.ExtractorSettings(quick=True, quick_error_pct=q, control=X.ErrorControl(target_error_pct=t))
+        assert X.variation_limit_pct(st) == X.QUICK_VARIATION_LIMIT_PCT
+    assert X.variation_limit_pct(X.ExtractorSettings()) == 0.5 * 0.5
+    assert X.variation_limit_pct(X.ExtractorSettings(control=X.ErrorControl(target_error_pct=2.0))) == 1.0
+
+
+def test_a_coarse_job_s_admission_class_names_its_level():
+    """A 4h solve weighs less than a 2h one: its own admission class (the 2h class keeps its old name)."""
+    w = _Win(1.0)
+    assert X._admission_class(X._coarse_job, (w, None, "2h")) == X._admission_class(X._coarse_job, (w, None))
+    assert X._admission_class(X._coarse_job, (w, None, "4h"))[0] == "_coarse_job 4h"
+
+
+def _defaulted_materials():
+    """The synthetic SI stackup with its dielectrics' εr and loss tangent marked cited defaults (so that they
+    are ranged) and a 20 µm top mask at the default εr."""
+    from dataclasses import replace
+
+    from coppernicus.engine.si.stackup import DEFAULTS, SolderMask
+    st = syn.si_materials()
+    er, tand = DEFAULTS["fr4_epsilon_r"], DEFAULTS["fr4_loss_tangent"]
+    bands = tuple(replace(d, sublayers=tuple(replace(s, epsilon_r=replace(er, value=s.epsilon_r.value),
+                                                     loss_tangent=replace(tand, value=s.loss_tangent.value))
+                                             for s in d.sublayers)) for d in st.dielectrics)
+    mask = SolderMask("F.Mask", 0.02, DEFAULTS["solder_mask_epsilon_r"])
+    return replace(st, dielectrics=bands, mask_top=mask)
+
+
+def test_the_quick_level_s_material_ranges_on_4h_agree_with_2h(tmp_path):
+    """Ruling 2c: the quick level takes the material ranges' ends on the 4h mesh (ratios to the nominal cut
+    on the same mesh, kind "4h"); their ends agree with the 2h level's within
+    variants.RANGE_4H_TOLERANCE_PCT of the nominal Z0 and delay, α_d within it of the nominal's, on ranges of
+    several % (the synthetic microstrip and layer change with cited defaults and a mask; the measurement over
+    8 synthetic boards is in the constant's comment)."""
+    from coppernicus.engine.si import variants as V
+    assert V.range_level(X.ExtractorSettings(quick=True)) == "4h"
+    assert V.range_level(X.ExtractorSettings()) == "2h"
+    worst, widest = 0.0, 0.0
+    for make in (syn.microstrip_board, syn.layer_change_board):
+        st = _defaulted_materials()
+        cache = X.ExtractionCache(tmp_path / make.__name__)
+        board = make()
+        g = net_graph(board, "SIG")
+        path = g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id)
+        ext = X.extract_channel(board, g, path, REFS, st, cache=cache,
+                                settings=X.ExtractorSettings(quick=True))
+        two = {r.key: r for r in V.material_ranges(ext, st, temp_c=20.0, t_r_s=1e-9, cache=cache,
+                                                   settings=X.ExtractorSettings())}
+        four = {r.key: r for r in V.material_ranges(ext, st, temp_c=20.0, t_r_s=1e-9, cache=cache)}
+        assert two.keys() == four.keys()
+        for k in two:
+            assert len(two[k].sections) == len(four[k].sections)
+            for x, y in zip(two[k].sections, four[k].sections):
+                for f, base in (("z_low_end_ohm", "z_ohm"), ("z_high_end_ohm", "z_ohm"),
+                                ("delay_low_end_s", "delay_s"), ("delay_high_end_s", "delay_s")):
+                    worst = max(worst, 100 * abs(getattr(x, f) - getattr(y, f)) / getattr(x, base))
+                    widest = max(widest, 100 * abs(getattr(x, f) / getattr(x, base) - 1))
+                if x.alpha_d_np_per_m is not None:
+                    for f in ("alpha_d_low_end_np_per_m", "alpha_d_high_end_np_per_m"):
+                        assert 100 * abs(getattr(x, f) - getattr(y, f)) / x.alpha_d_np_per_m \
+                            <= V.RANGE_4H_TOLERANCE_PCT, (k, f)
+    assert widest > 5.0 and worst <= V.RANGE_4H_TOLERANCE_PCT
