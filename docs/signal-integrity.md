@@ -807,6 +807,9 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   ([the cross-check](#independent-cross-checks)).
 - **The IBIS package is the diagonal** of a [Define Package Model] matrix (warning), and an IBIS
   file's default [Package] may describe another package than your part's (warning naming the pins).
+- **A panic inside the rust mesher stops the whole channel.** It has never been seen; if it
+  happened, the channel's extraction would end with an error instead of only the cut being meshed
+  failing. A fix is planned for 0.6.x.
 - **Real boards can be slow to extract.** Dense copper multiplies the cross-sections and the
   conductors in each; the estimate printed before the extraction is a measured figure, not a
   bound.
