@@ -168,7 +168,8 @@ runs: the relevance distance's cuts, each window-growth round's coupling probes,
 Cached results count as done. A line comes when a batch starts, at most once per whole percent and
 per 10 s while it runs, and when it ends. The time left is a rough estimate: the time per job solved
 so far in the batch times the jobs left, shown once 10 jobs were solved and 30 s went by; jobs that
-differ in size make it drift. Every solved cut, probe and 2h solve is stored in the cache as soon as
+differ in size make it drift, and the memory admission runs the lightest jobs first, so early in a
+batch it tends to be short. Every solved cut, probe and 2h solve is stored in the cache as soon as
 it finishes, not at the end of its batch, so a run stopped or cancelled midway resumes from what it
 finished.
 
