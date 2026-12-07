@@ -97,6 +97,20 @@ results against your own judgement.
   projects) and the **SI skill** for Claude Code
   ([analyzing-si-with-coppernicus](skills/analyzing-si-with-coppernicus/SKILL.md)).
 
+### Fixed
+
+- **The rust mesher no longer takes hours on long edges facing many vertices** (coppermesh
+  0.1.1). Inserting one segment that crossed k edges of a fan cost about k³ steps: a
+  cross-section with a reference plane across the whole window under finely split copper (about
+  5 000 vertices took 17 s, tens of thousands took hours), or a pour whose slot faces a long row
+  of vertices (6 000 vertices took 75 s). The same flips are now made in the same order without
+  repeating work, so every mesh is bit for bit the same (checked on thousands of synthetic cases
+  against 0.1.0); such inputs now take milliseconds. Every walk of the mesher is now bounded: a
+  corrupted triangulation raises an error instead of running forever. Coppernicus 0.6.0 requires
+  coppermesh 0.1.1.
+- **Known limit:** an internal panic of the rust mesher (never seen) would stop a whole SI channel
+  instead of only the cut being meshed; a fix is planned for 0.6.x.
+
 ### Not in 0.6.0
 
 - **No SI in the desktop app** (D16): its SI pages come in 0.6.x. SI runs from the command line

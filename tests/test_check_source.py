@@ -1,5 +1,5 @@
 """tools/mesher_rs/check_source.py tells the source build of coppermesh from PyPI's wheel by the
-install record (direct_url.json), the only thing that differs: both are coppermesh 0.1.0."""
+install record (direct_url.json), the only thing that differs: both carry the same version."""
 
 import importlib.util
 import json

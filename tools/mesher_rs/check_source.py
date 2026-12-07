@@ -3,7 +3,7 @@
     python tools/mesher_rs/check_source.py           # built from this folder (tools/mesher_rs)
     python tools/mesher_rs/check_source.py --pypi    # PyPI's wheel (an install from an index)
 
-The source build and PyPI's wheel are both coppermesh 0.1.0: only the install record tells them
+The source build and PyPI's wheel carry the same version number: only the install record tells them
 apart. ``uv pip install ./tools/mesher_rs`` (or pip) writes the folder into the distribution's
 ``direct_url.json`` (PEP 610); an install from an index writes none. uv.lock names PyPI's
 wheel, so a plain ``uv sync`` or ``uv run`` puts it back over a source build without a word:

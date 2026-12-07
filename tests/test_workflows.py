@@ -50,7 +50,7 @@ def _runs(job):
 def test_the_pytest_jobs_test_this_repositorys_mesher_and_one_job_pypis_wheel():
     """uv.lock names PyPI's coppermesh. The pytest jobs (and the Triangle-free one) sync without
     it, build tools/mesher_rs into the environment, prove it with check_source.py, and never run
-    a sync after that (the wheel would come back silently: both are coppermesh 0.1.0). The job
+    a sync after that (the wheel would come back silently: both carry the same version). The job
     pypi-wheel installs as users do, uv forbidden to build coppermesh, and proves the wheel; the
     job no-rust leaves coppermesh out."""
     doc = yaml.safe_load((WORKFLOWS / "tests.yml").read_text(encoding="utf-8"))

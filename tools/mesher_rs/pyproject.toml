@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "coppermesh"
-version = "0.1.0"           # the same as Cargo.toml's (tests/test_wheels_workflow.py)
+version = "0.1.1"           # the same as Cargo.toml's (tests/test_wheels_workflow.py)
 description = "Constrained Delaunay triangulation and Delaunay refinement in Rust: Coppernicus's 2D mesher"
 readme = "README.pypi.md"
 license = "GPL-3.0-or-later"
