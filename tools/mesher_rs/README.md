@@ -39,8 +39,8 @@ Triangle and its result says so in a warning; one that names `rust` stops with
 
 ## Build and develop
 
-Coppernicus depends on coppermesh from PyPI (`pyproject.toml`: `coppermesh>=0.1,<0.2`, not on
-Intel macOS, which has no wheel; `uv.lock` pins 0.1.0 with its wheels). A plain `uv sync`,
+Coppernicus depends on coppermesh from PyPI (`pyproject.toml`: `coppermesh>=0.1.1,<0.2`, not on
+Intel macOS, which has no wheel; `uv.lock` pins 0.1.1 with its wheels). A plain `uv sync`,
 `uv tool install git+...` and the GitHub Action install the prebuilt wheel and need no Rust. It is
 one abi3 extension (CPython ≥ 3.12, so 3.12 and 3.13).
 
