@@ -161,6 +161,18 @@ A worker's peak memory is read with `resource` on macOS and Linux, and on Window
 working set through psapi (`GetProcessMemoryInfo`); where it cannot be read, no group is ever
 weighed, so every job runs alone.
 
+`-v` (and the MCP tools' progress notifications) shows each batch of solves of an extraction as it
+runs: the relevance distance's cuts, each window-growth round's coupling probes, the section merge's
+2h solves, the cut extractions and each subdivision round, and the material ranges, e.g.
+`CH1: extraction, cut extractions: 1,234 / 16,612 cuts (7 %, 3,000 from the cache), about 25 min left`.
+Cached results count as done. A line comes when a batch starts, at most once per whole percent and
+per 10 s while it runs, and when it ends. The time left is a rough estimate: the time per job solved
+so far in the batch times the jobs left, shown once 10 jobs were solved and 30 s went by; jobs that
+differ in size make it drift, and the memory admission runs the lightest jobs first, so early in a
+batch it tends to be short. Every solved cut, probe and 2h solve is stored in the cache as soon as
+it finishes, not at the end of its batch, so a run stopped or cancelled midway resumes from what it
+finished.
+
 **The estimate**, printed before anything is solved and kept in each channel's `estimate` (in
 `si solve`, under the channel's `extraction`): the legs, the distinct cuts at the default window,
 those cached and those to solve (`distinct_cuts`, `cached_cuts`, `cuts_to_solve`), the relevance

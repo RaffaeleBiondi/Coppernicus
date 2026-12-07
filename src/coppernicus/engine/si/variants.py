@@ -763,7 +763,7 @@ def _text(d: _Default, affects: str, z: Tuple[float, float], delay: Tuple[float,
 def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtraction]], stackup: SiStackup,
                     *, temp_c: float, t_r_s: Optional[float] = None,
                     settings: Optional[ExtractorSettings] = None, cache: Optional[ExtractionCache] = None,
-                    workers: int = 1, cancelled=None) -> List[MaterialRange]:
+                    workers: int = 1, cancelled=None, progress=None) -> List[MaterialRange]:
     """The range of every default of ``stackup`` (source "default") that the sections of ``extractions``
     use (a channel's legs, in order, or one leg), each varied alone to the ends of its typical range on the
     nominal cuts (module docstring), in the stackup's order (dielectrics, masks, copper). ``stackup``: the
@@ -776,7 +776,8 @@ def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtrac
     also gives the copper ranges their conductor loss (None: not estimated, said in the text). Raises
     ValueError for no leg, legs of different settings without ``settings``, a non-finite ``temp_c`` or a
     non-positive ``t_r_s``. The 2h solves of every default share one pool (``workers``) and ask
-    ``cancelled()`` (optional) before each job and result (the engine's Cancelled)."""
+    ``cancelled()`` (optional) before each job and result (the engine's Cancelled). ``progress`` (optional,
+    ``extract.JobProgress``) hears the count of each batch of solves, named after its default and end."""
     legs = (extractions,) if isinstance(extractions, ChannelExtraction) else tuple(extractions)
     if not legs:
         raise ValueError("no channel extraction to take the ranges of")
@@ -806,7 +807,7 @@ def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtrac
                 if s.cut is not None:
                     no_z.append((li, s))
     out: List[MaterialRange] = []
-    runner = _extract._Runner(workers, cancelled) if _extract._SECTMERGE else None     # one pool (M12)
+    runner = _extract._Runner(workers, cancelled, progress) if _extract._SECTMERGE else None   # one pool
     try:
         for d in _defaults(stackup):
             if d.kind in ("rho", "alpha"):
@@ -817,7 +818,7 @@ def material_ranges(extractions: Union[ChannelExtraction, Sequence[ChannelExtrac
             used = [(li, s) for li, s in segs if _uses(s.cut, d.kind, d.targets)]   # type: ignore[arg-type]
             if used:
                 out.append(_cut_range(d, stackup, used, skipped, temp_c, t_r_s, settings, cache, workers,
-                                      keys, runner))
+                                      keys, runner, progress))
             elif any(_uses(s.cut, d.kind, d.targets) for _, s in no_z):            # type: ignore[arg-type]
                 out.append(_unranged(d, LOSS if d.kind == "loss_tangent" else Z0_DELAY, skipped,
                                      _no_counts(keys)))
@@ -874,10 +875,12 @@ def _unranged(d: _Default, affects: str, left: Sequence[str], counts: Dict[str, 
 
 def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSegment]],
                skipped: Sequence[str], temp_c: float, t_r_s: Optional[float], settings: ExtractorSettings,
-               cache: ExtractionCache, workers: int, keys: Sequence[str], runner=None) -> MaterialRange:
+               cache: ExtractionCache, workers: int, keys: Sequence[str], runner=None,
+               progress=None) -> MaterialRange:
     """A default's range on its bands or masks (all of them together): the used cuts extracted again at
     both ends (module docstring); at the 2h level (section merging) through ``runner`` (the caller's pool,
-    closed by the caller; None: one of its own), the nominal cuts' 2h solves counted apart ("nominal")."""
+    closed by the caller; None: one of its own), the nominal cuts' 2h solves counted apart ("nominal").
+    ``progress``: as :func:`material_ranges`'s (the caller's runner carries its own)."""
     lo, hi = d.material.typical_range
     ends: Dict[str, Tuple[Dict[str, Cut], Dict[str, object], Dict[str, int]]] = {}
     nominal: Dict[str, Optional[Tuple[float, float, float]]] = {}
@@ -885,12 +888,12 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
     coarse = _extract._SECTMERGE
     own = runner is None and coarse
     if own:
-        runner = _extract._Runner(workers)
+        runner = _extract._Runner(workers, progress=progress)
     try:
         if coarse:
             before, solved = dict(cache.stats), {}                 # type: ignore[var-annotated]
             nominal = _extract.coarse_lines([s.cut for _, s in used], settings, cache, runner,  # type: ignore
-                                            solved)
+                                            solved, stage=f"{d.what}, nominal")
             after = cache.stats
             raw = {k: after[k] - before.get(k, 0) for k in after}
             distinct = {s.cut.key for _, s in used}                                 # type: ignore[union-attr]
@@ -903,11 +906,13 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
             for _, s in used:
                 varied.setdefault(s.cut.key, cut_with(s.cut, d.key, v))           # type: ignore[union-attr]
             if not coarse:
-                batch = extract_cuts(list(varied.values()), settings, cache=cache, workers=workers)
+                batch = extract_cuts(list(varied.values()), settings, cache=cache, workers=workers,
+                                     progress=progress, stage=f"{d.what}, {end} end")
                 ends[end] = (varied, batch.extractions, _counts(batch.counts, keys))
                 continue
             before, solved = dict(cache.stats), {}                 # type: ignore[var-annotated]
-            got = _extract.coarse_lines(list(varied.values()), settings, cache, runner, solved)
+            got = _extract.coarse_lines(list(varied.values()), settings, cache, runner, solved,
+                                        stage=f"{d.what}, {end} end")
             after = cache.stats
             raw = {k: after[k] - before.get(k, 0) for k in after}
             distinct = {c.key for c in varied.values()}

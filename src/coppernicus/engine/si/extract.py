@@ -129,7 +129,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import shapely
@@ -1345,13 +1345,15 @@ def _probe_job(cut: Cut, window_mm: Tuple[float, float], settings: ExtractorSett
 
 
 def _probe_all(tasks: Sequence[Tuple[Cut, Tuple[float, float]]], settings: ExtractorSettings,
-               cache: ExtractionCache, counts: Dict[str, int],
-               runner: "_Runner") -> List[Tuple[Optional[Dict[str, float]], Optional[Exception]]]:
+               cache: ExtractionCache, counts: Dict[str, int], runner: "_Runner",
+               stage: str = "coupling window probes"
+               ) -> List[Tuple[Optional[Dict[str, float]], Optional[Exception]]]:
     """:func:`probe_beyond` of every (doubled cut, window) of ``tasks``, in order, as (result, error):
     cached probes read, every other one solved once (through ``runner``: the pool when there is one)
-    and stored."""
+    and stored as soon as it is solved; the batch counted to ``runner.progress`` as ``stage``."""
     out: List[Tuple[Optional[Dict[str, float]], Optional[Exception]]] = [({}, None) for _ in tasks]
     todo: Dict[str, Tuple[Cut, Tuple[float, float], List[int]]] = {}
+    hits: set = set()
     for i, (cut, window) in enumerate(tasks):
         if not _has_beyond(cut, window):
             continue
@@ -1362,16 +1364,23 @@ def _probe_all(tasks: Sequence[Tuple[Cut, Tuple[float, float]]], settings: Extra
         stored = _stored_kb(cache.get(key))
         if stored is not None:
             out[i] = (stored, None)
+            hits.add(key)
             continue
         todo[key] = (cut, window, [i])
     jobs = [(cut, window, settings) for cut, window, _ in todo.values()]
-    results, pooled = runner.map(_probe_job, jobs)
+    keys = list(todo)
+    tick = runner.counter(stage, "probes", len(hits) + len(jobs), len(hits))
+
+    def finished(i: int, found, err) -> None:           # stored as it finishes: a stop keeps it
+        if err is None:
+            cache.put(keys[i], {"kb": found})
+        if tick is not None:
+            tick()
+    results, pooled = runner.map(_probe_job, jobs, finished)
     counts["probes"] = counts.get("probes", 0) + len(jobs)
     if pooled:
         counts["probes_parallel"] = counts.get("probes_parallel", 0) + len(jobs)
-    for (key, (_, _, where)), (found, err) in zip(todo.items(), results):
-        if err is None:
-            cache.put(key, {"kb": found})
+    for (_, _, where), (found, err) in zip(todo.values(), results):
         for i in where:
             out[i] = (found, err)
     return out
@@ -1877,16 +1886,25 @@ def _relevance(cutter: PathCutter, sections: Sequence[Section], settings: Extrac
                     got[key] = stored
                 else:
                     todo[key] = c
-    own = _Runner(runner.workers, runner.cancelled)
+    keys = list(todo)
+    problems: Dict[int, Optional[str]] = {}
+    own = _Runner(runner.workers, runner.cancelled, runner.progress)
+    tick = own.counter("relevance distance solves", "cuts", len(got) + len(todo), len(got))
+
+    def finished(i: int, zd, err) -> None:              # stored as it finishes: a stop keeps it
+        if err is None:
+            problems[i] = cache.put(keys[i], {"z_line_ohm": zd[0], "delay_s_per_m": zd[1]})
+        if tick is not None:
+            tick()
     try:
-        results, _ = own.map(_d_rel_job, [(c, settings) for c in todo.values()])
+        results, _ = own.map(_d_rel_job, [(c, settings) for c in todo.values()], finished)
     finally:
         own.close()
     errors: Dict[str, str] = {}
-    for key, (zd, err) in zip(todo, results):
+    for i, (key, (zd, err)) in enumerate(zip(todo, results)):
         got[key] = None if err is not None else zd                  # type: ignore[assignment]
         if err is None:
-            problem = cache.put(key, {"z_line_ohm": zd[0], "delay_s_per_m": zd[1]})   # type: ignore[index]
+            problem = problems[i]
             if problem and notes is not None:
                 notes.append(f"relevance distance: {problem}")
         else:
@@ -2055,6 +2073,7 @@ def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Option
         rows.append([s, w0, None, None])
         rel = relevance.get(situation_key(s.cut)) if relevance else None
         advance(k, _grow(cutter, s, w0, settings, None if rel is None else rel.d_rel_mm), None)
+    rounds = 0
     while live:
         runner.check()
         waiting = [k for k in sorted(live) if live[k][1][0] == _CUTS]
@@ -2069,7 +2088,9 @@ def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Option
                 advance(k, live.pop(k)[0], None)
             continue
         order = sorted(live)
-        results = iter(_probe_all([t for k in order for t in live[k][1][1]], settings, cache, counts, runner))
+        rounds += 1
+        results = iter(_probe_all([t for k in order for t in live[k][1][1]], settings, cache, counts, runner,
+                                  f"coupling window probes, round {rounds}"))
         for k in order:
             gen, (_, asked) = live.pop(k)
             mine = [next(results) for _ in asked]
@@ -2182,12 +2203,13 @@ def _stored_coarse(stored: Optional[dict]) -> Optional[Tuple[float, float, float
 
 
 def coarse_lines(cuts: Sequence[Cut], settings: ExtractorSettings, cache: ExtractionCache, runner: "_Runner",
-                 counts: Dict[str, int], notes: Optional[List[str]] = None
+                 counts: Dict[str, int], notes: Optional[List[str]] = None, stage: str = "2h solves"
                  ) -> Dict[str, Optional[Tuple[float, float, float]]]:
     """:func:`_coarse_job` of every distinct cut, by cut key, through ``cache`` (kind "2h": the same entry
-    for a cut and its mirror, solved in the key's orientation); None: not solved. ``counts``
-    ``coarse_solves`` grows by the cuts solved, ``coarse_failures`` by those that failed; ``notes`` (optional)
-    receives each failure and each cache write problem (review M12: never dropped)."""
+    for a cut and its mirror, solved in the key's orientation), each stored as soon as it is solved; None:
+    not solved. ``counts`` ``coarse_solves`` grows by the cuts solved, ``coarse_failures`` by those that
+    failed; ``notes`` (optional) receives each failure and each cache write problem (review M12: never
+    dropped). The batch is counted to ``runner.progress`` as ``stage``."""
     got: Dict[str, Optional[Tuple[float, float, float]]] = {}
     todo: Dict[str, Tuple[str, Cut]] = {}
     for c in cuts:
@@ -2199,13 +2221,22 @@ def coarse_lines(cuts: Sequence[Cut], settings: ExtractorSettings, cache: Extrac
             got[c.key] = stored
         else:
             todo[c.key] = (key, c)
-    results, _ = runner.map(_coarse_job, [(c, settings) for _, c in todo.values()])
+    keys = [key for key, _ in todo.values()]
+    problems: Dict[int, Optional[str]] = {}
+    tick = runner.counter(stage, "cuts", len(got) + len(todo), len(got))
+
+    def finished(i: int, zd, err) -> None:              # stored as it finishes: a stop keeps it
+        if err is None:
+            problems[i] = cache.put(keys[i], {"z_line_ohm": zd[0], "delay_s_per_m": zd[1],
+                                              "c_tand_f_per_m": zd[2]})
+        if tick is not None:
+            tick()
+    results, _ = runner.map(_coarse_job, [(c, settings) for _, c in todo.values()], finished)
     failed = 0
-    for (ck, (key, _)), (zd, err) in zip(todo.items(), results):
+    for i, (ck, (zd, err)) in enumerate(zip(todo, results)):
         got[ck] = None if err is not None else zd                     # type: ignore[assignment]
         if err is None:
-            problem = cache.put(key, {"z_line_ohm": zd[0], "delay_s_per_m": zd[1],   # type: ignore[index]
-                                      "c_tand_f_per_m": zd[2]})                       # type: ignore[index]
+            problem = problems[i]
             if problem and notes is not None:
                 notes.append(f"2h solve: {problem}")
         else:
@@ -2263,7 +2294,7 @@ def _merge(grown, final: List[List[_Piece]], settings: ExtractorSettings, cache:
             or (i + 1 < len(flat) and fits(flat[i], flat[i + 1]))]
     cuts_of = lambda p: [p.cut] if p.uniform else [p.cut_start, p.cut, p.cut_end]      # noqa: E731
     coarse = coarse_lines([c for i in cand for c in cuts_of(flat[i][1])], settings, cache, runner, counts,
-                          notes)
+                          notes, "section merging, 2h solves")
     cand_set = set(cand)
     groups: List[List[int]] = []
     vals: List[List[Tuple[float, float]]] = []
@@ -2424,13 +2455,33 @@ def _admission_class(fn, job: tuple) -> Tuple[str, int]:
     return fn.__name__, int(round(math.log2(max(hi - lo, 1e-6))))
 
 
+class BatchProgress(NamedTuple):
+    """One batch's count, for a progress callback (:data:`JobProgress`): ``done`` jobs of ``total`` (None:
+    not known), the ``from_cache`` ones read from the cache included; ``stage`` says what the batch solves and
+    ``unit`` what it counts ("cuts", "probes"), in plain words. A batch's first report has ``done ==
+    from_cache`` (nothing solved yet; a batch read whole from the cache has only this one); then one per job
+    finished, a failed one included, in the order the jobs finish; the last has ``done == total``."""
+    stage: str
+    unit: str
+    done: int
+    total: Optional[int]
+    from_cache: int
+
+
+#: A progress callback: hears every :class:`BatchProgress` of an extraction's batches (None: no cost). Called
+#: in the calling process, between jobs: it should return quickly.
+JobProgress = Optional[Callable[[BatchProgress], None]]
+
+
 class _Runner:
     """The jobs of one channel extraction: in a process pool (spawn) when ``workers`` > 1, started for
     the first batch of more than one job and reused for every later one, closed at the end; else in
     this process. Results in job order, each with its ValueError or RuntimeError (None: it ran).
     ``cancelled()`` (optional) is asked before each job run here and before each pool result taken;
     True raises :class:`~coppernicus.engine.solve.Cancelled` (the pool's jobs not started are
-    dropped).
+    dropped). The pool's results are taken as they finish: ``map``'s ``on_result`` hears each one then (the
+    callers store it in the cache at once, so a stop mid-batch keeps every job finished), and ``progress``
+    (optional, :data:`JobProgress`) the batches' counts (:meth:`counter`).
 
     Memory admission (Task sectmerge; the cut extractions and the 2h solves, :data:`_ADMITTED`): the jobs
     run by class (:func:`_admission_class`), lightest first. A class's weight is measured here, at run
@@ -2443,9 +2494,10 @@ class _Runner:
     time (the conservative side: never more jobs than measured memory allows). Where the free memory can't
     be read, the weighed classes run up to ``workers`` at once. The results do not depend on the order."""
 
-    def __init__(self, workers: int, cancelled: Cancel = None):
+    def __init__(self, workers: int, cancelled: Cancel = None, progress: JobProgress = None):
         self.workers = workers
         self.cancelled = cancelled
+        self.progress = progress
         self._pool = None
         self.weights: Dict[Tuple[str, int], int] = {}       # measured, by admission class (bytes)
 
@@ -2457,16 +2509,37 @@ class _Runner:
         """Whether a batch of ``n_jobs`` runs in the pool."""
         return self.workers > 1 and n_jobs > 0 and (self._pool is not None or n_jobs > 1)
 
-    def map(self, fn, jobs: Sequence[tuple]) -> Tuple[List[Tuple[object, Optional[Exception]]], bool]:
-        """(results, whether they ran in the pool)."""
+    def counter(self, stage: str, unit: str, total: int, from_cache: int) -> Optional[Callable[[], None]]:
+        """A batch of ``total`` jobs (``from_cache`` of them read from the cache, ``unit`` what they are)
+        reported to ``progress`` now (:class:`BatchProgress`); the call returned reports one more job
+        finished. None without ``progress`` or without jobs."""
+        report = self.progress
+        if report is None or total <= 0:
+            return None
+        done = [from_cache]
+        report(BatchProgress(stage, unit, from_cache, total, from_cache))
+
+        def tick() -> None:
+            done[0] += 1
+            report(BatchProgress(stage, unit, done[0], total, from_cache))
+        return tick
+
+    def map(self, fn, jobs: Sequence[tuple], on_result: Optional[Callable[[int, object, Optional[Exception]],
+                                                                         None]] = None
+            ) -> Tuple[List[Tuple[object, Optional[Exception]]], bool]:
+        """(results in job order, whether they ran in the pool). ``on_result(i, result, error)`` (optional)
+        hears job ``i`` as soon as it finishes (in the pool, in the order the jobs finish), before ``map``
+        returns."""
         if not self.pooled(len(jobs)):
             out = []
-            for job in jobs:
+            for i, job in enumerate(jobs):
                 self.check()
                 try:
                     out.append((fn(*job), None))
                 except (ValueError, RuntimeError) as err:
                     out.append((None, err))
+                if on_result is not None:
+                    on_result(i, *out[-1])
             return out, False
         if self._pool is None:
             import multiprocessing
@@ -2475,24 +2548,31 @@ class _Runner:
             self._pool = ProcessPoolExecutor(max_workers=self.workers,
                                              mp_context=multiprocessing.get_context("spawn"))
         if _SECTMERGE and fn in _ADMITTED:
-            return self._admitted(fn, jobs), True
+            return self._admitted(fn, jobs, on_result), True
+        from concurrent.futures import as_completed
+
         futures = [self._pool.submit(fn, *job) for job in jobs]
-        out = []
+        where = {f: i for i, f in enumerate(futures)}
+        out: List[Tuple[object, Optional[Exception]]] = [(None, None)] * len(jobs)
         try:
-            for f in futures:
+            for f in as_completed(futures):
                 self.check()
+                i = where[f]
                 try:
-                    out.append((f.result(), None))
+                    out[i] = (f.result(), None)
                 except (ValueError, RuntimeError) as err:
-                    out.append((None, err))
-        except Cancelled:
+                    out[i] = (None, err)
+                if on_result is not None:
+                    on_result(i, *out[i])
+        except BaseException:           # a cancel, or an error out of on_result: drop the jobs not started
             for f in futures:
                 f.cancel()
             raise
         return out, True
 
-    def _admitted(self, fn, jobs: Sequence[tuple]) -> List[Tuple[object, Optional[Exception]]]:
-        """The pool's jobs under the memory admission (class docstring)."""
+    def _admitted(self, fn, jobs: Sequence[tuple], on_result=None
+                  ) -> List[Tuple[object, Optional[Exception]]]:
+        """The pool's jobs under the memory admission (class docstring); ``on_result`` as :meth:`map`'s."""
         from concurrent.futures import FIRST_COMPLETED, wait
 
         from kipi.core.memory import free_memory
@@ -2527,11 +2607,13 @@ class _Runner:
                         result, peak = f.result()
                     except (ValueError, RuntimeError) as err:
                         out[i] = (None, err)
-                        continue
-                    out[i] = (result, None)
-                    if peak is not None:
-                        self.weights[cls[i]] = max(self.weights.get(cls[i], 0), peak)
-        except Cancelled:
+                    else:
+                        out[i] = (result, None)
+                        if peak is not None:
+                            self.weights[cls[i]] = max(self.weights.get(cls[i], 0), peak)
+                    if on_result is not None:
+                        on_result(i, *out[i])
+        except BaseException:           # a cancel, or an error out of on_result: drop the jobs not started
             for f in running:
                 f.cancel()
             raise
@@ -2549,7 +2631,8 @@ _ADMITTED = (_extract_worker, _coarse_job)
 
 class _Batch:
     """Every distinct cut of a channel extracted once, through the cache; uncached cuts through
-    ``runner`` (a process pool when ``workers`` > 1, declared in the assumptions)."""
+    ``runner`` (a process pool when ``workers`` > 1, declared in the assumptions), each stored as soon as
+    it is solved, its batch counted to ``runner.progress``."""
 
     def __init__(self, settings: ExtractorSettings, cache: ExtractionCache, runner: _Runner):
         self.settings, self.cache, self.runner = settings, cache, runner
@@ -2561,7 +2644,9 @@ class _Batch:
     def get(self, cut: Cut) -> Optional[CutExtraction]:
         return self.done.get(cut.key)
 
-    def run(self, cuts: Sequence[Cut]) -> None:
+    def run(self, cuts: Sequence[Cut], stage: str = "cut extractions") -> None:
+        """Extract every cut of ``cuts`` not yet done or failed (``stage``: the batch's name in its
+        progress reports)."""
         todo: Dict[str, Cut] = {}
         for cut in cuts:
             if cut.key in self.done or cut.key in self.failed or cut.key in todo:
@@ -2581,18 +2666,24 @@ class _Batch:
                 except (KeyError, TypeError, ValueError, AttributeError):
                     pass
             pending.append(cut)
+        tick = self.runner.counter(stage, "cuts", len(todo), len(todo) - len(pending))
         if self.runner.pooled(len(pending)):
-            results, _ = self.runner.map(_extract_worker, [(cut, self.settings) for cut in pending])
-            for cut, (out, err) in zip(pending, results):
+            made: Dict[int, CutExtraction] = {}
+
+            def finished(i: int, out, err) -> None:     # stored as it finishes: a stop keeps it
+                if err is None:
+                    data, store = out
+                    e = CutExtraction.from_json(data, line_net=pending[i].signal.net, from_cache=False)
+                    problem = self.cache.put(e.cache_key, data) if store else None
+                    made[i] = replace(e, warnings=e.warnings + (problem,)) if problem else e
+                if tick is not None:
+                    tick()
+            results, _ = self.runner.map(_extract_worker, [(cut, self.settings) for cut in pending], finished)
+            for i, (cut, (_, err)) in enumerate(zip(pending, results)):
                 if err is not None:
                     self.failed[cut.key] = str(err)
                     continue
-                data, store = out
-                e = CutExtraction.from_json(data, line_net=cut.signal.net, from_cache=False)
-                problem = self.cache.put(e.cache_key, data) if store else None
-                if problem:
-                    e = replace(e, warnings=e.warnings + (problem,))
-                self.done[cut.key] = e
+                self.done[cut.key] = made[i]
                 self.solves += 1
             return
         for cut in pending:
@@ -2601,9 +2692,11 @@ class _Batch:
                 e = _solve_cut(cut, self.settings, self.cache, cache_key(cut, self.settings))
             except (ValueError, RuntimeError) as err:
                 self.failed[cut.key] = str(err)
-                continue
-            self.done[cut.key] = e
-            self.solves += 1
+            else:
+                self.done[cut.key] = e
+                self.solves += 1
+            if tick is not None:
+                tick()
 
 
 @dataclass(frozen=True, eq=False)
@@ -2618,20 +2711,23 @@ class CutBatch:
 
 
 def extract_cuts(cuts: Sequence[Cut], settings: Optional[ExtractorSettings] = None, *,
-                 cache: Optional[ExtractionCache] = None, workers: int = 1) -> CutBatch:
+                 cache: Optional[ExtractionCache] = None, workers: int = 1, progress: JobProgress = None,
+                 stage: str = "cut extractions") -> CutBatch:
     """Every distinct cut of ``cuts`` extracted once (:func:`extract_cut`'s rules), through ``cache`` (None:
     the default cache), the uncached ones in ``workers`` processes when there are several (the same results,
-    bit for bit). A cut the solver refuses (ValueError, RuntimeError) is listed in ``failed`` with the
-    reason, the others go on. Used to re-extract a channel's own cuts with other materials (Task 4.1)."""
+    bit for bit), each stored as soon as it is solved. A cut the solver refuses (ValueError, RuntimeError) is
+    listed in ``failed`` with the reason, the others go on. ``progress`` (optional, :data:`JobProgress`)
+    hears the batch's count, named ``stage``. Used to re-extract a channel's own cuts with other materials
+    (Task 4.1)."""
     if not (isinstance(workers, int) and workers >= 1):
         raise ValueError(f"workers must be an int >= 1, not {workers!r}")
     settings = ExtractorSettings() if settings is None else settings
     cache = default_cache() if cache is None else cache
     before = dict(cache.stats)
-    runner = _Runner(workers)
+    runner = _Runner(workers, progress=progress)
     try:
         batch = _Batch(settings, cache, runner)
-        batch.run(list(cuts))
+        batch.run(list(cuts), stage)
     finally:
         runner.close()
     after = cache.stats
@@ -2645,7 +2741,8 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
                     settings: Optional[ExtractorSettings] = None, cache: Optional[ExtractionCache] = None,
                     workers: int = 1, t_r_s: Optional[float] = None,
                     waveform_error_pct_of_swing: float = DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING,
-                    cancelled: Cancel = None, cutter: Optional[PathCutter] = None) -> ChannelExtraction:
+                    cancelled: Cancel = None, cutter: Optional[PathCutter] = None,
+                    progress: JobProgress = None) -> ChannelExtraction:
     """The line constants of ``path`` (its sections by Task 1.4, inputs as :func:`channel_sections`):
     per section the coupling window grown per spec A9, non-uniform pieces split to the error target,
     every distinct cut extracted once with error control, through ``cache`` (None: the default cache);
@@ -2659,8 +2756,10 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
     :class:`~coppernicus.engine.solve.Cancelled` there (within one walk or one cut batch). ``cutter``
     (optional): a :class:`~coppernicus.engine.si.sections.PathCutter` of these very board, graph, path,
     reference nets and stackup (the same objects), e.g. the one an estimate walked: its walks and cuts
-    are reused (the results are the same, bit for bit); its walks ask its own ``cancelled``. See the
-    module docstring for every rule."""
+    are reused (the results are the same, bit for bit); its walks ask its own ``cancelled``. ``progress``
+    (optional, :data:`JobProgress`) hears the count of every batch of solves (the relevance distance's, each
+    window-growth round's probes, the 2h solves, the cut extractions and each subdivision round's), each
+    solve stored in ``cache`` as soon as it finishes. See the module docstring for every rule."""
     if cutter is not None and not cutter.made_from(board, graph, path, reference_nets, stackup):
         raise ValueError("cutter is a PathCutter of another board, net graph, path, reference nets or "
                          "stackup: give the one made from these (the same objects)")
@@ -2671,7 +2770,7 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
     if not (math.isfinite(waveform_error_pct_of_swing) and 0 < waveform_error_pct_of_swing < 100):
         raise ValueError("waveform_error_pct_of_swing must be a percentage above 0 and below 100, not "
                          f"{waveform_error_pct_of_swing!r}")
-    runner = _Runner(workers, cancelled)
+    runner = _Runner(workers, cancelled, progress)
     try:
         return _extract_channel(board, graph, path, reference_nets, stackup, window_mm, settings, cache,
                                 runner, t_r_s, waveform_error_pct_of_swing, cutter)
@@ -2749,7 +2848,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
         batch.run([c for pieces in final for p in pieces for c in (p.cut_start, p.cut, p.cut_end)])
     else:                    # electrically short pieces: the middle cuts first; the ends of the others
         short_limit = 0.5 * waveform_error_pct_of_swing / 100.0
-        batch.run([p.cut for pieces in final for p in pieces])
+        batch.run([p.cut for pieces in final for p in pieces], "cut extractions, middle cuts")
         for pieces in final:
             for p in pieces:
                 if not p.uniform:
@@ -2770,8 +2869,9 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                     f"{waveform_error_pct_of_swing:g} % budget: subdivided as without an edge time",
                     section=sections[0]))
         batch.run([c for pieces in final for p in pieces if not (p.uniform or p.electrically_short)
-                   for c in (p.cut_start, p.cut_end)])
+                   for c in (p.cut_start, p.cut_end)], "cut extractions, end cuts")
     limited: Dict[int, List[_Piece]] = {}
+    rounds = 0
     while True:
         new_cuts, changed = [], False
         for k, ((s, _, g, _), pieces) in enumerate(zip(grown, final)):
@@ -2817,7 +2917,8 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
             final[k] = out
         if not changed:
             break
-        batch.run(new_cuts)
+        rounds += 1
+        batch.run(new_cuts, f"cut extractions, subdivision round {rounds}")
     if _SECTMERGE:                  # every cut of every final piece, the halves included (Step F review I3)
         counts["pieces_held_far"], counts["sections_held_far"] = _hold_counts(final)
     for sec_index, pieces in sorted(limited.items()):

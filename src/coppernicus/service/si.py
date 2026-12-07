@@ -119,7 +119,9 @@ from coppernicus.engine.si.extract import (
     HOLD_BOUND_PCT,
     QUICK_EVIDENCE,
     QUICK_TARGET_PCT,
+    BatchProgress,
     ExtractorSettings,
+    JobProgress,
     cache_key,
     default_cache,
     extract_channel,
@@ -170,6 +172,9 @@ Said = Optional[Callable[[str, Dict[str, Any]], None]]
 MAX_WORKERS = 6                 # Task 1.5 measured its pool with 6
 POOL_MIN_CUTS = 8               # fewer cuts to solve: one process (a pool's start costs ~1 s)
 SECONDS_PER_CUT = 0.25          # Tasks 1.5/1.8 synthetic boards, one process: 0.21 to 0.25 s per cut
+PROGRESS_EVERY_S = 10.0         # an extraction batch's lines: at most one per this many seconds (and per %)
+TIME_LEFT_MIN_JOBS = 10         # its time left: only after this many jobs solved in the batch
+TIME_LEFT_MIN_S = 30.0          # and this many seconds into it
 EPS_MM = 1e-9
 VALUE_ISSUES = ("unparseable_value", "bead_value")
 TOO_LARGE_HINT = ("pass confirm_large: true to solve it anyway (ask the user first), or a slower edge or a "
@@ -1098,6 +1103,7 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
     timing: Dict[str, float] = {}
     counts: Counter = Counter()
     capped: set = set()                    # (layer, window) of the sections at the window's cap
+    batches = _batch_lines(progress, f"{plan.name}: extraction")
     for leg in plan.legs:
         if cancelled is not None and cancelled():
             raise ServiceError(E.CANCELLED, f"SI extraction of {plan.name} cancelled")
@@ -1113,7 +1119,8 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
         ext = extract_channel(board, leg.graph, leg.path, plan.references, stackup, window_mm=window_mm,
                               settings=settings, cache=cache, workers=workers, t_r_s=t_r_s,
                               waveform_error_pct_of_swing=waveform_error_pct_of_swing, cancelled=cancelled,
-                              cutter=None if cutters is None else cutters.pop(leg.index, None))
+                              cutter=None if cutters is None else cutters.pop(leg.index, None),
+                              progress=batches)
         if raw is not None:
             raw.append(ext)
         t0 = time.perf_counter()
@@ -1270,14 +1277,16 @@ def _range_doc(r) -> Dict[str, Any]:
 
 
 def _material_ranges(raw: Sequence[Any], stackup: SiStackup, project: Project, t_r_s: Optional[float],
-                     settings: ExtractorSettings, cache, workers: int, name: str, cancelled: Cancel = None
-                     ) -> Tuple[List[Dict[str, Any]], List[str]]:
+                     settings: ExtractorSettings, cache, workers: int, name: str, cancelled: Cancel = None,
+                     progress: Progress = None) -> Tuple[List[Dict[str, Any]], List[str]]:
     """The channel's material ranges (Task 4.1, D6: ``engine.si.variants.material_ranges`` over its legs'
-    extractions) as documents; one that fails in the engine is a warning, never the channel's error."""
+    extractions) as documents; one that fails in the engine is a warning, never the channel's error.
+    ``progress(text)`` hears its batches (:func:`_batch_lines`)."""
     from coppernicus.engine.si.variants import material_ranges
     try:
         found = material_ranges(list(raw), stackup, temp_c=project.si_copper_temp_c()[0], t_r_s=t_r_s,
-                                settings=settings, cache=cache, workers=workers, cancelled=cancelled)
+                                settings=settings, cache=cache, workers=workers, cancelled=cancelled,
+                                progress=_batch_lines(progress, f"{name}: material ranges"))
     except Cancelled:
         raise
     except (EngineError, ValueError, RuntimeError) as e:
@@ -1297,7 +1306,8 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     Every channel is checked before anything is solved; a blocked channel is not extracted and
     blocks only itself, and so does one whose extraction fails in the engine (module docstring).
     ``said(channel, estimate)`` hears each channel's cost before it is solved; ``progress(text)``
-    each leg; ``cancelled()`` is asked between legs and inside each leg's walks, cut batches and
+    each leg and, within it, each batch of solves with its count and a rough time left
+    (:func:`_batch_lines`); ``cancelled()`` is asked between legs and inside each leg's walks, cut batches and
     solves (a cancel there is the call's ``cancelled`` error, never a blocked channel). ``t_r_s``: the
     edge's 0-100 % time for the extractor's electrically-short rule (None from the CLI; ``solve_si``
     uses the driver's). ``material_ranges`` (Task 3.6, carrying Task 4.1 into the document): each
@@ -1338,7 +1348,8 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                     if progress is not None:
                         progress(f"{plan.name}: material ranges")
                     ranges[plan.name], notes = _material_ranges(raw, stackup, proj, t_r_s, settings, cache,
-                                                                est["workers"], plan.name, cancelled)
+                                                                est["workers"], plan.name, cancelled,
+                                                                progress)
                     range_warn += notes
             except meshing.MesherUnavailable as e:
                 raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
@@ -1950,6 +1961,56 @@ def _corner_warnings(r: "PreparedChannel", corners: Optional[Sequence[str]] = No
             for w in dict.fromkeys(ws):
                 at.setdefault(w, []).append(c)
     return [f"{', '.join(cs)}: {w}" for w, cs in at.items()]
+
+
+def _time_left_text(seconds: float) -> str:
+    """A rough time left in plain words: to 10 s under a minute, to the minute under 90 minutes, else to a
+    tenth of an hour."""
+    if seconds < 55:
+        return f"about {max(10, int(round(seconds / 10.0)) * 10)} s"
+    if seconds < 5400:
+        return f"about {max(1, int(round(seconds / 60.0)))} min"
+    return f"about {seconds / 3600.0:.1f} h"
+
+
+def _batch_lines(progress: Progress, prefix: str, *, clock: Callable[[], float] = time.monotonic,
+                 every_s: float = PROGRESS_EVERY_S) -> JobProgress:
+    """The engine's batch counts (:class:`~coppernicus.engine.si.extract.BatchProgress`) as ``progress``
+    lines, e.g. ``CH1: extraction, cut extractions: 1,234 / 16,612 cuts (7 %, 3,000 from the cache), about
+    25 min left``. A line when a batch starts (the only one of a batch read whole from the cache), at most
+    one per whole percent and per ``every_s`` while it runs, and one when it ends. The time left, a rough
+    estimate, is the time per job solved so far in the batch times the jobs left, shown once
+    TIME_LEFT_MIN_JOBS were solved and TIME_LEFT_MIN_S went by. A batch whose total is not known gives its
+    count without a percent. None without ``progress``."""
+    if progress is None:
+        return None
+    state = {"start": 0.0, "last": 0.0, "pct": -1}
+
+    def line(p: BatchProgress, now: float, pct: Optional[int]) -> None:
+        text = f"{prefix}, {p.stage}: {p.done:,}"
+        notes = ([] if pct is None else [f"{pct} %"]) + ([f"{p.from_cache:,} from the cache"] if p.from_cache
+                                                         else [])
+        text += f" / {p.total:,} {p.unit}" if p.total is not None else f" {p.unit}"
+        if notes:
+            text += f" ({', '.join(notes)})"
+        solved, elapsed = p.done - p.from_cache, now - state["start"]
+        if p.total is not None and p.done < p.total and solved >= TIME_LEFT_MIN_JOBS \
+                and elapsed >= TIME_LEFT_MIN_S:
+            text += f", {_time_left_text(elapsed / solved * (p.total - p.done))} left"
+        state["last"], state["pct"] = now, -1 if pct is None else pct
+        progress(text)
+
+    def report(p: BatchProgress) -> None:
+        now = clock()
+        pct = None if not p.total else int(100 * p.done / p.total)
+        if p.done == p.from_cache:                      # a batch starts
+            state["start"] = now
+            line(p, now, pct)
+        elif p.total is not None and p.done >= p.total:  # it ends
+            line(p, now, pct)
+        elif now - state["last"] >= every_s and (pct is None or pct > state["pct"]):
+            line(p, now, pct)
+    return report
 
 
 def _percent(progress: Progress, text: str) -> Optional[Callable[[float], None]]:
