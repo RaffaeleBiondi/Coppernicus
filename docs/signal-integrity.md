@@ -34,7 +34,7 @@ Contents: [what 0.6.0 does and does not](#what-060-does-and-does-not) ·
   Adjacent sections that differ only in copper too far away to matter, or whose Z0 and delay agree
   within a tolerance, are extracted once, each with its bound added to the estimate. An opt-in
   quick level solves on two coarse meshes only, with a pessimistic estimate per section, and an
-  opt-in draft level, coarser still, gives indicative values with no verdict.
+  opt-in super quick level, coarser still, gives indicative values with no verdict.
 - Estimates the effect of every material value the board does not give (a cited default): the
   extraction is repeated at both ends of its typical range (D6).
 - Solves the transient with a simplified driver and receiver, or IBIS models (I-V and V-T tables,
@@ -129,9 +129,9 @@ and the [SI skill](../skills/analyzing-si-with-coppernicus/SKILL.md).
 | Command | What it does | Exit codes |
 |---|---|---|
 | `si propose BOARD (--net NET \| --driver REF.PIN) [--window-mm W] [--json]` | The channel proposal and the entry to paste. `--window-mm`: how far from the channel's copper reference candidates are looked for (default 30 × the nearest dielectric height). | 0, or 2 on an error |
-| `si extract PROJECT [--channel NAME]... [--out DIR] [--workers N] [--quick \| --draft] [-v] [--json]` | Per channel: routes, legs and sections (Z0, delay, L, C, R per metre, error estimate), discontinuities, material ranges, Z0 verdicts. Writes `<project>_si_summary.json` and, per channel, a CSV and a Z0 profile PNG. Prints its estimate (cuts to solve, cached ones) first. | 0 every judged section's Z0 band inside the limits (or no Z0 limit set), 1 a band outside, 3 a section with a limit not judged, 2 an error or a blocked channel |
-| `si solve PROJECT [--channel NAME]... [--out DIR] [--csv PATH] [--html [PATH]] [--confirm-large] [--workers N] [--quick \| --draft] [-v] [--json]` | Extraction, build, accepted transient per corner, measurements, verdicts. Writes `<project>_si_solve.json` and, per channel, the waveforms CSV, a waveforms PNG and the Z0 PNG; `--csv` the verdict table, `--html` the offline page. Prints its estimate first. | 0 every judged item passed, 1 a limit or threshold failed, 3 an item not judged (a receiver without thresholds, an edge not arrived or not settled in its window, a limit held back), 2 an error or a blocked channel |
-| `si sweep PROJECT [--channel NAME] [--kind KIND]... [--out DIR] [--csv PATH] [--html [PATH]] [--confirm-large] [--workers N] [--quick \| --draft] [-v] [--json]` | One channel solved per sweep value, one kind at a time (`corners`, `series_r_ohm`, `buffers`, `c_load_f`, `stackup_variants`; default every kind the project defines). A comparison table, one overlay PNG per kind, each run's own results. | as `si solve`, over the runs |
+| `si extract PROJECT [--channel NAME]... [--out DIR] [--workers N] [--quick \| --super-quick] [-v] [--json]` | Per channel: routes, legs and sections (Z0, delay, L, C, R per metre, error estimate), discontinuities, material ranges, Z0 verdicts. Writes `<project>_si_summary.json` and, per channel, a CSV and a Z0 profile PNG. Prints its estimate (cuts to solve, cached ones) first. | 0 every judged section's Z0 band inside the limits (or no Z0 limit set), 1 a band outside, 3 a section with a limit not judged, 2 an error or a blocked channel |
+| `si solve PROJECT [--channel NAME]... [--out DIR] [--csv PATH] [--html [PATH]] [--confirm-large] [--workers N] [--quick \| --super-quick] [-v] [--json]` | Extraction, build, accepted transient per corner, measurements, verdicts. Writes `<project>_si_solve.json` and, per channel, the waveforms CSV, a waveforms PNG and the Z0 PNG; `--csv` the verdict table, `--html` the offline page. Prints its estimate first. | 0 every judged item passed, 1 a limit or threshold failed, 3 an item not judged (a receiver without thresholds, an edge not arrived or not settled in its window, a limit held back), 2 an error or a blocked channel |
+| `si sweep PROJECT [--channel NAME] [--kind KIND]... [--out DIR] [--csv PATH] [--html [PATH]] [--confirm-large] [--workers N] [--quick \| --super-quick] [-v] [--json]` | One channel solved per sweep value, one kind at a time (`corners`, `series_r_ohm`, `buffers`, `c_load_f`, `stackup_variants`; default every kind the project defines). A comparison table, one overlay PNG per kind, each run's own results. | as `si solve`, over the runs |
 | `si export PROJECT --spice PATH [--channel NAME] [--corner C] [--confirm-large] [--workers N] [-v] [--json]` | One channel's built circuit as an ngspice netlist (`.cir`, `.sp` or `.spice`), at the corner's accepted step. | 0, or 2 on an error |
 | `si ibis import FILE [--json]` | Copies a `.ibs` file (with the `.pkg` its [Package Model] names) or a `.pkg` file into your IBIS library, after reading it; prints the `si: models:` entries to paste. | 0, or 2 |
 | `si ibis list [--library] [--json]` | The library folder and its files (name, sha256, size, components, models, package models, intact or changed). `--library` prints only the folder, where it comes from and whether it exists: the same as `si ibis library`. | 0, or 2 |
@@ -196,9 +196,9 @@ meshes, and the 2h values are used as they come, with a pessimistic estimate per
 own target, `si.options.quick_error_pct` (default 5 %). The full level stays the default and the
 reference near a limit. See [the quick level](#the-quick-level).
 
-`--draft` (the same commands; the MCP tools' `draft`; not with `--quick`): the draft level, opt-in,
+`--super-quick` (the same commands; the MCP tools' `super_quick`; not with `--quick`): the super quick level, opt-in,
 for a first look at a large board in minutes. Indicative values only, no verdict: every item is not
-judged and the exit code is never 1. See [the draft level](#the-draft-level).
+judged and the exit code is never 1. See [the super quick level](#the-super-quick-level).
 
 ## Project keys
 
@@ -550,7 +550,7 @@ The rest of the pipeline is lighter too (owner ruling 2026-12-07):
   beyond the final window is not checked there (copper beyond d_rel moves Z by at most 0.02 %).
   `sections_not_probed` counts these sections, the quick warning says so, and each such section's
   `beyond_probed` is false: its `next_neighbour` and `next_kb` of None then mean "not checked", not
-  "nothing there" (`beyond_probed` is also false at a capped or failed window and on every draft
+  "nothing there" (`beyond_probed` is also false at a capped or failed window and on every super quick
   section). A section without d_rel, or one whose starting window is narrower than the layer's
   default (a smaller `si.options.window_mm`, which copper within d_rel could lie wholly beyond), is
   probed as in the full level.
@@ -587,17 +587,17 @@ own cache kind, `4h`). Every document gives the mode and the target in use
 (`extraction_mode`: `mode`, `target_pct`, `target_default`, `target_key`, `text`), and its text
 report and HTML page show them on one line.
 
-### The draft level
+### The super quick level
 
-`--draft` is opt-in and cannot be combined with `--quick`. It is for a first look at a large board,
-never for a decision. Every draft document, text report, HTML page and CSV starts with this
+`--super-quick` is opt-in and cannot be combined with `--quick`. It is for a first look at a large board,
+never for a decision. Every super quick document, text report, HTML page and CSV starts with this
 disclaimer, and the command line prints it before solving:
 
-> Draft level: each cut is solved on two coarse meshes (8h, 4h) at a fixed window; coupling beyond
+> Super quick level: each cut is solved on two coarse meshes (8h, 4h) at a fixed window; coupling beyond
 > the window is not checked and material ranges are not estimated. Values are indicative only: no
 > verdict is given. Use --quick or the full level for any decision.
 
-What the draft level does (owner ruling 2026-12-07; `engine/si/extract.py`, `DRAFT_*`):
+What the super quick level does (owner ruling 2026-12-07; `engine/si/extract.py`, `SUPER_QUICK_*`):
 
 - **Each cut is solved on the 8h and 4h meshes**, the 4h values as they come (no extrapolation, no
   box check, no skin factor). Its estimate is the quick rule one level coarser:
@@ -605,25 +605,25 @@ What the draft level does (owner ruling 2026-12-07; `engine/si/extract.py`, `DRA
   with a target.
 - **One fixed window per layer**, the default (the window d_rel is measured in) or `window_mm`: no
   growth, no coupling probe (`beyond_probed` false), no far hold. Copper of another net cut by the
-  window's edge within d_rel is held at 0 V in the cut, as at any window, and is a `draft_window`
+  window's edge within d_rel is held at 0 V in the cut, as at any window, and is a `super_quick_window`
   issue that blocks the section.
-- **d_rel at 1 %** (`DRAFT_D_REL_THRESHOLD_PCT`) instead of 0.02 %, from the same full-accuracy
+- **d_rel at 1 %** (`SUPER_QUICK_D_REL_THRESHOLD_PCT`) instead of 0.02 %, from the same full-accuracy
   relevance solves (read from the cache when another level ran them), so many more pieces are
   joined.
-- **The merge compares the 8h mesh**, with a 3 % tolerance (`DRAFT_MERGE_TOL_PCT`) less the 1 %
+- **The merge compares the 8h mesh**, with a 3 % tolerance (`SUPER_QUICK_MERGE_TOL_PCT`) less the 1 %
   threshold and the 8h noise allowance (`COARSE_8H_NOISE_PCT`, 1 %): a band of 1 %. The 8h noise was
   measured as the 2h and 4h ones were, on the 366 mirror pairs of the dense board: 0.18 % (median),
   0.46 % (p90), at most 0.886 % on Z and 0.30 % on the delay. A 2 % tolerance would leave no band.
 - **At most one halving** of a non-uniform piece, above 2 % variation; **no material ranges**.
 - **No verdict.** Every section and every waveform item with a limit or threshold is `not_judged`
-  with the reason "draft level" (its value, limit and source are kept), each section is flagged
-  `draft`, `extraction_mode` is `draft` with no target, and the exit code is 0 or 3, never 1.
+  with the reason "super quick level" (its value, limit and source are kept), each section is flagged
+  `super_quick`, `extraction_mode` is `super_quick` with no target, and the exit code is 0 or 3, never 1.
 
-Draft results are cached apart from the full and quick ones (kind `draft`); its 8h and 4h coarse
+Super quick results are cached apart from the full and quick ones (kind `super_quick`); its 8h and 4h coarse
 solves share the `8h` and `4h` kinds, which are pure solves with the same numbers at every level.
 
-On the synthetic evidence (the 23 boards and the 20 reference cases of the quick level), each draft
-section's estimate covered the full level's value: no miss on the 142 draft sections of the boards
+On the synthetic evidence (the 23 boards and the 20 reference cases of the quick level), each super quick
+section's estimate covered the full level's value: no miss on the 142 super quick sections of the boards
 (median ratio 2.95, smallest 1.47; 66 of them at most 5 %), nor on the 20 references, per cut
 (median 3.76, smallest 2.43, at most 8.7 %). The boards took 96 s cold against 378 s for the full
 level and 114 s for the quick level (one worker); the dense board alone, 13 s against 31 s and
@@ -796,8 +796,8 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   synthetic boards: near a Z0 limit a quick run leaves more sections not judged. The full level
   is the reference there ([above](#the-quick-level)). Where d_rel is known it checks no coupling
   beyond the final window.
-- **The draft level gives no verdict.** Its windows are fixed and its material ranges are not
-  estimated: use it only for a first look ([above](#the-draft-level)).
+- **The super quick level gives no verdict.** Its windows are fixed and its material ranges are not
+  estimated: use it only for a first look ([above](#the-super-quick-level)).
 - **Closed-form discontinuities have validity ranges.** A pad whose radius is under 3 × its
   height above the reference, for example, is outside the range of its capacitance formula: the
   result carries a warning with the formula's known error at that ratio.

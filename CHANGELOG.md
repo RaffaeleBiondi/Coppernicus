@@ -83,8 +83,8 @@ results against your own judgement.
   pipeline each section's estimate still covered the full level's value on every one of 138 synthetic
   sections (median 5.26 times the actual error), and the synthetic boards took 0.30 of the full
   level's time cold (0.42 before).
-- **The draft level**, opt-in (`--draft` on `si extract`, `si solve` and `si sweep`, `draft` on the
-  MCP tools, not with `--quick`; [signal-integrity.md](docs/signal-integrity.md#the-draft-level)):
+- **The super quick level**, opt-in (`--super-quick` on `si extract`, `si solve` and `si sweep`, `super_quick` on the
+  MCP tools, not with `--quick`; [signal-integrity.md](docs/signal-integrity.md#the-super-quick-level)):
   an 8h and a 4h solve per cut at a fixed window, d_rel at 1 %, the merge on the 8h mesh, at most one
   halving and no material ranges, for a first look at a large board in minutes. Indicative values
   only: every item is not judged, the exit code is never 1, and every document, report and CSV

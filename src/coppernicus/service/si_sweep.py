@@ -705,7 +705,8 @@ def _verdict(runs: Sequence[Dict[str, Any]], errors: Sequence[Dict[str, Any]]) -
 
 def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, progress=None, cancelled=None,
              out_dir=None, workers: Optional[int] = None, said=None,
-             session: Optional[Session] = None, quick: bool = False, draft: bool = False) -> Dict[str, Any]:
+             session: Optional[Session] = None, quick: bool = False,
+             super_quick: bool = False) -> Dict[str, Any]:
     """The sweep of one SI channel (``channel``: its name, needed when the project has several), as
     ``coppernicus si sweep --json`` prints it (module docstring): ``sweep`` True (every kind the project
     defines for the channel) or the kinds to run (:data:`ALL_KINDS`). Written into ``out_dir`` (default:
@@ -716,10 +717,10 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
     estimate (module docstring): its extractions before any (``stage`` "sweep_extraction"), its transients
     once the runs are built (``stage`` "sweep"), and a revised total when the first run's acceptance halved
     its step (``stage`` "sweep_revised"); ``progress(text)`` each run and stage. ``quick``: the quick level,
-    as ``solve_si``'s (Task sectmerge); ``draft``: the draft level, as ``solve_si``'s (owner ruling
-    2026-12-07)."""
+    as ``solve_si``'s (Task sectmerge); ``super_quick``: the super quick level, as ``solve_si``'s (owner
+    ruling 2026-12-07)."""
     t0 = time.perf_counter()
-    S.check_level(quick, draft)
+    S.check_level(quick, super_quick)
     session = session or Session()
     names_in = [channel] if isinstance(channel, str) else (list(channel) if channel else None)
     path, proj, board, names, plans, _, load_warn = S.load_channels(project, names_in, session, one=True,
@@ -732,7 +733,8 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
     runs = [SweepRun(NOMINAL_RUN, NOMINAL_RUN, {}, ("the nominal channel: the project's values",))]
     for kind in kinds:
         runs += _RUNS[kind](proj, ch)
-    stackup, settings = S.project_stackup(board, proj, path.name), S.project_settings(proj, quick, draft)
+    stackup = S.project_stackup(board, proj, path.name)
+    settings = S.project_settings(proj, quick, super_quick)
     n, _ = S.resolve_workers(workers)
     folder = S.out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
     cache = default_cache()
@@ -764,7 +766,7 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
                            + " ".join(f"{d.run.label}: {d.error['message']}." for d in done),
                            done[0].error["hint"])
     return _document(path, proj, plan, kinds, done, accepted, accepted_in, estimate, stackup, folder,
-                     load_warn, t0, skipped=skipped, cancel=cancel, quick=quick, draft=draft)
+                     load_warn, t0, skipped=skipped, cancel=cancel, quick=quick, super_quick=super_quick)
 
 
 def _own_extraction(chdoc: Dict[str, Any], d: _Done) -> None:
@@ -786,11 +788,12 @@ def _own_extraction(chdoc: Dict[str, Any], d: _Done) -> None:
 
 def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], accepted, accepted_in, estimate,
               stackup, folder: Path, load_warn: List[str], t0: float, *, skipped: Sequence[_Done] = (),
-              cancel: Optional[Tuple[int, int]] = None, quick: bool = False, draft: bool = False
+              cancel: Optional[Tuple[int, int]] = None, quick: bool = False, super_quick: bool = False
               ) -> Dict[str, Any]:
     """Write the sweep's files and its document (module docstring): ``skipped`` the runs not run (review
     W M1), ``cancel`` (finished, of) when the sweep was cancelled after a finished run (review W M9);
-    ``quick``: flag the quick level; ``draft``: the draft level (flags, disclaimer, each CSV's first row)."""
+    ``quick``: flag the quick level; ``super_quick``: the super quick level (flags, disclaimer, each CSV's
+    first row)."""
     stem = safe_file_name(path.stem)
     bases, name_warn = S.file_bases(stem, [c.name for c in proj.si.channels], {plan.name})
     base = folder / f"{stem}_{bases[plan.name]}_si_sweep"
@@ -804,7 +807,7 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
     run_docs: List[Dict[str, Any]] = []
     try:
         SI.write_sweep_wave_csv([(d.run.label, d.waves) for d in finished], files["waveform_csv"],
-                                disclaimer=SI.DRAFT_DISCLAIMER if draft else None)
+                                disclaimer=SI.SUPER_QUICK_DISCLAIMER if super_quick else None)
         for kind, png in files["overlay_png"].items():
             shown = [d for d in finished if d.run.kind in (NOMINAL_RUN, kind)]
             SI.write_wave_png([w for d in shown for w in _labelled(d)], S.threshold_lines(ref.ready), png,
@@ -856,7 +859,8 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
         note = f"{cancelled['text'].capitalize()}. {note}"
     rows = SI.sweep_comparison(run_docs)
     try:
-        SI.write_sweep_csv(rows, files["comparison_csv"], disclaimer=SI.DRAFT_DISCLAIMER if draft else None)
+        SI.write_sweep_csv(rows, files["comparison_csv"],
+                           disclaimer=SI.SUPER_QUICK_DISCLAIMER if super_quick else None)
     except OSError as e:
         raise S.write_error(folder, e) from None
     rule_d = {"accepted_step_s": accepted.step_s, "accepted_in": accepted_in, "halvings": accepted.halvings,
@@ -882,7 +886,7 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
            "versions": {"coppernicus": coppernicus.__version__, "extractor": EXTRACTOR_VERSION},
            "estimate": estimate, "stats": {"total_s": time.perf_counter() - t0, "runs": len(done)},
            }
-    S.stamp_level(doc, proj, quick, draft, sections=doc)     # the quick and draft levels, section by section
+    S.stamp_level(doc, proj, quick, super_quick, sections=doc)  # the quick and super quick levels, by section
     doc = meshing.stamp(doc, xsection.MESHER)
     summary_path = base.with_name(base.name + ".json")
     doc["summary_file"] = summary_path.resolve().as_posix()

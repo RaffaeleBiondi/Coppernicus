@@ -971,27 +971,27 @@ def test_a_sweep_whose_model_is_not_in_the_library_is_not_judged(ibis, tmp_path,
     assert cli.main(["si", "sweep", str(path), "--out", str(tmp_path / "o")]) == 3
 
 
-def test_a_draft_sweep_judges_nothing_and_heads_each_file_with_the_disclaimer(tmp_path, monkeypatch):
-    """Owner ruling 2026-12-07 (the draft level): a sweep at the draft level flags its document draft, gives
-    the disclaimer as its ``disclaimer`` key and first warning, the first line of its text and HTML reports
-    and the first row of its comparison, waveform and verdict CSVs, and fails nothing (a limit it would pass
-    or fail is not judged)."""
+def test_a_super_quick_sweep_judges_nothing_and_heads_each_file_with_the_disclaimer(tmp_path, monkeypatch):
+    """Owner ruling 2026-12-07 (the super quick level): a sweep at the super quick level flags its document
+    super_quick, gives the disclaimer as its ``disclaimer`` key and first warning, the first line of its text
+    and HTML reports and the first row of its comparison, waveform and verdict CSVs, and fails nothing (a
+    limit it would pass or fail is not judged)."""
     from coppernicus.report import write_si_sweep_report
-    from coppernicus.signal_integrity import DRAFT_DISCLAIMER, sweep_text, write_sweep_verdict_csv
+    from coppernicus.signal_integrity import SUPER_QUICK_DISCLAIMER, sweep_text, write_sweep_verdict_csv
     monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache"))
     ch = _line_channel()
     ch["sweep"] = {"c_load_f": [3e-12]}
     ch["limits"] = {"overshoot_v": 0.0}                # failed by any edge at the full level
-    doc = _solve(_project(tmp_path, [ch]), sweep=["c_load_f"], draft=True)
-    assert doc["draft"] is True and doc["disclaimer"] == DRAFT_DISCLAIMER
-    assert doc["warnings"][0] == DRAFT_DISCLAIMER and doc["extraction_mode"]["mode"] == "draft"
+    doc = _solve(_project(tmp_path, [ch]), sweep=["c_load_f"], super_quick=True)
+    assert doc["super_quick"] is True and doc["disclaimer"] == SUPER_QUICK_DISCLAIMER
+    assert doc["warnings"][0] == SUPER_QUICK_DISCLAIMER and doc["extraction_mode"]["mode"] == "super_quick"
     assert doc["verdict"] != "fail" and not doc["failed"] and cli._exit_for_si(doc) != 1
-    assert sweep_text(doc)[0] == DRAFT_DISCLAIMER
+    assert sweep_text(doc)[0] == SUPER_QUICK_DISCLAIMER
     page = write_si_sweep_report(doc, tmp_path / "p.html").read_text(encoding="utf-8")
-    assert page.split("<body>", 1)[1].lstrip().startswith(f"<p class=fail>{DRAFT_DISCLAIMER}</p>")
-    first = f"# {DRAFT_DISCLAIMER}"
+    assert page.split("<body>", 1)[1].lstrip().startswith(f"<p class=fail>{SUPER_QUICK_DISCLAIMER}</p>")
+    first = f"# {SUPER_QUICK_DISCLAIMER}"
     for path in (doc["files"]["comparison_csv"], doc["files"]["waveform_csv"],
                  write_sweep_verdict_csv(doc, tmp_path / "v.csv")):
         assert next(csv.reader(open(path, encoding="utf-8"))) == [first]
     with pytest.raises(ServiceError):
-        _solve(_project(tmp_path, [ch]), sweep=["c_load_f"], draft=True, quick=True)
+        _solve(_project(tmp_path, [ch]), sweep=["c_load_f"], super_quick=True, quick=True)
