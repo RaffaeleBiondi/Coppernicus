@@ -163,7 +163,7 @@ impl Ring {
             return Step::Found((t, NEXT[k]));
         }
         self.steps += 1;
-        if self.steps > m.tris.len() + 2 {
+        if self.steps > m.tris.len().saturating_add(2) {
             m.trip(RING_OPEN);
             self.over = true;
             return Step::Gone;
@@ -442,12 +442,17 @@ impl Mesh {
         }
     }
 
-    /// find_edge(a, b), walking the rings of a and b by turns: the same answer (the triangle on
-    /// the left of a -> b is unique), in O(min(deg a, deg b)) steps instead of O(deg a). Only
-    /// while every vertex's triangles form one fan, i.e. in the CDT before carving: there a ring
-    /// that does not meet the edge proves it absent. After carving, a vertex where two parts of
-    /// the domain touch has two fans, and b's ring could find an edge that a's (find_edge's
-    /// answer) does not.
+    /// find_edge(a, b), walking the rings of a and b by turns: the same answer, in
+    /// O(min(deg a, deg b)) ring steps whether the edge is there or not, instead of O(deg a).
+    ///
+    /// Only while every vertex's triangles form one fan, i.e. in the CDT before carving. There a
+    /// ring walk visits every triangle of its vertex, and the triangle on the left of a -> b, if
+    /// there is one, is unique and has both a and b. So the first ring to meet it gives
+    /// find_edge's answer, and either ring ending without meeting it proves it absent: then
+    /// find_edge returns None. b's ring is trusted to end so only when no walk has recorded a
+    /// fault; with a fault (the build then fails anyway) the walk goes on as find_edge's.
+    /// After carving, a vertex where two parts of the domain touch has two fans, and b's ring
+    /// could find an edge that a's (find_edge's answer) does not, or miss one that it finds.
     fn find_edge_cdt(&self, a: u32, b: u32) -> Option<(u32, usize)> {
         let mut ra = Ring::new(self, a);
         let mut rb = Ring::new(self, b);
@@ -457,8 +462,10 @@ impl Mesh {
                 Step::Gone => return None,
                 Step::Go => {}
             }
-            if let Step::Found(e) = rb.step(self, a, false) {
-                return Some(e);
+            match rb.step(self, a, false) {
+                Step::Found(e) => return Some(e),
+                Step::Gone if self.fault.get().is_none() => return None,
+                _ => {}
             }
         }
     }
@@ -472,7 +479,7 @@ impl Mesh {
         if t0 == NONE {
             return (out, false);
         }
-        let limit = self.tris.len() + 1;
+        let limit = self.tris.len().saturating_add(1);
         // Walk clockwise to the start of an open fan, if there is one.
         let mut start = t0;
         for steps in 0.. {
@@ -521,7 +528,7 @@ impl Mesh {
         } else {
             self.tris.iter().position(|t| t.alive)? as u32
         };
-        let limit = 3 * self.tris.len() + 64;
+        let limit = self.tris.len().saturating_mul(3).saturating_add(64);
         for step in 0..limit {
             let tri = self.tris[t as usize];
             for &v in &tri.v {
@@ -755,7 +762,7 @@ impl Mesh {
         let mut guard = 0usize;
         while a != b {
             guard += 1;
-            if guard > self.pts.len() + 8 {
+            if guard > self.pts.len().saturating_add(8) {
                 return Err("segment recovery did not progress".into());
             }
             if self.find_edge_cdt(a, b).is_some() {
@@ -858,15 +865,18 @@ impl Mesh {
         // is then a side of the flipped quadrilateral): the cursor skips such edges, and the
         // flips come in the order the queue gives them. The queue stalls (no flip in a whole
         // turn) exactly when every edge left is one of these.
+        //
+        // The only bound is that one, a turn without progress: a whole turn of the ring without a
+        // flip ends the recovery with "stalled", as it always has. There is no cap on the number
+        // of flips, as in coppermesh 0.1.0: no bound on Sloan's flips in this order is proven
+        // here (an adversarial simulation reached about 0.32·m² for m crossing edges), and an
+        // empirical cap could refuse a valid input. Corrupted links stop the loop: its walk
+        // (`quad`) is bounded, and a fault it records ends the recovery with that error.
         let mut ring: Vec<(u32, u32)> = queue.into_iter().collect();
         let mut place: HashMap<(u32, u32), usize> = ring.iter().enumerate().map(|(s, &(u, w))| (key(u, w), s)).collect();
         let mut todo: BTreeSet<usize> = (0..ring.len()).collect();
         let mut left = ring.len();
         let mut cursor = 0usize;
-        // Far more flips than any recovery needs (about one per crossing edge): a bound, so that
-        // a recovery that does not converge ends with an error instead of running on.
-        let cap = 8 * (ring.len() + 3) * (ring.len() + 3) + 1024;
-        let mut flips = 0usize;
         while left > 0 {
             let s = match todo.range(cursor..).next().or_else(|| todo.iter().next()) {
                 Some(&s) => s,
@@ -875,21 +885,16 @@ impl Mesh {
             todo.remove(&s);
             cursor = s + 1;
             let (u, w) = ring[s];
-            let (t1, i1, x, y) = match self.quad(u, w) {
+            let found = self.quad(u, w);
+            self.faulted()?;
+            let (t1, i1, x, y) = match found {
                 Some(e) if e.3 != NONE => e,
-                _ => {
-                    self.faulted()?;
-                    return Err("lost a crossing edge".into());
-                }
+                _ => return Err("lost a crossing edge".into()),
             };
             let (px, py) = (self.p(x), self.p(y));
             let convex = sgn(orient(px, py, self.p(u))) * sgn(orient(px, py, self.p(w))) < 0;
             if !convex {
                 continue;
-            }
-            flips += 1;
-            if flips > cap {
-                return Err("segment recovery did not converge (Sloan's flips)".into());
             }
             self.flip(t1, i1);
             place.remove(&key(u, w));
@@ -914,13 +919,22 @@ impl Mesh {
         // triangles, so an edge no flip has touched since its last test (as a side of the flipped
         // quadrilateral, or as the flipped edge itself) gives the same answer and is skipped: the
         // flips, and their order, are those of testing every edge in every pass. Earlier versions
-        // stopped after 10 000 passes, Delaunay or not; the passes now run to the end, bounded by
-        // the flips Lawson's algorithm can make (an edge flipped away never comes back).
+        // stopped after 10 000 passes, Delaunay or not; the passes now run to the end.
+        //
+        // Their cap is proven above any valid count. The m crossing edges were the diagonals of
+        // the polygon the crossed triangles form (m + 1 triangles, so at most m + 3 vertices);
+        // phase 1 flipped inside it, and the m new edges are its diagonals now. A flip here
+        // replaces one by another diagonal of the same polygon. Lift every vertex to z = x² + y²:
+        // a flip with a strict incircle test puts the lower pair of triangles over the
+        // quadrilateral, strictly lower inside it, so the lifted surface only goes down. An edge
+        // flipped away then lies strictly above the surface, and an edge of the triangulation
+        // lies on it: it never comes back. Hence at most C(m + 3, 2) < (m + 3)² flips.
         let mut place: HashMap<(u32, u32), usize> =
             new_edges.iter().enumerate().map(|(k, &(u, w))| (key(u, w), k)).collect();
         let mut todo: BTreeSet<usize> = (0..new_edges.len()).collect();
         let mut next: BTreeSet<usize> = BTreeSet::new();
-        let cap = (new_edges.len() + 3) * (new_edges.len() + 3) + 1024;
+        let m3 = new_edges.len().saturating_add(3);
+        let cap = m3.saturating_mul(m3).saturating_add(1024);
         let mut flips = 0usize;
         loop {
             let mut swapped = false;
@@ -1253,6 +1267,32 @@ mod tests {
         assert!(m.find_edge(c, N_SUPER as u32).is_none()); // a box corner, not a neighbour
         let (fan, closed) = m.star(c);
         assert!(closed && !fan.is_empty());
+        assert_eq!(m.fault(), None);
+    }
+
+    /// Every vertex of this convex domain keeps one fan after carving, as every vertex has before
+    /// it: find_edge_cdt, which stops at the first ring that ends, gives find_edge's answer for
+    /// every ordered pair, edge or not.
+    #[test]
+    fn find_edge_cdt_answers_as_find_edge_where_every_vertex_has_one_fan() {
+        let (m, _) = grid();
+        let n = m.pts.len() as u32;
+        let (mut edges, mut absent) = (0, 0);
+        for a in 0..n {
+            for b in 0..n {
+                if a == b {
+                    continue;
+                }
+                let e = m.find_edge(a, b);
+                assert_eq!(m.find_edge_cdt(a, b), e, "{} -> {}", a, b);
+                if e.is_some() {
+                    edges += 1;
+                } else {
+                    absent += 1;
+                }
+            }
+        }
+        assert!(edges > 0 && absent > 0);
         assert_eq!(m.fault(), None);
     }
 

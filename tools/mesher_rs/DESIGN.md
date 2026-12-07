@@ -52,17 +52,32 @@ So nothing is taken from spade. The CDT is built in three steps.
     - **Restoring the Delaunay property.** The passes over the new edges test only the edges a
       flip has touched. Each such edge is a side of a flipped quadrilateral, or the flipped edge
       itself in the next pass. Every other edge would give the same answer as at its last test.
-    - **Finding an edge.** It walks the rings of both of its ends by turns. Before carving, every
-      vertex's triangles form one fan, so the answer is the same.
+    - **Finding an edge.** It walks the rings of both of its ends by turns, and stops at the
+      first ring that meets the edge or ends without it: O(min(deg a, deg b)) steps, found or
+      not. Before carving, every vertex's triangles form one fan, which a ring walk visits
+      whole, so the answer is the same.
   - **Bit for bit.** Every mesh is identical to before, except one case. The restoration used to
     stop after 10 000 passes, whether or not the mesh was Delaunay yet; it now runs until it is.
-    The flips Lawson's algorithm can make bound it (an edge flipped away never comes back).
+  - **What ends the two steps.**
+    - Sloan's queue ends when no crossing edge is left, or with "segment recovery stalled" after a
+      whole turn of the queue without a flip. There is no cap on its flips, as in 0.1.0. No bound
+      on them is proven here (an adversarial simulation reached about 0.32·m² flips for m
+      crossing edges), and an empirical cap could refuse a valid input.
+    - The restoration's flips are capped at (m + 3)² + 1024, which is proven above any valid
+      count. Its edges are diagonals of the polygon the m + 1 crossed triangles form, which has
+      at most m + 3 vertices, and each flip is a Lawson flip (strict incircle test). On the
+      lifting map z = x² + y² such a flip only lowers the surface, so an edge flipped away never
+      comes back. That allows at most C(m + 3, 2) flips.
+    - Every bound is computed with saturating arithmetic, so it cannot wrap on a 32-bit target.
 - **Bounded walks.** Every walk through the links is bounded: a vertex's ring, the walk along a
-  segment, Sloan's flips, the restoration, and the flips around an inserted vertex.
+  segment, the restoration, and the flips around an inserted vertex. Sloan's queue ends on the
+  first fault one of its walks records.
   - A walk that goes past its bound means the triangulation is corrupted, which a consistent one
     never is. The constructor then returns an error, which Python sees as `ValueError`.
-  - A walk inside the refinement records the fault (`Mesh::fault`), and the Python methods raise
-    `ValueError` from it.
+  - A walk inside the refinement records the fault (`Mesh::fault`). It is sticky: from then on
+    every Python method that reads or changes the mesh raises `ValueError` from it. That covers
+    `refine`, `refine_sized`, `refine_graded`, `retain`, `export`, `subsegments`, `area`,
+    `stats` and `check`.
 - **Carving.** A flood fill from the super-triangle and from KiPI's hole seeds, never
   crossing a segment (the semantics of KiPI's `holes`). Pad outlines therefore stay
   interior constraints. As in [Shewchuk 2002, App. A, line 2], the triangles outside the

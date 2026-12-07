@@ -5,11 +5,14 @@ edge crosses the whole fan. Recovering such an edge cost about k³ steps for k c
 "Segments"): this PSLG, about 5 200 vertices, took about 20 s in coppermesh 0.1.0, and the time grows
 about ×7 per doubling. tools/mesher_rs/tests/mesh.rs has the core's own test.
 
-Skipped where coppermesh is PyPI's wheel: the fix is in tools/mesher_rs, not in the published 0.1.0
-(the CI's pytest jobs install this folder)."""
+Skipped unless the installed coppermesh is built from this checkout's tools/mesher_rs, as
+tools/mesher_rs/check_source.py tells it (the CI's pytest jobs install this folder): the fix is not in
+PyPI's 0.1.0. Skipped too when coppermesh has no install record to tell."""
 
+import importlib.util
 import time
 from importlib import metadata
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -26,9 +29,28 @@ from coppernicus.engine.si.xsection import (  # noqa: E402
     PolygonShape,
 )
 
-if not metadata.distribution("coppermesh").read_text("direct_url.json"):
-    pytest.skip("coppermesh is PyPI's wheel (0.1.0): the segment recovery fix is in tools/mesher_rs only",
-                allow_module_level=True)
+CRATE = Path(__file__).resolve().parents[1] / "tools" / "mesher_rs"
+
+
+def _not_this_build() -> str | None:
+    """Why the installed coppermesh is not built from CRATE (None: it is), by check_source.problem."""
+    spec = importlib.util.spec_from_file_location("check_source", CRATE / "check_source.py")
+    check_source = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check_source)
+    try:
+        dist = metadata.distribution("coppermesh")
+    except metadata.PackageNotFoundError:
+        return "coppermesh has no distribution metadata"
+    try:
+        why = check_source.problem(dist, crate=CRATE)
+    except (OSError, KeyError, TypeError, ValueError) as e:   # an unreadable install record
+        return f"coppermesh's install record cannot be read ({e!r})"
+    return None if why is None else f"coppermesh {dist.version} is {why}"
+
+
+_WHY = _not_this_build()
+if _WHY:
+    pytest.skip(f"{_WHY}: the segment recovery fix is in tools/mesher_rs only", allow_module_level=True)
 
 
 def _section(width_mm: float) -> CrossSection:
