@@ -529,3 +529,61 @@ fn the_floor_holds_around_interior_points_closer_than_it() {
         .count();
     assert_eq!(made_short, 0, "edges under the floor at an added vertex");
 }
+
+/// A plane's edge across the whole box under a dense collinear row, the SI cross-sections' shape (a
+/// reference plane clipped to the box, signal copper above it split every few µm). The vertices'
+/// Delaunay triangulation fans from the box's far corners up to the row through the plane's strip,
+/// which has no vertex, and the plane edge crosses the whole fan.
+fn fan_under_a_plane(n: usize) -> (Pslg, [P; 2]) {
+    let snap = |x: f64| (x * 1e6).round() / 1e6; // the SI input's 1 nm grid
+    let (w, h, y_plane, y_row) = (40.0, 40.0, Y0 + 19.9, Y0 + 20.0);
+    let mut g = Pslg::default();
+    g.verts = vec![[X0, Y0], [X0 + w, Y0], [X0 + w, y_plane], [X0 + w, Y0 + h], [X0, Y0 + h], [X0, y_plane]];
+    g.segs = vec![[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0], [5, 2]];
+    let row: Vec<P> = (0..n).map(|i| [snap(X0 + 10.0 + 20.0 * i as f64 / (n - 1) as f64), y_row]).collect();
+    g.line(&row);
+    (g, [[X0, y_plane], [X0 + w, y_plane]])
+}
+
+/// The same fan crossed by a segment that starts on the row's line: only the fan's far end can be
+/// flipped first, and each flip frees the next one, which Sloan's queue reaches a whole turn later.
+fn fan_locked_at_its_start(n: usize) -> (Pslg, [P; 2]) {
+    let snap = |x: f64| (x * 1e6).round() / 1e6;
+    let mut g = Pslg::default();
+    g.ring(&rect(X0, Y0, X0 + 40.0, Y0 + 40.0));
+    let (a, c) = ([X0 + 9.0, Y0 + 20.0], [X0 + 31.0, Y0 + 19.5]);
+    let row: Vec<P> = (0..n).map(|i| [snap(X0 + 10.0 + 20.0 * i as f64 / (n - 1) as f64), Y0 + 20.0]).collect();
+    g.line(&row);
+    g.line(&[a, c]);
+    (g, [a, c])
+}
+
+#[test]
+fn a_segment_across_a_dense_fan_is_recovered_without_cubic_work() {
+    // Before the fix, recovering such a segment cost about k³ ring steps for its k crossings (for
+    // these 8 000 vertices: minutes; tens of thousands: hours, extrapolated). Now about one
+    // test per flip: milliseconds. The bound is loose; the property is checked exactly.
+    for (name, (g, seg)) in [("plane", fan_under_a_plane(8000)), ("locked", fan_locked_at_its_start(8000))] {
+        let t = std::time::Instant::now();
+        let mut m = build(&g);
+        let secs = t.elapsed().as_secs_f64();
+        assert!(secs < 10.0, "{}: the constructor took {:.1} s", name, secs);
+        m.check().unwrap_or_else(|e| panic!("{}: {}", name, e)); // constrained Delaunay, consistent links
+        assert_eq!(m.fault(), None);
+        let (p, t) = m.export();
+        assert_valid(&p, &t);
+        assert!(segment_conforms(&p, &t, seg[0], seg[1]), "{}: the segment is not a chain of edges", name);
+        assert!((mesh_area(&p, &t) - 1600.0).abs() <= 1e-9 * 1600.0, "{}: area", name);
+    }
+}
+
+#[test]
+fn a_segment_across_more_fan_edges_than_the_old_pass_cap_still_ends_constrained_delaunay() {
+    // The Delaunay restoration after a recovery used to stop after 10 000 passes, Delaunay or not; in
+    // the fan each pass flips one edge, about k/2 passes for k crossings. It now runs to the end.
+    let (g, seg) = fan_under_a_plane(30_000);
+    let mut m = build(&g);
+    m.check().expect("constrained Delaunay after the recovery");
+    let (p, t) = m.export();
+    assert!(segment_conforms(&p, &t, seg[0], seg[1]));
+}

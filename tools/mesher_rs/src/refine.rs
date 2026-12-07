@@ -85,7 +85,7 @@ impl Background {
             t = 0;
         }
         let mut scanned = false;
-        let limit = 2 * self.tri.len() + 64;
+        let limit = self.tri.len().saturating_mul(2).saturating_add(64);
         let mut found = false;
         for step in 0..limit {
             let v = self.tri[t as usize];
@@ -501,7 +501,7 @@ impl<'a> Refiner<'a> {
         let q0 = m.tris[t0 as usize].v.map(|v| m.p(v));
         let s = [(q0[0][0] + q0[1][0] + q0[2][0]) / 3.0, (q0[0][1] + q0[1][1] + q0[2][1]) / 3.0];
         let mut t = t0;
-        for _ in 0..(m.tris.len() + 16) {
+        for _ in 0..m.tris.len().saturating_add(16) {
             let tri = m.tris[t as usize];
             let q = tri.v.map(|v| m.p(v));
             let o = [orient(q[1], q[2], c), orient(q[2], q[0], c), orient(q[0], q[1], c)];

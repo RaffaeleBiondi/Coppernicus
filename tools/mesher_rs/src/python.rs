@@ -5,6 +5,14 @@
 //!     pts, tris = m.export()                                    # (N,2) float64, (M,3) int64
 //!     ok = m.refine_sized(h, min_angle, max_area, cap, rule)    # h: one per exported node
 //!     m.stats() -> dict; m.check() raises ValueError if an invariant is broken
+//!
+//! Errors are ValueError: a PSLG the constructor cannot triangulate (crossing segments, a
+//! segment recovery that does not converge), and a corrupted triangulation met by a walk.
+//!
+//! A walk that meets a corrupted triangulation during a refinement records a fault in the mesh
+//! (`Mesh::fault`), and it stays. From then on every method that reads or changes the mesh
+//! (refine, refine_sized, refine_graded, retain, export, subsegments, area, stats, check)
+//! raises ValueError("coppermesh: ...") instead of handing out a mesh that is not to be used.
 
 use crate::{Graded, Mesh, RefineParams, Rule, Status};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
@@ -31,6 +39,24 @@ fn points(a: &PyReadonlyArray2<'_, f64>, what: &str) -> PyResult<Vec<[f64; 2]>> 
 #[pyclass(unsendable, module = "coppermesh")]
 struct Mesher {
     m: Mesh,
+}
+
+impl Mesher {
+    /// ValueError once a walk has met a corrupted triangulation (Mesh::fault, sticky): the mesh
+    /// is not to be used, so no method reads or changes it any more.
+    fn usable(&self) -> PyResult<()> {
+        match self.m.fault() {
+            Some(f) => Err(PyValueError::new_err(format!("coppermesh: {}", f))),
+            None => Ok(()),
+        }
+    }
+
+    /// A refinement's result: False when the cap was hit; ValueError when a walk met a
+    /// corrupted triangulation.
+    fn done(&self, st: Status) -> PyResult<bool> {
+        self.usable()?;
+        Ok(st == Status::Done)
+    }
 }
 
 #[pymethods]
@@ -75,11 +101,13 @@ impl Mesher {
         min_edge: f64,
         tiny_angle: f64,
     ) -> PyResult<bool> {
+        self.usable()?;
         let mut prm = RefineParams::new(min_angle, max_area, cap, rule_of(rule)?);
         prm.min_edge = min_edge;
         prm.tiny_angle_deg = tiny_angle;
         let m = &mut self.m;
-        Ok(py.detach(|| m.refine(&prm)) == Status::Done)
+        let st = py.detach(|| m.refine(&prm));
+        self.done(st)
     }
 
     /// Refine further to a size field h given at the nodes of the last export.
@@ -96,6 +124,7 @@ impl Mesher {
         min_edge: f64,
         tiny_angle: f64,
     ) -> PyResult<bool> {
+        self.usable()?;
         let hv: Vec<f64> = h.as_array().iter().copied().collect();
         if hv.len() != self.m.n_exported() {
             return Err(PyValueError::new_err("h needs one value per node of the last export"));
@@ -104,7 +133,8 @@ impl Mesher {
         prm.min_edge = min_edge;
         prm.tiny_angle_deg = tiny_angle;
         let m = &mut self.m;
-        Ok(py.detach(|| m.refine_sized(&hv, &prm)) == Status::Done)
+        let st = py.detach(|| m.refine_sized(&hv, &prm));
+        self.done(st)
     }
 
     /// Refine further to KiPI's graded size field (hole centres (K,2), radii (K,), h_min, h_max,
@@ -126,16 +156,19 @@ impl Mesher {
         min_edge: f64,
         tiny_angle: f64,
     ) -> PyResult<bool> {
+        self.usable()?;
         let field = graded_field(&centres, &radii, h_min, h_max, grading)?;
         let mut prm = RefineParams::new(min_angle, max_area, cap, rule_of(rule)?);
         prm.min_edge = min_edge;
         prm.tiny_angle_deg = tiny_angle;
         let m = &mut self.m;
-        Ok(py.detach(|| m.refine_graded(field, &prm)) == Status::Done)
+        let st = py.detach(|| m.refine_graded(field, &prm));
+        self.done(st)
     }
 
     /// Keep only the triangles of the last export flagged in `keep` (carving by centroid).
     fn retain(&mut self, keep: PyReadonlyArray1<'_, bool>) -> PyResult<()> {
+        self.usable()?;
         let k: Vec<bool> = keep.as_array().iter().copied().collect();
         if k.len() != self.m.n_exported_triangles() {
             return Err(PyValueError::new_err("keep needs one flag per triangle of the last export"));
@@ -147,6 +180,7 @@ impl Mesher {
     /// (pts (N,2) float64, tris (M,3) int64): the domain's triangles, counter-clockwise, and
     /// the nodes they use (input vertices first, bit-exact).
     fn export<'py>(&mut self, py: Python<'py>) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<i64>>)> {
+        self.usable()?;
         let (p, t) = self.m.export();
         let flat: Vec<f64> = p.iter().flat_map(|q| [q[0], q[1]]).collect();
         let pa = PyArray1::from_vec(py, flat).reshape([p.len(), 2])?;
@@ -157,12 +191,14 @@ impl Mesher {
 
     /// The subsegments as (S, 2) int64 node indices of the last export.
     fn subsegments<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i64>>> {
+        self.usable()?;
         let s = self.m.subsegments();
         let flat: Vec<i64> = s.iter().flat_map(|e| [e[0] as i64, e[1] as i64]).collect();
         PyArray1::from_vec(py, flat).reshape([s.len(), 2])
     }
 
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.usable()?;
         let s = &self.m.stats;
         let d = PyDict::new(py);
         d.set_item("input_vertices", s.input_vertices)?;
@@ -180,11 +216,13 @@ impl Mesher {
     }
 
     /// Area of the domain (after carving), mm².
-    fn area(&self) -> f64 {
-        self.m.area()
+    fn area(&self) -> PyResult<f64> {
+        self.usable()?;
+        Ok(self.m.area())
     }
 
     fn check(&self) -> PyResult<()> {
+        self.usable()?;
         self.m.check().map_err(PyValueError::new_err)
     }
 }
