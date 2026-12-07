@@ -519,7 +519,8 @@ end cuts and the halves of a split piece included; `pieces_held_far` and `sectio
 count the segments and sections with a held cut). Its bound, 0.05 % on Z and delay, is the
 criterion the hold was accepted on: held against not held, with the line's own extrapolation
 order, the line's Z and delay agree within the d_rel threshold (0.02 %) plus the mesh noise. On a
-private sample, 7 of 7 judged 4 × cuts held within 0.0042 % of their unheld base, with the
+private sample, 13 of 15 4 × cuts were judged (the other 2 needed more memory than the check
+allowed) and all 13 held within 0.0152 % on Z and 0.0013 % on delay of their unheld base, with the
 whole-net hold. The 0.05 % is added to the estimate of every segment with a held cut (start,
 middle or end), and its error text says so. Sections at 1 × or 2 × their window are not held (the
 check did not pass there), nor are windows wider than 4 × (with a raised cap; never sampled).
@@ -810,7 +811,12 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   conductors in each; the estimate printed before the extraction is a measured figure, not a
   bound.
 
-<!-- TODO(acceptance): restate the real-board cost with the measured times -->
+Measured on one line of about 9 cm on a dense private board, cold cache, 2 workers on an
+Apple-silicon laptop: the super quick level took about 6 minutes (under 2 GiB of memory), the quick
+level about 26 minutes (under 7 GiB), and the full level more than 1 h 50 min and was stopped a
+third of the way through its cut extractions (expect a few hours there; up to about 10 GiB). A warm
+cache makes a second run much shorter. Start with `--super-quick` for a first look, use `--quick`
+to judge, and the full level near a limit.
 
 ## Validation
 
