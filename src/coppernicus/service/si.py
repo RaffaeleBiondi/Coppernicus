@@ -779,21 +779,21 @@ def _routes(plan: ChannelPlan, graphs: Dict[str, NetGraph], driver_net: str, net
 
 # ---------------------------------------------------------------------- inputs of the extraction
 
-def check_level(quick: bool, draft: bool) -> None:
-    """``quick`` and ``draft`` together: a ServiceError (two levels)."""
-    if quick and draft:
-        raise ServiceError(E.INVALID_INPUT, "quick and draft are two extraction levels: choose one",
-                           "run with quick (a pessimistic estimate per section, judged) or draft (indicative "
-                           "values, no verdict), not both")
+def check_level(quick: bool, super_quick: bool) -> None:
+    """``quick`` and ``super_quick`` together: a ServiceError (two levels)."""
+    if quick and super_quick:
+        raise ServiceError(E.INVALID_INPUT, "quick and super quick are two extraction levels: choose one",
+                           "run with quick (a pessimistic estimate per section, judged) or super quick "
+                           "(indicative values, no verdict), not both")
 
 
-def project_settings(project: Project, quick: bool = False, draft: bool = False) -> ExtractorSettings:
+def project_settings(project: Project, quick: bool = False, super_quick: bool = False) -> ExtractorSettings:
     """The extractor's settings from the project; ``quick``: the quick level (Task sectmerge, opt-in);
-    ``draft``: the draft level (owner ruling 2026-12-07, opt-in; not with ``quick``)."""
-    check_level(quick, draft)
+    ``super_quick``: the super quick level (owner ruling 2026-12-07, opt-in; not with ``quick``)."""
+    check_level(quick, super_quick)
     o, k = project.si.options, project.si.materials.copper.etch_top_width_reduction_mm_per_mm
     return ExtractorSettings(etch_top_width_reduction_mm_per_mm=float(k or 0.0), quick=bool(quick),
-                             draft=bool(draft),
+                             super_quick=bool(super_quick),
                              control=ErrorControl(target_error_pct=float(o.extraction_error_pct)),
                              max_window_factor=float(o.max_window_factor),
                              merge_tolerance_pct=float(o.merge_tolerance_pct),
@@ -802,20 +802,21 @@ def project_settings(project: Project, quick: bool = False, draft: bool = False)
 
 def _target(settings: ExtractorSettings) -> Optional[float]:
     """The target the sections are judged against: the quick level's own (``quick_error_pct``) on a quick
-    run, none on a draft run (nothing is judged), else the extraction's (``control.target_error_pct``)."""
-    if settings.draft:
+    run, none on a super quick run (nothing is judged), else the extraction's
+    (``control.target_error_pct``)."""
+    if settings.super_quick:
         return None
     return float(settings.quick_error_pct if settings.quick else settings.control.target_error_pct)
 
 
-def extraction_mode(project: Project, quick: bool = False, draft: bool = False) -> Dict[str, Any]:
+def extraction_mode(project: Project, quick: bool = False, super_quick: bool = False) -> Dict[str, Any]:
     """The extraction's mode and the target in use (owner ruling 2026-12-05): ``{mode, target_pct,
     target_default, target_key, text}``, in every document (``extraction_mode``) and its text and page; the
-    draft level (owner ruling 2026-12-07): no target (None) and no verdict."""
-    if draft:
-        return {"mode": "draft", "target_pct": None, "target_default": None, "target_key": None,
-                "text": "draft: no target and no verdict, indicative values only (8h and 4h solves at a "
-                        "fixed window)"}
+    super quick level (owner ruling 2026-12-07): no target (None) and no verdict."""
+    if super_quick:
+        return {"mode": "super_quick", "target_pct": None, "target_default": None, "target_key": None,
+                "text": "super quick: no target and no verdict, indicative values only (8h and 4h solves at "
+                        "a fixed window)"}
     settings = project_settings(project, quick)
     target = _target(settings)
     key = "quick_error_pct" if quick else "extraction_error_pct"
@@ -995,18 +996,18 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
 
 def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, workers: Optional[int] = None,
                         session: Optional[Session] = None, quick: bool = False,
-                        material_ranges: bool = True, draft: bool = False) -> Dict[str, Any]:
+                        material_ranges: bool = True, super_quick: bool = False) -> Dict[str, Any]:
     """What :func:`si_extract` would cost, channel by channel (module docstring "estimate"); the
     same checks first: a blocked channel, or one whose estimate fails in the engine, is listed with
     its error ``{channel, error: {code, message, hint}}``, and when no channel is left it is one
     error, as :func:`si_extract`'s. ``quick`` and ``material_ranges`` as :func:`si_extract`'s (a quick
-    run's cuts are cached apart: Step F review M11); ``draft`` as :func:`si_extract`'s (no material
+    run's cuts are cached apart: Step F review M11); ``super_quick`` as :func:`si_extract`'s (no material
     ranges)."""
     session = session or Session()
-    check_level(quick, draft)
-    material_ranges = material_ranges and not draft
+    check_level(quick, super_quick)
+    material_ranges = material_ranges and not super_quick
     path, proj, board, names, plans, blocked, _ = load_channels(project, channels, session)
-    stackup, settings = project_stackup(board, proj, path.name), project_settings(proj, quick, draft)
+    stackup, settings = project_stackup(board, proj, path.name), project_settings(proj, quick, super_quick)
     n, policy = resolve_workers(workers)
     out = []
     for p in plans:
@@ -1182,7 +1183,7 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
         issues=list(plan.issues), assumptions=list(dict.fromkeys(assumptions)),
         warnings=list(dict.fromkeys(warnings)), target_pct=_target(settings),
         short_stretch_mm=SI.SHORT_STRETCH_MM, estimate=estimate, timing_s=timing, counts=dict(counts),
-        z0_min_ohm=plan.z0[0], z0_max_ohm=plan.z0[1], draft=settings.draft)
+        z0_min_ohm=plan.z0[0], z0_max_ohm=plan.z0[1], super_quick=settings.super_quick)
 
 
 #: The section-merging counts the document reports (per channel in its counts, summed in the stats).
@@ -1224,7 +1225,7 @@ def _quick_warning(n_segments: int, settings: ExtractorSettings) -> str:
 
 def flag_quick(doc: Any, flag: str = "quick") -> None:
     """Mark every section entry of ``doc`` (a dict in a "segments" list with a "z_ohm") quick (or ``flag``:
-    "draft"), in place."""
+    "super_quick"), in place."""
     if isinstance(doc, dict):
         for k, v in doc.items():
             if k == "segments" and isinstance(v, list):
@@ -1237,23 +1238,24 @@ def flag_quick(doc: Any, flag: str = "quick") -> None:
             flag_quick(v, flag)
 
 
-def stamp_level(doc: Dict[str, Any], project: Project, quick: bool = False, draft: bool = False,
+def stamp_level(doc: Dict[str, Any], project: Project, quick: bool = False, super_quick: bool = False,
                 sections: Any = None) -> None:
     """The extraction level in a document, in place: ``extraction_mode``; a quick run's ``quick`` flag on the
-    document and every section (Task sectmerge); a draft run's (owner ruling 2026-12-07) ``draft`` flag on the
-    document and every section, its ``disclaimer`` (``signal_integrity.DRAFT_DISCLAIMER``) and that
-    disclaimer as its first warning. ``sections``: where the sections are (default: ``doc["channels"]``)."""
-    doc["extraction_mode"] = extraction_mode(project, quick, draft)
+    document and every section (Task sectmerge); a super quick run's (owner ruling 2026-12-07) ``super_quick``
+    flag on the document and every section, its ``disclaimer`` (``signal_integrity.SUPER_QUICK_DISCLAIMER``)
+    and that disclaimer as its first warning. ``sections``: where the sections are (default:
+    ``doc["channels"]``)."""
+    doc["extraction_mode"] = extraction_mode(project, quick, super_quick)
     where = doc.get("channels") if sections is None else sections
     if quick:
         doc["quick"] = True
         flag_quick(where)
-    if draft:
-        doc["draft"] = True
-        flag_quick(where, "draft")
-        doc["disclaimer"] = SI.DRAFT_DISCLAIMER
-        rest = [w for w in doc.get("warnings", []) if w != SI.DRAFT_DISCLAIMER]
-        doc["warnings"] = [SI.DRAFT_DISCLAIMER] + rest
+    if super_quick:
+        doc["super_quick"] = True
+        flag_quick(where, "super_quick")
+        doc["disclaimer"] = SI.SUPER_QUICK_DISCLAIMER
+        rest = [w for w in doc.get("warnings", []) if w != SI.SUPER_QUICK_DISCLAIMER]
+        doc["warnings"] = [SI.SUPER_QUICK_DISCLAIMER] + rest
 
 
 def _merge_warning(counts, settings: ExtractorSettings) -> str:
@@ -1272,7 +1274,7 @@ def _merge_warning(counts, settings: ExtractorSettings) -> str:
                      f"{_level_name(settings)} extraction each: their Z and delay per unit "
                      f"length agree within the band {band:.3g} % at the {level} level (tolerance {tol:g} % "
                      f"less the relevance threshold {rel:g} % and the {level} noise {noise:g} %)")
-    if tol > 0.5 and not (settings.quick or settings.draft):
+    if tol > 0.5 and not (settings.quick or settings.super_quick):
         parts.append(f"merge tolerance {tol:g} % is above 0.5 %: merged sections may exceed the extraction "
                      "target")
     joined, uniform = counts.get("pieces_joined", 0), counts.get("pieces_uniform_within_d_rel", 0)
@@ -1297,8 +1299,8 @@ def _merge_warning(counts, settings: ExtractorSettings) -> str:
 
 
 def _level_name(settings: ExtractorSettings) -> str:
-    """The extraction level's name: "quick", "draft" or "full"."""
-    return "quick" if settings.quick else "draft" if settings.draft else "full"
+    """The extraction level's name: "quick", "super_quick" or "full"."""
+    return "quick" if settings.quick else "super_quick" if settings.super_quick else "full"
 
 
 def _merge_settings(settings: ExtractorSettings) -> Dict[str, Any]:
@@ -1311,8 +1313,8 @@ def _merge_settings(settings: ExtractorSettings) -> Dict[str, Any]:
            "merge_level": rules.level}
     if settings.quick:
         out["quick_merge_tolerance_pct"] = rules.tolerance_pct
-    if settings.draft:
-        out["draft_merge_tolerance_pct"] = rules.tolerance_pct
+    if settings.super_quick:
+        out["super_quick_merge_tolerance_pct"] = rules.tolerance_pct
     return out
 
 
@@ -1378,7 +1380,7 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                workers: Optional[int] = None, progress: Progress = None, cancelled: Cancel = None,
                said: Said = None, session: Optional[Session] = None,
                t_r_s: Optional[float] = None, material_ranges: bool = True,
-               quick: bool = False, draft: bool = False) -> Dict[str, Any]:
+               quick: bool = False, super_quick: bool = False) -> Dict[str, Any]:
     """The line constants of the project's SI channels (every one, or ``channels``), as
     ``coppernicus si extract --json`` prints: ``<project>_si_summary.json`` with, per channel,
     ``<project>_<channel>_si.csv`` and ``<project>_<channel>_si_z0.png``, written into ``out_dir``
@@ -1397,16 +1399,17 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     quick level (``engine.si.extract.QUICK_FACTOR``: a 4h and a 2h solve per cut, no extrapolation, no box
     check, no skin factor, the estimate from the 4h -> 2h change), each section judged against
     ``si.options.quick_error_pct`` (a judgement, not in the cache key) and flagged ``quick``, one warning per
-    channel, cached apart from full-accuracy results; ``extraction_mode`` gives the mode and target. ``draft``
-    (opt-in, owner ruling 2026-12-07; not with ``quick``): the draft level (``engine.si.extract.DRAFT_TEXT``:
-    8h and 4h solves per cut at a fixed window), no material ranges, no verdict (every section not judged),
-    every section flagged ``draft``, the disclaimer in the document, its first warning and each CSV."""
+    channel, cached apart from full-accuracy results; ``extraction_mode`` gives the mode and target.
+    ``super_quick`` (opt-in, owner ruling 2026-12-07; not with ``quick``): the super quick level
+    (``engine.si.extract.SUPER_QUICK_TEXT``: 8h and 4h solves per cut at a fixed window), no material ranges,
+    no verdict (every section not judged), every section flagged ``super_quick``, the disclaimer in the
+    document, its first warning and each CSV."""
     t0 = time.perf_counter()
     session = session or Session()
-    check_level(quick, draft)
-    material_ranges = material_ranges and not draft
+    check_level(quick, super_quick)
+    material_ranges = material_ranges and not super_quick
     path, proj, board, names, plans, blocked, load_warn = load_channels(project, channels, session)
-    stackup, settings = project_stackup(board, proj, path.name), project_settings(proj, quick, draft)
+    stackup, settings = project_stackup(board, proj, path.name), project_settings(proj, quick, super_quick)
     n, policy = resolve_workers(workers)
     window_mm = proj.si.options.window_mm
     folder = out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
@@ -1461,7 +1464,7 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
         settings={"workers": n, "workers_policy": policy, "window_mm": window_mm,
                   "extraction_target_pct": settings.control.target_error_pct, "t_r_s": t_r_s,
                   "quick": settings.quick, "quick_error_pct": settings.quick_error_pct,
-                  "draft": settings.draft,
+                  "super_quick": settings.super_quick,
                   "waveform_error_pct_of_swing": proj.si.options.waveform_error_pct_of_swing,
                   "etch_top_width_reduction_mm_per_mm": settings.etch_top_width_reduction_mm_per_mm,
                   "etch_inner_base": settings.etch_inner_base, "kb_limit": settings.kb_limit,
@@ -1481,7 +1484,7 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                             "writes", "write_errors", "window_capped_sections") + MERGE_COUNTS}},
         blocked=blocked, requested=names)
     doc = meshing.stamp(SI.si_summary(result, files), xsection.MESHER)
-    stamp_level(doc, proj, quick, draft)       # the quick and draft levels, flagged section by section
+    stamp_level(doc, proj, quick, super_quick)    # the quick and super quick levels, section by section
     if material_ranges:                    # Task 3.6: the 4.1 ranges (additive keys)
         from coppernicus.engine.si import extract as engine_extract
         from coppernicus.engine.si.variants import ASSUMPTIONS as RANGE_ASSUMPTIONS
@@ -1978,8 +1981,8 @@ def _measure_corner(r: PreparedChannel, acc, corner: str) -> Tuple[Dict[str, Any
                                     vinh_v=None if th is None else th.vinh_v, to_edge=m.edge)
             delays.append({"receiver": pin, "edge_index": k, **dataclasses.asdict(dm)})
             entries += V.judge_delay(dm, probe=pin, edge_index=k, thresholds=th, limits=limits, receiver=m)
-    if r.extraction.draft:                         # the draft level: no verdict (owner ruling 2026-12-07)
-        entries = SI.draft_entries(entries)
+    if r.extraction.super_quick:             # the super quick level: no verdict (owner ruling 2026-12-07)
+        entries = SI.super_quick_entries(entries)
     block = SI.corner_verdicts(entries)
     attention = _peak_attention(res, acc.step_s, measured, entries)
     target = acc.target_pct_of_swing
@@ -2159,7 +2162,8 @@ def run_corners(r: PreparedChannel, confirm_large: bool, progress: Progress, can
 def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=None, *,
              confirm_large: bool = False, progress: Progress = None, cancelled: Cancel = None, out_dir=None,
              workers: Optional[int] = None, said: Said = None,
-             session: Optional[Session] = None, quick: bool = False, draft: bool = False) -> Dict[str, Any]:
+             session: Optional[Session] = None, quick: bool = False,
+             super_quick: bool = False) -> Dict[str, Any]:
     """The transient of the project's SI channels (``channel``: a name, several, or None for every
     one), as ``coppernicus si solve --json`` prints it (spec A5, Task 2.6): each channel extracted (the
     1.5 cache), its discontinuities and unmodelled loss estimated, built, and solved at an accepted step
@@ -2181,20 +2185,21 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
     ``quick`` (opt-in, Task sectmerge): the quick level (``engine.si.extract.QUICK_FACTOR``: a 4h and a 2h
     solve per cut, no extrapolation, no box check, no skin factor), each section judged against
     ``si.options.quick_error_pct`` and flagged ``quick``, one warning per channel, cached apart from
-    full-accuracy results; ``extraction_mode`` gives the mode and target. ``draft`` (opt-in, owner ruling
-    2026-12-07; not with ``quick``): the draft level, as :func:`si_extract`'s; every waveform item with a
-    limit or threshold not judged (``signal_integrity.draft_entries``), so the verdict is never a fail."""
+    full-accuracy results; ``extraction_mode`` gives the mode and target. ``super_quick`` (opt-in, owner
+    ruling 2026-12-07; not with ``quick``): the super quick level, as :func:`si_extract`'s; every waveform
+    item with a limit or threshold not judged (``signal_integrity.super_quick_entries``), so the verdict is
+    never a fail."""
     t0 = time.perf_counter()
-    check_level(quick, draft)
+    check_level(quick, super_quick)
     if sweep is not None:                  # Task 3.6: the sweeps of D9 (coppernicus.service.si_sweep)
         from coppernicus.service.si_sweep import sweep_si
         return sweep_si(project, channel, sweep, confirm_large=confirm_large, progress=progress,
                         cancelled=cancelled, out_dir=out_dir, workers=workers, said=said, session=session,
-                        quick=quick, draft=draft)
+                        quick=quick, super_quick=super_quick)
     session = session or Session()
     names_in = [channel] if isinstance(channel, str) else (list(channel) if channel else None)
     path, proj, board, names, plans, blocked, load_warn = load_channels(project, names_in, session)
-    stackup, settings = project_stackup(board, proj, path.name), project_settings(proj, quick, draft)
+    stackup, settings = project_stackup(board, proj, path.name), project_settings(proj, quick, super_quick)
     n, _ = resolve_workers(workers)
     window_mm = proj.si.options.window_mm
     folder = out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
@@ -2240,7 +2245,7 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
         for r, docs, entries, waves in solved:
             base = folder / f"{stem}_{bases[r.plan.name]}_si"
             csv_path = SI.write_wave_csv(waves, base.with_name(base.name + "_waves.csv"),
-                                         disclaimer=SI.DRAFT_DISCLAIMER if draft else None)
+                                         disclaimer=SI.SUPER_QUICK_DISCLAIMER if super_quick else None)
             png = SI.write_wave_png(waves, threshold_lines(r), base.with_name(base.name + "_waves.png"),
                                     title=r.plan.name, v_low_v=r.v_low_v, v_high_v=r.v_high_v)
             z0 = SI.write_png(r.extraction, base.with_name(base.name + "_z0.png"))
@@ -2259,7 +2264,7 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
         stats={"total_s": time.perf_counter() - t0, "channels": len(solved)},
         project=path.name)
     doc["board"] = proj.board_path().name
-    stamp_level(doc, proj, quick, draft)       # the quick and draft levels, flagged section by section
+    stamp_level(doc, proj, quick, super_quick)    # the quick and super quick levels, section by section
     doc = meshing.stamp(doc, xsection.MESHER)
     summary_path = folder / f"{stem}_si_solve.json"
     doc["summary_file"] = summary_path.resolve().as_posix()

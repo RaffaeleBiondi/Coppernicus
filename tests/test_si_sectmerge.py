@@ -1284,27 +1284,29 @@ def test_the_quick_level_s_material_ranges_on_4h_agree_with_2h(tmp_path):
     assert widest > 5.0 and worst <= V.RANGE_4H_TOLERANCE_PCT
 
 
-# ---- the draft level (owner ruling 2026-12-07, 3) ----------------------------------------------------------
+# ---- the super quick level (owner ruling 2026-12-07, 3)
+# ----------------------------------------------------------
 
 
-def test_the_draft_level_s_rules_and_its_own_cache_entries(tmp_path):
-    """Ruling 3: the draft level is opt-in and not with quick; its d_rel threshold 1 %, the merge on 8h with a
-    3 % tolerance and the 8h noise allowance (band 1 %), its variation limit 2 % and at most one halving; its
-    cut results stored apart from the full and quick ones (cache kind "draft"), its coarse solves sharing the
-    "4h" / "8h" kinds (pure solves, the same numbers at every level)."""
-    with pytest.raises(ValueError, match="quick and draft"):
-        X.ExtractorSettings(quick=True, draft=True)
-    with pytest.raises(ValueError, match="draft"):
-        X.ExtractorSettings(draft=1)
-    d = X.ExtractorSettings(draft=True)
-    assert X.relevance_threshold_pct(d) == X.DRAFT_D_REL_THRESHOLD_PCT == 1.0
+def test_the_super_quick_level_s_rules_and_its_own_cache_entries(tmp_path):
+    """Ruling 3: the super quick level is opt-in and not with quick; its d_rel threshold 1 %, the merge on 8h
+    with a 3 % tolerance and the 8h noise allowance (band 1 %), its variation limit 2 % and at most one
+    halving; its cut results stored apart from the full and quick ones (cache kind "super_quick"), its coarse
+    solves sharing the "4h" / "8h" kinds (pure solves, the same numbers at every level)."""
+    with pytest.raises(ValueError, match="quick and super quick"):
+        X.ExtractorSettings(quick=True, super_quick=True)
+    with pytest.raises(ValueError, match="super_quick"):
+        X.ExtractorSettings(super_quick=1)
+    d = X.ExtractorSettings(super_quick=True)
+    assert X.relevance_threshold_pct(d) == X.SUPER_QUICK_D_REL_THRESHOLD_PCT == 1.0
     assert X.relevance_threshold_pct(X.ExtractorSettings()) == X.D_REL_THRESHOLD_PCT
     rules = X.merge_rules(d)
-    assert rules == ("8h", X.DRAFT_MERGE_TOL_PCT, X.COARSE_8H_NOISE_PCT, X.DRAFT_D_REL_THRESHOLD_PCT)
-    assert (X.DRAFT_MERGE_TOL_PCT, X.COARSE_8H_NOISE_PCT) == (3.0, 1.0)
+    assert rules == ("8h", X.SUPER_QUICK_MERGE_TOL_PCT, X.COARSE_8H_NOISE_PCT,
+                     X.SUPER_QUICK_D_REL_THRESHOLD_PCT)
+    assert (X.SUPER_QUICK_MERGE_TOL_PCT, X.COARSE_8H_NOISE_PCT) == (3.0, 1.0)
     assert rules.band_pct == pytest.approx(1.0, abs=1e-12)
-    assert X.variation_limit_pct(d) == X.DRAFT_VARIATION_LIMIT_PCT == 2.0
-    assert X.subdivision_depth(d) == X.DRAFT_MAX_SUBDIVISION_DEPTH == 1
+    assert X.variation_limit_pct(d) == X.SUPER_QUICK_VARIATION_LIMIT_PCT == 2.0
+    assert X.subdivision_depth(d) == X.SUPER_QUICK_MAX_SUBDIVISION_DEPTH == 1
     assert X.subdivision_depth(X.ExtractorSettings()) == X.ExtractorSettings().max_subdivision_depth
     cut = next(iter(_channel(syn.microstrip_board(), X.ExtractionCache(tmp_path / "c")).segments)).cut
     levels = (X.ExtractorSettings(), X.ExtractorSettings(quick=True), d)
@@ -1313,24 +1315,25 @@ def test_the_draft_level_s_rules_and_its_own_cache_entries(tmp_path):
     assert X.cache_key(cut, d, "4h") == X.cache_key(cut, X.ExtractorSettings(quick=True), "4h")
 
 
-def test_a_draft_channel_is_8h_and_4h_solves_at_a_fixed_window_never_within_a_target(tmp_path):
-    """Ruling 3: every draft cut is an 8h and a 4h solve (the 4h values as they come, no skin factor), its
-    estimate the 8h → 4h change × QUICK_FACTOR, flagged draft, never within a target; the window stays the
-    starting one (no growth, no probe, no far hold) where the full level probes and grows; the full level's
-    Z and delay lie within each draft section's estimate (the hold board, the microstrip)."""
+def test_a_super_quick_channel_is_8h_and_4h_solves_at_a_fixed_window_never_within_a_target(tmp_path):
+    """Ruling 3: every super quick cut is an 8h and a 4h solve (the 4h values as they come, no skin factor),
+    its estimate the 8h → 4h change × QUICK_FACTOR, flagged super_quick, never within a target; the window
+    stays the starting one (no growth, no probe, no far hold) where the full level probes and grows; the full
+    level's Z and delay lie within each super quick section's estimate (the hold board, the microstrip)."""
     for make, window in ((syn.microstrip_board, None), (hold_board, None)):
         cache = X.ExtractionCache(tmp_path / make.__name__)
         full = _channel(make(), cache, window_mm=window)
-        draft = _channel(make(), cache, window_mm=window, settings=X.ExtractorSettings(draft=True))
-        assert draft.counts["probes"] == 0 and draft.counts.get("sections_held_far", 0) == 0
-        assert draft.counts["cut_hits"] == 0                      # nothing served from the full entries
-        for e in draft.cuts.values():
-            assert e.draft and not e.quick and len(e.mesh_nodes) == 2 and e.skin is None
+        super_quick = _channel(make(), cache, window_mm=window,
+                               settings=X.ExtractorSettings(super_quick=True))
+        assert super_quick.counts["probes"] == 0 and super_quick.counts.get("sections_held_far", 0) == 0
+        assert super_quick.counts["cut_hits"] == 0                      # nothing served from the full entries
+        for e in super_quick.cuts.values():
+            assert e.super_quick and not e.quick and len(e.mesh_nodes) == 2 and e.skin is None
             assert e.estimate_pct == e.discretisation_error_pct > 0.0 and not e.within_target
-        assert not any(s.within_target for s in draft.segments) and not draft.within_target
-        w0 = {s.layer: s.window_mm for s in draft.segments}
-        assert all(s.window_mm == w0[s.layer] and not s.window_capped for s in draft.segments)
-        for s in draft.segments:
+        assert not any(s.within_target for s in super_quick.segments) and not super_quick.within_target
+        w0 = {s.layer: s.window_mm for s in super_quick.segments}
+        assert all(s.window_mm == w0[s.layer] and not s.window_capped for s in super_quick.segments)
+        for s in super_quick.segments:
             for f in full.segments:
                 apart = f.end_mm <= s.start_mm or f.start_mm >= s.end_mm
                 if f.extraction is None or s.extraction is None or apart:
@@ -1340,102 +1343,108 @@ def test_a_draft_channel_is_8h_and_4h_solves_at_a_fixed_window_never_within_a_ta
                 assert err <= s.estimate_pct
         if make is hold_board:
             assert full.counts["probes"] > 0
-            assert max(s.window_mm for s in full.segments) > max(s.window_mm for s in draft.segments)
+            assert max(s.window_mm for s in full.segments) > max(s.window_mm for s in super_quick.segments)
 
 
-def test_the_draft_d_rel_reads_the_full_level_s_relevance_solves(tmp_path):
-    """Ruling 3: the draft level's d_rel (1 %) comes from the same full-accuracy relevance solves as the full
-    level's (0.02 %): after a full run every one is read from the cache, and each situation's d_rel is at most
-    the full level's."""
+def test_the_super_quick_d_rel_reads_the_full_level_s_relevance_solves(tmp_path):
+    """Ruling 3: the super quick level's d_rel (1 %) comes from the same full-accuracy relevance solves as the
+    full level's (0.02 %): after a full run every one is read from the cache, and each situation's d_rel is at
+    most the full level's."""
     cache = X.ExtractionCache(tmp_path / "c")
     full = _channel(syn.microstrip_board(), cache)
-    draft = _channel(syn.microstrip_board(), cache, settings=X.ExtractorSettings(draft=True))
-    assert full.counts["d_rel_solves"] > 0 and draft.counts["d_rel_solves"] == 0
-    assert draft.counts.get("d_rel_misses", 0) == 0
+    super_quick = _channel(syn.microstrip_board(), cache, settings=X.ExtractorSettings(super_quick=True))
+    assert full.counts["d_rel_solves"] > 0 and super_quick.counts["d_rel_solves"] == 0
+    assert super_quick.counts.get("d_rel_misses", 0) == 0
     rel_full = {r.layer: r.d_rel_mm for r in full.relevance}
-    for r in draft.relevance:
+    for r in super_quick.relevance:
         if r.d_rel_mm is not None and rel_full.get(r.layer) is not None:
             assert r.d_rel_mm <= rel_full[r.layer]
 
 
-def test_draft_in_the_service_judges_nothing_and_carries_the_disclaimer(tmp_path, monkeypatch):
-    """Ruling 3 in the service: si_extract(draft=True) flags the document and every section draft, gives
-    extraction_mode "draft" (no target), every section not judged ("draft level"), no material ranges, the
-    disclaimer as the ``disclaimer`` key, the first warning, the text report's first line and the CSV's first
-    row; a channel whose Z0 limits fail at the full level is not judged (never exit 1); quick
-    and draft together are refused."""
+def test_super_quick_in_the_service_judges_nothing_and_carries_the_disclaimer(tmp_path, monkeypatch):
+    """Ruling 3 in the service: si_extract(super_quick=True) flags the document and every section super_quick,
+    gives extraction_mode "super_quick" (no target), every section not judged ("super quick level"), no
+    material ranges, the disclaimer as the ``disclaimer`` key, the first warning, the text report's first line
+    and the CSV's first row; a channel whose Z0 limits fail at the full level is not judged (never exit 1);
+    quick and super quick together are refused."""
     from coppernicus import cli
     from coppernicus.service import ServiceError
     from coppernicus.service import si as S
-    from coppernicus.signal_integrity import DRAFT_DISCLAIMER, si_text
+    from coppernicus.signal_integrity import SUPER_QUICK_DISCLAIMER, si_text
     monkeypatch.setenv(X.CACHE_ENV, str(tmp_path / "cache"))
     project = _quick_project(tmp_path, "si-tight")
-    doc = S.si_extract(project, out_dir=tmp_path / "d", draft=True)
-    assert doc["draft"] is True and "quick" not in doc and doc["disclaimer"] == DRAFT_DISCLAIMER
-    assert doc["warnings"][0] == DRAFT_DISCLAIMER
-    assert doc["extraction_mode"]["mode"] == "draft" and doc["extraction_mode"]["target_pct"] is None
-    assert si_text(doc)[0] == DRAFT_DISCLAIMER
+    doc = S.si_extract(project, out_dir=tmp_path / "d", super_quick=True)
+    assert doc["super_quick"] is True and "quick" not in doc and doc["disclaimer"] == SUPER_QUICK_DISCLAIMER
+    assert doc["warnings"][0] == SUPER_QUICK_DISCLAIMER
+    assert doc["extraction_mode"]["mode"] == "super_quick" and doc["extraction_mode"]["target_pct"] is None
+    assert si_text(doc)[0] == SUPER_QUICK_DISCLAIMER
     segs = [s for c in doc["channels"] for leg in c["legs"] for s in leg["segments"]]
-    assert segs and all(s["draft"] is True and s["verdict"] == "not_judged" for s in segs)
-    assert all("draft level" in s["verdict_reason"] for s in segs if "verdict_reason" in s)
+    assert segs and all(s["super_quick"] is True and s["verdict"] == "not_judged" for s in segs)
+    assert all("super quick level" in s["verdict_reason"] for s in segs if "verdict_reason" in s)
     assert all(not c.get("material_ranges") for c in doc["channels"])
     assert doc["verdict"] != "fail" and not doc["failed"] and cli._exit_for_si(doc) != 1
     for c in doc["channels"]:
         first = open(c["csv_file"], encoding="utf-8").readline()
-        assert first.strip().strip('"') == f"# {DRAFT_DISCLAIMER}"
+        assert first.strip().strip('"') == f"# {SUPER_QUICK_DISCLAIMER}"
     full = S.si_extract(project, out_dir=tmp_path / "f", material_ranges=False)
-    assert "draft" not in full and "disclaimer" not in full
+    assert "super_quick" not in full and "disclaimer" not in full
     with pytest.raises(ServiceError) as e:
-        S.si_extract(project, out_dir=tmp_path / "x", quick=True, draft=True)
+        S.si_extract(project, out_dir=tmp_path / "x", quick=True, super_quick=True)
     assert e.value.code == "invalid_input"
 
 
-def test_a_draft_solve_judges_no_waveform_item_and_writes_the_disclaimer_everywhere(tmp_path, monkeypatch):
-    """Ruling 3: solve_si(draft=True): every waveform entry with a limit or threshold not judged (its value,
-    limit and source kept, no outcome even in its reason), so the verdict is never a fail; the
+def test_a_super_quick_solve_judges_no_waveform_item_and_writes_the_disclaimer_everywhere(tmp_path,
+                                                                                         monkeypatch):
+    """Ruling 3: solve_si(super_quick=True): every waveform entry with a limit or threshold not judged (its
+    value, limit and source kept, no outcome even in its reason), so the verdict is never a fail; the
     disclaimer heads the text report, the HTML page, the verdict CSV and the waveforms CSV."""
     from coppernicus import cli
     from coppernicus.report import write_si_report
     from coppernicus.service import si as S
-    from coppernicus.signal_integrity import DRAFT_DISCLAIMER, DRAFT_REASON, solve_text, write_solve_csv
+    from coppernicus.signal_integrity import (
+        SUPER_QUICK_DISCLAIMER,
+        SUPER_QUICK_REASON,
+        solve_text,
+        write_solve_csv,
+    )
     monkeypatch.setenv(X.CACHE_ENV, str(tmp_path / "cache"))
-    doc = S.solve_si(_quick_project(tmp_path, "si-line"), out_dir=tmp_path / "s", draft=True)
-    assert doc["draft"] is True and doc["warnings"][0] == DRAFT_DISCLAIMER
+    doc = S.solve_si(_quick_project(tmp_path, "si-line"), out_dir=tmp_path / "s", super_quick=True)
+    assert doc["super_quick"] is True and doc["warnings"][0] == SUPER_QUICK_DISCLAIMER
     entries = [v for c in doc["channels"] for corner in c.get("corners", {}).values()
                for v in corner["verdicts"]]
     assert entries and all(v["verdict"] not in ("pass", "fail") for v in entries if v["limit"] is not None)
-    assert all(v["reason"] == DRAFT_REASON for v in entries if v["limit"] is not None)
+    assert all(v["reason"] == SUPER_QUICK_REASON for v in entries if v["limit"] is not None)
     assert doc["verdict"] != "fail" and cli._exit_for_si(doc) != 1
-    assert solve_text(doc)[0] == DRAFT_DISCLAIMER
+    assert solve_text(doc)[0] == SUPER_QUICK_DISCLAIMER
     page = write_si_report(doc, tmp_path / "p.html").read_text(encoding="utf-8")
-    assert page.split("<body>", 1)[1].lstrip().startswith(f"<p class=fail>{DRAFT_DISCLAIMER}</p>")
+    assert page.split("<body>", 1)[1].lstrip().startswith(f"<p class=fail>{SUPER_QUICK_DISCLAIMER}</p>")
     assert open(write_solve_csv(doc, tmp_path / "v.csv"), encoding="utf-8").readline().strip().strip('"') == \
-        f"# {DRAFT_DISCLAIMER}"
+        f"# {SUPER_QUICK_DISCLAIMER}"
     waves = next(iter(doc["channels"]))["waveform_csv"]
-    assert open(waves, encoding="utf-8").readline().strip().strip('"') == f"# {DRAFT_DISCLAIMER}"
+    assert open(waves, encoding="utf-8").readline().strip().strip('"') == f"# {SUPER_QUICK_DISCLAIMER}"
 
 
-def test_the_draft_flag_on_the_command_line(capsys):
-    """--draft on si extract, solve and sweep; not with --quick (argparse refuses both)."""
+def test_the_super_quick_flag_on_the_command_line(capsys):
+    """--super-quick on si extract, solve and sweep; not with --quick (argparse refuses both)."""
     from coppernicus import cli
     ap = cli.build_parser()
     for cmd in ("extract", "solve", "sweep"):
-        assert ap.parse_args(["si", cmd, "p.coppernicus.yml", "--draft"]).draft is True
-        assert ap.parse_args(["si", cmd, "p.coppernicus.yml"]).draft is False
+        assert ap.parse_args(["si", cmd, "p.coppernicus.yml", "--super-quick"]).super_quick is True
+        assert ap.parse_args(["si", cmd, "p.coppernicus.yml"]).super_quick is False
         with pytest.raises(SystemExit):
-            ap.parse_args(["si", cmd, "p.coppernicus.yml", "--draft", "--quick"])
+            ap.parse_args(["si", cmd, "p.coppernicus.yml", "--super-quick", "--quick"])
     capsys.readouterr()
 
 
-def test_the_quick_and_draft_estimates_never_claim_the_full_level_s_validation(tmp_path):
+def test_the_quick_and_super_quick_estimates_never_claim_the_full_level_s_validation(tmp_path):
     """The full level's estimate text cites its validation (≥ VALIDATED_ESTIMATE_FACTOR × the true error); a
-    quick or draft section's text gives its own rule instead, and a merged section names its own coarse mesh
-    (4h quick, 8h draft)."""
+    quick or super quick section's text gives its own rule instead, and a merged section names its own coarse
+    mesh (4h quick, 8h super quick)."""
     cache = X.ExtractionCache(tmp_path / "c")
     full = _channel(syn.microstrip_board(), cache)
     assert all("validated ≥" in s.error_text for s in full.segments if s.estimate_reliable)
     for settings, rule in ((X.ExtractorSettings(quick=True), "the quick level's 4h → 2h change"),
-                           (X.ExtractorSettings(draft=True), "the draft level's 8h → 4h change")):
+                           (X.ExtractorSettings(super_quick=True), "the super quick level's 8h → 4h change")):
         ch = _channel(syn.microstrip_board(), cache, settings=settings)
         texts = [s.error_text for s in ch.segments if s.estimate_reliable]
         assert texts and all(rule in t and "validated ≥" not in t for t in texts)

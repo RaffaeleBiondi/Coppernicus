@@ -5,9 +5,9 @@ edge crosses the whole fan. Recovering such an edge cost about k³ steps for k c
 "Segments"): this PSLG, about 5 200 vertices, took about 20 s in coppermesh 0.1.0, and the time grows
 about ×7 per doubling. tools/mesher_rs/tests/mesh.rs has the core's own test.
 
-Skipped unless the installed coppermesh is built from this checkout's tools/mesher_rs, as
-tools/mesher_rs/check_source.py tells it (the CI's pytest jobs install this folder): the fix is not in
-PyPI's 0.1.0. Skipped too when coppermesh has no install record to tell."""
+Runs on coppermesh 0.1.1 or later (the release with the fix, from PyPI) or on one built from this
+checkout's tools/mesher_rs, as tools/mesher_rs/check_source.py tells it (the CI's pytest jobs install
+this folder); skipped on an older coppermesh, or when it has no install record to tell."""
 
 import importlib.util
 import time
@@ -32,8 +32,25 @@ from coppernicus.engine.si.xsection import (  # noqa: E402
 CRATE = Path(__file__).resolve().parents[1] / "tools" / "mesher_rs"
 
 
+FIXED_IN = (0, 1, 1)                    # the first coppermesh release with the segment recovery fix
+
+
+def _release(version: str) -> tuple:
+    """A release's leading numbers ("0.1.1" -> (0, 1, 1)); () when it starts otherwise."""
+    out = []
+    for part in version.split("."):
+        digits = "".join(ch for ch in part if ch.isdigit()) if part[:1].isdigit() else ""
+        if not digits:
+            break
+        out.append(int(digits))
+        if not part.isdigit():
+            break
+    return tuple(out)
+
+
 def _not_this_build() -> str | None:
-    """Why the installed coppermesh is not built from CRATE (None: it is), by check_source.problem."""
+    """Why the installed coppermesh may lack the fix (None: it has it): a release before FIXED_IN that is
+    not built from CRATE, by check_source.problem."""
     spec = importlib.util.spec_from_file_location("check_source", CRATE / "check_source.py")
     check_source = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(check_source)
@@ -41,6 +58,8 @@ def _not_this_build() -> str | None:
         dist = metadata.distribution("coppermesh")
     except metadata.PackageNotFoundError:
         return "coppermesh has no distribution metadata"
+    if _release(dist.version) >= FIXED_IN:
+        return None
     try:
         why = check_source.problem(dist, crate=CRATE)
     except (OSError, KeyError, TypeError, ValueError) as e:   # an unreadable install record
@@ -50,7 +69,7 @@ def _not_this_build() -> str | None:
 
 _WHY = _not_this_build()
 if _WHY:
-    pytest.skip(f"{_WHY}: the segment recovery fix is in tools/mesher_rs only", allow_module_level=True)
+    pytest.skip(f"{_WHY}: the segment recovery fix is in coppermesh 0.1.1 and in tools/mesher_rs", allow_module_level=True)
 
 
 def _section(width_mm: float) -> CrossSection:

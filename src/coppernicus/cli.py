@@ -900,12 +900,12 @@ def _cmd_si_propose(args) -> int:
     return EXIT_OK
 
 
-def _draft_notice(args, stream) -> None:
-    """``--draft``: the draft level's disclaimer, printed before anything is solved (stderr with
+def _super_quick_notice(args, stream) -> None:
+    """``--super-quick``: the super quick level's disclaimer, printed before anything is solved (stderr with
     ``--json``)."""
-    if getattr(args, "draft", False):
-        from coppernicus.signal_integrity import DRAFT_DISCLAIMER
-        print(DRAFT_DISCLAIMER, file=stream, flush=True)
+    if getattr(args, "super_quick", False):
+        from coppernicus.signal_integrity import SUPER_QUICK_DISCLAIMER
+        print(SUPER_QUICK_DISCLAIMER, file=stream, flush=True)
 
 
 def _cmd_si_extract(args) -> int:
@@ -923,9 +923,9 @@ def _cmd_si_extract(args) -> int:
     def said(name, estimate):
         print(f"Extraction of {name}: {estimate['text']}", file=stream, flush=True)
     try:
-        _draft_notice(args, stream)
+        _super_quick_notice(args, stream)
         doc = service.si_extract(args.project, channels=args.channel, out_dir=out_dir, workers=args.workers,
-                                 progress=progress, said=said, quick=args.quick, draft=args.draft)
+                                 progress=progress, said=said, quick=args.quick, super_quick=args.super_quick)
     except ServiceError as e:
         return _fail(args, e.code, e.message, e.hint)
     if args.json:
@@ -957,10 +957,10 @@ def _cmd_si_solve(args) -> int:
     def said(name, estimate):
         print(f"Estimate: {estimate['text']}", file=stream, flush=True)
     try:
-        _draft_notice(args, stream)
+        _super_quick_notice(args, stream)
         doc = service.solve_si(args.project, channel=args.channel, confirm_large=args.confirm_large,
                                out_dir=out_dir, workers=args.workers, progress=progress, said=said,
-                               quick=args.quick, draft=args.draft)
+                               quick=args.quick, super_quick=args.super_quick)
         if args.csv:
             doc["csv_file"] = write_solve_csv(doc, args.csv).resolve().as_posix()
         if args.html is not None:
@@ -1007,10 +1007,10 @@ def _cmd_si_sweep(args) -> int:
                "sweep_revised": "Estimate revised"}.get(estimate.get("stage"), "Estimate")
         print(f"{tag}: {estimate['text']}", file=stream, flush=True)
     try:
-        _draft_notice(args, stream)
+        _super_quick_notice(args, stream)
         doc = service.solve_si(args.project, channel=args.channel, sweep=args.kind or True,
                                confirm_large=args.confirm_large, out_dir=out_dir, workers=args.workers,
-                               progress=progress, said=said, quick=args.quick, draft=args.draft)
+                               progress=progress, said=said, quick=args.quick, super_quick=args.super_quick)
         if args.csv:
             doc["csv_file"] = write_sweep_verdict_csv(doc, args.csv).resolve().as_posix()
         if args.html is not None:
@@ -1450,8 +1450,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check "
                             "or skin factor; each Z0 and delay estimated from its 4h -> 2h change, within "
                             "the target when at most si.options.quick_error_pct (default 5 %%; flagged)")
-    level.add_argument("--draft", action="store_true",
-                       help="the draft level: an 8h and a 4h solve per section at a fixed window, no "
+    level.add_argument("--super-quick", action="store_true",
+                       help="the super quick level: an 8h and a 4h solve per section at a fixed window, no "
                             "material ranges; indicative values only, no verdict (never exit 1); not with "
                             "--quick")
     q.add_argument("-v", "--verbose", action="store_true", help="show each leg as it is extracted")
@@ -1480,8 +1480,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check "
                             "or skin factor; each Z0 and delay estimated from its 4h -> 2h change, within "
                             "the target when at most si.options.quick_error_pct (default 5 %%; flagged)")
-    level.add_argument("--draft", action="store_true",
-                       help="the draft level: an 8h and a 4h solve per section at a fixed window, no "
+    level.add_argument("--super-quick", action="store_true",
+                       help="the super quick level: an 8h and a 4h solve per section at a fixed window, no "
                             "material ranges; indicative values only, no verdict (never exit 1); not with "
                             "--quick")
     q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
@@ -1531,8 +1531,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check "
                             "or skin factor; each Z0 and delay estimated from its 4h -> 2h change, within "
                             "the target when at most si.options.quick_error_pct (default 5 %%; flagged)")
-    level.add_argument("--draft", action="store_true",
-                       help="the draft level: an 8h and a 4h solve per section at a fixed window, no "
+    level.add_argument("--super-quick", action="store_true",
+                       help="the super quick level: an 8h and a 4h solve per section at a fixed window, no "
                             "material ranges; indicative values only, no verdict (never exit 1); not with "
                             "--quick")
     q.add_argument("-v", "--verbose", action="store_true", help="show each run and stage")

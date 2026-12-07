@@ -895,8 +895,8 @@ def _si_mode_line(doc: Mapping[str, Any]) -> str:
 
 
 def _si_page_top(head: str, where: str, doc: Mapping[str, Any]) -> List[str]:
-    """:func:`_page_top` of an SI page; a draft document's disclaimer (owner ruling 2026-12-07) is the first
-    thing in its body, before the header."""
+    """:func:`_page_top` of an SI page; a super quick document's disclaimer (owner ruling 2026-12-07) is the
+    first thing in its body, before the header."""
     top = _page_top(head, where, NOISE_PAGE_CSS)
     if doc.get("disclaimer"):
         top.insert(len(top) - 1, f"<p class=fail>{_si_esc(doc['disclaimer'])}</p>")

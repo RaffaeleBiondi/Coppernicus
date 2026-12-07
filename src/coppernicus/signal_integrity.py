@@ -76,21 +76,23 @@ from coppernicus.results import (
 from coppernicus.si_verdicts import Source, Verdict, combine, held, ranked
 
 # Accuracy classes (reported, never a verdict).
-WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE, DRAFT = (
-    "within", "electrically_short", "short", "above", "no_estimate", "draft")
-CLASSES = (WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE, DRAFT)
-#: The draft level (owner ruling 2026-12-07): every section's and waveform item's verdict is not judged with
-#: this reason, and every section's accuracy class is DRAFT (its estimate reported, never against a target).
-DRAFT_REASON = "draft level: indicative values only, no verdict (use --quick or the full level to judge)"
-#: The disclaimer of every draft result (owner ruling 2026-12-07): printed by the CLI, the first warning and
-#: the ``disclaimer`` key of every document, the first line of its text and HTML report and of each CSV it
+WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE, SUPER_QUICK = (
+    "within", "electrically_short", "short", "above", "no_estimate", "super_quick")
+CLASSES = (WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE, SUPER_QUICK)
+#: The super quick level (owner ruling 2026-12-07): every section's and waveform item's verdict is not judged
+#: with this reason, and every section's accuracy class is SUPER_QUICK (its estimate reported, never against a
+#: target).
+SUPER_QUICK_REASON = ("super quick level: indicative values only, no verdict (use --quick or the full level "
+                      "to judge)")
+#: The disclaimer of every super quick result (owner ruling 2026-12-07): printed by the CLI, the first warning
+#: and the ``disclaimer`` key of every document, the first line of its text and HTML report and of each CSV it
 #: writes.
-DRAFT_DISCLAIMER = ("Draft level: each cut is solved on two coarse meshes (8h, 4h) at a fixed window; "
-                    "coupling beyond the window is not checked and material ranges are not estimated. Values "
-                    "are indicative only: no verdict is given. Use --quick or the full level for any "
-                    "decision.")
-DRAFT_NOTE = ("Draft level: nothing is judged; every section's Z0 and every waveform item are indicative "
-              "only (an item with a limit is listed as not judged).")
+SUPER_QUICK_DISCLAIMER = ("Super quick level: each cut is solved on two coarse meshes (8h, 4h) at a fixed "
+                          "window; coupling beyond the window is not checked and material ranges are not "
+                          "estimated. Values are indicative only: no verdict is given. Use --quick or the "
+                          "full level for any decision.")
+SUPER_QUICK_NOTE = ("Super quick level: nothing is judged; every section's Z0 and every waveform item are "
+                    "indicative only (an item with a limit is listed as not judged).")
 # Verdicts: a section's is one of these or SHORT / ELECTRICALLY_SHORT (listed, never judged); a
 # run with a blocked channel is ERROR.
 PASS, FAIL, NOT_JUDGED, ERROR = "pass", "fail", "not_judged", "error"
@@ -133,16 +135,16 @@ def is_short(seg: SiSegment) -> bool:
 
 def segment_accuracy(*, within_target: bool, blocking: Sequence[str], estimate_reliable: bool,
                      estimate_pct: Optional[float], target_pct: Optional[float], short: bool,
-                     electrically_short: bool = False, draft: bool = False) -> Tuple[str, str]:
+                     electrically_short: bool = False, super_quick: bool = False) -> Tuple[str, str]:
     """The accuracy class of one segment (module docstring) and why ("" when within the target).
     ``within_target`` is the extractor's flag (a reliable estimate at most the target, nothing
     blocking, not electrically short). Something blocking is checked before ``short`` (FA-1): a
-    blocked piece is never hidden as a short stretch. ``draft``: a draft section, never compared with a
-    target (DRAFT, after what blocks it)."""
-    if draft and not blocking:
+    blocked piece is never hidden as a short stretch. ``super_quick``: a super quick section, never compared
+    with a target (SUPER_QUICK, after what blocks it)."""
+    if super_quick and not blocking:
         est = "no reliable estimate" if not estimate_reliable or estimate_pct is None else \
             f"estimate {estimate_pct:.3g} %"
-        return DRAFT, f"draft level ({est}): indicative only, never compared with a target"
+        return SUPER_QUICK, f"super quick level ({est}): indicative only, never compared with a target"
     if electrically_short:
         return ELECTRICALLY_SHORT, ("electrically short (the extractor's flag): one cut at its middle, never "
                                     "within the target; listed, never judged")
@@ -164,7 +166,7 @@ def classify(seg: SiSegment, ch: SiChannelResult) -> Tuple[str, str]:
     return segment_accuracy(within_target=seg.within_target, blocking=seg.blocking,
                             estimate_reliable=seg.estimate_reliable, estimate_pct=seg.estimate_pct,
                             target_pct=ch.target_pct, short=is_short(seg),
-                            electrically_short=seg.electrically_short, draft=ch.draft)
+                            electrically_short=seg.electrically_short, super_quick=ch.super_quick)
 
 
 def z0_band(z_ohm: float, estimate_pct: float) -> Tuple[float, float]:
@@ -213,10 +215,10 @@ def segment_verdict(*, short: bool, blocking: Sequence[str], estimate_reliable: 
 
 
 def verdict_of(seg: SiSegment, ch: SiChannelResult) -> Tuple[str, str, Optional[str]]:
-    """:func:`segment_verdict` of ``seg`` against ``ch``'s limits; a draft channel's: not judged, every
-    section (:data:`DRAFT_REASON`)."""
-    if ch.draft:
-        return NOT_JUDGED, DRAFT_REASON, None
+    """:func:`segment_verdict` of ``seg`` against ``ch``'s limits; a super quick channel's: not judged, every
+    section (:data:`SUPER_QUICK_REASON`)."""
+    if ch.super_quick:
+        return NOT_JUDGED, SUPER_QUICK_REASON, None
     return segment_verdict(short=is_short(seg), electrically_short=seg.electrically_short,
                            blocking=seg.blocking, estimate_reliable=seg.estimate_reliable,
                            estimate_pct=seg.estimate_pct, z_ohm=seg.z_ohm, z0_min_ohm=ch.z0_min_ohm,
@@ -278,7 +280,7 @@ def channel_accuracy(ch: SiChannelResult) -> Dict[str, Any]:
         "short_length_mm": lengths[SHORT],
         "above_target_length_mm": lengths[ABOVE],
         "no_estimate_length_mm": lengths[NO_ESTIMATE],
-        "draft_length_mm": lengths[DRAFT],
+        "super_quick_length_mm": lengths[SUPER_QUICK],
         "region_length_mm": sum(r["end_mm"] - r["start_mm"] for leg in ch.legs for r in leg.regions),
         "short_stretch_mm": ch.short_stretch_mm,
         "short_stretches": short,
@@ -302,9 +304,9 @@ def _accuracy_text(acc: Dict[str, Any], n_short: int) -> str:
     pct, line, target = acc["within_target_pct"], acc["line_length_mm"], acc["extraction_target_pct"]
     if pct is None:
         return "no line extracted"
-    if target is None:                      # the draft level: no target
-        parts = [f"draft level: {line:.4g} mm of line, each section's estimate reported, never compared with "
-                 "a target"]
+    if target is None:                      # the super quick level: no target
+        parts = [f"super quick level: {line:.4g} mm of line, each section's estimate reported, never "
+                 "compared with a target"]
     else:
         parts = [f"{pct:.4g} % of the channel length ({line:.4g} mm of line) within the {target:g} % target"]
     if acc["electrically_short_length_mm"] > 0:
@@ -350,14 +352,14 @@ def channel_verdict(ch: SiChannelResult) -> Tuple[str, str, List[Dict[str, Any]]
                              "reason": reason})
             elif verdict == PASS:
                 passed += 1
-    if limited and not (failed or held or passed) and not ch.draft:
+    if limited and not (failed or held or passed) and not ch.super_quick:
         held.append({"item": f"{ch.name}: no section to judge", "channel": ch.name, "net": "", "leg": None,
                      "start_mm": None, "end_mm": None, **_z0_limit(ch, None), "z_ohm": None,
                      "verdict": NOT_JUDGED,
                      "reason": f"Z0 limits are set but no section of line is {SHORT_STRETCH_MM:g} mm or "
                                "longer (or none was extracted)"})
-    if ch.draft:
-        return NOT_JUDGED, DRAFT_NOTE, failed, held
+    if ch.super_quick:
+        return NOT_JUDGED, SUPER_QUICK_NOTE, failed, held
     if failed:
         return FAIL, RULE, failed, held
     if held:
@@ -367,21 +369,23 @@ def channel_verdict(ch: SiChannelResult) -> Tuple[str, str, List[Dict[str, Any]]
     return NOT_JUDGED, NO_LIMIT_NOTE, failed, held
 
 
-def draft_entries(entries: Sequence[Verdict]) -> List[Verdict]:
-    """A draft channel's waveform entries (owner ruling 2026-12-07): every entry with a limit or a threshold
-    not judged with :data:`DRAFT_REASON` (its value, limit and source kept; no outcome, not even in its
-    reason: a draft gives no verdict); an informational one (no limit set) as it is."""
+def super_quick_entries(entries: Sequence[Verdict]) -> List[Verdict]:
+    """A super quick channel's waveform entries (owner ruling 2026-12-07): every entry with a limit or a
+    threshold not judged with :data:`SUPER_QUICK_REASON` (its value, limit and source kept; no outcome, not
+    even in its reason: the super quick level gives no verdict); an informational one (no limit set) as it
+    is."""
     out = []
     for v in entries:
         if v.ranked_only or v.limit is None:
             out.append(v)
             continue
-        out.append(dataclasses.replace(v, verdict=NOT_JUDGED, reason=DRAFT_REASON))
+        out.append(dataclasses.replace(v, verdict=NOT_JUDGED, reason=SUPER_QUICK_REASON))
     return out
 
 
 def disclaimer_rows(doc_or_text) -> List[List[str]]:
-    """The CSV rows that open a draft result's file: one cell, "# " and the disclaimer; none otherwise."""
+    """The CSV rows that open a super quick result's file: one cell, "# " and the disclaimer; none
+    otherwise."""
     text = doc_or_text.get("disclaimer") if isinstance(doc_or_text, dict) else doc_or_text
     return [[f"# {text}"]] if text else []
 
@@ -427,7 +431,7 @@ def run_accuracy(channels: Sequence[SiChannelResult], target_pct: float) -> Dict
     accs = [channel_accuracy(ch) for ch in channels]
     keys = ("line_length_mm", "within_target_length_mm", "electrically_short_length_mm",
             "not_within_target_length_mm", "short_length_mm", "above_target_length_mm",
-            "no_estimate_length_mm", "draft_length_mm", "region_length_mm")
+            "no_estimate_length_mm", "super_quick_length_mm", "region_length_mm")
     out: Dict[str, Any] = {"extraction_target_pct": target_pct}
     errs = [a["extraction_err_pct"] for a in accs if a["extraction_err_pct"] is not None]
     out["extraction_err_pct"] = max(errs) if errs else None
@@ -720,7 +724,7 @@ def mode_lines(doc: Dict[str, Any]) -> List[str]:
 
 
 def disclaimer_lines(doc: Dict[str, Any]) -> List[str]:
-    """A draft document's disclaimer as the first line of its text report (owner ruling 2026-12-07), or
+    """A super quick document's disclaimer as the first line of its text report (owner ruling 2026-12-07), or
     none."""
     return [str(doc["disclaimer"])] if doc.get("disclaimer") else []
 
@@ -830,7 +834,7 @@ def write_solve_csv(doc: Dict[str, Any], path) -> Path:
 
 def write_wave_csv(waves: Sequence[SiCornerWaves], path, disclaimer: Optional[str] = None) -> Path:
     """A channel's waveforms: one row per sample of each corner (``corner, time_s``, then each probe's
-    ``<pin>_v``), full precision; ``disclaimer`` (a draft run's) the first row."""
+    ``<pin>_v``), full precision; ``disclaimer`` (a super quick run's) the first row."""
     path = Path(path)
     pins = list(waves[0].voltages_v) if waves else []
     with open(path, "w", newline="", encoding="utf-8") as f:
@@ -892,7 +896,7 @@ SWEEP_CSV_HEADER = ["run", "kind", "corner", "probe", "role", "edge_index", "dir
 def write_sweep_wave_csv(runs: Sequence[Tuple[str, Sequence[SiCornerWaves]]], path,
                          disclaimer: Optional[str] = None) -> Path:
     """A sweep's waveforms: one row per sample of each run's corners (``run, corner, time_s``, then each
-    probe's ``<pin>_v``), full precision; ``runs``: (label, its corners' waves); ``disclaimer`` (a draft
+    probe's ``<pin>_v``), full precision; ``runs``: (label, its corners' waves); ``disclaimer`` (a super quick
     sweep's) the first row."""
     path = Path(path)
     first = next((w for _, ws in runs for w in ws), None)
@@ -933,8 +937,8 @@ def sweep_comparison(runs: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def write_sweep_csv(rows: Sequence[Dict[str, Any]], path, disclaimer: Optional[str] = None) -> Path:
-    """The sweep's comparison (:func:`sweep_comparison`) as CSV; ``disclaimer`` (a draft sweep's) the first
-    row."""
+    """The sweep's comparison (:func:`sweep_comparison`) as CSV; ``disclaimer`` (a super quick sweep's) the
+    first row."""
     path = Path(path)
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, lineterminator="\n")
@@ -1175,7 +1179,7 @@ def write_csv(ch: SiChannelResult, path) -> Path:
     path = Path(path)
     with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerows(disclaimer_rows(DRAFT_DISCLAIMER if ch.draft else None))
+        w.writerows(disclaimer_rows(SUPER_QUICK_DISCLAIMER if ch.super_quick else None))
         w.writerow(CSV_HEADER)
         for r in ch.routes:
             name = route_name(r)

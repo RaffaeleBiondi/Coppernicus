@@ -92,9 +92,9 @@ input.
 | `read_project` | `project_path` | A project file as written (rails, sources, loads, limits, links, settings; unknown keys included), checked by the project loader, with the board it names. |
 | `write_project` | `project_path`, `board_path`?, `rails`?, `remove_rails`?, `links`?, `remove_links`?, `settings`?, `use_board_fields`?, `from_project`?, `overwrite`?, `si`? | Creates or edits a project file for the user. See [Editing projects](#editing-projects). `si` replaces the project's whole `si:` section (channels, models, materials, stackup variants, options), as `si_propose_channel`'s entry once the user confirmed it. |
 | `si_propose_channel` | `board_path`, `net`? or `driver`? (`REF.PIN`), `window_mm`? | A signal-integrity channel proposal, as `coppernicus si propose --json`: the nets through series parts (values read from their KiCad Value), shunt parts, the driver and receiver candidates, the reference nets per layer with their overlap, issues, and the `si: channels:` entry. Nothing in it is confirmed. Read-only. |
-| `si_extract` | `project_path`, `channels`? | The line constants of the project's SI channels, as `coppernicus si extract --json`: sections with Z0, delay, R, L, C, G per length and each one's estimated extraction error, discontinuities, material ranges, the Z0 verdict against `z0_min_ohm` / `z0_max_ohm`. Each channel's `estimate` counts what it solves: the cuts, the relevance distance's cuts and the material ranges' 2h solves, less those cached (never refused). A blocked channel gives its error, the others run. |
-| `si_solve` | `project_path`, `channels`?, `confirm_large`? | The SI transient, as `coppernicus si solve --json`: per channel and corner the accepted step and its error, every probe's measurements, the delays, the verdicts with their sources, the unmodelled-loss estimate, and the Z0 sections. Heavy: sized first. |
-| `si_sweep` | `project_path`, `channel`?, `kinds`?, `confirm_large`? | One channel solved per sweep value, as `coppernicus si sweep --json`: `corners`, `series_r_ohm`, `buffers`, `c_load_f`, `stackup_variants` (default: every kind the project defines), the comparison, one overlay PNG per kind. Heavy: the extractions are sized before any, the transients (expected and worst case) once built; each run is checked as `si_solve` checks a channel (`confirm_large`), the totals never. A cancel after a finished run keeps the finished runs. |
+| `si_extract` | `project_path`, `channels`?, `quick`?, `super_quick`? | The line constants of the project's SI channels, as `coppernicus si extract --json`: sections with Z0, delay, R, L, C, G per length and each one's estimated extraction error, discontinuities, material ranges, the Z0 verdict against `z0_min_ohm` / `z0_max_ohm`. Each channel's `estimate` counts what it solves: the cuts, the relevance distance's cuts and the material ranges' 2h solves, less those cached (never refused). A blocked channel gives its error, the others run. |
+| `si_solve` | `project_path`, `channels`?, `confirm_large`?, `quick`?, `super_quick`? | The SI transient, as `coppernicus si solve --json`: per channel and corner the accepted step and its error, every probe's measurements, the delays, the verdicts with their sources, the unmodelled-loss estimate, and the Z0 sections. Heavy: sized first. |
+| `si_sweep` | `project_path`, `channel`?, `kinds`?, `confirm_large`?, `quick`?, `super_quick`? | One channel solved per sweep value, as `coppernicus si sweep --json`: `corners`, `series_r_ohm`, `buffers`, `c_load_f`, `stackup_variants` (default: every kind the project defines), the comparison, one overlay PNG per kind. Heavy: the extractions are sized before any, the transients (expected and worst case) once built; each run is checked as `si_solve` checks a channel (`confirm_large`), the totals never. A cancel after a finished run keeps the finished runs. |
 | `si_export_spice` | `project_path`, `channel`?, `path`?, `corner`?, `confirm_large`? | One channel's built circuit as an ngspice netlist (`.cir`, `.sp`, `.spice`; by default in the server's output folder), as `coppernicus si export --json`: the file, its size, the step and stop, each probe's netlist vector. Never run by Coppernicus. Heavy: solved first. |
 | `si_ibis_import` | `path` | Copies a `.ibs` file (with the `.pkg` its [Package Model] names) or a `.pkg` file the user gave into the user's IBIS library, after parsing it; returns each file's `{library, sha256}` and `project_models`, the `si: models:` entries. Nothing else is written. |
 | `si_ibis_list` | none | The IBIS library's folder, where it comes from (`library_source`), its status, and each file (name, sha256, size, components, models, package models, `intact`). Read-only. |
@@ -889,11 +889,11 @@ receivers' thresholds (the IBIS model's, a JESD8 preset the user chooses, or the
   `extraction_mode` in every result says which ran. The section merge's tolerance is
   `si.options.merge_tolerance_pct` (default 0.1 %); both options are explained in
   [signal-integrity.md](signal-integrity.md#the-relevance-distance-and-the-section-merge).
-- **Draft level.** The same tools take `draft` (opt-in, not with `quick`): an 8h and a 4h solve per
-  cut at a fixed window, no material ranges, indicative values only and no verdict (every item
-  `not_judged`, never a fail). Never base a decision on it: say it is a draft and pass on its
-  `disclaimer`; for a decision, run `quick` or the full level
-  ([signal-integrity.md](signal-integrity.md#the-draft-level)).
+- **Super quick level.** The same tools take `super_quick` (opt-in, not with `quick`): an 8h and
+  a 4h solve per cut at a fixed window, no material ranges, indicative values only and no verdict
+  (every item `not_judged`, never a fail). Never base a decision on it: say it is a super quick
+  result and pass on its `disclaimer`; for a decision, run `quick` or the full level
+  ([signal-integrity.md](signal-integrity.md#the-super-quick-level)).
 - **IBIS files.** Only from the user's IBIS library; a project names a file by name and sha256.
   No MCP tool changes the library folder (the user runs `coppernicus si ibis library --set`).
   Vendor IBIS files are often confidential: never quote their contents.
@@ -1183,11 +1183,11 @@ uv run coppernicus tolerance project.coppernicus.yml --out results --json [--ski
   [--html [PATH]] [--no-board-fields]
 uv run coppernicus si propose board.kicad_pcb (--net NET | --driver REF.PIN) --json [--window-mm W]
 uv run coppernicus si extract project.coppernicus.yml --out results --json [--channel NAME]... \
-  [--quick | --draft]
+  [--quick | --super-quick]
 uv run coppernicus si solve project.coppernicus.yml --out results --json [--channel NAME]... \
-  [--csv PATH] [--html [PATH]] [--confirm-large] [--quick | --draft]
+  [--csv PATH] [--html [PATH]] [--confirm-large] [--quick | --super-quick]
 uv run coppernicus si sweep project.coppernicus.yml --out results --json [--channel NAME] [--kind KIND]... \
-  [--csv PATH] [--html [PATH]] [--confirm-large] [--quick | --draft]
+  [--csv PATH] [--html [PATH]] [--confirm-large] [--quick | --super-quick]
 uv run coppernicus si export project.coppernicus.yml --spice channel.cir --json [--channel NAME] \
   [--corner C] [--confirm-large]
 uv run coppernicus si ibis import|list|library|inspect ... --json

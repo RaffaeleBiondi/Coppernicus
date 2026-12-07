@@ -83,10 +83,10 @@ the unmodelled-loss warning) is reported, never a fail. si_extract, si_solve and
 (opt-in): two coarse solves per cut and a pessimistic estimate per section, judged against the
 project's si.options.quick_error_pct (default 5 %); a section above it is a warning only, and near a
 limit quick leaves more not judged: use the full level (the default) there. extraction_mode in each
-result says which ran. They also take draft (opt-in, not with quick): an 8h and a 4h solve per cut at
-a fixed window, indicative values only and no verdict (every item not judged, never a fail): never
-base a decision on it; say it is a draft and pass on its disclaimer. Change quick_error_pct or
-merge_tolerance_pct only when the user asks.
+result says which ran. They also take super_quick (opt-in, not with quick): an 8h and a 4h solve
+per cut at a fixed window, indicative values only and no verdict (every item not judged, never a
+fail): never base a decision on it; say it is a super quick result and pass on its disclaimer.
+Change quick_error_pct or merge_tolerance_pct only when the user asks.
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in
 KiCad's frame (y down); layer names as in KiCad. Board files are only read.
 Verdicts (pass/fail) only against the limits the user gives; without limits results are
@@ -446,12 +446,12 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                    "from its 4h -> 2h change, within the target when at most the "
                                    "project's si.options.quick_error_pct (default 5 %, at most 10); each "
                                    "section flagged quick, one warning per channel.")] = False,
-                   draft: Annotated[bool, Field(
-                       description="The draft level (opt-in, not with quick): an 8h and a 4h solve per "
+                   super_quick: Annotated[bool, Field(
+                       description="The super quick level (opt-in, not with quick): an 8h and a 4h solve per "
                                    "section at a fixed window, no material ranges; indicative values only, "
-                                   "no verdict (every item not judged); each section flagged draft, the "
-                                   "disclaimer in the result. Never for a decision: use quick or the full "
-                                   "level.")] = False,
+                                   "no verdict (every item not judged); each section flagged super_quick, "
+                                   "the disclaimer in the result. Never for a decision: use quick or the "
+                                   "full level.")] = False,
                    ) -> dict[str, Any]:
         """The line constants of the project's SI channels, as `coppernicus si extract --json`: per
         channel its routes and sections (Z0, delay, R, L, C, G per length) with each one's estimated
@@ -464,7 +464,7 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         per cut is small). Files go to this server's output folder."""
         bridge = _Bridge(ctx)
         return _call("si_extract", service.si_extract, project_path, channels, progress=bridge.progress,
-                     cancelled=bridge.cancelled, session=session, quick=quick, draft=draft)
+                     cancelled=bridge.cancelled, session=session, quick=quick, super_quick=super_quick)
 
     @mcp.tool(annotations=WRITES_FILE)
     def si_solve(project_path: Annotated[str, Field(description="Absolute path to a "
@@ -482,10 +482,10 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                  "its 4h -> 2h change, within the target when at most the project's "
                                  "si.options.quick_error_pct (default 5 %, at most 10); each section "
                                  "flagged quick, one warning per channel.")] = False,
-                 draft: Annotated[bool, Field(
-                     description="The draft level (opt-in, not with quick): an 8h and a 4h solve per "
+                 super_quick: Annotated[bool, Field(
+                     description="The super quick level (opt-in, not with quick): an 8h and a 4h solve per "
                                  "section at a fixed window, no material ranges; indicative values only, "
-                                 "no verdict (every item not judged); each section flagged draft, the "
+                                 "no verdict (every item not judged); each section flagged super_quick, the "
                                  "disclaimer in the result. Never for a decision: use quick or the full "
                                  "level.")] = False,
                  ) -> dict[str, Any]:
@@ -507,7 +507,7 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         bridge = _Bridge(ctx)
         return _call("si_solve", service.solve_si, project_path, channels, confirm_large=confirm_large,
                      progress=bridge.progress, cancelled=bridge.cancelled, session=session, quick=quick,
-                     draft=draft)
+                     super_quick=super_quick)
 
     @mcp.tool(annotations=WRITES_FILE)
     def si_export_spice(project_path: Annotated[str, Field(description="Absolute path to a "
@@ -564,10 +564,10 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                  "its 4h -> 2h change, within the target when at most the project's "
                                  "si.options.quick_error_pct (default 5 %, at most 10); each section "
                                  "flagged quick, one warning per channel.")] = False,
-                 draft: Annotated[bool, Field(
-                     description="The draft level (opt-in, not with quick): an 8h and a 4h solve per "
+                 super_quick: Annotated[bool, Field(
+                     description="The super quick level (opt-in, not with quick): an 8h and a 4h solve per "
                                  "section at a fixed window, no material ranges; indicative values only, "
-                                 "no verdict (every item not judged); each section flagged draft, the "
+                                 "no verdict (every item not judged); each section flagged super_quick, the "
                                  "disclaimer in the result. Never for a decision: use quick or the full "
                                  "level.")] = False,
                  ) -> dict[str, Any]:
@@ -592,7 +592,7 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         bridge = _Bridge(ctx)
         return _call("si_sweep", service.solve_si, project_path, channel, kinds or True,
                      confirm_large=confirm_large, progress=bridge.progress, cancelled=bridge.cancelled,
-                     session=session, quick=quick, draft=draft)
+                     session=session, quick=quick, super_quick=super_quick)
 
 
 def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> MCPServer:

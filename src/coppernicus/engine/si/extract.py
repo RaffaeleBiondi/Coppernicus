@@ -328,33 +328,34 @@ QUICK_EVIDENCE = ("each section's own estimate is its bound: it covered the full
                   "every cut of the synthetic test boards and of the Task 0.3 reference cases, and on every "
                   "cut of a private sample (checked privately); it is pessimistic, about 5 to 6 × the "
                   "actual error (median)")
-#: The draft level (opt-in ``ExtractorSettings.draft``, owner ruling 2026-12-07): per cut, solves on the 8h
-#: and 4h meshes of the full extraction's sequence, the 4h values as they come; each cut's estimate the 8h →
-#: 4h change × QUICK_FACTOR (the same rule one level coarser); one fixed window per layer (the default: the
-#: window d_rel was measured in), no growth, no coupling probe, no far hold; d_rel at
-#: DRAFT_D_REL_THRESHOLD_PCT (the same full-accuracy relevance solves, read from the cache when another level
-#: ran them); the merge on the 8h mesh (DRAFT_MERGE_TOL_PCT, COARSE_8H_NOISE_PCT); at most
-#: DRAFT_MAX_SUBDIVISION_DEPTH halving; no material ranges. No verdict: every value is indicative
-#: (signal_integrity.DRAFT_DISCLAIMER).
-DRAFT_TEXT = ("draft level: solves on the 8h and 4h meshes at a fixed window, the 4h values as they come (no "
-              f"extrapolation, no box check, no skin factor); each cut's estimate is its 8h → 4h change × "
-              f"{QUICK_FACTOR:.3g}; indicative only, no verdict")
-#: The draft level's relevance threshold (%): copper beyond d_rel moves Z by at most this (the full and quick
-#: levels' is D_REL_THRESHOLD_PCT, 0.02 %).
-DRAFT_D_REL_THRESHOLD_PCT = 1.0
+#: The super quick level (opt-in ``ExtractorSettings.super_quick``, owner ruling 2026-12-07): per cut, solves
+#: on the 8h and 4h meshes of the full extraction's sequence, the 4h values as they come; each cut's estimate
+#: the 8h → 4h change × QUICK_FACTOR (the same rule one level coarser); one fixed window per layer (the
+#: default: the window d_rel was measured in), no growth, no coupling probe, no far hold; d_rel at
+#: SUPER_QUICK_D_REL_THRESHOLD_PCT (the same full-accuracy relevance solves, read from the cache when another
+#: level ran them); the merge on the 8h mesh (SUPER_QUICK_MERGE_TOL_PCT, COARSE_8H_NOISE_PCT); at most
+#: SUPER_QUICK_MAX_SUBDIVISION_DEPTH halving; no material ranges. No verdict: every value is indicative
+#: (signal_integrity.SUPER_QUICK_DISCLAIMER).
+SUPER_QUICK_TEXT = ("super quick level: solves on the 8h and 4h meshes at a fixed window, the 4h values as "
+                    f"they come (no extrapolation, no box check, no skin factor); each cut's estimate is its "
+                    f"8h → 4h change × {QUICK_FACTOR:.3g}; indicative only, no verdict")
+#: The super quick level's relevance threshold (%): copper beyond d_rel moves Z by at most this (the full and
+#: quick levels' is D_REL_THRESHOLD_PCT, 0.02 %).
+SUPER_QUICK_D_REL_THRESHOLD_PCT = 1.0
 #: The 8h level's noise (%), measured as COARSE_NOISE_PCT was (the same 366 mirror pairs of the synthetic
 #: dense board on the 8h mesh): |ΔZ| median 0.18 %, p90 0.46 %, the largest 0.886 % (delay at most 0.30 %),
 #: rounded up so that it covers its own evidence.
 COARSE_8H_NOISE_PCT = 1.0
-#: The draft level's merge tolerance (%): the band is 3 − 1 (DRAFT_D_REL_THRESHOLD_PCT) − 1
+#: The super quick level's merge tolerance (%): the band is 3 − 1 (SUPER_QUICK_D_REL_THRESHOLD_PCT) − 1
 #: (COARSE_8H_NOISE_PCT) = 1 % (a 2 % tolerance would leave no band).
-DRAFT_MERGE_TOL_PCT = 3.0
-#: The draft level's subdivision: at most this many halvings, while a piece varies by more than this (%).
-DRAFT_MAX_SUBDIVISION_DEPTH = 1
-DRAFT_VARIATION_LIMIT_PCT = 2.0
-#: The issue of a draft section whose fixed window cuts copper of another net within d_rel (held at 0 V in the
-#: cut; the full and quick levels grow the window instead).
-DRAFT_WINDOW = "draft_window"
+SUPER_QUICK_MERGE_TOL_PCT = 3.0
+#: The super quick level's subdivision: at most this many halvings, while a piece varies by more than this
+#: (%).
+SUPER_QUICK_MAX_SUBDIVISION_DEPTH = 1
+SUPER_QUICK_VARIATION_LIMIT_PCT = 2.0
+#: The issue of a super quick section whose fixed window cuts copper of another net within d_rel (held at 0 V
+#: in the cut; the full and quick levels grow the window instead).
+SUPER_QUICK_WINDOW = "super_quick_window"
 CACHE_ENV = "COPPERNICUS_CACHE_DIR"
 CACHE_SUBDIR = "si-xsection"
 CACHE_FORMAT = 1
@@ -478,9 +479,9 @@ class ExtractorSettings:
     ``merge_tolerance_pct``: the section merge's tolerance (:data:`MERGE_TOL_PCT`); ``quick``: the quick
     level (:data:`QUICK_FACTOR`: 4h and 2h solves per cut, stored apart from full-accuracy results);
     ``quick_error_pct``: the quick level's target (:data:`QUICK_TARGET_PCT`; a judgement only, not in
-    :meth:`solve_key`: quick's subdivision limit is :data:`QUICK_VARIATION_LIMIT_PCT`); ``draft``: the draft
-    level (:data:`DRAFT_TEXT`: 8h and 4h solves per cut at a fixed window, no verdict; stored apart from the
-    other levels' results; not with ``quick``)."""
+    :meth:`solve_key`: quick's subdivision limit is :data:`QUICK_VARIATION_LIMIT_PCT`); ``super_quick``: the
+    super quick level (:data:`SUPER_QUICK_TEXT`: 8h and 4h solves per cut at a fixed window, no verdict;
+    stored apart from the other levels' results; not with ``quick``)."""
     etch_top_width_reduction_mm_per_mm: float = 0.0
     etch_inner_base: str = "bottom"
     etch_base_by_layer: Tuple[Tuple[str, str], ...] = ()
@@ -494,7 +495,7 @@ class ExtractorSettings:
     merge_tolerance_pct: float = MERGE_TOL_PCT
     quick: bool = False
     quick_error_pct: float = QUICK_TARGET_PCT
-    draft: bool = False
+    super_quick: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "etch_base_by_layer", tuple(tuple(p) for p in self.etch_base_by_layer))
@@ -519,10 +520,10 @@ class ExtractorSettings:
             raise ValueError(f"merge_tolerance_pct must be >= 0, not {self.merge_tolerance_pct!r}")
         if not isinstance(self.quick, bool):
             raise ValueError(f"quick must be True or False, not {self.quick!r}")
-        if not isinstance(self.draft, bool):
-            raise ValueError(f"draft must be True or False, not {self.draft!r}")
-        if self.quick and self.draft:
-            raise ValueError("quick and draft are two levels: choose one")
+        if not isinstance(self.super_quick, bool):
+            raise ValueError(f"super_quick must be True or False, not {self.super_quick!r}")
+        if self.quick and self.super_quick:
+            raise ValueError("quick and super quick are two levels: choose one")
         q = self.quick_error_pct
         if isinstance(q, bool) or not (isinstance(q, (int, float)) and math.isfinite(q)
                                        and 0 < q <= QUICK_TARGET_MAX_PCT):
@@ -936,8 +937,8 @@ def cache_key(cut: Cut, settings: Optional[ExtractorSettings] = None, kind: str 
     settings = ExtractorSettings() if settings is None else settings
     if settings.quick and kind == "extraction":     # never served from or into the full-accuracy entries
         kind = "quick"
-    elif settings.draft and kind == "extraction":   # nor the draft ones (from or into either other level)
-        kind = "draft"
+    elif settings.super_quick and kind == "extraction":   # nor the super quick ones (from or into another)
+        kind = "super_quick"
     payload = (kind, EXTRACTOR_VERSION, coppernicus.__version__, MESHER, mesher_session.version(MESHER),
                cut.key, settings.solve_key())
     return hashlib.sha256(repr(payload).encode()).hexdigest()
@@ -1021,7 +1022,7 @@ class CutExtraction:
     matrix_estimate_pct: Optional[float] = None
     matrix_estimate_reliable: Optional[bool] = None
     quick: bool = False
-    draft: bool = False
+    super_quick: bool = False
     from_cache: bool = False
 
     @property
@@ -1093,8 +1094,8 @@ class CutExtraction:
         d.setdefault("matrix_estimate_reliable", None)
         d.setdefault("quick", False)
         _expect(isinstance(d["quick"], bool), "quick")
-        d.setdefault("draft", False)
-        _expect(isinstance(d["draft"], bool), "draft")
+        d.setdefault("super_quick", False)
+        _expect(isinstance(d["super_quick"], bool), "super_quick")
         _expect(d["matrix_estimate_pct"] is None or _real(d["matrix_estimate_pct"]), "matrix_estimate_pct")
         _expect(d["matrix_estimate_reliable"] is None or isinstance(d["matrix_estimate_reliable"], bool),
                 "matrix_estimate_reliable")
@@ -1103,20 +1104,20 @@ class CutExtraction:
 
 
 def _level_of(e: Optional["CutExtraction"]) -> str:
-    """The level a cut was extracted at: "quick", "draft" or "full" (None: "full")."""
-    return "full" if e is None else "quick" if e.quick else "draft" if e.draft else "full"
+    """The level a cut was extracted at: "quick", "super_quick" or "full" (None: "full")."""
+    return "full" if e is None else "quick" if e.quick else "super_quick" if e.super_quick else "full"
 
 
 def _error_text(estimate: Optional[float], reliable: bool, level: str = "full") -> str:
-    """The estimate as text: the full level's validated estimate, or the quick and draft levels' own rule
-    (owner ruling 2026-12-07: the full level's validation does not apply to them)."""
+    """The estimate as text: the full level's validated estimate, or the quick and super quick levels' own
+    rule (owner ruling 2026-12-07: the full level's validation does not apply to them)."""
     if not reliable or estimate is None:
         return NO_RELIABLE_ESTIMATE
     if level == "quick":
         return (f"{estimate:.2g} % estimated (the quick level's 4h → 2h change × {QUICK_FACTOR:.3g}: "
                 "pessimistic; see the quick warning)")
-    if level == "draft":
-        return (f"{estimate:.2g} % estimated (the draft level's 8h → 4h change × {QUICK_FACTOR:.3g}: "
+    if level == "super_quick":
+        return (f"{estimate:.2g} % estimated (the super quick level's 8h → 4h change × {QUICK_FACTOR:.3g}: "
                 "indicative only)")
     return (f"{estimate:.2g} % estimated (validated ≥ {VALIDATED_ESTIMATE_FACTOR:g} × the true error on 9 "
             "LordOfTheOhms cuts, same-box discretisation, line-scoped; see the assumptions)")
@@ -1150,9 +1151,9 @@ def extract_cut(cut: Cut, settings: Optional[ExtractorSettings] = None, *,
 
 def _judged(e: CutExtraction, settings: ExtractorSettings) -> CutExtraction:
     """``e`` judged against ``settings``' own target: a quick cut's target is ``quick_error_pct``, which is
-    not in its cache key (a judgement), so a stored one is judged again; a draft cut is never within a target;
-    any other cut as it is."""
-    if e.draft:
+    not in its cache key (a judgement), so a stored one is judged again; a super quick cut is never within a
+    target; any other cut as it is."""
+    if e.super_quick:
         return replace(e, within_target=False)
     if not e.quick:
         return e
@@ -1166,8 +1167,8 @@ def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExt
     unexpectedly: anything but SkinNotApplicable; M1 fix-wave FA-2)."""
     if settings.quick:
         return _quick_result(cut, settings, key), True
-    if settings.draft:
-        return _quick_result(cut, settings, key, draft=True), True
+    if settings.super_quick:
+        return _quick_result(cut, settings, key, super_quick=True), True
     t0 = time.perf_counter()
     retried: Optional[str] = None
     try:
@@ -1258,18 +1259,19 @@ def _matrix_info(ex) -> str:
             + ("".join(f"; matrix {w}" for w in notes)))
 
 
-def _quick_result(cut: Cut, settings: ExtractorSettings, key: str, draft: bool = False) -> CutExtraction:
+def _quick_result(cut: Cut, settings: ExtractorSettings, key: str,
+                  super_quick: bool = False) -> CutExtraction:
     """One cut on the quick level (:data:`QUICK_FACTOR`): solves on the 4h and 2h meshes, the 2h matrices
     as they come (no extrapolation), no box check, no skin factor; the estimate the 4h → 2h change of the
     line's Z and delay × QUICK_FACTOR (the discretisation part); a line with more than half its charge on the
-    box at 2h has no reference (Task 0.3's rule on one level). ``draft``: the draft level
-    (:data:`DRAFT_TEXT`), the same one level coarser (8h and 4h, the 4h matrices), never within a target (no
-    verdict)."""
+    box at 2h has no reference (Task 0.3's rule on one level). ``super_quick``: the super quick level
+    (:data:`SUPER_QUICK_TEXT`), the same one level coarser (8h and 4h, the 4h matrices), never within a target
+    (no verdict)."""
     from coppernicus.engine.si.xsection_accuracy import ASYMMETRY_WARN, NO_REFERENCE_BOX_SHARE, pair_modes
     t0 = time.perf_counter()
     retried: Optional[str] = None
 
-    fine = COARSE_LEVELS["4h" if draft else "2h"]
+    fine = COARSE_LEVELS["4h" if super_quick else "2h"]
 
     def one(c: Cut):
         b = cut_cross_section(c, settings)
@@ -1316,8 +1318,8 @@ def _quick_result(cut: Cut, settings: ExtractorSettings, key: str, draft: bool =
         warnings.append(f"{SNAPPED_TEXT} ({retried}): solved on the second try, a shift below half a "
                         "nanometre")
     target = float(settings.quick_error_pct)      # the quick level's own target: a judgement (_judged)
-    within = not no_refs and est <= target and not draft            # a draft cut: no target, never within
-    text, flag = (DRAFT_TEXT, "draft") if draft else (QUICK_TEXT, "quick")
+    within = not no_refs and est <= target and not super_quick   # a super quick cut: no target, never within
+    text, flag = (SUPER_QUICK_TEXT, "super_quick") if super_quick else (QUICK_TEXT, "quick")
     return CutExtraction(
         cut_key=cut.key, cache_key=key, names=names, nets=tuple(r.nets),
         c_f_per_m=_frozen(c), c0_f_per_m=_frozen(c0), l_h_per_m=_frozen(r.l_h_per_m),
@@ -1331,8 +1333,8 @@ def _quick_result(cut: Cut, settings: ExtractorSettings, key: str, draft: bool =
                 built.section.box.z1_mm),
         mesh_nodes=(int(r4.mesh.nodes), int(r.mesh.nodes)), solve_s=time.perf_counter() - t0,
         assumptions=ASSUMPTIONS + built.assumptions + tuple(r.assumptions) + (text,),
-        warnings=tuple(warnings), skin=None, skin_reason=f"{flag} level: no skin factor", quick=not draft,
-        draft=draft)
+        warnings=tuple(warnings), skin=None, skin_reason=f"{flag} level: no skin factor",
+        quick=not super_quick, super_quick=super_quick)
 
 
 def _snapped(cut: Cut) -> Cut:
@@ -1489,8 +1491,8 @@ class LineSegment:
     the line (spec A9; None: none within twice the window, or not checked: see ``beyond_probed``);
     ``beyond_probed``: the coupling of the copper beyond the final window was probed (False: not checked, so
     ``next_neighbour`` None does not mean nothing is there: a capped or failed window, a quick section that
-    probes nothing (:func:`quick_skips_probes`), a draft section; a joined or merged segment: every section
-    it spans);
+    probes nothing (:func:`quick_skips_probes`), a super quick section; a joined or merged segment: every
+    section it spans);
     ``blocking``: why it is not within the target whatever the estimate. With an edge time
     (:func:`extract_channel`'s ``t_r_s``): ``reflection_bound_pct_of_swing``, 100 · 2τ/t_r of a
     non-uniform piece (τ its delay: |Γ| ≤ 1 bounds its reflection by this), and
@@ -1566,7 +1568,7 @@ class LineSegment:
     @property
     def error_text(self) -> str:
         level = _level_of(self.extraction)
-        coarse = {"quick": "4h", "draft": "8h"}.get(level, "2h")
+        coarse = {"quick": "4h", "super_quick": "8h"}.get(level, "2h")
         text = _error_text(self.estimate_pct, self.estimate_reliable, level)
         if self.variation_pct is not None and self.estimate_reliable:
             text += (f"; includes the {self.variation_pct:.2g} % variation along the segment (a bound when Z "
@@ -1592,7 +1594,7 @@ class LineSegment:
     def within_target(self) -> bool:
         e = self.error_estimate_pct
         return (e is not None and not self.blocking and not self.electrically_short
-                and not self.extraction.draft                     # type: ignore[union-attr]
+                and not self.extraction.super_quick                     # type: ignore[union-attr]
                 and e <= self.extraction.target_error_pct)        # type: ignore[union-attr]
 
 
@@ -1886,9 +1888,9 @@ def _d_rel_cuts(rep: Cut, w0: float, h: float, layers: Optional[set] = None) -> 
 
 
 def relevance_threshold_pct(settings: ExtractorSettings) -> float:
-    """The relevance threshold of ``settings``' level: DRAFT_D_REL_THRESHOLD_PCT on the draft level, else
-    D_REL_THRESHOLD_PCT."""
-    return DRAFT_D_REL_THRESHOLD_PCT if settings.draft else D_REL_THRESHOLD_PCT
+    """The relevance threshold of ``settings``' level: SUPER_QUICK_D_REL_THRESHOLD_PCT on the super quick
+    level, else D_REL_THRESHOLD_PCT."""
+    return SUPER_QUICK_D_REL_THRESHOLD_PCT if settings.super_quick else D_REL_THRESHOLD_PCT
 
 
 def _d_rel_h(spreads: Sequence[Tuple[float, float]], threshold_pct: float = D_REL_THRESHOLD_PCT
@@ -2221,11 +2223,11 @@ def _fixed_windows(cutter: PathCutter, sections: Sequence[Section], window_mm: O
                    relevance: Dict[tuple, Relevance], runner: "_Runner",
                    issues: List[Union[SectionIssue, ExtractIssue]]
                    ) -> List[Tuple[Section, float, Optional[_Window], Optional[Exception]]]:
-    """The draft level's windows: each section at its starting window (the layer's default or ``window_mm``),
-    no growth and no probe (no walk beyond the base one: the section's own cuts). Copper of another net or a
-    floating island that the window's edge cuts within d_rel of the line (without d_rel: anywhere) is held at
-    0 V in the cut, as at any window; here it is a :data:`DRAFT_WINDOW` issue (``left``), the full and quick
-    levels growing the window instead. As :func:`_grow_all`'s rows."""
+    """The super quick level's windows: each section at its starting window (the layer's default or
+    ``window_mm``), no growth and no probe (no walk beyond the base one: the section's own cuts). Copper of
+    another net or a floating island that the window's edge cuts within d_rel of the line (without d_rel:
+    anywhere) is held at 0 V in the cut, as at any window; here it is a :data:`SUPER_QUICK_WINDOW` issue
+    (``left``), the full and quick levels growing the window instead. As :func:`_grow_all`'s rows."""
     rows: List[Tuple[Section, float, Optional[_Window], Optional[Exception]]] = []
     for s in sections:
         runner.check()
@@ -2235,12 +2237,13 @@ def _fixed_windows(cutter: PathCutter, sections: Sequence[Section], window_mm: O
         clipped = sorted({n for c in (s.cut_start, s.cut, s.cut_end) for n in _near_clipped(c, d_rel)})
         left = [f"copper of {', '.join(clipped)} cut by the {w0:g} mm window's edge"] if clipped else []
         if left:
-            issues.append(ExtractIssue(DRAFT_WINDOW, f"section {s.index} at the draft level's fixed window: "
-                                       f"{left[0]}, held at 0 V in its cuts (the full and quick levels grow "
-                                       "the window)", section=s.index))
+            issues.append(ExtractIssue(SUPER_QUICK_WINDOW, f"section {s.index} at the super quick level's "
+                                       f"fixed window: {left[0]}, held at 0 V in its cuts (the full and "
+                                       "quick levels grow the window)", section=s.index))
         piece = _Piece(s.start_mm, s.end_mm, s.uniform, s.cut_start, s.cut, s.cut_end)
-        rows.append((s, w0, _Window(w0, [piece], ["draft level: the starting window, fixed (no growth, no "
-                                                  "coupling probe)"], left, clipped, {}, False, probed=False),
+        rows.append((s, w0, _Window(w0, [piece], ["super quick level: the starting window, fixed (no "
+                                                  "growth, no coupling probe)"], left, clipped, {}, False,
+                                    probed=False),
                      None))
     return rows
 
@@ -2426,31 +2429,32 @@ class MergeRules(NamedTuple):
 def merge_rules(settings: ExtractorSettings) -> MergeRules:
     """The section merge of ``settings``' level: the full level at 2h with ``merge_tolerance_pct`` and
     COARSE_NOISE_PCT; the quick level at 4h with QUICK_MERGE_TOL_PCT and COARSE_4H_NOISE_PCT (owner ruling
-    2026-12-07); both with D_REL_THRESHOLD_PCT; the draft level at 8h with DRAFT_MERGE_TOL_PCT,
-    COARSE_8H_NOISE_PCT and DRAFT_D_REL_THRESHOLD_PCT."""
+    2026-12-07); both with D_REL_THRESHOLD_PCT; the super quick level at 8h with SUPER_QUICK_MERGE_TOL_PCT,
+    COARSE_8H_NOISE_PCT and SUPER_QUICK_D_REL_THRESHOLD_PCT."""
     if settings.quick:
         return MergeRules("4h", QUICK_MERGE_TOL_PCT, COARSE_4H_NOISE_PCT, D_REL_THRESHOLD_PCT)
-    if settings.draft:
-        return MergeRules("8h", DRAFT_MERGE_TOL_PCT, COARSE_8H_NOISE_PCT, DRAFT_D_REL_THRESHOLD_PCT)
+    if settings.super_quick:
+        return MergeRules("8h", SUPER_QUICK_MERGE_TOL_PCT, COARSE_8H_NOISE_PCT,
+                          SUPER_QUICK_D_REL_THRESHOLD_PCT)
     return MergeRules("2h", settings.merge_tolerance_pct, COARSE_NOISE_PCT, D_REL_THRESHOLD_PCT)
 
 
 def variation_limit_pct(settings: ExtractorSettings) -> float:
     """The variation along a non-uniform piece above which it is split: ``variation_share`` × the extraction
     target on the full level, QUICK_VARIATION_LIMIT_PCT on the quick level (a constant: the extraction does
-    not depend on ``quick_error_pct``), DRAFT_VARIATION_LIMIT_PCT on the draft level."""
+    not depend on ``quick_error_pct``), SUPER_QUICK_VARIATION_LIMIT_PCT on the super quick level."""
     if settings.quick:
         return QUICK_VARIATION_LIMIT_PCT
-    if settings.draft:
-        return DRAFT_VARIATION_LIMIT_PCT
+    if settings.super_quick:
+        return SUPER_QUICK_VARIATION_LIMIT_PCT
     return settings.variation_share * settings.control.target_error_pct
 
 
 def subdivision_depth(settings: ExtractorSettings) -> int:
     """The most halvings of a non-uniform piece: ``max_subdivision_depth``, at most
-    DRAFT_MAX_SUBDIVISION_DEPTH on the draft level."""
-    if settings.draft:
-        return min(settings.max_subdivision_depth, DRAFT_MAX_SUBDIVISION_DEPTH)
+    SUPER_QUICK_MAX_SUBDIVISION_DEPTH on the super quick level."""
+    if settings.super_quick:
+        return min(settings.max_subdivision_depth, SUPER_QUICK_MAX_SUBDIVISION_DEPTH)
     return settings.max_subdivision_depth
 
 
@@ -3051,9 +3055,11 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     before = dict(cache.stats)
     t_rel = time.perf_counter()
 
-    # A: the window of each section (spec A9), its pieces there; the draft level: the starting window, fixed
+    # A: the window of each section (spec A9), its pieces there; the super quick level: the starting window,
+    # fixed
     grown: List[Tuple[Section, float, _Window, List[str]]] = []
-    windows = (_fixed_windows(cutter, base.sections, window_mm, relevance, runner, issues) if settings.draft
+    windows = (_fixed_windows(cutter, base.sections, window_mm, relevance, runner, issues)
+               if settings.super_quick
                else _grow_all(cutter, base.sections, window_mm, settings, cache, counts, runner, relevance))
     for s, w0, g, err in windows:
         blocking = []
@@ -3064,13 +3070,13 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                                        f"checked ({err}); extracted at {w0:g} mm, spec A9 not confirmed",
                                        section=s.index))
             blocking.append("coupling window not checked")
-        for r in ([] if settings.draft else g.left):     # at the cap, a reason known to hold there (no
-            # doubled cut); a draft window's are its DRAFT_WINDOW issue
+        for r in ([] if settings.super_quick else g.left):     # at the cap, a reason known to hold there (no
+            # doubled cut); a super quick window's are its SUPER_QUICK_WINDOW issue
             issues.append(ExtractIssue(WINDOW_CAP, f"section {s.index} at the maximum window {g.window:g} mm "
                                        f"({settings.max_window_factor:g} × {w0:g} mm): {r}", section=s.index))
-        if settings.draft and g.left:      # a fixed window cutting near copper (_fixed_windows' issue)
-            blocking.append(f"draft level: {'; '.join(g.left)} (held at 0 V; the full and quick levels grow "
-                            "the window)")
+        if settings.super_quick and g.left:      # a fixed window cutting near copper (_fixed_windows' issue)
+            blocking.append(f"super quick level: {'; '.join(g.left)} (held at 0 V; the full and quick levels "
+                            "grow the window)")
         grown.append((s, w0, g, blocking))
     counts["window_capped_sections"] = sum(1 for _, _, g, _ in grown if g.capped)
     counts["sections_not_probed"] = sum(1 for _, _, g, _ in grown if not g.probed and not g.capped)
@@ -3083,7 +3089,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
         _merge(grown, final, settings, cache, runner, counts, notes)
     # H (section merging): the far hold on the final cuts of the held window classes (never on _grow's cuts;
     # the pieces of final[k] all have section k's window: pruning and merging join one window only)
-    hold = _held_sections(grown, relevance) if _SECTMERGE and not settings.draft else {}
+    hold = _held_sections(grown, relevance) if _SECTMERGE and not settings.super_quick else {}
     for k, d_rel_mm in hold.items():
         runner.check()
         for p in final[k]:
@@ -3278,17 +3284,17 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                        "minute, 21-47 s at 4 × against 86-604 s at 8 ×), subdivision up to "
                        f"{depth} halvings and {settings.min_segment_mm:g} mm "
                        "pieces, " + (f"variation limit {limit:g} % (the "
-                                     f"{'quick' if settings.quick else 'draft'} level's, a constant)"
-                                     if settings.quick or settings.draft
+                                     f"{'quick' if settings.quick else 'super_quick'} level's, a constant)"
+                                     if settings.quick or settings.super_quick
                                      else f"variation share {settings.variation_share:g} of the {target:g} % "
                                      "target"))
-    if settings.draft:
-        assumptions.append(f"{DRAFT_TEXT}; one fixed window per layer (its default or the caller's), no "
-                           f"growth and no coupling probe; d_rel at {DRAFT_D_REL_THRESHOLD_PCT:g} % (pruned "
-                           "pieces carry it); the merge on the 8h mesh (tolerance "
-                           f"{DRAFT_MERGE_TOL_PCT:g} %, noise {COARSE_8H_NOISE_PCT:g} %); at most "
-                           f"{DRAFT_MAX_SUBDIVISION_DEPTH} halving above {DRAFT_VARIATION_LIMIT_PCT:g} % "
-                           "variation; no far hold")
+    if settings.super_quick:
+        assumptions.append(f"{SUPER_QUICK_TEXT}; one fixed window per layer (its default or the caller's), "
+                           f"no growth and no coupling probe; d_rel at {SUPER_QUICK_D_REL_THRESHOLD_PCT:g} % "
+                           "(pruned pieces carry it); the merge on the 8h mesh (tolerance "
+                           f"{SUPER_QUICK_MERGE_TOL_PCT:g} %, noise {COARSE_8H_NOISE_PCT:g} %); at most "
+                           f"{SUPER_QUICK_MAX_SUBDIVISION_DEPTH} halving above "
+                           f"{SUPER_QUICK_VARIATION_LIMIT_PCT:g} % variation; no far hold")
     if counts.get("sections_held_far"):
         assumptions.append(hold_text())
     if workers > 1:
