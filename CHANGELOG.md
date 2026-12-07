@@ -108,8 +108,6 @@ results against your own judgement.
   against 0.1.0); such inputs now take milliseconds. Every walk of the mesher is now bounded: a
   corrupted triangulation raises an error instead of running forever. Coppernicus 0.6.0 requires
   coppermesh 0.1.1.
-- **Known limit:** an internal panic of the rust mesher (never seen) would stop a whole SI channel
-  instead of only the cut being meshed; a fix is planned for 0.6.x.
 
 ### Not in 0.6.0
 
@@ -135,6 +133,8 @@ results against your own judgement.
   slots, itself not converged, gave values 2 to 12 times smaller, and the slot increment has no
   second reference. Every slot crossing says so in a warning: stitch the slot or reroute rather
   than rely on the value ([signal-integrity.md](docs/signal-integrity.md#independent-cross-checks)).
+- An internal panic of the rust mesher (never seen) would stop a whole SI channel instead of only
+  the cut being meshed; a fix is planned for 0.6.x.
 
 ## 0.5.3 (2026-12-06)
 
