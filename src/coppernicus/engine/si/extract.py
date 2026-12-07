@@ -2444,7 +2444,8 @@ def _windows_peak_bytes(load=None) -> Optional[int]:
 
 
 def _weighed(fn, *job):
-    """A pool job's result and its worker's peak resident memory so far (bytes, or None)."""
+    """A pool job's result and its worker's peak resident memory so far (bytes, or None): every pool job runs
+    through it, so that the runner knows how high its workers' marks are (:class:`_Runner`)."""
     return fn(*job), _peak_rss_bytes()
 
 
@@ -2492,7 +2493,18 @@ class _Runner:
     worker's peak is read with ``resource`` (macOS, Linux) or psapi's peak working set (Windows,
     :func:`_windows_peak_bytes`); where it can't be read, no class is ever weighed, so its jobs run one at a
     time (the conservative side: never more jobs than measured memory allows). Where the free memory can't
-    be read, the weighed classes run up to ``workers`` at once. The results do not depend on the order."""
+    be read, the weighed classes run up to ``workers`` at once. The results do not depend on the order.
+
+    Fresh workers (owner ruling 2026-12-07): a worker's high-water mark never falls, so a light job run after
+    a heavy one in the same worker reports the heavy job's peak, and its class would weigh as much and run
+    alone for the rest of the extraction. Every pool job therefore reports its worker's peak (the probes'
+    too), and an admitted batch starts on fresh workers (the pool is shut down, idle between batches, and a
+    new one spawned: :attr:`restarts` counts it) when some worker of the pool already reported a peak above
+    the weight of the batch's lightest class, or above nothing when that class is not weighed yet. Within a
+    batch the classes run lightest first, so a job reports at most its own peak or that of a lighter-or-equal
+    class run before it in its worker: still an upper bound of its own (never less memory than measured is
+    admitted), and no longer a heavier class's from an earlier batch. The weights stay the largest
+    measurement per class, across the extraction's batches."""
 
     def __init__(self, workers: int, cancelled: Cancel = None, progress: JobProgress = None):
         self.workers = workers
@@ -2500,6 +2512,8 @@ class _Runner:
         self.progress = progress
         self._pool = None
         self.weights: Dict[Tuple[str, int], int] = {}       # measured, by admission class (bytes)
+        self._pool_peak: Optional[int] = None               # the largest peak a worker of the pool reported
+        self.restarts = 0                                   # admitted batches started on fresh workers
 
     def check(self) -> None:
         """Raise :class:`~coppernicus.engine.solve.Cancelled` when ``cancelled()`` says True."""
@@ -2542,16 +2556,12 @@ class _Runner:
                     on_result(i, *out[-1])
             return out, False
         if self._pool is None:
-            import multiprocessing
-            from concurrent.futures import ProcessPoolExecutor
-
-            self._pool = ProcessPoolExecutor(max_workers=self.workers,
-                                             mp_context=multiprocessing.get_context("spawn"))
+            self._pool = _new_pool(self.workers)
         if _SECTMERGE and fn in _ADMITTED:
             return self._admitted(fn, jobs, on_result), True
         from concurrent.futures import as_completed
 
-        futures = [self._pool.submit(fn, *job) for job in jobs]
+        futures = [self._pool.submit(_weighed, fn, *job) for job in jobs]     # each reports its worker's peak
         where = {f: i for i, f in enumerate(futures)}
         out: List[Tuple[object, Optional[Exception]]] = [(None, None)] * len(jobs)
         try:
@@ -2559,9 +2569,12 @@ class _Runner:
                 self.check()
                 i = where[f]
                 try:
-                    out[i] = (f.result(), None)
+                    result, peak = f.result()
                 except (ValueError, RuntimeError) as err:
                     out[i] = (None, err)
+                else:
+                    out[i] = (result, None)
+                    self._saw(peak)
                 if on_result is not None:
                     on_result(i, *out[i])
         except BaseException:           # a cancel, or an error out of on_result: drop the jobs not started
@@ -2578,9 +2591,11 @@ class _Runner:
         from kipi.core.memory import free_memory
 
         cls = [_admission_class(fn, job) for job in jobs]
+        order = sorted(range(len(jobs)), key=lambda i: (cls[i][1], i))
+        if order and self._stale(cls[order[0]]):
+            self._restart()
         free = free_memory()
         budget = None if free is None else free - ADMISSION_MARGIN_BYTES
-        order = sorted(range(len(jobs)), key=lambda i: (cls[i][1], i))
         out: List[Tuple[object, Optional[Exception]]] = [(None, None)] * len(jobs)
         running: Dict[object, int] = {}
 
@@ -2611,6 +2626,7 @@ class _Runner:
                         out[i] = (result, None)
                         if peak is not None:
                             self.weights[cls[i]] = max(self.weights.get(cls[i], 0), peak)
+                        self._saw(peak)
                     if on_result is not None:
                         on_result(i, *out[i])
         except BaseException:           # a cancel, or an error out of on_result: drop the jobs not started
@@ -2619,10 +2635,39 @@ class _Runner:
             raise
         return out
 
+    def _saw(self, peak: Optional[int]) -> None:
+        """A worker of the pool reported ``peak`` (bytes; None: it can't be read)."""
+        if peak is not None:
+            self._pool_peak = peak if self._pool_peak is None else max(self._pool_peak, peak)
+
+    def _stale(self, lightest: Tuple[str, int]) -> bool:
+        """Whether an admitted batch whose lightest class is ``lightest`` must start on fresh workers (class
+        docstring): a worker reported a peak above that class's weight, or any peak when it is not weighed."""
+        if self._pool_peak is None:
+            return False
+        return lightest not in self.weights or self._pool_peak > self.weights[lightest]
+
+    def _restart(self) -> None:
+        """The pool shut down (idle between batches) and a new one started: fresh workers."""
+        if self._pool is not None:
+            self._pool.shutdown()
+        self._pool = _new_pool(self.workers)
+        self._pool_peak = None
+        self.restarts += 1
+
     def close(self) -> None:
         if self._pool is not None:
             self._pool.shutdown()
             self._pool = None
+        self._pool_peak = None
+
+
+def _new_pool(workers: int):
+    """A pool of ``workers`` spawned processes (the runner's; a test stands in its own)."""
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    return ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
 
 
 #: The pool jobs under the memory admission (:class:`_Runner`).

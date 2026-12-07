@@ -577,6 +577,118 @@ def test_unreadable_worker_memory_runs_the_admitted_jobs_one_at_a_time(monkeypat
     assert pool.running_at_submit == [0] * 6 and runner.weights == {}
 
 
+GIB = 2 ** 30
+_BASE = 200 * 2 ** 20                       # a stand-in worker's own memory (bytes)
+
+
+def _sized_job(win, size_bytes):
+    """A stand-in admitted job: it 'uses' ``size_bytes`` in the worker it runs in (_WorkerPool)."""
+    _WorkerPool.current.mark = max(_WorkerPool.current.mark, _BASE + size_bytes)
+    return size_bytes
+
+
+class _WorkerPool:
+    """A stand-in pool of ``workers`` workers, each with its own high-water mark (bytes) that never falls; a
+    job takes the lowest free worker at submit and ends only when waited on, its worker's peak then read
+    through X._peak_rss_bytes (the injected reader). ``running`` records how many jobs were live at each
+    submit, ``over`` every submit whose live jobs' summed weights passed the budget."""
+    current = None
+
+    def __init__(self, workers, runner, budget):
+        self.marks = [0] * workers
+        self.live, self.running, self.over, self.runner, self.budget = [], [], [], runner, budget
+
+    def submit(self, fn, *args):
+        import concurrent.futures as cf
+        busy = {w for _, w, _ in self.live}
+        worker = min(set(range(len(self.marks))) - busy)
+        f = cf.Future()
+        self.live.append((f, worker, (fn, args)))
+        self.running.append(len(self.live) - 1)
+        weights = [self.runner.weights.get(X._admission_class(a[0], a[1:])) for _, _, (_, a) in self.live]
+        if len(self.live) > 1 and (None in weights or sum(weights) > self.budget):
+            self.over.append(weights)
+        return f
+
+    def wait(self, fs, return_when):
+        f, worker, (fn, args) = next(x for x in self.live if x[0] in fs)
+        self.live.remove((f, worker, (fn, args)))
+        _WorkerPool.current = self
+        self._worker = worker
+        f.set_result(fn(*args))
+        return {f}, set(fs) - {f}
+
+    @property
+    def mark(self):
+        return self.marks[self._worker]
+
+    @mark.setter
+    def mark(self, v):
+        self.marks[self._worker] = v
+
+    def shutdown(self):
+        self.shut = True
+
+
+def test_a_heavy_job_no_longer_makes_every_later_class_run_alone(monkeypatch):
+    """Owner ruling 2026-12-07 (1): a worker's high-water mark never falls, so after a 6 GiB job a light job
+    in the same worker reported 6 GiB and its class ran alone for the rest of the extraction. An admitted
+    batch now starts on fresh workers when a worker of the pool reported more than its lightest class weighs:
+    the light class weighs its own peak and runs two at a time, the heavy one alone, and no admission ever
+    sums more than the measured weights allow (an injected peak reader; a stand-in pool of workers with their
+    own marks)."""
+    import concurrent.futures as cf
+
+    import kipi.core.memory as km
+
+    def run(stale_rule=True):
+        pools = []
+        runner = X._Runner(2)
+        budget = 10 * GIB
+
+        def new_pool(workers):
+            pools.append(_WorkerPool(workers, runner, budget))
+            return pools[-1]
+        monkeypatch.setattr(X, "_new_pool", new_pool)
+        monkeypatch.setattr(cf, "wait", lambda fs, return_when: pools[-1].wait(fs, return_when))
+        monkeypatch.setattr(X, "_ADMITTED", X._ADMITTED + (_sized_job,))
+        monkeypatch.setattr(X, "_peak_rss_bytes", lambda: _WorkerPool.current.mark)
+        monkeypatch.setattr(km, "free_memory", lambda: budget + X.ADMISSION_MARGIN_BYTES)
+        if not stale_rule:                                  # the rule before the ruling: never fresh workers
+            monkeypatch.setattr(runner, "_stale", lambda lightest: False)
+        heavy = runner.map(_sized_job, [(_Win(4.0), 6 * GIB)] * 2)[0]
+        before = len(pools[-1].running)
+        light = runner.map(_sized_job, [(_Win(1.0), 1 * GIB)] * 6)[0]
+        assert [r for r, _ in heavy] == [6 * GIB] * 2 and [r for r, _ in light] == [1 * GIB] * 6
+        assert all(not p.over for p in pools)              # never more than the measured weights allow
+        return runner, pools, pools[-1].running[0 if len(pools) > 1 else before:]
+
+    runner, pools, light_running = run()
+    assert runner.restarts == 1 and len(pools) == 2 and pools[0].shut
+    assert runner.weights[("_sized_job", 1)] == _BASE + 1 * GIB         # its own peak, not the heavy one's
+    assert runner.weights[("_sized_job", 3)] == _BASE + 6 * GIB
+    assert light_running == [0, 0, 1, 1, 1, 1]       # the first alone (not weighed yet), then two at a time
+    old, _, old_running = run(stale_rule=False)
+    assert old.weights[("_sized_job", 1)] == _BASE + 6 * GIB and old_running == [0] * 6     # the bug it fixes
+
+
+def test_fresh_workers_only_when_a_worker_reported_more_than_the_lightest_class_weighs(monkeypatch):
+    """The restart rule (X._Runner._stale): never before any peak is known (a new pool, or peaks that can't be
+    read: nothing changes there), always when the lightest class is not weighed yet, and otherwise only when a
+    worker's reported peak is above that class's weight."""
+    runner = X._Runner(2)
+    light, heavy = ("_coarse_job", 1), ("_coarse_job", 3)
+    assert not runner._stale(light)
+    runner._saw(None)
+    assert not runner._stale(light)
+    runner._saw(3 * GIB)
+    assert runner._stale(light)
+    runner.weights.update({light: 1 * GIB, heavy: 3 * GIB})
+    assert runner._stale(light) and not runner._stale(heavy)
+    runner._saw(1 * GIB)
+    assert runner._pool_peak == 3 * GIB
+
+
 def test_a_cancel_inside_the_admission_stops_it_and_cancels_the_running_jobs(monkeypatch):
     """Review M8: cancellation inside the memory admission (_Runner._admitted): asked before each job is
     admitted; True raises Cancelled, nothing more is submitted and the running jobs are cancelled."""
