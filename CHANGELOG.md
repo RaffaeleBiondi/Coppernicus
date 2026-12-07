@@ -76,7 +76,19 @@ results against your own judgement.
   actual error on the synthetic test boards. It is judged against `si.options.quick_error_pct`
   (default 5 %, at most 10), a judgement outside every cache key: above it is a warning, never a
   fail. Near a Z0 limit quick leaves more sections not judged (exit 3); the full level stays the
-  default and the reference there. Every document says which mode ran (`extraction_mode`).
+  default and the reference there. Every document says which mode ran (`extraction_mode`). The
+  rest of a quick run is lighter: the section merge compares the 4h mesh (a 1 % tolerance and a
+  measured 0.15 % noise allowance), non-uniform pieces split above 1 %, no coupling probe where d_rel
+  is known, and the material ranges on the 4h mesh (within 0.05 % of the 2h ones). Through the whole
+  pipeline each section's estimate still covered the full level's value on every one of 138 synthetic
+  sections (median 5.26 times the actual error), and the synthetic boards took 0.30 of the full
+  level's time cold (0.42 before).
+- **The draft level**, opt-in (`--draft` on `si extract`, `si solve` and `si sweep`, `draft` on the
+  MCP tools, not with `--quick`; [signal-integrity.md](docs/signal-integrity.md#the-draft-level)):
+  an 8h and a 4h solve per cut at a fixed window, d_rel at 1 %, the merge on the 8h mesh, at most one
+  halving and no material ranges, for a first look at a large board in minutes. Indicative values
+  only: every item is not judged, the exit code is never 1, and every document, report and CSV
+  starts with its disclaimer.
 - **Extraction progress:** each batch of solves reports its count, the cached ones and a rough time
   left (`-v`, the MCP tools), and every solve is cached as soon as it finishes, so a stopped
   run resumes from what it finished
@@ -103,6 +115,10 @@ results against your own judgement.
 
 ### Fixed
 
+- **The SI memory admission weighs each job by itself.** A worker's peak memory never goes down, so
+  after one heavy cut every later group of jobs was weighed as heavy and ran alone. The workers are
+  now replaced by fresh ones before a batch whose lightest group weighs less than the largest peak
+  seen, so lighter jobs run together again; every result is bit for bit the same.
 - **The rust mesher no longer takes hours on long edges facing many vertices** (coppermesh
   0.1.1). Inserting one segment that crossed k edges of a fan cost about k³ steps: a
   cross-section with a reference plane across the whole window under finely split copper (about
