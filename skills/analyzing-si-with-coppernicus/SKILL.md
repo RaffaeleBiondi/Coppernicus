@@ -90,6 +90,9 @@ entry), 2 an error; precedence 2, 1, 3, 0. See [Signal integrity](../../docs/sig
   Near a Z0 limit quick leaves more sections not judged: there, run without `quick` (the full level
   is the reference). Say which mode ran (`extraction_mode`). Do not change `quick_error_pct` or
   `merge_tolerance_pct` (the section merge's tolerance, default 0.1 %) unless the user asks.
+- **Draft level** (`draft: true`, opt-in, not with `quick`): indicative values only, no verdict
+  (every item `not_judged`). Never base a decision on it; say it is a draft and pass on its
+  `disclaimer`.
 
 | Rationalization | Reality |
 |---|---|
@@ -114,7 +117,7 @@ entry), 2 an error; precedence 2, 1, 3, 0. See [Signal integrity](../../docs/sig
    settling, delay pad to pad, threshold crossings.
 4. **Verdict:** each judged item with its source; `not_judged` entries with their reasons; ranked
    values apart, not judged.
-5. **Accuracy and warnings:** the extraction mode (full or quick), the time step error, the
+5. **Accuracy and warnings:** the extraction mode (full, quick or draft), the time step error, the
    unmodelled-loss estimate, the coupling-window cap, the far hold, reference changes, plane splits
    and slot crossings, closed-form models outside their range.
 6. **Paths** of the report, PNGs and netlist, for the user.

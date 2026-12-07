@@ -900,6 +900,14 @@ def _cmd_si_propose(args) -> int:
     return EXIT_OK
 
 
+def _draft_notice(args, stream) -> None:
+    """``--draft``: the draft level's disclaimer, printed before anything is solved (stderr with
+    ``--json``)."""
+    if getattr(args, "draft", False):
+        from coppernicus.signal_integrity import DRAFT_DISCLAIMER
+        print(DRAFT_DISCLAIMER, file=stream, flush=True)
+
+
 def _cmd_si_extract(args) -> int:
     """``si extract PROJECT``: the line constants of the project's SI channels (every one, or each
     ``--channel``), a CSV and a Z profile PNG per channel and ``<project>_si_summary.json`` in
@@ -915,8 +923,9 @@ def _cmd_si_extract(args) -> int:
     def said(name, estimate):
         print(f"Extraction of {name}: {estimate['text']}", file=stream, flush=True)
     try:
+        _draft_notice(args, stream)
         doc = service.si_extract(args.project, channels=args.channel, out_dir=out_dir, workers=args.workers,
-                                 progress=progress, said=said, quick=args.quick)
+                                 progress=progress, said=said, quick=args.quick, draft=args.draft)
     except ServiceError as e:
         return _fail(args, e.code, e.message, e.hint)
     if args.json:
@@ -948,9 +957,10 @@ def _cmd_si_solve(args) -> int:
     def said(name, estimate):
         print(f"Estimate: {estimate['text']}", file=stream, flush=True)
     try:
+        _draft_notice(args, stream)
         doc = service.solve_si(args.project, channel=args.channel, confirm_large=args.confirm_large,
                                out_dir=out_dir, workers=args.workers, progress=progress, said=said,
-                               quick=args.quick)
+                               quick=args.quick, draft=args.draft)
         if args.csv:
             doc["csv_file"] = write_solve_csv(doc, args.csv).resolve().as_posix()
         if args.html is not None:
@@ -997,9 +1007,10 @@ def _cmd_si_sweep(args) -> int:
                "sweep_revised": "Estimate revised"}.get(estimate.get("stage"), "Estimate")
         print(f"{tag}: {estimate['text']}", file=stream, flush=True)
     try:
+        _draft_notice(args, stream)
         doc = service.solve_si(args.project, channel=args.channel, sweep=args.kind or True,
                                confirm_large=args.confirm_large, out_dir=out_dir, workers=args.workers,
-                               progress=progress, said=said, quick=args.quick)
+                               progress=progress, said=said, quick=args.quick, draft=args.draft)
         if args.csv:
             doc["csv_file"] = write_sweep_verdict_csv(doc, args.csv).resolve().as_posix()
         if args.html is not None:
@@ -1434,10 +1445,15 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--workers", type=int, metavar="N",
                    help="processes for the cuts to solve (default: 1 in the app, else the CPUs but one, at "
                         "most 6; one for a channel with few cuts)")
-    q.add_argument("--quick", action="store_true",
-                   help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check or "
-                        "skin factor; each Z0 and delay estimated from its 4h -> 2h change, within the "
-                        "target when at most si.options.quick_error_pct (default 5 %%; flagged)")
+    level = q.add_mutually_exclusive_group()
+    level.add_argument("--quick", action="store_true",
+                       help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check "
+                            "or skin factor; each Z0 and delay estimated from its 4h -> 2h change, within "
+                            "the target when at most si.options.quick_error_pct (default 5 %%; flagged)")
+    level.add_argument("--draft", action="store_true",
+                       help="the draft level: an 8h and a 4h solve per section at a fixed window, no "
+                            "material ranges; indicative values only, no verdict (never exit 1); not with "
+                            "--quick")
     q.add_argument("-v", "--verbose", action="store_true", help="show each leg as it is extracted")
     q.add_argument("--json", action="store_true",
                    help="print a JSON summary on stdout (for scripts and agents)")
@@ -1459,10 +1475,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "steps")
     q.add_argument("--workers", type=int, metavar="N",
                    help="processes for the cuts to solve (as si extract)")
-    q.add_argument("--quick", action="store_true",
-                   help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check or "
-                        "skin factor; each Z0 and delay estimated from its 4h -> 2h change, within the "
-                        "target when at most si.options.quick_error_pct (default 5 %%; flagged)")
+    level = q.add_mutually_exclusive_group()
+    level.add_argument("--quick", action="store_true",
+                       help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check "
+                            "or skin factor; each Z0 and delay estimated from its 4h -> 2h change, within "
+                            "the target when at most si.options.quick_error_pct (default 5 %%; flagged)")
+    level.add_argument("--draft", action="store_true",
+                       help="the draft level: an 8h and a 4h solve per section at a fixed window, no "
+                            "material ranges; indicative values only, no verdict (never exit 1); not with "
+                            "--quick")
     q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")
@@ -1505,10 +1526,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "this machine's memory or the run budget's steps; the sweep's totals are never "
                         "refused")
     q.add_argument("--workers", type=int, metavar="N", help="processes for the cuts to solve")
-    q.add_argument("--quick", action="store_true",
-                   help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check or "
-                        "skin factor; each Z0 and delay estimated from its 4h -> 2h change, within the "
-                        "target when at most si.options.quick_error_pct (default 5 %%; flagged)")
+    level = q.add_mutually_exclusive_group()
+    level.add_argument("--quick", action="store_true",
+                       help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check "
+                            "or skin factor; each Z0 and delay estimated from its 4h -> 2h change, within "
+                            "the target when at most si.options.quick_error_pct (default 5 %%; flagged)")
+    level.add_argument("--draft", action="store_true",
+                       help="the draft level: an 8h and a 4h solve per section at a fixed window, no "
+                            "material ranges; indicative values only, no verdict (never exit 1); not with "
+                            "--quick")
     q.add_argument("-v", "--verbose", action="store_true", help="show each run and stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")

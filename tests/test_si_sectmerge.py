@@ -424,7 +424,7 @@ def test_d_rel_and_2h_failures_are_counted_and_said(tmp_path, monkeypatch):
                         syn.si_materials())
     base = cutter.sections(None)
 
-    def refuse(cut, settings):
+    def refuse(cut, settings, level="2h"):        # _coarse_job also takes its level (owner ruling 2026-12-07)
         raise RuntimeError("the mesh covers the copper of 'signal'")
     monkeypatch.setattr(X, "_d_rel_job", refuse)
     monkeypatch.setattr(X, "_coarse_job", refuse)
@@ -575,6 +575,118 @@ def test_unreadable_worker_memory_runs_the_admitted_jobs_one_at_a_time(monkeypat
         runner._pool = None
     assert [o for o, _ in out] == [("ok",)] * 6
     assert pool.running_at_submit == [0] * 6 and runner.weights == {}
+
+
+GIB = 2 ** 30
+_BASE = 200 * 2 ** 20                       # a stand-in worker's own memory (bytes)
+
+
+def _sized_job(win, size_bytes):
+    """A stand-in admitted job: it 'uses' ``size_bytes`` in the worker it runs in (_WorkerPool)."""
+    _WorkerPool.current.mark = max(_WorkerPool.current.mark, _BASE + size_bytes)
+    return size_bytes
+
+
+class _WorkerPool:
+    """A stand-in pool of ``workers`` workers, each with its own high-water mark (bytes) that never falls; a
+    job takes the lowest free worker at submit and ends only when waited on, its worker's peak then read
+    through X._peak_rss_bytes (the injected reader). ``running`` records how many jobs were live at each
+    submit, ``over`` every submit whose live jobs' summed weights passed the budget."""
+    current = None
+
+    def __init__(self, workers, runner, budget):
+        self.marks = [0] * workers
+        self.live, self.running, self.over, self.runner, self.budget = [], [], [], runner, budget
+
+    def submit(self, fn, *args):
+        import concurrent.futures as cf
+        busy = {w for _, w, _ in self.live}
+        worker = min(set(range(len(self.marks))) - busy)
+        f = cf.Future()
+        self.live.append((f, worker, (fn, args)))
+        self.running.append(len(self.live) - 1)
+        weights = [self.runner.weights.get(X._admission_class(a[0], a[1:])) for _, _, (_, a) in self.live]
+        if len(self.live) > 1 and (None in weights or sum(weights) > self.budget):
+            self.over.append(weights)
+        return f
+
+    def wait(self, fs, return_when):
+        f, worker, (fn, args) = next(x for x in self.live if x[0] in fs)
+        self.live.remove((f, worker, (fn, args)))
+        _WorkerPool.current = self
+        self._worker = worker
+        f.set_result(fn(*args))
+        return {f}, set(fs) - {f}
+
+    @property
+    def mark(self):
+        return self.marks[self._worker]
+
+    @mark.setter
+    def mark(self, v):
+        self.marks[self._worker] = v
+
+    def shutdown(self):
+        self.shut = True
+
+
+def test_a_heavy_job_no_longer_makes_every_later_class_run_alone(monkeypatch):
+    """Owner ruling 2026-12-07 (1): a worker's high-water mark never falls, so after a 6 GiB job a light job
+    in the same worker reported 6 GiB and its class ran alone for the rest of the extraction. An admitted
+    batch now starts on fresh workers when a worker of the pool reported more than its lightest class weighs:
+    the light class weighs its own peak and runs two at a time, the heavy one alone, and no admission ever
+    sums more than the measured weights allow (an injected peak reader; a stand-in pool of workers with their
+    own marks)."""
+    import concurrent.futures as cf
+
+    import kipi.core.memory as km
+
+    def run(stale_rule=True):
+        pools = []
+        runner = X._Runner(2)
+        budget = 10 * GIB
+
+        def new_pool(workers):
+            pools.append(_WorkerPool(workers, runner, budget))
+            return pools[-1]
+        monkeypatch.setattr(X, "_new_pool", new_pool)
+        monkeypatch.setattr(cf, "wait", lambda fs, return_when: pools[-1].wait(fs, return_when))
+        monkeypatch.setattr(X, "_ADMITTED", X._ADMITTED + (_sized_job,))
+        monkeypatch.setattr(X, "_peak_rss_bytes", lambda: _WorkerPool.current.mark)
+        monkeypatch.setattr(km, "free_memory", lambda: budget + X.ADMISSION_MARGIN_BYTES)
+        if not stale_rule:                                  # the rule before the ruling: never fresh workers
+            monkeypatch.setattr(runner, "_stale", lambda lightest: False)
+        heavy = runner.map(_sized_job, [(_Win(4.0), 6 * GIB)] * 2)[0]
+        before = len(pools[-1].running)
+        light = runner.map(_sized_job, [(_Win(1.0), 1 * GIB)] * 6)[0]
+        assert [r for r, _ in heavy] == [6 * GIB] * 2 and [r for r, _ in light] == [1 * GIB] * 6
+        assert all(not p.over for p in pools)              # never more than the measured weights allow
+        return runner, pools, pools[-1].running[0 if len(pools) > 1 else before:]
+
+    runner, pools, light_running = run()
+    assert runner.restarts == 1 and len(pools) == 2 and pools[0].shut
+    assert runner.weights[("_sized_job", 1)] == _BASE + 1 * GIB         # its own peak, not the heavy one's
+    assert runner.weights[("_sized_job", 3)] == _BASE + 6 * GIB
+    assert light_running == [0, 0, 1, 1, 1, 1]       # the first alone (not weighed yet), then two at a time
+    old, _, old_running = run(stale_rule=False)
+    assert old.weights[("_sized_job", 1)] == _BASE + 6 * GIB and old_running == [0] * 6     # the bug it fixes
+
+
+def test_fresh_workers_only_when_a_worker_reported_more_than_the_lightest_class_weighs(monkeypatch):
+    """The restart rule (X._Runner._stale): never before any peak is known (a new pool, or peaks that can't be
+    read: nothing changes there), always when the lightest class is not weighed yet, and otherwise only when a
+    worker's reported peak is above that class's weight."""
+    runner = X._Runner(2)
+    light, heavy = ("_coarse_job", 1), ("_coarse_job", 3)
+    assert not runner._stale(light)
+    runner._saw(None)
+    assert not runner._stale(light)
+    runner._saw(3 * GIB)
+    assert runner._stale(light)
+    runner.weights.update({light: 1 * GIB, heavy: 3 * GIB})
+    assert runner._stale(light) and not runner._stale(heavy)
+    runner._saw(1 * GIB)
+    assert runner._pool_peak == 3 * GIB
 
 
 def test_a_cancel_inside_the_admission_stops_it_and_cancels_the_running_jobs(monkeypatch):
@@ -987,3 +1099,346 @@ def test_the_quick_flag_on_the_command_line():
     for cmd in ("extract", "solve", "sweep"):
         assert ap.parse_args(["si", cmd, "p.coppernicus.yml", "--quick"]).quick is True
         assert ap.parse_args(["si", cmd, "p.coppernicus.yml"]).quick is False
+
+
+# ---- the faster quick level (owner ruling 2026-12-07, 2) ---------------------------------------------------
+
+
+def test_the_quick_level_merges_on_4h_with_its_own_tolerance_and_noise():
+    """Ruling 2b: the quick level's merge compares the 4h mesh, with QUICK_MERGE_TOL_PCT (1/5 of the 5 %
+    quick target, a constant: not the full level's option nor quick_error_pct) and the 4h noise allowance
+    measured as COARSE_NOISE_PCT was; the full level is unchanged (2h, its option, COARSE_NOISE_PCT)."""
+    assert X.QUICK_MERGE_TOL_PCT == 1.0 and X.COARSE_4H_NOISE_PCT == 0.15
+    full = X.merge_rules(X.ExtractorSettings(merge_tolerance_pct=0.3))
+    assert full == ("2h", 0.3, X.COARSE_NOISE_PCT, X.D_REL_THRESHOLD_PCT)
+    for quick in (X.ExtractorSettings(quick=True), X.ExtractorSettings(quick=True, quick_error_pct=1.0,
+                                                                        merge_tolerance_pct=0.3)):
+        rules = X.merge_rules(quick)
+        assert rules == ("4h", X.QUICK_MERGE_TOL_PCT, X.COARSE_4H_NOISE_PCT, X.D_REL_THRESHOLD_PCT)
+        assert rules.band_pct == pytest.approx(1.0 - 0.02 - 0.15, abs=1e-12)
+    assert X.COARSE_LEVELS == {"2h": X.COARSE_REFINEMENT, "4h": X.PROBE_REFINEMENT, "8h": 0.125}
+
+
+def test_a_quick_merge_reads_4h_entries_kept_apart_and_bounds_each_merged_section(tmp_path, monkeypatch):
+    """Ruling 2b on the neighbour board: the quick channel's merge solves its candidates on the 4h mesh (kind
+    "4h", never the 2h entries), merges pieces the full level's band keeps apart, and each merged section's
+    estimate carries its 4h spread + COARSE_4H_NOISE_PCT + D_REL_THRESHOLD_PCT (at most the quick tolerance);
+    the full extraction's Z and delay along the merged span lie within that estimate."""
+    asked = []
+    real = X.coarse_lines
+
+    def spy(cuts, settings, cache, runner, counts, notes=None, stage="2h solves", level="2h"):
+        asked.append(level)
+        return real(cuts, settings, cache, runner, counts, notes, stage, level)
+    monkeypatch.setattr(X, "coarse_lines", spy)
+    quick = _channel(syn.neighbour_board(), X.ExtractionCache(tmp_path / "q"),
+                     settings=X.ExtractorSettings(quick=True))
+    assert asked and set(asked) == {"4h"}
+    asked.clear()
+    full = _channel(syn.neighbour_board(), X.ExtractionCache(tmp_path / "f"))
+    assert set(asked) == {"2h"} and full.counts["merge_groups"] == 0
+    cut = next(s.cut for s in quick.segments if s.cut is not None)
+    assert X.cache_key(cut, X.ExtractorSettings(quick=True), kind="4h") != X.cache_key(
+        cut, X.ExtractorSettings(quick=True), kind="2h")
+    merged = [s for s in quick.segments if s.merge_bound_pct is not None]
+    assert quick.counts["merge_groups"] >= 1 and merged and len(quick.segments) < len(full.segments)
+    for s in merged:
+        assert X.COARSE_4H_NOISE_PCT + X.D_REL_THRESHOLD_PCT <= s.merge_bound_pct <= X.QUICK_MERGE_TOL_PCT
+        assert s.estimate_pct == pytest.approx(s.extraction.estimate_pct + (s.variation_pct or 0.0)
+                                               + s.merge_bound_pct, abs=1e-12)
+        for f in full.segments:
+            if min(f.end_mm, s.end_mm) - max(f.start_mm, s.start_mm) > 1e-6:
+                assert 100 * abs(s.extraction.z_line_ohm / f.extraction.z_line_ohm - 1) <= s.estimate_pct
+                d = s.extraction.delay_s_per_m / f.extraction.delay_s_per_m
+                assert 100 * abs(d - 1) <= s.estimate_pct
+
+
+def test_the_quick_level_probes_nothing_where_d_rel_is_known(tmp_path):
+    """Ruling 2a on a board whose full extraction probes (copper beyond the window, a window grown to 4x):
+    where the section's relevance distance is known the quick level solves no coupling probe, the windows grow
+    for their geometric reasons as in the full level, the sections are counted (sections_not_probed) and have
+    no next neighbour; a situation without a d_rel keeps its probes."""
+    from coppernicus.engine.si.sections import PathCutter
+    board = hold_board()
+    g = net_graph(board, "SIG")
+    path = g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id)
+    cache = X.ExtractionCache(tmp_path / "c")
+    full = _channel(board, cache)
+    quick = _channel(board, cache, settings=X.ExtractorSettings(quick=True))
+    assert full.counts["probes"] > 0 and quick.counts["probes"] == 0
+    assert any(s.next_neighbour for s in full.segments)
+    assert quick.counts["sections_not_probed"] >= 1
+    assert all(s.next_neighbour is None and s.next_kb is None for s in quick.segments)
+    assert not any(s.beyond_probed for s in quick.segments)
+    assert [s.beyond_probed for s in full.segments] == [not s.window_capped for s in full.segments]
+    assert any(s.beyond_probed for s in full.segments)
+    assert [s.window_mm for s in quick.segments] == [s.window_mm for s in full.segments]
+    cutter = PathCutter(board, g, path, REFS, syn.si_materials())
+    counts = {"probes": 0}
+    X._grow_all(cutter, cutter.sections(None).sections, None, X.ExtractorSettings(quick=True),
+                X.ExtractionCache(tmp_path / "n"), counts, X._Runner(1), relevance={})
+    assert counts["probes"] > 0                               # no d_rel there: probed as before
+
+
+def _narrow_board():
+    """The synthetic microstrip (d_rel about 2.5 mm, default window 6 mm) with a neighbour track NB at 1.5 mm
+    beside its middle: within d_rel, and wholly beyond a 1 mm window (not cut by its edge)."""
+    g, b = syn.Microstrip, SyntheticBoard("si_narrow", syn.si_stackup())
+    syn._ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    syn._si_plane(b, IN1, (-5.0, -30.0, 45.0, 30.0))
+    b.track("NB", F, 0.15, (g.X0 + 5.0, 1.5), (g.X1 - 5.0, 1.5))
+    return b.snapshot()
+
+
+def test_a_quick_section_narrower_than_its_layer_default_window_is_probed(tmp_path):
+    """Review fix: d_rel is measured in the layer's default window, so the quick level skips the probes only
+    from a starting window at least that wide. With si.options.window_mm narrowed to 1 mm, the neighbour at
+    1.5 mm (within d_rel, wholly beyond the window, not cut by its edge) would be neither cut nor checked: the
+    quick level probes it as the full level does, grows the window as the full level does, and says the
+    coupling beyond was probed; at the default window it probes nothing (beyond_probed False)."""
+    rel = _channel(_narrow_board(), X.ExtractionCache(tmp_path / "r")).relevance
+    d_rel = next(r.d_rel_mm for r in rel if r.d_rel_mm is not None)
+    assert 1.5 < d_rel < 6.0
+    q = X.ExtractorSettings(quick=True)
+    assert not X.quick_skips_probes(q, d_rel, 1.0, 6.0) and X.quick_skips_probes(q, d_rel, 6.0, 6.0)
+    assert not X.quick_skips_probes(X.ExtractorSettings(), d_rel, 6.0, 6.0)
+    assert not X.quick_skips_probes(q, None, 6.0, 6.0)
+    full = _channel(_narrow_board(), X.ExtractionCache(tmp_path / "f"), window_mm=1.0)
+    quick = _channel(_narrow_board(), X.ExtractionCache(tmp_path / "q"), window_mm=1.0, settings=q)
+    assert quick.counts["probes"] > 0 and quick.counts["sections_not_probed"] == 0
+    assert [s.window_mm for s in quick.segments] == [s.window_mm for s in full.segments]
+    assert max(s.window_mm for s in quick.segments) > 1.0          # the probe found NB and the window grew
+    assert all(s.beyond_probed for s in quick.segments)
+    wide = _channel(_narrow_board(), X.ExtractionCache(tmp_path / "w"), settings=q)
+    assert wide.counts["probes"] == 0 and not any(s.beyond_probed for s in wide.segments)
+
+
+def test_the_quick_subdivision_limit_is_a_constant():
+    """Ruling 2d: the quick level splits a non-uniform piece while it varies by more than
+    QUICK_VARIATION_LIMIT_PCT, whatever quick_error_pct and the extraction target (the extraction does not
+    depend on the judgement's target); the full level keeps variation_share × extraction_error_pct."""
+    assert X.QUICK_VARIATION_LIMIT_PCT == 1.0
+    for q, t in ((5.0, 0.5), (1.0, 0.5), (10.0, 2.0)):
+        st = X.ExtractorSettings(quick=True, quick_error_pct=q, control=X.ErrorControl(target_error_pct=t))
+        assert X.variation_limit_pct(st) == X.QUICK_VARIATION_LIMIT_PCT
+    assert X.variation_limit_pct(X.ExtractorSettings()) == 0.5 * 0.5
+    assert X.variation_limit_pct(X.ExtractorSettings(control=X.ErrorControl(target_error_pct=2.0))) == 1.0
+
+
+def test_a_coarse_job_s_admission_class_names_its_level():
+    """A 4h solve weighs less than a 2h one: its own admission class (the 2h class keeps its old name)."""
+    w = _Win(1.0)
+    assert X._admission_class(X._coarse_job, (w, None, "2h")) == X._admission_class(X._coarse_job, (w, None))
+    assert X._admission_class(X._coarse_job, (w, None, "4h"))[0] == "_coarse_job 4h"
+
+
+def _defaulted_materials():
+    """The synthetic SI stackup with its dielectrics' εr and loss tangent marked cited defaults (so that they
+    are ranged) and a 20 µm top mask at the default εr."""
+    from dataclasses import replace
+
+    from coppernicus.engine.si.stackup import DEFAULTS, SolderMask
+    st = syn.si_materials()
+    er, tand = DEFAULTS["fr4_epsilon_r"], DEFAULTS["fr4_loss_tangent"]
+    bands = tuple(replace(d, sublayers=tuple(replace(s, epsilon_r=replace(er, value=s.epsilon_r.value),
+                                                     loss_tangent=replace(tand, value=s.loss_tangent.value))
+                                             for s in d.sublayers)) for d in st.dielectrics)
+    mask = SolderMask("F.Mask", 0.02, DEFAULTS["solder_mask_epsilon_r"])
+    return replace(st, dielectrics=bands, mask_top=mask)
+
+
+def test_the_quick_level_s_material_ranges_on_4h_agree_with_2h(tmp_path):
+    """Ruling 2c: the quick level takes the material ranges' ends on the 4h mesh (ratios to the nominal cut
+    on the same mesh, kind "4h"); their ends agree with the 2h level's within
+    variants.RANGE_4H_TOLERANCE_PCT of the nominal Z0 and delay, α_d within it of the nominal's, on ranges of
+    several % (the synthetic microstrip and layer change with cited defaults and a mask; the measurement over
+    8 synthetic boards is in the constant's comment)."""
+    from coppernicus.engine.si import variants as V
+    assert V.range_level(X.ExtractorSettings(quick=True)) == "4h"
+    assert V.range_level(X.ExtractorSettings()) == "2h"
+    worst, widest = 0.0, 0.0
+    for make in (syn.microstrip_board, syn.layer_change_board):
+        st = _defaulted_materials()
+        cache = X.ExtractionCache(tmp_path / make.__name__)
+        board = make()
+        g = net_graph(board, "SIG")
+        path = g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id)
+        ext = X.extract_channel(board, g, path, REFS, st, cache=cache,
+                                settings=X.ExtractorSettings(quick=True))
+        two = {r.key: r for r in V.material_ranges(ext, st, temp_c=20.0, t_r_s=1e-9, cache=cache,
+                                                   settings=X.ExtractorSettings())}
+        four = {r.key: r for r in V.material_ranges(ext, st, temp_c=20.0, t_r_s=1e-9, cache=cache)}
+        assert two.keys() == four.keys()
+        for k in two:
+            assert len(two[k].sections) == len(four[k].sections)
+            for x, y in zip(two[k].sections, four[k].sections):
+                for f, base in (("z_low_end_ohm", "z_ohm"), ("z_high_end_ohm", "z_ohm"),
+                                ("delay_low_end_s", "delay_s"), ("delay_high_end_s", "delay_s")):
+                    worst = max(worst, 100 * abs(getattr(x, f) - getattr(y, f)) / getattr(x, base))
+                    widest = max(widest, 100 * abs(getattr(x, f) / getattr(x, base) - 1))
+                if x.alpha_d_np_per_m is not None:
+                    for f in ("alpha_d_low_end_np_per_m", "alpha_d_high_end_np_per_m"):
+                        assert 100 * abs(getattr(x, f) - getattr(y, f)) / x.alpha_d_np_per_m \
+                            <= V.RANGE_4H_TOLERANCE_PCT, (k, f)
+    assert widest > 5.0 and worst <= V.RANGE_4H_TOLERANCE_PCT
+
+
+# ---- the draft level (owner ruling 2026-12-07, 3) ----------------------------------------------------------
+
+
+def test_the_draft_level_s_rules_and_its_own_cache_entries(tmp_path):
+    """Ruling 3: the draft level is opt-in and not with quick; its d_rel threshold 1 %, the merge on 8h with a
+    3 % tolerance and the 8h noise allowance (band 1 %), its variation limit 2 % and at most one halving; its
+    cut results stored apart from the full and quick ones (cache kind "draft"), its coarse solves sharing the
+    "4h" / "8h" kinds (pure solves, the same numbers at every level)."""
+    with pytest.raises(ValueError, match="quick and draft"):
+        X.ExtractorSettings(quick=True, draft=True)
+    with pytest.raises(ValueError, match="draft"):
+        X.ExtractorSettings(draft=1)
+    d = X.ExtractorSettings(draft=True)
+    assert X.relevance_threshold_pct(d) == X.DRAFT_D_REL_THRESHOLD_PCT == 1.0
+    assert X.relevance_threshold_pct(X.ExtractorSettings()) == X.D_REL_THRESHOLD_PCT
+    rules = X.merge_rules(d)
+    assert rules == ("8h", X.DRAFT_MERGE_TOL_PCT, X.COARSE_8H_NOISE_PCT, X.DRAFT_D_REL_THRESHOLD_PCT)
+    assert (X.DRAFT_MERGE_TOL_PCT, X.COARSE_8H_NOISE_PCT) == (3.0, 1.0)
+    assert rules.band_pct == pytest.approx(1.0, abs=1e-12)
+    assert X.variation_limit_pct(d) == X.DRAFT_VARIATION_LIMIT_PCT == 2.0
+    assert X.subdivision_depth(d) == X.DRAFT_MAX_SUBDIVISION_DEPTH == 1
+    assert X.subdivision_depth(X.ExtractorSettings()) == X.ExtractorSettings().max_subdivision_depth
+    cut = next(iter(_channel(syn.microstrip_board(), X.ExtractionCache(tmp_path / "c")).segments)).cut
+    levels = (X.ExtractorSettings(), X.ExtractorSettings(quick=True), d)
+    keys = {X.cache_key(cut, settings) for settings in levels}
+    assert len(keys) == 3
+    assert X.cache_key(cut, d, "4h") == X.cache_key(cut, X.ExtractorSettings(quick=True), "4h")
+
+
+def test_a_draft_channel_is_8h_and_4h_solves_at_a_fixed_window_never_within_a_target(tmp_path):
+    """Ruling 3: every draft cut is an 8h and a 4h solve (the 4h values as they come, no skin factor), its
+    estimate the 8h → 4h change × QUICK_FACTOR, flagged draft, never within a target; the window stays the
+    starting one (no growth, no probe, no far hold) where the full level probes and grows; the full level's
+    Z and delay lie within each draft section's estimate (the hold board, the microstrip)."""
+    for make, window in ((syn.microstrip_board, None), (hold_board, None)):
+        cache = X.ExtractionCache(tmp_path / make.__name__)
+        full = _channel(make(), cache, window_mm=window)
+        draft = _channel(make(), cache, window_mm=window, settings=X.ExtractorSettings(draft=True))
+        assert draft.counts["probes"] == 0 and draft.counts.get("sections_held_far", 0) == 0
+        assert draft.counts["cut_hits"] == 0                      # nothing served from the full entries
+        for e in draft.cuts.values():
+            assert e.draft and not e.quick and len(e.mesh_nodes) == 2 and e.skin is None
+            assert e.estimate_pct == e.discretisation_error_pct > 0.0 and not e.within_target
+        assert not any(s.within_target for s in draft.segments) and not draft.within_target
+        w0 = {s.layer: s.window_mm for s in draft.segments}
+        assert all(s.window_mm == w0[s.layer] and not s.window_capped for s in draft.segments)
+        for s in draft.segments:
+            for f in full.segments:
+                apart = f.end_mm <= s.start_mm or f.start_mm >= s.end_mm
+                if f.extraction is None or s.extraction is None or apart:
+                    continue
+                err = 100 * max(abs(s.extraction.z_line_ohm / f.extraction.z_line_ohm - 1),
+                                abs(s.extraction.delay_s_per_m / f.extraction.delay_s_per_m - 1))
+                assert err <= s.estimate_pct
+        if make is hold_board:
+            assert full.counts["probes"] > 0
+            assert max(s.window_mm for s in full.segments) > max(s.window_mm for s in draft.segments)
+
+
+def test_the_draft_d_rel_reads_the_full_level_s_relevance_solves(tmp_path):
+    """Ruling 3: the draft level's d_rel (1 %) comes from the same full-accuracy relevance solves as the full
+    level's (0.02 %): after a full run every one is read from the cache, and each situation's d_rel is at most
+    the full level's."""
+    cache = X.ExtractionCache(tmp_path / "c")
+    full = _channel(syn.microstrip_board(), cache)
+    draft = _channel(syn.microstrip_board(), cache, settings=X.ExtractorSettings(draft=True))
+    assert full.counts["d_rel_solves"] > 0 and draft.counts["d_rel_solves"] == 0
+    assert draft.counts.get("d_rel_misses", 0) == 0
+    rel_full = {r.layer: r.d_rel_mm for r in full.relevance}
+    for r in draft.relevance:
+        if r.d_rel_mm is not None and rel_full.get(r.layer) is not None:
+            assert r.d_rel_mm <= rel_full[r.layer]
+
+
+def test_draft_in_the_service_judges_nothing_and_carries_the_disclaimer(tmp_path, monkeypatch):
+    """Ruling 3 in the service: si_extract(draft=True) flags the document and every section draft, gives
+    extraction_mode "draft" (no target), every section not judged ("draft level"), no material ranges, the
+    disclaimer as the ``disclaimer`` key, the first warning, the text report's first line and the CSV's first
+    row; a channel whose Z0 limits fail at the full level is not judged (never exit 1); quick
+    and draft together are refused."""
+    from coppernicus import cli
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as S
+    from coppernicus.signal_integrity import DRAFT_DISCLAIMER, si_text
+    monkeypatch.setenv(X.CACHE_ENV, str(tmp_path / "cache"))
+    project = _quick_project(tmp_path, "si-tight")
+    doc = S.si_extract(project, out_dir=tmp_path / "d", draft=True)
+    assert doc["draft"] is True and "quick" not in doc and doc["disclaimer"] == DRAFT_DISCLAIMER
+    assert doc["warnings"][0] == DRAFT_DISCLAIMER
+    assert doc["extraction_mode"]["mode"] == "draft" and doc["extraction_mode"]["target_pct"] is None
+    assert si_text(doc)[0] == DRAFT_DISCLAIMER
+    segs = [s for c in doc["channels"] for leg in c["legs"] for s in leg["segments"]]
+    assert segs and all(s["draft"] is True and s["verdict"] == "not_judged" for s in segs)
+    assert all("draft level" in s["verdict_reason"] for s in segs if "verdict_reason" in s)
+    assert all(not c.get("material_ranges") for c in doc["channels"])
+    assert doc["verdict"] != "fail" and not doc["failed"] and cli._exit_for_si(doc) != 1
+    for c in doc["channels"]:
+        first = open(c["csv_file"], encoding="utf-8").readline()
+        assert first.strip().strip('"') == f"# {DRAFT_DISCLAIMER}"
+    full = S.si_extract(project, out_dir=tmp_path / "f", material_ranges=False)
+    assert "draft" not in full and "disclaimer" not in full
+    with pytest.raises(ServiceError) as e:
+        S.si_extract(project, out_dir=tmp_path / "x", quick=True, draft=True)
+    assert e.value.code == "invalid_input"
+
+
+def test_a_draft_solve_judges_no_waveform_item_and_writes_the_disclaimer_everywhere(tmp_path, monkeypatch):
+    """Ruling 3: solve_si(draft=True): every waveform entry with a limit or threshold not judged (its value,
+    limit and source kept, no outcome even in its reason), so the verdict is never a fail; the
+    disclaimer heads the text report, the HTML page, the verdict CSV and the waveforms CSV."""
+    from coppernicus import cli
+    from coppernicus.report import write_si_report
+    from coppernicus.service import si as S
+    from coppernicus.signal_integrity import DRAFT_DISCLAIMER, DRAFT_REASON, solve_text, write_solve_csv
+    monkeypatch.setenv(X.CACHE_ENV, str(tmp_path / "cache"))
+    doc = S.solve_si(_quick_project(tmp_path, "si-line"), out_dir=tmp_path / "s", draft=True)
+    assert doc["draft"] is True and doc["warnings"][0] == DRAFT_DISCLAIMER
+    entries = [v for c in doc["channels"] for corner in c.get("corners", {}).values()
+               for v in corner["verdicts"]]
+    assert entries and all(v["verdict"] not in ("pass", "fail") for v in entries if v["limit"] is not None)
+    assert all(v["reason"] == DRAFT_REASON for v in entries if v["limit"] is not None)
+    assert doc["verdict"] != "fail" and cli._exit_for_si(doc) != 1
+    assert solve_text(doc)[0] == DRAFT_DISCLAIMER
+    page = write_si_report(doc, tmp_path / "p.html").read_text(encoding="utf-8")
+    assert page.split("<body>", 1)[1].lstrip().startswith(f"<p class=fail>{DRAFT_DISCLAIMER}</p>")
+    assert open(write_solve_csv(doc, tmp_path / "v.csv"), encoding="utf-8").readline().strip().strip('"') == \
+        f"# {DRAFT_DISCLAIMER}"
+    waves = next(iter(doc["channels"]))["waveform_csv"]
+    assert open(waves, encoding="utf-8").readline().strip().strip('"') == f"# {DRAFT_DISCLAIMER}"
+
+
+def test_the_draft_flag_on_the_command_line(capsys):
+    """--draft on si extract, solve and sweep; not with --quick (argparse refuses both)."""
+    from coppernicus import cli
+    ap = cli.build_parser()
+    for cmd in ("extract", "solve", "sweep"):
+        assert ap.parse_args(["si", cmd, "p.coppernicus.yml", "--draft"]).draft is True
+        assert ap.parse_args(["si", cmd, "p.coppernicus.yml"]).draft is False
+        with pytest.raises(SystemExit):
+            ap.parse_args(["si", cmd, "p.coppernicus.yml", "--draft", "--quick"])
+    capsys.readouterr()
+
+
+def test_the_quick_and_draft_estimates_never_claim_the_full_level_s_validation(tmp_path):
+    """The full level's estimate text cites its validation (≥ VALIDATED_ESTIMATE_FACTOR × the true error); a
+    quick or draft section's text gives its own rule instead, and a merged section names its own coarse mesh
+    (4h quick, 8h draft)."""
+    cache = X.ExtractionCache(tmp_path / "c")
+    full = _channel(syn.microstrip_board(), cache)
+    assert all("validated ≥" in s.error_text for s in full.segments if s.estimate_reliable)
+    for settings, rule in ((X.ExtractorSettings(quick=True), "the quick level's 4h → 2h change"),
+                           (X.ExtractorSettings(draft=True), "the draft level's 8h → 4h change")):
+        ch = _channel(syn.microstrip_board(), cache, settings=settings)
+        texts = [s.error_text for s in ch.segments if s.estimate_reliable]
+        assert texts and all(rule in t and "validated ≥" not in t for t in texts)
+    quick = _channel(syn.neighbour_board(), cache, window_mm=0.7, settings=X.ExtractorSettings(quick=True))
+    merged = [s.error_text for s in quick.segments if s.merge_bound_pct is not None]
+    assert merged and all("their 4h spread about its cut, the 4h noise" in t for t in merged)

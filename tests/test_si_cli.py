@@ -302,7 +302,7 @@ def test_the_service_reads_the_extractors_electrically_short_flag_and_its_bound(
     base = dict(index=0, start_mm=0.0, end_mm=1.0, layer="F.Cu", width_mm=0.35, uniform=True, depth=0,
                 estimate_pct=0.2, estimate_reliable=True, error_text="", variation_pct=None,
                 within_target=True, window_mm=6.0, default_window_mm=6.0, window_reasons=(),
-                next_neighbour=None, next_kb=None, blocking=(), extraction=None)
+                next_neighbour=None, next_kb=None, beyond_probed=True, blocking=(), extraction=None)
     settings = ExtractorSettings()
     plain = service._segment(SimpleNamespace(**base, electrically_short=False,
                                              reflection_bound_pct_of_swing=None), settings)

@@ -142,6 +142,29 @@ RANGE_LEVEL_ASSUMPTION = (
     "material ranges at the 2h level (Task sectmerge): each end's Z0, delay and C_tand change is the ratio "
     "of the varied cut to the nominal cut on the extraction's own 2h mesh (no extrapolation), applied to "
     "the nominal extraction; one solve per distinct cut and end, plus the nominal cut's")
+#: The quick level's ranges (owner ruling 2026-12-07): the same ratios on the 4h mesh
+#: (:data:`RANGE_4H_TOLERANCE_PCT`). How far the quick level's range ends (4h) may lie from the 2h level's, in
+#: % of the nominal Z0 and delay (α_d: of the nominal's): declared at 0.05 %. Measured on 8 synthetic boards
+#: (the masked strip of test_si_variants.py; the microstrip, stripline, neighbour, arcs, layer change, width
+#: step and dense boards with their dielectrics' εr and loss tangent marked cited defaults and a 20 µm top
+#: mask), 1 968 range ends on ranges up to 8.8 %: the 4h ends lay within 0.018 % of the 2h ends (α_d:
+#: identical to 1e-5 %). test_si_sectmerge.py gates two of them.
+RANGE_4H_TOLERANCE_PCT = 0.05
+RANGE_LEVEL_ASSUMPTION_QUICK = (
+    "material ranges at the 4h level (the quick level): each end's Z0, delay and C_tand change is the ratio "
+    "of the varied cut to the nominal cut on the extraction's own 4h mesh (no extrapolation), applied to the "
+    "nominal quick extraction; on the synthetic boards the ends agreed with the 2h level's within "
+    "RANGE_4H_TOLERANCE_PCT of the nominal Z0 and delay")
+
+
+def range_level(settings: ExtractorSettings) -> str:
+    """The coarse level of the ranges' ends: "4h" on the quick level, "2h" otherwise."""
+    return "4h" if settings.quick else "2h"
+
+
+def range_level_assumption(settings: ExtractorSettings) -> str:
+    """The assumption of the ranges' level (:func:`range_level`)."""
+    return RANGE_LEVEL_ASSUMPTION_QUICK if settings.quick else RANGE_LEVEL_ASSUMPTION
 
 
 # ====================================================================== stackup variants (Task 4.2)
@@ -840,6 +863,7 @@ def range_solves(cuts: Sequence[Cut], stackup: SiStackup, settings: ExtractorSet
     distinct = list({c.key: c for c in cuts}.values())
     keys: set = set()
     n = 0
+    level = range_level(settings)
     for d in _defaults(stackup):
         if d.kind in ("rho", "alpha"):
             continue
@@ -848,10 +872,10 @@ def range_solves(cuts: Sequence[Cut], stackup: SiStackup, settings: ExtractorSet
         lo, hi = d.material.typical_range
         for c in used:
             if coarse:
-                keys.add(_extract.cache_key(c, settings, kind="2h"))
+                keys.add(_extract.cache_key(c, settings, kind=level))
             for v in (lo, hi):
                 v_cut = cut_with(c, d.key, v)
-                keys.add(_extract.cache_key(v_cut, settings, kind="2h") if coarse
+                keys.add(_extract.cache_key(v_cut, settings, kind=level) if coarse
                          else _extract.cache_key(v_cut, settings))
     cached = sum(1 for k in keys if cache.get(k) is not None)
     return {"ranged_defaults_count": n, "range_solves_count": len(keys) - cached,
@@ -886,6 +910,7 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
     nominal: Dict[str, Optional[Tuple[float, float, float]]] = {}
     nominal_counts = _counts({}, keys)
     coarse = _extract._SECTMERGE
+    level = range_level(settings)
     own = runner is None and coarse
     if own:
         runner = _extract._Runner(workers, progress=progress)
@@ -893,7 +918,7 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
         if coarse:
             before, solved = dict(cache.stats), {}                 # type: ignore[var-annotated]
             nominal = _extract.coarse_lines([s.cut for _, s in used], settings, cache, runner,  # type: ignore
-                                            solved, stage=f"{d.what}, nominal")
+                                            solved, stage=f"{d.what}, nominal", level=level)
             after = cache.stats
             raw = {k: after[k] - before.get(k, 0) for k in after}
             distinct = {s.cut.key for _, s in used}                                 # type: ignore[union-attr]
@@ -912,7 +937,7 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
                 continue
             before, solved = dict(cache.stats), {}                 # type: ignore[var-annotated]
             got = _extract.coarse_lines(list(varied.values()), settings, cache, runner, solved,
-                                        stage=f"{d.what}, {end} end")
+                                        stage=f"{d.what}, {end} end", level=level)
             after = cache.stats
             raw = {k: after[k] - before.get(k, 0) for k in after}
             distinct = {c.key for c in varied.values()}
@@ -940,9 +965,9 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
             got[end] = (cut, done.get(cut.key))                                # type: ignore[attr-defined]
         if coarse:
             nom = nominal.get(s.cut.key)                                       # type: ignore[union-attr]
-            if nom is None:                     # review M12: the nominal's own 2h solve, not an end's
-                left.append(f"{_seg_label(li, s)}: its nominal cut was not solved at 2h (the range's ends "
-                            "are ratios to it)")
+            if nom is None:                     # review M12: the nominal's own coarse solve, not an end's
+                left.append(f"{_seg_label(li, s)}: its nominal cut was not solved at {level} (the range's "
+                            "ends are ratios to it)")
                 continue
             bad = [end for end, (_, x) in got.items() if x is None]
         else:

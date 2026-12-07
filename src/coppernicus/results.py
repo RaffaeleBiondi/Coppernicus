@@ -910,10 +910,11 @@ class SiSegment:
     leg, layer and width, the line's own Z, delay and per-metre C and L with the neighbours
     present (None: no reference), the extraction's error estimate (a bound only when
     ``estimate_reliable``; ``error_text`` says it in words), the variation along a non-uniform
-    piece, the coupling window used and why it grew, the strongest coupling beyond it, and why
-    it is not within the target whatever the estimate (``blocking``). ``at_subdivision_limit``:
-    a non-uniform piece the engine could split no further while its variation was above its
-    share of the target; ``depth``: how many halvings made it. ``electrically_short``: the
+    piece, the coupling window used and why it grew, the strongest coupling beyond it
+    (``beyond_probed`` False: that coupling was not checked, so a None ``next_neighbour`` is not
+    "nothing there"), and why it is not within the target whatever the estimate (``blocking``).
+    ``at_subdivision_limit``: a non-uniform piece the engine could split no further while its variation
+    was above its share of the target; ``depth``: how many halvings made it. ``electrically_short``: the
     extractor's own flag for a section too short to matter electrically, when it gives one (False
     otherwise; only with an edge time: si solve's driver edge, or si extract's t_r_s), with
     ``reflection_bound_pct_of_swing`` (100 x 2 tau / t_r: its reflection at most that % of the swing
@@ -942,6 +943,7 @@ class SiSegment:
     window_reasons: List[str] = field(default_factory=list)
     next_neighbour: Optional[str] = None
     next_kb: Optional[float] = None
+    beyond_probed: bool = True
     kb: Dict[str, float] = field(default_factory=dict)
     no_reference: bool = False
     weak_reference: bool = False
@@ -1041,7 +1043,8 @@ class SiChannelResult:
     assumptions and warnings, the extraction target, the length of a stretch the subdivision
     limit counts as short (``short_stretch_mm``: ``signal_integrity.SHORT_STRETCH_MM``), the
     channel's line-impedance limits (``z0_min_ohm`` / ``z0_max_ohm``, None: not set), the
-    estimate made before solving, times and counts."""
+    estimate made before solving, times and counts; ``draft``: extracted at the draft level (no verdict:
+    every section and waveform item not judged, ``signal_integrity``; ``target_pct`` None)."""
     name: str
     nets: List[str]
     driver: str
@@ -1053,13 +1056,14 @@ class SiChannelResult:
     issues: List[Dict[str, Any]] = field(default_factory=list)
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
-    target_pct: float = 0.5
+    target_pct: Optional[float] = 0.5
     short_stretch_mm: float = 0.1
     estimate: Dict[str, Any] = field(default_factory=dict)
     timing_s: Dict[str, float] = field(default_factory=dict)
     counts: Dict[str, int] = field(default_factory=dict)
     z0_min_ohm: Optional[float] = None
     z0_max_ohm: Optional[float] = None
+    draft: bool = False
 
 
 @dataclass

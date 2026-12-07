@@ -894,6 +894,15 @@ def _si_mode_line(doc: Mapping[str, Any]) -> str:
     return f"<p class=accuracy>Extraction: {_si_esc(mode['text'])}</p>" if mode.get("text") else ""
 
 
+def _si_page_top(head: str, where: str, doc: Mapping[str, Any]) -> List[str]:
+    """:func:`_page_top` of an SI page; a draft document's disclaimer (owner ruling 2026-12-07) is the first
+    thing in its body, before the header."""
+    top = _page_top(head, where, NOISE_PAGE_CSS)
+    if doc.get("disclaimer"):
+        top.insert(len(top) - 1, f"<p class=fail>{_si_esc(doc['disclaimer'])}</p>")
+    return top
+
+
 def _si_accuracy_line(corner: str, c: Mapping[str, Any]) -> str:
     a, n = c.get("accuracy", {}), _si_num
     within = "within" if a.get("within_target") else "above: reported, never a fail"
@@ -1024,7 +1033,7 @@ def write_si_report(doc: Mapping[str, Any], path, *, project: str = "", board_na
     warns = "".join(f"<li>{e(w)}</li>" for w in doc.get("warnings", []))
     notes = "".join(f"<li>{e(a)}</li>" for a in doc.get("assumptions", []))
     page = "\n".join([
-        *_page_top(head, where, NOISE_PAGE_CSS),
+        *_si_page_top(head, where, doc),
         f"<p class=verdict>Verdict: {e(doc.get('verdict'))}. {e(doc.get('verdict_note', ''))}</p>",
         _si_mode_line(doc),
         f"<h3>Warnings</h3><ul>{warns}</ul>" if warns else "",
@@ -1108,7 +1117,7 @@ def write_si_sweep_report(doc: Mapping[str, Any], path, *, project: str = "", bo
     skipped = "".join(f"<li>{e(x.get('label'))}: {e(x.get('reason'))}</li>"
                       for x in doc.get("skipped_runs", []))
     page = "\n".join([
-        *_page_top(head, where, NOISE_PAGE_CSS),
+        *_si_page_top(head, where, doc),
         f"<p class=verdict>Verdict: {e(doc.get('verdict'))}. {e(doc.get('verdict_note', ''))}</p>",
         _si_mode_line(doc),
         (f"<p class=fail>Cancelled: {e(doc['cancelled'].get('text'))}.</p>" if doc.get("cancelled") else ""),
