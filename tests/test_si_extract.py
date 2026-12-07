@@ -1301,8 +1301,12 @@ def test_the_pool_does_not_store_an_unexpected_skin_failure(tmp_path, monkeypatc
     def fail(*args, **kwargs):
         raise RuntimeError("an invented failure")
 
-    def in_process(self, fn, jobs):
-        return [(fn(*job), None) for job in jobs], True
+    def in_process(self, fn, jobs, on_result=None):
+        out = [(fn(*job), None) for job in jobs]
+        for i, (r, err) in enumerate(out):          # each result handed over as the real pool does
+            if on_result is not None:
+                on_result(i, r, err)
+        return out, True
     monkeypatch.setattr(X, "skin_factor", fail)
     monkeypatch.setattr(X._Runner, "pooled", lambda self, n_jobs: n_jobs > 0)
     monkeypatch.setattr(X._Runner, "map", in_process)

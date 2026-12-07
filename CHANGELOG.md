@@ -77,6 +77,10 @@ results against your own judgement.
   (default 5 %, at most 10), a judgement outside every cache key: above it is a warning, never a
   fail. Near a Z0 limit quick leaves more sections not judged (exit 3); the full level stays the
   default and the reference there. Every document says which mode ran (`extraction_mode`).
+- **Extraction progress:** each batch of solves reports its count, the cached ones and a rough time
+  left (`-v`, the MCP tools), and every solve is cached as soon as it finishes, so a stopped
+  run resumes from what it finished
+  ([signal-integrity.md](docs/signal-integrity.md#commands)).
 - **The IBIS library:** `si ibis import` copies a vendor file into a folder of your own outside
   every project (by default `Coppernicus/IBIS` in your Documents; `si ibis library --set FOLDER`
   or `COPPERNICUS_IBIS_LIBRARY` to change it), and a project names the file by name and sha256,
