@@ -544,10 +544,16 @@ The rest of the pipeline is lighter too (owner ruling 2026-12-07):
   the 0.15 % and the 0.02 %. The project's `merge_tolerance_pct` applies to the full level only.
 - **Non-uniform pieces are split while they vary by more than 1 %** (`QUICK_VARIATION_LIMIT_PCT`,
   a constant: the extraction never depends on `quick_error_pct`).
-- **No coupling probe where d_rel is known.** The window still grows while copper cut by its edge
-  lies within d_rel, but the coupling Kb of copper beyond the final window is not checked there
-  (copper beyond d_rel moves Z by at most 0.02 %). `sections_not_probed` counts these sections and
-  the quick warning says so. A section without d_rel is probed as in the full level.
+- **No coupling probe where d_rel is known** and the section starts at a window at least its
+  layer's default (the window d_rel is measured in, so copper beyond it lies beyond d_rel). The
+  window still grows while copper cut by its edge lies within d_rel, but the coupling Kb of copper
+  beyond the final window is not checked there (copper beyond d_rel moves Z by at most 0.02 %).
+  `sections_not_probed` counts these sections, the quick warning says so, and each such section's
+  `beyond_probed` is false: its `next_neighbour` and `next_kb` of None then mean "not checked", not
+  "nothing there" (`beyond_probed` is also false at a capped or failed window and on every draft
+  section). A section without d_rel, or one whose starting window is narrower than the layer's
+  default (a smaller `si.options.window_mm`, which copper within d_rel could lie wholly beyond), is
+  probed as in the full level.
 - **The material ranges are solved on the 4h mesh** (`nominal_4h` in each range entry). Against the
   2h ranges, on 8 synthetic boards with their dielectrics and a 20 µm mask marked cited defaults
   (1,968 range ends, ranges up to 8.8 %), the 4h ends lay within 0.018 % of the nominal Z0 and
@@ -598,9 +604,9 @@ What the draft level does (owner ruling 2026-12-07; `engine/si/extract.py`, `DRA
   |v_4h − v_8h| / v_8h × 2.41, plus the section's bounds. The estimate is reported, never compared
   with a target.
 - **One fixed window per layer**, the default (the window d_rel is measured in) or `window_mm`: no
-  growth, no coupling probe, no far hold. Copper of another net cut by the window's edge within
-  d_rel is held at 0 V in the cut, as at any window, and is a `draft_window` issue that blocks the
-  section.
+  growth, no coupling probe (`beyond_probed` false), no far hold. Copper of another net cut by the
+  window's edge within d_rel is held at 0 V in the cut, as at any window, and is a `draft_window`
+  issue that blocks the section.
 - **d_rel at 1 %** (`DRAFT_D_REL_THRESHOLD_PCT`) instead of 0.02 %, from the same full-accuracy
   relevance solves (read from the cache when another level ran them), so many more pieces are
   joined.

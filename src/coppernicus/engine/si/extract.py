@@ -1486,7 +1486,11 @@ class LineSegment:
     ``window_reasons``: why it grew (and, at the cap, that it stopped there); ``window_capped``: its window
     stopped at the cap (``max_window_factor``) with spec A9 not confirmed, copper beyond it not checked;
     ``next_neighbour`` / ``next_kb``: the copper beyond the window with the largest near-end coupling into
-    the line (spec A9; None: none within twice the window, or not checked: a capped window);
+    the line (spec A9; None: none within twice the window, or not checked: see ``beyond_probed``);
+    ``beyond_probed``: the coupling of the copper beyond the final window was probed (False: not checked, so
+    ``next_neighbour`` None does not mean nothing is there: a capped or failed window, a quick section that
+    probes nothing (:func:`quick_skips_probes`), a draft section; a joined or merged segment: every section
+    it spans);
     ``blocking``: why it is not within the target whatever the estimate. With an edge time
     (:func:`extract_channel`'s ``t_r_s``): ``reflection_bound_pct_of_swing``, 100 · 2τ/t_r of a
     non-uniform piece (τ its delay: |Γ| ≤ 1 bounds its reflection by this), and
@@ -1530,6 +1534,7 @@ class LineSegment:
     merge_bound_pct: Optional[float] = None
     relevance_bound_pct: Optional[float] = None
     hold_bound_pct: Optional[float] = None
+    beyond_probed: bool = True
 
     @property
     def length_mm(self) -> float:
@@ -1642,7 +1647,7 @@ class ChannelExtraction:
                 "window_capped": s.window_capped, "z_ohm": None if e is None else e.z_line_ohm,
                 "delay_ps_per_mm": None if e is None or e.delay_s_per_m is None else e.delay_s_per_m * 1e9,
                 "error": s.error_text, "within_target": s.within_target,
-                "next_neighbour": s.next_neighbour, "next_kb": s.next_kb,
+                "next_neighbour": s.next_neighbour, "next_kb": s.next_kb, "beyond_probed": s.beyond_probed,
                 "kb": {} if e is None else dict(e.kb), "blocking": list(s.blocking),
                 "electrically_short": s.electrically_short,
                 "reflection_bound_pct_of_swing": s.reflection_bound_pct_of_swing})
@@ -2080,9 +2085,12 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
     final, its doubled window never walked (module docstring: a capped section). With ``d_rel_mm``
     (section merging), copper cut by the window's edge counts only when its net or floating island has
     copper within d_rel of the line (:func:`_near_clipped`). ``probe`` False (the quick level where d_rel is
-    known, owner ruling 2026-12-07): no probe is solved, the window grows for the two geometric reasons only
-    and the copper beyond it is not checked (its effect on the line's Z is within the d_rel bound: the window
-    is at least the default, beyond d_rel; its coupling Kb is not known)."""
+    known and the section starts at a window at least its layer's default, the window d_rel was measured in;
+    owner ruling 2026-12-07): no probe is solved, the window grows for the two geometric reasons only and the
+    copper beyond it is not checked (its effect on the line's Z is within the d_rel bound, since such a
+    window reaches beyond d_rel; its coupling Kb is not known). A narrower starting window (a smaller
+    ``si.options.window_mm``) is probed as at the full level: copper wholly between it and d_rel would
+    otherwise be neither cut by its edge nor checked."""
     w, reasons = w0, []
     cap = settings.max_window_factor * w0 * (1 + 1e-12)
     while True:
@@ -2138,6 +2146,16 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
         w = w2
 
 
+def quick_skips_probes(settings: ExtractorSettings, d_rel_mm: Optional[float], window_mm: float,
+                       default_window_mm: float) -> bool:
+    """Whether a section probes no coupling beyond its window (owner ruling 2026-12-07): on the quick level,
+    with a known d_rel, and a starting window ``window_mm`` at least the layer's ``default_window_mm`` (the
+    window d_rel is measured in, so copper beyond the window lies beyond d_rel). Else it is probed as at the
+    full level."""
+    return (settings.quick and d_rel_mm is not None
+            and window_mm >= default_window_mm * (1.0 - 1e-9))
+
+
 def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Optional[float],
               settings: ExtractorSettings, cache: ExtractionCache, counts: Dict[str, int],
               runner: "_Runner", relevance: Optional[Dict[tuple, Relevance]] = None,
@@ -2167,7 +2185,7 @@ def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Option
         rows.append([s, w0, None, None])
         rel = relevance.get(situation_key(s.cut)) if relevance else None
         d_rel = None if rel is None else rel.d_rel_mm
-        probe = not (settings.quick and d_rel is not None)     # quick with d_rel: no probe (2026-12-07)
+        probe = not quick_skips_probes(settings, d_rel, w0, cutter.layer_window_mm(s.layer_id))
         advance(k, _grow(cutter, s, w0, settings, d_rel, probe=probe), None)
     rounds = 0
     while live:
@@ -3178,6 +3196,8 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
         nxt0 = max(g.beyond_kb.items(), key=lambda kv: kv[1]) if g.beyond_kb else (None, None)
         for p in pieces:
             nxt = nxt0
+            spanned = [grown[kk][2] for kk in p.sections] or [g]
+            probed = all(w.probed and not w.capped and w.failed is None for w in spanned)
             if p.sections:                       # joined or merged: the largest over the sections it spans
                 kbs: Dict[str, float] = {}
                 for kk in p.sections:
@@ -3240,7 +3260,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                 p.merge_spread_pct + rules.noise_pct + rules.relevance_pct,
                 relevance_bound_pct=rules.relevance_pct if p.pruned and p.merge_spread_pct is None else None,
                 hold_bound_pct=HOLD_BOUND_PCT if any(_is_held(c) for c in (p.cut_start, p.cut, p.cut_end))
-                else None))
+                else None, beyond_probed=probed))
     t_end = time.perf_counter()
     after = cache.stats
     counts.update({k: after[k] - before.get(k, 0) for k in after})

@@ -508,7 +508,8 @@ def _segment_doc(seg: SiSegment, ch: SiChannelResult) -> Dict[str, Any]:
         "z_low_ohm": lo, "z_high_ohm": hi,
         "window_mm": seg.window_mm, "default_window_mm": seg.default_window_mm,
         "window_reasons": list(seg.window_reasons), "next_neighbour": seg.next_neighbour,
-        "next_kb": _f(seg.next_kb), "kb": {k: _f(v) for k, v in seg.kb.items()},
+        "next_kb": _f(seg.next_kb), "beyond_probed": seg.beyond_probed,
+        "kb": {k: _f(v) for k, v in seg.kb.items()},
         "no_reference": seg.no_reference, "weak_reference": seg.weak_reference,
         "from_cache": seg.from_cache, "blocking": list(seg.blocking),
         # information, not judged (FX-E: Step F review I1, M10)
@@ -713,17 +714,22 @@ def _num(x: Any, fmt: str = ".4g", scale: float = 1.0, unit: str = "") -> str:
 
 def mode_lines(doc: Dict[str, Any]) -> List[str]:
     """The extraction's mode and target in use (owner ruling 2026-12-05) as one line, or none for a document
-    without them; a draft document's disclaimer first."""
+    without them."""
     mode = doc.get("extraction_mode") or {}
-    first = [str(doc["disclaimer"])] if doc.get("disclaimer") else []
-    return first + ([f"Extraction: {mode['text']}"] if mode.get("text") else [])
+    return [f"Extraction: {mode['text']}"] if mode.get("text") else []
+
+
+def disclaimer_lines(doc: Dict[str, Any]) -> List[str]:
+    """A draft document's disclaimer as the first line of its text report (owner ruling 2026-12-07), or
+    none."""
+    return [str(doc["disclaimer"])] if doc.get("disclaimer") else []
 
 
 def solve_text(doc: Dict[str, Any]) -> List[str]:
     """The ``si solve`` report as lines of text."""
-    lines = ["SI solve: each channel's transient at an accepted time step, its measurements and "
-             "their "
-             "verdicts against the receivers' thresholds and the channel's limits (D8)."] + mode_lines(doc)
+    lines = disclaimer_lines(doc) + [
+        "SI solve: each channel's transient at an accepted time step, its measurements and their verdicts "
+        "against the receivers' thresholds and the channel's limits (D8)."] + mode_lines(doc)
     for ch in doc["channels"]:
         if "error" in ch:
             e = ch["error"]
@@ -986,8 +992,9 @@ def sweep_text(doc: Dict[str, Any]) -> List[str]:
     the receivers' key measurements (or its error), every item that decides the exit with its corner and
     edge, the verdict, the files. The estimate is said before the runs (the CLI prints each part as the
     service says it: Step E review W M2), not again here (as ``si solve``'s text)."""
-    lines = [f"SI sweep (D9) of channel {doc['channel']}: {', '.join(doc['kinds'])}, one kind at a time "
-             "around the nominal.", doc["rule_d"]["text"]] + mode_lines(doc)
+    lines = disclaimer_lines(doc) + [
+        f"SI sweep (D9) of channel {doc['channel']}: {', '.join(doc['kinds'])}, one kind at a time around "
+        "the nominal.", doc["rule_d"]["text"]] + mode_lines(doc)
     if doc.get("cancelled"):
         lines.append(f"Cancelled: {doc['cancelled']['text']}.")
     for x in doc.get("skipped_runs", []):
@@ -1060,8 +1067,9 @@ def _segment_tag(s: Dict[str, Any], limited: bool) -> str:
 
 def si_text(doc: Dict[str, Any]) -> List[str]:
     """The ``si extract`` report as lines of text."""
-    lines = ["SI extraction: the channels' line constants, each section's Z0 against the channel's "
-             "limits, and the accuracy of the extraction."] + mode_lines(doc)
+    lines = disclaimer_lines(doc) + [
+        "SI extraction: the channels' line constants, each section's Z0 against the channel's limits, and "
+        "the accuracy of the extraction."] + mode_lines(doc)
     for ch in doc["channels"]:
         if "error" in ch:
             e = ch["error"]

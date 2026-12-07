@@ -1169,12 +1169,49 @@ def test_the_quick_level_probes_nothing_where_d_rel_is_known(tmp_path):
     assert any(s.next_neighbour for s in full.segments)
     assert quick.counts["sections_not_probed"] >= 1
     assert all(s.next_neighbour is None and s.next_kb is None for s in quick.segments)
+    assert not any(s.beyond_probed for s in quick.segments)
+    assert [s.beyond_probed for s in full.segments] == [not s.window_capped for s in full.segments]
+    assert any(s.beyond_probed for s in full.segments)
     assert [s.window_mm for s in quick.segments] == [s.window_mm for s in full.segments]
     cutter = PathCutter(board, g, path, REFS, syn.si_materials())
     counts = {"probes": 0}
     X._grow_all(cutter, cutter.sections(None).sections, None, X.ExtractorSettings(quick=True),
                 X.ExtractionCache(tmp_path / "n"), counts, X._Runner(1), relevance={})
     assert counts["probes"] > 0                               # no d_rel there: probed as before
+
+
+def _narrow_board():
+    """The synthetic microstrip (d_rel about 2.5 mm, default window 6 mm) with a neighbour track NB at 1.5 mm
+    beside its middle: within d_rel, and wholly beyond a 1 mm window (not cut by its edge)."""
+    g, b = syn.Microstrip, SyntheticBoard("si_narrow", syn.si_stackup())
+    syn._ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    syn._si_plane(b, IN1, (-5.0, -30.0, 45.0, 30.0))
+    b.track("NB", F, 0.15, (g.X0 + 5.0, 1.5), (g.X1 - 5.0, 1.5))
+    return b.snapshot()
+
+
+def test_a_quick_section_narrower_than_its_layer_default_window_is_probed(tmp_path):
+    """Review fix: d_rel is measured in the layer's default window, so the quick level skips the probes only
+    from a starting window at least that wide. With si.options.window_mm narrowed to 1 mm, the neighbour at
+    1.5 mm (within d_rel, wholly beyond the window, not cut by its edge) would be neither cut nor checked: the
+    quick level probes it as the full level does, grows the window as the full level does, and says the
+    coupling beyond was probed; at the default window it probes nothing (beyond_probed False)."""
+    rel = _channel(_narrow_board(), X.ExtractionCache(tmp_path / "r")).relevance
+    d_rel = next(r.d_rel_mm for r in rel if r.d_rel_mm is not None)
+    assert 1.5 < d_rel < 6.0
+    q = X.ExtractorSettings(quick=True)
+    assert not X.quick_skips_probes(q, d_rel, 1.0, 6.0) and X.quick_skips_probes(q, d_rel, 6.0, 6.0)
+    assert not X.quick_skips_probes(X.ExtractorSettings(), d_rel, 6.0, 6.0)
+    assert not X.quick_skips_probes(q, None, 6.0, 6.0)
+    full = _channel(_narrow_board(), X.ExtractionCache(tmp_path / "f"), window_mm=1.0)
+    quick = _channel(_narrow_board(), X.ExtractionCache(tmp_path / "q"), window_mm=1.0, settings=q)
+    assert quick.counts["probes"] > 0 and quick.counts["sections_not_probed"] == 0
+    assert [s.window_mm for s in quick.segments] == [s.window_mm for s in full.segments]
+    assert max(s.window_mm for s in quick.segments) > 1.0          # the probe found NB and the window grew
+    assert all(s.beyond_probed for s in quick.segments)
+    wide = _channel(_narrow_board(), X.ExtractionCache(tmp_path / "w"), settings=q)
+    assert wide.counts["probes"] == 0 and not any(s.beyond_probed for s in wide.segments)
 
 
 def test_the_quick_subdivision_limit_is_a_constant():
@@ -1324,8 +1361,8 @@ def test_the_draft_d_rel_reads_the_full_level_s_relevance_solves(tmp_path):
 def test_draft_in_the_service_judges_nothing_and_carries_the_disclaimer(tmp_path, monkeypatch):
     """Ruling 3 in the service: si_extract(draft=True) flags the document and every section draft, gives
     extraction_mode "draft" (no target), every section not judged ("draft level"), no material ranges, the
-    disclaimer as the ``disclaimer`` key, the first warning, the text report's first line after the title and
-    the CSV's first row; a channel whose Z0 limits fail at the full level is not judged (never exit 1); quick
+    disclaimer as the ``disclaimer`` key, the first warning, the text report's first line and the CSV's first
+    row; a channel whose Z0 limits fail at the full level is not judged (never exit 1); quick
     and draft together are refused."""
     from coppernicus import cli
     from coppernicus.service import ServiceError
@@ -1337,7 +1374,7 @@ def test_draft_in_the_service_judges_nothing_and_carries_the_disclaimer(tmp_path
     assert doc["draft"] is True and "quick" not in doc and doc["disclaimer"] == DRAFT_DISCLAIMER
     assert doc["warnings"][0] == DRAFT_DISCLAIMER
     assert doc["extraction_mode"]["mode"] == "draft" and doc["extraction_mode"]["target_pct"] is None
-    assert si_text(doc)[1] == DRAFT_DISCLAIMER
+    assert si_text(doc)[0] == DRAFT_DISCLAIMER
     segs = [s for c in doc["channels"] for leg in c["legs"] for s in leg["segments"]]
     assert segs and all(s["draft"] is True and s["verdict"] == "not_judged" for s in segs)
     assert all("draft level" in s["verdict_reason"] for s in segs if "verdict_reason" in s)
@@ -1369,8 +1406,9 @@ def test_a_draft_solve_judges_no_waveform_item_and_writes_the_disclaimer_everywh
     assert entries and all(v["verdict"] not in ("pass", "fail") for v in entries if v["limit"] is not None)
     assert all(v["reason"] == DRAFT_REASON for v in entries if v["limit"] is not None)
     assert doc["verdict"] != "fail" and cli._exit_for_si(doc) != 1
-    assert DRAFT_DISCLAIMER in solve_text(doc)[:3]
-    assert DRAFT_DISCLAIMER in write_si_report(doc, tmp_path / "p.html").read_text(encoding="utf-8")
+    assert solve_text(doc)[0] == DRAFT_DISCLAIMER
+    page = write_si_report(doc, tmp_path / "p.html").read_text(encoding="utf-8")
+    assert page.split("<body>", 1)[1].lstrip().startswith(f"<p class=fail>{DRAFT_DISCLAIMER}</p>")
     assert open(write_solve_csv(doc, tmp_path / "v.csv"), encoding="utf-8").readline().strip().strip('"') == \
         f"# {DRAFT_DISCLAIMER}"
     waves = next(iter(doc["channels"]))["waveform_csv"]

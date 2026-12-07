@@ -910,10 +910,11 @@ class SiSegment:
     leg, layer and width, the line's own Z, delay and per-metre C and L with the neighbours
     present (None: no reference), the extraction's error estimate (a bound only when
     ``estimate_reliable``; ``error_text`` says it in words), the variation along a non-uniform
-    piece, the coupling window used and why it grew, the strongest coupling beyond it, and why
-    it is not within the target whatever the estimate (``blocking``). ``at_subdivision_limit``:
-    a non-uniform piece the engine could split no further while its variation was above its
-    share of the target; ``depth``: how many halvings made it. ``electrically_short``: the
+    piece, the coupling window used and why it grew, the strongest coupling beyond it
+    (``beyond_probed`` False: that coupling was not checked, so a None ``next_neighbour`` is not
+    "nothing there"), and why it is not within the target whatever the estimate (``blocking``).
+    ``at_subdivision_limit``: a non-uniform piece the engine could split no further while its variation
+    was above its share of the target; ``depth``: how many halvings made it. ``electrically_short``: the
     extractor's own flag for a section too short to matter electrically, when it gives one (False
     otherwise; only with an edge time: si solve's driver edge, or si extract's t_r_s), with
     ``reflection_bound_pct_of_swing`` (100 x 2 tau / t_r: its reflection at most that % of the swing
@@ -942,6 +943,7 @@ class SiSegment:
     window_reasons: List[str] = field(default_factory=list)
     next_neighbour: Optional[str] = None
     next_kb: Optional[float] = None
+    beyond_probed: bool = True
     kb: Dict[str, float] = field(default_factory=dict)
     no_reference: bool = False
     weak_reference: bool = False

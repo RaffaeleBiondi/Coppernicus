@@ -1074,6 +1074,7 @@ def _segment(s, settings: ExtractorSettings) -> SiSegment:
         at_subdivision_limit=(not s.uniform and s.variation_pct is not None and s.variation_pct > limit),
         window_mm=float(s.window_mm), default_window_mm=float(s.default_window_mm),
         window_reasons=list(s.window_reasons), next_neighbour=s.next_neighbour, next_kb=_f(s.next_kb),
+        beyond_probed=bool(s.beyond_probed),
         kb={} if e is None else {k: float(v) for k, v in e.kb}, no_reference=bool(e and e.no_reference),
         weak_reference=bool(e and e.weak_reference), from_cache=bool(e and e.from_cache),
         blocking=list(s.blocking), electrically_short=bool(s.electrically_short),
@@ -1206,10 +1207,12 @@ def _quick_warning(n_segments: int, settings: ExtractorSettings) -> str:
               f"{QUICK_MERGE_TOL_PCT:g} %, its 4h noise allowance {COARSE_4H_NOISE_PCT:g} %, the bound "
               "added to each merged section's estimate), splits a non-uniform piece while it varies by "
               f"more than {QUICK_VARIATION_LIMIT_PCT:g} %, takes the material ranges on the 4h mesh, and "
-              "probes no coupling beyond the window where the relevance distance d_rel is known (the window "
-              "still grows for copper its edge cuts within d_rel and for reference copper reaching a side "
-              "wall): copper beyond the window moves Z by at most the d_rel threshold "
-              f"{D_REL_THRESHOLD_PCT:g} %, its near-end coupling is not checked")
+              "probes no coupling beyond the window where the relevance distance d_rel is known and the "
+              "section starts at a window at least its layer's default (the window d_rel is measured in; a "
+              "narrower si.options.window_mm is probed as at the full level; the window still grows for "
+              "copper its edge cuts within d_rel and for reference copper reaching a side wall): copper "
+              f"beyond the window moves Z by at most the d_rel threshold {D_REL_THRESHOLD_PCT:g} %, its "
+              "near-end coupling is not checked (beyond_probed false on such sections)")
     return (f"{QUICK_TEXT}: every one of the channel's {n_segments} sections (each flagged quick in the "
             f"document), each within the quick target {t:g} % ({which}, si.options.quick_error_pct: half the "
             "usual ±10 % fabrication tolerance, for exploring and comparing variants) when its own estimate "
