@@ -1,0 +1,57 @@
+# Files of ours that tools/privacy_check.py's file classes (binary, board, IBIS, large) would flag,
+# by path and the sha256 of their content: repository images, example sessions and boards, test
+# boards, synthetic IBIS models. Read from the commit being checked (never the working copy).
+# Format: SHA256  PATH (as sha256sum prints it). A file whose content changes no longer matches
+# and is flagged again: add its new version only after looking at it.
+# Generated 2026-12-03 from the files at the head of the SI branch with privacy_check.file_classes.
+3adca069fc7502f93c9a0130935b31b1ea4af28a1b353243d4fa227806009e8b  Logo/Copper Circuit Orbit Logo NEW.png
+1a16747b4217a75b8618ee1519c9de3d2376a71cbba372b650a99c111c5cebfd  Logo/Copper Circuit Orbit Logo.png
+4eaad0f31450b1001d071abac4525298999bea66f33b14cffec26ba4678416e6  docs/images/ac-1-window.png
+814bcd4d32265dec249115ce60879966b5dcf2bd6011b7e8d7a47ef929a1e4fc  docs/images/ac-impedance.png
+bca5a7e68106cf972db8a5b58d1c68dedfb1b39f630e58dda3a672292f736a53  docs/images/fields-1-window.png
+e1f28c7229dbb7d5edc3d73367c3ebc0377ea4a93256e52bfd8d0e8da20bb23d  docs/images/fields-2-panel.png
+e5980efe26c150fae7c97774976c5759e02791e1e04523a532507f3e9e54ef92  docs/images/guide-1-pick.png
+35abcb06d64b754e5a853ffb01be61084de16257698a2ea5657f4f8a631da738  docs/images/guide-2-setup.png
+a48fa07f7a22a387d6e8b08cf223b422ff6196042733ba4785e1a28f2d76d564  docs/images/guide-3-drop.png
+7f4c0c2f7ffc1419fce3610a849b9a1b9973dff3415993d80ebf33fc671c2360  docs/images/guide-4-current.png
+9b4a9fdee2f4efe289bde722eb801fe21a247452caf228c0ee3e20bd488ac43b  docs/images/guide-5-problems.png
+63059422e910fc372c31633e9e6e1b27c5f6a70d5654a22d88a3cb0aec885f90  docs/images/guide-6-measure.png
+8ed474091538077eb6628a6a6991e41b19d02250fb6806def47b52e591ac6b5b  docs/images/map-demo-current.png
+815a45b72b11951dbb7d949a849d7d317e989fb89e9757f16d856e6234347ab0  docs/images/noise-1-window.png
+2026531662d595bbc28e0a17440e83ed0c1cd6437eb40734495215b5bde4f5ac  docs/images/noise-waveforms.png
+5cb80dd9eba528d28bbe3e7b347e9fcf57c1fd940e29ae9ad62f4cd88e4b58d7  docs/images/report-ac.png
+0fdd0803c8779173c8f5f60876ec804327a58479cc569a0d7848ed58e3d697ca  docs/images/report-demo.png
+ce5a410516f6b9c40ec223285f88360106809450d2c7e2e733e3b7f2fd226397  docs/images/report-noise.png
+de9381bb306fd2864e926a2df88849c3df1b2aaa29f8636d217cf041b3e855eb  docs/images/report-thermal.png
+635c05142d4877f608586bee1f4a4f0ffadbfcccee0365a21b1c3122a8ad8fb6  docs/images/report-tolerance.png
+346b2d6c5ae9cad778e1b2b1d12b175853027eb320e3533e101a127555bf12bf  docs/images/report-tree.png
+174de04b440a5f5c67915bcfdb4ede7e6c011f7c645123cf8bfd61586700e39b  docs/images/results-attention.png
+13120355d200499028b28ef2060007660dcbfe5fd20b99dbe954e6c5b232d592  docs/images/revisions-delta.png
+9c9863b168c487312366e5a012ff81c6d25becfc76a69e81aa5ef8a806c9c447  docs/images/thermal-1-window.png
+155708f1dba7c9f01f85a3fec00ed110e07ae1f67f707db89c267fe70b25a589  docs/images/thermal-map.png
+58c62d9aaac9fa74e49a761565be69c16aad36596b913835b73e4c01360a015c  docs/images/tolerance-1-window.png
+31e5b412d32bd3f3e28a59dabd7ab5741d9b053bc3b1844469815cab7ebc4862  docs/images/tree-1-ground.png
+70b9ea26e4e93e6370d84e288e378d5297c9bba4f16e119adf3a9985f7306183  docs/images/tree-2-tables.png
+f115a74673a0ad966f559f254f3a698e51827679c2e035ed4709b9dceca6e092  docs/images/tree-3-regulator.png
+c7250888865adfadb09ba451c3aedea78aba6224cbfb20e4cfc92ddeae9c5c8f  docs/images/whatif-1-copper.png
+cc1347b405b0cb7ffad0f21e2eaba02835b17c18bf360390debc225eafd6197a  docs/images/whatif-2-compare.png
+281bed694464b2eef1f499e667aed74f85bc60089f0c346ca302b81f61dbe13b  docs/images/whatif-3-delta.png
+a2fb51ea18fb7ff4afeb54c4d2d57b2d3b47924ad580e8e848974705cc9b6eab  examples/demo/demo.kipi.json.gz
+469bf0b19e1d82a1a3f8194bdc42fb124eea41a8d1c3ecee63644dbd0c3888fd  examples/fields/fields.kicad_pcb
+10c4fbcda29fa8483da91f686e4681e036d548d6debbc44a9185ebc3bb5fa988  examples/noise/noise.kipi.json.gz
+73597e664222892bb57e05b8a100bf2541aef9d48f356100685d57e6fd99a877  examples/pdn/pdn.kipi.json.gz
+0505cb779e3a08167fa7a58092291032e16d3555e5aecbed21bf68868409c031  examples/power_chain/power_chain.kipi.json.gz
+9b10163ec17f0e0b47d74250e12e32ee768a1b97bc1dcbbe49cd6da817e31f45  examples/si/si.kicad_pcb
+86e6351ef83805eff8996cb1b400a037ca2b49a51ca94a5e41466717b759a293  examples/si/si.kicad_pcb
+25da7f92cd8cda4f6160e6940e09fb8c0ac6f4221856ce8273e1a56dc39591b2  examples/tolerance/tolerance.kipi.json.gz
+f0200e0b1511d957fa35b9458eb90fda9de91e173f1ec4d9e3da172fa6213470  src/coppernicus/app/resources/check.png
+2b88d2a7791e54cc10008ea3bebdc03cc13599b42973ef62d5b4a385595b801d  src/coppernicus/app/resources/icon.png
+050e8ab2f65dacf6804cbf3cc59ea9fc17ef3a7f4ff5ffce77c2f46d49c69812  tests/boards/kipi_features.kicad_pcb
+57e386b31917db8ce4c83842b7ee20c9c8336673f0b58f16dd0a9acf95380132  tests/boards/kipi_features.kicad_pro
+0e66f1289cf46dae19fe49f015bc5c9b32415d3b254ec96eee9ee85d227bd26b  tests/boards/kipi_features_v9.kicad_pcb
+1a2ffdfbbcb4f703ffc2f20f9261a54f4341c855d4e107ac8bc6f6eb167e6860  tests/boards/kipi_features_v9.kicad_pro
+4c34dc1f64e9cc21f530ca01837fa35c1665a431293b2497e674895ea421cfd7  tests/data/ibis/synthetic_io33.ibs
+fc3f09a97cb31b8777738f272cf436ff90c19407a8e08cbee0805616556fe144  tests/data/ibis/synthetic_io33.pkg
+4c34dc1f64e9cc21f530ca01837fa35c1665a431293b2497e674895ea421cfd7  examples/si/synthetic_io33.ibs
+fc3f09a97cb31b8777738f272cf436ff90c19407a8e08cbee0805616556fe144  examples/si/synthetic_io33.pkg
+8a3376ce2830a81ad4fe40b7e52b8bdf1309bcb159b0dbac1a5bcaf27d01f609  tests/boards/kipi_features.epro2

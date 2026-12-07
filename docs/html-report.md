@@ -28,6 +28,8 @@ so you can send it to someone who does not have Coppernicus, or attach it to a d
   ([below](#the-noise-page)).
 - **Tolerance stack-up:** `coppernicus tolerance PROJECT --html` writes its own page
   ([below](#the-tolerance-page)).
+- **Signal integrity:** `coppernicus si solve PROJECT --html` and `coppernicus si sweep PROJECT
+  --html` write their own pages ([below](#the-signal-integrity-pages)).
 - **CI:** the GitHub Action attaches the report to every run, in the `coppernicus-results`
   artifact (see [CI](ci.md)).
 - **Agents:** the MCP tool `report` writes one page for the results of a session (see
@@ -190,7 +192,28 @@ solve's estimate. In CI, the Action's `tolerance` input writes it with the other
   <img src="images/report-tolerance.png" alt="The tolerance page of tolerance-tight: verdict fail, U2's four parts (DC drop 27.05 / 0 mV from the power tree, accuracy 18 / 18 mV, ripple 7.822 / 10.53 mV from the noise of U1, transient 30 / 30 mV entered), KiPI's estimate shown, never judged, and the checks: DC and AC pass, the total 82.88 / 58.53 mV against 54 / 54 mV fails" width="760">
 </p>
 
+## The signal integrity pages
+
+`coppernicus si solve PROJECT --html [PATH]` writes one page of the
+[signal integrity](signal-integrity.md) solve (default `<out>/<project>_si_report.html`): the
+run's verdict, the extraction's mode and target (full, or [quick](signal-integrity.md#the-quick-level)
+with its own target), and for each channel its verdict (Z0 and waveforms), the waveforms plot of every
+probe, the Z0 profile with the sections that decide the Z0 verdict, each corner's step and its
+accuracy, the measurements per probe and edge, the delays pad to pad, every verdict with its
+source, the estimate of the loss the transient leaves out, the assumptions and the warnings.
+
+`coppernicus si sweep PROJECT --html [PATH]` writes the sweep's page (default
+`<out>/<project>_<channel>_si_sweep_report.html`): the verdict and the items that decide it (each
+with its run, corner and edge), the extraction's mode and target, the estimate (the extractions, then the transients expected and
+worst case), the runs not run and why, a table comparing the runs, one overlay plot per kind swept,
+each run's own results, and how the accepted time step was reused across the runs (rule D).
+
+The plots are embedded in the file, which holds everything as the other pages do. The desktop
+app has no SI pages before 0.6.x, and the MCP SI tools write the PNG and CSV files but no page.
+
 ## Documentation
+
+- [Signal integrity](signal-integrity.md): single lines, their Z0, waveforms and verdicts.
 
 - [Power tree](power-tree.md): regulators, ground return, groups and verdicts.
 - [Board temperature](thermal.md): the electro-thermal solve of the power tree.
@@ -199,6 +222,6 @@ solve's estimate. In CI, the Action's `tolerance` input writes it with the other
 - [Tolerance stack-up](tolerance.md): each load's DC drop, accuracy, ripple and transient, against your tolerances.
 - [KiCad footprint fields](kicad-fields.md): the power data on the parts, in KiCad.
 - [What-if and compare](what-if-and-compare.md): copper thickness, Pin baseline, revisions.
-- [HTML report](html-report.md): the offline pages of a solve, the power tree, the impedance, the noise and the tolerance stack-up.
+- [HTML report](html-report.md): the offline pages of a solve, the power tree, the impedance, the noise, the tolerance stack-up and signal integrity.
 - [CI](ci.md): the GitHub Action for KiCad repositories.
 - [Agents](agents.md): the MCP server and the `--json` command line for AI agents.

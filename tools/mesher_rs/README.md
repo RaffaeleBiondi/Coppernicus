@@ -23,7 +23,9 @@ Triangle and its result says so in a warning; one that names `rust` stops with
   - holes, pad outlines, interior points;
   - collinear points, duplicates and near-duplicates;
   - the 0.01 mm stub, the 4° spike, the slit, wedges;
-  - determinism, the cap, the size field.
+  - determinism, the cap, the size field;
+  - a segment across a dense fan, recovered without cubic work (the SI cross-sections' shape).
+- `src/mesh.rs` unit tests: the bounded walks end a corrupted ring with a fault or an error.
 - The Python side is the "rust" backend of the engine's mesher seam,
   `src/coppernicus/engine/meshing/rust_backend.py` (`RustBackend`). The seam's pipeline keeps
   KiPI's pre-processing and fallbacks for every backend.
@@ -37,8 +39,8 @@ Triangle and its result says so in a warning; one that names `rust` stops with
 
 ## Build and develop
 
-Coppernicus depends on coppermesh from PyPI (`pyproject.toml`: `coppermesh>=0.1,<0.2`, not on
-Intel macOS, which has no wheel; `uv.lock` pins 0.1.0 with its wheels). A plain `uv sync`,
+Coppernicus depends on coppermesh from PyPI (`pyproject.toml`: `coppermesh>=0.1.1,<0.2`, not on
+Intel macOS, which has no wheel; `uv.lock` pins 0.1.1 with its wheels). A plain `uv sync`,
 `uv tool install git+...` and the GitHub Action install the prebuilt wheel and need no Rust. It is
 one abi3 extension (CPython ≥ 3.12, so 3.12 and 3.13).
 
@@ -57,7 +59,7 @@ then keep uv from putting the wheel back. With Rust (installed per user: add `~/
 
 Pass `--no-sync` to every `uv run` (or `export UV_NO_SYNC=1`) while the source build is
 installed: `uv.lock` names PyPI's wheel, and a plain `uv run` or `uv sync` reinstalls it over the
-source build without a word (both are coppermesh 0.1.0; only `check_source.py` tells them apart).
+source build without a word (both carry the same version number; only `check_source.py` tells them apart).
 After a change here, run `uv pip install ./tools/mesher_rs` again: uv rebuilds it when a Rust
 source, `Cargo.toml` or `Cargo.lock` changed (the crate's `cache-keys`). A plain `uv sync` goes
 back to the wheel.
@@ -140,7 +142,7 @@ Use from Python:
 
 ## Publishing coppermesh
 
-coppermesh 0.1.0 is published to PyPI as its own package by `.github/workflows/wheels.yml`, with
+coppermesh is published to PyPI as its own package (0.1.0 since 2026-11; 0.1.1 fixes the segment recovery's cubic cost) by `.github/workflows/wheels.yml`, with
 PyPI's Trusted Publishing (OpenID Connect from GitHub Actions: no API token is stored anywhere).
 What reaches PyPI is what `README.pypi.md` and the `[project]` table of `pyproject.toml`
 describe. When the workflow runs:
@@ -184,19 +186,19 @@ The owner's steps, once this workflow is on `main`:
    to you, only at the first upload. Until then anyone can register `coppermesh` (it was free on
    both indexes on 2026-11-27), so do steps 4 and 6 soon after these.
 4. **Publish to TestPyPI.** Run the workflow on `main` with `publish=testpypi`. Pushing the tag
-   `coppermesh-v0.1.0` does the same.
+   `coppermesh-v<version>` (e.g. `coppermesh-v0.1.1`) does the same.
 5. **Check the TestPyPI release.** Install it in a fresh venv. numpy is taken from PyPI,
    because TestPyPI holds only what people uploaded there for testing:
 
        python3.12 -m venv /tmp/cm && /tmp/cm/bin/pip install -i https://test.pypi.org/simple/ \
-           --extra-index-url https://pypi.org/simple/ coppermesh==0.1.0
+           --extra-index-url https://pypi.org/simple/ coppermesh==0.1.1
        /tmp/cm/bin/python -I tools/mesher_rs/check_digest.py      # from a checkout: the recorded mesh
 
    Also look at the project page, https://test.pypi.org/project/coppermesh/: the readme, the
    licence, the links, three wheels and the sdist.
 6. **Publish to PyPI.** Run the workflow on `main` with `publish=pypi`, then approve the
    `publish to PyPI` job when GitHub asks for the review. Afterwards, check that
-   `pip install coppermesh==0.1.0` works in a fresh venv.
+   `pip install coppermesh==<version>` works in a fresh venv.
 
 Coppernicus depends on the PyPI package since 0.1.0 is there (see "Build and develop").
 

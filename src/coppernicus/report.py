@@ -852,6 +852,298 @@ def write_noise_report(doc: Mapping[str, Any], path, *, project: str = "", board
     return out
 
 
+SI_MEASURE_KEYS = (  # (measurement key, column, scale, unit) of the si solve table, per probe and edge
+    ("v_max_v", "highest", 1.0, "V"), ("v_min_v", "lowest", 1.0, "V"),
+    ("overshoot_v", "overshoot", 1.0, "V"), ("undershoot_v", "undershoot", 1.0, "V"),
+    ("rise_time_s", "rise", 1e12, "ps"), ("fall_time_s", "fall", 1e12, "ps"),
+    ("t_50_s", "50 % at", 1e9, "ns"), ("settling_time_s", "settling", 1e12, "ps"),
+    ("ringback_margin_v", "ringback margin", 1.0, "V"),
+    ("noise_margin_high_v", "noise margin high", 1.0, "V"),
+    ("noise_margin_low_v", "noise margin low", 1.0, "V"),
+)
+
+
+def _si_esc(x) -> str:
+    return html.escape(str(x if x is not None else "–"))
+
+
+def _si_num(x, fmt: str = ".4g", scale: float = 1.0) -> str:
+    return "–" if x is None else format(x * scale, fmt)
+
+
+def _si_figure(png: str, caption: str, name: str) -> str:
+    """A PNG the solve wrote, inside the page (a data URI), or nothing when it is missing."""
+    p = Path(png or "")
+    if not p.is_file():
+        return ""
+    data = base64.b64encode(p.read_bytes()).decode("ascii")
+    return (f'<figure><img class="plot" src="data:image/png;base64,{data}" alt="{_si_esc(caption)} of '
+            f'{_si_esc(name)}"><figcaption>{_si_esc(caption)}</figcaption></figure>')
+
+
+def _si_table(head: str, columns: Sequence[str], rows: Sequence[str], note: str = "") -> str:
+    ths = "".join(f"<th{' class=num' if c.endswith(')') else ''}>{_si_esc(c)}</th>" for c in columns)
+    return (f"<h3>{_si_esc(head)}</h3>" + (f"<p class=muted>{_si_esc(note)}</p>" if note else "")
+            + f"<div class=scroll><table><thead><tr>{ths}</tr></thead><tbody>{''.join(rows)}"
+            "</tbody></table></div>")
+
+
+def _si_mode_line(doc: Mapping[str, Any]) -> str:
+    """The extraction's mode and target in use (owner ruling 2026-12-05), or "" for a document without."""
+    mode = doc.get("extraction_mode") or {}
+    return f"<p class=accuracy>Extraction: {_si_esc(mode['text'])}</p>" if mode.get("text") else ""
+
+
+def _si_page_top(head: str, where: str, doc: Mapping[str, Any]) -> List[str]:
+    """:func:`_page_top` of an SI page; a super quick document's disclaimer (owner ruling 2026-12-07) is the
+    first thing in its body, before the header."""
+    top = _page_top(head, where, NOISE_PAGE_CSS)
+    if doc.get("disclaimer"):
+        top.insert(len(top) - 1, f"<p class=fail>{_si_esc(doc['disclaimer'])}</p>")
+    return top
+
+
+def _si_accuracy_line(corner: str, c: Mapping[str, Any]) -> str:
+    a, n = c.get("accuracy", {}), _si_num
+    within = "within" if a.get("within_target") else "above: reported, never a fail"
+    return (f"<p class=accuracy>Accuracy ({_si_esc(corner)}): time step "
+            f"{n(c.get('step_s'), '.4g', 1e12)} ps; timestep error "
+            f"{n(a.get('timestep_err_v'), '.3g', 1e3)} mV = "
+            f"{n(a.get('timestep_err_pct_of_swing'), '.3g')} % of the swing (target "
+            f"{n(a.get('target_pct_of_swing'), 'g')} %, {within}); extraction error "
+            f"{n(a.get('extraction_err_pct'), '.3g')} %</p>")
+
+
+def _si_measure_rows(corner: str, c: Mapping[str, Any]) -> List[str]:
+    rows = []
+    for pin, probe in c.get("probes", {}).items():
+        for k, m in enumerate(probe.get("edges", [])):
+            cells = "".join(f"<td class=num>{_si_esc(_si_num(m.get(key), '.4g', scale))}</td>"
+                            for key, _, scale, _ in SI_MEASURE_KEYS)
+            direction = (m.get("edge") or {}).get("direction")
+            rows.append(f'<tr data-measure="{_si_esc(corner)}:{_si_esc(pin)}:{k}"><td>{_si_esc(pin)}</td>'
+                        f"<td>{_si_esc(probe.get('role'))}</td><td>{k} ({_si_esc(direction)})</td>"
+                        f"<td>{'yes' if m.get('arrived', True) else 'no'}</td>"
+                        f"<td>{'yes' if m.get('settled') else 'no'}</td>{cells}</tr>")
+    return rows
+
+
+def _si_delay_rows(c: Mapping[str, Any]) -> List[str]:
+    def ps(x) -> str:
+        return f"<td class=num>{_si_esc(_si_num(x, '.4g', 1e12))}</td>"
+    return [f"<tr><td>{_si_esc(d.get('receiver'))}</td><td>{_si_esc(d.get('edge_index'))}</td>"
+            f"{ps(d.get('delay_50_s'))}{ps(d.get('delay_threshold_first_s'))}"
+            f"{ps(d.get('delay_threshold_last_s'))}</tr>" for d in c.get("delays", [])]
+
+
+def _si_verdict_rows(c: Mapping[str, Any]) -> List[str]:
+    from coppernicus.signal_integrity import ranked_key, ranked_keys
+    rows = []
+    skip = ranked_keys(dict(c))
+    for v in c.get("verdicts", []):
+        if ranked_key(v) in skip:
+            continue                                     # merely ranked: the measurement table holds it
+        verdict = str(v.get("verdict")).upper().replace("_", " ")
+        src = (v.get("source") or {}).get("text", "")
+        e = _si_esc
+        rows.append(f'<tr data-item="{e(v.get("item"))}" data-edge="{e(v.get("edge_index"))}" '
+                    f'data-probe="{e(v.get("probe"))}"><td>{e(v.get("probe"))}</td>'
+                    f"<td>{e(v.get('edge_index'))}</td><td>{e(v.get('item'))}</td>"
+                    f"<td class=num>{e(_si_num(v.get('value')))}</td>"
+                    f"<td class=num>{e(_si_num(v.get('limit')))}</td>"
+                    f"<td{' class=fail' if verdict == 'FAIL' else ''}>{e(verdict)}</td>"
+                    f"<td>{e(src)}</td><td>{e(v.get('reason') or '')}</td></tr>")
+    return rows
+
+
+def _si_z0_rows(ch: Mapping[str, Any]) -> List[str]:
+    """The Z0 sections that decide the channel's verdict (failed or not judged; Step D review S I1)."""
+    from coppernicus.signal_integrity import z0_entries
+    e, rows = _si_esc, []
+    for x in z0_entries(dict(ch)):
+        verdict = str(x.get("verdict")).upper().replace("_", " ")
+        rows.append(f'<tr data-check="z0" data-item="{e(x.get("item"))}"><td>{e(x.get("item"))}</td>'
+                    f"<td class=num>{e(_si_num(x.get('z_ohm')))}</td>"
+                    f"<td class=num>{e(_si_num(x.get('limit_ohm')))}</td>"
+                    f"<td{' class=fail' if verdict == 'FAIL' else ''}>{e(verdict)}</td>"
+                    f"<td>{e((x.get('source') or {}).get('text', ''))}</td>"
+                    f"<td>{e(x.get('reason') or '')}</td></tr>")
+    return rows
+
+
+def _si_channel_html(ch: Mapping[str, Any]) -> List[str]:
+    e, n, name = _si_esc, _si_num, ch.get("name")
+    if "error" in ch:
+        err = ch["error"]
+        what = "Not judged" if ch.get("verdict") == "not_judged" else "Error"   # Task 3.3: a model not there
+        return [f"<section><h2>Channel {e(name)}: not solved</h2>",
+                f"<p class=verdict>{what} ({e(err.get('code'))}): {e(err.get('message'))}</p>",
+                f"<p class=muted>{e(err.get('hint'))}</p></section>"]
+    st = ch.get("stimulus", {})
+    out = [f"<section><h2>Channel {e(name)} <span class=muted>({e(st.get('kind'))} stimulus, t_r "
+           f"{n(st.get('t_r_s'), '.4g', 1e12)} ps, window {n(st.get('window_stop_s'), '.4g', 1e9)} ns)"
+           "</span></h2>",
+           f"<p class=verdict>Verdict: {e(ch.get('verdict'))} (Z0 {e(ch.get('z0_verdict'))}, waveforms "
+           f"{e(ch.get('waveform_verdict'))}). {e(ch.get('verdict_note'))}</p>",
+           _si_figure(ch.get("waveform_png"), "Waveforms per probe (corners overlaid, thresholds dashed)",
+                      name),
+           _si_figure(ch.get("z0_png"), "Z0 profile along each route (si extract's)", name)]
+    z0_rows = _si_z0_rows(ch)
+    if z0_rows:
+        out.append(_si_table("Z0 sections that decide the verdict", ["Section", "Z0 (Ω)", "Limit (Ω)",
+                                                                      "Verdict", "Source", "Reason"],
+                             z0_rows, note="Each section failed or not judged against the channel's Z0 "
+                                           "limits (si extract's rule); the passing ones are in the Z0 "
+                                           "profile."))
+    measure_cols = ["Probe", "Role", "Edge", "Arrived", "Settled",
+                    *[f"{label} ({unit})" for _, label, _, unit in SI_MEASURE_KEYS]]
+    for corner, c in ch.get("corners", {}).items():
+        out += [_si_accuracy_line(corner, c),
+                _si_table(f"Measurements ({corner})", measure_cols, _si_measure_rows(corner, c)),
+                _si_table("Delays, pad to pad", ["Receiver", "Edge", "50 % (ps)",
+                                                 "to the threshold, first (ps)", "last (ps)"],
+                          _si_delay_rows(c)),
+                _si_table(f"Verdicts ({corner})", ["Probe", "Edge", "Item", "Value (–)", "Limit (–)",
+                                                   "Verdict", "Source", "Reason"], _si_verdict_rows(c),
+                          note="Every item judged, or not judged for a stated reason (no thresholds, not "
+                               "arrived, ...); the items nothing judges (no limit) are ranked in the "
+                               "measurements. The unit is in each item's name.")]
+    loss = ch.get("loss") or {}
+    if loss.get("estimated"):
+        warn = ": WARNING" if loss.get("warn") else ""
+        out.append(f"<p>Unmodelled loss at {e(n(loss.get('f_k_hz'), '.3g', 1e-9))} GHz: "
+                   f"{e(n(loss.get('lost_pct'), '.3g'))} % of the edge (up to "
+                   f"{e(n(loss.get('lost_upper_pct'), '.3g'))} %; accuracy warning above "
+                   f"{e(n(loss.get('threshold_pct'), 'g'))} %{warn}).</p>")
+    return out + ["</section>"]
+
+
+def write_si_report(doc: Mapping[str, Any], path, *, project: str = "", board_name: str = "",
+                    title: str = "") -> Path:
+    """One offline HTML page of an ``si solve`` document (Task 2.6): the run's verdict, and per
+    channel its waveform plot (every probe, corners overlaid, the thresholds drawn) and its Z0 profile
+    (the PNGs the solve wrote, kept inside the page), the accuracy line of each corner, the
+    measurements per probe and edge, the delays, every verdict with its limit and source, the
+    unmodelled loss, the assumptions and the warnings. No Qt, no link out of the page."""
+    e = _si_esc
+    parts = [x for ch in doc.get("channels", []) for x in _si_channel_html(ch)]
+    head = title or f"Coppernicus signal integrity: {project or board_name}"
+    where = " · ".join(x for x in (f"Project {project}" if project else "",
+                                   f"board {board_name}" if board_name else "") if x)
+    warns = "".join(f"<li>{e(w)}</li>" for w in doc.get("warnings", []))
+    notes = "".join(f"<li>{e(a)}</li>" for a in doc.get("assumptions", []))
+    page = "\n".join([
+        *_si_page_top(head, where, doc),
+        f"<p class=verdict>Verdict: {e(doc.get('verdict'))}. {e(doc.get('verdict_note', ''))}</p>",
+        _si_mode_line(doc),
+        f"<h3>Warnings</h3><ul>{warns}</ul>" if warns else "",
+        *parts,
+        f"<details open><summary>Assumptions</summary><ul>{notes}</ul></details>",
+        f"<p class=muted>Generated by Coppernicus {e(__version__)}. Board files were only read. This page "
+        "works offline: everything it shows is inside this file. Verdicts only against manufacturer data, a "
+        "JESD8 preset the user chose, or the user's thresholds and limits (D8).</p>", "</body></html>", ""])
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(page, encoding="utf-8")
+    return out
+
+
+#: The sweep's comparison table: (key of the comparison row, column, scale, unit), per run and receiver edge.
+SI_SWEEP_KEYS = (("delay_50_s", "delay 50 %", 1e12, "ps"), ("overshoot_v", "overshoot", 1.0, "V"),
+                 ("undershoot_v", "undershoot", 1.0, "V"), ("rise_time_s", "rise", 1e12, "ps"),
+                 ("fall_time_s", "fall", 1e12, "ps"), ("settling_time_s", "settling", 1e12, "ps"),
+                 ("ringback_margin_v", "ringback margin", 1.0, "V"),
+                 ("timestep_err_pct_of_swing", "timestep error", 1.0, "% of swing"))
+
+
+def write_si_sweep_report(doc: Mapping[str, Any], path, *, project: str = "", board_name: str = "",
+                          title: str = "") -> Path:
+    """One offline HTML page of an ``si sweep`` document (Task 3.6, D9): the sweep's verdict, its estimate
+    and rule D's statement, every error, failed and not judged item with its run (Step D review S I1: every
+    item that decides the exit), the comparison table (per run and receiver edge: the delay, levels, rise
+    and fall, settling, ringback, the accuracy and the run's verdict), the overlays (one per kind: the
+    nominal and that kind's runs), then each run's own section as ``si solve``'s page shows a channel, the
+    assumptions and the warnings. No Qt, no link out of the page."""
+    e, n = _si_esc, _si_num
+    head = title or f"Coppernicus SI sweep: {doc.get('channel')} ({project or board_name})"
+    where = " · ".join(x for x in (f"Project {project}" if project else "",
+                                   f"board {board_name}" if board_name else "",
+                                   f"channel {doc.get('channel')}") if x)
+    deciding = []
+    for x in doc.get("errors", []):
+        deciding.append(f"<tr><td>{e(x.get('run'))}</td><td>run</td><td>{e(x.get('code'))}</td>"
+                        f"<td class=fail>ERROR</td><td>{e(x.get('message'))}</td></tr>")
+    from coppernicus.signal_integrity import sweep_where
+    for tag, items in (("FAIL", doc.get("failed", [])), ("NOT JUDGED", doc.get("not_judged", []))):
+        for x in items:
+            item = " ".join(str(v) for v in (x.get("probe"), x.get("item")) if v)
+            where = sweep_where(x)                         # corner, edge (Step E review W M3)
+            item = f"{item} ({where})" if where else item
+            deciding.append(f"<tr><td>{e(x.get('run'))}</td><td>{e(x.get('check'))}</td><td>{e(item)}</td>"
+                            f"<td{' class=fail' if tag == 'FAIL' else ''}>{tag}</td>"
+                            f"<td>{e(x.get('reason') or '')}</td></tr>")
+    rows = []
+    for r in doc.get("comparison", []):
+        if r.get("role") != "receiver":
+            continue
+        cells = "".join(f"<td class=num>{e(n(r.get(key), '.4g', scale))}</td>"
+                        for key, _, scale, _ in SI_SWEEP_KEYS)
+        verdict = str(r.get("verdict")).upper().replace("_", " ")
+        rows.append(f'<tr data-run="{e(r.get("run"))}"><td>{e(r.get("run"))}</td>'
+                    f"<td>{e(r.get('corner'))}</td><td>{e(r.get('probe'))}</td>"
+                    f"<td>{e(r.get('edge_index'))} ({e(r.get('direction'))})</td>"
+                    f"{cells}<td{' class=fail' if verdict == 'FAIL' else ''}>{e(verdict)}</td></tr>")
+    columns = ["Run", "Corner", "Receiver", "Edge",
+               *[f"{label} ({unit})" for _, label, _, unit in SI_SWEEP_KEYS], "Run verdict"]
+    overlays = (doc.get("files", {}).get("overlay_png") or {}).items()
+    figures = [_si_figure(png, f"Overlay of the {kind} sweep (the nominal and each run, per probe)",
+                          doc.get("channel")) for kind, png in overlays]
+    runs = []
+    for r in doc.get("runs", []):
+        changes = "".join(f"<li>{e(c)}</li>" for c in r.get("changes", []))
+        counts = r.get("counts", {})
+        inner = (_si_channel_html(r["channel"]) if "channel" in r
+                 else _si_channel_html({"name": r.get("label"), "error": r.get("error", {})}))
+        cuts = (f"the nominal's extraction reused ({e(counts.get('reused_cuts', 0))} cut(s), none looked up)"
+                if r.get("extraction_from") else f"cuts solved {e(counts.get('solves', 0))}, cache hits "
+                f"{e(counts.get('cut_hits', 0))}")                  # Step E review W M5
+        runs.append(f"<details><summary>Run {e(r.get('label'))}: {e(r.get('verdict'))} — {cuts}</summary>"
+                    f"<ul>{changes}</ul>{''.join(inner)}</details>")
+    warns = "".join(f"<li>{e(w)}</li>" for w in doc.get("warnings", []))
+    notes = "".join(f"<li>{e(a)}</li>" for a in doc.get("assumptions", []))
+    est = doc.get("estimate", {})
+    said = [x for x in ((est.get("extraction") or {}).get("text"), est.get("text"),
+                        (est.get("revised") or {}).get("text")) if x]          # Step E review W I1
+    skipped = "".join(f"<li>{e(x.get('label'))}: {e(x.get('reason'))}</li>"
+                      for x in doc.get("skipped_runs", []))
+    page = "\n".join([
+        *_si_page_top(head, where, doc),
+        f"<p class=verdict>Verdict: {e(doc.get('verdict'))}. {e(doc.get('verdict_note', ''))}</p>",
+        _si_mode_line(doc),
+        (f"<p class=fail>Cancelled: {e(doc['cancelled'].get('text'))}.</p>" if doc.get("cancelled") else ""),
+        f"<p>Sweep of {e(', '.join(doc.get('kinds', [])))}, one kind at a time around the nominal (D9).</p>",
+        *(f"<p>Estimate: {e(x)}</p>" for x in said),
+        f"<p>Not run:</p><ul>{skipped}</ul>" if skipped else "",
+        f"<p class=accuracy>{e((doc.get('rule_d') or {}).get('text', ''))}</p>",
+        _si_table("Items that decide the verdict", ["Run", "Check", "Item", "Verdict", "Reason"], deciding,
+                  note="Every run's error, failed and not judged item; the passing items are in each run's "
+                       "section.") if deciding else "",
+        f"<h3>Warnings</h3><ul>{warns}</ul>" if warns else "",
+        _si_table("Comparison", columns, rows,
+                  note="Per run, corner and receiver edge (si solve's measurements; the unit in each "
+                       "column)."),
+        *figures,
+        "<h2>Runs</h2>", *runs,
+        f"<details><summary>Assumptions</summary><ul>{notes}</ul></details>",
+        f"<p class=muted>Generated by Coppernicus {e(__version__)}. Board files were only read. This page "
+        "works offline: everything it shows is inside this file. Verdicts only against manufacturer data, a "
+        "JESD8 preset the user chose, or the user's thresholds and limits (D8).</p>", "</body></html>", ""])
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(page, encoding="utf-8")
+    return out
+
+
 TOLERANCE_PAGE_CSS = NOISE_PAGE_CSS + "\n" + "td.missing { color: var(--warn); font-style: italic; }"
 
 

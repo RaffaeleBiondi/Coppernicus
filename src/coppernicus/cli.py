@@ -19,6 +19,19 @@
     coppernicus noise PROJECT [--aggressor NAME ...] [--out DIR] [--json]   DC-DC ripple and coupled noise
     coppernicus tolerance PROJECT [--skip-ac] [--skip-noise] [--out DIR] [--json] [--html [PATH]]
                                                 each load's tolerance stack-up
+    coppernicus si propose BOARD (--net NET | --driver REF.PIN) [--window-mm W] [--json]
+                                                an SI channel proposal and the project entry to paste
+    coppernicus si extract PROJECT [--channel NAME ...] [--out DIR] [--workers N] [--json] [-v]
+                                                the SI channels' line constants and their accuracy
+    coppernicus si solve PROJECT [--channel NAME ...] [--out DIR] [--workers N] [--json]
+                             [--html [PATH]] [--csv PATH] [--confirm-large] [-v]
+                                                the SI channels' waveforms, measured and judged
+    coppernicus si export PROJECT --spice PATH [--channel NAME] [--corner NAME] [--workers N]
+                              [--confirm-large] [--json] [-v]
+                                                a channel's circuit as an ngspice netlist
+    coppernicus si sweep PROJECT [--channel NAME] [--kind KIND ...] [--out DIR] [--workers N] [--json]
+                             [--html [PATH]] [--csv PATH] [--confirm-large] [-v]
+                                                a channel solved per sweep value, compared
 
 ``solve``, ``ac``, ``noise`` and ``tolerance`` take ``--mesher NAME``: ``rust`` (the default,
 Coppernicus's coppermesh) or ``triangle`` (KiPI's own meshing). It wins over the project's
@@ -34,6 +47,59 @@ file, invalid project file, part not on the net, no copper path...). Precedence:
 It writes ``<project>_summary.json`` into the output folder: the same
 document ``--json`` prints. ``--html`` also writes an offline, interactive HTML report.
 
+``si`` (signal integrity, 0.6) calls only the service (``coppernicus.service.si``), as the MCP
+server will. ``si propose`` exits with 0 (its document says when the channel is blocked or
+ambiguous), 2 on an error. ``si extract`` judges each section's Z0, with its estimated extraction
+error, against the channel's ``limits: {z0_min_ohm, z0_max_ohm}``: 0 every judged section inside
+them (or no Z0 limit set: nothing judged), 1 a section's band outside them, 3 a section with a
+limit not judged (across a limit, no reference, no reliable estimate...), 2 on an error, a blocked
+channel included (an unconfirmed reference net or series value, a series value whose board Value
+changed since it was confirmed, an engine error while it was solved: that channel is not extracted,
+the others are; with ``--json`` the full document is printed, each blocked channel's entry carrying
+its error); precedence 2, 1, 3, 0. Short stretches are listed, never judged; the extraction's
+accuracy is reported, never a fail. It meshes with the rust mesher only (no ``--mesher``).
+``si solve`` runs each channel's transient (Task 2.6) and judges its receivers against their
+thresholds and the channel's limits, with its Z0 sections as ``si extract`` judges them: 0 every
+judged item passed, 1 a limit or threshold failed, 3 an item not judged (a receiver without
+thresholds, an edge that has not arrived or settled in its window, a limit held back, an IBIS model
+whose file is not in the IBIS library...), 2 on an error or a blocked channel (one that cannot be
+simulated, an IBIS model, package or buffer the file does not give, a run beyond this machine's memory
+or the run budget's steps without ``--confirm-large``); precedence 2, 1, 3, 0. A channel with an IBIS
+end runs at its driver's corners (typ, min and max by default; ``si export --corner`` names one).
+The time step's accuracy is reported, never a fail. It writes ``<project>_si_solve.json``
+(the document ``--json`` prints) and, per channel, the waveforms' CSV and PNG and the Z0 profile PNG;
+``--csv`` writes the verdict table (a ``.csv`` file) and ``--html`` an offline report (a ``.html`` or
+``.htm`` file), both checked before the solve. ``si export --spice PATH`` writes one
+channel's built circuit (``--channel``, needed when the project has several; ``--corner``, default
+typ for a channel with an IBIS end, nominal otherwise) as an ngspice netlist at its accepted step (Task
+2.7): element lines, ``.tran`` and ``.end`` only, never ``.control``, ``shell`` or ``.include``;
+Coppernicus never runs it. Exit 0, or 2 on an error (a path not ending in .cir, .sp or .spice, a corner
+the channel does not have, a blocked channel, an IBIS model not in the library: no netlist can be
+written without it...). ``si sweep`` solves one
+channel (``--channel``, needed when the project has several) once per sweep value (Task 3.6, D9):
+the nominal channel, then each kind the project defines for it (or each ``--kind``: ``corners``,
+``series_r_ohm``, ``buffers``, ``c_load_f``, ``stackup_variants``), one kind at a time, each run of a
+channel with an IBIS end over its corners (``corners``, the default kind of such a channel, adds no
+run: the nominal compared across its corners). Its estimate is printed in parts: the extractions
+before any (cuts to solve, at most), then the transients once every run is built (grid steps
+expected and worst case; a revised total when the first run halves its step); each run is checked
+as ``si solve`` checks a channel once it is built (beyond this machine's memory or the run budget's
+steps it needs ``--confirm-large``), the totals never. Exit codes as ``si solve``'s over every run
+(a run that failed is 2, the others kept; a cancel after a finished run keeps the finished runs,
+2; 3 when the channel's IBIS model file is not in the IBIS library: nothing is swept); it writes
+``<project>_<channel>_si_sweep.json`` (the document ``--json`` prints), the comparison CSV, every run's
+waveforms and one overlay PNG per kind; ``--csv`` the verdict table with a run column, ``--html`` the
+offline report.
+
+``si ibis import FILE [--json]`` copies a .ibs (with the .pkg its [Package Model] names) or a .pkg
+file into the user's IBIS library after reading it; ``si ibis list [--library] [--json]`` shows the
+library's folder (made or not) and files; ``si ibis library [--set FOLDER | --reset] [--json]`` shows
+the folder and where it comes from, or sets or removes the folder setting first; ``si ibis inspect
+FILE [--sha256 SHA] [--json]`` lists what Coppernicus reads and uses of a .ibs or .pkg file (a path,
+or the name of a library file): every keyword used or ignored with the reason, the models, each pin's
+package, the limits hit (``coppernicus.service.ibis``, ``coppernicus.ibis_library``). Each exits 0, or 2
+on an error.
+
 With ``--json`` a command prints one JSON document on stdout (the data the MCP tools
 return, units in every key name) and nothing else; an error is printed as
 ``{"error": {"code", "message", "hint"}}`` with exit code 2. Progress (``-v``) goes to stderr.
@@ -47,7 +113,7 @@ import math
 import sys
 import traceback
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from coppernicus import __version__
 
@@ -57,6 +123,17 @@ MESHER_HELP = ("the mesher: rust (the default) or triangle (KiPI's own); wins ov
 EXIT_CODES = ("exit codes: 0 no limit exceeded (or none set), 1 a limit exceeded, 3 a limit that "
               "was set could not judge something (listed as NOT JUDGED), 2 an error; "
               "precedence 2, 1, 3, 0")
+SI_SOLVE_EXIT_CODES = ("exit codes: 0 every judged item passed, 1 a limit or threshold failed, 3 an item "
+                       "not judged (a receiver without thresholds, an edge not arrived or not settled in its "
+                       "window, a limit held back), 2 an error or a blocked channel; precedence 2, 1, 3, 0. "
+                       "The time step's accuracy is reported, never a fail.")
+# ``si extract`` (Task 1.8's fix round, module docstring): Z0 judged with its estimate band against the
+# channel's limits; the extraction's accuracy is reported, never a fail.
+SI_EXTRACT_EXIT_CODES = ("exit codes: 0 every judged section's Z0 band inside the channel's limits (or no "
+                         "Z0 limit set: nothing judged), 1 a section's band outside them, 3 a section with a "
+                         "limit not judged (across a limit, no reference, no reliable estimate), 2 an error "
+                         "or a blocked channel; precedence 2, 1, 3, 0. The extraction's accuracy is "
+                         "reported, never a fail.")
 
 
 def _exit_for(doc) -> int:
@@ -66,6 +143,12 @@ def _exit_for(doc) -> int:
     if doc.get("verdict") == "fail":
         return EXIT_LIMIT
     return EXIT_NOT_JUDGED if doc.get("not_judged") else EXIT_OK
+
+
+def _exit_for_si(doc) -> int:
+    """``si extract``'s exit code: 2 when a channel was blocked (the run's verdict ``error``), else
+    as :func:`_exit_for` (precedence 2, 1, 3, 0)."""
+    return EXIT_ERROR if doc.get("verdict") == "error" else _exit_for(doc)
 
 
 def _print_json(doc) -> None:
@@ -793,6 +876,394 @@ def _print_rail(res, problems, skip=()):
             print(f"  warning: {w}")
 
 
+def _cmd_si_usage(args) -> int:
+    """Bare ``si``: its usage, exit 2."""
+    args.si_parser.print_help(sys.stderr)
+    return EXIT_ERROR
+
+
+def _cmd_si_propose(args) -> int:
+    """``si propose BOARD``: the channel of ``--net`` or of the net of ``--driver`` (Task 1.3) and
+    the ``si: channels:`` entry to paste, nothing confirmed (``coppernicus.service.si``)."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as service
+    from coppernicus.signal_integrity import proposal_text
+    try:
+        doc = service.si_propose_channel(args.board, net=args.net, driver=args.driver,
+                                         window_mm=args.window_mm)
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+    else:
+        print("\n".join(proposal_text(doc)))
+    return EXIT_OK
+
+
+def _super_quick_notice(args, stream) -> None:
+    """``--super-quick``: the super quick level's disclaimer, printed before anything is solved (stderr with
+    ``--json``)."""
+    if getattr(args, "super_quick", False):
+        from coppernicus.signal_integrity import SUPER_QUICK_DISCLAIMER
+        print(SUPER_QUICK_DISCLAIMER, file=stream, flush=True)
+
+
+def _cmd_si_extract(args) -> int:
+    """``si extract PROJECT``: the line constants of the project's SI channels (every one, or each
+    ``--channel``), a CSV and a Z profile PNG per channel and ``<project>_si_summary.json`` in
+    ``--out`` (default: results/ next to the project file); prints the report, or with ``--json``
+    the summary (``coppernicus.service.si.si_extract``). Exit codes: module docstring."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as service
+    from coppernicus.signal_integrity import si_text
+    stream = sys.stderr if args.json else sys.stdout
+    out_dir = Path(args.out) if args.out else Path(args.project).resolve().parent / "results"
+    progress = (lambda m: print(f"    … {m}", file=stream, flush=True)) if args.verbose else None
+
+    def said(name, estimate):
+        print(f"Extraction of {name}: {estimate['text']}", file=stream, flush=True)
+    try:
+        _super_quick_notice(args, stream)
+        doc = service.si_extract(args.project, channels=args.channel, out_dir=out_dir, workers=args.workers,
+                                 progress=progress, said=said, quick=args.quick, super_quick=args.super_quick)
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+    else:
+        print("\n".join(si_text(doc)))
+        print(f"Summary: {doc['summary_file']}")
+    return _exit_for_si(doc)
+
+
+def _cmd_si_solve(args) -> int:
+    """``si solve PROJECT``: the transient of the project's SI channels (every one, or each
+    ``--channel``), measured and judged (``coppernicus.service.si.solve_si``); the waveforms' CSV and
+    PNG, the Z0 PNG and ``<project>_si_solve.json`` in ``--out`` (default: results/ next to the
+    project file); ``--csv`` the verdict table, ``--html`` the offline report. Exit codes: module
+    docstring."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as service
+    from coppernicus.signal_integrity import solve_text, write_solve_csv
+    for opt, value, suffixes in (("--csv", args.csv, (".csv",)), ("--html", args.html, (".html", ".htm"))):
+        if value and Path(value).suffix.lower() not in suffixes:   # never the board or the project (S M10)
+            return _fail(args, "invalid_input", f"{Path(value).name}: {opt} writes only a file named "
+                         + " or ".join("*" + x for x in suffixes) + " (checked before the solve)",
+                         f"give a path ending in {suffixes[0]}")
+    stream = sys.stderr if args.json else sys.stdout
+    out_dir = Path(args.out) if args.out else Path(args.project).resolve().parent / "results"
+    progress = (lambda m: print(f"    … {m}", file=stream, flush=True)) if args.verbose else None
+
+    def said(name, estimate):
+        print(f"Estimate: {estimate['text']}", file=stream, flush=True)
+    try:
+        _super_quick_notice(args, stream)
+        doc = service.solve_si(args.project, channel=args.channel, confirm_large=args.confirm_large,
+                               out_dir=out_dir, workers=args.workers, progress=progress, said=said,
+                               quick=args.quick, super_quick=args.super_quick)
+        if args.csv:
+            doc["csv_file"] = write_solve_csv(doc, args.csv).resolve().as_posix()
+        if args.html is not None:
+            from coppernicus.maps import safe_file_name
+            from coppernicus.report import write_si_report
+            html_path = (Path(args.html) if args.html
+                         else out_dir / f"{safe_file_name(Path(args.project).stem)}_si_report.html")
+            doc["report_file"] = write_si_report(doc, html_path, project=doc["project"],
+                                                 board_name=doc.get("board", "")).resolve().as_posix()
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    except OSError as e:
+        return _fail(args, "invalid_input", f"cannot write the report: {e.strerror or e}",
+                     "choose another --csv / --html path")
+    if args.json:
+        _print_json(doc)
+    else:
+        print("\n".join(solve_text(doc)))
+        print(f"Summary: {doc['summary_file']}")
+        for key, label in (("csv_file", "Verdicts"), ("report_file", "Report")):
+            if key in doc:
+                print(f"{label}: {doc[key]}")
+    return _exit_for_si(doc)
+
+
+def _cmd_si_sweep(args) -> int:
+    """``si sweep PROJECT``: one channel solved per sweep value (``coppernicus.service.si_sweep``); the
+    document, comparison CSV, waveforms and overlays in ``--out`` (default: results/ next to the project);
+    ``--csv`` the verdict table, ``--html`` the offline report. Exit codes: module docstring."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as service
+    from coppernicus.signal_integrity import sweep_text, write_sweep_verdict_csv
+    for opt, value, suffixes in (("--csv", args.csv, (".csv",)), ("--html", args.html, (".html", ".htm"))):
+        if value and Path(value).suffix.lower() not in suffixes:   # never the board or the project (S M10)
+            return _fail(args, "invalid_input", f"{Path(value).name}: {opt} writes only a file named "
+                         + " or ".join("*" + x for x in suffixes) + " (checked before the sweep)",
+                         f"give a path ending in {suffixes[0]}")
+    stream = sys.stderr if args.json else sys.stdout
+    out_dir = Path(args.out) if args.out else Path(args.project).resolve().parent / "results"
+    progress = (lambda m: print(f"    … {m}", file=stream, flush=True)) if args.verbose else None
+
+    def said(name, estimate):            # each part of the sweep's estimate, once (Step E review W M2)
+        tag = {"sweep_extraction": "Estimate", "sweep": "Estimate",
+               "sweep_revised": "Estimate revised"}.get(estimate.get("stage"), "Estimate")
+        print(f"{tag}: {estimate['text']}", file=stream, flush=True)
+    try:
+        _super_quick_notice(args, stream)
+        doc = service.solve_si(args.project, channel=args.channel, sweep=args.kind or True,
+                               confirm_large=args.confirm_large, out_dir=out_dir, workers=args.workers,
+                               progress=progress, said=said, quick=args.quick, super_quick=args.super_quick)
+        if args.csv:
+            doc["csv_file"] = write_sweep_verdict_csv(doc, args.csv).resolve().as_posix()
+        if args.html is not None:
+            from coppernicus.report import write_si_sweep_report
+            summary = Path(doc["summary_file"])
+            html_path = Path(args.html) if args.html else summary.with_name(summary.stem + "_report.html")
+            doc["report_file"] = write_si_sweep_report(doc, html_path, project=doc["project"],
+                                                       board_name=doc.get("board", "")).resolve().as_posix()
+    except ServiceError as e:
+        code = _fail(args, e.code, e.message, e.hint)
+        return EXIT_NOT_JUDGED if e.code == "si_ibis_not_in_library" else code     # as si solve (3.3)
+    except OSError as e:
+        return _fail(args, "invalid_input", f"cannot write the report: {e.strerror or e}",
+                     "choose another --csv / --html path")
+    if args.json:
+        _print_json(doc)
+    else:
+        print("\n".join(sweep_text(doc)))
+        print(f"Summary: {doc['summary_file']}")
+        for key, label in (("csv_file", "Verdicts"), ("report_file", "Report")):
+            if key in doc:
+                print(f"{label}: {doc[key]}")
+    return _exit_for_si(doc)
+
+
+def _cmd_si_export(args) -> int:
+    """``si export PROJECT --spice PATH``: :func:`coppernicus.service.si.si_export_spice`."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as service
+    stream = sys.stderr if args.json else sys.stdout
+    progress = (lambda m: print(f"    … {m}", file=stream, flush=True)) if args.verbose else None
+    try:
+        doc = service.si_export_spice(args.project, args.channel, args.spice, corner=args.corner,
+                                      confirm_large=args.confirm_large, workers=args.workers,
+                                      progress=progress)
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+        return EXIT_OK
+    acc = doc["accuracy"]
+    print(f"Channel {doc['channel']}, corner {doc['corner']}: .tran step {doc['step_s']:.4g} s to "
+          f"{doc['stop_s']:.4g} s (the native run's timestep error {acc['timestep_err_pct_of_swing']:.3g} % "
+          f"of the swing)")
+    for pin, vector in doc["probes"].items():
+        print(f"  {pin}: {vector}")
+    for w in doc["warnings"]:
+        print(f"  warning: {w}")
+    print(f"Netlist: {doc['netlist_file']} ({doc['size_bytes']} bytes; run it with "
+          "ngspice -b -r OUT.raw FILE)")
+    return EXIT_OK
+
+
+# ------------------------------------------------- si ibis (Task 3.5: the user's IBIS library, D15, D17)
+
+_IBIS_JSON_HELP = "print a JSON document on stdout (for scripts and agents)"
+
+
+def _add_si_ibis_parsers(si) -> None:
+    """``si ibis import FILE``, ``si ibis list [--library]``, ``si ibis library [--set FOLDER |
+    --reset]`` and ``si ibis inspect FILE [--sha256 SHA]``, over :mod:`coppernicus.service.ibis`. Exit 0,
+    or 2 on an error."""
+    p = si.add_parser("ibis", help="the user's IBIS library: import a .ibs or .pkg file, list the library, "
+                                   "show or set its folder; inspect a file")
+    sub = p.add_subparsers(dest="si_ibis_command")
+    p.set_defaults(func=_cmd_si_ibis_usage, si_ibis_parser=p)
+    q = sub.add_parser("import", help="copy a .ibs file (with the .pkg its [Package Model] names) or a .pkg "
+                                      "file into the IBIS library, after reading it")
+    q.add_argument("file", help="the .ibs or .pkg file (the original is only read)")
+    q.add_argument("--json", action="store_true", help=_IBIS_JSON_HELP)
+    q.set_defaults(func=_cmd_si_ibis_import)
+    q = sub.add_parser("list", help="the IBIS library's folder and files (its folder is shown, made or not)")
+    q.add_argument("--library", action="store_true",
+                   help="show only the library folder, where it comes from and whether it is made yet")
+    q.add_argument("--json", action="store_true", help=_IBIS_JSON_HELP)
+    q.set_defaults(func=_cmd_si_ibis_list)
+    q = sub.add_parser("library", help="the IBIS library folder and where it comes from; --set or --reset "
+                                       "change the folder setting first")
+    which = q.add_mutually_exclusive_group()
+    which.add_argument("--set", metavar="FOLDER", dest="set_folder",
+                       help="save FOLDER (made absolute) as your IBIS library folder: a user setting, "
+                            "outside every project and repository (COPPERNICUS_IBIS_LIBRARY still wins); "
+                            "it is made on first import")
+    which.add_argument("--reset", action="store_true",
+                       help="remove that setting: the default folder again (Coppernicus/IBIS in your "
+                            "Documents)")
+    q.add_argument("--json", action="store_true", help=_IBIS_JSON_HELP)
+    q.set_defaults(func=_cmd_si_ibis_library)
+    q = sub.add_parser("inspect", help="what Coppernicus reads and uses of a .ibs or .pkg file: every "
+                                       "keyword used or ignored with the reason, the models, each pin's "
+                                       "package")
+    q.add_argument("file", help="the .ibs or .pkg file (only read), or the name of a file in the IBIS "
+                                "library (a file at that path wins)")
+    q.add_argument("--sha256", help="the sha256 of the library file, when the library holds several of that "
+                                    "name (looks in the library only)")
+    q.add_argument("--json", action="store_true", help=_IBIS_JSON_HELP)
+    q.set_defaults(func=_cmd_si_ibis_inspect)
+
+
+def _cmd_si_ibis_usage(args) -> int:
+    args.si_ibis_parser.print_help(sys.stderr)
+    return EXIT_ERROR
+
+
+_IBIS_SOURCE_TEXT = {"environment": "from COPPERNICUS_IBIS_LIBRARY", "setting": "your setting",
+                     "default": "the default: Coppernicus/IBIS in your Documents folder"}
+
+
+def _ibis_folder_lines(doc) -> List[str]:
+    lines = [f"IBIS library: {doc['library_folder']}",
+             f"  ({_IBIS_SOURCE_TEXT.get(doc['library_source'], doc['library_source'])}; "
+             f"{doc['library_status']}; settings file {doc['settings_file']})"]
+    if doc.get("created_library_folder"):
+        lines.append("  the folder was made now")
+    return lines
+
+
+def _ibis_file_lines(f) -> List[str]:
+    lines = [f"  {f['name']}  sha256 {f['sha256']}  {f['size_bytes']} bytes"
+             + (f"  {f['status']}" if "status" in f else "")
+             + ("  CHANGED SINCE IMPORT" if f.get("intact") is False else "")]
+    if f.get("named_by"):
+        lines.append(f"      the .pkg of {f['named_by']}")
+    for key in ("components", "models", "package_models"):
+        if f.get(key):
+            lines.append(f"      {key.replace('_', ' ')}: {', '.join(f[key])}")
+    if f.get("error"):
+        lines.append(f"      error: {f['error']}")
+    return lines
+
+
+def _cmd_si_ibis_import(args) -> int:
+    """``si ibis import FILE``: :func:`coppernicus.service.ibis.import_ibis`."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import ibis as service
+    try:
+        doc = service.import_ibis(args.file)
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+        return EXIT_OK
+    lines = _ibis_folder_lines(doc) + [line for f in doc["files"] for line in _ibis_file_lines(f)]
+    lines += [f"  warning: {w}" for w in doc["warnings"]]
+    if doc["project_models"]:
+        lines.append("si: models: entries to paste into the project (YAML; rename them as you like):")
+        lines += [f"  - {json.dumps(m, ensure_ascii=False)}" for m in doc["project_models"]]
+    print("\n".join(lines))
+    return EXIT_OK
+
+
+def _cmd_si_ibis_list(args) -> int:
+    """``si ibis list``: the library (:func:`coppernicus.service.ibis.list_ibis`); ``--library``
+    only its folder."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import ibis as service
+    try:
+        doc = service.library_info() if args.library else service.list_ibis()
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+        return EXIT_OK
+    lines = _ibis_folder_lines(doc)
+    if not args.library:
+        lines += [line for f in doc["files"] for line in _ibis_file_lines(f)] or ["  no file imported yet"]
+    lines += [f"  warning: {w}" for w in doc["warnings"]]
+    print("\n".join(lines))
+    return EXIT_OK
+
+
+def _cmd_si_ibis_library(args) -> int:
+    """``si ibis library``: the folder and where it comes from
+    (:func:`coppernicus.service.ibis.library_info`); ``--set FOLDER`` / ``--reset`` change the user
+    setting first (:func:`coppernicus.service.ibis.set_library`)."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import ibis as service
+    try:
+        if args.set_folder is not None or args.reset:
+            doc = service.set_library(None if args.reset else args.set_folder)
+        else:
+            doc = service.library_info()
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+        return EXIT_OK
+    print("\n".join(_ibis_folder_lines(doc) + [f"  warning: {w}" for w in doc["warnings"]]))
+    return EXIT_OK
+
+
+def _ibis_inspect_lines(doc) -> List[str]:
+    """``si ibis inspect`` as text: the keywords (used, then ignored with the category and reason), the
+    models, the package models, the pins' package sources (counted), the limits hit and the warnings."""
+    where = (f"from the IBIS library, sha256 {doc['sha256']}" if doc["from"] == "library"
+             else f"sha256 {doc['sha256']}")
+    lines = [f"IBIS file: {doc['file']} (IBIS {doc['ibis_ver']}; {doc['keyword_lines']} keyword lines; "
+             f"{where})",
+             f"  keywords used ({len(doc['keywords_used'])}):"]
+    for k in doc["keywords_used"]:
+        others = "; ".join(f"{o['occurrences']} {o['category']}: {o['reason']}"
+                           for o in k["other_occurrences"])
+        lines.append(f"    {k['keyword']} x{k['occurrences']}: {k['reason']}"
+                     + (f" (also {others})" if others else ""))
+    lines.append(f"  keywords ignored ({len(doc['keywords_ignored'])}):")
+    for k in doc["keywords_ignored"]:
+        lines.append(f"    {k['keyword']} x{k['occurrences']}: {k['category']}: {k['reason']}")
+    lines.append(f"  models ({len(doc['models'])}):")
+    for m in doc["models"]:
+        text = f"    {m['name']} ({m['model_type']}): {m['status']}"
+        if m["unsupported"]:
+            text += f": {'; '.join(m['unsupported'])}"
+        if m["error"]:
+            text += f": {m['error']['code']} at line {m['error']['line']}"
+        reduced = [c for c, v in m["corners"].items() if v["reduced_accuracy_reasons"]]
+        if reduced:
+            text += f"; reduced accuracy at {', '.join(reduced)}"
+        bad = sum(not r["consistent"] for v in m["corners"].values() for r in v["ramp_checks"])
+        if bad:
+            text += f"; [Ramp] inconsistent with its waveforms in {bad} check(s)"
+        lines.append(text)
+    for p in doc["package_models"]:
+        lines.append(f"  package model {p['name']} ({p['file']}): {p['status']}, {p['pin_count']} pins"
+                     + (f", mutual terms in {'/'.join(p['coupling'])} (the diagonal is used)"
+                        if p["coupling"] else ""))
+    for c in doc["components"]:
+        sources: Dict[str, int] = {}
+        for pin in c["pins"]:
+            typ = pin["package"]["typ"]
+            key = "no package" if typ is None else typ["source"].split(",")[0].split(" (")[0]
+            sources[key] = sources.get(key, 0) + 1
+        lines.append(f"  component {c['name']}: {len(c['pins'])} pins; package (typ) from "
+                     + ", ".join(f"{k} x{n}" for k, n in sources.items()))
+    lines += [f"  limit: {d['code']} line {d['line']}: {d['message']}" for d in doc["limits_hit"]]
+    lines += [f"  warning: {w}" for w in doc["warnings"]]
+    return lines
+
+
+def _cmd_si_ibis_inspect(args) -> int:
+    """``si ibis inspect FILE``: :func:`coppernicus.service.ibis.ibis_inspect`."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import ibis as service
+    try:
+        doc = service.ibis_inspect(args.file, sha256=args.sha256)
+    except ServiceError as e:
+        return _fail(args, e.code, e.message, e.hint)
+    if args.json:
+        _print_json(doc)
+        return EXIT_OK
+    print("\n".join(_ibis_inspect_lines(doc)))
+    return EXIT_OK
+
+
 def _cmd_mcp(args) -> int:
     from coppernicus.mcp_server import run_stdio
     return run_stdio(out_dir=args.out, log_file=args.log_file, log_level=args.log_level,
@@ -947,6 +1418,127 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mesher", metavar="{triangle,rust}",
                    help=MESHER_HELP)
     p.set_defaults(func=_cmd_tolerance)
+
+    p = sub.add_parser("si", help="signal integrity (0.6): propose a channel, extract its lines, solve, "
+                                  "sweep and export it, manage the IBIS library")
+    si = p.add_subparsers(dest="si_command")
+    p.set_defaults(func=_cmd_si_usage, si_parser=p)
+    _add_si_ibis_parsers(si)                     # si ibis import|list|library (3.5), inspect (3.4)
+    q = si.add_parser("propose",help="the channel of a net or driver pin, and the project entry to paste")
+    q.add_argument("board", help="a board file (.kicad_pcb, ...)")
+    q.add_argument("--net", help="the channel's start net")
+    q.add_argument("--driver", metavar="REF.PIN",
+                   help="the driver pin (e.g. U1.1): its net starts the channel")
+    q.add_argument("--window-mm", type=float, metavar="W",
+                   help="how far from the channel's copper reference candidates are looked for (mm; default: "
+                        "30 x the nearest dielectric)")
+    q.add_argument("--json", action="store_true",
+                   help="print a JSON document on stdout (for scripts and agents)")
+    q.set_defaults(func=_cmd_si_propose)
+    q = si.add_parser("extract", help="the SI channels' line constants, each section's Z0 judged against the "
+                                      "channel's limits, and the accuracy of their extraction",
+                      epilog=SI_EXTRACT_EXIT_CODES)
+    q.add_argument("project")
+    q.add_argument("--channel", action="append", metavar="NAME", help="a channel to extract (default: all)")
+    q.add_argument("--out",
+                   help="folder for the CSVs, PNGs and summary (default: results/ next to the project)")
+    q.add_argument("--workers", type=int, metavar="N",
+                   help="processes for the cuts to solve (default: 1 in the app, else the CPUs but one, at "
+                        "most 6; one for a channel with few cuts)")
+    level = q.add_mutually_exclusive_group()
+    level.add_argument("--quick", action="store_true",
+                       help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check "
+                            "or skin factor; each Z0 and delay estimated from its 4h -> 2h change, within "
+                            "the target when at most si.options.quick_error_pct (default 5 %%; flagged)")
+    level.add_argument("--super-quick", action="store_true",
+                       help="the super quick level: an 8h and a 4h solve per section at a fixed window, no "
+                            "material ranges; indicative values only, no verdict (never exit 1); not with "
+                            "--quick")
+    q.add_argument("-v", "--verbose", action="store_true", help="show each leg as it is extracted")
+    q.add_argument("--json", action="store_true",
+                   help="print a JSON summary on stdout (for scripts and agents)")
+    q.set_defaults(func=_cmd_si_extract)
+    q = si.add_parser("solve", help="the SI channels' transient: each probe measured, the receivers judged "
+                                    "against their thresholds and the channel's limits",
+                      epilog=SI_SOLVE_EXIT_CODES)
+    q.add_argument("project")
+    q.add_argument("--channel", action="append", metavar="NAME", help="a channel to solve (default: all)")
+    q.add_argument("--out",
+                   help="folder for the waveforms, PNGs and summary (default: results/ next to the project)")
+    q.add_argument("--csv", metavar="PATH",
+                   help="also write the verdict table (one row per item; a .csv file)")
+    q.add_argument("--html", nargs="?", const="", default=None, metavar="PATH",
+                   help="also write an offline HTML report (a .html or .htm file; default path: "
+                        "<out>/<project>_si_report.html)")
+    q.add_argument("--confirm-large", action="store_true",
+                   help="solve even when the estimate exceeds this machine's memory or the run budget's "
+                        "steps")
+    q.add_argument("--workers", type=int, metavar="N",
+                   help="processes for the cuts to solve (as si extract)")
+    level = q.add_mutually_exclusive_group()
+    level.add_argument("--quick", action="store_true",
+                       help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check "
+                            "or skin factor; each Z0 and delay estimated from its 4h -> 2h change, within "
+                            "the target when at most si.options.quick_error_pct (default 5 %%; flagged)")
+    level.add_argument("--super-quick", action="store_true",
+                       help="the super quick level: an 8h and a 4h solve per section at a fixed window, no "
+                            "material ranges; indicative values only, no verdict (never exit 1); not with "
+                            "--quick")
+    q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
+    q.add_argument("--json", action="store_true",
+                   help="print the JSON document on stdout (for scripts and agents)")
+    q.set_defaults(func=_cmd_si_solve)
+    q = si.add_parser("export", help="one SI channel's built circuit as an ngspice netlist (never run by "
+                                     "Coppernicus)")
+    q.add_argument("project")
+    q.add_argument("--spice", required=True, metavar="PATH",
+                   help="the netlist file to write (.cir, .sp or .spice; replaced if it exists)")
+    q.add_argument("--channel", metavar="NAME", help="the channel (needed when the project has several)")
+    q.add_argument("--corner", default=None, help="the corner (default: typ for a channel with an IBIS end, "
+                                                  "nominal for simple models)")
+    q.add_argument("--confirm-large", action="store_true",
+                   help="solve even when the estimate exceeds this machine's memory or the run budget's "
+                        "steps")
+    q.add_argument("--workers", type=int, metavar="N", help="processes for the cuts to solve")
+    q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
+    q.add_argument("--json", action="store_true",
+                   help="print the JSON document on stdout (for scripts and agents)")
+    q.set_defaults(func=_cmd_si_export)
+    q = si.add_parser("sweep", help="one SI channel solved per sweep value (IBIS corners, series R, driver "
+                                    "buffers, receiver C load, stackup variants), one kind at a time around "
+                                    "the nominal, and compared",
+                      epilog=SI_SOLVE_EXIT_CODES)
+    q.add_argument("project")
+    q.add_argument("--channel", metavar="NAME", help="the channel (needed when the project has several)")
+    q.add_argument("--kind", action="append", metavar="KIND",
+                   help="a kind to sweep: corners, series_r_ohm, buffers, c_load_f or stackup_variants "
+                        "(default: every kind the project defines for the channel; corners for a channel "
+                        "with an IBIS end)")
+    q.add_argument("--out",
+                   help="folder for the CSVs, PNGs and summary (default: results/ next to the project)")
+    q.add_argument("--csv", metavar="PATH",
+                   help="also write the verdict table (one row per item and run; a .csv file)")
+    q.add_argument("--html", nargs="?", const="", default=None, metavar="PATH",
+                   help="also write an offline HTML report (a .html or .htm file; default path: "
+                        "<out>/<project>_<channel>_si_sweep_report.html)")
+    q.add_argument("--confirm-large", action="store_true",
+                   help="solve even when a run's estimate (its first pair, as si solve's channel) exceeds "
+                        "this machine's memory or the run budget's steps; the sweep's totals are never "
+                        "refused")
+    q.add_argument("--workers", type=int, metavar="N", help="processes for the cuts to solve")
+    level = q.add_mutually_exclusive_group()
+    level.add_argument("--quick", action="store_true",
+                       help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check "
+                            "or skin factor; each Z0 and delay estimated from its 4h -> 2h change, within "
+                            "the target when at most si.options.quick_error_pct (default 5 %%; flagged)")
+    level.add_argument("--super-quick", action="store_true",
+                       help="the super quick level: an 8h and a 4h solve per section at a fixed window, no "
+                            "material ranges; indicative values only, no verdict (never exit 1); not with "
+                            "--quick")
+    q.add_argument("-v", "--verbose", action="store_true", help="show each run and stage")
+    q.add_argument("--json", action="store_true",
+                   help="print the JSON document on stdout (for scripts and agents)")
+    q.set_defaults(func=_cmd_si_sweep)
     return ap
 
 

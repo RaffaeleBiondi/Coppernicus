@@ -1,12 +1,56 @@
 """Set-up shared by every test."""
 
+import importlib.util
+import os
+from pathlib import Path
+
 import pytest
+
+# The SI validation table's row fixture and the hook that gives it its test's outcome (Task 6.4,
+# tests/si_validation.py): rows are written only when COPPERNICUS_SI_VALIDATION_OUT is set.
+from si_validation import pytest_runtest_makereport, si_row  # noqa: F401
 
 from coppernicus.triangle_standin import ensure_triangle_importable
 
 # As the engine package does, before any test module imports KiPI (whose mesher imports triangle):
 # without Triangle, the stand-in takes its place.
 ensure_triangle_importable()
+
+TESTS = Path(__file__).resolve().parent
+_SHARD_FILES = None
+
+
+def ci_shards():
+    """tools/ci_shards.py (the CI's pytest shards), loaded by path: tools/ is not a package."""
+    spec = importlib.util.spec_from_file_location("ci_shards", TESTS.parent / "tools" / "ci_shards.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def pytest_ignore_collect(collection_path, config):
+    """With COPPERNICUS_TEST_SHARD="K/N" (the CI's matrix), collect only shard K's test files
+    (tools/ci_shards.py: every test_*.py under tests/, subfolders included, in exactly one shard).
+    None, never False, for a file kept: pytest's own --ignore still applies to it. A folder, a file
+    that is not a test file (a subfolder's conftest.py or helper module) and anything outside tests/
+    are never touched, so a subfolder's fixtures load in every shard. Without the variable, every
+    file."""
+    global _SHARD_FILES
+    value = os.environ.get("COPPERNICUS_TEST_SHARD")
+    path = Path(collection_path)
+    if not value or not (path.name.startswith("test_") and path.suffix == ".py"):
+        return None
+    try:
+        name = path.resolve().relative_to(TESTS.parent).as_posix()
+    except ValueError:                      # not in this repository
+        return None
+    if not name.startswith("tests/"):
+        return None
+    if _SHARD_FILES is None:
+        cs = ci_shards()
+        k, n = cs.parse(value)
+        _SHARD_FILES = frozenset(cs.shards(cs.test_files(TESTS.parent), n)[k - 1])
+    return True if name not in _SHARD_FILES else None
 
 
 @pytest.fixture(scope="session")
@@ -58,3 +102,21 @@ def app_settings_kept_apart(tmp_path_factory):
         os.environ.pop(SETTINGS_DIR_ENV, None)
     else:
         os.environ[SETTINGS_DIR_ENV] = before
+
+
+@pytest.fixture(scope="session", autouse=True)
+def ibis_library_kept_apart(tmp_path_factory):
+    """The user's IBIS library (Task 3.5) goes into a folder of the run, never the Documents folder
+    (its default, made on first need) or a folder the user set: COPPERNICUS_IBIS_LIBRARY, which wins
+    over both, for this process and every child it starts."""
+    import os
+
+    from coppernicus.ibis_library import ENV_LIBRARY
+    folder = tmp_path_factory.mktemp("ibis-library") / "library"
+    before = os.environ.get(ENV_LIBRARY)
+    os.environ[ENV_LIBRARY] = str(folder)
+    yield folder
+    if before is None:
+        os.environ.pop(ENV_LIBRARY, None)
+    else:
+        os.environ[ENV_LIBRARY] = before

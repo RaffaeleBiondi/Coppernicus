@@ -9,12 +9,25 @@
 //! subsegment.
 
 use crate::geom::*;
-use std::collections::{HashMap, VecDeque};
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 pub const NONE: u32 = u32::MAX;
 pub(crate) const NEXT: [usize; 3] = [1, 2, 0];
 pub(crate) const PREV: [usize; 3] = [2, 0, 1];
 const N_SUPER: usize = 3;
+
+/// The faults a walk can meet in a corrupted triangulation (`Mesh::fault`). They cannot happen in
+/// a consistent one; each walk is bounded, and stops on them instead of looping.
+const RING_LINK: &str = "a vertex's triangle ring links a triangle without that vertex (corrupted triangulation)";
+const RING_OPEN: &str = "a vertex's triangle ring does not close (corrupted triangulation)";
+const LAWSON: &str = "the flips around an inserted vertex did not end (corrupted triangulation)";
+
+/// The edge {u, w} as a key, whatever its direction.
+#[inline]
+fn key(u: u32, w: u32) -> (u32, u32) {
+    (u.min(w), u.max(w))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VKind {
@@ -69,6 +82,8 @@ pub struct Mesh {
     pub(crate) piece: HashMap<(u32, u32), u32>,
     pub(crate) on_segs: Vec<Vec<u32>>,
     pub stats: Stats,
+    /// The first fault a bounded walk met (see `fault`).
+    fault: Cell<Option<&'static str>>,
 }
 
 /// Hilbert index of (x, y) on a 2^16 grid (the classic iterative mapping).
@@ -100,6 +115,78 @@ fn sgn(x: f64) -> i8 {
         -1
     } else {
         0
+    }
+}
+
+/// One vertex's triangle ring, walked as `find_edge` walks it: counter-clockwise from vtri,
+/// then, at an open end, clockwise from vtri. Bounded: no ring has more triangles than the
+/// mesh, so a longer walk is a corrupted triangulation (recorded, and the walk ends).
+struct Ring {
+    c: u32,
+    t0: u32,
+    t: u32,
+    ccw: bool,
+    steps: usize,
+    over: bool,
+}
+
+enum Step {
+    Found((u32, usize)),
+    Go,
+    Gone,
+}
+
+impl Ring {
+    fn new(m: &Mesh, c: u32) -> Ring {
+        let t0 = m.vtri[c as usize];
+        Ring { c, t0, t: t0, ccw: true, steps: 0, over: t0 == NONE }
+    }
+
+    /// Test the current triangle for the edge from c to o (o after c counter-clockwise when
+    /// `after`: the triangle on the left of c -> o; before it otherwise: on the left of o -> c),
+    /// then move on.
+    #[inline]
+    fn step(&mut self, m: &Mesh, o: u32, after: bool) -> Step {
+        if self.over {
+            return Step::Gone;
+        }
+        let t = self.t;
+        let Some(k) = m.corner(t, self.c) else {
+            self.over = true;
+            return Step::Gone;
+        };
+        let tri = &m.tris[t as usize];
+        if after && tri.v[NEXT[k]] == o {
+            return Step::Found((t, PREV[k]));
+        }
+        if !after && tri.v[PREV[k]] == o {
+            return Step::Found((t, NEXT[k]));
+        }
+        self.steps += 1;
+        if self.steps > m.tris.len().saturating_add(2) {
+            m.trip(RING_OPEN);
+            self.over = true;
+            return Step::Gone;
+        }
+        if self.ccw {
+            let nb = tri.n[NEXT[k]];
+            if nb == NONE {
+                self.ccw = false; // clockwise from t0, which is tested again, as before
+                self.t = self.t0;
+            } else if nb == self.t0 {
+                self.over = true;
+            } else {
+                self.t = nb;
+            }
+        } else {
+            let nb = tri.n[PREV[k]];
+            if nb == NONE || nb == self.t0 {
+                self.over = true;
+            } else {
+                self.t = nb;
+            }
+        }
+        Step::Go
     }
 }
 
@@ -144,6 +231,7 @@ impl Mesh {
             piece: HashMap::new(),
             on_segs: vec![vec![]; N_SUPER + verts.len()],
             stats: Stats { input_vertices: verts.len(), ..Default::default() },
+            fault: Cell::new(None),
         };
         for p in verts {
             m.pts.push(*p);
@@ -181,6 +269,7 @@ impl Mesh {
             m.insert_in(t, id, false).ok_or("degenerate vertex insertion")?;
             last = m.vtri[id as usize];
         }
+        m.faulted()?;
         // Segments, in input order.
         for s in segs {
             if s[0] as usize >= verts.len() || s[1] as usize >= verts.len() {
@@ -196,8 +285,29 @@ impl Mesh {
             m.in_segs.push([a, b]);
             m.insert_segment(a, b, sid)?;
         }
+        m.faulted()?;
         m.carve(holes);
+        m.faulted()?;
         Ok(m)
+    }
+
+    /// The first fault a bounded walk met: the triangulation is corrupted and the result is not to
+    /// be used. None in a consistent triangulation, i.e. always, short of a bug.
+    pub fn fault(&self) -> Option<&'static str> {
+        self.fault.get()
+    }
+
+    fn trip(&self, what: &'static str) {
+        if self.fault.get().is_none() {
+            self.fault.set(Some(what));
+        }
+    }
+
+    fn faulted(&self) -> Result<(), String> {
+        match self.fault.get() {
+            Some(f) => Err(f.into()),
+            None => Ok(()),
+        }
     }
 
     // ------------------------------------------------------------------ topology helpers
@@ -303,53 +413,81 @@ impl Mesh {
         }
     }
 
-    /// The triangle on the left of the directed edge a -> b and the edge's index in it.
+    /// The index of vertex v in triangle t; None, recording the fault, when t does not have it.
+    #[inline]
+    fn corner(&self, t: u32, v: u32) -> Option<usize> {
+        let tv = self.tris[t as usize].v;
+        if tv[0] == v {
+            Some(0)
+        } else if tv[1] == v {
+            Some(1)
+        } else if tv[2] == v {
+            Some(2)
+        } else {
+            self.trip(RING_LINK);
+            None
+        }
+    }
+
+    /// The triangle on the left of the directed edge a -> b and the edge's index in it: a walk
+    /// around a from vtri[a], counter-clockwise, then clockwise from an open end.
     pub(crate) fn find_edge(&self, a: u32, b: u32) -> Option<(u32, usize)> {
-        let t0 = self.vtri[a as usize];
-        if t0 == NONE {
-            return None;
-        }
-        let mut t = t0;
+        let mut r = Ring::new(self, a);
         loop {
-            let k = self.local(t, a);
-            let tv = self.tris[t as usize].v;
-            if tv[NEXT[k]] == b {
-                return Some((t, PREV[k]));
-            }
-            t = self.tris[t as usize].n[NEXT[k]]; // counter-clockwise around a
-            if t == NONE {
-                break;
-            }
-            if t == t0 {
-                return None;
+            match r.step(self, b, true) {
+                Step::Found(e) => return Some(e),
+                Step::Gone => return None,
+                Step::Go => {}
             }
         }
-        let mut t = t0;
+    }
+
+    /// find_edge(a, b), walking the rings of a and b by turns: the same answer, in
+    /// O(min(deg a, deg b)) ring steps whether the edge is there or not, instead of O(deg a).
+    ///
+    /// Only while every vertex's triangles form one fan, i.e. in the CDT before carving. There a
+    /// ring walk visits every triangle of its vertex, and the triangle on the left of a -> b, if
+    /// there is one, is unique and has both a and b. So the first ring to meet it gives
+    /// find_edge's answer, and either ring ending without meeting it proves it absent: then
+    /// find_edge returns None. b's ring is trusted to end so only when no walk has recorded a
+    /// fault; with a fault (the build then fails anyway) the walk goes on as find_edge's.
+    /// After carving, a vertex where two parts of the domain touch has two fans, and b's ring
+    /// could find an edge that a's (find_edge's answer) does not, or miss one that it finds.
+    fn find_edge_cdt(&self, a: u32, b: u32) -> Option<(u32, usize)> {
+        let mut ra = Ring::new(self, a);
+        let mut rb = Ring::new(self, b);
         loop {
-            let k = self.local(t, a);
-            let tv = self.tris[t as usize].v;
-            if tv[NEXT[k]] == b {
-                return Some((t, PREV[k]));
+            match ra.step(self, b, true) {
+                Step::Found(e) => return Some(e),
+                Step::Gone => return None,
+                Step::Go => {}
             }
-            t = self.tris[t as usize].n[PREV[k]]; // clockwise around a
-            if t == NONE || t == t0 {
-                return None;
+            match rb.step(self, a, false) {
+                Step::Found(e) => return Some(e),
+                Step::Gone if self.fault.get().is_none() => return None,
+                _ => {}
             }
         }
     }
 
     /// The triangles around vertex a in counter-clockwise order, and whether they close a
-    /// full circle (an interior vertex) or form an open fan (a boundary vertex).
+    /// full circle (an interior vertex) or form an open fan (a boundary vertex). Bounded: in a
+    /// corrupted triangulation it records the fault and returns what it has.
     pub(crate) fn star(&self, a: u32) -> (Vec<u32>, bool) {
         let t0 = self.vtri[a as usize];
         let mut out = vec![];
         if t0 == NONE {
             return (out, false);
         }
+        let limit = self.tris.len().saturating_add(1);
         // Walk clockwise to the start of an open fan, if there is one.
         let mut start = t0;
-        loop {
-            let k = self.local(start, a);
+        for steps in 0.. {
+            if steps > limit {
+                self.trip(RING_OPEN);
+                return (out, false);
+            }
+            let Some(k) = self.corner(start, a) else { return (out, false) };
             let nb = self.tris[start as usize].n[PREV[k]];
             if nb == NONE {
                 break;
@@ -362,8 +500,12 @@ impl Mesh {
         }
         let mut t = start;
         loop {
+            if out.len() > limit {
+                self.trip(RING_OPEN);
+                return (out, false);
+            }
             out.push(t);
-            let k = self.local(t, a);
+            let Some(k) = self.corner(t, a) else { return (out, false) };
             let nb = self.tris[t as usize].n[NEXT[k]];
             if nb == NONE {
                 return (out, false);
@@ -386,7 +528,7 @@ impl Mesh {
         } else {
             self.tris.iter().position(|t| t.alive)? as u32
         };
-        let limit = 3 * self.tris.len() + 64;
+        let limit = self.tris.len().saturating_mul(3).saturating_add(64);
         for step in 0..limit {
             let tri = self.tris[t as usize];
             for &v in &tri.v {
@@ -560,8 +702,11 @@ impl Mesh {
     }
 
     /// Lawson's edge legalisation around a new vertex v: every edge opposite v that is not a
-    /// subsegment and not locally Delaunay is flipped.
+    /// subsegment and not locally Delaunay is flipped. Each flip adds an edge at v and none is
+    /// removed, so there are fewer flips than vertices; more is a corrupted triangulation
+    /// (recorded, and the legalisation stops).
     fn legalize(&mut self, v: u32, mut stack: Vec<(u32, usize)>) {
+        let mut flips = 0usize;
         while let Some((t, i)) = stack.pop() {
             let tri = self.tris[t as usize];
             if !tri.alive || tri.v[i] != v || tri.seg & (1 << i) != 0 || tri.n[i] == NONE {
@@ -573,6 +718,11 @@ impl Mesh {
             let y = self.tris[nb as usize].v[j];
             let q = tri.v.map(|x| self.p(x));
             if incircle(q[0], q[1], q[2], self.p(y)) > 0.0 {
+                flips += 1;
+                if flips > self.pts.len() {
+                    self.trip(LAWSON);
+                    return;
+                }
                 let (t1, t2) = self.flip(t, i);
                 stack.push((t1, 0));
                 stack.push((t2, 2));
@@ -583,10 +733,10 @@ impl Mesh {
     // ------------------------------------------------------------------ segments
 
     fn mark_seg(&mut self, a: u32, b: u32) {
-        if let Some((t, i)) = self.find_edge(a, b) {
+        if let Some((t, i)) = self.find_edge_cdt(a, b) {
             self.tris[t as usize].seg |= 1 << i;
         }
-        if let Some((t, i)) = self.find_edge(b, a) {
+        if let Some((t, i)) = self.find_edge_cdt(b, a) {
             self.tris[t as usize].seg |= 1 << i;
         }
     }
@@ -612,15 +762,16 @@ impl Mesh {
         let mut guard = 0usize;
         while a != b {
             guard += 1;
-            if guard > self.pts.len() + 8 {
+            if guard > self.pts.len().saturating_add(8) {
                 return Err("segment recovery did not progress".into());
             }
-            if self.find_edge(a, b).is_some() {
+            if self.find_edge_cdt(a, b).is_some() {
                 self.mark_piece(a, b, sid);
-                return Ok(());
+                return self.faulted();
             }
             let pa = self.p(a);
             let (fan, _) = self.star(a);
+            self.faulted()?;
             let mut next_a = NONE;
             let mut first = None;
             for &t in &fan {
@@ -644,11 +795,15 @@ impl Mesh {
                 continue;
             }
             let (mut t, k, mut p1, mut p2) = first.ok_or("segment direction not found around its vertex")?;
-            // Walk the triangles the segment crosses; p1 stays right of a->b, p2 left.
+            // Walk the triangles the segment crosses; p1 stays right of a->b, p2 left. Each step
+            // enters a new triangle, so a walk longer than the mesh is a corrupted triangulation.
             let mut crossing: VecDeque<(u32, u32)> = VecDeque::new();
             let mut i = k;
             let mut stop = b;
             loop {
+                if crossing.len() > self.tris.len() {
+                    return Err("the walk along a segment did not reach its end (corrupted triangulation)".into());
+                }
                 if self.is_seg(t, i) {
                     return Err("segments cross".into());
                 }
@@ -677,77 +832,156 @@ impl Mesh {
             }
             self.recover(a, stop, crossing)?;
             self.mark_piece(a, stop, sid);
+            self.faulted()?;
             a = stop;
         }
         Ok(())
     }
 
-    fn recover(&mut self, a: u32, c: u32, mut queue: VecDeque<(u32, u32)>) -> Result<(), String> {
+    /// The two triangles on the edge u-w (t1 on the left of u -> w, with the edge's index there)
+    /// and their apices x (in t1) and y.
+    fn quad(&self, u: u32, w: u32) -> Option<(u32, usize, u32, u32)> {
+        let (t1, i1) = self.find_edge_cdt(u, w)?;
+        let t2 = self.tris[t1 as usize].n[i1];
+        let x = self.tris[t1 as usize].v[i1];
+        if t2 == NONE {
+            return Some((t1, i1, x, NONE));
+        }
+        let j = self.edge_index(t2, u, w);
+        Some((t1, i1, x, self.tris[t2 as usize].v[j]))
+    }
+
+    /// Remove the edges `queue` lists (those segment a-c crosses, in order from a) by Sloan's
+    /// flips, then make the new edges Delaunay (Sloan 1993). Both steps keep Sloan's order of
+    /// flips, and skip only tests whose answer cannot have changed (DESIGN.md §1, "Segments").
+    fn recover(&mut self, a: u32, c: u32, queue: VecDeque<(u32, u32)>) -> Result<(), String> {
         let (pa, pc) = (self.p(a), self.p(c));
         let mut new_edges: Vec<(u32, u32)> = vec![];
-        let mut stall = 0usize;
-        while let Some((u, w)) = queue.pop_front() {
-            let (t1, i1) = self.find_edge(u, w).ok_or("lost a crossing edge")?;
-            let x = self.tris[t1 as usize].v[i1];
-            let t2 = self.tris[t1 as usize].n[i1];
-            let j = self.edge_index(t2, u, w);
-            let y = self.tris[t2 as usize].v[j];
+        // 1. Sloan's queue: pop the front; flip it if its quadrilateral is strictly convex, and
+        // push the new edge back if it still crosses a-c; otherwise push it back. It is kept as
+        // a ring with a cursor: an edge pushed back keeps its place in the ring, and a new edge
+        // takes the place of the edge it replaces. Convexity depends only on the edge's two
+        // triangles, so an edge found not convex stays so until a flip changes one of them (it
+        // is then a side of the flipped quadrilateral): the cursor skips such edges, and the
+        // flips come in the order the queue gives them. The queue stalls (no flip in a whole
+        // turn) exactly when every edge left is one of these.
+        //
+        // The only bound is that one, a turn without progress: a whole turn of the ring without a
+        // flip ends the recovery with "stalled", as it always has. There is no cap on the number
+        // of flips, as in coppermesh 0.1.0: no bound on Sloan's flips in this order is proven
+        // here (an adversarial simulation reached about 0.32·m² for m crossing edges), and an
+        // empirical cap could refuse a valid input. Corrupted links stop the loop: its walk
+        // (`quad`) is bounded, and a fault it records ends the recovery with that error.
+        let mut ring: Vec<(u32, u32)> = queue.into_iter().collect();
+        let mut place: HashMap<(u32, u32), usize> = ring.iter().enumerate().map(|(s, &(u, w))| (key(u, w), s)).collect();
+        let mut todo: BTreeSet<usize> = (0..ring.len()).collect();
+        let mut left = ring.len();
+        let mut cursor = 0usize;
+        while left > 0 {
+            let s = match todo.range(cursor..).next().or_else(|| todo.iter().next()) {
+                Some(&s) => s,
+                None => return Err("segment recovery stalled".into()),
+            };
+            todo.remove(&s);
+            cursor = s + 1;
+            let (u, w) = ring[s];
+            let found = self.quad(u, w);
+            self.faulted()?;
+            let (t1, i1, x, y) = match found {
+                Some(e) if e.3 != NONE => e,
+                _ => return Err("lost a crossing edge".into()),
+            };
             let (px, py) = (self.p(x), self.p(y));
             let convex = sgn(orient(px, py, self.p(u))) * sgn(orient(px, py, self.p(w))) < 0;
-            if convex {
-                self.flip(t1, i1);
-                stall = 0;
-                let crosses = x != a
-                    && x != c
-                    && y != a
-                    && y != c
-                    && sgn(orient(pa, pc, px)) * sgn(orient(pa, pc, py)) < 0;
-                if crosses {
-                    queue.push_back((x, y));
-                } else {
-                    new_edges.push((x, y));
-                }
+            if !convex {
+                continue;
+            }
+            self.flip(t1, i1);
+            place.remove(&key(u, w));
+            let crosses =
+                x != a && x != c && y != a && y != c && sgn(orient(pa, pc, px)) * sgn(orient(pa, pc, py)) < 0;
+            if crosses {
+                ring[s] = (x, y);
+                place.insert(key(x, y), s);
+                todo.insert(s);
             } else {
-                queue.push_back((u, w));
-                stall += 1;
-                if stall > queue.len() + 1 {
-                    return Err("segment recovery stalled".into());
+                left -= 1;
+                new_edges.push((x, y));
+            }
+            for (p, q) in [(u, y), (y, w), (w, x), (x, u)] {
+                if let Some(&s2) = place.get(&key(p, q)) {
+                    todo.insert(s2);
                 }
             }
         }
-        // Restore the Delaunay property on the new edges (the segment itself excepted).
-        let mut rounds = 0;
+        // 2. Restore the Delaunay property on the new edges (the segment itself excepted): passes
+        // over them in order until a pass flips nothing. The test depends only on the edge's two
+        // triangles, so an edge no flip has touched since its last test (as a side of the flipped
+        // quadrilateral, or as the flipped edge itself) gives the same answer and is skipped: the
+        // flips, and their order, are those of testing every edge in every pass. Earlier versions
+        // stopped after 10 000 passes, Delaunay or not; the passes now run to the end.
+        //
+        // Their cap is proven above any valid count. The m crossing edges were the diagonals of
+        // the polygon the crossed triangles form (m + 1 triangles, so at most m + 3 vertices);
+        // phase 1 flipped inside it, and the m new edges are its diagonals now. A flip here
+        // replaces one by another diagonal of the same polygon. Lift every vertex to z = x² + y²:
+        // a flip with a strict incircle test puts the lower pair of triangles over the
+        // quadrilateral, strictly lower inside it, so the lifted surface only goes down. An edge
+        // flipped away then lies strictly above the surface, and an edge of the triangulation
+        // lies on it: it never comes back. Hence at most C(m + 3, 2) < (m + 3)² flips.
+        let mut place: HashMap<(u32, u32), usize> =
+            new_edges.iter().enumerate().map(|(k, &(u, w))| (key(u, w), k)).collect();
+        let mut todo: BTreeSet<usize> = (0..new_edges.len()).collect();
+        let mut next: BTreeSet<usize> = BTreeSet::new();
+        let m3 = new_edges.len().saturating_add(3);
+        let cap = m3.saturating_mul(m3).saturating_add(1024);
+        let mut flips = 0usize;
         loop {
             let mut swapped = false;
-            for k in 0..new_edges.len() {
+            let mut from = 0usize;
+            while let Some(&k) = todo.range(from..).next() {
+                todo.remove(&k);
+                from = k + 1;
                 let (u, w) = new_edges[k];
                 if (u == a && w == c) || (u == c && w == a) {
                     continue;
                 }
-                let (t1, i1) = match self.find_edge(u, w) {
+                let (t1, i1, x, y) = match self.quad(u, w) {
                     Some(e) => e,
                     None => continue,
                 };
-                if self.is_seg(t1, i1) || self.tris[t1 as usize].n[i1] == NONE {
+                if self.is_seg(t1, i1) || y == NONE {
                     continue;
                 }
-                let t2 = self.tris[t1 as usize].n[i1];
-                let j = self.edge_index(t2, u, w);
-                let y = self.tris[t2 as usize].v[j];
                 let q = self.tris[t1 as usize].v.map(|v| self.p(v));
                 if incircle(q[0], q[1], q[2], self.p(y)) > 0.0 {
-                    let x = self.tris[t1 as usize].v[i1];
+                    flips += 1;
+                    if flips > cap {
+                        return Err("segment recovery did not converge (Delaunay flips)".into());
+                    }
                     self.flip(t1, i1);
                     new_edges[k] = (x, y);
+                    place.remove(&key(u, w));
+                    place.insert(key(x, y), k);
+                    next.insert(k);
+                    for (p, r) in [(u, y), (y, w), (w, x), (x, u)] {
+                        if let Some(&k2) = place.get(&key(p, r)) {
+                            if k2 > k {
+                                todo.insert(k2);
+                            } else {
+                                next.insert(k2);
+                            }
+                        }
+                    }
                     swapped = true;
                 }
             }
-            rounds += 1;
-            if !swapped || rounds > 10_000 {
+            if !swapped {
                 break;
             }
+            std::mem::swap(&mut todo, &mut next); // todo is empty here
         }
-        Ok(())
+        self.faulted()
     }
 
     // ------------------------------------------------------------------ carving
@@ -995,5 +1229,106 @@ impl Mesh {
             }
         }
         n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 4 x 4 box with a 3 x 3 grid of points inside; the internal id of the centre point.
+    fn grid() -> (Mesh, u32) {
+        let (x0, y0) = (120.0, 80.0);
+        let mut v = vec![[x0, y0], [x0 + 4.0, y0], [x0 + 4.0, y0 + 4.0], [x0, y0 + 4.0]];
+        for j in 1..4 {
+            for i in 1..4 {
+                v.push([x0 + i as f64, y0 + j as f64]);
+            }
+        }
+        let m = Mesh::build(&v, &[[0, 1], [1, 2], [2, 3], [3, 0]], &[]).unwrap();
+        (m, (N_SUPER + 8) as u32) // the centre, input vertex 8
+    }
+
+    /// Point the counter-clockwise link (around c) of the third triangle of c's ring, counted from
+    /// vtri[c], back at the second: a walk around c from vtri[c] then circles two triangles, never
+    /// meeting vtri[c] or a boundary. Before the guards, such a walk never ended.
+    fn corrupt_ring(m: &mut Mesh, c: u32) {
+        let (fan, closed) = m.star(c);
+        assert!(closed && fan.len() >= 4);
+        let p = fan.iter().position(|&t| t == m.vtri[c as usize]).unwrap();
+        let (t1, t2) = (fan[(p + 1) % fan.len()], fan[(p + 2) % fan.len()]);
+        let k = m.local(t2, c);
+        m.tris[t2 as usize].n[NEXT[k]] = t1;
+    }
+
+    #[test]
+    fn the_walks_record_no_fault_in_a_consistent_mesh() {
+        let (m, c) = grid();
+        assert!(m.find_edge(c, N_SUPER as u32).is_none()); // a box corner, not a neighbour
+        let (fan, closed) = m.star(c);
+        assert!(closed && !fan.is_empty());
+        assert_eq!(m.fault(), None);
+    }
+
+    /// Every vertex of this convex domain keeps one fan after carving, as every vertex has before
+    /// it: find_edge_cdt, which stops at the first ring that ends, gives find_edge's answer for
+    /// every ordered pair, edge or not.
+    #[test]
+    fn find_edge_cdt_answers_as_find_edge_where_every_vertex_has_one_fan() {
+        let (m, _) = grid();
+        let n = m.pts.len() as u32;
+        let (mut edges, mut absent) = (0, 0);
+        for a in 0..n {
+            for b in 0..n {
+                if a == b {
+                    continue;
+                }
+                let e = m.find_edge(a, b);
+                assert_eq!(m.find_edge_cdt(a, b), e, "{} -> {}", a, b);
+                if e.is_some() {
+                    edges += 1;
+                } else {
+                    absent += 1;
+                }
+            }
+        }
+        assert!(edges > 0 && absent > 0);
+        assert_eq!(m.fault(), None);
+    }
+
+    #[test]
+    fn a_ring_that_does_not_close_ends_find_edge_with_a_fault() {
+        let (mut m, c) = grid();
+        corrupt_ring(&mut m, c);
+        assert_eq!(m.find_edge(c, N_SUPER as u32), None);
+        assert_eq!(m.fault(), Some(RING_OPEN));
+    }
+
+    #[test]
+    fn a_ring_that_does_not_close_ends_star_with_a_fault() {
+        let (mut m, c) = grid();
+        corrupt_ring(&mut m, c);
+        let (_, closed) = m.star(c);
+        assert!(!closed);
+        assert_eq!(m.fault(), Some(RING_OPEN));
+    }
+
+    #[test]
+    fn a_ring_linking_a_triangle_without_its_vertex_is_a_fault() {
+        let (mut m, c) = grid();
+        let t0 = m.vtri[c as usize];
+        let other = (0..m.tris.len() as u32).find(|&t| m.tris[t as usize].alive && !m.tris[t as usize].v.contains(&c)).unwrap();
+        let k = m.local(t0, c);
+        m.tris[t0 as usize].n[NEXT[k]] = other;
+        assert_eq!(m.find_edge(c, N_SUPER as u32), None);
+        assert_eq!(m.fault(), Some(RING_LINK));
+    }
+
+    #[test]
+    fn a_segment_from_a_corrupted_ring_is_an_error_not_a_spin() {
+        let (mut m, c) = grid();
+        corrupt_ring(&mut m, c);
+        let err = m.insert_segment(c, N_SUPER as u32, 0).unwrap_err();
+        assert_eq!(err, RING_OPEN);
     }
 }

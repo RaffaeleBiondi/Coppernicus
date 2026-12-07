@@ -28,6 +28,10 @@ m.refine(28.0, 0.002, 1_000_000, "area")   # min angle (deg), max area, point ca
 points, triangles = m.export()             # (N, 2) float64, (M, 3) int64, counter-clockwise
 ```
 
+Errors are `ValueError`: a PSLG the constructor cannot triangulate (crossing segments, for
+example), or a corrupted triangulation met during a refinement. After the latter, every method
+that reads or changes the mesh raises it again; the mesh is not to be used.
+
 The algorithms, the determinism rules and every source used are in
 [DESIGN.md](https://github.com/RaffaeleBiondi/Coppernicus/blob/main/tools/mesher_rs/DESIGN.md);
 the source is in

@@ -61,3 +61,21 @@ def test_make_examples_writes_the_committed_fields_example(tmp_path):
     for name in ("fields.kicad_pcb", "fields.coppernicus.yml"):         # as text: any line ending
         assert (tmp_path / name).read_text(encoding="utf-8") == \
             (FIELDS_PROJECT.parent / name).read_text(encoding="utf-8"), name
+
+
+def test_the_si_examples_board_is_a_kicad_file_giving_its_dielectrics_eps_r_and_tan_d():
+    """Plan Q8 (a), brief 2.6: the SI example projects name examples/si/si.kicad_pcb, a synthetic KiCad
+    board make_examples writes, and the SI stackup reader takes every dielectric's eps_r and tan_d
+    from it ("board"), as from a user's file, never a default."""
+    from coppernicus.engine.board import Board
+    from coppernicus.engine.si.stackup import board_si_stackup
+    si = sorted((ROOT / "examples" / "si").glob("*.coppernicus.yml"))
+    assert [p.name for p in si] == ["si-ibis.coppernicus.yml", "si-line.coppernicus.yml",
+                                    "si-relaxed.coppernicus.yml", "si-tight.coppernicus.yml"]
+    assert {Project.load(p).board_path().name for p in si} == {"si.kicad_pcb"}
+    stackup = board_si_stackup(Board.open(ROOT / "examples" / "si" / "si.kicad_pcb"))
+    assert len(stackup.dielectrics) == 3
+    for d in stackup.dielectrics:
+        for sub in d.sublayers:
+            assert (sub.epsilon_r.value, sub.epsilon_r.source) == (4.5, "board")
+            assert (sub.loss_tangent.value, sub.loss_tangent.source) == (0.02, "board")

@@ -45,4 +45,11 @@ SOLVE_FAILED = "solve_failed"
 MESHER_UNAVAILABLE = "mesher_unavailable"  # an unknown mesher, or one not installed here
 SOLVE_TOO_LARGE = "solve_too_large"      # its estimate exceeds this machine's memory; confirm to run
 CANCELLED = "cancelled"
+# SI (0.6): a channel the extraction refuses before anything is solved (service/si.py)
+SI_NOT_CONFIRMED = "si_not_confirmed"      # a reference net or series-part value not confirmed
+SI_VALUE_CHANGED = "si_value_changed"      # a confirmed series part whose board Value changed since
+SI_CHANNEL_INVALID = "si_channel_invalid"  # a pin, part, net or layer the channel cannot have
+SI_CHANNEL_BLOCKED = "si_channel_blocked"  # the proposal's errors or ambiguities (copper, paths)
+SI_IBIS_NOT_IN_LIBRARY = "si_ibis_not_in_library"  # an IBIS channel's model file is not in the library
+SI_IBIS_INVALID = "si_ibis_invalid"        # an IBIS model, package or file that cannot be used as named
 INTERNAL_ERROR = "internal_error"

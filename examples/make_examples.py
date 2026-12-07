@@ -11,6 +11,10 @@ then try them:
     uv run coppernicus ac examples/pdn/pdn.coppernicus.yml --out results/pdn
     uv run coppernicus noise examples/noise/noise.coppernicus.yml --out results/noise
     uv run coppernicus tolerance examples/tolerance/tolerance.coppernicus.yml --out results/tolerance
+    uv run coppernicus si extract examples/si/si-relaxed.coppernicus.yml --out results/si
+    uv run coppernicus si solve examples/si/si-relaxed.coppernicus.yml --out results/si --html
+    uv run coppernicus si ibis import examples/si/synthetic_io33.ibs
+    uv run coppernicus si solve examples/si/si-ibis.coppernicus.yml --out results/si
 
 ``demo``: one rail, three loads, a tight drop budget. ``power_chain``: a whole power tree
 (12 V input, switcher, ferrite, remote-sensed LDO, ground pins), copied from KiPI's
@@ -49,11 +53,41 @@ LOAD with a 1 A step at 1 A/µs and U1's bandwidth 100 kHz for KiPI's transient 
 shown, never judged). From one run: DC drop 27.05 mV below, accuracy 18 mV, ripple at LOAD
 7.88 / 10.57 mV, so the total is 82.94 / 58.57 mV; ``tolerance.coppernicus.yml``'s ±6 % (108 mV)
 holds with every part known, and ``tolerance-tight.coppernicus.yml``'s ±3 % (54 mV) fails.
+
+``si``: signal integrity (0.6, Tasks 1.8, 1.9 and 2.6) on a synthetic board, ``si.kicad_pcb``: a
+clock from U1.1 through the series resistor R1 (Value 33R, a 0402 by the driver) to U2.1, 0.35 mm
+F.Cu tracks 0.2 mm over a GND plane on In1.Cu, the dielectrics' εr 4.5 and tanδ 0.02 in the
+file's stackup (as a user's board gives them), both solder masks 0.01 mm thick with no εr (so the
+cited default, whose Z0 range the SI tests show). The channel CLK is entered as ``coppernicus si
+propose examples/si/si.kicad_pcb --driver U1.1`` suggests it, with R1's value and the GND reference
+on In1.Cu confirmed, and a simple driver (20 Ω, 3.3 V, 100 ps 10-90 %), a receiver of 2 pF with
+the JESD8 LVCMOS 3.3 V thresholds the user chose, and a 100 MHz clock of two periods. Each
+section's Z0 is judged with its estimated extraction error against the channel's Z0 limits: the
+line is about 48.7 Ω with an estimated error of about 0.2 % (a band of about ±0.1 Ω). ``si
+solve`` runs its transient: R1 and the driver make about 53 Ω at the line's start, so the
+receiver sees a clean edge (overshoot about 0.02 V) about 294 ps after the driver's pad.
+``si-relaxed.coppernicus.yml`` (45..55 Ω, overshoot 1 V, delay at most 1 ns) passes (exit 0);
+``si-tight.coppernicus.yml`` (50.5..51.5 Ω, delay at most 0.1 ns) fails on both (exit 1).
+``si-line.coppernicus.yml``: the closed-form channel LINE on the same board (U3.1 -> 40 mm of
+F.Cu -> U4.1, the same driver, an open receiver), whose plateaus and delay the tests check
+against their known answer. ``si-ibis.coppernicus.yml`` (Task 3.3): the channel CLK with the I/O
+buffer SYN_LVC33_DRV12 of the tests' synthetic IBIS file (``synthetic_io33.ibs`` and its ``.pkg``,
+copied here: invented numbers, ``tests/si_refs/ibis_truth.py``) as its driver and its receiver, the
+si.models entry as ``coppernicus si ibis import`` suggests it, a 50 MHz clock of two periods, solved
+at the corners typ, min and max, the receiver's thresholds and overshoot limits the file's. Import the
+file into your IBIS library first (the second command above; its .pkg comes with it): it passes (exit
+0), the receiver about 0.31 ns after the driver's pad at typ. The board's pads (U1.1, U2.1) are not
+in the file's [Pin] (spec A12): the file's [Package] is used, with warnings saying so.
 """
 
+import itertools
+import os
+import shutil
+import tempfile
 from pathlib import Path
 
 from coppernicus.engine.synthetic import (
+    OZ1,
     ac_decap_board,
     ac_decap_project,
     coupled_noise_board,
@@ -127,6 +161,170 @@ def write_tolerance_example(folder: Path, board: bool = True) -> None:
         tolerance_project(tol_pct).save(folder / f"{name}.coppernicus.yml")
 
 
+SI_NETS = ("CLK_DRV", "CLK")               # the driver's side of R1, the line to the receiver
+SI_R_X = (4.5, 5.5)                         # R1's pads (mm): by the driver
+SI_X1 = 40.0                                # the receiver U2.1 (mm)
+
+
+# The solve-level content (Task 2.6): simple models, synthetic numbers.
+SI_DRIVER = {"r_out_ohm": 20.0, "v_high_v": 3.3, "edge_10_90_s": 100e-12}
+SI_RECEIVER_C_F = 2e-12                     # CLK's receiver input capacitance (LINE's: none, an open end)
+SI_THRESHOLDS = "jesd8_lvcmos33"            # JESD8 LVCMOS 3.3 V: VIL 0.8 V, VIH 2.0 V (the user's choice)
+SI_CLOCK = {"kind": "clock", "frequency_hz": 100e6, "periods": 2, "delay_s": 0.1e-9}
+SI_LINE_Y = 20.0                            # the closed-form channel LINE: U3.1 -> U4.1 (mm)
+SI_ER, SI_TAN_D = 4.5, 0.02                 # the board file's dielectrics
+# The IBIS example (Task 3.3): the tests' synthetic file (invented numbers, tests/si_refs/ibis_truth.py)
+SI_IBIS_DATA = ROOT.parent / "tests" / "data" / "ibis"
+SI_IBIS_FILES = ("synthetic_io33.ibs", "synthetic_io33.pkg")
+SI_IBIS_BUFFER = "SYN_LVC33_DRV12"          # its I/O buffer: [Ramp], waveforms, Vinl/Vinh, S_overshoot
+SI_IBIS_CLOCK = {**SI_CLOCK, "frequency_hz": 50e6}   # half periods of 10 ns: the min corner settles
+SI_IBIS_LIMITS = {"z0_min_ohm": 45.0, "z0_max_ohm": 55.0, "delay_max_s": 1e-9, "ringback_margin_v": 0.3}
+# (z0 limits, waveform limits) per project: relaxed passes, tight fails on both
+SI_PROJECTS = {"si-relaxed": ((45.0, 55.0), {"overshoot_v": 1.0, "delay_max_s": 1e-9}),
+               "si-tight": ((50.5, 51.5), {"overshoot_v": 1.0, "delay_max_s": 0.1e-9})}
+
+
+def si_project(z0_min_ohm: float, z0_max_ohm: float, limits=None, board: str = "si.kicad_pcb") -> Project:
+    """The SI example's project: the channel CLK as confirmed from ``si propose``, with Z0 limits,
+    and (Task 2.6) its simple driver and receiver, a 100 MHz clock and the waveform ``limits``."""
+    channel = {"name": "CLK",
+               "series_parts": {"R1": {"resistance_ohm": 33.0, "from_value": "33R", "confirmed": True}},
+               "reference_nets": {"In1.Cu": [{"net": "GND", "confirmed": True}]},
+               "driver": {"pin": "U1.1", "confirmed": True, "simple": dict(SI_DRIVER)},
+               "receivers": [{"pin": "U2.1", "confirmed": True, "thresholds": SI_THRESHOLDS,
+                              "simple": {"c_in_f": SI_RECEIVER_C_F}}],
+               "stimulus": dict(SI_CLOCK),
+               "limits": {"z0_min_ohm": z0_min_ohm, "z0_max_ohm": z0_max_ohm, **(limits or {})}}
+    return Project.from_dict({"board": board, "si": {"channels": [channel]}})
+
+
+def si_line_project() -> Project:
+    """The closed-form channel (E4 M2 gate): LINE, a simple driver into one uniform 40 mm line and an
+    open receiver (no input capacitance), one step."""
+    channel = {"name": "LINE",
+               "reference_nets": {"In1.Cu": [{"net": "GND", "confirmed": True}]},
+               "driver": {"pin": "U3.1", "confirmed": True, "simple": dict(SI_DRIVER)},
+               "receivers": [{"pin": "U4.1", "confirmed": True, "thresholds": SI_THRESHOLDS,
+                              "simple": {"c_in_f": 0.0}}],
+               "stimulus": {"kind": "step", "delay_s": 0.1e-9, "stop_s": 6e-9},
+               "limits": {"overshoot_v": 2.0, "delay_max_s": 1e-9}}
+    return Project.from_dict({"board": "si.kicad_pcb", "si": {"channels": [channel]}})
+
+
+def _q(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def write_si_kicad_pcb(path: Path) -> Path:
+    """The SI example's board as a ``.kicad_pcb`` (plan Q8 a): U1.1 (0, 0) -> R1 -> U2.1 (module
+    docstring ``si``), its dielectrics carrying εr and tanδ as a user's file does, both solder masks
+    0.01 mm thick (KiCad's default) with no εr, so the masks' εr is the cited default whose range the
+    materials-range gate shows (Step D review V, I1), plus the closed-form channel LINE (U3.1 -> 40 mm
+    of 0.35 mm F.Cu -> U4.1 at y = 20 mm) over the same GND plane on In1.Cu. Lines joined with LF (the
+    same bytes on every system); synthetic numbers only."""
+    drv, clk = SI_NETS
+    mask_mm = 0.01                  # both solder masks: KiCad's default thickness, no epsilon_r given
+    nets = ["", drv, clk, "GND", "LINE"]
+    code = {n: i for i, n in enumerate(nets)}
+    ids = (f"00000000-0000-4000-8000-{n:012d}" for n in itertools.count(1))
+    y1, x1, w = SI_LINE_Y, SI_X1, 0.35
+    rx = (SI_R_X[0] + SI_R_X[1]) / 2
+    parts = [  # (ref, footprint, value, x, y, [(pad, dx, net, size)])
+        ("U1", "Synthetic:Pad", "DRIVER", 0.0, 0.0, [("1", 0.0, drv, 0.6)]),
+        ("R1", "Resistor_SMD:R_0402_1005Metric", "33R", rx, 0.0,
+         [("1", SI_R_X[0] - rx, drv, 0.5), ("2", SI_R_X[1] - rx, clk, 0.5)]),
+        ("U2", "Synthetic:Pad", "RECEIVER", x1, 0.0, [("1", 0.0, clk, 0.6)]),
+        ("U3", "Synthetic:Pad", "DRIVER", 0.0, y1, [("1", 0.0, "LINE", 0.6)]),
+        ("U4", "Synthetic:Pad", "RECEIVER", x1, y1, [("1", 0.0, "LINE", 0.6)])]
+    tracks = [(drv, (0.0, 0.0), (SI_R_X[0], 0.0)), (clk, (SI_R_X[1], 0.0), (x1, 0.0)),
+              ("LINE", (0.0, y1), (x1, y1))]
+
+    def diel(n: int, kind: str) -> str:
+        return (f'    (layer "dielectric {n}" (type "{kind}") (thickness 0.2) (material "FR4") '
+                f"(epsilon_r {SI_ER}) (loss_tangent {SI_TAN_D}))")
+
+    def mask(name: str, side: str) -> str:
+        return f'    (layer "{name}" (type "{side} Solder Mask") (thickness {mask_mm:g}))'
+    cu = [f'    (layer "{name}" (type "copper") (thickness {OZ1}))'
+          for name in ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu")]
+    lines = ['(kicad_pcb (version 20240108) (generator "pcbnew") (generator_version "8.0")',
+             f"  (general (thickness {4 * OZ1 + 0.6:g}))",
+             '  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal) '
+             '(44 "Edge.Cuts" user))',
+             "  (setup (stackup", mask("F.Mask", "Top"), cu[0], diel(1, "prepreg"), cu[1], diel(2, "core"),
+             cu[2], diel(3, "prepreg"), cu[3], mask("B.Mask", "Bottom") + "))"]
+    lines += [f"  (net {i} {_q(n)})" for i, n in enumerate(nets)]
+    for ref, fp, value, x, y, pads in parts:
+        lines.append(f'  (footprint {_q(fp)} (layer "F.Cu") (uuid "{next(ids)}") (at {x:g} {y:g})')
+        for name, text in (("Reference", ref), ("Value", value)):
+            lines.append(f'    (property {_q(name)} {_q(text)} (at 0 0 0) (layer "F.Fab") '
+                         f'(uuid "{next(ids)}"))')
+        for pad, dx, net, size in pads:
+            lines.append(f'    (pad {_q(pad)} smd rect (at {dx:g} 0) (size {size:g} {size:g}) '
+                         f'(layers "F.Cu") (net {code[net]} {_q(net)}) (uuid "{next(ids)}"))')
+        lines.append("  )")
+    for net, (xa, ya), (xb, yb) in tracks:
+        lines.append(f'  (segment (start {xa:g} {ya:g}) (end {xb:g} {yb:g}) (width {w:g}) (layer "F.Cu") '
+                     f'(net {code[net]}) (uuid "{next(ids)}"))')
+    pts = f"(pts (xy -5 -5) (xy {x1 + 5:g} -5) (xy {x1 + 5:g} {y1 + 5:g}) (xy -5 {y1 + 5:g}))"
+    lines += [f'  (zone (net {code["GND"]}) (net_name "GND") (layer "In1.Cu") (uuid "{next(ids)}") '
+              "(hatch edge 0.5)",
+              "    (connect_pads (clearance 0.2)) (min_thickness 0.2) (filled_areas_thickness no)",
+              "    (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))",
+              f"    (polygon {pts})", f'    (filled_polygon (layer "In1.Cu") {pts}))',
+              f"  (gr_rect (start -5 -5) (end {x1 + 5:g} {y1 + 5:g}) (stroke (width 0.1) (type default)) "
+              f'(fill none) (layer "Edge.Cuts") (uuid "{next(ids)}"))', ")"]
+    path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+    return path
+
+
+def si_ibis_models(ibs: Path) -> list:
+    """The si.models entries ``coppernicus si ibis import`` suggests for the IBIS file ``ibs``, made in
+    a temporary IBIS library (never the user's), so the example names the file by its sha256."""
+    from coppernicus.ibis_library import ENV_LIBRARY
+    from coppernicus.service.ibis import import_ibis
+    before = os.environ.get(ENV_LIBRARY)
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ[ENV_LIBRARY] = str(Path(tmp) / "library")
+        try:
+            return import_ibis(ibs)["project_models"]
+        finally:
+            if before is None:
+                os.environ.pop(ENV_LIBRARY, None)
+            else:
+                os.environ[ENV_LIBRARY] = before
+
+
+def si_ibis_project(models: list) -> Project:
+    """The IBIS example (Task 3.3): the channel CLK of ``si-relaxed`` with the synthetic file's I/O
+    buffer as its driver and its receiver (``models``: the import's suggestion), at the corners typ, min
+    and max (D9); the receiver's thresholds and overshoot limits are the file's."""
+    (model,) = models
+    ends = {"model": model["name"], "buffer": SI_IBIS_BUFFER}
+    channel = {"name": "CLK",
+               "series_parts": {"R1": {"resistance_ohm": 33.0, "from_value": "33R", "confirmed": True}},
+               "reference_nets": {"In1.Cu": [{"net": "GND", "confirmed": True}]},
+               "driver": {"pin": "U1.1", "confirmed": True, **ends},
+               "receivers": [{"pin": "U2.1", "confirmed": True, **ends}],
+               "stimulus": dict(SI_IBIS_CLOCK),
+               "limits": dict(SI_IBIS_LIMITS)}
+    return Project.from_dict({"board": "si.kicad_pcb", "si": {"models": models, "channels": [channel]}})
+
+
+def write_si_example(folder: Path) -> None:
+    """``si.kicad_pcb`` (the board the projects name), the pair ``si-relaxed`` (passes) and
+    ``si-tight`` (fails), ``si-line`` (the closed-form channel) and ``si-ibis`` (the synthetic IBIS
+    driver and receiver), with its copies of the synthetic .ibs and .pkg."""
+    folder.mkdir(parents=True, exist_ok=True)
+    write_si_kicad_pcb(folder / "si.kicad_pcb")
+    for name, (z0, limits) in SI_PROJECTS.items():
+        si_project(*z0, limits).save(folder / f"{name}.coppernicus.yml")
+    si_line_project().save(folder / "si-line.coppernicus.yml")
+    for name in SI_IBIS_FILES:
+        shutil.copyfile(SI_IBIS_DATA / name, folder / name)
+    si_ibis_project(si_ibis_models(folder / SI_IBIS_FILES[0])).save(folder / "si-ibis.coppernicus.yml")
+
+
 def main(board: bool = True):
     HERE.mkdir(exist_ok=True)
     if board:
@@ -170,6 +368,11 @@ def main(board: bool = True):
     # Tolerance stack-up: the noise board's load U2 with every part of its stack-up known.
     write_tolerance_example(ROOT / "tolerance")
     print(f"Wrote {ROOT / 'tolerance'}")
+
+    # Signal integrity: a series-terminated clock, each section's Z0 judged against the channel's
+    # limits, the extraction's accuracy reported (0.6 M1).
+    write_si_example(ROOT / "si")
+    print(f"Wrote {ROOT / 'si'}")
 
 
 if __name__ == "__main__":

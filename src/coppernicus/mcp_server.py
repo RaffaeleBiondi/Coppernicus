@@ -60,6 +60,33 @@ ask the user before confirm_large. Set up a project for the user with
 write_project (read_project to see one); describe it as KiCad fields with propose_fields (the
 user pastes them; KiCad files are never written). Before/after a change in KiCad:
 compare_revisions. One standard copper weight up or down on a layer: copper_step.
+Signal integrity (0.6, single lines): si_propose_channel (nothing in it is confirmed: show it; the
+user confirms each series value, reference net, driver and receiver, saved with write_project's
+si; nothing unconfirmed is simulated) -> si_extract
+(Z0 and delay per section, each with its estimated extraction error) -> si_solve (waveforms,
+measurements, verdicts) -> si_sweep (one channel solved per value of the project's sweeps: corners,
+series_r_ohm, buffers, c_load_f, si.stackup_variants; one kind at a time around the nominal, each
+IBIS run over its corners, compared run by run) -> si_export_spice (the built channel as an ngspice
+netlist, never run by Coppernicus). IBIS models come from the user's IBIS library only:
+si_ibis_import copies a file the user gave into it (nothing else is written), si_ibis_list shows
+the library, si_ibis_inspect what Coppernicus reads and uses of a file; vendor files are often
+confidential: never quote their contents. A channel whose model file is not in the library is not
+solved (si_ibis_not_in_library); its hint says to import the file. si_solve, si_sweep and
+si_export_spice are heavy: each makes its estimate first and puts it in the result; over this
+machine's memory or the run budget's steps the call is refused (solve_too_large): tell the user the
+estimate and ask before confirm_large, never confirm on your own. Receivers are judged only against
+the IBIS model's Vinh/Vinl and [Model Spec] limits, a JESD8 preset the user chose, or thresholds
+and limits the user set, each verdict citing its source: never invent a threshold or a limit, nor
+write one into the project the user did not give. not_judged is an answer, never a pass: report
+each item with its reason and what would judge it. Accuracy (the extraction error, timestep_err_v,
+the unmodelled-loss warning) is reported, never a fail. si_extract, si_solve and si_sweep take quick
+(opt-in): two coarse solves per cut and a pessimistic estimate per section, judged against the
+project's si.options.quick_error_pct (default 5 %); a section above it is a warning only, and near a
+limit quick leaves more not judged: use the full level (the default) there. extraction_mode in each
+result says which ran. They also take super_quick (opt-in, not with quick): an 8h and a 4h solve
+per cut at a fixed window, indicative values only and no verdict (every item not judged, never a
+fail): never base a decision on it; say it is a super quick result and pass on its disclaimer.
+Change quick_error_pct or merge_tolerance_pct only when the user asks.
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in
 KiCad's frame (y down); layer names as in KiCad. Board files are only read.
 Verdicts (pass/fail) only against the limits the user gives; without limits results are
@@ -315,11 +342,267 @@ def _dump(model: Optional[BaseModel]) -> Optional[dict]:
     return None if model is None else model.model_dump(exclude_none=True)
 
 
+# ------------------------------------------------- si ibis (Task 3.5: the user's IBIS library, D15, D17)
+
+def _register_si_ibis_tools(mcp: MCPServer) -> None:
+    """si_ibis_import (WRITES_FILE: it copies into the user's IBIS library only, D17), si_ibis_list and
+    si_ibis_inspect (READ_ONLY; Task 3.4), over :mod:`coppernicus.service.ibis`."""
+
+    @mcp.tool(annotations=WRITES_FILE)
+    def si_ibis_import(path: Annotated[str, Field(
+            description="Absolute path of the .ibs or .pkg file the user gave (only read).")]
+                       ) -> dict[str, Any]:
+        """Copy an IBIS (.ibs) file, with the .pkg file next to it that its [Package Model] names, or a
+        .pkg file, into the user's IBIS library (a folder outside every project, by default
+        Coppernicus/IBIS in the user's Documents, made on this first need; the path is returned).
+        Nothing else is written: not the project, not the original. The file is read first: one that
+        does not parse is refused (ibis_invalid). Re-importing the same bytes changes nothing. Returns
+        each file's reference {library, sha256} (what a project's si.models entry names) and
+        project_models, one si.models entry per component, checked by the project loader. Vendor
+        IBIS files are often confidential: never quote their contents."""
+        if not Path(path).is_absolute():
+            return _error_result({"code": E.INVALID_INPUT, "message": f"{path!r} is not an absolute path",
+                                  "hint": "give the absolute path of the .ibs or .pkg file"})
+        from coppernicus.service import ibis as service
+        return _call("si_ibis_import", service.import_ibis, path)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def si_ibis_list() -> dict[str, Any]:
+        """The user's IBIS library: its folder (library_status "not created yet" until the first
+        import), where the folder comes from (library_source: environment, setting or default) and
+        each file's name, sha256, size_bytes, components, models and package models; intact false:
+        the file changed since it was imported, and projects that use it are refused until it is
+        imported again. Nothing is written."""
+        from coppernicus.service import ibis as service
+        return _call("si_ibis_list", service.list_ibis)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def si_ibis_inspect(
+            file: Annotated[str, Field(description=(
+                "Absolute path of a .ibs or .pkg file the user gave (only read), or the bare name of a file "
+                "in the user's IBIS library (as si_ibis_list shows it)."))],
+            sha256: Annotated[Optional[str], Field(description=(
+                "The sha256 of the library file, when the library holds several files of that name "
+                "(si_ibis_list shows them); looks in the library only."))] = None) -> dict[str, Any]:
+        """What Coppernicus reads and uses of one IBIS (.ibs) or package (.pkg) file: every keyword of
+        the file listed used or ignored, with the reason (informational, unsupported in 0.6, out of
+        scope, not read where it stands, unknown: never dropped; the lines that start with '[' and are
+        not keyword lines: one ignored entry, malformed, with a warning); each model's status (unsupported
+        and why, reduced accuracy with one waveform or [Ramp] only, [Ramp] inconsistent with the
+        waveforms, with the numbers) and [Model Spec] (units in the keys); each [Pin] row's package at
+        each corner and where it comes from; the package models (mutual terms: the diagonal is used);
+        the reader's diagnostics and the limits hit. For a .ibs, the .pkg files that define its
+        [Package Model]s are read too (next to it, or in the library). Nothing is written. Vendor IBIS
+        files are often confidential: never quote their contents."""
+        from coppernicus.service import ibis as service
+        if Path(file).is_absolute():
+            return _call("si_ibis_inspect", service.ibis_inspect, file, sha256=sha256)
+        if Path(file).name != file:
+            return _error_result({"code": E.INVALID_INPUT, "message": f"{file!r} is not an absolute path nor "
+                                  "a library file name",
+                                  "hint": "give the absolute path of the .ibs or .pkg file, or the name of a "
+                                          "file in the IBIS library (si_ibis_list)"})
+        return _call("si_ibis_inspect", service.ibis_inspect, file, sha256=sha256, library_only=True)
+
+
+# ------------------------------------------------------------- si (Task 2.6: propose, extract, solve)
+
+def _register_si_tools(mcp: MCPServer, session: Session) -> None:
+    """si_propose_channel (READ_ONLY: it reads the board), si_extract, si_solve and si_sweep (WRITES_FILE, as
+    the PDN solve tools: they read the board and the project and write their CSV, PNG and summary files
+    into this server's output folder) and si_export_spice (WRITES_FILE: the netlist), over
+    :mod:`coppernicus.service.si`, the path the CLI takes (A1)."""
+    from coppernicus.service import si as service
+
+    @mcp.tool(annotations=READ_ONLY)
+    def si_propose_channel(board_path: Annotated[str, Field(
+                               description="Absolute path to the board file (.kicad_pcb, ...).")],
+                           net: Annotated[Optional[str], Field(
+                               description="The channel's start net (or give driver).")] = None,
+                           driver: Annotated[Optional[str], Field(
+                               description="The driver pin 'REF.PIN' (e.g. 'U1.1'): its net starts the "
+                                           "channel.")] = None,
+                           window_mm: Annotated[Optional[float], Field(
+                               description="How far from the channel's copper reference candidates are "
+                                           "looked for, mm (default: 30 x the nearest dielectric).")] = None,
+                           ) -> dict[str, Any]:
+        """An SI channel proposal, as `coppernicus si propose --json`: the nets from the driver through
+        series parts (values read from their KiCad Value), shunt parts, end points, the driver
+        candidates and receivers, the reference nets per layer with their overlap, issues, and the
+        si: channels: entry to save. NOTHING in it is confirmed: show it to the user, who confirms
+        each series value and reference net (write_project with si) before si_extract or si_solve."""
+        return _call("si_propose_channel", service.si_propose_channel, board_path, net=net, driver=driver,
+                     window_mm=window_mm, session=session)
+
+    @mcp.tool(annotations=WRITES_FILE)
+    def si_extract(project_path: Annotated[str, Field(description="Absolute path to a "
+                                                                  "*.coppernicus.yml project file.")],
+                   ctx: Context,
+                   channels: Annotated[Optional[list[str]], Field(
+                       description="Channels to extract (default: every one).")] = None,
+                   quick: Annotated[bool, Field(
+                       description="The quick level (opt-in): a 4h and a 2h solve per section, no "
+                                   "extrapolation, box check or skin factor; each Z0 and delay estimated "
+                                   "from its 4h -> 2h change, within the target when at most the "
+                                   "project's si.options.quick_error_pct (default 5 %, at most 10); each "
+                                   "section flagged quick, one warning per channel.")] = False,
+                   super_quick: Annotated[bool, Field(
+                       description="The super quick level (opt-in, not with quick): an 8h and a 4h solve per "
+                                   "section at a fixed window, no material ranges; indicative values only, "
+                                   "no verdict (every item not judged); each section flagged super_quick, "
+                                   "the disclaimer in the result. Never for a decision: use quick or the "
+                                   "full level.")] = False,
+                   ) -> dict[str, Any]:
+        """The line constants of the project's SI channels, as `coppernicus si extract --json`: per
+        channel its routes and sections (Z0, delay, R, L, C, G per length) with each one's estimated
+        extraction error, the discontinuities, and each section's Z0 band judged against the
+        channel's limits z0_min_ohm / z0_max_ohm (inside passes, outside fails, across a limit not
+        judged; without limits nothing is judged). The accuracy is reported, never a fail. A channel
+        with an unconfirmed reference net or series value is blocked (its entry gives the error),
+        the others run. Each channel's `estimate` counts what it solves: the cuts, the relevance
+        distance's cuts and the material ranges' 2h solves, less those cached (not refused: memory
+        per cut is small). Files go to this server's output folder."""
+        bridge = _Bridge(ctx)
+        return _call("si_extract", service.si_extract, project_path, channels, progress=bridge.progress,
+                     cancelled=bridge.cancelled, session=session, quick=quick, super_quick=super_quick)
+
+    @mcp.tool(annotations=WRITES_FILE)
+    def si_solve(project_path: Annotated[str, Field(description="Absolute path to a "
+                                                                "*.coppernicus.yml project file.")],
+                 ctx: Context,
+                 channels: Annotated[Optional[list[str]], Field(
+                     description="Channels to solve (default: every one).")] = None,
+                 confirm_large: Annotated[bool, Field(
+                     description="Solve even when the estimate exceeds this machine's memory or the run "
+                                 "budget's steps (otherwise refused with the estimate: solve_too_large). Ask "
+                                 "the user first.")] = False,
+                 quick: Annotated[bool, Field(
+                     description="The quick level (opt-in): a 4h and a 2h solve per section, no "
+                                 "extrapolation, box check or skin factor; each Z0 and delay estimated from "
+                                 "its 4h -> 2h change, within the target when at most the project's "
+                                 "si.options.quick_error_pct (default 5 %, at most 10); each section "
+                                 "flagged quick, one warning per channel.")] = False,
+                 super_quick: Annotated[bool, Field(
+                     description="The super quick level (opt-in, not with quick): an 8h and a 4h solve per "
+                                 "section at a fixed window, no material ranges; indicative values only, "
+                                 "no verdict (every item not judged); each section flagged super_quick, the "
+                                 "disclaimer in the result. Never for a decision: use quick or the full "
+                                 "level.")] = False,
+                 ) -> dict[str, Any]:
+        """The SI channels' transient, as `coppernicus si solve --json`: each channel extracted, built
+        and solved at an accepted time step per corner (simple models: one corner, nominal; a channel
+        with an IBIS end: its driver's corners, typ, min and max by default, the model resolved in the
+        user's IBIS library, a model not there leaving its channel not judged), every probe measured
+        (levels, overshoot, rise and fall, settling, ringback, noise margins) and the delays pad to
+        pad; the receivers judged against their thresholds and the channel's limits, with the source
+        of each limit (D8); its Z0 sections as si_extract judges them. Each
+        corner gives its accuracy (timestep_err_v, the extraction's error): reported, never a fail.
+        Without thresholds or limits nothing is judged (do not invent them: ask the user, or a
+        JESD8 preset the user chooses). Heavy: the estimate (extraction cuts and time, transient
+        steps, memory and time) is in the result; over this machine's memory or the run budget's
+        steps nothing is solved and the call is refused (solve_too_large) unless confirm_large; a
+        channel over the budget while it runs is that channel's error, the others kept. Progress
+        reports each stage and the transient's percent. Waveform CSV and PNG and the Z0 PNG go to
+        this server's output folder (paths in the result)."""
+        bridge = _Bridge(ctx)
+        return _call("si_solve", service.solve_si, project_path, channels, confirm_large=confirm_large,
+                     progress=bridge.progress, cancelled=bridge.cancelled, session=session, quick=quick,
+                     super_quick=super_quick)
+
+    @mcp.tool(annotations=WRITES_FILE)
+    def si_export_spice(project_path: Annotated[str, Field(description="Absolute path to a "
+                                                                       "*.coppernicus.yml project file.")],
+                        ctx: Context,
+                        channel: Annotated[Optional[str], Field(
+                            description="The channel (needed when the project has several).")] = None,
+                        path: Annotated[Optional[str], Field(
+                            description="Absolute path of the netlist to write (.cir, .sp or .spice; "
+                                        "replaced if it exists); default: this server's output "
+                                        "folder.")] = None,
+                        corner: Annotated[Optional[str], Field(
+                            description="The corner (simple models: nominal; IBIS: typ, min or max); "
+                                        "default: typ for a channel with an IBIS end, nominal "
+                                        "otherwise.")] = None,
+                        confirm_large: Annotated[bool, Field(
+                            description="Solve even when the estimate exceeds this machine's memory or the "
+                                        "run budget's steps. Ask the user first.")] = False,
+                        ) -> dict[str, Any]:
+        """One SI channel's built circuit as an ngspice netlist, as `coppernicus si export --json`: the
+        channel solved as si_solve does, then written at the corner's accepted step (.tran h window 0
+        h) with Coppernicus's version, the channel and the assumptions in its header; only element
+        lines, .tran and .end (never .control, shell or .include). Returns the file, its size, the
+        step and stop, and each probe's netlist vector (e.g. v(n3_clk)). Coppernicus never runs the
+        netlist: it is for the user's own simulator."""
+        if path is not None and not Path(path).is_absolute():
+            return _error_result({"code": E.INVALID_INPUT, "message": f"{path!r} is not an absolute path",
+                                  "hint": "give the absolute path of the .cir file, or none for the output "
+                                          "folder"})
+        bridge = _Bridge(ctx)
+        return _call("si_export_spice", service.si_export_spice, project_path, channel, path, corner=corner,
+                     confirm_large=confirm_large, progress=bridge.progress, cancelled=bridge.cancelled,
+                     session=session)
+
+    @mcp.tool(annotations=WRITES_FILE)
+    def si_sweep(project_path: Annotated[str, Field(description="Absolute path to a "
+                                                                "*.coppernicus.yml project file.")],
+                 ctx: Context,
+                 channel: Annotated[Optional[str], Field(
+                     description="The channel (needed when the project has several).")] = None,
+                 kinds: Annotated[Optional[list[str]], Field(
+                     description="The kinds to sweep: corners, series_r_ohm, buffers, c_load_f, "
+                                 "stackup_variants (default: every kind the project defines for the "
+                                 "channel; corners for a channel with an IBIS end).")] = None,
+                 confirm_large: Annotated[bool, Field(
+                     description="Sweep even when a run's estimate (its first pair, as si_solve's channel) "
+                                 "exceeds this machine's memory or the run budget's steps (otherwise refused "
+                                 "with that run's estimate as soon as it is built, before any transient: "
+                                 "solve_too_large). The sweep's totals (expected and worst case) are "
+                                 "reported, never refused. Ask the user first.")] = False,
+                 quick: Annotated[bool, Field(
+                     description="The quick level (opt-in): a 4h and a 2h solve per section, no "
+                                 "extrapolation, box check or skin factor; each Z0 and delay estimated from "
+                                 "its 4h -> 2h change, within the target when at most the project's "
+                                 "si.options.quick_error_pct (default 5 %, at most 10); each section "
+                                 "flagged quick, one warning per channel.")] = False,
+                 super_quick: Annotated[bool, Field(
+                     description="The super quick level (opt-in, not with quick): an 8h and a 4h solve per "
+                                 "section at a fixed window, no material ranges; indicative values only, "
+                                 "no verdict (every item not judged); each section flagged super_quick, the "
+                                 "disclaimer in the result. Never for a decision: use quick or the full "
+                                 "level.")] = False,
+                 ) -> dict[str, Any]:
+        """One SI channel solved per sweep value, as `coppernicus si sweep --json` (D9): the nominal channel,
+        then each value of each kind the project defines (the channel's sweep: series_r_ohm per series
+        resistor, buffers for the IBIS driver (a [Model Selector] runs each entry), c_load_f at the
+        receivers; si.stackup_variants, re-extracted), one kind at a time; a channel with an IBIS end runs
+        every run over its corners (corners, its default kind: the nominal compared across them). Per run:
+        its measurements, verdicts (as si_solve: only against thresholds and limits the user set) and
+        accuracy, and its extraction counts (the series R and C load runs reuse the nominal extraction:
+        reused_cuts, none looked up); a buffer that is the nominal's own, or already run, adds no run
+        (skipped_runs); a comparison table, one overlay PNG per kind, the waveforms CSV. Rule D: the step
+        accepted on the first run is reused by the others (a reused run's timestep error is the first run's
+        estimate, or its own line-interpolation bound when larger). Heavy: the estimate is in the result,
+        the extractions (cuts to solve, at most) and the transients (grid steps expected and worst case);
+        each run is checked as si_solve checks a channel once it is built, and one over this machine's
+        memory or the run budget's steps stops the call before any transient (solve_too_large) unless
+        confirm_large. A run that fails is that run's error, the others kept; a cancel after a finished run
+        keeps the finished runs (verdict error, cancelled says after how many); a channel whose IBIS model
+        file is not in the library is not swept (si_ibis_not_in_library, with the import hint). To sweep
+        other values, write them into the project first (write_project)."""
+        bridge = _Bridge(ctx)
+        return _call("si_sweep", service.solve_si, project_path, channel, kinds or True,
+                     confirm_large=confirm_large, progress=bridge.progress, cancelled=bridge.cancelled,
+                     session=session, quick=quick, super_quick=super_quick)
+
+
 def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> MCPServer:
     """The MCP server with Coppernicus's tools, over ``session`` (a new one by default)."""
     session = session or Session()
     mcp = MCPServer("coppernicus", title="Coppernicus", version=__version__,
                     instructions=INSTRUCTIONS, log_level=log_level)
+    _register_si_ibis_tools(mcp)                 # si_ibis_import, si_ibis_list (3.5), si_ibis_inspect (3.4)
+    _register_si_tools(mcp, session)             # si_propose_channel, si_extract, si_solve, si_export_spice,
+                                                 # si_sweep
 
     @mcp.tool(annotations=READ_ONLY)
     def open_board(path: Annotated[str, Field(description="Absolute path to a .kicad_pcb (or ODB++, "
@@ -711,6 +994,11 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
                       from_project: Annotated[Optional[str], Field(
                           description="Start from this project file (to save an edited copy).")] = None,
                       overwrite: Annotated[bool, Field(description="Replace an existing file.")] = False,
+                      si: Annotated[Optional[dict[str, Any]], Field(
+                          description="The project's si: section, replaced whole (channels with their "
+                                      "confirmed series values and reference nets, driver, receivers, "
+                                      "stimulus, limits; models; options), as si_propose_channel's entry "
+                                      "once the user confirmed it; checked by the project loader.")] = None,
                       ) -> dict[str, Any]:
         """Create or edit a project file for the user and save it to project_path. Starts from
         from_project, else the existing file at project_path, else an empty project for
@@ -723,7 +1011,7 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
                      [r.model_dump(exclude_none=True) for r in rails] if rails is not None else None,
                      remove_rails,
                      [k.model_dump(exclude_none=True) for k in links] if links is not None else None,
-                     remove_links, settings, use_board_fields, from_project, overwrite)
+                     remove_links, settings, use_board_fields, from_project, overwrite, si)
 
     @mcp.tool(annotations=WRITES_FILE)
     def report(result_ids: Annotated[Optional[list[str]], Field(

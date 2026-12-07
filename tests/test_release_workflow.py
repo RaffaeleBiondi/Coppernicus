@@ -40,6 +40,98 @@ def test_the_frozen_app_runs_every_solve_with_its_html_page():
             assert f"(expected {code})" in run and "smoke" in run
 
 
+# The SI smoke (Task 6.2): (command, example, expected exit code, its --out folder under smoke/,
+# files it must write). si-tight fails on purpose (Z0 and delay limits it cannot meet).
+SI_RUNS = (
+    ("si extract", "si-relaxed", 0, "si-extract-relaxed", ("_si_summary.json", "_si.csv", "_si_z0.png")),
+    ("si extract", "si-tight", 1, "si-extract-tight", ("_si_summary.json", "_si.csv", "_si_z0.png")),
+    ("si solve", "si-relaxed", 0, "si-relaxed",
+     ("_si_solve.json", "_si_report.html", "_si_waves.csv", "_si_waves.png", "_si_z0.png")),
+    ("si solve", "si-tight", 1, "si-tight",
+     ("_si_solve.json", "_si_report.html", "_si_waves.csv", "_si_waves.png", "_si_z0.png")),
+    ("si solve", "si-ibis", 0, "si-ibis",
+     ("_si_solve.json", "_si_report.html", "_si_waves.csv", "_si_waves.png", "_si_z0.png")),
+)
+IBIS_LIBRARY = "COPPERNICUS_IBIS_LIBRARY"
+
+
+def _si_step(steps, command, example):
+    [step] = [s for s in steps if f" {command} " in str(s.get("run", ""))
+              and f"/si/{example}.coppernicus.yml" in str(s.get("run", "")).replace("\\", "/")]
+    return step
+
+
+def test_the_frozen_app_runs_the_si_example_with_its_exit_codes():
+    """si extract and si solve run frozen on both systems on the runner's copy of examples/si,
+    each in its own step with its own --out under smoke/ (a run's files are its own), its exit
+    code checked (si-tight fails on purpose), its files checked, solve with its HTML page. Each
+    step has a timeout-minutes: about 3 x the time measured locally from a source install (one
+    process, as the packaged app extracts; cold cache: seconds), with the 10-minute floor of
+    the other smoke steps; the release dry run (Task 6.6) revisits them."""
+    doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    for job in (doc["jobs"]["macos"], doc["jobs"]["windows"]):
+        steps = job["steps"]
+        for command, example, code, out, files in SI_RUNS:
+            step = _si_step(steps, command, example)
+            run = str(step["run"]).replace("\\", "/")
+            assert "RUNNER_TEMP" in run and f"/examples/si/{example}.coppernicus.yml" in run
+            assert f"smoke/{out}" in run and f"(expected {code})" in run
+            assert all(suffix in run for suffix in files), (example, command)
+            assert ("--html" in run) is (command == "si solve")
+            assert isinstance(step.get("timeout-minutes"), int) and step["timeout-minutes"] >= 10
+            assert step["env"]["COPPERNICUS_SITE_PACKAGES"].startswith("${{ runner.temp }}")
+            if code == 1 and job is doc["jobs"]["windows"]:           # the exit 1 is checked, not thrown
+                assert "$PSNativeCommandUseErrorActionPreference = $false" in step["run"]
+
+
+def test_the_si_ibis_example_is_solved_after_importing_into_a_runner_temporary_library():
+    """si-ibis needs its synthetic IBIS file in the library: the import (the .ibs; the .pkg its
+    [Package Model] names comes with it) runs first, into a library under the runner's temporary
+    folder (COPPERNICUS_IBIS_LIBRARY, set on every SI step), never the Documents folder: the
+    last SI step checks that the default library (Documents/Coppernicus/IBIS) did not appear."""
+    doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    for job in (doc["jobs"]["macos"], doc["jobs"]["windows"]):
+        steps = job["steps"]
+        [imp] = [s for s in steps if " si ibis import " in str(s.get("run", ""))]
+        run = str(imp["run"]).replace("\\", "/")
+        assert "RUNNER_TEMP" in run and "/examples/si/synthetic_io33.ibs" in run and "(expected 0)" in run
+        assert IBIS_LIBRARY in run and "synthetic_io33.ibs" in run and "synthetic_io33.pkg" in run
+        assert isinstance(imp.get("timeout-minutes"), int) and imp["timeout-minutes"] >= 10
+        solve = _si_step(steps, "si solve", "si-ibis")
+        assert steps.index(imp) < steps.index(solve)
+        library = imp["env"][IBIS_LIBRARY]
+        assert library.startswith("${{ runner.temp }}") and "Documents" not in library
+        si_steps = [imp, *(_si_step(steps, c, e) for c, e, *_ in SI_RUNS)]
+        assert all(s["env"][IBIS_LIBRARY] == library for s in si_steps)
+        # the default library (Documents/Coppernicus/IBIS) must not exist after the IBIS solve
+        if job is doc["jobs"]["macos"]:
+            assert 'test ! -e "$HOME/Documents/Coppernicus/IBIS"' in solve["run"]
+        else:
+            assert '[Environment]::GetFolderPath("MyDocuments")' in solve["run"]
+            assert '(Join-Path $documents "Coppernicus\\IBIS")' in solve["run"]
+        assert not any("Documents" in str(s["run"]) for s in si_steps if s is not solve)
+        # the SI steps come after the other smoke steps, before the upload
+        uses = [str(s.get("uses", "")) for s in steps]
+        upload = next(i for i, u in enumerate(uses) if u.startswith("actions/upload-artifact@"))
+        thermal = next(i for i, s in enumerate(steps) if " --thermal " in str(s.get("run", "")))
+        assert all(thermal < steps.index(s) < upload for s in si_steps)
+
+
+def test_the_bundles_hold_the_si_example_and_its_synthetic_ibis_files():
+    """The smoke solves the checkout's copy of the examples; the packaged app holds the same
+    files: the spec bundles every file one folder deep under examples/ (examples/*/*), the disk
+    image's Examples folder and the Windows folder copy examples/ whole. examples/si stays flat
+    so the spec's glob takes the SI projects, the board and the synthetic .ibs/.pkg."""
+    spec = (ROOT / "packaging" / "coppernicus.spec").read_text(encoding="utf-8")
+    assert '(ROOT / "examples").glob("*/*")' in spec and "*EXAMPLES," in spec
+    for name in ("si.kicad_pcb", "synthetic_io33.ibs", "synthetic_io33.pkg", "si-relaxed.coppernicus.yml",
+                 "si-tight.coppernicus.yml", "si-ibis.coppernicus.yml"):
+        assert (ROOT / "examples" / "si" / name).is_file(), name
+    assert 'for d in examples/*/; do' in (ROOT / "packaging" / "build_macos.sh").read_text(encoding="utf-8")
+    windows = (ROOT / "packaging" / "build_windows.ps1").read_text(encoding="utf-8")
+    assert "Copy-Item -Recurse examples dist\\Coppernicus\\examples" in windows
+
+
 def test_the_frozen_app_reads_kipis_easyeda_pro_sample():
     """EasyEDA Pro (experimental from 0.5.3): the frozen app lists the nets of KiPI's sample
     (tests/boards/kipi_features.epro2) on both systems, its experimental note first."""

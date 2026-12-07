@@ -23,6 +23,7 @@ import os
 import tempfile
 import threading
 import time
+import warnings
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -42,7 +43,15 @@ from coppernicus.fields import TriangleLocator, current_vectors
 from coppernicus.maps import FIELDS, render_layer_map, safe_name, save_layer_maps
 from coppernicus.power_tree import EstimateError, estimated_draws
 from coppernicus.problems import Problem, find_problems
-from coppernicus.project import Limits, Project, ProjectError, Rail, Settings
+from coppernicus.project import (
+    Limits,
+    Project,
+    ProjectError,
+    ProjectWarning,
+    Rail,
+    Settings,
+    check_si_duplicate_keys,
+)
 from coppernicus.results import LayerField, RailResult, TreeReference, TreeResult
 from coppernicus.service import convert as C
 from coppernicus.service import errors as E
@@ -1035,13 +1044,16 @@ class Session:
                       links: Optional[Sequence[Any]] = None, remove_links: Optional[Sequence[str]] = None,
                       settings: Optional[Mapping[str, Any]] = None,
                       use_board_fields: Optional[bool] = None, from_project=None,
-                      overwrite: bool = False) -> Dict[str, Any]:
+                      overwrite: bool = False, si: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
         """Create or edit a project file and save it to ``project_path`` (a
         ``*.coppernicus.yml``). It starts from ``from_project``, else from the file at
         ``project_path`` when it exists, else from an empty project for ``board_path``.
         Rails are added or replaced whole by net, links by name; ``settings`` keys are set
-        (None removes one). An existing file is replaced only with ``overwrite``. The result is
-        checked by the project loader before the file is replaced; the board is only read.
+        (None removes one); ``si``: the whole ``si:`` block (signal integrity, 0.6), replacing the
+        one the file had (None keeps it as it is). An existing file is replaced only with
+        ``overwrite``. The result is checked by the project loader before the file is replaced;
+        the board is only read. The loader's warnings (a key given twice, two copper
+        temperatures...) are in the result's ``warnings``.
 
         A ``copper_thickness_mm`` given here is an agent's what-if, as in :meth:`solve_rail`:
         it is merged layer by layer (a layer set to None goes back to the board file), and each
@@ -1084,6 +1096,11 @@ class Session:
         mapping["board"] = board_reference(board, path)
         mapping = P.edit(mapping, rails=rails, remove_rails=remove_rails, links=links,
                          remove_links=remove_links, settings=settings, use_board_fields=use_board_fields)
+        if si is not None:
+            if not isinstance(si, Mapping):
+                raise ServiceError(E.INVALID_INPUT, f"si must be a mapping (the si: block), not {si!r}",
+                                   "give the si: block as the project file holds it: {channels: [...], ...}")
+            mapping["si"] = dict(si)
         try:
             edited_project = Project.from_dict(mapping, path)
         except ProjectError as e:
@@ -1097,7 +1114,9 @@ class Session:
             entry = self._entry(self.open_board(board)["board_id"])
             self._check_copper_what_if(entry.board, edited_project.settings, changed, {})
         _replace_checked(path, mapping)
-        project = Project.load(path)
+        with warnings.catch_warnings():          # kept in load_warnings: the result's warnings
+            warnings.simplefilter("ignore", ProjectWarning)
+            project = Project.load(path)
         edited = [r.get("net") for r in rails or [] if isinstance(r, Mapping)
                   and (r.get("sources") or r.get("loads"))]
         return C.jsonable({
@@ -1107,7 +1126,8 @@ class Session:
                             "Coppernicus does not know are kept, a replaced rail's included.",
                             "Checked by the project loader before the file was replaced. The board "
                             "file was only read."],
-            "warnings": self._fields_warnings(project, board, edited)})
+            "warnings": [f"{path.name}: {w}" for w in project.load_warnings]
+            + self._fields_warnings(project, board, edited)})
 
     def propose_fields(self, project_path=None, result_id: Optional[str] = None) -> Dict[str, Any]:
         """The PI_* field text that describes a project's rails and links (or a solved rail's),
@@ -2087,6 +2107,11 @@ class Session:
         return compare_summaries(a.summary, b.summary)
 
     # ================================================================== misc
+    def solving(self):
+        """The session's solve lock, for service modules (``with session.solving():``): one solve at a
+        time per session, the PDN solves and the SI ones alike (Step E review W I3)."""
+        return self._solve_lock
+
     def out_dir(self) -> Path:
         """Where maps go unless a folder is given: the session's folder, created on first use
         (a fresh folder under the system temp directory by default, never a board's folder)."""
@@ -2201,7 +2226,13 @@ def _fed_through_link(board: Board, project: Project, rail: Rail):
 def _read_mapping(path: Path) -> Dict[str, Any]:
     """A project file's YAML mapping, as written."""
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        data = yaml.safe_load(text)
+        if isinstance(data, dict) and "si" in data:
+            check_si_duplicate_keys(text)     # YAML would drop one of two equal si keys silently
+    except ProjectError as e:
+        raise ServiceError(E.INVALID_PROJECT, f"{path.name}: {e}",
+                           "fix the project file; its format is in the README") from None
     except FileNotFoundError:
         raise ServiceError(E.FILE_NOT_FOUND, f"No such project file: {path}",
                            "give the path of a *.coppernicus.yml file") from None
@@ -2216,18 +2247,23 @@ def _read_mapping(path: Path) -> Dict[str, Any]:
 
 def _replace_checked(path: Path, mapping: Mapping[str, Any]) -> None:
     """Write ``mapping`` to a temporary file beside ``path``, load it with the project
-    loader, then put it in place; on any failure the old file is left as it was."""
+    loader, then put it in place; on any failure the old file is left as it was. The loader's
+    warnings on the temporary copy are not issued (the caller loads the file it wrote), and an
+    error never names the copy (Step D: a save's temporary file name never appears)."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             yaml.safe_dump(dict(mapping), f, sort_keys=False, allow_unicode=True)
-        Project.load(tmp)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ProjectWarning)
+            Project.load(tmp)
         os.replace(tmp, path)
     except ProjectError as e:
-        raise ServiceError(E.INVALID_PROJECT, f"{path.name}: {e}",
+        raise ServiceError(E.INVALID_PROJECT, f"{path.name}: {str(e).replace(tmp.name, path.name)}",
                            "nothing was written; fix the values and try again") from None
     except OSError as e:
-        raise ServiceError(E.INVALID_INPUT, f"{path.name} cannot be written: {e}",
+        raise ServiceError(E.INVALID_INPUT, f"{path.name} cannot be written: "
+                           f"{str(e).replace(str(tmp), path.name).replace(tmp.name, path.name)}",
                            "choose a folder you can write to") from None
     finally:
         if tmp.exists():

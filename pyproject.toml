@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "coppernicus"
-version = "0.5.3"
+version = "0.6.0"
 description = "Standalone DC power-integrity (IR drop & current density) analyzer for KiCad PCBs"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
@@ -37,7 +37,7 @@ dependencies = [
     # The rust mesher, the default one (tools/mesher_rs), from PyPI's wheels; none for Intel macOS.
     # No path source: uv.lock takes the wheel. To test a change to tools/mesher_rs, install it over
     # the wheel and run with --no-sync (tools/mesher_rs/README.md).
-    "coppermesh>=0.1,<0.2; sys_platform != 'darwin' or platform_machine == 'arm64'",
+    "coppermesh>=0.1.1,<0.2; sys_platform != 'darwin' or platform_machine == 'arm64'",
 ]
 
 [project.scripts]

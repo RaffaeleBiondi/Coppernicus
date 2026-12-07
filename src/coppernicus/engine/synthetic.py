@@ -7,9 +7,11 @@ All dimensions in mm. Builder modelled on KiPI's ``examples/validation/make_boar
 from __future__ import annotations
 
 import itertools
+import math
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
+import shapely
 from kipi.core.model.board import (
     MASK,
     BoardSnapshot,
@@ -107,6 +109,20 @@ class SyntheticBoard:
         self.tracks.append(Track(net, layer, width, tuple(start), tuple(end)))
         self._net(net)
 
+    def arc(self, net: str, layer: int, width: float, start, mid, end):
+        """An arc track from ``start`` through ``mid`` to ``end`` (KiCad's three-point arc)."""
+        self.tracks.append(Track(net, layer, width, tuple(start), tuple(end), mid=tuple(mid)))
+        self._net(net)
+
+    def typed_via(self, net: str, x: float, y: float, layers: Sequence[int], via_type: str,
+                  drill: float = 0.3, dia: float = 0.6, pad_mm: Optional[Dict[int, float]] = None):
+        """A via of ``via_type`` ("through", "blind", "buried", "micro") spanning ``layers``: every
+        copper layer it crosses, top to bottom, as KiPI's readers list them. ``pad_mm`` gives the
+        pad diameter per layer when unused pads are removed (empty: ``dia`` on every layer)."""
+        self.vias.append(Via(f"v{len(self.vias)}", net, (x, y), drill, dia, list(layers), via_type,
+                             pad_mm=dict(pad_mm or {})))
+        self._net(net)
+
     def zone(self, net: str, layer: int, geom):
         self.zones.append(Zone(f"z{len(self.zones)}_{net}", net, "", 0, {layer: _polys(geom)}))
         self._net(net)
@@ -166,19 +182,32 @@ def _q(text: str) -> str:
 
 
 def write_strip_kicad_pcb(path, fields: Optional[Dict[str, Dict[str, str]]] = None, net: str = Strip.NET,
-                          extra_parts: Sequence[tuple] = ()) -> Path:
+                          extra_parts: Sequence[tuple] = (), *, dielectric_mm: Optional[float] = None,
+                          copper_mm: float = OZ1, epsilon_r: Optional[float] = None,
+                          loss_tangent: Optional[float] = None, mask_mm: Optional[float] = None,
+                          ground_net: Optional[str] = None) -> Path:
     """Write the strip as a small ``.kicad_pcb`` at ``path``, with footprint fields: J1 at
     x=0 and U1 at x=40 joined by the track, and any ``extra_parts`` given as (ref, x, y, net),
     each with the fields ``fields`` gives for its reference, e.g. ``{"J1": {"PI_RAIL": "VCC",
-    "PI_SOURCE": "1V"}}``. Synthetic numbers only."""
+    "PI_SOURCE": "1V"}}``. Synthetic numbers only.
+
+    For signal integrity (keyword-only; without them the file is as before, byte for byte):
+    ``dielectric_mm`` writes a stackup section, F.Cu and B.Cu ``copper_mm`` thick on a core
+    ``dielectric_mm`` thick with ``epsilon_r`` and ``loss_tangent`` where given (else none written:
+    the SI stackup's cited defaults apply); ``mask_mm`` adds a solder mask on both sides, that thick
+    (0: the mask layers with no thickness, as a file may have them), with no epsilon_r (the cited
+    default); ``ground_net`` adds a filled B.Cu zone of that net over the board outline (the strip's
+    reference plane)."""
     g, path, fields = Strip, Path(path), fields or {}
     ids = (f"00000000-0000-4000-8000-{n:012d}" for n in itertools.count(1))
     parts = [("J1", g.X0, g.Y, net), ("U1", g.X1, g.Y, net), *extra_parts]
-    nets = sorted({p[3] for p in parts} | {net})
+    nets = sorted({p[3] for p in parts} | {net} | ({ground_net} if ground_net else set()))
     lines = ['(kicad_pcb (version 20240108) (generator "pcbnew") (generator_version "8.0")',
              "  (general (thickness 1.6))",
-             '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))',
-             '  (net 0 "")']
+             '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))']
+    if dielectric_mm is not None:
+        lines.append(_strip_stackup(dielectric_mm, copper_mm, epsilon_r, loss_tangent, mask_mm))
+    lines.append('  (net 0 "")')
     lines += [f"  (net {i} {_q(n)})" for i, n in enumerate(nets, start=1)]
     code = {n: i for i, n in enumerate(nets, start=1)}
     for ref, x, y, pnet in parts:
@@ -192,11 +221,34 @@ def write_strip_kicad_pcb(path, fields: Optional[Dict[str, Dict[str, str]]] = No
         lines.append("  )")
     lines.append(f'  (segment (start {g.X0} {g.Y}) (end {g.X1} {g.Y}) (width {g.W}) (layer "F.Cu") '
                  f'(net {code[net]}) (uuid "{next(ids)}"))')
+    if ground_net:
+        pts = "(pts (xy -5 -5) (xy 45 -5) (xy 45 5) (xy -5 5))"
+        lines += [f'  (zone (net {code[ground_net]}) (net_name {_q(ground_net)}) (layer "B.Cu") '
+                  f'(uuid "{next(ids)}") (hatch edge 0.5)',
+                  "    (connect_pads (clearance 0.2)) (min_thickness 0.2) (filled_areas_thickness no)",
+                  "    (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))",
+                  f'    (polygon {pts})', f'    (filled_polygon (layer "B.Cu") {pts}))']
     lines.append(f'  (gr_rect (start -5 -5) (end 45 5) (stroke (width 0.1) (type default)) '
                  f'(fill none) (layer "Edge.Cuts") (uuid "{next(ids)}"))')
     lines.append(")")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
+
+
+def _strip_stackup(dielectric_mm: float, copper_mm: float, epsilon_r: Optional[float],
+                   loss_tangent: Optional[float], mask_mm: Optional[float]) -> str:
+    """The strip's ``(setup (stackup ...))`` (:func:`write_strip_kicad_pcb`)."""
+    def mask(name: str, kind: str) -> str:
+        t = f" (thickness {mask_mm})" if mask_mm else ""
+        return f'    (layer "{name}" (type "{kind} Solder Mask"){t})'
+    core = f'    (layer "dielectric 1" (type "core") (thickness {dielectric_mm}) (material "FR4")'
+    core += (f" (epsilon_r {epsilon_r})" if epsilon_r is not None else "")
+    core += (f" (loss_tangent {loss_tangent})" if loss_tangent is not None else "") + ")"
+    body = ([mask("F.Mask", "Top")] if mask_mm is not None else []) + [
+        f'    (layer "F.Cu" (type "copper") (thickness {copper_mm}))', core,
+        f'    (layer "B.Cu" (type "copper") (thickness {copper_mm}))'] + (
+        [mask("B.Mask", "Bottom")] if mask_mm is not None else [])
+    return "  (setup (stackup\n" + "\n".join(body) + "))"
 
 
 def via_board() -> BoardSnapshot:
@@ -625,3 +677,375 @@ def coupled_noise_project(board: str = "coupled_noise.kipi.json.gz", qrr_nc: Opt
     project.victims = [Victim(net, preset="cmos", driver_ref=d, driver_pins=["1"], receiver_ref=r,
                               receiver_pins=["1"], logic_v=logic_v) for net, d, r in g.VICTIMS]
     return project
+
+
+# ---------------------------------------------------------------------- SI boards (SI task 1.2)
+# One signal net each, closed-form geometry (straights on round coordinates, quarter arcs), on a
+# four-layer stackup, for the SI topology, sections and discontinuities. Each board's dimensions
+# are a class, so the later SI tasks reuse the same numbers. Lines run along y = 0 unless said.
+
+def si_stackup() -> Stackup:
+    """F.Cu | 0.2 mm | In1.Cu | 0.2 mm | In2.Cu | 0.2 mm | B.Cu, 1 oz copper on every layer, εr
+    :data:`AC_ER`: an F.Cu (B.Cu) line lies 0.2 mm over a plane on In1.Cu (In2.Cu), an In2.Cu
+    line midway between planes on In1.Cu and B.Cu (a symmetric stripline)."""
+    return four_layer_stackup(copper=(OZ1, OZ1, OZ1, OZ1), diel=(0.2, 0.2, 0.2))
+
+
+class SiLine:
+    """What the SI boards share (mm): the signal net and its planes' net, the track widths, the
+    square SMD pad every line ends on (its centre at the track's end), the vias, and the planes'
+    clearance hole around a signal via."""
+    NET, GND = "SIG", "GND"
+    W = 0.35                    # F.Cu / B.Cu track width
+    W_INNER = 0.15              # In2.Cu (stripline) track width
+    PAD = 0.6                   # square SMD pad side
+    DRILL, VIA = 0.3, 0.6       # via drill and pad diameters
+    ANTIPAD = 1.0               # diameter of a plane's clearance hole around a signal via
+    LAYERS = (F, IN1, IN2, B)   # every layer a through via spans
+
+
+def _si_plane(b: SyntheticBoard, layer: int, rect, holes=()):
+    """A GND plane on ``layer`` over ``rect`` (x0, y0, x1, y1), with a clearance hole of
+    :attr:`SiLine.ANTIPAD` around each point of ``holes``."""
+    geom = box(*rect)
+    for x, y in holes:
+        geom = geom.difference(shapely.Point(x, y).buffer(SiLine.ANTIPAD / 2, quad_segs=16))
+    b.zone(SiLine.GND, layer, geom)
+
+
+def _ends(b: SyntheticBoard, net: str, driver, receiver, receiver_layer: int = F):
+    b.square_pad("U1", "1", net, *driver, SiLine.PAD, value="DRIVER")
+    b.square_pad("U2", "1", net, *receiver, SiLine.PAD, layers=(receiver_layer,), value="RECEIVER")
+
+
+class Microstrip(SiLine):
+    """U1.1 (X0, 0) → U2.1 (X1, 0): one straight F.Cu track over a GND plane on In1.Cu."""
+    X0, X1 = 0.0, 40.0
+    PLANE = (-5.0, -5.0, 45.0, 5.0)
+
+
+def microstrip_board() -> BoardSnapshot:
+    g, b = Microstrip, SyntheticBoard("si_microstrip", si_stackup())
+    _ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    _si_plane(b, IN1, g.PLANE)
+    return b.snapshot()
+
+
+class Stripline(SiLine):
+    """U1.1 (F.Cu, X_PAD[0]) → F.Cu lead → through via at X_VIA[0] → In2.Cu stripline between GND
+    planes on In1.Cu and B.Cu (both with the vias' clearance holes) → through via at X_VIA[1] →
+    F.Cu lead → U2.1 (F.Cu, X_PAD[1]). Each via's In2.Cu → B.Cu barrel is an open stub."""
+    X_PAD = (0.0, 42.0)
+    X_VIA = (1.0, 41.0)
+    PLANE = (-5.0, -5.0, 47.0, 5.0)
+
+
+def stripline_board() -> BoardSnapshot:
+    g, b = Stripline, SyntheticBoard("si_stripline", si_stackup())
+    (p0, p1), (v0, v1) = g.X_PAD, g.X_VIA
+    _ends(b, g.NET, (p0, 0.0), (p1, 0.0))
+    b.track(g.NET, F, g.W, (p0, 0.0), (v0, 0.0))
+    b.typed_via(g.NET, v0, 0.0, g.LAYERS, "through", g.DRILL, g.VIA)
+    b.track(g.NET, IN2, g.W_INNER, (v0, 0.0), (v1, 0.0))
+    b.typed_via(g.NET, v1, 0.0, g.LAYERS, "through", g.DRILL, g.VIA)
+    b.track(g.NET, F, g.W, (v1, 0.0), (p1, 0.0))
+    for layer in (IN1, B):
+        _si_plane(b, layer, g.PLANE, holes=[(x, 0.0) for x in g.X_VIA])
+    return b.snapshot()
+
+
+class LayerChange(SiLine):
+    """U1.1 (0, 0) → F.Cu track over a GND plane on In1.Cu → through via at (X_VIA, 0) → B.Cu
+    track over a GND plane on In2.Cu → U2.1, a B.Cu pad at (X1, 0): the reference plane changes
+    at the via. Both planes have the via's clearance hole; a GND through via at STITCH joins them."""
+    X_VIA, X1 = 20.0, 40.0
+    STITCH = (20.0, 1.5)
+    PLANE = (-5.0, -5.0, 45.0, 5.0)
+
+
+def layer_change_board() -> BoardSnapshot:
+    g, b = LayerChange, SyntheticBoard("si_layer_change", si_stackup())
+    _ends(b, g.NET, (0.0, 0.0), (g.X1, 0.0), receiver_layer=B)
+    b.track(g.NET, F, g.W, (0.0, 0.0), (g.X_VIA, 0.0))
+    b.typed_via(g.NET, g.X_VIA, 0.0, g.LAYERS, "through", g.DRILL, g.VIA)
+    b.track(g.NET, B, g.W, (g.X_VIA, 0.0), (g.X1, 0.0))
+    for layer in (IN1, IN2):
+        _si_plane(b, layer, g.PLANE, holes=[(g.X_VIA, 0.0)])
+    b.typed_via(g.GND, *g.STITCH, g.LAYERS, "through", g.DRILL, g.VIA)
+    return b.snapshot()
+
+
+class Stub(SiLine):
+    """U1.1 (X0, 0) → U2.1 (X1, 0): one straight F.Cu track over a GND plane on In1.Cu, and an
+    open stub: a track that starts ON that track's centre-line at (X_STUB, 0), between its ends
+    (the line is one segment, not two meeting there), and ends unconnected at (X_STUB, Y_END)."""
+    X0, X1 = 0.0, 40.0
+    X_STUB, Y_END = 20.0, 5.0
+    PLANE = (-5.0, -5.0, 45.0, 10.0)
+
+
+def stub_board() -> BoardSnapshot:
+    g, b = Stub, SyntheticBoard("si_stub", si_stackup())
+    _ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X_STUB, 0.0), (g.X_STUB, g.Y_END))
+    _si_plane(b, IN1, g.PLANE)
+    return b.snapshot()
+
+
+class TBranch(SiLine):
+    """U1.1 (0, 0) → JUNCTION, where three track ends meet; one branch → CORNERS[0] → U2.1 at U2,
+    the other → CORNERS[1] → U3.1 at U3. F.Cu over a GND plane on In1.Cu. Track lengths:
+    U1 → U2 20 + 10 + 20 = 50 mm, U1 → U3 20 + 5 + 10 = 35 mm."""
+    JUNCTION = (20.0, 0.0)
+    CORNERS = ((20.0, 10.0), (20.0, -5.0))
+    U2, U3 = (40.0, 10.0), (30.0, -5.0)
+    PLANE = (-5.0, -10.0, 45.0, 15.0)
+
+
+def t_branch_board() -> BoardSnapshot:
+    g, b = TBranch, SyntheticBoard("si_t_branch", si_stackup())
+    _ends(b, g.NET, (0.0, 0.0), g.U2)
+    b.square_pad("U3", "1", g.NET, *g.U3, g.PAD, value="RECEIVER")
+    b.track(g.NET, F, g.W, (0.0, 0.0), g.JUNCTION)
+    for corner, end in zip(g.CORNERS, (g.U2, g.U3)):
+        b.track(g.NET, F, g.W, g.JUNCTION, corner)
+        b.track(g.NET, F, g.W, corner, end)
+    _si_plane(b, IN1, g.PLANE)
+    return b.snapshot()
+
+
+class SeriesR(SiLine):
+    """A series resistor between two nets: NETS[0] U1.1 (0, 0) → R1.1 at (R_X[0], 0); NETS[1]
+    R1.2 at (R_X[1], 0) → U2.1 (X1, 0). R1 is a 0402 of Value VALUE. F.Cu over a GND plane on
+    In1.Cu."""
+    NETS = ("SIG_A", "SIG_B")
+    R_X = (19.5, 20.5)
+    R_PAD = 0.5
+    X1 = 40.0
+    VALUE = "33R"
+    LIB_ID = "Resistor_SMD:R_0402_1005Metric"
+    PLANE = (-5.0, -5.0, 45.0, 5.0)
+
+
+def series_r_board() -> BoardSnapshot:
+    g, b = SeriesR, SyntheticBoard("si_series_r", si_stackup())
+    a, c = g.NETS
+    b.square_pad("U1", "1", a, 0.0, 0.0, g.PAD, value="DRIVER")
+    for pin, net, x in (("1", a, g.R_X[0]), ("2", c, g.R_X[1])):
+        b.square_pad("R1", pin, net, x, 0.0, g.R_PAD, value=g.VALUE, lib_id=g.LIB_ID)
+    b.square_pad("U2", "1", c, g.X1, 0.0, g.PAD, value="RECEIVER")
+    b.track(a, F, g.W, (0.0, 0.0), (g.R_X[0], 0.0))
+    b.track(c, F, g.W, (g.R_X[1], 0.0), (g.X1, 0.0))
+    _si_plane(b, IN1, g.PLANE)
+    return b.snapshot()
+
+
+class Arcs(SiLine):
+    """U1.1 (0, 0) → (S, 0) → quarter arc of radius R about (S, R) → (S + R, R) → (S + R, S + R)
+    → quarter arc about (S + 2R, S + R), turning the other way → (S + 2R, S + 2R) → U2.1
+    (2S + 2R, S + 2R), with S = STRAIGHT: three straights and two quarter arcs (an S-bend),
+    3S + πR = 30 + 5π mm in all. F.Cu over a GND plane on In1.Cu."""
+    STRAIGHT, R = 10.0, 5.0
+    LENGTH = 3 * STRAIGHT + math.pi * R
+    PLANE = (-5.0, -5.0, 35.0, 25.0)
+
+    @classmethod
+    def points(cls):
+        """The track's vertices in order: (kind, start, mid, end), mid None for a straight."""
+        s, r, h = cls.STRAIGHT, cls.R, cls.R * math.sqrt(0.5)
+        return [("track", (0.0, 0.0), None, (s, 0.0)),
+                ("arc", (s, 0.0), (s + h, r - h), (s + r, r)),
+                ("track", (s + r, r), None, (s + r, s + r)),
+                ("arc", (s + r, s + r), (s + 2 * r - h, s + r + h), (s + 2 * r, s + 2 * r)),
+                ("track", (s + 2 * r, s + 2 * r), None, (2 * s + 2 * r, s + 2 * r))]
+
+
+def arcs_board() -> BoardSnapshot:
+    g, b = Arcs, SyntheticBoard("si_arcs", si_stackup())
+    pieces = g.points()
+    _ends(b, g.NET, pieces[0][1], pieces[-1][3])
+    for kind, start, mid, end in pieces:
+        if kind == "arc":
+            b.arc(g.NET, F, g.W, start, mid, end)
+        else:
+            b.track(g.NET, F, g.W, start, end)
+    _si_plane(b, IN1, g.PLANE)
+    return b.snapshot()
+
+
+class NoReference(SiLine):
+    """U1.1 (X0, 0) → U2.1 (X1, 0): one straight F.Cu track; the GND plane on In1.Cu stops at
+    x = GAP[0] and starts again at x = GAP[1]. No copper of any other net lies over the gap, on
+    any layer: that stretch of line has no reference."""
+    X0, X1 = 0.0, 40.0
+    GAP = (15.0, 25.0)
+    PLANES = ((-5.0, -5.0, 15.0, 5.0), (25.0, -5.0, 45.0, 5.0))
+
+
+def no_reference_board() -> BoardSnapshot:
+    g, b = NoReference, SyntheticBoard("si_no_reference", si_stackup())
+    _ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    for rect in g.PLANES:
+        _si_plane(b, IN1, rect)
+    return b.snapshot()
+
+
+class Trap(SiLine):
+    """The coincident-XY trap: an F.Cu track from U1.1 (0, 0) and a B.Cu track to U2.1 (a B.Cu pad
+    at (X1, 0)) end at the same point (X_MEET, 0) with no via there: NOT connected, though a
+    merge by XY alone joins them. ``trap_board(via=...)`` puts a via there: "blind" spans F.Cu and
+    In1.Cu only (it does not reach B.Cu: still not connected), "through" all four layers."""
+    X_MEET, X1 = 20.0, 40.0
+    VIAS = {"blind": (F, IN1), "through": SiLine.LAYERS}
+
+
+def trap_board(via: str = "") -> BoardSnapshot:
+    g, b = Trap, SyntheticBoard("si_trap", si_stackup())
+    if via and via not in g.VIAS:
+        raise ValueError(f"via must be '', 'blind' or 'through', not {via!r}")
+    _ends(b, g.NET, (0.0, 0.0), (g.X1, 0.0), receiver_layer=B)
+    b.track(g.NET, F, g.W, (0.0, 0.0), (g.X_MEET, 0.0))
+    b.track(g.NET, B, g.W, (g.X_MEET, 0.0), (g.X1, 0.0))
+    if via:
+        b.typed_via(g.NET, g.X_MEET, 0.0, g.VIAS[via], via, g.DRILL, g.VIA)
+    return b.snapshot()
+
+
+# ---------------------------------------------------------------------- SI sections (SI task 1.4)
+# Synthetic boards have no file for Task 1.1's reader, so their SI materials are built here; and
+# three boards for geometry events the boards above do not have (a width step, neighbouring
+# copper that starts and ends mid-run, a plane edge crossing an arc).
+
+def si_materials(loss_tangent: float = 0.02):
+    """The SI materials of :func:`si_stackup` in Task 1.1's form (``SiStackup``): its three 0.2 mm
+    dielectrics, εr :data:`AC_ER` and ``loss_tangent``, both marked "board" (they are this
+    synthetic board's own values); no solder mask."""
+    from coppernicus.engine.si.stackup import DEFAULTS, Dielectric, Material, SiStackup, SubLayer
+
+    names = ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu")
+    src = "synthetic SI stackup (si_stackup())"
+    er = Material(AC_ER, "board", src, DEFAULTS["fr4_epsilon_r"].typical_range)
+    tand = Material(loss_tangent, "board", src, DEFAULTS["fr4_loss_tangent"].typical_range)
+    return SiStackup(tuple(Dielectric(f"dielectric {i}", (names[i - 1], names[i]),
+                                      (SubLayer(0.2, "FR4", er, tand),)) for i in range(1, 4)))
+
+
+class WidthStep(SiLine):
+    """U1.1 (0, 0) → F.Cu track of width W to (X_STEP, 0), where a track of width W_NARROW
+    continues to U2.1 (X1, 0): a width change at a plain joint. F.Cu over a GND plane on In1.Cu."""
+    X_STEP, X1 = 20.0, 40.0
+    W_NARROW = 0.2
+    PLANE = (-5.0, -5.0, 45.0, 5.0)
+
+
+def width_step_board() -> BoardSnapshot:
+    g, b = WidthStep, SyntheticBoard("si_width_step", si_stackup())
+    _ends(b, g.NET, (0.0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (0.0, 0.0), (g.X_STEP, 0.0))
+    b.track(g.NET, F, g.W_NARROW, (g.X_STEP, 0.0), (g.X1, 0.0))
+    _si_plane(b, IN1, g.PLANE)
+    return b.snapshot()
+
+
+class Neighbour(SiLine):
+    """The line of :class:`Microstrip` (U1.1 (X0, 0) → U2.1 (X1, 0), F.Cu over a GND plane on
+    In1.Cu), and a track of net NET_AGG on F.Cu, width W, parallel at y = Y_AGG from x = X_AGG[0]
+    to X_AGG[1] (no pads): neighbouring copper that starts and ends mid-run, its copper edge
+    Y_AGG - W from the line's."""
+    X0, X1 = 0.0, 40.0
+    NET_AGG = "AGG"
+    Y_AGG = 0.7
+    X_AGG = (10.0, 30.0)
+    PLANE = (-5.0, -5.0, 45.0, 5.0)
+
+
+def neighbour_board() -> BoardSnapshot:
+    g, b = Neighbour, SyntheticBoard("si_neighbour", si_stackup())
+    _ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET_AGG, F, g.W, (g.X_AGG[0], g.Y_AGG), (g.X_AGG[1], g.Y_AGG))
+    _si_plane(b, IN1, g.PLANE)
+    return b.snapshot()
+
+
+class ArcEdge(SiLine):
+    """U1.1 (0, 0) → F.Cu straight to (S, 0) → quarter arc of radius R about (S, R) to (S + R, R)
+    → straight to U2.1 (S + R, R + S). The GND plane on In1.Cu (PLANE) covers y ≤ Y_EDGE only:
+    its edge y = Y_EDGE crosses the arc, where the arc's centre-line is at angle π/3 from its
+    start (R - R cos φ = Y_EDGE)."""
+    S, R = 10.0, 10.0
+    Y_EDGE = 5.0
+    PLANE = (-5.0, -5.0, 30.0, 5.0)
+
+
+def arc_edge_board() -> BoardSnapshot:
+    g, b = ArcEdge, SyntheticBoard("si_arc_edge", si_stackup())
+    s, r, h = g.S, g.R, g.R * math.sqrt(0.5)
+    _ends(b, g.NET, (0.0, 0.0), (s + r, r + s))
+    b.track(g.NET, F, g.W, (0.0, 0.0), (s, 0.0))
+    b.arc(g.NET, F, g.W, (s, 0.0), (s + h, r - h), (s + r, r))
+    b.track(g.NET, F, g.W, (s + r, r), (s + r, r + s))
+    _si_plane(b, IN1, g.PLANE)
+    return b.snapshot()
+
+
+# ---------------------------------------------------------------------- SI discontinuities (SI task 1.6b)
+# Reference events the boards above lack: a hole across the line in its reference plane (a closed
+# slot crossed at its middle or off it, a notch open at the plane's edge, a cut through the whole
+# plane), and planes of two nets meeting under the line with the capacitors that join them.
+
+class Slot(SiLine):
+    """The line of :class:`Microstrip` (U1.1 (X0, 0) → U2.1 (X1, 0), one straight F.Cu track) over
+    a GND plane on In1.Cu (PLANE) with a rectangular hole across the line, x from X_SLOT[0] to
+    X_SLOT[1] and y over one of these ranges (:func:`slot_board`): CLOSED, a slot of length 8
+    crossed at its middle; OFFSET, the same length crossed 1 mm from its lower end; NOTCH, open
+    at the plane's lower edge (y = PLANE[1]); SPLIT, across the whole plane (two pieces).
+    STITCHES: GND through vias, one each side of the hole (``stitches=True``)."""
+    X0, X1 = 0.0, 40.0
+    X_SLOT = (19.75, 20.25)
+    CLOSED = (-4.0, 4.0)
+    OFFSET = (-1.0, 7.0)
+    NOTCH = (-11.0, 4.0)
+    SPLIT = (-11.0, 11.0)
+    PLANE = (-5.0, -10.0, 45.0, 10.0)
+    STITCHES = ((15.0, 3.0), (26.0, -2.0))
+
+
+def slot_board(hole=Slot.CLOSED, stitches: bool = False) -> BoardSnapshot:
+    g, b = Slot, SyntheticBoard("si_slot", si_stackup())
+    _ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    b.zone(g.GND, IN1, box(*g.PLANE).difference(box(g.X_SLOT[0], hole[0], g.X_SLOT[1], hole[1])))
+    if stitches:
+        for x, y in g.STITCHES:
+            b.typed_via(g.GND, x, y, g.LAYERS, "through", g.DRILL, g.VIA)
+    return b.snapshot()
+
+
+class SplitNets(SiLine):
+    """U1.1 (X0, 0) → U2.1 (X1, 0): one straight F.Cu track over In1.Cu planes of two nets, GND
+    for x <= GAP[0] and RAIL for x >= GAP[1] (PLANES): the line's reference changes nets across
+    the gap. Capacitors join GND and RAIL: each has pad 1 (GND) CAP_PITCH/2 left of its centre
+    and pad 2 (RAIL) CAP_PITCH/2 right of it, CAP_PAD square, on F.Cu (CAPS: reference, centre)."""
+    X0, X1 = 0.0, 40.0
+    RAIL = "+3V3"
+    GAP = (19.5, 20.5)
+    PLANES = ((-5.0, -5.0, 19.5, 5.0), (20.5, -5.0, 45.0, 5.0))
+    CAPS = (("C1", (20.0, 3.0)), ("C2", (10.0, -4.0)))
+    CAP_PITCH, CAP_PAD = 1.0, 0.5
+
+
+def split_nets_board() -> BoardSnapshot:
+    g, b = SplitNets, SyntheticBoard("si_split_nets", si_stackup())
+    _ends(b, g.NET, (g.X0, 0.0), (g.X1, 0.0))
+    b.track(g.NET, F, g.W, (g.X0, 0.0), (g.X1, 0.0))
+    b.zone(g.GND, IN1, box(*g.PLANES[0]))
+    b.zone(g.RAIL, IN1, box(*g.PLANES[1]))
+    for ref, (x, y) in g.CAPS:
+        for pin, net, dx in (("1", g.GND, -g.CAP_PITCH / 2), ("2", g.RAIL, g.CAP_PITCH / 2)):
+            b.square_pad(ref, pin, net, x + dx, y, g.CAP_PAD, value="100n",
+                         lib_id="Capacitor_SMD:C_0402_1005Metric")
+    return b.snapshot()

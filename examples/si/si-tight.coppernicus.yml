@@ -1,0 +1,41 @@
+board: si.kicad_pcb
+settings:
+  max_edge_mm: 0.5
+  via_plating_um: null
+  copper_temp_c: 20.0
+rails: []
+si:
+  channels:
+  - name: CLK
+    series_parts:
+      R1:
+        resistance_ohm: 33.0
+        from_value: 33R
+        confirmed: true
+    reference_nets:
+      In1.Cu:
+      - net: GND
+        confirmed: true
+    driver:
+      pin: U1.1
+      simple:
+        r_out_ohm: 20.0
+        v_high_v: 3.3
+        edge_10_90_s: 1.0e-10
+      confirmed: true
+    receivers:
+    - pin: U2.1
+      simple:
+        c_in_f: 2.0e-12
+      thresholds: jesd8_lvcmos33
+      confirmed: true
+    stimulus:
+      kind: clock
+      frequency_hz: 100000000.0
+      periods: 2
+      delay_s: 1.0e-10
+    limits:
+      overshoot_v: 1.0
+      delay_max_s: 1.0e-10
+      z0_min_ohm: 50.5
+      z0_max_ohm: 51.5

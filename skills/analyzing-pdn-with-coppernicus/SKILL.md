@@ -12,6 +12,8 @@ and returns drops, current density, via currents and losses. **It gives facts, n
 A verdict exists only against limits the user gave. Coppernicus's documented current-density
 default raises attention items, never a verdict (below). Your job is to measure, explain where
 and why, and ask for what is missing.
+Signal lines (overshoot, ringing, reflections, a series resistor, IBIS models) are the
+[SI skill](../analyzing-si-with-coppernicus/SKILL.md)'s.
 
 ## Workflow (MCP tools)
 

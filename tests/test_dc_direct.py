@@ -83,7 +83,8 @@ def test_only_with_the_dc_part_and_superlu(monkeypatch):
     so.enable("dc")
     kipis = so.KIPI_SPD["direct_solve_max_unknowns"]
     monkeypatch.setattr(so.direct, "backend", lambda: "pardiso")    # KiPI's own rule there
-    assert spd.direct_solve_max_unknowns() == kipis()
+    monkeypatch.setattr(spd, "free_memory", lambda: 64 * 2**30)     # read at each call: held fixed, or
+    assert spd.direct_solve_max_unknowns() == kipis()               # two calls see pages apart (CI)
 
 
 def test_unset_puts_kipis_function_back():

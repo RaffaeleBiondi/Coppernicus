@@ -5,6 +5,157 @@ line, the MCP server or the GitHub Action. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Coppernicus is pre-alpha: check its
 results against your own judgement.
 
+## 0.6.0 (2026-12-07)
+
+### Added
+
+- **Signal integrity for single lines** ([signal-integrity.md](docs/signal-integrity.md)). From a
+  driver pin, Coppernicus finds the channel (the nets through series parts to the receivers),
+  extracts each section's Z0, delay and R, L, C per metre from the real copper and stackup by a 2D
+  field solve, with its estimated extraction error, simulates the transient with simplified or
+  IBIS models at the IBIS corners typ, min and max, measures every receiver (levels, overshoot,
+  undershoot, rise and fall, settling, ringback, noise margins, threshold crossings, the delay pad
+  to pad) and judges it. Crosstalk, coupled lines and differential pairs come in 0.7.0.
+- **The `coppernicus si` commands:** `si propose BOARD --net NET | --driver REF.PIN` (the channel
+  and the project entry to paste, nothing confirmed), `si extract PROJECT`, `si solve PROJECT`
+  (`--csv`, `--html`), `si sweep PROJECT` (IBIS corners, series resistor values, driver buffers,
+  receiver capacitive load, stackup variants; one kind at a time around the nominal),
+  `si export PROJECT --spice FILE` (the built channel as an ngspice netlist, never run by
+  Coppernicus) and `si ibis import | list | library | inspect`. Exit codes 0, 1, 3 and 2 as for
+  the PDN solves; the accuracy never changes them. The text reports begin "SI extraction" and
+  "SI solve"; in a solve, each IBIS corner's own element notes (C_comp, package, stimulus) name the
+  corner or corners they come from.
+- **Eight MCP tools:** `si_propose_channel`, `si_extract`, `si_solve`, `si_sweep`,
+  `si_export_spice`, `si_ibis_import`, `si_ibis_list`, `si_ibis_inspect`, and `write_project`
+  takes the project's `si` section. `si_solve`, `si_sweep` and `si_export_spice` give their
+  estimate first and are refused over the machine's memory or the run budget (4,000,000 grid
+  steps) unless `confirm_large`. The server's instructions describe the SI flow and its rules
+  ([agents.md](docs/agents.md#signal-integrity)).
+- **The `si:` section of the project file**: channels (series and shunt parts, reference nets,
+  driver, receivers, stimulus, limits, sweep), models, materials, stackup variants and options
+  ([signal-integrity.md](docs/signal-integrity.md#project-keys)). A project without `si:` loads
+  and saves exactly as before. Nothing unconfirmed is simulated: a solve, sweep or export needs
+  every part, reference net, driver and receiver of the channel confirmed (`confirmed: true`),
+  and a series part whose KiCad Value changed after it was confirmed blocks its channel.
+- **Verdicts only from a source** (D8): the receiver's IBIS Vinh/Vinl and [Model Spec]
+  overshoot limits, a JESD8 preset you chose, or your own thresholds and limits; every verdict
+  names its source. The IBIS default thresholds of 0.8 / 2.0 V are never used. An item without a
+  source is ranked, never failed.
+- **Accuracy in every result:** each section's extraction error (target 0.5 %,
+  `si.options.extraction_error_pct`), each corner's time step error (target 1 % of the swing,
+  `si.options.waveform_error_pct_of_swing`), the effect of each assumed material value over its
+  typical range, and a warning when the loss the transient leaves out (it keeps only the DC
+  resistance) exceeds the waveform target. Accuracy is reported, never a fail.
+- **The line-scoped estimate:** each section's Z0, delay, C and L per metre, the estimate judged
+  against the target and its warnings come from the line's own extrapolation, so a neighbour's mesh
+  convergence no longer sets the order applied to the line; the estimate over the whole matrices
+  and their C and L are kept as information (the `matrix_*` keys and one information warning),
+  never judged. On 966 coarse extractions of 9 LordOfTheOhms cuts, a reliable estimate was at least
+  0.626 × the true error, so the true error has been up to 1.60 × the estimate. Extractions cached
+  by an earlier extractor are solved again
+  ([signal-integrity.md](docs/signal-integrity.md#the-line-scoped-estimate)).
+- **Fewer cross-sections on dense boards, each step with its bound in the estimate**
+  ([signal-integrity.md](docs/signal-integrity.md#the-relevance-distance-and-the-section-merge)):
+  the relevance distance d_rel, beyond which copper moves the line's Z by at most 0.02 %, so that
+  sections that differ only beyond it take one cut, and a net cut by the window's edge grows the
+  window only when some of it lies within d_rel; and the section merge, which extracts adjacent
+  sections once per group when their Z0 and delay agree at the 2h level within
+  `si.options.merge_tolerance_pct` (default 0.1 %, less the 0.02 % and the 2h noise of 0.06 %: a
+  band of 0.02 %), with the counts, the tolerance, the band and each layer situation's d_rel in the
+  document. On sections whose window grew to 4 ×, other nets and floating islands lying wholly
+  beyond d_rel are held at 0 V, each one whole or not at all: a departure from spec A2, stated in
+  the assumptions and a warning, its 0.05 % added to the estimate of every segment with a held cut
+  ([the far hold](docs/signal-integrity.md#the-far-hold)). The cut extractions run under a memory
+  admission sized by the workers' measured peaks (on Windows, read through psapi). The estimate
+  printed first counts the relevance distance's cuts and, for `si extract`, the material ranges'
+  2h solves beside the cuts.
+- **The quick level**, opt-in (`--quick` on `si extract`, `si solve` and `si sweep`, `quick` on the
+  MCP tools; [signal-integrity.md](docs/signal-integrity.md#the-quick-level)): two solves per cut, on
+  the 4h and 2h meshes, the 2h values as they come. Each section's estimate is
+  |v_2h − v_4h| / v_4h × 2.41, the larger over Z and delay: pessimistic, about 5 to 6 times the
+  actual error on the synthetic test boards. It is judged against `si.options.quick_error_pct`
+  (default 5 %, at most 10), a judgement outside every cache key: above it is a warning, never a
+  fail. Near a Z0 limit quick leaves more sections not judged (exit 3); the full level stays the
+  default and the reference there. Every document says which mode ran (`extraction_mode`). The
+  rest of a quick run is lighter: the section merge compares the 4h mesh (a 1 % tolerance and a
+  measured 0.15 % noise allowance), non-uniform pieces split above 1 %, no coupling probe where d_rel
+  is known, and the material ranges on the 4h mesh (within 0.05 % of the 2h ones). Through the whole
+  pipeline each section's estimate still covered the full level's value on every one of 138 synthetic
+  sections (median 5.26 times the actual error), and the synthetic boards took 0.30 of the full
+  level's time cold (0.42 before).
+- **The super quick level**, opt-in (`--super-quick` on `si extract`, `si solve` and `si sweep`, `super_quick` on the
+  MCP tools, not with `--quick`; [signal-integrity.md](docs/signal-integrity.md#the-super-quick-level)):
+  an 8h and a 4h solve per cut at a fixed window, d_rel at 1 %, the merge on the 8h mesh, at most one
+  halving and no material ranges, for a first look at a large board in minutes. Indicative values
+  only: every item is not judged, the exit code is never 1, and every document, report and CSV
+  starts with its disclaimer.
+- **Extraction progress:** each batch of solves reports its count, the cached ones and a rough time
+  left (`-v`, the MCP tools), and every solve is cached as soon as it finishes, so a stopped
+  run resumes from what it finished
+  ([signal-integrity.md](docs/signal-integrity.md#commands)).
+- **The IBIS library:** `si ibis import` copies a vendor file into a folder of your own outside
+  every project (by default `Coppernicus/IBIS` in your Documents; `si ibis library --set FOLDER`
+  or `COPPERNICUS_IBIS_LIBRARY` to change it), and a project names the file by name and sha256,
+  never a path ([signal-integrity.md](docs/signal-integrity.md#the-ibis-library-and-privacy)).
+- **SI HTML pages** for a solve and a sweep: the waveforms, the Z0 profile, every verdict with its
+  source, the accuracy and the assumptions ([html-report.md](docs/html-report.md#the-signal-integrity-pages)).
+- **A validation table generated from the SI gate tests** (`tools/si_validation_table.py`): each
+  gate's reference, result, acceptance with its class, and status
+  ([signal-integrity.md](docs/signal-integrity.md#validation)).
+- **Independent cross-checks** on synthetic cases
+  ([signal-integrity.md](docs/signal-integrity.md#independent-cross-checks)): Z0 within 0.2 %
+  (stripline) and 0.33 % (shielded microstrip) of atlc; IBIS Ku/Kd within 3.2e-4 of full scale of
+  darter; the production channels run in ngspice, the same circuit within 0.31 % of the swing;
+  PRBS9 and PRBS15 verified against ITU-T O.150 §5.1 and §5.3 (each PRBS stimulus's assumption
+  line says so; PRBS7 stays UNVERIFIED). KiPI's own cross-section solve:
+  fail, investigated, reference-side. KiCad's KIBIS and openEMS: not feasible in 0.6.
+- **Synthetic SI examples** in `examples/si` (a four-layer board, a synthetic IBIS file and four
+  projects) and the **SI skill** for Claude Code
+  ([analyzing-si-with-coppernicus](skills/analyzing-si-with-coppernicus/SKILL.md)).
+
+### Fixed
+
+- **The SI memory admission weighs each job by itself.** A worker's peak memory never goes down, so
+  after one heavy cut every later group of jobs was weighed as heavy and ran alone. The workers are
+  now replaced by fresh ones before a batch whose lightest group weighs less than the largest peak
+  seen, so lighter jobs run together again; every result is bit for bit the same.
+- **The rust mesher no longer takes hours on long edges facing many vertices** (coppermesh
+  0.1.1). Inserting one segment that crossed k edges of a fan cost about k³ steps: a
+  cross-section with a reference plane across the whole window under finely split copper (about
+  5 000 vertices took 17 s, tens of thousands took hours), or a pour whose slot faces a long row
+  of vertices (6 000 vertices took 75 s). The same flips are now made in the same order without
+  repeating work, so every mesh is bit for bit the same (checked on thousands of synthetic cases
+  against 0.1.0); such inputs now take milliseconds. Every walk of the mesher is now bounded: a
+  corrupted triangulation raises an error instead of running forever. Coppernicus 0.6.0 requires
+  coppermesh 0.1.1.
+
+### Not in 0.6.0
+
+- **No SI in the desktop app** (D16): its SI pages come in 0.6.x. SI runs from the command line
+  and the MCP server.
+- **No SI in `coppernicus.ci` or the GitHub Action** (D17): planned for 0.6.x, with the app's SI
+  pages.
+- **Frequency-dependent losses, package mutual coupling, several drivers on one net and KiCad
+  `SI_*` fields:** after 1.0.
+
+### Known limits
+
+- The conductor-loss estimate's box check is noisy near its threshold, so a small mesh change
+  can flip a cut's estimate between reliable and not reliable (an unreliable one always warns); a
+  fix is planned for 0.6.x. The central value can sit a few percent low on noisy cuts, inside its
+  error, and the warning uses the error's upper end.
+- The coupling window stops at `si.options.max_window_factor` (4 × the starting window): copper
+  beyond it is not checked, with a warning.
+- Material default citations, the JESD8 preset values, the PRBS7 polynomial and several
+  textbook formulas ship labelled UNVERIFIED until they are cross-checked
+  ([signal-integrity.md](docs/signal-integrity.md#validation)).
+- The slot inductance is an order-of-magnitude estimate: an independent PEEC check on synthetic
+  slots, itself not converged, gave values 2 to 12 times smaller, and the slot increment has no
+  second reference. Every slot crossing says so in a warning: stitch the slot or reroute rather
+  than rely on the value ([signal-integrity.md](docs/signal-integrity.md#independent-cross-checks)).
+- An internal panic of the rust mesher (never seen) would stop a whole SI channel instead of only
+  the cut being meshed; a fix is planned for 0.6.x.
+
 ## 0.5.3 (2026-12-06)
 
 ### Added
