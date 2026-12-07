@@ -969,3 +969,24 @@ def test_a_sweep_whose_model_is_not_in_the_library_is_not_judged(ibis, tmp_path,
     assert e.value.code == "si_ibis_not_in_library" and "import" in e.value.hint
     assert "not judged" in e.value.message
     assert cli.main(["si", "sweep", str(path), "--out", str(tmp_path / "o")]) == 3
+
+
+def test_a_draft_sweep_judges_nothing_and_heads_each_file_with_the_disclaimer(tmp_path, monkeypatch):
+    """Owner ruling 2026-12-07 (the draft level): a sweep at the draft level flags its document draft, gives
+    the disclaimer as its ``disclaimer`` key and first warning and as the first row of its comparison and
+    waveform CSVs and of its verdict CSV, and fails nothing (a limit it would pass or fail is not judged)."""
+    from coppernicus.signal_integrity import DRAFT_DISCLAIMER, write_sweep_verdict_csv
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache"))
+    ch = _line_channel()
+    ch["sweep"] = {"c_load_f": [3e-12]}
+    ch["limits"] = {"overshoot_v": 0.0}                # failed by any edge at the full level
+    doc = _solve(_project(tmp_path, [ch]), sweep=["c_load_f"], draft=True)
+    assert doc["draft"] is True and doc["disclaimer"] == DRAFT_DISCLAIMER
+    assert doc["warnings"][0] == DRAFT_DISCLAIMER and doc["extraction_mode"]["mode"] == "draft"
+    assert doc["verdict"] != "fail" and not doc["failed"] and cli._exit_for_si(doc) != 1
+    first = f"# {DRAFT_DISCLAIMER}"
+    for path in (doc["files"]["comparison_csv"], doc["files"]["waveform_csv"],
+                 write_sweep_verdict_csv(doc, tmp_path / "v.csv")):
+        assert next(csv.reader(open(path, encoding="utf-8"))) == [first]
+    with pytest.raises(ServiceError):
+        _solve(_project(tmp_path, [ch]), sweep=["c_load_f"], draft=True, quick=True)

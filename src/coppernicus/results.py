@@ -1041,7 +1041,8 @@ class SiChannelResult:
     assumptions and warnings, the extraction target, the length of a stretch the subdivision
     limit counts as short (``short_stretch_mm``: ``signal_integrity.SHORT_STRETCH_MM``), the
     channel's line-impedance limits (``z0_min_ohm`` / ``z0_max_ohm``, None: not set), the
-    estimate made before solving, times and counts."""
+    estimate made before solving, times and counts; ``draft``: extracted at the draft level (no verdict:
+    every section and waveform item not judged, ``signal_integrity``; ``target_pct`` None)."""
     name: str
     nets: List[str]
     driver: str
@@ -1053,13 +1054,14 @@ class SiChannelResult:
     issues: List[Dict[str, Any]] = field(default_factory=list)
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
-    target_pct: float = 0.5
+    target_pct: Optional[float] = 0.5
     short_stretch_mm: float = 0.1
     estimate: Dict[str, Any] = field(default_factory=dict)
     timing_s: Dict[str, float] = field(default_factory=dict)
     counts: Dict[str, int] = field(default_factory=dict)
     z0_min_ohm: Optional[float] = None
     z0_max_ohm: Optional[float] = None
+    draft: bool = False
 
 
 @dataclass

@@ -889,9 +889,11 @@ def _si_table(head: str, columns: Sequence[str], rows: Sequence[str], note: str 
 
 
 def _si_mode_line(doc: Mapping[str, Any]) -> str:
-    """The extraction's mode and target in use (owner ruling 2026-12-05), or "" for a document without."""
+    """The extraction's mode and target in use (owner ruling 2026-12-05), or "" for a document without; a
+    draft document's disclaimer before it."""
     mode = doc.get("extraction_mode") or {}
-    return f"<p class=accuracy>Extraction: {_si_esc(mode['text'])}</p>" if mode.get("text") else ""
+    first = f"<p class=fail>{_si_esc(doc['disclaimer'])}</p>" if doc.get("disclaimer") else ""
+    return first + (f"<p class=accuracy>Extraction: {_si_esc(mode['text'])}</p>" if mode.get("text") else "")
 
 
 def _si_accuracy_line(corner: str, c: Mapping[str, Any]) -> str:

@@ -56,6 +56,7 @@ corner's verdict; over the corners the channel's verdict, the failed and the not
 from __future__ import annotations
 
 import csv
+import dataclasses
 import math
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -75,9 +76,21 @@ from coppernicus.results import (
 from coppernicus.si_verdicts import Source, Verdict, combine, held, ranked
 
 # Accuracy classes (reported, never a verdict).
-WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE = (
-    "within", "electrically_short", "short", "above", "no_estimate")
-CLASSES = (WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE)
+WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE, DRAFT = (
+    "within", "electrically_short", "short", "above", "no_estimate", "draft")
+CLASSES = (WITHIN, ELECTRICALLY_SHORT, SHORT, ABOVE, NO_ESTIMATE, DRAFT)
+#: The draft level (owner ruling 2026-12-07): every section's and waveform item's verdict is not judged with
+#: this reason, and every section's accuracy class is DRAFT (its estimate reported, never against a target).
+DRAFT_REASON = "draft level: indicative values only, no verdict (use --quick or the full level to judge)"
+#: The disclaimer of every draft result (owner ruling 2026-12-07): printed by the CLI, the first warning and
+#: the ``disclaimer`` key of every document, the first line of its text and HTML report and of each CSV it
+#: writes.
+DRAFT_DISCLAIMER = ("Draft level: each cut is solved on two coarse meshes (8h, 4h) at a fixed window; "
+                    "coupling beyond the window is not checked and material ranges are not estimated. Values "
+                    "are indicative only: no verdict is given. Use --quick or the full level for any "
+                    "decision.")
+DRAFT_NOTE = ("Draft level: nothing is judged; every section's Z0 and every waveform item are indicative "
+              "only (an item with a limit is listed as not judged).")
 # Verdicts: a section's is one of these or SHORT / ELECTRICALLY_SHORT (listed, never judged); a
 # run with a blocked channel is ERROR.
 PASS, FAIL, NOT_JUDGED, ERROR = "pass", "fail", "not_judged", "error"
@@ -119,12 +132,17 @@ def is_short(seg: SiSegment) -> bool:
 
 
 def segment_accuracy(*, within_target: bool, blocking: Sequence[str], estimate_reliable: bool,
-                     estimate_pct: Optional[float], target_pct: float, short: bool,
-                     electrically_short: bool = False) -> Tuple[str, str]:
+                     estimate_pct: Optional[float], target_pct: Optional[float], short: bool,
+                     electrically_short: bool = False, draft: bool = False) -> Tuple[str, str]:
     """The accuracy class of one segment (module docstring) and why ("" when within the target).
     ``within_target`` is the extractor's flag (a reliable estimate at most the target, nothing
     blocking, not electrically short). Something blocking is checked before ``short`` (FA-1): a
-    blocked piece is never hidden as a short stretch."""
+    blocked piece is never hidden as a short stretch. ``draft``: a draft section, never compared with a
+    target (DRAFT, after what blocks it)."""
+    if draft and not blocking:
+        est = "no reliable estimate" if not estimate_reliable or estimate_pct is None else \
+            f"estimate {estimate_pct:.3g} %"
+        return DRAFT, f"draft level ({est}): indicative only, never compared with a target"
     if electrically_short:
         return ELECTRICALLY_SHORT, ("electrically short (the extractor's flag): one cut at its middle, never "
                                     "within the target; listed, never judged")
@@ -146,7 +164,7 @@ def classify(seg: SiSegment, ch: SiChannelResult) -> Tuple[str, str]:
     return segment_accuracy(within_target=seg.within_target, blocking=seg.blocking,
                             estimate_reliable=seg.estimate_reliable, estimate_pct=seg.estimate_pct,
                             target_pct=ch.target_pct, short=is_short(seg),
-                            electrically_short=seg.electrically_short)
+                            electrically_short=seg.electrically_short, draft=ch.draft)
 
 
 def z0_band(z_ohm: float, estimate_pct: float) -> Tuple[float, float]:
@@ -195,7 +213,10 @@ def segment_verdict(*, short: bool, blocking: Sequence[str], estimate_reliable: 
 
 
 def verdict_of(seg: SiSegment, ch: SiChannelResult) -> Tuple[str, str, Optional[str]]:
-    """:func:`segment_verdict` of ``seg`` against ``ch``'s limits."""
+    """:func:`segment_verdict` of ``seg`` against ``ch``'s limits; a draft channel's: not judged, every
+    section (:data:`DRAFT_REASON`)."""
+    if ch.draft:
+        return NOT_JUDGED, DRAFT_REASON, None
     return segment_verdict(short=is_short(seg), electrically_short=seg.electrically_short,
                            blocking=seg.blocking, estimate_reliable=seg.estimate_reliable,
                            estimate_pct=seg.estimate_pct, z_ohm=seg.z_ohm, z0_min_ohm=ch.z0_min_ohm,
@@ -257,6 +278,7 @@ def channel_accuracy(ch: SiChannelResult) -> Dict[str, Any]:
         "short_length_mm": lengths[SHORT],
         "above_target_length_mm": lengths[ABOVE],
         "no_estimate_length_mm": lengths[NO_ESTIMATE],
+        "draft_length_mm": lengths[DRAFT],
         "region_length_mm": sum(r["end_mm"] - r["start_mm"] for leg in ch.legs for r in leg.regions),
         "short_stretch_mm": ch.short_stretch_mm,
         "short_stretches": short,
@@ -280,7 +302,11 @@ def _accuracy_text(acc: Dict[str, Any], n_short: int) -> str:
     pct, line, target = acc["within_target_pct"], acc["line_length_mm"], acc["extraction_target_pct"]
     if pct is None:
         return "no line extracted"
-    parts = [f"{pct:.4g} % of the channel length ({line:.4g} mm of line) within the {target:g} % target"]
+    if target is None:                      # the draft level: no target
+        parts = [f"draft level: {line:.4g} mm of line, each section's estimate reported, never compared with "
+                 "a target"]
+    else:
+        parts = [f"{pct:.4g} % of the channel length ({line:.4g} mm of line) within the {target:g} % target"]
     if acc["electrically_short_length_mm"] > 0:
         parts.append(f"{acc['electrically_short_length_mm']:.3g} mm electrically short")
     if acc["short_length_mm"] > 0:
@@ -324,12 +350,14 @@ def channel_verdict(ch: SiChannelResult) -> Tuple[str, str, List[Dict[str, Any]]
                              "reason": reason})
             elif verdict == PASS:
                 passed += 1
-    if limited and not (failed or held or passed):
+    if limited and not (failed or held or passed) and not ch.draft:
         held.append({"item": f"{ch.name}: no section to judge", "channel": ch.name, "net": "", "leg": None,
                      "start_mm": None, "end_mm": None, **_z0_limit(ch, None), "z_ohm": None,
                      "verdict": NOT_JUDGED,
                      "reason": f"Z0 limits are set but no section of line is {SHORT_STRETCH_MM:g} mm or "
                                "longer (or none was extracted)"})
+    if ch.draft:
+        return NOT_JUDGED, DRAFT_NOTE, failed, held
     if failed:
         return FAIL, RULE, failed, held
     if held:
@@ -337,6 +365,25 @@ def channel_verdict(ch: SiChannelResult) -> Tuple[str, str, List[Dict[str, Any]]
     if passed:
         return PASS, RULE, failed, held
     return NOT_JUDGED, NO_LIMIT_NOTE, failed, held
+
+
+def draft_entries(entries: Sequence[Verdict]) -> List[Verdict]:
+    """A draft channel's waveform entries (owner ruling 2026-12-07): every entry with a limit or a threshold
+    not judged with :data:`DRAFT_REASON` (its value, limit and source kept; no outcome, not even in its
+    reason: a draft gives no verdict); an informational one (no limit set) as it is."""
+    out = []
+    for v in entries:
+        if v.ranked_only or v.limit is None:
+            out.append(v)
+            continue
+        out.append(dataclasses.replace(v, verdict=NOT_JUDGED, reason=DRAFT_REASON))
+    return out
+
+
+def disclaimer_rows(doc_or_text) -> List[List[str]]:
+    """The CSV rows that open a draft result's file: one cell, "# " and the disclaimer; none otherwise."""
+    text = doc_or_text.get("disclaimer") if isinstance(doc_or_text, dict) else doc_or_text
+    return [[f"# {text}"]] if text else []
 
 
 def _z0_limit(ch: SiChannelResult, key: Optional[str]) -> Dict[str, Any]:
@@ -380,7 +427,7 @@ def run_accuracy(channels: Sequence[SiChannelResult], target_pct: float) -> Dict
     accs = [channel_accuracy(ch) for ch in channels]
     keys = ("line_length_mm", "within_target_length_mm", "electrically_short_length_mm",
             "not_within_target_length_mm", "short_length_mm", "above_target_length_mm",
-            "no_estimate_length_mm", "region_length_mm")
+            "no_estimate_length_mm", "draft_length_mm", "region_length_mm")
     out: Dict[str, Any] = {"extraction_target_pct": target_pct}
     errs = [a["extraction_err_pct"] for a in accs if a["extraction_err_pct"] is not None]
     out["extraction_err_pct"] = max(errs) if errs else None
@@ -666,9 +713,10 @@ def _num(x: Any, fmt: str = ".4g", scale: float = 1.0, unit: str = "") -> str:
 
 def mode_lines(doc: Dict[str, Any]) -> List[str]:
     """The extraction's mode and target in use (owner ruling 2026-12-05) as one line, or none for a document
-    without them."""
+    without them; a draft document's disclaimer first."""
     mode = doc.get("extraction_mode") or {}
-    return [f"Extraction: {mode['text']}"] if mode.get("text") else []
+    first = [str(doc["disclaimer"])] if doc.get("disclaimer") else []
+    return first + ([f"Extraction: {mode['text']}"] if mode.get("text") else [])
 
 
 def solve_text(doc: Dict[str, Any]) -> List[str]:
@@ -746,6 +794,7 @@ def write_solve_csv(doc: Dict[str, Any], path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, lineterminator="\n")
+        w.writerows(disclaimer_rows(doc))
         w.writerow(SOLVE_CSV_HEADER)
         for ch in doc["channels"]:
             if "error" in ch and ch.get("verdict") == NOT_JUDGED:    # Task 3.3: its model is not there
@@ -773,13 +822,14 @@ def write_solve_csv(doc: Dict[str, Any], path) -> Path:
     return path
 
 
-def write_wave_csv(waves: Sequence[SiCornerWaves], path) -> Path:
+def write_wave_csv(waves: Sequence[SiCornerWaves], path, disclaimer: Optional[str] = None) -> Path:
     """A channel's waveforms: one row per sample of each corner (``corner, time_s``, then each probe's
-    ``<pin>_v``), full precision."""
+    ``<pin>_v``), full precision; ``disclaimer`` (a draft run's) the first row."""
     path = Path(path)
     pins = list(waves[0].voltages_v) if waves else []
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, lineterminator="\n")
+        w.writerows(disclaimer_rows(disclaimer))
         w.writerow(["corner", "time_s", *[f"{p}_v" for p in pins]])
         for c in waves:
             cols = [c.voltages_v[p] for p in pins]
@@ -833,14 +883,17 @@ SWEEP_CSV_HEADER = ["run", "kind", "corner", "probe", "role", "edge_index", "dir
                     "delay_50_s", "step_s", "timestep_err_pct_of_swing", "extraction_err_pct", "verdict"]
 
 
-def write_sweep_wave_csv(runs: Sequence[Tuple[str, Sequence[SiCornerWaves]]], path) -> Path:
+def write_sweep_wave_csv(runs: Sequence[Tuple[str, Sequence[SiCornerWaves]]], path,
+                         disclaimer: Optional[str] = None) -> Path:
     """A sweep's waveforms: one row per sample of each run's corners (``run, corner, time_s``, then each
-    probe's ``<pin>_v``), full precision; ``runs``: (label, its corners' waves)."""
+    probe's ``<pin>_v``), full precision; ``runs``: (label, its corners' waves); ``disclaimer`` (a draft
+    sweep's) the first row."""
     path = Path(path)
     first = next((w for _, ws in runs for w in ws), None)
     pins = list(first.voltages_v) if first is not None else []
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, lineterminator="\n")
+        w.writerows(disclaimer_rows(disclaimer))
         w.writerow(["run", "corner", "time_s", *[f"{p}_v" for p in pins]])
         for label, waves in runs:
             for c in waves:
@@ -873,11 +926,13 @@ def sweep_comparison(runs: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return rows
 
 
-def write_sweep_csv(rows: Sequence[Dict[str, Any]], path) -> Path:
-    """The sweep's comparison (:func:`sweep_comparison`) as CSV."""
+def write_sweep_csv(rows: Sequence[Dict[str, Any]], path, disclaimer: Optional[str] = None) -> Path:
+    """The sweep's comparison (:func:`sweep_comparison`) as CSV; ``disclaimer`` (a draft sweep's) the first
+    row."""
     path = Path(path)
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, lineterminator="\n")
+        w.writerows(disclaimer_rows(disclaimer))
         w.writerow(SWEEP_CSV_HEADER)
         for r in rows:
             w.writerow([_cell(r.get(k)) for k in SWEEP_CSV_HEADER])
@@ -893,6 +948,7 @@ def write_sweep_verdict_csv(doc: Dict[str, Any], path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, lineterminator="\n")
+        w.writerows(disclaimer_rows(doc))
         w.writerow(["run", *SOLVE_CSV_HEADER])
         for r in doc["runs"]:
             if "error" in r:
@@ -1111,6 +1167,7 @@ def write_csv(ch: SiChannelResult, path) -> Path:
     path = Path(path)
     with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
+        w.writerows(disclaimer_rows(DRAFT_DISCLAIMER if ch.draft else None))
         w.writerow(CSV_HEADER)
         for r in ch.routes:
             name = route_name(r)
