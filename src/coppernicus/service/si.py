@@ -1979,8 +1979,8 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
     0.6.x Task 3.2, but all of them in one batch through the extraction cache and its pool (``cache``,
     ``workers``: cached and in parallel, never one uncached solve after another), read with the matrices'
     own estimate (the numbers the in-place re-extraction gave). A cell of the accuracy target (its
-    ``cell``) takes the full-accuracy extraction of its own cut (its median representative's), cached and
-    pooled the same way."""
+    ``cell``) is estimated on its own cut's cross-section (its median representative's) with its own
+    extraction, as a quick section is on its own: nothing is solved for it."""
     from coppernicus.engine.si import loss as LS
     from coppernicus.engine.si.extract import cut_cross_section, extract_cuts, full_level_settings
     from coppernicus.engine.si.xsection import ROLE_SIGNAL
@@ -1997,7 +1997,7 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
                 continue
             own = None
             if getattr(seg, "cell", None) is not None and seg.cut is not None:
-                own = seg.cut                               # a cell: its own cut at full accuracy
+                xs = cut_cross_section(seg.cut, full).section   # a cell: its own cut and extraction
             elif tuple(seg.extraction.names) != tuple(c.name for c in xs.conductors if c.role == ROLE_SIGNAL):
                 own = P.extraction.sections.sections[seg.section].cut      # another section's cut
             if own is not None:
@@ -2016,8 +2016,7 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
                 if e.matrix_estimate_pct is not None:     # the matrices' estimate, as a re-extraction gave
                     e = dataclasses.replace(e, estimate_pct=float(e.matrix_estimate_pct),
                                             estimate_reliable=bool(e.matrix_estimate_reliable))
-                section = xs if getattr(seg, "cell", None) is None else cut_cross_section(own, full).section
-                est = LS.loss_estimate(section, stackup, t_r_s=t_r_s, temp_c=temp_c, extraction=e)
+                est = LS.loss_estimate(xs, stackup, t_r_s=t_r_s, temp_c=temp_c, extraction=e)
         except (ValueError, RuntimeError, EngineError) as e:
             skipped.append(f"{where}: {e}")
             continue
