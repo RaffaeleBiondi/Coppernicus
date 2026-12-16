@@ -15,12 +15,11 @@ by construction (exact comparisons on verdict and source fields).
 
 from __future__ import annotations
 
-import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
+from cli_run import run_py
 
 from coppernicus.engine.si.ibis.parser import parse_ibis_file, parse_ibis_text
 from coppernicus.engine.si.measure import FALLING, RISING, Edge, measure_edge, pad_to_pad_delay
@@ -599,7 +598,7 @@ def test_si_verdicts_lives_above_the_engine_and_never_loads_kipi():
             "print(v.__file__); "
             "print(any(m == 'kipi' or m.startswith('kipi.') for m in sys.modules), "
             "any(m == 'coppernicus.engine' or m.startswith('coppernicus.engine.') for m in sys.modules))")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+    out = run_py(["-c", code], check=True,
                          timeout=120).stdout.splitlines()
     assert out[0] == here.__file__                  # the same checkout's module
     assert out[1].split() == ["False", "False"]
@@ -755,7 +754,7 @@ def test_signal_integrity_never_loads_the_engine():
     code = ("import sys, coppernicus.signal_integrity; "
             "print(any(m == 'kipi' or m.startswith('kipi.') for m in sys.modules), "
             "any(m == 'coppernicus.engine' or m.startswith('coppernicus.engine.') for m in sys.modules))")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+    out = run_py(["-c", code], check=True,
                          timeout=120).stdout.split()
     assert out == ["False", "False"]
 

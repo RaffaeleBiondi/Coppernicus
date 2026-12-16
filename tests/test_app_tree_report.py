@@ -7,14 +7,14 @@ import json
 import os
 import re
 import shutil
-import subprocess
-import sys
 import textwrap
 from pathlib import Path
 
 import pytest
 
 pytest.importorskip("PySide6")
+
+from cli_run import run_py
 
 from coppernicus.app.main_window import tree_report_path  # noqa: E402
 from coppernicus.cli import EXIT_OK, main  # noqa: E402
@@ -58,8 +58,8 @@ def settle(worker):
 
 def run_in_window(body: str) -> None:
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
-    out = subprocess.run([sys.executable, "-c", PRELUDE + textwrap.dedent(body)], env=env,
-                         capture_output=True, text=True, timeout=240)
+    out = run_py(["-c", PRELUDE + textwrap.dedent(body)], env=env,
+                         timeout=240)
     assert out.returncode == 0, out.stdout + out.stderr
 
 

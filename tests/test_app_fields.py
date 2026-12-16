@@ -10,12 +10,11 @@ inside a Qt slot. The CLI runs here, in the pytest process, and its results go t
 
 import json
 import os
-import subprocess
-import sys
 import textwrap
 from pathlib import Path
 
 import pytest
+from cli_run import run_py
 from kicad_fixture import write_strip_board
 
 from coppernicus.cli import EXIT_LIMIT, main
@@ -193,8 +192,7 @@ def run_in_window(body: str, tmp_path: Path, **values) -> None:
             f"SOLVE_MS = {TIMEOUT_S * 1000 // 2}\n")
     script = head + PRELUDE + textwrap.dedent(body) + EPILOGUE
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
-    out = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True,
-                         timeout=TIMEOUT_S)
+    out = run_py(["-c", script], env=env, timeout=TIMEOUT_S)
     assert out.returncode == 0, out.stdout + out.stderr
 
 

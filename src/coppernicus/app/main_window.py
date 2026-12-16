@@ -1007,6 +1007,10 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Reading {Path(path).name}…")
         self.repaint()
         try:
+            mtime_ns = Path(path).resolve().stat().st_mtime_ns   # before the read, to see a change
+        except OSError:
+            mtime_ns = None
+        try:
             board = Board.open(path)
         except EngineError as e:
             QMessageBox.critical(self, "Cannot open board", str(e))
@@ -1015,7 +1019,7 @@ class MainWindow(QMainWindow):
         if project is None or misspelt is not None:
             self.misspelt = list(misspelt or [])
         self.project = project or Project(board=str(Path(path).resolve()))
-        self.si.board_changed(board)                     # adopted; a run in flight dropped, results stale
+        self.si.board_changed(board, mtime_ns=mtime_ns)    # adopted; a run in flight dropped, results stale
         self._read_board_fields(board)
         self._remerge()
         self._show_fields_error()
