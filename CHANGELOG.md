@@ -5,6 +5,30 @@ line, the MCP server or the GitHub Action. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Coppernicus is pre-alpha: check its
 results against your own judgement.
 
+## Unreleased
+
+### Added
+
+- **Interactive plots in the signal-integrity HTML pages** (`si solve --html`, `si sweep --html`):
+  the waveforms and the Z0 profile are drawn in the page from the solve's own data, with a readout
+  under the pointer (time and voltage of the nearest sample, or position, Z0 ± its estimate and
+  the section), zoom on both axes and curves hidden from the legend. Still one offline file.
+  Curves longer than 4000 samples are thinned, keeping every peak; the page says so.
+- **A memory cap on the PDN impedance's side-by-side frequencies** (`ac.max_side_by_side_gb` in the
+  project file, also used by the noise solve): fewer frequencies factorized at once, for less
+  memory and more time; results unchanged ([ac-impedance.md](docs/ac-impedance.md)).
+
+### Fixed
+
+- **A panic inside the rust mesher no longer stops a whole signal-integrity channel**: only the
+  cross-section it happened in fails and is reported as not extracted, as any other failed cut.
+
+### Changed
+
+- The known limit of the skin estimate's box check is now explained by a measurement (the mesh's
+  orientation moves the check by up to about 0.2 %); its fix moves after 0.6.x. An unreliable
+  estimate always warns.
+
 ## 0.6.0 (2026-12-07)
 
 ### Added
