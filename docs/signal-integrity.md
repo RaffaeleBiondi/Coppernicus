@@ -430,6 +430,12 @@ while its Z0 or delay varies by more than half the target along it.
 
 The `si extract` text gives, per channel, the share of the channel's length within the target.
 
+A cut the mesher cannot mesh fails alone, not the channel. That includes a panic inside the rust
+mesher (never seen so far): the cut gets no extraction, its segment says "not extracted: the rust
+mesher stopped with an internal error (panic): ...", its section has no Z0 and is not judged (exit 3
+when the channel has Z0 limits), and the failed cut is not cached, so the next run solves it again.
+`si solve` does not solve a channel with such a segment: it reports "not extracted" for it.
+
 ### The line-scoped estimate
 
 Each cut's line values, and the estimate judged against the target, are the line's own
@@ -807,9 +813,6 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   ([the cross-check](#independent-cross-checks)).
 - **The IBIS package is the diagonal** of a [Define Package Model] matrix (warning), and an IBIS
   file's default [Package] may describe another package than your part's (warning naming the pins).
-- **A panic inside the rust mesher stops the whole channel.** It has never been seen; if it
-  happened, the channel's extraction would end with an error instead of only the cut being meshed
-  failing. A fix is planned for 0.6.x.
 - **Real boards can be slow to extract.** Dense copper multiplies the cross-sections and the
   conductors in each; the estimate printed before the extraction is a measured figure, not a
   bound.
