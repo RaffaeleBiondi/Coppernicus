@@ -477,12 +477,13 @@ class SiController(QObject):
             getattr(self, JOB_SIGNAL[job]).emit(name)
 
     # ------------------------------------------------------------------ the window's events
-    def board_changed(self, board=None) -> None:
+    def board_changed(self, board=None, mtime_ns: Optional[int] = None) -> None:
         """A board opened, reloaded or another project: adopt ``board`` into the session, start a new
         generation (a run in flight is cancelled and whatever it reports dropped) and mark every result
-        stale."""
+        stale.
+        ``mtime_ns``: the file's stamp taken before the read (a file changed since is not adopted)."""
         if board is not None:
-            self.session.adopt_board(board)
+            self.session.adopt_board(board, mtime_ns=mtime_ns)
         self.generation += 1
         if self.worker is not None:
             self.worker.cancel()

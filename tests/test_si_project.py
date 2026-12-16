@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from cli_run import run_py
 
 from coppernicus.engine.synthetic import Strip, save_snapshot, strip_board
 from coppernicus.project import (
@@ -1322,12 +1323,10 @@ def test_a_project_without_duplicates_loads_without_warnings(tmp_path):
 def test_the_project_module_loads_without_the_engine():
     """The stimulus schema lives in project.py (load, save and the engine's build use it): importing
     the project module must not pull in the engine or KiPI."""
-    import subprocess
-    import sys
     code = ("import sys, coppernicus.project; "
             "print(any(m == 'kipi' or m.startswith('kipi.') for m in sys.modules), "
             "any(m == 'coppernicus.engine' or m.startswith('coppernicus.engine.') for m in sys.modules))")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+    out = run_py(["-c", code], check=True,
                          timeout=120)
     assert out.stdout.split() == ["False", "False"]
 

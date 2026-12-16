@@ -30,11 +30,10 @@ References, independent of the engine's Newton code:
 """
 
 import math
-import subprocess
-import sys
 
 import numpy as np
 import pytest
+from cli_run import run_py
 from scipy.optimize import brentq
 
 from coppernicus.engine.si import transient as tr
@@ -963,6 +962,6 @@ def test_tline_is_registered_without_importing_tline(first):
         "    TLine('T1', 'n1', 'n2', 50.0, 1e-9), Resistor('RL', 'n2', '0', 50.0)])\n"
         "res = tr.simulate(c, step_s=1e-10, stop_s=3e-9)\n"
         "print(round(float(res.node_voltages_v['n2'][-1]), 9))\n")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    out = run_py(["-c", code], timeout=120)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "0.5"

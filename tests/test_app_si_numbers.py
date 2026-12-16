@@ -7,11 +7,10 @@ settings, cache and IBIS library in temp folders."""
 
 import json
 import os
-import subprocess
-import sys
 import textwrap
 
 import pytest
+from cli_run import run_py
 
 pytest.importorskip("PySide6")
 
@@ -98,8 +97,8 @@ def _isolated(tmp_path, monkeypatch):
 
 
 def _cli(verb, project, level, out):
-    run = subprocess.run([sys.executable, "-m", "coppernicus", "si", verb, project, "--json",
-                          "--out", str(out), *FLAGS[level]], capture_output=True, text=True, timeout=1800)
+    run = run_py(["-m", "coppernicus", "si", verb, project, "--json",
+                          "--out", str(out), *FLAGS[level]], timeout=1800)
     assert run.returncode in (0, 1, 3), run.stderr[-2000:]    # 1: a limit failed, 3: an item not judged
     return json.loads(run.stdout)
 
@@ -125,9 +124,8 @@ def test_app_numbers_equal_the_cli(project, level, tmp_path):
     cli_extract = _channels(_cli("extract", path, level, tmp_path / "cli-extract"))
     cli_solve = _channels(_cli("solve", path, level, tmp_path / "cli-solve"))
     result = tmp_path / "app.json"
-    run = subprocess.run([sys.executable, "-c", textwrap.dedent(APP), path, level, str(result)],
-                         env=dict(os.environ, QT_QPA_PLATFORM="offscreen"), capture_output=True, text=True,
-                         timeout=1800)
+    run = run_py(["-c", textwrap.dedent(APP), path, level, str(result)],
+                         env=dict(os.environ, QT_QPA_PLATFORM="offscreen"), timeout=1800)
     assert run.returncode == 0, run.stdout + run.stderr
     app = json.loads(result.read_text())
     assert app["failed"] == [], app["failed"]
