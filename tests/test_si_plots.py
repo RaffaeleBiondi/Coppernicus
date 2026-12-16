@@ -231,7 +231,11 @@ def node_out(tmp_path_factory):
     script.write_text(NODE, encoding="utf-8")
     plots = Path(report.__file__).parent / "report_assets" / "si_plots.js"
     run = subprocess.run(
-        ["node", str(script), str(plots), START, END], capture_output=True, text=True, timeout=60
+        ["node", str(script), str(plots), START, END],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
     )
     assert run.returncode == 0, run.stderr
     return json.loads(run.stdout)
