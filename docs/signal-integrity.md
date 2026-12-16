@@ -787,8 +787,12 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
 - **The skin estimate's box check is noisy near its threshold.** Whether the conductor estimate's
   box changes "decay" is judged against a ratio of 0.5, and the box changes are of the size of the
   mesh noise. On cuts whose ratio sits near 0.5, a small mesh change can flip the estimate between
-  reliable and not reliable. The direction is not known, but an unreliable estimate always warns.
-  A fix is planned for 0.6.x.
+  reliable and not reliable. Measured on synthetic cuts (`tools/bench/si_skin_box_noise.py`): the
+  mesh's orientation (the same cut mirrored) moves the box changes by up to about 0.2 %, mostly in
+  the enlarged-box solves; the size field alone moves them by about 0.02 %. The direction of a flip
+  is not known, but an unreliable estimate always warns. Allowing for 0.2 % in the rule would make
+  the plain microstrip's estimate unreliable, so the fix needs less noise in the extractor's box
+  solves. It is planned after 0.6.x.
 - **The central skin value is biased low on noisy cuts.** The order-free extrapolation multiplies
   the difference between the two finest levels by 1/(2^(1/3) − 1) ≈ 3.85 at a rectangle's corner
   order, noise included, so on a noisy cut the central conductor loss can sit a few percent below
