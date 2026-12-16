@@ -970,7 +970,8 @@ class MainWindow(QMainWindow):
         """Before the project is dropped (closing, opening another board or project): offer
         to save unsaved edits. True to go on; False to stay, on Cancel or when the save did
         not happen (its dialog was cancelled or it failed)."""
-        if not (self.dirty and (self.project.rails or self.project.path or self.project.marked_rails)):
+        p = self.project
+        if not (self.dirty and (p.rails or p.path or p.marked_rails or p.si.channels)):
             return True
         answer = QMessageBox.question(self, "Unsaved changes", f"Save the project before {before}?",
                                       QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)

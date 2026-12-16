@@ -446,3 +446,29 @@ def test_an_edit_keeps_the_tabs_widgets():
         type_in(panel.limit_fields["delay_min_s"], "5 ns")           # refused: the field shows the held value
         assert panel.limit_fields["delay_min_s"].text() == ""
     ''')
+
+
+def test_an_unsaved_project_holding_only_si_channels_asks_before_it_is_dropped():
+    run_in_window('''
+        from coppernicus.project import SiChannel
+
+        asked = []
+
+        def question(*_a, **_k):
+            asked.append(1)
+            return QtWidgets.QMessageBox.Discard
+
+        QtWidgets.QMessageBox.question = staticmethod(question)
+        window.project.rails.clear()
+        window.project.marked_rails.clear()
+        window.project.path = None
+        window.dirty = True
+        assert window.confirm_discard() and not asked          # nothing worth saving
+        window.project.si.channels.append(SiChannel(name="LINE"))
+        assert window.confirm_discard() and asked == [1]       # the channel is asked about
+        QtWidgets.QMessageBox.question = staticmethod(
+            lambda *_a, **_k: QtWidgets.QMessageBox.Cancel)
+        assert window.confirm_discard() is False
+        window.dirty = False
+        assert window.confirm_discard()
+    ''')
