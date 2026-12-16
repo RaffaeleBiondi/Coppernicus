@@ -463,13 +463,15 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
 
 def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S.ChannelPlan, stackup, settings,
                   window_mm, cache, workers: int, progress, cancelled, path: Path, variants: Dict[int, Any],
-                  confirm_large: bool, walks: Optional[Dict[int, Dict[int, Any]]] = None) -> List[_Done]:
+                  confirm_large: bool, walks: Optional[Dict[int, Dict[int, Any]]] = None,
+                  held: Optional[S.SiHeld] = None) -> List[_Done]:
     """Every run prepared (extracted or reusing the nominal's, built, sized), each gated as soon as it is
     built (as ``si solve`` gates a channel: ``service.si.too_large``; Step E review W I1), the nominal
     first; the nominal's failure is the call's, another run's is that run's error.
     ``service.si.prepare_channel`` hears no ``said`` (each run's hooks: ``service.si.RunHooks``, with the
     walks of its estimate, ``walks``): part (1) of the sweep's estimate said its extractions, part (2) says
-    the transients (review W M2)."""
+    the transients (review W M2). ``held`` (0.6.x Task 2.1): receives the nominal run's solved cuts and
+    walks."""
     keys = V.count_keys(cache)
     done: List[_Done] = []
     nominal: Optional[S.PreparedChannel] = None
@@ -493,7 +495,7 @@ def _prepare_runs(runs: Sequence[SweepRun], board, proj: Project, plan: S.Channe
             if run.kind == NOMINAL_RUN:
                 d.ready = nominal = S.prepare_channel(board, proj, plan, stackup, settings, window_mm, cache,
                                                       workers, progress, cancelled, None,
-                                                      hooks=S.RunHooks(raw=raw, cutters=walked))
+                                                      hooks=S.RunHooks(raw=raw, cutters=walked, held=held))
             elif run.variant is not None:
                 inputs = variants.get(k)
                 if inputs is None:
@@ -681,9 +683,7 @@ def _solve_runs(done: Sequence[_Done], confirm_large: bool, progress, cancelled,
 
 def _labelled(d: _Done) -> List[SiCornerWaves]:
     """The run's waves, each labelled by the run (and its corner when it has several)."""
-    many = len(d.waves) > 1
-    return [SiCornerWaves(f"{d.run.label} {w.corner}" if many else d.run.label, w.step_s, w.times_s,
-                          w.voltages_v) for w in d.waves]
+    return SI.sweep_labelled(d.run.label, d.waves)
 
 
 def _verdict(runs: Sequence[Dict[str, Any]], errors: Sequence[Dict[str, Any]]) -> Tuple[str, str]:
@@ -706,7 +706,7 @@ def _verdict(runs: Sequence[Dict[str, Any]], errors: Sequence[Dict[str, Any]]) -
 def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, progress=None, cancelled=None,
              out_dir=None, workers: Optional[int] = None, said=None,
              session: Optional[Session] = None, quick: bool = False,
-             super_quick: bool = False) -> Dict[str, Any]:
+             super_quick: bool = False, held: Optional[S.SiHeld] = None) -> Dict[str, Any]:
     """The sweep of one SI channel (``channel``: its name, needed when the project has several), as
     ``coppernicus si sweep --json`` prints it (module docstring): ``sweep`` True (every kind the project
     defines for the channel) or the kinds to run (:data:`ALL_KINDS`). Written into ``out_dir`` (default:
@@ -718,7 +718,10 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
     once the runs are built (``stage`` "sweep"), and a revised total when the first run's acceptance halved
     its step (``stage`` "sweep_revised"); ``progress(text)`` each run and stage. ``quick``: the quick level,
     as ``solve_si``'s (Task sectmerge); ``super_quick``: the super quick level, as ``solve_si``'s (owner
-    ruling 2026-12-07)."""
+    ruling 2026-12-07). ``project``: a project file or a :class:`~coppernicus.project.Project` held in
+    memory, as ``solve_si``'s; ``held`` (0.6.x Task 2.1): a :class:`~coppernicus.service.si.SiHeld` that
+    receives the nominal run's extraction, solved cuts, waves, threshold lines and levels (the first
+    finished run's when the nominal did not finish) and every finished run's (label, waves)."""
     t0 = time.perf_counter()
     S.check_level(quick, super_quick)
     session = session or Session()
@@ -746,7 +749,7 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
             said(plan.name, {"channel": plan.name, "stage": "sweep_extraction", "extraction": extraction,
                              "text": extraction["text"]})
         done = _prepare_runs(runs, board, proj, plan, stackup, settings, window_mm, cache, n, progress,
-                             cancelled, path, variants, confirm_large, walks)
+                             cancelled, path, variants, confirm_large, walks, held)
         walks.clear()                               # any walk not taken (a skipped or failed run)
         skipped = [d for d in done if d.skipped]
         done = [d for d in done if not d.skipped]
@@ -765,8 +768,25 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
         raise ServiceError(done[0].error["code"], f"{path.name}: SI sweep of {plan.name}: no run solved. "
                            + " ".join(f"{d.run.label}: {d.error['message']}." for d in done),
                            done[0].error["hint"])
-    return _document(path, proj, plan, kinds, done, accepted, accepted_in, estimate, stackup, folder,
-                     load_warn, t0, skipped=skipped, cancel=cancel, quick=quick, super_quick=super_quick)
+    doc = _document(path, proj, plan, kinds, done, accepted, accepted_in, estimate, stackup, folder,
+                    load_warn, t0, skipped=skipped, cancel=cancel, quick=quick, super_quick=super_quick)
+    if held is not None:
+        _hold(held, plan.name, done, finished, folder)
+    return doc
+
+
+def _hold(held: S.SiHeld, name: str, done: Sequence[_Done], finished: Sequence[_Done], folder: Path) -> None:
+    """What the app keeps of the sweep (0.6.x Task 2.1): the reference run's (the nominal, else the first
+    finished, as the overlay PNGs take it) extraction, waves, threshold lines and levels, and each finished
+    run's (label, waves). Its cuts are the nominal's (another run's are not held)."""
+    ref = done[0] if done[0].docs is not None else finished[0]
+    held.extractions[name] = ref.ready.extraction
+    held.waves[name] = list(ref.waves)
+    held.thresholds[name] = S.threshold_lines(ref.ready)
+    held.levels[name] = (ref.ready.v_low_v, ref.ready.v_high_v)
+    held.sweep_runs[name] = [(d.run.label, list(d.waves)) for d in finished]
+    held.keep_only([name])
+    held.out_dir = folder
 
 
 def _own_extraction(chdoc: Dict[str, Any], d: _Done) -> None:
@@ -870,7 +890,8 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
                        "that step, or the run's own line-interpolation bound when larger (a run that needed "
                        "a smaller start step, or whose ringing check fired, repeated the acceptance: its "
                        "corner says reused: false and its warnings say why).")}
-    doc = {"kind": "si_sweep", "project": path.name, "board": proj.board_path().name, "channel": plan.name,
+    doc = {"kind": "si_sweep", "project": path.name if proj.path is not None else "",
+           "board": proj.board_path().name, "channel": plan.name,
            "verdict": verdict, "verdict_note": note,
            "failed": [x for r in run_docs for x in r.get("failed", [])],
            "not_judged": [x for r in run_docs for x in r.get("not_judged", [])], "errors": errors,

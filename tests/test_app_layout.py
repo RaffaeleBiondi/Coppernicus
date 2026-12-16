@@ -17,10 +17,10 @@ def test_the_navigator_groups_the_pages_and_a_group_shows_its_first_page():
     run_in_window('''
         from coppernicus.app import shown_label
         nav, pages = window.navigator, window.results_tabs
-        assert nav.groups() == ["Rail", "Power tree", "AC", "Tolerance"], nav.groups()
+        assert nav.groups() == ["Rail", "Power tree", "AC", "Tolerance", "Signal integrity"], nav.groups()
         labels = [shown_label(pages.tabText(i)) for i in range(pages.count())]
         assert labels == ["Problems", "Loss by layer", "Compare", "Tree", "Temperature", "Impedance",
-                          "Ripple & noise", "Tolerance"], labels
+                          "Ripple & noise", "Tolerance", "Channel", "Waveforms"], labels
         assert pages.currentWidget() is window.problems                     # where a first solve lands
         assert nav.currentItem() is nav.item_of(window.problems)
         nav.setCurrentItem(nav.topLevelItem(2))                             # "AC": its first page

@@ -498,6 +498,29 @@ class Session:
                 self._board_keys = {k: v for k, v in self._board_keys.items() if v != old}
         return entry
 
+    def adopt_board(self, board: Board) -> None:
+        """Register ``board``, already opened by the caller (the app's window), under its file's path
+        and stamp, so that :meth:`open_board` of that path reuses it until the file changes (then it
+        is read again, as any board). A board without a path, or whose file is gone, is not adopted."""
+        if board.path is None:
+            return
+        try:
+            p = Path(board.path).expanduser().resolve()
+            st = p.stat()
+        except OSError:
+            return
+        key = (str(p), st.st_mtime_ns)
+        with self._lock:
+            if self._board_keys.get(key) in self._boards:
+                return
+            self._n_boards += 1
+            entry = _BoardEntry(f"b{self._n_boards}", p, st.st_mtime_ns, board)
+            self._boards[entry.id] = entry
+            self._board_keys[key] = entry.id
+            while len(self._boards) > self.max_boards:
+                old, _ = self._boards.popitem(last=False)
+                self._board_keys = {k: v for k, v in self._board_keys.items() if v != old}
+
     def _entry(self, board_id: str) -> _BoardEntry:
         with self._lock:
             entry = self._boards.get(str(board_id))
@@ -926,7 +949,12 @@ class Session:
     def _open_project(self, project_path):
         """Load a project file and open its board: (path, project, board info, entry). A
         project error, or a copper_thickness_mm layer the board does not have, is one
-        ServiceError for the whole project."""
+        ServiceError for the whole project. ``project_path`` may be a :class:`Project` (the app's,
+        held in memory: the SI service's callers only): it is used as it is, with no reload, and
+        ``path`` is its ``path``, None for a project never saved (the caller then names its files
+        from the board's stem)."""
+        if isinstance(project_path, Project):
+            return self._project_board(project_path.path, project_path)
         path = Path(str(project_path)).expanduser()
         try:
             project = Project.load(path)
@@ -942,12 +970,17 @@ class Session:
         except (ProjectError, OSError) as e:
             raise ServiceError(E.INVALID_PROJECT, f"{path.name}: {e}",
                                "fix the project file; its format is in the README") from None
+        return self._project_board(path, project)
+
+    def _project_board(self, path: Optional[Path], project: Project):
+        """:meth:`_open_project`'s second half: the project's board opened (or reused) and checked."""
         board_info = self.open_board(project.board_path())
         entry = self._entry(board_info["board_id"])
         try:                              # a wrong layer name fails the project, not each rail
             entry.variant(project.settings.copper_thickness_mm)
         except ServiceError as e:
-            raise ServiceError(e.code, f"{path.name}: settings.copper_thickness_mm: {e.message}",
+            named = path.name if path is not None else entry.path.name
+            raise ServiceError(e.code, f"{named}: settings.copper_thickness_mm: {e.message}",
                                "use the copper layer names as in KiCad") from None
         return path, project, board_info, entry
 

@@ -848,18 +848,13 @@ def write_wave_csv(waves: Sequence[SiCornerWaves], path, disclaimer: Optional[st
     return path
 
 
-def write_wave_png(waves: Sequence[SiCornerWaves], thresholds: Dict[str, Dict[str, float]], path, *,
-                   title: str = "", v_low_v: Optional[float] = None, v_high_v: Optional[float] = None,
-                   dpi: int = 110) -> Path:
-    """A channel's waveforms as a PNG (headless): one panel per probe, every corner overlaid, the
-    receiver's thresholds dashed and the driver's levels dotted."""
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
-    path = Path(path)
+def draw_waves(fig, waves: Sequence[SiCornerWaves], thresholds: Dict[str, Dict[str, float]], *,
+               title: str = "", v_low_v: Optional[float] = None, v_high_v: Optional[float] = None) -> None:
+    """A channel's waveforms into ``fig`` (a matplotlib Figure, drawn with the current rc: the app's
+    ``theme.plotting()`` themes it): one panel per probe, every corner overlaid, the receiver's thresholds
+    dashed and the driver's levels dotted (:func:`write_wave_png`'s PNG is this drawing)."""
     pins = list(waves[0].voltages_v) if waves else []
     n = max(1, len(pins))
-    fig = Figure(figsize=(8.0, 2.4 * n + 0.6), dpi=dpi)
-    FigureCanvasAgg(fig)
     for i, pin in enumerate(pins):
         ax = fig.add_subplot(n, 1, i + 1)
         for c in waves:
@@ -878,9 +873,81 @@ def write_wave_png(waves: Sequence[SiCornerWaves], thresholds: Dict[str, Dict[st
             ax.legend(fontsize=7, loc="lower right")
     if pins:
         fig.axes[-1].set_xlabel("time (ns)")
+
+
+def write_wave_png(waves: Sequence[SiCornerWaves], thresholds: Dict[str, Dict[str, float]], path, *,
+                   title: str = "", v_low_v: Optional[float] = None, v_high_v: Optional[float] = None,
+                   dpi: int = 110) -> Path:
+    """A channel's waveforms as a PNG (headless): :func:`draw_waves` on a light figure."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    path = Path(path)
+    n = max(1, len(waves[0].voltages_v) if waves else 0)
+    fig = Figure(figsize=(8.0, 2.4 * n + 0.6), dpi=dpi)
+    FigureCanvasAgg(fig)
+    draw_waves(fig, waves, thresholds, title=title, v_low_v=v_low_v, v_high_v=v_high_v)
     fig.tight_layout()
     fig.savefig(path)
     return path
+
+
+def sweep_labelled(label: str, waves: Sequence[SiCornerWaves]) -> List[SiCornerWaves]:
+    """A sweep run's waves, each labelled by the run (and its corner when it has several), as the sweep's
+    overlay PNGs show them."""
+    many = len(waves) > 1
+    return [SiCornerWaves(f"{label} {w.corner}" if many else label, w.step_s, w.times_s, w.voltages_v)
+            for w in waves]
+
+
+def draw_sweep_waves(fig, runs: Sequence[Tuple[str, Sequence[SiCornerWaves]]],
+                     thresholds: Dict[str, Dict[str, float]], *, kind: str, channel: str = "",
+                     v_low_v: Optional[float] = None, v_high_v: Optional[float] = None) -> None:
+    """A sweep's overlay of one ``kind`` into ``fig``, as the sweep's ``..._si_sweep_<kind>.png`` draws it:
+    ``runs`` the (label, waves) of the runs it shows (the nominal and that kind's, labels as the document's
+    ``runs[].label``), each run's corners labelled by the run (:func:`sweep_labelled`), with the reference
+    run's ``thresholds`` and driver levels (:func:`draw_waves`)."""
+    shown = [w for label, waves in runs for w in sweep_labelled(label, waves)]
+    title = f"{channel}: sweep of {kind}" if channel else f"sweep of {kind}"
+    draw_waves(fig, shown, thresholds, title=title, v_low_v=v_low_v, v_high_v=v_high_v)
+
+
+CUT_COLORS = {"signal": "#d62728", "reference": "#7f7f7f", "neighbour": "#1f77b4", "floating": "#bcbd22"}
+
+
+def draw_cut(ax, cut: Dict[str, Any]) -> None:
+    """A segment's cross-section (a ``service.si.cut_doc``) into ``ax``, drawn with the current rc: the
+    dielectric bands across the window, shaded and named with their epsilon_r, then each copper rectangle
+    coloured by its role (the line, reference, neighbour or floating copper; u across the line, z up, mm).
+    The title says when the cut is a representative one (a merged or joined segment's)."""
+    from matplotlib.patches import Rectangle
+    lo, hi = cut["window_mm"]
+    zs = [z for c in cut["copper"] for z in (c["z0_mm"], c["z1_mm"])]
+    for k, b in enumerate(cut["dielectrics"]):
+        z0, z1 = b["z0_mm"], b["z1_mm"]
+        ax.add_patch(Rectangle((lo, z0), hi - lo, z1 - z0, lw=0, alpha=0.12 + 0.06 * (k % 2),
+                               color="#2ca02c"))
+        ax.annotate(f"{b['name'] or 'dielectric'} εr {b['epsilon_r']:.3g}", (hi, (z0 + z1) / 2), fontsize=6,
+                    ha="right", va="center", color="#2ca02c")
+        zs += [b["z0_mm"], b["z1_mm"]]
+    seen = set()
+    for c in cut["copper"]:
+        role = c["role"]
+        ax.add_patch(Rectangle((c["u0_mm"], c["z0_mm"]), c["u1_mm"] - c["u0_mm"], c["z1_mm"] - c["z0_mm"],
+                               color=CUT_COLORS.get(role, "#8c564b"), lw=0,
+                               label=None if role in seen else role))
+        seen.add(role)
+    ax.set_xlim(lo, hi)
+    if zs:
+        pad = 0.05 * (max(zs) - min(zs) or 1.0)
+        ax.set_ylim(min(zs) - pad, max(zs) + pad)
+    ax.set_xlabel("across the line (mm)")
+    ax.set_ylabel("z (mm)")
+    title = "cross-section of the cut solved"
+    if cut.get("representative"):
+        title += " (representative: one cut for the merged or joined stretch)"
+    ax.set_title(title, fontsize=8)
+    if seen:
+        ax.legend(fontsize=7, loc="upper right")
 
 
 # ---------------------------------------------------------------------- sweeps (Task 3.6, D9)

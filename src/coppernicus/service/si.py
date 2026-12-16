@@ -905,6 +905,8 @@ def load_channels(project_path, channels: Optional[Sequence[str]], session: Sess
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProjectWarning)
         path, project, _, entry = session._open_project(project_path)
+    if path is None:                       # a project never saved (the app's, in memory): its messages and
+        path = entry.path                  # file names take the board file's name and stem
     load_warnings = [f"{path.name}: {w}" for w in project.load_warnings]
     board = entry.board
     known = [c.name for c in project.si.channels]
@@ -1042,6 +1044,106 @@ def resolve_workers(workers: Optional[int]) -> Tuple[int, str]:
     return workers, f"{workers}: given by the caller"
 
 
+# ---------------------------------------------------------------------- what the app holds (0.6.x Task 2.1)
+
+@dataclass
+class SiHeld:
+    """What a run hands back besides its document, for the app's pages (0.6.x Task 2.1, spec A1): given
+    as ``held=`` to :func:`si_extract`, :func:`solve_si` or ``si_sweep.sweep_si``, it is filled by the
+    call; the returned document is the same with or without it. By channel name:
+
+    * ``extractions``: the channel's extraction (a solve's, made with the driver's edge time; a sweep's
+      nominal run's);
+    * ``cuts``: by (leg index, segment index), the cut the extractor solved for that segment
+      (:func:`cut_doc`; a merged or joined segment's is its representative cut, and says so), so the
+      cross-section view draws the cut that gave the segment's numbers, with no other solve;
+    * ``walks``: by leg index, the leg's copper path on the board (:func:`walk_doc`), for a map of the
+      channel;
+    * ``waves``: each corner's waveforms (a solve; a sweep's nominal run);
+    * ``thresholds``: the receivers' threshold lines (:func:`threshold_lines`), and ``levels`` the driver's
+      (low, high) levels in V, as the waveform PNG draws them;
+    * ``sweep_runs``: a sweep's finished runs, (label, waves) each, the labels as the document's
+      ``runs[].label``.
+
+    ``out_dir``: the folder the run wrote into."""
+    extractions: Dict[str, SiChannelResult] = field(default_factory=dict)
+    cuts: Dict[str, Dict[Tuple[int, int], Dict[str, Any]]] = field(default_factory=dict)
+    waves: Dict[str, List[SiCornerWaves]] = field(default_factory=dict)
+    thresholds: Dict[str, Dict[str, Dict[str, float]]] = field(default_factory=dict)
+    sweep_runs: Dict[str, List[Tuple[str, List[SiCornerWaves]]]] = field(default_factory=dict)
+    out_dir: Optional[Path] = None
+    walks: Dict[str, Dict[int, List[Dict[str, Any]]]] = field(default_factory=dict)
+    levels: Dict[str, Tuple[float, float]] = field(default_factory=dict)
+
+    def keep_only(self, names: Sequence[str]) -> None:
+        """Drop what was held of a channel that did not finish (blocked or failed after its extraction)."""
+        keep = set(names)
+        for part in (self.extractions, self.cuts, self.walks, self.waves, self.thresholds, self.levels,
+                     self.sweep_runs):
+            for name in [n for n in part if n not in keep]:
+                del part[name]
+
+
+def cut_doc(seg) -> Optional[Dict[str, Any]]:
+    """The cut an engine ``LineSegment`` was solved with (its ``cut``; None: a segment built by hand): the
+    copper (the line first, role "signal"), u across the line from its centre-line and z up, in mm, the
+    dielectric bands, the solder masks, the window (u_lo, u_hi), the cut's key, and ``representative``: the
+    segment stands for several pieces (merged) or spans several sections (joined), and this cut is the
+    one solved for all of them."""
+    c = seg.cut
+    if c is None:
+        return None
+    return {
+        "copper": [{"role": x.role, "net": x.net, "layer": x.layer, "u0_mm": x.u0_mm, "u1_mm": x.u1_mm,
+                    "z0_mm": x.z0_mm, "z1_mm": x.z1_mm} for x in c.all_copper()],
+        "dielectrics": [{"name": b.name, "z0_mm": b.z0_mm, "z1_mm": b.z1_mm, "epsilon_r": b.epsilon_r,
+                         "loss_tangent": b.loss_tangent} for b in c.dielectrics],
+        "masks": [{"layer": m.layer, "thickness_mm": m.thickness_mm, "epsilon_r": m.epsilon_r}
+                  for m in c.masks],
+        "window_mm": [c.window_mm[0], c.window_mm[1]],
+        "key": c.key,
+        "representative": bool(seg.members > 1 or len(set(seg.spans_sections)) > 1),
+    }
+
+
+def walk_doc(graph: NetGraph, path: NetPath) -> List[Dict[str, Any]]:
+    """A leg's copper path on the board, step by step from its start: each step's ``kind`` (track, arc,
+    via, pad, contact), ``item``, layer(s), track width, end points in board mm (x right, y down; an arc
+    also its point halfway) and ``from_mm`` / ``to_mm``, its span in mm of track from the leg's start (the
+    distance the segments' ``start_mm`` / ``end_mm`` count; a barrel or contact spans none)."""
+    out: List[Dict[str, Any]] = []
+    at = 0.0
+    for st in path.steps:
+        e = st.edge
+        a, b = (graph.nodes[e.a], graph.nodes[e.b]) if st.forward else (graph.nodes[e.b], graph.nodes[e.a])
+        step: Dict[str, Any] = {"kind": e.kind, "item": e.item,
+                                "layers": list(dict.fromkeys((a.layer, b.layer)))}
+        if e.kind in TRACK_KINDS:
+            p, q = (e.start_mm, e.end_mm) if st.forward else (e.end_mm, e.start_mm)
+            step.update(width_mm=float(e.width_mm), start_xy_mm=[float(p[0]), float(p[1])],
+                        end_xy_mm=[float(q[0]), float(q[1])], from_mm=at, to_mm=at + float(e.length_mm))
+            if e.mid_mm is not None:
+                step["mid_xy_mm"] = [float(e.mid_mm[0]), float(e.mid_mm[1])]
+            at += float(e.length_mm)
+        else:
+            step.update(width_mm=0.0, start_xy_mm=[a.x_mm, a.y_mm], end_xy_mm=[b.x_mm, b.y_mm], from_mm=at,
+                        to_mm=at)
+        out.append(step)
+    return out
+
+
+def _hold_leg(held: Optional[SiHeld], name: str, leg: "_Leg", ext) -> None:
+    """The leg's solved cuts and walk into ``held`` (None: nothing held)."""
+    if held is None:
+        return
+    cuts = held.cuts.setdefault(name, {})
+    for s in ext.segments:
+        doc = cut_doc(s)
+        if doc is not None:
+            cuts[(leg.index, s.index)] = doc
+    held.walks.setdefault(name, {})[leg.index] = walk_doc(leg.graph, leg.path)
+
+
 # ---------------------------------------------------------------------- the extraction
 
 def _f(x) -> Optional[float]:
@@ -1115,12 +1217,13 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
              workers: int, estimate: Dict[str, Any], progress: Progress, cancelled: Cancel, *,
              t_r_s: Optional[float] = None, waveform_error_pct_of_swing: float = 1.0,
              cutters: Optional[Dict[int, PathCutter]] = None,
-             raw: Optional[List[Any]] = None) -> SiChannelResult:
+             raw: Optional[List[Any]] = None, held: Optional[SiHeld] = None) -> SiChannelResult:
     """The channel's extraction, leg by leg. ``cutters``: the estimate's PathCutter per leg index
     (:func:`extraction_estimate`), each taken out as its leg is extracted (its memory freed with the leg's);
     a leg without one walks its own. ``cancelled()`` is asked between legs and, by the engine,
     inside each leg's extraction (the engine's Cancelled). ``raw`` (Task 3.6, for the material ranges):
-    receives each leg's engine extraction, in order."""
+    receives each leg's engine extraction, in order. ``held`` (0.6.x Task 2.1): receives each leg's solved
+    cuts and walk (:class:`SiHeld`)."""
     legs: List[SiLeg] = []
     assumptions: List[str] = []
     warnings = list(plan.warnings)
@@ -1147,6 +1250,7 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
                               progress=batches)
         if raw is not None:
             raw.append(ext)
+        _hold_leg(held, plan.name, leg, ext)
         t0 = time.perf_counter()
         disc = channel_discontinuities(board, leg.graph, ext.sections, stackup)
         timing["discontinuities_s"] = timing.get("discontinuities_s", 0.0) + time.perf_counter() - t0
@@ -1380,7 +1484,8 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                workers: Optional[int] = None, progress: Progress = None, cancelled: Cancel = None,
                said: Said = None, session: Optional[Session] = None,
                t_r_s: Optional[float] = None, material_ranges: bool = True,
-               quick: bool = False, super_quick: bool = False) -> Dict[str, Any]:
+               quick: bool = False, super_quick: bool = False,
+               held: Optional[SiHeld] = None) -> Dict[str, Any]:
     """The line constants of the project's SI channels (every one, or ``channels``), as
     ``coppernicus si extract --json`` prints: ``<project>_si_summary.json`` with, per channel,
     ``<project>_<channel>_si.csv`` and ``<project>_<channel>_si_z0.png``, written into ``out_dir``
@@ -1403,7 +1508,9 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     ``super_quick`` (opt-in, owner ruling 2026-12-07; not with ``quick``): the super quick level
     (``engine.si.extract.SUPER_QUICK_TEXT``: 8h and 4h solves per cut at a fixed window), no material ranges,
     no verdict (every section not judged), every section flagged ``super_quick``, the disclaimer in the
-    document, its first warning and each CSV."""
+    document, its first warning and each CSV. ``project``: a project file, or a :class:`Project` held in
+    memory (the app's: used as it is; one never saved names its files from the board's stem). ``held``
+    (0.6.x Task 2.1): a :class:`SiHeld` that receives the extractions and their solved cuts."""
     t0 = time.perf_counter()
     session = session or Session()
     check_level(quick, super_quick)
@@ -1431,7 +1538,7 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                 results.append(_extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est,
                                         progress, cancelled, t_r_s=t_r_s,
                                         waveform_error_pct_of_swing=proj.si.options.waveform_error_pct_of_swing,
-                                        cutters=cutters, raw=raw))
+                                        cutters=cutters, raw=raw, held=held))
                 if material_ranges and raw:
                     if progress is not None:
                         progress(f"{plan.name}: material ranges")
@@ -1447,6 +1554,10 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                 blocked.append(_failed(plan.name, e))
     if not results:
         raise _none_left(path, blocked)
+    if held is not None:
+        held.extractions.update({ch.name: ch for ch in results})
+        held.keep_only([ch.name for ch in results])
+        held.out_dir = folder
     stem = safe_file_name(path.stem)
     bases, name_warn = file_bases(stem, [c.name for c in proj.si.channels], {ch.name for ch in results})
     files: Dict[str, Tuple[str, str]] = {}
@@ -1795,6 +1906,7 @@ class RunHooks:
     edit_built: Optional[Callable[[Any], Any]] = None
     raw: Optional[List[Any]] = None
     cutters: Optional[Dict[int, PathCutter]] = None
+    held: Optional[SiHeld] = None          # 0.6.x Task 2.1: receives the extraction's solved cuts and walks
 
 
 def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStackup,
@@ -1844,7 +1956,8 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
             said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
                              "text": f"{plan.name}: extraction {est['text']}"})
         extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
-                              cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters, raw=raw)
+                              cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters, raw=raw,
+                              held=hooks.held)
         check_cancel(cancelled, what)
         if progress is not None:
             progress(f"{plan.name}: building the circuit")
@@ -2163,7 +2276,7 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
              confirm_large: bool = False, progress: Progress = None, cancelled: Cancel = None, out_dir=None,
              workers: Optional[int] = None, said: Said = None,
              session: Optional[Session] = None, quick: bool = False,
-             super_quick: bool = False) -> Dict[str, Any]:
+             super_quick: bool = False, held: Optional[SiHeld] = None) -> Dict[str, Any]:
     """The transient of the project's SI channels (``channel``: a name, several, or None for every
     one), as ``coppernicus si solve --json`` prints it (spec A5, Task 2.6): each channel extracted (the
     1.5 cache), its discontinuities and unmodelled loss estimated, built, and solved at an accepted step
@@ -2188,14 +2301,16 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
     full-accuracy results; ``extraction_mode`` gives the mode and target. ``super_quick`` (opt-in, owner
     ruling 2026-12-07; not with ``quick``): the super quick level, as :func:`si_extract`'s; every waveform
     item with a limit or threshold not judged (``signal_integrity.super_quick_entries``), so the verdict is
-    never a fail."""
+    never a fail. ``project``: a project file or a :class:`Project` held in memory, as :func:`si_extract`'s;
+    ``held`` (0.6.x Task 2.1): a :class:`SiHeld` that receives each solved channel's extraction, solved
+    cuts, waves, threshold lines and levels (with ``sweep``: passed on to the sweep)."""
     t0 = time.perf_counter()
     check_level(quick, super_quick)
     if sweep is not None:                  # Task 3.6: the sweeps of D9 (coppernicus.service.si_sweep)
         from coppernicus.service.si_sweep import sweep_si
         return sweep_si(project, channel, sweep, confirm_large=confirm_large, progress=progress,
                         cancelled=cancelled, out_dir=out_dir, workers=workers, said=said, session=session,
-                        quick=quick, super_quick=super_quick)
+                        quick=quick, super_quick=super_quick, held=held)
     session = session or Session()
     names_in = [channel] if isinstance(channel, str) else (list(channel) if channel else None)
     path, proj, board, names, plans, blocked, load_warn = load_channels(project, names_in, session)
@@ -2209,7 +2324,7 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
         for plan in plans:
             try:
                 ready.append(prepare_channel(board, proj, plan, stackup, settings, window_mm, cache, n,
-                                             progress, cancelled, said))
+                                             progress, cancelled, said, hooks=RunHooks(held=held)))
             except ChannelBlocked as b:
                 blocked.append(_blocked_of(plan.name, b))
             except meshing.MesherUnavailable as e:
@@ -2237,6 +2352,14 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
                 blocked.append(_failed(r.plan.name, e))
     if not solved and not _all_held(blocked):
         raise _none_left(path, blocked, "solved")
+    if held is not None:
+        for r, _docs, _entries, waves in solved:
+            held.extractions[r.plan.name] = r.extraction
+            held.waves[r.plan.name] = list(waves)
+            held.thresholds[r.plan.name] = threshold_lines(r)
+            held.levels[r.plan.name] = (r.v_low_v, r.v_high_v)
+        held.keep_only([r.plan.name for r, *_ in solved])
+        held.out_dir = folder
     stem = safe_file_name(path.stem)
     bases, name_warn = file_bases(stem, [c.name for c in proj.si.channels],
                                    {r.plan.name for r, *_ in solved})
@@ -2262,7 +2385,7 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
         versions={"coppernicus": coppernicus.__version__, "extractor": EXTRACTOR_VERSION},
         estimate={"channels": [r.estimate for r in ready]},
         stats={"total_s": time.perf_counter() - t0, "channels": len(solved)},
-        project=path.name)
+        project=path.name if proj.path is not None else "")
     doc["board"] = proj.board_path().name
     stamp_level(doc, proj, quick, super_quick)    # the quick and super quick levels, section by section
     doc = meshing.stamp(doc, xsection.MESHER)
@@ -2706,7 +2829,8 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
             said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
                              "text": f"{plan.name}: extraction {est['text']}"})
         extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
-                              cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters, raw=raw)
+                              cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters, raw=raw,
+                              held=hooks.held)
     check_cancel(cancelled, what)
     if progress is not None:
         progress(f"{plan.name}: building the circuit (corners {', '.join(corners)})")

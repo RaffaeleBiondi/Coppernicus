@@ -35,7 +35,8 @@ def test_the_toolbar_has_the_four_solves_by_their_verbs_and_menus_for_the_rest()
             elif isinstance(w, QtWidgets.QToolButton) and w.text():
                 shown.append(w.text())
         assert shown == ["Open", "Save", "|", "Solve rail", "Solve tree", "Solve impedance", "Solve noise",
-                         "|", "Pin baseline", "Export", window.theme_action.text()], shown
+                         "Extract lines", "Solve SI", "|", "Pin baseline", "Export",
+                         window.theme_action.text()], shown
         assert bar.widgetForAction(window.toolbar_actions["solve_rail"]).objectName() == "primary"
         menus = {name: [a.text() for a in b.menu().actions()] for name, b in window.toolbar_menus.items()}
         assert menus == {"Open": ["Open board…", "Open project…", "Reload board"],
