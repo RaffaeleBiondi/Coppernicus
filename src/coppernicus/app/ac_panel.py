@@ -64,7 +64,15 @@ from coppernicus.app import theme
 from coppernicus.app.mesher import failure
 from coppernicus.app.mesher import shown as mesher_shown
 from coppernicus.app.panels import without_tolerances
-from coppernicus.app.units import _NUMBER, SI_TIP, UNIT_SPELLINGS, parse_si, si_text  # noqa: F401
+from coppernicus.app.units import (  # noqa: F401
+    _NUMBER,
+    SI_TIP,
+    UNIT_SPELLINGS,
+    Unit,
+    UnitEdit,
+    parse_si,
+    si_text,
+)
 from coppernicus.app.verdict import VerdictHeader, ac_cards
 from coppernicus.app.worker import add_fallback
 from coppernicus.engine.meshing import session as meshing
@@ -90,6 +98,7 @@ from coppernicus.triangle_standin import TriangleNotInstalled
 # and ferrite validation boards are (examples/validation/make_boards.py:406, :447), which its
 # tests/accuracy/test_ac_accuracy.py holds to its tolerances. Applied only when pressed.
 QUICK_FIELD_POINTS = 10
+GB = Unit("GB")                  # the side-by-side cap: "1 GB", "1"
 KIPI_FIELD_POINTS = AcOptions().field_points_per_decade       # KiPI's default (AcOptions copies it)
 
 _MASK_POINT = re.compile(rf"({_NUMBER}\s*[pnuµμmkKMG]?\s*(?:Hz|hz)?)\s+({_NUMBER}\s*[pnuµμmkKMG]?\s*"
@@ -747,6 +756,14 @@ class AcPanel(QWidget):
             self.opt[key] = QLineEdit()
             self.opt[key].setToolTip(tip)
             form.addRow(label, self.opt[key])
+        self.opt["max_side_by_side_gb"] = UnitEdit(
+            GB, 0.0, 1e6, placeholderText="KiPI's rule (half the free memory)")
+        self.opt["max_side_by_side_gb"].setToolTip(
+            "A cap on the memory of the frequencies KiPI solves side by side after the first, "
+            "each with its own factorization. Empty: KiPI's own rule (half the memory it counts "
+            "as free). 0: one frequency at a time (slowest, least memory). It never changes a "
+            "number, only the memory and the time.")
+        form.addRow("Side-by-side memory (GB)", self.opt["max_side_by_side_gb"])
         self.links = _table(["Link", "Nets", "Series L (H)"])
         self.links.setToolTip("A link's series inductance (ac.link_esl_h); empty: a plain resistance "
                               "in AC. " + SI_TIP)
@@ -965,6 +982,9 @@ class AcPanel(QWidget):
             w.blockSignals(True)
             if isinstance(w, QSpinBox):
                 w.setValue(int(getattr(a, key)))
+            elif isinstance(w, UnitEdit):             # max_side_by_side_gb: empty is KiPI's rule
+                w.set_value(getattr(a, key))
+                self._shown[key] = w.text()
             elif getattr(a, key) is None:             # max_edge_mm not set: the mesher's default
                 from coppernicus.engine.ac import ac_max_edge
                 w.setText("")
@@ -1318,8 +1338,9 @@ class AcPanel(QWidget):
         if not isinstance(w, QSpinBox) and w.text().strip() == self._shown.get(key):
             return                                # committed unchanged: the exact value stays
         try:
-            value: Any = w.value() if isinstance(w, QSpinBox) else parse_si(w.text(), UNITS.get(key, ""))
-            if value is None and key != "max_edge_mm":     # max_edge_mm emptied: not set again
+            value: Any = (w.value() if isinstance(w, (QSpinBox, UnitEdit))
+                          else parse_si(w.text(), UNITS.get(key, "")))
+            if value is None and key not in ("max_edge_mm", "max_side_by_side_gb"):   # emptied: not set again
                 raise ValueError("give a number")
             new = dataclasses.replace(self.project.ac, **{key: value})
             check_ac([], [], new)
@@ -1830,7 +1851,9 @@ class AcPanel(QWidget):
         from coppernicus.engine.ac import cost_estimate, free_memory_bytes, ram_estimate, total_memory_bytes
         size = payload
         cost = cost_estimate(size.triangles, size.ports, size.field_frequencies, self._last_solve())
-        ram = ram_estimate(size.unknowns, total_memory_bytes(), free_memory_bytes())
+        from coppernicus.engine.ac import cap_bytes_of
+        ram = ram_estimate(size.unknowns, total_memory_bytes(), free_memory_bytes(),
+                           cap_bytes_of(self.project.ac))
         self.last_estimate = estimate_text(cost, ram)
         self.estimate.setText(self.last_estimate)
         self.estimated.emit(self.last_estimate)

@@ -53,7 +53,8 @@ ac:
   the rail and ground without a model moves the resonances: its probe is not judged.
 - **`ac:`**: the source's bandwidth, the sweep (`f_start_hz`, `f_stop_hz`, `points_per_decade`,
   `field_points_per_decade`), the AC mesh (`max_edge_mm`, see below), the dielectric loss and a
-  link's inductance. Without a bandwidth, 50 kHz is assumed and nothing is judged.
+  link's inductance. Without a bandwidth, 50 kHz is assumed and nothing is judged. An optional
+  `max_side_by_side_gb` caps the memory of the frequencies solved side by side (see below).
 
 The AC mesh edge, `ac: max_edge_mm`, is the mesher's default when not set: 0.5 mm with the
 rust mesher (the default mesher; finer than KiPI's 1.0 mm so that copper loops are resolved
@@ -99,6 +100,15 @@ macOS it counts half of all memory, so a quarter of it goes to them). On a Mac w
 in about a minute (measured with Coppernicus 0.5.2; 0.5.3 measured the same). The estimate leaves
 out KiPI's search for narrow copper, run once per side and layer: on a synthetic 100 × 80 mm plane
 it took from about 1.4 s (2,900 antipads, 0.1 mm gap) to about 20 s (22,500 antipads, 1.0 mm gap).
+
+`ac: max_side_by_side_gb` caps that side-by-side memory, in GB (1e9 bytes): not set, KiPI's own
+rule; `0`, one frequency at a time; a number, as many at once as fit in it. The estimate says
+"up to X GB more here (your cap)" or "one frequency at a time (your cap of 0)", and the result's
+assumptions name the cap. It never changes a number, only the memory and the time. Where KiPI
+cannot read the free memory, a cap makes it solve one at a time. Measured once on the pdn
+example (25.8 GB Mac, 10 cores, rust mesher, the process's high-water mark): 1.58 GB in 7.7 s
+with no cap, 0.94 GB in 9.7 s with a cap of 1 GB, 0.36 GB in 32 s with a cap of 0. These are one
+run each, not bounds.
 
 A coarser AC mesh (`ac: max_edge_mm`) lowers the memory and the time; fewer copper solves per
 decade (`field_points_per_decade`) lower the time. An agent's

@@ -723,6 +723,7 @@ one model and model names stay unique, as KiPI requires (checks.py:139-152).
 | `field_points_per_decade` | same | — | 20 | 0 = every sweep point. Run time scales with it. |
 | `max_edge_mm` | `ac.max_edge_mm` | mm | not set: the mesher's (rust 0.5, Triangle KiPI's 1.0) | The AC mesh's own; `settings.max_edge_mm` stays DC's. Unset, `engine/ac.py: AC_MAX_EDGE_MM` of the solve's mesher; set, it wins for any mesher. |
 | `loss_tangent`, `default_er` | same | — | 0.02, 4.3 | |
+| `max_side_by_side_gb` | none (KiPI has no option) | GB | not set: KiPI's rule | A cap on the frequencies KiPI solves side by side after the first (`kipi/ac/solver/field.py`: `MEMORY_SHARE`, `UNKNOWN_MEMORY_THREADS`). `engine/ac.py: side_by_side_cap` sets `MEMORY_SHARE` to `min(0.5, cap / free memory)` under a lock for the AC and noise solves (so tolerance) and restores it; 0 gives one at a time, and so does a cap where KiPI cannot read the free memory. Never changes a number. |
 | `bandwidth_hz: {source: Hz}` | `Vrm.bandwidth_khz` (÷1e3) | Hz | none | Keyed by the source's name, else its ref. Always written onto the solved VRM: KiPI's `Vrm` defaults to 50 kHz (dc/pi/model.py:127). Without it: below. |
 | `link_esl_h: {link: H}` | `DcLink.esl_h` | H | none | Keyed by the link's ref, else its name. Without it a link is a plain R in AC. |
 | — | `grading` 0.3, `min_edge_mm` 0.03, near-rail grading, `coarsen_far`, `far_max_edge_mm` 5 | | KiPI's | Stated in the assumptions. |

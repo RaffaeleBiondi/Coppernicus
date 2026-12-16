@@ -126,7 +126,8 @@ The tree is cheap; the AC and noise solves are heavy on a large board and run on
 load with a tolerance needs them. They mesh with the project's `ac: max_edge_mm`, or when not set
 the mesher's default (0.5 mm with rust, the default mesher; 1.0 mm with Triangle); the summary's
 `ac` gives the edge used, an assumption line says why, and with rust a set value coarser than
-0.5 mm adds a warning (see [PDN impedance](ac-impedance.md)). Before anything is solved, Coppernicus says what each will
+0.5 mm adds a warning (see [PDN impedance](ac-impedance.md)). `ac: max_side_by_side_gb` caps the
+memory of the frequencies these solves run side by side, the same for both (see there). Before anything is solved, Coppernicus says what each will
 cost, with the same estimates as `coppernicus ac` and `coppernicus noise`:
 
 ```text

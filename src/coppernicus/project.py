@@ -745,6 +745,10 @@ class AcOptions:
     default_er: float = 4.3               # where the stackup gives no εr
     bandwidth_hz: Dict[str, float] = field(default_factory=dict)
     link_esl_h: Dict[str, float] = field(default_factory=dict)
+    # A memory cap, in GB (1e9 bytes), on the frequencies KiPI solves side by side after the
+    # first (each with its own factorization). None: KiPI's own rule (half the memory it counts
+    # as free), not saved; 0: one frequency at a time. Never changes a number, only memory/time.
+    max_side_by_side_gb: Optional[float] = None
 
 
 _AC_INTS = ("points_per_decade", "field_points_per_decade")
@@ -899,6 +903,12 @@ def _ac_options_in(d: Any) -> AcOptions:
                 raise ValueError(f"ac {key} must be at least "
                                  f"{1 if key == 'points_per_decade' else 0}, not {v!r}")
             out[key] = int(v)
+    if d.get("max_side_by_side_gb") is not None:     # null (or empty) is not set, as when left out
+        v = d["max_side_by_side_gb"]
+        x = _number(v, "ac max_side_by_side_gb") if not isinstance(v, bool) else math.nan
+        if not (math.isfinite(x) and x >= 0):
+            raise ValueError(f"ac max_side_by_side_gb must be a number, 0 or above (GB), not {v!r}")
+        out["max_side_by_side_gb"] = x
     if "loss_tangent" in d:
         out["loss_tangent"] = _number(d["loss_tangent"], "ac loss_tangent")
         if out["loss_tangent"] < 0:
