@@ -100,7 +100,8 @@ def ac_estimate(board: Board, project: Project, rail: str, progress: Progress = 
     from coppernicus.engine import ac
     size = ac.ac_size(board, project, rail, progress=progress, cancelled=cancelled or (lambda: False))
     cost = ac.cost_estimate(size.triangles, size.ports, size.field_frequencies)
-    ram = ac.ram_estimate(size.unknowns, ac.total_memory_bytes(), ac.free_memory_bytes())
+    ram = ac.ram_estimate(size.unknowns, ac.total_memory_bytes(), ac.free_memory_bytes(),
+                          ac.cap_bytes_of(project.ac))
     return {"rail": size.rail, "triangles": size.triangles, "nodes": size.nodes, "ports": size.ports,
             "field_frequencies": size.field_frequencies, "sweep_points": size.sweep_points,
             "unknowns": size.unknowns, "memory_bytes": ram.bytes,

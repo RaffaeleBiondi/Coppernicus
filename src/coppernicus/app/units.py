@@ -29,7 +29,7 @@ UNIT_SPELLINGS = {"Ω": ("Ω", "Ω", "ohm", "ohms", "Ohm", "Ohms"), "Hz": ("Hz",
                   "H": ("H",), "V": ("V",), "A": ("A",), "s": ("s",), "C": ("C",)}
 # Units that take no SI prefix: the number with or without the unit.
 PLAIN_SPELLINGS = {"%": ("%",), "A/mm²": ("A/mm²", "A/mm2", "A/mm^2"), "°C": ("°C", "degC", "C"),
-                   "mm": ("mm",), "µm": ("µm", "μm", "um")}
+                   "GB": ("GB", "gb", "Gb"), "mm": ("mm",), "µm": ("µm", "μm", "um")}
 _ANY_UNIT = sorted({u for us in UNIT_SPELLINGS.values() for u in us}, key=len, reverse=True)
 _SI_RE = re.compile(rf"^({_NUMBER})\s*([pnuµμmkKMG]?)\s*({'|'.join(map(re.escape, _ANY_UNIT))})?$")
 _PREFIXES = ((1e9, "G"), (1e6, "M"), (1e3, "k"), (1.0, ""), (1e-3, "m"), (1e-6, "µ"), (1e-9, "n"),
