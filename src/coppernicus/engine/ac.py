@@ -452,10 +452,16 @@ def side_by_side_cap(cap_bytes: Optional[float]):
     0 gives 0: KiPI then solves one frequency at a time. Where KiPI cannot read the free memory
     its thread count ignores ``MEMORY_SHARE`` and runs ``UNKNOWN_MEMORY_THREADS``; with a cap
     set that is 0 here too (one at a time: the conservative reading of a cap that cannot be
-    sized). ``None``: KiPI's own rule, nothing touched. A cap never changes a number: it is a
+    sized). The cap is sized from the free memory when the solve starts: KiPI reads it again
+    later, so where it changes (not on macOS) the effective budget moves with it. ``None``:
+    KiPI's own rule, nothing touched. A cap never changes a number: it is a
     memory and time trade-off."""
     if cap_bytes is None:
-        yield
+        # Take the lock too, so an uncapped solve never runs while a capped one has changed
+        # MEMORY_SHARE (``meshing.using`` already serialises the shipped entry points; this
+        # covers a direct engine call from two threads). The RLock lets a capped block nest.
+        with _cap_lock:
+            yield
         return
     cap = float(cap_bytes)
     if not (math.isfinite(cap) and cap >= 0):
@@ -945,9 +951,18 @@ def _ram_estimate(unknowns: float, total_bytes: Optional[float],
         more = (" KiPI then solves the further frequencies one frequency at a time (your cap of 0), "
                 "so the run's peak is one factorization.")
     else:
-        threads = float(cap_bytes) if threads is None else min(float(cap_bytes), threads)
-        more = (" KiPI then solves further frequencies side by side, as many as fit in the cap: "
-                f"up to {_gb(threads)} more here (your cap), so the run's peak is higher.")
+        if threads is None:
+            threads = 0.0
+            more = (" KiPI then solves the further frequencies one frequency at a time (your cap; "
+                    "the free memory cannot be read), so the run's peak is one factorization.")
+        elif float(cap_bytes) >= threads:
+            more = (" KiPI then solves further frequencies side by side, as many as fit in half the "
+                    f"memory free (up to {_gb(threads)} more here; your cap is above it), so the "
+                    "run's peak is higher.")
+        else:
+            threads = float(cap_bytes)
+            more = (" KiPI then solves further frequencies side by side, as many as fit in the cap: "
+                    f"up to {_gb(threads)} more here (your cap), so the run's peak is higher.")
     head = f"About {int(unknowns):,} unknowns: one factorization, with the mesh and the model, needs"
     if not total_bytes:
         return RamEstimate(need, None, False, f"{head} up to {_gb(need)} ({how}); this machine's "

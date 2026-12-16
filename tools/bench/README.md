@@ -22,6 +22,10 @@ whose process tree grows past it), `--sample-s S` (process-tree memory sampling,
 `--pool-min-triangles N` / `--pool-min-spread N` (a test knob lowering KiPI's pool thresholds;
 recorded in the run, so its times are not KiPI's defaults).
 
+`si_skin_box_noise.py` is a standalone script (not a `bench.py` step): it measures how much the
+skin estimate's enlarged-box check changes with the mesh orientation, on a synthetic cut, and
+prints numbers only.
+
 ## Cases and steps
 
 - **Cases**: the examples; `grid-<side mm>[x<rails>]` synthetic four-layer boards built in memory

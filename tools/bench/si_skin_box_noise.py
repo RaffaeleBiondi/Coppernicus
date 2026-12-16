@@ -25,6 +25,7 @@ the extractor's box solves (less noise there).
 from __future__ import annotations
 
 import argparse
+import inspect
 import itertools
 import json
 import math
@@ -136,13 +137,13 @@ def verdict(s_2h, s_box, s_box_2, noise_pct):
         return "no box x4"
     if d1 + d2 <= loss.TRUNCATION_RESOLVED_PCT:
         return "resolved"
-    kw = {} if noise_pct is None else {"noise_pct": noise_pct}
-    try:
-        _, weak = loss._truncation_pct(s_2h, s_box, s_box_2, **kw)
-    except TypeError:                   # the 0.6.0 function (no noise argument)
-        if noise_pct:
-            raise
-        _, weak = loss._truncation_pct(s_2h, s_box, s_box_2)
+    if "noise_pct" in inspect.signature(loss._truncation_pct).parameters:
+        kw = {} if noise_pct is None else {"noise_pct": noise_pct}
+    elif noise_pct:                     # the 0.6.0 function has no noise argument
+        raise TypeError("this loss._truncation_pct has no noise_pct argument")
+    else:
+        kw = {}
+    _, weak = loss._truncation_pct(s_2h, s_box, s_box_2, **kw)
     return "reliable" if weak is None else "not reliable"
 
 
