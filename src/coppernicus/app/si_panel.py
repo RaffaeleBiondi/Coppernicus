@@ -271,7 +271,8 @@ class SiSetupPanel(QWidget):
         self._building = False
         self._kinds: Dict[Tuple[str, str], str] = {}      # an end's model kind chosen, before it is held
         self._typed: Dict[Tuple[str, ...], str] = {}      # text of a group not complete yet
-        self._ibis_choice: Dict[str, Dict[str, Any]] = {}  # an end's IBIS file / component chosen
+        # (channel, pin) -> the IBIS file and component chosen, before a buffer makes them held
+        self._ibis_choice: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._library: Optional[Dict[str, Any]] = None
         self._inspected: Dict[str, Dict[str, Any]] = {}   # ibis_inspect by sha256
         self.ibis_window = None
@@ -981,7 +982,7 @@ class SiSetupPanel(QWidget):
         si = self._win.project.si
         model = si.model(end.model) if end.model else None
         files = [f for f in self._library_files() if f.get("kind") == "ibs"]
-        choice = self._ibis_choice.get(end.pin, {})
+        choice = self._ibis_choice.get((ch.name, end.pin), {})
         held_ref = (model.ibis.library, model.ibis.sha256) if model is not None else None
         current = choice.get("file") or held_ref
         keys = self._file_keys(files)
@@ -1122,14 +1123,15 @@ class SiSetupPanel(QWidget):
     def _ibis_file_chosen(self, role: str, pin: str, file) -> None:
         if self._building:
             return
-        self._ibis_choice[pin] = {"file": file}
+        self._ibis_choice[(self.current_channel(), pin)] = {"file": file}
         self._kinds[(self.current_channel(), pin)] = "ibis"
         self.refresh()
 
     def _ibis_component_chosen(self, role: str, pin: str, component) -> None:
         if self._building:
             return
-        self._ibis_choice.setdefault(pin, {})["component"] = component
+        key = (self.current_channel(), pin)
+        self._ibis_choice.setdefault(key, {})["component"] = component
         self.refresh()
 
     def _model_for(self, file: Tuple[str, str], component: Optional[str]) -> Tuple[SiModel, bool]:
@@ -1170,7 +1172,7 @@ class SiSetupPanel(QWidget):
         if ch is None:
             return
         end = ch.driver if role == "driver" else next(r for r in ch.receivers if r.pin == pin)
-        choice = self._ibis_choice.get(pin, {})
+        choice = self._ibis_choice.get((ch.name, pin), {})
         si = self._win.project.si
         held = si.model(end.model) if end.model else None
         file = choice.get("file") or ((held.ibis.library, held.ibis.sha256) if held is not None else None)
@@ -1195,7 +1197,7 @@ class SiSetupPanel(QWidget):
         models = list(si.models) + ([model] if new else [])
         if self._commit(dataclasses.replace(si, models=models, channels=channels),
                         f"{pin}: {model.name} {buffer}"):
-            self._ibis_choice.pop(pin, None)
+            self._ibis_choice.pop((ch.name, pin), None)
             self.refresh()
 
     def _corners_ticked(self) -> None:
