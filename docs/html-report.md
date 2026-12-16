@@ -208,8 +208,31 @@ with its run, corner and edge), the extraction's mode and target, the estimate (
 worst case), the runs not run and why, a table comparing the runs, one overlay plot per kind swept,
 each run's own results, and how the accepted time step was reused across the runs (rule D).
 
-The plots are embedded in the file, which holds everything as the other pages do. The desktop
-app has no SI pages before 0.6.x, and the MCP SI tools write the PNG and CSV files but no page.
+The plots are drawn by the page itself, from the document's own numbers held in the file (no library, no
+network), in the page's light or dark theme:
+
+- **Waveforms** (one panel per probe, the corners of a solve or the runs of a sweep overlaid; a sweep
+  overlay holds the nominal and each run of the kind): point at a curve and the page names the curve
+  (probe, corner or run), the time and the voltage of the sample nearest to the pointer, under the plot and
+  in a label beside it. The receiver's thresholds (VIL, VIH) are drawn dashed and the driver's levels dotted,
+  as the document gives them; a click on a curve's name in the legend hides or shows it.
+- **Z0 profile** (one panel per route): point at it and the page gives the position, Z0 with its
+  estimate (the band the estimate spans) and the section (layer, width, extent, net), its accuracy class
+  and verdict, and the discontinuity it lies over. Sections not within the extraction target are dashed; the
+  Z0 limits, when set, are drawn dashed red.
+- **Zoom** on both axes: drag a box, or hold Ctrl or Cmd and use the wheel to zoom about the pointer (a plain
+  wheel scrolls the page). The **Reset zoom** button or a double click goes back.
+
+The waveform samples are those of the waveform CSV the solve wrote next to the document (the page reads
+the file the document names; when it is not found the page says so instead of drawing). A curve of more than
+4000 samples is **decimated**: it keeps its first and last sample and, in each stretch of equal length, the
+lowest and the highest sample of every probe, so every peak and trough stays. The page states how many
+curves were cut and from how many samples; the CSV holds every sample. In a sweep, a run that reused the
+nominal's extraction shows no Z0 profile of its own (it is the nominal's).
+
+The plots need JavaScript; without it the tables hold the numbers. They are checked in a headless Chromium
+(no console error, the hover readout, zoom and reset). The desktop app has no SI pages before 0.6.x, and
+the MCP SI tools write the PNG and CSV files but no page.
 
 ## Documentation
 
