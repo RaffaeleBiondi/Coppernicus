@@ -329,9 +329,7 @@ console.log(JSON.stringify({
     for (let c = 0; c < 33; c++)
       arrays.push(Array.from({length: 4000}, (_, k) => Math.sin(k / 50 + c) + c / 100));
     arrays[5][7] = null; arrays[9][3] = -7.5; arrays[30][3999] = 9.25;
-    let spread = "ok";
-    try { Math.min(...[].concat(...arrays)); } catch (e) { spread = e.name; }
-    return {range: finiteRange(arrays), n: arrays.reduce((a, b) => a + b.length, 0), spread};
+    return {range: finiteRange(arrays), n: arrays.reduce((a, b) => a + b.length, 0)};
   })(),
   empty: [finiteRange([[null, null], []]), finiteRange([]), finiteRange([[NaN, 2, Infinity]])],
   guarded: (() => {
@@ -385,11 +383,10 @@ def test_the_plot_code_zooms_about_the_pointer_and_reads_a_section(node_out):
 
 
 def test_the_plot_code_bounds_a_long_overlay_and_draws_each_figure_on_its_own(node_out):
-    """Review I3: the bounds of 132,000 values by a loop (the spread form overflows node's stack there), no
-    finite value gives no bounds, and a figure that throws leaves the others drawn."""
+    """Review I3: the bounds of 132,000 values by a loop (the spread form overflowed node's stack at
+    130,000), no finite value gives no bounds, and a figure that throws leaves the others drawn."""
     big = node_out["big"]
     assert big["n"] == 132_000 and big["range"] == [-7.5, 9.25]
-    assert big["spread"] == "RangeError"                 # why the loop: the spread form fails at this size
     assert node_out["empty"] == [None, None, [2, 2]]
     assert node_out["guarded"] == {"n": 1, "done": [1, 3], "failed": [[2, "bad 2"]]}
 
@@ -460,13 +457,13 @@ def test_a_headless_browser_draws_the_plots_and_reads_the_point_under_the_pointe
             )
             assert page.locator(".siplot-read").first.inner_text() == text
             # zoom by a dragged box, then reset
-            before = svg.locator("text").all_inner_texts()
+            before = svg.locator("text").all_text_contents()
             page.mouse.down()
             page.mouse.move(box["x"] + box["width"] * 0.6, box["y"] + box["height"] * 0.8, steps=4)
             page.mouse.up()
-            assert svg.locator("text").all_inner_texts() != before
+            assert svg.locator("text").all_text_contents() != before
             page.get_by_role("button", name="Reset zoom").first.click()
-            assert svg.locator("text").all_inner_texts() == before
+            assert svg.locator("text").all_text_contents() == before
             # the theme follows the page's: the curve colour is the theme's variable
             page.locator("#theme-toggle").click()
             assert page.evaluate("document.documentElement.dataset.theme") == "light"

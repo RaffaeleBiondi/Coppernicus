@@ -14,8 +14,9 @@ results against your own judgement.
   under the pointer (time and voltage of the nearest sample, or position, Z0 ± its estimate and
   the section), zoom on both axes and curves hidden from the legend. Still one offline file.
   Curves longer than 4000 samples are thinned, keeping every peak and dip of more than 1 % of the
-  swing (ringback included); the page says so and with which share. The driver's levels are drawn
-  per IBIS corner.
+  swing (ringback included); on a curve with very many turns the share is raised, or only each
+  stretch's lowest and highest sample is kept, and the page says which. The driver's levels are
+  drawn per IBIS corner.
 - **A memory cap on the PDN impedance's side-by-side frequencies** (`ac.max_side_by_side_gb` in the
   project file, also used by the noise solve): fewer frequencies factorized at once, for less
   memory and more time; results unchanged ([ac-impedance.md](docs/ac-impedance.md)).
