@@ -3,10 +3,10 @@ and cards, the Z0 profile, the sections and the cross-section of the cut each wa
 board map of the channel (owner decision 2026-12-16).
 
 **The run.** Extract lines first runs the service's ``si_extract_estimate`` and shows its text, then extracts
-every channel at the controller's level (:class:`~coppernicus.app.si_level.SiLevelChoice`, placed in the SI
-setup's foot above the verbs). While it runs, the service's progress line (with its time left) and its
-percent are shown above the estimate, which stays; Cancel stops it at the service's next check, and the
-previous result stays as it was.
+every channel at the controller's level (:class:`~coppernicus.app.si_level.SiLevelChoice`, made here and
+placed by the window in the SI setup's foot above the verbs: one box for both SI pages). While it runs, the
+service's progress line (with its time left) and its percent are shown above the estimate, which stays; Cancel
+stops it at the service's next check, and the previous result stays as it was.
 
 **The page** shows the channel's entry of the extraction document as it is (``SiHeldResult.extract_doc``;
 after a solve or a sweep, that run's own extraction): its verdict (the badge from the controller, the same as
@@ -15,24 +15,26 @@ the navigator's: "not judged" at most at the super quick level), four cards, the
 formats it), the cross-section of the cut the selected section's numbers came from (``SiHeld.cuts``,
 ``signal_integrity.draw_cut``; a failed cut gives its reason instead), the discontinuities and the material
 ranges, and the assumptions and warnings. What the channel's entry does not carry (the super quick disclaimer,
-the extraction mode, the run's assumptions and warnings) is read from the run's own summary document, the
-file it wrote (:meth:`SiChannelPage.run_document`). Nothing is recomputed: the app's numbers are the CLI's.
+the extraction mode, the run's assumptions and warnings) is the run's whole document, as the controller
+holds it (``SiHeldResult.run_doc``, :meth:`SiChannelPage.run_document`). Nothing is recomputed: the app's
+numbers are the CLI's.
 
 **The map** (:class:`~coppernicus.app.si_map.ChannelMap`, made when the page first shows a board or a
 result) highlights the channel's sections and the one selected; with "Pick driver" a click on a pad of the
 channel's nets picks the driver (a pad of another net is refused, as "Pick on board" does): the setup
 panel's ``set_driver(pin)`` takes it when the panel has one, and :attr:`SiChannelPage.driver_picked` says
-it. A stale result's copper path is not drawn (it may be another board's): the map says it is stale.
+it; while a new channel is shown in the SI setup, its nets are the ones picked from. A stale result's copper
+path is drawn dashed and dimmed while the same board is open (an edit, the level); after a board change it is
+not drawn (it may be another board's). The map says which.
 """
 
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -40,6 +42,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -60,6 +63,9 @@ from coppernicus.engine import EngineError
 NOT_SOLVED = "Not solved"
 CANCELLED = "Cancelled: the previous result is kept as it was."
 MAP_HEIGHT = 160                    # px: the small map, at least
+MAP_STALE = "Stale (the setup or the level changed since): the copper is drawn dashed. Extract lines again."
+MAP_BOARD_STALE = ("Stale (the board changed since: opened again, reloaded or another project): its copper "
+                   "is not drawn. Extract lines again.")
 Key = Tuple[int, int]
 #: A section's verdict as the table reads it (the document's ``verdict``).
 VERDICT_TEXT = {SI.PASS: "PASS", SI.FAIL: "FAIL", SI.NOT_JUDGED: "not judged", SI.SHORT: "short stretch",
@@ -123,6 +129,18 @@ def section_row(leg: dict, s: dict) -> List[str]:
 
 def is_super_quick(doc: dict, run_doc: dict) -> bool:
     return bool(run_doc.get("super_quick")) or any(s.get("super_quick") for _, s in sections(doc))
+
+
+def overwrite_ok(parent, folder, names: Sequence[str]) -> bool:
+    """Before an export into ``folder``: none of ``names`` is there yet, or the user lets them be replaced."""
+    there = [n for n in dict.fromkeys(names) if (Path(folder) / n).exists()]
+    if not there:
+        return True
+    shown = ", ".join(there[:6]) + (f" and {len(there) - 6} more" if len(there) > 6 else "")
+    answer = QMessageBox.question(parent, "Replace the files?",
+                                  f"{len(there)} file(s) of the same name are in the folder already: "
+                                  f"{shown}. Replace them?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+    return answer == QMessageBox.Yes
 
 
 def _limits_text(z0: dict) -> str:
@@ -229,14 +247,13 @@ class SiChannelPage(QWidget):
         self._cancel_asked = False
         self._ended = False                          # this page's last run has ended
         self._estimates: Dict[str, str] = {}
-        self._docs: Dict[Path, Tuple[int, dict]] = {}   # summary files read: (mtime, document)
         self.map = None                              # the ChannelMap, made when first needed
         self._map_board = None                       # the board the map last showed
 
         self.disclaimer = QLabel()                   # the super quick disclaimer, heading the page
         self.disclaimer.setWordWrap(True)
         self.disclaimer.setTextFormat(Qt.PlainText)
-        self.disclaimer.setProperty("role", "warn")
+        self.disclaimer.setProperty("role", "warning")
         self.disclaimer.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.disclaimer.hide()
         self.summary = QLabel(NOT_SOLVED)
@@ -244,6 +261,11 @@ class SiChannelPage(QWidget):
         self.summary.setTextFormat(Qt.PlainText)     # the document's words as they are
         self.summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.verdict = VerdictHeader(self.summary)
+        self.channels_line = QLabel()                # every channel's verdict, with more than one
+        self.channels_line.setWordWrap(True)
+        self.channels_line.setProperty("role", "muted")
+        self.channels_line.setContentsMargins(6, 0, 6, 0)
+        self.channels_line.hide()
 
         # the run: its progress line, percent and Cancel, the estimate under them
         self.level_choice = SiLevelChoice(window.si)
@@ -275,8 +297,7 @@ class SiChannelPage(QWidget):
         ml = QVBoxLayout(self.map_slot)
         ml.setContentsMargins(0, 0, 0, 0)
         ml.setSpacing(2)
-        self.map_stale = QLabel("The result is stale (from before a change of the board or the setup): "
-                                "its copper is not drawn. Extract lines again.")
+        self.map_stale = QLabel(MAP_STALE)
         self.map_stale.setWordWrap(True)
         self.map_stale.setProperty("role", "muted")
         self.map_stale.hide()
@@ -381,6 +402,7 @@ class SiChannelPage(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.addWidget(self.disclaimer)
         layout.addWidget(self.verdict)
+        layout.addWidget(self.channels_line)
         layout.addWidget(self.progress_row)
         layout.addWidget(self.estimate_label)
         layout.addWidget(self.body, 1)
@@ -394,23 +416,16 @@ class SiChannelPage(QWidget):
         si.estimate.connect(self._estimate)
         si.busy_changed.connect(self._busy)
         theme.signals.changed.connect(lambda *_: self._redraw())   # the plots follow the theme
-        QTimer.singleShot(0, self, self.place_level_choice)   # the SI setup's foot is made after this page
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         if self.map is None and self._win.board is not None:
             self.show_channel(self._current())       # the map, now that the page shows
 
-    # ------------------------------------------------------------------ the level, in the setup's foot
-    def place_level_choice(self) -> bool:
-        """Put the level choice in the SI setup's foot, above its verbs (once the window has made it)."""
-        button = getattr(self._win, "si_extract_button", None)
-        foot = button.parentWidget() if button is not None else None
-        if foot is None or foot.layout() is None:
-            return False
-        if self.level_choice.parentWidget() is not foot:
-            foot.layout().insertWidget(0, self.level_choice)
-        return True
+    def set_channels_line(self, text: str) -> None:
+        """Every channel's verdict (the window's, with the navigator's badges); hidden when ""."""
+        self.channels_line.setText(text)
+        self.channels_line.setVisible(bool(text))
 
     # ------------------------------------------------------------------ the run
     def running(self) -> bool:
@@ -421,7 +436,6 @@ class SiChannelPage(QWidget):
         """Extract lines (the setup's foot, the toolbar): the estimate, then every channel at the
         controller's level."""
         si = self._win.si
-        self.place_level_choice()
         self.level_choice.sync()
         if si.busy():
             return
@@ -529,7 +543,6 @@ class SiChannelPage(QWidget):
         """Show ``name``'s extraction: its verdict and cards, profile, sections, cut and map ("Not solved"
         when it has none)."""
         self._name = name
-        self.place_level_choice()
         self.level_choice.sync()
         si = self._win.si
         r = si.result(name) if name else None
@@ -554,36 +567,10 @@ class SiChannelPage(QWidget):
         self._show_map(r)
 
     def run_document(self) -> dict:
-        """The summary document of the run the shown extraction comes from (the file it wrote, or a sweep's
-        whole document); {} when none is found."""
+        """The whole document of the run the shown extraction comes from (an extraction's, a solve's or a
+        sweep's: the controller's ``run_doc``); {} when there is none."""
         r = self._win.si.result(self._current()) if self._current() else None
-        doc = r.extract_doc if r is not None else None
-        if not doc:
-            return {}
-        if r.sweep_doc is not None:
-            for run in r.sweep_doc.get("runs", []):
-                ch = run.get("channel")
-                if isinstance(ch, dict) and ch.get("extraction") is doc:
-                    return r.sweep_doc
-        for path in reversed(r.files):
-            if path.suffix != ".json":
-                continue
-            data = self._read(path)
-            for entry in (data or {}).get("channels", []):
-                if isinstance(entry, dict) and (entry == doc or entry.get("extraction") == doc):
-                    return data
-        return {}
-
-    def _read(self, path: Path) -> Optional[dict]:
-        try:
-            stamp = path.stat().st_mtime_ns
-            held = self._docs.get(path)
-            if held is None or held[0] != stamp:
-                held = (stamp, json.loads(path.read_text(encoding="utf-8")))
-                self._docs[path] = held
-            return held[1]
-        except (OSError, ValueError):
-            return None
+        return (r.run_doc or {}) if r is not None and r.extract_doc else {}
 
     def _clear(self) -> None:
         self._doc, self._held, self._keys = None, None, []
@@ -710,12 +697,19 @@ class SiChannelPage(QWidget):
         return self.map
 
     def _channel_nets(self) -> List[str]:
-        """The nets of the shown channel: its extraction's, else the project entry's (else its name)."""
+        """The nets a picked driver must be on: the new channel's while the SI setup shows one (the driver
+        is set on it), else the shown channel's extraction's, else its project entry's (else its name);
+        [] when none is known."""
+        panel = getattr(self._win, "si_panel", None)
+        if panel is not None and panel.draft() is not None:
+            return [n for n in panel.draft_nets() if n]
         doc = self._doc or {}
         if doc.get("nets"):
-            return list(doc["nets"])
-        entry = next((c for c in self._win.project.si.channels if c.name == self._current()), None)
-        return list(entry.nets) if entry is not None and entry.nets else [self._current()]
+            return [n for n in doc["nets"] if n]
+        name = self._current()
+        entry = next((c for c in self._win.project.si.channels if c.name == name), None)
+        nets = list(entry.nets) if entry is not None and entry.nets else [name]
+        return [n for n in nets if n]
 
     def _pad_outlines(self) -> list:
         """While picking: the pads of the channel's nets, on the board's outer layers."""
@@ -733,7 +727,8 @@ class SiChannelPage(QWidget):
         return [("candidate", board.pad_rings(ids, lid)) for lid in sorted(board.outer_layer_ids())]
 
     def _show_map(self, r) -> None:
-        """The board, the channel's sections (none for a stale result) and the selected one."""
+        """The board, the channel's sections and the selected one: a stale result's dashed and dimmed while
+        the same board is open, none after a board change (its copper may be another board's)."""
         board = self._win.board
         if board is None or (self.map is None and r is None and not self.isVisible()):
             self.map_slot.hide()                     # no VTK view until the page shows or has a result
@@ -741,14 +736,16 @@ class SiChannelPage(QWidget):
         view = self._make_map()
         self.map_slot.show()
         stale = r is not None and r.stale
+        other_board = r is not None and self._win.si.board_stale(self._current())
         polylines = {}
-        if r is not None and not stale and self._doc is not None:
+        if r is not None and not other_board and self._doc is not None:
             from coppernicus.app.si_map import section_polylines
             polylines = section_polylines(r.held.walks.get(self._current(), {}), self._doc.get("legs", []))
         fresh = self._map_board is not board
         self._map_board = board
         view.show_channel(board.outline(), polylines, self.selected_section(), self._pad_outlines(),
-                          fit=fresh)
+                          fit=fresh, stale=stale)
+        self.map_stale.setText(MAP_BOARD_STALE if other_board else MAP_STALE)
         self.map_stale.setVisible(stale)
 
     def _pick_toggled(self, on: bool) -> None:
@@ -768,9 +765,11 @@ class SiChannelPage(QWidget):
             return ""
         hit = board.pad_at(x, y)
         nets = self._channel_nets()
-        if hit is None:
+        if not nets:
+            msg = "Choose the channel's net first (a channel in the SI setup, or New channel from a net)"
+        elif hit is None:
             msg = f"No pad at ({x:.2f}, {y:.2f}) mm"
-        elif hit.net not in nets:
+        elif not hit.net or hit.net not in nets:
             msg = f"{hit.ref or 'pad'}.{hit.pin} is on {hit.net or 'no net'}, not on {' / '.join(nets)}"
         elif not hit.ref:
             msg = f"The pad at ({x:.2f}, {y:.2f}) mm belongs to no part"
@@ -787,9 +786,8 @@ class SiChannelPage(QWidget):
         return msg
 
     # ------------------------------------------------------------------ export
-    def export_files(self, folder) -> List[Path]:
-        """Copy the shown extraction's own files (its run's summary JSON, CSV and Z0 PNG) into ``folder``, as
-        they are; returns the copies."""
+    def export_sources(self) -> List[Path]:
+        """The shown extraction's own files (its run's summary JSON, CSV and Z0 PNG), those on disk."""
         r = self._win.si.result(self._current()) if self._current() else None
         if r is None or not r.extract_doc:
             return []
@@ -797,17 +795,16 @@ class SiChannelPage(QWidget):
         names: Sequence[Any] = [run_doc.get("summary_file"), doc.get("csv_file"), doc.get("png_file")]
         if r.solve_doc is not None and r.solve_doc.get("extraction") is doc:
             names = list(names) + [r.solve_doc.get("z0_png")]
+        return [Path(n) for n in dict.fromkeys(n for n in names if n) if Path(n).is_file()]
+
+    def export_files(self, folder) -> List[Path]:
+        """Copy :meth:`export_sources` into ``folder``, as they are; returns the copies."""
         folder = Path(folder)
-        out = []
-        for name in dict.fromkeys(n for n in names if n):
-            src = Path(name)
-            if src.is_file():
-                out.append(Path(shutil.copy2(src, folder / src.name)))
-        return out
+        return [Path(shutil.copy2(src, folder / src.name)) for src in self.export_sources()]
 
     def export_dialog(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Export the channel's files to")
-        if not folder:
+        if not folder or not overwrite_ok(self, folder, [p.name for p in self.export_sources()]):
             return
         try:
             copied = self.export_files(folder)

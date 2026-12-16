@@ -74,7 +74,8 @@ def _cli_solve(project: str, level: str, out) -> tuple:
     """``coppernicus si solve --json`` at ``level``: (exit code, document)."""
     flag = {"quick": ["--quick"], "super_quick": ["--super-quick"], "full": []}[level]
     run = subprocess.run([sys.executable, "-m", "coppernicus", "si", "solve", project, "--json", "--out",
-                          str(out), *flag], capture_output=True, text=True, timeout=600)
+                          str(out), *flag], capture_output=True, text=True, encoding="utf-8",
+                         errors="strict", timeout=600)        # the CLI writes UTF-8 (cli._utf8_output)
     return run.returncode, json.loads(run.stdout)
 
 
@@ -474,3 +475,143 @@ def test_what_would_judge_follows_the_reasons():
     ranked = "no limit set (limits.overshoot_v): ranked, not judged"
     assert "limits.overshoot_v" in what_would_judge({"reason": ranked})
     assert what_would_judge({"reason": "something new"}) == ""
+
+
+# Stand-in runs (no solver): a channel entry and its waveforms, as the service's documents hold them.
+STAND_IN = '''
+        from coppernicus.app import si_worker
+        from coppernicus.results import SiCornerWaves
+        si_worker.SiWorker.start = lambda self, *a: None
+        T = [k * 1e-10 for k in range(50)]
+
+        def waves(delay):
+            return SiCornerWaves("nominal", 1e-10, T, {"U1.1": [3.3 * (k > 5) for k in range(50)],
+                                                       "U2.1": [3.3 * (k > delay) for k in range(50)]})
+
+        def entry(delay_s):
+            probes = {"U1.1": {"role": "driver", "edges": []}, "U2.1": {"role": "receiver", "edges": []}}
+            corner = {"probes": probes, "verdicts": [], "ranked": [],
+                      "delays": [{"receiver": "U2.1", "edge_index": 0, "delay_50_s": delay_s}],
+                      "accuracy": {"timestep_err_v": 0.01, "timestep_err_pct_of_swing": 0.3,
+                                   "target_pct_of_swing": 1.0, "within_target": True,
+                                   "extraction_err_pct": 1.0}}
+            return {"name": "CLK", "verdict": "pass", "z0_verdict": "pass", "waveform_verdict": "pass",
+                    "failed": [], "not_judged": [], "stimulus": {"kind": "step"},
+                    "corners": {"nominal": corner}}
+
+        def sweep_doc(nominal):
+            return {"kind": "si_sweep", "channel": "CLK", "verdict": "pass", "verdict_note": "",
+                    "kinds": ["series_r_ohm"], "failed": [], "not_judged": [], "comparison": [], "errors": [],
+                    "skipped_runs": [], "files": {}, "rule_d": {"text": ""},
+                    "runs": [{"label": "nominal", "kind": "nominal", "verdict": "pass", "channel": nominal}]}
+
+        def hold(worker, w):
+            held = worker.kwargs["held"]
+            held.waves["CLK"] = [w]
+            held.thresholds["CLK"] = {"U2.1": {"VIH": 2.0, "VIL": 0.8}}
+            held.levels["CLK"] = (0.0, 3.3)
+            if worker.job == "sweep":
+                held.sweep_runs["CLK"] = [("nominal", [w])]
+'''
+
+
+def test_a_sweep_after_a_solve_keeps_the_page_on_one_run():
+    """A sweep of the same setup after a solve holds its own reference waves: the page's plot and tables
+    stay the solve's (one run, named), the sweep is in its tab; an extraction of another setup then
+    replaces the whole result, and the page says not solved."""
+    run_in_window(HELPERS + STAND_IN + f'''
+        from coppernicus.app.si_channel import NOT_SOLVED
+        window.open_project({RELAXED!r})
+        window.project.si.channels[0].sweep.series_r_ohm = {{"R1": [22.0]}}
+        si = window.si
+        si.set_level("quick")
+        page.show_channel("CLK")
+        si.solve(["CLK"], "quick")
+        solved = waves(8)
+        hold(si.worker, solved)
+        si.worker.succeeded.emit({{"kind": "si_solve", "verdict": "pass", "channels": [entry(1e-11)]}})
+        assert page.plot._last[1] == [solved] and column(page.delay_table, "50 % (ps)") == ["10"]
+        si.sweep("CLK", ["series_r_ohm"], "quick")
+        swept = waves(20)
+        hold(si.worker, swept)
+        si.worker.succeeded.emit(sweep_doc(entry(5e-11)))
+        r = si.result("CLK")
+        assert r.sweep_doc is not None and r.solve_doc is not None and not r.stale
+        assert r.held.waves["CLK"] == [swept]                    # the sweep's, held over the solve's
+        assert page.plot._last[1] == [solved], "the plot left the solve's run"
+        assert column(page.delay_table, "50 % (ps)") == ["10"]  # the tables: the same run
+        assert "Shown: the Solve SI run" in page.summary.text(), page.summary.text()
+        assert page.sweep_plot.figure.axes                        # the sweep, in its own tab
+        # an extraction of another setup: the solve and the sweep go, on this page too
+        window.project.si.channels[0].limits.z0_max_ohm = 61.0
+        si.extract(["CLK"], "quick")
+        si.worker.succeeded.emit({{"kind": "si_extraction", "verdict": "pass",
+                                  "channels": [{{"name": "CLK", "verdict": "pass"}}]}})
+        assert si.result("CLK").solve_doc is None
+        assert page.summary.text() == NOT_SOLVED and not page.plot.figure.axes
+    ''')
+
+
+def test_the_sweep_reference_run_is_named_and_an_error_is_rich_text():
+    run_in_window(HELPERS + STAND_IN + f'''
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QTextDocument
+        window.open_project({RELAXED!r})
+        window.project.si.channels[0].sweep.series_r_ohm = {{"R1": [22.0]}}
+        si = window.si
+        si.set_level("quick")
+        page.show_channel("CLK")
+        si.sweep("CLK", ["series_r_ohm"], "quick")
+        swept = waves(20)
+        hold(si.worker, swept)
+        si.worker.succeeded.emit(sweep_doc(entry(5e-11)))
+        assert page.plot._last[1] == [swept] and column(page.delay_table, "50 % (ps)") == ["50"]
+        shown = QTextDocument()
+        shown.setHtml(page.summary.text())
+        assert "Shown: the sweep's reference run (nominal)" in shown.toPlainText(), shown.toPlainText()
+        # an error's text (escaped) is read as rich text: quotes and ampersands show as they are
+        error = {{"code": "si_ibis_not_in_library", "message": "U1's model & file",
+                 "hint": "import the model's file"}}
+        si.solve(["CLK"], "quick")
+        si.worker.succeeded.emit({{"kind": "si_solve", "verdict": "not_judged",
+                                  "channels": [{{"name": "CLK", "verdict": "not_judged", "error": error}}]}})
+        assert page.summary.textFormat() == Qt.RichText
+        shown = QTextDocument()
+        shown.setHtml(page.summary.text())
+        assert shown.toPlainText() == "CLK: U1's model & file (import the model's file)", shown.toPlainText()
+    ''')
+
+
+def test_export_asks_before_replacing_files_of_the_same_name(tmp_path):
+    src, dest = tmp_path / "run", tmp_path / "out"
+    src.mkdir()
+    dest.mkdir()
+    (src / "a_si_solve.json").write_text("new", encoding="utf-8")
+    (src / "b.png").write_text("new", encoding="utf-8")
+    run_in_window(HELPERS + f'''
+        from pathlib import Path
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        src, dest = Path({str(src)!r}), Path({str(dest)!r})
+        files = [src / "a_si_solve.json", src / "b.png"]
+        asked, answer = [], [QMessageBox.No]
+        QMessageBox.question = staticmethod(lambda parent, title, text, *a, **k:
+                                            asked.append(text) or answer[0])
+        QFileDialog.getExistingDirectory = staticmethod(lambda *a, **k: str(dest))
+        channel = window.si_channel
+        page.export_files = lambda: list(files)
+        channel.export_sources = lambda: list(files)
+        for dialog in (page._export_dialog, channel.export_dialog):
+            for f in dest.iterdir():
+                f.unlink()
+            asked.clear()
+            dialog()                                          # nothing there yet: copied, nothing asked
+            assert not asked and sorted(f.name for f in dest.iterdir()) == ["a_si_solve.json", "b.png"]
+            (dest / "b.png").write_text("old", encoding="utf-8")
+            answer[0] = QMessageBox.No
+            dialog()                                          # one there: asked; No keeps it
+            assert len(asked) == 1 and "b.png" in asked[0] and "a_si_solve.json" in asked[0]
+            assert (dest / "b.png").read_text(encoding="utf-8") == "old"
+            answer[0] = QMessageBox.Yes
+            dialog()
+            assert (dest / "b.png").read_text(encoding="utf-8") == "new"
+    ''')

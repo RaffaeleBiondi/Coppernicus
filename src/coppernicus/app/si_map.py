@@ -5,7 +5,8 @@ Each section of the extraction is drawn where it lies on the board: its leg's co
 ``SiHeld.walks``: each step's end points in board mm and its span along the track, ``from_mm`` / ``to_mm``)
 clipped to the section's ``[start_mm, end_mm]`` (:func:`section_polylines`, the distance the sections count).
 An arc is followed through its point halfway, never drawn as its chord. The section chosen in the table is
-drawn over it (:meth:`ChannelMap.mark_section`).
+drawn over it (:meth:`ChannelMap.mark_section`). A stale result's sections are drawn dashed and dimmed
+(:func:`dashes`: the dashes are cut in the geometry, so they show whatever the renderer).
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ Key = Tuple[int, int]
 CHANNEL_COLOR, SELECTED_COLOR = "#ff7f0e", "#0b62d6"
 ARC_POINTS = 24                    # points along a whole arc step (fewer for a part of it)
 EPS_MM = 1e-9
+DASH_SHARE = 1 / 80                # a stale section's dash: this share of the drawn sections' extent
+STALE_OPACITY = 0.45
 
 
 def _arc(start, mid, end) -> Optional[Tuple[np.ndarray, float, float, float]]:
@@ -84,24 +87,56 @@ def section_polylines(walks: Dict[int, Sequence[dict]], legs: Sequence[dict]) ->
     return out
 
 
+def dashes(pts, dash: float, gap: float) -> List[np.ndarray]:
+    """A polyline cut into dashes ``dash`` long with ``gap`` between them (mm, along the line); the whole
+    line when it is shorter than a dash."""
+    pts = np.asarray(pts, float)
+    if len(pts) < 2 or dash <= 0:
+        return [pts]
+    s = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(pts, axis=0).T))])
+    total = float(s[-1])
+    if total <= dash:
+        return [pts]
+
+    def at(d: float) -> np.ndarray:
+        return np.array([[np.interp(d, s, pts[:, 0]), np.interp(d, s, pts[:, 1])]])
+    out, a = [], 0.0
+    while a < total - EPS_MM:
+        b = min(a + dash, total)
+        out.append(np.vstack([at(a), pts[(s > a) & (s < b)], at(b)]))
+        a += dash + gap
+    return out
+
+
 class ChannelMap(BoardView):
     """A small board view that draws the channel's sections over the board (``highlighted``: the sections
-    drawn, by key) and the section chosen (``selected``)."""
+    drawn, by key, whole) and the section chosen (``selected``); ``stale``: drawn dashed and dimmed."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.highlighted: Dict[Key, np.ndarray] = {}
         self.selected: Optional[Key] = None
+        self.stale = False
 
     def show_channel(self, outline, sections: Dict[Key, np.ndarray], selected: Optional[Key] = None,
-                     pad_outlines=(), fit: bool = False) -> None:
-        """The board's outline, ``pad_outlines`` (role, rings) and the ``sections`` highlighted."""
+                     pad_outlines=(), fit: bool = False, stale: bool = False) -> None:
+        """The board's outline, ``pad_outlines`` (role, rings) and the ``sections`` highlighted (``stale``:
+        a stale result's, dashed and dimmed)."""
         self.show_board(outline, fit=fit, pad_outlines=pad_outlines)
-        self.highlighted = dict(sections)
-        mesh = _polyline_mesh(list(self.highlighted.values()), 0.04, closed=False)
+        self.highlighted, self.stale = dict(sections), bool(stale)
+        mesh = _polyline_mesh(self._lines(list(self.highlighted.values())), 0.04, closed=False)
         if mesh is not None:
-            self.plotter.add_mesh(mesh, color=CHANNEL_COLOR, line_width=3.0, name="channel")
+            self.plotter.add_mesh(mesh, color=CHANNEL_COLOR, line_width=2.0 if self.stale else 3.0,
+                                  opacity=STALE_OPACITY if self.stale else 1.0, name="channel")
         self.mark_section(selected)
+
+    def _lines(self, lines: List[np.ndarray]) -> List[np.ndarray]:
+        """``lines`` as drawn: cut into dashes when stale."""
+        if not self.stale or not self.highlighted:
+            return lines
+        pts = np.vstack(list(self.highlighted.values()))
+        dash = max(float(np.hypot(*(pts.max(axis=0) - pts.min(axis=0)))) * DASH_SHARE, 1e-3)
+        return [d for line in lines for d in dashes(line, dash, dash)]
 
     def mark_section(self, key: Optional[Key]) -> None:
         """Draw the section ``key`` over the others (None: none)."""
@@ -109,6 +144,7 @@ class ChannelMap(BoardView):
         if self.selected is None:
             self.plotter.remove_actor("selected", render=False)
         else:
-            mesh = _polyline_mesh([self.highlighted[self.selected]], 0.05, closed=False)
-            self.plotter.add_mesh(mesh, color=SELECTED_COLOR, line_width=6.0, name="selected")
+            mesh = _polyline_mesh(self._lines([self.highlighted[self.selected]]), 0.05, closed=False)
+            self.plotter.add_mesh(mesh, color=SELECTED_COLOR, line_width=4.0 if self.stale else 6.0,
+                                  opacity=STALE_OPACITY if self.stale else 1.0, name="selected")
         self.plotter.render()

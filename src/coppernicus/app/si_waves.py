@@ -7,10 +7,12 @@ results, and the sweeps. No board map.
   service's next check. A solve the service refuses as too large (``solve_too_large``: over this machine's
   memory or the run budget) asks "Solve anyway?" with the estimate's own text, as the Impedance page does;
   Yes solves again with ``confirm_large``.
-- **The page** shows the channel chosen in the SI setup: the badge (the controller's: never PASS or FAIL at
-  the super quick level, whose disclaimer then heads the page), the verdict line and cards (the worst
-  receiver item, the accuracy of each corner and of the extraction, the unmodelled loss, the Z0 verdict),
-  one panel per probe (``draw_waves``; the corners overlaid or one chosen) with a hover readout
+- **The page** shows the channel chosen in the SI setup, from one run (:func:`shown_run`: its solve, else
+  its sweep's reference run; the run is named): its numbers, tables and waveforms all come from that run,
+  even after a sweep of the same setup held its own reference waves. The badge (the controller's: never PASS
+  or FAIL at the super quick level, whose disclaimer then heads the page), the verdict line and cards (the
+  worst receiver item, the accuracy of each corner and of the extraction, the unmodelled loss, the Z0
+  verdict), one panel per probe (``draw_waves``; the corners overlaid or one chosen) with a hover readout
   (:mod:`coppernicus.app.si_plot`), the measurements and delays per probe and corner, every verdict with its
   source (the IBIS file, model and keyword; the JESD8 preset; or "your limit"), and each item not judged
   with its reason and what would judge it.
@@ -28,11 +30,10 @@ Every number and word comes from the service's documents, formatted as the HTML 
 from __future__ import annotations
 
 import html
-import json
 import re
 import shutil
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -55,7 +56,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from coppernicus.app.si_channel import NOT_SOLVED
+from coppernicus.app.si_channel import NOT_SOLVED, overwrite_ok
 from coppernicus.app.si_plot import WavePlot
 from coppernicus.app.verdict import CardData, VerdictHeader
 from coppernicus.si_verdicts import NO_THRESHOLDS_REASON, NOT_ARRIVED_REASON, NOT_SETTLED_REASON
@@ -324,13 +325,32 @@ def defined_kinds(project, channel: str) -> List[str]:
         return []
 
 
-def solve_summary_path(ch: Dict[str, Any]) -> Optional[Path]:
-    """The ``si solve`` document a channel's entry came from (``<stem>_si_solve.json`` beside its files)."""
-    csv = ch.get("waveform_csv")
-    if not csv:
+class ShownRun(NamedTuple):
+    """The run the page shows: its name (``label``), the channel's entry (``main``), the run's whole
+    document (``top``) and its waveforms (``waves``: :class:`~coppernicus.app.si_controller.SiRunWaves`,
+    None when it drew none)."""
+    label: str
+    main: Dict[str, Any]
+    top: Dict[str, Any]
+    waves: Any
+
+
+def shown_run(name: str, r) -> Optional[ShownRun]:
+    """The run the page shows of a channel's result ``r``: its solve, else its sweep's reference run; each
+    one's own entry, document and waveforms (never one run's numbers with another's waves). None when
+    neither."""
+    if r is None:
         return None
-    found = sorted(Path(csv).parent.glob("*_si_solve.json"))
-    return found[0] if found else None
+    if r.solve_doc is not None:
+        return ShownRun("Solve SI", r.solve_doc, r.solve_run_doc or {}, r.run_waves.get("solve"))
+    if r.sweep_doc is not None:
+        ref = reference_run(r.sweep_doc)
+        if ref is None:
+            failed = r.sweep_doc.get("error") or {"message": r.sweep_doc.get("verdict_note", "")}
+            return ShownRun("the sweep", {"name": name, "error": failed}, r.sweep_doc, None)
+        return ShownRun(f"the sweep's reference run ({ref.get('label')})", ref["channel"], r.sweep_doc,
+                        r.run_waves.get("sweep"))
+    return None
 
 
 def _over(estimate: Dict[str, Any]) -> bool:
@@ -387,7 +407,6 @@ class SiWavesPage(QWidget):
         self._win = window
         self._name = ""
         self._shown: Tuple[Any, ...] = ()               # the documents and held data drawn (by identity)
-        self._top: Dict[Path, Dict[str, Any]] = {}       # the solve documents read, by path
         self._estimates: List[Tuple[str, str, Dict[str, Any]]] = []   # (stage, text, estimate) said
         self._last: Optional[Tuple[str, Dict[str, Any], bool]] = None   # job, arguments, confirmed
         self._following = False                          # a run of this page is in flight
@@ -399,8 +418,11 @@ class SiWavesPage(QWidget):
         self.disclaimer.hide()
         self.summary = QLabel(NOT_SOLVED)
         self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.RichText)        # every text set is escaped HTML (lines: <br>)
         self.summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.verdict = VerdictHeader(self.summary)
+        self.channels_line = _muted()                   # every channel's verdict, with more than one
+        self.channels_line.hide()
         # the run: its progress line, percent and Cancel, then the estimates said before it
         self.progress_text = _muted()
         self.progress_bar = QProgressBar()
@@ -501,13 +523,15 @@ class SiWavesPage(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.addWidget(self.disclaimer)
         layout.addWidget(self.verdict)
+        layout.addWidget(self.channels_line)
         layout.addLayout(run)
         layout.addWidget(self.estimate_label)
         layout.addLayout(controls)
         layout.addWidget(self.tabs, 1)
 
         si = window.si
-        for signal in (si.solve_changed, si.sweep_changed):
+        for signal in (si.extraction_changed, si.solve_changed, si.sweep_changed):
+            # an extraction of another setup replaces the whole result: its solve goes too
             signal.connect(lambda name: name == self._name and self.show_channel(name))
         si.failed.connect(self._failed)
         si.cancelled.connect(self._cancelled)
@@ -523,28 +547,28 @@ class SiWavesPage(QWidget):
         from coppernicus.report import SI_MEASURE_KEYS
         return [*MEASURE_COLUMNS, *[f"{label} ({unit})" for _, label, _, unit in SI_MEASURE_KEYS]]
 
+    def set_channels_line(self, text: str) -> None:
+        """Every channel's verdict (the window's, with the navigator's badges); hidden when ""."""
+        self.channels_line.setText(text)
+        self.channels_line.setVisible(bool(text))
+
     # ------------------------------------------------------------------ showing a result
     def show_channel(self, name: str) -> None:
         """Show ``name``'s solve (or, before one, its sweep's reference run): "Not solved" when neither."""
         self._name = name
         self._update_kinds()
         r = self._win.si.result(name) if name else None
-        doc = (r.solve_doc or r.sweep_doc) if r is not None else None
-        if not doc:
+        run = shown_run(name, r)
+        if run is None:
             self._clear()
             return
         verdict, stale = self._win.si.verdicts(name)["waveforms"]
-        main = r.solve_doc
-        if main is None and r.sweep_doc is not None:
-            ref = reference_run(r.sweep_doc)
-            failed = r.sweep_doc.get("error") or {"message": r.sweep_doc.get("verdict_note", "")}
-            main = ref["channel"] if ref is not None else {"name": name, "error": failed}
-        error = main.get("error") if isinstance(main, dict) else None
-        key = (r.solve_doc, r.sweep_doc, r.held)
-        if not (len(self._shown) == 3 and all(a is b for a, b in zip(key, self._shown))):
+        error = run.main.get("error") if isinstance(run.main, dict) else None
+        key = (r.solve_doc, r.sweep_doc, r.held, run.waves, r.run_waves.get("sweep"))
+        if not (len(self._shown) == len(key) and all(a is b for a, b in zip(key, self._shown))):
             self._shown = key
-            self._show_result(name, r, main)
-        cards = [] if error else waves_cards(main)
+            self._show_result(name, r, run)
+        cards = [] if error else waves_cards(run.main)
         self.verdict.show_verdict(verdict, cards, stale)
         self.export_button.setEnabled(not error)
 
@@ -576,22 +600,8 @@ class SiWavesPage(QWidget):
             n = table.rowCount()
             self.tabs.setTabText(index, f"{title} ({n})" if self._shown else title)
 
-    def _top_doc(self, r) -> Dict[str, Any]:
-        """The whole document of the run the shown solve came from (its disclaimer, mode, warnings)."""
-        if r.solve_doc is None:
-            return r.sweep_doc or {}
-        path = solve_summary_path(r.solve_doc)
-        if path is None:
-            return {}
-        if path not in self._top:
-            try:
-                self._top[path] = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                return {}
-        return self._top[path]
-
-    def _show_result(self, name: str, r, main: Dict[str, Any]) -> None:
-        top = self._top_doc(r)
+    def _show_result(self, name: str, r, run: ShownRun) -> None:
+        main, top = run.main, run.top
         super_quick = r.level == "super_quick" or bool(top.get("super_quick"))
         disclaimer = top.get("disclaimer") or (SUPER_QUICK_DISCLAIMER if super_quick else "")
         self.disclaimer.setText(disclaimer)
@@ -602,15 +612,17 @@ class SiWavesPage(QWidget):
                                              + (f" ({error['hint']})" if error.get("hint") else "")))
         else:
             lines = [summary_line(name, main)] + mode_lines(top)
-            if r.sweep_doc is not None and r.solve_doc is None:
-                lines.append("Shown: the sweep's reference run (Solve SI for the channel alone).")
+            if r.solve_doc is None:
+                lines.append(f"Shown: {run.label} (Solve SI for the channel alone).")
+            elif r.sweep_doc is not None:
+                lines.append(f"Shown: the {run.label} run; the sweep is in its own tab.")
             self.summary.setText("<br>".join(html.escape(x) for x in lines))
         _fill(self.measure_table, [] if error else measure_rows(main))
         _fill(self.delay_table, [] if error else delay_rows(main))
         _fill(self.verdict_table, [] if error else verdict_rows(main))
         _fill(self.not_judged_table, not_judged_rows(main))
         self._count_tabs()
-        waves = r.held.waves.get(name, [])
+        waves = run.waves.waves if run.waves is not None else []
         corners = [w.corner for w in waves]
         self.corner_box.blockSignals(True)
         chosen = self.corner_box.currentText()
@@ -626,16 +638,16 @@ class SiWavesPage(QWidget):
 
     def _draw_waves(self) -> None:
         r = self._win.si.result(self._name) if self._name else None
-        waves = r.held.waves.get(self._name, []) if r is not None else []
+        run = shown_run(self._name, r)
+        held = run.waves if run is not None else None
+        waves = held.waves if held is not None else []
         if not waves:
             self.plot.clear()
             return
         chosen = self.corner_box.currentText()
         shown = [w for w in waves if w.corner == chosen] if chosen not in ("", ALL_CORNERS) else list(waves)
-        ref = reference_run(r.sweep_doc) if r.sweep_doc else None
-        main = r.solve_doc or (ref or {}).get("channel") or {}
-        self.plot.show_waves(shown or list(waves), r.held.thresholds.get(self._name, {}), title=self._name,
-                             levels=r.held.levels.get(self._name, (None, None)), roles=probe_roles(main))
+        self.plot.show_waves(shown or list(waves), held.thresholds, title=self._name, levels=held.levels,
+                             roles=probe_roles(run.main))
 
     def _show_sweep(self, name: str, r) -> None:
         doc = r.sweep_doc
@@ -672,8 +684,9 @@ class SiWavesPage(QWidget):
         kind_of = {x.get("label"): x.get("kind") for x in doc.get("runs", [])}
         shown = [(label, waves) for label, waves in runs if kind_of.get(label) in ("nominal", kind)]
         ref = reference_run(doc)
-        self.sweep_plot.show_sweep(shown, r.held.thresholds.get(self._name, {}), kind=kind,
-                                   channel=self._name, levels=r.held.levels.get(self._name, (None, None)),
+        own = r.run_waves.get("sweep")                    # the sweep's own thresholds and levels
+        self.sweep_plot.show_sweep(shown, own.thresholds if own else {}, kind=kind, channel=self._name,
+                                   levels=own.levels if own else (None, None),
                                    roles=probe_roles(ref["channel"]) if ref else {})
 
     def _update_kinds(self) -> None:
@@ -809,12 +822,12 @@ class SiWavesPage(QWidget):
             return []
         files: List[Path] = []
         if r.solve_doc is not None and "error" not in r.solve_doc:
-            summary = solve_summary_path(r.solve_doc)
+            top = r.solve_run_doc or {}
+            summary = Path(top["summary_file"]) if top.get("summary_file") else None
             own = [r.solve_doc.get(k) for k in ("waveform_csv", "waveform_png", "z0_png")]
             files += [Path(p) for p in (summary, *own) if p]
             if summary is not None:
                 from coppernicus.report import write_si_report
-                top = self._top_doc(r)
                 report = summary.with_name(summary.name.replace("_si_solve.json", "_si_report.html"))
                 if not report.is_file():
                     write_si_report(top, report, project=top.get("project", ""),
@@ -848,7 +861,7 @@ class SiWavesPage(QWidget):
 
     def _export_dialog(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Export the SI results to")
-        if not folder:
+        if not folder or not overwrite_ok(self, folder, [p.name for p in self.export_files()]):
             return
         try:
             copied = self.export_to(Path(folder))

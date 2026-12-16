@@ -11,12 +11,16 @@ The level travels in a :class:`SiRunSettings`, so a later setting joins it witho
 
 Results (Review Focus 3): each channel's result carries the :func:`fingerprint` of its inputs taken from
 that copy. It is stale when the fingerprint of the window's project now (at the level now chosen)
-differs, or when the board was changed since (opened, reloaded, another project): an edit made while a
-run is in flight therefore shows its result stale, never current. Each board change also starts a new
-``generation``: a run started before it is cancelled, and whatever it still reports is dropped.
+differs, when the board was changed since (opened, reloaded, another project: :meth:`SiController.board_stale`
+tells this cause apart, as the board map is then no longer the result's), or when the IBIS library changed
+after a result that said a model file was not in it: an edit made while a run is in flight therefore shows
+its result stale, never current. Each board change also starts a new ``generation``: a run started before it
+is cancelled, and whatever it still reports is dropped.
 
 Verdicts for the badges (:meth:`SiController.verdicts`) come from the documents as they are; a super
-quick result is "not judged" at most, never PASS or FAIL (D16, Global Constraint 2).
+quick result is "not judged" at most, never PASS or FAIL (D16, Global Constraint 2). The navigator's badges
+take the worst over every channel of the project (:meth:`SiController.overall`), as the command line's
+verdict covers every channel.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ from PySide6.QtCore import QObject, Signal
 
 from coppernicus.app import settings as app_settings
 from coppernicus.app.si_worker import SiWorker
+from coppernicus.app.verdict import BADGE_WORDS, worst
 from coppernicus.project import Project, _si_out
 from coppernicus.service.session import Session
 from coppernicus.service.si import SiHeld
@@ -42,6 +47,7 @@ LEVELS = ("super_quick", "quick", "full")
 FIRST_LEVEL = "quick"           # chosen the first time (plan Task 2.3, owner question Q2); then the last kept
 LEVEL_SETTING = "si/level"      # the app's settings: the last level chosen
 JOB_SIGNAL = {"extract": "extraction_changed", "solve": "solve_changed", "sweep": "sweep_changed"}
+NOT_IN_LIBRARY = "si_ibis_not_in_library"      # coppernicus.service.errors' code of a model not imported
 
 
 def level_flags(level: str) -> Dict[str, bool]:
@@ -87,13 +93,26 @@ def board_stamp(project: Project) -> str:
 
 def fingerprint(project: Project, channel: str, level: Union[str, SiRunSettings]) -> str:
     """The hash of what a channel's result depends on: its ``si: channels:`` entry, ``si.options``,
-    ``si.materials``, ``si.models``, the level (the run settings' key) and the board file's stamp."""
+    ``si.materials``, ``si.models``, ``si.stackup_variants`` (a sweep's), PI's ``settings.copper_temp_c``
+    (the copper's temperature when ``si.options`` sets none), the level (the run settings' key) and the
+    board file's stamp."""
     si = _si_out(project.si)
     entry = next((c for c in si.get("channels", []) if c.get("name") == channel), None)
     key = level.key() if isinstance(level, SiRunSettings) else str(level)
     data = {"channel": entry, "options": si.get("options"), "materials": si.get("materials"),
-            "models": si.get("models"), "level": key, "board": board_stamp(project)}
+            "models": si.get("models"), "stackup_variants": si.get("stackup_variants"),
+            "copper_temp_c": project.settings.copper_temp_c, "level": key, "board": board_stamp(project)}
     return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+@dataclass
+class SiRunWaves:
+    """One run's waveforms of a channel, with what they are drawn with: each corner's ``waves``, the
+    receivers' ``thresholds`` and the driver's (low, high) ``levels`` (a solve's, or a sweep's reference
+    run's)."""
+    waves: list
+    thresholds: dict
+    levels: tuple
 
 
 @dataclass
@@ -103,7 +122,12 @@ class SiHeldResult:
     extraction and cuts; ``solve_doc``; ``sweep_doc``: the sweep's whole document), what the run held for
     it (``held``, this channel's part), the ``level``, the ``fingerprint`` of the inputs it ran with,
     ``stale`` (see the module docstring) and the ``files`` the runs wrote. A run of another fingerprint
-    replaces the whole result; one of the same fingerprint replaces only what it made."""
+    replaces the whole result; one of the same fingerprint replaces only what it made.
+
+    ``run_doc``: the whole document of the run ``extract_doc`` comes from (its disclaimer, extraction mode,
+    assumptions, warnings, summary file); ``solve_run_doc``: the whole document of the solve ``solve_doc``
+    comes from. ``run_waves``: by job ("solve", "sweep"), that run's waveforms (a sweep's: its reference
+    run's), kept apart so that a page draws the waves of the run whose numbers it shows."""
     extract_doc: Optional[dict]
     solve_doc: Optional[dict]
     sweep_doc: Optional[dict]
@@ -112,6 +136,9 @@ class SiHeldResult:
     fingerprint: str
     stale: bool = False
     files: List[Path] = field(default_factory=list)
+    run_doc: Optional[dict] = None
+    solve_run_doc: Optional[dict] = None
+    run_waves: Dict[str, SiRunWaves] = field(default_factory=dict)
 
 
 def _held_part(held: Optional[SiHeld], name: str) -> SiHeld:
@@ -186,6 +213,7 @@ class SiController(QObject):
         self._runs = 0
         self._results: Dict[str, SiHeldResult] = {}
         self._marked: set = set()                            # stale since a board change
+        self._library_marked: set = set()                    # "not in the library" since a library change
         self._text, self._percent = "", -1
         saved = str(app_settings().value(LEVEL_SETTING, FIRST_LEVEL))
         self._settings = SiRunSettings(saved if saved in LEVELS else FIRST_LEVEL)
@@ -215,8 +243,14 @@ class SiController(QObject):
         r = self._results.get(channel)
         if r is not None:
             now = fingerprint(self._win.project, channel, self._settings)
-            r.stale = channel in self._marked or now != r.fingerprint
+            r.stale = channel in self._marked or channel in self._library_marked or now != r.fingerprint
         return r
+
+    def board_stale(self, channel: str) -> bool:
+        """``channel``'s result is from before a board change (opened, reloaded, another project): its
+        copper path may be another board's. Stale for another cause (an edit, the level, the library) is
+        not this."""
+        return channel in self._marked
 
     def channels(self) -> List[str]:
         """The channels with a result."""
@@ -238,6 +272,31 @@ class SiController(QObject):
                 verdict = "not_judged"
             out[page] = (verdict, r.stale)
         return out
+
+    def overall(self, channels: Sequence[str]) -> Dict[str, tuple]:
+        """The navigator's badges over ``channels`` (the project's): per page, (the worst verdict of the
+        channels that have one, FAIL > not judged > PASS; stale when every channel giving it is stale).
+        A channel not solved (or whose entry is an error) is left out, as a group leaves out its pages not
+        solved; :meth:`channels_line` names it. (None, False) when none has a verdict."""
+        each = [self.verdicts(name) for name in channels]
+        out = {}
+        for page in ("channel", "waveforms"):
+            got = [v[page] for v in each if v[page][0] is not None]
+            verdict = worst(v for v, _ in got)
+            out[page] = (verdict, verdict is not None and all(stale for v, stale in got if v == verdict))
+        return out
+
+    def channels_line(self, channels: Sequence[str], page: str) -> str:
+        """With more than one channel: each one's verdict on ``page`` ("channel" or "waveforms"), so that
+        a channel not shown is never hidden behind the one shown ("" with one channel or none)."""
+        if len(channels) < 2:
+            return ""
+        parts = []
+        for name in channels:
+            verdict, stale = self.verdicts(name)[page]
+            word = BADGE_WORDS.get(verdict, "not judged") if verdict is not None else "not solved"
+            parts.append(f"{name} {word}" + (" (stale)" if stale and verdict is not None else ""))
+        return f"{len(channels)} channels: " + ", ".join(parts)
 
     # ------------------------------------------------------------------ runs
     def busy(self) -> bool:
@@ -354,10 +413,18 @@ class SiController(QObject):
         self.cancelled.emit(worker.job)
 
     def _finished(self, worker: SiWorker) -> None:
+        """The worker's thread ended (its result signals came before this): released, with its project
+        copy and what it held, so that a replaced result's waveforms are not kept."""
         if worker in self._old:
             self._old.remove(worker)
         if worker is self.worker and worker.generation == self.generation:   # ended with no signal
             self._end(worker)
+        worker.kwargs.clear()
+        worker.deleteLater()
+
+    def running(self) -> bool:
+        """A worker's thread still runs (the current run, or one dropped by a board change)."""
+        return any(w.isRunning() for w in [self.worker, *self._old] if w is not None)
 
     def _succeeded(self, worker: SiWorker, doc) -> None:
         if not self._current(worker):
@@ -383,21 +450,30 @@ class SiController(QObject):
             same = old is not None and old.fingerprint == fp and name not in self._marked
             r = old if same else SiHeldResult(None, None, None, SiHeld(), worker.level, fp)
             if job == "extract":
-                r.extract_doc = entry
+                r.extract_doc, r.run_doc = entry, doc
             elif job == "solve":
-                r.solve_doc = entry
+                r.solve_doc, r.solve_run_doc = entry, doc
                 if "extraction" in entry or not same:
                     r.extract_doc = entry.get("extraction")
+                    r.run_doc = doc if r.extract_doc is not None else None
             else:
                 r.sweep_doc = entry
                 runs = entry.get("runs", [])
                 ref = next((x["channel"] for x in runs if isinstance(x.get("channel"), dict)), None)
                 if ref is not None or not same:
                     r.extract_doc = ref.get("extraction") if ref is not None else None
+                    r.run_doc = entry if r.extract_doc is not None else None
+            if job in ("solve", "sweep"):
+                if name in part.waves:
+                    r.run_waves[job] = SiRunWaves(list(part.waves[name]), dict(part.thresholds.get(name, {})),
+                                                  tuple(part.levels.get(name, (None, None))))
+                else:
+                    r.run_waves.pop(job, None)          # this run drew none: an older run's are not its
             r.held = _merged(r.held, part) if same else part
             r.files = list(dict.fromkeys((r.files if same else []) + _files([entry] + summary, folder)))
             self._results[name] = r
             self._marked.discard(name)
+            self._library_marked.discard(name)
             getattr(self, JOB_SIGNAL[job]).emit(name)
 
     # ------------------------------------------------------------------ the window's events
@@ -414,6 +490,14 @@ class SiController(QObject):
             self.worker = None
             self.busy_changed.emit(False)
         self._marked |= set(self._results)
+        self.setup_changed()
+
+    def library_changed(self) -> None:
+        """The IBIS library changed (an import, another folder): a result that said a model file was not in
+        it is stale now (a run again reads the library)."""
+        for name, r in self._results.items():
+            if _not_in_library(r):
+                self._library_marked.add(name)
         self.setup_changed()
 
     def setup_changed(self) -> None:
@@ -439,6 +523,14 @@ class SiController(QObject):
         self.worker, self._old = None, []
         if self.folder is not None:
             shutil.rmtree(self.folder, ignore_errors=True)
+
+
+def _not_in_library(r: SiHeldResult) -> bool:
+    """A result whose solve or sweep (or one of its runs) said a model file is not in the IBIS library."""
+    docs = [d for d in (r.extract_doc, r.solve_doc, r.sweep_doc) if isinstance(d, dict)]
+    errors = [d.get("error") for d in docs] + [e for d in docs for e in d.get("errors", []) or []]
+    errors += [run.get("error") for d in docs for run in d.get("runs", []) or [] if isinstance(run, dict)]
+    return any(isinstance(e, dict) and e.get("code") == NOT_IN_LIBRARY for e in errors)
 
 
 def _names(channels: Optional[Sequence[str]]) -> Optional[List[str]]:

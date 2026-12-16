@@ -117,3 +117,21 @@ def test_the_shortcuts_are_in_sight():
         for key, act in acts.items():
             assert not act.icon().isNull(), key
     ''')
+
+
+def test_the_guide_is_not_shown_above_the_si_pages():
+    """Its four steps are a power net's: on the SI pages it is not shown, and it comes back on the other
+    pages until it is done."""
+    run_in_window('''
+        from coppernicus.app import guide
+        window.show()
+        app.processEvents()
+        assert window.guide_row.isVisible() and not guide.done()
+        for page in (window.si_channel, window.si_waves):
+            window.results_tabs.setCurrentWidget(page)
+            app.processEvents()
+            assert window.guide_row.isHidden(), page
+        window.results_tabs.setCurrentWidget(window.problems)
+        app.processEvents()
+        assert window.guide_row.isVisible() and not guide.done()
+    ''')
