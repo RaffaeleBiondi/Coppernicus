@@ -1056,6 +1056,8 @@ def _copper_range(d: _Default, stackup: SiStackup, segs: Sequence[Tuple[int, Lin
     why_not: List[str] = []                 # why the conductor loss is not estimated, per section
     for li, s in segs:
         e = s.extraction
+        # RuntimeError is defensive: a mesher panic is one, and these calls reuse the
+        # extraction's stored skin and mesh nothing today.
         try:
             section = cut_cross_section(s.cut, settings).section                 # type: ignore[arg-type]
             r_dc = [r_dc_ohm_per_m(section, r) for r in rhos]

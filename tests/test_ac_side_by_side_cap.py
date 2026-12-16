@@ -127,8 +127,32 @@ def test_estimate_text_names_the_cap():
     assert "up to 1 GB more here (your cap)" in capped.text and capped.threads_bytes == 1e9
     big = ram_estimate(1e5, 16e9, 8e9, cap_bytes=50e9)
     assert big.threads_bytes == base.threads_bytes
+    assert "your cap is above it" in big.text and "(your cap)" not in big.text
     zero = ram_estimate(1e5, 16e9, 8e9, cap_bytes=0)
     assert "one frequency at a time (your cap of 0)" in zero.text
+
+
+def test_estimate_text_with_unreadable_free_memory_says_one_at_a_time():
+    est = ram_estimate(1e5, 16e9, None, cap_bytes=1e9)
+    assert est.threads_bytes == 0.0
+    assert "one frequency at a time" in est.text and "free memory cannot be read" in est.text
+    assert "more here" not in est.text
+
+
+def test_uncapped_block_takes_the_cap_lock(free_8gb):
+    # an uncapped solve must wait for a capped one, which has changed MEMORY_SHARE
+    import threading
+    seen = []
+    with side_by_side_cap(1e9):
+        def other():
+            with side_by_side_cap(None):
+                seen.append(kfield.MEMORY_SHARE)
+        t = threading.Thread(target=other)
+        t.start()
+        t.join(0.3)
+        assert t.is_alive() and not seen          # blocked while the capped block runs
+    t.join(5)
+    assert seen == [ac.MEMORY_SHARE_KIPI]
 
 
 def test_cap_error_is_a_project_error_in_the_editor_check():

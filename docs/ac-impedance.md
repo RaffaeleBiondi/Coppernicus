@@ -96,8 +96,9 @@ Impedance of +3V3: 74,054 triangles × 2 ports, the copper solved at 111 frequen
 The 1.24 GB is one factorization, not the run. After the first frequency KiPI solves others
 side by side, each with its own factorization, in up to half the memory it counts as free (on
 macOS it counts half of all memory, so a quarter of it goes to them). On a Mac with 25.8 GB
-(24 GiB) the pdn example, meshed with rust at its default 0.5 mm AC edge, peaks at about 5.7 GB
-in about a minute (measured with Coppernicus 0.5.2; 0.5.3 measured the same). The estimate leaves
+(24 GiB) the pdn example, meshed with rust at its default 0.5 mm AC edge and 20 field points
+per decade, with no cap, peaks at about 5.5 GB (the process's high-water mark, one run, measured
+on one Apple-silicon Mac). The estimate leaves
 out KiPI's search for narrow copper, run once per side and layer: on a synthetic 100 × 80 mm plane
 it took from about 1.4 s (2,900 antipads, 0.1 mm gap) to about 20 s (22,500 antipads, 1.0 mm gap).
 
@@ -105,10 +106,11 @@ it took from about 1.4 s (2,900 antipads, 0.1 mm gap) to about 20 s (22,500 anti
 rule; `0`, one frequency at a time; a number, as many at once as fit in it. The estimate says
 "up to X GB more here (your cap)" or "one frequency at a time (your cap of 0)", and the result's
 assumptions name the cap. It never changes a number, only the memory and the time. Where KiPI
-cannot read the free memory, a cap makes it solve one at a time. Measured once on the pdn
-example (25.8 GB Mac, 10 cores, rust mesher, the process's high-water mark): 1.58 GB in 7.7 s
-with no cap, 0.94 GB in 9.7 s with a cap of 1 GB, 0.36 GB in 32 s with a cap of 0. These are one
-run each, not bounds.
+cannot read the free memory, a cap makes it solve one at a time. A cap is sized from the free
+memory when the solve starts. Measured once on the same example and Mac (default settings, the
+process's high-water mark, one run each, so not bounds): about 5.5 GB with no cap, 1.3 GB with a
+cap of 1 GB, 1.3 GB with a cap of 0. A cap of 1 GB is below one factorization, so it also solves
+one frequency at a time; the 1.3 GB is that one factorization with the mesh and the model.
 
 A coarser AC mesh (`ac: max_edge_mm`) lowers the memory and the time; fewer copper solves per
 decade (`field_points_per_decade`) lower the time. An agent's
