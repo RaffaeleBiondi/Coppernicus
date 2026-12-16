@@ -312,7 +312,7 @@ def test_each_cell_s_stated_error_covers_the_full_level_and_2b_covers_the_wavefo
     path = g.path(na, nb)
     cache = X.ExtractionCache(tmp_path / "cache")
     full = X.extract_channel(board, g, path, refs, materials, cache=cache)
-    compared = 0
+    compared, situation = 0, False
     for t_r in (0.3e-9, 1e-9):
         ex = X.extract_channel(board, g, path, refs, materials, settings=X.ExtractorSettings(target_pct=5.0),
                                cache=cache, t_r_s=t_r)
@@ -320,6 +320,8 @@ def test_each_cell_s_stated_error_covers_the_full_level_and_2b_covers_the_wavefo
         assert all((s.cell is None) == (s.extraction is None or s.extraction.z_line_ohm is None)
                    for s in ex.segments)            # a cell without a value (no reference) states nothing
         for s in ex.segments:
+            if s.cell is not None and s.cell.calibration.startswith("its situation"):
+                situation = True
             if not s.estimate_reliable:
                 continue
             truth = _cell_truth(full.segments, s.start_mm, s.end_mm)
@@ -346,6 +348,41 @@ def test_each_cell_s_stated_error_covers_the_full_level_and_2b_covers_the_wavefo
                 dv = max(dv, float(np.abs(f1 - f2).max()), float(np.abs(n1 - n2).max()))
             assert 100 * dv <= ex.target["waveform_bound_pct_of_swing"] + 1e-9, (t_r, dv)
     assert compared
+    if name == "arc_edge":                     # short cells calibrated by their situation are in the set
+        assert situation
+
+
+def test_a_cell_is_split_around_a_representative_without_a_reliable_estimate(tmp_path, monkeypatch):
+    """Owner decision 2026-12-16: one representative whose quick solve has no reliable estimate is a cell of
+    its own, not judged; the rest of its cell is split around it, takes representatives of its own and is
+    judged (only that piece's length is lost)."""
+    import dataclasses
+
+    import test_si_sections_batch as TB
+
+    from coppernicus.engine.si import extract as X
+    (make, net, ends, refs, thick), = [b[1:] for b in TB.BOARDS if b[0] == "stripline"]
+    board, g, na, nb, materials = TB._setup(make, net, ends, thick)
+    path = g.path(na, nb)
+    cache = X.ExtractionCache(tmp_path / "cache")
+    settings = X.ExtractorSettings(target_pct=5.0)
+    first = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
+    long = max((s for s in first.segments if s.cell is not None and len(s.cell.reps) == X.CELL_REPS
+                and s.cell.pieces > X.CELL_REPS and s.estimate_reliable), key=lambda s: s.cell.pieces)
+    bad_key = long.cut_keys[1]                           # its median representative's cut
+    real = X._Batch.get
+
+    def get(self, cut):
+        e = real(self, cut)
+        return dataclasses.replace(e, estimate_reliable=False) if e is not None and cut.key == bad_key else e
+    monkeypatch.setattr(X._Batch, "get", get)
+    again = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
+    inside = [s for s in again.segments
+              if s.start_mm >= long.start_mm - 1e-9 and s.end_mm <= long.end_mm + 1e-9]
+    lost = [s for s in inside if not s.estimate_reliable]
+    assert len(inside) >= 3 and len(lost) == 1 and lost[0].cell.pieces == 1
+    assert again.counts["cells_split"] >= 2
+    assert all(s.estimate_reliable for s in inside if s is not lost[0])
 
 
 def test_the_target_through_sweep_export_estimate_and_the_project_key(tmp_path):

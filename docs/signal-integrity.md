@@ -38,7 +38,7 @@ Contents: [what 0.6.0 does and does not](#what-060-does-and-does-not) ·
   within a tolerance, are extracted once, each with its bound added to the estimate. An opt-in
   quick level solves on two coarse meshes only, with a pessimistic estimate per section, an
   opt-in super quick level, coarser still, gives indicative values with no verdict, and an opt-in
-  accuracy target (5 %, 0.6.2) cuts the line into rise-time cells, each with a stated error.
+  accuracy target (5 %, 0.6.1) cuts the line into rise-time cells, each with a stated error.
 - Estimates the effect of every material value the board does not give (a cited default): the
   extraction is repeated at both ends of its typical range (D6).
 - Solves the transient with a simplified driver and receiver, or IBIS models (I-V and V-T tables,
@@ -419,7 +419,7 @@ verified against ITU-T O.150 §5.1 and §5.3; PRBS7 has no O.150 clause and stay
 | `max_window_factor` | 4 | The coupling window's cap, as a multiple of the starting window, at least 1 ([below](#the-coupling-window-and-its-cap)). |
 | `merge_tolerance_pct` | 0.1 | The section merge's tolerance on Z0 and on the delay per unit length, at least 0 (1/5 of the 0.5 % target; [below](#the-relevance-distance-and-the-section-merge)). A tolerance at or below the d_rel threshold plus the 2h noise allowance merges nothing; above 0.5 a warning. |
 | `quick_error_pct` | 5 | The quick level's own target, above 0 and at most 10 (half the usual ±10 % controlled-impedance fabrication tolerance); used only by `--quick` runs, a judgement only ([below](#the-quick-level)). |
-| `target_pct` | none | The accuracy target, 5 only (0.6.2): every run that asks no level runs at it ([below](#the-accuracy-target)). A run asking `--quick` or `--super-quick` runs that level. |
+| `target_pct` | none | The accuracy target, 5 only (0.6.1): every run that asks no level runs at it ([below](#the-accuracy-target)). A run asking `--quick` or `--super-quick` runs that level. |
 | `copper_temp_c` | the project's `settings.copper_temp_c` | The copper temperature for its resistivity. |
 | `timestep_factor` | 1 | Multiplies the start step; at most 1 (you can only tighten it). |
 
@@ -708,7 +708,7 @@ level and 114 s for the quick level (one worker); the dense board alone, 13 s ag
 ### The accuracy target
 
 `--target 5` (or `si.options.target_pct: 5`) is opt-in and cannot be combined with `--quick` or
-`--super-quick` (owner decisions 2026-12-16, 0.6.2). It is for judging one line of a dense board
+`--super-quick` (owner decisions 2026-12-16, 0.6.1). It is for judging one line of a dense board
 faster than the quick level. 5 is the only target for now: the 2 and 1 % targets need a finer profile and full-accuracy
 representatives, which are not built. `quick_error_pct`, `merge_tolerance_pct` and
 `max_window_factor` stay expert overrides of the other levels.
@@ -732,12 +732,19 @@ never splits a piece, so a long uniform piece is one cell however long.
 (4h and 2h) and calibrates each piece's 8h profile by its own quick/8h ratio; a longer cell solves
 the middle cuts of its lowest, median and highest 8h Z0 pieces and calibrates the whole profile by
 their mean ratio. The cell's Z0 and delay are its pieces' L and C summed, so the transient sees one
-line per cell.
+line per cell. A representative without a reliable estimate (a neighbour with no reference in its
+cut) or that could not be solved is a cell of its own, not judged, and the rest of its cell is split
+around it and takes representatives of its own. A cell of up to 3 pieces with nothing held at 0 V in
+its cuts takes the calibration of its situation (the same layer, width, window and references): the
+mean ratio of every reliable representative solved there (at least 3), with that situation's ratio
+spread, its largest representative estimate and the 8h noise in its stated error; with fewer than 3
+in its situation its pieces are solved.
 
 **The stated error** of each cell's Z0 and delay is the sum of: its representatives' own quick
-estimate (the largest of them), the spread of their calibration ratios (longer cells), the 8h noise
-(1 %, longer cells), the pieces' length-weighted variation, and the relevance bound (d_rel at 0.1 %).
-It is in each section's `estimate_pct` and `cell.error_parts`, and the text names each part. A cell
+estimate (the largest of them), the spread of their calibration ratios (longer cells and cells
+calibrated by their situation), the 8h noise (1 %, the same cells), the pieces' length-weighted
+variation, and the relevance bound (d_rel at 0.1 %). It is in each section's `estimate_pct` and
+`cell.error_parts` (`cell.calibration` says how the cell was calibrated), and the text names each part. A cell
 is within the target when its stated error is at most 5 %.
 
 **Z0 limits.** A Z0 limit judges each cell's average ± its stated error, as any section's band. The
@@ -978,7 +985,7 @@ third of the way through its cut extractions (expect a few hours there; up to ab
 cache makes a second run much shorter. Start with `--super-quick` for a first look, use `--quick`
 to judge, and the full level near a limit.
 
-With `--target 5` (0.6.2), a ~9 cm line on a dense board: about 17 min cold (2 workers, about 8 GiB),
+With `--target 5` (0.6.1), a ~9 cm line on a dense board: about 17 min cold (2 workers, about 8 GiB),
 25 s warm; about half its length was judged (the quick level judges more of such a line: the limit above).
 
 ## Validation

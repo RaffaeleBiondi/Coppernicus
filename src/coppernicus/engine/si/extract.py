@@ -1584,6 +1584,7 @@ class CellInfo:
     relevance_pct: float
     reps: Tuple[Tuple[float, float], ...]
     extremes: Tuple[Tuple[float, float, float], ...] = ()
+    calibration: str = ""
 
     def to_dict(self) -> dict:
         """The cell in a document (the unit in each key's name)."""
@@ -1596,7 +1597,7 @@ class CellInfo:
                 "error_parts": {"representatives_pct": self.rep_pct, "calibration_pct": self.calibration_pct,
                                 "noise_8h_pct": self.noise_pct, "variation_pct": self.variation_pct,
                                 "relevance_pct": self.relevance_pct},
-                "representatives_mm": [list(r) for r in self.reps],
+                "representatives_mm": [list(r) for r in self.reps], "calibration": self.calibration,
                 "extremes_not_judged": [{"z_ohm": z, "start_mm": a, "end_mm": b}
                                         for z, a, b in self.extremes]}
 
@@ -1734,12 +1735,14 @@ def _cell_text(seg: "LineSegment") -> str:
         head = f"±{seg.estimate_pct:.2g} % (accuracy target cell, stated bound)"
     parts = [f"representatives' quick estimate {c.rep_pct:.2g} %" if c.rep_pct is not None else
              "representatives not extracted",
+             f"calibrated by {c.calibration}" if c.calibration else "",
              f"calibration spread {c.calibration_pct:.2g} %", f"8h noise {c.noise_pct:.2g} %",
              (f"variation {c.variation_pct:.2g} %" if c.variation_pct is not None
               else "variation not measured"),
              f"relevance {c.relevance_pct:.2g} %"]
     text = (f"{head}; a cell of {c.pieces} piece(s), {c.tau_over_t_r:.2g} t_r of delay (cells close at "
-            f"{c.fraction:g} t_r, never inside a piece; t_r {c.t_r_s * 1e12:.4g} ps): " + ", ".join(parts))
+            f"{c.fraction:g} t_r, never inside a piece; t_r {c.t_r_s * 1e12:.4g} ps): "
+            + ", ".join(x for x in parts if x))
     if c.extremes:
         text += ("; its pieces' extremes on the 8h profile (shown, not judged): "
                  + ", ".join(f"{z:.4g} Ω at {a:.4g}..{b:.4g} mm" for z, a, b in c.extremes))
@@ -3795,23 +3798,115 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
                         p.unmeasured = "an end cut's 8h solve failed at the grown window"
     t_grow = time.perf_counter()
 
+    # each cell's window state from here on (a split cell's parts keep their cell's)
+    cst: List[Optional[dict]] = [windows.get(c) for c in range(len(cells))]
+
+    def situation(c: int) -> tuple:
+        k = flat[cells[c][0]][0]
+        s = grown[k][0]
+        w = cst[c]["w"] if cst[c] is not None else grown[k][2].window
+        return s.layer_id, round(s.width_mm / NEAR_QUANTUM_MM), w, s.references
+
+    def by_situation(c: int) -> bool:
+        """A short cell that may take its situation's calibration instead of solving its pieces: every piece
+        profiled and measured, nothing blocking, and no copper cut by its window's edge (nothing held at
+        0 V, whose coupling only a solve at its own cut could judge)."""
+        members = cells[c]
+        return (len(members) <= CELL_REPS and all(values[i] is not None for i in members)
+                and not any(blocked(flat[i][0]) or flat[i][1].unmeasured for i in members)
+                and (cst[c] is None or cst[c]["failed"] is None)
+                and not any(x.role in (ROLE_NEIGHBOUR, ROLE_FLOATING)
+                            for i in members for x in flat[i][1].cut.clipped()))
+
+    # R: the representatives on the quick level (the pool, the cache's "quick" entries); short cells that
+    # may be calibrated by their situation wait
+    batch = _Batch(reps_settings, cache, runner)
+    pending = {c for c in range(len(cells)) if by_situation(c)}
+    batch.run([flat[i][1].cut for c in range(len(cells)) if c not in pending for i in reps[c]],
+              "accuracy target, representative cuts")
+
+    def bad(i: int) -> bool:
+        e = batch.get(flat[i][1].cut)
+        return e is None or not e.estimate_reliable
+
+    # S: a cell split around each representative without a reliable estimate: that piece alone stays not
+    # judged, the rest of the cell takes representatives of its own (owner decision 2026-12-16)
+    split_rounds = 0
+    while True:
+        runner.check()
+        n_cells, n_reps, n_cst, n_pending, todo = [], [], [], set(), []
+        for c, members in enumerate(cells):
+            if c in pending or len(members) <= 1 or not any(bad(i) for i in reps[c]):
+                if c in pending:
+                    n_pending.add(len(n_cells))
+                n_cells.append(members)
+                n_reps.append(reps[c])
+                n_cst.append(cst[c])
+                continue
+            runs, cur = [], []
+            for i in members:
+                if i in reps[c] and bad(i):
+                    if cur:
+                        runs.append(cur)
+                    runs.append([i])
+                    cur = []
+                else:
+                    cur.append(i)
+            if cur:
+                runs.append(cur)
+            for r in runs:
+                n_cells.append(r)
+                n_reps.append(reps_of(r))
+                n_cst.append(cst[c])
+                todo += [flat[i][1].cut for i in n_reps[-1]]
+        if len(n_cells) == len(cells):
+            break
+        split_rounds += 1
+        counts["cells_split"] = counts.get("cells_split", 0) + len(n_cells) - len(cells)
+        cells, reps, cst, pending = n_cells, n_reps, n_cst, n_pending
+        batch.run(todo, f"accuracy target, representative cuts after splitting, round {split_rounds}")
+
+    # T: the situations' calibration (layer, width, window, references): the quick / 8h ratios of every
+    # reliable representative solved in it
+    pool: Dict[tuple, List[Tuple[float, float, float, int]]] = {}
+    for c, members in enumerate(cells):
+        if c in pending or any(blocked(flat[i][0]) for i in members):
+            continue
+        for i in reps[c]:
+            e, mid = batch.get(flat[i][1].cut), coarse.get(flat[i][1].cut.key)
+            if e is None or mid is None or not e.estimate_reliable or e.z_line_ohm is None:
+                continue
+            pool.setdefault(situation(c), []).append((e.z_line_ohm / mid[0], e.delay_s_per_m / mid[1],
+                                                      float(e.estimate_pct), i))
+    by_sit: Dict[int, tuple] = {}
+    alone = []
+    for c in sorted(pending):
+        rows = pool.get(situation(c), [])
+        if len(rows) < CELL_REPS:                        # too few in its situation: its pieces are solved
+            alone += [flat[i][1].cut for i in reps[c]]
+            continue
+        rz, rd = [r[0] for r in rows], [r[1] for r in rows]
+        kz, kd = math.fsum(rz) / len(rz), math.fsum(rd) / len(rd)
+        spread = 100.0 * max((max(rz) - min(rz)) / kz, (max(rd) - min(rd)) / kd)
+        mid_z = _cell_values([tri(i) for i in cells[c]])[0]
+        template = min(rows, key=lambda r: abs(values[r[3]][0] - mid_z))[3]          # type: ignore[index]
+        by_sit[c] = (kz, kd, spread, max(r[2] for r in rows), template, len(rows))
+    if alone:
+        batch.run(alone, "accuracy target, representative cuts of short cells")
+    counts["cells_by_situation"] = len(by_sit)
+
     # every cell's averaging term ε·τ/t_r on the profile (a blocked cell's too: the bound covers them all)
     terms: List[float] = []
     for members in cells:
         trio = [tri(i) for i in members if values[i] is not None]
         terms.append(_eps_tau(trio, _cell_values(trio)[0]) / t_r_s if len(trio) > 1 else 0.0)
 
-    # R: the representatives on the quick level (one batch, the pool, the cache's "quick" entries)
-    batch = _Batch(reps_settings, cache, runner)
-    batch.run([flat[i][1].cut for c in range(len(cells)) for i in reps[c]],
-              "accuracy target, representative cuts")
-
     # D: one segment per cell
     segments: List[LineSegment] = []
     for c, members in enumerate(cells):
         k0 = flat[members[0]][0]
         s, w0, g, blocking = grown[k0]
-        st = windows.get(c)
+        st = cst[c]
         w = st["w"] if st is not None else g.window
         block = list(blocking)
         if g.failed is not None:
@@ -3828,7 +3923,8 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
         n = len(segments)
         start, end = pieces[0].start_mm, pieces[-1].end_mm
         where = f"segment {n} ({start:.6g}..{end:.6g} mm)"
-        rep_ix = reps[c]
+        sit = by_sit.get(c)
+        rep_ix = [] if sit is not None else reps[c]
         exts = {i: batch.get(flat[i][1].cut) for i in rep_ix}
         for i, e in exts.items():
             if e is None:
@@ -3857,7 +3953,36 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
         length = math.fsum(lengths)
         ext = None
         info = None
-        if good and len(good) == len(rep_ix):
+        if sit is not None:                  # calibrated by its situation (owner decision 2026-12-16, (a))
+            kz, kd, spread, rep_pct, tmpl, n_pool = sit
+            prof = [values[i] for i in members]
+            trio = [(n_mm, v[0], v[1]) for n_mm, v in zip(lengths, prof)]           # type: ignore[index]
+            z_prof, d_prof = _cell_values(trio)
+            z, d = z_prof * kz, d_prof * kd
+            var = (None if unmeasured else
+                   math.fsum((p.variation_pct or 0.0) * n_mm for p, n_mm in zip(pieces, lengths)) / length)
+            noise = COARSE_8H_NOISE_PCT
+            e_cell = rep_pct + spread + noise + (var or 0.0) + d_rel_pct
+            reliable = var is not None
+            term = terms[c]
+            ext_prof = [(v[0], p.start_mm, p.end_mm) for v, p in zip(prof, pieces)]   # type: ignore[index]
+            lo, hi = min(ext_prof), max(ext_prof)
+            info = CellInfo(
+                t_r_s=t_r_s, fraction=frac, beta_pct=100.0 * beta, pieces=len(members),
+                tau_over_t_r=d * length * 1e-3 / t_r_s,
+                eps_pct=100.0 * term * t_r_s / (d * length * 1e-3) if d > 0 and length > 0 else 0.0,
+                waveform_term_pct_of_swing=100.0 * term, z_profile_ohm=z_prof, delay_profile_s_per_m=d_prof,
+                ratio_z=kz, ratio_delay=kd, rep_pct=rep_pct, calibration_pct=spread, noise_pct=noise,
+                variation_pct=var, relevance_pct=d_rel_pct, reps=(),
+                extremes=((lo, hi) if lo != hi else (lo,)) if len(ext_prof) > 1 else (),
+                calibration=f"its situation's ({n_pool} representatives on this layer, width, window and "
+                            "references)")
+            base_e = batch.get(flat[tmpl][1].cut)
+            ext = replace(base_e, z_line_ohm=z, delay_s_per_m=d, eps_eff_line=(d * 299792458.0) ** 2,  # type: ignore
+                          estimate_pct=e_cell, estimate_reliable=reliable, target_error_pct=target,
+                          within_target=bool(reliable and e_cell <= target), kb=(), held=(),
+                          discretisation_error_pct=e_cell)
+        elif good and len(good) == len(rep_ix):
             med = sorted(good, key=lambda i: (exts[i].z_line_ohm, i))[len(good) // 2]   # type: ignore
             prof = [values[i] for i in members]
             small = len(members) <= CELL_REPS or any(v is None for v in prof)
@@ -3902,7 +4027,9 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
                 waveform_term_pct_of_swing=100.0 * term, z_profile_ohm=z_prof, delay_profile_s_per_m=d_prof,
                 ratio_z=kz, ratio_delay=kd, rep_pct=rep_pct, calibration_pct=spread, noise_pct=noise,
                 variation_pct=var, relevance_pct=d_rel_pct,
-                reps=tuple((flat[i][1].start_mm, flat[i][1].end_mm) for i in rep_ix), extremes=extremes)
+                reps=tuple((flat[i][1].start_mm, flat[i][1].end_mm) for i in rep_ix), extremes=extremes,
+                calibration=("each piece by its own quick solve" if small else
+                             "its lowest, median and highest pieces' quick solves"))
             base_e = exts[med]
             kbs: Dict[str, float] = {}
             for i in rep_ix:
@@ -3926,13 +4053,14 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
             width_mm=s.width_mm, uniform=len(pieces) == 1 and pieces[0].uniform,
             depth=max(p.depth for p in pieces), window_mm=w, default_window_mm=w0,
             window_reasons=tuple(() if st is None else st["reasons"]),
-            cut_keys=(pieces[0].cut_start.key, flat[rep_ix[len(rep_ix) // 2]][1].cut.key,
+            cut_keys=(pieces[0].cut_start.key,
+                      flat[(rep_ix or members)[len(rep_ix or members) // 2]][1].cut.key,
                       pieces[-1].cut_end.key),
             extraction=ext, variation_pct=None, next_neighbour=nxt[0], next_kb=nxt[1],
             blocking=tuple(dict.fromkeys(block)), variation_unmeasured=unmeasured,
-            cut=None if ext is None else next((flat[i][1].cut for i in rep_ix
-                                               if exts[i] is not None and exts[i].cut_key == ext.cut_key),
-                                              flat[rep_ix[0]][1].cut),
+            cut=None if ext is None else (flat[sit[4]][1].cut if sit is not None else next(
+                (flat[i][1].cut for i in rep_ix if exts[i] is not None and exts[i].cut_key == ext.cut_key),
+                flat[rep_ix[0]][1].cut)),
             window_capped=capped, members=sum(p.members for p in pieces),
             spans_sections=tuple(grown[kk][0].index for kk in sections) if len(sections) > 1 else (),
             beyond_probed=probed, cell=info))
