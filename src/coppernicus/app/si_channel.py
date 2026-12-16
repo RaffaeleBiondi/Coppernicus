@@ -18,11 +18,11 @@ ranges, and the assumptions and warnings. What the channel's entry does not carr
 the extraction mode, the run's assumptions and warnings) is read from the run's own summary document, the
 file it wrote (:meth:`SiChannelPage.run_document`). Nothing is recomputed: the app's numbers are the CLI's.
 
-**The map** (:class:`~coppernicus.app.si_map.ChannelMap`, made when first needed) highlights the channel's
-sections and the one selected; with "Pick driver" a click on a pad of the channel's nets picks the driver
-(a pad of another net is refused, as "Pick on board" does): the setup panel's ``set_driver(pin)`` takes it
-when the panel has one, and :attr:`SiChannelPage.driver_picked` says it. A stale result's copper path is not
-drawn (it may be another board's): the map says the result is stale instead.
+**The map** (:class:`~coppernicus.app.si_map.ChannelMap`, made when the page first shows a board or a
+result) highlights the channel's sections and the one selected; with "Pick driver" a click on a pad of the
+channel's nets picks the driver (a pad of another net is refused, as "Pick on board" does): the setup
+panel's ``set_driver(pin)`` takes it when the panel has one, and :attr:`SiChannelPage.driver_picked` says
+it. A stale result's copper path is not drawn (it may be another board's): the map says it is stale.
 """
 
 from __future__ import annotations
@@ -396,6 +396,11 @@ class SiChannelPage(QWidget):
         theme.signals.changed.connect(lambda *_: self._redraw())   # the plots follow the theme
         QTimer.singleShot(0, self, self.place_level_choice)   # the SI setup's foot is made after this page
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self.map is None and self._win.board is not None:
+            self.show_channel(self._current())       # the map, now that the page shows
+
     # ------------------------------------------------------------------ the level, in the setup's foot
     def place_level_choice(self) -> bool:
         """Put the level choice in the SI setup's foot, above its verbs (once the window has made it)."""
@@ -730,8 +735,8 @@ class SiChannelPage(QWidget):
     def _show_map(self, r) -> None:
         """The board, the channel's sections (none for a stale result) and the selected one."""
         board = self._win.board
-        if board is None:
-            self.map_slot.hide()
+        if board is None or (self.map is None and r is None and not self.isVisible()):
+            self.map_slot.hide()                     # no VTK view until the page shows or has a result
             return
         view = self._make_map()
         self.map_slot.show()

@@ -399,3 +399,67 @@ def test_stale_map_after_another_board_and_export(tmp_path):
         assert not page.map_stale.isHidden()
         assert page.verdict.badge.property("stale") == "true"
     ''')
+
+
+def test_page_after_a_solve():
+    """After Solve SI the page shows the solve's own extraction (the driver's edge time; no material ranges,
+    no CSV of its own): its run document is the solve's summary, and Export copies that summary and the Z0
+    PNG. Before any result and with the page never shown, no map view is made."""
+    run_in_window(WAIT + f'''
+        from coppernicus import signal_integrity as SI
+        window.open_project({RELAXED!r})
+        app.processEvents()
+        assert page.map is None                          # no VTK view for a page never shown, no result
+        window.si.set_level("super_quick")
+        window.si.solve(None)
+        wait_idle()
+        r = window.si.result("CLK")
+        assert r.solve_doc is not None and r.extract_doc is r.solve_doc["extraction"]
+        doc = r.extract_doc
+        keys = [(leg["index"], s["index"]) for leg in doc["legs"] for s in leg["segments"]]
+        assert page.section_keys() == keys and keys
+        run_doc = page.run_document()
+        assert run_doc and run_doc["summary_file"].endswith("_si_solve.json")
+        assert not page.disclaimer.isHidden() and page.disclaimer.text() == SI.SUPER_QUICK_DISCLAIMER
+        assert page.verdict.badge.text() == "not judged"
+        assert "Material ranges:" not in page.details.toPlainText()
+        assert page.assumptions_button.text() == f"Assumptions ({{len(run_doc['assumptions'])}})"
+        assert set(page.map.highlighted) == set(keys)
+        import tempfile
+        from pathlib import Path
+        names = sorted(p.name for p in page.export_files(Path(tempfile.mkdtemp())))
+        assert any(n.endswith("_si_solve.json") for n in names), names
+        assert any(n.endswith("_si_z0.png") for n in names) and not any(n.endswith(".csv") for n in names)
+    ''')
+
+
+def test_clip_walk_follows_arcs_and_joins_sections():
+    """The map's geometry (no Qt): a quarter-circle arc step clipped to its first half ends at its mid
+    point and is a quarter of the circumference long; two sections that meet on the board meet in the
+    clipped polylines too; vias (no length) are skipped."""
+    import math
+
+    import numpy as np
+
+    from coppernicus.app.si_map import clip_walk, section_polylines
+    r = 2.0
+    quarter = math.pi * r / 2
+    mid = (r * math.cos(math.pi / 4), r * math.sin(math.pi / 4))
+    walk = [{"kind": "track", "start_xy_mm": [-3.0, 0.0], "end_xy_mm": [r, 0.0], "from_mm": 0.0,
+             "to_mm": 3.0 + r},
+            {"kind": "via", "start_xy_mm": [r, 0.0], "end_xy_mm": [r, 0.0], "from_mm": 3.0 + r,
+             "to_mm": 3.0 + r},
+            {"kind": "arc", "start_xy_mm": [r, 0.0], "mid_xy_mm": list(mid), "end_xy_mm": [0.0, r],
+             "from_mm": 3.0 + r, "to_mm": 3.0 + r + quarter}]
+    a = 3.0 + r
+    half = clip_walk(walk, a, a + quarter / 2)
+    assert np.allclose(half[-1], mid, atol=1e-9)
+    length = float(np.sum(np.hypot(*np.diff(half, axis=0).T)))
+    assert abs(length - quarter / 2) < 0.01 * quarter
+    assert np.allclose(np.hypot(half[:, 0], half[:, 1]), r)       # on the circle, not the chord
+    legs = [{"index": 0, "segments": [{"index": 0, "start_mm": 1.0, "end_mm": a + 0.5},
+                                      {"index": 1, "start_mm": a + 0.5, "end_mm": a + quarter}]}]
+    lines = section_polylines({0: walk}, legs)
+    assert set(lines) == {(0, 0), (0, 1)}
+    assert np.allclose(lines[(0, 0)][0], [-2.0, 0.0]) and np.allclose(lines[(0, 0)][-1], lines[(0, 1)][0])
+    assert np.allclose(lines[(0, 1)][-1], [0.0, r])
