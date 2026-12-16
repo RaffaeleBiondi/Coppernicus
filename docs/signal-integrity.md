@@ -33,8 +33,9 @@ Contents: [what 0.6.0 does and does not](#what-060-does-and-does-not) ·
   solder mask included). Pads, vias, via stubs, branches and slots get closed-form models.
   Adjacent sections that differ only in copper too far away to matter, or whose Z0 and delay agree
   within a tolerance, are extracted once, each with its bound added to the estimate. An opt-in
-  quick level solves on two coarse meshes only, with a pessimistic estimate per section, and an
-  opt-in super quick level, coarser still, gives indicative values with no verdict.
+  quick level solves on two coarse meshes only, with a pessimistic estimate per section, an
+  opt-in super quick level, coarser still, gives indicative values with no verdict, and an opt-in
+  accuracy target (5 %, 0.6.2) cuts the line into rise-time cells, each with a stated error.
 - Estimates the effect of every material value the board does not give (a cited default): the
   extraction is repeated at both ends of its typical range (D6).
 - Solves the transient with a simplified driver and receiver, or IBIS models (I-V and V-T tables,
@@ -200,6 +201,11 @@ reference near a limit. See [the quick level](#the-quick-level).
 for a first look at a large board in minutes. Indicative values only, no verdict: every item is not
 judged and the exit code is never 1. See [the super quick level](#the-super-quick-level).
 
+`--target 5` (`si extract`, `si solve`, `si sweep`, `si export`; the MCP tools' `target_pct`; the
+project's `si.options.target_pct`; not with `--quick` or `--super-quick`): the accuracy target, opt-in,
+for one line of a dense board in minutes with verdicts. The line is cut into cells of at most a
+tenth of the edge's rise time, each with a stated error. See [the accuracy target](#the-accuracy-target).
+
 ## Project keys
 
 SI lives under `si:` in the project file (`*.coppernicus.yml`), next to the PI keys; a file without
@@ -351,6 +357,7 @@ verified against ITU-T O.150 §5.1 and §5.3; PRBS7 has no O.150 clause and stay
 | `max_window_factor` | 4 | The coupling window's cap, as a multiple of the starting window, at least 1 ([below](#the-coupling-window-and-its-cap)). |
 | `merge_tolerance_pct` | 0.1 | The section merge's tolerance on Z0 and on the delay per unit length, at least 0 (1/5 of the 0.5 % target; [below](#the-relevance-distance-and-the-section-merge)). A tolerance at or below the d_rel threshold plus the 2h noise allowance merges nothing; above 0.5 a warning. |
 | `quick_error_pct` | 5 | The quick level's own target, above 0 and at most 10 (half the usual ±10 % controlled-impedance fabrication tolerance); used only by `--quick` runs, a judgement only ([below](#the-quick-level)). |
+| `target_pct` | none | The accuracy target, 5 only (0.6.2): every run that asks no level runs at it ([below](#the-accuracy-target)). A run asking `--quick` or `--super-quick` runs that level. |
 | `copper_temp_c` | the project's `settings.copper_temp_c` | The copper temperature for its resistivity. |
 | `timestep_factor` | 1 | Multiplies the start step; at most 1 (you can only tighten it). |
 
@@ -636,6 +643,81 @@ section's estimate covered the full level's value: no miss on the 142 super quic
 level and 114 s for the quick level (one worker); the dense board alone, 13 s against 31 s and
 264 s.
 
+### The accuracy target
+
+`--target 5` (or `si.options.target_pct: 5`) is opt-in and cannot be combined with `--quick` or
+`--super-quick` (owner decisions 2026-12-16, 0.6.2). It is for judging one line of a dense board in
+minutes. 5 is the only target for now: the 2 and 1 % targets need a finer profile and full-accuracy
+representatives, which are not built. `quick_error_pct`, `merge_tolerance_pct` and
+`max_window_factor` stay expert overrides of the other levels.
+
+**The edge.** The cells follow the channel's edge t_r (0-100 %): the shortest of the driver's IBIS
+[Ramp] over its corners, a simple driver's `edge_10_90_s` / 0.8, and the stimulus' ramp, as `si solve`
+takes it. A channel with no edge time (a driver without a model, an edge that cannot be read) is never
+given a default one: it runs the quick level instead, its sections judged against 5 %, and its
+document says so (a warning, an assumption and `target.fallback`).
+
+**The cells.** Each piece of the line (the walk's sections, split while they vary along their length)
+gets an 8h profile: the 8h solves of its start, middle and end cuts, averaged per length (Simpson on
+L and C) where the piece is not uniform, and split while it varies by more than 1 % (up to the
+pieces' minimum length). Neighbouring pieces on the same layer, width, window and references are
+joined into a cell until the cell's delay would pass t_r / 10, or earlier when its averaging bound
+would pass β = 0.125 % of the swing (an eighth of the 1 % waveform budget). The bound of a cell of
+delay τ whose pieces' Z0 vary by ln(z_i / Z̄) is ε·τ/t_r, with ε·τ = Σ |ln(z_i / Z̄)| τ_i. A cell
+never splits a piece, so a long uniform piece is one cell however long.
+
+**The cell's value.** A cell of up to 3 pieces solves each piece's middle cut at the quick level
+(4h and 2h) and calibrates each piece's 8h profile by its own quick/8h ratio; a longer cell solves
+the middle cuts of its lowest, median and highest 8h Z0 pieces and calibrates the whole profile by
+their mean ratio. The cell's Z0 and delay are its pieces' L and C summed, so the transient sees one
+line per cell.
+
+**The stated error** of each cell's Z0 and delay is the sum of: its representatives' own quick
+estimate (the largest of them), the spread of their calibration ratios (longer cells), the 8h noise
+(1 %, longer cells), the pieces' length-weighted variation, and the relevance bound (d_rel at 0.1 %).
+It is in each section's `estimate_pct` and `cell.error_parts`, and the text names each part. A cell
+is within the target when its stated error is at most 5 %.
+
+**Z0 limits.** A Z0 limit judges each cell's average ± its stated error, as any section's band. The
+cell's pieces' lowest and highest 8h Z0 (with their place) are shown in its error text and in
+`cell.extremes_not_judged`, never judged: a short excursion inside a cell is averaged by an edge of
+that rise time.
+
+**The waveform term.** Averaging a cell changes the waveform by at most about the cell's ε·τ/t_r.
+The channel's waveform term 2·B, with B the sum of the two largest ε·τ/t_r over its cells, is in
+`target.waveform_bound_pct_of_swing`; `si solve` accepts its time step against the waveform budget
+less this term (at least half the budget) and gives both in each corner's accuracy
+(`segmentation_err_pct_of_swing`, `waveform_budget_pct_of_swing`, `within_budget`).
+
+**The window** grows per cell, at the cell's own cuts: spec A9's reasons (copper cut by the window's
+edge within d_rel) at every piece's cuts and the side-wall test at the representatives' cuts at w and
+2w, up to `max_window_factor`; probes only where d_rel is unknown or the window is narrower than the
+layer's default. The line is walked once, at the default window; no far hold. The full, quick and
+super quick levels keep their whole-path walks at 2 × and 4 × (their results are unchanged).
+
+**Cache.** The profile's solves are the `8h` kind and the representatives' the `quick` kind, shared
+with the other levels; the target is in no cache key and changing it solves nothing again.
+
+Every document gives the mode and the rule (`extraction_mode`: `mode` `target`, `target_pct`,
+`cell_rule`, `text`), each channel its `target` entry (`t_r_s`, `t_r_source`, `cells_count`,
+`pieces_count`, `waveform_bound_pct_of_swing`, `fallback`), and each section its `cell` (pieces,
+delay over t_r, the profile, the calibration ratios, the error parts, the representatives).
+
+On the synthetic evidence (the 23 boards of the quick level, each at t_r = 0.3, 1 and 3 ns, compared
+with the full level's sections over each cell), no cell's stated error fell below its measured error:
+228 cells, measured at most 2.8 %, stated over measured 5.5 (median) and 1.5 (smallest); 177 of them
+within 5 %, the others short cells whose pieces vary along their length. The waveform term covered
+the difference between the pieces' profile and the cells' on all 60 multi-cell cases (lossless lines,
+a trapezoid edge through 20 and 50 Ω into an open end): at most 0.13 % of the swing, 2·B at least 2.4
+times that. The 23 boards took 96 s cold at t_r = 1 ns (one worker, every
+cache empty; measured on another day than the other levels' figures above), the dense board alone 14 s.
+
+`si solve` at every level extracts each leg once (the build reuses the service's extractions), and
+the loss estimate's full-accuracy cuts are the sections' own, solved through the cache and the
+worker pool: its numbers are the same as before. A cell's loss is estimated on its own cut with its
+own extraction, as a quick section's: nothing is solved for it, the conductor loss above DC is not
+estimated there, and the unmodelled-loss warning is therefore always given.
+
 ### The coupling window and its cap
 
 Each section starts at its layer's default window (30 × the nearest dielectric height, or
@@ -809,6 +891,9 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   beyond the final window.
 - **The super quick level gives no verdict.** Its windows are fixed and its material ranges are not
   estimated: use it only for a first look ([above](#the-super-quick-level)).
+- **The accuracy target needs an edge.** Without one the channel runs the quick level and says so.
+  A cell's Z0 is its average: a short excursion inside it is shown, not judged
+  ([above](#the-accuracy-target)). Only 5 % is built.
 - **Closed-form discontinuities have validity ranges.** A pad whose radius is under 3 × its
   height above the reference, for example, is outside the range of its capacitance formula: the
   result carries a warning with the formula's known error at that ratio.
@@ -827,6 +912,9 @@ level about 26 minutes (under 7 GiB), and the full level more than 1 h 50 min an
 third of the way through its cut extractions (expect a few hours there; up to about 10 GiB). A warm
 cache makes a second run much shorter. Start with `--super-quick` for a first look, use `--quick`
 to judge, and the full level near a limit.
+
+With `--target 5` (0.6.2), a ~9 cm line on a dense board: about 17 min cold (2 workers, under 8 GiB),
+25 s warm.
 
 ## Validation
 

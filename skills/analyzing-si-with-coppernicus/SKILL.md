@@ -93,6 +93,12 @@ entry), 2 an error; precedence 2, 1, 3, 0. See [Signal integrity](../../docs/sig
 - **Super quick level** (`super_quick: true`, opt-in, not with `quick`): indicative values only,
   no verdict (every item `not_judged`). Never base a decision on it; say it is a super quick result
   and pass on its `disclaimer`.
+- **Accuracy target** (`target_pct: 5` on `si_extract`, `si_solve`, `si_sweep`, `si_export_spice`, or the
+  project's `si.options.target_pct`; opt-in, not with `quick` or `super_quick`): the line is cut into
+  cells of at most a tenth of the edge's rise time, each with a stated error; a Z0 limit judges each
+  cell's average +- its error, its pieces' extremes are shown, not judged. Minutes on a dense line. A
+  channel with no edge time (no IBIS ramp, simple driver edge or stimulus rise) runs the quick level
+  and says so (`target.fallback`): never invent an edge to avoid it.
 
 | Rationalization | Reality |
 |---|---|
@@ -117,7 +123,7 @@ entry), 2 an error; precedence 2, 1, 3, 0. See [Signal integrity](../../docs/sig
    settling, delay pad to pad, threshold crossings.
 4. **Verdict:** each judged item with its source; `not_judged` entries with their reasons; ranked
    values apart, not judged.
-5. **Accuracy and warnings:** the extraction mode (full, quick or super quick), the time step error, the
+5. **Accuracy and warnings:** the extraction mode (full, quick, super quick or target), the time step error, the
    unmodelled-loss estimate, the coupling-window cap, the far hold, reference changes, plane splits
    and slot crossings, closed-form models outside their range.
 6. **Paths** of the report, PNGs and netlist, for the user.
