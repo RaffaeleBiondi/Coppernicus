@@ -114,7 +114,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from coppernicus.engine.board import Board
 from coppernicus.engine.si.channel import (
@@ -219,6 +219,17 @@ EDGE_10_90_OF_RAMP = 0.8
 _PIECE_SUFFIX = re.compile(r" \(piece \d+\)$")
 
 EndFactory = Callable[[str, str], Subcircuit]
+
+
+def extraction_key(graph: NetGraph, path: NetPath, settings: Optional[ExtractorSettings], window_mm,
+                   t_r_s: Optional[float], waveform_error_pct_of_swing: float) -> tuple:
+    """The key under which :func:`channel_inputs`' ``extractions`` holds a path's extraction: the net, the
+    path itself (its nodes' and steps' values) and every input of :func:`extract_channel` that changes its
+    result (the settings, the window, the edge and the budget). A caller that extracted the same path with
+    the same inputs (the service's first pass) gives it here, so the build does not extract it again."""
+    return (graph.net, path, tuple(graph.nodes[n] for n in path.nodes),
+            ExtractorSettings() if settings is None else settings, window_mm,
+            None if t_r_s is None else float(t_r_s), float(waveform_error_pct_of_swing))
 
 ASSUMPTIONS = (
     "Lines: each line segment is a lossless TLine (Branin's method of characteristics) of its extracted "
@@ -506,8 +517,10 @@ def _item(name: str) -> str:
 class _Walker:
     def __init__(self, snap, channel, stackup: SiStackup, proposal: ChannelProposal, refs, flat_refs,
                  terminals: Dict[str, str], receivers: Sequence[str], series: Sequence[PartInputs],
-                 settings, cache, window_mm, workers, f_max_hz, t_r_s, target_pct, cancelled: Cancel = None):
+                 settings, cache, window_mm, workers, f_max_hz, t_r_s, target_pct, cancelled: Cancel = None,
+                 extractions: Optional[Mapping[tuple, ChannelExtraction]] = None):
         self.snap, self.channel, self.stackup, self.proposal = snap, channel, stackup, proposal
+        self.extractions = extractions or {}  # already extracted paths (extraction_key): not extracted again
         self.cancelled = cancelled            # asked before each net, path and section, and in extractions
         self.t_r_s, self.target_pct = t_r_s, target_pct
         self.refs, self.flat_refs = refs, flat_refs
@@ -603,10 +616,13 @@ class _Walker:
         index = len(self.paths)
         for s in path.steps:
             built[s.edge.id] = index
-        ex = extract_channel(self.snap, g, path, self.refs, self.stackup, window_mm=self.window_mm,
-                             settings=self.settings, cache=self.cache, workers=self.workers,
-                             t_r_s=self.t_r_s, waveform_error_pct_of_swing=self.target_pct,
-                             cancelled=self.cancelled)
+        ex = self.extractions.get(extraction_key(g, path, self.settings, self.window_mm, self.t_r_s,
+                                                 self.target_pct))
+        if ex is None:
+            ex = extract_channel(self.snap, g, path, self.refs, self.stackup, window_mm=self.window_mm,
+                                 settings=self.settings, cache=self.cache, workers=self.workers,
+                                 t_r_s=self.t_r_s, waveform_error_pct_of_swing=self.target_pct,
+                                 cancelled=self.cancelled)
         disc = channel_discontinuities(self.snap, g, ex.sections, self.stackup, f_max_hz=self.f_max)
         self.redundant.setdefault(net, set()).update(
             _item(it) for i in ex.issues if i.kind == REDUNDANT_COPPER for it in getattr(i, "items", ()))
@@ -745,7 +761,8 @@ def channel_inputs(board, channel, stackup: SiStackup, *, proposal: Optional[Cha
                    observe: Optional[Sequence[str]] = None, settings: Optional[ExtractorSettings] = None,
                    cache: Optional[ExtractionCache] = None, window_mm: Optional[float] = None,
                    workers: int = 1, f_max_hz: Optional[float] = None, t_r_s: Optional[float] = None,
-                   waveform_error_pct_of_swing: float = 1.0, cancelled: Cancel = None) -> ChannelInputs:
+                   waveform_error_pct_of_swing: float = 1.0, cancelled: Cancel = None,
+                   extractions: Optional[Mapping[tuple, ChannelExtraction]] = None) -> ChannelInputs:
     """The inputs of :func:`build_channel` for the confirmed channel ``channel`` (a
     ``coppernicus.project.SiChannel``) on ``board``: its configuration checked (D7: anything unconfirmed,
     a part without a value, a series C, a shunt to a net that is not a confirmed reference without
@@ -760,7 +777,9 @@ def channel_inputs(board, channel, stackup: SiStackup, *, proposal: Optional[Cha
     an unusable ``t_r_s`` or budget. ``cancelled()`` (optional, the extraction's cooperative cancel) is
     asked before each net and path of the walk, before each section's cross-section and inside each
     path's extraction (:func:`~coppernicus.engine.si.extract.extract_channel`): True raises the engine's
-    ``Cancelled``, never an issue."""
+    ``Cancelled``, never an issue. ``extractions`` (optional): paths already extracted with these very inputs,
+    by :func:`extraction_key` (the service's own pass, 0.6.x Task 3.2): such a path is taken as it is (the
+    same object, so the same numbers), any other path is extracted here."""
     if t_r_s is not None and not (isinstance(t_r_s, (int, float)) and math.isfinite(t_r_s) and t_r_s > 0):
         raise BuildError(f"t_r_s must be a positive time in seconds, not {t_r_s!r}")
     target = waveform_error_pct_of_swing
@@ -888,7 +907,7 @@ def channel_inputs(board, channel, stackup: SiStackup, *, proposal: Optional[Cha
 
     check_cancelled(cancelled, "SI channel inputs")
     walker = _Walker(snap, channel, stackup, proposal, refs, flat, terminals, receivers, series, settings,
-                     cache, window_mm, workers, f_max_hz, t_r_s, float(target), cancelled)
+                     cache, window_mm, workers, f_max_hz, t_r_s, float(target), cancelled, extractions)
     walker.walk(driver)
     issues.extend(walker.issues)
     warnings.extend(walker.warnings)

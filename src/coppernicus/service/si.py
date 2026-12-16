@@ -1217,13 +1217,15 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
              workers: int, estimate: Dict[str, Any], progress: Progress, cancelled: Cancel, *,
              t_r_s: Optional[float] = None, waveform_error_pct_of_swing: float = 1.0,
              cutters: Optional[Dict[int, PathCutter]] = None,
-             raw: Optional[List[Any]] = None, held: Optional[SiHeld] = None) -> SiChannelResult:
+             raw: Optional[List[Any]] = None, held: Optional[SiHeld] = None,
+             by_path: Optional[Dict[tuple, Any]] = None) -> SiChannelResult:
     """The channel's extraction, leg by leg. ``cutters``: the estimate's PathCutter per leg index
     (:func:`extraction_estimate`), each taken out as its leg is extracted (its memory freed with the leg's);
     a leg without one walks its own. ``cancelled()`` is asked between legs and, by the engine,
     inside each leg's extraction (the engine's Cancelled). ``raw`` (Task 3.6, for the material ranges):
     receives each leg's engine extraction, in order. ``held`` (0.6.x Task 2.1): receives each leg's solved
-    cuts and walk (:class:`SiHeld`)."""
+    cuts and walk (:class:`SiHeld`). ``by_path`` (0.6.x Task 3.2): receives each leg's engine extraction by
+    ``engine.si.build.extraction_key``, for the build to take instead of extracting the leg again."""
     legs: List[SiLeg] = []
     assumptions: List[str] = []
     warnings = list(plan.warnings)
@@ -1250,6 +1252,10 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
                               progress=batches)
         if raw is not None:
             raw.append(ext)
+        if by_path is not None:
+            from coppernicus.engine.si.build import extraction_key
+            by_path[extraction_key(leg.graph, leg.path, settings, window_mm, t_r_s,
+                                   waveform_error_pct_of_swing)] = ext
         _hold_leg(held, plan.name, leg, ext)
         t0 = time.perf_counter()
         disc = channel_discontinuities(board, leg.graph, ext.sections, stackup)
@@ -1818,12 +1824,23 @@ def _thresholds_of(ch: SiChannel) -> Tuple[Dict[str, Any], List[str]]:
 
 
 def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: ExtractorSettings,
-          pct: float) -> Tuple[Dict[str, Any], List[str], List[str]]:
+          pct: float, cache=None, workers: int = 1) -> Tuple[Dict[str, Any], List[str], List[str]]:
     """Task 2.8's estimate of the loss the transient leaves out, over the channel's line segments:
     (its document, assumptions, warnings). A segment whose estimate cannot be made is listed with the
-    reason (not_estimated) and the channel warns (conservative: never quiet)."""
+    reason (not_estimated) and the channel warns (conservative: never quiet). Each segment's estimate is
+    made on its section's cross-section with the segment's own extraction; where that extraction is another
+    section's cut (a merged segment), the section's cut extracted at full accuracy stands in, as before
+    0.6.x Task 3.2, but all of them in one batch through the extraction cache and its pool (``cache``,
+    ``workers``: cached and in parallel, never one uncached solve after another), read with the matrices'
+    own estimate (the numbers the in-place re-extraction gave). A cell of the accuracy target (its
+    ``cell``) takes the full-accuracy extraction of its own cut (its median representative's), cached and
+    pooled the same way."""
     from coppernicus.engine.si import loss as LS
+    from coppernicus.engine.si.extract import cut_cross_section, extract_cuts, full_level_settings
+    from coppernicus.engine.si.xsection import ROLE_SIGNAL
+    full = full_level_settings(settings)
     estimates, lengths, skipped = [], [], []
+    rows, wanted = [], {}
     for P in inputs.paths:
         for seg in P.extraction.segments:
             length = float(seg.end_mm - seg.start_mm)
@@ -1832,19 +1849,34 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
             if xs is None or seg.extraction is None or seg.extraction.z_line_ohm is None:
                 skipped.append(f"{where}: no cross-section or no extracted line constants (no reference)")
                 continue
-            try:
-                try:
-                    est = LS.loss_estimate(xs, stackup, t_r_s=t_r_s, temp_c=temp_c, extraction=seg.extraction)
-                except ValueError as e:
-                    if "not the section's" not in str(e):
-                        raise
-                    est = LS.loss_estimate(xs, stackup, t_r_s=t_r_s, temp_c=temp_c,
-                                           control=settings.control)  # the cut is another section's
-            except (ValueError, RuntimeError, EngineError) as e:
-                skipped.append(f"{where}: {e}")
-                continue
-            estimates.append(est)
-            lengths.append(length)
+            own = None
+            if getattr(seg, "cell", None) is not None and seg.cut is not None:
+                own = seg.cut                               # a cell: its own cut at full accuracy
+            elif tuple(seg.extraction.names) != tuple(c.name for c in xs.conductors if c.role == ROLE_SIGNAL):
+                own = P.extraction.sections.sections[seg.section].cut      # another section's cut
+            if own is not None:
+                wanted[own.key] = own
+            rows.append((seg, xs, own, length, where))
+    batch = (extract_cuts(list(wanted.values()), full, cache=cache, workers=workers,
+                          stage="loss estimate, full-accuracy cuts") if wanted else None)
+    for seg, xs, own, length, where in rows:
+        try:
+            if own is None:
+                est = LS.loss_estimate(xs, stackup, t_r_s=t_r_s, temp_c=temp_c, extraction=seg.extraction)
+            else:
+                e = batch.extractions.get(own.key)                          # type: ignore[union-attr]
+                if e is None:
+                    raise ValueError(batch.failed.get(own.key, "not extracted"))  # type: ignore[union-attr]
+                if e.matrix_estimate_pct is not None:     # the matrices' estimate, as a re-extraction gave
+                    e = dataclasses.replace(e, estimate_pct=float(e.matrix_estimate_pct),
+                                            estimate_reliable=bool(e.matrix_estimate_reliable))
+                section = xs if getattr(seg, "cell", None) is None else cut_cross_section(own, full).section
+                est = LS.loss_estimate(section, stackup, t_r_s=t_r_s, temp_c=temp_c, extraction=e)
+        except (ValueError, RuntimeError, EngineError) as e:
+            skipped.append(f"{where}: {e}")
+            continue
+        estimates.append(est)
+        lengths.append(length)
     warnings = [f"loss not estimated on {s}: the unmodelled loss is not known there" for s in skipped]
     if not estimates:
         return ({"estimated": False, "not_estimated_segments": skipped, "warn": True},
@@ -1955,15 +1987,16 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
         if said is not None:                   # before the extraction runs (review S M2)
             said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
                              "text": f"{plan.name}: extraction {est['text']}"})
+        by_path: Dict[tuple, Any] = {}       # the legs' extractions: the build takes them (no second pass)
         extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
                               cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters, raw=raw,
-                              held=hooks.held)
+                              held=hooks.held, by_path=by_path)
         check_cancel(cancelled, what)
         if progress is not None:
             progress(f"{plan.name}: building the circuit")
         inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
                                   workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct,
-                                  cancelled=cancelled)
+                                  cancelled=cancelled, extractions=by_path)
         check_cancel(cancelled, what)
         if inputs.blocked:
             raise ChannelBlocked(E.SI_CHANNEL_BLOCKED,
@@ -1972,7 +2005,8 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
     if reused is not None:
         loss, loss_notes, loss_warn = reused[3:6]
     else:
-        loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct)
+        loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct, cache,
+                                                est["workers"])
     extracted = reused or (est, extraction, inputs, loss, loss_notes, loss_warn)
     if edit_inputs is not None:
         inputs = edit_inputs(inputs)
@@ -2819,6 +2853,7 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
     what = f"SI solve of {plan.name}"
     check_cancel(cancelled, what)
     reused = reuse.extracted if reuse is not None and reuse.t_r_s == t_r else None    # Task 3.6
+    by_path: Dict[tuple, Any] = {}           # the legs' extractions: the build takes them (no second pass)
     if reused is not None:
         est, extraction, inputs = dict(reused[0], cuts_to_solve=0, time_s=0.0, reused=True), *reused[1:3]
     else:
@@ -2830,14 +2865,14 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
                              "text": f"{plan.name}: extraction {est['text']}"})
         extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
                               cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters, raw=raw,
-                              held=hooks.held)
+                              held=hooks.held, by_path=by_path)
     check_cancel(cancelled, what)
     if progress is not None:
         progress(f"{plan.name}: building the circuit (corners {', '.join(corners)})")
     if reused is None:
         inputs = B.channel_inputs(board, ch, stackup, settings=settings, cache=cache, window_mm=window_mm,
                                   workers=est["workers"], t_r_s=t_r, waveform_error_pct_of_swing=pct,
-                                  cancelled=cancelled)
+                                  cancelled=cancelled, extractions=by_path)
         check_cancel(cancelled, what)
         if inputs.blocked:
             raise ChannelBlocked(E.SI_CHANNEL_BLOCKED,
@@ -2846,7 +2881,8 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
     if reused is not None:
         loss, loss_notes, loss_warn = reused[3:6]
     else:
-        loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct)
+        loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct, cache,
+                                                est["workers"])
     extracted = reused or (est, extraction, inputs, loss, loss_notes, loss_warn)
     if edit_inputs is not None:
         inputs = edit_inputs(inputs)

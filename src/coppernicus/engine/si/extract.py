@@ -546,6 +546,12 @@ def _f(x: float) -> float:
     return float(f"{x:.12g}")
 
 
+def full_level_settings(settings: ExtractorSettings) -> ExtractorSettings:
+    """``settings`` at the full level (error control, skin factor): the same etch, mesh, control and options,
+    no quick or super quick flag (cache entries of kind "extraction", shared with every full run)."""
+    return replace(settings, quick=False, super_quick=False)
+
+
 # ---- the cut as a cross-section -------------------------------------------------------------------------
 
 
