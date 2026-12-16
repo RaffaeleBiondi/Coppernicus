@@ -32,7 +32,7 @@ import dataclasses
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import yaml
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -213,6 +213,18 @@ def _list_values(text: str, unit: Unit) -> List[float]:
     return out
 
 
+# The widgets each tab's build makes (the tests and the window reach them by these names).
+TAB_FIELDS = {
+    "Channel": ("part_values", "part_keys", "part_from", "part_ticks", "rail_values", "ref_ticks",
+                "receiver_ticks", "issue_labels"),
+    "Models": ("end_kind", "simple_fields", "ibis_file", "ibis_component", "ibis_buffer", "corner_ticks",
+               "threshold_source", "threshold_preset", "threshold_values", "library_notes", "import_buttons"),
+    "Stimulus": ("stimulus_fields",),
+    "Sweep": ("sweep_corners", "sweep_series"),
+    "Limits": ("limit_fields", "option_fields"),
+}
+
+
 def _clear(layout) -> None:
     while layout.count():
         item = layout.takeAt(0)
@@ -222,6 +234,18 @@ def _clear(layout) -> None:
             w.deleteLater()
         elif item.layout() is not None:
             _clear(item.layout())
+
+
+def _show(edit: UnitEdit, value: Optional[float]) -> None:
+    """Show the held ``value`` in ``edit`` (its text changes only when it differs)."""
+    text = "" if value is None else edit.unit.exact(value)
+    if edit.text() != text:
+        edit.set_value(value)
+
+
+def _set_text(edit: QLineEdit, text: str) -> None:
+    if edit.text() != text:
+        edit.setText(text)
 
 
 def _combo(items: Sequence[Tuple[str, Any]], current: Any = None) -> QComboBox:
@@ -273,6 +297,9 @@ class SiSetupPanel(QWidget):
         self._typed: Dict[Tuple[str, ...], str] = {}      # text of a group not complete yet
         # (channel, pin) -> the IBIS file and component chosen, before a buffer makes them held
         self._ibis_choice: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._part_key_choice: Dict[Tuple[str, str], Optional[str]] = {}   # (channel, ref) -> value key
+        self._net: Optional[str] = None                   # the net chosen in the Nets list
+        self._sigs: Dict[str, Any] = {}                   # each tab's structure as last built
         self._library: Optional[Dict[str, Any]] = None
         self._inspected: Dict[str, Dict[str, Any]] = {}   # ibis_inspect by sha256
         self.ibis_window = None
@@ -294,7 +321,8 @@ class SiSetupPanel(QWidget):
         self.status.setWordWrap(True)
         self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.status)
-        self._fields_reset()
+        for tab in TABS:
+            self._fields_reset(tab)
         self.setup_changed.connect(window.si.setup_changed)
         window.si.proposed.connect(self._proposed)
         window.si.failed.connect(self._failed)
@@ -302,35 +330,19 @@ class SiSetupPanel(QWidget):
         window.si.busy_changed.connect(self._busy_changed)
         nets = getattr(window, "nets", None)
         if nets is not None:
-            nets.net_selected.connect(lambda *_: self._fill_channel_head())
+            nets.net_selected.connect(self._net_selected)
         self.refresh()
 
-    def _fields_reset(self) -> None:
-        """The widgets the tests and the window reach, rebuilt with each refresh."""
-        self.part_values: Dict[str, UnitEdit] = {}
-        self.part_keys: Dict[str, QComboBox] = {}
-        self.part_from: Dict[str, QLabel] = {}
-        self.part_ticks: Dict[str, QCheckBox] = {}
-        self.rail_values: Dict[str, UnitEdit] = {}
-        self.ref_ticks: Dict[Tuple[str, str], QCheckBox] = {}
-        self.receiver_ticks: Dict[str, QCheckBox] = {}
-        self.issue_labels: List[QLabel] = []
-        self.end_kind: Dict[str, QComboBox] = {}
-        self.simple_fields: Dict[Tuple[str, str], UnitEdit] = {}
-        self.ibis_file: Dict[str, QComboBox] = {}
-        self.ibis_component: Dict[str, QComboBox] = {}
-        self.ibis_buffer: Dict[str, QComboBox] = {}
-        self.corner_ticks: Dict[str, QCheckBox] = {}
-        self.threshold_source: Dict[str, QComboBox] = {}
-        self.threshold_preset: Dict[str, QComboBox] = {}
-        self.threshold_values: Dict[Tuple[str, str], UnitEdit] = {}
-        self.library_notes: Dict[str, QLabel] = {}
-        self.import_buttons: Dict[str, QPushButton] = {}
-        self.stimulus_fields: Dict[str, QLineEdit] = {}
-        self.limit_fields: Dict[str, UnitEdit] = {}
-        self.option_fields: Dict[str, UnitEdit] = {}
-        self.sweep_corners: Dict[str, QCheckBox] = {}
-        self.sweep_series: Dict[str, QLineEdit] = {}
+    def _fields_reset(self, tab: str) -> None:
+        """Empty the widget maps of ``tab`` (:data:`TAB_FIELDS`) before it is built again."""
+        for name in TAB_FIELDS[tab]:
+            setattr(self, name, [] if name == "issue_labels" else {})
+
+    def _net_selected(self, net: str) -> None:
+        """The Nets list's choice: a new channel starts from it (taken from the signal, as the window may
+        set its own ``net`` after this slot)."""
+        self._net = net or None
+        self._fill_channel_head()
 
     # ------------------------------------------------------------------ the frame's calls
     def take_setup(self) -> QWidget:
@@ -355,10 +367,12 @@ class SiSetupPanel(QWidget):
         self._kinds.clear()
         self._typed.clear()
         self._ibis_choice.clear()
+        self._part_key_choice.clear()
+        self._net = getattr(self._win, "net", None)
         self._library = None
         self._inspected.clear()
         self.status.setText("")
-        self.refresh()
+        self.refresh(force=True)
         self.channel_changed.emit(self.current_channel())
 
     def draft(self) -> Optional[SiChannel]:
@@ -456,7 +470,7 @@ class SiSetupPanel(QWidget):
     # ------------------------------------------------------------------ proposals
     def new_channel(self, net: Optional[str] = None) -> None:
         """Propose a new channel from ``net`` (None: the net chosen in the Nets list)."""
-        net = net or getattr(self._win, "net", None)
+        net = net or self._net or getattr(self._win, "net", None)
         if getattr(self._win, "board", None) is None:
             self._say("Open a board first")
             return
@@ -489,8 +503,21 @@ class SiSetupPanel(QWidget):
         self._say(f"Proposing the channel from {request[1]}…")
 
     def _busy_changed(self, busy: bool) -> None:
+        # asked again once the run that ended has delivered its own signals (they come right after this)
         if not busy and self._queued and self._pending is not None:
+            QTimer.singleShot(0, self._ask_again)
+
+    def _ask_again(self) -> None:
+        if self._queued and self._pending is not None:
             self._ask(self._pending, self._pending_base)
+
+    @staticmethod
+    def _answers(doc: Dict[str, Any], request: Tuple[str, str]) -> bool:
+        """Whether the proposal ``doc`` answers ``request`` (an earlier request's may still arrive)."""
+        kind, value = request
+        if kind == "driver":
+            return (doc.get("driver") or {}).get("pin") == value
+        return doc.get("start") == value or value in doc.get("nets", [])
 
     def _drop_pending(self, text: str) -> None:
         if self._pending is None:
@@ -500,15 +527,15 @@ class SiSetupPanel(QWidget):
         self.refresh()
 
     def _failed(self, job: str, error) -> None:
-        if job != "propose" or self._pending is None:
-            return
+        if job != "propose" or self._pending is None or self._queued:
+            return                                   # not ours, or an earlier request's
         text = (f"{error.message} ({error.hint})" if getattr(error, "hint", "") else error.message) \
             if isinstance(error, ServiceError) else str(error)
         self._drop_pending(f"No proposal: {text}")
 
     def _proposed(self, doc) -> None:
-        if self._pending is None:
-            return                                   # not ours
+        if self._pending is None or self._queued or not self._answers(doc, self._pending):
+            return                                   # not ours, or an earlier request's
         base = self._pending_base
         self._pending, self._pending_base, self._queued = None, None, False
         try:
@@ -581,20 +608,28 @@ class SiSetupPanel(QWidget):
             self.channel_changed.emit(self.current_channel())
 
     # ------------------------------------------------------------------ refresh
-    def refresh(self) -> None:
-        """Rebuild every tab from the project (and the new channel, if any)."""
+    def refresh(self, force: bool = False) -> None:
+        """Show the project (and the new channel, if any) in every tab: a tab whose structure is the same
+        keeps its widgets and shows the held values again (a widget the user moves to is never rebuilt
+        under them); another is built again. ``force``: build every tab again."""
         if self._building:
             return
         self._building = True
         try:
-            self._fields_reset()
-            for name in TABS:
-                _clear(self._tab_layouts[name])
-            self._fill_channel()
-            self._fill_models()
-            self._fill_stimulus()
-            self._fill_sweep()
-            self._fill_limits()
+            tabs = (("Channel", self._sig_channel, self._fill_channel, self._sync_channel),
+                    ("Models", self._sig_models, self._fill_models, self._sync_models),
+                    ("Stimulus", self._sig_stimulus, self._fill_stimulus, self._sync_stimulus),
+                    ("Sweep", self._sig_sweep, self._fill_sweep, self._sync_sweep),
+                    ("Limits", self._sig_limits, self._fill_limits, self._sync_limits))
+            for tab, sig, fill, sync in tabs:
+                shape = sig()
+                if force or shape != self._sigs.get(tab):
+                    self._fields_reset(tab)
+                    _clear(self._tab_layouts[tab])
+                    fill()
+                    self._sigs[tab] = shape
+                else:
+                    sync()
         finally:
             self._building = False
 
@@ -606,6 +641,158 @@ class SiSetupPanel(QWidget):
             layout.addWidget(_muted(f"Showing {ch.name}. The new channel is set up here once it is added to "
                                     "the project."))
         return ch
+
+    # ------------------------------------------------------------------ each tab's structure and values
+    def _part_info(self) -> Dict[str, Dict[str, Any]]:
+        doc = (self._proposal if self._draft is not None else None) or {}
+        return {p["ref"]: p for p in doc.get("series_parts", []) + doc.get("shunt_parts", [])}
+
+    def _sig_channel(self):
+        ch = self._shown()
+        names = (tuple(self.channel_names()), self.current_channel(), self._draft is not None, self._replaces)
+        if ch is None:
+            return names
+        doc = self._proposal if self._draft is not None else None
+        info = self._part_info()
+        parts = tuple((ref, ref in ch.shunt_parts, self._part_key_choice.get(
+            (ch.name, ref), _part_key(p, info.get(ref, {}).get("kind", ""))))
+            for ref, p in {**ch.series_parts, **ch.shunt_parts}.items())
+        refs = tuple((layer, r.net) for layer, items in _refs_by_layer(ch.reference_nets).items()
+                     for r in items)
+        return (names, ch.driver.pin if ch.driver else None, tuple(driver_choices(doc, ch)),
+                tuple(r.pin for r in ch.receivers), parts, refs, id(doc))
+
+    def _sync_channel(self) -> None:
+        ch = self._shown()
+        if ch is None:
+            return
+        if self.name_edit.text() != ch.name:
+            self.name_edit.setText(ch.name)
+        self.driver_tick.setEnabled(ch.driver is not None)
+        self.driver_tick.setChecked(bool(ch.driver and ch.driver.confirmed))
+        for rec in ch.receivers:
+            self.receiver_ticks[rec.pin].setChecked(rec.confirmed)
+        for ref, part in {**ch.series_parts, **ch.shunt_parts}.items():
+            _show(self.part_values[ref], _part_value(part))
+            if ref in self.rail_values:
+                _show(self.rail_values[ref], part.rail_v)
+            self.part_ticks[ref].setEnabled(_part_value(part) is not None)
+            self.part_ticks[ref].setChecked(part.confirmed)
+        for layer, items in _refs_by_layer(ch.reference_nets).items():
+            for r in items:
+                self.ref_ticks[(layer, r.net)].setChecked(r.confirmed)
+
+    def _threshold_source(self, ch: SiChannel, end: SiReceiver) -> Optional[str]:
+        th = end.thresholds
+        if th is not None:
+            return "preset" if th.preset else "own"
+        return self._kinds.get((ch.name, end.pin, "thresholds")) or ("ibis" if end.model else None)
+
+    def _ends(self, ch: SiChannel) -> List[Tuple[str, Any]]:
+        driver = [("driver", ch.driver)] if ch.driver is not None else []
+        return driver + [("receiver", r) for r in ch.receivers]
+
+    def _sig_models(self):
+        ch = self._project_channel()
+        if ch is None:
+            return (self._draft is not None,)
+        if self._ends(ch):
+            self._library_files()                    # read once, so the shape below names it
+        ends = tuple((role, end.pin, self._end_kind(ch, role, end), end.model, end.buffer,
+                      repr(sorted(self._ibis_choice.get((ch.name, end.pin), {}).items())),
+                      self._threshold_source(ch, end) if role == "receiver" else None,
+                      end.thresholds.preset if role == "receiver" and end.thresholds is not None else None)
+                     for role, end in self._ends(ch))
+        return (self._draft is not None, ch.name, id(self._library), ends,
+                tuple((m.name, m.ibis, m.component) for m in self._win.project.si.models))
+
+    def _sync_models(self) -> None:
+        ch = self._project_channel()
+        if ch is None:
+            return
+        for role, end in self._ends(ch):
+            spec = SIMPLE_DRIVER if role == "driver" else SIMPLE_RECEIVER
+            for key, *_ in spec:
+                edit = self.simple_fields.get((end.pin, key))
+                if edit is None or self._typed.get((ch.name, end.pin, key)) is not None:
+                    continue
+                held = (getattr(end.simple, key) if end.simple is not None else None) if role == "driver" \
+                    else end.c_in_f
+                if role == "driver" and key in ("v_low_v", "c_comp_f") and held == 0.0:
+                    held = None                      # the defaults are not written: empty
+                _show(edit, held)
+            if role == "driver":
+                for corner, tick in self.corner_ticks.items():
+                    tick.setChecked(corner in end.corners)
+            else:
+                for key in ("vinl_v", "vinh_v"):
+                    edit = self.threshold_values.get((end.pin, key))
+                    if edit is not None and self._typed.get((ch.name, end.pin, key)) is None:
+                        _show(edit, getattr(end.thresholds, key) if end.thresholds is not None else None)
+
+    def _stimulus_kind_shown(self, ch: SiChannel) -> Optional[str]:
+        typed = self._kinds.get((ch.name, "stimulus"))
+        return typed if typed is not None else (ch.stimulus.kind if ch.stimulus is not None else None)
+
+    def _sig_stimulus(self):
+        ch = self._project_channel()
+        if ch is None:
+            return (self._draft is not None,)
+        return (self._draft is not None, ch.name, self._stimulus_kind_shown(ch))
+
+    def _sync_stimulus(self) -> None:
+        ch = self._project_channel()
+        if ch is None:
+            return
+        kind = self._stimulus_kind_shown(ch)
+        held = _stimulus_mapping(ch.stimulus) if ch.stimulus is not None and ch.stimulus.kind == kind else {}
+        for key, edit in self.stimulus_fields.items():
+            if isinstance(edit, QComboBox):
+                edit.setCurrentIndex(max(0, edit.findData(held.get(key))) if key in held else 0)
+                continue
+            if self._typed.get((ch.name, "stimulus", kind, key)) is not None:
+                continue
+            _label, how = STIMULUS_FIELDS[key]
+            value = held.get(key)
+            if isinstance(edit, UnitEdit):
+                _show(edit, value)
+            else:
+                text = ("" if value is None else _list_text(value, SECOND) if how == "times"
+                        else _list_text(value, PLAIN) if how == "fractions" else str(value))
+                if edit.text() != text:
+                    edit.setText(text)
+
+    def _sig_sweep(self):
+        ch = self._project_channel()
+        variants = _si_out(self._win.project.si).get("stackup_variants", [])
+        return (self._draft is not None, ch.name if ch else None,
+                tuple(ch.series_parts) if ch else (), repr(variants))
+
+    def _sync_sweep(self) -> None:
+        ch = self._project_channel()
+        if ch is None:
+            return
+        sw = ch.sweep
+        for corner, tick in self.sweep_corners.items():
+            tick.setChecked(sw.corners is not None and corner in sw.corners)
+        for ref, edit in self.sweep_series.items():
+            _set_text(edit, _list_text(sw.series_r_ohm.get(ref, []), OHM))
+        _set_text(self.sweep_buffers, f"{LIST_SEPARATOR} ".join(sw.buffers))
+        _set_text(self.sweep_c_load, _list_text(sw.c_load_f, FARAD))
+
+    def _sig_limits(self):
+        ch = self._project_channel()
+        return (self._draft is not None, ch.name if ch else None)
+
+    def _sync_limits(self) -> None:
+        ch = self._project_channel()
+        if ch is not None:
+            for key, edit in self.limit_fields.items():
+                _show(edit, getattr(ch.limits, key))
+        options, default = self._win.project.si.options, SiOptions()
+        for key, edit in self.option_fields.items():
+            value = getattr(options, key)
+            _show(edit, None if value == getattr(default, key) else value)
 
     # ------------------------------------------------------------------ Channel tab
     def _fill_channel(self) -> None:
@@ -725,7 +912,7 @@ class SiSetupPanel(QWidget):
             layout.addLayout(buttons)
 
     def _fill_channel_head(self) -> None:
-        net = getattr(self._win, "net", None)
+        net = self._net
         if not hasattr(self, "new_label"):
             return
         try:
@@ -745,7 +932,7 @@ class SiSetupPanel(QWidget):
         self.part_from[ref] = source
         grid.addWidget(source, r, 1, 1, 3)
         r += 1
-        key = _part_key(part, kind)
+        key = self._part_key_choice.get((self._shown().name, ref), _part_key(part, kind))
         keys = _combo([(VALUE_UNITS[k].symbol, k) for k in VALUE_KEYS], key)
         keys.setToolTip("What the value is: a resistance (Ω), a capacitance (F) or an inductance (H)")
         keys.currentIndexChanged.connect(lambda _i, ref=ref, box=keys:
@@ -803,8 +990,11 @@ class SiSetupPanel(QWidget):
             return
         ch = self._shown()
         part = getattr(ch, self._parts_of(ch, ref)).get(ref) if ch else None
-        if part is None or _part_key(part, "") == key:
-            self.refresh()
+        if part is None:
+            return
+        self._part_key_choice[(ch.name, ref)] = key
+        if _part_value(part) is None or _part_key(part, "") == key:
+            self.refresh()                           # the field in the unit chosen
             return
         new = dataclasses.replace(part, confirmed=False, **{k: None for k in VALUE_KEYS})
         self._edit_channel(lambda c: self._with_part(c, ref, new), f"{ref}: enter its value")
@@ -1040,9 +1230,7 @@ class SiSetupPanel(QWidget):
 
     def _threshold_rows(self, form: QFormLayout, ch: SiChannel, end: SiReceiver, kind: Optional[str]) -> None:
         th = end.thresholds
-        typed_source = self._kinds.get((ch.name, end.pin, "thresholds"))
-        source = ("preset" if th is not None and th.preset else "own" if th is not None
-                  else typed_source or ("ibis" if end.model else None))
+        source = self._threshold_source(ch, end)
         box = _combo([(text, key) for key, text in THRESHOLD_SOURCES], source)
         box.model().item(box.findData("ibis")).setEnabled(bool(end.model))
         box.currentIndexChanged.connect(lambda _i, pin=end.pin, b=box:

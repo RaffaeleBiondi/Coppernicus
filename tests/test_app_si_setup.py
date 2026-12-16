@@ -372,3 +372,77 @@ def test_existing_channel_proposed_again_keeps_its_setup():
         assert panel.channel_names() == ["CLK_A"] and panel.current_channel() == "CLK_A"
         assert panel.name_edit.text() == "CLK_A"
     ''')
+
+
+def test_saved_si_block_equals_write_project_output(tmp_path):
+    """A channel built in the app and saved: its si: block is the text write_project writes for the same
+    entry, written here by hand."""
+    saved = tmp_path / "built.coppernicus.yml"
+    reference = tmp_path / "reference.coppernicus.yml"
+    _run(f'''
+        #HELP
+        from pathlib import Path
+        from coppernicus.service.session import Session
+        propose_clk()
+        panel.set_driver("U1.1")
+        wait_idle()
+        tick(panel.part_ticks["R1"])
+        tick(panel.driver_tick)
+        panel.add_to_project()
+        type_in(panel.limit_fields["z0_min_ohm"], "45 Ω")
+        window._save(Path({str(saved)!r}))
+        si = {{"channels": [{{"name": "CLK",
+                              "series_parts": {{"R1": {{"resistance_ohm": 33.0, "from_value": "33R",
+                                                       "confirmed": True}}}},
+                              "reference_nets": {{"In1.Cu": [{{"net": "GND"}}]}},
+                              "driver": {{"pin": "U1.1", "confirmed": True}},
+                              "receivers": [{{"pin": "U2.1"}}],
+                              "limits": {{"z0_min_ohm": 45.0}}}}]}}
+        Session().write_project({str(reference)!r}, board_path=BOARD, si=si)
+        def si_text(path):
+            text = open(path, encoding="utf-8").read()
+            return text[text.index("\\nsi:\\n"):]
+        assert si_text({str(saved)!r}) == si_text({str(reference)!r}), si_text({str(saved)!r})
+    ''')
+
+
+def test_new_channel_follows_the_nets_list_and_answers_only_its_request():
+    """The New channel button takes the net the Nets list chose (from its signal); two driver choices in a
+    row: the channel is the second's, the first's proposal is not taken for it."""
+    _run('''
+        #HELP
+        window.open_board(BOARD)
+        app.processEvents()
+        window.nets.select("CLK")
+        app.processEvents()
+        assert panel.new_button.isEnabled() and "CLK" in panel.new_label.text(), panel.new_label.text()
+        panel.new_button.click()
+        wait_idle()
+        assert panel.draft() is not None and panel.draft().name == "CLK"
+        panel.set_driver("U1.1")
+        panel.set_driver("U2.1")                       # before the first answer
+        wait_idle()
+        assert panel.draft().driver.pin == "U2.1", panel.draft().driver
+        assert panel.driver_box.currentData() == "U2.1"
+    ''')
+
+
+def test_an_edit_keeps_the_tabs_widgets():
+    """An edit that changes no structure keeps every widget (the one the user moves to next is not
+    rebuilt under them); the values shown follow the project."""
+    _run('''
+        #HELP
+        window.open_project(RELAXED)
+        app.processEvents()
+        tick_r1, overshoot = panel.part_ticks["R1"], panel.limit_fields["overshoot_v"]
+        edge = panel.simple_fields[("U1.1", "edge_10_90_s")]
+        type_in(panel.part_values["R1"], "22")                       # the tick clears, in place
+        assert panel.part_ticks["R1"] is tick_r1 and not tick_r1.isChecked()
+        type_in(panel.limit_fields["undershoot_v"], "0.5")
+        assert panel.limit_fields["overshoot_v"] is overshoot
+        type_in(panel.simple_fields[("U1.1", "r_out_ohm")], "25")
+        assert panel.simple_fields[("U1.1", "edge_10_90_s")] is edge
+        assert window.project.si.channels[0].driver.simple.r_out_ohm == 25.0
+        type_in(panel.limit_fields["delay_min_s"], "5 ns")           # refused: the field shows the held value
+        assert panel.limit_fields["delay_min_s"].text() == ""
+    ''')
