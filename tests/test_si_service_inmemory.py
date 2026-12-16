@@ -295,3 +295,79 @@ def test_draw_cut_draws_every_rectangle():
     SI.draw_cut(ax, cut)
     assert len(ax.patches) == 3                        # two copper rectangles and one band
     assert "representative" in ax.get_title()
+
+
+def test_an_in_memory_project_gets_the_file_loaders_checks(tmp_path):
+    """Review M3: a value the project file's loader refuses (here z0_max_ohm below z0_min_ohm) is refused in
+    memory too, as INVALID_PROJECT, before any board is read."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import errors as E
+
+    edited = copy.deepcopy(Project.load(RELAXED))
+    edited.si.channels[0].limits.z0_min_ohm = 6.0
+    edited.si.channels[0].limits.z0_max_ohm = 5.0
+    with pytest.raises(ServiceError) as e:
+        service.si_extract(edited, quick=True, out_dir=tmp_path)
+    assert e.value.code == E.INVALID_PROJECT and RELAXED.name in e.value.message
+    assert "z0" in e.value.message
+
+
+def test_a_board_read_before_its_file_changed_is_not_adopted(tmp_path):
+    """Review M2: given the stamp the caller read the file at, a board whose file changed since is not
+    registered (open_board reads the file again); with the same stamp it is."""
+    copy_path = tmp_path / "board.kicad_pcb"
+    copy_path.write_bytes(BOARD.read_bytes())
+    read_at = copy_path.stat().st_mtime_ns
+    board = Board.open(copy_path)
+    st = copy_path.stat()
+    os.utime(copy_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))     # saved after the read
+    session = Session(out_dir=tmp_path / "out")
+    session.adopt_board(board, mtime_ns=read_at)
+    assert session._open_entry(copy_path).board is not board
+    again = Session(out_dir=tmp_path / "out2")
+    again.adopt_board(board, mtime_ns=copy_path.stat().st_mtime_ns)
+    assert again._open_entry(copy_path).board is board
+
+
+def test_held_cuts_are_dropped_when_the_reference_run_has_its_own_extraction():
+    """Review M1: the nominal's transient failed and the reference run (the first finished) has its own
+    extraction: the nominal's cuts did not give its numbers, so none is held; a reference run that reused
+    the nominal's extraction keeps them. The walks (the same board's copper path) stay."""
+    from types import SimpleNamespace
+
+    def done(label, *, solved, reused=False):
+        ready = SimpleNamespace(extraction=f"x-{label}", thresholds={}, v_low_v=0.0, v_high_v=3.3)
+        run = SimpleNamespace(label=label)
+        return si_sweep._Done(run, {}, ready=ready, reused=reused, docs={} if solved else None,
+                              waves=[SiCornerWaves("nominal", 1e-12, [0.0], {})] if solved else [])
+
+    for reused, kept in ((False, False), (True, True)):
+        held = service.SiHeld(cuts={"CLK": {(0, 0): {"key": "k"}}}, walks={"CLK": {0: [{"to_mm": 1.0}]}})
+        runs = [done("nominal", solved=False), done("R1 = 10 ohm", solved=True, reused=reused)]
+        si_sweep._hold(held, "CLK", runs, runs[1:], Path("."))
+        assert ("CLK" in held.cuts) is kept and "CLK" in held.walks
+        assert held.extractions["CLK"] == "x-R1 = 10 ohm"
+    held = service.SiHeld(cuts={"CLK": {(0, 0): {"key": "k"}}})
+    runs = [done("nominal", solved=True), done("R1 = 10 ohm", solved=True)]
+    si_sweep._hold(held, "CLK", runs, runs, Path("."))
+    assert "CLK" in held.cuts and held.extractions["CLK"] == "x-nominal"
+
+
+def test_draw_cut_takes_a_dollar_in_a_name_and_no_epsilon():
+    """Review M4: a "$" in a dielectric name from the board is drawn as text (no mathtext error), and a band
+    with no epsilon_r is named without it."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    from coppernicus import signal_integrity as SI
+    cut = {"copper": [{"role": "signal", "net": "CLK", "layer": "F.Cu", "u0_mm": -0.1, "u1_mm": 0.1,
+                       "z0_mm": 1.5, "z1_mm": 1.535}],
+           "dielectrics": [{"name": "core $x^{$", "z0_mm": 1.3, "z1_mm": 1.5, "epsilon_r": 4.2},
+                           {"name": "prepreg $1", "z0_mm": 1.1, "z1_mm": 1.3, "epsilon_r": None}],
+           "masks": [], "window_mm": [-1.0, 1.0], "key": "k", "representative": False}
+    fig = Figure()
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot()
+    SI.draw_cut(ax, cut)
+    fig.canvas.draw()                                   # mathtext would raise here on "$x^{"
+    assert [t.get_text() for t in ax.texts] == ["core $x^{$ εr 4.2", "prepreg $1"]

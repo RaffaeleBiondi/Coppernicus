@@ -918,7 +918,8 @@ def draw_cut(ax, cut: Dict[str, Any]) -> None:
     """A segment's cross-section (a ``service.si.cut_doc``) into ``ax``, drawn with the current rc: the
     dielectric bands across the window, shaded and named with their epsilon_r, then each copper rectangle
     coloured by its role (the line, reference, neighbour or floating copper; u across the line, z up, mm).
-    The title says when the cut is a representative one (a merged or joined segment's)."""
+    The title says when the cut is a representative one (a merged or joined segment's). The solder masks
+    (the doc's ``masks``) are not drawn: the app names them under the drawing."""
     from matplotlib.patches import Rectangle
     lo, hi = cut["window_mm"]
     zs = [z for c in cut["copper"] for z in (c["z0_mm"], c["z1_mm"])]
@@ -926,8 +927,10 @@ def draw_cut(ax, cut: Dict[str, Any]) -> None:
         z0, z1 = b["z0_mm"], b["z1_mm"]
         ax.add_patch(Rectangle((lo, z0), hi - lo, z1 - z0, lw=0, alpha=0.12 + 0.06 * (k % 2),
                                color="#2ca02c"))
-        ax.annotate(f"{b['name'] or 'dielectric'} εr {b['epsilon_r']:.3g}", (hi, (z0 + z1) / 2), fontsize=6,
-                    ha="right", va="center", color="#2ca02c")
+        er = b.get("epsilon_r")
+        ax.annotate(f"{b['name'] or 'dielectric'}" + (f" εr {er:.3g}" if er is not None else ""),
+                    (hi, (z0 + z1) / 2), fontsize=6, ha="right", va="center", color="#2ca02c",
+                    parse_math=False)                  # a board's name may hold a "$" (no mathtext)
         zs += [b["z0_mm"], b["z1_mm"]]
     seen = set()
     for c in cut["copper"]:

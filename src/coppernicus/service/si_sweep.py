@@ -778,8 +778,12 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
 def _hold(held: S.SiHeld, name: str, done: Sequence[_Done], finished: Sequence[_Done], folder: Path) -> None:
     """What the app keeps of the sweep (0.6.x Task 2.1): the reference run's (the nominal, else the first
     finished, as the overlay PNGs take it) extraction, waves, threshold lines and levels, and each finished
-    run's (label, waves). Its cuts are the nominal's (another run's are not held)."""
+    run's (label, waves). Its cuts are the nominal's (another run's are not held): when the reference is
+    another run with its own extraction (the nominal's transient failed), no cut is held, as none gave its
+    numbers (review M1); the walks stay (the copper path is the same board's in every run)."""
     ref = done[0] if done[0].docs is not None else finished[0]
+    if ref is not done[0] and not ref.reused:
+        held.cuts.pop(name, None)
     held.extractions[name] = ref.ready.extraction
     held.waves[name] = list(ref.waves)
     held.thresholds[name] = S.threshold_lines(ref.ready)

@@ -424,7 +424,7 @@ def _chromium():
 def test_a_headless_browser_draws_the_plots_and_reads_the_point_under_the_pointer(
     solved, swept, tmp_path, si_row
 ):
-    si_row("2.6-plots", case="headless Chromium: no console error, hover readout, zoom, theme")
+    si_row("2.6-plots-browser", case="headless Chromium: no console error, hover readout, zoom, theme")
     pw, browser = _chromium()
     try:
         for name, (_tmp, doc), write in (
@@ -546,3 +546,31 @@ def test_a_headless_browser_draws_a_long_overlay_and_keeps_drawing_past_a_figure
     finally:
         browser.close()
         pw.stop()
+
+
+def test_the_sweep_overlay_names_curves_as_the_png_and_the_app(tmp_path):
+    """Review M7: a run with one corner is named by its label alone, a run with several by "label corner",
+    as ``signal_integrity.sweep_labelled`` names them for the overlay PNG and the app."""
+    from coppernicus.results import SiCornerWaves
+    from coppernicus.signal_integrity import sweep_labelled
+
+    csv_path = tmp_path / "w.csv"
+    rows = ["run,corner,time_s,U1.1_v"]
+    runs = {"nominal": ["typ", "min", "max"], "R1 = 10 ohm": ["typ"]}
+    for label, corners in runs.items():
+        rows += [f"{label},{c},{k * 1e-12!r},{k * 0.1!r}" for c in corners for k in range(3)]
+    csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    doc = {
+        "kinds": ["series_r_ohm"],
+        "runs": [
+            {"label": label, "kind": "nominal" if label == "nominal" else "series_r_ohm",
+             "channel": {"corners": {c: {} for c in corners}, "probes": ["U1.1"],
+                         "waveform_csv": str(csv_path)}}
+            for label, corners in runs.items()
+        ],
+    }
+    (_, data), = _plots(report._si_overlay(doc, "series_r_ohm", {}))
+    want = [w.corner for label, corners in runs.items()
+            for w in sweep_labelled(label, [SiCornerWaves(c, 1e-12, [0.0], {}) for c in corners])]
+    assert [c["label"] for c in data["curves"]] == want == ["nominal typ", "nominal min", "nominal max",
+                                                           "R1 = 10 ohm"]
