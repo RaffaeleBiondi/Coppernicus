@@ -86,7 +86,11 @@ limit quick leaves more not judged: use the full level (the default) there. extr
 result says which ran. They also take super_quick (opt-in, not with quick): an 8h and a 4h solve
 per cut at a fixed window, indicative values only and no verdict (every item not judged, never a
 fail): never base a decision on it; say it is a super quick result and pass on its disclaimer.
-Change quick_error_pct or merge_tolerance_pct only when the user asks.
+They and si_export_spice take target_pct (5, opt-in, not with quick or super_quick; default the
+project's si.options.target_pct): rise-time cells of at most a tenth of the channel's edge, each Z0
+judged as its average +- its stated error, minutes on a dense line; a channel with no edge time runs
+the quick level and says so (its target.fallback). Never invent an edge time.
+Change quick_error_pct, merge_tolerance_pct or target_pct only when the user asks.
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in
 KiCad's frame (y down); layer names as in KiCad. Board files are only read.
 Verdicts (pass/fail) only against the limits the user gives; without limits results are
@@ -452,6 +456,13 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                    "no verdict (every item not judged); each section flagged super_quick, "
                                    "the disclaimer in the result. Never for a decision: use quick or the "
                                    "full level.")] = False,
+                   target_pct: Annotated[Optional[float], Field(
+                       description="The accuracy target (opt-in, 5; not with quick or super_quick): "
+                                   "rise-time cells of at most a tenth of the channel's edge t_r (its "
+                                   "driver's or stimulus'), each Z0 judged as its average +- its stated "
+                                   "error, its pieces' extremes shown, not judged; a channel with no edge "
+                                   "time runs the quick level and says so. Default: the project's "
+                                   "si.options.target_pct, else the full level.")] = None,
                    ) -> dict[str, Any]:
         """The line constants of the project's SI channels, as `coppernicus si extract --json`: per
         channel its routes and sections (Z0, delay, R, L, C, G per length) with each one's estimated
@@ -464,7 +475,8 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         per cut is small). Files go to this server's output folder."""
         bridge = _Bridge(ctx)
         return _call("si_extract", service.si_extract, project_path, channels, progress=bridge.progress,
-                     cancelled=bridge.cancelled, session=session, quick=quick, super_quick=super_quick)
+                     cancelled=bridge.cancelled, session=session, quick=quick, super_quick=super_quick,
+                     target_pct=target_pct)
 
     @mcp.tool(annotations=WRITES_FILE)
     def si_solve(project_path: Annotated[str, Field(description="Absolute path to a "
@@ -488,6 +500,13 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                  "no verdict (every item not judged); each section flagged super_quick, the "
                                  "disclaimer in the result. Never for a decision: use quick or the full "
                                  "level.")] = False,
+                 target_pct: Annotated[Optional[float], Field(
+                     description="The accuracy target (opt-in, 5; not with quick or super_quick): rise-time "
+                                 "cells of at most a tenth of the channel's edge t_r (its driver's or "
+                                 "stimulus'), each Z0 judged as its average +- its stated error, its pieces' "
+                                 "extremes shown, not judged; a channel with no edge time runs the quick "
+                                 "level and says so. Default: the project's si.options.target_pct, else the "
+                                 "full level.")] = None,
                  ) -> dict[str, Any]:
         """The SI channels' transient, as `coppernicus si solve --json`: each channel extracted, built
         and solved at an accepted time step per corner (simple models: one corner, nominal; a channel
@@ -507,7 +526,7 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         bridge = _Bridge(ctx)
         return _call("si_solve", service.solve_si, project_path, channels, confirm_large=confirm_large,
                      progress=bridge.progress, cancelled=bridge.cancelled, session=session, quick=quick,
-                     super_quick=super_quick)
+                     super_quick=super_quick, target_pct=target_pct)
 
     @mcp.tool(annotations=WRITES_FILE)
     def si_export_spice(project_path: Annotated[str, Field(description="Absolute path to a "
@@ -526,6 +545,9 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                         confirm_large: Annotated[bool, Field(
                             description="Solve even when the estimate exceeds this machine's memory or the "
                                         "run budget's steps. Ask the user first.")] = False,
+                        target_pct: Annotated[Optional[float], Field(
+                            description="The accuracy target (opt-in, 5), as si_solve's. Default: the "
+                                        "project's si.options.target_pct, else the full level.")] = None,
                         ) -> dict[str, Any]:
         """One SI channel's built circuit as an ngspice netlist, as `coppernicus si export --json`: the
         channel solved as si_solve does, then written at the corner's accepted step (.tran h window 0
@@ -540,7 +562,7 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         bridge = _Bridge(ctx)
         return _call("si_export_spice", service.si_export_spice, project_path, channel, path, corner=corner,
                      confirm_large=confirm_large, progress=bridge.progress, cancelled=bridge.cancelled,
-                     session=session)
+                     session=session, target_pct=target_pct)
 
     @mcp.tool(annotations=WRITES_FILE)
     def si_sweep(project_path: Annotated[str, Field(description="Absolute path to a "
@@ -570,6 +592,13 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                  "no verdict (every item not judged); each section flagged super_quick, the "
                                  "disclaimer in the result. Never for a decision: use quick or the full "
                                  "level.")] = False,
+                 target_pct: Annotated[Optional[float], Field(
+                     description="The accuracy target (opt-in, 5; not with quick or super_quick): rise-time "
+                                 "cells of at most a tenth of the channel's edge t_r (its driver's or "
+                                 "stimulus'), each Z0 judged as its average +- its stated error, its pieces' "
+                                 "extremes shown, not judged; a channel with no edge time runs the quick "
+                                 "level and says so. Default: the project's si.options.target_pct, else the "
+                                 "full level.")] = None,
                  ) -> dict[str, Any]:
         """One SI channel solved per sweep value, as `coppernicus si sweep --json` (D9): the nominal channel,
         then each value of each kind the project defines (the channel's sweep: series_r_ohm per series
@@ -592,7 +621,7 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         bridge = _Bridge(ctx)
         return _call("si_sweep", service.solve_si, project_path, channel, kinds or True,
                      confirm_large=confirm_large, progress=bridge.progress, cancelled=bridge.cancelled,
-                     session=session, quick=quick, super_quick=super_quick)
+                     session=session, quick=quick, super_quick=super_quick, target_pct=target_pct)
 
 
 def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> MCPServer:

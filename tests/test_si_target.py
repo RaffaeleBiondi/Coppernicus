@@ -149,6 +149,21 @@ def test_the_target_round_trips_in_the_project_and_is_the_default_level(tmp_path
         Project.from_dict(data, path)
 
 
+def test_target_flag_on_the_command_line(capsys):
+    """--target on si extract, solve, sweep and export; not with --quick or --super-quick."""
+    from coppernicus import cli
+    ap = cli.build_parser()
+    for cmd in ("extract", "solve", "sweep"):
+        assert ap.parse_args(["si", cmd, "p.coppernicus.yml", "--target", "5"]).target == 5.0
+        assert ap.parse_args(["si", cmd, "p.coppernicus.yml"]).target is None
+        for other in ("--quick", "--super-quick"):
+            with pytest.raises(SystemExit):
+                ap.parse_args(["si", cmd, "p.coppernicus.yml", "--target", "5", other])
+    export = ap.parse_args(["si", "export", "p.coppernicus.yml", "--spice", "x.cir", "--target", "5"])
+    assert export.target == 5
+    capsys.readouterr()
+
+
 def test_without_an_edge_the_target_runs_the_quick_level_and_says_so(tmp_path):
     """D3: an accuracy target with no edge time is never given a default edge: the quick level runs (its
     sections the quick run's, judged against the target) and the result says so."""
