@@ -38,12 +38,15 @@ It solves the real copper geometry on every layer (planes, pours, tracks, pads a
 paints the results on the board. It is a **standalone program**: it reads the `.kicad_pcb` file
 directly, never changes it, and does not need KiCad to be running.
 
-**Signal integrity (new in 0.6, command line and AI agents; the app follows in 0.6.x).** For one
+**Signal integrity (new in 0.6: command line and AI agents; the app's pages in 0.6.x).** For one
 line at a time, from a driver pin through series resistors to the receivers, Coppernicus extracts
 each section's impedance and delay from the real copper and stackup, simulates the waveforms with
 simplified or IBIS models, and measures overshoot, ringing, ringback, settling and delay at every
 receiver. It judges them only against the receiver's IBIS data, a JESD8 preset you choose or your
-own limits, and gives each number its estimated error. Crosstalk comes in 0.7. See
+own limits, and gives each number its estimated error. In the app, a **Signal integrity** group of
+pages (Channel, Waveforms) and an SI setup do the same, with the same numbers as the command line:
+you pick a net and its driver pin, tick what the proposal read from the board, choose the models,
+and run **Extract lines** and **Solve SI** at a level you choose. Crosstalk comes in 0.7. See
 [signal integrity](docs/signal-integrity.md).
 
 All the pictures on this page come from the synthetic demo board in `examples/demo`.
@@ -262,8 +265,8 @@ tree from U1's ground pins (verdicts stay from the solve's 0 V), and `--probe B.
 (repeatable) reads the group, voltage and drop at a point; see the
 [power tree guide](docs/power-tree.md).
 
-**Signal integrity** has its own commands (no GUI before 0.6.x); the
-[signal integrity page](docs/signal-integrity.md) explains each:
+**Signal integrity** has its own commands (the app does the same from its Signal integrity pages,
+with the same numbers); the [signal integrity page](docs/signal-integrity.md) explains each:
 
 ```sh
 uv run coppernicus si propose board.kicad_pcb --driver U1.1    # the channel to confirm
@@ -325,7 +328,8 @@ drop, loss and verdict per rail. It attaches the maps and the interactive HTML r
 the check when a limit you wrote in a project file is exceeded. Opt-in inputs add the power
 tree (`tree`), the PDN impedance (`ac`), ripple and coupled noise (`noise`) and the tolerance
 stack-up (`tolerance`). See [docs/ci.md](docs/ci.md). Signal integrity is not in the Action or
-`coppernicus.ci` in 0.6.0: it runs locally.
+`coppernicus.ci`, and will not be: it needs your IBIS files, which a runner does not have, so it
+runs locally (the app, the command line or an agent).
 
 ## Use it from an AI agent
 
@@ -469,7 +473,7 @@ warning lists the differences. Set `override_board_fields: true` on that rail to
 | Our own mesher, `rust` (coppermesh), the default: the same verdicts as Triangle on every example, the same mesh bit for bit on every platform; Triangle when chosen; the AC mesh edge by mesher (rust 0.5 mm, Triangle 1.0 mm) ([guide](docs/mesher.md)) | ✅ CLI, MCP, app (Mesher box), CI |
 | Packaged app: macOS `.dmg`, Windows `.zip`; the rust mesher built in; Triangle an optional download when chosen, checked against `uv.lock` ([install](docs/install.md)) | ✅ macOS built and tried; Windows built and smoke-tested by CI (the release workflow solves the examples with the built app), not yet tried on a real Windows PC; unsigned; from 0.5.1 the files and a `SHA256SUMS.txt` are attached to each GitHub release |
 | Speed: SuperLU's symmetric ordering for the board temperature and DC solves (about half the time and memory of the electro-thermal solve on a large board; `COPPERNICUS_SUPERLU_ORDER=off` restores KiPI's); a DC system above KiPI's 200,000-unknown direct limit factorized directly up to 400,000 unknowns instead of solved with AMG-CG (about half the time on large rails for about a quarter more memory, equal within 1e-9; `COPPERNICUS_DC_DIRECT_MAX=0` or empty restores KiPI's rule, any other value sets the ceiling); a faster bit-identical board opening (`COPPERNICUS_FAST_TRIM=0` restores KiPI's) ([details](docs/technical.md#physics)) | ✅ on by default, each factorization checked as KiPI checks its own |
-| Signal integrity for single lines: channel proposed from the board and confirmed by you, Z0 and delay per section with their estimated error, transient with simplified or IBIS models at the IBIS corners, measurements and delays pad to pad, verdicts only from IBIS data, a JESD8 preset you chose or your limits ([guide](docs/signal-integrity.md)). Example: `examples/si` | ✅ 0.6, CLI (`coppernicus si ...`), MCP and HTML report; the app in 0.6.x; not in the Action |
+| Signal integrity for single lines: channel proposed from the board and confirmed by you, Z0 and delay per section with their estimated error, transient with simplified or IBIS models at the IBIS corners, measurements and delays pad to pad, verdicts only from IBIS data, a JESD8 preset you chose or your limits ([guide](docs/signal-integrity.md)). Example: `examples/si` | ✅ 0.6, CLI (`coppernicus si ...`), MCP and HTML report (interactive plots with a hover readout); the app's Signal integrity pages (0.6.x: SI setup, Channel with a small board map, Waveforms; the same numbers as the CLI, checked on the examples); local only, not in the Action |
 | SI sweeps (IBIS corners, series resistor values, driver buffers, receiver load capacitance, stackup variants), the ngspice netlist export, and your own IBIS library outside every project | ✅ 0.6, CLI and MCP |
 | Benchmark harness for every step (`tools/bench`): wall time, CPU, peak memory and a fingerprint of the result per step, compared before and after a change ([README](tools/bench/README.md)) | ✅ developer tooling |
 

@@ -43,9 +43,11 @@ window.dirty = False
 
 
 def run_in_window(body: str) -> None:
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    # The child's output as UTF-8 on every platform (Windows pipes default to cp1252; a CLI run in the
+    # child switches its streams to UTF-8): read for the failure message only.
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", PYTHONIOENCODING="utf-8")
     out = subprocess.run([sys.executable, "-c", PRELUDE + textwrap.dedent(body)], env=env,
-                         capture_output=True, text=True, timeout=180)
+                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     assert out.returncode == 0, out.stdout + out.stderr
 
 

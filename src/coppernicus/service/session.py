@@ -499,16 +499,21 @@ class Session:
                 self._board_keys = {k: v for k, v in self._board_keys.items() if v != old}
         return entry
 
-    def adopt_board(self, board: Board) -> None:
+    def adopt_board(self, board: Board, mtime_ns: Optional[int] = None) -> None:
         """Register ``board``, already opened by the caller (the app's window), under its file's path
         and stamp, so that :meth:`open_board` of that path reuses it until the file changes (then it
-        is read again, as any board). A board without a path, or whose file is gone, is not adopted."""
+        is read again, as any board). A board without a path, or whose file is gone, is not adopted.
+        ``mtime_ns``: the file's ``st_mtime_ns`` taken before the caller read it; when given and the file
+        now has another, the file changed after the read and the board is not adopted (open_board then
+        reads the file again). Without it the file's stamp now is used."""
         if board.path is None:
             return
         try:
             p = Path(board.path).expanduser().resolve()
             st = p.stat()
         except OSError:
+            return
+        if mtime_ns is not None and mtime_ns != st.st_mtime_ns:
             return
         key = (str(p), st.st_mtime_ns)
         with self._lock:
@@ -951,10 +956,17 @@ class Session:
         """Load a project file and open its board: (path, project, board info, entry). A
         project error, or a copper_thickness_mm layer the board does not have, is one
         ServiceError for the whole project. ``project_path`` may be a :class:`Project` (the app's,
-        held in memory: the SI service's callers only): it is used as it is, with no reload, and
+        held in memory: the SI service's callers only): checked as the file's loader checks a file
+        (INVALID_PROJECT for a value it refuses), then used as it is, with no reload, and
         ``path`` is its ``path``, None for a project never saved (the caller then names its files
         from the board's stem)."""
         if isinstance(project_path, Project):
+            named = project_path.path.name if project_path.path is not None else "the project"
+            try:            # the checks the file's loader makes (review M3); the caller's object is used
+                Project.from_dict(project_path.to_dict(), project_path.path)
+            except ProjectError as e:
+                raise ServiceError(E.INVALID_PROJECT, f"{named}: {e}",
+                                   "fix the project file; its format is in the README") from None
             return self._project_board(project_path.path, project_path)
         path = Path(str(project_path)).expanduser()
         try:

@@ -446,3 +446,65 @@ def test_an_edit_keeps_the_tabs_widgets():
         type_in(panel.limit_fields["delay_min_s"], "5 ns")           # refused: the field shows the held value
         assert panel.limit_fields["delay_min_s"].text() == ""
     ''')
+
+
+def test_an_unsaved_project_holding_only_si_channels_asks_before_it_is_dropped():
+    run_in_window('''
+        from coppernicus.project import SiChannel
+
+        asked = []
+
+        def question(*_a, **_k):
+            asked.append(1)
+            return QtWidgets.QMessageBox.Discard
+
+        QtWidgets.QMessageBox.question = staticmethod(question)
+        window.project.rails.clear()
+        window.project.marked_rails.clear()
+        window.project.path = None
+        window.dirty = True
+        assert window.confirm_discard() and not asked          # nothing worth saving
+        window.project.si.channels.append(SiChannel(name="LINE"))
+        assert window.confirm_discard() and asked == [1]       # the channel is asked about
+        QtWidgets.QMessageBox.question = staticmethod(
+            lambda *_a, **_k: QtWidgets.QMessageBox.Cancel)
+        assert window.confirm_discard() is False
+        window.dirty = False
+        assert window.confirm_discard()
+    ''')
+
+
+def test_setup_work_is_not_dropped_without_a_question():
+    """Remove asks first (No keeps the channel); choosing another channel, or opening another board, while a
+    new channel is not added asks before it is dropped."""
+    _run('''
+        #HELP
+        from PySide6.QtWidgets import QMessageBox
+        asked, answer = [], [QMessageBox.No]
+        QMessageBox.question = staticmethod(lambda parent, title, text, *a, **k:
+                                            asked.append(title) or answer[0])
+        window.open_project(RELAXED)
+        window.dirty = False
+        app.processEvents()
+        panel.refresh()
+        panel.remove_channel()
+        assert asked == ["Remove the channel"] and panel.channel_names() == ["CLK"]
+        answer[0] = QMessageBox.Yes
+        panel.remove_channel()
+        assert panel.channel_names() == []
+        # a new channel, not added: asked before it is dropped
+        propose_clk()
+        window.project.si.channels.append(panel.draft().__class__(name="OTHER"))
+        panel.refresh(force=True)
+        asked.clear()
+        answer[0] = QMessageBox.No
+        panel.choose_channel("OTHER")
+        assert asked == ["New channel not added"] and panel.draft() is not None
+        assert panel.channel_box.currentIndex() == -1             # the box shows the new channel again
+        assert window.confirm_discard("opening another board") is False and panel.draft() is not None
+        answer[0] = QMessageBox.Discard
+        assert window.confirm_discard("opening another board")
+        answer[0] = QMessageBox.Yes
+        panel.choose_channel("OTHER")
+        assert panel.draft() is None and panel.current_channel() == "OTHER"
+    ''')

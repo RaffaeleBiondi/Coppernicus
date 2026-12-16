@@ -4,18 +4,21 @@ Coppernicus 0.6 adds signal integrity (SI) for single lines on a KiCad board: fr
 finds the channel (the nets through series parts to the receivers), extracts the line impedance and
 delay of every section from the real copper and stackup, simulates the transient with simplified or
 IBIS models, measures each receiver's waveform and judges it only against manufacturer data or your
-own limits. It runs from the command line (`coppernicus si ...`) and from the MCP server; it writes
-JSON, CSV, PNG and an offline HTML page.
+own limits. It runs from the command line (`coppernicus si ...`), from the MCP server and, from
+0.6.x, in the desktop app ([In the app](#in-the-app)); it writes JSON, CSV, PNG and an offline
+HTML page.
 
-- **No GUI yet.** The desktop app gets its SI pages in the 0.6.x release that follows 0.6.0
-  (decision D16 of the [design](superpowers/specs/2026-12-02-signal-integrity-design.md)).
-- **No SI in CI.** `coppernicus.ci` and the GitHub Action have no SI input in 0.6.0 (D17): SI
-  runs locally. SI there is planned for 0.6.x, with the app's SI pages. The project's own test
-  workflow still checks the SI engine.
+- **The app has SI pages from 0.6.x** (decision D16 of the
+  [design](superpowers/specs/2026-12-02-signal-integrity-design.md)): [In the app](#in-the-app).
+- **SI runs locally only.** `coppernicus.ci` and the GitHub Action have no SI input, and none is
+  planned: a channel that uses an IBIS file needs the file, and a CI runner does not have your
+  vendor files (they are often confidential). Run SI in the app, from the command line or from an
+  agent. The project's own test workflow still checks the SI engine.
 - **Crosstalk** (coupled lines, differential pairs, aggressor search) is 0.7.0.
 
 Contents: [what 0.6.0 does and does not](#what-060-does-and-does-not) ·
-[try it](#try-it-on-the-examples) · [workflow](#workflow) · [commands](#commands) ·
+[try it](#try-it-on-the-examples) · [workflow](#workflow) · [in the app](#in-the-app) ·
+[commands](#commands) ·
 [project keys](#project-keys) · [verdicts](#measurements-and-verdicts-d8) · [accuracy](#accuracy) ·
 [IBIS library](#the-ibis-library-and-privacy) · [SPICE export](#the-spice-export) ·
 [HTML report](#the-html-report) · [known limits](#known-limits-of-06) ·
@@ -124,6 +127,64 @@ temporary library first (`COPPERNICUS_IBIS_LIBRARY`, [below](#where-the-library-
 An AI agent does the same through the MCP tools (`si_propose_channel`, `write_project` with `si`,
 `si_extract`, `si_solve`, `si_sweep`, `si_export_spice`, `si_ibis_*`); see [Agents](agents.md#signal-integrity)
 and the [SI skill](../skills/analyzing-si-with-coppernicus/SKILL.md).
+
+## In the app
+
+The app's **Signal integrity** group has two result pages, **Channel** and **Waveforms**, and an
+**SI setup** panel on the right. Open a board (or a project), choose the Signal integrity page, and
+work from the top of the setup down. Everything the app does is the command line's code: the
+numbers are the same (see [The same numbers](#the-same-numbers)).
+
+1. **Propose.** In the setup's **Channel** tab choose **New channel** after picking a signal net in
+   the Nets list, then its driver pin from the list of the net's pins (the proposal marks its driver
+   candidates; picking another pin proposes again from it). On the Channel page's small board map the
+   driver pad can be clicked instead. The proposal is a checklist: each series and shunt part with
+   the value read from its KiCad Value, each reference net per layer, the driver and the receivers,
+   and the issues, the blocking ones first.
+2. **Tick each item.** Nothing starts confirmed. Tick **confirmed** on each thing you checked
+   against the design; editing a value clears its tick. **Add to project** writes the entry with
+   `confirmed: true` only on what you ticked, as [step 2 of the workflow](#workflow) does by hand.
+3. **Models.** In the **Models** tab give the driver and each receiver a simplified model or an IBIS
+   model: the file from your [IBIS library](#the-ibis-library-and-privacy), its component and its
+   buffer (the driver's corners too), and each receiver's thresholds (from the IBIS model, a JESD8
+   preset, or your own Vinl and Vinh). **IBIS library…** opens the library window to import,
+   list and inspect files; a model whose file is not in the library says so and offers **Import**.
+   Nothing is prefilled. The **Stimulus**, **Limits** and **Sweep** tabs set the project's `stimulus`,
+   `limits` and `sweeps`; a limit left empty is not judged.
+4. **Level.** The **Level** box above the buttons chooses the extraction level for the next runs:
+   *Super quick (indicative, no verdict)*, *Quick* or *Full*. The first time the app opens it is
+   **Quick**; after that it keeps your last choice. A super quick result is never PASS or FAIL.
+5. **Extract lines** (Ctrl+Shift+X) shows the **Channel** page: the Z0 profile along each route
+   with your Z0 limits, a table of the sections (Z0 with its estimated error, delay, flags), the
+   cross-section of the cut a selected section was solved with, the discontinuities and material
+   ranges, the assumptions, and a small board map with the channel drawn on the copper (the selected
+   section in another colour). Its badge and cards are the extraction's verdict.
+6. **Solve SI** (Ctrl+Shift+I) shows the **Waveforms** page: the waveforms per probe with the
+   corners overlaid (point at a curve and a readout gives the nearest sample's time and voltage),
+   the measurements, every verdict with its source, the items **not judged** with the reason and
+   what would judge them, and the notes. **Run sweep** runs the sweep kinds the channel defines
+   and shows each kind's overlay and comparison.
+7. **The estimate and Cancel.** Before a run the page shows its estimate (the cuts to solve, the
+   transient's grid steps and memory), as the command line prints it. A run too large for this
+   machine asks "Solve anyway?" (No by default). **Cancel** stops the run at its next check and the
+   page keeps the result it showed, saying the run was cancelled.
+8. **Stale results.** Editing anything the result depends on (a value, the stimulus, the level)
+   marks the result stale: its badge is outlined dashed until you run again.
+9. **Export…** on each page copies that run's files (the JSON, the CSV, the PNGs, and the HTML
+   report with its interactive plots) to a folder. The ngspice export is not in the app: use
+   `si export --spice` or the MCP tool.
+
+The **Crosstalk** page comes with 0.7.0. SI is not in the GitHub Action (see above).
+
+### The same numbers
+
+The app and the command line give the same documents. The test `tests/test_app_si_numbers.py` runs
+`si extract --json` and `si solve --json` as subprocesses and the app's controller in an offscreen
+window on the same project files (si-relaxed, si-tight, si-line, and si-ibis with the synthetic file
+imported into a temporary library), at the super quick and quick levels (and full on si-line), and
+requires the two documents to be equal once file paths, timings and cache counters are taken out.
+`tools/gui_check.py --only si` runs the whole flow offscreen (extract, solve, FAIL badges, a missing
+IBIS file, Cancel, stale marks, super quick) in about 15 s.
 
 ## Commands
 
@@ -960,7 +1021,7 @@ within its row's own limit (`tools/si_validation_table.py --check`).
 
 <!-- BEGIN si-validation-table (generated by tools/si_validation_table.py: do not edit by hand) -->
 
-424 rows: 388 pass, 16 fail, 14 deviation recorded, 2 UNVERIFIED, 2 gated elsewhere, 2 no feasible cross-check in 0.6.
+431 rows: 395 pass, 16 fail, 14 deviation recorded, 2 UNVERIFIED, 2 gated elsewhere, 2 no feasible cross-check in 0.6.
 
 | Id | Reference | Result | Acceptance | Class | Source | Status |
 |---|---|---|---|---|---|---|
@@ -1289,7 +1350,14 @@ within its row's own limit (`tools/si_validation_table.py --check`).
 | 2.6-known-delay microstrip | E4 M2 known answer: 50 % pad-to-pad delay T + (f_r - f_d) t_r (`test_si_service.py`) | 4.31e-12 s | ≤ 6.22e-12 s: the 2.5 crossing bounds + the timestep error over the slopes + the pads' C time constants | analytic | gate test | pass |
 | 2.6-timestep-reported every corner of the closed-form channel | E4 M2: every corner reports its h vs h/2 error (`test_si_service.py`) | holds | exact (present, finite, consistent) | analytic | gate test | pass |
 | 2.6-report every verdict with its source, the accuracy line | the HTML report's structure (`test_si_report.py`) | holds | exact | analytic | gate test | pass |
-| 2.6-report one offline page, only its own PNGs | the HTML report's structure (`test_si_report.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-report one offline page, no external reference | the HTML report's structure (`test_si_report.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots decimation within the bound keeps every turn over 1 % of the swing | the interactive plots embed the document's own data (waveforms, thresholds, driver levels, Z0 sections, sweep runs), decimated within the stated bound (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots embedded Z0 sections equal the document's | the interactive plots embed the document's own data (waveforms, thresholds, driver levels, Z0 sections, sweep runs), decimated within the stated bound (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots embedded waveform samples equal the CSV | the interactive plots embed the document's own data (waveforms, thresholds, driver levels, Z0 sections, sweep runs), decimated within the stated bound (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots no external reference, no image | the interactive plots embed the document's own data (waveforms, thresholds, driver levels, Z0 sections, sweep runs), decimated within the stated bound (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots sweep overlay: nominal and each run, from the shared CSV | the interactive plots embed the document's own data (waveforms, thresholds, driver levels, Z0 sections, sweep runs), decimated within the stated bound (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots thresholds and levels equal the document's | the interactive plots embed the document's own data (waveforms, thresholds, driver levels, Z0 sections, sweep runs), decimated within the stated bound (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots-browser headless Chromium: no console error, hover readout, zoom, theme | a headless Chromium draws the plots: no console error, the hover readout, zoom and reset, the theme (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
 | 2.7-ngspice si-line LINE | ngspice on the exported example channel, max step the native h (`test_si_export.py`) | 0.00171 of the swing | ≤ 0.01 of the swing: 1 % of the swing at every native sample (0.5 precedent) | spec criterion | gate test | pass |
 | 2.7-ngspice si-relaxed CLK | ngspice on the exported example channel, max step the native h (`test_si_export.py`) | 0.00307 of the swing | ≤ 0.01 of the swing: 1 % of the swing at every native sample (0.5 precedent) | spec criterion | gate test | pass |
 | 2.7-safety the example channels | the 0.5 exporter-safety check on builder output (`test_si_export.py`) | holds | exact (no .control, shell, .include, absolute path) | analytic | gate test | pass |
