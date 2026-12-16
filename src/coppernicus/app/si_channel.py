@@ -27,7 +27,6 @@ drawn (it may be another board's): the map says the result is stale instead.
 
 from __future__ import annotations
 
-import html
 import json
 import shutil
 from pathlib import Path
@@ -60,7 +59,7 @@ from coppernicus.engine import EngineError
 
 NOT_SOLVED = "Not solved"
 CANCELLED = "Cancelled: the previous result is kept as it was."
-MAP_HEIGHT = 220                    # px: the small map
+MAP_HEIGHT = 160                    # px: the small map, at least
 Key = Tuple[int, int]
 #: A section's verdict as the table reads it (the document's ``verdict``).
 VERDICT_TEXT = {SI.PASS: "PASS", SI.FAIL: "FAIL", SI.NOT_JUDGED: "not judged", SI.SHORT: "short stretch",
@@ -236,11 +235,13 @@ class SiChannelPage(QWidget):
 
         self.disclaimer = QLabel()                   # the super quick disclaimer, heading the page
         self.disclaimer.setWordWrap(True)
+        self.disclaimer.setTextFormat(Qt.PlainText)
         self.disclaimer.setProperty("role", "warn")
         self.disclaimer.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.disclaimer.hide()
         self.summary = QLabel(NOT_SOLVED)
         self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.PlainText)     # the document's words as they are
         self.summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.verdict = VerdictHeader(self.summary)
 
@@ -309,7 +310,8 @@ class SiChannelPage(QWidget):
         top = QSplitter(Qt.Horizontal)
         top.addWidget(self.map_slot)
         top.addWidget(profile)
-        top.setStretchFactor(1, 1)
+        top.setStretchFactor(0, 1)
+        top.setStretchFactor(1, 2)
         top.setChildrenCollapsible(False)
 
         # the sections, the details under them, and the cross-section of the selected one
@@ -324,7 +326,7 @@ class SiChannelPage(QWidget):
         self.table.setItemDelegateForColumn(self.COLUMNS.index("Verdict"), BadgeDelegate(self.table))
         self.table.itemSelectionChanged.connect(self._row_selected)
         self.details = QPlainTextEdit(readOnly=True)
-        self.details.setMaximumHeight(110)
+        self.details.setMaximumHeight(90)
         self.details.setPlaceholderText("The discontinuities and the material ranges")
         self.assumptions_button = QToolButton()
         self.assumptions_button.setText("Assumptions (0)")
@@ -371,7 +373,8 @@ class SiChannelPage(QWidget):
         self.body = QSplitter(Qt.Vertical)
         self.body.addWidget(top)
         self.body.addWidget(bottom)
-        self.body.setStretchFactor(1, 1)
+        self.body.setStretchFactor(0, 2)
+        self.body.setStretchFactor(1, 3)
         self.body.setChildrenCollapsible(False)
 
         layout = QVBoxLayout(self)
@@ -390,7 +393,8 @@ class SiChannelPage(QWidget):
         si.progress.connect(self._progress)
         si.estimate.connect(self._estimate)
         si.busy_changed.connect(self._busy)
-        QTimer.singleShot(0, self.place_level_choice)    # the SI setup's foot is made after this page
+        theme.signals.changed.connect(lambda *_: self._redraw())   # the plots follow the theme
+        QTimer.singleShot(0, self, self.place_level_choice)   # the SI setup's foot is made after this page
 
     # ------------------------------------------------------------------ the level, in the setup's foot
     def place_level_choice(self) -> bool:
@@ -497,7 +501,7 @@ class SiChannelPage(QWidget):
             return
         self._pending, self._running, self._cancel_asked = None, False, False
         self.progress_row.hide()
-        self.summary.setText(html.escape(getattr(error, "message", None) or str(error)))
+        self.summary.setText(getattr(error, "message", None) or str(error))
 
     def _cancelled(self, job: str) -> None:
         """A run stopped at a cancel (this page's Cancel, or another's while the extraction ran)."""
@@ -527,7 +531,7 @@ class SiChannelPage(QWidget):
         doc = r.extract_doc if r is not None else None
         if not doc or doc.get("error"):
             error = (doc or {}).get("error")
-            self.summary.setText(html.escape(f"{name}: {error['message']}") if error else NOT_SOLVED)
+            self.summary.setText(f"{name}: {error['message']}" if error else NOT_SOLVED)
             self.verdict.show_verdict(None, [])
             self.disclaimer.hide()
             self._clear()
@@ -538,7 +542,7 @@ class SiChannelPage(QWidget):
         self.disclaimer.setText("\n".join(lines))
         self.disclaimer.setVisible(bool(lines))
         verdict, stale = si.verdicts(name)["channel"]
-        self.summary.setText(html.escape(f"{name}: {doc.get('verdict_note', '')}"))
+        self.summary.setText(f"{name}: {doc.get('verdict_note', '')}")
         self.verdict.show_verdict(verdict, channel_cards(doc, run_doc), stale)
         if doc is not self._doc or r.held is not self._held:
             self._fill(name, r, doc, run_doc)
@@ -649,6 +653,11 @@ class SiChannelPage(QWidget):
         if self.map is not None:
             self.map.mark_section(key)
 
+    def _redraw(self) -> None:
+        if self._doc is not None:
+            self._draw_profile()
+            self._draw_cut(self.selected_section())
+
     def _draw_profile(self) -> None:
         self.profile_figure.clear()
         r = self._win.si.result(self._current()) if self._current() else None
@@ -690,7 +699,7 @@ class SiChannelPage(QWidget):
         if self.map is None:
             from coppernicus.app.si_map import ChannelMap
             self.map = ChannelMap(self.map_slot)
-            self.map.setFixedHeight(MAP_HEIGHT)
+            self.map.setMinimumHeight(MAP_HEIGHT)
             self.map_slot.layout().insertWidget(0, self.map)
             self.map.pad_picked.connect(self.pick_driver_at)
         return self.map
