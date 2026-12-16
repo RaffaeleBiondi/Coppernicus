@@ -203,7 +203,8 @@ judged and the exit code is never 1. See [the super quick level](#the-super-quic
 
 `--target 5` (`si extract`, `si solve`, `si sweep`, `si export`; the MCP tools' `target_pct`; the
 project's `si.options.target_pct`; not with `--quick` or `--super-quick`): the accuracy target, opt-in,
-for one line of a dense board in minutes with verdicts. The line is cut into cells of at most a
+for one line of a dense board with verdicts, faster than the quick level cold and seconds warm. The
+line is cut into cells of at most a
 tenth of the edge's rise time, each with a stated error. See [the accuracy target](#the-accuracy-target).
 
 ## Project keys
@@ -646,8 +647,8 @@ level and 114 s for the quick level (one worker); the dense board alone, 13 s ag
 ### The accuracy target
 
 `--target 5` (or `si.options.target_pct: 5`) is opt-in and cannot be combined with `--quick` or
-`--super-quick` (owner decisions 2026-12-16, 0.6.2). It is for judging one line of a dense board in
-minutes. 5 is the only target for now: the 2 and 1 % targets need a finer profile and full-accuracy
+`--super-quick` (owner decisions 2026-12-16, 0.6.2). It is for judging one line of a dense board
+faster than the quick level. 5 is the only target for now: the 2 and 1 % targets need a finer profile and full-accuracy
 representatives, which are not built. `quick_error_pct`, `merge_tolerance_pct` and
 `max_window_factor` stay expert overrides of the other levels.
 
@@ -893,7 +894,10 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   estimated: use it only for a first look ([above](#the-super-quick-level)).
 - **The accuracy target needs an edge.** Without one the channel runs the quick level and says so.
   A cell's Z0 is its average: a short excursion inside it is shown, not judged
-  ([above](#the-accuracy-target)). Only 5 % is built.
+  ([above](#the-accuracy-target)). Only 5 % is built. A cell is not judged when any one of its
+  representatives has no reliable estimate (a neighbour without a reference in its cut), so on a dense
+  board the target can leave more of the line not judged than the quick level, which loses only that
+  section.
 - **Closed-form discontinuities have validity ranges.** A pad whose radius is under 3 × its
   height above the reference, for example, is outside the range of its capacitance formula: the
   result carries a warning with the formula's known error at that ratio.
@@ -913,8 +917,8 @@ third of the way through its cut extractions (expect a few hours there; up to ab
 cache makes a second run much shorter. Start with `--super-quick` for a first look, use `--quick`
 to judge, and the full level near a limit.
 
-With `--target 5` (0.6.2), a ~9 cm line on a dense board: about 17 min cold (2 workers, under 8 GiB),
-25 s warm.
+With `--target 5` (0.6.2), a ~9 cm line on a dense board: about 17 min cold (2 workers, about 8 GiB),
+25 s warm; about half its length was judged (the quick level judges more of such a line: the limit above).
 
 ## Validation
 

@@ -346,3 +346,27 @@ def test_each_cell_s_stated_error_covers_the_full_level_and_2b_covers_the_wavefo
                 dv = max(dv, float(np.abs(f1 - f2).max()), float(np.abs(n1 - n2).max()))
             assert 100 * dv <= ex.target["waveform_bound_pct_of_swing"] + 1e-9, (t_r, dv)
     assert compared
+
+
+def test_the_target_through_sweep_export_estimate_and_the_project_key(tmp_path):
+    """si sweep, si export and the extraction estimate run at the target; a project with
+    si.options.target_pct and no level asked runs the target too."""
+    import test_si_sweep as TW
+    import yaml
+    path = TW._r_project(tmp_path)
+    doc = T.service.solve_si(path, sweep=["series_r_ohm"], target_pct=5, out_dir=tmp_path / "sweep")
+    assert doc["extraction_mode"]["mode"] == "target" and len(doc["runs"]) == 1 + len(TW.R_VALUES)
+    assert all(r.get("error") is None for r in doc["runs"])
+    cir = tmp_path / "r.cir"
+    exp = T.service.si_export_spice(path, None, str(cir), target_pct=5)
+    assert cir.is_file() and exp["corner"] == "nominal"
+    est = T.service.si_extract_estimate(path, target_pct=5)
+    assert "accuracy target" in est["channels"][0]["text"]
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    data["si"].setdefault("options", {})["target_pct"] = 5
+    Path(path).write_text(yaml.safe_dump(data), encoding="utf-8")
+    solved = T.service.solve_si(path, out_dir=tmp_path / "solve")
+    assert solved["extraction_mode"]["mode"] == "target"
+    assert solved["channels"][0]["extraction"]["target"]["cells_count"] >= 1
+    quick = T.service.solve_si(path, out_dir=tmp_path / "quick", quick=True)
+    assert quick["extraction_mode"]["mode"] == "quick"
