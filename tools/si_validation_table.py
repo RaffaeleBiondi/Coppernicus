@@ -562,14 +562,16 @@ GATES: Tuple[Gate, ...] = (
                      "test_si_plots.py::test_the_thresholds_and_the_driver_levels_are_the_documents",
                      "test_si_plots.py::test_the_z0_data_are_the_documents_sections_and_limits",
                      "test_si_plots.py::"
-                     "test_a_long_curve_is_decimated_within_the_bound_keeping_every_extreme",
+                     "test_a_long_curve_is_decimated_within_the_bound_keeping_every_turning_point",
                      "test_si_plots.py::test_the_page_has_no_external_reference_and_no_image",
                      "test_si_plots.py::"
-                     "test_the_sweep_overlay_holds_the_nominal_and_each_run_of_the_kind",
-                     "test_si_plots.py::"
-                     "test_a_headless_browser_draws_the_plots_and_reads_the_point_under_the_pointer"),
-       "the interactive plots embed the document's own data (waveforms, thresholds, Z0 sections, sweep "
-       "runs); the plot code's hover, zoom and theme run in a headless browser", "exact", ANALYTIC),
+                     "test_the_sweep_overlay_holds_the_nominal_and_each_run_of_the_kind"),
+       "the interactive plots embed the document's own data (waveforms, thresholds, driver levels, Z0 "
+       "sections, sweep runs), decimated within the stated bound", "exact", ANALYTIC),
+    _g("2.6-plots-browser", "test_si_plots.py::"
+                            "test_a_headless_browser_draws_the_plots_and_reads_the_point_under_the_pointer",
+       "a headless Chromium draws the plots: no console error, the hover readout, zoom and reset, the "
+       "theme", "exact", ANALYTIC),
     # ---- Task 2.7 SPICE export
     _g("2.7-ngspice", "test_si_export.py::test_gate_the_exported_example_channels_run_in_ngspice_as_natively",
        "ngspice on the exported example channel, max step the native h", "1 % of the swing at every native "

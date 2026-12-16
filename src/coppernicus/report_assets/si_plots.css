@@ -20,6 +20,7 @@ figure.siplot { margin: 14px 0; position: relative; }
 .siplot-panel .th { stroke: var(--fail); stroke-width: 1; stroke-dasharray: 5 3; }
 .siplot-panel text.th { fill: var(--fail); stroke: none; }
 .siplot-panel .level { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 1.5 3; }
+.siplot-panel text.level { fill: var(--muted); stroke: none; }
 .siplot-panel .curve { fill: none; stroke-width: 1.5; stroke-linejoin: round; }
 .siplot-panel .band { fill: var(--accent, var(--s0)); opacity: 0.28; }
 .siplot-panel .gap { fill: var(--fail); opacity: 0.14; }

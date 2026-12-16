@@ -1,6 +1,7 @@
 """The interactive plots of the SI HTML pages (Task 2.6, ``report.write_si_report`` and
 ``write_si_sweep_report``): the data inside the page are the document's own numbers (its waveform file,
-its Z0 sections and thresholds), decimated within the stated bound with every extreme kept; the page has no
+its Z0 sections, thresholds and driver levels), decimated within the stated bound keeping every turning point
+of more than the stated share of the swing; the page has no
 external reference; the plot code's pure functions run in node; a headless Chromium (offscreen) draws the
 page with no console error and a hover readout. Synthetic board only."""
 
@@ -15,12 +16,17 @@ import subprocess
 from importlib.resources import files
 from pathlib import Path
 
+import numpy as np
 import pytest
 from test_si_service import _line_channel, _project, _solve
 from test_si_sweep import _solve as _sweep
 
 from coppernicus import report
+from coppernicus.ibis_library import ENV_LIBRARY
 from coppernicus.report import write_si_report, write_si_sweep_report
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLES = ROOT / "examples" / "si"
 
 JS = files("coppernicus").joinpath("report_assets", "si_plots.js").read_text(encoding="utf-8")
 START, END = "// pure (no DOM", "// end pure"
@@ -43,6 +49,22 @@ def swept(tmp_path_factory):
         ch = _line_channel()
         ch["sweep"] = {"c_load_f": [3e-12, 6e-12]}
         doc = _sweep(_project(tmp, [ch]), sweep=["c_load_f"])
+    return tmp, doc
+
+
+@pytest.fixture(scope="module")
+def ibis_solved(tmp_path_factory):
+    """The si-ibis example (an IBIS driver, corners typ, min and max), super quick, with the synthetic IBIS
+    file imported into a temporary library (never the user's)."""
+    from coppernicus.service import ibis
+    from coppernicus.service import si as service
+
+    tmp = tmp_path_factory.mktemp("plots-ibis")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(ENV_LIBRARY, str(tmp / "library"))
+        mp.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path_factory.mktemp("si-cache-plots-ibis")))
+        ibis.import_ibis(EXAMPLES / "synthetic_io33.ibs")
+        doc = service.solve_si(EXAMPLES / "si-ibis.coppernicus.yml", super_quick=True, out_dir=tmp / "out")
     return tmp, doc
 
 
@@ -100,6 +122,30 @@ def test_the_thresholds_and_the_driver_levels_are_the_documents(solved, si_row):
     }
     drv = ch["model"]["driver"]
     assert [x["v"] for x in rx["levels"]] == [drv["v_low_v"], drv["v_high_v"]]
+    assert all(x["corners"] == ["nominal"] for x in rx["levels"])
+
+
+def test_an_ibis_drivers_levels_are_drawn_per_corner(ibis_solved):
+    """Review I2: an IBIS driver's levels are per corner (``model.driver.corners``), each level named with
+    the corners it holds for; the receiver's thresholds per corner as measured."""
+    tmp, doc = ibis_solved
+    (ch,) = doc["channels"]
+    assert list(ch["corners"]) == ["typ", "min", "max"]
+    (_, waves), *_ = _plots(write_si_report(doc, tmp / "i.html").read_text(encoding="utf-8"))
+    per = ch["model"]["driver"]["corners"]
+    want = {}
+    for corner in ch["corners"]:
+        for name, key in (("driver low", "v_low_v"), ("driver high", "v_high_v")):
+            want.setdefault((name, per[corner][key]), []).append(corner)
+    assert len({v for (_, v) in want}) > 2                    # the corners' levels differ (the file's)
+    for probe in waves["probes"]:
+        assert {(x["name"], x["v"]): x["corners"] for x in probe["levels"]} == want
+        assert probe["corners"] == ["typ", "min", "max"]
+    rx = next(p for p in waves["probes"] if p["role"] == "receiver")
+    for t in rx["thresholds"]:
+        for corner in t["corners"]:
+            edges = ch["corners"][corner]["probes"][rx["pin"]]["edges"]
+            assert any(e[{"VIL": "vinl_v", "VIH": "vinh_v"}[t["name"]]] == t["v"] for e in edges)
 
 
 def test_the_z0_data_are_the_documents_sections_and_limits(solved, si_row):
@@ -130,8 +176,8 @@ def test_the_z0_data_are_the_documents_sections_and_limits(solved, si_row):
     ]
 
 
-def test_a_long_curve_is_decimated_within_the_bound_keeping_every_extreme(solved, monkeypatch, si_row):
-    si_row("2.6-plots", case="decimation within the bound keeps every extreme")
+def test_a_long_curve_is_decimated_within_the_bound_keeping_every_turning_point(solved, monkeypatch, si_row):
+    si_row("2.6-plots", case="decimation within the bound keeps every turn over 1 % of the swing")
     tmp, doc = solved
     bound = 300
     monkeypatch.setattr(report, "SI_PLOT_MAX_SAMPLES", bound)
@@ -144,10 +190,69 @@ def test_a_long_curve_is_decimated_within_the_bound_keeping_every_extreme(solved
     assert c["t"][0] == ref["t"][0] and c["t"][-1] == ref["t"][-1]
     assert c["t"] == sorted(c["t"]) and set(c["t"]) <= set(ref["t"])
     at = {t: i for i, t in enumerate(ref["t"])}
+    kept = {at[t] for t in c["t"]}
     for pin, volts in c["v"].items():
         assert max(volts) == max(ref[pin]) and min(volts) == min(ref[pin])
         assert all(v == ref[pin][at[t]] for t, v in zip(c["t"], volts))
-    assert f"more than {bound} samples" in page and "no peak is lost" in page
+        swing = max(ref[pin]) - min(ref[pin])
+        turns = report._si_turns(np.array(ref[pin]), swing * c["turn_pct"] / 100)
+        assert set(turns) <= kept
+    assert c["turn_pct"] == 1.0
+    assert f"more than {bound} samples" in page and "every peak and dip it leaves by more than 1 % of" in page
+
+
+def _ringback(n=40_000, at=20_012):
+    """A step at sample ``at`` with an overshoot to 1.3 V and a ringback dip to 0.75 V inside the same
+    stretch of the decimation (the review's case), settling at 1.0 V."""
+    v = np.zeros(n)
+    v[at:] = 1.0
+    v[at + 3] = 1.3
+    v[at + 4 : at + 8] = [1.2, 1.0, 0.9, 0.8]
+    v[at + 8] = 0.75
+    v[at + 9 : at + 12] = [0.85, 0.95, 1.0]
+    return v
+
+
+@pytest.mark.parametrize("others", [0, 2])
+def test_a_ringback_dip_inside_one_stretch_survives_the_decimation(others):
+    """Review I1: a dip between the overshoot and the settled level, inside one stretch of the per-stretch
+    lowest and highest, is kept (one probe, and three probes sharing the bound)."""
+    v = _ringback()
+    volts = {"P0": v, **{f"P{k + 1}": np.sin(np.arange(len(v)) / (500.0 * (k + 1))) for k in range(others)}}
+    idx, pct = report._si_keep(volts, 4000)
+    assert len(idx) <= 4000 and pct == 1.0
+    assert {20_011, 20_015, 20_020} <= set(idx.tolist())         # the edge's foot, the overshoot, the dip
+    assert int(np.argmin(v[20_014:20_030])) + 20_014 == 20_020
+    note = report._si_decimation_note([{"samples": len(v), "shown": len(idx), "turn_pct": pct}])
+    assert "every peak and dip it leaves by more than 1 % of the probe's swing" in note
+
+
+def test_a_curve_that_turns_too_often_says_so():
+    """More turning points than half the bound at every share tried: the stretches only, and the page
+    says a peak and a dip inside one stretch may merge; a noisy settle raises the share, and the page says
+    which."""
+    n = 40_000
+    square = np.where((np.arange(n) // 3) % 2 == 0, 1.0, 0.0)          # 13,000 full-swing turns
+    idx, pct = report._si_keep({"P": square}, 4000)
+    assert pct is None and len(idx) <= 4000
+    note = report._si_decimation_note([{"samples": n, "shown": len(idx), "turn_pct": pct}])
+    assert "turn too often" in note and "may merge" in note and "more than 1 %" not in note
+    rng = np.random.default_rng(1)
+    noisy = np.concatenate([np.zeros(n // 2), np.ones(n // 2)]) + rng.uniform(-0.015, 0.015, n)
+    idx, pct = report._si_keep({"P": noisy}, 4000)
+    assert pct is not None and pct > 1.0 and len(idx) <= 4000
+    assert f"more than {pct:g} %" in report._si_decimation_note(
+        [{"samples": n, "shown": len(idx), "turn_pct": pct}])
+
+
+def test_the_turning_points_are_those_left_by_more_than_the_share():
+    v = np.array([0.0, 1.0, 0.95, 1.0, 0.0, 0.5, 0.45, 0.6, 0.0])
+    assert report._si_turns(v, 0.1) == [0, 1, 4, 7, 8]       # the 0.05 dips are not turns at 0.1
+    assert report._si_turns(v, 0.01) == [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert report._si_turns(np.array([0.0, np.nan, 1.0, 0.0]), 0.1) == [0, 2, 3]
+    assert report._si_turns(np.ones(5), 0.1) == []
+    flat = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.2])     # a flat dip and a flat peak: both ends of each
+    assert report._si_turns(flat, 0.1) == [0, 2, 3, 5, 6]
 
 
 def test_the_page_has_no_external_reference_and_no_image(solved, swept, si_row):
@@ -174,7 +279,7 @@ def test_the_sweep_overlay_holds_the_nominal_and_each_run_of_the_kind(swept, si_
     labels = [r["label"] for r in doc["runs"]]
     assert [c["label"] for c in overlay["curves"]] == labels
     ref = _csv_rows(doc["files"]["waveform_csv"])
-    for c in overlay["curves"]:
+    for c in overlay["curves"]:              # one corner per run: its label alone (sweep_labelled's rule)
         assert c["t"] == ref[(c["label"], "nominal")]["t"]
         assert all(c["v"][p] == ref[(c["label"], "nominal")][p] for p in c["v"])
     # each run's own section plots that run's rows only; a run that reused the extraction has no Z0 plot
@@ -219,6 +324,20 @@ console.log(JSON.stringify({
   zoomCorner: zoomAbout({x0: 0, x1: 10, y0: 0, y1: 10}, 0, 1, 0.5),
   at: [sectionAt(sec, 0.5).z_ohm, sectionAt(sec, 2).z_ohm, sectionAt(sec, 1) === sec[1], sectionAt(sec, 5)],
   text: [z0Text(sec[0]), z0Text(sec[1])],
+  big: (() => {                       // a long overlay: 33 curves of 4000 samples (132,000 values)
+    const arrays = [];
+    for (let c = 0; c < 33; c++)
+      arrays.push(Array.from({length: 4000}, (_, k) => Math.sin(k / 50 + c) + c / 100));
+    arrays[5][7] = null; arrays[9][3] = -7.5; arrays[30][3999] = 9.25;
+    return {range: finiteRange(arrays), n: arrays.reduce((a, b) => a + b.length, 0)};
+  })(),
+  empty: [finiteRange([[null, null], []]), finiteRange([]), finiteRange([[NaN, 2, Infinity]])],
+  guarded: (() => {
+    const done = [], failed = [];
+    const n = eachGuarded([1, 2, 3], (x) => { if (x === 2) throw new Error("bad " + x); done.push(x); },
+      (x, e) => failed.push([x, e.message]));
+    return {n, done, failed};
+  })(),
 }));
 """
 
@@ -263,6 +382,15 @@ def test_the_plot_code_zooms_about_the_pointer_and_reads_a_section(node_out):
     assert node_out["text"][1] == "no Z0: no reference under this section"
 
 
+def test_the_plot_code_bounds_a_long_overlay_and_draws_each_figure_on_its_own(node_out):
+    """Review I3: the bounds of 132,000 values by a loop (the spread form overflowed node's stack at
+    130,000), no finite value gives no bounds, and a figure that throws leaves the others drawn."""
+    big = node_out["big"]
+    assert big["n"] == 132_000 and big["range"] == [-7.5, 9.25]
+    assert node_out["empty"] == [None, None, [2, 2]]
+    assert node_out["guarded"] == {"n": 1, "done": [1, 3], "failed": [[2, "bad 2"]]}
+
+
 def _chromium():
     """A headless Chromium through Playwright, or a skip (offscreen only: never a window)."""
     sync = pytest.importorskip("playwright.sync_api")
@@ -293,7 +421,7 @@ def _chromium():
 def test_a_headless_browser_draws_the_plots_and_reads_the_point_under_the_pointer(
     solved, swept, tmp_path, si_row
 ):
-    si_row("2.6-plots", case="headless Chromium: no console error, hover readout, zoom, theme")
+    si_row("2.6-plots-browser", case="headless Chromium: no console error, hover readout, zoom, theme")
     pw, browser = _chromium()
     try:
         for name, (_tmp, doc), write in (
@@ -329,13 +457,13 @@ def test_a_headless_browser_draws_the_plots_and_reads_the_point_under_the_pointe
             )
             assert page.locator(".siplot-read").first.inner_text() == text
             # zoom by a dragged box, then reset
-            before = svg.locator("text").all_inner_texts()
+            before = svg.locator("text").all_text_contents()
             page.mouse.down()
             page.mouse.move(box["x"] + box["width"] * 0.6, box["y"] + box["height"] * 0.8, steps=4)
             page.mouse.up()
-            assert svg.locator("text").all_inner_texts() != before
+            assert svg.locator("text").all_text_contents() != before
             page.get_by_role("button", name="Reset zoom").first.click()
-            assert svg.locator("text").all_inner_texts() == before
+            assert svg.locator("text").all_text_contents() == before
             # the theme follows the page's: the curve colour is the theme's variable
             page.locator("#theme-toggle").click()
             assert page.evaluate("document.documentElement.dataset.theme") == "light"
@@ -359,3 +487,87 @@ def test_a_headless_browser_draws_the_plots_and_reads_the_point_under_the_pointe
     finally:
         browser.close()
         pw.stop()
+
+
+def test_a_headless_browser_draws_a_long_overlay_and_keeps_drawing_past_a_figure_that_fails(
+    solved, ibis_solved, tmp_path
+):
+    """Review I3 in the browser: a figure whose data cannot be drawn says so in its own body and the figures
+    after it still draw; an overlay of 33 curves of 4000 samples (132,000 values on one probe) draws with no
+    error. Review I2: an IBIS page names each driver level with the corners it holds for."""
+    pw, browser = _chromium()
+    try:
+        page_text = write_si_report(solved[1], tmp_path / "base.html").read_text(encoding="utf-8")
+        t = [k * 1e-12 for k in range(4000)]
+        big = {
+            "probes": [
+                {"pin": "U9.1", "role": "receiver", "corners": ["nominal"], "thresholds": [], "levels": []}
+            ],
+            "curves": [
+                {"label": f"run {c}", "run": "", "corner": "nominal", "samples": 4000, "shown": 4000,
+                 "turn_pct": None, "t": t, "v": {"U9.1": [math.sin(k / 50 + c) for k in range(4000)]}}
+                for c in range(33)
+            ],
+        }
+        broken = (
+            '<figure class="siplot" data-kind="waves"><div class="siplot-title">broken</div>'
+            '<div class="siplot-body"></div><script type="application/json" class="si-plot-data">'
+            '{"probes":[],"curves":null}</script></figure>'
+        )
+        at = page_text.index('<figure class="siplot"')
+        page_text = page_text[:at] + broken + report._si_plot("waves", big, "long", "long") + page_text[at:]
+        path = tmp_path / "guarded.html"
+        path.write_text(page_text, encoding="utf-8")
+        page = browser.new_page(viewport={"width": 1100, "height": 900})
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+        page.goto(path.as_uri())
+        figs = page.locator("figure.siplot")
+        assert figs.count() == 4
+        assert "This plot could not be drawn" in figs.nth(0).inner_text()
+        assert figs.nth(0).locator("svg").count() == 0
+        assert all(figs.nth(k).locator("svg").count() >= 1 for k in (1, 2, 3))
+        assert figs.nth(1).locator("path.curve").count() == 33
+        assert errors == [], errors
+        page.close()
+
+        ipath = write_si_report(ibis_solved[1], tmp_path / "ibis.html")
+        page = browser.new_page(viewport={"width": 1100, "height": 900})
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(ipath.as_uri())
+        texts = page.locator("figure.siplot[data-kind=waves] text.level").all_text_contents()
+        assert "driver low 0 V" in texts and "driver high 3.135 V (min)" in texts, texts
+        assert errors == [], errors
+        page.close()
+    finally:
+        browser.close()
+        pw.stop()
+
+
+def test_the_sweep_overlay_names_curves_as_the_png_and_the_app(tmp_path):
+    """Review M7: a run with one corner is named by its label alone, a run with several by "label corner",
+    as ``signal_integrity.sweep_labelled`` names them for the overlay PNG and the app."""
+    from coppernicus.results import SiCornerWaves
+    from coppernicus.signal_integrity import sweep_labelled
+
+    csv_path = tmp_path / "w.csv"
+    rows = ["run,corner,time_s,U1.1_v"]
+    runs = {"nominal": ["typ", "min", "max"], "R1 = 10 ohm": ["typ"]}
+    for label, corners in runs.items():
+        rows += [f"{label},{c},{k * 1e-12!r},{k * 0.1!r}" for c in corners for k in range(3)]
+    csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    doc = {
+        "kinds": ["series_r_ohm"],
+        "runs": [
+            {"label": label, "kind": "nominal" if label == "nominal" else "series_r_ohm",
+             "channel": {"corners": {c: {} for c in corners}, "probes": ["U1.1"],
+                         "waveform_csv": str(csv_path)}}
+            for label, corners in runs.items()
+        ],
+    }
+    (_, data), = _plots(report._si_overlay(doc, "series_r_ohm", {}))
+    want = [w.corner for label, corners in runs.items()
+            for w in sweep_labelled(label, [SiCornerWaves(c, 1e-12, [0.0], {}) for c in corners])]
+    assert [c["label"] for c in data["curves"]] == want == ["nominal typ", "nominal min", "nominal max",
+                                                           "R1 = 10 ohm"]

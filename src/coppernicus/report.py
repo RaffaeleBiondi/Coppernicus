@@ -917,40 +917,121 @@ def _si_read_waves(path, cache: Dict[str, Any]) -> SiWaves:
     return out
 
 
-def _si_keep(volts: Mapping[str, np.ndarray], limit: int) -> np.ndarray:
-    """The samples a curve keeps: all of them up to ``limit``; above it the first and last and, of each
-    stretch of equal length, the lowest and the highest sample of every probe, so every extreme stays."""
+#: The turning points a decimated curve keeps: every peak and dip the curve leaves by more than this share of
+#: its probe's swing (%); raised step by step (``SI_PLOT_TURN_STEPS``) when the turns alone would take more
+#: than half the bound, and dropped (only the stretches' lowest and highest) when even the last is too many.
+SI_PLOT_TURN_STEPS = (1.0, 2.0, 5.0, 10.0, 20.0, 50.0)
+
+
+def _si_turns(v: np.ndarray, h: float) -> List[int]:
+    """The indices of ``v``'s turning points that the curve leaves by more than ``h`` (volts) before it
+    turns back: each peak it falls more than ``h`` below, each dip it rises more than ``h`` above (and the
+    last extreme it reached); a flat one by both its ends. Samples that are not finite are passed over."""
+    fin = np.flatnonzero(np.isfinite(v))
+    if len(fin) < 2:
+        return []
+    w = v[fin]
+    d = np.diff(w)
+    # between two consecutive candidates the curve is monotonic, so its extremes are among them
+    cand = np.flatnonzero((d[:-1] * d[1:] <= 0) & ((d[:-1] != 0) | (d[1:] != 0))) + 1
+    seq = [0, *cand.tolist(), len(w) - 1]
+    turns: List[int] = []
+    trend, hi, lo, ext = 0, 0, 0, 0
+    for i in seq[1:]:
+        x = w[i]
+        if trend == 0:                       # no direction yet: wait for a move of more than h
+            if x > w[hi]:
+                hi = i
+            if x < w[lo]:
+                lo = i
+            if w[hi] - w[lo] > h:
+                turns.append(lo if lo < hi else hi)
+                trend, ext = (1, hi) if lo < hi else (-1, lo)
+        elif trend > 0:                      # rising: ext is the highest so far
+            if x > w[ext]:
+                ext = i
+            elif w[ext] - x > h:
+                turns.append(ext)
+                trend, ext = -1, i
+        else:                                # falling: ext is the lowest so far
+            if x < w[ext]:
+                ext = i
+            elif x - w[ext] > h:
+                turns.append(ext)
+                trend, ext = 1, i
+    if trend != 0:
+        turns.append(ext)
+    out = set()
+    for i in turns:                          # a flat peak or dip: both its ends (the edges leave from them)
+        a = b = i
+        while a > 0 and w[a - 1] == w[i]:
+            a -= 1
+        while b < len(w) - 1 and w[b + 1] == w[i]:
+            b += 1
+        out.update((a, b))
+    return sorted(int(fin[i]) for i in out)
+
+
+def _si_keep(volts: Mapping[str, np.ndarray], limit: int) -> Tuple[np.ndarray, Optional[float]]:
+    """The samples a curve keeps, and the share of the swing (%) its turning points were kept above (None:
+    every sample kept, or too many turns: the stretches only). All the samples up to ``limit``; above it the
+    first and the last, every turning point of every probe the curve leaves by more than that share of the
+    probe's swing (:func:`_si_turns`; 1 %, raised while those alone would take more than half of ``limit``),
+    and, of each stretch of equal length, the lowest and the highest sample of every probe (so each
+    probe's lowest and highest sample stays). At most ``limit`` samples."""
     n = len(next(iter(volts.values()))) if volts else 0
     if n <= limit:
-        return np.arange(n)
-    buckets = max(1, (limit - 2) // (2 * len(volts)))
-    keep = {0, n - 1}
+        return np.arange(n), None
+    turns: set = set()
+    pct: Optional[float] = None
+    for step in SI_PLOT_TURN_STEPS:
+        found: set = set()
+        for v in volts.values():
+            fin = v[np.isfinite(v)]
+            swing = float(fin.max() - fin.min()) if len(fin) else 0.0
+            if swing > 0:
+                found.update(_si_turns(v, swing * step / 100.0))
+        if len(found) <= limit // 2:
+            turns, pct = found, step
+            break
+    buckets = max(1, (limit - 2 - len(turns)) // (2 * len(volts)))
+    keep = {0, n - 1} | turns
     for b in range(buckets):
         lo, hi = b * n // buckets, (b + 1) * n // buckets
         for v in volts.values():
             seg = v[lo:hi]
-            if len(seg):
-                keep.update((lo + int(np.argmin(seg)), lo + int(np.argmax(seg))))
-    return np.array(sorted(keep))
+            if len(seg) and np.isfinite(seg).any():
+                keep.update((lo + int(np.nanargmin(seg)), lo + int(np.nanargmax(seg))))
+    return np.array(sorted(keep)), pct
 
 
 def _si_curve(label: str, run: str, corner: str, times: np.ndarray, volts: Mapping[str, np.ndarray],
               pins: Sequence[str]) -> Dict[str, Any]:
     cols = {p: volts[p] for p in pins if p in volts}
-    idx = _si_keep(cols, SI_PLOT_MAX_SAMPLES)
+    idx, pct = _si_keep(cols, SI_PLOT_MAX_SAMPLES)
     return {"label": label, "run": run, "corner": corner, "samples": len(times), "shown": len(idx),
-            "t": [_si_finite(float(x)) for x in times[idx]],
+            "turn_pct": pct, "t": [_si_finite(float(x)) for x in times[idx]],
             "v": {p: [_si_finite(float(x)) for x in c[idx]] for p, c in cols.items()}}
 
 
 def _si_probe_specs(ch: Mapping[str, Any]) -> List[Dict[str, Any]]:
-    """Per probe: its role and the thresholds (VIL, VIH) each corner's edges were measured against, and the
-    driver's levels, as the waveform PNG drew them."""
+    """Per probe: its role, the thresholds (VIL, VIH) each corner's edges were measured against, and the
+    driver's levels of each corner (an IBIS driver's are per corner, under ``model.driver.corners``; a simple
+    driver's the same at every corner), each with the corners it holds for, as the waveform PNG drew them."""
     corners = ch.get("corners", {})
     drv = (ch.get("model") or {}).get("driver") or {}
-    levels = [{"name": name, "v": drv[key]} for name, key in (("driver low", "v_low_v"),
-                                                              ("driver high", "v_high_v"))
-              if _si_finite(drv.get(key)) is not None]
+    per = drv.get("corners") or {}
+    lv: Dict[Tuple[str, float], List[str]] = {}
+    for corner in corners or [""]:
+        src = per.get(corner) or {}
+        for name, key in (("driver low", "v_low_v"), ("driver high", "v_high_v")):
+            v = _si_finite(src.get(key))
+            v = _si_finite(drv.get(key)) if v is None else v
+            if v is not None:
+                lv.setdefault((name, v), [])
+                if corner and corner not in lv[(name, v)]:
+                    lv[(name, v)].append(corner)
+    levels = [{"name": name, "v": v, "corners": cs} for (name, v), cs in lv.items()]
     specs = []
     for pin in ch.get("probes", []):
         found: Dict[Tuple[str, float], List[str]] = {}
@@ -971,13 +1052,21 @@ def _si_probe_specs(ch: Mapping[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _si_decimation_note(curves: Sequence[Mapping[str, Any]]) -> str:
+    """What the page says of the decimation (:func:`_si_keep`), from what each cut curve kept."""
     cut = [c for c in curves if c["shown"] < c["samples"]]
     if not cut:
         return "Every sample of every curve is shown."
     most = max(c["samples"] for c in cut)
-    return (f"{len(cut)} of {len(curves)} curve(s) have more than {SI_PLOT_MAX_SAMPLES} samples (up to "
-            f"{most}); each is shown with at most {SI_PLOT_MAX_SAMPLES}, keeping the lowest and the highest "
-            "sample of every probe in each stretch, so no peak is lost. The CSV holds every sample.")
+    head = (f"{len(cut)} of {len(curves)} curve(s) have more than {SI_PLOT_MAX_SAMPLES} samples (up to "
+            f"{most}); each is shown with at most {SI_PLOT_MAX_SAMPLES}: its first and last sample, ")
+    pcts = [c.get("turn_pct") for c in cut]
+    turns = (f"every peak and dip it leaves by more than {max(p for p in pcts if p is not None):g} % of the "
+             "probe's swing, " if any(p is not None for p in pcts) else "")
+    many = sum(p is None for p in pcts)
+    many = (f" {many} curve(s) turn too often for that: they keep only the lowest and highest sample of "
+            "each stretch, so a peak and a dip inside one stretch may merge." if many else "")
+    return (head + turns + "and the lowest and highest sample of every probe in each stretch of equal "
+            f"length.{many} The tables and the CSV hold every value.")
 
 
 def _si_plot(kind: str, data: Mapping[str, Any], title: str, caption: str, note: str = "") -> str:
@@ -1231,13 +1320,14 @@ def _si_overlay(doc: Mapping[str, Any], kind: str, cache: Dict[str, Any]) -> str
     if base is None:
         return ""
     series = []
-    for r in runs:
-        for corner in r["channel"].get("corners", {}):
-            label = r["label"] if corner == "nominal" else f"{r['label']} · {corner}"
+    for r in runs:                       # named as signal_integrity.sweep_labelled names them (PNG, app)
+        corners = list(r["channel"].get("corners", {}))
+        for corner in corners:
+            label = f"{r['label']} {corner}" if len(corners) > 1 else r["label"]
             series.append((label, r["label"], corner))
     return _si_waves_figure(base, f"Overlay of the {kind} sweep", series, cache,
-                            "Overlay of the sweep (the nominal and each run, per probe); the receiver's "
-                            "thresholds dashed, the driver's levels dotted.")
+                            "Overlay of the sweep (the nominal and each run, per probe); the nominal run's "
+                            "receiver thresholds dashed and driver levels dotted.")
 
 
 def write_si_sweep_report(doc: Mapping[str, Any], path, *, project: str = "", board_name: str = "",

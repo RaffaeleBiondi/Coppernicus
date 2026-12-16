@@ -74,6 +74,29 @@
     return `Z0 ${band}${rel}; section ${s.layer}, ${fmtNum(s.width_mm, 3)} mm wide, ${fmtNum(s.start_mm, 5)} to ${fmtNum(s.end_mm, 5)} mm`
       + `${s.net ? ", net " + s.net : ""}; ${acc}${verdict ? "; verdict " + verdict : ""}${s.verdict_reason ? " (" + s.verdict_reason + ")" : ""}`;
   }
+  // The lowest and highest finite number over the arrays given (a loop: no spread, which overflows the call
+  // stack on long arrays), or null when there is none.
+  function finiteRange(arrays) {
+    let lo = Infinity, hi = -Infinity;
+    for (const a of arrays) {
+      for (let k = 0; k < a.length; k++) {
+        const v = a[k];
+        if (v === null || v === undefined || !isFinite(v)) continue;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+    }
+    return lo <= hi ? [lo, hi] : null;
+  }
+  // Each item through build(item); one that throws is handed to fail(item, error) and the rest go on.
+  // Returns the number that failed.
+  function eachGuarded(items, build, fail) {
+    let failed = 0;
+    for (const item of items) {
+      try { build(item); } catch (e) { failed++; fail(item, e); }
+    }
+    return failed;
+  }
   // end pure
 
   if (typeof document === "undefined") return;
@@ -228,7 +251,7 @@
       const b = el("button", "legend"), sw = el("span", "swatch");
       sw.style.borderTopColor = `var(--s${i % COLORS})`;
       const dash = DASHES[Math.floor(i / COLORS) % DASHES.length];
-      if (dash) sw.style.borderTopStyle = "dashed";
+      if (dash) sw.style.borderTopStyle = dash === DASHES[1] ? "dashed" : "dotted";
       b.type = "button"; b.setAttribute("aria-pressed", "true");
       b.append(sw, document.createTextNode(c.label));
       b.title = `${c.samples} samples${c.shown < c.samples ? `, ${c.shown} shown` : ""}`;
@@ -239,20 +262,26 @@
       bar.appendChild(b);
     });
     body.append(bar);
-    const tMax = Math.max(...curves.map((c) => c.t[c.t.length - 1])), tMin = Math.min(...curves.map((c) => c.t[0]));
+    const tr = finiteRange(curves.map((c) => c.t));
+    if (!tr) { body.append(el("p", "muted", "No sample to draw.")); return; }
+    const [tMin, tMax] = tr;
     const { scale, unit } = timeUnit(Math.max(tMax - tMin, 1e-12));
+    const [x0, x1] = tMax > tMin ? [tMin / scale, tMax / scale] : pad(tMin / scale, tMax / scale, 0.5);
     data.probes.forEach((p) => {
-      const ys = [];
-      curves.forEach((c) => (c.v[p.pin] || []).forEach((v) => { if (v !== null) ys.push(v); }));
-      p.thresholds.forEach((t) => ys.push(t.v));
-      p.levels.forEach((t) => ys.push(t.v));
-      const [y0, y1] = pad(Math.min(...ys), Math.max(...ys), 0.06);
+      const yr = finiteRange([...curves.map((c) => c.v[p.pin] || []), p.thresholds.map((t) => t.v), p.levels.map((t) => t.v)]);
+      if (!yr) { body.append(el("p", "muted", `${p.pin}: no finite sample to draw.`)); return; }
+      const [y0, y1] = pad(yr[0], yr[1], 0.06);
       const frame = createFrame(body, {
         height: 250, label: `Waveform at ${p.pin}`, xLabel: `time (${unit})`, yLabel: `${p.pin} (V)`,
-        bounds: { x0: tMin / scale, x1: tMax / scale, y0, y1 },
+        bounds: { x0, x1, y0, y1 },
         xFmt: (v) => fmtNum(v, 4), yFmt: (v) => fmtNum(v, 4),
         draw(g, X, Y, view, area) {
-          p.levels.forEach((l) => svgEl("line", { class: "level", x1: area.l, x2: area.r, y1: Y(l.v), y2: Y(l.v) }, g));
+          p.levels.forEach((l) => {
+            svgEl("line", { class: "level", x1: area.l, x2: area.r, y1: Y(l.v), y2: Y(l.v) }, g);
+            const all = (l.corners || []).length === (p.corners || []).length;
+            svgEl("text", { class: "level", x: area.l + 4, y: Y(l.v) - 3 }, g).textContent =
+              `${l.name} ${fmtNum(l.v)} V${all ? "" : " (" + l.corners.join(", ") + ")"}`;
+          });
           p.thresholds.forEach((t) => {
             svgEl("line", { class: "th", x1: area.l, x2: area.r, y1: Y(t.v), y2: Y(t.v) }, g);
             const all = t.corners.length === (p.corners || []).length;
@@ -277,7 +306,7 @@
           const n = nearestSample(curves, p.pin, xd * scale, yd, sx / scale, sy);
           if (!n) return null;
           const t = n.curve.t[n.index], v = n.curve.v[p.pin][n.index];
-          return { x: t / scale, y: v, text: `${n.curve.label}, ${p.pin}${p.role ? " (" + p.role + ")" : ""}: t = ${fmtNum(t / scale)} ${unit}, V = ${fmtNum(v, 5)} V` };
+          return { x: t / scale, y: v, text: `${n.curve.label}, ${p.pin}${p.role ? " (" + p.role + ")" : ""}: t = ${fmtNum(t / scale, 6)} ${unit}, V = ${fmtNum(v, 5)} V` };
         },
         onText: (t) => { read.textContent = t || hint; },
       });
@@ -300,9 +329,8 @@
     body.append(bar);
     const limits = data.limits || [], hasLimits = limits.length > 0;
     data.routes.forEach((r) => {
-      const zs = limits.map((l) => l.v);
-      r.sections.forEach((s) => { [s.z_ohm, s.z_low_ohm, s.z_high_ohm].forEach((z) => { if (z !== null && z !== undefined) zs.push(z); }); });
-      const [y0, y1] = zs.length ? pad(Math.min(...zs), Math.max(...zs), 0.2) : [0, 100];
+      const zr = finiteRange([limits.map((l) => l.v), ...r.sections.map((s) => [s.z_ohm, s.z_low_ohm, s.z_high_ohm])]);
+      const [y0, y1] = zr ? pad(zr[0], zr[1], 0.2) : [0, 100];
       const marks = (x) => r.markers.filter((m) => x >= m.start_mm && x <= m.end_mm);
       body.append(el("div", "siplot-title", r.name));
       const frame = createFrame(body, {
@@ -343,13 +371,16 @@
     body.append(read);
   }
 
-  function start() {
-    document.querySelectorAll("figure.siplot").forEach((fig) => {
+  function start() {               // each figure on its own: one that cannot be drawn says so, the others draw
+    eachGuarded(document.querySelectorAll("figure.siplot"), (fig) => {
       const script = fig.querySelector("script.si-plot-data");
       if (!script || fig.dataset.drawn) return;
       fig.dataset.drawn = "1";
       const data = JSON.parse(script.textContent);
       if (fig.dataset.kind === "waves") buildWaves(fig, data); else buildZ0(fig, data);
+    }, (fig, e) => {
+      const body = fig.querySelector(".siplot-body") || fig;
+      body.replaceChildren(el("p", "fail", `This plot could not be drawn: ${e && e.message ? e.message : e}`));
     });
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start); else start();
