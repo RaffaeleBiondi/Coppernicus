@@ -231,8 +231,9 @@ curves were cut and from how many samples; the CSV holds every sample. In a swee
 nominal's extraction shows no Z0 profile of its own (it is the nominal's).
 
 The plots need JavaScript; without it the tables hold the numbers. They are checked in a headless Chromium
-(no console error, the hover readout, zoom and reset). The desktop app has no SI pages before 0.6.x, and
-the MCP SI tools write the PNG and CSV files but no page.
+(no console error, the hover readout, zoom and reset). The desktop app's SI pages (0.6.x) show the same
+waveforms with the same hover readout and their Export… writes this page; the MCP SI tools write the
+PNG and CSV files but no page.
 
 ## Documentation
 

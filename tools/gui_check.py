@@ -3096,22 +3096,27 @@ SI_DIR = ROOT / "examples" / "si"
 
 def run_si(window, check: Checks, args, out: Path):
     """The Signal integrity pages on examples/si (synthetic boards only), offscreen, with the extraction
-    cache and the IBIS library under ``out``: si-relaxed at Quick (the level preselected Quick; Extract
-    lines: the Channel page with its rows and PASS, a row selected and its cut drawn; Solve SI: the
-    Waveforms page with its panels, measurements, verdicts and PASS), an edited stimulus (stale marks),
-    si-tight (FAIL on both pages), si-ibis with an empty library (not solved, with the hint) then with the
-    synthetic file imported (PASS), a Cancelled extraction (the previous result kept) and Super quick on
-    the smallest project (no PASS anywhere).
+    cache under ``out`` and the IBIS library in a temporary folder: si-relaxed at Quick (the level is
+    preselected Quick; Extract lines: the Channel page with its rows and PASS, a row selected and its cut
+    drawn; Solve SI: the Waveforms page with its panels, measurements, verdicts and PASS), an edited
+    stimulus (stale marks), si-tight (FAIL on both pages), si-ibis with an empty library (not solved,
+    with the hint) then with the synthetic file imported (PASS), a Cancelled extraction (the previous
+    result kept) and Super quick on the smallest project (no PASS anywhere).
 
-    Measured cold (the extraction cache empty, offscreen): see the commit message of Task 2.5 and the
-    time the scenario prints."""
+    Measured cold on macOS (Apple silicon, Quick, the extraction cache empty, offscreen): 14 s for this
+    scenario (`--only si`), 205 s for the whole run with it, under the default `--timeout` of 300 s, so
+    that default is unchanged."""
     import os
+
+    # The library may not sit in a folder holding a project file (the run's --out does: the other
+    # scenarios save projects there), so it goes in a folder of its own, removed at the end.
+    import tempfile
     import time as _time
 
     from PySide6.QtWidgets import QApplication
 
     from coppernicus.service import ibis as ibis_library
-    cache, library = out / "si-cache", out / "si-ibis-library"
+    cache, library = out / "si-cache", Path(tempfile.mkdtemp(prefix="coppernicus-gui-ibis-")) / "library"
     saved = {k: os.environ.get(k) for k in ("COPPERNICUS_CACHE_DIR", "COPPERNICUS_IBIS_LIBRARY")}
     os.environ["COPPERNICUS_CACHE_DIR"] = str(cache)
     os.environ["COPPERNICUS_IBIS_LIBRARY"] = str(library)
@@ -3155,7 +3160,8 @@ def run_si(window, check: Checks, args, out: Path):
         axes = channel.cut_figure.axes
         check("si: a row selected, its cut is drawn",
               bool(rows) and channel.selected_section() == rows[0] and bool(axes)
-              and bool(axes[0].patches or axes[0].lines or axes[0].collections), str(channel.selected_section()))
+              and bool(axes[0].patches or axes[0].lines or axes[0].collections),
+              str(channel.selected_section()))
         check("si: the small board map highlights the channel", bool(channel.map.highlighted),
               str(len(channel.map.highlighted)))
         ended = run("solve_si")
@@ -3232,6 +3238,7 @@ def run_si(window, check: Checks, args, out: Path):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        shutil.rmtree(library.parent, ignore_errors=True)
 
 
 def main(argv=None) -> int:

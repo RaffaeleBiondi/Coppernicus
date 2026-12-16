@@ -98,8 +98,8 @@ def _isolated(tmp_path, monkeypatch):
 
 
 def _cli(verb, project, level, out):
-    run = subprocess.run([sys.executable, "-m", "coppernicus", "si", verb, project, "--json", "--out", str(out),
-                          *FLAGS[level]], capture_output=True, text=True, timeout=1800)
+    run = subprocess.run([sys.executable, "-m", "coppernicus", "si", verb, project, "--json",
+                          "--out", str(out), *FLAGS[level]], capture_output=True, text=True, timeout=1800)
     assert run.returncode in (0, 1, 3), run.stderr[-2000:]    # 1: a limit failed, 3: an item not judged
     return json.loads(run.stdout)
 
@@ -135,7 +135,7 @@ def test_app_numbers_equal_the_cli(project, level, tmp_path):
     for name in cli_extract:
         pairs = (("extract", app["extract"][name], cli_extract[name]),
                  ("solve", app["solve"][name], cli_solve[name]),
-                 # the extraction a solve made is the one the CLI's solve made (the Channel page after Solve SI)
+                 # the extraction a solve made is the CLI solve's (the Channel page after Solve SI)
                  ("solve extraction", app["solve_extraction"][name], cli_solve[name].get("extraction")))
         for what, mine, theirs in pairs:
             diff = differences(normal(mine, tmp_path), normal(theirs, tmp_path))

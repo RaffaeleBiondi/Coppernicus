@@ -621,7 +621,8 @@ def main(argv=None) -> int:
                  and channel.profile_figure.axes[0].lines, "the Channel page shows no PASS and profile")
             channel.table.selectRow(0)
             settle()
-            need(channel.cut_figure.axes and channel.map.highlighted, "no cut drawn, or no channel on the map")
+            need(channel.cut_figure.axes and channel.map.highlighted,
+                 "no cut drawn, or no channel on the map")
             save(window, "si-1-channel", "")
             run("solve_si")
             doc = (si.result("CLK").solve_doc if si.result("CLK") else None) or {}

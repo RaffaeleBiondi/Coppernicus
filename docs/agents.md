@@ -14,8 +14,8 @@ teaches an agent the workflow and the rules (verdicts only against the user's li
 current-density default as attention only, mean |J| rather than peaks).
 Install it with `cp -r skills/analyzing-pdn-with-coppernicus ~/.claude/skills/`.
 
-From 0.6 the server also analyses signal integrity (single lines; the app's SI pages come in
-0.6.x): see [Signal integrity](#signal-integrity). Its skill,
+From 0.6 the server also analyses signal integrity (single lines; the app's SI pages show the
+same numbers): see [Signal integrity](#signal-integrity). Its skill,
 [`skills/analyzing-si-with-coppernicus`](../skills/analyzing-si-with-coppernicus/SKILL.md),
 installs the same way (`cp -r skills/analyzing-si-with-coppernicus "$HOME/.claude/skills/"`).
 
