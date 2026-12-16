@@ -671,7 +671,7 @@ def test_the_cli_runs_the_sweep_with_its_report_and_verdict_table(tmp_path, caps
     assert {r["run"] for r in table} == {"nominal", "R1 = 22 ohm"}
     assert any(r["verdict"] == "fail" and r["item"] == "delay_50_s" for r in table)      # delay_max_s's
     page = (tmp_path / "r.html").read_text(encoding="utf-8")
-    assert "R1 = 22 ohm" in page and "data:image/png;base64," in page and "Comparison" in page
+    assert "R1 = 22 ohm" in page and 'class="si-plot-data"' in page and "Comparison" in page
     assert doc["report_file"].endswith("r.html") and doc["csv_file"].endswith("v.csv")
     assert "corner nominal, edge 0 (rising)" in page                       # Step E review W M3
     code = cli.main(["si", "sweep", str(path), "--out", str(out)])

@@ -871,14 +871,171 @@ def _si_num(x, fmt: str = ".4g", scale: float = 1.0) -> str:
     return "–" if x is None else format(x * scale, fmt)
 
 
-def _si_figure(png: str, caption: str, name: str) -> str:
-    """A PNG the solve wrote, inside the page (a data URI), or nothing when it is missing."""
-    p = Path(png or "")
-    if not p.is_file():
+#: The most samples one waveform curve keeps in the page (the size bound); a longer curve is decimated.
+SI_PLOT_MAX_SAMPLES = 4000
+
+
+def _si_finite(x):
+    """A number for the page's JSON, or None for a value JSON cannot hold (NaN, infinity)."""
+    return x if isinstance(x, (int, float)) and math.isfinite(x) else None
+
+
+def _si_json(obj) -> str:
+    """``obj`` as JSON that is safe inside a ``<script>`` element (no ``<`` and no non-ASCII character)."""
+    return json.dumps(obj, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
+
+
+SiWaves = Dict[Tuple[str, str], Tuple[np.ndarray, Dict[str, np.ndarray]]]
+
+
+def _si_read_waves(path, cache: Dict[str, Any]) -> SiWaves:
+    """The waveform CSV a solve or a sweep wrote, as {(run, corner): (times_s, {pin: volts})} (run "" for a
+    solve's file); a missing or unreadable file is {}. The lines of a disclaimer (``# ...``) are skipped."""
+    key = str(path or "")
+    if key in cache:
+        return cache[key]
+    out: SiWaves = {}
+    cache[key] = out
+    if not key or not Path(key).is_file():
+        return out
+    import csv
+    try:
+        with open(key, newline="", encoding="utf-8") as fh:
+            rows = [r for r in csv.reader(fh) if r and not r[0].startswith("#")]
+        head, rows = rows[0], rows[1:]
+        c_run, c_corner, c_t = (head.index("run") if "run" in head else None), head.index("corner"), \
+            head.index("time_s")
+        pins = {k: h[:-2] for k, h in enumerate(head) if h.endswith("_v")}
+        groups: Dict[Tuple[str, str], List[List[str]]] = {}
+        for r in rows:
+            groups.setdefault((r[c_run] if c_run is not None else "", r[c_corner]), []).append(r)
+        for k, g in groups.items():
+            out[k] = (np.array([float(r[c_t]) for r in g]),
+                      {pin: np.array([float(r[i]) for r in g]) for i, pin in pins.items()})
+    except (OSError, ValueError, IndexError):
+        out.clear()
+    return out
+
+
+def _si_keep(volts: Mapping[str, np.ndarray], limit: int) -> np.ndarray:
+    """The samples a curve keeps: all of them up to ``limit``; above it the first and last and, of each
+    stretch of equal length, the lowest and the highest sample of every probe, so every extreme stays."""
+    n = len(next(iter(volts.values()))) if volts else 0
+    if n <= limit:
+        return np.arange(n)
+    buckets = max(1, (limit - 2) // (2 * len(volts)))
+    keep = {0, n - 1}
+    for b in range(buckets):
+        lo, hi = b * n // buckets, (b + 1) * n // buckets
+        for v in volts.values():
+            seg = v[lo:hi]
+            if len(seg):
+                keep.update((lo + int(np.argmin(seg)), lo + int(np.argmax(seg))))
+    return np.array(sorted(keep))
+
+
+def _si_curve(label: str, run: str, corner: str, times: np.ndarray, volts: Mapping[str, np.ndarray],
+              pins: Sequence[str]) -> Dict[str, Any]:
+    cols = {p: volts[p] for p in pins if p in volts}
+    idx = _si_keep(cols, SI_PLOT_MAX_SAMPLES)
+    return {"label": label, "run": run, "corner": corner, "samples": len(times), "shown": len(idx),
+            "t": [_si_finite(float(x)) for x in times[idx]],
+            "v": {p: [_si_finite(float(x)) for x in c[idx]] for p, c in cols.items()}}
+
+
+def _si_probe_specs(ch: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Per probe: its role and the thresholds (VIL, VIH) each corner's edges were measured against, and the
+    driver's levels, as the waveform PNG drew them."""
+    corners = ch.get("corners", {})
+    drv = (ch.get("model") or {}).get("driver") or {}
+    levels = [{"name": name, "v": drv[key]} for name, key in (("driver low", "v_low_v"),
+                                                              ("driver high", "v_high_v"))
+              if _si_finite(drv.get(key)) is not None]
+    specs = []
+    for pin in ch.get("probes", []):
+        found: Dict[Tuple[str, float], List[str]] = {}
+        role = None
+        for corner, c in corners.items():
+            probe = (c.get("probes") or {}).get(pin) or {}
+            role = role or probe.get("role")
+            for edge in probe.get("edges", []):
+                for name, key in (("VIL", "vinl_v"), ("VIH", "vinh_v")):
+                    v = _si_finite(edge.get(key))
+                    if v is not None and corner not in found.setdefault((name, v), []):
+                        found[(name, v)].append(corner)
+        specs.append({"pin": pin, "role": role or "", "corners": list(corners),
+                      "thresholds": [{"name": n, "v": v, "corners": cs}
+                                     for (n, v), cs in sorted(found.items())],
+                      "levels": levels})
+    return specs
+
+
+def _si_decimation_note(curves: Sequence[Mapping[str, Any]]) -> str:
+    cut = [c for c in curves if c["shown"] < c["samples"]]
+    if not cut:
+        return "Every sample of every curve is shown."
+    most = max(c["samples"] for c in cut)
+    return (f"{len(cut)} of {len(curves)} curve(s) have more than {SI_PLOT_MAX_SAMPLES} samples (up to "
+            f"{most}); each is shown with at most {SI_PLOT_MAX_SAMPLES}, keeping the lowest and the highest "
+            "sample of every probe in each stretch, so no peak is lost. The CSV holds every sample.")
+
+
+def _si_plot(kind: str, data: Mapping[str, Any], title: str, caption: str, note: str = "") -> str:
+    """A figure the page's script draws from ``data`` (the document's own numbers, as JSON in the page)."""
+    return (f'<figure class="siplot" data-kind="{kind}"><div class="siplot-title">{_si_esc(title)}</div>'
+            '<div class="siplot-body"></div>'
+            '<noscript><p class=muted>The plot needs JavaScript; the tables below hold the numbers.</p>'
+            f"</noscript><figcaption>{_si_esc(caption)}{(' ' + _si_esc(note)) if note else ''}</figcaption>"
+            f'<script type="application/json" class="si-plot-data">{_si_json(data)}</script></figure>')
+
+
+def _si_waves_figure(ch: Mapping[str, Any], title: str, series: Sequence[Tuple[str, str, str]],
+                     cache: Dict[str, Any], caption: str) -> str:
+    """The waveform plot of a channel: one panel per probe, one curve per entry of ``series`` ((label, run,
+    corner)); the thresholds drawn and named; nothing (a note) when the CSV the solve wrote is not there."""
+    waves = _si_read_waves(ch.get("waveform_csv"), cache)
+    pins = list(ch.get("probes", []))
+    curves = [_si_curve(label, run, corner, *waves[(run, corner)], pins)
+              for label, run, corner in series if (run, corner) in waves]
+    if not curves:
+        gone = Path(ch.get("waveform_csv") or "").name
+        return (f"<p class=muted>No waveform plot: the waveform file ({_si_esc(gone)}) "
+                "was not found next to the document.</p>")
+    data = {"probes": _si_probe_specs(ch), "curves": curves}
+    return _si_plot("waves", data, title, caption, _si_decimation_note(curves))
+
+
+def _si_z0_data(ch: Mapping[str, Any]) -> Dict[str, Any]:
+    """The Z0 profile of every route as the document holds it: per section its place along the route, Z0, the
+    band of its estimate, its accuracy class and verdict; the discontinuities and the Z0 limits."""
+    ext = ch.get("extraction") or {}
+    legs = {leg["index"]: leg for leg in ext.get("legs", [])}
+    keys = ("start_mm", "end_mm", "layer", "width_mm", "z_ohm", "z_low_ohm", "z_high_ohm", "estimate_pct",
+            "estimate_reliable", "accuracy", "accuracy_reason", "verdict", "verdict_reason", "no_reference")
+    routes = []
+    for r in ext.get("routes", []):
+        sections = []
+        for k, idx in enumerate(r["legs"]):
+            off, leg = r["offsets_mm"][k], legs.get(idx, {})
+            for s in leg.get("segments", []):
+                d = {key: _si_finite(s[key]) if isinstance(s.get(key), float) else s.get(key) for key in keys}
+                d.update(start_mm=off + s["start_mm"], end_mm=off + s["end_mm"], leg=idx, net=leg.get("net"))
+                sections.append(d)
+        routes.append({"name": r["name"], "length_mm": r["length_mm"], "sections": sections,
+                       "markers": [{"kind": m["kind"], "start_mm": m["start_mm"], "end_mm": m["end_mm"],
+                                    "items": m["items"]} for m in r.get("markers", [])]})
+    lim = ext.get("z0_limits") or {}
+    return {"routes": routes,
+            "limits": [{"name": k, "v": v} for k, v in sorted(lim.items()) if v is not None]}
+
+
+def _si_z0_figure(ch: Mapping[str, Any]) -> str:
+    data = _si_z0_data(ch)
+    if not data["routes"]:
         return ""
-    data = base64.b64encode(p.read_bytes()).decode("ascii")
-    return (f'<figure><img class="plot" src="data:image/png;base64,{data}" alt="{_si_esc(caption)} of '
-            f'{_si_esc(name)}"><figcaption>{_si_esc(caption)}</figcaption></figure>')
+    return _si_plot("z0", data, "Z0 profile along each route",
+                    "Z0 profile along each route (si extract's): a step per section, its estimate as a band, "
+                    "dashed where the section is not within the extraction target, the Z0 limits dashed red.")
 
 
 def _si_table(head: str, columns: Sequence[str], rows: Sequence[str], note: str = "") -> str:
@@ -894,10 +1051,12 @@ def _si_mode_line(doc: Mapping[str, Any]) -> str:
     return f"<p class=accuracy>Extraction: {_si_esc(mode['text'])}</p>" if mode.get("text") else ""
 
 
+
+
 def _si_page_top(head: str, where: str, doc: Mapping[str, Any]) -> List[str]:
     """:func:`_page_top` of an SI page; a super quick document's disclaimer (owner ruling 2026-12-07) is the
     first thing in its body, before the header."""
-    top = _page_top(head, where, NOISE_PAGE_CSS)
+    top = _page_top(head, where, NOISE_PAGE_CSS + "\n" + _asset("si_plots.css"))
     if doc.get("disclaimer"):
         top.insert(len(top) - 1, f"<p class=fail>{_si_esc(doc['disclaimer'])}</p>")
     return top
@@ -971,7 +1130,12 @@ def _si_z0_rows(ch: Mapping[str, Any]) -> List[str]:
     return rows
 
 
-def _si_channel_html(ch: Mapping[str, Any]) -> List[str]:
+def _si_channel_html(ch: Mapping[str, Any], *, run: str = "", cache: Optional[Dict[str, Any]] = None,
+                     z0_plot: bool = True) -> List[str]:
+    """One channel's section. ``run``: the sweep run whose rows of the shared waveform file are this
+    channel's ("" for a solve's own file); ``z0_plot`` False for a run that reused the nominal's
+    extraction."""
+    cache = {} if cache is None else cache
     e, n, name = _si_esc, _si_num, ch.get("name")
     if "error" in ch:
         err = ch["error"]
@@ -985,9 +1149,10 @@ def _si_channel_html(ch: Mapping[str, Any]) -> List[str]:
            "</span></h2>",
            f"<p class=verdict>Verdict: {e(ch.get('verdict'))} (Z0 {e(ch.get('z0_verdict'))}, waveforms "
            f"{e(ch.get('waveform_verdict'))}). {e(ch.get('verdict_note'))}</p>",
-           _si_figure(ch.get("waveform_png"), "Waveforms per probe (corners overlaid, thresholds dashed)",
-                      name),
-           _si_figure(ch.get("z0_png"), "Z0 profile along each route (si extract's)", name)]
+           _si_waves_figure(ch, f"Waveforms of {name}", [(c, run, c) for c in ch.get("corners", {})], cache,
+                            "Waveforms per probe, corners overlaid; the receiver's thresholds dashed, the "
+                            "driver's levels dotted."),
+           _si_z0_figure(ch) if z0_plot else ""]
     z0_rows = _si_z0_rows(ch)
     if z0_rows:
         out.append(_si_table("Z0 sections that decide the verdict", ["Section", "Z0 (Ω)", "Limit (Ω)",
@@ -1026,7 +1191,8 @@ def write_si_report(doc: Mapping[str, Any], path, *, project: str = "", board_na
     measurements per probe and edge, the delays, every verdict with its limit and source, the
     unmodelled loss, the assumptions and the warnings. No Qt, no link out of the page."""
     e = _si_esc
-    parts = [x for ch in doc.get("channels", []) for x in _si_channel_html(ch)]
+    cache: Dict[str, Any] = {}
+    parts = [x for ch in doc.get("channels", []) for x in _si_channel_html(ch, cache=cache)]
     head = title or f"Coppernicus signal integrity: {project or board_name}"
     where = " · ".join(x for x in (f"Project {project}" if project else "",
                                    f"board {board_name}" if board_name else "") if x)
@@ -1041,7 +1207,8 @@ def write_si_report(doc: Mapping[str, Any], path, *, project: str = "", board_na
         f"<details open><summary>Assumptions</summary><ul>{notes}</ul></details>",
         f"<p class=muted>Generated by Coppernicus {e(__version__)}. Board files were only read. This page "
         "works offline: everything it shows is inside this file. Verdicts only against manufacturer data, a "
-        "JESD8 preset the user chose, or the user's thresholds and limits (D8).</p>", "</body></html>", ""])
+        "JESD8 preset the user chose, or the user's thresholds and limits (D8).</p>",
+        f"<script>{_asset('si_plots.js')}</script>", "</body></html>", ""])
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(page, encoding="utf-8")
@@ -1054,6 +1221,23 @@ SI_SWEEP_KEYS = (("delay_50_s", "delay 50 %", 1e12, "ps"), ("overshoot_v", "over
                  ("fall_time_s", "fall", 1e12, "ps"), ("settling_time_s", "settling", 1e12, "ps"),
                  ("ringback_margin_v", "ringback margin", 1.0, "V"),
                  ("timestep_err_pct_of_swing", "timestep error", 1.0, "% of swing"))
+
+
+def _si_overlay(doc: Mapping[str, Any], kind: str, cache: Dict[str, Any]) -> str:
+    """The overlay of one swept kind: the nominal run and each run of that kind, per probe, every corner."""
+    runs = [r for r in doc.get("runs", []) if "channel" in r and (r.get("kind") in (kind, "nominal"))]
+    base = next((r["channel"] for r in runs if r.get("kind") == "nominal"), None) or (
+        runs[0]["channel"] if runs else None)
+    if base is None:
+        return ""
+    series = []
+    for r in runs:
+        for corner in r["channel"].get("corners", {}):
+            label = r["label"] if corner == "nominal" else f"{r['label']} · {corner}"
+            series.append((label, r["label"], corner))
+    return _si_waves_figure(base, f"Overlay of the {kind} sweep", series, cache,
+                            "Overlay of the sweep (the nominal and each run, per probe); the receiver's "
+                            "thresholds dashed, the driver's levels dotted.")
 
 
 def write_si_sweep_report(doc: Mapping[str, Any], path, *, project: str = "", board_name: str = "",
@@ -1095,14 +1279,14 @@ def write_si_sweep_report(doc: Mapping[str, Any], path, *, project: str = "", bo
                     f"{cells}<td{' class=fail' if verdict == 'FAIL' else ''}>{e(verdict)}</td></tr>")
     columns = ["Run", "Corner", "Receiver", "Edge",
                *[f"{label} ({unit})" for _, label, _, unit in SI_SWEEP_KEYS], "Run verdict"]
-    overlays = (doc.get("files", {}).get("overlay_png") or {}).items()
-    figures = [_si_figure(png, f"Overlay of the {kind} sweep (the nominal and each run, per probe)",
-                          doc.get("channel")) for kind, png in overlays]
+    cache: Dict[str, Any] = {}
+    figures = [_si_overlay(doc, kind, cache) for kind in doc.get("kinds", [])]
     runs = []
     for r in doc.get("runs", []):
         changes = "".join(f"<li>{e(c)}</li>" for c in r.get("changes", []))
         counts = r.get("counts", {})
-        inner = (_si_channel_html(r["channel"]) if "channel" in r
+        inner = (_si_channel_html(r["channel"], run=r.get("label") or "", cache=cache,
+                                  z0_plot=not r.get("extraction_from")) if "channel" in r
                  else _si_channel_html({"name": r.get("label"), "error": r.get("error", {})}))
         cuts = (f"the nominal's extraction reused ({e(counts.get('reused_cuts', 0))} cut(s), none looked up)"
                 if r.get("extraction_from") else f"cuts solved {e(counts.get('solves', 0))}, cache hits "
@@ -1137,7 +1321,8 @@ def write_si_sweep_report(doc: Mapping[str, Any], path, *, project: str = "", bo
         f"<details><summary>Assumptions</summary><ul>{notes}</ul></details>",
         f"<p class=muted>Generated by Coppernicus {e(__version__)}. Board files were only read. This page "
         "works offline: everything it shows is inside this file. Verdicts only against manufacturer data, a "
-        "JESD8 preset the user chose, or the user's thresholds and limits (D8).</p>", "</body></html>", ""])
+        "JESD8 preset the user chose, or the user's thresholds and limits (D8).</p>",
+        f"<script>{_asset('si_plots.js')}</script>", "</body></html>", ""])
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(page, encoding="utf-8")
