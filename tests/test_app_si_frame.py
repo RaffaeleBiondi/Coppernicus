@@ -240,3 +240,73 @@ def test_super_quick_badge_is_never_pass():
                 assert nav.badge_of(page) == ("nj", "not judged"), (verdict, nav.badge_of(page))
             assert nav.group_badge("Signal integrity") == ("nj", "not judged")
     ''')
+
+
+def test_real_runs_fill_the_result_on_the_gui_thread():
+    """Each job through a real worker: the estimate, the extraction, the solve (its held waves, cuts and
+    thresholds, its files on disk, the solve's own extraction as extract_doc) and the proposal; every
+    result handled on the GUI thread. Without a board the verbs say to open one."""
+    run_in_window(WAIT + f'''
+        from pathlib import Path
+        from PySide6 import QtCore
+        si = window.si
+        window.extract_lines()                                   # no board yet: says so, runs nothing
+        assert not si.busy() and "Open a board" in window.statusBar().currentMessage()
+        assert si.propose(driver="U3.1") is None
+        window.open_project({LINE!r})
+        on_gui = []
+        handle = si._succeeded
+
+        def checked(worker, doc):
+            on_gui.append(QtCore.QThread.currentThread() is app.thread())
+            handle(worker, doc)
+        si._succeeded = checked
+        heard = []
+        for signal in ("estimate", "extraction_changed", "solve_changed", "proposed", "failed"):
+            getattr(si, signal).connect(lambda *a, s=signal: heard.append((s, a)))
+        si.extract_estimate(None, "super_quick")
+        wait_idle()
+        assert [h[0] for h in heard] == ["estimate"] and heard[0][1][0] == "LINE", heard
+        assert "distinct cut" in heard[0][1][1]["text"]
+        heard.clear()
+        si.solve(["LINE"], "super_quick")
+        wait_idle()
+        assert ("solve_changed", ("LINE",)) in heard and not [h for h in heard if h[0] == "failed"], heard
+        si.set_level("super_quick")
+        r = si.result("LINE")
+        assert not r.stale and r.level == "super_quick" and r.solve_doc["name"] == "LINE"
+        assert r.extract_doc == r.solve_doc["extraction"]       # the solve's own extraction
+        assert r.held.waves["LINE"] and r.held.cuts["LINE"] and r.held.thresholds["LINE"]
+        assert r.files and all(Path(f).is_file() for f in r.files)
+        assert {{Path(f).suffix for f in r.files}} == {{".csv", ".png", ".json"}}
+        assert window.si_waves is not None and si.verdicts("LINE")["waveforms"][0] == "not_judged"
+        heard.clear()
+        si.propose(driver="U3.1")
+        wait_idle()
+        assert heard and heard[0][0] == "proposed", heard
+        assert heard[0][1][0]["project_entry"]["driver"]["pin"] == "U3.1"
+        assert on_gui and all(on_gui), on_gui
+        folder = si.folder
+        assert folder is not None and folder.is_dir()
+        window.close()                                           # the results folder goes with the window
+        assert not folder.exists()
+    ''')
+
+
+def test_an_entry_with_an_error_is_not_solved():
+    """A channel the service could not run (its entry carries an error, e.g. an IBIS file not imported:
+    verdict not_judged with the error) badges "not solved", never a verdict."""
+    run_in_window(f'''
+        from coppernicus.app import si_worker
+        si_worker.SiWorker.start = lambda self, *a: None
+        window.open_project({RELAXED!r})
+        si = window.si
+        si.solve(["CLK"], "quick")
+        error = {{"code": "si_ibis_not_in_library", "message": "not in the library", "hint": "import it"}}
+        si.worker.succeeded.emit({{"kind": "si_solve", "verdict": "not_judged",
+                                  "channels": [{{"name": "CLK", "verdict": "not_judged", "error": error}}]}})
+        window.refresh_badges()
+        assert si.verdicts("CLK")["waveforms"] == (None, False)
+        assert window.navigator.badge_of(window.si_waves) == ("ns", "not solved")
+        assert "not in the library" in window.si_waves.summary.text()
+    ''')

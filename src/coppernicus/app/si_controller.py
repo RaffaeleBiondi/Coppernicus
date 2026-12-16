@@ -232,8 +232,8 @@ class SiController(QObject):
             return out
         for page, doc in (("channel", r.extract_doc), ("waveforms", r.solve_doc or r.sweep_doc)):
             verdict = doc.get("verdict") if isinstance(doc, dict) else None
-            if verdict not in ("pass", "fail", "not_judged"):
-                verdict = None
+            if verdict not in ("pass", "fail", "not_judged") or doc.get("error"):
+                verdict = None                # an entry with an error (an IBIS file not imported): unsolved
             elif r.level == "super_quick" or (isinstance(doc, dict) and doc.get("super_quick")):
                 verdict = "not_judged"
             out[page] = (verdict, r.stale)
@@ -245,10 +245,10 @@ class SiController(QObject):
 
     def propose(self, net: Optional[str] = None, driver: Optional[str] = None) -> Optional[SiWorker]:
         """The channel proposal from a net or a driver pin on the window's board (``proposed``)."""
-        board = getattr(self._win, "board", None)
-        path = getattr(board, "path", None)
-        return self._start("propose", {"board": str(path) if path is not None else "", "net": net,
-                                       "driver": driver}, [])
+        path = getattr(getattr(self._win, "board", None), "path", None)
+        if path is None:                      # no board: nothing to propose from
+            return None
+        return self._start("propose", {"board": str(path), "net": net, "driver": driver}, [])
 
     def extract_estimate(self, channels: Optional[Sequence[str]] = None,
                          level: Union[str, SiRunSettings, None] = None) -> Optional[SiWorker]:

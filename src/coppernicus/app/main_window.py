@@ -603,12 +603,20 @@ class MainWindow(QMainWindow):
     def extract_lines(self):
         """Extract lines (toolbar, SI setup's foot): the Channel page, then its run."""
         self.results_tabs.setCurrentWidget(self.si_channel)
-        self.si_channel.extract()
+        if self._si_board():
+            self.si_channel.extract()
 
     def solve_si(self):
         """Solve SI (toolbar, SI setup's foot): the Waveforms page, then its run."""
         self.results_tabs.setCurrentWidget(self.si_waves)
-        self.si_waves.solve()
+        if self._si_board():
+            self.si_waves.solve()
+
+    def _si_board(self) -> bool:
+        """A board is open; else the status bar says to open one (as the other verbs do)."""
+        if self.board is None:
+            self.statusBar().showMessage("Open a board (.kicad_pcb) or a project with SI channels first")
+        return self.board is not None
 
     def _si_channel_shown(self, name: str):
         self.si_channel.show_channel(name)

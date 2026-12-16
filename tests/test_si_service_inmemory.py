@@ -56,11 +56,9 @@ def _stripped(doc, parent: str = ""):
 def warm(cache_dir, tmp_path_factory):
     """Extract the example once at the quick level, so the compared runs all read the cache (counts,
     from_cache flags and the estimate are then the same in both)."""
-    os.environ["COPPERNICUS_CACHE_DIR"] = str(cache_dir)
-    try:
+    with pytest.MonkeyPatch.context() as mp:              # the caller's own value back afterwards
+        mp.setenv("COPPERNICUS_CACHE_DIR", str(cache_dir))
         service.si_extract(RELAXED, quick=True, out_dir=tmp_path_factory.mktemp("warm"))
-    finally:
-        del os.environ["COPPERNICUS_CACHE_DIR"]
     return True
 
 
@@ -107,7 +105,19 @@ def test_held_carries_waves_and_extractions(warm, tmp_path):
     assert held.thresholds["CLK"] == {"U2.1": {"VIL": pytest.approx(0.8), "VIH": pytest.approx(2.0)}}
     assert held.levels["CLK"] == (pytest.approx(0.0), pytest.approx(3.3))
     assert held.out_dir == tmp_path
-    assert held.cuts["CLK"] and held.walks["CLK"]
+    assert held.cuts["CLK"]
+    # each leg's walk: contiguous steps whose track spans add up to the leg's track length
+    legs = {leg["index"]: leg for leg in ch["extraction"]["legs"]}
+    assert set(held.walks["CLK"]) == {i for i, leg in legs.items() if leg["track_length_mm"] > 0}
+    for index, walk in held.walks["CLK"].items():
+        assert walk[0]["from_mm"] == 0.0
+        for a, b in zip(walk, walk[1:]):
+            assert b["from_mm"] == a["to_mm"]
+            assert b["start_xy_mm"] == pytest.approx(a["end_xy_mm"], abs=1e-3)   # one path, end to end
+        # the documents keep 7 significant digits
+        assert walk[-1]["to_mm"] == pytest.approx(legs[index]["track_length_mm"], rel=1e-6)
+        spans = [(s["start_mm"], s["end_mm"]) for s in legs[index]["segments"]]   # the line over its own
+        assert all(0.0 <= a <= b <= walk[-1]["to_mm"] * (1 + 1e-6) for a, b in spans)   # pads is a region
     # the held documents are the ones returned: the call's document is the same with and without held
     again = service.solve_si(RELAXED, quick=True, out_dir=tmp_path / "again")
     assert _stripped(again) == _stripped(doc)
