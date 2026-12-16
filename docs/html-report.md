@@ -215,7 +215,9 @@ network), in the page's light or dark theme:
   overlay holds the nominal and each run of the kind): point at a curve and the page names the curve
   (probe, corner or run), the time and the voltage of the sample nearest to the pointer, under the plot and
   in a label beside it. The receiver's thresholds (VIL, VIH) are drawn dashed and the driver's levels dotted,
-  as the document gives them; a click on a curve's name in the legend hides or shows it.
+  as the document gives them; each line is named with the corners it holds for when they differ (an IBIS
+  driver's levels are per corner). A sweep overlay draws the nominal run's thresholds and levels. A click on a
+  curve's name in the legend hides or shows it.
 - **Z0 profile** (one panel per route): point at it and the page gives the position, Z0 with its
   estimate (the band the estimate spans) and the section (layer, width, extent, net), its accuracy class
   and verdict, and the discontinuity it lies over. Sections not within the extraction target are dashed; the
@@ -225,9 +227,14 @@ network), in the page's light or dark theme:
 
 The waveform samples are those of the waveform CSV the solve wrote next to the document (the page reads
 the file the document names; when it is not found the page says so instead of drawing). A curve of more than
-4000 samples is **decimated**: it keeps its first and last sample and, in each stretch of equal length, the
-lowest and the highest sample of every probe, so every peak and trough stays. The page states how many
-curves were cut and from how many samples; the CSV holds every sample. In a sweep, a run that reused the
+4000 samples is **decimated** to at most 4000: it keeps its first and last sample, every peak and dip that the
+curve leaves by more than 1 % of the probe's swing (lowest to highest) before it turns back (a ringback dip
+included), and, in each stretch of equal length, the lowest and the highest sample of every probe. When the
+peaks and dips alone would take more than half of the 4000, the share is raised (2, 5, 10, 20 or 50 %), and the
+page says which share was used; a curve that turns more often than that keeps only each stretch's lowest and
+highest sample, and the page says that a peak and a dip inside one stretch may merge. The page states how many
+curves were cut and from how many samples; the tables and the CSV hold every value. A figure that cannot be
+drawn says so in its place; the other figures are still drawn. In a sweep, a run that reused the
 nominal's extraction shows no Z0 profile of its own (it is the nominal's).
 
 The plots need JavaScript; without it the tables hold the numbers. They are checked in a headless Chromium
