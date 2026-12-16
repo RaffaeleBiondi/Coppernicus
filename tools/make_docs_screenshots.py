@@ -25,7 +25,10 @@ The sets, and the docs that show their images:
   docs/thermal.md), ``ac-1-window.png`` (Solve impedance on examples/pdn; docs/ac-impedance.md),
   ``noise-1-window.png`` (Solve noise on noise-tight; docs/noise.md),
   ``tolerance-1-window.png`` (the Tolerance tab's Solve on tolerance-tight, U2's stack-up shown;
-  docs/tolerance.md)
+  docs/tolerance.md), ``si-1-channel.png`` (Extract lines on si-relaxed at Quick: the Channel
+  page with its Z0 profile, sections, a cut and the small board map) and ``si-2-waveforms.png``
+  (Solve SI on the same project: the Waveforms page; docs/signal-integrity.md; the docs show
+  neither until the real capture is made)
   and ``results-attention.png`` (the Results panel: the thermal demo's +3V3 solved alone,
   amber ATTENTION rows; docs/technical.md#current-density-default and the README's step 6).
 - ``cli``: the command line's own PNGs, written by ``coppernicus`` into a temporary folder:
@@ -80,9 +83,10 @@ DEMO_THERMAL = ROOT / "examples" / "demo" / "demo-thermal.coppernicus.yml"
 PDN = ROOT / "examples" / "pdn" / "pdn.coppernicus.yml"
 NOISE_TIGHT = ROOT / "examples" / "noise" / "noise-tight.coppernicus.yml"
 TOLERANCE_TIGHT = ROOT / "examples" / "tolerance" / "tolerance-tight.coppernicus.yml"
+SI_RELAXED = ROOT / "examples" / "si" / "si-relaxed.coppernicus.yml"
 NET = "+3V3"
 EXAMPLES = ROOT / "examples"
-INPUTS = (DEMO, DEMO_BOARD, CHAIN, FIELDS, DEMO_THERMAL, PDN, NOISE_TIGHT, TOLERANCE_TIGHT)
+INPUTS = (DEMO, DEMO_BOARD, CHAIN, FIELDS, DEMO_THERMAL, PDN, NOISE_TIGHT, TOLERANCE_TIGHT, SI_RELAXED)
 # Copies the run makes itself, from an example checked first (the power chain with the limits
 # of docs/power-tree.md): allowed beside the examples.
 RUN_COPIES: set = set()
@@ -585,6 +589,55 @@ def main(argv=None) -> int:
              "the first ATTENTION row is not in view")
         save(dock, "results-attention", "")
         closed(window)
+
+        # Signal integrity: si-relaxed at Quick (the cache and the IBIS library in a temporary
+        # folder). Extract lines: the Channel page, its sections, a row's cut and the small board map;
+        # Solve SI: the Waveforms page with its panels, measurements and verdicts.
+        folder = Path(tempfile.mkdtemp(prefix="coppernicus-shots-si-"))
+        saved = {k: os.environ.get(k) for k in ("COPPERNICUS_CACHE_DIR", "COPPERNICUS_IBIS_LIBRARY")}
+        os.environ["COPPERNICUS_CACHE_DIR"] = str(folder / "cache")
+        os.environ["COPPERNICUS_IBIS_LIBRARY"] = str(folder / "ibis")
+        try:
+            window = new_window()
+            need(window.open_project(SI_RELAXED), "could not open si-relaxed")
+            settle()
+            si, channel, waves = window.si, window.si_channel, window.si_waves
+            need(si.level() == "quick", f"the level is {si.level()}, not Quick")
+
+            def run(verb: str):
+                getattr(window, verb)()
+                import time
+                end = time.monotonic() + args.timeout
+                while si.busy() or channel.running():
+                    app.processEvents()
+                    time.sleep(0.02)
+                    need(time.monotonic() < end, f"{verb} did not end")
+                settle()
+
+            results_height(window, 470)
+            run("extract_lines")
+            need(window.results_tabs.currentWidget() is channel and channel.section_keys()
+                 and channel.verdict.badge.text() == "PASS" and channel.profile_figure.axes
+                 and channel.profile_figure.axes[0].lines, "the Channel page shows no PASS and profile")
+            channel.table.selectRow(0)
+            settle()
+            need(channel.cut_figure.axes and channel.map.highlighted, "no cut drawn, or no channel on the map")
+            save(window, "si-1-channel", "")
+            run("solve_si")
+            doc = (si.result("CLK").solve_doc if si.result("CLK") else None) or {}
+            need(window.results_tabs.currentWidget() is waves and waves.verdict.badge.text() == "PASS"
+                 and len(waves.plot.figure.axes) == len(doc.get("probes", [])) > 0
+                 and waves.measure_table.rowCount() > 0 and waves.verdict_table.rowCount() > 0,
+                 "the Waveforms page shows no PASS, panels or rows")
+            save(window, "si-2-waveforms", "")
+            closed(window)
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            shutil.rmtree(folder, ignore_errors=True)
         return 0
 
     try:
