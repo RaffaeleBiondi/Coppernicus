@@ -959,6 +959,9 @@ class SiSegment:
     matrix_estimate_reliable: Optional[bool] = None
     matrix_c_f_per_m: Optional[float] = None
     matrix_l_h_per_m: Optional[float] = None
+    # 0.6.x Task 3.2: an accuracy target's cell (engine.si.extract.CellInfo.to_dict: the rule, the stated
+    # error's parts, the pieces' extremes shown, not judged); None for a section of the other levels
+    cell: Optional[Dict[str, Any]] = None
 
     @property
     def length_mm(self) -> float:
@@ -1064,6 +1067,9 @@ class SiChannelResult:
     z0_min_ohm: Optional[float] = None
     z0_max_ohm: Optional[float] = None
     super_quick: bool = False
+    # 0.6.x Task 3.2: the accuracy target's channel summary (target, t_r and its source, the cell rule, the
+    # cells, the waveform term 2·B, or why the channel fell back to the quick level); None without a target
+    target: Optional[Dict[str, Any]] = None
 
 
 @dataclass

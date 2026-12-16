@@ -113,11 +113,15 @@ from coppernicus.engine.si import extract as engine_extract
 from coppernicus.engine.si import xsection
 from coppernicus.engine.si.discontinuities import channel_discontinuities
 from coppernicus.engine.si.extract import (
+    CELL_BETA_SHARE,
+    CELL_REPS,
     D_REL_THRESHOLD_PCT,
     EXTRACTOR_VERSION,
     HOLD_BOUND_PCT,
     QUICK_EVIDENCE,
     QUICK_TARGET_PCT,
+    SEGMENTATION_FRACTION,
+    TARGETS_PCT,
     BatchProgress,
     ExtractorSettings,
     JobProgress,
@@ -779,44 +783,92 @@ def _routes(plan: ChannelPlan, graphs: Dict[str, NetGraph], driver_net: str, net
 
 # ---------------------------------------------------------------------- inputs of the extraction
 
-def check_level(quick: bool, super_quick: bool) -> None:
-    """``quick`` and ``super_quick`` together: a ServiceError (two levels)."""
+def check_level(quick: bool, super_quick: bool, target_pct: Optional[float] = None) -> None:
+    """``quick`` and ``super_quick`` together, or either with an accuracy target ``target_pct``: a
+    ServiceError (two levels); a target that is not one of ``engine.si.extract.TARGETS_PCT``: a
+    ServiceError."""
     if quick and super_quick:
         raise ServiceError(E.INVALID_INPUT, "quick and super quick are two extraction levels: choose one",
                            "run with quick (a pessimistic estimate per section, judged) or super quick "
                            "(indicative values, no verdict), not both")
+    if target_pct is not None:
+        if quick or super_quick:
+            raise ServiceError(E.INVALID_INPUT, "the accuracy target is its own extraction level: not with "
+                               f"{'quick' if quick else 'super quick'}",
+                               "run with the target (rise-time cells, each judged), or quick, or super quick")
+        if isinstance(target_pct, bool) or not isinstance(target_pct, (int, float)) \
+                or float(target_pct) not in TARGETS_PCT:
+            raise ServiceError(E.INVALID_INPUT, f"accuracy target {target_pct!r} %: the target is one of "
+                               f"{', '.join(f'{t:g}' for t in TARGETS_PCT)} %",
+                               f"give {TARGETS_PCT[0]:g} (the 2 and 1 % targets are not built yet)")
 
 
-def project_settings(project: Project, quick: bool = False, super_quick: bool = False) -> ExtractorSettings:
+def run_target(project: Project, quick: bool = False, super_quick: bool = False,
+               target_pct: Optional[float] = None) -> Optional[float]:
+    """The accuracy target a run takes (0.6.x Task 3.2): ``target_pct`` when given, else the project's
+    ``si.options.target_pct`` for a run that asks no level (neither quick nor super quick), else None."""
+    check_level(quick, super_quick, target_pct)
+    if target_pct is not None:
+        return float(target_pct)
+    if quick or super_quick:
+        return None
+    t = project.si.options.target_pct
+    return None if t is None else float(t)
+
+
+def project_settings(project: Project, quick: bool = False, super_quick: bool = False,
+                     target_pct: Optional[float] = None) -> ExtractorSettings:
     """The extractor's settings from the project; ``quick``: the quick level (Task sectmerge, opt-in);
-    ``super_quick``: the super quick level (owner ruling 2026-12-07, opt-in; not with ``quick``)."""
-    check_level(quick, super_quick)
+    ``super_quick``: the super quick level (owner ruling 2026-12-07, opt-in; not with ``quick``);
+    ``target_pct``: the accuracy target (0.6.x Task 3.2, :func:`run_target`: the project's
+    ``si.options.target_pct`` when no level is asked)."""
+    target = run_target(project, quick, super_quick, target_pct)
     o, k = project.si.options, project.si.materials.copper.etch_top_width_reduction_mm_per_mm
     return ExtractorSettings(etch_top_width_reduction_mm_per_mm=float(k or 0.0), quick=bool(quick),
                              super_quick=bool(super_quick),
                              control=ErrorControl(target_error_pct=float(o.extraction_error_pct)),
                              max_window_factor=float(o.max_window_factor),
                              merge_tolerance_pct=float(o.merge_tolerance_pct),
-                             quick_error_pct=float(o.quick_error_pct))
+                             quick_error_pct=float(o.quick_error_pct), target_pct=target)
 
 
 def _target(settings: ExtractorSettings) -> Optional[float]:
-    """The target the sections are judged against: the quick level's own (``quick_error_pct``) on a quick
-    run, none on a super quick run (nothing is judged), else the extraction's
-    (``control.target_error_pct``)."""
+    """The target the sections are judged against: the accuracy target's (``target_pct``) on a target run,
+    the quick level's own (``quick_error_pct``) on a quick run, none on a super quick run (nothing is
+    judged), else the extraction's (``control.target_error_pct``)."""
     if settings.super_quick:
         return None
+    if settings.target_pct is not None:
+        return float(settings.target_pct)
     return float(settings.quick_error_pct if settings.quick else settings.control.target_error_pct)
 
 
-def extraction_mode(project: Project, quick: bool = False, super_quick: bool = False) -> Dict[str, Any]:
+def target_mode_text(target_pct: float, pct: float) -> str:
+    """The mode line of an accuracy-target run (0.6.x Task 3.2): the target and the cell rule."""
+    return (f"target {target_pct:g} %: rise-time cells of at most {SEGMENTATION_FRACTION:g} t_r of delay, "
+            f"closed earlier when their averaging bound would pass {CELL_BETA_SHARE * pct:.3g} % of the "
+            "swing (t_r: the driver's edge or the stimulus'); each cell's Z0 judged as its average ± its "
+            "stated error, its pieces' extremes shown, not judged; a channel without an edge time runs the "
+            "quick level instead and says so")
+
+
+def extraction_mode(project: Project, quick: bool = False, super_quick: bool = False,
+                    target_pct: Optional[float] = None) -> Dict[str, Any]:
     """The extraction's mode and the target in use (owner ruling 2026-12-05): ``{mode, target_pct,
     target_default, target_key, text}``, in every document (``extraction_mode``) and its text and page; the
-    super quick level (owner ruling 2026-12-07): no target (None) and no verdict."""
+    super quick level (owner ruling 2026-12-07): no target (None) and no verdict; an accuracy target (0.6.x
+    Task 3.2, :func:`run_target`): mode "target", the cell rule in the text and ``cell_rule``."""
     if super_quick:
         return {"mode": "super_quick", "target_pct": None, "target_default": None, "target_key": None,
                 "text": "super quick: no target and no verdict, indicative values only (8h and 4h solves at "
                         "a fixed window)"}
+    target = run_target(project, quick, super_quick, target_pct)
+    if target is not None:
+        pct = float(project.si.options.waveform_error_pct_of_swing)
+        return {"mode": "target", "target_pct": target, "target_default": False,
+                "target_key": "si.options.target_pct", "text": target_mode_text(target, pct),
+                "cell_rule": {"max_delay_fraction_of_t_r": SEGMENTATION_FRACTION,
+                              "beta_pct_of_swing": CELL_BETA_SHARE * pct}}
     settings = project_settings(project, quick)
     target = _target(settings)
     key = "quick_error_pct" if quick else "extraction_error_pct"
@@ -965,7 +1017,8 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
             if cutters is not None:
                 cutters[leg.index] = cutter
         cs = cutter.sections(window_mm)
-        keys |= {cache_key(c, settings) for c in cs.cuts.values()}
+        kind = "extraction" if settings.target_pct is None else "8h"     # a target: its 8h profile
+        keys |= {cache_key(c, settings, kind=kind) for c in cs.cuts.values()}
         cuts.update({c.key: c for c in cs.cuts.values()})
         if engine_extract._SECTMERGE:
             rel_keys |= relevance_cut_keys(cutter, cs.sections, settings)
@@ -979,6 +1032,11 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     seconds = total * SECONDS_PER_CUT
     text = (f"{len(plan.legs)} leg(s), {len(keys)} distinct cut(s) at the default window, {cached} cached: "
             f"{todo} to solve")
+    if settings.target_pct is not None:
+        text = (f"{len(plan.legs)} leg(s), accuracy target: {len(keys)} distinct cut(s) at the default "
+                "window "
+                f"for the 8h profile, {cached} cached: {todo} to solve, then up to {CELL_REPS} quick "
+                "representatives per cell (the cells are known once the profile is)")
     if rel_keys:
         text += (f"; {len(rel_keys)} relevance-distance cut(s) (section merging: full extractions, shared by "
                  f"every channel with that layer situation), {rel_todo} to solve")
@@ -998,18 +1056,20 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
 
 def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, workers: Optional[int] = None,
                         session: Optional[Session] = None, quick: bool = False,
-                        material_ranges: bool = True, super_quick: bool = False) -> Dict[str, Any]:
+                        material_ranges: bool = True, super_quick: bool = False,
+                        target_pct: Optional[float] = None) -> Dict[str, Any]:
     """What :func:`si_extract` would cost, channel by channel (module docstring "estimate"); the
     same checks first: a blocked channel, or one whose estimate fails in the engine, is listed with
     its error ``{channel, error: {code, message, hint}}``, and when no channel is left it is one
     error, as :func:`si_extract`'s. ``quick`` and ``material_ranges`` as :func:`si_extract`'s (a quick
     run's cuts are cached apart: Step F review M11); ``super_quick`` as :func:`si_extract`'s (no material
-    ranges)."""
+    ranges); ``target_pct`` as :func:`si_extract`'s."""
     session = session or Session()
-    check_level(quick, super_quick)
+    check_level(quick, super_quick, target_pct)
     material_ranges = material_ranges and not super_quick
     path, proj, board, names, plans, blocked, _ = load_channels(project, channels, session)
-    stackup, settings = project_stackup(board, proj, path.name), project_settings(proj, quick, super_quick)
+    stackup = project_stackup(board, proj, path.name)
+    settings = project_settings(proj, quick, super_quick, target_pct)
     n, policy = resolve_workers(workers)
     out = []
     for p in plans:
@@ -1181,7 +1241,8 @@ def _segment(s, settings: ExtractorSettings) -> SiSegment:
         kb={} if e is None else {k: float(v) for k, v in e.kb}, no_reference=bool(e and e.no_reference),
         weak_reference=bool(e and e.weak_reference), from_cache=bool(e and e.from_cache),
         blocking=list(s.blocking), electrically_short=bool(s.electrically_short),
-        reflection_bound_pct_of_swing=_f(s.reflection_bound_pct_of_swing))
+        reflection_bound_pct_of_swing=_f(s.reflection_bound_pct_of_swing),
+        cell=None if getattr(s, "cell", None) is None else s.cell.to_dict())
 
 
 def _model(m) -> Dict[str, Any]:
@@ -1218,15 +1279,17 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
              t_r_s: Optional[float] = None, waveform_error_pct_of_swing: float = 1.0,
              cutters: Optional[Dict[int, PathCutter]] = None,
              raw: Optional[List[Any]] = None, held: Optional[SiHeld] = None,
-             by_path: Optional[Dict[tuple, Any]] = None) -> SiChannelResult:
+             by_path: Optional[Dict[tuple, Any]] = None, t_r_note: str = "") -> SiChannelResult:
     """The channel's extraction, leg by leg. ``cutters``: the estimate's PathCutter per leg index
     (:func:`extraction_estimate`), each taken out as its leg is extracted (its memory freed with the leg's);
     a leg without one walks its own. ``cancelled()`` is asked between legs and, by the engine,
     inside each leg's extraction (the engine's Cancelled). ``raw`` (Task 3.6, for the material ranges):
     receives each leg's engine extraction, in order. ``held`` (0.6.x Task 2.1): receives each leg's solved
     cuts and walk (:class:`SiHeld`). ``by_path`` (0.6.x Task 3.2): receives each leg's engine extraction by
-    ``engine.si.build.extraction_key``, for the build to take instead of extracting the leg again."""
+    ``engine.si.build.extraction_key``, for the build to take instead of extracting the leg again. With an
+    accuracy target, ``t_r_note`` says where ``t_r_s`` came from (the channel's ``target``)."""
     legs: List[SiLeg] = []
+    exts: List[Any] = []
     assumptions: List[str] = []
     warnings = list(plan.warnings)
     timing: Dict[str, float] = {}
@@ -1250,6 +1313,7 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
                               waveform_error_pct_of_swing=waveform_error_pct_of_swing, cancelled=cancelled,
                               cutter=None if cutters is None else cutters.pop(leg.index, None),
                               progress=batches)
+        exts.append(ext)
         if raw is not None:
             raw.append(ext)
         if by_path is not None:
@@ -1282,18 +1346,46 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
         capped |= {(s.layer, float(s.window_mm)) for s in ext.segments if s.window_capped}
     if counts.get("window_capped_sections"):
         warnings.append(_cap_warning(counts["window_capped_sections"], capped, settings.max_window_factor))
-    merged = _merge_warning(counts, settings)
+    merged = _merge_warning(counts, settings) if settings.target_pct is None else ""   # a target: its cells
     if merged:
         warnings.append(merged)
     if settings.quick:
         warnings.append(_quick_warning(sum(len(leg.segments) for leg in legs), settings))
+    target = (target_doc(settings, exts, t_r_s, t_r_note, waveform_error_pct_of_swing)
+              if settings.target_pct is not None else None)
+    if target is not None and target["fallback"]:
+        warnings.append(target["fallback"])
     return SiChannelResult(
         name=plan.name, nets=list(plan.nets), driver=plan.driver, receivers=list(plan.receivers),
         series_parts=list(plan.parts), reference_nets=plan.references, legs=legs, routes=list(plan.routes),
         issues=list(plan.issues), assumptions=list(dict.fromkeys(assumptions)),
         warnings=list(dict.fromkeys(warnings)), target_pct=_target(settings),
         short_stretch_mm=SI.SHORT_STRETCH_MM, estimate=estimate, timing_s=timing, counts=dict(counts),
-        z0_min_ohm=plan.z0[0], z0_max_ohm=plan.z0[1], super_quick=settings.super_quick)
+        z0_min_ohm=plan.z0[0], z0_max_ohm=plan.z0[1], super_quick=settings.super_quick, target=target)
+
+
+def waveform_bound_pct(extractions: Sequence[Any]) -> float:
+    """The accuracy target's waveform term 2·B (% of the swing) over ``extractions`` (a channel's legs or
+    built paths): B the sum of the two largest ε·τ/t_r over all their cells (0 without a target or a cell)."""
+    terms = sorted((t for ext in extractions if getattr(ext, "target", None)
+                    for t in ext.target.get("cell_terms_pct_of_swing", ())), reverse=True)
+    return 2.0 * math.fsum(terms[:2])
+
+
+def target_doc(settings: ExtractorSettings, exts: Sequence[Any], t_r_s: Optional[float], t_r_note: str,
+               pct: float) -> Dict[str, Any]:
+    """A channel's accuracy-target summary (0.6.x Task 3.2) from its legs' extractions: the target, the edge
+    t_r and where it came from, the cell rule, the cells and pieces, the waveform term 2·B, or the fallback
+    (no edge: the quick level ran, D3)."""
+    fallback = next((e.target["fallback"] for e in exts if e.target and e.target.get("fallback")), None)
+    cells = [e.target for e in exts if e.target and not e.target.get("fallback")]
+    return {"target_pct": float(settings.target_pct), "t_r_s": None if fallback else t_r_s,
+            "t_r_source": t_r_note or None,
+            "max_delay_fraction_of_t_r": SEGMENTATION_FRACTION, "beta_pct_of_swing": CELL_BETA_SHARE * pct,
+            "cells_count": sum(int(t.get("cells", 0)) for t in cells),
+            "pieces_count": sum(int(t.get("pieces", 0)) for t in cells),
+            "waveform_bound_pct_of_swing": None if fallback else waveform_bound_pct(exts),
+            "fallback": fallback}
 
 
 #: The section-merging counts the document reports (per channel in its counts, summed in the stats).
@@ -1349,13 +1441,13 @@ def flag_quick(doc: Any, flag: str = "quick") -> None:
 
 
 def stamp_level(doc: Dict[str, Any], project: Project, quick: bool = False, super_quick: bool = False,
-                sections: Any = None) -> None:
+                sections: Any = None, target_pct: Optional[float] = None) -> None:
     """The extraction level in a document, in place: ``extraction_mode``; a quick run's ``quick`` flag on the
     document and every section (Task sectmerge); a super quick run's (owner ruling 2026-12-07) ``super_quick``
     flag on the document and every section, its ``disclaimer`` (``signal_integrity.SUPER_QUICK_DISCLAIMER``)
     and that disclaimer as its first warning. ``sections``: where the sections are (default:
-    ``doc["channels"]``)."""
-    doc["extraction_mode"] = extraction_mode(project, quick, super_quick)
+    ``doc["channels"]``); ``target_pct``: an accuracy target asked for (:func:`run_target`)."""
+    doc["extraction_mode"] = extraction_mode(project, quick, super_quick, target_pct)
     where = doc.get("channels") if sections is None else sections
     if quick:
         doc["quick"] = True
@@ -1486,12 +1578,46 @@ def _material_ranges(raw: Sequence[Any], stackup: SiStackup, project: Project, t
     return [_range_doc(r, range_level(settings)) for r in found], []
 
 
+def channel_edge_s(board, project: Project, ch: SiChannel) -> Tuple[Optional[float], str]:
+    """The channel's edge t_r (0-100 %, s) for an accuracy target's cells (0.6.x Task 3.2, D3), as
+    :func:`solve_si` takes it: the shortest of the driver's edge (its IBIS [Ramp] over its corners, or a
+    simple driver's ``edge_10_90_s``) and the stimulus' ramp; (None, why) when the channel gives none or it
+    cannot be read (never a default edge)."""
+    from coppernicus.engine.si import solve as so
+    from coppernicus.engine.si.stimulus import StimulusError, build_stimulus
+    d = ch.driver
+    if d is None or (not d.model and d.simple is None):
+        return None, "the channel's driver has no model (no edge)"
+    try:
+        if d.model:
+            files = ibis_files(project, [d.model])
+            ref, _ = _split_pin(d.pin)
+            pins = CH.footprint_pins(board, ref)
+            best = None
+            for c in (list(d.corners) or list(IBIS_CORNERS)):
+                e = _ibis_end(files[d.model], d.pin, d.buffer, c, role="driver", board_pins=pins)
+                edge, _ = _ibis_ramp_0_100_s(e.assembled.model, c)
+                stim = build_stimulus(ch.stimulus, ramp_0_100_s=edge) if ch.stimulus is not None else None
+                t, note = so.shortest_rise_0_100_s({"stimulus": None if stim is None else stim.ramp_s,
+                                                    d.pin: edge})
+                if best is None or t < best[0]:
+                    best = (t, f"{note} (IBIS {c} corner)")
+            return best                                                     # type: ignore[return-value]
+        edge = so.rise_0_100_s(d.simple.edge_10_90_s)
+        stim = (build_stimulus(ch.stimulus, edge_10_90_s=d.simple.edge_10_90_s) if ch.stimulus is not None
+                else None)
+        return so.shortest_rise_0_100_s({"stimulus": None if stim is None else stim.ramp_s, d.pin: edge})
+    except (ChannelBlocked, ServiceError, StimulusError, EngineError, ValueError) as e:
+        text = getattr(e, "text", None) or getattr(e, "message", None) or str(e)
+        return None, f"the driver's edge could not be read ({text})"
+
+
 def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=None,
                workers: Optional[int] = None, progress: Progress = None, cancelled: Cancel = None,
                said: Said = None, session: Optional[Session] = None,
                t_r_s: Optional[float] = None, material_ranges: bool = True,
                quick: bool = False, super_quick: bool = False,
-               held: Optional[SiHeld] = None) -> Dict[str, Any]:
+               held: Optional[SiHeld] = None, target_pct: Optional[float] = None) -> Dict[str, Any]:
     """The line constants of the project's SI channels (every one, or ``channels``), as
     ``coppernicus si extract --json`` prints: ``<project>_si_summary.json`` with, per channel,
     ``<project>_<channel>_si.csv`` and ``<project>_<channel>_si_z0.png``, written into ``out_dir``
@@ -1516,13 +1642,18 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     no verdict (every section not judged), every section flagged ``super_quick``, the disclaimer in the
     document, its first warning and each CSV. ``project``: a project file, or a :class:`Project` held in
     memory (the app's: used as it is; one never saved names its files from the board's stem). ``held``
-    (0.6.x Task 2.1): a :class:`SiHeld` that receives the extractions and their solved cuts."""
+    (0.6.x Task 2.1): a :class:`SiHeld` that receives the extractions and their solved cuts. ``target_pct``
+    (0.6.x Task 3.2): the accuracy target (:func:`run_target`: the project's ``si.options.target_pct`` when no
+    level is asked): each channel's edge t_r from its driver and stimulus (:func:`channel_edge_s`; ``t_r_s``
+    overrides it), rise-time cells, each judged against the target; a channel without an edge runs the quick
+    level and says so (``target.fallback``)."""
     t0 = time.perf_counter()
     session = session or Session()
-    check_level(quick, super_quick)
+    check_level(quick, super_quick, target_pct)
     material_ranges = material_ranges and not super_quick
     path, proj, board, names, plans, blocked, load_warn = load_channels(project, channels, session)
-    stackup, settings = project_stackup(board, proj, path.name), project_settings(proj, quick, super_quick)
+    stackup = project_stackup(board, proj, path.name)
+    settings = project_settings(proj, quick, super_quick, target_pct)
     n, policy = resolve_workers(workers)
     window_mm = proj.si.options.window_mm
     folder = out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
@@ -1541,14 +1672,17 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                 if said is not None:
                     said(plan.name, est)
                 raw: List[Any] = []
+                edge, edge_note = t_r_s, "given (t_r_s)" if t_r_s is not None else ""
+                if settings.target_pct is not None and edge is None:     # 0.6.x Task 3.2 (D3)
+                    edge, edge_note = channel_edge_s(board, proj, proj.si.channel(plan.name))
                 results.append(_extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est,
-                                        progress, cancelled, t_r_s=t_r_s,
+                                        progress, cancelled, t_r_s=edge,
                                         waveform_error_pct_of_swing=proj.si.options.waveform_error_pct_of_swing,
-                                        cutters=cutters, raw=raw, held=held))
+                                        cutters=cutters, raw=raw, held=held, t_r_note=edge_note))
                 if material_ranges and raw:
                     if progress is not None:
                         progress(f"{plan.name}: material ranges")
-                    ranges[plan.name], notes = _material_ranges(raw, stackup, proj, t_r_s, settings, cache,
+                    ranges[plan.name], notes = _material_ranges(raw, stackup, proj, edge, settings, cache,
                                                                 est["workers"], plan.name, cancelled,
                                                                 progress)
                     range_warn += notes
@@ -1588,7 +1722,8 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                   "max_window_factor": settings.max_window_factor,
                   "max_subdivision_depth": settings.max_subdivision_depth,
                   "min_segment_mm": settings.min_segment_mm, "variation_share": settings.variation_share,
-                  **_merge_settings(settings)},
+                  **_merge_settings(settings),
+                  **({} if settings.target_pct is None else {"target_pct": settings.target_pct})},
         versions={"coppernicus": coppernicus.__version__, "extractor": EXTRACTOR_VERSION},
         assumptions=list(ASSUMPTIONS) + list(stackup.assumptions)
         + [a for ch in results for a in ch.assumptions],
@@ -1601,7 +1736,7 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
                             "writes", "write_errors", "window_capped_sections") + MERGE_COUNTS}},
         blocked=blocked, requested=names)
     doc = meshing.stamp(SI.si_summary(result, files), xsection.MESHER)
-    stamp_level(doc, proj, quick, super_quick)    # the quick and super quick levels, section by section
+    stamp_level(doc, proj, quick, super_quick, target_pct=target_pct)   # the level, section by section
     if material_ranges:                    # Task 3.6: the 4.1 ranges (additive keys)
         from coppernicus.engine.si import extract as engine_extract
         from coppernicus.engine.si.variants import ASSUMPTIONS as RANGE_ASSUMPTIONS
@@ -1795,6 +1930,17 @@ class PreparedChannel:
     extracted: Any = None
     accepted: Any = None
     corner_warnings: Dict[str, List[str]] = field(default_factory=dict)   # Step E fix I1: set by run_corners
+    # 0.6.x Task 3.2: an accuracy target's waveform term 2·B (% of the swing) over the built paths' cells,
+    # charged to the waveform budget in each corner's acceptance; None without a target
+    segmentation_pct_of_swing: Optional[float] = None
+
+
+def _segmentation_pct(settings: ExtractorSettings, inputs) -> Optional[float]:
+    """The accuracy target's waveform term 2·B over every built path's cells (0.6.x Task 3.2), None without a
+    target."""
+    if settings.target_pct is None:
+        return None
+    return waveform_bound_pct([P.extraction for P in inputs.paths])
 
 
 def _cannot_simulate(ch: SiChannel, project: Project) -> List[str]:
@@ -1990,7 +2136,7 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
         by_path: Dict[tuple, Any] = {}       # the legs' extractions: the build takes them (no second pass)
         extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
                               cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters, raw=raw,
-                              held=hooks.held, by_path=by_path)
+                              held=hooks.held, by_path=by_path, t_r_note=t_r_note)
         check_cancel(cancelled, what)
         if progress is not None:
             progress(f"{plan.name}: building the circuit")
@@ -2081,7 +2227,8 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
     warnings += list(stim.warnings) + list(inputs.warnings) + list(built.warnings) + loss_warn
     return PreparedChannel(plan, ch, extraction, built, stim, t_r, t_r_note, start, window, allowance, total,
                            corners, thresholds, d.v_low_v, d.v_high_v, loss, estimate, pct, assumptions,
-                           warnings, arrival, extracted=extracted)
+                           warnings, arrival, extracted=extracted,
+                           segmentation_pct_of_swing=_segmentation_pct(settings, inputs))
 
 
 def _measure_corner(r: PreparedChannel, acc, corner: str) -> Tuple[Dict[str, Any], List[Any]]:
@@ -2138,13 +2285,26 @@ def _measure_corner(r: PreparedChannel, acc, corner: str) -> Tuple[Dict[str, Any
            "accuracy": {"extraction_err_pct": SI.channel_accuracy(r.extraction).get("extraction_err_pct"),
                         "timestep_err_v": acc.error_v, "timestep_err_pct_of_swing": acc.error_pct_of_swing,
                         "within_target": bool(acc.within_target), "target_pct_of_swing": target,
-                        "difference_v": acc.difference_v, "interpolation_bound_v": acc.interpolation_bound_v},
+                        "difference_v": acc.difference_v, "interpolation_bound_v": acc.interpolation_bound_v,
+                        **_segmentation_doc(r, acc)},
            "probes": probes, "delays": delays, **block, "attention": attention,
            "assumptions": list(acc.assumptions),
            "warnings": list(acc.warnings) + list(res.warnings) + [a["note"] for a in attention],
            "run": {"steps": acc.estimate.steps, "memory_bytes": acc.estimate.memory_bytes,
                    "time_s": acc.estimate.seconds}}
     return doc, entries
+
+
+def _segmentation_doc(r: PreparedChannel, acc) -> Dict[str, Any]:
+    """A target run's corner accuracy (0.6.x Task 3.2): the cells' waveform term 2·B, the budget the time step
+    was accepted against (the waveform budget less the term, at least half the budget) and whether the step
+    error plus the term stay within the waveform budget; {} without a target."""
+    w = r.segmentation_pct_of_swing
+    if w is None:
+        return {}
+    pct = r.waveform_error_pct_of_swing
+    return {"segmentation_err_pct_of_swing": w, "waveform_budget_pct_of_swing": pct,
+            "within_budget": bool(acc.within_target and acc.error_pct_of_swing + w <= pct * (1 + 1e-12))}
 
 
 #: The verdict items that read each measured peak (si_verdicts.judge_edge): the S_overshoot entry, the
@@ -2269,6 +2429,8 @@ def run_corners(r: PreparedChannel, confirm_large: bool, progress: Progress, can
     from coppernicus.engine import Cancelled
     from coppernicus.engine.si import solve as so
     pct = r.waveform_error_pct_of_swing
+    if r.segmentation_pct_of_swing:       # 0.6.x Task 3.2: the cells' waveform term charged to the budget
+        pct = max(pct - r.segmentation_pct_of_swing, 0.5 * pct)
     tr_est = r.estimate["transient"]
     if confirm_large:                      # the confirmed estimate is the budget (review S I2)
         budget = so.RunBudget(max_steps=max(so.DEFAULT_MAX_STEPS, int(tr_est["steps"])),
@@ -2310,7 +2472,8 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
              confirm_large: bool = False, progress: Progress = None, cancelled: Cancel = None, out_dir=None,
              workers: Optional[int] = None, said: Said = None,
              session: Optional[Session] = None, quick: bool = False,
-             super_quick: bool = False, held: Optional[SiHeld] = None) -> Dict[str, Any]:
+             super_quick: bool = False, held: Optional[SiHeld] = None,
+             target_pct: Optional[float] = None) -> Dict[str, Any]:
     """The transient of the project's SI channels (``channel``: a name, several, or None for every
     one), as ``coppernicus si solve --json`` prints it (spec A5, Task 2.6): each channel extracted (the
     1.5 cache), its discontinuities and unmodelled loss estimated, built, and solved at an accepted step
@@ -2337,18 +2500,21 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
     item with a limit or threshold not judged (``signal_integrity.super_quick_entries``), so the verdict is
     never a fail. ``project``: a project file or a :class:`Project` held in memory, as :func:`si_extract`'s;
     ``held`` (0.6.x Task 2.1): a :class:`SiHeld` that receives each solved channel's extraction, solved
-    cuts, waves, threshold lines and levels (with ``sweep``: passed on to the sweep)."""
+    cuts, waves, threshold lines and levels (with ``sweep``: passed on to the sweep). ``target_pct`` (0.6.x
+    Task 3.2): the accuracy target (:func:`run_target`), the cells cut for the channel's own edge t_r; the
+    waveform term 2·B of its cells is charged to the waveform budget (each corner's ``accuracy``)."""
     t0 = time.perf_counter()
-    check_level(quick, super_quick)
+    check_level(quick, super_quick, target_pct)
     if sweep is not None:                  # Task 3.6: the sweeps of D9 (coppernicus.service.si_sweep)
         from coppernicus.service.si_sweep import sweep_si
         return sweep_si(project, channel, sweep, confirm_large=confirm_large, progress=progress,
                         cancelled=cancelled, out_dir=out_dir, workers=workers, said=said, session=session,
-                        quick=quick, super_quick=super_quick, held=held)
+                        quick=quick, super_quick=super_quick, held=held, target_pct=target_pct)
     session = session or Session()
     names_in = [channel] if isinstance(channel, str) else (list(channel) if channel else None)
     path, proj, board, names, plans, blocked, load_warn = load_channels(project, names_in, session)
-    stackup, settings = project_stackup(board, proj, path.name), project_settings(proj, quick, super_quick)
+    stackup = project_stackup(board, proj, path.name)
+    settings = project_settings(proj, quick, super_quick, target_pct)
     n, _ = resolve_workers(workers)
     window_mm = proj.si.options.window_mm
     folder = out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
@@ -2421,7 +2587,7 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
         stats={"total_s": time.perf_counter() - t0, "channels": len(solved)},
         project=path.name if proj.path is not None else "")
     doc["board"] = proj.board_path().name
-    stamp_level(doc, proj, quick, super_quick)    # the quick and super quick levels, section by section
+    stamp_level(doc, proj, quick, super_quick, target_pct=target_pct)    # the level, section by section
     doc = meshing.stamp(doc, xsection.MESHER)
     summary_path = folder / f"{stem}_si_solve.json"
     doc["summary_file"] = summary_path.resolve().as_posix()
@@ -2865,7 +3031,7 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
                              "text": f"{plan.name}: extraction {est['text']}"})
         extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
                               cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters, raw=raw,
-                              held=hooks.held, by_path=by_path)
+                              held=hooks.held, by_path=by_path, t_r_note=t_r_note)
     check_cancel(cancelled, what)
     if progress is not None:
         progress(f"{plan.name}: building the circuit (corners {', '.join(corners)})")
@@ -3015,7 +3181,8 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
         views[c] = PreparedChannel(plan, ch, extraction, built[c], stims[c], t_r_c[c], notes[c], starts[c],
                                    window, allowance, total, corners, thresholds[c], levels[c][0],
                                    levels[c][1], loss, estimate, pct, corner_notes(c), warnings, arrival,
-                                   overshoot=overshoot[c])
+                                   overshoot=overshoot[c],
+                                   segmentation_pct_of_swing=_segmentation_pct(settings, inputs))
     doc = _ibis_ends_doc(ch, files, ends, corners, stims, t_r_c, notes, levels, thresholds, overshoot)
     return dataclasses.replace(views[first], t_r_s=t_r, t_r_note=t_r_note, views=views, order=order, ibis=doc,
                                extracted=extracted, assumptions=assumptions)     # every corner's: the solve's
@@ -3118,7 +3285,7 @@ def _spice_path(path, folder_default: Path, stem: str, base: str, corner: str) -
 def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner: Optional[str] = None,
                     confirm_large: bool = False, out_dir=None, workers: Optional[int] = None,
                     progress: Progress = None, cancelled: Cancel = None,
-                    session: Optional[Session] = None) -> Dict[str, Any]:
+                    session: Optional[Session] = None, target_pct: Optional[float] = None) -> Dict[str, Any]:
     """The ngspice netlist of one SI channel and corner (Task 2.7, spec D13), as ``coppernicus si export
     --spice PATH --json`` prints it: the channel (``channel``; None when the project has one) checked,
     extracted, built and solved as :func:`solve_si` does, then its built circuit written at that
@@ -3137,7 +3304,8 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     Returns {kind, project, channel, corner, netlist_file, size_bytes, step_s, stop_s, probes {pin: the
     netlist's vector, e.g. "v(n3_clk)"}, accuracy (the native run's), assumptions, warnings,
     versions, stats}. The native solve's estimate gates as in :func:`solve_si` (``confirm_large``).
-    Coppernicus never runs the netlist (D1)."""
+    Coppernicus never runs the netlist (D1). ``target_pct``: the accuracy target (0.6.x Task 3.2,
+    :func:`run_target`)."""
     from coppernicus.engine.si.spice_export import SpiceExportError, export_spice
     t0 = time.perf_counter()
     session = session or Session()
@@ -3157,7 +3325,8 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
         said = f"the default corner {corner}" if default else f"no corner {corner!r}"
         raise ServiceError(E.INVALID_INPUT, f"{path_p.name}: channel {plan.name} has {said} (its corners: "
                            f"{', '.join(corners)})", f"give one of {', '.join(corners)} (--corner)")
-    stackup, settings = project_stackup(board, proj, path_p.name), project_settings(proj)
+    stackup = project_stackup(board, proj, path_p.name)
+    settings = project_settings(proj, target_pct=target_pct)
     n, _ = resolve_workers(workers)
     stem = safe_file_name(path_p.stem)
     bases, _ = file_bases(stem, [c.name for c in proj.si.channels], {plan.name})

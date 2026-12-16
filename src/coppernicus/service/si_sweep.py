@@ -706,7 +706,8 @@ def _verdict(runs: Sequence[Dict[str, Any]], errors: Sequence[Dict[str, Any]]) -
 def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, progress=None, cancelled=None,
              out_dir=None, workers: Optional[int] = None, said=None,
              session: Optional[Session] = None, quick: bool = False,
-             super_quick: bool = False, held: Optional[S.SiHeld] = None) -> Dict[str, Any]:
+             super_quick: bool = False, held: Optional[S.SiHeld] = None,
+             target_pct: Optional[float] = None) -> Dict[str, Any]:
     """The sweep of one SI channel (``channel``: its name, needed when the project has several), as
     ``coppernicus si sweep --json`` prints it (module docstring): ``sweep`` True (every kind the project
     defines for the channel) or the kinds to run (:data:`ALL_KINDS`). Written into ``out_dir`` (default:
@@ -721,9 +722,10 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
     ruling 2026-12-07). ``project``: a project file or a :class:`~coppernicus.project.Project` held in
     memory, as ``solve_si``'s; ``held`` (0.6.x Task 2.1): a :class:`~coppernicus.service.si.SiHeld` that
     receives the nominal run's extraction, solved cuts, waves, threshold lines and levels (the first
-    finished run's when the nominal did not finish) and every finished run's (label, waves)."""
+    finished run's when the nominal did not finish) and every finished run's (label, waves). ``target_pct``:
+    the accuracy target, as ``solve_si``'s (0.6.x Task 3.2)."""
     t0 = time.perf_counter()
-    S.check_level(quick, super_quick)
+    S.check_level(quick, super_quick, target_pct)
     session = session or Session()
     names_in = [channel] if isinstance(channel, str) else (list(channel) if channel else None)
     path, proj, board, names, plans, _, load_warn = S.load_channels(project, names_in, session, one=True,
@@ -737,7 +739,7 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
     for kind in kinds:
         runs += _RUNS[kind](proj, ch)
     stackup = S.project_stackup(board, proj, path.name)
-    settings = S.project_settings(proj, quick, super_quick)
+    settings = S.project_settings(proj, quick, super_quick, target_pct)
     n, _ = S.resolve_workers(workers)
     folder = S.out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
     cache = default_cache()
@@ -769,7 +771,8 @@ def sweep_si(project, channel=None, sweep=True, *, confirm_large: bool = False, 
                            + " ".join(f"{d.run.label}: {d.error['message']}." for d in done),
                            done[0].error["hint"])
     doc = _document(path, proj, plan, kinds, done, accepted, accepted_in, estimate, stackup, folder,
-                    load_warn, t0, skipped=skipped, cancel=cancel, quick=quick, super_quick=super_quick)
+                    load_warn, t0, skipped=skipped, cancel=cancel, quick=quick, super_quick=super_quick,
+                    target_pct=target_pct)
     if held is not None:
         _hold(held, plan.name, done, finished, folder)
     return doc
@@ -808,12 +811,12 @@ def _own_extraction(chdoc: Dict[str, Any], d: _Done) -> None:
 
 def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], accepted, accepted_in, estimate,
               stackup, folder: Path, load_warn: List[str], t0: float, *, skipped: Sequence[_Done] = (),
-              cancel: Optional[Tuple[int, int]] = None, quick: bool = False, super_quick: bool = False
-              ) -> Dict[str, Any]:
+              cancel: Optional[Tuple[int, int]] = None, quick: bool = False, super_quick: bool = False,
+              target_pct: Optional[float] = None) -> Dict[str, Any]:
     """Write the sweep's files and its document (module docstring): ``skipped`` the runs not run (review
     W M1), ``cancel`` (finished, of) when the sweep was cancelled after a finished run (review W M9);
     ``quick``: flag the quick level; ``super_quick``: the super quick level (flags, disclaimer, each CSV's
-    first row)."""
+    first row); ``target_pct``: the accuracy target asked for (its mode line)."""
     stem = safe_file_name(path.stem)
     bases, name_warn = S.file_bases(stem, [c.name for c in proj.si.channels], {plan.name})
     base = folder / f"{stem}_{bases[plan.name]}_si_sweep"
@@ -907,7 +910,7 @@ def _document(path: Path, proj: Project, plan, kinds, done: Sequence[_Done], acc
            "versions": {"coppernicus": coppernicus.__version__, "extractor": EXTRACTOR_VERSION},
            "estimate": estimate, "stats": {"total_s": time.perf_counter() - t0, "runs": len(done)},
            }
-    S.stamp_level(doc, proj, quick, super_quick, sections=doc)  # the quick and super quick levels, by section
+    S.stamp_level(doc, proj, quick, super_quick, sections=doc, target_pct=target_pct)   # the level
     doc = meshing.stamp(doc, xsection.MESHER)
     summary_path = base.with_name(base.name + ".json")
     doc["summary_file"] = summary_path.resolve().as_posix()
