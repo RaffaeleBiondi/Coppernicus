@@ -436,10 +436,11 @@ class MainWindow(QMainWindow):
         cc.addWidget(self.problems.header)
         self.guide = GuideCard()                          # the first run only, until the first solve
         self.guide_row = guide_placed(self.guide)
-        self.guide_row.setVisible(not guide_done())
+        self.guide_on = not guide_done()                  # shown above the PI pages only (not the SI ones)
+        self.guide_row.setVisible(self.guide_on)
         self.guide.open_board.connect(lambda: self.open_board_dialog())
         self.guide.open_project.connect(lambda: self.open_project_dialog())
-        self.guide.dismissed.connect(self.guide_row.hide)
+        self.guide.dismissed.connect(self._guide_ended)
         self.guide.dismissed.connect(lambda: self._page_shown(self.pages.currentIndex()))
         cc.addWidget(self.guide_row)
         cc.addWidget(self.centre_split, 1)
@@ -476,6 +477,7 @@ class MainWindow(QMainWindow):
         self.si_solve_button.clicked.connect(self.solve_si)
         self.setup_dock.add_setup("si", self.si_panel.take_setup(), {"extract": self.si_extract_button,
                                                                     "solve": self.si_solve_button})
+        self.setup_dock.add_to_foot("si", self.si_channel.level_choice)   # one level box, both SI pages
         self.setup_dock.set_header(self.mesher_box)
         self.si_mesher_note = QLabel(SI_MESHER_NOTE)        # in the Mesher box's place on the SI pages
         self.si_mesher_note.setWordWrap(True)
@@ -588,9 +590,10 @@ class MainWindow(QMainWindow):
         si_page = page in (self.si_channel, self.si_waves)
         self.mesher_box.setVisible(not si_page)
         self.si_mesher_note.setVisible(si_page)
+        self.guide_row.setVisible(self.guide_on and not si_page)     # its four steps are a power net's
         size = self._map_sizes.get(id(page), "full")
         # Before a board, the guided start takes the map's place (there is nothing to map yet).
-        self.map_pane.setVisible(size != "none" and (self.board is not None or self.guide_row.isHidden()))
+        self.map_pane.setVisible(size != "none" and (self.board is not None or not self.guide_on))
         self.problems.header.setVisible(page in (self.problems, self.losses, self.compare))
         if size != "none" and (size != self._map_size or self._map_reshare):
             self._map_reshare = False
@@ -665,7 +668,9 @@ class MainWindow(QMainWindow):
         out["noise_stale"] = bool(noise) and noise_project_key(self.noise_panel.merged_project) != noise[1]
         tol = self.tolerance_panel.result
         out["tolerance"] = (tol.verdict if tol.verdict in RANK else "not_judged") if tol is not None else None
-        si = self.si.verdicts(self.si_panel.current_channel())      # super quick: "not judged" at most
+        # every channel of the project (as the command line's verdict), not only the one shown; super
+        # quick: "not judged" at most
+        si = self.si.overall([c.name for c in self.project.si.channels])
         for key, page in (("si_channel", "channel"), ("si_waves", "waveforms")):
             out[key], out[f"{key}_stale"] = si[page]
         return out
@@ -711,13 +716,20 @@ class MainWindow(QMainWindow):
         group = worst(solved.values())
         stale = group is not None and all(v[f"{k}_stale"] for k, w in solved.items() if w == group)
         nav.set_group_badge(SI_GROUP, badge(group, stale=stale))
+        names = [c.name for c in self.project.si.channels]
+        self.si_channel.set_channels_line(self.si.channels_line(names, "channel"))
+        self.si_waves.set_channels_line(self.si.channels_line(names, "waveforms"))
         self.nets.set_badges(self.net_badges())
         nav.viewport().update()
         self.update_guide()
 
+    def _guide_ended(self):
+        self.guide_on = False
+        self.guide_row.hide()
+
     def update_guide(self):
         """Tick the guided start's steps; the first solve ends it for good."""
-        if self.guide_row.isHidden():
+        if not self.guide_on:
             return
         rail = self.merged.project.rail(self.net) if self.net else None
         solved = bool(self.results) or self.tree is not None or bool(self.ac_panel.results) \
@@ -729,7 +741,7 @@ class MainWindow(QMainWindow):
         self.guide.set_progress(ticks)
         if solved:
             guide_set_done()
-            self.guide_row.hide()
+            self._guide_ended()
         self._map_reshare = True                             # the card changed height: share again
         QTimer.singleShot(0, lambda: self._page_shown(self.pages.currentIndex()))   # after the layout
 
@@ -970,6 +982,12 @@ class MainWindow(QMainWindow):
         """Before the project is dropped (closing, opening another board or project): offer
         to save unsaved edits. True to go on; False to stay, on Cancel or when the save did
         not happen (its dialog was cancelled or it failed)."""
+        draft = self.si_panel.draft()                    # a new SI channel, not added: its ticks would go
+        if draft is not None and QMessageBox.question(
+                self, "New channel not added", f"The new channel {draft.name} is not in the project (Add to "
+                f"project keeps it). Discard it before {before}?", QMessageBox.Discard | QMessageBox.Cancel,
+                QMessageBox.Cancel) != QMessageBox.Discard:
+            return False
         p = self.project
         if not (self.dirty and (p.rails or p.path or p.marked_rails or p.si.channels)):
             return True
@@ -1634,6 +1652,7 @@ class MainWindow(QMainWindow):
         self._remerge()                           # the merged project holds a copy of them
         self.dirty = True
         self._update_title()
+        self.si.setup_changed()                   # the copper temperature: the SI results' stale marks
         self._revision += 1
         self._drop_tree("Solve settings changed: solve the power tree again (Ctrl+T)")
         if self.results:                                           # every result used the old settings
@@ -2343,6 +2362,10 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Finishing the report before closing…")
             self.report_worker.wait()
         self.ac_panel.close_workers()
+        if self.si.running():
+            # the service checks Cancel between steps, not inside a cut solve or a transient step
+            self.statusBar().showMessage("Finishing the SI run before closing…")
+            self.statusBar().repaint()
         self.si.close()                                  # its run stopped, its results folder removed
         self.view.close()
         super().closeEvent(event)

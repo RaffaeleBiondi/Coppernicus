@@ -310,3 +310,171 @@ def test_an_entry_with_an_error_is_not_solved():
         assert window.navigator.badge_of(window.si_waves) == ("ns", "not solved")
         assert "not in the library" in window.si_waves.summary.text()
     ''')
+
+
+def test_copper_temperature_and_stackup_variants_mark_a_result_stale():
+    """Both are inputs of a run (the copper's resistivity; a sweep's variants): editing either marks the
+    held result stale, on the controller and on the page's badge; undone, it is current again."""
+    run_in_window(f'''
+        from coppernicus.app import si_worker
+        from coppernicus.project import Project
+        si_worker.SiWorker.start = lambda self, *a: None
+        window.open_project({RELAXED!r})
+        si, page = window.si, window.si_channel
+        si.extract(["CLK"], "quick")
+        si.worker.succeeded.emit({{"kind": "si_extraction", "verdict": "pass",
+                                  "channels": [{{"name": "CLK", "verdict": "pass"}}]}})
+        assert not si.result("CLK").stale and page.verdict.badge.property("stale") != "true"
+        settings = window.project.settings
+        before = settings.copper_temp_c
+        settings.copper_temp_c = before + 40.0
+        window._settings_edited()                                  # the window's settings edit
+        assert si.result("CLK").stale and page.verdict.badge.property("stale") == "true"
+        settings.copper_temp_c = before
+        window._settings_edited()
+        assert not si.result("CLK").stale and page.verdict.badge.property("stale") != "true"
+        variants = Project.from_dict({{"si": {{"stackup_variants": [
+            {{"name": "thin", "dielectrics": [{{"between": ["F.Cu", "In1.Cu"], "epsilon_r": 4.0}}]}}]}}}})
+        window.project.si.stackup_variants = variants.si.stackup_variants
+        window.si_panel.setup_changed.emit()
+        assert si.result("CLK").stale and page.verdict.badge.property("stale") == "true"
+        assert not si.board_stale("CLK")                           # an edit, not another board
+        window.reload_board()
+        assert si.board_stale("CLK")
+    ''')
+
+
+def test_the_level_box_is_one_and_in_the_si_setup_foot():
+    run_in_window('''
+        from coppernicus.app.si_level import SiLevelChoice
+        dock = window.setup_dock
+        boxes = window.findChildren(SiLevelChoice)
+        assert len(boxes) == 1 and boxes[0] is window.si_channel.level_choice
+        foot = window.si_extract_button.parentWidget()
+        assert foot.objectName() == "setupFoot" and foot.layout().itemAt(0).widget() is boxes[0]
+        assert foot.isAncestorOf(window.si_solve_button)               # the same foot for both SI pages
+        for page in (window.si_channel, window.si_waves):
+            window.results_tabs.setCurrentWidget(page)
+            assert not boxes[0].isHidden() and dock.stack.currentWidget().isAncestorOf(boxes[0])
+    ''')
+
+
+def test_run_documents_are_held_with_the_result():
+    """The run's whole document (its disclaimer, mode, assumptions, warnings) is held with the result: the
+    extraction's run document follows the run its extraction came from; a solve keeps its own."""
+    run_in_window(f'''
+        from coppernicus.app import si_worker
+        si_worker.SiWorker.start = lambda self, *a: None
+        window.open_project({RELAXED!r})
+        si, page = window.si, window.si_channel
+        ext = {{"name": "CLK", "verdict": "pass", "legs": []}}
+        extraction = {{"kind": "si_extraction", "verdict": "pass", "assumptions": ["a1"], "warnings": ["w1"],
+                      "channels": [ext]}}
+        si.extract(["CLK"], "quick")
+        si.worker.succeeded.emit(extraction)
+        r = si.result("CLK")
+        assert r.run_doc is extraction and page.run_document() is extraction
+        assert "a1" in page.notes.toPlainText() and "w1" in page.notes.toPlainText()
+        own = {{"name": "CLK", "verdict": "pass", "legs": [], "own": True}}
+        solve = {{"kind": "si_solve", "verdict": "pass", "assumptions": ["a2"], "warnings": [],
+                 "channels": [{{"name": "CLK", "verdict": "pass", "extraction": own}}]}}
+        si.solve(["CLK"], "quick")
+        si.worker.succeeded.emit(solve)
+        r = si.result("CLK")
+        assert r.extract_doc is own and r.run_doc is solve and r.solve_run_doc is solve
+        assert page.run_document() is solve and "a2" in page.notes.toPlainText()
+        bare = {{"kind": "si_solve", "verdict": "pass", "channels": [{{"name": "CLK", "verdict": "pass"}}]}}
+        si.solve(["CLK"], "quick")                                 # a solve with no extraction of its own
+        si.worker.succeeded.emit(bare)
+        r = si.result("CLK")
+        assert r.extract_doc is own and r.run_doc is solve and r.solve_run_doc is bare
+    ''')
+
+
+def test_badges_take_every_channel_of_the_project():
+    """Two channels, the shown one passes and the other fails: the pages' and the group's badges say FAIL
+    whichever is shown, and each page names every channel's verdict."""
+    run_in_window(f'''
+        import dataclasses
+        from coppernicus.app import si_worker
+        si_worker.SiWorker.start = lambda self, *a: None
+        window.open_project({RELAXED!r})
+        si, nav = window.si, window.navigator
+        ch = window.project.si.channels[0]
+        window.project.si.channels.append(dataclasses.replace(ch, name="CLK_B"))
+        si.extract(None, "quick")
+        si.worker.succeeded.emit({{"kind": "si_extraction", "verdict": "fail", "channels": [
+            {{"name": "CLK", "verdict": "pass"}}, {{"name": "CLK_B", "verdict": "fail"}}]}})
+        for shown in ("CLK", "CLK_B"):
+            window.si_panel.choose_channel(shown)
+            window.refresh_badges()
+            assert window.si_panel.current_channel() == shown
+            assert nav.badge_of(window.si_channel) == ("fail", "FAIL"), shown
+            assert nav.group_badge("Signal integrity") == ("fail", "FAIL"), shown
+            line = window.si_channel.channels_line
+            assert not line.isHidden() and line.text() == "2 channels: CLK PASS, CLK_B FAIL", line.text()
+            assert window.si_waves.channels_line.text() == "2 channels: CLK not solved, CLK_B not solved"
+        # a channel the project no longer lists leaves the badges
+        window.project.si.channels.pop()
+        window.refresh_badges()
+        assert nav.badge_of(window.si_channel) == ("pass", "PASS")
+        assert window.si_channel.channels_line.isHidden()
+    ''')
+
+
+def test_an_ibis_import_marks_a_not_in_library_result_stale():
+    run_in_window(f'''
+        from coppernicus.app import si_worker
+        si_worker.SiWorker.start = lambda self, *a: None
+        window.open_project({RELAXED!r})
+        si = window.si
+        si.solve(["CLK"], "quick")
+        error = {{"code": "si_ibis_not_in_library", "message": "not in the library", "hint": "import it"}}
+        si.worker.succeeded.emit({{"kind": "si_solve", "verdict": "not_judged",
+                                  "channels": [{{"name": "CLK", "verdict": "not_judged", "error": error}}]}})
+        assert not si.result("CLK").stale
+        window.si_panel.library_changed()                          # an import, another library folder
+        assert si.result("CLK").stale and not si.board_stale("CLK")
+        si.solve(["CLK"], "quick")                                 # solved again: current
+        si.worker.succeeded.emit({{"kind": "si_solve", "verdict": "pass",
+                                  "channels": [{{"name": "CLK", "verdict": "pass"}}]}})
+        assert not si.result("CLK").stale
+        window.si_panel.library_changed()                          # no "not in the library": unchanged
+        assert not si.result("CLK").stale
+    ''')
+
+
+def test_a_finished_worker_is_released():
+    run_in_window(f'''
+        import shiboken6
+        from coppernicus.app import si_worker
+        si_worker.SiWorker.start = lambda self, *a: None
+        window.open_project({RELAXED!r})
+        si = window.si
+        si.extract(["CLK"], "quick")
+        worker = si.worker
+        worker.succeeded.emit({{"kind": "si_extraction", "verdict": "pass",
+                               "channels": [{{"name": "CLK", "verdict": "pass"}}]}})
+        worker.finished.emit()                                     # the thread ended, after its result
+        assert worker.kwargs == {{}} and si.result("CLK").extract_doc["verdict"] == "pass"
+        app.processEvents()
+        app.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
+        assert not shiboken6.isValid(worker)
+    ''')
+
+
+def test_closing_during_an_si_run_says_why_it_waits():
+    run_in_window(f'''
+        import time
+        from coppernicus.app import si_worker
+        si_worker.SiWorker.run = lambda self: time.sleep(0.5)     # a step that checks Cancel only after
+        window.open_project({RELAXED!r})
+        window.dirty = False
+        said = []
+        window.statusBar().messageChanged.connect(said.append)
+        window.si.extract(["CLK"], "quick")
+        assert window.si.running()
+        window.close()
+        assert "Finishing the SI run before closing…" in said, said
+        assert not window.si.running()
+    ''')

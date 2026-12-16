@@ -147,6 +147,7 @@ def test_super_quick_disclaimer_and_no_pass():
         doc = window.si.result("CLK").extract_doc
         assert SI.disclaimer_lines(page.run_document()) == [SI.SUPER_QUICK_DISCLAIMER]
         assert not page.disclaimer.isHidden() and page.disclaimer.text() == SI.SUPER_QUICK_DISCLAIMER
+        assert page.disclaimer.property("role") == "warning"       # the theme's warning style
         assert page.verdict.badge.text() == "not judged"
         assert all(c.state not in ("fail", "pass") for c in page.verdict.shown_cards())
         assert not any("PASS" in c.value or "FAIL" in c.value for c in page.verdict.shown_cards())
@@ -372,9 +373,12 @@ def test_driver_pick_on_the_map():
 
 
 def test_stale_map_after_another_board_and_export(tmp_path):
+    """While the same board is open a stale result's channel stays drawn, dashed and dimmed (an edit); after
+    another board is opened it is not drawn (it may be another board's)."""
     run_in_window(WAIT + f'''
         import filecmp
         from pathlib import Path
+        from coppernicus.app.si_channel import MAP_BOARD_STALE, MAP_STALE
         window.open_project({RELAXED!r})
         app.processEvents()
         extract("quick")
@@ -390,13 +394,26 @@ def test_stale_map_after_another_board_and_export(tmp_path):
             src = next(f for f in r.files if f.name == p.name)
             assert filecmp.cmp(src, p, shallow=False)
         assert page.map.highlighted
+        keys = set(page.map.highlighted)
+        lines = lambda: page.map.plotter.actors["channel"].GetMapper().GetInput().GetNumberOfLines()
+        assert lines() == len(keys) and not page.map.stale and page.map_stale.isHidden()
+        # an edit on the same board: stale, the channel still drawn, dashed and dimmed
+        limits = window.project.si.channels[0].limits
+        limits.z0_max_ohm = (limits.z0_max_ohm or 55.0) + 7.0
+        window.si_panel.setup_changed.emit()
+        app.processEvents()
+        assert window.si.result("CLK").stale and not window.si.board_stale("CLK")
+        assert set(page.map.highlighted) == keys and page.map.stale and lines() > len(keys)
+        actor = page.map.plotter.actors["channel"]
+        assert actor.GetProperty().GetOpacity() < 1.0
+        assert not page.map_stale.isHidden() and page.map_stale.text() == MAP_STALE
         # another board (the same project reopened): the result is stale, its walks are not drawn
         window.open_project({RELAXED!r})
         app.processEvents()
         page.show_channel("CLK")
-        assert window.si.result("CLK").stale
+        assert window.si.result("CLK").stale and window.si.board_stale("CLK")
         assert page.map.highlighted == {{}} and "channel" not in page.map.plotter.actors
-        assert not page.map_stale.isHidden()
+        assert not page.map_stale.isHidden() and page.map_stale.text() == MAP_BOARD_STALE
         assert page.verdict.badge.property("stale") == "true"
     ''')
 
@@ -463,3 +480,39 @@ def test_clip_walk_follows_arcs_and_joins_sections():
     assert set(lines) == {(0, 0), (0, 1)}
     assert np.allclose(lines[(0, 0)][0], [-2.0, 0.0]) and np.allclose(lines[(0, 0)][-1], lines[(0, 1)][0])
     assert np.allclose(lines[(0, 1)][-1], [0.0, r])
+
+
+def test_driver_pick_checks_the_new_channels_nets():
+    """With a new channel (not in the project yet) shown in the SI setup, a map pick sets its driver: a pad
+    of the project channel's net is refused, a pad of the new channel's net is taken. With no channel at
+    all nothing is accepted (an unconnected pad's empty net never matches)."""
+    run_in_window(WAIT + f'''
+        import dataclasses
+        window.open_project({RELAXED!r})
+        app.processEvents()
+        board, panel = window.board, window.si_panel
+        assert not window.project.si.channels[0].nets               # the project channel's net: its name
+        clk = board.pads("CLK", board.parts_on_net("CLK")[0].ref)[0]
+        other = next(n for n in board.nets() if n not in ("CLK", "CLK_DRV", "GND") and board.parts_on_net(n))
+        part = board.parts_on_net(other)[0]
+        pad = board.pads(other, part.ref)[0]
+        got = []
+        panel.set_driver = got.append
+        panel._draft = dataclasses.replace(window.project.si.channels[0], name="NEW", nets=[other])
+        panel._proposal = {{"start": other, "nets": [other]}}
+        assert panel.draft_nets() == [other]
+        page.pick_button.setChecked(True)
+        msg = page.pick_driver_at(*clk.position)
+        assert "not on" in msg and other in msg and got == [], msg
+        hit = board.pad_at(*pad.position)
+        assert hit is not None and hit.net == other, hit
+        msg = page.pick_driver_at(*pad.position)
+        assert got == [f"{{hit.ref}}.{{hit.pin}}"], (msg, got)
+        # no channel and no new one: nothing to pick from
+        panel._draft, panel._proposal = None, None
+        window.project.si.channels.clear()
+        page._name, page._doc = "", None
+        page.pick_button.setChecked(True)
+        msg = page.pick_driver_at(*clk.position)
+        assert msg.startswith("Choose the channel's net first") and len(got) == 1, msg
+    ''')

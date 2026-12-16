@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -379,6 +380,15 @@ class SiSetupPanel(QWidget):
         """The new channel the checklist shows, not in the project yet (None: none)."""
         return self._draft
 
+    def draft_nets(self) -> List[str]:
+        """The nets of the new channel (its own, else its proposal's, else the net it was proposed from);
+        [] when there is no new channel."""
+        if self._draft is None:
+            return []
+        doc = self._proposal or {}
+        nets = list(self._draft.nets or doc.get("nets") or [])
+        return nets or ([str(doc["start"])] if doc.get("start") else [])
+
     def proposing(self) -> bool:
         """A proposal was asked and has not come back yet."""
         return self._pending is not None
@@ -587,8 +597,25 @@ class SiSetupPanel(QWidget):
         self._say("")
         self.refresh()
 
+    def _drop_draft_ok(self) -> bool:
+        """No new channel, or the user lets it go (it is not in the project: its ticks and edits go too)."""
+        if self._draft is None:
+            return True
+        answer = QMessageBox.question(self._win, "New channel not added",
+                                      f"The new channel {self._draft.name} is not in the project (Add to "
+                                      "project keeps it). Leave it out?", QMessageBox.Yes | QMessageBox.No,
+                                      QMessageBox.No)
+        return answer == QMessageBox.Yes
+
     def choose_channel(self, name: str) -> None:
         if name not in self.channel_names():
+            return
+        if not self._drop_draft_ok():
+            box = getattr(self, "channel_box", None)
+            if box is not None:                      # the box shows the new channel again (none chosen)
+                box.blockSignals(True)
+                box.setCurrentIndex(-1)
+                box.blockSignals(False)
             return
         if self._draft is not None:
             self._say(f"The new channel {self._draft.name} was left out (not added to the project)")
@@ -601,6 +628,11 @@ class SiSetupPanel(QWidget):
         name = self.current_channel()
         si = self._win.project.si
         if not name or self._draft is not None:
+            return
+        answer = QMessageBox.question(self._win, "Remove the channel",
+                                      f"Remove {name} from the project, with its models, limits and "
+                                      "sweeps?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
             return
         self._channel = ""
         if self._commit(dataclasses.replace(si, channels=[c for c in si.channels if c.name != name]),
@@ -1455,9 +1487,11 @@ class SiSetupPanel(QWidget):
         return self.ibis_window
 
     def library_changed(self) -> None:
-        """The library changed (an import, another folder): read it again."""
+        """The library changed (an import, another folder): read it again; a result that said a model file
+        was not in it is stale (the controller)."""
         self._library = None
         self._inspected.clear()
+        self._win.si.library_changed()
         self.refresh()
 
     def import_ibis_file(self, path: str) -> Optional[Dict[str, Any]]:

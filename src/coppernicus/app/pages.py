@@ -219,6 +219,7 @@ class SetupDock(QDockWidget):
         self.stack = QStackedWidget()
         self.toggleViewAction().setText("Setup panel")
         self._setups: Dict[str, Tuple[QWidget, Dict[str, QWidget]]] = {}
+        self._foots: Dict[str, QVBoxLayout] = {}          # each setup's foot (:meth:`add_to_foot`)
         self._key: Optional[str] = None
 
     def set_header(self, widget: QWidget) -> None:
@@ -257,6 +258,11 @@ class SetupDock(QDockWidget):
         if self.widget() is None:
             self.setWidget(self.stack)
         self._setups[key] = (page, dict(foot))
+        self._foots[key] = fl
+
+    def add_to_foot(self, key: str, widget: QWidget) -> None:
+        """``widget`` in setup ``key``'s foot, above its buttons and always shown (the SI level choice)."""
+        self._foots[key].insertWidget(0, widget)
 
     def show_setup(self, key: str, title: str, button: Optional[str] = None) -> None:
         """Show the setup ``key`` under ``title``, with its foot button ``button`` (the first one
