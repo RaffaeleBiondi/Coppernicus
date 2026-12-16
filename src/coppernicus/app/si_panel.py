@@ -1187,6 +1187,9 @@ class SiSetupPanel(QWidget):
                                              self._ibis_file_chosen(r, pin, k.get(b.currentData())))
         self.ibis_file[end.pin] = file_box
         form.addRow("IBIS file", file_box)
+        if current is not None and current != held_ref:
+            form.addRow(_muted("Not held yet: choose the buffer; the end keeps its current model until "
+                               "then."))
         problem = self._library_problem(model) if model is not None and current == held_ref else None
         note = _muted(problem or "")
         note.setVisible(bool(problem))
@@ -1525,6 +1528,10 @@ class SiSetupPanel(QWidget):
                     (" (s)" if how == "times" else "")
                 form.addRow(f"{label}{unit}", edit)
         layout.addLayout(form)
+        if kind is not None and (st is None or st.kind != kind):
+            held_text = f"the {st.kind} stimulus" if st is not None else "no stimulus"
+            layout.addWidget(_muted(f"Not held yet: the channel keeps {held_text} until this one is "
+                                    "complete."))
         layout.addWidget(_muted("Checked as the project file is: a stimulus is held once it is complete."))
 
     def _stimulus_kind_chosen(self) -> None:
