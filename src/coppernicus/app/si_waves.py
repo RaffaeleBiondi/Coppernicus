@@ -333,6 +333,14 @@ def solve_summary_path(ch: Dict[str, Any]) -> Optional[Path]:
     return found[0] if found else None
 
 
+def _over(estimate: Dict[str, Any]) -> bool:
+    """An estimate said over this machine's memory or the run budget (si solve's per channel, si sweep's
+    per run)."""
+    t = estimate.get("transient") or {}
+    total = estimate.get("total") or {}
+    return bool(t.get("exceeds_memory") or t.get("exceeds_steps") or total.get("runs_over_budget"))
+
+
 def _table(columns: Sequence[str]) -> QTableWidget:
     t = QTableWidget(0, len(columns))
     t.setHorizontalHeaderLabels(list(columns))
@@ -380,8 +388,8 @@ class SiWavesPage(QWidget):
         self._name = ""
         self._shown: Tuple[Any, ...] = ()               # the documents and held data drawn (by identity)
         self._top: Dict[Path, Dict[str, Any]] = {}       # the solve documents read, by path
-        self._estimates: List[Tuple[str, str]] = []      # (stage, text) said by the run in flight
-        self._last: Optional[Tuple[str, Dict[str, Any]]] = None      # the last run asked: job, arguments
+        self._estimates: List[Tuple[str, str, Dict[str, Any]]] = []   # (stage, text, estimate) said
+        self._last: Optional[Tuple[str, Dict[str, Any], bool]] = None   # job, arguments, confirmed
         self._following = False                          # a run of this page is in flight
         self._kinds: List[str] = []
 
@@ -706,7 +714,7 @@ class SiWavesPage(QWidget):
     def _run(self, job: str, args: Dict[str, Any], confirm_large: bool = False) -> None:
         si = self._win.si
         args = dict(args, level=args.get("level") or si.run_settings())
-        self._last = (job, args)
+        self._last = (job, args, bool(confirm_large))
         self._estimates = []
         self.estimate_label.setText("")
         if job == "solve":
@@ -749,11 +757,12 @@ class SiWavesPage(QWidget):
     def _estimate(self, channel: str, estimate) -> None:
         if not self._ours():
             return
-        text = str((estimate or {}).get("text") or "")
-        if not text or (estimate.get("stage"), text) in self._estimates:
+        estimate = dict(estimate or {})
+        text, stage = str(estimate.get("text") or ""), str(estimate.get("stage") or "")
+        if not text or any((stage, text) == (s, t) for s, t, _ in self._estimates):
             return
-        self._estimates.append((str(estimate.get("stage") or ""), text))
-        self.estimate_label.setText("\n".join(f"Estimate: {t}" for _, t in self._estimates))
+        self._estimates.append((stage, text, estimate))
+        self.estimate_label.setText("\n".join(f"Estimate: {t}" for _, t, _ in self._estimates))
 
     def _cancelled(self, job: str) -> None:
         if job in JOBS:
@@ -764,17 +773,21 @@ class SiWavesPage(QWidget):
             return
         message = getattr(error, "message", None) or str(error)
         self.summary.setText(html.escape(message))
-        asked = self._last is not None and self._last[0] == job
-        if getattr(error, "code", None) == SOLVE_TOO_LARGE and asked:
+        if getattr(error, "code", None) != SOLVE_TOO_LARGE or self._last is None or self._last[0] != job:
+            return
+        if self._last[2]:              # already confirmed: over the budget it lifted to, while it ran
+            hint = getattr(error, "hint", "")
+            self.summary.setText(html.escape(f"Not solved: {message}" + (f" ({hint})" if hint else "")))
+        else:
             self._ask_too_large(error)
 
     def _ask_too_large(self, error) -> None:
         """The service refused the run as too large: its estimate, then "Solve anyway?" (No by default);
         Yes runs it again with ``confirm_large`` (a board changed meanwhile: nothing)."""
         si = self._win.si
-        said = [text for stage, text in self._estimates if stage in TRANSIENT_STAGES]
-        estimate = said[-1] if said else (getattr(error, "message", None) or str(error))
-        job, args = self._last
+        over = [text for stage, text, est in self._estimates if stage in TRANSIENT_STAGES and _over(est)]
+        estimate = "\n".join(over) if over else (getattr(error, "message", None) or str(error))
+        job, args, _ = self._last
         generation = si.generation
         answer = QMessageBox.warning(self, ASK_TITLE, f"{estimate}\n\n{ASK_TAIL}",
                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)

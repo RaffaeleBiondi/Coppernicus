@@ -230,10 +230,17 @@ def test_too_large_asks_and_confirms():
         calls, asked, answer = [], [], [QMessageBox.Yes]
         estimate = "CLK: transient: 9000000 grid steps against a run budget of 4000000 steps"
 
+        over = {{"exceeds_memory": False, "exceeds_steps": True}}
+        fits = "OTHER: transient: 1000 grid steps, within the run budget"
+        refused_again = [False]
+
         def solve(channels=None, level=None, confirm_large=False):
             calls.append(confirm_large)
-            if not confirm_large:
-                si.estimate.emit("CLK", {{"channel": "CLK", "stage": "transient", "text": estimate}})
+            if not confirm_large or refused_again[0]:
+                si.estimate.emit("CLK", {{"channel": "CLK", "stage": "transient", "text": estimate,
+                                         "transient": over}})
+                si.estimate.emit("OTHER", {{"channel": "OTHER", "stage": "transient", "text": fits,
+                                           "transient": {{"exceeds_memory": False, "exceeds_steps": False}}}})
                 si.failed.emit("solve", ServiceError(SOLVE_TOO_LARGE, "si.kicad_pcb: SI solve of " + estimate,
                                                      "pass confirm_large"))
             return None
@@ -245,6 +252,14 @@ def test_too_large_asks_and_confirms():
         app.processEvents()
         assert calls == [False, True], calls
         assert len(asked) == 1 and estimate in asked[0] and "Solve anyway?" in asked[0], asked
+        assert fits not in asked[0], asked                   # the channel over the budget, not the last said
+        # a confirmed run refused again (over the budget it lifted, while it ran): said, never asked again
+        calls.clear(); asked.clear(); refused_again[0] = True
+        page.solve()
+        app.processEvents()
+        assert calls == [False, True] and len(asked) == 1, (calls, asked)
+        assert page.summary.text().startswith("Not solved"), page.summary.text()
+        refused_again[0] = False
         calls.clear(); asked.clear(); answer[0] = QMessageBox.No
         page.solve()
         app.processEvents()
@@ -304,12 +319,70 @@ def test_sweep_overlay_and_comparison():
         rows = cells(page.comparison_table)
         assert len(rows) == len(doc["comparison"]) == len(sweep_comparison(doc["runs"])) > 0
         assert column(page.comparison_table, "Run") == [x["run"] for x in doc["comparison"]]
-        assert "skipped" not in page.sweep_note.text().lower() or doc["skipped_runs"]
+        assert "Not run:" not in page.sweep_note.text() and not doc["skipped_runs"]
         # the solve page itself shows the sweep's reference run until a solve
         assert page.verdict.badge.text() == "PASS"
         files = page.export_to(window.si.folder / "export-test")
         assert any(f.name.endswith("_si_sweep.csv") for f in files), [f.name for f in files]
         assert any(f.name.endswith("_report.html") for f in files), [f.name for f in files]
+    ''')
+
+
+def test_sweep_cancelled_after_a_run_keeps_it_and_lists_the_runs_not_run():
+    """A sweep cancelled after its first run (a stand-in worker; the document as the service writes one):
+    the finished run is kept and overlaid alone, the cancel and the run not run are said with their
+    reason, the cancelled run is listed with its error, and the badge is not PASS."""
+    run_in_window(HELPERS + f'''
+        from coppernicus.app import si_worker
+        from coppernicus.results import SiCornerWaves
+        si_worker.SiWorker.start = lambda self, *a: None
+        window.open_project({RELAXED!r})
+        window.project.si.channels[0].sweep.series_r_ohm = {{"R1": [22.0, 47.0]}}
+        si = window.si
+        page.show_channel("CLK")
+        si.sweep("CLK", ["series_r_ohm"], "quick")
+        worker = si.worker
+        t = [k * 1e-10 for k in range(50)]
+        waves = SiCornerWaves("nominal", 1e-10, t, {{"U1.1": [3.3 * (k > 5) for k in range(50)],
+                                                     "U2.1": [3.3 * (k > 8) for k in range(50)]}})
+        held = worker.kwargs["held"]
+        held.sweep_runs["CLK"] = [("nominal", [waves])]
+        held.waves["CLK"] = [waves]
+        held.thresholds["CLK"] = {{"U2.1": {{"VIH": 2.0, "VIL": 0.8}}}}
+        held.levels["CLK"] = (0.0, 3.3)
+        probes = {{"U1.1": {{"role": "driver", "edges": []}}, "U2.1": {{"role": "receiver", "edges": []}}}}
+        nominal = {{"name": "CLK", "verdict": "pass", "z0_verdict": "pass", "waveform_verdict": "pass",
+                    "failed": [], "not_judged": [], "stimulus": {{"kind": "step"}},
+                    "corners": {{"nominal": {{"probes": probes, "verdicts": [], "ranked": [], "delays": [],
+                                               "accuracy": {{"timestep_err_v": 0.01,
+                                                             "timestep_err_pct_of_swing": 0.3,
+                                                             "target_pct_of_swing": 1.0,
+                                                             "within_target": True,
+                                                             "extraction_err_pct": 1.0}}}}}}}}
+        stopped = "CLK, R1 = 22 ohm: not solved: the sweep was cancelled after 1 of 2 run(s)"
+        text = ("cancelled after 1 of 2 run(s): the finished runs are kept and written; each run not "
+                "solved is a cancelled error")
+        doc = {{"kind": "si_sweep", "channel": "CLK", "verdict": "error", "verdict_note": "Error: 1 run",
+                "kinds": ["series_r_ohm"], "failed": [], "not_judged": [], "comparison": [],
+                "errors": [{{"run": "R1 = 22 ohm", "code": "cancelled", "message": stopped, "hint": ""}}],
+                "runs": [{{"label": "nominal", "kind": "nominal", "verdict": "pass", "channel": nominal}},
+                         {{"label": "R1 = 22 ohm", "kind": "series_r_ohm", "verdict": "error",
+                           "error": {{"code": "cancelled", "message": stopped, "hint": ""}}}}],
+                "skipped_runs": [{{"label": "R1 = 47 ohm", "kind": "series_r_ohm", "value": {{}},
+                                   "reason": "the same value as another run"}}],
+                "cancelled": {{"finished_count": 1, "run_count": 2, "text": text}},
+                "files": {{}}, "rule_d": {{"text": ""}}}}
+        worker.succeeded.emit(doc)
+        app.processEvents()
+        note = page.sweep_note.text()
+        assert f"Cancelled: {{text}}." in note, note
+        assert "Not run: R1 = 47 ohm: the same value as another run" in note, note
+        for ax in page.sweep_plot.figure.axes:
+            assert [l.get_label() for l in ax.get_lines() if not l.get_label().startswith("_")] == ["nominal"]
+        rows = cells(page.deciding_table)
+        assert rows == [["R1 = 22 ohm", "", "run", "cancelled", "ERROR", stopped]], rows
+        assert page.verdict.badge.text() != "PASS"
+        si.worker = None
     ''')
 
 
