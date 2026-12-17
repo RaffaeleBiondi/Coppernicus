@@ -62,7 +62,7 @@ def test_each_level_is_passed_as_chosen_and_the_level_marks_stale():
             "Super quick (indicative, no verdict)", "Quick", "Full", "Target 5 % (rise-time cells)"]
         assert LEVEL_TEXT["target"] in [choice.box.itemText(i) for i in range(choice.box.count())]
         want = {{"super_quick": (False, True, None), "quick": (True, False, None),
-                "full": (False, False, None), "target": (False, False, 5.0)}}
+                "full": (False, False, 0), "target": (False, False, 5.0)}}
         for level, (quick, super_quick, target) in want.items():
             for verb in ("extract_estimate", "extract", "solve", "sweep"):
                 worker = (si.sweep("CLK", level=level) if verb == "sweep" else getattr(si, verb)(None, level))
@@ -88,10 +88,10 @@ def test_each_level_is_passed_as_chosen_and_the_level_marks_stale():
 
 def test_full_with_the_project_key_runs_full_and_the_key_preselects_the_target(tmp_path):
     """The bug of the target build: with ``si.options.target_pct`` in the project, a run that asks no level
-    runs the target, so the app's Full ran it. Every level is explicit now: Full's run copy has no key (the
-    user's project keeps it) and its result is current; the project preselects the target when it opens (the
-    tooltip says why), not kept in the app's settings; a reload keeps the level chosen; another project goes
-    back to the level kept."""
+    runs the target, so the app's Full ran it. Every level is explicit now: Full asks for the full level as
+    ``--full`` does (target_pct 0; the run copy keeps the key, as the user's project) and its result is
+    current; the project preselects the target when it opens (the tooltip says why), not kept in the app's
+    settings; a reload keeps the level chosen; another project goes back to the level kept."""
     keyed = _keyed(tmp_path)
     run_in_window(f'''
         from coppernicus.app import si_worker
@@ -108,7 +108,7 @@ def test_full_with_the_project_key_runs_full_and_the_key_preselects_the_target(t
         for verb in ("extract_estimate", "extract"):
             worker = getattr(si, verb)(["CLK"])
             run = worker.kwargs["project"]
-            assert run.si.options.target_pct is None and worker.kwargs["target_pct"] is None, verb
+            assert run.si.options.target_pct == 5 and worker.kwargs["target_pct"] == 0, verb   # --full
             assert window.project.si.options.target_pct == 5                    # the user's project keeps it
             if verb == "extract":
                 worker.succeeded.emit({{"kind": "x", "verdict": "pass",
@@ -129,11 +129,11 @@ def test_full_with_the_project_key_runs_full_and_the_key_preselects_the_target(t
 
 
 def test_full_with_the_project_key_equals_the_cli_full(tmp_path):
-    """The same, run for real: the app's Full on a project with the key gives the CLI's full extraction of
-    the same project without it (mode "full", no cell), current; the app's Target gives the CLI's ``si
-    extract`` of the keyed project (no flag: the key's target)."""
+    """The same, run for real: the app's Full on a project with the key gives the CLI's ``si extract --full``
+    of the same project (mode "full", no cell), current; the app's Target gives the CLI's ``si extract`` of
+    the keyed project (no flag: the key's target)."""
     keyed = _keyed(tmp_path)
-    full = _cli("extract", RELAXED, tmp_path / "cli-full")
+    full = _cli("extract", keyed, tmp_path / "cli-full", "--full")
     target = _cli("extract", keyed, tmp_path / "cli-keyed")
     assert target["extraction_mode"]["mode"] == "target" and full["extraction_mode"]["mode"] == "full"
     out = tmp_path / "app.json"

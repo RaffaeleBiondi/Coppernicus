@@ -396,6 +396,10 @@ TARGET_VARIATION_LIMIT_PCT = 1.0
 #: The representatives of a cell: its lowest, median and highest piece by profile Z (a cell of at most this
 #: many pieces has every piece's middle cut solved instead), each on the quick level.
 CELL_REPS = 3
+#: Why a cell whose representative's quick solve has no reliable estimate is not judged, whatever its
+#: length (a blocking reason: a piece under the short-stretch length is not judged either; owner ruling
+#: 2026-12-17).
+NO_RELIABLE_REP = "no reliable estimate (its representative's quick solve)"
 #: The rule in words (the assumptions).
 TARGET_TEXT = ("accuracy target: the line is cut into cells of at most a tenth of the edge's 0-100 % ramp "
                "t_r of delay (a single piece may be longer), each closed earlier when its averaging bound "
@@ -4032,6 +4036,8 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
                 issues.append(ExtractIssue(NO_REFERENCE, f"{where}: the line has no reference in its cut: "
                                            "no Z", segment=n, section=s.index))
             else:
+                if not e.estimate_reliable:          # owner ruling 2026-12-17: whatever its length
+                    block.append(NO_RELIABLE_REP)
                 block += [f"{h} held at 0 V couples Kb {kb:.3g} ≥ {settings.kb_limit:g}" for h, kb in e.kb
                           if h in e.held and kb >= settings.kb_limit]
         if any(grown[flat[i][0]][0].no_reference for i in members) and "no reference" not in block:

@@ -1461,6 +1461,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "edge t_r (a single piece may be longer), each Z0 judged as its average +- its "
                             "stated error; a channel with no edge time runs the quick level and says so "
                             "(default: si.options.target_pct, else the full level)")
+    level.add_argument("--full", dest="target", action="store_const", const=0,
+                       help="the full level (the reference), even when the project sets "
+                            "si.options.target_pct (as --target 0)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each leg as it is extracted")
     q.add_argument("--json", action="store_true",
                    help="print a JSON summary on stdout (for scripts and agents)")
@@ -1496,6 +1499,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "edge t_r (a single piece may be longer), each Z0 judged as its average +- its "
                             "stated error; a channel with no edge time runs the quick level and says so "
                             "(default: si.options.target_pct, else the full level)")
+    level.add_argument("--full", dest="target", action="store_const", const=0,
+                       help="the full level (the reference), even when the project sets "
+                            "si.options.target_pct (as --target 0)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")
@@ -1512,9 +1518,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="solve even when the estimate exceeds this machine's memory or the run budget's "
                         "steps")
     q.add_argument("--workers", type=int, metavar="N", help="processes for the cuts to solve")
-    q.add_argument("--target", type=float, metavar="PCT", default=None,
-                   help="the accuracy target (5), as si solve's (default: si.options.target_pct, else the "
-                        "full level)")
+    level = q.add_mutually_exclusive_group()
+    level.add_argument("--target", type=float, metavar="PCT", default=None,
+                       help="the accuracy target (5), as si solve's (default: si.options.target_pct, else "
+                            "the full level)")
+    level.add_argument("--full", dest="target", action="store_const", const=0,
+                       help="the full level, even when the project sets si.options.target_pct (as "
+                            "--target 0)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")
@@ -1555,6 +1565,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "edge t_r (a single piece may be longer), each Z0 judged as its average +- its "
                             "stated error; a channel with no edge time runs the quick level and says so "
                             "(default: si.options.target_pct, else the full level)")
+    level.add_argument("--full", dest="target", action="store_const", const=0,
+                       help="the full level (the reference), even when the project sets "
+                            "si.options.target_pct (as --target 0)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each run and stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")

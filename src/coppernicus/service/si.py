@@ -783,33 +783,43 @@ def _routes(plan: ChannelPlan, graphs: Dict[str, NetGraph], driver_net: str, net
 
 # ---------------------------------------------------------------------- inputs of the extraction
 
+#: ``target_pct`` asking for the full level explicitly, whatever the project's ``si.options.target_pct``
+#: (owner ruling 2026-12-17: the full level stays the reference, reachable from every surface; ``--full``)
+FULL_LEVEL_PCT = 0
+
+
 def check_level(quick: bool, super_quick: bool, target_pct: Optional[float] = None) -> None:
-    """``quick`` and ``super_quick`` together, or either with an accuracy target ``target_pct``: a
-    ServiceError (two levels); a target that is not one of ``engine.si.extract.TARGETS_PCT``: a
-    ServiceError."""
+    """``quick`` and ``super_quick`` together, or either with an accuracy target ``target_pct`` (or with
+    :data:`FULL_LEVEL_PCT`, the full level asked): a ServiceError (two levels); a target that is neither
+    :data:`FULL_LEVEL_PCT` nor one of ``engine.si.extract.TARGETS_PCT``: a ServiceError."""
     if quick and super_quick:
         raise ServiceError(E.INVALID_INPUT, "quick and super quick are two extraction levels: choose one",
                            "run with quick (a pessimistic estimate per section, judged) or super quick "
                            "(indicative values, no verdict), not both")
     if target_pct is not None:
-        if quick or super_quick:
-            raise ServiceError(E.INVALID_INPUT, "the accuracy target is its own extraction level: not with "
-                               f"{'quick' if quick else 'super quick'}",
-                               "run with the target (rise-time cells, each judged), or quick, or super quick")
         if isinstance(target_pct, bool) or not isinstance(target_pct, (int, float)) \
-                or float(target_pct) not in TARGETS_PCT:
+                or (float(target_pct) not in TARGETS_PCT and float(target_pct) != FULL_LEVEL_PCT):
             raise ServiceError(E.INVALID_INPUT, f"accuracy target {target_pct!r} %: the target is one of "
-                               f"{', '.join(f'{t:g}' for t in TARGETS_PCT)} %",
-                               f"give {TARGETS_PCT[0]:g} (the 2 and 1 % targets are not built yet)")
+                               f"{', '.join(f'{t:g}' for t in TARGETS_PCT)} % ({FULL_LEVEL_PCT}: the full "
+                               "level, no target)",
+                               f"give {TARGETS_PCT[0]:g} (the 2 and 1 % targets are not built yet), or "
+                               f"{FULL_LEVEL_PCT} for the full level")
+        if quick or super_quick:
+            what = "the full level" if float(target_pct) == FULL_LEVEL_PCT else "the accuracy target"
+            raise ServiceError(E.INVALID_INPUT, f"{what} is its own extraction level: not with "
+                               f"{'quick' if quick else 'super quick'}",
+                               "run with the target (rise-time cells, each judged), the full level, quick "
+                               "or super quick: one of them")
 
 
 def run_target(project: Project, quick: bool = False, super_quick: bool = False,
                target_pct: Optional[float] = None) -> Optional[float]:
-    """The accuracy target a run takes (0.6.x Task 3.2): ``target_pct`` when given, else the project's
+    """The accuracy target a run takes (0.6.x Task 3.2): ``target_pct`` when given (None for
+    :data:`FULL_LEVEL_PCT`: the full level asked, whatever the project sets), else the project's
     ``si.options.target_pct`` for a run that asks no level (neither quick nor super quick), else None."""
     check_level(quick, super_quick, target_pct)
     if target_pct is not None:
-        return float(target_pct)
+        return None if float(target_pct) == FULL_LEVEL_PCT else float(target_pct)
     if quick or super_quick:
         return None
     t = project.si.options.target_pct
@@ -870,7 +880,7 @@ def extraction_mode(project: Project, quick: bool = False, super_quick: bool = F
                 "target_key": "si.options.target_pct", "text": target_mode_text(target, pct),
                 "cell_rule": {"max_delay_fraction_of_t_r": SEGMENTATION_FRACTION,
                               "beta_pct_of_swing": CELL_BETA_SHARE * pct}}
-    settings = project_settings(project, quick)
+    settings = project_settings(project, quick, target_pct=target_pct)
     target = _target(settings)
     key = "quick_error_pct" if quick else "extraction_error_pct"
     default = target == (QUICK_TARGET_PCT if quick else getattr(type(project.si.options)(), key))
@@ -1343,10 +1353,18 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
         counts.update(ext.counts)
         out.segments = [_segment(s, ext.settings) for s in ext.segments]
         out.accuracy = dict(ext.accuracy())
+        unrel = []                         # the target's cells without a reliable representative: one line
         for seg in out.segments:
-            if seg.blocking and not seg.electrically_short:        # a short one too (FA-1)
+            if list(seg.blocking) == [engine_extract.NO_RELIABLE_REP]:
+                unrel.append(seg)
+            elif seg.blocking and not seg.electrically_short:        # a short one too (FA-1)
                 warnings.append(f"leg {leg.index} ({leg.net}) {seg.start_mm:.4g}..{seg.end_mm:.4g} mm: "
                                 f"{'; '.join(seg.blocking)}: no Z0 judged there")
+        if unrel:
+            warnings.append(f"leg {leg.index} ({leg.net}): {len(unrel)} cell(s), "
+                            f"{sum(x.end_mm - x.start_mm for x in unrel):.4g} mm in all, "
+                            f"{engine_extract.NO_RELIABLE_REP}: no Z0 judged there, whatever their length "
+                            "(each listed among the sections not judged)")
         out.regions = [{"kinds": list(r.kinds), "start_mm": float(r.start_mm), "end_mm": float(r.end_mm),
                         "items": list(r.items)} for r in ext.regions]
         out.discontinuities = [_discontinuity(d) for d in disc.discontinuities]
@@ -2001,6 +2019,13 @@ def _thresholds_of(ch: SiChannel) -> Tuple[Dict[str, Any], List[str]]:
     return out, notes
 
 
+#: At the accuracy target every cell's loss is estimated without the skin effect (owner ruling 2026-12-17)
+TARGET_LOSS_NOTE = ("accuracy target: each cell's loss is estimated on its own quick-level extraction, "
+                    "without the skin effect, so the conductor loss above DC is not estimated there and the "
+                    "unmodelled-loss warning is always given at the target; a per-cell skin estimate is "
+                    "planned for 0.6.2")
+
+
 def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: ExtractorSettings,
           pct: float, cache=None, workers: int = 1) -> Tuple[Dict[str, Any], List[str], List[str]]:
     """Task 2.8's estimate of the loss the transient leaves out, over the channel's line segments:
@@ -2019,6 +2044,7 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
     full = full_level_settings(settings)
     estimates, lengths, skipped = [], [], []
     rows, wanted = [], {}
+    cells = 0
     for P in inputs.paths:
         for seg in P.extraction.segments:
             length = float(seg.end_mm - seg.start_mm)
@@ -2030,6 +2056,7 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
             own = None
             if getattr(seg, "cell", None) is not None and seg.cut is not None:
                 xs = cut_cross_section(seg.cut, full).section   # a cell: its own cut and extraction
+                cells += 1
             elif tuple(seg.extraction.names) != tuple(c.name for c in xs.conductors if c.role == ROLE_SIGNAL):
                 own = P.extraction.sections.sections[seg.section].cut      # another section's cut
             if own is not None:
@@ -2055,6 +2082,8 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
         estimates.append(est)
         lengths.append(length)
     warnings = [f"loss not estimated on {s}: the unmodelled loss is not known there" for s in skipped]
+    if cells:                                  # owner ruling 2026-12-17 (step 3 review M10): said plainly
+        warnings.append(f"{TARGET_LOSS_NOTE} ({cells} cell(s) here)")
     if not estimates:
         return ({"estimated": False, "not_estimated_segments": skipped, "warn": True},
                 [], warnings + ["no line segment's loss could be estimated: the transient's accuracy against "

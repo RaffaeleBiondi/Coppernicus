@@ -10,8 +10,8 @@ values of the documents' ``extraction_mode.mode``; :func:`level_flags` maps one 
 The level travels in a :class:`SiRunSettings`, so a later setting joins it without changing the calls.
 Every level is explicit (0.6.x Task 3.2's target in the app): "target" passes the accuracy target
 (:data:`TARGET_PCT`) as the command line's ``--target 5`` does, and the other levels run as chosen even when
-the project sets ``si.options.target_pct`` (the service would run the target for a run that asks no level:
-the run's copy leaves the key out, :meth:`SiRunSettings.run_project`). A project that sets the key, when it
+the project sets ``si.options.target_pct`` (Full asks for the full level as ``--full`` does: the service's
+``FULL_LEVEL_PCT``). A project that sets the key, when it
 opens, preselects the target for its runs (:meth:`SiController.level_reason` says why), without changing the
 level kept in the app's settings.
 
@@ -47,7 +47,7 @@ from coppernicus.app.si_worker import SiWorker
 from coppernicus.app.verdict import BADGE_WORDS, worst
 from coppernicus.project import TARGET_CHOICES_PCT, Project, _si_out
 from coppernicus.service.session import Session
-from coppernicus.service.si import SiHeld
+from coppernicus.service.si import FULL_LEVEL_PCT, SiHeld
 
 LEVELS = ("super_quick", "quick", "full", "target")
 FIRST_LEVEL = "quick"           # chosen the first time (plan Task 2.3, owner question Q2); then the last kept
@@ -59,11 +59,13 @@ NOT_IN_LIBRARY = "si_ibis_not_in_library"      # coppernicus.service.errors' cod
 
 def level_flags(level: str) -> Dict[str, Any]:
     """The service's flags of an extraction level (:data:`LEVELS`): ``quick``, ``super_quick`` and
-    ``target_pct`` (:data:`TARGET_PCT` at the "target" level, as ``--target 5``; else None)."""
+    ``target_pct`` (:data:`TARGET_PCT` at the "target" level, as ``--target 5``; the service's
+    ``FULL_LEVEL_PCT`` at "full", as ``--full``, so a project that sets ``si.options.target_pct`` runs the
+    full level as chosen; else None)."""
     if level not in LEVELS:
         raise ValueError(f"unknown extraction level {level!r} (the levels: {', '.join(LEVELS)})")
     return {"quick": level == "quick", "super_quick": level == "super_quick",
-            "target_pct": TARGET_PCT if level == "target" else None}
+            "target_pct": TARGET_PCT if level == "target" else FULL_LEVEL_PCT if level == "full" else None}
 
 
 @dataclass(frozen=True)
@@ -84,11 +86,9 @@ class SiRunSettings:
         return f"target {TARGET_PCT:g}" if self.level == "target" else self.level
 
     def run_project(self, project: Project) -> Project:
-        """``project`` (the run's own copy) as this level runs it, in place: at a level other than the target,
-        without ``si.options.target_pct`` (the service runs the project's target for a run that asks no
-        level, so the app's Full would run the target); nothing else changes."""
-        if self.level != "target" and project.si.options.target_pct is not None:
-            project.si.options.target_pct = None
+        """``project`` (the run's own copy) as this level runs it: unchanged. Every level asks the service
+        for itself (:func:`level_flags`: Full as ``--full``, quick and super quick by their flags), so the
+        project's ``si.options.target_pct`` is kept and the run is the command line's."""
         return project
 
 

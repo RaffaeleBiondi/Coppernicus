@@ -268,6 +268,10 @@ for one line of a dense board with verdicts, faster than the quick level cold an
 line is cut into cells of at most a
 tenth of the edge's rise time (a single piece may be longer), each with a stated error. See [the accuracy target](#the-accuracy-target).
 
+`--full` (the same commands; the MCP tools' `target_pct: 0`; not with another level): the full level,
+the reference, even when the project sets `si.options.target_pct`. Without a level flag such a project
+runs its target.
+
 ## Project keys
 
 SI lives under `si:` in the project file (`*.coppernicus.yml`), next to the PI keys; a file without
@@ -419,7 +423,7 @@ verified against ITU-T O.150 §5.1 and §5.3; PRBS7 has no O.150 clause and stay
 | `max_window_factor` | 4 | The coupling window's cap, as a multiple of the starting window, at least 1 ([below](#the-coupling-window-and-its-cap)). |
 | `merge_tolerance_pct` | 0.1 | The section merge's tolerance on Z0 and on the delay per unit length, at least 0 (1/5 of the 0.5 % target; [below](#the-relevance-distance-and-the-section-merge)). A tolerance at or below the d_rel threshold plus the 2h noise allowance merges nothing; above 0.5 a warning. |
 | `quick_error_pct` | 5 | The quick level's own target, above 0 and at most 10 (half the usual ±10 % controlled-impedance fabrication tolerance); used only by `--quick` runs, a judgement only ([below](#the-quick-level)). |
-| `target_pct` | none | The accuracy target, 5 only (0.6.1): every run that asks no level runs at it ([below](#the-accuracy-target)). A run asking `--quick` or `--super-quick` runs that level. |
+| `target_pct` | none | The accuracy target, 5 only (0.6.1): every run that asks no level runs at it ([below](#the-accuracy-target)). A run asking `--quick`, `--super-quick` or `--full` (MCP `target_pct: 0`) runs that level. |
 | `copper_temp_c` | the project's `settings.copper_temp_c` | The copper temperature for its resistivity. |
 | `timestep_factor` | 1 | Multiplies the start step; at most 1 (you can only tighten it). |
 
@@ -733,8 +737,10 @@ never splits a piece, so a long uniform piece is one cell however long.
 the middle cuts of its lowest, median and highest 8h Z0 pieces and calibrates the whole profile by
 their mean ratio. The cell's Z0 and delay are its pieces' L and C summed, so the transient sees one
 line per cell. A representative without a reliable estimate (a neighbour with no reference in its
-cut) or that could not be solved is a cell of its own, not judged, and the rest of its cell is split
-around it and takes representatives of its own. A cell of up to 3 pieces with nothing held at 0 V in
+cut) or that could not be solved is a cell of its own, not judged whatever its length (owner ruling
+2026-12-17: a piece under the 0.1 mm short-stretch length too, so it holds the channel's Z0 verdict at
+not judged; one warning per leg counts these cells and their length), and the rest of its cell is
+split around it and takes representatives of its own. A cell of up to 3 pieces with nothing held at 0 V in
 its cuts takes the calibration of its situation (the same layer, width, window and references): the
 mean ratio of every reliable representative solved there (at least 3), with that situation's ratio
 spread, its largest representative estimate and the 8h noise in its stated error; with fewer than 3
@@ -796,8 +802,10 @@ cache empty; measured on another day than the other levels' figures above), the 
 `si solve` at every level extracts each leg once (the build reuses the service's extractions), and
 the loss estimate's full-accuracy cuts are the sections' own, solved through the cache and the
 worker pool: its numbers are the same as before. A cell's loss is estimated on its own cut with its
-own extraction, as a quick section's: nothing is solved for it, the conductor loss above DC is not
-estimated there, and the unmodelled-loss warning is therefore always given.
+own extraction, as a quick section's: nothing is solved for it and the skin effect is not in it, so
+the conductor loss above DC is not estimated there and the unmodelled-loss warning is always given at
+the target (a warning in the result says so). This is accepted for 0.6.1; a per-cell skin estimate is
+planned for 0.6.2.
 
 ### The coupling window and its cap
 
@@ -975,9 +983,10 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
 - **The accuracy target needs an edge.** Without one the channel runs the quick level and says so.
   A cell's Z0 is its average: a short excursion inside it is shown, not judged
   ([above](#the-accuracy-target)). Only 5 % is built. A piece whose representative has no reliable
-  estimate (a neighbour without a reference in its cut) is not judged; the rest of its cell is split
-  around it and solved again, which adds representatives to the cold run. The split leaves short
-  cells, so more of the line can be listed as short stretches (never judged).
+  estimate (a neighbour without a reference in its cut) is not judged, whatever its length, so a line
+  with such pieces has a Z0 verdict of not judged; the rest of its cell is split around it and solved
+  again, which adds representatives to the cold run. At the target the unmodelled-loss warning is
+  always given (no skin effect in a cell's loss estimate; planned for 0.6.2).
   Few cells calibrated by their situation occur on the synthetic boards (13): that calibration has
   less evidence behind it than the others.
 - **Closed-form discontinuities have validity ranges.** A pad whose radius is under 3 × its

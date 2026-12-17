@@ -97,8 +97,11 @@ entry), 2 an error; precedence 2, 1, 3, 0. See [Signal integrity](../../docs/sig
   project's `si.options.target_pct`; opt-in, not with `quick` or `super_quick`): the line is cut into
   cells of at most a tenth of the edge's rise time (a single piece may be longer), each with a stated
   error; a Z0 limit judges each cell's average +- its error, its pieces' extremes are shown, not judged. Faster than quick cold,
-  seconds warm; a piece whose representative has no reliable estimate is not judged, and the rest of
-  its cell is split around it. A channel with no edge time (no IBIS ramp, simple driver edge or stimulus rise) runs the quick level
+  seconds warm; a piece whose representative has no reliable estimate is not judged whatever its
+  length (so the line's Z0 verdict is not judged), and the rest of its cell is split around it. The
+  unmodelled-loss warning is always given at the target (no skin effect in a cell's loss yet): say so,
+  it is not a finding about the line. `target_pct: 0` runs the full level (the reference) on a project
+  that sets `si.options.target_pct`. A channel with no edge time (no IBIS ramp, simple driver edge or stimulus rise) runs the quick level
   and says so (`target.fallback`): never invent an edge to avoid it.
 
 | Rationalization | Reality |

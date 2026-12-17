@@ -401,6 +401,8 @@ def test_a_cell_is_split_around_a_representative_without_a_reliable_estimate(tmp
 def test_the_target_through_sweep_export_estimate_and_the_project_key(tmp_path):
     """si sweep, si export and the extraction estimate run at the target; a project with
     si.options.target_pct and no level asked runs the target too."""
+    import json
+
     import test_si_sweep as TW
     import yaml
     path = TW._r_project(tmp_path)
@@ -418,6 +420,8 @@ def test_the_target_through_sweep_export_estimate_and_the_project_key(tmp_path):
     solved = T.service.solve_si(path, out_dir=tmp_path / "solve")
     assert solved["extraction_mode"]["mode"] == "target"
     assert solved["channels"][0]["extraction"]["target"]["cells_count"] >= 1
+    # owner ruling 2026-12-17 (review M10): the loss note said plainly
+    assert T.service.TARGET_LOSS_NOTE in json.dumps(solved, ensure_ascii=False)
     quick = T.service.solve_si(path, out_dir=tmp_path / "quick", quick=True)
     assert quick["extraction_mode"]["mode"] == "quick"
 
@@ -583,3 +587,84 @@ def test_a_short_cell_solved_piece_by_piece_is_split_around_a_piece_without_a_re
     lost = [s for s in inside if not s.estimate_reliable]
     assert len(inside) == 3 and len(lost) == 1 and lost[0].cell.pieces == 1
     assert lost[0].cut_keys[1] == bad_key
+
+
+def test_a_piece_under_the_short_length_without_a_reliable_estimate_is_not_judged(tmp_path, monkeypatch):
+    """Owner ruling 2026-12-17 (step 3 review I0): a piece split out of its cell because its representative
+    has no reliable estimate is not judged whatever its length, never listed as a short stretch. layer_change
+    at t_r 0.3 ns: the 3-piece cell 19.5..19.7 mm, every piece under 0.1 mm; its middle piece's quick solve
+    made unreliable. With Z0 limits every other section meets, the channel is not judged (it was a pass)."""
+    import dataclasses
+
+    from coppernicus.engine.si import extract as X
+    from coppernicus.signal_integrity import SHORT_STRETCH_MM
+    ch = T._line_channel(limits={"z0_min_ohm": 10.0, "z0_max_ohm": 200.0})
+    ch["reference_nets"] = [{"net": "GND", "confirmed": True}]
+    path = T._project(tmp_path, [ch], board=S.layer_change_board)
+    spans = {}
+    real_value, real_get = X._profile_value, X._Batch.get
+
+    def value(p, coarse):
+        spans[p.cut.key] = (p.start_mm, p.end_mm)
+        return real_value(p, coarse)
+
+    def get(self, cut):
+        e = real_get(self, cut)
+        a, b = spans.get(cut.key, (0.0, 0.0))
+        bad = 19.52 < a < 19.54 and 19.6 < b < 19.62 and b - a < SHORT_STRETCH_MM
+        return dataclasses.replace(e, estimate_reliable=False) if e is not None and bad else e
+    monkeypatch.setattr(X, "_profile_value", value)
+    before = T.service.si_extract(path, target_pct=5, t_r_s=0.3e-9, out_dir=tmp_path / "a",
+                               material_ranges=False)
+    assert before["channels"][0]["verdict"] == "pass"
+    monkeypatch.setattr(X._Batch, "get", get)
+    doc = T.service.si_extract(path, target_pct=5, t_r_s=0.3e-9, out_dir=tmp_path / "b",
+                               material_ranges=False)
+    c = doc["channels"][0]
+    segs = [s for leg in c["legs"] for s in leg["segments"]]
+    lost = [s for s in segs if 19.52 < s["start_mm"] < 19.54]
+    assert len(lost) == 1 and lost[0]["end_mm"] - lost[0]["start_mm"] < SHORT_STRETCH_MM
+    assert lost[0]["verdict"] == "not_judged" and X.NO_RELIABLE_REP in lost[0]["verdict_reason"]
+    assert all(s["verdict"] in ("pass", "short") for s in segs if s is not lost[0])
+    assert c["verdict"] == "not_judged"
+    assert any(X.NO_RELIABLE_REP in w and "1 cell(s)" in w for w in c["warnings"])
+
+
+def test_the_full_level_on_a_project_that_sets_the_target_from_the_cli_and_mcp(tmp_path, capsys):
+    """Owner ruling 2026-12-17 (step 3 review M7): the full level stays reachable from every surface on a
+    project that sets si.options.target_pct: ``--full`` on si extract / solve / sweep / export (as
+    ``--target 0``, not with another level), target_pct 0 in the service and on the MCP tools. Without it
+    such a project runs the target."""
+    import json
+
+    import yaml
+    from test_mcp import call, run_with_client
+
+    from coppernicus import cli
+    ap = cli.build_parser()
+    for cmd in ("extract", "solve", "sweep"):
+        assert ap.parse_args(["si", cmd, "p.coppernicus.yml", "--full"]).target == 0
+        for other in ("--quick", "--super-quick", "--target=5"):
+            with pytest.raises(SystemExit):
+                ap.parse_args(["si", cmd, "p.coppernicus.yml", "--full", other])
+    assert ap.parse_args(["si", "export", "p.coppernicus.yml", "--spice", "x.cir", "--full"]).target == 0
+    capsys.readouterr()
+    path = T._project(tmp_path, [T._line_channel()])
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["si"].setdefault("options", {})["target_pct"] = 5
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(T.service.ServiceError):
+        T.service.si_extract(path, target_pct=0, quick=True, out_dir=tmp_path / "x")
+    assert cli.main(["si", "extract", str(path), "--full", "--json", "--out", str(tmp_path / "cli")]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["extraction_mode"]["mode"] == "full" and not doc["channels"][0].get("target")
+    assert cli.main(["si", "extract", str(path), "--json", "--out", str(tmp_path / "cli-t")]) == 0
+    assert json.loads(capsys.readouterr().out)["extraction_mode"]["mode"] == "target"
+
+    async def scenario(client):
+        full = await call(client, "si_extract", project_path=str(path), target_pct=0)
+        keyed = await call(client, "si_extract", project_path=str(path))
+        return full, keyed
+    full, keyed = run_with_client(tmp_path, scenario)
+    assert full["extraction_mode"]["mode"] == "full" and keyed["extraction_mode"]["mode"] == "target"
+    assert all(s.get("cell") is None for leg in full["channels"][0]["legs"] for s in leg["segments"])
