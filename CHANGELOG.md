@@ -5,10 +5,17 @@ line, the MCP server or the GitHub Action. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Coppernicus is pre-alpha: check its
 results against your own judgement.
 
-## Unreleased
+## 0.6.1 (2026-12-17)
 
 ### Added
 
+- **Signal integrity in the desktop app** ([signal-integrity.md](docs/signal-integrity.md#in-the-app)).
+  A Setup page (propose a channel, confirm each part, reference net, driver and receiver, the IBIS
+  library window, stimulus, limits, sweeps), a Channel page (Extract lines with the estimate, progress
+  and Cancel, the Z0 profile, sections, cross-section and a small board map of the channel) and a
+  Waveforms page (Solve SI, sweeps, measurements and verdicts). A level box chooses Full, Quick, Super
+  quick or Target 5 %. The app's documents equal the command line's on the SI examples. Signal
+  integrity stays local only: there is no SI in the GitHub Action or the CI helper.
 - **Interactive plots in the signal-integrity HTML pages** (`si solve --html`, `si sweep --html`):
   the waveforms and the Z0 profile are drawn in the page from the solve's own data, with a readout
   under the pointer (time and voltage of the nearest sample, or position, Z0 ± its estimate and
