@@ -17,7 +17,7 @@ pytest.importorskip("PySide6")
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 EXAMPLES = os.path.join(ROOT, "examples", "si")
 IBS = os.path.join(EXAMPLES, "synthetic_io33.ibs")
-FLAGS = {"super_quick": ["--super-quick"], "quick": ["--quick"], "full": []}
+FLAGS = {"super_quick": ["--super-quick"], "quick": ["--quick"], "full": [], "target": ["--target", "5"]}
 
 # The app side: the window opens the project, Extract lines, then Solve SI, offscreen; both documents of
 # every channel go to a JSON file.
@@ -112,6 +112,8 @@ CASES = [
     ("si-tight", "super_quick"), ("si-tight", "quick"),
     ("si-line", "super_quick"), ("si-line", "quick"), ("si-line", "full"),
     ("si-ibis", "super_quick"), ("si-ibis", "quick"),
+    # the accuracy target (0.6.x Task 3.2): the app's "Target 5 %" level is the CLI's --target 5
+    ("si-relaxed", "target"), ("si-tight", "target"), ("si-ibis", "target"),
 ]
 
 
