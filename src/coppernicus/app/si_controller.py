@@ -8,6 +8,12 @@ A run solves a copy of the window's project as it is at the start (in memory: ne
 same functions as the command line, so the same numbers), at an extraction level (:data:`LEVELS`, the
 values of the documents' ``extraction_mode.mode``; :func:`level_flags` maps one to the service's flags).
 The level travels in a :class:`SiRunSettings`, so a later setting joins it without changing the calls.
+Every level is explicit (0.6.x Task 3.2's target in the app): "target" passes the accuracy target
+(:data:`TARGET_PCT`) as the command line's ``--target 5`` does, and the other levels run as chosen even when
+the project sets ``si.options.target_pct`` (the service would run the target for a run that asks no level:
+the run's copy leaves the key out, :meth:`SiRunSettings.run_project`). A project that sets the key, when it
+opens, preselects the target for its runs (:meth:`SiController.level_reason` says why), without changing the
+level kept in the app's settings.
 
 Results (Review Focus 3): each channel's result carries the :func:`fingerprint` of its inputs taken from
 that copy. It is stale when the fingerprint of the window's project now (at the level now chosen)
@@ -39,29 +45,32 @@ from PySide6.QtCore import QObject, Signal
 from coppernicus.app import settings as app_settings
 from coppernicus.app.si_worker import SiWorker
 from coppernicus.app.verdict import BADGE_WORDS, worst
-from coppernicus.project import Project, _si_out
+from coppernicus.project import TARGET_CHOICES_PCT, Project, _si_out
 from coppernicus.service.session import Session
 from coppernicus.service.si import SiHeld
 
-LEVELS = ("super_quick", "quick", "full")
+LEVELS = ("super_quick", "quick", "full", "target")
 FIRST_LEVEL = "quick"           # chosen the first time (plan Task 2.3, owner question Q2); then the last kept
 LEVEL_SETTING = "si/level"      # the app's settings: the last level chosen
+TARGET_PCT = TARGET_CHOICES_PCT[0]      # the accuracy target of the "target" level (5 %: the only one built)
 JOB_SIGNAL = {"extract": "extraction_changed", "solve": "solve_changed", "sweep": "sweep_changed"}
 NOT_IN_LIBRARY = "si_ibis_not_in_library"      # coppernicus.service.errors' code of a model not imported
 
 
-def level_flags(level: str) -> Dict[str, bool]:
-    """The service's flags of an extraction level (:data:`LEVELS`)."""
+def level_flags(level: str) -> Dict[str, Any]:
+    """The service's flags of an extraction level (:data:`LEVELS`): ``quick``, ``super_quick`` and
+    ``target_pct`` (:data:`TARGET_PCT` at the "target" level, as ``--target 5``; else None)."""
     if level not in LEVELS:
         raise ValueError(f"unknown extraction level {level!r} (the levels: {', '.join(LEVELS)})")
-    return {"quick": level == "quick", "super_quick": level == "super_quick"}
+    return {"quick": level == "quick", "super_quick": level == "super_quick",
+            "target_pct": TARGET_PCT if level == "target" else None}
 
 
 @dataclass(frozen=True)
 class SiRunSettings:
-    """How a run extracts: the extraction ``level``. One object, so that a later choice (the accuracy
-    target of plan section 7) joins it here, in :meth:`service_kwargs` and :meth:`key`, without changing
-    the controller's calls."""
+    """How a run extracts: the extraction ``level`` (the accuracy target is the "target" level). One object,
+    so that a later choice joins it here, in :meth:`service_kwargs` and :meth:`key`, without changing the
+    controller's calls."""
     level: str = FIRST_LEVEL
 
     def __post_init__(self):
@@ -71,8 +80,16 @@ class SiRunSettings:
         return level_flags(self.level)
 
     def key(self) -> str:
-        """What the fingerprint takes of these settings."""
-        return self.level
+        """What the fingerprint takes of these settings (the target's value with the target)."""
+        return f"target {TARGET_PCT:g}" if self.level == "target" else self.level
+
+    def run_project(self, project: Project) -> Project:
+        """``project`` (the run's own copy) as this level runs it, in place: at a level other than the target,
+        without ``si.options.target_pct`` (the service runs the project's target for a run that asks no
+        level, so the app's Full would run the target); nothing else changes."""
+        if self.level != "target" and project.si.options.target_pct is not None:
+            project.si.options.target_pct = None
+        return project
 
 
 def run_settings(level: Union[str, SiRunSettings, None], default: SiRunSettings) -> SiRunSettings:
@@ -199,6 +216,7 @@ class SiController(QObject):
     estimate = Signal(str, object)       # channel, its estimate (the service's said, or extract_estimate's)
     progress = Signal(str, int)          # the last progress line, its whole percent (-1: none given)
     busy_changed = Signal(bool)
+    level_changed = Signal(str)          # the level of the next runs (chosen, or preselected by a project)
     failed = Signal(str, object)         # the job, its ServiceError (or a text for an unexpected error)
     cancelled = Signal(str)              # the job (the results are kept as they were)
 
@@ -217,6 +235,8 @@ class SiController(QObject):
         self._text, self._percent = "", -1
         saved = str(app_settings().value(LEVEL_SETTING, FIRST_LEVEL))
         self._settings = SiRunSettings(saved if saved in LEVELS else FIRST_LEVEL)
+        self._project = None                                 # the project last opened (its preselection)
+        self._preselected = False                            # the level is the project's target, not chosen
 
     # ------------------------------------------------------------------ level
     def level(self) -> str:
@@ -226,13 +246,47 @@ class SiController(QObject):
         return self._settings
 
     def set_level(self, level: str) -> None:
-        """The level of the next runs, kept in the app's settings; each result's stale mark follows."""
-        settings = replace(self._settings, level=str(level))
+        """The level of the next runs (the user's choice), kept in the app's settings; each result's stale
+        mark follows."""
+        level_flags(str(level))                              # refused when unknown, before it is kept
+        self._preselected = False
+        app_settings().setValue(LEVEL_SETTING, str(level))
+        self._use_level(str(level))
+
+    def _use_level(self, level: str) -> None:
+        settings = replace(self._settings, level=level)
         if settings == self._settings:
             return
         self._settings = settings
-        app_settings().setValue(LEVEL_SETTING, settings.level)
+        self.level_changed.emit(level)
         self.setup_changed()
+
+    def level_reason(self) -> str:
+        """Why the target is preselected: the open project sets ``si.options.target_pct`` ("" when it does
+        not)."""
+        t = self._win.project.si.options.target_pct
+        if t is None:
+            return ""
+        return (f"This project sets si.options.target_pct: {t:g}, so its runs start at the accuracy target "
+                f"(Target {t:g} %) when it opens. Choose another level to run that level instead.")
+
+    def project_opened(self) -> None:
+        """A project opened (another project object than the last one; a reload keeps its object and the
+        level chosen): one that sets ``si.options.target_pct`` preselects the "target" level, not kept in
+        the app's settings; another project goes back to the level kept there if the last one was
+        preselected."""
+        project = self._win.project
+        if project is self._project:
+            return
+        self._project = project
+        if project.si.options.target_pct is not None:
+            self._preselected = True
+            self._use_level("target")
+        elif self._preselected:
+            self._preselected = False
+            saved = str(app_settings().value(LEVEL_SETTING, FIRST_LEVEL))
+            self._use_level(saved if saved in LEVELS else FIRST_LEVEL)
+        self.level_changed.emit(self.level())             # the level box's tooltip: this project's reason
 
     # ------------------------------------------------------------------ results
     def fingerprint(self, project: Project, channel: str, level: Union[str, SiRunSettings]) -> str:
@@ -353,14 +407,17 @@ class SiController(QObject):
         if job in JOB_SIGNAL:
             project = copy.deepcopy(self._win.project)       # the run's own copy, taken now
             settings = settings or self._settings
-            names = _names(channels) or [c.name for c in project.si.channels]
+            names = list(dict.fromkeys((_names(channels) or []) + [c.name for c in project.si.channels]))
+            # the inputs as the user's project has them (taken before the level's run copy below)
             fingerprints = {n: fingerprint(project, n, settings) for n in names}
+            settings.run_project(project)
             if self.folder is None:
                 self.folder = Path(tempfile.mkdtemp(prefix="coppernicus-si-"))
             self._runs += 1
             kwargs = dict(kwargs, project=project, out_dir=self.folder / f"run-{self._runs}", held=SiHeld())
         elif job == "extract_estimate":
-            kwargs = dict(kwargs, project=copy.deepcopy(self._win.project))
+            run = settings or self._settings
+            kwargs = dict(kwargs, project=run.run_project(copy.deepcopy(self._win.project)))
         worker = SiWorker(job, kwargs, session=self.session, parent=self)
         worker.generation = self.generation
         worker.fingerprints = fingerprints                  # each channel's, from the run's copy
@@ -491,6 +548,7 @@ class SiController(QObject):
             self.worker = None
             self.busy_changed.emit(False)
         self._marked |= set(self._results)
+        self.project_opened()
         self.setup_changed()
 
     def library_changed(self) -> None:

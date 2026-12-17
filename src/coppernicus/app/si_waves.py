@@ -67,6 +67,7 @@ from coppernicus.signal_integrity import (
     ranked_key,
     ranked_keys,
     sweep_where,
+    target_lines,
     z0_entries,
 )
 
@@ -244,7 +245,13 @@ def waves_cards(ch: Dict[str, Any]) -> List[CardData]:
         above_at = f", above at {', '.join(above)}" if above else ""
         detail = (f"timestep error {'; '.join(parts)} of the swing (target "
                   f"{num(a.get('target_pct_of_swing'), 'g')} %{above_at}); extraction error "
-                  f"{num(ext, '.3g')} %. Reported, never a fail")
+                  f"{num(ext, '.3g')} %")
+        if "segmentation_err_pct_of_swing" in a:            # the accuracy target's cells (si_text's words)
+            over = [name for name, x in acc.items() if x.get("within_budget") is False]
+            detail += (f"; cells' waveform term {num(a.get('segmentation_err_pct_of_swing'), '.3g')} % (with "
+                       f"the step error, {'ABOVE' if over else 'within'} the "
+                       f"{num(a.get('waveform_budget_pct_of_swing'), 'g')} % budget)")
+        detail += ". Reported, never a fail"
         cards.append(CardData("Accuracy", f"{num(a.get('timestep_err_pct_of_swing'), '.3g')} % of the swing",
                               detail, "attention" if above else ""))
     loss = ch.get("loss") or {}
@@ -611,7 +618,8 @@ class SiWavesPage(QWidget):
             self.summary.setText(html.escape(f"{name}: {error.get('message', '')}"
                                              + (f" ({error['hint']})" if error.get("hint") else "")))
         else:
-            lines = [summary_line(name, main)] + mode_lines(top)
+            lines = [summary_line(name, main)] + mode_lines(top) \
+                + target_lines(main.get("extraction") or {}, indent="")     # the accuracy target's line
             if r.solve_doc is None:
                 lines.append(f"Shown: {run.label} (Solve SI for the channel alone).")
             elif r.sweep_doc is not None:

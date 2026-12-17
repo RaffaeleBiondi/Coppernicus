@@ -59,7 +59,7 @@ def test_extract_shows_estimate_then_results():
         choice = page.level_choice
         assert window.setup_dock.isAncestorOf(choice)
         assert [choice.box.itemText(i) for i in range(choice.box.count())] == [
-            "Super quick (indicative, no verdict)", "Quick", "Full"]
+            "Super quick (indicative, no verdict)", "Quick", "Full", "Target 5 % (rise-time cells)"]
         assert choice.level() == window.si.level() == "quick"            # the first time: Quick
         choice.box.setCurrentIndex(2)
         assert window.si.level() == "full"

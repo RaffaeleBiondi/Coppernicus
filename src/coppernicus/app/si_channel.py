@@ -14,10 +14,13 @@ the navigator's: "not judged" at most at the super quick level), four cards, the
 (``signal_integrity.draw_z_profile`` in the theme), the sections table (each value formatted as ``si_text``
 formats it), the cross-section of the cut the selected section's numbers came from (``SiHeld.cuts``,
 ``signal_integrity.draw_cut``; a failed cut gives its reason instead), the discontinuities and the material
-ranges, and the assumptions and warnings. What the channel's entry does not carry (the super quick disclaimer,
-the extraction mode, the run's assumptions and warnings) is the run's whole document, as the controller
-holds it (``SiHeldResult.run_doc``, :meth:`SiChannelPage.run_document`). Nothing is recomputed: the app's
-numbers are the CLI's.
+ranges, and the assumptions and warnings. At the accuracy target (0.6.x Task 3.2, the level "target") the
+sections are the rise-time cells: the target's mode line and the channel's target line (its edge, cells and
+waveform term, or the fallback when it has no edge time) head the page, the table reads "stated error" and
+gives each cell's pieces and calibration, and the profile shades each cell's ± stated error. What the
+channel's entry does not carry (the super quick disclaimer, the extraction mode, the run's assumptions and
+warnings) is the run's whole document, as the controller holds it (``SiHeldResult.run_doc``,
+:meth:`SiChannelPage.run_document`). Nothing is recomputed: the app's numbers are the CLI's.
 
 **The map** (:class:`~coppernicus.app.si_map.ChannelMap`, made when the page first shows a board or a
 result) highlights the channel's sections and the one selected; with "Pick driver" a click on a pad of the
@@ -116,6 +119,20 @@ def failed_reason(s: dict) -> Optional[str]:
     return next((str(b) for b in s.get("blocking", []) if str(b).startswith("not extracted")), None)
 
 
+def cell_text(s: dict) -> str:
+    """An accuracy target's cell (the section's ``cell``): its pieces, its delay over t_r and how it was
+    calibrated, as the document gives them ("" for a section that is no cell)."""
+    c = s.get("cell")
+    if not c:
+        return ""
+    parts = [f"{c.get('pieces_count')} piece(s)"]
+    if c.get("delay_over_t_r") is not None:
+        parts.append(f"{c['delay_over_t_r']:.2g} t_r")
+    if c.get("calibration"):
+        parts.append(f"calibrated {c['calibration']}")
+    return ", ".join(parts)
+
+
 def section_row(leg: dict, s: dict) -> List[str]:
     """The table's cells of one section (:attr:`SiChannelPage.COLUMNS`)."""
     delay = s.get("delay_s_per_m")
@@ -124,7 +141,37 @@ def section_row(leg: dict, s: dict) -> List[str]:
             f"{s['start_mm']:.4g}..{s['end_mm']:.4g}", str(s.get("layer", "")),
             _num(s.get("width_mm"), ".3g"),
             z_cell(s), "–" if delay is None else f"{delay * 1e9:.4g}", _num(s.get("eps_eff"), ".4g"),
-            estimate_cell(s), f"{verdict}: {s.get('verdict_reason', '')}", "; ".join(flags(s))]
+            estimate_cell(s), f"{verdict}: {s.get('verdict_reason', '')}", cell_text(s), "; ".join(flags(s))]
+
+
+def is_target(run_doc: dict) -> bool:
+    """A run at the accuracy target (its ``extraction_mode.mode``)."""
+    return (run_doc.get("extraction_mode") or {}).get("mode") == "target"
+
+
+def target_text(doc: dict, run_doc: dict) -> Tuple[str, bool]:
+    """At the accuracy target: the mode line and the channel's target line (``si_text``'s own: the edge, the
+    cells and the waveform term, or the fallback when the channel has no edge time); whether it is the
+    fallback. ("", False) for another level."""
+    if not is_target(run_doc):
+        return "", False
+    lines = SI.mode_lines(run_doc) + SI.target_lines(doc, indent="")
+    return "\n".join(lines), bool((doc.get("target") or {}).get("fallback"))
+
+
+def cell_bands(ch, route) -> List[Tuple[float, float, float, float]]:
+    """The profile's shading at the accuracy target: (start mm, end mm, low Ω, high Ω) of each cell along
+    ``route`` with a reliable stated error, its Z0 ± that error (the band the section's verdict uses); [] when
+    the extraction has no cell."""
+    out = []
+    for k, idx in enumerate(route.legs):
+        off = route.offsets_mm[k]
+        for s in ch.legs[idx].segments:
+            if s.cell is None or s.z_ohm is None or s.estimate_pct is None or not s.estimate_reliable:
+                continue
+            lo, hi = SI.z0_band(s.z_ohm, s.estimate_pct)
+            out.append((off + s.start_mm, off + s.end_mm, lo, hi))
+    return out
 
 
 def is_super_quick(doc: dict, run_doc: dict) -> bool:
@@ -202,12 +249,15 @@ def channel_cards(doc: dict, run_doc: dict) -> List[CardData]:
     mode = SI.mode_lines(run_doc)
     target = (run_doc.get("extraction_mode") or {}).get("target_pct")
     within = sum(1 for _, s in secs if s.get("within_target"))
-    acc = f"{within} of {len(secs)} within the target" if target is not None and not sq else "no target"
+    cells = is_target(run_doc) and any(s.get("cell") for _, s in secs)
+    acc = (f"{within} of {len(secs)} {'cells ' if cells else ''}within the target"
+           if target is not None and not sq else "no target")
     cards.append(CardData("Accuracy", acc, mode[0] if mode else doc.get("accuracy", {}).get("text", "")))
     held = [s for _, s in secs if s.get("verdict") == SI.NOT_JUDGED]
     reasons = list(dict.fromkeys(s.get("verdict_reason", "") for s in held))
     detail = reasons[0] if len(reasons) == 1 else ("each one's reason in the table" if held else "")
-    cards.append(CardData("Not judged", f"{len(held)} of {len(secs)} sections", detail,
+    cards.append(CardData("Not judged", f"{len(held)} of {len(secs)} {'cells' if cells else 'sections'}",
+                          detail,
                           "attention" if held and not sq and limits else ""))
     return cards
 
@@ -240,7 +290,10 @@ class SiChannelPage(QWidget):
     """See the module docstring. ``driver_picked(pin)``: a pad of the channel picked on the map ("U1.1")."""
 
     COLUMNS = ("Leg", "Span (mm)", "Layer", "Width (mm)", "Z0 ± estimate", "Delay (ps/mm)", "εeff",
-               "Estimate (%)", "Verdict", "Flags")
+               "Estimate (%)", "Verdict", "Cell", "Flags")
+    #: The headers that read otherwise at the accuracy target (its sections are cells, each with a stated
+    #: error).
+    TARGET_HEADERS = {"Z0 ± estimate": "Z0 ± stated error", "Estimate (%)": "Stated error (%)"}
     driver_picked = Signal(str)
 
     def __init__(self, window):
@@ -256,6 +309,7 @@ class SiChannelPage(QWidget):
         self._ended = False                          # this page's last run has ended
         self._estimates: Dict[str, str] = {}
         self.map = None                              # the ChannelMap, made when first needed
+        self.cell_bands: list = []                   # the profile's cells' ± stated error (cell_bands)
         self._map_board = None                       # the board the map last showed
 
         self.disclaimer = QLabel()                   # the super quick disclaimer, heading the page
@@ -274,6 +328,12 @@ class SiChannelPage(QWidget):
         self.channels_line.setProperty("role", "muted")
         self.channels_line.setContentsMargins(6, 0, 6, 0)
         self.channels_line.hide()
+        self.target_label = QLabel()                 # the accuracy target's mode line and the channel's
+        self.target_label.setWordWrap(True)
+        self.target_label.setTextFormat(Qt.PlainText)
+        self.target_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.target_label.setContentsMargins(6, 0, 6, 0)
+        self.target_label.hide()
 
         # the run: its progress line, percent and Cancel, the estimate under them
         self.level_choice = SiLevelChoice(window.si)
@@ -411,6 +471,7 @@ class SiChannelPage(QWidget):
         layout.addWidget(self.disclaimer)
         layout.addWidget(self.verdict)
         layout.addWidget(self.channels_line)
+        layout.addWidget(self.target_label)
         layout.addWidget(self.progress_row)
         layout.addWidget(self.estimate_label)
         layout.addWidget(self.body, 1)
@@ -560,6 +621,7 @@ class SiChannelPage(QWidget):
             self.summary.setText(f"{name}: {error['message']}" if error else NOT_SOLVED)
             self.verdict.show_verdict(None, [])
             self.disclaimer.hide()
+            self.target_label.hide()
             self._clear()
             self._show_map(None)
             return
@@ -567,6 +629,12 @@ class SiChannelPage(QWidget):
         lines = SI.disclaimer_lines(run_doc)
         self.disclaimer.setText("\n".join(lines))
         self.disclaimer.setVisible(bool(lines))
+        text, fallback = target_text(doc, run_doc)
+        self.target_label.setText(text)
+        self.target_label.setProperty("role", "warning" if fallback else "muted")
+        self.target_label.style().unpolish(self.target_label)
+        self.target_label.style().polish(self.target_label)
+        self.target_label.setVisible(bool(text))
         verdict, stale = si.verdicts(name)["channel"]
         self.summary.setText(f"{name}: {doc.get('verdict_note', '')}")
         self.verdict.show_verdict(verdict, channel_cards(doc, run_doc), stale)
@@ -601,6 +669,10 @@ class SiChannelPage(QWidget):
         self._doc, self._held = doc, r.held
         secs = sections(doc)
         self._keys = [(leg["index"], s["index"]) for leg, s in secs]
+        target = is_target(run_doc)
+        self.table.setHorizontalHeaderLabels([self.TARGET_HEADERS.get(h, h) if target else h
+                                              for h in self.COLUMNS])
+        self.table.setColumnHidden(self.COLUMNS.index("Cell"), not any(s.get("cell") for _, s in secs))
         self.table.blockSignals(True)
         self.table.clearSelection()
         self.table.setRowCount(len(secs))
@@ -660,12 +732,20 @@ class SiChannelPage(QWidget):
 
     def _draw_profile(self) -> None:
         self.profile_figure.clear()
+        self.cell_bands = []
         r = self._win.si.result(self._current()) if self._current() else None
         ch = r.held.extractions.get(self._current()) if r is not None else None
         i = self.route_box.currentData()
         if ch is not None and i is not None and 0 <= int(i) < len(ch.routes):
             with theme.plotting():                    # on screen in the theme; the PNG on disk stays light
-                SI.draw_z_profile(self.profile_figure.add_subplot(1, 1, 1), ch, ch.routes[int(i)])
+                ax = self.profile_figure.add_subplot(1, 1, 1)
+                SI.draw_z_profile(ax, ch, ch.routes[int(i)])
+                self.cell_bands = cell_bands(ch, ch.routes[int(i)])
+                for lo_mm, hi_mm, lo, hi in self.cell_bands:
+                    ax.fill_between([lo_mm, hi_mm], [lo, lo], [hi, hi], color=theme.color("accent"),
+                                    alpha=0.18, lw=0)
+                if self.cell_bands:
+                    ax.set_title(f"{ax.get_title()} (rise-time cells, ± stated error)", fontsize=9)
             theme.restyle_figure(self.profile_figure)
         self.profile_canvas.draw_idle()
 
