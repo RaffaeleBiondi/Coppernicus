@@ -774,8 +774,10 @@ delay over t_r, the profile, the calibration ratios, the error parts, the repres
 
 On the synthetic evidence (the 23 boards of the quick level, each at t_r = 0.3, 1 and 3 ns, compared
 with the full level's sections over each cell), no cell's stated error fell below its measured error:
-228 cells, measured at most 2.8 %, stated over measured 5.5 (median) and 1.5 (smallest); 177 of them
-within 5 %, the others short cells whose pieces vary along their length. The waveform term covered
+228 cells, measured at most 2.8 %, stated over measured 5.5 (median) and 1.5 (smallest); 173 of them
+within 5 %, the others above it by the sum of their parts. 13 cells were
+calibrated by their situation, each stated at least 12 times its measured error: few, so this
+calibration has less synthetic evidence behind it than the others. The waveform term covered
 the difference between the pieces' profile and the cells' on all 60 multi-cell cases (lossless lines,
 a trapezoid edge through 20 and 50 Ω into an open end): at most 0.13 % of the swing, 2·B at least 2.4
 times that. The 23 boards took 96 s cold at t_r = 1 ns (one worker, every
