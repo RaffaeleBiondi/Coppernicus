@@ -228,6 +228,14 @@ def detail_lines(doc: dict) -> List[str]:
     return lines
 
 
+def mask_note(masks) -> str:
+    """The cut's solder masks as text; a mask without a given εr says so instead of a number."""
+    def eps(m):
+        e = m.get("epsilon_r")
+        return "εr not given" if e is None else f"εr {e:.3g}"
+    return "; ".join(f"solder mask {m['layer']} {m['thickness_mm']:.3g} mm, {eps(m)}" for m in masks)
+
+
 class SiChannelPage(QWidget):
     """See the module docstring. ``driver_picked(pin)``: a pad of the channel picked on the map ("U1.1")."""
 
@@ -679,8 +687,7 @@ class SiChannelPage(QWidget):
                 with theme.plotting():
                     SI.draw_cut(self.cut_figure.add_subplot(1, 1, 1), cut)
                 theme.restyle_figure(self.cut_figure)
-                masks = "; ".join(f"solder mask {m['layer']} {m['thickness_mm']:.3g} mm, "
-                                  f"εr {m['epsilon_r']:.3g}" for m in cut.get("masks", []))
+                masks = mask_note(cut.get("masks", []))
                 lo, hi = cut["window_mm"]
                 note = f"Window {lo:.4g}..{hi:.4g} mm" + (f"; {masks}" if masks else "")
         self.cut_note.setText(note)

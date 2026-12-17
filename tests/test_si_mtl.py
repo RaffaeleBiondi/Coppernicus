@@ -30,12 +30,11 @@ Definitions fixed before measuring:
 
 import functools
 import math
-import subprocess
-import sys
 from dataclasses import replace
 
 import numpy as np
 import pytest
+from cli_run import run_py
 from si_refs import crosstalk, lattice
 
 from coppernicus.engine import meshing
@@ -761,5 +760,5 @@ def test_simulate_needs_no_import_of_mtl_in_any_import_order():
             "probes=('f',))\n"
             "assert abs(tr.simulate(c, 1e-11, 1e-10).node_voltages_v['f'][-1] - 1.0) < 1e-12\n")
     for first in ("", "import coppernicus.engine.si.tline\n", "import coppernicus.engine.si.mtl\n"):
-        done = subprocess.run([sys.executable, "-c", first + body], capture_output=True, text=True)
+        done = run_py(["-c", first + body])
         assert done.returncode == 0, (first, done.stderr[-2000:])

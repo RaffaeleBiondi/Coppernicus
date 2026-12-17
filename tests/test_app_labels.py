@@ -3,11 +3,10 @@
 as in test_app_window."""
 
 import os
-import subprocess
-import sys
 import textwrap
 
 import pytest
+from cli_run import run_py
 
 pytest.importorskip("PySide6")
 
@@ -24,8 +23,8 @@ window.dirty = False
 
 def run_in_window(body: str) -> None:
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
-    out = subprocess.run([sys.executable, "-c", PRELUDE + textwrap.dedent(body)], env=env,
-                         capture_output=True, text=True, timeout=180)
+    out = run_py(["-c", PRELUDE + textwrap.dedent(body)], env=env,
+                         timeout=180)
     assert out.returncode == 0, out.stdout + out.stderr
 
 

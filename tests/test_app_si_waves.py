@@ -6,13 +6,12 @@ CLI's at the same level. Synthetic examples only; settings, cache and IBIS libra
 
 import json
 import os
-import subprocess
-import sys
 
 import pytest
 
 pytest.importorskip("PySide6")
 
+from cli_run import run_py
 from test_app_window import run_in_window  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
@@ -73,9 +72,8 @@ BADGE = {"pass": "PASS", "fail": "FAIL", "not_judged": "not judged"}     # app.v
 def _cli_solve(project: str, level: str, out) -> tuple:
     """``coppernicus si solve --json`` at ``level``: (exit code, document)."""
     flag = {"quick": ["--quick"], "super_quick": ["--super-quick"], "full": []}[level]
-    run = subprocess.run([sys.executable, "-m", "coppernicus", "si", "solve", project, "--json", "--out",
-                          str(out), *flag], capture_output=True, text=True, encoding="utf-8",
-                         errors="strict", timeout=600)        # the CLI writes UTF-8 (cli._utf8_output)
+    run = run_py(["-m", "coppernicus", "si", "solve", project, "--json", "--out",
+                          str(out), *flag], timeout=600)        # the CLI writes UTF-8 (cli._utf8_output)
     return run.returncode, json.loads(run.stdout)
 
 

@@ -20,13 +20,13 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
 import sys
 import threading
 from pathlib import Path
 
 import pytest
 import yaml
+from cli_run import run_py
 
 from coppernicus import cli
 from coppernicus import ibis_library as L
@@ -826,7 +826,7 @@ def test_the_library_and_the_project_load_in_any_order_without_the_engine(code):
     """Spec A1: the library module, as the project module, imports neither the engine nor KiPI."""
     probe = (f"import sys; {code}; print(ok, any(m == 'kipi' or m.startswith('kipi.') for m in sys.modules), "
              "any(m == 'coppernicus.engine' or m.startswith('coppernicus.engine.') for m in sys.modules))")
-    out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True,
+    out = run_py(["-c", probe], check=True,
                          timeout=120)
     assert out.stdout.split() == ["True", "False", "False"]
 
