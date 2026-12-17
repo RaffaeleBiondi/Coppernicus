@@ -462,6 +462,22 @@ def test_hover_reads_the_nearest_sample():
         ["–", "0", "1235", "0.0001234", "2.000e+6", "–"]  # as node prints fmtNum
 
 
+def test_the_accuracy_card_is_marked_when_the_cells_waveform_term_is_above_the_budget():
+    """Step 3 review M8: at the accuracy target, a corner whose time step error plus the cells' waveform
+    term is above the waveform budget (within_budget False) marks the Accuracy card for attention, as a time
+    step above its target does; within the budget it stays plain. Reported, never a fail."""
+    from coppernicus.app.si_waves import waves_cards
+
+    def corner(within_budget):
+        return {"accuracy": {"timestep_err_v": 0.001, "timestep_err_pct_of_swing": 0.03,
+                             "target_pct_of_swing": 1.0, "within_target": True, "extraction_err_pct": 2.0,
+                             "segmentation_err_pct_of_swing": 0.9, "waveform_budget_pct_of_swing": 1.0,
+                             "within_budget": within_budget}}
+    for within, state, word in ((False, "attention", "ABOVE"), (True, "", "within")):
+        card = next(c for c in waves_cards({"corners": {"typ": corner(within)}}) if c.key == "Accuracy")
+        assert card.state == state and f"{word} the 1 % budget" in card.detail, card
+
+
 def test_what_would_judge_follows_the_reasons():
     from coppernicus.app.si_waves import what_would_judge
     from coppernicus.si_verdicts import NO_THRESHOLDS_REASON, NOT_ARRIVED_REASON, NOT_SETTLED_REASON

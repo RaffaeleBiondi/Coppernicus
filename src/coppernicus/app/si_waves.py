@@ -243,17 +243,17 @@ def waves_cards(ch: Dict[str, Any]) -> List[CardData]:
         ext = max(errs) if errs else None                 # none: the super quick level gives no estimate
         above = [name for name, x in acc.items() if not x.get("within_target", True)]
         above_at = f", above at {', '.join(above)}" if above else ""
+        over = [name for name, x in acc.items() if x.get("within_budget") is False]   # the target's cells
         detail = (f"timestep error {'; '.join(parts)} of the swing (target "
                   f"{num(a.get('target_pct_of_swing'), 'g')} %{above_at}); extraction error "
                   f"{num(ext, '.3g')} %")
         if "segmentation_err_pct_of_swing" in a:            # the accuracy target's cells (si_text's words)
-            over = [name for name, x in acc.items() if x.get("within_budget") is False]
             detail += (f"; cells' waveform term {num(a.get('segmentation_err_pct_of_swing'), '.3g')} % (with "
                        f"the step error, {'ABOVE' if over else 'within'} the "
                        f"{num(a.get('waveform_budget_pct_of_swing'), 'g')} % budget)")
         detail += ". Reported, never a fail"
         cards.append(CardData("Accuracy", f"{num(a.get('timestep_err_pct_of_swing'), '.3g')} % of the swing",
-                              detail, "attention" if above else ""))
+                              detail, "attention" if above or over else ""))
     loss = ch.get("loss") or {}
     if loss.get("estimated"):
         detail = (f"at {num(loss.get('f_k_hz'), '.3g', 1e-9)} GHz, up to "
