@@ -97,8 +97,8 @@ entry), 2 an error; precedence 2, 1, 3, 0. See [Signal integrity](../../docs/sig
   project's `si.options.target_pct`; opt-in, not with `quick` or `super_quick`): the line is cut into
   cells of at most a tenth of the edge's rise time, each with a stated error; a Z0 limit judges each
   cell's average +- its error, its pieces' extremes are shown, not judged. Faster than quick cold,
-  seconds warm; a cell with one unreliable representative is not judged, so it can judge less of a
-  dense line than quick. A channel with no edge time (no IBIS ramp, simple driver edge or stimulus rise) runs the quick level
+  seconds warm; a piece whose representative has no reliable estimate is not judged, and the rest of
+  its cell is split around it. A channel with no edge time (no IBIS ramp, simple driver edge or stimulus rise) runs the quick level
   and says so (`target.fallback`): never invent an edge to avoid it.
 
 | Rationalization | Reality |

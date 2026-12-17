@@ -964,10 +964,12 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   estimated: use it only for a first look ([above](#the-super-quick-level)).
 - **The accuracy target needs an edge.** Without one the channel runs the quick level and says so.
   A cell's Z0 is its average: a short excursion inside it is shown, not judged
-  ([above](#the-accuracy-target)). Only 5 % is built. A cell is not judged when any one of its
-  representatives has no reliable estimate (a neighbour without a reference in its cut), so on a dense
-  board the target can leave more of the line not judged than the quick level, which loses only that
-  section.
+  ([above](#the-accuracy-target)). Only 5 % is built. A piece whose representative has no reliable
+  estimate (a neighbour without a reference in its cut) is not judged; the rest of its cell is split
+  around it and solved again, which adds representatives to the cold run. The split leaves short
+  cells, so more of the line can be listed as short stretches (never judged).
+  Few cells calibrated by their situation occur on the synthetic boards (13): that calibration has
+  less evidence behind it than the others.
 - **Closed-form discontinuities have validity ranges.** A pad whose radius is under 3 × its
   height above the reference, for example, is outside the range of its capacitance formula: the
   result carries a warning with the formula's known error at that ratio.
@@ -987,8 +989,9 @@ third of the way through its cut extractions (expect a few hours there; up to ab
 cache makes a second run much shorter. Start with `--super-quick` for a first look, use `--quick`
 to judge, and the full level near a limit.
 
-With `--target 5` (0.6.1), a ~9 cm line on a dense board: about 17 min cold (2 workers, about 8 GiB),
-25 s warm; about half its length was judged (the quick level judges more of such a line: the limit above).
+With `--target 5` (0.6.1), a ~9 cm line on a dense board: about 20 min cold (2 workers, about 9 GiB),
+30 s warm, `si solve` with an IBIS driver about 35 s warm; about 90 % of its length was within the
+target (the quick level: about 84 %).
 
 ## Validation
 

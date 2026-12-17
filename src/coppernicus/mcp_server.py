@@ -88,9 +88,9 @@ per cut at a fixed window, indicative values only and no verdict (every item not
 fail): never base a decision on it; say it is a super quick result and pass on its disclaimer.
 They and si_export_spice take target_pct (5, opt-in, not with quick or super_quick; default the
 project's si.options.target_pct): rise-time cells of at most a tenth of the channel's edge, each Z0
-judged as its average +- its stated error (faster than quick cold, seconds warm; it can leave more not
-judged than quick on a dense board); a channel with no edge time runs the quick level and says so
-(its target.fallback). Never invent an edge time.
+judged as its average +- its stated error (faster than quick cold, seconds warm; a piece without a
+reliable estimate is not judged, its cell is split around it); a channel with no edge time runs the
+quick level and says so (its target.fallback). Never invent an edge time.
 Change quick_error_pct, merge_tolerance_pct or target_pct only when the user asks.
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in
 KiCad's frame (y down); layer names as in KiCad. Board files are only read.
