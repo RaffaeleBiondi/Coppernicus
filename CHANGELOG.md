@@ -19,9 +19,12 @@ results against your own judgement.
   drawn per IBIS corner.
 - **SI accuracy target**: `--target 5` on `si extract`, `si solve`, `si sweep` and `si export` (MCP
   `target_pct`; project `si.options.target_pct`). The line is cut into rise-time cells of at most a
-  tenth of the edge's t_r, each with a stated error; a Z0 limit judges each cell's average ± its
-  error, its pieces' extremes are shown, not judged; the cells' waveform term is charged to the
-  time-step budget. A channel with no edge time runs the quick level and says so
+  tenth of the edge's t_r (a single piece may be longer), each with a stated error; a Z0 limit judges
+  each cell's average ± its error, its pieces' extremes are shown, not judged; a piece without a
+  reliable estimate is not judged, whatever its length; the cells' waveform term is charged to the
+  time-step budget. A channel with no edge time runs the quick level and says so. The unmodelled-loss
+  warning is always given at the target (no skin effect in a cell's loss estimate yet). `--full`
+  (MCP `target_pct: 0`) runs the full level on a project that sets the target
   ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
 - **A memory cap on the PDN impedance's side-by-side frequencies** (`ac.max_side_by_side_gb` in the
   project file, also used by the noise solve): fewer frequencies factorized at once, for less

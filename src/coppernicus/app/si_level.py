@@ -19,9 +19,9 @@ LEVEL_TIP = ("The extraction level of Extract lines and Solve SI. Super quick: t
              "a fixed window, indicative values only, no verdict. Quick: two coarse solves per cut and a "
              "pessimistic estimate per section, judged against si.options.quick_error_pct. Full: the error "
              f"control and its target. Target {TARGET_PCT:g} %: the accuracy target (--target "
-             f"{TARGET_PCT:g}): rise-time cells of at most a tenth of the channel's edge, each with a stated "
-             f"error, judged within {TARGET_PCT:g} %; a channel without an edge time runs the quick level "
-             "and says so. A result of another level is shown stale.")
+             f"{TARGET_PCT:g}): rise-time cells of at most a tenth of the channel's edge (a single piece may "
+             f"be longer), each with a stated error, judged within {TARGET_PCT:g} %; a channel without an "
+             "edge time runs the quick level and says so. A result of another level is shown stale.")
 
 
 class SiLevelChoice(QWidget):

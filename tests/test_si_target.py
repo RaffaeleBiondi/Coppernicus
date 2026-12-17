@@ -196,6 +196,19 @@ def test_a_channel_without_an_edge_says_so_in_the_document(tmp_path, monkeypatch
     assert t["t_r_source"] == "no edge here"
     assert any("no edge was assumed" in w for w in doc["warnings"])
     assert doc["extraction_mode"]["mode"] == "target"
+    # step 3 review M1: what the quick level ran with: its warning, each section flagged quick, its merge
+    # settings; M6: the estimate counts the quick level's cuts and says why
+    from coppernicus.engine.si.extract import QUICK_MERGE_TOL_PCT, QUICK_TEXT
+    ch = doc["channels"][0]
+    assert any(w.startswith(QUICK_TEXT) for w in ch["warnings"])
+    segs = [s for leg in ch["legs"] for s in leg["segments"]]
+    assert segs and all(s.get("quick") for s in segs)
+    assert t["fallback_settings"]["quick_merge_tolerance_pct"] == QUICK_MERGE_TOL_PCT
+    assert t["fallback_settings"]["quick_error_pct"] == 5
+    est = service.si_extract_estimate(path, target_pct=5)["channels"][0]
+    quick = service.si_extract_estimate(path, quick=True)["channels"][0]
+    assert est["text"].startswith("accuracy target without an edge time, so the quick level: ")
+    assert (est["distinct_cuts"], est["cuts_to_solve"]) == (quick["distinct_cuts"], quick["cuts_to_solve"])
 
 
 UNITLESS_TARGET = {"max_delay_fraction_of_t_r", "delay_over_t_r", "calibration_ratio_z",
@@ -388,6 +401,8 @@ def test_a_cell_is_split_around_a_representative_without_a_reliable_estimate(tmp
 def test_the_target_through_sweep_export_estimate_and_the_project_key(tmp_path):
     """si sweep, si export and the extraction estimate run at the target; a project with
     si.options.target_pct and no level asked runs the target too."""
+    import json
+
     import test_si_sweep as TW
     import yaml
     path = TW._r_project(tmp_path)
@@ -405,5 +420,251 @@ def test_the_target_through_sweep_export_estimate_and_the_project_key(tmp_path):
     solved = T.service.solve_si(path, out_dir=tmp_path / "solve")
     assert solved["extraction_mode"]["mode"] == "target"
     assert solved["channels"][0]["extraction"]["target"]["cells_count"] >= 1
+    # owner ruling 2026-12-17 (review M10): the loss note said plainly
+    assert T.service.TARGET_LOSS_NOTE in json.dumps(solved, ensure_ascii=False)
     quick = T.service.solve_si(path, out_dir=tmp_path / "quick", quick=True)
     assert quick["extraction_mode"]["mode"] == "quick"
+
+
+# ---------------------------------------------------------------- the target's window growth (step 3 review)
+
+def _growing_cases():
+    import test_si_extract as TE
+    import test_si_sectmerge as TS
+    return {"neighbour_cut": (S.neighbour_board, 0.7), "neighbour_beyond": (S.neighbour_board, 0.5),
+            "reference_side_wall": (TE._reference_beyond_board, 3.0),
+            "narrow_probed": (TS._narrow_board, 1.0), "hold_4x": (TS.hold_board, None)}
+
+
+@pytest.mark.parametrize("case", ["neighbour_cut", "neighbour_beyond", "reference_side_wall", "narrow_probed",
+                                  "hold_4x"])
+def test_grown_cells_take_the_full_level_s_window_and_their_stated_error_covers_it(tmp_path, case):
+    """The boards whose window grows at the other levels (copper cut by the window's edge, copper beyond it
+    that couples, reference copper reaching a side wall, a window narrower than its layer's default, a 4x
+    growth), at the target: each cell's window is the one the full level's walk reaches there (a cell whose
+    sections settle at different windows is split there), a grown cell says why, and each cell's stated error
+    covers the full level (D2 on grown cells)."""
+    import test_si_extract as TE
+
+    from coppernicus.engine.si import extract as X
+    make, window = _growing_cases()[case]
+    cache = X.ExtractionCache(tmp_path / "cache")
+    full = TE._channel(make(), window, cache=cache)
+    for t_r in (0.3e-9, 1e-9):
+        ex = TE._channel(make(), window, cache=cache, settings=X.ExtractorSettings(target_pct=5.0), t_r_s=t_r)
+        assert ex.counts["cells_grown"] >= 1
+        for s in ex.segments:
+            there = {f.window_mm for f in full.segments
+                     if min(f.end_mm, s.end_mm) - max(f.start_mm, s.start_mm) > 1e-6}
+            assert there == {s.window_mm}, (t_r, s.start_mm, s.end_mm, s.window_mm, there)
+            if s.window_mm != s.default_window_mm:
+                assert any("grown to" in r for r in s.window_reasons)
+            assert s.estimate_reliable
+            truth = _cell_truth(full.segments, s.start_mm, s.end_mm)
+            e = s.extraction
+            actual = 100 * max(abs(e.z_line_ohm / truth[0] - 1), abs(e.delay_s_per_m / truth[1] - 1))
+            assert actual <= s.estimate_pct, (t_r, s.start_mm, s.end_mm, actual, s.estimate_pct)
+
+
+def _forced_growth(X, monkeypatch, w0):
+    """Every representative's doubled cut reaches a side wall where its own does not, once: each cell's
+    window grows from w0 to 2·w0 (stage W's growth branch, the re-cut and the grown cells' 8h profile)."""
+    monkeypatch.setattr(X, "_reaches_side_wall", lambda c: c.window_mm[1] - c.window_mm[0] > 2.02 * w0)
+
+
+def _failing_grown_profile(X, monkeypatch, fails):
+    """The grown cells' 8h profile with the cuts ``fails(key)`` holds for not solved."""
+    real = X.coarse_lines
+
+    def coarse(cuts, settings, cache, runner, counts, notes=None, stage="", *rest):
+        out = real(cuts, settings, cache, runner, counts, notes, stage, *rest)
+        if "grown cells" in stage:
+            out = {k: (None if fails(k) else v) for k, v in out.items()}
+        return out
+    monkeypatch.setattr(X, "coarse_lines", coarse)
+
+
+def test_a_grown_cell_s_piece_whose_profile_fails_is_reported_not_a_crash(tmp_path, monkeypatch):
+    """Step 3 review I2: every 8h solve of the grown cells' profile fails (stripline at t_r 0.3 ns, each cell
+    grown once). Before the fix, a cell of more than 3 pieces read an extraction it never solved (KeyError,
+    the whole channel lost). Now each piece without a profile is a cell of its own: a non-uniform one not
+    judged (its variation unknown), a uniform one from its own quick solve, as before the growth."""
+    import test_si_sections_batch as TB
+
+    from coppernicus.engine.si import extract as X
+    (make, net, ends, refs, thick), = [b[1:] for b in TB.BOARDS if b[0] == "stripline"]
+    board, g, na, nb, materials = TB._setup(make, net, ends, thick)
+    path = g.path(na, nb)
+    cache = X.ExtractionCache(tmp_path / "cache")
+    settings = X.ExtractorSettings(target_pct=5.0)
+    first = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
+    assert max(s.cell.pieces for s in first.segments) > X.CELL_REPS
+    _forced_growth(X, monkeypatch, first.segments[0].default_window_mm)
+    _failing_grown_profile(X, monkeypatch, lambda key: True)
+    ex = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
+    assert ex.counts["cells_grown"] >= 1 and ex.counts["cells_split_unprofiled"] >= 1
+    grown = [s for s in ex.segments if s.window_mm != s.default_window_mm]
+    assert grown and all(s.cell.pieces == 1 for s in grown)
+    lost = [s for s in grown if not s.uniform]
+    for s in lost:
+        assert not s.estimate_reliable and "at the grown window" in (s.variation_unmeasured or "")
+    assert {i.kind for i in ex.issues} >= ({X.VARIATION_UNMEASURED} if lost else set())
+    assert all(s.estimate_reliable for s in grown if s.uniform)
+
+
+def test_one_failed_profile_cut_in_a_grown_cell_loses_only_that_piece(tmp_path, monkeypatch):
+    """Step 3 review I2, one piece: the middle 8h solve of one non-representative piece of a grown cell of
+    more than 3 pieces fails. That piece becomes a cell of its own; the rest of its cell is judged."""
+    import test_si_sections_batch as TB
+
+    from coppernicus.engine.si import extract as X
+    (make, net, ends, refs, thick), = [b[1:] for b in TB.BOARDS if b[0] == "stripline"]
+    board, g, na, nb, materials = TB._setup(make, net, ends, thick)
+    path = g.path(na, nb)
+    cache = X.ExtractionCache(tmp_path / "cache")
+    settings = X.ExtractorSettings(target_pct=5.0)
+    first = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
+    _forced_growth(X, monkeypatch, first.segments[0].default_window_mm)
+    keys = {}
+    real_value = X._profile_value
+
+    def value(p, coarse):
+        keys[(round(p.start_mm, 9), round(p.end_mm, 9))] = p.cut.key
+        return real_value(p, coarse)
+    monkeypatch.setattr(X, "_profile_value", value)
+    grown = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
+    long = next(s for s in grown.segments
+                if s.window_mm != s.default_window_mm and s.cell.pieces > X.CELL_REPS)
+    pieces = [(a, b) for c, a, b, _, _ in grown.target["profile"]
+              if long.start_mm - 1e-9 <= a and b <= long.end_mm + 1e-9]
+    victim = next(p for p in pieces if p not in long.cell.reps)
+    bad_key = keys[(round(victim[0], 9), round(victim[1], 9))]
+    _failing_grown_profile(X, monkeypatch, lambda key: key == bad_key)
+    ex = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
+    inside = [s for s in ex.segments if s.start_mm >= long.start_mm - 1e-9 and s.end_mm <= long.end_mm + 1e-9]
+    alone = [s for s in inside if abs(s.start_mm - victim[0]) < 1e-9 and abs(s.end_mm - victim[1]) < 1e-9]
+    assert len(alone) == 1 and alone[0].cell.pieces == 1
+    assert sum(s.cell.pieces for s in inside) == len(pieces)
+    assert all(s.estimate_reliable for s in inside if s is not alone[0])
+
+
+def test_a_short_cell_solved_piece_by_piece_is_split_around_a_piece_without_a_reliable_estimate(tmp_path,
+                                                                                               monkeypatch):
+    """Step 3 review I1: a cell of 3 pieces that waited for its situation's calibration but found fewer than
+    3 representatives there (layer_change at t_r 0.3 ns) is solved piece by piece after the split stage.
+    One of its pieces without a reliable estimate now loses that piece only, as in a longer cell."""
+    import dataclasses
+
+    import test_si_sections_batch as TB
+
+    from coppernicus.engine.si import extract as X
+    (make, net, ends, refs, thick), = [b[1:] for b in TB.BOARDS if b[0] == "layer_change"]
+    board, g, na, nb, materials = TB._setup(make, net, ends, thick)
+    path = g.path(na, nb)
+    cache = X.ExtractionCache(tmp_path / "cache")
+    settings = X.ExtractorSettings(target_pct=5.0)
+    first = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
+    short = next(s for s in first.segments if s.cell is not None and s.cell.pieces == X.CELL_REPS
+                 and s.cell.calibration == "each piece by its own quick solve")
+    assert first.counts["cells_by_situation"] == 0 and short.estimate_reliable
+    bad_key = short.cut_keys[1]                          # its middle piece's cut
+    stages = []
+    real_run, real_get = X._Batch.run, X._Batch.get
+
+    def run(self, cuts, stage="cut extractions"):
+        stages.append((stage, {c.key for c in cuts}))
+        return real_run(self, cuts, stage)
+
+    def get(self, cut):
+        e = real_get(self, cut)
+        return dataclasses.replace(e, estimate_reliable=False) if e is not None and cut.key == bad_key else e
+    monkeypatch.setattr(X._Batch, "run", run)
+    monkeypatch.setattr(X._Batch, "get", get)
+    again = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
+    assert any("short cells" in st and bad_key in keys for st, keys in stages)    # solved after the split
+    inside = [s for s in again.segments
+              if s.start_mm >= short.start_mm - 1e-9 and s.end_mm <= short.end_mm + 1e-9]
+    lost = [s for s in inside if not s.estimate_reliable]
+    assert len(inside) == 3 and len(lost) == 1 and lost[0].cell.pieces == 1
+    assert lost[0].cut_keys[1] == bad_key
+
+
+def test_a_piece_under_the_short_length_without_a_reliable_estimate_is_not_judged(tmp_path, monkeypatch):
+    """Owner ruling 2026-12-17 (step 3 review I0): a piece split out of its cell because its representative
+    has no reliable estimate is not judged whatever its length, never listed as a short stretch. layer_change
+    at t_r 0.3 ns: the 3-piece cell 19.5..19.7 mm, every piece under 0.1 mm; its middle piece's quick solve
+    made unreliable. With Z0 limits every other section meets, the channel is not judged (it was a pass)."""
+    import dataclasses
+
+    from coppernicus.engine.si import extract as X
+    from coppernicus.signal_integrity import SHORT_STRETCH_MM
+    ch = T._line_channel(limits={"z0_min_ohm": 10.0, "z0_max_ohm": 200.0})
+    ch["reference_nets"] = [{"net": "GND", "confirmed": True}]
+    path = T._project(tmp_path, [ch], board=S.layer_change_board)
+    spans = {}
+    real_value, real_get = X._profile_value, X._Batch.get
+
+    def value(p, coarse):
+        spans[p.cut.key] = (p.start_mm, p.end_mm)
+        return real_value(p, coarse)
+
+    def get(self, cut):
+        e = real_get(self, cut)
+        a, b = spans.get(cut.key, (0.0, 0.0))
+        bad = 19.52 < a < 19.54 and 19.6 < b < 19.62 and b - a < SHORT_STRETCH_MM
+        return dataclasses.replace(e, estimate_reliable=False) if e is not None and bad else e
+    monkeypatch.setattr(X, "_profile_value", value)
+    before = T.service.si_extract(path, target_pct=5, t_r_s=0.3e-9, out_dir=tmp_path / "a",
+                               material_ranges=False)
+    assert before["channels"][0]["verdict"] == "pass"
+    monkeypatch.setattr(X._Batch, "get", get)
+    doc = T.service.si_extract(path, target_pct=5, t_r_s=0.3e-9, out_dir=tmp_path / "b",
+                               material_ranges=False)
+    c = doc["channels"][0]
+    segs = [s for leg in c["legs"] for s in leg["segments"]]
+    lost = [s for s in segs if 19.52 < s["start_mm"] < 19.54]
+    assert len(lost) == 1 and lost[0]["end_mm"] - lost[0]["start_mm"] < SHORT_STRETCH_MM
+    assert lost[0]["verdict"] == "not_judged" and X.NO_RELIABLE_REP in lost[0]["verdict_reason"]
+    assert all(s["verdict"] in ("pass", "short") for s in segs if s is not lost[0])
+    assert c["verdict"] == "not_judged"
+    assert any(X.NO_RELIABLE_REP in w and "1 cell(s)" in w for w in c["warnings"])
+
+
+def test_the_full_level_on_a_project_that_sets_the_target_from_the_cli_and_mcp(tmp_path, capsys):
+    """Owner ruling 2026-12-17 (step 3 review M7): the full level stays reachable from every surface on a
+    project that sets si.options.target_pct: ``--full`` on si extract / solve / sweep / export (as
+    ``--target 0``, not with another level), target_pct 0 in the service and on the MCP tools. Without it
+    such a project runs the target."""
+    import json
+
+    import yaml
+    from test_mcp import call, run_with_client
+
+    from coppernicus import cli
+    ap = cli.build_parser()
+    for cmd in ("extract", "solve", "sweep"):
+        assert ap.parse_args(["si", cmd, "p.coppernicus.yml", "--full"]).target == 0
+        for other in ("--quick", "--super-quick", "--target=5"):
+            with pytest.raises(SystemExit):
+                ap.parse_args(["si", cmd, "p.coppernicus.yml", "--full", other])
+    assert ap.parse_args(["si", "export", "p.coppernicus.yml", "--spice", "x.cir", "--full"]).target == 0
+    capsys.readouterr()
+    path = T._project(tmp_path, [T._line_channel()])
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["si"].setdefault("options", {})["target_pct"] = 5
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(T.service.ServiceError):
+        T.service.si_extract(path, target_pct=0, quick=True, out_dir=tmp_path / "x")
+    assert cli.main(["si", "extract", str(path), "--full", "--json", "--out", str(tmp_path / "cli")]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["extraction_mode"]["mode"] == "full" and not doc["channels"][0].get("target")
+    assert cli.main(["si", "extract", str(path), "--json", "--out", str(tmp_path / "cli-t")]) == 0
+    assert json.loads(capsys.readouterr().out)["extraction_mode"]["mode"] == "target"
+
+    async def scenario(client):
+        full = await call(client, "si_extract", project_path=str(path), target_pct=0)
+        keyed = await call(client, "si_extract", project_path=str(path))
+        return full, keyed
+    full, keyed = run_with_client(tmp_path, scenario)
+    assert full["extraction_mode"]["mode"] == "full" and keyed["extraction_mode"]["mode"] == "target"
+    assert all(s.get("cell") is None for leg in full["channels"][0]["legs"] for s in leg["segments"])

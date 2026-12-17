@@ -266,7 +266,11 @@ judged and the exit code is never 1. See [the super quick level](#the-super-quic
 project's `si.options.target_pct`; not with `--quick` or `--super-quick`): the accuracy target, opt-in,
 for one line of a dense board with verdicts, faster than the quick level cold and seconds warm. The
 line is cut into cells of at most a
-tenth of the edge's rise time, each with a stated error. See [the accuracy target](#the-accuracy-target).
+tenth of the edge's rise time (a single piece may be longer), each with a stated error. See [the accuracy target](#the-accuracy-target).
+
+`--full` (the same commands; the MCP tools' `target_pct: 0`; not with another level): the full level,
+the reference, even when the project sets `si.options.target_pct`. Without a level flag such a project
+runs its target.
 
 ## Project keys
 
@@ -419,7 +423,7 @@ verified against ITU-T O.150 §5.1 and §5.3; PRBS7 has no O.150 clause and stay
 | `max_window_factor` | 4 | The coupling window's cap, as a multiple of the starting window, at least 1 ([below](#the-coupling-window-and-its-cap)). |
 | `merge_tolerance_pct` | 0.1 | The section merge's tolerance on Z0 and on the delay per unit length, at least 0 (1/5 of the 0.5 % target; [below](#the-relevance-distance-and-the-section-merge)). A tolerance at or below the d_rel threshold plus the 2h noise allowance merges nothing; above 0.5 a warning. |
 | `quick_error_pct` | 5 | The quick level's own target, above 0 and at most 10 (half the usual ±10 % controlled-impedance fabrication tolerance); used only by `--quick` runs, a judgement only ([below](#the-quick-level)). |
-| `target_pct` | none | The accuracy target, 5 only (0.6.1): every run that asks no level runs at it ([below](#the-accuracy-target)). A run asking `--quick` or `--super-quick` runs that level. |
+| `target_pct` | none | The accuracy target, 5 only (0.6.1): every run that asks no level runs at it ([below](#the-accuracy-target)). A run asking `--quick`, `--super-quick` or `--full` (MCP `target_pct: 0`) runs that level. |
 | `copper_temp_c` | the project's `settings.copper_temp_c` | The copper temperature for its resistivity. |
 | `timestep_factor` | 1 | Multiplies the start step; at most 1 (you can only tighten it). |
 
@@ -733,12 +737,17 @@ never splits a piece, so a long uniform piece is one cell however long.
 the middle cuts of its lowest, median and highest 8h Z0 pieces and calibrates the whole profile by
 their mean ratio. The cell's Z0 and delay are its pieces' L and C summed, so the transient sees one
 line per cell. A representative without a reliable estimate (a neighbour with no reference in its
-cut) or that could not be solved is a cell of its own, not judged, and the rest of its cell is split
-around it and takes representatives of its own. A cell of up to 3 pieces with nothing held at 0 V in
+cut) or that could not be solved is a cell of its own, not judged whatever its length (owner ruling
+2026-12-17: a piece under the 0.1 mm short-stretch length too, so it holds the channel's Z0 verdict at
+not judged; one warning per leg counts these cells and their length), and the rest of its cell is
+split around it and takes representatives of its own. A cell of up to 3 pieces with nothing held at 0 V in
 its cuts takes the calibration of its situation (the same layer, width, window and references): the
 mean ratio of every reliable representative solved there (at least 3), with that situation's ratio
 spread, its largest representative estimate and the 8h noise in its stated error; with fewer than 3
-in its situation its pieces are solved.
+in its situation its pieces are solved, and the cell is split around a piece without a reliable
+estimate as above. A cell calibrated by its situation solves nothing at its own cuts: its cut, its Kb
+and its loss estimate are another place's, that situation's representative nearest in Z0, so a
+neighbour inside its own window is not in its Kb (`cell.calibration` names the place).
 
 **The stated error** of each cell's Z0 and delay is the sum of: its representatives' own quick
 estimate (the largest of them), the spread of their calibration ratios (longer cells and cells
@@ -753,15 +762,21 @@ cell's pieces' lowest and highest 8h Z0 (with their place) are shown in its erro
 that rise time.
 
 **The waveform term.** Averaging a cell changes the waveform by at most about the cell's ε·τ/t_r.
-The channel's waveform term 2·B, with B the sum of the two largest ε·τ/t_r over its cells, is in
-`target.waveform_bound_pct_of_swing`; `si solve` accepts its time step against the waveform budget
+Each cell's term adds its pieces' own (variation/2)·τ_i/t_r: the same bound inside a piece the profile
+takes as one value (`cell.piece_variation_term_pct_of_swing`). That part follows from the bound and is
+not measured: the synthetic coverage below compares the pieces' profile with the cells', and no
+synthetic piece is both long and non-uniform. The channel's waveform term 2·B, with B the sum of the
+two largest cell terms, is in `target.waveform_bound_pct_of_swing`; `si solve` accepts its time step against the waveform budget
 less this term (at least half the budget) and gives both in each corner's accuracy
 (`segmentation_err_pct_of_swing`, `waveform_budget_pct_of_swing`, `within_budget`).
 
-**The window** grows per cell, at the cell's own cuts: spec A9's reasons (copper cut by the window's
-edge within d_rel) at every piece's cuts and the side-wall test at the representatives' cuts at w and
-2w, up to `max_window_factor`; probes only where d_rel is unknown or the window is narrower than the
-layer's default. The line is walked once, at the default window; no far hold. The full, quick and
+**The window** grows at the cell's own cuts, decided for each run of its pieces from one section, so a
+piece grows only where its own section's cuts need it, as the full level grows each section: spec A9's
+reasons (copper cut by the window's edge within d_rel) at every piece's cuts and the side-wall test at
+the run's representative cuts at w and 2w, up to `max_window_factor`; probes only where d_rel is
+unknown or the window is narrower than the layer's default. A cell whose runs settle at different
+windows is split there, and a piece whose 8h profile fails at its grown window is a cell of its own
+(not judged when it is not uniform). The line is walked once, at the default window; no far hold. The full, quick and
 super quick levels keep their whole-path walks at 2 × and 4 × (their results are unchanged).
 
 **Cache.** The profile's solves are the `8h` kind and the representatives' the `quick` kind, shared
@@ -772,22 +787,25 @@ Every document gives the mode and the rule (`extraction_mode`: `mode` `target`, 
 `pieces_count`, `waveform_bound_pct_of_swing`, `fallback`), and each section its `cell` (pieces,
 delay over t_r, the profile, the calibration ratios, the error parts, the representatives).
 
-On the synthetic evidence (the 23 boards of the quick level, each at t_r = 0.3, 1 and 3 ns, compared
-with the full level's sections over each cell), no cell's stated error fell below its measured error:
-228 cells, measured at most 2.8 %, stated over measured 5.5 (median) and 1.5 (smallest); 173 of them
-within 5 %, the others above it by the sum of their parts. 13 cells were
-calibrated by their situation, each stated at least 12 times its measured error: few, so this
-calibration has less synthetic evidence behind it than the others. The waveform term covered
-the difference between the pieces' profile and the cells' on all 60 multi-cell cases (lossless lines,
-a trapezoid edge through 20 and 50 Ω into an open end): at most 0.13 % of the swing, 2·B at least 2.4
+On the synthetic evidence (the 23 boards of the quick level and 5 boards whose window grows at the
+other levels, each at t_r = 0.3, 1 and 3 ns, compared with the full level's sections over each cell),
+no cell's stated error fell below its measured error: 259 cells, measured at most 2.8 %, stated over
+measured 5.5 (median) and 1.5 (smallest); 204 of them within 5 %, the others above it by the sum of
+their parts. 19 of the cells had grown their window, each to the full level's window there. 13 cells
+were calibrated by their situation, each stated at least 12 times its measured error: few, so this
+calibration has less synthetic evidence behind it than the others. The waveform term covered the
+difference between the pieces' profile and the cells' on all 66 multi-cell cases (lossless lines, a
+trapezoid edge through 20 and 50 Ω into an open end): at most 0.13 % of the swing, 2·B at least 2.2
 times that. The 23 boards took 96 s cold at t_r = 1 ns (one worker, every
 cache empty; measured on another day than the other levels' figures above), the dense board alone 14 s.
 
 `si solve` at every level extracts each leg once (the build reuses the service's extractions), and
 the loss estimate's full-accuracy cuts are the sections' own, solved through the cache and the
 worker pool: its numbers are the same as before. A cell's loss is estimated on its own cut with its
-own extraction, as a quick section's: nothing is solved for it, the conductor loss above DC is not
-estimated there, and the unmodelled-loss warning is therefore always given.
+own extraction, as a quick section's: nothing is solved for it and the skin effect is not in it, so
+the conductor loss above DC is not estimated there and the unmodelled-loss warning is always given at
+the target (a warning in the result says so). This is accepted for 0.6.1; a per-cell skin estimate is
+planned for 0.6.2.
 
 ### The coupling window and its cap
 
@@ -965,9 +983,10 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
 - **The accuracy target needs an edge.** Without one the channel runs the quick level and says so.
   A cell's Z0 is its average: a short excursion inside it is shown, not judged
   ([above](#the-accuracy-target)). Only 5 % is built. A piece whose representative has no reliable
-  estimate (a neighbour without a reference in its cut) is not judged; the rest of its cell is split
-  around it and solved again, which adds representatives to the cold run. The split leaves short
-  cells, so more of the line can be listed as short stretches (never judged).
+  estimate (a neighbour without a reference in its cut) is not judged, whatever its length, so a line
+  with such pieces has a Z0 verdict of not judged; the rest of its cell is split around it and solved
+  again, which adds representatives to the cold run. At the target the unmodelled-loss warning is
+  always given (no skin effect in a cell's loss estimate; planned for 0.6.2).
   Few cells calibrated by their situation occur on the synthetic boards (13): that calibration has
   less evidence behind it than the others.
 - **Closed-form discontinuities have validity ranges.** A pad whose radius is under 3 × its
@@ -990,8 +1009,9 @@ cache makes a second run much shorter. Start with `--super-quick` for a first lo
 to judge, and the full level near a limit.
 
 With `--target 5` (0.6.1), a ~9 cm line on a dense board: about 20 min cold (2 workers, about 9 GiB),
-30 s warm, `si solve` with an IBIS driver about 35 s warm; about 90 % of its length was within the
-target (the quick level: about 84 %).
+35 s warm, `si solve` with an IBIS driver about 35 s warm; about 90 % of its length was within the
+target (the quick level: about 84 %). About 8 mm of it (pieces without a reliable estimate, most of
+them under 0.1 mm) was not judged, so its Z0 verdict was not judged.
 
 ## Validation
 

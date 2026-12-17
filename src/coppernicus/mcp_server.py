@@ -87,10 +87,13 @@ result says which ran. They also take super_quick (opt-in, not with quick): an 8
 per cut at a fixed window, indicative values only and no verdict (every item not judged, never a
 fail): never base a decision on it; say it is a super quick result and pass on its disclaimer.
 They and si_export_spice take target_pct (5, opt-in, not with quick or super_quick; default the
-project's si.options.target_pct): rise-time cells of at most a tenth of the channel's edge, each Z0
-judged as its average +- its stated error (faster than quick cold, seconds warm; a piece without a
-reliable estimate is not judged, its cell is split around it); a channel with no edge time runs the
-quick level and says so (its target.fallback). Never invent an edge time.
+project's si.options.target_pct): rise-time cells of at most a tenth of the channel's edge (a single
+piece may be longer), each Z0 judged as its average +- its stated error (faster than quick cold,
+seconds warm; a piece without a reliable estimate is not judged whatever its length, its cell is
+split around it; the unmodelled-loss warning is always given at the target, no skin effect in a
+cell's loss yet); a channel with no edge time runs the quick level and says so (its target.fallback).
+Never invent an edge time.
+target_pct 0 runs the full level (the reference) even when the project sets si.options.target_pct.
 Change quick_error_pct, merge_tolerance_pct or target_pct only when the user asks.
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in
 KiCad's frame (y down); layer names as in KiCad. Board files are only read.
@@ -460,10 +463,12 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                    target_pct: Annotated[Optional[float], Field(
                        description="The accuracy target (opt-in, 5; not with quick or super_quick): "
                                    "rise-time cells of at most a tenth of the channel's edge t_r (its "
-                                   "driver's or stimulus'), each Z0 judged as its average +- its stated "
-                                   "error, its pieces' extremes shown, not judged; a channel with no edge "
+                                   "driver's or stimulus'; a single piece may be longer), each Z0 judged "
+                                   "as its average +- its stated error, its pieces' extremes shown, not "
+                                   "judged; a channel with no edge "
                                    "time runs the quick level and says so. Default: the project's "
-                                   "si.options.target_pct, else the full level.")] = None,
+                                   "si.options.target_pct, else the full level; 0: the full level even "
+                                   "when the project sets si.options.target_pct.")] = None,
                    ) -> dict[str, Any]:
         """The line constants of the project's SI channels, as `coppernicus si extract --json`: per
         channel its routes and sections (Z0, delay, R, L, C, G per length) with each one's estimated
@@ -504,10 +509,12 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                  target_pct: Annotated[Optional[float], Field(
                      description="The accuracy target (opt-in, 5; not with quick or super_quick): rise-time "
                                  "cells of at most a tenth of the channel's edge t_r (its driver's or "
-                                 "stimulus'), each Z0 judged as its average +- its stated error, its pieces' "
-                                 "extremes shown, not judged; a channel with no edge time runs the quick "
+                                 "stimulus'; a single piece may be longer), each Z0 judged as its average "
+                                 "+- its stated error, its pieces' extremes shown, not judged; a channel "
+                                 "with no edge time runs the quick "
                                  "level and says so. Default: the project's si.options.target_pct, else the "
-                                 "full level.")] = None,
+                                 "full level; 0: the full level even when the project sets "
+                                 "si.options.target_pct.")] = None,
                  ) -> dict[str, Any]:
         """The SI channels' transient, as `coppernicus si solve --json`: each channel extracted, built
         and solved at an accepted time step per corner (simple models: one corner, nominal; a channel
@@ -548,7 +555,8 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                         "run budget's steps. Ask the user first.")] = False,
                         target_pct: Annotated[Optional[float], Field(
                             description="The accuracy target (opt-in, 5), as si_solve's. Default: the "
-                                        "project's si.options.target_pct, else the full level.")] = None,
+                                        "project's si.options.target_pct, else the full level; 0: the "
+                                        "full level even when the project sets it.")] = None,
                         ) -> dict[str, Any]:
         """One SI channel's built circuit as an ngspice netlist, as `coppernicus si export --json`: the
         channel solved as si_solve does, then written at the corner's accepted step (.tran h window 0
@@ -596,10 +604,12 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                  target_pct: Annotated[Optional[float], Field(
                      description="The accuracy target (opt-in, 5; not with quick or super_quick): rise-time "
                                  "cells of at most a tenth of the channel's edge t_r (its driver's or "
-                                 "stimulus'), each Z0 judged as its average +- its stated error, its pieces' "
-                                 "extremes shown, not judged; a channel with no edge time runs the quick "
+                                 "stimulus'; a single piece may be longer), each Z0 judged as its average "
+                                 "+- its stated error, its pieces' extremes shown, not judged; a channel "
+                                 "with no edge time runs the quick "
                                  "level and says so. Default: the project's si.options.target_pct, else the "
-                                 "full level.")] = None,
+                                 "full level; 0: the full level even when the project sets "
+                                 "si.options.target_pct.")] = None,
                  ) -> dict[str, Any]:
         """One SI channel solved per sweep value, as `coppernicus si sweep --json` (D9): the nominal channel,
         then each value of each kind the project defines (the channel's sweep: series_r_ohm per series

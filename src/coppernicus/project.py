@@ -1791,8 +1791,9 @@ class SiOptions:
     # ``target_pct`` (0.6.x Task 3.2, owner decisions 2026-12-16): the accuracy target, %, one of
     # TARGET_CHOICES_PCT (first version: 5); the extraction's ``ExtractorSettings.target_pct``. None (not
     # written): no target. Set, it is the level of every run that asks for none (a run asking quick or super
-    # quick takes that level instead): rise-time cells of at most a tenth of the edge's ramp, each judged as
-    # its average ± its stated error; a channel without an edge time runs the quick level and says so.
+    # quick takes that level instead): rise-time cells of at most a tenth of the edge's ramp (a single piece
+    # may be longer), each judged as its average ± its stated error; a channel without an edge time runs the
+    # quick level and says so.
     target_pct: Optional[float] = None
 
 
