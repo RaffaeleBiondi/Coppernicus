@@ -32,6 +32,13 @@ before, the first line's from the step's start), shared out over the line's test
   ubuntu and skips elsewhere); the line's other tests get the rest;
 * the ubuntu leg's ``tests/test_si_export.py``: its own step's time.
 
+The fifteen files added after that run (0.6.x) have their times from the CI run of 2026-12-17 (run
+50021918034, 5 shards per leg, measured the same way, each line's time shared out evenly; 13 of its 15
+pytest jobs ran to the end: macOS shards 3 and 5 were cancelled, so their files have the other legs' times
+only). ``tests/test_si_target.py`` takes that run's time scaled by its local time after and before the
+tests added to it since (the step 3 fix wave). With these weights 5 shards came to about 27 minutes each,
+over the 25-minute estimate the workflow test allows: :data:`SHARD_COUNT` is 6 since then.
+
 A file not in the table (a new one) weighs :data:`DEFAULT_S` and is assigned like any other: never left
 out (``tests/test_workflows.py`` checks that every file is in exactly one shard). Assignment: the
 pinned files first, then longest weight first (ties by name), each into the shard with the least weight
@@ -47,7 +54,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
-SHARD_COUNT = 5
+SHARD_COUNT = 6
 ENV = "COPPERNICUS_TEST_SHARD"
 
 #: The least weight of a file (seconds): its collection and imports.
@@ -75,16 +82,25 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_ac_edge_mesher.py": (138.9, "u"),
     "tests/test_ac_integration.py": (141.5, "u"),
     "tests/test_ac_panel.py": (61.5, "m"),
+    "tests/test_ac_side_by_side_cap.py": (142.8, "m"),
+    "tests/test_app_appfix3.py": (12.6, "u"),
     "tests/test_app_badges.py": (7.2, "m"),
     "tests/test_app_cards.py": (40.4, "u"),
     "tests/test_app_fields.py": (188.8, "u"),
     "tests/test_app_guide.py": (21.1, "u"),
+    "tests/test_app_ibis_window.py": (4.5, "m"),
     "tests/test_app_labels.py": (7.2, "m"),
     "tests/test_app_layout.py": (7.5, "m"),
     "tests/test_app_logic.py": (7.2, "m"),
     "tests/test_app_mesher.py": (8.7, "m"),
     "tests/test_app_packaged.py": (51.4, "u"),
     "tests/test_app_plots.py": (16.9, "u"),
+    "tests/test_app_si_channel.py": (109.8, "w"),
+    "tests/test_app_si_frame.py": (35.1, "u"),
+    "tests/test_app_si_numbers.py": (107.1, "m"),
+    "tests/test_app_si_setup.py": (67.2, "u"),
+    "tests/test_app_si_target.py": (31.7, "m"),
+    "tests/test_app_si_waves.py": (117.6, "w"),
     "tests/test_app_theme.py": (29.5, "u"),
     "tests/test_app_tolerance_stackup.py": (1.0, "w"),
     "tests/test_app_tree_report.py": (12.6, "u"),
@@ -141,6 +157,7 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_mesh_settings.py": (7.7, "w"),
     "tests/test_mesher_fallback.py": (12.4, "u"),
     "tests/test_mesher_rs.py": (1.0, "m"),
+    "tests/test_mesher_segment_recovery.py": (1.8, "u"),
     "tests/test_mesher_selector.py": (87.0, "u"),
     "tests/test_mesher_sliver.py": (1.3, "w"),
     "tests/test_meshing_default.py": (1.0, "w"),
@@ -172,6 +189,7 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_si_export.py": (141.4, "u"),
     "tests/test_si_extract.py": (531.9, "w"),
     "tests/test_si_extract_cancel.py": (3.3, "w"),
+    "tests/test_si_extract_progress.py": (9.0, "w"),
     "tests/test_si_ibis_assembly.py": (19.0, "u"),
     "tests/test_si_ibis_driver.py": (65.5, "u"),
     "tests/test_si_ibis_inspect.py": (19.9, "u"),
@@ -182,9 +200,11 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_si_loss.py": (22.5, "u"),
     "tests/test_si_love_disk.py": (1.0, "u"),
     "tests/test_si_measure.py": (8.6, "u"),
+    "tests/test_si_mesher_panic.py": (55.5, "u"),
     "tests/test_si_mtl.py": (10.5, "m"),
     "tests/test_si_newton.py": (15.4, "m"),
     "tests/test_si_ngspice_oracle.py": (22.8, "w"),
+    "tests/test_si_plots.py": (90.2, "w"),
     "tests/test_si_project.py": (15.5, "u"),
     "tests/test_si_refs.py": (26.3, "w"),
     "tests/test_si_report.py": (47.6, "u"),
@@ -192,11 +212,13 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_si_sections_batch.py": (444.4, "w"),
     "tests/test_si_sectmerge.py": (413.6, "u"),
     "tests/test_si_service.py": (232.3, "u"),
+    "tests/test_si_service_inmemory.py": (61.7, "w"),
     "tests/test_si_simple.py": (15.8, "w"),
     "tests/test_si_solve.py": (134.6, "w"),
     "tests/test_si_stackup.py": (1.0, "w"),
     "tests/test_si_stimulus.py": (38.7, "u"),
     "tests/test_si_sweep.py": (411.5, "u"),
+    "tests/test_si_target.py": (123.2, "u"),
     "tests/test_si_tline.py": (37.0, "u"),
     "tests/test_si_topology.py": (1.5, "w"),
     "tests/test_si_transient_core.py": (23.2, "w"),
