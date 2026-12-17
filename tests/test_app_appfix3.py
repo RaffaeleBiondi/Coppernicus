@@ -18,7 +18,8 @@ def test_controller_passes_the_stamp_to_adopt_board():
     seen = {}
     adopt = lambda b, mtime_ns=None: seen.update(b=b, m=mtime_ns)  # noqa: E731
     fake = SimpleNamespace(session=SimpleNamespace(adopt_board=adopt),
-                           generation=0, worker=None, _marked=set(), _results={}, setup_changed=lambda: None)
+                           generation=0, worker=None, _marked=set(), _results={}, setup_changed=lambda: None,
+                           project_opened=lambda: None)
     SiController.board_changed(fake, "BOARD", mtime_ns=123)
     assert seen == {"b": "BOARD", "m": 123}
 
