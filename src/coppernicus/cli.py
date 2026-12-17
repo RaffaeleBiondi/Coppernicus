@@ -1458,9 +1458,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "--quick")
     level.add_argument("--target", type=float, metavar="PCT", default=None,
                        help="the accuracy target (5): rise-time cells of at most a tenth of the channel's "
-                            "edge t_r, each Z0 judged as its average +- its stated error; a channel with no "
-                            "edge time runs the quick level and says so (default: si.options.target_pct, "
-                            "else the full level)")
+                            "edge t_r (a single piece may be longer), each Z0 judged as its average +- its "
+                            "stated error; a channel with no edge time runs the quick level and says so "
+                            "(default: si.options.target_pct, else the full level)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each leg as it is extracted")
     q.add_argument("--json", action="store_true",
                    help="print a JSON summary on stdout (for scripts and agents)")
@@ -1493,9 +1493,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "--quick")
     level.add_argument("--target", type=float, metavar="PCT", default=None,
                        help="the accuracy target (5): rise-time cells of at most a tenth of the channel's "
-                            "edge t_r, each Z0 judged as its average +- its stated error; a channel with no "
-                            "edge time runs the quick level and says so (default: si.options.target_pct, "
-                            "else the full level)")
+                            "edge t_r (a single piece may be longer), each Z0 judged as its average +- its "
+                            "stated error; a channel with no edge time runs the quick level and says so "
+                            "(default: si.options.target_pct, else the full level)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")
@@ -1552,9 +1552,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "--quick")
     level.add_argument("--target", type=float, metavar="PCT", default=None,
                        help="the accuracy target (5): rise-time cells of at most a tenth of the channel's "
-                            "edge t_r, each Z0 judged as its average +- its stated error; a channel with no "
-                            "edge time runs the quick level and says so (default: si.options.target_pct, "
-                            "else the full level)")
+                            "edge t_r (a single piece may be longer), each Z0 judged as its average +- its "
+                            "stated error; a channel with no edge time runs the quick level and says so "
+                            "(default: si.options.target_pct, else the full level)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each run and stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")

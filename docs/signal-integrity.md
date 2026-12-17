@@ -266,7 +266,7 @@ judged and the exit code is never 1. See [the super quick level](#the-super-quic
 project's `si.options.target_pct`; not with `--quick` or `--super-quick`): the accuracy target, opt-in,
 for one line of a dense board with verdicts, faster than the quick level cold and seconds warm. The
 line is cut into cells of at most a
-tenth of the edge's rise time, each with a stated error. See [the accuracy target](#the-accuracy-target).
+tenth of the edge's rise time (a single piece may be longer), each with a stated error. See [the accuracy target](#the-accuracy-target).
 
 ## Project keys
 
@@ -738,7 +738,10 @@ around it and takes representatives of its own. A cell of up to 3 pieces with no
 its cuts takes the calibration of its situation (the same layer, width, window and references): the
 mean ratio of every reliable representative solved there (at least 3), with that situation's ratio
 spread, its largest representative estimate and the 8h noise in its stated error; with fewer than 3
-in its situation its pieces are solved.
+in its situation its pieces are solved, and the cell is split around a piece without a reliable
+estimate as above. A cell calibrated by its situation solves nothing at its own cuts: its cut, its Kb
+and its loss estimate are another place's, that situation's representative nearest in Z0, so a
+neighbour inside its own window is not in its Kb (`cell.calibration` names the place).
 
 **The stated error** of each cell's Z0 and delay is the sum of: its representatives' own quick
 estimate (the largest of them), the spread of their calibration ratios (longer cells and cells
@@ -753,15 +756,21 @@ cell's pieces' lowest and highest 8h Z0 (with their place) are shown in its erro
 that rise time.
 
 **The waveform term.** Averaging a cell changes the waveform by at most about the cell's ε·τ/t_r.
-The channel's waveform term 2·B, with B the sum of the two largest ε·τ/t_r over its cells, is in
-`target.waveform_bound_pct_of_swing`; `si solve` accepts its time step against the waveform budget
+Each cell's term adds its pieces' own (variation/2)·τ_i/t_r: the same bound inside a piece the profile
+takes as one value (`cell.piece_variation_term_pct_of_swing`). That part follows from the bound and is
+not measured: the synthetic coverage below compares the pieces' profile with the cells', and no
+synthetic piece is both long and non-uniform. The channel's waveform term 2·B, with B the sum of the
+two largest cell terms, is in `target.waveform_bound_pct_of_swing`; `si solve` accepts its time step against the waveform budget
 less this term (at least half the budget) and gives both in each corner's accuracy
 (`segmentation_err_pct_of_swing`, `waveform_budget_pct_of_swing`, `within_budget`).
 
-**The window** grows per cell, at the cell's own cuts: spec A9's reasons (copper cut by the window's
-edge within d_rel) at every piece's cuts and the side-wall test at the representatives' cuts at w and
-2w, up to `max_window_factor`; probes only where d_rel is unknown or the window is narrower than the
-layer's default. The line is walked once, at the default window; no far hold. The full, quick and
+**The window** grows at the cell's own cuts, decided for each run of its pieces from one section, so a
+piece grows only where its own section's cuts need it, as the full level grows each section: spec A9's
+reasons (copper cut by the window's edge within d_rel) at every piece's cuts and the side-wall test at
+the run's representative cuts at w and 2w, up to `max_window_factor`; probes only where d_rel is
+unknown or the window is narrower than the layer's default. A cell whose runs settle at different
+windows is split there, and a piece whose 8h profile fails at its grown window is a cell of its own
+(not judged when it is not uniform). The line is walked once, at the default window; no far hold. The full, quick and
 super quick levels keep their whole-path walks at 2 × and 4 × (their results are unchanged).
 
 **Cache.** The profile's solves are the `8h` kind and the representatives' the `quick` kind, shared
@@ -772,14 +781,15 @@ Every document gives the mode and the rule (`extraction_mode`: `mode` `target`, 
 `pieces_count`, `waveform_bound_pct_of_swing`, `fallback`), and each section its `cell` (pieces,
 delay over t_r, the profile, the calibration ratios, the error parts, the representatives).
 
-On the synthetic evidence (the 23 boards of the quick level, each at t_r = 0.3, 1 and 3 ns, compared
-with the full level's sections over each cell), no cell's stated error fell below its measured error:
-228 cells, measured at most 2.8 %, stated over measured 5.5 (median) and 1.5 (smallest); 173 of them
-within 5 %, the others above it by the sum of their parts. 13 cells were
-calibrated by their situation, each stated at least 12 times its measured error: few, so this
-calibration has less synthetic evidence behind it than the others. The waveform term covered
-the difference between the pieces' profile and the cells' on all 60 multi-cell cases (lossless lines,
-a trapezoid edge through 20 and 50 Ω into an open end): at most 0.13 % of the swing, 2·B at least 2.4
+On the synthetic evidence (the 23 boards of the quick level and 5 boards whose window grows at the
+other levels, each at t_r = 0.3, 1 and 3 ns, compared with the full level's sections over each cell),
+no cell's stated error fell below its measured error: 259 cells, measured at most 2.8 %, stated over
+measured 5.5 (median) and 1.5 (smallest); 204 of them within 5 %, the others above it by the sum of
+their parts. 19 of the cells had grown their window, each to the full level's window there. 13 cells
+were calibrated by their situation, each stated at least 12 times its measured error: few, so this
+calibration has less synthetic evidence behind it than the others. The waveform term covered the
+difference between the pieces' profile and the cells' on all 66 multi-cell cases (lossless lines, a
+trapezoid edge through 20 and 50 Ω into an open end): at most 0.13 % of the swing, 2·B at least 2.2
 times that. The 23 boards took 96 s cold at t_r = 1 ns (one worker, every
 cache empty; measured on another day than the other levels' figures above), the dense board alone 14 s.
 

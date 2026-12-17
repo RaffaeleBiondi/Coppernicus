@@ -19,7 +19,7 @@ results against your own judgement.
   drawn per IBIS corner.
 - **SI accuracy target**: `--target 5` on `si extract`, `si solve`, `si sweep` and `si export` (MCP
   `target_pct`; project `si.options.target_pct`). The line is cut into rise-time cells of at most a
-  tenth of the edge's t_r, each with a stated error; a Z0 limit judges each cell's average ± its
+  tenth of the edge's t_r (a single piece may be longer), each with a stated error; a Z0 limit judges each cell's average ± its
   error, its pieces' extremes are shown, not judged; the cells' waveform term is charged to the
   time-step budget. A channel with no edge time runs the quick level and says so
   ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
