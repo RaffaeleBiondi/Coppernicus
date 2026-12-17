@@ -1008,7 +1008,7 @@ third of the way through its cut extractions (expect a few hours there; up to ab
 cache makes a second run much shorter. Start with `--super-quick` for a first look, use `--quick`
 to judge, and the full level near a limit.
 
-With `--target 5` (0.6.1), a ~9 cm line on a dense board: about 20 min cold (2 workers, about 9 GiB),
+With `--target 5` (0.6.1), a ~9 cm line on a dense board: about 21 min cold (2 workers, about 12 GiB),
 35 s warm, `si solve` with an IBIS driver about 35 s warm; about 90 % of its length was within the
 target (the quick level: about 84 %). About 8 mm of it (pieces without a reliable estimate, most of
 them under 0.1 mm) was not judged, so its Z0 verdict was not judged.
