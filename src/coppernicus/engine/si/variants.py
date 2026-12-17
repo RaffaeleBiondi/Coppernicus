@@ -159,12 +159,13 @@ RANGE_LEVEL_ASSUMPTION_QUICK = (
 
 def range_level(settings: ExtractorSettings) -> str:
     """The coarse level of the ranges' ends: "4h" on the quick level, "2h" otherwise."""
-    return "4h" if settings.quick else "2h"
+    return "4h" if settings.quick or settings.target_pct is not None else "2h"
 
 
 def range_level_assumption(settings: ExtractorSettings) -> str:
     """The assumption of the ranges' level (:func:`range_level`)."""
-    return RANGE_LEVEL_ASSUMPTION_QUICK if settings.quick else RANGE_LEVEL_ASSUMPTION
+    return (RANGE_LEVEL_ASSUMPTION_QUICK if settings.quick or settings.target_pct is not None
+            else RANGE_LEVEL_ASSUMPTION)
 
 
 # ====================================================================== stackup variants (Task 4.2)

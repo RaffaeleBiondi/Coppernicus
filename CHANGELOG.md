@@ -17,6 +17,12 @@ results against your own judgement.
   swing (ringback included); on a curve with very many turns the share is raised, or only each
   stretch's lowest and highest sample is kept, and the page says which. The driver's levels are
   drawn per IBIS corner.
+- **SI accuracy target**: `--target 5` on `si extract`, `si solve`, `si sweep` and `si export` (MCP
+  `target_pct`; project `si.options.target_pct`). The line is cut into rise-time cells of at most a
+  tenth of the edge's t_r, each with a stated error; a Z0 limit judges each cell's average ± its
+  error, its pieces' extremes are shown, not judged; the cells' waveform term is charged to the
+  time-step budget. A channel with no edge time runs the quick level and says so
+  ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
 - **A memory cap on the PDN impedance's side-by-side frequencies** (`ac.max_side_by_side_gb` in the
   project file, also used by the noise solve): fewer frequencies factorized at once, for less
   memory and more time; results unchanged ([ac-impedance.md](docs/ac-impedance.md)).
@@ -28,6 +34,9 @@ results against your own judgement.
 
 ### Changed
 
+- **`si solve` extracts each leg once** (the circuit reuses the extraction), and the unmodelled-loss
+  estimate solves its full-accuracy cuts through the cache and the worker pool: same numbers, much
+  shorter warm runs on dense boards.
 - The known limit of the skin estimate's box check is now explained by a measurement (the mesh's
   orientation moves the check by up to about 0.2 %); its fix moves after 0.6.x. An unreliable
   estimate always warns.

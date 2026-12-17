@@ -520,6 +520,7 @@ def _segment_doc(seg: SiSegment, ch: SiChannelResult) -> Dict[str, Any]:
         "matrix_estimate_pct": _f(seg.matrix_estimate_pct),
         "matrix_estimate_reliable": seg.matrix_estimate_reliable,
         "matrix_c_f_per_m": _f(seg.matrix_c_f_per_m), "matrix_l_h_per_m": _f(seg.matrix_l_h_per_m),
+        **({} if seg.cell is None else {"cell": dict(seg.cell)}),       # 0.6.x Task 3.2: an accuracy target's
     }
 
 
@@ -562,6 +563,7 @@ def channel_doc(ch: SiChannelResult, files: Tuple[str, str] = ("", "")) -> Dict[
         "issues": list(ch.issues), "assumptions": list(ch.assumptions), "warnings": list(ch.warnings),
         "estimate": dict(ch.estimate), "timing_s": dict(ch.timing_s), "counts": dict(ch.counts),
         "csv_file": files[0], "png_file": files[1],
+        **({} if ch.target is None else {"target": dict(ch.target)}),     # 0.6.x Task 3.2
     }
 
 
@@ -723,6 +725,20 @@ def mode_lines(doc: Dict[str, Any]) -> List[str]:
     return [f"Extraction: {mode['text']}"] if mode.get("text") else []
 
 
+def target_lines(ch: Dict[str, Any], indent: str = "  ") -> List[str]:
+    """A channel's accuracy target (0.6.x Task 3.2) as one line: the edge, the cells and the waveform term,
+    or the fallback (no edge: the quick level ran); none without a target."""
+    t = ch.get("target")
+    if not t:
+        return []
+    if t.get("fallback"):
+        return [f"{indent}Accuracy target {t['target_pct']:g} %: {t['fallback']}"]
+    return [f"{indent}Accuracy target {t['target_pct']:g} %: {t['cells_count']} cell(s) over "
+            f"{t['pieces_count']} piece(s) for t_r {_num(t['t_r_s'], '.4g', 1e12)} ps"
+            f"{' (' + t['t_r_source'] + ')' if t.get('t_r_source') else ''}; waveform term 2·B "
+            f"{_num(t['waveform_bound_pct_of_swing'], '.3g')} % of the swing"]
+
+
 def disclaimer_lines(doc: Dict[str, Any]) -> List[str]:
     """A super quick document's disclaimer as the first line of its text report (owner ruling 2026-12-07), or
     none."""
@@ -746,6 +762,7 @@ def solve_text(doc: Dict[str, Any]) -> List[str]:
                      f"{ch['waveform_verdict']}); stimulus {st['kind']}, t_r "
                      f"{_num(st['t_r_s'], '.4g', 1e12)} ps, "
                      f"window {_num(st['window_stop_s'], '.4g', 1e9)} ns")
+        lines += target_lines(ch.get("extraction") or {})
         for name, c in ch["corners"].items():
             a = c["accuracy"]
             lines.append(f"  corner {name}: step {_num(c['step_s'], '.4g', 1e12)} ps ({c['halvings']} "
@@ -754,7 +771,11 @@ def solve_text(doc: Dict[str, Any]) -> List[str]:
                          f"{_num(a['timestep_err_pct_of_swing'], '.3g')} % of the swing (target "
                          f"{_num(a['target_pct_of_swing'], 'g')} %: "
                          f"{'within' if a['within_target'] else 'ABOVE'}); "
-                         f"extraction {_num(a['extraction_err_pct'], '.3g')} %")
+                         f"extraction {_num(a['extraction_err_pct'], '.3g')} %"
+                         + (f"; cells' waveform term {_num(a['segmentation_err_pct_of_swing'], '.3g')} % "
+                            f"(with the step error, {'within' if a['within_budget'] else 'ABOVE'} the "
+                            f"{_num(a['waveform_budget_pct_of_swing'], 'g')} % budget)"
+                            if "segmentation_err_pct_of_swing" in a else ""))
             for d in c["delays"]:
                 lines.append(f"    {d['receiver']} edge {d['edge_index']} ({d['edge']['direction']}): delay "
                              "50 % "
@@ -1153,6 +1174,7 @@ def si_text(doc: Dict[str, Any]) -> List[str]:
         lines.append(f"Channel {ch['name']}: nets {', '.join(ch['nets'])}; driver {ch['driver']}; "
                      f"receivers {', '.join(ch['receivers'])}")
         lines.append(_limits_line(ch["z0_limits"]))
+        lines += target_lines(ch)
         limited = any(v is not None for v in ch["z0_limits"].values())
         refs = ch["reference_nets"]
         if isinstance(refs, dict):
