@@ -3091,6 +3091,257 @@ def run_tolerance_fields(window, check: Checks, out: Path):
     window.dirty = False
 
 
+SI_DIR = ROOT / "examples" / "si"
+
+
+def run_si(window, check: Checks, args, out: Path):
+    """The Signal integrity pages on examples/si (synthetic boards only), offscreen, with the extraction
+    cache under ``out`` and the IBIS library in a temporary folder: si-relaxed at Quick (the level is
+    preselected Quick; Extract lines: the Channel page with its rows and PASS, a row selected and its cut
+    drawn; Solve SI: the Waveforms page with its panels, measurements, verdicts and PASS), an edited
+    stimulus (stale marks), si-tight (FAIL on both pages), si-ibis with an empty library (not solved,
+    with the hint) then with the synthetic file imported (PASS), a Cancelled extraction (the previous
+    result kept) and Super quick on the smallest project (no PASS anywhere).
+
+    Measured cold on macOS (Apple silicon, Quick, the extraction cache empty, offscreen): 14 s for this
+    scenario (`--only si`), 205 s for the whole run with it, under the default `--timeout` of 300 s, so
+    that default is unchanged."""
+    import os
+
+    # The library may not sit in a folder holding a project file (the run's --out does: the other
+    # scenarios save projects there), so it goes in a folder of its own, removed at the end.
+    import tempfile
+    import time as _time
+
+    from PySide6.QtWidgets import QApplication
+
+    from coppernicus.service import ibis as ibis_library
+    cache, library = out / "si-cache", Path(tempfile.mkdtemp(prefix="coppernicus-gui-ibis-")) / "library"
+    saved = {k: os.environ.get(k) for k in ("COPPERNICUS_CACHE_DIR", "COPPERNICUS_IBIS_LIBRARY")}
+    os.environ["COPPERNICUS_CACHE_DIR"] = str(cache)
+    os.environ["COPPERNICUS_IBIS_LIBRARY"] = str(library)
+    started, boxes = _time.monotonic(), len(DIALOGS)
+    channel, waves, si = window.si_channel, window.si_waves, window.si
+
+    def wait_idle(limit=240.0):
+        end = _time.monotonic() + limit
+        QApplication.processEvents()
+        while si.busy() or channel.running():
+            QApplication.processEvents()
+            _time.sleep(0.02)
+            if _time.monotonic() > end:
+                return False
+        QApplication.processEvents()
+        return True
+
+    def run(verb):
+        getattr(window, verb)()
+        return wait_idle()
+
+    def open_project(name):
+        window.dirty = False
+        window.open_project(SI_DIR / f"{name}.coppernicus.yml")
+        QApplication.processEvents()
+
+    def badges():
+        return channel.verdict.badge.text(), waves.verdict.badge.text()
+
+    try:
+        open_project("si-relaxed")
+        check("si: the level is preselected Quick the first time",
+              si.level() == "quick" and channel.level_choice.level() == "quick", si.level())
+        ended = run("extract_lines")
+        rows = channel.section_keys()
+        check("si: Extract lines (quick): the Channel page is shown with rows and PASS",
+              ended and window.results_tabs.currentWidget() is channel and bool(rows)
+              and channel.verdict.badge.text() == "PASS", f"{channel.verdict.badge.text()} {len(rows)} rows")
+        channel.table.selectRow(0)
+        QApplication.processEvents()
+        axes = channel.cut_figure.axes
+        check("si: a row selected, its cut is drawn",
+              bool(rows) and channel.selected_section() == rows[0] and bool(axes)
+              and bool(axes[0].patches or axes[0].lines or axes[0].collections),
+              str(channel.selected_section()))
+        check("si: the small board map highlights the channel", bool(channel.map.highlighted),
+              str(len(channel.map.highlighted)))
+        ended = run("solve_si")
+        result = si.result("CLK")
+        doc = (result.solve_doc if result else None) or {}
+        check("si: Solve SI: the Waveforms page shows its panels, measurements and verdicts, badge PASS",
+              ended and window.results_tabs.currentWidget() is waves and waves.verdict.badge.text() == "PASS"
+              and len(waves.plot.figure.axes) == len(doc.get("probes", [])) > 0
+              and waves.measure_table.rowCount() > 0 and waves.verdict_table.rowCount() > 0,
+              f"{waves.verdict.badge.text()} axes {len(waves.plot.figure.axes)} "
+              f"measure {waves.measure_table.rowCount()} verdicts {waves.verdict_table.rowCount()}")
+        marks = (channel.verdict.badge.property("stale"), waves.verdict.badge.property("stale"))
+        check("si: nothing is stale right after a run", not any(marks) and not result.stale, str(marks))
+        field = window.si_panel.stimulus_fields["frequency_hz"]
+        field.setText("50 MHz")                       # a stimulus field edited: both pages are stale
+        field.editingFinished.emit()
+        QApplication.processEvents()
+        marks = (channel.verdict.badge.property("stale"), waves.verdict.badge.property("stale"))
+        check("si: an edited stimulus field marks both pages stale",
+              si.result("CLK").stale and marks == ("true", "true"), f"{si.result('CLK').stale} {marks}")
+
+        open_project("si-tight")
+        ended = run("extract_lines") and run("solve_si")
+        check("si: si-tight shows FAIL on the Channel and Waveforms pages",
+              ended and badges() == ("FAIL", "FAIL"), str(badges()))
+
+        open_project("si-ibis")                       # the library is empty: not solved, the hint says why
+        ended = run("solve_si")
+        result = si.result("CLK")
+        error = (result.solve_doc or {}).get("error") if result else None
+        said = waves.summary.text() + " " + str(error or "")
+        check("si: si-ibis with an empty library is not solved, the hint says to import the file",
+              ended and si.verdicts("CLK")["waveforms"][0] is None and waves.verdict.badge.text() != "PASS"
+              and "import" in said.lower(), said[:200])
+        ibis_library.import_ibis(str(SI_DIR / "synthetic_io33.ibs"))
+        ended = run("solve_si")
+        corners = ((si.result("CLK").solve_doc or {}).get("corners", {}) if si.result("CLK") else {})
+        check("si: si-ibis after importing the synthetic file solves three corners, PASS",
+              ended and waves.verdict.badge.text() == "PASS" and len(corners) == 3,
+              f"{waves.verdict.badge.text()} {list(corners)}")
+
+        open_project("si-line")                       # Cancel: the previous result is kept
+        run("extract_lines")
+        before = si.result("LINE").extract_doc
+        os.environ["COPPERNICUS_CACHE_DIR"] = str(out / "si-cold")      # a cold cache: the run takes a while
+        si.set_level("full")
+        lines = []
+
+        def first(text, _pct):
+            lines.append(text)
+            if len(lines) == 1:
+                channel.cancel()
+        si.progress.connect(first)
+        ended = run("extract_lines")
+        si.progress.disconnect(first)
+        check("si: Cancel stops the extraction and the previous result is kept",
+              ended and bool(lines) and si.result("LINE").extract_doc is before
+              and "Cancelled" in channel.progress_label.text(), channel.progress_label.text()[:100])
+        os.environ["COPPERNICUS_CACHE_DIR"] = str(cache)
+
+        si.set_level("super_quick")                   # super quick: no PASS (nor FAIL) anywhere
+        ended = run("extract_lines") and run("solve_si")
+        held = (si.verdicts("LINE")["channel"][0], si.verdicts("LINE")["waveforms"][0])
+        check("si: super quick: no PASS or FAIL anywhere",
+              ended and badges() == ("not judged", "not judged") and held == ("not_judged", "not_judged"),
+              f"{badges()} {held}")
+        si.set_level("quick")
+        window.dirty = False
+        check("si: no message box was shown", len(DIALOGS) == boxes, str(DIALOGS[boxes:]))
+        print(f"si scenario: {_time.monotonic() - started:.0f} s", flush=True)
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        shutil.rmtree(library.parent, ignore_errors=True)
+
+
+def run_si_target(window, check: Checks, args, out: Path):
+    """The accuracy target (Target 5 %) on the Signal integrity pages, offscreen, on a copy of
+    examples/si/si-relaxed that sets ``si.options.target_pct: 5`` (synthetic board; the copy, the extraction
+    cache and the app's settings under ``out``): the project preselects the target and the level box says
+    why; Extract lines: the Channel page's rows are the rise-time cells (the Cell column, the mode line and
+    the channel's target line shown, the cards count cells), PASS; Solve SI: the Waveforms page's Accuracy
+    card gives the cells' waveform term, PASS; Full chosen afterwards marks both results stale; a channel
+    whose edge cannot be read runs the quick level and the page says so as a warning; the level is set back
+    to Quick.
+
+    Measured on macOS (Apple silicon, offscreen): 10 s for this scenario alone with the extraction cache
+    empty (`--only si_target`), 1 s after the si scenario (its cache warm), 193 s for the whole run with
+    both, under the default `--timeout` of 300 s."""
+    import os
+    import time as _time
+
+    import yaml
+    from PySide6.QtWidgets import QApplication
+
+    from coppernicus.service import si as service
+    folder = out / "si-target"
+    folder.mkdir(parents=True, exist_ok=True)
+    data = yaml.safe_load((SI_DIR / "si-relaxed.coppernicus.yml").read_text(encoding="utf-8"))
+    data["board"] = str((SI_DIR / data["board"]).resolve())
+    data["si"].setdefault("options", {})["target_pct"] = 5
+    project = folder / "si-target.coppernicus.yml"
+    project.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    saved = os.environ.get("COPPERNICUS_CACHE_DIR")
+    os.environ["COPPERNICUS_CACHE_DIR"] = str(out / "si-cache")
+    started, boxes = _time.monotonic(), len(DIALOGS)
+    channel, waves, si = window.si_channel, window.si_waves, window.si
+    edge = service.channel_edge_s
+
+    def wait_idle(limit=240.0):
+        end = _time.monotonic() + limit
+        QApplication.processEvents()
+        while si.busy() or channel.running():
+            QApplication.processEvents()
+            _time.sleep(0.02)
+            if _time.monotonic() > end:
+                return False
+        QApplication.processEvents()
+        return True
+
+    def run(verb):
+        getattr(window, verb)()
+        return wait_idle()
+
+    try:
+        window.dirty = False
+        window.open_project(project)
+        QApplication.processEvents()
+        check("si target: a project with si.options.target_pct preselects Target, the box says why",
+              si.level() == "target" and channel.level_choice.level() == "target"
+              and "si.options.target_pct" in channel.level_choice.box.toolTip(), si.level())
+        ended = run("extract_lines")
+        result = si.result("CLK")
+        doc = (result.extract_doc if result else None) or {}
+        secs = [s for leg in doc.get("legs", []) for s in leg.get("segments", [])]
+        cards = {c.key: c for c in channel.verdict.shown_cards()}
+        cell_col = channel.COLUMNS.index("Cell")
+        check("si target: Extract lines: the rows are the cells, the target line shown, PASS",
+              ended and result.level == "target" and bool(secs) and all(s.get("cell") for s in secs)
+              and not channel.table.isColumnHidden(cell_col) and not channel.target_label.isHidden()
+              and "Accuracy target 5 %" in channel.target_label.text()
+              and "cells within the target" in cards.get("Accuracy").value
+              and channel.verdict.badge.text() == "PASS",
+              f"{channel.verdict.badge.text()} {len(secs)} rows {channel.target_label.text()[:80]}")
+        ended = run("solve_si")
+        cards = {c.key: c for c in waves.verdict.shown_cards()}
+        acc = cards.get("Accuracy")
+        check("si target: Solve SI: the Accuracy card gives the cells' waveform term, PASS",
+              ended and waves.verdict.badge.text() == "PASS" and acc is not None
+              and "cells' waveform term" in acc.detail and not si.result("CLK").stale,
+              f"{waves.verdict.badge.text()} {acc.detail[-120:] if acc else None}")
+        si.set_level("full")
+        QApplication.processEvents()
+        marks = (channel.verdict.badge.property("stale"), waves.verdict.badge.property("stale"))
+        check("si target: choosing Full marks the target's results stale",
+              si.result("CLK").stale and marks == ("true", "true"), f"{si.result('CLK').stale} {marks}")
+        service.channel_edge_s = lambda *a, **k: (None, "no edge (gui check)")
+        si.set_level("target")
+        ended = run("extract_lines")
+        doc = si.result("CLK").extract_doc or {}
+        fallback = (doc.get("target") or {}).get("fallback")
+        check("si target: a channel without an edge time runs the quick level, the page says so",
+              ended and bool(fallback) and fallback in channel.target_label.text()
+              and channel.target_label.property("role") == "warning"
+              and channel.table.isColumnHidden(cell_col), str(fallback)[:100])
+        si.set_level("quick")
+        window.dirty = False
+        check("si target: no message box was shown", len(DIALOGS) == boxes, str(DIALOGS[boxes:]))
+        print(f"si target scenario: {_time.monotonic() - started:.0f} s", flush=True)
+    finally:
+        service.channel_edge_s = edge
+        if saved is None:
+            os.environ.pop("COPPERNICUS_CACHE_DIR", None)
+        else:
+            os.environ["COPPERNICUS_CACHE_DIR"] = saved
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--window", action="store_true", help="use a real window (it closes itself)")
@@ -3099,6 +3350,9 @@ def main(argv=None) -> int:
     ap.add_argument("--keep", action="store_true",
                     help="keep the temporary folder even when every check passes")
     ap.add_argument("--timeout", type=float, default=300.0, help="hard limit for the whole run, s")
+    ap.add_argument("--only", choices=("si", "si_target"),
+                    help="run one scenario only (si: the Signal integrity pages; si_target: their accuracy "
+                    "target)")
     ap.add_argument("--local", help="a local project to time (read-only)")
     ap.add_argument("--rail", help="with --local: the rail to solve and time")
     args = ap.parse_args(argv)
@@ -3130,32 +3384,39 @@ def main(argv=None) -> int:
     if watch is not None:
         watch.shown(window)
     try:
-        run_other_net(window, check, out)
-        run_marked(window, check, out)
-        run_power_chain(window, check, args, out)
-        run_power_tree(window, check, args, out)
-        run_thermal(window, check, args, out)
-        run_signs(window, check, args, out)
-        run_fields(window, check, args, out)
-        run_ac(window, check, args, out)
-        run_ac_fields(window, check, args, out)
-        run_noise(window, check, args, out)
-        run_tolerance(window, check, args, out)
-        run_demo(window, check, args, out)
-        run_flow_demo(window, check, args, out)
-        if args.local and args.rail:
-            run_local(window, check, args, out)
-            run_hover_local(window, check, args)
-        run_review_fixes(window, check, args, out)
-        run_compare(window, check, args, out)
-        run_report(window, check, args, out)
-        run_open_asks(window, check, out)
-        run_hover(window, check, args, out)
-        run_hover_close(window, check, out)
-        if args.window:
-            run_hover_pixels(window, check, args, out)
-        run_copper_thickness(window, check, args, out)
-        run_close_asks(window, check, args, out)
+        if args.only == "si":
+            run_si(window, check, args, out)
+        elif args.only == "si_target":
+            run_si_target(window, check, args, out)
+        else:
+            run_other_net(window, check, out)
+            run_marked(window, check, out)
+            run_power_chain(window, check, args, out)
+            run_power_tree(window, check, args, out)
+            run_thermal(window, check, args, out)
+            run_signs(window, check, args, out)
+            run_fields(window, check, args, out)
+            run_ac(window, check, args, out)
+            run_ac_fields(window, check, args, out)
+            run_noise(window, check, args, out)
+            run_tolerance(window, check, args, out)
+            run_demo(window, check, args, out)
+            run_flow_demo(window, check, args, out)
+            if args.local and args.rail:
+                run_local(window, check, args, out)
+                run_hover_local(window, check, args)
+            run_review_fixes(window, check, args, out)
+            run_compare(window, check, args, out)
+            run_report(window, check, args, out)
+            run_open_asks(window, check, out)
+            run_hover(window, check, args, out)
+            run_hover_close(window, check, out)
+            if args.window:
+                run_hover_pixels(window, check, args, out)
+            run_copper_thickness(window, check, args, out)
+            run_si(window, check, args, out)
+            run_si_target(window, check, args, out)
+            run_close_asks(window, check, args, out)
         if watch is not None:
             watch.finish(check)
     finally:

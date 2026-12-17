@@ -19,11 +19,14 @@ import math
 import os
 import re
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import kipi.ac.solver.field as _kipi_field
 import numpy as np
 from kipi.ac import cap_file
 from kipi.ac.checks import capacitor_candidates as _kipi_candidates
@@ -427,6 +430,75 @@ def peak_rss_bytes() -> Optional[int]:
         return None
 
 
+# ----------------------------------------------------------------- side-by-side cap
+
+#: KiPI's own share of the free memory its side-by-side frequencies may take, read at import,
+#: before anything is changed.
+MEMORY_SHARE_KIPI = _kipi_field.MEMORY_SHARE
+_cap_lock = threading.RLock()
+
+
+@contextmanager
+def side_by_side_cap(cap_bytes: Optional[float]):
+    """Cap the memory of the frequencies KiPI solves side by side, for the solve inside.
+
+    After its first frequency, KiPI's AC field solve (``kipi/ac/solver/field.py``; the AC,
+    noise and tolerance solves all go through it) runs further frequencies at once, each with
+    its own factorization, as many as fit in :data:`MEMORY_SHARE_KIPI` of the memory it counts
+    as free (on macOS, half of all memory). KiPI has no option for it, so, as
+    :mod:`coppernicus.engine.superlu_order` does for the factorization, this is the one place
+    that changes it: under a module lock, ``MEMORY_SHARE`` becomes
+    ``min(MEMORY_SHARE_KIPI, cap_bytes / free memory)`` and is restored in ``finally``. A cap of
+    0 gives 0: KiPI then solves one frequency at a time. Where KiPI cannot read the free memory
+    its thread count ignores ``MEMORY_SHARE`` and runs ``UNKNOWN_MEMORY_THREADS``; with a cap
+    set that is 0 here too (one at a time: the conservative reading of a cap that cannot be
+    sized). The cap is sized from the free memory when the solve starts: KiPI reads it again
+    later, so where it changes (not on macOS) the effective budget moves with it. ``None``:
+    KiPI's own rule, nothing touched. A cap never changes a number: it is a
+    memory and time trade-off."""
+    if cap_bytes is None:
+        # Take the lock too, so an uncapped solve never runs while a capped one has changed
+        # MEMORY_SHARE (``meshing.using`` already serialises the shipped entry points; this
+        # covers a direct engine call from two threads). The RLock lets a capped block nest.
+        with _cap_lock:
+            yield
+        return
+    cap = float(cap_bytes)
+    if not (math.isfinite(cap) and cap >= 0):
+        raise ValueError(f"the side-by-side cap must be a number of bytes, 0 or above, not {cap_bytes!r}")
+    with _cap_lock:
+        share, unknown = _kipi_field.MEMORY_SHARE, _kipi_field.UNKNOWN_MEMORY_THREADS
+        free = _kipi_field.free_memory()
+        try:
+            _kipi_field.UNKNOWN_MEMORY_THREADS = 0
+            _kipi_field.MEMORY_SHARE = (min(MEMORY_SHARE_KIPI, cap / free) if free else 0.0)
+            yield
+        finally:
+            _kipi_field.MEMORY_SHARE = share
+            _kipi_field.UNKNOWN_MEMORY_THREADS = unknown
+
+
+def cap_bytes_of(ac) -> Optional[float]:
+    """The project's ``ac.max_side_by_side_gb`` in bytes (GB are 1e9 bytes, as :func:`_gb`
+    prints); None when not set."""
+    gb = getattr(ac, "max_side_by_side_gb", None)
+    return None if gb is None else float(gb) * 1e9
+
+
+def cap_assumptions(ac) -> List[str]:
+    """The assumption line a capped solve carries; empty when no cap is set."""
+    gb = getattr(ac, "max_side_by_side_gb", None)
+    if gb is None:
+        return []
+    line = f"side-by-side frequencies capped at {gb:g} GB by ac.max_side_by_side_gb"
+    if not gb:
+        return [line + ": one frequency at a time. The cap never changes a number."]
+    if not _kipi_field.free_memory():
+        line += (": KiPI cannot read the free memory here, so the cap cannot be sized and the "
+                 "frequencies are solved one at a time")
+    return [line + ". The cap never changes a number, only the memory and the time."]
+
+
 # ---------------------------------------------------------------------- solve
 
 def solve_ac_rail(board: Board, project: Project, rail: str,
@@ -450,7 +522,8 @@ def solve_ac_rail(board: Board, project: Project, rail: str,
     peak0 = peak_rss_bytes()
     t0 = time.perf_counter()
     try:
-        res = solve_ac(board.snapshot, c.setup, c.vrm, c.gnd, _AcProgress(progress, cancelled, fraction))
+        with side_by_side_cap(cap_bytes_of(project.ac)):
+            res = solve_ac(board.snapshot, c.setup, c.vrm, c.gnd, _AcProgress(progress, cancelled, fraction))
     except Canceled as e:
         raise Cancelled("solve cancelled") from e
     except (ACError, SolveError, MeshError) as e:
@@ -624,6 +697,7 @@ def _assumptions(board: Board, project: Project, c: _Context, res, summary: str,
             and k.side_a.net in inside and k.side_b.net in inside]
     if ties:
         out.append("Net ties solved as shorts: " + ", ".join(ties) + ".")
+    out += cap_assumptions(a)
     out.append(engine_settings(project.settings)[1][0])
     out += thickness_note(thickness, board.file_thickness_mm)
     if project.settings.copper_temp_c != REF_TEMP_C:
@@ -834,15 +908,18 @@ class RamEstimate:
 
 
 def ram_estimate(unknowns: float, total_bytes: Optional[float],
-                 free_bytes: Optional[float] = None) -> RamEstimate:
+                 free_bytes: Optional[float] = None,
+                 cap_bytes: Optional[float] = None) -> RamEstimate:
     """Whether one factorization of an AC solve of ``unknowns`` could exceed this machine's
     memory, from the fit measured on synthetic plane pairs (MEM_FIT_A, MEM_FIT_B; other boards
     may need more or less). The run's peak is higher: after
     the first frequency KiPI solves others side by side, each with its own factorization, as
     many as fit in half the memory free (``free_bytes``, see :func:`free_memory_bytes`); that
     part is sized to the memory, so one factorization is the risk. With the ``ac`` part of
-    :mod:`coppernicus.engine.superlu_order` on, the text says the fit overstates."""
-    return superlu_order_note(_ram_estimate(unknowns, total_bytes, free_bytes))
+    :mod:`coppernicus.engine.superlu_order` on, the text says the fit overstates. With
+    ``cap_bytes`` (``ac.max_side_by_side_gb``, see :func:`side_by_side_cap`) the text says the
+    side-by-side memory is the user's cap."""
+    return superlu_order_note(_ram_estimate(unknowns, total_bytes, free_bytes, cap_bytes))
 
 
 def superlu_order_note(ram: RamEstimate) -> RamEstimate:
@@ -858,15 +935,34 @@ def superlu_order_note(ram: RamEstimate) -> RamEstimate:
 
 
 def _ram_estimate(unknowns: float, total_bytes: Optional[float],
-                  free_bytes: Optional[float] = None) -> RamEstimate:
+                  free_bytes: Optional[float] = None,
+                  cap_bytes: Optional[float] = None) -> RamEstimate:
     need = MEM_FIT_A * float(unknowns) ** MEM_FIT_B
     beyond = " (extrapolated beyond the measured range)" if unknowns > MEM_FIT_UNKNOWNS[1] else ""
     how = (f"estimated from a fit measured on synthetic plane pairs, {MEM_FIT_UNKNOWNS[0]:,} to "
            f"{MEM_FIT_UNKNOWNS[1]:,} unknowns{beyond}; other boards may need more or less")
     threads = MEMORY_SHARE * float(free_bytes) if free_bytes else None
-    more = (" KiPI then solves further frequencies side by side, as many as fit in half the "
-            "memory free" + (f" (up to {_gb(threads)} more here)" if threads else "")
-            + ", so the run's peak is higher.")
+    if cap_bytes is None:
+        more = (" KiPI then solves further frequencies side by side, as many as fit in half the "
+                "memory free" + (f" (up to {_gb(threads)} more here)" if threads else "")
+                + ", so the run's peak is higher.")
+    elif not cap_bytes:
+        threads = 0.0
+        more = (" KiPI then solves the further frequencies one frequency at a time (your cap of 0), "
+                "so the run's peak is one factorization.")
+    else:
+        if threads is None:
+            threads = 0.0
+            more = (" KiPI then solves the further frequencies one frequency at a time (your cap; "
+                    "the free memory cannot be read), so the run's peak is one factorization.")
+        elif float(cap_bytes) >= threads:
+            more = (" KiPI then solves further frequencies side by side, as many as fit in half the "
+                    f"memory free (up to {_gb(threads)} more here; your cap is above it), so the "
+                    "run's peak is higher.")
+        else:
+            threads = float(cap_bytes)
+            more = (" KiPI then solves further frequencies side by side, as many as fit in the cap: "
+                    f"up to {_gb(threads)} more here (your cap), so the run's peak is higher.")
     head = f"About {int(unknowns):,} unknowns: one factorization, with the mesh and the model, needs"
     if not total_bytes:
         return RamEstimate(need, None, False, f"{head} up to {_gb(need)} ({how}); this machine's "

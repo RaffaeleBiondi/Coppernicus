@@ -925,7 +925,8 @@ def _cmd_si_extract(args) -> int:
     try:
         _super_quick_notice(args, stream)
         doc = service.si_extract(args.project, channels=args.channel, out_dir=out_dir, workers=args.workers,
-                                 progress=progress, said=said, quick=args.quick, super_quick=args.super_quick)
+                                 progress=progress, said=said, quick=args.quick, super_quick=args.super_quick,
+                                 target_pct=args.target)
     except ServiceError as e:
         return _fail(args, e.code, e.message, e.hint)
     if args.json:
@@ -960,7 +961,7 @@ def _cmd_si_solve(args) -> int:
         _super_quick_notice(args, stream)
         doc = service.solve_si(args.project, channel=args.channel, confirm_large=args.confirm_large,
                                out_dir=out_dir, workers=args.workers, progress=progress, said=said,
-                               quick=args.quick, super_quick=args.super_quick)
+                               quick=args.quick, super_quick=args.super_quick, target_pct=args.target)
         if args.csv:
             doc["csv_file"] = write_solve_csv(doc, args.csv).resolve().as_posix()
         if args.html is not None:
@@ -1010,7 +1011,8 @@ def _cmd_si_sweep(args) -> int:
         _super_quick_notice(args, stream)
         doc = service.solve_si(args.project, channel=args.channel, sweep=args.kind or True,
                                confirm_large=args.confirm_large, out_dir=out_dir, workers=args.workers,
-                               progress=progress, said=said, quick=args.quick, super_quick=args.super_quick)
+                               progress=progress, said=said, quick=args.quick, super_quick=args.super_quick,
+                               target_pct=args.target)
         if args.csv:
             doc["csv_file"] = write_sweep_verdict_csv(doc, args.csv).resolve().as_posix()
         if args.html is not None:
@@ -1045,7 +1047,7 @@ def _cmd_si_export(args) -> int:
     try:
         doc = service.si_export_spice(args.project, args.channel, args.spice, corner=args.corner,
                                       confirm_large=args.confirm_large, workers=args.workers,
-                                      progress=progress)
+                                      progress=progress, target_pct=args.target)
     except ServiceError as e:
         return _fail(args, e.code, e.message, e.hint)
     if args.json:
@@ -1454,6 +1456,14 @@ def build_parser() -> argparse.ArgumentParser:
                        help="the super quick level: an 8h and a 4h solve per section at a fixed window, no "
                             "material ranges; indicative values only, no verdict (never exit 1); not with "
                             "--quick")
+    level.add_argument("--target", type=float, metavar="PCT", default=None,
+                       help="the accuracy target (5): rise-time cells of at most a tenth of the channel's "
+                            "edge t_r (a single piece may be longer), each Z0 judged as its average +- its "
+                            "stated error; a channel with no edge time runs the quick level and says so "
+                            "(default: si.options.target_pct, else the full level)")
+    level.add_argument("--full", dest="target", action="store_const", const=0,
+                       help="the full level (the reference), even when the project sets "
+                            "si.options.target_pct (as --target 0)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each leg as it is extracted")
     q.add_argument("--json", action="store_true",
                    help="print a JSON summary on stdout (for scripts and agents)")
@@ -1484,6 +1494,14 @@ def build_parser() -> argparse.ArgumentParser:
                        help="the super quick level: an 8h and a 4h solve per section at a fixed window, no "
                             "material ranges; indicative values only, no verdict (never exit 1); not with "
                             "--quick")
+    level.add_argument("--target", type=float, metavar="PCT", default=None,
+                       help="the accuracy target (5): rise-time cells of at most a tenth of the channel's "
+                            "edge t_r (a single piece may be longer), each Z0 judged as its average +- its "
+                            "stated error; a channel with no edge time runs the quick level and says so "
+                            "(default: si.options.target_pct, else the full level)")
+    level.add_argument("--full", dest="target", action="store_const", const=0,
+                       help="the full level (the reference), even when the project sets "
+                            "si.options.target_pct (as --target 0)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")
@@ -1500,6 +1518,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="solve even when the estimate exceeds this machine's memory or the run budget's "
                         "steps")
     q.add_argument("--workers", type=int, metavar="N", help="processes for the cuts to solve")
+    level = q.add_mutually_exclusive_group()
+    level.add_argument("--target", type=float, metavar="PCT", default=None,
+                       help="the accuracy target (5), as si solve's (default: si.options.target_pct, else "
+                            "the full level)")
+    level.add_argument("--full", dest="target", action="store_const", const=0,
+                       help="the full level, even when the project sets si.options.target_pct (as "
+                            "--target 0)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")
@@ -1535,6 +1560,14 @@ def build_parser() -> argparse.ArgumentParser:
                        help="the super quick level: an 8h and a 4h solve per section at a fixed window, no "
                             "material ranges; indicative values only, no verdict (never exit 1); not with "
                             "--quick")
+    level.add_argument("--target", type=float, metavar="PCT", default=None,
+                       help="the accuracy target (5): rise-time cells of at most a tenth of the channel's "
+                            "edge t_r (a single piece may be longer), each Z0 judged as its average +- its "
+                            "stated error; a channel with no edge time runs the quick level and says so "
+                            "(default: si.options.target_pct, else the full level)")
+    level.add_argument("--full", dest="target", action="store_const", const=0,
+                       help="the full level (the reference), even when the project sets "
+                            "si.options.target_pct (as --target 0)")
     q.add_argument("-v", "--verbose", action="store_true", help="show each run and stage")
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")

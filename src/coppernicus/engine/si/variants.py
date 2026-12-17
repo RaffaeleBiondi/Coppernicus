@@ -159,12 +159,13 @@ RANGE_LEVEL_ASSUMPTION_QUICK = (
 
 def range_level(settings: ExtractorSettings) -> str:
     """The coarse level of the ranges' ends: "4h" on the quick level, "2h" otherwise."""
-    return "4h" if settings.quick else "2h"
+    return "4h" if settings.quick or settings.target_pct is not None else "2h"
 
 
 def range_level_assumption(settings: ExtractorSettings) -> str:
     """The assumption of the ranges' level (:func:`range_level`)."""
-    return RANGE_LEVEL_ASSUMPTION_QUICK if settings.quick else RANGE_LEVEL_ASSUMPTION
+    return (RANGE_LEVEL_ASSUMPTION_QUICK if settings.quick or settings.target_pct is not None
+            else RANGE_LEVEL_ASSUMPTION)
 
 
 # ====================================================================== stackup variants (Task 4.2)
@@ -1001,7 +1002,7 @@ def _cut_range(d: _Default, stackup: SiStackup, used: Sequence[Tuple[int, LineSe
                         raise ValueError("no dielectric loss in the nominal cut to scale")
                     row.update(alpha_d_np_per_m=a, alpha_d_low_end_np_per_m=a_lo,
                                alpha_d_high_end_np_per_m=a_hi)
-                except ValueError as err:
+                except (ValueError, RuntimeError) as err:
                     left.append(f"{_seg_label(li, s)}: no α_d at f_k ({err})")
         rows.append(SectionRange(**row))
     counts = {**{end: c for end, (_, _, c) in ends.items()}, "nominal": nominal_counts}
@@ -1056,17 +1057,19 @@ def _copper_range(d: _Default, stackup: SiStackup, segs: Sequence[Tuple[int, Lin
     why_not: List[str] = []                 # why the conductor loss is not estimated, per section
     for li, s in segs:
         e = s.extraction
+        # RuntimeError is defensive: a mesher panic is one, and these calls reuse the
+        # extraction's stored skin and mesh nothing today.
         try:
             section = cut_cross_section(s.cut, settings).section                 # type: ignore[arg-type]
             r_dc = [r_dc_ohm_per_m(section, r) for r in rhos]
-        except ValueError as err:
+        except (ValueError, RuntimeError) as err:
             left.append(f"{_seg_label(li, s)}: no R_dc ({err})")
             continue
         a_c: List[Optional[float]] = [None, None, None]
         if t_r_s is not None:
             try:
                 est = [loss_estimate(section, st, t_r_s=t_r_s, temp_c=temp_c, extraction=e) for st in stacks]
-            except ValueError as err:
+            except (ValueError, RuntimeError) as err:
                 why_not.append(f"{_seg_label(li, s)}: no conductor loss at f_k ({err})")
             else:
                 if all(x.r_ac_estimated for x in est):

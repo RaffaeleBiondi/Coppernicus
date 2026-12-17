@@ -1,0 +1,36 @@
+/* The signal-integrity pages' plots (si_plots.js): drawn as SVG from the page's own data, in the page's theme. */
+:root { --s0:#6aa5e8; --s1:#f0a23b; --s2:#5fc79a; --s3:#e279b8; --s4:#c9b8f0; --s5:#e8e07a; --s6:#7bd0e8;
+  --s7:#f08a6a; --plot-bg:#1b1f23; --plot-grid:#2c3238; }
+:root[data-theme="light"] { --s0:#2f6fb2; --s1:#c97800; --s2:#1b8a5a; --s3:#b83c8c; --s4:#6b4fb3;
+  --s5:#8a7d00; --s6:#1688a8; --s7:#c24a2a; --plot-bg:#ffffff; --plot-grid:#e3e7eb; }
+figure.siplot { margin: 14px 0; position: relative; }
+.siplot-title { font-weight: 600; margin-bottom: 4px; }
+.siplot-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 4px 0; font-size: 12.5px; }
+.siplot-bar button { font: inherit; font-size: 12.5px; padding: 2px 9px; cursor: pointer; color: var(--fg);
+  border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.siplot-bar button.legend { display: inline-flex; align-items: center; gap: 6px; }
+.siplot-bar button.legend[aria-pressed="false"] { opacity: 0.45; text-decoration: line-through; }
+.siplot-bar .swatch { width: 18px; height: 0; border-top: 2.5px solid; display: inline-block; }
+.siplot-panel { position: relative; margin: 6px 0; }
+.siplot-panel svg { display: block; width: 100%; background: var(--plot-bg); border: 1px solid var(--line);
+  border-radius: 8px; touch-action: none; user-select: none; }
+.siplot-panel text { fill: var(--muted); font: 11px system-ui, sans-serif; }
+.siplot-panel .grid { stroke: var(--plot-grid); stroke-width: 1; }
+.siplot-panel .frame { stroke: var(--line); fill: none; }
+.siplot-panel .th { stroke: var(--fail); stroke-width: 1; stroke-dasharray: 5 3; }
+.siplot-panel text.th { fill: var(--fail); stroke: none; }
+.siplot-panel .level { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 1.5 3; }
+.siplot-panel text.level { fill: var(--muted); stroke: none; }
+.siplot-panel .curve { fill: none; stroke-width: 1.5; stroke-linejoin: round; }
+.siplot-panel .band { fill: var(--accent, var(--s0)); opacity: 0.28; }
+.siplot-panel .gap { fill: var(--fail); opacity: 0.14; }
+.siplot-panel .step { fill: none; stroke: var(--fg); stroke-width: 2.2; }
+.siplot-panel .step.fail { stroke: var(--fail); } .siplot-panel .step.not_judged { stroke: var(--warn); }
+.siplot-panel .mark { opacity: 0.3; } .siplot-panel .markline { stroke-width: 1.2; stroke-dasharray: 2 3; }
+.siplot-panel .cross { stroke: var(--muted); stroke-width: 1; }
+.siplot-panel .dot { fill: var(--fg); stroke: var(--plot-bg); stroke-width: 1.5; }
+.siplot-panel .box { fill: var(--s0); fill-opacity: 0.15; stroke: var(--s0); stroke-dasharray: 3 2; }
+.siplot-tip { position: absolute; z-index: 2; pointer-events: none; max-width: 420px; padding: 4px 8px;
+  font-size: 12.5px; line-height: 1.35; color: var(--fg); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 6px; box-shadow: 0 2px 8px rgba(0,0,0,0.25); }
+.siplot-read { min-height: 1.4em; margin: 2px 0; font-size: 12.5px; font-variant-numeric: tabular-nums; }

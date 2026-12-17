@@ -5,6 +5,52 @@ line, the MCP server or the GitHub Action. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Coppernicus is pre-alpha: check its
 results against your own judgement.
 
+## 0.6.1 (2026-12-17)
+
+### Added
+
+- **Signal integrity in the desktop app** ([signal-integrity.md](docs/signal-integrity.md#in-the-app)).
+  A Setup page (propose a channel, confirm each part, reference net, driver and receiver, the IBIS
+  library window, stimulus, limits, sweeps), a Channel page (Extract lines with the estimate, progress
+  and Cancel, the Z0 profile, sections, cross-section and a small board map of the channel) and a
+  Waveforms page (Solve SI, sweeps, measurements and verdicts). A level box chooses Full, Quick, Super
+  quick or Target 5 %. The app's documents equal the command line's on the SI examples. Signal
+  integrity stays local only: there is no SI in the GitHub Action or the CI helper.
+- **Interactive plots in the signal-integrity HTML pages** (`si solve --html`, `si sweep --html`):
+  the waveforms and the Z0 profile are drawn in the page from the solve's own data, with a readout
+  under the pointer (time and voltage of the nearest sample, or position, Z0 ± its estimate and
+  the section), zoom on both axes and curves hidden from the legend. Still one offline file.
+  Curves longer than 4000 samples are thinned, keeping every peak and dip of more than 1 % of the
+  swing (ringback included); on a curve with very many turns the share is raised, or only each
+  stretch's lowest and highest sample is kept, and the page says which. The driver's levels are
+  drawn per IBIS corner.
+- **SI accuracy target**: `--target 5` on `si extract`, `si solve`, `si sweep` and `si export` (MCP
+  `target_pct`; project `si.options.target_pct`). The line is cut into rise-time cells of at most a
+  tenth of the edge's t_r (a single piece may be longer), each with a stated error; a Z0 limit judges
+  each cell's average ± its error, its pieces' extremes are shown, not judged; a piece without a
+  reliable estimate is not judged, whatever its length; the cells' waveform term is charged to the
+  time-step budget. A channel with no edge time runs the quick level and says so. The unmodelled-loss
+  warning is always given at the target (no skin effect in a cell's loss estimate yet). `--full`
+  (MCP `target_pct: 0`) runs the full level on a project that sets the target
+  ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
+- **A memory cap on the PDN impedance's side-by-side frequencies** (`ac.max_side_by_side_gb` in the
+  project file, also used by the noise solve): fewer frequencies factorized at once, for less
+  memory and more time; results unchanged ([ac-impedance.md](docs/ac-impedance.md)).
+
+### Fixed
+
+- **A panic inside the rust mesher no longer stops a whole signal-integrity channel**: only the
+  cross-section it happened in fails and is reported as not extracted, as any other failed cut.
+
+### Changed
+
+- **`si solve` extracts each leg once** (the circuit reuses the extraction), and the unmodelled-loss
+  estimate solves its full-accuracy cuts through the cache and the worker pool: same numbers, much
+  shorter warm runs on dense boards.
+- The known limit of the skin estimate's box check is now explained by a measurement (the mesh's
+  orientation moves the check by up to about 0.2 %); its fix moves after 0.6.x. An unreliable
+  estimate always warns.
+
 ## 0.6.0 (2026-12-07)
 
 ### Added

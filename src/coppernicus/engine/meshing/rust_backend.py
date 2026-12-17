@@ -17,6 +17,7 @@ min(h, max_edge) instead, which is stricter and still meets the area bounds.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 import time
@@ -29,8 +30,22 @@ from coppernicus.engine.meshing.protocol import (
     STATUS_GRADED_CAP,
     STATUS_NO_DOMAIN,
     STATUS_OK,
+    MesherPanic,
     Triangulation,
 )
+
+
+@contextlib.contextmanager
+def _panics():
+    """A pyo3 panic (``pyo3_runtime.PanicException``, a ``BaseException``) becomes :class:`MesherPanic`.
+    Matched by name: ``pyo3_runtime`` is not importable before a panic. ``KeyboardInterrupt``,
+    ``SystemExit`` and every other ``BaseException`` pass through."""
+    try:
+        yield
+    except BaseException as err:
+        if type(err).__name__ == "PanicException" and type(err).__module__ == "pyo3_runtime":
+            raise MesherPanic(str(err)) from None
+        raise
 
 
 def _empty():
@@ -51,35 +66,43 @@ class _Mesh:
     def __init__(self, verts, segs, holes, limits=(0.0, 0.0)):
         import coppermesh
         self.limits = {"min_edge": float(limits[0]), "tiny_angle": float(limits[1])}
-        self.core = coppermesh.Mesher(np.ascontiguousarray(verts, dtype=float),
-                                      np.ascontiguousarray(segs, dtype=np.int64).reshape(-1, 2),
-                                      np.ascontiguousarray(holes, dtype=float).reshape(-1, 2))
+        with _panics():
+            self.core = coppermesh.Mesher(np.ascontiguousarray(verts, dtype=float),
+                                          np.ascontiguousarray(segs, dtype=np.int64).reshape(-1, 2),
+                                          np.ascontiguousarray(holes, dtype=float).reshape(-1, 2))
 
     def area(self):
-        return self.core.area()
+        with _panics():
+            return self.core.area()
 
     def refine(self, min_angle, max_area, cap, rule):
-        return self.core.refine(float(min_angle), float(max_area), int(cap), rule, **self.limits)
+        with _panics():
+            return self.core.refine(float(min_angle), float(max_area), int(cap), rule, **self.limits)
 
     def refine_sized(self, h, min_angle, max_area, cap, rule):
-        return self.core.refine_sized(np.ascontiguousarray(h, dtype=float), float(min_angle),
-                                      float(max_area), int(cap), rule, **self.limits)
+        with _panics():
+            return self.core.refine_sized(np.ascontiguousarray(h, dtype=float), float(min_angle),
+                                          float(max_area), int(cap), rule, **self.limits)
 
     def refine_graded(self, field, min_angle, max_area, cap, rule):
-        return self.core.refine_graded(np.ascontiguousarray(field.centres, dtype=float).reshape(-1, 2),
-                                       np.ascontiguousarray(field.radii, dtype=float).reshape(-1),
-                                       float(field.h_min), float(field.h_max), float(field.grading),
-                                       float(min_angle), float(max_area), int(cap), rule, **self.limits)
+        with _panics():
+            return self.core.refine_graded(np.ascontiguousarray(field.centres, dtype=float).reshape(-1, 2),
+                                           np.ascontiguousarray(field.radii, dtype=float).reshape(-1),
+                                           float(field.h_min), float(field.h_max), float(field.grading),
+                                           float(min_angle), float(max_area), int(cap), rule, **self.limits)
 
     def retain(self, keep):
-        self.core.retain(np.ascontiguousarray(keep, dtype=bool))
+        with _panics():
+            self.core.retain(np.ascontiguousarray(keep, dtype=bool))
 
     def export(self):
-        pts, tris = self.core.export()
+        with _panics():
+            pts, tris = self.core.export()
         return np.asarray(pts, dtype=float), np.asarray(tris, dtype=np.int64)
 
     def stats(self):
-        return dict(self.core.stats())
+        with _panics():
+            return dict(self.core.stats())
 
 
 class RustBackend:
@@ -169,6 +192,10 @@ class TriangleCompat:
     __name__ = "triangle"            # looks like the module to ``import triangle`` callers
 
     def triangulate(self, data, switches: str = ""):
+        with _panics():
+            return self._triangulate(data, switches)
+
+    def _triangulate(self, data, switches: str = ""):
         import coppermesh
         from kipi.core.mesh import mesher as M
         sw = switches.replace("Q", "")

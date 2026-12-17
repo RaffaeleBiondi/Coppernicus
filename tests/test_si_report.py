@@ -1,11 +1,11 @@
 """The ``si solve`` HTML report (Task 2.6, ``report.write_si_report``): one offline page that references
-only its own PNGs (the solve's waveform and Z0 plots, inside the page) and holds every verdict with its
-source, the accuracy line of each corner, the measurement table, the assumptions and the warnings.
+nothing outside itself (its plots are drawn from the document's data, tests/test_si_plots.py) and
+holds every verdict with its source, the accuracy line of each corner, the measurement table, the
+assumptions and the warnings.
 Structure test, as ``tests/test_report.py``. Synthetic board only."""
 
 from __future__ import annotations
 
-import base64
 import html
 import re
 from pathlib import Path
@@ -34,19 +34,15 @@ def solved(tmp_path_factory):
     return tmp, doc
 
 
-def test_the_report_is_one_offline_page_with_only_its_own_pngs(solved, si_row):
-    si_row("2.6-report", case="one offline page, only its own PNGs")
+def test_the_report_is_one_offline_page_with_no_image_and_no_reference_out(solved, si_row):
+    si_row("2.6-report", case="one offline page, no external reference")
     tmp, doc = solved
     path = write_si_report(doc, tmp / "html" / "si.html", project="p.coppernicus.yml",
                            board_name="board.kipi.json")
     text = path.read_text(encoding="utf-8")
     assert "http://" not in text and "https://" not in text and "href=" not in text
-    srcs = re.findall(r'\bsrc\s*=\s*"([^"]*)"', text)
-    pngs = {base64.b64encode(Path(p).read_bytes()).decode("ascii")
-            for ch in doc["channels"] for p in (ch["waveform_png"], ch["z0_png"])}
-    assert srcs and len(srcs) == len(pngs)
-    for s in srcs:
-        assert s.startswith("data:image/png;base64,") and s.split(",", 1)[1] in pngs
+    assert not re.findall(r"\bsrc\s*=", text) and "<img" not in text and "data:image" not in text
+    assert text.count('class="si-plot-data"') == 2          # the waveforms and the Z0 profile
     assert str(tmp) not in text and "/Users/" not in text and "\\\\" not in text
 
 

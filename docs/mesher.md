@@ -116,6 +116,14 @@ a fixed order. CI checks it on every platform: the built mesher contains no fuse
 instruction, and a fixed polygon gives the same mesh digest everywhere. The solves on that mesh
 still round as each machine's linear algebra does.
 
+## A panic in the rust mesher
+
+A Rust panic (never seen so far) is turned into an error at the boundary, in the process that meshes
+(`MesherPanic`, a `RuntimeError`). Only the cut being meshed fails: in a signal-integrity extraction
+its section is "not extracted" and not judged; a rail, AC, noise or thermal solve reports the error
+(the CLI exits 2; the app shows it as an unexpected error). A PI solve meshed in worker
+processes first retries the layer in the main process, then reports the error. The crate keeps `panic = "unwind"` (the default); a test fails if a profile sets `abort`.
+
 ## How it works
 
 A constrained Delaunay triangulation of the copper outline, then Delaunay refinement

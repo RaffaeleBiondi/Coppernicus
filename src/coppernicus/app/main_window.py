@@ -68,6 +68,10 @@ from coppernicus.app.panels import (
     TreePanel,
 )
 from coppernicus.app.picking import add_picked_pin, pick_nets
+from coppernicus.app.si_channel import SiChannelPage
+from coppernicus.app.si_controller import SiController
+from coppernicus.app.si_panel import SiSetupPanel
+from coppernicus.app.si_waves import SiWavesPage
 from coppernicus.app.thermal_panel import CANCELLING, NO_MAP, ThermalPanel, record_solve
 from coppernicus.app.tolerance_panel import TolerancePanel, read_misspelt
 from coppernicus.app.verdict import RANK, badge, dc_cards, worst
@@ -105,9 +109,14 @@ SHORTCUTS_KEY = "F1"                   # Help -> Keyboard shortcuts
 TOOLBAR_ICONS = {"solve_rail": "play", "solve_tree": "tree-structure", "solve_impedance": "wave-sine",
                  "solve_noise": "waveform", "pin": "push-pin", "open_board": "folder-open",
                  "open_project": "folder-open", "save": "floppy-disk", "save_as": "floppy-disk",
-                 "export_maps": "export", "export_report": "export"}
+                 "export_maps": "export", "export_report": "export", "extract_lines": "line-segments",
+                 "solve_si": "wave-square"}
 MENU_ICONS = {"Open": "folder-open", "Save": "floppy-disk", "Export": "export"}
-NAV_ICONS = {"Rail": "lightning", "Power tree": "tree-structure", "AC": "wave-sine", "Tolerance": "target"}
+NAV_ICONS = {"Rail": "lightning", "Power tree": "tree-structure", "AC": "wave-sine", "Tolerance": "target",
+             "Signal integrity": "waveform"}
+SI_GROUP = "Signal integrity"
+SI_MESHER_NOTE = "SI meshes with the rust mesher (the Mesher choice applies to the PI analyses)"
+SI_KEYS = {"extract_lines": "Ctrl+Shift+X", "solve_si": "Ctrl+Shift+I"}     # Extract lines, Solve SI
 RESULTS_TITLE = "Results"              # above the navigator; "Results for +3V3" with a net shown
 THEME_KEY = "Ctrl+Shift+L"                              # dark <-> light (View menu, toolbar)
 # + / − step the Layer selector, as in KiCad: (key, modifiers, step); "=" is "+" without Shift.
@@ -396,6 +405,11 @@ class MainWindow(QMainWindow):
         self.ac_panel = AcPanel(self)
         self.noise_panel = NoisePanel(self)              # DC-DC ripple and coupled noise
         self.tolerance_panel = TolerancePanel(self)      # each load's stack-up, from the results held
+        # Signal integrity (0.6.x): the runs and results, the setup, the Channel and Waveforms pages.
+        self.si = SiController(self)
+        self.si_panel = SiSetupPanel(self)
+        self.si_channel = SiChannelPage(self)
+        self.si_waves = SiWavesPage(self)
         for page, label, group in ((self.problems, "Problems", "Rail"),
                                    (self.losses, "Loss by layer", "Rail"),
                                    (self.compare, "Compare", "Rail"),
@@ -403,7 +417,9 @@ class MainWindow(QMainWindow):
                                    (self.thermal_panel, "Temperature", "Power tree"),
                                    (self.ac_panel, "Impedance", "AC"),
                                    (self.noise_panel, label_text("Ripple & noise"), "AC"),     # no mnemonic
-                                   (self.tolerance_panel, "Tolerance", None)):
+                                   (self.tolerance_panel, "Tolerance", None),
+                                   (self.si_channel, "Channel", SI_GROUP),
+                                   (self.si_waves, "Waveforms", SI_GROUP)):
             self.pages.add_page(page, label, group)
         for panel in (self.ac_panel, self.noise_panel):
             panel.results_changed.connect(self.tolerance_panel.schedule_refresh)
@@ -420,10 +436,11 @@ class MainWindow(QMainWindow):
         cc.addWidget(self.problems.header)
         self.guide = GuideCard()                          # the first run only, until the first solve
         self.guide_row = guide_placed(self.guide)
-        self.guide_row.setVisible(not guide_done())
+        self.guide_on = not guide_done()                  # shown above the PI pages only (not the SI ones)
+        self.guide_row.setVisible(self.guide_on)
         self.guide.open_board.connect(lambda: self.open_board_dialog())
         self.guide.open_project.connect(lambda: self.open_project_dialog())
-        self.guide.dismissed.connect(self.guide_row.hide)
+        self.guide.dismissed.connect(self._guide_ended)
         self.guide.dismissed.connect(lambda: self._page_shown(self.pages.currentIndex()))
         cc.addWidget(self.guide_row)
         cc.addWidget(self.centre_split, 1)
@@ -452,7 +469,22 @@ class MainWindow(QMainWindow):
         for key, panel in (("impedance", self.ac_panel), ("noise", self.noise_panel),
                            ("tolerance", self.tolerance_panel)):
             self.setup_dock.add_setup(key, panel.take_setup(), {"solve": panel.solve_button})
+        self.si_extract_button = QPushButton(f"Extract lines  ({SI_KEYS['extract_lines']})")
+        self.si_extract_button.setToolTip("Extract the SI channels' lines: Z0 and delay per section")
+        self.si_extract_button.clicked.connect(self.extract_lines)
+        self.si_solve_button = QPushButton(f"Solve SI  ({SI_KEYS['solve_si']})")
+        self.si_solve_button.setToolTip("Solve the SI channels: waveforms, measurements and verdicts")
+        self.si_solve_button.clicked.connect(self.solve_si)
+        self.setup_dock.add_setup("si", self.si_panel.take_setup(), {"extract": self.si_extract_button,
+                                                                    "solve": self.si_solve_button})
+        self.setup_dock.add_to_foot("si", self.si_channel.level_choice)   # one level box, both SI pages
         self.setup_dock.set_header(self.mesher_box)
+        self.si_mesher_note = QLabel(SI_MESHER_NOTE)        # in the Mesher box's place on the SI pages
+        self.si_mesher_note.setWordWrap(True)
+        self.si_mesher_note.setProperty("role", "muted")
+        self.si_mesher_note.setContentsMargins(10, 6, 10, 6)
+        self.si_mesher_note.hide()
+        self.setup_dock.add_header(self.si_mesher_note)
         self.addDockWidget(Qt.RightDockWidgetArea, self.setup_dock)
         self._page_setups = {id(self.problems): ("rail", "Rail setup", "rail"),
                              id(self.losses): ("rail", "Rail setup", "rail"),
@@ -461,7 +493,14 @@ class MainWindow(QMainWindow):
                              id(self.thermal_panel): ("thermal", "Thermal setup", "tree"),
                              id(self.ac_panel): ("impedance", "Impedance setup", "solve"),
                              id(self.noise_panel): ("noise", "Noise setup", "solve"),
-                             id(self.tolerance_panel): ("tolerance", "Tolerance setup", "solve")}
+                             id(self.tolerance_panel): ("tolerance", "Tolerance setup", "solve"),
+                             id(self.si_channel): ("si", "SI setup", "extract"),
+                             id(self.si_waves): ("si", "SI setup", "solve")}
+        # The map's size by page ("full" when not listed): none on Ripple & noise (the plots need the
+        # height; the H and E fields have their own tabs), Tolerance (the stack-up replaces it) and the SI
+        # pages (the Channel page has its own small map), small on Impedance (where the probes are).
+        self._map_sizes = {id(self.noise_panel): "none", id(self.tolerance_panel): "none",
+                           id(self.ac_panel): "small", id(self.si_channel): "none", id(self.si_waves): "none"}
         self._map_size = ""
         self._map_reshare = False
         self.pages.currentChanged.connect(self._page_shown)
@@ -470,8 +509,12 @@ class MainWindow(QMainWindow):
         self._badge_timer.setInterval(0)
         self._badge_timer.timeout.connect(self.refresh_badges)
         for signal in (self.pages.currentChanged, self.ac_panel.results_changed,
-                       self.noise_panel.results_changed, self.nets.net_selected):
+                       self.noise_panel.results_changed, self.nets.net_selected, self.si.extraction_changed,
+                       self.si.solve_changed, self.si.sweep_changed, self.si_panel.channel_changed,
+                       self.si_panel.setup_changed):
             signal.connect(lambda *_: self._badge_timer.start())
+        self.si_panel.channel_changed.connect(self._si_channel_shown)
+        self.si.busy_changed.connect(self._si_busy)
         self._page_shown(self.pages.currentIndex())
         self.setup_button = QToolButton()               # shows the hidden setup panel again
         self.setup_button.setText("⇤ Setup")
@@ -537,18 +580,20 @@ class MainWindow(QMainWindow):
 
     def _page_shown(self, index: int):
         """The setup panel follows the page (its setup, title and solve button), and so does
-        the map: none on Ripple & noise (the plots need the height; the H and E fields have
-        their own tabs) and Tolerance (the stack-up replaces it), small on Impedance (where
-        the probes are), full on the rail and power-tree pages."""
+        the map (``_map_sizes``). On the SI pages the setup's header says that SI meshes with
+        the rust mesher instead of offering the Mesher box (the PI analyses' choice)."""
         page = self.pages.widget(index)
         if page is None:
             return
         if id(page) in self._page_setups:
             self.setup_dock.show_setup(*self._page_setups[id(page)])
-        size = "none" if page in (self.noise_panel, self.tolerance_panel) else \
-            "small" if page is self.ac_panel else "full"
+        si_page = page in (self.si_channel, self.si_waves)
+        self.mesher_box.setVisible(not si_page)
+        self.si_mesher_note.setVisible(si_page)
+        self.guide_row.setVisible(self.guide_on and not si_page)     # its four steps are a power net's
+        size = self._map_sizes.get(id(page), "full")
         # Before a board, the guided start takes the map's place (there is nothing to map yet).
-        self.map_pane.setVisible(size != "none" and (self.board is not None or self.guide_row.isHidden()))
+        self.map_pane.setVisible(size != "none" and (self.board is not None or not self.guide_on))
         self.problems.header.setVisible(page in (self.problems, self.losses, self.compare))
         if size != "none" and (size != self._map_size or self._map_reshare):
             self._map_reshare = False
@@ -556,6 +601,35 @@ class MainWindow(QMainWindow):
             share = MAP_SHARE[size]
             self.centre_split.setSizes([int(total * share), total - int(total * share)])
         self._map_size = size
+
+    # ------------------------------------------------------------------ signal integrity
+    def extract_lines(self):
+        """Extract lines (toolbar, SI setup's foot): the Channel page, then its run."""
+        self.results_tabs.setCurrentWidget(self.si_channel)
+        if self._si_board():
+            self.si_channel.extract()
+
+    def solve_si(self):
+        """Solve SI (toolbar, SI setup's foot): the Waveforms page, then its run."""
+        self.results_tabs.setCurrentWidget(self.si_waves)
+        if self._si_board():
+            self.si_waves.solve()
+
+    def _si_board(self) -> bool:
+        """A board is open; else the status bar says to open one (as the other verbs do)."""
+        if self.board is None:
+            self.statusBar().showMessage("Open a board (.kicad_pcb) or a project with SI channels first")
+        return self.board is not None
+
+    def _si_channel_shown(self, name: str):
+        self.si_channel.show_channel(name)
+        self.si_waves.show_channel(name)
+
+    def _si_busy(self, busy: bool):
+        """One SI run at a time: its verbs wait while one runs."""
+        for widget in (self.si_extract_button, self.si_solve_button, self.toolbar_actions["extract_lines"],
+                       self.toolbar_actions["solve_si"]):
+            widget.setEnabled(not busy)
 
     def map_size(self) -> str:
         """How the shown page has the map: "full", "small" or "none"."""
@@ -594,6 +668,11 @@ class MainWindow(QMainWindow):
         out["noise_stale"] = bool(noise) and noise_project_key(self.noise_panel.merged_project) != noise[1]
         tol = self.tolerance_panel.result
         out["tolerance"] = (tol.verdict if tol.verdict in RANK else "not_judged") if tol is not None else None
+        # every channel of the project (as the command line's verdict), not only the one shown; super
+        # quick: "not judged" at most
+        si = self.si.overall([c.name for c in self.project.si.channels])
+        for key, page in (("si_channel", "channel"), ("si_waves", "waveforms")):
+            out[key], out[f"{key}_stale"] = si[page]
         return out
 
     def refresh_badges(self):
@@ -631,13 +710,26 @@ class MainWindow(QMainWindow):
         stale = group is not None and all(v[f"{k}_stale"] for k, w in solved.items() if w == group)
         nav.set_group_badge("AC", badge(group, stale=stale))       # the worst page's mark
         nav.set_badge(self.tolerance_panel, badge(v["tolerance"]))
+        nav.set_badge(self.si_channel, badge(v["si_channel"], stale=v["si_channel_stale"]))
+        nav.set_badge(self.si_waves, badge(v["si_waves"], stale=v["si_waves_stale"]))
+        solved = {k: v[k] for k in ("si_channel", "si_waves") if v[k] is not None}
+        group = worst(solved.values())
+        stale = group is not None and all(v[f"{k}_stale"] for k, w in solved.items() if w == group)
+        nav.set_group_badge(SI_GROUP, badge(group, stale=stale))
+        names = [c.name for c in self.project.si.channels]
+        self.si_channel.set_channels_line(self.si.channels_line(names, "channel"))
+        self.si_waves.set_channels_line(self.si.channels_line(names, "waveforms"))
         self.nets.set_badges(self.net_badges())
         nav.viewport().update()
         self.update_guide()
 
+    def _guide_ended(self):
+        self.guide_on = False
+        self.guide_row.hide()
+
     def update_guide(self):
         """Tick the guided start's steps; the first solve ends it for good."""
-        if self.guide_row.isHidden():
+        if not self.guide_on:
             return
         rail = self.merged.project.rail(self.net) if self.net else None
         solved = bool(self.results) or self.tree is not None or bool(self.ac_panel.results) \
@@ -649,7 +741,7 @@ class MainWindow(QMainWindow):
         self.guide.set_progress(ticks)
         if solved:
             guide_set_done()
-            self.guide_row.hide()
+            self._guide_ended()
         self._map_reshare = True                             # the card changed height: share again
         QTimer.singleShot(0, lambda: self._page_shown(self.pages.currentIndex()))   # after the layout
 
@@ -740,6 +832,18 @@ class MainWindow(QMainWindow):
         acts["solve_impedance"] = self.ac_panel.add_solve_action(tb)   # Ctrl+I, the Impedance page's
         acts["solve_noise"] = self.noise_panel.add_solve_action(tb)    # Ctrl+Shift+N, Ripple & noise
         self.addActions([acts["solve_impedance"], acts["solve_noise"]])  # listed in Keyboard shortcuts
+        for key, text, slot, tip in (
+                ("extract_lines", "Extract lines", self.extract_lines,
+                 "Extract the SI channels' lines: Z0 and delay per section (the Channel page)"),
+                ("solve_si", "Solve SI", self.solve_si,
+                 "Solve the SI channels: waveforms, measurements and verdicts (the Waveforms page)")):
+            act = QAction(text, self)                                     # the SI pages' verbs
+            act.setShortcut(QKeySequence(SI_KEYS[key]))
+            act.setToolTip(tip)
+            act.triggered.connect(slot)
+            tb.addAction(act)
+            self.addAction(act)
+            acts[key] = act
         tb.addSeparator()
         tb.addAction(acts["pin"])
         self._menu_button(tb, "Export", [acts["export_maps"], acts["export_report"]])
@@ -878,7 +982,14 @@ class MainWindow(QMainWindow):
         """Before the project is dropped (closing, opening another board or project): offer
         to save unsaved edits. True to go on; False to stay, on Cancel or when the save did
         not happen (its dialog was cancelled or it failed)."""
-        if not (self.dirty and (self.project.rails or self.project.path or self.project.marked_rails)):
+        draft = self.si_panel.draft()                    # a new SI channel, not added: its ticks would go
+        if draft is not None and QMessageBox.question(
+                self, "New channel not added", f"The new channel {draft.name} is not in the project (Add to "
+                f"project keeps it). Discard it before {before}?", QMessageBox.Discard | QMessageBox.Cancel,
+                QMessageBox.Cancel) != QMessageBox.Discard:
+            return False
+        p = self.project
+        if not (self.dirty and (p.rails or p.path or p.marked_rails or p.si.channels)):
             return True
         answer = QMessageBox.question(self, "Unsaved changes", f"Save the project before {before}?",
                                       QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
@@ -896,6 +1007,10 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Reading {Path(path).name}…")
         self.repaint()
         try:
+            mtime_ns = Path(path).resolve().stat().st_mtime_ns   # before the read, to see a change
+        except OSError:
+            mtime_ns = None
+        try:
             board = Board.open(path)
         except EngineError as e:
             QMessageBox.critical(self, "Cannot open board", str(e))
@@ -904,6 +1019,7 @@ class MainWindow(QMainWindow):
         if project is None or misspelt is not None:
             self.misspelt = list(misspelt or [])
         self.project = project or Project(board=str(Path(path).resolve()))
+        self.si.board_changed(board, mtime_ns=mtime_ns)    # adopted; a run in flight dropped, results stale
         self._read_board_fields(board)
         self._remerge()
         self._show_fields_error()
@@ -941,6 +1057,7 @@ class MainWindow(QMainWindow):
         self.problems.clear()
         self.ac_panel.board_changed()
         self.tolerance_panel.board_changed()
+        self.si_panel.board_changed()
         self.dirty = project is None
         self._update_title()
         warn = f" — {len(board.warnings)} import warning(s), see Problems notes" if board.warnings else ""
@@ -1539,6 +1656,7 @@ class MainWindow(QMainWindow):
         self._remerge()                           # the merged project holds a copy of them
         self.dirty = True
         self._update_title()
+        self.si.setup_changed()                   # the copper temperature: the SI results' stale marks
         self._revision += 1
         self._drop_tree("Solve settings changed: solve the power tree again (Ctrl+T)")
         if self.results:                                           # every result used the old settings
@@ -2248,5 +2366,10 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Finishing the report before closing…")
             self.report_worker.wait()
         self.ac_panel.close_workers()
+        if self.si.running():
+            # the service checks Cancel between steps, not inside a cut solve or a transient step
+            self.statusBar().showMessage("Finishing the SI run before closing…")
+            self.statusBar().repaint()
+        self.si.close()                                  # its run stopped, its results folder removed
         self.view.close()
         super().closeEvent(event)

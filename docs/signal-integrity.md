@@ -4,18 +4,21 @@ Coppernicus 0.6 adds signal integrity (SI) for single lines on a KiCad board: fr
 finds the channel (the nets through series parts to the receivers), extracts the line impedance and
 delay of every section from the real copper and stackup, simulates the transient with simplified or
 IBIS models, measures each receiver's waveform and judges it only against manufacturer data or your
-own limits. It runs from the command line (`coppernicus si ...`) and from the MCP server; it writes
-JSON, CSV, PNG and an offline HTML page.
+own limits. It runs from the command line (`coppernicus si ...`), from the MCP server and, from
+0.6.x, in the desktop app ([In the app](#in-the-app)); it writes JSON, CSV, PNG and an offline
+HTML page.
 
-- **No GUI yet.** The desktop app gets its SI pages in the 0.6.x release that follows 0.6.0
-  (decision D16 of the [design](superpowers/specs/2026-12-02-signal-integrity-design.md)).
-- **No SI in CI.** `coppernicus.ci` and the GitHub Action have no SI input in 0.6.0 (D17): SI
-  runs locally. SI there is planned for 0.6.x, with the app's SI pages. The project's own test
-  workflow still checks the SI engine.
+- **The app has SI pages from 0.6.x** (decision D16 of the
+  [design](superpowers/specs/2026-12-02-signal-integrity-design.md)): [In the app](#in-the-app).
+- **SI runs locally only.** `coppernicus.ci` and the GitHub Action have no SI input, and none is
+  planned: a channel that uses an IBIS file needs the file, and a CI runner does not have your
+  vendor files (they are often confidential). Run SI in the app, from the command line or from an
+  agent. The project's own test workflow still checks the SI engine.
 - **Crosstalk** (coupled lines, differential pairs, aggressor search) is 0.7.0.
 
 Contents: [what 0.6.0 does and does not](#what-060-does-and-does-not) ·
-[try it](#try-it-on-the-examples) · [workflow](#workflow) · [commands](#commands) ·
+[try it](#try-it-on-the-examples) · [workflow](#workflow) · [in the app](#in-the-app) ·
+[commands](#commands) ·
 [project keys](#project-keys) · [verdicts](#measurements-and-verdicts-d8) · [accuracy](#accuracy) ·
 [IBIS library](#the-ibis-library-and-privacy) · [SPICE export](#the-spice-export) ·
 [HTML report](#the-html-report) · [known limits](#known-limits-of-06) ·
@@ -33,8 +36,9 @@ Contents: [what 0.6.0 does and does not](#what-060-does-and-does-not) ·
   solder mask included). Pads, vias, via stubs, branches and slots get closed-form models.
   Adjacent sections that differ only in copper too far away to matter, or whose Z0 and delay agree
   within a tolerance, are extracted once, each with its bound added to the estimate. An opt-in
-  quick level solves on two coarse meshes only, with a pessimistic estimate per section, and an
-  opt-in super quick level, coarser still, gives indicative values with no verdict.
+  quick level solves on two coarse meshes only, with a pessimistic estimate per section, an
+  opt-in super quick level, coarser still, gives indicative values with no verdict, and an opt-in
+  accuracy target (5 %, 0.6.1) cuts the line into rise-time cells, each with a stated error.
 - Estimates the effect of every material value the board does not give (a cited default): the
   extraction is repeated at both ends of its typical range (D6).
 - Solves the transient with a simplified driver and receiver, or IBIS models (I-V and V-T tables,
@@ -124,6 +128,64 @@ An AI agent does the same through the MCP tools (`si_propose_channel`, `write_pr
 `si_extract`, `si_solve`, `si_sweep`, `si_export_spice`, `si_ibis_*`); see [Agents](agents.md#signal-integrity)
 and the [SI skill](../skills/analyzing-si-with-coppernicus/SKILL.md).
 
+## In the app
+
+The app's **Signal integrity** group has two result pages, **Channel** and **Waveforms**, and an
+**SI setup** panel on the right. Open a board (or a project), choose the Signal integrity page, and
+work from the top of the setup down. Everything the app does is the command line's code: the
+numbers are the same (see [The same numbers](#the-same-numbers)).
+
+1. **Propose.** In the setup's **Channel** tab choose **New channel** after picking a signal net in
+   the Nets list, then its driver pin from the list of the net's pins (the proposal marks its driver
+   candidates; picking another pin proposes again from it). On the Channel page's small board map the
+   driver pad can be clicked instead. The proposal is a checklist: each series and shunt part with
+   the value read from its KiCad Value, each reference net per layer, the driver and the receivers,
+   and the issues, the blocking ones first.
+2. **Tick each item.** Nothing starts confirmed. Tick **confirmed** on each thing you checked
+   against the design; editing a value clears its tick. **Add to project** writes the entry with
+   `confirmed: true` only on what you ticked, as [step 2 of the workflow](#workflow) does by hand.
+3. **Models.** In the **Models** tab give the driver and each receiver a simplified model or an IBIS
+   model: the file from your [IBIS library](#the-ibis-library-and-privacy), its component and its
+   buffer (the driver's corners too), and each receiver's thresholds (from the IBIS model, a JESD8
+   preset, or your own Vinl and Vinh). **IBIS library…** opens the library window to import,
+   list and inspect files; a model whose file is not in the library says so and offers **Import**.
+   Nothing is prefilled. The **Stimulus**, **Limits** and **Sweep** tabs set the project's `stimulus`,
+   `limits` and `sweeps`; a limit left empty is not judged.
+4. **Level.** The **Level** box above the buttons chooses the extraction level for the next runs:
+   *Super quick (indicative, no verdict)*, *Quick* or *Full*. The first time the app opens it is
+   **Quick**; after that it keeps your last choice. A super quick result is never PASS or FAIL.
+5. **Extract lines** (Ctrl+Shift+X) shows the **Channel** page: the Z0 profile along each route
+   with your Z0 limits, a table of the sections (Z0 with its estimated error, delay, flags), the
+   cross-section of the cut a selected section was solved with, the discontinuities and material
+   ranges, the assumptions, and a small board map with the channel drawn on the copper (the selected
+   section in another colour). Its badge and cards are the extraction's verdict.
+6. **Solve SI** (Ctrl+Shift+I) shows the **Waveforms** page: the waveforms per probe with the
+   corners overlaid (point at a curve and a readout gives the nearest sample's time and voltage),
+   the measurements, every verdict with its source, the items **not judged** with the reason and
+   what would judge them, and the notes. **Run sweep** runs the sweep kinds the channel defines
+   and shows each kind's overlay and comparison.
+7. **The estimate and Cancel.** Before a run the page shows its estimate (the cuts to solve, the
+   transient's grid steps and memory), as the command line prints it. A run too large for this
+   machine asks "Solve anyway?" (No by default). **Cancel** stops the run at its next check and the
+   page keeps the result it showed, saying the run was cancelled.
+8. **Stale results.** Editing anything the result depends on (a value, the stimulus, the level)
+   marks the result stale: its badge is outlined dashed until you run again.
+9. **Export…** on each page copies that run's files (the JSON, the CSV, the PNGs, and the HTML
+   report with its interactive plots) to a folder. The ngspice export is not in the app: use
+   `si export --spice` or the MCP tool.
+
+The **Crosstalk** page comes with 0.7.0. SI is not in the GitHub Action (see above).
+
+### The same numbers
+
+The app and the command line give the same documents. The test `tests/test_app_si_numbers.py` runs
+`si extract --json` and `si solve --json` as subprocesses and the app's controller in an offscreen
+window on the same project files (si-relaxed, si-tight, si-line, and si-ibis with the synthetic file
+imported into a temporary library), at the super quick and quick levels (and full on si-line), and
+requires the two documents to be equal once file paths, timings and cache counters are taken out.
+`tools/gui_check.py --only si` runs the whole flow offscreen (extract, solve, FAIL badges, a missing
+IBIS file, Cancel, stale marks, super quick) in about 15 s.
+
 ## Commands
 
 | Command | What it does | Exit codes |
@@ -199,6 +261,16 @@ reference near a limit. See [the quick level](#the-quick-level).
 `--super-quick` (the same commands; the MCP tools' `super_quick`; not with `--quick`): the super quick level, opt-in,
 for a first look at a large board in minutes. Indicative values only, no verdict: every item is not
 judged and the exit code is never 1. See [the super quick level](#the-super-quick-level).
+
+`--target 5` (`si extract`, `si solve`, `si sweep`, `si export`; the MCP tools' `target_pct`; the
+project's `si.options.target_pct`; not with `--quick` or `--super-quick`): the accuracy target, opt-in,
+for one line of a dense board with verdicts, faster than the quick level cold and seconds warm. The
+line is cut into cells of at most a
+tenth of the edge's rise time (a single piece may be longer), each with a stated error. See [the accuracy target](#the-accuracy-target).
+
+`--full` (the same commands; the MCP tools' `target_pct: 0`; not with another level): the full level,
+the reference, even when the project sets `si.options.target_pct`. Without a level flag such a project
+runs its target.
 
 ## Project keys
 
@@ -351,6 +423,7 @@ verified against ITU-T O.150 §5.1 and §5.3; PRBS7 has no O.150 clause and stay
 | `max_window_factor` | 4 | The coupling window's cap, as a multiple of the starting window, at least 1 ([below](#the-coupling-window-and-its-cap)). |
 | `merge_tolerance_pct` | 0.1 | The section merge's tolerance on Z0 and on the delay per unit length, at least 0 (1/5 of the 0.5 % target; [below](#the-relevance-distance-and-the-section-merge)). A tolerance at or below the d_rel threshold plus the 2h noise allowance merges nothing; above 0.5 a warning. |
 | `quick_error_pct` | 5 | The quick level's own target, above 0 and at most 10 (half the usual ±10 % controlled-impedance fabrication tolerance); used only by `--quick` runs, a judgement only ([below](#the-quick-level)). |
+| `target_pct` | none | The accuracy target, 5 only (0.6.1): every run that asks no level runs at it ([below](#the-accuracy-target)). A run asking `--quick`, `--super-quick` or `--full` (MCP `target_pct: 0`) runs that level. |
 | `copper_temp_c` | the project's `settings.copper_temp_c` | The copper temperature for its resistivity. |
 | `timestep_factor` | 1 | Multiplies the start step; at most 1 (you can only tighten it). |
 
@@ -429,6 +502,12 @@ reliable is shown as "no reliable estimate", never as a bare number. A non-unifo
 while its Z0 or delay varies by more than half the target along it.
 
 The `si extract` text gives, per channel, the share of the channel's length within the target.
+
+A cut the mesher cannot mesh fails alone, not the channel. That includes a panic inside the rust
+mesher (never seen so far): the cut gets no extraction, its segment says "not extracted: the rust
+mesher stopped with an internal error (panic): ...", its section has no Z0 and is not judged (exit 3
+when the channel has Z0 limits), and the failed cut is not cached, so the next run solves it again.
+`si solve` does not solve a channel with such a segment: it reports "not extracted" for it.
 
 ### The line-scoped estimate
 
@@ -630,6 +709,104 @@ section's estimate covered the full level's value: no miss on the 142 super quic
 level and 114 s for the quick level (one worker); the dense board alone, 13 s against 31 s and
 264 s.
 
+### The accuracy target
+
+`--target 5` (or `si.options.target_pct: 5`) is opt-in and cannot be combined with `--quick` or
+`--super-quick` (owner decisions 2026-12-16, 0.6.1). It is for judging one line of a dense board
+faster than the quick level. 5 is the only target for now: the 2 and 1 % targets need a finer profile and full-accuracy
+representatives, which are not built. `quick_error_pct`, `merge_tolerance_pct` and
+`max_window_factor` stay expert overrides of the other levels.
+
+**The edge.** The cells follow the channel's edge t_r (0-100 %): the shortest of the driver's IBIS
+[Ramp] over its corners, a simple driver's `edge_10_90_s` / 0.8, and the stimulus' ramp, as `si solve`
+takes it. A channel with no edge time (a driver without a model, an edge that cannot be read) is never
+given a default one: it runs the quick level instead, its sections judged against 5 %, and its
+document says so (a warning, an assumption and `target.fallback`).
+
+**The cells.** Each piece of the line (the walk's sections, split while they vary along their length)
+gets an 8h profile: the 8h solves of its start, middle and end cuts, averaged per length (Simpson on
+L and C) where the piece is not uniform, and split while it varies by more than 1 % (up to the
+pieces' minimum length). Neighbouring pieces on the same layer, width, window and references are
+joined into a cell until the cell's delay would pass t_r / 10, or earlier when its averaging bound
+would pass β = 0.125 % of the swing (an eighth of the 1 % waveform budget). The bound of a cell of
+delay τ whose pieces' Z0 vary by ln(z_i / Z̄) is ε·τ/t_r, with ε·τ = Σ |ln(z_i / Z̄)| τ_i. A cell
+never splits a piece, so a long uniform piece is one cell however long.
+
+**The cell's value.** A cell of up to 3 pieces solves each piece's middle cut at the quick level
+(4h and 2h) and calibrates each piece's 8h profile by its own quick/8h ratio; a longer cell solves
+the middle cuts of its lowest, median and highest 8h Z0 pieces and calibrates the whole profile by
+their mean ratio. The cell's Z0 and delay are its pieces' L and C summed, so the transient sees one
+line per cell. A representative without a reliable estimate (a neighbour with no reference in its
+cut) or that could not be solved is a cell of its own, not judged whatever its length (owner ruling
+2026-12-17: a piece under the 0.1 mm short-stretch length too, so it holds the channel's Z0 verdict at
+not judged; one warning per leg counts these cells and their length), and the rest of its cell is
+split around it and takes representatives of its own. A cell of up to 3 pieces with nothing held at 0 V in
+its cuts takes the calibration of its situation (the same layer, width, window and references): the
+mean ratio of every reliable representative solved there (at least 3), with that situation's ratio
+spread, its largest representative estimate and the 8h noise in its stated error; with fewer than 3
+in its situation its pieces are solved, and the cell is split around a piece without a reliable
+estimate as above. A cell calibrated by its situation solves nothing at its own cuts: its cut, its Kb
+and its loss estimate are another place's, that situation's representative nearest in Z0, so a
+neighbour inside its own window is not in its Kb (`cell.calibration` names the place).
+
+**The stated error** of each cell's Z0 and delay is the sum of: its representatives' own quick
+estimate (the largest of them), the spread of their calibration ratios (longer cells and cells
+calibrated by their situation), the 8h noise (1 %, the same cells), the pieces' length-weighted
+variation, and the relevance bound (d_rel at 0.1 %). It is in each section's `estimate_pct` and
+`cell.error_parts` (`cell.calibration` says how the cell was calibrated), and the text names each part. A cell
+is within the target when its stated error is at most 5 %.
+
+**Z0 limits.** A Z0 limit judges each cell's average ± its stated error, as any section's band. The
+cell's pieces' lowest and highest 8h Z0 (with their place) are shown in its error text and in
+`cell.extremes_not_judged`, never judged: a short excursion inside a cell is averaged by an edge of
+that rise time.
+
+**The waveform term.** Averaging a cell changes the waveform by at most about the cell's ε·τ/t_r.
+Each cell's term adds its pieces' own (variation/2)·τ_i/t_r: the same bound inside a piece the profile
+takes as one value (`cell.piece_variation_term_pct_of_swing`). That part follows from the bound and is
+not measured: the synthetic coverage below compares the pieces' profile with the cells', and no
+synthetic piece is both long and non-uniform. The channel's waveform term 2·B, with B the sum of the
+two largest cell terms, is in `target.waveform_bound_pct_of_swing`; `si solve` accepts its time step against the waveform budget
+less this term (at least half the budget) and gives both in each corner's accuracy
+(`segmentation_err_pct_of_swing`, `waveform_budget_pct_of_swing`, `within_budget`).
+
+**The window** grows at the cell's own cuts, decided for each run of its pieces from one section, so a
+piece grows only where its own section's cuts need it, as the full level grows each section: spec A9's
+reasons (copper cut by the window's edge within d_rel) at every piece's cuts and the side-wall test at
+the run's representative cuts at w and 2w, up to `max_window_factor`; probes only where d_rel is
+unknown or the window is narrower than the layer's default. A cell whose runs settle at different
+windows is split there, and a piece whose 8h profile fails at its grown window is a cell of its own
+(not judged when it is not uniform). The line is walked once, at the default window; no far hold. The full, quick and
+super quick levels keep their whole-path walks at 2 × and 4 × (their results are unchanged).
+
+**Cache.** The profile's solves are the `8h` kind and the representatives' the `quick` kind, shared
+with the other levels; the target is in no cache key and changing it solves nothing again.
+
+Every document gives the mode and the rule (`extraction_mode`: `mode` `target`, `target_pct`,
+`cell_rule`, `text`), each channel its `target` entry (`t_r_s`, `t_r_source`, `cells_count`,
+`pieces_count`, `waveform_bound_pct_of_swing`, `fallback`), and each section its `cell` (pieces,
+delay over t_r, the profile, the calibration ratios, the error parts, the representatives).
+
+On the synthetic evidence (the 23 boards of the quick level and 5 boards whose window grows at the
+other levels, each at t_r = 0.3, 1 and 3 ns, compared with the full level's sections over each cell),
+no cell's stated error fell below its measured error: 259 cells, measured at most 2.8 %, stated over
+measured 5.5 (median) and 1.5 (smallest); 204 of them within 5 %, the others above it by the sum of
+their parts. 19 of the cells had grown their window, each to the full level's window there. 13 cells
+were calibrated by their situation, each stated at least 12 times its measured error: few, so this
+calibration has less synthetic evidence behind it than the others. The waveform term covered the
+difference between the pieces' profile and the cells' on all 66 multi-cell cases (lossless lines, a
+trapezoid edge through 20 and 50 Ω into an open end): at most 0.13 % of the swing, 2·B at least 2.2
+times that. The 23 boards took 96 s cold at t_r = 1 ns (one worker, every
+cache empty; measured on another day than the other levels' figures above), the dense board alone 14 s.
+
+`si solve` at every level extracts each leg once (the build reuses the service's extractions), and
+the loss estimate's full-accuracy cuts are the sections' own, solved through the cache and the
+worker pool: its numbers are the same as before. A cell's loss is estimated on its own cut with its
+own extraction, as a quick section's: nothing is solved for it and the skin effect is not in it, so
+the conductor loss above DC is not estimated there and the unmodelled-loss warning is always given at
+the target (a warning in the result says so). This is accepted for 0.6.1; a per-cell skin estimate is
+planned for 0.6.2.
+
 ### The coupling window and its cap
 
 Each section starts at its layer's default window (30 × the nearest dielectric height, or
@@ -781,8 +958,12 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
 - **The skin estimate's box check is noisy near its threshold.** Whether the conductor estimate's
   box changes "decay" is judged against a ratio of 0.5, and the box changes are of the size of the
   mesh noise. On cuts whose ratio sits near 0.5, a small mesh change can flip the estimate between
-  reliable and not reliable. The direction is not known, but an unreliable estimate always warns.
-  A fix is planned for 0.6.x.
+  reliable and not reliable. Measured on synthetic cuts (`tools/bench/si_skin_box_noise.py`): the
+  mesh's orientation (the same cut mirrored) moves the box changes by up to about 0.2 %, mostly in
+  the enlarged-box solves; the size field alone moves them by about 0.02 %. The direction of a flip
+  is not known, but an unreliable estimate always warns. Allowing for 0.2 % in the rule would make
+  the plain microstrip's estimate unreliable, so the fix needs less noise in the extractor's box
+  solves. It is planned after 0.6.x.
 - **The central skin value is biased low on noisy cuts.** The order-free extrapolation multiplies
   the difference between the two finest levels by 1/(2^(1/3) − 1) ≈ 3.85 at a rectangle's corner
   order, noise included, so on a noisy cut the central conductor loss can sit a few percent below
@@ -799,6 +980,15 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   beyond the final window.
 - **The super quick level gives no verdict.** Its windows are fixed and its material ranges are not
   estimated: use it only for a first look ([above](#the-super-quick-level)).
+- **The accuracy target needs an edge.** Without one the channel runs the quick level and says so.
+  A cell's Z0 is its average: a short excursion inside it is shown, not judged
+  ([above](#the-accuracy-target)). Only 5 % is built. A piece whose representative has no reliable
+  estimate (a neighbour without a reference in its cut) is not judged, whatever its length, so a line
+  with such pieces has a Z0 verdict of not judged; the rest of its cell is split around it and solved
+  again, which adds representatives to the cold run. At the target the unmodelled-loss warning is
+  always given (no skin effect in a cell's loss estimate; planned for 0.6.2).
+  Few cells calibrated by their situation occur on the synthetic boards (13): that calibration has
+  less evidence behind it than the others.
 - **Closed-form discontinuities have validity ranges.** A pad whose radius is under 3 × its
   height above the reference, for example, is outside the range of its capacitance formula: the
   result carries a warning with the formula's known error at that ratio.
@@ -807,9 +997,6 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   ([the cross-check](#independent-cross-checks)).
 - **The IBIS package is the diagonal** of a [Define Package Model] matrix (warning), and an IBIS
   file's default [Package] may describe another package than your part's (warning naming the pins).
-- **A panic inside the rust mesher stops the whole channel.** It has never been seen; if it
-  happened, the channel's extraction would end with an error instead of only the cut being meshed
-  failing. A fix is planned for 0.6.x.
 - **Real boards can be slow to extract.** Dense copper multiplies the cross-sections and the
   conductors in each; the estimate printed before the extraction is a measured figure, not a
   bound.
@@ -820,6 +1007,11 @@ level about 26 minutes (under 7 GiB), and the full level more than 1 h 50 min an
 third of the way through its cut extractions (expect a few hours there; up to about 10 GiB). A warm
 cache makes a second run much shorter. Start with `--super-quick` for a first look, use `--quick`
 to judge, and the full level near a limit.
+
+With `--target 5` (0.6.1), a ~9 cm line on a dense board: about 21 min cold (2 workers, about 12 GiB),
+35 s warm, `si solve` with an IBIS driver about 35 s warm; about 90 % of its length was within the
+target (the quick level: about 84 %). About 8 mm of it (pieces without a reliable estimate, most of
+them under 0.1 mm) was not judged, so its Z0 verdict was not judged.
 
 ## Validation
 
@@ -861,7 +1053,7 @@ within its row's own limit (`tools/si_validation_table.py --check`).
 
 <!-- BEGIN si-validation-table (generated by tools/si_validation_table.py: do not edit by hand) -->
 
-424 rows: 388 pass, 16 fail, 14 deviation recorded, 2 UNVERIFIED, 2 gated elsewhere, 2 no feasible cross-check in 0.6.
+431 rows: 395 pass, 16 fail, 14 deviation recorded, 2 UNVERIFIED, 2 gated elsewhere, 2 no feasible cross-check in 0.6.
 
 | Id | Reference | Result | Acceptance | Class | Source | Status |
 |---|---|---|---|---|---|---|
@@ -1190,7 +1382,14 @@ within its row's own limit (`tools/si_validation_table.py --check`).
 | 2.6-known-delay microstrip | E4 M2 known answer: 50 % pad-to-pad delay T + (f_r - f_d) t_r (`test_si_service.py`) | 4.31e-12 s | ≤ 6.22e-12 s: the 2.5 crossing bounds + the timestep error over the slopes + the pads' C time constants | analytic | gate test | pass |
 | 2.6-timestep-reported every corner of the closed-form channel | E4 M2: every corner reports its h vs h/2 error (`test_si_service.py`) | holds | exact (present, finite, consistent) | analytic | gate test | pass |
 | 2.6-report every verdict with its source, the accuracy line | the HTML report's structure (`test_si_report.py`) | holds | exact | analytic | gate test | pass |
-| 2.6-report one offline page, only its own PNGs | the HTML report's structure (`test_si_report.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-report one offline page, no external reference | the HTML report's structure (`test_si_report.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots decimation within the bound keeps every turn over 1 % of the swing | the interactive plots embed the document's own data (waveforms, thresholds, driver levels, Z0 sections, sweep runs), decimated within the stated bound (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots embedded Z0 sections equal the document's | the interactive plots embed the document's own data (waveforms, thresholds, driver levels, Z0 sections, sweep runs), decimated within the stated bound (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots embedded waveform samples equal the CSV | the interactive plots embed the document's own data (waveforms, thresholds, driver levels, Z0 sections, sweep runs), decimated within the stated bound (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots no external reference, no image | the interactive plots embed the document's own data (waveforms, thresholds, driver levels, Z0 sections, sweep runs), decimated within the stated bound (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots sweep overlay: nominal and each run, from the shared CSV | the interactive plots embed the document's own data (waveforms, thresholds, driver levels, Z0 sections, sweep runs), decimated within the stated bound (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots thresholds and levels equal the document's | the interactive plots embed the document's own data (waveforms, thresholds, driver levels, Z0 sections, sweep runs), decimated within the stated bound (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
+| 2.6-plots-browser headless Chromium: no console error, hover readout, zoom, theme | a headless Chromium draws the plots: no console error, the hover readout, zoom and reset, the theme (`test_si_plots.py`) | holds | exact | analytic | gate test | pass |
 | 2.7-ngspice si-line LINE | ngspice on the exported example channel, max step the native h (`test_si_export.py`) | 0.00171 of the swing | ≤ 0.01 of the swing: 1 % of the swing at every native sample (0.5 precedent) | spec criterion | gate test | pass |
 | 2.7-ngspice si-relaxed CLK | ngspice on the exported example channel, max step the native h (`test_si_export.py`) | 0.00307 of the swing | ≤ 0.01 of the swing: 1 % of the swing at every native sample (0.5 precedent) | spec criterion | gate test | pass |
 | 2.7-safety the example channels | the 0.5 exporter-safety check on builder output (`test_si_export.py`) | holds | exact (no .control, shell, .include, absolute path) | analytic | gate test | pass |

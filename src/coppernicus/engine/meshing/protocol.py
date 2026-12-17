@@ -60,6 +60,19 @@ STATUS_GRADED_CAP = "graded_cap"    # the graded pass reached its cap: the unifo
 STATUSES = (STATUS_OK, STATUS_CAP, STATUS_NO_DOMAIN, STATUS_GRADED_CAP)
 
 
+class MesherPanic(RuntimeError):
+    """The rust mesher panicked (pyo3's ``PanicException``, a ``BaseException``), converted at the
+    boundary so that only the cut being meshed fails; a ``RuntimeError`` crosses a process pool."""
+
+    def __init__(self, text: str = ""):
+        self.text = str(text)
+        super().__init__(f"the rust mesher stopped with an internal error (panic): {self.text}; "
+                         "the cut is not meshed")
+
+    def __reduce__(self):
+        return (MesherPanic, (self.text,))
+
+
 class Triangulation(NamedTuple):
     pts: np.ndarray                 # (N, 2) float64
     tris: np.ndarray                # (M, 3) int64

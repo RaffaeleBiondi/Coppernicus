@@ -208,8 +208,39 @@ with its run, corner and edge), the extraction's mode and target, the estimate (
 worst case), the runs not run and why, a table comparing the runs, one overlay plot per kind swept,
 each run's own results, and how the accepted time step was reused across the runs (rule D).
 
-The plots are embedded in the file, which holds everything as the other pages do. The desktop
-app has no SI pages before 0.6.x, and the MCP SI tools write the PNG and CSV files but no page.
+The plots are drawn by the page itself, from the document's own numbers held in the file (no library, no
+network), in the page's light or dark theme:
+
+- **Waveforms** (one panel per probe, the corners of a solve or the runs of a sweep overlaid; a sweep
+  overlay holds the nominal and each run of the kind): point at a curve and the page names the curve
+  (probe, corner or run), the time and the voltage of the sample nearest to the pointer, under the plot and
+  in a label beside it. The receiver's thresholds (VIL, VIH) are drawn dashed and the driver's levels dotted,
+  as the document gives them; each line is named with the corners it holds for when they differ (an IBIS
+  driver's levels are per corner). A sweep overlay draws the nominal run's thresholds and levels. A click on a
+  curve's name in the legend hides or shows it.
+- **Z0 profile** (one panel per route): point at it and the page gives the position, Z0 with its
+  estimate (the band the estimate spans) and the section (layer, width, extent, net), its accuracy class
+  and verdict, and the discontinuity it lies over. Sections not within the extraction target are dashed; the
+  Z0 limits, when set, are drawn dashed red.
+- **Zoom** on both axes: drag a box, or hold Ctrl or Cmd and use the wheel to zoom about the pointer (a plain
+  wheel scrolls the page). The **Reset zoom** button or a double click goes back.
+
+The waveform samples are those of the waveform CSV the solve wrote next to the document (the page reads
+the file the document names; when it is not found the page says so instead of drawing). A curve of more than
+4000 samples is **decimated** to at most 4000: it keeps its first and last sample, every peak and dip that the
+curve leaves by more than 1 % of the probe's swing (lowest to highest) before it turns back (a ringback dip
+included), and, in each stretch of equal length, the lowest and the highest sample of every probe. When the
+peaks and dips alone would take more than half of the 4000, the share is raised (2, 5, 10, 20 or 50 %), and the
+page says which share was used; a curve that turns more often than that keeps only each stretch's lowest and
+highest sample, and the page says that a peak and a dip inside one stretch may merge. The page states how many
+curves were cut and from how many samples; the tables and the CSV hold every value. A figure that cannot be
+drawn says so in its place; the other figures are still drawn. In a sweep, a run that reused the
+nominal's extraction shows no Z0 profile of its own (it is the nominal's).
+
+The plots need JavaScript; without it the tables hold the numbers. They are checked in a headless Chromium
+(no console error, the hover readout, zoom and reset). The desktop app's SI pages (0.6.x) show the same
+waveforms with the same hover readout and their Export… writes this page; the MCP SI tools write the
+PNG and CSV files but no page.
 
 ## Documentation
 

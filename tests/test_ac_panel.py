@@ -1005,3 +1005,21 @@ def test_the_kicad_fields_models_are_shown_read_only_and_never_saved(tmp_path):
         assert [caps.item(r, 0).text() for r in range(caps.rowCount())] == ["bulk", ""]
         assert panel.cap_note.isHidden()
     ''')
+
+
+def test_side_by_side_cap_field_takes_gb_and_empty_is_kipis_rule():
+    run_in_window('''
+        from coppernicus.project import Project
+        panel = window.ac_panel
+        w = panel.opt["max_side_by_side_gb"]
+        assert w.text() == "" and window.project.ac.max_side_by_side_gb is None
+        w.setText("1.5 GB")
+        w.editingFinished.emit()
+        assert window.project.ac.max_side_by_side_gb == 1.5 and w.text() == "1.5 GB"
+        w.setText("0")
+        w.editingFinished.emit()
+        assert window.project.ac.max_side_by_side_gb == 0.0
+        w.setText("")
+        w.editingFinished.emit()
+        assert window.project.ac.max_side_by_side_gb is None
+    ''')

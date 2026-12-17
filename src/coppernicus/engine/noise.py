@@ -70,8 +70,11 @@ from coppernicus.engine.ac import (
     _dielectric,
     _kipi_caps,
     _kipi_probe,
+    cap_assumptions,
+    cap_bytes_of,
     cost_estimate,
     peak_rss_bytes,
+    side_by_side_cap,
     superlu_order_note,
     sweep_settings,
 )
@@ -395,7 +398,8 @@ def solve_aggressor(board: Board, project: Project, name: str,
     peak0 = peak_rss_bytes()
     t0 = time.perf_counter()
     try:
-        res = solve_noise(board.snapshot, c.setup, name, reporter, dc_result=None)
+        with side_by_side_cap(cap_bytes_of(project.ac)):
+            res = solve_noise(board.snapshot, c.setup, name, reporter, dc_result=None)
     except Canceled as e:
         raise Cancelled("solve cancelled") from e
     except (NoiseError, ACError, SolveError, MeshError) as e:
@@ -839,6 +843,7 @@ def _assumptions(board: Board, project: Project, c: _Context, r: NoiseResult, ha
         out.append(f"Near field {r.emi.height_mm:g} mm over the top copper and a radiated estimate at "
                    f"{r.emi.distance_m:g} m from the loops' differential-mode currents on a bare board "
                    "(no cables, no enclosure): an indicator, never judged.")
+    out += cap_assumptions(project.ac)
     out.append(engine_settings(project.settings)[1][0])
     out += thickness_note(dict(project.settings.copper_thickness_mm or {}), board.file_thickness_mm)
     if project.settings.copper_temp_c != REF_TEMP_C:

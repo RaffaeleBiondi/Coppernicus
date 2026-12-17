@@ -5,13 +5,14 @@ project cannot be written (an example opened from inside the read-only disk imag
 Window checks run in a child process, offscreen (the pattern of tests/test_app_window.py)."""
 
 import os
-import subprocess
 import sys
 import textwrap
 
 import pytest
 
 pytest.importorskip("PySide6")
+
+from cli_run import run_py
 
 from coppernicus.app import main_window as mw  # noqa: E402
 
@@ -49,8 +50,8 @@ def items(window):
 
 def run_in_window(body: str, env=None) -> None:
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen", **(env or {}))
-    out = subprocess.run([sys.executable, "-c", PRELUDE + textwrap.dedent(body)], env=env,
-                         capture_output=True, text=True, timeout=180)
+    out = run_py(["-c", PRELUDE + textwrap.dedent(body)], env=env,
+                         timeout=180)
     assert out.returncode == 0, out.stdout + out.stderr
 
 def test_the_remove_mesher_item_is_offered_only_in_the_packaged_app(monkeypatch):

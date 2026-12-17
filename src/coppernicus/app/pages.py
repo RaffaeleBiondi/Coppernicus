@@ -1,8 +1,9 @@
 """The results pages of the main window and the navigator that chooses one (layout C).
 
 The pages are grouped as the analyses are: Rail (Problems, Loss by layer, Compare), Power tree
-(Tree, Temperature), AC (Impedance, Ripple & noise) and Tolerance. :class:`PageStack` shows one
-page at a time and keeps the calls of the QTabWidget it replaced (``addTab``-like
+(Tree, Temperature), AC (Impedance, Ripple & noise), Tolerance and Signal integrity (Channel,
+Waveforms: the SI pages, whose setup header says that SI meshes with the rust mesher).
+:class:`PageStack` shows one page at a time and keeps the calls of the QTabWidget it replaced (``addTab``-like
 :meth:`PageStack.add_page`, ``count``, ``tabText``, ``widget``, ``indexOf``, ``currentWidget``,
 ``setCurrentWidget``, ``setCurrentIndex``, ``removeTab``, the ``currentChanged`` signal), so code
 that asked the tabs for a page still works. :class:`Navigator` lists the groups and their pages;
@@ -218,10 +219,11 @@ class SetupDock(QDockWidget):
         self.stack = QStackedWidget()
         self.toggleViewAction().setText("Setup panel")
         self._setups: Dict[str, Tuple[QWidget, Dict[str, QWidget]]] = {}
+        self._foots: Dict[str, QVBoxLayout] = {}          # each setup's foot (:meth:`add_to_foot`)
         self._key: Optional[str] = None
 
     def set_header(self, widget: QWidget) -> None:
-        """``widget`` above every setup (the Mesher box: it applies to every solve)."""
+        """``widget`` above every setup (the Mesher box: it applies to every PI solve)."""
         box = QWidget()
         layout = QVBoxLayout(box)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -230,6 +232,12 @@ class SetupDock(QDockWidget):
         layout.addWidget(self.stack, 1)
         self.setWidget(box)
         self.header = widget
+        self._header_layout = layout
+
+    def add_header(self, widget: QWidget) -> None:
+        """Another ``widget`` in the header, under :meth:`set_header`'s (the window shows one or the other:
+        the SI pages' line in place of the Mesher box)."""
+        self._header_layout.insertWidget(self._header_layout.count() - 1, widget)
 
     def add_setup(self, key: str, area: QWidget, foot: Dict[str, QWidget]) -> None:
         """``area`` (scrolls on its own) above ``foot``: the buttons by name, one shown at a time."""
@@ -250,6 +258,11 @@ class SetupDock(QDockWidget):
         if self.widget() is None:
             self.setWidget(self.stack)
         self._setups[key] = (page, dict(foot))
+        self._foots[key] = fl
+
+    def add_to_foot(self, key: str, widget: QWidget) -> None:
+        """``widget`` in setup ``key``'s foot, above its buttons and always shown (the SI level choice)."""
+        self._foots[key].insertWidget(0, widget)
 
     def show_setup(self, key: str, title: str, button: Optional[str] = None) -> None:
         """Show the setup ``key`` under ``title``, with its foot button ``button`` (the first one

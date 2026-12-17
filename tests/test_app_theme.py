@@ -4,14 +4,14 @@ already on screen follows a switch."""
 
 import os
 import re
-import subprocess
-import sys
 import textwrap
 from pathlib import Path
 
 import pytest
 
 pytest.importorskip("PySide6")
+
+from cli_run import run_py
 
 from coppernicus.app import theme  # noqa: E402
 
@@ -89,8 +89,8 @@ def run_in_window(body: str) -> None:
         def stored():
             return settings().value(theme.SETTING)       # the suite's own folder (tests/conftest.py)
     ''')
-    out = subprocess.run([sys.executable, "-c", prelude + textwrap.dedent(body)], env=env,
-                         capture_output=True, text=True, timeout=180)
+    out = run_py(["-c", prelude + textwrap.dedent(body)], env=env,
+                         timeout=180)
     assert out.returncode == 0, out.stdout + out.stderr
 
 

@@ -745,6 +745,10 @@ class AcOptions:
     default_er: float = 4.3               # where the stackup gives no εr
     bandwidth_hz: Dict[str, float] = field(default_factory=dict)
     link_esl_h: Dict[str, float] = field(default_factory=dict)
+    # A memory cap, in GB (1e9 bytes), on the frequencies KiPI solves side by side after the
+    # first (each with its own factorization). None: KiPI's own rule (half the memory it counts
+    # as free), not saved; 0: one frequency at a time. Never changes a number, only memory/time.
+    max_side_by_side_gb: Optional[float] = None
 
 
 _AC_INTS = ("points_per_decade", "field_points_per_decade")
@@ -899,6 +903,12 @@ def _ac_options_in(d: Any) -> AcOptions:
                 raise ValueError(f"ac {key} must be at least "
                                  f"{1 if key == 'points_per_decade' else 0}, not {v!r}")
             out[key] = int(v)
+    if d.get("max_side_by_side_gb") is not None:     # null (or empty) is not set, as when left out
+        v = d["max_side_by_side_gb"]
+        x = _number(v, "ac max_side_by_side_gb") if not isinstance(v, bool) else math.nan
+        if not (math.isfinite(x) and x >= 0):
+            raise ValueError(f"ac max_side_by_side_gb must be a number, 0 or above (GB), not {v!r}")
+        out["max_side_by_side_gb"] = x
     if "loss_tangent" in d:
         out["loss_tangent"] = _number(d["loss_tangent"], "ac loss_tangent")
         if out["loss_tangent"] < 0:
@@ -1778,10 +1788,19 @@ class SiOptions:
     # fabrication tolerance: for exploring and comparing variants, not for sign-off near a limit; not written
     # then). A judgement only: changing it never extracts again.
     quick_error_pct: float = 5.0
+    # ``target_pct`` (0.6.x Task 3.2, owner decisions 2026-12-16): the accuracy target, %, one of
+    # TARGET_CHOICES_PCT (first version: 5); the extraction's ``ExtractorSettings.target_pct``. None (not
+    # written): no target. Set, it is the level of every run that asks for none (a run asking quick or super
+    # quick takes that level instead): rise-time cells of at most a tenth of the edge's ramp (a single piece
+    # may be longer), each judged as its average ± its stated error; a channel without an edge time runs the
+    # quick level and says so.
+    target_pct: Optional[float] = None
 
 
 #: The largest ``si.options.quick_error_pct`` (= ``engine.si.extract.QUICK_TARGET_MAX_PCT``).
 QUICK_ERROR_MAX_PCT = 10.0
+#: The accuracy targets ``si.options.target_pct`` takes (= ``engine.si.extract.TARGETS_PCT``).
+TARGET_CHOICES_PCT = (5.0,)
 
 
 @dataclass
@@ -2320,6 +2339,13 @@ def _si_options_in(value: Any) -> SiOptions:
                 raise ValueError(f"{what} is {x:g}: a target above the usual ±{QUICK_ERROR_MAX_PCT:g} % "
                                  "controlled-impedance fabrication tolerance says nothing about the line; "
                                  f"use a value in (0, {QUICK_ERROR_MAX_PCT:g}], e.g. 5 (the default)")
+            out[key] = x
+        elif key == "target_pct":
+            x = _si_number(d[key], what, 0.0, True)
+            if x not in TARGET_CHOICES_PCT:
+                raise ValueError(f"{what} is {x:g}: the accuracy target is one of "
+                                 f"{', '.join(f'{t:g}' for t in TARGET_CHOICES_PCT)} % (the 2 and 1 % "
+                                 "targets are not built yet)")
             out[key] = x
         elif key == "timestep_factor":
             x = _si_number(d[key], what, 0.0, True)

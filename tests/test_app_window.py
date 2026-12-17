@@ -5,11 +5,10 @@ there fails that test instead of ending the whole run, a hang is cut by the time
 nothing of Qt's state or environment leaks into the other tests."""
 
 import os
-import subprocess
-import sys
 import textwrap
 
 import pytest
+from cli_run import run_py
 
 pytest.importorskip("PySide6")
 
@@ -43,9 +42,11 @@ window.dirty = False
 
 
 def run_in_window(body: str) -> None:
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
-    out = subprocess.run([sys.executable, "-c", PRELUDE + textwrap.dedent(body)], env=env,
-                         capture_output=True, text=True, timeout=180)
+    # The child's output as UTF-8 on every platform (Windows pipes default to cp1252; a CLI run in the
+    # child switches its streams to UTF-8): read for the failure message only.
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", PYTHONIOENCODING="utf-8")
+    out = run_py(["-c", PRELUDE + textwrap.dedent(body)], env=env,
+                         timeout=180)
     assert out.returncode == 0, out.stdout + out.stderr
 
 
