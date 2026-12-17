@@ -845,10 +845,11 @@ def _target(settings: ExtractorSettings) -> Optional[float]:
 
 def target_mode_text(target_pct: float, pct: float) -> str:
     """The mode line of an accuracy-target run (0.6.x Task 3.2): the target and the cell rule."""
-    return (f"target {target_pct:g} %: rise-time cells of at most {SEGMENTATION_FRACTION:g} t_r of delay, "
-            f"closed earlier when their averaging bound would pass {CELL_BETA_SHARE * pct:.3g} % of the "
-            "swing (t_r: the driver's edge or the stimulus'); each cell's Z0 judged as its average ± its "
-            "stated error, its pieces' extremes shown, not judged; a channel without an edge time runs the "
+    return (f"target {target_pct:g} %: rise-time cells of at most {SEGMENTATION_FRACTION:g} t_r of delay "
+            f"(a single piece may be longer), closed earlier when their averaging bound would pass "
+            f"{CELL_BETA_SHARE * pct:.3g} % of the swing (t_r: the driver's edge or the stimulus'); each "
+            "cell's Z0 judged as its average ± its stated error, its pieces' extremes shown, not judged; a "
+            "channel without an edge time runs the "
             "quick level instead and says so")
 
 
@@ -996,8 +997,8 @@ def load_channels(project_path, channels: Optional[Sequence[str]], session: Sess
 
 def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSettings, window_mm,
                         cache, max_workers: int, *, cancelled: Cancel = None,
-                        cutters: Optional[Dict[int, PathCutter]] = None, material_ranges: bool = False
-                        ) -> Dict[str, Any]:
+                        cutters: Optional[Dict[int, PathCutter]] = None, material_ranges: bool = False,
+                        no_edge: bool = False) -> Dict[str, Any]:
     """The channel's extraction estimate (module docstring "estimate"; for service modules). Each leg's
     sections at the window are walked by a PathCutter (``channel_sections`` there, the same result);
     ``cutters`` (optional): a leg's PathCutter already there is used as it is (no second walk: a PathCutter
@@ -1005,8 +1006,13 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     ``cancelled()`` is asked inside the walks (the engine's Cancelled). Besides the cuts: the relevance
     distance's cuts (section merging: full extractions, shared by every channel with that layer situation)
     and, with ``material_ranges`` (si extract's D6 ranges), the 2h solves of the ranges (Step E review W I2;
-    ``engine.si.variants.range_solves``), each from cache keys only; ``total_to_solve_count`` is their sum."""
+    ``engine.si.variants.range_solves``), each from cache keys only; ``total_to_solve_count`` is their sum.
+    ``no_edge``: an accuracy-target run whose channel has no edge time, so it runs the quick level (D3): the
+    quick level's cuts are counted and the text says so."""
     from coppernicus.engine.si.variants import range_level, range_solves
+    fallback = settings.target_pct is not None and no_edge
+    if fallback:
+        settings = engine_extract.target_fallback_settings(settings)
     keys, rel_keys, cuts = set(), set(), {}
     for leg in plan.legs:
         if leg.path.track_length_mm <= EPS_MM:
@@ -1032,6 +1038,8 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     seconds = total * SECONDS_PER_CUT
     text = (f"{len(plan.legs)} leg(s), {len(keys)} distinct cut(s) at the default window, {cached} cached: "
             f"{todo} to solve")
+    if fallback:
+        text = ("accuracy target without an edge time, so the quick level: " + text)
     if settings.target_pct is not None:
         text = (f"{len(plan.legs)} leg(s), accuracy target: {len(keys)} distinct cut(s) at the default "
                 "window "
@@ -1074,8 +1082,11 @@ def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, wo
     out = []
     for p in plans:
         try:
+            no_edge = (settings.target_pct is not None
+                       and channel_edge_s(board, proj, proj.si.channel(p.name))[0] is None)
             out.append(dict(extraction_estimate(board, p, stackup, settings, proj.si.options.window_mm,
-                                                default_cache(), n, material_ranges=material_ranges),
+                                                default_cache(), n, material_ranges=material_ranges,
+                                                no_edge=no_edge),
                             channel=p.name))
         except (EngineError, ValueError, RuntimeError) as e:
             blocked.append(_failed(p.name, e))
@@ -1296,6 +1307,7 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
     counts: Counter = Counter()
     capped: set = set()                    # (layer, window) of the sections at the window's cap
     batches = _batch_lines(progress, f"{plan.name}: extraction")
+    ran = settings                         # what ran: a target without an edge runs the quick level (D3)
     for leg in plan.legs:
         if cancelled is not None and cancelled():
             raise ServiceError(E.CANCELLED, f"SI extraction of {plan.name} cancelled")
@@ -1314,12 +1326,14 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
                               cutter=None if cutters is None else cutters.pop(leg.index, None),
                               progress=batches)
         exts.append(ext)
+        if ext.target and ext.target.get("fallback"):
+            ran = ext.settings
         if raw is not None:
             raw.append(ext)
         if by_path is not None:
             from coppernicus.engine.si.build import extraction_key
             by_path[extraction_key(leg.graph, leg.path, settings, window_mm, t_r_s,
-                                   waveform_error_pct_of_swing)] = ext
+                                   waveform_error_pct_of_swing, plan.references, stackup)] = ext
         _hold_leg(held, plan.name, leg, ext)
         t0 = time.perf_counter()
         disc = channel_discontinuities(board, leg.graph, ext.sections, stackup)
@@ -1327,7 +1341,7 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
         for k, v in ext.timing_s.items():
             timing[k] = timing.get(k, 0.0) + v
         counts.update(ext.counts)
-        out.segments = [_segment(s, settings) for s in ext.segments]
+        out.segments = [_segment(s, ext.settings) for s in ext.segments]
         out.accuracy = dict(ext.accuracy())
         for seg in out.segments:
             if seg.blocking and not seg.electrically_short:        # a short one too (FA-1)
@@ -1346,13 +1360,15 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
         capped |= {(s.layer, float(s.window_mm)) for s in ext.segments if s.window_capped}
     if counts.get("window_capped_sections"):
         warnings.append(_cap_warning(counts["window_capped_sections"], capped, settings.max_window_factor))
-    merged = _merge_warning(counts, settings) if settings.target_pct is None else ""   # a target: its cells
+    merged = _merge_warning(counts, ran) if ran.target_pct is None else ""     # a target: its cells
     if merged:
         warnings.append(merged)
-    if settings.quick:
-        warnings.append(_quick_warning(sum(len(leg.segments) for leg in legs), settings))
+    if ran.quick:
+        warnings.append(_quick_warning(sum(len(leg.segments) for leg in legs), ran))
     target = (target_doc(settings, exts, t_r_s, t_r_note, waveform_error_pct_of_swing)
               if settings.target_pct is not None else None)
+    if target is not None and target["fallback"]:          # what the quick level merged with (review M1)
+        target["fallback_settings"] = {"quick_error_pct": ran.quick_error_pct, **_merge_settings(ran)}
     if target is not None and target["fallback"]:
         warnings.append(target["fallback"])
     return SiChannelResult(
@@ -1440,6 +1456,21 @@ def flag_quick(doc: Any, flag: str = "quick") -> None:
             flag_quick(v, flag)
 
 
+def _flag_fallback(doc: Any) -> None:
+    """Mark quick, in place, every section of each channel (any dict with a ``target`` whose ``fallback`` is
+    set) that ran the quick level because an accuracy target had no edge time (D3)."""
+    if isinstance(doc, dict):
+        t = doc.get("target")
+        if isinstance(t, dict) and t.get("fallback"):
+            flag_quick(doc)
+            return
+        for v in doc.values():
+            _flag_fallback(v)
+    elif isinstance(doc, list):
+        for v in doc:
+            _flag_fallback(v)
+
+
 def stamp_level(doc: Dict[str, Any], project: Project, quick: bool = False, super_quick: bool = False,
                 sections: Any = None, target_pct: Optional[float] = None) -> None:
     """The extraction level in a document, in place: ``extraction_mode``; a quick run's ``quick`` flag on the
@@ -1452,6 +1483,7 @@ def stamp_level(doc: Dict[str, Any], project: Project, quick: bool = False, supe
     if quick:
         doc["quick"] = True
         flag_quick(where)
+    _flag_fallback(where)
     if super_quick:
         doc["super_quick"] = True
         flag_quick(where, "super_quick")
@@ -1666,15 +1698,15 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
             check_cancel(cancelled, f"SI extraction of {plan.name}")
             try:
                 cutters: Dict[int, PathCutter] = {}         # the estimate's walks, reused by the extraction
-                est = extraction_estimate(board, plan, stackup, settings, window_mm, cache, n,
-                                          cancelled=cancelled, cutters=cutters,
-                                          material_ranges=material_ranges)
-                if said is not None:
-                    said(plan.name, est)
-                raw: List[Any] = []
                 edge, edge_note = t_r_s, "given (t_r_s)" if t_r_s is not None else ""
                 if settings.target_pct is not None and edge is None:     # 0.6.x Task 3.2 (D3)
                     edge, edge_note = channel_edge_s(board, proj, proj.si.channel(plan.name))
+                est = extraction_estimate(board, plan, stackup, settings, window_mm, cache, n,
+                                          cancelled=cancelled, cutters=cutters,
+                                          material_ranges=material_ranges, no_edge=edge is None)
+                if said is not None:
+                    said(plan.name, est)
+                raw: List[Any] = []
                 results.append(_extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est,
                                         progress, cancelled, t_r_s=edge,
                                         waveform_error_pct_of_swing=proj.si.options.waveform_error_pct_of_swing,

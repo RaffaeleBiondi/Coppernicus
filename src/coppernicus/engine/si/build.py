@@ -222,14 +222,21 @@ EndFactory = Callable[[str, str], Subcircuit]
 
 
 def extraction_key(graph: NetGraph, path: NetPath, settings: Optional[ExtractorSettings], window_mm,
-                   t_r_s: Optional[float], waveform_error_pct_of_swing: float) -> tuple:
+                   t_r_s: Optional[float], waveform_error_pct_of_swing: float, reference_nets=None,
+                   stackup: Optional[SiStackup] = None) -> tuple:
     """The key under which :func:`channel_inputs`' ``extractions`` holds a path's extraction: the net, the
     path itself (its nodes' and steps' values) and every input of :func:`extract_channel` that changes its
-    result (the settings, the window, the edge and the budget). A caller that extracted the same path with
-    the same inputs (the service's first pass) gives it here, so the build does not extract it again."""
+    result (the settings, the window, the edge, the budget, the reference nets and the stackup). A caller
+    that extracted the same path with the same inputs (the service's first pass) gives it here, so the build
+    does not extract it again. The stackup is keyed by identity (the same object), so such a mapping is
+    meant for one call: never keep it across stackup variants or boards."""
+    refs = (tuple(sorted((k, tuple(v)) for k, v in reference_nets.items()))
+            if isinstance(reference_nets, dict) else
+            None if reference_nets is None else tuple(reference_nets))
     return (graph.net, path, tuple(graph.nodes[n] for n in path.nodes),
             ExtractorSettings() if settings is None else settings, window_mm,
-            None if t_r_s is None else float(t_r_s), float(waveform_error_pct_of_swing))
+            None if t_r_s is None else float(t_r_s), float(waveform_error_pct_of_swing), refs,
+            None if stackup is None else id(stackup))
 
 ASSUMPTIONS = (
     "Lines: each line segment is a lossless TLine (Branin's method of characteristics) of its extracted "
@@ -617,7 +624,7 @@ class _Walker:
         for s in path.steps:
             built[s.edge.id] = index
         ex = self.extractions.get(extraction_key(g, path, self.settings, self.window_mm, self.t_r_s,
-                                                 self.target_pct))
+                                                 self.target_pct, self.refs, self.stackup))
         if ex is None:
             ex = extract_channel(self.snap, g, path, self.refs, self.stackup, window_mm=self.window_mm,
                                  settings=self.settings, cache=self.cache, workers=self.workers,
