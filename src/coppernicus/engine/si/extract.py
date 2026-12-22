@@ -2877,11 +2877,10 @@ class _Runner:
     yet weighed runs alone; then the jobs of a weighed class run at once while their summed weights (each the
     larger of its class's and its own expected memory: a class's later jobs are its heavier ones) fit in the
     memory free at the batch's start less :data:`ADMISSION_MARGIN_BYTES` (at least one at a time, at most
-    ``workers``). A
-    worker's peak is read with ``resource`` (macOS, Linux) or psapi's peak working set (Windows,
-    :func:`_windows_peak_bytes`); where it can't be read, no class is ever weighed, so its jobs run one at a
-    time (the conservative side: never more jobs than measured memory allows). Where the free memory can't
-    be read, the weighed classes run up to ``workers`` at once. The results do not depend on the order.
+    ``workers``). A worker's peak is read with ``resource`` (macOS, Linux) or psapi's peak working set
+    (Windows, :func:`_windows_peak_bytes`); where it can't be read, no class is ever weighed, so its jobs run
+    one at a time (the conservative side: never more jobs than measured memory allows). Where the free memory
+    can't be read, the weighed classes run up to ``workers`` at once. The results do not depend on the order.
 
     Fresh workers (owner ruling 2026-12-07): a worker's high-water mark never falls, so a light job run after
     a heavy one in the same worker reports the heavy job's peak, and its class would weigh as much and run

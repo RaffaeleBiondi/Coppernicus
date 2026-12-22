@@ -1198,7 +1198,7 @@ def resolve_workers(workers: Optional[int]) -> Tuple[int, str]:
                            "leave it out for the default policy")
     from coppernicus import bootstrap_triangle
     if bootstrap_triangle.frozen():
-        return WorkerCount(1), f"1: the packaged app extracts in its own process ({workers} asked)"
+        return WorkerCount.default(1), f"1: the packaged app extracts in its own process ({workers} asked)"
     cpus = os.cpu_count() or 1
     if workers > cpus:
         return WorkerCount(cpus), f"{cpus}: given by the caller ({workers}), at most the CPU count"

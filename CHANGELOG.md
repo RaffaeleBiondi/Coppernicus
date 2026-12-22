@@ -5,6 +5,18 @@ line, the MCP server or the GitHub Action. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Coppernicus is pre-alpha: check its
 results against your own judgement.
 
+## Unreleased
+
+### Changed
+
+- **Signal integrity: the extraction chooses its processes from the memory.** Without `--workers`,
+  the count is lowered to the number of solves of the channel's largest cut that the memory free
+  holds; the estimate says the count and why. A given `--workers` over that is kept, with a warning.
+  The app and the MCP server use the same rule.
+- **Signal integrity: large cuts take less memory**, with the same results, bit for bit. A synthetic
+  dense line at the full level with 2 workers peaked at about 1.4 GiB instead of 5.0 on macOS, where
+  part of the gain is a setting of the system's allocator that the other systems do not have.
+
 ## 0.6.1 (2026-12-17)
 
 ### Added
