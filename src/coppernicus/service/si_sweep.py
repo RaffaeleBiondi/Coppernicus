@@ -313,7 +313,9 @@ _RUNS: Dict[str, Callable[[Project, SiChannel], List[SweepRun]]] = {
     STACKUP: _variant_runs}
 
 
-def _defined(project: Project, ch: SiChannel) -> List[str]:
+def defined_kinds(project: Project, ch: SiChannel) -> List[str]:
+    """The sweep kinds the project defines for ``ch``, in :data:`ALL_KINDS`'s order (what ``sweep=True``
+    runs)."""
     s = ch.sweep
     have = {CORNERS: s.corners is not None or S.uses_ibis(ch), SERIES_R: bool(s.series_r_ohm),
             BUFFERS: bool(s.buffers), C_LOAD: bool(s.c_load_f), STACKUP: bool(project.si.stackup_variants)}
@@ -353,7 +355,7 @@ def _kinds(sweep, project: Project, ch: SiChannel, name: str) -> List[str]:
     else:
         raise ServiceError(E.INVALID_INPUT, f"sweep is true or the kinds to run ({', '.join(ALL_KINDS)}), "
                            f"not {sweep!r}", how)
-    defined = _defined(project, ch)
+    defined = defined_kinds(project, ch)
     if wanted is None:
         if not defined:
             raise ServiceError(E.INVALID_INPUT, f"{name}: channel {ch.name} defines no sweep", how)
