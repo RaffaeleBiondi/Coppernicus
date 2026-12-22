@@ -3181,12 +3181,14 @@ def _stored_skin(stored: Optional[dict]) -> Optional[Tuple[Optional[SkinFactor],
 
 def skin_factors(cuts: Sequence[Cut], settings: Optional[ExtractorSettings] = None, *,
                  cache: Optional[ExtractionCache] = None, workers: int = 1, progress: JobProgress = None,
-                 stage: str = "skin factors") -> Dict[str, Tuple[Optional[SkinFactor], Optional[str]]]:
+                 stage: str = "skin factors", cancelled: Cancel = None
+                 ) -> Dict[str, Tuple[Optional[SkinFactor], Optional[str]]]:
     """The skin factor of every distinct cut of ``cuts`` by cut key, as (factor, None) or (None, why it is
     missing), from vacuum solves alone (:func:`_skin_job`: no Z, no extraction): an accuracy target's cells,
     whose quick-level extractions carry none. Through ``cache`` (kind "skin": the same entry whatever the
     run's level), the uncached ones in ``workers`` processes when there are several, each stored as soon as it
-    is solved. A cut that fails is not stored (a later run solves it again)."""
+    is solved. A cut that fails is not stored (a later run solves it again). ``cancelled()`` (optional) is
+    asked as :class:`_Runner` does: the ones solved by then are kept."""
     if not (isinstance(workers, int) and workers >= 1):
         raise ValueError(f"workers must be an int >= 1, not {workers!r}")
     settings = full_level_settings(ExtractorSettings() if settings is None else settings)
@@ -3203,7 +3205,7 @@ def skin_factors(cuts: Sequence[Cut], settings: Optional[ExtractorSettings] = No
         else:
             todo[c.key] = (key, c)
     keys = [key for key, _ in todo.values()]
-    runner = _Runner(workers, progress=progress)
+    runner = _Runner(workers, cancelled, progress)
     tick = runner.counter(stage, "cuts", len(got) + len(todo), len(got))
 
     def finished(i: int, entry, err) -> None:           # stored as it finishes: a stop keeps it

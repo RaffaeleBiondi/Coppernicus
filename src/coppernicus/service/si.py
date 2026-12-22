@@ -2027,7 +2027,8 @@ TARGET_LOSS_NOTE = ("accuracy target: each cell's loss is estimated with its own
 
 
 def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: ExtractorSettings,
-          pct: float, cache=None, workers: int = 1) -> Tuple[Dict[str, Any], List[str], List[str]]:
+          pct: float, cache=None, workers: int = 1, progress: Progress = None, cancelled: Cancel = None,
+          name: str = "") -> Tuple[Dict[str, Any], List[str], List[str]]:
     """Task 2.8's estimate of the loss the transient leaves out, over the channel's line segments:
     (its document, assumptions, warnings). A segment whose estimate cannot be made is listed with the
     reason (not_estimated) and the channel warns (conservative: never quiet). Each segment's estimate is
@@ -2038,7 +2039,8 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
     own estimate (the numbers the in-place re-extraction gave). A cell of the accuracy target (its
     ``cell``) is estimated on its own cut's cross-section (its median representative's) with its own
     extraction, whose Z0 and C_tand stay as they are, and that cut's skin factor, solved alone
-    (``extract.skin_factors``: cached and pooled in the same way) where the copper is thick enough for one."""
+    (``extract.skin_factors``: cached and pooled in the same way) where the copper is thick enough for one:
+    ``progress`` hears their count under the channel's ``name``, ``cancelled`` stops them."""
     from coppernicus.engine.si import loss as LS
     from coppernicus.engine.si.extract import (
         cut_cross_section,
@@ -2077,7 +2079,8 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
     batch = (extract_cuts(list(wanted.values()), full, cache=cache, workers=workers,
                           stage="loss estimate, full-accuracy cuts") if wanted else None)
     skins = (skin_factors(list(skin_cuts.values()), full, cache=cache, workers=workers,
-                          stage="loss estimate, skin factors") if skin_cuts else {})
+                          stage="skin factors", cancelled=cancelled,
+                          progress=_batch_lines(progress, f"{name}: loss estimate")) if skin_cuts else {})
     for seg, xs, own, length, where in rows:
         try:
             if own is None:
@@ -2229,7 +2232,7 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
         loss, loss_notes, loss_warn = reused[3:6]
     else:
         loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct, cache,
-                                                est["workers"])
+                                            est["workers"], progress, cancelled, plan.name)
     extracted = reused or (est, extraction, inputs, loss, loss_notes, loss_warn)
     if edit_inputs is not None:
         inputs = edit_inputs(inputs)
@@ -3125,7 +3128,7 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
         loss, loss_notes, loss_warn = reused[3:6]
     else:
         loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct, cache,
-                                                est["workers"])
+                                            est["workers"], progress, cancelled, plan.name)
     extracted = reused or (est, extraction, inputs, loss, loss_notes, loss_warn)
     if edit_inputs is not None:
         inputs = edit_inputs(inputs)

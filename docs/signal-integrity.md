@@ -811,9 +811,12 @@ knee, a box change that does not decay). The skin factor needs only the field in
 at the full level's three mesh levels without the dielectrics and the solder mask, in the worker pool,
 once per cut, and cached (kind `skin`). Only `si solve` and `si sweep` ask for it. A cell's Z0, delay,
 L and C, the time step, the waveforms and the verdicts do not depend on it. How the copper varies
-along the cell is not in the skin factor's error (an assumption in the result says so). On the 22
-batch boards at t_r = 1 ns (one worker) it adds SKINCOLD s to a cold run of COLD s, and nothing
-measurable to a warm one (WARM s for the 22 boards).
+along the cell is not in the skin factor's error (an assumption in the result says so). On 22
+synthetic boards at t_r = 1 ns (one worker) it adds 19 s to a cold extraction of 100 s; warm, the
+extraction takes 0.46 s and the loss 0.03 s. On a long line among dense copper, where the full level's
+mesh is large, the first `si solve` can spend as long on it as on the extraction: the progress lines
+count the cuts, and a cancelled run keeps the ones it solved. The estimate shown before the run does
+not count these solves.
 
 ### The coupling window and its cap
 

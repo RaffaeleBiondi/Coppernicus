@@ -514,6 +514,25 @@ def test_skin_factors_are_cached_pooled_and_never_stored_when_they_fail(tmp_path
     assert X.skin_factors([cut, wide], cache=fresh) == here
 
 
+def test_the_skin_factors_report_progress_and_can_be_cancelled(tmp_path, monkeypatch):
+    """The cells' skin solves run after the extraction and can take minutes on a long dense line: their count
+    is heard, and a cancel asked while they run stops the call there."""
+    from coppernicus.service import errors as E
+    from coppernicus.service.errors import ServiceError
+    path, heard = _edge_project(tmp_path, 2.4e-9, "p"), []
+
+    def skins():
+        return [t for t in heard if "loss estimate, skin factors" in t]
+    T._solve(path, target_pct=5, out_dir=tmp_path / "a", progress=heard.append)
+    assert skins() and skins()[0].startswith("LINE: loss estimate, skin factors: 0 / ")
+    heard.clear()
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache_b"))     # cold again
+    with pytest.raises(ServiceError) as stopped:
+        T._solve(path, target_pct=5, out_dir=tmp_path / "b", progress=heard.append,
+                 cancelled=lambda: bool(skins()))
+    assert stopped.value.code == E.CANCELLED and not any("transient" in t for t in heard)
+
+
 def test_a_cell_whose_skin_factor_fails_or_does_not_apply_still_warns(tmp_path, monkeypatch):
     """Never quiet: a cell's skin solve failing, or copper too thin at the knee (no solve asked then), leaves
     the conductor loss above DC not estimated and the warning given, with the reason, however small the
