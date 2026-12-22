@@ -493,7 +493,9 @@ class SkinFactor:
     ``reasons`` (codes ``SKIN_*``: two levels, identical levels, the order spread above
     :data:`ORDER_SPREAD_MAX_SHARE`, a field region that barely refines, box changes that do not decay, a
     box check that could not be solved),
-    each said in ``warnings``; ``parts`` per conductor."""
+    each said in ``warnings``; ``parts`` per conductor. ``situation_cuts``: 0 for the cut's own factor; else
+    this is a layer situation's (:mod:`~coppernicus.engine.si.skin_situations`): one cut's factor, taken by a
+    cut that was not solved, with ``situation_error_pct`` more error, from that many solved cuts."""
     factor_per_m: float
     levels_per_m: Tuple[float, ...]
     box_base_per_m: float
@@ -510,10 +512,12 @@ class SkinFactor:
     reasons: Tuple[str, ...]
     parts: Tuple[CurrentPart, ...]
     warnings: Tuple[str, ...]
+    situation_error_pct: float = 0.0
+    situation_cuts: int = 0
 
     @property
     def error_pct(self) -> float:
-        return self.discretisation_error_pct + self.truncation_error_pct
+        return self.discretisation_error_pct + self.truncation_error_pct + self.situation_error_pct
 
     def to_json(self) -> dict:
         d = {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -949,7 +953,9 @@ def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float
             f"order {skin.order:.3g} ({skin.order_source}); the order range's ends give S "
             f"{skin.order_spread_pct:.3g} % apart; order observed {observed}, reported only); error "
             f"{skin.error_pct:.3g} % (discretisation {skin.discretisation_error_pct:.3g} %: the Richardson "
-            f"correction plus the largest level change; truncation {skin.truncation_error_pct:.3g} %{tail})")
+            f"correction plus the largest level change; truncation {skin.truncation_error_pct:.3g} %{tail}"
+            + (f"; {skin.situation_error_pct:.3g} % for the {skin.situation_cuts} cuts solved in its layer "
+               "situation, of which this is one" if skin.situation_cuts else "") + ")")
         assumptions.append("current split (share of the line's current, R' term): " + "; ".join(
             f"{p.name} {p.current_share:.4g}, {p.r_ohm_per_m:.4g} ohm/m" for p in split))
         if not reliable:

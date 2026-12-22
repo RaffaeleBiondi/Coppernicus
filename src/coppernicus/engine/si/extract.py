@@ -179,7 +179,8 @@ from coppernicus.engine.si.sections import (
     SectionIssue,
     check_cancelled,
 )
-from coppernicus.engine.si.solve_memory import cut_bytes
+from coppernicus.engine.si.skin_situations import vacuum_cut
+from coppernicus.engine.si.solve_memory import cut_bytes, skin_bytes
 from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR, SiStackup
 from coppernicus.engine.si.topology import NetGraph
 from coppernicus.engine.si.topology import Path as NetPath
@@ -2834,6 +2835,8 @@ def _job_bytes(fn, job: tuple) -> float:
     cut, settings = job[0], job[1]
     if fn is _coarse_job:
         return cut_bytes(cut, settings.mesh, COARSE_LEVELS[job[2] if len(job) > 2 else "2h"])
+    if fn is _skin_job:
+        return skin_bytes(cut, settings.mesh)
     return cut_bytes(cut, settings.mesh, finest_refinement(settings))
 
 
@@ -3238,17 +3241,20 @@ def skin_factors(cuts: Sequence[Cut], settings: Optional[ExtractorSettings] = No
                  ) -> Dict[str, Tuple[Optional[SkinFactor], Optional[str]]]:
     """The skin factor of every distinct cut of ``cuts`` by cut key, as (factor, None) or (None, why it is
     missing), from vacuum solves alone (:func:`_skin_job`: no Z, no extraction): an accuracy target's cells,
-    whose quick-level extractions carry none. Through ``cache`` (kind "skin": the same entry whatever the
-    run's level), the uncached ones in ``workers`` processes when there are several, each stored as soon as it
-    is solved. A cut that fails is not stored (a later run solves it again). ``cancelled()`` (optional) is
-    asked as :class:`_Runner` does: the ones solved by then are kept."""
+    whose quick-level extractions carry none. S does not depend on the dielectrics, so each is solved, and
+    stored, without them (:func:`~coppernicus.engine.si.skin_situations.vacuum_cut`): a sweep over their
+    values solves it once. Through ``cache`` (kind "skin": the same entry whatever the run's level), the
+    uncached ones in ``workers`` processes when there are several, each stored as soon as it is solved. A cut
+    that fails is not stored (a later run solves it again). ``cancelled()`` (optional) is asked as
+    :class:`_Runner` does: the ones solved by then are kept."""
     if not (isinstance(workers, int) and workers >= 1):
         raise ValueError(f"workers must be an int >= 1, not {workers!r}")
     settings = full_level_settings(ExtractorSettings() if settings is None else settings)
     cache = default_cache() if cache is None else cache
     got: Dict[str, Tuple[Optional[SkinFactor], Optional[str]]] = {}
     todo: Dict[str, Tuple[str, Cut]] = {}
-    for c in cuts:
+    asked = {c.key: vacuum_cut(c) for c in cuts}
+    for c in asked.values():
         if c.key in got or c.key in todo:
             continue
         key = cache_key(c, settings, kind="skin")
@@ -3272,7 +3278,13 @@ def skin_factors(cuts: Sequence[Cut], settings: Optional[ExtractorSettings] = No
         runner.close()
     for ck, (entry, err) in zip(todo, results):
         got[ck] = (None, f"its solve failed: {err}") if err is not None else _stored_skin(entry)  # type: ignore
-    return got
+    return {k: got[c.key] for k, c in asked.items()}
+
+
+def skin_stored(cut: Cut, settings: ExtractorSettings, cache: ExtractionCache) -> bool:
+    """Whether ``cut``'s skin factor is in ``cache`` (:func:`skin_factors` would solve nothing for it)."""
+    key = cache_key(vacuum_cut(cut), full_level_settings(settings), kind="skin")
+    return _stored_skin(cache.get(key)) is not None
 
 
 def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: NetPath,

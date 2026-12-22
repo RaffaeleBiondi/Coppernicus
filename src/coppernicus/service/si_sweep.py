@@ -417,6 +417,7 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
     rows: List[Dict[str, Any]] = []
     variants: Dict[int, Any] = {}
     walks: Dict[int, Dict[int, Any]] = {}
+    loss_seen: set = set()                      # the loss estimates' layer situations: shared by the runs
     for k, run in enumerate(runs):
         if run.skip:
             continue
@@ -435,7 +436,7 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
             b, st, se = prepared.board, prepared.stackup, prepared.settings
         try:
             est = S.extraction_estimate(b, p, st, se, window_mm, cache, workers, cancelled=cancelled,
-                                        cutters=walks.setdefault(k, {}))
+                                        cutters=walks.setdefault(k, {}), loss_seen=loss_seen)
         except Cancelled:
             raise ServiceError(E.CANCELLED, f"SI sweep of {plan.name} cancelled") from None
         except (EngineError, ValueError, RuntimeError) as e:
@@ -445,12 +446,14 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
             rows.append(dict(row, error=E.SOLVE_FAILED))
             continue
         rows.append(dict(row, **{key: est[key] for key in ("distinct_cuts", "cached_cuts", "cuts_to_solve",
-                                                             "relevance_to_solve_count", "time_s", "workers",
+                                                             "relevance_to_solve_count", "loss_solves_count",
+                                                             "time_s", "workers",
                                                              "workers_why", "workers_warning",
                                                              "worker_memory_bytes")}))
     own = [r for r in rows if "cuts_to_solve" in r]
     todo = sum(r["cuts_to_solve"] for r in own)
     rel = sum(r["relevance_to_solve_count"] for r in own)
+    skins = sum(r["loss_solves_count"] for r in own)
     seconds = math.fsum(r["time_s"] for r in own)
     each = ", ".join(f"{r['run']} {r['cuts_to_solve']}" for r in own)
     reuse = len([r for r in rows if r.get("extraction_from")])
@@ -458,13 +461,15 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
             f"extractions before any run: at most {todo} cut(s) to solve ({each}; cuts shared by runs are "
             f"counted in each; window growth and subdivision can add cuts)"
             + (f" and {rel} relevance-distance cut(s) (section merging)" if rel else "")
+            + (f" and {skins} skin factor(s) for the loss estimates" if skins else "")
             + f", about {seconds:.0f} s in one process"
             + "".join(f"; {w} worker(s) used: {why}" + (f"; warning: {warn}" if warn else "")
                       for w, why, warn in dict.fromkeys((r["workers"], r["workers_why"], r["workers_warning"])
                                                         for r in own))
             + (f"; {reuse} run(s) reuse the nominal's extraction (a buffer with another edge "
                "through the cache)" if reuse else ""))
-    total = {"cuts_to_solve": todo, "relevance_to_solve_count": rel, "time_s": seconds}
+    total = {"cuts_to_solve": todo, "relevance_to_solve_count": rel, "loss_solves_count": skins,
+             "time_s": seconds}
     return ({"runs": rows, "total": total, "text": text}, variants, walks)
 
 
