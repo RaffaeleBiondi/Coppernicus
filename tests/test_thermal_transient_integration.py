@@ -172,13 +172,16 @@ def without_runs(doc):
 
 
 def test_the_example_through_the_command(tmp_path, capsys):
-    """As the docs give it: 95 °C under U1 holds in the cold start, not over three boots."""
+    """As the docs give it: the board holds its limit, U1 passes its own in the first boot; each maximum is
+    well away from its limit, so another platform's mesh does not move a verdict."""
     code, doc, err = run_json(capsys, EXAMPLE, "--out", tmp_path / "o", "--no-maps")
     assert code == EXIT_LIMIT and err.startswith("Estimate: Temperature over time: 100 × 80 cells")
     assert [(v["timeline"], v["target"], v["status"]) for v in doc["verdicts"]] == [
-        ("cold start", "board", "pass"), ("cold start", "U1", "pass"),
+        ("cold start", "board", "pass"), ("cold start", "U1", "fail"),
         ("three boots", "board", "pass"), ("three boots", "U1", "fail")]
-    assert doc["verdicts"][3]["first_exceeded_s"] > 180                  # in the third boot
+    assert all(abs(v["max_c"] - v["limit_c"]) >= 5 for v in doc["verdicts"])
+    assert not [w for w in doc["warnings"] if "closer to its limit" in w]
+    assert 0 < doc["verdicts"][3]["first_exceeded_s"] < 60               # in the first boot
     assert doc["kind"] == "thermal_transient" and doc["mesher"]["name"]
     assert doc["estimate"]["exceeds_memory"] is False
     assert json.loads((tmp_path / "o" / f"{STEM}_thermal_transient_summary.json").read_text("utf-8")) == doc
@@ -259,10 +262,11 @@ def test_a_cancel_is_the_calls_error(tmp_path):
     assert e.value.code == "cancelled"
 
 
-@pytest.mark.xfail(raises=NotImplementedError, strict=True, reason="the HTML page is Task 5b's")
 def test_the_html_page(tmp_path):
     doc = Session(out_dir=tmp_path).solve_thermal_transient(EXAMPLE, dt_s=10.0, maps=False, html="")
-    assert "three boots" in Path(doc["report_file"]).read_text(encoding="utf-8")
+    text = Path(doc["report_file"]).read_text(encoding="utf-8")
+    assert "three boots" in text and "FAIL: 2 of 4 limit(s) exceeded." in text
+    assert "die is hotter" in text and "thermal.transient.limits.max_part_c.U1" in text
 
 
 # ---------------------------------------------------------------------- the MCP tool

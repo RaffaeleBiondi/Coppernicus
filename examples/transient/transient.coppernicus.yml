@@ -112,4 +112,4 @@ thermal:
     limits:
       max_board_c: 105.0
       max_part_c:
-        U1: 95.0
+        U1: 85.0

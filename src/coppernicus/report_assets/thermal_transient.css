@@ -1,0 +1,30 @@
+/* The thermal transient's page (thermal_transient.js), after si_plots.css: the curves, the maps, the slider. */
+:root { --pass: #6cc070; } :root[data-theme="light"] { --pass: #2e7d32; }
+td.pass { color: var(--pass); font-weight: 600; } .verdict.fail { color: var(--fail); }
+.verdict.pass { color: var(--pass); }
+.tt-error { padding: 8px 12px; border: 1px solid var(--warn); border-radius: 8px; background: var(--panel); }
+.tt-error p { margin: 4px 0; }
+.siplot-panel:focus-visible, .tt-map canvas:focus-visible, .siplot-bar button:focus-visible,
+.siplot-bar select:focus-visible, .siplot-bar input:focus-visible { outline: 2px solid var(--s0); outline-offset: 2px; }
+.siplot-bar select, .siplot-bar input[type="search"] { font: inherit; font-size: 12.5px; padding: 2px 6px;
+  color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+.siplot-panel .state { fill: var(--s0); opacity: 0.14; } .siplot-panel .state.odd { opacity: 0.3; }
+.siplot-panel .state.off { fill: var(--muted); }
+.siplot-panel text.state-name { fill: var(--fg); font-size: 10.5px; }
+.siplot-panel .change { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 4; opacity: 0.6; }
+.siplot-panel .instant { stroke: var(--fg); stroke-width: 1.5; }
+.siplot-panel text.instant-name { fill: var(--fg); }
+.tt-parts { margin: 4px 0; font-size: 12.5px; }
+.tt-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 2px 12px;
+  max-height: 220px; overflow-y: auto; margin: 6px 0; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
+.tt-list label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#tt-slider { flex: 1; min-width: 200px; accent-color: var(--s0); }
+#tt-time { min-width: 12em; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tt-maps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: 12px;
+  margin-top: 8px; }
+.tt-map { position: relative; margin: 0; min-width: 0; }
+.tt-map canvas { display: block; cursor: crosshair; background: var(--plot-bg); border: 1px solid var(--line);
+  border-radius: 6px; }
+.tt-scale { max-width: 520px; margin: 8px 0; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.tt-scale .ramp { height: 14px; border: 1px solid var(--line); border-radius: 3px; }
+.tt-scale .ends { display: flex; justify-content: space-between; }
