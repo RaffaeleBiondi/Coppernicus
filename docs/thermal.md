@@ -239,7 +239,7 @@ that YAML reads as true or false (`on`, `off`) goes in quotes. The numbers above
   under its courtyard.
 - **Time**: implicit Euler, with the step `dt_s` or a little less so that it fits the timeline.
 
-A part adds **no** heat capacity when its footprint has no 3D model that can be read (`.wrl` or
+A part adds **no** heat capacity when its footprint has no usable 3D model (`.wrl` or
 `.step`), when the board's format has no 3D models (anything but `.kicad_pcb`), or when it is marked
 **DNP** in KiCad. A warning lists these parts, with the reason and the area they cover; a value in
 `parts` replaces it, for a DNP part too. The `<project>_thermal_transient_parts.csv` file lists every
@@ -248,8 +248,13 @@ part's capacity and where it comes from.
 The models are read before anything is solved. A board's models are often someone else's files, so one
 that is damaged, larger than 64 MB, takes more than 20 s to read or is too complex (an assembly that places
 its parts more than 50,000 times or has more than 50 levels, more than 5 million points) counts as no 3D
-model, with that reason; so does a placement in the board file that is not made of numbers. A model path
-of the board or its project file that is on the network (`\\host\share`, a URL) is not opened. A
+model, with that reason; so does a placement in the board file that is not made of numbers. So does a box
+out of proportion to its part, for example a file in other units: more than 5 times the courtyard's area, or
+higher than 10 times the square root of that area (100 and 25 times against the pads, where there is no
+courtyard). The largest in KiCad's own libraries are 3.8 and 7.8 (73 and 18.5 against the pads). A wrong
+model of a likely size is not noticed: look at the boxes in the CSV.
+
+A model path of the board or its project file that is on the network (`\\host\share`, a URL) is not opened. A
 KiCad library of your own on the network, from KiCad's settings or an environment variable, is.
 
 ### What it does not say
@@ -263,9 +268,13 @@ KiCad library of your own on the network, from KiCad's settings or an environmen
   the convection, which are estimates, and are not calibrated against a measurement. The report
   gives the time scale of the whole board (heat capacity / conductance to the ambient); measure one
   cooling curve of your board before you rely on a time.
-- **A part's box can be larger than its body**: connectors, tall or round parts, and the pins below the
-  board count as solid. Its heat capacity is then too high, so short peaks come out **too low** and the
-  board too slow. Give such a part its own value in `parts`.
+- **The first seconds at a small hot part depend mostly on that part's own heat capacity**, which is an
+  estimate (its box × one value per mm³). If a short peak there decides something, give the part its own
+  value in `parts`, or solve with a low and a high one.
+- **A part's box can be larger than its body**: tall or round parts, and the pins below the board, count as
+  solid. An open or hollow part (a cell holder, a connector) is overstated the most. Its heat capacity is
+  then too high, so short peaks come out **too low** and the board too slow. Such a part may need its own
+  value in `parts`.
 - Also not modelled: what is listed [below](#what-it-does-not-model), the heat capacity of via
   barrels, solder mask and silkscreen, and losses that follow the temperature.
 
@@ -291,7 +300,7 @@ time scale of the whole board (some minutes; the report gives it) can hide a pea
 The estimate is printed before anything is solved:
 
 ```text
-Estimate: Temperature over time: 100 × 80 cells of 1 mm, 8,000 inside the board, × 2 copper layers: 16,000 unknowns; 3,600 time steps in 2 timelines and 7,200 half steps to check them (10,800 substitutions), after 2 power-tree solves. About 73 MB of memory: ...
+Estimate: Temperature over time: 100 × 80 cells of 1 mm, 8,000 inside the board, × 2 copper layers: 16,000 unknowns; 3,600 time steps in 2 timelines and 7,200 half steps to check them (10,800 substitutions), after 2 power-tree solves. About 57 MB of memory: ...
 ```
 
 Over this machine's memory nothing is solved (`solve_too_large`), on the command line too, unless you

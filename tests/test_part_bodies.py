@@ -154,6 +154,74 @@ def test_the_parts_of_a_step_assembly_are_placed(tmp_path, swap):
     assert note == ""
 
 
+def product_assembly(named="part first", extra=()):
+    """:func:`assembly` with the products it belongs to, as CAD programs write them: #70 the part (its shape
+    #51), #73 the assembly (#52), #76 the part's use in it. ``named``: how the placement lists the two."""
+    body = assembly()
+    if named == "assembly first":                    # with its two frames in the same order
+        body = [x.replace("(#40)", "(#41)").replace("'',#51,#52", "'',#52,#51") for x in body]
+        body.append("#41 = ITEM_DEFINED_TRANSFORMATION('','',#24,#20);")
+    elif named == "frames crossed":                  # the part first, the assembly's frame first
+        body = [x.replace("'',#20,#24", "'',#24,#20") for x in body]
+    body = [x.replace("REPRESENTATION(#54,#7)", "REPRESENTATION(#54,#77)") for x in body]
+    return [*body, "#70 = PRODUCT_DEFINITION('design','',#7,#7);",
+            "#71 = PRODUCT_DEFINITION_SHAPE('','',#70);",
+            "#72 = SHAPE_DEFINITION_REPRESENTATION(#71,#51);",
+            "#73 = PRODUCT_DEFINITION('design','',#7,#7);", "#74 = PRODUCT_DEFINITION_SHAPE('','',#73);",
+            "#75 = SHAPE_DEFINITION_REPRESENTATION(#74,#52);",
+            "#76 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#73,#70,$);",
+            "#77 = PRODUCT_DEFINITION_SHAPE('','',#76);", *extra]
+
+
+@pytest.mark.parametrize("named", ["part first", "assembly first", "frames crossed"])
+def test_the_products_say_which_is_the_part_and_which_the_assembly(tmp_path, named):
+    points, note = read_model_points(step_file(tmp_path / "a.step", product_assembly(named)))
+    assert points.min(axis=0) == pytest.approx((8, 0, 5)) and points.max(axis=0) == pytest.approx((10, 3, 6))
+    assert note == ""
+
+
+@pytest.mark.parametrize("owner", [
+    ["#80 = SHAPE_ASPECT('','',#71,.F.);", "#81 = PROPERTY_DEFINITION('','',#80);"],
+    ["#80 = SHAPE_ASPECT('','',#71,.F.);", "#81 = PRODUCT_DEFINITION_SHAPE('','',#80);"],
+    ["#81 = PROPERTY_DEFINITION('','',#70);"]])
+def test_a_second_representation_of_the_same_solid_is_not_a_second_body(tmp_path, owner):
+    """One for an aspect of the shape or for the drawing's notes: nothing places it."""
+    second = [*owner, "#82 = SHAPE_REPRESENTATION('',(#60),#7);",
+              "#83 = SHAPE_DEFINITION_REPRESENTATION(#81,#82);"]
+    points, note = read_model_points(step_file(tmp_path / "a.step", product_assembly(extra=second)))
+    assert points.min(axis=0) == pytest.approx((8, 0, 5)) and points.max(axis=0) == pytest.approx((10, 3, 6))
+    assert note == ""
+
+
+def ball(n, centre, radius, face="ADVANCED_FACE"):
+    """A whole sphere whose face has a vertex and no edge (it takes 10 numbers from ``n``)."""
+    x, y, z = centre
+    return [*frame(n, centre), f"#{n + 4} = SPHERICAL_SURFACE('',#{n},{radius:.4f});",
+            f"#{n + 5} = CARTESIAN_POINT('',({x:.4f},{y:.4f},{z - radius:.4f}));",
+            f"#{n + 6} = VERTEX_POINT('',#{n + 5});", f"#{n + 7} = VERTEX_LOOP('',#{n + 6});",
+            f"#{n + 8} = FACE_BOUND('',#{n + 7},.T.);", f"#{n + 9} = {face}('',(#{n + 8}),#{n + 4},.T.);"]
+
+
+@pytest.mark.parametrize("face", ["ADVANCED_FACE", "FACE_SURFACE"])
+def test_a_ball_without_an_edge_counts(tmp_path, face):
+    """The balls of a BGA: here 0.8 mm below a 6 × 6 × 1 mm body."""
+    balls = [*ball(200, (3, 3, -0.3), 0.5, face), *ball(210, (1, 1, -0.3), 0.5, face)]
+    body = [*box_edges(100, (6, 6, 1)), *balls]
+    points, note = read_model_points(step_file(tmp_path / "a.step", body))
+    assert size(points) == pytest.approx((6, 6, 1.8)) and note == ""
+    assert size(place(points, rotate=(0, 90, 0))) == pytest.approx((1.8, 6, 6))
+    placed = [x.replace("SOLID_BREP('',(", "SOLID_BREP('',(#209,") for x in product_assembly()]
+    points, _ = read_model_points(step_file(tmp_path / "b.step", [*placed, *balls]))
+    assert points[:, 2].min() == pytest.approx(5 - 0.8) and points[:, 2].max() == pytest.approx(6)
+
+
+def test_a_ball_with_edges_is_read_from_them(tmp_path):
+    """A face cut out of a sphere is not the whole sphere."""
+    cut = [x.replace("VERTEX_LOOP('',#206)", "EDGE_LOOP('',(#130))") for x in ball(200, (3, 3, 0), 2.9)]
+    points, _ = read_model_points(step_file(tmp_path / "a.step", [*box_edges(100, (6, 6, 1)), *cut]))
+    assert size(points) == pytest.approx((6, 6, 1))
+
+
 def test_a_comment_inside_a_step_entity_is_no_data(tmp_path):
     """Its apostrophe opens no string, its ; ends nothing."""
     plain = read_model_points(step_file(tmp_path / "a.step", box_edges(100, (2, 3, 4))))
@@ -242,6 +310,13 @@ HOSTILE = {                                                  # name -> (text, or
     "no end of string.step": (HEAD + "#5=X('" * 100001, "does not end"),
     "many strings.step": (lambda: HEAD + "#5=X(" + "''" * 5_100_000 + ");", "strings"),
     "one long run of brackets.step": (HEAD.split("#1=")[0] + "#5=" + "(" * 1_000_000 + ";", "no points"),
+    "a ball of no radius.step": (
+        HEAD + "#5=SPHERICAL_SURFACE('',#1);#6=ADVANCED_FACE('',(),#5,.T.);", "STEP"),
+    "a face of nothing.step": (
+        HEAD + "#5=SPHERICAL_SURFACE('',#1,1.);#6=ADVANCED_FACE('',(),$,.T.);", "cannot be read"),
+    "balls without end.step": (
+        lambda: HEAD + "#4=AXIS2_PLACEMENT_3D('',#1,$,$);#5=SPHERICAL_SURFACE('',#4,1.);" + "".join(
+            f"#{k}=ADVANCED_FACE('',(),#5,.T.);" for k in range(9, 50009)), "5,000,000 points"),
     "no end of list.wrl": ("Coordinate{point[" * 60000, "does not end"),
     "too many points.wrl": (lambda: "Coordinate{point[" + "0 " * 16_000_000 + "]}", "5,000,000 points"),
     "huge.wrl": ("Coordinate{point[1e308 1e308 1e308 -1e308 -1e308 -1e308]}", "not finite"),
@@ -510,7 +585,28 @@ def test_the_box_follows_the_footprints_models(tmp_path):
                        ("U6", "hidden")):
         assert one[ref].box_mm is None and one[ref].volume_mm3 is None and words in one[ref].reason
     assert one["U7"].volume_mm3 == pytest.approx(6) and "gone.step" in one["U7"].notes[0]
-    assert "far larger" in one["U8"].notes[0]
+    assert one["U8"].volume_mm3 is None and "far larger" in one["U8"].reason
+
+
+@pytest.mark.parametrize("court, scale, words", [        # 36 mm² of courtyard, or 4 mm² of pads
+    (True, (5, 5, 1), ""),
+    (True, (12, 10, 1), "its box (36 × 20 mm) is far larger than the part's courtyard"),
+    (True, (1, 1, 55), ""),
+    (True, (1, 1, 65), "its box is 65 mm high, out of proportion to the part's courtyard"),
+    (False, (10, 6, 1), ""), (False, (10, 15, 1), "is far larger than the part's pads (4 mm²)"),
+    (False, (1, 1, 45), ""), (False, (1, 1, 55), "out of proportion to the part's pads")])
+def test_a_box_out_of_proportion_to_its_part_is_no_model(tmp_path, court, scale, words):
+    """The limits stay above every footprint of KiCad's libraries; pads alone say less than a courtyard."""
+    write_wrl(tmp_path / "a.wrl", (3, 2, 1))
+    outline = rect(-3, -3, 3, 3) if court else ""
+    body = bodies(write_parts_board(tmp_path / "b.kicad_pcb", [
+        ("U1", 30, 30, 0, "top", outline + model("a.wrl", scale=scale))]))["U1"][0]
+    assert body.area_mm2 == pytest.approx(36 if court else 4)
+    if words:
+        assert body.volume_mm3 is None and body.box_mm is None and body.reason.startswith("3D model a.wrl: ")
+        assert words in body.reason
+    else:
+        assert body.volume_mm3 == pytest.approx(6 * math.prod(scale)) and body.reason == ""
 
 
 @pytest.mark.parametrize("change, words", [

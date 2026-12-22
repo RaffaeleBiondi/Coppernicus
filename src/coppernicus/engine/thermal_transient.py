@@ -138,6 +138,11 @@ def _save_steps(request: ThermalTransientRequest, timeline: Sequence[TimelineSte
 
 # ---------------------------------------------------------------------- the estimate
 
+# A step's factorization in SuperLU's symmetric order against the board temperature's fit, which was
+# measured with KiPI's order: 0.29 to 0.55 on square boards of 2 to 12 layers and 25,000 to 400,000
+# unknowns (macOS arm64). This stays above all of them.
+SYMMETRIC_MEMORY = 0.75
+
 
 def thermal_transient_estimate(board: Board, project: Project,
                                request: ThermalTransientRequest) -> TransientEstimate:
@@ -150,6 +155,10 @@ def thermal_transient_estimate(board: Board, project: Project,
     checks = {name: 2 * _check_count(spans[name], steps[name], request.check_until_s) for name in spans}
     factorizations = 2 if any(checks.values()) else 1
     factor = factorizations * thermal.thermal_ram_estimate(n, nl, None).bytes
+    symmetric = superlu_order.active("thermal")
+    order = f" × {SYMMETRIC_MEMORY:g}, for SuperLU's symmetric order" if symmetric else ""
+    if symmetric:
+        factor *= SYMMETRIC_MEMORY
     # The matrix (at most 7 values of 12 bytes a row) three times over while G + C/dt is made, and
     # about eight vectors, with one heat vector per state.
     used = {s.state for steps_ in request.timelines.values() for s in steps_ if s.state is not None}
@@ -172,7 +181,8 @@ def thermal_transient_estimate(board: Board, project: Project,
             f"to check them ({substitutions:,} substitutions), after {len(used)} power-tree "
             f"solve{'s' if len(used) != 1 else ''}. About {amount(total)} of memory: {amount(factor)} for "
             f"the grid and {factorizations} factorization{'s' if factorizations != 1 else ''} (from the "
-            f"board temperature's fit), {amount(step_bytes)} for the matrix and the vectors, "
+            f"board temperature's fit{order}), "
+            f"{amount(step_bytes)} for the matrix and the vectors, "
             f"{amount(saved)} for the saved curves and maps; the power tree's own meshes and factors come "
             "before it.")
     entered = {name: _state_dissipation(project, request, name) for name in request.states if name in used}
@@ -371,8 +381,8 @@ def _parts(board: Board, request: ThermalTransientRequest, found: Sequence[Tuple
     if off:
         warnings.append(f"{len(off)} part(s) outside the board's outline are left out: {', '.join(off)}.")
     if unused:
-        warnings.append(f"The volumetric heat given for {', '.join(unused)} is not used: no 3D model gives "
-                        "a volume. Give the heat capacity in J/K instead.")
+        warnings.append(f"The volumetric heat given for {', '.join(unused)} is not used: no usable 3D "
+                        "model gives a volume. Give the heat capacity in J/K instead.")
     return parts, nodes, warnings
 
 
@@ -383,7 +393,7 @@ def _part_warnings(parts: Sequence[PartBody]) -> List[str]:
         why: Dict[str, List[str]] = {}
         for p in bare:
             why.setdefault(p.reason, []).append(p.name)
-        out.append(f"{len(bare)} of {len(parts)} parts add no heat capacity (no 3D model that can be read, "
+        out.append(f"{len(bare)} of {len(parts)} parts add no heat capacity (no usable 3D model, "
                    f"or not fitted); together they cover {sum(p.area_mm2 for p in bare):.4g} mm² "
                    "(courtyards, or pads where there is none). The board heats and cools "
                    "faster in the solve than with those that are fitted. Why: "
