@@ -38,6 +38,8 @@ results against your own judgement.
 
 ### Fixed
 
+- **The app's Z0 profile shows its line on the dark theme.** A step that passed was drawn near-black on
+  the dark panel.
 - **SI accuracy target: a section's coupling window is decided for the whole section**, as at the full
   level. Where copper near one end of a section made its window grow, the cells away from it could stay
   at the narrower window and state less than their error (on synthetic boards up to 5.2 % against 4.1 %

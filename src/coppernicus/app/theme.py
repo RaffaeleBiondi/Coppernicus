@@ -162,7 +162,8 @@ def plotting():
 
 def restyle_figure(fig) -> None:
     """After a shared drawing function (the CLI's and the report's too) drew ``fig`` inside
-    :func:`plotting`: its fixed light greys (the grid, a shaded band) in the theme's own."""
+    :func:`plotting`: its fixed light greys (the grid, a shaded band) and its near-black lines
+    (a passing Z0 step) in the theme's own."""
     from matplotlib.colors import to_rgb
     t = tokens(_current)
     fig.set_facecolor(t["panel"])
@@ -177,6 +178,9 @@ def restyle_figure(fig) -> None:
             if abs(r - g) < 0.02 and abs(g - b) < 0.02 and r > 0.7:
                 patch.set_facecolor(t["outline"])
                 patch.set_alpha(0.22)
+        for line in ax.lines:
+            if max(to_rgb(line.get_color())) < 0.2:         # drawn for white paper
+                line.set_color(t["fg"])
         for spine in ax.spines.values():
             spine.set_edgecolor(t["outline"])
 
