@@ -1712,8 +1712,8 @@ def channel_edge_s(board, project: Project, ch: SiChannel) -> Tuple[Optional[flo
     """The channel's edge t_r (0-100 %, s) for an accuracy target's cells (0.6.x Task 3.2, D3), as
     :func:`solve_si` takes it: the shortest of the driver's edge (its IBIS [Ramp] over its corners, or a
     simple driver's ``edge_10_90_s``) and the stimulus' ramp; (None, why) when the channel gives none or it
-    cannot be read (never a default edge). A driver's model file that is not in the IBIS library raises
-    its :class:`_IbisProblem` (:func:`target_edges`)."""
+    cannot be read (never a default edge). A driver's model file that is not in the IBIS library, or cannot
+    be used, raises its :class:`_IbisProblem` (:func:`target_edges`)."""
     from coppernicus.engine.si import solve as so
     from coppernicus.engine.si.stimulus import StimulusError, build_stimulus
     d = ch.driver
@@ -1739,7 +1739,7 @@ def channel_edge_s(board, project: Project, ch: SiChannel) -> Tuple[Optional[flo
                 else None)
         return so.shortest_rise_0_100_s({"stimulus": None if stim is None else stim.ramp_s, d.pin: edge})
     except (ChannelBlocked, ServiceError, StimulusError, EngineError, ValueError) as e:
-        if isinstance(e, _IbisProblem) and e.code == E.SI_IBIS_NOT_IN_LIBRARY:
+        if isinstance(e, _IbisProblem) and e.cause:              # the file's, not the project's choices
             raise
         text = getattr(e, "text", None) or getattr(e, "message", None) or str(e)
         return None, f"the driver's edge could not be read ({text})"
@@ -1748,24 +1748,28 @@ def channel_edge_s(board, project: Project, ch: SiChannel) -> Tuple[Optional[flo
 def target_edges(board, project: Project,
                  plans: Sequence[ChannelPlan]) -> Dict[str, Tuple[Optional[float], str]]:
     """Each channel's :func:`channel_edge_s`, all read before anything is solved. A channel without an edge
-    runs the quick level and says so, but a driver whose model file is not in the IBIS library stops the
-    whole run here (owner decision 2026-12-22: no silent fallback), the files and the ways out named."""
-    edges, missing = {}, {}
+    runs the quick level and says so, but a driver whose model file is not in the IBIS library, or cannot be
+    used (changed, invalid, a library folder refused), stops the whole run here (owner decision 2026-12-22:
+    no silent fallback), the files and the ways out named."""
+    edges, problems = {}, {}
     for plan in plans:
         try:
             edges[plan.name] = channel_edge_s(board, project, project.si.channel(plan.name))
         except _IbisProblem as e:
-            missing[plan.name] = e
-    if missing:
-        files = dict.fromkeys(f'"{e.file}"' if " " in e.file else e.file for e in missing.values())
+            problems[plan.name] = e
+    if problems:
+        missing = [e for e in problems.values() if e.code == E.SI_IBIS_NOT_IN_LIBRARY]
+        files = dict.fromkeys(f'"{e.file}"' if " " in e.file else e.file for e in missing)
         imports = " and ".join(f"`coppernicus si ibis import {f}`" for f in files)
+        remedies = [f"import it: {imports}, with the path of your copy (a .ibs brings the .pkg its [Package "
+                    "Model] names)"] if missing else []
+        remedies += dict.fromkeys(e.hint for e in problems.values() if e not in missing and e.hint)
         raise ServiceError(
-            E.SI_IBIS_NOT_IN_LIBRARY,
+            E.SI_IBIS_NOT_IN_LIBRARY if missing else E.SI_IBIS_INVALID,
             "nothing was extracted: the accuracy target needs the driver's edge time, and "
-            + "; ".join(f"channel {name}: {e.cause}" for name, e in missing.items()),
-            f"import it: {imports}, with the path of your copy (a .ibs brings the .pkg its [Package Model] "
-            "names); or ask for the quick level, which needs no edge time: `--quick` (quick: true in the MCP "
-            "tool, the level Quick in the app)")
+            + "; ".join(f"channel {name}: {e.cause}" for name, e in problems.items()),
+            "; ".join([*remedies, "or ask for the quick level, which needs no edge time: `--quick` "
+                       "(quick: true in the MCP tool, the level Quick in the app)"]))
     return edges
 
 
@@ -2857,8 +2861,9 @@ IBIS_ASSUMPTIONS = (
 
 class _IbisProblem(ChannelBlocked):
     """A channel the IBIS production path cannot solve: its code (si_ibis_invalid blocks it,
-    si_ibis_not_in_library leaves it not judged), the text and the hint of the problem itself; for a file
-    not in the library, its name (``file``) and the library's words (``cause``)."""
+    si_ibis_not_in_library leaves it not judged), the text and the hint of the problem itself. ``cause``: the
+    reason when the file itself is the problem (not in the library, changed, invalid, its folder refused),
+    "" when it is the project's choice (a buffer, a component); ``file``: the name of a file not there."""
 
     def __init__(self, code: str, text: str, hint: str = "", *, file: str = "", cause: str = ""):
         super().__init__(code, text)
@@ -2942,7 +2947,7 @@ def _library_problem(name: str, model, e, project_dir) -> _IbisProblem:
     except (IbisLibraryError, OSError):
         absent = []
     if not absent:
-        return _IbisProblem(E.SI_IBIS_INVALID, e.message, e.hint)
+        return _IbisProblem(E.SI_IBIS_INVALID, e.message, e.hint, cause=e.message)
     return _IbisProblem(E.SI_IBIS_NOT_IN_LIBRARY, f"{e.message}: the channel is not judged",
                         f"{e.hint}: `coppernicus si ibis import FILE` with the path of your copy of "
                         f"{absent[0].library} (a .ibs brings the .pkg its [Package Model] names), into the "
@@ -2973,10 +2978,9 @@ def ibis_files(project: Project, names: Sequence[str], *, project_dir=None) -> D
             try:
                 indexes.append(index_ibis_text(d, ref.library))
             except IbisParseError as e:
-                raise _IbisProblem(E.SI_IBIS_INVALID, f"si model {name}: {ref.library} in the IBIS library "
-                                   f"is not a valid IBIS file: {e}",
-                                   "fix the file or ask its vendor for a valid one, then import it "
-                                   "again") from None
+                text = f"si model {name}: {ref.library} in the IBIS library is not a valid IBIS file: {e}"
+                raise _IbisProblem(E.SI_IBIS_INVALID, text, "fix the file or ask its vendor for a valid one, "
+                                   "then import it again", cause=text) from None
         out[name] = _IbisFiles(name, m, indexes[0], tuple(indexes[1:]), AssemblyCache(),
                                tuple(f"IBIS library: {w}" for w in folder.warnings))
     return out
@@ -3002,7 +3006,9 @@ def _ibis_end(files: _IbisFiles, pin: str, buffer: str, corner: str, *, role: st
                          + (f" (candidates: {', '.join(i.candidates)})" if i.candidates else "")
                          for i in ap.issues)
         hint = " Also: ".join(dict.fromkeys(i.hint for i in ap.issues if i.hint))
-        raise _IbisProblem(E.SI_IBIS_INVALID, f"{who}: {text}", hint)
+        broken = any(i.code in ("ibis_model_error", "ibis_package_error") for i in ap.issues)
+        text = f"{who}: {text}"
+        raise _IbisProblem(E.SI_IBIS_INVALID, text, hint, cause=text if broken else "")
     if not (ap.can_drive if role == "driver" else ap.can_receive):
         raise _IbisProblem(E.SI_IBIS_INVALID, f"{who}: model {ap.model_name} of IBIS {files.file} "
                            f"(Model_type {ap.model.model_type}) cannot be a {role} in 0.6",
