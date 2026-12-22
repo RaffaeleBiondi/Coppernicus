@@ -573,3 +573,39 @@ def test_a_window_settled_below_the_cap_does_not_depend_on_the_cap(make, window,
         d["assumptions"] = [a for a in d["assumptions"] if not a.startswith("settings: ")]
         return d
     assert run(X.DEFAULT_MAX_WINDOW_FACTOR) == run(4 * X.DEFAULT_MAX_WINDOW_FACTOR)     # exact: bit-identity
+
+
+@pytest.mark.parametrize("window", [None, 3.0])
+def test_the_walk_does_not_depend_on_its_blocks(monkeypatch, window):
+    """The walk holds the cuts of a block of stretches at a time (memory): the sections, their cuts and the
+    notes are the same whatever the block, to the last bit of every coordinate (repr of the floats)."""
+    board = dense_board()
+    g = net_graph(board, "SIG")
+    path = g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id)
+
+    def walk(block):
+        monkeypatch.setattr(sec, "_WALK_BLOCK", block)
+        return repr(sec.channel_sections(board, g, path, REFS, syn.si_materials(), window_mm=window))
+    whole = walk(10 ** 9)
+    assert len(whole) > 10 ** 5
+    assert walk(1) == whole and walk(7) == whole and walk(1000) == whole
+
+
+def test_equal_copper_of_a_paths_cuts_is_one_object(monkeypatch):
+    """A cutter's walks and cuts share their equal copper objects (dense copper: the main process reached
+    several GiB of repeated ones); a cut taken again in blocks is the walk's, exactly."""
+    monkeypatch.setattr(sec, "_CUTS_BLOCK", 5)
+    board = dense_board()
+    g = net_graph(board, "SIG")
+    path = g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id)
+    cutter = sec.PathCutter(board, g, path, REFS, syn.si_materials())
+    default, wide = cutter.default.sections, cutter.sections(3.0).sections
+    wanted = [(0.5 * (s.start_mm + s.end_mm), None, None) for s in default[:60]]
+    again = cutter.cuts(wanted)
+    assert len(again) > 5
+    cuts = [c for s in (*default, *wide) for c in (s.cut, s.cut_start, s.cut_end)] + again
+    copper = [c for cut in cuts for c in cut.copper]
+    objects, distinct = len({id(c) for c in copper}), len(set(copper))
+    assert objects <= 1.01 * distinct and distinct < 0.5 * len(copper)       # 0.0 ends are not shared
+    fresh = sec.PathCutter(board, g, path, REFS, syn.si_materials())
+    assert [repr(fresh.cut(*w)) for w in wanted] == [repr(c) for c in again]
