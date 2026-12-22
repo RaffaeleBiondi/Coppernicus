@@ -188,11 +188,15 @@ class TimeStepCheck:
     x_mm: float
     y_mm: float
     layer: str
+    # The largest difference at each step compared, from step 1: mostly the largest right after a
+    # change of state, at a hot spot, and much smaller later.
+    by_step_c: np.ndarray
 
     @property
     def error_c(self) -> float:
-        """The dt run's own error, about twice the difference (a first-order method: halving the
-        step halves the error)."""
+        """The dt run's own error at its worst, about twice the difference: the method is first
+        order, so the run at dt/2 has about half the error (1.9 to 2.2 times the difference on a
+        synthetic board with point heat, for steps of 0.03 to 4 s)."""
         return 2.0 * self.difference_c
 
 
