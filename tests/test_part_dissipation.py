@@ -13,17 +13,20 @@ from kipi.dc.pi.tree import solve_tree
 from shapely.geometry import box
 from test_part_bodies import write_parts_board
 
-from coppernicus.cli import main
+from coppernicus import ci
+from coppernicus.cli import EXIT_NOT_JUDGED, main
 from coppernicus.engine import Board
 from coppernicus.engine.board import EngineError
 from coppernicus.engine.pisetup import to_pisetup
 from coppernicus.engine.synthetic import (
+    B,
     F,
     SyntheticBoard,
     coupled_noise_board,
     coupled_noise_project,
     power_chain_board,
     power_chain_project,
+    save_snapshot,
     two_layer_stackup,
 )
 from coppernicus.engine.thermal import (
@@ -34,9 +37,15 @@ from coppernicus.engine.thermal import (
 )
 from coppernicus.engine.thermal_transient import solve_thermal_transient, thermal_transient_estimate
 from coppernicus.engine.tree import solve_project_tree
-from coppernicus.project import Project, ProjectError, ThermalOptions
+from coppernicus.project import Load, Project, ProjectError, Rail, Source, ThermalOptions
 from coppernicus.service import ServiceError, Session
-from coppernicus.temperature import dissipation_text, temperature_text, thermal_summary
+from coppernicus.temperature import (
+    dissipation_text,
+    judge,
+    temperature_text,
+    thermal_summary,
+    thermal_verdict,
+)
 from coppernicus.thermal_transient import ThermalState, ThermalTransientRequest, TimelineStep
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -383,3 +392,115 @@ def test_the_app_shows_them_and_saves_what_it_opened(heated):
         assert "part dissipation 0.6 W" in shown and "in the project file: C1 0.4 W, U2 0.2 W" in shown, shown
         assert "Warning: U2: the 0.2 W entered" in panel.notes.toPlainText()
     ''')
+
+
+# ---------------------------------------------------------------------- the limits of the steady solve
+
+def off_the_rails(tmp_path, amps=0.1, long=False, **options):
+    """A board whose part U7 sits on nets that are not in the project, away from the solved copper; saved,
+    with its project. ``long``: a narrow rail that heats itself instead of a square one."""
+    b = SyntheticBoard("sig", two_layer_stackup())
+    x_part, width = (90, 100) if long else (38, 50)
+    b.zone("+5V", F, box(0, 0, 60, 3) if long else box(0, 0, 20, 20))
+    b.zone("GND", B, box(0, 0, 60 if long else 20, 20))
+    for ref, x in (("J1", 1 if long else 2), ("U1", 57 if long else 15)):
+        at = box(x, 0.5, x + 2, 2.5) if long else box(x, 8, x + 2, 12)
+        b.pad(ref, "1", "+5V", at, layers=(F,))
+        b.pad(ref, "2", "GND", at, layers=(B,))
+    if not long:
+        b.zone("SIG", F, box(35, 5, 45, 15))
+        b.pad("U7", "2", "SIG2", box(41, 8, 43, 10), layers=(F,))
+    b.pad("U7", "1", "SIG", box(x_part, 8, x_part + 2, 10), layers=(F,))
+    save_snapshot(b.snapshot(outline=box(0, 0, width, 20)), tmp_path / "sig.kipi.json.gz")
+    ground = {"ground_pins": ["2"], "ground_net": "GND"}
+    project = Project(board="sig.kipi.json.gz", rails=[Rail(
+        "+5V", sources=[Source("J1", 5.0, ["1"], **ground)], loads=[Load("U1", amps, ["1"], **ground)])])
+    project.thermal = ThermalOptions(**{"enabled": True, "grid_mm": 1.0, **options})
+    return project.save(tmp_path / "sig.coppernicus.yml")
+
+
+def steady(path, **options):
+    project = Project.load(path)
+    project.thermal = dataclasses.replace(project.thermal, **options)
+    return solve_project_tree(Board.open(project.board_path()), project)
+
+
+def test_a_limit_does_not_pass_while_a_part_heats_the_board_over_it(tmp_path):
+    """The reviewer's case: 2 W on U7, whose nets the project does not solve. The limit is one on the solved
+    copper, which is within it; the board under U7 is far over it: not judged, naming the peak and U7."""
+    path = off_the_rails(tmp_path, iterations=4, load_heat=True, max_temp_c=120.0, dissipation_w={"U7": 2.0})
+    tree = steady(path)
+    v = thermal_verdict(tree)
+    assert tree.thermal.peak_c > 300 and max(r.t_max_c for r in tree.thermal.copper) < 120
+    assert v.verdict == "not_judged" and [r.passed for r in tree.thermal.copper] == [None, None]
+    [item] = v.not_judged
+    assert item["limit"] == "max_temp_c" and f"reaches {tree.thermal.peak_c:.2f} °C" in item["reason"]
+    assert "nearest pad U7." in item["reason"] and "dissipation_w" in item["reason"]
+    assert item["reason"] in v.note
+    # Only the limit the board exceeds; over both, both. One the whole board is within: a pass.
+    both = judge(tree.thermal, {"max_temp_c": 1000.0, "max_rise_c": 95.0}, tree.groups)
+    assert both.verdict == "not_judged" and [n["limit"] for n in both.not_judged] == ["max_rise_c"]
+    assert judge(tree.thermal, {"max_temp_c": 1000.0}, tree.groups).verdict == "pass"
+    # Solved copper over the limit still fails, whatever the peak.
+    assert judge(tree.thermal, {"max_temp_c": 60.0}, tree.groups).verdict == "fail"
+    # The same temperatures without entered watts: as before, a pass that names the peak.
+    temp = dataclasses.replace(tree.thermal, dissipation_w={})
+    old = judge(temp, {"max_temp_c": 120.0}, tree.groups)
+    assert old.verdict == "pass" and "exceeds it but is not judged" in old.note
+
+
+def test_every_output_says_not_judged(tmp_path, capsys):
+    path = off_the_rails(tmp_path, iterations=4, load_heat=True, max_temp_c=120.0, dissipation_w={"U7": 2.0})
+    code = main(["solve", str(path), "--thermal", "--json", "--html", "--out", str(tmp_path / "o")])
+    assert code == EXIT_NOT_JUDGED
+    doc = json.loads(capsys.readouterr().out)
+    th = doc["thermal"]
+    assert doc["verdict"] == th["verdict"] == "not_judged" and "U7." in doc["not_judged"][0]["reason"]
+    assert [r["exceeds_limit"] for r in th["layers"]] == [None, None]
+    page = next((tmp_path / "o").glob("*.html")).read_text(encoding="utf-8")
+    assert "Board temperature not judged against max_temp_c = 120" in page
+    text = "\n".join(temperature_text(th))
+    assert "over a limit it stops a pass" in text and "shown, not judged" not in text
+    assert "board temperature: not_judged" in text and text.count("  not judged") == 2
+    mcp = Session(out_dir=tmp_path / "s").solve_tree(path)
+    assert mcp["verdict"] == mcp["thermal"]["verdict"] == "not_judged"
+    # The rail by rail part of the CI helper never judges a temperature: the tree's own result.
+    index = ci.solve_all([str(path)], tmp_path / "ci", html=False, tree=True)
+    said = ci.summary_markdown(index)
+    assert index["exit_code"] == EXIT_NOT_JUDGED and "Verdict: **not_judged**. Board temperature not" in said
+    assert "over a limit it stops a pass" in said and "within |" not in said.split("Board temperature")[-1]
+    pytest.importorskip("PySide6")
+    from coppernicus.app.thermal_panel import layer_rows, peak_text
+    assert {r[-1] for r in layer_rows(th)} == {"not judged"} and "it stops a pass" in peak_text(th)
+
+
+@pytest.mark.parametrize("iterations, settled, verdict", [(3, False, "not_judged"), (12, True, "fail")])
+def test_a_parts_heat_does_not_hide_copper_that_still_moves(tmp_path, iterations, settled, verdict):
+    """The reviewer's second case: 12 A in a narrow rail, still 3.7 °C under its final temperature after 3
+    iterations. A hot part elsewhere raises the peak, not what the copper's own movement is compared with."""
+    path = off_the_rails(tmp_path, amps=12.0, long=True, iterations=iterations)
+    for watts in ({}, {"U7": 0.5}):
+        tree = steady(path, max_temp_c=151.0, dissipation_w=watts)
+        assert tree.thermal.settled is settled, watts
+        assert thermal_verdict(tree).verdict == verdict, watts
+    rise = tree.thermal.settle_rise_c
+    assert rise < 140 < tree.thermal.peak_rise_c and thermal_summary(tree)["settle_rise_c"] == rise
+    [line] = [a for a in tree.thermal.assumptions if a.startswith("Electro-thermal")]
+    assert "without the parts' own dissipation" in line
+
+
+def test_a_rail_without_heat_of_its_own_settles(tmp_path):
+    """Nothing but the entered watts: the rail's own rise is round-off, and so is its change."""
+    path = off_the_rails(tmp_path, amps=0.0, iterations=2, max_temp_c=500.0)
+    for watts in ({"U7": 2.0}, {"U7": 1e-3}):
+        tree = steady(path, dissipation_w=watts)
+        assert tree.thermal.settled is True and thermal_verdict(tree).verdict == "pass"
+
+
+def test_without_watts_the_settling_and_the_verdict_are_as_before(chain):
+    for iterations in (1, 2, 3):
+        t = solve_project_tree(chain, chain_project(iterations=iterations, max_temp_c=60.0)).thermal
+        last, rise = t.history[-1], t.peak_c - t.ambient_c
+        assert t.settled is (None if iterations == 1 else last["dt_max_c"] <= 0.05 * rise)
+        assert t.settle_rise_c is None
+        assert "settle_rise_c" not in thermal_summary(solve_project_tree(chain, chain_project()))

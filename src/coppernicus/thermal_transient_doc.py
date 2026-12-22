@@ -87,9 +87,10 @@ def judge(result: ThermalTransientResult, options: ThermalTransientOptions
                 verdicts.append({**entry, "first_exceeded_s": float(run.times_s[over[0]]), "status": "fail"})
                 notes += _near(name, target, top, float(limit), error)
                 continue
-            # A board that only cools is at its hottest at the start, which is given: nothing to doubt.
+            # A board that only cools is at its hottest at the start, which is given: the time step has
+            # nothing to resolve. A state's missing heat is still a doubt.
             cools = not run.heat_w.any() and int(curve.argmax()) == 0
-            reasons, dt_s = ([], None) if cools else _doubts(result, run, top, float(limit), error)
+            reasons, dt_s = _doubts(result, run, top, float(limit), error, cools)
             if reasons:
                 not_judged.append({**entry, "reason": "; ".join(reasons), "dt_s_needed": dt_s})
             else:
@@ -98,9 +99,10 @@ def judge(result: ThermalTransientResult, options: ThermalTransientOptions
 
 
 def _doubts(result: ThermalTransientResult, run: ThermalRun, top: float, limit: float,
-            error: Optional[float]) -> Tuple[List[str], Optional[float]]:
+            error: Optional[float], cools: bool = False) -> Tuple[List[str], Optional[float]]:
     """(why a maximum ``top`` within its limit is not a pass, none when it is one; the time step that
-    would resolve what the time step is to blame for, about, or None)."""
+    would resolve what the time step is to blame for, about, or None). ``cools``: the maximum is the
+    start, so nothing of the time step is a reason."""
     reasons, steps = [], []
     used = dict.fromkeys(s.state for s in run.timeline if s.state)
     for state in used:
@@ -110,6 +112,8 @@ def _doubts(result: ThermalTransientResult, run: ThermalRun, top: float, limit: 
             reasons.append(f"in state {state} no copper path reaches "
                            f"{', '.join(result.states[state].not_reached)}: that heat is missing, so the "
                            "temperature is too low")
+    if cools:
+        return reasons, None
     for state, lasts in result.short_states(run).items():
         steps.append(round_down(lasts / MIN_STATE_STEPS))
         reasons.append(f"state {state} lasts {lasts:g} s, less than {MIN_STATE_STEPS:g} time steps of "

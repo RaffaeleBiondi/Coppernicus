@@ -105,6 +105,8 @@ Signal lines (overshoot, ringing, reflections, a series resistor, IBIS models) a
      A chip's own heat is counted only when the user gives it, in watts (`thermal: dissipation_w`,
      or `thermal_options.dissipation_w`): ask, never guess one, and say so when none is entered. It is
      added to the other heat: a warning names a part that already had some; ask if it is the same heat.
+     The limits judge the solved copper only: with entered watts, one that any cell of the board exceeds is
+     `not_judged`. Report the temperature and the part its reason names; it is not a pass.
    - PDN impedance |Z|(f): `solve_ac(project_path)` at the project's probes. It is heavy; each
      rail's `estimate` comes first, and `solve_too_large` means: tell the user, ask, then
      `confirm_large: true`. Judged only against each probe's own target; below the source's

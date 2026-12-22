@@ -134,6 +134,14 @@ def test_a_board_that_only_cools_is_judged_on_its_start(solved):
     cools.runs = {"cold start": dataclasses.replace(run, heat_w=np.zeros_like(run.heat_w),
                                                     board_max_c=np.linspace(99.9, 30, len(run.times_s)))}
     assert [v["status"] for v in judge(cools, options)[0]] == ["pass"]
+    # No heat because a load is not reached, or its tree did not converge: still a doubt.
+    state = next(iter(result.states))
+    for lost in ({"not_reached": ["U9 (3 A)"]}, {"converged": False}):
+        cools.states = {**result.states, state: dataclasses.replace(result.states[state], **lost)}
+        verdicts, not_judged, _ = judge(cools, options)
+        assert verdicts == [] and f"state {state}" in not_judged[0]["reason"]
+        assert "time step" not in not_judged[0]["reason"] and not_judged[0]["dt_s_needed"] is None
+    cools.states = result.states
     cools.runs["cold start"].heat_w[3] = 0.1
     assert judge(cools, options)[0] == []
 

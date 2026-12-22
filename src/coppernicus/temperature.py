@@ -8,7 +8,9 @@ the user's. A row over a limit fails even when the solve has not settled: the fa
 the last iteration's temperatures, and says that they had not settled. Otherwise the
 limits are not judged when the solve did not settle, ran one iteration, the power tree did not
 converge, or a load is not reached (its heat is missing, so the temperature is too low). The grid
-peak is shown, never judged. Limits set while the tree was solved without the temperature are
+peak is shown, never judged; but with watts the user entered for a part (``dissipation_w``), which
+can heat copper that is not solved, a limit the peak exceeds is not judged either: no pass while a
+cell of the board is over it. Limits set while the tree was solved without the temperature are
 listed as not judged.
 """
 
@@ -72,7 +74,8 @@ def temp_passed(t_c: float, ambient_c: float, limits: Optional[Mapping[str, floa
 class ThermalVerdict:
     """``fail`` when a layer's hottest solved copper exceeds a limit; ``pass`` when every
     row is judged and within; ``not_judged`` otherwise (no limit, not solved, not settled,
-    one iteration, a power tree that did not converge, a load not reached, nothing to judge)."""
+    one iteration, a power tree that did not converge, a load not reached, nothing to judge, the board
+    over the limit elsewhere with watts entered for a part)."""
     verdict: str
     failed: int
     limits: Dict[str, float]
@@ -112,6 +115,24 @@ def _not_settled(temp) -> str:
     return ""
 
 
+def peak_note(doc: Mapping[str, Any]) -> str:
+    """What a ``thermal_summary``'s grid peak counts for in the verdict."""
+    return ("shown; over a limit it stops a pass (dissipation_w)"
+            if any((doc.get("dissipation_w") or {}).values()) else "shown, not judged")
+
+
+def _peak_doubt(temp, limit: str, value: float) -> str:
+    """Why ``limit``, not exceeded on the solved copper, is no pass: with entered watts the board is
+    over it elsewhere; '' when it is not, or without any."""
+    if not any(temp.dissipation_w.values()) or temp_passed(temp.peak_c, temp.ambient_c, {limit: value}):
+        return ""
+    return (f"the board reaches {temp.peak_c:.2f} °C (rise {temp.peak_rise_c:.2f} °C) on {temp.peak_layer} "
+            f"at ({temp.peak_x_mm:.2f}, {temp.peak_y_mm:.2f}) mm, "
+            f"{_pad_text(temp.peak_pad_ref, temp.peak_pad_number, temp.peak_pad_distance_mm)}, over {limit} "
+            f"{value:g}: the limit is one on the solved copper, which is within it, but with heat entered "
+            "for a part (dissipation_w) it does not pass while the board is over it")
+
+
 def _doubts(temp, groups: Mapping[str, Any], converged: bool, not_reached: Sequence[str]) -> List[str]:
     """Why a temperature within its limit is not a pass; none when it is one."""
     reasons = []
@@ -119,8 +140,11 @@ def _doubts(temp, groups: Mapping[str, Any], converged: bool, not_reached: Seque
         reasons.append("no solved copper to judge")
     if temp.settled is False:
         last = temp.history[-1]
-        reasons.append(f"last change {last['dt_max_c']:.3g} °C over a "
-                       f"{last['t_max_c'] - temp.ambient_c:.3g} °C rise: run more iterations")
+        rise, what = last["t_max_c"] - temp.ambient_c, "rise"
+        if temp.settle_rise_c is not None:
+            rise, what = temp.settle_rise_c, "rise without the parts' own dissipation"
+        reasons.append(f"last change {last['dt_max_c']:.3g} °C over a {rise:.3g} °C {what}: "
+                       "run more iterations")
     elif temp.settled is None:
         reasons.append("one iteration: settling not checked")
     stuck = sorted(key for key, g in groups.items() if not g.converged)
@@ -146,8 +170,11 @@ def judge(temp, limits, groups: Optional[Mapping[str, Any]] = None, converged: b
     for row in temp.copper:
         row.passed = temp_passed(row.t_max_c, temp.ambient_c, limits)
     reasons = _doubts(temp, groups or {}, converged, not_reached)
+    # Each limit's reasons: the doubts on the solve, then the board over it elsewhere.
+    why = {k: "; ".join(reasons + [r for r in [_peak_doubt(temp, k, v)] if r]) for k, v in limits.items()}
+    why = {k: r for k, r in why.items() if r}
     for row in temp.copper:
-        if reasons and row.passed:                          # within, but not told: over a limit stays False
+        if (reasons or why) and row.passed:                # within, but not told: over a limit stays False
             row.passed = None
     unsettled = _not_settled(temp)
     problems = []
@@ -175,16 +202,17 @@ def judge(temp, limits, groups: Optional[Mapping[str, Any]] = None, converged: b
         return ThermalVerdict("fail", len(failed), dict(limits), [],
                               note + (f"; {unsettled}." if unsettled else "."), problems, named)
     peak = ""
-    if temp_passed(temp.peak_c, temp.ambient_c, limits) is False:
+    if not any(temp.dissipation_w.values()) and temp_passed(temp.peak_c, temp.ambient_c, limits) is False:
         near = _pad_text(temp.peak_pad_ref, temp.peak_pad_number, temp.peak_pad_distance_mm)
         peak = (f" The grid peak {temp.peak_c:.2f} °C on {temp.peak_layer} at ({temp.peak_x_mm:.2f}, "
                 f"{temp.peak_y_mm:.2f}) mm, {near}, exceeds it but is not judged: only each layer's "
                 "hottest solved copper is.")
-    if reasons:
-        reason = "; ".join(reasons)
+    if why:
+        against = _limits_text({k: limits[k] for k in why})
         return ThermalVerdict("not_judged", 0, dict(limits),
-                              [{"item": ITEM, "net": "", "limit": k, "reason": reason} for k in limits],
-                              f"Board temperature not judged against {text}: {reason}.{peak}", problems)
+                              [{"item": ITEM, "net": "", "limit": k, "reason": r} for k, r in why.items()],
+                              f"Board temperature not judged against {against}: "
+                              f"{'; '.join(dict.fromkeys(why.values()))}.{peak}", problems)
     return ThermalVerdict("pass", 0, dict(limits), [],
                           f"Board temperature against {text}: every layer's hottest solved copper is "
                           f"within it.{peak}", problems)
@@ -236,6 +264,7 @@ def thermal_summary(tree) -> Dict[str, Any]:
         "grid_mm": temp.grid_mm, "grid_nx": temp.grid_nx, "grid_ny": temp.grid_ny,
         "grid_cells": temp.grid_cells, "iterations": temp.iterations, "settled": temp.settled,
         "history": [dict(h) for h in temp.history],
+        **({} if temp.settle_rise_c is None else {"settle_rise_c": temp.settle_rise_c}),
         "load_heat": temp.load_heat, "regulator_heat": temp.regulator_heat,
         "heat_w": temp.heat_w, "heat_by_kind_w": dict(temp.heat_by_kind_w),
         **({"dissipation_w": dict(temp.dissipation_w)} if temp.dissipation_w else {}),
@@ -272,7 +301,7 @@ def temperature_text(doc: Mapping[str, Any], skip: Sequence[str] = ()) -> List[s
     near = _pad_text(pad["ref"], pad["pad"], pad["distance_mm"]) if pad else "no pad on the board"
     lines.append(f"  grid peak {_num(doc['peak_c'], '.2f', ' °C')} "
                  f"(rise {_num(doc['peak_rise_c'], '.2f', ' °C')}) on {doc['peak_layer']} at "
-                 f"({doc['peak_x_mm']:.2f}, {doc['peak_y_mm']:.2f}) mm, {near}: shown, not judged")
+                 f"({doc['peak_x_mm']:.2f}, {doc['peak_y_mm']:.2f}) mm, {near}: {peak_note(doc)}")
     hist = doc.get("history") or []
     if hist:
         lines.append("  history: " + " → ".join(_num(h["t_max_c"], ".2f") for h in hist)

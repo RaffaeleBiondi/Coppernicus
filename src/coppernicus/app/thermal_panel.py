@@ -46,6 +46,7 @@ from coppernicus.temperature import (
     PART_DISSIPATION,
     THERMAL_LIMITS,
     dissipation_text,
+    peak_note,
     thermal_summary,
     thermal_verdict,
 )
@@ -103,10 +104,11 @@ def _pad(pad: Optional[Mapping[str, Any]]) -> str:
 
 
 def peak_text(doc: Mapping[str, Any]) -> str:
-    """The hottest grid cell, any layer: shown, never judged."""
+    """The hottest grid cell, any layer: shown, never judged; with watts entered for a part it can stop
+    a pass (:func:`~coppernicus.temperature.peak_note`)."""
     return (f"Grid peak {_num(doc['peak_c'], '.2f')} °C (rise {_num(doc['peak_rise_c'], '.2f')} °C) on "
             f"{doc['peak_layer']} at ({doc['peak_x_mm']:.2f}, {doc['peak_y_mm']:.2f}) mm, "
-            f"{_pad(doc.get('peak_nearest_pad'))}: shown, not judged")
+            f"{_pad(doc.get('peak_nearest_pad'))}: {peak_note(doc)}")
 
 
 def layer_rows(doc: Mapping[str, Any], stuck: Iterable[str] = ()) -> List[Tuple[str, ...]]:

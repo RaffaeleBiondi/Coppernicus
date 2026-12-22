@@ -222,6 +222,12 @@ def test_a_ball_with_edges_is_read_from_them(tmp_path):
     assert size(points) == pytest.approx((6, 6, 1))
 
 
+def test_a_very_long_reference_list_is_read_only_as_far_as_needed():
+    unit = b"ISO-10303-21;#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));"
+    f = step_points._File(unit + b"#2=A(#3,#4" + b",#5" * 1000 + b");", step_points.Budget())
+    assert f.refs(2, 2) == [3, 4] and f.refs(2, 0) == [] and len(f.refs(2)) == 1002 and f.refs(9, 2) == []
+
+
 def test_a_comment_inside_a_step_entity_is_no_data(tmp_path):
     """Its apostrophe opens no string, its ; ends nothing."""
     plain = read_model_points(step_file(tmp_path / "a.step", box_edges(100, (2, 3, 4))))
