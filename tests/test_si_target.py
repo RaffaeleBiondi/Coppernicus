@@ -703,14 +703,17 @@ def test_grown_cells_take_the_full_level_s_window_and_their_stated_error_covers_
 def test_a_section_that_grows_at_one_end_only_grows_whole_and_its_stated_error_covers_it(solved, name):
     """0.6.1 follow-up m4: a section whose window grows for copper near one of its ends, cut into cells that
     do not all see that copper (or one piece whose middle cut does not): the full level grows the whole
-    section, and so does the target. A cell left at its starting window stated less than its measured one."""
+    section, and so does the target. A cell left at its starting window stated less than its measured one.
+    The pour at the default window is capped at twice it here (its section reaches the 4x cap too, on meshes
+    of 650,000 nodes: tools/bench/si_target_coverage.py; hold_4x above grows to 4x)."""
     from coppernicus.engine.si import extract as X
     case = one_end_cases()[name]
     cache = X.ExtractionCache(solved)
-    full = extract(case, cache, workers=WORKERS)
+    cap = {"max_window_factor": 2.0} if name == "one_end_pour_default" else {}
+    full = extract(case, cache, X.ExtractorSettings(**cap), WORKERS)
     split = False
     for t_r in (0.3e-9, 1e-9):
-        ex = extract(case, cache, X.ExtractorSettings(target_pct=5.0), WORKERS, t_r_s=t_r)
+        ex = extract(case, cache, X.ExtractorSettings(target_pct=5.0, **cap), WORKERS, t_r_s=t_r)
         assert ex.counts["cells_grown"] >= 1
         grown = [s for s in ex.segments if s.window_mm != s.default_window_mm]
         split |= any(a.section == b.section for a, b in zip(grown, grown[1:]))
