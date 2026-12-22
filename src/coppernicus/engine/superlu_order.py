@@ -71,9 +71,11 @@ differently, so results move by round-off only. The proof criteria for that (che
   1e-16).
 
 The seam: KiPI's private ``direct._superlu`` and ``direct._superlu_complex`` are replaced
-process-wide, once, by functions that hand every factorization outside an enabled part to
-KiPI's own. They are installed only on the KiPI they were written for (:data:`KIPI_VERSION`)
-with those functions of the expected signature; otherwise a warning (once) and KiPI's path.
+process-wide by functions that hand every factorization outside an enabled part to KiPI's own,
+kept from this module's import on (:data:`KIPI_DIRECT`; never one of ours, also when this module
+is loaded again while ours are in KiPI's place). They are installed only on the KiPI they were
+written for (:data:`KIPI_VERSION`) with those functions of the expected signature; otherwise a
+warning (once) and KiPI's path.
 :func:`kipi_path` marks a thread's factorizations as KiPI's whatever is on (the electro-thermal
 drift reference). :func:`uninstall` puts KiPI's back (the tests).
 
@@ -153,14 +155,26 @@ DC_DIRECT_FIT_POINTS = ((102_956, 107), (162_832, 178), (169_188, 205), (262_412
 DC_DIRECT_FIT_A, DC_DIRECT_FIT_B = 78.0, 1.2343
 # KiPI's function replaced, with the parameters it takes.
 _SPD_SEAM = {"direct_solve_max_unknowns": []}
-#: KiPI's own, as kipi.core.solver.spd had it when this module was imported.
-KIPI_SPD = {name: getattr(spd, name) for name in _SPD_SEAM}
+# The attribute of each function of ours that holds the KiPI function it stands for.
+_STANDS_FOR = "_coppernicus_kipi_function"
+
+
+def _kipis_own(module, names) -> dict:
+    """KiPI's own functions ``names``, as ``module`` has them now; where it has one of ours (this
+    module loaded a second time), the one ours stands for."""
+    found = {name: getattr(module, name, None) for name in names}
+    return {name: getattr(fn, _STANDS_FOR, fn) for name, fn in found.items()}
+
+
+#: KiPI's own functions, from this module's import on: what ours hand over to, whatever is
+#: installed or being removed.
+KIPI_DIRECT = _kipis_own(direct, _SEAMS)
+KIPI_SPD = _kipis_own(spd, _SPD_SEAM)
 _dc_direct_max: Optional[int] = None
 _dc_warned = False
 
 _lock = threading.Lock()
 _enabled: frozenset = frozenset()
-_kipi: Optional[dict] = None          # KiPI's own functions while ours are installed
 _local = threading.local()
 _warned = False
 _fell_back: Set[str] = set()          # "real" / "complex": a check failed once (warned)
@@ -195,7 +209,7 @@ def seam_problem() -> Optional[str]:
         return f"written for KiPI {KIPI_VERSION}, this is KiPI {version}"
     for name, params in _SEAMS.items():
         fn = getattr(direct, name, None)
-        if _kipi is not None and fn is _ours().get(name):
+        if fn is _ours().get(name):
             continue
         if not callable(fn):
             return f"KiPI has no kipi.core.solver.direct.{name}"
@@ -229,8 +243,8 @@ def _warn_once(problem: str, stacklevel: int) -> None:
 def enable(*parts: str, _stacklevel: int = 2) -> bool:
     """Turn ``parts`` on (with the others already on), installing ours if needed. False, with a
     warning the first time, when KiPI's functions are not the ones ours were written for, or
-    when ours, once installed, have been replaced since: then nothing more is turned on."""
-    global _enabled, _kipi
+    when something else has replaced them (or ours) since: then nothing more is turned on."""
+    global _enabled
     wanted = set(parts)
     unknown = sorted(wanted - set(PARTS))
     if unknown:
@@ -242,14 +256,14 @@ def enable(*parts: str, _stacklevel: int = 2) -> bool:
         if problem is not None:
             _warn_once(problem, _stacklevel)
             return False
-        if _kipi is None:
-            _kipi = {name: getattr(direct, name) for name in _SEAMS}
+        if not _installed():
+            now = _kipis_own(direct, _SEAMS)
+            if any(now[name] is not fn for name, fn in KIPI_DIRECT.items()):
+                _warn_once("KiPI's factorization functions were replaced by something else",
+                           _stacklevel)
+                return False
             for name, fn in _ours().items():
                 setattr(direct, name, fn)
-        elif not _installed():
-            _warn_once("KiPI's factorization functions were replaced by something else after "
-                       "ours were installed", _stacklevel)
-            return False
         _enabled = frozenset(_enabled | wanted)
         return True
 
@@ -264,14 +278,13 @@ def disable(*parts: str) -> None:
 
 def uninstall() -> None:
     """Put KiPI's functions back, turn every part off and drop a raised DC direct ceiling."""
-    global _enabled, _kipi, _warned, _dc_direct_max, _dc_warned
+    global _enabled, _warned, _dc_direct_max, _dc_warned
     with _lock:
-        if _kipi is not None:
-            for name, fn in _kipi.items():
+        for name, fn in KIPI_DIRECT.items():
+            if fn is not None:
                 setattr(direct, name, fn)
         for name, fn in KIPI_SPD.items():
             setattr(spd, name, fn)
-        _kipi = None
         _enabled = frozenset()
         _dc_direct_max = None
         _warned = _dc_warned = False
@@ -430,20 +443,13 @@ def current_part() -> Optional[str]:
     return getattr(_local, "part", None)
 
 
-def _kipi_fn(name: str):
-    """KiPI's own function ``name``: kept while ours are installed, back in its module after
-    :func:`uninstall` (for a factorization already under way then)."""
-    kept = _kipi
-    return kept[name] if kept is not None else getattr(direct, name)
-
-
 def _fall_back(kind: str, name: str, why: str, A):
     """KiPI's own ``name`` for A, after ours failed its check (warned of once per ``kind``)."""
     if kind not in _fell_back:
         _fell_back.add(kind)
         warnings.warn(f"{ENV}: SuperLU's symmetric mode failed its check on a {kind} system "
                       f"({why}); KiPI's own factorization used for it", RuntimeWarning, stacklevel=3)
-    return _kipi_fn(name)(A)
+    return KIPI_DIRECT[name](A)
 
 
 def _superlu(A: sp.spmatrix) -> direct.DirectFactor:
@@ -453,7 +459,7 @@ def _superlu(A: sp.spmatrix) -> direct.DirectFactor:
     backward error against KiPI's ``CHECK_TOL``, KiPI's own on failure."""
     part = current_part() or "dc"
     if part not in _enabled or direct.backend() != "superlu" or A.shape[0] == 0:
-        return _kipi_fn("_superlu")(A)
+        return KIPI_DIRECT["_superlu"](A)
     try:
         lu = splu(sp.csc_matrix(A), permc_spec=ORDER, diag_pivot_thresh=SPD_PIVOT_THRESHOLD,
                   options={"SymmetricMode": True})
@@ -473,7 +479,7 @@ def _superlu_complex(A: sp.spmatrix) -> direct.ComplexFactor:
     its relative residual against KiPI's ``CHECK_TOL_COMPLEX``, KiPI's own on failure."""
     if ("ac" not in _enabled or current_part() == _KIPI or direct.backend() != "superlu"
             or A.shape[0] == 0):
-        return _kipi_fn("_superlu_complex")(A)
+        return KIPI_DIRECT["_superlu_complex"](A)
     A = sp.csc_matrix(A, dtype=complex)
     try:
         lu = splu(A, permc_spec=ORDER, diag_pivot_thresh=COMPLEX_PIVOT_THRESHOLD,
@@ -486,3 +492,8 @@ def _superlu_complex(A: sp.spmatrix) -> direct.ComplexFactor:
         return _fall_back("complex", "_superlu_complex", f"relative residual {rel:.1e}", A)
     # L and U: a complex value and a row index each, as KiPI counts them.
     return direct.ComplexFactor(lu.solve, "superlu", nbytes=24 * int(lu.nnz))
+
+
+for _name, _fn in _ours().items():
+    setattr(_fn, _STANDS_FOR, KIPI_DIRECT[_name])
+setattr(_direct_solve_max_unknowns, _STANDS_FOR, KIPI_SPD["direct_solve_max_unknowns"])

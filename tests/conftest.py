@@ -61,12 +61,17 @@ def _first_memory_reading():
 
 
 @pytest.fixture(autouse=True)
-def one_memory_reading(monkeypatch, _first_memory_reading):
+def one_memory_reading(_first_memory_reading):
     """The available memory is read once per session: an SI extraction's estimate says it, and it changes
     from one reading to the next, so two documents of the same run would differ in it.
-    tests/test_si_memory_budget.py, which tests the reading, overrides this fixture."""
+    tests/test_si_memory_budget.py, which tests the reading, overrides this fixture.
+
+    A patch of its own, never the test's ``monkeypatch``: an autouse fixture that asks for that one sets it
+    up before a test file's own autouse fixtures, so a test's patches would be undone after their clean-up."""
     from coppernicus.engine.si import memory_budget
-    monkeypatch.setattr(memory_budget, "available_memory", _first_memory_reading)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(memory_budget, "available_memory", _first_memory_reading)
+        yield
 
 
 @pytest.fixture(scope="session")
@@ -76,7 +81,7 @@ def kipi_factorizations():
     suite runs with the engine's default in place (thermal and dc in SuperLU's symmetric order,
     unless ``COPPERNICUS_SUPERLU_ORDER`` says otherwise)."""
     import coppernicus.engine.superlu_order as so
-    return {name: (so._kipi or {}).get(name, getattr(so.direct, name)) for name in so._SEAMS}
+    return dict(so.KIPI_DIRECT)
 
 
 @pytest.fixture

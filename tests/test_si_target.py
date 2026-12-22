@@ -4,6 +4,7 @@ error. Synthetic boards only."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -33,11 +34,29 @@ def _cache_in_tmp(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path_factory.mktemp("si-cache")))
 
 
+#: Processes for the solves of the coverage tests (the results do not depend on it).
+WORKERS = max(1, min(4, (os.cpu_count() or 1) - 1))
+
+
+@pytest.fixture(scope="module")
+def _solved_dir(tmp_path_factory):
+    return tmp_path_factory.mktemp("si-solved")
+
+
+@pytest.fixture
+def solved(_cache_in_tmp, _solved_dir, monkeypatch):
+    """The extraction cache of every test that asks for it (its folder, and the service's cache): the file's
+    boards are few, so a cut one test solved is read by the next. Not for a test that counts solves, needs a
+    cold cache, or makes a solve itself give something else (that would be stored)."""
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(_solved_dir))
+    return _solved_dir
+
+
 # ---------------------------------------------------------------- fix 3: no second extraction pass
 
 @pytest.mark.parametrize("board,own", [(S.microstrip_board, 0), (S.stub_board, 1)],
                          ids=["line", "stub"])
-def test_the_build_takes_the_service_s_extraction_and_the_document_is_the_same(board, own, tmp_path,
+def test_the_build_takes_the_service_s_extraction_and_the_document_is_the_same(board, own, tmp_path, solved,
                                                                                monkeypatch):
     """si solve extracts each leg once: the build takes the service's extraction of every path it shares
     (an arm the service does not walk, the stub, is extracted by the build as before), and the document is
@@ -175,14 +194,14 @@ def test_target_flag_on_the_command_line(capsys):
     capsys.readouterr()
 
 
-def test_without_an_edge_the_target_runs_the_quick_level_and_says_so(tmp_path):
+def test_without_an_edge_the_target_runs_the_quick_level_and_says_so(solved):
     """D3: an accuracy target with no edge time is never given a default edge: the quick level runs (its
     sections the quick run's, judged against the target) and the result says so."""
     import test_si_sections_batch as TB
 
     from coppernicus.engine.si import extract as X
     board, g, na, nb, materials = TB._setup(S.layer_change_board, "SIG", TB.U, None)
-    cache = X.ExtractionCache(tmp_path / "cache")
+    cache = X.ExtractionCache(solved)
     path = g.path(na, nb)
     quick = X.extract_channel(board, g, path, TB.REFS, materials, settings=X.ExtractorSettings(quick=True),
                               cache=cache)
@@ -195,7 +214,7 @@ def test_without_an_edge_the_target_runs_the_quick_level_and_says_so(tmp_path):
     assert all(s.cell is None for s in fell.segments)
 
 
-def test_a_channel_without_an_edge_says_so_in_the_document(tmp_path, monkeypatch):
+def test_a_channel_without_an_edge_says_so_in_the_document(tmp_path, solved, monkeypatch):
     """si extract with the target: a channel whose edge cannot be read runs the quick level, its ``target``
     entry carries the fallback and why, no waveform term and no t_r."""
     from coppernicus.service import si as service
@@ -226,7 +245,7 @@ UNITLESS_TARGET = {"max_delay_fraction_of_t_r", "delay_over_t_r", "calibration_r
                    "calibration_ratio_delay"}
 
 
-def test_the_target_on_the_examples_gives_full_s_verdicts_and_judges_each_cell_s_band(tmp_path):
+def test_the_target_on_the_examples_gives_full_s_verdicts_and_judges_each_cell_s_band(tmp_path, solved):
     """The SI examples solved at the target and at the full level: the same channel verdicts and the same
     Z0 verdict per section; each cell's Z0 verdict is its average ± its stated error against the limits
     (D4); the document carries the target (t_r from the driver's edge, the rule, the waveform term) and each
@@ -268,7 +287,7 @@ def test_the_target_on_the_examples_gives_full_s_verdicts_and_judges_each_cell_s
 # ---------------------------------------------------------------- the coverage of the stated errors
 
 @pytest.mark.parametrize("name", ["stripline", "layer_change", "arc_edge", "unequal_windows"])
-def test_each_cell_s_stated_error_covers_the_full_level_and_its_term_covers_the_waveform(tmp_path, name):
+def test_each_cell_s_stated_error_covers_the_full_level_and_its_term_covers_the_waveform(solved, name):
     """D2, on synthetic coverage boards: each cell's stated error is never below its measured error against
     the full level (its sections' L and C over the cell), and the waveform term si solve states is never
     below the largest difference between the pieces' profile and the cells' (lossless, drivers of 5 to
@@ -279,12 +298,12 @@ def test_each_cell_s_stated_error_covers_the_full_level_and_its_term_covers_the_
     (make, net, ends, refs, thick), = [b[1:] for b in TB.BOARDS if b[0] == name]
     board, g, na, nb, materials = TB._setup(make, net, ends, thick)
     path = g.path(na, nb)
-    cache = X.ExtractionCache(tmp_path / "cache")
-    full = X.extract_channel(board, g, path, refs, materials, cache=cache)
+    cache = X.ExtractionCache(solved)
+    full = X.extract_channel(board, g, path, refs, materials, cache=cache, workers=WORKERS)
     compared = 0
     for t_r in (0.3e-9, 1e-9):
         ex = X.extract_channel(board, g, path, refs, materials, settings=X.ExtractorSettings(target_pct=5.0),
-                               cache=cache, t_r_s=t_r)
+                               cache=cache, t_r_s=t_r, workers=WORKERS)
         assert ex.target["fallback"] is None
         assert all((s.cell is None) == (s.extraction is None or s.extraction.z_line_ohm is None)
                    for s in ex.segments)            # a cell without a value (no reference) states nothing
@@ -313,14 +332,14 @@ def test_each_cell_s_stated_error_covers_the_full_level_and_its_term_covers_the_
 
 
 @pytest.mark.parametrize("name", ["fingers_steep", "holes_beside", "notches"])
-def test_the_cells_calibrated_by_their_situation_state_at_least_their_measured_error(tmp_path, name):
+def test_the_cells_calibrated_by_their_situation_state_at_least_their_measured_error(solved, name):
     """0.6.1 follow-up: more evidence for the situation calibration (short cells between long ones; every
     board is in tools/bench/si_target_coverage.py)."""
     from coppernicus.engine.si import extract as X
     case = situation_cases()[name]
-    cache = X.ExtractionCache(tmp_path / "cache")
-    full = extract(case, cache)
-    ex = extract(case, cache, X.ExtractorSettings(target_pct=5.0), t_r_s=0.3e-9)
+    cache = X.ExtractionCache(solved)
+    full = extract(case, cache, workers=WORKERS)
+    ex = extract(case, cache, X.ExtractorSettings(target_pct=5.0), WORKERS, t_r_s=0.3e-9)
     mine = [s for s in ex.segments if s.cell is not None and s.cell.calibration.startswith("its situation")]
     assert len(mine) >= 2 and ex.counts["cells_by_situation"] == len(mine)
     for s in ex.segments:
@@ -328,15 +347,15 @@ def test_the_cells_calibrated_by_their_situation_state_at_least_their_measured_e
 
 
 @pytest.mark.parametrize("name", ["tight_0.05", "tight_0.09", "tight_one_side_0.05", "pinch_0.05"])
-def test_a_short_cell_beside_closer_copper_than_its_situation_s_is_solved(tmp_path, name):
+def test_a_short_cell_beside_closer_copper_than_its_situation_s_is_solved(solved, name):
     """0.6.1 gave such a cell the calibration of cells with other copper near them: it could state less than
     its error (3.4 % stated, 5.5 % measured beside 0.05 mm gaps), and so pass a Z0 limit the full level fails
     (z0_max_ohm 40.45 with a line of 40.55 ohm)."""
     from coppernicus.engine.si import extract as X
     from coppernicus.signal_integrity import segment_verdict
-    case, cache = tight_cases()[name], X.ExtractionCache(tmp_path / "cache")
-    full = extract(case, cache)
-    ex = extract(case, cache, X.ExtractorSettings(target_pct=5.0), t_r_s=1.3e-9)
+    case, cache = tight_cases()[name], X.ExtractionCache(solved)
+    full = extract(case, cache, workers=WORKERS)
+    ex = extract(case, cache, X.ExtractorSettings(target_pct=5.0), WORKERS, t_r_s=1.3e-9)
     assert ex.counts["cells_unlike_situation"] >= 1
     for s in ex.segments:
         assert s.estimate_reliable and measured_pct(full, s) <= s.estimate_pct, (s.start_mm, s.end_mm)
@@ -430,7 +449,7 @@ def test_a_change_that_cannot_be_computed_is_stated_as_the_whole_swing(monkeypat
     assert stated == 100.0 and "could not be computed" in warnings[0]
 
 
-def test_a_low_ohm_driver_s_solve_states_and_budgets_what_its_cells_change(tmp_path, monkeypatch):
+def test_a_low_ohm_driver_s_solve_states_and_budgets_what_its_cells_change(tmp_path, solved, monkeypatch):
     """si solve at a target: the corner's stated term is the change on its own circuit, not 2·B alone, and
     the time step's budget is what is left of the waveform budget after it."""
     from coppernicus.engine.si import segmentation as sg
@@ -450,7 +469,7 @@ def test_a_low_ohm_driver_s_solve_states_and_budgets_what_its_cells_change(tmp_p
     assert seen[0]["waveform_error_pct_of_swing"] == pytest.approx(1.0 - term)
 
 
-def test_a_cell_is_split_around_a_representative_without_a_reliable_estimate(tmp_path, monkeypatch):
+def test_a_cell_is_split_around_a_representative_without_a_reliable_estimate(solved, monkeypatch):
     """Owner decision 2026-12-16: one representative whose quick solve has no reliable estimate is a cell of
     its own, not judged; the rest of its cell is split around it, takes representatives of its own and is
     judged (only that piece's length is lost)."""
@@ -462,7 +481,7 @@ def test_a_cell_is_split_around_a_representative_without_a_reliable_estimate(tmp
     (make, net, ends, refs, thick), = [b[1:] for b in TB.BOARDS if b[0] == "stripline"]
     board, g, na, nb, materials = TB._setup(make, net, ends, thick)
     path = g.path(na, nb)
-    cache = X.ExtractionCache(tmp_path / "cache")
+    cache = X.ExtractionCache(solved)
     settings = X.ExtractorSettings(target_pct=5.0)
     first = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
     long = max((s for s in first.segments if s.cell is not None and len(s.cell.reps) == X.CELL_REPS
@@ -483,7 +502,7 @@ def test_a_cell_is_split_around_a_representative_without_a_reliable_estimate(tmp
     assert all(s.estimate_reliable for s in inside if s is not lost[0])
 
 
-def test_the_target_through_sweep_export_estimate_and_the_project_key(tmp_path):
+def test_the_target_through_sweep_export_estimate_and_the_project_key(tmp_path, solved):
     """si sweep, si export and the extraction estimate run at the target; a project with
     si.options.target_pct and no level asked runs the target too."""
     import json
@@ -522,7 +541,7 @@ def _edge_project(tmp_path, edge_10_90_s, name):
 
 
 @pytest.mark.parametrize("edge_10_90_s,warns", [(2.4e-9, False), (0.24e-9, True)], ids=["slow", "fast"])
-def test_the_target_s_loss_warning_follows_the_estimate(tmp_path, edge_10_90_s, warns):
+def test_the_target_s_loss_warning_follows_the_estimate(tmp_path, solved, edge_10_90_s, warns):
     """The unmodelled-loss warning at the target is given when the estimated loss is above the threshold, not
     always: on one microstrip, an edge of 3 ns (0-100 %) is below 1 % and quiet, one of 0.3 ns above it and
     warned about. The loss is the full level's within 5 % of itself, conductor and dielectric, and its upper
@@ -542,7 +561,7 @@ def test_the_target_s_loss_warning_follows_the_estimate(tmp_path, edge_10_90_s, 
     assert a["conductor_lost_pct"] > 0 and a["lost_upper_pct"] >= b["lost_pct"]
 
 
-def test_the_cells_skin_factor_changes_the_loss_estimate_only(tmp_path, monkeypatch):
+def test_the_cells_skin_factor_changes_the_loss_estimate_only(tmp_path, solved, monkeypatch):
     """Against the same run with 0.6.1's estimate (no skin factor on any cell), the document is identical but
     for the loss, the warnings and the assumptions, and the waveforms are the same bytes: a cell's L, C, Z0
     and delay, the time step and the verdicts do not depend on the skin factor."""
@@ -618,7 +637,7 @@ def test_the_skin_factors_report_progress_and_can_be_cancelled(tmp_path, monkeyp
     assert stopped.value.code == E.CANCELLED and not any("transient" in t for t in heard)
 
 
-def test_a_cell_whose_skin_factor_fails_or_does_not_apply_still_warns(tmp_path, monkeypatch):
+def test_a_cell_whose_skin_factor_fails_or_does_not_apply_still_warns(tmp_path, solved, monkeypatch):
     """Never quiet: a cell's skin solve failing, or copper too thin at the knee (no solve asked then), leaves
     the conductor loss above DC not estimated and the warning given, with the reason, however small the
     estimate is."""
@@ -651,7 +670,7 @@ def _growing_cases():
 
 @pytest.mark.parametrize("case", ["neighbour_cut", "neighbour_beyond", "reference_side_wall", "narrow_probed",
                                   "hold_4x"])
-def test_grown_cells_take_the_full_level_s_window_and_their_stated_error_covers_it(tmp_path, case):
+def test_grown_cells_take_the_full_level_s_window_and_their_stated_error_covers_it(solved, case):
     """The boards whose window grows at the other levels (copper cut by the window's edge, copper beyond it
     that couples, reference copper reaching a side wall, a window narrower than its layer's default, a 4x
     growth), at the target: each cell's window is the one the full level's walk reaches there (a cell whose
@@ -661,10 +680,11 @@ def test_grown_cells_take_the_full_level_s_window_and_their_stated_error_covers_
 
     from coppernicus.engine.si import extract as X
     make, window = _growing_cases()[case]
-    cache = X.ExtractionCache(tmp_path / "cache")
-    full = TE._channel(make(), window, cache=cache)
+    cache = X.ExtractionCache(solved)
+    full = TE._channel(make(), window, cache=cache, workers=WORKERS)
     for t_r in (0.3e-9, 1e-9):
-        ex = TE._channel(make(), window, cache=cache, settings=X.ExtractorSettings(target_pct=5.0), t_r_s=t_r)
+        ex = TE._channel(make(), window, cache=cache, settings=X.ExtractorSettings(target_pct=5.0), t_r_s=t_r,
+                         workers=WORKERS)
         assert ex.counts["cells_grown"] >= 1
         for s in ex.segments:
             there = {f.window_mm for f in full.segments
@@ -680,17 +700,20 @@ def test_grown_cells_take_the_full_level_s_window_and_their_stated_error_covers_
 
 
 @pytest.mark.parametrize("name", list(one_end_cases()))
-def test_a_section_that_grows_at_one_end_only_grows_whole_and_its_stated_error_covers_it(tmp_path, name):
+def test_a_section_that_grows_at_one_end_only_grows_whole_and_its_stated_error_covers_it(solved, name):
     """0.6.1 follow-up m4: a section whose window grows for copper near one of its ends, cut into cells that
     do not all see that copper (or one piece whose middle cut does not): the full level grows the whole
-    section, and so does the target. A cell left at its starting window stated less than its measured one."""
+    section, and so does the target. A cell left at its starting window stated less than its measured one.
+    The pour at the default window is capped at twice it here (its section reaches the 4x cap too, on meshes
+    of 650,000 nodes: tools/bench/si_target_coverage.py; hold_4x above grows to 4x)."""
     from coppernicus.engine.si import extract as X
     case = one_end_cases()[name]
-    cache = X.ExtractionCache(tmp_path / "cache")
-    full = extract(case, cache)
+    cache = X.ExtractionCache(solved)
+    cap = {"max_window_factor": 2.0} if name == "one_end_pour_default" else {}
+    full = extract(case, cache, X.ExtractorSettings(**cap), WORKERS)
     split = False
     for t_r in (0.3e-9, 1e-9):
-        ex = extract(case, cache, X.ExtractorSettings(target_pct=5.0), t_r_s=t_r)
+        ex = extract(case, cache, X.ExtractorSettings(target_pct=5.0, **cap), WORKERS, t_r_s=t_r)
         assert ex.counts["cells_grown"] >= 1
         grown = [s for s in ex.segments if s.window_mm != s.default_window_mm]
         split |= any(a.section == b.section for a, b in zip(grown, grown[1:]))
@@ -712,7 +735,7 @@ def _forced_growth(X, monkeypatch, w0):
                         lambda c, d_rel: ["NB"] if c.window_mm[1] - c.window_mm[0] < 2.02 * w0 else [])
 
 
-def test_a_cut_that_fails_at_a_grown_window_blocks_its_own_cell_only(tmp_path, monkeypatch):
+def test_a_cut_that_fails_at_a_grown_window_blocks_its_own_cell_only(solved, monkeypatch):
     """0.6.1 follow-up m8: the cut where two pieces of a cell meet raises at the doubled window, which is
     taken once the cell has grown (stripline at t_r 0.3 ns, every cell grown once). The error was raised again
     when the cell was re-cut and the whole channel was lost. Now that cell stays at its starting window,
@@ -723,7 +746,7 @@ def test_a_cut_that_fails_at_a_grown_window_blocks_its_own_cell_only(tmp_path, m
     (make, net, ends, refs, thick), = [b[1:] for b in TB.BOARDS if b[0] == "stripline"]
     board, g, na, nb, materials = TB._setup(make, net, ends, thick)
     path = g.path(na, nb)
-    cache = X.ExtractionCache(tmp_path / "cache")
+    cache = X.ExtractionCache(solved)
     settings = X.ExtractorSettings(target_pct=5.0)
     first = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
     w0 = first.segments[0].default_window_mm
@@ -757,11 +780,11 @@ def test_a_cut_that_fails_at_a_grown_window_blocks_its_own_cell_only(tmp_path, m
     assert others and all(s.window_mm > w0 and s.estimate_reliable and not s.blocking for s in others)
 
 
-def test_the_capped_sections_are_counted_once_each_not_per_cell(tmp_path):
+def test_the_capped_sections_are_counted_once_each_not_per_cell(solved):
     """0.6.1 follow-up m1: a section that reaches the window cap and is cut into several cells is one section
     in the count the service's cap warning gives, and one window_cap issue."""
     from coppernicus.engine.si import extract as X
-    ex = extract(one_end_cases()["one_end_pour_default"], X.ExtractionCache(tmp_path / "cache"),
+    ex = extract(one_end_cases()["one_end_pour_default"], X.ExtractionCache(solved),
                  X.ExtractorSettings(target_pct=5.0, max_window_factor=2.0), t_r_s=0.3e-9)
     capped = [s for s in ex.segments if s.window_capped]
     assert len(capped) >= 2 and len({s.section for s in capped}) == 1
@@ -781,7 +804,7 @@ def _failing_grown_profile(X, monkeypatch, fails):
     monkeypatch.setattr(X, "coarse_lines", coarse)
 
 
-def test_a_grown_cell_s_piece_whose_profile_fails_is_reported_not_a_crash(tmp_path, monkeypatch):
+def test_a_grown_cell_s_piece_whose_profile_fails_is_reported_not_a_crash(solved, monkeypatch):
     """Step 3 review I2: every 8h solve of the grown cells' profile fails (stripline at t_r 0.3 ns, each cell
     grown once). Before the fix, a cell of more than 3 pieces read an extraction it never solved (KeyError,
     the whole channel lost). Now each piece without a profile is a cell of its own: a non-uniform one not
@@ -792,7 +815,7 @@ def test_a_grown_cell_s_piece_whose_profile_fails_is_reported_not_a_crash(tmp_pa
     (make, net, ends, refs, thick), = [b[1:] for b in TB.BOARDS if b[0] == "stripline"]
     board, g, na, nb, materials = TB._setup(make, net, ends, thick)
     path = g.path(na, nb)
-    cache = X.ExtractionCache(tmp_path / "cache")
+    cache = X.ExtractionCache(solved)
     settings = X.ExtractorSettings(target_pct=5.0)
     first = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
     assert max(s.cell.pieces for s in first.segments) > X.CELL_REPS
@@ -809,7 +832,7 @@ def test_a_grown_cell_s_piece_whose_profile_fails_is_reported_not_a_crash(tmp_pa
     assert all(s.estimate_reliable for s in grown if s.uniform)
 
 
-def test_one_failed_profile_cut_in_a_grown_cell_loses_only_that_piece(tmp_path, monkeypatch):
+def test_one_failed_profile_cut_in_a_grown_cell_loses_only_that_piece(solved, monkeypatch):
     """Step 3 review I2, one piece: the middle 8h solve of one non-representative piece of a grown cell of
     more than 3 pieces fails. That piece becomes a cell of its own; the rest of its cell is judged."""
     import test_si_sections_batch as TB
@@ -818,7 +841,7 @@ def test_one_failed_profile_cut_in_a_grown_cell_loses_only_that_piece(tmp_path, 
     (make, net, ends, refs, thick), = [b[1:] for b in TB.BOARDS if b[0] == "stripline"]
     board, g, na, nb, materials = TB._setup(make, net, ends, thick)
     path = g.path(na, nb)
-    cache = X.ExtractionCache(tmp_path / "cache")
+    cache = X.ExtractionCache(solved)
     settings = X.ExtractorSettings(target_pct=5.0)
     first = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
     _forced_growth(X, monkeypatch, first.segments[0].default_window_mm)
@@ -845,7 +868,7 @@ def test_one_failed_profile_cut_in_a_grown_cell_loses_only_that_piece(tmp_path, 
     assert all(s.estimate_reliable for s in inside if s is not alone[0])
 
 
-def test_a_short_cell_solved_piece_by_piece_is_split_around_a_piece_without_a_reliable_estimate(tmp_path,
+def test_a_short_cell_solved_piece_by_piece_is_split_around_a_piece_without_a_reliable_estimate(solved,
                                                                                                monkeypatch):
     """Step 3 review I1: a cell of 3 pieces that waited for its situation's calibration but found fewer than
     3 representatives there (layer_change at t_r 0.3 ns) is solved piece by piece after the split stage.
@@ -858,7 +881,7 @@ def test_a_short_cell_solved_piece_by_piece_is_split_around_a_piece_without_a_re
     (make, net, ends, refs, thick), = [b[1:] for b in TB.BOARDS if b[0] == "layer_change"]
     board, g, na, nb, materials = TB._setup(make, net, ends, thick)
     path = g.path(na, nb)
-    cache = X.ExtractionCache(tmp_path / "cache")
+    cache = X.ExtractionCache(solved)
     settings = X.ExtractorSettings(target_pct=5.0)
     first = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
     short = next(s for s in first.segments if s.cell is not None and s.cell.pieces == X.CELL_REPS
@@ -886,7 +909,8 @@ def test_a_short_cell_solved_piece_by_piece_is_split_around_a_piece_without_a_re
     assert lost[0].cut_keys[1] == bad_key
 
 
-def test_a_piece_under_the_short_length_without_a_reliable_estimate_is_not_judged(tmp_path, monkeypatch):
+def test_a_piece_under_the_short_length_without_a_reliable_estimate_is_not_judged(tmp_path, solved,
+                                                                                  monkeypatch):
     """Owner ruling 2026-12-17 (step 3 review I0): a piece split out of its cell because its representative
     has no reliable estimate is not judged whatever its length, never listed as a short stretch. layer_change
     at t_r 0.3 ns: the 3-piece cell 19.5..19.7 mm, every piece under 0.1 mm; its middle piece's quick solve
@@ -938,7 +962,7 @@ def _numbers(doc):
     return out
 
 
-def test_the_full_level_on_a_project_that_sets_the_target_from_the_cli_and_mcp(tmp_path, capsys):
+def test_the_full_level_on_a_project_that_sets_the_target_from_the_cli_and_mcp(tmp_path, solved, capsys):
     """Owner ruling 2026-12-17 (step 3 review M7): the full level stays reachable from every surface on a
     project that sets si.options.target_pct: ``--full`` on si extract / solve / sweep / export (as
     ``--target 0``, not with another level), target_pct 0 in the service and on the MCP tools. Without it
