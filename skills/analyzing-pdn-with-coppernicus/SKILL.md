@@ -125,13 +125,13 @@ Signal lines (overshoot, ringing, reflections, a series resistor, IBIS models) a
      during the boot", "does it cool down in time". It needs the project's `thermal: transient:` block
      (load states, timelines, `dt_s`; docs/thermal.md): ask the user for the currents and the durations,
      never invent them. Read `estimate` first and ask before `confirm_large`. Report `max_c` and `t_s`
-     per timeline with `accuracy[].error_c` (the time-step error), the parts that add no heat capacity (`warnings`), and that these are board
-     temperatures: the die is hotter than the board under it and faster, and there is no junction
-     estimate. The times rest on estimated heat capacities, not calibrated. Judged only against the
-     limits the user set in the block. A limit passes only with the time-step error added, with every
-     state resolved by the step (two steps or more) and with every load reached; else it is in
-     `not_judged` with the reason, never a pass: when it gives `dt_s_needed`, solve again with that
-     `dt_s`. Report a state in `accuracy[].unresolved_states` as a peak that is not known.
+     per timeline with `accuracy[].error_c` (the time-step error, an estimate and not a bound), the parts
+     that add no heat capacity (`warnings`), and that these are board temperatures: the die is hotter than
+     the board under it and faster, and there is no junction estimate. The times rest on estimated heat capacities, not calibrated. Judged only against the
+     limits the user set in the block. A limit passes only with twice the time-step error added
+     (`error_margin`), with every state resolved by the step (two steps or more) and with every load
+     reached; else it is in `not_judged` with the reason, never a pass: when it gives `dt_s_needed`, solve
+     again with that `dt_s` (it may take a few tries). Report a state in `accuracy[].unresolved_states` as a peak that is not known.
    - Tolerance stack-up: `solve_tolerance(project_path)` answers "does this chip's supply stay
      within its tolerance?": per load and per side, DC drop + the source's accuracy, ripple +
      transient, and their total, against the `tol_*` / `dc_tol_*` / `ac_tol_*` the user set.

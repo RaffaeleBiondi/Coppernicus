@@ -154,6 +154,13 @@ def test_the_parts_of_a_step_assembly_are_placed(tmp_path, swap):
     assert note == ""
 
 
+def test_a_comment_inside_a_step_entity_is_no_data(tmp_path):
+    """Its apostrophe opens no string, its ; ends nothing."""
+    plain = read_model_points(step_file(tmp_path / "a.step", box_edges(100, (2, 3, 4))))
+    body = [x.replace("EDGE_CURVE(", "/* don't; #1 */ EDGE_CURVE(") for x in box_edges(100, (2, 3, 4))]
+    assert np.array_equal(read_model_points(step_file(tmp_path / "b.step", body))[0], plain[0])
+
+
 def test_what_a_file_gives_only_in_part_is_named(tmp_path):
     odd = step_file(tmp_path / "a.step", assembly(move="#40 = CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#20);"))
     points, note = read_model_points(odd)

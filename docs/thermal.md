@@ -238,18 +238,19 @@ KiCad library of your own on the network, from KiCad's settings or an environmen
 ### Accuracy
 
 Each run is solved again at half the time step. The largest difference between the two, at any
-cell and instant, gives the **time-step error**: about twice that difference, with when and where.
-It is always shown and never fails a limit, but a limit passes only with it added
-([below](#verdicts-over-time)). It is largest in the first step after a change of
-state, at the hot spots, and fades after it. A smaller `dt_s` lowers it, about in proportion: try
-`--dt` with half the step. `check_until_s` checks only the first part of long timelines (the line then
-says up to when, and no limit passes on them). It is the error of the time step alone: the grid, the
-capacities and the convection have their own.
+cell and step, gives the **time-step error**: about twice that difference, with when and where.
+**It is an estimate, not a bound.** It is always shown and never fails a limit, but a limit passes only with
+**twice** the error at its place added ([below](#verdicts-over-time)). It is largest in the first step
+after a change of state, at the hot spots, and fades after it. A smaller `dt_s` lowers it, about in
+proportion: try `--dt` with half the step. `check_until_s` checks only the first part of long timelines (the
+line then says up to when, and no limit passes on them). It is the error of the time step alone: the grid,
+the capacities and the convection have their own.
 
 It does not see a **state shorter than two time steps**: its heat is averaged over the step, at half the
 step nearly as much, and its peak is lost in both. A burst of 2 s on the example, in steps of 10 s, reads
 59 °C where it reaches 149 °C. A warning names such a state and the `dt_s` that resolves it (half
-its length or less), with or without limits. A state without heat does not count.
+its length or less), with or without limits. A state without heat does not count. A step longer than the
+time scale of the whole board (some minutes; the report gives it) can hide a peak too, and gets a warning.
 
 ### Cost first
 
@@ -278,9 +279,9 @@ Timeline three boots: 0–60 s boot, 60–90 s no heat, 90–150 s boot, 150–1
   board under U2             97.92 °C      240 s   50.12 °C
   board under U1             96.07 °C      240 s   49.06 °C
   ...
-  time-step error at most about 3.13 °C, at 0.5 s on F.Cu at (41.50, 40.50) mm (against the same run at half the step, checked over the whole timeline); a smaller dt_s than 0.5 s lowers it, about in proportion
-  PASS the board: 97.92 °C (time-step error there 3.13 °C), limit 105 °C (thermal.transient.limits.max_board_c)
-  FAIL the board under U1: 96.07 °C (time-step error there 3.13 °C), limit 85 °C, first over it at 31 s (thermal.transient.limits.max_part_c.U1)
+  time-step error about 3.13 °C (an estimate; a limit passes only with 2 times the error at its place added), at 0.5 s on F.Cu at (41.50, 40.50) mm (against the same run at half the step, checked over the whole timeline); a smaller dt_s than 0.5 s lowers it, about in proportion
+  PASS the board: 97.92 °C (estimated time-step error there 3.17 °C), limit 105 °C (thermal.transient.limits.max_board_c)
+  FAIL the board under U1: 96.07 °C (estimated time-step error there 3.16 °C), limit 85 °C, first over it at 31 s (thermal.transient.limits.max_part_c.U1)
 ```
 
 The files, in `results/` next to the project or in `--out`: per timeline
@@ -296,17 +297,21 @@ and `max_rise_c` judge the settled temperature only (a warning says so when they
 
 - The largest value over the whole timeline is compared with the limit. Above it, the limit **fails**, with
   the first instant above it (the end of that time step).
-- At it or below it, the limit **passes** only when nothing in the run can hide a higher temperature:
-  - the largest value **plus the time-step error there** is within the limit. The error is that of the board
-    under the part, or of the hottest place for `max_board_c`; when a state changes inside a time step it
-    includes the rise up to the change;
-  - every state with heat lasts at least two time steps ([Accuracy](#accuracy));
+- At it or below it, the limit **passes** only when all of this holds:
+  - the largest value **plus twice the time-step error there** is within the limit. The error is that of the
+    board under the part, or of the hottest place for `max_board_c`, and includes how far the run at half
+    the step rises above that value between two steps. It is an estimate, so it is counted twice: over
+    the timelines searched for the worst case, the peak missed was up to 1.6 times it
+    ([figures](engine-mapping.md));
+  - every state with heat lasts at least two time steps, and the step is not longer than the board's time
+    scale ([Accuracy](#accuracy));
   - the time-step check covers the whole timeline (`check_until_s` left out, or its end);
   - the power tree of every state in the timeline converged, and copper reaches every load: the heat of a
     load that is not reached is missing, so the temperature is too low.
 - Otherwise it is **not judged**, never a pass, with every reason and, when the time step is to blame, the
-  `dt_s` that would settle it (`dt_s_needed`; an estimate when it is about the error, since a smaller step
-  moves the maximum too).
+  `dt_s` to try (`dt_s_needed`). When it is about the error it may take a few tries: the maximum rises as
+  the step shrinks.
+- A board that only cools from its start is at its hottest there: nothing is added.
 - Also not judged, even above the limit: a run whose energy does not balance, and a part without a curve
   (outside the board's outline).
 - A fail by less than the time-step error stays a fail and gets a warning: a smaller `dt_s` could change it.

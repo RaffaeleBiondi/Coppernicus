@@ -11,9 +11,10 @@ those the user set.
 
 * Over the limit: a fail; the first instant is the end of the first step over it.
 * At the limit or below it: a pass only when nothing in the run can hide a higher temperature, else not
-  judged, with every reason (:func:`_doubts`): the maximum plus the time-step error there is over the
-  limit; a state too short for the time step; a timeline not checked against half the step to its end;
-  a state whose power tree did not converge; a load no copper reaches, whose heat is missing.
+  judged, with every reason (:func:`_doubts`): the maximum plus ``ERROR_MARGIN`` times the time-step
+  error there, an estimate, is over the limit; a state too short for the time step; a time step longer
+  than the board's time scale; a timeline not checked against half the step to its end; a state whose
+  power tree did not converge; a load no copper reaches, whose heat is missing.
 * Not judged either way: a run whose energy does not balance, a part without a curve.
 
 A fail closer to its limit than the time-step error is said in ``warnings``.
@@ -29,6 +30,7 @@ import numpy as np
 
 from coppernicus.maps import safe_file_name
 from coppernicus.thermal_transient import (
+    ERROR_MARGIN,
     MIN_STATE_STEPS,
     NO_CAPACITY,
     SavedMaps,
@@ -83,7 +85,9 @@ def judge(result: ThermalTransientResult, options: ThermalTransientOptions
                 verdicts.append({**entry, "first_exceeded_s": float(run.times_s[over[0]]), "status": "fail"})
                 notes += _near(name, target, top, float(limit), error)
                 continue
-            reasons, dt_s = _doubts(result, run, top, float(limit), error)
+            # A board that only cools is at its hottest at the start, which is given: nothing to doubt.
+            cools = not run.heat_w.any() and int(curve.argmax()) == 0
+            reasons, dt_s = ([], None) if cools else _doubts(result, run, top, float(limit), error)
             if reasons:
                 not_judged.append({**entry, "reason": "; ".join(reasons), "dt_s_needed": dt_s})
             else:
@@ -116,12 +120,20 @@ def _doubts(result: ThermalTransientResult, run: ThermalRun, top: float, limit: 
     elif not run.check.whole_span:
         reasons.append(f"the time-step error is not known after {run.check.until_s:g} s: the check against "
                        f"half the step stops there (check_until_s), before the end at {end:g} s")
-    if error is not None and top + error > limit:
-        # The error goes with the step; a step under a hundredth of this one is no advice.
-        dt_s = round_down(run.dt_s * (limit - top) / error) if limit - top > error / 100 else None
+    if result.step_too_long(run):
+        steps.append(round_down(result.lumped_tau_s))
+        reasons.append(f"the time step, {run.dt_s:g} s, is longer than the time scale of the whole board, "
+                       f"{result.lumped_tau_s:.3g} s, so the time-step error may be much larger than stated "
+                       f"(it takes a dt_s of {steps[-1]:g} s or less)")
+    margin = 0.0 if error is None else ERROR_MARGIN * error
+    if top + margin > limit:
+        # The error goes with the step. Half of what is left goes to the maximum, which rises as the step
+        # shrinks. A step under a hundredth of this one is no advice.
+        share = (limit - top) / margin / 2
+        dt_s = round_down(run.dt_s * share) if share > 0.01 else None
         steps += [] if dt_s is None else [dt_s]
-        reasons.append(f"its maximum, {top:.2f} °C, is within the limit, but not with the time-step error "
-                       f"there added, {error:.3g} °C: "
+        reasons.append(f"its maximum, {top:.2f} °C, is within the limit, but not with {ERROR_MARGIN:g} times "
+                       f"the estimated time-step error there added, {ERROR_MARGIN:g} × {error:.3g} °C: "
                        + ("it is too close to the limit for a smaller dt_s to tell" if dt_s is None else
                           f"a dt_s of about {dt_s:g} s or less could tell"))
     return reasons, min(steps, default=None)
@@ -153,7 +165,8 @@ def _verdict(verdicts: Sequence[Mapping[str, Any]],
             f"{_target(e['target'])} in {e['timeline']} ({e['reason']})" for e in not_judged) + "."
     if not verdicts:
         return "not_judged", "No limits set: nothing is judged."
-    return "pass", "Every limit holds over the whole of every timeline, the time-step error included."
+    return "pass", (f"Every limit holds over the whole of every timeline, with {ERROR_MARGIN:g} times the "
+                    "estimated time-step error added.")
 
 
 # ---------------------------------------------------------------------- the document
@@ -178,7 +191,8 @@ def _accuracy(name: str, run: ThermalRun, short: Mapping[str, float]) -> Dict[st
         "timeline": name, "error_c": c.error_c, "difference_c": c.difference_c, "t_s": c.t_s, "x_mm": c.x_mm,
         "y_mm": c.y_mm, "layer": c.layer, "until_s": c.until_s, "whole_span": c.whole_span, "dt_s": run.dt_s,
         "unresolved_states": list(short),
-        "text": (f"time-step error at most about {c.error_c:.3g} °C, at {c.t_s:g} s on {c.layer} at "
+        "text": (f"time-step error about {c.error_c:.3g} °C (an estimate; a limit passes only with "
+                 f"{ERROR_MARGIN:g} times the error at its place added), at {c.t_s:g} s on {c.layer} at "
                  f"({c.x_mm:.2f}, {c.y_mm:.2f}) mm (against the same run at half the step, checked {span}); "
                  f"a smaller dt_s than {run.dt_s:g} s lowers it, about in proportion"
                  + (f"; {left_out}" if left_out else ""))}
@@ -228,7 +242,7 @@ def transient_summary(result: ThermalTransientResult, options: ThermalTransientO
     est = result.estimate
     return {
         "kind": "thermal_transient", "verdict": verdict, "verdict_note": note, "verdicts": verdicts,
-        "not_judged": not_judged,
+        "not_judged": not_judged, "error_margin": ERROR_MARGIN,
         "limits": {**({} if options.max_board_c is None else {"max_board_c": options.max_board_c}),
                    **({"max_part_c": dict(options.max_part_c)} if options.max_part_c else {})},
         "accuracy": [_accuracy(n, run, result.short_states(run)) for n, run in result.runs.items()
@@ -293,7 +307,8 @@ def transient_text(doc: Mapping[str, Any]) -> List[str]:
         def found(v: Mapping[str, Any]) -> str:
             if v["max_c"] is None:
                 return ""
-            error = "" if v["error_c"] is None else f" (time-step error there {v['error_c']:.3g} °C)"
+            error = ("" if v["error_c"] is None else
+                     f" (estimated time-step error there {v['error_c']:.3g} °C)")
             return f": {v['max_c']:.2f} °C{error}"
         for v in (v for v in doc["verdicts"] if v["timeline"] == name):
             first = "" if v["first_exceeded_s"] is None else f", first over it at {v['first_exceeded_s']:g} s"
@@ -385,7 +400,7 @@ def write_curves_png(result: ThermalTransientResult, options: ThermalTransientOp
         ax.axhline(options.max_board_c, color="0.15", ls="--", lw=0.9,
                    label=f"limit of the board, {options.max_board_c:g} °C")
     ax.set_ylabel("board temperature (°C)")
-    error = "" if run.check is None else f" (time-step error at most about {run.check.error_c:.2g} °C)"
+    error = "" if run.check is None else f" (estimated time-step error {run.check.error_c:.2g} °C)"
     left_out = short_states_text(result.short_states(run))
     ax.set_title(_plain(f"Board temperature over time — {run.name}{error}"
                         + (f"\n{left_out}" if left_out else "")), fontsize=11)

@@ -656,7 +656,7 @@ Guide: [thermal.md](thermal.md#temperature-over-time).
 | G, the conductances | KiPI's `BoardThermalModel` matrix, taken while it builds its own model (`engine.thermal.thermal_matrix`) | refused when KiPI's version, signatures or source are not the pinned ones, or the matrix fails its checks |
 | P, the heat of a state | `solve_tree` with the state's loads, then the heat of Task 8 (`engine.thermal._heat`) | fixed while the state lasts; copper at `copper_temp_c` |
 | C, the heat capacity | ours: copper, laminate, parts (`engine.part_bodies`) | a part marked DNP, or without a readable 3D model, adds none unless `parts` gives it |
-| time | ours: implicit Euler, and again at dt/2 | `error_c` = 2 × the largest difference, over the board and under each part; `between_c`, the rise up to a change of state inside a step |
+| time | ours: implicit Euler, and again at dt/2 | `error_c` = 2 × the largest difference, over the board and under each part; `between_c`, how far this run plus 2 × the difference, where the run at dt/2 is hotter (read at mid-step too, against the straight line between the step's ends), goes above the run's maximum |
 
 `thermal.iterations`, `max_temp_c` and `max_rise_c` are not used. Verdicts
 (`coppernicus.thermal_transient_doc.judge`), only for a limit in `transient: limits:`:
@@ -664,15 +664,24 @@ Guide: [thermal.md](thermal.md#temperature-over-time).
 | Case | Entry |
 |---|---|
 | the curve goes above the limit | `verdicts`, `fail`, `first_exceeded_s` = the end of the first step above it |
-| it stays at or below it with `error_c` + `between_c` of that place added, and none of the next row | `verdicts`, `pass` |
-| it stays at or below it, but: not with that error added; a state with heat is shorter than two steps; the dt/2 check is off or stops before the end; a state did not converge; a state has a load no copper reaches | `not_judged` with every reason and `dt_s_needed` (exit 3), never a pass |
+| it stays at or below it with 2 × (`error_c` + `between_c`) of that place added, and none of the next row | `verdicts`, `pass` |
+| it stays at or below it, but: not with that added; a state with heat is shorter than two steps; the step is longer than the board's time scale; the dt/2 check is off or stops before the end; a state did not converge; a state has a load no copper reaches | `not_judged` with every reason and `dt_s_needed` (exit 3), never a pass |
 | the energy does not balance; the part has no curve | `not_judged`, above the limit too |
-| a fail by less than that error | the fail stands, a warning says so |
+| a fail by less than `error_c` + `between_c` | the fail stands, a warning says so |
 
-The peak missed, against steps 40 times smaller, was at most 1.06 of that error on the parts that heat and
-the hottest cell (two synthetic boards, steps of 0.02 to 40 s, states of 2 to 20 steps, starting and
-ending anywhere in a step), and 1.25 on parts warmed mostly through the board (1.8 on one that warms by
-about 0.1 °C or less). For states shorter than two steps it was up to 7 times.
+Why twice (`thermal_transient.ERROR_MARGIN`): the error is an estimate, not a bound. The peak missed, over
+`error_c` + `between_c`, on two synthetic boards (the hottest cell, the parts that heat, and the parts warmed
+through the board; states of two steps or more, starting and ending anywhere in a step):
+
+| Set | Grid | Worst | With `error_c` alone |
+|---|---|---|---|
+| bursts and sequences of the example's states, steps of 0.3 to 40 s, against steps 40 times smaller | 1, 2, 4 mm | 0.74 | 2.00 |
+| timelines a search changed step by step to make it worse (heat moving between parts, hot starts), against the exact solution | 1, 2, 4 mm | 1.6 | 4.9 |
+
+The worst ones have a step near the time scale of the whole board; a longer one is not judged. With a step of
+a sixth of it or less the worst was 1.4. Four or six steps per state in place of two did not lower the worst.
+States shorter than two steps were not searched: without the rule on them the peak is lost, up to 7 times the
+error.
 
 The document (`kind: thermal_transient`): `verdict`, `verdict_note`, `verdicts`, `not_judged`, `limits`,
 `accuracy`, `timelines`, `states`, `heat_capacity`, `board_time_scale_s`, `estimate`, `warnings`,

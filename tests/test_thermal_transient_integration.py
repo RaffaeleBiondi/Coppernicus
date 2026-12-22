@@ -70,7 +70,7 @@ def test_a_limit_is_judged_on_the_largest_value_with_the_first_instant_over_it(s
     assert doc["verdict"] == "fail" and "the board in cold start" in doc["verdict_note"]
 
 
-def test_a_limit_passes_only_with_the_time_step_error_added(solved):
+def test_a_limit_passes_only_with_twice_the_time_step_error_added(solved):
     result, _ = solved
     runs = result.runs.values()
     for limits, tops in (
@@ -79,7 +79,7 @@ def test_a_limit_passes_only_with_the_time_step_error_added(solved):
             (lambda x: {"max_part_c": {"J1": x}}, [(p.max_c.max(), p.error_c + p.between_c)
                                                    for p in (r.part("J1") for r in runs)])):
         for k, (top, error) in enumerate((float(t), float(e)) for t, e in tops):
-            for limit, status in ((top + error * 1.001, "pass"), (top + error * 0.99, "not judged"),
+            for limit, status in ((top + error * 2.001, "pass"), (top + error * 1.99, "not judged"),
                                   (top, "not judged"), (top - error * 0.5, "fail"),
                                   (top - 2 * error, "fail")):
                 verdicts, not_judged, notes = judge(*limited(solved, **limits(limit)))
@@ -90,9 +90,9 @@ def test_a_limit_passes_only_with_the_time_step_error_added(solved):
                 near = [n for n in notes if name in n]
                 assert bool(near) is (status == "fail" and limit > top - error)
                 if status == "not judged":
-                    assert "not with the time-step error there added" in mine["reason"]
+                    assert "not with 2 times the estimated time-step error there added" in mine["reason"]
                     if limit > top:            # a step that brings the error into what is left
-                        assert mine["dt_s_needed"] == pytest.approx(10 * (limit - top) / error, rel=0.01)
+                        assert mine["dt_s_needed"] == pytest.approx(10 * (limit - top) / error / 4, rel=0.01)
                         assert f"a dt_s of about {mine['dt_s_needed']:g} s or less" in mine["reason"]
                     else:
                         assert mine["dt_s_needed"] is None and "too close" in mine["reason"]
@@ -116,6 +116,26 @@ def test_a_limit_does_not_pass_on_a_part_not_checked(solved):
         assert (left["error_c"] is None) is (check is None)
         verdicts, not_judged, _ = judge(other, dataclasses.replace(options, max_board_c=30.0))
         assert [v["status"] for v in verdicts] == ["fail"] and not_judged == []     # over it all the same
+
+
+def test_a_step_longer_than_the_boards_time_scale_does_not_pass(solved):
+    result, options = limited(solved, max_board_c=900.0)
+    slow = copy.copy(result)
+    slow.lumped_tau_s = 4.0                                    # the runs' step is 10 s
+    verdicts, not_judged, _ = judge(slow, options)
+    assert verdicts == [] and {e["dt_s_needed"] for e in not_judged} == {4.0}
+    assert "longer than the time scale of the whole board" in not_judged[0]["reason"]
+
+
+def test_a_board_that_only_cools_is_judged_on_its_start(solved):
+    result, options = limited(solved, max_board_c=100.0)
+    run = result.runs["cold start"]
+    cools = copy.copy(result)
+    cools.runs = {"cold start": dataclasses.replace(run, heat_w=np.zeros_like(run.heat_w),
+                                                    board_max_c=np.linspace(99.9, 30, len(run.times_s)))}
+    assert [v["status"] for v in judge(cools, options)[0]] == ["pass"]
+    cools.runs["cold start"].heat_w[3] = 0.1
+    assert judge(cools, options)[0] == []
 
 
 def test_what_cannot_be_judged_is_never_a_pass(solved):
@@ -226,10 +246,37 @@ def test_the_example_through_the_command(tmp_path, capsys):
     assert all(abs(v["max_c"] - v["limit_c"]) >= 5 for v in doc["verdicts"])
     assert all(v["error_c"] < 5 for v in doc["verdicts"])
     assert not [w for w in doc["warnings"] if "could change its verdict" in w]
+    # The error is said to be an estimate wherever it is shown, with what a pass adds.
+    assert doc["error_margin"] == 2 and "an estimate" in doc["accuracy"][0]["text"]
+    assert "2 times the error at its place added" in doc["accuracy"][0]["text"]
     assert 0 < doc["verdicts"][3]["first_exceeded_s"] < 60               # in the first boot
     assert doc["kind"] == "thermal_transient" and doc["mesher"]["name"]
     assert doc["estimate"]["exceeds_memory"] is False
     assert json.loads((tmp_path / "o" / f"{STEM}_thermal_transient_summary.json").read_text("utf-8")) == doc
+
+
+def test_a_part_warmed_through_the_board_does_not_pass_on_half_its_error(tmp_path, capsys):
+    """U3 makes no heat. With the boot from 40 to 60 s it reaches 35.3 °C; steps of 10 s read 33.3 °C, 2 °C
+    too low, where the differences at the steps' ends alone say 1.06 °C. Following dt_s_needed gives the
+    right verdict, both ways."""
+    def warmed(limit):
+        def change(p):
+            t = p.thermal_transient
+            t.timelines = {"boot": [TimelineStep(0, 40, None), TimelineStep(40, 60, "boot"),
+                                    TimelineStep(60, 300, None)]}
+            t.dt_s, t.save_at_s, t.max_board_c, t.max_part_c = 10.0, [60], None, {"U3": limit}
+        return edited(tmp_path, change)
+    for limit, end in ((34.6, "fail"), (37.0, "pass")):
+        path, dt, first = warmed(limit), "10", None
+        for _ in range(5):
+            _, doc, _ = run_json(capsys, path, "--dt", dt, "--out", tmp_path / "o", "--no-maps")
+            first = first or doc
+            if doc["verdict"] != "not_judged":
+                break
+            dt = str(doc["not_judged"][0]["dt_s_needed"])
+        assert first["verdict"] == "not_judged" and first["not_judged"][0]["max_c"] < 33.5
+        assert first["not_judged"][0]["max_c"] + first["not_judged"][0]["error_c"] > 35.3
+        assert doc["verdict"] == end, (limit, dt)
 
 
 def burst(project):
@@ -242,13 +289,12 @@ def burst(project):
 
 
 def test_a_burst_shorter_than_the_step_does_not_pass(tmp_path, capsys):
-    """Steps of 10 s average it down to 59 °C, with a time-step error of 37 °C: under the limit of 100 °C
-    together, while it reaches 149 °C."""
+    """Steps of 10 s average it down to 59 °C, while it reaches 149 °C."""
     path = edited(tmp_path, burst)
     page = tmp_path / "page.html"
     code, doc, _ = run_json(capsys, path, "--dt", "10", "--out", tmp_path / "o", "--html", page)
     [left] = doc["not_judged"]
-    assert left["max_c"] + left["error_c"] < 100
+    assert left["max_c"] < 60
     assert code == EXIT_NOT_JUDGED and doc["verdict"] == "not_judged" and doc["verdicts"] == []
     assert "state boot lasts 2 s" in left["reason"] and left["dt_s_needed"] == 1
     assert any("state boot lasts 2 s" in w and "dt_s of 1 s or less" in w for w in doc["warnings"])

@@ -728,18 +728,21 @@ one a file has): the user writes it, or you edit the project file as text with t
 - `timelines[]`: `board` (the hottest cell), `probes[]` and `parts[]` (the hottest ten, and each with a
   limit), each with `max_c`, `t_s` (when) and `end_c`; `saved[]` the hottest cell per layer at each saved
   instant; `energy`; `csv_file` (every curve), `png_file`, `map_files`.
-- `accuracy[]`: per `timeline`, the time-step error `error_c`, `t_s`, `x_mm`, `y_mm`, `layer` (when and
+- `accuracy[]`: per `timeline`, the time-step error `error_c` (an estimate, not a bound), `t_s`, `x_mm`, `y_mm`, `layer` (when and
   where), `until_s` and `whole_span` (false: only the first part was checked), `unresolved_states` (shorter
   than two time steps: their peak is lost and `error_c` does not cover it). Give it with the result; a
   smaller `dt_s` lowers it.
 - `verdicts[]`: `timeline`, `target` (`board` or a part), `limit_c`, `max_c`, `error_c` (the time-step
   error at that target), `first_exceeded_s`, `status` (`pass` or `fail`), `source`. Empty when the user set
-  no limit: say so, never suggest a number as if it were one of theirs. A pass holds with `error_c` added.
+  no limit: say so, never suggest a number as if it were one of theirs. A pass holds with `error_margin` (2) times
+  `error_c` added.
 - `not_judged[]`: a limit whose maximum is below it, but which something could hide: `max_c`, `error_c`,
-  `reason` (the error reaches the limit, a state too short for the step, a part of the timeline not
+  `reason` (twice the error reaches the limit, a state too short for the step, a step longer than the
+  board's time scale, a part of the timeline not
   checked, a power tree not converged, a load not reached whose heat is missing) and `dt_s_needed`, the
   time step to try again with (null when the step is not to blame). Never a pass: solve again with
-  `dt_s: dt_s_needed`, after telling the user that the time goes up in proportion.
+  `dt_s: dt_s_needed`, after telling the user that the time goes up in proportion. It may take a
+  few tries, since the maximum rises as the step shrinks.
 - `states[]` (`heat_w`, `heat_by_kind_w`, `converged`), `heat_capacity`, `board_time_scale_s`,
   `parts_file` (every part's heat capacity and its source), `warnings`, `assumptions`.
 - **What to tell the user**: these are board temperatures, the die is hotter and faster than the board
