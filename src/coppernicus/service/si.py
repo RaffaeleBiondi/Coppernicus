@@ -2019,11 +2019,11 @@ def _thresholds_of(ch: SiChannel) -> Tuple[Dict[str, Any], List[str]]:
     return out, notes
 
 
-#: At the accuracy target every cell's loss is estimated without the skin effect (owner ruling 2026-12-17)
-TARGET_LOSS_NOTE = ("accuracy target: each cell's loss is estimated on its own quick-level extraction, "
-                    "without the skin effect, so the conductor loss above DC is not estimated there and the "
-                    "unmodelled-loss warning is always given at the target; a per-cell skin estimate is "
-                    "planned for 0.6.2")
+#: How the loss of an accuracy target's cells is estimated (an assumption of the result).
+TARGET_LOSS_NOTE = ("accuracy target: each cell's loss is estimated with its own Z0 and C_tand and the skin "
+                    "factor of one cut (its extraction's: the median representative's, or its situation's), "
+                    "solved in vacuum at the full level's mesh levels; the copper's variation along the cell "
+                    "is not in the skin factor's error")
 
 
 def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: ExtractorSettings,
@@ -2037,14 +2037,24 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
     ``workers``: cached and in parallel, never one uncached solve after another), read with the matrices'
     own estimate (the numbers the in-place re-extraction gave). A cell of the accuracy target (its
     ``cell``) is estimated on its own cut's cross-section (its median representative's) with its own
-    extraction, as a quick section is on its own: nothing is solved for it."""
+    extraction, whose Z0 and C_tand stay as they are, and that cut's skin factor, solved alone
+    (``extract.skin_factors``: cached and pooled in the same way) where the copper is thick enough for one."""
     from coppernicus.engine.si import loss as LS
-    from coppernicus.engine.si.extract import cut_cross_section, extract_cuts, full_level_settings
+    from coppernicus.engine.si.extract import (
+        cut_cross_section,
+        extract_cuts,
+        full_level_settings,
+        skin_factors,
+    )
     from coppernicus.engine.si.xsection import ROLE_SIGNAL
     full = full_level_settings(settings)
     estimates, lengths, skipped = [], [], []
     rows, wanted = [], {}
-    cells = 0
+    cells, skin_cuts = 0, {}
+    try:
+        delta_mm = 1e3 * LS.skin_depth_m(stackup.copper_resistivity_at(temp_c), LS.knee_frequency_hz(t_r_s))
+    except ValueError:                                 # no estimate at all: each segment says why below
+        delta_mm = None
     for P in inputs.paths:
         for seg in P.extraction.segments:
             length = float(seg.end_mm - seg.start_mm)
@@ -2057,6 +2067,8 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
             if getattr(seg, "cell", None) is not None and seg.cut is not None:
                 xs = cut_cross_section(seg.cut, full).section   # a cell: its own cut and extraction
                 cells += 1
+                if delta_mm is not None and LS.skin_limit(xs, delta_mm) is None:
+                    skin_cuts[seg.cut.key] = seg.cut
             elif tuple(seg.extraction.names) != tuple(c.name for c in xs.conductors if c.role == ROLE_SIGNAL):
                 own = P.extraction.sections.sections[seg.section].cut      # another section's cut
             if own is not None:
@@ -2064,10 +2076,16 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
             rows.append((seg, xs, own, length, where))
     batch = (extract_cuts(list(wanted.values()), full, cache=cache, workers=workers,
                           stage="loss estimate, full-accuracy cuts") if wanted else None)
+    skins = (skin_factors(list(skin_cuts.values()), full, cache=cache, workers=workers,
+                          stage="loss estimate, skin factors") if skin_cuts else {})
     for seg, xs, own, length, where in rows:
         try:
             if own is None:
-                est = LS.loss_estimate(xs, stackup, t_r_s=t_r_s, temp_c=temp_c, extraction=seg.extraction)
+                e = seg.extraction
+                if getattr(seg, "cell", None) is not None and seg.cut is not None and seg.cut.key in skins:
+                    skin, why = skins[seg.cut.key]
+                    e = dataclasses.replace(e, skin=skin, skin_reason=why)
+                est = LS.loss_estimate(xs, stackup, t_r_s=t_r_s, temp_c=temp_c, extraction=e)
             else:
                 e = batch.extractions.get(own.key)                          # type: ignore[union-attr]
                 if e is None:
@@ -2082,8 +2100,6 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
         estimates.append(est)
         lengths.append(length)
     warnings = [f"loss not estimated on {s}: the unmodelled loss is not known there" for s in skipped]
-    if cells:                                  # owner ruling 2026-12-17 (step 3 review M10): said plainly
-        warnings.append(f"{TARGET_LOSS_NOTE} ({cells} cell(s) here)")
     if not estimates:
         return ({"estimated": False, "not_estimated_segments": skipped, "warn": True},
                 [], warnings + ["no line segment's loss could be estimated: the transient's accuracy against "
@@ -2093,7 +2109,8 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
            "lost_upper_pct": ch.lost_upper_pct, "conductor_lost_pct": ch.conductor_lost_pct,
            "dielectric_lost_pct": ch.dielectric_lost_pct, "threshold_pct": ch.threshold_pct,
            "warn": bool(ch.warn or skipped), "not_estimated_segments": skipped}
-    return doc, list(ch.assumptions), warnings + list(ch.warnings)
+    notes = list(ch.assumptions) + ([f"{TARGET_LOSS_NOTE} ({cells} cell(s) here)"] if cells else [])
+    return doc, notes, warnings + list(ch.warnings)
 
 
 def _section_doc(s) -> Dict[str, Any]:

@@ -5,6 +5,25 @@ line, the MCP server or the GitHub Action. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Coppernicus is pre-alpha: check its
 results against your own judgement.
 
+## Unreleased
+
+### Changed
+
+- **The unmodelled-loss warning at the SI accuracy target is now informative.** Each cell's loss takes
+  the skin effect from one of its own cuts, solved in the worker pool and cached, so the warning is
+  given when the estimated loss is above `waveform_error_pct_of_swing` or a stretch cannot be
+  estimated, not always. Z0, delays, waveforms and verdicts are unchanged. A cold `si solve` at the
+  target takes longer (one more solve per cell); a warm one does not
+  ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
+
+### Fixed
+
+- **The conductor-loss estimate no longer changes between reliable and not reliable with the mesh.**
+  Its box check compares the three boxes on one mesh instead of three: re-meshing moved the
+  check by up to 0.2 %, now by about 0.003 %. Some lines that always got the unmodelled-loss warning for this
+  reason no longer do; the rule and its threshold are the same. Cached full-level extractions are
+  solved again.
+
 ## 0.6.1 (2026-12-17)
 
 ### Added

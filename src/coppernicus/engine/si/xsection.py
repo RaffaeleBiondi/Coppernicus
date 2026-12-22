@@ -546,9 +546,11 @@ def _snap(a: np.ndarray) -> np.ndarray:
     return np.round(a * (1 / GRID_MM)) / (1 / GRID_MM)
 
 
-def _pslg(prep: _Prepared, s: MeshSettings):
+def _pslg(prep: _Prepared, s: MeshSettings, walls: Sequence[object] = ()):
     """The planar straight-line graph: (vertices (V, 2), segments (S, 2), owner per segment (−1 a
-    dielectric interface, k conductor k, len(conductors) the box), hole seeds (H, 2))."""
+    dielectric interface, k conductor k, len(conductors) the box), hole seeds (H, 2)). ``walls``: polygons
+    whose outlines are mesh edges too, outside the copper (:func:`solve_vacuum_nested`'s inner boxes;
+    owner −1)."""
     b = prep.section.box
     lines = [prep.box.exterior]
     split = OUTLINE_SPLIT * s.h_near_mm
@@ -566,6 +568,7 @@ def _pslg(prep: _Prepared, s: MeshSettings):
     for _, region in prep.coats:
         if not region.is_empty:
             lines.append(region.boundary.difference(all_polys))
+    lines.extend(w.exterior.difference(all_polys) for w in walls)
     noded = shapely.union_all([g for g in lines if not g.is_empty], grid_size=GRID_MM)
     pairs = []
     for g in _parts(noded):
@@ -599,8 +602,8 @@ def _backend():
     return registry.get(MESHER)
 
 
-def _mesh(prep: _Prepared, s: MeshSettings):
-    verts, segs, owner, seeds = _pslg(prep, s)
+def _mesh(prep: _Prepared, s: MeshSettings, walls: Sequence[object] = ()):
+    verts, segs, owner, seeds = _pslg(prep, s, walls)
     signal_copper = shapely.union_all([g for i in prep.meshed_as_signal
                                        for g in (prep.polys[i], *prep.segs[i]) if not g.is_empty])
     h_near, h_far, grading = s.h_near_mm, s.h_far_mm, s.grading
@@ -899,6 +902,78 @@ def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> Cro
         floating_names=tuple(section.conductors[i].name for i in prep.floating),
         floating_potential_v=v_float,
         vacuum_surface=_surface_charge(pts, tris, node, q0_nodes, section, prep.signals))
+
+
+@dataclass(frozen=True, eq=False)
+class VacuumSolve:
+    """One vacuum solve (:func:`solve_vacuum_nested`): the signal conductors' ``names``, C0 (F/m) and the
+    charge on the copper and the box (:class:`SurfaceCharge`), as :class:`CrossSectionResult` has them;
+    the domain ``box`` it was solved in, the ``nodes`` of its part of the mesh and ``field_edge_mm``
+    (:class:`MeshStats`', with the vacuum field)."""
+    names: Tuple[str, ...]
+    c0_f_per_m: np.ndarray
+    vacuum_surface: SurfaceCharge
+    box: DomainBox
+    nodes: int
+    field_edge_mm: float
+
+
+def solve_vacuum_nested(section: CrossSection, inner: Sequence[DomainBox] = (),
+                        settings: MeshSettings = MeshSettings()) -> Tuple[VacuumSolve, ...]:
+    """The vacuum solve of ``section`` in each box of ``inner`` and in its own box, on ONE mesh: the
+    section's box is meshed once with the inner boxes' walls as mesh edges, and each inner box takes the
+    triangles inside it, its wall at 0 V. So what changes from one box to the next is the domain only: the
+    mesh at the copper is the same, node by node, and its noise cancels in the differences (the skin
+    factor's box check, :mod:`coppernicus.engine.si.loss`). The dielectrics and coats are left out (they
+    are not in the vacuum field), so their interfaces do not refine the mesh. Each inner box must hold
+    every signal and floating conductor and lie strictly inside the section's box. Raises as
+    :func:`solve`."""
+    section = replace(section, dielectrics=(), coats=())
+    prep = _prepare(section)
+    s, _ = _resolve(settings, prep)
+    walls = [shapely.box(b.x0_mm, b.z0_mm, b.x1_mm, b.z1_mm) for b in inner]
+    for b, w in zip(inner, walls):
+        if not shapely.contains_properly(prep.box, w):
+            raise ValueError(f"the inner box {b} must lie strictly inside the section's box {section.box}")
+        for i in prep.meshed_as_signal:
+            if not shapely.contains_properly(w, shapely.union_all([prep.polys[i], *prep.segs[i]])):
+                raise ValueError(f"conductor {section.conductors[i].name!r} must lie inside the inner box "
+                                 f"{b}")
+    pts, tris, verts, segs, owner, _ = _mesh(prep, s, walls)
+    area = _check_mesh(pts, tris, prep)
+    ke = _element_matrices(pts, tris, area)
+    cent = pts[tris].mean(axis=1)
+    mid = shapely.points(verts[segs].mean(axis=1))
+    n_c = len(prep.polys)
+    out = []
+    for b, wall in (*zip(inner, walls), (section.box, prep.box)):
+        inside = shapely.contains_xy(wall, cent[:, 0], cent[:, 1])
+        used, local = np.unique(tris[inside], return_inverse=True)
+        p, t = pts[used], local.reshape(-1, 3)
+        own = np.where(owner == n_c, -1, owner)                 # this solve's box is ``wall``, set next
+        own[(own < 0) & shapely.dwithin(wall.exterior, mid, _TAG_MM)] = n_c
+        node = _node_owner(p, t, verts, segs, own, prep)
+        for i in prep.meshed_as_signal:
+            if not np.any(node == i):
+                raise RuntimeError(f"conductor {section.conductors[i].name!r} has no mesh node")
+        k_0 = _assemble(ke[inside], t, np.full(len(t), epsilon_0), len(p))
+        floats = np.zeros(n_c + 1, dtype=bool)
+        floats[prep.floating] = True
+        fixed = np.flatnonzero((node >= 0) & ~floats[node])
+        free = np.flatnonzero(node < 0)
+        phi_fixed = (node[fixed][:, None] == np.asarray(prep.signals)[None, :]).astype(float)
+        if prep.floating:
+            phi, _ = _potentials_floating(k_0, free, fixed, phi_fixed,
+                                          [np.flatnonzero(node == i) for i in prep.floating])
+        else:
+            phi = _potentials(k_0, free, fixed, phi_fixed)
+        q0 = np.asarray(k_0 @ phi)
+        c0 = np.stack([q0[node == i].sum(axis=0) for i in prep.signals])
+        _positive_definite(c0, "C0")
+        out.append(VacuumSolve(tuple(section.conductors[i].name for i in prep.signals), c0,
+                               _surface_charge(p, t, node, q0, section, prep.signals), b, len(p),
+                               _field_edge_mm(p, t, ke[inside], np.full(len(t), epsilon_0), phi)))
+    return tuple(out)
 
 
 def resolved(section: CrossSection, settings: MeshSettings = MeshSettings()) -> MeshSettings:

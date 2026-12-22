@@ -157,7 +157,7 @@ from scipy.constants import epsilon_0, mu_0
 import coppernicus
 from coppernicus.engine.board import Board
 from coppernicus.engine.meshing import session as mesher_session
-from coppernicus.engine.si.loss import SkinFactor, SkinNotApplicable, skin_factor
+from coppernicus.engine.si.loss import SkinFactor, SkinNotApplicable, skin_factor, skin_factor_of_section
 from coppernicus.engine.si.sections import (
     EVENT_TOL_MM,
     GRID_MM,
@@ -3035,8 +3035,28 @@ def _new_pool(workers: int):
     return ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
 
 
+def _skin_job(cut: Cut, settings: ExtractorSettings) -> dict:
+    """A cut's skin factor from its vacuum field alone (``loss.skin_factor_of_section``) as its cache entry:
+    ``skin`` (None: it does not apply to the cut, ``skin_reason`` says why). Also a pool worker's job."""
+    def one(c: Cut) -> SkinFactor:
+        return skin_factor_of_section(cut_cross_section(c, settings).section, settings.mesh, settings.control)
+    try:
+        try:
+            skin = one(cut)
+        except RuntimeError as first:
+            if not _mesher_refused(first):
+                raise
+            try:                        # once: the copper on the PSLG's own grid, as a cut's extraction
+                skin = one(_snapped(cut.oriented()))
+            except (ValueError, RuntimeError):
+                raise first from None
+    except SkinNotApplicable as err:    # a property of the section: stored with its reason
+        return {"skin": None, "skin_reason": str(err)}
+    return {"skin": skin.to_json(), "skin_reason": None}
+
+
 #: The pool jobs under the memory admission (:class:`_Runner`).
-_ADMITTED = (_extract_worker, _coarse_job)
+_ADMITTED = (_extract_worker, _coarse_job, _skin_job)
 
 
 class _Batch:
@@ -3144,6 +3164,60 @@ def extract_cuts(cuts: Sequence[Cut], settings: Optional[ExtractorSettings] = No
     counts = {k: after[k] - before.get(k, 0) for k in after}
     counts.update(solves=batch.solves, cut_hits=batch.hits, distinct_cuts=len(batch.done) + len(batch.failed))
     return CutBatch(dict(batch.done), dict(batch.failed), counts)
+
+
+def _stored_skin(stored: Optional[dict]) -> Optional[Tuple[Optional[SkinFactor], Optional[str]]]:
+    """A stored skin entry's (factor, why it is missing), or None when the entry is not one (a miss)."""
+    if not isinstance(stored, dict) or "skin" not in stored:
+        return None
+    reason = stored.get("skin_reason")
+    if stored["skin"] is None:
+        return (None, reason) if isinstance(reason, str) else None
+    try:
+        return SkinFactor.from_json(stored["skin"]), None
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def skin_factors(cuts: Sequence[Cut], settings: Optional[ExtractorSettings] = None, *,
+                 cache: Optional[ExtractionCache] = None, workers: int = 1, progress: JobProgress = None,
+                 stage: str = "skin factors") -> Dict[str, Tuple[Optional[SkinFactor], Optional[str]]]:
+    """The skin factor of every distinct cut of ``cuts`` by cut key, as (factor, None) or (None, why it is
+    missing), from vacuum solves alone (:func:`_skin_job`: no Z, no extraction): an accuracy target's cells,
+    whose quick-level extractions carry none. Through ``cache`` (kind "skin": the same entry whatever the
+    run's level), the uncached ones in ``workers`` processes when there are several, each stored as soon as it
+    is solved. A cut that fails is not stored (a later run solves it again)."""
+    if not (isinstance(workers, int) and workers >= 1):
+        raise ValueError(f"workers must be an int >= 1, not {workers!r}")
+    settings = full_level_settings(ExtractorSettings() if settings is None else settings)
+    cache = default_cache() if cache is None else cache
+    got: Dict[str, Tuple[Optional[SkinFactor], Optional[str]]] = {}
+    todo: Dict[str, Tuple[str, Cut]] = {}
+    for c in cuts:
+        if c.key in got or c.key in todo:
+            continue
+        key = cache_key(c, settings, kind="skin")
+        stored = _stored_skin(cache.get(key))
+        if stored is not None:
+            got[c.key] = stored
+        else:
+            todo[c.key] = (key, c)
+    keys = [key for key, _ in todo.values()]
+    runner = _Runner(workers, progress=progress)
+    tick = runner.counter(stage, "cuts", len(got) + len(todo), len(got))
+
+    def finished(i: int, entry, err) -> None:           # stored as it finishes: a stop keeps it
+        if err is None:
+            cache.put(keys[i], entry)                   # a write problem only costs a later run its time
+        if tick is not None:
+            tick()
+    try:
+        results, _ = runner.map(_skin_job, [(c, settings) for _, c in todo.values()], finished)
+    finally:
+        runner.close()
+    for ck, (entry, err) in zip(todo, results):
+        got[ck] = (None, f"its solve failed: {err}") if err is not None else _stored_skin(entry)  # type: ignore
+    return got
 
 
 def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: NetPath,

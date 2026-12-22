@@ -420,10 +420,119 @@ def test_the_target_through_sweep_export_estimate_and_the_project_key(tmp_path):
     solved = T.service.solve_si(path, out_dir=tmp_path / "solve")
     assert solved["extraction_mode"]["mode"] == "target"
     assert solved["channels"][0]["extraction"]["target"]["cells_count"] >= 1
-    # owner ruling 2026-12-17 (review M10): the loss note said plainly
+    # how a cell's loss is estimated is said in the assumptions
     assert T.service.TARGET_LOSS_NOTE in json.dumps(solved, ensure_ascii=False)
     quick = T.service.solve_si(path, out_dir=tmp_path / "quick", quick=True)
     assert quick["extraction_mode"]["mode"] == "quick"
+
+
+# ---------------------------------------------------------------- the cells' loss (0.6.2)
+
+def _edge_project(tmp_path, edge_10_90_s, name):
+    ch = T._line_channel(driver={"pin": "U1.1", "confirmed": True,
+                                 "simple": {"r_out_ohm": T.R_OUT_OHM, "v_high_v": T.SWING_V,
+                                            "edge_10_90_s": edge_10_90_s}},
+                         stimulus={"kind": "step", "delay_s": T.T0_S, "stop_s": max(12e-9, 3 * edge_10_90_s)})
+    return T._project(tmp_path, [ch], name=name)
+
+
+@pytest.mark.parametrize("edge_10_90_s,warns", [(2.4e-9, False), (0.24e-9, True)], ids=["slow", "fast"])
+def test_the_target_s_loss_warning_follows_the_estimate(tmp_path, edge_10_90_s, warns):
+    """The unmodelled-loss warning at the target is given when the estimated loss is above the threshold, not
+    always: on one microstrip, an edge of 3 ns (0-100 %) is below 1 % and quiet, one of 0.3 ns above it and
+    warned about. The loss is the full level's within 5 % of itself, conductor and dielectric, and its upper
+    end is not below the full level's own estimate."""
+    path = _edge_project(tmp_path, edge_10_90_s, "p")
+    doc = T._solve(path, target_pct=5, out_dir=tmp_path / "target")
+    (cell,) = doc["channels"]
+    (full,) = T._solve(path, out_dir=tmp_path / "full")["channels"]
+    a, b = cell["loss"], full["loss"]
+    print({k: (a[k], b[k]) for k in ("conductor_lost_pct", "dielectric_lost_pct", "lost_upper_pct")})
+    assert a["warn"] is b["warn"] is warns
+    assert (a["lost_upper_pct"] > a["threshold_pct"]) is warns
+    assert any("not modelled: results optimistic" in w for w in doc["warnings"]) is warns
+    assert not any("no bound" in w or "not estimated" in w for w in doc["warnings"])
+    for k in ("conductor_lost_pct", "dielectric_lost_pct"):
+        assert a[k] == pytest.approx(b[k], rel=0.05)
+    assert a["conductor_lost_pct"] > 0 and a["lost_upper_pct"] >= b["lost_pct"]
+
+
+def test_the_cells_skin_factor_changes_the_loss_estimate_only(tmp_path, monkeypatch):
+    """Against the same run with 0.6.1's estimate (no skin factor on any cell), the document is identical but
+    for the loss, the warnings and the assumptions, and the waveforms are the same bytes: a cell's L, C, Z0
+    and delay, the time step and the verdicts do not depend on the skin factor."""
+    from coppernicus.engine.si import extract as X
+    ch = T._line_channel()
+    ch["reference_nets"] = {c.name: [{"net": "GND", "confirmed": True}]
+                            for c in S.neighbour_board().stackup.copper}
+    path = T._project(tmp_path, [ch], board=S.neighbour_board)
+    T._solve(path, target_pct=5, out_dir=tmp_path / "warm")                 # every cut in the cache
+    new = T._solve(path, target_pct=5, out_dir=tmp_path / "new")
+    monkeypatch.setattr(X, "skin_factors", lambda cuts, *a, **k: {
+        c.key: (None, "quick level: no skin factor") for c in cuts})
+    old = T._solve(path, target_pct=5, out_dir=tmp_path / "old")
+    (a,), (b,) = new["channels"], old["channels"]
+    assert Path(a["waveform_csv"]).read_bytes() == Path(b["waveform_csv"]).read_bytes()
+    assert a["loss"] != b["loss"] and a["loss"]["conductor_lost_pct"] > b["loss"]["conductor_lost_pct"] == 0
+    assert a["loss"]["dielectric_lost_pct"] == b["loss"]["dielectric_lost_pct"]
+
+    def rest(doc):
+        doc = _stripped(doc)
+        for d in (doc, *doc["channels"]):
+            for k in ("loss", "warnings", "assumptions"):
+                d.pop(k, None)
+        return doc
+    assert rest(new) == rest(old)
+
+
+def test_skin_factors_are_cached_pooled_and_never_stored_when_they_fail(tmp_path, monkeypatch):
+    """extract.skin_factors: the pool gives the numbers of this process, a second call solves nothing, a cut
+    whose solve fails says why and is solved again by the next call."""
+    import dataclasses
+
+    import test_si_loss as TL
+
+    from coppernicus.engine.si import extract as X
+    cut = TL._cut()
+    wide = dataclasses.replace(cut, signal=dataclasses.replace(cut.signal, u0_mm=-0.2, u1_mm=0.2))
+    cache = X.ExtractionCache(tmp_path / "a")
+    original = X._skin_job
+
+    def fail(*a):
+        raise RuntimeError("an invented failure")
+    monkeypatch.setattr(X, "_skin_job", fail)
+    lost = X.skin_factors([cut], cache=cache)[cut.key]
+    assert lost[0] is None and "an invented failure" in lost[1]
+    monkeypatch.setattr(X, "_skin_job", original)
+    here = X.skin_factors([cut, wide, cut], cache=cache)
+    assert set(here) == {cut.key, wide.key} and all(s.reliable and why is None for s, why in here.values())
+    assert here[wide.key][0].factor_per_m < here[cut.key][0].factor_per_m      # a wider line loses less
+    pooled = X.skin_factors([cut, wide], cache=X.ExtractionCache(tmp_path / "b"), workers=2)
+    assert pooled == here
+    monkeypatch.setattr(X, "_skin_job", fail)
+    fresh = X.ExtractionCache(tmp_path / "a")                                  # from the disk
+    assert X.skin_factors([cut, wide], cache=fresh) == here
+
+
+def test_a_cell_whose_skin_factor_fails_or_does_not_apply_still_warns(tmp_path, monkeypatch):
+    """Never quiet: a cell's skin solve failing, or copper too thin at the knee (no solve asked then), leaves
+    the conductor loss above DC not estimated and the warning given, with the reason, however small the
+    estimate is."""
+    from coppernicus.engine.si import extract as X
+    asked = []
+
+    def fail(cuts, *a, **k):
+        asked.extend(cuts)
+        return {c.key: (None, "its solve failed: an invented failure") for c in cuts}
+    monkeypatch.setattr(X, "skin_factors", fail)
+    doc = T._solve(_edge_project(tmp_path, 2.4e-9, "p"), target_pct=5, out_dir=tmp_path / "a")
+    (ch,) = doc["channels"]
+    assert asked and ch["loss"]["lost_upper_pct"] < ch["loss"]["threshold_pct"] and ch["loss"]["warn"]
+    assert any("an invented failure" in w for w in doc["warnings"])
+    asked.clear()
+    doc = T._solve(_edge_project(tmp_path, 100e-9, "q"), target_pct=5, out_dir=tmp_path / "b")
+    assert not asked and doc["channels"][0]["loss"]["warn"]
+    assert any("copper thinner than" in w for w in doc["warnings"])
 
 
 # ---------------------------------------------------------------- the target's window growth (step 3 review)
