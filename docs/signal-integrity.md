@@ -837,11 +837,22 @@ cache empty; measured on another day than the other levels' figures above), the 
 
 `si solve` at every level extracts each leg once (the build reuses the service's extractions), and
 the loss estimate's full-accuracy cuts are the sections' own, solved through the cache and the
-worker pool: its numbers are the same as before. A cell's loss is estimated on its own cut with its
-own extraction, as a quick section's: nothing is solved for it and the skin effect is not in it, so
-the conductor loss above DC is not estimated there and the unmodelled-loss warning is always given at
-the target (a warning in the result says so). This is accepted for 0.6.1; a per-cell skin estimate is
-planned for 0.6.2.
+worker pool: its numbers are the same as before.
+
+**The loss** (0.6.2). A cell's loss is estimated with its own Z0 and loss tangent and the skin factor
+of one of its cuts (its median representative's; for a cell calibrated by its situation, that
+representative's), so the unmodelled-loss warning is given only when the estimate is above the
+threshold, or when a stretch has no reliable estimate (no reference in its cut, copper too thin at the
+knee, a box change that does not decay). The skin factor needs only the field in vacuum: it is solved
+at the full level's three mesh levels without the dielectrics and the solder mask, in the worker pool,
+once per cut, and cached (kind `skin`). Only `si solve` and `si sweep` ask for it. A cell's Z0, delay,
+L and C, the time step, the waveforms and the verdicts do not depend on it. How the copper varies
+along the cell is not in the skin factor's error (an assumption in the result says so). On 22
+synthetic boards at t_r = 1 ns (one worker) it adds 17 s to a cold extraction of 104 s; warm, the
+extraction takes 0.46 s and the loss 0.03 s. On a long line among dense copper, where the full level's
+mesh is large, the first `si solve` can spend longer on it than on the extraction, and a wide cut can
+take several GiB: the progress lines count the cuts, and a cancelled run keeps the ones it solved. The
+estimate shown before the run counts neither the time nor the memory of these solves.
 
 ### The coupling window and its cap
 
@@ -888,6 +899,8 @@ extrapolated with the order of the sharpest copper corner (1/3 for a rectangle, 
 possible range, so the largest correction); the error is that correction plus the largest change
 between levels (mesh noise); it is reliable when the three levels differ, the extrapolations at
 both ends of the order range agree within 10 %, the field region refines and the box changes decay.
+The box changes (S in the section's box, a box twice as large and one four times as large) are taken
+on one mesh, so the mesh's noise at the copper cancels in them (0.6.2).
 The order measured from the levels is reported (`observed_order`), never used: on the example's
 line cut, a 0.3 % change of the mesh size field, or the cut's mirror image, moved it between 0.03 and
 6.2, or made the levels non-monotone (the measurement recorded in `engine/si/loss.py`); the mesh
@@ -991,15 +1004,12 @@ overlay per kind and each run's own results. See [HTML report](html-report.md#th
 
 Beyond the non-goals [above](#what-060-does-and-does-not):
 
-- **The skin estimate's box check is noisy near its threshold.** Whether the conductor estimate's
-  box changes "decay" is judged against a ratio of 0.5, and the box changes are of the size of the
-  mesh noise. On cuts whose ratio sits near 0.5, a small mesh change can flip the estimate between
-  reliable and not reliable. Measured on synthetic cuts (`tools/bench/si_skin_box_noise.py`): the
-  mesh's orientation (the same cut mirrored) moves the box changes by up to about 0.2 %, mostly in
-  the enlarged-box solves; the size field alone moves them by about 0.02 %. The direction of a flip
-  is not known, but an unreliable estimate always warns. Allowing for 0.2 % in the rule would make
-  the plain microstrip's estimate unreliable, so the fix needs less noise in the extractor's box
-  solves. It is planned after 0.6.x.
+- **The skin estimate's box check has a threshold.** Whether the conductor estimate's box changes
+  "decay" is judged against a ratio of 0.5. Up to 0.6.1 each box had its own mesh, and the mesh noise
+  (up to about 0.2 %) could decide; since 0.6.2 the boxes share one mesh and re-meshing a cut moves its
+  box changes by at most about 0.003 % (`tools/bench/si_skin_box_noise.py`, synthetic cuts), with a
+  ratio of about 0.3 over a plane. A cut whose reference is so weak that its true ratio is close to
+  0.5 can still fall on either side; an unreliable estimate always warns.
 - **The central skin value is biased low on noisy cuts.** The order-free extrapolation multiplies
   the difference between the two finest levels by 1/(2^(1/3) − 1) ≈ 3.85 at a rectangle's corner
   order, noise included, so on a noisy cut the central conductor loss can sit a few percent below
@@ -1021,8 +1031,9 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   ([above](#the-accuracy-target)). Only 5 % is built. A piece whose representative has no reliable
   estimate (a neighbour without a reference in its cut) is not judged there, whatever its length, so a line
   with such pieces has a Z0 verdict of not judged; the rest of its cell is split around it and solved
-  again, which adds representatives to the cold run. At the target the unmodelled-loss warning is
-  always given (no skin effect in a cell's loss estimate; planned for 0.6.2).
+  again, which adds representatives to the cold run. A cell's loss takes the skin factor of one of its
+  cuts ([above](#the-accuracy-target)); a stretch without a reference has no loss estimate, so a line
+  with one always gets the unmodelled-loss warning, at every level.
   The waveform term 2·B is a first-order bound: on one synthetic line without a plane it was passed by
   0.006 % of the swing.
 - **Closed-form discontinuities have validity ranges.** A pad whose radius is under 3 × its

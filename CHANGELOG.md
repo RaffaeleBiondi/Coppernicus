@@ -28,6 +28,13 @@ results against your own judgement.
 
 ### Changed
 
+- **The unmodelled-loss warning at the SI accuracy target is now informative.** Each cell's loss takes
+  the skin effect from one of its own cuts, solved in the worker pool and cached, so the warning is
+  given when the estimated loss is above `waveform_error_pct_of_swing` or a stretch cannot be
+  estimated, not always. Z0, delays, waveforms and verdicts are unchanged. A cold `si solve` at the
+  target takes longer (about 20 % on small synthetic boards, more than twice as long on a long line
+  among dense copper), and the estimate shown before it does not count this; a warm one does not
+  ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
 - **Signal integrity: the extraction chooses its processes from the memory.** Without `--workers`,
   the count is lowered to the number of solves of the channel's largest cut that the memory free
   holds; the estimate says the count and why. A given `--workers` over that is kept, with a warning.
@@ -62,6 +69,10 @@ results against your own judgement.
   channel that has no edge time for another reason still runs the quick level and says so.
 - In the app, a PNG written by a run keeps its light colours when a plot is redrawn meanwhile.
 - In the app, Reload board asks before it drops a new channel that is not in the project yet.
+- **The conductor-loss estimate no longer changes between reliable and not reliable with the mesh.**
+  Its box check compares the three boxes on one mesh instead of three: re-meshing moved the check by up
+  to 0.2 %, now by about 0.003 %. Some lines that always got the unmodelled-loss warning for this reason
+  no longer do; the rule and its threshold are the same. Cached full-level extractions are solved again.
 
 ## 0.6.1 (2026-12-17)
 

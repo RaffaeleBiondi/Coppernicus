@@ -49,8 +49,9 @@ from coppernicus.engine.si.xsection import (
     SegmentShape,
     resolved,
     solve,
+    solve_vacuum_nested,
 )
-from coppernicus.engine.si.xsection_accuracy import ErrorControl, extract
+from coppernicus.engine.si.xsection_accuracy import ErrorControl, enlarged, extract
 
 needs_rust = pytest.mark.skipif("rust" not in meshing.available(),
                                 reason="the rust mesher (coppermesh, tools/mesher_rs) is not built here")
@@ -619,6 +620,145 @@ def test_the_skin_verdict_does_not_follow_the_mesh_noise():
     assert low <= high
 
 
+def _neighbour_and_mask(mirrored: bool) -> CrossSection:
+    """The microstrip with a neighbour on one side (``mirrored``: on the other) and a solder mask."""
+    base = _microstrip()
+    x0, x1 = (-0.75, -0.45) if mirrored else (0.45, 0.75)
+    neighbour = Conductor("neighbour:N", "signal", (PolygonShape.rectangle(x0, x1, 0.2, 0.235),), "N")
+    coat = ConformalCoat(surface_z_mm=0.2, side="top", thickness_mm=0.02, epsilon_r=3.5)
+    return CrossSection((*base.conductors, neighbour), base.dielectrics, base.box, coats=(coat,))
+
+
+def _box_changes(s) -> tuple:
+    """d1, d2 (%) of a skin factor's box check, as the rule forms them."""
+    return (100.0 * abs(s.box_per_m - s.box_base_per_m) / s.box_base_per_m,
+            100.0 * abs(s.box_2_per_m - s.box_per_m) / s.box_per_m)
+
+
+@needs_rust
+@pytest.mark.parametrize("make", [_example_line_cut, _neighbour_and_mask], ids=["example", "neighbour"])
+def test_the_box_check_does_not_follow_the_mesh(make):
+    """0.6.2: S's box changes are taken on one mesh (solve_vacuum_nested), so re-meshing the cut (its mirror
+    image, the size field scaled by 1 -+0.3 %) does not decide whether they decay. The six meshes of each cut
+    give one verdict, and d1 and d2 move by less than 0.01 % of S: 1/20 of the 0.2 % that separately meshed
+    boxes moved them by, which flipped the neighbour's verdict between its two images and made both images of
+    the example's cut not reliable (ratio 2.5 and 54)."""
+    runs = []
+    for mirrored in (False, True):
+        section = make(mirrored)
+        base = resolved(section, MeshSettings())
+        for pct in (-0.3, 0.0, 0.3):
+            runs.append(loss.skin_factor(section, extract(section, base.refined(1.0 / (1.0 + pct / 100.0)))))
+    changes = np.array([_box_changes(s) for s in runs])
+    print(changes)
+    assert np.all(np.ptp(changes, axis=0) < 0.01)
+    assert {s.reasons for s in runs} == {()}
+
+
+@needs_rust
+def test_the_box_check_still_refuses_a_weak_reference():
+    """The rule itself is the 0.6.0 one: over a reference strip as narrow as the line the field reaches the
+    box and its changes do not halve per doubling, so the estimate stays not reliable on either image."""
+    strip = Conductor("reference:GND", "reference", (PolygonShape.rectangle(-0.1, 0.2, -1.035, -1.0),), "GND")
+    line = Conductor("signal", "signal", (PolygonShape.rectangle(-0.15, 0.15, 0.2, 0.235),), "SIG")
+    for sign in (1, -1):
+        ring = tuple((sign * x, z) for x, z in strip.shapes[0].exterior_mm)
+        ref = dataclasses.replace(strip, shapes=(PolygonShape(ring[::sign]),))
+        section = CrossSection((ref, line), (), DomainBox(-3.0, 3.0, -3.0, 3.0))
+        s = loss.skin_factor(section, extract(section))
+        print(_box_changes(s), s.reasons)
+        assert loss.SKIN_WEAK_TRUNCATION in s.reasons and not s.reliable
+
+
+@needs_rust
+def test_the_box_check_s_truncation_covers_a_much_larger_box():
+    """The truncation error the check states is not below what the box really cuts off: on one mesh, S in the
+    section's box against S in a box 16 x larger."""
+    for section in (_microstrip(), _neighbour_and_mask(False), _example_line_cut(False)):
+        big = enlarged(enlarged(enlarged(enlarged(section))))
+        near, far = (float(np.sum(loss._level_factors(v)[0]))
+                     for v in solve_vacuum_nested(big, (section.box,), resolved(section).refined(0.5)))
+        true_pct = 100.0 * abs(far - near) / near
+        s = loss.skin_factor(section, extract(section))
+        print(f"box x16: {true_pct:.4f} %, stated {s.truncation_error_pct:.4f} %")
+        assert s.truncation_error_pct >= 0.98 * true_pct      # 2 %: the two meshes differ far from the copper
+
+
+@needs_rust
+def test_nested_vacuum_solves_are_the_boxes_own_solves():
+    """solve_vacuum_nested: every box's solve is the vacuum solve of the section in that box (against solve()
+    without dielectrics, on its own mesh: 0.1 % of C0, the two meshes' difference), and the copper of the line
+    has the same nodes in all of them; an inner box that does not hold the line is refused."""
+    section = _neighbour_and_mask(False)
+    big = enlarged(section)
+    settings = resolved(section)
+    inner, outer = solve_vacuum_nested(big, (section.box,), settings)
+    for got, sec in ((inner, section), (outer, big)):
+        own = solve(dataclasses.replace(sec, dielectrics=(), coats=()), settings)
+        assert got.names == own.names and got.box == sec.box
+        assert np.max(np.abs(got.c0_f_per_m - own.c0_f_per_m)) <= 1e-3 * np.max(own.c0_f_per_m)
+        assert got.vacuum_surface.conductor_names == own.vacuum_surface.conductor_names
+    a, b = inner.vacuum_surface, outer.vacuum_surface
+    line = a.conductor_names.index("signal")
+    assert np.array_equal(np.sort(a.xz_mm[a.owner == line], axis=0),
+                          np.sort(b.xz_mm[b.owner == line], axis=0))
+    with pytest.raises(ValueError, match="inner box"):
+        solve_vacuum_nested(big, (DomainBox(0.0, 1.0, -0.2, 1.0),), settings)
+
+
+@needs_rust
+def test_one_excitation_gives_the_factor_of_all_signals(monkeypatch):
+    """The other signals carry no net charge in S, as floating copper does: the solves excite the line alone
+    (their memory does not grow with the number of neighbours) and S is the one of a solve per signal."""
+    section = _neighbour_and_mask(False)
+    asked, original = [], loss.solve_vacuum_nested
+
+    def heard(sec, *args, **kwargs):
+        asked.append([c.role for c in sec.conductors].count("signal"))
+        return original(sec, *args, **kwargs)
+    monkeypatch.setattr(loss, "solve_vacuum_nested", heard)
+    alone = loss.skin_factor_of_section(section)
+    assert asked and set(asked) == {1}
+    asked.clear()
+    monkeypatch.setattr(loss, "_line_excited", lambda s: s)
+    each = loss.skin_factor_of_section(section)
+    assert set(asked) == {2}
+    assert alone.levels_per_m == pytest.approx(each.levels_per_m, rel=1e-9)
+    for k in ("factor_per_m", "box_base_per_m", "box_per_m", "box_2_per_m", "error_pct"):
+        assert getattr(alone, k) == pytest.approx(getattr(each, k), rel=1e-6)
+    assert [p.name for p in alone.parts] == [p.name for p in each.parts]
+
+
+@needs_rust
+def test_a_box_check_that_cannot_be_solved_is_not_reliable(monkeypatch):
+    """The box check failing never passes for a decay: the estimate is not reliable and says why, with the
+    extraction's own box changes as numbers."""
+    section = _microstrip()
+    ex = extract(section)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("an invented mesh failure")
+    monkeypatch.setattr(loss, "solve_vacuum_nested", fail)
+    s = loss.skin_factor(section, ex)
+    assert s.reasons == (loss.SKIN_BOX_UNSOLVED,) and not s.reliable
+    assert any("an invented mesh failure" in w for w in s.warnings)
+    assert s.box_base_per_m == s.levels_per_m[-2] and s.truncation_error_pct > 0
+
+
+@needs_rust
+def test_the_vacuum_field_alone_gives_the_skin_factor():
+    """skin_factor_of_section (the target's cells): S from vacuum solves alone, without the dielectrics and
+    the mask, is the extraction's S within both errors, reliable where it is."""
+    for section in (_microstrip(), _neighbour_and_mask(True), _example_line_cut(True)):
+        ref = loss.skin_factor(section, extract(section))
+        got = loss.skin_factor_of_section(section)
+        print(f"S {got.factor_per_m:.5g} +- {got.error_pct:.3g} %, extraction's {ref.factor_per_m:.5g} "
+              f"+- {ref.error_pct:.3g} %")
+        assert got.reliable and ref.reliable and got.corner_order == ref.corner_order
+        assert abs(got.factor_per_m - ref.factor_per_m) <= (got.error_pct * got.factor_per_m
+                                                            + ref.error_pct * ref.factor_per_m) / 100.0
+
+
 def test_the_skin_rule_reads_no_observed_order():
     """lossrobust: S's value, error and verdict do not depend on the observed order (module docstring).
     Two level triples share the finest pair and |S_4h - S_2h|, one monotone and convergent (observed order
@@ -661,6 +801,9 @@ def test_a_skin_factor_of_the_old_rule_is_solved_again(tmp_path):
     del old["skin"]["reasons"], old["skin"]["order_spread_pct"]
     with pytest.raises(TypeError):
         loss.SkinFactor.from_json(old["skin"])
+    before_062 = {k: v for k, v in e.skin.to_json().items() if k != "box_base_per_m"}
+    with pytest.raises(TypeError):                    # its box changes were taken on separate meshes
+        loss.SkinFactor.from_json(before_062)
     cache.put(e.cache_key, old)
     again = extract_cut(_cut(), ExtractorSettings(), cache=cache)
     assert not again.from_cache and again.skin == e.skin

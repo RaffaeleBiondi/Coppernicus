@@ -93,8 +93,7 @@ They and si_export_spice take target_pct (5, opt-in, not with quick or super_qui
 project's si.options.target_pct): rise-time cells of at most a tenth of the channel's edge (a single
 piece may be longer), each Z0 judged as its average +- its stated error (faster than quick cold,
 seconds warm; at the target's cells a piece without a reliable estimate is not judged whatever its
-length, its cell is split around it; the unmodelled-loss warning is always given at the target, no
-skin effect in a cell's loss yet); a channel with no edge time runs the quick level and says so (its
+length, its cell is split around it); a channel with no edge time runs the quick level and says so (its
 target.fallback), but si_extract stops with si_ibis_not_in_library, before any solve, when the driver's
 model file is not in the library: show the user the hint's ways out. Never invent an edge time.
 target_pct 0 runs the full level (the reference) even when the project sets si.options.target_pct.
