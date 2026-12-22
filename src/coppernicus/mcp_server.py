@@ -163,8 +163,8 @@ class ThermalSpec(BaseModel):
         "the heat of the copper, links, regulators and loads (replaces the project's whole list). Only "
         "figures the user gives: never estimate or guess one."))
     max_temp_c: Optional[float] = Field(None, description=(
-        "Limit on the hottest solved copper, °C. With dissipation_w it is not judged, never passed, while "
-        "any cell of the board is over it (the same for max_rise_c)."))
+        "Limit on the hottest solved copper, °C. With dissipation_w, or regulator_heat part_pads, it is "
+        "not judged, never passed, while any cell of the board is over it (the same for max_rise_c)."))
     max_rise_c: Optional[float] = Field(None, description="Limit on its rise above the ambient, °C.")
 
 

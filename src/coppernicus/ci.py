@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from coppernicus.maps import safe_file_name
+from coppernicus.temperature import pad_heat
 
 INDEX = "coppernicus-ci.json"
 EXIT_OK, EXIT_LIMIT, EXIT_ERROR, EXIT_NOT_JUDGED = 0, 1, 2, 3
@@ -517,8 +518,8 @@ def _thermal_markdown(th: Dict[str, Any]) -> List[str]:
     """The board temperature of a tree document, for the job summary."""
     def pad(p):
         return f"{p['ref']}.{p['pad']}" if p else "–"
-    counts = ("shown; over a limit it stops a pass (dissipation_w)"
-              if any((th.get("dissipation_w") or {}).values()) else "shown, never judged")
+    heat = pad_heat(th.get("dissipation_w"), th.get("regulator_heat"), th.get("heat_by_kind_w"))
+    counts = f"shown; over a limit it stops a pass ({heat})" if heat else "shown, never judged"
     settled = {True: "settled", False: "not settled"}.get(th.get("settled"), "settling not checked")
     peak = (f"Grid peak {_num(th.get('peak_c'), '.4g')} °C (rise {_num(th.get('peak_rise_c'), '.3g')} °C)"
             f" on {_cell(th.get('peak_layer'))}, nearest pad {_cell(pad(th.get('peak_nearest_pad')))}: "

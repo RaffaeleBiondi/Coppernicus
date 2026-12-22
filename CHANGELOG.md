@@ -68,6 +68,10 @@ results against your own judgement.
   path reaches, or a power tree that did not converge, a limit that is not exceeded is not judged (exit 3)
   and the reason names the load; a limit exceeded still fails. The tables no longer write "pass" on a layer
   when the temperature is not judged.
+- **With `regulator_heat: part_pads`, `solve --thermal` no longer passes a temperature limit that some of the
+  board is over**: a regulator's loss can heat pads on nets that are not solved, so such a limit is not judged
+  (exit 3) and the reason names the place. That heat no longer counts in the 5 % that tells whether the solve
+  settled, so more iterations may be needed. No temperature changes.
 - **SI accuracy target: a missing IBIS file stops the run instead of falling back to the quick level.**
   When the project names a driver model file that is not in your IBIS library, `si extract` at the target
   (command line, MCP, app) solves nothing and names the file, the import command and the quick level. The

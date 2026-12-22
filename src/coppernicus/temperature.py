@@ -8,10 +8,10 @@ the user's. A row over a limit fails even when the solve has not settled: the fa
 the last iteration's temperatures, and says that they had not settled. Otherwise the
 limits are not judged when the solve did not settle, ran one iteration, the power tree did not
 converge, or a load is not reached (its heat is missing, so the temperature is too low). The grid
-peak is shown, never judged; but with watts the user entered for a part (``dissipation_w``), which
-can heat copper that is not solved, a limit the peak exceeds is not judged either: no pass while a
-cell of the board is over it. Limits set while the tree was solved without the temperature are
-listed as not judged.
+peak is shown, never judged; but with heat put on all the pads of a part, which can be on nets that are
+not solved (:func:`pad_heat`: ``dissipation_w``, ``regulator_heat: part_pads``), a limit the peak exceeds
+is not judged either: no pass while a cell of the board is over it. Limits set while the tree was
+solved without the temperature are listed as not judged.
 """
 
 from __future__ import annotations
@@ -30,6 +30,8 @@ NOT_SOLVED = "board temperature not solved (thermal disabled in the project)"
 CMAP = "inferno"
 #: The heat by kind's name for the watts the user entered per part (``dissipation_w``).
 PART_DISSIPATION = "part dissipation"
+#: The heat by kind's name for the regulators' conversion loss (KiPI's).
+VRM_CONVERSION = "VRM conversion"
 
 
 def dissipation_text(watts: Mapping[str, float], most: Optional[int] = None) -> str:
@@ -75,7 +77,7 @@ class ThermalVerdict:
     """``fail`` when a layer's hottest solved copper exceeds a limit; ``pass`` when every
     row is judged and within; ``not_judged`` otherwise (no limit, not solved, not settled,
     one iteration, a power tree that did not converge, a load not reached, nothing to judge, the board
-    over the limit elsewhere with watts entered for a part)."""
+    over the limit elsewhere with heat on all of a part's pads)."""
     verdict: str
     failed: int
     limits: Dict[str, float]
@@ -115,22 +117,37 @@ def _not_settled(temp) -> str:
     return ""
 
 
+def pad_heat(dissipation_w: Optional[Mapping[str, float]], regulator_heat: Optional[str],
+             by_kind: Optional[Mapping[str, float]]) -> str:
+    """The settings that put heat on all the pads of a part, also those of nets that are not solved,
+    where no limit judges: "dissipation_w", "regulator_heat: part_pads", both; '' when none does."""
+    return " and ".join(
+        (["dissipation_w"] if any((dissipation_w or {}).values()) else [])
+        + (["regulator_heat: part_pads"] if regulator_heat == "part_pads"
+           and ((by_kind or {}).get(VRM_CONVERSION) or 0.0) > 0 else []))
+
+
+def _pad_heat(temp) -> str:
+    return pad_heat(temp.dissipation_w, temp.regulator_heat, temp.heat_by_kind_w)
+
+
 def peak_note(doc: Mapping[str, Any]) -> str:
     """What a ``thermal_summary``'s grid peak counts for in the verdict."""
-    return ("shown; over a limit it stops a pass (dissipation_w)"
-            if any((doc.get("dissipation_w") or {}).values()) else "shown, not judged")
+    heat = pad_heat(doc.get("dissipation_w"), doc.get("regulator_heat"), doc.get("heat_by_kind_w"))
+    return f"shown; over a limit it stops a pass ({heat})" if heat else "shown, not judged"
 
 
 def _peak_doubt(temp, limit: str, value: float) -> str:
-    """Why ``limit``, not exceeded on the solved copper, is no pass: with entered watts the board is
-    over it elsewhere; '' when it is not, or without any."""
-    if not any(temp.dissipation_w.values()) or temp_passed(temp.peak_c, temp.ambient_c, {limit: value}):
+    """Why ``limit``, not exceeded on the solved copper, is no pass: with heat on a part's own
+    pads (:func:`pad_heat`) the board is over it elsewhere; '' when it is not, or without any."""
+    heat = _pad_heat(temp)
+    if not heat or temp_passed(temp.peak_c, temp.ambient_c, {limit: value}):
         return ""
     return (f"the board reaches {temp.peak_c:.2f} °C (rise {temp.peak_rise_c:.2f} °C) on {temp.peak_layer} "
             f"at ({temp.peak_x_mm:.2f}, {temp.peak_y_mm:.2f}) mm, "
             f"{_pad_text(temp.peak_pad_ref, temp.peak_pad_number, temp.peak_pad_distance_mm)}, over {limit} "
-            f"{value:g}: the limit is one on the solved copper, which is within it, but with heat entered "
-            "for a part (dissipation_w) it does not pass while the board is over it")
+            f"{value:g}: the limit is one on the solved copper, which is within it, but with heat on "
+            f"all of a part's pads ({heat}) it does not pass while the board is over it")
 
 
 def _doubts(temp, groups: Mapping[str, Any], converged: bool, not_reached: Sequence[str]) -> List[str]:
@@ -142,7 +159,7 @@ def _doubts(temp, groups: Mapping[str, Any], converged: bool, not_reached: Seque
         last = temp.history[-1]
         rise, what = last["t_max_c"] - temp.ambient_c, "rise"
         if temp.settle_rise_c is not None:
-            rise, what = temp.settle_rise_c, "rise without the parts' own dissipation"
+            rise, what = temp.settle_rise_c, f"rise without the heat of {_pad_heat(temp)}"
         reasons.append(f"last change {last['dt_max_c']:.3g} °C over a {rise:.3g} °C {what}: "
                        "run more iterations")
     elif temp.settled is None:
@@ -202,7 +219,7 @@ def judge(temp, limits, groups: Optional[Mapping[str, Any]] = None, converged: b
         return ThermalVerdict("fail", len(failed), dict(limits), [],
                               note + (f"; {unsettled}." if unsettled else "."), problems, named)
     peak = ""
-    if not any(temp.dissipation_w.values()) and temp_passed(temp.peak_c, temp.ambient_c, limits) is False:
+    if not _pad_heat(temp) and temp_passed(temp.peak_c, temp.ambient_c, limits) is False:
         near = _pad_text(temp.peak_pad_ref, temp.peak_pad_number, temp.peak_pad_distance_mm)
         peak = (f" The grid peak {temp.peak_c:.2f} °C on {temp.peak_layer} at ({temp.peak_x_mm:.2f}, "
                 f"{temp.peak_y_mm:.2f}) mm, {near}, exceeds it but is not judged: only each layer's "

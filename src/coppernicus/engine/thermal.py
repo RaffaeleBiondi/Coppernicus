@@ -76,7 +76,7 @@ from coppernicus.engine.solve import TCR_CU, Cancelled, _Progress
 from coppernicus.engine.tree import check_grounds, convert_tree, explain_tree_error, group_keys, load_drop
 from coppernicus.project import Project, ThermalOptions
 from coppernicus.results import BoardTemperature, LayerTemperature, TemperatureMap, TreeResult
-from coppernicus.temperature import PART_DISSIPATION, apply_thermal_limits, dissipation_text
+from coppernicus.temperature import PART_DISSIPATION, apply_thermal_limits, dissipation_text, pad_heat
 
 # KiPI's heat functions :func:`_heat` builds the heat with, taken by name: on a KiPI without
 # one this module still imports (the app's thermal page imports it at start) and
@@ -94,7 +94,6 @@ layer_copper = getattr(_model, "_layer_copper", None)
 SETTLE_SHARE = 0.05
 # A change under this share of the peak rise is the temperature solve's round-off, not copper that moves.
 SOLVE_ROUND_OFF = 1e-9
-WITHOUT_OWN = " without the parts' own dissipation"
 # KiPI's private heat functions :func:`_heat` builds the heat with (kipi/dc/thermal/cosim.py
 # :123-243), with their parameters, and the _Heat methods it calls.
 HEAT_SEAMS = {"_copper_heat": ["heat", "tree", "links"], "_vrm_heat": ["heat", "tree", "snap", "setup"],
@@ -492,24 +491,26 @@ def thermal_matrix(snap, ts: ThermalSettings, progress, conductor_by_layer=None,
 
 
 def _heat(tree, snap, setup, ts: ThermalSettings, regulator_heat: str,
-          shares: Optional[Dict[str, float]] = None, dissipation: Optional[Mapping[str, float]] = None):
+          shares: Optional[Dict[str, float]] = None, dissipation: Optional[Mapping[str, float]] = None,
+          on_part_pads: bool = True):
     """(xy, watts, layer ids, watts by kind) of every loss on the board: KiPI's
     ``heat_sources`` (cosim.py:245-259) with Component heat on, in its order, the loads left out
     unless ``ts.component_heat`` (``load_heat``): the copper and via barrels, the links' I²R at
     their pads, each regulator's conversion loss (at its output pins, KiPI's ``_vrm_heat``, or
     over its part's pads, :func:`_part_pads_heat`), then the loads' power at their pins and
     ``dissipation``, each part's own entered watts, spread evenly over every copper pad of the part as
-    ``part_pads`` spreads a regulator's loss."""
+    ``part_pads`` spreads a regulator's loss. ``on_part_pads`` False leaves out the heat of these two
+    settings, which can be on nets that are not solved."""
     heat = _Heat(snap)
     _copper_heat(heat, tree, True)                         # links always
     if regulator_heat == "output_pads":
         _vrm_heat(heat, tree, snap, setup)                 # KiPI's own placement
-    else:
+    elif on_part_pads:
         _part_pads_heat(heat, tree, snap, setup, shares or {})
     if ts.component_heat:
         for watts, pads in load_powers(tree, snap, setup).values():
             heat.add_pads("loads", pads, watts)
-    for ref, watts in (dissipation or {}).items():
+    for ref, watts in (dissipation or {}).items() if on_part_pads else ():
         heat.add_pads(PART_DISSIPATION, _pads_of(snap, ref), watts)
     xy, w, layers = heat.arrays()
     return xy, w, layers, heat.by_kind
@@ -519,7 +520,7 @@ def _heat(tree, snap, setup, ts: ThermalSettings, regulator_heat: str,
 class _Run:
     tree: object                       # KiPI's tree of the last iteration, with .thermal
     first_drops: Dict[str, float]      # load name -> drop at iteration 1 (copper at ambient)
-    rise_c: Optional[float] = None     # with entered watts: the peak rise without them, else None
+    rise_c: Optional[float] = None     # with pad_heat: the peak rise without it, else None
 
 
 def _electrothermal(snap, setup, ts: ThermalSettings, progress, regulator_heat: str,
@@ -576,14 +577,13 @@ def _electrothermal(snap, setup, ts: ThermalSettings, progress, regulator_heat: 
                                  vrm_loss_w=sum(v.p_loss or 0.0 for v in tree.vrms),
                                  link_loss_w=_link_loss(tree))
     rise = None
-    if len(history) > 1 and any((dissipation or {}).values()):
-        rise = _rise_without(model, _heat(tree, snap, setup, ts, regulator_heat, shares))
+    if len(history) > 1 and pad_heat(dissipation, regulator_heat, by_kind):
+        rise = _rise_of(model, _heat(tree, snap, setup, ts, regulator_heat, on_part_pads=False))
     return _Run(tree, first, rise)
 
 
-def _rise_without(model: BoardThermalModel, sources) -> float:
-    """The peak rise that ``sources`` (:func:`_heat`, the watts entered for the parts left out) give by
-    themselves: one more solve of the same model."""
+def _rise_of(model: BoardThermalModel, sources) -> float:
+    """The peak rise that ``sources`` (:func:`_heat`) give by themselves: one more solve of the model."""
     heat = model.empty_heat()
     model.deposit(heat, *sources[:3])
     return float(np.nanmax(model.solve(heat))) - float(model.settings.ambient_c)
@@ -677,9 +677,9 @@ class _PadIndex:
 
 def _settled(history: List[dict], ambient_c: float, rise_c: Optional[float] = None) -> Optional[bool]:
     """KiPI's rule (cosim.py:308): settled when the last iteration changed no cell by more
-    than SETTLE_SHARE of the peak rise; None after a single iteration. ``rise_c``: with watts entered
-    for a part, the peak rise without them (:func:`_rise_without`). They are the same in every
-    iteration, so only the rest moves, and their rise would hide it."""
+    than SETTLE_SHARE of the peak rise; None after a single iteration. ``rise_c``: with heat on
+    all of a part's pads (``temperature.pad_heat``), the peak rise without it. That heat hardly moves
+    from one iteration to the next, and its rise would hide copper that does."""
     if len(history) < 2:
         return None
     last = history[-1]
@@ -689,15 +689,15 @@ def _settled(history: List[dict], ambient_c: float, rise_c: Optional[float] = No
     return bool(last["dt_max"] <= max(SETTLE_SHARE * rise_c, SOLVE_ROUND_OFF * peak))
 
 
-def _settled_text(settled: Optional[bool], own_heat: bool = False) -> str:
+def _settled_text(settled: Optional[bool], without: str = "") -> str:
     if settled is None:
         return "one iteration: settling not checked"
-    share = f"{SETTLE_SHARE * 100:g} % of the peak rise{WITHOUT_OWN if own_heat else ''}"
+    share = f"{SETTLE_SHARE * 100:g} % of the peak rise{without}"
     return f"settled: at most {share}" if settled else f"not settled: more than {share}; run more iterations"
 
 
 def _rho_notes(project: Project, th: ThermalResult, settled: Optional[bool],
-               own_heat: bool = False) -> List[str]:
+               without: str = "") -> List[str]:
     """A2, in place of the copper-temperature line, and A8 when copper_temp_c is set."""
     n = len(th.history)
     dt = th.history[-1]["dt_max"] if th.history else 0.0
@@ -705,7 +705,7 @@ def _rho_notes(project: Project, th: ThermalResult, settled: Optional[bool],
              "at the ambient, each next one at the temperature the last gave, each layer its own: "
              f"ρ = ρ₂₀·(1 + α·(T − {REF_TEMP_C:g} °C)), ρ₂₀ = {RHO_CU_OHM_MM:g} Ω·mm, "
              f"α = {TCR_CU:g} /°C. Largest change of any cell in the last iteration: {dt:.3g} °C "
-             f"({_settled_text(settled, own_heat)})."]
+             f"({_settled_text(settled, without)})."]
     if project.settings.copper_temp_c != REF_TEMP_C:
         notes.append(f"copper_temp_c ({project.settings.copper_temp_c:g} °C) is not used: the "
                      "electro-thermal solve sets the copper temperature.")
@@ -813,15 +813,16 @@ def _assumptions(board: Board, options: ThermalOptions, th: ThermalResult, tree:
     out.append("Not modelled: heat sinks, enclosures, mounting hardware and edge clamps (convection "
                f"only); part packages (a regulator's loss goes into the copper at {pads}; no "
                "junction temperature); transient heating.")
+    heat = pad_heat(options.dissipation_w, options.regulator_heat, th.heat_by_kind)
     out.append("Board temperature is judged only against max_temp_c / max_rise_c: the hottest "
                "solved copper of each layer, its rise over the ambient. A layer over a limit fails "
                "even when the solve has not settled: the fail stands on the last iteration's "
                "temperatures, and the fail says whether they had settled; otherwise nothing is "
                "judged when the solve did not settle or ran one iteration, when the power tree did not "
                "converge, or when no copper path reaches a load (its heat is missing). The grid peak is "
-               + ("shown: it can lie on laminate or on copper of a net that is not solved. With watts "
-                  "entered for a part (dissipation_w), a limit it exceeds is not judged, never passed."
-                  if any(options.dissipation_w.values()) else
+               + ("shown: it can lie on laminate or on copper of a net that is not solved. With heat "
+                  f"on all of a part's pads ({heat}), a limit it exceeds is not judged, never passed."
+                  if heat else
                   "shown, not judged: it can lie on laminate or on copper of a net that is not solved."))
     return out
 
@@ -834,7 +835,9 @@ def _finish(board: Board, project: Project, setup, thickness: Dict[str, float], 
     options = project.thermal
     ambient = float(th.settings.ambient_c)
     settled = _settled(th.history, ambient, rise_c)
-    notes = _rho_notes(project, th, settled, rise_c is not None)
+    heat = pad_heat(options.dissipation_w, options.regulator_heat, th.heat_by_kind)
+    without = "" if rise_c is None else f" without the heat of {heat}"
+    notes = _rho_notes(project, th, settled, without)
     out = convert_tree(board, project, setup, kt, seconds, thickness,
                        rho_note=notes)
     key_of = group_keys(project, kt)
@@ -880,7 +883,7 @@ def _finish(board: Board, project: Project, setup, thickness: Dict[str, float], 
             f"Board temperature may not have settled: the last iteration still changed it by "
             f"{last['dt_max']:.2f} °C, more than {SETTLE_SHARE * 100:g} % of the "
             f"{last['t_max'] - ambient if rise_c is None else rise_c:.3g} °C peak rise"
-            f"{'' if rise_c is None else WITHOUT_OWN}; run more iterations.")
+            f"{without}; run more iterations.")
         out.warnings.append(temp.warnings[-1])        # the tree's too, as KiPI warns (cosim.py:308-311)
     out.thermal = temp
     apply_thermal_limits(out, options)

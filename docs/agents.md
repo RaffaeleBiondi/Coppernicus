@@ -706,7 +706,7 @@ power-tree solve only: `solve_tree` with `thermal: true`, or the project's `ther
   prints the same line before it solves ("Board temperature: …").
 - The document then has `thermal`: its verdict (only against `max_temp_c` / `max_rise_c`),
   the hottest solved copper per layer with its nearest pad, the grid peak (shown, never
-  judged; with `dissipation_w` a limit it exceeds is `not_judged`, never a pass: report the place and
+  judged; with `dissipation_w`, or `regulator_heat: part_pads`, a limit it exceeds is `not_judged`, never a pass: report the place and
   the part the reason names), the history of the iterations and whether it settled, the heat by kind, the watts entered
   per part (`dissipation_w`, *part dissipation* in the heat by kind), and each
   load's drop at the ambient and electro-thermal. Its keys are listed in
