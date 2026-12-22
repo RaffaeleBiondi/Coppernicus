@@ -982,10 +982,14 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
         temperature), the convection is one value for the whole run. The heat capacities are estimates,
         not calibrated: the times are less certain than the settled temperatures, and the parts listed in
         warnings add no heat capacity. verdicts only against limits the user set (thermal: transient:
-        limits: max_board_c, max_part_c), with first_exceeded_s; never invent a limit; not_judged is
-        never a pass. accuracy: the time-step error of each timeline (error_c, when and where; lower
-        dt_s to reduce it), to give with the result. Heavy: sized first, in `estimate`; over this
-        machine's memory nothing is solved and the call is refused (solve_too_large) unless
+        limits: max_board_c, max_part_c), with first_exceeded_s; never invent a limit. A limit passes
+        only when the maximum plus the time-step error there (error_c) is within it, every state with
+        heat lasts two time steps or more, the check covers the whole timeline, every power tree
+        converged and every load is reached; else it is in not_judged with the reason, never a pass, and
+        dt_s_needed (when set) is the dt_s to solve again with. accuracy: the time-step error of each
+        timeline (error_c, when and where; lower dt_s to reduce it) and unresolved_states (too short for
+        the step: their peak is not known), to give with the result. Heavy: sized first, in `estimate`;
+        over this machine's memory nothing is solved and the call is refused (solve_too_large) unless
         confirm_large. Files go to this server's output folder."""
         bridge = _Bridge(ctx)
         return _call("solve_thermal_transient", session.solve_thermal_transient, project_path, timelines,
