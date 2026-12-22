@@ -28,8 +28,8 @@ results against your own judgement.
   the skin effect from one of its own cuts, solved in the worker pool and cached, so the warning is
   given when the estimated loss is above `waveform_error_pct_of_swing` or a stretch cannot be
   estimated, not always. Z0, delays, waveforms and verdicts are unchanged. A cold `si solve` at the
-  target takes longer (about 20 % on small synthetic boards, up to about twice as long on a long line
-  among dense copper); a warm one does not
+  target takes longer (about 20 % on small synthetic boards, more than twice as long on a long line
+  among dense copper), and the estimate shown before it does not count this; a warm one does not
   ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
 
 ### Fixed
