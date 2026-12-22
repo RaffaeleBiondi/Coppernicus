@@ -14,6 +14,7 @@ their values are distinct across both themes, so each swap is one-to-one (a test
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
@@ -23,6 +24,7 @@ from PySide6.QtCore import QObject, QSettings, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QGuiApplication, QPalette
 
 from coppernicus.app import settings as app_settings
+from coppernicus.figure_lock import FIGURE_LOCK
 
 THEMES = ("dark", "light")
 DEFAULT = "dark"
@@ -148,10 +150,14 @@ def mpl_rc(name: Optional[str] = None) -> dict:
             "axes.prop_cycle": cycler(color=[t[f"series-{i}"] for i in range(1, 5)])}
 
 
+@contextmanager
 def plotting():
-    """A context in which a plot shown in the app is drawn in the theme's colours."""
+    """A context in which a plot shown in the app is drawn in the theme's colours. matplotlib's settings are
+    the whole process's, so it holds the lock the file writers hold too (a run in a worker thread writes
+    its PNGs light whatever is redrawn meanwhile)."""
     import matplotlib
-    return matplotlib.rc_context(mpl_rc())
+    with FIGURE_LOCK, matplotlib.rc_context(mpl_rc()):
+        yield
 
 
 def restyle_figure(fig) -> None:

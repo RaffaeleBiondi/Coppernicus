@@ -63,6 +63,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import yaml
 
+from coppernicus.figure_lock import writes_figure
 from coppernicus.results import (
     SiChannelResult,
     SiCornerWaves,
@@ -896,6 +897,7 @@ def draw_waves(fig, waves: Sequence[SiCornerWaves], thresholds: Dict[str, Dict[s
         fig.axes[-1].set_xlabel("time (ns)")
 
 
+@writes_figure
 def write_wave_png(waves: Sequence[SiCornerWaves], thresholds: Dict[str, Dict[str, float]], path, *,
                    title: str = "", v_low_v: Optional[float] = None, v_high_v: Optional[float] = None,
                    dpi: int = 110) -> Path:
@@ -1354,6 +1356,7 @@ def draw_z_profile(ax, ch: SiChannelResult, route: SiRoute) -> None:
         ax.legend(fontsize=7, loc="lower right")
 
 
+@writes_figure
 def write_png(ch: SiChannelResult, path, dpi: int = 110) -> Path:
     """The Z profile of every route of ``ch`` (:func:`draw_z_profile`), one panel each, as a PNG
     (headless)."""

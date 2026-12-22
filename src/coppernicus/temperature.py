@@ -19,6 +19,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import numpy as np
 
+from coppernicus.figure_lock import writes_figure
+
 THERMAL_LIMITS = ("max_temp_c", "max_rise_c")
 ITEM = "board temperature"
 NOT_SOLVED = "board temperature not solved (thermal disabled in the project)"
@@ -273,6 +275,7 @@ def temperature_text(doc: Mapping[str, Any], skip: Sequence[str] = ()) -> List[s
 
 # ---------------------------------------------------------------------- maps
 
+@writes_figure
 def write_png(temp, layer: str, path, outline: Sequence[np.ndarray] = (), dpi: int = 150) -> Dict[str, Any]:
     """The board temperature on copper layer ``layer`` as a PNG at ``path``: one colour per
     grid cell (grey outside the board), every layer on one scale from the ambient to the
