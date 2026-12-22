@@ -120,10 +120,13 @@ L and C where it is not uniform; split while it varies by more than 1 %). Neighb
 layer, width, window and references are joined into cells that close when their delay would pass
 ``SEGMENTATION_FRACTION`` × t_r, or their averaging bound Σ|ln(Z_i/Z̄)|·τ_i/t_r would pass β =
 ``CELL_BETA_SHARE`` × the waveform budget; a cell never splits a piece (so a single long piece may be
-longer than that). Each cell's window grows at its own cuts, decided per run of its pieces from one section
-(no path walk at 2x / 4x; a cell whose runs settle at different windows is split there, as the full level
-grows each section on its own). A cell's value is its pieces' L and C summed, calibrated by quick solves of
-its representatives (every piece up to ``CELL_REPS``; else the lowest, median and highest by profile Z),
+longer than that). Each section's window is decided for the whole section, as at the full level, at the cuts
+of all its pieces (no path walk at 2x / 4x); a cell whose pieces' sections settle at different windows is
+split there. Where copper beyond the starting window may change the line's Z (a window narrower than its
+layer's default, or a cut whose reference reaches no side wall), the section takes the quick level's walk
+instead, which sees where that copper starts and ends. A cell's value is its pieces' L and C
+summed, calibrated by quick solves of its representatives (every piece up to ``CELL_REPS``; else the
+lowest, median and highest by profile Z),
 with a stated error (``CellInfo``): their quick estimate + the ratios' spread + the 8h noise + the pieces'
 variation + the relevance threshold. A Z0 limit judges the cell's average ± that error; its pieces'
 extremes are shown, never judged. A cell is split around a piece whose representative has no reliable
@@ -3603,12 +3606,28 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
     lim_tau = frac * t_r_s
     d_rel_pct = TARGET_D_REL_THRESHOLD_PCT
 
-    # A: every section at its starting window (growth is decided per cell, below)
+    # A: every section at its starting window (its growth is decided below, at its pieces' cuts), except where
+    # copper beyond that window may change the line's Z: a window narrower than its layer's default, or a cut
+    # whose reference reaches no side wall. Those grow here by the quick level's walk (:func:`_grow`), which
+    # sees where the copper beyond the window starts and ends; their pieces are cut at their final window.
+    def open_window(s: Section, w0: float) -> bool:
+        return not s.no_reference and (
+            w0 < cutter.layer_window_mm(s.layer_id) * (1.0 - 1e-9)
+            or not all(_reaches_side_wall(c) for c in (s.cut_start, s.cut, s.cut_end)))
     grown = []
     for s in base.sections:
         w0 = window_mm if window_mm is not None else cutter.layer_window_mm(s.layer_id)
         piece = _Piece(s.start_mm, s.end_mm, s.uniform, s.cut_start, s.cut, s.cut_end)
         grown.append((s, w0, _Window(w0, [piece], [], [], [], {}, False, probed=False), []))
+    settled: set = set()                          # the sections whose window is final here
+    walked = [k for k, (s, w0, _, _) in enumerate(grown) if open_window(s, w0)]
+    for k, (s, w0, g, err) in zip(walked, _grow_all(cutter, [grown[k][0] for k in walked], window_mm,
+                                                    reps_settings, cache, counts, runner, relevance)):
+        if g is None:                             # e.g. a cut or a probe that fails: at its starting window
+            grown[k][2].failed = str(err)
+        else:
+            grown[k] = (s, w0, g, [])
+            settled.add(k)
     final: List[List[_Piece]] = [list(g.pieces) for _, _, g, _ in grown]
     _prune(grown, final, relevance, counts, runner)
     flat: List[Tuple[int, _Piece]] = [(k, p) for k, pieces in enumerate(final) for p in pieces]
@@ -3704,9 +3723,9 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
         cells.append([i])
     t_merge = time.perf_counter()
 
-    # W: the window of each run of a cell's pieces from one section (spec A9 at its own cuts: no path walk),
-    # so that a piece grows only where its own section's cuts need it, as at the full level; a cell whose
-    # runs settle at different windows is split there; the grown cells' pieces are re-cut and re-profiled
+    # W: each section's window (spec A9 at every cut of its pieces: no path walk), decided for the whole
+    # section as at the full level: copper near one of its ends grows all its cells. A cell whose pieces'
+    # sections settle at different windows is split there; the grown cells' pieces are re-cut, re-profiled
     def reps_of(members: List[int]) -> List[int]:
         if len(members) <= CELL_REPS or any(values[i] is None for i in members):
             return list(members)
@@ -3714,110 +3733,144 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
         return list(dict.fromkeys([srt[0], srt[len(srt) // 2], srt[-1]]))
     probe_rounds = [0]
 
-    def grow(groups: Dict[int, List[int]]) -> Dict[int, dict]:
-        """Spec A9 for each group of pieces (one section's run of a cell) from its starting window: its
-        final window state (none for a blocked group: it keeps its section's window)."""
-        cap_of = {}
-        live: Dict[int, dict] = {}
-        reps_g = {u: reps_of(m) for u, m in groups.items()}
-        for u, members in groups.items():
-            k = flat[members[0]][0]
-            s, w0 = grown[k][0], grown[k][1]
+    def sections_of(i: int) -> Tuple[int, ...]:
+        k, p = flat[i]
+        return p.sections or (k,)
+
+    units: List[Tuple[int, List[int]]] = []         # (cell, its consecutive pieces from one section)
+    for c, members in enumerate(cells):
+        for i in members:
+            if units and units[-1][0] == c and flat[units[-1][1][-1]][0] == flat[i][0]:
+                units[-1][1].append(i)
+            else:
+                units.append((c, [i]))
+
+    def not_checked(st: dict, err) -> dict:
+        """The state of pieces whose window could not be checked: at their starting window, blocked."""
+        return {**st, "w": st["w0"], "reasons": [], "left": [], "beyond": {}, "capped": False,
+                "failed": str(err)}
+
+    def grow() -> Tuple[Dict[int, dict], Dict[int, dict]]:
+        """Spec A9 for each section from its starting window: the final window state of each (none for a
+        blocked section: it keeps its window), and of each unit one of whose own cuts or probes failed: that
+        unit alone stays at its starting window, not checked."""
+        done: Dict[int, dict] = {}
+        lost: Dict[int, dict] = {}
+        growing: Dict[int, dict] = {}
+        cap_of: Dict[int, float] = {}
+        mine: Dict[int, List[int]] = {}               # section -> the units with a piece in it
+        samples: Dict[Tuple[int, int], list] = {}     # (section, unit) -> its cuts' (position, toward)
+        for u, (_, members) in enumerate(units):
+            for k in dict.fromkeys(k for i in members for k in sections_of(i)):
+                mine.setdefault(k, []).append(u)
+        for k, us in mine.items():
+            s, w0, g, _ = grown[k]
+            if blocked(k):
+                continue
             rel = relevance.get(situation_key(s.cut))
             d_rel = None if rel is None else rel.d_rel_mm
-            probe = not (d_rel is not None and w0 >= cutter.layer_window_mm(s.layer_id) * (1.0 - 1e-9))
-            cap_of[u] = settings.max_window_factor * w0 * (1 + 1e-12)
-            if any(blocked(flat[i][0]) for i in members):
+            st = {"w": g.window, "w0": w0, "d_rel": d_rel, "probe": d_rel is None, "reasons": list(g.reasons),
+                  "left": list(g.left), "beyond": dict(g.beyond_kb), "capped": g.capped, "probed": g.probed,
+                  "failed": None}
+            if k in settled:                                   # walked in A
+                done[k] = st
                 continue
-            live[u] = {"w": w0, "w0": w0, "d_rel": d_rel, "probe": probe, "reasons": [], "left": [],
-                       "beyond": {}, "capped": False, "probed": probe, "failed": None}
-        windows: Dict[int, dict] = {}
-        growing = dict(live)
-        while growing:
-            runner.check()
-            wanted = []
-            for u, st in growing.items():
-                w = st["w"]
-                for i in groups[u]:
-                    p = flat[i][1]
-                    wanted += [(pos, w, toward) for pos, toward in p.samples()]
-                if 2 * w <= cap_of[u]:
-                    wanted += [(0.5 * (flat[i][1].start_mm + flat[i][1].end_mm), win, None)
-                               for i in reps_g[u] for win in (w, 2 * w)]
+            st["probed"] = st["probe"]
+            growing[k] = st
+            cap_of[k] = settings.max_window_factor * w0 * (1 + 1e-12)
+            own = _Piece(s.start_mm, s.end_mm, s.uniform, s.cut_start, s.cut, s.cut_end).samples()
+            for u in us:
+                lo, hi = flat[units[u][1][0]][1].start_mm, flat[units[u][1][-1]][1].end_mm
+                samples[k, u] = list(dict.fromkeys(
+                    [x for i in units[u][1] if k in sections_of(i) for x in flat[i][1].samples()]
+                    + [x for x in own if lo - 1e-9 <= x[0] <= hi + 1e-9]))
+
+        def together(wanted: list) -> None:
+            """The cuts evaluated in one batch (the cutter keeps them); one that fails is met again below."""
             try:
                 cutter.cuts(wanted)
             except Cancelled:
                 raise
             except (ValueError, RuntimeError):
                 pass
-            probes: List[Tuple[int, Cut, Tuple[float, float]]] = []
-            verdict: Dict[int, Tuple[set, bool]] = {}
-            for u, st in list(growing.items()):
-                w = st["w"]
+
+        def lose(k: int, u: int, err) -> None:
+            lost.setdefault(u, not_checked(growing[k], err))
+        while growing:
+            runner.check()
+            live = [(k, u) for k in growing for u in mine[k] if u not in lost]
+            together([(pos, growing[k]["w"], toward) for k, u in live for pos, toward in samples[k, u]])
+            clipped: Dict[int, set] = {k: set() for k in growing}
+            opened: Dict[Tuple[int, int], list] = {}      # the cuts whose reference reaches no side wall
+            for k, u in live:
+                w = growing[k]["w"]
                 try:
-                    clipped = {n for i in groups[u] for pos, toward in flat[i][1].samples()
-                               for n in _near_clipped(cutter.cut(pos, w, toward), st["d_rel"])}
-                    ref_beyond = False
-                    if 2 * w <= cap_of[u]:
-                        for i in reps_g[u]:
-                            m = 0.5 * (flat[i][1].start_mm + flat[i][1].end_mm)
-                            a, b = cutter.cut(m, w), cutter.cut(m, 2 * w)
-                            if not _reaches_side_wall(a) and _reaches_side_wall(b):
-                                ref_beyond = True
-                            if st["probe"] and not clipped:
-                                probes.append((u, b, a.window_mm))
+                    taken = [(x, cutter.cut(x[0], w, x[1])) for x in samples[k, u]]
+                    clipped[k].update(n for _, cut in taken for n in _near_clipped(cut, growing[k]["d_rel"]))
+                except Cancelled:
+                    raise
                 except (ValueError, RuntimeError) as err:
-                    st["failed"] = str(err)
-                    windows[u] = growing.pop(u)
+                    lose(k, u, err)
                     continue
-                verdict[u] = (clipped, ref_beyond)
+                opened[k, u] = [x for x, cut in taken if not _reaches_side_wall(cut)]
+            live = [(k, u) for k, u in live if u not in lost and 2 * growing[k]["w"] <= cap_of[k]]
+            mids = {(k, u): [0.5 * (flat[i][1].start_mm + flat[i][1].end_mm) for i in reps_of(units[u][1])]
+                    if growing[k]["probe"] and not clipped[k] else [] for k, u in live}
+            together([(pos, 2 * growing[k]["w"], toward) for k, u in live
+                      for pos, toward in opened[k, u] + [(m, None) for m in mids[k, u]]])
+            ref_beyond = {k: False for k in growing}
+            probes: List[Tuple[int, int, Cut, Tuple[float, float]]] = []
+            for k, u in live:
+                w = growing[k]["w"]
+                try:
+                    if any(_reaches_side_wall(cutter.cut(pos, 2 * w, side)) for pos, side in opened[k, u]):
+                        ref_beyond[k] = True
+                    probes += [(k, u, cutter.cut(m, 2 * w), cutter.cut(m, w).window_mm) for m in mids[k, u]]
+                except Cancelled:
+                    raise
+                except (ValueError, RuntimeError) as err:
+                    lose(k, u, err)
             if probes:
                 probe_rounds[0] += 1
-                found = _probe_all([(b, win) for _, b, win in probes], settings, cache, counts, runner,
+                found = _probe_all([(b, win) for _, _, b, win in probes], settings, cache, counts, runner,
                                    f"accuracy target, coupling window probes, round {probe_rounds[0]}")
-                for (u, _, _), (kb, err) in zip(probes, found):
-                    st = growing.get(u)
-                    if st is None:
-                        continue
+                for (k, u, _, _), (kb, err) in zip(probes, found):
                     if err is not None:
-                        st["failed"] = str(err)
+                        lose(k, u, err)
                         continue
+                    beyond = growing[k]["beyond"]
                     for net, v in (kb or {}).items():
-                        st["beyond"][net] = max(st["beyond"].get(net, 0.0), v)
-            for u in list(verdict):
-                st = growing[u]
-                if st["failed"] is not None:
-                    windows[u] = growing.pop(u)
+                        beyond[net] = max(beyond.get(net, 0.0), v)
+            for k in list(growing):
+                st, w = growing[k], growing[k]["w"]
+                if all(u in lost for u in mine[k]):
+                    done[k] = growing.pop(k)
                     continue
-                clipped, ref_beyond = verdict[u]
-                w = st["w"]
-                if 2 * w > cap_of[u]:                 # the cap: what needs no doubled cut is evaluated
-                    if clipped:
-                        st["left"] = [f"copper of {', '.join(sorted(clipped))} cut by the {w:g} mm window's "
-                                      "edge"]
+                cut_by = f"copper of {', '.join(sorted(clipped[k]))} cut by the {w:g} mm window's edge"
+                if 2 * w > cap_of[k]:                 # the cap: what needs no doubled cut is evaluated
+                    if clipped[k]:
+                        st["left"] = [cut_by]
                     st["reasons"].append(f"capped at {w:g} mm ({settings.max_window_factor:g} × "
                                          f"{st['w0']:g} mm, the max_window_factor cap): coupling of copper "
                                          "beyond it not checked")
                     st["capped"], st["beyond"] = True, {}
-                    windows[u] = growing.pop(u)
+                    done[k] = growing.pop(k)
                     continue
-                now = []
-                if clipped:
-                    now.append(f"copper of {', '.join(sorted(clipped))} cut by the {w:g} mm window's edge")
-                if ref_beyond:
+                now = [cut_by] if clipped[k] else []
+                if ref_beyond[k]:
                     now.append(f"reference copper reaches a side wall of the {2 * w:g} mm window, none of "
                                f"the {w:g} mm one")
                 strong = {n: v for n, v in st["beyond"].items() if v >= settings.kb_limit}
-                if strong and not clipped:
+                if strong and not clipped[k]:
                     now.append("copper beyond the window couples into the line: "
                                + ", ".join(f"{n} Kb {v:.3g}" for n, v in sorted(strong.items()))
                                + f" ≥ {settings.kb_limit:g}")
                 if not now:
-                    windows[u] = growing.pop(u)
+                    done[k] = growing.pop(k)
                     continue
                 st["reasons"] += [f"{r}: grown to {2 * w:g} mm" for r in now]
                 st["w"], st["beyond"] = 2 * w, {}
-        return windows
+        return done, lost
 
     def joined(states: List[Optional[dict]]) -> Optional[dict]:
         """One window state for runs that settled at the same window."""
@@ -3837,19 +3890,24 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
                 "probed": all(st["probed"] for st in states),                               # type: ignore
                 "failed": next((st["failed"] for st in states if st["failed"] is not None), None)}  # type: ignore
 
-    units: List[Tuple[int, List[int]]] = []         # (cell, its consecutive pieces from one section)
-    for c, members in enumerate(cells):
-        for i in members:
-            if units and units[-1][0] == c and flat[units[-1][1][-1]][0] == flat[i][0]:
-                units[-1][1].append(i)
-            else:
-                units.append((c, [i]))
-    unit_st = grow({u: m for u, (_, m) in enumerate(units)})
+    section_st, unit_lost = grow()
+
+    def unit_state(u: int) -> Optional[dict]:
+        """A unit's window state: its section's (the widest, where a piece joins several sections)."""
+        if u in unit_lost:
+            return unit_lost[u]
+        members = units[u][1]
+        if flat[members[0]][0] not in section_st:
+            return None
+        states = [section_st[k] for k in dict.fromkeys(k for i in members for k in sections_of(i))
+                  if k in section_st]
+        w = max(st["w"] for st in states)
+        return joined([st for st in states if st["w"] == w])
     cut_cells: List[List[int]] = []
     cst: List[Optional[dict]] = []                   # each cell's window state from here on
     parts: List[Tuple[int, List[int], List[Optional[dict]], tuple]] = []
     for u, (c, members) in enumerate(units):
-        st = unit_st.get(u)
+        st = unit_state(u)
         key = (c,) if st is None else (c, st["w"], st["failed"] is None)
         if parts and parts[-1][3] == key:
             parts[-1][1].extend(members)
@@ -3861,12 +3919,21 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
         cst.append(joined(states))
     counts["cells_split_by_window"] = len(cut_cells) - len(cells)
     cells = cut_cells
-    grown_cells = [c for c, st in enumerate(cst) if st is not None and st["w"] != st["w0"]]
+    counts["cells_grown"] = sum(1 for st in cst if st is not None and st["w"] != st["w0"])
+    grown_cells = [c for c, st in enumerate(cst)       # to re-cut: the walked sections' pieces are already
+                   if st is not None and st["w"] != grown[flat[cells[c][0]][0]][2].window]
     for c in grown_cells:
         w = cst[c]["w"]                                                          # type: ignore[index]
-        for i in cells[c]:
-            k, p = flat[i]
-            flat[i] = (k, _recut(p, cutter, w))
+        try:
+            cut = [(flat[i][0], _recut(flat[i][1], cutter, w)) for i in cells[c]]
+        except Cancelled:
+            raise
+        except (ValueError, RuntimeError) as err:          # this cell only: its cuts stay as they are
+            cst[c] = {**not_checked(cst[c], err),                                # type: ignore[arg-type]
+                      "w": grown[flat[cells[c][0]][0]][2].window}
+            continue
+        for i, piece in zip(cells[c], cut):
+            flat[i] = piece
     if grown_cells:
         profile([flat[i][1] for c in grown_cells for i in cells[c]],
                 "accuracy target, 8h profile, grown cells")
@@ -4009,16 +4076,19 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
         st = cst[c]
         w = st["w"] if st is not None else g.window
         block = list(blocking)
-        if g.failed is not None:
+        failed = g.failed if st is None else st["failed"]
+        if failed is not None:
             block.append("coupling window not checked")
-        if st is not None and st["failed"] is not None:
-            block.append("coupling window not checked")
-            issues.append(ExtractIssue(WINDOW_FAILED, f"section {s.index}: the coupling window could not be "
-                                       f"checked ({st['failed']}); extracted at {w:g} mm, spec A9 not "
-                                       "confirmed", section=s.index))
+            issue = ExtractIssue(WINDOW_FAILED, f"section {s.index}: the coupling window could not be "
+                                 f"checked ({failed}); extracted at {w:g} mm, spec A9 not confirmed",
+                                 section=s.index)
+            if issue not in issues:                   # once for a section cut into several cells
+                issues.append(issue)
         for r in ([] if st is None else st["left"]):
-            issues.append(ExtractIssue(WINDOW_CAP, f"section {s.index} at the maximum window {w:g} mm "
-                                       f"({settings.max_window_factor:g} × {w0:g} mm): {r}", section=s.index))
+            issue = ExtractIssue(WINDOW_CAP, f"section {s.index} at the maximum window {w:g} mm "
+                                 f"({settings.max_window_factor:g} × {w0:g} mm): {r}", section=s.index)
+            if issue not in issues:
+                issues.append(issue)
         pieces = [flat[i][1] for i in members]
         n = len(segments)
         start, end = pieces[0].start_mm, pieces[-1].end_mm
@@ -4183,10 +4253,9 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
     counts["distinct_cuts"] = len(batch.done) + len(batch.failed)
     counts["cells"] = len(cells)
     counts["cell_pieces"] = len(flat)
-    counts["cells_grown"] = len(grown_cells)
-    states = list(unit_st.values())
-    counts["window_capped_sections"] = sum(1 for st in states if st["capped"])
-    counts["sections_not_probed"] = sum(1 for st in states if not st["probed"] and not st["capped"])
+    counts["window_capped_sections"] = sum(1 for st in section_st.values() if st["capped"])
+    counts["sections_not_probed"] = sum(1 for st in section_st.values()
+                                        if not st["probed"] and not st["capped"])
     extracted = batch.done
     warnings = list(dict.fromkeys(list(base.warnings) + [w for e in extracted.values() for w in e.warnings]
                                   + notes))
