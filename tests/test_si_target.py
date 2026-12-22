@@ -741,3 +741,85 @@ def test_the_full_level_on_a_project_that_sets_the_target_from_the_cli_and_mcp(t
     full, keyed = run_with_client(tmp_path, scenario)
     assert full["extraction_mode"]["mode"] == "full" and keyed["extraction_mode"]["mode"] == "target"
     assert all(s.get("cell") is None for leg in full["channels"][0]["legs"] for s in leg["segments"])
+
+
+# ---------------------------------------------------------------------- the project's IBIS file is missing
+
+def _missing_ibis_project(tmp_path, *, target_pct=None, others=()):
+    """A channel whose driver's model file, x.ibs, is not in the IBIS library (an empty one)."""
+    import yaml
+    S.save_snapshot(S.microstrip_board(), tmp_path / "board.kipi.json")
+    driver = {"pin": "U1.1", "confirmed": True, "model": "io", "buffer": "OUT"}
+    si = {"channels": [T._line_channel("IO", driver=driver), *others],
+          "models": [{"name": "io", "ibis": {"library": "x.ibs", "sha256": "0" * 64}}]}
+    if target_pct is not None:
+        si["options"] = {"target_pct": target_pct}
+    path = tmp_path / "p.coppernicus.yml"
+    path.write_text(yaml.safe_dump({"board": "board.kipi.json", "si": si}, sort_keys=False), encoding="utf-8")
+    return path
+
+
+@pytest.fixture()
+def empty_library(tmp_path_factory, monkeypatch):
+    monkeypatch.setenv("COPPERNICUS_IBIS_LIBRARY", str(tmp_path_factory.mktemp("ibis") / "library"))
+
+
+def _names_the_file_and_the_ways_out(message, hint):
+    assert "channel IO" in message and "x.ibs" in message and "not in the IBIS library" in message
+    assert "coppernicus si ibis import x.ibs" in hint and "--quick" in hint
+
+
+@pytest.mark.parametrize("in_project", [False, True])
+def test_a_missing_ibis_file_stops_a_target_run_before_any_solve(tmp_path, empty_library, monkeypatch,
+                                                                 in_project):
+    """Owner decision 2026-12-22: no silent fallback when the project names a file that is not in the
+    library. Every channel is checked first: the good one is not solved either."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as service
+    path = _missing_ibis_project(tmp_path, target_pct=5 if in_project else None,
+                                 others=[T._line_channel("OK")])
+    monkeypatch.setattr(service, "_extract", lambda *a, **k: pytest.fail("solved"))
+    kw = {} if in_project else {"target_pct": 5}
+    for run in (service.si_extract_estimate, service.si_extract):
+        with pytest.raises(ServiceError) as e:
+            run(path, **kw)
+        assert e.value.code == "si_ibis_not_in_library"
+        _names_the_file_and_the_ways_out(e.value.message, e.value.hint)
+
+
+def test_the_other_channels_and_the_other_levels_run_without_the_missing_file(tmp_path, empty_library):
+    from coppernicus.service import si as service
+    path = _missing_ibis_project(tmp_path, target_pct=5, others=[T._line_channel("OK")])
+    [ok] = service.si_extract_estimate(path, channels=["OK"])["channels"]
+    assert ok["channel"] == "OK" and "accuracy target: " in ok["text"]
+    for level in ({"quick": True}, {"target_pct": 0}):
+        assert [c["channel"] for c in service.si_extract_estimate(path, **level)["channels"]] == ["IO", "OK"]
+
+
+def test_the_cli_exits_3_and_mcp_returns_the_error_for_a_missing_ibis_file(tmp_path, empty_library, capsys):
+    import json
+
+    import anyio
+    from mcp import Client
+
+    from coppernicus import cli
+    from coppernicus.mcp_server import build_server
+    from coppernicus.service import Session
+    path = _missing_ibis_project(tmp_path)
+    args = ["si", "extract", str(path), "--target", "5", "--out", str(tmp_path / "o")]
+    assert cli.main(args) == 3                                       # as si solve and si sweep
+    captured = capsys.readouterr()
+    _names_the_file_and_the_ways_out(captured.err, captured.err)
+    assert "Extraction of" not in captured.out + captured.err
+    assert cli.main([*args, "--json"]) == 3
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["code"] == "si_ibis_not_in_library"
+    _names_the_file_and_the_ways_out(error["message"], error["hint"])
+
+    async def scenario():
+        async with Client(build_server(Session(out_dir=tmp_path / "out"))) as c:
+            return await c.call_tool("si_extract", {"project_path": str(path), "target_pct": 5})
+    result = anyio.run(scenario)
+    text = json.dumps(result.structured_content) + "".join(getattr(c, "text", "") for c in result.content)
+    assert "si_ibis_not_in_library" in text
+    _names_the_file_and_the_ways_out(text, text)

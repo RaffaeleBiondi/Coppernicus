@@ -1167,11 +1167,11 @@ def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, wo
     stackup = project_stackup(board, proj, path.name)
     settings = project_settings(proj, quick, super_quick, target_pct)
     n, policy = resolve_workers(workers)
+    edges = target_edges(board, proj, plans) if settings.target_pct is not None else {}
     out = []
     for p in plans:
         try:
-            no_edge = (settings.target_pct is not None
-                       and channel_edge_s(board, proj, proj.si.channel(p.name))[0] is None)
+            no_edge = p.name in edges and edges[p.name][0] is None
             out.append(dict(extraction_estimate(board, p, stackup, settings, proj.si.options.window_mm,
                                                 default_cache(), n, material_ranges=material_ranges,
                                                 no_edge=no_edge),
@@ -1712,7 +1712,8 @@ def channel_edge_s(board, project: Project, ch: SiChannel) -> Tuple[Optional[flo
     """The channel's edge t_r (0-100 %, s) for an accuracy target's cells (0.6.x Task 3.2, D3), as
     :func:`solve_si` takes it: the shortest of the driver's edge (its IBIS [Ramp] over its corners, or a
     simple driver's ``edge_10_90_s``) and the stimulus' ramp; (None, why) when the channel gives none or it
-    cannot be read (never a default edge)."""
+    cannot be read (never a default edge). A driver's model file that is not in the IBIS library raises
+    its :class:`_IbisProblem` (:func:`target_edges`)."""
     from coppernicus.engine.si import solve as so
     from coppernicus.engine.si.stimulus import StimulusError, build_stimulus
     d = ch.driver
@@ -1738,8 +1739,34 @@ def channel_edge_s(board, project: Project, ch: SiChannel) -> Tuple[Optional[flo
                 else None)
         return so.shortest_rise_0_100_s({"stimulus": None if stim is None else stim.ramp_s, d.pin: edge})
     except (ChannelBlocked, ServiceError, StimulusError, EngineError, ValueError) as e:
+        if isinstance(e, _IbisProblem) and e.code == E.SI_IBIS_NOT_IN_LIBRARY:
+            raise
         text = getattr(e, "text", None) or getattr(e, "message", None) or str(e)
         return None, f"the driver's edge could not be read ({text})"
+
+
+def target_edges(board, project: Project,
+                 plans: Sequence[ChannelPlan]) -> Dict[str, Tuple[Optional[float], str]]:
+    """Each channel's :func:`channel_edge_s`, all read before anything is solved. A channel without an edge
+    runs the quick level and says so, but a driver whose model file is not in the IBIS library stops the
+    whole run here (owner decision 2026-12-22: no silent fallback), the files and the ways out named."""
+    edges, missing = {}, {}
+    for plan in plans:
+        try:
+            edges[plan.name] = channel_edge_s(board, project, project.si.channel(plan.name))
+        except _IbisProblem as e:
+            missing[plan.name] = e
+    if missing:
+        files = dict.fromkeys(f'"{e.file}"' if " " in e.file else e.file for e in missing.values())
+        imports = " and ".join(f"`coppernicus si ibis import {f}`" for f in files)
+        raise ServiceError(
+            E.SI_IBIS_NOT_IN_LIBRARY,
+            "nothing was extracted: the accuracy target needs the driver's edge time, and "
+            + "; ".join(f"channel {name}: {e.cause}" for name, e in missing.items()),
+            f"import it: {imports}, with the path of your copy (a .ibs brings the .pkg its [Package Model] "
+            "names); or ask for the quick level, which needs no edge time: `--quick` (quick: true in the MCP "
+            "tool, the level Quick in the app)")
+    return edges
 
 
 def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=None,
@@ -1776,7 +1803,8 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     (0.6.x Task 3.2): the accuracy target (:func:`run_target`: the project's ``si.options.target_pct`` when no
     level is asked): each channel's edge t_r from its driver and stimulus (:func:`channel_edge_s`; ``t_r_s``
     overrides it), rise-time cells, each judged against the target; a channel without an edge runs the quick
-    level and says so (``target.fallback``)."""
+    level and says so (``target.fallback``); a driver's model file that is not in the IBIS library is an
+    error before anything is solved (:func:`target_edges`)."""
     t0 = time.perf_counter()
     session = session or Session()
     check_level(quick, super_quick, target_pct)
@@ -1791,14 +1819,15 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     results: List[SiChannelResult] = []
     ranges: Dict[str, List[Dict[str, Any]]] = {}                 # Task 3.6: the 4.1 ranges, per channel
     range_warn: List[str] = []
+    edges = target_edges(board, proj, plans) if settings.target_pct is not None and t_r_s is None else {}
     with session.solving():              # one solve at a time per session, as solve_si and the PDN solves
         for plan in plans:                 # an engine error is that channel's (it blocks only itself)
             check_cancel(cancelled, f"SI extraction of {plan.name}")
             try:
                 cutters: Dict[int, PathCutter] = {}         # the estimate's walks, reused by the extraction
                 edge, edge_note = t_r_s, "given (t_r_s)" if t_r_s is not None else ""
-                if settings.target_pct is not None and edge is None:     # 0.6.x Task 3.2 (D3)
-                    edge, edge_note = channel_edge_s(board, proj, proj.si.channel(plan.name))
+                if plan.name in edges:                                   # 0.6.x Task 3.2 (D3)
+                    edge, edge_note = edges[plan.name]
                 est = extraction_estimate(board, plan, stackup, settings, window_mm, cache, n,
                                           cancelled=cancelled, cutters=cutters,
                                           material_ranges=material_ranges, no_edge=edge is None)
@@ -2828,11 +2857,12 @@ IBIS_ASSUMPTIONS = (
 
 class _IbisProblem(ChannelBlocked):
     """A channel the IBIS production path cannot solve: its code (si_ibis_invalid blocks it,
-    si_ibis_not_in_library leaves it not judged), the text and the hint of the problem itself."""
+    si_ibis_not_in_library leaves it not judged), the text and the hint of the problem itself; for a file
+    not in the library, its name (``file``) and the library's words (``cause``)."""
 
-    def __init__(self, code: str, text: str, hint: str = ""):
+    def __init__(self, code: str, text: str, hint: str = "", *, file: str = "", cause: str = ""):
         super().__init__(code, text)
-        self.hint = hint
+        self.hint, self.file, self.cause = hint, file, cause
 
 
 @dataclass
@@ -2917,7 +2947,7 @@ def _library_problem(name: str, model, e, project_dir) -> _IbisProblem:
                         f"{e.hint}: `coppernicus si ibis import FILE` with the path of your copy of "
                         f"{absent[0].library} (a .ibs brings the .pkg its [Package Model] names), into the "
                         "library this solve uses (COPPERNICUS_IBIS_LIBRARY or `coppernicus si ibis library` "
-                        "chooses it), then solve again")
+                        "chooses it), then solve again", file=absent[0].library, cause=e.message)
 
 
 def ibis_files(project: Project, names: Sequence[str], *, project_dir=None) -> Dict[str, _IbisFiles]:

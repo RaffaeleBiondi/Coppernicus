@@ -737,7 +737,10 @@ representatives, which are not built. `quick_error_pct`, `merge_tolerance_pct` a
 [Ramp] over its corners, a simple driver's `edge_10_90_s` / 0.8, and the stimulus' ramp, as `si solve`
 takes it. A channel with no edge time (a driver without a model, an edge that cannot be read) is never
 given a default one: it runs the quick level instead, its sections judged against 5 %, and its
-document says so (a warning, an assumption and `target.fallback`).
+document says so (a warning, an assumption and `target.fallback`). A driver whose model file is not in
+your IBIS library is different: `si extract` at the target stops before any solve, for every channel
+asked (`si_ibis_not_in_library`, exit 3), and names the file. Import it with `coppernicus si ibis import
+FILE`, or ask for the quick level with `--quick`.
 
 **The cells.** Each piece of the line (the walk's sections, split while they vary along their length)
 gets an 8h profile: the 8h solves of its start, middle and end cuts, averaged per length (Simpson on
