@@ -274,3 +274,17 @@ def test_the_skin_factors_processes_are_chosen_from_their_own_cuts(monkeypatch):
         service._loss(inputs, stack, 1e-9, 20.0, st, 1.0, None, 1, max_workers=5)
     assert used == [3, 3]
     assert asked == [(5, False, 4, max(skin_bytes(c, st.mesh, f) for c in cuts)) for f in (0.25, 1.0)]
+
+
+def test_a_solver_process_that_dies_leaves_its_cuts_failed(tmp_path, monkeypatch):
+    """The system taking a worker's memory does not lose the channel: the cuts left say so, none is stored."""
+    from concurrent.futures.process import BrokenProcessPool
+
+    def died(*a, **k):
+        raise BrokenProcessPool("a worker died")
+    cache, cut = X.ExtractionCache(tmp_path / "c"), _cut()
+    with monkeypatch.context() as mp:
+        mp.setattr(X._Runner, "map", died)
+        skin, why = X.skin_factors([cut], cache=cache)[cut.key]
+    assert skin is None and "a solver process died" in why
+    assert X.skin_stored(cut, X.ExtractorSettings(), cache) == (False, False)
