@@ -1521,7 +1521,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="folder for the CSVs, PNGs and summary (default: results/ next to the project)")
     q.add_argument("--workers", type=int, metavar="N",
                    help="processes for the cuts to solve (default: 1 in the app, else the CPUs but one, at "
-                        "most 6; one for a channel with few cuts)")
+                        "most 6, fewer when the memory free holds fewer solves of the largest cut; one "
+                        "for a channel with few cuts)")
     level = q.add_mutually_exclusive_group()
     level.add_argument("--quick", action="store_true",
                        help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check "
