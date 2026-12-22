@@ -736,7 +736,8 @@ def target_lines(ch: Dict[str, Any], indent: str = "  ") -> List[str]:
         return [f"{indent}Accuracy target {t['target_pct']:g} %: {t['fallback']}"]
     return [f"{indent}Accuracy target {t['target_pct']:g} %: {t['cells_count']} cell(s) over "
             f"{t['pieces_count']} piece(s) for t_r {_num(t['t_r_s'], '.4g', 1e12)} ps"
-            f"{' (' + t['t_r_source'] + ')' if t.get('t_r_source') else ''}; waveform term 2·B "
+            f"{' (' + t['t_r_source'] + ')' if t.get('t_r_source') else ''}; waveform term 2·B, "
+            "one passage of the edge, "
             f"{_num(t['waveform_bound_pct_of_swing'], '.3g')} % of the swing"]
 
 

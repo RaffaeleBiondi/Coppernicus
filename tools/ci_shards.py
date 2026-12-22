@@ -36,7 +36,7 @@ The fifteen files added after that run (0.6.x) have their times from the CI run 
 50021918034, 5 shards per leg, measured the same way, each line's time shared out evenly; 13 of its 15
 pytest jobs ran to the end: macOS shards 3 and 5 were cancelled, so their files have the other legs' times
 only). ``tests/test_si_target.py`` takes that run's time scaled by its local time after and before the
-tests added to it since (the step 3 fix wave, then 0.6.2: x 2.08). With these weights 5 shards came to
+tests added to it since (the step 3 fix wave, then 0.6.2: x 2.33). With these weights 5 shards came to
 about 27 minutes each, over the 25-minute estimate the workflow test allows: :data:`SHARD_COUNT` is 6
 since then.
 
@@ -224,7 +224,7 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_si_stackup.py": (1.0, "w"),
     "tests/test_si_stimulus.py": (38.7, "u"),
     "tests/test_si_sweep.py": (411.5, "u"),
-    "tests/test_si_target.py": (255.9, "u"),
+    "tests/test_si_target.py": (286.6, "u"),
     "tests/test_si_tline.py": (37.0, "u"),
     "tests/test_si_topology.py": (1.5, "w"),
     "tests/test_si_transient_core.py": (23.2, "w"),
