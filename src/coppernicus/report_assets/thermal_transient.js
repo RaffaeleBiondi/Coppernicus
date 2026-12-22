@@ -78,6 +78,12 @@
       return true;
     }).map((v) => v.limit_c);
   }
+  // The text row of each limit outside the plot, from its edge inwards, so that no two are on one line: the
+  // highest first above it, the lowest first below it; 0 for one inside.
+  function limitRows(values, y0, y1) {
+    const above = values.filter((v) => v > y1).sort((a, b) => b - a), below = values.filter((v) => v < y0).sort((a, b) => a - b);
+    return values.map((v) => (v > y1 ? above.indexOf(v) : v < y0 ? below.indexOf(v) : 0));
+  }
   function cellAt(grid, x, y) {                 // the cell holding (x, y) mm, or -1 off the grid
     const j = Math.floor((x - grid.x0) / grid.cell), i = Math.floor((y - grid.y0) / grid.cell);
     return i >= 0 && j >= 0 && i < grid.ny && j < grid.nx ? i * grid.nx + j : -1;
@@ -87,7 +93,7 @@
   // end pure
 
   globalThis.CoppernicusThermal = { inflate, undelta, valueOf, rowValues, stepAt, stateBands, nearestSeries,
-    samplesInView, limitsOn, cellAt, degrees, seconds };
+    samplesInView, limitsOn, limitRows, cellAt, degrees, seconds };
   if (typeof document === "undefined") return;
 
   const { el, svgEl, COLORS, DASHES } = P;
@@ -135,10 +141,11 @@
             if (width > 6.5 * b.name.length + 6) svgEl("text", { class: "state-name", x: x + width / 2, y: area.b - 4, "text-anchor": "middle" }, g).textContent = b.name;
           });
         }
-        cfg.limits().forEach(([v, whose]) => {
+        const limits = cfg.limits(), rows = limitRows(limits.map(([v]) => v), view.y0, view.y1);
+        limits.forEach(([v, whose], k) => {
           const y = Y(v), out = v > view.y1 ? "above the plot" : v < view.y0 ? "below the plot" : "";
           if (!out) svgEl("line", { class: "th", x1: area.l, x2: area.r, y1: y, y2: y }, g);
-          const ty = !out ? Math.max(area.t + 11, y - 3) : v > view.y1 ? area.t + 11 : area.b - 19;
+          const ty = !out ? Math.max(area.t + 11, y - 3) : v > view.y1 ? area.t + 11 + 13 * rows[k] : area.b - 19 - 13 * rows[k];
           svgEl("text", { class: "th", x: area.r - 4, y: ty, "text-anchor": "end" }, g).textContent = `limit ${P.fmtNum(v)} °C, ${whose}${out ? ` (${out})` : ""}`;
         });
         for (const c of cfg.series()) {

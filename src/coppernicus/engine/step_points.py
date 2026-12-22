@@ -9,21 +9,37 @@ it. A file with none of these gives all its points, with a note.
 
 A face that bulges past all of its edges is not seen; the seam edge of a cylinder, a cone or a
 sphere is an edge, so those are.
+
+A board and its models are often someone else's files, so nothing here may take long or much memory
+whatever the file holds: it is scanned once, every count is bounded, and a :class:`Budget` ends a read
+that takes too long. A file over a bound gives no points, with the reason.
 """
 
 from __future__ import annotations
 
 import math
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+import time
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.interpolate import BSpline
 
 ARC_STEP = 2 * math.pi / 64               # points along an arc: within 0.12 % of its radius
 
-_ENTITY = re.compile(rb"#(\d+)\s*=\s*((?:[^;']|'[^']*')*);")
-_REF = re.compile(rb"#(\d+)")
+# The bounds of one file. The largest model of KiCad 10's library has 9 MB, 0.2 million entities and 0.6
+# million points, and is read in about a second.
+MAX_ENTITIES = 2_000_000
+MAX_STRINGS = 5_000_000
+MAX_POINTS = 5_000_000
+MAX_PLACEMENTS = 50_000                   # of its assembly's parts, over every level
+MAX_DEPTH = 50                            # levels of its assembly
+MAX_DEGREE = 32                           # of a spline: its evaluation goes with the square
+MAX_SECONDS = 20.0
+
+_HEAD = re.compile(rb"#(\d{1,12})\s*=")
+_STOP = re.compile(rb"[;']")
+_REF = re.compile(rb"#(\d{1,12})(?!\d)")
 _NAME = re.compile(rb"\s*([A-Z0-9_]+)\s*\(")
 _STRING = re.compile(rb"'[^']*'")
 _NUMBER = re.compile(rb"[-+]?(?:\d+\.?\d*|\.\d+)(?:[Ee][-+]?\d+)?")
@@ -39,8 +55,42 @@ class StepError(ValueError):
     """Why a STEP file gives no points."""
 
 
+class Budget:
+    """What reading one 3D model file may take. ``check`` is called now and then and may raise, to
+    cancel the read."""
+
+    def __init__(self, check: Optional[Callable[[], None]] = None):
+        self.check = check
+        self.start = self.asked = time.monotonic()
+        self.n_points = self.n_places = 0
+
+    def tick(self) -> None:
+        """To call before every piece of work that a file can repeat."""
+        now = time.monotonic()
+        if now - self.start > MAX_SECONDS:
+            raise StepError(f"reading it takes more than {MAX_SECONDS:g} s")
+        if self.check is not None and now - self.asked > 0.1:
+            self.asked = now
+            self.check()
+
+    def points(self, n: int) -> None:
+        """``n`` more points are about to be made."""
+        self.n_points += n
+        if self.n_points > MAX_POINTS:
+            raise StepError(f"it gives more than {MAX_POINTS:,} points")
+        self.tick()
+
+    def place(self) -> None:
+        """One more placement of a part of an assembly."""
+        self.n_places += 1
+        if self.n_places > MAX_PLACEMENTS:
+            raise StepError(f"its STEP assembly places parts more than {MAX_PLACEMENTS:,} times")
+        self.tick()
+
+
 class _File:
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, budget: Budget):
+        self.budget = budget
         if b"ISO-10303-21" not in data[:4096]:
             raise StepError("it is not a STEP file")
         found = _METRE.search(data)
@@ -52,11 +102,31 @@ class _File:
             raise StepError("its STEP length unit is not recognized")
         self.text: Dict[int, bytes] = {}
         self.by_name: Dict[bytes, List[int]] = {}
-        for m in _ENTITY.finditer(data):
-            number, text = int(m.group(1)), _STRING.sub(b"''", m.group(2))      # names hold no data
+        self.strings = 0
+        at = 0
+        while (head := _HEAD.search(data, at)) is not None:
+            at = self.end(data, head.end())
+            if len(self.text) >= MAX_ENTITIES:
+                raise StepError(f"it has more than {MAX_ENTITIES:,} STEP entities")
+            number = int(head.group(1))
+            text = _STRING.sub(b"''", data[head.end():at])                     # names hold no data
             name = _NAME.match(text)
             self.text[number] = text
             self.by_name.setdefault(name.group(1) if name else b"", []).append(number)
+
+    def end(self, data: bytes, at: int) -> int:
+        """Where the entity whose text starts at ``at`` ends: its ``;`` outside a string."""
+        while True:
+            self.budget.tick()
+            stop = _STOP.search(data, at)
+            if stop is not None and stop.group() == b";":
+                return stop.start()
+            self.strings += 1
+            if self.strings > MAX_STRINGS:
+                raise StepError(f"it has more than {MAX_STRINGS:,} strings")
+            at = data.find(b"'", stop.end()) + 1 if stop is not None else 0
+            if not at:                              # stop here: to try the next # would be quadratic
+                raise StepError("it is cut short or damaged: a STEP entity in it does not end")
 
     def name(self, number: int) -> bytes:
         m = _NAME.match(self.text.get(number, b""))
@@ -72,6 +142,7 @@ class _File:
 
     def triple(self, number: int) -> np.ndarray:
         """A CARTESIAN_POINT's or a DIRECTION's three numbers."""
+        self.budget.tick()
         v = self.numbers(number)
         if len(v) != 3:
             raise StepError("its coordinates cannot be read")
@@ -95,24 +166,33 @@ class _File:
         return np.column_stack([x, np.cross(z, x), z]), self.triple(refs[0])
 
     # ------------------------------------------------------------------ edges
-    def edge(self, number: int) -> List[np.ndarray]:
-        """Points whose hull holds an EDGE_CURVE."""
+    def edge(self, number: int) -> np.ndarray:
+        """(n, 3) points whose hull holds an EDGE_CURVE."""
         a, b, curve = self.refs(number)[:3]
-        ends = [self.triple(self.refs(v)[0]) for v in (a, b)]
-        name = self.name(curve)
+        ends = np.array([self.triple(self.refs(v)[0]) for v in (a, b)])
+        name, seen = self.name(curve), {curve}
         while name in (b"SURFACE_CURVE", b"SEAM_CURVE", b"INTERSECTION_CURVE", b"TRIMMED_CURVE"):
             curve = self.refs(curve)[0]                     # the curve in space
+            if curve in seen:
+                raise StepError("a curve in it refers to itself")
+            seen.add(curve)
+            self.budget.tick()
             name = self.name(curve)
+        more = None
         if name in (b"CIRCLE", b"ELLIPSE"):
             forward = b".F." not in self.text[number]
-            return ends + self.arc(curve, *(ends if forward else ends[::-1]), closed=a == b)
-        if b"B_SPLINE_CURVE" in self.text.get(curve, b"") or name == b"BEZIER_CURVE":
-            ends += self.spline(curve)
+            more = self.arc(curve, *(ends if forward else ends[::-1]), closed=a == b)
+        elif b"B_SPLINE_CURVE" in self.text.get(curve, b"") or name == b"BEZIER_CURVE":
+            more = self.spline(curve)
         elif name == b"POLYLINE":
-            ends += [self.triple(p) for p in self.refs(curve)]
-        return ends
+            more = self.triples(self.refs(curve))
+        return ends if more is None or not len(more) else np.concatenate([ends, more])
 
-    def arc(self, curve: int, start: np.ndarray, end: np.ndarray, closed: bool) -> List[np.ndarray]:
+    def triples(self, numbers: Sequence[int]) -> np.ndarray:
+        self.budget.points(len(numbers))
+        return np.array([self.triple(p) for p in numbers]).reshape(-1, 3)
+
+    def arc(self, curve: int, start: np.ndarray, end: np.ndarray, closed: bool) -> np.ndarray:
         axes, origin = self.frame(self.refs(curve)[0])
         radii = self.numbers(curve)
         rx, ry = radii[0], radii[-1]
@@ -123,40 +203,47 @@ class _File:
         a0 = angle(start)
         turn = 2 * math.pi if closed else (angle(end) - a0) % (2 * math.pi)
         t = a0 + np.linspace(0.0, turn, max(2, math.ceil(turn / ARC_STEP) + 1))
-        return list(origin + np.outer(rx * np.cos(t), axes[:, 0]) + np.outer(ry * np.sin(t), axes[:, 1]))
+        self.budget.points(len(t))
+        return origin + np.outer(rx * np.cos(t), axes[:, 0]) + np.outer(ry * np.sin(t), axes[:, 1])
 
-    def spline(self, curve: int) -> List[np.ndarray]:
-        """Points along a B-spline, weighted or not; its poles when its knots cannot be read."""
+    def spline(self, curve: int) -> np.ndarray:
+        """Points along a B-spline, weighted or not; its poles, whose hull holds it, when its knots
+        cannot be read or do not fit them."""
         text = _REF.sub(b"", self.text[curve])
-        poles = np.array([self.triple(p) for p in self.refs(curve) if self.name(p) == b"CARTESIAN_POINT"])
+        poles = self.triples([p for p in self.refs(curve) if self.name(p) == b"CARTESIAN_POINT"])
         degree = _DEGREE.search(text)
         lists = [[float(x) for x in _NUMBER.findall(m)] for m in _NUMBERS.findall(text)]
-        if degree is None or len(lists) < 2 or len(lists[0]) != len(lists[1]):
-            return list(poles)
-        k, knots = int(degree.group(1)), np.repeat(lists[1], np.array(lists[0], dtype=int))
-        weights = lists[2] if len(lists) > 2 else [1.0] * len(poles)
-        if len(knots) != len(poles) + k + 1 or len(weights) != len(poles) or min(weights) <= 0:
-            return list(poles)
+        if degree is None or len(degree.group(1)) > 3 or len(lists) < 2 or len(lists[0]) != len(lists[1]):
+            return poles
+        k, times, weights = int(degree.group(1)), lists[0], lists[2] if len(lists) > 2 else [1.0] * len(poles)
+        # The sum before the knots are repeated: a file may ask for any number of them.
+        if (k > MAX_DEGREE or min(times) < 1 or sum(times) != len(poles) + k + 1
+                or not all(n.is_integer() for n in times) or len(weights) != len(poles) or min(weights) <= 0):
+            return poles
+        knots = np.repeat(lists[1], np.array(times, dtype=int))
         w = np.array(weights)[:, None]
-        t = np.linspace(knots[k], knots[-k - 1], max(65, 8 * len(poles)))
-        out = BSpline(knots, np.hstack([poles * w, w]), k)(t)
-        return list(out[:, :3] / out[:, 3:])
+        n = max(65, 8 * len(poles))
+        self.budget.points(n)
+        out = BSpline(knots, np.hstack([poles * w, w]), k)(np.linspace(knots[k], knots[-k - 1], n))
+        return out[:, :3] / out[:, 3:]
 
     def points(self, numbers: Sequence[int]) -> np.ndarray:
         """Of these entities, the edges' points, else the polygons'."""
         out: List[np.ndarray] = []
         for n in numbers:
             if self.name(n) == b"EDGE_CURVE":
-                out += self.edge(n)
+                self.budget.points(2)
+                out.append(self.edge(n))
         if not out:
-            out = [self.triple(p) for n in numbers if self.name(n) == b"POLY_LOOP" for p in self.refs(n)]
-        return np.array(out).reshape(-1, 3)
+            out = [self.triples(self.refs(n)) for n in numbers if self.name(n) == b"POLY_LOOP"]
+        return np.concatenate(out) if out else np.zeros((0, 3))
 
     # ------------------------------------------------------------------ assemblies
     def below(self, number: int) -> List[int]:
         """Every entity ``number`` leads to."""
         seen, todo = {number}, [number]
         while todo:
+            self.budget.tick()
             for r in self.refs(todo.pop()):
                 if r not in seen and r in self.text:
                     seen.add(r)
@@ -175,6 +262,7 @@ class _File:
         for n, text in self.text.items():
             if _WITH_TRANSFORM not in text:
                 continue
+            self.budget.tick()
             child, parent, move = self.refs(n)[:3]
             if self.name(move) != b"ITEM_DEFINED_TRANSFORMATION":
                 return None
@@ -187,23 +275,35 @@ class _File:
         if not parents:
             return None
 
+        groups: Dict[int, set] = {}
+
         def group(rep: int) -> set:
+            if rep in groups:
+                return groups[rep]
             seen, todo = {rep}, [rep]
             while todo:
+                self.budget.tick()
                 for r in same.get(todo.pop(), ()):
                     if r not in seen:
                         seen.add(r)
                         todo.append(r)
+            groups.update(dict.fromkeys(seen, seen))
             return seen
 
-        def places(rep: int, above: frozenset) -> List[tuple]:
+        def places(rep: int, above: frozenset, depth: int) -> List[tuple]:
             """Every (R, t) that puts ``rep`` in the whole."""
+            if depth > MAX_DEPTH:
+                raise StepError(f"its STEP assembly has more than {MAX_DEPTH} levels")
+            self.budget.tick()
             mine = group(rep)
             if mine & above:
                 raise StepError("its STEP assembly contains itself")
-            out = [(turn @ r, turn @ t + shift)
-                   for m in mine for parent, r, t in parents.get(m, ())
-                   for turn, shift in places(parent, above | mine)]
+            out = []
+            for m in mine:
+                for parent, r, t in parents.get(m, ()):
+                    for turn, shift in places(parent, above | mine, depth + 1):
+                        self.budget.place()
+                        out.append((turn @ r, turn @ t + shift))
             return out or [(np.eye(3), np.zeros(3))]
         out = []
         for name, numbers in self.by_name.items():
@@ -212,15 +312,16 @@ class _File:
                 continue
             for rep in numbers:
                 points = self.points(self.below(rep))
-                if len(points):
-                    out += [points @ turn.T + shift for turn, shift in places(rep, frozenset())]
+                for turn, shift in places(rep, frozenset(), 0) if len(points) else ():
+                    self.budget.points(len(points))
+                    out.append(points @ turn.T + shift)
         return np.concatenate(out) if out else None
 
 
-def step_points(data: bytes) -> Tuple[np.ndarray, str]:
+def step_points(data: bytes, budget: Optional[Budget] = None) -> Tuple[np.ndarray, str]:
     """((n, 3) points in mm whose hull holds the body, a note or ""). Raises :class:`StepError`
-    (or another ValueError, for numbers it cannot read)."""
-    f = _File(data)
+    (or another exception, for numbers it cannot read)."""
+    f = _File(data, budget or Budget())
     try:
         points = f.placed_points() if _WITH_TRANSFORM in data else None
         note = ""
@@ -232,7 +333,9 @@ def step_points(data: bytes) -> Tuple[np.ndarray, str]:
         raise StepError("its STEP edges cannot be read") from None
     if not len(points):
         # Points of two coordinates are a surface's parameters, not positions.
-        rows = [f.numbers(n) for n in f.by_name.get(b"CARTESIAN_POINT", [])]
+        numbers = f.by_name.get(b"CARTESIAN_POINT", [])
+        f.budget.points(len(numbers))
+        rows = [f.numbers(n) for n in numbers]
         points = np.array([r for r in rows if len(r) == 3], dtype=float).reshape(-1, 3)
         note = "its STEP file has no edges: the box is that of all its points, construction points included"
     return points * f.unit, note

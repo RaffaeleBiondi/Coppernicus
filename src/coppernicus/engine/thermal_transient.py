@@ -50,6 +50,7 @@ from coppernicus.thermal_transient import (
     FROM_MODEL,
     FROM_USER,
     LAMINATE_J_MM3_K,
+    MIN_STATE_STEPS,
     NO_CAPACITY,
     PART_J_MM3_K,
     TIME_EPS,
@@ -69,6 +70,7 @@ from coppernicus.thermal_transient import (
     TimeStepCheck,
     TransientEstimate,
     check_request,
+    round_down,
 )
 
 # The laminate total against its check (the board's thickness less its copper): a larger
@@ -219,8 +221,15 @@ def _solve_states(board: Board, project: Project, request: ThermalTransientReque
         if bad:
             warnings.append(f"State {name}: {', '.join(bad)} did not converge: its heat is the last "
                             "iteration's")
+        # What each load should draw less what it does: KiPI leaves out one without a copper path.
+        asked = {load.name: abs(load.total_current()) for load in setup.loads}
+        lost = {ld.name: asked.get(ld.name, 0.0) - abs(ld.current) for ld in tree.loads}
+        lost = [f"{ref} ({amps:.4g} A)" for ref, amps in lost.items() if amps > 1e-9 * asked[ref]]
+        if lost:
+            warnings.append(f"State {name}: no copper path reaches {', '.join(lost)}, so their heat is "
+                            "missing and the temperatures are too low.")
         heat = StateHeat(name, float(np.sum(watts)), {str(kind): float(w) for kind, w in kinds.items()},
-                         not bad and outer_converged(tree), warnings)
+                         not bad and outer_converged(tree), warnings, lost)
         out[name] = (heat, xy, watts, layers)
         progress.info(f"  {heat.heat_w:.4g} W into the board")
     return out
@@ -302,12 +311,13 @@ class _Cells:
         return int(self.number[i, j]) if 0 <= i < len(m.y) and 0 <= j < len(m.x) else -1
 
 
-def _parts(board: Board, request: ThermalTransientRequest, m: ThermalMatrix, cells: _Cells,
+def _parts(board: Board, request: ThermalTransientRequest, found: Sequence[Tuple[PartBody, object]],
+           m: ThermalMatrix, cells: _Cells,
            capacity: np.ndarray) -> Tuple[List[PartBody], List[np.ndarray], List[str]]:
-    """(the parts on the board, the unknowns under each, warnings); each part's heat capacity
-    is added to ``capacity`` (a vector). A part wholly outside the board is left out."""
+    """(the parts on the board, the unknowns under each, warnings), from :func:`part_bodies`'
+    ``found``; each part's heat capacity is added to ``capacity`` (a vector). A part wholly outside the
+    board is left out."""
     outline = board_geometry(board.snapshot)
-    found = part_bodies(board, request.model_variables)
     unknown = sorted(set(request.part_heat) - {b.ref for b, _ in found})
     if unknown:
         raise EngineError(f"Thermal transient: a heat capacity is given for {', '.join(unknown)}, not a "
@@ -382,6 +392,17 @@ def _step_heat(timeline: Sequence[TimelineStep], span: float, steps: int, heat: 
     return of
 
 
+def _changes_inside(timeline: Sequence[TimelineStep], dt: float) -> Dict[int, float]:
+    """Step -> how far into it (share of the step) the first change of state strictly inside it is."""
+    out: Dict[int, float] = {}
+    for a, b in zip(timeline, timeline[1:]):
+        if a.state != b.state:
+            k = math.floor(a.t1_s / dt + TIME_EPS)
+            if a.t1_s / dt - k > TIME_EPS:
+                out.setdefault(k, a.t1_s / dt - k)
+    return out
+
+
 class _Under:
     """Mean and largest value under each part, from a vector of the unknowns."""
 
@@ -453,6 +474,9 @@ class _Solver:
         part_mean = np.zeros_like(part_max)
         saved: List[SavedMaps] = []
         gaps, worst, worst_node = np.zeros(checked), -1.0, 0
+        part_gap = np.zeros(len(self.parts))
+        changes, before = _changes_inside(timeline, dt), u
+        board_edge, part_edge = -np.inf, np.full(len(self.parts), -np.inf)
         to_ambient = 0.0
 
         def keep(k: int) -> None:
@@ -466,7 +490,11 @@ class _Solver:
         begun = said = time.perf_counter()
         for k in range(steps):
             self.progress.check_cancel()
-            q = heat_of(k)
+            if k and k in changes:                  # the temperature at the change, from the last rise
+                edge = u + changes[k] * (u - before)
+                board_edge = max(board_edge, float(edge.max()))
+                part_edge = np.maximum(part_edge, self.under(edge)[0])
+            q, before = heat_of(k), u
             u = solve(storage * u + q + self.m.b_fixed)
             heat_w[k + 1] = q.sum()
             to_ambient += dt * float(self.m.g_ambient @ u)
@@ -477,6 +505,7 @@ class _Solver:
                 gap = np.abs(u - half)
                 node = int(np.argmax(gap))
                 gaps[k] = gap[node]
+                part_gap = np.maximum(part_gap, self.under(gap)[0])
                 if gap[node] > worst:
                     worst, worst_node = gap[node], node
             now = time.perf_counter()
@@ -498,8 +527,12 @@ class _Solver:
             name=name, timeline=list(timeline), dt_s=dt, times_s=np.arange(steps + 1) * dt, heat_w=heat_w,
             board_max_c=hottest,
             probes=[ProbeCurve(p, probe_c[:, i].copy()) for i, (p, _) in enumerate(self.probes)],
-            parts=[PartCurve(b.name, part_max[:, i], part_mean[:, i]) for i, b in enumerate(self.parts)],
-            saved=saved, check=check, energy=EnergyBalance(float(heat_w.sum() * dt), stored, to_ambient))
+            parts=[PartCurve(b.name, part_max[:, i], part_mean[:, i],
+                             2.0 * float(part_gap[i]) if checked else None,
+                             max(0.0, self.ambient + float(part_edge[i]) - float(part_max[:, i].max())))
+                   for i, b in enumerate(self.parts)],
+            saved=saved, check=check, energy=EnergyBalance(float(heat_w.sum() * dt), stored, to_ambient),
+            between_c=max(0.0, self.ambient + board_edge - float(hottest.max())))
 
 
 def _probe_nodes(board: Board, request: ThermalTransientRequest,
@@ -519,6 +552,13 @@ def _probe_nodes(board: Board, request: ThermalTransientRequest,
 
 
 # ---------------------------------------------------------------------- the solve
+
+def _short_warnings(result: ThermalTransientResult) -> List[str]:
+    return [f"Timeline {name}: state {state} lasts {lasts:g} s, less than {MIN_STATE_STEPS:g} time steps of "
+            f"{run.dt_s:g} s: the step averages its heat, so its peak is too low and the time-step error "
+            f"does not cover it. Use a dt_s of {round_down(lasts / MIN_STATE_STEPS):g} s or less."
+            for name, run in result.runs.items() for state, lasts in result.short_states(run).items()]
+
 
 def _assumptions(project: Project, request: ThermalTransientRequest, m: ThermalMatrix, c: HeatCapacity,
                  parts: Sequence[PartBody], h_w_m2k: float, start_c: float, tau: float,
@@ -592,6 +632,10 @@ def _solve(board: Board, project: Project, request: ThermalTransientRequest, est
     ambient = float(ts.ambient_c)
     start_c = ambient if request.start_c is None else float(request.start_c)
 
+    # The parts first: their models are files that may be slow or bad, and the solves are long.
+    t = time.perf_counter()
+    with progress.timed("Reading the parts and their 3D models"):
+        found = part_bodies(board, request.model_variables, check=progress.check_cancel)
     t0 = time.perf_counter()
     used = [n for n in request.states if any(s.state == n for t in request.timelines.values() for s in t)]
     states = _solve_states(board, project, request, used, progress)
@@ -608,7 +652,7 @@ def _solve(board: Board, project: Project, request: ThermalTransientRequest, est
     probes = _probe_nodes(board, request, cells)
     grid_c, total = _board_capacity(board, m)
     capacity = m.vector(grid_c)
-    parts, under, part_notes = _parts(board, request, m, cells, capacity)
+    parts, under, part_notes = _parts(board, request, found, m, cells, capacity)
     total.parts_j_per_k = float(sum(p.j_per_k for p in parts))
     tau = float(capacity.sum() / m.g_ambient.sum())
     t2 = time.perf_counter()
@@ -634,12 +678,14 @@ def _solve(board: Board, project: Project, request: ThermalTransientRequest, est
                             f"of {e.moved_j:.3g} J): the linear solves are not accurate, "
                             "do not use this result.")
     h = float(ts.h_w_mm2_k() * 1e6)
-    return ThermalTransientResult(
+    result = ThermalTransientResult(
         ambient_c=ambient, start_c=start_c, airflow_m_s=float(ts.airflow_m_s), h_w_m2k=h,
         grid_mm=float(m.model.d), grid_nx=len(m.model.x), grid_ny=len(m.model.y),
         grid_cells=int(np.count_nonzero(m.model.inside)),
         layers=[c.name for c in board.snapshot.stackup.copper],
         states={name: h_ for name, (h_, *_) in states.items()}, capacity=total, parts=parts, lumped_tau_s=tau,
-        runs=runs, estimate=estimate, warnings=with_board_warnings(board, warnings),
+        runs=runs, estimate=estimate,
         assumptions=_assumptions(project, request, m, total, parts, h, start_c, tau, notes),
-        stats={"dc_s": t1 - t0, "model_s": t2 - t1, "transient_s": t3 - t2})
+        stats={"parts_s": t0 - t, "dc_s": t1 - t0, "model_s": t2 - t1, "transient_s": t3 - t2})
+    result.warnings = with_board_warnings(board, _short_warnings(result) + warnings)
+    return result

@@ -175,7 +175,8 @@ thermal:
     start_c: 25.0                # the whole board at 0 s (default: the ambient)
     save_at_s: [60, 600]         # instants whose maps are kept (default: the end of each step)
     all_layers: false            # maps of every copper layer, not only the outer two
-    check_until_s: 900           # end of the time-step check (default: all of it; 0: no check)
+    check_until_s: 900           # end of the time-step check (default: all of it; 0: no check). A
+                                 # limit passes only when it covers the whole timeline
     probes:                      # points whose temperature is kept (layer: the top one by default)
     - {name: far corner, x_mm: 95, y_mm: 5, layer: F.Cu}
     parts:                       # a part's heat capacity, instead of its 3D model's
@@ -210,6 +211,13 @@ A part adds **no** heat capacity when its footprint has no 3D model that can be 
 `parts` replaces it, for a DNP part too. The `<project>_thermal_transient_parts.csv` file lists every
 part's capacity and where it comes from.
 
+The models are read before anything is solved. A board's models are often someone else's files, so one
+that is damaged, larger than 64 MB, takes more than 20 s to read or is too complex (an assembly that places
+its parts more than 50,000 times or has more than 50 levels, more than 5 million points) counts as no 3D
+model, with that reason; so does a placement in the board file that is not made of numbers. A model path
+of the board or its project file that is on the network (`\\host\share`, a URL) is not opened. A
+KiCad library of your own on the network, from KiCad's settings or an environment variable, is.
+
 ### What it does not say
 
 - **It is the board's temperature, not the chip's.** A part's curve is the board under it. The die is
@@ -221,6 +229,9 @@ part's capacity and where it comes from.
   the convection, which are estimates, and are not calibrated against a measurement. The report
   gives the time scale of the whole board (heat capacity / conductance to the ambient); measure one
   cooling curve of your board before you rely on a time.
+- **A part's box can be larger than its body**: connectors, tall or round parts, and the pins below the
+  board count as solid. Its heat capacity is then too high, so short peaks come out **too low** and the
+  board too slow. Give such a part its own value in `parts`.
 - Also not modelled: what is listed [below](#what-it-does-not-model), the heat capacity of via
   barrels, solder mask and silkscreen, and losses that follow the temperature.
 
@@ -228,11 +239,17 @@ part's capacity and where it comes from.
 
 Each run is solved again at half the time step. The largest difference between the two, at any
 cell and instant, gives the **time-step error**: about twice that difference, with when and where.
-It is always shown, never a verdict. It is largest in the first step after a change of
+It is always shown and never fails a limit, but a limit passes only with it added
+([below](#verdicts-over-time)). It is largest in the first step after a change of
 state, at the hot spots, and fades after it. A smaller `dt_s` lowers it, about in proportion: try
 `--dt` with half the step. `check_until_s` checks only the first part of long timelines (the line then
-says up to when). It is the error of the time step alone: the grid, the capacities and the
-convection have their own.
+says up to when, and no limit passes on them). It is the error of the time step alone: the grid, the
+capacities and the convection have their own.
+
+It does not see a **state shorter than two time steps**: its heat is averaged over the step, at half the
+step nearly as much, and its peak is lost in both. A burst of 2 s on the example, in steps of 10 s, reads
+59 °C where it reaches 149 °C. A warning names such a state and the `dt_s` that resolves it (half
+its length or less), with or without limits. A state without heat does not count.
 
 ### Cost first
 
@@ -244,6 +261,10 @@ Estimate: Temperature over time: 100 × 80 cells of 1 mm, 8,000 inside the board
 
 Over this machine's memory nothing is solved (`solve_too_large`), on the command line too, unless you
 confirm (`--confirm-large`, or `confirm_large` for an agent). A coarser `thermal: grid_mm` lowers it.
+
+The time is not estimated. After the power trees it goes with the number of substitutions, each on all the
+unknowns: a `dt_s` ten times smaller takes ten times as long, on a large board hours. `-v` prints the
+time left; the check takes two thirds of the substitutions.
 
 ### Reading the results
 
@@ -258,8 +279,8 @@ Timeline three boots: 0–60 s boot, 60–90 s no heat, 90–150 s boot, 150–1
   board under U1             96.07 °C      240 s   49.06 °C
   ...
   time-step error at most about 3.13 °C, at 0.5 s on F.Cu at (41.50, 40.50) mm (against the same run at half the step, checked over the whole timeline); a smaller dt_s than 0.5 s lowers it, about in proportion
-  PASS the board: 97.92 °C, limit 105 °C (thermal.transient.limits.max_board_c)
-  FAIL the board under U1: 96.07 °C, limit 85 °C, first over it at 31 s (thermal.transient.limits.max_part_c.U1)
+  PASS the board: 97.92 °C (time-step error there 3.13 °C), limit 105 °C (thermal.transient.limits.max_board_c)
+  FAIL the board under U1: 96.07 °C (time-step error there 3.13 °C), limit 85 °C, first over it at 31 s (thermal.transient.limits.max_part_c.U1)
 ```
 
 The files, in `results/` next to the project or in `--out`: per timeline
@@ -273,12 +294,22 @@ instant, all on one colour scale; `<project>_thermal_transient_parts.csv`; and
 Only the limits in `transient: limits:` judge. There is no default one, and the block's `max_temp_c`
 and `max_rise_c` judge the settled temperature only (a warning says so when they are set).
 
-- The largest value over the whole timeline is compared with the limit: above it **fails**, with
-  the first instant above it (the end of that time step); at it or below it **passes**.
-- **Not judged**, never a pass: a timeline with a state whose power tree did not converge, a run whose
-  energy does not balance, and a part without a curve (outside the board's outline).
-- The time-step error does not move the verdict. A maximum closer to its limit than that error gets a
-  warning: lower `dt_s` before you trust such a verdict.
+- The largest value over the whole timeline is compared with the limit. Above it, the limit **fails**, with
+  the first instant above it (the end of that time step).
+- At it or below it, the limit **passes** only when nothing in the run can hide a higher temperature:
+  - the largest value **plus the time-step error there** is within the limit. The error is that of the board
+    under the part, or of the hottest place for `max_board_c`; when a state changes inside a time step it
+    includes the rise up to the change;
+  - every state with heat lasts at least two time steps ([Accuracy](#accuracy));
+  - the time-step check covers the whole timeline (`check_until_s` left out, or its end);
+  - the power tree of every state in the timeline converged, and copper reaches every load: the heat of a
+    load that is not reached is missing, so the temperature is too low.
+- Otherwise it is **not judged**, never a pass, with every reason and, when the time step is to blame, the
+  `dt_s` that would settle it (`dt_s_needed`; an estimate when it is about the error, since a smaller step
+  moves the maximum too).
+- Also not judged, even above the limit: a run whose energy does not balance, and a part without a curve
+  (outside the board's outline).
+- A fail by less than the time-step error stays a fail and gets a warning: a smaller `dt_s` could change it.
 - A limit on a part that is not on the board is refused before anything is solved.
 - Exit codes as for `solve`: 1 a limit exceeded, 3 a limit not judged, 0 otherwise.
 

@@ -3,11 +3,15 @@ model path is found, and the area of a part. Every board and model here is writt
 
 import json
 import math
+import time
+from pathlib import Path
 
 import numpy as np
 import pytest
+from kipi.core.progress import Canceled
 
-from coppernicus.engine import Board
+from coppernicus.engine import Board, step_points
+from coppernicus.engine import part_bodies as reader
 from coppernicus.engine.part_bodies import ModelError, ModelFinder, part_bodies, place, read_model_points
 
 # ---------------------------------------------------------------------- files
@@ -196,6 +200,112 @@ def test_an_unreadable_file_says_why(tmp_path, name, data, words):
         read_model_points(tmp_path / f"missing_{name}")
 
 
+# ---------------------------------------------------------------------- someone else's files
+
+HEAD = ("ISO-10303-21;\n#900=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+        "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=CARTESIAN_POINT('',(1.,1.,1.));"
+        "#3=VERTEX_POINT('',#1);#4=VERTEX_POINT('',#2);#6=EDGE_CURVE('',#3,#4,#5,.T.);")
+PLACED = ("#7=DIRECTION('',(0.,0.,1.));#8=DIRECTION('',(1.,0.,0.));#9=AXIS2_PLACEMENT_3D('',#1,#7,#8);"
+          "#10=AXIS2_PLACEMENT_3D('',#2,#7,#8);#11=ITEM_DEFINED_TRANSFORMATION('','',#9,#10);"
+          "#1000=SHAPE_REPRESENTATION('',(#6,#9),#900);")
+
+
+def nested(levels, times):
+    """An assembly of ``levels``, each placed ``times`` times in the next."""
+    out = [HEAD, PLACED]
+    for k in range(1, levels + 1):
+        out.append(f"#{1000 + k}=SHAPE_REPRESENTATION('',(#10),#900);")
+        out += [f"#{100000 + times * k + j}=(REPRESENTATION_RELATIONSHIP('','',#{999 + k},#{1000 + k})"
+                "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#11)SHAPE_REPRESENTATION_RELATIONSHIP());"
+                for j in range(times)]
+    return "".join(out)
+
+
+def spline(times, degree=3):
+    return HEAD + (f"#5=B_SPLINE_CURVE_WITH_KNOTS('',{degree},(#1,#2,#1,#2),.UNSPECIFIED.,.F.,.F.,({times}),"
+                   "(0.,1.),.UNSPECIFIED.);")
+
+
+HOSTILE = {                                                  # name -> (text, or what makes a long one, words)
+    "a curve of itself.step": (HEAD + "#5=SURFACE_CURVE('',#5,(),.PCURVE_S1.);", "refers to itself"),
+    "a ring of curves.step": (HEAD + "#5=SEAM_CURVE('',#12);#12=TRIMMED_CURVE('',#5);", "refers to itself"),
+    "doubled 20 times.step": (nested(20, 2), "places parts more than"),
+    "1500 levels.step": (nested(1500, 1), "levels"),
+    "no end of entity.step": (HEAD + "#5=CARTESIAN_POINT('',(0.,0.,0.))" * 20000, "does not end"),
+    "no end of string.step": (HEAD + "#5=X('" * 100001, "does not end"),
+    "many strings.step": (lambda: HEAD + "#5=X(" + "''" * 5_100_000 + ");", "strings"),
+    "one long run of brackets.step": (HEAD.split("#1=")[0] + "#5=" + "(" * 1_000_000 + ";", "no points"),
+    "no end of list.wrl": ("Coordinate{point[" * 60000, "does not end"),
+    "too many points.wrl": (lambda: "Coordinate{point[" + "0 " * 16_000_000 + "]}", "5,000,000 points"),
+    "huge.wrl": ("Coordinate{point[1e308 1e308 1e308 -1e308 -1e308 -1e308]}", "not finite"),
+}
+
+
+@pytest.mark.parametrize("name", list(HOSTILE))
+def test_a_damaged_or_hostile_file_is_no_model_and_soon(tmp_path, name):
+    data, words = HOSTILE[name]
+    (tmp_path / name).write_text(data() if callable(data) else data, encoding="utf-8")
+    start = time.monotonic()
+    with pytest.raises(ModelError, match=words):
+        read_model_points(tmp_path / name)
+    assert time.monotonic() - start < 10                     # most take milliseconds; it was for ever
+
+
+@pytest.mark.parametrize("times, degree", [
+    ("1000000000000,4", 3), ("1e999,4", 3), ("99999999999999999999,4", 3), ("-4,12", 3), ("4.5,3.5", 3),
+    ("4,4", 99999)])
+def test_a_spline_with_absurd_knots_gives_its_poles(tmp_path, times, degree):
+    (tmp_path / "a.step").write_text(spline(times, degree), encoding="utf-8")
+    start = time.monotonic()
+    points, _ = read_model_points(tmp_path / "a.step")
+    assert size(points) == (1, 1, 1) and len(points) == 6 and time.monotonic() - start < 5
+
+
+def test_a_file_has_a_size_and_a_time_limit(tmp_path, monkeypatch):
+    path = write_step(tmp_path / "a.step", (3, 2, 1))
+    monkeypatch.setattr(reader, "MAX_FILE_MB", 1e-4)
+    with pytest.raises(ModelError, match="larger than"):
+        read_model_points(path)
+    monkeypatch.undo()
+    monkeypatch.setattr(step_points, "MAX_SECONDS", 0.3)      # a closure for each of 20000 representations
+    path.write_text(HEAD + PLACED + nested(1, 1)[len(HEAD + PLACED):] + "".join(
+        f"#{2000 + k}=SHAPE_REPRESENTATION('',(#{2001 + k}),#900);" for k in range(20000)), encoding="utf-8")
+    start = time.monotonic()
+    with pytest.raises(ModelError, match="takes more than 0.3 s"):
+        read_model_points(path)
+    assert time.monotonic() - start < 5
+
+
+def test_nothing_but_a_model_error_or_a_cancel_comes_out(tmp_path, monkeypatch):
+    path = write_wrl(tmp_path / "a.wrl", (1, 1, 1))
+    for error in (RecursionError, MemoryError, OverflowError, TypeError, PermissionError):
+        def broken(*_, error=error):
+            raise error
+        monkeypatch.setattr(reader, "_vrml_points", broken)
+        with pytest.raises(ModelError, match=error.__name__):
+            read_model_points(path)
+    monkeypatch.undo()
+
+    def stop():
+        raise Canceled
+    monkeypatch.setattr(step_points.time, "monotonic", iter(range(1000)).__next__)
+    monkeypatch.setattr(step_points, "MAX_SECONDS", 1e9)
+    with pytest.raises(Canceled):
+        read_model_points(path, stop)
+
+
+def test_a_round_body_of_many_points_keeps_its_box_and_does_not_take_long(tmp_path):
+    """The hull of points on a circle is slow to find: it is given up, not waited for."""
+    t = np.random.default_rng(2).uniform(0, 2 * math.pi, 200_000)
+    rows = np.column_stack([np.cos(t), np.sin(t), np.arange(len(t)) % 2])
+    (tmp_path / "a.wrl").write_text(
+        "Coordinate{point[" + ",".join("%.9g %.9g %.9g" % tuple(p) for p in rows) + "]}", encoding="utf-8")
+    start = time.monotonic()
+    points, _ = read_model_points(tmp_path / "a.wrl")
+    assert size(points) == pytest.approx(np.array([2, 2, 1]) * 2.54, rel=1e-6)
+    assert time.monotonic() - start < 10
+
+
 def test_a_model_is_scaled_then_turned_then_moved():
     cube = np.array(BOX, dtype=float)
     p = place(cube, offset=(10, 20, 30), scale=(4, 2, 1), rotate=(0, 0, 90))
@@ -261,6 +371,43 @@ def test_relative_and_project_paths_start_at_the_board(tmp_path):
 def test_a_model_not_found_says_why(tmp_path, text, words):
     with pytest.raises(ModelError, match=words):
         finder(tmp_path).find(text)
+
+
+NETWORK = ["\\\\host\\share\\a.step", "//host/share/a.step", "\\\\?\\UNC\\host\\share\\a.step",
+           "\\??\\UNC\\host\\share\\a.step", "http://host/a.step", "file://host/share/a.step", "smb://host/a.wrl",
+           "${SHARE}/a.step", "/${NOTHING}/host/share/a.step", "${KICAD9_3DMODEL_DIR}/a.step"]
+
+
+@pytest.mark.parametrize("text", NETWORK)
+def test_a_network_path_from_the_board_is_not_looked_at(tmp_path, monkeypatch, text):
+    """On Windows a look alone contacts the host. The project file is as foreign as the board."""
+    foreign = {"SHARE": "\\\\host\\share", "NOTHING": "", "KICAD9_3DMODEL_DIR": "//host/share"}
+    f = finder(tmp_path, project=foreign)
+    looked = []
+    monkeypatch.setattr(Path, "is_file", lambda p: looked.append(p) or False)
+    monkeypatch.setattr(Path, "stat", lambda p, **_: pytest.fail(f"looked at {p}"))
+    with pytest.raises(ModelError, match="network path or a URL"):
+        f.find(text)
+    assert looked == [] and f.libraries == []
+
+
+def test_a_library_of_the_users_own_may_be_on_the_network(tmp_path, monkeypatch):
+    share = "\\\\server\\lib"
+    f = finder(tmp_path, environ={"KICAD9_3DMODEL_DIR": share, "PARTS": share})
+    looked = []
+    monkeypatch.setattr(Path, "is_file", lambda p: looked.append(p) or True)
+    f.find("${KICAD9_3DMODEL_DIR}/a.step")
+    f.find("${PARTS}/a.step")
+    assert len(looked) == 2 and all("server" in str(p) for p in looked)
+
+
+def test_an_odd_path_is_not_found_and_does_not_raise(tmp_path):
+    grows = {f"V{k}": f"${{V{k + 1}}}" * 40 for k in range(5)}
+    f = finder(tmp_path, project=grows)
+    for text, words in (("~" + "nobody_here/a.step", "not found"), ("a" * 3000 + ".step", "not found"),
+                        ("a\0.step", "not found"), ("${V0}", "longer than")):
+        with pytest.raises(ModelError, match=words):
+            f.find(text)
 
 
 # ---------------------------------------------------------------------- parts
@@ -357,6 +504,18 @@ def test_the_box_follows_the_footprints_models(tmp_path):
         assert one[ref].box_mm is None and one[ref].volume_mm3 is None and words in one[ref].reason
     assert one["U7"].volume_mm3 == pytest.approx(6) and "gone.step" in one["U7"].notes[0]
     assert "far larger" in one["U8"].notes[0]
+
+
+@pytest.mark.parametrize("change, words", [
+    ({"scale": ("a", "b", "c")}, "its scale in the board file"), ({"scale": ("nan", 1, 1)}, "its scale"),
+    ({"offset": ("inf", 0, 0)}, "its offset"), ({"rotate": (0, "x", 0)}, "its rotate"),
+    ({"scale": (1e200, 1e200, 1e200)}, "not a finite number"), ({"scale": (0, 1, 1)}, "no volume")])
+def test_a_placement_that_is_no_number_is_no_model(tmp_path, change, words):
+    write_wrl(tmp_path / "a.wrl", (3, 2, 1))
+    got = bodies(write_parts_board(tmp_path / "b.kicad_pcb", [
+        ("U1", 10, 10, 0, "top", rect(-3, -3, 3, 3) + model("a.wrl", **change))]))
+    body = got["U1"][0]
+    assert body.volume_mm3 is None and body.box_mm is None and words in body.reason
 
 
 def test_a_part_marked_dnp_is_not_fitted(tmp_path):

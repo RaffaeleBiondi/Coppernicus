@@ -52,8 +52,8 @@ document ``--json`` prints. ``--html`` also writes an offline, interactive HTML 
 
 ``thermal-transient`` solves the project's ``thermal: transient:`` block and exits as ``solve``: 1 when a
 limit the user set there (``limits: max_board_c, max_part_c``) was exceeded, 3 when one could not be
-judged. Its estimate is printed first; over this machine's memory it solves nothing without
-``--confirm-large``.
+judged (the time-step error reaches it, a state is too short for the step, a load is not reached...).
+Its estimate is printed first; over this machine's memory it solves nothing without ``--confirm-large``.
 
 ``si`` (signal integrity, 0.6) calls only the service (``coppernicus.service.si``), as the MCP
 server will. ``si propose`` exits with 0 (its document says when the channel is blocked or
