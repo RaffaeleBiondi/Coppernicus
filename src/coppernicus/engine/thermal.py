@@ -27,8 +27,10 @@ runs KiPI's function for the drift test, and refuses the other cases.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import inspect
 import math
+import threading
 import time
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -36,16 +38,19 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import kipi
 import numpy as np
+import scipy.sparse as sp
 import shapely
 from kipi.core.geometry.copper import poly_to_shapely
 from kipi.core.mesh.mesher import MeshError
 from kipi.core.model.conductors import K_CU_W_MK
 from kipi.core.progress import Canceled
+from kipi.core.solver import direct
 from kipi.dc.pi.report import layer_temps
 from kipi.dc.pi.tree import solve_tree
 from kipi.dc.solver import SolveError
 from kipi.dc.solver.setup import REF_TEMP_C, RHO_CU_OHM_MM
 from kipi.dc.thermal import cosim as _cosim
+from kipi.dc.thermal import model as _model
 from kipi.dc.thermal.cosim import ThermalResult, solve_electrothermal
 from kipi.dc.thermal.materials import coating_k
 from kipi.dc.thermal.model import (
@@ -75,6 +80,8 @@ _Heat = getattr(_cosim, "_Heat", None)
 _link_loss = getattr(_cosim, "_link_loss", None)
 _vrm_heat = getattr(_cosim, "_vrm_heat", None)
 load_powers = getattr(_cosim, "load_powers", None)
+# KiPI's copper of a layer, every net (for the heat capacity), taken the same way.
+layer_copper = getattr(_model, "_layer_copper", None)
 
 # KiPI's settling rule (cosim.py:308): the last iteration changed no cell by more than this
 # share of the peak rise.
@@ -92,6 +99,20 @@ HEAT_ATTRIBUTES = ("by_kind",)
 THERMAL_RESULT_POSITIONAL = ("settings", "x", "y", "temps", "history")
 THERMAL_RESULT_KEYWORDS = ("heat_w", "heat_by_kind", "dielectrics", "load_heat_w", "layers", "edge_w",
                            "vrm_loss_w", "link_loss_w")
+# What :func:`thermal_matrix` takes from KiPI's heat model (kipi/dc/thermal/model.py): the
+# functions called or stood in for, with their parameters...
+MATRIX_SEAMS = {
+    "BoardThermalModel.__init__": ["self", "snap", "settings", "progress", "conductor_by_layer", "via_rules"],
+    "BoardThermalModel.empty_heat": ["self"],
+    "BoardThermalModel.deposit": ["self", "heat", "xy", "watts", "layers"],
+    "_layer_copper": ["snap", "layer"], "direct.factorize": ["A", "warn", "superlu"]}
+# ...the attributes read of a built model...
+MATRIX_ATTRIBUTES = ("x", "y", "d", "inside", "layers", "dielectrics", "g_vertical", "g_conv", "g_fix",
+                     "_b_fix")
+# ...and the text of the two sources they are written in (BoardThermalModel, _layer_copper), SHA-256:
+# KiPI's version number does not change with every commit. Not checked where the source is not
+# installed (the packaged app).
+MATRIX_SOURCE_SHA256 = "45d98238dbf7e4afe75bf9814c1bcb4e99d181abb65c18db4fa0ff36bb35d50e"
 # A board with no pads, vias or copper: enough to build a _Heat and read its attributes.
 _NO_BOARD = SimpleNamespace(pads=[], vias=[], stackup=SimpleNamespace(copper=[]))
 
@@ -222,6 +243,136 @@ def heat_seam_problem() -> Optional[str]:
     if missing:
         return f"KiPI's ThermalResult has no {', '.join(missing)} here"
     return None
+
+
+def _matrix_source_sha256() -> Optional[str]:
+    """The fingerprint :data:`MATRIX_SOURCE_SHA256` is compared with; None without the source."""
+    try:
+        text = inspect.getsource(BoardThermalModel) + inspect.getsource(layer_copper)
+    except (OSError, TypeError):
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def matrix_seam_problem() -> Optional[str]:
+    """Why :func:`thermal_matrix` can't take the assembled matrix from this KiPI, or None:
+    another KiPI than the one it was written for, one of :data:`MATRIX_SEAMS` missing or with other
+    parameters, or another text of the model (:data:`MATRIX_SOURCE_SHA256`)."""
+    version = getattr(kipi, "__version__", None)
+    if version != KIPI_VERSION:
+        return f"written for KiPI {KIPI_VERSION}, this is KiPI {version}"
+    found = {"_layer_copper": layer_copper, "direct.factorize": getattr(direct, "factorize", None)}
+    for name, params in MATRIX_SEAMS.items():
+        fn = found[name] if name in found else getattr(BoardThermalModel, name.split(".")[1], None)
+        try:
+            got = list(inspect.signature(fn).parameters)
+        except (TypeError, ValueError):
+            return f"KiPI's {name} is not a function here"
+        if got != params:
+            return f"KiPI's {name} takes ({', '.join(got)}), not ({', '.join(params)})"
+    if _matrix_source_sha256() not in (None, MATRIX_SOURCE_SHA256):
+        return (f"KiPI's heat model (kipi/dc/thermal/model.py) is not the one of the KiPI {KIPI_VERSION} "
+                "commit this was written for")
+    return None
+
+
+@dataclass
+class ThermalMatrix:
+    """KiPI's assembled heat model of a board: G·(T − ambient) = heat, one unknown per cell inside
+    the board and copper layer. Vectors are in the matrix's order; grids are (layers, ny, nx)."""
+    model: BoardThermalModel           # its grid and deposit(); its solve() is not available
+    g: sp.csc_matrix                   # W/K, symmetric positive definite
+    g_ambient: np.ndarray              # W/K of each unknown to the ambient (convection)
+    b_fixed: np.ndarray                # W: the edge boundaries' part of the right-hand side
+
+    @property
+    def layers(self) -> int:
+        return len(self.model.layers)
+
+    def vector(self, grid: np.ndarray) -> np.ndarray:
+        """The unknowns' values of a grid: the one of layer l in cell c is c · layers + l, the
+        cells inside the board counted row by row."""
+        return grid[:, self.model.inside].T.ravel()
+
+    def grid(self, vector: np.ndarray) -> np.ndarray:
+        """A vector as a grid, NaN outside the board."""
+        out = np.full((self.layers,) + self.model.inside.shape, np.nan)
+        out[:, self.model.inside] = np.asarray(vector).reshape(-1, self.layers).T
+        return out
+
+
+_matrix_lock = threading.Lock()
+
+
+def _matrix_mismatch(m: ThermalMatrix) -> Optional[str]:
+    """What the matrix taken from KiPI contradicts in the model's own conductances, or None: its
+    size, its symmetry, the coupling of each cell's neighbouring layers (this pins the order of the
+    unknowns) and each row's sum, which is what the unknown loses to the ambient and to a fixed
+    edge."""
+    model, g, nl = m.model, m.g, m.layers
+    n = int(np.count_nonzero(model.inside)) * nl
+    if g.shape != (n, n):
+        return f"it is {g.shape[0]} × {g.shape[1]}, not {n} × {n}"
+    scale = float(abs(g).max())
+    if not np.isfinite(scale) or abs(g - g.T).max() > 1e-12 * scale:
+        return "it is not symmetric"
+    if nl > 1:
+        upper = np.arange(n).reshape(-1, nl)[:, :-1]
+        got = -np.asarray(g[upper.ravel(), upper.ravel() + 1]).reshape(upper.shape)
+        if not np.allclose(got, model.g_vertical[:, model.inside].T, rtol=1e-9, atol=1e-12 * scale):
+            return "its unknowns are not ordered by cell, then by layer"
+    ties = m.g_ambient + m.vector(model.g_fix)
+    if not np.allclose(np.asarray(g.sum(axis=1)).ravel(), ties, rtol=1e-6, atol=1e-12 * scale):
+        return "its rows do not sum to the conductances to the ambient"
+    return None
+
+
+def thermal_matrix(snap, ts: ThermalSettings, progress, conductor_by_layer=None,
+                   via_rules=None) -> ThermalMatrix:
+    """The matrix KiPI's ``BoardThermalModel`` assembles and then keeps only as a factorization
+    (model.py: ``self._solve = direct.factorize(A, ...)``).
+
+    KiPI builds its own model; while it does, ``direct.factorize`` hands this thread's matrix over
+    instead of factorizing it (other threads keep KiPI's function), so nothing of the model is
+    repeated here and the steady factorization, not needed, is not paid for. What comes out is
+    checked against the model's own conductances (:func:`_matrix_mismatch`). Raises
+    :class:`EngineError` when KiPI is not the one this was written for or a check fails: never a
+    matrix from a guess."""
+    refused = ("Board temperature over time: its matrix is taken from KiPI's heat model, and here it "
+               "cannot be: ")
+    problem = matrix_seam_problem()
+    if problem:
+        raise EngineError(refused + problem)
+    taken: list = []
+    here = threading.get_ident()
+
+    def no_solve(_b):
+        raise RuntimeError("this heat model was built for its matrix and has no factorization")
+
+    with _matrix_lock:
+        kipis = direct.factorize
+
+        def factorize(A, warn=None, superlu=True):
+            if threading.get_ident() != here:
+                return kipis(A, warn, superlu)
+            taken.append(A)
+            return direct.DirectFactor(no_solve, "matrix only")
+        direct.factorize = factorize
+        try:
+            model = BoardThermalModel(snap, ts, progress, conductor_by_layer, via_rules)
+        finally:
+            direct.factorize = kipis
+    missing = [a for a in MATRIX_ATTRIBUTES if not hasattr(model, a)]
+    if missing:
+        raise EngineError(refused + f"KiPI's BoardThermalModel has no {', '.join(missing)}")
+    if len(taken) != 1:
+        raise EngineError(refused + f"KiPI factorized {len(taken)} matrices for it, not one")
+    m = ThermalMatrix(model, sp.csc_matrix(taken[0]), model.g_conv[:, model.inside].T.ravel(),
+                      np.asarray(model._b_fix, dtype=float))
+    problem = _matrix_mismatch(m)
+    if problem:
+        raise EngineError(refused + problem)
+    return m
 
 
 def _heat(tree, snap, setup, ts: ThermalSettings, regulator_heat: str,
@@ -436,6 +587,20 @@ def _part_heat_text(v, parts: List[Tuple[str, str]], shares: Dict[str, float]) -
     return f"{v.name} {v.p_loss_w:.3g} W on {own}'s pads"
 
 
+def laminate_lines(dielectrics) -> List[str]:
+    """What each dielectric of KiPI's heat model was taken as."""
+    out = []
+    for material, mm, info in dielectrics:
+        name = material or "(unnamed)"
+        if info.assumed:
+            out.append(f"Laminate {name} ({mm:.3g} mm) not recognized: taken as FR4 core, "
+                       f"{info.k_w_mk:g} / {info.k_through:g} W/m·K.")
+        else:
+            out.append(f"Laminate {name} ({mm:.3g} mm): taken as {info.matched}, k = "
+                       f"{info.k_w_mk:g} W/m·K in-plane, {info.k_through:g} through.")
+    return out
+
+
 def _assumptions(board: Board, options: ThermalOptions, th: ThermalResult, tree: TreeResult,
                  h_w_m2k: float, cell_mm: float, cells: int, rho_notes: List[str],
                  parts: Optional[Dict[str, List[Tuple[str, str]]]] = None) -> List[str]:
@@ -480,14 +645,7 @@ def _assumptions(board: Board, options: ThermalOptions, th: ThermalResult, tree:
                f"{'s' if nl != 1 else ''}. A cell is all copper or none, read at its centre: "
                "features narrower than a cell may be missed or widened. The copper of every net "
                f"spreads heat (k = {K_CU_W_MK:g} W/m·K).")
-    for material, mm, info in th.dielectrics:
-        name = material or "(unnamed)"
-        if info.assumed:
-            out.append(f"Laminate {name} ({mm:.3g} mm) not recognized: taken as FR4 core, "
-                       f"{info.k_w_mk:g} / {info.k_through:g} W/m·K.")
-        else:
-            out.append(f"Laminate {name} ({mm:.3g} mm): taken as {info.matched}, k = "
-                       f"{info.k_w_mk:g} W/m·K in-plane, {info.k_through:g} through.")
+    out += laminate_lines(th.dielectrics)
     coatings = list(getattr(snap.stackup, "coatings", []) or [])
     if coatings:
         out.append("Coatings on the outer faces: " + ", ".join(
