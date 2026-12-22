@@ -5,6 +5,21 @@ line, the MCP server or the GitHub Action. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Coppernicus is pre-alpha: check its
 results against your own judgement.
 
+## 0.6.2 (unreleased)
+
+### Added
+
+- **The board's temperature over time** ([thermal.md](docs/thermal.md#temperature-over-time)):
+  `coppernicus thermal-transient PROJECT` and the MCP tool `solve_thermal_transient` take the board
+  through the load states of the project's new `thermal: transient:` block (a boot, idle, off), in one or
+  more timelines. The estimate comes first. Results: the curves of the hottest cell, the probes and every
+  part (CSV, PNG), maps at the instants you choose, a JSON summary. The parts' heat capacity comes from
+  the box of their 3D model or from your number; the parts that add none (no 3D model, or marked DNP) are
+  listed. The time-step error is always shown. Judged only against the limits you set
+  (`limits: max_board_c, max_part_c`), with the first instant over them. It is the board's temperature, not
+  the chip's; the losses are fixed per state and the convection is one value for the run; the heat
+  capacities are estimates, not calibrated. Example: `examples/transient`. Not in the app yet.
+
 ## 0.6.1 (2026-12-17)
 
 ### Added

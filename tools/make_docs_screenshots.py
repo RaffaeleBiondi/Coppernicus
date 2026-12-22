@@ -32,7 +32,8 @@ The sets, and the docs that show their images:
   and ``results-attention.png`` (the Results panel: the thermal demo's +3V3 solved alone,
   amber ATTENTION rows; docs/technical.md#current-density-default and the README's step 6).
 - ``cli``: the command line's own PNGs, written by ``coppernicus`` into a temporary folder:
-  ``thermal-map.png`` (docs/thermal.md), ``ac-impedance.png`` (docs/ac-impedance.md) and
+  ``thermal-map.png`` and ``thermal-transient.png`` (docs/thermal.md), ``ac-impedance.png``
+  (docs/ac-impedance.md) and
   ``noise-waveforms.png`` (docs/noise.md). No window.
 - ``reports``: no PNG. The HTML pages behind ``report-*.png`` (demo, power tree, thermal,
   impedance, noise, tolerance; docs/html-report.md and the pages listed) go into
@@ -80,6 +81,7 @@ DEMO_BOARD = ROOT / "examples" / "demo" / "demo.kipi.json.gz"
 CHAIN = ROOT / "examples" / "power_chain" / "power_chain.coppernicus.yml"
 FIELDS = ROOT / "examples" / "fields" / "fields.coppernicus.yml"
 DEMO_THERMAL = ROOT / "examples" / "demo" / "demo-thermal.coppernicus.yml"
+TRANSIENT = ROOT / "examples" / "transient" / "transient.coppernicus.yml"
 PDN = ROOT / "examples" / "pdn" / "pdn.coppernicus.yml"
 NOISE_TIGHT = ROOT / "examples" / "noise" / "noise-tight.coppernicus.yml"
 TOLERANCE_TIGHT = ROOT / "examples" / "tolerance" / "tolerance-tight.coppernicus.yml"
@@ -683,6 +685,7 @@ def main(argv=None) -> int:
 # file it writes into --out, as a glob). Each example fails a limit on purpose: exit code 1.
 CLI_PNGS = (
     ("thermal-map.png", ("solve", DEMO_THERMAL, "--thermal"), "*_temperature_F.Cu.png"),
+    ("thermal-transient.png", ("thermal-transient", TRANSIENT), "*_three_boots_thermal_transient.png"),
     ("ac-impedance.png", ("ac", PDN), "*_P3V3_impedance.png"),
     ("noise-waveforms.png", ("noise", NOISE_TIGHT), "*_U1_noise.png"),
 )

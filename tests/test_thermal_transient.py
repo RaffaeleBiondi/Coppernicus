@@ -337,6 +337,23 @@ def test_part_bodies_add_their_boxes_heat_capacity(parts_board, no_tree):
         solve(U9={"j_per_k": 1.0})
 
 
+def test_a_part_marked_dnp_adds_no_heat_capacity_unless_the_user_gives_it(tmp_path, no_tree):
+    write_wrl(tmp_path / "body.wrl", (6, 6, 2))
+    body = "(attr smd dnp)" + rect(-4, -4, 4, 4) + model("body.wrl")
+    board = Board.open(write_parts_board(tmp_path / "b.kicad_pcb", [("U1", 10, 10, 0, "top", body)]))
+
+    def part(**heat):
+        r = solve_thermal_transient(board, parts_project(board), request(
+            [(0, 10, None)], states={}, part_heat={"U1": PartHeatOverride(**heat)} if heat else {}))
+        return r.parts[0], [w for w in r.warnings if "add no heat capacity" in w]
+    p, [bare] = part()
+    assert (p.j_per_k, p.source) == (0.0, NO_CAPACITY) and "not fitted (marked DNP in KiCad): U1" in bare
+    p, bare = part(j_per_k=2.0)
+    assert (p.j_per_k, p.source, p.reason, bare) == (2.0, FROM_USER, "", [])
+    p, bare = part(j_mm3_k=1e-3)
+    assert p.j_per_k == pytest.approx(72e-3) and p.source == FROM_MODEL and bare == []
+
+
 def test_a_parts_heat_capacity_is_on_the_cells_under_it_on_its_side(parts_board):
     m = thermal_matrix(parts_board.snapshot, ThermalSettings(grid_mm=1.0), NULL)
     capacity = np.zeros(m.g.shape[0])

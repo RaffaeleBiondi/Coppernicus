@@ -34,10 +34,10 @@ How the work was split, agreed with the owner (started 2026-11-24, brought up to
 
 - `src/coppernicus/service/`: a `Session` with boards and results by id, and an LRU bound on
   result arrays that keeps summaries (8 results / 2 GB).
-- The MCP server (`coppernicus mcp`), 21 tools, as `src/coppernicus/mcp_server.py` registers
+- The MCP server (`coppernicus mcp`), 22 tools, as `src/coppernicus/mcp_server.py` registers
   them: `open_board`, `list_nets`, `net_parts`, `board_fields`, `solve_rail`, `get_problems`,
   `render_map`, `probe`, `cut_current`, `compare_results`, `solve_project`, `solve_tree`,
-  `solve_ac`, `solve_noise`, `solve_tolerance`, `compare_revisions`, `copper_step`,
+  `solve_ac`, `solve_noise`, `solve_tolerance`, `solve_thermal_transient`, `compare_revisions`, `copper_step`,
   `propose_fields`, `read_project`, `write_project`, `report`. It is registered in a real host
   (Claude Code); the guide for agents is [agents.md](agents.md).
 - `--json` on the commands, one unit-keyed summary format.

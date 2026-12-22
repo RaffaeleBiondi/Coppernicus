@@ -7,6 +7,7 @@ Units: seconds, watts, °C (rises and temperatures), J/K, millimetres (KiCad's b
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
@@ -26,6 +27,12 @@ PART_J_MM3_K = 1.8e-3
 
 #: Where a part's heat capacity comes from (:attr:`PartBody.source`).
 FROM_MODEL, FROM_USER, NO_CAPACITY = "3d_model", "user", "none"
+
+#: Times closer than this share of a step are the same instant (floating-point edges).
+TIME_EPS = 1e-6
+#: An energy balance off by more than this share of the energy that moved is warned of: the
+#: scheme's own balance is exact, so only a bad factorization gives it.
+ENERGY_TOLERANCE = 1e-6
 
 
 # ---------------------------------------------------------------------- what it takes
@@ -89,6 +96,69 @@ class ThermalTransientRequest:
     model_variables: Dict[str, str] = field(default_factory=dict)
 
 
+@dataclass
+class ThermalTransientOptions(ThermalTransientRequest):
+    """The project file's ``thermal: transient:`` block: a request, and the user's limits. A limit
+    not set judges nothing (there is no default one)."""
+    max_board_c: Optional[float] = None      # on the hottest cell of any layer
+    max_part_c: Dict[str, float] = field(default_factory=dict)   # by reference: the board under it
+
+
+def _finite(value, what: str, low: Optional[float] = None, above: bool = False) -> float:
+    ok = isinstance(value, (int, float, np.number)) and not isinstance(value, bool) and math.isfinite(value)
+    if not ok or (low is not None and (value < low or (above and value == low))):
+        rule = "" if low is None else f" {'above' if above else 'at least'} {low:g}"
+        raise ValueError(f"{what} must be a number{rule}, not {value!r}")
+    return float(value)
+
+
+def _check_timeline(name: str, steps: Sequence[TimelineStep], states) -> float:
+    """A timeline's span (s), after its checks."""
+    if not steps:
+        raise ValueError(f"timeline {name!r} has no steps")
+    at = 0.0
+    for s in steps:
+        t0, t1 = _finite(s.t0_s, f"timeline {name!r}: t0"), _finite(s.t1_s, f"timeline {name!r}: t1")
+        if s.state is not None and s.state not in states:
+            raise ValueError(f"timeline {name!r} names state {s.state!r}, which is not defined (states: "
+                             f"{', '.join(states) or 'none'})")
+        if not math.isclose(t0, at, rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(f"timeline {name!r} has a step from {t0:g} s where {at:g} s is expected: the "
+                             "steps start at 0 s and follow each other without gaps or overlaps (a step "
+                             "without a state is one with nothing powered)")
+        if t1 <= t0:
+            raise ValueError(f"timeline {name!r} has a step from {t0:g} to {t1:g} s: it must end after it "
+                             "starts")
+        at = t1
+    return at
+
+
+def check_request(request: ThermalTransientRequest) -> Dict[str, float]:
+    """Each timeline's span (s). Raises ValueError for a request that no board could run; what
+    depends on the project's rails or on the board is the engine's to check."""
+    if not request.timelines:
+        raise ValueError("no timeline")
+    dt = _finite(request.dt_s, "the time step", 0.0, above=True)
+    spans = {name: _check_timeline(name, steps, request.states) for name, steps in request.timelines.items()}
+    longest = max(spans.values())
+    for t in request.save_at_s or ():
+        if _finite(t, "a saved instant", 0.0) > longest + TIME_EPS * dt:
+            raise ValueError(f"a map is asked for at {t:g} s, after every timeline's end ({longest:g} s)")
+    if request.check_until_s is not None:
+        _finite(request.check_until_s, "the end of the dt/2 check", 0.0)
+    if request.start_c is not None:
+        _finite(request.start_c, "the start temperature")
+    for p in request.probes:
+        _finite(p.x_mm, f"probe {p.name}: x")
+        _finite(p.y_mm, f"probe {p.name}: y")
+    for ref, o in request.part_heat.items():
+        if (o.j_per_k is None) == (o.j_mm3_k is None):
+            raise ValueError(f"part {ref}: give its heat capacity in J/K or its volumetric heat in "
+                             "J/(mm³·K), one of the two")
+        _finite(o.j_per_k if o.j_mm3_k is None else o.j_mm3_k, f"part {ref}: its heat capacity", 0.0)
+    return spans
+
+
 # ---------------------------------------------------------------------- what it gives
 
 @dataclass(frozen=True)
@@ -123,7 +193,8 @@ class PartBody:
     area_from: str                           # "courtyard", or "pads" (the hull of its pads)
     j_per_k: float = 0.0
     source: str = NO_CAPACITY                # FROM_MODEL, FROM_USER or NO_CAPACITY
-    reason: str = ""                         # why it has no 3D box
+    fitted: bool = True                      # False: marked DNP, no heat capacity unless the user gives it
+    reason: str = ""                         # why it adds no heat capacity
     model: str = ""                          # file name(s) of its 3D model
     box_mm: Optional[Tuple[float, float, float]] = None    # x, y, z size, in the footprint's frame
     volume_mm3: Optional[float] = None       # the box's
@@ -210,6 +281,15 @@ class EnergyBalance:
     @property
     def residual_j(self) -> float:
         return self.heat_j - self.stored_j - self.to_ambient_j
+
+    @property
+    def moved_j(self) -> float:
+        return max(abs(self.heat_j), abs(self.stored_j), abs(self.to_ambient_j))
+
+    @property
+    def balanced(self) -> bool:
+        """False: the linear solves are not accurate, the run is not to be used."""
+        return abs(self.residual_j) <= ENERGY_TOLERANCE * self.moved_j
 
 
 @dataclass

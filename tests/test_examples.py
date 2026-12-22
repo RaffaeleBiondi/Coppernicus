@@ -63,6 +63,15 @@ def test_make_examples_writes_the_committed_fields_example(tmp_path):
             (FIELDS_PROJECT.parent / name).read_text(encoding="utf-8"), name
 
 
+def test_make_examples_writes_the_committed_transient_example(tmp_path):
+    make = runpy.run_path(str(ROOT / "examples" / "make_examples.py"))
+    make["write_transient_example"](tmp_path)
+    folder = ROOT / "examples" / "transient"
+    assert sorted(p.name for p in folder.iterdir()) == sorted(p.name for p in tmp_path.iterdir())
+    for path in tmp_path.iterdir():                                     # as text: any line ending
+        assert path.read_text(encoding="utf-8") == (folder / path.name).read_text(encoding="utf-8"), path.name
+
+
 def test_the_si_examples_board_is_a_kicad_file_giving_its_dielectrics_eps_r_and_tan_d():
     """Plan Q8 (a), brief 2.6: the SI example projects name examples/si/si.kicad_pcb, a synthetic KiCad
     board make_examples writes, and the SI stackup reader takes every dielectric's eps_r and tan_d

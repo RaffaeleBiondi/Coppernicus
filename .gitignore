@@ -92,6 +92,7 @@ boards_local/
 !examples/*/*.kipi.json.gz
 !examples/fields/fields.kicad_pcb
 !examples/si/si.kicad_pcb
+!examples/transient/transient.kicad_pcb
 !tests/boards/*.kicad_pcb
 !tests/boards/*.kicad_pro
 

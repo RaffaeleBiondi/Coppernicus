@@ -359,6 +359,18 @@ def test_the_box_follows_the_footprints_models(tmp_path):
     assert "far larger" in one["U8"].notes[0]
 
 
+def test_a_part_marked_dnp_is_not_fitted(tmp_path):
+    write_wrl(tmp_path / "a.wrl", (3, 2, 1))
+    court = rect(-3, -3, 3, 3)
+    got = bodies(write_parts_board(tmp_path / "b.kicad_pcb", [
+        ("U1", 10, 10, 0, "top", "(attr smd)" + court + model("a.wrl")),
+        ("U2", 20, 10, 0, "top", "(attr smd dnp)" + court + model("a.wrl")),
+        ("U3", 30, 10, 0, "top", "(attr smd exclude_from_bom dnp)" + court)]))
+    assert [got[r][0].fitted for r in ("U1", "U2", "U3")] == [True, False, False]
+    assert got["U1"][0].reason == "" and "DNP" in got["U2"][0].reason and "DNP" in got["U3"][0].reason
+    assert got["U2"][0].volume_mm3 == pytest.approx(6)      # for a user who gives it a volumetric heat
+
+
 def test_a_board_without_footprints_in_its_file_has_pads_and_no_models():
     from coppernicus.engine.synthetic import strip_board
     got = [b for b, _ in part_bodies(Board(strip_board()))]
