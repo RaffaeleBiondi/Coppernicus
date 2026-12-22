@@ -174,6 +174,10 @@ numbers are the same (see [The same numbers](#the-same-numbers)).
    report with its interactive plots) to a folder. The ngspice export is not in the app: use
    `si export --spice` or the MCP tool.
 
+![The Channel page on the si-relaxed example: a PASS verdict and its cards, the board map with the channel highlighted, the Z0 profile between its two limits, the section table, the cross-section of the selected cut, and the SI setup panel](images/si-1-channel.png)
+
+![The Waveforms page on the same project: a PASS verdict and its cards, and the waveforms at the driver U1.1 and the receiver U2.1, with the receiver's VIH and VIL lines](images/si-2-waveforms.png)
+
 The **Crosstalk** page comes with 0.7.0. SI is not in the GitHub Action (see above).
 
 ### The same numbers
