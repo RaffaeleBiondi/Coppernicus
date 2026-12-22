@@ -1533,6 +1533,97 @@ class Session:
         summary_path.write_text(text, encoding="utf-8")
         return json.loads(text)
 
+    def solve_thermal_transient(self, project_path, timelines: Optional[Sequence[str]] = None,
+                                dt_s: Optional[float] = None, out_dir=None, confirm_large: bool = False,
+                                maps: bool = True, top: int = 10, html: Optional[str] = None,
+                                progress: Progress = None, cancelled: Cancel = None,
+                                said: Optional[Callable[[Dict[str, Any]], None]] = None,
+                                use_board_fields: Optional[bool] = None,
+                                mesher: Optional[str] = None) -> Dict[str, Any]:
+        """The board's temperature over time (the project's ``thermal: transient:``), as
+        ``coppernicus thermal-transient --json`` gives it: the
+        ``<project>_thermal_transient_summary.json`` document
+        (:func:`coppernicus.thermal_transient_doc.transient_summary`), written into ``out_dir``
+        (default: this session's folder, never next to the board) with each timeline's curves (CSV,
+        PNG), a PNG per saved instant (``maps``) and the parts' heat capacities (CSV).
+        ``timelines``: only these; ``dt_s``: this time step instead of the project's, for this call.
+        The estimate comes first (``said(estimate)``, and ``estimate`` in the document): over this
+        machine's memory nothing is solved (``solve_too_large``) unless ``confirm_large``. ``html``:
+        also the offline page, at this path ("": in ``out_dir``)."""
+        from coppernicus import thermal_transient_doc as D
+        from coppernicus.engine import thermal_transient as engine
+        from coppernicus.maps import safe_file_name
+        path, loaded, _, entry = self._open_project(project_path)
+        merged = self._merge_board_fields(path, loaded, entry, use_board_fields)
+        project, options = merged.project, self._transient_options(path, merged.project, timelines, dt_s)
+        name, fallback = self._choose(mesher, project.settings)
+        with self._solve_lock, self._meshing(name):
+            try:
+                engine.check_parts(entry.board, options.part_heat, "parts")
+                engine.check_parts(entry.board, options.max_part_c, "limits: max_part_c")
+                estimate = engine.thermal_transient_estimate(entry.board, project, options)
+                if said:
+                    said({"text": estimate.text, "exceeds_memory": estimate.risk})
+                result = engine.solve_thermal_transient(
+                    entry.board, project, options, confirm_large=confirm_large, progress=progress,
+                    cancelled=cancelled or (lambda: False))
+            except engine.TransientTooLarge as e:
+                raise ServiceError(
+                    E.SOLVE_TOO_LARGE, f"{path.name}: {e}",
+                    "pass confirm_large: true to solve it anyway (ask the user first), or make it smaller: "
+                    "a coarser grid (thermal: grid_mm), fewer saved instants (save_at_s), all_layers off"
+                ) from None
+            except Cancelled:
+                raise ServiceError(E.CANCELLED, f"{path.name}: solve cancelled") from None
+            except EngineError as e:
+                raise ServiceError(E.SOLVE_FAILED, f"{path.name}: {e}",
+                                   "fix the project file (thermal: transient:) or the KiCad fields, then "
+                                   "solve again") from None
+        merged.annotate(result)
+        folder = Path(out_dir).resolve() if out_dir else self.out_dir() / "thermal_transient"
+        folder.mkdir(parents=True, exist_ok=True)
+        stem = safe_file_name(path.stem)
+        files, parts_file = D.write_files(result, options, folder, stem, entry.outline(), maps)
+        steady = [k for k in ("max_temp_c", "max_rise_c") if getattr(project.thermal, k) is not None]
+        doc = D.transient_summary(result, options, files, parts_file, top, steady)
+        doc = C.jsonable(meshing.stamp(
+            {"project": path.name, "board": entry.board.name, **doc}, name, fallback))
+        summary_path = folder / f"{stem}_thermal_transient_summary.json"
+        doc["summary_file"] = summary_path.as_posix()
+        if html is not None:
+            from coppernicus.report import write_thermal_transient_report
+            page = Path(html) if html else folder / f"{stem}_thermal_transient_report.html"
+            doc["report_file"] = Path(write_thermal_transient_report(
+                result, doc, page, project=path.name, board_name=entry.board.name,
+                outline=entry.outline())).resolve().as_posix()
+        text = json.dumps(doc, indent=1, ensure_ascii=False, allow_nan=False)
+        summary_path.write_text(text, encoding="utf-8")
+        return json.loads(text)
+
+    @staticmethod
+    def _transient_options(path: Path, project: Project, timelines: Optional[Sequence[str]],
+                           dt_s: Optional[float]):
+        """The project's ``thermal: transient:`` for one call: only ``timelines``, with ``dt_s``."""
+        options = project.thermal_transient
+        if options is None:
+            raise ServiceError(E.INVALID_INPUT, f"{path.name} has no thermal: transient: block",
+                               "define its states, timelines and dt_s (docs/thermal.md, Temperature over "
+                               "time)")
+        if dt_s is not None:
+            options = dataclasses.replace(
+                options, dt_s=C._number(dt_s, "the time step", positive=True, allow_zero=False))
+        if timelines:
+            unknown = [n for n in timelines if n not in options.timelines]
+            if unknown:
+                raise ServiceError(E.INVALID_INPUT, f"{path.name} has no timeline {', '.join(unknown)}",
+                                   f"its timelines: {', '.join(options.timelines)}")
+            chosen = {n: t for n, t in options.timelines.items() if n in timelines}
+            end = max(t[-1].t1_s for t in chosen.values())
+            options = dataclasses.replace(
+                options, timelines=chosen,       # an instant after the chosen timelines is not an error
+                save_at_s=None if options.save_at_s is None else [t for t in options.save_at_s if t <= end])
+        return options
+
     # ================================================================== result queries
     def _record(self, result_id: str, heavy: bool = True) -> _ResultRecord:
         """A rail result. A power tree's id, or a group's, is refused here: only probe,

@@ -13,6 +13,9 @@ The box of a model is read from the coordinates in its file, without a CAD libra
 The box is taken in the footprint's frame after the footprint's own scale, rotation and offset, over
 all its visible models together. It holds whatever the model draws: a through-hole part's pins below
 the board count too.
+
+A footprint marked DNP (do not populate) in KiCad is not on the board: ``fitted`` is False and its
+reason says so; its box is still read, for a user who gives it a volumetric heat.
 """
 
 from __future__ import annotations
@@ -42,6 +45,7 @@ SUFFIXES = (".wrl", ".step", ".stp")
 # A box covering this many times its part's area is named in a note: a file in other units, or
 # points far from the body.
 BOX_AREA_RATIO = 4.0
+NOT_FITTED = "not fitted (marked DNP in KiCad)"
 MIN_BOX_MM = 1e-3                         # a thinner box is a drawing, not a body
 
 _VRML_POINTS = re.compile(rb"\bCoordinate3?\s*\{\s*point\s*\[([^\]]*)\]")
@@ -342,6 +346,8 @@ def part_bodies(board: Board, variables: Optional[Mapping[str, str]] = None,
         body = PartBody(name, f.reference, f.side, float(c.x), float(c.y), float(area.area), source)
         if fp is not None:
             _model_box(fp, finder, files, body)
+            if flag(child(fp, "attr") or ["attr"], "dnp"):
+                body.fitted, body.reason = False, NOT_FITTED
         else:
             body.reason = ("not found in the board file" if kicad else
                            "the board's format gives no 3D models")
