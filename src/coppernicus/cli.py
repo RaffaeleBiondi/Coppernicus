@@ -958,6 +958,12 @@ def _super_quick_notice(args, stream) -> None:
         print(SUPER_QUICK_DISCLAIMER, file=stream, flush=True)
 
 
+def _model_hint(e) -> None:
+    """The ways out of a missing or refused IBIS file, after the error's line (docs/signal-integrity.md)."""
+    if e.code in ("si_ibis_not_in_library", "si_ibis_invalid"):
+        print(f"  hint: {e.hint}", file=sys.stderr)
+
+
 def _cmd_si_extract(args) -> int:
     """``si extract PROJECT``: the line constants of the project's SI channels (every one, or each
     ``--channel``), a CSV and a Z profile PNG per channel and ``<project>_si_summary.json`` in
@@ -979,10 +985,9 @@ def _cmd_si_extract(args) -> int:
                                  target_pct=args.target)
     except ServiceError as e:
         code = _fail(args, e.code, e.message, e.hint)
-        if e.code not in ("si_ibis_not_in_library", "si_ibis_invalid"):
-            return code
-        print(f"  hint: {e.hint}", file=sys.stderr)       # the ways out
-        return EXIT_NOT_JUDGED                            # as si solve (3.3)
+        _model_hint(e)
+        return (EXIT_NOT_JUDGED if e.code in ("si_ibis_not_in_library", "si_ibis_invalid")
+                else code)                                # as si solve (3.3)
     if args.json:
         _print_json(doc)
     else:
@@ -1077,6 +1082,7 @@ def _cmd_si_sweep(args) -> int:
                                                        board_name=doc.get("board", "")).resolve().as_posix()
     except ServiceError as e:
         code = _fail(args, e.code, e.message, e.hint)
+        _model_hint(e)
         return EXIT_NOT_JUDGED if e.code == "si_ibis_not_in_library" else code     # as si solve (3.3)
     except OSError as e:
         return _fail(args, "invalid_input", f"cannot write the report: {e.strerror or e}",
@@ -1103,7 +1109,9 @@ def _cmd_si_export(args) -> int:
                                       confirm_large=args.confirm_large, workers=args.workers,
                                       progress=progress, target_pct=args.target)
     except ServiceError as e:
-        return _fail(args, e.code, e.message, e.hint)
+        code = _fail(args, e.code, e.message, e.hint)
+        _model_hint(e)
+        return code
     if args.json:
         _print_json(doc)
         return EXIT_OK

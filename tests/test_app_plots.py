@@ -77,6 +77,30 @@ def test_every_function_that_writes_a_figure_holds_the_figure_lock():
     assert found >= 7
 
 
+def test_a_worker_s_series_of_files_lets_the_window_draw_between_two(monkeypatch):
+    """A worker that writes one file after the other must not hold the window until the last: the lock is
+    free for a moment after each."""
+    import threading
+    import time
+
+    from coppernicus import figure_lock
+    started, waited = threading.Event(), []
+
+    @figure_lock.writes_figure
+    def write():
+        started.set()
+        time.sleep(0.05)
+    worker = threading.Thread(target=lambda: [write() for _ in range(10)])
+    worker.start()
+    started.wait()
+    t0 = time.perf_counter()
+    with theme.plotting():
+        waited.append(time.perf_counter() - t0)
+        assert worker.is_alive()
+    worker.join()
+    assert waited[0] < 0.4                               # all ten take 0.5 s
+
+
 def test_the_loss_chart_and_the_empty_plots_follow_a_switch():
     run_in_window('''
         from matplotlib.colors import to_hex
