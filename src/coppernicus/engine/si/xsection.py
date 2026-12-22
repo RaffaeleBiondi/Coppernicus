@@ -719,10 +719,19 @@ def _potentials(k: csr_matrix, free: np.ndarray, fixed: np.ndarray, phi_fixed: n
     Dirichlet-held Laplacian, ε > 0)."""
     kf = k[free]
     lu = _factor(kf[:, free])
+    x = _solved(lu, kf[:, fixed], phi_fixed)
+    del lu, kf                          # the factor is freed before the dense Φ is made (memory only)
     phi = np.zeros((k.shape[0], phi_fixed.shape[1]))
     phi[fixed] = phi_fixed
-    phi[free] = lu.solve(np.asarray(-(kf[:, fixed] @ phi_fixed)))
+    phi[free] = x
     return phi
+
+
+def _solved(lu, k_fixed: csr_matrix, phi_fixed: np.ndarray) -> np.ndarray:
+    """The factor's solution for the right-hand sides −K_f·Φ_fixed (made in place: one dense array)."""
+    rhs = np.asarray(k_fixed @ phi_fixed)
+    np.negative(rhs, out=rhs)
+    return lu.solve(rhs)
 
 
 def _potentials_floating(k: csr_matrix, free: np.ndarray, fixed: np.ndarray, phi_fixed: np.ndarray,
@@ -736,7 +745,8 @@ def _potentials_floating(k: csr_matrix, free: np.ndarray, fixed: np.ndarray, phi
     p = csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, nf + len(floating)))
     kp = csr_matrix(p.T @ k)
     lu = _factor(kp @ p)
-    red = lu.solve(np.asarray(-(kp[:, fixed] @ phi_fixed)))
+    red = _solved(lu, kp[:, fixed], phi_fixed)
+    del lu, kp
     phi = np.asarray(p @ red)
     phi[fixed] = phi_fixed
     return phi, red[nf:]
@@ -771,12 +781,19 @@ COAT_ASSUMPTION = (
     "bands")
 
 
+#: Triangles per block of :func:`_field_edge_mm` (each triangle's sum is its own: the same bits).
+_ENERGY_BLOCK = 20_000
+
+
 def _field_edge_mm(pts: np.ndarray, tris: np.ndarray, ke: np.ndarray, eps: np.ndarray,
                    phi: np.ndarray) -> float:
     """Each triangle's longest edge (mm), averaged with the triangle's share of the field energy
     φ_eᵀ (ε_e K_e) φ_e summed over the excitations (the columns of phi)."""
-    pe = phi[tris]                                                  # (T, 3, N)
-    energy = np.einsum("tin,tij,tjn->t", pe, ke * eps[:, None, None], pe)
+    energy = np.empty(len(tris))
+    for i in range(0, len(tris), _ENERGY_BLOCK):      # (T, 3, N) at once was the solve's peak memory
+        at = slice(i, i + _ENERGY_BLOCK)
+        pe = phi[tris[at]]                                          # (block, 3, N)
+        energy[at] = np.einsum("tin,tij,tjn->t", pe, ke[at] * eps[at, None, None], pe)
     x = pts[tris]
     longest = np.max(np.stack([np.linalg.norm(x[:, 1] - x[:, 0], axis=1),
                                np.linalg.norm(x[:, 2] - x[:, 1], axis=1),
@@ -786,8 +803,9 @@ def _field_edge_mm(pts: np.ndarray, tris: np.ndarray, ke: np.ndarray, eps: np.nd
 
 def _surface_charge(pts: np.ndarray, tris: np.ndarray, node: np.ndarray, q0: np.ndarray,
                     section: CrossSection, signals: Sequence[int]) -> SurfaceCharge:
-    """:class:`SurfaceCharge` from the per-node vacuum residual ``q0`` (n, N): the nodes on a conductor
-    or the box, each with half the length of every mesh-boundary edge (an edge of one triangle) it ends."""
+    """:class:`SurfaceCharge` from the vacuum residual ``q0`` of the nodes on a conductor or the box (one row
+    per node with ``node`` >= 0, in node order; N columns): each with half the length of every mesh-boundary
+    edge (an edge of one triangle) it ends."""
     edges = np.sort(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1)
     keys = edges[:, 0].astype(np.int64) * len(pts) + edges[:, 1]
     uniq, count = np.unique(keys, return_counts=True)
@@ -807,7 +825,7 @@ def _surface_charge(pts: np.ndarray, tris: np.ndarray, node: np.ndarray, q0: np.
     return SurfaceCharge(conductor_names=tuple(c.name for c in section.conductors) + (BOX_NAME,),
                          excitation_conductor=tuple(int(i) for i in signals), owner=frozen(node[on]),
                          xz_mm=frozen(pts[on]), dual_length_mm=frozen(dual[on]),
-                         charge_f_per_m=frozen(q0[on]))
+                         charge_f_per_m=frozen(q0))
 
 
 def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> CrossSectionResult:
@@ -845,7 +863,11 @@ def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> Cro
     groups = prep.signals + prep.references + [n_c]               # rows of the charge sums
     row = np.empty(n_c + 1, dtype=np.int64)
     row[groups] = np.arange(len(groups))
-    member = csr_matrix((np.ones(len(fixed)), (row[node[fixed]], fixed)), shape=(len(groups), len(pts)))
+    # The charge is read on the conductors' and the box's nodes only (``on``): the residual's other rows are
+    # never made (a dense row per mesh node), and each excitation set is dropped once read.
+    on = np.flatnonzero(node >= 0)
+    member = csr_matrix((np.ones(len(fixed)), (row[node[fixed]], np.searchsorted(on, fixed))),
+                        shape=(len(groups), len(on)))
     phi_fixed = (node[fixed][:, None] == np.asarray(prep.signals)[None, :]).astype(float)
     t_asm = time.perf_counter()
 
@@ -853,16 +875,20 @@ def solve(section: CrossSection, settings: MeshSettings = MeshSettings()) -> Cro
     v_float = None
     if float_nodes:
         phi_d, v_float = _potentials_floating(k_d, free, fixed, phi_fixed, float_nodes)
-        phi_0, _ = _potentials_floating(k_0, free, fixed, phi_fixed, float_nodes)
     else:
         phi_d = _potentials(k_d, free, fixed, phi_fixed)
-        phi_0 = _potentials(k_0, free, fixed, phi_fixed)
-    q_d = member @ np.asarray(k_d @ phi_d)                          # (groups, N): charge per conductor
-    q0_nodes = np.asarray(k_0 @ phi_0)                              # (n, N): the vacuum residual per node
-    q_0 = member @ q0_nodes
-    c, c0 = q_d[:n_s], q_0[:n_s]
+    q_d = member @ np.asarray(k_d[on] @ phi_d)                      # (groups, N): charge per conductor
     c_tand = phi_d.T @ np.asarray(k_t @ phi_d)
     field_edge = _field_edge_mm(pts, tris, ke, epsilon_0 * er, phi_d)
+    del phi_d, k_d, k_t, ke
+    if float_nodes:
+        phi_0, _ = _potentials_floating(k_0, free, fixed, phi_fixed, float_nodes)
+    else:
+        phi_0 = _potentials(k_0, free, fixed, phi_fixed)
+    q0_nodes = np.asarray(k_0[on] @ phi_0)                          # (on, N): the vacuum residual per node
+    del phi_0
+    q_0 = member @ q0_nodes
+    c, c0 = q_d[:n_s], q_0[:n_s]
     _positive_definite(c, "C")
     _positive_definite(c0, "C0")
     ell = mu_0 * epsilon_0 * np.linalg.inv(c0)
