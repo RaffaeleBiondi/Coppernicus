@@ -1,0 +1,115 @@
+board: transient.kicad_pcb
+settings:
+  max_edge_mm: 0.5
+  via_plating_um: null
+  copper_temp_c: 20.0
+rails:
+- net: +5V
+  sources:
+  - ref: J1
+    pins:
+    - '1'
+    voltage: 5.0
+    ground:
+      net: GND
+      pins:
+      - '2'
+  loads: []
+- net: +3V3
+  sources:
+  - ref: U1
+    pins:
+    - '2'
+    voltage: 3.3
+    kind: ldo
+    input:
+      net: +5V
+      pins:
+      - '1'
+    ground:
+      net: GND
+      pins:
+      - '3'
+  loads:
+  - ref: U2
+    pins:
+    - '1'
+    current: 0.15
+    ground:
+      net: GND
+      pins:
+      - '2'
+thermal:
+  grid_mm: 1.0
+  load_heat: true
+  transient:
+    states:
+      boot:
+        loads:
+          +3V3:
+          - ref: U2
+            pins:
+            - '1'
+            current: 0.5
+            ground:
+              net: GND
+              pins:
+              - '2'
+      run:
+        loads:
+          +3V3:
+          - ref: U2
+            pins:
+            - '1'
+            current: 0.15
+            ground:
+              net: GND
+              pins:
+              - '2'
+    timelines:
+      cold start:
+      - - 0.0
+        - 60.0
+        - boot
+      - - 60.0
+        - 600.0
+        - run
+      - - 600.0
+        - 900.0
+        - null
+      three boots:
+      - - 0.0
+        - 60.0
+        - boot
+      - - 60.0
+        - 90.0
+        - null
+      - - 90.0
+        - 150.0
+        - boot
+      - - 150.0
+        - 180.0
+        - null
+      - - 180.0
+        - 240.0
+        - boot
+      - - 240.0
+        - 900.0
+        - run
+    dt_s: 0.5
+    save_at_s:
+    - 60.0
+    - 240.0
+    - 600.0
+    - 900.0
+    probes:
+    - name: far corner
+      x_mm: 95.0
+      y_mm: 5.0
+    parts:
+      J1:
+        heat_capacity_j_per_k: 3.0
+    limits:
+      max_board_c: 105.0
+      max_part_c:
+        U1: 95.0

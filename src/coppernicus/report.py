@@ -1985,3 +1985,9 @@ def _asset(name: str) -> str:
     """The page's template, stylesheet or script, shipped next to this module."""
     from importlib.resources import files
     return files("coppernicus").joinpath("report_assets", name).read_text(encoding="utf-8")
+
+
+def write_thermal_transient_report(result, doc: Mapping[str, Any], path, *, project: str = "",
+                                   board_name: str = "", outline: Sequence[Any] = ()) -> Path:
+    """The offline page of the board's temperature over time (Task 5b writes it)."""
+    raise NotImplementedError("the HTML page of the board's temperature over time is not written yet")

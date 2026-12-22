@@ -50,7 +50,9 @@ from coppernicus.thermal_transient import (
     FROM_MODEL,
     FROM_USER,
     LAMINATE_J_MM3_K,
+    NO_CAPACITY,
     PART_J_MM3_K,
+    TIME_EPS,
     EnergyBalance,
     HeatCapacity,
     HeatProbe,
@@ -66,16 +68,12 @@ from coppernicus.thermal_transient import (
     TimelineStep,
     TimeStepCheck,
     TransientEstimate,
+    check_request,
 )
 
-# Times closer than this share of a step are the same instant (floating-point edges).
-TIME_EPS = 1e-6
 # The laminate total against its check (the board's thickness less its copper): a larger
 # difference is warned of.
 LAMINATE_TOLERANCE = 0.05
-# An energy balance off by more than this share of the energy that moved is warned of: the
-# scheme's own balance is exact, so only a bad factorization gives it.
-ENERGY_TOLERANCE = 1e-6
 
 
 class TransientTooLarge(EngineError):
@@ -89,62 +87,27 @@ class TransientTooLarge(EngineError):
 
 # ---------------------------------------------------------------------- the request
 
-def _finite(value, what: str, low: Optional[float] = None, above: bool = False) -> float:
-    ok = isinstance(value, (int, float, np.number)) and not isinstance(value, bool) and math.isfinite(value)
-    if not ok or (low is not None and (value < low or (above and value == low))):
-        rule = "" if low is None else f" {'above' if above else 'at least'} {low:g}"
-        raise EngineError(f"Thermal transient: {what} must be a number{rule}, not {value!r}")
-    return float(value)
-
-
-def _check_timeline(name: str, steps: Sequence[TimelineStep], states) -> float:
-    """A timeline's span (s), after its checks."""
-    if not steps:
-        raise EngineError(f"Thermal transient: timeline {name!r} has no steps")
-    at = 0.0
-    for s in steps:
-        t0, t1 = _finite(s.t0_s, f"timeline {name!r}: t0"), _finite(s.t1_s, f"timeline {name!r}: t1")
-        if s.state is not None and s.state not in states:
-            raise EngineError(f"Thermal transient: timeline {name!r} names state {s.state!r}, which is not "
-                              f"defined (states: {', '.join(states) or 'none'})")
-        if not math.isclose(t0, at, rel_tol=1e-9, abs_tol=1e-9):
-            raise EngineError(f"Thermal transient: timeline {name!r} has a step from {t0:g} s where {at:g} s "
-                              "is expected: the steps start at 0 s and follow each other without gaps or "
-                              "overlaps (a step without a state is one with nothing powered)")
-        if t1 <= t0:
-            raise EngineError(f"Thermal transient: timeline {name!r} has a step from {t0:g} to {t1:g} s: "
-                              "it must end after it starts")
-        at = t1
-    return at
-
-
 def _check_request(project: Project, request: ThermalTransientRequest) -> Dict[str, float]:
     """Each timeline's span (s). Raises :class:`EngineError` for a request that cannot run."""
-    if not request.timelines:
-        raise EngineError("Thermal transient: no timeline")
-    dt = _finite(request.dt_s, "the time step", 0.0, above=True)
-    spans = {name: _check_timeline(name, steps, request.states) for name, steps in request.timelines.items()}
+    try:
+        spans = check_request(request)
+    except ValueError as e:
+        raise EngineError(f"Thermal transient: {e}") from None
     nets = {r.net for r in project.rails}
     for name, state in request.states.items():
         unknown = [net for net in state.loads if net not in nets]
         if unknown:
             raise EngineError(f"Thermal transient: state {name!r} sets the loads of {', '.join(unknown)}, "
                               f"not a rail of the project (rails: {', '.join(sorted(nets)) or 'none'})")
-    longest = max(spans.values())
-    for t in request.save_at_s or ():
-        if _finite(t, "a saved instant", 0.0) > longest + TIME_EPS * dt:
-            raise EngineError(f"Thermal transient: a map is asked for at {t:g} s, after every timeline's end "
-                              f"({longest:g} s)")
-    if request.check_until_s is not None:
-        _finite(request.check_until_s, "the end of the dt/2 check", 0.0)
-    if request.start_c is not None:
-        _finite(request.start_c, "the start temperature")
-    for ref, o in request.part_heat.items():
-        if (o.j_per_k is None) == (o.j_mm3_k is None):
-            raise EngineError(f"Thermal transient: part {ref}: give its heat capacity in J/K or its "
-                              "volumetric heat in J/(mm³·K), one of the two")
-        _finite(o.j_per_k if o.j_mm3_k is None else o.j_mm3_k, f"part {ref}: its heat capacity", 0.0)
     return spans
+
+
+def check_parts(board: Board, refs: Sequence[str], what: str) -> None:
+    """Raises :class:`EngineError` when a reference in ``refs`` (the project's ``what``) is not on the
+    board, before anything is solved."""
+    unknown = sorted(set(refs) - {f.reference for f in board.snapshot.footprints})
+    if unknown:
+        raise EngineError(f"Thermal transient: {what} names {', '.join(unknown)}, not on the board")
 
 
 def _step_count(span: float, dt: float) -> int:
@@ -357,11 +320,13 @@ def _parts(board: Board, request: ThermalTransientRequest, m: ThermalMatrix, cel
         given = request.part_heat.get(body.ref, PartHeatOverride()) if body.ref else PartHeatOverride()
         if given.j_per_k is not None:
             body.j_per_k, body.source = float(given.j_per_k), FROM_USER
-        elif body.volume_mm3 is not None:
+        elif body.volume_mm3 is not None and (body.fitted or given.j_mm3_k is not None):
             body.j_per_k = body.volume_mm3 * (PART_J_MM3_K if given.j_mm3_k is None else float(given.j_mm3_k))
             body.source = FROM_MODEL
         elif given.j_mm3_k is not None:
             unused.append(body.name)
+        if body.source != NO_CAPACITY:
+            body.reason = ""
         under = cells.under(area) * m.layers + (m.layers - 1 if body.side == "bottom" else 0)
         capacity[under] += body.j_per_k / len(under)
         parts.append(body)
@@ -382,9 +347,10 @@ def _part_warnings(parts: Sequence[PartBody]) -> List[str]:
         why: Dict[str, List[str]] = {}
         for p in bare:
             why.setdefault(p.reason, []).append(p.name)
-        out.append(f"{len(bare)} of {len(parts)} parts add no heat capacity, having no 3D model that can be "
-                   f"read; together they cover {sum(p.area_mm2 for p in bare):.4g} mm² (courtyards, or pads "
-                   "where there is none). The board heats and cools faster in the solve than with them. Why: "
+        out.append(f"{len(bare)} of {len(parts)} parts add no heat capacity (no 3D model that can be read, "
+                   f"or not fitted); together they cover {sum(p.area_mm2 for p in bare):.4g} mm² "
+                   "(courtyards, or pads where there is none). The board heats and cools "
+                   "faster in the solve than with those that are fitted. Why: "
                    + "; ".join(f"{reason}: {', '.join(names)}" for reason, names in why.items()) + ".")
     noted = [f"{p.name}: {'; '.join(dict.fromkeys(p.notes))}" for p in parts
              if p.notes and p.source == FROM_MODEL]
@@ -545,7 +511,7 @@ def _probe_nodes(board: Board, request: ThermalTransientRequest,
         if layer not in names:
             raise EngineError(f"Thermal probe {p.name}: no copper layer {layer} on this board (copper "
                               f"layers: {', '.join(names)})")
-        cell = cells.at(_finite(p.x_mm, f"probe {p.name}: x"), _finite(p.y_mm, f"probe {p.name}: y"))
+        cell = cells.at(float(p.x_mm), float(p.y_mm))
         if cell < 0:
             raise EngineError(f"Thermal probe {p.name}: ({p.x_mm:g}, {p.y_mm:g}) mm is outside the board")
         out.append((dataclasses.replace(p, layer=layer), cell * len(names) + names.index(layer)))
@@ -663,10 +629,10 @@ def _solve(board: Board, project: Project, request: ThermalTransientRequest, est
                         "copper): check the stackup's dielectrics.")
     for run in runs.values():
         e = run.energy
-        moved = max(abs(e.heat_j), abs(e.stored_j), abs(e.to_ambient_j))
-        if abs(e.residual_j) > ENERGY_TOLERANCE * moved:
-            warnings.append(f"Timeline {run.name}: its energy does not balance ({e.residual_j:.3g} J of "
-                            f"{moved:.3g} J): the linear solves are not accurate, do not use this result.")
+        if not e.balanced:
+            warnings.append(f"Timeline {run.name}: its energy does not balance ({e.residual_j:.3g} J "
+                            f"of {e.moved_j:.3g} J): the linear solves are not accurate, "
+                            "do not use this result.")
     h = float(ts.h_w_mm2_k() * 1e6)
     return ThermalTransientResult(
         ambient_c=ambient, start_c=start_c, airflow_m_s=float(ts.airflow_m_s), h_w_m2k=h,

@@ -121,6 +121,15 @@ Signal lines (overshoot, ringing, reflections, a series resistor, IBIS models) a
      margin as none left, never as a percentage. The ripple and the radiated
      estimate are never judged: report the numbers only. Point the user to `png_files` (the
      waveforms, then the H and E field maps), or `coppernicus noise PROJECT --html` for one page.
+   - Board temperature over time: `solve_thermal_transient(project_path)` answers "how hot does it get
+     during the boot", "does it cool down in time". It needs the project's `thermal: transient:` block
+     (load states, timelines, `dt_s`; docs/thermal.md): ask the user for the currents and the durations,
+     never invent them. Read `estimate` first and ask before `confirm_large`. Report `max_c` and `t_s`
+     per timeline with `accuracy[].error_c` (the time-step error: lower `dt_s` when a maximum is close to
+     its limit), the parts that add no heat capacity (`warnings`), and that these are board
+     temperatures: the die is hotter than the board under it and faster, and there is no junction
+     estimate. The times rest on estimated heat capacities, not calibrated. Judged only against the
+     limits the user set in the block; `not_judged` is never a pass.
    - Tolerance stack-up: `solve_tolerance(project_path)` answers "does this chip's supply stay
      within its tolerance?": per load and per side, DC drop + the source's accuracy, ripple +
      transient, and their total, against the `tol_*` / `dc_tol_*` / `ac_tol_*` the user set.

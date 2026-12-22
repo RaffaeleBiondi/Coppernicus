@@ -11,6 +11,7 @@ then try them:
     uv run coppernicus ac examples/pdn/pdn.coppernicus.yml --out results/pdn
     uv run coppernicus noise examples/noise/noise.coppernicus.yml --out results/noise
     uv run coppernicus tolerance examples/tolerance/tolerance.coppernicus.yml --out results/tolerance
+    uv run coppernicus thermal-transient examples/transient/transient.coppernicus.yml --out results/transient
     uv run coppernicus si extract examples/si/si-relaxed.coppernicus.yml --out results/si
     uv run coppernicus si solve examples/si/si-relaxed.coppernicus.yml --out results/si --html
     uv run coppernicus si ibis import examples/si/synthetic_io33.ibs
@@ -53,6 +54,14 @@ LOAD with a 1 A step at 1 A/µs and U1's bandwidth 100 kHz for KiPI's transient 
 shown, never judged). From one run: DC drop 27.05 mV below, accuracy 18 mV, ripple at LOAD
 7.88 / 10.57 mV, so the total is 82.94 / 58.57 mV; ``tolerance.coppernicus.yml``'s ±6 % (108 mV)
 holds with every part known, and ``tolerance-tight.coppernicus.yml``'s ±3 % (54 mV) fails.
+
+``transient``: the board's temperature over time (0.6.2) on a synthetic 100 × 80 mm two-layer board,
+``transient.kicad_pcb``: 5 V from J1, the linear regulator U1 to 3.3 V, the load U2 (its own power counted,
+``load_heat``). Two states, boot (U2 at 0.5 A) and run (0.15 A), in two timelines: a cold start with a
+cool-down, and three boots in a row. The heat capacities of U1 and U2 come from the boxes of their 3D
+models (``body_*.wrl``, next to the board), J1's is entered, C1 has no model and U3 is marked DNP, so those
+two add none and are listed. The limits are invented too: 105 °C on the board holds, 95 °C under U1 holds in
+the cold start and is passed in the third boot, so it fails (exit 1).
 
 ``si``: signal integrity (0.6, Tasks 1.8, 1.9 and 2.6) on a synthetic board, ``si.kicad_pcb``: a
 clock from U1.1 through the series resistor R1 (Value 33R, a 0402 by the driver) to U2.1, 0.35 mm
@@ -325,6 +334,111 @@ def write_si_example(folder: Path) -> None:
     si_ibis_project(si_ibis_models(folder / SI_IBIS_FILES[0])).save(folder / "si-ibis.coppernicus.yml")
 
 
+# The transient example's parts: reference, value, x, y, courtyard (mm), attributes, 3D model, pads
+# (number, dx, dy, net). Each GND pad has a via to the plane on B.Cu, U1's and U2's a copper area with more.
+TRANSIENT_PARTS = [
+    ("J1", "INPUT", 8.0, 40.0, (8.0, 16.0), "smd", "", [("1", 0.0, -5.0, "+5V"), ("2", 0.0, 5.0, "GND")]),
+    ("U1", "LDO", 35.0, 43.0, (15.0, 11.0), "smd", "body_10x9x4.wrl",
+     [("1", -6.0, -3.0, "+5V"), ("2", 6.0, -3.0, "+3V3"), ("3", 0.0, 3.0, "GND")]),
+    ("U2", "LOAD", 72.0, 43.0, (15.0, 15.0), "smd", "body_14x14x2.wrl",
+     [("1", -4.0, -3.0, "+3V3"), ("2", 4.0, 3.0, "GND")]),
+    ("U3", "OPTION", 55.0, 30.0, (6.0, 9.0), "smd dnp", "body_10x9x4.wrl",
+     [("1", 0.0, 3.0, "+3V3"), ("2", 0.0, -3.0, "GND")]),
+    ("C1", "22u", 55.0, 43.0, (4.0, 9.0), "smd", "", [("1", 0.0, -3.0, "+3V3"), ("2", 0.0, 3.0, "GND")])]
+TRANSIENT_MODELS = {"body_10x9x4.wrl": (10.0, 9.0, 4.0), "body_14x14x2.wrl": (14.0, 14.0, 2.0)}
+
+
+def write_box_wrl(path: Path, size_mm) -> None:
+    """A box centred on the origin and standing on it, in KiCad's VRML unit (0.1 inch)."""
+    w, d, h = (s / 2.54 for s in size_mm)
+    points = ", ".join(f"{x * w:.9g} {y * d:.9g} {z * h:.9g}"
+                       for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (0, 1))
+    path.write_bytes(("#VRML V2.0 utf8\nShape { geometry IndexedFaceSet { coord Coordinate { point ["
+                      f"{points}] }} coordIndex [0 1 3 2 -1 4 5 7 6 -1 0 1 5 4 -1 2 3 7 6 "
+                      "-1 0 2 6 4 -1 1 3 7 5 -1] } }\n"
+                      ).encode("utf-8"))
+
+
+def write_transient_kicad_pcb(path: Path) -> Path:
+    """The transient example's board (module docstring): +5V and +3V3 areas on F.Cu, GND on B.Cu.
+    Synthetic numbers only, the same bytes on every system."""
+    nets = ["", "+5V", "+3V3", "GND"]
+    code = {n: i for i, n in enumerate(nets)}
+    ids = (f"00000000-0000-4000-8000-{n:012d}" for n in itertools.count(1))
+    lines = ['(kicad_pcb (version 20240108) (generator "pcbnew") (generator_version "8.0")',
+             "  (general (thickness 1.6))",
+             '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user) (47 "F.CrtYd" user))',
+             f'  (setup (stackup\n    (layer "F.Cu" (type "copper") (thickness {OZ1}))',
+             '    (layer "dielectric 1" (type "core") (thickness 1.53) (material "FR4") (epsilon_r 4.5) '
+             "(loss_tangent 0.02))", f'    (layer "B.Cu" (type "copper") (thickness {OZ1}))))']
+    lines += [f"  (net {i} {_q(n)})" for i, n in enumerate(nets)]
+    vias = [(x0 + 4 * i, 50.0 + 4 * j) for x0 in (29.0, 74.0) for i in range(4) for j in range(3)]
+    for ref, value, x, y, (w, h), attr, model, pads in TRANSIENT_PARTS:
+        lines.append(f'  (footprint "Synthetic:{ref}" (layer "F.Cu") (uuid "{next(ids)}") (at {x:g} {y:g})')
+        lines += [f'    (property {_q(k)} {_q(v)} (at 0 0 0) (layer "F.Fab") (uuid "{next(ids)}"))'
+                  for k, v in (("Reference", ref), ("Value", value))]
+        lines += [f"    (attr {attr})",
+                  f"    (fp_rect (start {-w / 2:g} {-h / 2:g}) (end {w / 2:g} {h / 2:g}) "
+                  f'(stroke (width 0.05) (type default)) (fill none) (layer "F.CrtYd") (uuid "{next(ids)}"))']
+        for pad, dx, dy, net in pads:
+            lines.append(f'    (pad {_q(pad)} smd rect (at {dx:g} {dy:g}) (size 2 2) (layers "F.Cu") '
+                         f'(net {code[net]} {_q(net)}) (uuid "{next(ids)}"))')
+            vias += [(x + dx, y + dy)] if net == "GND" else []
+        if model:
+            lines.append(f"    (model {_q('${KIPRJMOD}/' + model)} (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) "
+                         "(rotate (xyz 0 0 0)))")
+        lines.append("  )")
+    lines += [f'  (via (at {x:g} {y:g}) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net {code["GND"]}) '
+              f'(uuid "{next(ids)}"))' for x, y in vias]
+    for net, layer, (x0, y0, x1, y1) in (("+5V", "F.Cu", (5, 32, 31, 42)), ("+3V3", "F.Cu", (39, 32, 71, 42)),
+                                         ("GND", "F.Cu", (27, 44, 43, 60)), ("GND", "F.Cu", (72, 44, 88, 60)),
+                                         ("GND", "B.Cu", (1, 1, 99, 79))):
+        pts = f"(pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))"
+        lines += [f'  (zone (net {code[net]}) (net_name {_q(net)}) (layer "{layer}") (uuid "{next(ids)}") '
+                  "(hatch edge 0.5)",
+                  "    (connect_pads yes (clearance 0.2)) (min_thickness 0.2) (filled_areas_thickness no)",
+                  "    (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))",
+                  f"    (polygon {pts})", f'    (filled_polygon (layer "{layer}") {pts}))']
+    lines += ["  (gr_rect (start 0 0) (end 100 80) (stroke (width 0.1) (type default)) (fill none) "
+              f'(layer "Edge.Cuts") (uuid "{next(ids)}"))', ")"]
+    path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+    return path
+
+
+def transient_project() -> Project:
+    """The transient example's project (module docstring)."""
+    def ground(pin: str) -> dict:
+        return {"net": "GND", "pins": [pin]}
+
+    def u2(amps: float) -> dict:
+        return {"ref": "U2", "pins": ["1"], "current": amps, "ground": ground("2")}
+    return Project.from_dict({
+        "board": "transient.kicad_pcb",
+        "rails": [
+            {"net": "+5V", "loads": [],
+             "sources": [{"ref": "J1", "pins": ["1"], "voltage": 5.0, "ground": ground("2")}]},
+            {"net": "+3V3", "loads": [u2(0.15)],
+             "sources": [{"ref": "U1", "pins": ["2"], "voltage": 3.3, "kind": "ldo", "ground": ground("3"),
+                          "input": {"net": "+5V", "pins": ["1"]}}]}],
+        "thermal": {"grid_mm": 1.0, "load_heat": True, "transient": {
+            "states": {"boot": {"loads": {"+3V3": [u2(0.5)]}}, "run": {"loads": {"+3V3": [u2(0.15)]}}},
+            "timelines": {"cold start": [[0, 60, "boot"], [60, 600, "run"], [600, 900, None]],
+                          "three boots": [[0, 60, "boot"], [60, 90, None], [90, 150, "boot"],
+                                          [150, 180, None], [180, 240, "boot"], [240, 900, "run"]]},
+            "dt_s": 0.5, "save_at_s": [60, 240, 600, 900],
+            "probes": [{"name": "far corner", "x_mm": 95.0, "y_mm": 5.0}],
+            "parts": {"J1": {"heat_capacity_j_per_k": 3.0}},
+            "limits": {"max_board_c": 105.0, "max_part_c": {"U1": 95.0}}}}})
+
+
+def write_transient_example(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    write_transient_kicad_pcb(folder / "transient.kicad_pcb")
+    for name, size in TRANSIENT_MODELS.items():
+        write_box_wrl(folder / name, size)
+    transient_project().save(folder / "transient.coppernicus.yml")
+
+
 def main(board: bool = True):
     HERE.mkdir(exist_ok=True)
     if board:
@@ -373,6 +487,10 @@ def main(board: bool = True):
     # limits, the extraction's accuracy reported (0.6 M1).
     write_si_example(ROOT / "si")
     print(f"Wrote {ROOT / 'si'}")
+
+    # The board's temperature over time: two load states, two timelines.
+    write_transient_example(ROOT / "transient")
+    print(f"Wrote {ROOT / 'transient'}")
 
 
 if __name__ == "__main__":

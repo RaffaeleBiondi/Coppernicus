@@ -19,6 +19,9 @@
     coppernicus noise PROJECT [--aggressor NAME ...] [--out DIR] [--json]   DC-DC ripple and coupled noise
     coppernicus tolerance PROJECT [--skip-ac] [--skip-noise] [--out DIR] [--json] [--html [PATH]]
                                                 each load's tolerance stack-up
+    coppernicus thermal-transient PROJECT [--timeline NAME ...] [--dt S] [--out DIR] [--no-maps]
+                              [--top N] [--json] [--html [PATH]] [--confirm-large] [-v]
+                                                the board's temperature over time, per timeline
     coppernicus si propose BOARD (--net NET | --driver REF.PIN) [--window-mm W] [--json]
                                                 an SI channel proposal and the project entry to paste
     coppernicus si extract PROJECT [--channel NAME ...] [--out DIR] [--workers N] [--json] [-v]
@@ -33,9 +36,9 @@
                              [--html [PATH]] [--csv PATH] [--confirm-large] [-v]
                                                 a channel solved per sweep value, compared
 
-``solve``, ``ac``, ``noise`` and ``tolerance`` take ``--mesher NAME``: ``rust`` (the default,
-Coppernicus's coppermesh) or ``triangle`` (KiPI's own meshing). It wins over the project's
-``settings.mesher``; every summary records the mesher in ``mesher``. With neither set and the
+``solve``, ``ac``, ``noise``, ``tolerance`` and ``thermal-transient`` take ``--mesher NAME``:
+``rust`` (the default, Coppernicus's coppermesh) or ``triangle`` (KiPI's own meshing). It wins over the
+project's ``settings.mesher``; every summary records the mesher in ``mesher``. With neither set and the
 rust mesher not installed here, the command meshes with Triangle and its summary says so in
 ``warnings``; a mesher that is named and cannot run here is an error (``mesher_unavailable``).
 In the packaged app, ``--mesher triangle`` first downloads Triangle when it is not there yet.
@@ -46,6 +49,11 @@ set), 1 when a limit was exceeded, 3 when a limit that was set could not judge s
 file, invalid project file, part not on the net, no copper path...). Precedence: 2, 1, 3, 0.
 It writes ``<project>_summary.json`` into the output folder: the same
 document ``--json`` prints. ``--html`` also writes an offline, interactive HTML report.
+
+``thermal-transient`` solves the project's ``thermal: transient:`` block and exits as ``solve``: 1 when a
+limit the user set there (``limits: max_board_c, max_part_c``) was exceeded, 3 when one could not be
+judged. Its estimate is printed first; over this machine's memory it solves nothing without
+``--confirm-large``.
 
 ``si`` (signal integrity, 0.6) calls only the service (``coppernicus.service.si``), as the MCP
 server will. ``si propose`` exits with 0 (its document says when the channel is blocked or
@@ -752,6 +760,46 @@ def _cmd_noise(args) -> int:
     return _exit_for(doc)
 
 
+def _cmd_thermal_transient(args) -> int:
+    """``thermal-transient PROJECT``: the board's temperature over time, for every timeline of the
+    project's ``thermal: transient:`` (or each ``--timeline``), the estimate printed before anything is
+    solved. Writes each timeline's curves (CSV, PNG), a map PNG per saved instant, the parts' heat
+    capacities and ``<project>_thermal_transient_summary.json`` into ``--out`` (default: results/ next
+    to the project file), with ``--html`` an offline page. The run is
+    :meth:`coppernicus.service.Session.solve_thermal_transient`, as the MCP tool's."""
+    from coppernicus.service import ServiceError, Session
+    from coppernicus.thermal_transient_doc import transient_text
+    if args.html and Path(args.html).suffix.lower() not in (".html", ".htm"):
+        return _fail(args, "invalid_input", f"{Path(args.html).name}: --html writes only a file named *.html "
+                     "or *.htm (checked before the solve)", "give a path ending in .html")
+    stream = sys.stderr if args.json else sys.stdout
+    out_dir = Path(args.out) if args.out else Path(args.project).resolve().parent / "results"
+    progress = (lambda m: print(f"    … {m}", file=stream, flush=True)) if args.verbose else None
+    try:
+        doc = Session().solve_thermal_transient(
+            args.project, timelines=args.timeline, dt_s=args.dt, out_dir=out_dir,
+            confirm_large=args.confirm_large, maps=not args.no_maps, top=args.top, html=args.html,
+            progress=progress, said=lambda e: print(f"Estimate: {e['text']}", file=stream, flush=True),
+            use_board_fields=False if args.no_board_fields else None, mesher=args.mesher)
+    except ServiceError as e:
+        hint = e.hint
+        if e.code == "solve_too_large":
+            hint = hint.replace("pass confirm_large: true", "pass --confirm-large", 1)
+        return _fail(args, e.code, e.message, hint)
+    except OSError as e:
+        return _fail(args, "invalid_input", f"cannot write the results: {e.strerror or e}",
+                     "choose another --out / --html path")
+    if args.json:
+        _print_json(doc)
+    else:
+        print(f"Board: {doc['board']}")
+        print("\n".join(transient_text(doc)))
+        print(f"Summary: {doc['summary_file']}")
+        if "report_file" in doc:
+            print(f"Report: {doc['report_file']}")
+    return _exit_for(doc)
+
+
 def _cmd_tolerance(args) -> int:
     """``tolerance PROJECT``: each load's tolerance stack-up (Task 11): the power tree (the DC
     drop on the worst pins), then, only where a load with a tolerance needs it, one AC solve
@@ -1420,6 +1468,33 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mesher", metavar="{triangle,rust}",
                    help=MESHER_HELP)
     p.set_defaults(func=_cmd_tolerance)
+
+    p = sub.add_parser("thermal-transient", help="the board's temperature over time: the project's load "
+                                                 "states in sequence", epilog=EXIT_CODES)
+    p.add_argument("project")
+    p.add_argument("--timeline", action="append", metavar="NAME",
+                   help="solve only this timeline (repeatable; default: all)")
+    p.add_argument("--dt", type=float, metavar="S",
+                   help="the time step in seconds, instead of the project's dt_s (half of it shows how much "
+                        "the result depends on it)")
+    p.add_argument("--out", help="folder for the CSVs, PNGs and summary (default: results/ next to the "
+                                 "project file)")
+    p.add_argument("--no-maps", action="store_true", help="no PNG map of the saved instants")
+    p.add_argument("--top", type=int, default=10, metavar="N",
+                   help="how many parts to list per timeline, the hottest first (default 10; one with a "
+                        "limit always is)")
+    p.add_argument("--confirm-large", action="store_true",
+                   help="solve even when the estimate is over this machine's memory")
+    p.add_argument("--no-board-fields", action="store_true",
+                   help="ignore the board's KiCad footprint fields (PI_*)")
+    p.add_argument("--html", nargs="?", const="", default=None, metavar="PATH",
+                   help="also write an offline HTML page (default path: "
+                        "<out>/<project>_thermal_transient_report.html)")
+    p.add_argument("-v", "--verbose", action="store_true", help="show the engines' progress")
+    p.add_argument("--json", action="store_true",
+                   help="print a JSON summary on stdout (for scripts and agents)")
+    p.add_argument("--mesher", metavar="{triangle,rust}", help=MESHER_HELP)
+    p.set_defaults(func=_cmd_thermal_transient)
 
     p = sub.add_parser("si", help="signal integrity (0.6): propose a channel, extract its lines, solve, "
                                   "sweep and export it, manage the IBIS library")

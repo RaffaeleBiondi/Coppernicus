@@ -39,6 +39,9 @@ only). ``tests/test_si_target.py`` takes that run's time scaled by its local tim
 tests added to it since (the step 3 fix wave). With these weights 5 shards came to about 27 minutes each,
 over the 25-minute estimate the workflow test allows: :data:`SHARD_COUNT` is 6 since then.
 
+The thermal transient's four files (0.6.2) have their times from the development Mac (pytest
+--junitxml, 2026-12-22, other jobs running), until a CI run measures them.
+
 A file not in the table (a new one) weighs :data:`DEFAULT_S` and is assigned like any other: never left
 out (``tests/test_workflows.py`` checks that every file is in exactly one shard). Assignment: the
 pinned files first, then longest weight first (ties by name), each into the shard with the least weight
@@ -166,6 +169,7 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_noise.py": (110.9, "w"),
     "tests/test_noise_integration.py": (77.0, "w"),
     "tests/test_noise_panel.py": (64.0, "m"),
+    "tests/test_part_bodies.py": (1.0, "m"),
     "tests/test_picking.py": (1.0, "m"),
     "tests/test_pisetup.py": (1.0, "w"),
     "tests/test_privacy_check.py": (32.7, "w"),
@@ -233,6 +237,9 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_thermal_estimate.py": (7.5, "u"),
     "tests/test_thermal_integration.py": (4.6, "w"),
     "tests/test_thermal_panel.py": (104.9, "u"),
+    "tests/test_thermal_transient.py": (3.4, "m"),
+    "tests/test_thermal_transient_integration.py": (38.0, "m"),
+    "tests/test_thermal_transient_project.py": (1.0, "m"),
     "tests/test_tolerance.py": (30.2, "u"),
     "tests/test_tolerance_integration.py": (46.1, "u"),
     "tests/test_tolerance_panel.py": (32.4, "m"),
