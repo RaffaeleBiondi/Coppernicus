@@ -56,6 +56,21 @@ results against your own judgement.
   stated): on lines with a `si.options.window_mm` narrower than the default, and on lines without a
   plane under them. Such sections are now walked at the wider windows
   ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
+- **SI accuracy target: a short stretch with copper close to the line could state too small an error, and
+  pass a Z0 limit wrongly.** 0.6.1 gave such a stretch the calibration of other stretches of the same width
+  and layer, whatever copper was near them: between two pours 0.05 mm away it stated 3.4 % and was 5.5 %
+  off, and a line of 40.55 Ω passed a 40.45 Ω maximum. It now takes that calibration only where its own cuts
+  are like theirs, and is solved otherwise (about 12 to 15 % more small solves, 2 % more time at most, cold,
+  on the synthetic boards). If you judged Z0 limits at the target with 0.6.1 on such a line, run it again.
+- **SI accuracy target: the waveform term counts what the driver sends back.** The term stated for the
+  cells counted one passage of the edge: with a 5 Ω driver the waveforms could change by up to 5 times
+  as much, and more with a fast clock. `si solve` now computes the change on the channel it has built, with its
+  driver, loads and stubs, and states twice that; the time step's budget follows it. `si extract` does not know
+  the driver and says that its own figure counts one passage
+  ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
+- **`si sweep` and `si export` print how to import a missing IBIS file**, as `si extract` does.
+- **The app's window no longer waits for a whole series of PNGs**: a run that writes several one after the
+  other lets it draw in between.
 - **SI accuracy target: a cut that cannot be taken at a grown window no longer stops the channel**: its
   cell stays at the starting window and is not judged.
 - The target's warning about sections at the window cap counts each section once, not once per cell.

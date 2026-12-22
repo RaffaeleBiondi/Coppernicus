@@ -1480,7 +1480,9 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
 
 def waveform_bound_pct(extractions: Sequence[Any]) -> float:
     """The accuracy target's waveform term 2·B (% of the swing) over ``extractions`` (a channel's legs or
-    built paths): B the sum of the two largest ε·τ/t_r over all their cells (0 without a target or a cell)."""
+    built paths): B the sum of the two largest ε·τ/t_r over all their cells (0 without a target or a cell).
+    One passage of one edge: what the source, the loads and the branches send back is counted once the
+    channel is built (:func:`_cells_waveform`)."""
     terms = sorted((t for ext in extractions if getattr(ext, "target", None)
                     for t in ext.target.get("cell_terms_pct_of_swing", ())), reverse=True)
     return 2.0 * math.fsum(terms[:2])
@@ -2093,9 +2095,11 @@ class PreparedChannel:
     extracted: Any = None
     accepted: Any = None
     corner_warnings: Dict[str, List[str]] = field(default_factory=dict)   # Step E fix I1: set by run_corners
-    # 0.6.x Task 3.2: an accuracy target's waveform term 2·B (% of the swing) over the built paths' cells,
-    # charged to the waveform budget in each corner's acceptance; None without a target
+    # 0.6.x Task 3.2: an accuracy target's waveform term (% of the swing), charged to the waveform budget in
+    # each corner's acceptance; None without a target. 2·B over the built paths' cells, until run_corners has
+    # computed what the cells change on this corner's circuit (0.6.2, _cells_waveform)
     segmentation_pct_of_swing: Optional[float] = None
+    line_pieces: Tuple[Any, ...] = ()       # 0.6.2: TLine -> the pieces its cell joins (built_pieces)
 
 
 def _segmentation_pct(settings: ExtractorSettings, inputs) -> Optional[float]:
@@ -2104,6 +2108,34 @@ def _segmentation_pct(settings: ExtractorSettings, inputs) -> Optional[float]:
     if settings.target_pct is None:
         return None
     return waveform_bound_pct([P.extraction for P in inputs.paths])
+
+
+def _line_pieces(settings: ExtractorSettings, inputs, built) -> Tuple[Any, ...]:
+    """The pieces each line of ``built`` stands for at an accuracy target, () without one."""
+    from coppernicus.engine.si.segmentation import built_pieces
+    if settings.target_pct is None:
+        return ()
+    return built_pieces(built.sections, [P.extraction.target for P in inputs.paths])
+
+
+def _cells_waveform(v: PreparedChannel, cancelled: Cancel) -> Tuple[float, List[str]]:
+    """The waveform term a target run states for one corner, in % of the swing: the larger of 2·B (one
+    passage of one edge) and MARGIN times the change of its probes' voltages when each line that stands for
+    a cell is replaced by the cell's pieces, on the corner's own circuit with its driver, loads, branches
+    and stimulus (:mod:`coppernicus.engine.si.segmentation`); the whole swing, with a warning, when that
+    change could not be computed (then nothing is within the budget)."""
+    from coppernicus.engine.si import segmentation as sg
+    bound = float(v.segmentation_pct_of_swing or 0.0)
+    steps = sg.stimulus_steps(v.stimulus.pwl)
+    if not steps or not any(any(way.values()) for way in v.line_pieces):
+        return bound, []
+    change = sg.cells_change(v.built.circuit, v.line_pieces, tuple(dict.fromkeys(v.built.probes.values())),
+                             t_r_s=v.t_r_s, stop_s=max(v.window_stop_s - steps[0][0], v.t_r_s), steps=steps,
+                             cancel=cancelled)
+    if not math.isfinite(change):
+        return 100.0, ["the accuracy target's waveform term could not be computed on this circuit: stated as "
+                       "the whole swing, not within the budget"]
+    return max(bound, 100.0 * sg.MARGIN * change), []
 
 
 def _cannot_simulate(ch: SiChannel, project: Project) -> List[str]:
@@ -2421,7 +2453,8 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
     return PreparedChannel(plan, ch, extraction, built, stim, t_r, t_r_note, start, window, allowance, total,
                            corners, thresholds, d.v_low_v, d.v_high_v, loss, estimate, pct, assumptions,
                            warnings, arrival, extracted=extracted,
-                           segmentation_pct_of_swing=_segmentation_pct(settings, inputs))
+                           segmentation_pct_of_swing=_segmentation_pct(settings, inputs),
+                           line_pieces=_line_pieces(settings, inputs, built))
 
 
 def _measure_corner(r: PreparedChannel, acc, corner: str) -> Tuple[Dict[str, Any], List[Any]]:
@@ -2489,9 +2522,9 @@ def _measure_corner(r: PreparedChannel, acc, corner: str) -> Tuple[Dict[str, Any
 
 
 def _segmentation_doc(r: PreparedChannel, acc) -> Dict[str, Any]:
-    """A target run's corner accuracy (0.6.x Task 3.2): the cells' waveform term 2·B, the budget the time step
-    was accepted against (the waveform budget less the term, at least half the budget) and whether the step
-    error plus the term stay within the waveform budget; {} without a target."""
+    """A target run's corner accuracy (0.6.x Task 3.2): the cells' waveform term (:func:`_cells_waveform`),
+    the budget the time step was accepted against (the waveform budget less the term, at least half the
+    budget) and whether the step error plus the term stay within the waveform budget; {} without a target."""
     w = r.segmentation_pct_of_swing
     if w is None:
         return {}
@@ -2622,8 +2655,19 @@ def run_corners(r: PreparedChannel, confirm_large: bool, progress: Progress, can
     from coppernicus.engine import Cancelled
     from coppernicus.engine.si import solve as so
     pct = r.waveform_error_pct_of_swing
-    if r.segmentation_pct_of_swing:       # 0.6.x Task 3.2: the cells' waveform term charged to the budget
-        pct = max(pct - r.segmentation_pct_of_swing, 0.5 * pct)
+    said: Dict[str, List[str]] = {}
+    if r.segmentation_pct_of_swing is not None:   # 0.6.x Task 3.2: the cells' waveform term, on each corner's
+        if progress is not None:                  # own circuit (0.6.2); the largest charged to the budget
+            progress(f"{r.plan.name}: what the accuracy target's cells change in the waveforms")
+        worst = 0.0
+        for corner in r.corners:
+            v = r.views.get(corner, r)
+            try:
+                v.segmentation_pct_of_swing, said[corner] = _cells_waveform(v, cancelled)
+            except Cancelled:
+                raise ServiceError(E.CANCELLED, f"SI solve of {r.plan.name} cancelled") from None
+            worst = max(worst, v.segmentation_pct_of_swing)
+        pct = max(pct - worst, 0.5 * pct)
     tr_est = r.estimate["transient"]
     if confirm_large:                      # the confirmed estimate is the budget (review S I2)
         budget = so.RunBudget(max_steps=max(so.DEFAULT_MAX_STEPS, int(tr_est["steps"])),
@@ -2653,6 +2697,7 @@ def run_corners(r: PreparedChannel, confirm_large: bool, progress: Progress, can
             raise ServiceError(E.SOLVE_TOO_LARGE, f"{r.plan.name}, corner {corner}: {e}",
                                TOO_LARGE_CONFIRMED_HINT if confirm_large else TOO_LARGE_HINT) from None
         docs[corner], entries[corner] = _measure_corner(v, acc, corner)
+        docs[corner]["warnings"] += said.get(corner, [])
         waves[corner] = SiCornerWaves(corner, acc.step_s, acc.result.times_s,
                                       {pin: acc.result.node_voltages_v[node]
                                        for pin, node in v.built.probes.items()})
@@ -2695,7 +2740,8 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
     ``held`` (0.6.x Task 2.1): a :class:`SiHeld` that receives each solved channel's extraction, solved
     cuts, waves, threshold lines and levels (with ``sweep``: passed on to the sweep). ``target_pct`` (0.6.x
     Task 3.2): the accuracy target (:func:`run_target`), the cells cut for the channel's own edge t_r; the
-    waveform term 2·B of its cells is charged to the waveform budget (each corner's ``accuracy``)."""
+    waveform term of its cells, computed on each corner's built circuit (at least 2·B), is charged to the
+    waveform budget (each corner's ``accuracy``)."""
     t0 = time.perf_counter()
     check_level(quick, super_quick, target_pct)
     if sweep is not None:                  # Task 3.6: the sweeps of D9 (coppernicus.service.si_sweep)
@@ -3378,7 +3424,8 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
                                    window, allowance, total, corners, thresholds[c], levels[c][0],
                                    levels[c][1], loss, estimate, pct, corner_notes(c), warnings, arrival,
                                    overshoot=overshoot[c],
-                                   segmentation_pct_of_swing=_segmentation_pct(settings, inputs))
+                                   segmentation_pct_of_swing=_segmentation_pct(settings, inputs),
+                                   line_pieces=_line_pieces(settings, inputs, built[c]))
     doc = _ibis_ends_doc(ch, files, ends, corners, stims, t_r_c, notes, levels, thresholds, overshoot)
     return dataclasses.replace(views[first], t_r_s=t_r, t_r_note=t_r_note, views=views, order=order, ibis=doc,
                                extracted=extracted, assumptions=assumptions)     # every corner's: the solve's

@@ -126,14 +126,18 @@ split there. Where copper beyond the starting window may change the line's Z (a 
 layer's default, or a cut whose reference reaches no side wall), the section takes the quick level's walk
 instead, which sees where that copper starts and ends. A cell's value is its pieces' L and C
 summed, calibrated by quick solves of its representatives (every piece up to ``CELL_REPS``; else the
-lowest, median and highest by profile Z),
+lowest, median and highest by profile Z, and the lowest and highest by profile delay where these are others);
+a short cell takes the calibration of its situation instead, but only where its cuts are like the
+situation's own (``SITUATION_LEVEL``);
 with a stated error (``CellInfo``): their quick estimate + the ratios' spread + the 8h noise + the pieces'
 variation + the relevance threshold. A Z0 limit judges the cell's average ± that error; its pieces'
 extremes are shown, never judged. A cell is split around a piece whose representative has no reliable
 estimate, and a piece without a profile at a grown window is a cell of its own. The channel's waveform term
 2·B (B: the two largest cell terms, each its ε·τ/t_r plus its pieces' own (variation/2)·τ_i/t_r) is in
-``ChannelExtraction.target``. Without ``t_r_s`` no cell is cut: the quick level runs, judged against the
-target, and says so (:func:`target_fallback_text`; never a default edge).
+``ChannelExtraction.target``: one passage of one edge. What the driver, the loads and the branches send back
+is not known here: :mod:`coppernicus.engine.si.segmentation` computes it on the built channel. Without
+``t_r_s`` no cell is cut: the quick level runs, judged against the target, and says so
+(:func:`target_fallback_text`; never a default edge).
 """
 
 from __future__ import annotations
@@ -400,8 +404,22 @@ TARGET_D_REL_THRESHOLD_PCT = 0.1
 #: against the middle) exceeds this (%), within ``max_subdivision_depth`` and ``min_segment_mm``.
 TARGET_VARIATION_LIMIT_PCT = 1.0
 #: The representatives of a cell: its lowest, median and highest piece by profile Z (a cell of at most this
-#: many pieces has every piece's middle cut solved instead), each on the quick level.
+#: many pieces has every piece's middle cut solved instead), each on the quick level; and its pieces of
+#: lowest and highest 8h delay where these are outside the three's by more than :data:`REP_DELAY_PCT`.
 CELL_REPS = 3
+#: See :data:`CELL_REPS`: pieces of one Z0 can have copper of different shapes near them (a narrow track
+#: close by, a pour further away), on which the 8h mesh errs differently; their delays then differ too.
+REP_DELAY_PCT = 0.1
+#: A short cell takes its situation's calibration (the mean quick / 8h ratio of at least CELL_REPS
+#: representatives on its layer, width, window and references) only when each of its pieces is like them: its
+#: 8h Z0 within theirs, and its 4h / 8h ratio of Z0 (one 4h solve, a fifth of a quick one) within theirs too.
+#: The 8h mesh's error follows the copper near the line (6 % beside 0.05 mm gaps, 2 % on the bare line),
+#: which the situation does not name. Measured on 1907 synthetic cuts in 26 situations (gaps of 0.05 to
+#: 1.3 mm on one and both sides, ground and signal, plane edges, holes, no plane, striplines), every pool of
+#: representatives drawn at random against every other cut: with both tests no stated error fell below the
+#: measured one (smallest ratio 1.19), with Z0 alone some did (down to 0.54), with Z0 and the 8h delay a few
+#: (0.76), with the ratio alone a few (0.76), with none many (0.31).
+SITUATION_LEVEL = "4h"
 #: Why a cell whose representative's quick solve has no reliable estimate is not judged, whatever its
 #: length (a blocking reason: a piece under the short-stretch length is not judged either; owner ruling
 #: 2026-12-17).
@@ -1071,7 +1089,8 @@ class CutExtraction:
     copper has no surface charge density: a warning says why, the line constants are unaffected);
     ``skin_reason``: why ``skin`` is None (None when it is not; an unexpected failure, anything but
     :class:`~coppernicus.engine.si.loss.SkinNotApplicable`, is not stored: a later run solves the cut
-    again; M1 fix-wave FA-2); ``from_cache``: this result came from the cache."""
+    again; M1 fix-wave FA-2); ``z_4h_ohm``: a quick cut's line Z on its 4h mesh (None: another level, or
+    stored before 0.6.2); ``from_cache``: this result came from the cache."""
     cut_key: str
     cache_key: str
     names: Tuple[str, ...]
@@ -1107,6 +1126,7 @@ class CutExtraction:
     matrix_estimate_reliable: Optional[bool] = None
     quick: bool = False
     super_quick: bool = False
+    z_4h_ohm: Optional[float] = None
     from_cache: bool = False
 
     @property
@@ -1176,6 +1196,8 @@ class CutExtraction:
         _expect(d["skin_reason"] is None or isinstance(d["skin_reason"], str), "skin_reason")
         d.setdefault("matrix_estimate_pct", None)
         d.setdefault("matrix_estimate_reliable", None)
+        d.setdefault("z_4h_ohm", None)
+        _expect(d["z_4h_ohm"] is None or _real(d["z_4h_ohm"]), "z_4h_ohm")
         d.setdefault("quick", False)
         _expect(isinstance(d["quick"], bool), "quick")
         d.setdefault("super_quick", False)
@@ -1421,7 +1443,8 @@ def _quick_result(cut: Cut, settings: ExtractorSettings, key: str,
         mesh_nodes=(int(r4.mesh.nodes), int(r.mesh.nodes)), solve_s=time.perf_counter() - t0,
         assumptions=ASSUMPTIONS + built.assumptions + tuple(r.assumptions) + (text,),
         warnings=tuple(warnings), skin=None, skin_reason=f"{flag} level: no skin factor",
-        quick=not super_quick, super_quick=super_quick)
+        quick=not super_quick, super_quick=super_quick,
+        z_4h_ohm=None if super_quick or no_ref else float(z4))
 
 
 def _snapped(cut: Cut) -> Cut:
@@ -3856,7 +3879,14 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
         if len(members) <= CELL_REPS or any(values[i] is None for i in members):
             return list(members)
         srt = sorted(members, key=lambda i: (values[i][0], i))                 # type: ignore[index]
-        return list(dict.fromkeys([srt[0], srt[len(srt) // 2], srt[-1]]))
+        out = list(dict.fromkeys([srt[0], srt[len(srt) // 2], srt[-1]]))
+        by_d = sorted(members, key=lambda i: (values[i][1], i))                # type: ignore[index]
+        own = [values[i][1] for i in out]                                      # type: ignore[index]
+        if values[by_d[0]][1] < min(own) * (1.0 - REP_DELAY_PCT / 100.0):      # type: ignore[index]
+            out.append(by_d[0])
+        if values[by_d[-1]][1] > max(own) * (1.0 + REP_DELAY_PCT / 100.0):     # type: ignore[index]
+            out.append(by_d[-1])
+        return out
     probe_rounds = [0]
 
     def sections_of(i: int) -> Tuple[int, ...]:
@@ -4163,11 +4193,32 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
                 continue
             pool.setdefault(situation(c), []).append((e.z_line_ohm / mid[0], e.delay_s_per_m / mid[1],
                                                       float(e.estimate_pct), i))
-    alone = []
+
+    def mid_8h(i: int) -> float:
+        return coarse[flat[i][1].cut.key][0]                                   # type: ignore[index]
+
+    def within(x: float, those: Sequence[float]) -> bool:
+        return min(those) * (1.0 - 1e-9) <= x <= max(those) * (1.0 + 1e-9)
+
+    alone: List[int] = []                    # the cells solved piece by piece after all
+    like = []                                # those of a Z0 within their situation's (SITUATION_LEVEL)
     for c in sorted(pending):
-        rows = pool.get(situation(c), [])
-        if len(rows) < CELL_REPS:                        # too few in its situation: its pieces are solved
-            alone += [flat[i][1].cut for i in reps[c]]
+        rows = pool.get(situation(c), [])    # too few in its situation, or none like it: solved
+        near = len(rows) >= CELL_REPS and all(within(mid_8h(i), [mid_8h(r[3]) for r in rows])
+                                              for i in cells[c])
+        (like if near else alone).append(c)
+    counts["cells_unlike_situation"] = sum(len(pool.get(situation(c), [])) >= CELL_REPS for c in alone)
+    four = coarse_lines([flat[i][1].cut for c in like for i in cells[c]], settings, cache, runner, counts,
+                        notes, "accuracy target, 4h solves of short cells", SITUATION_LEVEL) if like else {}
+    for c in like:
+        rows = pool[situation(c)]
+        known = [batch.get(flat[r[3]][1].cut).z_4h_ohm / mid_8h(r[3]) for r in rows       # type: ignore
+                 if batch.get(flat[r[3]][1].cut).z_4h_ohm is not None]                    # type: ignore
+        own = [four[flat[i][1].cut.key] for i in cells[c]]
+        if len(known) < CELL_REPS or any(x is None or not within(x[0] / mid_8h(i), known)
+                                         for i, x in zip(cells[c], own)):
+            counts["cells_unlike_situation"] += 1
+            alone.append(c)
             continue
         rz, rd = [r[0] for r in rows], [r[1] for r in rows]
         kz, kd = math.fsum(rz) / len(rz), math.fsum(rd) / len(rd)
@@ -4176,7 +4227,8 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
         template = min(rows, key=lambda r: abs(values[r[3]][0] - mid_z))[3]          # type: ignore[index]
         by_sit[c] = (kz, kd, spread, max(r[2] for r in rows), template, len(rows))
     if alone:
-        batch.run(alone, "accuracy target, representative cuts of short cells")
+        batch.run([flat[i][1].cut for c in sorted(alone) for i in reps[c]],
+                  "accuracy target, representative cuts of short cells")
         pending = set(by_sit)                # the short cells solved piece by piece are split like the rest
         split_bad()
     counts["cells_by_situation"] = len(by_sit)
@@ -4334,7 +4386,8 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
                 variation_pct=var, relevance_pct=d_rel_pct,
                 reps=tuple((flat[i][1].start_mm, flat[i][1].end_mm) for i in rep_ix), extremes=extremes,
                 calibration=("each piece by its own quick solve" if small else
-                             "its lowest, median and highest pieces' quick solves"))
+                             "the quick solves of its lowest, median and highest pieces (by Z0, "
+                             "and by delay where these are others)"))
             base_e = exts[med]
             kbs: Dict[str, float] = {}
             for i in rep_ix:
@@ -4393,20 +4446,25 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
         f"{pct:g} % budget); the profile on the 8h mesh (noise {COARSE_8H_NOISE_PCT:g} %), non-uniform "
         f"pieces split while they vary by more than {TARGET_VARIATION_LIMIT_PCT:g} % (up to {depth} "
         f"halvings, pieces of {settings.min_segment_mm:g} mm); d_rel at {d_rel_pct:g} %; each cell's window "
-        "grown at its own cuts, per run of its pieces from one section (spec A9's reasons at every piece's "
-        "cuts and the representatives' doubled cuts, no path walk; a cell split where its runs settle at "
-        f"different windows), up to {settings.max_window_factor:g} × its default; no far hold; a Z0 limit "
+        "decided per section, at the cuts of all its pieces (spec A9's reasons, as at the full level; the "
+        "quick level's path walk where copper beyond the starting window may change the line's Z; a cell "
+        f"split where its sections settle at different windows), up to {settings.max_window_factor:g} × its "
+        "default; no far hold; a Z0 limit "
         "judges each cell's average ± its stated error, its pieces' extremes are shown, not judged; the "
         "waveform term 2·B (B: the two largest cell terms, each its ε·τ/t_r plus its pieces' own "
-        "(variation/2)·τ_i/t_r) is added to the transient's step error")
+        "(variation/2)·τ_i/t_r) counts one passage of one edge, not what the source, the loads and the "
+        "branches send back: si solve computes that on the built channel and states the larger of the two")
     timing = {"sections_s": t_sections - t0, "d_rel_s": t_rel - t_sections, "window_s": t_grow - t_merge,
               "merge_s": t_merge - t_rel, "extract_s": t_end - t_grow, "total_s": t_end - t0}
     tgt = {"target_pct": target, "t_r_s": t_r_s, "fraction": frac, "beta_pct_of_swing": 100.0 * beta,
            "cells": len(cells), "pieces": len(flat), "waveform_bound_pct_of_swing": bound,
            "cell_terms_pct_of_swing": [100.0 * t for t in terms], "fallback": None,
            # the profile itself (engine data, not for documents): (cell, start_mm, end_mm, Z, delay per metre)
+           # and each of its pieces' variation (%, None: not measured)
            "profile": tuple((c, flat[i][1].start_mm, flat[i][1].end_mm, values[i][0], values[i][1])
-                            for c, members in enumerate(cells) for i in members if values[i] is not None)}
+                            for c, members in enumerate(cells) for i in members if values[i] is not None),
+           "profile_variation_pct": tuple(flat[i][1].variation_pct for members in cells for i in members
+                                          if values[i] is not None)}
     return ChannelExtraction(
         net=base.net, sections=base, segments=tuple(segments), regions=base.regions, cuts=dict(extracted),
         issues=tuple(issues), assumptions=tuple(assumptions), warnings=tuple(warnings), timing_s=timing,

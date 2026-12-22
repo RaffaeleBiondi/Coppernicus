@@ -1071,7 +1071,8 @@ class SiChannelResult:
     z0_max_ohm: Optional[float] = None
     super_quick: bool = False
     # 0.6.x Task 3.2: the accuracy target's channel summary (target, t_r and its source, the cell rule, the
-    # cells, the waveform term 2·B, or why the channel fell back to the quick level); None without a target
+    # cells, the waveform term 2·B of one passage of the edge, or why the channel fell back to the quick
+    # level); None without a target
     target: Optional[Dict[str, Any]] = None
 
 

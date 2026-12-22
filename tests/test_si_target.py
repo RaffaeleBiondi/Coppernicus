@@ -9,14 +9,15 @@ from pathlib import Path
 import pytest
 import test_si_service as T
 from si_target_cases import (
+    ENDS,
     cell_truth,
-    cells_profile,
     extract,
     full_windows,
-    lossless_response,
     measured_pct,
     one_end_cases,
     situation_cases,
+    tight_cases,
+    waveform_terms,
 )
 from test_si_service_inmemory import _stripped
 
@@ -257,8 +258,8 @@ def test_the_target_on_the_examples_gives_full_s_verdicts_and_judges_each_cell_s
                                           z0_max_ohm=hi)
                 assert s["verdict"] == v
             for c in ct["corners"].values():
-                w = xt["target"]["waveform_bound_pct_of_swing"]
-                assert c["accuracy"]["segmentation_err_pct_of_swing"] == w
+                assert (c["accuracy"]["segmentation_err_pct_of_swing"]
+                        >= xt["target"]["waveform_bound_pct_of_swing"])
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(TS, "SOLVE_UNITLESS", TS.SOLVE_UNITLESS | UNITLESS_TARGET)
             assert TS._unit_problems({k: v for k, v in tgt.items() if k != "mesher"}) == []
@@ -267,12 +268,11 @@ def test_the_target_on_the_examples_gives_full_s_verdicts_and_judges_each_cell_s
 # ---------------------------------------------------------------- the coverage of the stated errors
 
 @pytest.mark.parametrize("name", ["stripline", "layer_change", "arc_edge", "unequal_windows"])
-def test_each_cell_s_stated_error_covers_the_full_level_and_2b_covers_the_waveform(tmp_path, name):
+def test_each_cell_s_stated_error_covers_the_full_level_and_its_term_covers_the_waveform(tmp_path, name):
     """D2, on synthetic coverage boards: each cell's stated error is never below its measured error against
-    the full level (its sections' L and C over the cell), and the waveform term 2·B is never below the
-    largest difference between the pieces' profile and the cells' (lossless, a trapezoid edge through 20 and
-    50 ohm into an open end). The whole synthetic set (23 boards x 3 edges) is in the task's report."""
-    import numpy as np
+    the full level (its sections' L and C over the cell), and the waveform term si solve states is never
+    below the largest difference between the pieces' profile and the cells' (lossless, drivers of 5 to
+    100 ohm, reactive ends, a stub, a clock). Every synthetic board: tools/bench/si_target_coverage.py."""
     import test_si_sections_batch as TB
 
     from coppernicus.engine.si import extract as X
@@ -281,7 +281,7 @@ def test_each_cell_s_stated_error_covers_the_full_level_and_2b_covers_the_wavefo
     path = g.path(na, nb)
     cache = X.ExtractionCache(tmp_path / "cache")
     full = X.extract_channel(board, g, path, refs, materials, cache=cache)
-    compared, situation = 0, False
+    compared = 0
     for t_r in (0.3e-9, 1e-9):
         ex = X.extract_channel(board, g, path, refs, materials, settings=X.ExtractorSettings(target_pct=5.0),
                                cache=cache, t_r_s=t_r)
@@ -289,8 +289,6 @@ def test_each_cell_s_stated_error_covers_the_full_level_and_2b_covers_the_wavefo
         assert all((s.cell is None) == (s.extraction is None or s.extraction.z_line_ohm is None)
                    for s in ex.segments)            # a cell without a value (no reference) states nothing
         for s in ex.segments:
-            if s.cell is not None and s.cell.calibration.startswith("its situation"):
-                situation = True
             if not s.estimate_reliable:
                 continue
             truth = cell_truth(full.segments, s.start_mm, s.end_mm)
@@ -308,20 +306,13 @@ def test_each_cell_s_stated_error_covers_the_full_level_and_2b_covers_the_wavefo
             compared += 1
         profile = ex.target["profile"]
         if len(profile) > 1:
-            pieces = [(a, b, z, d) for _, a, b, z, d in profile]
-            cells = cells_profile(profile)
-            dv = 0.0
-            for rs in (20.0, 50.0):
-                f1, n1 = lossless_response(pieces, t_r, rs)
-                f2, n2 = lossless_response(cells, t_r, rs)
-                dv = max(dv, float(np.abs(f1 - f2).max()), float(np.abs(n1 - n2).max()))
-            assert 100 * dv <= ex.target["waveform_bound_pct_of_swing"] + 1e-9, (t_r, dv)
+            for what, end in ENDS.items():
+                dv, stated, _ = waveform_terms(ex.target, t_r, end)
+                assert dv <= stated + 1e-9, (t_r, what, dv, stated)
     assert compared
-    if name == "arc_edge":                     # short cells calibrated by their situation are in the set
-        assert situation
 
 
-@pytest.mark.parametrize("name", ["fingers", "holes_beside", "fingers_stripline"])
+@pytest.mark.parametrize("name", ["fingers_steep", "holes_beside", "notches"])
 def test_the_cells_calibrated_by_their_situation_state_at_least_their_measured_error(tmp_path, name):
     """0.6.1 follow-up: more evidence for the situation calibration (short cells between long ones; every
     board is in tools/bench/si_target_coverage.py)."""
@@ -334,6 +325,129 @@ def test_the_cells_calibrated_by_their_situation_state_at_least_their_measured_e
     assert len(mine) >= 2 and ex.counts["cells_by_situation"] == len(mine)
     for s in ex.segments:
         assert s.estimate_reliable and measured_pct(full, s) <= s.estimate_pct, (s.start_mm, s.end_mm)
+
+
+@pytest.mark.parametrize("name", ["tight_0.05", "tight_0.09", "tight_one_side_0.05", "pinch_0.05"])
+def test_a_short_cell_beside_closer_copper_than_its_situation_s_is_solved(tmp_path, name):
+    """0.6.1 gave such a cell the calibration of cells with other copper near them: it could state less than
+    its error (3.4 % stated, 5.5 % measured beside 0.05 mm gaps), and so pass a Z0 limit the full level fails
+    (z0_max_ohm 40.45 with a line of 40.55 ohm)."""
+    from coppernicus.engine.si import extract as X
+    from coppernicus.signal_integrity import segment_verdict
+    case, cache = tight_cases()[name], X.ExtractionCache(tmp_path / "cache")
+    full = extract(case, cache)
+    ex = extract(case, cache, X.ExtractorSettings(target_pct=5.0), t_r_s=1.3e-9)
+    assert ex.counts["cells_unlike_situation"] >= 1
+    for s in ex.segments:
+        assert s.estimate_reliable and measured_pct(full, s) <= s.estimate_pct, (s.start_mm, s.end_mm)
+    if name == "tight_0.09":
+        s = max(ex.segments, key=lambda s: s.end_mm - s.start_mm)
+        true = cell_truth(full.segments, s.start_mm, s.end_mm)[0]
+        assert 40.5 < true < 40.6
+        verdict, _, _ = segment_verdict(short=False, blocking=s.blocking, estimate_reliable=True,
+                                        estimate_pct=s.estimate_pct, z_ohm=s.extraction.z_line_ohm,
+                                        z0_min_ohm=None, z0_max_ohm=40.45)
+        assert verdict != "pass"
+
+
+# ---------------------------------------------------------------- the cells' waveform term on the circuit
+
+def _random_target(rng, t_r, z0=50.0, spread=0.05, cells=5, per=4):
+    """An extraction's ``target`` of a random line: cells of ``per`` pieces, at most 0.1 t_r long."""
+    import numpy as np
+    n = cells * per
+    x = np.r_[0.0, np.cumsum(rng.dirichlet(np.ones(n)) * 0.08 * cells * t_r / 6e-9 * 1e3)]
+    profile = tuple((i // per, x[i], x[i + 1], z0 * float(np.exp(spread * rng.standard_normal())), 6e-9)
+                    for i in range(n))
+    return {"profile": profile, "profile_variation_pct": (0.0,) * n, "waveform_bound_pct_of_swing": 0.0}
+
+
+def test_the_computed_waveform_change_is_the_chain_matrices():
+    """segmentation.cells_change against an independent computation of the same change (chain matrices on the
+    sampled stimulus) with every kind of end: within 4 %, so twice it
+    (MARGIN, what si solve states) covers the change. No help from 2·B: the target here states none."""
+    import numpy as np
+
+    from coppernicus.engine.si import segmentation as sg
+    rng = np.random.default_rng(3)
+    for t_r in (0.3e-9, 3e-9):
+        target = _random_target(rng, t_r)
+        for what, end in ENDS.items():
+            dv, stated, _ = waveform_terms(target, t_r, end)
+            assert stated / sg.MARGIN == pytest.approx(dv, rel=0.04), (t_r, what)
+
+
+@pytest.mark.parametrize("corner", ["typ", "max"])
+def test_the_waveform_change_of_an_ibis_driver_covers_the_transient_s(corner):
+    """The same channel run through the transient with its cells and with their pieces: the synthetic IBIS
+    driver (switched tables, C_comp, package) into a line and a capacitance. The linear stand-in's change is
+    not below the transient's own, and is used twice over."""
+    import numpy as np
+    from si_refs import ibis_truth as it
+
+    from coppernicus.engine.si import segmentation as sg
+    from coppernicus.engine.si import transient as tr
+    from coppernicus.engine.si.circuit import GROUND, Capacitor, Resistor, TLine, assemble
+    from coppernicus.engine.si.ibis.driver import ibis_driver, package_for_pin
+    from coppernicus.engine.si.ibis.parser import index_ibis_file
+    index = index_ibis_file(it.DATA_DIR / it.IBS_FILE_NAME)
+    model = index.parse_model(it.MODEL_WAVEFORMS)
+    package = package_for_pin(index.components[0], "A2", corner)
+    edges = [(0.1e-9, "rising"), (6e-9, "falling")]
+    drive = ibis_driver("U1", "pin", model, corner, edges, package=package).subcircuit
+    pieces = {"line:0.0": ((0.5, 1.12), (0.5, 0.9)), "line:1.0": ((0.5, 0.92), (0.5, 1.1))}
+    whole = [TLine("line:0.0", "a", "b", 50.0, 60e-12), TLine("line:1.0", "b", "far", 50.0, 60e-12)]
+    cut = [TLine(f"{e.name}.{k}", (e.p1, f"{e.name}~")[k], (f"{e.name}~", e.p2)[k], e.z0_ohm * z,
+                 e.delay_s * share) for e in whole for k, (share, z) in enumerate(pieces[e.name])]
+    others = [Resistor("rs", "pin", "a", 1.0), Capacitor("cl", "far", GROUND, 3e-12)]
+    nodes = ["pin", "a", "b", "far"]
+    one = assemble(nodes, [drive, *others, *whole], ["pin", "far"])
+    other = assemble(nodes + [f"{e.name}~" for e in whole], [drive, *others, *cut], ["pin", "far"])
+    runs = [tr.simulate(c, 6e-12, 12e-9).node_voltages_v for c in (one, other)]
+    native = max(float(np.abs(runs[0][n] - runs[1][n]).max()) for n in ("pin", "far"))
+    swing = max(e.wave.level for e in one.elements if type(e).__name__ == "VoltageSource")
+    t_r = min(it.MODELS[it.MODEL_WAVEFORMS].ramp(e, corner).dt_s for e in it.EDGES) / 0.6
+    change = sg.cells_change(one, [pieces], ("pin", "far"), t_r_s=t_r, stop_s=12e-9,
+                             steps=[(0.1e-9, 1.0), (6e-9, -1.0)])
+    assert native > 1e-3 * swing                       # the pieces do change the waveform
+    assert native <= change * swing <= 6.0 * native
+
+
+def test_a_change_that_cannot_be_computed_is_stated_as_the_whole_swing(monkeypatch):
+    """No number comes out, and none is made up."""
+    import math
+    import types
+
+    from coppernicus.engine.si import segmentation as sg
+    from coppernicus.engine.si.circuit import Pwl
+    from coppernicus.service import si as service
+    monkeypatch.setattr(sg, "cells_change", lambda *a, **k: math.nan)
+    view = types.SimpleNamespace(
+        segmentation_pct_of_swing=0.1, line_pieces=({"line:0.0": ((0.5, 1.1), (0.5, 0.9))},), t_r_s=1e-9,
+        window_stop_s=2e-8, stimulus=types.SimpleNamespace(pwl=Pwl((0.0, 1e-9), (0.0, 1.0))),
+        built=types.SimpleNamespace(circuit=None, probes={"U2.1": "x"}))
+    stated, warnings = service._cells_waveform(view, None)
+    assert stated == 100.0 and "could not be computed" in warnings[0]
+
+
+def test_a_low_ohm_driver_s_solve_states_and_budgets_what_its_cells_change(tmp_path, monkeypatch):
+    """si solve at a target: the corner's stated term is the change on its own circuit, not 2·B alone, and
+    the time step's budget is what is left of the waveform budget after it."""
+    from coppernicus.engine.si import segmentation as sg
+    from coppernicus.engine.si import solve as so
+    from coppernicus.service import si as service
+    monkeypatch.setattr(sg, "cells_change", lambda *a, **k: 0.001)        # 0.1 % of the swing
+    seen = []
+    real = so.accept_transient
+    monkeypatch.setattr(so, "accept_transient", lambda *a, **k: (seen.append(k), real(*a, **k))[1])
+    monkeypatch.setattr(service, "_line_pieces", lambda *a: ({"line": ((0.5, 1.1), (0.5, 0.9))},))
+    project = Path(__file__).resolve().parents[1] / "examples" / "si" / "si-line.coppernicus.yml"
+    doc = service.solve_si(project, out_dir=tmp_path, target_pct=5)
+    a = doc["channels"][0]["corners"]["nominal"]["accuracy"]
+    term = a["segmentation_err_pct_of_swing"]
+    assert term == pytest.approx(max(100.0 * sg.MARGIN * 0.001,
+                                     doc["channels"][0]["extraction"]["target"]["waveform_bound_pct_of_swing"]))
+    assert seen[0]["waveform_error_pct_of_swing"] == pytest.approx(1.0 - term)
 
 
 def test_a_cell_is_split_around_a_representative_without_a_reliable_estimate(tmp_path, monkeypatch):
@@ -951,6 +1065,16 @@ def test_the_cli_exits_3_and_mcp_returns_the_error_for_a_missing_ibis_file(tmp_p
     text = json.dumps(result.structured_content) + "".join(getattr(c, "text", "") for c in result.content)
     assert "si_ibis_not_in_library" in text
     _names_the_file_and_the_ways_out(text, text)
+
+
+def test_the_cli_s_sweep_and_export_print_the_ways_out_too(tmp_path, empty_library, capsys):
+    from coppernicus import cli
+    path = str(_missing_ibis_project(tmp_path))
+    for args, code in ((["si", "sweep", path, "--out", str(tmp_path / "o")], 3),
+                       (["si", "export", path, "--spice", str(tmp_path / "c.cir")], 2)):
+        assert cli.main(args) == code
+        err = capsys.readouterr().err
+        assert "x.ibs" in err and "\n  hint: " in err and "si ibis import" in err
 
 
 @pytest.mark.parametrize("what, cause, remedy", [

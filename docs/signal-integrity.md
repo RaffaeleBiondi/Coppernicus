@@ -761,20 +761,28 @@ never splits a piece, so a long uniform piece is one cell however long.
 
 **The cell's value.** A cell of up to 3 pieces solves each piece's middle cut at the quick level
 (4h and 2h) and calibrates each piece's 8h profile by its own quick/8h ratio; a longer cell solves
-the middle cuts of its lowest, median and highest 8h Z0 pieces and calibrates the whole profile by
+the middle cuts of its lowest, median and highest 8h Z0 pieces, and of its lowest and highest 8h delay
+pieces where these are outside the three's by more than 0.1 %, and calibrates the whole profile by
 their mean ratio. The cell's Z0 and delay are its pieces' L and C summed, so the transient sees one
 line per cell. A representative without a reliable estimate (a neighbour with no reference in its
 cut) or that could not be solved is a cell of its own, not judged whatever its length (owner ruling
 2026-12-17: a piece under the 0.1 mm short-stretch length too, so it holds the channel's Z0 verdict at
 not judged; one warning per leg counts these cells and their length), and the rest of its cell is
 split around it and takes representatives of its own. A cell of up to 3 pieces with nothing held at 0 V in
-its cuts takes the calibration of its situation (the same layer, width, window and references): the
+its cuts can take the calibration of its situation (the same layer, width, window and references): the
 mean ratio of every reliable representative solved there (at least 3), with that situation's ratio
-spread, its largest representative estimate and the 8h noise in its stated error; with fewer than 3
-in its situation its pieces are solved, and the cell is split around a piece without a reliable
+spread, its largest representative estimate and the 8h noise in its stated error. It takes it only where
+its cuts are like theirs: the 8h Z0 of each of its pieces, and its Z0's change from the 4h to the 8h mesh
+(one more small solve), must both lie within the representatives' own. With fewer than 3 in its situation,
+or a piece unlike them, its pieces are solved, and the cell is split around a piece without a reliable
 estimate as above. A cell calibrated by its situation solves nothing at its own cuts: its cut, its Kb
 and its loss estimate are another place's, that situation's representative nearest in Z0, so a
 neighbour inside its own window is not in its Kb (`cell.calibration` names the place).
+
+In 0.6.1 any cell of the situation took the calibration. The 8h mesh's error depends on the copper close to
+the line (about 6 % beside gaps of 0.05 mm, 2 % on a line with nothing beside it), so a short stretch with
+copper closer than the representatives' could state less than its error: 3.4 % stated and 5.5 % measured
+between two pours 0.05 mm away. A Z0 limit between the two could pass there when the full level fails it.
 
 **The stated error** of each cell's Z0 and delay is the sum of: its representatives' own quick
 estimate (the largest of them), the spread of their calibration ratios (longer cells and cells
@@ -788,14 +796,29 @@ cell's pieces' lowest and highest 8h Z0 (with their place) are shown in its erro
 `cell.extremes_not_judged`, never judged: a short excursion inside a cell is averaged by an edge of
 that rise time.
 
-**The waveform term.** Averaging a cell changes the waveform by at most about the cell's ε·τ/t_r.
-Each cell's term adds its pieces' own (variation/2)·τ_i/t_r: the same bound inside a piece the profile
-takes as one value (`cell.piece_variation_term_pct_of_swing`). That part follows from the bound and is
-not measured: the synthetic coverage below compares the pieces' profile with the cells', and no
-synthetic piece is both long and non-uniform. The channel's waveform term 2·B, with B the sum of the
-two largest cell terms, is in `target.waveform_bound_pct_of_swing`; `si solve` accepts its time step against the waveform budget
-less this term (at least half the budget) and gives both in each corner's accuracy
-(`segmentation_err_pct_of_swing`, `waveform_budget_pct_of_swing`, `within_budget`).
+**The waveform term.** One passage of an edge through a cell changes the waveform by at most about the
+cell's ε·τ/t_r. Each cell's term adds its pieces' own (variation/2)·τ_i/t_r: the same bound inside a piece
+the profile takes as one value (`cell.piece_variation_term_pct_of_swing`). That part follows from the bound
+and is not measured: the synthetic coverage below compares the pieces' profile with the cells', and no
+synthetic piece is both long and non-uniform. The extraction states 2·B for the channel, with B the sum of
+the two largest cell terms (`target.waveform_bound_pct_of_swing`). It counts one passage of one edge: `si
+extract` does not know the driver, so it cannot count what comes back.
+
+What comes back can be much more. A driver far from the line's impedance reflects the change again at every
+round trip, a die capacitance and a package reflect more than the driver's resistance says, and a stub or a
+fast clock adds more passages. With a 5 Ω driver 2·B was passed by up to 5 times, and with a clock at the
+line's resonance by up to 30 times, on random synthetic lines. No formula of the driver's resistance alone
+covers these cases, so `si solve` computes the change on the channel it has built, at each corner: the
+response at every probe with the circuit's lines, less the response with each line replaced by the pieces of
+its cell, over the whole stimulus. It does this in the frequency domain, without time steps, in a small part
+of the transient's time. An IBIS driver is taken as a resistance (its lowest between the rails, and the one
+at half the swing, the worse kept), its clamps as open. The stated term is twice the computed change, or 2·B
+when that is larger. On a circuit where the change cannot be computed the whole swing is stated, with a
+warning.
+
+`si solve` accepts its time step against the waveform budget less the largest corner's term (at least half
+the budget) and gives both in each corner's accuracy (`segmentation_err_pct_of_swing`,
+`waveform_budget_pct_of_swing`, `within_budget`).
 
 **The window** is decided for each section as a whole, as at the full level: copper near one end of a
 section grows the window of all its cells. The reasons are spec A9's, up to `max_window_factor`: copper
@@ -824,20 +847,24 @@ Every document gives the mode and the rule (`extraction_mode`: `mode` `target`, 
 `pieces_count`, `waveform_bound_pct_of_swing`, `fallback`), and each section its `cell` (pieces,
 delay over t_r, the profile, the calibration ratios, the error parts, the representatives).
 
-On the synthetic evidence no cell's stated error fell below its measured error. The set is 43 boards,
-each at t_r = 0.3, 1 and 3 ns, compared with the full level's sections over each cell
-(`tools/bench/si_target_coverage.py`): the 23 boards of the quick level, 5 whose window grows at the
-other levels, 6 with a section whose window grows for copper at one end only, and 9 with short cells
-between long ones. Of 652 cells, measured at most 3.3 %, stated over measured was 6.3 (median) and 1.2
-(smallest); 468 were within 5 %, the others above it by the sum of their parts. 86 cells had grown their
-window, and every cell had the full level's window. 80 cells were calibrated by their situation: stated
-over measured at least 2.4 (a line without a plane), and at least 10 on the lines over a plane. The
-waveform term covered the difference between the pieces' profile and the cells' on 67 of the 68 cases
-(a line and an edge) with cells of several pieces (lossless lines, a trapezoid edge through 20 and
-50 Ω into an open end; at most 0.42 % of the swing). On one line without a plane at t_r = 3 ns the difference was 0.092 % of the
-swing against 2·B = 0.086 %: 2·B is a first-order bound, and a line far from the source's impedance
-adds up its reflections. The 23 boards took 96 s cold at t_r = 1 ns (one worker, every
-cache empty; measured on another day than the other levels' figures above), the dense board alone 14 s.
+On the synthetic evidence no cell's stated error fell below its measured error. The set is 61 boards, each
+at t_r = 0.3, 1 and 3 ns, compared with the full level's sections over each cell
+(`tools/bench/si_target_coverage.py`, which exits 1 when a stated figure is below its measured one): the 23
+boards of the quick level, 5 whose window grows at the other levels, 6 with a section whose window grows for
+copper at one end only, 9 with short cells between long ones, and 18 with copper 0.05 to 0.5 mm beside a
+short cell, on one or both sides, ground and signal, on three widths, on a stripline and without a plane. Of
+1015 cells, measured at most 3.3 %, stated over measured was 5.5 (median) and 1.2 (smallest); 835 were
+within 5 %, the others above it by the sum of their parts. 86 cells had grown their window, and every cell
+had the full level's window. 23 cells were calibrated by their situation, all with stated over measured of
+at least 10. That rule was checked on more cases than these boards give: 1907 cuts in 26 situations, each
+against random sets of representatives of its situation. No stated error fell below the measured one
+(smallest ratio 1.19). The two tests of the rule are both needed: with either one alone some did. The stated
+waveform term covered the change on all 1243 cases (a line, an edge and what is at its ends: drivers of 5 to
+100 Ω, with and without a die capacitance and package, series resistors, open, capacitive and resistive
+loads, a stub, a clock at the line's resonance), by 1.8 times at least; 2·B alone did not (0.18 times). With
+the synthetic IBIS driver the change computed was 1.1 to 4.6 times the one the transient itself gives,
+before it is doubled. The 23 boards took 96 s cold at t_r = 1 ns (one worker, every cache empty; measured on
+another day than the other levels' figures above), the dense board alone 14 s.
 
 `si solve` at every level extracts each leg once (the build reuses the service's extractions), and
 the loss estimate's full-accuracy cuts are the sections' own, solved through the cache and the
@@ -1038,8 +1065,9 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   again, which adds representatives to the cold run. A cell's loss takes the skin factor of one of its
   cuts ([above](#the-accuracy-target)); a stretch without a reference has no loss estimate, so a line
   with one always gets the unmodelled-loss warning, at every level.
-  The waveform term 2·B is a first-order bound: on one synthetic line without a plane it was passed by
-  0.006 % of the swing.
+  The waveform term of an extraction alone, 2·B, counts one passage of one edge and no reflection from the
+  driver, the loads or the stubs: only `si solve` states the term for the channel
+  ([above](#the-accuracy-target)).
 - **Closed-form discontinuities have validity ranges.** A pad whose radius is under 3 × its
   height above the reference, for example, is outside the range of its capacitance formula: the
   result carries a warning with the formula's known error at that ratio.
