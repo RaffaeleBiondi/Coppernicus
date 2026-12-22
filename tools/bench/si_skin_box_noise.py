@@ -17,7 +17,7 @@ the cuts whose verdict differs between their meshes. Synthetic cuts only; number
 
 Measured at 0.6.2: separate meshes move d1 and d2 by up to 0.198 % (with the size field alone, by up to
 0.024 %) and one of the five cuts changes verdict with its orientation; one mesh moves them by up to
-0.0025 % and no cut changes verdict.
+0.0027 % and no cut changes verdict.
 """
 
 from __future__ import annotations

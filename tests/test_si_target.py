@@ -495,7 +495,7 @@ def test_the_skin_factors_report_progress_and_can_be_cancelled(tmp_path, monkeyp
     def skins():
         return [t for t in heard if "loss estimate, skin factors" in t]
     T._solve(path, target_pct=5, out_dir=tmp_path / "a", progress=heard.append)
-    assert skins() and skins()[0].startswith("LINE: loss estimate, skin factors: 0 / ")
+    assert skins() and skins()[0].startswith("LINE: loss estimate, skin factors, 4h mesh: 0 / ")
     heard.clear()
     monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache_b"))     # cold again
     with pytest.raises(ServiceError) as stopped:

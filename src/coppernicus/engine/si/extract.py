@@ -162,7 +162,13 @@ from scipy.constants import epsilon_0, mu_0
 import coppernicus
 from coppernicus.engine.board import Board
 from coppernicus.engine.meshing import session as mesher_session
-from coppernicus.engine.si.loss import SkinFactor, SkinNotApplicable, skin_factor, skin_factor_of_section
+from coppernicus.engine.si.loss import (
+    SkinFactor,
+    SkinNotApplicable,
+    quick_skin_factor_of_section,
+    skin_factor,
+    skin_factor_of_section,
+)
 from coppernicus.engine.si.memory_budget import memory_budget
 from coppernicus.engine.si.sections import (
     EVENT_TOL_MM,
@@ -180,7 +186,8 @@ from coppernicus.engine.si.sections import (
     SectionIssue,
     check_cancelled,
 )
-from coppernicus.engine.si.solve_memory import cut_bytes
+from coppernicus.engine.si.skin_situations import vacuum_cut
+from coppernicus.engine.si.solve_memory import cut_bytes, skin_bytes
 from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR, SiStackup
 from coppernicus.engine.si.topology import NetGraph
 from coppernicus.engine.si.topology import Path as NetPath
@@ -1648,7 +1655,9 @@ class LineSegment:
     joined or merged segment spans (() its own), and the bounds added to its estimate (None: none):
     ``merge_bound_pct`` (merged at 2h: its members' 2h spread about its cut + COARSE_NOISE_PCT +
     D_REL_THRESHOLD_PCT), ``relevance_bound_pct`` (pruned: D_REL_THRESHOLD_PCT), ``hold_bound_pct`` (far
-    copper held in any of its cuts: HOLD_BOUND_PCT)."""
+    copper held in any of its cuts: HOLD_BOUND_PCT). ``loss_cuts``: a cell's own cuts for its loss estimate:
+    its representatives', or its pieces' when it is calibrated by its situation (``cut`` is then another
+    place's)."""
     index: int
     section: int
     start_mm: float
@@ -1679,6 +1688,7 @@ class LineSegment:
     hold_bound_pct: Optional[float] = None
     beyond_probed: bool = True
     cell: Optional[CellInfo] = None
+    loss_cuts: Tuple[Cut, ...] = field(default=(), repr=False)
 
     @property
     def length_mm(self) -> float:
@@ -2830,6 +2840,10 @@ def _job_bytes(fn, job: tuple) -> float:
     cut, settings = job[0], job[1]
     if fn is _coarse_job:
         return cut_bytes(cut, settings.mesh, COARSE_LEVELS[job[2] if len(job) > 2 else "2h"])
+    if fn is _skin_job:
+        return skin_bytes(cut, settings.mesh)
+    if fn is _quick_skin_job:
+        return skin_bytes(cut, settings.mesh, COARSE_LEVELS["4h"])
     return cut_bytes(cut, settings.mesh, finest_refinement(settings))
 
 
@@ -3086,25 +3100,37 @@ def _new_pool(workers: int):
 def _skin_job(cut: Cut, settings: ExtractorSettings) -> dict:
     """A cut's skin factor from its vacuum field alone (``loss.skin_factor_of_section``) as its cache entry:
     ``skin`` (None: it does not apply to the cut, ``skin_reason`` says why). Also a pool worker's job."""
-    def one(c: Cut) -> SkinFactor:
-        return skin_factor_of_section(cut_cross_section(c, settings).section, settings.mesh, settings.control)
+    skin, why = _skin_solve(skin_factor_of_section, cut, settings)
+    return {"skin": None if skin is None else skin.to_json(), "skin_reason": why}
+
+
+def _quick_skin_job(cut: Cut, settings: ExtractorSettings) -> dict:
+    """A cut's S and inductance on the 4h mesh (``loss.quick_skin_factor_of_section``) as its cache entry:
+    ``quick_skin`` [1/m, H/m] (None and ``skin_reason`` as :func:`_skin_job`'s). Also a pool worker's job."""
+    got, why = _skin_solve(quick_skin_factor_of_section, cut, settings)
+    return {"quick_skin": None if got is None else list(got), "skin_reason": why}
+
+
+def _skin_solve(solve, cut: Cut, settings: ExtractorSettings) -> tuple:
+    """(``solve`` of the cut's section, None), or (None, why) where the skin factor does not apply to it."""
+    def one(c: Cut):
+        return solve(cut_cross_section(c, settings).section, settings.mesh, settings.control)
     try:
         try:
-            skin = one(cut)
+            return one(cut), None
         except RuntimeError as first:
             if not _mesher_refused(first):
                 raise
             try:                        # once: the copper on the PSLG's own grid, as a cut's extraction
-                skin = one(_snapped(cut.oriented()))
+                return one(_snapped(cut.oriented())), None
             except (ValueError, RuntimeError):
                 raise first from None
     except SkinNotApplicable as err:    # a property of the section: stored with its reason
-        return {"skin": None, "skin_reason": str(err)}
-    return {"skin": skin.to_json(), "skin_reason": None}
+        return None, str(err)
 
 
 #: The pool jobs under the memory admission (:class:`_Runner`).
-_ADMITTED = (_extract_worker, _coarse_job, _skin_job)
+_ADMITTED = (_extract_worker, _coarse_job, _skin_job, _quick_skin_job)
 
 
 class _Batch:
@@ -3227,47 +3253,94 @@ def _stored_skin(stored: Optional[dict]) -> Optional[Tuple[Optional[SkinFactor],
         return None
 
 
+def _stored_quick_skin(stored: Optional[dict]) -> Optional[Tuple[Optional[Tuple[float, float]],
+                                                                 Optional[str]]]:
+    """As :func:`_stored_skin`, of a 4h entry: ((S, inductance), why it is missing), or None (a miss)."""
+    if not isinstance(stored, dict) or "quick_skin" not in stored:
+        return None
+    got, reason = stored["quick_skin"], stored.get("skin_reason")
+    if got is None:
+        return (None, reason) if isinstance(reason, str) else None
+    if not (isinstance(got, (list, tuple)) and len(got) == 2 and all(_real(x) and x > 0 for x in got)):
+        return None
+    return (float(got[0]), float(got[1])), None
+
+
 def skin_factors(cuts: Sequence[Cut], settings: Optional[ExtractorSettings] = None, *,
                  cache: Optional[ExtractionCache] = None, workers: int = 1, progress: JobProgress = None,
                  stage: str = "skin factors", cancelled: Cancel = None
                  ) -> Dict[str, Tuple[Optional[SkinFactor], Optional[str]]]:
     """The skin factor of every distinct cut of ``cuts`` by cut key, as (factor, None) or (None, why it is
     missing), from vacuum solves alone (:func:`_skin_job`: no Z, no extraction): an accuracy target's cells,
-    whose quick-level extractions carry none. Through ``cache`` (kind "skin": the same entry whatever the
-    run's level), the uncached ones in ``workers`` processes when there are several, each stored as soon as it
-    is solved. A cut that fails is not stored (a later run solves it again). ``cancelled()`` (optional) is
-    asked as :class:`_Runner` does: the ones solved by then are kept."""
+    whose quick-level extractions carry none. S does not depend on the dielectrics, so each is solved, and
+    stored, without them (:func:`~coppernicus.engine.si.skin_situations.vacuum_cut`): a sweep over their
+    values solves it once. Through ``cache`` (kind "skin": the same entry whatever the run's level), the
+    uncached ones in ``workers`` processes when there are several, each stored as soon as it is solved. A cut
+    that fails is not stored (a later run solves it again); when a process dies (the system took its
+    memory), the cuts left have failed. ``cancelled()`` (optional) is asked as :class:`_Runner` does: the ones
+    solved by then are kept."""
+    return _skin_batch(_skin_job, "skin", _stored_skin, cuts, settings, cache, workers, progress, stage,
+                       cancelled)
+
+
+def quick_skin_factors(cuts: Sequence[Cut], settings: Optional[ExtractorSettings] = None, *,
+                       cache: Optional[ExtractionCache] = None, workers: int = 1,
+                       progress: JobProgress = None, stage: str = "skin factors, 4h mesh",
+                       cancelled: Cancel = None
+                       ) -> Dict[str, Tuple[Optional[Tuple[float, float]], Optional[str]]]:
+    """:func:`skin_factors` on the 4h mesh alone (:func:`_quick_skin_job`, kind "skin 4h"): by cut key ((S in
+    1/m, the line's inductance in H/m), None) or (None, why)."""
+    return _skin_batch(_quick_skin_job, "skin 4h", _stored_quick_skin, cuts, settings, cache, workers,
+                       progress, stage, cancelled)
+
+
+def _skin_batch(job, kind: str, read, cuts: Sequence[Cut], settings: Optional[ExtractorSettings],
+                cache: Optional[ExtractionCache], workers: int, progress: JobProgress, stage: str,
+                cancelled: Cancel) -> dict:
+    """:func:`skin_factors` for ``job``, its entries' ``kind`` and their reader."""
+    from concurrent.futures.process import BrokenProcessPool
     if not (isinstance(workers, int) and workers >= 1):
         raise ValueError(f"workers must be an int >= 1, not {workers!r}")
     settings = full_level_settings(ExtractorSettings() if settings is None else settings)
     cache = default_cache() if cache is None else cache
-    got: Dict[str, Tuple[Optional[SkinFactor], Optional[str]]] = {}
+    got: Dict[str, tuple] = {}
     todo: Dict[str, Tuple[str, Cut]] = {}
-    for c in cuts:
+    asked = {c.key: vacuum_cut(c) for c in cuts}
+    for c in asked.values():
         if c.key in got or c.key in todo:
             continue
-        key = cache_key(c, settings, kind="skin")
-        stored = _stored_skin(cache.get(key))
+        key = cache_key(c, settings, kind=kind)
+        stored = read(cache.get(key))
         if stored is not None:
             got[c.key] = stored
         else:
             todo[c.key] = (key, c)
-    keys = [key for key, _ in todo.values()]
+    names, keys = list(todo), [key for key, _ in todo.values()]
     runner = _Runner(workers, cancelled, progress)
     tick = runner.counter(stage, "cuts", len(got) + len(todo), len(got))
 
     def finished(i: int, entry, err) -> None:           # stored as it finishes: a stop keeps it
         if err is None:
             cache.put(keys[i], entry)                   # a write problem only costs a later run its time
+        got[names[i]] = read(entry) if err is None else (None, f"its solve failed: {err}")
         if tick is not None:
             tick()
     try:
-        results, _ = runner.map(_skin_job, [(c, settings) for _, c in todo.values()], finished)
+        runner.map(job, [(c, settings) for _, c in todo.values()], finished)
+    except BrokenProcessPool as err:
+        for k in names:
+            got.setdefault(k, (None, f"its solve failed: a solver process died ({err})"))
     finally:
         runner.close()
-    for ck, (entry, err) in zip(todo, results):
-        got[ck] = (None, f"its solve failed: {err}") if err is not None else _stored_skin(entry)  # type: ignore
-    return got
+    return {k: got[c.key] for k, c in asked.items()}
+
+
+def skin_stored(cut: Cut, settings: ExtractorSettings, cache: ExtractionCache) -> Tuple[bool, bool]:
+    """Whether ``cut``'s 4h value and its skin factor are in ``cache`` (:func:`quick_skin_factors` and
+    :func:`skin_factors` would solve nothing for it)."""
+    c, full = vacuum_cut(cut), full_level_settings(settings)
+    return (_stored_quick_skin(cache.get(cache_key(c, full, kind="skin 4h"))) is not None,
+            _stored_skin(cache.get(cache_key(c, full, kind="skin"))) is not None)
 
 
 def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: NetPath,
@@ -4363,7 +4436,8 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
                 flat[rep_ix[0]][1].cut)),
             window_capped=capped, members=sum(p.members for p in pieces),
             spans_sections=tuple(grown[kk][0].index for kk in sections) if len(sections) > 1 else (),
-            beyond_probed=probed, cell=info))
+            beyond_probed=probed, cell=info,
+            loss_cuts=tuple(flat[i][1].cut for i in (rep_ix or members))))
     t_end = time.perf_counter()
     top = sorted(terms, reverse=True)[:2]
     bound = 2.0 * 100.0 * math.fsum(top)

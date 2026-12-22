@@ -116,6 +116,18 @@ def fingers_board(gaps, length: float = 0.6, slant: float = 0.3, layer: int = S.
     return b.snapshot()
 
 
+def pinch_board(gap: float, sides=(1.0, -1.0), net: str = "GND", length: float = 25.0):
+    """A line over a plane beside a GND pour that comes to 0.35 to 0.6 mm (x = 1..11, one side), then beside
+    copper of ``net`` at ``gap`` mm for ``length`` mm on ``sides``: GND 3 mm wide, another net 0.2 mm."""
+    b, half = _line("si_pinch"), S.SiLine.W / 2
+    b.zone("GND", S.F, Polygon([(1, half + 0.6), (3, half + 0.35), (5, half + 0.6), (7, half + 0.4),
+                                (9, half + 0.6), (11, half + 0.35), (11, 8), (1, 8)]))
+    for k, side in enumerate(sides):
+        a, c = side * (half + gap), side * (half + gap + (3.0 if net == "GND" else 0.2))
+        b.zone(net if net == "GND" else f"{net}{k}", S.F, box(14, min(a, c), 14 + length, max(a, c)))
+    return b.snapshot()
+
+
 def notches_board(depths, width: float = 1.0):
     """A line over a plane whose edge runs 1.5 mm beside it, with V-shaped notches at :data:`RUN_THEN_SINGLE`
     along it, ``depths`` mm deep (used in turn) towards and under the line, ``width`` mm wide."""

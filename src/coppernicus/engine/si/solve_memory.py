@@ -92,3 +92,9 @@ def solve_bytes(nodes: float, signals: int) -> float:
 def cut_bytes(cut: Cut, mesh: MeshSettings, refinement: float = 1.0) -> float:
     """:func:`solve_bytes` of ``cut`` solved at ``mesh`` refined by ``refinement``."""
     return solve_bytes(*predicted_nodes(cut, mesh, refinement))
+
+
+def skin_bytes(cut: Cut, mesh: MeshSettings, refinement: float = 1.0) -> float:
+    """:func:`solve_bytes` of ``cut``'s skin factor at ``mesh`` (the full level's finest) refined by
+    ``refinement``: the line excited alone (:func:`coppernicus.engine.si.loss.skin_factor_of_section`)."""
+    return solve_bytes(predicted_nodes(cut, mesh, refinement)[0], 1)

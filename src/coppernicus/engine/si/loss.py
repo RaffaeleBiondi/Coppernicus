@@ -87,15 +87,17 @@ other edge shape):
   Box check (0.6.2). What the box cuts off is a far-field effect of a few 0.1 % of S, and meshing each box
   anew moves S by as much (up to 0.2 % between a cut and its mirror image, through the corners' nodes), so
   separately meshed boxes made the decay ratio d2/d1 noise: 0.155 and 0.6 on the two images of one cut, 2.5
-  and 54 on another's. So the box ×4 cut is meshed once, with the walls of the box and of the box ×2 as mesh
-  edges, and S is solved in each of the three on that mesh
+  and 54 on another's. So the box ×4 cut is meshed once, with the walls of the box and of the box ×2 as
+  mesh edges, and S is solved in each of the three on that mesh
   (:func:`~coppernicus.engine.si.xsection.solve_vacuum_nested`): the nodes at the copper are the same, and
-  their noise cancels in d1 and d2. Measured (tools/bench/si_skin_box_noise.py: five synthetic cuts, the size
-  field ×(1 ∓ 0.3 %) and the mirror image): d1 and d2 move by at most 0.0025 % (0.198 % before), and the ratio
-  of every cut above the resolved level is 0.29 to 0.31 (a 2-D dipole's is 1/4) and moves by less than
-  0.001. The rule and its threshold (0.5) are unchanged, so a reference too weak for its tail to decay is
-  refused as before. The check is in vacuum, as S is: the dielectric interfaces and the coats are not
-  meshed.
+  their noise cancels in d1 and d2. That mesh is the coarsest level's (4h): a far-field effect needs no
+  finer one, and the check takes a third to a quarter of the 2h mesh's time. Measured (23 synthetic cuts,
+  4h against 2h): d1 lower by at most 7 % of itself, the ratio d2/d1 within 0.006. The noise
+  (tools/bench/si_skin_box_noise.py: five synthetic cuts, the size field ×(1 ∓ 0.3 %) and the mirror
+  image): d1 and d2 move by at most 0.0027 % (0.198 % before), and the ratio of every cut above the
+  resolved level is 0.29 to 0.31 (a 2-D dipole's is 1/4). The rule and its threshold (0.5) are unchanged,
+  so a reference too weak for its tail to decay is refused as before. The check is in vacuum, as S is: the
+  dielectric interfaces and the coats are not meshed.
 
   S is one total over terms that need not converge alike (on the microstrip the line's terms fall with
   refinement, observed order 0.55, and the plane's rise, 1.6): every term is extrapolated with p_c, so
@@ -175,7 +177,7 @@ from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import shapely
-from scipy.constants import mu_0
+from scipy.constants import epsilon_0, mu_0
 from scipy.optimize import brentq, minimize_scalar
 from shapely.geometry.polygon import orient
 
@@ -485,7 +487,7 @@ class SkinFactor:
     "declared": S's order is not measured, module docstring); ``observed_order`` the levels' observed
     order, reported only (None: two levels, or levels not monotone and convergent); ``levels_per_m`` per
     mesh level, coarsest first; ``box_base_per_m`` / ``box_per_m`` / ``box_2_per_m`` the box check: S in
-    the section's box, the box ×2 and the box ×4, on one mesh of the 2h level's size field (module
+    the section's box, the box ×2 and the box ×4, on one mesh of the coarsest level's size field (module
     docstring; when it could not be solved, the 2h level's S and the extraction's own box checks, None: not
     done); ``discretisation_error_pct`` (the Richardson correction plus the level
     floor) + ``truncation_error_pct`` = :attr:`error_pct`; ``order_spread_pct``: how far apart the
@@ -493,7 +495,9 @@ class SkinFactor:
     ``reasons`` (codes ``SKIN_*``: two levels, identical levels, the order spread above
     :data:`ORDER_SPREAD_MAX_SHARE`, a field region that barely refines, box changes that do not decay, a
     box check that could not be solved),
-    each said in ``warnings``; ``parts`` per conductor."""
+    each said in ``warnings``; ``parts`` per conductor. ``situation_cuts``: 0 for the cut's own factor; else
+    an accuracy target's cell's (:mod:`~coppernicus.engine.si.skin_situations`): from that many cuts solved in
+    its layer situation, with ``situation_error_pct`` more error."""
     factor_per_m: float
     levels_per_m: Tuple[float, ...]
     box_base_per_m: float
@@ -510,10 +514,12 @@ class SkinFactor:
     reasons: Tuple[str, ...]
     parts: Tuple[CurrentPart, ...]
     warnings: Tuple[str, ...]
+    situation_error_pct: float = 0.0
+    situation_cuts: int = 0
 
     @property
     def error_pct(self) -> float:
-        return self.discretisation_error_pct + self.truncation_error_pct
+        return self.discretisation_error_pct + self.truncation_error_pct + self.situation_error_pct
 
     def to_json(self) -> dict:
         d = {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -609,12 +615,12 @@ def _richardson_scalar(values: Sequence[float], *, declared: float):
     return ext, observed, 100.0 * abs(ext - v[-1]) / abs(ext), floor, spread, reasons, warnings
 
 
-def _truncation_pct(s_2h: float, s_box: float, s_box_2: Optional[float]) -> Tuple[float, Optional[str]]:
+def _truncation_pct(s_own: float, s_box: float, s_box_2: Optional[float]) -> Tuple[float, Optional[str]]:
     """The extractor's truncation rules on S's box changes (xsection_accuracy.extract): (truncation %, why
-    it is not reliable: box changes that do not decay, else None). ``s_2h``, ``s_box``, ``s_box_2``: S in the
+    it is not reliable: box changes that do not decay, else None). ``s_own``, ``s_box``, ``s_box_2``: S in the
     section's box, the box ×2 and the box ×4, on one mesh (:func:`_box_check`). Without the box ×4 (only when
     that check could not be solved: the estimate is then not reliable) the dipole tail is assumed."""
-    d1 = 100.0 * abs(s_box - s_2h) / abs(s_2h)
+    d1 = 100.0 * abs(s_box - s_own) / abs(s_own)
     dipole = 1.0 / (1.0 - BOX_FACTOR ** -TRUNCATION_DECAY)
     if s_box_2 is None:
         return d1 * dipole, None
@@ -665,7 +671,7 @@ def skin_factor(section: CrossSection, extraction: Extraction) -> SkinFactor:
     per = [_level_factors(r) for r in levels]
     unsolved = None
     try:
-        boxes = tuple(_total(r) for r in _box_check(section, levels[-2].settings))
+        boxes = tuple(_total(r) for r in _box_check(section, levels[0].settings))
     except (ValueError, RuntimeError) as err:
         unsolved = str(err)
         boxes = (float(np.sum(per[-2][0])), _total(extraction.box_check),
@@ -678,7 +684,7 @@ def skin_factor_of_section(section: CrossSection, settings: Optional[MeshSetting
                            control: Optional[ErrorControl] = None) -> SkinFactor:
     """S of ``section`` from its vacuum field alone, no extraction: the mesh levels of ``control`` (the
     extractor's: ``settings``, resolved, is the finest) and the box check, all without the dielectrics and
-    the coats, which S does not depend on, so on fewer nodes than an extraction's. The second finest level is
+    the coats, which S does not depend on, so on fewer nodes than an extraction's. The coarsest level is
     the box check's solve in the section's own box. The same value and error rules as :func:`skin_factor`; the
     two differ by the re-meshing noise their errors carry. Raises :class:`SkinNotApplicable` for
     zero-thickness copper, else as :func:`~coppernicus.engine.si.xsection.solve_vacuum_nested`."""
@@ -687,14 +693,26 @@ def skin_factor_of_section(section: CrossSection, settings: Optional[MeshSetting
         raise SkinNotApplicable("the section holds zero-thickness copper: no surface charge density")
     control = ErrorControl() if control is None else control
     fine = resolved(section, MeshSettings() if settings is None else settings)
-    base, *larger = _box_check(section, fine.refined(1.0 / LEVEL_RATIO))
+    base, *larger = _box_check(section, fine.refined(LEVEL_RATIO ** -(control.levels - 1)))
     alone = _line_excited(section)
-    levels = [solve_vacuum_nested(alone, (), fine.refined(LEVEL_RATIO ** -k))[0]
-              for k in range(control.levels - 1, 1, -1)]
-    levels += [base, solve_vacuum_nested(alone, (), fine)[0]]
+    levels = [base, *(solve_vacuum_nested(alone, (), fine.refined(LEVEL_RATIO ** -k))[0]
+                      for k in range(control.levels - 2, -1, -1))]
     per = [_level_factors(r) for r in levels]
     return _skin_factor(section, per, (levels[-2].field_edge_mm, levels[-1].field_edge_mm),
-                        (float(np.sum(per[-2][0])), *(_total(r) for r in larger)), None)
+                        (float(np.sum(per[0][0])), *(_total(r) for r in larger)), None)
+
+
+def quick_skin_factor_of_section(section: CrossSection, settings: Optional[MeshSettings] = None,
+                                 control: Optional[ErrorControl] = None) -> Tuple[float, float]:
+    """(S in 1/m, the line's inductance per metre in H/m) of ``section`` on the coarsest mesh level alone: the
+    first of :func:`skin_factor_of_section`'s ``levels_per_m``, with no error estimate. Raises as there."""
+    _check_section(section)
+    if any(isinstance(s, SegmentShape) for c in section.conductors for s in c.shapes):
+        raise SkinNotApplicable("the section holds zero-thickness copper: no surface charge density")
+    control = ErrorControl() if control is None else control
+    fine = resolved(section, MeshSettings() if settings is None else settings)
+    r = solve_vacuum_nested(_line_excited(section), (), fine.refined(LEVEL_RATIO ** -(control.levels - 1)))[0]
+    return _total(r), mu_0 * epsilon_0 / float(r.c0_f_per_m[0, 0])
 
 
 def _skin_factor(section: CrossSection, per: Sequence[tuple], edges: Tuple[Optional[float], Optional[float]],
@@ -714,6 +732,7 @@ def _skin_factor(section: CrossSection, per: Sequence[tuple], edges: Tuple[Optio
                         "convergence, no reliable error estimate")
     s_own, s_box, s_box_2 = boxes
     trunc, weak = _truncation_pct(s_own, s_box, s_box_2)
+    trunc *= s_own / float(ext)                       # % of the box check's mesh's S -> % of the factor
     if unsolved is not None:
         reasons.append(SKIN_BOX_UNSOLVED)
         warnings.append(f"the box check of S could not be solved on one mesh ({unsolved}): whether its box "
@@ -949,7 +968,9 @@ def loss_estimate(section: CrossSection, stackup, *, t_r_s: float, temp_c: float
             f"order {skin.order:.3g} ({skin.order_source}); the order range's ends give S "
             f"{skin.order_spread_pct:.3g} % apart; order observed {observed}, reported only); error "
             f"{skin.error_pct:.3g} % (discretisation {skin.discretisation_error_pct:.3g} %: the Richardson "
-            f"correction plus the largest level change; truncation {skin.truncation_error_pct:.3g} %{tail})")
+            f"correction plus the largest level change; truncation {skin.truncation_error_pct:.3g} %{tail}"
+            + (f"; {skin.situation_error_pct:.3g} % for the cell's cuts, scaled from {skin.situation_cuts} "
+               "solved in its layer situation" if skin.situation_cuts else "") + ")")
         assumptions.append("current split (share of the line's current, R' term): " + "; ".join(
             f"{p.name} {p.current_share:.4g}, {p.r_ohm_per_m:.4g} ohm/m" for p in split))
         if not reliable:
