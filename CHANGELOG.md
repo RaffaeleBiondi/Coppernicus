@@ -60,8 +60,8 @@ results against your own judgement.
   pass a Z0 limit wrongly.** 0.6.1 gave such a stretch the calibration of other stretches of the same width
   and layer, whatever copper was near them: between two pours 0.05 mm away it stated 3.4 % and was 5.5 %
   off, and a line of 40.55 Ω passed a 40.45 Ω maximum. It now takes that calibration only where its own cuts
-  are like theirs, and is solved otherwise (about 12 to 15 % more small solves, 2 % more time at most, cold,
-  on the synthetic boards). If you judged Z0 limits at the target with 0.6.1 on such a line, run it again.
+  are like theirs, and is solved otherwise. A longer stretch solves one or two more of its cuts when they are
+  unlike the others. A cold run takes up to 3 % longer on the synthetic boards. If you judged Z0 limits at the target with 0.6.1 on such a line, run it again.
 - **SI accuracy target: the waveform term counts what the driver sends back.** The term stated for the
   cells counted one passage of the edge: with a 5 Ω driver the waveforms could change by up to 5 times
   as much, and more with a fast clock. `si solve` now computes the change on the channel it has built, with its

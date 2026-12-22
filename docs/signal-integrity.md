@@ -759,25 +759,26 @@ would pass β = 0.125 % of the swing (an eighth of the 1 % waveform budget). The
 delay τ whose pieces' Z0 vary by ln(z_i / Z̄) is ε·τ/t_r, with ε·τ = Σ |ln(z_i / Z̄)| τ_i. A cell
 never splits a piece, so a long uniform piece is one cell however long.
 
-**The cell's value.** A cell of up to 3 pieces solves each piece's middle cut at the quick level
-(4h and 2h) and calibrates each piece's 8h profile by its own quick/8h ratio; a longer cell solves
-the middle cuts of its lowest, median and highest 8h Z0 pieces, and of its lowest and highest 8h delay
-pieces where these are outside the three's by more than 0.1 %, and calibrates the whole profile by
-their mean ratio. The cell's Z0 and delay are its pieces' L and C summed, so the transient sees one
-line per cell. A representative without a reliable estimate (a neighbour with no reference in its
-cut) or that could not be solved is a cell of its own, not judged whatever its length (owner ruling
-2026-12-17: a piece under the 0.1 mm short-stretch length too, so it holds the channel's Z0 verdict at
-not judged; one warning per leg counts these cells and their length), and the rest of its cell is
-split around it and takes representatives of its own. A cell of up to 3 pieces with nothing held at 0 V in
-its cuts can take the calibration of its situation (the same layer, width, window and references): the
-mean ratio of every reliable representative solved there (at least 3), with that situation's ratio
-spread, its largest representative estimate and the 8h noise in its stated error. It takes it only where
-its cuts are like theirs: the 8h Z0 of each of its pieces, and its Z0's change from the 4h to the 8h mesh
-(one more small solve), must both lie within the representatives' own. With fewer than 3 in its situation,
-or a piece unlike them, its pieces are solved, and the cell is split around a piece without a reliable
-estimate as above. A cell calibrated by its situation solves nothing at its own cuts: its cut, its Kb
-and its loss estimate are another place's, that situation's representative nearest in Z0, so a
-neighbour inside its own window is not in its Kb (`cell.calibration` names the place).
+**The cell's value.** A cell of up to 3 pieces solves each piece's middle cut at the quick level (4h and
+2h) and calibrates each piece's 8h profile by its own quick/8h ratio; a longer cell solves the middle
+cuts of its lowest, median and highest 8h Z0 pieces, and of the pieces whose Z0 changes least and most
+from the 4h to the 8h mesh where these are outside the three's by more than 0.1 % (one more small solve
+per piece), and calibrates the whole profile by their mean ratio. The cell's Z0 and delay are its
+pieces' L and C summed, so the transient sees one line per cell. A representative without a reliable
+estimate (a neighbour with no reference in its cut) or that could not be solved is a cell of its own,
+not judged whatever its length (owner ruling 2026-12-17: a piece under the 0.1 mm short-stretch length
+too, so it holds the channel's Z0 verdict at not judged; one warning per leg counts these cells and
+their length), and the rest of its cell is split around it and takes representatives of its own. A cell
+of up to 3 pieces with nothing held at 0 V in its cuts can take the calibration of its situation (the
+same layer, width, window and references): the mean ratio of every reliable representative solved there
+(at least 3), with that situation's ratio spread, its largest representative estimate and the 8h noise
+in its stated error. It takes it only where its cuts are like theirs: the 8h Z0 of each of its pieces,
+and its Z0's change from the 4h to the 8h mesh (one more small solve), must both lie within the
+representatives' own. With fewer than 3 in its situation, or a piece unlike them, its pieces are solved,
+and the cell is split around a piece without a reliable estimate as above. A cell calibrated by its
+situation solves nothing at its own cuts: its cut, its Kb and its loss estimate are another place's,
+that situation's representative nearest in Z0, so a neighbour inside its own window is not in its Kb
+(`cell.calibration` names the place).
 
 In 0.6.1 any cell of the situation took the calibration. The 8h mesh's error depends on the copper close to
 the line (about 6 % beside gaps of 0.05 mm, 2 % on a line with nothing beside it), so a short stretch with
@@ -853,9 +854,9 @@ at t_r = 0.3, 1 and 3 ns, compared with the full level's sections over each cell
 boards of the quick level, 5 whose window grows at the other levels, 6 with a section whose window grows for
 copper at one end only, 9 with short cells between long ones, and 18 with copper 0.05 to 0.5 mm beside a
 short cell, on one or both sides, ground and signal, on three widths, on a stripline and without a plane. Of
-1015 cells, measured at most 3.3 %, stated over measured was 5.5 (median) and 1.2 (smallest); 835 were
+1015 cells, measured at most 3.3 %, stated over measured was 5.6 (median) and 1.2 (smallest); 828 were
 within 5 %, the others above it by the sum of their parts. 86 cells had grown their window, and every cell
-had the full level's window. 23 cells were calibrated by their situation, all with stated over measured of
+had the full level's window. 27 cells were calibrated by their situation, all with stated over measured of
 at least 10. That rule was checked on more cases than these boards give: 1907 cuts in 26 situations, each
 against random sets of representatives of its situation. No stated error fell below the measured one
 (smallest ratio 1.19). The two tests of the rule are both needed: with either one alone some did. The stated

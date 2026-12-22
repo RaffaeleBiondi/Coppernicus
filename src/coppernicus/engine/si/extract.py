@@ -126,7 +126,7 @@ split there. Where copper beyond the starting window may change the line's Z (a 
 layer's default, or a cut whose reference reaches no side wall), the section takes the quick level's walk
 instead, which sees where that copper starts and ends. A cell's value is its pieces' L and C
 summed, calibrated by quick solves of its representatives (every piece up to ``CELL_REPS``; else the
-lowest, median and highest by profile Z, and the lowest and highest by profile delay where these are others);
+lowest, median and highest by profile Z, and the lowest and highest 4h / 8h ratio where these are others);
 a short cell takes the calibration of its situation instead, but only where its cuts are like the
 situation's own (``SITUATION_LEVEL``);
 with a stated error (``CellInfo``): their quick estimate + the ratios' spread + the 8h noise + the pieces'
@@ -405,11 +405,15 @@ TARGET_D_REL_THRESHOLD_PCT = 0.1
 TARGET_VARIATION_LIMIT_PCT = 1.0
 #: The representatives of a cell: its lowest, median and highest piece by profile Z (a cell of at most this
 #: many pieces has every piece's middle cut solved instead), each on the quick level; and its pieces of
-#: lowest and highest 8h delay where these are outside the three's by more than :data:`REP_DELAY_PCT`.
+#: lowest and highest 4h / 8h ratio of Z0 where these are outside the three's by more than
+#: :data:`REP_RATIO_PCT` (one 4h solve per piece, a fifth of a quick one).
 CELL_REPS = 3
 #: See :data:`CELL_REPS`: pieces of one Z0 can have copper of different shapes near them (a narrow track
-#: close by, a pour further away), on which the 8h mesh errs differently; their delays then differ too.
-REP_DELAY_PCT = 0.1
+#: close by, a pour further away), on which the 8h mesh errs differently; the 4h mesh shows it. On 650 000
+#: cells of 4 to 10 pieces drawn at random from the cuts of :data:`SITUATION_LEVEL`, the three by Z0 alone
+#: stated down to 0.57 of the measured error, the extremes of the 8h delay added down to 0.84, those of this
+#: ratio never less than it (smallest 1.36).
+REP_RATIO_PCT = 0.1
 #: A short cell takes its situation's calibration (the mean quick / 8h ratio of at least CELL_REPS
 #: representatives on its layer, width, window and references) only when each of its pieces is like them: its
 #: 8h Z0 within theirs, and its 4h / 8h ratio of Z0 (one 4h solve, a fifth of a quick one) within theirs too.
@@ -3875,17 +3879,28 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
     # W: each section's window (spec A9 at every cut of its pieces: no path walk), decided for the whole
     # section as at the full level: copper near one of its ends grows all its cells. A cell whose pieces'
     # sections settle at different windows is split there; the grown cells' pieces are re-cut, re-profiled
+    four: Dict[str, Optional[Tuple[float, float, float]]] = {}      # the 4h solves of the cells' pieces
+
+    def ratio_4h(i: int) -> Optional[float]:
+        """Piece ``i``'s 4h / 8h ratio of Z0 at its middle cut (None: one of the two is missing)."""
+        key = flat[i][1].cut.key
+        a, b = four.get(key), coarse.get(key)
+        return None if a is None or b is None else a[0] / b[0]
+
     def reps_of(members: List[int]) -> List[int]:
         if len(members) <= CELL_REPS or any(values[i] is None for i in members):
             return list(members)
         srt = sorted(members, key=lambda i: (values[i][0], i))                 # type: ignore[index]
         out = list(dict.fromkeys([srt[0], srt[len(srt) // 2], srt[-1]]))
-        by_d = sorted(members, key=lambda i: (values[i][1], i))                # type: ignore[index]
-        own = [values[i][1] for i in out]                                      # type: ignore[index]
-        if values[by_d[0]][1] < min(own) * (1.0 - REP_DELAY_PCT / 100.0):      # type: ignore[index]
-            out.append(by_d[0])
-        if values[by_d[-1]][1] > max(own) * (1.0 + REP_DELAY_PCT / 100.0):     # type: ignore[index]
-            out.append(by_d[-1])
+        ratio = {i: r for i in members for r in [ratio_4h(i)] if r is not None}
+        if len(ratio) < len(members):            # before the 4h solves, or one failed: that piece is solved
+            return list(dict.fromkeys(out + [i for i in members if flat[i][1].cut.key in four
+                                             and i not in ratio]))
+        own, by_r = [ratio[i] for i in out], sorted(members, key=lambda i: (ratio[i], i))
+        if ratio[by_r[0]] < min(own) * (1.0 - REP_RATIO_PCT / 100.0):
+            out.append(by_r[0])
+        if ratio[by_r[-1]] > max(own) * (1.0 + REP_RATIO_PCT / 100.0):
+            out.append(by_r[-1])
         return out
     probe_rounds = [0]
 
@@ -4118,6 +4133,12 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
         counts["cells_split_unprofiled"] = len(cut_cells) - len(cells)
         cells, cst = cut_cells, n_cst
     t_grow = time.perf_counter()
+    def solve_4h(pieces: List[int], stage: str) -> None:
+        todo = [flat[i][1].cut for i in pieces if flat[i][1].cut.key not in four]
+        if todo:
+            four.update(coarse_lines(todo, settings, cache, runner, counts, notes, stage, SITUATION_LEVEL))
+    solve_4h([i for m in cells if len(m) > CELL_REPS and all(values[i] is not None for i in m) for i in m],
+             "accuracy target, 4h solves of long cells")
     reps = [reps_of(m) for m in cells]
 
     def situation(c: int) -> tuple:
@@ -4208,15 +4229,13 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
                                               for i in cells[c])
         (like if near else alone).append(c)
     counts["cells_unlike_situation"] = sum(len(pool.get(situation(c), [])) >= CELL_REPS for c in alone)
-    four = coarse_lines([flat[i][1].cut for c in like for i in cells[c]], settings, cache, runner, counts,
-                        notes, "accuracy target, 4h solves of short cells", SITUATION_LEVEL) if like else {}
+    solve_4h([i for c in like for i in cells[c]], "accuracy target, 4h solves of short cells")
     for c in like:
         rows = pool[situation(c)]
         known = [batch.get(flat[r[3]][1].cut).z_4h_ohm / mid_8h(r[3]) for r in rows       # type: ignore
                  if batch.get(flat[r[3]][1].cut).z_4h_ohm is not None]                    # type: ignore
-        own = [four[flat[i][1].cut.key] for i in cells[c]]
-        if len(known) < CELL_REPS or any(x is None or not within(x[0] / mid_8h(i), known)
-                                         for i, x in zip(cells[c], own)):
+        own = [ratio_4h(i) for i in cells[c]]
+        if len(known) < CELL_REPS or any(x is None or not within(x, known) for x in own):
             counts["cells_unlike_situation"] += 1
             alone.append(c)
             continue
@@ -4387,7 +4406,7 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
                 reps=tuple((flat[i][1].start_mm, flat[i][1].end_mm) for i in rep_ix), extremes=extremes,
                 calibration=("each piece by its own quick solve" if small else
                              "the quick solves of its lowest, median and highest pieces (by Z0, "
-                             "and by delay where these are others)"))
+                             "and by 4h / 8h ratio where these are others)"))
             base_e = exts[med]
             kbs: Dict[str, float] = {}
             for i in rep_ix:
