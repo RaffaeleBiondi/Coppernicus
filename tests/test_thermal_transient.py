@@ -513,6 +513,15 @@ def test_the_estimate_counts_what_will_run(chain):
     assert thermal_transient_estimate(chain, chain_project(), request(check_until_s=0)).factorizations == 1
 
 
+def test_the_estimate_follows_the_factorizations_order(chain, monkeypatch):
+    """The board temperature's fit is for KiPI's order; the symmetric one takes less."""
+    fit = 2 * thermal_transient.thermal.thermal_ram_estimate(1224, 2, None).bytes
+    for on, share in ((True, 0.75), (False, 1.0)):
+        monkeypatch.setattr(thermal_transient.superlu_order, "active", lambda part, on=on: on)
+        e = thermal_transient_estimate(chain, chain_project(), request())
+        assert e.factor_bytes == pytest.approx(share * fit) and ("symmetric order" in e.text) == on
+
+
 def test_over_the_machines_memory_nothing_is_solved_unless_confirmed(chain, monkeypatch):
     monkeypatch.setattr(thermal_transient, "total_memory_bytes", lambda: 1_000_000)
     calls = []
