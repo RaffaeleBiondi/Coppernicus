@@ -5,7 +5,7 @@ line, the MCP server or the GitHub Action. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Coppernicus is pre-alpha: check its
 results against your own judgement.
 
-## 0.6.2 (unreleased)
+## 0.6.2 (2026-12-22)
 
 ### Added
 
