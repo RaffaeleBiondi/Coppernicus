@@ -570,7 +570,7 @@ re-judges without a solve.
 | Board temperature | When |
 |---|---|
 | `fail` | a row exceeds a limit, settled or not; when not settled the text says "not settled: last change X °C" |
-| `not_judged` | no row exceeds, and: the solve did not settle ("last change X °C over a Y °C rise: run more iterations"), ran one iteration ("one iteration: settling not checked"), a row's group did not converge, or there is no solved copper. One entry per limit set: `{item: "board temperature", net: "", limit: "max_temp_c" / "max_rise_c", reason}` |
+| `not_judged` | no row exceeds, and: the solve did not settle ("last change X °C over a Y °C rise: run more iterations"), ran one iteration ("one iteration: settling not checked"), a group did not converge, the outer (ground-sense) iteration did not ("the power-tree iteration did not converge"), a load is not reached (`TreeResult.not_reached`: "no copper path reaches U9 (3 A): that heat is missing, so the temperature is too low"), or there is no solved copper. The rows within the limits then have `exceeds_limit: null`. One entry per limit set: `{item: "board temperature", net: "", limit: "max_temp_c" / "max_rise_c", reason}` |
 | `not_judged` | limits set but the tree was solved without the temperature: "board temperature not solved (thermal disabled in the project)" |
 | `not_judged` | no limit set (no entry: nothing is judged) |
 | `pass` | every row judged and within the limits |

@@ -123,8 +123,12 @@ Only your `max_temp_c` and `max_rise_c` judge, and only the hottest solved coppe
 
 - A layer over a limit **fails**, settled or not.
 - Otherwise the temperature is **not judged** when the solve did not settle, ran one iteration
-  (settling not checked), a group did not converge, or there is no solved copper; and when the
-  project sets limits but the tree was solved without the temperature.
+  (settling not checked), the power tree did not converge, or there is no solved copper; and when
+  the project sets limits but the tree was solved without the temperature.
+- The same when **no copper path reaches a load**, on its supply or its ground pins: its heat is
+  missing, so the temperature is too low to pass a limit. The reason names the load and its
+  current. (Rail by rail, a load its supply does not reach stops the rail with an error, exit 2.)
+- When it is not judged, no layer under the limit reads "pass" either.
 - Rail by rail (`coppernicus solve` without `--tree`, the app's F5), the temperature is not
   solved: its limits are listed as **not judged** (exit 3), never passed.
 - With no limit, nothing is judged.

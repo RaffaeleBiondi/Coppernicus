@@ -942,7 +942,7 @@ Errors specific to SI, each with its hint:
 | `si_value_changed` | A confirmed series part's KiCad Value changed since it was confirmed (`from_value`). |
 | `si_channel_invalid` | A pin, part, net or layer the channel cannot have. |
 | `si_channel_blocked` | The channel's copper or paths are ambiguous or broken (the proposal's issues); in `si_solve`, `si_sweep` and `si_export_spice` also any part, reference net, driver or receiver not confirmed, each named. |
-| `si_ibis_not_in_library` | The model file the project names is not in the library (or only with another sha256): import it. |
+| `si_ibis_not_in_library` | The model file the project names is not in the library (or only with another sha256): import it. `si_extract` at an accuracy target stops with it before any solve: the hint names the import command and the quick level. |
 | `si_ibis_invalid` | A model, package or file that cannot be used as named. |
 | `ibis_invalid`, `ibis_library`, `file_not_found` | `si_ibis_import` / `si_ibis_inspect`: a file that does not parse or is over the reader's limit, a library folder that cannot be used, a missing file. |
 

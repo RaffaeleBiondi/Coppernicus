@@ -60,7 +60,8 @@ server will. ``si propose`` exits with 0 (its document says when the channel is 
 ambiguous), 2 on an error. ``si extract`` judges each section's Z0, with its estimated extraction
 error, against the channel's ``limits: {z0_min_ohm, z0_max_ohm}``: 0 every judged section inside
 them (or no Z0 limit set: nothing judged), 1 a section's band outside them, 3 a section with a
-limit not judged (across a limit, no reference, no reliable estimate...), 2 on an error, a blocked
+limit not judged (across a limit, no reference, no reliable estimate...) or, at the accuracy target,
+a driver whose IBIS file is not in the IBIS library (nothing is extracted), 2 on an error, a blocked
 channel included (an unconfirmed reference net or series value, a series value whose board Value
 changed since it was confirmed, an engine error while it was solved: that channel is not extracted,
 the others are; with ``--json`` the full document is printed, each blocked channel's entry carrying
@@ -976,7 +977,11 @@ def _cmd_si_extract(args) -> int:
                                  progress=progress, said=said, quick=args.quick, super_quick=args.super_quick,
                                  target_pct=args.target)
     except ServiceError as e:
-        return _fail(args, e.code, e.message, e.hint)
+        code = _fail(args, e.code, e.message, e.hint)
+        if e.code != "si_ibis_not_in_library":
+            return code
+        print(f"  hint: {e.hint}", file=sys.stderr)       # the ways out
+        return EXIT_NOT_JUDGED                            # as si solve (3.3)
     if args.json:
         _print_json(doc)
     else:

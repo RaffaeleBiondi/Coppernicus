@@ -283,6 +283,15 @@ def test_a_load_no_copper_reaches_is_named(island):
     assert bool([w for w in r.warnings if "their heat is missing" in w]) is island
 
 
+def test_a_regulator_kipi_makes_a_load_is_not_a_lost_one(chain):
+    """With +1V8 excluded, KiPI adds its regulator's input as a load the project does not list."""
+    project = chain_project(max_temp_c=5000.0)
+    project.engine_options = {"excluded_nets": ["+1V8"]}
+    assert solve_thermal_transient(chain, project, request(dt=10)).states["on"].not_reached == []
+    tree = solve_project_tree(chain, project, thermal=True)
+    assert "U2 (input)" in [ld.name for ld in tree.loads] and tree.not_reached == []
+
+
 def test_a_state_replaces_the_loads_of_the_rails_it_names(chain):
     r = solve_thermal_transient(chain, chain_project(), request(
         [(0, 5, "on"), (5, 10, "u4 off")], states={

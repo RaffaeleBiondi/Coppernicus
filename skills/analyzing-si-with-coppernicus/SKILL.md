@@ -102,7 +102,9 @@ entry), 2 an error; precedence 2, 1, 3, 0. See [Signal integrity](../../docs/sig
   unmodelled-loss warning is always given at the target (no skin effect in a cell's loss yet): say so,
   it is not a finding about the line. `target_pct: 0` runs the full level (the reference) on a project
   that sets `si.options.target_pct`. A channel with no edge time (no IBIS ramp, simple driver edge or stimulus rise) runs the quick level
-  and says so (`target.fallback`): never invent an edge to avoid it.
+  and says so (`target.fallback`): never invent an edge to avoid it. When the driver's model file is not in the
+  library, `si_extract` at the target stops instead (`si_ibis_not_in_library`): ask the user for the file, or
+  whether the quick level will do.
 
 | Rationalization | Reality |
 |---|---|

@@ -6,9 +6,10 @@ What is judged (coordinator's rulings): the hottest **solved** copper of each la
 ``layer_temps`` rows), against ``max_temp_c`` and ``max_rise_c`` (over the ambient), only
 the user's. A row over a limit fails even when the solve has not settled: the fail stands on
 the last iteration's temperatures, and says that they had not settled. Otherwise the
-limits are not judged when the solve did not settle, ran one iteration, or a group the rows
-come from did not converge. The grid peak is shown, never judged. Limits set while the tree
-was solved without the temperature are listed as not judged.
+limits are not judged when the solve did not settle, ran one iteration, the power tree did not
+converge, or a load is not reached (its heat is missing, so the temperature is too low). The grid
+peak is shown, never judged. Limits set while the tree was solved without the temperature are
+listed as not judged.
 """
 
 from __future__ import annotations
@@ -59,7 +60,7 @@ def temp_passed(t_c: float, ambient_c: float, limits: Optional[Mapping[str, floa
 class ThermalVerdict:
     """``fail`` when a layer's hottest solved copper exceeds a limit; ``pass`` when every
     row is judged and within; ``not_judged`` otherwise (no limit, not solved, not settled,
-    one iteration, a group that did not converge, nothing to judge)."""
+    one iteration, a power tree that did not converge, a load not reached, nothing to judge)."""
     verdict: str
     failed: int
     limits: Dict[str, float]
@@ -99,15 +100,43 @@ def _not_settled(temp) -> str:
     return ""
 
 
-def judge(temp, limits, groups: Optional[Mapping[str, Any]] = None) -> ThermalVerdict:
+def _doubts(temp, groups: Mapping[str, Any], converged: bool, not_reached: Sequence[str]) -> List[str]:
+    """Why a temperature within its limit is not a pass; none when it is one."""
+    reasons = []
+    if not temp.copper:
+        reasons.append("no solved copper to judge")
+    if temp.settled is False:
+        last = temp.history[-1]
+        reasons.append(f"last change {last['dt_max_c']:.3g} °C over a "
+                       f"{last['t_max_c'] - temp.ambient_c:.3g} °C rise: run more iterations")
+    elif temp.settled is None:
+        reasons.append("one iteration: settling not checked")
+    stuck = sorted(key for key, g in groups.items() if not g.converged)
+    if stuck:
+        reasons.append(f"group {', '.join(stuck)} did not converge")
+    if not converged:
+        reasons.append("the power-tree iteration did not converge")
+    if not_reached:
+        reasons.append(f"no copper path reaches {', '.join(not_reached)}: that heat is missing, so the "
+                       "temperature is too low")
+    return reasons
+
+
+def judge(temp, limits, groups: Optional[Mapping[str, Any]] = None, converged: bool = True,
+          not_reached: Sequence[str] = ()) -> ThermalVerdict:
     """Judge a :class:`~coppernicus.results.BoardTemperature` against ``limits`` (thermal
-    options or ``{max_temp_c, max_rise_c}``): sets each layer row's ``passed`` and returns
-    the verdict. ``groups`` (``TreeResult.groups``) tells which rows come from a group that
-    did not converge."""
+    options or ``{max_temp_c, max_rise_c}``): sets each layer row's ``passed`` (False over a
+    limit; True within it, None when that cannot be told) and returns the verdict. The power
+    tree the heat came from: ``groups``, ``converged`` and ``not_reached``, as in
+    :class:`~coppernicus.results.TreeResult`."""
     from coppernicus.problems import FAIL, INFO
     limits = thermal_limits(limits) or {}
     for row in temp.copper:
         row.passed = temp_passed(row.t_max_c, temp.ambient_c, limits)
+    reasons = _doubts(temp, groups or {}, converged, not_reached)
+    for row in temp.copper:
+        if reasons and row.passed:                          # within, but not told: over a limit stays False
+            row.passed = None
     unsettled = _not_settled(temp)
     problems = []
     for row in temp.copper:
@@ -133,19 +162,6 @@ def judge(temp, limits, groups: Optional[Mapping[str, Any]] = None) -> ThermalVe
         named = [_over(r, temp.ambient_c, limits) for r in failed] + ([unsettled] if unsettled else [])
         return ThermalVerdict("fail", len(failed), dict(limits), [],
                               note + (f"; {unsettled}." if unsettled else "."), problems, named)
-    reasons = []
-    if not temp.copper:
-        reasons.append("no solved copper to judge")
-    if temp.settled is False:
-        last = temp.history[-1]
-        reasons.append(f"last change {last['dt_max_c']:.3g} °C over a "
-                       f"{last['t_max_c'] - temp.ambient_c:.3g} °C rise: run more iterations")
-    elif temp.settled is None:
-        reasons.append("one iteration: settling not checked")
-    stuck = sorted({r.group for r in temp.copper if groups is not None and r.group in groups
-                    and not groups[r.group].converged})
-    if stuck:
-        reasons.append(f"group {', '.join(stuck)} did not converge")
     peak = ""
     if temp_passed(temp.peak_c, temp.ambient_c, limits) is False:
         near = _pad_text(temp.peak_pad_ref, temp.peak_pad_number, temp.peak_pad_distance_mm)
@@ -168,7 +184,7 @@ def thermal_verdict(tree) -> ThermalVerdict:
     limits = getattr(tree, "thermal_limits", None) or {}
     temp = getattr(tree, "thermal", None)
     if temp is not None:
-        return judge(temp, limits, tree.groups)
+        return judge(temp, limits, tree.groups, tree.converged, tree.not_reached)
     if not limits:
         return ThermalVerdict("not_judged", 0, {}, [], "")
     return ThermalVerdict("not_judged", 0, dict(limits),
