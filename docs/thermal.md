@@ -75,7 +75,9 @@ from the parts' data, in % of the loss: it goes to the pads of the part the outp
 at, and the rest stays on the IC. The keys are regulator names as the power tree shows them
 (a part with KiCad fields is named after itself). Nothing is assumed when you enter no share:
 all of the loss stays on the IC. A name that is not a regulator, or a regulator whose output
-is on its own part, is refused. The assumptions say where each regulator's loss went. The board loses heat by convection from both faces, h = 10 +
+is on its own part, is refused. The assumptions say where each regulator's loss went. Some of the pads can be on nets
+that are not solved, so a limit does not pass while any of the board is over it
+([Verdicts](#verdicts)). The board loses heat by convection from both faces, h = 10 +
 3.8·v W/m²K (KiPI's; natural convection and radiation at 0 m/s).
 
 ### What a part dissipates by itself
@@ -136,14 +138,14 @@ Board temperature (electro-thermal: 3 iterations, settled; ambient 25 °C, airfl
 ```
 
 - **The grid peak** is the hottest cell anywhere, on any layer: shown, never judged. It can sit
-  on laminate, or on copper of a net that is not solved. With `dissipation_w`, a limit it exceeds does
-  not pass either.
+  on laminate, or on copper of a net that is not solved. With heat on all of a part's pads (`dissipation_w`, or a
+  regulator's loss with `part_pads`), a limit it exceeds does not pass either.
 - **Each layer's hottest copper** is read on the solved copper: these rows are what the limits
   judge, with the nearest pad to say where.
 - **History**: the hottest temperature after each iteration. *Settled* means the last iteration
-  changed no cell by more than 5 % of the peak rise (KiPI's rule). With `dissipation_w`, of the peak rise
-  the board has without those watts: they do not change from one iteration to the next, and would
-  hide copper that still does.
+  changed no cell by more than 5 % of the peak rise (KiPI's rule). With heat on all of a part's pads,
+  of the peak rise the board has without that heat: it hardly changes from one iteration to the next,
+  and would hide copper that still does.
 - **Load drops**: each load's drop with the copper at the ambient (iteration 1) and hot. Here the
   heat adds about 6 % to every drop.
 
@@ -158,8 +160,9 @@ Only your `max_temp_c` and `max_rise_c` judge, and only the hottest solved coppe
 - The same when **no copper path reaches a load**, on its supply or its ground pins: its heat is
   missing, so the temperature is too low to pass a limit. The reason names the load and its
   current. (Rail by rail, a load its supply does not reach stops the rail with an error, exit 2.)
-- The same when a part has its own watts (`dissipation_w`) and **any cell of the board is over the
-  limit**, while the solved copper is within it. The reason names the temperature, the place and the
+- The same when heat goes to all of a part's pads (its own watts, `dissipation_w`, or a regulator's loss
+  with `regulator_heat: part_pads`) and **any cell of the board is over the limit**, while the solved
+  copper is within it: some of those pads can be on nets that are not solved. The reason names the temperature, the place and the
   nearest pad. To judge that place, add its net to the project, or use the limits of the
   [temperature over time](#temperature-over-time), which judge the whole board (`max_board_c`) and the
   board under a part (`max_part_c`).

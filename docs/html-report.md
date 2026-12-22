@@ -141,7 +141,7 @@ never judged.
 When the tree is solved with the [board temperature](thermal.md) (`--thermal`, or a project that
 enables it), the page adds a **Board temperature** section: the verdict against your
 `max_temp_c` / `max_rise_c`, the grid peak with its nearest pad (shown, never judged; with
-`dissipation_w` a limit it exceeds does not pass), the
+`dissipation_w` or `regulator_heat: part_pads` a limit it exceeds does not pass), the
 hottest solved copper of each layer with its rise and nearest pad, each load's drop at the
 ambient and electro-thermal, the watts you entered per part (`dissipation_w`), the assumptions, and each
 copper layer's temperature map, all on

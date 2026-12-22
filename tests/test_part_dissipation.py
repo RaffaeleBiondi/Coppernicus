@@ -486,7 +486,7 @@ def test_a_parts_heat_does_not_hide_copper_that_still_moves(tmp_path, iterations
     rise = tree.thermal.settle_rise_c
     assert rise < 140 < tree.thermal.peak_rise_c and thermal_summary(tree)["settle_rise_c"] == rise
     [line] = [a for a in tree.thermal.assumptions if a.startswith("Electro-thermal")]
-    assert "without the parts' own dissipation" in line
+    assert "without the heat of dissipation_w" in line
 
 
 def test_a_rail_without_heat_of_its_own_settles(tmp_path):

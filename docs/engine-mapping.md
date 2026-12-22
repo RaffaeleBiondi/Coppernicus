@@ -563,9 +563,10 @@ moved to the regulator's GND pad, copper of no solved net.
 - `BoardTemperature`: the maps, the rows, the grid peak (any layer; shown, never judged) with
   its nearest pad, `ambient_c`, `airflow_m_s`, `h_w_m2k` (KiPI's `h_w_mm2_k()·1e6`), the cell
   size and count, `iterations`, `settled` (KiPI's rule, cosim.py:308: the last iteration
-  changed no cell by more than 5 % of the peak rise; `None` after one iteration; with
-  `dissipation_w`, 5 % of `settle_rise_c`, the peak rise of the last iteration's heat without the
-  entered watts, from one more solve of the same model, or a change within 1e-9 of the peak rise, the
+  changed no cell by more than 5 % of the peak rise; `None` after one iteration; with heat
+  on all of a part's pads (`temperature.pad_heat`: a `dissipation_w` above 0, or `regulator_heat:
+  part_pads` with a loss above 0), 5 % of `settle_rise_c`, the peak rise of the last iteration's heat
+  without it, from one more solve of the same model, or a change within 1e-9 of the peak rise, the
   solve's round-off), `history`
   (`iteration`, `heat_w`, `t_max_c`, `dt_max_c`), `heat_w` and `heat_by_kind_w`, the load
   drops at the ambient and electro-thermal, `regulator_heat`, `load_heat`, assumptions and
@@ -582,15 +583,15 @@ re-judges without a solve.
 | Board temperature | When |
 |---|---|
 | `fail` | a row exceeds a limit, settled or not; when not settled the text says "not settled: last change X °C" |
-| `not_judged` | no row exceeds, and: the solve did not settle ("last change X °C over a Y °C rise: run more iterations"), ran one iteration ("one iteration: settling not checked"), a group did not converge, the outer (ground-sense) iteration did not ("the power-tree iteration did not converge"), a load is not reached (`TreeResult.not_reached`: "no copper path reaches U9 (3 A): that heat is missing, so the temperature is too low"), there is no solved copper, or, with a `dissipation_w` above 0, the grid peak exceeds the limit ("the board reaches X °C … nearest pad U7.1 …"; only the limits it exceeds are listed). The rows within the limits then have `exceeds_limit: null`. One entry per limit not judged: `{item: "board temperature", net: "", limit: "max_temp_c" / "max_rise_c", reason}` |
+| `not_judged` | no row exceeds, and: the solve did not settle ("last change X °C over a Y °C rise: run more iterations"), ran one iteration ("one iteration: settling not checked"), a group did not converge, the outer (ground-sense) iteration did not ("the power-tree iteration did not converge"), a load is not reached (`TreeResult.not_reached`: "no copper path reaches U9 (3 A): that heat is missing, so the temperature is too low"), there is no solved copper, or, with heat on all of a part's pads (`temperature.pad_heat`), the grid peak exceeds the limit ("the board reaches X °C … nearest pad U7.1 …"; only the limits it exceeds are listed). The rows within the limits then have `exceeds_limit: null`. One entry per limit not judged: `{item: "board temperature", net: "", limit: "max_temp_c" / "max_rise_c", reason}` |
 | `not_judged` | limits set but the tree was solved without the temperature: "board temperature not solved (thermal disabled in the project)" |
 | `not_judged` | no limit set (no entry: nothing is judged) |
 | `pass` | every row judged and within the limits |
 
 When no row exceeds a limit but the grid peak does (for instance on copper of a net that is
-not solved), the verdict note names the peak, its nearest pad, and says it is not judged. Without
-entered watts the verdict can then be a pass: the heat is almost all on solved copper. With them it
-cannot, because a part can heat copper that nothing judges.
+not solved), the verdict note names the peak, its nearest pad, and says it is not judged. The
+verdict can then be a pass: the heat is almost all on solved copper. With heat on all of a part's pads
+(`dissipation_w`, `part_pads`) it cannot, because that can heat copper that nothing judges.
 
 The overall power-tree verdict (`power_tree.tree_verdicts`) takes the board temperature as one
 more group: fail wins, then a not-judged item from a limit set, then pass. `tree_summary`
@@ -603,7 +604,7 @@ could not judge.
 | Group | Keys |
 |---|---|
 | Verdict | `verdict`, `verdict_note`, `not_judged`, `limits`, `failed`, `problems` (one per layer row: `severity`, `kind: "temperature"`, `title`, `layer`, `x_mm`, `y_mm`, `t_max_c`, `rise_c`, `group`, `nearest_pad`) |
-| Solve | `ambient_c`, `airflow_m_s`, `h_w_m2k`, `grid_mm`, `grid_nx`, `grid_ny`, `grid_cells`, `iterations`, `settled`, `settle_rise_c` (only with `dissipation_w` above 0 and two iterations or more), `history`, `load_heat`, `regulator_heat` |
+| Solve | `ambient_c`, `airflow_m_s`, `h_w_m2k`, `grid_mm`, `grid_nx`, `grid_ny`, `grid_cells`, `iterations`, `settled`, `settle_rise_c` (only with heat on all of a part's pads and two iterations or more), `history`, `load_heat`, `regulator_heat` |
 | Heat and peak | `heat_w`, `heat_by_kind_w`, `dissipation_w` (part → W; only when entered), `peak_c`, `peak_rise_c`, `peak_x_mm`, `peak_y_mm`, `peak_layer`, `peak_nearest_pad` |
 | Rows | `layers: [{layer, t_max_c, rise_c, x_mm, y_mm, group, exceeds_limit, nearest_pad}]`; `loads: [{name, group, drop_ambient_mv, drop_mv, change_pct}]` |
 | Notes | `assumptions`, `warnings` |
