@@ -593,11 +593,10 @@ def test_jobs_of_one_class_heavier_than_its_weight_do_not_run_together(monkeypat
     memory (0.6.1: two cuts of one class together passed the memory they were admitted under)."""
     import concurrent.futures as cf
 
-    import kipi.core.memory as km
     pool = _StandInPool(3 * GIB)
     monkeypatch.setattr(cf, "wait", pool.wait)
     monkeypatch.setattr(X, "_job_bytes", lambda fn, job: job[1])
-    monkeypatch.setattr(km, "free_memory", lambda: 8 * GIB + X.ADMISSION_MARGIN_BYTES)
+    monkeypatch.setattr(X, "memory_budget", lambda: _budget(8 * GIB))
     runner = X._Runner(4)
     runner._pool = pool
     sizes = [5.2, 3.0, 3.1, 5.1, 3.2]                   # one octave (GiB): one class
@@ -627,6 +626,14 @@ def test_a_pool_worker_starts_without_macos_large_block_cache(monkeypatch):
 
 
 GIB = 2 ** 30
+
+
+def _budget(solves):
+    """A memory budget with ``solves`` bytes for the solves."""
+    from coppernicus.engine.si.memory_budget import MAIN_PROCESS_BYTES, MemoryBudget
+    return MemoryBudget(solves + MAIN_PROCESS_BYTES, 64 * GIB, solves + MAIN_PROCESS_BYTES, "available")
+
+
 _BASE = 200 * 2 ** 20                       # a stand-in worker's own memory (bytes)
 
 
@@ -689,7 +696,6 @@ def test_a_heavy_job_no_longer_makes_every_later_class_run_alone(monkeypatch):
     own marks)."""
     import concurrent.futures as cf
 
-    import kipi.core.memory as km
 
     def run(stale_rule=True):
         pools = []
@@ -704,7 +710,7 @@ def test_a_heavy_job_no_longer_makes_every_later_class_run_alone(monkeypatch):
         monkeypatch.setattr(X, "_ADMITTED", X._ADMITTED + (_sized_job,))
         monkeypatch.setattr(X, "_job_bytes", _by_window)
         monkeypatch.setattr(X, "_peak_rss_bytes", lambda: _WorkerPool.current.mark)
-        monkeypatch.setattr(km, "free_memory", lambda: budget + X.ADMISSION_MARGIN_BYTES)
+        monkeypatch.setattr(X, "memory_budget", lambda: _budget(budget))
         if not stale_rule:                                  # the rule before the ruling: never fresh workers
             monkeypatch.setattr(runner, "_stale", lambda lightest: False)
         heavy = runner.map(_sized_job, [(_Win(4.0), 6 * GIB)] * 2)[0]

@@ -1,5 +1,6 @@
 """Set-up shared by every test."""
 
+import functools
 import importlib.util
 import os
 from pathlib import Path
@@ -51,6 +52,21 @@ def pytest_ignore_collect(collection_path, config):
         k, n = cs.parse(value)
         _SHARD_FILES = frozenset(cs.shards(cs.test_files(TESTS.parent), n)[k - 1])
     return True if name not in _SHARD_FILES else None
+
+
+@pytest.fixture(scope="session")
+def _first_memory_reading():
+    from coppernicus.engine.si import memory_budget
+    return functools.lru_cache(maxsize=1)(memory_budget.available_memory)
+
+
+@pytest.fixture(autouse=True)
+def one_memory_reading(monkeypatch, _first_memory_reading):
+    """The available memory is read once per session: an SI extraction's estimate says it, and it changes
+    from one reading to the next, so two documents of the same run would differ in it.
+    tests/test_si_memory_budget.py, which tests the reading, overrides this fixture."""
+    from coppernicus.engine.si import memory_budget
+    monkeypatch.setattr(memory_budget, "available_memory", _first_memory_reading)
 
 
 @pytest.fixture(scope="session")

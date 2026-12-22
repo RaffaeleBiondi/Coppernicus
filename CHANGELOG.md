@@ -36,12 +36,15 @@ results against your own judgement.
   among dense copper), and the estimate shown before it does not count this; a warm one does not
   ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
 - **Signal integrity: the extraction chooses its processes from the memory.** Without `--workers`,
-  the count is lowered to the number of solves of the channel's largest cut that the memory free
-  holds; the estimate says the count and why. A given `--workers` over that is kept, with a warning.
+  the count is lowered to the number of solves of the channel's largest cut that a memory budget
+  holds: three quarters of the machine's memory, never more than what is available when the run starts,
+  2 GiB of it for the main process. The estimate says the budget, what set it, the count and why. A
+  given `--workers` over that is kept, with a warning.
   The app and the MCP server use the same rule.
 - **Signal integrity: large cuts take less memory**, with the same results, bit for bit. A synthetic
   dense line at the full level with 2 workers peaked at about 1.4 GiB instead of 5.0 on macOS, where
-  part of the gain is a setting of the system's allocator that the other systems do not have.
+  part of the gain is a setting of the system's allocator that the other systems do not have. Growing
+  the coupling windows in dense copper takes less too: 0.9 GiB instead of 4.6 on a synthetic line.
 
 ### Fixed
 

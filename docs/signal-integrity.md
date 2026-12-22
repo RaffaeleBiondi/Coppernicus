@@ -217,16 +217,20 @@ to the project file; outputs never overwrite an input (board, project, IBIS file
 
 `--workers N`: processes for the cross-sections to solve. Without it, the count is chosen per
 channel: the CPUs but one, at most 6 (`service.si.MAX_WORKERS`), lowered to the number of solves of
-the channel's largest cut that the memory holds (`service.si.workers_for_memory`). The memory is
-what is free when the estimate is made, less 2 GiB; macOS gives no figure for it, so half of the
-machine's memory stands in. The memory of a solve is estimated from its cut before it is meshed
+the channel's largest cut that the memory budget holds (`service.si.workers_for_memory`). The budget
+(`engine/si/memory_budget.py`) is for all the extraction's processes together: three quarters of the
+machine's memory, never more than what is available when it is read, 2 GiB of it for the main process.
+Available is `MemAvailable` on Linux, the available physical memory on Windows, and on macOS the free,
+speculative and inactive pages of `vm_stat` (on the high side: some inactive pages have to be
+compressed first). Where it cannot be read, half of the machine's memory stands in. A container's own
+memory limit is not read. The memory of a solve is estimated from its cut before it is meshed
 (`engine/si/solve_memory.py`): the mesh nodes from the outlines of the signal copper in the window
 and the level's mesh, then the bytes from the nodes and the number of signal conductors. On the 2h
 meshes of 330 cuts of a dense board the nodes were 0.96 to 1.24 of the real ones for nine cuts in
 ten; the bytes were fitted on 16 synthetic solves on macOS (UNVERIFIED on Linux and Windows). The
-estimate printed before the run says the count and why (`workers`, `workers_why`,
-`worker_memory_bytes`); the app and the MCP server, which take no count, use the same rule. A given
-N is kept; when it is over what the memory holds, the estimate and the result's warnings say so
+estimate printed before the run says the budget and what set it, the count and why
+(`memory_budget_bytes`, `memory_budget_limited_by`, `workers`, `workers_why`, `worker_memory_bytes`); the app and the MCP server, which take no count, use the same rule. A given
+N is kept; when it is over what the budget holds, the estimate and the result's warnings say so
 (`workers_warning`). A channel with few cuts is extracted in one process; the packaged app uses one.
 
 The estimate looks at the cuts of the default window; a grown window's cuts take more. So, with
@@ -236,8 +240,8 @@ several processes, the cut extractions and the 2h solves of the
 group per octave) and run lightest first. A job of a group not yet weighed runs alone; the largest
 peak memory a worker reports after a job of the group becomes its weight. A job counts for its
 group's weight or its own estimate, the larger. Jobs of weighed groups then run together while they
-add up to no more than the memory free at the start of the batch less 2 GiB, at least one and at
-most N at a time. The results do not depend on the order.
+add up to no more than the solves' part of the budget, read again at the start of the batch, at
+least one and at most N at a time. The results do not depend on the order.
 A worker's peak memory never goes down, so a worker that ran a heavy job would make every later
 group look as heavy: before a batch whose lightest group weighs less than the largest peak a worker
 has reported, the workers are replaced by fresh ones (about a quarter of a second each), so each
@@ -1062,7 +1066,9 @@ them under 0.1 mm) was not judged, so its Z0 verdict was not judged.
 
 Large cuts take less memory since then. On a synthetic dense line (full level, cold, macOS) the
 whole process tree peaked at about 1.4 GiB with 2 workers (5.0 before) and 2.2 GiB with 6, with the
-same results. The real line's figures above are 0.6.1's.
+same results. The real line's figures above are 0.6.1's. The main process takes less too when windows
+grow in dense copper: 0.9 GiB instead of 4.6 on a 30 mm synthetic line whose windows were tried at 6, 12
+and 24 mm (equal copper of its cuts is kept once, and the walk drops its candidate cuts as it goes).
 
 ## Validation
 
