@@ -470,6 +470,7 @@ solved with the power tree only (Ctrl+T / solve --tree)".
 | `load_heat` | `component_heat` (KiPI 1.0.2's switch also heats its regulators and links; Coppernicus heats those always: below) | `false` | true or false |
 | `max_temp_c`, `max_rise_c` | not passed (judged by Coppernicus) | none | finite or empty |
 | `regulator_heat` | — (see below) | `output_pads` | `output_pads` or `part_pads` |
+| `dissipation_w` | — (see below) | none | part reference → W, finite, ≥ 0; the part is checked against the board before the solve |
 | — | `edges` | none | not exposed |
 
 The block is written only with the keys not at their default (`thermal:` is omitted while
@@ -483,13 +484,14 @@ all are), so older files load and save unchanged. Unknown keys raise `ProjectErr
 → heat (Coppernicus's own, from KiPI's pieces: below) → `model.deposit` →
 `model.solve`, with KiPI's history entry per pass. Iteration 1 therefore solves the copper at
 the ambient, not at 20 °C; each later one at the temperature the last gave, each layer its own
-(`kipi.core.temperature.at` with `on_layers`). It differs from KiPI's function in four ways
+(`kipi.core.temperature.at` with `on_layers`). It differs from KiPI's function in five ways
 only:
 - it keeps iteration 1's load drops: the "drop at the ambient" baseline, with no extra solve;
 - it builds the heat itself, so links and regulators always heat and the loads only with
   `load_heat` (KiPI 1.0.2 heats links and regulators only with its Component heat switch, which
   heats the loads too);
 - `regulator_heat: part_pads` places the regulators' conversion loss differently (below);
+- `dissipation_w` adds the watts the user enters per part (below);
 - its settling warning is Coppernicus's own (in `BoardTemperature.warnings`).
 
 **Drift test** (`tests/test_thermal.py::test_our_loop_is_bit_identical_to_kipis`): with
@@ -535,6 +537,13 @@ heat on (the same, less the loads without `load_heat`) and check the series link
     pads of the output's part when it is another part; none is assumed
     (`engine.thermal._part_pads_heat`, `check_heat_shares`).
 - Loads (`load_heat: true`): each load's power, Σ pin current × pin voltage, at its pins.
+- Part dissipation (`dissipation_w`, the user's watts; kind `part dissipation`): evenly over every
+  copper pad of the part, as `part_pads` (`_heat`). It is added to the heat above, never in its place:
+  `dissipation_warnings` names each part that already has a regulator's loss (its own part or its
+  output's, wherever the loss is put), a load's power or a link's loss, with both figures. Adding
+  errs on the hot side. `check_dissipation` refuses, before the solve, a part that is not on the
+  board, is there twice, is marked DNP in the `.kicad_pcb` file, has no copper pad or is outside the
+  outline. In the transient a state's `dissipation_w` replaces the project's part by part.
 
 The package itself (its body, thermal pad, junction-to-board resistance, its own convection)
 is not modelled under either option. With `output_pads` the temperatures at the output pads
@@ -590,7 +599,7 @@ could not judge.
 |---|---|
 | Verdict | `verdict`, `verdict_note`, `not_judged`, `limits`, `failed`, `problems` (one per layer row: `severity`, `kind: "temperature"`, `title`, `layer`, `x_mm`, `y_mm`, `t_max_c`, `rise_c`, `group`, `nearest_pad`) |
 | Solve | `ambient_c`, `airflow_m_s`, `h_w_m2k`, `grid_mm`, `grid_nx`, `grid_ny`, `grid_cells`, `iterations`, `settled`, `history`, `load_heat`, `regulator_heat` |
-| Heat and peak | `heat_w`, `heat_by_kind_w`, `peak_c`, `peak_rise_c`, `peak_x_mm`, `peak_y_mm`, `peak_layer`, `peak_nearest_pad` |
+| Heat and peak | `heat_w`, `heat_by_kind_w`, `dissipation_w` (part → W; only when entered), `peak_c`, `peak_rise_c`, `peak_x_mm`, `peak_y_mm`, `peak_layer`, `peak_nearest_pad` |
 | Rows | `layers: [{layer, t_max_c, rise_c, x_mm, y_mm, group, exceeds_limit, nearest_pad}]`; `loads: [{name, group, drop_ambient_mv, drop_mv, change_pct}]` |
 | Notes | `assumptions`, `warnings` |
 

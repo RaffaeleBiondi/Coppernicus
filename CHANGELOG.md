@@ -25,6 +25,10 @@ results against your own judgement.
   ([html-report.md](docs/html-report.md#the-thermal-transient-page)). It is the board's temperature, not
   the chip's; the losses are fixed per state and the convection is one value for the run; the heat
   capacities are estimates, not calibrated. Example: `examples/transient`. Not in the app yet.
+- **The heat a part dissipates by itself**: `dissipation_w: {U1: 2.0}` in the `thermal:` block, and per load
+  state in the transient, heats the board at the part's pads, in `solve --thermal`, the app and over time. It is
+  your figure, added to the calculated heat, with a warning when the part already had some
+  ([thermal.md](docs/thermal.md#what-a-part-dissipates-by-itself)).
 
 ### Changed
 

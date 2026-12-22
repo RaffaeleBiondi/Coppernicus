@@ -102,6 +102,9 @@ Signal lines (overshoot, ringing, reflections, a series resistor, IBIS models) a
      If the call is refused with `solve_too_large`, tell the user the estimate and ask before
      calling again with `confirm_large: true` (or a coarser `grid_mm`); never confirm on your
      own. The temperature is judged only against the user's `max_temp_c` / `max_rise_c`.
+     A chip's own heat is counted only when the user gives it, in watts (`thermal: dissipation_w`,
+     or `thermal_options.dissipation_w`): ask, never guess one, and say so when none is entered. It is
+     added to the other heat: a warning names a part that already had some; ask if it is the same heat.
    - PDN impedance |Z|(f): `solve_ac(project_path)` at the project's probes. It is heavy; each
      rail's `estimate` comes first, and `solve_too_large` means: tell the user, ask, then
      `confirm_large: true`. Judged only against each probe's own target; below the source's
@@ -123,8 +126,8 @@ Signal lines (overshoot, ringing, reflections, a series resistor, IBIS models) a
      waveforms, then the H and E field maps), or `coppernicus noise PROJECT --html` for one page.
    - Board temperature over time: `solve_thermal_transient(project_path)` answers "how hot does it get
      during the boot", "does it cool down in time". It needs the project's `thermal: transient:` block
-     (load states, timelines, `dt_s`; docs/thermal.md): ask the user for the currents and the durations,
-     never invent them. Read `estimate` first and ask before `confirm_large`. Report `max_c` and `t_s`
+     (load states, timelines, `dt_s`; docs/thermal.md): ask the user for the currents, the durations and
+     the watts the chips dissipate by themselves (`dissipation_w`, per state too), never invent them. Read `estimate` first and ask before `confirm_large`. Report `max_c` and `t_s`
      per timeline with `accuracy[].error_c` (the time-step error, an estimate and not a bound), the parts
      that add no heat capacity (`warnings`), and that these are board temperatures: the die is hotter than
      the board under it and faster, and there is no junction estimate. The times rest on estimated heat capacities, not calibrated. Judged only against the

@@ -30,6 +30,7 @@ import numpy as np
 
 from coppernicus.figure_lock import writes_figure
 from coppernicus.maps import safe_file_name
+from coppernicus.temperature import PART_DISSIPATION, dissipation_text
 from coppernicus.thermal_transient import (
     ERROR_MARGIN,
     MIN_STATE_STEPS,
@@ -199,8 +200,8 @@ def _accuracy(name: str, run: ThermalRun, short: Mapping[str, float]) -> Dict[st
                  + (f"; {left_out}" if left_out else ""))}
 
 
-def _timeline(name: str, run: ThermalRun, limited: Sequence[str], top: int,
-              files: Mapping[str, Any]) -> Dict[str, Any]:
+def _timeline(name: str, run: ThermalRun, limited: Sequence[str], top: int, files: Mapping[str, Any],
+              dissipation_j: Optional[float] = None) -> Dict[str, Any]:
     parts = sorted(({"part": p.name, **_peak(run, p.max_c)} for p in run.parts), key=lambda d: -d["max_c"])
     shown = [p for i, p in enumerate(parts) if i < top or p["part"] in limited]
     e = run.energy
@@ -215,7 +216,8 @@ def _timeline(name: str, run: ThermalRun, limited: Sequence[str], top: int,
                    "layers": [dict(zip(("x_mm", "y_mm", "max_c"), m.hottest()), layer=m.layer_name)
                               for m in s.maps]} for s in run.saved],
         "energy": {"heat_j": e.heat_j, "stored_j": e.stored_j, "to_ambient_j": e.to_ambient_j,
-                   "residual_j": e.residual_j},
+                   "residual_j": e.residual_j,
+                   **({} if dissipation_j is None else {"part_dissipation_j": dissipation_j})},
         **files}
 
 
@@ -241,6 +243,7 @@ def transient_summary(result: ThermalTransientResult, options: ThermalTransientO
                         "temperature (solve --thermal), not this one: set limits in thermal: transient: "
                         "limits to judge it.")
     est = result.estimate
+    entered = any(s.dissipation_w for s in result.states.values())
     return {
         "kind": "thermal_transient", "verdict": verdict, "verdict_note": note, "verdicts": verdicts,
         "not_judged": not_judged, "error_margin": ERROR_MARGIN,
@@ -252,12 +255,14 @@ def transient_summary(result: ThermalTransientResult, options: ThermalTransientO
         "h_w_m2k": result.h_w_m2k, "grid_mm": result.grid_mm, "grid_nx": result.grid_nx,
         "grid_ny": result.grid_ny, "grid_cells": result.grid_cells, "layers": list(result.layers),
         "states": [{"state": n, "heat_w": s.heat_w, "heat_by_kind_w": dict(s.heat_by_kind_w),
+                    **({"dissipation_w": dict(s.dissipation_w)} if s.dissipation_w else {}),
                     "converged": s.converged} for n, s in result.states.items()],
         "heat_capacity": {"total_j_per_k": c.total_j_per_k, "copper_j_per_k": c.copper_j_per_k,
                           "laminate_j_per_k": c.laminate_j_per_k, "parts_j_per_k": c.parts_j_per_k},
         "board_time_scale_s": result.lumped_tau_s,
         "parts_total": len(result.parts), "parts_without_capacity": len(bare), "parts_file": parts_file,
-        "timelines": [_timeline(n, run, limited, top, (files or {}).get(n, {}))
+        "timelines": [_timeline(n, run, limited, top, (files or {}).get(n, {}),
+                                result.dissipation_j(run) if entered else None)
                       for n, run in result.runs.items()],
         "estimate": {"unknowns": est.unknowns, "cell_mm": est.cell_mm, "layers": est.layers,
                      "steps": dict(est.steps), "check_steps": dict(est.check_steps),
@@ -291,6 +296,9 @@ def transient_text(doc: Mapping[str, Any]) -> List[str]:
         lines.append(f"  state {s['state']}: {s['heat_w']:.3g} W ("
                      + ", ".join(f"{k} {w:.3g} W" for k, w in kinds) + ")"
                      + ("" if s["converged"] else ", NOT CONVERGED"))
+        if s.get("dissipation_w"):
+            lines.append(f"    {PART_DISSIPATION} (dissipation_w, entered): "
+                         f"{dissipation_text(s['dissipation_w'])}")
     accuracy = {a["timeline"]: a for a in doc["accuracy"]}
     for t in doc["timelines"]:
         name = t["timeline"]
@@ -409,6 +417,16 @@ def write_curves_png(result: ThermalTransientResult, options: ThermalTransientOp
     ax.legend(fontsize=7.5)
     ax.grid(alpha=0.3)
     low.step(run.times_s[1:], run.heat_w[1:], where="pre", color="0.35", lw=1.2)
+    own = {n: s.dissipation_w for n, s in result.states.items()
+           if s.dissipation_w and any(step.state == n for step in run.timeline)}
+    if own:
+        at = [t for s in run.timeline for t in (s.t0_s, s.t1_s)]
+        w = [sum(own.get(s.state, {}).values()) for s in run.timeline for _ in range(2)]
+        low.plot(at, w, color="#c44e52", lw=1.2, ls="--")
+        names = [f"{n}: {dissipation_text(d, 6)}" for n, d in own.items()]
+        names = names[:4] + ([f"and {len(names) - 4} more states"] if len(names) > 4 else [])
+        low.set_title(_plain(f"dashed: {PART_DISSIPATION}, entered, in the heat\n" + "\n".join(names)),
+                      fontsize=7.5, loc="left", color="#c44e52")
     low.set_ylim(bottom=0)
     low.set_ylabel("heat (W)")
     low.set_xlabel("time (s)")

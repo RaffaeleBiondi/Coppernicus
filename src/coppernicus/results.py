@@ -328,6 +328,7 @@ class BoardTemperature:
     regulator_heat: str = "output_pads"
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    dissipation_w: Dict[str, float] = field(default_factory=dict)   # by part, the user's; in heat_w
 
     @property
     def peak_rise_c(self) -> float:

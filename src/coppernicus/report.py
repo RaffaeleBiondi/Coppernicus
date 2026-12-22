@@ -40,6 +40,7 @@ from coppernicus import __version__
 from coppernicus.problems import ATTENTION, Problem, density_check, find_problems
 from coppernicus.project import Limits, Project
 from coppernicus.results import LayerField, RailResult, degenerate_triangles
+from coppernicus.temperature import dissipation_text
 from coppernicus.thermal_transient import ERROR_MARGIN
 
 J_CLIP_PERCENTILE = 99.5          # colour-scale top for |J|, as in the maps and the app
@@ -1863,11 +1864,14 @@ def write_thermal_transient_report(result, doc: Mapping[str, Any], path, *, proj
                 (f"Parts ({len(result.parts) - without} with a heat capacity, {without} without)",
                  c.parts_j_per_k),
                 ("Total", c.total_j_per_k)]
+    entered = any(s.dissipation_w for s in result.states.values())    # the parts' own watts: a column more
     states = [f"<tr><td>{e(s.name)}</td><td class=num>{s.heat_w:.4g}</td><td>"
               f"{e(', '.join(f'{k} {w:.3g}' for k, w in s.heat_by_kind_w.items() if w))}</td>"
-              f"<td>{'yes' if s.converged else 'NO'}</td></tr>" for s in result.states.values()]
+              + (f"<td>{e(dissipation_text(s.dissipation_w) or 'none')}</td>" if entered else "")
+              + f"<td>{'yes' if s.converged else 'NO'}</td></tr>" for s in result.states.values()]
     energy = [f"<tr><td>{e(n)}</td>" + "".join(f"<td class=num>{x:.4g}</td>" for x in (
-        r.energy.heat_j, r.energy.stored_j, r.energy.to_ambient_j)) + "</tr>" for n, r in result.runs.items()]
+        r.energy.heat_j, *([result.dissipation_j(r)] if entered else []), r.energy.stored_j,
+        r.energy.to_ambient_j)) + "</tr>" for n, r in result.runs.items()]
 
     def items(key: str) -> str:
         found = doc.get(key)
@@ -1906,9 +1910,12 @@ def write_thermal_transient_report(result, doc: Mapping[str, Any], path, *, proj
         f"{result.h_w_m2k:.3g} W/(m²·K) per face (air at {result.airflow_m_s:g} m/s). Time scale of the "
         "whole board (total heat capacity over total conductance to the ambient): "
         f"{result.lumped_tau_s:.3g} s, not calibrated.</p>",
-        _si_table("Load states", ("State", "Heat (W)", "From, W", "Converged"), states),
+        _si_table("Load states", (
+            "State", "Heat (W)", "From, W", *(["Part dissipation, entered"] if entered else []), "Converged"),
+                  states),
         _si_table("Energy over each timeline",
-                  ("Timeline", "Heat in (J)", "Stored (J)", "To the ambient (J)"), energy),
+                  ("Timeline", "Heat in (J)", *(["Of which part dissipation (J)"] if entered else []),
+                   "Stored (J)", "To the ambient (J)"), energy),
         "</section>",
         f"<details open><summary>Assumptions</summary><ul>{notes}</ul></details>",
         f"<p class=muted>{e(_thermal_storage_note(data))}</p>",

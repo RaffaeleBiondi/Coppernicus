@@ -36,7 +36,9 @@ The tolerance stack-up (Task 11) adds a load's tolerances (``tol_pct``, ``dc_tol
 adds, full band or 20 MHz), each omitted while unset or at its default.
 
 The board's temperature over time (0.6.2) adds ``thermal: transient:`` (load states, timelines, the
-time step, probes, heat capacities, limits: :class:`ThermalTransientOptions`), omitted while unset.
+time step, probes, heat capacities, limits: :class:`ThermalTransientOptions`), omitted while unset. The
+watts a part dissipates by itself are ``thermal: dissipation_w`` (reference -> W), and the same key in a
+state of the transient; both omitted while empty.
 
 Signal integrity (SI, Task 1.7; design spec A4, D7, D15) adds one ``si:`` block, omitted while
 empty, with five optional parts, each strict (an unknown key is an error naming it) and saved
@@ -437,12 +439,16 @@ class ThermalOptions:
     # rest stays on the input part's pads. The user's number (from the parts' data); none
     # entered: all of it on the input part.
     output_part_heat_pct: Dict[str, float] = field(default_factory=dict)
+    # Part reference -> the watts it dissipates by itself, the user's number: heat on the pads of
+    # that part, added to what is computed (copper, links, regulators, loads with load_heat). Not
+    # the heat capacity of a part, which is transient: parts:.
+    dissipation_w: Dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self):
         """Checked whether made by the app or loaded from a file, with the same messages:
         non-finite numbers, ``iterations`` not a whole number ≥ 1, a negative airflow or
-        grid, an unknown ``regulator_heat`` and an ``output_part_heat_pct`` share outside
-        0–100 raise :class:`ProjectError`."""
+        grid, an unknown ``regulator_heat``, an ``output_part_heat_pct`` share outside
+        0–100 and a negative ``dissipation_w`` raise :class:`ProjectError`."""
         for k in ("enabled", "load_heat"):
             if not isinstance(getattr(self, k), bool):
                 raise ProjectError(f"thermal: {k} must be true or false, not {getattr(self, k)!r}")
@@ -467,6 +473,10 @@ class ThermalOptions:
             raise ProjectError(f"thermal: regulator_heat must be one of {', '.join(REGULATOR_HEAT)}, "
                                f"not {self.regulator_heat!r}")
         self.output_part_heat_pct = _heat_shares(self.output_part_heat_pct)
+        try:
+            self.dissipation_w = _dissipation_in(self.dissipation_w, "thermal: dissipation_w")
+        except ValueError as e:
+            raise ProjectError(str(e)) from None
 
 
 def _heat_shares(data: Any) -> Dict[str, float]:
@@ -489,6 +499,13 @@ def _heat_shares(data: Any) -> Dict[str, float]:
             raise ProjectError(f"{where} is a share in %, 0 to 100, not {pct:g}")
         out[str(name)] = pct
     return out
+
+
+def _dissipation_in(value: Any, where: str) -> Dict[str, float]:
+    """``dissipation_w`` of the project or of a transient's state, checked: part references to the
+    watts each dissipates by itself, 0 or more."""
+    return {ref: _si_number(w, f"{where} {ref}", 0.0)
+            for ref, w in _transient_names(value, where, "part references to watts, e.g. {U1: 2.0}").items()}
 
 
 def _thermal_in(data: Any) -> ThermalOptions:
@@ -539,8 +556,8 @@ def _transient_names(value: Any, where: str, what: str) -> Dict[str, Any]:
 
 
 def _transient_state_in(value: Any, where: str) -> ThermalState:
-    loads = _transient_names(_si_block(value, where, ("loads",), "state").get("loads"), f"{where}: loads",
-                             "rail nets to their loads")
+    d = _si_block(value, where, ("loads", "dissipation_w"), "state")
+    loads = _transient_names(d.get("loads"), f"{where}: loads", "rail nets to their loads")
     out: Dict[str, List[Load]] = {}
     for net, items in loads.items():
         out[net] = []
@@ -550,7 +567,7 @@ def _transient_state_in(value: Any, where: str) -> ThermalState:
                 raise ValueError(f"{where}: each load of {net} needs its part (ref) and its current, as in "
                                  f"the rail's own loads, not {ld!r}")
             out[net].append(_load_in(ld))
-    return ThermalState(out)
+    return ThermalState(out, _dissipation_in(d.get("dissipation_w"), f"{where}: dissipation_w"))
 
 
 def _transient_steps_in(value: Any, where: str) -> List[TimelineStep]:
@@ -631,9 +648,12 @@ def _thermal_transient_in(thermal: Any) -> Optional[ThermalTransientOptions]:
 def _thermal_transient_out(t: ThermalTransientOptions, load_out) -> Dict[str, Any]:
     """The ``transient:`` block, without the keys at their default (``load_out``: a load as the
     rails write it)."""
+    def state_out(s: ThermalState) -> Dict[str, Any]:
+        loads = {net: [load_out(ld) for ld in lds] for net, lds in s.loads.items()}
+        return {**({"loads": loads} if loads else {}),
+                **({"dissipation_w": dict(s.dissipation_w)} if s.dissipation_w else {})}
     out: Dict[str, Any] = {
-        "states": {n: ({"loads": {net: [load_out(ld) for ld in lds] for net, lds in s.loads.items()}}
-                       if s.loads else {}) for n, s in t.states.items()},
+        "states": {n: state_out(s) for n, s in t.states.items()},
         "timelines": {n: [[s.t0_s, s.t1_s, s.state] for s in steps] for n, steps in t.timelines.items()},
         "dt_s": t.dt_s}
     if t.start_c is not None:

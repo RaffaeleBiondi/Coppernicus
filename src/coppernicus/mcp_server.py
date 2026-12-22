@@ -158,6 +158,10 @@ class ThermalSpec(BaseModel):
         "the part its output is held at, when that is another part (an external-inductor buck's "
         "inductor); the rest stays on its own part. Only a share the user gives (from the parts' "
         "data): never estimate one."))
+    dissipation_w: Optional[dict[str, float]] = Field(None, description=(
+        "Part reference -> the watts it dissipates by itself, as heat on that part's pads, added to "
+        "the heat of the copper, links, regulators and loads (replaces the project's whole list). Only "
+        "figures the user gives: never estimate or guess one."))
     max_temp_c: Optional[float] = Field(None, description="Limit on the hottest solved copper, °C.")
     max_rise_c: Optional[float] = Field(None, description="Limit on its rise above the ambient, °C.")
 
@@ -974,14 +978,16 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
                                 mesher: Mesher = None,
                                 ) -> dict[str, Any]:
         """The board's temperature over time: the load states of the project's thermal: transient:
-        block (loads per rail), one after the other along each timeline. The same document as
+        block (loads per rail, and dissipation_w: the watts a part dissipates by itself, the user's
+        figures, never a guess), one after the other along each timeline. The same document as
         `coppernicus thermal-transient --json` (kind thermal_transient): per timeline the hottest cell,
         the probes and the hottest parts (max_c, t_s when, end_c) and the CSV and PNG of the curves,
-        the maps at the saved instants; states (heat), heat_capacity, warnings, assumptions. These are
-        board temperatures: the die is hotter than the board under it and heats faster, and no
-        junction temperature is estimated. The heat of a state is fixed (copper at the project's
-        temperature), the convection is one value for the whole run. The heat capacities are estimates,
-        not calibrated: the times are less certain than the settled temperatures, and the parts listed in
+        the maps at the saved instants; states (heat, by kind, the parts' own watts in dissipation_w),
+        heat_capacity, warnings, assumptions. These are board temperatures: the die is hotter than the
+        board under it and heats faster, and no junction temperature is estimated. The heat of a state
+        is fixed (copper at the project's temperature), the convection is one value for the whole run.
+        The heat capacities are estimates, not calibrated: the times are less certain than the settled
+        temperatures, and the parts listed in
         warnings add no heat capacity. verdicts only against limits the user set (thermal: transient:
         limits: max_board_c, max_part_c), with first_exceeded_s; never invent a limit. A limit passes
         only when the maximum plus error_margin (2) times the time-step error there (error_c, an
