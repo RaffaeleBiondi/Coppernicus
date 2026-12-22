@@ -589,7 +589,7 @@ class SiChannelPage(QWidget):
             return
         self._pending, self._running, self._cancel_asked = None, False, False
         self.progress_row.hide()
-        self.summary.setText(getattr(error, "message", None) or str(error))
+        self.summary.setText(str(error))                 # a service error's with its hint
 
     def _cancelled(self, job: str) -> None:
         """A run stopped at a cancel (this page's Cancel, or another's while the extraction ran)."""

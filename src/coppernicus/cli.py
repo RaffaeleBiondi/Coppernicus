@@ -52,15 +52,16 @@ document ``--json`` prints. ``--html`` also writes an offline, interactive HTML 
 
 ``thermal-transient`` solves the project's ``thermal: transient:`` block and exits as ``solve``: 1 when a
 limit the user set there (``limits: max_board_c, max_part_c``) was exceeded, 3 when one could not be
-judged. Its estimate is printed first; over this machine's memory it solves nothing without
-``--confirm-large``.
+judged (the time-step error reaches it, a state is too short for the step, a load is not reached...).
+Its estimate is printed first; over this machine's memory it solves nothing without ``--confirm-large``.
 
 ``si`` (signal integrity, 0.6) calls only the service (``coppernicus.service.si``), as the MCP
 server will. ``si propose`` exits with 0 (its document says when the channel is blocked or
 ambiguous), 2 on an error. ``si extract`` judges each section's Z0, with its estimated extraction
 error, against the channel's ``limits: {z0_min_ohm, z0_max_ohm}``: 0 every judged section inside
 them (or no Z0 limit set: nothing judged), 1 a section's band outside them, 3 a section with a
-limit not judged (across a limit, no reference, no reliable estimate...), 2 on an error, a blocked
+limit not judged (across a limit, no reference, no reliable estimate...) or, at the accuracy target,
+a driver whose IBIS file is not in the IBIS library (nothing is extracted), 2 on an error, a blocked
 channel included (an unconfirmed reference net or series value, a series value whose board Value
 changed since it was confirmed, an engine error while it was solved: that channel is not extracted,
 the others are; with ``--json`` the full document is printed, each blocked channel's entry carrying
@@ -976,7 +977,11 @@ def _cmd_si_extract(args) -> int:
                                  progress=progress, said=said, quick=args.quick, super_quick=args.super_quick,
                                  target_pct=args.target)
     except ServiceError as e:
-        return _fail(args, e.code, e.message, e.hint)
+        code = _fail(args, e.code, e.message, e.hint)
+        if e.code != "si_ibis_not_in_library":
+            return code
+        print(f"  hint: {e.hint}", file=sys.stderr)       # the ways out
+        return EXIT_NOT_JUDGED                            # as si solve (3.3)
     if args.json:
         _print_json(doc)
     else:
@@ -1521,7 +1526,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="folder for the CSVs, PNGs and summary (default: results/ next to the project)")
     q.add_argument("--workers", type=int, metavar="N",
                    help="processes for the cuts to solve (default: 1 in the app, else the CPUs but one, at "
-                        "most 6; one for a channel with few cuts)")
+                        "most 6, fewer when the memory free holds fewer solves of the largest cut; one "
+                        "for a channel with few cuts)")
     level = q.add_mutually_exclusive_group()
     level.add_argument("--quick", action="store_true",
                        help="the quick level: a 4h and a 2h solve per section, no extrapolation, box check "

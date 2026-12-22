@@ -15,6 +15,7 @@ from test_part_bodies import model, rect, write_parts_board, write_wrl
 
 from coppernicus.engine import Board, Cancelled, thermal, thermal_transient
 from coppernicus.engine.board import EngineError
+from coppernicus.engine.part_bodies import part_bodies
 from coppernicus.engine.synthetic import (
     IN1,
     IN2,
@@ -228,6 +229,69 @@ def test_the_check_can_cover_a_stated_part(chain):
 
 # ---------------------------------------------------------------------- states, timelines, output
 
+HOT = {"on": ThermalState(), "hot": ThermalState({"+3V3": [ground(2.0, "U4")]})}
+
+
+def test_a_state_too_short_for_the_step_is_named(chain):
+    """Its heat is averaged over the step, in the run at dt/2 nearly as much, so the check misses its peak."""
+    steps = [(0, 30, None), (30, 32, "hot"), (32, 60, None)]
+    r = solve_thermal_transient(chain, chain_project(load_heat=True), request(steps, dt=10, states=HOT))
+    run = r.runs["run"]
+    fine = solve_thermal_transient(chain, chain_project(load_heat=True),
+                                   request(steps, dt=0.05, states=HOT)).runs["run"]
+    assert fine.board_max_c.max() > run.board_max_c.max() + 1.5 * run.check.error_c
+    assert r.short_states(run) == {"hot": 2}
+    [said] = [w for w in r.warnings if "state hot lasts 2 s" in w]
+    assert "a dt_s of 1 s or less" in said and "does not cover it" in said
+    for timeline, dt, short in (
+            ([(0, 20, "hot"), (20, 60, None)], 10, {}),                             # two steps are enough
+            ([(0, 5, "hot"), (5, 20, "hot"), (20, 60, None)], 10, {}),              # one stretch
+            ([(0, 30, "on"), (30, 35, None), (35, 60, "on")], 10, {}),              # a pause has no peak
+            ([(0, 15, "hot"), (15, 40, "on"), (40, 47, "hot"), (47, 60, None)], 10, {"hot": 7})):
+        r = solve_thermal_transient(chain, chain_project(), request(timeline, dt=dt, states=HOT))
+        assert r.short_states(r.runs["run"]) == short, timeline
+        assert bool([w for w in r.warnings if "averages its heat" in w]) is bool(short)
+
+
+@pytest.mark.parametrize("dt", [0.05, 0.5, 5.0])
+@pytest.mark.parametrize("starts, steps", [(4, 2), (4.25, 2.5), (4.5, 3), (4.75, 8.5)])
+def test_a_resolved_peak_is_within_the_error_stated_there(chain, dt, starts, steps):
+    """What a verdict rests on: against steps 40 times smaller, wherever the state starts and ends in a
+    step, the peak missed is at most about the time-step error of that place (1.25 of it, over many more
+    steps and lengths than these; more only where it warms by hundredths of a degree)."""
+    end = starts + steps
+    timeline = [(0, starts * dt, None), (starts * dt, end * dt, "hot"), (end * dt, 16 * dt, None)]
+    kw = {"timeline": timeline, "states": HOT, "save_at_s": []}
+    project = chain_project(load_heat=True)
+    run = solve_thermal_transient(chain, project, request(dt=dt, **kw)).runs["run"]
+    fine = solve_thermal_transient(chain, project, request(dt=dt / 40, check_until_s=0, **kw)).runs["run"]
+    assert fine.board_max_c.max() - run.board_max_c.max() <= 1.15 * (run.check.error_c + run.between_c)
+    for p in run.parts:
+        assert fine.part(p.name).max_c.max() - p.max_c.max() <= 1.3 * (p.error_c + p.between_c) + 0.01
+    assert max(p.error_c for p in run.parts) <= run.check.error_c + 1e-9
+    if starts == 4 and steps == 2:
+        assert run.between_c == 0 and all(p.between_c == 0 for p in run.parts)     # no change inside a step
+
+
+@pytest.mark.parametrize("island", [False, True])
+def test_a_load_no_copper_reaches_is_named(island):
+    project = chain_project(load_heat=True)
+    if island:
+        project.rails[1].loads.append(ground(3.0, "U9"))
+    r = solve_thermal_transient(Board(power_chain_board(island=True)), project, request(dt=10))
+    assert r.states["on"].not_reached == (["U9 (3 A)"] if island else [])
+    assert bool([w for w in r.warnings if "their heat is missing" in w]) is island
+
+
+def test_a_regulator_kipi_makes_a_load_is_not_a_lost_one(chain):
+    """With +1V8 excluded, KiPI adds its regulator's input as a load the project does not list."""
+    project = chain_project(max_temp_c=5000.0)
+    project.engine_options = {"excluded_nets": ["+1V8"]}
+    assert solve_thermal_transient(chain, project, request(dt=10)).states["on"].not_reached == []
+    tree = solve_project_tree(chain, project, thermal=True)
+    assert "U2 (input)" in [ld.name for ld in tree.loads] and tree.not_reached == []
+
+
 def test_a_state_replaces_the_loads_of_the_rails_it_names(chain):
     r = solve_thermal_transient(chain, chain_project(), request(
         [(0, 5, "on"), (5, 10, "u4 off")], states={
@@ -357,7 +421,8 @@ def test_a_part_marked_dnp_adds_no_heat_capacity_unless_the_user_gives_it(tmp_pa
 def test_a_parts_heat_capacity_is_on_the_cells_under_it_on_its_side(parts_board):
     m = thermal_matrix(parts_board.snapshot, ThermalSettings(grid_mm=1.0), NULL)
     capacity = np.zeros(m.g.shape[0])
-    thermal_transient._parts(parts_board, request(), m, thermal_transient._Cells(m.model), capacity)
+    cells = thermal_transient._Cells(m.model)
+    thermal_transient._parts(parts_board, request(), part_bodies(parts_board), m, cells, capacity)
     grid = m.grid(capacity)
     for layer, x in ((0, 10), (1, 30)):
         on = np.argwhere(grid[layer] > 0)
@@ -372,6 +437,21 @@ def test_a_part_smaller_than_a_cell_takes_the_nearest_one(chain):
     [cell] = cells.under(box(10.05, 0.05, 10.2, 0.2))
     assert np.hypot(*(cells.xy[cell] - (10.125, 0.125))) < 0.71 and cell == cells.at(10.125, 0.125)
     assert cells.at(-50, 0) == -1
+
+
+def test_the_3d_models_are_read_first_and_the_read_can_be_cancelled(parts_board, monkeypatch):
+    """A bad file must not come after minutes of solves."""
+    monkeypatch.setattr(thermal_transient, "_solve_states", lambda *a: pytest.fail("solved first"))
+    asked = []
+
+    def bodies(board, variables, check):
+        asked.append(check)
+        check()
+        pytest.fail("not cancelled")
+    monkeypatch.setattr(thermal_transient, "part_bodies", bodies)
+    with pytest.raises(Cancelled):
+        solve_thermal_transient(parts_board, parts_project(parts_board), request(), cancelled=lambda: True)
+    assert len(asked) == 1
 
 
 def test_a_heavy_part_heats_more_slowly(chain):

@@ -249,3 +249,21 @@ def test_a_channel_without_an_edge_says_the_target_fell_back(tmp_path):
         page.assumptions_button.setChecked(True)
         assert doc["target"]["fallback"] in page.notes.toPlainText()
     ''')
+
+
+def test_a_missing_ibis_file_stops_the_target_run_with_the_ways_out(tmp_path, tmp_path_factory, monkeypatch):
+    """Extract lines at the target, the driver's model file not in the library: nothing is extracted, the page
+    names the file, the import command and the level Quick; no quick result stands in for it."""
+    from test_si_target import _missing_ibis_project
+    monkeypatch.setenv("COPPERNICUS_IBIS_LIBRARY", str(tmp_path_factory.mktemp("ibis") / "library"))
+    project = _missing_ibis_project(tmp_path)
+    run_in_window(WAIT + f'''
+        window.open_project({str(project)!r})
+        app.processEvents()
+        extract("target")
+        text = page.summary.text()
+        for words in ("nothing was extracted", "x.ibs", "coppernicus si ibis import x.ibs", "level Quick"):
+            assert words in text, text
+        assert window.si.result("IO") is None or window.si.result("IO").extract_doc is None
+        assert not page.running() and page.progress_row.isHidden()
+    ''')

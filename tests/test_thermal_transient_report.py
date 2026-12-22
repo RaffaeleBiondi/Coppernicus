@@ -187,8 +187,8 @@ def test_a_thinned_page_says_how_far_its_lines_pass(solved, tmp_path, monkeypatc
 
 
 VERDICTS = [
-    {"timeline": COLD, "target": "U1", "limit_c": 21.0, "max_c": 22.5, "first_exceeded_s": 4.5,
-     "status": "fail", "source": "the project's limit on <U1>"},
+    {"timeline": COLD, "target": "U1", "limit_c": 21.0, "max_c": 22.5, "error_c": 0.25,
+     "first_exceeded_s": 4.5, "status": "fail", "source": "the project's limit on <U1>"},
     {"timeline": WARM, "target": "board", "limit_c": 90.0, "max_c": 21.0, "first_exceeded_s": None,
      "status": "pass", "source": "thermal.max_temp_c"}]
 
@@ -200,7 +200,8 @@ def test_verdicts_come_from_the_document_alone(solved, tmp_path, page):
     assert '<p class="verdict fail">FAIL: 1 of 2 limit(s) exceeded.</p>' in text
     table = text[text.index("<h3>Limits</h3>"):text.index('<div class="tt-error">')]
     assert "<td class=fail>FAIL</td><td>the project&#x27;s limit on &lt;U1&gt;</td>" in table
-    assert "<td class=num>4.5</td>" in table and "<td>Board maximum</td>" in table
+    assert "<td class=num>22.50</td><td class=num>0.25</td><td class=num>4.5</td>" in table
+    assert "<td>Board maximum</td>" in table
     assert page_data(text)["limits"][0] == {"timeline": COLD, "target": "U1", "limit_c": 21.0}
 
 
@@ -323,6 +324,7 @@ const D = JSON.parse(/id="tt-data">([\s\S]*?)<\/script>/.exec(fs.readFileSync(pa
   const U1 = { kind: "part", name: "U1 (2)", ref: "U1" };
   out.limits = [[{ kind: "board" }, ["A", "B"]], [U1, ["A"]], [U1, ["B"]],
     [{ kind: "probe", name: "board" }, ["A"]]].map((a) => T.limitsOn(V, ...a));
+  out.rows = [[60, 85, 105, -5, -9, 300], [50], []].map((v) => T.limitRows(v, 0, 84));
   out.text = [T.degrees(45.236), T.degrees(null), T.seconds(12.5)];
   console.log(JSON.stringify(out));
 })();
@@ -362,4 +364,6 @@ def test_the_script_finds_the_curve_under_the_pointer_and_its_limits(node_out):
     assert node_out["near"] == [["short", 2], ["long", 1], ["long", 9], ["long", 250000]]
     assert node_out["view"] == [[99, 201], [0, -1], [0, 2]]
     assert node_out["limits"] == [[60], [], [85], []]
+    # Three limits above the plot, two below: each on its own line.
+    assert node_out["rows"] == [[0, 2, 1, 1, 0, 0], [0], []]
     assert node_out["text"] == ["45.24 °C", "–", "12.5 s"]

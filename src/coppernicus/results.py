@@ -506,6 +506,9 @@ class TreeResult:
     # KiPI's outer (ground-sense) iteration over the rails and grounds settled; a group's own
     # iteration is RailResult.converged (coppernicus.engine.tree.outer_converged).
     converged: bool = True
+    # Loads with no copper path to their source, or to ground, and the current left out ("U9 (3 A)"):
+    # their heat is missing, so a board temperature is too low (coppernicus.engine.tree.loads_not_reached).
+    not_reached: List[str] = field(default_factory=list)
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     stats: Dict[str, float] = field(default_factory=dict)

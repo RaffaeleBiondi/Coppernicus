@@ -661,8 +661,9 @@ def _assumptions(board: Board, options: ThermalOptions, th: ThermalResult, tree:
                "solved copper of each layer, its rise over the ambient. A layer over a limit fails "
                "even when the solve has not settled: the fail stands on the last iteration's "
                "temperatures, and the fail says whether they had settled; otherwise nothing is "
-               "judged when the solve did not settle or ran one iteration. The grid peak is shown, "
-               "not judged: it can lie on laminate or on copper of a net that is not solved.")
+               "judged when the solve did not settle or ran one iteration, when the power tree did not "
+               "converge, or when no copper path reaches a load (its heat is missing). The grid peak is "
+               "shown, not judged: it can lie on laminate or on copper of a net that is not solved.")
     return out
 
 

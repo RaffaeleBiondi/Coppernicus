@@ -176,3 +176,19 @@ def test_a_switch_recolours_what_is_already_on_screen():
         assert not left_over("light"), left_over("light")
         assert refused.background().color() == theme.qcolor("cell-error")    # still recognised as refused
     ''')
+
+
+@pytest.mark.parametrize("name", ["dark", "light"])
+def test_a_drawings_near_black_line_shows_on_the_apps_panel(name, monkeypatch):
+    """The shared drawings draw a passing Z0 step near-black, for white paper: in the app it is
+    in the theme's text colour; a coloured line keeps its own."""
+    from matplotlib.colors import to_hex
+    from matplotlib.figure import Figure
+    monkeypatch.setattr(theme, "_current", name)
+    fig = Figure()
+    ax = fig.add_subplot(1, 1, 1)
+    black, = ax.plot([0, 1], [48.5, 48.5], color="#1f1f1f")
+    red, = ax.plot([0, 1], [55, 55], color="#d62728")
+    theme.restyle_figure(fig)
+    assert to_hex(black.get_color()) == theme.color("fg").lower()
+    assert to_hex(red.get_color()) == "#d62728"

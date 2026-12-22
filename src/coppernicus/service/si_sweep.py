@@ -445,7 +445,9 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
             rows.append(dict(row, error=E.SOLVE_FAILED))
             continue
         rows.append(dict(row, **{key: est[key] for key in ("distinct_cuts", "cached_cuts", "cuts_to_solve",
-                                                             "relevance_to_solve_count", "time_s")}))
+                                                             "relevance_to_solve_count", "time_s", "workers",
+                                                             "workers_why", "workers_warning",
+                                                             "worker_memory_bytes")}))
     own = [r for r in rows if "cuts_to_solve" in r]
     todo = sum(r["cuts_to_solve"] for r in own)
     rel = sum(r["relevance_to_solve_count"] for r in own)
@@ -457,6 +459,9 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
             f"counted in each; window growth and subdivision can add cuts)"
             + (f" and {rel} relevance-distance cut(s) (section merging)" if rel else "")
             + f", about {seconds:.0f} s in one process"
+            + "".join(f"; {w} worker(s) used: {why}" + (f"; warning: {warn}" if warn else "")
+                      for w, why, warn in dict.fromkeys((r["workers"], r["workers_why"], r["workers_warning"])
+                                                        for r in own))
             + (f"; {reuse} run(s) reuse the nominal's extraction (a buffer with another edge "
                "through the cache)" if reuse else ""))
     total = {"cuts_to_solve": todo, "relevance_to_solve_count": rel, "time_s": seconds}

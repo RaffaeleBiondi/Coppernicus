@@ -7,10 +7,16 @@ the HTML report; the curves themselves are in the CSV files.
 
 What is judged: the largest value of a curve over the whole timeline, against ``max_board_c`` (the
 hottest cell of any layer) and ``max_part_c`` (the hottest cell under that part, on its side), only
-those the user set. Over the limit is a fail, at it or below a pass; the first instant is the end of the
-first step over it. The time-step error never moves a verdict: a maximum closer to its limit than that
-error is said in ``warnings``. Not judged, never a pass: a timeline with a state whose power tree did not
-converge, a run whose energy does not balance, a part without a curve.
+those the user set.
+
+* Over the limit: a fail; the first instant is the end of the first step over it.
+* At the limit or below it: a pass only when nothing in the run can hide a higher temperature, else not
+  judged, with every reason (:func:`_doubts`): the maximum plus the time-step error there is over the
+  limit; a state too short for the time step; a timeline not checked against half the step to its end;
+  a state whose power tree did not converge; a load no copper reaches, whose heat is missing.
+* Not judged either way: a run whose energy does not balance, a part without a curve.
+
+A fail closer to its limit than the time-step error is said in ``warnings``.
 """
 
 from __future__ import annotations
@@ -23,11 +29,13 @@ import numpy as np
 
 from coppernicus.maps import safe_file_name
 from coppernicus.thermal_transient import (
+    MIN_STATE_STEPS,
     NO_CAPACITY,
     SavedMaps,
     ThermalRun,
     ThermalTransientOptions,
     ThermalTransientResult,
+    round_down,
 )
 
 BOARD = "board"
@@ -44,46 +52,88 @@ PLOTTED_PARTS = 6                         # curves of parts in the PNG, the limi
 
 def judge(result: ThermalTransientResult, options: ThermalTransientOptions
           ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
-    """(the verdicts, what a limit could not judge with its reason, the notes on maxima closer to
-    their limit than the time-step error)."""
+    """(the verdicts, the limits not judged with their reason, the notes on fails closer to their
+    limit than the time-step error)."""
     verdicts: List[Dict[str, Any]] = []
     not_judged: List[Dict[str, Any]] = []
     notes: List[str] = []
     for name, run in result.runs.items():
-        stuck = sorted({s.state for s in run.timeline if s.state and not result.states[s.state].converged})
-        bad = (f"the power tree of state {', '.join(stuck)} did not converge" if stuck else
-               "" if run.energy.balanced else
-               "the run's energy does not balance: its linear solves are not accurate")
+        board_error = None if run.check is None else run.check.error_c + run.between_c
         targets = [] if options.max_board_c is None else [
-            (BOARD, options.max_board_c, [run.board_max_c], f"{LIMITS_AT}.max_board_c")]
+            (BOARD, options.max_board_c, [run.board_max_c], [board_error], f"{LIMITS_AT}.max_board_c")]
         for ref, limit in options.max_part_c.items():
-            curves = [run.part(b.name) for b in result.parts if b.ref == ref]
-            targets.append((ref, limit, [c.max_c for c in curves if c is not None],
+            curves = [c for c in (run.part(b.name) for b in result.parts if b.ref == ref) if c is not None]
+            targets.append((ref, limit, [c.max_c for c in curves],
+                            [None if c.error_c is None else c.error_c + c.between_c for c in curves],
                             f"{LIMITS_AT}.max_part_c.{ref}"))
-        for target, limit, curves, source in targets:
-            reason = bad or ("" if curves else
-                             "it has no curve: it is outside the board's outline, or has no pads and no "
-                             "courtyard")
-            if reason:
-                not_judged.append({"timeline": name, "target": target, "limit_c": float(limit),
-                                   "reason": reason, "source": source})
+        for target, limit, curves, errors, source in targets:
+            entry = {"timeline": name, "target": target, "limit_c": float(limit), "source": source}
+            broken = ("the run's energy does not balance: its linear solves are not accurate"
+                      if not run.energy.balanced else "" if curves else
+                      "it has no curve: it is outside the board's outline, or has no pads and no courtyard")
+            if broken:
+                not_judged.append({**entry, "max_c": None, "error_c": None, "reason": broken,
+                                   "dt_s_needed": None})
                 continue
             curve = np.max(np.asarray(curves, dtype=float), axis=0)
             top, over = float(curve.max()), np.flatnonzero(curve > limit)
-            status = "fail" if len(over) else "pass"
-            verdicts.append({"timeline": name, "target": target, "limit_c": float(limit), "max_c": top,
-                             "first_exceeded_s": float(run.times_s[over[0]]) if len(over) else None,
-                             "status": status, "source": source})
-            notes += _near(name, target, top, float(limit), status, run)
+            error = None if None in errors else float(max(errors))
+            entry.update(max_c=top, error_c=error)
+            if len(over):
+                verdicts.append({**entry, "first_exceeded_s": float(run.times_s[over[0]]), "status": "fail"})
+                notes += _near(name, target, top, float(limit), error)
+                continue
+            reasons, dt_s = _doubts(result, run, top, float(limit), error)
+            if reasons:
+                not_judged.append({**entry, "reason": "; ".join(reasons), "dt_s_needed": dt_s})
+            else:
+                verdicts.append({**entry, "first_exceeded_s": None, "status": "pass"})
     return verdicts, not_judged, notes
 
 
-def _near(timeline: str, target: str, top: float, limit: float, status: str, run: ThermalRun) -> List[str]:
-    if run.check is None or abs(top - limit) > run.check.error_c:
-        return []
-    return [f"Timeline {timeline}: the maximum of {_target(target)}, {top:.2f} °C, is closer to its limit "
-            f"({limit:g} °C) than the time-step error ({run.check.error_c:.3g} °C at its worst): a smaller "
-            f"dt_s could change its verdict ({status})."]
+def _doubts(result: ThermalTransientResult, run: ThermalRun, top: float, limit: float,
+            error: Optional[float]) -> Tuple[List[str], Optional[float]]:
+    """(why a maximum ``top`` within its limit is not a pass, none when it is one; the time step that
+    would resolve what the time step is to blame for, about, or None)."""
+    reasons, steps = [], []
+    used = dict.fromkeys(s.state for s in run.timeline if s.state)
+    for state in used:
+        if not result.states[state].converged:
+            reasons.append(f"the power tree of state {state} did not converge")
+        if result.states[state].not_reached:
+            reasons.append(f"in state {state} no copper path reaches "
+                           f"{', '.join(result.states[state].not_reached)}: that heat is missing, so the "
+                           "temperature is too low")
+    for state, lasts in result.short_states(run).items():
+        steps.append(round_down(lasts / MIN_STATE_STEPS))
+        reasons.append(f"state {state} lasts {lasts:g} s, less than {MIN_STATE_STEPS:g} time steps of "
+                       f"{run.dt_s:g} s, so its peak is not resolved (it takes a dt_s of {steps[-1]:g} s or "
+                       "less)")
+    end = float(run.times_s[-1])
+    if run.check is None:
+        reasons.append("the time-step error is not known: the check against half the step is off "
+                       "(check_until_s: 0)")
+    elif not run.check.whole_span:
+        reasons.append(f"the time-step error is not known after {run.check.until_s:g} s: the check against "
+                       f"half the step stops there (check_until_s), before the end at {end:g} s")
+    if error is not None and top + error > limit:
+        # The error goes with the step; a step under a hundredth of this one is no advice.
+        dt_s = round_down(run.dt_s * (limit - top) / error) if limit - top > error / 100 else None
+        steps += [] if dt_s is None else [dt_s]
+        reasons.append(f"its maximum, {top:.2f} °C, is within the limit, but not with the time-step error "
+                       f"there added, {error:.3g} °C: "
+                       + ("it is too close to the limit for a smaller dt_s to tell" if dt_s is None else
+                          f"a dt_s of about {dt_s:g} s or less could tell"))
+    return reasons, min(steps, default=None)
+
+
+def _near(timeline: str, target: str, top: float, limit: float, error: Optional[float]) -> List[str]:
+    """What to say of a fail that the time step could be to blame for."""
+    if error is not None and top - limit <= error:
+        return [f"Timeline {timeline}: the maximum of {_target(target)}, {top:.2f} °C, is over its limit "
+                f"({limit:g} °C) by less than the time-step error there ({error:.3g} °C): a smaller dt_s "
+                "could change its verdict (fail)."]
+    return []
 
 
 def _target(target: str) -> str:
@@ -103,7 +153,7 @@ def _verdict(verdicts: Sequence[Mapping[str, Any]],
             f"{_target(e['target'])} in {e['timeline']} ({e['reason']})" for e in not_judged) + "."
     if not verdicts:
         return "not_judged", "No limits set: nothing is judged."
-    return "pass", "Every limit holds over the whole of every timeline."
+    return "pass", "Every limit holds over the whole of every timeline, the time-step error included."
 
 
 # ---------------------------------------------------------------------- the document
@@ -113,15 +163,25 @@ def _peak(run: ThermalRun, curve: np.ndarray) -> Dict[str, float]:
     return {"max_c": float(curve[k]), "t_s": float(run.times_s[k]), "end_c": float(curve[-1])}
 
 
-def _accuracy(name: str, run: ThermalRun) -> Dict[str, Any]:
+def short_states_text(short: Mapping[str, float]) -> str:
+    """What the time-step error does not cover, or ""."""
+    return "" if not short else (
+        "not covered: the peak of " + ", ".join(f"{state} ({lasts:g} s)" for state, lasts in short.items())
+        + f", shorter than {MIN_STATE_STEPS:g} time steps")
+
+
+def _accuracy(name: str, run: ThermalRun, short: Mapping[str, float]) -> Dict[str, Any]:
     c = run.check
+    left_out = short_states_text(short)
     span = "over the whole timeline" if c.whole_span else f"up to {c.until_s:g} s only, not after it"
     return {
         "timeline": name, "error_c": c.error_c, "difference_c": c.difference_c, "t_s": c.t_s, "x_mm": c.x_mm,
         "y_mm": c.y_mm, "layer": c.layer, "until_s": c.until_s, "whole_span": c.whole_span, "dt_s": run.dt_s,
+        "unresolved_states": list(short),
         "text": (f"time-step error at most about {c.error_c:.3g} °C, at {c.t_s:g} s on {c.layer} at "
                  f"({c.x_mm:.2f}, {c.y_mm:.2f}) mm (against the same run at half the step, checked {span}); "
-                 f"a smaller dt_s than {run.dt_s:g} s lowers it, about in proportion")}
+                 f"a smaller dt_s than {run.dt_s:g} s lowers it, about in proportion"
+                 + (f"; {left_out}" if left_out else ""))}
 
 
 def _timeline(name: str, run: ThermalRun, limited: Sequence[str], top: int,
@@ -171,7 +231,8 @@ def transient_summary(result: ThermalTransientResult, options: ThermalTransientO
         "not_judged": not_judged,
         "limits": {**({} if options.max_board_c is None else {"max_board_c": options.max_board_c}),
                    **({"max_part_c": dict(options.max_part_c)} if options.max_part_c else {})},
-        "accuracy": [_accuracy(n, run) for n, run in result.runs.items() if run.check is not None],
+        "accuracy": [_accuracy(n, run, result.short_states(run)) for n, run in result.runs.items()
+                     if run.check is not None],
         "ambient_c": result.ambient_c, "start_c": result.start_c, "airflow_m_s": result.airflow_m_s,
         "h_w_m2k": result.h_w_m2k, "grid_mm": result.grid_mm, "grid_nx": result.grid_nx,
         "grid_ny": result.grid_ny, "grid_cells": result.grid_cells, "layers": list(result.layers),
@@ -229,11 +290,16 @@ def transient_text(doc: Mapping[str, Any]) -> List[str]:
         if t["parts_not_listed"]:
             lines.append(f"  {t['parts_not_listed']} cooler parts not listed (the CSV has them all)")
         lines.append(f"  {accuracy[name]['text']}" if name in accuracy else "  time-step error: not checked")
+        def found(v: Mapping[str, Any]) -> str:
+            if v["max_c"] is None:
+                return ""
+            error = "" if v["error_c"] is None else f" (time-step error there {v['error_c']:.3g} °C)"
+            return f": {v['max_c']:.2f} °C{error}"
         for v in (v for v in doc["verdicts"] if v["timeline"] == name):
             first = "" if v["first_exceeded_s"] is None else f", first over it at {v['first_exceeded_s']:g} s"
-            lines.append(f"  {v['status'].upper()} {_target(v['target'])}: {v['max_c']:.2f} °C, limit "
+            lines.append(f"  {v['status'].upper()} {_target(v['target'])}{found(v)}, limit "
                          f"{v['limit_c']:g} °C{first} ({v['source']})")
-        lines += [f"  NOT JUDGED {_target(e['target'])}, limit {e['limit_c']:g} °C: {e['reason']}"
+        lines += [f"  NOT JUDGED {_target(e['target'])}{found(e)}, limit {e['limit_c']:g} °C: {e['reason']}"
                   for e in doc["not_judged"] if e["timeline"] == name]
         lines += [f"  {label}: {t[key]}" for key, label in (("csv_file", "CSV"), ("png_file", "Curves"))
                   if t.get(key)]
@@ -292,6 +358,11 @@ def _figure(height: float, width: float = 8.0, dpi: int = 150):
     return fig
 
 
+def _plain(text: str) -> str:
+    """A name for matplotlib, which reads a pair of $ as mathematics."""
+    return text.replace("$", r"\$")
+
+
 def write_curves_png(result: ThermalTransientResult, options: ThermalTransientOptions, run: ThermalRun,
                      path) -> Path:
     """The timeline's temperatures (the hottest cell, the probes, the parts with a limit and the
@@ -301,21 +372,23 @@ def write_curves_png(result: ThermalTransientResult, options: ThermalTransientOp
     ax, low = fig.subplots(2, 1, sharex=True, height_ratios=(4, 1))
     ax.plot(run.times_s, run.board_max_c, color="0.15", lw=1.8, label="board, hottest cell")
     for p in run.probes:
-        ax.plot(run.times_s, p.t_c, ls="-.", lw=1.2, label=f"probe {p.probe.name}")
+        ax.plot(run.times_s, p.t_c, ls="-.", lw=1.2, label=_plain(f"probe {p.probe.name}"))
     refs = {b.name: b.ref for b in result.parts}
     ranked = sorted(run.parts, key=lambda p: (refs[p.name] not in options.max_part_c, -float(p.max_c.max())))
     for p in ranked[:PLOTTED_PARTS]:
-        [line] = ax.plot(run.times_s, p.max_c, lw=1.2, label=f"board under {p.name}")
+        [line] = ax.plot(run.times_s, p.max_c, lw=1.2, label=_plain(f"board under {p.name}"))
         if refs[p.name] in options.max_part_c:
             limit = options.max_part_c[refs[p.name]]
             ax.axhline(limit, color=line.get_color(), ls="--", lw=0.9,
-                       label=f"limit of {p.name}, {limit:g} °C")
+                       label=_plain(f"limit of {p.name}, {limit:g} °C"))
     if options.max_board_c is not None:
         ax.axhline(options.max_board_c, color="0.15", ls="--", lw=0.9,
                    label=f"limit of the board, {options.max_board_c:g} °C")
     ax.set_ylabel("board temperature (°C)")
     error = "" if run.check is None else f" (time-step error at most about {run.check.error_c:.2g} °C)"
-    ax.set_title(f"Board temperature over time — {run.name}{error}", fontsize=11)
+    left_out = short_states_text(result.short_states(run))
+    ax.set_title(_plain(f"Board temperature over time — {run.name}{error}"
+                        + (f"\n{left_out}" if left_out else "")), fontsize=11)
     ax.legend(fontsize=7.5)
     ax.grid(alpha=0.3)
     low.step(run.times_s[1:], run.heat_w[1:], where="pre", color="0.35", lw=1.2)
@@ -356,12 +429,12 @@ def write_maps_png(run: ThermalRun, saved: SavedMaps, scale: Tuple[float, float]
             ax.plot(closed[:, 0], closed[:, 1], color="0.35", lw=0.8)
         x, y, t = m.hottest()
         ax.scatter([x], [y], marker="x", s=40, c="#00bfff", zorder=5)
-        ax.set_title(f"{m.layer_name}: hottest cell {t:.2f} °C", fontsize=10)
+        ax.set_title(_plain(f"{m.layer_name}: hottest cell {t:.2f} °C"), fontsize=10)
         ax.set_aspect("equal")
         ax.set_xlabel("x (mm)")
         ax.set_ylabel("y (mm)")
     fig.colorbar(im, ax=list(axes), label="board temperature (°C)")
-    fig.suptitle(f"{run.name} at {saved.t_s:g} s", fontsize=11)
+    fig.suptitle(_plain(f"{run.name} at {saved.t_s:g} s"), fontsize=11)
     fig.savefig(path)
     return path
 

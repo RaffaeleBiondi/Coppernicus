@@ -16,7 +16,11 @@ results against your own judgement.
   part (CSV, PNG), maps at the instants you choose, a JSON summary. The parts' heat capacity comes from
   the box of their 3D model or from your number; the parts that add none (no 3D model, or marked DNP) are
   listed. The time-step error is always shown. Judged only against the limits you set
-  (`limits: max_board_c, max_part_c`), with the first instant over them. `--html` writes an offline page:
+  (`limits: max_board_c, max_part_c`), with the first instant over them. A limit passes only with the
+  time-step error added and with nothing in the run that could hide a peak (a state shorter than two time
+  steps, a load no copper reaches, a power tree that did not converge); otherwise it is not judged, with
+  the reason and the time step to try. A 3D model file that is damaged, too large or too slow to read
+  counts as no 3D model. `--html` writes an offline page:
   the curves with a readout and zoom, the saved maps under a time slider, the timelines compared
   ([html-report.md](docs/html-report.md#the-thermal-transient-page)). It is the board's temperature, not
   the chip's; the losses are fixed per state and the convection is one value for the run; the heat
@@ -31,9 +35,18 @@ results against your own judgement.
   target takes longer (about 20 % on small synthetic boards, more than twice as long on a long line
   among dense copper), and the estimate shown before it does not count this; a warm one does not
   ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
+- **Signal integrity: the extraction chooses its processes from the memory.** Without `--workers`,
+  the count is lowered to the number of solves of the channel's largest cut that the memory free
+  holds; the estimate says the count and why. A given `--workers` over that is kept, with a warning.
+  The app and the MCP server use the same rule.
+- **Signal integrity: large cuts take less memory**, with the same results, bit for bit. A synthetic
+  dense line at the full level with 2 workers peaked at about 1.4 GiB instead of 5.0 on macOS, where
+  part of the gain is a setting of the system's allocator that the other systems do not have.
 
 ### Fixed
 
+- **The app's Z0 profile shows its line on the dark theme.** A step that passed was drawn near-black on
+  the dark panel.
 - **SI accuracy target: a section's coupling window is decided for the whole section**, as at the full
   level. Where copper near one end of a section made its window grow, the cells away from it could stay
   at the narrower window and state less than their error (on synthetic boards up to 5.2 % against 4.1 %
@@ -43,6 +56,14 @@ results against your own judgement.
 - **SI accuracy target: a cut that cannot be taken at a grown window no longer stops the channel**: its
   cell stays at the starting window and is not judged.
 - The target's warning about sections at the window cap counts each section once, not once per cell.
+- **`solve --thermal` no longer passes a temperature limit when heat is missing**: with a load no copper
+  path reaches, or a power tree that did not converge, a limit that is not exceeded is not judged (exit 3)
+  and the reason names the load; a limit exceeded still fails. The tables no longer write "pass" on a layer
+  when the temperature is not judged.
+- **SI accuracy target: a missing IBIS file stops the run instead of falling back to the quick level.**
+  When the project names a driver model file that is not in your IBIS library, `si extract` at the target
+  (command line, MCP, app) solves nothing and names the file, the import command and the quick level. A
+  channel that has no edge time for another reason still runs the quick level and says so.
 - In the app, a PNG written by a run keeps its light colours when a plot is redrawn meanwhile.
 - In the app, Reload board asks before it drops a new channel that is not in the project yet.
 - **The conductor-loss estimate no longer changes between reliable and not reliable with the mesh.**

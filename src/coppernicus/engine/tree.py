@@ -272,6 +272,21 @@ def outer_converged(kt) -> bool:
     return not any(str(w).startswith(OUTER_NOT_CONVERGED) for w in kt.warnings)
 
 
+def loads_not_reached(setup, kt) -> List[str]:
+    """The loads that draw less than ``setup`` (KiPI's ``PISetup``) asks, as "U9 (3 A)" with the current
+    left out: KiPI solves without a load that has no copper path to its source or to ground. A load KiPI
+    adds itself (the input of a regulator whose rail is excluded) is named alone: its current is KiPI's."""
+    asked = {load.name: abs(load.total_current()) for load in setup.loads}
+    out = []
+    for ld in kt.loads:
+        amps = asked.get(ld.name, 0.0) - abs(ld.current)
+        if ld.name in asked and amps > 1e-9 * asked[ld.name]:
+            out.append(f"{ld.name} ({amps:.4g} A)")
+        elif ld.name not in asked and ld.status == DISCONNECTED:
+            out.append(ld.name)
+    return out
+
+
 #: The fixed wording of KiPI's note when more than one source holds a ground at 0 V
 #: (kipi/dc/pi/tree.py:239-246): "<ground>: <their names, joined by ', '> all hold ...".
 TIED_OFF_TAIL = " all hold their ground pins at 0 V, as if their grounds were tied off the board"
@@ -332,7 +347,7 @@ def convert_tree(board: Board, project: Project, setup, kt, seconds: float,
     out = TreeResult(assumptions=assumptions,
                      warnings=with_board_warnings(board, notes + kipi_tree_warnings(kt)),
                      stats={"seconds": seconds, "groups": float(len(kt.groups))},
-                     converged=outer_converged(kt))
+                     converged=outer_converged(kt), not_reached=loads_not_reached(setup, kt))
     node_net: Dict[str, Tuple[np.ndarray, List[str]]] = {}     # each group's net per mesh node
     for label, g in kt.groups.items():
         res = out.groups[key_of[label]] = _group(board, key_of[label], g, assumptions)

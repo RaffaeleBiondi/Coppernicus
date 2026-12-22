@@ -1728,22 +1728,27 @@ def _thermal_verdict_row(v: Mapping[str, Any]) -> str:
     return (f"<tr><td>{e(v.get('timeline'))}</td><td>{e(target)}</td>"
             f"<td class=num>{e(n(v.get('limit_c'), 'g'))}</td>"
             f"<td class=num>{e(n(v.get('max_c'), '.2f'))}</td>"
+            f"<td class=num>{e(n(v.get('error_c'), '.3g'))}</td>"
             f"<td class=num>{e(n(v.get('first_exceeded_s'), 'g'))}</td>"
             f"<td class={cls}>{e(word)}</td><td>{e(v.get('source'))}</td></tr>")
 
 
 def _thermal_error_lines(result) -> List[str]:
-    """Each timeline's time-step error (its dt/2 check): how much, when, where, and up to when."""
+    """Each timeline's time-step error (its dt/2 check): how much, when, where, up to when, and the states
+    too short for it."""
+    from coppernicus.thermal_transient_doc import short_states_text
     out = []
     for name, run in result.runs.items():
-        c = run.check
+        c, left_out = run.check, short_states_text(result.short_states(run))
+        left_out = f" {left_out[0].upper()}{left_out[1:]}." if left_out else ""
         if c is None:
-            out.append(f"{name}: not checked (time step {run.dt_s:g} s).")
+            out.append(f"{name}: not checked (time step {run.dt_s:g} s).{left_out}")
             continue
         until = ("compared over the whole span" if c.whole_span else
                  f"compared only up to {c.until_s:g} s, not checked after")
         out.append(f"{name}: about {c.error_c:.2g} °C at its worst, at {c.t_s:g} s, "
-                   f"({c.x_mm:.1f}, {c.y_mm:.1f}) mm on {c.layer} (time step {run.dt_s:g} s, {until}).")
+                   f"({c.x_mm:.1f}, {c.y_mm:.1f}) mm on {c.layer} (time step {run.dt_s:g} s, {until})."
+                   f"{left_out}")
     return out
 
 
@@ -1836,10 +1841,10 @@ def write_thermal_transient_report(result, doc: Mapping[str, Any], path, *, proj
     :class:`coppernicus.thermal_transient.ThermalTransientResult`) and ``doc``, its document. The curves
     of every timeline with their load states, the saved maps under a time slider, one target compared
     across the timelines, the time-step error, the heat capacities, the assumptions and the warnings.
-    Verdicts are ``doc["verdicts"]`` alone (each: timeline, target, limit_c, max_c, first_exceeded_s,
-    status, source), with the limits of ``doc["not_judged"]`` (timeline, target, limit_c, reason,
-    source), which are never a pass; ``doc["warnings"]`` and ``doc["assumptions"]`` default to the
-    result's."""
+    Verdicts are ``doc["verdicts"]`` alone (each: timeline, target, limit_c, max_c, error_c,
+    first_exceeded_s, status, source), with the limits of ``doc["not_judged"]`` (timeline, target, limit_c,
+    max_c, error_c, reason, source), which are never a pass; ``doc["warnings"]`` and
+    ``doc["assumptions"]`` default to the result's."""
     e = _si_esc
     data = _thermal_data(result, doc, outline)
     verdicts = doc.get("verdicts") or []
@@ -1874,11 +1879,15 @@ def write_thermal_transient_report(result, doc: Mapping[str, Any], path, *, proj
         *_page_top(head, where, "\n".join([NOISE_PAGE_CSS, _asset("si_plots.css"),
                                            _asset("thermal_transient.css")])),
         f'<p class="verdict {cls}">{e(words)}</p>',
-        _si_table("Limits", ("Timeline", "Where", "Limit (°C)", "Highest (°C)", "First exceeded (s)",
-                             "Verdict", "Limit from"), judged) if judged else "",
+        _si_table("Limits", ("Timeline", "Where", "Limit (°C)", "Highest (°C)",
+                             "Time-step error there (°C)", "First exceeded (s)",
+                             "Verdict", "Limit from"), judged,
+                  "Pass: the highest temperature is within the limit, with the time-step error there added.")
+        if judged else "",
         '<div class="tt-error"><b>Time-step error of the results below</b>', errors,
-        "<p class=muted>Accuracy, never a verdict: from the same run at half the time step. It covers the "
-        "time step only, not the heat capacities, the convection or the grid.</p></div>",
+        "<p class=muted>Accuracy, never a verdict: from the same run at half the time step. A limit passes "
+        "only with it added. It covers the time step only, not the heat capacities, the convection or the "
+        "grid.</p></div>",
         f"<h3>Warnings</h3><ul>{warns}</ul>" if warns else "",
         *_thermal_plots_html(result, data),
         "<section><h2>Highest and final temperatures</h2>",

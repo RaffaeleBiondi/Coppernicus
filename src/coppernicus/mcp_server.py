@@ -93,8 +93,9 @@ They and si_export_spice take target_pct (5, opt-in, not with quick or super_qui
 project's si.options.target_pct): rise-time cells of at most a tenth of the channel's edge (a single
 piece may be longer), each Z0 judged as its average +- its stated error (faster than quick cold,
 seconds warm; at the target's cells a piece without a reliable estimate is not judged whatever its
-length, its cell is split around it); a channel with no edge time runs the quick level and says so
-(its target.fallback). Never invent an edge time.
+length, its cell is split around it); a channel with no edge time runs the quick level and says so (its
+target.fallback), but si_extract stops with si_ibis_not_in_library, before any solve, when the driver's
+model file is not in the library: show the user the hint's ways out. Never invent an edge time.
 target_pct 0 runs the full level (the reference) even when the project sets si.options.target_pct.
 Change quick_error_pct, merge_tolerance_pct or target_pct only when the user asks.
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in
@@ -981,10 +982,14 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
         temperature), the convection is one value for the whole run. The heat capacities are estimates,
         not calibrated: the times are less certain than the settled temperatures, and the parts listed in
         warnings add no heat capacity. verdicts only against limits the user set (thermal: transient:
-        limits: max_board_c, max_part_c), with first_exceeded_s; never invent a limit; not_judged is
-        never a pass. accuracy: the time-step error of each timeline (error_c, when and where; lower
-        dt_s to reduce it), to give with the result. Heavy: sized first, in `estimate`; over this
-        machine's memory nothing is solved and the call is refused (solve_too_large) unless
+        limits: max_board_c, max_part_c), with first_exceeded_s; never invent a limit. A limit passes
+        only when the maximum plus the time-step error there (error_c) is within it, every state with
+        heat lasts two time steps or more, the check covers the whole timeline, every power tree
+        converged and every load is reached; else it is in not_judged with the reason, never a pass, and
+        dt_s_needed (when set) is the dt_s to solve again with. accuracy: the time-step error of each
+        timeline (error_c, when and where; lower dt_s to reduce it) and unresolved_states (too short for
+        the step: their peak is not known), to give with the result. Heavy: sized first, in `estimate`;
+        over this machine's memory nothing is solved and the call is refused (solve_too_large) unless
         confirm_large. Files go to this server's output folder."""
         bridge = _Bridge(ctx)
         return _call("solve_thermal_transient", session.solve_thermal_transient, project_path, timelines,

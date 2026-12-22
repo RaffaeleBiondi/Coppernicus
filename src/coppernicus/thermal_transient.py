@@ -33,6 +33,9 @@ TIME_EPS = 1e-6
 #: An energy balance off by more than this share of the energy that moved is warned of: the
 #: scheme's own balance is exact, so only a bad factorization gives it.
 ENERGY_TOLERANCE = 1e-6
+#: A state that heats the board for fewer steps than this has its peak averaged away, in the run at
+#: dt/2 nearly as much: the dt/2 check does not show it.
+MIN_STATE_STEPS = 2.0
 
 
 # ---------------------------------------------------------------------- what it takes
@@ -159,6 +162,14 @@ def check_request(request: ThermalTransientRequest) -> Dict[str, float]:
     return spans
 
 
+def round_down(x: float) -> float:
+    """``x`` to three digits, never above it: a time step to suggest."""
+    if not x > 0:
+        return 0.0
+    mag = 10.0 ** (math.floor(math.log10(x)) - 2)
+    return float(f"{math.floor(x / mag * (1 + 1e-12)) * mag:.3g}")
+
+
 # ---------------------------------------------------------------------- what it gives
 
 @dataclass(frozen=True)
@@ -226,6 +237,9 @@ class StateHeat:
     heat_by_kind_w: Dict[str, float]         # copper, vias, DC connections, VRM conversion, loads
     converged: bool
     warnings: List[str] = field(default_factory=list)
+    # Loads with no copper path to their source, or to ground, and the current left out: their heat is
+    # missing, so the temperatures are too low.
+    not_reached: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -240,6 +254,8 @@ class PartCurve:
     name: str                                # PartBody.name
     max_c: np.ndarray                        # (n + 1,) °C
     mean_c: np.ndarray
+    error_c: Optional[float] = None          # TimeStepCheck.error_c of these cells alone; None: not checked
+    between_c: float = 0.0                   # as ThermalRun.between_c, of max_c
 
 
 @dataclass
@@ -251,7 +267,9 @@ class SavedMaps:
 
 @dataclass
 class TimeStepCheck:
-    """The run against the same run at dt/2: a statement of accuracy, never a verdict."""
+    """The run against the same run at dt/2: a statement of accuracy. It fails no limit; a limit passes
+    only with this error added. It does not see the peak of a state too short for the step
+    (:meth:`ThermalTransientResult.short_states`)."""
     until_s: float                           # compared from 0 s to here
     whole_span: bool
     difference_c: float                      # largest |T(dt) − T(dt/2)|, any cell, layer and step
@@ -307,6 +325,9 @@ class ThermalRun:
     saved: List[SavedMaps]
     check: Optional[TimeStepCheck]           # None: check_until_s was 0
     energy: EnergyBalance
+    # How far above board_max_c's largest value the hottest cell may have been at a change of state inside
+    # a step, which no step's end shows: the rise of the step before, carried on to the change.
+    between_c: float = 0.0
 
     def part(self, name: str) -> Optional[PartCurve]:
         return next((p for p in self.parts if p.name == name), None)
@@ -333,7 +354,23 @@ class ThermalTransientResult:
     estimate: TransientEstimate
     warnings: List[str] = field(default_factory=list)
     assumptions: List[str] = field(default_factory=list)
-    stats: Dict[str, Any] = field(default_factory=dict)      # seconds: dc_s, model_s, transient_s
+    stats: Dict[str, Any] = field(default_factory=dict)      # seconds: parts_s, dc_s, model_s, transient_s
+
+    def short_states(self, run: ThermalRun) -> Dict[str, float]:
+        """The states that heat the board in ``run`` for less than :data:`MIN_STATE_STEPS` time steps at a
+        stretch, each with its shortest stretch (s)."""
+        out: Dict[str, float] = {}
+        k = 0
+        while k < len(run.timeline):
+            state, start = run.timeline[k].state, run.timeline[k].t0_s
+            while k + 1 < len(run.timeline) and run.timeline[k + 1].state == state:
+                k += 1
+            lasts = run.timeline[k].t1_s - start
+            if (state is not None and self.states[state].heat_w
+                    and lasts < MIN_STATE_STEPS * run.dt_s * (1 - TIME_EPS)):
+                out[state] = min(lasts, out.get(state, lasts))
+            k += 1
+        return out
 
     def parts_without_capacity(self) -> List[PartBody]:
         return [p for p in self.parts if p.source == NO_CAPACITY]

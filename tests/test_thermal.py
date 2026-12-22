@@ -529,6 +529,26 @@ def test_an_unsettled_solve_fails_over_a_limit_and_is_not_judged_under_it(demo_t
     assert "+3V3 did not converge" in v.not_judged[0]["reason"]
 
 
+def test_a_power_tree_that_did_not_converge_passes_no_limit(demo_tree):
+    """Any group (its losses are heat, wherever the hottest copper is) and the iteration over the rails
+    and grounds; a limit exceeded still fails."""
+    tree = copy.deepcopy(demo_tree)
+    tree.converged = False
+    apply_thermal_limits(tree, ThermalOptions(max_temp_c=100.0))
+    v = thermal_verdict(tree)
+    assert v.verdict == "not_judged" and [r.passed for r in tree.thermal.copper] == [None, None]
+    assert v.not_judged[0]["reason"] == "the power-tree iteration did not converge"
+    apply_thermal_limits(tree, ThermalOptions(max_rise_c=0.1))
+    assert thermal_verdict(tree).verdict == "fail"
+    tree = copy.deepcopy(demo_tree)
+    apply_thermal_limits(tree, ThermalOptions(max_temp_c=100.0))
+    assert thermal_verdict(tree).verdict == "pass"
+    tree.groups["+5V"] = copy.copy(tree.groups["+3V3"])
+    tree.groups["+5V"].converged = False
+    assert all(row.group != "+5V" for row in tree.thermal.copper)     # no layer's hottest copper is its
+    assert "group +5V did not converge" in thermal_verdict(tree).not_judged[0]["reason"]
+
+
 def test_the_grid_peak_over_a_limit_is_named_but_not_judged(demo_tree):
     tree = copy.deepcopy(demo_tree)
     temp = tree.thermal

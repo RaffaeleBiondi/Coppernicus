@@ -174,6 +174,10 @@ numbers are the same (see [The same numbers](#the-same-numbers)).
    report with its interactive plots) to a folder. The ngspice export is not in the app: use
    `si export --spice` or the MCP tool.
 
+![The Channel page on the si-relaxed example: a PASS verdict and its cards, the board map with the channel highlighted, the Z0 profile between its two limits, the section table, the cross-section of the selected cut, and the SI setup panel](images/si-1-channel.png)
+
+![The Waveforms page on the same project: a PASS verdict and its cards, and the waveforms at the driver U1.1 and the receiver U2.1, with the receiver's VIH and VIL lines](images/si-2-waveforms.png)
+
 The **Crosstalk** page comes with 0.7.0. SI is not in the GitHub Action (see above).
 
 ### The same numbers
@@ -211,15 +215,29 @@ nothing and exits 0. `--json` prints one JSON document on stdout (the same data 
 holds the same document); progress and estimates go to stderr. `--out` defaults to `results/` next
 to the project file; outputs never overwrite an input (board, project, IBIS file).
 
-`--workers N`: processes for the cross-sections to solve. The default is the CPUs but one, at most
-6 (`service.si.MAX_WORKERS`); a channel with few cuts is extracted in one process; the packaged app
-uses one. With several processes, the cut extractions and the 2h solves of the
-[section merge](#the-relevance-distance-and-the-section-merge) run under a memory admission
-(`engine/si/extract.py`, `_Runner`): the jobs are grouped by kind and by the width of their window
-(one group per octave) and run narrowest first. A job of a group not yet weighed runs alone; the
-largest peak memory a worker reports after a job of the group becomes its weight. Jobs of weighed
-groups then run together while their weights add up to no more than the memory free at the start of
-the batch less 2 GiB, at least one and at most N at a time. The results do not depend on the order.
+`--workers N`: processes for the cross-sections to solve. Without it, the count is chosen per
+channel: the CPUs but one, at most 6 (`service.si.MAX_WORKERS`), lowered to the number of solves of
+the channel's largest cut that the memory holds (`service.si.workers_for_memory`). The memory is
+what is free when the estimate is made, less 2 GiB; macOS gives no figure for it, so half of the
+machine's memory stands in. The memory of a solve is estimated from its cut before it is meshed
+(`engine/si/solve_memory.py`): the mesh nodes from the outlines of the signal copper in the window
+and the level's mesh, then the bytes from the nodes and the number of signal conductors. On the 2h
+meshes of 330 cuts of a dense board the nodes were 0.96 to 1.24 of the real ones for nine cuts in
+ten; the bytes were fitted on 16 synthetic solves on macOS (UNVERIFIED on Linux and Windows). The
+estimate printed before the run says the count and why (`workers`, `workers_why`,
+`worker_memory_bytes`); the app and the MCP server, which take no count, use the same rule. A given
+N is kept; when it is over what the memory holds, the estimate and the result's warnings say so
+(`workers_warning`). A channel with few cuts is extracted in one process; the packaged app uses one.
+
+The estimate looks at the cuts of the default window; a grown window's cuts take more. So, with
+several processes, the cut extractions and the 2h solves of the
+[section merge](#the-relevance-distance-and-the-section-merge) also run under a memory admission
+(`engine/si/extract.py`, `_Runner`): the jobs are grouped by kind and by their estimated memory (one
+group per octave) and run lightest first. A job of a group not yet weighed runs alone; the largest
+peak memory a worker reports after a job of the group becomes its weight. A job counts for its
+group's weight or its own estimate, the larger. Jobs of weighed groups then run together while they
+add up to no more than the memory free at the start of the batch less 2 GiB, at least one and at
+most N at a time. The results do not depend on the order.
 A worker's peak memory never goes down, so a worker that ran a heavy job would make every later
 group look as heavy: before a batch whose lightest group weighs less than the largest peak a worker
 has reported, the workers are replaced by fresh ones (about a quarter of a second each), so each
@@ -227,7 +245,9 @@ weight is the job's own. The cut extractions, the 2h solves and every other batc
 results, bit for bit; only their grouping changes (`_Runner` in `engine/si/extract.py`).
 A worker's peak memory is read with `resource` on macOS and Linux, and on Windows as its peak
 working set through psapi (`GetProcessMemoryInfo`); where it cannot be read, no group is ever
-weighed, so every job runs alone.
+weighed, so every job runs alone. On macOS the workers start with `MallocLargeCache=0` (unless your
+environment sets it): the system's allocator otherwise keeps freed blocks in the process, and a
+large cut's peak is about twice as high (the same time and the same results).
 
 `-v` (and the MCP tools' progress notifications) shows each batch of solves of an extraction as it
 runs: the relevance distance's cuts, each window-growth round's coupling probes, the section merge's
@@ -721,7 +741,10 @@ representatives, which are not built. `quick_error_pct`, `merge_tolerance_pct` a
 [Ramp] over its corners, a simple driver's `edge_10_90_s` / 0.8, and the stimulus' ramp, as `si solve`
 takes it. A channel with no edge time (a driver without a model, an edge that cannot be read) is never
 given a default one: it runs the quick level instead, its sections judged against 5 %, and its
-document says so (a warning, an assumption and `target.fallback`).
+document says so (a warning, an assumption and `target.fallback`). A driver whose model file is not in
+your IBIS library is different: `si extract` at the target stops before any solve, for every channel
+asked (`si_ibis_not_in_library`, exit 3), and names the file. Import it with `coppernicus si ibis import
+FILE`, or ask for the quick level with `--quick`.
 
 **The cells.** Each piece of the line (the walk's sections, split while they vary along their length)
 gets an 8h profile: the 8h solves of its start, middle and end cuts, averaged per length (Simpson on
@@ -1036,6 +1059,10 @@ With `--target 5` (0.6.1), a ~9 cm line on a dense board: about 21 min cold (2 w
 35 s warm, `si solve` with an IBIS driver about 35 s warm; about 90 % of its length was within the
 target (the quick level: about 84 %). About 8 mm of it (pieces without a reliable estimate, most of
 them under 0.1 mm) was not judged, so its Z0 verdict was not judged.
+
+Large cuts take less memory since then. On a synthetic dense line (full level, cold, macOS) the
+whole process tree peaked at about 1.4 GiB with 2 workers (5.0 before) and 2.2 GiB with 6, with the
+same results. The real line's figures above are 0.6.1's.
 
 ## Validation
 

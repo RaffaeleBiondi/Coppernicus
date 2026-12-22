@@ -201,11 +201,12 @@ solve's estimate. In CI, the Action's `tolerance` input writes it with the other
 `<out>/<project>_thermal_transient_report.html`), for every timeline solved. From the top:
 
 - **The verdict**, only against the temperature limits you set: each limit with the highest
-  temperature, when it was first exceeded and where the limit comes from. A limit that could not be
+  temperature, the time-step error there (a limit passes only with it added), when it was first exceeded and where the limit comes from. A limit that could not be
   judged is listed with its reason, and then the page says *not judged*, or *FAIL* when another limit
   fails: never *PASS*. Without a limit it says *not judged* too.
 - **The time-step error** of each timeline, from the same run at half the time step: how much, when
-  and where it was largest, and up to when it was checked. It is an accuracy, never a verdict. It
+  and where it was largest, up to when it was checked, and the states too short for it. It is an
+  accuracy, never a verdict. It
   does not cover the heat capacities, the convection or the grid.
 - **Temperature over time**, one plot per timeline, all on one temperature scale: the board's
   hottest cell, the probes, and the board under the hottest parts and under the parts with a limit.

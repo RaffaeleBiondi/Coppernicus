@@ -73,7 +73,9 @@ Method (owner rulings of Task 1.8 and of its fix round):
   says so), the same in a run of some of the channels.
 * ``settings.copper_thickness_mm`` (a PI what-if) is not applied to SI: a warning says so.
 * Workers (ruling 2): 1 in the packaged app whatever is asked; else the caller's count (at most
-  the CPU count), else :func:`default_workers` (the CPUs but one, at most :data:`MAX_WORKERS`); a
+  the CPU count), else :func:`default_workers` (the CPUs but one, at most :data:`MAX_WORKERS`),
+  lowered channel by channel to the solves of its largest cut that the memory free then holds
+  (:func:`workers_for_memory`); a caller's count is kept, with a warning when it is over that. A
   channel with fewer than :data:`POOL_MIN_CUTS` cuts to solve is extracted in one process. The
   engine's default stays 1.
 * A board without a stackup (no dielectric thickness and epsilon_r to cut with) is refused
@@ -86,8 +88,10 @@ Method (owner rulings of Task 1.8 and of its fix round):
   (``range_solves_count``, ``range_cached_count``; Step E review W I2); ``total_to_solve_count`` is
   the sum. ``quick`` counts the quick level's cuts (cached apart). Its time is
   :data:`SECONDS_PER_CUT` per solve counted (a 2h solve takes less), a figure measured on the
-  synthetic boards of Tasks 1.5 and 1.8 (one process), not a bound. Memory per cut is small (one 2D
-  cross-section), so no extraction is refused as too large.
+  synthetic boards of Tasks 1.5 and 1.8 (one process), not a bound. ``worker_memory_bytes`` is the
+  memory one solve of its largest cut to solve is expected to take at the default window
+  (:mod:`coppernicus.engine.si.solve_memory`); a grown window's cuts take more, and the extractor's
+  pool admits them by their own. No extraction is refused as too large.
 """
 
 from __future__ import annotations
@@ -97,6 +101,7 @@ import json
 import math
 import os
 import re
+import sys
 import time
 import warnings
 from collections import Counter
@@ -134,6 +139,7 @@ from coppernicus.engine.si.extract import (
     variation_limit_pct,
 )
 from coppernicus.engine.si.sections import PathCutter
+from coppernicus.engine.si.solve_memory import ONE_PROCESS_FACTOR, cut_bytes
 from coppernicus.engine.si.stackup import (
     DielectricOverride,
     MaterialOverrides,
@@ -240,14 +246,77 @@ ASSUMPTIONS = (
 )
 
 
+class WorkerCount(int):
+    """A process count that knows whether the caller ``given`` it (:func:`resolve_workers`): a default one is
+    lowered to what the memory holds, a given one is kept and warned about (:func:`workers_for_memory`; a
+    plain int counts as given)."""
+    given = True
+
+    @classmethod
+    def default(cls, n: int) -> "WorkerCount":
+        out = cls(n)
+        out.given = False
+        return out
+
+
 def default_workers() -> Tuple[int, str]:
-    """The extraction's process count when the caller gives none, and the policy that chose it."""
+    """The extraction's process count when the caller gives none, before the memory lowers it, and the policy
+    that chose it."""
     from coppernicus import bootstrap_triangle
     if bootstrap_triangle.frozen():
         return 1, "1: the packaged app extracts in its own process (no process pool in a frozen app)"
     n = max(1, min(MAX_WORKERS, (os.cpu_count() or 1) - 1))
-    return n, (f"{n}: the CPUs but one, at most {MAX_WORKERS}; a channel with fewer than {POOL_MIN_CUTS} "
-               "cuts to solve is extracted in one process")
+    return n, (f"{n}: the CPUs but one, at most {MAX_WORKERS}, fewer where the memory free does not hold "
+               f"that many solves of a channel's largest cut; a channel with fewer than {POOL_MIN_CUTS} cuts "
+               "to solve is extracted in one process")
+
+
+def free_memory_bytes() -> Optional[int]:
+    """The memory free now (``engine.ac.free_memory_bytes``: on macOS half of the machine's; None where it
+    cannot be read)."""
+    from coppernicus.engine.ac import free_memory_bytes as free
+    return free()
+
+
+def workers_for_memory(asked: int, cuts_to_solve: int, solve_bytes: float) -> Tuple[int, str, Optional[str]]:
+    """(the processes a channel's extraction uses, why, a warning or None). ``asked``: the count of
+    :func:`resolve_workers`; ``solve_bytes``: the memory one solve of the channel's largest cut to solve is
+    expected to take. The memory for solves is what is free now less the extractor's margin
+    (``engine.si.extract.ADMISSION_MARGIN_BYTES``). A default count is lowered to the solves that fit in it
+    (at least one); a given count (:class:`WorkerCount`) is kept and warned about when it is over."""
+    given = getattr(asked, "given", True)
+    free = free_memory_bytes()
+    margin = engine_extract.ADMISSION_MARGIN_BYTES
+    room = math.inf if free is None else max(free - margin, 0)
+    gb = 2 ** 30
+    each = f"the largest cut's solve takes about {solve_bytes / gb:.2g} GB"
+    held = "" if free is None else (
+        f"{free / gb:.3g} GB counted as free"
+        f"{' (half of the memory, on macOS)' if sys.platform == 'darwin' else ''}"
+        f" less {margin / gb:.3g} GB kept back")
+    one_more = (f" (up to {ONE_PROCESS_FACTOR:g} times that in one process)" if ONE_PROCESS_FACTOR > 1.0
+                else "")
+    fit = asked if solve_bytes <= 0 or room == math.inf else max(1, int(room // solve_bytes))
+    n = int(asked)
+    if cuts_to_solve < POOL_MIN_CUTS:
+        n, why = 1, f"fewer than {POOL_MIN_CUTS} cuts to solve"
+    elif n > fit and not given:
+        n, why = fit, f"chosen from the memory: {each}, {held}; the CPUs would allow {int(asked)}"
+    elif given:
+        why = "given by the caller"
+    elif n == 1:
+        why = "this machine or the packaged app runs one"
+    else:
+        why = (f"the CPUs but one, at most {MAX_WORKERS}; {each}, "
+               + ("the memory free could not be read" if free is None else "which the memory free holds"))
+    warning = None
+    if n > fit:
+        warning = (f"{n} workers asked: {each} and {held} hold {fit} at a time; the extractor runs the heavy "
+                   f"cuts fewer at a time (leave the count out, or give at most {fit})")
+    elif solve_bytes * (ONE_PROCESS_FACTOR if n == 1 else 1.0) > room:
+        warning = (f"{each}{one_more}, and {held} do not hold it: the extraction may be slow (memory swapped "
+                   "to disk)")
+    return n, why, warning
 
 
 # ---------------------------------------------------------------------- the proposal
@@ -1017,13 +1086,15 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     distance's cuts (section merging: full extractions, shared by every channel with that layer situation)
     and, with ``material_ranges`` (si extract's D6 ranges), the 2h solves of the ranges (Step E review W I2;
     ``engine.si.variants.range_solves``), each from cache keys only; ``total_to_solve_count`` is their sum.
+    ``max_workers``: :func:`resolve_workers`' count, which :func:`workers_for_memory` keeps or lowers
+    (``workers``, ``workers_why``, ``workers_warning``).
     ``no_edge``: an accuracy-target run whose channel has no edge time, so it runs the quick level (D3): the
     quick level's cuts are counted and the text says so."""
     from coppernicus.engine.si.variants import range_level, range_solves
     fallback = settings.target_pct is not None and no_edge
     if fallback:
         settings = engine_extract.target_fallback_settings(settings)
-    keys, rel_keys, cuts = set(), set(), {}
+    keys, rel_keys, cuts = {}, set(), {}                # keys: cache key -> its cut
     for leg in plan.legs:
         if leg.path.track_length_mm <= EPS_MM:
             continue
@@ -1034,17 +1105,21 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
                 cutters[leg.index] = cutter
         cs = cutter.sections(window_mm)
         kind = "extraction" if settings.target_pct is None else "8h"     # a target: its 8h profile
-        keys |= {cache_key(c, settings, kind=kind) for c in cs.cuts.values()}
+        keys.update({cache_key(c, settings, kind=kind): c for c in cs.cuts.values()})
         cuts.update({c.key: c for c in cs.cuts.values()})
         if engine_extract._SECTMERGE:
             rel_keys |= relevance_cut_keys(cutter, cs.sections, settings)
-    cached = sum(1 for k in keys if cache.get(k) is not None)
-    todo = len(keys) - cached
+    missing = [c for k, c in keys.items() if cache.get(k) is None]
+    cached, todo = len(keys) - len(missing), len(missing)
     rel_todo = sum(1 for k in rel_keys if cache.get(k) is None)
     ranges = (range_solves(list(cuts.values()), stackup, settings, cache) if material_ranges else
               {"ranged_defaults_count": 0, "range_solves_count": 0, "range_cached_count": 0})
     total = todo + rel_todo + ranges["range_solves_count"]
-    workers = max_workers if todo >= POOL_MIN_CUTS else 1
+    # A target's profile (8h) is light: its heavy solves are the cells' representatives (2h), any of the cuts.
+    finest = engine_extract.finest_refinement(settings)
+    heavy = missing if settings.target_pct is None or not missing else list(cuts.values())
+    largest = max((cut_bytes(c, settings.mesh, finest) for c in heavy), default=0.0)
+    workers, why, memory_warning = workers_for_memory(max_workers, todo, largest)
     seconds = total * SECONDS_PER_CUT
     text = (f"{len(plan.legs)} leg(s), {len(keys)} distinct cut(s) at the default window, {cached} cached: "
             f"{todo} to solve")
@@ -1064,12 +1139,15 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
                  f"{ranges['ranged_defaults_count']} cited default(s) (D6: each cut that carries one, at "
                  "both ends of its range and at its nominal, the nominal shared with the merge; merging "
                  f"lowers it), {ranges['range_cached_count']} cached")
-    text += (f": {total} solve(s) in all, about {seconds:.0f} s in one process ({workers} used; each "
+    text += (f": {total} solve(s) in all, about {seconds:.0f} s in one process (each "
              f"counted at a full cut's {SECONDS_PER_CUT:g} s, a 2h solve takes less; window growth and "
-             "subdivision can add cuts and their solves)")
+             f"subdivision can add cuts and their solves); {workers} worker(s) used: {why}")
+    if memory_warning:
+        text += f"; warning: {memory_warning}"
     return {"legs": len(plan.legs), "distinct_cuts": len(keys), "cached_cuts": cached, "cuts_to_solve": todo,
             "relevance_cut_count": len(rel_keys), "relevance_to_solve_count": rel_todo, **ranges,
-            "total_to_solve_count": total, "time_s": seconds, "workers": workers, "text": text}
+            "total_to_solve_count": total, "time_s": seconds, "workers": workers, "workers_why": why,
+            "workers_warning": memory_warning, "worker_memory_bytes": int(largest), "text": text}
 
 
 def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, workers: Optional[int] = None,
@@ -1089,11 +1167,11 @@ def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, wo
     stackup = project_stackup(board, proj, path.name)
     settings = project_settings(proj, quick, super_quick, target_pct)
     n, policy = resolve_workers(workers)
+    edges = target_edges(board, proj, plans) if settings.target_pct is not None else {}
     out = []
     for p in plans:
         try:
-            no_edge = (settings.target_pct is not None
-                       and channel_edge_s(board, proj, proj.si.channel(p.name))[0] is None)
+            no_edge = p.name in edges and edges[p.name][0] is None
             out.append(dict(extraction_estimate(board, p, stackup, settings, proj.si.options.window_mm,
                                                 default_cache(), n, material_ranges=material_ranges,
                                                 no_edge=no_edge),
@@ -1110,19 +1188,21 @@ def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, wo
 
 
 def resolve_workers(workers: Optional[int]) -> Tuple[int, str]:
-    """The caller's count (at most the CPU count; 1 in the packaged app), else the default policy."""
+    """The caller's count (at most the CPU count; 1 in the packaged app), else the default policy (the count
+    a :class:`WorkerCount`, which says which)."""
     if workers is None:
-        return default_workers()
+        n, policy = default_workers()
+        return WorkerCount.default(n), policy
     if not (isinstance(workers, int) and not isinstance(workers, bool) and workers >= 1):
         raise ServiceError(E.INVALID_INPUT, f"workers must be a whole number of at least 1, not {workers!r}",
                            "leave it out for the default policy")
     from coppernicus import bootstrap_triangle
     if bootstrap_triangle.frozen():
-        return 1, f"1: the packaged app extracts in its own process ({workers} asked)"
+        return WorkerCount.default(1), f"1: the packaged app extracts in its own process ({workers} asked)"
     cpus = os.cpu_count() or 1
     if workers > cpus:
-        return cpus, f"{cpus}: given by the caller ({workers}), at most the CPU count"
-    return workers, f"{workers}: given by the caller"
+        return WorkerCount(cpus), f"{cpus}: given by the caller ({workers}), at most the CPU count"
+    return WorkerCount(workers), f"{workers}: given by the caller"
 
 
 # ---------------------------------------------------------------------- what the app holds (0.6.x Task 2.1)
@@ -1312,7 +1392,7 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
     legs: List[SiLeg] = []
     exts: List[Any] = []
     assumptions: List[str] = []
-    warnings = list(plan.warnings)
+    warnings = list(plan.warnings) + [w for w in (estimate.get("workers_warning"),) if w]
     timing: Dict[str, float] = {}
     counts: Counter = Counter()
     capped: set = set()                    # (layer, window) of the sections at the window's cap
@@ -1632,7 +1712,8 @@ def channel_edge_s(board, project: Project, ch: SiChannel) -> Tuple[Optional[flo
     """The channel's edge t_r (0-100 %, s) for an accuracy target's cells (0.6.x Task 3.2, D3), as
     :func:`solve_si` takes it: the shortest of the driver's edge (its IBIS [Ramp] over its corners, or a
     simple driver's ``edge_10_90_s``) and the stimulus' ramp; (None, why) when the channel gives none or it
-    cannot be read (never a default edge)."""
+    cannot be read (never a default edge). A driver's model file that is not in the IBIS library raises
+    its :class:`_IbisProblem` (:func:`target_edges`)."""
     from coppernicus.engine.si import solve as so
     from coppernicus.engine.si.stimulus import StimulusError, build_stimulus
     d = ch.driver
@@ -1658,8 +1739,34 @@ def channel_edge_s(board, project: Project, ch: SiChannel) -> Tuple[Optional[flo
                 else None)
         return so.shortest_rise_0_100_s({"stimulus": None if stim is None else stim.ramp_s, d.pin: edge})
     except (ChannelBlocked, ServiceError, StimulusError, EngineError, ValueError) as e:
+        if isinstance(e, _IbisProblem) and e.code == E.SI_IBIS_NOT_IN_LIBRARY:
+            raise
         text = getattr(e, "text", None) or getattr(e, "message", None) or str(e)
         return None, f"the driver's edge could not be read ({text})"
+
+
+def target_edges(board, project: Project,
+                 plans: Sequence[ChannelPlan]) -> Dict[str, Tuple[Optional[float], str]]:
+    """Each channel's :func:`channel_edge_s`, all read before anything is solved. A channel without an edge
+    runs the quick level and says so, but a driver whose model file is not in the IBIS library stops the
+    whole run here (owner decision 2026-12-22: no silent fallback), the files and the ways out named."""
+    edges, missing = {}, {}
+    for plan in plans:
+        try:
+            edges[plan.name] = channel_edge_s(board, project, project.si.channel(plan.name))
+        except _IbisProblem as e:
+            missing[plan.name] = e
+    if missing:
+        files = dict.fromkeys(f'"{e.file}"' if " " in e.file else e.file for e in missing.values())
+        imports = " and ".join(f"`coppernicus si ibis import {f}`" for f in files)
+        raise ServiceError(
+            E.SI_IBIS_NOT_IN_LIBRARY,
+            "nothing was extracted: the accuracy target needs the driver's edge time, and "
+            + "; ".join(f"channel {name}: {e.cause}" for name, e in missing.items()),
+            f"import it: {imports}, with the path of your copy (a .ibs brings the .pkg its [Package Model] "
+            "names); or ask for the quick level, which needs no edge time: `--quick` (quick: true in the MCP "
+            "tool, the level Quick in the app)")
+    return edges
 
 
 def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=None,
@@ -1696,7 +1803,8 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     (0.6.x Task 3.2): the accuracy target (:func:`run_target`: the project's ``si.options.target_pct`` when no
     level is asked): each channel's edge t_r from its driver and stimulus (:func:`channel_edge_s`; ``t_r_s``
     overrides it), rise-time cells, each judged against the target; a channel without an edge runs the quick
-    level and says so (``target.fallback``)."""
+    level and says so (``target.fallback``); a driver's model file that is not in the IBIS library is an
+    error before anything is solved (:func:`target_edges`)."""
     t0 = time.perf_counter()
     session = session or Session()
     check_level(quick, super_quick, target_pct)
@@ -1711,14 +1819,15 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     results: List[SiChannelResult] = []
     ranges: Dict[str, List[Dict[str, Any]]] = {}                 # Task 3.6: the 4.1 ranges, per channel
     range_warn: List[str] = []
+    edges = target_edges(board, proj, plans) if settings.target_pct is not None and t_r_s is None else {}
     with session.solving():              # one solve at a time per session, as solve_si and the PDN solves
         for plan in plans:                 # an engine error is that channel's (it blocks only itself)
             check_cancel(cancelled, f"SI extraction of {plan.name}")
             try:
                 cutters: Dict[int, PathCutter] = {}         # the estimate's walks, reused by the extraction
                 edge, edge_note = t_r_s, "given (t_r_s)" if t_r_s is not None else ""
-                if settings.target_pct is not None and edge is None:     # 0.6.x Task 3.2 (D3)
-                    edge, edge_note = channel_edge_s(board, proj, proj.si.channel(plan.name))
+                if plan.name in edges:                                   # 0.6.x Task 3.2 (D3)
+                    edge, edge_note = edges[plan.name]
                 est = extraction_estimate(board, plan, stackup, settings, window_mm, cache, n,
                                           cancelled=cancelled, cutters=cutters,
                                           material_ranges=material_ranges, no_edge=edge is None)
@@ -2768,11 +2877,12 @@ IBIS_ASSUMPTIONS = (
 
 class _IbisProblem(ChannelBlocked):
     """A channel the IBIS production path cannot solve: its code (si_ibis_invalid blocks it,
-    si_ibis_not_in_library leaves it not judged), the text and the hint of the problem itself."""
+    si_ibis_not_in_library leaves it not judged), the text and the hint of the problem itself; for a file
+    not in the library, its name (``file``) and the library's words (``cause``)."""
 
-    def __init__(self, code: str, text: str, hint: str = ""):
+    def __init__(self, code: str, text: str, hint: str = "", *, file: str = "", cause: str = ""):
         super().__init__(code, text)
-        self.hint = hint
+        self.hint, self.file, self.cause = hint, file, cause
 
 
 @dataclass
@@ -2857,7 +2967,7 @@ def _library_problem(name: str, model, e, project_dir) -> _IbisProblem:
                         f"{e.hint}: `coppernicus si ibis import FILE` with the path of your copy of "
                         f"{absent[0].library} (a .ibs brings the .pkg its [Package Model] names), into the "
                         "library this solve uses (COPPERNICUS_IBIS_LIBRARY or `coppernicus si ibis library` "
-                        "chooses it), then solve again")
+                        "chooses it), then solve again", file=absent[0].library, cause=e.message)
 
 
 def ibis_files(project: Project, names: Sequence[str], *, project_dir=None) -> Dict[str, _IbisFiles]:

@@ -141,6 +141,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import multiprocessing
+import multiprocessing.context
 import os
 import re
 import stat
@@ -177,6 +179,7 @@ from coppernicus.engine.si.sections import (
     SectionIssue,
     check_cancelled,
 )
+from coppernicus.engine.si.solve_memory import cut_bytes
 from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR, SiStackup
 from coppernicus.engine.si.topology import NetGraph
 from coppernicus.engine.si.topology import Path as NetPath
@@ -2816,12 +2819,29 @@ def _weighed(fn, *job):
     return fn(*job), _peak_rss_bytes()
 
 
-def _admission_class(fn, job: tuple) -> Tuple[str, int]:
-    """A job's admission class: its function (with a coarse job's level other than 2h: a coarser mesh takes
-    less memory) and its cut's window width by octave (the mesh, and so the memory, grows with the window)."""
-    lo, hi = job[0].window_mm
+def finest_refinement(settings: ExtractorSettings) -> float:
+    """The finest mesh a cut's own extraction solves at ``settings``' level, as a refinement of its mesh
+    settings (:func:`_cut_result`: 1 on the full level; the quick level, and a target's representatives, 2h;
+    the super quick level 4h)."""
+    if settings.super_quick:
+        return COARSE_LEVELS["4h"]
+    return COARSE_LEVELS["2h"] if settings.quick or settings.target_pct is not None else 1.0
+
+
+def _job_bytes(fn, job: tuple) -> float:
+    """The peak memory an admitted job is expected to take (bytes), from its cut and its finest mesh
+    (:mod:`coppernicus.engine.si.solve_memory`)."""
+    cut, settings = job[0], job[1]
+    if fn is _coarse_job:
+        return cut_bytes(cut, settings.mesh, COARSE_LEVELS[job[2] if len(job) > 2 else "2h"])
+    return cut_bytes(cut, settings.mesh, finest_refinement(settings))
+
+
+def _admission_class(fn, job: tuple, expected: float) -> Tuple[str, int]:
+    """A job's admission class: its function (with a coarse job's level other than 2h) and its ``expected``
+    memory (bytes, :func:`_job_bytes`) by octave."""
     name = fn.__name__ if len(job) < 3 or job[2] == "2h" else f"{fn.__name__} {job[2]}"
-    return name, int(round(math.log2(max(hi - lo, 1e-6))))
+    return name, int(round(math.log2(max(expected, 1.0))))
 
 
 class BatchProgress(NamedTuple):
@@ -2853,15 +2873,17 @@ class _Runner:
     (optional, :data:`JobProgress`) the batches' counts (:meth:`counter`).
 
     Memory admission (Task sectmerge; the cut extractions and the 2h solves, :data:`_ADMITTED`): the jobs
-    run by class (:func:`_admission_class`), lightest first. A class's weight is measured here, at run
-    time: the largest peak resident memory a worker reports after one of its jobs (a high-water mark of
-    the worker, so never below the job's own). The first job of a class not yet weighed runs alone; then
-    the jobs of a weighed class run at once while their summed weights fit in the memory free at the
-    batch's start less :data:`ADMISSION_MARGIN_BYTES` (at least one at a time, at most ``workers``). A
-    worker's peak is read with ``resource`` (macOS, Linux) or psapi's peak working set (Windows,
-    :func:`_windows_peak_bytes`); where it can't be read, no class is ever weighed, so its jobs run one at a
-    time (the conservative side: never more jobs than measured memory allows). Where the free memory can't
-    be read, the weighed classes run up to ``workers`` at once. The results do not depend on the order.
+    run in the order of the memory each is expected to take (:func:`_job_bytes`: from its cut's copper and
+    window and its mesh level), lightest first, in classes of one octave of it (:func:`_admission_class`). A
+    class's weight is measured here, at run time: the largest peak resident memory a worker reports after one
+    of its jobs (a high-water mark of the worker, so never below the job's own). The first job of a class not
+    yet weighed runs alone; then the jobs of a weighed class run at once while their summed weights (each the
+    larger of its class's and its own expected memory: a class's later jobs are its heavier ones) fit in the
+    memory free at the batch's start less :data:`ADMISSION_MARGIN_BYTES` (at least one at a time, at most
+    ``workers``). A worker's peak is read with ``resource`` (macOS, Linux) or psapi's peak working set
+    (Windows, :func:`_windows_peak_bytes`); where it can't be read, no class is ever weighed, so its jobs run
+    one at a time (the conservative side: never more jobs than measured memory allows). Where the free memory
+    can't be read, the weighed classes run up to ``workers`` at once. The results do not depend on the order.
 
     Fresh workers (owner ruling 2026-12-07): a worker's high-water mark never falls, so a light job run after
     a heavy one in the same worker reports the heavy job's peak, and its class would weigh as much and run
@@ -2958,8 +2980,9 @@ class _Runner:
 
         from kipi.core.memory import free_memory
 
-        cls = [_admission_class(fn, job) for job in jobs]
-        order = sorted(range(len(jobs)), key=lambda i: (cls[i][1], i))
+        expected = [_job_bytes(fn, job) for job in jobs]
+        cls = [_admission_class(fn, job, x) for job, x in zip(jobs, expected)]
+        order = sorted(range(len(jobs)), key=lambda i: (cls[i][1], expected[i], i))
         if order and self._stale(cls[order[0]]):
             self._restart()
         free = free_memory()
@@ -2967,19 +2990,21 @@ class _Runner:
         out: List[Tuple[object, Optional[Exception]]] = [(None, None)] * len(jobs)
         running: Dict[object, int] = {}
 
-        def admit(c) -> bool:
+        def weight(i: int) -> float:
+            return max(self.weights[cls[i]], expected[i])
+
+        def admit(i: int) -> bool:
             if len(running) >= self.workers:
                 return False
             if not running:
                 return True
-            if c not in self.weights or any(cls[i] not in self.weights for i in running.values()):
+            if any(cls[k] not in self.weights for k in (i, *running.values())):
                 return False            # a class not yet weighed runs alone
-            return budget is None or sum(self.weights[cls[i]] for i in running.values()) \
-                + self.weights[c] <= budget
+            return budget is None or sum(weight(k) for k in (i, *running.values())) <= budget
         try:
             while order or running:
                 self.check()
-                if order and admit(cls[order[0]]):
+                if order and admit(order[0]):
                     i = order.pop(0)
                     running[self._pool.submit(_weighed, fn, *jobs[i])] = i
                     continue
@@ -3030,12 +3055,37 @@ class _Runner:
         self._pool_peak = None
 
 
+#: macOS keeps a process's freed large blocks for reuse, still counted as its memory: a cut's solve then peaks
+#: at about twice what it uses (2.3 GiB against 1.0 on a synthetic cut of 450,000 nodes and 51 signal
+#: conductors, 1.4 against 0.9 on one of 430,000 nodes and 3; the same time, the same bits). libmalloc reads
+#: this variable when a process starts; another system ignores it.
+_LARGE_CACHE_ENV = "MallocLargeCache"
+
+
+class _LeanProcess(multiprocessing.context.SpawnProcess):
+    """A spawned pool worker started with macOS's cache of freed large blocks off (:data:`_LARGE_CACHE_ENV`),
+    unless the user's environment already sets it."""
+
+    def start(self) -> None:
+        if _LARGE_CACHE_ENV in os.environ:
+            return super().start()
+        os.environ[_LARGE_CACHE_ENV] = "0"          # inherited by the new process, then taken back
+        try:
+            super().start()
+        finally:
+            os.environ.pop(_LARGE_CACHE_ENV, None)
+
+
+class _LeanContext(multiprocessing.context.SpawnContext):
+    Process = _LeanProcess
+
+
 def _new_pool(workers: int):
     """A pool of ``workers`` spawned processes (the runner's; a test stands in its own)."""
-    import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
 
-    return ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
+    context = _LeanContext() if sys.platform == "darwin" else multiprocessing.get_context("spawn")
+    return ProcessPoolExecutor(max_workers=workers, mp_context=context)
 
 
 def _skin_job(cut: Cut, settings: ExtractorSettings) -> dict:
@@ -3551,7 +3601,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     if workers > 1:
         assumptions.append(f"parallel: uncached cuts extracted and coupling probes solved in up to {workers} "
                            "processes (same results); the cut extractions and 2h solves under the memory "
-                           "admission (by window class, lightest first: a class runs one job at a time until "
+                           "admission (lightest expected memory first: a class runs one job at a time until "
                            "a worker's peak memory for it is measured, and always where it can't be read)")
     if t_r_s is not None:
         assumptions.append(

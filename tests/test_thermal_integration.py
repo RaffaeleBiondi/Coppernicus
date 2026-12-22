@@ -183,3 +183,107 @@ def test_thermal_options_imply_the_board_temperature(relaxed, tmp_path):
     with pytest.raises(ServiceError) as e:
         session.solve_tree(relaxed, thermal=False, thermal_options={"iterations": 1})
     assert e.value.code == "invalid_input" and "thermal" in e.value.hint
+
+
+# ---------------------------------------------------------------------- heat that is missing
+
+def _lost_load_project(tmp_path, lost: str, **limits) -> Path:
+    """U1 (0.1 A) and U9 (1 A) on +5V from J1, their power heating the board. ``lost``: "supply" or
+    "ground", U9's pad on copper joined to nothing, so its 5 W is not on the board; "" reached."""
+    from shapely.geometry import box
+
+    from coppernicus.engine.synthetic import B, F, SyntheticBoard, save_snapshot, two_layer_stackup
+    from coppernicus.project import Load, Rail, Source, ThermalOptions
+    b = SyntheticBoard("lost_load", two_layer_stackup())
+    for net, layer, pin, what in (("+5V", F, "1", "supply"), ("GND", B, "2", "ground")):
+        b.zone(net, layer, box(0, 0, 34 if lost == what else 50, 20))
+        if lost == what:
+            b.zone(net, layer, box(36, 0, 50, 20))
+        for ref, x in (("J1", 2), ("U1", 25), ("U9", 42)):
+            b.pad(ref, pin, net, box(x, 8, x + 2, 12), layers=(layer,))
+    save_snapshot(b.snapshot(), tmp_path / "lost.kipi.json.gz")
+    project = Project(board="lost.kipi.json.gz", rails=[
+        Rail("+5V", sources=[Source("J1", 5.0, ["1"], ground_pins=["2"], ground_net="GND")],
+             loads=[Load(ref, amps, ["1"], ground_pins=["2"], ground_net="GND")
+                    for ref, amps in (("U1", 0.1), ("U9", 1.0))])])
+    project.thermal = ThermalOptions(enabled=True, load_heat=True, grid_mm=1.0, **limits)
+    return project.save(tmp_path / "lost.coppernicus.yml")
+
+
+LOST = "no copper path reaches U9 (1 A): that heat is missing, so the temperature is too low"
+
+
+def _tree_json(path, out, capsys, *flags):
+    import json
+    capsys.readouterr()
+    code = main(["solve", str(path), "--tree", "--json", "--no-maps", "--out", str(out), *flags])
+    return code, json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("lost", ["supply", "ground"])
+def test_a_limit_does_not_pass_with_the_heat_of_a_load_missing(tmp_path, capsys, lost):
+    """The JSON, the CLI text and code, the page: with U9 reached the limit is exceeded; with its heat
+    missing the board is colder than the limit, which says nothing."""
+    import json
+    import re
+    path = _lost_load_project(tmp_path, "", max_rise_c=60.0)
+    code, doc = _tree_json(path, tmp_path / "a", capsys)
+    assert (code, doc["thermal"]["verdict"], doc["thermal"]["not_judged"]) == (1, "fail", [])
+
+    path = _lost_load_project(tmp_path, lost, max_rise_c=60.0, max_temp_c=100.0)
+    page = tmp_path / "tree.html"
+    code, doc = _tree_json(path, tmp_path / "b", capsys, "--html", str(page))
+    th = doc["thermal"]
+    assert max(r["rise_c"] for r in th["layers"]) < 60.0                       # it used to pass, exit 0
+    assert code == EXIT_NOT_JUDGED and doc["verdict"] == th["verdict"] == "not_judged"
+    assert th["not_judged"] == [{"item": "board temperature", "net": "", "limit": k, "reason": LOST}
+                                for k in ("max_temp_c", "max_rise_c")]
+    assert doc["not_judged"] == th["not_judged"] and LOST in doc["verdict_note"]
+    assert [r["exceeds_limit"] for r in th["layers"]] == [None, None]          # no layer reads "within"
+    meta = json.loads(re.search(r'id="meta">(.*?)</script>', page.read_text(encoding="utf-8"), re.S).group(1))
+    shown = meta["tree"]["thermal"]
+    assert shown["verdict"] == "not_judged" and LOST in shown["verdict_note"]
+    assert [r["exceeds_limit"] for r in shown["layers"]] == [None, None]
+
+    assert main(["solve", str(path), "--tree", "--no-maps", "--out", str(tmp_path / "c")]) == EXIT_NOT_JUDGED
+    text = capsys.readouterr().out
+    assert "board temperature: not_judged. Board temperature not judged against" in text and LOST in text
+    rows = [line for line in text.splitlines() if line.startswith(("  F.Cu", "  B.Cu")) and "°C" in line]
+    assert len(rows) == 2 and all(line.endswith("not judged") for line in rows)
+
+
+def test_a_limit_exceeded_fails_even_with_heat_missing(tmp_path, capsys):
+    code, doc = _tree_json(_lost_load_project(tmp_path, "supply", max_rise_c=0.5), tmp_path / "o", capsys)
+    assert (code, doc["verdict"], doc["thermal"]["verdict"], doc["thermal"]["not_judged"]) == (
+        1, "fail", "fail", [])
+    # A layer under the limit is not "within" it either: no row passes on missing heat.
+    assert {r["exceeds_limit"] for r in doc["thermal"]["layers"]} <= {True, None}
+
+
+def test_the_mcp_tool_does_not_pass_a_limit_with_heat_missing(tmp_path):
+    import anyio
+    from mcp import Client
+
+    from coppernicus.mcp_server import build_server
+    path = _lost_load_project(tmp_path, "supply", max_temp_c=100.0)
+
+    async def scenario():
+        async with Client(build_server(Session(out_dir=tmp_path / "out")), raise_exceptions=True) as c:
+            return (await c.call_tool("solve_tree", {"project_path": str(path)})).structured_content
+    doc = anyio.run(scenario)
+    assert doc["verdict"] == doc["thermal"]["verdict"] == "not_judged"
+    assert doc["thermal"]["not_judged"][0]["reason"] == LOST
+
+
+def test_ci_does_not_pass_a_limit_with_heat_missing(tmp_path, monkeypatch):
+    """U9 lost on its ground: rail by rail nothing is wrong (no ground is solved there), so the tree's
+    verdict sets the code. Lost on its supply, the rail itself is an error (exit 2) as before."""
+    _lost_load_project(tmp_path, "ground", max_temp_c=100.0)
+    monkeypatch.chdir(tmp_path)
+    index = ci.solve_all(["lost.coppernicus.yml"], Path("ci"), html=False, tree=True)
+    assert (index["exit_code"], index["verdict"]) == (EXIT_NOT_JUDGED, "not_judged")
+    md = ci.summary_markdown(index)
+    assert LOST in md and "| not judged |" in md and "| within |" not in md
+    _lost_load_project(tmp_path, "supply", max_temp_c=100.0)
+    index = ci.solve_all(["lost.coppernicus.yml"], Path("ci2"), html=False, tree=True)
+    assert index["exit_code"] == ci.EXIT_ERROR
