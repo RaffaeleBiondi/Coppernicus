@@ -19,8 +19,8 @@ results against your own judgement.
   (`limits: max_board_c, max_part_c`), with the first instant over them. A limit passes only with
   twice the time-step error added and with nothing in the run that could hide a peak (a state shorter than two time
   steps, a load no copper reaches, a power tree that did not converge); otherwise it is not judged, with
-  the reason and the time step to try. A 3D model file that is damaged, too large or too slow to read
-  counts as no 3D model. `--html` writes an offline page:
+  the reason and the time step to try. A 3D model file that is damaged, too large or too slow to read,
+  or whose box is out of proportion to its part, counts as no 3D model. `--html` writes an offline page:
   the curves with a readout and zoom, the saved maps under a time slider, the timelines compared
   ([html-report.md](docs/html-report.md#the-thermal-transient-page)). It is the board's temperature, not
   the chip's; the losses are fixed per state and the convection is one value for the run; the heat

@@ -48,9 +48,13 @@ from coppernicus.thermal_transient import PartBody
 
 VRML_UNIT_MM = 2.54                       # KiCad reads a VRML model's unit as 0.1 inch
 SUFFIXES = (".wrl", ".step", ".stp")
-# A box covering this many times its part's area is named in a note: a file in other units, or
-# points far from the body.
-BOX_AREA_RATIO = 4.0
+# A box out of proportion to its part (a file in other units, points far from the body) gives no
+# capacity: (its area over the part's, its height over the square root of the part's area), by where the
+# part's area comes from. Over the 7,506 footprints of KiCad 10's libraries with a model, the largest are
+# 3.8 and 7.8 against the courtyard, and 73 and 18.5 against the hull of the pads (a display, an upright
+# resistor). A wrong box of a likely size passes: this is no check of the model.
+BOX_LIMITS = {"courtyard": (5.0, 10.0), "pads": (100.0, 25.0)}
+BOX_AREA_RATIO = 4.0                      # from here on the box is named in a note
 NOT_FITTED = "not fitted (marked DNP in KiCad)"
 MIN_BOX_MM = 1e-3                         # a thinner box is a drawing, not a body
 
@@ -396,12 +400,22 @@ def _model_box(fp, finder: ModelFinder, files: dict, body: PartBody,
     if size.min() < MIN_BOX_MM:
         body.reason = f"3D model {', '.join(names)}: its box has no volume"
         return
+    most_area, most_height = BOX_LIMITS[body.area_from]
+    part = f"the part's {body.area_from} ({body.area_mm2:.3g} mm²)"
+    if size[0] * size[1] > most_area * body.area_mm2:
+        body.reason = (f"3D model {', '.join(names)}: its box ({size[0]:.3g} × {size[1]:.3g} mm) is far "
+                       f"larger than {part}")
+        return
+    if size[2] > most_height * math.sqrt(body.area_mm2):
+        body.reason = (f"3D model {', '.join(names)}: its box is {size[2]:.3g} mm high, out of proportion to "
+                       f"{part}")
+        return
     body.model = ", ".join(names)
     body.box_mm = tuple(float(s) for s in size)
     body.volume_mm3 = volume
     if size[0] * size[1] > BOX_AREA_RATIO * body.area_mm2:
-        body.notes.append(f"its 3D box ({size[0]:.3g} × {size[1]:.3g} mm) is far larger than the "
-                          f"part's area ({body.area_mm2:.3g} mm²): check the model")
+        body.notes.append(f"its 3D box ({size[0]:.3g} × {size[1]:.3g} mm) is much larger than "
+                          f"{part}: check the model")
 
 
 def part_bodies(board: Board, variables: Optional[Mapping[str, str]] = None,

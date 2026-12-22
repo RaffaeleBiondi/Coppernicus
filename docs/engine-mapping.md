@@ -655,7 +655,7 @@ Guide: [thermal.md](thermal.md#temperature-over-time).
 |---|---|---|
 | G, the conductances | KiPI's `BoardThermalModel` matrix, taken while it builds its own model (`engine.thermal.thermal_matrix`) | refused when KiPI's version, signatures or source are not the pinned ones, or the matrix fails its checks |
 | P, the heat of a state | `solve_tree` with the state's loads, then the heat of Task 8 (`engine.thermal._heat`) | fixed while the state lasts; copper at `copper_temp_c` |
-| C, the heat capacity | ours: copper, laminate, parts (`engine.part_bodies`) | a part marked DNP, or without a readable 3D model, adds none unless `parts` gives it |
+| C, the heat capacity | ours: copper, laminate, parts (`engine.part_bodies`) | a part marked DNP, without a readable 3D model or with a box out of proportion to it (`part_bodies.BOX_LIMITS`) adds none unless `parts` gives it |
 | time | ours: implicit Euler, and again at dt/2 | `error_c` = 2 × the largest difference, over the board and under each part; `between_c`, how far this run plus 2 × the difference, where the run at dt/2 is hotter (read at mid-step too, against the straight line between the step's ends), goes above the run's maximum |
 
 `thermal.iterations`, `max_temp_c` and `max_rise_c` are not used. Verdicts
