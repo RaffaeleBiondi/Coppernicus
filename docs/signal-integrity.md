@@ -268,8 +268,12 @@ distance's cuts ([below](#the-relevance-distance-and-the-section-merge); `releva
 `relevance_to_solve_count`) and, in `si extract`, which runs the material ranges, their 2h solves:
 each cut that carries a cited dielectric or mask default, at both ends of its range and at its
 nominal (`ranged_defaults_count`, `range_solves_count`, `range_cached_count`).
-`total_to_solve_count` is their sum, and `time_s` counts each solve at a full cut's measured time
-(not a bound). The counts are per distinct cut at the default window: merging can lower the real
+In `si solve` and `si sweep` at the accuracy target, the skin factors of the
+[loss estimate](#the-accuracy-target) are counted too: every cut on the 4h mesh
+(`loss_quick_solves_count`) and the first cuts of each layer situation in full (`loss_solves_count`,
+`loss_situation_count`; `loss_worker_memory_bytes`, the most one of them can take).
+`total_to_solve_count` is their sum, and `time_s` counts each solve at a full cut's measured time, a skin
+factor by the size of its mesh (not a bound). The counts are per distinct cut at the default window: merging can lower the real
 count, and window growth or subdivision can raise it.
 
 `--quick` (`si extract`, `si solve`, `si sweep`; the MCP tools' `quick`): the quick level, opt-in,
@@ -839,20 +843,39 @@ cache empty; measured on another day than the other levels' figures above), the 
 the loss estimate's full-accuracy cuts are the sections' own, solved through the cache and the
 worker pool: its numbers are the same as before.
 
-**The loss** (0.6.2). A cell's loss is estimated with its own Z0 and loss tangent and the skin factor
-of one of its cuts (its median representative's; for a cell calibrated by its situation, that
-representative's), so the unmodelled-loss warning is given only when the estimate is above the
-threshold, or when a stretch has no reliable estimate (no reference in its cut, copper too thin at the
-knee, a box change that does not decay). The skin factor needs only the field in vacuum: it is solved
-at the full level's three mesh levels without the dielectrics and the solder mask, in the worker pool,
-once per cut, and cached (kind `skin`). Only `si solve` and `si sweep` ask for it. A cell's Z0, delay,
-L and C, the time step, the waveforms and the verdicts do not depend on it. How the copper varies
-along the cell is not in the skin factor's error (an assumption in the result says so). On 22
-synthetic boards at t_r = 1 ns (one worker) it adds 17 s to a cold extraction of 104 s; warm, the
-extraction takes 0.46 s and the loss 0.03 s. On a long line among dense copper, where the full level's
-mesh is large, the first `si solve` can spend longer on it than on the extraction, and a wide cut can
-take several GiB: the progress lines count the cuts, and a cancelled run keeps the ones it solved. The
-estimate shown before the run counts neither the time nor the memory of these solves.
+**The loss** (0.6.2). A cell's loss is estimated with its own Z0 and delay, the target's 5 % as their
+error, and the skin factor of its own cuts (its representatives', or its pieces' for a cell calibrated by
+its situation). So the unmodelled-loss warning is given only when the estimate is above the threshold, or
+when a stretch has no reliable estimate (no reference in its cut, copper too thin at the knee, a box change
+that does not decay).
+
+The skin factor needs only the field in vacuum. It is solved in two steps, in the worker pool, each result
+cached:
+
+1. every cell's cuts on the 4h mesh alone: light solves that already have the copper beside the line;
+2. the ratio of the full level's value to that one, on a few cuts per layer situation (the line's layer,
+   width and planes): the weakest reference, the narrowest window, the largest 4h value and a long one, so
+   at most 4. The other cuts take the ratio, with an error that reaches the largest one solved plus their
+   spread. Where the estimate and its error fall on both sides of the threshold, more cuts are solved, up to
+   12 per situation; if it is still open, the warning is given.
+
+The dielectrics and the solder mask are not in it, so a sweep over their values solves nothing again. Only
+`si solve` and `si sweep` ask for it, and the estimate shown before the run counts it
+(`loss_quick_solves_count`, `loss_solves_count`, `loss_situation_count`). A cell's Z0, delay, L and C, the
+time step, the waveforms and the verdicts do not depend on it. How the copper varies along the cell between
+its cuts is not in the error (an assumption in the result says so).
+
+Measured with one worker at t_r = 0.3 ns, everything else cached: on a 30 mm line among dense copper it
+takes 6 s (47 cuts on the 4h mesh, 6 in full), where solving one cut per cell in full took 15 s; a long line
+has the same number of situations and more cells, so it gains more. A few cuts among very dense copper can
+still take 1 GiB or more each: the progress lines count them, and a cancelled run keeps the ones it solved.
+
+Against the full level, on 42 synthetic boards at three edges and on 36 lines beside copper at 0.05 to
+0.3 mm with the edge moved through the threshold (432 points): the target warned wherever the full level's
+estimate was above the threshold. Its upper end is higher than the full level's, by 6 to 34 % on most, so
+near the threshold it can warn where the full level does not. In three cases the full level warned below
+half to 70 % of the threshold and the target did not: there the full level had no reliable error on a
+short stretch or in a narrow window, not a larger loss.
 
 ### The coupling window and its cap
 
@@ -1031,7 +1054,7 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   ([above](#the-accuracy-target)). Only 5 % is built. A piece whose representative has no reliable
   estimate (a neighbour without a reference in its cut) is not judged there, whatever its length, so a line
   with such pieces has a Z0 verdict of not judged; the rest of its cell is split around it and solved
-  again, which adds representatives to the cold run. A cell's loss takes the skin factor of one of its
+  again, which adds representatives to the cold run. A cell's loss takes the skin factor of its own
   cuts ([above](#the-accuracy-target)); a stretch without a reference has no loss estimate, so a line
   with one always gets the unmodelled-loss warning, at every level.
   The waveform term 2·B is a first-order bound: on one synthetic line without a plane it was passed by

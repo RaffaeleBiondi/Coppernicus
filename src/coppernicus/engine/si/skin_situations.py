@@ -1,10 +1,20 @@
-"""The skin factors of an accuracy target's cells, from a few cuts per layer situation (0.6.2).
+"""The skin factors of an accuracy target's cells: every cut on the coarsest mesh, a few per layer
+situation on the full one (0.6.2).
 
 A target's line has hundreds of cells, and a cut's skin factor S
-(:class:`~coppernicus.engine.si.loss.SkinFactor`) takes several solves on the full level's mesh. Within one
-layer situation (:func:`skin_situation`: the line's layer, height, width and thickness, and the planes over
-and under it) S changes by a few percent only, with the copper beside the line. So a few cuts per situation
-are solved, and the other cells take a value that covers them.
+(:class:`~coppernicus.engine.si.loss.SkinFactor`) takes several solves on the full level's meshes. S depends
+on the line's layer and planes, and as much on the copper beside the line: GND at a 0.05 mm gap raises a
+microstrip's by 70 %. So no cut takes another's S:
+
+- **S on the 4h mesh, at every cell's own cuts** (``extract.quick_skin_factors``): one vacuum solve on a
+  mesh with 1/16 of the nodes, which already has the copper beside the line. It is off by a few percent.
+- **The ratio S / S(4h), at a few cuts per layer situation** (:func:`skin_situation`: the line's layer,
+  height, width and thickness, and the planes over and under it), solved in full (``extract.skin_factors``).
+  A cut that is not solved takes S(4h) times the ratio, as a cell's Z0 takes the quick level's ratio to its
+  8h profile.
+
+Measured on a 0.3 mm microstrip with GND copper or a neighbour on one or both sides, 0.05 to 0.6 mm away (29
+cuts): S goes from 2900 to 4960 1/m, the ratio from 0.93 to 1.04.
 
 **The cuts solved first** (:meth:`SkinPlan.first`), at most :data:`FIRST_CUTS` per situation; with that many
 cuts or fewer, all of them:
@@ -12,22 +22,22 @@ cuts or fewer, all of them:
 - the cut of the weakest reference: the largest inductance per metre. There the box's effect on S decays the
   slowest, so if S is reliable there, it is in the others;
 - the cut of the narrowest window, when it is another one: there the box cuts off the most;
-- the cut with the most copper close to the line: the smallest inductance per metre;
+- the cut with the largest S(4h): the copper closest to the line, where the mesh errs the most;
 - a long one: the lightest to solve of those that stand for at least half the length of the longest.
 
-The inductance is each cell's own, already extracted: nothing is solved to choose. Among cuts as good for a
-place the lightest to solve is taken (within :data:`TIE` of the range for the smallest inductance, within
-:data:`SAME` for the largest): a wide cut among dense copper can take 10 times the time of its neighbours.
+Among cuts within :data:`SAME` of an extreme the lightest to solve is taken: a wide cut among dense copper
+can take 10 times the time of its neighbours.
 
-**A cell whose cut is not solved** takes S of the long cut. Its error reaches the largest S + error of its
-situation's solved cuts, plus how far apart their S are (the solved ones need not be the extremes). When a
-solved cut of the situation is not reliable, neither is the cell.
+**The error of a cut that is not solved** reaches S(4h) times the largest (S + error) / S(4h) of its
+situation's solved cuts, plus how far apart their ratios are (the solved ones need not be the extremes).
+When a solved cut of the situation is not reliable, neither is it. **A cell** takes S of its median piece's
+cut, with an error that reaches the largest S + error of its own cuts (:func:`cell_factor`).
 
-**More cuts.** The loss is only compared with a threshold. :meth:`SkinPlan.factors` gives the cells' factors
-at both ends: with the largest error above, and with the smallest S + error of the situation. When the
-channel's estimate is on the same side of the threshold at both, more cuts change nothing. When it is not,
-the cuts that stand for the most length are solved too (:meth:`SkinPlan.more`), up to :data:`MAX_CUTS` per
-situation; after that the largest error counts, so the warning is given.
+**More cuts.** The loss is only compared with a threshold. :meth:`SkinPlan.factors` gives the cuts' factors
+at both ends: with the largest error above, and with the smallest (S + error) / S(4h) of the situation. When
+the channel's estimate is on the same side of the threshold at both, more cuts change nothing. When it is
+not, the cuts that stand for the most length are solved too (:meth:`SkinPlan.more`), up to :data:`MAX_CUTS`
+per situation; after that the largest error counts, so the warning is given.
 """
 
 from __future__ import annotations
@@ -38,16 +48,17 @@ from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from coppernicus.engine.si.loss import SkinFactor
 from coppernicus.engine.si.sections import Cut
 
-#: Cuts solved per situation: at first, and at most.
+#: Cuts solved in full per situation: at first, and at most.
 FIRST_CUTS = 4
 MAX_CUTS = 12
-#: How close to the end of the inductances' range a cut stands for that end (a share of the range).
-TIE = 0.1
-#: Inductances this close (relative) are one: the weakest reference is taken no wider than that.
+#: Values this close (relative) are one, when a cut is chosen for the largest.
 SAME = 1e-3
 
 #: A cut's factor, or None and why it is missing (``extract.skin_factors``).
-Solved = Mapping[str, Tuple[Optional[SkinFactor], Optional[str]]]
+Factor = Tuple[Optional[SkinFactor], Optional[str]]
+#: A cut's (S on the 4h mesh in 1/m, its line's inductance in H/m), or None and why it is missing
+#: (``extract.quick_skin_factors``).
+Quick = Tuple[Optional[Tuple[float, float]], Optional[str]]
 
 
 def vacuum_cut(cut: Cut) -> Cut:
@@ -62,60 +73,73 @@ def vacuum_cut(cut: Cut) -> Cut:
 
 
 def skin_situation(cut: Cut) -> tuple:
-    """The layer situation of a cut for S: :func:`~coppernicus.engine.si.extract.situation_key` without the
-    dielectrics and the solder masks."""
+    """The layer situation of a cut for S / S(4h): :func:`~coppernicus.engine.si.extract.situation_key`
+    without the dielectrics and the solder masks."""
     from coppernicus.engine.si.extract import situation_key
     return situation_key(vacuum_cut(cut))[:-2]
 
 
-def expected_solves(cuts: Sequence[Cut], stored: Callable[[Cut], bool],
-                    seen: Set[tuple], settings: tuple = ()) -> Tuple[int, int, List[Cut]]:
-    """What a channel's loss estimate would solve, before its cells are known: (its situations, the solves of
-    their first cuts, those cuts' candidates), from the cuts of its sections. A situation with as many
-    ``stored`` factors as it asks for first has nothing to solve; one in ``seen`` (a run counted before, whose
-    factors this one reads) neither. ``seen`` gets the others, each with ``settings`` (what else S depends
-    on)."""
+def expected_solves(cuts: Sequence[Cut], stored: Callable[[Cut], Tuple[bool, bool]],
+                    seen: Set[tuple], settings: tuple = ()) -> Tuple[int, List[Cut], int, List[Cut]]:
+    """What a channel's loss estimate would solve, before its cells are known, from the cuts of its sections:
+    (its situations, the cuts to solve on the 4h mesh, the full solves of the situations' first cuts, those
+    cuts' candidates). ``stored(cut)``: whether its 4h value and its full factor are there. What is in
+    ``seen`` (a run counted before, whose results this one reads) is not counted again; ``seen`` gets the
+    rest, each with ``settings`` (what else S depends on)."""
     groups: Dict[tuple, Dict[str, Cut]] = {}
     for c in cuts:
-        groups.setdefault(skin_situation(c), {})[c.key] = c
-    n, candidates = 0, []
+        groups.setdefault(skin_situation(c), {})[vacuum_cut(c).key] = c
+    quick, n, candidates = [], 0, []
     for s, mine in groups.items():
+        have = {k: stored(c) for k, c in mine.items()}
+        for k, c in mine.items():
+            if not have[k][0] and (settings, k) not in seen:
+                quick.append(c)
+            seen.add((settings, k))
         if (settings, s) in seen:
             continue
         seen.add((settings, s))
-        todo = min(len(mine), FIRST_CUTS) - sum(1 for c in mine.values() if stored(c))
+        todo = min(len(mine), FIRST_CUTS) - sum(1 for _, full in have.values() if full)
         if todo > 0:
             n += todo
             candidates += list(mine.values())
-    return len(groups), n, candidates
+    return len(groups), quick, n, candidates
 
 
 @dataclass
 class _Entry:
     cut: Cut
-    inductance: float                   # H/m, the line's own
-    weight: float                       # what its solve takes (any unit, for the order only)
+    weight: float                       # what its full solve takes (any unit, for the order only)
     length_mm: float = 0.0
+    quick: float = 0.0                  # S on the 4h mesh, 1/m
+    inductance: float = 0.0             # H/m, the line's own
 
 
 @dataclass
 class SkinPlan:
-    """Which cuts of a channel's cells are solved for S, and what the other cells take (module docstring)."""
-    situations: Dict[tuple, Dict[str, _Entry]] = field(default_factory=dict)
-    where: Dict[str, tuple] = field(default_factory=dict)       # a cut's key -> its situation
+    """Which cuts of a channel's cells are solved in full for S, and what the others take (module
+    docstring): :meth:`add` every cell's cuts, :meth:`read` their 4h values, then solve :meth:`first`."""
+    entries: Dict[str, _Entry] = field(default_factory=dict)                    # by cut key
+    failed: Dict[str, str] = field(default_factory=dict)                        # no 4h value: why
+    situations: Dict[tuple, Dict[str, _Entry]] = field(default_factory=dict)    # the others
 
-    def add(self, cut: Cut, inductance_h_per_m: float, length_mm: float, weight: float) -> None:
-        """One cell: its cut, its line's inductance, its length."""
-        s = self.where.get(cut.key)
-        if s is None:
-            s = self.where[cut.key] = skin_situation(cut)
-        e = self.situations.setdefault(s, {}).setdefault(
-            cut.key, _Entry(cut, float(inductance_h_per_m), float(weight)))
-        e.length_mm += length_mm
+    def add(self, cut: Cut, length_mm: float, weight: float) -> None:
+        """One cut of a cell and the length it stands for."""
+        self.entries.setdefault(cut.key, _Entry(cut, float(weight))).length_mm += length_mm
 
     @property
-    def cuts(self) -> int:
-        return len(self.where)
+    def cuts(self) -> List[Cut]:
+        return [e.cut for e in self.entries.values()]
+
+    def read(self, quick: Mapping[str, Quick]) -> None:
+        """The cuts' 4h values (``extract.quick_skin_factors``)."""
+        for k, e in self.entries.items():
+            value, why = quick[k]
+            if value is None:
+                self.failed[k] = str(why)
+                continue
+            e.quick, e.inductance = value
+            self.situations.setdefault(skin_situation(e.cut), {})[k] = e
 
     def first(self) -> List[Cut]:
         """The cuts solved first, of every situation."""
@@ -124,7 +148,7 @@ class SkinPlan:
             out += [e.cut for e in _first(list(entries.values()))]
         return out
 
-    def more(self, solved: Solved) -> List[Cut]:
+    def more(self, solved: Mapping[str, Factor]) -> List[Cut]:
         """The next cuts to solve: per situation with cuts left and fewer than :data:`MAX_CUTS` solved,
         the ones that stand for the most length, at most :data:`FIRST_CUTS`. Empty: nothing more to solve."""
         out: List[Cut] = []
@@ -135,37 +159,40 @@ class SkinPlan:
             out += [e.cut for e in left[:max(0, min(FIRST_CUTS, MAX_CUTS - done))]]
         return out
 
-    def factors(self, solved: Solved, *, largest: bool = True) -> Dict[str, Tuple[Optional[SkinFactor],
-                                                                                 Optional[str]]]:
-        """Every cut's factor (or None and why): its own where it was solved, else its situation's, with the
-        ``largest`` error or the smallest (module docstring)."""
-        out: Dict[str, Tuple[Optional[SkinFactor], Optional[str]]] = {}
+    def factors(self, solved: Mapping[str, Factor], *, largest: bool = True) -> Dict[str, Factor]:
+        """Every cut's factor (or None and why): its own where it was solved, else its 4h value with its
+        situation's ratio, with the ``largest`` error or the smallest (module docstring)."""
+        out: Dict[str, Factor] = {k: (None, why) for k, why in self.failed.items()}
         for entries in self.situations.values():
             mine = [(e, *solved[k]) for k, e in entries.items() if k in solved]
             good = [(e, s) for e, s, _ in mine if s is not None]
-            shared: Tuple[Optional[SkinFactor], Optional[str]] = (
-                (_shared(good, largest), None) if good else
-                (None, next((why for _, s, why in mine if s is None), "no cut of its situation was solved")))
-            for k in entries:
-                out[k] = solved[k] if k in solved else shared
+            why = next((w for _, s, w in mine if s is None), "no cut of its situation was solved")
+            for k, e in entries.items():
+                out[k] = (solved[k] if k in solved else
+                          (_scaled(e, good, largest), None) if good else (None, why))
         return out
 
 
 def _first(entries: Sequence[_Entry]) -> List[_Entry]:
     if len(entries) <= FIRST_CUTS:
         return list(entries)
-    low, high = min(e.inductance for e in entries), max(e.inductance for e in entries)
     longest = max(e.length_mm for e in entries)
 
+    def largest(value: Callable[[_Entry], float]) -> _Entry:
+        top = max(value(e) for e in entries)
+        return min((e for e in entries if value(e) >= (1.0 - SAME) * top), key=light)
+
     def light(e: _Entry) -> tuple:
-        return e.weight, e.inductance, e.cut.key
-    weak = min((e for e in entries if e.inductance >= (1.0 - SAME) * high), key=light)
-    narrow = min(entries, key=lambda e: (e.cut.window_mm[1] - e.cut.window_mm[0], -e.inductance, e.cut.key))
-    wide = weak.cut.window_mm[1] - weak.cut.window_mm[0]
+        return e.weight, -e.length_mm, e.cut.key
+
+    def width(e: _Entry) -> float:
+        return e.cut.window_mm[1] - e.cut.window_mm[0]
+    weak = largest(lambda e: e.inductance)
     picks = [weak]
-    if narrow.cut.window_mm[1] - narrow.cut.window_mm[0] < 0.999 * wide:
+    narrow = min(entries, key=lambda e: (width(e), -e.inductance, e.cut.key))
+    if width(narrow) < (1.0 - SAME) * width(weak):
         picks.append(narrow)
-    picks.append(min((e for e in entries if e.inductance <= low + TIE * (high - low)), key=light))
+    picks.append(largest(lambda e: e.quick))
     picks.append(min((e for e in entries if e.length_mm >= 0.5 * longest), key=light))
     out: List[_Entry] = []
     for e in picks:
@@ -174,14 +201,44 @@ def _first(entries: Sequence[_Entry]) -> List[_Entry]:
     return out
 
 
-def _shared(good: Sequence[Tuple[_Entry, SkinFactor]], largest: bool) -> SkinFactor:
-    """The factor of a situation's cuts that were not solved, from the solved ones."""
-    base = max(good, key=lambda x: (x[0].length_mm, x[0].cut.key))[1]
-    values = [s.factor_per_m for _, s in good]
-    ends = [s.factor_per_m * (1.0 + s.error_pct / 100.0) for _, s in good]
-    end = max(ends) + max(values) - min(values) if largest else min(ends)
+def _upper(s: SkinFactor) -> float:
+    return s.factor_per_m * (1.0 + s.error_pct / 100.0)
+
+
+def _scaled(e: _Entry, good: Sequence[Tuple[_Entry, SkinFactor]], largest: bool) -> SkinFactor:
+    """The factor of a cut that was not solved: its 4h value with the ratio of its situation's solved cuts
+    (the one of the most length; its levels, boxes and parts scaled with it)."""
+    of, base = max(good, key=lambda x: (x[0].length_mm, x[0].cut.key))
+    ratios = [s.factor_per_m / o.quick for o, s in good]
+    ends = [_upper(s) / o.quick for o, s in good]
+    end = e.quick * (max(ends) + max(ratios) - min(ratios) if largest else min(ends))
+    k = e.quick / of.quick
+    value = k * base.factor_per_m
     bad = next((s for _, s in good if not s.reliable), None)
     return replace(
-        base, situation_error_pct=100.0 * (end / base.factor_per_m - 1.0) - base.error_pct,
-        situation_cuts=len(good), reliable=bad is None, reasons=() if bad is None else bad.reasons,
+        base, factor_per_m=value, levels_per_m=tuple(k * x for x in base.levels_per_m),
+        box_base_per_m=k * base.box_base_per_m, box_per_m=k * base.box_per_m,
+        box_2_per_m=None if base.box_2_per_m is None else k * base.box_2_per_m,
+        parts=tuple(replace(p, factor_per_m=k * p.factor_per_m) for p in base.parts),
+        situation_error_pct=100.0 * (end / value - 1.0) - base.error_pct, situation_cuts=len(good),
+        reliable=bad is None, reasons=() if bad is None else bad.reasons,
         warnings=() if bad is None else tuple(f"on a cut of its layer situation: {w}" for w in bad.warnings))
+
+
+def cell_factor(own: Sequence[str], value: str, factors: Mapping[str, Factor]) -> Factor:
+    """A cell's factor from those of its ``own`` cuts (keys): the ``value`` one's, with an error that reaches
+    the largest S + error among them; missing or not reliable when one of them is."""
+    got = [factors[k] for k in own]
+    for s, why in got:
+        if s is None:
+            return None, why
+    s = factors[value][0]
+    assert s is not None
+    end = max(_upper(o) for o, _ in got)                                              # type: ignore[arg-type]
+    if end > _upper(s):
+        s = replace(s, situation_error_pct=s.situation_error_pct + 100.0 * (end - _upper(s)) / s.factor_per_m,
+                    situation_cuts=max(s.situation_cuts, 1))
+    bad = next((o for o, _ in got if not o.reliable), None)                           # type: ignore[union-attr]
+    if bad is not None and s.reliable:
+        s = replace(s, reliable=False, reasons=bad.reasons, warnings=bad.warnings)
+    return s, None

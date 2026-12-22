@@ -86,8 +86,9 @@ Method (owner rulings of Task 1.8 and of its fix round):
   with the material ranges (si extract's D6, on by default), their 2h solves: each cut carrying a cited
   dielectric or mask default, at both ends of its range and at its nominal, less those cached
   (``range_solves_count``, ``range_cached_count``; Step E review W I2); before a solve or a sweep at an
-  accuracy target, the skin factors of its loss estimate (``loss_situation_count``, ``loss_solves_count``:
-  the first cuts of each layer situation, :mod:`coppernicus.engine.si.skin_situations`);
+  accuracy target, the skin factors of its loss estimate (``loss_quick_solves_count``: its cuts on the 4h
+  mesh; ``loss_solves_count``: the first cuts of each of its ``loss_situation_count`` layer situations in
+  full; :mod:`coppernicus.engine.si.skin_situations`);
   ``total_to_solve_count`` is the sum. ``quick`` counts the quick level's cuts (cached apart). Its time is
   :data:`SECONDS_PER_CUT` per solve counted (a 2h solve takes less), a figure measured on the
   synthetic boards of Tasks 1.5 and 1.8 (one process), not a bound. ``worker_memory_bytes`` is the
@@ -186,6 +187,7 @@ POOL_MIN_CUTS = 8               # fewer cuts to solve: one process (a pool's sta
 SECONDS_PER_CUT = 0.25          # Tasks 1.5/1.8 synthetic boards, one process: 0.21 to 0.25 s per cut
 PROGRESS_EVERY_S = 10.0         # an extraction batch's lines: at most one per this many seconds (and per %)
 SKIN_SECONDS_PER_NODE = 1e-5    # a skin factor, per predicted node of its finest mesh (13,000 to 717,000)
+SKIN_4H_SECONDS_PER_NODE = 2e-5
 TIME_LEFT_MIN_JOBS = 10         # its time left: only after this many jobs solved in the batch
 TIME_LEFT_MIN_S = 30.0          # and this many seconds into it
 EPS_MM = 1e-9
@@ -1122,22 +1124,24 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     rel_todo = sum(1 for k in rel_keys if cache.get(k) is None)
     ranges = (range_solves(list(cuts.values()), stackup, settings, cache) if material_ranges else
               {"ranged_defaults_count": 0, "range_solves_count": 0, "range_cached_count": 0})
-    situations, skins, skin_cuts = 0, 0, []
+    situations, skins, quick_cuts, skin_cuts = 0, 0, [], []
     if loss_seen is not None and settings.target_pct is not None:
-        situations, skins, skin_cuts = expected_solves(
+        situations, quick_cuts, skins, skin_cuts = expected_solves(
             list(cuts.values()), lambda c: engine_extract.skin_stored(c, settings, cache), loss_seen,
             (settings.etch_top_width_reduction_mm_per_mm, settings.etch_inner_base,
              settings.etch_base_by_layer))
-    total = todo + rel_todo + ranges["range_solves_count"] + skins
+    total = todo + rel_todo + ranges["range_solves_count"] + len(quick_cuts) + skins
     # A target's profile (8h) is light: its heavy solves are the cells' representatives (2h), any of the cuts.
     finest = engine_extract.finest_refinement(settings)
     heavy = missing if settings.target_pct is None or not missing else list(cuts.values())
     largest = max((cut_bytes(c, settings.mesh, finest) for c in heavy), default=0.0)
     workers, why, memory_warning = workers_for_memory(max_workers, todo, largest)
-    seconds = (total - skins) * SECONDS_PER_CUT
+    seconds = (total - len(quick_cuts) - skins) * SECONDS_PER_CUT
     if skins:                                                       # each at its candidates' mean
         seconds += skins * SKIN_SECONDS_PER_NODE * (
             math.fsum(predicted_nodes(c, settings.mesh)[0] for c in skin_cuts) / len(skin_cuts))
+    seconds += SKIN_4H_SECONDS_PER_NODE * math.fsum(
+        predicted_nodes(c, settings.mesh, engine_extract.COARSE_LEVELS["4h"])[0] for c in quick_cuts)
     skin_largest = max((skin_bytes(c, settings.mesh) for c in skin_cuts), default=0.0)
     text = (f"{len(plan.legs)} leg(s), {len(keys)} distinct cut(s) at the default window, {cached} cached: "
             f"{todo} to solve")
@@ -1158,8 +1162,9 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
                  "both ends of its range and at its nominal, the nominal shared with the merge; merging "
                  f"lowers it), {ranges['range_cached_count']} cached")
     if situations:
-        text += (f"; the loss estimate's skin factors: {situations} layer situation(s), {skins} solve(s) of "
-                 f"up to {skin_largest / 2 ** 30:.2g} GB each, in no more processes than the memory holds "
+        text += (f"; the loss estimate's skin factors: {len(quick_cuts)} cut(s) on the 4h mesh, then "
+                 f"{skins} in full in {situations} layer situation(s), up to {skin_largest / 2 ** 30:.2g} GB "
+                 "each, in no more processes than the memory holds "
                  f"(up to {MAX_CUTS} cuts per situation where the loss is close to the threshold)")
     text += (f": {total} solve(s) in all, about {seconds:.0f} s in one process (each "
              f"counted at a full cut's {SECONDS_PER_CUT:g} s, a 2h solve takes less"
@@ -1169,7 +1174,8 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
         text += f"; warning: {memory_warning}"
     return {"legs": len(plan.legs), "distinct_cuts": len(keys), "cached_cuts": cached, "cuts_to_solve": todo,
             "relevance_cut_count": len(rel_keys), "relevance_to_solve_count": rel_todo, **ranges,
-            "loss_situation_count": situations, "loss_solves_count": skins,
+            "loss_situation_count": situations, "loss_quick_solves_count": len(quick_cuts),
+            "loss_solves_count": skins,
             "loss_worker_memory_bytes": int(skin_largest),
             "total_to_solve_count": total, "time_s": seconds, "workers": workers, "workers_why": why,
             "workers_warning": memory_warning, "worker_memory_bytes": int(largest), "text": text}
@@ -2154,11 +2160,25 @@ def _thresholds_of(ch: SiChannel) -> Tuple[Dict[str, Any], List[str]]:
 
 
 #: How the loss of an accuracy target's cells is estimated (an assumption of the result).
-TARGET_LOSS_NOTE = ("accuracy target: each cell's loss is estimated with its own Z0 and C_tand and a skin "
-                    "factor solved in vacuum at the full level's mesh levels, on a few cuts per layer "
-                    "situation (the line's layer, width and planes); a cell whose cut is not solved takes "
-                    "its situation's value, with an error that reaches above every solved cut's; the "
-                    "copper's variation along the cell is not in that error")
+TARGET_LOSS_NOTE = ("accuracy target: each cell's loss is estimated with its own Z0 and delay and the skin "
+                    "factor of its own cuts (its representatives', or its pieces'), solved in vacuum on the "
+                    "4h mesh; its ratio to the full level's mesh levels is solved on a few cuts per layer "
+                    "situation (the line's layer, width and planes), with an error that reaches the largest "
+                    "among them; the copper's variation along the cell between its cuts is not in it")
+
+
+def _own_constants(e: engine_extract.CutExtraction) -> engine_extract.CutExtraction:
+    """A cell's extraction with the line's L, C and C_tand at the cell's own Z0 and delay: its matrices are
+    its median representative's or, calibrated by its situation, another place's. C_tand / C stays. Its error
+    is the target's when its own is smaller: the full level's own estimate of a section can be larger than a
+    cell's, and where the full level warns the target must."""
+    if e.z_line_ohm is None or e.delay_s_per_m is None:
+        return e
+    kl = e.z_line_ohm * e.delay_s_per_m / float(e.l_h_per_m[0, 0])
+    kc = e.delay_s_per_m / e.z_line_ohm / float(e.c_f_per_m[0, 0])
+    return dataclasses.replace(e, l_h_per_m=e.l_h_per_m * kl, c_f_per_m=e.c_f_per_m * kc,
+                               c_tand_f_per_m=e.c_tand_f_per_m * kc,
+                               estimate_pct=max(e.estimate_pct, e.target_error_pct))
 
 
 def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: ExtractorSettings,
@@ -2172,26 +2192,28 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
     all of them in one batch through the extraction cache and its pool (``cache``, ``workers``: cached and in
     parallel, never one uncached solve after another), read with the matrices' own estimate (the numbers the
     in-place re-extraction gave). A cell of the accuracy target (its ``cell``) is estimated on its own cut's
-    cross-section (its median representative's) with its own extraction, whose Z0 and C_tand stay as they
-    are, and a skin factor where the copper is thick enough for one: a few cuts per layer situation are
-    solved (``skin_situations``; ``extract.skin_factors``: cached and pooled in the same way), more while the
-    cells' error leaves the warning open. Their processes are chosen from their own cuts
-    (:func:`workers_for_memory`), at most ``max_workers``, the count before the extraction's cuts lowered it
-    to ``workers`` (None: ``workers``). ``progress`` hears their count under the channel's ``name``,
-    ``cancelled`` stops them."""
+    cross-section (its median representative's) with its own Z0 and delay and, where the copper is thick
+    enough for one, the skin factor of its own cuts (``skin_situations``): solved on the 4h mesh, and in full
+    on a few cuts per layer situation, more while the cells' error leaves the warning open
+    (``extract.quick_skin_factors``, ``skin_factors``: cached and pooled in the same way). Their processes
+    are chosen from their own cuts (:func:`workers_for_memory`), at most ``max_workers``, the count before
+    the extraction's cuts lowered it to ``workers`` (None: ``workers``). ``progress`` hears their count under
+    the channel's ``name``, ``cancelled`` stops them."""
     from coppernicus.engine.si import loss as LS
     from coppernicus.engine.si.extract import (
         cut_cross_section,
         extract_cuts,
         full_level_settings,
+        quick_skin_factors,
         skin_factors,
     )
-    from coppernicus.engine.si.skin_situations import SkinPlan
+    from coppernicus.engine.si.skin_situations import SkinPlan, cell_factor
     from coppernicus.engine.si.solve_memory import skin_bytes
     from coppernicus.engine.si.xsection import ROLE_SIGNAL
     full = full_level_settings(settings)
     rows, wanted, skipped = [], {}, []
     cells, plan = 0, SkinPlan()
+    of: Dict[int, Tuple[List[str], str]] = {}          # a cell's own cuts, and the one it takes S of
     try:
         delta_mm = 1e3 * LS.skin_depth_m(stackup.copper_resistivity_at(temp_c), LS.knee_frequency_hz(t_r_s))
     except ValueError:                                 # no estimate at all: each segment says why below
@@ -2209,7 +2231,11 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
                 xs = cut_cross_section(seg.cut, full).section   # a cell: its own cut and extraction
                 cells += 1
                 if delta_mm is not None and LS.skin_limit(xs, delta_mm) is None:
-                    plan.add(seg.cut, seg.extraction.l_h_per_m[0, 0], length, skin_bytes(seg.cut, full.mesh))
+                    mine = seg.loss_cuts or (seg.cut,)
+                    for c in mine:
+                        plan.add(c, length / len(mine), skin_bytes(c, full.mesh))
+                    keys = [c.key for c in mine]
+                    of[id(seg)] = keys, seg.cut.key if seg.cut.key in keys else keys[len(keys) // 2]
             elif tuple(seg.extraction.names) != tuple(c.name for c in xs.conductors if c.role == ROLE_SIGNAL):
                 own = P.extraction.sections.sections[seg.section].cut      # another section's cut
             if own is not None:
@@ -2230,23 +2256,30 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
                     if e.matrix_estimate_pct is not None:  # the matrices' estimate, as a re-extraction gave
                         e = dataclasses.replace(e, estimate_pct=float(e.matrix_estimate_pct),
                                                 estimate_reliable=bool(e.matrix_estimate_reliable))
-                elif getattr(seg, "cell", None) is not None and seg.cut is not None and seg.cut.key in skins:
-                    skin, why = skins[seg.cut.key]
-                    e = dataclasses.replace(e, skin=skin, skin_reason=why)
+                elif getattr(seg, "cell", None) is not None and seg.cut is not None:
+                    e = _own_constants(e)
+                    if id(seg) in of:
+                        skin, why = cell_factor(*of[id(seg)], skins)
+                        e = dataclasses.replace(e, skin=skin, skin_reason=why)
                 estimates.append(LS.loss_estimate(xs, stackup, t_r_s=t_r_s, temp_c=temp_c, extraction=e))
                 lengths.append(length)
             except (ValueError, RuntimeError, EngineError) as err:
                 failed.append(f"{where}: {err}")
         return estimates, lengths, failed
 
+    def solve(solver, todo, refinement: float, stage: str) -> dict:
+        n, _, _ = workers_for_memory(WorkerCount.default(workers if max_workers is None else max_workers),
+                                     len(todo), max(skin_bytes(c, full.mesh, refinement) for c in todo))
+        return solver(todo, full, cache=cache, workers=n, stage=stage, cancelled=cancelled,
+                      progress=_batch_lines(progress, f"{name}: loss estimate"))
+
+    if plan.entries:
+        plan.read(solve(quick_skin_factors, plan.cuts, engine_extract.COARSE_LEVELS["4h"],
+                        "skin factors, 4h mesh"))
     solved: Dict[str, Any] = {}
     todo = plan.first()
     while todo:
-        n, _, _ = workers_for_memory(WorkerCount.default(workers if max_workers is None else max_workers),
-                                     len(todo), max(skin_bytes(c, full.mesh) for c in todo))
-        solved.update(skin_factors(todo, full, cache=cache, workers=n, stage="skin factors",
-                                   cancelled=cancelled,
-                                   progress=_batch_lines(progress, f"{name}: loss estimate")))
+        solved.update(solve(skin_factors, todo, 1.0, "skin factors"))
         todo = plan.more(solved)
         if todo:                                       # only while the warning depends on the other cuts
             ends = [estimated(plan.factors(solved, largest=k)) for k in (False, True)]
@@ -2267,11 +2300,11 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
            "dielectric_lost_pct": ch.dielectric_lost_pct, "threshold_pct": ch.threshold_pct,
            "warn": bool(ch.warn or skipped), "not_estimated_segments": skipped}
     if cells:
-        doc["skin"] = {"cell_count": cells, "cut_count": plan.cuts, "situation_count": len(plan.situations),
-                       "solved_cut_count": len(solved)}
+        doc["skin"] = {"cell_count": cells, "cut_count": len(plan.entries),
+                       "situation_count": len(plan.situations), "solved_cut_count": len(solved)}
     notes = list(ch.assumptions) + (
-        [f"{TARGET_LOSS_NOTE} ({cells} cell(s) here: {len(solved)} of {plan.cuts} cut(s) solved, "
-         f"{len(plan.situations)} situation(s))"] if cells else [])
+        [f"{TARGET_LOSS_NOTE} ({cells} cell(s) here: {len(solved)} of {len(plan.entries)} cut(s) solved in "
+         f"full, {len(plan.situations)} situation(s))"] if cells else [])
     return doc, notes, warnings + list(ch.warnings)
 
 

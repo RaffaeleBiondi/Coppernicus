@@ -447,13 +447,14 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
             continue
         rows.append(dict(row, **{key: est[key] for key in ("distinct_cuts", "cached_cuts", "cuts_to_solve",
                                                              "relevance_to_solve_count", "loss_solves_count",
+                                                             "loss_quick_solves_count",
                                                              "time_s", "workers",
                                                              "workers_why", "workers_warning",
                                                              "worker_memory_bytes")}))
     own = [r for r in rows if "cuts_to_solve" in r]
     todo = sum(r["cuts_to_solve"] for r in own)
     rel = sum(r["relevance_to_solve_count"] for r in own)
-    skins = sum(r["loss_solves_count"] for r in own)
+    skins, quick = (sum(r[k] for r in own) for k in ("loss_solves_count", "loss_quick_solves_count"))
     seconds = math.fsum(r["time_s"] for r in own)
     each = ", ".join(f"{r['run']} {r['cuts_to_solve']}" for r in own)
     reuse = len([r for r in rows if r.get("extraction_from")])
@@ -461,7 +462,8 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
             f"extractions before any run: at most {todo} cut(s) to solve ({each}; cuts shared by runs are "
             f"counted in each; window growth and subdivision can add cuts)"
             + (f" and {rel} relevance-distance cut(s) (section merging)" if rel else "")
-            + (f" and {skins} skin factor(s) for the loss estimates" if skins else "")
+            + (f" and {skins} skin factor(s) for the loss estimates, {quick} more on the 4h mesh"
+               if skins or quick else "")
             + f", about {seconds:.0f} s in one process"
             + "".join(f"; {w} worker(s) used: {why}" + (f"; warning: {warn}" if warn else "")
                       for w, why, warn in dict.fromkeys((r["workers"], r["workers_why"], r["workers_warning"])
@@ -469,7 +471,7 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
             + (f"; {reuse} run(s) reuse the nominal's extraction (a buffer with another edge "
                "through the cache)" if reuse else ""))
     total = {"cuts_to_solve": todo, "relevance_to_solve_count": rel, "loss_solves_count": skins,
-             "time_s": seconds}
+             "loss_quick_solves_count": quick, "time_s": seconds}
     return ({"runs": rows, "total": total, "text": text}, variants, walks)
 
 
