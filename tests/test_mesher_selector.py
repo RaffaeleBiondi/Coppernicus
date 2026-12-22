@@ -379,7 +379,8 @@ def test_parallel_mcp_calls_with_different_meshers(tmp_path):
     assert out["triangle"]["mesher"]["name"] == "triangle" and out["rust"]["mesher"]["name"] == "rust"
     assert out["triangle"]["max_drop_mv"] != out["rust"]["max_drop_mv"]
     assert bad.is_error and json.loads(bad.content[0].text)["error"]["code"] == "mesher_unavailable"
-    for name in ("solve_rail", "solve_project", "solve_tree", "solve_ac", "solve_noise", "solve_tolerance"):
+    for name in ("solve_rail", "solve_project", "solve_tree", "solve_ac", "solve_noise", "solve_tolerance",
+                 "solve_thermal_transient"):
         assert "mesher" in tools[name].input_schema["properties"], name
 
 

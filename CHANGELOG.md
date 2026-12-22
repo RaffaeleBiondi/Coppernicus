@@ -5,7 +5,22 @@ line, the MCP server or the GitHub Action. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Coppernicus is pre-alpha: check its
 results against your own judgement.
 
-## Unreleased
+## 0.6.2 (unreleased)
+
+### Added
+
+- **The board's temperature over time** ([thermal.md](docs/thermal.md#temperature-over-time)):
+  `coppernicus thermal-transient PROJECT` and the MCP tool `solve_thermal_transient` take the board
+  through the load states of the project's new `thermal: transient:` block (a boot, idle, off), in one or
+  more timelines. The estimate comes first. Results: the curves of the hottest cell, the probes and every
+  part (CSV, PNG), maps at the instants you choose, a JSON summary. The parts' heat capacity comes from
+  the box of their 3D model or from your number; the parts that add none (no 3D model, or marked DNP) are
+  listed. The time-step error is always shown. Judged only against the limits you set
+  (`limits: max_board_c, max_part_c`), with the first instant over them. `--html` writes an offline page:
+  the curves with a readout and zoom, the saved maps under a time slider, the timelines compared
+  ([html-report.md](docs/html-report.md#the-thermal-transient-page)). It is the board's temperature, not
+  the chip's; the losses are fixed per state and the convection is one value for the run; the heat
+  capacities are estimates, not calibrated. Example: `examples/transient`. Not in the app yet.
 
 ### Changed
 
@@ -19,11 +34,21 @@ results against your own judgement.
 
 ### Fixed
 
+- **SI accuracy target: a section's coupling window is decided for the whole section**, as at the full
+  level. Where copper near one end of a section made its window grow, the cells away from it could stay
+  at the narrower window and state less than their error (on synthetic boards up to 5.2 % against 4.1 %
+  stated): on lines with a `si.options.window_mm` narrower than the default, and on lines without a
+  plane under them. Such sections are now walked at the wider windows
+  ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
+- **SI accuracy target: a cut that cannot be taken at a grown window no longer stops the channel**: its
+  cell stays at the starting window and is not judged.
+- The target's warning about sections at the window cap counts each section once, not once per cell.
+- In the app, a PNG written by a run keeps its light colours when a plot is redrawn meanwhile.
+- In the app, Reload board asks before it drops a new channel that is not in the project yet.
 - **The conductor-loss estimate no longer changes between reliable and not reliable with the mesh.**
-  Its box check compares the three boxes on one mesh instead of three: re-meshing moved the
-  check by up to 0.2 %, now by about 0.003 %. Some lines that always got the unmodelled-loss warning for this
-  reason no longer do; the rule and its threshold are the same. Cached full-level extractions are
-  solved again.
+  Its box check compares the three boxes on one mesh instead of three: re-meshing moved the check by up
+  to 0.2 %, now by about 0.003 %. Some lines that always got the unmodelled-loss warning for this reason
+  no longer do; the rule and its threshold are the same. Cached full-level extractions are solved again.
 
 ## 0.6.1 (2026-12-17)
 
@@ -47,8 +72,8 @@ results against your own judgement.
 - **SI accuracy target**: `--target 5` on `si extract`, `si solve`, `si sweep` and `si export` (MCP
   `target_pct`; project `si.options.target_pct`). The line is cut into rise-time cells of at most a
   tenth of the edge's t_r (a single piece may be longer), each with a stated error; a Z0 limit judges
-  each cell's average ± its error, its pieces' extremes are shown, not judged; a piece without a
-  reliable estimate is not judged, whatever its length; the cells' waveform term is charged to the
+  each cell's average ± its error, its pieces' extremes are shown, not judged; at the
+  target's cells a piece without a reliable estimate is not judged, whatever its length; the cells' waveform term is charged to the
   time-step budget. A channel with no edge time runs the quick level and says so. The unmodelled-loss
   warning is always given at the target (no skin effect in a cell's loss estimate yet). `--full`
   (MCP `target_pct: 0`) runs the full level on a project that sets the target

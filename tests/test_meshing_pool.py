@@ -33,14 +33,14 @@ def name(request):
 @pytest.fixture
 def forced(monkeypatch, tmp_path):
     """KiPI's layer pool on for any mesh, with two workers whatever the cores here; the workers'
-    trace file; the pools started (each records whether it broke)."""
+    trace folder; the pools started (each records whether it broke)."""
     import kipi.core.mesh.parallel as P
     import kipi.core.workers as W
     monkeypatch.delenv("KIPI_SERIAL", raising=False)
     monkeypatch.setattr(P, "MIN_TRIANGLES", 0)
     monkeypatch.setattr(P, "MIN_SPREAD", 0)
     monkeypatch.setattr(W, "spare", lambda: 2)
-    trace = tmp_path / "workers.jsonl"
+    trace = tmp_path / "workers"
     monkeypatch.setenv(mesh_worker.TRACE_ENV, str(trace))
     started = []
 
@@ -51,8 +51,34 @@ def forced(monkeypatch, tmp_path):
     monkeypatch.setattr(P, "Pooled", Spied)
 
     def lines():
-        return [json.loads(t) for t in trace.read_text().splitlines()] if trace.exists() else []
+        return mesh_worker.read_trace(trace)
     return started, lines
+
+
+def test_workers_starting_together_never_write_over_each_other_s_trace(monkeypatch, tmp_path):
+    """On Windows an append is a seek and then a write: two workers that seek before either writes
+    share an offset, and the longer line's tail stays as a line of its own (seen on CI: an empty
+    line). Here the second worker starts while the first is writing, and a file still being written
+    is there too: every record comes back whole."""
+    trace = tmp_path / "workers"
+    monkeypatch.setenv(mesh_worker.TRACE_ENV, str(trace))
+    dump, pid = json.dump, [10234]
+    monkeypatch.setattr(mesh_worker.os, "getpid", lambda: pid[0])
+
+    def interleaved(line, f):
+        monkeypatch.setattr(mesh_worker.json, "dump", dump)
+        text = json.dumps(line)
+        f.write(text[:20])
+        f.flush()
+        assert mesh_worker.read_trace(trace) == []              # half written: not there yet
+        pid[0] = 987
+        mesh_worker._trace(None, None, {})
+        assert [t["pid"] for t in mesh_worker.read_trace(trace)] == [987]
+        f.write(text[20:])
+    monkeypatch.setattr(mesh_worker.json, "dump", interleaved)
+    assert mesh_worker.read_trace(trace) == []                  # no worker yet, no folder
+    mesh_worker._trace(None, None, {})
+    assert sorted(t["pid"] for t in mesh_worker.read_trace(trace)) == [987, 10234]
 
 
 def _demo():

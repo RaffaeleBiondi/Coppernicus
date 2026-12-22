@@ -8,6 +8,16 @@ from pathlib import Path
 
 import pytest
 import test_si_service as T
+from si_target_cases import (
+    cell_truth,
+    cells_profile,
+    extract,
+    full_windows,
+    lossless_response,
+    measured_pct,
+    one_end_cases,
+    situation_cases,
+)
 from test_si_service_inmemory import _stripped
 
 from coppernicus.engine import meshing
@@ -256,60 +266,6 @@ def test_the_target_on_the_examples_gives_full_s_verdicts_and_judges_each_cell_s
 
 # ---------------------------------------------------------------- the coverage of the stated errors
 
-def _cell_truth(segments, x0, x1):
-    """The full level's Z0 and delay of [x0, x1] (its sections' L and C summed), None where not covered."""
-    L = C = n = 0.0
-    for s in segments:
-        a, b = max(x0, s.start_mm), min(x1, s.end_mm)
-        if b <= a:
-            continue
-        e = s.extraction
-        if e is None or e.z_line_ohm is None:
-            return None
-        L += e.z_line_ohm * e.delay_s_per_m * (b - a)
-        C += e.delay_s_per_m / e.z_line_ohm * (b - a)
-        n += b - a
-    if n < 0.999 * (x1 - x0):
-        return None
-    return (L / C) ** 0.5, (L * C) ** 0.5 / n
-
-
-def _lossless_response(profile, t_r, rs, dt=0.5e-12):
-    """A trapezoid through ``rs`` into the cascade of lossless lines ``profile`` [(start_mm, end_mm, z_ohm,
-    delay_s_per_m)], open at the far end: the far and near voltages (FFT, no time step)."""
-    import math
-
-    import numpy as np
-    tau = sum(d * (b - a) * 1e-3 for a, b, _, d in profile)
-    span = max(40 * tau + 20 * t_r, 20e-9)
-    n = int(2 ** math.ceil(math.log2(span / dt)))
-    span = n * dt
-    w = 2 * np.pi * np.fft.rfftfreq(n, dt)
-    t = np.arange(n) * dt
-    src = np.fft.rfft(np.interp(t, [0, t_r, span / 2, span / 2 + t_r, span], [0, 1, 1, 0, 0]))
-    A, B, C, D = (np.ones_like(w, dtype=complex), np.zeros(w.shape, complex), np.zeros(w.shape, complex),
-                  np.ones_like(w, dtype=complex))
-    for a, b, z, d in profile:
-        th = w * d * (b - a) * 1e-3
-        c, s = np.cos(th), 1j * np.sin(th)
-        A, B, C, D = A * c + B * s / z, A * z * s + B * c, C * c + D * s / z, C * z * s + D * c
-    far = 1.0 / (A + rs * C)
-    keep = t < span / 2
-    return np.fft.irfft(src * far, n)[keep], np.fft.irfft(src * A * far, n)[keep]
-
-
-def _cells_profile(profile):
-    """The pieces' profile averaged per cell (L and C summed), as the built circuit takes it."""
-    out = []
-    for c in sorted({p[0] for p in profile}):
-        ps = [p for p in profile if p[0] == c]
-        L = sum(z * d * (b - a) for _, a, b, z, d in ps)
-        C = sum(d / z * (b - a) for _, a, b, z, d in ps)
-        n = sum(b - a for _, a, b, _, _ in ps)
-        out.append((ps[0][1], ps[-1][2], (L / C) ** 0.5, (L * C) ** 0.5 / n))
-    return out
-
-
 @pytest.mark.parametrize("name", ["stripline", "layer_change", "arc_edge", "unequal_windows"])
 def test_each_cell_s_stated_error_covers_the_full_level_and_2b_covers_the_waveform(tmp_path, name):
     """D2, on synthetic coverage boards: each cell's stated error is never below its measured error against
@@ -337,7 +293,7 @@ def test_each_cell_s_stated_error_covers_the_full_level_and_2b_covers_the_wavefo
                 situation = True
             if not s.estimate_reliable:
                 continue
-            truth = _cell_truth(full.segments, s.start_mm, s.end_mm)
+            truth = cell_truth(full.segments, s.start_mm, s.end_mm)
             if truth is None:
                 continue
             e = s.extraction
@@ -353,16 +309,31 @@ def test_each_cell_s_stated_error_covers_the_full_level_and_2b_covers_the_wavefo
         profile = ex.target["profile"]
         if len(profile) > 1:
             pieces = [(a, b, z, d) for _, a, b, z, d in profile]
-            cells = _cells_profile(profile)
+            cells = cells_profile(profile)
             dv = 0.0
             for rs in (20.0, 50.0):
-                f1, n1 = _lossless_response(pieces, t_r, rs)
-                f2, n2 = _lossless_response(cells, t_r, rs)
+                f1, n1 = lossless_response(pieces, t_r, rs)
+                f2, n2 = lossless_response(cells, t_r, rs)
                 dv = max(dv, float(np.abs(f1 - f2).max()), float(np.abs(n1 - n2).max()))
             assert 100 * dv <= ex.target["waveform_bound_pct_of_swing"] + 1e-9, (t_r, dv)
     assert compared
     if name == "arc_edge":                     # short cells calibrated by their situation are in the set
         assert situation
+
+
+@pytest.mark.parametrize("name", ["fingers", "holes_beside", "fingers_stripline"])
+def test_the_cells_calibrated_by_their_situation_state_at_least_their_measured_error(tmp_path, name):
+    """0.6.1 follow-up: more evidence for the situation calibration (short cells between long ones; every
+    board is in tools/bench/si_target_coverage.py)."""
+    from coppernicus.engine.si import extract as X
+    case = situation_cases()[name]
+    cache = X.ExtractionCache(tmp_path / "cache")
+    full = extract(case, cache)
+    ex = extract(case, cache, X.ExtractorSettings(target_pct=5.0), t_r_s=0.3e-9)
+    mine = [s for s in ex.segments if s.cell is not None and s.cell.calibration.startswith("its situation")]
+    assert len(mine) >= 2 and ex.counts["cells_by_situation"] == len(mine)
+    for s in ex.segments:
+        assert s.estimate_reliable and measured_pct(full, s) <= s.estimate_pct, (s.start_mm, s.end_mm)
 
 
 def test_a_cell_is_split_around_a_representative_without_a_reliable_estimate(tmp_path, monkeypatch):
@@ -588,16 +559,100 @@ def test_grown_cells_take_the_full_level_s_window_and_their_stated_error_covers_
             if s.window_mm != s.default_window_mm:
                 assert any("grown to" in r for r in s.window_reasons)
             assert s.estimate_reliable
-            truth = _cell_truth(full.segments, s.start_mm, s.end_mm)
+            truth = cell_truth(full.segments, s.start_mm, s.end_mm)
             e = s.extraction
             actual = 100 * max(abs(e.z_line_ohm / truth[0] - 1), abs(e.delay_s_per_m / truth[1] - 1))
             assert actual <= s.estimate_pct, (t_r, s.start_mm, s.end_mm, actual, s.estimate_pct)
 
 
+@pytest.mark.parametrize("name", list(one_end_cases()))
+def test_a_section_that_grows_at_one_end_only_grows_whole_and_its_stated_error_covers_it(tmp_path, name):
+    """0.6.1 follow-up m4: a section whose window grows for copper near one of its ends, cut into cells that
+    do not all see that copper (or one piece whose middle cut does not): the full level grows the whole
+    section, and so does the target. A cell left at its starting window stated less than its measured one."""
+    from coppernicus.engine.si import extract as X
+    case = one_end_cases()[name]
+    cache = X.ExtractionCache(tmp_path / "cache")
+    full = extract(case, cache)
+    split = False
+    for t_r in (0.3e-9, 1e-9):
+        ex = extract(case, cache, X.ExtractorSettings(target_pct=5.0), t_r_s=t_r)
+        assert ex.counts["cells_grown"] >= 1
+        grown = [s for s in ex.segments if s.window_mm != s.default_window_mm]
+        split |= any(a.section == b.section for a, b in zip(grown, grown[1:]))
+        for s in ex.segments:
+            assert full_windows(full, s) == {s.window_mm}, (t_r, s.start_mm, s.end_mm, s.window_mm)
+            assert s.window_mm == s.default_window_mm or any("grown to" in r for r in s.window_reasons)
+            actual = measured_pct(full, s)
+            if s.estimate_reliable and actual is not None:
+                assert actual <= s.estimate_pct, (t_r, s.start_mm, s.end_mm, actual, s.estimate_pct)
+    assert split or name == "far_start"        # a grown section cut into two or more cells
+
+
 def _forced_growth(X, monkeypatch, w0):
-    """Every representative's doubled cut reaches a side wall where its own does not, once: each cell's
-    window grows from w0 to 2·w0 (stage W's growth branch, the re-cut and the grown cells' 8h profile)."""
-    monkeypatch.setattr(X, "_reaches_side_wall", lambda c: c.window_mm[1] - c.window_mm[0] > 2.02 * w0)
+    """Every cut at the starting window has copper cut by its edge near the line, none at the doubled one:
+    each cell's window grows from w0 to 2·w0 (stage W's growth branch, the re-cut and the grown cells' 8h
+    profile). Every reference reaches a side wall, so that no section is grown by the walk in stage A."""
+    monkeypatch.setattr(X, "_reaches_side_wall", lambda c: True)
+    monkeypatch.setattr(X, "_near_clipped",
+                        lambda c, d_rel: ["NB"] if c.window_mm[1] - c.window_mm[0] < 2.02 * w0 else [])
+
+
+def test_a_cut_that_fails_at_a_grown_window_blocks_its_own_cell_only(tmp_path, monkeypatch):
+    """0.6.1 follow-up m8: the cut where two pieces of a cell meet raises at the doubled window, which is
+    taken once the cell has grown (stripline at t_r 0.3 ns, every cell grown once). The error was raised again
+    when the cell was re-cut and the whole channel was lost. Now that cell stays at its starting window,
+    "coupling window not checked", and the others grow and are judged."""
+    import test_si_sections_batch as TB
+
+    from coppernicus.engine.si import extract as X
+    (make, net, ends, refs, thick), = [b[1:] for b in TB.BOARDS if b[0] == "stripline"]
+    board, g, na, nb, materials = TB._setup(make, net, ends, thick)
+    path = g.path(na, nb)
+    cache = X.ExtractionCache(tmp_path / "cache")
+    settings = X.ExtractorSettings(target_pct=5.0)
+    first = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
+    w0 = first.segments[0].default_window_mm
+    _forced_growth(X, monkeypatch, w0)
+    victim = max(first.segments, key=lambda s: s.cell.pieces)
+    inner = [b for _, _, b, _, _ in first.target["profile"]
+             if victim.start_mm + 1e-9 < b < victim.end_mm - 1e-9]
+    bad = inner[-1]
+    cut, cuts = X.PathCutter.cut, X.PathCutter.cuts
+
+    def refuse(pos, w):
+        if abs(pos - bad) < 1e-9 and w is not None and w > 1.01 * w0:
+            raise ValueError("no cut here")
+
+    def one(self, pos, window_mm=None, toward_mm=None):
+        refuse(pos, window_mm)
+        return cut(self, pos, window_mm, toward_mm=toward_mm)
+
+    def many(self, requests):
+        for pos, w, _ in requests:
+            refuse(pos, w)
+        return cuts(self, requests)
+    monkeypatch.setattr(X.PathCutter, "cut", one)
+    monkeypatch.setattr(X.PathCutter, "cuts", many)
+    ex = X.extract_channel(board, g, path, refs, materials, settings=settings, cache=cache, t_r_s=0.3e-9)
+    lost = [s for s in ex.segments if "coupling window not checked" in s.blocking]
+    assert len(lost) == 1 and lost[0].start_mm - 1e-9 <= bad <= lost[0].end_mm + 1e-9
+    assert lost[0].window_mm == w0 and not lost[0].window_reasons
+    assert sum(1 for i in ex.issues if i.kind == X.WINDOW_FAILED and "no cut here" in i.message) == 1
+    others = [s for s in ex.segments if s is not lost[0]]
+    assert others and all(s.window_mm > w0 and s.estimate_reliable and not s.blocking for s in others)
+
+
+def test_the_capped_sections_are_counted_once_each_not_per_cell(tmp_path):
+    """0.6.1 follow-up m1: a section that reaches the window cap and is cut into several cells is one section
+    in the count the service's cap warning gives, and one window_cap issue."""
+    from coppernicus.engine.si import extract as X
+    ex = extract(one_end_cases()["one_end_pour_default"], X.ExtractionCache(tmp_path / "cache"),
+                 X.ExtractorSettings(target_pct=5.0, max_window_factor=2.0), t_r_s=0.3e-9)
+    capped = [s for s in ex.segments if s.window_capped]
+    assert len(capped) >= 2 and len({s.section for s in capped}) == 1
+    assert ex.counts["window_capped_sections"] == 1
+    assert sum(1 for i in ex.issues if i.kind == X.WINDOW_CAP) == 1
 
 
 def _failing_grown_profile(X, monkeypatch, fails):
@@ -758,6 +813,17 @@ def test_a_piece_under_the_short_length_without_a_reliable_estimate_is_not_judge
     assert any(X.NO_RELIABLE_REP in w and "1 cell(s)" in w for w in c["warnings"])
 
 
+def _numbers(doc):
+    """Each channel's verdict, and each section's Z0, delay, estimate, window and verdict."""
+    keys = ("start_mm", "end_mm", "z_ohm", "delay_s_per_m", "estimate_pct", "estimate_reliable", "window_mm",
+            "verdict", "verdict_reason")
+    out = [(c["name"], c["verdict"],
+            [[tuple(s[k] for k in keys) for s in leg["segments"]] for leg in c["legs"]])
+           for c in doc["channels"]]
+    assert out and all(legs and all(legs) for _, _, legs in out)
+    return out
+
+
 def test_the_full_level_on_a_project_that_sets_the_target_from_the_cli_and_mcp(tmp_path, capsys):
     """Owner ruling 2026-12-17 (step 3 review M7): the full level stays reachable from every surface on a
     project that sets si.options.target_pct: ``--full`` on si extract / solve / sweep / export (as
@@ -786,6 +852,13 @@ def test_the_full_level_on_a_project_that_sets_the_target_from_the_cli_and_mcp(t
     assert cli.main(["si", "extract", str(path), "--full", "--json", "--out", str(tmp_path / "cli")]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["extraction_mode"]["mode"] == "full" and not doc["channels"][0].get("target")
+    # the numbers are the full level's on the same project without the key
+    del data["si"]["options"]["target_pct"]
+    plain = path.with_name("plain" + "".join(path.suffixes))
+    plain.write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert cli.main(["si", "extract", str(plain), "--json", "--out", str(tmp_path / "cli-p")]) == 0
+    unkeyed = json.loads(capsys.readouterr().out)
+    assert _numbers(doc) == _numbers(unkeyed) and doc["extraction_mode"] == unkeyed["extraction_mode"]
     assert cli.main(["si", "extract", str(path), "--json", "--out", str(tmp_path / "cli-t")]) == 0
     assert json.loads(capsys.readouterr().out)["extraction_mode"]["mode"] == "target"
 

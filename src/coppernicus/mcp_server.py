@@ -55,8 +55,11 @@ solve_noise for a switcher's ripple and the noise it couples into victim nets, j
 against the user's noise margins (ripple and radiated estimate never judged); solve_tolerance
 for each load's tolerance stack-up (DC drop + accuracy, ripple + transient), judged only
 against the tolerances the user set and only when every part is known (KiPI's transient
-estimate shown, never judged). All three are heavy: read the estimate, and
-ask the user before confirm_large. Set up a project for the user with
+estimate shown, never judged); solve_thermal_transient for the board's temperature over time (the
+project's thermal: transient: load states, in sequence), judged only against the limits the user
+set there: board temperature, never the die's (hotter and faster than the board under it); give its
+time-step error and the parts without heat capacity with the result. All four are heavy: read the
+estimate, and ask the user before confirm_large. Set up a project for the user with
 write_project (read_project to see one); describe it as KiCad fields with propose_fields (the
 user pastes them; KiCad files are never written). Before/after a change in KiCad:
 compare_revisions. One standard copper weight up or down on a layer: copper_step.
@@ -89,9 +92,9 @@ fail): never base a decision on it; say it is a super quick result and pass on i
 They and si_export_spice take target_pct (5, opt-in, not with quick or super_quick; default the
 project's si.options.target_pct): rise-time cells of at most a tenth of the channel's edge (a single
 piece may be longer), each Z0 judged as its average +- its stated error (faster than quick cold,
-seconds warm; a piece without a reliable estimate is not judged whatever its length, its cell is
-split around it); a channel with no edge time runs the quick level and says so (its target.fallback).
-Never invent an edge time.
+seconds warm; at the target's cells a piece without a reliable estimate is not judged whatever its
+length, its cell is split around it); a channel with no edge time runs the quick level and says so
+(its target.fallback). Never invent an edge time.
 target_pct 0 runs the full level (the reference) even when the project sets si.options.target_pct.
 Change quick_error_pct, merge_tolerance_pct or target_pct only when the user asks.
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in
@@ -949,6 +952,44 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
         return _call("solve_tolerance", session.solve_tolerance, project_path, skip_ac, skip_noise,
                      progress=bridge.progress, cancelled=bridge.cancelled,
                      confirm_large=confirm_large, use_board_fields=use_board_fields, mesher=mesher)
+
+    @mcp.tool(annotations=WRITES_FILE)
+    def solve_thermal_transient(project_path: Annotated[str, Field(description="Absolute path to a "
+                                                                   "*.coppernicus.yml project file with a "
+                                                                   "thermal: transient: block.")],
+                                ctx: Context,
+                                timelines: Annotated[Optional[list[str]], Field(
+                                    description="Only these timelines (default: all).")] = None,
+                                dt_s: Annotated[Optional[float], Field(
+                                    description="The time step in seconds, instead of the project's, for "
+                                                "this call: smaller, less time-step error.")] = None,
+                                confirm_large: Annotated[bool, Field(
+                                    description="Solve even when the estimate exceeds this machine's memory "
+                                                "(otherwise refused with the estimate: solve_too_large). Ask "
+                                                "the user first.")] = False,
+                                use_board_fields: Annotated[Optional[bool], Field(
+                                    description="false: ignore the board's KiCad footprint fields.")] = None,
+                                mesher: Mesher = None,
+                                ) -> dict[str, Any]:
+        """The board's temperature over time: the load states of the project's thermal: transient:
+        block (loads per rail), one after the other along each timeline. The same document as
+        `coppernicus thermal-transient --json` (kind thermal_transient): per timeline the hottest cell,
+        the probes and the hottest parts (max_c, t_s when, end_c) and the CSV and PNG of the curves,
+        the maps at the saved instants; states (heat), heat_capacity, warnings, assumptions. These are
+        board temperatures: the die is hotter than the board under it and heats faster, and no
+        junction temperature is estimated. The heat of a state is fixed (copper at the project's
+        temperature), the convection is one value for the whole run. The heat capacities are estimates,
+        not calibrated: the times are less certain than the settled temperatures, and the parts listed in
+        warnings add no heat capacity. verdicts only against limits the user set (thermal: transient:
+        limits: max_board_c, max_part_c), with first_exceeded_s; never invent a limit; not_judged is
+        never a pass. accuracy: the time-step error of each timeline (error_c, when and where; lower
+        dt_s to reduce it), to give with the result. Heavy: sized first, in `estimate`; over this
+        machine's memory nothing is solved and the call is refused (solve_too_large) unless
+        confirm_large. Files go to this server's output folder."""
+        bridge = _Bridge(ctx)
+        return _call("solve_thermal_transient", session.solve_thermal_transient, project_path, timelines,
+                     dt_s, progress=bridge.progress, cancelled=bridge.cancelled, confirm_large=confirm_large,
+                     use_board_fields=use_board_fields, mesher=mesher)
 
     @mcp.tool(annotations=WRITES_FILE)
     def compare_revisions(result_a: Annotated[str, Field(description="The result before the change.")],

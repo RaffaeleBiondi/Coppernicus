@@ -29,6 +29,8 @@ It is part of the [power tree](power-tree.md): a rail solved on its own is never
 - **CI:** with the Action's `tree` input, a project that enables it is solved and judged by it
   (see [CI](ci.md)).
 
+For a boot, a pulse or a cool-down, see [Temperature over time](#temperature-over-time).
+
 Try it on `examples/demo/demo-thermal.coppernicus.yml`: the demo rail at 8 + 6 + 1.2 A, with a
 15 °C rise limit.
 
@@ -130,11 +132,161 @@ Only your `max_temp_c` and `max_rise_c` judge, and only the hottest solved coppe
 The board temperature counts as one more group in the tree's verdict and the exit code. The
 full table is in [engine-mapping.md](engine-mapping.md#verdict-coordinators-rulings-coppernicustemperature).
 
+## Temperature over time
+
+The solve above gives the temperature the board settles at. `coppernicus thermal-transient`
+gives how it gets there: the board's temperature over time, while the loads go through the
+**states** you define (a boot, a transmission, idle, off), in one or more **timelines**.
+
+- **Command line:** `coppernicus thermal-transient PROJECT` solves every timeline of the project;
+  `--timeline NAME` (repeatable) only some, `--dt S` with another time step, `--no-maps` without
+  the map images, `--html [PATH]` also [an offline page](html-report.md#the-thermal-transient-page).
+- **Agents:** the MCP tool `solve_thermal_transient` (see
+  [Agents](agents.md#board-temperature-over-time)).
+- **App and CI:** not in this version. The app keeps the block when it saves the project.
+
+Try it on `examples/transient/transient.coppernicus.yml`: a synthetic 100 × 80 mm board with a
+linear regulator U1 and its load U2, a cold start and three boots in a row.
+
+<p align="center">
+  <img src="images/thermal-transient.png" alt="The curves of the example's timeline three boots: the board's hottest cell and the board under U1 rise higher in each boot, U1's passes its 85 °C limit in all three, then the board settles at about 50 °C; the heat of each state below" width="720">
+</p>
+
+### The settings
+
+The `transient:` block inside `thermal:`. The ambient, the airflow, the grid and what heats the
+board (`load_heat`, `regulator_heat`) are those of the `thermal:` block; `enabled` and
+`iterations` do not matter here.
+
+```yaml
+thermal:
+  ambient_c: 25.0
+  load_heat: true
+  transient:
+    states:                      # the loads of each state, by rail, written as the rail's own loads
+      boot:
+        loads:
+          +3V3:
+          - {ref: U2, pins: ["1"], current: 0.5, ground: {net: GND, pins: ["2"]}}
+      idle: {}                   # the project's own loads
+    timelines:                   # [from s, to s, state], from 0 s, no gaps; null: nothing powered
+      cold start: [[0, 60, boot], [60, 600, idle], [600, 900, null]]
+    dt_s: 0.5                    # time step, s
+    start_c: 25.0                # the whole board at 0 s (default: the ambient)
+    save_at_s: [60, 600]         # instants whose maps are kept (default: the end of each step)
+    all_layers: false            # maps of every copper layer, not only the outer two
+    check_until_s: 900           # end of the time-step check (default: all of it; 0: no check)
+    probes:                      # points whose temperature is kept (layer: the top one by default)
+    - {name: far corner, x_mm: 95, y_mm: 5, layer: F.Cu}
+    parts:                       # a part's heat capacity, instead of its 3D model's
+      J1: {heat_capacity_j_per_k: 3.0}            # the whole part, J/K
+      U1: {heat_capacity_j_per_mm3_k: 2.0e-3}     # per mm³ of its 3D model's box
+    limits:
+      max_board_c: 105.0         # the hottest cell of any layer (example)
+      max_part_c: {U1: 85.0}     # the board under a part (example)
+```
+
+`states`, `timelines` and `dt_s` are needed, the rest is optional. A rail named in a state has the
+loads given there and no others (`[]`: none); a rail not named keeps the project's. A state's name
+that YAML reads as true or false (`on`, `off`) goes in quotes. The numbers above are examples.
+
+### Method
+
+`C·dT/dt + G·T = P(t)` on the grid of the board temperature solve.
+
+- **G**, the conductances, is KiPI's own heat model of the board, the same as `solve --thermal`: a
+  state held for long enough ends at the same temperatures as a one-iteration solve with its loads.
+- **P**, the heat, comes from one power-tree solve per state. It stays the same while the state
+  lasts: the copper is solved at `copper_temp_c`, not at the temperature it reaches.
+- **C**, the heat capacity, is the copper (0.00345 J/(mm³·K)), the laminate (0.002, a typical value
+  for FR-4, UNVERIFIED) and the parts. A part counts as the box of its 3D model × 0.0018 J/(mm³·K),
+  one value for every part, UNVERIFIED, unless you give its own; it is spread over the board
+  under its courtyard.
+- **Time**: implicit Euler, with the step `dt_s` or a little less so that it fits the timeline.
+
+A part adds **no** heat capacity when its footprint has no 3D model that can be read (`.wrl` or
+`.step`), when the board's format has no 3D models (anything but `.kicad_pcb`), or when it is marked
+**DNP** in KiCad. A warning lists these parts, with the reason and the area they cover; a value in
+`parts` replaces it, for a DNP part too. The `<project>_thermal_transient_parts.csv` file lists every
+part's capacity and where it comes from.
+
+### What it does not say
+
+- **It is the board's temperature, not the chip's.** A part's curve is the board under it. The die is
+  hotter than that, and heats and cools faster. There is no junction-to-case or case-to-board
+  resistance here, and no junction temperature is estimated.
+- **The convection is one value for the whole run** (h = 10 + 3.8·v W/m²K on each face). A state cannot
+  change it: a fan that starts halfway cannot be described. Solve the two cases apart to bound it.
+- **The times are less certain than the settled temperatures.** They follow the heat capacities and
+  the convection, which are estimates, and are not calibrated against a measurement. The report
+  gives the time scale of the whole board (heat capacity / conductance to the ambient); measure one
+  cooling curve of your board before you rely on a time.
+- Also not modelled: what is listed [below](#what-it-does-not-model), the heat capacity of via
+  barrels, solder mask and silkscreen, and losses that follow the temperature.
+
+### Accuracy
+
+Each run is solved again at half the time step. The largest difference between the two, at any
+cell and instant, gives the **time-step error**: about twice that difference, with when and where.
+It is always shown, never a verdict. It is largest in the first step after a change of
+state, at the hot spots, and fades after it. A smaller `dt_s` lowers it, about in proportion: try
+`--dt` with half the step. `check_until_s` checks only the first part of long timelines (the line then
+says up to when). It is the error of the time step alone: the grid, the capacities and the
+convection have their own.
+
+### Cost first
+
+The estimate is printed before anything is solved:
+
+```text
+Estimate: Temperature over time: 100 × 80 cells of 1 mm, 8,000 inside the board, × 2 copper layers: 16,000 unknowns; 3,600 time steps in 2 timelines and 7,200 half steps to check them (10,800 substitutions), after 2 power-tree solves. About 73 MB of memory: ...
+```
+
+Over this machine's memory nothing is solved (`solve_too_large`), on the command line too, unless you
+confirm (`--confirm-large`, or `confirm_large` for an agent). A coarser `thermal: grid_mm` lowers it.
+
+### Reading the results
+
+On the example (`three boots`; in both timelines the board holds its limit and U1 fails):
+
+```text
+Timeline three boots: 0–60 s boot, 60–90 s no heat, 90–150 s boot, 150–180 s no heat, 180–240 s boot, 240–900 s run; 1,800 steps of 0.5 s
+                                  max         at        end
+  board, hottest cell        97.92 °C      240 s   50.12 °C
+  probe far corner (F.Cu)    31.01 °C      317 s   28.52 °C
+  board under U2             97.92 °C      240 s   50.12 °C
+  board under U1             96.07 °C      240 s   49.06 °C
+  ...
+  time-step error at most about 3.13 °C, at 0.5 s on F.Cu at (41.50, 40.50) mm (against the same run at half the step, checked over the whole timeline); a smaller dt_s than 0.5 s lowers it, about in proportion
+  PASS the board: 97.92 °C, limit 105 °C (thermal.transient.limits.max_board_c)
+  FAIL the board under U1: 96.07 °C, limit 85 °C, first over it at 31 s (thermal.transient.limits.max_part_c.U1)
+```
+
+The files, in `results/` next to the project or in `--out`: per timeline
+`<project>_<timeline>_thermal_transient.csv` (every probe's and part's curve, the heat and the hottest
+cell, one row per step), the `.png` of the curves and one `..._<instant>s.png` of the maps per saved
+instant, all on one colour scale; `<project>_thermal_transient_parts.csv`; and
+`<project>_thermal_transient_summary.json`, the document `--json` prints.
+
+### Verdicts over time
+
+Only the limits in `transient: limits:` judge. There is no default one, and the block's `max_temp_c`
+and `max_rise_c` judge the settled temperature only (a warning says so when they are set).
+
+- The largest value over the whole timeline is compared with the limit: above it **fails**, with
+  the first instant above it (the end of that time step); at it or below it **passes**.
+- **Not judged**, never a pass: a timeline with a state whose power tree did not converge, a run whose
+  energy does not balance, and a part without a curve (outside the board's outline).
+- The time-step error does not move the verdict. A maximum closer to its limit than that error gets a
+  warning: lower `dt_s` before you trust such a verdict.
+- A limit on a part that is not on the board is refused before anything is solved.
+- Exit codes as for `solve`: 1 a limit exceeded, 3 a limit not judged, 0 otherwise.
+
 ## What it does not model
 
 Heat sinks, enclosures, mounting hardware and edge clamps (convection only); the packages of
 parts (a regulator's loss goes into the copper at its pads, as a point: read regulator-pad
-temperatures as rough; there is no junction temperature); transient heating. Each laminate is
+temperatures as rough; there is no junction temperature). Each laminate is
 recognised by its material name (a glass style with letters glued to it, such as `PP2116` or
 `1080RC65`, is prepreg), and an unknown name is taken as FR4 core; the assumptions name every
 laminate and what it was taken as.
@@ -142,7 +294,7 @@ laminate and what it was taken as.
 ## Documentation
 
 - [Power tree](power-tree.md): regulators, ground return, groups and verdicts.
-- [Board temperature](thermal.md): the electro-thermal solve of the power tree.
+- [Board temperature](thermal.md): the electro-thermal solve of the power tree, and the temperature over time.
 - [PDN impedance](ac-impedance.md): |Z|(f) at the probes, against your targets.
 - [Ripple and coupled noise](noise.md): a switcher's ripple and the noise in victim nets, against your margins.
 - [Tolerance stack-up](tolerance.md): each load's DC drop, accuracy, ripple and transient, against your tolerances.

@@ -770,14 +770,24 @@ two largest cell terms, is in `target.waveform_bound_pct_of_swing`; `si solve` a
 less this term (at least half the budget) and gives both in each corner's accuracy
 (`segmentation_err_pct_of_swing`, `waveform_budget_pct_of_swing`, `within_budget`).
 
-**The window** grows at the cell's own cuts, decided for each run of its pieces from one section, so a
-piece grows only where its own section's cuts need it, as the full level grows each section: spec A9's
-reasons (copper cut by the window's edge within d_rel) at every piece's cuts and the side-wall test at
-the run's representative cuts at w and 2w, up to `max_window_factor`; probes only where d_rel is
-unknown or the window is narrower than the layer's default. A cell whose runs settle at different
-windows is split there, and a piece whose 8h profile fails at its grown window is a cell of its own
-(not judged when it is not uniform). The line is walked once, at the default window; no far hold. The full, quick and
-super quick levels keep their whole-path walks at 2 × and 4 × (their results are unchanged).
+**The window** is decided for each section as a whole, as at the full level: copper near one end of a
+section grows the window of all its cells. The reasons are spec A9's, up to `max_window_factor`: copper
+within d_rel cut by the window's edge, and reference copper that reaches a side wall at 2w and none at
+w, both at every piece's cuts; the coupling of copper beyond the window is probed only where d_rel is
+unknown. A cell whose pieces' sections settle at different windows is split there. A piece whose cut
+cannot be taken at a grown window keeps its cell at the starting window, not judged ("coupling window
+not checked"); the other cells go on. A piece whose 8h profile fails at its grown window is a cell of its
+own (not judged when it is not uniform).
+
+The line is walked once, at the starting window, and the cuts of a grown section are taken again where
+its pieces are. Two kinds of section are walked at the wider windows too, as at the quick level: those
+that start at a window narrower than their layer's default (`si.options.window_mm`), and those with a
+cut whose reference copper reaches no side wall (no plane, or a plane that ends inside the window).
+There, copper beyond the window changes the line's Z0, and only a walk sees where that copper starts and
+ends. In 0.6.1 each cell decided from its own cuts: on such sections a cell could stay at the narrower
+window and state less than its error (measured up to 5.2 % against 4.1 % stated, on the synthetic
+boards below). There is no far hold. The full, quick and super quick levels keep their whole-path walks
+at 2 × and 4 × (their results are unchanged).
 
 **Cache.** The profile's solves are the `8h` kind and the representatives' the `quick` kind, shared
 with the other levels; the target is in no cache key and changing it solves nothing again.
@@ -787,16 +797,19 @@ Every document gives the mode and the rule (`extraction_mode`: `mode` `target`, 
 `pieces_count`, `waveform_bound_pct_of_swing`, `fallback`), and each section its `cell` (pieces,
 delay over t_r, the profile, the calibration ratios, the error parts, the representatives).
 
-On the synthetic evidence (the 23 boards of the quick level and 5 boards whose window grows at the
-other levels, each at t_r = 0.3, 1 and 3 ns, compared with the full level's sections over each cell),
-no cell's stated error fell below its measured error: 259 cells, measured at most 2.8 %, stated over
-measured 5.5 (median) and 1.5 (smallest); 204 of them within 5 %, the others above it by the sum of
-their parts. 19 of the cells had grown their window, each to the full level's window there. 13 cells
-were calibrated by their situation, each stated at least 12 times its measured error: few, so this
-calibration has less synthetic evidence behind it than the others. The waveform term covered the
-difference between the pieces' profile and the cells' on all 66 multi-cell cases (lossless lines, a
-trapezoid edge through 20 and 50 Ω into an open end): at most 0.13 % of the swing, 2·B at least 2.2
-times that. The 23 boards took 96 s cold at t_r = 1 ns (one worker, every
+On the synthetic evidence no cell's stated error fell below its measured error. The set is 43 boards,
+each at t_r = 0.3, 1 and 3 ns, compared with the full level's sections over each cell
+(`tools/bench/si_target_coverage.py`): the 23 boards of the quick level, 5 whose window grows at the
+other levels, 6 with a section whose window grows for copper at one end only, and 9 with short cells
+between long ones. Of 652 cells, measured at most 3.3 %, stated over measured was 6.3 (median) and 1.2
+(smallest); 468 were within 5 %, the others above it by the sum of their parts. 86 cells had grown their
+window, and every cell had the full level's window. 80 cells were calibrated by their situation: stated
+over measured at least 2.4 (a line without a plane), and at least 10 on the lines over a plane. The
+waveform term covered the difference between the pieces' profile and the cells' on 67 of the 68 cases
+(a line and an edge) with cells of several pieces (lossless lines, a trapezoid edge through 20 and
+50 Ω into an open end; at most 0.42 % of the swing). On one line without a plane at t_r = 3 ns the difference was 0.092 % of the
+swing against 2·B = 0.086 %: 2·B is a first-order bound, and a line far from the source's impedance
+adds up its reflections. The 23 boards took 96 s cold at t_r = 1 ns (one worker, every
 cache empty; measured on another day than the other levels' figures above), the dense board alone 14 s.
 
 `si solve` at every level extracts each leg once (the build reuses the service's extractions), and
@@ -993,13 +1006,13 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
 - **The accuracy target needs an edge.** Without one the channel runs the quick level and says so.
   A cell's Z0 is its average: a short excursion inside it is shown, not judged
   ([above](#the-accuracy-target)). Only 5 % is built. A piece whose representative has no reliable
-  estimate (a neighbour without a reference in its cut) is not judged, whatever its length, so a line
+  estimate (a neighbour without a reference in its cut) is not judged there, whatever its length, so a line
   with such pieces has a Z0 verdict of not judged; the rest of its cell is split around it and solved
   again, which adds representatives to the cold run. A cell's loss takes the skin factor of one of its
   cuts ([above](#the-accuracy-target)); a stretch without a reference has no loss estimate, so a line
   with one always gets the unmodelled-loss warning, at every level.
-  Few cells calibrated by their situation occur on the synthetic boards (13): that calibration has
-  less evidence behind it than the others.
+  The waveform term 2·B is a first-order bound: on one synthetic line without a plane it was passed by
+  0.006 % of the swing.
 - **Closed-form discontinuities have validity ranges.** A pad whose radius is under 3 × its
   height above the reference, for example, is outside the range of its capacitance formula: the
   result carries a warning with the formula's known error at that ratio.

@@ -647,6 +647,31 @@ junction temperature; transients); what is judged (above).
   the tree solve, not during the thermal model's one factorization (most of the time on a large
   board).
 
+### The temperature over time (0.6.2: `thermal: transient:`, `coppernicus.engine.thermal_transient`)
+
+Guide: [thermal.md](thermal.md#temperature-over-time).
+
+| Coppernicus | KiPI / own | Notes |
+|---|---|---|
+| G, the conductances | KiPI's `BoardThermalModel` matrix, taken while it builds its own model (`engine.thermal.thermal_matrix`) | refused when KiPI's version, signatures or source are not the pinned ones, or the matrix fails its checks |
+| P, the heat of a state | `solve_tree` with the state's loads, then the heat of Task 8 (`engine.thermal._heat`) | fixed while the state lasts; copper at `copper_temp_c` |
+| C, the heat capacity | ours: copper, laminate, parts (`engine.part_bodies`) | a part marked DNP, or without a readable 3D model, adds none unless `parts` gives it |
+| time | ours: implicit Euler, and again at dt/2 | `error_c` = 2 × the largest difference |
+
+`thermal.iterations`, `max_temp_c` and `max_rise_c` are not used. Verdicts
+(`coppernicus.thermal_transient_doc.judge`), only for a limit in `transient: limits:`:
+
+| Case | Entry |
+|---|---|
+| the curve goes above the limit | `verdicts`, `fail`, `first_exceeded_s` = the end of the first step above it |
+| it stays at or below it | `verdicts`, `pass` |
+| a state of the timeline did not converge; the energy does not balance; the part has no curve | `not_judged` with the reason (exit 3), never a pass |
+| the maximum is within `error_c` of the limit | the verdict stands, a warning says so |
+
+The document (`kind: thermal_transient`): `verdict`, `verdict_note`, `verdicts`, `not_judged`, `limits`,
+`accuracy`, `timelines`, `states`, `heat_capacity`, `board_time_scale_s`, `estimate`, `warnings`,
+`assumptions`; its keys are explained in [agents.md](agents.md#board-temperature-over-time).
+
 ---
 
 ## Task 9: AC PDN impedance |Z|(f) → `kipi/ac` (`kipi/ac/solver/sweep.py`, `kipi/ac/model.py`)
