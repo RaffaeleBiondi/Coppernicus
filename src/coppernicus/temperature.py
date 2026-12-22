@@ -26,6 +26,18 @@ THERMAL_LIMITS = ("max_temp_c", "max_rise_c")
 ITEM = "board temperature"
 NOT_SOLVED = "board temperature not solved (thermal disabled in the project)"
 CMAP = "inferno"
+#: The heat by kind's name for the watts the user entered per part (``dissipation_w``).
+PART_DISSIPATION = "part dissipation"
+
+
+def dissipation_text(watts: Mapping[str, float], most: Optional[int] = None) -> str:
+    """"U2 2 W, U5 0.5 W": the parts' own entered dissipation, as entered, largest first; the
+    parts after the first ``most`` in one total."""
+    ranked = sorted(watts.items(), key=lambda kv: -kv[1])
+    shown = ranked if most is None or len(ranked) <= most else ranked[:most]
+    rest = ranked[len(shown):]
+    return ", ".join([f"{ref} {w:g} W" for ref, w in shown]
+                     + ([f"{len(rest)} more {sum(w for _, w in rest):.3g} W"] if rest else []))
 
 
 def thermal_limits(options) -> Optional[Dict[str, float]]:
@@ -226,6 +238,7 @@ def thermal_summary(tree) -> Dict[str, Any]:
         "history": [dict(h) for h in temp.history],
         "load_heat": temp.load_heat, "regulator_heat": temp.regulator_heat,
         "heat_w": temp.heat_w, "heat_by_kind_w": dict(temp.heat_by_kind_w),
+        **({"dissipation_w": dict(temp.dissipation_w)} if temp.dissipation_w else {}),
         "peak_c": temp.peak_c, "peak_rise_c": temp.peak_rise_c, "peak_x_mm": temp.peak_x_mm,
         "peak_y_mm": temp.peak_y_mm, "peak_layer": temp.peak_layer,
         "peak_nearest_pad": _pad(temp.peak_pad_ref, temp.peak_pad_number, temp.peak_pad_distance_mm),
@@ -267,6 +280,9 @@ def temperature_text(doc: Mapping[str, Any], skip: Sequence[str] = ()) -> List[s
     by_kind = sorted((doc.get("heat_by_kind_w") or {}).items(), key=lambda kv: -(kv[1] or 0))
     lines.append(f"  heat {_num(doc['heat_w'], '.3g', ' W')} ("
                  + ", ".join(f"{k} {_num(w, '.3g', ' W')}" for k, w in by_kind) + ")")
+    if doc.get("dissipation_w"):
+        lines.append(f"  {PART_DISSIPATION} (dissipation_w, entered): "
+                     f"{dissipation_text(doc['dissipation_w'])}")
     lines.append(f"  {'layer':<10} {'hottest':>10} {'rise':>10}  {'at (x, y) mm':<18} {'group':<10} "
                  f"{'nearest pad':<20} verdict")
     for r in doc.get("layers") or []:
@@ -323,7 +339,9 @@ def write_png(temp, layer: str, path, outline: Sequence[np.ndarray] = (), dpi: i
     if row is not None:
         ax.scatter([row.x_mm], [row.y_mm], marker="o", s=36, facecolors="none", edgecolors="#00bfff",
                    zorder=5)
-    ax.set_title(f"Board temperature — {m.layer_name}: hottest cell {t:.2f} °C ({d:.3g} mm cells)")
+    entered = dissipation_text(temp.dissipation_w, 4).replace("$", r"\$")
+    ax.set_title(f"Board temperature — {m.layer_name}: hottest cell {t:.2f} °C ({d:.3g} mm cells)"
+                 + (f"\n{PART_DISSIPATION} entered: {entered}" if entered else ""))
     ax.set_aspect("equal")
     ax.set_xlabel("x (mm)")
     ax.set_ylabel("y (mm)")

@@ -53,6 +53,7 @@ thermal:
   load_heat: false       # also the loads' own power, at their pins
   regulator_heat: output_pads   # or part_pads: where a regulator's loss goes
   output_part_heat_pct: {U5: 30} # part_pads only: % of U5's loss on its inductor (example)
+  dissipation_w: {U1: 2.0}       # watts a part dissipates by itself, yours (example)
   max_temp_c: 85.0       # a limit on the hottest copper, °C (example)
   max_rise_c: 15.0       # a limit on its rise above the ambient (example)
 ```
@@ -60,7 +61,8 @@ thermal:
 What heats the board: each copper triangle's loss where it is, each via barrel's loss over the
 layers it spans, each link's loss at its pads, each regulator's conversion loss (input − output
 power) at its output pads (`output_pads`) or spread over all the pads of its own part
-(`part_pads`), and with `load_heat` the loads' own power. Links and regulators heat the board
+(`part_pads`), with `load_heat` the loads' own power, and the watts you enter for a part
+([below](#what-a-part-dissipates-by-itself)). Links and regulators heat the board
 whether `load_heat` is on or off. (KiPI 1.0.2's own Component heat switch turns the links',
 regulators' and loads' heat on together; Coppernicus builds the heat itself from KiPI's pieces
 and keeps this meaning, so its temperatures are those of 0.5.2.)
@@ -75,6 +77,28 @@ at, and the rest stays on the IC. The keys are regulator names as the power tree
 all of the loss stays on the IC. A name that is not a regulator, or a regulator whose output
 is on its own part, is refused. The assumptions say where each regulator's loss went. The board loses heat by convection from both faces, h = 10 +
 3.8·v W/m²K (KiPI's; natural convection and radiation at 0 m/s).
+
+### What a part dissipates by itself
+
+Coppernicus calculates the losses of the copper, the links and the regulators. It does not know what a
+processor, an amplifier or a transceiver turns into heat. `dissipation_w` takes it from you, in watts per
+part reference, from the datasheet or a measurement. Nothing is estimated for a part you do not list.
+
+- **Where it goes**: evenly over every copper pad of the part, on the pad's own layers (an SMD part heats its
+  own side), the rule `part_pads` uses for a regulator. The split is even: a part that cools through one
+  large pad heats the board more there than shown.
+- **All of it goes into the board**, none from the case to the air, so the board around the part is likely
+  overestimated. **The die is hotter than the board under it**: no junction temperature is estimated.
+- **It is added to the other heat.** When the same part already has heat (a regulator's loss, a load's power
+  with `load_heat`, a link's loss), both count, and a warning names the part with both figures. If they are
+  the same heat, take one out. For a chip that is a load, either set `load_heat`, which counts its whole V·I,
+  or leave it off and enter its watts here.
+- **Where you see it**: as *part dissipation* in the heat by kind, with the parts and their watts, in the
+  command line's text, the JSON (`dissipation_w`), the maps, the report, the app's Temperature tab and the estimate.
+- A negative or non-finite value is refused, and so is a part that is not on the board, is there twice, is
+  marked DNP in KiCad, has no copper pad or is outside the outline. 0 is allowed.
+
+The app uses the values and shows them; they are entered in the project file.
 
 ## Cost first
 
@@ -159,20 +183,22 @@ linear regulator U1 and its load U2, a cold start and three boots in a row.
 ### The settings
 
 The `transient:` block inside `thermal:`. The ambient, the airflow, the grid and what heats the
-board (`load_heat`, `regulator_heat`) are those of the `thermal:` block; `enabled` and
+board (`load_heat`, `regulator_heat`, `dissipation_w`) are those of the `thermal:` block; `enabled` and
 `iterations` do not matter here.
 
 ```yaml
 thermal:
   ambient_c: 25.0
   load_heat: true
+  dissipation_w: {U3: 0.2}       # watts U3 dissipates by itself, in every state (example)
   transient:
     states:                      # the loads of each state, by rail, written as the rail's own loads
       boot:
         loads:
           +3V3:
           - {ref: U2, pins: ["1"], current: 0.5, ground: {net: GND, pins: ["2"]}}
-      idle: {}                   # the project's own loads
+        dissipation_w: {U3: 1.5} # in this state instead (0: none)
+      idle: {}                   # the project's own loads and watts
     timelines:                   # [from s, to s, state], from 0 s, no gaps; null: nothing powered
       cold start: [[0, 60, boot], [60, 600, idle], [600, 900, null]]
     dt_s: 0.5                    # time step, s
@@ -192,7 +218,10 @@ thermal:
 ```
 
 `states`, `timelines` and `dt_s` are needed, the rest is optional. A rail named in a state has the
-loads given there and no others (`[]`: none); a rail not named keeps the project's. A state's name
+loads given there and no others (`[]`: none); a rail not named keeps the project's. `dissipation_w` goes
+the same way, part by part: a part named in a state has that value there (0: none), a part not named keeps
+the project's. It is heat, in watts; a part's heat *capacity* is in `parts`. In a `null` step nothing
+dissipates. A state's name
 that YAML reads as true or false (`on`, `off`) goes in quotes. The numbers above are examples.
 
 ### Method
@@ -201,7 +230,8 @@ that YAML reads as true or false (`on`, `off`) goes in quotes. The numbers above
 
 - **G**, the conductances, is KiPI's own heat model of the board, the same as `solve --thermal`: a
   state held for long enough ends at the same temperatures as a one-iteration solve with its loads.
-- **P**, the heat, comes from one power-tree solve per state. It stays the same while the state
+- **P**, the heat, comes from one power-tree solve per state, plus the parts' own
+  [dissipation](#what-a-part-dissipates-by-itself). It stays the same while the state
   lasts: the copper is solved at `copper_temp_c`, not at the temperature it reaches.
 - **C**, the heat capacity, is the copper (0.00345 J/(mm³·K)), the laminate (0.002, a typical value
   for FR-4, UNVERIFIED) and the parts. A part counts as the box of its 3D model × 0.0018 J/(mm³·K),
@@ -325,7 +355,7 @@ and `max_rise_c` judge the settled temperature only (a warning says so when they
 ## What it does not model
 
 Heat sinks, enclosures, mounting hardware and edge clamps (convection only); the packages of
-parts (a regulator's loss goes into the copper at its pads, as a point: read regulator-pad
+parts (a regulator's loss, like a part's own dissipation, goes into the copper at its pads, as a point: read regulator-pad
 temperatures as rough; there is no junction temperature). Each laminate is
 recognised by its material name (a glass style with letters glued to it, such as `PP2116` or
 `1080RC65`, is prepreg), and an unknown name is taken as FR4 core; the assumptions name every

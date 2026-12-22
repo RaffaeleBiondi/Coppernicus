@@ -694,7 +694,9 @@ power-tree solve only: `solve_tree` with `thermal: true`, or the project's `ther
   `part_pads`: every pad of the regulator's own part, the one with its input pins, so an
   external-inductor buck's IC), `output_part_heat_pct` (with `part_pads`: regulator name → the
   % of its loss on the pads of its output part, the inductor, when that is another part; only
-  a share the user gives, never an estimate), and the limits `max_temp_c` and `max_rise_c`. Unknown keys are refused.
+  a share the user gives, never an estimate), `dissipation_w` (part reference → the watts it
+  dissipates by itself, the user's figures only: never estimate one; it replaces the project's whole
+  list), and the limits `max_temp_c` and `max_rise_c`. Unknown keys are refused.
 - **Cost first.** Before the solve, `thermal_estimate` gives KiPI's grid (`grid_nx`,
   `grid_ny`, `cell_mm`, `cells`, `layers`, `unknowns`), the memory of its thermal model
   (`memory_bytes`) against this machine's (`machine_memory_bytes`, `exceeds_memory`) and a
@@ -704,7 +706,8 @@ power-tree solve only: `solve_tree` with `thermal: true`, or the project's `ther
   prints the same line before it solves ("Board temperature: …").
 - The document then has `thermal`: its verdict (only against `max_temp_c` / `max_rise_c`),
   the hottest solved copper per layer with its nearest pad, the grid peak (shown, never
-  judged), the history of the iterations and whether it settled, the heat by kind, and each
+  judged), the history of the iterations and whether it settled, the heat by kind, the watts entered
+  per part (`dissipation_w`, *part dissipation* in the heat by kind), and each
   load's drop at the ambient and electro-thermal. Its keys are listed in
   [engine-mapping.md](engine-mapping.md#summary-tree_summarytreethermal-present-only-when-the-temperature-was-solved).
   The board temperature counts as one more group in the overall verdict and the exit code.
@@ -743,8 +746,12 @@ one a file has): the user writes it, or you edit the project file as text with t
   time step to try again with (null when the step is not to blame). Never a pass: solve again with
   `dt_s: dt_s_needed`, after telling the user that the time goes up in proportion. It may take a
   few tries, since the maximum rises as the step shrinks.
-- `states[]` (`heat_w`, `heat_by_kind_w`, `converged`), `heat_capacity`, `board_time_scale_s`,
+- `states[]` (`heat_w`, `heat_by_kind_w`, `converged`, and `dissipation_w`, the watts entered per part, when
+  there are any; `energy.part_dissipation_j` is their share of each timeline's heat), `heat_capacity`, `board_time_scale_s`,
   `parts_file` (every part's heat capacity and its source), `warnings`, `assumptions`.
+- **A chip's own heat** is known only when the user enters it (`dissipation_w` in the `thermal:` block or in a
+  state). Ask for it when a part of the question dissipates and none is entered; never guess it. A warning
+  that a part's watts are added to heat already counted for it means: ask whether it is the same heat.
 - **What to tell the user**: these are board temperatures, the die is hotter and faster than the board
   under it; the times follow estimated heat capacities and convection, not calibrated; the parts the
   warnings list add no heat capacity (no 3D model, or DNP), and a `heat_capacity_j_per_k` from the

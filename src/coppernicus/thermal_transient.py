@@ -47,8 +47,11 @@ ERROR_MARGIN = 2.0
 class ThermalState:
     """One load state: the loads of some rails, by rail net, in the shape of the project's own
     loads. A rail named here has these loads and no others (its project loads are replaced); a
-    rail not named keeps the project's loads. ``{}``: the project as it is."""
+    rail not named keeps the project's loads. ``dissipation_w``, the watts a part dissipates by
+    itself, follows the same rule part by part: a part named here has this value (0: none), one not
+    named keeps the project's ``thermal: dissipation_w``. ``{}``: the project as it is."""
     loads: Dict[str, List["Load"]] = field(default_factory=dict)
+    dissipation_w: Dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -81,8 +84,9 @@ class PartHeatOverride:
 
 @dataclass
 class ThermalTransientRequest:
-    """What to solve. The board model (ambient, airflow, grid, regulator_heat, load_heat) comes
-    from the project's ``thermal`` options; its ``iterations`` and limits are not used."""
+    """What to solve. The board model (ambient, airflow, grid, regulator_heat, load_heat) and the
+    parts' own dissipation come from the project's ``thermal`` options; its ``iterations`` and limits
+    are not used."""
     states: Dict[str, ThermalState]
     # Name -> its steps, from 0 s, in order, without gaps or overlaps. Several timelines
     # (profiles to compare) share the DC solves, the heat capacity and the factorizations.
@@ -154,6 +158,9 @@ def check_request(request: ThermalTransientRequest) -> Dict[str, float]:
         _finite(request.check_until_s, "the end of the dt/2 check", 0.0)
     if request.start_c is not None:
         _finite(request.start_c, "the start temperature")
+    for name, state in request.states.items():
+        for ref, w in state.dissipation_w.items():
+            _finite(w, f"state {name}: dissipation_w {ref}", 0.0)
     for p in request.probes:
         _finite(p.x_mm, f"probe {p.name}: x")
         _finite(p.y_mm, f"probe {p.name}: y")
@@ -237,12 +244,16 @@ class StateHeat:
     """One state's DC solve: the heat it puts into the board, constant while the state lasts."""
     name: str
     heat_w: float
-    heat_by_kind_w: Dict[str, float]         # copper, vias, DC connections, VRM conversion, loads
+    # copper, vias, DC connections, VRM conversion, loads, part dissipation
+    heat_by_kind_w: Dict[str, float]
     converged: bool
     warnings: List[str] = field(default_factory=list)
     # Loads with no copper path to their source, or to ground, and the current left out: their heat is
     # missing, so the temperatures are too low.
     not_reached: List[str] = field(default_factory=list)
+    # Part reference -> the watts the user entered for it in this state (the project's, or the
+    # state's own): in heat_w, as "part dissipation".
+    dissipation_w: Dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -375,6 +386,11 @@ class ThermalTransientResult:
                 out[state] = min(lasts, out.get(state, lasts))
             k += 1
         return out
+
+    def dissipation_j(self, run: ThermalRun) -> float:
+        """The energy of the parts' own entered dissipation over ``run``, in its ``energy.heat_j``."""
+        return sum((s.t1_s - s.t0_s) * sum(self.states[s.state].dissipation_w.values())
+                   for s in run.timeline if s.state is not None)
 
     def step_too_long(self, run: ThermalRun) -> bool:
         """The step is longer than the board's time scale: a start that decays and a new rise can then

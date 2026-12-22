@@ -142,7 +142,8 @@ When the tree is solved with the [board temperature](thermal.md) (`--thermal`, o
 enables it), the page adds a **Board temperature** section: the verdict against your
 `max_temp_c` / `max_rise_c`, the grid peak with its nearest pad (shown, never judged), the
 hottest solved copper of each layer with its rise and nearest pad, each load's drop at the
-ambient and electro-thermal, the assumptions, and each copper layer's temperature map, all on
+ambient and electro-thermal, the watts you entered per part (`dissipation_w`), the assumptions, and each
+copper layer's temperature map, all on
 one scale from the ambient to the peak. The maps are kept inside the page.
 
 <p align="center">
@@ -221,8 +222,8 @@ solve's estimate. In CI, the Action's `tolerance` input writes it with the other
   Point at a map for the temperature of its cell. The maps are seen from the top.
 - **Timelines compared**, with two timelines or more: the same place in each of them, overlaid,
   with its highest temperature, when, and at the end.
-- **The tables**: highest and final temperatures, heat capacity, heat of each load state and energy;
-  then the assumptions. The warnings are above the plots.
+- **The tables**: highest and final temperatures, heat capacity, heat of each load state (with the watts you
+  entered per part, in a column of their own) and energy; then the assumptions. The warnings are above the plots.
 
 A part's curve is the board's temperature under it, not the part's own.
 

@@ -12,6 +12,7 @@ The loop is a thin copy of KiPI's ``solve_electrothermal`` (``kipi/dc/thermal/co
 * iteration 1's load drops (copper at the ambient) are kept as the baseline: no extra solve;
 * ``regulator_heat: part_pads`` can spread a regulator's loss over every pad of its part (the
   part with its input pins; ``output_part_heat_pct`` moves a share to its output part's pads);
+* ``dissipation_w``, the watts the user entered for a part, heat that part's pads the same way;
 * the links and the regulators always heat the board, the loads only with ``load_heat``.
   KiPI 1.0.2 counts the links' I²R and the regulators' conversion loss only with its Component
   heat switch on, which counts the loads too (``heat_sources``, cosim.py:245-259): Coppernicus
@@ -30,11 +31,13 @@ import dataclasses
 import hashlib
 import inspect
 import math
+import re
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 import kipi
 import numpy as np
@@ -60,6 +63,9 @@ from kipi.dc.thermal.model import (
     ThermalSettings,
     board_geometry,
 )
+from kipi.sources.kicad_pcb.items import uuid
+from kipi.sources.kicad_pcb.reader import KiCadFileError, load_tree
+from kipi.sources.kicad_pcb.sexpr import child, children, flag
 
 from coppernicus.engine import superlu_order
 from coppernicus.engine.ac import peak_rss_bytes
@@ -70,7 +76,7 @@ from coppernicus.engine.solve import TCR_CU, Cancelled, _Progress
 from coppernicus.engine.tree import check_grounds, convert_tree, explain_tree_error, group_keys, load_drop
 from coppernicus.project import Project, ThermalOptions
 from coppernicus.results import BoardTemperature, LayerTemperature, TemperatureMap, TreeResult
-from coppernicus.temperature import apply_thermal_limits
+from coppernicus.temperature import PART_DISSIPATION, apply_thermal_limits, dissipation_text
 
 # KiPI's heat functions :func:`_heat` builds the heat with, taken by name: on a KiPI without
 # one this module still imports (the app's thermal page imports it at start) and
@@ -182,15 +188,122 @@ def check_heat_shares(setup, options: ThermalOptions) -> List[str]:
     return []
 
 
+def _pads_of(snap, ref: str) -> List[str]:
+    """The ids of a part's copper pads, all nets."""
+    return [p.id for p in snap.pads if p.footprint == ref and p.shapes]
+
+
+def _not_fitted(board: Board) -> set:
+    """The references marked DNP in a KiCad board file, read again (KiPI's board model does not
+    have the mark; the file is parsed only when it holds one). No other format gives it."""
+    path = board.path
+    if path is None or path.suffix.lower() != ".kicad_pcb":
+        return set()
+    try:
+        if not re.search(r"\(attr\b[^()]*\bdnp\b", path.read_text(encoding="utf-8")):
+            return set()
+        marked = {uuid(fp) for fp in children(load_tree(path), "footprint")
+                  if flag(child(fp, "attr") or ["attr"], "dnp")}
+    except (KiCadFileError, OSError, UnicodeDecodeError) as e:
+        raise EngineError(f"{path.name}: {e}") from None
+    return {f.reference for f in board.snapshot.footprints if f.id in marked}
+
+
+def check_dissipation(board: Board, entered: Mapping[str, Mapping[str, float]]) -> None:
+    """Raises :class:`EngineError`, before anything is solved, when a part of ``entered`` (where it
+    is written -> part reference -> W) cannot take its heat: not on the board, there more than once,
+    marked DNP, without a copper pad, or wholly outside the board's outline."""
+    entered = {where: watts for where, watts in entered.items() if watts}
+    if not entered:
+        return
+    snap = board.snapshot
+    count, missing = Counter(f.reference for f in snap.footprints), _not_fitted(board)
+    outline = board_geometry(snap)
+    for where, watts in entered.items():
+        for ref in watts:
+            problem = ""
+            if not count[ref]:
+                problem = "is not on the board"
+            elif count[ref] > 1:
+                problem = f"is on the board {count[ref]} times: which one dissipates cannot be told"
+            elif ref in missing:
+                problem = "is marked DNP (not fitted) in KiCad: remove its entry, or the mark"
+            else:
+                shapes = [poly_to_shapely(q) for p in snap.pads if p.footprint == ref
+                          for qs in p.shapes.values() for q in qs]
+                shapes = [g for g in shapes if g is not None and not g.is_empty]
+                if not shapes:
+                    problem = "has no copper pad to take its heat"
+                elif not shapely.union_all(shapes).intersects(outline):
+                    problem = "is outside the board's outline"
+            if problem:
+                raise EngineError(f"{where}: {ref} {problem}")
+
+
+class _PadHeat:
+    """Stands in for KiPI's _Heat: the watts each part's pads are given, by kind."""
+
+    def __init__(self, snap):
+        self.part = {p.id: p.footprint for p in snap.pads}
+        self.watts: Dict[str, Dict[str, float]] = {}
+
+    def add_pads(self, kind, pad_ids, watts):
+        parts = [self.part[pid] for pid in pad_ids if pid in self.part]
+        if watts > 0:
+            for ref in parts:
+                mine = self.watts.setdefault(ref, {})
+                mine[kind] = mine.get(kind, 0.0) + watts / len(parts)
+
+    def add_field(self, *_):               # copper: no part's
+        pass
+
+    add_hole = add_field
+
+
+def dissipation_warnings(tree, snap, setup, ts: ThermalSettings, watts: Mapping[str, float]) -> List[str]:
+    """The parts whose entered dissipation comes on top of heat already counted for them: a regulator's
+    loss (its own part and its output's, wherever ``regulator_heat`` puts it), the power of a load
+    (``load_heat``), a link's loss. The two are added: one warning per part, with both figures."""
+    if not any(watts.values()):
+        return []
+    pads = _PadHeat(snap)
+    _copper_heat(pads, tree, True)
+    if ts.component_heat:
+        for w, ids in load_powers(tree, snap, setup).values():
+            pads.add_pads("loads", ids, w)
+    counted: Dict[str, List[str]] = {}
+    phases = {v.name: v.all_phases() for v in setup.vrms}
+    for rep in tree.vrms:
+        losses = [ph.p_loss for ph in rep.phases] if rep.phases else [rep.p_loss]
+        by_part: Dict[str, float] = {}
+        for ph, loss in zip(phases[rep.name], losses):
+            for ref in set(_parts(ph)):
+                by_part[ref] = by_part.get(ref, 0.0) + (loss or 0.0)
+        for ref, w in by_part.items():
+            if w > 0:
+                counted.setdefault(ref, []).append(f"the conversion loss of regulator {rep.name}, {w:.3g} W")
+    for ref, kinds in pads.watts.items():
+        for kind, what in (("loads", "its power as a load (load_heat)"),
+                           ("DC connections", "its loss as a link")):
+            if kind in kinds:
+                counted.setdefault(ref, []).append(f"{what}, {kinds[kind]:.3g} W")
+    return [f"{ref}: the {w:g} W entered for it (dissipation_w) are added to heat already counted for it: "
+            f"{'; '.join(counted[ref])}. If it is the same heat, it is counted twice and the temperature is "
+            "too high: enter only what is not counted."
+            for ref, w in watts.items() if w > 0 and ref in counted]
+
+
+def dissipation_note(watts: Mapping[str, float]) -> str:
+    """What an estimate says of the entered dissipation; "" without any."""
+    return f" Part dissipation entered (dissipation_w): {dissipation_text(watts)}." if watts else ""
+
+
 def _part_pads_heat(heat: _Heat, tree, snap, setup, shares: Dict[str, float]) -> None:
     """Each regulator phase's conversion loss spread evenly over every copper pad of its own
     part (all nets), each pad's share over its copper layers: KiPI's ``_vrm_heat``
     (cosim.py:233-242) with the part's pads in place of its output pads. ``shares`` (regulator
     name -> %): that share on the output part's pads instead, when it is another part."""
     vrm_by_name = {v.name: v for v in setup.vrms}
-
-    def pads_of(ref: str) -> List[str]:
-        return [p.id for p in snap.pads if p.footprint == ref and p.shapes]
 
     for rep in tree.vrms:
         if rep.p_loss:
@@ -200,10 +313,10 @@ def _part_pads_heat(heat: _Heat, tree, snap, setup, shares: Dict[str, float]) ->
             for ph, loss in zip(phases, losses):
                 own, out = _parts(ph)
                 if out == own or not pct:
-                    heat.add_pads("VRM conversion", pads_of(own), loss)
+                    heat.add_pads("VRM conversion", _pads_of(snap, own), loss)
                     continue
-                heat.add_pads("VRM conversion", pads_of(own), loss * (100.0 - pct) / 100.0)
-                heat.add_pads("VRM conversion", pads_of(out), loss * pct / 100.0)
+                heat.add_pads("VRM conversion", _pads_of(snap, own), loss * (100.0 - pct) / 100.0)
+                heat.add_pads("VRM conversion", _pads_of(snap, out), loss * pct / 100.0)
 
 
 def heat_seam_problem() -> Optional[str]:
@@ -376,12 +489,14 @@ def thermal_matrix(snap, ts: ThermalSettings, progress, conductor_by_layer=None,
 
 
 def _heat(tree, snap, setup, ts: ThermalSettings, regulator_heat: str,
-          shares: Optional[Dict[str, float]] = None):
+          shares: Optional[Dict[str, float]] = None, dissipation: Optional[Mapping[str, float]] = None):
     """(xy, watts, layer ids, watts by kind) of every loss on the board: KiPI's
     ``heat_sources`` (cosim.py:245-259) with Component heat on, in its order, the loads left out
     unless ``ts.component_heat`` (``load_heat``): the copper and via barrels, the links' I²R at
     their pads, each regulator's conversion loss (at its output pins, KiPI's ``_vrm_heat``, or
-    over its part's pads, :func:`_part_pads_heat`), then the loads' power at their pins."""
+    over its part's pads, :func:`_part_pads_heat`), then the loads' power at their pins and
+    ``dissipation``, each part's own entered watts, spread evenly over every copper pad of the part as
+    ``part_pads`` spreads a regulator's loss."""
     heat = _Heat(snap)
     _copper_heat(heat, tree, True)                         # links always
     if regulator_heat == "output_pads":
@@ -391,6 +506,8 @@ def _heat(tree, snap, setup, ts: ThermalSettings, regulator_heat: str,
     if ts.component_heat:
         for watts, pads in load_powers(tree, snap, setup).values():
             heat.add_pads("loads", pads, watts)
+    for ref, watts in (dissipation or {}).items():
+        heat.add_pads(PART_DISSIPATION, _pads_of(snap, ref), watts)
     xy, w, layers = heat.arrays()
     return xy, w, layers, heat.by_kind
 
@@ -402,12 +519,13 @@ class _Run:
 
 
 def _electrothermal(snap, setup, ts: ThermalSettings, progress, regulator_heat: str,
-                    shares: Optional[Dict[str, float]] = None) -> _Run:
+                    shares: Optional[Dict[str, float]] = None,
+                    dissipation: Optional[Mapping[str, float]] = None) -> _Run:
     """KiPI's ``solve_electrothermal`` loop (cosim.py:262-312), copied: the same model, tree
     solve, heat and temperature solve, in the same order. It differs only in the heat
     (:func:`_heat`: the links and regulators whatever ``load_heat``, the regulator heat of
-    ``part_pads``), in keeping iteration 1's load drops, and in leaving the settling warning to
-    the caller."""
+    ``part_pads``, the parts' ``dissipation``), in keeping iteration 1's load drops, and in leaving
+    the settling warning to the caller."""
     with progress.timed("Building the board thermal model"), superlu_order.thermal_model():
         model = BoardThermalModel(snap, ts, progress, setup.settings.conductor_by_layer,
                                   setup.settings.via_rules)
@@ -430,7 +548,7 @@ def _electrothermal(snap, setup, ts: ThermalSettings, progress, regulator_heat: 
                           mesh_cache=meshes, factor_cache=factors)
         if it == 1:
             first = {ld.name: load_drop(ld)[0] for ld in tree.loads}
-        xy, w, layers, by_kind = _heat(tree, snap, setup, ts, regulator_heat, shares)
+        xy, w, layers, by_kind = _heat(tree, snap, setup, ts, regulator_heat, shares, dissipation)
         heat = model.empty_heat()
         model.deposit(heat, xy, w, layers)
         heat_total = float(w.sum())
@@ -463,6 +581,7 @@ def solve_thermal_tree(board: Board, project: Project, setup, thickness: Dict[st
     checked the grounds and built the setup on the what-if board)."""
     options = project.thermal
     check_heat_shares(setup, options)                 # before the solve: a typo fails at once
+    check_dissipation(board, {"thermal: dissipation_w": options.dissipation_w})
     problem = heat_seam_problem()
     if problem:
         raise EngineError(f"Board temperature: the heat is built from KiPI's own functions, and here "
@@ -472,7 +591,7 @@ def solve_thermal_tree(board: Board, project: Project, setup, thickness: Dict[st
     try:
         run = _electrothermal(board.snapshot, setup, thermal_settings(options),
                               _ThermalProgress(progress, cancelled), options.regulator_heat,
-                              options.output_part_heat_pct)
+                              options.output_part_heat_pct, options.dissipation_w)
     except Canceled as e:
         raise Cancelled("solve cancelled") from e
     except SolveError as e:
@@ -497,6 +616,8 @@ def solve_kipi_reference(board: Board, project: Project) -> TreeResult:
     reference."""
     if project.thermal.regulator_heat != "output_pads":
         raise EngineError("KiPI places the regulator heat at the output pads only")
+    if project.thermal.dissipation_w:
+        raise EngineError("KiPI has no heat entered per part (dissipation_w): no reference")
     check_grounds(project)
     thickness = dict(project.settings.copper_thickness_mm or {})
     board = board.with_copper_thickness(thickness) if thickness else board
@@ -587,6 +708,18 @@ def _part_heat_text(v, parts: List[Tuple[str, str]], shares: Dict[str, float]) -
     return f"{v.name} {v.p_loss_w:.3g} W on {own}'s pads"
 
 
+def dissipation_lines(entered: str) -> List[str]:
+    """How the parts' own ``entered`` watts (a text; "" for none) heat the board."""
+    if not entered:
+        return []
+    return [f"Part dissipation (dissipation_w): {entered}. The user's figures, not calculated, added to the "
+            "other heat. Each part's watts are spread evenly over every copper pad of the part, on the pad's "
+            "own layers, as a point in the grid cell that holds the pad centre: a part that cools through "
+            "one large pad heats the board more there than shown. All of it goes into the board, none from "
+            "the case to the air, so the board around the part is likely overestimated. The die is hotter "
+            "than the board under it."]
+
+
 def laminate_lines(dielectrics) -> List[str]:
     """What each dielectric of KiPI's heat model was taken as."""
     out = []
@@ -640,6 +773,7 @@ def _assumptions(board: Board, options: ThermalOptions, th: ThermalResult, tree:
                        "(KiPI's placement; regulator_heat: output_pads). The package's own spreading "
                        "and convection are not modelled, so temperatures at those pads are likely "
                        "overestimated: read them as an upper-bound estimate.")
+    out += dissipation_lines(dissipation_text(options.dissipation_w))
     out.append(f"Grid: {nx} × {ny} cells of {cell_mm:.3g} mm ({cells} inside the board"
                f"{', automatic size' if options.grid_mm <= 0 else ''}) on {nl} copper layer"
                f"{'s' if nl != 1 else ''}. A cell is all copper or none, read at its centre: "
@@ -710,7 +844,10 @@ def _finish(board: Board, project: Project, setup, thickness: Dict[str, float], 
         load_heat=bool(options.load_heat), regulator_heat=str(options.regulator_heat),
         assumptions=_assumptions(board, options, th, out, h_w_m2k, cell_mm, cells,
                                  _rho_notes(project, th, settled), regulator_parts(setup))
-        + check_heat_shares(setup, options))
+        + check_heat_shares(setup, options),
+        warnings=dissipation_warnings(kt, board.snapshot, setup, th.settings, options.dissipation_w),
+        dissipation_w=dict(options.dissipation_w))
+    out.warnings += temp.warnings
     if settled is False:
         last = th.history[-1]
         temp.warnings.append(

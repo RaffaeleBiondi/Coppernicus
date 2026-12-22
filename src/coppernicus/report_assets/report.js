@@ -461,7 +461,9 @@ if (M.tree) {                 // solve --tree --html: the tree's own tables, onc
     $("thermal-peak").textContent = `Grid peak ${c(H.peak_c)} °C (rise ${c(H.peak_rise_c)} °C) on ${H.peak_layer} at ` +
       `${xy(H.peak_x_mm, H.peak_y_mm)}, nearest pad ${pad(H.peak_nearest_pad)}: shown, never judged. Ambient ` +
       `${c(H.ambient_c)} °C, airflow ${c(H.airflow_m_s)} m/s, ${H.iterations} iteration${H.iterations === 1 ? "" : "s"} (${settled}); ` +
-      `heat ${c(H.heat_w)} W; grid ${H.grid_nx} × ${H.grid_ny} cells of ${c(H.grid_mm)} mm.`;
+      `heat ${c(H.heat_w)} W; grid ${H.grid_nx} × ${H.grid_ny} cells of ${c(H.grid_mm)} mm.` +
+      (H.dissipation_w ? ` Part dissipation entered (in the heat): ${Object.entries(H.dissipation_w).sort((a, b) => b[1] - a[1])
+        .map(([ref, w]) => `${ref} ${c(w)} W`).join(", ")}.` : "");
     table("thermal-layers", [["Layer", ""], ["Hottest copper (°C)", "num"], ["Rise (°C)", "num"], ["Where", ""], ["Nearest pad", ""],
       ["Group", ""], ["Verdict", ""]],
       (H.layers || []).map((r) => [[r.layer, ""], [c(r.t_max_c), "num"], [c(r.rise_c), "num"], [xy(r.x_mm, r.y_mm), ""],

@@ -81,13 +81,18 @@ def thermal_estimate(board: Board, options) -> Dict[str, Any]:
     :func:`~coppernicus.engine.thermal.thermal_ram_estimate`, the app's figures): KiPI's grid,
     its unknowns, the memory of the thermal model against this machine's, and the text."""
     from coppernicus.engine import ac
-    from coppernicus.engine.thermal import thermal_cost_text, thermal_ram_estimate, thermal_size
+    from coppernicus.engine.thermal import (
+        dissipation_note,
+        thermal_cost_text,
+        thermal_ram_estimate,
+        thermal_size,
+    )
     size = thermal_size(board, options)
     ram = thermal_ram_estimate(size.unknowns, size.layers, ac.total_memory_bytes())
     return {"grid_nx": size.nx, "grid_ny": size.ny, "cell_mm": size.cell_mm, "cells": size.cells,
             "layers": size.layers, "unknowns": size.unknowns, "memory_bytes": ram.bytes,
             "machine_memory_bytes": ram.total_bytes, "exceeds_memory": ram.risk,
-            "text": f"{thermal_cost_text(size)}. {ram.text}"}
+            "text": f"{thermal_cost_text(size)}. {ram.text}{dissipation_note(options.dissipation_w)}"}
 
 
 def ac_estimate(board: Board, project: Project, rail: str, progress: Progress = None,

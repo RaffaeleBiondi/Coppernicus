@@ -51,6 +51,7 @@ from coppernicus.engine.tree import (
 )
 from coppernicus.project import Project
 from coppernicus.results import TemperatureMap
+from coppernicus.temperature import dissipation_text
 from coppernicus.thermal_transient import (
     COPPER_J_MM3_K,
     FROM_MODEL,
@@ -174,6 +175,9 @@ def thermal_transient_estimate(board: Board, project: Project,
             f"board temperature's fit), {amount(step_bytes)} for the matrix and the vectors, "
             f"{amount(saved)} for the saved curves and maps; the power tree's own meshes and factors come "
             "before it.")
+    entered = {name: _state_dissipation(project, request, name) for name in request.states if name in used}
+    if any(entered.values()):
+        text += f" Part dissipation entered (dissipation_w): {_dissipation_by_state(entered)}."
     if risk:
         text += (f" That is more than this machine's {amount(machine)}, so it could swap: a coarser grid "
                  "(grid_mm) lowers the factorizations, a longer step or fewer saved instants the saved "
@@ -188,6 +192,22 @@ def thermal_transient_estimate(board: Board, project: Project,
 
 
 # ---------------------------------------------------------------------- the heat of each state
+
+def _state_dissipation(project: Project, request: ThermalTransientRequest, name: str) -> Dict[str, float]:
+    """The parts' own watts in a state: the project's, those the state names replaced."""
+    return {**project.thermal.dissipation_w, **request.states[name].dissipation_w}
+
+
+def _check_dissipation(board: Board, project: Project, request: ThermalTransientRequest) -> None:
+    thermal.check_dissipation(board, {
+        "thermal: dissipation_w": project.thermal.dissipation_w,
+        **{f"thermal: transient: state {name}: dissipation_w": state.dissipation_w
+           for name, state in request.states.items()}})
+
+
+def _dissipation_by_state(entered: Dict[str, Dict[str, float]]) -> str:
+    return "; ".join(f"state {name} {dissipation_text(watts)}" for name, watts in entered.items() if watts)
+
 
 def _state_project(project: Project, loads: Dict[str, list]) -> Project:
     return dataclasses.replace(project, rails=[
@@ -210,6 +230,7 @@ def _solve_states(board: Board, project: Project, request: ThermalTransientReque
         progress.check_cancel()
         progress.info(f"Power tree of state {name} ({k}/{len(names)})")
         mine = _state_project(project, request.states[name].loads)
+        entered = _state_dissipation(project, request, name)
         try:
             check_grounds(mine)
             setup = to_pisetup(board, mine)
@@ -221,7 +242,7 @@ def _solve_states(board: Board, project: Project, request: ThermalTransientReque
             raise EngineError(f"State {name}: {e}") from e
         xy, watts, layers, kinds = thermal._heat(tree, board.snapshot, setup, ts,
                                                  project.thermal.regulator_heat,
-                                                 project.thermal.output_part_heat_pct)
+                                                 project.thermal.output_part_heat_pct, entered)
         warnings = [f"State {name}: {w}" for w in kipi_tree_warnings(tree)]
         bad = [label for label, g in tree.groups.items() if not g.converged]
         if bad:
@@ -231,8 +252,10 @@ def _solve_states(board: Board, project: Project, request: ThermalTransientReque
         if lost:
             warnings.append(f"State {name}: no copper path reaches {', '.join(lost)}, so their heat is "
                             "missing and the temperatures are too low.")
+        warnings += [f"State {name}: {w}" for w in thermal.dissipation_warnings(
+            tree, board.snapshot, setup, ts, entered)]
         heat = StateHeat(name, float(np.sum(watts)), {str(kind): float(w) for kind, w in kinds.items()},
-                         not bad and outer_converged(tree), warnings, lost)
+                         not bad and outer_converged(tree), warnings, lost, entered)
         out[name] = (heat, xy, watts, layers)
         progress.info(f"  {heat.heat_w:.4g} W into the board")
     return out
@@ -558,8 +581,9 @@ def _short_warnings(result: ThermalTransientResult) -> List[str]:
 
 def _assumptions(project: Project, request: ThermalTransientRequest, m: ThermalMatrix, c: HeatCapacity,
                  parts: Sequence[PartBody], h_w_m2k: float, start_c: float, tau: float,
-                 notes: List[str]) -> List[str]:
+                 notes: List[str], states: Dict[str, StateHeat]) -> List[str]:
     o = project.thermal
+    entered = _dissipation_by_state({name: s.dissipation_w for name, s in states.items()})
     by_model = sum(p.source == FROM_MODEL for p in parts)
     by_user = sum(p.source == FROM_USER for p in parts)
     where = ("spread over every copper pad of its own part" if o.regulator_heat == "part_pads"
@@ -574,6 +598,7 @@ def _assumptions(project: Project, request: ThermalTransientRequest, m: ThermalM
         f"the copper is solved at copper_temp_c ({project.settings.copper_temp_c:g} °C), not at the "
         f"temperature it reaches. Copper, via and link losses, each regulator's conversion loss {where}, "
         f"{loads}. A step without a state has no heat.",
+        *thermal.dissipation_lines(entered),
         f"Heat capacity {c.total_j_per_k:.4g} J/K: copper {c.copper_j_per_k:.4g} ({COPPER_J_MM3_K:g} "
         "J/(mm³·K), on cells whose centre is in copper; via barrels not counted), laminate "
         f"{c.laminate_j_per_k:.4g} ({LAMINATE_J_MM3_K:g} J/(mm³·K), typical FR-4, UNVERIFIED; half of each "
@@ -605,6 +630,7 @@ def solve_thermal_transient(board: Board, project: Project, request: ThermalTran
     ``confirm_large`` is not set, :class:`EngineError` for what the user can fix, and
     :class:`coppernicus.engine.Cancelled` when ``cancelled()`` turns true."""
     estimate = thermal_transient_estimate(board, project, request)
+    _check_dissipation(board, project, request)
     if estimate.risk and not confirm_large:
         raise TransientTooLarge(estimate)
     for problem in (thermal.heat_seam_problem(), thermal.matrix_seam_problem()):
@@ -681,7 +707,8 @@ def _solve(board: Board, project: Project, request: ThermalTransientRequest, est
         layers=[c.name for c in board.snapshot.stackup.copper],
         states={name: h_ for name, (h_, *_) in states.items()}, capacity=total, parts=parts, lumped_tau_s=tau,
         runs=runs, estimate=estimate,
-        assumptions=_assumptions(project, request, m, total, parts, h, start_c, tau, notes),
+        assumptions=_assumptions(project, request, m, total, parts, h, start_c, tau, notes,
+                                 {name: s for name, (s, *_) in states.items()}),
         stats={"parts_s": t0 - t, "dc_s": t1 - t0, "model_s": t2 - t1, "transient_s": t3 - t2})
     result.warnings = with_board_warnings(board, _short_warnings(result) + warnings)
     return result
