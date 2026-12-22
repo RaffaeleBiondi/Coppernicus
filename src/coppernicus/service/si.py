@@ -74,10 +74,10 @@ Method (owner rulings of Task 1.8 and of its fix round):
 * ``settings.copper_thickness_mm`` (a PI what-if) is not applied to SI: a warning says so.
 * Workers (ruling 2): 1 in the packaged app whatever is asked; else the caller's count (at most
   the CPU count), else :func:`default_workers` (the CPUs but one, at most :data:`MAX_WORKERS`),
-  lowered channel by channel to the solves of its largest cut that the memory free then holds
-  (:func:`workers_for_memory`); a caller's count is kept, with a warning when it is over that. A
-  channel with fewer than :data:`POOL_MIN_CUTS` cuts to solve is extracted in one process. The
-  engine's default stays 1.
+  lowered channel by channel to the solves of its largest cut that the memory budget then holds
+  (``engine.si.memory_budget``, :func:`workers_for_memory`); a caller's count is kept, with a warning
+  when it is over that. A channel with fewer than :data:`POOL_MIN_CUTS` cuts to solve is extracted in one
+  process. The engine's default stays 1.
 * A board without a stackup (no dielectric thickness and epsilon_r to cut with) is refused
   (``invalid_input``), whatever its format: nothing is guessed.
 * The estimate counts the distinct cuts of each leg's sections at the default window (window
@@ -101,7 +101,6 @@ import json
 import math
 import os
 import re
-import sys
 import time
 import warnings
 from collections import Counter
@@ -138,6 +137,7 @@ from coppernicus.engine.si.extract import (
     relevance_cut_keys,
     variation_limit_pct,
 )
+from coppernicus.engine.si.memory_budget import MemoryBudget, memory_budget
 from coppernicus.engine.si.sections import PathCutter
 from coppernicus.engine.si.solve_memory import ONE_PROCESS_FACTOR, cut_bytes
 from coppernicus.engine.si.stackup import (
@@ -266,34 +266,23 @@ def default_workers() -> Tuple[int, str]:
     if bootstrap_triangle.frozen():
         return 1, "1: the packaged app extracts in its own process (no process pool in a frozen app)"
     n = max(1, min(MAX_WORKERS, (os.cpu_count() or 1) - 1))
-    return n, (f"{n}: the CPUs but one, at most {MAX_WORKERS}, fewer where the memory free does not hold "
+    return n, (f"{n}: the CPUs but one, at most {MAX_WORKERS}, fewer where the memory budget does not hold "
                f"that many solves of a channel's largest cut; a channel with fewer than {POOL_MIN_CUTS} cuts "
                "to solve is extracted in one process")
 
 
-def free_memory_bytes() -> Optional[int]:
-    """The memory free now (``engine.ac.free_memory_bytes``: on macOS half of the machine's; None where it
-    cannot be read)."""
-    from coppernicus.engine.ac import free_memory_bytes as free
-    return free()
-
-
-def workers_for_memory(asked: int, cuts_to_solve: int, solve_bytes: float) -> Tuple[int, str, Optional[str]]:
+def workers_for_memory(asked: int, cuts_to_solve: int, solve_bytes: float,
+                       budget: Optional[MemoryBudget] = None) -> Tuple[int, str, Optional[str]]:
     """(the processes a channel's extraction uses, why, a warning or None). ``asked``: the count of
     :func:`resolve_workers`; ``solve_bytes``: the memory one solve of the channel's largest cut to solve is
-    expected to take. The memory for solves is what is free now less the extractor's margin
-    (``engine.si.extract.ADMISSION_MARGIN_BYTES``). A default count is lowered to the solves that fit in it
-    (at least one); a given count (:class:`WorkerCount`) is kept and warned about when it is over."""
+    expected to take; ``budget``: the memory the extraction may take (None: read now,
+    ``engine.si.memory_budget``), of which the main process keeps a part. A default count is lowered to the
+    solves that fit in the rest (at least one); a given count (:class:`WorkerCount`) is kept and warned about
+    when it is over."""
     given = getattr(asked, "given", True)
-    free = free_memory_bytes()
-    margin = engine_extract.ADMISSION_MARGIN_BYTES
-    room = math.inf if free is None else max(free - margin, 0)
-    gb = 2 ** 30
-    each = f"the largest cut's solve takes about {solve_bytes / gb:.2g} GB"
-    held = "" if free is None else (
-        f"{free / gb:.3g} GB counted as free"
-        f"{' (half of the memory, on macOS)' if sys.platform == 'darwin' else ''}"
-        f" less {margin / gb:.3g} GB kept back")
+    budget = memory_budget() if budget is None else budget
+    room = math.inf if budget.solves_bytes is None else budget.solves_bytes
+    each = f"the largest cut's solve takes about {solve_bytes / 2 ** 30:.2g} GB"
     one_more = (f" (up to {ONE_PROCESS_FACTOR:g} times that in one process)" if ONE_PROCESS_FACTOR > 1.0
                 else "")
     fit = asked if solve_bytes <= 0 or room == math.inf else max(1, int(room // solve_bytes))
@@ -301,21 +290,21 @@ def workers_for_memory(asked: int, cuts_to_solve: int, solve_bytes: float) -> Tu
     if cuts_to_solve < POOL_MIN_CUTS:
         n, why = 1, f"fewer than {POOL_MIN_CUTS} cuts to solve"
     elif n > fit and not given:
-        n, why = fit, f"chosen from the memory: {each}, {held}; the CPUs would allow {int(asked)}"
+        n, why = fit, f"chosen from the memory: {each}; the CPUs would allow {int(asked)}"
     elif given:
         why = "given by the caller"
     elif n == 1:
         why = "this machine or the packaged app runs one"
     else:
-        why = (f"the CPUs but one, at most {MAX_WORKERS}; {each}, "
-               + ("the memory free could not be read" if free is None else "which the memory free holds"))
+        why = (f"the CPUs but one, at most {MAX_WORKERS}; {each}"
+               + ("" if room == math.inf else ", which the memory budget holds"))
     warning = None
     if n > fit:
-        warning = (f"{n} workers asked: {each} and {held} hold {fit} at a time; the extractor runs the heavy "
-                   f"cuts fewer at a time (leave the count out, or give at most {fit})")
+        warning = (f"{n} workers asked: {each}, and the {budget.text} holds {fit} at a time; the extractor "
+                   f"runs the heavy cuts fewer at a time (leave the count out, or give at most {fit})")
     elif solve_bytes * (ONE_PROCESS_FACTOR if n == 1 else 1.0) > room:
-        warning = (f"{each}{one_more}, and {held} do not hold it: the extraction may be slow (memory swapped "
-                   "to disk)")
+        warning = (f"{each}{one_more}, and the {budget.text} does not hold it: the extraction may be slow "
+                   "(memory swapped to disk)")
     return n, why, warning
 
 
@@ -1077,7 +1066,7 @@ def load_channels(project_path, channels: Optional[Sequence[str]], session: Sess
 def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSettings, window_mm,
                         cache, max_workers: int, *, cancelled: Cancel = None,
                         cutters: Optional[Dict[int, PathCutter]] = None, material_ranges: bool = False,
-                        no_edge: bool = False) -> Dict[str, Any]:
+                        no_edge: bool = False, budget: Optional[MemoryBudget] = None) -> Dict[str, Any]:
     """The channel's extraction estimate (module docstring "estimate"; for service modules). Each leg's
     sections at the window are walked by a PathCutter (``channel_sections`` there, the same result);
     ``cutters`` (optional): a leg's PathCutter already there is used as it is (no second walk: a PathCutter
@@ -1087,7 +1076,8 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     and, with ``material_ranges`` (si extract's D6 ranges), the 2h solves of the ranges (Step E review W I2;
     ``engine.si.variants.range_solves``), each from cache keys only; ``total_to_solve_count`` is their sum.
     ``max_workers``: :func:`resolve_workers`' count, which :func:`workers_for_memory` keeps or lowers
-    (``workers``, ``workers_why``, ``workers_warning``).
+    (``workers``, ``workers_why``, ``workers_warning``), from ``memory_budget_bytes`` (what set it:
+    ``memory_budget_limited_by``); ``budget``: the one to use (None: read now).
     ``no_edge``: an accuracy-target run whose channel has no edge time, so it runs the quick level (D3): the
     quick level's cuts are counted and the text says so."""
     from coppernicus.engine.si.variants import range_level, range_solves
@@ -1119,7 +1109,8 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     finest = engine_extract.finest_refinement(settings)
     heavy = missing if settings.target_pct is None or not missing else list(cuts.values())
     largest = max((cut_bytes(c, settings.mesh, finest) for c in heavy), default=0.0)
-    workers, why, memory_warning = workers_for_memory(max_workers, todo, largest)
+    budget = memory_budget() if budget is None else budget
+    workers, why, memory_warning = workers_for_memory(max_workers, todo, largest, budget)
     seconds = total * SECONDS_PER_CUT
     text = (f"{len(plan.legs)} leg(s), {len(keys)} distinct cut(s) at the default window, {cached} cached: "
             f"{todo} to solve")
@@ -1141,13 +1132,15 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
                  f"lowers it), {ranges['range_cached_count']} cached")
     text += (f": {total} solve(s) in all, about {seconds:.0f} s in one process (each "
              f"counted at a full cut's {SECONDS_PER_CUT:g} s, a 2h solve takes less; window growth and "
-             f"subdivision can add cuts and their solves); {workers} worker(s) used: {why}")
+             f"subdivision can add cuts and their solves); {budget.text}; {workers} worker(s) used: {why}")
     if memory_warning:
         text += f"; warning: {memory_warning}"
     return {"legs": len(plan.legs), "distinct_cuts": len(keys), "cached_cuts": cached, "cuts_to_solve": todo,
             "relevance_cut_count": len(rel_keys), "relevance_to_solve_count": rel_todo, **ranges,
             "total_to_solve_count": total, "time_s": seconds, "workers": workers, "workers_why": why,
-            "workers_warning": memory_warning, "worker_memory_bytes": int(largest), "text": text}
+            "workers_warning": memory_warning, "worker_memory_bytes": int(largest),
+            "memory_budget_bytes": budget.total_bytes, "memory_budget_limited_by": budget.limited_by,
+            "text": text}
 
 
 def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, workers: Optional[int] = None,

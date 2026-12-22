@@ -163,6 +163,7 @@ import coppernicus
 from coppernicus.engine.board import Board
 from coppernicus.engine.meshing import session as mesher_session
 from coppernicus.engine.si.loss import SkinFactor, SkinNotApplicable, skin_factor, skin_factor_of_section
+from coppernicus.engine.si.memory_budget import memory_budget
 from coppernicus.engine.si.sections import (
     EVENT_TOL_MM,
     GRID_MM,
@@ -2765,11 +2766,6 @@ def _extract_worker(cut: Cut, settings: ExtractorSettings) -> Tuple[dict, bool]:
     return result.to_json(), store
 
 
-#: Memory admission (Task sectmerge): what the memory free at a batch's start keeps back (bytes) for this
-#: process and the rest of the machine.
-ADMISSION_MARGIN_BYTES = 2 * 2 ** 30
-
-
 def _peak_rss_bytes() -> Optional[int]:
     """This process's peak resident memory so far (bytes; a high-water mark), None where it can't be read:
     ``resource`` (macOS: bytes; Linux: kB), else Windows' peak working set (:func:`_windows_peak_bytes`)."""
@@ -2879,11 +2875,13 @@ class _Runner:
     of its jobs (a high-water mark of the worker, so never below the job's own). The first job of a class not
     yet weighed runs alone; then the jobs of a weighed class run at once while their summed weights (each the
     larger of its class's and its own expected memory: a class's later jobs are its heavier ones) fit in the
-    memory free at the batch's start less :data:`ADMISSION_MARGIN_BYTES` (at least one at a time, at most
+    solves' part of the memory budget read at the batch's start
+    (:func:`~coppernicus.engine.si.memory_budget.memory_budget`; at least one at a time, at most
     ``workers``). A worker's peak is read with ``resource`` (macOS, Linux) or psapi's peak working set
     (Windows, :func:`_windows_peak_bytes`); where it can't be read, no class is ever weighed, so its jobs run
-    one at a time (the conservative side: never more jobs than measured memory allows). Where the free memory
-    can't be read, the weighed classes run up to ``workers`` at once. The results do not depend on the order.
+    one at a time (the conservative side: never more jobs than measured memory allows). Where no memory figure
+    can be read, there is no budget: the weighed classes run up to ``workers`` at once. The results do not
+    depend on the order.
 
     Fresh workers (owner ruling 2026-12-07): a worker's high-water mark never falls, so a light job run after
     a heavy one in the same worker reports the heavy job's peak, and its class would weigh as much and run
@@ -2978,15 +2976,12 @@ class _Runner:
         """The pool's jobs under the memory admission (class docstring); ``on_result`` as :meth:`map`'s."""
         from concurrent.futures import FIRST_COMPLETED, wait
 
-        from kipi.core.memory import free_memory
-
         expected = [_job_bytes(fn, job) for job in jobs]
         cls = [_admission_class(fn, job, x) for job, x in zip(jobs, expected)]
         order = sorted(range(len(jobs)), key=lambda i: (cls[i][1], expected[i], i))
         if order and self._stale(cls[order[0]]):
             self._restart()
-        free = free_memory()
-        budget = None if free is None else free - ADMISSION_MARGIN_BYTES
+        budget = memory_budget().solves_bytes
         out: List[Tuple[object, Optional[Exception]]] = [(None, None)] * len(jobs)
         running: Dict[object, int] = {}
 

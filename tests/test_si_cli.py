@@ -841,11 +841,15 @@ GB = 2 ** 30
 
 
 def _free(monkeypatch, gb, cpus=10):
-    """``gb`` GB of memory free (None: it cannot be read) on a machine of ``cpus`` CPUs, not frozen."""
+    """A memory budget of ``gb`` GB (None: no memory figure can be read), 2 of them the main process's, on a
+    machine of ``cpus`` CPUs, not frozen."""
     from coppernicus import bootstrap_triangle
+    from coppernicus.engine.si.memory_budget import MemoryBudget
     monkeypatch.setattr(bootstrap_triangle, "frozen", lambda: False)
     monkeypatch.setattr(os, "cpu_count", lambda: cpus)
-    monkeypatch.setattr(service, "free_memory_bytes", lambda: None if gb is None else int(gb * GB))
+    budget = (MemoryBudget(None, None, None, "") if gb is None else
+              MemoryBudget(int(gb * GB), 256 * GB, int(gb * GB), "available"))
+    monkeypatch.setattr(service, "memory_budget", lambda: budget)
 
 
 @pytest.mark.parametrize("free_gb,solve_gb,workers", [
@@ -861,12 +865,12 @@ def test_a_default_count_is_lowered_to_the_solves_the_memory_holds(monkeypatch, 
     assert asked == 6 and n == workers
     assert ("chosen from the memory" in why) == (workers < 6)
     if free_gb is None:
-        assert "could not be read" in why
+        assert "budget" not in why
     room = float("inf") if free_gb is None else (free_gb - 2) * GB
     if workers > 1:
         assert warning is None
     elif solve_gb * GB > room:
-        assert "do not hold it" in warning
+        assert "does not hold it" in warning and f"memory budget {free_gb} GB" in warning
 
 
 def test_a_given_count_over_the_memory_is_kept_with_a_warning(monkeypatch):
@@ -889,7 +893,10 @@ def test_the_estimate_says_the_workers_and_why_and_the_run_uses_them(tmp_path, m
     (est,) = service.si_extract_estimate(path)["channels"]
     solve = est["worker_memory_bytes"]
     assert est["workers"] == 6 and solve > 50e6 and est["workers_warning"] is None
-    assert "6 worker(s) used: the CPUs but one" in est["text"] and "the largest cut's solve" in est["text"]
+    assert ("; memory budget 64 GB (what is available now, less than 75% of this machine's 256 GB), 2 GB of "
+            "it for the main process; 6 worker(s) used: the CPUs but one") in est["text"]
+    assert (est["memory_budget_bytes"], est["memory_budget_limited_by"]) == (64 * GB, "available")
+    assert "the largest cut's solve" in est["text"]
     used = []
     real = service.extract_channel
     monkeypatch.setattr(service, "extract_channel",
