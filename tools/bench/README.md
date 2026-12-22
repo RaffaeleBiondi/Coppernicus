@@ -26,6 +26,10 @@ recorded in the run, so its times are not KiPI's defaults).
 skin estimate's enlarged-box check changes with the mesh orientation, on a synthetic cut, and
 prints numbers only.
 
+`si_target_coverage.py` is a standalone script too: it checks the SI accuracy target's stated errors
+against the full level on every board of `tests/si_target_cases.py` (exit code 1 when a cell states less
+than it measures), and prints the totals quoted in docs/signal-integrity.md. About 10 min cold.
+
 ## Cases and steps
 
 - **Cases**: the examples; `grid-<side mm>[x<rails>]` synthetic four-layer boards built in memory

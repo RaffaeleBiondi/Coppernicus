@@ -99,6 +99,9 @@
   }
   // end pure
 
+  // What the other pages' plots share (thermal_transient.js, which follows this file in its page).
+  const shared = globalThis.CoppernicusPlots = { fmtNum, nearestIndex, zoomAbout, finiteRange };
+
   if (typeof document === "undefined") return;
 
   const SVGNS = (() => {         // the SVG namespace as the browser parses it (no URL written in the page)
@@ -232,8 +235,10 @@
       new ResizeObserver(() => { if (box.clientWidth && Math.abs(box.clientWidth - last) > 1) { last = box.clientWidth; render(); } }).observe(box);
     }
     render();
-    return { render, reset, box };
+    return { render, reset, box, view: () => ({ ...view }), setView(v) { view = { ...v }; render(); } };
   }
+
+  Object.assign(shared, { COLORS, DASHES, svgEl, el, createFrame });
 
   const pad = (lo, hi, f) => { const d = (hi - lo) || Math.max(Math.abs(hi), 1) * 0.1; return [lo - d * f, hi + d * f]; };
 

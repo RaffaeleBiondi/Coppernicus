@@ -470,6 +470,7 @@ solved with the power tree only (Ctrl+T / solve --tree)".
 | `load_heat` | `component_heat` (KiPI 1.0.2's switch also heats its regulators and links; Coppernicus heats those always: below) | `false` | true or false |
 | `max_temp_c`, `max_rise_c` | not passed (judged by Coppernicus) | none | finite or empty |
 | `regulator_heat` | — (see below) | `output_pads` | `output_pads` or `part_pads` |
+| `dissipation_w` | — (see below) | none | part reference → W, finite, ≥ 0; the part is checked against the board before the solve |
 | — | `edges` | none | not exposed |
 
 The block is written only with the keys not at their default (`thermal:` is omitted while
@@ -483,13 +484,14 @@ all are), so older files load and save unchanged. Unknown keys raise `ProjectErr
 → heat (Coppernicus's own, from KiPI's pieces: below) → `model.deposit` →
 `model.solve`, with KiPI's history entry per pass. Iteration 1 therefore solves the copper at
 the ambient, not at 20 °C; each later one at the temperature the last gave, each layer its own
-(`kipi.core.temperature.at` with `on_layers`). It differs from KiPI's function in four ways
+(`kipi.core.temperature.at` with `on_layers`). It differs from KiPI's function in five ways
 only:
 - it keeps iteration 1's load drops: the "drop at the ambient" baseline, with no extra solve;
 - it builds the heat itself, so links and regulators always heat and the loads only with
   `load_heat` (KiPI 1.0.2 heats links and regulators only with its Component heat switch, which
   heats the loads too);
 - `regulator_heat: part_pads` places the regulators' conversion loss differently (below);
+- `dissipation_w` adds the watts the user enters per part (below);
 - its settling warning is Coppernicus's own (in `BoardTemperature.warnings`).
 
 **Drift test** (`tests/test_thermal.py::test_our_loop_is_bit_identical_to_kipis`): with
@@ -535,6 +537,13 @@ heat on (the same, less the loads without `load_heat`) and check the series link
     pads of the output's part when it is another part; none is assumed
     (`engine.thermal._part_pads_heat`, `check_heat_shares`).
 - Loads (`load_heat: true`): each load's power, Σ pin current × pin voltage, at its pins.
+- Part dissipation (`dissipation_w`, the user's watts; kind `part dissipation`): evenly over every
+  copper pad of the part, as `part_pads` (`_heat`). It is added to the heat above, never in its place:
+  `dissipation_warnings` names each part that already has a regulator's loss (its own part or its
+  output's, wherever the loss is put), a load's power or a link's loss, with both figures. Adding
+  errs on the hot side. `check_dissipation` refuses, before the solve, a part that is not on the
+  board, is there twice, is marked DNP in the `.kicad_pcb` file, has no copper pad or is outside the
+  outline. In the transient a state's `dissipation_w` replaces the project's part by part.
 
 The package itself (its body, thermal pad, junction-to-board resistance, its own convection)
 is not modelled under either option. With `output_pads` the temperatures at the output pads
@@ -554,7 +563,11 @@ moved to the regulator's GND pad, copper of no solved net.
 - `BoardTemperature`: the maps, the rows, the grid peak (any layer; shown, never judged) with
   its nearest pad, `ambient_c`, `airflow_m_s`, `h_w_m2k` (KiPI's `h_w_mm2_k()·1e6`), the cell
   size and count, `iterations`, `settled` (KiPI's rule, cosim.py:308: the last iteration
-  changed no cell by more than 5 % of the peak rise; `None` after one iteration), `history`
+  changed no cell by more than 5 % of the peak rise; `None` after one iteration; with heat
+  on all of a part's pads (`temperature.pad_heat`: a `dissipation_w` above 0, or `regulator_heat:
+  part_pads` with a loss above 0), 5 % of `settle_rise_c`, the peak rise of the last iteration's heat
+  without it, from one more solve of the same model, or a change within 1e-9 of the peak rise, the
+  solve's round-off), `history`
   (`iteration`, `heat_w`, `t_max_c`, `dt_max_c`), `heat_w` and `heat_by_kind_w`, the load
   drops at the ambient and electro-thermal, `regulator_heat`, `load_heat`, assumptions and
   warnings.
@@ -570,13 +583,15 @@ re-judges without a solve.
 | Board temperature | When |
 |---|---|
 | `fail` | a row exceeds a limit, settled or not; when not settled the text says "not settled: last change X °C" |
-| `not_judged` | no row exceeds, and: the solve did not settle ("last change X °C over a Y °C rise: run more iterations"), ran one iteration ("one iteration: settling not checked"), a row's group did not converge, or there is no solved copper. One entry per limit set: `{item: "board temperature", net: "", limit: "max_temp_c" / "max_rise_c", reason}` |
+| `not_judged` | no row exceeds, and: the solve did not settle ("last change X °C over a Y °C rise: run more iterations"), ran one iteration ("one iteration: settling not checked"), a group did not converge, the outer (ground-sense) iteration did not ("the power-tree iteration did not converge"), a load is not reached (`TreeResult.not_reached`: "no copper path reaches U9 (3 A): that heat is missing, so the temperature is too low"), there is no solved copper, or, with heat on all of a part's pads (`temperature.pad_heat`), the grid peak exceeds the limit ("the board reaches X °C … nearest pad U7.1 …"; only the limits it exceeds are listed). The rows within the limits then have `exceeds_limit: null`. One entry per limit not judged: `{item: "board temperature", net: "", limit: "max_temp_c" / "max_rise_c", reason}` |
 | `not_judged` | limits set but the tree was solved without the temperature: "board temperature not solved (thermal disabled in the project)" |
 | `not_judged` | no limit set (no entry: nothing is judged) |
 | `pass` | every row judged and within the limits |
 
 When no row exceeds a limit but the grid peak does (for instance on copper of a net that is
-not solved), the verdict note names the peak, its nearest pad, and says it is not judged.
+not solved), the verdict note names the peak, its nearest pad, and says it is not judged. The
+verdict can then be a pass: the heat is almost all on solved copper. With heat on all of a part's pads
+(`dissipation_w`, `part_pads`) it cannot, because that can heat copper that nothing judges.
 
 The overall power-tree verdict (`power_tree.tree_verdicts`) takes the board temperature as one
 more group: fail wins, then a not-judged item from a limit set, then pass. `tree_summary`
@@ -589,8 +604,8 @@ could not judge.
 | Group | Keys |
 |---|---|
 | Verdict | `verdict`, `verdict_note`, `not_judged`, `limits`, `failed`, `problems` (one per layer row: `severity`, `kind: "temperature"`, `title`, `layer`, `x_mm`, `y_mm`, `t_max_c`, `rise_c`, `group`, `nearest_pad`) |
-| Solve | `ambient_c`, `airflow_m_s`, `h_w_m2k`, `grid_mm`, `grid_nx`, `grid_ny`, `grid_cells`, `iterations`, `settled`, `history`, `load_heat`, `regulator_heat` |
-| Heat and peak | `heat_w`, `heat_by_kind_w`, `peak_c`, `peak_rise_c`, `peak_x_mm`, `peak_y_mm`, `peak_layer`, `peak_nearest_pad` |
+| Solve | `ambient_c`, `airflow_m_s`, `h_w_m2k`, `grid_mm`, `grid_nx`, `grid_ny`, `grid_cells`, `iterations`, `settled`, `settle_rise_c` (only with heat on all of a part's pads and two iterations or more), `history`, `load_heat`, `regulator_heat` |
+| Heat and peak | `heat_w`, `heat_by_kind_w`, `dissipation_w` (part → W; only when entered), `peak_c`, `peak_rise_c`, `peak_x_mm`, `peak_y_mm`, `peak_layer`, `peak_nearest_pad` |
 | Rows | `layers: [{layer, t_max_c, rise_c, x_mm, y_mm, group, exceeds_limit, nearest_pad}]`; `loads: [{name, group, drop_ambient_mv, drop_mv, change_pct}]` |
 | Notes | `assumptions`, `warnings` |
 
@@ -646,6 +661,45 @@ junction temperature; transients); what is judged (above).
 - **No cancel inside the factorization.** KiPI checks for cancel once per iteration and inside
   the tree solve, not during the thermal model's one factorization (most of the time on a large
   board).
+
+### The temperature over time (0.6.2: `thermal: transient:`, `coppernicus.engine.thermal_transient`)
+
+Guide: [thermal.md](thermal.md#temperature-over-time).
+
+| Coppernicus | KiPI / own | Notes |
+|---|---|---|
+| G, the conductances | KiPI's `BoardThermalModel` matrix, taken while it builds its own model (`engine.thermal.thermal_matrix`) | refused when KiPI's version, signatures or source are not the pinned ones, or the matrix fails its checks |
+| P, the heat of a state | `solve_tree` with the state's loads, then the heat of Task 8 (`engine.thermal._heat`) | fixed while the state lasts; copper at `copper_temp_c` |
+| C, the heat capacity | ours: copper, laminate, parts (`engine.part_bodies`) | a part marked DNP, without a readable 3D model or with a box out of proportion to it (`part_bodies.BOX_LIMITS`) adds none unless `parts` gives it |
+| time | ours: implicit Euler, and again at dt/2 | `error_c` = 2 × the largest difference, over the board and under each part; `between_c`, how far this run plus 2 × the difference, where the run at dt/2 is hotter (read at mid-step too, against the straight line between the step's ends), goes above the run's maximum |
+
+`thermal.iterations`, `max_temp_c` and `max_rise_c` are not used. Verdicts
+(`coppernicus.thermal_transient_doc.judge`), only for a limit in `transient: limits:`:
+
+| Case | Entry |
+|---|---|
+| the curve goes above the limit | `verdicts`, `fail`, `first_exceeded_s` = the end of the first step above it |
+| it stays at or below it with 2 × (`error_c` + `between_c`) of that place added, and none of the next row | `verdicts`, `pass` |
+| it stays at or below it, but: not with that added; a state with heat is shorter than two steps; the step is longer than the board's time scale; the dt/2 check is off or stops before the end; a state did not converge; a state has a load no copper reaches | `not_judged` with every reason and `dt_s_needed` (exit 3), never a pass |
+| the energy does not balance; the part has no curve | `not_judged`, above the limit too |
+| a fail by less than `error_c` + `between_c` | the fail stands, a warning says so |
+
+Why twice (`thermal_transient.ERROR_MARGIN`): the error is an estimate, not a bound. The peak missed, over
+`error_c` + `between_c`, on two synthetic boards (the hottest cell, the parts that heat, and the parts warmed
+through the board; states of two steps or more, starting and ending anywhere in a step):
+
+| Set | Grid | Worst | With `error_c` alone |
+|---|---|---|---|
+| bursts and sequences of the example's states, steps of 0.3 to 40 s, against steps 40 times smaller | 1, 2, 4 mm | 0.74 | 2.00 |
+| timelines a search changed step by step to make it worse (heat moving between parts, hot starts), against the exact solution | 1, 2, 4 mm | 1.6 | 4.9 |
+
+The worst ones have a step near the time scale of the whole board; a longer one is not judged. With a step of
+a sixth of it or less the worst was 1.4. Four or six steps per state in place of two did not lower the worst.
+States shorter than two steps were not searched: their peak is lost, and they are not judged.
+
+The document (`kind: thermal_transient`): `verdict`, `verdict_note`, `verdicts`, `not_judged`, `limits`,
+`accuracy`, `timelines`, `states`, `heat_capacity`, `board_time_scale_s`, `estimate`, `warnings`,
+`assumptions`; its keys are explained in [agents.md](agents.md#board-temperature-over-time).
 
 ---
 

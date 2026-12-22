@@ -160,12 +160,12 @@ def test_importing_the_engine_installs_what_the_environment_says(value, installe
     if value is not None:
         env[so.ENV] = value
     code = ("import coppernicus.engine.superlu_order as so; "
-            "print(so._kipi is not None, so.direct._superlu is so._superlu, "
+            "print(so.direct._superlu is so._superlu, "
             "so.direct._superlu_complex is so._superlu_complex, ','.join(sorted(so.enabled())) or '-')")
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True,
                          timeout=120)
     assert out.returncode == 0, out.stderr
-    assert out.stdout.split() == [str(installed)] * 3 + [parts]
+    assert out.stdout.split() == [str(installed)] * 2 + [parts]
 
 
 @pytest.mark.parametrize("text, parts", [("", set()), ("thermal", {"thermal"}),
@@ -579,11 +579,90 @@ def test_dc_solve_moves_by_round_off_only(demo, spy):
 
 
 def test_a_factorization_under_way_at_uninstall_gets_kipis(kipi_superlu):
-    """``_kipi_fn`` after uninstall: KiPI's function, back in its module."""
+    """Ours, called after uninstall, hands over to KiPI's function."""
     so.enable("dc")
     so.uninstall()
-    assert so._kipi_fn("_superlu") is kipi_superlu
+    assert direct._superlu is kipi_superlu
     A = grid_spd()
     b = np.ones(A.shape[0])
     with so.thermal_model():
         assert np.array_equal(so._superlu(A)(b), kipi_superlu(A)(b))
+
+
+# ------------------------------------------------------------------- ours are never taken for KiPI's
+
+def test_ours_never_stand_for_themselves(monkeypatch, kipi_factorizations):
+    """Ours in KiPI's place with nothing installed (a patch undone after uninstall): they hand over
+    to KiPI's functions, turning a part on does not take them for KiPI's, and uninstall puts KiPI's
+    back."""
+    assert {fn.__module__ for fn in kipi_factorizations.values()} == {direct.__name__}
+    S, A = grid_spd(), ac_like()
+    s, b = np.ones(S.shape[0]), np.ones(A.shape[0], dtype=complex)
+
+    def kipis_run():
+        with so.kipi_path():
+            return (np.array_equal(direct._superlu(S)(s), kipi_factorizations["_superlu"](S)(s))
+                    and np.array_equal(direct._superlu_complex(A)(b),
+                                       kipi_factorizations["_superlu_complex"](A)(b)))
+    monkeypatch.setattr(direct, "_superlu", so._superlu)
+    monkeypatch.setattr(direct, "_superlu_complex", so._superlu_complex)
+    assert kipis_run()
+    assert so.enable("dc") and kipis_run()
+    so.uninstall()
+    assert {name: getattr(direct, name) for name in kipi_factorizations} == kipi_factorizations
+
+
+def test_the_module_loaded_twice_still_finds_kipis_functions():
+    """Reloaded, or imported a second time, while ours are installed: KiPI's functions are still
+    KiPI's, for the factorizations and for the DC direct ceiling."""
+    code = """
+import importlib, sys
+import numpy as np, scipy.sparse as sp
+import coppernicus.engine.superlu_order as so
+from kipi.core.solver import direct, spd
+A = sp.identity(5, format="csc") * 2.0
+def check(so):
+    so.configure_from_env({})
+    assert so.enabled() == {"thermal", "dc"} and direct._superlu is so._superlu
+    with so.kipi_path():
+        assert np.array_equal(direct._superlu(A)(np.ones(5)), np.full(5, 0.5))
+        assert np.array_equal(direct._superlu_complex(A)(np.ones(5)), np.full(5, 0.5))
+    assert spd.direct_solve_max_unknowns() > 0
+check(so)
+check(importlib.reload(so))
+del sys.modules[so.__name__]
+again = importlib.import_module(so.__name__)
+check(again)
+again.uninstall()
+for fn in (direct._superlu, direct._superlu_complex, spd.direct_solve_max_unknowns):
+    assert fn.__module__.startswith("kipi."), fn
+print("ok")
+"""
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr
+
+
+def test_parts_turned_on_and_off_while_other_threads_factorize(kipi_superlu):
+    """Installing and removing under two threads' factorizations: each gets KiPI's or ours, never an
+    error, and KiPI's function is back at the end."""
+    A = grid_spd()
+    b = np.ones(A.shape[0])
+    right, wrong, stop = kipi_superlu(A)(b), [], threading.Event()
+
+    def solve():
+        while not stop.is_set():
+            try:
+                if not np.allclose(direct._superlu(A)(b), right, rtol=1e-9):
+                    wrong.append("another solution")
+            except Exception as e:                              # a RecursionError included
+                wrong.append(repr(e))
+    threads = [threading.Thread(target=solve) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for _ in range(200):
+        so.enable("dc")
+        so.uninstall()
+    stop.set()
+    for t in threads:
+        t.join()
+    assert wrong == [] and direct._superlu is kipi_superlu

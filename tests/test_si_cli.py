@@ -837,6 +837,86 @@ def test_a_workers_count_given_is_one_when_frozen_and_at_most_the_cpus(monkeypat
     assert e.value.code == "invalid_input"
 
 
+GB = 2 ** 30
+
+
+def _free(monkeypatch, gb, cpus=10):
+    """A memory budget of ``gb`` GB (None: no memory figure can be read), 2 of them the main process's, on a
+    machine of ``cpus`` CPUs, not frozen."""
+    from coppernicus import bootstrap_triangle
+    from coppernicus.engine.si.memory_budget import MemoryBudget
+    monkeypatch.setattr(bootstrap_triangle, "frozen", lambda: False)
+    monkeypatch.setattr(os, "cpu_count", lambda: cpus)
+    budget = (MemoryBudget(None, None, None, "") if gb is None else
+              MemoryBudget(int(gb * GB), 256 * GB, int(gb * GB), "available"))
+    monkeypatch.setattr(service, "memory_budget", lambda: budget)
+
+
+@pytest.mark.parametrize("free_gb,solve_gb,workers", [
+    (12, 0.5, 6),                   # 10 GB for solves: 20 fit, the CPUs' 6 stay
+    (12, 3.0, 3), (12, 5.0, 2), (12, 5.1, 1), (12, 40.0, 1),
+    (1, 0.5, 1),                    # less than the margin free: one
+    (None, 40.0, 6),                # not readable: the CPUs' count
+])
+def test_a_default_count_is_lowered_to_the_solves_the_memory_holds(monkeypatch, free_gb, solve_gb, workers):
+    _free(monkeypatch, free_gb)
+    asked, _ = service.resolve_workers(None)
+    n, why, warning = service.workers_for_memory(asked, 100, solve_gb * GB)
+    assert asked == 6 and n == workers
+    assert ("chosen from the memory" in why) == (workers < 6)
+    if free_gb is None:
+        assert "budget" not in why
+    room = float("inf") if free_gb is None else (free_gb - 2) * GB
+    if workers > 1:
+        assert warning is None
+    elif solve_gb * GB > room:
+        assert "does not hold it" in warning and f"memory budget {free_gb} GB" in warning
+
+
+def test_a_given_count_over_the_memory_is_kept_with_a_warning(monkeypatch):
+    _free(monkeypatch, 12)
+    n, why, warning = service.workers_for_memory(service.resolve_workers(4)[0], 100, 3 * GB)
+    assert (n, why) == (4, "given by the caller") and "at most 3" in warning
+    assert service.workers_for_memory(service.resolve_workers(3)[0], 100, 3 * GB)[2] is None
+    assert service.workers_for_memory(4, 100, 3 * GB)[0] == 4                      # a plain int: given
+    n, why, warning = service.workers_for_memory(service.resolve_workers(4)[0], 3, 3 * GB)
+    assert n == 1 and "fewer than" in why and warning is None                     # few cuts: one process
+
+
+def test_the_estimate_says_the_workers_and_why_and_the_run_uses_them(tmp_path, monkeypatch):
+    """The count reaches the extractor and the estimate's text says it (the command line, the app and the MCP
+    server print this text); a count given over the memory is a warning of the document; the lines are the
+    same whatever the count."""
+    monkeypatch.setattr(service, "POOL_MIN_CUTS", 1)
+    path = _project(tmp_path, S.series_r_board, [_channel(series=R1_33)])
+    _free(monkeypatch, 64)
+    (est,) = service.si_extract_estimate(path)["channels"]
+    solve = est["worker_memory_bytes"]
+    assert est["workers"] == 6 and solve > 50e6 and est["workers_warning"] is None
+    assert ("; memory budget 64 GB (what is available now, less than 75% of this machine's 256 GB), 2 GB of "
+            "it for the main process; 6 worker(s) used: the CPUs but one") in est["text"]
+    assert (est["memory_budget_bytes"], est["memory_budget_limited_by"]) == (64 * GB, "available")
+    assert "the largest cut's solve" in est["text"]
+    used = []
+    real = service.extract_channel
+    monkeypatch.setattr(service, "extract_channel",
+                        lambda *a, **k: (used.append(k["workers"]), real(*a, **{**k, "workers": 1}))[1])
+    docs = []
+    for k, (workers, count) in enumerate(((None, 2), (3, 3))):
+        monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / f"cache{k}"))
+        _free(monkeypatch, 2 + 2.5 * solve / GB)
+        used.clear()
+        docs.append(_extract(path, workers=workers))
+        (est,) = docs[-1]["estimate"]["channels"]
+        assert est["workers"] == count and set(used) == {count}
+        assert f"{count} worker(s) used" in est["text"]
+    auto, given = docs
+    assert "chosen from the memory" in auto["estimate"]["channels"][0]["workers_why"]
+    assert not any("workers asked" in w for w in auto["warnings"])
+    assert any("3 workers asked" in w and "at most 2" in w for w in given["warnings"])
+    assert auto["channels"][0]["legs"] == given["channels"][0]["legs"]
+
+
 def test_the_etch_key_round_trips_and_narrows_the_line(tmp_path):
     rect = _extract(_project(tmp_path, S.microstrip_board, [_channel()], name="rect"))
     etched_path = _project(tmp_path, S.microstrip_board, [_channel()], name="etch",

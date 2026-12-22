@@ -80,12 +80,14 @@ def test_whole_number_iterations_and_empty_limits_load():
 # ---------------------------------------------------------------------- solves
 
 import copy  # noqa: E402
+import dataclasses  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
 
 import numpy as np  # noqa: E402
 from shapely.geometry import box  # noqa: E402
 
+from coppernicus.ci import _thermal_markdown  # noqa: E402
 from coppernicus.engine import Board, Cancelled, solve_rail  # noqa: E402
 from coppernicus.engine.synthetic import (  # noqa: E402
     B,
@@ -108,6 +110,7 @@ from coppernicus.temperature import (  # noqa: E402
     apply_thermal_limits,
     judge,
     temperature_text,
+    thermal_summary,
     thermal_verdict,
 )
 
@@ -529,6 +532,26 @@ def test_an_unsettled_solve_fails_over_a_limit_and_is_not_judged_under_it(demo_t
     assert "+3V3 did not converge" in v.not_judged[0]["reason"]
 
 
+def test_a_power_tree_that_did_not_converge_passes_no_limit(demo_tree):
+    """Any group (its losses are heat, wherever the hottest copper is) and the iteration over the rails
+    and grounds; a limit exceeded still fails."""
+    tree = copy.deepcopy(demo_tree)
+    tree.converged = False
+    apply_thermal_limits(tree, ThermalOptions(max_temp_c=100.0))
+    v = thermal_verdict(tree)
+    assert v.verdict == "not_judged" and [r.passed for r in tree.thermal.copper] == [None, None]
+    assert v.not_judged[0]["reason"] == "the power-tree iteration did not converge"
+    apply_thermal_limits(tree, ThermalOptions(max_rise_c=0.1))
+    assert thermal_verdict(tree).verdict == "fail"
+    tree = copy.deepcopy(demo_tree)
+    apply_thermal_limits(tree, ThermalOptions(max_temp_c=100.0))
+    assert thermal_verdict(tree).verdict == "pass"
+    tree.groups["+5V"] = copy.copy(tree.groups["+3V3"])
+    tree.groups["+5V"].converged = False
+    assert all(row.group != "+5V" for row in tree.thermal.copper)     # no layer's hottest copper is its
+    assert "group +5V did not converge" in thermal_verdict(tree).not_judged[0]["reason"]
+
+
 def test_the_grid_peak_over_a_limit_is_named_but_not_judged(demo_tree):
     tree = copy.deepcopy(demo_tree)
     temp = tree.thermal
@@ -638,6 +661,60 @@ def test_regulator_heat_on_its_output_pads_or_all_its_pads(ldo):
     assert "output pins" in line["output_pads"] and "overestimated" in line["output_pads"]
     assert "every copper pad" in line["part_pads"] and "over- or under-estimated" in line["part_pads"]
     assert "upper-bound" not in line["part_pads"]
+
+
+def test_part_pads_heat_off_the_solved_copper_stops_a_pass(ldo):
+    """U9's loss on its three pads: the hottest cell is under its GND pad, a net that is not solved. A limit
+    the solved copper is within and that cell is over: not judged, as with entered watts."""
+    tree = solve_project_tree(ldo, demo_ldo_project(regulator_heat="part_pads", max_temp_c=170.0))
+    t = tree.thermal
+    assert t.settled is True and max(r.t_max_c for r in t.copper) < 170 < t.peak_c
+    v = thermal_verdict(tree)
+    assert v.verdict == "not_judged" and [r.passed for r in t.copper] == [None] * len(t.copper)
+    [item] = v.not_judged
+    assert f"reaches {t.peak_c:.2f} °C" in item["reason"] and "nearest pad U9.3" in item["reason"]
+    assert "(regulator_heat: part_pads)" in item["reason"] and "dissipation_w" not in item["reason"]
+    doc = thermal_summary(tree)
+    for text in ("\n".join(temperature_text(doc)), "\n".join(_thermal_markdown(doc))):
+        assert "over a limit it stops a pass (regulator_heat: part_pads)" in text
+    [rule] = [a for a in t.assumptions if a.startswith("Board temperature is judged only")]
+    assert "regulator_heat: part_pads" in rule and "never passed" in rule
+    # A limit the whole board is within passes, one the solved copper is over fails.
+    assert judge(t, {"max_temp_c": 200.0}, tree.groups).verdict == "pass"
+    assert judge(t, {"max_temp_c": 150.0}, tree.groups).verdict == "fail"
+    # Both kinds of heat are named; without watts the entry says nothing.
+    both = dataclasses.replace(t, dissipation_w={"U1": 1.0})
+    assert "(dissipation_w and regulator_heat: part_pads)" in judge(both, {"max_temp_c": 170.0}).note
+
+
+def test_part_pads_heat_does_not_hide_copper_that_still_moves(ldo):
+    """1.76 °C in the last iteration: 1 % of the peak rise, which U9's loss makes, but over 5 % of the rise
+    the copper gives by itself."""
+    one, two, three = (solve_project_tree(ldo, demo_ldo_project(
+        regulator_heat="part_pads", iterations=n, max_temp_c=200.0)) for n in (1, 2, 3))
+    assert one.thermal.settled is None and one.thermal.settle_rise_c is None
+    t = two.thermal
+    change = t.history[-1]["dt_max_c"]
+    assert 0.05 * t.settle_rise_c < change < 0.05 * t.peak_rise_c
+    assert t.settled is False and thermal_verdict(two).verdict == "not_judged"
+    assert "rise without the heat of regulator_heat: part_pads" in thermal_verdict(two).note
+    assert three.thermal.settled is True and thermal_verdict(three).verdict == "pass"
+
+
+def test_only_part_pads_with_a_loss_changes_the_rule(ldo):
+    """At the output pads (solved copper), and with part_pads but no regulator that loses anything, the peak
+    is shown only and the settling is KiPI's."""
+    out = solve_project_tree(ldo, demo_ldo_project(regulator_heat="output_pads", iterations=2))
+    plain = demo_ldo_project(regulator_heat="part_pads", iterations=2)
+    plain.rails = [Rail("+3V3", sources=[Source("U9", 3.3, ["2"])], loads=plain.rails[1].loads)]
+    for tree in (out, solve_project_tree(ldo, plain)):
+        t, last = tree.thermal, tree.thermal.history[-1]
+        assert t.settle_rise_c is None and "settle_rise_c" not in thermal_summary(tree)
+        assert t.settled is (last["dt_max_c"] <= 0.05 * (last["t_max_c"] - t.ambient_c))
+        limit = (max(r.t_max_c for r in t.copper) + t.peak_c) / 2
+        assert t.peak_c > limit and "shown, not judged" in "\n".join(temperature_text(thermal_summary(tree)))
+        v = judge(t, {"max_temp_c": limit}, tree.groups)
+        assert v.verdict == ("pass" if t.settled else "not_judged") and "but is not judged" in v.note
 
 
 # ---------------------------------------------------------------------- stackup and load heat

@@ -14,6 +14,7 @@ their values are distinct across both themes, so each swap is one-to-one (a test
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
@@ -23,6 +24,7 @@ from PySide6.QtCore import QObject, QSettings, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QGuiApplication, QPalette
 
 from coppernicus.app import settings as app_settings
+from coppernicus.figure_lock import FIGURE_LOCK
 
 THEMES = ("dark", "light")
 DEFAULT = "dark"
@@ -148,15 +150,20 @@ def mpl_rc(name: Optional[str] = None) -> dict:
             "axes.prop_cycle": cycler(color=[t[f"series-{i}"] for i in range(1, 5)])}
 
 
+@contextmanager
 def plotting():
-    """A context in which a plot shown in the app is drawn in the theme's colours."""
+    """A context in which a plot shown in the app is drawn in the theme's colours. matplotlib's settings are
+    the whole process's, so it holds the lock the file writers hold too (a run in a worker thread writes
+    its PNGs light whatever is redrawn meanwhile)."""
     import matplotlib
-    return matplotlib.rc_context(mpl_rc())
+    with FIGURE_LOCK, matplotlib.rc_context(mpl_rc()):
+        yield
 
 
 def restyle_figure(fig) -> None:
     """After a shared drawing function (the CLI's and the report's too) drew ``fig`` inside
-    :func:`plotting`: its fixed light greys (the grid, a shaded band) in the theme's own."""
+    :func:`plotting`: its fixed light greys (the grid, a shaded band) and its near-black lines
+    (a passing Z0 step) in the theme's own."""
     from matplotlib.colors import to_rgb
     t = tokens(_current)
     fig.set_facecolor(t["panel"])
@@ -171,6 +178,9 @@ def restyle_figure(fig) -> None:
             if abs(r - g) < 0.02 and abs(g - b) < 0.02 and r > 0.7:
                 patch.set_facecolor(t["outline"])
                 patch.set_alpha(0.22)
+        for line in ax.lines:
+            if max(to_rgb(line.get_color())) < 0.2:         # drawn for white paper
+                line.set_color(t["fg"])
         for spine in ax.spines.values():
             spine.set_edgecolor(t["outline"])
 

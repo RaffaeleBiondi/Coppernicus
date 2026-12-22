@@ -219,6 +219,9 @@ class SiController(QObject):
     level_changed = Signal(str)          # the level of the next runs (chosen, or preselected by a project)
     failed = Signal(str, object)         # the job, its ServiceError (or a text for an unexpected error)
     cancelled = Signal(str)              # the job (the results are kept as they were)
+    # the job a model file not in the IBIS library stopped, its channels (None: every one); ("", None) when
+    # the question is over (another run, another board)
+    file_missing = Signal(str, object)
 
     def __init__(self, window, parent=None):
         super().__init__(parent if parent is not None else window)
@@ -418,6 +421,7 @@ class SiController(QObject):
         elif job == "extract_estimate":
             run = settings or self._settings
             kwargs = dict(kwargs, project=run.run_project(copy.deepcopy(self._win.project)))
+        self.file_missing.emit("", None)
         worker = SiWorker(job, kwargs, session=self.session, parent=self)
         worker.generation = self.generation
         worker.fingerprints = fingerprints                  # each channel's, from the run's copy
@@ -461,7 +465,10 @@ class SiController(QObject):
         if not self._current(worker):
             return
         self._end(worker)
-        self.failed.emit(worker.job, error)
+        job, asked = worker.job, worker.kwargs.get("channels", worker.kwargs.get("channel"))
+        self.failed.emit(job, error)
+        if getattr(error, "code", None) == NOT_IN_LIBRARY and job != "propose":
+            self.file_missing.emit(job, _names(asked))
 
     def _cancelled(self, worker: SiWorker) -> None:
         if not self._current(worker):
@@ -499,6 +506,7 @@ class SiController(QObject):
         folder = getattr(held, "out_dir", None) or worker.kwargs.get("out_dir")
         entries = [doc] if job == "sweep" else list(doc.get("channels", []))
         summary = [doc.get("summary_file")] if job != "sweep" else []
+        missing = []
         for entry in entries:
             name = str(entry.get("channel") if job == "sweep" else entry.get("name"))
             fp = worker.fingerprints.get(name) or fingerprint(worker.kwargs["project"], name, worker.level)
@@ -527,11 +535,15 @@ class SiController(QObject):
                 else:
                     r.run_waves.pop(job, None)          # this run drew none: an older run's are not its
             r.held = _merged(r.held, part) if same else part
+            if _says_not_in_library([entry]):
+                missing.append(name)
             r.files = list(dict.fromkeys((r.files if same else []) + _files([entry] + summary, folder)))
             self._results[name] = r
             self._marked.discard(name)
             self._library_marked.discard(name)
             getattr(self, JOB_SIGNAL[job]).emit(name)
+        if missing:
+            self.file_missing.emit(job, missing)
 
     # ------------------------------------------------------------------ the window's events
     def board_changed(self, board=None, mtime_ns: Optional[int] = None) -> None:
@@ -548,6 +560,7 @@ class SiController(QObject):
             self.worker = None
             self.busy_changed.emit(False)
         self._marked |= set(self._results)
+        self.file_missing.emit("", None)
         self.project_opened()
         self.setup_changed()
 
@@ -586,7 +599,10 @@ class SiController(QObject):
 
 def _not_in_library(r: SiHeldResult) -> bool:
     """A result whose solve or sweep (or one of its runs) said a model file is not in the IBIS library."""
-    docs = [d for d in (r.extract_doc, r.solve_doc, r.sweep_doc) if isinstance(d, dict)]
+    return _says_not_in_library([d for d in (r.extract_doc, r.solve_doc, r.sweep_doc) if isinstance(d, dict)])
+
+
+def _says_not_in_library(docs: Sequence[Dict[str, Any]]) -> bool:
     errors = [d.get("error") for d in docs] + [e for d in docs for e in d.get("errors", []) or []]
     errors += [run.get("error") for d in docs for run in d.get("runs", []) or [] if isinstance(run, dict)]
     return any(isinstance(e, dict) and e.get("code") == NOT_IN_LIBRARY for e in errors)

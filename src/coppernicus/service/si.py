@@ -73,9 +73,11 @@ Method (owner rulings of Task 1.8 and of its fix round):
   says so), the same in a run of some of the channels.
 * ``settings.copper_thickness_mm`` (a PI what-if) is not applied to SI: a warning says so.
 * Workers (ruling 2): 1 in the packaged app whatever is asked; else the caller's count (at most
-  the CPU count), else :func:`default_workers` (the CPUs but one, at most :data:`MAX_WORKERS`); a
-  channel with fewer than :data:`POOL_MIN_CUTS` cuts to solve is extracted in one process. The
-  engine's default stays 1.
+  the CPU count), else :func:`default_workers` (the CPUs but one, at most :data:`MAX_WORKERS`),
+  lowered channel by channel to the solves of its largest cut that the memory budget then holds
+  (``engine.si.memory_budget``, :func:`workers_for_memory`); a caller's count is kept, with a warning
+  when it is over that. A channel with fewer than :data:`POOL_MIN_CUTS` cuts to solve is extracted in one
+  process. The engine's default stays 1.
 * A board without a stackup (no dielectric thickness and epsilon_r to cut with) is refused
   (``invalid_input``), whatever its format: nothing is guessed.
 * The estimate counts the distinct cuts of each leg's sections at the default window (window
@@ -83,11 +85,16 @@ Method (owner rulings of Task 1.8 and of its fix round):
   merging, the relevance distance's cuts too (``relevance_cut_count``, ``relevance_to_solve_count``);
   with the material ranges (si extract's D6, on by default), their 2h solves: each cut carrying a cited
   dielectric or mask default, at both ends of its range and at its nominal, less those cached
-  (``range_solves_count``, ``range_cached_count``; Step E review W I2); ``total_to_solve_count`` is
-  the sum. ``quick`` counts the quick level's cuts (cached apart). Its time is
+  (``range_solves_count``, ``range_cached_count``; Step E review W I2); before a solve or a sweep at an
+  accuracy target, the skin factors of its loss estimate (``loss_quick_solves_count``: its cuts on the 4h
+  mesh; ``loss_solves_count``: the first cuts of each of its ``loss_situation_count`` layer situations in
+  full; :mod:`coppernicus.engine.si.skin_situations`);
+  ``total_to_solve_count`` is the sum. ``quick`` counts the quick level's cuts (cached apart). Its time is
   :data:`SECONDS_PER_CUT` per solve counted (a 2h solve takes less), a figure measured on the
-  synthetic boards of Tasks 1.5 and 1.8 (one process), not a bound. Memory per cut is small (one 2D
-  cross-section), so no extraction is refused as too large.
+  synthetic boards of Tasks 1.5 and 1.8 (one process), not a bound. ``worker_memory_bytes`` is the
+  memory one solve of its largest cut to solve is expected to take at the default window
+  (:mod:`coppernicus.engine.si.solve_memory`); a grown window's cuts take more, and the extractor's
+  pool admits them by their own. No extraction is refused as too large.
 """
 
 from __future__ import annotations
@@ -133,7 +140,9 @@ from coppernicus.engine.si.extract import (
     relevance_cut_keys,
     variation_limit_pct,
 )
+from coppernicus.engine.si.memory_budget import MemoryBudget, memory_budget
 from coppernicus.engine.si.sections import PathCutter
+from coppernicus.engine.si.solve_memory import ONE_PROCESS_FACTOR, cut_bytes
 from coppernicus.engine.si.stackup import (
     DielectricOverride,
     MaterialOverrides,
@@ -177,6 +186,8 @@ MAX_WORKERS = 6                 # Task 1.5 measured its pool with 6
 POOL_MIN_CUTS = 8               # fewer cuts to solve: one process (a pool's start costs ~1 s)
 SECONDS_PER_CUT = 0.25          # Tasks 1.5/1.8 synthetic boards, one process: 0.21 to 0.25 s per cut
 PROGRESS_EVERY_S = 10.0         # an extraction batch's lines: at most one per this many seconds (and per %)
+SKIN_SECONDS_PER_NODE = 1e-5    # a skin factor, per predicted node of its finest mesh (13,000 to 717,000)
+SKIN_4H_SECONDS_PER_NODE = 2e-5
 TIME_LEFT_MIN_JOBS = 10         # its time left: only after this many jobs solved in the batch
 TIME_LEFT_MIN_S = 30.0          # and this many seconds into it
 EPS_MM = 1e-9
@@ -240,14 +251,66 @@ ASSUMPTIONS = (
 )
 
 
+class WorkerCount(int):
+    """A process count that knows whether the caller ``given`` it (:func:`resolve_workers`): a default one is
+    lowered to what the memory holds, a given one is kept and warned about (:func:`workers_for_memory`; a
+    plain int counts as given)."""
+    given = True
+
+    @classmethod
+    def default(cls, n: int) -> "WorkerCount":
+        out = cls(n)
+        out.given = False
+        return out
+
+
 def default_workers() -> Tuple[int, str]:
-    """The extraction's process count when the caller gives none, and the policy that chose it."""
+    """The extraction's process count when the caller gives none, before the memory lowers it, and the policy
+    that chose it."""
     from coppernicus import bootstrap_triangle
     if bootstrap_triangle.frozen():
         return 1, "1: the packaged app extracts in its own process (no process pool in a frozen app)"
     n = max(1, min(MAX_WORKERS, (os.cpu_count() or 1) - 1))
-    return n, (f"{n}: the CPUs but one, at most {MAX_WORKERS}; a channel with fewer than {POOL_MIN_CUTS} "
-               "cuts to solve is extracted in one process")
+    return n, (f"{n}: the CPUs but one, at most {MAX_WORKERS}, fewer where the memory budget does not hold "
+               f"that many solves of a channel's largest cut; a channel with fewer than {POOL_MIN_CUTS} cuts "
+               "to solve is extracted in one process")
+
+
+def workers_for_memory(asked: int, cuts_to_solve: int, solve_bytes: float,
+                       budget: Optional[MemoryBudget] = None) -> Tuple[int, str, Optional[str]]:
+    """(the processes a channel's extraction uses, why, a warning or None). ``asked``: the count of
+    :func:`resolve_workers`; ``solve_bytes``: the memory one solve of the channel's largest cut to solve is
+    expected to take; ``budget``: the memory the extraction may take (None: read now,
+    ``engine.si.memory_budget``), of which the main process keeps a part. A default count is lowered to the
+    solves that fit in the rest (at least one); a given count (:class:`WorkerCount`) is kept and warned about
+    when it is over."""
+    given = getattr(asked, "given", True)
+    budget = memory_budget() if budget is None else budget
+    room = math.inf if budget.solves_bytes is None else budget.solves_bytes
+    each = f"the largest cut's solve takes about {solve_bytes / 2 ** 30:.2g} GB"
+    one_more = (f" (up to {ONE_PROCESS_FACTOR:g} times that in one process)" if ONE_PROCESS_FACTOR > 1.0
+                else "")
+    fit = asked if solve_bytes <= 0 or room == math.inf else max(1, int(room // solve_bytes))
+    n = int(asked)
+    if cuts_to_solve < POOL_MIN_CUTS:
+        n, why = 1, f"fewer than {POOL_MIN_CUTS} cuts to solve"
+    elif n > fit and not given:
+        n, why = fit, f"chosen from the memory: {each}; the CPUs would allow {int(asked)}"
+    elif given:
+        why = "given by the caller"
+    elif n == 1:
+        why = "this machine or the packaged app runs one"
+    else:
+        why = (f"the CPUs but one, at most {MAX_WORKERS}; {each}"
+               + ("" if room == math.inf else ", which the memory budget holds"))
+    warning = None
+    if n > fit:
+        warning = (f"{n} workers asked: {each}, and the {budget.text} holds {fit} at a time; the extractor "
+                   f"runs the heavy cuts fewer at a time (leave the count out, or give at most {fit})")
+    elif solve_bytes * (ONE_PROCESS_FACTOR if n == 1 else 1.0) > room:
+        warning = (f"{each}{one_more}, and the {budget.text} does not hold it: the extraction may be slow "
+                   "(memory swapped to disk)")
+    return n, why, warning
 
 
 # ---------------------------------------------------------------------- the proposal
@@ -1008,7 +1071,8 @@ def load_channels(project_path, channels: Optional[Sequence[str]], session: Sess
 def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSettings, window_mm,
                         cache, max_workers: int, *, cancelled: Cancel = None,
                         cutters: Optional[Dict[int, PathCutter]] = None, material_ranges: bool = False,
-                        no_edge: bool = False) -> Dict[str, Any]:
+                        no_edge: bool = False, loss_seen: Optional[set] = None,
+                        budget: Optional[MemoryBudget] = None) -> Dict[str, Any]:
     """The channel's extraction estimate (module docstring "estimate"; for service modules). Each leg's
     sections at the window are walked by a PathCutter (``channel_sections`` there, the same result);
     ``cutters`` (optional): a leg's PathCutter already there is used as it is (no second walk: a PathCutter
@@ -1017,13 +1081,21 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     distance's cuts (section merging: full extractions, shared by every channel with that layer situation)
     and, with ``material_ranges`` (si extract's D6 ranges), the 2h solves of the ranges (Step E review W I2;
     ``engine.si.variants.range_solves``), each from cache keys only; ``total_to_solve_count`` is their sum.
+    ``max_workers``: :func:`resolve_workers`' count, which :func:`workers_for_memory` keeps or lowers
+    (``workers``, ``workers_why``, ``workers_warning``), from ``memory_budget_bytes`` (what set it:
+    ``memory_budget_limited_by``); ``budget``: the one to use (None: read now).
     ``no_edge``: an accuracy-target run whose channel has no edge time, so it runs the quick level (D3): the
-    quick level's cuts are counted and the text says so."""
+    quick level's cuts are counted and the text says so.
+    ``loss_seen`` (a solve's or a sweep's; None: no loss estimate follows): at an accuracy target, the skin
+    factors of its loss estimate are counted too; the layer situations already in the set are not (a sweep's
+    runs share them), the channel's are added to it."""
+    from coppernicus.engine.si.skin_situations import MAX_CUTS, expected_solves
+    from coppernicus.engine.si.solve_memory import predicted_nodes, skin_bytes
     from coppernicus.engine.si.variants import range_level, range_solves
     fallback = settings.target_pct is not None and no_edge
     if fallback:
         settings = engine_extract.target_fallback_settings(settings)
-    keys, rel_keys, cuts = set(), set(), {}
+    keys, rel_keys, cuts = {}, set(), {}                # keys: cache key -> its cut
     for leg in plan.legs:
         if leg.path.track_length_mm <= EPS_MM:
             continue
@@ -1034,18 +1106,35 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
                 cutters[leg.index] = cutter
         cs = cutter.sections(window_mm)
         kind = "extraction" if settings.target_pct is None else "8h"     # a target: its 8h profile
-        keys |= {cache_key(c, settings, kind=kind) for c in cs.cuts.values()}
+        keys.update({cache_key(c, settings, kind=kind): c for c in cs.cuts.values()})
         cuts.update({c.key: c for c in cs.cuts.values()})
         if engine_extract._SECTMERGE:
             rel_keys |= relevance_cut_keys(cutter, cs.sections, settings)
-    cached = sum(1 for k in keys if cache.get(k) is not None)
-    todo = len(keys) - cached
+    missing = [c for k, c in keys.items() if cache.get(k) is None]
+    cached, todo = len(keys) - len(missing), len(missing)
     rel_todo = sum(1 for k in rel_keys if cache.get(k) is None)
     ranges = (range_solves(list(cuts.values()), stackup, settings, cache) if material_ranges else
               {"ranged_defaults_count": 0, "range_solves_count": 0, "range_cached_count": 0})
-    total = todo + rel_todo + ranges["range_solves_count"]
-    workers = max_workers if todo >= POOL_MIN_CUTS else 1
-    seconds = total * SECONDS_PER_CUT
+    situations, skins, quick_cuts, skin_cuts = 0, 0, [], []
+    if loss_seen is not None and settings.target_pct is not None:
+        situations, quick_cuts, skins, skin_cuts = expected_solves(
+            list(cuts.values()), lambda c: engine_extract.skin_stored(c, settings, cache), loss_seen,
+            (settings.etch_top_width_reduction_mm_per_mm, settings.etch_inner_base,
+             settings.etch_base_by_layer))
+    total = todo + rel_todo + ranges["range_solves_count"] + len(quick_cuts) + skins
+    # A target's profile (8h) is light: its heavy solves are the cells' representatives (2h), any of the cuts.
+    finest = engine_extract.finest_refinement(settings)
+    heavy = missing if settings.target_pct is None or not missing else list(cuts.values())
+    largest = max((cut_bytes(c, settings.mesh, finest) for c in heavy), default=0.0)
+    budget = memory_budget() if budget is None else budget
+    workers, why, memory_warning = workers_for_memory(max_workers, todo, largest, budget)
+    seconds = (total - len(quick_cuts) - skins) * SECONDS_PER_CUT
+    if skins:                                                       # each at its candidates' mean
+        seconds += skins * SKIN_SECONDS_PER_NODE * (
+            math.fsum(predicted_nodes(c, settings.mesh)[0] for c in skin_cuts) / len(skin_cuts))
+    seconds += SKIN_4H_SECONDS_PER_NODE * math.fsum(
+        predicted_nodes(c, settings.mesh, engine_extract.COARSE_LEVELS["4h"])[0] for c in quick_cuts)
+    skin_largest = max((skin_bytes(c, settings.mesh) for c in skin_cuts), default=0.0)
     text = (f"{len(plan.legs)} leg(s), {len(keys)} distinct cut(s) at the default window, {cached} cached: "
             f"{todo} to solve")
     if fallback:
@@ -1064,12 +1153,26 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
                  f"{ranges['ranged_defaults_count']} cited default(s) (D6: each cut that carries one, at "
                  "both ends of its range and at its nominal, the nominal shared with the merge; merging "
                  f"lowers it), {ranges['range_cached_count']} cached")
-    text += (f": {total} solve(s) in all, about {seconds:.0f} s in one process ({workers} used; each "
-             f"counted at a full cut's {SECONDS_PER_CUT:g} s, a 2h solve takes less; window growth and "
-             "subdivision can add cuts and their solves)")
+    if situations:
+        text += (f"; the loss estimate's skin factors: {len(quick_cuts)} cut(s) on the 4h mesh, then "
+                 f"{skins} in full in {situations} layer situation(s), up to {skin_largest / 2 ** 30:.2g} GB "
+                 "each, in no more processes than the memory holds "
+                 f"(up to {MAX_CUTS} cuts per situation where the loss is close to the threshold)")
+    text += (f": {total} solve(s) in all, about {seconds:.0f} s in one process (each "
+             f"counted at a full cut's {SECONDS_PER_CUT:g} s, a 2h solve takes less"
+             f"{', a skin factor at its own mesh' if situations else ''}; window growth and "
+             f"subdivision can add cuts and their solves); {budget.text}; {workers} worker(s) used: {why}")
+    if memory_warning:
+        text += f"; warning: {memory_warning}"
     return {"legs": len(plan.legs), "distinct_cuts": len(keys), "cached_cuts": cached, "cuts_to_solve": todo,
             "relevance_cut_count": len(rel_keys), "relevance_to_solve_count": rel_todo, **ranges,
-            "total_to_solve_count": total, "time_s": seconds, "workers": workers, "text": text}
+            "loss_situation_count": situations, "loss_quick_solves_count": len(quick_cuts),
+            "loss_solves_count": skins,
+            "loss_worker_memory_bytes": int(skin_largest),
+            "total_to_solve_count": total, "time_s": seconds, "workers": workers, "workers_why": why,
+            "workers_warning": memory_warning, "worker_memory_bytes": int(largest),
+            "memory_budget_bytes": budget.total_bytes, "memory_budget_limited_by": budget.limited_by,
+            "text": text}
 
 
 def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, workers: Optional[int] = None,
@@ -1089,11 +1192,11 @@ def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, wo
     stackup = project_stackup(board, proj, path.name)
     settings = project_settings(proj, quick, super_quick, target_pct)
     n, policy = resolve_workers(workers)
+    edges = target_edges(board, proj, plans) if settings.target_pct is not None else {}
     out = []
     for p in plans:
         try:
-            no_edge = (settings.target_pct is not None
-                       and channel_edge_s(board, proj, proj.si.channel(p.name))[0] is None)
+            no_edge = p.name in edges and edges[p.name][0] is None
             out.append(dict(extraction_estimate(board, p, stackup, settings, proj.si.options.window_mm,
                                                 default_cache(), n, material_ranges=material_ranges,
                                                 no_edge=no_edge),
@@ -1110,19 +1213,21 @@ def si_extract_estimate(project, channels: Optional[Sequence[str]] = None, *, wo
 
 
 def resolve_workers(workers: Optional[int]) -> Tuple[int, str]:
-    """The caller's count (at most the CPU count; 1 in the packaged app), else the default policy."""
+    """The caller's count (at most the CPU count; 1 in the packaged app), else the default policy (the count
+    a :class:`WorkerCount`, which says which)."""
     if workers is None:
-        return default_workers()
+        n, policy = default_workers()
+        return WorkerCount.default(n), policy
     if not (isinstance(workers, int) and not isinstance(workers, bool) and workers >= 1):
         raise ServiceError(E.INVALID_INPUT, f"workers must be a whole number of at least 1, not {workers!r}",
                            "leave it out for the default policy")
     from coppernicus import bootstrap_triangle
     if bootstrap_triangle.frozen():
-        return 1, f"1: the packaged app extracts in its own process ({workers} asked)"
+        return WorkerCount.default(1), f"1: the packaged app extracts in its own process ({workers} asked)"
     cpus = os.cpu_count() or 1
     if workers > cpus:
-        return cpus, f"{cpus}: given by the caller ({workers}), at most the CPU count"
-    return workers, f"{workers}: given by the caller"
+        return WorkerCount(cpus), f"{cpus}: given by the caller ({workers}), at most the CPU count"
+    return WorkerCount(workers), f"{workers}: given by the caller"
 
 
 # ---------------------------------------------------------------------- what the app holds (0.6.x Task 2.1)
@@ -1312,7 +1417,7 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
     legs: List[SiLeg] = []
     exts: List[Any] = []
     assumptions: List[str] = []
-    warnings = list(plan.warnings)
+    warnings = list(plan.warnings) + [w for w in (estimate.get("workers_warning"),) if w]
     timing: Dict[str, float] = {}
     counts: Counter = Counter()
     capped: set = set()                    # (layer, window) of the sections at the window's cap
@@ -1400,7 +1505,9 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
 
 def waveform_bound_pct(extractions: Sequence[Any]) -> float:
     """The accuracy target's waveform term 2·B (% of the swing) over ``extractions`` (a channel's legs or
-    built paths): B the sum of the two largest ε·τ/t_r over all their cells (0 without a target or a cell)."""
+    built paths): B the sum of the two largest ε·τ/t_r over all their cells (0 without a target or a cell).
+    One passage of one edge: what the source, the loads and the branches send back is counted once the
+    channel is built (:func:`_cells_waveform`)."""
     terms = sorted((t for ext in extractions if getattr(ext, "target", None)
                     for t in ext.target.get("cell_terms_pct_of_swing", ())), reverse=True)
     return 2.0 * math.fsum(terms[:2])
@@ -1632,7 +1739,8 @@ def channel_edge_s(board, project: Project, ch: SiChannel) -> Tuple[Optional[flo
     """The channel's edge t_r (0-100 %, s) for an accuracy target's cells (0.6.x Task 3.2, D3), as
     :func:`solve_si` takes it: the shortest of the driver's edge (its IBIS [Ramp] over its corners, or a
     simple driver's ``edge_10_90_s``) and the stimulus' ramp; (None, why) when the channel gives none or it
-    cannot be read (never a default edge)."""
+    cannot be read (never a default edge). A driver's model file that is not in the IBIS library, or cannot
+    be used, raises its :class:`_IbisProblem` (:func:`target_edges`)."""
     from coppernicus.engine.si import solve as so
     from coppernicus.engine.si.stimulus import StimulusError, build_stimulus
     d = ch.driver
@@ -1658,8 +1766,38 @@ def channel_edge_s(board, project: Project, ch: SiChannel) -> Tuple[Optional[flo
                 else None)
         return so.shortest_rise_0_100_s({"stimulus": None if stim is None else stim.ramp_s, d.pin: edge})
     except (ChannelBlocked, ServiceError, StimulusError, EngineError, ValueError) as e:
+        if isinstance(e, _IbisProblem) and e.cause:              # the file's, not the project's choices
+            raise
         text = getattr(e, "text", None) or getattr(e, "message", None) or str(e)
         return None, f"the driver's edge could not be read ({text})"
+
+
+def target_edges(board, project: Project,
+                 plans: Sequence[ChannelPlan]) -> Dict[str, Tuple[Optional[float], str]]:
+    """Each channel's :func:`channel_edge_s`, all read before anything is solved. A channel without an edge
+    runs the quick level and says so, but a driver whose model file is not in the IBIS library, or cannot be
+    used (changed, invalid, a library folder refused), stops the whole run here (owner decision 2026-12-22:
+    no silent fallback), the files and the ways out named."""
+    edges, problems = {}, {}
+    for plan in plans:
+        try:
+            edges[plan.name] = channel_edge_s(board, project, project.si.channel(plan.name))
+        except _IbisProblem as e:
+            problems[plan.name] = e
+    if problems:
+        missing = [e for e in problems.values() if e.code == E.SI_IBIS_NOT_IN_LIBRARY]
+        files = dict.fromkeys(f'"{e.file}"' if " " in e.file else e.file for e in missing)
+        imports = " and ".join(f"`coppernicus si ibis import {f}`" for f in files)
+        remedies = [f"import it: {imports}, with the path of your copy (a .ibs brings the .pkg its [Package "
+                    "Model] names)"] if missing else []
+        remedies += dict.fromkeys(e.hint for e in problems.values() if e not in missing and e.hint)
+        raise ServiceError(
+            E.SI_IBIS_NOT_IN_LIBRARY if missing else E.SI_IBIS_INVALID,
+            "nothing was extracted: the accuracy target needs the driver's edge time, and "
+            + "; ".join(f"channel {name}: {e.cause}" for name, e in problems.items()),
+            "; ".join([*remedies, "or ask for the quick level, which needs no edge time: `--quick` "
+                       "(quick: true in the MCP tool, the level Quick in the app)"]))
+    return edges
 
 
 def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=None,
@@ -1696,7 +1834,8 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     (0.6.x Task 3.2): the accuracy target (:func:`run_target`: the project's ``si.options.target_pct`` when no
     level is asked): each channel's edge t_r from its driver and stimulus (:func:`channel_edge_s`; ``t_r_s``
     overrides it), rise-time cells, each judged against the target; a channel without an edge runs the quick
-    level and says so (``target.fallback``)."""
+    level and says so (``target.fallback``); a driver's model file that is not in the IBIS library is an
+    error before anything is solved (:func:`target_edges`)."""
     t0 = time.perf_counter()
     session = session or Session()
     check_level(quick, super_quick, target_pct)
@@ -1711,14 +1850,15 @@ def si_extract(project, channels: Optional[Sequence[str]] = None, *, out_dir=Non
     results: List[SiChannelResult] = []
     ranges: Dict[str, List[Dict[str, Any]]] = {}                 # Task 3.6: the 4.1 ranges, per channel
     range_warn: List[str] = []
+    edges = target_edges(board, proj, plans) if settings.target_pct is not None and t_r_s is None else {}
     with session.solving():              # one solve at a time per session, as solve_si and the PDN solves
         for plan in plans:                 # an engine error is that channel's (it blocks only itself)
             check_cancel(cancelled, f"SI extraction of {plan.name}")
             try:
                 cutters: Dict[int, PathCutter] = {}         # the estimate's walks, reused by the extraction
                 edge, edge_note = t_r_s, "given (t_r_s)" if t_r_s is not None else ""
-                if settings.target_pct is not None and edge is None:     # 0.6.x Task 3.2 (D3)
-                    edge, edge_note = channel_edge_s(board, proj, proj.si.channel(plan.name))
+                if plan.name in edges:                                   # 0.6.x Task 3.2 (D3)
+                    edge, edge_note = edges[plan.name]
                 est = extraction_estimate(board, plan, stackup, settings, window_mm, cache, n,
                                           cancelled=cancelled, cutters=cutters,
                                           material_ranges=material_ranges, no_edge=edge is None)
@@ -1980,9 +2120,11 @@ class PreparedChannel:
     extracted: Any = None
     accepted: Any = None
     corner_warnings: Dict[str, List[str]] = field(default_factory=dict)   # Step E fix I1: set by run_corners
-    # 0.6.x Task 3.2: an accuracy target's waveform term 2·B (% of the swing) over the built paths' cells,
-    # charged to the waveform budget in each corner's acceptance; None without a target
+    # 0.6.x Task 3.2: an accuracy target's waveform term (% of the swing), charged to the waveform budget in
+    # each corner's acceptance; None without a target. 2·B over the built paths' cells, until run_corners has
+    # computed what the cells change on this corner's circuit (0.6.2, _cells_waveform)
     segmentation_pct_of_swing: Optional[float] = None
+    line_pieces: Tuple[Any, ...] = ()       # 0.6.2: TLine -> the pieces its cell joins (built_pieces)
 
 
 def _segmentation_pct(settings: ExtractorSettings, inputs) -> Optional[float]:
@@ -1991,6 +2133,34 @@ def _segmentation_pct(settings: ExtractorSettings, inputs) -> Optional[float]:
     if settings.target_pct is None:
         return None
     return waveform_bound_pct([P.extraction for P in inputs.paths])
+
+
+def _line_pieces(settings: ExtractorSettings, inputs, built) -> Tuple[Any, ...]:
+    """The pieces each line of ``built`` stands for at an accuracy target, () without one."""
+    from coppernicus.engine.si.segmentation import built_pieces
+    if settings.target_pct is None:
+        return ()
+    return built_pieces(built.sections, [P.extraction.target for P in inputs.paths])
+
+
+def _cells_waveform(v: PreparedChannel, cancelled: Cancel) -> Tuple[float, List[str]]:
+    """The waveform term a target run states for one corner, in % of the swing: the larger of 2·B (one
+    passage of one edge) and MARGIN times the change of its probes' voltages when each line that stands for
+    a cell is replaced by the cell's pieces, on the corner's own circuit with its driver, loads, branches
+    and stimulus (:mod:`coppernicus.engine.si.segmentation`); the whole swing, with a warning, when that
+    change could not be computed (then nothing is within the budget)."""
+    from coppernicus.engine.si import segmentation as sg
+    bound = float(v.segmentation_pct_of_swing or 0.0)
+    steps = sg.stimulus_steps(v.stimulus.pwl)
+    if not steps or not any(any(way.values()) for way in v.line_pieces):
+        return bound, []
+    change = sg.cells_change(v.built.circuit, v.line_pieces, tuple(dict.fromkeys(v.built.probes.values())),
+                             t_r_s=v.t_r_s, stop_s=max(v.window_stop_s - steps[0][0], v.t_r_s), steps=steps,
+                             cancel=cancelled)
+    if not math.isfinite(change):
+        return 100.0, ["the accuracy target's waveform term could not be computed on this circuit: stated as "
+                       "the whole swing, not within the budget"]
+    return max(bound, 100.0 * sg.MARGIN * change), []
 
 
 def _cannot_simulate(ch: SiChannel, project: Project) -> List[str]:
@@ -2019,32 +2189,65 @@ def _thresholds_of(ch: SiChannel) -> Tuple[Dict[str, Any], List[str]]:
     return out, notes
 
 
-#: At the accuracy target every cell's loss is estimated without the skin effect (owner ruling 2026-12-17)
-TARGET_LOSS_NOTE = ("accuracy target: each cell's loss is estimated on its own quick-level extraction, "
-                    "without the skin effect, so the conductor loss above DC is not estimated there and the "
-                    "unmodelled-loss warning is always given at the target; a per-cell skin estimate is "
-                    "planned for 0.6.2")
+#: How the loss of an accuracy target's cells is estimated (an assumption of the result).
+TARGET_LOSS_NOTE = ("accuracy target: each cell's loss is estimated with its own Z0 and delay and the skin "
+                    "factor of its own cuts (its representatives', or its pieces'), solved in vacuum on the "
+                    "4h mesh; its ratio to the full level's mesh levels is solved on a few cuts per layer "
+                    "situation (the line's layer, width and planes), with an error that reaches the largest "
+                    "among them; the copper's variation along the cell between its cuts is not in it")
+
+
+def _own_constants(e: engine_extract.CutExtraction) -> engine_extract.CutExtraction:
+    """A cell's extraction with the line's L, C and C_tand at the cell's own Z0 and delay: its matrices are
+    its median representative's or, calibrated by its situation, another place's. C_tand / C stays. Its error
+    is the target's when its own is smaller: the full level's own estimate of a section can be larger than a
+    cell's, and where the full level warns the target must."""
+    if e.z_line_ohm is None or e.delay_s_per_m is None:
+        return e
+    kl = e.z_line_ohm * e.delay_s_per_m / float(e.l_h_per_m[0, 0])
+    kc = e.delay_s_per_m / e.z_line_ohm / float(e.c_f_per_m[0, 0])
+    return dataclasses.replace(e, l_h_per_m=e.l_h_per_m * kl, c_f_per_m=e.c_f_per_m * kc,
+                               c_tand_f_per_m=e.c_tand_f_per_m * kc,
+                               estimate_pct=max(e.estimate_pct, e.target_error_pct))
 
 
 def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: ExtractorSettings,
-          pct: float, cache=None, workers: int = 1) -> Tuple[Dict[str, Any], List[str], List[str]]:
-    """Task 2.8's estimate of the loss the transient leaves out, over the channel's line segments:
-    (its document, assumptions, warnings). A segment whose estimate cannot be made is listed with the
-    reason (not_estimated) and the channel warns (conservative: never quiet). Each segment's estimate is
-    made on its section's cross-section with the segment's own extraction; where that extraction is another
-    section's cut (a merged segment), the section's cut extracted at full accuracy stands in, as before
-    0.6.x Task 3.2, but all of them in one batch through the extraction cache and its pool (``cache``,
-    ``workers``: cached and in parallel, never one uncached solve after another), read with the matrices'
-    own estimate (the numbers the in-place re-extraction gave). A cell of the accuracy target (its
-    ``cell``) is estimated on its own cut's cross-section (its median representative's) with its own
-    extraction, as a quick section is on its own: nothing is solved for it."""
+          pct: float, cache=None, workers: int = 1, progress: Progress = None, cancelled: Cancel = None,
+          name: str = "", max_workers: Optional[int] = None) -> Tuple[Dict[str, Any], List[str], List[str]]:
+    """Task 2.8's estimate of the loss the transient leaves out, over the channel's line segments: (its
+    document, assumptions, warnings). A segment whose estimate cannot be made is listed with the reason
+    (not_estimated) and the channel warns (conservative: never quiet). Each segment's estimate is made on its
+    section's cross-section with the segment's own extraction; where that extraction is another section's cut
+    (a merged segment), the section's cut extracted at full accuracy stands in, as before 0.6.x Task 3.2, but
+    all of them in one batch through the extraction cache and its pool (``cache``, ``workers``: cached and in
+    parallel, never one uncached solve after another), read with the matrices' own estimate (the numbers the
+    in-place re-extraction gave). A cell of the accuracy target (its ``cell``) is estimated on its own cut's
+    cross-section (its median representative's) with its own Z0 and delay and, where the copper is thick
+    enough for one, the skin factor of its own cuts (``skin_situations``): solved on the 4h mesh, and in full
+    on a few cuts per layer situation, more while the cells' error leaves the warning open
+    (``extract.quick_skin_factors``, ``skin_factors``: cached and pooled in the same way). Their processes
+    are chosen from their own cuts (:func:`workers_for_memory`), at most ``max_workers``, the count before
+    the extraction's cuts lowered it to ``workers`` (None: ``workers``). ``progress`` hears their count under
+    the channel's ``name``, ``cancelled`` stops them."""
     from coppernicus.engine.si import loss as LS
-    from coppernicus.engine.si.extract import cut_cross_section, extract_cuts, full_level_settings
+    from coppernicus.engine.si.extract import (
+        cut_cross_section,
+        extract_cuts,
+        full_level_settings,
+        quick_skin_factors,
+        skin_factors,
+    )
+    from coppernicus.engine.si.skin_situations import SkinPlan, cell_factor
+    from coppernicus.engine.si.solve_memory import skin_bytes
     from coppernicus.engine.si.xsection import ROLE_SIGNAL
     full = full_level_settings(settings)
-    estimates, lengths, skipped = [], [], []
-    rows, wanted = [], {}
-    cells = 0
+    rows, wanted, skipped = [], {}, []
+    cells, plan = 0, SkinPlan()
+    of: Dict[int, Tuple[List[str], str]] = {}          # a cell's own cuts, and the one it takes S of
+    try:
+        delta_mm = 1e3 * LS.skin_depth_m(stackup.copper_resistivity_at(temp_c), LS.knee_frequency_hz(t_r_s))
+    except ValueError:                                 # no estimate at all: each segment says why below
+        delta_mm = None
     for P in inputs.paths:
         for seg in P.extraction.segments:
             length = float(seg.end_mm - seg.start_mm)
@@ -2057,6 +2260,12 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
             if getattr(seg, "cell", None) is not None and seg.cut is not None:
                 xs = cut_cross_section(seg.cut, full).section   # a cell: its own cut and extraction
                 cells += 1
+                if delta_mm is not None and LS.skin_limit(xs, delta_mm) is None:
+                    mine = seg.loss_cuts or (seg.cut,)
+                    for c in mine:
+                        plan.add(c, length / len(mine), skin_bytes(c, full.mesh))
+                    keys = [c.key for c in mine]
+                    of[id(seg)] = keys, seg.cut.key if seg.cut.key in keys else keys[len(keys) // 2]
             elif tuple(seg.extraction.names) != tuple(c.name for c in xs.conductors if c.role == ROLE_SIGNAL):
                 own = P.extraction.sections.sections[seg.section].cut      # another section's cut
             if own is not None:
@@ -2064,26 +2273,53 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
             rows.append((seg, xs, own, length, where))
     batch = (extract_cuts(list(wanted.values()), full, cache=cache, workers=workers,
                           stage="loss estimate, full-accuracy cuts") if wanted else None)
-    for seg, xs, own, length, where in rows:
-        try:
-            if own is None:
-                est = LS.loss_estimate(xs, stackup, t_r_s=t_r_s, temp_c=temp_c, extraction=seg.extraction)
-            else:
-                e = batch.extractions.get(own.key)                          # type: ignore[union-attr]
+
+    def estimated(skins) -> tuple:
+        """The segments' estimates with the cells' ``skins``, their lengths, the segments without one."""
+        estimates, lengths, failed = [], [], []
+        for seg, xs, own, length, where in rows:
+            try:
+                e = seg.extraction if own is None else batch.extractions.get(own.key)  # type: ignore[union-attr]
                 if e is None:
-                    raise ValueError(batch.failed.get(own.key, "not extracted"))  # type: ignore[union-attr]
-                if e.matrix_estimate_pct is not None:     # the matrices' estimate, as a re-extraction gave
-                    e = dataclasses.replace(e, estimate_pct=float(e.matrix_estimate_pct),
-                                            estimate_reliable=bool(e.matrix_estimate_reliable))
-                est = LS.loss_estimate(xs, stackup, t_r_s=t_r_s, temp_c=temp_c, extraction=e)
-        except (ValueError, RuntimeError, EngineError) as e:
-            skipped.append(f"{where}: {e}")
-            continue
-        estimates.append(est)
-        lengths.append(length)
+                    raise ValueError(batch.failed.get(own.key, "not extracted"))        # type: ignore[union-attr]
+                if own is not None:
+                    if e.matrix_estimate_pct is not None:  # the matrices' estimate, as a re-extraction gave
+                        e = dataclasses.replace(e, estimate_pct=float(e.matrix_estimate_pct),
+                                                estimate_reliable=bool(e.matrix_estimate_reliable))
+                elif getattr(seg, "cell", None) is not None and seg.cut is not None:
+                    e = _own_constants(e)
+                    if id(seg) in of:
+                        skin, why = cell_factor(*of[id(seg)], skins)
+                        e = dataclasses.replace(e, skin=skin, skin_reason=why)
+                estimates.append(LS.loss_estimate(xs, stackup, t_r_s=t_r_s, temp_c=temp_c, extraction=e))
+                lengths.append(length)
+            except (ValueError, RuntimeError, EngineError) as err:
+                failed.append(f"{where}: {err}")
+        return estimates, lengths, failed
+
+    def solve(solver, todo, refinement: float, stage: str) -> dict:
+        n, _, _ = workers_for_memory(WorkerCount.default(workers if max_workers is None else max_workers),
+                                     len(todo), max(skin_bytes(c, full.mesh, refinement) for c in todo))
+        return solver(todo, full, cache=cache, workers=n, stage=stage, cancelled=cancelled,
+                      progress=_batch_lines(progress, f"{name}: loss estimate"))
+
+    if plan.entries:
+        plan.read(solve(quick_skin_factors, plan.cuts, engine_extract.COARSE_LEVELS["4h"],
+                        "skin factors, 4h mesh"))
+    solved: Dict[str, Any] = {}
+    todo = plan.first()
+    while todo:
+        solved.update(solve(skin_factors, todo, 1.0, "skin factors"))
+        todo = plan.more(solved)
+        if todo:                                       # only while the warning depends on the other cuts
+            ends = [estimated(plan.factors(solved, largest=k)) for k in (False, True)]
+            low, high = (LS.channel_loss(e, m, waveform_error_pct_of_swing=pct) if e else None
+                         for e, m, _ in ends)
+            if skipped or ends[1][2] or low is None or high is None or low.warn == high.warn:
+                break
+    estimates, lengths, failed = estimated(plan.factors(solved))
+    skipped += failed
     warnings = [f"loss not estimated on {s}: the unmodelled loss is not known there" for s in skipped]
-    if cells:                                  # owner ruling 2026-12-17 (step 3 review M10): said plainly
-        warnings.append(f"{TARGET_LOSS_NOTE} ({cells} cell(s) here)")
     if not estimates:
         return ({"estimated": False, "not_estimated_segments": skipped, "warn": True},
                 [], warnings + ["no line segment's loss could be estimated: the transient's accuracy against "
@@ -2093,7 +2329,13 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
            "lost_upper_pct": ch.lost_upper_pct, "conductor_lost_pct": ch.conductor_lost_pct,
            "dielectric_lost_pct": ch.dielectric_lost_pct, "threshold_pct": ch.threshold_pct,
            "warn": bool(ch.warn or skipped), "not_estimated_segments": skipped}
-    return doc, list(ch.assumptions), warnings + list(ch.warnings)
+    if cells:
+        doc["skin"] = {"cell_count": cells, "cut_count": len(plan.entries),
+                       "situation_count": len(plan.situations), "solved_cut_count": len(solved)}
+    notes = list(ch.assumptions) + (
+        [f"{TARGET_LOSS_NOTE} ({cells} cell(s) here: {len(solved)} of {len(plan.entries)} cut(s) solved in "
+         f"full, {len(plan.situations)} situation(s))"] if cells else [])
+    return doc, notes, warnings + list(ch.warnings)
 
 
 def _section_doc(s) -> Dict[str, Any]:
@@ -2189,7 +2431,7 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
     else:
         cutters = {} if hooks.cutters is None else hooks.cutters      # the walks, reused by the extraction
         est = extraction_estimate(board, plan, stackup, settings, window_mm, cache, workers,
-                                  cancelled=cancelled, cutters=cutters)
+                                  cancelled=cancelled, cutters=cutters, loss_seen=set())
         if said is not None:                   # before the extraction runs (review S M2)
             said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
                              "text": f"{plan.name}: extraction {est['text']}"})
@@ -2212,7 +2454,7 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
         loss, loss_notes, loss_warn = reused[3:6]
     else:
         loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct, cache,
-                                                est["workers"])
+                                            est["workers"], progress, cancelled, plan.name, workers)
     extracted = reused or (est, extraction, inputs, loss, loss_notes, loss_warn)
     if edit_inputs is not None:
         inputs = edit_inputs(inputs)
@@ -2288,7 +2530,8 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
     return PreparedChannel(plan, ch, extraction, built, stim, t_r, t_r_note, start, window, allowance, total,
                            corners, thresholds, d.v_low_v, d.v_high_v, loss, estimate, pct, assumptions,
                            warnings, arrival, extracted=extracted,
-                           segmentation_pct_of_swing=_segmentation_pct(settings, inputs))
+                           segmentation_pct_of_swing=_segmentation_pct(settings, inputs),
+                           line_pieces=_line_pieces(settings, inputs, built))
 
 
 def _measure_corner(r: PreparedChannel, acc, corner: str) -> Tuple[Dict[str, Any], List[Any]]:
@@ -2356,9 +2599,9 @@ def _measure_corner(r: PreparedChannel, acc, corner: str) -> Tuple[Dict[str, Any
 
 
 def _segmentation_doc(r: PreparedChannel, acc) -> Dict[str, Any]:
-    """A target run's corner accuracy (0.6.x Task 3.2): the cells' waveform term 2·B, the budget the time step
-    was accepted against (the waveform budget less the term, at least half the budget) and whether the step
-    error plus the term stay within the waveform budget; {} without a target."""
+    """A target run's corner accuracy (0.6.x Task 3.2): the cells' waveform term (:func:`_cells_waveform`),
+    the budget the time step was accepted against (the waveform budget less the term, at least half the
+    budget) and whether the step error plus the term stay within the waveform budget; {} without a target."""
     w = r.segmentation_pct_of_swing
     if w is None:
         return {}
@@ -2489,8 +2732,19 @@ def run_corners(r: PreparedChannel, confirm_large: bool, progress: Progress, can
     from coppernicus.engine import Cancelled
     from coppernicus.engine.si import solve as so
     pct = r.waveform_error_pct_of_swing
-    if r.segmentation_pct_of_swing:       # 0.6.x Task 3.2: the cells' waveform term charged to the budget
-        pct = max(pct - r.segmentation_pct_of_swing, 0.5 * pct)
+    said: Dict[str, List[str]] = {}
+    if r.segmentation_pct_of_swing is not None:   # 0.6.x Task 3.2: the cells' waveform term, on each corner's
+        if progress is not None:                  # own circuit (0.6.2); the largest charged to the budget
+            progress(f"{r.plan.name}: what the accuracy target's cells change in the waveforms")
+        worst = 0.0
+        for corner in r.corners:
+            v = r.views.get(corner, r)
+            try:
+                v.segmentation_pct_of_swing, said[corner] = _cells_waveform(v, cancelled)
+            except Cancelled:
+                raise ServiceError(E.CANCELLED, f"SI solve of {r.plan.name} cancelled") from None
+            worst = max(worst, v.segmentation_pct_of_swing)
+        pct = max(pct - worst, 0.5 * pct)
     tr_est = r.estimate["transient"]
     if confirm_large:                      # the confirmed estimate is the budget (review S I2)
         budget = so.RunBudget(max_steps=max(so.DEFAULT_MAX_STEPS, int(tr_est["steps"])),
@@ -2520,6 +2774,7 @@ def run_corners(r: PreparedChannel, confirm_large: bool, progress: Progress, can
             raise ServiceError(E.SOLVE_TOO_LARGE, f"{r.plan.name}, corner {corner}: {e}",
                                TOO_LARGE_CONFIRMED_HINT if confirm_large else TOO_LARGE_HINT) from None
         docs[corner], entries[corner] = _measure_corner(v, acc, corner)
+        docs[corner]["warnings"] += said.get(corner, [])
         waves[corner] = SiCornerWaves(corner, acc.step_s, acc.result.times_s,
                                       {pin: acc.result.node_voltages_v[node]
                                        for pin, node in v.built.probes.items()})
@@ -2562,7 +2817,8 @@ def solve_si(project, channel: Union[str, Sequence[str], None] = None, sweep=Non
     ``held`` (0.6.x Task 2.1): a :class:`SiHeld` that receives each solved channel's extraction, solved
     cuts, waves, threshold lines and levels (with ``sweep``: passed on to the sweep). ``target_pct`` (0.6.x
     Task 3.2): the accuracy target (:func:`run_target`), the cells cut for the channel's own edge t_r; the
-    waveform term 2·B of its cells is charged to the waveform budget (each corner's ``accuracy``)."""
+    waveform term of its cells, computed on each corner's built circuit (at least 2·B), is charged to the
+    waveform budget (each corner's ``accuracy``)."""
     t0 = time.perf_counter()
     check_level(quick, super_quick, target_pct)
     if sweep is not None:                  # Task 3.6: the sweeps of D9 (coppernicus.service.si_sweep)
@@ -2748,11 +3004,13 @@ IBIS_ASSUMPTIONS = (
 
 class _IbisProblem(ChannelBlocked):
     """A channel the IBIS production path cannot solve: its code (si_ibis_invalid blocks it,
-    si_ibis_not_in_library leaves it not judged), the text and the hint of the problem itself."""
+    si_ibis_not_in_library leaves it not judged), the text and the hint of the problem itself. ``cause``: the
+    reason when the file itself is the problem (not in the library, changed, invalid, its folder refused),
+    "" when it is the project's choice (a buffer, a component); ``file``: the name of a file not there."""
 
-    def __init__(self, code: str, text: str, hint: str = ""):
+    def __init__(self, code: str, text: str, hint: str = "", *, file: str = "", cause: str = ""):
         super().__init__(code, text)
-        self.hint = hint
+        self.hint, self.file, self.cause = hint, file, cause
 
 
 @dataclass
@@ -2832,12 +3090,12 @@ def _library_problem(name: str, model, e, project_dir) -> _IbisProblem:
     except (IbisLibraryError, OSError):
         absent = []
     if not absent:
-        return _IbisProblem(E.SI_IBIS_INVALID, e.message, e.hint)
+        return _IbisProblem(E.SI_IBIS_INVALID, e.message, e.hint, cause=e.message)
     return _IbisProblem(E.SI_IBIS_NOT_IN_LIBRARY, f"{e.message}: the channel is not judged",
                         f"{e.hint}: `coppernicus si ibis import FILE` with the path of your copy of "
                         f"{absent[0].library} (a .ibs brings the .pkg its [Package Model] names), into the "
                         "library this solve uses (COPPERNICUS_IBIS_LIBRARY or `coppernicus si ibis library` "
-                        "chooses it), then solve again")
+                        "chooses it), then solve again", file=absent[0].library, cause=e.message)
 
 
 def ibis_files(project: Project, names: Sequence[str], *, project_dir=None) -> Dict[str, _IbisFiles]:
@@ -2863,10 +3121,9 @@ def ibis_files(project: Project, names: Sequence[str], *, project_dir=None) -> D
             try:
                 indexes.append(index_ibis_text(d, ref.library))
             except IbisParseError as e:
-                raise _IbisProblem(E.SI_IBIS_INVALID, f"si model {name}: {ref.library} in the IBIS library "
-                                   f"is not a valid IBIS file: {e}",
-                                   "fix the file or ask its vendor for a valid one, then import it "
-                                   "again") from None
+                text = f"si model {name}: {ref.library} in the IBIS library is not a valid IBIS file: {e}"
+                raise _IbisProblem(E.SI_IBIS_INVALID, text, "fix the file or ask its vendor for a valid one, "
+                                   "then import it again", cause=text) from None
         out[name] = _IbisFiles(name, m, indexes[0], tuple(indexes[1:]), AssemblyCache(),
                                tuple(f"IBIS library: {w}" for w in folder.warnings))
     return out
@@ -2892,7 +3149,9 @@ def _ibis_end(files: _IbisFiles, pin: str, buffer: str, corner: str, *, role: st
                          + (f" (candidates: {', '.join(i.candidates)})" if i.candidates else "")
                          for i in ap.issues)
         hint = " Also: ".join(dict.fromkeys(i.hint for i in ap.issues if i.hint))
-        raise _IbisProblem(E.SI_IBIS_INVALID, f"{who}: {text}", hint)
+        broken = any(i.code in ("ibis_model_error", "ibis_package_error") for i in ap.issues)
+        text = f"{who}: {text}"
+        raise _IbisProblem(E.SI_IBIS_INVALID, text, hint, cause=text if broken else "")
     if not (ap.can_drive if role == "driver" else ap.can_receive):
         raise _IbisProblem(E.SI_IBIS_INVALID, f"{who}: model {ap.model_name} of IBIS {files.file} "
                            f"(Model_type {ap.model.model_type}) cannot be a {role} in 0.6",
@@ -3085,7 +3344,7 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
     else:
         cutters = {} if hooks.cutters is None else hooks.cutters
         est = extraction_estimate(board, plan, stackup, settings, window_mm, cache, workers,
-                                  cancelled=cancelled, cutters=cutters)
+                                  cancelled=cancelled, cutters=cutters, loss_seen=set())
         if said is not None:
             said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
                              "text": f"{plan.name}: extraction {est['text']}"})
@@ -3108,7 +3367,7 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
         loss, loss_notes, loss_warn = reused[3:6]
     else:
         loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct, cache,
-                                                est["workers"])
+                                            est["workers"], progress, cancelled, plan.name, workers)
     extracted = reused or (est, extraction, inputs, loss, loss_notes, loss_warn)
     if edit_inputs is not None:
         inputs = edit_inputs(inputs)
@@ -3242,7 +3501,8 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
                                    window, allowance, total, corners, thresholds[c], levels[c][0],
                                    levels[c][1], loss, estimate, pct, corner_notes(c), warnings, arrival,
                                    overshoot=overshoot[c],
-                                   segmentation_pct_of_swing=_segmentation_pct(settings, inputs))
+                                   segmentation_pct_of_swing=_segmentation_pct(settings, inputs),
+                                   line_pieces=_line_pieces(settings, inputs, built[c]))
     doc = _ibis_ends_doc(ch, files, ends, corners, stims, t_r_c, notes, levels, thresholds, overshoot)
     return dataclasses.replace(views[first], t_r_s=t_r, t_r_note=t_r_note, views=views, order=order, ibis=doc,
                                extracted=extracted, assumptions=assumptions)     # every corner's: the solve's

@@ -516,3 +516,66 @@ def test_driver_pick_checks_the_new_channels_nets():
         msg = page.pick_driver_at(*clk.position)
         assert msg.startswith("Choose the channel's net first") and len(got) == 1, msg
     ''')
+
+
+def test_nothing_on_the_si_pages_is_cut_or_covered():
+    """At the smallest window and a large one: every card line in full, the Z0 column in view (the
+    columns still the user's to resize), and no legend over a plot's data or label over a label."""
+    run_in_window(WAIT + f'''
+        window.open_project({RELAXED!r})
+        window.show()
+        app.processEvents()
+
+        def settle():
+            for _ in range(20):
+                app.processEvents()
+
+        def cut_labels(header):
+            found = []
+            for card in header.cards:
+                for label in (card.key, card.value, card.detail):
+                    if card.isHidden() or label.isHidden():
+                        continue
+                    hint = label.sizeHint()
+                    need = label.heightForWidth(label.width()) if label.wordWrap() else hint.height()
+                    if label.height() < need or (not label.wordWrap() and label.width() < hint.width()):
+                        found.append((label.text(), label.width(), label.height(), need))
+            return found
+
+        def covered(figure):
+            figure.canvas.draw()
+            renderer = figure.canvas.get_renderer()
+            ax = figure.axes[0]
+            plot = ax.get_window_extent(renderer)
+            legends = figure.legends + ([ax.get_legend()] if ax.get_legend() else [])
+            assert legends, "no legend"
+            found = [("legend", "plot") for l in legends if l.get_window_extent(renderer).overlaps(plot)]
+            texts = [(t.get_text(), t.get_window_extent(renderer)) for t in ax.texts]
+            found += [(a, b) for i, (a, box) in enumerate(texts) for b, other in texts[i + 1:]
+                      if box.overlaps(other)]
+            return found
+
+        extract("quick")
+        page = window.si_channel
+        page.table.selectRow(0)
+        head = page.table.horizontalHeader()
+        col = page.COLUMNS.index("Z0 ± estimate")
+        for size in ((1280, 800), (1600, 1000)):
+            window.resize(*size)
+            settle()
+            assert not cut_labels(page.verdict), (size, cut_labels(page.verdict))
+            left = head.sectionViewportPosition(col)
+            assert 0 <= left and left + head.sectionSize(col) <= page.table.viewport().width(), (
+                size, left, head.sectionSize(col), page.table.viewport().width())
+            assert head.sectionSize(col) >= page.table.sizeHintForColumn(col), "the Z0 text is cut"
+            assert head.sectionResizeMode(col) == head.ResizeMode.Interactive
+            assert not covered(page.profile_figure), (size, covered(page.profile_figure))
+            assert not covered(page.cut_figure), (size, covered(page.cut_figure))
+        window.solve_si()
+        wait_idle()
+        for size in ((1280, 800), (1600, 1000)):
+            window.resize(*size)
+            settle()
+            waves = window.si_waves.verdict
+            assert waves.shown_cards() and not cut_labels(waves), (size, cut_labels(waves))
+    ''')

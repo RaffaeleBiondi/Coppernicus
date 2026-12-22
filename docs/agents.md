@@ -88,6 +88,7 @@ input.
 | `solve_ac` | `project_path`, `rails`?, `confirm_large`?, `use_board_fields`?, `mesher`? | The open-loop PDN impedance \|Z\|(f) at the project's probes, rail by rail: the document of `coppernicus ac --json`, with each rail's CSV and PNG of \|Z\|(f), sized first. See [AC impedance](#ac-impedance). |
 | `solve_noise` | `project_path`, `aggressors`?, `confirm_large`?, `use_board_fields`?, `mesher`? | The DC-DC ripple and the noise each switching regulator (aggressor) couples into the victim nets: the document of `coppernicus noise --json`, with each aggressor's CSV, waveforms PNG and field-map PNGs, sized first. Judged only against the victims' noise margins; the ripple and the radiated estimate are never judged. See [Ripple and coupled noise](#ripple-and-coupled-noise). |
 | `solve_tolerance` | `project_path`, `skip_ac`?, `skip_noise`?, `confirm_large`?, `use_board_fields`?, `mesher`? | Each load's tolerance stack-up (DC drop + accuracy, ripple + transient, their total): the document of `coppernicus tolerance --json`, with its CSV, every AC and noise solve it needs sized first. Judged only against the tolerances the user set, and only when every part is known; KiPI's transient estimate is shown, never judged. See [Tolerance stack-up](#tolerance-stack-up). |
+| `solve_thermal_transient` | `project_path`, `timelines`?, `dt_s`?, `confirm_large`?, `use_board_fields`?, `mesher`? | The board's temperature over time, through the load states of the project's `thermal: transient:` block: the document of `coppernicus thermal-transient --json`, with each timeline's curves (CSV, PNG) and a map PNG per saved instant, sized first. Board temperatures, never the die's. Judged only against the limits the user set in that block. See [Board temperature over time](#board-temperature-over-time). |
 | `propose_fields` | `project_path` or `result_id` | The KiCad `PI_*` field text that describes a project's rails and links (or one solved rail), part by part, to paste into KiCad (for a power tree, give its `project_path`: a tree's id is refused). See [Proposing fields](#proposing-fields). |
 | `read_project` | `project_path` | A project file as written (rails, sources, loads, limits, links, settings; unknown keys included), checked by the project loader, with the board it names. |
 | `write_project` | `project_path`, `board_path`?, `rails`?, `remove_rails`?, `links`?, `remove_links`?, `settings`?, `use_board_fields`?, `from_project`?, `overwrite`?, `si`? | Creates or edits a project file for the user. See [Editing projects](#editing-projects). `si` replaces the project's whole `si:` section (channels, models, materials, stackup variants, options), as `si_propose_channel`'s entry once the user confirmed it. |
@@ -693,7 +694,9 @@ power-tree solve only: `solve_tree` with `thermal: true`, or the project's `ther
   `part_pads`: every pad of the regulator's own part, the one with its input pins, so an
   external-inductor buck's IC), `output_part_heat_pct` (with `part_pads`: regulator name → the
   % of its loss on the pads of its output part, the inductor, when that is another part; only
-  a share the user gives, never an estimate), and the limits `max_temp_c` and `max_rise_c`. Unknown keys are refused.
+  a share the user gives, never an estimate), `dissipation_w` (part reference → the watts it
+  dissipates by itself, the user's figures only: never estimate one; it replaces the project's whole
+  list), and the limits `max_temp_c` and `max_rise_c`. Unknown keys are refused.
 - **Cost first.** Before the solve, `thermal_estimate` gives KiPI's grid (`grid_nx`,
   `grid_ny`, `cell_mm`, `cells`, `layers`, `unknowns`), the memory of its thermal model
   (`memory_bytes`) against this machine's (`machine_memory_bytes`, `exceeds_memory`) and a
@@ -703,7 +706,9 @@ power-tree solve only: `solve_tree` with `thermal: true`, or the project's `ther
   prints the same line before it solves ("Board temperature: …").
 - The document then has `thermal`: its verdict (only against `max_temp_c` / `max_rise_c`),
   the hottest solved copper per layer with its nearest pad, the grid peak (shown, never
-  judged), the history of the iterations and whether it settled, the heat by kind, and each
+  judged; with `dissipation_w`, or `regulator_heat: part_pads`, a limit it exceeds is `not_judged`, never a pass: report the place and
+  the part the reason names), the history of the iterations and whether it settled, the heat by kind, the watts entered
+  per part (`dissipation_w`, *part dissipation* in the heat by kind), and each
   load's drop at the ambient and electro-thermal. Its keys are listed in
   [engine-mapping.md](engine-mapping.md#summary-tree_summarytreethermal-present-only-when-the-temperature-was-solved).
   The board temperature counts as one more group in the overall verdict and the exit code.
@@ -712,6 +717,46 @@ power-tree solve only: `solve_tree` with `thermal: true`, or the project's `ther
 - `coppernicus solve PROJECT --thermal --html` adds a "Board temperature" section to the tree
   report: the verdict, the grid peak, the per-layer rows, the load drops at the ambient and
   electro-thermal, the assumptions, and each copper layer's temperature map inside the page.
+
+### Board temperature over time
+
+`solve_thermal_transient(project_path)` solves the timelines of the project's `thermal: transient:`
+block (`coppernicus thermal-transient PROJECT --json`). The block's keys, the method and its limits are
+in [thermal.md](thermal.md#temperature-over-time). `write_project` does not take the block (it keeps the
+one a file has): the user writes it, or you edit the project file as text with their agreement.
+
+- `timelines`: only these, by name. `dt_s`: another time step for this call.
+- **Cost first**: `estimate` (unknowns, steps, power-tree solves, `memory_bytes` against
+  `machine_memory_bytes`, `text`). Over this machine's memory the call is refused
+  (`solve_too_large`): tell the user the estimate and ask before `confirm_large: true`.
+- `timelines[]`: `board` (the hottest cell), `probes[]` and `parts[]` (the hottest ten, and each with a
+  limit), each with `max_c`, `t_s` (when) and `end_c`; `saved[]` the hottest cell per layer at each saved
+  instant; `energy`; `csv_file` (every curve), `png_file`, `map_files`.
+- `accuracy[]`: per `timeline`, the time-step error `error_c` (an estimate, not a bound), `t_s`, `x_mm`, `y_mm`, `layer` (when and
+  where), `until_s` and `whole_span` (false: only the first part was checked), `unresolved_states` (shorter
+  than two time steps: their peak is lost and `error_c` does not cover it). Give it with the result; a
+  smaller `dt_s` lowers it.
+- `verdicts[]`: `timeline`, `target` (`board` or a part), `limit_c`, `max_c`, `error_c` (the time-step
+  error at that target), `first_exceeded_s`, `status` (`pass` or `fail`), `source`. Empty when the user set
+  no limit: say so, never suggest a number as if it were one of theirs. A pass holds with `error_margin` (2) times
+  `error_c` added.
+- `not_judged[]`: a limit whose maximum is below it, but which something could hide: `max_c`, `error_c`,
+  `reason` (twice the error reaches the limit, a state too short for the step, a step longer than the
+  board's time scale, a part of the timeline not
+  checked, a power tree not converged, a load not reached whose heat is missing) and `dt_s_needed`, the
+  time step to try again with (null when the step is not to blame). Never a pass: solve again with
+  `dt_s: dt_s_needed`, after telling the user that the time goes up in proportion. It may take a
+  few tries, since the maximum rises as the step shrinks.
+- `states[]` (`heat_w`, `heat_by_kind_w`, `converged`, and `dissipation_w`, the watts entered per part, when
+  there are any; `energy.part_dissipation_j` is their share of each timeline's heat), `heat_capacity`, `board_time_scale_s`,
+  `parts_file` (every part's heat capacity and its source), `warnings`, `assumptions`.
+- **A chip's own heat** is known only when the user enters it (`dissipation_w` in the `thermal:` block or in a
+  state). Ask for it when a part of the question dissipates and none is entered; never guess it. A warning
+  that a part's watts are added to heat already counted for it means: ask whether it is the same heat.
+- **What to tell the user**: these are board temperatures, the die is hotter and faster than the board
+  under it; the times follow estimated heat capacities and convection, not calibrated; the parts the
+  warnings list add no heat capacity (no 3D model, or DNP), and a `heat_capacity_j_per_k` from the
+  user replaces that; the convection is one value for the whole run.
 
 ### AC impedance
 
@@ -908,8 +953,8 @@ Errors specific to SI, each with its hint:
 | `si_value_changed` | A confirmed series part's KiCad Value changed since it was confirmed (`from_value`). |
 | `si_channel_invalid` | A pin, part, net or layer the channel cannot have. |
 | `si_channel_blocked` | The channel's copper or paths are ambiguous or broken (the proposal's issues); in `si_solve`, `si_sweep` and `si_export_spice` also any part, reference net, driver or receiver not confirmed, each named. |
-| `si_ibis_not_in_library` | The model file the project names is not in the library (or only with another sha256): import it. |
-| `si_ibis_invalid` | A model, package or file that cannot be used as named. |
+| `si_ibis_not_in_library` | The model file the project names is not in the library (or only with another sha256): import it. `si_extract` at an accuracy target stops with it before any solve: the hint names the import command and the quick level. |
+| `si_ibis_invalid` | A model, package or file that cannot be used as named. `si_extract` at an accuracy target stops with it before any solve when the driver's file is changed, not valid or in a refused library folder. |
 | `ibis_invalid`, `ibis_library`, `file_not_found` | `si_ibis_import` / `si_ibis_inspect`: a file that does not parse or is over the reader's limit, a library folder that cannot be used, a missing file. |
 
 The shared codes (`solve_too_large`, `cancelled`, `solve_failed`, `mesher_unavailable`,
@@ -1164,7 +1209,7 @@ that 0 V while the tables and verdicts stay in the solve's frame (see
 
 ## Without MCP: the CLI with `--json`
 
-`nets`, `parts`, `fields`, `solve`, `ac`, `noise` and `tolerance` take `--json`. Each prints one JSON document on
+`nets`, `parts`, `fields`, `solve`, `ac`, `noise`, `tolerance` and `thermal-transient` take `--json`. Each prints one JSON document on
 stdout (the same data as the tools) and nothing else; progress from `-v` goes to stderr.
 
 ```sh
@@ -1181,6 +1226,8 @@ uv run coppernicus noise project.coppernicus.yml --out results --json [--aggress
   [--no-board-fields]
 uv run coppernicus tolerance project.coppernicus.yml --out results --json [--skip-ac] [--skip-noise] \
   [--html [PATH]] [--no-board-fields]
+uv run coppernicus thermal-transient project.coppernicus.yml --out results --json [--timeline NAME]... \
+  [--dt S] [--no-maps] [--top N] [--html [PATH]] [--confirm-large] [--no-board-fields]
 uv run coppernicus si propose board.kicad_pcb (--net NET | --driver REF.PIN) --json [--window-mm W]
 uv run coppernicus si extract project.coppernicus.yml --out results --json [--channel NAME]... \
   [--quick | --super-quick]
@@ -1211,8 +1258,8 @@ Exit codes:
 | Code | Meaning |
 |---|---|
 | 0 | Done, and no limit you set was exceeded (or none was set). |
-| 1 | `solve`, `ac`, `noise`, `tolerance`: a limit you set was exceeded (a drop, a target, a noise margin, a tolerance). `si extract`: a section's Z0 band outside the limits; `si solve`, `si sweep`: a limit or threshold failed. |
-| 3 | `solve`, `ac`, `noise`, `tolerance`: a limit you set could not judge something (the `not_judged` items). `si extract`, `si solve`, `si sweep`: an entry in `not_judged` (a receiver without thresholds, an edge not arrived or not settled, a limit held back). Precedence: 2, 1, 3, 0. |
+| 1 | `solve`, `ac`, `noise`, `tolerance`, `thermal-transient`: a limit you set was exceeded (a drop, a target, a noise margin, a tolerance, a temperature). `si extract`: a section's Z0 band outside the limits; `si solve`, `si sweep`: a limit or threshold failed. |
+| 3 | `solve`, `ac`, `noise`, `tolerance`, `thermal-transient`: a limit you set could not judge something (the `not_judged` items). `si extract`, `si solve`, `si sweep`: an entry in `not_judged` (a receiver without thresholds, an edge not arrived or not settled, a limit held back). Precedence: 2, 1, 3, 0. |
 | 2 | Error, including a crash (a bug: code `internal_error`). stdout holds `{"error": {"code", "message", "hint"}}` with `--json`, and stderr a one-line message. A crash never exits 1. |
 
 `solve` writes the PNG maps and `<project>_summary.json` to `--out`, with or without `--json`.
@@ -1258,9 +1305,9 @@ setting with the others.
   whose hint says which rail to solve again.
 - **Ground return.** A single-rail solve does not include the ground return; solve the ground
   net as its own rail, or the whole project with `solve_tree`. The board temperature
-  (`solve_tree` with `thermal`), the AC impedance (`solve_ac`), the DC-DC ripple and coupled
-  noise (`solve_noise`) and the tolerance stack-up (`solve_tolerance`) are solved from a
-  project file only. `solve_tree` gives result ids for its groups' voltage, drop and current
+  (`solve_tree` with `thermal`) and its course over time (`solve_thermal_transient`), the AC
+  impedance (`solve_ac`), the DC-DC ripple and coupled noise (`solve_noise`) and the tolerance
+  stack-up (`solve_tolerance`) are solved from a project file only. `solve_tree` gives result ids for its groups' voltage, drop and current
   density (`probe`, `render_map`, `cut_current`); the board temperature, the impedance, the
   noise and the tolerance stack-up have none, and `probe` and `render_map` do not read them.
 - **Tree groups are read, not changed.** A tree group's id takes `probe`, `render_map` and

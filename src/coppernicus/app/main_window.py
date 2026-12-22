@@ -978,15 +978,19 @@ class MainWindow(QMainWindow):
         if path:
             self.open_project(path)
 
+    def _discard_draft_ok(self, before: str) -> bool:
+        """No new SI channel waits to be added to the project, or the user lets it go (its ticks go too)."""
+        draft = self.si_panel.draft()
+        return draft is None or QMessageBox.question(
+            self, "New channel not added", f"The new channel {draft.name} is not in the project (Add to "
+            f"project keeps it). Discard it before {before}?", QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Cancel) == QMessageBox.Discard
+
     def confirm_discard(self, before: str = "closing") -> bool:
         """Before the project is dropped (closing, opening another board or project): offer
         to save unsaved edits. True to go on; False to stay, on Cancel or when the save did
         not happen (its dialog was cancelled or it failed)."""
-        draft = self.si_panel.draft()                    # a new SI channel, not added: its ticks would go
-        if draft is not None and QMessageBox.question(
-                self, "New channel not added", f"The new channel {draft.name} is not in the project (Add to "
-                f"project keeps it). Discard it before {before}?", QMessageBox.Discard | QMessageBox.Cancel,
-                QMessageBox.Cancel) != QMessageBox.Discard:
+        if not self._discard_draft_ok(before):
             return False
         p = self.project
         if not (self.dirty and (p.rails or p.path or p.marked_rails or p.si.channels)):
@@ -1074,8 +1078,11 @@ class MainWindow(QMainWindow):
 
     def reload_board(self) -> bool:
         """Read the board file again, and its KiCad footprint fields, keeping the project as it
-        is (unsaved edits too) and the shown net; what was solved is dropped."""
+        is (unsaved edits too) and the shown net; what was solved is dropped. A new SI channel not
+        added to the project would go with it: asked first."""
         if self.board is None or self.board.path is None:
+            return False
+        if not self._discard_draft_ok("reloading the board"):
             return False
         net, dirty = self.net, self.dirty
         if not self.open_board(self.board.path, self.project):

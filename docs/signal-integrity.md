@@ -149,6 +149,8 @@ numbers are the same (see [The same numbers](#the-same-numbers)).
    buffer (the driver's corners too), and each receiver's thresholds (from the IBIS model, a JESD8
    preset, or your own Vinl and Vinh). **IBIS library…** opens the library window to import,
    list and inspect files; a model whose file is not in the library says so and offers **Import**.
+   **Extract lines** (at the target) and **Solve SI** ask for a missing file too: import it, then start
+   the run again; a file that is not the one the project names is said to be another one.
    Nothing is prefilled. The **Stimulus**, **Limits** and **Sweep** tabs set the project's `stimulus`,
    `limits` and `sweeps`; a limit left empty is not judged.
 4. **Level.** The **Level** box above the buttons chooses the extraction level for the next runs:
@@ -173,6 +175,10 @@ numbers are the same (see [The same numbers](#the-same-numbers)).
 9. **Export…** on each page copies that run's files (the JSON, the CSV, the PNGs, and the HTML
    report with its interactive plots) to a folder. The ngspice export is not in the app: use
    `si export --spice` or the MCP tool.
+
+![The Channel page on the si-relaxed example: a PASS verdict and its cards, the board map with the channel highlighted, the Z0 profile between its two limits, the section table, the cross-section of the selected cut, and the SI setup panel](images/si-1-channel.png)
+
+![The Waveforms page on the same project: a PASS verdict and its cards, and the waveforms at the driver U1.1 and the receiver U2.1, with the receiver's VIH and VIL lines](images/si-2-waveforms.png)
 
 The **Crosstalk** page comes with 0.7.0. SI is not in the GitHub Action (see above).
 
@@ -211,15 +217,33 @@ nothing and exits 0. `--json` prints one JSON document on stdout (the same data 
 holds the same document); progress and estimates go to stderr. `--out` defaults to `results/` next
 to the project file; outputs never overwrite an input (board, project, IBIS file).
 
-`--workers N`: processes for the cross-sections to solve. The default is the CPUs but one, at most
-6 (`service.si.MAX_WORKERS`); a channel with few cuts is extracted in one process; the packaged app
-uses one. With several processes, the cut extractions and the 2h solves of the
-[section merge](#the-relevance-distance-and-the-section-merge) run under a memory admission
-(`engine/si/extract.py`, `_Runner`): the jobs are grouped by kind and by the width of their window
-(one group per octave) and run narrowest first. A job of a group not yet weighed runs alone; the
-largest peak memory a worker reports after a job of the group becomes its weight. Jobs of weighed
-groups then run together while their weights add up to no more than the memory free at the start of
-the batch less 2 GiB, at least one and at most N at a time. The results do not depend on the order.
+`--workers N`: processes for the cross-sections to solve. Without it, the count is chosen per
+channel: the CPUs but one, at most 6 (`service.si.MAX_WORKERS`), lowered to the number of solves of
+the channel's largest cut that the memory budget holds (`service.si.workers_for_memory`). The budget
+(`engine/si/memory_budget.py`) is for all the extraction's processes together: three quarters of the
+machine's memory, never more than what is available when it is read, 2 GiB of it for the main process.
+Available is `MemAvailable` on Linux, the available physical memory on Windows, and on macOS the free,
+speculative and inactive pages of `vm_stat` (on the high side: some inactive pages have to be
+compressed first). Where it cannot be read, half of the machine's memory stands in. A container's own
+memory limit is not read. The memory of a solve is estimated from its cut before it is meshed
+(`engine/si/solve_memory.py`): the mesh nodes from the outlines of the signal copper in the window
+and the level's mesh, then the bytes from the nodes and the number of signal conductors. On the 2h
+meshes of 330 cuts of a dense board the nodes were 0.96 to 1.24 of the real ones for nine cuts in
+ten; the bytes were fitted on 16 synthetic solves on macOS (UNVERIFIED on Linux and Windows). The
+estimate printed before the run says the budget and what set it, the count and why
+(`memory_budget_bytes`, `memory_budget_limited_by`, `workers`, `workers_why`, `worker_memory_bytes`); the app and the MCP server, which take no count, use the same rule. A given
+N is kept; when it is over what the budget holds, the estimate and the result's warnings say so
+(`workers_warning`). A channel with few cuts is extracted in one process; the packaged app uses one.
+
+The estimate looks at the cuts of the default window; a grown window's cuts take more. So, with
+several processes, the cut extractions and the 2h solves of the
+[section merge](#the-relevance-distance-and-the-section-merge) also run under a memory admission
+(`engine/si/extract.py`, `_Runner`): the jobs are grouped by kind and by their estimated memory (one
+group per octave) and run lightest first. A job of a group not yet weighed runs alone; the largest
+peak memory a worker reports after a job of the group becomes its weight. A job counts for its
+group's weight or its own estimate, the larger. Jobs of weighed groups then run together while they
+add up to no more than the solves' part of the budget, read again at the start of the batch, at
+least one and at most N at a time. The results do not depend on the order.
 A worker's peak memory never goes down, so a worker that ran a heavy job would make every later
 group look as heavy: before a batch whose lightest group weighs less than the largest peak a worker
 has reported, the workers are replaced by fresh ones (about a quarter of a second each), so each
@@ -227,7 +251,9 @@ weight is the job's own. The cut extractions, the 2h solves and every other batc
 results, bit for bit; only their grouping changes (`_Runner` in `engine/si/extract.py`).
 A worker's peak memory is read with `resource` on macOS and Linux, and on Windows as its peak
 working set through psapi (`GetProcessMemoryInfo`); where it cannot be read, no group is ever
-weighed, so every job runs alone.
+weighed, so every job runs alone. On macOS the workers start with `MallocLargeCache=0` (unless your
+environment sets it): the system's allocator otherwise keeps freed blocks in the process, and a
+large cut's peak is about twice as high (the same time and the same results).
 
 `-v` (and the MCP tools' progress notifications) shows each batch of solves of an extraction as it
 runs: the relevance distance's cuts, each window-growth round's coupling probes, the section merge's
@@ -248,8 +274,12 @@ distance's cuts ([below](#the-relevance-distance-and-the-section-merge); `releva
 `relevance_to_solve_count`) and, in `si extract`, which runs the material ranges, their 2h solves:
 each cut that carries a cited dielectric or mask default, at both ends of its range and at its
 nominal (`ranged_defaults_count`, `range_solves_count`, `range_cached_count`).
-`total_to_solve_count` is their sum, and `time_s` counts each solve at a full cut's measured time
-(not a bound). The counts are per distinct cut at the default window: merging can lower the real
+In `si solve` and `si sweep` at the accuracy target, the skin factors of the
+[loss estimate](#the-accuracy-target) are counted too: every cut on the 4h mesh
+(`loss_quick_solves_count`) and the first cuts of each layer situation in full (`loss_solves_count`,
+`loss_situation_count`; `loss_worker_memory_bytes`, the most one of them can take).
+`total_to_solve_count` is their sum, and `time_s` counts each solve at a full cut's measured time, a skin
+factor by the size of its mesh (not a bound). The counts are per distinct cut at the default window: merging can lower the real
 count, and window growth or subdivision can raise it.
 
 `--quick` (`si extract`, `si solve`, `si sweep`; the MCP tools' `quick`): the quick level, opt-in,
@@ -721,7 +751,12 @@ representatives, which are not built. `quick_error_pct`, `merge_tolerance_pct` a
 [Ramp] over its corners, a simple driver's `edge_10_90_s` / 0.8, and the stimulus' ramp, as `si solve`
 takes it. A channel with no edge time (a driver without a model, an edge that cannot be read) is never
 given a default one: it runs the quick level instead, its sections judged against 5 %, and its
-document says so (a warning, an assumption and `target.fallback`).
+document says so (a warning, an assumption and `target.fallback`). A driver whose model file is not in
+your IBIS library is different: `si extract` at the target stops before any solve, for every channel
+asked (`si_ibis_not_in_library`, exit 3), and names the file. Import it with `coppernicus si ibis import
+FILE`, or ask for the quick level with `--quick`. A file that is there but cannot be used (changed since
+its import, not valid, in a library folder that is refused) stops the run in the same way
+(`si_ibis_invalid`, exit 3), with its own reason and remedy.
 
 **The cells.** Each piece of the line (the walk's sections, split while they vary along their length)
 gets an 8h profile: the 8h solves of its start, middle and end cuts, averaged per length (Simpson on
@@ -732,22 +767,31 @@ would pass β = 0.125 % of the swing (an eighth of the 1 % waveform budget). The
 delay τ whose pieces' Z0 vary by ln(z_i / Z̄) is ε·τ/t_r, with ε·τ = Σ |ln(z_i / Z̄)| τ_i. A cell
 never splits a piece, so a long uniform piece is one cell however long.
 
-**The cell's value.** A cell of up to 3 pieces solves each piece's middle cut at the quick level
-(4h and 2h) and calibrates each piece's 8h profile by its own quick/8h ratio; a longer cell solves
-the middle cuts of its lowest, median and highest 8h Z0 pieces and calibrates the whole profile by
-their mean ratio. The cell's Z0 and delay are its pieces' L and C summed, so the transient sees one
-line per cell. A representative without a reliable estimate (a neighbour with no reference in its
-cut) or that could not be solved is a cell of its own, not judged whatever its length (owner ruling
-2026-12-17: a piece under the 0.1 mm short-stretch length too, so it holds the channel's Z0 verdict at
-not judged; one warning per leg counts these cells and their length), and the rest of its cell is
-split around it and takes representatives of its own. A cell of up to 3 pieces with nothing held at 0 V in
-its cuts takes the calibration of its situation (the same layer, width, window and references): the
-mean ratio of every reliable representative solved there (at least 3), with that situation's ratio
-spread, its largest representative estimate and the 8h noise in its stated error; with fewer than 3
-in its situation its pieces are solved, and the cell is split around a piece without a reliable
-estimate as above. A cell calibrated by its situation solves nothing at its own cuts: its cut, its Kb
-and its loss estimate are another place's, that situation's representative nearest in Z0, so a
-neighbour inside its own window is not in its Kb (`cell.calibration` names the place).
+**The cell's value.** A cell of up to 3 pieces solves each piece's middle cut at the quick level (4h and
+2h) and calibrates each piece's 8h profile by its own quick/8h ratio; a longer cell solves the middle
+cuts of its lowest, median and highest 8h Z0 pieces, and of the pieces whose Z0 changes least and most
+from the 4h to the 8h mesh where these are outside the three's by more than 0.1 % (one more small solve
+per piece), and calibrates the whole profile by their mean ratio. The cell's Z0 and delay are its
+pieces' L and C summed, so the transient sees one line per cell. A representative without a reliable
+estimate (a neighbour with no reference in its cut) or that could not be solved is a cell of its own,
+not judged whatever its length (owner ruling 2026-12-17: a piece under the 0.1 mm short-stretch length
+too, so it holds the channel's Z0 verdict at not judged; one warning per leg counts these cells and
+their length), and the rest of its cell is split around it and takes representatives of its own. A cell
+of up to 3 pieces with nothing held at 0 V in its cuts can take the calibration of its situation (the
+same layer, width, window and references): the mean ratio of every reliable representative solved there
+(at least 3), with that situation's ratio spread, its largest representative estimate and the 8h noise
+in its stated error. It takes it only where its cuts are like theirs: the 8h Z0 of each of its pieces,
+and its Z0's change from the 4h to the 8h mesh (one more small solve), must both lie within the
+representatives' own. With fewer than 3 in its situation, or a piece unlike them, its pieces are solved,
+and the cell is split around a piece without a reliable estimate as above. A cell calibrated by its
+situation solves nothing at its own cuts: its cut, its Kb and its loss estimate are another place's,
+that situation's representative nearest in Z0, so a neighbour inside its own window is not in its Kb
+(`cell.calibration` names the place).
+
+In 0.6.1 any cell of the situation took the calibration. The 8h mesh's error depends on the copper close to
+the line (about 6 % beside gaps of 0.05 mm, 2 % on a line with nothing beside it), so a short stretch with
+copper closer than the representatives' could state less than its error: 3.4 % stated and 5.5 % measured
+between two pours 0.05 mm away. A Z0 limit between the two could pass there when the full level fails it.
 
 **The stated error** of each cell's Z0 and delay is the sum of: its representatives' own quick
 estimate (the largest of them), the spread of their calibration ratios (longer cells and cells
@@ -761,23 +805,48 @@ cell's pieces' lowest and highest 8h Z0 (with their place) are shown in its erro
 `cell.extremes_not_judged`, never judged: a short excursion inside a cell is averaged by an edge of
 that rise time.
 
-**The waveform term.** Averaging a cell changes the waveform by at most about the cell's ε·τ/t_r.
-Each cell's term adds its pieces' own (variation/2)·τ_i/t_r: the same bound inside a piece the profile
-takes as one value (`cell.piece_variation_term_pct_of_swing`). That part follows from the bound and is
-not measured: the synthetic coverage below compares the pieces' profile with the cells', and no
-synthetic piece is both long and non-uniform. The channel's waveform term 2·B, with B the sum of the
-two largest cell terms, is in `target.waveform_bound_pct_of_swing`; `si solve` accepts its time step against the waveform budget
-less this term (at least half the budget) and gives both in each corner's accuracy
-(`segmentation_err_pct_of_swing`, `waveform_budget_pct_of_swing`, `within_budget`).
+**The waveform term.** One passage of an edge through a cell changes the waveform by at most about the
+cell's ε·τ/t_r. Each cell's term adds its pieces' own (variation/2)·τ_i/t_r: the same bound inside a piece
+the profile takes as one value (`cell.piece_variation_term_pct_of_swing`). That part follows from the bound
+and is not measured: the synthetic coverage below compares the pieces' profile with the cells', and no
+synthetic piece is both long and non-uniform. The extraction states 2·B for the channel, with B the sum of
+the two largest cell terms (`target.waveform_bound_pct_of_swing`). It counts one passage of one edge: `si
+extract` does not know the driver, so it cannot count what comes back.
 
-**The window** grows at the cell's own cuts, decided for each run of its pieces from one section, so a
-piece grows only where its own section's cuts need it, as the full level grows each section: spec A9's
-reasons (copper cut by the window's edge within d_rel) at every piece's cuts and the side-wall test at
-the run's representative cuts at w and 2w, up to `max_window_factor`; probes only where d_rel is
-unknown or the window is narrower than the layer's default. A cell whose runs settle at different
-windows is split there, and a piece whose 8h profile fails at its grown window is a cell of its own
-(not judged when it is not uniform). The line is walked once, at the default window; no far hold. The full, quick and
-super quick levels keep their whole-path walks at 2 × and 4 × (their results are unchanged).
+What comes back can be much more. A driver far from the line's impedance reflects the change again at every
+round trip, a die capacitance and a package reflect more than the driver's resistance says, and a stub or a
+fast clock adds more passages. With a 5 Ω driver 2·B was passed by up to 5 times, and with a clock at the
+line's resonance by up to 30 times, on random synthetic lines. No formula of the driver's resistance alone
+covers these cases, so `si solve` computes the change on the channel it has built, at each corner: the
+response at every probe with the circuit's lines, less the response with each line replaced by the pieces of
+its cell, over the whole stimulus. It does this in the frequency domain, without time steps, in a small part
+of the transient's time. An IBIS driver is taken as a resistance (its lowest between the rails, and the one
+at half the swing, the worse kept), its clamps as open. The stated term is twice the computed change, or 2·B
+when that is larger. On a circuit where the change cannot be computed the whole swing is stated, with a
+warning.
+
+`si solve` accepts its time step against the waveform budget less the largest corner's term (at least half
+the budget) and gives both in each corner's accuracy (`segmentation_err_pct_of_swing`,
+`waveform_budget_pct_of_swing`, `within_budget`).
+
+**The window** is decided for each section as a whole, as at the full level: copper near one end of a
+section grows the window of all its cells. The reasons are spec A9's, up to `max_window_factor`: copper
+within d_rel cut by the window's edge, and reference copper that reaches a side wall at 2w and none at
+w, both at every piece's cuts; the coupling of copper beyond the window is probed only where d_rel is
+unknown. A cell whose pieces' sections settle at different windows is split there. A piece whose cut
+cannot be taken at a grown window keeps its cell at the starting window, not judged ("coupling window
+not checked"); the other cells go on. A piece whose 8h profile fails at its grown window is a cell of its
+own (not judged when it is not uniform).
+
+The line is walked once, at the starting window, and the cuts of a grown section are taken again where
+its pieces are. Two kinds of section are walked at the wider windows too, as at the quick level: those
+that start at a window narrower than their layer's default (`si.options.window_mm`), and those with a
+cut whose reference copper reaches no side wall (no plane, or a plane that ends inside the window).
+There, copper beyond the window changes the line's Z0, and only a walk sees where that copper starts and
+ends. In 0.6.1 each cell decided from its own cuts: on such sections a cell could stay at the narrower
+window and state less than its error (measured up to 5.2 % against 4.1 % stated, on the synthetic
+boards below). There is no far hold. The full, quick and super quick levels keep their whole-path walks
+at 2 × and 4 × (their results are unchanged).
 
 **Cache.** The profile's solves are the `8h` kind and the representatives' the `quick` kind, shared
 with the other levels; the target is in no cache key and changing it solves nothing again.
@@ -787,25 +856,62 @@ Every document gives the mode and the rule (`extraction_mode`: `mode` `target`, 
 `pieces_count`, `waveform_bound_pct_of_swing`, `fallback`), and each section its `cell` (pieces,
 delay over t_r, the profile, the calibration ratios, the error parts, the representatives).
 
-On the synthetic evidence (the 23 boards of the quick level and 5 boards whose window grows at the
-other levels, each at t_r = 0.3, 1 and 3 ns, compared with the full level's sections over each cell),
-no cell's stated error fell below its measured error: 259 cells, measured at most 2.8 %, stated over
-measured 5.5 (median) and 1.5 (smallest); 204 of them within 5 %, the others above it by the sum of
-their parts. 19 of the cells had grown their window, each to the full level's window there. 13 cells
-were calibrated by their situation, each stated at least 12 times its measured error: few, so this
-calibration has less synthetic evidence behind it than the others. The waveform term covered the
-difference between the pieces' profile and the cells' on all 66 multi-cell cases (lossless lines, a
-trapezoid edge through 20 and 50 Ω into an open end): at most 0.13 % of the swing, 2·B at least 2.2
-times that. The 23 boards took 96 s cold at t_r = 1 ns (one worker, every
-cache empty; measured on another day than the other levels' figures above), the dense board alone 14 s.
+On the synthetic evidence no cell's stated error fell below its measured error. The set is 61 boards, each
+at t_r = 0.3, 1 and 3 ns, compared with the full level's sections over each cell
+(`tools/bench/si_target_coverage.py`, which exits 1 when a stated figure is below its measured one): the 23
+boards of the quick level, 5 whose window grows at the other levels, 6 with a section whose window grows for
+copper at one end only, 9 with short cells between long ones, and 18 with copper 0.05 to 0.5 mm beside a
+short cell, on one or both sides, ground and signal, on three widths, on a stripline and without a plane. Of
+1015 cells, measured at most 3.3 %, stated over measured was 5.6 (median) and 1.2 (smallest); 828 were
+within 5 %, the others above it by the sum of their parts. 86 cells had grown their window, and every cell
+had the full level's window. 27 cells were calibrated by their situation, all with stated over measured of
+at least 10. That rule was checked on more cases than these boards give: 1907 cuts in 26 situations, each
+against random sets of representatives of its situation. No stated error fell below the measured one
+(smallest ratio 1.19). The two tests of the rule are both needed: with either one alone some did. The stated
+waveform term covered the change on all 1243 cases (a line, an edge and what is at its ends: drivers of 5 to
+100 Ω, with and without a die capacitance and package, series resistors, open, capacitive and resistive
+loads, a stub, a clock at the line's resonance), by 1.8 times at least; 2·B alone did not (0.18 times). With
+the synthetic IBIS driver the change computed was 1.1 to 4.6 times the one the transient itself gives,
+before it is doubled. The 23 boards took 96 s cold at t_r = 1 ns (one worker, every cache empty; measured on
+another day than the other levels' figures above), the dense board alone 14 s.
 
 `si solve` at every level extracts each leg once (the build reuses the service's extractions), and
 the loss estimate's full-accuracy cuts are the sections' own, solved through the cache and the
-worker pool: its numbers are the same as before. A cell's loss is estimated on its own cut with its
-own extraction, as a quick section's: nothing is solved for it and the skin effect is not in it, so
-the conductor loss above DC is not estimated there and the unmodelled-loss warning is always given at
-the target (a warning in the result says so). This is accepted for 0.6.1; a per-cell skin estimate is
-planned for 0.6.2.
+worker pool: its numbers are the same as before.
+
+**The loss** (0.6.2). A cell's loss is estimated with its own Z0 and delay, the target's 5 % as their
+error, and the skin factor of its own cuts (its representatives', or its pieces' for a cell calibrated by
+its situation). So the unmodelled-loss warning is given only when the estimate is above the threshold, or
+when a stretch has no reliable estimate (no reference in its cut, copper too thin at the knee, a box change
+that does not decay).
+
+The skin factor needs only the field in vacuum. It is solved in two steps, in the worker pool, each result
+cached:
+
+1. every cell's cuts on the 4h mesh alone: light solves that already have the copper beside the line;
+2. the ratio of the full level's value to that one, on a few cuts per layer situation (the line's layer,
+   width and planes): the weakest reference, the narrowest window, the largest 4h value and a long one, so
+   at most 4. The other cuts take the ratio, with an error that reaches the largest one solved plus their
+   spread. Where the estimate and its error fall on both sides of the threshold, more cuts are solved, up to
+   12 per situation; if it is still open, the warning is given.
+
+The dielectrics and the solder mask are not in it, so a sweep over their values solves nothing again. Only
+`si solve` and `si sweep` ask for it, and the estimate shown before the run counts it
+(`loss_quick_solves_count`, `loss_solves_count`, `loss_situation_count`). A cell's Z0, delay, L and C, the
+time step, the waveforms and the verdicts do not depend on it. How the copper varies along the cell between
+its cuts is not in the error (an assumption in the result says so).
+
+Measured with one worker at t_r = 0.3 ns, everything else cached: on a 30 mm line among dense copper it
+takes 6 s (47 cuts on the 4h mesh, 6 in full), where solving one cut per cell in full took 15 s; a long line
+has the same number of situations and more cells, so it gains more. A few cuts among very dense copper can
+still take 1 GiB or more each: the progress lines count them, and a cancelled run keeps the ones it solved.
+
+Against the full level, on 42 synthetic boards at three edges and on 36 lines beside copper at 0.05 to
+0.3 mm with the edge moved through the threshold (432 points): the target warned wherever the full level's
+estimate was above the threshold. Its upper end is up to 34 % higher than the full level's, so below the
+threshold it can warn where the full level does not. In three cases (estimates of 0.46 to 0.70 % against
+1 %) the full level warned and the target did not: the full level had no reliable error on a 0.09 mm
+stretch or in a 0.5 mm window, not a larger loss.
 
 ### The coupling window and its cap
 
@@ -852,6 +958,8 @@ extrapolated with the order of the sharpest copper corner (1/3 for a rectangle, 
 possible range, so the largest correction); the error is that correction plus the largest change
 between levels (mesh noise); it is reliable when the three levels differ, the extrapolations at
 both ends of the order range agree within 10 %, the field region refines and the box changes decay.
+The box changes (S in the section's box, a box twice as large and one four times as large) are taken
+on one mesh, so the mesh's noise at the copper cancels in them (0.6.2).
 The order measured from the levels is reported (`observed_order`), never used: on the example's
 line cut, a 0.3 % change of the mesh size field, or the cut's mirror image, moved it between 0.03 and
 6.2, or made the levels non-monotone (the measurement recorded in `engine/si/loss.py`); the mesh
@@ -955,15 +1063,12 @@ overlay per kind and each run's own results. See [HTML report](html-report.md#th
 
 Beyond the non-goals [above](#what-060-does-and-does-not):
 
-- **The skin estimate's box check is noisy near its threshold.** Whether the conductor estimate's
-  box changes "decay" is judged against a ratio of 0.5, and the box changes are of the size of the
-  mesh noise. On cuts whose ratio sits near 0.5, a small mesh change can flip the estimate between
-  reliable and not reliable. Measured on synthetic cuts (`tools/bench/si_skin_box_noise.py`): the
-  mesh's orientation (the same cut mirrored) moves the box changes by up to about 0.2 %, mostly in
-  the enlarged-box solves; the size field alone moves them by about 0.02 %. The direction of a flip
-  is not known, but an unreliable estimate always warns. Allowing for 0.2 % in the rule would make
-  the plain microstrip's estimate unreliable, so the fix needs less noise in the extractor's box
-  solves. It is planned after 0.6.x.
+- **The skin estimate's box check has a threshold.** Whether the conductor estimate's box changes
+  "decay" is judged against a ratio of 0.5. Up to 0.6.1 each box had its own mesh, and the mesh noise
+  (up to about 0.2 %) could decide; since 0.6.2 the boxes share one mesh and re-meshing a cut moves its
+  box changes by at most about 0.003 % (`tools/bench/si_skin_box_noise.py`, synthetic cuts), with a
+  ratio of about 0.3 over a plane. A cut whose reference is so weak that its true ratio is close to
+  0.5 can still fall on either side; an unreliable estimate always warns.
 - **The central skin value is biased low on noisy cuts.** The order-free extrapolation multiplies
   the difference between the two finest levels by 1/(2^(1/3) − 1) ≈ 3.85 at a rectangle's corner
   order, noise included, so on a noisy cut the central conductor loss can sit a few percent below
@@ -983,12 +1088,14 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
 - **The accuracy target needs an edge.** Without one the channel runs the quick level and says so.
   A cell's Z0 is its average: a short excursion inside it is shown, not judged
   ([above](#the-accuracy-target)). Only 5 % is built. A piece whose representative has no reliable
-  estimate (a neighbour without a reference in its cut) is not judged, whatever its length, so a line
+  estimate (a neighbour without a reference in its cut) is not judged there, whatever its length, so a line
   with such pieces has a Z0 verdict of not judged; the rest of its cell is split around it and solved
-  again, which adds representatives to the cold run. At the target the unmodelled-loss warning is
-  always given (no skin effect in a cell's loss estimate; planned for 0.6.2).
-  Few cells calibrated by their situation occur on the synthetic boards (13): that calibration has
-  less evidence behind it than the others.
+  again, which adds representatives to the cold run. A cell's loss takes the skin factor of its own
+  cuts ([above](#the-accuracy-target)); a stretch without a reference has no loss estimate, so a line
+  with one always gets the unmodelled-loss warning, at every level.
+  The waveform term of an extraction alone, 2·B, counts one passage of one edge and no reflection from the
+  driver, the loads or the stubs: only `si solve` states the term for the channel
+  ([above](#the-accuracy-target)).
 - **Closed-form discontinuities have validity ranges.** A pad whose radius is under 3 × its
   height above the reference, for example, is outside the range of its capacitance formula: the
   result carries a warning with the formula's known error at that ratio.
@@ -1008,10 +1115,19 @@ third of the way through its cut extractions (expect a few hours there; up to ab
 cache makes a second run much shorter. Start with `--super-quick` for a first look, use `--quick`
 to judge, and the full level near a limit.
 
-With `--target 5` (0.6.1), a ~9 cm line on a dense board: about 21 min cold (2 workers, about 12 GiB),
-35 s warm, `si solve` with an IBIS driver about 35 s warm; about 90 % of its length was within the
-target (the quick level: about 84 %). About 8 mm of it (pieces without a reliable estimate, most of
-them under 0.1 mm) was not judged, so its Z0 verdict was not judged.
+With `--target 5` (0.6.2, a laptop with 10 cores and 24 GB), a ~9 cm line on a dense board: about
+14 min cold with the 6 workers it chose (about 7.5 GiB for the whole process tree), about 27 min with
+`--workers 2` (about 4 GiB; 0.6.1 took about 12 GiB), about 30 s warm. The first `si solve` with an IBIS
+driver on that extraction took under 3 min (its loss estimate is cached after that), the next ones about
+45 s. About 89 % of the line's length was within the target (the quick level: about 84 %). About 8 mm of
+it (pieces without a reliable estimate, most of them under 0.1 mm) was not judged, so its Z0 verdict was
+not judged.
+
+On a synthetic dense line (full level, cold, macOS) the whole process tree peaked at about 1.4 GiB with
+2 workers (5.0 in 0.6.1) and 2.2 GiB with 6, with the same results. The main process takes less too when
+windows grow in dense copper: 0.9 GiB instead of 4.6 on a 30 mm synthetic line whose windows were tried
+at 6, 12 and 24 mm (equal copper of its cuts is kept once, and the walk drops its candidate cuts as it
+goes).
 
 ## Validation
 

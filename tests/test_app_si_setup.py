@@ -502,9 +502,17 @@ def test_setup_work_is_not_dropped_without_a_question():
         assert asked == ["New channel not added"] and panel.draft() is not None
         assert panel.channel_box.currentIndex() == -1             # the box shows the new channel again
         assert window.confirm_discard("opening another board") is False and panel.draft() is not None
+        asked.clear()
+        window.reload_action.trigger()                            # Reload board: asked too, nothing read
+        assert asked == ["New channel not added"] and panel.draft() is not None
         answer[0] = QMessageBox.Discard
         assert window.confirm_discard("opening another board")
         answer[0] = QMessageBox.Yes
         panel.choose_channel("OTHER")
         assert panel.draft() is None and panel.current_channel() == "OTHER"
+        asked.clear()
+        assert window.reload_board() and not asked                # no new channel: not asked
+        propose_clk()
+        answer[0] = QMessageBox.Discard
+        assert window.reload_board() and panel.draft() is None and asked == ["New channel not added"]
     ''')

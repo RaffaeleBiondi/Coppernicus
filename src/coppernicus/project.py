@@ -35,6 +35,11 @@ The tolerance stack-up (Task 11) adds a load's tolerances (``tol_pct``, ``dc_tol
 (± that) or a signed ``[below, above]`` as datasheets write it, and ``tolerance`` (how ripple
 adds, full band or 20 MHz), each omitted while unset or at its default.
 
+The board's temperature over time (0.6.2) adds ``thermal: transient:`` (load states, timelines, the
+time step, probes, heat capacities, limits: :class:`ThermalTransientOptions`), omitted while unset. The
+watts a part dissipates by itself are ``thermal: dissipation_w`` (reference -> W), and the same key in a
+state of the transient; both omitted while empty.
+
 Signal integrity (SI, Task 1.7; design spec A4, D7, D15) adds one ``si:`` block, omitted while
 empty, with five optional parts, each strict (an unknown key is an error naming it) and saved
 without the keys at their default:
@@ -95,6 +100,15 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeVar, Union
 
 import yaml
+
+from coppernicus.thermal_transient import (
+    HeatProbe,
+    PartHeatOverride,
+    ThermalState,
+    ThermalTransientOptions,
+    TimelineStep,
+    check_request,
+)
 
 PinSpec = Optional[List[str]]
 
@@ -425,12 +439,16 @@ class ThermalOptions:
     # rest stays on the input part's pads. The user's number (from the parts' data); none
     # entered: all of it on the input part.
     output_part_heat_pct: Dict[str, float] = field(default_factory=dict)
+    # Part reference -> the watts it dissipates by itself, the user's number: heat on the pads of
+    # that part, added to what is computed (copper, links, regulators, loads with load_heat). Not
+    # the heat capacity of a part, which is transient: parts:.
+    dissipation_w: Dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self):
         """Checked whether made by the app or loaded from a file, with the same messages:
         non-finite numbers, ``iterations`` not a whole number ≥ 1, a negative airflow or
-        grid, an unknown ``regulator_heat`` and an ``output_part_heat_pct`` share outside
-        0–100 raise :class:`ProjectError`."""
+        grid, an unknown ``regulator_heat``, an ``output_part_heat_pct`` share outside
+        0–100 and a negative ``dissipation_w`` raise :class:`ProjectError`."""
         for k in ("enabled", "load_heat"):
             if not isinstance(getattr(self, k), bool):
                 raise ProjectError(f"thermal: {k} must be true or false, not {getattr(self, k)!r}")
@@ -455,6 +473,10 @@ class ThermalOptions:
             raise ProjectError(f"thermal: regulator_heat must be one of {', '.join(REGULATOR_HEAT)}, "
                                f"not {self.regulator_heat!r}")
         self.output_part_heat_pct = _heat_shares(self.output_part_heat_pct)
+        try:
+            self.dissipation_w = _dissipation_in(self.dissipation_w, "thermal: dissipation_w")
+        except ValueError as e:
+            raise ProjectError(str(e)) from None
 
 
 def _heat_shares(data: Any) -> Dict[str, float]:
@@ -479,24 +501,181 @@ def _heat_shares(data: Any) -> Dict[str, float]:
     return out
 
 
+def _dissipation_in(value: Any, where: str) -> Dict[str, float]:
+    """``dissipation_w`` of the project or of a transient's state, checked: part references to the
+    watts each dissipates by itself, 0 or more."""
+    return {ref: _si_number(w, f"{where} {ref}", 0.0)
+            for ref, w in _transient_names(value, where, "part references to watts, e.g. {U1: 2.0}").items()}
+
+
 def _thermal_in(data: Any) -> ThermalOptions:
-    """The ``thermal:`` block: unknown keys raise; the values are checked by
-    :class:`ThermalOptions` itself."""
+    """The ``thermal:`` block without its ``transient:``: unknown keys raise; the values are
+    checked by :class:`ThermalOptions` itself."""
     if data is None:
         return ThermalOptions()
     if not isinstance(data, dict):
         raise ValueError(f"thermal must be a mapping of option names to values, not {data!r}")
     known = {f.name for f in dataclasses.fields(ThermalOptions)}
-    unknown = [str(k) for k in data if k not in known]
+    unknown = [str(k) for k in data if k not in known and k != "transient"]
     if unknown:
-        raise ValueError(f"thermal: unknown option {', '.join(unknown)} (known: {', '.join(sorted(known))})")
-    return ThermalOptions(**{str(k): v for k, v in data.items()})
+        raise ValueError(f"thermal: unknown option {', '.join(unknown)} (known: "
+                         f"{', '.join(sorted(known | {'transient'}))})")
+    return ThermalOptions(**{str(k): v for k, v in data.items() if k != "transient"})
 
 
 def _thermal_out(options: ThermalOptions) -> Dict[str, Any]:
     """The options not at their default, in field order (empty at the defaults)."""
     default = ThermalOptions()
     return {k: v for k, v in vars(options).items() if v != getattr(default, k)}
+
+
+# ``thermal: transient:`` (0.6.2). In the file the parts' heat capacities are ``parts:`` and the
+# limits a block of their own; the other keys are ThermalTransientOptions's.
+TRANSIENT_KEYS = ("states", "timelines", "dt_s", "start_c", "save_at_s", "all_layers", "check_until_s",
+                  "probes", "parts", "limits")
+TRANSIENT_LIMIT_KEYS = ("max_board_c", "max_part_c")
+# A part's key in the file -> PartHeatOverride's.
+TRANSIENT_PART_KEYS = {"heat_capacity_j_per_k": "j_per_k", "heat_capacity_j_per_mm3_k": "j_mm3_k"}
+
+
+def _transient_names(value: Any, where: str, what: str) -> Dict[str, Any]:
+    """A mapping from names (YAML text) to anything; None is empty."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be a mapping of {what}, not {value!r}")
+    out: Dict[str, Any] = {}
+    for k, v in value.items():
+        name = _si_name(k, where)
+        if not name:
+            raise ValueError(f"{where}: a name is empty")
+        if name in out:
+            raise ValueError(f"{where}: {name} is given twice")
+        out[name] = v
+    return out
+
+
+def _transient_state_in(value: Any, where: str) -> ThermalState:
+    d = _si_block(value, where, ("loads", "dissipation_w"), "state")
+    loads = _transient_names(d.get("loads"), f"{where}: loads", "rail nets to their loads")
+    out: Dict[str, List[Load]] = {}
+    for net, items in loads.items():
+        out[net] = []
+        for ld in _si_list(items, f"{where}: loads of {net}", "loads ({ref, current, ...}; [] for none)"):
+            missing = [k for k in ("ref", "current") if not isinstance(ld, dict) or ld.get(k) is None]
+            if missing:
+                raise ValueError(f"{where}: each load of {net} needs its part (ref) and its current, as in "
+                                 f"the rail's own loads, not {ld!r}")
+            out[net].append(_load_in(ld))
+    return ThermalState(out, _dissipation_in(d.get("dissipation_w"), f"{where}: dissipation_w"))
+
+
+def _transient_steps_in(value: Any, where: str) -> List[TimelineStep]:
+    out = []
+    for step in _si_list(value, where, "[from s, to s, state] steps"):
+        if not isinstance(step, (list, tuple)) or len(step) != 3:
+            raise ValueError(f"{where}: a step is [from s, to s, state], e.g. [0, 20, boot] (null for no "
+                             f"heat), not {step!r}")
+        t0, t1 = (_si_number(t, f"{where}: a step's time") for t in step[:2])
+        state = None if step[2] is None else _si_name(step[2], f"{where}: state")
+        out.append(TimelineStep(t0, t1, state))         # "" is no state: refused below, never no heat
+    return out
+
+
+def _transient_probe_in(value: Any, where: str) -> HeatProbe:
+    d = _si_block(value, where, ("name", "x_mm", "y_mm", "layer"), "probe")
+    name = _si_name(d.get("name"), f"{where}: name")
+    missing = ([] if name else ["name"]) + [k for k in ("x_mm", "y_mm") if d.get(k) is None]
+    if missing:
+        raise ValueError(f"{where} needs {', '.join(missing)} (mm in KiCad's frame; layer is optional, the "
+                         "top copper without it)")
+    return HeatProbe(name, _si_number(d["x_mm"], f"{where}: x_mm"), _si_number(d["y_mm"], f"{where}: y_mm"),
+                     _si_name(d.get("layer"), f"{where}: layer"))
+
+
+def _transient_part_in(value: Any, where: str) -> PartHeatOverride:
+    d = _si_block(value, where, tuple(TRANSIENT_PART_KEYS), "part")
+    given = {TRANSIENT_PART_KEYS[k]: _si_number(v, f"{where}: {k}", 0.0)
+             for k, v in d.items() if v is not None}
+    if len(given) != 1:
+        raise ValueError(f"{where}: give one of {' (the whole part) and '.join(TRANSIENT_PART_KEYS)} (its 3D "
+                         "model's box)")
+    return PartHeatOverride(**given)
+
+
+def _thermal_transient_in(thermal: Any) -> Optional[ThermalTransientOptions]:
+    """``thermal: transient:``, checked: its keys and values, and each timeline (from 0 s, no gaps
+    or overlaps, states that exist). None without one. What needs the board or the rails (the
+    KiCad fields' included) is checked when it is solved."""
+    where = "thermal: transient"
+    data = thermal.get("transient") if isinstance(thermal, dict) else None
+    if data is None:
+        return None
+    d = _si_block(data, where, TRANSIENT_KEYS, "option")
+    if d.get("dt_s") is None:
+        raise ValueError(f"{where} needs its time step (dt_s, in seconds)")
+    states = _transient_names(d.get("states"), f"{where}: states", "state names to {loads: ...}")
+    timelines = _transient_names(d.get("timelines"), f"{where}: timelines", "names to lists of steps")
+    probes = [_transient_probe_in(p, f"{where}: probe {i}")
+              for i, p in enumerate(_si_list(d.get("probes"), f"{where}: probes", "probes"), start=1)]
+    repeated = _si_repeats([(p.name, p.name) for p in probes])
+    if repeated:
+        raise ValueError(f"{where}: two probes are named {', '.join(repeated)}")
+    parts = _transient_names(d.get("parts"), f"{where}: parts", "references to a heat capacity")
+    limits = _si_block(d.get("limits"), f"{where}: limits", TRANSIENT_LIMIT_KEYS, "limit")
+    by_part = _transient_names(limits.get("max_part_c"), f"{where}: limits: max_part_c", "references to °C")
+
+    def number(source: Dict[str, Any], key: str) -> Optional[float]:
+        return None if source.get(key) is None else _si_number(source[key], f"{where}: {key}")
+    out = ThermalTransientOptions(
+        states={n: _transient_state_in(v, f"{where}: state {n}") for n, v in states.items()},
+        timelines={n: _transient_steps_in(v, f"{where}: timeline {n}") for n, v in timelines.items()},
+        dt_s=_si_number(d["dt_s"], f"{where}: dt_s"),
+        save_at_s=(None if d.get("save_at_s") is None else
+                   [_si_number(t, f"{where}: save_at_s")
+                    for t in _si_list(d["save_at_s"], f"{where}: save_at_s", "instants in seconds")]),
+        all_layers=_si_flag(d, "all_layers", where), probes=probes, start_c=number(d, "start_c"),
+        part_heat={ref: _transient_part_in(v, f"{where}: part {ref}") for ref, v in parts.items()},
+        check_until_s=number(d, "check_until_s"), max_board_c=number(limits, "max_board_c"),
+        max_part_c={ref: _si_number(v, f"{where}: limits: max_part_c {ref}") for ref, v in by_part.items()})
+    try:
+        check_request(out)
+    except ValueError as e:
+        raise ValueError(f"{where}: {e}") from None
+    return out
+
+
+def _thermal_transient_out(t: ThermalTransientOptions, load_out) -> Dict[str, Any]:
+    """The ``transient:`` block, without the keys at their default (``load_out``: a load as the
+    rails write it)."""
+    def state_out(s: ThermalState) -> Dict[str, Any]:
+        loads = {net: [load_out(ld) for ld in lds] for net, lds in s.loads.items()}
+        return {**({"loads": loads} if loads else {}),
+                **({"dissipation_w": dict(s.dissipation_w)} if s.dissipation_w else {})}
+    out: Dict[str, Any] = {
+        "states": {n: state_out(s) for n, s in t.states.items()},
+        "timelines": {n: [[s.t0_s, s.t1_s, s.state] for s in steps] for n, steps in t.timelines.items()},
+        "dt_s": t.dt_s}
+    if t.start_c is not None:
+        out["start_c"] = t.start_c
+    if t.save_at_s is not None:
+        out["save_at_s"] = list(t.save_at_s)
+    if t.all_layers:
+        out["all_layers"] = True
+    if t.check_until_s is not None:
+        out["check_until_s"] = t.check_until_s
+    if t.probes:
+        out["probes"] = [{"name": p.name, "x_mm": p.x_mm, "y_mm": p.y_mm,
+                          **({"layer": p.layer} if p.layer else {})} for p in t.probes]
+    if t.part_heat:
+        out["parts"] = {ref: {key: getattr(o, name) for key, name in TRANSIENT_PART_KEYS.items()
+                              if getattr(o, name) is not None} for ref, o in t.part_heat.items()}
+    limits: Dict[str, Any] = {} if t.max_board_c is None else {"max_board_c": t.max_board_c}
+    if t.max_part_c:
+        limits["max_part_c"] = dict(t.max_part_c)
+    if limits:
+        out["limits"] = limits
+    return out
 
 
 @dataclass
@@ -2834,6 +3013,8 @@ class Project:
     tree_reference: Optional[Dict[str, Any]] = None
     # Signal integrity (Task 1.7): materials, IBIS models, channels, options. Saved only when set.
     si: SiProject = field(default_factory=SiProject)
+    # The board's temperature over time (``thermal: transient:``); None: not set, not saved.
+    thermal_transient: Optional[ThermalTransientOptions] = None
     # What the file loads with but deserves a look (ProjectWarning texts: a key given twice outside
     # si:, two copper temperatures that differ). Not saved, not part of the project's equality.
     load_warnings: List[str] = field(default_factory=list, compare=False, repr=False)
@@ -2913,7 +3094,11 @@ class Project:
                 rd["override_board_fields"] = True
             rails.append(rd)
         out: Dict[str, Any] = {"board": self.board, "settings": _settings_out(self.settings), "rails": rails}
-        out.update({"thermal": t} if (t := _thermal_out(self.thermal)) else {})
+        thermal = _thermal_out(self.thermal)
+        if self.thermal_transient is not None:
+            thermal["transient"] = _thermal_transient_out(self.thermal_transient,
+                                                          lambda ld: terminal(ld, "current"))
+        out.update({"thermal": thermal} if thermal else {})
         if self.links:
             out["links"] = [{"name": k.name, "ref": k.ref, "a": _pin_ref_out("", k.pins_a, k.net_a),
                              "b": _pin_ref_out("", k.pins_b, k.net_b),
@@ -2945,6 +3130,7 @@ class Project:
         try:
             settings = Settings(**(data.get("settings") or {}))
             thermal = _thermal_in(data.get("thermal"))
+            thermal_transient = _thermal_transient_in(data.get("thermal"))
             rails = []
             for rd in data.get("rails") or []:
                 rails.append(Rail(
@@ -2979,7 +3165,8 @@ class Project:
                          "settings' one")
         return cls(board=str(data.get("board", "")), rails=rails, settings=settings, path=path,
                    marked_rails=[str(n) for n in marked], links=links, engine_options=dict(options),
-                   use_board_fields=use_fields, thermal=thermal, tolerance=tolerance,
+                   use_board_fields=use_fields, thermal=thermal,
+                   thermal_transient=thermal_transient, tolerance=tolerance,
                    tree_reference=tree_reference, si=si, load_warnings=notes, **ac, **noise)
 
     @classmethod

@@ -15,13 +15,15 @@ def test_mask_note_without_epsilon_does_not_raise():
 
 def test_controller_passes_the_stamp_to_adopt_board():
     from coppernicus.app.si_controller import SiController
-    seen = {}
+    seen, asked = {}, []
     adopt = lambda b, mtime_ns=None: seen.update(b=b, m=mtime_ns)  # noqa: E731
     fake = SimpleNamespace(session=SimpleNamespace(adopt_board=adopt),
                            generation=0, worker=None, _marked=set(), _results={}, setup_changed=lambda: None,
-                           project_opened=lambda: None)
+                           project_opened=lambda: None,
+                           file_missing=SimpleNamespace(emit=lambda job, lines: asked.append((job, lines))))
     SiController.board_changed(fake, "BOARD", mtime_ns=123)
     assert seen == {"b": "BOARD", "m": 123}
+    assert asked == [("", None)]                    # a question about a missing model file is withdrawn
 
 
 def test_open_board_stats_before_reading(tmp_path, monkeypatch):

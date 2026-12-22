@@ -102,6 +102,11 @@ Signal lines (overshoot, ringing, reflections, a series resistor, IBIS models) a
      If the call is refused with `solve_too_large`, tell the user the estimate and ask before
      calling again with `confirm_large: true` (or a coarser `grid_mm`); never confirm on your
      own. The temperature is judged only against the user's `max_temp_c` / `max_rise_c`.
+     A chip's own heat is counted only when the user gives it, in watts (`thermal: dissipation_w`,
+     or `thermal_options.dissipation_w`): ask, never guess one, and say so when none is entered. It is
+     added to the other heat: a warning names a part that already had some; ask if it is the same heat.
+     The limits judge the solved copper only: with entered watts, or `regulator_heat: part_pads`, one that any
+     cell of the board exceeds is `not_judged`. Report the temperature and the part its reason names; it is not a pass.
    - PDN impedance |Z|(f): `solve_ac(project_path)` at the project's probes. It is heavy; each
      rail's `estimate` comes first, and `solve_too_large` means: tell the user, ask, then
      `confirm_large: true`. Judged only against each probe's own target; below the source's
@@ -121,6 +126,17 @@ Signal lines (overshoot, ringing, reflections, a series resistor, IBIS models) a
      margin as none left, never as a percentage. The ripple and the radiated
      estimate are never judged: report the numbers only. Point the user to `png_files` (the
      waveforms, then the H and E field maps), or `coppernicus noise PROJECT --html` for one page.
+   - Board temperature over time: `solve_thermal_transient(project_path)` answers "how hot does it get
+     during the boot", "does it cool down in time". It needs the project's `thermal: transient:` block
+     (load states, timelines, `dt_s`; docs/thermal.md): ask the user for the currents, the durations and
+     the watts the chips dissipate by themselves (`dissipation_w`, per state too), never invent them. Read `estimate` first and ask before `confirm_large`. Report `max_c` and `t_s`
+     per timeline with `accuracy[].error_c` (the time-step error, an estimate and not a bound), the parts
+     that add no heat capacity (`warnings`), and that these are board temperatures: the die is hotter than
+     the board under it and faster, and there is no junction estimate. The times rest on estimated heat capacities, not calibrated. Judged only against the
+     limits the user set in the block. A limit passes only with twice the time-step error added
+     (`error_margin`), with every state resolved by the step (two steps or more) and with every load
+     reached; else it is in `not_judged` with the reason, never a pass: when it gives `dt_s_needed`, solve
+     again with that `dt_s` (it may take a few tries). Report a state in `accuracy[].unresolved_states` as a peak that is not known.
    - Tolerance stack-up: `solve_tolerance(project_path)` answers "does this chip's supply stay
      within its tolerance?": per load and per side, DC drop + the source's accuracy, ripple +
      transient, and their total, against the `tol_*` / `dc_tol_*` / `ac_tol_*` the user set.

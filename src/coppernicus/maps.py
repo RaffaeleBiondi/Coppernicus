@@ -17,6 +17,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.tri import Triangulation
 
+from coppernicus.figure_lock import writes_figure
 from coppernicus.problems import FAIL, Problem, density_check
 from coppernicus.project import Limits
 from coppernicus.results import LayerField, RailResult
@@ -73,6 +74,7 @@ FIELDS = ("drop", "voltage", "current")
 DELTA_CMAP = "RdBu_r"       # red where the drop grew, blue where it shrank
 
 
+@writes_figure
 def render_delta_map(result: RailResult, layer: LayerField, delta_mv: np.ndarray,
                      outline: Sequence[np.ndarray], path, title: str, dpi: int = 110) -> Dict[str, object]:
     """A colour map of a drop difference on ``layer``'s mesh (mV per node; NaN where it could
@@ -101,6 +103,7 @@ def _rail_voltage_range(result: RailResult):
     return float(min(v.min() for v in finite)), float(max(v.max() for v in finite))
 
 
+@writes_figure
 def render_layer_map(result: RailResult, layer: LayerField, field: str,
                      outline: Sequence[np.ndarray], path, problems: Optional[List[Problem]] = None,
                      region: Optional[Sequence[float]] = None, dpi: int = 150,

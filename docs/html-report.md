@@ -30,6 +30,8 @@ so you can send it to someone who does not have Coppernicus, or attach it to a d
   ([below](#the-tolerance-page)).
 - **Signal integrity:** `coppernicus si solve PROJECT --html` and `coppernicus si sweep PROJECT
   --html` write their own pages ([below](#the-signal-integrity-pages)).
+- **Temperature over time:** `coppernicus thermal-transient PROJECT --html` writes its own page
+  ([below](#the-thermal-transient-page)).
 - **CI:** the GitHub Action attaches the report to every run, in the `coppernicus-results`
   artifact (see [CI](ci.md)).
 - **Agents:** the MCP tool `report` writes one page for the results of a session (see
@@ -138,9 +140,11 @@ never judged.
 
 When the tree is solved with the [board temperature](thermal.md) (`--thermal`, or a project that
 enables it), the page adds a **Board temperature** section: the verdict against your
-`max_temp_c` / `max_rise_c`, the grid peak with its nearest pad (shown, never judged), the
+`max_temp_c` / `max_rise_c`, the grid peak with its nearest pad (shown, never judged; with
+`dissipation_w` or `regulator_heat: part_pads` a limit it exceeds does not pass), the
 hottest solved copper of each layer with its rise and nearest pad, each load's drop at the
-ambient and electro-thermal, the assumptions, and each copper layer's temperature map, all on
+ambient and electro-thermal, the watts you entered per part (`dissipation_w`), the assumptions, and each
+copper layer's temperature map, all on
 one scale from the ambient to the peak. The maps are kept inside the page.
 
 <p align="center">
@@ -191,6 +195,50 @@ solve's estimate. In CI, the Action's `tolerance` input writes it with the other
 <p align="center">
   <img src="images/report-tolerance.png" alt="The tolerance page of tolerance-tight: verdict fail, U2's four parts (DC drop 27.05 / 0 mV from the power tree, accuracy 18 / 18 mV, ripple 7.822 / 10.53 mV from the noise of U1, transient 30 / 30 mV entered), KiPI's estimate shown, never judged, and the checks: DC and AC pass, the total 82.88 / 58.53 mV against 54 / 54 mV fails" width="760">
 </p>
+
+## The thermal transient page
+
+`coppernicus thermal-transient PROJECT --html [PATH]` writes one page of the
+[board's temperature over time](thermal.md#temperature-over-time) (default
+`<out>/<project>_thermal_transient_report.html`), for every timeline solved. From the top:
+
+- **The verdict**, only against the temperature limits you set: each limit with the highest
+  temperature, the estimated time-step error there (a limit passes only with twice it added), when it was
+  first exceeded and where the limit comes from. A limit that could not be judged is listed with its reason, and then the page says *not judged*, or *FAIL* when another limit
+  fails: never *PASS*. Without a limit it says *not judged* too.
+- **The time-step error** of each timeline, from the same run at half the time step: how much, when
+  and where it was largest, up to when it was checked, and the states too short for it. It is an
+  estimate of the accuracy, never a verdict. It
+  does not cover the heat capacities, the convection or the grid.
+- **Temperature over time**, one plot per timeline, all on one temperature scale: the board's
+  hottest cell, the probes, and the board under the hottest parts and under the parts with a limit.
+  A click on a name hides or shows its curve; **Choose among … parts** adds others, and switches
+  the parts' curves between the hottest cell and the mean. The strip along the time axis names the
+  load state. Point at a curve for its value; the line under the plot then gives every curve
+  shown at that time, and the time-step error there. Zoom as on the
+  [signal integrity plots](#the-signal-integrity-pages).
+- **Board temperature at the saved instants**: the slider goes through the saved maps of the
+  timeline chosen, on one colour scale for every instant and every timeline. The instant is also
+  marked on the curves, and a click on a timeline's plot shows the saved map nearest to that time.
+  Point at a map for the temperature of its cell. The maps are seen from the top.
+- **Timelines compared**, with two timelines or more: the same place in each of them, overlaid,
+  with its highest temperature, when, and at the end.
+- **The tables**: highest and final temperatures, heat capacity, heat of each load state (with the watts you
+  entered per part, in a column of their own) and energy; then the assumptions. The warnings are above the plots.
+
+A part's curve is the board's temperature under it, not the part's own.
+
+Keyboard: Tab reaches each plot and map. On a plot, the left and right arrows move the readout
+(Shift: larger steps), `+` and `−` zoom in time, `0` resets and Enter shows the nearest saved map. On
+a map, the arrows read its cells, starting from the hottest.
+
+The curves and maps are stored in small steps (the page says which, 0.001 °C or more), the tables
+are the solve's own numbers. Three timelines of 600 s in steps of 0.5 s, with 120 parts and 21
+saved instants each on a 320 × 200 grid, make a page of about 3.6 MB. The size is bounded: at
+most 300 parts, the hottest, have a curve (and any part with a limit); a timeline of more than
+4000 samples (fewer when there are very many curves) is thinned, and the page says how far its
+lines pass from the samples left out; maps over 16 MB in all have their cells merged, each
+showing the hottest it holds, and the page says so.
 
 ## The signal integrity pages
 
@@ -247,7 +295,7 @@ PNG and CSV files but no page.
 - [Signal integrity](signal-integrity.md): single lines, their Z0, waveforms and verdicts.
 
 - [Power tree](power-tree.md): regulators, ground return, groups and verdicts.
-- [Board temperature](thermal.md): the electro-thermal solve of the power tree.
+- [Board temperature](thermal.md): the electro-thermal solve of the power tree, and the temperature over time.
 - [PDN impedance](ac-impedance.md): |Z|(f) at the probes, against your targets.
 - [Ripple and coupled noise](noise.md): a switcher's ripple and the noise in victim nets, against your margins.
 - [Tolerance stack-up](tolerance.md): each load's DC drop, accuracy, ripple and transient, against your tolerances.

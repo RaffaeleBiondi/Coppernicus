@@ -291,3 +291,13 @@ def test_inputs_are_hashable_tuples():
 def test_no_signal_conductor_raises():
     with pytest.raises(ValueError, match="signal"):
         solve(CrossSection((_plane(),), (SUBSTRATE,), DomainBox(-3.0, 3.0, -0.5, 3.0)))
+
+
+def test_the_field_edge_is_the_same_bits_in_blocks(monkeypatch):
+    """The energy-weighted edge is summed by blocks of triangles (memory): the same bits as in one block."""
+    section = CrossSection((_plane(), _trace("A", -0.15, 0.15), _trace("B", 0.3, 0.6)), (SUBSTRATE,), BOX)
+    got = []
+    for block in (10 ** 9, 20_000, 777):
+        monkeypatch.setattr(xs, "_ENERGY_BLOCK", block)
+        got.append(solve(section).mesh.field_edge_mm)
+    assert got[0] == got[1] == got[2]

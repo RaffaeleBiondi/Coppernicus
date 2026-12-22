@@ -97,12 +97,18 @@ entry), 2 an error; precedence 2, 1, 3, 0. See [Signal integrity](../../docs/sig
   project's `si.options.target_pct`; opt-in, not with `quick` or `super_quick`): the line is cut into
   cells of at most a tenth of the edge's rise time (a single piece may be longer), each with a stated
   error; a Z0 limit judges each cell's average +- its error, its pieces' extremes are shown, not judged. Faster than quick cold,
-  seconds warm; a piece whose representative has no reliable estimate is not judged whatever its
+  seconds warm; at the target's cells a piece whose representative has no reliable estimate is not judged whatever its
   length (so the line's Z0 verdict is not judged), and the rest of its cell is split around it. The
-  unmodelled-loss warning is always given at the target (no skin effect in a cell's loss yet): say so,
-  it is not a finding about the line. `target_pct: 0` runs the full level (the reference) on a project
+  unmodelled-loss warning means what it means at the full level: the estimated loss is above the
+  threshold, or a stretch has no loss estimate (the warning says which). What the cells change in the waveforms is
+  each corner's `segmentation_err_pct_of_swing` in `si_solve` (computed with the driver, loads and stubs);
+  `si_extract`'s `waveform_bound_pct_of_swing` counts one passage of one edge only, so do not quote it as the
+  waveforms' error. `target_pct: 0` runs the full level (the reference) on a project
   that sets `si.options.target_pct`. A channel with no edge time (no IBIS ramp, simple driver edge or stimulus rise) runs the quick level
-  and says so (`target.fallback`): never invent an edge to avoid it.
+  and says so (`target.fallback`): never invent an edge to avoid it. When the driver's model file is not in the
+  library, `si_extract` at the target stops instead (`si_ibis_not_in_library`): ask the user for the file, or
+  whether the quick level will do. A file there that cannot be used stops it too (`si_ibis_invalid`): give
+  the user its reason and remedy.
 
 | Rationalization | Reality |
 |---|---|

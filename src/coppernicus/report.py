@@ -40,6 +40,8 @@ from coppernicus import __version__
 from coppernicus.problems import ATTENTION, Problem, density_check, find_problems
 from coppernicus.project import Limits, Project
 from coppernicus.results import LayerField, RailResult, degenerate_triangles
+from coppernicus.temperature import dissipation_text
+from coppernicus.thermal_transient import ERROR_MARGIN
 
 J_CLIP_PERCENTILE = 99.5          # colour-scale top for |J|, as in the maps and the app
 V_CODES = 65533                    # voltage levels: 0 = no copper, 1 = copper with no source
@@ -1529,6 +1531,400 @@ def write_tolerance_report(doc: Mapping[str, Any], path, *, project: str = "", b
         "page works offline: everything it shows is inside this file. Verdicts only against the "
         "tolerances set in the project file, a check judged only when every part is known (a missing "
         "part is never 0); KiPI's transient estimate is shown, never judged.</p>", "</body></html>", ""])
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(page, encoding="utf-8")
+    return out
+
+
+# ---------------------------------------------------------------------- the thermal transient
+
+THERMAL_CURVE_SAMPLES = 4000          # samples a timeline keeps in the page, at most...
+THERMAL_CURVE_VALUES = 4_000_000      # ...and values over all curves and timelines (at least 400 samples)
+THERMAL_MAX_PARTS = 300               # parts with a curve in the page: the hottest
+THERMAL_MAP_MB = 16.0                 # the maps' share of the page; above it their cells are merged
+THERMAL_FIRST = 8                     # curves shown when the page opens, about
+
+
+def _thermal_step(span_c: float) -> float:
+    """The storage step of the temperatures: 1, 2 or 5 times a power of ten, at least 0.001 °C and
+    a 20000th of the span (so the codes fit in 16 bits)."""
+    least = max(span_c / 20000.0, 1e-3)
+    mag = 10.0 ** math.floor(math.log10(least))
+    return next(k * mag for k in (1.0, 2.0, 5.0, 10.0) if k * mag >= least * (1 - 1e-9))
+
+
+def _thermal_codes(t_c: np.ndarray, lo: float, step: float) -> np.ndarray:
+    """uint16 codes: 0 no value (NaN), 1.. the temperature from ``lo`` in ``step``."""
+    q = np.zeros(t_c.shape, dtype=np.uint16)
+    live = np.isfinite(t_c)
+    q[live] = 1 + np.clip(np.rint((t_c[live].astype(float) - lo) / step), 0, 65534).astype(np.uint16)
+    return q
+
+
+def _thermal_thin(times: np.ndarray, rows: np.ndarray, must: Iterable[int],
+                  limit: int, enough: float = 0.0) -> Tuple[np.ndarray, float]:
+    """The samples a timeline keeps, and how far (°C) the straight lines between them pass from any
+    sample left out, over every row. All of them up to ``limit``; above it the first, the last,
+    ``must`` and an even spread, then, in rounds until the lines pass within ``enough``, the sample
+    furthest from the line in each stretch."""
+    n = len(times)
+    if n <= limit:
+        return np.arange(n), 0.0
+    keep = np.union1d(np.linspace(0, n - 1, max(2, limit // 10)).astype(int), np.fromiter(must, dtype=int))
+
+    def errors() -> np.ndarray:
+        worst = np.zeros(n)
+        for row in rows:
+            np.maximum(worst, np.abs(row - np.interp(times, times[keep], row[keep])), out=worst)
+        return worst
+    worst = errors()
+    while len(keep) < limit and worst.max() > enough:
+        tops = [a + 1 + int(np.argmax(worst[a + 1:b])) for a, b in zip(keep[:-1], keep[1:]) if b - a > 1]
+        tops = sorted((k for k in tops if worst[k] > 0), key=lambda k: -worst[k])
+        # Half of the room a round: the next one sees what these leave.
+        keep = np.union1d(keep, tops[:max(1, (limit - len(keep)) // 2)])
+        worst = errors()
+    return keep, float(worst.max())
+
+
+def _thermal_coarse(t_c: np.ndarray, k: int) -> np.ndarray:
+    """Blocks of ``k`` × ``k`` cells as one, at the hottest of them (a hot spot is never lost)."""
+    if k == 1:
+        return t_c
+    ny, nx = (-(-n // k) for n in t_c.shape)
+    full = np.full((ny * k, nx * k), np.nan, dtype=t_c.dtype)
+    full[:t_c.shape[0], :t_c.shape[1]] = t_c
+    return np.fmax.reduce(np.fmax.reduce(full.reshape(ny, k, nx, k), axis=3), axis=1)
+
+
+def _thermal_targets(result, judged: Iterable[str] = ()) -> Tuple[List[Dict[str, Any]], List[int]]:
+    """What the page has a curve of: the board, every probe, and the hottest parts (hottest first, at
+    most :data:`THERMAL_MAX_PARTS`, and any other with a limit: ``judged``, names or references) with
+    their index in ``result.parts``."""
+    curves = [{p.name: p.max_c for p in run.parts} for run in result.runs.values()]
+    peaks = {i: max(float(np.nanmax(c[p.name])) for c in curves) for i, p in enumerate(result.parts)
+             if all(p.name in c for c in curves)}
+    judged = set(judged)
+    limited = [bool(judged & {p.name, p.ref}) for p in result.parts]
+    order = sorted(peaks, key=lambda i: -peaks[i])
+    order = [i for k, i in enumerate(order) if k < THERMAL_MAX_PARTS or limited[i]]
+    probes = next(iter(result.runs.values())).probes if result.runs else []
+    targets: List[Dict[str, Any]] = [{"kind": "board", "name": "Board maximum", "mean_row": None}]
+    targets += [{"kind": "probe", "name": c.probe.name, "layer": c.probe.layer, "x": c.probe.x_mm,
+                 "y": c.probe.y_mm, "mean_row": None} for c in probes]
+    first = len(targets) + len(order)
+    for k, i in enumerate(order):
+        p = result.parts[i]
+        targets.append({"kind": "part", "name": p.name, "ref": p.ref, "x": p.x_mm, "y": p.y_mm,
+                        "layer": result.layers[-1 if p.side == "bottom" else 0], "peak_c": peaks[i],
+                        "limited": limited[i], "mean_row": first + k})
+    return targets, order
+
+
+def _thermal_maps(result, lo: float, step: float) -> Tuple[Dict[str, List[Dict[str, Any]]], int]:
+    """Each timeline's saved instants with their maps encoded, and the cells merged per side (1: the
+    solve's own grid) to keep them all under :data:`THERMAL_MAP_MB`."""
+    k = 1
+    while True:
+        saved: Dict[str, List[Dict[str, Any]]] = {}
+        size = 0
+        for name, run in result.runs.items():
+            instants = {s.t_s: s for s in run.saved}           # two requests may fall on one step
+            saved[name] = []
+            for t_s, s in sorted(instants.items()):
+                maps = [{"layer": m.layer_name, "hot": m.hottest(),
+                         "t": encode(_thermal_codes(_thermal_coarse(m.t_c, k), lo, step))} for m in s.maps]
+                size += sum(len(m["t"]) for m in maps)
+                saved[name].append({"t": t_s, "peak_c": max(m["hot"][2] for m in maps), "maps": maps})
+        if size <= THERMAL_MAP_MB * 1e6:
+            return saved, k
+        k = max(k + 1, math.ceil(k * math.sqrt(size / (THERMAL_MAP_MB * 1e6))))
+
+
+def _thermal_data(result, doc: Mapping[str, Any], outline: Sequence[np.ndarray]) -> Dict[str, Any]:
+    """What the page's script draws from. ``runs[].stats`` (highest, its time, end) are the full
+    curves' own; the curves and maps are stored in steps of ``scale.step``."""
+    limits = [*(doc.get("verdicts") or []), *(doc.get("not_judged") or [])]
+    targets, order = _thermal_targets(result, [str(v.get("target")) for v in limits])
+    maps = [m for run in result.runs.values() for s in run.saved for m in s.maps]
+    map_range = [min(float(np.nanmin(m.t_c)) for m in maps), max(m.peak_c for m in maps)] if maps else None
+    tables = {}
+    for name, run in result.runs.items():
+        parts = [run.part(result.parts[i].name) for i in order]
+        tables[name] = np.array([run.board_max_c, *(c.t_c for c in run.probes), *(p.max_c for p in parts),
+                                 *(p.mean_c for p in parts)], dtype=float)
+    ends = [(float(np.nanmin(t)), float(np.nanmax(t))) for t in tables.values()]
+    ends += [map_range] if maps else []
+    lo = math.floor(min(e[0] for e in ends))
+    step = _thermal_step(max(e[1] for e in ends) - lo)
+    errors = [run.check.by_step_c for run in result.runs.values() if run.check and len(run.check.by_step_c)]
+    error_step = _thermal_step(2.0 * max((float(np.max(e)) for e in errors), default=0.0))
+    rows = len(targets) + len(order)                        # the parts' means come last
+    limit = min(THERMAL_CURVE_SAMPLES, max(400, THERMAL_CURVE_VALUES // (rows * len(tables))))
+    saved, merged = _thermal_maps(result, lo, step)
+    runs = []
+    for name, run in result.runs.items():
+        t, table = run.times_s, tables[name]
+        peaks = np.nanargmax(table, axis=1)
+        changes = np.rint(np.array([s.t1_s for s in run.timeline]) / run.dt_s).astype(int)
+        changes = np.clip(changes, 0, len(t) - 1)
+        must = {*peaks.tolist(), *(changes.tolist() if len(changes) <= limit // 4 else [])}
+        keep, off = _thermal_thin(t, table, must, limit, step / 2)
+        error = np.full(len(t), np.nan)
+        if run.check:                                       # by step 1, as error_c: twice the difference
+            by = np.asarray(run.check.by_step_c, dtype=float)[:len(t) - 1]
+            error[1:1 + len(by)] = 2.0 * by
+        runs.append({
+            "name": name, "samples": len(t), "off_c": off, "t": [float(f"{x:.9g}") for x in t[keep]],
+            "steps": [{"t0": s.t0_s, "t1": s.t1_s, "state": s.state} for s in run.timeline],
+            "curves": encode(_thermal_codes(table[:, keep], lo, step)),
+            "error": encode(_thermal_codes(error[None, keep], 0.0, error_step)) if run.check else None,
+            "stats": [[row[k], t[k], row[-1]] for row, k in zip(table, peaks)], "saved": saved[name]})
+    probes = sum(t["kind"] == "probe" for t in targets)
+    parts_first = max(3, THERMAL_FIRST - 1 - min(probes, 4))
+    first = [0, *range(1, 1 + min(probes, 4)),
+             *range(1 + probes, min(len(targets), 1 + probes + parts_first))]
+    first += [k for k, t in enumerate(targets) if t.get("limited") and k not in first][:THERMAL_FIRST]
+    grid = None
+    if maps:
+        cell = maps[0].cell_mm or result.grid_mm
+        ny, nx = _thermal_coarse(maps[0].t_c, merged).shape
+        grid = {"x0": float(maps[0].x_mm[0]) - cell / 2, "y0": float(maps[0].y_mm[0]) - cell / 2,
+                "cell": cell * merged, "nx": nx, "ny": ny, "merged": merged}
+    return _plain({
+        "targets": targets, "rows": rows, "first": first, "runs": runs, "scale": {"lo": lo, "step": step},
+        "error_scale": {"lo": 0.0, "step": error_step}, "map_range": map_range, "grid": grid,
+        "range": [min(float(np.nanmin(t)) for t in tables.values()),
+                  max(float(np.nanmax(t)) for t in tables.values())],
+        "outline": [np.round(np.asarray(r, dtype=float), 3).tolist() for r in outline] if maps else [],
+        "cmap": _cmap("inferno") if maps else [],
+        "limits": [{k: v.get(k) for k in ("timeline", "target", "limit_c")} for v in limits]})
+
+
+def _thermal_verdict(verdicts: Sequence[Mapping[str, Any]],
+                     not_judged: Sequence[Mapping[str, Any]] = ()) -> Tuple[str, str]:
+    """The run's verdict in words, from the document's verdicts and the limits it could not judge, and
+    its class. A fail wins; else one limit not judged makes the run not judged, never a pass."""
+    total = len(verdicts) + len(not_judged)
+    if not total:
+        return "Not judged: no temperature limit was set.", ""
+    failed = sum(v.get("status") == "fail" for v in verdicts)
+    passed = sum(v.get("status") == "pass" for v in verdicts)
+    rest = total - failed - passed
+    also = f" {rest} not judged." if rest else ""
+    if failed:
+        return f"FAIL: {failed} of {total} limit(s) exceeded.{also}", "fail"
+    if rest:
+        return f"Not judged: {rest} of {total} limit(s); {passed} kept.", ""
+    return f"PASS: {passed} limit(s) kept.", "pass"
+
+
+def _thermal_verdict_row(v: Mapping[str, Any]) -> str:
+    e, n, status = _si_esc, _si_num, v.get("status")
+    word, cls = {"fail": ("FAIL", "fail"), "pass": ("pass", "pass")}.get(
+        status, (str(status or "not judged").replace("_", " "), "muted"))
+    if v.get("reason"):
+        word = f"{word}: {v['reason']}"
+    target = "Board maximum" if v.get("target") == "board" else v.get("target")
+    return (f"<tr><td>{e(v.get('timeline'))}</td><td>{e(target)}</td>"
+            f"<td class=num>{e(n(v.get('limit_c'), 'g'))}</td>"
+            f"<td class=num>{e(n(v.get('max_c'), '.2f'))}</td>"
+            f"<td class=num>{e(n(v.get('error_c'), '.3g'))}</td>"
+            f"<td class=num>{e(n(v.get('first_exceeded_s'), 'g'))}</td>"
+            f"<td class={cls}>{e(word)}</td><td>{e(v.get('source'))}</td></tr>")
+
+
+def _thermal_error_lines(result) -> List[str]:
+    """Each timeline's time-step error (its dt/2 check): how much, when, where, up to when, and the states
+    too short for it."""
+    from coppernicus.thermal_transient_doc import short_states_text
+    out = []
+    for name, run in result.runs.items():
+        c, left_out = run.check, short_states_text(result.short_states(run))
+        left_out = f" {left_out[0].upper()}{left_out[1:]}." if left_out else ""
+        if c is None:
+            out.append(f"{name}: not checked (time step {run.dt_s:g} s).{left_out}")
+            continue
+        until = ("compared over the whole span" if c.whole_span else
+                 f"compared only up to {c.until_s:g} s, not checked after")
+        out.append(f"{name}: about {c.error_c:.2g} °C at its worst, at {c.t_s:g} s, "
+                   f"({c.x_mm:.1f}, {c.y_mm:.1f}) mm on {c.layer} (time step {run.dt_s:g} s, {until})."
+                   f"{left_out}")
+    return out
+
+
+def _thermal_result_rows(result, data: Mapping[str, Any], targets: Iterable[int]) -> List[str]:
+    e, rows = _si_esc, []
+    for k in targets:
+        t = data["targets"][k]
+        where = {"board": "hottest cell, any layer", "probe": f"probe on {t.get('layer')}",
+                 "part": f"board under the part, {t.get('layer')}"}[t["kind"]]
+        for r in data["runs"]:
+            top, at, end = r["stats"][k]
+            check = result.runs[r["name"]].check
+            rows.append(f"<tr><td>{e(t['name'])}</td><td>{e(where)}</td><td>{e(r['name'])}</td>"
+                        f"<td class=num>{top:.2f}</td><td class=num>{at:g}</td><td class=num>{end:.2f}</td>"
+                        f"<td class=num>{e(f'{check.error_c:.2g}' if check else 'not checked')}</td></tr>")
+    return rows
+
+
+def _thermal_storage_note(data: Mapping[str, Any]) -> str:
+    """How the page holds the curves and the maps, for its reader."""
+    out = [f"Curves and maps are stored in steps of {data['scale']['step']:g} °C; the tables come from the "
+           "solve's own numbers."]
+    cut = [r for r in data["runs"] if len(r["t"]) < r["samples"]]
+    if cut:
+        off = max(max(r["off_c"] for r in cut), 1e-3)
+        out.append(f"{len(cut)} timeline(s) have more samples than the page keeps (up to "
+                   f"{max(r['samples'] for r in cut)}, {max(len(r['t']) for r in cut)} kept): the lines "
+                   f"drawn pass within {off:.2g} °C of every sample left out.")
+    if data["grid"] and data["grid"]["merged"] > 1:
+        k = data["grid"]["merged"]
+        out.append(f"To bound the page's size, a cell of the maps is {k} × {k} cells of the solve and shows "
+                   "the hottest of them.")
+    return " ".join(out)
+
+
+_THERMAL_COLUMNS = ("Where", "Read as", "Timeline", "Highest (°C)", "At (s)", "At the end (°C)",
+                    "Time-step error, worst (°C)")
+
+
+def _thermal_plots_html(result, data: Mapping[str, Any]) -> List[str]:
+    """The curves, the maps with their slider and the comparison: what the script fills in."""
+    parts = sum(t["kind"] == "part" for t in data["targets"])
+    out = ['<p id="tt-status" hidden></p>',
+           "<noscript><p class=muted>The curves and the maps need JavaScript; the tables hold the "
+           "numbers.</p></noscript>", "<section><h2>Temperature over time</h2>",
+           "<p class=muted>One plot per timeline, on one temperature scale; the strip along the time axis "
+           "names the load state. A click on a plot shows the saved map nearest to that time.</p>",
+           '<div class="siplot-bar" id="tt-legend" role="group" aria-label="Curves shown"></div>']
+    if parts:
+        more = (f" Only {parts} of {len(result.parts)} parts have a curve here: the hottest."
+                if parts < len(result.parts) else "")
+        out += [f'<details class="tt-parts"><summary>Choose among {parts} part(s)</summary>',
+                "<p class=muted>The board's temperature under each part, hottest first, not the part's "
+                f"own.{more}</p>",
+                '<div class="siplot-bar"><label>Find <input type="search" id="tt-find"></label>'
+                '<label>Curve <select id="tt-mean"><option value="max">hottest cell under the part</option>'
+                '<option value="mean">mean under the part</option></select></label></div>',
+                '<div class="tt-list" id="tt-list"></div></details>']
+    out += ['<figure class="siplot" id="tt-curves"></figure></section>']
+    if data["grid"]:
+        lo, hi = data["map_range"]
+        ends = "".join(f"<span>{lo + (hi - lo) * k / 4:.1f}</span>" for k in range(5))
+        out += ["<section><h2>Board temperature at the saved instants</h2>",
+                '<div class="siplot-bar"><label>Timeline <select id="tt-run"></select></label>'
+                '<input type="range" id="tt-slider" min="0" max="0" step="1" value="0" '
+                'aria-label="Saved instant"><span id="tt-time"></span></div>',
+                '<div class="tt-maps" id="tt-maps"></div>',
+                f'<div class="tt-scale"><div class="ramp" id="tt-ramp"></div><div class="ends">{ends}</div>'
+                "°C, one scale for every saved map of every timeline</div>",
+                '<p class="siplot-read" id="tt-map-read"></p>',
+                "<p class=muted>Seen from the top. Circles: the probes and parts whose curves are shown. The "
+                "board may have been hotter between the saved instants: the curves say when.</p></section>"]
+    else:
+        out += ["<p class=muted>No map was saved.</p>"]
+    if len(data["runs"]) > 1:
+        out += ["<section><h2>Timelines compared</h2>",
+                '<div class="siplot-bar"><label>Where <select id="tt-target"></select></label></div>',
+                '<div class="siplot-bar" id="tt-runs" role="group" aria-label="Timelines shown"></div>',
+                '<figure class="siplot" id="tt-compare"></figure>',
+                '<div class=scroll><table><caption class=muted id="tt-compared"></caption><thead><tr>'
+                "<th>Timeline</th><th class=num>Highest</th><th class=num>At</th>"
+                '<th class=num>At the end</th></tr></thead>'
+                '<tbody id="tt-compare-rows"></tbody></table></div></section>']
+    return out
+
+
+def write_thermal_transient_report(result, doc: Mapping[str, Any], path, *, project: str = "",
+                                   board_name: str = "", outline: Sequence[np.ndarray] = ()) -> Path:
+    """One offline HTML page of a board's thermal transient: ``result`` (a
+    :class:`coppernicus.thermal_transient.ThermalTransientResult`) and ``doc``, its document. The curves
+    of every timeline with their load states, the saved maps under a time slider, one target compared
+    across the timelines, the time-step error, the heat capacities, the assumptions and the warnings.
+    Verdicts are ``doc["verdicts"]`` alone (each: timeline, target, limit_c, max_c, error_c,
+    first_exceeded_s, status, source), with the limits of ``doc["not_judged"]`` (timeline, target, limit_c,
+    max_c, error_c, reason, source), which are never a pass; ``doc["warnings"]`` and
+    ``doc["assumptions"]`` default to the result's."""
+    e = _si_esc
+    data = _thermal_data(result, doc, outline)
+    verdicts = doc.get("verdicts") or []
+    not_judged = doc.get("not_judged") or []
+    words, cls = _thermal_verdict(verdicts, not_judged)
+    judged = [_thermal_verdict_row(v) for v in (*verdicts, *not_judged)]
+    errors = "".join(f"<p>{e(x)}</p>" for x in _thermal_error_lines(result))
+    head_rows = [k for k, t in enumerate(data["targets"]) if t["kind"] != "part"]
+    part_rows = [k for k, t in enumerate(data["targets"]) if t["kind"] == "part"]
+    top_rows = [k for i, k in enumerate(part_rows) if i < THERMAL_FIRST or data["targets"][k]["limited"]]
+    more = [k for k in part_rows if k not in top_rows]
+    c = result.capacity
+    without = len(result.parts_without_capacity())
+    capacity = [("Copper", c.copper_j_per_k), ("Laminate", c.laminate_j_per_k),
+                (f"Parts ({len(result.parts) - without} with a heat capacity, {without} without)",
+                 c.parts_j_per_k),
+                ("Total", c.total_j_per_k)]
+    entered = any(s.dissipation_w for s in result.states.values())    # the parts' own watts: a column more
+    states = [f"<tr><td>{e(s.name)}</td><td class=num>{s.heat_w:.4g}</td><td>"
+              f"{e(', '.join(f'{k} {w:.3g}' for k, w in s.heat_by_kind_w.items() if w))}</td>"
+              + (f"<td>{e(dissipation_text(s.dissipation_w) or 'none')}</td>" if entered else "")
+              + f"<td>{'yes' if s.converged else 'NO'}</td></tr>" for s in result.states.values()]
+    energy = [f"<tr><td>{e(n)}</td>" + "".join(f"<td class=num>{x:.4g}</td>" for x in (
+        r.energy.heat_j, *([result.dissipation_j(r)] if entered else []), r.energy.stored_j,
+        r.energy.to_ambient_j)) + "</tr>" for n, r in result.runs.items()]
+
+    def items(key: str) -> str:
+        found = doc.get(key)
+        return "".join(f"<li>{e(x)}</li>" for x in (getattr(result, key) if found is None else found))
+    warns, notes = items("warnings"), items("assumptions")
+    head = f"Coppernicus thermal transient: {project or board_name}"
+    where = " · ".join(x for x in (f"Project {project}" if project else "",
+                                   f"board {board_name}" if board_name else "") if x)
+    page = "\n".join([
+        *_page_top(head, where, "\n".join([NOISE_PAGE_CSS, _asset("si_plots.css"),
+                                           _asset("thermal_transient.css")])),
+        f'<p class="verdict {cls}">{e(words)}</p>',
+        _si_table("Limits", ("Timeline", "Where", "Limit (°C)", "Highest (°C)",
+                             "Estimated time-step error there (°C)", "First exceeded (s)",
+                             "Verdict", "Limit from"), judged,
+                  f"Pass: the highest temperature is within the limit, with {ERROR_MARGIN:g} times the "
+                  "estimated time-step error there added.")
+        if judged else "",
+        '<div class="tt-error"><b>Estimated time-step error of the results below</b>', errors,
+        "<p class=muted>An estimate of the accuracy, never a verdict: from the same run at half the time "
+        f"step. A limit passes only with {ERROR_MARGIN:g} times the error at its place added. It covers the "
+        "time step only, not the heat capacities, the convection or the grid.</p></div>",
+        f"<h3>Warnings</h3><ul>{warns}</ul>" if warns else "",
+        *_thermal_plots_html(result, data),
+        "<section><h2>Highest and final temperatures</h2>",
+        _si_table("Board, probes and the hottest parts", _THERMAL_COLUMNS,
+                  _thermal_result_rows(result, data, head_rows + top_rows),
+                  "The time-step error is the timeline's worst, anywhere on the board and at any time."),
+        f"<details><summary>{len(more)} more part(s)</summary>"
+        + _si_table("Other parts", _THERMAL_COLUMNS, _thermal_result_rows(result, data, more))
+        + "</details>" if more else "", "</section>",
+        "<section><h2>Heat</h2>",
+        _si_table("Heat capacity", ("Of", "Heat capacity (J/K)"),
+                  [f"<tr><td>{e(n)}</td><td class=num>{v:.4g}</td></tr>" for n, v in capacity]),
+        f"<p>Ambient {result.ambient_c:g} °C, start {result.start_c:g} °C, convection "
+        f"{result.h_w_m2k:.3g} W/(m²·K) per face (air at {result.airflow_m_s:g} m/s). Time scale of the "
+        "whole board (total heat capacity over total conductance to the ambient): "
+        f"{result.lumped_tau_s:.3g} s, not calibrated.</p>",
+        _si_table("Load states", (
+            "State", "Heat (W)", "From, W", *(["Part dissipation, entered"] if entered else []), "Converged"),
+                  states),
+        _si_table("Energy over each timeline",
+                  ("Timeline", "Heat in (J)", *(["Of which part dissipation (J)"] if entered else []),
+                   "Stored (J)", "To the ambient (J)"), energy),
+        "</section>",
+        f"<details open><summary>Assumptions</summary><ul>{notes}</ul></details>",
+        f"<p class=muted>{e(_thermal_storage_note(data))}</p>",
+        f"<p class=muted>Generated by Coppernicus {e(__version__)}. Board files were only read. This page "
+        "works offline: everything it shows is inside this file. Verdicts only against the temperature "
+        "limits the user set.</p>",
+        f'<script type="application/json" id="tt-data">{_si_json(data)}</script>',
+        f"<script>{_asset('si_plots.js')}</script>", f"<script>{_asset('thermal_transient.js')}</script>",
+        "</body></html>", ""])
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(page, encoding="utf-8")

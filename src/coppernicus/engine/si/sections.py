@@ -203,6 +203,11 @@ _VERTEX_TOL = 1e-9              # an edge with |ds| or |du| below this x its len
 #: The walk evaluates its cuts in batches (:func:`_evaluate_many`); False: one at a time
 #: (:func:`_evaluate`), the reference the batched walk is tested against (identical results).
 _BATCHED = True
+#: The most stretches between two candidate events the walk holds the cuts of at once, and the most lines
+#: :meth:`PathCutter.cuts` evaluates in one call (dense copper: tens of kB per cut): memory only, the cuts
+#: do not depend on them.
+_WALK_BLOCK = 1000
+_CUTS_BLOCK = 2000
 XY = Tuple[float, float]
 
 
@@ -232,7 +237,7 @@ def _f(x: float) -> float:
     return float(f"{x:.12g}")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CutCopper:
     """One copper rectangle of a cut: u across the line (mm, from its centre-line, positive to
     the left of the walk), z up (mm, the board stackup's). ``layer``: the copper layer's name, ""
@@ -1053,6 +1058,7 @@ _Frame = Union[_Straight, _Arc]
 # ---------------------------------------------------------------------- cuts along a frame
 
 _Ivs = Dict[tuple, Tuple[Tuple[float, float], ...]]
+_Shared = Dict[tuple, Dict[Tuple[float, float], CutCopper]]        # by (role, copper key), then interval
 
 
 def _evaluate(frame: _Frame, s: float, shapes: Sequence[_Shape], lo: float, hi: float,
@@ -1252,16 +1258,19 @@ class _Run:
     s0: float
     s1: float
     uniform: bool
-    ivs: _Ivs                               # the middle cut (the cut, when uniform)
+    e1: Optional[_Ivs]                      # its first stretch's first cut (None once ``cut`` is made)
     start_nets: Tuple[str, ...] = ()
-    ivs_start: Optional[_Ivs] = None        # the limits at the ends (None: uniform)
-    ivs_end: Optional[_Ivs] = None
+    cut: Optional[Cut] = None               # the middle cut (the cut, when uniform)
+    cut_start: Optional[Cut] = None         # the limits at the ends (uniform: ``cut``)
+    cut_end: Optional[Cut] = None
 
 
 def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float], s0: float, s1: float,
-                notes: List[str], cancelled: Cancel = None) -> List[_Run]:
-    """The stretches of (s0, s1) with one cut (module docstring "Events and sections");
-    ``cancelled()`` asked before each batch of cuts."""
+                notes: List[str], make_cut: Callable[[_Ivs], Cut], cancelled: Cancel = None) -> List[_Run]:
+    """The stretches of (s0, s1) with one cut (module docstring "Events and sections"), each with its cuts
+    (``make_cut`` of their intervals); ``cancelled()`` asked before each batch of cuts. Walked
+    :data:`_WALK_BLOCK` candidate stretches at a time: only two neighbours are ever compared, so a block's
+    intervals are dropped once its runs are found and the finished ones' cuts are made."""
     lo, hi = frame.lo, frame.hi
     cands = _candidates(frame, shapes, crits, s0, s1, lo, hi)
     tree = STRtree([shapely.box(*sh.bbox) for sh in shapes]) if len(shapes) > 4 else None
@@ -1293,69 +1302,94 @@ def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
         got = signed.get(s)
         return got if got is not None else _signature(ivs, crits)
 
-    fetch([w for a, b in zip(cands, cands[1:])
-           for w in ((a + (b - a) / 3, None), (a + 2 * (b - a) / 3, None))])
-    subs: List[_Sub] = []
-    i = 0
-    while i < len(cands) - 1:
-        a, b = cands[i], cands[i + 1]
-        t1, t2 = a + (b - a) / 3, a + 2 * (b - a) / 3
-        e1, e2 = ev(t1), ev(t2)
-        sig1, sig2 = sig(t1, e1), sig(t2, e2)
-        if sig1 != sig2 and b - a > 4 * EVENT_TOL_MM:
-            # a structure change no candidate caught: locate it by bisection (reported)
-            x0, x1 = t1, t2
-            while x1 - x0 > EVENT_TOL_MM / 4:
-                xm = 0.5 * (x0 + x1)
-                if _signature(ev(xm), crits) == sig1:
-                    x0 = xm
-                else:
-                    x1 = xm
-            cands.insert(i + 1, 0.5 * (x0 + x1))
-            notes.append(f"an event at {0.5 * (x0 + x1):.9f} mm along a piece was found by bisection")
-            continue
-        subs.append(_Sub(a, b, sig1, sig1 == sig2 and _close(e1, e2, EVENT_TOL_MM), e1, e2))
-        i += 1
-    joins = []                          # the cuts either side of a joint between two varying stretches
-    for prev, cur in zip(subs, subs[1:]):
-        if prev.sig == cur.sig and not prev.const and not cur.const:
-            c = cur.s0
-            delta = min(EVENT_TOL_MM, (c - prev.s0) / 4, (cur.s1 - c) / 4)
-            joins += [(c - delta, None), (c + delta, None)]
-    fetch(joins)
-    runs = [_Run(subs[0].s0, subs[0].s1, subs[0].const, subs[0].e1)]
-    for prev, cur in zip(subs, subs[1:]):
-        c = cur.s0
-        same = False
-        if prev.sig == cur.sig:
-            if prev.const and cur.const:
-                same = _close(prev.e1, cur.e1, EVENT_TOL_MM)
-            elif not prev.const and not cur.const:
+    def finish(done: Sequence[_Run]) -> None:
+        """The cuts of the runs of ``done``: a varying run's middle cut and its limits at both ends."""
+        ends = []
+        for r in done:
+            if not r.uniform:
+                step = min(EVENT_TOL_MM, (r.s1 - r.s0) / 4)
+                ends += [(0.5 * (r.s0 + r.s1), None), (r.s0, r.s0 + step), (r.s1, r.s1 - step)]
+        fetch(ends)
+        for r in done:
+            if r.uniform:
+                r.cut = r.cut_start = r.cut_end = make_cut(r.e1)
+            else:
+                step = min(EVENT_TOL_MM, (r.s1 - r.s0) / 4)
+                r.cut = make_cut(ev(0.5 * (r.s0 + r.s1)))
+                r.cut_start = make_cut(ev(r.s0, toward=r.s0 + step))
+                r.cut_end = make_cut(ev(r.s1, toward=r.s1 - step))
+            r.e1 = None
+
+    def stretches(at: List[float]) -> List[_Sub]:
+        """The stretches between the consecutive candidates ``at``, each with two cuts."""
+        fetch([w for a, b in zip(at, at[1:])
+               for w in ((a + (b - a) / 3, None), (a + 2 * (b - a) / 3, None))])
+        subs: List[_Sub] = []
+        i = 0
+        while i < len(at) - 1:
+            a, b = at[i], at[i + 1]
+            t1, t2 = a + (b - a) / 3, a + 2 * (b - a) / 3
+            e1, e2 = ev(t1), ev(t2)
+            sig1, sig2 = sig(t1, e1), sig(t2, e2)
+            if sig1 != sig2 and b - a > 4 * EVENT_TOL_MM:
+                # a structure change no candidate caught: locate it by bisection (reported)
+                x0, x1 = t1, t2
+                while x1 - x0 > EVENT_TOL_MM / 4:
+                    xm = 0.5 * (x0 + x1)
+                    if _signature(ev(xm), crits) == sig1:
+                        x0 = xm
+                    else:
+                        x1 = xm
+                at.insert(i + 1, 0.5 * (x0 + x1))
+                notes.append(f"an event at {0.5 * (x0 + x1):.9f} mm along a piece was found by bisection")
+                continue
+            subs.append(_Sub(a, b, sig1, sig1 == sig2 and _close(e1, e2, EVENT_TOL_MM), e1, e2))
+            i += 1
+        return subs
+
+    runs: List[_Run] = []
+    made = 0                                    # the runs whose cuts are made
+    before: Optional[_Sub] = None               # the last stretch of the block before
+    for k in range(0, len(cands) - 1, _WALK_BLOCK):
+        subs = stretches(cands[k:k + _WALK_BLOCK + 1])
+        if before is None:
+            runs.append(_Run(subs[0].s0, subs[0].s1, subs[0].const, subs[0].e1))
+        else:
+            subs.insert(0, before)
+        joins = []                          # the cuts either side of a joint between two varying stretches
+        for prev, cur in zip(subs, subs[1:]):
+            if prev.sig == cur.sig and not prev.const and not cur.const:
+                c = cur.s0
                 delta = min(EVENT_TOL_MM, (c - prev.s0) / 4, (cur.s1 - c) / 4)
-                left, right = ev(c - delta), ev(c + delta)
-                same = (sig(c - delta, left) == sig(c + delta, right)
-                        and _close(left, right, STEP_TOL_MM))
-        if same:
-            runs[-1].s1 = cur.s1
-            runs[-1].uniform = runs[-1].uniform and cur.const
-            continue
-        nets = _differing_nets(prev.e2, cur.e1, STEP_TOL_MM)
-        for sub in (prev, cur):
-            if not sub.const:
-                nets |= _differing_nets(sub.e1, sub.e2, EVENT_TOL_MM)
-        runs.append(_Run(cur.s0, cur.s1, cur.const, cur.e1, tuple(sorted(nets))))
-    ends = []                           # a varying run's middle cut and its limits at both ends
-    for r in runs:
-        if not r.uniform:
-            step = min(EVENT_TOL_MM, (r.s1 - r.s0) / 4)
-            ends += [(0.5 * (r.s0 + r.s1), None), (r.s0, r.s0 + step), (r.s1, r.s1 - step)]
-    fetch(ends)
-    for r in runs:
-        if not r.uniform:
-            r.ivs = ev(0.5 * (r.s0 + r.s1))
-            step = min(EVENT_TOL_MM, (r.s1 - r.s0) / 4)
-            r.ivs_start = ev(r.s0, toward=r.s0 + step)
-            r.ivs_end = ev(r.s1, toward=r.s1 - step)
+                joins += [(c - delta, None), (c + delta, None)]
+        fetch(joins)
+        for prev, cur in zip(subs, subs[1:]):
+            c = cur.s0
+            same = False
+            if prev.sig == cur.sig:
+                if prev.const and cur.const:
+                    same = _close(prev.e1, cur.e1, EVENT_TOL_MM)
+                elif not prev.const and not cur.const:
+                    delta = min(EVENT_TOL_MM, (c - prev.s0) / 4, (cur.s1 - c) / 4)
+                    left, right = ev(c - delta), ev(c + delta)
+                    same = (sig(c - delta, left) == sig(c + delta, right)
+                            and _close(left, right, STEP_TOL_MM))
+            if same:
+                runs[-1].s1 = cur.s1
+                runs[-1].uniform = runs[-1].uniform and cur.const
+                continue
+            nets = _differing_nets(prev.e2, cur.e1, STEP_TOL_MM)
+            for sub in (prev, cur):
+                if not sub.const:
+                    nets |= _differing_nets(sub.e1, sub.e2, EVENT_TOL_MM)
+            runs.append(_Run(cur.s0, cur.s1, cur.const, cur.e1, tuple(sorted(nets))))
+        before = subs[-1]
+        fetched.clear()
+        signed.clear()
+        finish(runs[made:-1])               # the last run may go on in the next block
+        made = len(runs) - 1
+        fetched.clear()
+    finish(runs[made:])
     return runs
 
 
@@ -1641,6 +1675,26 @@ def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     return _channel_sections(board, graph, path, reference_nets, stackup, window_mm, {}, cancelled)
 
 
+def _cut_copper(shared: _Shared, ivs: _Ivs, role: Callable[[str], str]) -> Tuple[CutCopper, ...]:
+    """A cut's copper: its intervals of at least :data:`MIN_CHORD_MM`, by copper. Equal copper of the cuts
+    of one ``shared`` is one object: the walks at several windows and the cuts taken again at their positions
+    repeat most of it (dense copper: millions of rectangles)."""
+    out: List[CutCopper] = []
+    for k, v in sorted(ivs.items()):
+        r = role(k[0])
+        known = shared.setdefault((r, k), {})
+        for iv in v:
+            u0, u1 = iv
+            if u1 - u0 >= MIN_CHORD_MM:
+                c = known.get(iv)
+                if c is None:
+                    c = CutCopper(r, k[0], k[1], u0, u1, k[2], k[3])
+                    if u0 != 0.0 and u1 != 0.0:         # 0.0 and -0.0 are one dict key, not the same bits
+                        known[iv] = c
+                out.append(c)
+    return tuple(out)
+
+
 def _corridor_key(pieces: Sequence[Tuple[Edge, float, float]]) -> tuple:
     """What the copper clipped to a path's corridor depends on: each piece (edge, lo, hi), in order."""
     return tuple((e.id, lo, hi) for e, lo, hi in pieces)
@@ -1662,9 +1716,12 @@ def _corridor_copper(snap: BoardSnapshot, net: str, pieces: Sequence[Tuple[Edge,
 
 def _channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: Path,
                       reference_nets: ReferenceNets, stackup: SiStackup, window_mm: Optional[float],
-                      coppers: Dict[tuple, "_Copper"], cancelled: Cancel = None) -> ChannelSections:
+                      coppers: Dict[tuple, "_Copper"], cancelled: Cancel = None,
+                      shared: Optional[_Shared] = None) -> ChannelSections:
     """:func:`channel_sections`, the copper clipped to the corridor taken from (and kept in)
-    ``coppers`` (:func:`_corridor_copper`; :class:`PathCutter` shares it with its cuts)."""
+    ``coppers`` (:func:`_corridor_copper`; :class:`PathCutter` shares it with its cuts), the cuts' copper
+    objects from (and in) ``shared`` (:func:`_cut_copper`)."""
+    shared = {} if shared is None else shared
     check_cancelled(cancelled)
     snap = board.snapshot if isinstance(board, Board) else board
     net = graph.net
@@ -1870,6 +1927,16 @@ def _channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path:
                               tuple(sorted(items)), a, b))
 
     # ---- line parts and their runs
+    slivers: Dict[int, int] = {}            # id(cut) -> its chords dropped (< MIN_CHORD_MM)
+
+    def make_cut(pw: _PieceWalk, ivs: _Ivs) -> Cut:
+        w2 = pw.edge.width_mm / 2.0
+        signal = CutCopper(ROLE_SIGNAL, net, pw.layer.name, -w2, w2, pw.layer.z_bottom_mm, pw.layer.z_top_mm)
+        cop = _cut_copper(shared, ivs, role)
+        cut = Cut(signal, cop, bands, (pw.lo, pw.hi), masks)
+        slivers[id(cut)] = sum(len(v) for v in ivs.values()) - len(cop)
+        return cut
+
     for pw in walks:
         cur = 0.0
         parts = []
@@ -1886,21 +1953,10 @@ def _channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path:
         others = copper.others_near(pw.frame.bbox())
         for s0, s1 in parts:
             check_cancelled(cancelled)
-            pw.runs.extend(_runs_along(pw.frame, others, crits, s0, s1, notes, cancelled))
+            pw.runs.extend(_runs_along(pw.frame, others, crits, s0, s1, notes,
+                                       lambda ivs, pw=pw: make_cut(pw, ivs), cancelled))
 
     # ---- sections
-    slivers: Dict[int, int] = {}            # id(cut) -> its chords dropped (< MIN_CHORD_MM)
-
-    def make_cut(pw: _PieceWalk, ivs: _Ivs) -> Cut:
-        w2 = pw.edge.width_mm / 2.0
-        signal = CutCopper(ROLE_SIGNAL, net, pw.layer.name, -w2, w2, pw.layer.z_bottom_mm, pw.layer.z_top_mm)
-        chords = [(k, u0, u1) for k, v in sorted(ivs.items()) for u0, u1 in v]
-        cop = [CutCopper(role(k[0]), k[0], k[1], u0, u1, k[2], k[3])
-               for k, u0, u1 in chords if u1 - u0 >= MIN_CHORD_MM]
-        cut = Cut(signal, tuple(cop), bands, (pw.lo, pw.hi), masks)
-        slivers[id(cut)] = len(chords) - len(cop)
-        return cut
-
     def region_at(p: float, at_end: bool) -> Optional[Region]:
         for r in regions:
             if abs((r.end_mm if at_end else r.start_mm) - p) <= EVENT_TOL_MM:
@@ -1928,12 +1984,10 @@ def _channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path:
             start = boundary(start_p, pw, run.s0, True, run)
             end_b = (Boundary(CUT, end_p, None, nxt.start_nets) if nxt is not None and abs(nxt.s0 - run.s1)
                      <= EVENT_TOL_MM else boundary(end_p, pw, run.s1, False, run))
-            mid = make_cut(pw, run.ivs)
-            ends = ((mid, mid) if run.uniform else
-                    (make_cut(pw, run.ivs_start), make_cut(pw, run.ivs_end)))
             pending.append(dict(pw=pw, run=run, start=start, end=end_b,
                                 pieces=[Piece(pw.edge.id, pw.edge.kind, pw.edge.item, run.s0, run.s1)],
-                                cut=mid, cut_start=ends[0], cut_end=ends[1], uniform=run.uniform,
+                                cut=run.cut, cut_start=run.cut_start, cut_end=run.cut_end,
+                                uniform=run.uniform,
                                 a=start_p, b=end_p))
     merged: List[dict] = []
     for sec in pending:
@@ -2228,8 +2282,8 @@ class PathCutter:
     to a corridor, between the walks and the cuts at the windows that give the same corridor; the
     walk of two windows that give every piece the same window (a window equal to every piece's
     default and the default), the results differing only in their window assumption; every cut
-    asked (by position, window and toward), :meth:`cuts` evaluating those not yet kept in one batch
-    per piece and window.
+    asked (by position, window and toward), :meth:`cuts` evaluating those not yet kept in batches
+    per piece and window. Equal copper of all these cuts is one object (:func:`_cut_copper`).
 
     ``cancelled()`` (optional) is asked by every walk (:func:`channel_sections`) and before each
     batch of :meth:`cuts`; True raises :class:`~coppernicus.engine.solve.Cancelled`."""
@@ -2241,8 +2295,9 @@ class PathCutter:
         self._reference_input, self._stackup = reference_nets, stackup
         self.cancelled = cancelled
         self._coppers: Dict[tuple, _Copper] = {}         # by corridor (_corridor_key), walks' and cuts'
+        self._shared: _Shared = {}                       # the cuts' copper objects (_cut_copper)
         self._default = _channel_sections(board, graph, path, reference_nets, stackup, None,
-                                          self._coppers, cancelled)                         # validates
+                                          self._coppers, cancelled, self._shared)           # validates
         self._sections: Dict[Optional[float], ChannelSections] = {None: self._default}
         self.net = graph.net
         self.reference_nets = dict(self._default.reference_nets)
@@ -2285,7 +2340,7 @@ class PathCutter:
             if walk is None:
                 walk = self._walks[key] = _channel_sections(self._board, self._graph, self._path,
                                                             self._reference_input, self._stackup, window_mm,
-                                                            self._coppers, self.cancelled)
+                                                            self._coppers, self.cancelled, self._shared)
                 self._sections[window_mm] = walk
             else:       # the same walk; only the window assumption says how the window was set
                 assumptions = list(walk.assumptions)
@@ -2395,10 +2450,12 @@ class PathCutter:
         for (k, window_mm), items in todo.items():
             check_cancelled(self.cancelled)
             frame, lo, hi, shapes, tree = self._piece(k, window_mm)
-            found = _evaluate_many(frame, [s for _, s, _ in items], [t for _, _, t in items], shapes, lo, hi,
-                                   tree)
-            for (req, _, _), ivs in zip(items, found):
-                self._cuts[req] = self._cut_of(k, window_mm, ivs)
+            for i in range(0, len(items), _CUTS_BLOCK):
+                block = items[i:i + _CUTS_BLOCK]
+                found = _evaluate_many(frame, [s for _, s, _ in block], [t for _, _, t in block], shapes, lo,
+                                       hi, tree)
+                for (req, _, _), ivs in zip(block, found):
+                    self._cuts[req] = self._cut_of(k, window_mm, ivs)
 
     def _request(self, path_mm: float, toward_mm: Optional[float]) -> Tuple[int, float, Optional[float]]:
         """The piece, the position along it and the probe's (one step toward ``toward_mm``, as
@@ -2416,9 +2473,7 @@ class PathCutter:
         layer = self._layers[e.layer_id]
         w2 = e.width_mm / 2.0
         signal = CutCopper(ROLE_SIGNAL, self.net, layer.name, -w2, w2, layer.z_bottom_mm, layer.z_top_mm)
-        cop = [CutCopper(self._role(key[0]), key[0], key[1], u0, u1, key[2], key[3])
-               for key, v in sorted(ivs.items()) for u0, u1 in v if u1 - u0 >= MIN_CHORD_MM]
-        return Cut(signal, tuple(cop), self._bands, (lo, hi), self._masks)
+        return Cut(signal, _cut_copper(self._shared, ivs, self._role), self._bands, (lo, hi), self._masks)
 
     def _role(self, net: str) -> str:
         if net == "":

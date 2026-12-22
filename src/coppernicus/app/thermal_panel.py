@@ -40,9 +40,16 @@ from coppernicus.app import theme
 from coppernicus.app.panels import DecimalSpinBox, FieldComboBox, WheelWhenFocused
 from coppernicus.app.units import Unit, UnitEdit
 from coppernicus.engine.ac import total_memory_bytes
-from coppernicus.engine.thermal import thermal_cost_text, thermal_ram_estimate, thermal_size
+from coppernicus.engine.thermal import dissipation_note, thermal_cost_text, thermal_ram_estimate, thermal_size
 from coppernicus.project import ThermalOptions
-from coppernicus.temperature import THERMAL_LIMITS, thermal_summary, thermal_verdict
+from coppernicus.temperature import (
+    PART_DISSIPATION,
+    THERMAL_LIMITS,
+    dissipation_text,
+    peak_note,
+    thermal_summary,
+    thermal_verdict,
+)
 
 LAYER_HEADERS = ["Layer", "Hottest copper (°C)", "Rise (°C)", "x (mm)", "y (mm)", "Group", "Nearest pad",
                  "Distance (mm)", "Verdict"]
@@ -81,9 +88,13 @@ def history_text(doc: Mapping[str, Any]) -> str:
 
 
 def heat_text(doc: Mapping[str, Any]) -> str:
-    """"Heat 0.591 W: copper 0.414 W, vias 0.177 W", largest first."""
+    """"Heat 0.591 W: copper 0.414 W, vias 0.177 W", largest first; then the parts' own entered
+    watts, part by part, when the project has any."""
     kinds = sorted((doc.get("heat_by_kind_w") or {}).items(), key=lambda kv: -(kv[1] or 0.0))
-    return f"Heat {_num(doc['heat_w'], '.3g')} W: " + ", ".join(f"{k} {_num(w, '.3g')} W" for k, w in kinds)
+    text = f"Heat {_num(doc['heat_w'], '.3g')} W: " + ", ".join(f"{k} {_num(w, '.3g')} W" for k, w in kinds)
+    own = doc.get("dissipation_w")
+    return text + (f". {PART_DISSIPATION.capitalize()} entered in the project file: {dissipation_text(own)}"
+                   if own else "")
 
 
 def _pad(pad: Optional[Mapping[str, Any]]) -> str:
@@ -93,10 +104,11 @@ def _pad(pad: Optional[Mapping[str, Any]]) -> str:
 
 
 def peak_text(doc: Mapping[str, Any]) -> str:
-    """The hottest grid cell, any layer: shown, never judged."""
+    """The hottest grid cell, any layer: shown, never judged; with watts entered for a part it can stop
+    a pass (:func:`~coppernicus.temperature.peak_note`)."""
     return (f"Grid peak {_num(doc['peak_c'], '.2f')} °C (rise {_num(doc['peak_rise_c'], '.2f')} °C) on "
             f"{doc['peak_layer']} at ({doc['peak_x_mm']:.2f}, {doc['peak_y_mm']:.2f}) mm, "
-            f"{_pad(doc.get('peak_nearest_pad'))}: shown, not judged")
+            f"{_pad(doc.get('peak_nearest_pad'))}: {peak_note(doc)}")
 
 
 def layer_rows(doc: Mapping[str, Any], stuck: Iterable[str] = ()) -> List[Tuple[str, ...]]:
@@ -176,10 +188,11 @@ def record_solve(tree) -> None:
 
 # ---------------------------------------------------------------------- the form (pure)
 
-# output_part_heat_pct is set in the project file only: the form edits the project's own
-# options object, so it is kept as it is.
+# output_part_heat_pct and dissipation_w are set in the project file only: the form edits the
+# project's own options object, so they are kept as they are.
+FILE_ONLY = ("output_part_heat_pct", "dissipation_w")
 CELSIUS = Unit("°C")        # the limits: "85 °C", "85"
-FORM_KEYS = tuple(f.name for f in dataclasses.fields(ThermalOptions) if f.name != "output_part_heat_pct")
+FORM_KEYS = tuple(f.name for f in dataclasses.fields(ThermalOptions) if f.name not in FILE_ONLY)
 
 
 def form_values(options: ThermalOptions) -> Dict[str, Any]:
@@ -422,7 +435,8 @@ class ThermalPanel(QWidget):
             self.estimate.setText(text)
             return text, False
         ram = thermal_ram_estimate(size.unknowns, size.layers, total_memory_bytes())
-        text = estimate_text(thermal_cost_text(size, last_solve()), ram)
+        text = (estimate_text(thermal_cost_text(size, last_solve()), ram)
+                + dissipation_note(options.dissipation_w))
         self.estimate.setText(text)
         return text, ram.risk
 

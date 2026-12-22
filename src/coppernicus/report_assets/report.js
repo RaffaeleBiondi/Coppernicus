@@ -457,11 +457,18 @@ if (M.tree) {                 // solve --tree --html: the tree's own tables, onc
     const c = (x) => (ok(x) ? sig(x, 4) : "–");
     $("thermal").hidden = false;
     $("thermal-verdict").append(badge(H.verdict), " ", H.verdict_note || "");
+    // As temperature.py's pad_heat: the settings that heat pads of nets that are not solved.
+    const padHeat = [Object.values(H.dissipation_w || {}).some((w) => w > 0) ? "dissipation_w" : "",
+      H.regulator_heat === "part_pads" && (H.heat_by_kind_w || {})["VRM conversion"] > 0 ? "regulator_heat: part_pads" : ""]
+      .filter(Boolean).join(" and ");
     const settled = H.settled === true ? "settled" : H.settled === false ? "not settled" : "one iteration: settling not checked";
     $("thermal-peak").textContent = `Grid peak ${c(H.peak_c)} °C (rise ${c(H.peak_rise_c)} °C) on ${H.peak_layer} at ` +
-      `${xy(H.peak_x_mm, H.peak_y_mm)}, nearest pad ${pad(H.peak_nearest_pad)}: shown, never judged. Ambient ` +
+      `${xy(H.peak_x_mm, H.peak_y_mm)}, nearest pad ${pad(H.peak_nearest_pad)}: ` +
+      `${padHeat ? `shown; over a limit it stops a pass (${padHeat})` : "shown, never judged"}. Ambient ` +
       `${c(H.ambient_c)} °C, airflow ${c(H.airflow_m_s)} m/s, ${H.iterations} iteration${H.iterations === 1 ? "" : "s"} (${settled}); ` +
-      `heat ${c(H.heat_w)} W; grid ${H.grid_nx} × ${H.grid_ny} cells of ${c(H.grid_mm)} mm.`;
+      `heat ${c(H.heat_w)} W; grid ${H.grid_nx} × ${H.grid_ny} cells of ${c(H.grid_mm)} mm.` +
+      (H.dissipation_w ? ` Part dissipation entered (in the heat): ${Object.entries(H.dissipation_w).sort((a, b) => b[1] - a[1])
+        .map(([ref, w]) => `${ref} ${c(w)} W`).join(", ")}.` : "");
     table("thermal-layers", [["Layer", ""], ["Hottest copper (°C)", "num"], ["Rise (°C)", "num"], ["Where", ""], ["Nearest pad", ""],
       ["Group", ""], ["Verdict", ""]],
       (H.layers || []).map((r) => [[r.layer, ""], [c(r.t_max_c), "num"], [c(r.rise_c), "num"], [xy(r.x_mm, r.y_mm), ""],

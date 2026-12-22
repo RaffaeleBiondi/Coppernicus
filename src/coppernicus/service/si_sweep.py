@@ -313,7 +313,9 @@ _RUNS: Dict[str, Callable[[Project, SiChannel], List[SweepRun]]] = {
     STACKUP: _variant_runs}
 
 
-def _defined(project: Project, ch: SiChannel) -> List[str]:
+def defined_kinds(project: Project, ch: SiChannel) -> List[str]:
+    """The sweep kinds the project defines for ``ch``, in :data:`ALL_KINDS`'s order (what ``sweep=True``
+    runs)."""
     s = ch.sweep
     have = {CORNERS: s.corners is not None or S.uses_ibis(ch), SERIES_R: bool(s.series_r_ohm),
             BUFFERS: bool(s.buffers), C_LOAD: bool(s.c_load_f), STACKUP: bool(project.si.stackup_variants)}
@@ -353,7 +355,7 @@ def _kinds(sweep, project: Project, ch: SiChannel, name: str) -> List[str]:
     else:
         raise ServiceError(E.INVALID_INPUT, f"sweep is true or the kinds to run ({', '.join(ALL_KINDS)}), "
                            f"not {sweep!r}", how)
-    defined = _defined(project, ch)
+    defined = defined_kinds(project, ch)
     if wanted is None:
         if not defined:
             raise ServiceError(E.INVALID_INPUT, f"{name}: channel {ch.name} defines no sweep", how)
@@ -415,6 +417,8 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
     rows: List[Dict[str, Any]] = []
     variants: Dict[int, Any] = {}
     walks: Dict[int, Dict[int, Any]] = {}
+    budget = S.memory_budget()                                  # one reading for all the runs
+    loss_seen: set = set()                      # the loss estimates' layer situations: shared by the runs
     for k, run in enumerate(runs):
         if run.skip:
             continue
@@ -433,7 +437,7 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
             b, st, se = prepared.board, prepared.stackup, prepared.settings
         try:
             est = S.extraction_estimate(b, p, st, se, window_mm, cache, workers, cancelled=cancelled,
-                                        cutters=walks.setdefault(k, {}))
+                                        cutters=walks.setdefault(k, {}), loss_seen=loss_seen, budget=budget)
         except Cancelled:
             raise ServiceError(E.CANCELLED, f"SI sweep of {plan.name} cancelled") from None
         except (EngineError, ValueError, RuntimeError) as e:
@@ -443,10 +447,16 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
             rows.append(dict(row, error=E.SOLVE_FAILED))
             continue
         rows.append(dict(row, **{key: est[key] for key in ("distinct_cuts", "cached_cuts", "cuts_to_solve",
-                                                             "relevance_to_solve_count", "time_s")}))
+                                                             "relevance_to_solve_count", "loss_solves_count",
+                                                             "loss_quick_solves_count",
+                                                             "time_s", "workers",
+                                                             "workers_why", "workers_warning",
+                                                             "worker_memory_bytes", "memory_budget_bytes",
+                                                             "memory_budget_limited_by")}))
     own = [r for r in rows if "cuts_to_solve" in r]
     todo = sum(r["cuts_to_solve"] for r in own)
     rel = sum(r["relevance_to_solve_count"] for r in own)
+    skins, quick = (sum(r[k] for r in own) for k in ("loss_solves_count", "loss_quick_solves_count"))
     seconds = math.fsum(r["time_s"] for r in own)
     each = ", ".join(f"{r['run']} {r['cuts_to_solve']}" for r in own)
     reuse = len([r for r in rows if r.get("extraction_from")])
@@ -454,10 +464,16 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
             f"extractions before any run: at most {todo} cut(s) to solve ({each}; cuts shared by runs are "
             f"counted in each; window growth and subdivision can add cuts)"
             + (f" and {rel} relevance-distance cut(s) (section merging)" if rel else "")
-            + f", about {seconds:.0f} s in one process"
+            + (f" and {skins} skin factor(s) for the loss estimates, {quick} more on the 4h mesh"
+               if skins or quick else "")
+            + f", about {seconds:.0f} s in one process; {budget.text}"
+            + "".join(f"; {w} worker(s) used: {why}" + (f"; warning: {warn}" if warn else "")
+                      for w, why, warn in dict.fromkeys((r["workers"], r["workers_why"], r["workers_warning"])
+                                                        for r in own))
             + (f"; {reuse} run(s) reuse the nominal's extraction (a buffer with another edge "
                "through the cache)" if reuse else ""))
-    total = {"cuts_to_solve": todo, "relevance_to_solve_count": rel, "time_s": seconds}
+    total = {"cuts_to_solve": todo, "relevance_to_solve_count": rel, "loss_solves_count": skins,
+             "loss_quick_solves_count": quick, "time_s": seconds}
     return ({"runs": rows, "total": total, "text": text}, variants, walks)
 
 

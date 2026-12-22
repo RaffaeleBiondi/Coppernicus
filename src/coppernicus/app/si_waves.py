@@ -322,12 +322,12 @@ def comparison_columns() -> List[str]:
 def defined_kinds(project, channel: str) -> List[str]:
     """The sweep kinds the project defines for ``channel`` (the service's own rule), none when it has no
     such channel."""
-    from coppernicus.service.si_sweep import _defined
+    from coppernicus.service import si_sweep
     ch = next((c for c in project.si.channels if c.name == channel), None)
     if ch is None:
         return []
     try:
-        return list(_defined(project, ch))
+        return si_sweep.defined_kinds(project, ch)
     except Exception:                                     # noqa: BLE001 - a half-edited channel: none
         return []
 

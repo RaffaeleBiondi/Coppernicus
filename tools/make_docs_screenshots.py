@@ -7,6 +7,8 @@ The real capture, which replaces the images in docs/images (about two minutes):
                                                                   # captured in a browser by hand
 
 One set at a time: ``--set guide`` (the default), ``features``, ``analyses``, ``cli``.
+Some images of the analyses only: ``--set analyses --only si-1-channel,si-2-waveforms`` runs
+just the scenarios that make them.
 ``--out DIR`` writes somewhere else, e.g. to review. ``--offscreen --out DIR`` runs every
 scenario without a window and checks that it reaches its state (tabs shown, solves finished,
 rows present); the board view is blank there, so such images never go into docs/images.
@@ -27,12 +29,12 @@ The sets, and the docs that show their images:
   ``tolerance-1-window.png`` (the Tolerance tab's Solve on tolerance-tight, U2's stack-up shown;
   docs/tolerance.md), ``si-1-channel.png`` (Extract lines on si-relaxed at Quick: the Channel
   page with its Z0 profile, sections, a cut and the small board map) and ``si-2-waveforms.png``
-  (Solve SI on the same project: the Waveforms page; docs/signal-integrity.md; the docs show
-  neither until the real capture is made)
+  (Solve SI on the same project: the Waveforms page; both docs/signal-integrity.md),
   and ``results-attention.png`` (the Results panel: the thermal demo's +3V3 solved alone,
   amber ATTENTION rows; docs/technical.md#current-density-default and the README's step 6).
 - ``cli``: the command line's own PNGs, written by ``coppernicus`` into a temporary folder:
-  ``thermal-map.png`` (docs/thermal.md), ``ac-impedance.png`` (docs/ac-impedance.md) and
+  ``thermal-map.png`` and ``thermal-transient.png`` (docs/thermal.md), ``ac-impedance.png``
+  (docs/ac-impedance.md) and
   ``noise-waveforms.png`` (docs/noise.md). No window.
 - ``reports``: no PNG. The HTML pages behind ``report-*.png`` (demo, power tree, thermal,
   impedance, noise, tolerance; docs/html-report.md and the pages listed) go into
@@ -80,11 +82,15 @@ DEMO_BOARD = ROOT / "examples" / "demo" / "demo.kipi.json.gz"
 CHAIN = ROOT / "examples" / "power_chain" / "power_chain.coppernicus.yml"
 FIELDS = ROOT / "examples" / "fields" / "fields.coppernicus.yml"
 DEMO_THERMAL = ROOT / "examples" / "demo" / "demo-thermal.coppernicus.yml"
+TRANSIENT = ROOT / "examples" / "transient" / "transient.coppernicus.yml"
 PDN = ROOT / "examples" / "pdn" / "pdn.coppernicus.yml"
 NOISE_TIGHT = ROOT / "examples" / "noise" / "noise-tight.coppernicus.yml"
 TOLERANCE_TIGHT = ROOT / "examples" / "tolerance" / "tolerance-tight.coppernicus.yml"
 SI_RELAXED = ROOT / "examples" / "si" / "si-relaxed.coppernicus.yml"
 NET = "+3V3"
+# The images of --set analyses, the names --only takes.
+ANALYSES = ("thermal-1-window", "ac-1-window", "noise-1-window", "tolerance-1-window",
+            "results-attention", "si-1-channel", "si-2-waveforms")
 EXAMPLES = ROOT / "examples"
 INPUTS = (DEMO, DEMO_BOARD, CHAIN, FIELDS, DEMO_THERMAL, PDN, NOISE_TIGHT, TOLERANCE_TIGHT, SI_RELAXED)
 # Copies the run makes itself, from an example checked first (the power chain with the limits
@@ -150,6 +156,9 @@ def main(argv=None) -> int:
                          "and Tolerance tabs and the Results panel; cli: the command line's PNGs "
                          "(no window); all: those four sets; reports: the HTML pages to capture "
                          "report-*.png from in a browser (no window, no PNG)")
+    ap.add_argument("--only", metavar="NAMES",
+                    help="--set analyses: make only these images (comma-separated, without .png): "
+                         + ", ".join(ANALYSES))
     ap.add_argument("--html-dir", help="--set reports: folder for the pages (default: a new temporary "
                                        "folder, kept and printed)")
     ap.add_argument("--offscreen", action="store_true",
@@ -158,6 +167,12 @@ def main(argv=None) -> int:
     ap.add_argument("--width", type=int, default=1600, help="largest image width, px")
     ap.add_argument("--timeout", type=float, default=900.0, help="hard limit for the whole run, s")
     args = ap.parse_args(argv)
+    only = tuple(n.strip() for n in (args.only or "").split(",") if n.strip())
+    if args.only is not None:
+        if args.set != "analyses":
+            ap.error("--only goes with --set analyses")
+        if not only or set(only) - set(ANALYSES):
+            ap.error(f"--only takes names among {', '.join(ANALYSES)}: got {args.only!r}")
     try:
         for path in INPUTS:
             example_only(path)
@@ -246,6 +261,8 @@ def main(argv=None) -> int:
             app.processEvents()
 
     def save(widget, name: str, prefix: str = "guide-"):
+        if only and f"{prefix}{name}" not in only:    # its scenario also makes an image asked for
+            return
         step(f"{prefix}{name}.png")
         settle()
         owner = widget.window()
@@ -488,157 +505,174 @@ def main(argv=None) -> int:
 
         # Temperature: the thermal demo's power tree solved electro-thermally (Ctrl+T), the board
         # temperature of F.Cu with a double-click's readout on its hottest cell.
-        window = opened(DEMO_THERMAL, NET)
-        results_height(window, 330)
-        tree = gc.solve_tree_and_wait(window, args.timeout)
-        need(tree is not None and tree.thermal is not None, "the thermal demo's power tree did not solve")
-        panel = tab(window, "Temperature")
-        need(panel.shown_layer_rows() and panel.shown_load_rows(), "the Temperature tab shows no rows")
-        window.layer_box.setCurrentIndex(window.layer_box.findText("F.Cu"))
-        window.field_box.setCurrentIndex(window.field_box.findData("temperature"))
-        settle()
-        need(window.field_box.currentData() == "temperature" and window.layer_box.currentText() == "F.Cu",
-             "the board temperature of F.Cu is not shown (the app fell back to the drop)")
-        window.view.reset_view()
-        hx, hy, _ = tree.thermal.map("F.Cu").hottest()
-        window.view.probe_at(hx, hy)
-        save(window, "thermal-1-window", "")
-        closed(window)
+        def thermal():
+            window = opened(DEMO_THERMAL, NET)
+            results_height(window, 330)
+            tree = gc.solve_tree_and_wait(window, args.timeout)
+            need(tree is not None and tree.thermal is not None, "the thermal demo's power tree did not solve")
+            panel = tab(window, "Temperature")
+            need(panel.shown_layer_rows() and panel.shown_load_rows(), "the Temperature tab shows no rows")
+            window.layer_box.setCurrentIndex(window.layer_box.findText("F.Cu"))
+            window.field_box.setCurrentIndex(window.field_box.findData("temperature"))
+            settle()
+            need(window.field_box.currentData() == "temperature" and window.layer_box.currentText() == "F.Cu",
+                 "the board temperature of F.Cu is not shown (the app fell back to the drop)")
+            window.view.reset_view()
+            hx, hy, _ = tree.thermal.map("F.Cu").hottest()
+            window.view.probe_at(hx, hy)
+            save(window, "thermal-1-window", "")
+            closed(window)
 
         # Impedance: Solve impedance on the pdn example (its +3V3 has no DC load, so the view
         # shows the copper): |Z|(f) at probe U1 against its target, and the probe's row.
-        window = opened(PDN, NET)
-        panel = tab(window, "Impedance")
-        results_height(window, 470)
-        res, _ = gc.solve_ac_and_wait(window, args.timeout)
-        need(res is not None and panel.figure.axes and panel.figure.axes[0].get_lines()
-             and panel.table.rowCount() > 0, f"the impedance did not solve: {panel.status.text()}")
-        save(window, "ac-1-window", "")
-        closed(window)
+        def impedance():
+            window = opened(PDN, NET)
+            panel = tab(window, "Impedance")
+            results_height(window, 470)
+            res, _ = gc.solve_ac_and_wait(window, args.timeout)
+            need(res is not None and panel.figure.axes and panel.figure.axes[0].get_lines()
+                 and panel.table.rowCount() > 0, f"the impedance did not solve: {panel.status.text()}")
+            save(window, "ac-1-window", "")
+            closed(window)
 
         # Ripple & noise: noise-tight's VOUT solved (the drop map behind), then Solve noise: the
         # waveforms, the ripple table and the victims, SIG_LOOP over its margin.
-        window = opened(NOISE_TIGHT, "VOUT")
-        need(solved(window), "noise-tight's VOUT did not solve")
-        panel = tab(window, "Ripple & noise")
-        results_height(window, 470)
-        res, _, _ = gc.solve_noise_and_wait(window, args.timeout)
-        need(res is not None and panel.ripple_table.rowCount() > 0 and panel.victim_table.rowCount() > 0
-             and panel.wave_figure.axes and all(ax.get_lines() for ax in panel.wave_figure.axes),
-             f"the noise did not solve: {panel.status.text()}")
-        plots = [panel.plot_tabs.tabText(i) for i in range(panel.plot_tabs.count())]
-        need("Waveforms" in plots, f"no Waveforms plot: {plots}")
-        panel.plot_tabs.setCurrentIndex(plots.index("Waveforms"))
-        save(window, "noise-1-window", "")
-        closed(window)
+        def noise():
+            window = opened(NOISE_TIGHT, "VOUT")
+            need(solved(window), "noise-tight's VOUT did not solve")
+            panel = tab(window, "Ripple & noise")
+            results_height(window, 470)
+            res, _, _ = gc.solve_noise_and_wait(window, args.timeout)
+            need(res is not None and panel.ripple_table.rowCount() > 0 and panel.victim_table.rowCount() > 0
+                 and panel.wave_figure.axes and all(ax.get_lines() for ax in panel.wave_figure.axes),
+                 f"the noise did not solve: {panel.status.text()}")
+            plots = [panel.plot_tabs.tabText(i) for i in range(panel.plot_tabs.count())]
+            need("Waveforms" in plots, f"no Waveforms plot: {plots}")
+            panel.plot_tabs.setCurrentIndex(plots.index("Waveforms"))
+            save(window, "noise-1-window", "")
+            closed(window)
 
         # Tolerance: tolerance-tight, the tab's Solve pressed until nothing is missing (the power
         # tree, the noise of U1, the impedance with KiPI's transient, each in its own tab), then
         # U2's stack-up and its verdict.
-        window = opened(TOLERANCE_TIGHT, "VOUT")
-        panel = tab(window, "Tolerance")
-        results_height(window, 470)
-        for _ in range(6):
-            if not panel.solve_button.isEnabled():
-                break
-            step = panel.solve_button.text()
-            panel.solve_next()
-            if window.tree_worker is not None:
-                window.tree_worker.wait(int(args.timeout * 1000))
-            for busy in (window.noise_panel, window.ac_panel):
-                gc.wait_idle(busy, args.timeout)
-            settle()
+        def tolerance():
+            window = opened(TOLERANCE_TIGHT, "VOUT")
             panel = tab(window, "Tolerance")
+            results_height(window, 470)
+            for _ in range(6):
+                if not panel.solve_button.isEnabled():
+                    break
+                step = panel.solve_button.text()
+                panel.solve_next()
+                if window.tree_worker is not None:
+                    window.tree_worker.wait(int(args.timeout * 1000))
+                for busy in (window.noise_panel, window.ac_panel):
+                    gc.wait_idle(busy, args.timeout)
+                settle()
+                panel = tab(window, "Tolerance")
+                settle()
+                need(not panel.solve_button.isEnabled() or panel.solve_button.text() != step,
+                     f"the Tolerance tab's {step!r} solved nothing: {panel.status.text()}")
+            res = panel.result
+            need(res is not None and res.verdict in ("pass", "fail") and panel.table.rowCount() > 0
+                 and not panel.solve_button.isEnabled(), f"the stack-up is not judged: {panel.header.text()}")
+            loads = [panel.table.item(r, 0).text() for r in range(panel.table.rowCount())]
+            need("U2" in loads, f"no U2 row in the stack-up: {loads}")
+            # A click on U2's row: its stack-up chart, parts and cards under the rows. (A double-click,
+            # go_to_row, shows U2 on the board in Rail · Problems: not this page.)
+            panel.table.setCurrentCell(loads.index("U2"), 0)
             settle()
-            need(not panel.solve_button.isEnabled() or panel.solve_button.text() != step,
-                 f"the Tolerance tab's {step!r} solved nothing: {panel.status.text()}")
-        res = panel.result
-        need(res is not None and res.verdict in ("pass", "fail") and panel.table.rowCount() > 0
-             and not panel.solve_button.isEnabled(), f"the stack-up is not judged: {panel.header.text()}")
-        loads = [panel.table.item(r, 0).text() for r in range(panel.table.rowCount())]
-        need("U2" in loads, f"no U2 row in the stack-up: {loads}")
-        # A click on U2's row: its stack-up chart, parts and cards under the rows. (A double-click,
-        # go_to_row, shows U2 on the board in Rail · Problems: not this page.)
-        panel.table.setCurrentCell(loads.index("U2"), 0)
-        settle()
-        title = panel.stack_figure.axes[0].get_title(loc="left") if panel.stack_figure.axes else ""
-        need(title.startswith("U2 on VOUT") and panel.parts.rowCount() > 0 and panel.verdict.shown_cards()
-             and window.results_tabs.currentWidget() is panel,
-             f"U2's stack-up is not shown: {title!r}, {panel.parts.rowCount()} part row(s)")
-        from coppernicus.app.tolerance_panel import RESULT_HEADERS
-        head, verdict = panel.table.horizontalHeader(), RESULT_HEADERS.index("Verdict")
-        left = head.sectionViewportPosition(verdict)
-        need(0 <= left and left + head.sectionSize(verdict) <= panel.table.viewport().width(),
-             "the stack-up's Verdict column is not in view")
-        save(window, "tolerance-1-window", "")
-        closed(window)
+            title = panel.stack_figure.axes[0].get_title(loc="left") if panel.stack_figure.axes else ""
+            need(title.startswith("U2 on VOUT") and panel.parts.rowCount() > 0 and panel.verdict.shown_cards()
+                 and window.results_tabs.currentWidget() is panel,
+                 f"U2's stack-up is not shown: {title!r}, {panel.parts.rowCount()} part row(s)")
+            from coppernicus.app.tolerance_panel import RESULT_HEADERS
+            head, verdict = panel.table.horizontalHeader(), RESULT_HEADERS.index("Verdict")
+            left = head.sectionViewportPosition(verdict)
+            need(0 <= left and left + head.sectionSize(verdict) <= panel.table.viewport().width(),
+                 "the stack-up's Verdict column is not in view")
+            save(window, "tolerance-1-window", "")
+            closed(window)
 
         # The Results panel: the thermal demo's +3V3 solved alone (F5), 15.2 A through the demo
         # board: crowding above the current-density default, amber ATTENTION rows.
-        window = opened(DEMO_THERMAL, NET)
-        need(solved(window), "the thermal demo's +3V3 did not solve")
-        tab(window, "Problems")
-        dock = results_height(window, 420)
-        rows = window.problems.tree
-        attention = [rows.topLevelItem(i) for i in range(rows.topLevelItemCount())
-                     if rows.topLevelItem(i).text(0) == "ATTENTION"]
-        need(attention, "no ATTENTION row in the Problems tab")
-        rows.scrollToItem(attention[0])
-        settle()
-        need(rows.viewport().rect().contains(rows.visualItemRect(attention[0])),
-             "the first ATTENTION row is not in view")
-        save(dock, "results-attention", "")
-        closed(window)
+        def attention():
+            window = opened(DEMO_THERMAL, NET)
+            need(solved(window), "the thermal demo's +3V3 did not solve")
+            tab(window, "Problems")
+            dock = results_height(window, 420)
+            rows = window.problems.tree
+            attention = [rows.topLevelItem(i) for i in range(rows.topLevelItemCount())
+                         if rows.topLevelItem(i).text(0) == "ATTENTION"]
+            need(attention, "no ATTENTION row in the Problems tab")
+            rows.scrollToItem(attention[0])
+            settle()
+            need(rows.viewport().rect().contains(rows.visualItemRect(attention[0])),
+                 "the first ATTENTION row is not in view")
+            save(dock, "results-attention", "")
+            closed(window)
 
         # Signal integrity: si-relaxed at Quick (the cache and the IBIS library in a temporary
         # folder). Extract lines: the Channel page, its sections, a row's cut and the small board map;
         # Solve SI: the Waveforms page with its panels, measurements and verdicts.
-        folder = Path(tempfile.mkdtemp(prefix="coppernicus-shots-si-"))
-        saved = {k: os.environ.get(k) for k in ("COPPERNICUS_CACHE_DIR", "COPPERNICUS_IBIS_LIBRARY")}
-        os.environ["COPPERNICUS_CACHE_DIR"] = str(folder / "cache")
-        os.environ["COPPERNICUS_IBIS_LIBRARY"] = str(folder / "ibis")
-        try:
-            window = new_window()
-            need(window.open_project(SI_RELAXED), "could not open si-relaxed")
-            settle()
-            si, channel, waves = window.si, window.si_channel, window.si_waves
-            need(si.level() == "quick", f"the level is {si.level()}, not Quick")
-
-            def run(verb: str):
-                getattr(window, verb)()
-                import time
-                end = time.monotonic() + args.timeout
-                while si.busy() or channel.running():
-                    app.processEvents()
-                    time.sleep(0.02)
-                    need(time.monotonic() < end, f"{verb} did not end")
+        def signal_integrity():
+            folder = Path(tempfile.mkdtemp(prefix="coppernicus-shots-si-"))
+            saved = {k: os.environ.get(k) for k in ("COPPERNICUS_CACHE_DIR", "COPPERNICUS_IBIS_LIBRARY")}
+            os.environ["COPPERNICUS_CACHE_DIR"] = str(folder / "cache")
+            os.environ["COPPERNICUS_IBIS_LIBRARY"] = str(folder / "ibis")
+            try:
+                window = new_window()
+                need(window.open_project(SI_RELAXED), "could not open si-relaxed")
                 settle()
+                si, channel, waves = window.si, window.si_channel, window.si_waves
+                need(si.level() == "quick", f"the level is {si.level()}, not Quick")
 
-            results_height(window, 470)
-            run("extract_lines")
-            need(window.results_tabs.currentWidget() is channel and channel.section_keys()
-                 and channel.verdict.badge.text() == "PASS" and channel.profile_figure.axes
-                 and channel.profile_figure.axes[0].lines, "the Channel page shows no PASS and profile")
-            channel.table.selectRow(0)
-            settle()
-            need(channel.cut_figure.axes and channel.map.highlighted,
-                 "no cut drawn, or no channel on the map")
-            save(window, "si-1-channel", "")
-            run("solve_si")
-            doc = (si.result("CLK").solve_doc if si.result("CLK") else None) or {}
-            need(window.results_tabs.currentWidget() is waves and waves.verdict.badge.text() == "PASS"
-                 and len(waves.plot.figure.axes) == len(doc.get("probes", [])) > 0
-                 and waves.measure_table.rowCount() > 0 and waves.verdict_table.rowCount() > 0,
-                 "the Waveforms page shows no PASS, panels or rows")
-            save(window, "si-2-waveforms", "")
-            closed(window)
-        finally:
-            for key, value in saved.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
-            shutil.rmtree(folder, ignore_errors=True)
+                def run(verb: str):
+                    getattr(window, verb)()
+                    import time
+                    end = time.monotonic() + args.timeout
+                    while si.busy() or channel.running():
+                        app.processEvents()
+                        time.sleep(0.02)
+                        need(time.monotonic() < end, f"{verb} did not end")
+                    settle()
+
+                results_height(window, 470)
+                run("extract_lines")
+                need(window.results_tabs.currentWidget() is channel and channel.section_keys()
+                     and channel.verdict.badge.text() == "PASS" and channel.profile_figure.axes
+                     and channel.profile_figure.axes[0].lines, "the Channel page shows no PASS and profile")
+                channel.table.selectRow(0)
+                settle()
+                need(channel.cut_figure.axes and channel.map.highlighted,
+                     "no cut drawn, or no channel on the map")
+                save(window, "si-1-channel", "")
+                run("solve_si")
+                doc = (si.result("CLK").solve_doc if si.result("CLK") else None) or {}
+                need(window.results_tabs.currentWidget() is waves and waves.verdict.badge.text() == "PASS"
+                     and len(waves.plot.figure.axes) == len(doc.get("probes", [])) > 0
+                     and waves.measure_table.rowCount() > 0 and waves.verdict_table.rowCount() > 0,
+                     "the Waveforms page shows no PASS, panels or rows")
+                save(window, "si-2-waveforms", "")
+                closed(window)
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+                shutil.rmtree(folder, ignore_errors=True)
+
+        for images, scenario in (
+                (("thermal-1-window",), thermal),
+                (("ac-1-window",), impedance),
+                (("noise-1-window",), noise),
+                (("tolerance-1-window",), tolerance),
+                (("results-attention",), attention),
+                (("si-1-channel", "si-2-waveforms"), signal_integrity),
+        ):
+            if not only or set(images) & set(only):
+                scenario()
         return 0
 
     try:
@@ -683,6 +717,7 @@ def main(argv=None) -> int:
 # file it writes into --out, as a glob). Each example fails a limit on purpose: exit code 1.
 CLI_PNGS = (
     ("thermal-map.png", ("solve", DEMO_THERMAL, "--thermal"), "*_temperature_F.Cu.png"),
+    ("thermal-transient.png", ("thermal-transient", TRANSIENT), "*_three_boots_thermal_transient.png"),
     ("ac-impedance.png", ("ac", PDN), "*_P3V3_impedance.png"),
     ("noise-waveforms.png", ("noise", NOISE_TIGHT), "*_U1_noise.png"),
 )

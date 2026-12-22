@@ -5,6 +5,107 @@ line, the MCP server or the GitHub Action. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Coppernicus is pre-alpha: check its
 results against your own judgement.
 
+## 0.6.2 (2026-12-22)
+
+### Added
+
+- **The board's temperature over time** ([thermal.md](docs/thermal.md#temperature-over-time)):
+  `coppernicus thermal-transient PROJECT` and the MCP tool `solve_thermal_transient` take the board
+  through the load states of the project's new `thermal: transient:` block (a boot, idle, off), in one or
+  more timelines. The estimate comes first. Results: the curves of the hottest cell, the probes and every
+  part (CSV, PNG), maps at the instants you choose, a JSON summary. The parts' heat capacity comes from
+  the box of their 3D model or from your number; the parts that add none (no 3D model, or marked DNP) are
+  listed. The time-step error, an estimate, is always shown. Judged only against the limits you set
+  (`limits: max_board_c, max_part_c`), with the first instant over them. A limit passes only with
+  twice the time-step error added and with nothing in the run that could hide a peak (a state shorter than two time
+  steps, a load no copper reaches, a power tree that did not converge); otherwise it is not judged, with
+  the reason and the time step to try. A 3D model file that is damaged, too large or too slow to read,
+  or whose box is out of proportion to its part, counts as no 3D model. `--html` writes an offline page:
+  the curves with a readout and zoom, the saved maps under a time slider, the timelines compared
+  ([html-report.md](docs/html-report.md#the-thermal-transient-page)). It is the board's temperature, not
+  the chip's; the losses are fixed per state and the convection is one value for the run; the heat
+  capacities are estimates, not calibrated. Example: `examples/transient`. Not in the app yet.
+- **The heat a part dissipates by itself**: `dissipation_w: {U1: 2.0}` in the `thermal:` block, and per load
+  state in the transient, heats the board at the part's pads, in `solve --thermal`, the app and over time. It is
+  your figure, added to the calculated heat, with a warning when the part already had some. A temperature
+  limit does not pass while the part heats any of the board over it
+  ([thermal.md](docs/thermal.md#what-a-part-dissipates-by-itself)).
+
+### Changed
+
+- **The unmodelled-loss warning at the SI accuracy target is now informative.** Each cell's loss takes
+  the skin effect from its own cuts, so the warning is given when the estimated loss is above
+  `waveform_error_pct_of_swing` or a stretch cannot be estimated, not always. Where the full level's
+  estimate is above the threshold, the target warns too; just below it the target can warn alone. Z0,
+  delays, waveforms and verdicts are unchanged. A cold `si solve` at the target takes longer: a light
+  solve per cut, and full ones on a few cuts per layer situation (4, up to 12 near the threshold). The
+  estimate shown before the run counts them; a sweep over dielectric values solves them once
+  ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
+- **Signal integrity: the extraction chooses its processes from the memory.** Without `--workers`,
+  the count is lowered to the number of solves of the channel's largest cut that a memory budget
+  holds: three quarters of the machine's memory, never more than what is available when the run starts,
+  2 GiB of it for the main process. The estimate says the budget, what set it, the count and why. A
+  given `--workers` over that is kept, with a warning.
+  The app and the MCP server use the same rule.
+- **Signal integrity: large cuts take less memory**, with the same results, bit for bit. A synthetic
+  dense line at the full level with 2 workers peaked at about 1.4 GiB instead of 5.0 on macOS, where
+  part of the gain is a setting of the system's allocator that the other systems do not have. Growing
+  the coupling windows in dense copper takes less too: 0.9 GiB instead of 4.6 on a synthetic line.
+
+### Fixed
+
+- **The app's result cards show all their text**, a loss warning included, where the window was too short.
+- **The app's Channel page:** the Z0 column sits beside the leg, the columns can be resized, and the plots'
+  legends no longer cover the Z0 line or a label.
+- **The app's Z0 profile shows its line on the dark theme.** A step that passed was drawn near-black on
+  the dark panel.
+- **SI accuracy target: a section's coupling window is decided for the whole section**, as at the full
+  level. Where copper near one end of a section made its window grow, the cells away from it could stay
+  at the narrower window and state less than their error (on synthetic boards up to 5.2 % against 4.1 %
+  stated): on lines with a `si.options.window_mm` narrower than the default, and on lines without a
+  plane under them. Such sections are now walked at the wider windows
+  ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
+- **SI accuracy target: a short stretch with copper close to the line could state too small an error, and
+  pass a Z0 limit wrongly.** 0.6.1 gave such a stretch the calibration of other stretches of the same width
+  and layer, whatever copper was near them: between two pours 0.05 mm away it stated 3.4 % and was 5.5 %
+  off, and a line of 40.55 Ω passed a 40.45 Ω maximum. It now takes that calibration only where its own cuts
+  are like theirs, and is solved otherwise. A longer stretch solves one or two more of its cuts when they are
+  unlike the others. A cold run takes up to 3 % longer on the synthetic boards. If you judged Z0 limits at the target with 0.6.1 on such a line, run it again.
+- **SI accuracy target: the waveform term counts what the driver sends back.** The term stated for the
+  cells counted one passage of the edge: with a 5 Ω driver the waveforms could change by up to 5 times
+  as much, and more with a fast clock. `si solve` now computes the change on the channel it has built, with its
+  driver, loads and stubs, and states twice that; the time step's budget follows it. `si extract` does not know
+  the driver and says that its own figure counts one passage
+  ([signal-integrity.md](docs/signal-integrity.md#the-accuracy-target)).
+- **`si sweep` and `si export` print how to import a missing IBIS file**, as `si extract` does.
+- **The app's window no longer waits for a whole series of PNGs**: a run that writes several one after the
+  other lets it draw in between.
+- **SI accuracy target: a cut that cannot be taken at a grown window no longer stops the channel**: its
+  cell stays at the starting window and is not judged.
+- The target's warning about sections at the window cap counts each section once, not once per cell.
+- **`solve --thermal` no longer passes a temperature limit when heat is missing**: with a load no copper
+  path reaches, or a power tree that did not converge, a limit that is not exceeded is not judged (exit 3)
+  and the reason names the load; a limit exceeded still fails. The tables no longer write "pass" on a layer
+  when the temperature is not judged.
+- **With `regulator_heat: part_pads`, `solve --thermal` no longer passes a temperature limit that some of the
+  board is over**: a regulator's loss can heat pads on nets that are not solved, so such a limit is not judged
+  (exit 3) and the reason names the place. That heat no longer counts in the 5 % that tells whether the solve
+  settled, so more iterations may be needed. No temperature changes.
+- **SI accuracy target: a missing IBIS file stops the run instead of falling back to the quick level.**
+  When the project names a driver model file that is not in your IBIS library, `si extract` at the target
+  (command line, MCP, app) solves nothing and names the file, the import command and the quick level. The
+  same goes for a file that cannot be used (changed since its import, not valid, a library folder that is
+  refused), with its own reason and remedy. A channel that has no edge time for another reason still runs
+  the quick level and says so. In the app, Extract lines and Solve SI ask for the missing file: **Import a
+  file…** or **Cancel**.
+- In the app, a PNG written by a run keeps its light colours when a plot is redrawn meanwhile.
+- In the app, Reload board asks before it drops a new channel that is not in the project yet.
+- **The conductor-loss estimate no longer changes between reliable and not reliable with the mesh.**
+  Its box check compares the three boxes on one mesh instead of three: re-meshing moved the check by up
+  to 0.2 %, now by about 0.003 %. Some lines that always got the unmodelled-loss warning for this reason
+  no longer do; the rule and its threshold are the same. Cached full-level extractions are solved again,
+  and each cut takes 5 to 10 % longer than without the check.
+
 ## 0.6.1 (2026-12-17)
 
 ### Added
@@ -27,8 +128,8 @@ results against your own judgement.
 - **SI accuracy target**: `--target 5` on `si extract`, `si solve`, `si sweep` and `si export` (MCP
   `target_pct`; project `si.options.target_pct`). The line is cut into rise-time cells of at most a
   tenth of the edge's t_r (a single piece may be longer), each with a stated error; a Z0 limit judges
-  each cell's average ± its error, its pieces' extremes are shown, not judged; a piece without a
-  reliable estimate is not judged, whatever its length; the cells' waveform term is charged to the
+  each cell's average ± its error, its pieces' extremes are shown, not judged; at the
+  target's cells a piece without a reliable estimate is not judged, whatever its length; the cells' waveform term is charged to the
   time-step budget. A channel with no edge time runs the quick level and says so. The unmodelled-loss
   warning is always given at the target (no skin effect in a cell's loss estimate yet). `--full`
   (MCP `target_pct: 0`) runs the full level on a project that sets the target

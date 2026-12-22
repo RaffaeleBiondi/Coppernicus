@@ -299,7 +299,8 @@ class LayerTemperature:
 @dataclass
 class BoardTemperature:
     """The board temperature of an electro-thermal power-tree solve: one map per copper
-    layer, the hottest solved copper per layer (what is judged), the grid peak (shown only),
+    layer, the hottest solved copper per layer (what is judged), the grid peak (shown only,
+    but with heat on all of a part's pads a limit it exceeds is no pass: temperature.pad_heat),
     how the solve settled, where the heat came from, and the load drops at the ambient
     (iteration 1) against the final ones."""
     maps: List[TemperatureMap]
@@ -328,6 +329,10 @@ class BoardTemperature:
     regulator_heat: str = "output_pads"
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    dissipation_w: Dict[str, float] = field(default_factory=dict)   # by part, the user's; in heat_w
+    # With heat on all of a part's pads (temperature.pad_heat): the peak rise without it, what the last
+    # change is compared with to tell ``settled``; None without, or after one iteration.
+    settle_rise_c: Optional[float] = None
 
     @property
     def peak_rise_c(self) -> float:
@@ -506,6 +511,9 @@ class TreeResult:
     # KiPI's outer (ground-sense) iteration over the rails and grounds settled; a group's own
     # iteration is RailResult.converged (coppernicus.engine.tree.outer_converged).
     converged: bool = True
+    # Loads with no copper path to their source, or to ground, and the current left out ("U9 (3 A)"):
+    # their heat is missing, so a board temperature is too low (coppernicus.engine.tree.loads_not_reached).
+    not_reached: List[str] = field(default_factory=list)
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     stats: Dict[str, float] = field(default_factory=dict)
@@ -1068,7 +1076,8 @@ class SiChannelResult:
     z0_max_ohm: Optional[float] = None
     super_quick: bool = False
     # 0.6.x Task 3.2: the accuracy target's channel summary (target, t_r and its source, the cell rule, the
-    # cells, the waveform term 2·B, or why the channel fell back to the quick level); None without a target
+    # cells, the waveform term 2·B of one passage of the edge, or why the channel fell back to the quick
+    # level); None without a target
     target: Optional[Dict[str, Any]] = None
 
 

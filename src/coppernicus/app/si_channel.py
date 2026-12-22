@@ -286,6 +286,16 @@ def mask_note(masks) -> str:
     return "; ".join(f"solder mask {m['layer']} {m['thickness_mm']:.3g} mm, {eps(m)}" for m in masks)
 
 
+def legend_beside(figure, ax, loc: str, ncols: int = 1) -> None:
+    """``ax``'s legend moved out of the plot, to ``loc`` of ``figure``: inside, it covers the
+    line or a label (the shared drawing puts it there, for the PNG)."""
+    handles, labels = ax.get_legend_handles_labels()
+    if ax.get_legend() is not None:
+        ax.get_legend().remove()
+    if handles:
+        figure.legend(handles, labels, loc=loc, ncols=ncols, fontsize=7)
+
+
 class SiChannelPage(QWidget):
     """See the module docstring. ``driver_picked(pin)``: a pad of the channel picked on the map ("U1.1")."""
 
@@ -410,8 +420,10 @@ class SiChannelPage(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        head = self.table.horizontalHeader()     # widths fit each result, then they are the user's
+        head.setSectionResizeMode(QHeaderView.Interactive)
+        head.setStretchLastSection(True)
+        head.moveSection(self.COLUMNS.index("Z0 ± estimate"), 1)    # beside the leg: always in view
         self.table.setItemDelegateForColumn(self.COLUMNS.index("Verdict"), BadgeDelegate(self.table))
         self.table.itemSelectionChanged.connect(self._row_selected)
         self.details = QPlainTextEdit(readOnly=True)
@@ -589,7 +601,7 @@ class SiChannelPage(QWidget):
             return
         self._pending, self._running, self._cancel_asked = None, False, False
         self.progress_row.hide()
-        self.summary.setText(getattr(error, "message", None) or str(error))
+        self.summary.setText(str(error))                 # a service error's with its hint
 
     def _cancelled(self, job: str) -> None:
         """A run stopped at a cancel (this page's Cancel, or another's while the extraction ran)."""
@@ -686,6 +698,7 @@ class SiChannelPage(QWidget):
                 if col == verdict_col and s.get("verdict") in BADGE_WORDS:
                     item.setData(BADGE_ROLE, badge(s["verdict"]))
                 self.table.setItem(row, col, item)
+        self.table.resizeColumnsToContents()
         self.table.blockSignals(False)
         self.route_box.blockSignals(True)
         self.route_box.clear()
@@ -746,6 +759,11 @@ class SiChannelPage(QWidget):
                                     alpha=0.18, lw=0)
                 if self.cell_bands:
                     ax.set_title(f"{ax.get_title()} (rise-time cells, ± stated error)", fontsize=9)
+                # the limits named in the legend, not on the plot: their words met a part's
+                for text in [t for t in ax.texts if t.get_text().startswith("z0_")]:
+                    ax.plot([], [], "--", color=text.get_color(), lw=0.9, label=text.get_text())
+                    text.remove()
+                legend_beside(self.profile_figure, ax, "outside right upper")
             theme.restyle_figure(self.profile_figure)
         self.profile_canvas.draw_idle()
 
@@ -765,7 +783,9 @@ class SiChannelPage(QWidget):
                 note = "No cut is held for this section"
             else:
                 with theme.plotting():
-                    SI.draw_cut(self.cut_figure.add_subplot(1, 1, 1), cut)
+                    ax = self.cut_figure.add_subplot(1, 1, 1)
+                    SI.draw_cut(ax, cut)
+                    legend_beside(self.cut_figure, ax, "outside lower center", ncols=2)
                 theme.restyle_figure(self.cut_figure)
                 masks = mask_note(cut.get("masks", []))
                 lo, hi = cut["window_mm"]

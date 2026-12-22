@@ -13,6 +13,8 @@ none from a private board.
 from __future__ import annotations
 
 import math
+import os
+import sys
 
 import pytest
 from scipy.constants import epsilon_0, mu_0
@@ -463,7 +465,8 @@ def test_admitted_jobs_give_the_serial_results_and_their_classes_are_weighed(tmp
         e = X.CutExtraction.from_json(out[0], line_net=c.signal.net, from_cache=False)
         s = serial.extractions[c.key]
         assert e.z_line_ohm == s.z_line_ohm and (e.c_f_per_m == s.c_f_per_m).all()
-    classes = {X._admission_class(X._extract_worker, (c,)) for c in cuts}
+    classes = {X._admission_class(X._extract_worker, job, X._job_bytes(X._extract_worker, job))
+               for job in ((c, X.ExtractorSettings()) for c in cuts)}
     if X._peak_rss_bytes() is not None:
         assert set(runner.weights) == classes and all(w > 0 for w in runner.weights.values())
 
@@ -492,6 +495,7 @@ def test_a_class_not_yet_weighed_runs_alone(monkeypatch):
         def __init__(self, w):
             self.window_mm = (-w, w)
     monkeypatch.setattr(cf, "wait", wait)
+    monkeypatch.setattr(X, "_job_bytes", _by_window)
     runner = X._Runner(4)
     runner._pool = Pool()
     jobs = [(C(4.0), None), (C(1.0), None), (C(1.0), None), (C(2.0), None), (C(1.0), None)]
@@ -561,12 +565,19 @@ class _Win:
         self.window_mm = (-w, w)
 
 
+def _by_window(fn, job):
+    """A stand-in job's expected memory (bytes): its window's width (class: its octave)."""
+    lo, hi = job[0].window_mm
+    return hi - lo
+
+
 def test_unreadable_worker_memory_runs_the_admitted_jobs_one_at_a_time(monkeypatch):
     """I4's fallback (the ruling): a worker whose peak can't be read never weighs its class, so the
     admitted jobs run one at a time (never more than measured memory allows), as the docstring says."""
     import concurrent.futures as cf
     pool = _StandInPool(None)
     monkeypatch.setattr(cf, "wait", pool.wait)
+    monkeypatch.setattr(X, "_job_bytes", _by_window)
     runner = X._Runner(4)
     runner._pool = pool
     try:
@@ -577,7 +588,52 @@ def test_unreadable_worker_memory_runs_the_admitted_jobs_one_at_a_time(monkeypat
     assert pool.running_at_submit == [0] * 6 and runner.weights == {}
 
 
+def test_jobs_of_one_class_heavier_than_its_weight_do_not_run_together(monkeypatch):
+    """A class's weight is measured on its lightest jobs: a later, heavier job counts for its own expected
+    memory (0.6.1: two cuts of one class together passed the memory they were admitted under)."""
+    import concurrent.futures as cf
+
+    pool = _StandInPool(3 * GIB)
+    monkeypatch.setattr(cf, "wait", pool.wait)
+    monkeypatch.setattr(X, "_job_bytes", lambda fn, job: job[1])
+    monkeypatch.setattr(X, "memory_budget", lambda: _budget(8 * GIB))
+    runner = X._Runner(4)
+    runner._pool = pool
+    sizes = [5.2, 3.0, 3.1, 5.1, 3.2]                   # one octave (GiB): one class
+    try:
+        runner._admitted(X._coarse_job, [(_Win(1.0), x * GIB) for x in sizes])
+    finally:
+        runner._pool = None
+    assert len(runner.weights) == 1
+    # 3.0 alone (not weighed), 3.1 and 3.2 together, then 5.1 (3.2 + 5.1 > 8) and 5.2 each alone
+    assert pool.running_at_submit == [0, 0, 1, 0, 0]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS's allocator setting")
+def test_a_pool_worker_starts_without_macos_large_block_cache(monkeypatch):
+    """The pool's workers start with MallocLargeCache=0 (half the peak of a large cut, the same bits); this
+    process's own environment is as before, and a value the user set is kept."""
+    monkeypatch.delenv("MallocLargeCache", raising=False)
+    for given, seen in ((None, "0"), ("1", "1")):
+        if given is not None:
+            monkeypatch.setenv("MallocLargeCache", given)
+        pool = X._new_pool(1)
+        try:
+            assert pool.submit(os.getenv, "MallocLargeCache").result() == seen
+        finally:
+            pool.shutdown()
+        assert os.environ.get("MallocLargeCache") == given
+
+
 GIB = 2 ** 30
+
+
+def _budget(solves):
+    """A memory budget with ``solves`` bytes for the solves."""
+    from coppernicus.engine.si.memory_budget import MAIN_PROCESS_BYTES, MemoryBudget
+    return MemoryBudget(solves + MAIN_PROCESS_BYTES, 64 * GIB, solves + MAIN_PROCESS_BYTES, "available")
+
+
 _BASE = 200 * 2 ** 20                       # a stand-in worker's own memory (bytes)
 
 
@@ -605,7 +661,8 @@ class _WorkerPool:
         f = cf.Future()
         self.live.append((f, worker, (fn, args)))
         self.running.append(len(self.live) - 1)
-        weights = [self.runner.weights.get(X._admission_class(a[0], a[1:])) for _, _, (_, a) in self.live]
+        weights = [self.runner.weights.get(X._admission_class(a[0], a[1:], _by_window(a[0], a[1:])))
+                   for _, _, (_, a) in self.live]
         if len(self.live) > 1 and (None in weights or sum(weights) > self.budget):
             self.over.append(weights)
         return f
@@ -639,7 +696,6 @@ def test_a_heavy_job_no_longer_makes_every_later_class_run_alone(monkeypatch):
     own marks)."""
     import concurrent.futures as cf
 
-    import kipi.core.memory as km
 
     def run(stale_rule=True):
         pools = []
@@ -652,8 +708,9 @@ def test_a_heavy_job_no_longer_makes_every_later_class_run_alone(monkeypatch):
         monkeypatch.setattr(X, "_new_pool", new_pool)
         monkeypatch.setattr(cf, "wait", lambda fs, return_when: pools[-1].wait(fs, return_when))
         monkeypatch.setattr(X, "_ADMITTED", X._ADMITTED + (_sized_job,))
+        monkeypatch.setattr(X, "_job_bytes", _by_window)
         monkeypatch.setattr(X, "_peak_rss_bytes", lambda: _WorkerPool.current.mark)
-        monkeypatch.setattr(km, "free_memory", lambda: budget + X.ADMISSION_MARGIN_BYTES)
+        monkeypatch.setattr(X, "memory_budget", lambda: _budget(budget))
         if not stale_rule:                                  # the rule before the ruling: never fresh workers
             monkeypatch.setattr(runner, "_stale", lambda lightest: False)
         heavy = runner.map(_sized_job, [(_Win(4.0), 6 * GIB)] * 2)[0]
@@ -697,6 +754,7 @@ def test_a_cancel_inside_the_admission_stops_it_and_cancels_the_running_jobs(mon
     from coppernicus.engine.solve import Cancelled
     pool = _StandInPool(1000)
     monkeypatch.setattr(cf, "wait", pool.wait)
+    monkeypatch.setattr(X, "_job_bytes", _by_window)
     runner = X._Runner(4, cancelled=lambda: len(pool.submitted) >= 1)
     runner._pool = pool
     try:
@@ -1229,8 +1287,9 @@ def test_the_quick_subdivision_limit_is_a_constant():
 def test_a_coarse_job_s_admission_class_names_its_level():
     """A 4h solve weighs less than a 2h one: its own admission class (the 2h class keeps its old name)."""
     w = _Win(1.0)
-    assert X._admission_class(X._coarse_job, (w, None, "2h")) == X._admission_class(X._coarse_job, (w, None))
-    assert X._admission_class(X._coarse_job, (w, None, "4h"))[0] == "_coarse_job 4h"
+    assert X._admission_class(X._coarse_job, (w, None, "2h"), 8.0) == ("_coarse_job", 3)
+    assert X._admission_class(X._coarse_job, (w, None), 8.0) == ("_coarse_job", 3)
+    assert X._admission_class(X._coarse_job, (w, None, "4h"), 8.0) == ("_coarse_job 4h", 3)
 
 
 def _defaulted_materials():
