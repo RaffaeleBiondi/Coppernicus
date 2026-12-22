@@ -805,9 +805,9 @@ between long ones. Of 652 cells, measured at most 3.3 %, stated over measured wa
 (smallest); 468 were within 5 %, the others above it by the sum of their parts. 86 cells had grown their
 window, and every cell had the full level's window. 80 cells were calibrated by their situation: stated
 over measured at least 2.4 (a line without a plane), and at least 10 on the lines over a plane. The
-waveform term covered the difference between the pieces' profile and the cells' on 67 of the 68 lines
-with cells of several pieces (lossless lines, a trapezoid edge through 20 and 50 Ω into an open end; at
-most 0.42 % of the swing). On one line without a plane at t_r = 3 ns the difference was 0.092 % of the
+waveform term covered the difference between the pieces' profile and the cells' on 67 of the 68 cases
+(a line and an edge) with cells of several pieces (lossless lines, a trapezoid edge through 20 and
+50 Ω into an open end; at most 0.42 % of the swing). On one line without a plane at t_r = 3 ns the difference was 0.092 % of the
 swing against 2·B = 0.086 %: 2·B is a first-order bound, and a line far from the source's impedance
 adds up its reflections. The 23 boards took 96 s cold at t_r = 1 ns (one worker, every
 cache empty; measured on another day than the other levels' figures above), the dense board alone 14 s.
