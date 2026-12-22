@@ -1,16 +1,21 @@
 """Check the SI accuracy target's stated errors against the full level on synthetic boards (0.6.x).
 
-    uv run python tools/bench/si_target_coverage.py [--case NAME]... [--set standard|one_end|situation]...
-                                                    [--workers N] [--cache DIR] [--json FILE]
+    uv run python tools/bench/si_target_coverage.py [--case NAME]... [--workers N] [--cache DIR] [--json FILE]
+                                                    [--set standard|one_end|situation|tight]...
 
 Every board of ``tests/si_target_cases.py`` is extracted at the full level and at the 5 % target at
-t_r = 0.3, 1 and 3 ns. Per cell with a reliable estimate: its measured error (its Z0 and delay against the
-full level's sections over the same span, L and C summed) must not pass its stated one, and its coupling
-window should be the full level's there. Per line with cells of several pieces: the change of the lossless
-response (a trapezoid edge through 20 and 50 ohm into an open end) from the pieces' profile to the cells'
-must not pass the waveform term 2·B. Prints one line per case and edge and the totals quoted in
-docs/signal-integrity.md ("The accuracy target"). Exit code 1 when a cell states less than it measures or a
-line's response changes by more than 2·B. Synthetic boards only.
+t_r = 0.3, 1 and 3 ns. Two things are checked:
+
+* per cell with a reliable estimate, its measured error (its Z0 and delay against the full level's sections
+  over the same span, L and C summed) must not pass its stated one, and its coupling window should be the
+  full level's there. The set "tight" has copper 0.05 to 0.5 mm beside the line (0.6.2);
+* per line with cells of several pieces and per kind of end (``ENDS``: drivers of 5 to 100 ohm, a die
+  capacitance and package, a series resistor, open, capacitive and resistive loads, a stub, a clock at the
+  line's resonance), the change of the response from the pieces' profile to the cells' must not pass the
+  waveform term ``si solve`` states. The extraction's own 2·B (one passage of one edge) is printed beside it.
+
+Prints one line per case and edge and the totals quoted in docs/signal-integrity.md ("The accuracy target").
+Exit code 0 when no stated figure is below its measured one, 1 when one is. Synthetic boards only.
 """
 
 from __future__ import annotations
@@ -23,8 +28,6 @@ import tempfile
 import time
 from pathlib import Path
 
-import numpy as np
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 
 import si_target_cases as C  # noqa: E402
@@ -32,16 +35,8 @@ import si_target_cases as C  # noqa: E402
 from coppernicus.engine.si import extract as X  # noqa: E402
 
 EDGES_S = (0.3e-9, 1e-9, 3e-9)
-SETS = {"standard": C.standard_cases, "one_end": C.one_end_cases, "situation": C.situation_cases}
-
-
-def waveform_change_pct(profile, t_r: float) -> float:
-    pieces, cells = [(a, b, z, d) for _, a, b, z, d in profile], C.cells_profile(profile)
-    change = 0.0
-    for rs in (20.0, 50.0):
-        for one, other in zip(C.lossless_response(pieces, t_r, rs), C.lossless_response(cells, t_r, rs)):
-            change = max(change, 100.0 * float(np.abs(one - other).max()))
-    return change
+SETS = {"standard": C.standard_cases, "one_end": C.one_end_cases, "situation": C.situation_cases,
+        "tight": C.tight_cases}
 
 
 def main(argv=None) -> int:
@@ -77,11 +72,11 @@ def main(argv=None) -> int:
                         "window_is_full_s": C.full_windows(full, s) == {s.window_mm},
                         "situation": s.cell.calibration.startswith("its situation")})
                 rows += mine
-                profile = ex.target["profile"]
                 if any(s.cell is not None and s.cell.pieces > 1 for s in ex.segments):
-                    waves.append({"case": name, "t_r_ns": t_r * 1e9,
-                                  "dv_pct": waveform_change_pct(profile, t_r),
-                                  "bound_pct": ex.target["waveform_bound_pct_of_swing"]})
+                    for end, what in C.ENDS.items():
+                        dv, stated, two_b = C.waveform_terms(ex.target, t_r, what)
+                        waves.append({"case": name, "t_r_ns": t_r * 1e9, "end": end, "dv_pct": dv,
+                                      "stated_pct": stated, "two_b_pct": two_b})
                 low = [r for r in mine if r["measured_pct"] > r["stated_pct"]]
                 print(f"{name:22s} {t_r * 1e9:4.1f} ns  {len(mine):3d} cells, "
                       f"{sum(r['situation'] for r in mine):2d} by situation, "
@@ -93,7 +88,7 @@ def main(argv=None) -> int:
     def ratios(some):
         return sorted(r["stated_pct"] / max(r["measured_pct"], 1e-9) for r in some)
     low = [r for r in rows if r["measured_pct"] > r["stated_pct"]]
-    over = [w for w in waves if w["dv_pct"] > w["bound_pct"] + 1e-9]
+    over = [w for w in waves if w["dv_pct"] > w["stated_pct"] + 1e-9]
     print(f"\n{len(cases)} boards, {len(rows)} cells, stated below measured {len(low)}, "
           f"{sum(r['stated_pct'] <= 5.0 for r in rows)} within 5 %")
     for label, some in (("all", rows), ("by situation", [r for r in rows if r["situation"]]),
@@ -103,12 +98,19 @@ def main(argv=None) -> int:
             print(f"{label}: {len(some)} cells, measured max {max(r['measured_pct'] for r in some):.2f} %, "
                   f"stated/measured smallest {q[0]:.2f}, median {statistics.median(q):.2f}; another window "
                   f"than the full level's: {sum(not r['window_is_full_s'] for r in some)}")
+    for end in C.ENDS:
+        some = [w for w in waves if w["end"] == end]
+        if some:
+            print(f"waveform, {end}: {len(some)} lines, largest change "
+                  f"{max(w['dv_pct'] for w in some):.3f} %, "
+                  f"stated/change smallest {min(w['stated_pct'] / max(w['dv_pct'], 1e-9) for w in some):.2f} "
+                  f"(2B alone {min(w['two_b_pct'] / max(w['dv_pct'], 1e-9) for w in some):.2f})")
     if waves:
-        print(f"waveform: {len(waves)} lines with cells of several pieces, above 2B {len(over)}, "
-              f"largest change {max(w['dv_pct'] for w in waves):.3f} %, 2B/change smallest "
-              f"{min(w['bound_pct'] / max(w['dv_pct'], 1e-9) for w in waves):.2f}")
+        print(f"waveform: {len(waves)} checks, stated below the change {len(over)}")
     for r in low:
         print("BELOW", r)
+    for w in over:
+        print("WAVEFORM BELOW", w)
     print(f"{time.perf_counter() - t0:.0f} s")
     if args.json:
         Path(args.json).write_text(json.dumps({"cells": rows, "waveforms": waves}, indent=1),
