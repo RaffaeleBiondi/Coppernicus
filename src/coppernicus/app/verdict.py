@@ -14,7 +14,7 @@ import math
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QEvent, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
@@ -66,15 +66,45 @@ def set_badge(label: QLabel, verdict: Optional[str], stale: bool = False) -> Non
     _restyle(label)
 
 
+class _CardLabel(QLabel):
+    """A card's line, wrapped and never shorter than its text at its width: a layout short of
+    height takes it from the page's plots and tables, never from the card's words."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWordWrap(True)
+        self._holding = False
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self._hold()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._hold()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._hold()
+
+    def _hold(self) -> None:
+        if self._holding or self.width() <= 0:
+            return
+        self._holding = True
+        self.setMinimumHeight(0)                    # heightForWidth never goes under the minimum
+        self.setMinimumHeight(self.heightForWidth(self.width()))
+        self._holding = False
+
+
 class Card(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("card")
-        self.key, self.value, self.detail = QLabel(), QLabel(), QLabel()
+        self.key, self.value, self.detail = _CardLabel(), _CardLabel(), _CardLabel()
         self.key.setProperty("role", "muted")
         self.detail.setProperty("role", "muted")
         self.value.setObjectName("cardValue")
-        self.detail.setWordWrap(True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 6, 10, 7)
         layout.setSpacing(1)

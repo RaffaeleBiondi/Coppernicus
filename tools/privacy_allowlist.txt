@@ -61,3 +61,5 @@ a937f77ea161a6d7b24f8b0927b12829357b2654964e5caafbfe5214dd557016  examples/trans
 1e7e511e5620bb59cc91dff59c87214585d94db704a5e84842146e4160543018  docs/images/si-1-channel.png
 5fbd23d14f8343edb309027d72e0f1460c307004650dc275f177da25011288ad  docs/images/si-2-waveforms.png
 ba744829a3d1f0577e82de09d040d638dc0f05432fc5ca624d9fd2726993329a  docs/images/thermal-transient.png
+cbab0c2dcc8d9f6b4eefe2d372963ee88fb97df32a9a5dd42a5abf8753e3e005  docs/images/si-1-channel.png
+bd4ba9a690fb8e66e4838f3c3300f1606f24a4a83dd619f301317b47ee10f354  docs/images/si-2-waveforms.png
