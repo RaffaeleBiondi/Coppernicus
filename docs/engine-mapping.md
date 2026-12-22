@@ -680,8 +680,7 @@ through the board; states of two steps or more, starting and ending anywhere in 
 
 The worst ones have a step near the time scale of the whole board; a longer one is not judged. With a step of
 a sixth of it or less the worst was 1.4. Four or six steps per state in place of two did not lower the worst.
-States shorter than two steps were not searched: without the rule on them the peak is lost, up to 7 times the
-error.
+States shorter than two steps were not searched: their peak is lost, and they are not judged.
 
 The document (`kind: thermal_transient`): `verdict`, `verdict_note`, `verdicts`, `not_judged`, `limits`,
 `accuracy`, `timelines`, `states`, `heat_capacity`, `board_time_scale_s`, `estimate`, `warnings`,
