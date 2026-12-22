@@ -517,10 +517,12 @@ def _thermal_markdown(th: Dict[str, Any]) -> List[str]:
     """The board temperature of a tree document, for the job summary."""
     def pad(p):
         return f"{p['ref']}.{p['pad']}" if p else "–"
+    counts = ("shown; over a limit it stops a pass (dissipation_w)"
+              if any((th.get("dissipation_w") or {}).values()) else "shown, never judged")
     settled = {True: "settled", False: "not settled"}.get(th.get("settled"), "settling not checked")
     peak = (f"Grid peak {_num(th.get('peak_c'), '.4g')} °C (rise {_num(th.get('peak_rise_c'), '.3g')} °C)"
             f" on {_cell(th.get('peak_layer'))}, nearest pad {_cell(pad(th.get('peak_nearest_pad')))}: "
-            f"shown, never judged. Ambient {_num(th.get('ambient_c'), '.3g')} °C, "
+            f"{counts}. Ambient {_num(th.get('ambient_c'), '.3g')} °C, "
             f"{th.get('iterations')} iteration(s), {settled}.")
     lines = ["", "#### Board temperature", "",
              f"Verdict: **{_cell(th.get('verdict'))}**. {_cell(th.get('verdict_note', ''))}", "", peak,

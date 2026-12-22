@@ -22,6 +22,7 @@ from __future__ import annotations
 import math
 import re
 import time
+from itertools import islice
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -156,8 +157,10 @@ class _File:
         m = _NAME.match(self.text.get(number, b""))
         return m.group(1) if m else b""
 
-    def refs(self, number: int) -> List[int]:
-        return [int(r) for r in _REF.findall(self.text.get(number, b""))]
+    def refs(self, number: int, most: Optional[int] = None) -> List[int]:
+        """The entities one names, in order; the first ``most`` only (a damaged list can be very long)."""
+        found = _REF.finditer(self.text.get(number, b""))
+        return [int(m.group(1)) for m in islice(found, most)]
 
     def numbers(self, number: int) -> List[float]:
         """The plain numbers of an entity, its references left out."""
@@ -192,11 +195,11 @@ class _File:
     # ------------------------------------------------------------------ edges
     def edge(self, number: int) -> np.ndarray:
         """(n, 3) points whose hull holds an EDGE_CURVE."""
-        a, b, curve = self.refs(number)[:3]
-        ends = np.array([self.triple(self.refs(v)[0]) for v in (a, b)])
+        a, b, curve = self.refs(number, 3)
+        ends = np.array([self.triple(self.refs(v, 1)[0]) for v in (a, b)])
         name, seen = self.name(curve), {curve}
         while name in (b"SURFACE_CURVE", b"SEAM_CURVE", b"INTERSECTION_CURVE", b"TRIMMED_CURVE"):
-            curve = self.refs(curve)[0]                     # the curve in space
+            curve = self.refs(curve, 1)[0]                  # the curve in space
             if curve in seen:
                 raise StepError("a curve in it refers to itself")
             seen.add(curve)
@@ -217,7 +220,7 @@ class _File:
         return np.array([self.triple(p) for p in numbers]).reshape(-1, 3)
 
     def arc(self, curve: int, start: np.ndarray, end: np.ndarray, closed: bool) -> np.ndarray:
-        axes, origin = self.frame(self.refs(curve)[0])
+        axes, origin = self.frame(self.refs(curve, 1)[0])
         radii = self.numbers(curve)
         rx, ry = radii[0], radii[-1]
 
@@ -274,10 +277,10 @@ class _File:
             return []
         for b in bounds:
             self.budget.tick()
-            if any(self.name(r) != b"VERTEX_LOOP" for r in self.refs(b)[:1]):
+            if any(self.name(r) != b"VERTEX_LOOP" for r in self.refs(b, 1)):
                 return []
         self.budget.points(len(_SPHERE))
-        return [self.triple(self.refs(self.refs(surface)[0])[0]) + self.numbers(surface)[-1] * _SPHERE]
+        return [self.triple(self.refs(self.refs(surface, 1)[0], 1)[0]) + self.numbers(surface)[-1] * _SPHERE]
 
     # ------------------------------------------------------------------ assemblies
     def product_shapes(self) -> Dict[int, List[int]]:
@@ -286,9 +289,9 @@ class _File:
         out: Dict[int, List[int]] = {}
         for n in self.by_name.get(b"SHAPE_DEFINITION_REPRESENTATION", []):
             self.budget.tick()
-            shape, rep = self.refs(n)[:2]
+            shape, rep = self.refs(n, 2)
             if self.name(shape) == b"PRODUCT_DEFINITION_SHAPE":
-                for r in self.refs(shape)[:1]:
+                for r in self.refs(shape, 1):
                     if self.name(r) in PRODUCTS:
                         out.setdefault(r, []).append(rep)
         return out
@@ -298,10 +301,10 @@ class _File:
         out: Dict[int, Tuple[int, int]] = {}
         for n in self.by_name.get(b"CONTEXT_DEPENDENT_SHAPE_REPRESENTATION", []):
             self.budget.tick()
-            relation, *shape = self.refs(n)[:2]
-            for use in self.refs(shape[0])[:1] if shape else ():
-                if self.name(use) == b"NEXT_ASSEMBLY_USAGE_OCCURRENCE" and len(self.refs(use)) >= 2:
-                    out[relation] = tuple(self.refs(use)[:2])
+            relation, *shape = self.refs(n, 2)
+            for use in self.refs(shape[0], 1) if shape else ():
+                if self.name(use) == b"NEXT_ASSEMBLY_USAGE_OCCURRENCE" and len(self.refs(use, 2)) == 2:
+                    out[relation] = tuple(self.refs(use, 2))
         return out
 
     def below(self, number: int) -> List[int]:
@@ -321,7 +324,7 @@ class _File:
         same: Dict[int, List[int]] = {}                     # a representation -> its equals
         parents: Dict[int, List[tuple]] = {}                # -> (the one it is placed in, R, t)
         for n in self.by_name.get(b"SHAPE_REPRESENTATION_RELATIONSHIP", []):
-            a, b = self.refs(n)[:2]
+            a, b = self.refs(n, 2)
             same.setdefault(a, []).append(b)
             same.setdefault(b, []).append(a)
 
@@ -349,10 +352,10 @@ class _File:
             if _WITH_TRANSFORM not in text:
                 continue
             self.budget.tick()
-            child, parent, move = self.refs(n)[:3]
+            child, parent, move = self.refs(n, 3)
             if self.name(move) != b"ITEM_DEFINED_TRANSFORMATION":
                 return None
-            here, there = self.refs(move)[:2]
+            here, there = self.refs(move, 2)
             # The two are listed in either order: the products say which is the part.
             whole, part = uses.get(n, (0, 0))
             known = is_of(child, part) and is_of(parent, whole)

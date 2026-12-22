@@ -299,7 +299,8 @@ class LayerTemperature:
 @dataclass
 class BoardTemperature:
     """The board temperature of an electro-thermal power-tree solve: one map per copper
-    layer, the hottest solved copper per layer (what is judged), the grid peak (shown only),
+    layer, the hottest solved copper per layer (what is judged), the grid peak (shown only,
+    but with ``dissipation_w`` a limit it exceeds is no pass),
     how the solve settled, where the heat came from, and the load drops at the ambient
     (iteration 1) against the final ones."""
     maps: List[TemperatureMap]
@@ -329,6 +330,9 @@ class BoardTemperature:
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     dissipation_w: Dict[str, float] = field(default_factory=dict)   # by part, the user's; in heat_w
+    # With dissipation_w: the peak rise without it, what the last change is compared with to tell
+    # ``settled``; None without, or after one iteration (then the peak rise itself is).
+    settle_rise_c: Optional[float] = None
 
     @property
     def peak_rise_c(self) -> float:

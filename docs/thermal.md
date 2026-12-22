@@ -54,7 +54,7 @@ thermal:
   regulator_heat: output_pads   # or part_pads: where a regulator's loss goes
   output_part_heat_pct: {U5: 30} # part_pads only: % of U5's loss on its inductor (example)
   dissipation_w: {U1: 2.0}       # watts a part dissipates by itself, yours (example)
-  max_temp_c: 85.0       # a limit on the hottest copper, °C (example)
+  max_temp_c: 85.0       # a limit on the hottest solved copper, °C (example)
   max_rise_c: 15.0       # a limit on its rise above the ambient (example)
 ```
 
@@ -95,6 +95,9 @@ part reference, from the datasheet or a measurement. Nothing is estimated for a 
   or leave it off and enter its watts here.
 - **Where you see it**: as *part dissipation* in the heat by kind, with the parts and their watts, in the
   command line's text, the JSON (`dissipation_w`), the maps, the report, the app's Temperature tab and the estimate.
+- **A limit does not pass while the part heats the board over it.** The part can sit on nets that the project
+  does not solve, where no limit judges. So with a value above 0, a `max_temp_c` or `max_rise_c` that the grid
+  peak exceeds is **not judged** ([Verdicts](#verdicts)).
 - A negative or non-finite value is refused, and so is a part that is not on the board, is there twice, is
   marked DNP in KiCad, has no copper pad or is outside the outline. 0 is allowed.
 
@@ -133,11 +136,14 @@ Board temperature (electro-thermal: 3 iterations, settled; ambient 25 °C, airfl
 ```
 
 - **The grid peak** is the hottest cell anywhere, on any layer: shown, never judged. It can sit
-  on laminate, or on copper of a net that is not solved.
+  on laminate, or on copper of a net that is not solved. With `dissipation_w`, a limit it exceeds does
+  not pass either.
 - **Each layer's hottest copper** is read on the solved copper: these rows are what the limits
   judge, with the nearest pad to say where.
 - **History**: the hottest temperature after each iteration. *Settled* means the last iteration
-  changed no cell by more than 5 % of the peak rise (KiPI's rule).
+  changed no cell by more than 5 % of the peak rise (KiPI's rule). With `dissipation_w`, of the peak rise
+  the board has without those watts: they do not change from one iteration to the next, and would
+  hide copper that still does.
 - **Load drops**: each load's drop with the copper at the ambient (iteration 1) and hot. Here the
   heat adds about 6 % to every drop.
 
@@ -152,6 +158,11 @@ Only your `max_temp_c` and `max_rise_c` judge, and only the hottest solved coppe
 - The same when **no copper path reaches a load**, on its supply or its ground pins: its heat is
   missing, so the temperature is too low to pass a limit. The reason names the load and its
   current. (Rail by rail, a load its supply does not reach stops the rail with an error, exit 2.)
+- The same when a part has its own watts (`dissipation_w`) and **any cell of the board is over the
+  limit**, while the solved copper is within it. The reason names the temperature, the place and the
+  nearest pad. To judge that place, add its net to the project, or use the limits of the
+  [temperature over time](#temperature-over-time), which judge the whole board (`max_board_c`) and the
+  board under a part (`max_part_c`).
 - When it is not judged, no layer under the limit reads "pass" either.
 - Rail by rail (`coppernicus solve` without `--tree`, the app's F5), the temperature is not
   solved: its limits are listed as **not judged** (exit 3), never passed.

@@ -27,7 +27,8 @@ results against your own judgement.
   capacities are estimates, not calibrated. Example: `examples/transient`. Not in the app yet.
 - **The heat a part dissipates by itself**: `dissipation_w: {U1: 2.0}` in the `thermal:` block, and per load
   state in the transient, heats the board at the part's pads, in `solve --thermal`, the app and over time. It is
-  your figure, added to the calculated heat, with a warning when the part already had some
+  your figure, added to the calculated heat, with a warning when the part already had some. A temperature
+  limit does not pass while the part heats any of the board over it
   ([thermal.md](docs/thermal.md#what-a-part-dissipates-by-itself)).
 
 ### Changed
