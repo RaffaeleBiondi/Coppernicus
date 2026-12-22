@@ -118,6 +118,9 @@ def test_mesher_box_does_not_change_si(tmp_path):
     run_in_window(WAIT + f'''
         import os
         from coppernicus.app import mesher as app_mesher
+        from coppernicus.engine.si import memory_budget
+        available = memory_budget.available_memory()            # the estimate says it: one reading for both
+        memory_budget.available_memory = lambda: available
         window.open_project({LINE!r})
         docs, used = [], []
         for k, cache in enumerate(({str(tmp_path / "c1")!r}, {str(tmp_path / "c2")!r})):
