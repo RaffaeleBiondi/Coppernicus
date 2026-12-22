@@ -107,7 +107,7 @@
   }
 
   // A plot of temperature curves over time. cfg: {name, tMax, bounds, series() -> [{t, v, label, color, dash}],
-  // steps (or null), limits() -> [°C], instant() -> s or null, extra(t) -> text, onPick(t) (or null), hint}
+  // steps (or null), limits() -> [[°C, whose]], instant() -> s or null, extra(t) -> text, onPick(t) (or null), hint}
   function curvePlot(host, cfg) {
     const read = el("p", "siplot-read", cfg.hint);
     let geometry = null, at = null, down = null;    // at: the instant the keyboard reads
@@ -135,11 +135,11 @@
             if (width > 6.5 * b.name.length + 6) svgEl("text", { class: "state-name", x: x + width / 2, y: area.b - 4, "text-anchor": "middle" }, g).textContent = b.name;
           });
         }
-        cfg.limits().forEach((v) => {
+        cfg.limits().forEach(([v, whose]) => {
           const y = Y(v), out = v > view.y1 ? "above the plot" : v < view.y0 ? "below the plot" : "";
           if (!out) svgEl("line", { class: "th", x1: area.l, x2: area.r, y1: y, y2: y }, g);
           const ty = !out ? Math.max(area.t + 11, y - 3) : v > view.y1 ? area.t + 11 : area.b - 19;
-          svgEl("text", { class: "th", x: area.r - 4, y: ty, "text-anchor": "end" }, g).textContent = `limit ${P.fmtNum(v)} °C${out ? ` (${out})` : ""}`;
+          svgEl("text", { class: "th", x: area.r - 4, y: ty, "text-anchor": "end" }, g).textContent = `limit ${P.fmtNum(v)} °C, ${whose}${out ? ` (${out})` : ""}`;
         });
         for (const c of cfg.series()) {
           const [a, b] = samplesInView(c.t, view.x0, view.x1);
@@ -226,7 +226,14 @@
     let mean = false;
     const rowOf = (k) => (mean && targets[k].mean_row !== null ? targets[k].mean_row : k);
     // A part's limit was judged on its hottest cell: no line for it on the curves of the mean.
-    const limitsOf = (k, names) => (rowOf(k) === k ? limitsOn(D.verdicts, targets[k], names) : []);
+    function limitsOf(ks, names) {                  // [limit, whose it is], targets with the same one together
+      const found = new Map();
+      for (const k of ks) {
+        if (rowOf(k) !== k) continue;
+        for (const v of limitsOn(D.verdicts, targets[k], names)) found.set(v, [...(found.get(v) || []), targets[k].name]);
+      }
+      return [...found].map(([v, whose]) => [v, whose.length > 3 ? `${whose.slice(0, 3).join(", ")}…` : whose.join(", ")]);
+    }
     const labelOf = (k) => targets[k].name + (targets[k].kind === "part" ? (mean ? " (mean)" : " (max)") : "");
     const shown = new Map();                        // target -> its colour's number, kept while the page is open
     const colours = new Map();
@@ -286,7 +293,7 @@
         name: `Temperature over time, ${r.name}`, tMax: r.t[r.t.length - 1], steps: r.steps, hint: HINT,
         bounds: { x0: 0, x1: r.t[r.t.length - 1], y0: lo - span * 0.12, y1: hi + span * 0.06 },
         series: () => [...shown].map(([k, c]) => ({ t: r.t, v: r.row(rowOf(k)), label: labelOf(k), ...styleOf(c) })),
-        limits: () => [...new Set([...shown.keys()].flatMap((k) => limitsOf(k, [r.name])))],
+        limits: () => limitsOf(shown.keys(), [r.name]),
         instant: () => (ri === now.run ? instant() : null), extra: errorText(r),
         onPick: r.saved.length ? (t) => pick(ri, P.nearestIndex(r.saved.map((s) => s.t), t)) : null,
       });
@@ -316,7 +323,7 @@
         name: "The same target in every timeline", tMax, steps: null, hint: HINT,
         bounds: { x0: 0, x1: tMax, y0: lo - span * 0.06, y1: hi + span * 0.06 },
         series: () => [...on].sort((a, b) => a - b).map((i) => ({ t: runs[i].t, v: runs[i].row(rowOf(compared)), label: runs[i].name, ...styleOf(i) })),
-        limits: () => limitsOf(compared, [...on].map((i) => runs[i].name)),
+        limits: () => limitsOf([compared], [...on].map((i) => runs[i].name)),
         instant,
       });
       $("tt-compare").appendChild(plot.read);
