@@ -872,10 +872,10 @@ still take 1 GiB or more each: the progress lines count them, and a cancelled ru
 
 Against the full level, on 42 synthetic boards at three edges and on 36 lines beside copper at 0.05 to
 0.3 mm with the edge moved through the threshold (432 points): the target warned wherever the full level's
-estimate was above the threshold. Its upper end is higher than the full level's, by 6 to 34 % on most, so
-near the threshold it can warn where the full level does not. In three cases the full level warned below
-half to 70 % of the threshold and the target did not: there the full level had no reliable error on a
-short stretch or in a narrow window, not a larger loss.
+estimate was above the threshold. Its upper end is up to 34 % higher than the full level's, so below the
+threshold it can warn where the full level does not. In three cases (estimates of 0.46 to 0.70 % against
+1 %) the full level warned and the target did not: the full level had no reliable error on a 0.09 mm
+stretch or in a 0.5 mm window, not a larger loss.
 
 ### The coupling window and its cap
 
