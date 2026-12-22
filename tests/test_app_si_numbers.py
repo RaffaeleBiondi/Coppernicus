@@ -2,8 +2,8 @@
 and level the CLI (``si extract --json`` and ``si solve --json``, as subprocesses) and the app's controller
 (an offscreen window, the same project file, the same level) make their documents; they must be equal after
 the file paths, the timings and the cache counters are taken out. The extraction cache is shared between
-the two (it is keyed by the inputs, so a hit returns what a miss would have computed). Synthetic examples;
-settings, cache and IBIS library in temp folders."""
+the two and by all the cases (it is keyed by the inputs, so a hit returns what a miss would have computed).
+Synthetic examples; settings, cache and IBIS library in temp folders."""
 
 import json
 import os
@@ -89,10 +89,16 @@ def differences(a, b, at="") -> list:
     return [] if a == b else [f"{at}: {str(a)[:80]} != {str(b)[:80]}"]
 
 
+@pytest.fixture(scope="module")
+def cache_dir(tmp_path_factory):
+    """One extraction cache for the module: the examples are one board, so its cuts are solved once."""
+    return tmp_path_factory.mktemp("si-cache")
+
+
 @pytest.fixture(autouse=True)
-def _isolated(tmp_path, monkeypatch):
+def _isolated(cache_dir, tmp_path, monkeypatch):
     monkeypatch.setenv("COPPERNICUS_SETTINGS_DIR", str(tmp_path / "settings"))
-    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("COPPERNICUS_CACHE_DIR", str(cache_dir))
     monkeypatch.setenv("COPPERNICUS_IBIS_LIBRARY", str(tmp_path / "ibis"))
 
 
