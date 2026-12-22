@@ -38,10 +38,11 @@ MAX_DEGREE = 32                           # of a spline: its evaluation goes wit
 MAX_SECONDS = 20.0
 
 _HEAD = re.compile(rb"#(\d{1,12})\s*=")
-_STOP = re.compile(rb"[;']")
+_STOP = re.compile(rb"[;']|/\*")
 _REF = re.compile(rb"#(\d{1,12})(?!\d)")
 _NAME = re.compile(rb"\s*([A-Z0-9_]+)\s*\(")
 _STRING = re.compile(rb"'[^']*'")
+_COMMENT = re.compile(rb"('[^']*')|/\*.*?\*/", re.DOTALL)
 _NUMBER = re.compile(rb"[-+]?(?:\d+\.?\d*|\.\d+)(?:[Ee][-+]?\d+)?")
 _NUMBERS = re.compile(rb"\(([-+.,\sEe]*\d[-+.,\sEe\d]*)\)")        # a list of plain numbers
 _DEGREE = re.compile(rb"\bB_SPLINE_CURVE(?:_WITH_KNOTS)?\s*\(\s*(?:''\s*,\s*)?(\d+)\s*,")
@@ -109,13 +110,16 @@ class _File:
             if len(self.text) >= MAX_ENTITIES:
                 raise StepError(f"it has more than {MAX_ENTITIES:,} STEP entities")
             number = int(head.group(1))
-            text = _STRING.sub(b"''", data[head.end():at])                     # names hold no data
+            text = data[head.end():at]
+            if b"/*" in text:
+                text = _COMMENT.sub(lambda m: m.group(1) or b" ", text)
+            text = _STRING.sub(b"''", text)                                    # names hold no data
             name = _NAME.match(text)
             self.text[number] = text
             self.by_name.setdefault(name.group(1) if name else b"", []).append(number)
 
     def end(self, data: bytes, at: int) -> int:
-        """Where the entity whose text starts at ``at`` ends: its ``;`` outside a string."""
+        """Where the entity whose text starts at ``at`` ends: its ``;`` outside strings and comments."""
         while True:
             self.budget.tick()
             stop = _STOP.search(data, at)
@@ -124,9 +128,13 @@ class _File:
             self.strings += 1
             if self.strings > MAX_STRINGS:
                 raise StepError(f"it has more than {MAX_STRINGS:,} strings")
-            at = data.find(b"'", stop.end()) + 1 if stop is not None else 0
-            if not at:                              # stop here: to try the next # would be quadratic
+            close = -1
+            if stop is not None:
+                mark = b"'" if stop.group() == b"'" else b"*/"
+                close, at = data.find(mark, stop.end()), len(mark)
+            if close < 0:                           # stop here: to try the next # would be quadratic
                 raise StepError("it is cut short or damaged: a STEP entity in it does not end")
+            at += close
 
     def name(self, number: int) -> bytes:
         m = _NAME.match(self.text.get(number, b""))

@@ -984,14 +984,15 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
         not calibrated: the times are less certain than the settled temperatures, and the parts listed in
         warnings add no heat capacity. verdicts only against limits the user set (thermal: transient:
         limits: max_board_c, max_part_c), with first_exceeded_s; never invent a limit. A limit passes
-        only when the maximum plus the time-step error there (error_c) is within it, every state with
-        heat lasts two time steps or more, the check covers the whole timeline, every power tree
+        only when the maximum plus error_margin (2) times the time-step error there (error_c, an
+        estimate, not a bound) is within it, every state with heat lasts two time steps or more, the
+        step is no longer than board_time_scale_s, the check covers the whole timeline, every power tree
         converged and every load is reached; else it is in not_judged with the reason, never a pass, and
-        dt_s_needed (when set) is the dt_s to solve again with. accuracy: the time-step error of each
-        timeline (error_c, when and where; lower dt_s to reduce it) and unresolved_states (too short for
-        the step: their peak is not known), to give with the result. Heavy: sized first, in `estimate`;
-        over this machine's memory nothing is solved and the call is refused (solve_too_large) unless
-        confirm_large. Files go to this server's output folder."""
+        dt_s_needed (when set) is the dt_s to solve again with (it may take a few tries). accuracy: the
+        estimated time-step error of each timeline (error_c, when and where; lower dt_s to reduce it) and
+        unresolved_states (too short for the step: their peak is not known), to give with the result.
+        Heavy: sized first, in `estimate`; over this machine's memory nothing is solved and the call is
+        refused (solve_too_large) unless confirm_large. Files go to this server's output folder."""
         bridge = _Bridge(ctx)
         return _call("solve_thermal_transient", session.solve_thermal_transient, project_path, timelines,
                      dt_s, progress=bridge.progress, cancelled=bridge.cancelled, confirm_large=confirm_large,

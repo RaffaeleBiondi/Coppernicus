@@ -15,9 +15,9 @@ results against your own judgement.
   more timelines. The estimate comes first. Results: the curves of the hottest cell, the probes and every
   part (CSV, PNG), maps at the instants you choose, a JSON summary. The parts' heat capacity comes from
   the box of their 3D model or from your number; the parts that add none (no 3D model, or marked DNP) are
-  listed. The time-step error is always shown. Judged only against the limits you set
-  (`limits: max_board_c, max_part_c`), with the first instant over them. A limit passes only with the
-  time-step error added and with nothing in the run that could hide a peak (a state shorter than two time
+  listed. The time-step error, an estimate, is always shown. Judged only against the limits you set
+  (`limits: max_board_c, max_part_c`), with the first instant over them. A limit passes only with
+  twice the time-step error added and with nothing in the run that could hide a peak (a state shorter than two time
   steps, a load no copper reaches, a power tree that did not converge); otherwise it is not judged, with
   the reason and the time step to try. A 3D model file that is damaged, too large or too slow to read
   counts as no 3D model. `--html` writes an offline page:

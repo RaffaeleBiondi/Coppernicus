@@ -395,17 +395,6 @@ def _step_heat(timeline: Sequence[TimelineStep], span: float, steps: int, heat: 
     return of
 
 
-def _changes_inside(timeline: Sequence[TimelineStep], dt: float) -> Dict[int, float]:
-    """Step -> how far into it (share of the step) the first change of state strictly inside it is."""
-    out: Dict[int, float] = {}
-    for a, b in zip(timeline, timeline[1:]):
-        if a.state != b.state:
-            k = math.floor(a.t1_s / dt + TIME_EPS)
-            if a.t1_s / dt - k > TIME_EPS:
-                out.setdefault(k, a.t1_s / dt - k)
-    return out
-
-
 class _Under:
     """Mean and largest value under each part, from a vector of the unknowns."""
 
@@ -477,9 +466,8 @@ class _Solver:
         part_mean = np.zeros_like(part_max)
         saved: List[SavedMaps] = []
         gaps, worst, worst_node = np.zeros(checked), -1.0, 0
+        board_high, part_high = -np.inf, np.full(len(self.parts), -np.inf)
         part_gap = np.zeros(len(self.parts))
-        changes, before = _changes_inside(timeline, dt), u
-        board_edge, part_edge = -np.inf, np.full(len(self.parts), -np.inf)
         to_ambient = 0.0
 
         def keep(k: int) -> None:
@@ -493,18 +481,19 @@ class _Solver:
         begun = said = time.perf_counter()
         for k in range(steps):
             self.progress.check_cancel()
-            if k and k in changes:                  # the temperature at the change, from the last rise
-                edge = u + changes[k] * (u - before)
-                board_edge = max(board_edge, float(edge.max()))
-                part_edge = np.maximum(part_edge, self.under(edge)[0])
             q, before = heat_of(k), u
             u = solve(storage * u + q + self.m.b_fixed)
             heat_w[k + 1] = q.sum()
             to_ambient += dt * float(self.m.g_ambient @ u)
             keep(k + 1)
             if k < checked:
-                for i in (2 * k, 2 * k + 1):
+                # Where the half run is hotter, this one with twice the difference added, at mid-step too
+                # (there from the straight line between its two ends): a peak inside a step shows only so.
+                for i, line in ((2 * k, (before + u) / 2), (2 * k + 1, u)):
                     half = half_solve(half_storage * half + half_heat_of(i) + self.m.b_fixed)
+                    high = np.maximum(line, 2.0 * half - line)
+                    board_high = max(board_high, float(high.max()))
+                    part_high = np.maximum(part_high, self.under(high)[0])
                 gap = np.abs(u - half)
                 node = int(np.argmax(gap))
                 gaps[k] = gap[node]
@@ -532,10 +521,10 @@ class _Solver:
             probes=[ProbeCurve(p, probe_c[:, i].copy()) for i, (p, _) in enumerate(self.probes)],
             parts=[PartCurve(b.name, part_max[:, i], part_mean[:, i],
                              2.0 * float(part_gap[i]) if checked else None,
-                             max(0.0, self.ambient + float(part_edge[i]) - float(part_max[:, i].max())))
+                             max(0.0, self.ambient + float(part_high[i]) - float(part_max[:, i].max())))
                    for i, b in enumerate(self.parts)],
             saved=saved, check=check, energy=EnergyBalance(float(heat_w.sum() * dt), stored, to_ambient),
-            between_c=max(0.0, self.ambient + board_edge - float(hottest.max())))
+            between_c=max(0.0, self.ambient + board_high - float(hottest.max())))
 
 
 def _probe_nodes(board: Board, request: ThermalTransientRequest,
@@ -560,7 +549,11 @@ def _short_warnings(result: ThermalTransientResult) -> List[str]:
     return [f"Timeline {name}: state {state} lasts {lasts:g} s, less than {MIN_STATE_STEPS:g} time steps of "
             f"{run.dt_s:g} s: the step averages its heat, so its peak is too low and the time-step error "
             f"does not cover it. Use a dt_s of {round_down(lasts / MIN_STATE_STEPS):g} s or less."
-            for name, run in result.runs.items() for state, lasts in result.short_states(run).items()]
+            for name, run in result.runs.items() for state, lasts in result.short_states(run).items()
+            ] + [f"Timeline {name}: its time step, {run.dt_s:g} s, is longer than the time scale of the "
+                 f"whole board, {result.lumped_tau_s:.3g} s: the time-step error may be much larger than "
+                 f"stated. Use a dt_s of {round_down(result.lumped_tau_s):g} s or less."
+                 for name, run in result.runs.items() if result.step_too_long(run)]
 
 
 def _assumptions(project: Project, request: ThermalTransientRequest, m: ThermalMatrix, c: HeatCapacity,

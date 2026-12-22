@@ -36,6 +36,9 @@ ENERGY_TOLERANCE = 1e-6
 #: A state that heats the board for fewer steps than this has its peak averaged away, in the run at
 #: dt/2 nearly as much: the dt/2 check does not show it.
 MIN_STATE_STEPS = 2.0
+#: A limit passes only with this many times the time-step error added. The error is an estimate: over the
+#: timelines searched for the worst case the peak missed was up to 1.6 times it (docs/engine-mapping.md).
+ERROR_MARGIN = 2.0
 
 
 # ---------------------------------------------------------------------- what it takes
@@ -267,9 +270,10 @@ class SavedMaps:
 
 @dataclass
 class TimeStepCheck:
-    """The run against the same run at dt/2: a statement of accuracy. It fails no limit; a limit passes
-    only with this error added. It does not see the peak of a state too short for the step
-    (:meth:`ThermalTransientResult.short_states`)."""
+    """The run against the same run at dt/2: an estimate of its accuracy, not a bound. It fails no limit; a
+    limit passes only with :data:`ERROR_MARGIN` times the error added. It does not see the peak of a state
+    too short for the step (:meth:`ThermalTransientResult.short_states`), and may miss one with a step longer
+    than the board's time scale (:meth:`ThermalTransientResult.step_too_long`)."""
     until_s: float                           # compared from 0 s to here
     whole_span: bool
     difference_c: float                      # largest |T(dt) − T(dt/2)|, any cell, layer and step
@@ -283,9 +287,8 @@ class TimeStepCheck:
 
     @property
     def error_c(self) -> float:
-        """The dt run's own error at its worst, about twice the difference: the method is first
-        order, so the run at dt/2 has about half the error (1.9 to 2.2 times the difference on a
-        synthetic board with point heat, for steps of 0.03 to 4 s)."""
+        """The dt run's own error at its worst, estimated as twice the difference: the method is first
+        order, so the run at dt/2 has about half the error."""
         return 2.0 * self.difference_c
 
 
@@ -325,8 +328,9 @@ class ThermalRun:
     saved: List[SavedMaps]
     check: Optional[TimeStepCheck]           # None: check_until_s was 0
     energy: EnergyBalance
-    # How far above board_max_c's largest value the hottest cell may have been at a change of state inside
-    # a step, which no step's end shows: the rise of the step before, carried on to the change.
+    # How far above board_max_c's largest value the hottest cell may have been inside a step: from the dt/2
+    # run, which is hotter there; twice the difference is added to this run's straight line. A verdict's
+    # time-step error is check.error_c + between_c.
     between_c: float = 0.0
 
     def part(self, name: str) -> Optional[PartCurve]:
@@ -371,6 +375,11 @@ class ThermalTransientResult:
                 out[state] = min(lasts, out.get(state, lasts))
             k += 1
         return out
+
+    def step_too_long(self, run: ThermalRun) -> bool:
+        """The step is longer than the board's time scale: a start that decays and a new rise can then
+        cancel at every instant the dt/2 check compares."""
+        return run.dt_s > self.lumped_tau_s * (1 + TIME_EPS) and bool(run.heat_w.any())
 
     def parts_without_capacity(self) -> List[PartBody]:
         return [p for p in self.parts if p.source == NO_CAPACITY]

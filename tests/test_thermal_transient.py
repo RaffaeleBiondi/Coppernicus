@@ -257,20 +257,25 @@ def test_a_state_too_short_for_the_step_is_named(chain):
 @pytest.mark.parametrize("starts, steps", [(4, 2), (4.25, 2.5), (4.5, 3), (4.75, 8.5)])
 def test_a_resolved_peak_is_within_the_error_stated_there(chain, dt, starts, steps):
     """What a verdict rests on: against steps 40 times smaller, wherever the state starts and ends in a
-    step, the peak missed is at most about the time-step error of that place (1.25 of it, over many more
-    steps and lengths than these; more only where it warms by hundredths of a degree)."""
+    step, the peak missed is within the time-step error of that place, which a verdict counts twice."""
     end = starts + steps
     timeline = [(0, starts * dt, None), (starts * dt, end * dt, "hot"), (end * dt, 16 * dt, None)]
     kw = {"timeline": timeline, "states": HOT, "save_at_s": []}
     project = chain_project(load_heat=True)
     run = solve_thermal_transient(chain, project, request(dt=dt, **kw)).runs["run"]
     fine = solve_thermal_transient(chain, project, request(dt=dt / 40, check_until_s=0, **kw)).runs["run"]
-    assert fine.board_max_c.max() - run.board_max_c.max() <= 1.15 * (run.check.error_c + run.between_c)
+    assert fine.board_max_c.max() - run.board_max_c.max() <= run.check.error_c + run.between_c
     for p in run.parts:
-        assert fine.part(p.name).max_c.max() - p.max_c.max() <= 1.3 * (p.error_c + p.between_c) + 0.01
+        assert fine.part(p.name).max_c.max() - p.max_c.max() <= p.error_c + p.between_c + 1e-3
     assert max(p.error_c for p in run.parts) <= run.check.error_c + 1e-9
-    if starts == 4 and steps == 2:
-        assert run.between_c == 0 and all(p.between_c == 0 for p in run.parts)     # no change inside a step
+
+
+def test_a_step_longer_than_the_boards_time_scale_is_named(chain):
+    r = solve_thermal_transient(chain, chain_project(), request([(0, 1000, "on")], dt=200))
+    assert r.step_too_long(r.runs["run"]) and r.lumped_tau_s < 200
+    assert any("longer than the time scale of the whole board" in w for w in r.warnings)
+    r = solve_thermal_transient(chain, chain_project(), request([(0, 1000, "on")], dt=100))
+    assert not r.step_too_long(r.runs["run"]) and not [w for w in r.warnings if "time scale" in w]
 
 
 @pytest.mark.parametrize("island", [False, True])

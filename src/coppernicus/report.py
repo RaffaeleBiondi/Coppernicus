@@ -40,6 +40,7 @@ from coppernicus import __version__
 from coppernicus.problems import ATTENTION, Problem, density_check, find_problems
 from coppernicus.project import Limits, Project
 from coppernicus.results import LayerField, RailResult, degenerate_triangles
+from coppernicus.thermal_transient import ERROR_MARGIN
 
 J_CLIP_PERCENTILE = 99.5          # colour-scale top for |J|, as in the maps and the app
 V_CODES = 65533                    # voltage levels: 0 = no copper, 1 = copper with no source
@@ -1880,14 +1881,15 @@ def write_thermal_transient_report(result, doc: Mapping[str, Any], path, *, proj
                                            _asset("thermal_transient.css")])),
         f'<p class="verdict {cls}">{e(words)}</p>',
         _si_table("Limits", ("Timeline", "Where", "Limit (°C)", "Highest (°C)",
-                             "Time-step error there (°C)", "First exceeded (s)",
+                             "Estimated time-step error there (°C)", "First exceeded (s)",
                              "Verdict", "Limit from"), judged,
-                  "Pass: the highest temperature is within the limit, with the time-step error there added.")
+                  f"Pass: the highest temperature is within the limit, with {ERROR_MARGIN:g} times the "
+                  "estimated time-step error there added.")
         if judged else "",
-        '<div class="tt-error"><b>Time-step error of the results below</b>', errors,
-        "<p class=muted>Accuracy, never a verdict: from the same run at half the time step. A limit passes "
-        "only with it added. It covers the time step only, not the heat capacities, the convection or the "
-        "grid.</p></div>",
+        '<div class="tt-error"><b>Estimated time-step error of the results below</b>', errors,
+        "<p class=muted>An estimate of the accuracy, never a verdict: from the same run at half the time "
+        f"step. A limit passes only with {ERROR_MARGIN:g} times the error at its place added. It covers the "
+        "time step only, not the heat capacities, the convection or the grid.</p></div>",
         f"<h3>Warnings</h3><ul>{warns}</ul>" if warns else "",
         *_thermal_plots_html(result, data),
         "<section><h2>Highest and final temperatures</h2>",
