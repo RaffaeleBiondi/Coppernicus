@@ -60,8 +60,8 @@ holds with every part known, and ``tolerance-tight.coppernicus.yml``'s ±3 % (54
 ``load_heat``). Two states, boot (U2 at 0.5 A) and run (0.15 A), in two timelines: a cold start with a
 cool-down, and three boots in a row. The heat capacities of U1 and U2 come from the boxes of their 3D
 models (``body_*.wrl``, next to the board), J1's is entered, C1 has no model and U3 is marked DNP, so those
-two add none and are listed. The limits are invented too: 105 °C on the board holds, 95 °C under U1 holds in
-the cold start and is passed in the third boot, so it fails (exit 1).
+two add none and are listed. The limits are invented too: 105 °C on the board holds, 85 °C under U1 is
+passed in the first boot, so it fails (exit 1); every maximum is over 5 °C from its limit.
 
 ``si``: signal integrity (0.6, Tasks 1.8, 1.9 and 2.6) on a synthetic board, ``si.kicad_pcb``: a
 clock from U1.1 through the series resistor R1 (Value 33R, a 0402 by the driver) to U2.1, 0.35 mm
@@ -428,7 +428,7 @@ def transient_project() -> Project:
             "dt_s": 0.5, "save_at_s": [60, 240, 600, 900],
             "probes": [{"name": "far corner", "x_mm": 95.0, "y_mm": 5.0}],
             "parts": {"J1": {"heat_capacity_j_per_k": 3.0}},
-            "limits": {"max_board_c": 105.0, "max_part_c": {"U1": 95.0}}}}})
+            "limits": {"max_board_c": 105.0, "max_part_c": {"U1": 85.0}}}}})
 
 
 def write_transient_example(folder: Path) -> None:

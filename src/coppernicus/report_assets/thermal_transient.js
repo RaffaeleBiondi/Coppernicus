@@ -34,7 +34,7 @@
     for (const s of steps) if (t <= s.t1) return s;
     return steps.length ? steps[steps.length - 1] : null;
   }
-  const stateName = (s) => (s && s.state !== null ? s.state : "no power");
+  const stateName = (s) => (s && s.state !== null ? s.state : "no heat");
   // The steps in view as bands at least `least` wide (in seconds): shorter neighbours are merged into one band
   // of several states, so the count is bounded by the width of the plot.
   function stateBands(steps, x0, x1, least) {
@@ -68,10 +68,10 @@
     return [Math.max(0, P.nearestIndex(t, x0) - 1), Math.min(t.length - 1, P.nearestIndex(t, x1) + 1)];
   }
   // The user's limits on a target ("board", or a part's name or reference) in the timelines named.
-  function limitsOn(verdicts, target, timelines) {
+  function limitsOn(limits, target, timelines) {
     const names = target.kind === "board" ? ["board"] : target.kind === "part" ? [target.name, target.ref] : [];
     const seen = new Set();
-    return verdicts.filter((v) => {
+    return limits.filter((v) => {
       if (v.limit_c === null || v.limit_c === undefined) return false;
       if (!names.includes(v.target) || !timelines.includes(v.timeline) || seen.has(v.limit_c)) return false;
       seen.add(v.limit_c);
@@ -230,7 +230,7 @@
       const found = new Map();
       for (const k of ks) {
         if (rowOf(k) !== k) continue;
-        for (const v of limitsOn(D.verdicts, targets[k], names)) found.set(v, [...(found.get(v) || []), targets[k].name]);
+        for (const v of limitsOn(D.limits, targets[k], names)) found.set(v, [...(found.get(v) || []), targets[k].name]);
       }
       return [...found].map(([v, whose]) => [v, whose.length > 3 ? `${whose.slice(0, 3).join(", ")}…` : whose.join(", ")]);
     }

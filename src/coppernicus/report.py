@@ -1600,11 +1600,12 @@ def _thermal_targets(result, judged: Iterable[str] = ()) -> Tuple[List[Dict[str,
     """What the page has a curve of: the board, every probe, and the hottest parts (hottest first, at
     most :data:`THERMAL_MAX_PARTS`, and any other with a limit: ``judged``, names or references) with
     their index in ``result.parts``."""
-    peaks = [max(float(np.nanmax(run.parts[i].max_c)) for run in result.runs.values())
-             for i in range(len(result.parts))]
+    curves = [{p.name: p.max_c for p in run.parts} for run in result.runs.values()]
+    peaks = {i: max(float(np.nanmax(c[p.name])) for c in curves) for i, p in enumerate(result.parts)
+             if all(p.name in c for c in curves)}
     judged = set(judged)
     limited = [bool(judged & {p.name, p.ref}) for p in result.parts]
-    order = sorted(range(len(peaks)), key=lambda i: -peaks[i])
+    order = sorted(peaks, key=lambda i: -peaks[i])
     order = [i for k, i in enumerate(order) if k < THERMAL_MAX_PARTS or limited[i]]
     probes = next(iter(result.runs.values())).probes if result.runs else []
     targets: List[Dict[str, Any]] = [{"kind": "board", "name": "Board maximum", "mean_row": None}]
@@ -1642,13 +1643,13 @@ def _thermal_maps(result, lo: float, step: float) -> Tuple[Dict[str, List[Dict[s
 def _thermal_data(result, doc: Mapping[str, Any], outline: Sequence[np.ndarray]) -> Dict[str, Any]:
     """What the page's script draws from. ``runs[].stats`` (highest, its time, end) are the full
     curves' own; the curves and maps are stored in steps of ``scale.step``."""
-    verdicts = doc.get("verdicts") or []
-    targets, order = _thermal_targets(result, [str(v.get("target")) for v in verdicts])
+    limits = [*(doc.get("verdicts") or []), *(doc.get("not_judged") or [])]
+    targets, order = _thermal_targets(result, [str(v.get("target")) for v in limits])
     maps = [m for run in result.runs.values() for s in run.saved for m in s.maps]
     map_range = [min(float(np.nanmin(m.t_c)) for m in maps), max(m.peak_c for m in maps)] if maps else None
     tables = {}
     for name, run in result.runs.items():
-        parts = [run.parts[i] for i in order]
+        parts = [run.part(result.parts[i].name) for i in order]
         tables[name] = np.array([run.board_max_c, *(c.t_c for c in run.probes), *(p.max_c for p in parts),
                                  *(p.mean_c for p in parts)], dtype=float)
     ends = [(float(np.nanmin(t)), float(np.nanmax(t))) for t in tables.values()]
@@ -1696,21 +1697,24 @@ def _thermal_data(result, doc: Mapping[str, Any], outline: Sequence[np.ndarray])
                   max(float(np.nanmax(t)) for t in tables.values())],
         "outline": [np.round(np.asarray(r, dtype=float), 3).tolist() for r in outline] if maps else [],
         "cmap": _cmap("inferno") if maps else [],
-        "verdicts": [{k: v.get(k) for k in ("timeline", "target", "limit_c")} for v in verdicts]})
+        "limits": [{k: v.get(k) for k in ("timeline", "target", "limit_c")} for v in limits]})
 
 
-def _thermal_verdict(verdicts: Sequence[Mapping[str, Any]]) -> Tuple[str, str]:
-    """The run's verdict in words, from the document's verdicts alone, and its class."""
-    if not verdicts:
+def _thermal_verdict(verdicts: Sequence[Mapping[str, Any]],
+                     not_judged: Sequence[Mapping[str, Any]] = ()) -> Tuple[str, str]:
+    """The run's verdict in words, from the document's verdicts and the limits it could not judge, and
+    its class. A fail wins; else one limit not judged makes the run not judged, never a pass."""
+    total = len(verdicts) + len(not_judged)
+    if not total:
         return "Not judged: no temperature limit was set.", ""
     failed = sum(v.get("status") == "fail" for v in verdicts)
     passed = sum(v.get("status") == "pass" for v in verdicts)
-    rest = len(verdicts) - failed - passed
+    rest = total - failed - passed
     also = f" {rest} not judged." if rest else ""
     if failed:
-        return f"FAIL: {failed} of {len(verdicts)} limit(s) exceeded.{also}", "fail"
+        return f"FAIL: {failed} of {total} limit(s) exceeded.{also}", "fail"
     if rest:
-        return f"Not judged: {rest} of {len(verdicts)} limit(s); {passed} kept.", ""
+        return f"Not judged: {rest} of {total} limit(s); {passed} kept.", ""
     return f"PASS: {passed} limit(s) kept.", "pass"
 
 
@@ -1718,6 +1722,8 @@ def _thermal_verdict_row(v: Mapping[str, Any]) -> str:
     e, n, status = _si_esc, _si_num, v.get("status")
     word, cls = {"fail": ("FAIL", "fail"), "pass": ("pass", "pass")}.get(
         status, (str(status or "not judged").replace("_", " "), "muted"))
+    if v.get("reason"):
+        word = f"{word}: {v['reason']}"
     target = "Board maximum" if v.get("target") == "board" else v.get("target")
     return (f"<tr><td>{e(v.get('timeline'))}</td><td>{e(target)}</td>"
             f"<td class=num>{e(n(v.get('limit_c'), 'g'))}</td>"
@@ -1831,12 +1837,15 @@ def write_thermal_transient_report(result, doc: Mapping[str, Any], path, *, proj
     of every timeline with their load states, the saved maps under a time slider, one target compared
     across the timelines, the time-step error, the heat capacities, the assumptions and the warnings.
     Verdicts are ``doc["verdicts"]`` alone (each: timeline, target, limit_c, max_c, first_exceeded_s,
-    status, source); ``doc["warnings"]`` and ``doc["assumptions"]`` default to the result's."""
+    status, source), with the limits of ``doc["not_judged"]`` (timeline, target, limit_c, reason,
+    source), which are never a pass; ``doc["warnings"]`` and ``doc["assumptions"]`` default to the
+    result's."""
     e = _si_esc
     data = _thermal_data(result, doc, outline)
     verdicts = doc.get("verdicts") or []
-    words, cls = _thermal_verdict(verdicts)
-    judged = [_thermal_verdict_row(v) for v in verdicts]
+    not_judged = doc.get("not_judged") or []
+    words, cls = _thermal_verdict(verdicts, not_judged)
+    judged = [_thermal_verdict_row(v) for v in (*verdicts, *not_judged)]
     errors = "".join(f"<p>{e(x)}</p>" for x in _thermal_error_lines(result))
     head_rows = [k for k, t in enumerate(data["targets"]) if t["kind"] != "part"]
     part_rows = [k for k, t in enumerate(data["targets"]) if t["kind"] == "part"]
@@ -1985,9 +1994,3 @@ def _asset(name: str) -> str:
     """The page's template, stylesheet or script, shipped next to this module."""
     from importlib.resources import files
     return files("coppernicus").joinpath("report_assets", name).read_text(encoding="utf-8")
-
-
-def write_thermal_transient_report(result, doc: Mapping[str, Any], path, *, project: str = "",
-                                   board_name: str = "", outline: Sequence[Any] = ()) -> Path:
-    """The offline page of the board's temperature over time (Task 5b writes it)."""
-    raise NotImplementedError("the HTML page of the board's temperature over time is not written yet")

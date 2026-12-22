@@ -140,7 +140,7 @@ gives how it gets there: the board's temperature over time, while the loads go t
 
 - **Command line:** `coppernicus thermal-transient PROJECT` solves every timeline of the project;
   `--timeline NAME` (repeatable) only some, `--dt S` with another time step, `--no-maps` without
-  the map images, `--html [PATH]` also an offline page.
+  the map images, `--html [PATH]` also [an offline page](html-report.md#the-thermal-transient-page).
 - **Agents:** the MCP tool `solve_thermal_transient` (see
   [Agents](agents.md#board-temperature-over-time)).
 - **App and CI:** not in this version. The app keeps the block when it saves the project.
@@ -149,7 +149,7 @@ Try it on `examples/transient/transient.coppernicus.yml`: a synthetic 100 × 80 
 linear regulator U1 and its load U2, a cold start and three boots in a row.
 
 <p align="center">
-  <img src="images/thermal-transient.png" alt="The curves of the example's timeline three boots: the board's hottest cell and the board under U1 rise in each boot, U1's passes its 95 °C limit in the third, then the board settles at about 50 °C; the heat of each state below" width="720">
+  <img src="images/thermal-transient.png" alt="The curves of the example's timeline three boots: the board's hottest cell and the board under U1 rise higher in each boot, U1's passes its 85 °C limit in all three, then the board settles at about 50 °C; the heat of each state below" width="720">
 </p>
 
 ### The settings
@@ -183,7 +183,7 @@ thermal:
       U1: {heat_capacity_j_per_mm3_k: 2.0e-3}     # per mm³ of its 3D model's box
     limits:
       max_board_c: 105.0         # the hottest cell of any layer (example)
-      max_part_c: {U1: 95.0}     # the board under a part (example)
+      max_part_c: {U1: 85.0}     # the board under a part (example)
 ```
 
 `states`, `timelines` and `dt_s` are needed, the rest is optional. A rail named in a state has the
@@ -247,7 +247,7 @@ confirm (`--confirm-large`, or `confirm_large` for an agent). A coarser `thermal
 
 ### Reading the results
 
-On the example (`three boots`; `cold start` holds both limits):
+On the example (`three boots`; in both timelines the board holds its limit and U1 fails):
 
 ```text
 Timeline three boots: 0–60 s boot, 60–90 s no heat, 90–150 s boot, 150–180 s no heat, 180–240 s boot, 240–900 s run; 1,800 steps of 0.5 s
@@ -259,7 +259,7 @@ Timeline three boots: 0–60 s boot, 60–90 s no heat, 90–150 s boot, 150–1
   ...
   time-step error at most about 3.13 °C, at 0.5 s on F.Cu at (41.50, 40.50) mm (against the same run at half the step, checked over the whole timeline); a smaller dt_s than 0.5 s lowers it, about in proportion
   PASS the board: 97.92 °C, limit 105 °C (thermal.transient.limits.max_board_c)
-  FAIL the board under U1: 96.07 °C, limit 95 °C, first over it at 229 s (thermal.transient.limits.max_part_c.U1)
+  FAIL the board under U1: 96.07 °C, limit 85 °C, first over it at 31 s (thermal.transient.limits.max_part_c.U1)
 ```
 
 The files, in `results/` next to the project or in `--out`: per timeline
@@ -278,7 +278,7 @@ and `max_rise_c` judge the settled temperature only (a warning says so when they
 - **Not judged**, never a pass: a timeline with a state whose power tree did not converge, a run whose
   energy does not balance, and a part without a curve (outside the board's outline).
 - The time-step error does not move the verdict. A maximum closer to its limit than that error gets a
-  warning, as U1's does in the example: lower `dt_s` before you trust such a verdict.
+  warning: lower `dt_s` before you trust such a verdict.
 - A limit on a part that is not on the board is refused before anything is solved.
 - Exit codes as for `solve`: 1 a limit exceeded, 3 a limit not judged, 0 otherwise.
 

@@ -116,7 +116,7 @@ def test_the_docs_block_loads():
     [block] = [b for b in re.findall(r"```yaml\n(.*?)```", text, re.S) if "transient:" in b]
     data = yaml.safe_load(block)
     t = Project.from_dict(data).thermal_transient
-    assert t.states["boot"].loads["+3V3"][0].ground_net == "GND" and t.max_part_c == {"U1": 95.0}
+    assert t.states["boot"].loads["+3V3"][0].ground_net == "GND" and t.max_part_c == {"U1": 85.0}
     assert set(data["thermal"]["transient"]) == set(BLOCK)            # every key is shown
 
 

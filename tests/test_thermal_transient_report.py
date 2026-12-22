@@ -2,6 +2,8 @@
 says and holds, against the engine's result on a small synthetic board; its script's pure functions in
 node. Synthetic boards only."""
 
+import copy
+import dataclasses
 import json
 import re
 import shutil
@@ -193,13 +195,13 @@ VERDICTS = [
 
 def test_verdicts_come_from_the_document_alone(solved, tmp_path, page):
     assert "Not judged: no temperature limit was set." in page and "<h3>Limits</h3>" not in page
-    assert page_data(page)["verdicts"] == []
+    assert page_data(page)["limits"] == []
     text = write(solved, tmp_path / "t.html", {"verdicts": VERDICTS})
     assert '<p class="verdict fail">FAIL: 1 of 2 limit(s) exceeded.</p>' in text
     table = text[text.index("<h3>Limits</h3>"):text.index('<div class="tt-error">')]
     assert "<td class=fail>FAIL</td><td>the project&#x27;s limit on &lt;U1&gt;</td>" in table
     assert "<td class=num>4.5</td>" in table and "<td>Board maximum</td>" in table
-    assert page_data(text)["verdicts"][0] == {"timeline": COLD, "target": "U1", "limit_c": 21.0}
+    assert page_data(text)["limits"][0] == {"timeline": COLD, "target": "U1", "limit_c": 21.0}
 
 
 def test_a_part_with_a_limit_always_has_its_curve_shown(solved, tmp_path, monkeypatch):
@@ -213,13 +215,43 @@ def test_a_part_with_a_limit_always_has_its_curve_shown(solved, tmp_path, monkey
     assert "Only 2 of 3 parts have a curve here" in text
 
 
-@pytest.mark.parametrize("statuses, words", [
-    (["pass", "pass"], "PASS: 2 limit(s) kept."),
-    (["pass", "not_judged"], "Not judged: 1 of 2 limit(s); 1 kept."),
-    (["fail", "not_judged"], "FAIL: 1 of 2 limit(s) exceeded. 1 not judged."),
-    ([], "Not judged: no temperature")])
-def test_an_unjudged_limit_is_never_a_pass(statuses, words):
-    assert report._thermal_verdict([{"status": s} for s in statuses])[0].startswith(words)
+FAILED, PASSED = VERDICTS
+UNJUDGED = {"timeline": WARM, "target": "U2", "limit_c": 80.0,
+            "source": "thermal.transient.limits.max_part_c.U2",
+            "reason": "the power tree of state <idle> did not converge"}
+
+
+@pytest.mark.parametrize("verdicts, not_judged, headline", [
+    ([PASSED], [], '<p class="verdict pass">PASS: 1 limit(s) kept.</p>'),
+    ([PASSED], [UNJUDGED], '<p class="verdict ">Not judged: 1 of 2 limit(s); 1 kept.</p>'),
+    ([], [UNJUDGED, {**UNJUDGED, "target": "board"}],
+     '<p class="verdict ">Not judged: 2 of 2 limit(s); 0 kept.</p>'),
+    ([FAILED], [UNJUDGED], '<p class="verdict fail">FAIL: 1 of 2 limit(s) exceeded. 1 not judged.</p>'),
+], ids=["pass", "pass and not judged", "all not judged", "fail and not judged"])
+def test_a_limit_not_judged_is_never_a_pass(solved, tmp_path, verdicts, not_judged, headline):
+    text = write(solved, tmp_path / "t.html", {"verdicts": verdicts, "not_judged": not_judged})
+    assert headline in text and "no temperature limit was set" not in text
+    assert ("PASS:" in text) is (headline.count("PASS") == 1)
+    reason = "<td class=muted>not judged: the power tree of state &lt;idle&gt; did not converge</td>"
+    assert text.count(reason) == len(not_judged)
+    if not_judged:                                         # its limit is drawn and its curve shown
+        d = page_data(text)
+        shown = [d["targets"][k]["name"] for k in d["first"]]
+        assert "U2" in shown and {"timeline": WARM, "target": "U2", "limit_c": 80.0} in d["limits"]
+
+
+def test_a_part_without_a_curve_does_not_stop_the_page(solved, tmp_path):
+    board, result = solved
+    bare = copy.copy(result)
+    bare.runs = {n: dataclasses.replace(r, parts=[p for p in r.parts if p.name != "J1"])
+                 for n, r in result.runs.items()}
+    d = page_data(write((board, bare), tmp_path / "t.html"))
+    names = [t["name"] for t in d["targets"] if t["kind"] == "part"]
+    assert names == ["U1", "U2"]
+    r = d["runs"][0]
+    row = [t["name"] for t in d["targets"]].index("U2")
+    got = values(r["curves"], (d["rows"], len(r["t"])), d["scale"])[row]
+    assert got == pytest.approx(result.runs[COLD].part("U2").max_c, abs=d["scale"]["step"])
 
 
 def test_the_tables_warnings_assumptions_and_heat_capacity(solved, tmp_path, page):
@@ -322,7 +354,7 @@ def test_the_script_reads_the_pages_curves_and_maps(solved, page, node_out):
 
 def test_the_script_names_the_states_and_bounds_their_number(node_out):
     assert node_out["states"] == ["boot", "boot", "idle", None, None]
-    assert node_out["bands"] == [[10, 20, "boot", False], [20, 40, "idle", False], [40, 60, "no power", True]]
+    assert node_out["bands"] == [[10, 20, "boot", False], [20, 40, "idle", False], [40, 60, "no heat", True]]
     assert node_out["merged"] == [400, "several states", 0, 200000]
 
 

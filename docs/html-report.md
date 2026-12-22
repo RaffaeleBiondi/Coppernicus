@@ -30,7 +30,7 @@ so you can send it to someone who does not have Coppernicus, or attach it to a d
   ([below](#the-tolerance-page)).
 - **Signal integrity:** `coppernicus si solve PROJECT --html` and `coppernicus si sweep PROJECT
   --html` write their own pages ([below](#the-signal-integrity-pages)).
-- **Thermal transient:** the board's temperature over time has its own page
+- **Temperature over time:** `coppernicus thermal-transient PROJECT --html` writes its own page
   ([below](#the-thermal-transient-page)).
 - **CI:** the GitHub Action attaches the report to every run, in the `coppernicus-results`
   artifact (see [CI](ci.md)).
@@ -196,11 +196,14 @@ solve's estimate. In CI, the Action's `tolerance` input writes it with the other
 
 ## The thermal transient page
 
-One page of the board's temperature over time, for every timeline of the project. From the top:
+`coppernicus thermal-transient PROJECT --html [PATH]` writes one page of the
+[board's temperature over time](thermal.md#temperature-over-time) (default
+`<out>/<project>_thermal_transient_report.html`), for every timeline solved. From the top:
 
 - **The verdict**, only against the temperature limits you set: each limit with the highest
-  temperature, when it was first exceeded and where the limit comes from. Without a limit the page
-  says *not judged*.
+  temperature, when it was first exceeded and where the limit comes from. A limit that could not be
+  judged is listed with its reason, and then the page says *not judged*, or *FAIL* when another limit
+  fails: never *PASS*. Without a limit it says *not judged* too.
 - **The time-step error** of each timeline, from the same run at half the time step: how much, when
   and where it was largest, and up to when it was checked. It is an accuracy, never a verdict. It
   does not cover the heat capacities, the convection or the grid.
@@ -289,7 +292,7 @@ PNG and CSV files but no page.
 - [Signal integrity](signal-integrity.md): single lines, their Z0, waveforms and verdicts.
 
 - [Power tree](power-tree.md): regulators, ground return, groups and verdicts.
-- [Board temperature](thermal.md): the electro-thermal solve of the power tree.
+- [Board temperature](thermal.md): the electro-thermal solve of the power tree, and the temperature over time.
 - [PDN impedance](ac-impedance.md): |Z|(f) at the probes, against your targets.
 - [Ripple and coupled noise](noise.md): a switcher's ripple and the noise in victim nets, against your margins.
 - [Tolerance stack-up](tolerance.md): each load's DC drop, accuracy, ripple and transient, against your tolerances.

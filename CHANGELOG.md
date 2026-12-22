@@ -16,7 +16,9 @@ results against your own judgement.
   part (CSV, PNG), maps at the instants you choose, a JSON summary. The parts' heat capacity comes from
   the box of their 3D model or from your number; the parts that add none (no 3D model, or marked DNP) are
   listed. The time-step error is always shown. Judged only against the limits you set
-  (`limits: max_board_c, max_part_c`), with the first instant over them. It is the board's temperature, not
+  (`limits: max_board_c, max_part_c`), with the first instant over them. `--html` writes an offline page:
+  the curves with a readout and zoom, the saved maps under a time slider, the timelines compared
+  ([html-report.md](docs/html-report.md#the-thermal-transient-page)). It is the board's temperature, not
   the chip's; the losses are fixed per state and the convection is one value for the run; the heat
   capacities are estimates, not calibrated. Example: `examples/transient`. Not in the app yet.
 
