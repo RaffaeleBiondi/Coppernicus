@@ -61,11 +61,12 @@ ambiguous), 2 on an error. ``si extract`` judges each section's Z0, with its est
 error, against the channel's ``limits: {z0_min_ohm, z0_max_ohm}``: 0 every judged section inside
 them (or no Z0 limit set: nothing judged), 1 a section's band outside them, 3 a section with a
 limit not judged (across a limit, no reference, no reliable estimate...) or, at the accuracy target,
-a driver whose IBIS file is not in the IBIS library (nothing is extracted), 2 on an error, a blocked
-channel included (an unconfirmed reference net or series value, a series value whose board Value
-changed since it was confirmed, an engine error while it was solved: that channel is not extracted,
-the others are; with ``--json`` the full document is printed, each blocked channel's entry carrying
-its error); precedence 2, 1, 3, 0. Short stretches are listed, never judged; the extraction's
+a driver whose IBIS file is not in the IBIS library or cannot be used (nothing is extracted), 2 on
+an error, a blocked channel included (an unconfirmed reference net or series value, a series value
+whose board Value changed since it was confirmed, an engine error while it was solved: that channel
+is not extracted, the others are; with ``--json`` the full document is printed, each blocked
+channel's entry carrying its error); precedence 2, 1, 3, 0. Short stretches are listed, never
+judged; the extraction's
 accuracy is reported, never a fail. It meshes with the rust mesher only (no ``--mesher``).
 ``si solve`` runs each channel's transient (Task 2.6) and judges its receivers against their
 thresholds and the channel's limits, with its Z0 sections as ``si extract`` judges them: 0 every
@@ -978,7 +979,7 @@ def _cmd_si_extract(args) -> int:
                                  target_pct=args.target)
     except ServiceError as e:
         code = _fail(args, e.code, e.message, e.hint)
-        if e.code != "si_ibis_not_in_library":
+        if e.code not in ("si_ibis_not_in_library", "si_ibis_invalid"):
             return code
         print(f"  hint: {e.hint}", file=sys.stderr)       # the ways out
         return EXIT_NOT_JUDGED                            # as si solve (3.3)

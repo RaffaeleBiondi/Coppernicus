@@ -149,6 +149,8 @@ numbers are the same (see [The same numbers](#the-same-numbers)).
    buffer (the driver's corners too), and each receiver's thresholds (from the IBIS model, a JESD8
    preset, or your own Vinl and Vinh). **IBIS library…** opens the library window to import,
    list and inspect files; a model whose file is not in the library says so and offers **Import**.
+   **Extract lines** (at the target) and **Solve SI** ask for a missing file too: import it, then start
+   the run again; a file that is not the one the project names is said to be another one.
    Nothing is prefilled. The **Stimulus**, **Limits** and **Sweep** tabs set the project's `stimulus`,
    `limits` and `sweeps`; a limit left empty is not judged.
 4. **Level.** The **Level** box above the buttons chooses the extraction level for the next runs:
@@ -744,7 +746,9 @@ given a default one: it runs the quick level instead, its sections judged agains
 document says so (a warning, an assumption and `target.fallback`). A driver whose model file is not in
 your IBIS library is different: `si extract` at the target stops before any solve, for every channel
 asked (`si_ibis_not_in_library`, exit 3), and names the file. Import it with `coppernicus si ibis import
-FILE`, or ask for the quick level with `--quick`.
+FILE`, or ask for the quick level with `--quick`. A file that is there but cannot be used (changed since
+its import, not valid, in a library folder that is refused) stops the run in the same way
+(`si_ibis_invalid`, exit 3), with its own reason and remedy.
 
 **The cells.** Each piece of the line (the walk's sections, split while they vary along their length)
 gets an 8h profile: the 8h solves of its start, middle and end cuts, averaged per length (Simpson on

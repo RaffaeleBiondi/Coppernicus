@@ -95,7 +95,8 @@ piece may be longer), each Z0 judged as its average +- its stated error (faster 
 seconds warm; at the target's cells a piece without a reliable estimate is not judged whatever its
 length, its cell is split around it); a channel with no edge time runs the quick level and says so (its
 target.fallback), but si_extract stops with si_ibis_not_in_library, before any solve, when the driver's
-model file is not in the library: show the user the hint's ways out. Never invent an edge time.
+model file is not in the library (si_ibis_invalid when it cannot be used): show the user the hint's ways
+out. Never invent an edge time.
 target_pct 0 runs the full level (the reference) even when the project sets si.options.target_pct.
 Change quick_error_pct, merge_tolerance_pct or target_pct only when the user asks.
 Units are in every key name (_v, _mv, _a, _a_mm2, _mm, _w, _pct). Coordinates are mm in

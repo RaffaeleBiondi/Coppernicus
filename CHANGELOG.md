@@ -65,8 +65,11 @@ results against your own judgement.
   when the temperature is not judged.
 - **SI accuracy target: a missing IBIS file stops the run instead of falling back to the quick level.**
   When the project names a driver model file that is not in your IBIS library, `si extract` at the target
-  (command line, MCP, app) solves nothing and names the file, the import command and the quick level. A
-  channel that has no edge time for another reason still runs the quick level and says so.
+  (command line, MCP, app) solves nothing and names the file, the import command and the quick level. The
+  same goes for a file that cannot be used (changed since its import, not valid, a library folder that is
+  refused), with its own reason and remedy. A channel that has no edge time for another reason still runs
+  the quick level and says so. In the app, Extract lines and Solve SI ask for the missing file: **Import a
+  file…** or **Cancel**.
 - In the app, a PNG written by a run keeps its light colours when a plot is redrawn meanwhile.
 - In the app, Reload board asks before it drops a new channel that is not in the project yet.
 - **The conductor-loss estimate no longer changes between reliable and not reliable with the mesh.**

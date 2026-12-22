@@ -304,6 +304,7 @@ class SiSetupPanel(QWidget):
         self._library: Optional[Dict[str, Any]] = None
         self._inspected: Dict[str, Dict[str, Any]] = {}   # ibis_inspect by sha256
         self.ibis_window = None
+        self.missing_dialog = None                        # a run stopped by a file not in the library
         self.setup_area = QWidget()
         layout = QVBoxLayout(self.setup_area)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -327,6 +328,7 @@ class SiSetupPanel(QWidget):
         self.setup_changed.connect(window.si.setup_changed)
         window.si.proposed.connect(self._proposed)
         window.si.failed.connect(self._failed)
+        window.si.file_missing.connect(self._file_missing)
         window.si.cancelled.connect(lambda job: job == "propose" and self._drop_pending("Proposal cancelled"))
         window.si.busy_changed.connect(self._busy_changed)
         nets = getattr(window, "nets", None)
@@ -1493,6 +1495,27 @@ class SiSetupPanel(QWidget):
         self._inspected.clear()
         self._win.si.library_changed()
         self.refresh()
+        if self.missing_dialog is not None:
+            self.missing_dialog.library_changed()
+
+    def _file_missing(self, job: str, channels) -> None:
+        """A run stopped by a model file not in the library: ask for it (``ibis_missing``); "" ends the
+        question."""
+        from coppernicus.app import ibis_missing as IM
+        if self.missing_dialog is not None:
+            self.missing_dialog.reject()                  # _question_over drops it
+        project = self._win.project
+        refs = IM.absent(project, IM.files_of(project, job, channels)) if job else []
+        if refs:
+            self.missing_dialog = IM.MissingIbisDialog(self, self._win, refs)
+            self.missing_dialog.finished.connect(self._question_over)
+            self.missing_dialog.show()
+            self.missing_dialog.raise_()
+
+    def _question_over(self) -> None:
+        if self.missing_dialog is not None:
+            self.missing_dialog.deleteLater()
+            self.missing_dialog = None
 
     def import_ibis_file(self, path: str) -> Optional[Dict[str, Any]]:
         """Import ``path`` into the IBIS library (the Import button's, after its file dialog)."""

@@ -873,13 +873,13 @@ def test_the_full_level_on_a_project_that_sets_the_target_from_the_cli_and_mcp(t
 
 # ---------------------------------------------------------------------- the project's IBIS file is missing
 
-def _missing_ibis_project(tmp_path, *, target_pct=None, others=()):
+def _missing_ibis_project(tmp_path, *, target_pct=None, others=(), file="x.ibs", sha256="0" * 64):
     """A channel whose driver's model file, x.ibs, is not in the IBIS library (an empty one)."""
     import yaml
     S.save_snapshot(S.microstrip_board(), tmp_path / "board.kipi.json")
     driver = {"pin": "U1.1", "confirmed": True, "model": "io", "buffer": "OUT"}
     si = {"channels": [T._line_channel("IO", driver=driver), *others],
-          "models": [{"name": "io", "ibis": {"library": "x.ibs", "sha256": "0" * 64}}]}
+          "models": [{"name": "io", "ibis": {"library": file, "sha256": sha256}}]}
     if target_pct is not None:
         si["options"] = {"target_pct": target_pct}
     path = tmp_path / "p.coppernicus.yml"
@@ -951,3 +951,105 @@ def test_the_cli_exits_3_and_mcp_returns_the_error_for_a_missing_ibis_file(tmp_p
     text = json.dumps(result.structured_content) + "".join(getattr(c, "text", "") for c in result.content)
     assert "si_ibis_not_in_library" in text
     _names_the_file_and_the_ways_out(text, text)
+
+
+@pytest.mark.parametrize("what, cause, remedy", [
+    ("changed", "has changed since it was imported", "import x.ibs again"),
+    ("invalid", "is not a valid IBIS file", "ask its vendor for a valid one"),
+    ("refused", "never go into a board project", "outside every project"),
+])
+def test_an_ibis_file_that_cannot_be_used_stops_a_target_run_too(tmp_path, tmp_path_factory, monkeypatch,
+                                                                 capsys, what, cause, remedy):
+    """In the library but changed since its import, not an IBIS file, or in a folder that is refused: the same
+    stop as a missing file, before any solve, with its own reason and remedy; exit 3."""
+    import hashlib
+    import json
+
+    from coppernicus import cli
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as service
+    data = b"not an IBIS file"
+    sha = hashlib.sha256(b"as imported" if what == "changed" else data).hexdigest()
+    path = _missing_ibis_project(tmp_path, sha256=sha, others=[T._line_channel("OK")])
+    library = (tmp_path if what == "refused" else tmp_path_factory.mktemp("ibis")) / "library"
+    (library / sha).mkdir(parents=True)
+    (library / sha / "x.ibs").write_bytes(data)
+    monkeypatch.setenv("COPPERNICUS_IBIS_LIBRARY", str(library))
+    monkeypatch.setattr(service, "_extract", lambda *a, **k: pytest.fail("solved"))
+    for run in (service.si_extract_estimate, service.si_extract):
+        with pytest.raises(ServiceError) as e:
+            run(path, target_pct=5)
+        assert e.value.code == "si_ibis_invalid"
+        assert "nothing was extracted" in e.value.message and "channel IO" in e.value.message
+        assert cause in e.value.message and remedy in e.value.hint and "--quick" in e.value.hint
+    args = ["si", "extract", str(path), "--target", "5", "--json", "--out", str(tmp_path / "o")]
+    assert cli.main(args) == 3
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["error"]["code"] == "si_ibis_invalid"
+    assert cause in captured.err and remedy in captured.err
+
+
+def test_a_missing_and_a_damaged_file_are_both_named(tmp_path, tmp_path_factory, monkeypatch):
+    """Two drivers, one file missing, one that does not read: both reasons, both remedies."""
+    from coppernicus.service import ServiceError
+    from coppernicus.service import si as service
+    monkeypatch.setenv("COPPERNICUS_IBIS_LIBRARY", str(tmp_path_factory.mktemp("ibis") / "library"))
+    path = _missing_ibis_project(tmp_path, others=[T._line_channel("OK")])
+    real = service.channel_edge_s
+    text = "[Model] IO cannot be read"
+    broken = service._IbisProblem("si_ibis_invalid", text, "ask for a valid file", cause=text)
+
+    def edge(board, project, ch):
+        if ch.name == "OK":
+            raise broken
+        return real(board, project, ch)
+    monkeypatch.setattr(service, "channel_edge_s", edge)
+    with pytest.raises(ServiceError) as e:
+        service.si_extract(path, target_pct=5)
+    assert e.value.code == "si_ibis_not_in_library"
+    assert "channel IO" in e.value.message and "channel OK: [Model] IO cannot be read" in e.value.message
+    for words in ("si ibis import x.ibs", "ask for a valid file", "--quick"):
+        assert words in e.value.hint
+    assert e.value.hint.count("--quick") == 1
+
+
+def test_a_damaged_model_stops_the_target_run(tmp_path, tmp_path_factory, monkeypatch):
+    """The file reads as IBIS but the driver's own [Model] does not: the file's problem, so a stop."""
+    import dataclasses
+    import hashlib
+
+    from coppernicus.engine.si.ibis import assembly
+    from coppernicus.service import ServiceError
+    from coppernicus.service import ibis as IB
+    from coppernicus.service import si as service
+    source = Path(__file__).resolve().parents[1] / "examples" / "si" / "synthetic_io33.ibs"
+    monkeypatch.setenv("COPPERNICUS_IBIS_LIBRARY", str(tmp_path_factory.mktemp("ibis") / "library"))
+    IB.import_ibis(source)
+    path = _missing_ibis_project(tmp_path, file=source.name,
+                                 sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+    real = assembly.assemble_pin
+
+    def damaged(*a, **k):
+        ap = real(*a, **k)
+        return dataclasses.replace(ap, issues=(assembly.AssemblyIssue(
+            "ibis_model_error", "[Ramp] cannot be read", source.name, "", "1", (), "ask for a valid file"),))
+    monkeypatch.setattr(assembly, "assemble_pin", damaged)
+    with pytest.raises(ServiceError) as e:
+        service.si_extract_estimate(path, target_pct=5)
+    assert e.value.code == "si_ibis_invalid" and "[Ramp] cannot be read" in e.value.message
+    assert "ask for a valid file" in e.value.hint and "--quick" in e.value.hint
+
+
+def test_a_wrong_buffer_name_is_no_file_problem(tmp_path, tmp_path_factory, monkeypatch):
+    """The file is there and valid; the project names a buffer it does not have: no edge time, as before."""
+    import hashlib
+
+    from coppernicus.service import ibis as IB
+    from coppernicus.service import si as service
+    source = Path(__file__).resolve().parents[1] / "examples" / "si" / "synthetic_io33.ibs"
+    monkeypatch.setenv("COPPERNICUS_IBIS_LIBRARY", str(tmp_path_factory.mktemp("ibis") / "library"))
+    IB.import_ibis(source)
+    path = _missing_ibis_project(tmp_path, file=source.name,
+                                 sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+    [io] = service.si_extract_estimate(path, target_pct=5)["channels"]
+    assert io["text"].startswith("accuracy target without an edge time, so the quick level: ")
