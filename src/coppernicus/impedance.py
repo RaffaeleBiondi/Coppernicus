@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from coppernicus.figure_lock import writes_figure
 from coppernicus.project import Probe
 from coppernicus.results import ImpedanceResult, ProbeImpedance
 
@@ -397,6 +398,7 @@ def draw_impedance(ax, r: ImpedanceResult) -> None:
     ax.legend(fontsize=7, loc="best")
 
 
+@writes_figure
 def write_png(r: ImpedanceResult, path, dpi: int = 120) -> Path:
     """The |Z|(f) plot of :func:`draw_impedance` as a PNG (headless)."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg

@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from coppernicus.figure_lock import writes_figure
 from coppernicus.project import CUSTOM_PRESET
 from coppernicus.results import NoiseResult, VictimResult
 
@@ -406,6 +407,7 @@ def draw_waveforms(fig, r: NoiseResult) -> None:
                       f"{words}; ripple never judged", fontsize=10)
 
 
+@writes_figure
 def write_png(r: NoiseResult, path, dpi: int = 110) -> Path:
     """The waveforms of :func:`draw_waveforms` as a PNG (headless)."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -457,6 +459,7 @@ def draw_field_map(ax, r: NoiseResult, kind: str, outline: Sequence[Any] = ()) -
     return img
 
 
+@writes_figure
 def write_field_png(r: NoiseResult, kind: str, path, outline: Sequence[Any] = (),
                     dpi: int = 110) -> Path:
     """The field map of :func:`draw_field_map` as a PNG with its colour bar (headless)."""

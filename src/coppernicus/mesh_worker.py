@@ -13,10 +13,13 @@ One thing runs before it: spawn re-imports the parent's main module (as ``__mp_m
 KiPI at module level, so Triangle is not loaded first there. A main module that imports
 :mod:`coppernicus.engine` at the top would load Triangle before :func:`start`.
 
-``COPPERNICUS_MESH_WORKER_TRACE``: a file each worker appends one JSON line to once it has
-started. The line holds its pid, the mesher installed, the settings, whether KiPI's mesher or
-Triangle had been imported before :func:`start` ran, and what the 3D view meshes with there. It
-is for the tests and for diagnostics.
+``COPPERNICUS_MESH_WORKER_TRACE``: a folder each worker writes one JSON file to once it has
+started (``<pid>-<random>.json``, complete as soon as it has that name; :func:`read_trace` reads
+them). It holds its pid, the mesher installed, the settings, whether KiPI's mesher or Triangle had
+been imported before :func:`start` ran, and what the 3D view meshes with there. It is for the tests
+and for diagnostics. One file per worker because appending to a shared one is not safe on Windows:
+there an append is a seek to the end and then a write, so two workers starting together can write
+over each other.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 
 TRACE_ENV = "COPPERNICUS_MESH_WORKER_TRACE"
 
@@ -49,15 +53,30 @@ def start(spec, *kipi_args) -> None:
 
 
 def _trace(spec, installed, early) -> None:
-    path = os.environ.get(TRACE_ENV)
-    if not path:
+    folder = os.environ.get(TRACE_ENV)
+    if not folder:
         return
     line = {"pid": os.getpid(), "installed": installed,
             "settings": spec["settings"] if spec is not None else None,
             "options": spec["options"] if spec is not None else None, "early": early,
             "view_triangle": _view_triangle()}
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(line) + "\n")
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f"{os.getpid()}-", suffix=".tmp", dir=folder)
+    with open(fd, "w", encoding="utf-8") as f:
+        json.dump(line, f)
+    os.replace(tmp, tmp[:-len(".tmp")] + ".json")      # a reader never sees it half written
+
+
+def read_trace(folder) -> list:
+    """What the workers wrote to ``folder`` so far, one dict per worker started (no order)."""
+    if not os.path.isdir(folder):
+        return []
+    out = []
+    for name in sorted(os.listdir(folder)):
+        if name.endswith(".json"):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                out.append(json.load(f))
+    return out
 
 
 def _view_triangle():
