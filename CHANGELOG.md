@@ -47,6 +47,10 @@ results against your own judgement.
 - **SI accuracy target: a cut that cannot be taken at a grown window no longer stops the channel**: its
   cell stays at the starting window and is not judged.
 - The target's warning about sections at the window cap counts each section once, not once per cell.
+- **`solve --thermal` no longer passes a temperature limit when heat is missing**: with a load no copper
+  path reaches, or a power tree that did not converge, a limit that is not exceeded is not judged (exit 3)
+  and the reason names the load; a limit exceeded still fails. The tables no longer write "pass" on a layer
+  when the temperature is not judged.
 - In the app, a PNG written by a run keeps its light colours when a plot is redrawn meanwhile.
 - In the app, Reload board asks before it drops a new channel that is not in the project yet.
 

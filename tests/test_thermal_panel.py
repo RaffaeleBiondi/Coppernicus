@@ -3,6 +3,7 @@ map's readouts show, and the options form against ``project.thermal``. Pure logi
 window checks run in a child process (see tests/test_app_window.py)."""
 
 import math
+import os
 
 import numpy as np
 import pytest
@@ -81,6 +82,27 @@ def test_layer_rows_fail_over_a_limit_and_pass_only_when_judged():
     assert [r[-1] for r in layer_rows(summary())] == ["not judged", "not judged"]          # no limits
     stuck = layer_rows(summary(limits={"max_rise_c": 15.0}), stuck={"GND"})
     assert [r[-1] for r in stuck] == ["FAIL", "not judged"]                     # its group did not converge
+
+
+def test_no_layer_passes_when_a_loads_heat_is_missing():
+    tree = TreeResult(thermal=board_temperature(), thermal_limits={"max_temp_c": 40.0},
+                      not_reached=["U9 (3 A)"])
+    doc = thermal_summary(tree)
+    assert doc["verdict"] == "fail" and [r[-1] for r in layer_rows(doc)] == ["FAIL", "not judged"]
+    tree.thermal_limits = {"max_temp_c": 90.0}
+    doc = thermal_summary(tree)
+    assert doc["verdict"] == "not_judged" and "U9 (3 A)" in doc["verdict_note"]
+    assert [r[-1] for r in layer_rows(doc)] == ["not judged"] * 2
+    run_in_window(f'''
+        import sys
+        sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r})
+        from test_thermal_panel import board_temperature
+        from coppernicus.results import TreeResult
+        window.tree = TreeResult(thermal=board_temperature(), thermal_limits={{"max_temp_c": 90.0}},
+                                 not_reached=["U9 (3 A)"])
+        for text in (window._tree_verdict(), window._thermal_verdict_html()):
+            assert "not judged" in text.lower() and "U9 (3 A)" in text, text
+    ''')
 
 
 def test_load_rows_compare_the_drop_at_the_ambient_with_the_electro_thermal_one():

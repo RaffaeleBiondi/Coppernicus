@@ -42,7 +42,13 @@ from coppernicus.engine.part_bodies import part_bodies
 from coppernicus.engine.pisetup import to_pisetup
 from coppernicus.engine.solve import Cancelled
 from coppernicus.engine.thermal import ThermalMatrix, thermal_matrix, thermal_settings, thermal_size
-from coppernicus.engine.tree import check_grounds, explain_tree_error, kipi_tree_warnings, outer_converged
+from coppernicus.engine.tree import (
+    check_grounds,
+    explain_tree_error,
+    kipi_tree_warnings,
+    loads_not_reached,
+    outer_converged,
+)
 from coppernicus.project import Project
 from coppernicus.results import TemperatureMap
 from coppernicus.thermal_transient import (
@@ -221,10 +227,7 @@ def _solve_states(board: Board, project: Project, request: ThermalTransientReque
         if bad:
             warnings.append(f"State {name}: {', '.join(bad)} did not converge: its heat is the last "
                             "iteration's")
-        # What each load should draw less what it does: KiPI leaves out one without a copper path.
-        asked = {load.name: abs(load.total_current()) for load in setup.loads}
-        lost = {ld.name: asked.get(ld.name, 0.0) - abs(ld.current) for ld in tree.loads}
-        lost = [f"{ref} ({amps:.4g} A)" for ref, amps in lost.items() if amps > 1e-9 * asked[ref]]
+        lost = loads_not_reached(setup, tree)
         if lost:
             warnings.append(f"State {name}: no copper path reaches {', '.join(lost)}, so their heat is "
                             "missing and the temperatures are too low.")
