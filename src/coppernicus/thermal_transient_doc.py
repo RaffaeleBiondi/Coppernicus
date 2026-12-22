@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from coppernicus.figure_lock import writes_figure
 from coppernicus.maps import safe_file_name
 from coppernicus.thermal_transient import (
     MIN_STATE_STEPS,
@@ -363,6 +364,7 @@ def _plain(text: str) -> str:
     return text.replace("$", r"\$")
 
 
+@writes_figure
 def write_curves_png(result: ThermalTransientResult, options: ThermalTransientOptions, run: ThermalRun,
                      path) -> Path:
     """The timeline's temperatures (the hottest cell, the probes, the parts with a limit and the
@@ -408,6 +410,7 @@ def map_scale(result: ThermalTransientResult) -> Tuple[float, float]:
     return min(float(np.nanmin(m.t_c)) for m in maps), max(m.peak_c for m in maps)
 
 
+@writes_figure
 def write_maps_png(run: ThermalRun, saved: SavedMaps, scale: Tuple[float, float], path,
                    outline: Sequence[np.ndarray] = ()) -> Path:
     """The saved layers side by side at one instant, on ``scale``; each one's hottest cell marked."""
