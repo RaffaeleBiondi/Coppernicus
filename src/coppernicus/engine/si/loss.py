@@ -180,6 +180,7 @@ from scipy.optimize import brentq, minimize_scalar
 from shapely.geometry.polygon import orient
 
 from coppernicus.engine.si.xsection import (
+    ROLE_FLOATING,
     ROLE_SIGNAL,
     TOUCH_MM,
     CrossSection,
@@ -629,12 +630,24 @@ def _truncation_pct(s_2h: float, s_box: float, s_box_2: Optional[float]) -> Tupl
     return d1 + d2 / (1.0 - ratio), None
 
 
+def _line_excited(section: CrossSection) -> CrossSection:
+    """``section`` with every signal but the line (the first) floating. S's other signals carry no net charge
+    (:func:`_level_factors`), which is what a floating conductor is, so S is the same (to round-off, on the
+    same mesh) from one excitation instead of one per signal: on a cut with tens of neighbours the solve
+    takes a fraction of the memory."""
+    line = next(i for i, c in enumerate(section.conductors) if c.role == ROLE_SIGNAL)
+    return replace(section, conductors=tuple(
+        replace(c, role=ROLE_FLOATING) if i != line and c.role == ROLE_SIGNAL else c
+        for i, c in enumerate(section.conductors)))
+
+
 def _box_check(section: CrossSection, settings: MeshSettings) -> Tuple[VacuumSolve, VacuumSolve, VacuumSolve]:
-    """The vacuum solves of ``section`` in its own box, in the box ×2 and in the box ×4 (the extractor's
-    enlarged cuts), on one mesh with the size field ``settings`` (module docstring)."""
+    """The vacuum solves of ``section`` (the line excited alone, :func:`_line_excited`) in its own box, in the
+    box ×2 and in the box ×4 (the extractor's enlarged cuts), on one mesh with the size field ``settings``
+    (module docstring)."""
     big = enlarged(section)
     big_2 = enlarged(big)
-    return solve_vacuum_nested(big_2, (section.box, big.box), settings)       # type: ignore[return-value]
+    return solve_vacuum_nested(_line_excited(big_2), (section.box, big.box), settings)       # type: ignore[return-value]
 
 
 def _total(result: Union[CrossSectionResult, VacuumSolve]) -> float:
@@ -675,9 +688,10 @@ def skin_factor_of_section(section: CrossSection, settings: Optional[MeshSetting
     control = ErrorControl() if control is None else control
     fine = resolved(section, MeshSettings() if settings is None else settings)
     base, *larger = _box_check(section, fine.refined(1.0 / LEVEL_RATIO))
-    levels = [solve_vacuum_nested(section, (), fine.refined(LEVEL_RATIO ** -k))[0]
+    alone = _line_excited(section)
+    levels = [solve_vacuum_nested(alone, (), fine.refined(LEVEL_RATIO ** -k))[0]
               for k in range(control.levels - 1, 1, -1)]
-    levels += [base, solve_vacuum_nested(section, (), fine)[0]]
+    levels += [base, solve_vacuum_nested(alone, (), fine)[0]]
     per = [_level_factors(r) for r in levels]
     return _skin_factor(section, per, (levels[-2].field_edge_mm, levels[-1].field_edge_mm),
                         (float(np.sum(per[-2][0])), *(_total(r) for r in larger)), None)

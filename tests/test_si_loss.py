@@ -707,6 +707,29 @@ def test_nested_vacuum_solves_are_the_boxes_own_solves():
 
 
 @needs_rust
+def test_one_excitation_gives_the_factor_of_all_signals(monkeypatch):
+    """The other signals carry no net charge in S, as floating copper does: the solves excite the line alone
+    (their memory does not grow with the number of neighbours) and S is the one of a solve per signal."""
+    section = _neighbour_and_mask(False)
+    asked, original = [], loss.solve_vacuum_nested
+
+    def heard(sec, *args, **kwargs):
+        asked.append([c.role for c in sec.conductors].count("signal"))
+        return original(sec, *args, **kwargs)
+    monkeypatch.setattr(loss, "solve_vacuum_nested", heard)
+    alone = loss.skin_factor_of_section(section)
+    assert asked and set(asked) == {1}
+    asked.clear()
+    monkeypatch.setattr(loss, "_line_excited", lambda s: s)
+    each = loss.skin_factor_of_section(section)
+    assert set(asked) == {2}
+    assert alone.levels_per_m == pytest.approx(each.levels_per_m, rel=1e-9)
+    for k in ("factor_per_m", "box_base_per_m", "box_per_m", "box_2_per_m", "error_pct"):
+        assert getattr(alone, k) == pytest.approx(getattr(each, k), rel=1e-6)
+    assert [p.name for p in alone.parts] == [p.name for p in each.parts]
+
+
+@needs_rust
 def test_a_box_check_that_cannot_be_solved_is_not_reliable(monkeypatch):
     """The box check failing never passes for a decay: the estimate is not reliable and says why, with the
     extraction's own box changes as numbers."""
