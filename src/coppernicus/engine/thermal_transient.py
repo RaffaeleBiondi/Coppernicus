@@ -552,7 +552,7 @@ def _assumptions(project: Project, request: ThermalTransientRequest, m: ThermalM
         f"Time: implicit Euler, a step of at most {request.dt_s:g} s. Time scale of the whole board (heat "
         f"capacity / conductance to the ambient): {tau:.4g} s. It follows the estimated heat capacities and "
         "convection and is not calibrated against a measurement.",
-        "Not modelled: heat sinks, enclosures, mounting hardware and edge clamps (convection only); part "
+        "Not modelled: heat sinks, enclosures, screws, standoffs and edge clamps (convection only); part "
         "packages and junction temperatures; the solder mask's and silkscreen's heat capacity.",
         *notes,
     ]
