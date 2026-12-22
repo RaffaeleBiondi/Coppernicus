@@ -38,6 +38,9 @@ results against your own judgement.
 
 ### Fixed
 
+- **The app's result cards show all their text**, a loss warning included, where the window was too short.
+- **The app's Channel page:** the Z0 column sits beside the leg, the columns can be resized, and the plots'
+  legends no longer cover the Z0 line or a label.
 - **The app's Z0 profile shows its line on the dark theme.** A step that passed was drawn near-black on
   the dark panel.
 - **SI accuracy target: a section's coupling window is decided for the whole section**, as at the full
