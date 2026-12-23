@@ -581,7 +581,7 @@ def _pair_sections(geometry, impedances: Sequence[Any], p: str, n: str, offsets:
             zodd_ohm=z.zodd, zeven_ohm=z.zeven, zdiff_ohm=z.zdiff, zcm_ohm=z.zcm,
             zdiff_error_ohm=z.zdiff_error, zcm_error_ohm=z.zcm_error,
             error_reliable=bool(z.error_reliable), symmetric=bool(z.symmetric),
-            blocking=_not_modelled(s), path=span.path))
+            blocking=_not_modelled(s), path=span.path, error_reason=z.reason))
     return out
 
 
@@ -589,8 +589,8 @@ def _not_modelled(section) -> List[str]:
     """Why a coupled section is not judged whatever its error: no return path under it, or other copper
     between P and N (held at 0 V, it hides most of their coupling, which its own signal would pass on)."""
     out = ["no copper of a confirmed reference net under the pair"] if section.no_reference else []
-    return out + [f"copper of {net} lies between P and N: only held at 0 V, not modelled as a line"
-                  for net in dict.fromkeys(x.net for x in getattr(section, "between", ()))]
+    return out + [f"copper of {x.net} lies between P and N over {x.length_mm:.4g} mm: only held at 0 V, not "
+                  "modelled as a line" for x in section.between]
 
 
 @dataclass(frozen=True)
@@ -604,6 +604,7 @@ class _Z:
     zcm_error: float
     symmetric: bool
     error_reliable: bool
+    reason: str = ""
 
 
 def _couple(ctx: G.Context, w: _Work, said) -> None:
@@ -623,7 +624,7 @@ def _couple(ctx: G.Context, w: _Work, said) -> None:
     if said is not None:
         said(name, {**w.estimate, "stage": "coupled"})
     w.sections = _pair_sections(
-        w.coupled.geometry, [_Z(*_impedances(m), error_reliable=bool(m.error_reliable))
+        w.coupled.geometry, [_Z(*_impedances(m), error_reliable=bool(m.error_reliable), reason=m.reason)
                              for m in w.coupled.matrices], p, n, _line_offsets(w.p, w.lines[p]))
     w.warnings += w.coupled.doubts
     if not sections:
@@ -765,9 +766,7 @@ def _result(w: _Work, project: Project, super_quick: bool) -> PR.PairResult:
     notes = list(w.coupled.geometry.assumptions) + [a for b in w.built.values() for a in b.assumptions]
     return PR.PairResult(w.pair.name, members[0], members[1], w.sections, dataclasses.asdict(w.pair.limits),
                          [a.doc() for a in w.across], w.corners, super_quick, notes, w.warnings + own,
-                         open_points=[*w.coupled.doubts, *(
-                             f"{s.start_mm:.4g} to {s.end_mm:.4g} mm: {x}"
-                             for s in w.sections for x in s.blocking)])
+                         open_points=list(w.coupled.doubts))
 
 
 def _not_solved(name: str, e: BaseException) -> Dict[str, Any]:

@@ -73,14 +73,15 @@ ASSUMPTIONS = (
     "Zdiff = 2 Zodd and Zcm = Zeven / 2 of each coupled section, from its two-conductor L and C. Members "
     "that are not equal there have no odd and even mode: their values are an approximation, not judged.",
     "Every other net beside the pair is held at 0 V in those matrices: Zdiff and Zcm are the pair's with "
-    "quiet neighbours. A neighbour that switches moves them and couples noise (si crosstalk, with the pair "
-    "as the victim).",
+    "quiet neighbours. A neighbour that switches moves them and couples noise into the pair: neither is in "
+    "this result.",
     "Lengths are track lengths from the driver to the receiver. The coupled length is the sum of the coupled "
     "sections; the rest of each line is uncoupled: it is simulated as a single line, has no Zdiff and is "
     "never judged.",
     "The delay of P and of N, and their difference (N less P), are each line's own, extracted alone, without "
     "via barrels, pads and loads. The skew is measured on the waveforms: the time between the two lines' own "
-    "50 % crossings at the receiver, the worst edge.",
+    "50 % crossings at the receiver, the worst edge. It holds the drivers' own too: a buffer that falls "
+    "sooner than it rises gives one to equal lines.",
     "The skew's error adds, all in absolute value: the voltage error (the accepted time step's and the one "
     "of joining short coupled sections) divided by each line's slope at its 50 % crossing; and, for every "
     "stretch where P or N runs alone, its delay times the extraction's stated error. Where equal members run "
@@ -112,7 +113,8 @@ class PairMember:
 class PairSection:
     """One coupled section: its span on P in mm from P's driver, its copper and its impedances with their
     absolute errors (None: not computed). ``blocking``: why it cannot be judged whatever its error.
-    ``path``: which of P's paths it is on (a line with series parts or branches has several)."""
+    ``path``: which of P's paths it is on (a line with series parts or branches has several).
+    ``error_reason``: why the errors are no bound."""
     index: int
     start_mm: float
     end_mm: float
@@ -131,6 +133,7 @@ class PairSection:
     symmetric: bool
     blocking: List[str] = field(default_factory=list)
     path: Optional[int] = None
+    error_reason: str = ""
 
 
 @dataclass
@@ -203,15 +206,16 @@ def _amount(value: float, unit: str) -> str:
 
 
 def judge_band(value: Optional[float], error: Optional[float], reliable: bool, low: Optional[float],
-               high: Optional[float], *, unit: str, blocking: Sequence[str] = ()) -> Tuple[str, str]:
+               high: Optional[float], *, unit: str, blocking: Sequence[str] = (), error_reason: str = ""
+               ) -> Tuple[str, str]:
     """The verdict of ``value`` ± ``error`` against the limits set (one may be None), and why ("" for a
-    pass)."""
+    pass). ``error_reason``: why ``error`` is not reliable."""
     if blocking:
         return NOT_JUDGED, "; ".join(blocking)
     if not _finite(value):
         return NOT_JUDGED, "no value"
     if not reliable or not _finite(error):
-        return NOT_JUDGED, "no reliable error (not a bound)"
+        return NOT_JUDGED, "no reliable error (not a bound)" + (f": {error_reason}" if error_reason else "")
     lo, hi = value - abs(error), value + abs(error)                              # type: ignore[operator]
     band = f"{_amount(value, unit)} ± {_amount(abs(error), unit)}"               # type: ignore[arg-type]
     if low is not None and hi < low:
@@ -263,7 +267,7 @@ def _section_entries(r: PairResult) -> Tuple[List[Dict[str, Any]], List[str]]:
             value, error = getattr(s, f"{z}_ohm"), getattr(s, f"{z}_error_ohm")
             blocking = list(s.blocking) + ([] if s.symmetric else [UNSYMMETRIC_REASON])
             verdict, reason = judge_band(value, error, s.error_reliable, low, high, unit="ohm",
-                                         blocking=blocking)
+                                         blocking=blocking, error_reason=s.error_reason)
             if r.super_quick:
                 verdict, reason = NOT_JUDGED, SUPER_QUICK_REASON
             own[k].append(verdict)

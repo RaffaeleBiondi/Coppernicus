@@ -114,7 +114,8 @@ class FakeEngine:
         self.levels = levels or {}
         self.merge_pct = 0.0
         self.n_sections, self.corners = sections, corners or ["nominal"]
-        self.circuits, self.reliable, self.doubts, self.between = {}, True, (), ()
+        self.circuits, self.reliable, self.doubts = {}, True, ()
+        self.between, self.error_reason = (), ""
         for name in ("_extract_member", "_prepare_member", "_impedances"):
             monkeypatch.setattr(SP, name, getattr(self, name))
         monkeypatch.setattr(G, "couple", self._couple)
@@ -150,12 +151,11 @@ class FakeEngine:
         sections = tuple(CO.CoupledSection(
             k, tuple(CO.MemberSpan(m, 0, 2.0 + k * each, 2.0 + (k + 1) * each, False)
                      for m in ("CLK_P", "CLK_N")), cut, each, nets=("CLK_P", "CLK_N"),
-            layers=("F.Cu", "F.Cu")) for k in range(self.n_sections))
-        for x in sections if self.between else ():                  # the field of the engine's own sections
-            object.__setattr__(x, "between", self.between)
+            layers=("F.Cu", "F.Cu"), between=self.between) for k in range(self.n_sections))
         geometry = CO.CoupledGeometry(("CLK_P", "CLK_N"), sections, assumptions=("side by side",))
         return G.Coupled(geometry, tuple(SimpleNamespace(
-            error_reliable=True, l_h_per_m=np.eye(2) * Z0_OHM * DELAY_S_PER_M,
+            error_reliable=not self.error_reason, reason=self.error_reason,
+            l_h_per_m=np.eye(2) * Z0_OHM * DELAY_S_PER_M,
             c_f_per_m=np.eye(2) * DELAY_S_PER_M / Z0_OHM) for _ in sections),
                          self.doubts)
 
@@ -575,14 +575,22 @@ def test_the_report_page_takes_the_document_and_the_waves_handed_back(tmp_path, 
 def test_another_net_between_p_and_n_leaves_the_section_not_judged(tmp_path, engine):
     """Its copper is only held at 0 V in the matrices: the impedances there are shown, never judged, and the
     skew, which comes from them, is no pass either."""
-    engine.between = (SimpleNamespace(net="GUARD", members=("CLK_P", "CLK_N"), length_mm=3.0),) * 2
+    engine.between = (CO.Between("GUARD", ("CLK_P", "CLK_N"), 3.0),)
+    engine.doubts = ("net GUARD lies between CLK_P and CLK_N",)          # as the engine says it
     (pair,) = _solve(_project(tmp_path, pair={"limits": {"zdiff_min_ohm": 80, "skew_max_s": 5e-12}}))["pairs"]
     assert pair["verdict"] == "not_judged" and pair["profile"][0]["zdiff_ohm"] == 90.0
     assert {v["verdict"] for v in pair["verdicts"]} == {"not_judged"}
-    assert any("copper of GUARD lies between P and N" in (v["reason"] or "") for v in pair["verdicts"])
+    assert "copper of GUARD lies between P and N over 3 mm" in pair["verdicts"][0]["reason"]
 
 
 def test_no_reference_and_a_net_between_are_both_said():
-    between = (SimpleNamespace(net="GUARD"),)
-    assert SP._not_modelled(SimpleNamespace(no_reference=False)) == []
+    between = (CO.Between("GUARD", ("CLK_P", "CLK_N"), 3.0),)
+    assert SP._not_modelled(SimpleNamespace(no_reference=False, between=())) == []
     assert len(SP._not_modelled(SimpleNamespace(no_reference=True, between=between))) == 2
+
+
+def test_the_reason_of_an_error_that_is_no_bound_is_the_verdicts(tmp_path, engine):
+    engine.error_reason = "the gap is below the validated range"
+    (pair,) = _solve(_project(tmp_path, pair={"limits": {"zdiff_min_ohm": 80}}))["pairs"]
+    v = pair["verdicts"][0]
+    assert v["verdict"] == "not_judged" and v["reason"].endswith(": the gap is below the validated range")

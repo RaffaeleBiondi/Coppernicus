@@ -3,6 +3,9 @@ delays, copper paths and waveforms of small synthetic boards, against closed for
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 import numpy as np
 import pytest
 from si_ngspice import needs_ngspice, run_ngspice
@@ -14,10 +17,12 @@ from coppernicus.engine.si.spice_export import SpiceNetlist, netlist_problems
 from coppernicus.engine.synthetic import IN1, IN2, B, F
 from coppernicus.project import Project
 from coppernicus.service import ServiceError
+from coppernicus.service import ibis as LIB
 from coppernicus.service import si as S
 from coppernicus.service import si_pair as SP
 
 pytestmark = pytest.mark.skipif("rust" not in meshing.available(), reason="needs the rust mesher")
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "si"
 THIN_MM = 3e-6                  # copper this thin is the closed forms' zero thickness (within 0.01 %)
 DOC = 1e-6                      # documents round numbers to 7 significant digits
 
@@ -26,16 +31,18 @@ DOC = 1e-6                      # documents round numbers to 7 significant digit
 def _own_cache(tmp_path_factory):
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path_factory.mktemp("si-cache")))
+        mp.setenv("COPPERNICUS_IBIS_LIBRARY", str(tmp_path_factory.mktemp("ibis")))
         yield
 
 
 def _snapshot(*, w=(0.2, 0.2), gap=0.2, length=20.0, extra=0.0, layer=F, planes=(IN1,), copper=0.035, er=4.5,
-              split=None, crossing=False, plane_to=None, arms=False, across=False):
+              split=None, crossing=False, plane_to=None, arms=False, across=False, between=False):
     """P (above) and N (below) from U3 to U4, straight, N ``extra`` longer. ``w``: P's and N's width;
     ``crossing``: N goes down to B.Cu near its end and crosses P there; ``plane_to``: the planes end at this
     x. ``split``: (x0, x1), each line cut there by a series resistor (R1 on P, R2 on N, pads at x0 and x1, the
     nets after it ..2). ``arms``: at x = 10 each line has a branch of 6 mm away from the other, to U5;
-    ``across``: R9, 100R, on the two lines at their end."""
+    ``across``: R9, 100R, on the two lines at their end; ``between``: a track of the net GUARD in the gap
+    from x = 8 to 12."""
     b = SY.SyntheticBoard("pair", SY.four_layer_stackup(copper=(copper,) * 4, diel=(0.2,) * 3, er=er))
     for pin, net, width, side, end in (("1", "CLK_P", w[0], 1.0, length),
                                        ("2", "CLK_N", w[1], -1.0, length + extra)):
@@ -61,6 +68,8 @@ def _snapshot(*, w=(0.2, 0.2), gap=0.2, length=20.0, extra=0.0, layer=F, planes=
             b.square_pad("U5", pin, net, 10.0, y + side * 6.0, pad, layers=(layer,), value="RECEIVER")
         if across:
             b.square_pad("R9", pin, net, end - 0.5, y, pad, layers=(layer,), value="100R")
+    if between:
+        b.track("GUARD", layer, 0.1, (8.0, 0.0), (12.0, 0.0))
     for at in planes:
         SY._si_plane(b, at, (-10.0, -15.0, length + extra + 10.0 if plane_to is None else plane_to, 15.0),
                      holes=[(15.0, -0.5 * (gap + w[1]))] if crossing else ())
@@ -68,9 +77,9 @@ def _snapshot(*, w=(0.2, 0.2), gap=0.2, length=20.0, extra=0.0, layer=F, planes=
 
 
 def _pair(folder, snapshot, *, swapped=False, limits=None, planes=("In1.Cu",), split=False, receivers=("U4",),
-          across=False, solve=False, **kw):
+          across=False, solve=False, end=None, models=None, **kw):
     """The document of ``solve_pair`` for the pair CLK of ``snapshot``; ``solve``: with its waveforms, or by
-    another function of the service."""
+    another function of the service. ``end``: an IBIS end (of ``models``) for every pin."""
     def channel(name, pin):
         part = {"resistance_ohm": 22.0, "from_value": "22", "confirmed": True}
         series = {"series_parts": {f"R{pin}": part}}
@@ -80,14 +89,20 @@ def _pair(folder, snapshot, *, swapped=False, limits=None, planes=("In1.Cu",), s
                            "simple": {"r_out_ohm": 50.0, "v_high_v": 1.8, "edge_10_90_s": 1e-10}},
                 "receivers": [{"pin": f"{ref}.{pin}", "confirmed": True, "simple": {"c_in_f": 0.0}}
                               for ref in receivers],
-                "stimulus": {"kind": "step", "delay_s": 1e-10, "stop_s": 1.5e-9}}
+                "stimulus": {"kind": "step", "delay_s": 1e-10, "stop_s": 1.5e-9 if end is None else 8e-9}}
     folder.mkdir(parents=True, exist_ok=True)
     SY.save_snapshot(snapshot, folder / "board.kipi.json")
     p, n = ("CLK_N", "CLK_P") if swapped else ("CLK_P", "CLK_N")
     path = folder / "p.coppernicus.yml"
+    channels = [channel("CLK_P", 1), channel("CLK_N", 2)]
+    if end is not None:
+        for c in channels:
+            c["driver"], c["receivers"] = ({"pin": x["pin"], "confirmed": True, **end}
+                                           for x in (c["driver"], c["receivers"][0]))
+            c["receivers"] = [c["receivers"]]
     parts = {"R9": {"resistance_ohm": 100.0, "from_value": "100R", "confirmed": True}} if across else {}
     Project.from_dict({"board": "board.kipi.json", "si": {
-        "channels": [channel("CLK_P", 1), channel("CLK_N", 2)],
+        "channels": channels, "models": models or [],
         "pairs": [{"name": "CLK", "p": p, "n": n, "confirmed": True, "limits": limits or {},
                    "across_parts": parts}]}},
         path).save(path)
@@ -95,11 +110,14 @@ def _pair(folder, snapshot, *, swapped=False, limits=None, planes=("In1.Cu",), s
         path, **({} if solve else {"extract_only": True}), workers=1, out_dir=folder / "out", **kw)
 
 
+@pytest.mark.parametrize("quick", [False, True])
 @pytest.mark.parametrize("kind, w, gap, gate", [
     ("cohn", 0.15, 0.1, 0.0015), ("cohn", 0.15, 0.3, 0.0015),
     ("kj", 0.3, 0.15, 0.006), ("kj", 0.3, 0.6, 0.006)])
-def test_zdiff_and_zcm_of_a_board_follow_cohn_and_kirschning_jansen(tmp_path, kind, w, gap, gate):
-    """From the board file to the document: a coupled stripline between two planes, a coupled microstrip."""
+def test_zdiff_and_zcm_of_a_board_follow_cohn_and_kirschning_jansen(tmp_path, kind, w, gap, gate, quick):
+    """From the board file to the document: a coupled stripline between two planes, a coupled microstrip. At
+    the full level within the forms' own accuracy, at both levels within the stated error. The copper is as
+    good as without thickness, as in the forms (at 1 um it already takes 1.2 % off the stripline's Zdiff)."""
     if kind == "cohn":
         ref = cf.cohn_coupled_stripline(w, gap, 0.4 + THIN_MM, 4.0)
         board, planes = dict(layer=IN2, planes=(IN1, B), er=4.0), ("In1.Cu", "B.Cu")
@@ -107,16 +125,17 @@ def test_zdiff_and_zcm_of_a_board_follow_cohn_and_kirschning_jansen(tmp_path, ki
         ref = cf.kirschning_jansen_coupled_microstrip(w, gap, 0.2, 4.3)
         board, planes = dict(er=4.3), ("In1.Cu",)
     doc = _pair(tmp_path, _snapshot(w=(w, w), gap=gap, copper=THIN_MM, **board), planes=planes,
-                limits={"zdiff_min_ohm": 1.0})
+                limits={"zdiff_min_ohm": 1.0}, quick=quick)
     (pair,) = doc["pairs"]
     (s,) = pair["profile"]
-    assert s["zdiff_ohm"] == pytest.approx(2.0 * ref.z_odd_ohm, rel=gate)
-    assert s["zcm_ohm"] == pytest.approx(0.5 * ref.z_even_ohm, rel=gate)
+    for key, theirs in (("zdiff", 2.0 * ref.z_odd_ohm), ("zcm", 0.5 * ref.z_even_ohm)):
+        off = abs(s[f"{key}_ohm"] - theirs)
+        assert off <= s[f"{key}_error_ohm"] < (0.025 if quick else 0.01) * theirs
+        assert quick or off <= gate * theirs
     assert s["zdiff_ohm"] == pytest.approx(2 * s["zodd_ohm"], rel=DOC) and s["symmetric"] is True
     assert s["gap_mm"] == pytest.approx(gap) and s["width_p_mm"] == pytest.approx(w)
-    assert s["zdiff_error_ohm"] > 0.0 and s["layer"] == ("In2.Cu" if kind == "cohn" else "F.Cu")
-    if not s["error_reliable"]:              # an error that is no bound: never a pass, however wide the limit
-        assert doc["verdict"] == "not_judged" and "no reliable error" in pair["verdicts"][0]["reason"]
+    assert s["layer"] == ("In2.Cu" if kind == "cohn" else "F.Cu")
+    assert s["error_reliable"] is True and pair["verdict"] == doc["verdict"] == "pass"
 
 
 def test_swapping_p_and_n_changes_the_sign_of_the_differences_and_nothing_else(tmp_path):
@@ -180,6 +199,17 @@ def test_a_crossing_is_not_modelled_and_holds_the_pair_back(tmp_path):
     (own,) = [v for v in pair["verdicts"] if v["item"] == "coupling_modelled"]
     assert "CLK_N crosses CLK_P" in own["reason"] and own["verdict"] == pair["verdict"] == "not_judged"
     assert own["reason"] in "; ".join(pair["warnings"])
+
+
+def test_a_net_between_the_two_lines_is_not_judged_where_it_lies(tmp_path):
+    """The track's round ends reach 0.05 mm into the sections beside it, which are held back too."""
+    (pair,) = _pair(tmp_path, _snapshot(gap=0.4, between=True), quick=True,
+                    limits={"zdiff_min_ohm": 1.0})["pairs"]
+    before, under, after = pair["profile"]
+    assert (under["start_mm"], under["end_mm"]) == pytest.approx((8.0, 12.0), abs=0.06)
+    assert "copper of GUARD lies between P and N over 4 mm" in under["blocking"][0]
+    assert before["blocking"] and after["blocking"] and under["zdiff_ohm"] > 0.0
+    assert {v["verdict"] for v in pair["verdicts"]} == {pair["verdict"]} == {"not_judged"}
 
 
 # ---------------------------------------------------------------------- waveforms
@@ -257,6 +287,27 @@ def test_a_pair_with_branches_keeps_places_and_lengths(tmp_path):
                 assert y0 == y1 == pytest.approx(0.2) and x0 == pytest.approx(step["from_mm"])
     top = [w for w in walks.values() for step in w if step["to_mm"] == pytest.approx(16.0, abs=0.2)]
     assert top                                    # the arm of 6 mm counts from the driver, over the trunk
+
+
+def test_a_pair_of_ibis_buffers_at_its_three_corners(tmp_path):
+    """The example's synthetic 3.3 V buffer drives and receives both lines, N inverted: at every corner the
+    difference settles at plus and minus one supply. The buffer falls sooner than it rises, so equal lines
+    have a skew too, N first; 5 mm more on N add their delay to it."""
+    file = EXAMPLES / "synthetic_io33.ibs"
+    LIB.import_ibis(str(file))
+    sha = hashlib.sha256(file.read_bytes()).hexdigest()
+    model = {"name": "IO33", "ibis": {"library": file.name, "sha256": sha}, "component": "SYNTHETIC_IO33"}
+    equal, longer = (_pair(tmp_path / str(x), _snapshot(gap=3.0, extra=x), solve=True, quick=True,
+                           models=[model], end={"model": "IO33", "buffer": "SYN_LVC33_DRV12"})["pairs"][0]
+                     for x in (0.0, 5.0))
+    assert set(longer["corners"]) == {"typ", "min", "max"}
+    for corner, supply in (("typ", 3.3), ("min", 3.135), ("max", 3.465)):
+        (a,), (b,) = (x["corners"][corner]["receivers"] for x in (equal, longer))
+        assert b["v_diff_high_v"] == pytest.approx(supply, rel=0.01), corner
+        assert b["v_diff_low_v"] == pytest.approx(-supply, rel=0.01), corner
+        assert a["skew_reliable"] is b["skew_reliable"] is True and a["skew_n_minus_p_s"] < 0.0
+        assert b["skew_n_minus_p_s"] - a["skew_n_minus_p_s"] == pytest.approx(
+            longer["delay_difference_s"], rel=0.05), corner
 
 
 # ---------------------------------------------------------------------- the SPICE export
