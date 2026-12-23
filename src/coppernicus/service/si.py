@@ -2452,7 +2452,7 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
         for seg in P.extraction.segments:
             length = float(seg.end_mm - seg.start_mm)
             xs = P.cross_sections[seg.section] if seg.section < len(P.cross_sections) else None
-            common = longest.get((seg.layer_id, seg.width_mm))
+            common = longest.get((seg.layer_id, seg.width_mm)) if one_cut else None
             xs = common[2] if common is not None else None if one_cut else xs
             where = f"net {P.net}, {seg.start_mm:.4g}..{seg.end_mm:.4g} mm"
             if xs is None or seg.extraction is None or seg.extraction.z_line_ohm is None:
