@@ -37,9 +37,13 @@ class Covered(NamedTuple):
 
 
 def covered_of(geometry: Any, matrices: Sequence[GroupMatrices], member: str, path: int) -> List[Covered]:
-    """The stretches of ``member``'s path ``path`` in the coupled sections of ``geometry``, in path order."""
+    """The stretches of ``member``'s path ``path`` in the coupled sections of ``geometry``, in path order. A
+    section with no copper of a confirmed reference in its cut holds none: its matrices depend on the solver's
+    box, so the line is extracted there alone and refused as a single line is."""
     out = []
     for s, m in zip(geometry.sections, matrices, strict=True):
+        if s.no_reference:
+            continue
         nets = tuple(s.net_of[n] for n in m.members)
         out += [Covered(x.start_mm, x.end_mm, m, member, nets, s.cut.key) for x in s.spans
                 if (x.member, x.path) == (member, path)]
@@ -61,8 +65,14 @@ def stretches_outside(length_mm: float, covered: Sequence[Covered]) -> List[Tupl
 
 def with_covered(ext: ChannelExtraction, covered: Sequence[Covered]) -> ChannelExtraction:
     """``ext`` (the extraction of :func:`stretches_outside`) with a segment for every part of a section that a
-    coupled section holds, its constants and their errors from the matrices, in path order. Raises
-    RuntimeError when a piece of a section is in neither, or in two."""
+    coupled section holds, its constants and their errors from the matrices, in path order. The extracted
+    stretches with no reliable error are counted in a warning. Raises RuntimeError when a piece of a section
+    is in neither, or in two."""
+    unsure = [s.length_mm for s in ext.segments if not s.estimate_reliable]
+    if unsure:
+        said = (f"{len(unsure)} stretch(es), {math.fsum(unsure):.4g} mm in all, with no reliable error on "
+                "their line constants")
+        ext = replace(ext, warnings=(*ext.warnings, said))
     if not covered:
         return ext
     segments = list(ext.segments)
@@ -103,7 +113,12 @@ def _segment(s: Section, a: float, b: float, c: Covered, got: CutExtraction) -> 
 def _constants(c: Covered, settings: Any) -> CutExtraction:
     """The member's line constants in its section's matrices, as an extraction with itself first. The error of
     Z = sqrt(L / C) and of the delay sqrt(L C): half the sum of L's and C's own (relative). The dielectric
-    loss and the skin factor are not in the matrices."""
+    loss and the skin factor are not in the matrices.
+
+    These are not the single line's Z0 and delay. Here the other members, and the neighbours that are not
+    simulated, are held at 0 V; alone, the line sees them open. The two differ by more than the stated error
+    (1.5 to 1.8 % on two synthetic boards). They only feed the group's circuit and its estimate: never show
+    them as the line's Z0."""
     m = c.matrices
     k = m.members.index(c.member)
     order = [k, *(i for i in range(len(m.members)) if i != k)]
