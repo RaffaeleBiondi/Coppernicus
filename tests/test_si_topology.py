@@ -13,6 +13,7 @@ from shapely.geometry import Polygon, box
 
 from coppernicus.engine.si import topology
 from coppernicus.engine.si.topology import (
+    ARC,
     COINCIDENT_XY,
     DANGLING_END,
     ISLANDS,
@@ -2068,3 +2069,56 @@ def test_a_side_may_be_several_nets_but_never_a_shared_one():
     assert part.nets == ("CLK_P2", "CLK_N")
     with pytest.raises(TopologyError, match="CLK_N"):
         topology.parts_across(b, ["CLK_P", "CLK_N"], ["CLK_N"])
+
+
+# ---- a full circle: an arc that ends where it starts ------------------------------------------------------
+
+
+def _circle_board(halves, inline):
+    """SIG along y = 0 with a 4 mm circle: hanging at (10, 0), or in the line, from (10, 0) to (14, 0).
+    Drawn as one arc, or as its two ``halves``."""
+    b = _board()
+    b.square_pad("U1", "1", "SIG", 0.0, 0.0, 0.6, (F,))
+    b.square_pad("U2", "1", "SIG", 30.0, 0.0, 0.6, (F,))
+    a, m, c, d = (((10.0, 0.0), (14.0, 0.0), (12.0, -2.0), (12.0, 2.0)) if inline else
+                  ((10.0, 0.0), (10.0, 4.0), (12.0, 2.0), (8.0, 2.0)))
+    b.track("SIG", F, 0.2, (0.0, 0.0), a)
+    b.arc("SIG", F, 0.2, a, *((c, m) if halves else (m, a)))
+    b.track("SIG", F, 0.2, m if inline else a, (30.0, 0.0))
+    if halves:
+        b.arc("SIG", F, 0.2, m, d, a)
+    return b.snapshot()
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_a_circle_on_the_line_is_two_half_arcs(inline):
+    g, want = (net_graph(_circle_board(halves, inline), "SIG") for halves in (False, True))
+    arcs = [e for e in g.edges if e.kind == ARC]
+    assert [e.length_mm for e in arcs] == pytest.approx([2 * math.pi] * 2)
+    for a, b in zip(arcs, (e for e in want.edges if e.kind == ARC)):
+        assert (a.a, a.b, a.index) == (b.a, b.b, b.index)
+        assert a.center_mm == pytest.approx(b.center_mm) and abs(a.sweep_rad) == pytest.approx(math.pi)
+    assert kinds(g) == kinds(want) and topology.LOOP in kinds(g) and topology.ZERO_LENGTH not in kinds(g)
+    path, other = (x.path(pad(x, "U1"), pad(x, "U2")) for x in (g, want))
+    assert path.unique is other.unique is not inline
+    assert path.track_length_mm == pytest.approx(other.track_length_mm)
+
+
+def test_only_a_circle_changes_the_boards_tracks():
+    b = _board()
+    b.track("A", F, 0.2, (0.0, 0.0), (0.0, 0.0))
+    b.arc("A", F, 0.2, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0))
+    b.arc("A", F, 0.2, (0.0, 0.0), (2.0, 2.0), (4.0, 0.0))
+    b.arc("A", F, 0.2, (0.0, 0.0), (4.0, 0.0), (0.0, 0.001))            # nearly closed: three points give it
+    snap = b.snapshot()
+    assert topology.board_tracks(snap) is snap.tracks
+    before = list(snap.tracks)
+    b.arc("A", F, 0.2, (0.0, 0.0), (3.0, 4.0), (0.0, 0.0))
+    b.track("B", F, 0.2, (9.0, 0.0), (9.0, 5.0))
+    snap = b.snapshot()
+    got = topology.board_tracks(snap)
+    assert got[:4] == before and got[5] == snap.tracks[5] and len(got) == 7 and len(snap.tracks) == 6
+    for t in (got[4], got[6]):
+        assert math.dist(t.mid, (1.5, 2.0)) == pytest.approx(2.5)
+        assert math.dist(t.mid, t.start) == pytest.approx(math.dist(t.mid, t.end))
+    assert math.dist(got[4].mid, got[6].mid) == pytest.approx(5.0)

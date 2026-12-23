@@ -384,3 +384,29 @@ def test_a_place_through_a_hole_does_not_excuse_another(tmp_path):
     kw = {**OTHER_VIA, **POWER, "holes": [HOLE, box(39.5, -1.0, 40.5, 1.0)]}
     with pytest.raises(ServiceError, match="net PWR on In2.Cu is not a reference net"):
         S.load_channels(project(tmp_path, kw), ["VIC"], Session())
+
+
+def test_an_arc_through_a_vias_hole_is_seen_there():
+    """An arc of another net enters the hole between two of the three points that give it: no plain hole."""
+    def snap(arc):
+        b = SY.SyntheticBoard("arc", SY.si_stackup())
+        b.zone("GND", IN1, box(-6, -6, 6, 6).difference(round_(0, 0, 0.5)))
+        b.via("V", 0.0, 0.0, layers=(F, IN1, IN2, B))
+        if arc:
+            b.arc("X", IN1, 0.1, *((2.45 + 2 * math.cos(a), 2 * math.sin(a))
+                                   for a in (math.radians(157.5), math.radians(202.5), math.radians(247.5))))
+        return b.snapshot()
+    look = Point(0, 0).buffer(0.1)
+    plain, crossed = snap(False), snap(True)
+    assert len(via_holes(plain).at(IN1, ["GND"], look, 1.0)) == 1
+    assert via_holes(crossed).at(IN1, ["GND"], look, 1.0) == []
+
+
+def test_an_arcs_copper_on_a_plane_layer_has_its_true_shape():
+    b = SY.SyntheticBoard("arc", SY.si_stackup())
+    b.arc("GND", IN1, 0.2, (-2.0, 0.0), (0.0, 2.0), (2.0, 0.0))
+    snap = b.snapshot()
+    got = via_holes(snap).copper(IN1, ["GND"], box(-3, -3, 3, 3))
+    ring, half = (Point(0, 0).buffer(r, quad_segs=512) for r in (2.1, 1.9)), box(-3, 0, 3, 3)
+    want = next(ring).difference(next(ring)).intersection(half)
+    assert want.symmetric_difference(got.intersection(half)).area < 1e-3

@@ -147,6 +147,7 @@ from coppernicus.engine.si.topology import (
     Edge,
     NetGraph,
     Path,
+    board_tracks,
 )
 from coppernicus.engine.si.via_holes import JOINED_HOLES, ViaHole, via_holes
 from coppernicus.engine.si.xsection import (
@@ -1554,7 +1555,7 @@ class _Copper:
         self.own_pad: Dict[int, List[_Shape]] = {}  # index -> shapes (all layers)
         self.own_via: Dict[int, List[_Shape]] = {}
         self.skipped: Set[str] = set()
-        for i, t in enumerate(snap.tracks):
+        for i, t in enumerate(board_tracks(snap)):
             if t.net != net:
                 self.other.extend(self._near(self._track(i, t)))
         for i, v in enumerate(snap.vias):
