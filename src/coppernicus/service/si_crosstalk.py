@@ -53,7 +53,13 @@ from coppernicus import signal_integrity as SI
 from coppernicus.engine import Cancelled, EngineError
 from coppernicus.engine.meshing import session as meshing
 from coppernicus.engine.si import xsection
-from coppernicus.engine.si.coupled import coupling, within_reach
+from coppernicus.engine.si.coupled import (
+    coupling,
+    nets_within_reach,
+    only_via_holes,
+    track_over,
+    within_reach,
+)
 from coppernicus.engine.si.crosstalk import (
     AggressorRanking,
     Drive,
@@ -64,7 +70,12 @@ from coppernicus.engine.si.crosstalk import (
     outside_sections,
     rank_aggressors,
 )
-from coppernicus.engine.si.discontinuities import KIND_PLANE_SPLIT, KIND_REFERENCE_CHANGE
+from coppernicus.engine.si.discontinuities import (
+    KIND_NOTCH,
+    KIND_PLANE_SPLIT,
+    KIND_REFERENCE_CHANGE,
+    KIND_SLOT,
+)
 from coppernicus.engine.si.extract import EXTRACTOR_VERSION, default_cache
 from coppernicus.engine.si.measure import measure_quiet
 from coppernicus.engine.si.topology import TRACK_KINDS
@@ -525,34 +536,50 @@ def _pads_vias(plan: GroupPlan, rankings: Sequence[AggressorRanking], simulated:
     return math.fsum(x.open_end_v for x in found), math.fsum(x.inside_v for x in found)
 
 
+#: What breaks the return path under a line -> what a doubt calls it.
+BROKEN = {KIND_PLANE_SPLIT: "plane split", KIND_SLOT: "slot in the plane", KIND_NOTCH: "notch in the plane",
+          KIND_REFERENCE_CHANGE: "reference change without a stitching via"}
+
+
 def _broken_returns(ctx: Context, plans: Mapping[str, S.ChannelPlan],
-                    channels: Mapping[str, S.PreparedChannel]) -> List[str]:
-    """Where a member's reference plane is split under it, or changes with no stitching element found for the
-    return, and another member runs within the group's coupling reach: both returns then share a way round,
-    and that noise is in no estimate. The places are those the extraction found
-    (``engine.si.discontinuities``)."""
+                    channels: Mapping[str, S.PreparedChannel], victims: Sequence[str],
+                    quiet: Collection[str]) -> List[str]:
+    """Where a member's reference plane is split or open under it, or changes with no stitching element found
+    for the return, and another member runs within the group's coupling reach: both returns then share a way
+    round, and that noise is in no estimate. Beside one of ``victims`` every net with a track there counts,
+    simulated or not, but those declared ``quiet`` and the reference nets. The places are those the
+    extraction found (``engine.si.discontinuities``); the clearance holes of vias (``engine.si.via_holes``)
+    have their own rule."""
     found = [(n, leg.index, d) for n, r in channels.items() for leg in r.extraction.legs
-             for d in leg.discontinuities if d.kind == KIND_PLANE_SPLIT
-             or (d.kind == KIND_REFERENCE_CHANGE and any(x["stitch"] is None for x in d.returns))]
+             for d in leg.discontinuities if d.kind in BROKEN
+             and (d.kind != KIND_REFERENCE_CHANGE or any(x["stitch"] is None for x in d.returns))]
     if not found:
         return []
     lines = {n: G.leg_lines(p) for n, p in plans.items()}
     cutters = {n: [ctx.cutter(x.graph, x.path, plans[n].references) for x in mine]
                for n, mine in lines.items()}
+    inside = {net for p in plans.values() for net in p.nets}
     out = []
     for n, leg, d in found:
         k = next(i for i, x in enumerate(lines[n]) if x.index == leg)
-        if d.kind == KIND_REFERENCE_CHANGE and _ends_in_a_hole(cutters[n][k], d.start_mm, d.end_mm):
+        cutter, a, b = cutters[n][k], d.start_mm, d.end_mm
+        if (_ends_in_a_hole(cutter, a, b) if d.kind == KIND_REFERENCE_CHANGE
+                else only_via_holes(ctx.board.snapshot, cutter, a, b, d.layers[1])):
             continue
-        beside = within_reach(cutters, n, k, d.start_mm, d.end_mm, window_mm=ctx.window_mm)
+        beside = tuple(x for x in within_reach(cutters, n, k, a, b, window_mm=ctx.window_mm)
+                       if not set(plans[x].nets) <= set(quiet))
+        if n in victims:
+            known = {*inside, *quiet, *(x for nets in cutter.reference_nets.values() for x in nets)}
+            beside += tuple(x for x in nets_within_reach(ctx.board.snapshot, cutter, a, b,
+                                                         window_mm=ctx.window_mm) if x not in known)
         if beside:
-            what = {KIND_PLANE_SPLIT: "plane split", KIND_REFERENCE_CHANGE: "reference change without a "
-                    "stitching via"}[d.kind]
-            at = next(x for x in d.returns if d.kind == KIND_PLANE_SPLIT or x["stitch"] is None)
-            planes = " to ".join(dict.fromkeys((at["from"], at["to"])))
-            out.append(f"channel {n}, {lines[n][k].graph.net} from {d.start_mm:.3f} to {d.end_mm:.3f} mm, "
-                       f"near ({at['x_mm']:.3f}, {at['y_mm']:.3f}) mm: {what} ({planes}) with "
-                       f"{', '.join(beside)} beside: the noise of a return path they share is in no estimate")
+            lost = next((x for x in d.returns if x["stitch"] is None), None)
+            planes = (" to ".join((lost["from"], lost["to"])) if d.kind == KIND_REFERENCE_CHANGE
+                      else d.returns[0]["from"] if d.returns else d.layers[1])
+            at = track_over(cutter, a, b)[0].centroid
+            out.append(f"channel {n}, {lines[n][k].graph.net} from {a:.3f} to {b:.3f} mm, near ({at.x:.3f}, "
+                       f"{at.y:.3f}) mm: {BROKEN[d.kind]} ({planes}) with {', '.join(beside)} beside: the "
+                       "noise of a return path they share is in no estimate")
     return out
 
 
@@ -599,7 +626,7 @@ def _prepare(ctx: Context, plan: GroupPlan, chosen: Sequence[str], held: Sequenc
     plans = each(lambda n: G.with_built_legs(ctx, own.get(n) or plan.usable[n]))
     coupled = G.couple(ctx, plan.name, {n: (p, G.leg_lines(p)) for n, p in plans.items()}, victims=list(own))
     channels: Dict[str, S.PreparedChannel] = each(extracted)
-    broken = _broken_returns(ctx, plans, channels)
+    broken = _broken_returns(ctx, plans, channels, list(own), plan.config.quiet_nets)
     ctx.forget()
     whole = [x for x in ([plan.pair] if plan.pair else []) + plan.pairs if set(x.names) <= set(channels)]
     for x in whole:

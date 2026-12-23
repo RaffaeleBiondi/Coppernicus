@@ -9,6 +9,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import shapely
+from shapely.geometry import Point, box
 from si_refs import crosstalk as xt
 from si_refs import lattice
 from test_si_group import EDGE_10_90_S, LENGTH_MM, R_OUT, SWING_V, channel, confirmed, parallel
@@ -396,12 +398,15 @@ def test_the_netlist_of_a_group_holds_the_coupled_circuit(tmp_path, monkeypatch)
 
 # ---------------------------------------------------------------------- a broken return path
 
-def ground(*rects, holes=(), vias=(), layer=SY.IN1):
-    """GND on ``layer`` over ``rects`` (x0, x1) of the board's length, with vias ``vias`` (net, x, y), and
-    holes in it; In2.Cu whole."""
+def ground(*rects, holes=(), vias=(), openings=()):
+    """GND on In1.Cu over ``rects`` (x0, x1) of the board's length without ``openings`` (shapes), and on all
+    of In2.Cu; ``holes`` in both, vias ``vias`` (net, x, y)."""
     def extra(b):
         for x0, x1 in rects:
-            SY._si_plane(b, layer, (x0, -15.0, x1, 15.0), holes=holes)
+            if openings:
+                b.zone("GND", SY.IN1, box(x0, -15.0, x1, 15.0).difference(shapely.union_all(openings)))
+            else:
+                SY._si_plane(b, SY.IN1, (x0, -15.0, x1, 15.0), holes=holes)
         SY._si_plane(b, SY.IN2, (-5.0, -15.0, 65.0, 15.0), holes=holes)
         for net, x, y in vias:
             b.typed_via(net, x, y, SY.SiLine.LAYERS, "through", SY.SiLine.DRILL, SY.SiLine.VIA)
@@ -429,6 +434,54 @@ def test_a_split_plane_under_two_members_is_no_pass(tmp_path):
                for d in returns(split))
 
 
+@pytest.mark.parametrize("names, group, doubt", [
+    (("VIC", "AGG"), {}, True),                                             # NEXT has no channel
+    (("VIC", "AGG", "NEXT"), {"max_aggressors": 1}, True),
+    (("VIC", "AGG"), {"quiet_nets": ["NEXT"]}, False)], ids=["no_channel", "left_out", "quiet"])
+def test_a_neighbour_not_simulated_beside_the_victim_over_a_split_counts(tmp_path, names, group, doubt):
+    """AGG, the only line simulated, has left VIC before the slot; NEXT runs beside it there."""
+    lines = {"VIC": [(SY.F, ((0.0, 0.0), (30.0, 0.0)))],
+             "AGG": [(SY.F, ((0.0, 0.7), (8.0, 0.7), (8.0, 12.0)))],
+             "NEXT": [(SY.F, ((12.0, -1.0), (20.0, -1.0)))]}
+    g = solve(project(tmp_path, lines, names, **ground((-5.0, 15.0), (16.0, 65.0)), **group))
+    assert by_net(g)["AGG"]["state"] == "simulated" and by_net(g)["NEXT"]["state"] != "simulated"
+    assert [("channel VIC" in d, "NEXT beside" in d) for d in returns(g)] == [(True, True)] * doubt
+    assert not doubt or g["verdict"] == "not_judged"
+
+
+def test_a_quiet_line_in_the_simulation_is_not_beside_a_split(tmp_path):
+    """Q runs between the two others and is held: its return carries nothing."""
+    names = ("VIC", "Q", "AGG")
+    g = solve(project(tmp_path, parallel(*names, pitch=0.5), names, quiet_nets=["Q"],
+                      **ground((-5.0, 15.0), (16.0, 65.0))))
+    assert [a["channel"] for a in g["added_lines"]] == ["Q"]
+    (vic,) = [d for d in returns(g) if "channel VIC" in d]
+    assert "with AGG beside" in vic
+
+
+#: 1 mm wide, under both lines: closed, and open at the plane's edge.
+OPENINGS = {"slot": box(15.0, -3.0, 16.0, 3.0), "notch": box(15.0, -20.0, 16.0, 3.0)}
+
+
+@pytest.mark.parametrize("kind", OPENINGS)
+def test_an_open_plane_under_two_members_is_no_pass(tmp_path, kind):
+    """The plane is one piece, but both returns go round the same opening."""
+    g = solve(project(tmp_path, parallel("VIC", "AGG", pitch=0.7), ("VIC", "AGG"),
+                      **ground((-5.0, 65.0), openings=[OPENINGS[kind]])))
+    assert g["verdict"] == "not_judged" and returns(g) == g["doubts"]
+    assert [d.split(",")[0] for d in returns(g)] == ["channel VIC", "channel AGG"]
+    assert all(f"{kind} in the plane (In1.Cu)" in d and "15.000 to 16.000 mm" in d and "near (15.500, " in d
+               for d in returns(g))
+
+
+@pytest.mark.parametrize("kind", OPENINGS)
+def test_an_open_plane_under_the_victim_alone_is_as_before(tmp_path, kind):
+    lines = {"VIC": [(SY.F, ((0.0, 0.0), (30.0, 0.0)))],
+             "AGG": [(SY.F, ((0.0, 0.7), (5.0, 0.7), (5.0, 12.0)))]}
+    g = solve(project(tmp_path, lines, ("VIC", "AGG"), **ground((-5.0, 65.0), openings=[OPENINGS[kind]])))
+    assert any(kind in w for w in g["warnings"]) and returns(g) == []
+
+
 def test_a_split_with_no_member_beside_is_no_doubt(tmp_path):
     """AGG leaves VIC 10 mm before the slot: further off than the group couples lines."""
     lines = {"VIC": [(SY.F, ((0.0, 0.0), (30.0, 0.0)))],
@@ -444,6 +497,23 @@ def test_a_vias_clearance_hole_is_no_split(tmp_path, x):
     g = solve(project(tmp_path, parallel("VIC", "AGG", pitch=0.7), ("VIC", "AGG"),
                       **ground((-5.0, 65.0), holes=[(x, -0.55)], vias=via)))
     assert (g["verdict"], g["doubts"]) == ("pass", [])
+
+
+def antipads(*xs):
+    """The holes of vias of other nets beside VIC, 0.05 mm past its middle: apart by less than 1.5 mm, one."""
+    return [Point(x, -0.7).buffer(0.75, quad_segs=16) for x in xs]
+
+
+@pytest.mark.parametrize("xs, slot, ok", [
+    ((15.0, 15.8), None, True), ((15.0, 15.8, 16.6), None, True), ((15.0, 15.8, 16.6, 17.4), None, False),
+    ((15.0, 18.0), box(15.0, -0.4, 18.0, 0.05), False)], ids=["two", "three", "four", "slot_between"])
+def test_the_grown_hole_of_a_few_vias_is_no_slot(tmp_path, xs, slot, ok):
+    """What ``engine.si.via_holes`` takes for the clearance hole of vias is none; anything larger is."""
+    vias = [(f"OTHER{k}", x, -0.7) for k, x in enumerate(xs)]
+    g = solve(project(tmp_path, parallel("VIC", "AGG", pitch=0.7), ("VIC", "AGG"),
+                      **ground((-5.0, 65.0), openings=antipads(*xs) + ([slot] if slot else []), vias=vias)))
+    assert any("slot" in w for w in g["warnings"])                 # what 0.6 sees there
+    assert ([], ["channel VIC"])[not ok] == [d.split(",")[0] for d in returns(g)]
 
 
 @pytest.mark.parametrize("stitched", [False, True])

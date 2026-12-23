@@ -67,6 +67,8 @@ from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 import numpy as np
 import shapely
 import shapely.ops
+from kipi.core.geometry.copper import net_layer_copper
+from kipi.core.model.board import BoardSnapshot
 
 from coppernicus.engine.si.coupling_error import MatrixErrors, cut_features, kf_matrix, matrix_errors
 from coppernicus.engine.si.extract import (
@@ -101,6 +103,7 @@ from coppernicus.engine.si.sections import (
 )
 from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR
 from coppernicus.engine.si.topology import ARC, Edge
+from coppernicus.engine.si.via_holes import REACH_MM, TOUCH_MM, via_holes
 from coppernicus.engine.si.xsection import CrossSection
 
 #: A member runs beside the first one up to this angle between their directions (45 degrees, a usual bend,
@@ -1151,6 +1154,58 @@ def coupled_geometry(members: Mapping[str, Sequence[PathCutter]], *, window_mm: 
                            without)
 
 
+def track_over(cutter: PathCutter, start_mm: float, end_mm: float) -> Tuple[object, object]:
+    """The path's track over [``start_mm``, ``end_mm``], seen from above: its centre-line, and its copper cut
+    square at both ends (empty for a point); both empty when no track lies there."""
+    lines, copper = [], []
+    for e, forward, off in cutter.track_pieces:
+        lo, hi = max(start_mm - off, 0.0), min(end_mm - off, e.length_mm)
+        if hi < lo - _TOL_MM or e.length_mm <= 0.0:
+            continue
+        lo, hi = lo / e.length_mm, max(hi, lo) / e.length_mm
+        if not forward:
+            lo, hi = 1.0 - hi, 1.0 - lo
+        lines.append(shapely.ops.substring(_edge_line(e), min(lo, 1.0), min(hi, 1.0), normalized=True))
+        copper.append(lines[-1].buffer(0.5 * e.width_mm, cap_style="flat"))
+    return shapely.union_all(lines), shapely.union_all(copper)
+
+
+def only_via_holes(snapshot: BoardSnapshot, cutter: PathCutter, start_mm: float, end_mm: float,
+                   layer: str) -> bool:
+    """Whether the planes of the path's reference nets on ``layer`` cover its track over [``start_mm``,
+    ``end_mm``] but for the clearance holes of vias (:mod:`~coppernicus.engine.si.via_holes`)."""
+    layer_id = next(c.id for c in snapshot.stackup.copper if c.name == layer)
+    nets, (_, track) = cutter.reference_nets.get(layer, ()), track_over(cutter, start_mm, end_mm)
+    if track.is_empty:
+        return False
+    holes = [h.polygon for h in via_holes(snapshot).at(layer_id, nets, track, REACH_MM)]
+    if not holes:
+        return False
+    planes = [net_layer_copper(snapshot, n, layer_id, cut_drills=False) for n in nets]
+    return shapely.difference(track, shapely.union_all([*planes, *holes])).buffer(-TOUCH_MM).is_empty
+
+
+def _height_over(cutter: PathCutter, nets: Sequence[str], start_mm: float, end_mm: float) -> float:
+    heights = line_heights(cutter, nets)
+    there = [x for x in heights if x.start_mm <= end_mm + _TOL_MM and x.end_mm >= start_mm - _TOL_MM]
+    return max((x.height_mm for x in there or heights), default=0.0)
+
+
+def nets_within_reach(snapshot: BoardSnapshot, cutter: PathCutter, start_mm: float, end_mm: float, *,
+                      window_mm: Optional[float] = None) -> Tuple[str, ...]:
+    """As :func:`within_reach`, but every other net of the board with a track there: at the path's own
+    height."""
+    here, _ = track_over(cutter, start_mm, end_mm)
+    if here.is_empty:
+        return ()
+    window = window_mm
+    if window is None:
+        window = DEFAULT_WINDOW_H_FACTOR * _height_over(cutter, (cutter.net,), start_mm, end_mm)
+    return tuple(sorted({t.net for t in snapshot.tracks if t.net and t.net != cutter.net and shapely.distance(
+        here, shapely.LineString([p for p in (t.start, t.mid, t.end) if p is not None]))
+        <= REACH_SHARE * window}))
+
+
 def within_reach(members: Mapping[str, Sequence[PathCutter]], name: str, path: int, start_mm: float,
                  end_mm: float, *, window_mm: Optional[float] = None) -> Tuple[str, ...]:
     """The other members with track no further from the stretch [``start_mm``, ``end_mm``] of ``name``'s path
@@ -1159,21 +1214,10 @@ def within_reach(members: Mapping[str, Sequence[PathCutter]], name: str, path: i
     pads and vias."""
     nets = {c.net for cs in members.values() for c in cs}
     own = members[name][path]
-    parts = []
-    for e, forward, off in own.track_pieces:
-        lo, hi = max(start_mm - off, 0.0), min(end_mm - off, e.length_mm)
-        if hi < lo - _TOL_MM or e.length_mm <= 0.0:
-            continue
-        lo, hi = lo / e.length_mm, max(hi, lo) / e.length_mm
-        if not forward:
-            lo, hi = 1.0 - hi, 1.0 - lo
-        parts.append(shapely.ops.substring(_edge_line(e), min(lo, 1.0), min(hi, 1.0), normalized=True))
-    if not parts:
+    here, _ = track_over(own, start_mm, end_mm)
+    if here.is_empty:
         return ()
-    here = shapely.union_all(parts)
-    heights = line_heights(own, nets)
-    there = [x for x in heights if x.start_mm <= end_mm + _TOL_MM and x.end_mm >= start_mm - _TOL_MM]
-    h = max((x.height_mm for x in there or heights), default=0.0)
+    h = _height_over(own, nets, start_mm, end_mm)
 
     def near(st: _Strip) -> bool:
         window = DEFAULT_WINDOW_H_FACTOR * max(h, st.height) if window_mm is None else window_mm
