@@ -19,6 +19,7 @@ from coppernicus.project import Project
 from coppernicus.service import ServiceError
 from coppernicus.service import si as S
 from coppernicus.service import si_crosstalk as XT
+from coppernicus.service import si_group as G
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "si"
 OTHER = {"swing_v": SWING_V, "edge_10_90_s": EDGE_10_90_S, "confirmed": True}
@@ -129,8 +130,52 @@ def test_ibis_members_run_every_corner_together(tmp_path, monkeypatch):
     assert len(g["runs"]) == 12 and solved[0] == "max" and sorted(solved) == sorted(
         r["corner"] for r in g["runs"])
     high = {r["corner"]: r["ends"][1]["level_v"] for r in g["runs"] if r["victim_state"] == "high"}
+    assert all(r["ends"][1]["ended"] for r in g["runs"])
     assert high["min"] < high["typ"] < high["max"]
     assert {v["source"]["kind"] for v in g["verdicts"]} == {"ibis"}
+
+
+def cut_at_the_peak(monkeypatch, g):
+    """Windows that end when the noise at the receiver of ``g``'s first run is at its peak."""
+    end = g["runs"][0]["ends"][1]
+    t = end["t_above_s"] if end["peak_above_v"] > end["peak_below_v"] else end["t_below_s"]
+    monkeypatch.setattr(G, "window_s", lambda members: t)
+
+
+def test_a_window_too_short_is_lengthened_until_the_noise_ends(tmp_path, monkeypatch, complete):
+    path = project(tmp_path, parallel("VIC", "AGG"), ("VIC", "AGG"))
+    long = solve(path)
+    cut_at_the_peak(monkeypatch, long)
+    short = solve(path)
+    assert any("window lengthened" in w for w in short["warnings"])
+    assert not any("window lengthened" in w for w in long["warnings"])
+    for a, b in zip(long["runs"], short["runs"], strict=True):
+        assert b["ends"][1]["ended"]
+        for k in ("peak_above_v", "peak_below_v"):
+            assert b["ends"][1][k] == pytest.approx(a["ends"][1][k], abs=2e-3)
+
+
+def test_noise_that_does_not_end_is_not_judged(tmp_path, monkeypatch, complete):
+    """Neither without a longer window, nor when the run budget has no room for it."""
+    path = project(tmp_path, parallel("VIC", "AGG"), ("VIC", "AGG"), limits={"noise_peak_v": 5.0})
+    long = solve(path)
+    assert long["verdict"] == "pass"
+    cut_at_the_peak(monkeypatch, long)
+    run, stops = G.run, []
+
+    def small_budget(*a, stop_s, **k):
+        stops.append(stop_s)
+        if stop_s > stops[0]:
+            assert k["confirm_large"] is False
+            raise ServiceError("solve_too_large", "over the budget")
+        return run(*a, stop_s=stop_s, **k)
+    monkeypatch.setattr(G, "run", small_budget)
+    for doublings in (0, 2):
+        monkeypatch.setattr(XT, "MAX_DOUBLINGS", doublings)
+        g = solve(path, confirm_large=True)
+        assert not g["runs"][0]["ends"][1]["ended"] and g["verdict"] == "not_judged"
+        assert any("has not ended by the window's end" in n["reason"] for n in g["not_judged"])
+    assert any("over the run budget" in w for w in g["warnings"])
 
 
 # ---------------------------------------------------------------------- the wrong passes

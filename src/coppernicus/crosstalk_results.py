@@ -61,7 +61,6 @@ from coppernicus.figure_lock import writes_figure
 from coppernicus.results import SiCornerWaves
 from coppernicus.si_verdicts import (
     FAIL,
-    LENGTHEN_HINT,
     NO_THRESHOLDS_REASON,
     NOT_JUDGED,
     PASS,
@@ -102,14 +101,14 @@ ASSUMPTIONS: Tuple[str, ...] = (
     "Vinl/Vinh, a preset the user chose or the user's) and the user's limits.noise_peak_v",
     "a fail needs the value less its errors (coupling, joining, step, hidden aggressors) beyond the limit; "
     "a pass needs everything added inside it (the errors, neighbours not simulated, copper not looked at), "
-    "every "
-    "neighbour's drive confirmed and every error reliable; anything between is not judged",
+    "every neighbour's drive confirmed and every error reliable; anything between is not judged",
     "the neighbours not simulated are added at their full estimates, as if all peaked together with the "
     "simulated noise; nets the user declared quiet are listed and not added",
     "the ranking's estimates are those of a line matched at both ends; in the verdict a neighbour not "
     "simulated counts as at an open receiver, 2 x (near-end + far-end noise), its error the same way, and "
     "the bound on the copper not looked at 4 times; all multiplied by ends_factor when the simulated peak is "
     "above that same sum of the simulated nets: a conservative estimate, not a proven bound",
+    "the estimates take each driver's open-circuit swing, larger than the edge it launches on its line",
     "a net that also runs beside other lines away from the victim counts once more, for the noise it can "
     "bring along, and a victim on an inner layer beside other nets gets 1 % of the largest swing for the "
     "noise passed on from line to line: both rest on a campaign of cases solved exactly, not on a proof",
@@ -269,7 +268,7 @@ def judge_noise(parts: NoiseParts, *, group: str, probe: str, corner: str, victi
             why.append(text)
         why += list(doubts) + list(more)
         if ended is not True:
-            why.append(f"the noise has not ended by the window's end: {LENGTHEN_HINT}")
+            why.append("the noise has not ended by the window's end")
         return (NOT_JUDGED, "; ".join(why)) if why else (PASS, "")
 
     kind = "max" if victim_state == LOW else "min"

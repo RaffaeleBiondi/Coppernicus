@@ -74,6 +74,9 @@ MAX_MEMBERS = 8
 #: adds the line's own times.
 STEP_STOP_S = 5e-9
 
+#: How often the window of a run is doubled while the noise at a receiver has not ended (the author's choice).
+MAX_DOUBLINGS = 2
+
 TARGET_HINT = ("run with quick (its error is pessimistic, judged), the full level (target 0) or super quick "
                "(indicative, no verdict)")
 CONFIRM_HINT = ("check each entry against the schematic, then set confirmed: true on it in the project file "
@@ -385,17 +388,38 @@ def _circuit(ctx: Context, prepared: PreparedGroup, spec: RunSpec) -> Any:
 def _solve_run(ctx: Context, prepared: PreparedGroup, spec: RunSpec, first: Optional[RunResult],
                confirm_large: bool) -> RunResult:
     """One transient, at the step ``first`` accepted when there is one; its step is judged on the victim's
-    receivers."""
+    receivers. While the noise at one of them has not ended, it is solved again over a window twice as long,
+    :data:`MAX_DOUBLINGS` times at most and only within the default run budget, whatever was confirmed: the
+    confirmed estimate is the first window's. The later runs keep the longer window."""
     x: _Circuits = prepared.engine
     members, built = x.members(spec), _circuit(ctx, prepared, spec)
     victim = members[0].channel.plan
-    acc = G.run(ctx, spec.label, built, members, spec.corner, stop_s=x.stop_s,
-                first=None if first is None else first.accepted, steps=x.steps, confirm_large=confirm_large,
-                quiet_probes=[built.probes[victim.name][p] for p in victim.receivers])
-    v = G.waves(built, acc, victim.name, [victim.driver, *victim.receivers])
+
+    def solved(stop_s: float, confirmed: bool) -> Tuple[Any, Dict[str, Any], Dict[str, float], bool]:
+        acc = G.run(ctx, spec.label, built, members, spec.corner, stop_s=stop_s,
+                    first=None if first is None else first.accepted, steps=x.steps, confirm_large=confirmed,
+                    quiet_probes=[built.probes[victim.name][p] for p in victim.receivers])
+        v = G.waves(built, acc, victim.name, [victim.driver, *victim.receivers])
+        levels = {p: float(w[0]) for p, w in v.items()}
+        return acc, v, levels, all(_measure(acc.result.times_s, v[p], levels[p]).ended
+                                   for p in victim.receivers)
+    acc, v, levels, ended = solved(x.stop_s, confirm_large)
+    warnings: List[str] = []
+    for _ in range(MAX_DOUBLINGS):
+        if ended:
+            break
+        try:
+            acc, v, levels, ended = solved(2.0 * x.stop_s, False)
+        except ServiceError as e:
+            if e.code != E.SOLVE_TOO_LARGE:
+                raise
+            warnings.append(f"the noise at a receiver has not ended after {x.stop_s:.4g} s, and a window "
+                            "twice as long is over the run budget")
+            break
+        x.stop_s *= 2.0
+        warnings.append(f"window lengthened to {x.stop_s:.4g} s: the noise at a receiver had not ended")
     return RunResult(step_s=acc.step_s, step_error_v=acc.peak_error_v, times_s=acc.result.times_s,
-                     voltages_v=v, levels_v={p: float(w[0]) for p, w in v.items()},
-                     warnings=list(acc.warnings), accepted=acc,
+                     voltages_v=v, levels_v=levels, warnings=[*acc.warnings, *warnings], accepted=acc,
                      merge_error_v=G.merge_error_v(built, members, spec.corner))
 
 
