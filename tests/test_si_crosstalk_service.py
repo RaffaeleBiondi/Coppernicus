@@ -284,6 +284,24 @@ def test_a_listed_aggressor_on_a_quiet_net_is_refused(project, engine, tmp_path)
         _solve(project(cfg), tmp_path)
 
 
+def test_a_quiet_net_of_the_victim_is_refused(project, engine, tmp_path):
+    with pytest.raises(ServiceError, match="victim VIC: its net VIC is in quiet_nets"):
+        _solve(project(_config(quiet_nets=["VIC"])), tmp_path)
+
+
+def test_a_quiet_net_of_a_line_auto_would_simulate_is_refused(project, engine, tmp_path):
+    """The nets are the walk's: the channel lists none. A line that is quiet as a whole is only listed."""
+    p = project(_config(quiet_nets=["AGG1"]))
+    assert p.si.channel("AGG1").nets == []
+    engine.states["AGG1"] = "quiet"
+    assert _solve(p, tmp_path)["groups"][0]["aggressors"][0]["state"] == "quiet"
+    engine.states["AGG1"] = "simulated"
+    engine.runs.clear()
+    with pytest.raises(ServiceError, match="aggressor AGG1: its net AGG1 is in quiet_nets"):
+        _solve(p, tmp_path)
+    assert engine.runs == []
+
+
 # ---------------------------------------------------------------------- options, budget, cancel, errors
 
 @pytest.mark.parametrize("kw, options", [({"target_pct": 5}, None), ({}, {"target_pct": 5})])

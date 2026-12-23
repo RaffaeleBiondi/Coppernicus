@@ -14,13 +14,18 @@ the other side above ``noise_peak_v`` holds that item's pass back.
 
 What is added to the simulated peak (:class:`NoiseParts`): the error of the coupling, the error of the time
 step, the noise of the neighbours left out of the simulation, and the bound on the copper not looked at. The
-first, third and fourth come from the ranking's estimate, which is that of a line matched at both ends; real
-ends reflect (an open receiver doubles what arrives), so each is multiplied by :func:`ends_factor`: how far
-the largest simulated peak of the group is above the simulated aggressors' own estimates, at least 1.
+first, third and fourth come from the ranking's estimates, which are those of a line matched at both ends. At
+an open receiver the far-end noise doubles, and the near-end noise, reflected by the victim's low-impedance
+driver, arrives there too and doubles as well. So a net counts as 2 (NEXT + |FEXT|), its error the same way,
+and a bound on one peak (max of the two) as 4 times it (:func:`open_end_v`, :data:`PEAK_TO_OPEN_END`). When
+the simulation shows more than that for the nets it has, all are raised by the same ratio
+(:func:`ends_factor`). A conservative estimate, not a proven bound.
 
 Outcomes (:func:`judge_noise`), in this order:
 
-1. super quick, no threshold and no limit: not judged;
+1. super quick, or a receiver without thresholds: not judged (as in ``si solve``, a limit of the user's then
+   still judges the peak, but the group stays not judged; for a pair, whose thresholds 0.7 does not read, that
+   limit alone decides);
 2. the value less its errors (coupling and step) is still beyond the limit: fail. The nets left out take no
    part here: they need not switch, so the simulated run alone is a real case;
 3. only the value with everything added is beyond it: not judged, "straddles";
@@ -71,6 +76,8 @@ RULE = ("Judged at each receiver in every run made: the held level with the nois
         "includes the coupling error, the step error, the neighbours not simulated and the bound on the "
         "copper not looked at; the peak beyond the rail and the driver's end are reported, not judged.")
 FIND_ONLY_NOTE = "Neighbours ranked only (find only): nothing was simulated, so nothing is judged."
+PAIR_REASON = ("a pair's differential thresholds are not read in 0.7: the level is not judged, only the "
+               "noise against limits.noise_peak_v")
 NOTHING_SIMULATED = ("no aggressor was simulated: no neighbour found has a channel with a confirmed driver")
 
 ASSUMPTIONS: Tuple[str, ...] = (
@@ -81,9 +88,10 @@ ASSUMPTIONS: Tuple[str, ...] = (
     "neighbour's drive confirmed and every error reliable; anything between is not judged",
     "the neighbours not simulated are added at their full estimates, as if all peaked together with the "
     "simulated noise; nets the user declared quiet are listed and not added",
-    "the estimates are those of a line matched at both ends; in the verdict they are multiplied by "
-    "ends_factor, the largest simulated peak over the sum of the simulated aggressors' estimates (at least "
-    "1), for what the real ends reflect",
+    "the ranking's estimates are those of a line matched at both ends; in the verdict a neighbour not "
+    "simulated counts as at an open receiver, 2 x (near-end + far-end noise), its error the same way, and "
+    "the bound on the copper not looked at 4 times; all multiplied by ends_factor when the simulated peak is "
+    "above that same sum of the simulated nets: a conservative estimate, not a proven bound",
 )
 
 
@@ -175,13 +183,14 @@ def _inside(value: float, limit: float, kind: str) -> bool:
 def judge_noise(parts: NoiseParts, *, group: str, probe: str, corner: str, victim_state: str,
                 aggressor_edge: str, level_v: Optional[float], thresholds: Optional[Thresholds] = None,
                 limit_v: Optional[float] = None, doubts: Sequence[str] = (), left_out: Sequence[str] = (),
-                other_side_v: Optional[float] = 0.0, ended: bool = True, super_quick: bool = False
-                ) -> List[NoiseVerdict]:
+                other_side_v: Optional[float] = 0.0, ended: bool = True, super_quick: bool = False,
+                unreliable: Sequence[str] = (), pair: bool = False) -> List[NoiseVerdict]:
     """The items of one receiver in one run (module docstring). ``level_v``: the level the victim is held at
     there; ``thresholds``: the receiver's, None when it has none; ``limit_v``: the user's noise_peak_v;
     ``doubts``: what keeps an estimate from being a bound (:func:`doubts_of`); ``left_out``: the nets behind
     ``parts.left_out_v``; ``other_side_v``: the peak away from the threshold; ``ended``: the noise is over by
-    the window's end."""
+    the window's end; ``unreliable``: the simulated nets whose coupling error is not reliable (a fail says
+    so); ``pair``: the victim is a differential pair."""
     if victim_state not in VICTIM_STATES:
         raise ValueError(f"the victim is held low or high, not {victim_state!r}")
     if limit_v is not None and not (_finite(limit_v) and limit_v > 0.0):
@@ -206,8 +215,9 @@ def judge_noise(parts: NoiseParts, *, group: str, probe: str, corner: str, victi
         side = "above" if kind == "max" else "below"
         least, total = parts.least_v(), parts.total_v()
         if least is not None and at(least) is not None and not _inside(at(least), limit, kind):
+            trust = f"; the coupling error of {', '.join(unreliable)} is not reliable" if unreliable else ""
             return FAIL, (f"{at(parts.simulated_v):.4g} V is {side} its limit {limit:.4g} V, even less its "
-                          f"errors ({at(least):.4g} V)")
+                          f"stated errors ({at(least):.4g} V){trust}")
         why: List[str] = []
         if parts.missing() or at(0.0) is None:
             unknown = parts.missing() + ([] if at(0.0) is not None else ["the held level"])
@@ -227,10 +237,11 @@ def judge_noise(parts: NoiseParts, *, group: str, probe: str, corner: str, victi
 
     kind = "max" if victim_state == LOW else "min"
     if thresholds is None:
-        # with a limit of the user's, that limit judges the noise and the level is only reported
+        name = "Vinl" if victim_state == LOW else "Vinh"
+        missing = PAIR_REASON if pair else f"receiver {probe} has no {name}: {NO_THRESHOLDS_REASON}"
         add(HELD_LEVEL, level_at, None, kind, None,
-            (NOT_JUDGED, SUPER_QUICK_REASON if super_quick else NO_THRESHOLDS_REASON),
-            ranked_only=limit_v is not None)
+            (NOT_JUDGED, SUPER_QUICK_REASON if super_quick else missing),
+            ranked_only=pair and limit_v is not None)          # for a pair the user's limit alone decides
     else:
         limit, source = ((thresholds.vinl_v, thresholds.vinl_source) if victim_state == LOW
                          else (thresholds.vinh_v, thresholds.vinh_source))
@@ -267,7 +278,7 @@ def doubts_of(aggressors: Sequence[Mapping[str, Any]]) -> List[str]:
             why = "no confirmed channel" if a.get("state") == NO_CHANNEL else "not confirmed"
             found.setdefault((f"its drive is assumed ({why})", f"their drive is assumed ({why})"),
                              []).append(a["net"])
-        if not _finite(a.get("peak_v")):
+        if not all(_finite(a.get(k)) for k in ("peak_v", "next_v", "fext_v")):
             found.setdefault(("it has no noise estimate", "they have no noise estimate"), []).append(a["net"])
         elif a.get("error_reliable") is not True or not _finite(a.get("error_v")):
             found.setdefault(("its coupling error is not reliable", "their coupling errors are not reliable"),
@@ -283,12 +294,30 @@ def _left_out(aggressors: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]
     return [a for a in aggressors if a.get("state") not in (SIMULATED, QUIET)]
 
 
+#: What a bound on one matched-end peak, max(NEXT, |FEXT|), can become at an open receiver: 2 (NEXT + |FEXT|)
+#: with each at most that peak.
+PEAK_TO_OPEN_END = 4.0
+
+
+def open_end_v(a: Mapping[str, Any]) -> Optional[float]:
+    """A net's noise at an open receiver: 2 (NEXT + |FEXT|) of its matched-end values; None if not known."""
+    n, f = a.get("next_v"), a.get("fext_v")
+    return 2.0 * (abs(n) + abs(f)) if _finite(n) and _finite(f) else None
+
+
+def open_end_error_v(a: Mapping[str, Any]) -> Optional[float]:
+    """The error of :func:`open_end_v`, from ``next_error_v`` and ``fext_error_v`` when given, else from
+    ``error_v`` taken for each of the two."""
+    n, f = a.get("next_error_v", a.get("error_v")), a.get("fext_error_v", a.get("error_v"))
+    return 2.0 * (abs(n) + abs(f)) if _finite(n) and _finite(f) else None
+
+
 def ends_factor(aggressors: Sequence[Mapping[str, Any]], runs: Sequence[Mapping[str, Any]]
                 ) -> Optional[float]:
-    """How far the victim's real ends raise the noise above the matched line's estimate: the largest peak at
-    any end in any run over the sum of the simulated aggressors' estimates, at least 1; None when it cannot be
-    known (then nothing passes)."""
-    estimate = _sum([a.get("peak_v") for a in aggressors if a.get("state") == SIMULATED])
+    """How far the simulation is above the simulated nets' own noise at an open receiver (:func:`open_end_v`):
+    the largest peak at any end in any run over their sum, at least 1; None when it cannot be known (then
+    nothing passes)."""
+    estimate = _sum([open_end_v(a) for a in aggressors if a.get("state") == SIMULATED])
     peaks = [e.get(k) for r in runs for e in r["ends"] for k in ("peak_above_v", "peak_below_v")]
     if estimate is None or not peaks or _sum(peaks) is None:
         return None
@@ -299,17 +328,22 @@ def ends_factor(aggressors: Sequence[Mapping[str, Any]], runs: Sequence[Mapping[
 
 def _noise_parts(group: Mapping[str, Any], factor: Optional[float], run: Mapping[str, Any],
                  end: Optional[Mapping[str, Any]]) -> NoiseParts:
-    aggressors = group["aggressors"]
+    simulated = [a for a in group["aggressors"] if a.get("state") == SIMULATED]
+    others = _left_out(group["aggressors"])
 
     def scaled(x: Optional[float]) -> Optional[float]:
         return x * factor if _finite(x) and factor is not None else None
-    counted = _sum([a.get(k) for a in _left_out(aggressors) for k in ("peak_v", "error_v")])
-    stated = group.get("left_out_total_v")
-    left = max(counted, stated) if _finite(counted) and _finite(stated) else None
+    left = _sum([x for a in others for x in (open_end_v(a), open_end_error_v(a))])
+    listed = _sum([a.get(k) for a in others for k in ("peak_v", "error_v")])
+    stated, unseen = group.get("left_out_total_v"), group.get("unseen_bound_v")
+    if left is not None and _finite(listed) and _finite(stated):
+        left += PEAK_TO_OPEN_END * max(0.0, stated - listed)      # what the total has beyond the nets listed
+    else:
+        left = None
     key = "peak_above_v" if run["victim_state"] == LOW else "peak_below_v"
     return NoiseParts(None if end is None else end.get(key),
-                      scaled(_sum([a.get("error_v") for a in aggressors if a.get("state") == SIMULATED])),
-                      run.get("step_error_v"), scaled(left), scaled(group.get("unseen_bound_v")))
+                      scaled(_sum([open_end_error_v(a) for a in simulated])), run.get("step_error_v"),
+                      scaled(left), scaled(PEAK_TO_OPEN_END * unseen if _finite(unseen) else None))
 
 
 def judge_group(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, Optional[Thresholds]]],
@@ -325,6 +359,8 @@ def judge_group(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, 
                              NOT_JUDGED, NOTHING_SIMULATED) for pin in receivers], None, None
     factor, doubts = ends_factor(group["aggressors"], runs), doubts_of(group["aggressors"])
     left_out = [a["net"] for a in _left_out(group["aggressors"])]
+    unreliable = [a["net"] for a in group["aggressors"]
+                  if a.get("state") == SIMULATED and a.get("error_reliable") is not True]
     entries: List[NoiseVerdict] = []
     worst, noise = None, None
     for i, run in enumerate(runs):
@@ -339,7 +375,8 @@ def judge_group(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, 
                 level_v=None if end is None else end.get("level_v"),
                 thresholds=thresholds.get(run["corner"], {}).get(pin), limit_v=limit_v, doubts=doubts,
                 left_out=left_out, other_side_v=None if end is None else end.get(away),
-                ended=end is not None and end.get("ended") is True, super_quick=super_quick)
+                ended=end is not None and end.get("ended") is True, super_quick=super_quick,
+                unreliable=unreliable, pair=group["victim"].get("kind") == "pair")
             if _finite(parts.simulated_v) and (worst is None or parts.simulated_v > worst["peak_v"]):
                 worst, noise = {"run": i, "probe": pin, "peak_v": parts.simulated_v}, parts
     return entries, worst, noise
@@ -412,7 +449,9 @@ def aggressor_doc(item: Any, max_aggressors: int, reason: str = "") -> Dict[str,
             "rise_s": item.drive.rise_s, "drive_source": item.drive.source,
             "drive_assumed": item.drive.assumed, "next_v": item.next_v, "fext_v": item.fext_v,
             "peak_v": item.peak_v, "error_v": item.error_v, "error_reliable": item.error_reliable,
-            "coupled_length_mm": item.coupled_length_mm, "sections": [s._asdict() for s in item.sections]}
+            "coupled_length_mm": item.coupled_length_mm, "sections": [s._asdict() for s in item.sections],
+            **{k: getattr(item, k) for k in ("next_error_v", "fext_error_v")
+               if getattr(item, k, None) is not None}}
 
 
 # ---------------------------------------------------------------------------- the document
@@ -493,14 +532,14 @@ def crosstalk_text(doc: Mapping[str, Any]) -> List[str]:
         lines.append("  neighbours, strongest first (estimated peaks):")
         lines += [_aggressor_line(a) for a in g["aggressors"]] or ["    none found"]
         lines.append(f"  not simulated: {_mv(g['left_out_total_v'])} in all; copper not looked at: at most "
-                     f"{_mv(g['unseen_bound_v'])}")
+                     f"{_mv(g['unseen_bound_v'])} (all at matched ends)")
         if g["worst"]:
             n, run = g["noise"], g["runs"][g["worst"]["run"]]
             lines.append(f"  worst run: {run['label']}: {_mv(n['simulated_v'])} at {g['worst']['probe']}; "
                          f"with everything added {_mv(n['total_v'])} (coupling error "
                          f"{_mv(n['coupling_error_v'])}, step error {_mv(n['step_error_v'])}, not simulated "
-                         f"{_mv(n['left_out_v'])}, not looked at {_mv(n['unseen_v'])}; estimates x "
-                         f"{_num(g['ends_factor'], '.3g')} for the line's ends)")
+                         f"{_mv(n['left_out_v'])}, not looked at {_mv(n['unseen_v'])}; estimates taken at "
+                         f"an open receiver, x {_num(g['ends_factor'], '.3g')})")
         for run in g["runs"]:
             lines += [f"    {run['label']}: {e['probe']} ({e['end']} end) held at {_num(e['level_v'])} V, "
                       f"noise +{_mv(e['peak_above_v'])} / -{_mv(e['peak_below_v'])}" for e in run["ends"]]

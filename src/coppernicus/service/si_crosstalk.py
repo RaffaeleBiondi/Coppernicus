@@ -60,7 +60,8 @@ CONFIRM_HINT = ("check each entry against the schematic, then set confirmed: tru
 ASSUMPTIONS = (
     "crosstalk: coupled lines are solved together (quasi-TEM, lossless but for the copper's DC resistance); "
     "vias and packages do not couple to each other",
-    "every member of a group runs at the same IBIS corner; a member with simple models is the same in each",
+    "every member of a group runs at the same IBIS corner; a member with a simple driver or receiver runs "
+    "its nominal model in every corner",
     "the victim's driver holds its level with its own model",
 )
 
@@ -254,6 +255,14 @@ class GroupBlocked(Exception):
         self.code, self.text, self.hint = code, text, hint
 
 
+def _refuse_quiet(config: Any, role: str, plan: S.ChannelPlan) -> None:
+    """A net declared quiet on a line that is simulated, by the nets its walk found on the board."""
+    clash = [n for n in plan.nets if n in set(config.quiet_nets)]
+    if clash:
+        raise GroupBlocked(E.SI_CHANNEL_INVALID, f"{role} {plan.name}: its net {clash[0]} is in quiet_nets",
+                           "take the net off quiet_nets, or do not simulate the line")
+
+
 def plan_group(project: Project, config: Any, plans: Mapping[str, S.ChannelPlan],
                blocked: Mapping[str, Mapping[str, Any]]) -> GroupPlan:
     """The members of a group (module docstring, 1); raises :class:`GroupBlocked`, naming the member."""
@@ -266,17 +275,18 @@ def plan_group(project: Project, config: Any, plans: Mapping[str, S.ChannelPlan]
             raise GroupBlocked(why[0], f"{role} {name}: {why[1]}", why[2])
         return plans[name]
     victim = member("victim", config.victim)
-    own, quiet = set(victim.nets), set(config.quiet_nets)
+    own = set(victim.nets)
+    _refuse_quiet(config, "victim", victim)
     fixed = None
     if config.aggressors != AUTO:
         fixed = tuple(Move(a.channel, a.direction, float(a.delay_s)) for a in config.aggressors)
         for m in fixed:
-            nets = set(member("aggressor", m.channel).nets)
-            clash = sorted(nets & quiet) or sorted(nets & own)
-            if clash:
-                what = "in quiet_nets" if nets & quiet else "the victim's own"
-                raise GroupBlocked(E.SI_CHANNEL_INVALID, f"aggressor {m.channel}: its net {clash[0]} is "
-                                   f"{what}", "take it off one of the two")
+            listed = member("aggressor", m.channel)
+            _refuse_quiet(config, "aggressor", listed)
+            shared = sorted(own & set(listed.nets))
+            if shared:
+                raise GroupBlocked(E.SI_CHANNEL_INVALID, f"aggressor {m.channel}: its net {shared[0]} is the "
+                                   "victim's own", "list only other lines")
     out = GroupPlan(config, victim, {}, fixed)
     taken: Dict[str, str] = {}
     for ch in project.si.channels:
@@ -343,6 +353,8 @@ def _choose(g: _Group) -> None:
     if g.plan.fixed is not None:
         g.warnings += [f"aggressor {m.channel} does not run beside the victim: it is not simulated"
                        for m in g.plan.fixed if m.channel not in found]
+    for n in found:                                    # auto: a line with only some of its nets quiet
+        _refuse_quiet(g.plan.config, "aggressor", g.plan.usable[n])
     g.chosen = found
 
 

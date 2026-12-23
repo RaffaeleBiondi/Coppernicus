@@ -89,14 +89,22 @@ def test_the_users_limit_judges_the_peak_beside_the_level():
 
 def test_without_thresholds_and_limit_nothing_is_judged():
     v = _one(0.01, thresholds=None)
-    assert (v.verdict, v.limit, v.source, v.reason) == (NOT_JUDGED, None, None, NO_THRESHOLDS_REASON)
+    assert (v.verdict, v.limit, v.source) == (NOT_JUDGED, None, None) and NO_THRESHOLDS_REASON in v.reason
     assert X.overall([v])[0] == NOT_JUDGED and X.overall([v])[2] == [v]
 
 
-def test_without_thresholds_the_users_limit_decides():
-    entries = _judge(0.1, thresholds=None, limit_v=0.5)
-    assert [e.verdict for e in entries] == [NOT_JUDGED, PASS]
-    assert X.overall(entries) == (PASS, [], [])
+@pytest.mark.parametrize("state, name", [("low", "Vinl"), ("high", "Vinh")])
+def test_without_thresholds_the_limit_passes_and_the_line_stays_not_judged(state, name):
+    level, peak = _judge(0.1, thresholds=None, limit_v=0.5, state=state)
+    assert (level.verdict, peak.verdict) == (NOT_JUDGED, PASS)
+    assert level.reason.startswith(f"receiver U2.1 has no {name}: ")
+    assert X.overall([level, peak]) == (NOT_JUDGED, [], [level])
+
+
+def test_for_a_pair_the_users_limit_alone_decides():
+    entries = _judge(0.1, thresholds=None, limit_v=0.5, pair=True)
+    assert [e.verdict for e in entries] == [NOT_JUDGED, PASS] and X.overall(entries) == (PASS, [], [])
+    assert X.overall(_judge(0.1, thresholds=None, pair=True))[0] == NOT_JUDGED      # and no limit
 
 
 @pytest.mark.parametrize("simulated", [0.1, 0.79, 3.0])
@@ -144,7 +152,8 @@ def test_a_negative_part_and_a_bad_state_are_refused():
 
 def _aggressor(net, peak, *, state="simulated", error=0.0, assumed=False, reliable=True):
     return {**copy.deepcopy(SAMPLE["groups"][0]["aggressors"][0]), "net": net, "state": state, "peak_v": peak,
-            "error_v": error, "drive_assumed": assumed, "error_reliable": reliable}
+            "next_v": peak, "fext_v": 0.0, "error_v": error, "drive_assumed": assumed,
+            "error_reliable": reliable}
 
 
 def _run(peak, *, state="low", edge="rising", corner="typ", ended=True):
@@ -197,23 +206,46 @@ def test_a_left_out_net_that_alone_crosses_the_threshold_gives_no_pass():
 
 def test_one_of_two_equal_neighbours_simulated_counts_the_other():
     g = _group([_aggressor("A", 0.45), _aggressor("B", 0.45, state="left_out")], [_run(0.45)])
-    assert g["verdict"] == NOT_JUDGED and g["noise"]["total_v"] == pytest.approx(0.902)
+    assert g["verdict"] == NOT_JUDGED                          # 0.45, 2 x 0.45, the step, 4 x the unseen
+    assert g["noise"]["total_v"] == pytest.approx(0.45 + 0.9 + 0.001 + 0.004)
 
 
-def test_the_real_ends_raise_the_nets_left_out_too():
-    """An open receiver doubles the simulated noise: the net left out is doubled as well (0.4 + 2 x 0.25)."""
-    nets = [_aggressor("A", 0.2, error=0.01), _aggressor("B", 0.25, state="left_out")]
-    g = _group(nets, [_run(0.4)])
+def test_a_net_left_out_counts_as_at_an_open_receiver():
+    """Its peak alone stays inside (0.2 + 0.25 < 0.8); its near-end and far-end noise, both doubled at an open
+    receiver, do not (0.2 + 2 x (0.25 + 0.2) > 0.8)."""
+    b = {**_aggressor("B", 0.25, state="left_out"), "fext_v": -0.2}
+    g = _group([_aggressor("A", 0.2), b], [_run(0.2)])
+    assert g["left_out_total_v"] == 0.25 and g["ends_factor"] == 1.0
+    assert g["noise"]["left_out_v"] == pytest.approx(0.9) and g["noise"]["unseen_v"] == pytest.approx(0.004)
+    assert g["verdict"] == NOT_JUDGED and "(B)" in g["not_judged"][0]["reason"]
+
+
+def test_a_simulation_above_the_open_end_sum_raises_every_estimate():
+    """0.6 V simulated where the simulated net's open-end noise is 2 x (0.1 + 0.05) = 0.3 V: all x 2."""
+    a = {**_aggressor("A", 0.1, error=0.01), "fext_v": -0.05}
+    g = _group([a, _aggressor("B", 0.01, state="left_out")], [_run(0.6)])
     assert g["ends_factor"] == pytest.approx(2.0)
-    assert g["noise"]["left_out_v"] == pytest.approx(0.5)
-    assert g["noise"]["coupling_error_v"] == pytest.approx(0.02)
-    assert g["verdict"] == NOT_JUDGED
+    assert g["noise"]["left_out_v"] == pytest.approx(0.04) and g["noise"]["unseen_v"] == pytest.approx(0.008)
+    assert g["noise"]["coupling_error_v"] == pytest.approx(2 * 2 * (0.01 + 0.01))
+
+
+def test_the_separate_errors_of_near_and_far_end_are_used_when_given():
+    a = {**_aggressor("A", 0.1, error=0.01), "next_error_v": 0.01, "fext_error_v": 0.03}
+    assert _group([a], [_run(0.1)])["noise"]["coupling_error_v"] == pytest.approx(0.08)
+
+
+def test_a_fail_with_an_unreliable_error_says_so():
+    nets = [_aggressor("A", 1.5, reliable=False), _aggressor("B", 0.1, state="left_out", reliable=False)]
+    (v,) = _group(nets, [_run(1.5)])["failed"]
+    assert v["reason"].endswith("the coupling error of A is not reliable")
 
 
 def test_a_left_out_total_below_its_nets_is_not_believed():
     nets = [_aggressor("A", 0.1), _aggressor("B", 0.75, state="left_out")]
     assert _group(nets, [_run(0.1)], left_out_total_v=0.0)["verdict"] == NOT_JUDGED
     assert _group(nets, [_run(0.1)], left_out_total_v=None)["verdict"] == NOT_JUDGED
+    only = [_aggressor("A", 0.1)]                              # a total with more in it than the nets listed
+    assert _group(only, [_run(0.1)], left_out_total_v=0.2)["noise"]["left_out_v"] == pytest.approx(0.8)
 
 
 def test_a_quiet_net_is_listed_and_not_counted():
@@ -221,7 +253,7 @@ def test_a_quiet_net_is_listed_and_not_counted():
     assert g["verdict"] == PASS and "declared quiet by the user: Q" in g["verdict_note"]
 
 
-@pytest.mark.parametrize("key", ["error_reliable", "drive_assumed", "error_v"])
+@pytest.mark.parametrize("key", ["error_reliable", "drive_assumed", "error_v", "fext_v"])
 def test_an_estimate_that_states_nothing_about_itself_is_a_doubt(key):
     a = _aggressor("A", 0.1)
     del a[key]
