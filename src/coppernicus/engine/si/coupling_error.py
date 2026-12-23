@@ -56,9 +56,8 @@ full, extrapolated, plus the change of the box doubled twice.
 
 * 240 cuts (microstrip, stripline, broadside; 2 to 5 members; gaps of 0.5 to 5 widths; masks, floating copper,
   pours, guard tracks, unequal widths, etched sides), 8,880 terms per level (L, C, Kb, Kf): no stated error
-  below the true one, at full or at quick. The constants were chosen on the first 170; the other 70 only
-  check them. Smallest stated / true: 1.48 at full, 1.29 at quick (both a mutual L); medians 72 to 420 at
-  full and 6 to 86 at quick.
+  below the true one, at full or at quick. The constants of L and C were chosen on the first 170. Smallest
+  stated / true: 1.48 at full, 1.29 at quick (both a mutual L); medians 72 to 141 at full, 6 to 20 at quick.
 * 72 cuts whose lower plane has a slot, ends beside the lines, or is missing: 56 reliable, none below
   (smallest 1.53 and 1.16); 16 not reliable by the facing-plane rule, one of them stated below its true error.
 * The truth against the finite differences of ``tests/si_refs/fd.py`` on ten cuts: every term of L and C
@@ -66,10 +65,18 @@ full, extrapolated, plus the change of the box doubled twice.
 * What each part is worth on the 240 cuts (stated below true at full / quick): only the term's own change, 20
   / 35 cuts; no box part, 42 / 9; no :data:`SHARE_FLOOR`, 5 / 10; a factor of 1.5, 0 / 1, of 1, 1 / 9.
 * Kb's stated error, median over the 240 cuts: 0.0003 at full, 0.0009 at quick.
-* Kf's error, chosen on all the 240 + 72 cuts: none below the true one, smallest stated / true 2.09 at full
-  and 1.71 at quick (240), 1.81 and 1.41 (72); without :data:`KF_SHARE` 0.48 at quick (240). Median stated,
-  1e-12 s/m, before (independent errors) and now, full / quick: microstrip 6.0 → 3.4 / 11.9 → 5.3,
-  stripline in one dielectric 1.9 → 0.01 / 6.5 → 0.04, stripline of two 2.1 → 0.2 / 7.5 → 0.8.
+* Kf's constants, tuning cuts: the 240, the 72, 60 dense striplines between a core and a prepreg, 48 more of
+  any kind. None below the true error; smallest stated / true 1.84 at full and 1.71 at quick. Without
+  :data:`KF_SHARE` 38 terms are below it, and with 0.05 the smallest is 1.24 (a broadside cut whose Kf hardly
+  changes from 4h to 2h).
+* Held out: 108 cuts of a new seed, solved after all constants were frozen (58 broadside, 33 with a guard
+  track, 81 of two Er), 4,360 terms per level: none below the true one. Smallest stated / true, full / quick:
+  Kf 2.41 / 1.62, Kb 1.80 / 2.94, mutual C 2.06 / 2.20, mutual L 1.50 / 1.21.
+* The thinnest margins of all are a mutual L's at quick: 1.16 with a broken plane, 1.21 on the held-out cuts,
+  1.26 on the 48, 1.29 on the 240.
+* Median stated error of Kf on the 240, 1e-12 s/m, as independent errors → as stated, full / quick: microstrip
+  6.0 → 3.7 / 11.9 → 5.9, stripline in one dielectric 1.9 → 0.01 / 6.5 → 0.04, stripline of two 2.1 → 0.3 /
+  7.5 → 1.2, broadside of two 6.2 → 1.5 / 22 → 5.4.
 """
 
 from __future__ import annotations
