@@ -161,6 +161,7 @@ from coppernicus.engine.si.topology import (
     net_graph,
 )
 from coppernicus.engine.si.topology import Path as NetPath
+from coppernicus.engine.si.via_holes import via_holes
 from coppernicus.engine.si.xsection_accuracy import VALIDATED_ESTIMATE_FACTOR, ErrorControl
 from coppernicus.maps import safe_file_name, safe_name
 from coppernicus.project import Project, ProjectError, ProjectWarning, SiChannel, propose_pairs
@@ -624,8 +625,27 @@ def _check_reference_use(ch: SiChannel, prop: CH.ChannelProposal, bad: Callable[
                     f"{layer}")
 
 
+def _through_a_via_hole(board, confirmed, layer: str, net: str, line_layer: str, points: Sequence[tuple]
+                        ) -> bool:
+    """Whether the stretch ``points`` of a line on ``line_layer`` faces ``net`` on ``layer`` only because the
+    plane of a net ``confirmed`` as a reference is open there for the clearance hole of one via
+    (``engine.si.via_holes``). The plane is on a layer in between, or on ``layer`` itself around a via of
+    ``net``."""
+    stack = board.layers()
+    names = [lay.name for lay in stack]
+    a, b = names.index(line_layer), names.index(layer)
+    for k in range(min(a, b), max(a, b) + 1):
+        planes = confirmed.get(names[k], ()) if isinstance(confirmed, dict) else confirmed
+        if k == a or not planes:
+            continue
+        hole = via_holes(board.snapshot).around(stack[k].id, planes, points)
+        if hole is not None and (k != b or hole.net == net):
+            return True
+    return False
+
+
 def _check_unlisted_references(ch: SiChannel, prop: CH.ChannelProposal, own: set,
-                                bad: Callable[[str, str], None]) -> None:
+                                bad: Callable[[str, str], None], board, warnings: List[str]) -> None:
     """A net with no entry in ``reference_nets`` for a layer (in the one-list form: not listed at
     all) and confirmed on no layer blocks the channel (``si_not_confirmed``, naming the net and the
     layer) when its copper there lies under a stretch of the channel's line on the first copper layer
@@ -636,14 +656,22 @@ def _check_unlisted_references(ch: SiChannel, prop: CH.ChannelProposal, own: set
     over that copper, seen from above, walking outward from the track's layer in the stackup's order,
     a stretch covered on a nearer layer shielded from the layers beyond). Copper on the line's own
     layer (coplanar) or behind a nearer layer's copper stays a neighbour. A net listed unconfirmed for
-    that layer, or confirmed on any, is left to :func:`_check_reference_use` (one blocker per net)."""
+    that layer, or confirmed on any, is left to :func:`_check_reference_use` (one blocker per net).
+
+    Not where the copper is only seen through the clearance hole of one via in a confirmed plane
+    (:func:`_through_a_via_hole`): the net is no reference there either, and one warning gives the places."""
     conf = ch.confirmed_reference_nets()
     confirmed = {n for v in conf.values() for n in v} if isinstance(conf, dict) else set(conf)
     unconf = ch.unconfirmed_reference_nets()
     under: Dict[Tuple[str, str], List[Tuple[str, float]]] = {}
-    for layer, net, line_layer, mm in prop.covers:
+    seen: Dict[Tuple[str, str], List[float]] = {}          # through a via's hole: the lengths
+    for (layer, net, line_layer, mm), places in zip(prop.covers, prop.cover_lines):
         entered = net in (unconf.get(layer, ()) if isinstance(unconf, dict) else unconf)
         if net in confirmed or entered or net in own:
+            continue
+        lengths = [math.fsum(map(math.dist, p, p[1:])) for p in places]
+        if lengths and all(_through_a_via_hole(board, conf, layer, net, line_layer, p) for p in places):
+            seen.setdefault((layer, net), []).extend(lengths)
             continue
         under.setdefault((layer, net), []).append((line_layer, mm))
     for (layer, net), lines in under.items():
@@ -654,6 +682,15 @@ def _check_unlisted_references(ch: SiChannel, prop: CH.ChannelProposal, own: set
             f"its copper lies under the channel's line on {where} (the first copper layer with copper under "
             f"that stretch on its side): it acts as a reference there (the extraction would hold it at 0 V); "
             f"add it under reference_nets for {layer} and confirm it, or move its copper")
+    if seen:
+        names = ", ".join(f"{net} on {layer}" for layer, net in seen)
+        every = [mm for mine in seen.values() for mm in mine]
+        warnings.append(
+            f"{len(every)} place(s) of the channel's line, {math.fsum(every):.3g} mm of its centre-line in "
+            f"all, lie over the clearance hole of a via in a reference plane and see {names} through it: "
+            "no confirmed plane there, and that copper is not taken as a reference. The line's sections "
+            "there hold it at 0 V as any other copper; in a crosstalk or pair run the stretch is no coupled "
+            "line, as at a via (for crosstalk its noise is in the estimate for the pads and vias)")
 
 
 def _value_changed(confirmed_from: str, board_value: str) -> bool:
@@ -707,7 +744,7 @@ def _plan(board, ch: SiChannel, window_mm: Optional[float], across_parts: Sequen
         if n in own:
             bad(E.SI_CHANNEL_INVALID, f"reference net {n} is one of the channel's own nets: a line is not "
                 f"its own reference; take {n} off reference_nets")
-    _check_unlisted_references(ch, prop, own, bad)
+    _check_unlisted_references(ch, prop, own, bad, board, warnings)
     if prop.nets[0] not in nets:
         bad(E.SI_CHANNEL_INVALID, f"the driver's net {prop.nets[0]} is not among the channel's nets")
     graphs = dict(zip(prop.nets, prop.graphs))
@@ -1123,10 +1160,13 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     and, with ``material_ranges`` (si extract's D6 ranges), the 2h solves of the ranges (Step E review W I2;
     ``engine.si.variants.range_solves``), each from cache keys only; ``total_to_solve_count`` is their sum.
     At an accuracy target also the cells' calibration (``calibration_4h_to_solve_count``,
-    ``calibration_reps_to_solve_count``), an upper estimate: the cells, and so their representatives, are
-    known only from the 8h profile, so every section's middle cut is counted once as a quick representative
-    and, where a leg can have a cell of more than CELL_REPS pieces (more sections than that, or one that is
-    not uniform), once on the 4h mesh.
+    ``calibration_reps_to_solve_count``): the cells, and so their representatives, are known only from the 8h
+    profile, so every piece's middle cut is counted once as a quick representative and, where a leg can have a
+    cell of more than CELL_REPS pieces (more pieces than that, or a section that is not uniform), once on the
+    4h mesh; and ``window_growth_to_solve_count``, the 8h cuts of sections whose window is certain to grow
+    (``engine.si.extract.target_growth``). The counts and ``time_s`` are then the expected ones;
+    ``total_to_solve_max_count`` and ``time_max_s`` are the upper ones, with every window grown to its cap and
+    every non-uniform piece split to the limit, cached solves not taken off (None at the other levels).
     ``max_workers``: :func:`resolve_workers`' count, which :func:`workers_for_memory` keeps or lowers
     (``workers``, ``workers_why``, ``workers_warning``), from ``memory_budget_bytes`` (what set it:
     ``memory_budget_limited_by``); ``budget``: the one to use (None: read now).
@@ -1143,6 +1183,7 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
         settings = engine_extract.target_fallback_settings(settings)
     keys, rel_keys, cuts = {}, set(), {}                # keys: cache key -> its cut
     four, reps = {}, {}                                 # a target's calibration: cache key -> its cut
+    growth, grown_cuts = [], {}
     for leg in plan.legs:
         if leg.path.track_length_mm <= EPS_MM:
             continue
@@ -1156,11 +1197,14 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
         keys.update({cache_key(c, settings, kind=kind): c for c in cs.cuts.values()})
         cuts.update({c.key: c for c in cs.cuts.values()})
         if settings.target_pct is not None:
+            g = engine_extract.target_growth(cutter, cs.sections, window_mm, settings)
+            growth.append(g)
+            grown_cuts.update({cache_key(c, settings, kind="8h"): c for c in g.grown_cuts})
             of_reps = engine_extract.target_rep_settings(settings)
-            reps.update({cache_key(sec.cut, of_reps): sec.cut for sec in cs.sections})
-            if len(cs.sections) > CELL_REPS or not all(sec.uniform for sec in cs.sections):
+            reps.update({cache_key(c, of_reps): c for c in g.middle_cuts})
+            if len(g.middle_cuts) > CELL_REPS or not all(sec.uniform for sec in cs.sections):
                 level = engine_extract.SITUATION_LEVEL
-                four.update({cache_key(sec.cut, settings, kind=level): sec.cut for sec in cs.sections})
+                four.update({cache_key(c, settings, kind=level): c for c in g.middle_cuts})
         if engine_extract._SECTMERGE:
             rel_keys |= relevance_cut_keys(cutter, cs.sections, settings)
     missing = [c for k, c in keys.items() if cache.get(k) is None]
@@ -1169,16 +1213,26 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     ranges = (range_solves(list(cuts.values()), stackup, settings, cache) if material_ranges else
               {"ranged_defaults_count": 0, "range_solves_count": 0, "range_cached_count": 0})
     four_todo, reps_todo = (sum(1 for k in d if cache.get(k) is None) for d in (four, reps))
+    grown = [c for k, c in grown_cuts.items() if k not in keys and cache.get(k) is None]
     situations, skins, quick_cuts, skin_cuts = 0, 0, [], []
     if loss_seen is not None and settings.target_pct is not None:
         situations, quick_cuts, skins, skin_cuts = expected_solves(
             list(cuts.values()), lambda c: engine_extract.skin_stored(c, settings, cache), loss_seen,
             (settings.etch_top_width_reduction_mm_per_mm, settings.etch_inner_base,
              settings.etch_base_by_layer))
-    total = todo + rel_todo + four_todo + reps_todo + ranges["range_solves_count"] + len(quick_cuts) + skins
+    total = (todo + len(grown) + rel_todo + four_todo + reps_todo + ranges["range_solves_count"]
+             + len(quick_cuts) + skins)
+    most = None
+    if settings.target_pct is not None:
+        profiles, middles, probes = (sum(getattr(g, k) for g in growth) for k in
+                                     ("max_profile_count", "max_middle_count", "max_probe_count"))
+        # the material ranges: at most both ends and the nominal of each segment's cut
+        range_most = max(ranges["range_solves_count"], 3 * middles) if ranges["ranged_defaults_count"] else 0
+        most = max(total, profiles + 2 * middles + probes + rel_todo + range_most + len(quick_cuts) + skins)
     # A target's profile (8h) is light: its heavy solves are the cells' representatives (2h), any of the cuts.
     finest = engine_extract.finest_refinement(settings)
-    heavy = missing if settings.target_pct is None or not (missing or reps_todo) else list(cuts.values())
+    heavy = (missing if settings.target_pct is None or not (missing or reps_todo)
+             else list(cuts.values()) + grown)
     largest = max((cut_bytes(c, settings.mesh, finest) for c in heavy), default=0.0)
     budget = memory_budget() if budget is None else budget
     workers, why, memory_warning = workers_for_memory(max_workers, todo, largest, budget)
@@ -1196,11 +1250,11 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     if settings.target_pct is not None:
         text = (f"{len(plan.legs)} leg(s), accuracy target: {len(keys)} distinct cut(s) at the default "
                 "window "
-                f"for the 8h profile, {cached} cached: {todo} to solve; then the cells' calibration, an "
-                "upper estimate for the cuts at the default window (the cells are known once the profile "
-                f"is; window growth and subdivision add cuts): at most {four_todo} 4h solve(s) and at most "
-                f"{reps_todo} quick representative(s) (up to {CELL_REPS} per cell, more where the 4h / 8h "
-                "ratios differ)")
+                f"for the 8h profile, {cached} cached: {todo} to solve"
+                + (f", {len(grown)} more where a window is certain to grow" if grown else "")
+                + f"; then the cells' calibration: about {four_todo} 4h solve(s) and {reps_todo} quick "
+                f"representative(s) (up to {CELL_REPS} per cell, more where the 4h / 8h ratios differ; the "
+                "cells are known once the profile is)")
     if rel_keys:
         text += (f"; {len(rel_keys)} relevance-distance cut(s) (section merging: full extractions, shared by "
                  f"every channel with that layer situation), {rel_todo} to solve")
@@ -1215,15 +1269,25 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
                  f"{skins} in full in {situations} layer situation(s), up to {skin_largest / 2 ** 30:.2g} GB "
                  "each, in no more processes than the memory holds "
                  f"(up to {MAX_CUTS} cuts per situation where the loss is close to the threshold)")
-    text += (f": {total} solve(s) in all, about {seconds:.0f} s in one process (each "
-             f"counted at a full cut's {SECONDS_PER_CUT:g} s, a 2h solve takes less"
-             f"{', a skin factor at its own mesh' if situations else ''}; window growth and "
-             f"subdivision can add cuts and their solves); {budget.text}; {workers} worker(s) used: {why}")
+    seconds_most = None if most is None else seconds + (most - total) * SECONDS_PER_CUT
+    if most is None:
+        head, growing = (f": {total} solve(s) in all, about {seconds:.0f} s in one process",
+                         "; window growth and subdivision can add cuts and their solves")
+    else:
+        head = (f": about {total} solve(s), at most {most}, about {seconds:.0f} s and at most "
+                f"{seconds_most:.0f} s in one process")
+        growing = ("; about: no non-uniform piece split; at most: every window grown to its cap, every "
+                   "non-uniform piece split to the limit, nothing read from the cache")
+    text += (head + f" (each counted at a full cut's {SECONDS_PER_CUT:g} s, a 2h solve takes less"
+             f"{', a skin factor at its own mesh' if situations else ''}{growing}); {budget.text}; "
+             f"{workers} worker(s) used: {why}")
     if memory_warning:
         text += f"; warning: {memory_warning}"
     return {"legs": len(plan.legs), "distinct_cuts": len(keys), "cached_cuts": cached, "cuts_to_solve": todo,
             "relevance_cut_count": len(rel_keys), "relevance_to_solve_count": rel_todo, **ranges,
             "calibration_4h_to_solve_count": four_todo, "calibration_reps_to_solve_count": reps_todo,
+            "window_growth_to_solve_count": len(grown), "total_to_solve_max_count": most,
+            "time_max_s": seconds_most,
             "loss_situation_count": situations, "loss_quick_solves_count": len(quick_cuts),
             "loss_solves_count": skins,
             "loss_worker_memory_bytes": int(skin_largest),
@@ -1479,6 +1543,7 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
     timing: Dict[str, float] = {}
     counts: Counter = Counter()
     capped: set = set()                    # (layer, window) of the sections at the window's cap
+    far: List[str] = []                    # the legs whose plane is further than their window looks for
     batches = _batch_lines(progress, f"{plan.name}: extraction")
     ran = settings                         # what ran: a target without an edge runs the quick level (D3)
     for leg in plan.legs:
@@ -1532,6 +1597,8 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
                         "items": list(r.items)} for r in ext.regions]
         out.discontinuities = [_discontinuity(d) for d in disc.discontinuities]
         out.issues = [{"kind": i.kind, "message": i.message} for i in ext.issues]
+        far += [f"leg {leg.index} ({leg.net}), {i.message}" for i in ext.issues
+                if i.kind == engine_extract.FAR_PLANE_WINDOW]
         out.relevance = [{"layer": r.layer, "h_mm": float(r.h_mm), "d_rel_mm": _f(r.d_rel_mm),
                           "d_rel_over_h": _f(r.d_rel_h), "why": r.why or None, "failures": list(r.failures)}
                          for r in ext.relevance]                     # review M4
@@ -1541,6 +1608,8 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
         capped |= {(s.layer, float(s.window_mm)) for s in ext.segments if s.window_capped}
     if counts.get("window_capped_sections"):
         warnings.append(_cap_warning(counts["window_capped_sections"], capped, settings.max_window_factor))
+    if far:
+        warnings.append("; ".join(far))
     merged = _merge_warning(counts, ran) if ran.target_pct is None else ""     # a target: its cells
     if merged:
         warnings.append(merged)

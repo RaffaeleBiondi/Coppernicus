@@ -1437,3 +1437,91 @@ def test_a_window_settled_below_the_cap_is_not_capped(neighbour_07):
     assert neighbour_07.counts["window_capped_sections"] == 0
     assert not any(s.window_capped for s in neighbour_07.segments)
     assert X.WINDOW_CAP not in {i.kind for i in neighbour_07.issues}
+
+
+# ---- a plane further than the next copper layer ------------------------------------------------------------
+
+
+def _far_plane(monkeypatch, tmp_path, diel, layer, planes, width, settings, *, apart=3.05, window_mm=None,
+               **options):
+    """The 60 mm line A with B beside it, ``apart`` between their edges, over ``planes`` only."""
+    monkeypatch.setattr(syn, "si_stackup", lambda: syn.four_layer_stackup(copper=(syn.OZ1,) * 4, diel=diel))
+    y = apart + width
+    board = syn.lines_board("far_plane", {
+        "A": [(layer, ((0.0, 0.0), (60.0, 0.0)))], "B": [(layer, ((0.0, y), (60.0, y)))]},
+        planes=planes, plane=(-30.0, -60.0, 90.0, 60.0), width={"A": width, "B": width})
+    g = net_graph(board, "A")
+    path = g.path(g.pad_nodes("D1", "1")[0].id, g.pad_nodes("R1", "1")[0].id)
+    return X.extract_channel(board, g, path, REFS, syn.si_materials(), window_mm=window_mm, settings=settings,
+                             cache=X.ExtractionCache(tmp_path / "far"), **options)
+
+
+def _said(ch):
+    return [i.message for i in ch.issues if i.kind == X.FAR_PLANE_WINDOW]
+
+
+def test_super_quick_says_where_its_window_is_short_of_the_plane(monkeypatch, tmp_path):
+    """The plane is 6 gaps away: the 30-gap window is 5 heights and misses B at 5 heights. One issue, with the
+    line's length; none when the window given is 30 heights, nor with the plane on the next layer."""
+    sq, diel = X.ExtractorSettings(super_quick=True), (0.1, 0.2, 0.23)
+    ch = _far_plane(monkeypatch, tmp_path, diel, syn.F, (syn.B,), 0.35, sq)
+    assert all(not s.extraction.kb and not s.blocking for s in ch.segments)
+    (text,) = _said(ch)
+    assert text.startswith("super quick level") and "window_mm of 18" in text
+    assert "over 59.400 mm the plane the line faces is up to 0.6 mm" in text
+    assert "only up to 5 times" in text and X.FAR_PLANE_MISSED["super quick"] in text
+    assert _said(_far_plane(monkeypatch, tmp_path, diel, syn.F, (syn.B,), 0.35, sq, window_mm=18.1)) == []
+    assert _said(_far_plane(monkeypatch, tmp_path, diel, syn.F, (syn.IN1,), 0.35, sq)) == []
+
+
+@pytest.mark.parametrize("level", ["super_quick", "quick"])
+def test_a_line_that_faces_no_plane_is_said_but_not_at_its_own_vias(level):
+    settings = X.ExtractorSettings(**{level: True})
+    (text,) = _said(_channel(syn.no_reference_board(), settings=settings))
+    assert "over 10.000 mm the line faces no plane" in text
+    assert _said(_channel(syn.layer_change_board(), settings=settings)) == []
+
+
+def test_quick_with_its_probe_says_how_far_it_looked(monkeypatch, tmp_path):
+    """Quick with its probe looks to twice the window: B at 5 heights over a plane 6 gaps away is found, B at
+    10.8 is not (Kb 0.0017 in a wide window) and nothing else says so. With the plane on the next layer, or in
+    a window of 30 heights, there is no issue."""
+    q, diel = X.ExtractorSettings(quick=True), (0.1, 0.2, 0.23)
+
+    def run(settings, diel, planes=(syn.B,), apart=3.05, **kw):
+        ch = _far_plane(monkeypatch, tmp_path, diel, syn.F, planes, 0.35, settings, apart=apart, **kw)
+        return ch, _said(ch)
+    ch, (text,) = run(q, diel)
+    assert all(s.beyond_probed and s.extraction.kb for s in ch.segments) and "up to 20 times" in text
+    ch, (text,) = run(q, diel, apart=6.5)
+    assert all(not s.extraction.kb and s.next_neighbour is None for s in ch.segments)
+    assert text.startswith("quick level") and "over 59.400 mm" in text and "only up to 10 times" in text
+    assert X.FAR_PLANE_MISSED["probed"] in text
+    ch, said = run(q, diel, apart=6.5, window_mm=18.1)
+    assert said == [] and all(kb > q.kb_limit for s in ch.segments for _, kb in s.extraction.kb)
+    assert run(q, diel, planes=(syn.IN1,), apart=0.7)[1] == []
+
+
+def test_the_accuracy_target_says_how_far_it_looked(monkeypatch, tmp_path):
+    """The plane 3 gaps away: d_rel is found at the target's threshold, so nothing is probed, and the window
+    is 10 heights: B at 10 heights is not seen."""
+    ch = _far_plane(monkeypatch, tmp_path, (0.1, 0.05, 0.08), syn.F, (syn.B,), 0.35,
+                    X.ExtractorSettings(target_pct=5), t_r_s=1e-9)
+    assert all(not s.beyond_probed and s.next_neighbour is None for s in ch.segments)
+    (text,) = _said(ch)
+    assert text.startswith("accuracy target level") and "only up to 10 times" in text
+    assert X.FAR_PLANE_MISSED["target"] in text
+
+
+def test_quick_without_a_probe_misses_only_coupling_under_the_limit_at_five_heights(monkeypatch, tmp_path):
+    """Between two planes 6 gaps away d_rel is found, so nothing is probed and B at 5 heights is not seen: its
+    Kb, read in a window twice as wide, is under the limit. The issue says how far it looked."""
+    q = X.ExtractorSettings(quick=True)
+    inner = (monkeypatch, tmp_path, (0.6, 0.1, 0.465), syn.IN1, (syn.F, syn.B), 0.15, q)
+    ch = _far_plane(*inner)
+    assert all(not s.beyond_probed and not s.extraction.kb for s in ch.segments)
+    (text,) = _said(ch)
+    assert "only up to 5 times" in text and X.FAR_PLANE_MISSED["not probed"] in text
+    wide = _far_plane(*inner, window_mm=6.0)
+    assert all(0 < kb < q.kb_limit for s in wide.segments for _, kb in s.extraction.kb)
+    assert any(s.extraction.kb for s in wide.segments)

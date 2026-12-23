@@ -633,6 +633,7 @@ def draw_pair_waves(fig, waves: Sequence[SiCornerWaves], probes: Probes, *, titl
         fig.axes[-1].set_xlabel("time (ns)")
 
 
+@writes_figure
 def _save(draw, size: Tuple[float, float], path, dpi: int) -> Path:
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure

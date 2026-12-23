@@ -53,7 +53,9 @@ figure.siplot { margin: 14px 0; position: relative; }
 .n-sim { background: var(--s0); } .n-cerr { background: var(--s4); } .n-serr { background: var(--s5); }
 .n-merr { background: var(--s6); } .n-hid { background: var(--s3); }
 .n-else { background: var(--s2); } .n-chain { background: var(--muted); }
-.n-pads { background: var(--s5); }
+.n-pads { background: repeating-linear-gradient(45deg, var(--s3) 0 3px, var(--muted) 3px 6px); }
+.verdictbox .whyhead { font-weight: 700; margin-bottom: 0; }
+.verdictbox ul.why { margin: 2px 0 8px; }
 .n-left { background: var(--s1); } .n-unseen { background: var(--s7); }
 tr.total td { font-weight: 700; }
 figure.board { margin: 8px 0; }
@@ -69,3 +71,4 @@ figure.board svg { display: block; width: 100%; max-height: 520px; background: v
 tr[data-net] td:first-child { white-space: nowrap; }
 .wide table { font-size: 12.5px; } .wide th, .wide td { padding: 4px 4px; }
 .wide .vb { white-space: normal; }
+@media (max-width: 1000px) { .wide table { font-size: 11px; } .wide th, .wide td { padding: 3px 2px; } }
