@@ -17,9 +17,10 @@ Geometry (:func:`coupled_geometry`)
     coupled. The height is a line's distance to the plane it faces (:func:`line_heights`; of two lines, the
     larger), not to the next copper layer, which may be empty there. Where a line faces no plane, the largest
     distance known for it is used and the section's errors are not reliable. Only where the plane is open for
-    the clearance hole of one via (any net's; :class:`~coppernicus.engine.si.sections.ViaRim`) is the stretch
-    no line, as at a pad or a via: no section holds it, its length is in the assumptions, and the noise there
-    is the caller's to add (:func:`~coppernicus.engine.si.crosstalk.outside_sections`).
+    the clearance hole of a via, or of a few grown together (any net's;
+    :class:`~coppernicus.engine.si.sections.ViaRim`), is the stretch no line, as at a pad or a via: no
+    section holds it, its length is in the assumptions, and the noise there is the caller's to add
+    (:func:`~coppernicus.engine.si.crosstalk.outside_sections`).
     0 V copper that covers both lines from between their layers shields them: listed, not coupled.
     The member's place in the cut is its true width about that point (the chord of an oblique track is
     wider). Stretches where the first member is absent are not looked at.
@@ -96,6 +97,7 @@ from coppernicus.engine.si.sections import (
     _frame,
     check_cancelled,
     facing_height_mm,
+    joined_holes,
     line_heights,
 )
 from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR
@@ -163,12 +165,14 @@ class MemberSpan(NamedTuple):
 
 class Lump(NamedTuple):
     """Changed stretches of a section with one cut: their length in all (mm) and their cuts, as the section's
-    own (``cut_start`` / ``cut_end`` None: even); ``far_changes`` as :class:`CoupledSection`'s."""
+    own (``cut_start`` / ``cut_end`` None: even); ``far_changes`` as :class:`CoupledSection`'s; ``at``: where
+    each of them is on the first member's path (start and end, mm)."""
     length_mm: float
     cut: Cut
     cut_start: Optional[Cut] = None
     cut_end: Optional[Cut] = None
     far_changes: bool = False
+    at: Tuple[Tuple[float, float], ...] = ()
 
 
 class Between(NamedTuple):
@@ -980,10 +984,12 @@ def _sections(first: str, walks: Sequence[_Walk], members, runs: Sequence[_Run])
         cuts, lumps = x.cuts, {}
         for q in r.lumps:                                  # one per cut: a row of the same change is one lump
             c = q.main.cuts
-            one = Lump(q.length, c[len(c) // 2], *((c[0], c[2]) if len(c) == 3 else (None, None)), _far(q))
+            one = Lump(q.length, c[len(c) // 2], *((c[0], c[2]) if len(c) == 3 else (None, None)), _far(q),
+                       ((q.a, q.b),))
             key = (tuple(k.key for k in c), one.far_changes)
-            before = lumps[key].length_mm if key in lumps else 0.0
-            lumps[key] = one._replace(length_mm=before + one.length_mm)
+            before = lumps.get(key)
+            lumps[key] = one if before is None else before._replace(
+                length_mm=before.length_mm + one.length_mm, at=before.at + one.at)
         out.append(CoupledSection(
             len(out), tuple(spans), cuts[len(cuts) // 2], min(s.end_mm - s.start_mm for s in spans),
             cut_start=cuts[0] if len(cuts) == 3 else None, cut_end=cuts[2] if len(cuts) == 3 else None,
@@ -1158,8 +1164,8 @@ def _over_holes(members: Mapping[str, Sequence[PathCutter]]) -> List[str]:
         if rims:
             out.append(f"{name}: {math.fsum(x.end_mm - x.start_mm for x in rims):.3f} mm of its track, in "
                        f"{len(rims)} place(s), lie over the clearance hole of a via (of "
-                       f"{', '.join(sorted({x.net for x in rims}))}) in the plane it faces elsewhere: no "
-                       "coupled section there, as at a pad or a via")
+                       f"{', '.join(sorted({n for x in rims for n in x.nets}))}) in the plane it faces "
+                       "elsewhere: no coupled section there, as at a pad or a via" + joined_holes(rims))
     return out
 
 

@@ -7,10 +7,12 @@ What is judged, only against the pair's own ``limits`` (``si: pairs: limits``):
   ``si extract``'s Z0): the whole band inside the limits passes, the whole band outside fails, a band
   across a limit is not judged. An error that is not reliable, something that blocks the section, or
   unequal members (their impedances are an approximation whose own error is not known) is not judged,
-  with the reason. A section under ``signal_integrity.SHORT_STRETCH_MM`` that nothing blocks is listed
-  and never judged.
-  A section passes only if each line's own Z0 along it (extracted alone) would too: a section goes on across
-  a bend, where up to about a millimetre of the outer line is in none of its cuts.
+  with the reason. A section under ``signal_integrity.SHORT_STRETCH_MM`` that nothing blocks is listed and
+  not judged by itself. But a taper is cut into many: where touching pieces of any kind are not inside the
+  limits over that length or more together, each of them counts (:func:`_runs`).
+  A section passes only if what its own cut does not show would too: each line's own Z0 along it (extracted
+  alone; a section goes on across a bend, where up to about a millimetre of the outer line is in none of its
+  cuts), and the short changed stretches folded into it, each with its own cut.
 * each stretch where P, N or both run alone, at one distance from the two drivers, by the same rule: Zdiff =
   Z0(P) + Z0(N), Zcm = the two in parallel, with both errors. A side without a reliable Z0, or a stretch of
   one line where the other has already ended, is not judged, with its length. Short is the whole stretch, not
@@ -37,7 +39,7 @@ import csv
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 
 from coppernicus.figure_lock import writes_figure
 from coppernicus.results import SiCornerWaves
@@ -131,7 +133,8 @@ class PairSection:
     """One coupled section: its span on P in mm from P's driver, its copper and its impedances with their
     absolute errors (None: not computed). ``blocking``: why it cannot be judged whatever its error.
     ``path``: which of P's paths it is on (a line with series parts or branches has several).
-    ``error_reason``: why the errors are no bound. ``differing``: where a line's own Z0 is another."""
+    ``error_reason``: why the errors are no bound. ``differing``: what its own cut does not show.
+    ``start_n_mm``, ``end_n_mm``, ``path_n``: its span on N, from N's driver (None: not given)."""
     index: int
     start_mm: float
     end_mm: float
@@ -152,20 +155,22 @@ class PairSection:
     path: Optional[int] = None
     error_reason: str = ""
     differing: List["PairDiffering"] = field(default_factory=list)
+    start_n_mm: Optional[float] = None
+    end_n_mm: Optional[float] = None
+    path_n: Optional[int] = None
 
 
 @dataclass
 class PairDiffering:
-    """A stretch of ``line`` inside a coupled section (mm from its own driver) where the line's own Z0 is not
-    the section's ``section_z0_ohm``: copper the section's cuts did not see. Zdiff and Zcm there with that
-    Z0 and the section's coupling, and their absolute errors. ``run_mm``, ``error_reason``: as
-    :class:`PairApart`'s."""
+    """A stretch inside a coupled section (mm from its own line's driver) that the section's own cut does not
+    show, with its Zdiff and Zcm and their absolute errors (None: not known). ``line`` a member's name: its
+    own Z0 there is ``z0_ohm``, not the section's ``section_z0_ohm``. ``line`` "": a short changed stretch
+    folded into the section (on P), with its own cut. ``error_reason``: as :class:`PairSection`'s."""
     line: str
     start_mm: float
     end_mm: float
-    run_mm: float
-    z0_ohm: Optional[float]
-    section_z0_ohm: float
+    z0_ohm: Optional[float] = None
+    section_z0_ohm: Optional[float] = None
     zdiff_ohm: Optional[float] = None
     zcm_ohm: Optional[float] = None
     zdiff_error_ohm: Optional[float] = None
@@ -320,19 +325,100 @@ Stretch = Union[PairSection, PairApart]
 INSIDE = "longer than the other line inside a coupled section, which has its impedance"
 
 
-def _differs(s: PairSection, z: str, low: Optional[float], high: Optional[float]) -> str:
-    """Why a section that passes is not judged all the same: Zdiff or Zcm (``z``) with a line's own Z0 is not
-    inside the limits somewhere along it ("": nowhere). Never a fail: the coupling there is not measured."""
+#: Two stretches of a line no farther apart than this touch (mm): a rounding.
+TOUCH_MM = 1e-6
+
+
+class _Bad(NamedTuple):
+    """Something that is not inside the limits: the row it belongs to, where it is (P or N, path or None,
+    start and end in mm), its verdict and why."""
+    row: int
+    at: List[Tuple[str, Optional[int], float, float]]
+    verdict: str
+    reason: str
+
+
+def _hidden(r: PairResult, row: int, s: PairSection, z: str, low: Optional[float], high: Optional[float]
+            ) -> List[_Bad]:
+    """What a section's own cut does not show and is not inside the limits with its Zdiff or Zcm (``z``)."""
+    out = []
     for x in s.differing:
-        if x.run_mm < SHORT_STRETCH_MM:
-            continue
         verdict, reason = judge_band(getattr(x, f"{z}_ohm"), getattr(x, f"{z}_error_ohm"), x.error_reliable,
                                      low, high, unit="ohm", error_reason=x.error_reason)
-        if verdict != PASS:
-            alone = "" if x.z0_ohm is None else (f"{x.line} alone has {_amount(x.z0_ohm, 'ohm')} for the "
-                                                 f"section's {_amount(x.section_z0_ohm, 'ohm')}: ")
-            return f"{x.line} at {x.start_mm:.4g} to {x.end_mm:.4g} mm: {alone}{reason}"
-    return ""
+        if verdict == PASS:
+            continue
+        alone = "" if x.z0_ohm is None else (f"{x.line} alone has {_amount(x.z0_ohm, 'ohm')} for the "
+                                             f"section's {_amount(x.section_z0_ohm, 'ohm')}: ")
+        side = "n" if x.line == r.n.channel else "p"
+        out.append(_Bad(row, [(side, s.path_n if side == "n" else s.path, x.start_mm, x.end_mm)], verdict,
+                        f"{x.line or 'a changed stretch'} at {x.start_mm:.4g} to {x.end_mm:.4g} mm: "
+                        f"{alone}{reason}"))
+    return out
+
+
+def _places(s: Stretch) -> List[Tuple[str, Optional[int], float, float]]:
+    """Where a row is on P and on N."""
+    if isinstance(s, PairApart):
+        return [(x, None, s.start_mm, s.end_mm) for x in "pn" if getattr(s, f"uncoupled_{x}_mm") > 0.0]
+    n = [] if s.start_n_mm is None or s.end_n_mm is None else [("n", s.path_n, s.start_n_mm, s.end_n_mm)]
+    return [("p", s.path, s.start_mm, s.end_mm), *n]
+
+
+def _runs(bad: Sequence[_Bad]) -> List[float]:
+    """For each of ``bad``, the length of the run it is in (mm): those that touch on P or on N are one, as
+    long as what they cover of the line they cover more of."""
+    group = list(range(len(bad)))
+
+    def root(k: int) -> int:
+        while group[k] != k:
+            group[k] = k = group[group[k]]
+        return k
+    for side in "pn":
+        spans = sorted(((a, b, path, k) for k, x in enumerate(bad) for on, path, a, b in x.at if on == side),
+                       key=lambda x: x[:2])
+        for i, (_, end, path, k) in enumerate(spans):
+            for start, _, other, m in spans[i + 1:]:
+                if start > end + TOUCH_MM:
+                    break
+                if path is None or other is None or path == other:
+                    group[root(k)] = root(m)
+    covered: Dict[int, float] = {}
+    for side in "pn":
+        length: Dict[int, float] = {}
+        reached: Dict[int, float] = {}
+        for a, b, k in sorted((a, b, root(k)) for k, x in enumerate(bad) for on, _, a, b in x.at
+                              if on == side):
+            length[k] = length.get(k, 0.0) + max(0.0, b - max(a, reached.get(k, a)))
+            reached[k] = max(b, reached.get(k, b))
+        for k, d in length.items():
+            covered[k] = max(d, covered.get(k, 0.0))
+    return [covered.get(root(k), 0.0) for k in range(len(bad))]
+
+
+def _is_long(run_mm: float) -> bool:
+    return run_mm >= SHORT_STRETCH_MM - TOUCH_MM
+
+
+def _joined(rows: Sequence[Stretch], found: Mapping[int, Tuple[str, str]], hidden: Sequence[_Bad]
+            ) -> Dict[int, Tuple[str, str]]:
+    """The verdict and reason of each row that is judged, from every row's own (``found``) and what lies
+    ``hidden`` in the sections that pass. A short row counts only in a run of touching stretches that are not
+    inside the limits, long together: it fails where coupled rows that all fail are that long, else it is not
+    judged. Something hidden in such a run makes its section not judged, never a fail."""
+    bad = [_Bad(k, _places(rows[k]), *x) for k, x in found.items() if x[0] != PASS]
+    failing = [x for x in bad if x.verdict == FAIL and isinstance(rows[x.row], PairSection)]
+    fails = {x.row: run for x, run in zip(failing, _runs(failing)) if _is_long(run)}
+    out = {k: x for k, x in found.items() if not _is_short(rows[k])}
+    for x, run in zip([*bad, *hidden], _runs([*bad, *hidden])):
+        if found[x.row][0] == PASS:
+            if _is_long(run) and out.get(x.row, (PASS,))[0] == PASS:
+                out[x.row] = NOT_JUDGED, f"in a run of {run:.4g} mm not inside the limits: {x.reason}"
+        elif _is_short(rows[x.row]) and _is_long(run):
+            fail = x.row in fails
+            out[x.row] = (FAIL if fail else NOT_JUDGED,
+                          f"in a run of {fails[x.row] if fail else run:.4g} mm "
+                          f"{'outside' if fail else 'not inside'} the limits, cut into pieces: {x.reason}")
+    return out
 
 
 def _is_short(s: Stretch) -> bool:
@@ -356,12 +442,12 @@ def _section_entries(r: PairResult) -> Tuple[List[Dict[str, Any]], List[str]]:
         if lim is None:
             continue
         low, high = r.limits.get(f"{z}_min_ohm"), r.limits.get(f"{z}_max_ohm")
-        judged = 0
-        for k, (index, s) in enumerate(rows):
+        found: Dict[int, Tuple[str, str]] = {}
+        hidden: List[_Bad] = []
+        for k, (_, s) in enumerate(rows):
             apart = isinstance(s, PairApart)
-            if _is_short(s) or (apart and s.listed):
+            if (apart and s.listed) or (r.super_quick and _is_short(s)):
                 continue
-            judged += not apart
             value, error = getattr(s, f"{z}_ohm"), getattr(s, f"{z}_error_ohm")
             blocking = list(s.blocking) + ([] if apart or s.symmetric else [UNSYMMETRIC_REASON])
             verdict, reason = judge_band(value, error, s.error_reliable, low, high, unit="ohm",
@@ -369,19 +455,22 @@ def _section_entries(r: PairResult) -> Tuple[List[Dict[str, Any]], List[str]]:
             if r.super_quick:
                 verdict, reason = NOT_JUDGED, SUPER_QUICK_REASON
             elif not apart and verdict == PASS:
-                reason = _differs(s, z, low, high)
-                verdict = NOT_JUDGED if reason else PASS
+                hidden += _hidden(r, k, s, z, low, high)
             elif apart and reason:
                 reason = f"P and N apart, {s.start_mm:.4g} to {s.end_mm:.4g} mm from the drivers: {reason}"
+            found[k] = verdict, reason
+        judged = _joined([s for _, s in rows], found, hidden)
+        for k, (verdict, reason) in sorted(judged.items()):
+            index, s = rows[k]
             own[k].append(verdict)
-            entries.append({"pair": r.name, "item": f"{z}_ohm", "value": _f(value), "value_error": _f(error),
-                            **lim, "verdict": verdict, "reason": reason, "section": index,
-                            "coupled": not apart})
-        if not judged:
+            entries.append({"pair": r.name, "item": f"{z}_ohm", "value": _f(getattr(s, f"{z}_ohm")),
+                            "value_error": _f(getattr(s, f"{z}_error_ohm")), **lim, "verdict": verdict,
+                            "reason": reason, "section": index, "coupled": isinstance(s, PairSection)})
+        if not any(isinstance(rows[k][1], PairSection) for k in judged):
             entries.append({"pair": r.name, "item": f"{z}_ohm", "value": None, "value_error": None, **lim,
                             "verdict": NOT_JUDGED, "section": None, "coupled": True,
                             "reason": f"no coupled section of {SHORT_STRETCH_MM:g} mm or longer to judge"})
-    verdicts = ["" if isinstance(s, PairApart) and s.listed else SHORT if _is_short(s) else worst(v)
+    verdicts = ["" if isinstance(s, PairApart) and s.listed else SHORT if _is_short(s) and not v else worst(v)
                 for (_, s), v in zip(rows, own)]
     return entries, verdicts
 
@@ -471,15 +560,16 @@ def _stretch_doc(index: int, s: Stretch, verdict: str) -> Dict[str, Any]:
             "receiver": s.receiver if apart else None, "note": s.listed if apart else ""}
 
 
-def _not_covered(r: PairResult) -> str:
-    """The uncoupled lengths to the first receiver that no impedance limit judges, by why."""
+def _not_covered(r: PairResult, own: Sequence[str]) -> str:
+    """The uncoupled lengths to the first receiver that no impedance limit judges, by why. ``own``: each
+    row's verdict (:func:`_section_entries`)."""
+    short = [s for (_, s), v in zip(_numbered(r), own) if isinstance(s, PairApart) and v == SHORT]
     first = r.p.receivers[0] if r.p.receivers else ""
     said = []
     for what, of in (("over pads, vias and branches", [s for s in r.apart if s.listed not in ("", INSIDE)]),
                      ("longer than the other line inside coupled sections",
                       [s for s in r.apart if s.listed == INSIDE]),
-                     (f"in stretches under {SHORT_STRETCH_MM:g} mm",
-                      [s for s in r.apart if not s.listed and _is_short(s)])):
+                     (f"in stretches under {SHORT_STRETCH_MM:g} mm", short)):
         p, n = (math.fsum(getattr(s, k) for s in of if s.receiver in ("", first))
                 for k in ("uncoupled_p_mm", "uncoupled_n_mm"))
         if max(p, n) > 1e-6:                                                     # 1 nm: a rounding
@@ -503,7 +593,7 @@ def pair_doc(r: PairResult, files: Optional[Mapping[str, str]] = None) -> Dict[s
     elif not entries:
         note = NO_LIMIT_NOTE
     else:
-        note = RULE + (_not_covered(r) if z_entries else "")
+        note = RULE + (_not_covered(r, own) if z_entries else "")
     profile = [_stretch_doc(k, s, v) for (k, s), v in zip(_numbered(r), own)]
     corners = {c.corner: {"step_s": c.step_s, "step_error_v": _f(c.step_error_v),
                           "step_error_within_target": c.step_error_within_target,

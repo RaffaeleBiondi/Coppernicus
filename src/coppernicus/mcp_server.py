@@ -582,8 +582,8 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                             description="A crosstalk group instead of a channel: its coupled "
                                         "circuit, in the run with the largest noise.")] = None,
                         pair: Annotated[Optional[str], Field(
-                            description="A differential pair instead of a channel (not available "
-                                        "yet).")] = None,
+                            description="A differential pair of si: pairs: instead of a channel: "
+                                        "its coupled circuit.")] = None,
                         ) -> dict[str, Any]:
         """One SI channel's built circuit as an ngspice netlist, as `coppernicus si export --json`: the
         channel solved as si_solve does, then written at the corner's accepted step (.tran h window 0

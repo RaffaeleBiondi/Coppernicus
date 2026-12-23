@@ -420,6 +420,24 @@ def parts_across(board: Union[Board, BoardSnapshot], nets_a: Sequence[str], nets
     return tuple(sorted(found, key=lambda p: p.ref))
 
 
+def arrays_across(board: Union[Board, BoardSnapshot], nets_a: Sequence[str], nets_b: Sequence[str]
+                  ) -> Dict[str, Tuple[str, ...]]:
+    """Every footprint of more than two pin numbers with pins on both sides (a resistor or diode array, a
+    choke, a connector: :func:`parts_across` gives the 2-pin ones): its reference and those pins ("REF.PIN").
+    A finding only: which of its pins join inside it is not known."""
+    snap = board.snapshot if isinstance(board, Board) else board
+    side_a, side_b = set(nets_a), set(nets_b)
+    pad_by_id = {p.id: p for p in snap.pads}
+    found = {}
+    for fp in snap.footprints:
+        pads = [p for p in (pad_by_id[i] for i in fp.pad_ids if i in pad_by_id) if p.number]
+        nets = {p.net for p in pads}
+        if len({p.number for p in pads}) > 2 and nets & side_a and nets & side_b:
+            found[fp.reference] = tuple(dict.fromkeys(f"{fp.reference}.{p.number}" for p in pads
+                                                      if p.net in side_a | side_b))
+    return dict(sorted(found.items()))
+
+
 def net_graph(board: Union[Board, BoardSnapshot], net: str) -> NetGraph:
     """The layer-aware graph of ``net`` (rules and issues: module docstring)."""
     snap = board.snapshot if isinstance(board, Board) else board

@@ -169,7 +169,7 @@ def test_an_unsymmetric_section_is_not_judged_and_says_why():
 
 
 def test_a_short_stretch_is_listed_and_never_judged():
-    short = _section(index=1, length_mm=0.05, zdiff_ohm=300.0)
+    short = _section(index=1, start_mm=48.0, end_mm=48.05, length_mm=0.05, zdiff_ohm=300.0)
     pair = PR.pair_doc(_result(sections=[_section(), short]))
     assert [p["verdict"] for p in pair["profile"]] == ["pass", "short"] and pair["verdict"] == "pass"
     alone = PR.pair_doc(_result(sections=[short]))
@@ -179,6 +179,51 @@ def test_a_short_stretch_is_listed_and_never_judged():
     assert blocked["verdict"] == "not_judged"
 
 
+def _cut_up(*zdiff, each=0.06, apart=0.0, on="p"):
+    """A good section, then one of ``each`` mm per value of ``zdiff``, ``apart`` mm between them on the line
+    ``on`` and none on the other."""
+    out = [_section(start_n_mm=2.0, end_n_mm=48.0, path_n=0)]
+    for k, z in enumerate(zdiff):
+        at = {x: 48.0 + k * (each + (apart if x == on else 0.0)) for x in "pn"}
+        out.append(_section(index=k + 1, start_mm=at["p"], end_mm=at["p"] + each, start_n_mm=at["n"],
+                            end_n_mm=at["n"] + each, path_n=0, length_mm=each, zdiff_ohm=z))
+    return out
+
+
+@pytest.mark.parametrize("pieces, verdict, own", [
+    (_cut_up(140.0, 141.0), "fail", ["fail", "fail"]),                    # 0.12 mm in a row outside
+    (_cut_up(140.0, 109.0), "not_judged", ["not_judged", "not_judged"]),  # not inside, 0.06 mm of it outside
+    (_cut_up(140.0), "pass", ["short"]),                                  # 0.06 mm: only listed
+    (_cut_up(140.0, 141.0, each=0.04), "pass", ["short", "short"]),
+    (_cut_up(140.0, 101.0, 140.0), "pass", ["short"] * 3),                # what lies between them passes
+    (_cut_up(140.0, 141.0, apart=0.3), "fail", ["fail", "fail"]),         # they touch on N
+    (_cut_up(140.0, 141.0, apart=0.3, on="n"), "fail", ["fail", "fail"]),  # and on P
+])
+def test_short_is_the_whole_run_of_touching_pieces(pieces, verdict, own):
+    """A taper is cut into pieces under 0.1 mm: together they are as long as they are."""
+    pair = PR.pair_doc(_result(sections=pieces))
+    assert [s["verdict"] for s in pair["profile"]] == ["pass", *own] and pair["verdict"] == verdict
+    judged = [v for v in _items(pair, "zdiff_ohm") if v["section"]]
+    assert len(judged) == sum(x != "short" for x in own)
+    assert all("in a run of 0.12 mm" in v["reason"] for v in judged)
+
+
+def test_a_run_goes_on_over_every_kind_of_piece():
+    """0.06 mm of a coupled section, 0.03 mm where the lines run apart and 0.03 mm that the next section
+    hides, touching and none inside the limits: not judged. Without the middle they are three short ones."""
+    def pair(middle):
+        next_one = _section(index=2, start_mm=48.09, end_mm=60.0, length_mm=11.91, differing=[
+            PR.PairDiffering("", 48.09, 48.12, zdiff_ohm=140.0, zdiff_error_ohm=2.0, error_reliable=True)])
+        return PR.pair_doc(_result(sections=[*_cut_up(140.0), next_one], apart=[_apart(
+            start_mm=48.06, end_mm=48.09, uncoupled_p_mm=0.03, uncoupled_n_mm=0.03, run_mm=0.03,
+            zdiff_ohm=middle)]))
+    held = pair(140.0)
+    assert [s["verdict"] for s in held["profile"]] == ["pass", "not_judged", "not_judged", "not_judged"]
+    assert held["verdict"] == "not_judged" and "under 0.1 mm" not in held["verdict_note"]
+    assert "a changed stretch at 48.09 to 48.12 mm" in _items(held, "zdiff_ohm")[2]["reason"]
+    assert pair(102.0)["verdict"] == "pass"
+
+
 @pytest.mark.parametrize("odd, verdict, own", [
     (dict(zdiff_ohm=109.0), "not_judged", "not_judged"),                          # across the limit
     (dict(error_reliable=False), "not_judged", "not_judged"),
@@ -186,7 +231,7 @@ def test_a_short_stretch_is_listed_and_never_judged():
     (dict(zdiff_ohm=None), "not_judged", "not_judged"),
     (dict(symmetric=False), "not_judged", "not_judged"),
     (dict(blocking=["no reference"]), "not_judged", "not_judged"),
-    (dict(length_mm=0.05, zdiff_ohm=109.0), "pass", "short"),                     # listed, never judged
+    (dict(start_mm=48.0, end_mm=48.05, length_mm=0.05, zdiff_ohm=109.0), "pass", "short"),    # only listed
     (dict(length_mm=0.05, blocking=["no reference"]), "not_judged", "not_judged"),
 ])
 def test_one_section_not_judged_holds_back_the_pair_and_the_document(odd, verdict, own):
@@ -274,7 +319,7 @@ def test_a_stretch_where_the_lines_run_apart_is_judged_too(change, verdict, own)
 
 
 def _differing(**kw):
-    base = dict(line="CLK_N", start_mm=20.0, end_mm=20.5, run_mm=0.5, z0_ohm=80.0, section_z0_ohm=50.0,
+    base = dict(line="CLK_N", start_mm=20.0, end_mm=20.5, z0_ohm=80.0, section_z0_ohm=50.0,
                 zdiff_ohm=131.0, zcm_ohm=36.0, zdiff_error_ohm=2.5, zcm_error_ohm=0.6, error_reliable=True)
     return PR.PairDiffering(**{**base, **kw})
 
@@ -283,7 +328,7 @@ def _differing(**kw):
     ({}, "not_judged", "above 110"),
     (dict(zdiff_ohm=109.0), "not_judged", "straddles 110"),
     (dict(zdiff_ohm=104.0), "pass", ""),
-    (dict(run_mm=0.05), "pass", ""),                                               # a short stretch
+    (dict(end_mm=20.05), "pass", ""),                                               # a short stretch
     (dict(error_reliable=False, error_reason="CLK_N: no Z0"), "not_judged", "CLK_N: no Z0"),
 ])
 def test_a_section_passes_only_if_each_lines_own_z0_agrees_along_it(change, verdict, words):

@@ -154,7 +154,7 @@ def test_crosstalk_waveforms_are_the_runs_given(tmp_path):
     assert [c["label"] for c in data["curves"]] == [label for label, _ in waves["DATA0"]]
     assert [p["pin"] for p in data["probes"]] == ["U1.1", "U2.1"]
     w = waves["DATA0"][0][1]
-    assert data["curves"][0]["v"]["U2.1"] == pytest.approx(w.voltages_v["U2.1"].tolist())
+    assert data["curves"][0]["v"]["U2.1"] == pytest.approx(w.voltages_v["U2.1"].tolist(), rel=1e-6, abs=0.0)
     assert data["curves"][0]["t"] == pytest.approx(w.times_s.tolist(), rel=1e-6, abs=0.0)
     far = data["probes"][1]
     assert [(t["name"], t["v"]) for t in far["thresholds"]] == [("VIL", 0.8), ("VIH", 2.0)]
@@ -268,9 +268,10 @@ def test_pair_profile_and_waveforms(tmp_path):
     v = {c["label"]: c["v"] for c in data["curves"]}
     w = waves["CLK"][0][1].voltages_v
     keys = [p["pin"] for p in data["probes"]]
-    assert v["P, typ"][keys[0]] == pytest.approx(w["U4.1"].tolist())
-    assert v["difference, typ"][keys[1]] == pytest.approx((w["U4.1"] - w["U4.2"]).tolist())
-    assert v["common mode, typ"][keys[2]] == pytest.approx(((w["U4.1"] + w["U4.2"]) / 2).tolist())
+    assert v["P, typ"][keys[0]] == pytest.approx(w["U4.1"].tolist(), rel=1e-6, abs=0.0)
+    assert v["difference, typ"][keys[1]] == pytest.approx((w["U4.1"] - w["U4.2"]).tolist(), rel=1e-6, abs=0.0)
+    assert v["common mode, typ"][keys[2]] == pytest.approx(
+        ((w["U4.1"] + w["U4.2"]) / 2).tolist(), rel=1e-6, abs=0.0)
 
 
 def test_the_disclaimer_of_super_quick_comes_first(tmp_path):
