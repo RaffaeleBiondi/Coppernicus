@@ -2,7 +2,9 @@
 service/si_group.prepare): nothing left out, the same line constants, the work counted before it is done."""
 
 import dataclasses
+import json
 import math
+import re
 
 import numpy as np
 import pytest
@@ -10,12 +12,14 @@ import test_si_via_holes as VH
 from test_si_group import LENGTH_MM, PITCH, _own_cache, _small_pads, prepared, write_project  # noqa: F401
 from test_si_group import F as FRONT
 
+from coppernicus.crosstalk_results import crosstalk_text
 from coppernicus.engine import synthetic as SY
 from coppernicus.engine.si import extract as X
 from coppernicus.engine.si import group_lines as GL
 from coppernicus.engine.si.coupled import GroupMatrices
 from coppernicus.service import Session
 from coppernicus.service import si as S
+from coppernicus.service import si_crosstalk as XT
 from coppernicus.service import si_group as G
 
 
@@ -186,3 +190,60 @@ def test_the_far_plane_is_said_once_for_the_stretches_alone(tmp_path):
     alone = math.fsum(s.length_mm for s in p.extraction.segments if s.cut is not None)
     assert len(said) == 1 and 0 < alone < p.path.track_length_mm - 1
     assert f"over {alone:.3f} mm the plane" in said[0]
+
+
+def test_a_stretch_whose_error_is_no_bound_is_said(beside, monkeypatch):
+    """Once per line, with its length: the loss is estimated on one cut and cannot say it."""
+    ctx, _, plans, coupled = beside
+    assert not any("no reliable error" in w for w in S.channel_warnings(G.prepare(ctx, plans[0], coupled)))
+    extract = S.extract_channel
+
+    def unsure(*a, **k):
+        ext = extract(*a, **k)
+        (first, *rest) = ext.segments
+        return dataclasses.replace(ext, segments=(dataclasses.replace(first, extraction=dataclasses.replace(
+            first.extraction, estimate_reliable=False)), *rest))
+    monkeypatch.setattr(S, "extract_channel", unsure)
+    r = G.prepare(ctx, plans[0], coupled)
+    mm = r.extracted[2].paths[0].extraction.segments[0].length_mm
+    (said,) = [w for w in S.channel_warnings(r) if "no reliable error" in w]
+    assert f"1 stretch(es), {mm:.4g} mm in all" in said
+
+
+def test_a_line_with_no_plane_under_part_of_it_is_refused_as_alone(tmp_path):
+    """Two lines over a slot 4 mm wide, no other plane: no line constants there, beside a neighbour too."""
+    lines = {n: [(FRONT, ((0.0, k * PITCH), (30.0, k * PITCH)))] for k, n in enumerate(("VIC", "AGG"))}
+    path = write_project(tmp_path, lines)
+
+    def planes(b):
+        for x0, x1 in ((-5.0, 13.0), (17.0, 45.0)):
+            SY._si_plane(b, SY.IN1, (x0, -15.0, x1, 15.0))
+    SY.save_snapshot(SY.lines_board("slot", lines, planes=(), extra=planes), tmp_path / "board.kipi.json")
+    with pytest.raises(S.ChannelBlocked, match="no reference: no line impedance") as alone:
+        prepared(path, "VIC")
+    _, proj, board, _, plans, _, _ = S.load_channels(path, ["VIC", "AGG"], Session())
+    ctx = G.Context(board, proj, S.project_stackup(board, proj, "p"), S.project_settings(proj, quick=True),
+                    S.default_cache(), 1)
+    plans = [G.with_built_legs(ctx, p) for p in plans]
+    coupled = G.couple(ctx, "g", {p.name: (p, G.leg_lines(p)) for p in plans})
+    flags = [s.no_reference for s in coupled.geometry.sections]
+    assert any(flags) and not all(flags)
+    for p in plans:
+        with pytest.raises(S.ChannelBlocked, match="no reference: no line impedance") as grouped:
+            G.prepare(ctx, p, coupled)
+        if p.name == "VIC":
+            assert str(grouped.value) == str(alone.value)
+
+
+def test_no_document_of_a_group_shows_a_covered_stretchs_z0(tmp_path, monkeypatch):
+    """Its constants are with the other lines held at 0 V: not the line's Z0."""
+    lines = {n: [(FRONT, ((0.0, k * PITCH), (LENGTH_MM, k * PITCH)))] for k, n in enumerate(("VIC", "AGG"))}
+    path = write_project(tmp_path, lines, crosstalk=[{"name": "G", "victim": "VIC", "aggressors": "auto"}])
+    seen, constants = [], GL._constants
+    monkeypatch.setattr(GL, "_constants", lambda *a: seen.append(constants(*a)) or seen[-1])
+    doc = XT.solve_crosstalk(path, quick=True, workers=1, out_dir=tmp_path / "out")
+    assert doc["groups"][0]["runs"] and seen
+    for said in (json.dumps(doc), "\n".join(crosstalk_text(doc))):
+        assert not re.search(r'"[^" ]*(z0|z_line)[^" ]*":', said)
+        for e in seen:
+            assert not re.search(rf"(?<![\d.]){re.escape(f'{e.z_line_ohm:.4g}')}\d*(?![\d.])", said)
