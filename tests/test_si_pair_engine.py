@@ -17,6 +17,7 @@ from coppernicus.engine.si.spice_export import SpiceNetlist, netlist_problems
 from coppernicus.engine.synthetic import IN1, IN2, B, F
 from coppernicus.project import Project
 from coppernicus.service import ServiceError
+from coppernicus.service import errors as E
 from coppernicus.service import ibis as LIB
 from coppernicus.service import si as S
 from coppernicus.service import si_pair as SP
@@ -36,13 +37,14 @@ def _own_cache(tmp_path_factory):
 
 
 def _snapshot(*, w=(0.2, 0.2), gap=0.2, length=20.0, extra=0.0, layer=F, planes=(IN1,), copper=0.035, er=4.5,
-              split=None, crossing=False, plane_to=None, arms=False, across=False, between=False):
+              split=None, crossing=False, plane_to=None, arms=False, across=False, between=False,
+              series=("R", "22")):
     """P (above) and N (below) from U3 to U4, straight, N ``extra`` longer. ``w``: P's and N's width;
     ``crossing``: N goes down to B.Cu near its end and crosses P there; ``plane_to``: the planes end at this
-    x. ``split``: (x0, x1), each line cut there by a series resistor (R1 on P, R2 on N, pads at x0 and x1, the
-    nets after it ..2). ``arms``: at x = 10 each line has a branch of 6 mm away from the other, to U5;
-    ``across``: R9, 100R, on the two lines at their end; ``between``: a track of the net GUARD in the gap
-    from x = 8 to 12."""
+    x. ``split``: (x0, x1), each line cut there by a series part (R1 on P, R2 on N, pads at x0 and x1, the
+    nets after it ..2; ``series``: its reference's letter and its Value). ``arms``: at x = 10 each line has a
+    branch of 6 mm away from the other, to U5; ``across``: R9, 100R, on the two lines at their end;
+    ``between``: a track of the net GUARD in the gap from x = 8 to 12."""
     b = SY.SyntheticBoard("pair", SY.four_layer_stackup(copper=(copper,) * 4, diel=(0.2,) * 3, er=er))
     for pin, net, width, side, end in (("1", "CLK_P", w[0], 1.0, length),
                                        ("2", "CLK_N", w[1], -1.0, length + extra)):
@@ -61,7 +63,7 @@ def _snapshot(*, w=(0.2, 0.2), gap=0.2, length=20.0, extra=0.0, layer=F, planes=
             b.track(net, layer, width, (0.0, y), (split[0], y))
             b.track(last, layer, width, (split[1], y), (end, y))
             for p, n, x in (("1", net, split[0]), ("2", last, split[1])):
-                b.square_pad(f"R{pin}", p, n, x, y, pad, layers=(layer,), value="22")
+                b.square_pad(f"{series[0]}{pin}", p, n, x, y, pad, layers=(layer,), value=series[1])
         b.square_pad("U4", pin, last, end, y, pad, layers=(layer,), value="RECEIVER")
         if arms:
             b.track(net, layer, width, (10.0, y), (10.0, y + side * 6.0))
@@ -77,12 +79,17 @@ def _snapshot(*, w=(0.2, 0.2), gap=0.2, length=20.0, extra=0.0, layer=F, planes=
 
 
 def _pair(folder, snapshot, *, swapped=False, limits=None, planes=("In1.Cu",), split=False, receivers=("U4",),
-          across=False, solve=False, end=None, models=None, **kw):
+          across=False, solve=False, end=None, models=None,
+          capacitors=False, **kw):
     """The document of ``solve_pair`` for the pair CLK of ``snapshot``; ``solve``: with its waveforms, or by
-    another function of the service. ``end``: an IBIS end (of ``models``) for every pin."""
+    another function of the service. ``end``: an IBIS end (of ``models``) for every pin. ``split``
+    with ``capacitors``: the series parts are C1 and C2, 100 nF."""
     def channel(name, pin):
         part = {"resistance_ohm": 22.0, "from_value": "22", "confirmed": True}
         series = {"series_parts": {f"R{pin}": part}}
+        if capacitors:
+            part = {"capacitance_f": 1e-7, "from_value": "100n", "confirmed": True}
+            series = {"series_parts": {f"C{pin}": part}}
         return {"name": name, "nets": [name, f"{name}2"] if split else [name], **(series if split else {}),
                 "reference_nets": {x: [{"net": "GND", "confirmed": True}] for x in planes},
                 "driver": {"pin": f"U3.{pin}", "confirmed": True,
@@ -183,6 +190,28 @@ def test_the_profile_and_the_copper_paths_count_from_the_driver(tmp_path):
     for s in pair["profile"]:
         first, last = held.walks["CLK_P"][s["path"]][0], held.walks["CLK_P"][s["path"]][-1]
         assert first["from_mm"] <= s["start_mm"] < s["end_mm"] <= last["to_mm"] + 1e-6
+
+
+def test_series_capacitors_are_refused_with_waveforms_before_any_extraction(tmp_path, monkeypatch):
+    def extracted(*a, **k):
+        raise AssertionError("extracted")
+    monkeypatch.setattr(SP, "_prepare_member", extracted)
+    board = _snapshot(split=(9.0, 11.0), series=("C", "100n"))
+    with pytest.raises(ServiceError) as e:
+        _pair(tmp_path, board, split=True, capacitors=True, solve=True, quick=True)
+    assert e.value.code == E.SI_CHANNEL_INVALID
+    for words in ("C1", "C2", "capacitor"):
+        assert words in e.value.message
+    assert e.value.hint == SP.CAPACITOR_HINT and "--extract-only" in e.value.hint
+
+
+def test_series_capacitors_do_not_stop_extract_only(tmp_path):
+    board = _snapshot(split=(9.0, 11.0), series=("C", "100n"), extra=5.0)
+    (pair,) = _pair(tmp_path, board, split=True, capacitors=True, quick=True,
+                    limits={"zdiff_min_ohm": 1.0, "zcm_min_ohm": 1.0})["pairs"]
+    assert len(pair["profile"]) == 2 and pair["verdict"] == "pass"
+    assert all(s["zdiff_ohm"] > 0.0 and s["zcm_ohm"] > 0.0 for s in pair["profile"])
+    assert pair["delay_difference_s"] == pytest.approx(2.92e-11, rel=0.01)
 
 
 def test_a_stretch_without_a_plane_is_blocked_and_holds_the_pair_back(tmp_path):

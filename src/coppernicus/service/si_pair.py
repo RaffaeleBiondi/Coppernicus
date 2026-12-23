@@ -63,6 +63,8 @@ HINTS = {
                            "and drivers of the same levels and corners, across_parts only 2-pin R, C or L "
                            "between the two lines"),
 }
+CAPACITOR_HINT = ("run it with --extract-only (extract_only): Zdiff, Zcm, the lengths and the difference in "
+                  "delay need no waveforms")
 #: A piece of line no longer than this is a rounding (mm).
 ROUNDING_MM = 1e-6
 #: Two drivers' levels closer than this fraction of the swing are the same (a file's rounding).
@@ -408,6 +410,7 @@ def _plan_pair(board, project: Project, pair: SiPair, extract_only: bool) -> _Wo
     """Every check of one pair before anything is solved; raises PairBlocked with all its problems."""
     p, n = project.si.channel(pair.p), project.si.channel(pair.n)
     problems: List[Tuple[str, str]] = []
+    hint = ""
     notes: List[str] = []
 
     def bad(code: str, text: str) -> None:
@@ -429,6 +432,12 @@ def _plan_pair(board, project: Project, pair: SiPair, extract_only: bool) -> _Wo
             why = S._cannot_simulate(ch, project)
             if why:
                 bad(E.SI_CHANNEL_INVALID, f"channel {ch.name}: cannot be simulated: {'; '.join(why)}")
+        capacitors = [f"{ref} ({ch.name})" for ch in (p, n) for ref, part in ch.series_parts.items()
+                      if part.capacitance_f is not None]
+        if capacitors:
+            hint = CAPACITOR_HINT
+            bad(E.SI_CHANNEL_INVALID, f"{', '.join(capacitors)}: a series part with a capacitor's value: "
+                                      "waveforms through it are not simulated in 0.7")
         differs = _drive_problem(p, n) if p.driver is not None and n.driver is not None else ""
         if differs:
             bad(E.SI_CHANNEL_INVALID, differs)
@@ -440,7 +449,7 @@ def _plan_pair(board, project: Project, pair: SiPair, extract_only: bool) -> _Wo
             found = [(E.SI_CHANNEL_BLOCKED, str(e))]
         problems += [(code, f"channel {ch.name}: {text}") for code, text in found]
     if problems:
-        raise PairBlocked(problems)
+        raise PairBlocked(problems, hint)
     if not extract_only and p.stimulus is not None and n.stimulus not in (None, p.stimulus):
         notes.append(f"{n.name}'s own stimulus is not used: N gets the complement of {p.name}'s")
     return _Work(pair, _Member(p, plans[p.name]), _Member(n, plans[n.name]), receivers, across,
@@ -448,17 +457,19 @@ def _plan_pair(board, project: Project, pair: SiPair, extract_only: bool) -> _Wo
 
 
 class PairBlocked(Exception):
-    """Every problem ``(code, text)`` that stops a pair before it is solved."""
+    """Every problem ``(code, text)`` that stops a pair before it is solved; ``hint``: one of its own, before
+    the codes'."""
 
-    def __init__(self, problems: Sequence[Tuple[str, str]]):
+    def __init__(self, problems: Sequence[Tuple[str, str]], hint: str = ""):
         super().__init__("; ".join(t for _, t in problems))
-        self.problems = list(problems)
+        self.problems, self.hint = list(problems), hint
 
 
-def _blocked(name: str, problems: Sequence[Tuple[str, str]]) -> Dict[str, Any]:
+def _blocked(name: str, problems: Sequence[Tuple[str, str]], hint: str = "") -> Dict[str, Any]:
     codes = [c for c in S.PRIORITY if c in {c for c, _ in problems}]
+    general = [] if hint and len(problems) == 1 else [HINTS.get(c, S.HINTS[c]) for c in codes]
     return {"name": name, "code": codes[0], "message": f"not solved: {'; '.join(t for _, t in problems)}",
-            "hint": " Also: ".join(HINTS.get(c, S.HINTS[c]) for c in codes)}
+            "hint": " Also: ".join([hint] * bool(hint) + general)}
 
 
 def _none_left(name: str, blocked: Sequence[Dict[str, Any]]) -> ServiceError:
@@ -773,7 +784,7 @@ def _not_solved(name: str, e: BaseException) -> Dict[str, Any]:
     """The entry of a pair that is blocked or failed with ``e``; an error that is not this pair's alone (no
     mesher, cancelled, a service error other than a run too large) is raised."""
     if isinstance(e, PairBlocked):
-        return _blocked(name, e.problems)
+        return _blocked(name, e.problems, e.hint)
     if isinstance(e, S._IbisProblem):                                      # its own hint, maybe not judged
         return S._blocked_of(name, e)
     if isinstance(e, S.ChannelBlocked):
