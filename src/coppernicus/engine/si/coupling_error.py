@@ -36,9 +36,20 @@ Not reliable (``error_reliable`` False, the errors shown are not a bound), each 
   from 4h to 2h, or does not change), or, when given, a mesh that does not refine where the field is;
 * a wall that takes more than :data:`BOX_SHARE_LIMIT` of a line's charge: the box is no far wall.
 
-Kb and Kf (:func:`coupling_terms`): Kb = (Lm/L + Cm/C)/4, Kf = (Cm/C − Lm/L)/(2v), with the errors of the four
-terms added at their worst signs. Kf is a difference of two nearly equal ratios: its error is absolute, and it
-can be far above |Kf| itself (a stripline: Kf 0, its error not).
+Kb (:func:`coupling_terms`; :func:`~coppernicus.engine.si.coupled.coupling` for unequal lines): the errors of
+its terms added at their worst signs.
+
+Kf (:func:`kf_matrix`) is a difference of two nearly equal terms, of Cm and of Lm. Their errors are not
+independent: added at their worst signs they gave, median, over 90 times the true error between two planes.
+So Kf has an error of its own (``MatrixErrors.kf_error_s_per_m``), absolute, never above the independent one:
+
+* the change of Kf itself between the two finest meshes, or, when that is more, |Kf| x the relative change of
+  the two lines' self capacitances (Kf's change can cross zero), x :data:`LEVEL_FACTOR`;
+* :data:`KF_SHARE` of the independent error of the mesh parts: what does not cancel;
+* the independent error of the box parts, whole: they are not of one mesh, and in a microstrip they lead;
+* in one dielectric, where that is less: C's errors alone. There C = εr·C0 on every mesh, so L·C = με·I and Kf
+  follows from C: it is 0 for two members, whatever C's error, and with more it is of second order in the
+  coupling. The matrices themselves say it (:data:`ONE_DIELECTRIC_REL`), so a slot that lets air in counts.
 
 Evidence (``tools/bench/si_coupling_error.py``, synthetic cuts only, 2026-12-23). Truth: one mesh finer than
 full, extrapolated, plus the change of the box doubled twice.
@@ -55,12 +66,16 @@ full, extrapolated, plus the change of the box doubled twice.
 * What each part is worth on the 240 cuts (stated below true at full / quick): only the term's own change, 20
   / 35 cuts; no box part, 42 / 9; no :data:`SHARE_FLOOR`, 5 / 10; a factor of 1.5, 0 / 1, of 1, 1 / 9.
 * Kb's stated error, median over the 240 cuts: 0.0003 at full, 0.0009 at quick.
+* Kf's error, chosen on all the 240 + 72 cuts: none below the true one, smallest stated / true 2.09 at full
+  and 1.71 at quick (240), 1.81 and 1.41 (72); without :data:`KF_SHARE` 0.48 at quick (240). Median stated,
+  1e-12 s/m, before (independent errors) and now, full / quick: microstrip 6.0 → 3.4 / 11.9 → 5.3,
+  stripline in one dielectric 1.9 → 0.01 / 6.5 → 0.04, stripline of two 2.1 → 0.2 / 7.5 → 0.8.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
@@ -88,6 +103,14 @@ SHARE_FLOOR = 0.05
 BOX_FACTOR = 1.25
 #: A line with more of its charge than this on the box's walls: not reliable.
 BOX_SHARE_LIMIT = 0.2
+#: The share of Kf's independent error (every term of L and C off by its own error, at the worst signs) that
+#: stays in its stated error between dielectrics (module docstring); the campaign needs 0.02.
+KF_SHARE = 0.05
+#: L·C of the members a multiple of the identity within this (relative): one dielectric around them. Such cuts
+#: give 3e-13 or less; two dielectrics 0.01 apart in Er give 7e-7.
+ONE_DIELECTRIC_REL = 1e-9
+#: Least stated error of Kf, relative to 1 / speed: the arithmetic's rounding.
+KF_ROUNDING = 1e-9
 
 SUPER_QUICK = "super quick level: indicative values, their errors are not a bound"
 NO_PLANE = "a member has no 0 V plane facing its full width (a slot, a plane's end, or no plane)"
@@ -120,13 +143,16 @@ class CutFeatures:
 @dataclass(frozen=True, eq=False)
 class MatrixErrors:
     """The level's L (H/m) and C (F/m), symmetric, and each term's absolute error; ``error_reliable`` False:
-    the errors are not a bound, ``reason`` says why (empty when reliable)."""
+    the errors are not a bound, ``reason`` says why (empty when reliable). ``kf_error_s_per_m``: the absolute
+    error of :func:`kf_matrix` of these values, [victim, other]; far less than L's and C's errors give when
+    they are taken as independent."""
     l_h_per_m: np.ndarray
     c_f_per_m: np.ndarray
     l_error_h_per_m: np.ndarray
     c_error_f_per_m: np.ndarray
     error_reliable: bool
     reason: str = ""
+    kf_error_s_per_m: Optional[np.ndarray] = None
 
 
 class CouplingTerms(NamedTuple):
@@ -205,6 +231,67 @@ def _falls(levels: Sequence[np.ndarray]) -> bool:
     return bool(np.all(coarse - fine > SAME_LEVEL_REL * fine))
 
 
+def kf_matrix(l_h_per_m: np.ndarray, c_f_per_m: np.ndarray) -> np.ndarray:
+    """Kf (s/m) of every member onto every other, [victim, other], as
+    :func:`~coppernicus.engine.si.coupled.coupling` defines it: (Cm Z_v − Lm / Z_a) / 2; 0 on the diagonal."""
+    ell, c = np.asarray(l_h_per_m, dtype=float), np.asarray(c_f_per_m, dtype=float)
+    z = np.sqrt(np.diag(ell) / np.diag(c))
+    kf = 0.5 * (-c * z[:, None] - ell / z[None, :])
+    np.fill_diagonal(kf, 0.0)
+    return kf
+
+
+def _kf_independent(ell: np.ndarray, c: np.ndarray, dl: np.ndarray, dc: np.ndarray) -> np.ndarray:
+    """The error of :func:`kf_matrix` with every term of L and C off by its own error, at the worst signs."""
+    z = np.sqrt(np.diag(ell) / np.diag(c))
+    rel = 0.5 * (np.diag(dl) / np.diag(ell) + np.diag(dc) / np.diag(c))
+    out = 0.5 * ((dc + np.abs(c) * rel[:, None]) * z[:, None]
+                 + (dl + np.abs(ell) * rel[None, :]) / z[None, :])
+    np.fill_diagonal(out, 0.0)
+    return out
+
+
+def _kf_from_c(ell: np.ndarray, c: np.ndarray, dc: np.ndarray) -> np.ndarray:
+    """The same in one dielectric, where L = με·C⁻¹: only C's terms are off, L follows (first order)."""
+    n, inv = len(c), np.linalg.inv(c)
+    z, out = np.sqrt(np.diag(ell) / np.diag(c)), np.zeros_like(c)
+    for a in range(n):
+        for b in range(a, n):
+            by_c = np.zeros_like(c)
+            by_c[a, b] = by_c[b, a] = dc[a, b]
+            by_l = -ell @ by_c @ inv
+            rel = 0.5 * (np.diag(by_l) / np.diag(ell) - np.diag(by_c) / np.diag(c))
+            out += np.abs(0.5 * ((by_c + c * rel[:, None]) * z[:, None]
+                                 + (by_l - ell * rel[None, :]) / z[None, :]))
+    np.fill_diagonal(out, 0.0)
+    return out
+
+
+def _one_dielectric(ell: np.ndarray, c: np.ndarray) -> bool:
+    lc = ell @ c
+    mean = np.trace(lc) / len(lc)
+    return bool(np.max(np.abs(lc / mean - np.eye(len(lc)))) <= ONE_DIELECTRIC_REL)
+
+
+def _kf_error(ell: Sequence[np.ndarray], c: Sequence[np.ndarray], factor: float, value: MatrixErrors,
+              box_l: np.ndarray, box_c: np.ndarray) -> np.ndarray:
+    """The error of ``value``'s :func:`kf_matrix` (module docstring). ``ell``, ``c``: the levels, finest
+    first; ``box_l``, ``box_c``: the box's part of L's and C's errors."""
+    l_v, c_v, dl, dc = value.l_h_per_m, value.c_f_per_m, value.l_error_h_per_m, value.c_error_f_per_m
+    fine, coarse = kf_matrix(ell[0], c[0]), kf_matrix(ell[1], c[1])
+    change = np.abs(fine - coarse)
+    falls = np.sqrt(np.abs(np.diag(c[1]) - np.diag(c[0])) / np.diag(c[0]))
+    change = np.maximum(np.maximum(change, change.T), np.abs(fine) * np.outer(falls, falls))
+    box, all_ = _kf_independent(l_v, c_v, box_l, box_c), _kf_independent(l_v, c_v, dl, dc)
+    out = np.minimum(factor * change + KF_SHARE * (all_ - box) + box, all_)
+    if all(_one_dielectric(a, b) for a, b in zip(ell, c)):
+        out = np.minimum(out, _kf_from_c(l_v, c_v, dc))
+    slow = np.sqrt(np.diag(l_v) * np.diag(c_v))
+    out = out + KF_ROUNDING * np.sqrt(np.outer(slow, slow))
+    np.fill_diagonal(out, 0.0)
+    return out
+
+
 def matrix_errors(c_by_level: Mapping[str, np.ndarray], c0_by_level: Mapping[str, np.ndarray], level: str,
                   features: CutFeatures) -> MatrixErrors:
     """L and C of a cut's members at ``level`` ("full", "quick", "super_quick") with the error of every term
@@ -219,8 +306,9 @@ def matrix_errors(c_by_level: Mapping[str, np.ndarray], c0_by_level: Mapping[str
     factor = LEVEL_FACTOR[level]
     c_box, c0_box = np.asarray(features.c_box_f_per_m), np.asarray(features.c0_box_f_per_m)
     to_l = ell[0] @ c0_box                                 # dL = L·dC0·L / (μ0ε0), dC0 the box part of C0
-    c_error = factor * _level_change(c[0], c[1]) + _box_part(c_box)
-    l_error = factor * _level_change(ell[0], ell[1]) + np.abs(_box_part(to_l)) / (mu_0 * epsilon_0)
+    box_c, box_l = _box_part(c_box), np.abs(_box_part(to_l)) / (mu_0 * epsilon_0)
+    c_error = factor * _level_change(c[0], c[1]) + box_c
+    l_error = factor * _level_change(ell[0], ell[1]) + box_l
 
     c_value, l_value, converged = c[0], ell[0], _falls(c) and _falls(c0)
     if level == "full":
@@ -234,14 +322,16 @@ def matrix_errors(c_by_level: Mapping[str, np.ndarray], c0_by_level: Mapping[str
         (SUPER_QUICK, level == "super_quick"), (NO_PLANE, not features.facing_plane),
         (NOT_CONVERGED, not converged), (NOT_REFINED, ratio is not None and ratio > MAX_FIELD_EDGE_RATIO),
         (NEAR_BOX, share > BOX_SHARE_LIMIT)) if there]
-    return MatrixErrors(l_value, c_value, l_error, c_error, not reasons, "; ".join(reasons))
+    out = MatrixErrors(l_value, c_value, l_error, c_error, not reasons, "; ".join(reasons))
+    return replace(out, kf_error_s_per_m=_kf_error(ell, c, factor, out, box_l, box_c))
 
 
 def coupling_terms(l_h_per_m, c_f_per_m, victim: int, other: int, l_error_h_per_m, c_error_f_per_m
                    ) -> CouplingTerms:
     """Kb and Kf of member ``other`` onto member ``victim`` (indices) with their absolute errors: the largest
     each can move when every term of L and C moves within its own error (infinite when a self term's error is
-    as large as the term)."""
+    as large as the term). Kf's error here takes L's and C's as independent: ``MatrixErrors.kf_error_s_per_m``
+    is the useful one."""
     v, o = victim, other
     l_self, c_self = float(l_h_per_m[v][v]), float(c_f_per_m[v][v])
     k_l, k_c = float(l_h_per_m[v][o]) / l_self, -float(c_f_per_m[v][o]) / c_self
