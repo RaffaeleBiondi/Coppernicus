@@ -1,0 +1,461 @@
+"""0.7.0 Task 1: where several nets run side by side (``coupled_geometry``) and the N-conductor matrices of
+each such stretch (``group_matrices``).
+
+Every expected length is derived by hand from the synthetic boards' own coordinates. The matrices are judged
+against the independent references of ``tests/si_refs`` (Cohn, Kirschning-Jansen) with the gates the pair
+extraction already has, and against identities that hold exactly (one dielectric: L C = mu eps I)."""
+
+from __future__ import annotations
+
+import math
+import random
+
+import numpy as np
+import pytest
+import test_si_xsection_accuracy as xa
+from scipy.constants import c as LIGHT
+from scipy.constants import epsilon_0, mu_0
+from shapely.geometry import LineString
+from si_refs import closed_forms as cf
+from si_refs import crosstalk as xt
+
+from coppernicus.engine import meshing
+from coppernicus.engine import synthetic as syn
+from coppernicus.engine.si import coupled as cp
+from coppernicus.engine.si import extract as X
+from coppernicus.engine.si.sections import Cut, CutCopper, PathCutter, SectionsError, cut_point_mm
+from coppernicus.engine.si.topology import net_graph
+from coppernicus.engine.synthetic import IN1, IN2, B, F
+
+needs_rust = pytest.mark.skipif("rust" not in meshing.available(),
+                                reason="the rust mesher (coppermesh) is not installed")
+SUPER_QUICK = X.ExtractorSettings(super_quick=True)
+QUICK = X.ExtractorSettings(quick=True)
+
+
+def _cutter(board, net, k, refs=("GND",)):
+    g = net_graph(board, net)
+    path = g.path(g.pad_nodes(f"D{k}", "1")[0].id, g.pad_nodes(f"R{k}", "1")[0].id)
+    return PathCutter(board, g, path, refs, syn.si_materials())
+
+
+def _members(board, nets, order=None):
+    """One leg per net of a ``lines_board`` (net k from pad Dk.1 to Rk.1), in ``order``."""
+    legs = {n: [_cutter(board, n, k)] for k, n in enumerate(nets, start=1)}
+    return {n: legs[n] for n in (order or nets)}
+
+
+def _cache(tmp_path):
+    return X.ExtractionCache(tmp_path / "cache")
+
+
+def _spans(section):
+    return {s.member: s for s in section.spans}
+
+
+def _conserved(g, members):
+    """Each member's coupled lengths and remainders give its track length; its spans never overlap."""
+    for m, legs in members.items():
+        for k, leg in enumerate(legs):
+            mine = [(s, sec) for sec in g.sections for s in sec.spans if s.member == m and s.path == k]
+            total = leg.default.track_length_mm
+            assert g.track_lengths_mm[g.members.index(m)][k] == pytest.approx(total, abs=1e-9)
+            coupled = math.fsum(sec.length_mm for _, sec in mine)
+            assert coupled + g.remainder_mm(m, k) == pytest.approx(total, abs=1e-6)
+            assert g.remainder_mm(m, k) >= -1e-9
+            ends = sorted((s.start_mm, s.end_mm) for s, _ in mine)
+            assert all(0 <= a < b <= total + 1e-9 for a, b in ends)
+            assert all(b <= a + 1e-6 for (_, b), (a, _) in zip(ends, ends[1:]))
+            assert all(sec.length_mm <= s.end_mm - s.start_mm + 1e-9 for s, sec in mine)
+
+
+# ---- geometry -------------------------------------------------------------------------------------------
+
+
+def test_two_parallel_tracks_give_one_section():
+    p = syn.ParallelLines
+    members = _members(syn.parallel_lines_board(), p.NETS)
+    g = cp.coupled_geometry(members)
+    assert g.members == p.NETS and len(g.sections) == 1
+    sec = g.sections[0]
+    assert sec.length_mm == pytest.approx(40.0, abs=0.01)
+    a, b = _spans(sec)["A"], _spans(sec)["B"]
+    assert (a.start_mm, a.end_mm) == pytest.approx(p.X_B, abs=0.01) and not a.reversed
+    down = p.AWAY - p.PITCH
+    assert (b.start_mm, b.end_mm) == pytest.approx((down, down + 40.0), abs=0.01) and not b.reversed
+    assert g.remainder_mm("A", 0) == pytest.approx(20.0, abs=0.01)
+    assert g.remainder_mm("B", 0) == pytest.approx(20.0, abs=0.01)
+    _conserved(g, members)
+    assert sec.gap_mm("A", "B") == pytest.approx(p.PITCH - p.W, abs=1e-6)
+
+
+def test_the_cut_holds_every_other_net_at_0_v_and_only_the_members_are_free():
+    def other(b):
+        b.track("OTHER", F, 0.35, (0.0, -0.8), (60.0, -0.8))
+    p = syn.ParallelLines
+    board = syn.lines_board("si_other", {
+        "A": [(F, ((0.0, 0.0), (60.0, 0.0)))], "B": [(F, ((0.0, 0.7), (60.0, 0.7)))]}, extra=other)
+    g = cp.coupled_geometry(_members(board, p.NETS))
+    cut = max(g.sections, key=lambda s: s.length_mm).cut
+    assert {cut.signal.net} | {c.net for c in cut.copper if c.role == "neighbour"} == {"A", "B"}
+    zero = [c for c in cut.copper if c.role == "reference"]
+    assert {c.layer for c in zero} == {"F.Cu", "In1.Cu"}        # the other track and the plane
+    assert {c.role for c in cut.copper} == {"neighbour", "reference"}
+
+
+def test_an_aggressor_that_leaves_and_returns_gives_two_sections():
+    board = syn.lines_board("si_twice", {
+        "A": [(F, ((0.0, 0.0), (60.0, 0.0)))],
+        "B": [(F, ((5.0, 0.7), (20.0, 0.7), (20.0, 12.0), (35.0, 12.0), (35.0, 0.7), (55.0, 0.7)))]})
+    members = _members(board, ("A", "B"))
+    g = cp.coupled_geometry(members)
+    assert [(round(_spans(s)["A"].start_mm, 2), round(_spans(s)["A"].end_mm, 2)) for s in g.sections] == [
+        (5.3, 20.0), (35.0, 54.7)]              # B's pads (0.6 mm) are regions: not coupled
+    _conserved(g, members)
+
+
+def test_opposite_directions_are_reversed():
+    board = syn.lines_board("si_reversed", {
+        "A": [(F, ((0.0, 0.0), (60.0, 0.0)))],
+        "B": [(F, ((50.0, 10.7), (50.0, 0.7), (10.0, 0.7), (10.0, 10.7)))]})
+    members = _members(board, ("A", "B"))
+    g = cp.coupled_geometry(members)
+    assert len(g.sections) == 1
+    s = _spans(g.sections[0])
+    assert not s["A"].reversed and s["B"].reversed
+    assert (s["B"].start_mm, s["B"].end_mm) == pytest.approx((10.0, 50.0), abs=0.01)
+    _conserved(g, members)
+
+
+def test_a_layer_change_splits_the_section():
+    """B goes from F.Cu to In1.Cu beside A (F.Cu) over a plane on In2.Cu only: one section per layer, B's via
+    and pads in none."""
+    board = syn.lines_board("si_layers", {
+        "A": [(F, ((0.0, 0.0), (60.0, 0.0)))],
+        "B": [(F, ((5.0, 0.7), (30.0, 0.7))), (IN1, ((30.0, 0.7), (55.0, 0.7)))]}, planes=(IN2,))
+    members = _members(board, ("A", "B"))
+    g = cp.coupled_geometry(members)
+    long = [s for s in g.sections if s.length_mm > 5.0]
+    assert [s.layers for s in long] == [("F.Cu", "F.Cu"), ("F.Cu", "In1.Cu")]
+    r = syn.SiLine.VIA / 2
+    for s in g.sections:
+        a = _spans(s)["A"]
+        assert a.end_mm <= 30.0 - r + 1e-6 or a.start_mm >= 30.0 + r - 1e-6
+    _conserved(g, members)
+
+
+def test_a_crossing_at_90_degrees_is_listed_not_coupled():
+    board = syn.lines_board("si_crossing", {
+        "A": [(F, ((0.0, 0.0), (60.0, 0.0)))], "B": [(IN1, ((30.0, -10.0), (30.0, 10.0)))]}, planes=(IN2,))
+    g = cp.coupled_geometry(_members(board, ("A", "B")))
+    assert g.sections == ()
+    assert any("B" in i and "crosses" in i and "30" in i and "not coupled" in i for i in g.issues), g.issues
+
+
+@pytest.mark.parametrize("order", [("A", "B"), ("B", "A")])
+def test_a_bend_keeps_each_members_length(order):
+    """A 90 degree bend: B, outside, is 2 x 0.7 mm longer. One section, the coupled length is A's."""
+    board = syn.lines_board("si_bend", {
+        "A": [(F, ((0.0, 0.0), (30.0, 0.0), (30.0, 12.0)))],
+        "B": [(F, ((0.0, -0.7), (30.7, -0.7), (30.7, 12.0)))]}, plane=(-5.0, -8.0, 40.0, 20.0))
+    members = _members(board, ("A", "B"), order)
+    g = cp.coupled_geometry(members)
+    assert len(g.sections) == 1
+    sec = g.sections[0]
+    s = _spans(sec)
+    assert s["B"].end_mm - s["B"].start_mm == pytest.approx(s["A"].end_mm - s["A"].start_mm + 1.4, abs=1e-6)
+    assert sec.length_mm == pytest.approx(42.0 - 0.6, abs=0.01)
+    assert sec.length_mm == s["A"].end_mm - s["A"].start_mm
+    _conserved(g, members)
+
+
+def test_a_45_degree_bend_and_concentric_arcs_keep_their_lengths():
+    h = math.sqrt(0.5)
+    board = syn.lines_board("si_arcs2", {
+        "A": [(F, ((0.0, 0.0), (20.0, 0.0), ((20.0, 0.0), (20.0 + 5 * h, 5.0 - 5 * h), (25.0, 5.0)),
+                   (25.0, 14.0)))],
+        "B": [(F, ((0.0, -0.7), (20.0, -0.7), ((20.0, -0.7), (20.0 + 5.7 * h, 5.0 - 5.7 * h), (25.7, 5.0)),
+                   (25.7, 14.0)))]}, plane=(-5.0, -8.0, 40.0, 22.0))
+    members = _members(board, ("A", "B"))
+    g = cp.coupled_geometry(members)
+    assert math.fsum(s.length_mm for s in g.sections) == pytest.approx(29.0 - 0.6 + 2.5 * math.pi, abs=0.01)
+    _conserved(g, members)
+    t = 0.7 * math.tan(math.pi / 8)
+    board = syn.lines_board("si_bend45", {
+        "A": [(F, ((0.0, 0.0), (20.0, 0.0), (28.0, 8.0)))],
+        "B": [(F, ((0.0, -0.7), (20.0 + t, -0.7), (28.0 + 0.7 * h, 8.0 - 0.7 * h)))]},
+        plane=(-5.0, -8.0, 40.0, 20.0))
+    members = _members(board, ("A", "B"))
+    g = cp.coupled_geometry(members)
+    assert len(g.sections) == 1
+    _conserved(g, members)
+
+
+def test_a_line_that_folds_back_beside_the_same_stretch_counts_it_once():
+    """A passes B twice (a hairpin on both sides of it): B's stretch belongs to the closer pass, the other is
+    said."""
+    board = syn.lines_board("si_hairpin", {
+        "A": [(F, ((0.0, -0.7), (40.0, -0.7), (40.0, 1.0), (0.0, 1.0)))],
+        "B": [(F, ((0.0, 0.0), (35.0, 0.0)))]})
+    members = _members(board, ("A", "B"))
+    g = cp.coupled_geometry(members)
+    _conserved(g, members)
+    main = max(g.sections, key=lambda s: s.length_mm)
+    assert main.gap_mm("A", "B") == pytest.approx(0.35, abs=1e-6) and main.length_mm > 34.0
+    assert any("B" in w and "twice" in w for w in g.warnings), g.warnings
+
+
+def test_a_gap_that_varies_is_cut_into_pieces_with_their_end_cuts():
+    """B leaves A at 45 degrees: the pieces tile the stretch, each with its start and end cut, and the gap
+    grows from piece to piece."""
+    board = syn.lines_board("si_taper", {
+        "A": [(F, ((0.0, 0.0), (60.0, 0.0)))], "B": [(F, ((5.0, 0.7), (30.0, 0.7), (40.0, 10.7)))]})
+    members = _members(board, ("A", "B"))
+    g = cp.coupled_geometry(members)
+    tapers = [s for s in g.sections if s.cut_start is not None]
+    assert len(tapers) >= 3
+    gaps = [s.gap_mm("A", "B") for s in tapers]
+    assert gaps == sorted(gaps)
+    spans = [_spans(s)["A"] for s in g.sections]
+    assert all(abs(x.end_mm - y.start_mm) < 1e-6 for x, y in zip(spans, spans[1:]))
+    _conserved(g, members)
+
+
+def _random_lines(seed):
+    """Two or three lines with 45 degree bends, some beside each other, over a plane, with loose tracks."""
+    rng = random.Random(seed)
+
+    def path(x, y):
+        pts, a = [(x, y)], 0.0
+        for _ in range(6):
+            d = rng.uniform(2, 12)
+            pts.append((round(pts[-1][0] + d * math.cos(a), 4), round(pts[-1][1] + d * math.sin(a), 4)))
+            a = max(-math.pi / 2, min(math.pi / 2, a + rng.choice((-1, 0, 1)) * math.pi / 4))
+        return tuple(pts)
+    base, lines = path(0, 0), {}
+    for k in range(rng.choice((2, 3))):
+        if rng.random() < 0.6:
+            side = LineString(base).offset_curve(-(0.5 + 0.5 * k) if k else 0.0, join_style="mitre")
+            pts = tuple((round(x, 4), round(y, 4)) for x, y in side.coords)
+            pts = pts[::-1] if rng.random() < 0.3 else pts
+        else:
+            pts = path(rng.uniform(-2, 2), 0.6 * k)
+        lines["ABC"[k]] = [(F, pts)]
+
+    def extra(b):
+        for j in range(12):
+            x, y = rng.uniform(0, 40), rng.uniform(-10, 20)
+            layer, dx = rng.choice((F, B)), rng.uniform(-5, 5)
+            b.track(f"X{j}", layer, 0.2, (x, y), (x + dx, y + rng.uniform(-5, 5)))
+    board = syn.lines_board("random", lines, planes=(IN1,), plane=(-10, -60, 90, 60), extra=extra)
+    return tuple(lines), board
+
+
+@pytest.mark.parametrize("seed", [24, 50, 74, 204, 316, 437, 481, 484, 557])
+def test_lengths_are_conserved_on_random_boards(seed):
+    """Whichever member is walked: every stretch of a path in at most one section."""
+    nets, board = _random_lines(seed)
+    members = _members(board, nets)
+    for order in (nets, nets[::-1]):
+        g = cp.coupled_geometry({n: members[n] for n in order})
+        assert g.sections
+        _conserved(g, members)
+
+
+def test_a_plane_between_two_layers_shields_and_is_said():
+    board = syn.lines_board("si_shield", {
+        "A": [(F, ((0.0, 0.0), (60.0, 0.0)))], "B": [(IN2, ((0.0, 0.3), (60.0, 0.3)))]}, planes=(IN1, B))
+    g = cp.coupled_geometry(_members(board, ("A", "B")))
+    assert g.sections == ()
+    assert any("B" in i and "0 V copper between" in i for i in g.issues), g.issues
+
+
+def test_two_members_on_one_net_and_a_single_member_are_refused():
+    board = syn.parallel_lines_board()
+    leg = _cutter(board, "A", 1)
+    with pytest.raises(SectionsError, match="net A"):
+        cp.coupled_geometry({"X": [leg], "Y": [leg]})
+    with pytest.raises(ValueError, match="two members"):
+        cp.coupled_geometry({"X": [leg]})
+
+
+def test_position_of_is_the_inverse_of_a_cut_point():
+    board = syn.arcs_board()
+    g = net_graph(board, "SIG")
+    path = g.path(g.pad_nodes("U1", "1")[0].id, g.pad_nodes("U2", "1")[0].id)
+    cutter = PathCutter(board, g, path, ("GND",), syn.si_materials())
+    for edge, forward, start in cutter.track_pieces:
+        for f in (0.1, 0.5, 0.9):
+            at, off = cutter.position_of(cut_point_mm(edge, forward, f * edge.length_mm, 0.4), F)
+            assert at == pytest.approx(start + f * edge.length_mm, abs=1e-9)
+            assert off == pytest.approx(0.4, abs=1e-9)
+    assert cutter.position_of((0.0, 0.0), B) is None
+
+
+# ---- matrices -------------------------------------------------------------------------------------------
+
+
+def _group(section, settings, members):
+    """The matrices of a cross-section given directly (zero-thickness references are no board's cut)."""
+    return cp.matrices_from_entry(X.coupled_entry(section, settings), members)
+
+
+@needs_rust
+@pytest.mark.parametrize("kind,s,gate", [("cohn", 0.1, 0.0015), ("cohn", 0.2, 0.0015), ("cohn", 0.4, 0.0015),
+                                         ("kj", 0.15, 0.006), ("kj", 0.3, 0.006), ("kj", 0.6, 0.006)])
+def test_matrices_match_cohn_and_kirschning_jansen(kind, s, gate):
+    if kind == "cohn":
+        sec = xa._cohn_pair(s)
+        ref = cf.cohn_coupled_stripline(0.2, s, xa.STRIPLINE_B_MM, xa.STRIPLINE_ER)
+    else:
+        w = 0.3
+        sec = xa._open_microstrip((("P", -s / 2 - w, -s / 2), ("N", s / 2, s / 2 + w)))
+        ref = cf.kirschning_jansen_coupled_microstrip(w, s, xa.MICROSTRIP_H_MM, xa.MICROSTRIP_ER)
+    m = _group(sec, X.ExtractorSettings(), {"P": "P", "N": "N"})
+    z = cp.pair_impedances(m)
+    assert z.zodd == pytest.approx(ref.z_odd_ohm, rel=gate)
+    assert z.zeven == pytest.approx(ref.z_even_ohm, rel=gate)
+    assert z.symmetric and z.zdiff == 2 * z.zodd and z.zcm == z.zeven / 2
+    assert m.level == "full" and z.zdiff_error > 0 and z.zcm_error > 0
+
+
+def _stripline_three():
+    """Three In2.Cu striplines between planes on In1.Cu and B.Cu, and a track that is no member."""
+    def other(b):
+        b.track("OTHER", IN2, 0.15, (0.0, -0.4), (60.0, -0.4))
+    return syn.lines_board("si_three", {
+        "A": [(IN2, ((0.0, 0.0), (60.0, 0.0)))], "B": [(IN2, ((0.0, 0.3), (60.0, 0.3)))],
+        "C": [(IN2, ((0.0, 0.65), (60.0, 0.65)))]}, planes=(IN1, B), extra=other)
+
+
+@needs_rust
+def test_homogeneous_stripline_has_no_forward_coupling(tmp_path):
+    """One dielectric: L C = mu eps I with the 0 V rule, so Kf is 0 for every pair of three unequally spaced
+    members, a non-member track beside them. (Cm/C - Lm/L of one pair is 0 only with two members: a third one
+    leaves a second-order rest, which Kf must not show.)"""
+    g = cp.coupled_geometry(_members(_stripline_three(), ("A", "B", "C")))
+    sec = max(g.sections, key=lambda s: s.length_mm)
+    m = cp.group_matrices(sec, SUPER_QUICK, cache=_cache(tmp_path))
+    assert m.members == ("A", "B", "C")
+    lc = m.l_h_per_m @ m.c_f_per_m / (mu_0 * epsilon_0 * syn.AC_ER)
+    assert np.abs(lc - np.eye(3)).max() <= 1e-9
+    for v in m.members:
+        for a in m.members:
+            if a != v:
+                k = cp.coupling(m, v, a)
+                assert abs(k.kf_s_per_m) * 2 * k.speed_m_per_s <= 1e-9 and k.kb > 0
+    two = cp.coupled_geometry({n: v for n, v in _members(_stripline_three(), ("A", "B", "C")).items()
+                               if n != "C"})
+    m = cp.group_matrices(max(two.sections, key=lambda s: s.length_mm), SUPER_QUICK, cache=_cache(tmp_path))
+    ell, c = m.l_h_per_m, m.c_f_per_m
+    assert abs(-c[0, 1] / c[0, 0] - ell[0, 1] / ell[1, 1]) <= 1e-9
+
+
+@needs_rust
+def test_swapping_the_members_permutes_the_matrices(tmp_path):
+    board = syn.lines_board("si_unequal", {
+        "A": [(F, ((0.0, 0.0), (60.0, 0.0)))], "B": [(F, ((0.0, 0.7), (60.0, 0.7)))]},
+        width={"A": 0.35, "B": 0.2})
+    got = {}
+    for order in (("A", "B"), ("B", "A")):
+        g = cp.coupled_geometry(_members(board, ("A", "B"), order))
+        sec = max(g.sections, key=lambda s: s.length_mm)
+        got[order] = (sec, cp.group_matrices(sec, SUPER_QUICK, cache=_cache(tmp_path / order[0])))
+    (s1, m1), (s2, m2) = got.values()
+    assert m1.members == ("A", "B") and m2.members == ("B", "A")
+    swap = np.ix_([1, 0], [1, 0])
+    for name in ("l_h_per_m", "c_f_per_m", "l_error_h_per_m", "c_error_f_per_m"):
+        x, y = getattr(m1, name), getattr(m2, name)[swap]
+        assert np.abs(x - y).max() <= 1e-9 * np.abs(x).max()
+        assert np.array_equal(x, x.T)
+    assert m1.l_h_per_m[0, 0] < m1.l_h_per_m[1, 1]              # the wide line has the smaller inductance
+    assert s1.cut.key == s2.cut.key
+
+
+@needs_rust
+def test_coupling_and_impedances_follow_the_oracles(tmp_path):
+    """The weak-coupling coefficients and the modes of ``tests/si_refs/crosstalk.py`` on a symmetric pair."""
+    g = cp.coupled_geometry(_members(syn.parallel_lines_board(), ("A", "B")))
+    m = cp.group_matrices(g.sections[0], QUICK, cache=_cache(tmp_path))
+    ell, c = 0.5 * (m.l_h_per_m + m.l_h_per_m[::-1, ::-1]), 0.5 * (m.c_f_per_m + m.c_f_per_m[::-1, ::-1])
+    k = cp.coupling(m, "A", "B")
+    assert k.kb == pytest.approx(xt.backward_coefficient(ell, c), rel=2e-3)
+    assert k.kf_s_per_m == pytest.approx(xt.forward_coefficient_s_per_m(ell, c), rel=5e-3)
+    assert k.kf_s_per_m < 0                                     # a microstrip: the inductive part wins
+    assert LIGHT / math.sqrt(syn.AC_ER) < k.speed_m_per_s < LIGHT
+    assert k.kb_error > 0 and k.kf_error_s_per_m > 0
+    modes, z = xt.symmetric_pair(ell, c), cp.pair_impedances(m)
+    assert z.zodd == pytest.approx(modes.z_odd_ohm, rel=1e-6)
+    assert z.zeven == pytest.approx(modes.z_even_ohm, rel=1e-6)
+    assert z.symmetric
+    with pytest.raises(ValueError, match="member"):
+        cp.coupling(m, "A", "Z")
+
+
+@needs_rust
+def test_unequal_members_are_flagged(tmp_path):
+    board = syn.lines_board("si_unequal2", {
+        "A": [(F, ((0.0, 0.0), (30.0, 0.0)))], "B": [(F, ((0.0, 0.7), (30.0, 0.7)))]},
+        width={"A": 0.35, "B": 0.15})
+    g = cp.coupled_geometry(_members(board, ("A", "B")))
+    m = cp.group_matrices(max(g.sections, key=lambda s: s.length_mm), SUPER_QUICK, cache=_cache(tmp_path))
+    assert not cp.pair_impedances(m).symmetric
+
+
+@needs_rust
+def test_a_varying_stretch_carries_its_variation_in_the_error(tmp_path):
+    """The middle cut's values, the change to the end cuts in the errors: the ends lie inside them."""
+    board = syn.lines_board("si_taper2", {
+        "A": [(F, ((0.0, 0.0), (60.0, 0.0)))], "B": [(F, ((5.0, 0.7), (30.0, 0.7), (40.0, 10.7)))]})
+    g = cp.coupled_geometry(_members(board, ("A", "B")))
+    sec = next(s for s in g.sections if s.cut_start is not None)
+    cache = _cache(tmp_path)
+    m = cp.group_matrices(sec, SUPER_QUICK, cache=cache)
+    for cut in (sec.cut_start, sec.cut_end):
+        end = cp.cut_matrices(cut, sec.net_of, SUPER_QUICK, cache=cache)
+        assert np.all(np.abs(end.l_h_per_m - m.l_h_per_m) <= m.l_error_h_per_m * (1 + 1e-9))
+        assert np.all(np.abs(end.c_f_per_m - m.c_f_per_m) <= m.c_error_f_per_m * (1 + 1e-9))
+
+
+@needs_rust
+def test_the_entry_keeps_every_mesh_level_and_is_solved_once(tmp_path, monkeypatch):
+    g = cp.coupled_geometry(_members(syn.parallel_lines_board(), ("A", "B")))
+    cache = _cache(tmp_path)
+    first = cp.section_matrices(g.sections, QUICK, cache=cache)[0]
+    key = X.cache_key(g.sections[0].cut, QUICK, kind="coupled quick")
+    entry = cache.get(key)
+    assert [x["refinement"] for x in entry["levels"]] == [0.25, 0.5]
+    monkeypatch.setattr(X, "solve", lambda *a, **k: pytest.fail("solved again"))
+    again = cp.group_matrices(g.sections[0], QUICK, cache=X.ExtractionCache(tmp_path / "cache"))
+    assert np.array_equal(first.c_f_per_m, again.c_f_per_m) and again.level == "quick"
+    levels = [np.array(x["c"]) for x in entry["levels"]]
+    assert np.all(again.c_error_f_per_m >= np.abs(levels[1] - levels[0]).min())
+    assert not again.error_reliable                             # provisional until the error campaign
+
+
+def test_old_cache_entries_are_untouched(monkeypatch):
+    """The keys 0.6.2 gives a cut, for every kind: computed with 0.6.2's own code (tag v0.6.2) for this cut,
+    with the release and mesher versions fixed here."""
+    monkeypatch.setattr(X.coppernicus, "__version__", "0.6.2")
+    monkeypatch.setattr(X.mesher_session, "version", lambda name: "0.1.1")
+    b = xa.DielectricBand(0.035, 0.235, 4.5, 0.02)
+    cut = Cut(CutCopper("signal", "S", "F.Cu", -0.1, 0.1, 0.235, 0.27),
+              (CutCopper("neighbour", "N", "F.Cu", 0.3, 0.5, 0.235, 0.27),
+               CutCopper("reference", "GND", "B.Cu", -3.0, 3.0, 0.0, 0.035)), (b,), (-3.0, 3.0))
+    got = {}
+    for kind in ("extraction", "2h", "8h", "4h", "d_rel", "skin", "skin 4h", "probe -1 1"):
+        got[kind] = X.cache_key(cut, kind=kind)[:16]
+    got["quick"] = X.cache_key(cut, QUICK)[:16]
+    got["super_quick"] = X.cache_key(cut, SUPER_QUICK)[:16]
+    got["target"] = X.cache_key(cut, X.ExtractorSettings(target_pct=5.0))[:16]
+    assert got == KEYS_0_6_2
+    assert len({X.cache_key(cut, s, kind=X.coupled_kind(s)) for s in (X.ExtractorSettings(), QUICK,
+                                                                      SUPER_QUICK)}
+               | set(got.values())) == 3 + len(set(got.values()))
+
+
+KEYS_0_6_2 = {
+    "extraction": "ba9e2e55c7f3d8a6", "2h": "2317ca939413b0dd", "8h": "3b676cada1cb4771",
+    "4h": "bc949f12a8f80b96", "d_rel": "f9fb07e70c9e8cb6", "skin": "87baf702c70ebdda",
+    "skin 4h": "1e465fcf362a4e2d", "probe -1 1": "3e8e61f80da2493e", "quick": "6484cf3dd1dab1ef",
+    "super_quick": "9db5c3ad9e87e9e2", "target": "6484cf3dd1dab1ef"}
