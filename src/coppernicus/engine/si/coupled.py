@@ -16,10 +16,13 @@ Geometry (:func:`coupled_geometry`)
     within :data:`MAX_ANGLE_DEG` of the first member's direction; steeper copper is a crossing: listed, not
     coupled. The height is a line's distance to the plane it faces (:func:`line_heights`; of two lines, the
     larger), not to the next copper layer, which may be empty there. Where a line faces no plane, the largest
-    distance known for it is used and the section's errors are not reliable. 0 V copper that covers both
-    lines from between their layers shields them: listed, not coupled. The member's place in the cut is its
-    true width about that point (the chord of an oblique track is wider). Stretches where the first member is
-    absent are not looked at.
+    distance known for it is used and the section's errors are not reliable. Only where the plane is open for
+    the clearance hole of one via (any net's; :class:`~coppernicus.engine.si.sections.ViaRim`) is the stretch
+    no line, as at a pad or a via: no section holds it, its length is in the assumptions, and the noise there
+    is the caller's to add (:func:`~coppernicus.engine.si.crosstalk.outside_sections`).
+    0 V copper that covers both lines from between their layers shields them: listed, not coupled.
+    The member's place in the cut is its true width about that point (the chord of an oblique track is
+    wider). Stretches where the first member is absent are not looked at.
     A stretch of a path belongs to one section only: where the first member passes the same stretch twice, the
     closer pass keeps it and a warning says so.
 
@@ -358,13 +361,13 @@ def _beside(place: Optional[_Place], strip: _Strip, reach: float) -> bool:
 
 def _strips(member: str, k: int, cutter: PathCutter, nets: Sequence[str]) -> List[_Strip]:
     """The line stretches of a member's path, piece by piece, each at one height over its plane (``nets``: the
-    members')."""
+    members'); none over a via's clearance hole."""
     out = []
     pieces = [(e, off, _frame(e, forward, 1.0)[0], cutter.layer(e.layer_id))
               for e, forward, off in cutter.track_pieces]
     # A region of no length (two pads' copper that just meets) ends a stretch too.
     joints = [r.start_mm for r in cutter.default.regions if r.end_mm - r.start_mm <= _TOL_MM]
-    for a, b, h, found in line_heights(cutter, nets):
+    for a, b, h, found, _ in (x for x in line_heights(cutter, nets) if not x.bare_rim):
         for e, off, frame, layer in pieces:
             lo, hi = max(a - off, 0.0), min(b - off, e.length_mm)
             if hi - lo <= _TOL_MM:
@@ -376,9 +379,11 @@ def _strips(member: str, k: int, cutter: PathCutter, nets: Sequence[str]) -> Lis
 
 
 def _region_in(cutter: PathCutter, a: float, b: float) -> bool:
-    """Whether a pad, via or branch region of the path lies in the gap [a, b] between two stretches of line
-    (a region of length 0 at their joint included)."""
-    return any(r.start_mm >= a - _TOL_MM and r.end_mm <= b + _TOL_MM for r in cutter.default.regions)
+    """Whether a pad, via or branch region of the path, or a via's clearance hole, lies in the gap [a, b]
+    between two stretches of line (a region of length 0 at their joint included)."""
+    holes = (x for x in cutter.via_rims if x.bare)
+    return any(r.start_mm >= a - _TOL_MM and r.end_mm <= b + _TOL_MM
+               for r in (*cutter.default.regions, *holes))
 
 
 # ---- stretches of the first member ----------------------------------------------------------------------
@@ -447,7 +452,7 @@ def _start_walk(k: int, cutter: PathCutter, strips: Sequence[_Strip], window_mm:
     w = _Walk(k, cutter, window_mm, cutter.track_pieces)
     at = {e.id: i for i, (e, _, _) in enumerate(w.pieces)}
     w.parts = [[] for _ in w.pieces]
-    for x in line_heights(cutter, nets) if w.pieces else ():
+    for x in (h for h in line_heights(cutter, nets) if not h.bare_rim) if w.pieces else ():
         runs: List[list] = []                              # its stretches by layer: (layer id, start, end)
         for s in cutter.sections_over(None, x.start_mm, x.end_mm):
             if runs and runs[-1][0] == s.layer_id:
@@ -1139,10 +1144,23 @@ def coupled_geometry(members: Mapping[str, Sequence[PathCutter]], *, window_mm: 
     lumped = math.fsum(s.lumped_mm for s in sections)
     without = _without_first(members, sections, window_mm, cancelled)
     return CoupledGeometry(names, tuple(sections), tuple(issues),
-                           _assumptions(first, lumped, without, window_mm),
+                           (*_over_holes(members), *_assumptions(first, lumped, without, window_mm)),
                            tuple(_twice(first, lost, sections)),
                            tuple(tuple(c.default.track_length_mm for c in members[n]) for n in names),
                            without)
+
+
+def _over_holes(members: Mapping[str, Sequence[PathCutter]]) -> List[str]:
+    """Per member, its track over vias' clearance holes, which no section holds."""
+    out = []
+    for name, cutters in members.items():
+        rims = [x for c in cutters for x in c.via_rims if x.bare]
+        if rims:
+            out.append(f"{name}: {math.fsum(x.end_mm - x.start_mm for x in rims):.3f} mm of its track, in "
+                       f"{len(rims)} place(s), lie over the clearance hole of a via (of "
+                       f"{', '.join(sorted({x.net for x in rims}))}) in the plane it faces elsewhere: no "
+                       "coupled section there, as at a pad or a via")
+    return out
 
 
 def _assumptions(first: str, lumped: float, without: Sequence[Beside], window_mm: Optional[float]

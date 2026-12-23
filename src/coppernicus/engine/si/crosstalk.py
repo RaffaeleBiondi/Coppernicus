@@ -57,7 +57,10 @@ window).
 **The cuts.** The victim's own sections, in a window of 30 heights over the plane the line faces there (not
 over the next copper layer, which may be empty) or of ``window_mm``. The height is the coupled geometry's
 (:func:`~coppernicus.engine.si.coupled.line_heights`); where the line faces no plane, the nets beside it have
-no reliable error and ``AggressorRanking.unsure`` says why. Each distinct cut solved once on the 8h and the
+no reliable error and ``AggressorRanking.unsure`` says why. Not over the clearance hole of one via
+(:class:`~coppernicus.engine.si.sections.ViaRim`): the cuts there have the hole, so the estimate holds the
+noise, as long as the via's own copper is in them (:func:`_via_counted`).
+Each distinct cut solved once on the 8h and the
 4h mesh (the super quick level's) through the extraction's cache, as entries of their own kind. The
 extraction's batch (``extract_cuts``) does not fit: it keeps only the finer level's matrices, and the error
 needs both. The values are the 4h ones; the error is their change from 8h x ``extract.QUICK_FACTOR``. A
@@ -113,8 +116,9 @@ current ran along the line. It need not: the error of Kf there holds the case wi
 
 **What a coupled section does not hold** (:func:`outside_sections`). The solve of a group couples track beside
 track, on the victim's sections. The estimate over the rest of the length is given per net, by the same
-formulas: where the net has a pad, a via, a zone, a steep track or a second track beside the victim, and over
-the victim's own pads, vias and branches. The two parts are summed peak on peak, as NEXT is a sliding maximum:
+formulas: where the net has a pad, a via, a zone, a steep track or a second track beside the victim, over the
+victim's own pads, vias and branches, and over a via's clearance hole in the plane.
+The two parts are summed peak on peak, as NEXT is a sliding maximum:
 that of the whole is at most the sum of the parts'. For the noise through a line in between, a way counts when
 at least one of its two couplings is outside. The second order holds the product with the simulated part."""
 
@@ -157,6 +161,7 @@ from coppernicus.engine.si.sections import (
     Cut,
     PathCutter,
     SectionsError,
+    ViaRim,
     _ArcShape,
     _cut_copper,
     _evaluate,
@@ -647,6 +652,15 @@ def _past_the_end_mm(cutter: PathCutter, items: FrozenSet[str], at_start: bool) 
     way = np.array([n[1], -n[0]]) * (-1.0 if at_start else 1.0)
     return max([0.0, *(float((np.array([x, y]) - p) @ way) for c in cutter._copper_at(None).own
                        if c.item in items for x in c.bbox[::2] for y in c.bbox[1::2])])
+
+
+def _via_counted(rim: ViaRim, leg: int, own: Set[str], cutter: PathCutter, spans: Mapping[str, Sequence]
+                 ) -> bool:
+    """Whether nothing of the via in the hole ``rim`` is missing from the estimate: it is the victim's, or of
+    a reference net (at 0 V), or its copper is in the victim's cuts there (``spans``)."""
+    return rim.net in own or rim.net in cutter._refs or any(
+        s.start_mm < rim.end_mm and s.end_mm > rim.start_mm
+        for x in spans.get(rim.net, ()) if x.leg == leg and not x.barrel for s in x.stretches)
 
 
 def _windows(cutter: PathCutter, heights: Sequence[LineHeight]) -> List[Tuple[float, float, Optional[float]]]:
@@ -1390,8 +1404,8 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
                 more = place.more * (max(1.0, (line_z[i] or 0.0) / got.z_ohm) if place.region else 1.0)
                 unseen_s[i] += got.unseen * more * 1e-3 * (p.end_mm - p.start_mm)
                 linked[i].append(_Linked(p.start_mm, p.end_mm, got.links, more))
-                if got.no_reference or any(not x.found and x.start_mm < p.end_mm and x.end_mm > p.start_mm
-                                           for x in heights[i]):
+                if got.no_reference or any(not (x.found or x.bare_rim) and x.start_mm < p.end_mm
+                                           and x.end_mm > p.start_mm for x in heights[i]):
                     unreliable |= set(got.nets)
             single = [_single_tracks(legs[i], place.window_mm, 0.5 * (p.start_mm + p.end_mm))
                       for p, _ in solved]
@@ -1470,7 +1484,17 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
     if unreliable - own:
         warnings.append("the victim faces no plane, or has no reference copper, on part of its length: the "
                         "estimates of the nets there have no reliable error")
-    blind_mm = math.fsum(x.end_mm - x.start_mm for mine in heights for x in mine if not x.found)
+    rims = [(x, _via_counted(x.rim, i, own, legs[i], spans)) for i, mine in enumerate(heights) for x in mine
+            if x.bare_rim]
+    blind = [x for mine in heights for x in mine if not (x.found or x.bare_rim)]
+    blind += [x for x, counted in rims if not counted]
+    blind_mm = math.fsum(x.end_mm - x.start_mm for x in blind)
+    if any(counted for _, counted in rims):
+        mine = [x for x, counted in rims if counted]
+        assumptions.append(f"{math.fsum(x.end_mm - x.start_mm for x in mine):.3g} mm of the victim, in "
+                           f"{len(mine)} place(s), lie over the clearance hole of a via (of "
+                           f"{', '.join(sorted({x.rim.net for x in mine}))}) in the plane it faces "
+                           "elsewhere: its cuts there have no plane next to it, no coupled section holds it")
     unsure = f"{NO_FACING_PLANE} ({blind_mm:.3g} mm of the victim)" if blind_mm > 0 else ""
     if None in line_z:                          # then no barrel of the victim is compared with another's
         unsure = "; ".join(x for x in (unsure, "no section of the victim's line away from its pads could be "

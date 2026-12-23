@@ -2470,16 +2470,11 @@ def _far_plane_issue(cutter: PathCutter, segments: Sequence["LineSegment"], sett
                      ) -> List[ExtractIssue]:
     """The :data:`FAR_PLANE_WINDOW` issue of a path's final ``segments``, if any: the length where the plane
     is too far for how far the level looked (the window; twice it where the coupling beyond was probed), and
-    where there is none. The rim of the planes' clearance hole around a via of the line is left out: a stretch
-    that touches the via's region and is no longer than it."""
+    where there is none. A stretch over the clearance hole of one via is left out
+    (:class:`~coppernicus.engine.si.sections.ViaRim`)."""
     far = none = height = 0.0
     looked, kinds = math.inf, set()
-    vias = [v for v in cutter.default.regions if "via" in v.kinds]
-
-    def rim(h) -> bool:
-        return any(min(abs(h.start_mm - v.end_mm), abs(h.end_mm - v.start_mm)) <= GRID_MM
-                   and h.end_mm - h.start_mm <= v.end_mm - v.start_mm for v in vias)
-    heights = [h for h in line_heights(cutter, (cutter.net,)) if not rim(h)]
+    heights = [h for h in line_heights(cutter, (cutter.net,)) if not h.bare_rim]
     level = ("super quick" if settings.super_quick else "target" if settings.target_pct is not None
              else "quick" if settings.quick else "full")
     for g in segments:
