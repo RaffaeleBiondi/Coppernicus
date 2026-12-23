@@ -2539,7 +2539,7 @@ def _far_plane_issue(cutter: PathCutter, segments: Sequence["LineSegment"], sett
                      ) -> List[ExtractIssue]:
     """The :data:`FAR_PLANE_WINDOW` issue of a path's final ``segments``, if any: the length where the plane
     is too far for how far the level looked (the window; twice it where the coupling beyond was probed), and
-    where there is none. A stretch over the clearance hole of one via is left out
+    where there is none. A stretch over a via's clearance hole is left out
     (:class:`~coppernicus.engine.si.sections.ViaRim`)."""
     far = none = height = 0.0
     looked, kinds = math.inf, set()
