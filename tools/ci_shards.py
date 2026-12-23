@@ -28,7 +28,12 @@ share of its tests in the line. A file's time on a leg is its mean over the runs
 Three files have an estimate, from their time on the development Mac times 2.4 to 3.1 (the runners take 2.2
 to 2.8 times as long on the SI files): ``tests/test_si_target.py`` and ``tests/test_app_si_numbers.py``, made
 cheaper after those runs, and ``tests/test_si_skin_situations.py``, new. With these weights 6 shards come to
-about 28 minutes each, over the 25-minute estimate the workflow test allows: :data:`SHARD_COUNT` is 7.
+about 28 minutes each, over the 25-minute estimate the workflow test allows, so there were 7.
+
+The test files new in 0.7.0 (coupled lines, crosstalk, pairs), ``tests/test_examples.py``, which now solves
+the crosstalk example, and ``tests/test_si_ngspice_oracle.py``, which grew, have an estimate too: their CPU
+time on the development Mac (2026-12-23) times 2.8. No CI run has measured them yet. They bring 7 shards over
+the 25 minutes: :data:`SHARD_COUNT` is 8.
 
 A file not in the table (a new one) weighs :data:`DEFAULT_S` and is assigned like any other: never left
 out (``tests/test_workflows.py`` checks that every file is in exactly one shard). Assignment: the
@@ -45,7 +50,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
-SHARD_COUNT = 7
+SHARD_COUNT = 8
 ENV = "COPPERNICUS_TEST_SHARD"
 
 #: The least weight of a file (seconds): its collection and imports.
@@ -114,6 +119,7 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_cli.py": (13.0, "w"),
     "tests/test_cli_ac.py": (27.9, "w"),
     "tests/test_cli_noise.py": (36.8, "w"),
+    "tests/test_cli_si_coupled.py": (6, "w"),
     "tests/test_cli_thermal.py": (21.2, "w"),
     "tests/test_cli_tolerance.py": (24.1, "w"),
     "tests/test_cli_tree.py": (4.9, "u"),
@@ -122,6 +128,7 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_copper_step.py": (15.2, "m"),
     "tests/test_copper_thickness.py": (1.0, "m"),
     "tests/test_crate_licences.py": (6.8, "w"),
+    "tests/test_crosstalk_results.py": (4, "w"),
     "tests/test_dc_direct.py": (16.9, "w"),
     "tests/test_degenerate_triangles.py": (1.0, "m"),
     "tests/test_density_default.py": (5.6, "m"),
@@ -131,7 +138,7 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_docs_screenshots_focus.py": (3.6, "w"),
     "tests/test_engine.py": (12.8, "w"),
     "tests/test_estimated_draws.py": (1.9, "w"),
-    "tests/test_examples.py": (1.0, "u"),
+    "tests/test_examples.py": (102, "w"),
     "tests/test_fast_trim.py": (1.3, "m"),
     "tests/test_field_proposals.py": (4.2, "w"),
     "tests/test_fields.py": (2.2, "m"),
@@ -157,6 +164,7 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_noise.py": (107.2, "w"),
     "tests/test_noise_integration.py": (74.7, "w"),
     "tests/test_noise_panel.py": (59.5, "w"),
+    "tests/test_pair_results.py": (4, "w"),
     "tests/test_part_bodies.py": (1.2, "w"),
     "tests/test_part_dissipation.py": (48.6, "w"),
     "tests/test_picking.py": (1.1, "m"),
@@ -165,26 +173,40 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_problems.py": (17.1, "u"),
     "tests/test_project.py": (1.0, "w"),
     "tests/test_project_editing.py": (2.1, "w"),
+    "tests/test_project_si_coupled.py": (3, "w"),
     "tests/test_rail_panel_input.py": (17.1, "w"),
     "tests/test_regulator_heat.py": (5.0, "w"),
     "tests/test_release_workflow.py": (1.0, "w"),
     "tests/test_report.py": (87.9, "w"),
     "tests/test_report_hover.py": (2.0, "m"),
+    "tests/test_report_si_coupled.py": (3, "w"),
     "tests/test_report_theme.py": (39.6, "u"),
     "tests/test_revisions.py": (16.1, "w"),
     "tests/test_service.py": (14.4, "w"),
     "tests/test_settings_isolation.py": (2.3, "w"),
     "tests/test_si_bench.py": (16.2, "w"),
     "tests/test_si_build.py": (155.2, "w"),
+    "tests/test_si_build_group.py": (30, "w"),
     "tests/test_si_channel.py": (1.0, "w"),
     "tests/test_si_cli.py": (865.3, "w"),
+    "tests/test_si_coupled.py": (31, "w"),
+    "tests/test_si_coupling_error.py": (66, "w"),
+    "tests/test_si_crosstalk.py": (46, "w"),
+    "tests/test_si_crosstalk_campaign.py": (13, "w"),
+    "tests/test_si_crosstalk_pair.py": (163, "w"),
+    "tests/test_si_crosstalk_real.py": (142, "w"),
+    "tests/test_si_crosstalk_service.py": (15, "w"),
     "tests/test_si_discontinuities.py": (14.2, "m"),
+    "tests/test_si_drive_ends.py": (54, "w"),
+    "tests/test_si_estimate.py": (203, "w"),
     "tests/test_si_export.py": (141.4, "u"),
     "tests/test_si_extract.py": (425.5, "w"),
     "tests/test_si_extract_cancel.py": (4.3, "w"),
     "tests/test_si_extract_progress.py": (31.2, "m"),
+    "tests/test_si_group.py": (47, "w"),
     "tests/test_si_ibis_assembly.py": (25.2, "w"),
     "tests/test_si_ibis_driver.py": (85.2, "w"),
+    "tests/test_si_ibis_ecl.py": (126, "w"),
     "tests/test_si_ibis_inspect.py": (10.6, "w"),
     "tests/test_si_ibis_library.py": (10.0, "w"),
     "tests/test_si_ibis_parser.py": (3.2, "m"),
@@ -193,11 +215,14 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_si_loss.py": (32.2, "w"),
     "tests/test_si_love_disk.py": (1.2, "m"),
     "tests/test_si_measure.py": (16.2, "u"),
+    "tests/test_si_measure_coupled.py": (1, "w"),
     "tests/test_si_memory_budget.py": (19.4, "w"),
     "tests/test_si_mesher_panic.py": (230.9, "w"),
     "tests/test_si_mtl.py": (5.9, "w"),
     "tests/test_si_newton.py": (44.8, "m"),
-    "tests/test_si_ngspice_oracle.py": (11.1, "u"),
+    "tests/test_si_ngspice_oracle.py": (126, "u"),
+    "tests/test_si_pair_engine.py": (279, "w"),
+    "tests/test_si_pair_service.py": (39, "w"),
     "tests/test_si_plots.py": (69.8, "w"),
     "tests/test_si_project.py": (2.9, "w"),
     "tests/test_si_refs.py": (24.7, "m"),
@@ -221,6 +246,7 @@ SECONDS: Dict[str, Tuple[float, str]] = {
     "tests/test_si_validation_table.py": (2.3, "u"),
     "tests/test_si_variants.py": (298.6, "w"),
     "tests/test_si_verdicts.py": (5.1, "u"),
+    "tests/test_si_via_holes.py": (363, "w"),
     "tests/test_si_xsection_accuracy.py": (89.2, "u"),
     "tests/test_si_xsection_core.py": (32.0, "w"),
     "tests/test_solve_tree.py": (4.2, "m"),
