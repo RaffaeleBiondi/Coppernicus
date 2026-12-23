@@ -21,6 +21,7 @@ from coppernicus.project import Project, SiAggressor, SiCrosstalk, SiCrosstalkLi
 from coppernicus.service import ServiceError
 from coppernicus.service import si as S
 from coppernicus.service import si_crosstalk as XT
+from coppernicus.service import si_group as G
 from coppernicus.si_verdicts import user_thresholds
 from coppernicus.signal_integrity import SUPER_QUICK_DISCLAIMER
 
@@ -229,6 +230,100 @@ def test_every_member_runs_at_the_same_corners():
     p = NS(si=NS(channel=by_name.get))
     assert XT.group_corners(p, ["s"]) == ["nominal"]
     assert XT.group_corners(p, ["s", "i"]) == ["typ", "max"]
+    by_name["j"] = NS(driver=NS(model="m", corners=("min", "max")), receivers=[])
+    assert XT.group_corners(p, ["i", "s", "j"]) == XT.group_corners(p, ["j", "i"]) == ["max"]
+    by_name["k"] = NS(driver=NS(model="m", corners=("min",)), receivers=[])
+    assert XT.group_corners(p, ["i", "k"]) == []
+
+
+def test_a_corner_not_run_or_not_estimated_is_a_doubt():
+    def ibis(*corners):
+        return NS(driver=NS(model="m", corners=corners), receivers=[])
+    by_name = {"all": ibis("typ", "min", "max"), "all2": ibis("typ", "min", "max"), "min": ibis("min"),
+               "typ": ibis("typ"), "s": NS(driver=NS(model="", corners=()), receivers=[])}
+    p = NS(si=NS(channel=by_name.get))
+    assert XT._corner_doubts(p, ["all", "all2", "s"], ["s"]) == []
+    (one,) = XT._corner_doubts(p, ["all", "min"], [])
+    assert one.startswith("min has only the corner min, another member also typ, max: ")
+    (est,) = XT._corner_doubts(p, ["all", "all2"], ["min"])
+    assert est.startswith("min is estimated only at the corner min, while the group also ran at typ, max")
+    assert XT._corner_doubts(p, ["typ", "s"], ["all"]) == []       # estimated at its strongest corner
+
+
+def test_a_channel_is_never_read_at_a_corner_it_was_not_prepared_at():
+    r = NS(plan=NS(name="A"), views={"min": "at min"})
+    assert G.view(r, "min") == "at min"
+    with pytest.raises(ValueError, match="A was not prepared at the max corner"):
+        G.view(r, "max")
+    simple = NS(plan=NS(name="B"), views={})
+    assert G.view(simple, "max") is simple
+
+
+def _twin(net="AGG1", name="TWIN", swing_v=5.0, **over):
+    """A second channel on ``net``, driven from its other end."""
+    k = NETS.index(net)
+    ch = _channel(k, net, name=name, nets=[net], **over)
+    ch["driver"].update(pin=f"U2.{k + 1}", simple=dict(ch["driver"]["simple"], v_high_v=swing_v))
+    ch["receivers"][0]["pin"] = f"U1.{k + 1}"
+    return ch
+
+
+def _both_orders(extra):
+    own = [_channel(k, n) for k, n in enumerate(NETS)]
+    return [[*own, extra], [extra, *own]]
+
+
+@pytest.mark.parametrize("last", [0, 1])
+@pytest.mark.parametrize("swing_v, kept", [(5.0, "TWIN"), (1.0, "AGG1")])
+def test_a_net_of_two_channels_cannot_pass(project, engine, tmp_path, last, swing_v, kept):
+    engine.peak_v = 0.01
+    g = _solve(project(channels=_both_orders(_twin(swing_v=swing_v))[last]), tmp_path)["groups"][0]
+    assert {a["net"]: a["channel"] for a in g["aggressors"]}["AGG1"] == kept
+    assert g["verdict"] == "not_judged"
+    assert any("AGG1 and TWIN" in d and "aggressors" in d for d in g["doubts"])
+
+
+@pytest.mark.parametrize("last", [0, 1])
+def test_an_unconfirmed_second_channel_holds_a_pass_back_too(project, engine, tmp_path, last):
+    engine.peak_v = 0.01
+    twin = _twin()
+    twin["driver"]["confirmed"] = False
+    g = _solve(project(channels=_both_orders(twin)[last]), tmp_path)["groups"][0]
+    assert {a["net"]: a["channel"] for a in g["aggressors"]}["AGG1"] == "AGG1"
+    assert g["verdict"] == "not_judged" and any("AGG1 and TWIN" in d for d in g["doubts"])
+
+
+@pytest.mark.parametrize("last", [0, 1])
+def test_a_quiet_net_of_two_channels_is_no_doubt(project, engine, tmp_path, last):
+    engine.peak_v, engine.states = 0.01, {"AGG1": "quiet"}
+    g = _solve(project(_config(quiet_nets=["AGG1"]), channels=_both_orders(_twin())[last]),
+               tmp_path)["groups"][0]
+    assert g["doubts"] == [] and g["verdict"] == "pass"
+
+
+@pytest.mark.parametrize("last", [0, 1])
+def test_the_victim_named_is_the_choice_between_its_nets_channels(project, engine, tmp_path, last):
+    engine.peak_v = 0.01
+    g = _solve(project(channels=_both_orders(_twin("VIC"))[last]), tmp_path)["groups"][0]
+    assert g["doubts"] == [] and g["verdict"] == "pass"
+    assert any("VIC" in a and "TWIN" in a and "left out" in a for a in g["assumptions"])
+
+
+@pytest.mark.parametrize("last", [0, 1])
+def test_a_listed_pairs_lines_are_the_choice_between_channels(project, engine, tmp_path, last):
+    engine.peak_v = 0.01
+    p = project(_config(aggressors=[SiAggressor("PAIR", "rise")]), channels=_both_orders(_twin())[last])
+    p.si.pairs = [SiPair("PAIR", "AGG1", "AGG2", confirmed=True)]
+    g = _solve(p, tmp_path)["groups"][0]
+    assert not any("TWIN" in d for d in g["doubts"])
+    assert any("AGG1" in a and "TWIN" in a and "left out" in a for a in g["assumptions"])
+
+
+def test_two_listed_channels_of_one_net_are_refused(project, engine, tmp_path):
+    p = project(_config(aggressors=[SiAggressor("AGG1", "rise"), SiAggressor("TWIN", "rise")]),
+                channels=_both_orders(_twin())[0])
+    with pytest.raises(ServiceError, match="AGG1 and TWIN both hold net AGG1"):
+        _solve(p, tmp_path)
 
 
 def test_a_listed_aggressor_moves_as_the_project_says(project, engine, tmp_path):

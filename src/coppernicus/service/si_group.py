@@ -195,8 +195,8 @@ def build(ctx: Context, coupled: Coupled, members: Sequence[Member], corner: str
 
 
 def view(r: S.PreparedChannel, corner: str) -> S.PreparedChannel:
-    """The channel at ``corner`` (one of simple ends has a single corner: itself)."""
-    return r.views.get(corner, r)
+    """The channel at ``corner`` (``service.si.at_corner``)."""
+    return S.at_corner(r, corner)
 
 
 def error_pct(members: Sequence[Member]) -> float:

@@ -11,7 +11,10 @@ Per group:
    A line between the victim and an aggressor joins the circuit too (:func:`_add_between`), at most
    :data:`MAX_MEMBERS` lines in all; an aggressor still behind a line that is not in it counts with its whole
    estimate as an error.
-3. The runs (:func:`run_list`): every IBIS corner, the same one for all members, x the victim held low and
+   A net that several channels hold counts with the strongest of them and cannot pass, unless the list names
+   one (:func:`_one_per_net`).
+3. The runs (:func:`run_list`): every IBIS corner the members have in common (none: refused; one that a member
+   lacks: no pass), the same one for all members, x the victim held low and
    high x the chosen aggressors all rising and all falling, starting together; or exactly the directions and
    delays the project lists. For a pair as the victim, every combination of directions instead: aggressors
    that move apart can add on the difference.
@@ -42,7 +45,7 @@ import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import coppernicus
 from coppernicus import crosstalk_results as X
@@ -178,14 +181,19 @@ class GroupPlan:
     """A group ready to be ranked. ``usable``: the channels that may be simulated as aggressors, by name;
     ``fixed``: the project's list, None for ``auto``; ``why_not``: net -> why its channel cannot be used;
     ``no_circuit``: net -> why the channel that drives it cannot be simulated at all: next to the victim, it
-    holds a pass back. ``pair``: the victim when it is a pair (``victim`` is then its P); ``pairs``: the
-    listed aggressors that are pairs."""
+    holds a pass back. ``rivals``: a usable channel -> the others that hold one of its nets; ``contested``:
+    net -> the channels that hold it when the project does not say which one drives it (it holds a pass back);
+    ``assumptions``: the choices the project made between them. ``pair``: the victim when it is a pair
+    (``victim`` is then its P); ``pairs``: the listed aggressors that are pairs."""
     config: Any                                # project.SiCrosstalk
     victim: S.ChannelPlan
     usable: Dict[str, S.ChannelPlan]
     fixed: Optional[Tuple[Move, ...]] = None
     why_not: Dict[str, str] = field(default_factory=dict)
     no_circuit: Dict[str, str] = field(default_factory=dict)
+    rivals: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    contested: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     largest_swing_v: Optional[float] = None    # of every net that may switch, set by the ranking
     pair: Optional[PairPlan] = None
@@ -279,6 +287,7 @@ class _Group:
     waves: List[SiCornerWaves] = field(default_factory=list)
     first: Optional[RunResult] = None          # the run solved first: its step is the others'
     still: List[Dict[str, Any]] = field(default_factory=list)      # runs again, with a pair held still
+    doubts: List[str] = field(default_factory=list)                # the corners not run
     warnings: List[str] = field(default_factory=list)
 
 
@@ -374,6 +383,17 @@ def _rank(ctx: Context, plan: GroupPlan) -> List[AggressorRanking]:
             del plan.usable[name]
             plan.why_not.update(dict.fromkeys(p.nets, b.text))
             plan.warnings.append(f"channel {name} cannot be an aggressor: {b.text}")
+    for name in set(drives) - listed:                  # of several channels of a net, the strongest of each
+        found = [drives[name]]
+        for rival in plan.rivals.get(name, ()):
+            try:
+                found.append(drive(rival))
+            except S.ChannelBlocked:                   # no drive to read: the net is in doubt already
+                pass
+        if len(found) > 1:
+            drives[name] = Drive(max(d.swing_v for d in found), min(d.rise_s for d in found), "the largest "
+                                 f"swing and the shortest edge of: {'; '.join(d.source for d in found)}",
+                                 False)
     bare = [line.name for line in plan.lines if not _rank_legs(line)]
     if bare:
         raise S.ChannelBlocked(E.SI_CHANNEL_BLOCKED, f"channel {bare[0]} has no track to rank along")
@@ -805,12 +825,15 @@ def plan_group(board, project: Project, config: Any, plans: Mapping[str, S.Chann
     out = GroupPlan(config, lines[0], {}, fixed, pair=pair, pairs=pairs)
     out.warnings += [w for x in ([pair] if pair else []) + pairs for w in x.warnings]
     named = {m.channel for m in fixed or ()}
-    taken: Dict[str, str] = {}
+    ready: Dict[str, S.ChannelPlan] = {}
+    holders: Dict[str, List[str]] = {}                 # net -> every channel but the victim's that holds it
     for ch in project.si.channels:
         if ch.name in {line.name for line in lines}:
             continue
         plan = of_pair.get(ch.name) or plans.get(ch.name)
         nets = plan.nets if plan is not None else list(ch.nets)
+        for n in nets:
+            holders.setdefault(n, []).append(ch.name)
         why = None if ch.name in of_pair else _unusable(project, ch.name, blocked)
         if why is not None:
             for n in nets:
@@ -823,15 +846,14 @@ def plan_group(board, project: Project, config: Any, plans: Mapping[str, S.Chann
                 out.no_circuit.setdefault(n, text)
             out.warnings.append(f"{text}, not an aggressor")
         elif own & set(nets):
-            out.warnings.append(f"channel {ch.name} shares net {sorted(own & set(nets))[0]} with the victim: "
-                                "not an aggressor")
-        elif any(n in taken for n in nets):
-            n = next(n for n in nets if n in taken)
-            out.warnings.append(f"channels {taken[n]} and {ch.name} both hold net {n}: only {taken[n]} is "
-                                "used")
+            text = f"channel {ch.name} shares net {sorted(own & set(nets))[0]} with the victim"
+            out.warnings.append(f"{text}: not an aggressor")
+            for n in set(nets) - own:
+                out.why_not.setdefault(n, text)
+                out.no_circuit.setdefault(n, text)
         else:
-            out.usable[ch.name] = plan
-            taken.update(dict.fromkeys(nets, ch.name))
+            ready[ch.name] = plan
+    _one_per_net(board, project, out, ready, holders, own, named)
     if fixed is None:
         own_pairs = [x for x in project.si.pairs if {x.p, x.n} <= set(out.usable)]
         out.apart = [x for x in own_pairs if x.confirmed]
@@ -845,24 +867,104 @@ def plan_group(board, project: Project, config: Any, plans: Mapping[str, S.Chann
         out.warnings.append(f"max_aggressors {config.max_aggressors}: at most {_most(out)} are "
                             "simulated together; the others are left out")
     if fixed is not None:
-        lost = [m.channel for m in fixed if m.channel not in out.usable]
-        if lost:
-            raise GroupBlocked(E.SI_CHANNEL_INVALID, f"aggressor {lost[0]}: another channel holds one of its "
-                               "nets", "keep one channel per net")
+        if not find_only:
+            _refuse_no_corner(config.name, project, [*(x.name for x in lines), *(m.channel for m in fixed)])
     if config.other_nets is not None and not config.other_nets.confirmed:
         out.warnings.append("other_nets is not confirmed, so it is not used: the drive of the nets without a "
                             "channel is assumed")
     return out
 
 
-def group_corners(project: Project, names: Sequence[str]) -> List[str]:
-    """The corners a group runs at: every corner a member with an IBIS end runs at, in IBIS order; a group of
-    simple models runs one, nominal."""
-    asked = set()
-    for ch in (project.si.channel(n) for n in names):
+def _one_per_net(board, project: Project, out: GroupPlan, ready: Mapping[str, S.ChannelPlan],
+                 holders: Mapping[str, Sequence[str]], own: Collection[str], named: Collection[str]) -> None:
+    """``out.usable``: of the ``ready`` channels, one per net. The listed one (``named``) is the user's
+    choice; else the strongest, whatever their order in the project, and the net is ``contested``: also when
+    the other channel is not usable (not confirmed, no model), as it may be what drives the net."""
+    def strength(name: str) -> Tuple[Any, ...]:
+        if name in named:
+            return (0,)
+        if all(len(holders[n]) < 2 for n in ready[name].nets):
+            return 1, name                             # alone: its drive is not needed here
+        try:
+            swing_v, rise_s, _ = S.channel_drive(board, project, project.si.channel(name))
+        except S.ChannelBlocked:
+            return 3, name
+        return 2, -swing_v, rise_s, name
+    taken: Dict[str, str] = {}
+    for name in sorted(ready, key=strength):
+        nets = ready[name].nets
+        rival = next((n for n in nets if n in taken), None)
+        if rival is None:
+            taken.update(dict.fromkeys(nets, name))
+            continue
+        first = taken[rival]
+        if name in named:
+            raise GroupBlocked(E.SI_CHANNEL_INVALID,
+                               f"aggressors {first} and {name} both hold net {rival}",
+                               "list one channel per net")
+        for n in nets:
+            if n not in taken:
+                out.why_not.setdefault(n, f"channel {name}: channel {first} holds net {rival} too")
+                out.no_circuit.setdefault(n, f"net {n}: its channel {name} is not used, as channel {first} "
+                                          f"holds net {rival} too")
+    out.usable.update((name, plan) for name, plan in ready.items() if name in taken.values())
+    for name, plan in out.usable.items():
+        others = tuple(sorted({h for n in plan.nets for h in holders[n]} - {name}))
+        if others:
+            out.rivals[name] = others
+    for net, names in holders.items():
+        others = sorted(set(names) - set(named))
+        if net in own:
+            out.assumptions.append(f"net {net} of the victim is also held by {' and '.join(sorted(names))}, "
+                                   "left out: the group names the victim's channel")
+        elif len(names) > 1 and len(others) == len(names) - 1:
+            out.assumptions.append(f"net {net} is also held by {' and '.join(others)}, left out: the group's "
+                                   f"aggressors name {next(n for n in names if n in named)}")
+        elif len(names) > 1:
+            out.contested[net] = tuple(sorted(names))
+            out.warnings.append(f"channels {' and '.join(sorted(names))} hold net {net}: "
+                                + (f"{taken[net]} is used, with the largest swing and the shortest edge of "
+                                   "them in the estimate" if net in taken else "none of them can be used"))
+
+
+def _corners_of(project: Project, names: Iterable[str]) -> Dict[str, List[str]]:
+    """The corners each channel with an IBIS end runs at, in IBIS order; one of simple models has none."""
+    out = {}
+    for n in names:
+        ch = project.si.channel(n)
         if S.uses_ibis(ch):
-            asked |= set(ch.driver.corners) if ch.driver.model else set(S.IBIS_CORNERS)
-    return [c for c in S.IBIS_CORNERS if c in asked] or [S.NOMINAL]
+            asked = ch.driver.corners if ch.driver.model else S.IBIS_CORNERS
+            out[n] = [c for c in S.IBIS_CORNERS if c in asked]
+    return out
+
+
+def group_corners(project: Project, names: Sequence[str]) -> List[str]:
+    """The corners a group runs at: those every member with an IBIS end has, in IBIS order ([]: none in
+    common); a group of simple models runs one, nominal."""
+    each = _corners_of(project, names)
+    return [c for c in S.IBIS_CORNERS if all(c in cs for cs in each.values())] if each else [S.NOMINAL]
+
+
+def _refuse_no_corner(group: str, project: Project, names: Sequence[str]) -> None:
+    if not group_corners(project, names):
+        each = _corners_of(project, names)
+        raise GroupBlocked(E.SI_CHANNEL_INVALID, f"the members of group {group} have no common corner: "
+                           + "; ".join(f"{n} {', '.join(cs)}" for n, cs in each.items()),
+                           "give their drivers the same corners (driver: corners:)")
+
+
+def _corner_doubts(project: Project, members: Sequence[str], estimated: Sequence[str]) -> List[str]:
+    """What keeps a pass back when a member lacks a corner another one has: that corner is not run. So does a
+    neighbour only ``estimated`` without a corner that is run: its drive there may be stronger."""
+    each, run = _corners_of(project, members), group_corners(project, members)
+    every = [c for c in S.IBIS_CORNERS if any(c in cs for cs in each.values())]
+    out = [f"{n} has only the corner {', '.join(cs)}, another member also {', '.join(lacks)}: the group ran "
+           f"only at {', '.join(run)} (give their drivers the same corners)"
+           for n, cs in each.items() if (lacks := [c for c in every if c not in cs])]
+    return out + [f"{n} is estimated only at the corner {', '.join(cs)}, while the group also ran at "
+                  f"{', '.join(lacks)} (give their drivers the same corners)"
+                  for n, cs in _corners_of(project, [n for n in estimated if n not in members]).items()
+                  if (lacks := [c for c in run if c in S.IBIS_CORNERS and c not in cs])]
 
 
 def run_list(corners: Sequence[str], states: Sequence[str], chosen: Sequence[str],
@@ -983,7 +1085,12 @@ def _prepared(ctx: Context, g: _Group, said: S.Said, corner: Optional[str] = Non
     """``one``: only the runs at ``corner`` (None: typ, or nominal without an IBIS end)."""
     if g.chosen:
         _add_between(ctx, g)
-    corners = group_corners(ctx.project, [*(x.name for x in g.plan.lines), *g.chosen, *g.held])
+    members = [*(x.name for x in g.plan.lines), *g.chosen, *g.held]
+    if g.chosen:
+        _refuse_no_corner(g.plan.name, ctx.project, members)
+        estimated = [i.channel for i in g.ranking.items if i.channel is not None and i.state != X.QUIET]
+        g.doubts = _corner_doubts(ctx.project, members, estimated)
+    corners = group_corners(ctx.project, members)
     if one:
         corner = corner or ("typ" if "typ" in corners else corners[0])
         if corner not in corners:
@@ -1268,9 +1375,10 @@ def export_group_spice(project, group: str, path=None, *, corner: Optional[str] 
     stop_s = g.prepared.engine.stop_s
     notes = [f"group {group}, {spec.label}, of {file.name}: the run with the largest noise at a receiver, "
              f"written at its accepted step {run['step_s']:.6g} s to the window's end {stop_s:.6g} s",
-             *ASSUMPTIONS, *ctx.stackup.assumptions, *g.ranking.assumptions, *g.prepared.assumptions]
+             *ASSUMPTIONS, *ctx.stackup.assumptions, *g.plan.assumptions,
+             *g.ranking.assumptions, *g.prepared.assumptions]
     warnings = [*load_warn, *(f"stackup: {w}" for w in ctx.stackup.warnings), *S.pi_copper_warning(proj),
-                *g.plan.warnings, *g.prepared.doubts, *g.prepared.warnings, *g.warnings]
+                *g.plan.warnings, *_group_doubts(g), *g.prepared.warnings, *g.warnings]
     try:
         net = export_spice(built.circuit, step_s=run["step_s"], stop_s=stop_s,
                            title=f"crosstalk group {group}, {spec.label} ({file.name})",
@@ -1341,7 +1449,10 @@ def _group_doubts(g: _Group) -> List[str]:
     """What the simulation may miss: any of it holds a pass back."""
     if g.prepared is None:
         return []
-    out = list(g.prepared.doubts)
+    out = [*g.prepared.doubts, *g.doubts]
+    out += [f"net {i.net} is held by the channels {' and '.join(g.plan.contested[i.net])}: which of them "
+            "drives it is not known (name one in the group's aggressors)" for i in g.ranking.items
+            if i.net in g.plan.contested and (i.state != X.QUIET or i.channel in g.held)]
     if g.ranking.unsure:
         out.append(f"the ranking of the neighbours: {g.ranking.unsure}")
     bare = [leg for line in g.plan.lines for leg in line.legs if leg.path.track_length_mm <= S.EPS_MM]
@@ -1412,7 +1523,7 @@ def _judged(g: _Group, super_quick: bool, find_only: bool) -> Dict[str, Any]:
     aggressors = [_aggressor_doc(g, i) for i in ranking.items]
     doubts = _group_doubts(g)
     thresholds = {} if g.prepared is None else g.prepared.thresholds
-    assumptions = list(ranking.assumptions)
+    assumptions = [*plan.assumptions, *ranking.assumptions]
     if g.specs:
         corners = list(dict.fromkeys(s.corner for s in g.specs))
         states = " and ".join(dict.fromkeys(s.victim_state for s in g.specs))

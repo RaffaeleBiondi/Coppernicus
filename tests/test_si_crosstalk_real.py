@@ -16,7 +16,7 @@ from test_si_group import EDGE_10_90_S, LENGTH_MM, R_OUT, SWING_V, channel, conf
 from coppernicus import crosstalk_results as X
 from coppernicus.engine import synthetic as SY
 from coppernicus.engine.si import coupled
-from coppernicus.project import Project
+from coppernicus.project import Project, SiAggressor
 from coppernicus.service import ServiceError
 from coppernicus.service import si as S
 from coppernicus.service import si_crosstalk as XT
@@ -174,24 +174,33 @@ def test_a_neighbour_with_a_series_capacitor_stays_in_the_list_and_blocks_a_pass
     assert g["verdict"] == "not_judged" and [d for d in g["doubts"] if "series capacitor C1" in d]
 
 
-def test_ibis_members_run_every_corner_together(tmp_path, monkeypatch):
-    """Synthetic 3.3 V buffers without a stimulus on two lines, each corner with its own swing and Vinl; the
-    corner with the shortest edge is solved first, the runs are listed in the corners' order."""
+def ibis_project(tmp_path, monkeypatch, *corners, **group):
+    """VIC and AGG with synthetic 3.3 V buffers without a stimulus, their drivers at ``corners``."""
     from coppernicus.service import ibis as LIB
     monkeypatch.setenv("COPPERNICUS_IBIS_LIBRARY", str(tmp_path / "ibis"))
     LIB.import_ibis(str(EXAMPLES / "synthetic_io33.ibs"))
     (tmp_path / "board").mkdir()
-    path = project(tmp_path / "board", parallel("VIC", "AGG"), ("VIC", "AGG"))
+    path = project(tmp_path / "board", parallel("VIC", "AGG"), ("VIC", "AGG"), **group)
     p, example = Project.load(path), Project.load(EXAMPLES / "si-ibis.coppernicus.yml").si
     p.si.models = [dataclasses.replace(m, package_model="", package_pkg=None) for m in example.models]
     ends = example.channels[0]
-    for ch in p.si.channels:
-        ch.driver = dataclasses.replace(ends.driver, pin=ch.driver.pin)
+    for ch, at in zip(p.si.channels, corners):
+        ch.driver = dataclasses.replace(ends.driver, pin=ch.driver.pin, corners=at)
         ch.receivers = [dataclasses.replace(ends.receivers[0], pin=ch.receivers[0].pin)]
+    p.save(path)
+    return path
+
+
+ALL = ("typ", "min", "max")
+
+
+def test_ibis_members_run_every_corner_together(tmp_path, monkeypatch):
+    """Each corner with its own swing and Vinl; the corner with the shortest edge is solved first, the runs
+    are listed in the corners' order."""
+    path = ibis_project(tmp_path, monkeypatch, ALL, ALL)
     solved, run = [], XT._solve_run
     monkeypatch.setattr(XT, "_solve_run", lambda ctx, plan, g, spec, *a: solved.append(
         spec.corner) or run(ctx, plan, g, spec, *a))
-    p.save(path)
     g = solve(path)
     assert list(dict.fromkeys(r["corner"] for r in g["runs"])) == ["typ", "min", "max"]
     assert len(g["runs"]) == 12 and solved[0] == "max" and sorted(solved) == sorted(
@@ -200,6 +209,72 @@ def test_ibis_members_run_every_corner_together(tmp_path, monkeypatch):
     assert all(r["ends"][1]["ended"] for r in g["runs"])
     assert high["min"] < high["typ"] < high["max"]
     assert {v["source"]["kind"] for v in g["verdicts"]} == {"ibis"}
+
+
+@pytest.mark.parametrize("corners, short", [((ALL, ("min",)), "AGG"), ((("min",), ALL), "VIC")])
+def test_a_member_without_a_corner_never_runs_at_another(tmp_path, monkeypatch, corners, short):
+    """0.7 V: the weak corner alone is below it with everything added, the strong one is not."""
+    g = solve(ibis_project(tmp_path, monkeypatch, *corners, limits={"noise_peak_v": 0.7}))
+    assert {r["corner"] for r in g["runs"]} == {v["corner"] for v in g["verdicts"]} == {"min"}
+    assert g["verdict"] == "not_judged"
+    assert any(short in d and "typ, max" in d for d in g["doubts"])
+    assert any(a.startswith("runs: corner min,") for a in g["assumptions"])
+
+
+@pytest.mark.parametrize("aggressors", ["auto", [{"channel": "AGG", "direction": "rise"}]])
+def test_members_without_a_common_corner_are_refused(tmp_path, monkeypatch, aggressors):
+    path = ibis_project(tmp_path, monkeypatch, ("min",), ("max",), aggressors=aggressors)
+    monkeypatch.setattr(XT, "_prepare", lambda *a: pytest.fail("nothing may be built"))
+    with pytest.raises(ServiceError, match="no common corner: VIC min; AGG max"):
+        solve(path)
+
+
+# ---------------------------------------------------------------------- two channels on one net
+
+def bus(folder, order, listed=()):
+    """VIC beside BUS, which a weak driver drives from one end and a strong one from the other: two channels,
+    in the project in ``order``. Receivers judged at 0.3 V and 0.7 V."""
+    path = project(folder, parallel("VIC", "BUS", pitch=0.45), ("VIC", "BUS"))
+    p = Project.load(path)
+    vic, one = p.si.channels
+    vic.receivers[0].thresholds = dataclasses.replace(vic.receivers[0].thresholds, vinl_v=0.3, vinh_v=0.7)
+    ends = one.driver.pin, one.receivers[0].pin
+    made = {}
+    for name, swing_v, (a, b) in (("WEAK", 0.1, ends), ("STRONG", 5.0, ends[::-1])):
+        made[name] = dataclasses.replace(
+            one, name=name, driver=dataclasses.replace(
+                one.driver, pin=a, simple=dataclasses.replace(one.driver.simple, v_low_v=0.0,
+                                                              v_high_v=swing_v)),
+            receivers=[dataclasses.replace(one.receivers[0], pin=b)])
+    p.si.channels = [vic, *(made[n] for n in order)]
+    if listed:
+        p.si.crosstalk[0].aggressors = [SiAggressor(n, "rise") for n in listed]
+    p.save(path)
+    return path
+
+
+ORDERS = [("WEAK", "STRONG"), ("STRONG", "WEAK")]
+
+
+def test_two_channels_on_one_net_give_the_same_answer_in_any_order(tmp_path):
+    found = []
+    for k, order in enumerate(ORDERS):
+        folder = tmp_path / str(k)
+        folder.mkdir()
+        g = solve(bus(folder, order))
+        found.append((g["verdict"], g["noise"], g["doubts"], by_net(g)["BUS"]))
+    assert found[0] == found[1]
+    verdict, _, doubts, a = found[0]
+    assert verdict == "fail" and a["channel"] == "STRONG"
+    assert any("STRONG and WEAK" in d and "BUS" in d for d in doubts)
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_the_listed_channel_of_two_is_the_users_choice(tmp_path, order):
+    g = solve(bus(tmp_path, order, listed=["WEAK"]))
+    assert g["verdict"] == "pass" and g["doubts"] == []
+    assert by_net(g)["BUS"]["channel"] == "WEAK"
+    assert any("BUS" in a and "STRONG" in a and "left out" in a for a in g["assumptions"])
 
 
 def cut_at_the_peak(monkeypatch, g):
