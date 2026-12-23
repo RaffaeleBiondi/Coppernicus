@@ -716,9 +716,7 @@ What the super quick level does (owner ruling 2026-12-07; `engine/si/extract.py`
 - **One fixed window per layer**, the default (the window d_rel is measured in) or `window_mm`: no
   growth, no coupling probe (`beyond_probed` false), no far hold. Copper of another net cut by the
   window's edge within d_rel is held at 0 V in the cut, as at any window, and is a `super_quick_window`
-  issue that blocks the section. The window is counted from the next copper layer: where the plane the
-  line faces is further away, or there is none, one `far_plane_window` issue gives the length over which
-  copper beside the line may be missed. It blocks nothing; use `--quick` or the full level there.
+  issue that blocks the section.
 - **d_rel at 1 %** (`SUPER_QUICK_D_REL_THRESHOLD_PCT`) instead of 0.02 %, from the same full-accuracy
   relevance solves (read from the cache when another level ran them), so many more pieces are
   joined.
@@ -925,6 +923,16 @@ crosstalk below 0.1 % of the swing). The doubling stops at the cap, `si.options.
 walks the whole path at a wider window. A section that reaches the cap stops there; the coupling of
 copper beyond it is not checked, and one warning per channel says how many sections reached it, the
 window reached per layer, and that raising `max_window_factor` checks it. It is never a fail.
+
+The nearest dielectric height is the distance to the next copper layer, which may be empty where the
+line runs. When the plane the line faces is further away, the window covers fewer of its real heights:
+one `far_plane_window` issue per path gives the length where the level looked for copper less than 30
+real heights away (as far as the window; twice as far where the coupling beyond it was probed), and the
+length where the line faces no plane at all. Measured on synthetic microstrips, what was left out had a
+Kb of 0.006 at 5 heights (super quick), 0.0017 at 11 (quick, probed), 0.0023 at 10 (accuracy target)
+and 0.0013 at 14 (quick, not probed); the full level probes as far as the quick one. The issue is a
+warning and changes no value; the `window_mm` it names looks far enough. The clearance hole around a via
+of the line itself is not counted.
 
 ### Time step
 
