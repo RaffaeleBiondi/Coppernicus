@@ -8,6 +8,7 @@ import math
 
 import pytest
 from shapely.geometry import Point, box
+from test_si_group import confirmed
 
 from coppernicus.engine import synthetic as SY
 from coppernicus.engine.si import crosstalk as K
@@ -17,6 +18,11 @@ from coppernicus.engine.si.sections import PathCutter
 from coppernicus.engine.si.topology import net_graph
 from coppernicus.engine.si.via_holes import via_holes
 from coppernicus.engine.synthetic import IN1, IN2, B, F
+from coppernicus.project import Project
+from coppernicus.service import ServiceError, Session
+from coppernicus.service import si as S
+from coppernicus.service import si_crosstalk as XT
+from coppernicus.service import si_pair as SP
 
 PLANE = box(-5.0, -10.0, 65.0, 10.0)
 LINES = {"VIC": [(F, ((0.0, 0.0), (60.0, 0.0)))], "AGG": [(F, ((0.0, 0.7), (60.0, 0.7)))]}
@@ -195,3 +201,78 @@ def test_the_via_must_be_in_the_cuts_of_its_hole():
         assert K._via_counted(rim, 0, {"VIC"}, vic, spans) is counted
     assert K._via_counted(rim._replace(net="VIC"), 0, {"VIC"}, vic, {})
     assert K._via_counted(rim._replace(net="GND"), 0, {"VIC"}, vic, {})
+
+
+# ---------------------------------------------------------------------- the services
+
+def channel(k, net):
+    return confirmed({
+        "name": net, "reference_nets": ["GND"], "stimulus": {"kind": "step", "stop_s": 1.5e-9},
+        "driver": {"pin": f"D{k}.1", "confirmed": True,
+                   "simple": {"r_out_ohm": 50.0, "v_high_v": 1.0, "edge_10_90_s": 3e-10}},
+        "receivers": [{"pin": f"R{k}.1", "confirmed": True, "simple": {"c_in_f": 0.0},
+                       "thresholds": {"vinl_v": 0.3, "vinh_v": 0.7}}]})
+
+
+def project(folder, kw):
+    SY.save_snapshot(board(kw), folder / "board.kipi.json")
+    path = folder / "p.coppernicus.yml"
+    other = {"swing_v": 1.0, "edge_10_90_s": 3e-10, "confirmed": True}
+    Project.from_dict({"board": "board.kipi.json", "si": {
+        "channels": [channel(k, n) for k, n in enumerate(LINES, 1)],
+        "crosstalk": [{"name": "G", "victim": "VIC", "aggressors": "auto", "other_nets": other,
+                       "quiet_nets": ["PWR"], "limits": {"noise_peak_v": 0.9}}],
+        "pairs": [{"name": "D", "p": "VIC", "n": "AGG", "confirmed": True}]}}, path).save(path)
+    return path
+
+
+POWER = {"power": PLANE.difference(round_(30.0, -0.7, 0.45))}
+SEEN = {"other_via": ({**OTHER_VIA, **POWER}, "1 place(s)"),
+        "own_via": ({**OWN_VIA, "power": PLANE.difference(round_(30.0, 0.0, 0.35))}, "2 place(s)")}
+STOPS = {"grown_together": {**GROWN, "power": PLANE.difference(round_(30.0, -0.7, 0.6))},
+         "strip": {"holes": [box(29.5, -10.0, 30.5, 10.0)], "strip": box(29.6, -10.0, 30.4, 10.0)}}
+RUNS = {"extract": lambda p: S.si_extract(p, ["VIC"], super_quick=True, workers=1, out_dir=p.parent / "out"),
+        "crosstalk": lambda p: XT.solve_crosstalk(p, quick=True, workers=1, out_dir=p.parent / "out"),
+        "pair": lambda p: SP.solve_pair(p, extract_only=True, quick=True, workers=1,
+                                        out_dir=p.parent / "out")}
+
+
+def _texts(doc):
+    """Every text of a document."""
+    if isinstance(doc, str):
+        return [doc]
+    values = doc.values() if isinstance(doc, dict) else doc if isinstance(doc, (list, tuple)) else ()
+    return [t for v in values for t in _texts(v)]
+
+
+@pytest.mark.parametrize("run", RUNS)
+@pytest.mark.parametrize("case", SEEN)
+def test_copper_seen_through_a_vias_hole_does_not_stop_a_run(tmp_path, case, run):
+    kw, places = SEEN[case]
+    path = project(tmp_path, kw)
+    doc = RUNS[run](path)
+    said = {t for t in _texts(doc) if "see PWR on In2.Cu through it" in t}
+    assert said and all(places in t for t in said)
+    _, _, _, _, plans, blocked, _ = S.load_channels(path, ["VIC"], Session())
+    assert blocked == [] and all("PWR" not in str(p.references) for p in plans)
+    assert sum("through it" in w for w in plans[0].warnings) == 1                    # one per channel
+    if run == "crosstalk":
+        (g,) = doc["groups"]
+        assert g["doubts"] == [] and g["verdict"] == "pass" and g["noise"]["pads_vias_v"] > 0.0
+
+
+@pytest.mark.parametrize("run", RUNS)
+@pytest.mark.parametrize("case", STOPS)
+def test_copper_faced_anywhere_else_stops_the_run_as_before(tmp_path, case, run):
+    path = project(tmp_path, STOPS[case])
+    try:
+        texts = _texts(RUNS[run](path))
+    except ServiceError as e:
+        texts = [str(e)]
+    assert any("net PWR on" in t and "not a reference net of the channel" in t for t in texts)
+
+
+def test_a_place_through_a_hole_does_not_excuse_another(tmp_path):
+    kw = {**OTHER_VIA, **POWER, "holes": [HOLE, box(39.5, -1.0, 40.5, 1.0)]}
+    with pytest.raises(ServiceError, match="net PWR on In2.Cu is not a reference net"):
+        S.load_channels(project(tmp_path, kw), ["VIC"], Session())

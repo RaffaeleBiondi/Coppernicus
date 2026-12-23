@@ -1120,6 +1120,9 @@ def test_copper_beyond_a_gap_in_the_next_layer_covers_the_line_there(far_layer):
     gap = GAP[1] - GAP[0]
     assert got.keys() == {("In1.Cu", "GND", "F.Cu"), (name, "SHLD", "F.Cu")}
     assert got[("In1.Cu", "GND", "F.Cu")] == pytest.approx(40.0 - gap, rel=1e-9, abs=0.0)
+    where = dict(zip(((a, n, lay) for a, n, lay, _ in prop.covers), prop.cover_lines, strict=True))
+    assert [sorted(p) for p in where[(name, "SHLD", "F.Cu")]] == [[(GAP[0], 0.0), (GAP[1], 0.0)]]
+    assert len(where[("In1.Cu", "GND", "F.Cu")]) == 2
     assert got[(name, "SHLD", "F.Cu")] == pytest.approx(gap, rel=1e-9, abs=0.0)
 
 
