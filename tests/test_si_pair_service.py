@@ -95,10 +95,17 @@ def _solve(path, **kw):
 
 # ---------------------------------------------------------------------- the engine, replaced
 
+def _segment(start_mm, end_mm, **kw):
+    """One segment of a line's extraction, 50 ohm; ``kw`` changes it."""
+    return SimpleNamespace(**{**dict(
+        start_mm=start_mm, end_mm=end_mm, delay_s_per_m=DELAY_S_PER_M, estimate_pct=ERROR_PCT,
+        estimate_reliable=True, z_ohm=Z0_OHM, layer="F.Cu", width_mm=0.2, blocking=[], kb={},
+        next_neighbour=None, next_kb=None, electrically_short=False), **kw})
+
+
 def _seen_line(net, length_mm):
     """A channel's extraction, one uniform segment: what ``route_line`` and the document read."""
-    seg = SimpleNamespace(start_mm=0.0, end_mm=length_mm, delay_s_per_m=DELAY_S_PER_M, estimate_pct=ERROR_PCT,
-                          estimate_reliable=True)
+    seg = _segment(0.0, length_mm)
     leg = SimpleNamespace(index=0, track_length_mm=length_mm, segments=[seg], regions=[])
     route = SimpleNamespace(legs=[0], offsets_mm=[0.0], receiver="U4.1" if net == "CLK_P" else "U4.2")
     return SimpleNamespace(name=net, legs=[leg], routes=[route], warnings=[], assumptions=[f"{net} alone"])
@@ -224,6 +231,118 @@ def test_a_stretch_alone_without_a_reliable_error_gives_none(change):
     error, why = SP.delay_error_s(ext, ext.routes[0], {0: [(2.0, 38.0, 1.0)]})
     assert error is None and "CLK_P" in why and "no reliable error" in why
     assert SP.delay_error_s(ext, ext.routes[0], {0: [(0.0, 40.0, 1.0)]}) == (0.0, "")     # all coupled
+
+
+# ---------------------------------------------------------------------- where P and N run apart
+
+def _lines(p=None, n=None, *, coupled=((2.0, 38.0, 1.0),), length_p=40.0, length_n=40.0, regions=()):
+    """:func:`si_pair.apart_sections` of two lines given by their segments (None: one of 50 ohm)."""
+    lines = []
+    for net, segments, length in (("CLK_P", p, length_p), ("CLK_N", n, length_n)):
+        ext = _seen_line(net, length)
+        ext.legs[0].segments = segments or ext.legs[0].segments
+        ext.legs[0].regions = [{"start_mm": a, "end_mm": b, "kinds": ["pad"]} for a, b in regions]
+        lines.append(SP.ApartLine(net, [net], ext, ext.routes[0], {0: list(coupled)}))
+    return SP.apart_sections(*lines)
+
+
+def test_where_the_lines_run_apart_zdiff_is_the_sum_of_their_z0():
+    """P 80 ohm at 1 %, N 60 ohm at 2 %: 140 ohm ± 2.0; in common mode 80 and 60 ohm in parallel, whose
+    band ends are those of 80.8 // 61.2 and 79.2 // 58.8 ohm."""
+    rows = _lines([_segment(0, 40, z_ohm=80.0, estimate_pct=1.0)],
+                  [_segment(0, 40, z_ohm=60.0, estimate_pct=2.0)])
+    assert [(r.start_mm, r.end_mm, r.uncoupled_p_mm, r.uncoupled_n_mm) for r in rows] == [
+        (0.0, 2.0, 2.0, 2.0), (38.0, 40.0, 2.0, 2.0)]
+    for r in rows:
+        assert r.error_reliable and not r.blocking and not r.listed
+        assert r.zdiff_ohm == pytest.approx(140.0, rel=1e-12)
+        assert r.zdiff_error_ohm == pytest.approx(2.0, rel=1e-9)
+        assert r.zcm_ohm == pytest.approx(80 * 60 / 140, rel=1e-12)
+        low, high = 79.2 * 58.8 / (79.2 + 58.8), 80.8 * 61.2 / (80.8 + 61.2)
+        assert r.zcm_error_ohm == pytest.approx(max(high - r.zcm_ohm, r.zcm_ohm - low), rel=1e-9)
+
+
+def test_the_other_line_still_near_is_in_the_error():
+    """Kb 0.08 to the other line: its coupling can move Z0 by 1 / sqrt(1 - 4 Kb); a third net's Kb is that
+    of a quiet neighbour and adds nothing."""
+    near = _lines(*([_segment(0, 40, estimate_pct=0.0, kb={f"neighbour:{x}": 0.08})]
+                    for x in ("CLK_N", "CLK_P")))
+    assert near[0].zdiff_error_ohm == pytest.approx(100.0 * (1 / 0.68 ** 0.5 - 1), rel=1e-9)
+    other = _lines([_segment(0, 40, estimate_pct=0.0, kb={"neighbour:X": 0.08})],
+                   [_segment(0, 40, estimate_pct=0.0)])
+    assert other[0].zdiff_error_ohm == 0.0
+    beyond = _lines([_segment(0, 40, estimate_pct=0.0, next_neighbour="X", next_kb=0.01)],
+                    [_segment(0, 40, estimate_pct=0.0)])                 # the other line's is at most that
+    assert beyond[0].zdiff_error_ohm == pytest.approx(50.0 * (1 / 0.96 ** 0.5 - 1), rel=1e-9)
+
+
+@pytest.mark.parametrize("change, words", [
+    ({"estimate_reliable": False}, "no reliable error"), ({"estimate_pct": None}, "no reliable error"),
+    ({"z_ohm": None}, "no Z0"), ({"blocking": ["no reference"]}, "no reference"),
+    ({"electrically_short": True}, "variation"), ({"kb": {"neighbour:CLK_P": 0.3}}, "coupling")])
+def test_a_side_without_a_reliable_z0_is_not_judged(change, words):
+    row = _lines(None, [_segment(0, 40, **change)])[0]
+    said = "; ".join(row.blocking) + row.error_reason
+    assert words in said and "CLK_N" in said and (row.blocking or not row.error_reliable)
+
+
+def test_the_longer_lines_end_has_no_partner():
+    """N 5 mm longer, coupled up to 38 mm of both: 5 mm of N where P has ended, named, never a value; under
+    the short stretch they are only listed."""
+    *_, last = _lines(length_n=45.0)
+    assert (last.start_mm, last.end_mm, last.uncoupled_p_mm, last.uncoupled_n_mm) == (40.0, 45.0, 0.0, 5.0)
+    assert last.zdiff_ohm is None and "5 mm of CLK_N" in last.blocking[0]
+    *_, last = _lines(length_n=40.05)
+    assert last.blocking == [] and last.run_mm == pytest.approx(0.05)
+
+
+def test_the_copper_over_a_pad_and_a_spans_rest_are_listed_with_their_length():
+    """A pad gives no line impedance, as on a single line; what a span is longer by than the coupled length
+    lies in a section that is judged."""
+    rows = _lines([_segment(0.5, 40)], [_segment(0.5, 40)], regions=[(0.0, 0.5)], coupled=[(2.0, 38.0, 0.9)])
+    assert [(r.start_mm, r.end_mm, bool(r.listed)) for r in rows] == [
+        (0.0, 0.5, True), (0.5, 2.0, False), (2.0, 38.0, True), (38.0, 40.0, False)]
+    assert "pad" in rows[0].listed and "coupled section" in rows[2].listed
+    assert math.fsum(r.uncoupled_p_mm for r in rows) + 0.9 * 36.0 == pytest.approx(40.0, rel=1e-12)
+
+
+def test_a_stretch_cut_into_slivers_is_not_a_short_one():
+    """2 mm apart in pieces of 0.05 mm: each is judged, the stretch is 2 mm."""
+    cut = [_segment(0.05 * k, 0.05 * (k + 1)) for k in range(40)] + [_segment(2.0, 40.0)]
+    rows = [r for r in _lines(cut) if r.end_mm <= 2.0 + 1e-9]
+    assert len(rows) == 40 and all(r.run_mm == pytest.approx(2.0) for r in rows)
+
+
+def test_a_line_alone_beside_a_coupled_part_of_the_other_is_judged_there():
+    """P is coupled from 2 mm and N from 4 mm: 2 to 4 mm are 2 mm of N, at the same distance on P."""
+    p, n = _seen_line("CLK_P", 40.0), _seen_line("CLK_N", 40.0)
+    rows = SP.apart_sections(SP.ApartLine("CLK_P", ["CLK_P"], p, p.routes[0], {0: [(2.0, 38.0, 1.0)]}),
+                             SP.ApartLine("CLK_N", ["CLK_N"], n, n.routes[0], {0: [(4.0, 40.0, 1.0)]}))
+    assert [(r.start_mm, r.end_mm, r.uncoupled_p_mm, r.uncoupled_n_mm) for r in rows] == [
+        (0.0, 2.0, 2.0, 2.0), (2.0, 4.0, 0.0, 2.0), (38.0, 40.0, 2.0, 0.0)]
+
+
+def test_two_receivers_each_start_one_step_before_their_arrival(tmp_path, monkeypatch):
+    """The skew error of the first receiver is no time step for the second, and a None there raises
+    nothing."""
+    from coppernicus.engine.si import measure as ME
+    FakeEngine(monkeypatch)
+    starts, real = [], ME.edge_windows
+    monkeypatch.setattr(ME, "edge_windows", lambda *a, **k: starts.append(k["delay_s"]) or real(*a, **k))
+    monkeypatch.setattr(SP, "skew_error_s", lambda *a: None)
+    receivers, once = SP._receivers_at, []
+
+    def twice(w, corner, times, volts, error_v, step_s):
+        w.receivers = w.receivers * 2
+        once.append(step_s)
+        return receivers(w, corner, times, volts, error_v, step_s)
+    monkeypatch.setattr(SP, "_receivers_at", twice)
+    doc = _solve(_project(tmp_path, pair={"limits": {"skew_max_s": 5e-12}}))
+    first, second = doc["pairs"][0]["corners"]["nominal"]["receivers"]
+    assert first["skew_error_s"] is None and second["skew_error_s"] is None
+    arrival = LENGTH_MM * 1e-3 * DELAY_S_PER_M
+    assert starts[0] == starts[1] == pytest.approx(arrival - once[0], rel=1e-9, abs=0.0)
+    assert doc["verdict"] == "not_judged"
 
 
 def _path(*edges):
@@ -394,7 +513,9 @@ def test_the_document_of_a_solved_pair(tmp_path, engine):
     doc = _solve(_project(tmp_path, pair={"limits": limits}), said=lambda n, e: said.append((n, e["text"])))
     assert doc["kind"] == "si_pair" and doc["verdict"] == "pass" and doc["not_judged"] == []
     (pair,) = doc["pairs"]
-    (sec,) = pair["profile"]
+    sec, *alone_rows = pair["profile"]
+    assert [(r["coupled"], r["start_mm"], r["end_mm"], r["zdiff_ohm"], r["verdict"]) for r in alone_rows] == [
+        (False, 0.0, 2.0, 2 * Z0_OHM, "pass"), (False, 38.0, 40.0, 2 * Z0_OHM, "pass")]
     assert (sec["start_mm"], sec["end_mm"], sec["layer"]) == (2.0, 38.0, "F.Cu")
     assert sec["gap_mm"] == pytest.approx(0.3) and sec["width_p_mm"] == pytest.approx(0.2)
     assert (sec["zdiff_ohm"], sec["zcm_ohm"], sec["verdict"]) == (90.0, 30.0, "pass")
@@ -496,7 +617,9 @@ def test_a_blocked_pair_leaves_the_others(tmp_path, engine):
 def test_lines_that_never_run_side_by_side_are_a_warning_not_a_pass(tmp_path, monkeypatch):
     FakeEngine(monkeypatch, sections=0)
     doc = _solve(_project(tmp_path, pair={"limits": {"zdiff_max_ohm": 110}}))
-    assert doc["verdict"] == "not_judged" and doc["pairs"][0]["profile"] == []
+    assert doc["verdict"] == "not_judged"
+    (row,) = doc["pairs"][0]["profile"]                    # 40 mm at Z0(P) + Z0(N), inside the limit
+    assert (row["coupled"], row["verdict"], row["zdiff_ohm"]) == (False, "pass", 2 * Z0_OHM)
     assert any("side by side nowhere" in w for w in doc["pairs"][0]["warnings"])
 
 
@@ -513,8 +636,9 @@ def test_coupling_that_is_not_modelled_is_never_a_pass(tmp_path, engine):
 def test_an_unsymmetric_pair_is_a_stated_approximation(tmp_path, monkeypatch):
     FakeEngine(monkeypatch, z=CO.PairZ(45.0, 60.0, 90.0, 30.0, 1.0, 0.5, False))
     doc = _solve(_project(tmp_path, pair={"limits": {"zdiff_min_ohm": 80}}))
-    (v,) = doc["pairs"][0]["verdicts"]
-    assert v["verdict"] == "not_judged" and "approximation" in v["reason"]
+    v, *alone = doc["pairs"][0]["verdicts"]
+    assert v["verdict"] == doc["verdict"] == "not_judged" and "approximation" in v["reason"]
+    assert [x["verdict"] for x in alone] == ["pass", "pass"]             # 100 ohm where the lines run apart
 
 
 def test_a_run_over_the_step_budget_needs_confirm_large(tmp_path, engine, monkeypatch):
@@ -582,7 +706,7 @@ def test_another_net_between_p_and_n_leaves_the_section_not_judged(tmp_path, eng
     engine.doubts = ("net GUARD lies between CLK_P and CLK_N",)          # as the engine says it
     (pair,) = _solve(_project(tmp_path, pair={"limits": {"zdiff_min_ohm": 80, "skew_max_s": 5e-12}}))["pairs"]
     assert pair["verdict"] == "not_judged" and pair["profile"][0]["zdiff_ohm"] == 90.0
-    assert {v["verdict"] for v in pair["verdicts"]} == {"not_judged"}
+    assert {v["verdict"] for v in pair["verdicts"] if v.get("coupled", True)} == {"not_judged"}
     assert "copper of GUARD lies between P and N over 3 mm" in pair["verdicts"][0]["reason"]
 
 
