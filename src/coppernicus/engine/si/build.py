@@ -181,6 +181,9 @@ from coppernicus.engine.si.xsection import CrossSection
 # How a line segment was modelled
 LINE, MERGED, DROPPED, LUMPED_C = "line", "merged", "dropped", "lumped_c"
 HOWS = (LINE, MERGED, DROPPED, LUMPED_C)
+# ... and, in a coupled group only (``build_group.py``): a conductor of a coupled section; a short piece
+# beside one, as a C/2-L-C/2 pi that keeps its delay
+COUPLED, LUMPED_LC = "coupled", "lumped_lc"
 
 # Issue kinds (every issue blocks the build: no circuit)
 UNCONFIRMED = "unconfirmed"
@@ -502,6 +505,13 @@ def reflection_bound(z_s: float, z_n: float, tau_s: float, rise_s: float) -> flo
     swing) of a 0-100 % ramp of time t_r from a uniform piece of delay τ_s and impedance Z_s in a line
     of impedance Z_n (valid for 2τ_s < t_r)."""
     return abs((z_s - z_n) / (z_s + z_n)) * 2.0 * tau_s / rise_s
+
+
+def lumped_lc_bound(tau_s: float, rise_s: float) -> float:
+    """The error (a fraction of the swing) of a C/2-L-C/2 pi in place of a line of delay ``tau_s`` for a
+    0-100 % ramp of ``rise_s``: tau/t_r. Measured against the exact line with ends of 0.1 to 5 times its Z
+    and an open far end, tau = t_r/20 and t_r/100: at most 0.6 tau/t_r (0.08 with matched ends)."""
+    return tau_s / rise_s
 
 
 def die_node(sub: Subcircuit) -> str:
@@ -973,9 +983,13 @@ class _Line:
     bound: Optional[float] = None
     group: List[Tuple[float, float]] = field(default_factory=list)     # (Z, delay) of every piece in it
     merged: List["_Line"] = field(default_factory=list)                # the lines merged into it
+    coupled: Optional[int] = None       # a coupled group's section it is a conductor of (build_group.py)
+    beside: bool = False                # ... or a single piece that touches such a stretch
 
     def reset(self) -> None:
         self.tau, self.r, self.how, self.into, self.bound = self.tau0, self.r0, LINE, None, None
+        if self.coupled is not None:
+            self.how = COUPLED
         self.group, self.merged = [(self.z0, self.tau0)], []
 
     @property
@@ -1056,6 +1070,9 @@ class _Builder:
         self.total_bound = 0.0
         self._pads: List[Tuple[int, int, str]] = []     # (element index, lumped index, pad items)
         self._count = 0
+        self.owner = ""                                 # a group's member: its name, in part and rail names
+        self.fixed: List[Tuple[float, float, Tuple[int, int], _Line]] = []   # a group's own merge bounds
+        self.reserve = 0.0                              # ... and what they take of every window's budget
 
     def issue(self, kind: str, message: str, items=()) -> None:
         self.issues.append(BuildIssue(kind, message, tuple(items)))
@@ -1213,7 +1230,11 @@ class _Builder:
                     best.group += m.group
                     best.merged += [m] + m.merged
                     m.how, m.into = MERGED, best
-            elif P.open_end and len(alive) == 1:
+            elif m.beside:                     # a coupled group only: no single line to merge into
+                m.bound = lumped_lc_bound(m.tau, t_r)
+                if m.bound <= half:
+                    m.how = LUMPED_LC
+            elif P.open_end and len(alive) == 1 and not any(x.how == COUPLED for x in lines):
                 m.how, m.bound = LUMPED_C, None
             else:
                 m.bound = 3.0 * m.tau / t_r
@@ -1222,14 +1243,15 @@ class _Builder:
 
     def _contributions(self) -> List[Tuple[float, float, Tuple[int, int], _Line]]:
         """Every merge bound (a merged piece's |Γ| 2τ/t_r against the line it ends up in; a dropped line's
-        3τ/t_r, which covers the pieces in it) with its delay from the driver, in that order."""
-        pts = []
+        3τ/t_r, which covers the pieces in it) with its delay from the driver, in that order; in a
+        group, with the bounds of its coupled sections (``fixed``)."""
+        pts = list(self.fixed)
         for P in self.inputs.paths:
             for L in self.plines.get(P.index, ()):
                 if L.how == LINE:
                     pts += [(x.coord, reflection_bound(x.z0, L.z0, x.tau0, self.rise), (P.index, x.index), x)
                             for x in L.merged]
-                elif L.how == DROPPED:
+                elif L.how in (DROPPED, LUMPED_LC):
                     pts.append((L.coord, L.bound, (P.index, L.index), L))
         return sorted(pts, key=lambda p: (p[0], p[2]))
 
@@ -1255,7 +1277,7 @@ class _Builder:
             self.worst_window, lo = self._window(pts)
             self.contrib = {key: v for _, v, key, _ in pts}
             self.total_bound = math.fsum(v for _, v, _, _ in pts)
-            half = MERGE_SHARE * self.eps
+            half = MERGE_SHARE * self.eps - self.reserve
             if self.worst_window <= half * (1 + 1e-12):
                 return
             cands = [p for p in pts if lo <= p[0] <= lo + self.rise and not p[3].short]
@@ -1361,6 +1383,16 @@ class _Builder:
             self.sections.append(SectionModel(**base, how=DROPPED, line_delay_s=m.tau, line_r_dc_ohm=m.r,
                                               elements=els, nodes=(cur, end_node)))
             return end_node
+        if m.how == COUPLED:
+            return self._coupled(P, m, cur, tag, base)
+        if m.how == LUMPED_LC:
+            l_h, c_f = (math.fsum(tau * z for z, tau in m.group), math.fsum(tau / z for z, tau in m.group))
+            end_node, els = self._lc(f"{prefix}", cur, tag, l_h, c_f, m.r)
+            self.lumped.append(LumpedModel("line_lc", what + ")", P.index, els, (cur, end_node),
+                                           {"l_h": l_h, "c_f": c_f, "delay_s": m.tau}))
+            self.sections.append(SectionModel(**base, how=LUMPED_LC, line_delay_s=m.tau, line_r_dc_ohm=m.r,
+                                              elements=els, nodes=(cur, end_node)))
+            return end_node
         if m.how == LUMPED_C:
             c = math.fsum(tau / z for z, tau in m.group)
             el = Capacitor(f"cline:{prefix}", cur, GROUND, c)
@@ -1405,6 +1437,25 @@ class _Builder:
                                           line_r_dc_ohm=m.r, elements=tuple(e.name for e in elements),
                                           nodes=(cur, end_node)))
         return end_node
+
+    def _coupled(self, P: PathInputs, m: _Line, cur: str, tag: str, base: dict) -> str:
+        """A conductor of a coupled section: a group's builder places it (``build_group.py``)."""
+        raise NotImplementedError("a coupled stretch outside a group")
+
+    def _lc(self, prefix: str, cur: str, tag: str, l_h: float, c_f: float,
+            r_ohm: float = 0.0) -> Tuple[str, Tuple[str, ...]]:
+        """A short piece as its R_dc and a C/2-L-C/2 pi from ``cur``: (its end node, the elements' names)."""
+        els: List[object] = []
+        if r_ohm > 0.0:
+            mid = self.fresh(f"{tag}.n")
+            els.append(Resistor(f"rdc:{prefix}", cur, mid, r_ohm))
+            cur = mid
+        end = self.fresh(f"{tag}.n")
+        els += [Capacitor(f"cline:{prefix}.a", cur, GROUND, 0.5 * c_f),
+                Inductor(f"lline:{prefix}", cur, end, l_h),
+                Capacitor(f"cline:{prefix}.b", end, GROUND, 0.5 * c_f)]
+        self.elements.extend(els)
+        return end, tuple(e.name for e in els)
 
     def _slot(self, P: PathInputs, d: Discontinuity, cur: str, tag: str, at: float) -> str:
         m = d.model
@@ -1589,6 +1640,22 @@ class _Builder:
 
     # -------------------------------------------------------------- the whole channel
     def run(self) -> Tuple[Optional[Circuit], Dict[str, str], Dict[str, str], List[Subcircuit]]:
+        self.layout()
+        self._decide()
+        probes, balls, subs = self.emit()
+        self._check_pairs()
+        if self.issues:
+            return None, probes, balls, subs
+        try:
+            circuit = assemble(self.nodes, self.elements + subs,
+                               tuple(dict.fromkeys(list(probes.values()) + list(balls.values()))))
+        except CircuitError as err:
+            self.issue(INVALID_CIRCUIT, f"the built circuit is invalid: {err}", ())
+            return None, probes, balls, subs
+        return circuit, probes, balls, subs
+
+    def layout(self) -> None:
+        """Every path's line pieces and their delays from the driver (before any merge decision)."""
         inp = self.inputs
         series_far = {p.pins[1]: p for p in inp.series_parts}
         pin_coord: Dict[str, float] = {}
@@ -1606,7 +1673,12 @@ class _Builder:
                     if node.kind == PAD and node.ref and n in self.pos[P.index]:
                         pin_coord.setdefault(f"{node.ref}.{node.pin}",
                                              self._node_coord(P.index, self.pos[P.index][n]))
-        self._decide()
+
+    def emit(self) -> Tuple[Dict[str, str], Dict[str, str], List[Subcircuit]]:
+        """The nodes and elements of the decided pieces, regions, parts and ends: (probes: pin -> node,
+        receiver pin -> its pad node, the ends' Subcircuits)."""
+        inp = self.inputs
+        series_far = {p.pins[1]: p for p in inp.series_parts}
         gmaps: Dict[int, Dict[int, str]] = {}
         for P in inp.paths:
             if P.parent is not None:
@@ -1634,7 +1706,7 @@ class _Builder:
             if a == b:
                 self.lumped.append(LumpedModel("part", p.ref, None, (), (a,), {"r_ohm": 0.0}))
                 continue
-            name = f"part:{p.ref}"
+            name = f"part:{self.owner}{p.ref}"
             el = Resistor(name, a, b, p.value) if p.element == "R" else Inductor(name, a, b, p.value)
             self.elements.append(el)
             self.lumped.append(LumpedModel("part", p.ref, None, (name,), (a, b),
@@ -1649,13 +1721,14 @@ class _Builder:
             b = GROUND
             if p.rail_v is not None:
                 if p.other_net not in rails:
-                    rails[p.other_net] = self.node(f"rail:{p.other_net}")
-                    src = VoltageSource(f"vrail:{p.other_net}", rails[p.other_net], GROUND, Dc(p.rail_v))
+                    rails[p.other_net] = self.node(f"rail:{self.owner}{p.other_net}")
+                    src = VoltageSource(f"vrail:{self.owner}{p.other_net}", rails[p.other_net], GROUND,
+                                        Dc(p.rail_v))
                     self.elements.append(src)
                     self.lumped.append(LumpedModel("rail", p.other_net, None, (src.name,),
                                                    (rails[p.other_net],), {"rail_v": p.rail_v}))
                 b = rails[p.other_net]
-            name = f"part:{p.ref}"
+            name = f"part:{self.owner}{p.ref}"
             cls = {"R": Resistor, "L": Inductor, "C": Capacitor}[p.element]
             self.elements.append(cls(name, a, b, p.value))
             key = {"R": "r_ohm", "L": "l_h", "C": "c_f"}[p.element]
@@ -1698,16 +1771,7 @@ class _Builder:
                 self.issue(NOT_REACHED, f"observe pin {pin} is not on the circuit", (pin,))
             else:
                 probes.setdefault(pin, node)
-        self._check_pairs()
-        if self.issues:
-            return None, probes, balls, subs
-        try:
-            circuit = assemble(self.nodes, self.elements + subs,
-                               tuple(dict.fromkeys(list(probes.values()) + list(balls.values()))))
-        except CircuitError as err:
-            self.issue(INVALID_CIRCUIT, f"the built circuit is invalid: {err}", ())
-            return None, probes, balls, subs
-        return circuit, probes, balls, subs
+        return probes, balls, subs
 
     def _end(self, end: ChannelEnd, name: str, node: str) -> Optional[Subcircuit]:
         try:
@@ -1760,6 +1824,17 @@ def build_channel(inputs: ChannelInputs, *, ends: ChannelEnds, copper_temp_c: fl
     circuit, probes, balls, subs = b.run()
     lines = [e for e in b.elements if isinstance(e, TLine)]
     shortest = min(lines, key=lambda e: (e.delay_s, e.name)) if lines else None
+    assumptions, warnings = _texts(b, target, subs)
+    return BuiltChannel(circuit, probes, balls, dict(b.pin_nodes), tuple(b.sections), tuple(b.lumped),
+                        None if shortest is None else shortest.delay_s,
+                        None if shortest is None else shortest.name, rise, eps, 100.0 * b.worst_window,
+                        tuple(subs), assumptions, warnings, tuple(b.issues))
+
+
+def _texts(b: _Builder, target: float, subs: Sequence[Subcircuit]) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """(the assumptions, the warnings) of the channel ``b`` built, for the waveform target ``target`` (% of
+    the swing): its inputs', its own, its extraction's and its ends' (``subs``)."""
+    inputs, rise, eps = b.inputs, b.rise, b.eps
     warnings = list(inputs.warnings) + list(b.warnings)
     if inputs.t_r_s is not None and rise is not None and rise < inputs.t_r_s * (1 - 1e-12):
         warnings.append(f"the edge t_r = {rise:.4g} s is faster than the {inputs.t_r_s:.4g} s the extraction "
@@ -1778,7 +1853,7 @@ def build_channel(inputs: ChannelInputs, *, ends: ChannelEnds, copper_temp_c: fl
         for w in list(P.extraction.warnings) + list(P.discontinuities.warnings):
             warnings.append(f"net {P.net}, path {P.index}: {w}")
     own = list(ASSUMPTIONS) + [
-        f"R_dc at {copper_temp_c:g} degC: rho = {b.rho:.6g} ohm m (the stackup's resistivity and temperature "
+        f"R_dc at {b.temp_c:g} degC: rho = {b.rho:.6g} ohm m (the stackup's resistivity and temperature "
         "coefficient)",
         f"track over pad, via, T and other regions: {b.region_given_mm:.4g} mm in all, given its delay at "
         "the adjacent line's L' and C' (split at each region's node: the centre line is conserved), no R_dc; "
@@ -1798,11 +1873,8 @@ def build_channel(inputs: ChannelInputs, *, ends: ChannelEnds, copper_temp_c: fl
     for s in subs:
         own += [f"{s.name} ({s.kind}): {a}" for a in s.assumptions]
         warnings += [f"{s.name} ({s.kind}): {w}" for w in s.warnings]
-    assumptions = tuple(dict.fromkeys(own + list(inputs.assumptions) + b.assumptions + extra))
-    return BuiltChannel(circuit, probes, balls, dict(b.pin_nodes), tuple(b.sections), tuple(b.lumped),
-                        None if shortest is None else shortest.delay_s,
-                        None if shortest is None else shortest.name, rise, eps, 100.0 * b.worst_window,
-                        tuple(subs), assumptions, tuple(dict.fromkeys(warnings)), tuple(b.issues))
+    return (tuple(dict.fromkeys(own + list(inputs.assumptions) + b.assumptions + extra)),
+            tuple(dict.fromkeys(warnings)))
 
 
 __all__ = [
