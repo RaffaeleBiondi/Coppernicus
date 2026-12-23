@@ -412,8 +412,12 @@ def test_a_pair_with_a_bend_has_it_in_the_skews_error_and_does_not_pass(tmp_path
     assert pair["verdict"] == "not_judged" and said["zdiff_ohm"]["verdict"] == "pass"
     held = [v for v in said.values() if v["verdict"] == "not_judged"]
     assert {v["item"] for v in held} == {"skew_s", PR.COUPLING_ITEM}
-    assert all(SP.BENDS in v["reason"] and "Zdiff at the bend is not known" in v["reason"] for v in held)
-    assert any(SP.BENDS in t for t in pair["warnings"])
+    assert all(PR.BENDS in v["reason"] and "Zdiff at the bend is not known" in v["reason"] for v in held)
+    assert any(PR.BENDS in t for t in pair["warnings"])
+    assert said[PR.COUPLING_ITEM]["reason"].endswith("the coupled sections' own Zdiff is inside the limits")
+    # one corner in two steps, 8 to 9 mm along the line: the stretch before it and the one after it
+    assert "2 stretch(es) of CP, at 5.15 to 8.00 mm (2.85 mm long), 9.00 to 11.85 mm" in said[
+        PR.COUPLING_ITEM]["reason"]
 
 
 def test_the_skews_part_of_a_turn_is_all_of_it_on_both_lines(monkeypatch):
@@ -429,4 +433,18 @@ def test_the_skews_part_of_a_turn_is_all_of_it_on_both_lines(monkeypatch):
            coupled=NS(matrices=(), geometry=NS(turns=turns)))
     SP._add_turns(w)
     assert w.turn_delay_s == pytest.approx(2 * 4.0 * 0.02 * 7e-9 * 0.5e-3)
-    assert w.open_points == w.warnings and "from 10, 13 mm of P" in w.open_points[0]
+    assert w.open_points == w.warnings
+    assert ("2 stretch(es) of P, at 10.00 to 11.00 mm (1.00 mm long), 13.00 to 13.50 mm (0.50 mm long)"
+            in w.open_points[0])
+
+
+def test_the_open_point_says_how_the_sections_stand_to_the_limits():
+    def said(*own):
+        return PR._sections_own([{"item": "zdiff_ohm", "coupled": True, "section": k, "verdict": v}
+                                 for k, v in enumerate(own)]
+                                + [{"item": "zdiff_ohm", "coupled": False, "section": 9, "verdict": "fail"},
+                                   {"item": "zcm_ohm", "coupled": True, "section": 0, "verdict": "fail"}])
+    assert said() == []
+    assert said("pass", "pass") == ["the coupled sections' own Zdiff is inside the limits"]
+    assert said("fail", "pass", "not_judged", "pass") == [
+        "the coupled sections' own Zdiff: 1 outside the limits, 1 not judged, 2 inside"]

@@ -69,8 +69,8 @@ CAPACITOR_HINT = ("run it with --extract-only (extract_only): Zdiff, Zcm, the le
                   "delay need no waveforms")
 #: A piece of line no longer than this is a rounding (mm).
 ROUNDING_MM = 1e-6
-#: Starts the open point of a pair with coupling at bends that no section holds.
-BENDS = "coupling at bends"
+#: So many stretches at bends are listed with their place and length; the rest are counted.
+MAX_BENDS = 8
 #: Two drivers' levels closer than this fraction of the swing are the same (a file's rounding).
 LEVEL_TOL = 1e-3
 RUN_NOTE = ("The run: the window is the longer of the two channels' own (their stimulus or their settling "
@@ -945,13 +945,18 @@ def _add_turns(w: _Work) -> None:
         kb, slow = max(k for k, _ in ways), max(s for _, s in ways)
         w.turn_delay_s += 4.0 * kb * slow * t.length_mm * 1e-3
     at = _line_offsets(w.p, w.lines[p])
-    places = sorted({round(at[x.path] + x.start_mm, 1) for t in geometry.turns for x in t.at
-                     if x.member == p})
-    text = (
-        f"{BENDS}: {len(geometry.turns)} steep leg(s) or stretch(es) passed twice at a bend, from "
-        f"{', '.join(f'{x:g}' for x in places[:8])}{' ...' if len(places) > 8 else ''} mm of {p}: they "
-        f"couple {p} and {n} and are in no section, so Zdiff at the bend is not known; at most "
-        f"{w.turn_delay_s * 1e12:.2g} ps of the skew, in its error")
+    bends: List[List[float]] = []                       # where touching stretches of P make one
+    for a, b in sorted((at[x.path] + x.start_mm, at[x.path] + x.end_mm)
+                       for t in geometry.turns for x in t.at if x.member == p):
+        if bends and a <= bends[-1][1] + ROUNDING_MM:
+            bends[-1][1] = max(bends[-1][1], b)
+        else:
+            bends.append([a, b])
+    listed = ", ".join(f"{a:.2f} to {b:.2f} mm ({b - a:.2f} mm long)" for a, b in bends[:MAX_BENDS])
+    more = f" and {len(bends) - MAX_BENDS} more" if len(bends) > MAX_BENDS else ""
+    text = (f"{PR.BENDS}: {len(bends)} stretch(es) of {p}, at {listed}{more}: track of {n} that is steep to "
+            f"them or passes them twice couples and is in no section, so Zdiff at the bend is not known; at "
+            f"most {w.turn_delay_s * 1e12:.2g} ps of the skew, in its error")
     w.open_points.append(text)
     w.warnings.append(text)
 
