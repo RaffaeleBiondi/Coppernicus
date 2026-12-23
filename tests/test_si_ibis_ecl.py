@@ -232,8 +232,8 @@ def test_diff_pin_columns():
     comp, bad = component(["1 2 150mV -30ps -40ps NA", "3 4 NA 20ps"])
     a, b = comp.diff_pins
     assert not bad and (a.pin, a.inv_pin, a.vdiff_v) == ("1", "2", pytest.approx(0.15))
-    assert [a.tdelay_s(c) for c in et.CORNERS] == pytest.approx([-30e-12, -40e-12, -30e-12])
-    assert [b.tdelay_s(c) for c in ("typ", "max")] == pytest.approx([20e-12, 20e-12])
+    assert [a.tdelay_s(c) for c in et.CORNERS] == pytest.approx([-30e-12, -40e-12, -30e-12], abs=1e-21)
+    assert [b.tdelay_s(c) for c in ("typ", "max")] == pytest.approx([20e-12, 20e-12], rel=1e-9, abs=1e-21)
     assert comp.diff_pin("2") is a and comp.diff_pin("3") is b and comp.diff_pin("9") is None
     (na,) = component(["1 2 NA NA NA NA"])[0].diff_pins
     assert [na.tdelay_s(c) for c in et.CORNERS] == [0.0, 0.0, 0.0]
@@ -335,7 +335,8 @@ def test_the_shunt_parts_of_the_project_file_describe_the_bias(tmp_path, library
     levels = drv["corners"]["typ"]
     assert [levels["v_low_v"], levels["v_high_v"]] == pytest.approx(want, abs=3e-3)
     assert drv["diff_pin"] == {"pin": "1", "other_pin": "2", "non_inverting": True, "tdelay_s": {
-        "typ": pytest.approx(25e-12), "min": pytest.approx(20e-12), "max": pytest.approx(30e-12)}}
+        "typ": pytest.approx(25e-12, abs=1e-21), "min": pytest.approx(20e-12, abs=1e-21),
+        "max": pytest.approx(30e-12, abs=1e-21)}}
     assert "ECL driver: its [Pullup] and [Pulldown] both refer to its supply" in doc["said"]
 
 
@@ -416,7 +417,7 @@ def test_pair_launch_delays_follow_diff_pin():
 def test_delayed_moves_edges_and_points():
     s = stimulus.step(edge_10_90_s=1e-10, t0_s=1e-10, stop_s=2e-9)
     d = stimulus.delayed(s, 5e-11)
-    assert [t for t, _ in d.edges] == pytest.approx([t + 5e-11 for t, _ in s.edges])
+    assert [t for t, _ in d.edges] == pytest.approx([t + 5e-11 for t, _ in s.edges], abs=1e-21)
     t = np.linspace(0.0, 1.5e-9, 200)
     assert d.pwl.at(t + 5e-11) == pytest.approx(s.pwl.at(t), abs=1e-9)
     assert stimulus.delayed(s, 0.0) is s
@@ -434,7 +435,8 @@ def test_inspect_uses_the_ecl_models_and_lists_the_pairs(library):
     assert any("diff pin" in k for k in used)
     (comp,) = doc["components"]
     (pair,) = comp["diff_pins"]
-    assert (pair["pin"], pair["inv_pin"], pair["tdelay_typ_s"]) == ("1", "2", pytest.approx(25e-12))
+    assert (pair["pin"], pair["inv_pin"], pair["tdelay_typ_s"]) == (
+        "1", "2", pytest.approx(25e-12, abs=1e-21))
 
 
 # --------------------------------------------------------------------- two ECL outputs as a pair
@@ -506,7 +508,7 @@ def test_an_ecl_pair_launches_as_its_diff_pin_says(tmp_path, library, swapped):
         c = pair["corners"]["typ"]
         skew[file] = c["receivers"][0]["skew_n_minus_p_s"], c["launch_delay_p_s"], c["launch_delay_n_s"]
     late, none = skew.values()
-    assert late[1:] == pytest.approx((0.0, 25e-12) if swapped else (25e-12, 0.0))
+    assert late[1:] == pytest.approx((0.0, 25e-12) if swapped else (25e-12, 0.0), rel=1e-9, abs=1e-21)
     assert none[1:] == (0.0, 0.0)
     assert late[0] - none[0] == pytest.approx(25e-12 if swapped else -25e-12, abs=1e-12)
 
@@ -549,4 +551,5 @@ def test_a_listed_pairs_lines_keep_their_diff_pin_delay_as_aggressors():
     spec = SC.RunSpec("typ", "low", "fixed", (SC.Move("A", "rise", 1e-10), SC.Move("B", "fall", 1e-10)))
     delays = [[m.delay_s for m in SC._Circuits(lines, None, 0.0, ("V",), (), pairs).members(spec)]
               for pairs in ((("A", "B"),), ())]
-    assert delays[0] == pytest.approx([0.0, 1.25e-10, 1e-10]) and delays[1] == [0.0, 1e-10, 1e-10]
+    assert delays[0] == pytest.approx([0.0, 1.25e-10, 1e-10], rel=1e-9, abs=1e-21)
+    assert delays[1] == [0.0, 1e-10, 1e-10]

@@ -379,8 +379,12 @@ def test_ngspice_runs_the_exported_pair_to_the_same_waveforms(tmp_path, across):
     for pin, vector in doc["probes"].items():
         theirs = np.interp(wave.times_s, raw.times_s, raw.vectors[vector])
         assert np.max(np.abs(theirs - wave.voltages_v[pin])) <= 0.01 * SWING_V, pin
-    t = raw.times_s
-    at = [float(t[np.argmax(k * (raw.vectors[doc["probes"][pin]] - 0.5 * SWING_V) >= 0.0)])
-          for pin, k in (("U4.1", 1.0), ("U4.2", -1.0))]
+
+    def crossing_s(pin, k):
+        """When the rising (``k`` 1) or falling (-1) edge passes 50 %, between ngspice's two samples."""
+        t, v = raw.times_s, k * (raw.vectors[doc["probes"][pin]] - 0.5 * SWING_V)
+        i = int(np.argmax(v >= 0.0))
+        return float(np.interp(0.0, v[i - 1:i + 1], t[i - 1:i + 1]))
+    at = [crossing_s("U4.1", 1.0), crossing_s("U4.2", -1.0)]
     skew = pair["corners"]["nominal"]["receivers"][0]["skew_n_minus_p_s"]
-    assert at[1] - at[0] == pytest.approx(skew, rel=0.01)
+    assert at[1] - at[0] == pytest.approx(skew, rel=0.01, abs=0.0)
