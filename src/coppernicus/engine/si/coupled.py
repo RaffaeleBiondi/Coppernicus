@@ -21,7 +21,8 @@ Geometry (:func:`coupled_geometry`)
     :class:`~coppernicus.engine.si.sections.ViaRim`), is the stretch no line, as at a pad or a via: no
     section holds it, its length is in the assumptions, and the noise there is the caller's to add
     (:func:`~coppernicus.engine.si.crosstalk.outside_sections`).
-    0 V copper that covers both lines from between their layers shields them: listed, not coupled.
+    0 V copper between the layers of two lines is in the cut like any other: what it leaves of their coupling
+    is solved, never assumed.
     The member's place in the cut is its true width about that point (the chord of an oblique track is
     wider). Stretches where the first member is absent are not looked at.
     A stretch of a path belongs to one section only: where the first member passes the same stretch twice, the
@@ -150,9 +151,6 @@ GAP_STEP = 0.025
 MIN_PIECE_MM = 0.05
 #: A changed stretch of at most this many dielectric heights is lumped into a longer one beside it.
 LUMP_H = 1.0
-#: 0 V copper between two members' layers shields them when it covers both and, beside each, this many times
-#: its own distance from it.
-SHIELD_MARGIN = 5.0
 #: Members whose L and C differ by less than this (relative) are a symmetric pair: the error of the averaged
 #: modes is of second order in it.
 SYMMETRY_TOL = 1e-3
@@ -776,24 +774,6 @@ def _between(raw: Cut, rows: Sequence[Tuple[str, str, float, float, float, float
     return out
 
 
-def _shielded(raw: Cut, w: _Walk, x: _Bit, m: _Match, nets: set) -> bool:
-    """Whether 0 V copper of a layer between the first member and ``m`` covers both (SHIELD_MARGIN)."""
-    z, st = _z(w, x.piece), m.strip
-    first = (-0.5 * w.pieces[x.piece][0].width_mm, 0.5 * w.pieces[x.piece][0].width_mm, z)
-    other = (m.mid.u - 0.5 * st.width, m.mid.u + 0.5 * st.width, (st.z0, st.z1))
-    low, high = sorted((first, other), key=lambda p: p[2])
-    for c in raw.copper:
-        if c.role == ROLE_FLOATING or not c.layer or c.net in nets:
-            continue
-        below, above = c.z0_mm - low[2][1], high[2][0] - c.z1_mm
-        if below <= 0.0 or above <= 0.0:
-            continue
-        if all(c.u0_mm <= p[0] - SHIELD_MARGIN * d and c.u1_mm >= p[1] + SHIELD_MARGIN * d
-               for p, d in ((low, below), (high, above))):
-            return True
-    return False
-
-
 class _Cutter:
     """The group cuts of the stretches: the window, the raw cuts, and what each stretch gets from them."""
 
@@ -1329,17 +1309,9 @@ def coupled_geometry(members: Mapping[str, Sequence[PathCutter]], *, window_mm: 
     walks = [_start_walk(k, c, strips, window_mm, owner) for k, c in enumerate(members[first])]
     bits, lost = _elementary(walks, cancelled)
     cutter = _Cutter(members, window_mm)
-    shielded: Dict[str, float] = {}
     done: List[_Bit] = []
     for w in walks:
         mine = [x for x in bits if x.path == w.k and x.matches]
-        across = [x for x in mine if any(m.strip.edge.layer_id != w.pieces[x.piece][0].layer_id
-                                         for m in x.matches.values())]
-        for x, (raw,) in zip(across, cutter.raw(w, across, ends=False)):
-            nets = {w.cutter.net, *(members[n][m.strip.path].net for n, m in x.matches.items())}
-            for n in [n for n, m in x.matches.items() if _shielded(raw, w, x, m, nets)]:
-                del x.matches[n]
-                shielded[n] = shielded.get(n, 0.0) + x.b - x.a
         fine = [y for x in mine if x.matches for y in _halved(w, x)]
         cutter.fill(w, fine)
         done += fine
@@ -1349,8 +1321,6 @@ def coupled_geometry(members: Mapping[str, Sequence[PathCutter]], *, window_mm: 
     issues, turns = _crossings(walks, first, sections, tuple(owner))
     twice, passed = _twice(first, lost, walks, sections, tuple(owner))
     turns += passed
-    issues += [f"{n}: 0 V copper between its layer and {first}'s covers both over {d:.3f} mm: not coupled "
-               "there" for n, d in shielded.items()]
     coupled = {s.member for x in sections for s in x.spans}
     issues += [f"{n}: no stretch of it is coupled to {first}" for n in names[1:] if n not in coupled]
     issues += [f"section {s.index} ({first}, {s.spans[0].start_mm:.3f} to {s.spans[0].end_mm:.3f} mm): no "

@@ -348,12 +348,30 @@ def test_a_window_given_below_thirty_heights_is_said(monkeypatch, tmp_path):
     assert [s.unsure for s in cp.coupled_geometry(members, window_mm=20.0).sections] == [""]
 
 
-def test_a_plane_between_two_layers_shields_and_is_said():
+def test_a_plane_between_two_layers_is_solved_not_assumed(tmp_path):
+    """The two lines are members of the cut and the plane is 0 V copper in it: no coupling comes out, with its
+    error. It bounds nothing where the plane is not (``_like``)."""
     board = syn.lines_board("si_shield", {
         "A": [(F, ((0.0, 0.0), (60.0, 0.0)))], "B": [(IN2, ((0.0, 0.3), (60.0, 0.3)))]}, planes=(IN1, B))
     g = cp.coupled_geometry(_members(board, ("A", "B")))
-    assert g.sections == ()
-    assert any("B" in i and "0 V copper between" in i for i in g.issues), g.issues
+    (s,) = g.sections
+    assert g.issues == () and s.between == ()
+    assert s.length_mm == pytest.approx(60.0 - syn.SiLine.PAD, abs=0.01)
+    m = cp.group_matrices(s, QUICK, cache=_cache(tmp_path))
+    c = cp.coupling(m, "A", "B")
+    assert m.error_reliable and abs(c.kb) <= 1e-6 and 0.0 < c.kb_error <= 1e-3
+    assert cp._like([s], ("A", "B"), s.layers, (0.1, 0.1), 0.2, 5.0, ("A", "B")) == ()
+
+
+def test_a_plane_between_two_layers_that_is_no_reference_is_a_doubt():
+    def power(b):
+        b.zone("PWR", IN1, box(-5.0, -15.0, 65.0, 15.0))
+    board = syn.lines_board("si_shield_power", {
+        "A": [(F, ((0.0, 0.0), (60.0, 0.0)))], "B": [(IN2, ((0.0, 0.3), (60.0, 0.3)))]},
+        planes=(B,), extra=power)
+    g = cp.coupled_geometry(_members(board, ("A", "B")))
+    assert g.sections and all(b.net == "PWR" for s in g.sections for b in s.between)
+    assert any("net PWR lies between A and B" in t for t in (*g.issues, *g.warnings))
 
 
 def test_two_members_on_one_net_and_a_single_member_are_refused():

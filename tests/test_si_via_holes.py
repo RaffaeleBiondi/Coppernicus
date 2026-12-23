@@ -271,11 +271,14 @@ def test_the_estimate_over_a_grown_hole_is_not_below_its_opening_solved_alone(kw
 
 
 def test_the_line_up_to_its_own_via_is_reliable_again():
-    """29.3 mm of line ending at its via to B.Cu, the neighbour beside it all the way."""
+    """29.3 mm of line ending at its via to B.Cu, the neighbour beside it all the way; past the via two planes
+    lie between them, and nothing is left of the coupling there."""
     lines = {"VIC": [(F, ((0.0, 0.0), (30.0, 0.0))), (B, ((30.0, 0.0), (60.0, 0.0)))], "AGG": LINES["AGG"]}
-    g, (m,), r, out = solved(None, lines, (IN1, IN2))
-    (s,) = g.sections
+    g, (m, below), r, out = solved(None, lines, (IN1, IN2))
+    s, under = g.sections
     assert s.length_mm == pytest.approx(29.325, abs=1e-3) and m.error_reliable is True
+    assert (s.layers, under.layers) == (("F.Cu", "F.Cu"), ("B.Cu", "F.Cu")) and g.issues == ()
+    assert below.error_reliable is True and abs(coupling(below, "VIC", "AGG").kb) <= 1e-6
     assert r.unsure == "" and out.open_end_v > 0.0
 
 
