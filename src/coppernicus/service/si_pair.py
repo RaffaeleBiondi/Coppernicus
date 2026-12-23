@@ -395,10 +395,14 @@ class _Work:
     def members(self) -> Tuple[_Member, _Member]:
         return self.p, self.n
 
-    @property
-    def drives(self) -> List[G.Member]:
+    def launch_s(self, corner: str) -> Tuple[float, float]:
+        """How much later than the stimulus P and N launch at ``corner`` (their IBIS file's [Diff Pin])."""
+        return S.pair_launch_delays(self.p.prepared, self.n.prepared, corner)[:2]
+
+    def drives(self, corner: str) -> List[G.Member]:
         """The circuit's members: N was prepared with P's stimulus and its own edge, and gets it inverted."""
-        return [G.Member(self.p.prepared, "own"), G.Member(self.n.prepared, "inverted")]
+        return [G.Member(m.prepared, drive, late) for m, drive, late in
+                zip(self.members, ("own", "inverted"), self.launch_s(corner))]
 
     @property
     def probes(self) -> List[Tuple[str, str]]:
@@ -663,15 +667,17 @@ def check_levels(p: S.PreparedChannel, n: S.PreparedChannel) -> None:
 
 def _build_corners(ctx: G.Context, w: _Work, said) -> None:
     """Every corner's circuit, the window and the transient's estimate, into ``w``."""
-    p, members = w.p.prepared, w.drives
+    p, n = w.p.prepared, w.n.prepared
     for c in p.order or p.corners:
-        built = G.build(ctx, w.coupled, members, c, across_parts=[a.inputs() for a in w.across])
+        built = G.build(ctx, w.coupled, w.drives(c), c, across_parts=[a.inputs() for a in w.across])
+        S.ecl_pair_levels(built, p, n, c)
         w.built[c] = built
+        w.warnings += S.pair_launch_delays(p, n, c)[2]
         w.warnings += [x for x in built.warnings if not x.startswith("coupled geometry: ")]     # the doubts
     w.warnings = list(dict.fromkeys(w.warnings))
     first = next(iter(w.built))
-    w.window_stop_s = G.window_s(members)
-    t = G.transient_estimate(w.built[first], G.start_step_s(ctx, w.built[first], members, first),
+    w.window_stop_s = max(G.window_s(w.drives(c)) for c in w.built)
+    t = G.transient_estimate(w.built[first], G.start_step_s(ctx, w.built[first], w.drives(first), first),
                              w.window_stop_s, len(w.built))
     w.estimate = {**w.estimate, "transient": t, "text": f"{w.estimate['text']}; {t['text']}"}
     if said is not None:
@@ -728,11 +734,12 @@ def _receivers_at(w: _Work, corner: str, times, volts: Mapping[str, Any], error_
 
 def _run_corners(ctx: G.Context, w: _Work, confirm_large: bool) -> None:
     """The accepted transient of every corner (later ones reuse the first's step), measured, into ``w``."""
-    members, first = w.drives, None
+    first = None
     done: Dict[str, Tuple[PR.PairCorner, SiCornerWaves]] = {}
     for corner, built in w.built.items():
         what = f"{w.pair.name}: transient, corner {corner}"
         ctx.say(what)
+        members = w.drives(corner)
         acc = G.run(ctx, what, built, members, corner, stop_s=w.window_stop_s, first=first,
                     steps=w.estimate["transient"]["steps"], confirm_large=confirm_large)
         first = first or acc
@@ -744,7 +751,8 @@ def _run_corners(ctx: G.Context, w: _Work, confirm_large: bool) -> None:
         done[corner] = (
             PR.PairCorner(corner, acc.step_s, acc.error_v,
                           _receivers_at(w, corner, times, volts, acc.error_v + joined_v, acc.step_s),
-                          bool(acc.within_target), list(acc.warnings) + list(acc.result.warnings), joined_v),
+                          bool(acc.within_target), list(acc.warnings) + list(acc.result.warnings), joined_v,
+                          w.launch_s(corner)),
             SiCornerWaves(corner, acc.step_s, times, volts))
     declared = [c for c in w.p.prepared.corners if c in done]
     w.corners, w.waves = [done[c][0] for c in declared], [done[c][1] for c in declared]
@@ -943,7 +951,7 @@ def export_pair_spice(project, pair: str, path=None, *, corner: Optional[str] = 
         except (Cancelled, EngineError, ValueError, RuntimeError, PairBlocked, S.ChannelBlocked) as e:
             raise _none_left(path_p.name, [_not_solved(pr.name, e)]) from None
     built, run = w.built[corner], next(c for c in w.corners if c.corner == corner)
-    swing = G.swing_v(w.drives, corner)
+    swing = G.swing_v(w.drives(corner), corner)
     said = [f"pair {pr.name}, corner {corner}, of {path_p.name}: P is {w.p.plan.name}, N is "
             f"{w.n.plan.name} with the stimulus inverted; written at the accepted step "
             f"{run.step_s:.6g} s (the native run's timestep error {run.step_error_v:.3g} V, "

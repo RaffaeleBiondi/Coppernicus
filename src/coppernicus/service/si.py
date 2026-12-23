@@ -88,7 +88,9 @@ Method (owner rulings of Task 1.8 and of its fix round):
   (``range_solves_count``, ``range_cached_count``; Step E review W I2); before a solve or a sweep at an
   accuracy target, the skin factors of its loss estimate (``loss_quick_solves_count``: its cuts on the 4h
   mesh; ``loss_solves_count``: the first cuts of each of its ``loss_situation_count`` layer situations in
-  full; :mod:`coppernicus.engine.si.skin_situations`);
+  full; :mod:`coppernicus.engine.si.skin_situations`); at an accuracy target, the cells' calibration as an
+  upper estimate (``calibration_4h_to_solve_count``, ``calibration_reps_to_solve_count``:
+  :func:`extraction_estimate`);
   ``total_to_solve_count`` is the sum. ``quick`` counts the quick level's cuts (cached apart). Its time is
   :data:`SECONDS_PER_CUT` per solve counted (a 2h solve takes less), a figure measured on the
   synthetic boards of Tasks 1.5 and 1.8 (one process), not a bound. ``worker_memory_bytes`` is the
@@ -1033,6 +1035,14 @@ OWN_TEXT = (E.SOLVE_FAILED, E.SOLVE_TOO_LARGE)       # entries whose message nam
 OWN_HINT = (E.SOLVE_TOO_LARGE, E.SI_IBIS_INVALID, E.SI_IBIS_NOT_IN_LIBRARY)   # entries with their own hint
 
 
+#: The hint of a channel that does not bias its ECL driver (:func:`_ecl_levels`).
+ECL_BIAS_HINT = (
+    "confirm the part that biases the line under the channel's shunt_parts: a resistor to a confirmed "
+    "reference net goes to 0 V, one to another net needs its rail_v (the supply of a Thevenin pair, or the "
+    "termination voltage). rail_v is the same at every corner: if it follows the driver's supply, run the "
+    "typ corner only (driver: corners: [typ])")
+
+
 def _none_left(path: Path, entries: Sequence[Dict[str, Any]], verb: str = "extracted") -> ServiceError:
     """The one error when no channel asked for is left (each blocked or failed): every entry's
     message, the code the first of :data:`PRIORITY` among them, the hint covering each code
@@ -1041,6 +1051,10 @@ def _none_left(path: Path, entries: Sequence[Dict[str, Any]], verb: str = "extra
     text = " ".join(f"{b['message'] if b['code'] in OWN_TEXT else b['name'] + ': ' + b['message']}."
                     for b in entries)
     own = {b["code"]: b["hint"] for b in entries if b["code"] in OWN_HINT}   # it says which limit or file
+    blocked = [b["hint"] for b in entries if b["code"] == E.SI_CHANNEL_BLOCKED]
+    if ECL_BIAS_HINT in blocked:           # an ECL driver without its bias: the board is not what to fix
+        own[E.SI_CHANNEL_BLOCKED] = " Also: ".join(dict.fromkeys(
+            h if h == ECL_BIAS_HINT else HINTS[E.SI_CHANNEL_BLOCKED] for h in blocked))
     return ServiceError(next(c for c in PRIORITY if c in codes),
                         f"{path.name}: SI channel(s) not {verb}. {text}",
                         " Also: ".join(own.get(c, HINTS[c]) for c in PRIORITY if c in codes))
@@ -1108,6 +1122,11 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     distance's cuts (section merging: full extractions, shared by every channel with that layer situation)
     and, with ``material_ranges`` (si extract's D6 ranges), the 2h solves of the ranges (Step E review W I2;
     ``engine.si.variants.range_solves``), each from cache keys only; ``total_to_solve_count`` is their sum.
+    At an accuracy target also the cells' calibration (``calibration_4h_to_solve_count``,
+    ``calibration_reps_to_solve_count``), an upper estimate: the cells, and so their representatives, are
+    known only from the 8h profile, so every section's middle cut is counted once as a quick representative
+    and, where a leg can have a cell of more than CELL_REPS pieces (more sections than that, or one that is
+    not uniform), once on the 4h mesh.
     ``max_workers``: :func:`resolve_workers`' count, which :func:`workers_for_memory` keeps or lowers
     (``workers``, ``workers_why``, ``workers_warning``), from ``memory_budget_bytes`` (what set it:
     ``memory_budget_limited_by``); ``budget``: the one to use (None: read now).
@@ -1123,6 +1142,7 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     if fallback:
         settings = engine_extract.target_fallback_settings(settings)
     keys, rel_keys, cuts = {}, set(), {}                # keys: cache key -> its cut
+    four, reps = {}, {}                                 # a target's calibration: cache key -> its cut
     for leg in plan.legs:
         if leg.path.track_length_mm <= EPS_MM:
             continue
@@ -1135,6 +1155,12 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
         kind = "extraction" if settings.target_pct is None else "8h"     # a target: its 8h profile
         keys.update({cache_key(c, settings, kind=kind): c for c in cs.cuts.values()})
         cuts.update({c.key: c for c in cs.cuts.values()})
+        if settings.target_pct is not None:
+            of_reps = engine_extract.target_rep_settings(settings)
+            reps.update({cache_key(sec.cut, of_reps): sec.cut for sec in cs.sections})
+            if len(cs.sections) > CELL_REPS or not all(sec.uniform for sec in cs.sections):
+                level = engine_extract.SITUATION_LEVEL
+                four.update({cache_key(sec.cut, settings, kind=level): sec.cut for sec in cs.sections})
         if engine_extract._SECTMERGE:
             rel_keys |= relevance_cut_keys(cutter, cs.sections, settings)
     missing = [c for k, c in keys.items() if cache.get(k) is None]
@@ -1142,16 +1168,17 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     rel_todo = sum(1 for k in rel_keys if cache.get(k) is None)
     ranges = (range_solves(list(cuts.values()), stackup, settings, cache) if material_ranges else
               {"ranged_defaults_count": 0, "range_solves_count": 0, "range_cached_count": 0})
+    four_todo, reps_todo = (sum(1 for k in d if cache.get(k) is None) for d in (four, reps))
     situations, skins, quick_cuts, skin_cuts = 0, 0, [], []
     if loss_seen is not None and settings.target_pct is not None:
         situations, quick_cuts, skins, skin_cuts = expected_solves(
             list(cuts.values()), lambda c: engine_extract.skin_stored(c, settings, cache), loss_seen,
             (settings.etch_top_width_reduction_mm_per_mm, settings.etch_inner_base,
              settings.etch_base_by_layer))
-    total = todo + rel_todo + ranges["range_solves_count"] + len(quick_cuts) + skins
+    total = todo + rel_todo + four_todo + reps_todo + ranges["range_solves_count"] + len(quick_cuts) + skins
     # A target's profile (8h) is light: its heavy solves are the cells' representatives (2h), any of the cuts.
     finest = engine_extract.finest_refinement(settings)
-    heavy = missing if settings.target_pct is None or not missing else list(cuts.values())
+    heavy = missing if settings.target_pct is None or not (missing or reps_todo) else list(cuts.values())
     largest = max((cut_bytes(c, settings.mesh, finest) for c in heavy), default=0.0)
     budget = memory_budget() if budget is None else budget
     workers, why, memory_warning = workers_for_memory(max_workers, todo, largest, budget)
@@ -1169,8 +1196,11 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     if settings.target_pct is not None:
         text = (f"{len(plan.legs)} leg(s), accuracy target: {len(keys)} distinct cut(s) at the default "
                 "window "
-                f"for the 8h profile, {cached} cached: {todo} to solve, then up to {CELL_REPS} quick "
-                "representatives per cell (the cells are known once the profile is)")
+                f"for the 8h profile, {cached} cached: {todo} to solve; then the cells' calibration, an "
+                "upper estimate for the cuts at the default window (the cells are known once the profile "
+                f"is; window growth and subdivision add cuts): at most {four_todo} 4h solve(s) and at most "
+                f"{reps_todo} quick representative(s) (up to {CELL_REPS} per cell, more where the 4h / 8h "
+                "ratios differ)")
     if rel_keys:
         text += (f"; {len(rel_keys)} relevance-distance cut(s) (section merging: full extractions, shared by "
                  f"every channel with that layer situation), {rel_todo} to solve")
@@ -1193,6 +1223,7 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
         text += f"; warning: {memory_warning}"
     return {"legs": len(plan.legs), "distinct_cuts": len(keys), "cached_cuts": cached, "cuts_to_solve": todo,
             "relevance_cut_count": len(rel_keys), "relevance_to_solve_count": rel_todo, **ranges,
+            "calibration_4h_to_solve_count": four_todo, "calibration_reps_to_solve_count": reps_todo,
             "loss_situation_count": situations, "loss_quick_solves_count": len(quick_cuts),
             "loss_solves_count": skins,
             "loss_worker_memory_bytes": int(skin_largest),
@@ -2183,6 +2214,7 @@ class PreparedChannel:
     # driver's own edge as build_stimulus takes it ({"edge_10_90_s": ...} or {"ramp_0_100_s": ...})
     ends_for: Optional[Callable[[Any], Any]] = field(default=None, repr=False, compare=False)
     edge: Dict[str, float] = field(default_factory=dict)
+    ecl: Any = None                         # 0.7.0: this corner's DriverModel when it is of ECL type
 
 
 def _segmentation_pct(settings: ExtractorSettings, inputs) -> Optional[float]:
@@ -2610,13 +2642,14 @@ def drive_ends(r: PreparedChannel, corner: str, drive: str = "own", *, delay_s: 
     (``engine.si.build.ChannelEnds``, the ``Stimulus``). ``drive``: "own", the channel's stimulus;
     "inverted", its complement (a pair's N line, prepared with P's stimulus); "low" or "high", held by the
     driver's own model for the whole run (a victim); "rise" or "fall", one edge of the driver's own speed
-    starting at ``delay_s`` (an aggressor)."""
+    starting at ``delay_s`` (an aggressor). "own" and "inverted" start ``delay_s`` later too (the launch
+    delay between a pair's two pins, :func:`pair_launch_delays`)."""
     from coppernicus.engine.si import stimulus as ST
     if drive not in DRIVES:
         raise ValueError(f"drive must be one of {', '.join(DRIVES)}, not {drive!r}")
     v = r.views.get(corner, r)
     if drive in ("own", "inverted"):
-        stim = v.stimulus if drive == "own" else ST.complement(v.stimulus)
+        stim = ST.delayed(v.stimulus if drive == "own" else ST.complement(v.stimulus), delay_s)
     elif drive in ("low", "high"):
         stim = ST.hold(drive, v.window_stop_s)
     else:                                                  # the ramp ends inside the stimulus' own stop
@@ -2625,6 +2658,25 @@ def drive_ends(r: PreparedChannel, corner: str, drive: str = "own", *, delay_s: 
                                   "stop_s": float(delay_s) + v.window_stop_s + room}, **v.edge)
         stim = stim if drive == "rise" else ST.complement(stim)
     return v.ends_for(stim), stim
+
+
+def pair_launch_delays(p: PreparedChannel, n: PreparedChannel, corner: str) -> Tuple[float, float, List[str]]:
+    """How much later than the stimulus the drivers of a pair's P and N launch at ``corner`` (s, one of them
+    0), from the [Diff Pin] of their IBIS file, and what to tell the user. The file's delay is that of the
+    non-inverting pin after the inverting one (IBIS 8.0 section 5); it is used whichever of the two P
+    is on."""
+    a, b = (r.ibis["driver"].get("diff_pin") if r.ibis else None for r in (p, n))
+    if a is None and b is None:
+        return 0.0, 0.0, []
+    pins = [r.channel.driver.pin for r in (p, n)]
+    if (a is None or b is None or a["other_pin"] != b["pin"] or b["other_pin"] != a["pin"]
+            or _split_pin(pins[0])[0] != _split_pin(pins[1])[0]):
+        return 0.0, 0.0, [f"{pins[0]} and {pins[1]} are not the two pins of one [Diff Pin] row of their IBIS "
+                          "file: no launch delay between them is taken from it"]
+    notes = [] if a["non_inverting"] else [
+        f"[Diff Pin]: {pins[0]} (P) is the inverting pin of its pair and {pins[1]} (N) the non-inverting one"]
+    late = a["tdelay_s"][corner] * (1.0 if a["non_inverting"] else -1.0)
+    return max(late, 0.0), max(-late, 0.0), notes
 
 
 def _measure_corner(r: PreparedChannel, acc, corner: str) -> Tuple[Dict[str, Any], List[Any]]:
@@ -3099,6 +3151,14 @@ IBIS_ASSUMPTIONS = (
 )
 
 
+#: Added for a channel whose driver is an ECL model.
+ECL_ASSUMPTION = (
+    "ECL driver: its [Pullup] and [Pulldown] both refer to its supply (IBIS 8.0 section 6.1), so its swing "
+    "and its low and high levels are the two DC levels of its pin on this channel, held low and held high, "
+    "with the channel's own termination; a channel that gives it no DC path to a lower voltage is not "
+    "solved.")
+
+
 class _IbisProblem(ChannelBlocked):
     """A channel the IBIS production path cannot solve: its code (si_ibis_invalid blocks it,
     si_ibis_not_in_library leaves it not judged), the text and the hint of the problem itself. ``cause``: the
@@ -3325,6 +3385,49 @@ def _ibis_end_warnings(built: Dict[str, Any], ends: Dict[str, Dict[str, _IbisEnd
     return [f"{', '.join(dict.fromkeys(who))}: {w}" for w, who in labels.items()], said
 
 
+def _ecl_levels(built, end: _IbisEnd) -> Tuple[float, float]:
+    """An ECL driver's two levels at its pin on the built channel (``engine.si.ibis.ecl``); a channel that
+    does not bias it is blocked: its waveform would come from the tables' leakage."""
+    from coppernicus.engine.si.ibis.ecl import EclBiasError, ecl_bias
+    try:
+        b = ecl_bias(built.circuit, f"drv.{end.pin}", built.probes[end.pin], end.driver)
+    except EclBiasError as e:
+        raise _IbisProblem(E.SI_CHANNEL_BLOCKED, f"driver {end.pin} at the {end.corner} corner: {e}",
+                           ECL_BIAS_HINT) from None
+    return b.v_low_v, b.v_high_v
+
+
+def ecl_pair_levels(built, p: PreparedChannel, n: PreparedChannel, corner: str) -> None:
+    """Two ECL drivers in the circuit of their pair (``engine.si.build_group.BuiltGroup``): checked there,
+    with what is between the lines, and their levels at ``corner`` set to those they have in it (each
+    channel's own were found with the other line absent). Nothing for other drivers. Raises
+    :class:`ChannelBlocked` when one is cut off."""
+    from coppernicus.engine.si.ibis.ecl import EclBiasError, ecl_pair_bias
+    views = [r.views.get(corner, r) for r in (p, n)]
+    if any(v.ecl is None for v in views):
+        return
+    lines = [(f"drv.{v.channel.driver.pin}", built.probes[v.plan.name][v.channel.driver.pin], v.ecl)
+             for v in views]
+    try:
+        levels = ecl_pair_bias(built.circuit, lines)
+    except EclBiasError as e:
+        raise ChannelBlocked(E.SI_CHANNEL_BLOCKED, f"at the {corner} corner: {e}") from None
+    for v, (low, high) in zip(views, levels):
+        v.v_low_v, v.v_high_v = low, high
+
+
+def _ecl_rail_warnings(shunt_parts, pin: str, buffers: Mapping[str, Any]) -> List[str]:
+    """An ECL driver's levels follow its supply, which is another at each corner; a termination's
+    ``rail_v`` is one number: said, with both."""
+    rails = {p.other_net: p.rail_v for p in shunt_parts if p.rail_v and p.element == "R"}
+    supply = {c: b.pullup_ref_v for c, b in buffers.items() if b.ecl}
+    if not rails or len(set(supply.values())) < 2:
+        return []
+    return [f"driver {pin} (ECL): its supply is " + ", ".join(f"{v:g} V ({c})" for c, v in supply.items())
+            + ", while " + ", ".join(f"{n} stays at {v:g} V" for n, v in rails.items())
+            + " at every corner (rail_v): right only if that voltage does not follow the driver's supply"]
+
+
 def _ibis_end_doc(end: _IbisEnd) -> Dict[str, Any]:
     """One end's model at its corner, for the document: C_comp and the package with the columns used,
     the levels, the pad's mapping; a receiver's thresholds and overshoot limits with their sources."""
@@ -3335,8 +3438,9 @@ def _ibis_end_doc(end: _IbisEnd) -> Dict[str, Any]:
            "package": None if pkg is None else {"r_ohm": pkg.r_ohm, "l_h": pkg.l_h, "c_f": pkg.c_f,
                                                 "source": pkg.source, "columns": dict(pkg.columns)},
            "package_model": ap.package_model or None, "pin_layout": ap.pin_layout,
-           "pin_mapping": ap.pin_mapping,
-           "v_low_v": float(buf.pulldown_ref_v), "v_high_v": float(buf.pullup_ref_v)}
+           "pin_mapping": ap.pin_mapping}
+    if not buf.ecl:                        # an ECL driver's levels are the channel's (_ecl_levels)
+        doc.update(v_low_v=float(buf.pulldown_ref_v), v_high_v=float(buf.pullup_ref_v))
     if end.role == "driver":
         doc["reduced_accuracy_reasons"] = list(end.driver.reduced_accuracy_reasons)
     return doc
@@ -3520,8 +3624,11 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
             if ap is not None and ap.overshoot is not None:
                 overshoot[c][x.pin] = ap.overshoot
         buf = ends[c][d.pin].buffer if d.model else None
-        levels[c] = ((float(buf.pulldown_ref_v), float(buf.pullup_ref_v)) if buf is not None
-                     else (d.simple.v_low_v, d.simple.v_high_v))
+        if buf is not None and buf.ecl:
+            levels[c] = _ecl_levels(built[c], ends[c][d.pin])
+        else:
+            levels[c] = ((float(buf.pulldown_ref_v), float(buf.pullup_ref_v)) if buf is not None
+                         else (d.simple.v_low_v, d.simple.v_high_v))
         starts[c] = so.start_step(built[c].circuit, t_r_c[c], opts.timestep_factor)
     circuit = built[first].circuit
     total = math.fsum(t for _, t in so.line_delays(circuit))
@@ -3564,7 +3671,11 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
     if said is not None:
         said(plan.name, dict(estimate, stage="transient", text=f"{plan.name}: {t_text}"))
     end_warn, replaced = _ibis_end_warnings(built, ends)
-    common = [*IBIS_ASSUMPTIONS, t_r_note, f"copper at {temp_c:g} degC ({temp_from})", *loss_notes]
+    if d.model:
+        warnings += _ecl_rail_warnings(inputs.shunt_parts, d.pin, {c: ends[c][d.pin].buffer for c in corners})
+    ecl = d.model and ends[first][d.pin].buffer.ecl
+    common = [*IBIS_ASSUMPTIONS, *([ECL_ASSUMPTION] if ecl else []), t_r_note,
+              f"copper at {temp_c:g} degC ({temp_from})", *loss_notes]
 
     def own_notes(c: str) -> List[str]:
         """The corner's own stimulus, element (C_comp, package) and assembly notes."""
@@ -3604,10 +3715,22 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
                                    overshoot=overshoot[c],
                                    segmentation_pct_of_swing=_segmentation_pct(settings, inputs),
                                    line_pieces=_line_pieces(settings, inputs, built[c]),
-                                   ends_for=ends_for(c), edge=edges[c])
+                                   ends_for=ends_for(c), edge=edges[c],
+                                   ecl=ends[c][d.pin].driver if ecl else None)
     doc = _ibis_ends_doc(ch, files, ends, corners, stims, t_r_c, notes, levels, thresholds, overshoot)
     return dataclasses.replace(views[first], t_r_s=t_r, t_r_note=t_r_note, views=views, order=order, ibis=doc,
                                extracted=extracted, assumptions=assumptions)     # every corner's: the solve's
+
+
+def _diff_pin_doc(files: _IbisFiles, assembled) -> Dict[str, Any]:
+    """{"diff_pin": ...} of a driver's pad that the file's [Diff Pin] names; {} for any other."""
+    comp = next((c for c in files.index.components if c.name == assembled.component), None)
+    row = comp.diff_pin(assembled.ibis_pin) if comp is not None and assembled.ibis_pin else None
+    if row is None:
+        return {}
+    first = assembled.ibis_pin == row.pin
+    return {"diff_pin": {"pin": assembled.ibis_pin, "other_pin": row.inv_pin if first else row.pin,
+                         "non_inverting": first, "tdelay_s": {c: row.tdelay_s(c) for c in IBIS_CORNERS}}}
 
 
 def _ibis_ends_doc(ch: SiChannel, files, ends, corners, stims, t_r_c, notes, levels, thresholds,
@@ -3625,7 +3748,7 @@ def _ibis_ends_doc(ch: SiChannel, files, ends, corners, stims, t_r_c, notes, lev
     if d.model:
         ap = ends[corners[0]][d.pin].assembled
         driver = {"pin": d.pin, "kind": "ibis", "model": d.model, "file": files[d.model].file,
-                  "component": ap.component, "buffer": ap.model_name}
+                  "component": ap.component, "buffer": ap.model_name, **_diff_pin_doc(files[d.model], ap)}
     else:
         s = d.simple
         driver = {"pin": d.pin, "kind": "simple", "r_out_ohm": s.r_out_ohm, "v_high_v": s.v_high_v,

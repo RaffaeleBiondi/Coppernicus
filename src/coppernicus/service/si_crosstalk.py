@@ -293,6 +293,7 @@ class _Circuits:
     stop_s: float
     victims: Tuple[str, ...] = ()
     across: Tuple[Any, ...] = ()
+    pairs: Tuple[Tuple[str, str], ...] = ()    # each pair's P and N
     steps: int = 0
     built: Dict[RunSpec, Any] = field(default_factory=dict)
 
@@ -301,11 +302,14 @@ class _Circuits:
         moves = {m.channel: m for m in spec.moves}
         other = X.HIGH if spec.victim_state == X.LOW else X.LOW
         states = dict(zip(self.victims, (spec.victim_state, other)))
+        late: Dict[str, float] = {}                    # an aggressor pair's own ([Diff Pin])
+        for p, n in self.pairs:
+            late.update(zip((p, n), S.pair_launch_delays(self.channels[p], self.channels[n], spec.corner)))
         out = []
         for name, r in self.channels.items():
             m = moves.get(name)
             drive = states.get(name) or (m.direction if m is not None else "low")
-            out.append(G.Member(r, drive, 0.0 if m is None else m.delay_s))
+            out.append(G.Member(r, drive, 0.0 if m is None else m.delay_s + late.get(name, 0.0)))
         return out
 
 
@@ -517,11 +521,10 @@ def _prepare(ctx: Context, plan: GroupPlan, chosen: Sequence[str], held: Sequenc
     corners.sort(key=lambda c: min(G.view(r, c).t_r_s for r in channels.values()))      # stable
     order = sorted(specs, key=lambda s: corners.index(s.corner))
     engine = _Circuits(channels, coupled, 0.0, tuple(own),
-                       tuple(a.inputs() for x in whole for a in x.across))
+                       tuple(a.inputs() for x in whole for a in x.across), tuple(x.names for x in whole))
     engine.stop_s = max(G.window_s(engine.members(s)) for s in specs)
     members = engine.members(order[0])
-    built = engine.built[order[0]] = G.build(ctx, coupled, members, corners[0],
-                                                      across_parts=engine.across)
+    built = engine.built[order[0]] = _built(ctx, engine, order[0])
     transient = G.transient_estimate(built, G.start_step_s(ctx, built, members, corners[0]), engine.stop_s,
                                      len(specs))
     engine.steps = transient["steps"]
@@ -542,9 +545,14 @@ def _prepare(ctx: Context, plan: GroupPlan, chosen: Sequence[str], held: Sequenc
 
 def _circuit(ctx: Context, prepared: PreparedGroup, spec: RunSpec) -> Any:
     """The circuit of a run (``engine.si.build_group.BuiltGroup``); only the first one is kept."""
-    x: _Circuits = prepared.engine
-    return x.built.get(spec) or G.build(ctx, x.coupled, x.members(spec), spec.corner,
-                                          across_parts=x.across)
+    return prepared.engine.built.get(spec) or _built(ctx, prepared.engine, spec)
+
+
+def _built(ctx: Context, x: _Circuits, spec: RunSpec) -> Any:
+    out = G.build(ctx, x.coupled, x.members(spec), spec.corner, across_parts=x.across)
+    for p, n in x.pairs:                               # with what is between the pair's lines
+        S.ecl_pair_levels(out, x.channels[p], x.channels[n], spec.corner)
+    return out
 
 
 def _solve_run(ctx: Context, plan: GroupPlan, prepared: PreparedGroup, spec: RunSpec,

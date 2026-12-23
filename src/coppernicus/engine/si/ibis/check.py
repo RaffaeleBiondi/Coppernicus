@@ -101,7 +101,8 @@ TOP_KEYWORDS = {
                             "[Pin] and [Package])"),
     "model selector": (USED, "a buffer choice: the first entry is the default, the others the alternatives"),
     "end": (USED, "the end of the file: keywords after it are not read"),
-    "diff pin": (UNSUPPORTED, "differential pin pairs are not read in 0.6 (single-ended channels)"),
+    "diff pin": (USED, "the inverting pin of each differential pair and the launch delay between the two "
+                       "(vdiff is not used)"),
     "series pin mapping": (UNSUPPORTED, "series models are not supported in 0.6"),
     "alternate package models": (UNSUPPORTED, "unsupported in 0.6: the component's [Package Model] alone is "
                                               "used"),
@@ -291,12 +292,13 @@ class PinReport:
 @dataclass(frozen=True)
 class ComponentReport:
     """A [Component]: its [Package Model] ("" none) and the name of the file defining it (None: no
-    [Package Model], or no file read defines it), and its pins."""
+    [Package Model], or no file read defines it), its pins and its differential pairs of pins."""
 
     name: str
     package_model: str
     package_model_file: Optional[str]
     pins: tuple = ()
+    diff_pins: tuple = ()                 # model.DiffPin, one per [Diff Pin] row read
 
 
 @dataclass(frozen=True)
@@ -538,7 +540,8 @@ def inspect_ibis(index: IbisIndex, *, package_indexes: Sequence[IbisIndex] = (),
                 pidx = next(i for i in package_indexes if named in i.packages)
                 external[named] = _package_model(cache.package_model(named, [pidx]), pidx.file)
         components.append(ComponentReport(comp.name, named, where if named else None,
-                                          _pins(index, comp, package_indexes, cache)))
+                                          _pins(index, comp, package_indexes, cache),
+                                          tuple(comp.diff_pins)))
     if components:
         assumptions.append("the package of each [Pin] row at each corner is assemble_pin's (IBIS 8.0 "
                            "section 7.2 precedence; [Package] paired by magnitude, the coordinator's Step D "

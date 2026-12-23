@@ -68,7 +68,9 @@ TRIAL_NOTE = ("technical trial: the buffers are not known to be the pair's real 
 
 ASSUMPTIONS = (
     "P and N are driven by two single-ended buffers: P gets its channel's stimulus, N the same stimulus "
-    "inverted, starting at the same time, each on its own channel's buffer. A true differential buffer (its "
+    "inverted, each on its own channel's buffer. They start at the same time, unless their IBIS file's "
+    "[Diff Pin] gives a delay between the two pins (launch_delay_p_s, launch_delay_n_s: it is in the skew). "
+    "A true differential buffer (its "
     "common-mode control, its skew between outputs) is not modelled.",
     "The waveforms are a technical trial (technical_trial): a project has no way yet to say that a model is "
     "the pair's real driver. With another buffer the impedances and the lines' delays hold, the voltages, "
@@ -165,7 +167,8 @@ class PairReceiver:
 class PairCorner:
     """One corner's accepted run and its receivers. ``step_error_within_target`` None: no target known.
     ``merge_error_v``: what joining and lumping short coupled sections can move a voltage by; the skew's
-    ``skew_step_error_s`` holds both errors."""
+    ``skew_step_error_s`` holds both errors. ``launch_s``: how much later than the stimulus P's and N's
+    drivers start (their IBIS file's [Diff Pin])."""
     corner: str
     step_s: float
     step_error_v: float
@@ -173,6 +176,7 @@ class PairCorner:
     step_error_within_target: Optional[bool] = None
     warnings: List[str] = field(default_factory=list)
     merge_error_v: float = 0.0
+    launch_s: Tuple[float, float] = (0.0, 0.0)
 
 
 @dataclass
@@ -380,6 +384,7 @@ def pair_doc(r: PairResult, files: Optional[Mapping[str, str]] = None) -> Dict[s
     corners = {c.corner: {"step_s": c.step_s, "step_error_v": _f(c.step_error_v),
                           "step_error_within_target": c.step_error_within_target,
                           "merge_error_v": _f(c.merge_error_v),
+                          "launch_delay_p_s": c.launch_s[0], "launch_delay_n_s": c.launch_s[1],
                           "receivers": [_receiver_doc(x) for x in c.receivers], "warnings": list(c.warnings)}
                for c in r.corners}
     return {
@@ -485,7 +490,9 @@ def _pair_lines(p: Mapping[str, Any]) -> List[str]:
                    + (", short stretch, not judged" if s["verdict"] == SHORT else ""))
     for name, c in p["corners"].items():
         out.append(f"  corner {name}: step {_num(c['step_s'], '.4g', 1e12)} ps, step error "
-                   f"{_num(c['step_error_v'], '.3g', 1e3)} mV")
+                   f"{_num(c['step_error_v'], '.3g', 1e3)} mV"
+                   + "".join(f"; {x.upper()} launches {_num(late, '.4g', 1e12)} ps later ([Diff Pin])"
+                             for x in "pn" if (late := c.get(f"launch_delay_{x}_s"))))
         for x in c["receivers"]:
             error = x.get("skew_error_s")
             skew = (_num(x["skew_s"], ".4g", 1e12)

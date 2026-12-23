@@ -1464,6 +1464,15 @@ def linearized_matrices(circuit: Circuit, at_v=None) -> Tuple[sp.csr_matrix, sp.
     return g, cm, unknowns
 
 
+def operating_point(circuit: Circuit) -> Dict[str, float]:
+    """The node voltages (V) of the DC operating point at t = 0, as :func:`simulate` starts from: capacitors
+    open, inductors and lines as shorts, sources and k(t) at their t = 0 values. Raises CircuitError when a
+    node has no path at DC."""
+    devices, n = _compile(circuit)
+    x = _linearization_point(circuit, devices, n, None)
+    return {GROUND: 0.0, **{nm: float(v) for nm, v in zip(circuit.nodes, x)}}
+
+
 def _linearization_point(circuit: Circuit, devices: Sequence[Device], n: int, at_v) -> np.ndarray:
     """The unknowns at which :func:`linearized_matrices` linearizes the nonlinear devices: the given
     node voltages (branch currents 0), or the operating point at t = 0. The excitations are sampled
@@ -1502,7 +1511,10 @@ def _linearization_point(circuit: Circuit, devices: Sequence[Device], n: int, at
         d.stamp_dc(a_dc, b_dc)
     if excitations:
         b_dc += _excitation_matrix(excitations, n) @ s0
-    newton = _Newton([d for d in devices if d.nonlinear], n, circuit)
+    nonlinear = [d for d in devices if d.nonlinear]
+    if not nonlinear:
+        return _factor(a_dc.matrix(n), "the initial operating point").solve(b_dc)
+    newton = _Newton(nonlinear, n, circuit)
     return newton.solve("dc", a_dc.matrix(n), b_dc, np.zeros(n), 0.0, None, "the initial operating point")
 
 
