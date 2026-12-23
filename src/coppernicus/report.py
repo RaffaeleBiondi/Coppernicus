@@ -1435,6 +1435,7 @@ SI_XT_NOISE = (("simulated_v", "Simulated peak", "n-sim"), ("coupling_error_v", 
                ("left_out_v", "Left out (estimate)", "n-left"),
                ("elsewhere_v", "Brought from elsewhere (estimate)", "n-else"),
                ("chains_v", "Passed on from line to line (estimate)", "n-chain"),
+               ("pads_vias_v", "At pads and vias (estimate)", "n-pads"),
                ("unseen_v", "Unseen copper (bound)", "n-unseen"))
 #: Categorical colours of si_plots.css (--s0 ... --s7): an aggressor past them is drawn muted.
 SI_COLORS = 8

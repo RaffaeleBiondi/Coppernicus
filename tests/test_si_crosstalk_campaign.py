@@ -84,7 +84,8 @@ def test_noise_picked_up_away_from_the_victim_is_detected_and_held(cache):
 @needs_rust
 def test_copper_outside_the_window_and_a_chain_stay_under_the_judgement(cache):
     for words in (("outside a 2 mm window, quiet P0+M0,", "microstrip, gap 0.1, 100 mm, 0.3 ns, 10"),
-                  ("chain over three parts, passed on", "microstrip, gap 0.1, 100 mm, 0.3 ns, 10")):
+                  ("chain over three parts, passed on", "microstrip, gap 0.1, 100 mm, 0.3 ns, 10"),
+                  ("chain over three parts, passed on", "stripline, gap 0.1, 150 mm, 0.5 ns, 10")):
         o = Q.judged(_named(Q.gaps(), *words), cache)
         print(Q.table([o]))
         assert 0 < o.ratio < 1

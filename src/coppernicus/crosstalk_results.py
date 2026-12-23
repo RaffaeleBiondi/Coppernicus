@@ -23,6 +23,8 @@ coupled sections and of the time step from the run (:class:`NoiseParts` holds th
 * ``elsewhere_v``: a net that runs beside other lines away from the victim (``elsewhere_mm`` > 0) can bring
   their noise along, simulated, left out or quiet: it counts once more;
 * ``chains_v``: in a stripline, noise passed on from line to line, :data:`STRIPLINE_CHAIN_SHARE` of a swing;
+* ``pads_vias_v``: the coupling at the pads and vias, and along the track that is in no coupled section: the
+  simulation couples only track beside track. Not given: not known, so nothing passes;
 * ``unseen_v``: the bound on the copper not looked at.
 
 The estimates are the ranking's, those of a line matched at both ends. At an open receiver the far-end noise
@@ -133,6 +135,7 @@ class NoiseParts:
     left_out_v: Optional[float]
     elsewhere_v: Optional[float]
     chains_v: Optional[float]
+    pads_vias_v: Optional[float]
     unseen_v: Optional[float]
 
     NAMES = {"simulated_v": "the simulated peak", "coupling_error_v": "the coupling error",
@@ -141,6 +144,7 @@ class NoiseParts:
              "left_out_v": "the noise of the nets left out",
              "elsewhere_v": "the noise the neighbours bring from elsewhere",
              "chains_v": "the noise passed on from line to line",
+             "pads_vias_v": "the coupling at pads and vias",
              "unseen_v": "the bound on the copper not looked at"}
     ERRORS = ("coupling_error_v", "merge_error_v", "step_error_v", "hidden_v")
 
@@ -380,7 +384,8 @@ STRIPLINE_CHAIN_SHARE = 0.01
 
 
 def added_noise(aggressors: Sequence[Mapping[str, Any]], *, left_out_total_v: Optional[float],
-                unseen_bound_v: Optional[float], ends_factor: Optional[float], stripline: Optional[bool]
+                unseen_bound_v: Optional[float], ends_factor: Optional[float], stripline: Optional[bool],
+                largest_swing_v: Optional[float], pads_vias_v: Optional[float]
                 ) -> Dict[str, Optional[float]]:
     """What is added to a victim's simulated peak besides the errors of the run itself (V, by the names of
     :class:`NoiseParts`; module docstring). A part is None when something it needs is not known: then nothing
@@ -389,7 +394,9 @@ def added_noise(aggressors: Sequence[Mapping[str, Any]], *, left_out_total_v: Op
     ``aggressors``: the ranked nets as the document has them (:func:`aggressor_doc`), a simulated one with
     ``hidden_by`` when a line between it and the victim is not in the simulation; ``left_out_total_v`` and
     ``unseen_bound_v``: the ranking's; ``ends_factor``: :func:`ends_factor`'s; ``stripline``: the victim runs
-    beside another net on an inner layer."""
+    beside another net on an inner layer; ``largest_swing_v``: of every net that may switch, those the ranking
+    does not list included (a chain can start at one); ``pads_vias_v``: at an open receiver, None when it was
+    not worked out (never 0 for that)."""
     simulated = [a for a in aggressors if a.get("state") == SIMULATED]
     others = _left_out(aggressors)
 
@@ -404,13 +411,13 @@ def added_noise(aggressors: Sequence[Mapping[str, Any]], *, left_out_total_v: Op
     away = [a.get("elsewhere_mm") for a in aggressors]
     elsewhere = (_sum([whole_noise_v(a) for a, mm in zip(aggressors, away) if mm > 0.0])
                  if all(_finite(mm) for mm in away) else None)
-    swings = [a.get("swing_v") for a in aggressors if a.get("state") != QUIET]
     chains: Optional[float] = 0.0 if stripline is False else None
-    if stripline is True and _sum(swings) is not None:
-        chains = STRIPLINE_CHAIN_SHARE * max(swings, default=0.0)
+    if stripline is True and _finite(largest_swing_v):
+        chains = STRIPLINE_CHAIN_SHARE * largest_swing_v
     return {"coupling_error_v": scaled(_sum([_simulated_error_v(a) for a in simulated])),
             "hidden_v": scaled(_sum([whole_noise_v(a) for a in simulated if a.get("hidden_by")])),
             "left_out_v": scaled(left), "elsewhere_v": scaled(elsewhere), "chains_v": chains,
+            "pads_vias_v": pads_vias_v if _finite(pads_vias_v) else None,
             "unseen_v": scaled(PEAK_TO_OPEN_END * unseen_bound_v if _finite(unseen_bound_v) else None)}
 
 
@@ -433,7 +440,8 @@ def _noise_parts(group: Mapping[str, Any], factor: Optional[float], run: Mapping
     key = "peak_above_v" if run["victim_state"] == LOW else "peak_below_v"
     added = added_noise(group["aggressors"], left_out_total_v=group.get("left_out_total_v"),
                         unseen_bound_v=group.get("unseen_bound_v"), ends_factor=factor,
-                        stripline=group.get("stripline"))
+                        stripline=group.get("stripline"), largest_swing_v=group.get("largest_swing_v"),
+                        pads_vias_v=group.get("pads_vias_v"))
     return NoiseParts(simulated_v=None if end is None else end.get(key),
                       merge_error_v=run.get("merge_error_v"), step_error_v=run.get("step_error_v"), **added)
 
@@ -442,9 +450,9 @@ def judge_group(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, 
                 limit_v: Optional[float] = None, *, super_quick: bool = False
                 ) -> Tuple[List[NoiseVerdict], Optional[Dict[str, Any]], Optional[NoiseParts]]:
     """(entries, worst, its noise) of a group in the document's shape (``name``, ``victim``, ``aggressors``,
-    ``runs``, ``left_out_total_v``, ``unseen_bound_v``, ``stripline``, ``doubts``), judged with
-    ``thresholds`` (corner -> receiver -> its thresholds). ``worst``: the run and receiver with the largest
-    simulated peak towards the threshold.
+    ``runs``, ``left_out_total_v``, ``unseen_bound_v``, ``stripline``, ``largest_swing_v``,
+    ``pads_vias_v``, ``doubts``), judged with ``thresholds`` (corner -> receiver -> its thresholds).
+    ``worst``: the run and receiver with the largest simulated peak towards the threshold.
     With no run, or a receiver a run does not have, its entries are not judged."""
     receivers, runs = group["victim"]["receivers"], group["runs"]
     if not runs:
@@ -503,19 +511,20 @@ def group_doc(*, name: str, victim: Mapping[str, Any], aggressors: Sequence[Mapp
               limit_v: Optional[float] = None, super_quick: bool = False, find_only: bool = False,
               waveform_csv: str = "", waveform_png: str = "", assumptions: Sequence[str] = (),
               warnings: Sequence[str] = (), doubts: Sequence[str] = (),
-              added_lines: Sequence[Mapping[str, Any]] = (), stripline: Optional[bool] = None
-              ) -> Dict[str, Any]:
+              added_lines: Sequence[Mapping[str, Any]] = (), stripline: Optional[bool] = None,
+              largest_swing_v: Optional[float] = None, pads_vias_v: Optional[float] = None) -> Dict[str, Any]:
     """One group of the document, judged. ``find_only``: only its neighbours were ranked. ``doubts``: what
     keeps the simulation itself from being complete; with one, nothing passes. ``added_lines``: the lines in
-    the simulation because they run between the victim and an aggressor. ``stripline``: as
-    :func:`added_noise`'s (None: not known, nothing passes). ``hidden_aggressors`` is read from
-    the ``hidden_by`` of the simulated nets."""
+    the simulation because they run between the victim and an aggressor. ``stripline``,
+    ``largest_swing_v`` and ``pads_vias_v``: as :func:`added_noise`'s (None: not known).
+    ``hidden_aggressors`` is read from the ``hidden_by`` of the simulated nets."""
     thresholds = thresholds or {}
     g: Dict[str, Any] = {
         "name": name, "victim": dict(victim), "verdict": NOT_JUDGED, "verdict_note": FIND_ONLY_NOTE,
         "aggressors": [dict(a) for a in aggressors], "max_aggressors": max_aggressors,
         "left_out_total_v": left_out_total_v, "unseen_bound_v": unseen_bound_v,
-        "stripline": stripline, "doubts": list(dict.fromkeys(doubts)),
+        "stripline": stripline, "largest_swing_v": largest_swing_v, "pads_vias_v": pads_vias_v,
+        "doubts": list(dict.fromkeys(doubts)),
         "added_lines": [dict(a) for a in added_lines],
         "hidden_aggressors": [{"net": a["net"], "channel": a.get("channel"),
                                "hidden_by": list(a["hidden_by"]), "noise_v": whole_noise_v(a)}
@@ -651,7 +660,8 @@ def crosstalk_text(doc: Mapping[str, Any]) -> List[str]:
                          f"{_mv(n['coupling_error_v'])}, joining {_mv(n.get('merge_error_v'))}, step error "
                          f"{_mv(n['step_error_v'])}, hidden {_mv(n.get('hidden_v'))}, not simulated "
                          f"{_mv(n['left_out_v'])}, from elsewhere {_mv(n.get('elsewhere_v'))}, line to line "
-                         f"{_mv(n.get('chains_v'))}, not looked at {_mv(n['unseen_v'])}; estimates taken at "
+                         f"{_mv(n.get('chains_v'))}, pads and vias {_mv(n.get('pads_vias_v'))}, not "
+                         f"looked at {_mv(n['unseen_v'])}; estimates taken at "
                          f"an open receiver, x {_num(g['ends_factor'], '.3g')})")
         for run in g["runs"]:
             lines += [f"    {run['label']}: {e['probe']} ({e['end']} end) held at {_num(e['level_v'])} V, "

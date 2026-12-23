@@ -30,17 +30,17 @@ AT = {"group": "G", "probe": "U2.1", "corner": "typ", "aggressor_edge": "rising"
 
 
 def _parts(simulated, coupling=0.02, step=0.01, left_out=0.05, unseen=0.02, merge=0.0, hidden=0.0,
-           elsewhere=0.0, chains=0.0):
+           elsewhere=0.0, chains=0.0, pads=0.0):
     return X.NoiseParts(simulated_v=simulated, coupling_error_v=coupling, merge_error_v=merge,
                         step_error_v=step, hidden_v=hidden, left_out_v=left_out, elsewhere_v=elsewhere,
-                        chains_v=chains, unseen_v=unseen)
+                        chains_v=chains, pads_vias_v=pads, unseen_v=unseen)
 
 
 def _judge(simulated, coupling=0.02, step=0.01, left_out=0.05, unseen=0.02, *, merge=0.0, hidden=0.0,
-           elsewhere=0.0, chains=0.0, state="low", level=None, **kw):
+           elsewhere=0.0, chains=0.0, pads=0.0, state="low", level=None, **kw):
     kw.setdefault("thresholds", TH)
     level = (0.0 if state == "low" else 3.3) if level is None else level
-    parts = _parts(simulated, coupling, step, left_out, unseen, merge, hidden, elsewhere, chains)
+    parts = _parts(simulated, coupling, step, left_out, unseen, merge, hidden, elsewhere, chains, pads)
     return X.judge_noise(parts, victim_state=state, level_v=level, **AT, **kw)
 
 
@@ -126,7 +126,7 @@ def test_super_quick_is_never_judged_and_does_not_hint_the_outcome(simulated):
 
 @pytest.mark.parametrize("change", [
     {"coupling": None}, {"step": None}, {"merge": None}, {"hidden": None}, {"left_out": None},
-    {"elsewhere": None}, {"chains": None},
+    {"elsewhere": None}, {"chains": None}, {"pads": None},
     {"unseen": None}, {"left_out": float("nan")}, {"unseen": float("inf")},
     {"level": float("nan")}, {"ended": False}, {"doubts": ["AGG3: doubt"]}])
 def test_anything_unknown_or_doubtful_holds_a_pass_back(change):
@@ -181,6 +181,7 @@ def _group(aggressors, runs, *, thresholds=TH, unseen=0.001, **kw):
     corners = {r["corner"] for r in runs}
     kw.setdefault("left_out_total_v", left)
     kw.setdefault("stripline", False)
+    kw.setdefault("pads_vias_v", 0.0)
     return X.group_doc(name="G", victim={"name": "V", "kind": "channel", "nets": ["V"], "driver": "U1.1",
                                          "receivers": ["U2.1"]}, aggressors=aggressors, max_aggressors=4,
                        unseen_bound_v=unseen, runs=runs,
@@ -219,10 +220,10 @@ def test_the_errors_of_the_coupled_sections_replace_the_rankings():
         assert _group([{**a, **change}], [_run(0.3)])["verdict"] == NOT_JUDGED
 
 
-def _added(*aggressors, factor=1.0, stripline=False, unseen=0.0, total=None):
+def _added(*aggressors, factor=1.0, stripline=False, unseen=0.0, total=None, swing=3.3, pads=0.0):
     left = sum(a["peak_v"] + a["error_v"] for a in aggressors if a["state"] in ("left_out", "no_channel"))
     return X.added_noise(aggressors, left_out_total_v=left if total is None else total, unseen_bound_v=unseen,
-                         ends_factor=factor, stripline=stripline)
+                         ends_factor=factor, stripline=stripline, largest_swing_v=swing, pads_vias_v=pads)
 
 
 def _net(name, near, far, near_error, far_error, *, state="simulated", **more):
@@ -236,6 +237,7 @@ def test_the_added_parts_on_written_numbers():
     a = _net("A", 0.2, -0.1, 0.03, 0.02, through_v=0.01)
     assert _added(a, factor=2.0) == pytest.approx({
         "coupling_error_v": 0.16, "hidden_v": 0.0, "left_out_v": 0.0, "elsewhere_v": 0.0, "chains_v": 0.0,
+        "pads_vias_v": 0.0,
         "unseen_v": 0.0})
     assert _added({**a, "hidden_by": ["M"]}, factor=2.0)["hidden_v"] == pytest.approx(2.0 * 0.68)
     assert _added({**a, "state": "left_out"}, factor=2.0)["left_out_v"] == pytest.approx(2.0 * 0.68)
@@ -252,10 +254,12 @@ def test_a_net_that_can_bring_noise_from_elsewhere_counts_once_more(state):
 
 
 def test_a_stripline_beside_other_nets_gets_a_share_of_the_largest_swing():
-    nets = [_net(n, 0.1, 0.0, 0.0, 0.0, swing_v=v) for n, v in (("A", 1.8), ("B", 3.3))]
-    assert _added(*nets, stripline=True, factor=3.0)["chains_v"] == pytest.approx(0.033)
-    assert _added(*nets, stripline=False)["chains_v"] == 0.0
-    assert _added(*nets, stripline=None)["chains_v"] is None
+    """Of any net that may switch: here the only one listed is quiet, and one that is not starts the chain."""
+    quiet = _net("A", 0.1, 0.0, 0.0, 0.0, state="quiet", swing_v=1.8)
+    assert _added(quiet, stripline=True, factor=3.0)["chains_v"] == pytest.approx(0.033)
+    assert _added(quiet, stripline=False)["chains_v"] == 0.0
+    assert _added(quiet, stripline=None)["chains_v"] is None
+    assert _added(quiet, stripline=True, swing=None)["chains_v"] is None
 
 
 def test_what_goes_through_other_lines_stays_beside_the_sections_errors():
@@ -271,6 +275,13 @@ def test_an_unreliable_quiet_net_counts_only_when_it_can_bring_noise():
     assert _group([_aggressor("A", 0.1), quiet], [_run(0.1)])["verdict"] == PASS
     g = _group([_aggressor("A", 0.1), {**quiet, "elsewhere_mm": 9.0}], [_run(0.1)])
     assert g["verdict"] == NOT_JUDGED and "Q: its coupling error" in g["not_judged"][0]["reason"]
+
+
+def test_the_coupling_at_pads_and_vias_is_never_taken_as_zero():
+    assert _added(pads=0.02)["pads_vias_v"] == 0.02 and _added(pads=None)["pads_vias_v"] is None
+    assert _group([_aggressor("A", 0.1)], [_run(0.1)], pads_vias_v=0.0)["verdict"] == PASS
+    g = _group([_aggressor("A", 0.1)], [_run(0.1)], pads_vias_v=None)
+    assert g["verdict"] == NOT_JUDGED and "pads and vias" in g["not_judged"][0]["reason"]
 
 
 def test_a_doubt_of_the_group_holds_its_pass_back():
@@ -385,7 +396,7 @@ def test_each_corner_is_judged_with_its_own_thresholds():
     th = {"min": {"U2.1": user_thresholds(vinl_v=0.4, vinh_v=2.0)}, "max": {"U2.1": TH}}
     g = X.group_doc(name="G", victim={"name": "V", "receivers": ["U2.1"]}, aggressors=[_aggressor("A", 0.5)],
                     max_aggressors=4, left_out_total_v=0.0, unseen_bound_v=0.0, runs=runs, thresholds=th,
-                    stripline=False)
+                    stripline=False, pads_vias_v=0.0)
     assert [v["verdict"] for v in g["verdicts"]] == [FAIL, PASS]
     assert g["thresholds"] == {"U2.1": {"vinl_v": 0.4, "vinh_v": 2.0}}
 
@@ -406,7 +417,7 @@ def test_find_only_judges_nothing():
 def _sample_group():
     s = SAMPLE["groups"][0]
     keys = ("name", "victim", "aggressors", "max_aggressors", "left_out_total_v", "unseen_bound_v", "runs",
-            "sections", "assumptions", "warnings", "stripline")
+            "sections", "assumptions", "warnings", "stripline", "pads_vias_v")
     return X.group_doc(**{k: s[k] for k in keys}, thresholds={"typ": {"U2.1": TH}})
 
 

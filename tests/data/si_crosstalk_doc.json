@@ -320,6 +320,7 @@
     "left_out_v": 0.021,
     "elsewhere_v": 0.0,
     "chains_v": 0.0,
+    "pads_vias_v": 0.0,
     "unseen_v": 0.003,
     "total_v": 0.348
    },
@@ -395,7 +396,9 @@
    "doubts": [],
    "added_lines": [],
    "hidden_aggressors": [],
-   "stripline": false
+   "stripline": false,
+   "largest_swing_v": 3.3,
+   "pads_vias_v": 0.0
   }
  ],
  "assumptions": [],

@@ -291,6 +291,8 @@ def judged(case: Case, cache: X.ExtractionCache, max_aggressors: int = 4) -> Out
     group = {"aggressors": [{**R.aggressor_doc(a, max_aggressors),
                              **({"hidden_by": ["a line in between"]} if a.net in hidden else {})}
                             for a in r.items], "stripline": case.layer == "stripline",
+             "largest_swing_v": max(d.swing_v for d in drives.values()),
+             "pads_vias_v": 0.0,                         # the exact solve has neither
              "left_out_total_v": r.left_out_total_v, "unseen_bound_v": r.unseen_bound_v}
     factor = R.ends_factor(group["aggressors"], [run]) if picked else 1.0
     end = {**ends[1], "peak_above_v": max(ends[1]["peak_above_v"], ends[1]["peak_below_v"])}    # rise or fall
