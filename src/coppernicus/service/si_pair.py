@@ -8,16 +8,16 @@ A pair is two channels the user confirmed as P and N (``si: pairs:``). One run, 
    channels' own checks (``si.load_channels``); receivers that can be matched; two drivers with the same
    levels and the same corners.
 2. Each line extracted alone, as ``si solve`` does: its sections, vias and pads, its length and delay.
-3. The coupled sections (``engine.si.coupled``), their two-conductor matrices and the pair's impedances.
-4. Unless ``extract_only``: per corner one circuit of both lines (``engine.si.build_group``), P driven by
+3. The coupled sections, their two-conductor matrices and the pair's impedances (``si_group.couple``).
+4. Unless ``extract_only``: per corner one circuit of both lines (``si_group.build``), P driven by
    its channel's stimulus and N by its complement (``si.drive_ends``), an accepted transient, and at each
    receiver the difference, the common mode and the skew (``engine.si.measure.measure_pair``).
 
 The verdicts, text and files are :mod:`coppernicus.pair_results`. A blocked pair blocks only itself. Levels:
 full, quick and super quick; the accuracy target is refused (:func:`coupled_settings`).
 
-Every call into the coupled engine is one small function of the "engine" part below, so the flow is tested
-without it.
+The coupled lines, the circuit and its transient are the step shared with the crosstalk service,
+:mod:`coppernicus.service.si_group`.
 """
 
 from __future__ import annotations
@@ -42,14 +42,14 @@ from coppernicus.engine.meshing import session as meshing
 from coppernicus.engine.si import channel as CH
 from coppernicus.engine.si import xsection
 from coppernicus.engine.si.extract import EXTRACTOR_VERSION, ExtractorSettings, default_cache
-from coppernicus.engine.si.sections import PathCutter
-from coppernicus.engine.si.topology import AcrossPart, parts_across
+from coppernicus.engine.si.topology import TRACK_KINDS, AcrossPart, parts_across
 from coppernicus.maps import safe_file_name
 from coppernicus.project import Project, ProjectWarning, SiChannel, SiPair, propose_pairs
 from coppernicus.results import SiChannelResult, SiCornerWaves, SiRoute
 from coppernicus.service import convert as C
 from coppernicus.service import errors as E
 from coppernicus.service import si as S
+from coppernicus.service import si_group as G
 from coppernicus.service.errors import ServiceError
 from coppernicus.service.session import Session
 
@@ -152,18 +152,40 @@ def delay_error_s(ext: SiChannelResult, route: SiRoute, coupled: Spans) -> Tuple
     return total, ""
 
 
-def _coupled_spans(geometry, plan: S.ChannelPlan, symmetric: Sequence[bool]
-                   ) -> Dict[int, List[Tuple[float, float, float]]]:
-    """:func:`delay_error_s`'s ``coupled`` for the line of ``plan``: its spans of the symmetric sections (P
-    and N have the same delay there); a span longer than the coupled length keeps the rest as a single
-    line."""
-    legs = _track_legs(plan)
+def _on_legs(line: G.Line, plan: S.ChannelPlan) -> List[Tuple[int, float, float, float]]:
+    """Where a line's track lies on the plan's legs: (leg index, start mm, end mm on the line, what to add for
+    the leg's own mm), piece by piece. Without branches a line is a leg; a path of the built circuit can hold
+    several. A stub that is on no route is on no leg."""
+    def track(path) -> Dict[int, Tuple[float, float]]:
+        out, at = {}, 0.0
+        for step in path.steps:
+            if step.edge.kind in TRACK_KINDS:
+                out[step.edge.id] = (at, at + step.edge.length_mm)
+                at += step.edge.length_mm
+        return out
+    mine, out = track(line.path), []
+    for leg in plan.legs:
+        if leg.net == line.graph.net:
+            theirs = track(leg.path)
+            out += [(leg.index, a, b, theirs[e][0] - a) for e, (a, b) in mine.items() if e in theirs]
+    return out
+
+
+def _coupled_spans(geometry, name: str, plan: S.ChannelPlan, lines: Sequence[G.Line],
+                   take: Sequence[bool]) -> Dict[int, List[Tuple[float, float, float]]]:
+    """:func:`delay_error_s`'s ``coupled`` for the member ``name``: its spans of the sections ``take`` says,
+    on its legs; a span longer than the coupled length keeps the rest as a single line."""
+    on = {x.index: _on_legs(x, plan) for x in lines}
     out: Dict[int, List[Tuple[float, float, float]]] = {}
-    for s, equal in zip(geometry.sections, symmetric):
+    for s, wanted in zip(geometry.sections, take):
         for x in s.spans:
-            if equal and x.member == plan.name and x.end_mm > x.start_mm:
-                share = min(1.0, s.length_mm / (x.end_mm - x.start_mm))
-                out.setdefault(legs[x.path].index, []).append((x.start_mm, x.end_mm, share))
+            if not wanted or x.member != name or x.end_mm <= x.start_mm:
+                continue
+            share = min(1.0, s.length_mm / (x.end_mm - x.start_mm))
+            for leg, a, b, shift in on[x.path]:
+                lo, hi = max(a, x.start_mm), min(b, x.end_mm)
+                if hi > lo:
+                    out.setdefault(leg, []).append((lo + shift, hi + shift, share))
     return out
 
 
@@ -357,8 +379,8 @@ class _Work:
     n: _Member
     receivers: List[Tuple[str, str]]
     across: List[AcrossUse]
-    geometry: Any = None
-    matrices: List[Any] = field(default_factory=list)
+    lines: Dict[str, List[G.Line]] = field(default_factory=dict)           # member -> its coupled lines
+    coupled: Optional[G.Coupled] = None
     sections: List[PR.PairSection] = field(default_factory=list)
     built: Dict[str, Any] = field(default_factory=dict)                    # corner -> BuiltGroup
     window_stop_s: float = 0.0
@@ -370,6 +392,11 @@ class _Work:
     @property
     def members(self) -> Tuple[_Member, _Member]:
         return self.p, self.n
+
+    @property
+    def drives(self) -> List[G.Member]:
+        """The circuit's members: N was prepared with P's stimulus and its own edge, and gets it inverted."""
+        return [G.Member(self.p.prepared, "own"), G.Member(self.n.prepared, "inverted")]
 
     @property
     def probes(self) -> List[Tuple[str, str]]:
@@ -491,32 +518,9 @@ def _prepare_member(board, project: Project, m: _Member, stackup, settings, cach
     m.extraction, m.estimate = m.prepared.extraction, m.prepared.estimate
 
 
-def _geometry(board, project: Project, w: _Work, stackup, cancelled):
-    from coppernicus.engine.si.coupled import coupled_geometry
-    cutters = {m.plan.name: [PathCutter(board, leg.graph, leg.path, m.plan.references, stackup, cancelled)
-                             for leg in _track_legs(m.plan)] for m in w.members}
-    return coupled_geometry(cutters, window_mm=project.si.options.window_mm, cancelled=cancelled)
-
-
-def _matrices(sections, settings, cache, workers, progress, cancelled) -> List[Any]:
-    from coppernicus.engine.si.coupled import section_matrices
-    return section_matrices(sections, settings, cache=cache, workers=workers, progress=progress,
-                            cancelled=cancelled)
-
-
 def _impedances(matrices):
     from coppernicus.engine.si.coupled import pair_impedances
     return pair_impedances(matrices)
-
-
-def _build(project: Project, w: _Work, corner: str):
-    """The circuit of both lines at ``corner``, P's stimulus on P and its complement on N."""
-    from coppernicus.engine.si.build_group import GroupMember, build_group
-    p, n = w.p.prepared, w.n.prepared          # N was prepared with P's stimulus and its own edge
-    members = [GroupMember(w.p.plan.name, p.extracted[2], S.drive_ends(p, corner, "own")[0]),
-               GroupMember(w.n.plan.name, n.extracted[2], S.drive_ends(n, corner, "inverted")[0])]
-    return build_group(members, w.geometry, w.matrices, across_parts=[a.inputs() for a in w.across],
-                       copper_temp_c=project.si_copper_temp_c()[0], eps=p.waveform_error_pct_of_swing / 100.0)
 
 
 def _measure(t_s, v_p_v, v_n_v, edges):
@@ -526,53 +530,67 @@ def _measure(t_s, v_p_v, v_n_v, edges):
 
 # ---------------------------------------------------------------------- the sections
 
-def _track_legs(plan: S.ChannelPlan) -> List[Any]:
-    """The legs with a track, in order: what a member's ``path`` numbers count."""
-    return [leg for leg in plan.legs if leg.path.track_length_mm > S.EPS_MM]
-
-
-def _path_offsets(plan: S.ChannelPlan) -> List[float]:
-    """Per path (:func:`_track_legs`), the track from the channel's driver to its start (mm)."""
-    offset: Dict[int, float] = {}
-    for route in plan.routes:
+def _line_offsets(m: _Member, lines: Sequence[G.Line]) -> Dict[int, float]:
+    """Line number -> the track from the channel's driver to its start (mm), along the routes; a stub's from
+    where it leaves its parent."""
+    legs: Dict[int, float] = {}
+    for route in m.plan.routes:
         for i, at in zip(route.legs, route.offsets_mm):
-            offset.setdefault(i, float(at))
-    return [offset.get(leg.index, 0.0) for leg in _track_legs(plan)]
+            legs.setdefault(i, float(at))
+    built = {} if m.prepared is None else {p.index: p for p in m.prepared.extracted[2].paths}
+
+    def start(line: G.Line) -> float:
+        on = next((x for x in _on_legs(line, m.plan) if x[0] in legs), None)
+        if on is not None:
+            return legs[on[0]] + on[3]
+        p = built.get(line.index)
+        if p is None or p.parent is None:
+            return 0.0
+        q = built[p.parent]
+        before = q.path.steps[:q.path.nodes.index(p.attach_node)] if p.attach_node in q.path.nodes else ()
+        return start(G.Line(q.index, q.graph, q.path)) + sum(
+            x.edge.length_mm for x in before if x.edge.kind in TRACK_KINDS)
+    return {x.index: start(x) for x in lines}
 
 
-def _walks(plan: S.ChannelPlan) -> Dict[int, List[Dict[str, Any]]]:
-    """A member's copper on the board by path (the ``path`` of the document's ``profile``), as
+def _walks(m: _Member, lines: Sequence[G.Line]) -> Dict[int, List[Dict[str, Any]]]:
+    """A member's copper on the board by line (the ``path`` of the document's ``profile``), as
     ``si.walk_doc`` gives it but with ``from_mm`` / ``to_mm`` counted from the channel's driver, as the
     profile's ``start_mm`` / ``end_mm``."""
-    out = {}
-    for k, (leg, at) in enumerate(zip(_track_legs(plan), _path_offsets(plan))):
-        out[k] = [dict(step, from_mm=step["from_mm"] + at, to_mm=step["to_mm"] + at)
-                  for step in S.walk_doc(leg.graph, leg.path)]
-    return out
+    at = _line_offsets(m, lines)
+    return {x.index: [dict(step, from_mm=step["from_mm"] + at[x.index], to_mm=step["to_mm"] + at[x.index])
+                      for step in S.walk_doc(x.graph, x.path)] for x in lines}
 
 
-def _pair_sections(geometry, impedances: Sequence[Any], p: S.ChannelPlan, n: S.ChannelPlan
+def _pair_sections(geometry, impedances: Sequence[Any], p: str, n: str, offsets: Mapping[int, float]
                    ) -> List[PR.PairSection]:
     """Each coupled section for the document: its place along P from the driver, its copper (the middle
-    cut's), its impedances."""
-    offsets = _path_offsets(p)
+    cut's), its impedances. ``p``, ``n``: the members' names; ``offsets``: P's lines'
+    (:func:`_line_offsets`)."""
     out = []
     for s, z in zip(geometry.sections, impedances):
-        span = next(x for x in s.spans if x.member == p.name)
+        span = next(x for x in s.spans if x.member == p)
         at = offsets[span.path]
         copper = {x.net: x for x in s.cut.all_copper()}                # a member's line is one piece there
-        a, b = copper[s.net_of[p.name]], copper[s.net_of[n.name]]
+        a, b = copper[s.net_of[p]], copper[s.net_of[n]]
         out.append(PR.PairSection(
             index=s.index, start_mm=at + span.start_mm, end_mm=at + span.end_mm, length_mm=float(s.length_mm),
             layer=" / ".join(dict.fromkeys((a.layer, b.layer))), width_p_mm=a.u1_mm - a.u0_mm,
             width_n_mm=b.u1_mm - b.u0_mm,
-            gap_mm=s.gap_mm(p.name, n.name) if a.layer == b.layer else None,
+            gap_mm=s.gap_mm(p, n) if a.layer == b.layer else None,
             zodd_ohm=z.zodd, zeven_ohm=z.zeven, zdiff_ohm=z.zdiff, zcm_ohm=z.zcm,
             zdiff_error_ohm=z.zdiff_error, zcm_error_ohm=z.zcm_error,
             error_reliable=bool(z.error_reliable), symmetric=bool(z.symmetric),
-            blocking=["no copper of a confirmed reference net under the pair"] if s.no_reference else [],
-            path=span.path))
+            blocking=_not_modelled(s), path=span.path))
     return out
+
+
+def _not_modelled(section) -> List[str]:
+    """Why a coupled section is not judged whatever its error: no return path under it, or other copper
+    between P and N (held at 0 V, it hides most of their coupling, which its own signal would pass on)."""
+    out = ["no copper of a confirmed reference net under the pair"] if section.no_reference else []
+    return out + [f"copper of {net} lies between P and N: only held at 0 V, not modelled as a line"
+                  for net in dict.fromkeys(x.net for x in getattr(section, "between", ()))]
 
 
 @dataclass(frozen=True)
@@ -588,112 +606,93 @@ class _Z:
     error_reliable: bool
 
 
-def _couple(board, project: Project, w: _Work, stackup, settings, cache, workers, progress, cancelled, said
-            ) -> None:
-    """The pair's coupled sections, their matrices and impedances, into ``w``."""
-    name = w.pair.name
-    if progress is not None:
-        progress(f"{name}: where the two lines run side by side")
-    w.geometry = _geometry(board, project, w, stackup, cancelled)
-    sections = w.geometry.sections
+def _couple(ctx: G.Context, w: _Work, said) -> None:
+    """The pair's coupled sections, their matrices and impedances, into ``w``: on the paths of the circuit
+    when there is one to build, else on the plans' legs."""
+    name, p, n = w.pair.name, w.p.plan.name, w.n.plan.name
+    w.lines = {m.plan.name: G.planned_lines(m.plan) if m.prepared is None else G.built_lines(m.prepared)
+               for m in w.members}
+    w.estimate = {"pair": name, "channels": [dict(m.estimate) for m in w.members], "text": name}
+    if not all(w.lines.values()):
+        raise S.ChannelBlocked(E.SI_CHANNEL_BLOCKED, "a line of the pair has no track")
+    w.coupled = G.couple(ctx, name, {m.plan.name: (m.plan, w.lines[m.plan.name]) for m in w.members})
+    sections = w.coupled.geometry.sections
     cuts = len({c.key for s in sections for c in (s.cut_start, s.cut, s.cut_end) if c is not None})
-    seconds = cuts * S.SECONDS_PER_CUT
-    text = (f"{len(sections)} coupled section(s), at most {cuts} two-conductor cut(s) to solve, about "
-            f"{seconds:.0f} s in one process")
-    w.estimate = {"pair": name, "channels": [dict(m.estimate) for m in w.members],
-                  "coupled": {"sections": len(sections), "cuts": cuts, "time_s": seconds, "text": text},
-                  "text": f"{name}: {text}"}
+    text = f"{len(sections)} coupled section(s), {cuts} two-conductor cut(s)"
+    w.estimate.update(coupled={"sections": len(sections), "cuts": cuts, "text": text}, text=f"{name}: {text}")
     if said is not None:
         said(name, {**w.estimate, "stage": "coupled"})
-    if sections:
-        w.matrices = _matrices(sections, settings, cache, workers, S._batch_lines(progress, name), cancelled)
     w.sections = _pair_sections(
-        w.geometry, [_Z(*_impedances(m), error_reliable=bool(m.error_reliable)) for m in w.matrices],
-        w.p.plan, w.n.plan)
-    w.warnings += [*w.geometry.issues, *w.geometry.warnings]
+        w.coupled.geometry, [_Z(*_impedances(m), error_reliable=bool(m.error_reliable))
+                             for m in w.coupled.matrices], p, n, _line_offsets(w.p, w.lines[p]))
+    w.warnings += w.coupled.doubts
     if not sections:
         w.warnings.append("P and N run side by side nowhere: they are simulated as two single lines")
 
 
 # ---------------------------------------------------------------------- the transient
 
-def _view(r: S.PreparedChannel, corner: str) -> S.PreparedChannel:
-    return r.views.get(corner, r)
-
-
-def _swing(w: _Work, corner: str) -> float:
-    v = _view(w.p.prepared, corner)
-    return v.v_high_v - v.v_low_v
-
-
 def _check_drives(w: _Work) -> None:
     """The two assembled drivers' levels at every corner (an IBIS driver's are known only now)."""
     p, n = w.p.prepared, w.n.prepared
     for c in p.corners:
-        a, b = _view(p, c), _view(n, c)
+        a, b = G.view(p, c), G.view(n, c)
         why = _level_problem(w.p.plan.name, w.n.plan.name, (a.v_low_v, a.v_high_v),
                              (b.v_low_v, b.v_high_v), c)
         if why:
             raise S.ChannelBlocked(E.SI_CHANNEL_INVALID, why)
 
 
-def _start_step_s(project: Project, w: _Work, corner: str) -> float:
-    from coppernicus.engine.si import solve as so
-    t_r = min(_view(m.prepared, corner).t_r_s for m in w.members)
-    return so.start_step(w.built[corner].circuit, t_r, project.si.options.timestep_factor).h0_s
-
-
-def _transient_estimate(circuit, h0_s: float, stop_s: float, corner_count: int) -> Dict[str, Any]:
-    """The first pair's steps, memory and time and the later corners' steps, as ``si solve`` counts them."""
-    from coppernicus.engine.si import solve as so
-    per_step = S.SECONDS_PER_STEP + S.SECONDS_PER_STEP_PER_ELEMENT * len(circuit.elements)
-    run = so.first_pair_estimate(circuit, h0_s, stop_s)
-    later = (corner_count - 1) * int(math.ceil(stop_s / h0_s - 1e-9))
-    machine = S.machine_memory_bytes()
-    return {"start_step_s": h0_s, "stop_s": stop_s, "steps": run.steps, "max_steps": so.DEFAULT_MAX_STEPS,
-            "exceeds_steps": run.steps > so.DEFAULT_MAX_STEPS, "steps_later_corners": later,
-            "memory_bytes": run.memory_bytes, "machine_memory_bytes": machine,
-            "exceeds_memory": machine is not None and run.memory_bytes > machine,
-            "time_s": (run.steps + later) * per_step, "time_per_step_s": per_step,
-            "corner_count": corner_count}
-
-
-def _build_corners(project: Project, w: _Work, said) -> None:
+def _build_corners(ctx: G.Context, w: _Work, said) -> None:
     """Every corner's circuit, the window and the transient's estimate, into ``w``."""
-    p, n = w.p.prepared, w.n.prepared
+    p, members = w.p.prepared, w.drives
     for c in p.order or p.corners:
-        built = _build(project, w, c)
-        if built.circuit is None:
-            raise S.ChannelBlocked(E.SI_CHANNEL_BLOCKED,
-                                   "cannot be built: " + "; ".join(i.message for i in built.issues))
+        built = G.build(ctx, w.coupled, members, c, across_parts=[a.inputs() for a in w.across])
         w.built[c] = built
-        w.warnings += built.warnings
+        w.warnings += [x for x in built.warnings if not x.startswith("coupled geometry: ")]     # the doubts
     w.warnings = list(dict.fromkeys(w.warnings))
     first = next(iter(w.built))
-    w.window_stop_s = max(p.window_stop_s, n.window_stop_s)
-    t = _transient_estimate(w.built[first].circuit, _start_step_s(project, w, first), w.window_stop_s,
-                            len(w.built))
-    text = (f"transient: {t['steps']} grid steps for the first pair of runs and {t['steps_later_corners']} "
-            f"for later corners, against a run budget of {t['max_steps']}"
-            + (": over it" if t["exceeds_steps"] else "") + f", about {t['memory_bytes'] / 2 ** 20:.3g} MB"
-            + (": it could exceed this machine's memory" if t["exceeds_memory"] else "")
-            + f"; about {t['time_s']:.3g} s (halvings add more)")
-    w.estimate = {**w.estimate, "transient": t, "text": f"{w.estimate['text']}; {text}"}
+    w.window_stop_s = G.window_s(members)
+    t = G.transient_estimate(w.built[first], G.start_step_s(ctx, w.built[first], members, first),
+                             w.window_stop_s, len(w.built))
+    w.estimate = {**w.estimate, "transient": t, "text": f"{w.estimate['text']}; {t['text']}"}
     if said is not None:
-        said(w.pair.name, {**w.estimate, "stage": "transient", "text": f"{w.pair.name}: {text}"})
+        said(w.pair.name, {**w.estimate, "stage": "transient", "text": f"{w.pair.name}: {t['text']}"})
 
 
-def _receivers_at(w: _Work, corner: str, times, volts: Mapping[str, Any], error_v: float
+def _first_arrival_s(w: _Work, m: _Member, pin: str) -> float:
+    """When the first wave can reach ``pin``: the line's own delay, less what each coupled stretch gains at
+    the speed of its fastest mode (on a microstrip the odd mode, which the pair's drive launches, is faster
+    than a line alone)."""
+    arrival = m.prepared.arrival_s.get(pin, 0.0)
+    ext, name, found = m.extraction, m.plan.name, w.coupled.geometry
+    route = next(r for r in ext.routes if r.receiver == pin)
+    for k, matrices in enumerate(w.coupled.matrices):
+        fastest = math.sqrt(min(np.linalg.eigvals(matrices.l_h_per_m @ matrices.c_f_per_m).real))
+        spans = _coupled_spans(found, name, m.plan, w.lines[name],
+                               [i == k for i in range(len(found.sections))])
+        for i in route.legs:
+            segments = [s for s in next(x for x in ext.legs if x.index == i).segments
+                        if s.delay_s_per_m is not None]
+            for a, b, share in spans.get(i, ()) if segments else ():
+                near = min(segments, key=lambda s: max(s.start_mm - 0.5 * (a + b), 0.5 * (a + b) - s.end_mm))
+                arrival -= share * (b - a) * 1e-3 * max(0.0, near.delay_s_per_m - fastest)
+    return max(0.0, arrival)
+
+
+def _receivers_at(w: _Work, corner: str, times, volts: Mapping[str, Any], error_v: float, step_s: float
                   ) -> List[PR.PairReceiver]:
-    """The pair measured at each receiver. The windows start at the earlier of the two lines' arrivals."""
+    """The pair measured at each receiver; ``error_v``: on each voltage (the step's and the joined short
+    sections'). The windows start one time step before the earlier of the two lines' first arrivals: the
+    levels before an edge are read there, and between two steps a wave is a straight line."""
     from coppernicus.engine.si.measure import edge_windows
-    p, n = w.p.prepared, w.n.prepared
-    edges = _view(p, corner).stimulus.edges                                # prepare_channel wants some
+    edges = G.view(w.p.prepared, corner).stimulus.edges                    # prepare_channel wants some
     symmetric = [s.symmetric for s in w.sections]
-    spans = [_coupled_spans(w.geometry, m.plan, symmetric) for m in w.members]
+    spans = [_coupled_spans(w.coupled.geometry, m.plan.name, m.plan, w.lines[m.plan.name], symmetric)
+             for m in w.members]
     out = []
     for a, b in w.receivers:
-        arrival = min(p.arrival_s.get(a, 0.0), n.arrival_s.get(b, 0.0))
+        arrival = max(0.0, min(_first_arrival_s(w, m, pin) for m, pin in zip(w.members, (a, b))) - step_s)
         windows = edge_windows([t for t, _ in edges], [d for _, d in edges], float(times[-1]),
                                delay_s=arrival)
         step_s = skew_error_s(times, volts[a], volts[b], windows, error_v)
@@ -709,38 +708,25 @@ def _receivers_at(w: _Work, corner: str, times, volts: Mapping[str, Any], error_
     return out
 
 
-def _run_corners(project: Project, w: _Work, confirm_large: bool, progress, cancelled) -> None:
+def _run_corners(ctx: G.Context, w: _Work, confirm_large: bool) -> None:
     """The accepted transient of every corner (later ones reuse the first's step), measured, into ``w``."""
-    from coppernicus.engine.si import solve as so
-    name, order = w.pair.name, list(w.built)
-    steps = int(w.estimate["transient"]["steps"])
-    budget = (so.RunBudget(max_steps=max(so.DEFAULT_MAX_STEPS, steps), max_memory_bytes=2 ** 62)
-              if confirm_large else so.RunBudget(max_steps=so.DEFAULT_MAX_STEPS, max_memory_bytes=None))
-    first = None
+    members, first = w.drives, None
     done: Dict[str, Tuple[PR.PairCorner, SiCornerWaves]] = {}
-    for corner in order:
-        what = f"{name}: transient, corner {corner}"
-        if progress is not None:
-            progress(what)
-        built, h0 = w.built[corner], _start_step_s(project, w, corner)
-        kw = dict(swing_v=_swing(w, corner),
-                  waveform_error_pct_of_swing=w.p.prepared.waveform_error_pct_of_swing,
-                  budget=budget, cancel=cancelled, progress=S._percent(progress, what))
-        try:
-            if first is None:
-                acc = first = so.accept_transient(built.circuit, h0, w.window_stop_s, **kw)
-            else:
-                acc = so.reuse_transient(built.circuit, first, h0, w.window_stop_s, **kw)
-        except so.BudgetExceeded as e:
-            raise ServiceError(E.SOLVE_TOO_LARGE, f"{name}, corner {corner}: {e}",
-                               S.TOO_LARGE_CONFIRMED_HINT if confirm_large else S.TOO_LARGE_HINT) from None
-        times, nodes = acc.result.times_s, acc.result.node_voltages_v
-        volts = {pin: nodes[built.probes[m.plan.name][pin]]
-                 for pins in w.probes for m, pin in zip(w.members, pins)}
+    for corner, built in w.built.items():
+        what = f"{w.pair.name}: transient, corner {corner}"
+        ctx.say(what)
+        acc = G.run(ctx, what, built, members, corner, stop_s=w.window_stop_s, first=first,
+                    steps=w.estimate["transient"]["steps"], confirm_large=confirm_large)
+        first = first or acc
+        joined_v = G.merge_error_v(built, members, corner)
+        volts: Dict[str, Any] = {}
+        for m, pins in zip(w.members, zip(*w.probes)):
+            volts.update(G.waves(built, acc, m.plan.name, pins))
+        times = acc.result.times_s
         done[corner] = (
             PR.PairCorner(corner, acc.step_s, acc.error_v,
-                          _receivers_at(w, corner, times, volts, acc.error_v),
-                          bool(acc.within_target), list(acc.warnings) + list(acc.result.warnings)),
+                          _receivers_at(w, corner, times, volts, acc.error_v + joined_v, acc.step_s),
+                          bool(acc.within_target), list(acc.warnings) + list(acc.result.warnings), joined_v),
             SiCornerWaves(corner, acc.step_s, times, volts))
     declared = [c for c in w.p.prepared.corners if c in done]
     w.corners, w.waves = [done[c][0] for c in declared], [done[c][1] for c in declared]
@@ -759,6 +745,13 @@ def _with_ps_stimulus(project: Project, pair: SiPair) -> Project:
     return out
 
 
+def _coupled_on(w: _Work, m: _Member, route: SiRoute) -> float:
+    """The coupled length on ``route`` (mm)."""
+    geometry, name = w.coupled.geometry, m.plan.name
+    spans = _coupled_spans(geometry, name, m.plan, w.lines[name], [True] * len(geometry.sections))
+    return math.fsum(share * (b - a) for i in route.legs for a, b, share in spans.get(i, ()))
+
+
 def _result(w: _Work, project: Project, super_quick: bool) -> PR.PairResult:
     """The pair for the document: lengths and delays along the route to the first receiver."""
     members = []
@@ -766,13 +759,56 @@ def _result(w: _Work, project: Project, super_quick: bool) -> PR.PairResult:
         route = m.extraction.routes[0]
         length, delay = route_line(m.extraction, route)
         members.append(PR.PairMember(m.plan.name, list(m.plan.nets), m.plan.driver, list(m.plan.receivers),
-                                     length, delay))
+                                     length, delay, _coupled_on(w, m, route)))
     own = [f"{m.plan.name}: {x}" for m in w.members
            for x in (S.channel_warnings(m.prepared) if m.prepared is not None else m.extraction.warnings)]
-    notes = list(w.geometry.assumptions) + [a for b in w.built.values() for a in b.assumptions]
+    notes = list(w.coupled.geometry.assumptions) + [a for b in w.built.values() for a in b.assumptions]
     return PR.PairResult(w.pair.name, members[0], members[1], w.sections, dataclasses.asdict(w.pair.limits),
                          [a.doc() for a in w.across], w.corners, super_quick, notes, w.warnings + own,
-                         open_points=[*w.geometry.issues, *w.geometry.warnings])
+                         open_points=[*w.coupled.doubts, *(
+                             f"{s.start_mm:.4g} to {s.end_mm:.4g} mm: {x}"
+                             for s in w.sections for x in s.blocking)])
+
+
+def _not_solved(name: str, e: BaseException) -> Dict[str, Any]:
+    """The entry of a pair that is blocked or failed with ``e``; an error that is not this pair's alone (no
+    mesher, cancelled, a service error other than a run too large) is raised."""
+    if isinstance(e, PairBlocked):
+        return _blocked(name, e.problems)
+    if isinstance(e, S._IbisProblem):                                      # its own hint, maybe not judged
+        return S._blocked_of(name, e)
+    if isinstance(e, S.ChannelBlocked):
+        return _blocked(name, [(e.code, e.text)])
+    if isinstance(e, meshing.MesherUnavailable):
+        raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
+    if isinstance(e, Cancelled):
+        raise ServiceError(E.CANCELLED, f"SI pair {name} cancelled") from None
+    if isinstance(e, ServiceError):
+        if e.code != E.SOLVE_TOO_LARGE:
+            raise e
+        return {"name": name, "code": e.code, "message": e.message, "hint": e.hint}
+    return S._failed(name, e)
+
+
+def _prepare_pair(ctx: G.Context, pr: SiPair, extract_only: bool, said, held) -> _Work:
+    """One pair checked, its lines extracted and coupled and, unless ``extract_only``, its circuits built."""
+    w = _plan_pair(ctx.board, ctx.project, pr, extract_only)
+    project = ctx.project if extract_only else _with_ps_stimulus(ctx.project, pr)
+    step = _extract_member if extract_only else _prepare_member
+    for m in w.members:
+        S.check_cancel(ctx.cancelled, f"SI pair {pr.name}")
+        try:
+            step(ctx.board, project, m, ctx.stackup, ctx.settings, ctx.cache, ctx.workers, ctx.progress,
+                 ctx.cancelled, said, held)
+        except S.ChannelBlocked as b:
+            b.text = f"channel {m.plan.name}: {b.text}"
+            raise
+    if not extract_only:
+        _check_drives(w)
+    _couple(ctx, w, said)
+    if not extract_only:
+        _build_corners(ctx, w, said)
+    return w
 
 
 def solve_pair(project, pair: Union[str, Sequence[str], None] = None, *, extract_only: bool = False,
@@ -799,56 +835,25 @@ def solve_pair(project, pair: Union[str, Sequence[str], None] = None, *, extract
     stackup = S.project_stackup(board, proj, path.name)
     n_workers, _ = S.resolve_workers(workers)
     cache = default_cache()
+    ctx = G.Context(board, proj, stackup, settings, cache, n_workers, progress, cancelled)
     blocked: List[Dict[str, Any]] = []
     ready: List[_Work] = []
 
-    def guarded(pr: SiPair, run) -> bool:
+    def guarded(pr, run) -> bool:
         """``run()``; False when the pair is blocked or fails (listed), the others go on."""
         try:
             run()
             return True
-        except PairBlocked as b:
-            blocked.append(_blocked(pr.name, b.problems))
-        except S._IbisProblem as b:                                        # its own hint, maybe not judged
-            blocked.append(S._blocked_of(pr.name, b))
-        except S.ChannelBlocked as b:
-            blocked.append(_blocked(pr.name, [(b.code, b.text)]))
-        except meshing.MesherUnavailable as e:
-            raise ServiceError(E.MESHER_UNAVAILABLE, e.message, e.hint) from None
-        except Cancelled:
-            raise ServiceError(E.CANCELLED, f"SI pair {pr.name} cancelled") from None
-        except ServiceError as e:
-            if e.code != E.SOLVE_TOO_LARGE:
-                raise
-            blocked.append({"name": pr.name, "code": e.code, "message": e.message, "hint": e.hint})
-        except (EngineError, ValueError, RuntimeError) as e:
-            blocked.append(S._failed(pr.name, e))
-        return False
-
-    def prepare(pr: SiPair) -> None:
-        w = _plan_pair(board, proj, pr, extract_only)
-        member_project = proj if extract_only else _with_ps_stimulus(proj, pr)
-        for m in w.members:
-            S.check_cancel(cancelled, f"SI pair {pr.name}")
-            step = _extract_member if extract_only else _prepare_member
-            try:
-                step(board, member_project, m, stackup, settings, cache, n_workers, progress, cancelled, said,
-                     held)
-            except S.ChannelBlocked as b:
-                b.text = f"channel {m.plan.name}: {b.text}"
-                raise
-        if not extract_only:
-            _check_drives(w)
-        _couple(board, proj, w, stackup, settings, cache, n_workers, progress, cancelled, said)
-        if not extract_only:
-            _build_corners(proj, w, said)
-        ready.append(w)
+        except (Cancelled, EngineError, ValueError, RuntimeError, PairBlocked, S.ChannelBlocked,
+                ServiceError) as e:
+            blocked.append(_not_solved(pr.name, e))
+            return False
 
     folder: Optional[Path] = None
     with session.solving():
         for pr in pairs:
             S.check_cancel(cancelled, f"SI pair {pr.name}")
-            guarded(pr, lambda pr=pr: prepare(pr))
+            guarded(pr, lambda pr=pr: ready.append(_prepare_pair(ctx, pr, extract_only, said, held)))
         if not ready and not S._all_held(blocked):
             raise _none_left(path.name, blocked)
         big = [w for w in ready if "transient" in w.estimate and S.too_large(w.estimate)]
@@ -858,7 +863,7 @@ def solve_pair(project, pair: Union[str, Sequence[str], None] = None, *, extract
         folder = S.out_folder(Path(out_dir) if out_dir else session.out_dir() / "si")
         solved = ready if extract_only else [
             w for w in ready
-            if guarded(w.pair, lambda w=w: _run_corners(proj, w, confirm_large, progress, cancelled))]
+            if guarded(w.pair, lambda w=w: _run_corners(ctx, w, confirm_large))]
     if not solved and not S._all_held(blocked):
         raise _none_left(path.name, blocked)
     if held is not None:
@@ -883,7 +888,7 @@ def _hold(held: S.SiHeld, solved: Sequence[_Work], folder: Path) -> None:
     for w in solved:
         for m in w.members:
             held.extractions[m.plan.name] = m.extraction
-            held.walks[m.plan.name] = _walks(m.plan)
+            held.walks[m.plan.name] = _walks(m, w.lines[m.plan.name])
         if w.waves:
             held.waves[w.pair.name] = list(w.waves)
     held.keep_only([x for w in solved for x in (w.pair.name, w.p.plan.name, w.n.plan.name)])

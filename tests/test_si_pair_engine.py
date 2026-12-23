@@ -1,8 +1,9 @@
 """SI service, differential pairs (0.7.0) on the real coupled engine: ``solve_pair``'s impedances, lengths,
-delays and copper paths of small synthetic boards, against closed forms and against each other."""
+delays, copper paths and waveforms of small synthetic boards, against closed forms and against each other."""
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 from si_refs import closed_forms as cf
 
@@ -26,11 +27,12 @@ def _own_cache(tmp_path_factory):
 
 
 def _snapshot(*, w=(0.2, 0.2), gap=0.2, length=20.0, extra=0.0, layer=F, planes=(IN1,), copper=0.035, er=4.5,
-              split=None, crossing=False, plane_to=None):
+              split=None, crossing=False, plane_to=None, arms=False, across=False):
     """P (above) and N (below) from U3 to U4, straight, N ``extra`` longer. ``w``: P's and N's width;
     ``crossing``: N goes down to B.Cu near its end and crosses P there; ``plane_to``: the planes end at this
     x. ``split``: (x0, x1), each line cut there by a series resistor (R1 on P, R2 on N, pads at x0 and x1, the
-    nets after it ..2)."""
+    nets after it ..2). ``arms``: at x = 10 each line has a branch of 6 mm away from the other, to U5;
+    ``across``: R9, 100R, on the two lines at their end."""
     b = SY.SyntheticBoard("pair", SY.four_layer_stackup(copper=(copper,) * 4, diel=(0.2,) * 3, er=er))
     for pin, net, width, side, end in (("1", "CLK_P", w[0], 1.0, length),
                                        ("2", "CLK_N", w[1], -1.0, length + extra)):
@@ -51,14 +53,21 @@ def _snapshot(*, w=(0.2, 0.2), gap=0.2, length=20.0, extra=0.0, layer=F, planes=
             for p, n, x in (("1", net, split[0]), ("2", last, split[1])):
                 b.square_pad(f"R{pin}", p, n, x, y, pad, layers=(layer,), value="22")
         b.square_pad("U4", pin, last, end, y, pad, layers=(layer,), value="RECEIVER")
+        if arms:
+            b.track(net, layer, width, (10.0, y), (10.0, y + side * 6.0))
+            b.square_pad("U5", pin, net, 10.0, y + side * 6.0, pad, layers=(layer,), value="RECEIVER")
+        if across:
+            b.square_pad("R9", pin, net, end - 0.5, y, pad, layers=(layer,), value="100R")
     for at in planes:
         SY._si_plane(b, at, (-10.0, -15.0, length + extra + 10.0 if plane_to is None else plane_to, 15.0),
                      holes=[(15.0, -0.5 * (gap + w[1]))] if crossing else ())
     return b.snapshot()
 
 
-def _pair(folder, snapshot, *, swapped=False, limits=None, planes=("In1.Cu",), split=False, **kw):
-    """The document of ``solve_pair(extract_only=True)`` for the pair CLK of ``snapshot``."""
+def _pair(folder, snapshot, *, swapped=False, limits=None, planes=("In1.Cu",), split=False, receivers=("U4",),
+          across=False, solve=False, **kw):
+    """The document of ``solve_pair`` for the pair CLK of ``snapshot``; ``solve``: with its waveforms, or by
+    another function of the service."""
     def channel(name, pin):
         part = {"resistance_ohm": 22.0, "from_value": "22", "confirmed": True}
         series = {"series_parts": {f"R{pin}": part}}
@@ -66,16 +75,21 @@ def _pair(folder, snapshot, *, swapped=False, limits=None, planes=("In1.Cu",), s
                 "reference_nets": {x: [{"net": "GND", "confirmed": True}] for x in planes},
                 "driver": {"pin": f"U3.{pin}", "confirmed": True,
                            "simple": {"r_out_ohm": 50.0, "v_high_v": 1.8, "edge_10_90_s": 1e-10}},
-                "receivers": [{"pin": f"U4.{pin}", "confirmed": True, "simple": {"c_in_f": 0.0}}]}
+                "receivers": [{"pin": f"{ref}.{pin}", "confirmed": True, "simple": {"c_in_f": 0.0}}
+                              for ref in receivers],
+                "stimulus": {"kind": "step", "delay_s": 1e-10, "stop_s": 1.5e-9}}
     folder.mkdir(parents=True, exist_ok=True)
     SY.save_snapshot(snapshot, folder / "board.kipi.json")
     p, n = ("CLK_N", "CLK_P") if swapped else ("CLK_P", "CLK_N")
     path = folder / "p.coppernicus.yml"
+    parts = {"R9": {"resistance_ohm": 100.0, "from_value": "100R", "confirmed": True}} if across else {}
     Project.from_dict({"board": "board.kipi.json", "si": {
         "channels": [channel("CLK_P", 1), channel("CLK_N", 2)],
-        "pairs": [{"name": "CLK", "p": p, "n": n, "confirmed": True, "limits": limits or {}}]}},
+        "pairs": [{"name": "CLK", "p": p, "n": n, "confirmed": True, "limits": limits or {},
+                   "across_parts": parts}]}},
         path).save(path)
-    return SP.solve_pair(path, extract_only=True, workers=1, out_dir=folder / "out", **kw)
+    return (solve if callable(solve) else SP.solve_pair)(
+        path, **({} if solve else {"extract_only": True}), workers=1, out_dir=folder / "out", **kw)
 
 
 @pytest.mark.parametrize("kind, w, gap, gate", [
@@ -163,3 +177,80 @@ def test_a_crossing_is_not_modelled_and_holds_the_pair_back(tmp_path):
     (own,) = [v for v in pair["verdicts"] if v["item"] == "coupling_modelled"]
     assert "CLK_N crosses CLK_P" in own["reason"] and own["verdict"] == pair["verdict"] == "not_judged"
     assert own["reason"] in "; ".join(pair["warnings"])
+
+
+# ---------------------------------------------------------------------- waveforms
+
+SWING_V = 1.8
+
+
+def _solved(folder, snapshot, **kw):
+    """(the pair's document, its one receiver, the held waves)."""
+    held = S.SiHeld()
+    (pair,) = _pair(folder, snapshot, solve=True, quick=True, held=held, **kw)["pairs"]
+    return pair, pair["corners"]["nominal"]["receivers"][0], held.waves["CLK"][0]
+
+
+def test_a_symmetric_pair_has_no_common_mode_and_no_skew(tmp_path):
+    pair, rx, _ = _solved(tmp_path, _snapshot(), limits={"skew_max_s": 5e-12})
+    assert rx["cm_peak_to_peak_v"] <= 1e-4 * SWING_V
+    assert rx["skew_s"] <= 1e-14 and rx["skew_reliable"] is True
+    assert rx["v_diff_high_v"] == pytest.approx(SWING_V, rel=0.02)
+    assert rx["v_diff_low_v"] == pytest.approx(-SWING_V, abs=1e-4 * SWING_V)
+    assert rx["skew_error_s"] == pytest.approx(rx["skew_step_error_s"] + rx["skew_line_error_s"], rel=DOC)
+    (v,) = [x for x in pair["verdicts"] if x["item"] == "skew_s"]
+    assert (v["verdict"] == "pass") is all(s["error_reliable"] for s in pair["profile"])
+
+
+@pytest.mark.parametrize("gap,more", [(3.0, (0.99, 1.01)), (0.2, (1.10, 1.20))])
+def test_five_more_millimetres_on_n_are_its_delay_later(tmp_path, gap, more):
+    """Uncoupled lines (3 mm apart): the extra length's delay, within 1 %. At a gap of one height the skew is
+    15 % more than it: P's open end, reached first, sends a wave back that N takes up on its way. ngspice
+    says the same (below)."""
+    pair, rx, _ = _solved(tmp_path, _snapshot(gap=gap, extra=5.0))
+    assert (pair["coupled_length_mm"] > 0.0) is (gap < 1.0)
+    assert more[0] <= rx["skew_n_minus_p_s"] / pair["delay_difference_s"] <= more[1]
+
+
+def test_swapped_members_turn_the_difference_over_and_nothing_else(tmp_path):
+    """Unequal lines, the same two pins: with N as the pair's P the drives are exchanged, so every voltage
+    is the swing less what it was."""
+    board = _snapshot(w=(0.3, 0.2), extra=3.0)
+    (_, a, x), (_, b, y) = (_solved(tmp_path / str(k), board, swapped=k) for k in (False, True))
+    assert np.array_equal(x.times_s, y.times_s)
+    for pin in ("U4.1", "U4.2"):
+        assert np.max(np.abs(x.voltages_v[pin] + y.voltages_v[pin] - SWING_V)) <= 1e-9 * SWING_V
+    assert a["skew_n_minus_p_s"] == pytest.approx(-b["skew_n_minus_p_s"], rel=DOC)
+    assert a["cm_peak_to_peak_v"] == pytest.approx(b["cm_peak_to_peak_v"], rel=DOC)
+
+
+def test_a_part_across_divides_the_settled_difference(tmp_path):
+    """100 ohm between the two ends, 50 ohm in each driver: half the swing is left, less the copper's
+    resistance."""
+    pair, rx, _ = _solved(tmp_path, _snapshot(across=True), across=True)
+    assert rx["v_diff_high_v"] == pytest.approx(0.5 * SWING_V, rel=0.01) and rx["v_diff_high_v"] < 0.9
+    assert pair["across_parts"][0]["ref"] == "R9"
+    assert any("R9 joins CLK_P and CLK_N" in x for x in pair["assumptions"])
+
+
+def test_a_pair_with_branches_keeps_places_and_lengths(tmp_path):
+    """Two receivers per line, the arms at x = 10 away from each other. Whatever paths the circuit has, the
+    profile lies on the trunk, its place on the held copper is the board's, and the route to U4 is coupled
+    over the same length as when it is only looked at."""
+    board, held = _snapshot(arms=True), S.SiHeld()
+    kw = dict(receivers=("U4", "U5"), quick=True)
+    (seen,) = _pair(tmp_path / "a", board, **kw)["pairs"]
+    (pair,) = _pair(tmp_path / "b", board, solve=True, held=held, **kw)["pairs"]
+    assert [r["probe_p"] for r in pair["corners"]["nominal"]["receivers"]] == ["U4.1", "U5.1"]
+    for key in ("coupled_length_mm", "uncoupled_length_p_mm", "uncoupled_length_n_mm"):
+        assert pair[key] == pytest.approx(seen[key], abs=1e-3), key
+    assert pair["coupled_length_mm"] + pair["uncoupled_length_p_mm"] == pytest.approx(20.0, abs=1e-3)
+    walks = held.walks["CLK_P"]
+    for s in pair["profile"]:
+        for step in walks[s["path"]]:
+            a, b = max(step["from_mm"], s["start_mm"]), min(step["to_mm"], s["end_mm"])
+            if step["kind"] == "track" and b - a > 1e-6:
+                (x0, y0), (_, y1) = step["start_xy_mm"], step["end_xy_mm"]
+                assert y0 == y1 == pytest.approx(0.2) and x0 == pytest.approx(step["from_mm"])
+    top = [w for w in walks.values() for step in w if step["to_mm"] == pytest.approx(16.0, abs=0.2)]
+    assert top                                    # the arm of 6 mm counts from the driver, over the trunk
