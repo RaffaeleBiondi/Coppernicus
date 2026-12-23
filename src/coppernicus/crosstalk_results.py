@@ -123,6 +123,8 @@ ASSUMPTIONS: Tuple[str, ...] = (
     "noise passed on from line to line: both rest on a campaign of cases solved exactly, not on a proof",
     "noise through a return path that two nets share is not estimated: a slot in the plane they both cross, "
     "or one ground via that carries the return current of both",
+    "in a tight arc the cut stops at the arc's centre: the noise from a net inside the bend, past that "
+    "centre, is not counted along the arc",
 )
 
 

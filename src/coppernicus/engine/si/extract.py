@@ -166,6 +166,7 @@ from scipy.constants import epsilon_0, mu_0
 import coppernicus
 from coppernicus.engine.board import Board
 from coppernicus.engine.meshing import session as mesher_session
+from coppernicus.engine.si.coupling_error import BOX_SHARE_LIMIT
 from coppernicus.engine.si.loss import (
     SkinFactor,
     SkinNotApplicable,
@@ -447,6 +448,11 @@ SITUATION_LEVEL = "4h"
 #: length (a blocking reason: a piece under the short-stretch length is not judged either; owner ruling
 #: 2026-12-17).
 NO_RELIABLE_REP = "no reliable estimate (its representative's quick solve)"
+#: Why a section in a tight arc is not judged when its cut's edge at the arc's centre, a 0 V wall in the
+#: solve, takes more than BOX_SHARE_LIMIT of the line's charge (the coupled sections' rule).
+NEAR_ARC_CENTRE = ("tight arc: its cut stops at the arc's centre, close to the line; the solve takes that "
+                   f"edge as grounded copper, it holds more than {BOX_SHARE_LIMIT:.0%} of the line's charge, "
+                   "so Z0 comes out too low and its error is not reliable")
 #: The rule in words (the assumptions).
 TARGET_TEXT = ("accuracy target: the line is cut into cells of at most a tenth of the edge's 0-100 % ramp "
                "t_r of delay (a single piece may be longer), each closed earlier when its averaging bound "
@@ -1113,7 +1119,10 @@ class CutExtraction:
     ``skin_reason``: why ``skin`` is None (None when it is not; an unexpected failure, anything but
     :class:`~coppernicus.engine.si.loss.SkinNotApplicable`, is not stored: a later run solves the cut
     again; M1 fix-wave FA-2); ``z_4h_ohm``: a quick cut's line Z on its 4h mesh (None: another level, or
-    stored before 0.6.2); ``from_cache``: this result came from the cache."""
+    stored before 0.6.2); ``box_share``: of a cut that stops at a tight arc's centre, the largest share of
+    the line's charge, with the dielectrics or in vacuum, on the cut's edges (:attr:`near_wall`: above
+    BOX_SHARE_LIMIT, the estimate is then not reliable; None: another cut); ``from_cache``: this result came
+    from the cache."""
     cut_key: str
     cache_key: str
     names: Tuple[str, ...]
@@ -1150,7 +1159,12 @@ class CutExtraction:
     quick: bool = False
     super_quick: bool = False
     z_4h_ohm: Optional[float] = None
+    box_share: Optional[float] = None
     from_cache: bool = False
+
+    @property
+    def near_wall(self) -> bool:
+        return _over_limit(self.box_share)
 
     @property
     def error_estimate_pct(self) -> Optional[float]:
@@ -1221,6 +1235,10 @@ class CutExtraction:
         d.setdefault("matrix_estimate_reliable", None)
         d.setdefault("z_4h_ohm", None)
         _expect(d["z_4h_ohm"] is None or _real(d["z_4h_ohm"]), "z_4h_ohm")
+        d.setdefault("box_share", None)
+        _expect(d["box_share"] is None or _real(d["box_share"]), "box_share")
+        if d["box_share"] is None and _one_sided(d["box_mm"][:2]):
+            raise KeyError("box_share")             # stored before 0.7: what its near edge takes is not known
         d.setdefault("quick", False)
         _expect(isinstance(d["quick"], bool), "quick")
         d.setdefault("super_quick", False)
@@ -1230,6 +1248,32 @@ class CutExtraction:
                 "matrix_estimate_reliable")
         d["skin"] = None if d["skin"] is None else SkinFactor.from_json(d["skin"])
         return cls(**d, from_cache=from_cache)
+
+
+def _one_sided(window_mm: Sequence[float]) -> bool:
+    """Whether a cut reaches less far on one side of the line: it stops at a tight arc's centre."""
+    lo, hi = window_mm
+    return abs(lo + hi) > GRID_MM
+
+
+def _box_share(r, cut: Cut) -> Optional[float]:
+    """The largest share of the line's charge on the cut's edges in its solve ``r``, with the dielectrics or
+    in vacuum (as ``coupling_error.matrix_errors`` takes it); None for a cut that reaches as far on each
+    side."""
+    if not _one_sided(cut.window_mm):
+        return None
+    return max(float(np.asarray(q)[0, -1] / np.asarray(c)[0, 0]) for q, c in (
+        (r.c_to_reference_f_per_m, r.c_f_per_m), (r.c0_to_reference_f_per_m, r.c0_f_per_m)))
+
+
+def _over_limit(share: Optional[float]) -> bool:
+    return share is not None and share > BOX_SHARE_LIMIT
+
+
+def _near_wall(coarse: Optional[tuple]) -> bool:
+    """Whether a coarse solve (:func:`coarse_lines`) has more of the line's charge on the cut's edges than
+    BOX_SHARE_LIMIT."""
+    return coarse is not None and len(coarse) > 3 and _over_limit(coarse[3])
 
 
 def _level_of(e: Optional["CutExtraction"]) -> str:
@@ -1354,19 +1398,21 @@ def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExt
         warnings.append(f"skin-effect factor not computed ({skin_reason}): no conductor-loss estimate from "
                         "this cut (its line constants are unaffected); an unexpected failure, so the "
                         "extraction is not stored: a later run solves the cut again")
+    walls = _box_share(finest, cut)
+    reliable = bool((ex if line is None else line).estimate_reliable) and not _over_limit(walls)
     result = CutExtraction(
         cut_key=cut.key, cache_key=key, names=ex.names, nets=ex.nets,
         c_f_per_m=ex.c_f_per_m, c0_f_per_m=ex.c0_f_per_m, l_h_per_m=ex.l_h_per_m,
         c_tand_f_per_m=ex.c_tand_f_per_m, z_line_ohm=z_line, delay_s_per_m=delay, eps_eff_line=eps_line,
         z0_ohm=ex.z0_ohm, pair=ex.pair, kb=tuple(kb), held=built.held, floating=built.floating,
         estimate_pct=float(ex.error_estimate_pct if line is None else line.error_estimate_pct),
-        estimate_reliable=bool(ex.estimate_reliable if line is None else line.estimate_reliable),
+        estimate_reliable=reliable,
         discretisation_error_pct=float(ex.discretisation_error_pct if line is None
                                        else line.discretisation_error_pct),
         truncation_error_pct=float(ex.truncation_error_pct if line is None else line.truncation_error_pct),
         target_error_pct=float(ex.target_error_pct),
-        within_target=bool(ex.within_target if line is None else
-                           line.estimate_reliable and line.error_estimate_pct <= ex.target_error_pct),
+        within_target=reliable and bool(ex.within_target if line is None else
+                                        line.error_estimate_pct <= ex.target_error_pct),
         no_reference=no_ref,
         weak_reference=bool(ex.domain.weak_reference if line is None else line.weak_reference),
         matrix_estimate_pct=None if line is None else float(ex.error_estimate_pct),
@@ -1376,7 +1422,7 @@ def _cut_result(cut: Cut, settings: ExtractorSettings, key: str) -> Tuple[CutExt
         mesh_nodes=tuple(int(r.mesh.nodes) for r in ex.levels), solve_s=time.perf_counter() - t0,
         assumptions=ASSUMPTIONS + built.assumptions + tuple(ex.assumptions)
         + ((LINE_SCOPED_TEXT,) if line is not None else ()), warnings=tuple(warnings),
-        skin=skin, skin_reason=skin_reason)
+        skin=skin, skin_reason=skin_reason, box_share=walls)
     return result, store
 
 
@@ -1450,14 +1496,16 @@ def _quick_result(cut: Cut, settings: ExtractorSettings, key: str,
         warnings.append(f"{SNAPPED_TEXT} ({retried}): solved on the second try, a shift below half a "
                         "nanometre")
     target = float(settings.quick_error_pct)      # the quick level's own target: a judgement (_judged)
-    within = not no_refs and est <= target and not super_quick   # a super quick cut: no target, never within
+    walls = _box_share(r, cut)
+    reliable = not no_refs and not _over_limit(walls)
+    within = reliable and est <= target and not super_quick      # a super quick cut: no target, never within
     text, flag = (SUPER_QUICK_TEXT, "super_quick") if super_quick else (QUICK_TEXT, "quick")
     return CutExtraction(
         cut_key=cut.key, cache_key=key, names=names, nets=tuple(r.nets),
         c_f_per_m=_frozen(c), c0_f_per_m=_frozen(c0), l_h_per_m=_frozen(r.l_h_per_m),
         c_tand_f_per_m=_frozen(r.c_tand_f_per_m), z_line_ohm=z_line, delay_s_per_m=delay,
         eps_eff_line=eps_line, z0_ohm=z0, pair=pair, kb=tuple(kb), held=built.held, floating=built.floating,
-        estimate_pct=est, estimate_reliable=not no_refs,
+        estimate_pct=est, estimate_reliable=reliable,
         discretisation_error_pct=est, truncation_error_pct=0.0, target_error_pct=target,
         within_target=within,
         no_reference=no_ref, weak_reference=False,
@@ -1467,7 +1515,7 @@ def _quick_result(cut: Cut, settings: ExtractorSettings, key: str,
         assumptions=ASSUMPTIONS + built.assumptions + tuple(r.assumptions) + (text,),
         warnings=tuple(warnings), skin=None, skin_reason=f"{flag} level: no skin factor",
         quick=not super_quick, super_quick=super_quick,
-        z_4h_ohm=None if super_quick or no_ref else float(z4))
+        z_4h_ohm=None if super_quick or no_ref else float(z4), box_share=walls)
 
 
 def _snapped(cut: Cut) -> Cut:
@@ -2659,23 +2707,28 @@ def _prune(grown, final: List[List[_Piece]], relevance: Dict[tuple, Relevance], 
     counts["pieces_joined"] = joined
 
 
-def _coarse_job(cut: Cut, settings: ExtractorSettings, level: str = "2h") -> Tuple[float, float, float]:
-    """A cut's line Z (Ω), delay (s/m) and C_tanδ[0, 0] (F/m) on a coarse ``level`` of the full extraction's
-    own sequence (:data:`COARSE_LEVELS`; "2h": COARSE_REFINEMENT), no extrapolation: also a pool worker's
-    job."""
+def _coarse_job(cut: Cut, settings: ExtractorSettings, level: str = "2h"
+                ) -> Tuple[float, float, float, Optional[float]]:
+    """A cut's line Z (Ω), delay (s/m), C_tanδ[0, 0] (F/m) and the share of its charge on the cut's edges
+    (:func:`_box_share`) on a coarse ``level`` of the full extraction's own sequence (:data:`COARSE_LEVELS`;
+    "2h": COARSE_REFINEMENT), no extrapolation: also a pool worker's job."""
     sec = cut_cross_section(cut, settings).section
     r = solve(sec, resolved(sec, settings.mesh).refined(COARSE_LEVELS[level]))
     z, d, _ = _line_terms(np.asarray(r.c_f_per_m), np.asarray(r.c0_f_per_m))
-    return float(z), float(d), float(np.asarray(r.c_tand_f_per_m)[0, 0])
+    return float(z), float(d), float(np.asarray(r.c_tand_f_per_m)[0, 0]), _box_share(r, cut)
 
 
-def _stored_coarse(stored: Optional[dict]) -> Optional[Tuple[float, float, float]]:
-    """A stored 2h entry's (Z, delay, C_tanδ[0, 0]), or None when the entry is not one (a miss)."""
+def _stored_coarse(stored: Optional[dict], cut: Cut) -> Optional[Tuple[float, float, float, Optional[float]]]:
+    """A stored 2h entry's (Z, delay, C_tanδ[0, 0], the edges' share of the charge) for ``cut``, or None when
+    the entry is not one (a miss). An entry from before 0.7 has no share: a miss for a one-sided cut."""
     line = _stored_line(stored)
     ct = stored.get("c_tand_f_per_m") if line is not None else None        # type: ignore[union-attr]
     if line is None or not (_real(ct) and ct >= 0):
         return None
-    return line[0], line[1], float(ct)
+    share = stored.get("box_share")                                         # type: ignore[union-attr]
+    if not _real(share):
+        return None if _one_sided(cut.window_mm) else (line[0], line[1], float(ct), None)
+    return line[0], line[1], float(ct), float(share)
 
 
 def coarse_lines(cuts: Sequence[Cut], settings: ExtractorSettings, cache: ExtractionCache, runner: "_Runner",
@@ -2696,7 +2749,7 @@ def coarse_lines(cuts: Sequence[Cut], settings: ExtractorSettings, cache: Extrac
         if c.key in got or c.key in todo:
             continue
         key = cache_key(c, settings, kind=level)
-        stored = _stored_coarse(cache.get(key))
+        stored = _stored_coarse(cache.get(key), c)
         if stored is not None:
             got[c.key] = stored
         else:
@@ -2708,7 +2761,7 @@ def coarse_lines(cuts: Sequence[Cut], settings: ExtractorSettings, cache: Extrac
     def finished(i: int, zd, err) -> None:              # stored as it finishes: a stop keeps it
         if err is None:
             problems[i] = cache.put(keys[i], {"z_line_ohm": zd[0], "delay_s_per_m": zd[1],
-                                              "c_tand_f_per_m": zd[2]})
+                                              "c_tand_f_per_m": zd[2], "box_share": zd[3]})
         if tick is not None:
             tick()
     results, _ = runner.map(_coarse_job, [(c, settings, level) for _, c in todo.values()], finished)
@@ -2795,7 +2848,8 @@ def _merge(grown, final: List[List[_Piece]], settings: ExtractorSettings, cache:
     takes its first section's width, hence its R_dc, for its whole length: review M6), with one window and one
     set of reference nets, no discontinuity between them and no blocking reason, whose every cut's coarse Z
     and delay fit the band together, become one uniform piece: its cut the member cut nearest the group's
-    median coarse Z (one extraction at the run's level), its length the members' sum. Only pieces with a
+    median coarse Z (one extraction at the run's level), its length the members' sum. A piece the walls block
+    (:func:`_near_wall`) joins only its like: it is not judged, the rest of the line is. Only pieces with a
     candidate neighbour are solved on the coarse mesh."""
     rules = merge_rules(settings)
     band = rules.band_pct
@@ -2828,11 +2882,13 @@ def _merge(grown, final: List[List[_Piece]], settings: ExtractorSettings, cache:
     cand_set = set(cand)
     groups: List[List[int]] = []
     vals: List[List[Tuple[float, float]]] = []
+    walled = [any(_near_wall(coarse.get(c.key)) for c in cuts_of(p)) for _, p in flat]
     for i, (_, p) in enumerate(flat):
         runner.check()
         v = [coarse.get(c.key) for c in cuts_of(p)] if i in cand_set else [None]
         mine = None if any(x is None for x in v) or _spread_pct(v) > band else v      # type: ignore[arg-type]
-        if mine is not None and groups and vals[-1] and fits(flat[groups[-1][-1]], flat[i]) \
+        if mine is not None and groups and vals[-1] and walled[groups[-1][-1]] == walled[i] \
+                and fits(flat[groups[-1][-1]], flat[i]) \
                 and _spread_pct(vals[-1] + mine) <= band:
             groups[-1].append(i)
             vals[-1] += mine
@@ -3839,6 +3895,11 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
             block = list(blocking)
             n = len(segments)
             where = f"segment {n} ({p.start_mm:.6g}..{p.end_mm:.6g} mm)"
+            for c in (p.cut, p.cut_start, p.cut_end):
+                got = batch.get(c)
+                if got is not None and got.near_wall and not got.no_reference:
+                    block.append(NEAR_ARC_CENTRE)
+                    break
             if e is None:
                 msg = batch.failed.get(p.cut.key, "not extracted")
                 issues.append(ExtractIssue(NOT_EXTRACTED, f"{where}: {msg}", segment=n, section=s.index))
@@ -4268,7 +4329,16 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
         a, b = four.get(key), coarse.get(key)
         return None if a is None or b is None else a[0] / b[0]
 
+    def walled(i: int) -> bool:
+        return any(_near_wall(coarse.get(c.key)) for c in cuts_of(flat[i][1]))
+
     def reps_of(members: List[int]) -> List[int]:
+        """The cell's representatives; a piece the walls block is always one, so that it is found not reliable
+        and taken out of the cell (:func:`split_bad`)."""
+        chosen = most_of(members)
+        return chosen + [i for i in members if walled(i) and i not in chosen]
+
+    def most_of(members: List[int]) -> List[int]:
         if len(members) <= CELL_REPS or any(values[i] is None for i in members):
             return list(members)
         srt = sorted(members, key=lambda i: (values[i][0], i))                 # type: ignore[index]
@@ -4531,10 +4601,10 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
     def by_situation(c: int) -> bool:
         """A short cell that may take its situation's calibration instead of solving its pieces: every piece
         profiled and measured, nothing blocking, and no copper cut by its window's edge (nothing held at
-        0 V, whose coupling only a solve at its own cut could judge)."""
+        0 V, whose coupling only a solve at its own cut could judge), nor a tight arc's edge near the line."""
         members = cells[c]
         return (len(members) <= CELL_REPS and all(values[i] is not None for i in members)
-                and not any(blocked(flat[i][0]) or flat[i][1].unmeasured for i in members)
+                and not any(blocked(flat[i][0]) or flat[i][1].unmeasured or walled(i) for i in members)
                 and (cst[c] is None or cst[c]["failed"] is None)
                 and not any(x.role in (ROLE_NEIGHBOUR, ROLE_FLOATING)
                             for i in members for x in flat[i][1].cut.clipped()))
@@ -4684,7 +4754,9 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
                 issues.append(ExtractIssue(NO_REFERENCE, f"{where}: the line has no reference in its cut: "
                                            "no Z", segment=n, section=s.index))
             else:
-                if not e.estimate_reliable:          # owner ruling 2026-12-17: whatever its length
+                if e.near_wall:
+                    block.append(NEAR_ARC_CENTRE)
+                elif not e.estimate_reliable:        # owner ruling 2026-12-17: whatever its length
                     block.append(NO_RELIABLE_REP)
                 block += [f"{h} held at 0 V couples Kb {kb:.3g} ≥ {settings.kb_limit:g}" for h, kb in e.kb
                           if h in e.held and kb >= settings.kb_limit]

@@ -965,6 +965,14 @@ via's clearance hole, of any net, is not counted. In a tight arc the cut stops a
 (`tight_arc`), often before the plane is wide enough to count: there the plane of a confirmed reference
 net is looked up on the board, the line's width and one height past it on each side.
 
+The solve takes the cut's edges as grounded copper. In a tight arc the edge at the arc's centre is close to the
+line, and Z0 comes out too low: 60.5 ohm at a radius of 0.15 mm and 75.8 ohm at 0.5 mm, for a track of 77.6 ohm
+on the straight (0.13 mm wide, quick level). Where the edges hold more than 20 % of the line's charge (the
+coupled sections' rule), the section keeps its value, its error is not reliable, and with a Z0 limit it is not
+judged, whatever its length; at 1 mm of radius they hold 14 %, and nothing changes. The merge of sections keeps
+such a piece apart, so the rest of the line is judged. In a crosstalk group, the noise from a net inside the
+bend, past the arc's centre, is not counted along the arc.
+
 A plane is open around every via that goes through it. Where the line passes over such a hole, for a few
 tenths of a millimetre, the copper of a net that is not in `reference_nets` can be the first one below it. That
 does not stop the run, and the net is not taken as a reference: one warning per channel gives the nets, the

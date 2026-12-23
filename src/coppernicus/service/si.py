@@ -1611,17 +1611,19 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
         counts.update(ext.counts)
         out.segments = [_segment(s, ext.settings) for s in ext.segments]
         out.accuracy = dict(ext.accuracy())
-        unrel = []                         # the target's cells without a reliable representative: one line
+        unrel: Dict[str, list] = {}        # what blocks many a short section alike: one line for each reason
         for seg in out.segments:
-            if list(seg.blocking) == [engine_extract.NO_RELIABLE_REP]:
-                unrel.append(seg)
+            if len(seg.blocking) == 1 and seg.blocking[0] in (engine_extract.NO_RELIABLE_REP,
+                                                              engine_extract.NEAR_ARC_CENTRE):
+                unrel.setdefault(seg.blocking[0], []).append(seg)
             elif seg.blocking and not seg.electrically_short:        # a short one too (FA-1)
                 warnings.append(f"leg {leg.index} ({leg.net}) {seg.start_mm:.4g}..{seg.end_mm:.4g} mm: "
                                 f"{'; '.join(seg.blocking)}: no Z0 judged there")
-        if unrel:
-            warnings.append(f"leg {leg.index} ({leg.net}): {len(unrel)} cell(s), "
-                            f"{sum(x.end_mm - x.start_mm for x in unrel):.4g} mm in all, "
-                            f"{engine_extract.NO_RELIABLE_REP}: no Z0 judged there, whatever their length "
+        for why, those in unrel.items():
+            warnings.append(f"leg {leg.index} ({leg.net}): {len(those)} "
+                            f"{'cell(s)' if why == engine_extract.NO_RELIABLE_REP else 'section(s)'}, "
+                            f"{sum(x.end_mm - x.start_mm for x in those):.4g} mm in all, "
+                            f"{why}: no Z0 judged there, whatever their length "
                             "(each listed among the sections not judged)")
         out.regions = [{"kinds": list(r.kinds), "start_mm": float(r.start_mm), "end_mm": float(r.end_mm),
                         "items": list(r.items)} for r in ext.regions]
