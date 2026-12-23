@@ -39,8 +39,9 @@ _FILL_TOL_MM = 0.01
 TOUCH_MM = 1e-3
 #: How far around a stretch :meth:`ViaHoles.around` looks for the hole it lies in (mm).
 REACH_MM = 1.0
-#: How far a hole is followed to its end, over the reach: three for one via's, twice that for a row's.
-_LOOK = 6
+#: How far one via's hole is followed to its end, over the reach; and a row's as a whole, where each via's own
+#: hole keeps the first limit.
+_LOOK, _LOOK_ROW = 3, 6
 
 
 class ViaHole(NamedTuple):
@@ -65,6 +66,7 @@ class ViaHoles:
     def __init__(self, snapshot: BoardSnapshot):
         self._snap = weakref.ref(snapshot)
         self._layers: Dict[int, tuple] = {}
+        self._clips: Dict[tuple, object] = {}
         # Every barrel: net, id, centre, the layers it goes through (None: all).
         self._barrels: List[Tuple[str, str, Tuple[float, float], Optional[frozenset]]] = [
             (v.net, v.id or f"via#{i}", tuple(v.position), frozenset(v.layers))
@@ -93,11 +95,22 @@ class ViaHoles:
             self._layers[layer_id] = items, shapely.STRtree([x[2] for x in items])
         return self._layers[layer_id]
 
+    def copper(self, layer_id: int, nets: Iterable[str], frame: Polygon):
+        """The copper of ``nets`` on the layer in ``frame``; kept."""
+        ask = layer_id, tuple(sorted(nets)), frame.bounds
+        if ask not in self._clips:
+            items, tree = self._on(layer_id)
+            near = [items[i] for i in tree.query(frame, predicate="intersects")]
+            self._clips[ask] = shapely.union_all([shapely.intersection(x[2], frame) for x in near
+                                                  if x[0] in ask[1]])
+        return self._clips[ask]
+
     def at(self, layer_id: int, plane_nets: Iterable[str], around, reach_mm: float) -> List[ViaHole]:
         """The clearance holes in the planes of ``plane_nets`` on the layer that come within ``reach_mm`` of
-        ``around`` (a shape seen from above) and end within :data:`_LOOK` times that."""
-        near, frame = (shapely.box(*(v + side * d for v, side in zip(around.bounds, (-1, -1, 1, 1))))
-                       for d in (reach_mm, _LOOK * reach_mm))
+        ``around`` (a shape seen from above) and end within :data:`_LOOK` times that (a row of vias:
+        :data:`_LOOK_ROW`)."""
+        near, look, frame = (shapely.box(*(v + side * d for v, side in zip(around.bounds, (-1, -1, 1, 1))))
+                             for d in (reach_mm, _LOOK * reach_mm, _LOOK_ROW * reach_mm))
         items, tree = self._on(layer_id)
         here = [items[i] for i in tree.query(frame, predicate="intersects")]
         out: List[ViaHole] = []
@@ -116,9 +129,21 @@ class ViaHoles:
                     continue
                 got = self._of_vias(layer_id, plane, free, [
                     x for x in here if x[0] != plane or not x[2].intersects(solid)])
-                if got is not None:
+                if got is not None and self._ends(got, near, look, _LOOK * reach_mm):
                     out.append(got)
         return out
+
+    def _ends(self, hole: ViaHole, near: Polygon, look: Polygon, most_mm: float) -> bool:
+        """Whether one via's hole ends inside ``look``; of a row, each via's own round hole that comes into
+        ``near`` does, and none is more than ``most_mm`` across."""
+        own = [hole.polygon]
+        if len(hole.items) > 1:
+            own = [Point(b[2]).buffer(hole.polygon.exterior.distance(Point(b[2])))
+                   for b in self._barrels if b[1] in hole.items]
+            if any(x.bounds[2] - x.bounds[0] > most_mm for x in own):
+                return False
+        inner = look.buffer(-TOUCH_MM, join_style="mitre")
+        return all(inner.contains(x) for x in own if x.intersects(near))
 
     def around(self, layer_id: int, plane_nets: Iterable[str], points: Sequence[Tuple[float, float]]
                ) -> Optional[ViaHole]:

@@ -2551,14 +2551,15 @@ def _far_plane_issue(cutter: PathCutter, segments: Sequence["LineSegment"], sett
         seen = g.window_mm * (2.0 if g.beyond_probed else 1.0)
         for h in heights:
             length = min(g.end_mm, h.end_mm) - max(g.start_mm, h.start_mm)
-            need = DEFAULT_WINDOW_H_FACTOR * h.height_mm
+            height_mm = h.height_mm if h.arc_mm is None else h.arc_mm
+            need = DEFAULT_WINDOW_H_FACTOR * height_mm
             if length <= 0.0:
                 continue
             if not h.found:
                 none += length
             elif need > next_layer and need > seen * (1.0 + 1e-3):
-                far, height = far + length, max(height, h.height_mm)
-                looked = min(looked, seen / h.height_mm)
+                far, height = far + length, max(height, height_mm)
+                looked = min(looked, seen / height_mm)
                 kinds.add("probed" if g.beyond_probed else
                           level if level in FAR_PLANE_MISSED else "not probed")
     parts = []
