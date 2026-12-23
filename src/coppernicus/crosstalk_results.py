@@ -469,10 +469,18 @@ def _away_v(end: Mapping[str, Any], run: Mapping[str, Any]) -> Optional[float]:
 
 def _noise_parts(group: Mapping[str, Any], factor: Optional[float], run: Mapping[str, Any],
                  end: Optional[Mapping[str, Any]]) -> NoiseParts:
-    added = added_noise(group["aggressors"], left_out_total_v=group.get("left_out_total_v"),
-                        unseen_bound_v=group.get("unseen_bound_v"), ends_factor=factor,
-                        stripline=group.get("stripline"), largest_swing_v=group.get("largest_swing_v"),
-                        pads_vias_v=group.get("pads_vias_v"))
+    """A run's noise at ``end``. Lines held still in it (``runs_pair_still``) put no noise there: their
+    coupling errors are no errors of its peak."""
+    def parts(aggressors: Sequence[Mapping[str, Any]]) -> Dict[str, Optional[float]]:
+        return added_noise(aggressors, left_out_total_v=group.get("left_out_total_v"),
+                           unseen_bound_v=group.get("unseen_bound_v"), ends_factor=factor,
+                           stripline=group.get("stripline"), largest_swing_v=group.get("largest_swing_v"),
+                           pads_vias_v=group.get("pads_vias_v"))
+    added = parts(group["aggressors"])
+    still = {m["channel"] for m in run.get("moves") or () if m["direction"] in VICTIM_STATES}
+    if still:
+        moving = parts([a for a in group["aggressors"] if a.get("channel") not in still])
+        added.update({k: moving[k] for k in ("coupling_error_v", "hidden_v")})
     pair = (group.get("victim") or {}).get("kind") == "pair"
     two = pair and (end is None or end.get("signal") == DIFFERENCE)
 
@@ -493,21 +501,45 @@ def judge_group(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, 
     thresholds).
     ``worst``: the run and receiver with the largest simulated peak towards the threshold.
     With no run, or a receiver a run does not have, its entries are not judged."""
-    receivers, runs = group["victim"]["receivers"], group["runs"]
+    runs = group["runs"]
     if not runs:
-        return [NoiseVerdict(group["name"], HELD_LEVEL, pin, "", "", "", None, None, None, "max", None,
-                             NOT_JUDGED, NOTHING_SIMULATED) for pin in receivers], None, None
-    factor = ends_factor(group["aggressors"], runs, group.get("inside_v"))
+        none = [NoiseVerdict(group["name"], HELD_LEVEL, pin, "", "", "", None, None, None, "max", None,
+                             NOT_JUDGED, NOTHING_SIMULATED) for pin in group["victim"]["receivers"]]
+        return none, None, None
+    judged = _run_judge(group, thresholds, limit_v, super_quick)
+    entries: List[NoiseVerdict] = []
+    of_run: List[int] = []
+    worst, noise = None, None
+    for i, run in enumerate(runs):
+        for pin, parts, found in judged(run):
+            entries += found
+            of_run += [i] * len(found)
+            if _finite(parts.simulated_v) and (worst is None or parts.simulated_v > worst["peak_v"]):
+                worst, noise = {"run": i, "probe": pin, "peak_v": parts.simulated_v}, parts
+    by_pair = _fails_by_pair(entries, of_run, runs, group.get("pairs_apart") or ())
+    still = {i: r for r in group.get("runs_pair_still") or () for i in r["repeats"]}
+    for k, pairs in by_pair.items():
+        again = [] if of_run[k] not in still else [
+            v for _, _, found in judged(still[of_run[k]]) for v in found
+            if (v.probe, v.item) == (entries[k].probe, entries[k].item)]
+        entries[k] = _without_pair(entries[k], pairs, again[0] if again else None)
+    return entries, worst, noise
+
+
+def _run_judge(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, Optional[Thresholds]]],
+               limit_v: Optional[float], super_quick: bool
+               ) -> Callable[[Mapping[str, Any]], List[Tuple[str, NoiseParts, List[NoiseVerdict]]]]:
+    """run -> (receiver, its noise, its entries) for each receiver of the group's victim."""
+    factor = ends_factor(group["aggressors"], group["runs"], group.get("inside_v"))
     doubts = [*doubts_of(group["aggressors"]), *group.get("doubts", ())]
     left_out = [a["net"] for a in _left_out(group["aggressors"])]
     unreliable = [a["net"] for a in group["aggressors"]
                   if a.get("state") == SIMULATED and not _reliable(a)]
-    entries: List[NoiseVerdict] = []
-    of_run: List[Mapping[str, Any]] = []
-    worst, noise = None, None
-    for i, run in enumerate(runs):
+
+    def judged(run: Mapping[str, Any]) -> List[Tuple[str, NoiseParts, List[NoiseVerdict]]]:
+        out = []
         ends = {e["probe"]: e for e in run["ends"]}
-        for pin in receivers:
+        for pin in group["victim"]["receivers"]:
             end = ends.get(pin)
             parts = _noise_parts(group, factor, run, end)
             found = judge_noise(
@@ -519,34 +551,51 @@ def judge_group(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, 
                 left_out=left_out, other_side_v=None if end is None else _away_v(end, run),
                 ended=end is not None and end.get("ended") is True, super_quick=super_quick,
                 unreliable=unreliable, pair=group["victim"].get("kind") == "pair")
-            entries += [replace(v, victim_state=run["victim_state"],
-                                signal=None if end is None else end.get("signal")) for v in found]
-            of_run += [run] * len(found)
-            if _finite(parts.simulated_v) and (worst is None or parts.simulated_v > worst["peak_v"]):
-                worst, noise = {"run": i, "probe": pin, "peak_v": parts.simulated_v}, parts
-    return _as_pairs_move(entries, of_run, group.get("pairs_apart") or ()), worst, noise
+            out.append((pin, parts, [replace(v, victim_state=run["victim_state"],
+                                             signal=None if end is None else end.get("signal"))
+                                     for v in found]))
+        return out
+    return judged
 
 
-def _as_pairs_move(entries: List[NoiseVerdict], runs: Sequence[Mapping[str, Any]],
-                   pairs: Sequence[Mapping[str, str]]) -> List[NoiseVerdict]:
-    """The entries (``runs``: each one's run) when ``auto`` moved the two lines of the user's ``pairs``
-    (``name``, ``p``, ``n``) each for itself: a pair's lines move in opposite directions, so a fail counts
-    only when one is there with every pair moving so. When none is, the fails are not judged."""
+def _fails_by_pair(entries: Sequence[NoiseVerdict], of_run: Sequence[int], runs: Sequence[Mapping[str, Any]],
+                   pairs: Sequence[Mapping[str, str]]) -> Dict[int, List[Mapping[str, str]]]:
+    """The failing entries (by index; ``of_run``: each one's run) that no pair of the user's could cause, with
+    the pairs whose two lines move the same way there: ``auto`` moved the lines of ``pairs`` (``name``, ``p``,
+    ``n``) each for itself, and a pair's move in opposite directions. None when a run with every pair moving
+    so fails too: the group fails anyway."""
     def together(run: Mapping[str, Any]) -> List[Mapping[str, str]]:
         way = {m["channel"]: m["direction"] for m in run["moves"]}
         return [x for x in pairs if way[x["p"]] == way[x["n"]]]
-    failed = [(k, together(r)) for k, (v, r) in enumerate(zip(entries, runs, strict=True))
-              if pairs and v.verdict == FAIL]
-    if not failed or any(not same for _, same in failed):
-        return entries
-    out = list(entries)
-    for k, same in failed:
-        names = ", ".join(x["name"] for x in same)
-        out[k] = replace(out[k], verdict=NOT_JUDGED, reason=(
-            f"{out[k].reason}; but both lines of the pair {names} move the same way in this run, and a "
-            f"pair's move in opposite directions: list {names} in the group's aggressors to judge it as a "
-            "pair"))
-    return out
+    failed = {k: together(runs[i]) for k, (v, i) in enumerate(zip(entries, of_run, strict=True))
+              if pairs and v.verdict == FAIL}
+    return failed if all(failed.values()) else {}
+
+
+def runs_to_repeat(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, Optional[Thresholds]]],
+                   limit_v: Optional[float] = None) -> Dict[int, List[Mapping[str, str]]]:
+    """The runs of ``group`` (:func:`judge_group`'s) whose fails are only those of :func:`_fails_by_pair`, by
+    index, each with its pairs: solved again with these held still, they go into ``runs_pair_still``."""
+    judged = _run_judge(group, thresholds, limit_v, False)
+    found = [(i, v) for i, run in enumerate(group["runs"]) for _, _, rows in judged(run) for v in rows]
+    of_run = [i for i, _ in found]
+    by_pair = _fails_by_pair([v for _, v in found], of_run, group["runs"], group.get("pairs_apart") or ())
+    return {of_run[k]: pairs for k, pairs in by_pair.items()}
+
+
+def _without_pair(entry: NoiseVerdict, pairs: Sequence[Mapping[str, str]],
+                  again: Optional[NoiseVerdict]) -> NoiseVerdict:
+    """A fail of :func:`_fails_by_pair`: still one when it is there with the pairs' lines held still
+    (``again``: the same entry of that run, None when nothing else moves), else not judged."""
+    names = ", ".join(x["name"] for x in pairs)
+    if again is not None and again.verdict == FAIL:
+        return replace(entry, reason=f"{entry.reason}; it fails without the pair {names} too: "
+                                     f"{again.value:.4g} V with both lines of {names} held still")
+    alone = "" if again is None or again.value is None else (
+        f" (held still, {again.value:.4g} V: not a sure fail)")
+    return replace(entry, verdict=NOT_JUDGED, reason=(
+        f"{entry.reason}; but both lines of the pair {names} move the same way in this run{alone}, and a "
+        f"pair's move in opposite directions: list {names} in the group's aggressors to judge it as a pair"))
 
 
 def overall(entries: Sequence[NoiseVerdict]) -> Tuple[str, List[NoiseVerdict], List[NoiseVerdict]]:
@@ -591,14 +640,15 @@ def group_doc(*, name: str, victim: Mapping[str, Any], aggressors: Sequence[Mapp
               warnings: Sequence[str] = (), doubts: Sequence[str] = (),
               added_lines: Sequence[Mapping[str, Any]] = (), stripline: Optional[bool] = None,
               largest_swing_v: Optional[float] = None, pads_vias_v: Optional[float] = None,
-              inside_v: Optional[float] = None, pairs_apart: Sequence[Mapping[str, str]] = ()
-              ) -> Dict[str, Any]:
+              inside_v: Optional[float] = None, pairs_apart: Sequence[Mapping[str, str]] = (),
+              runs_pair_still: Sequence[Mapping[str, Any]] = ()) -> Dict[str, Any]:
     """One group of the document, judged. ``find_only``: only its neighbours were ranked. ``doubts``: what
     keeps the simulation itself from being complete; with one, nothing passes. ``added_lines``: the lines in
     the simulation because they run between the victim and an aggressor. ``stripline``,
     ``largest_swing_v`` and ``pads_vias_v``: as :func:`added_noise`'s (None: not known);
     ``inside_v``: as :func:`ends_factor`'s. ``pairs_apart``: the user's pairs whose two lines ``auto`` moved
-    each for itself (:func:`_as_pairs_move`).
+    each for itself (:func:`_fails_by_pair`); ``runs_pair_still``: the runs made again with such pairs held
+    still, each with the indexes of the runs it ``repeats``.
     ``hidden_aggressors`` is read from the ``hidden_by`` of the simulated nets."""
     thresholds = thresholds or {}
     g: Dict[str, Any] = {
@@ -608,6 +658,7 @@ def group_doc(*, name: str, victim: Mapping[str, Any], aggressors: Sequence[Mapp
         "stripline": stripline, "largest_swing_v": largest_swing_v, "pads_vias_v": pads_vias_v,
         "inside_v": inside_v, "doubts": list(dict.fromkeys(doubts)),
         "added_lines": [dict(a) for a in added_lines], "pairs_apart": [dict(x) for x in pairs_apart],
+        "runs_pair_still": [dict(r) for r in runs_pair_still],
         "hidden_aggressors": [{"net": a["net"], "channel": a.get("channel"),
                                "hidden_by": list(a["hidden_by"]), "noise_v": whole_noise_v(a)}
                               for a in aggressors if a.get("state") == SIMULATED and a.get("hidden_by")],

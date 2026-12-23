@@ -117,7 +117,8 @@ PAIR_ASSUMPTIONS = (
 
 @dataclass(frozen=True)
 class Move:
-    """What one aggressor does in a run: its ``direction`` ("rise" or "fall") and when it starts."""
+    """What one aggressor does in a run: its ``direction`` ("rise" or "fall"; "low" or "high" when it is held
+    still) and when it starts."""
     channel: str
     direction: str
     delay_s: float = 0.0
@@ -276,6 +277,8 @@ class _Group:
     stripline: Optional[bool] = None           # the victim has a track on an inner layer
     runs: List[Dict[str, Any]] = field(default_factory=list)
     waves: List[SiCornerWaves] = field(default_factory=list)
+    first: Optional[RunResult] = None          # the run solved first: its step is the others'
+    still: List[Dict[str, Any]] = field(default_factory=list)      # runs again, with a pair held still
     warnings: List[str] = field(default_factory=list)
 
 
@@ -1025,14 +1028,13 @@ def _solved(ctx: Context, g: _Group, confirm_large: bool) -> _Group:
     """Every run of the group, or none: a group with a run missing is not judged on the others."""
     if g.prepared is None:                             # no aggressor to simulate
         return g
-    first: Optional[RunResult] = None
     done: Dict[RunSpec, Tuple[Dict[str, Any], SiCornerWaves]] = {}
     for k, spec in enumerate(g.prepared.order or g.specs):
         S.check_cancel(ctx.cancelled, f"SI crosstalk of {g.plan.name}")
         if ctx.progress is not None:
             ctx.progress(f"{g.plan.name}: transient {k + 1} of {len(g.specs)} ({spec.label})")
-        r = _solve_run(ctx, g.plan, g.prepared, spec, first, confirm_large)
-        first = first or r
+        r = _solve_run(ctx, g.plan, g.prepared, spec, g.first, confirm_large)
+        g.first = g.first or r
         done[spec] = _run_doc(g.plan, spec, r), SiCornerWaves(spec.label, r.step_s, r.times_s,
                                                               {p.name: p.of(r.voltages_v)
                                                                for p in g.plan.probes})
@@ -1040,6 +1042,35 @@ def _solved(ctx: Context, g: _Group, confirm_large: bool) -> _Group:
     for spec in g.specs:                               # in the run list's order, whatever was solved first
         g.runs.append(done[spec][0])
         g.waves.append(done[spec][1])
+    return g
+
+
+def _with_pairs_still(ctx: Context, g: _Group, confirm_large: bool) -> _Group:
+    """The runs whose fails need both lines of a user's pair to move the same way (with ``auto``) again, with
+    these lines held, P low and N high: a fail that stays is another aggressor's. None in any other case, nor
+    when no other aggressor moves."""
+    repeats: Dict[RunSpec, List[int]] = {}
+    found = {} if not g.runs else X.runs_to_repeat(_judged(g, False, False), g.prepared.thresholds,
+                                                   g.plan.config.limits.noise_peak_v)
+    for i, pairs in found.items():
+        spec, level = g.specs[i], {}
+        for x in pairs:
+            level.update({x["p"]: X.LOW, x["n"]: X.HIGH})
+        moving = [m for m in spec.moves if m.channel not in level]
+        if moving:
+            words = {RISE: RISING, FALL: FALLING}
+            edge = ", ".join([*(f"{m.channel} {words[m.direction]}" for m in moving),
+                              *(f"{x['name']} held still" for x in pairs)])
+            moves = tuple(Move(m.channel, level.get(m.channel, m.direction), m.delay_s) for m in spec.moves)
+            repeats.setdefault(RunSpec(spec.corner, spec.victim_state, edge, moves), []).append(i)
+    for k, (spec, runs) in enumerate(repeats.items()):
+        S.check_cancel(ctx.cancelled, f"SI crosstalk of {g.plan.name}")
+        if ctx.progress is not None:
+            ctx.progress(f"{g.plan.name}: a fail again without the pair, transient {k + 1} of {len(repeats)} "
+                         f"({spec.label})")
+        r = _solve_run(ctx, g.plan, g.prepared, spec, g.first, confirm_large)
+        g.still.append({**_run_doc(g.plan, spec, r), "repeats": runs})
+        g.warnings += [f"{spec.label}: {w}" for w in r.warnings]
     return g
 
 
@@ -1146,6 +1177,8 @@ def solve_crosstalk(project, group: Union[str, Sequence[str], None] = None, *, f
                 raise ServiceError(E.SOLVE_TOO_LARGE, f"{path.name}: SI crosstalk of {big[0].plan.name}: "
                                    f"{big[0].prepared.transient['text']}", S.TOO_LARGE_HINT)
             groups = each(groups, lambda g: _solved(ctx, g, confirm_large))
+            if not super_quick:                        # nothing fails at that level
+                groups = each(groups, lambda g: _with_pairs_still(ctx, g, confirm_large))
         S.check_cancel(cancelled, "SI crosstalk")
     if not groups:
         _raise_none_left(path.name, blocked)
@@ -1373,8 +1406,8 @@ def report_walk(walks: Mapping[int, Sequence[Mapping[str, Any]]]) -> List[Mappin
     return out
 
 
-def _group_document(g: _Group, csv_path: Path, super_quick: bool, find_only: bool) -> Dict[str, Any]:
-    """The group's document, its waveform files written."""
+def _judged(g: _Group, super_quick: bool, find_only: bool) -> Dict[str, Any]:
+    """The group's document, without its files."""
     plan, cfg, ranking = g.plan, g.plan.config, g.ranking
     aggressors = [_aggressor_doc(g, i) for i in ranking.items]
     doubts = _group_doubts(g)
@@ -1389,7 +1422,7 @@ def _group_document(g: _Group, csv_path: Path, super_quick: bool, find_only: boo
             "The aggressors start together at their drivers; other delays can be worse." if plan.fixed is None
             else "The aggressors switch only as the project lists them; other directions and delays can be "
                  "worse.", *g.prepared.assumptions]
-    doc = X.group_doc(
+    return X.group_doc(
         name=plan.name, victim=_victim_doc(plan),
         aggressors=aggressors, max_aggressors=cfg.max_aggressors, left_out_total_v=ranking.left_out_total_v,
         unseen_bound_v=ranking.unseen_bound_v, runs=g.runs, thresholds=thresholds,
@@ -1400,14 +1433,20 @@ def _group_document(g: _Group, csv_path: Path, super_quick: bool, find_only: boo
         super_quick=super_quick, find_only=find_only, assumptions=assumptions, doubts=doubts,
         pairs_apart=[
             {"name": x.name, "p": x.p, "n": x.n} for x in plan.apart if {x.p, x.n} <= set(g.chosen)],
+        runs_pair_still=g.still,
         added_lines=[{"channel": n, "nets": list(plan.usable[n].nets), "switches": n in g.chosen,
                       "beside": list(beside)} for n, beside in g.added.items()],
         warnings=[*plan.warnings, *(w for line in plan.lines for w in line.warnings), *ranking.warnings,
                   *([] if g.prepared is None else g.prepared.warnings), *g.warnings])
+
+
+def _group_document(g: _Group, csv_path: Path, super_quick: bool, find_only: bool) -> Dict[str, Any]:
+    """The group's document, its waveform files written."""
+    doc = _judged(g, super_quick, find_only)
     if g.waves:
         X.write_crosstalk_wave_csv(g.runs, g.waves, csv_path,
                                    SI.SUPER_QUICK_DISCLAIMER if super_quick else None)
         png = X.write_crosstalk_png(g.runs, g.waves, doc["thresholds"], csv_path.with_suffix(".png"),
-                                    title=plan.name)
+                                    title=g.plan.name)
         doc.update(waveform_csv=csv_path.resolve().as_posix(), waveform_png=png.resolve().as_posix())
     return doc

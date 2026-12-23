@@ -255,3 +255,24 @@ def test_ngspice_runs_a_pair_groups_netlist_to_the_same_waveforms(tmp_path):
         theirs = np.interp(wave.times_s, raw.times_s, raw.vectors[vector])
         assert np.max(np.abs(theirs - wave.voltages_v[pin])) <= 0.01 * SWING_V, pin
     assert {"R2.1", "R3.1"} <= set(doc["probes"]) & set(wave.voltages_v)
+
+
+def test_a_fail_without_the_neighbour_pair_stays_one_with_the_real_engine(tmp_path):
+    """V between A and the pair P, N, a limit that A alone exceeds: the runs with the pair held still give
+    what A gives, less than with P and N on top."""
+    path = project(tmp_path, ("A", "V", "P", "N"), victim="V", limits={"noise_peak_v": 0.01})
+    g = solve(path)
+    assert g["verdict"] == "fail" and all("it fails without the pair PAIR too" in v["reason"]
+                                          for v in g["failed"])
+    higher = solve(project(tmp_path, ("A", "V", "P", "N"), victim="V", limits={"noise_peak_v": 0.03}))
+    assert higher["verdict"] == "not_judged"                              # A alone does not surely exceed it
+    assert any("list PAIR in the group's aggressors" in v["reason"] for v in higher["not_judged"])
+    again = {i: r for r in g["runs_pair_still"] for i in r["repeats"]}
+    assert again
+
+    def far(r):
+        (e,) = [e for e in r["ends"] if e["end"] == "far"]
+        return max(e["peak_above_v"], e["peak_below_v"])
+    for i, r in again.items():
+        assert r["aggressor_edge"].endswith("PAIR held still")
+        assert 0.01 < far(r) < far(g["runs"][i])
