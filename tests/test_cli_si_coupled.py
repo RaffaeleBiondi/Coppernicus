@@ -226,19 +226,18 @@ def test_export_of_a_group_goes_to_the_crosstalk_service(tmp_path, capsys, monke
     assert "Group G, typ, victim low, aggressors rising: .tran" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("option", ["pair"])
-def test_export_of_a_pair_is_not_available_yet(tmp_path, capsys, option):
-    target = tmp_path / "a.cir"
-    argv = ["si", "export", "p.coppernicus.yml", "--spice", str(target), f"--{option}", "X", "--json"]
-    assert cli.main(argv) == 2
-    assert "not available yet" in json.loads(capsys.readouterr().out)["error"]["message"]
-
-    async def scenario(client):
-        return await client.call_tool("si_export_spice", {"project_path": "p.yml", option: "X"})
-
-    result = _mcp(tmp_path, scenario)
-    assert result.is_error and "not available yet" in result.content[0].text
-    assert not target.exists()
+def test_export_of_a_pair_goes_to_the_pair_service(tmp_path, capsys, monkeypatch):
+    asked = []
+    out = {"pair": "CLK", "corner": "typ", "accuracy": {"timestep_err_pct_of_swing": 0.1},
+           "step_s": 1e-12, "stop_s": 1e-9, "probes": {"U1.1": "v(n1)"}, "warnings": [],
+           "netlist_file": "a.cir", "size_bytes": 3}
+    fake = ModuleType("coppernicus.service.si_pair")
+    fake.export_pair_spice = lambda project, pair, path, **kw: asked.append((pair, path, kw)) or out
+    monkeypatch.setitem(sys.modules, "coppernicus.service.si_pair", fake)
+    assert cli.main(["si", "export", "p.yml", "--spice", "a.cir", "--pair", "CLK", "--corner", "typ"]) == 0
+    (pair, path, kw), = asked
+    assert (pair, path, kw["corner"]) == ("CLK", "a.cir", "typ")
+    assert "Pair CLK, corner typ: .tran" in capsys.readouterr().out
 
 
 def test_export_takes_one_of_channel_group_pair():

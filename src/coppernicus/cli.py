@@ -1193,8 +1193,9 @@ def _cmd_si_export(args) -> int:
         _print_json(doc)
         return EXIT_OK
     acc = doc["accuracy"]
-    what = f"Group {doc['group']}, {doc['run']}" if "group" in doc else (
-        f"Channel {doc['channel']}, corner {doc['corner']}")
+    kind = next(k for k in ("group", "pair", "channel") if k in doc)
+    run = doc["run"] if kind == "group" else f"corner {doc['corner']}"
+    what = f"{kind.capitalize()} {doc[kind]}, {run}"
     print(f"{what}: .tran step {doc['step_s']:.4g} s to "
           f"{doc['stop_s']:.4g} s (the native run's timestep error {acc['timestep_err_pct_of_swing']:.3g} % "
           f"of the swing)")

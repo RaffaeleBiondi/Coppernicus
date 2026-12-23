@@ -3779,11 +3779,17 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     versions, stats}. The native solve's estimate gates as in :func:`solve_si` (``confirm_large``).
     Coppernicus never runs the netlist (D1). ``target_pct``: the accuracy target (0.6.x Task 3.2,
     :func:`run_target`). ``group`` (0.7.0): a crosstalk group's circuit instead of a channel's
-    (``service.si_crosstalk.export_group_spice``)."""
+    (``service.si_crosstalk.export_group_spice``); ``pair``: a differential pair's
+    (``service.si_pair.export_pair_spice``)."""
     from coppernicus.engine.si.spice_export import SpiceExportError, export_spice
-    if pair is not None:                          # 0.7: a pair's export is still to come
-        raise ServiceError(E.INVALID_INPUT, "the netlist of a differential pair is not available yet",
-                           "export one channel of it (channel)")
+    if sum(x is not None for x in (channel, group, pair)) > 1:
+        raise ServiceError(E.INVALID_INPUT, "a netlist is of one channel, one crosstalk group or one pair",
+                           "give one of channel, group and pair")
+    if pair is not None:
+        from coppernicus.service.si_pair import export_pair_spice
+        return export_pair_spice(project, pair, path, corner=corner, confirm_large=confirm_large,
+                                 out_dir=out_dir, workers=workers, progress=progress, cancelled=cancelled,
+                                 session=session, target_pct=target_pct)
     if group is not None:
         from coppernicus.service.si_crosstalk import export_group_spice
         return export_group_spice(project, group, path, corner=corner, confirm_large=confirm_large,

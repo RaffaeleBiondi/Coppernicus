@@ -26,6 +26,7 @@ from coppernicus.project import Project
 from coppernicus.results import SiCornerWaves
 from coppernicus.service import ServiceError
 from coppernicus.service import si as S
+from coppernicus.service import si_group as G
 from coppernicus.service import si_pair as SP
 
 LENGTH_MM = 40.0
@@ -111,11 +112,15 @@ class FakeEngine:
         self.calls, self.length = [], {"CLK_P": LENGTH_MM, "CLK_N": n_length_mm}
         self.z = z or CO.PairZ(45.0, 60.0, 90.0, 30.0, 1.0, 0.5, True)
         self.levels = levels or {}
+        self.merge_pct = 0.0
         self.n_sections, self.corners = sections, corners or ["nominal"]
-        self.circuits, self.reliable = {}, True
-        for name in ("_extract_member", "_prepare_member", "_geometry", "_matrices", "_impedances", "_build",
-                     "_measure"):
+        self.circuits, self.reliable, self.doubts = {}, True, ()
+        self.between, self.error_reason = (), ""
+        for name in ("_extract_member", "_prepare_member", "_impedances"):
             monkeypatch.setattr(SP, name, getattr(self, name))
+        monkeypatch.setattr(G, "couple", self._couple)
+        monkeypatch.setattr(G, "build", self._build)
+        monkeypatch.setattr(G, "built_lines", lambda r: G.planned_lines(r.plan))
         monkeypatch.setattr(S, "channel_warnings", lambda r: [])
 
     def _extract_member(self, board, project, m, *rest):
@@ -130,12 +135,14 @@ class FakeEngine:
         low, high = self.levels.get(name, (0.0, SWING_V))
         stim = ST.step(edge_10_90_s=1e-10, t0_s=1e-10, stop_s=2e-9)
         m.prepared = SimpleNamespace(
-            plan=m.plan, extraction=m.extraction, stimulus=stim, t_r_s=1e-10, window_stop_s=2e-9,
+            extracted=(None, None, SimpleNamespace(paths=[])), plan=m.plan, extraction=m.extraction,
+            stimulus=stim, t_r_s=1e-10, window_stop_s=2e-9,
             corners=list(self.corners), order=[], views={}, v_low_v=low, v_high_v=high, warnings=[],
             arrival_s={m.plan.receivers[0]: self.length[name] * 1e-3 * DELAY_S_PER_M},
             waveform_error_pct_of_swing=1.0, estimate=m.estimate)
 
-    def _geometry(self, board, project, w, stackup, cancelled):
+    def _couple(self, ctx, name, members):
+        self.calls.append(("couple", tuple(members)))
         copper = [CutCopper("signal", "CLK_P", "F.Cu", -0.1, 0.1, 1.5, 1.535),
                   CutCopper("neighbour", "CLK_N", "F.Cu", -0.6, -0.4, 1.5, 1.535),
                   CutCopper("reference", "GND", "In1.Cu", -3.0, 3.0, 1.2, 1.235)]
@@ -143,49 +150,40 @@ class FakeEngine:
         each = 36.0 / max(self.n_sections, 1)
         sections = tuple(CO.CoupledSection(
             k, tuple(CO.MemberSpan(m, 0, 2.0 + k * each, 2.0 + (k + 1) * each, False)
-                     for m in ("CLK_P", "CLK_N")), cut, each) for k in range(self.n_sections))
-        return CO.CoupledGeometry(("CLK_P", "CLK_N"), sections, assumptions=("side by side",),
-                                  warnings=("a coupled warning",))
-
-    def _matrices(self, section, settings, cache):
-        self.calls.append(("matrices", section.index))
-        return SimpleNamespace(error_reliable=True)
+                     for m in ("CLK_P", "CLK_N")), cut, each, nets=("CLK_P", "CLK_N"),
+            layers=("F.Cu", "F.Cu"), between=self.between) for k in range(self.n_sections))
+        geometry = CO.CoupledGeometry(("CLK_P", "CLK_N"), sections, assumptions=("side by side",))
+        return G.Coupled(geometry, tuple(SimpleNamespace(
+            error_reliable=not self.error_reason, reason=self.error_reason,
+            l_h_per_m=np.eye(2) * Z0_OHM * DELAY_S_PER_M,
+            c_f_per_m=np.eye(2) * DELAY_S_PER_M / Z0_OHM) for _ in sections),
+                         self.doubts)
 
     def _impedances(self, matrices):
         return self.z
 
-    def _build(self, project, w, corner):
+    def _build(self, ctx, coupled, members, corner, *, across_parts=()):
         """Two lines driven through their matched source resistance, each open at the far end; N's drive
         the complement of P's."""
         elements, nodes, probes = [], [], {}
-        stim = SP._view(w.p.prepared, corner).stimulus
-        for m, s in ((w.p, stim), (w.n, ST.complement(stim))):
-            name = m.plan.name
+        assert [m.drive for m in members] == ["own", "inverted"]
+        stim = G.view(members[0].channel, corner).stimulus
+        for m, s in zip(members, (stim, ST.complement(stim))):
+            name, plan = m.name, m.channel.plan
             pwl = CI.Pwl(s.pwl.times_s, tuple(SWING_V * v for v in s.pwl.levels))
             nodes += [f"{name}.src", f"{name}.pad", f"{name}.rx"]
             elements += [CI.VoltageSource(f"V{name}", f"{name}.src", "0", pwl),
                          CI.Resistor(f"R{name}", f"{name}.src", f"{name}.pad", Z0_OHM),
                          CI.TLine(f"T{name}", f"{name}.pad", f"{name}.rx", Z0_OHM,
                                   self.length[name] * 1e-3 * DELAY_S_PER_M)]
-            probes[name] = {m.plan.driver: f"{name}.pad", m.plan.receivers[0]: f"{name}.rx"}
-        for a in w.across:
-            x = a.inputs()
+            probes[name] = {plan.driver: f"{name}.pad", plan.receivers[0]: f"{name}.rx"}
+        for x in across_parts:
             elements.append(CI.Resistor(x.ref, "CLK_P.rx", "CLK_N.rx", x.value))
         circuit = CI.Circuit(tuple(nodes), tuple(elements),
                              tuple(n for d in probes.values() for n in d.values()))
         self.circuits[corner] = circuit
-        return SimpleNamespace(circuit=circuit, probes=probes, issues=(), assumptions=("built",), warnings=())
-
-    def _measure(self, t, p, n, edges):
-        """The first 50 % crossings of the only edge, by interpolation."""
-        def at(v):
-            half = 0.5 * (v[0] + v[-1])
-            k = int(np.flatnonzero((v[1:] >= half) != (v[:-1] >= half))[0])
-            return t[k] + (t[k + 1] - t[k]) * (half - v[k]) / (v[k + 1] - v[k])
-        d, skew = p - n, at(n) - at(p)
-        return SimpleNamespace(v_diff_high_v=float(d.max()), v_diff_low_v=float(d.min()),
-                               cm_peak_to_peak_v=float(np.ptp(0.5 * (p + n))), skew_s=abs(skew),
-                               skew_n_minus_p_s=skew, skew_reliable=True, skew_reason="")
+        return SimpleNamespace(circuit=circuit, probes=probes, issues=(), assumptions=("built",), warnings=(),
+                               merge_bound_pct_of_swing=self.merge_pct)
 
 
 @pytest.fixture
@@ -227,16 +225,29 @@ def test_a_stretch_alone_without_a_reliable_error_gives_none(change):
     assert SP.delay_error_s(ext, ext.routes[0], {0: [(0.0, 40.0, 1.0)]}) == (0.0, "")     # all coupled
 
 
-def test_unequal_members_count_as_if_alone():
-    cut = SimpleNamespace()
-    section = CO.CoupledSection(0, (CO.MemberSpan("CLK_P", 0, 2.0, 38.0, False),
-                                    CO.MemberSpan("CLK_N", 0, 2.0, 39.0, True)), cut, 36.0)
+def _path(*edges):
+    """A path of track edges (id, length)."""
+    steps = [SimpleNamespace(edge=SimpleNamespace(kind="track", id=i, length_mm=x)) for i, x in edges]
+    return SimpleNamespace(steps=steps)
+
+
+def test_a_path_of_the_circuit_is_put_on_the_legs_it_runs_over():
+    """The line is one path over a trunk (edge 1, 10 mm) and an arm (2, 30 mm): two legs. A span of 38 mm of
+    which 36 are coupled, from 1 to 39 mm: 9 mm of the trunk and 29 mm of the arm, each by the same share."""
+    graph = SimpleNamespace(net="CLK_P")
+    line = G.Line(4, graph, _path((1, 10.0), (2, 30.0)))
+    plan = SimpleNamespace(legs=[SimpleNamespace(index=k, net="CLK_P", path=_path(e))
+                                 for k, e in enumerate(((1, 10.0), (2, 30.0), (3, 5.0)))])
+    section = CO.CoupledSection(0, (CO.MemberSpan("CLK_P", 4, 1.0, 39.0, False),
+                                    CO.MemberSpan("CLK_N", 0, 2.0, 38.0, True)), None, 36.0)
     geometry = CO.CoupledGeometry(("CLK_P", "CLK_N"), (section,))
-    leg = SimpleNamespace(index=4, path=SimpleNamespace(track_length_mm=40.0))
-    p, n = (SimpleNamespace(name=x, legs=[leg]) for x in ("CLK_P", "CLK_N"))
-    assert SP._coupled_spans(geometry, p, [True]) == {4: [(2.0, 38.0, 1.0)]}
-    assert SP._coupled_spans(geometry, n, [True]) == {4: [(2.0, 39.0, pytest.approx(36.0 / 37.0))]}
-    assert SP._coupled_spans(geometry, p, [False]) == {}
+    share = pytest.approx(36.0 / 38.0)
+    assert SP._coupled_spans(geometry, "CLK_P", plan, [line], [True]) == {
+        0: [(1.0, 10.0, share)], 1: [(0.0, 29.0, share)]}
+    assert SP._coupled_spans(geometry, "CLK_P", plan, [line], [False]) == {}       # unequal: as if alone
+    m = SimpleNamespace(plan=plan, prepared=None)
+    plan.routes = [SimpleNamespace(legs=[0, 1], offsets_mm=[0.0, 10.0])]
+    assert SP._line_offsets(m, [line]) == {4: 0.0}
 
 
 def _rx(*pins):
@@ -397,7 +408,7 @@ def test_the_document_of_a_solved_pair(tmp_path, engine):
     assert rx["skew_error_s"] == pytest.approx(rx["skew_line_error_s"] + rx["skew_step_error_s"], rel=DOC)
     assert rx["cm_peak_to_peak_v"] <= 1e-4 * SWING_V                       # a symmetric pair
     assert pair["technical_trial"] is True and any("technical trial" in a for a in doc["assumptions"])
-    assert "a coupled warning" in pair["warnings"] and "side by side" in pair["assumptions"]
+    assert "side by side" in pair["assumptions"]
     for key in ("waveform_csv", "waveform_png", "zdiff_png"):
         assert Path(pair[key]).is_file(), key
     assert json.loads(Path(doc["summary_file"]).read_text(encoding="utf-8")) == doc
@@ -432,6 +443,17 @@ def test_the_lines_error_decides_a_skew_near_its_limit(tmp_path, monkeypatch):
     assert doc["verdict"] == "not_judged" and "CLK_P" in v["reason"] and "no reliable error" in v["reason"]
 
 
+def test_the_bound_of_joined_sections_is_in_the_skews_error(tmp_path, engine):
+    path = _project(tmp_path)
+    (before,) = _solve(path)["pairs"][0]["corners"]["nominal"]["receivers"]
+    engine.merge_pct = 0.5
+    corner = _solve(path)["pairs"][0]["corners"]["nominal"]
+    assert corner["merge_error_v"] == pytest.approx(0.005 * SWING_V, rel=DOC)
+    slope = 0.8 * SWING_V / 1e-10                               # the edge's, on each of the two lines
+    assert corner["receivers"][0]["skew_step_error_s"] - before["skew_step_error_s"] == pytest.approx(
+        2 * 0.005 * SWING_V / slope, rel=0.01)
+
+
 def test_the_waveform_file_holds_the_two_drives_inverted(tmp_path, engine):
     (pair,) = _solve(_project(tmp_path))["pairs"]
     rows = list(csv.DictReader(open(pair["waveform_csv"], encoding="utf-8")))
@@ -447,7 +469,7 @@ def test_extract_only_makes_no_waveform_and_does_not_pass_a_skew_limit(tmp_path,
     path = _project(tmp_path, pair={"limits": {"zdiff_min_ohm": 85, "skew_max_s": 5e-12}})
     doc = _solve(path, extract_only=True)
     (pair,) = doc["pairs"]
-    assert {c[0] for c in engine.calls} == {"extract", "matrices"}
+    assert {c[0] for c in engine.calls} == {"extract", "couple"}
     assert pair["corners"] == {} and pair["waveform_csv"] == "" and Path(pair["zdiff_png"]).is_file()
     assert doc["verdict"] == "not_judged" and doc["not_judged"][0]["item"] == "skew_s"
     assert "transient" not in doc["estimate"]["pairs"][0]
@@ -475,6 +497,16 @@ def test_lines_that_never_run_side_by_side_are_a_warning_not_a_pass(tmp_path, mo
     assert any("side by side nowhere" in w for w in doc["pairs"][0]["warnings"])
 
 
+def test_coupling_that_is_not_modelled_is_never_a_pass(tmp_path, engine):
+    engine.doubts = ("CLK_N crosses CLK_P: not coupled",)
+    doc = _solve(_project(tmp_path, pair={"limits": {"zdiff_min_ohm": 80, "skew_max_s": 5e-12}}))
+    (pair,) = doc["pairs"]
+    assert doc["verdict"] == pair["verdict"] == "not_judged"
+    assert {v["item"]: v["verdict"] for v in pair["verdicts"]} == {
+        "zdiff_ohm": "pass", "skew_s": "not_judged", "coupling_modelled": "not_judged"}
+    assert "CLK_N crosses CLK_P" in doc["not_judged"][-1]["reason"] and engine.doubts[0] in pair["warnings"]
+
+
 def test_an_unsymmetric_pair_is_a_stated_approximation(tmp_path, monkeypatch):
     FakeEngine(monkeypatch, z=CO.PairZ(45.0, 60.0, 90.0, 30.0, 1.0, 0.5, False))
     doc = _solve(_project(tmp_path, pair={"limits": {"zdiff_min_ohm": 80}}))
@@ -494,14 +526,15 @@ def test_a_run_over_the_step_budget_needs_confirm_large(tmp_path, engine, monkey
 
 def test_a_cancelled_run_leaves_no_file(tmp_path, engine):
     with pytest.raises(ServiceError) as e:
-        _solve(_project(tmp_path), cancelled=lambda: ("matrices", 0) in engine.calls)
+        _solve(_project(tmp_path), cancelled=lambda: ("couple", ("CLK_P", "CLK_N")) in engine.calls)
     assert e.value.code == "cancelled" and list(tmp_path.glob("out/*")) == []
 
 
 def test_the_run_hands_back_its_waves_and_extractions(tmp_path, engine):
     held = S.SiHeld()
     _solve(_project(tmp_path), held=held)
-    assert set(held.extractions) == {"CLK_P", "CLK_N"} and isinstance(held.waves["CLK"][0], SiCornerWaves)
+    assert set(held.extractions) == set(held.walks) == {"CLK_P", "CLK_N"}
+    assert isinstance(held.waves["CLK"][0], SiCornerWaves)
     assert held.out_dir == tmp_path / "out"
 
 
@@ -537,3 +570,27 @@ def test_the_report_page_takes_the_document_and_the_waves_handed_back(tmp_path, 
                                 waves={"CLK": [("", w) for w in held.waves["CLK"]]})
     text = page.read_text(encoding="utf-8")
     assert "CLK" in text and "R9" in text and "Zdiff" in text
+
+
+def test_another_net_between_p_and_n_leaves_the_section_not_judged(tmp_path, engine):
+    """Its copper is only held at 0 V in the matrices: the impedances there are shown, never judged, and the
+    skew, which comes from them, is no pass either."""
+    engine.between = (CO.Between("GUARD", ("CLK_P", "CLK_N"), 3.0),)
+    engine.doubts = ("net GUARD lies between CLK_P and CLK_N",)          # as the engine says it
+    (pair,) = _solve(_project(tmp_path, pair={"limits": {"zdiff_min_ohm": 80, "skew_max_s": 5e-12}}))["pairs"]
+    assert pair["verdict"] == "not_judged" and pair["profile"][0]["zdiff_ohm"] == 90.0
+    assert {v["verdict"] for v in pair["verdicts"]} == {"not_judged"}
+    assert "copper of GUARD lies between P and N over 3 mm" in pair["verdicts"][0]["reason"]
+
+
+def test_no_reference_and_a_net_between_are_both_said():
+    between = (CO.Between("GUARD", ("CLK_P", "CLK_N"), 3.0),)
+    assert SP._not_modelled(SimpleNamespace(no_reference=False, between=())) == []
+    assert len(SP._not_modelled(SimpleNamespace(no_reference=True, between=between))) == 2
+
+
+def test_the_reason_of_an_error_that_is_no_bound_is_the_verdicts(tmp_path, engine):
+    engine.error_reason = "the gap is below the validated range"
+    (pair,) = _solve(_project(tmp_path, pair={"limits": {"zdiff_min_ohm": 80}}))["pairs"]
+    v = pair["verdicts"][0]
+    assert v["verdict"] == "not_judged" and v["reason"].endswith(": the gap is below the validated range")

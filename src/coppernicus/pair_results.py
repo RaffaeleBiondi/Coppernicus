@@ -12,6 +12,9 @@ What is judged, only against the pair's own ``limits`` (``si: pairs: limits``):
 * the skew between P and N at each receiver and corner, by the same rule against ``skew_max_s``; its error is
   the time step's plus the extraction's on the delays of the stretches where P or N runs alone.
 
+Coupling between P and N that is there and not modelled (a crossing, a stretch at a steep angle, a line that
+passes the same stretch twice) or a missing return path never lets a pair or its skew pass.
+
 Where the two lines do not run side by side there is no Zdiff: those lengths are given and named in the
 verdict's note, never judged. A limit that is set and that nothing could be judged against holds the
 verdict back: "not judged" is never a pass. Differential input levels are measured and shown, not judged.
@@ -50,6 +53,8 @@ LIMIT_KEYS = ("zdiff_min_ohm", "zdiff_max_ohm", "zcm_min_ohm", "zcm_max_ohm", "s
 RULE = ("Judged against the pair's own limits: each coupled section's Zdiff and Zcm with their error, and "
         "the skew at each receiver with the errors of the time step and of the lines; inside passes, outside "
         "fails, across a limit or without a reliable error not judged.")
+#: The entry that holds back a pair whose coupling is not all modelled (:func:`_held_back`).
+COUPLING_ITEM = "coupling_modelled"
 NO_LIMIT_NOTE = ("No limits set (si: pairs: limits): nothing is judged; the impedances, skew and waveforms "
                  "are reported.")
 SUPER_QUICK_NOTE = "Super quick level: nothing is judged; every value is indicative only."
@@ -67,17 +72,22 @@ ASSUMPTIONS = (
     "the common mode and the edges at the receiver are those of the buffer used.",
     "Zdiff = 2 Zodd and Zcm = Zeven / 2 of each coupled section, from its two-conductor L and C. Members "
     "that are not equal there have no odd and even mode: their values are an approximation, not judged.",
+    "Every other net beside the pair is held at 0 V in those matrices: Zdiff and Zcm are the pair's with "
+    "quiet neighbours. A neighbour that switches moves them and couples noise into the pair: neither is in "
+    "this result.",
     "Lengths are track lengths from the driver to the receiver. The coupled length is the sum of the coupled "
     "sections; the rest of each line is uncoupled: it is simulated as a single line, has no Zdiff and is "
     "never judged.",
     "The delay of P and of N, and their difference (N less P), are each line's own, extracted alone, without "
     "via barrels, pads and loads. The skew is measured on the waveforms: the time between the two lines' own "
-    "50 % crossings at the receiver, the worst edge.",
-    "The skew's error adds, all in absolute value: the accepted time step's voltage error divided by each "
-    "line's slope at its 50 % crossing; and, for every stretch where P or N runs alone, its delay times the "
-    "extraction's stated error. Where equal members run side by side both have the same delay and add "
-    "nothing; where they are not equal, both count as if alone. A stretch without a reliable error: the skew "
-    "is not judged. Via barrels, pads and loads have no stated error and are not in it.",
+    "50 % crossings at the receiver, the worst edge. It holds the drivers' own too: a buffer that falls "
+    "sooner than it rises gives one to equal lines.",
+    "The skew's error adds, all in absolute value: the voltage error (the accepted time step's and the one "
+    "of joining short coupled sections) divided by each line's slope at its 50 % crossing; and, for every "
+    "stretch where P or N runs alone, its delay times the extraction's stated error. Where equal members run "
+    "side by side both have the same delay and add nothing; where they are not equal, both count as if "
+    "alone. A stretch without a reliable error: the skew is not judged. Via barrels, pads and loads have no "
+    "stated error and are not in it.",
     "Common mode: half the sum of the two receiver voltages; its peak to peak is over the whole window. "
     "Differential input thresholds are not read from IBIS in 0.7: the levels are shown, never judged.",
 )
@@ -88,19 +98,23 @@ ASSUMPTIONS = (
 @dataclass
 class PairMember:
     """P or N: its channel, nets and pins, and its line from the driver to the pair's first receiver:
-    track length and own delay (None: not known, e.g. no reference on the way)."""
+    track length and own delay (None: not known, e.g. no reference on the way). ``coupled_mm``: how much of
+    that length runs beside the other line (None: the sum of the coupled sections)."""
     channel: str
     nets: List[str]
     driver: str
     receivers: List[str]
     length_mm: float
     delay_s: Optional[float]
+    coupled_mm: Optional[float] = None
 
 
 @dataclass
 class PairSection:
     """One coupled section: its span on P in mm from P's driver, its copper and its impedances with their
-    absolute errors (None: not computed). ``blocking``: why it cannot be judged whatever its error."""
+    absolute errors (None: not computed). ``blocking``: why it cannot be judged whatever its error.
+    ``path``: which of P's paths it is on (a line with series parts or branches has several).
+    ``error_reason``: why the errors are no bound."""
     index: int
     start_mm: float
     end_mm: float
@@ -118,6 +132,8 @@ class PairSection:
     error_reliable: bool
     symmetric: bool
     blocking: List[str] = field(default_factory=list)
+    path: Optional[int] = None
+    error_reason: str = ""
 
 
 @dataclass
@@ -143,19 +159,24 @@ class PairReceiver:
 
 @dataclass
 class PairCorner:
-    """One corner's accepted run and its receivers. ``step_error_within_target`` None: no target known."""
+    """One corner's accepted run and its receivers. ``step_error_within_target`` None: no target known.
+    ``merge_error_v``: what joining and lumping short coupled sections can move a voltage by; the skew's
+    ``skew_step_error_s`` holds both errors."""
     corner: str
     step_s: float
     step_error_v: float
     receivers: List[PairReceiver]
     step_error_within_target: Optional[bool] = None
     warnings: List[str] = field(default_factory=list)
+    merge_error_v: float = 0.0
 
 
 @dataclass
 class PairResult:
     """One pair as the service found it. ``corners`` empty: extracted only, no waveform. ``limits``: the
-    :data:`LIMIT_KEYS`, None where not set. ``across_parts``: ``{ref, resistance_ohm, pins, ...}``."""
+    :data:`LIMIT_KEYS`, None where not set. ``across_parts``: ``{ref, resistance_ohm, pins, ...}``.
+    ``open_points``: coupling between P and N that is there and not modelled, or a missing return path: the
+    pair is then never a pass."""
     name: str
     p: PairMember
     n: PairMember
@@ -166,6 +187,7 @@ class PairResult:
     super_quick: bool = False
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    open_points: List[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------- the verdicts
@@ -184,15 +206,16 @@ def _amount(value: float, unit: str) -> str:
 
 
 def judge_band(value: Optional[float], error: Optional[float], reliable: bool, low: Optional[float],
-               high: Optional[float], *, unit: str, blocking: Sequence[str] = ()) -> Tuple[str, str]:
+               high: Optional[float], *, unit: str, blocking: Sequence[str] = (), error_reason: str = ""
+               ) -> Tuple[str, str]:
     """The verdict of ``value`` ± ``error`` against the limits set (one may be None), and why ("" for a
-    pass)."""
+    pass). ``error_reason``: why ``error`` is not reliable."""
     if blocking:
         return NOT_JUDGED, "; ".join(blocking)
     if not _finite(value):
         return NOT_JUDGED, "no value"
     if not reliable or not _finite(error):
-        return NOT_JUDGED, "no reliable error (not a bound)"
+        return NOT_JUDGED, "no reliable error (not a bound)" + (f": {error_reason}" if error_reason else "")
     lo, hi = value - abs(error), value + abs(error)                              # type: ignore[operator]
     band = f"{_amount(value, unit)} ± {_amount(abs(error), unit)}"               # type: ignore[arg-type]
     if low is not None and hi < low:
@@ -244,7 +267,7 @@ def _section_entries(r: PairResult) -> Tuple[List[Dict[str, Any]], List[str]]:
             value, error = getattr(s, f"{z}_ohm"), getattr(s, f"{z}_error_ohm")
             blocking = list(s.blocking) + ([] if s.symmetric else [UNSYMMETRIC_REASON])
             verdict, reason = judge_band(value, error, s.error_reliable, low, high, unit="ohm",
-                                         blocking=blocking)
+                                         blocking=blocking, error_reason=s.error_reason)
             if r.super_quick:
                 verdict, reason = NOT_JUDGED, SUPER_QUICK_REASON
             own[k].append(verdict)
@@ -282,6 +305,19 @@ def _skew_entries(r: PairResult) -> List[Dict[str, Any]]:
     return out
 
 
+def _held_back(r: PairResult, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """``entries`` with the pair's ``open_points``: they enter the skew and are not in its value, so a skew
+    that passes is not judged; an entry of their own (no limit) holds the pair back. Without limits nothing
+    is judged and nothing is added."""
+    if not r.open_points or not entries:
+        return entries
+    why = "; ".join(r.open_points)
+    out = [dict(e, verdict=NOT_JUDGED, reason=f"never a pass here: {why}")
+           if e["item"] == "skew_s" and e["verdict"] == PASS else e for e in entries]
+    return out + [{"pair": r.name, "item": COUPLING_ITEM, "value": None, "value_error": None, "limit": None,
+                   "limit_kind": None, "source": None, "verdict": NOT_JUDGED, "reason": why, "section": None}]
+
+
 def worst(verdicts: Sequence[str]) -> str:
     """Fail, else not judged, else pass; nothing judged: not judged."""
     if FAIL in verdicts:
@@ -316,10 +352,11 @@ def pair_doc(r: PairResult, files: Optional[Mapping[str, str]] = None) -> Dict[s
     files = files or {}
     limits = {k: r.limits.get(k) for k in LIMIT_KEYS}
     z_entries, own = _section_entries(r)
-    entries = z_entries + _skew_entries(r)
+    entries = _held_back(r, z_entries + _skew_entries(r))
     verdict = worst([e["verdict"] for e in entries])
     coupled = math.fsum(s.length_mm for s in r.sections)
-    apart = {k: max(0.0, m.length_mm - coupled) for k, m in (("p", r.p), ("n", r.n))}
+    beside = {k: coupled if m.coupled_mm is None else m.coupled_mm for k, m in (("p", r.p), ("n", r.n))}
+    apart = {k: max(0.0, m.length_mm - beside[k]) for k, m in (("p", r.p), ("n", r.n))}
     if r.super_quick:
         note = SUPER_QUICK_NOTE
     elif not entries:
@@ -335,9 +372,10 @@ def pair_doc(r: PairResult, files: Optional[Mapping[str, str]] = None) -> Dict[s
                 "zdiff_ohm": _f(s.zdiff_ohm), "zcm_ohm": _f(s.zcm_ohm),
                 "zdiff_error_ohm": _f(s.zdiff_error_ohm), "zcm_error_ohm": _f(s.zcm_error_ohm),
                 "error_reliable": bool(s.error_reliable), "symmetric": bool(s.symmetric), "verdict": v,
-                "blocking": list(s.blocking)} for s, v in zip(r.sections, own)]
+                "blocking": list(s.blocking), "path": s.path} for s, v in zip(r.sections, own)]
     corners = {c.corner: {"step_s": c.step_s, "step_error_v": _f(c.step_error_v),
                           "step_error_within_target": c.step_error_within_target,
+                          "merge_error_v": _f(c.merge_error_v),
                           "receivers": [_receiver_doc(x) for x in c.receivers], "warnings": list(c.warnings)}
                for c in r.corners}
     return {
@@ -403,6 +441,8 @@ def _with_error(value: Any, error: Any) -> str:
 
 
 def _verdict_line(v: Mapping[str, Any]) -> str:
+    if v["item"] == COUPLING_ITEM:
+        return f"{v['verdict'].upper():10s} {v['item']}: {v['reason']}"
     scale, unit = (1e12, "ps") if v["item"].endswith("_s") else (1.0, "Ω")
     limit = v.get("limit")
     limits = " .. ".join(_num(x, scale=scale) for x in (limit if isinstance(limit, list) else [limit]))
