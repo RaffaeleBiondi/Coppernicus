@@ -104,7 +104,7 @@ from coppernicus.engine.si.sections import (
     line_heights,
 )
 from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR
-from coppernicus.engine.si.topology import ARC, Edge, board_tracks
+from coppernicus.engine.si.topology import ARC, CHORD_MM, Edge, board_tracks, track_line
 from coppernicus.engine.si.via_holes import REACH_MM, TOUCH_MM, via_holes
 from coppernicus.engine.si.xsection import CrossSection
 
@@ -1207,9 +1207,17 @@ def nets_within_reach(snapshot: BoardSnapshot, cutter: PathCutter, start_mm: flo
     window = window_mm
     if window is None:
         window = DEFAULT_WINDOW_H_FACTOR * _height_over(cutter, (cutter.net,), start_mm, end_mm)
-    return tuple(sorted({t.net for t in board_tracks(snapshot) if t.net and t.net != cutter.net and (
-        shapely.distance(here, shapely.LineString([p for p in (t.start, t.mid, t.end) if p is not None]))
-        <= REACH_SHARE * window)}))
+    reach, found = REACH_SHARE * window, set()
+    tracks = [t for t in board_tracks(snapshot) if t.net and t.net != cutter.net]
+    for t in tracks:                        # by the points that give it: most nets are settled there
+        if t.net not in found and shapely.distance(here, shapely.LineString(
+                [p for p in (t.start, t.mid, t.end) if p is not None])) <= reach:
+            found.add(t.net)
+    for t in tracks:                        # an arc comes nearer between them
+        if t.mid is not None and t.net not in found and (
+                shapely.distance(here, track_line(t)) <= reach + CHORD_MM):
+            found.add(t.net)
+    return tuple(sorted(found))
 
 
 def within_reach(members: Mapping[str, Sequence[PathCutter]], name: str, path: int, start_mm: float,

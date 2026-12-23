@@ -897,3 +897,20 @@ def test_the_length_elsewhere_follows_a_circle():
         b.arc("RING", F, WIDTH, (60.0, 0.0), (64.0, 0.0), (60.0, 0.0))
         b.track("B", F, WIDTH, (40.0, 0.0), (90.0, 0.0))
     assert _elsewhere(_board(extra=ring))["RING"] == pytest.approx(4 * math.pi, abs=1e-6)
+
+
+def _about(centre, radius, *degrees):
+    return [(centre[0] + radius * math.cos(math.radians(a)), centre[1] + radius * math.sin(math.radians(a)))
+            for a in degrees]
+
+
+@pytest.mark.parametrize("radius, degrees, reach_mm", [
+    (10.0, (-135, -45, 45), 8.5), (10.0, (-135, -45, 45), 10.0),       # a semicircle
+    (20.0, (-150, -80, -10), 8.1)])                                    # a bulge between two far ends
+def test_an_arc_is_within_reach_by_its_nearest_point(radius, degrees, reach_mm):
+    """8 mm from the line at -90 degrees, between two of the three points that give the arc."""
+    board = _board(half=60.0, extra=lambda b: b.arc(
+        "ARC", F, WIDTH, *_about((15.0, 8.0 + radius), radius, *degrees)))
+    c = _cutter(board)
+    assert coupled.nets_within_reach(board, c, 0.0, 30.0, window_mm=2 * reach_mm) == ("ARC",)
+    assert coupled.nets_within_reach(board, c, 0.0, 30.0, window_mm=2 * 7.99) == ()

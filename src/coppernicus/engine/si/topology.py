@@ -438,6 +438,17 @@ def arrays_across(board: Union[Board, BoardSnapshot], nets_a: Sequence[str], net
     return dict(sorted(found.items()))
 
 
+#: How far a chord of :func:`track_line` stays from its arc at most (mm).
+CHORD_MM = 1e-4
+
+
+def track_line(t: Track) -> LineString:
+    """A track's centre-line, an arc by chords within :data:`CHORD_MM` of it."""
+    g, _ = _track_geom(t)
+    n = math.ceil(abs(g.sweep) / min(math.pi, 2.0 * math.sqrt(2.0 * CHORD_MM / g.r))) if g.is_arc else 1
+    return LineString([g.start, *(g.at(k / n) for k in range(1, n)), g.end])
+
+
 def net_graph(board: Union[Board, BoardSnapshot], net: str) -> NetGraph:
     """The layer-aware graph of ``net`` (rules and issues: module docstring)."""
     snap = board.snapshot if isinstance(board, Board) else board
