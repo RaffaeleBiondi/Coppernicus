@@ -549,3 +549,50 @@ def test_a_quiet_net_that_is_not_on_the_board_is_said(tmp_path):
     g = solve(path)
     assert any("quiet_nets" in w and "AGGG" in w for w in g["warnings"])
     assert by_net(g)["AGG"]["state"] == "simulated"
+
+
+# ---------------------------------------------------------------------- the lines searched once
+
+def _searches(monkeypatch):
+    seen, search = [], coupled.coupled_geometry
+
+    def counted(members, **kw):
+        seen.append(tuple(members))
+        return search(members, **kw)
+    monkeypatch.setattr(coupled, "coupled_geometry", counted)
+    return seen
+
+
+def test_the_lines_side_by_side_are_searched_once(tmp_path, monkeypatch):
+    """The search for lines in between is the one the circuit is built from: the same document as with two."""
+    path = project(tmp_path, parallel("VIC", "AGG", "OTHER"), ("VIC", "AGG", "OTHER"))
+    seen = _searches(monkeypatch)
+    once = solve(path)
+    assert seen == [("VIC", "AGG", "OTHER")]
+    monkeypatch.setattr(G.Context, "searched", lambda self, cutters: coupled.coupled_geometry(
+        cutters, window_mm=self.window_mm, cancelled=self.cancelled))
+    assert solve(path) == once and len(seen) == 3
+
+
+def test_a_search_is_used_again_only_for_the_same_walks_in_order(tmp_path, monkeypatch):
+    path = project(tmp_path, parallel("VIC", "AGG", "OTHER"), ("VIC", "AGG", "OTHER"))
+    _, proj, board, _, plans, blocked, _ = S.load_channels(path, ["VIC", "AGG", "OTHER"], S.Session())
+    assert blocked == []
+    ctx = G.Context(board, proj, S.project_stackup(board, proj, "p"), S.project_settings(proj, quick=True),
+                    S.default_cache(), 1)
+    seen = _searches(monkeypatch)
+
+    def search(*names):
+        by = {p.name: p for p in plans}
+        return G.side_by_side(ctx, {n: (by[n], G.planned_lines(by[n])) for n in names})
+    first = search("VIC", "AGG", "OTHER")
+    assert search("VIC", "AGG", "OTHER") is first and len(seen) == 1
+    search("VIC", "OTHER", "AGG")                                   # another order is another search
+    search("VIC", "AGG")
+    assert len(seen) == 3
+    ctx.project.si.options.window_mm = 1.5
+    narrow = search("VIC", "AGG")
+    assert len(seen) == 4
+    assert search("VIC", "AGG") is narrow and len(seen) == 4
+    ctx.forget()                                                    # new walks
+    assert search("VIC", "AGG") is not narrow and len(seen) == 5
