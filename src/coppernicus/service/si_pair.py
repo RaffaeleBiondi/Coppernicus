@@ -647,12 +647,11 @@ def plan_pair(board, project: Project, pair: SiPair, extract_only: bool) -> _Wor
             why = S._cannot_simulate(ch, project)
             if why:
                 bad(E.SI_CHANNEL_INVALID, f"channel {ch.name}: cannot be simulated: {'; '.join(why)}")
-        capacitors = [f"{ref} ({ch.name})" for ch in (p, n) for ref, part in ch.series_parts.items()
-                      if part.capacitance_f is not None]
-        if capacitors:
+        capacitors = {ch.name: S.capacitor_text([ref for ref, part in ch.series_parts.items()
+                                                 if part.capacitance_f is not None]) for ch in (p, n)}
+        if any(capacitors.values()):
             hint = CAPACITOR_HINT
-            bad(E.SI_CHANNEL_INVALID, f"{', '.join(capacitors)}: a series part with a capacitor's value: "
-                                      "waveforms through it are not simulated in 0.7")
+            bad(E.SI_CHANNEL_BLOCKED, "; ".join(f"channel {k}: {x}" for k, x in capacitors.items() if x))
         differs = _drive_problem(p, n) if p.driver is not None and n.driver is not None else ""
         if differs:
             bad(E.SI_CHANNEL_INVALID, differs)

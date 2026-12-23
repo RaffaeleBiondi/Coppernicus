@@ -1050,8 +1050,9 @@ def _end_mm(m: _Line) -> float:
 
 
 class _Builder:
-    def __init__(self, inputs: ChannelInputs, ends: ChannelEnds, temp_c: float, eps: float):
-        self.inputs, self.ends, self.eps = inputs, ends, eps
+    def __init__(self, inputs: ChannelInputs, ends: ChannelEnds, temp_c: float, eps: float,
+                 merge_share: float = MERGE_SHARE):
+        self.inputs, self.ends, self.eps, self.merge_share = inputs, ends, eps, merge_share
         self.rise = ends.rise_s
         self.rho = inputs.stackup.copper_resistivity_at(temp_c)
         self.temp_c = temp_c
@@ -1224,7 +1225,7 @@ class _Builder:
             m.reset()
         if self.rise is None:
             return
-        t_r, half, short = self.rise, MERGE_SHARE * self.eps, self.rise / RISE_STEPS
+        t_r, half, short = self.rise, self.merge_share * self.eps, self.rise / RISE_STEPS
         for m in sorted(lines, key=lambda m: (m.tau0, m.index)):
             if m.how != LINE or m.tau >= short or (P.index, m.index) in pinned:
                 continue
@@ -1289,7 +1290,7 @@ class _Builder:
             self.worst_window, lo = self._window(pts)
             self.contrib = {key: v for _, v, key, _ in pts}
             self.total_bound = math.fsum(v for _, v, _, _ in pts)
-            half = MERGE_SHARE * self.eps - self.reserve
+            half = self.merge_share * self.eps - self.reserve
             if self.worst_window <= half * (1 + 1e-12):
                 return
             cands = [p for p in pts if lo <= p[0] <= lo + self.rise and not p[3].short]
@@ -1436,12 +1437,12 @@ class _Builder:
             self.assumptions.append(
                 f"net {P.net}, {what}, delay {m.tau0:.3g} s): kept as a line by the window budget (its merge "
                 f"bound {100 * self.pinned[key]:.3g} % of the swing was the largest inside a window of t_r "
-                f"whose bounds passed {100 * MERGE_SHARE * self.eps:.3g} %)")
+                f"whose bounds passed {100 * self.merge_share * self.eps:.3g} %)")
         elif m.bound is not None:
             self.assumptions.append(
                 f"net {P.net}, {what}): delay {m.tau:.3g} s < t_r/{RISE_STEPS:g} kept as a line (reflection "
-                f"bound {100 * m.bound:.3g} % of the swing > {100 * MERGE_SHARE * self.eps:.3g} %): one of "
-                "the circuit's short lines (rule B's start step sees it)")
+                f"bound {100 * m.bound:.3g} % of the swing > {100 * self.merge_share * self.eps:.3g} %): one "
+                "of the circuit's short lines (rule B's start step sees it)")
         if m.short:
             self.warnings.append(f"net {P.net}, {what}): electrically short (one cut, its variation not "
                                  "measured) but kept as a line: its impedance is that cut's estimate")
@@ -1810,14 +1811,16 @@ class _Builder:
 
 
 def build_channel(inputs: ChannelInputs, *, ends: ChannelEnds, copper_temp_c: float = 20.0,
-                  waveform_error_pct_of_swing: float = 1.0) -> BuiltChannel:
+                  waveform_error_pct_of_swing: float = 1.0, merge: bool = True) -> BuiltChannel:
     """The channel ``inputs`` (:func:`channel_inputs`) as a circuit with the driver and receivers of
     ``ends``. ``ends.rise_s`` (the driver's 0-100 % ramp time t_r) None: every section a line; given:
     the short-section rule and the window budget (module docstring), decided from t_r and the budget
     alone. No step is chosen here: Task 2.2's ``start_step`` applies rule B to the returned circuit
     (``shortest_line_delay_s`` is what it sees). ``copper_temp_c``: the copper temperature for R_dc
-    (°C); ``waveform_error_pct_of_swing``: the waveform target (A3), ε = it / 100. Channel problems are
-    issues of the result (``circuit`` None), never exceptions; :class:`BuildError` for unusable
+    (°C); ``waveform_error_pct_of_swing``: the waveform target (A3), ε = it / 100. ``merge`` False: no
+    short section is dropped or merged into a neighbour of another Z, so each keeps its own Z0 (to compare
+    circuits whose sections differ: a merge would drop the difference). Channel problems are issues of the
+    result (``circuit`` None), never exceptions; :class:`BuildError` for unusable
     arguments."""
     target = waveform_error_pct_of_swing
     if not (isinstance(target, (int, float)) and math.isfinite(target) and 0 < target < 100):
@@ -1832,7 +1835,7 @@ def build_channel(inputs: ChannelInputs, *, ends: ChannelEnds, copper_temp_c: fl
     if inputs.blocked:
         return BuiltChannel(None, {}, {}, {}, (), (), None, None, rise, eps, 0.0, (),
                             tuple(inputs.assumptions), tuple(inputs.warnings), tuple(inputs.issues))
-    b = _Builder(inputs, ends, float(copper_temp_c), eps)
+    b = _Builder(inputs, ends, float(copper_temp_c), eps, MERGE_SHARE if merge else 0.0)
     circuit, probes, balls, subs = b.run()
     lines = [e for e in b.elements if isinstance(e, TLine)]
     shortest = min(lines, key=lambda e: (e.delay_s, e.name)) if lines else None

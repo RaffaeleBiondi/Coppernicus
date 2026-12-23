@@ -5,7 +5,8 @@ aggressors, a list or ``auto``.
 Per group:
 
 1. The members. The victim, and a listed aggressor, must be confirmed (driver, receivers, parts, reference
-   nets) and have models: otherwise the group is blocked, naming what is missing. With ``auto`` a channel
+   nets), have models and be such that a circuit can be built: otherwise the group is blocked before
+   anything is solved, naming all that is missing (:func:`_checked`). With ``auto`` a channel
    that is not confirmed is never simulated: its nets are ranked as nets without a channel, with the reason.
 2. The ranking of every neighbour (:mod:`coppernicus.engine.si.crosstalk`). ``find_only`` stops here.
    A line between the victim and an aggressor joins the circuit too (:func:`_add_between`), at most
@@ -856,12 +857,6 @@ def _unusable(project: Project, name: str, blocked: Mapping[str, Mapping[str, An
     return None
 
 
-def _capacitors(plan: S.ChannelPlan) -> str:
-    """Why a line cannot be solved for a capacitor in series with it, or nothing."""
-    refs = [p.ref for p in plan.parts if p.capacitance_f is not None]
-    return f"series capacitor {', '.join(refs)}: such a line is not simulated yet" if refs else ""
-
-
 class GroupBlocked(Exception):
     """A group that is not solved: its ``code``, text and ``hint``."""
 
@@ -903,7 +898,7 @@ def plan_group(board, project: Project, config: Any, plans: Mapping[str, S.Chann
         why = _unusable(project, name, blocked)
         if why is not None:
             raise GroupBlocked(why[0], f"{role} {name}: {why[1]}", why[2])
-        cannot = _capacitors(plans[name])
+        cannot = S.series_capacitors(plans[name])
         if cannot and not find_only:
             raise GroupBlocked(E.SI_CHANNEL_BLOCKED, f"{role} {name}: {cannot}", CAPACITOR_HINT)
         return plans[name]
@@ -950,8 +945,8 @@ def plan_group(board, project: Project, config: Any, plans: Mapping[str, S.Chann
             for n in nets:
                 out.why_not.setdefault(n, f"channel {ch.name}: {why[1]}")
             out.warnings.append(f"channel {ch.name} cannot be an aggressor: {why[1]}")
-        elif ch.name not in named and _capacitors(plan):
-            text = f"channel {ch.name}: {_capacitors(plan)}"
+        elif ch.name not in named and S.series_capacitors(plan):
+            text = f"channel {ch.name}: {S.series_capacitors(plan)}"
             for n in nets:
                 out.why_not.setdefault(n, text)
                 out.no_circuit.setdefault(n, text)
@@ -1181,6 +1176,43 @@ def _estimated(ctx: Context, g: _Group, said: S.Said) -> _Group:
     return g
 
 
+def _build_problems(ctx: Context, plan: S.ChannelPlan) -> List[S.ChannelBlocked]:
+    """What keeps a member's circuit from being built, known from the project and the board."""
+    no = _unbuildable(ctx, plan)
+    return [*S.ibis_problems(ctx.board, ctx.project, ctx.project.si.channel(plan.name)),
+            *([no] if no is not None else [])]
+
+
+def _unbuildable(ctx: Context, plan: S.ChannelPlan) -> Optional[S.ChannelBlocked]:
+    return S.unbuildable(ctx.board, ctx.project, plan, ctx.stackup, ctx.settings, ctx.window_mm, ctx.cache,
+                         ctx.cancelled)
+
+
+def _checked(ctx: Context, g: _Group) -> _Group:
+    """Refuse a group whose circuit cannot be built for its victim or a listed aggressor, before the search
+    for its neighbours, with everything missing at once (raises ``service.si.ChannelBlocked``, as the build
+    does). With ``auto`` another channel is only said: the ranking may leave it out."""
+    plan = g.plan
+    lines = {line.name: line for line in plan.lines}
+    lines.update((m.channel, plan.usable[m.channel]) for m in plan.fixed or ())
+    found = [(name, b) for name, line in lines.items() for b in _build_problems(ctx, line)]
+    if found:
+        texts: Dict[str, List[str]] = {}
+        for name, b in found:
+            texts.setdefault(name, []).append(b.text)
+        out = S.ChannelBlocked(min((b.code for _, b in found), key=S.PRIORITY.index),
+                               "; ".join(f"channel {name}: {'; '.join(dict.fromkeys(t))}"
+                                         for name, t in texts.items()))
+        out.hint = " Also: ".join(dict.fromkeys(getattr(b, "hint", "") or S.HINTS[b.code] for _, b in found))
+        raise out
+    for name, line in plan.usable.items() if plan.fixed is None else ():
+        no = _unbuildable(ctx, line)
+        if no is not None:
+            plan.warnings.append(f"channel {name}: {no.text}: the group is refused if the ranking chooses it")
+            ctx.say(f"{plan.config.name}: {plan.warnings[-1]}")
+    return g
+
+
 def _ranked(ctx: Context, g: _Group) -> _Group:
     if ctx.progress is not None:
         ctx.progress(f"{g.plan.name}: ranking the neighbours")
@@ -1393,7 +1425,7 @@ def solve_crosstalk(project, group: Union[str, Sequence[str], None] = None, *, f
     with session.solving():
         def ranked(g: _Group) -> _Group:
             try:
-                return _ranked(ctx, _estimated(ctx, g, said))
+                return _ranked(ctx, _estimated(ctx, g if find_only else _checked(ctx, g), said))
             finally:
                 if len(plans) > 1:                     # not the walks of every group at once
                     ctx.forget()
@@ -1481,6 +1513,7 @@ def export_group_spice(project, group: str, path=None, *, corner: Optional[str] 
             raise ServiceError(b["code"], f"{file.name}: {group}: {b['message']}", b["hint"])
         return out
     with session.solving():
+        attempt(lambda: _checked(ctx, g))
         attempt(lambda: _ranked(ctx, g))
         attempt(lambda: _prepared(ctx, g, None, corner, one=True))
         if g.prepared is None:

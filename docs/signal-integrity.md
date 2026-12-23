@@ -98,7 +98,11 @@ temporary library first (`COPPERNICUS_IBIS_LIBRARY`, [below](#where-the-library-
    values are not confirmed (`si_not_confirmed`) and only warns about an unconfirmed driver,
    receiver or shunt part, which the extraction does not use; `si solve`, `si sweep` and
    `si export` build the circuit only when everything in the channel is confirmed (otherwise
-   `si_channel_blocked`, naming each item, D7). A series part whose Value on the board later
+   `si_channel_blocked`, naming each item, D7). What the project and the board already show to be in the
+   way (an unconfirmed item, a series capacitor, a shunt part to a rail without `rail_v`) is said before
+   anything is extracted, all of it at once; a crosstalk group says it for its victim and its listed
+   aggressors before it looks for neighbours, and only warns about another channel. A series part whose
+   Value on the board later
    changes from the one it was confirmed from (`from_value`) blocks the channel until you confirm
    it again (`si_value_changed`); for a shunt part `si extract` warns.
 3. **Models.** Give the driver and each receiver a model: a simplified one (`simple:`), or an IBIS
@@ -965,6 +969,32 @@ via's clearance hole, of any net, is not counted. In a tight arc the cut stops a
 (`tight_arc`), often before the plane is wide enough to count: there the plane of a confirmed reference
 net is looked up on the board, the line's width and one height past it on each side.
 
+The solve takes the cut's edges as grounded copper. In a tight arc the edge at the arc's centre is close to the
+line, and Z0 comes out too low: 60.5 ohm at a radius of 0.15 mm and 75.8 ohm at 0.5 mm, for a track of 77.6 ohm
+on the straight (0.13 mm wide, quick level). Where the edges hold more than 20 % of the line's charge (the
+coupled sections' rule), the section keeps its value, its error is not reliable, and with a Z0 limit it is not
+judged, whatever its length; at 1 mm of radius they hold 14 %, and nothing changes. The merge of sections keeps
+such a piece apart, so the rest of the line is judged. In a crosstalk group, the noise from a net inside the
+bend, past the arc's centre, is not counted along the arc.
+
+Where the plane is so deep that these edges hold more than half of the charge, the arc's own cut has no
+reference. When the board has a whole plane of a confirmed reference net there (the line's width and one height
+past it on each side), the arc takes the Z0 and delay of a straight track over the same plane, so the line can
+be solved; the section says so and is never judged. Without such a plane, or at its edge, the line is refused
+with "no reference" as on any other section.
+
+The error of Z0 and delay in all these arcs is not known, so `si solve` looks at what it could do to the
+waveforms. It moves the Z0 of the line's arcs by 35 % and their delay by 20 %, each way and together, on the
+channel's own circuit, and computes the largest change at the driver and the receivers, corner by corner
+(`accuracy.arcs_change_pct_of_swing`; about 0.1 s). From 1 % of the swing on (`waveform_error_pct_of_swing`
+when that is smaller) nothing passes: the items are not judged, and the reason names the arcs and the change. A
+fail stays a fail, with the same note. The solved circuit merges a short arc into the track beside it, which
+takes the arc's own Z0 away, so this check builds its circuits with nothing merged. It was checked, not proven,
+on 124 synthetic cases (1 to 8 arcs, edges of 0.1 to 2 ns, drivers of 5 to 50 ohm): the computed change was 0.99
+to 1.04 times the simulated one wherever that was above 0.3 % of the swing. With one IBIS driver, at its three
+corners on three lines, it was 1.4 to 2.3 times. All the arcs are moved the same way: arcs whose errors have
+opposite signs can, rarely, move the waveform a little more than the figure says.
+
 A plane is open around every via that goes through it. Where the line passes over such a hole, for a few
 tenths of a millimetre, the copper of a net that is not in `reference_nets` can be the first one below it. That
 does not stop the run, and the net is not taken as a reference: one warning per channel gives the nets, the
@@ -1127,6 +1157,9 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   order, noise included, so on a noisy cut the central conductor loss can sit a few percent below
   the value of a much finer mesh, inside its stated error. The warning uses the upper end of the
   error, so it is not weakened.
+- **Waveform verdicts do not count the extraction error of ordinary sections.** It is stated
+  (`accuracy.extraction_err_pct`), and only the time step has an allowance. Tight arcs, whose error is not
+  known, are the exception ([above](#the-coupling-window-and-its-cap)): there a pass is held back.
 - **The coupling window stops at its cap** (`max_window_factor`, default 4): copper beyond it is not
   checked, with a warning ([above](#the-coupling-window-and-its-cap)).
 - **The far hold departs from spec A2.** On sections whose window grew to 4 ×, whole nets and

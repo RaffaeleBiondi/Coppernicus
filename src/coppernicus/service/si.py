@@ -102,6 +102,7 @@ Method (owner rulings of Task 1.8 and of its fix round):
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import math
 import os
@@ -1611,17 +1612,20 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
         counts.update(ext.counts)
         out.segments = [_segment(s, ext.settings) for s in ext.segments]
         out.accuracy = dict(ext.accuracy())
-        unrel = []                         # the target's cells without a reliable representative: one line
+        unrel: Dict[str, list] = {}        # what blocks many a short section alike: one line for each reason
         for seg in out.segments:
-            if list(seg.blocking) == [engine_extract.NO_RELIABLE_REP]:
-                unrel.append(seg)
+            if len(seg.blocking) == 1 and seg.blocking[0] in (engine_extract.NO_RELIABLE_REP,
+                                                              engine_extract.NEAR_ARC_CENTRE,
+                                                              engine_extract.AS_STRAIGHT):
+                unrel.setdefault(seg.blocking[0], []).append(seg)
             elif seg.blocking and not seg.electrically_short:        # a short one too (FA-1)
                 warnings.append(f"leg {leg.index} ({leg.net}) {seg.start_mm:.4g}..{seg.end_mm:.4g} mm: "
                                 f"{'; '.join(seg.blocking)}: no Z0 judged there")
-        if unrel:
-            warnings.append(f"leg {leg.index} ({leg.net}): {len(unrel)} cell(s), "
-                            f"{sum(x.end_mm - x.start_mm for x in unrel):.4g} mm in all, "
-                            f"{engine_extract.NO_RELIABLE_REP}: no Z0 judged there, whatever their length "
+        for why, those in unrel.items():
+            warnings.append(f"leg {leg.index} ({leg.net}): {len(those)} "
+                            f"{'cell(s)' if why == engine_extract.NO_RELIABLE_REP else 'section(s)'}, "
+                            f"{sum(x.end_mm - x.start_mm for x in those):.4g} mm in all, "
+                            f"{why}: no Z0 judged there, whatever their length "
                             "(each listed among the sections not judged)")
         out.regions = [{"kinds": list(r.kinds), "start_mm": float(r.start_mm), "end_mm": float(r.end_mm),
                         "items": list(r.items)} for r in ext.regions]
@@ -2314,6 +2318,9 @@ class PreparedChannel:
     ends_for: Optional[Callable[[Any], Any]] = field(default=None, repr=False, compare=False)
     edge: Dict[str, float] = field(default_factory=dict)
     ecl: Any = None                         # 0.7.0: this corner's DriverModel when it is of ECL type
+    #: 0.7.0: this corner's channel built again with no section merged, first as it is, then with its tight
+    #: arcs' Z0 and delay moved (_arc_builds); None: a line without such arcs
+    arcs_moved: Optional[Callable[[], List[Any]]] = field(default=None, repr=False, compare=False)
 
 
 def _segmentation_pct(settings: ExtractorSettings, inputs) -> Optional[float]:
@@ -2602,6 +2609,47 @@ class RunHooks:
     covered: Optional[Mapping[int, Sequence[Any]]] = None
 
 
+class _Walked(Exception):
+    """The first path of a channel is reached: nothing before the walk stops it."""
+
+
+def capacitor_text(refs: Sequence[str]) -> str:
+    """Why a line with the capacitors ``refs`` in series with it is not solved; nothing without one."""
+    return f"series capacitor {', '.join(refs)}: such a line is not simulated yet" if refs else ""
+
+
+def series_capacitors(plan: ChannelPlan) -> str:
+    """:func:`capacitor_text` of the plan's line (for service modules)."""
+    return capacitor_text([p.ref for p in plan.parts if p.capacitance_f is not None])
+
+
+def unbuildable(board, project: Project, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSettings,
+                window_mm, cache, cancelled: Cancel) -> Optional[ChannelBlocked]:
+    """Why no circuit can be built from the channel, everything at once, as far as its entries and the parts
+    and pins on its nets say; None: nothing found. Nothing is walked or solved (for service modules: said
+    before an extraction, which can take long)."""
+    from coppernicus.engine.si import build as B
+
+    def stop(graph, path):
+        raise _Walked
+    try:
+        inputs = B.channel_inputs(board, project.si.channel(plan.name), stackup, settings=settings,
+                                  cache=cache, window_mm=window_mm, cancelled=cancelled,
+                                  across_parts=[p.ref for p in plan.across_parts], extract=stop)
+    except _Walked:
+        return None
+    if not inputs.blocked:
+        return None
+    open_items, capacitors = project.si.channel(plan.name).unconfirmed(), series_capacitors(plan)
+    said = {B.UNCONFIRMED} if open_items else set()
+    said |= {B.SERIES_CAPACITOR} if capacitors else set()
+    rest = [i.message for i in inputs.issues if i.kind not in said]
+    texts = [f"not confirmed: {', '.join(open_items)}"] if open_items else []
+    texts += [capacitors] if capacitors else []
+    texts += ["cannot be built: " + "; ".join(rest)] if rest else []
+    return ChannelBlocked(E.SI_CHANNEL_BLOCKED, "; ".join(texts))
+
+
 def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStackup,
                     settings: ExtractorSettings, window_mm, cache, workers: int, progress: Progress,
                     cancelled: Cancel, said: Said = None, *, hooks: Optional[RunHooks] = None
@@ -2643,6 +2691,9 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
         est, extraction, inputs = dict(reused[0], cuts_to_solve=0, time_s=0.0, reused=True), *reused[1:3]
     else:
         cutters = {} if hooks.cutters is None else hooks.cutters      # the walks, reused by the extraction
+        no = unbuildable(board, project, plan, stackup, settings, window_mm, cache, cancelled)
+        if no is not None:
+            raise no
         est = extraction_estimate(board, plan, stackup, settings, window_mm, cache, workers,
                                   cancelled=cancelled, cutters=cutters, loss_seen=set(),
                                   covered=hooks.covered)
@@ -2689,16 +2740,18 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
     def ends_for(s):
         return B.ChannelEnds(B.ChannelEnd(ch.driver.pin, driver_of(s)),
                              tuple(B.ChannelEnd(r.pin, receiver_of(r)) for r in ch.receivers), rise_s=t_r)
+
+    def build(x, merge=True):
+        b = B.build_channel(x, ends=ends_for(stim), copper_temp_c=temp_c, waveform_error_pct_of_swing=pct,
+                            merge=merge)
+        return b if b.blocked or edit_built is None else edit_built(b)             # Task 3.6
     try:
-        built = B.build_channel(inputs, ends=ends_for(stim), copper_temp_c=temp_c,
-                                waveform_error_pct_of_swing=pct)
+        built = build(inputs)
     except (SimpleModelError, B.BuildError) as e:
         raise ChannelBlocked(E.SI_CHANNEL_INVALID, f"cannot be built: {e}") from None
     if built.blocked:
         raise ChannelBlocked(E.SI_CHANNEL_BLOCKED,
                              "cannot be built: " + "; ".join(i.message for i in built.issues))
-    if edit_built is not None:                                      # Task 3.6
-        built = edit_built(built)
     thresholds, th_notes = _thresholds_of(ch)
     reach = so.arrival_delays(built.circuit, built.probes[ch.driver.pin])
     arrival = {pin: reach.get(node, 0.0) for pin, node in built.probes.items()}
@@ -2753,7 +2806,7 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
                            warnings, arrival, extracted=extracted,
                            segmentation_pct_of_swing=_segmentation_pct(settings, inputs),
                            line_pieces=_line_pieces(settings, inputs, built), ends_for=ends_for,
-                           edge={"edge_10_90_s": d.edge_10_90_s})
+                           edge={"edge_10_90_s": d.edge_10_90_s}, arcs_moved=_arc_builds(inputs, build))
 
 
 #: What :func:`drive_ends` can make a channel's driver do.
@@ -2814,9 +2867,83 @@ def pair_launch_delays(p: PreparedChannel, n: PreparedChannel, corner: str) -> T
     return max(late, 0.0), max(-late, 0.0), notes
 
 
-def _measure_corner(r: PreparedChannel, acc, corner: str) -> Tuple[Dict[str, Any], List[Any]]:
+#: A tight arc's Z0 and delay have no known error: how far they are moved to see what the waveforms make of
+#: it (the Z0 of a cut that stops at the arc's centre is known to come out up to 22 % low).
+ARC_Z0_MOVE, ARC_DELAY_MOVE = 0.35, 0.20
+#: The change of a waveform (% of the swing) from which no item passes: the time step's default allowance.
+ARC_LIMIT_PCT = 1.0
+#: The computed change can be 1 % below the simulated one: a change this close to the limit is over it.
+_ARC_NEAR = 0.98
+
+
+def _is_arc(seg) -> bool:
+    return any(why in engine_extract.ARC_REASONS for why in seg.blocking)
+
+
+def _arc_builds(inputs, build: Callable[..., Any]) -> Optional[Callable[[], List[Any]]]:
+    """What builds the channel of ``inputs`` again (``build``): first as it is, then with the Z0 and delay of
+    all its tight arcs without a known error (``extract.ARC_REASONS``) moved together, each way and both;
+    None without one. No section is merged into its neighbour there: a merged arc takes the neighbour's Z0,
+    and its own error would not show."""
+    if not any(_is_arc(s) for p in inputs.paths for s in p.extraction.segments):
+        return None
+
+    def moved(z0: float, delay: float):
+        def segment(s):
+            e = s.extraction
+            if not _is_arc(s) or e is None or e.z_line_ohm is None:
+                return s
+            return dataclasses.replace(s, extraction=dataclasses.replace(
+                e, z_line_ohm=e.z_line_ohm * (1.0 + z0), delay_s_per_m=e.delay_s_per_m * (1.0 + delay)))
+        return dataclasses.replace(inputs, paths=tuple(dataclasses.replace(p, extraction=dataclasses.replace(
+            p.extraction, segments=tuple(segment(s) for s in p.extraction.segments))) for p in inputs.paths))
+    ways = [(z, d) for z in (-ARC_Z0_MOVE, 0.0, ARC_Z0_MOVE) for d in (-ARC_DELAY_MOVE, 0.0, ARC_DELAY_MOVE)
+            if z or d]
+    return lambda: [build(moved(*w), merge=False) for w in [(0.0, 0.0), *ways]]
+
+
+def _arcs_change_pct(v: PreparedChannel, cancelled: Cancel) -> Optional[float]:
+    """The largest change of this corner's probes (% of the swing) when its tight arcs' Z0 and delay move by
+    ARC_Z0_MOVE and ARC_DELAY_MOVE, on its own circuit (``segmentation.circuits_change``); None without such
+    arcs, NaN when it could not be computed."""
+    from coppernicus.engine.si import build as B
+    from coppernicus.engine.si import segmentation as sg
+    if v.arcs_moved is None or v.extraction.super_quick:
+        return None
+    steps = sg.stimulus_steps(v.stimulus.pwl)
+    if not steps:
+        return 0.0
+    pins = list(v.built.probes)
+    try:
+        built = v.arcs_moved()
+    except (B.BuildError, ValueError):
+        return math.nan
+    if any(b.blocked or any(p not in b.probes for p in pins) for b in built):
+        return math.nan
+    (base, nodes), *others = [(b.circuit, [b.probes[p] for p in pins]) for b in built]
+    return 100.0 * sg.circuits_change(base, nodes, others, t_r_s=v.t_r_s, steps=steps, cancel=cancelled,
+                                      stop_s=max(v.window_stop_s - steps[0][0], v.t_r_s))
+
+
+def _arcs_text(r: PreparedChannel, change_pct: Optional[float]) -> str:
+    """Why no item passes beside the arcs' change; "" when it is small enough."""
+    limit = min(ARC_LIMIT_PCT, r.waveform_error_pct_of_swing)
+    if change_pct is None or change_pct < _ARC_NEAR * limit:           # NaN is not below it
+        return ""
+    arcs = [f"{s.start_mm:.4g} to {s.end_mm:.4g} mm of {leg.net}" for leg in r.extraction.legs
+            for s in leg.segments if _is_arc(s)]
+    where = "; ".join(arcs[:4]) + (f" and {len(arcs) - 4} more" if len(arcs) > 4 else "")
+    by = (f"moves the waveform by up to {change_pct:.2g} % of the swing" if math.isfinite(change_pct) else
+          "moves the waveform by an amount that could not be computed")
+    return (f"Z0 and delay of the line's tight arcs have no known error ({where}): "
+            f"{ARC_Z0_MOVE:.0%} of Z0 and {ARC_DELAY_MOVE:.0%} of delay there {by}; a pass needs less than "
+            f"{limit:g} %")
+
+
+def _measure_corner(r: PreparedChannel, acc, corner: str, arcs_pct: Optional[float] = None
+                    ) -> Tuple[Dict[str, Any], List[Any]]:
     """One corner's measurements and verdicts (D8): every probe over every edge, the delays to each
-    receiver, the verdict entries at the receivers."""
+    receiver, the verdict entries at the receivers. ``arcs_pct``: :func:`_arcs_change_pct`."""
     from coppernicus import si_verdicts as V
     from coppernicus.engine.si import measure as M
     res = acc.result
@@ -2860,6 +2987,9 @@ def _measure_corner(r: PreparedChannel, acc, corner: str) -> Tuple[Dict[str, Any
             entries += V.judge_delay(dm, probe=pin, edge_index=k, thresholds=th, limits=limits, receiver=m)
     if r.extraction.super_quick:             # the super quick level: no verdict (owner ruling 2026-12-07)
         entries = SI.super_quick_entries(entries)
+    arcs = _arcs_text(r, arcs_pct)
+    if arcs:
+        entries = V.without_passes(entries, arcs)
     block = SI.corner_verdicts(entries)
     attention = _peak_attention(res, acc.step_s, measured, entries)
     target = acc.target_pct_of_swing
@@ -2869,6 +2999,8 @@ def _measure_corner(r: PreparedChannel, acc, corner: str) -> Tuple[Dict[str, Any
                         "timestep_err_v": acc.error_v, "timestep_err_pct_of_swing": acc.error_pct_of_swing,
                         "within_target": bool(acc.within_target), "target_pct_of_swing": target,
                         "difference_v": acc.difference_v, "interpolation_bound_v": acc.interpolation_bound_v,
+                        **({} if arcs_pct is None else {
+                            "arcs_change_pct_of_swing": arcs_pct if math.isfinite(arcs_pct) else None}),
                         **_segmentation_doc(r, acc)},
            "probes": probes, "delays": delays, **block, "attention": attention,
            "assumptions": list(acc.assumptions),
@@ -3057,7 +3189,11 @@ def run_corners(r: PreparedChannel, confirm_large: bool, progress: Progress, can
         except so.BudgetExceeded as e:
             raise ServiceError(E.SOLVE_TOO_LARGE, f"{r.plan.name}, corner {corner}: {e}",
                                TOO_LARGE_CONFIRMED_HINT if confirm_large else TOO_LARGE_HINT) from None
-        docs[corner], entries[corner] = _measure_corner(v, acc, corner)
+        try:
+            arcs = _arcs_change_pct(v, cancelled)
+        except Cancelled:
+            raise ServiceError(E.CANCELLED, f"SI solve of {r.plan.name} cancelled") from None
+        docs[corner], entries[corner] = _measure_corner(v, acc, corner, arcs)
         docs[corner]["warnings"] += said.get(corner, [])
         waves[corner] = SiCornerWaves(corner, acc.step_s, acc.result.times_s,
                                       {pin: acc.result.node_voltages_v[node]
@@ -3602,6 +3738,32 @@ def _overshoot_doc(ol) -> Optional[Dict[str, Any]]:
     return out
 
 
+def _ibis_ends(board, project: Project, ch: SiChannel, pins: Optional[Sequence[str]] = None
+               ) -> Tuple[Dict[str, _IbisFiles], Dict[str, Dict[str, _IbisEnd]]]:
+    """The models' files, and the channel's ends with an IBIS model (``pins``: of these only) assembled at
+    every corner it runs at: corner -> pin -> end. Raises :class:`_IbisProblem`."""
+    asked = [(x, role) for x, role in ((ch.driver, "driver"), *((r, "receiver") for r in ch.receivers))
+             if x is not None and x.model and (pins is None or x.pin in pins)]
+    files = ibis_files(project, [x.model for x, _ in asked])
+    pads = {ref: CH.footprint_pins(board, ref) for ref in {_split_pin(x.pin)[0] for x, _ in asked}}
+    return files, {c: {x.pin: _ibis_end(files[x.model], x.pin, x.buffer, c, role=role,
+                                        board_pins=pads[_split_pin(x.pin)[0]]) for x, role in asked}
+                   for c in _channel_corners(ch)}
+
+
+def ibis_problems(board, project: Project, ch: SiChannel) -> List[ChannelBlocked]:
+    """What :func:`_ibis_ends` finds wrong with each end of the channel, one entry an end; nothing is
+    extracted (for service modules that say it before a long run)."""
+    out: List[ChannelBlocked] = []
+    for x in (ch.driver, *ch.receivers):
+        if x is not None and x.model:
+            try:
+                _ibis_ends(board, project, ch, [x.pin])
+            except ChannelBlocked as e:
+                out.append(e)
+    return out
+
+
 def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSettings,
                   window_mm, cache, workers: int, progress: Progress, cancelled: Cancel,
                   said: Said = None, *, hooks: Optional[RunHooks] = None) -> PreparedChannel:
@@ -3627,19 +3789,8 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
     ch = project.si.channel(plan.name)
     opts = project.si.options
     d = ch.driver
-    corners = list(d.corners) if d.model else list(IBIS_CORNERS)
-    files = ibis_files(project, [n for n in [d.model, *(x.model for x in ch.receivers)] if n])
-    pads: Dict[str, Tuple[str, ...]] = {}
-
-    def end(pin: str, model: str, buffer: str, corner: str, role: str) -> _IbisEnd:
-        ref, _ = _split_pin(pin)
-        if ref not in pads:
-            pads[ref] = CH.footprint_pins(board, ref)
-        return _ibis_end(files[model], pin, buffer, corner, role=role, board_pins=pads[ref])
-    ends: Dict[str, Dict[str, _IbisEnd]] = {}
-    for c in corners:                      # every corner assembled before anything is extracted
-        ends[c] = {**({d.pin: end(d.pin, d.model, d.buffer, c, "driver")} if d.model else {}),
-                   **{x.pin: end(x.pin, x.model, x.buffer, c, "receiver") for x in ch.receivers if x.model}}
+    corners = _channel_corners(ch)
+    files, ends = _ibis_ends(board, project, ch)     # every corner assembled before anything is extracted
     stims, t_r_c, notes, edges = {}, {}, {}, {}
     ramp_warn: List[str] = []              # Step E fix M1
     for c in corners:
@@ -3680,6 +3831,9 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
         est, extraction, inputs = dict(reused[0], cuts_to_solve=0, time_s=0.0, reused=True), *reused[1:3]
     else:
         cutters = {} if hooks.cutters is None else hooks.cutters
+        no = unbuildable(board, project, plan, stackup, settings, window_mm, cache, cancelled)
+        if no is not None:
+            raise no
         est = extraction_estimate(board, plan, stackup, settings, window_mm, cache, workers,
                                   cancelled=cancelled, cutters=cutters, loss_seen=set(),
                                   covered=hooks.covered)
@@ -3734,12 +3888,16 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
         return lambda stim: B.ChannelEnds(B.ChannelEnd(d.pin, driver_of(c, stim)),
                                           tuple(B.ChannelEnd(x.pin, receiver_of(c, x)) for x in ch.receivers),
                                           rise_s=t_r)
+
+    def build(c: str, x, merge=True):
+        b = B.build_channel(x, ends=ends_for(c)(stims[c]), copper_temp_c=temp_c,
+                            waveform_error_pct_of_swing=pct, merge=merge)
+        return b if b.blocked or edit_built is None else edit_built(b)             # Task 3.6
     built, thresholds, th_notes, overshoot, levels, starts = {}, {}, [], {}, {}, {}
     th_by: Dict[str, List[str]] = {}      # Step E fix M3: each corner's threshold notes
     for c in order:
         try:
-            built[c] = B.build_channel(inputs, ends=ends_for(c)(stims[c]), copper_temp_c=temp_c,
-                                       waveform_error_pct_of_swing=pct)
+            built[c] = build(c, inputs)
         except IbisDriverError as e:
             raise _IbisProblem(E.SI_IBIS_INVALID, f"the {c} corner cannot be built: {e}",
                                HINTS[E.SI_IBIS_INVALID]) from None
@@ -3748,8 +3906,6 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
         if built[c].blocked:
             raise ChannelBlocked(E.SI_CHANNEL_BLOCKED,
                            "cannot be built: " + "; ".join(i.message for i in built[c].issues))
-        if edit_built is not None:                                  # Task 3.6
-            built[c] = edit_built(built[c])
         thresholds[c], overshoot[c] = {}, {}
         for x in ch.receivers:
             ap = ends[c][x.pin].assembled if x.model else None
@@ -3853,7 +4009,8 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
                                    segmentation_pct_of_swing=_segmentation_pct(settings, inputs),
                                    line_pieces=_line_pieces(settings, inputs, built[c]),
                                    ends_for=ends_for(c), edge=edges[c],
-                                   ecl=ends[c][d.pin].driver if ecl else None)
+                                   ecl=ends[c][d.pin].driver if ecl else None,
+                                   arcs_moved=_arc_builds(inputs, functools.partial(build, c)))
     doc = _ibis_ends_doc(ch, files, ends, corners, stims, t_r_c, notes, levels, thresholds, overshoot)
     return dataclasses.replace(views[first], t_r_s=t_r, t_r_note=t_r_note, views=views, order=order, ibis=doc,
                                extracted=extracted, assumptions=assumptions)     # every corner's: the solve's
