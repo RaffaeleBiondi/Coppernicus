@@ -810,6 +810,14 @@ def combine(verdicts: Sequence[Verdict]) -> Tuple[str, str]:
     return NOT_JUDGED, "No limits or thresholds set: nothing is judged; the measurements are ranked"
 
 
+def without_passes(verdicts: Sequence[Verdict], why: str) -> List[Verdict]:
+    """``verdicts`` where ``why`` leaves no pass: a pass is not judged; a fail stays a fail and gives ``why``
+    too."""
+    return [replace(v, verdict=NOT_JUDGED, reason=why) if v.verdict == PASS else
+            replace(v, reason=f"{v.reason}; {why}" if v.reason else why) if v.verdict == FAIL else v
+            for v in verdicts]
+
+
 def held(verdicts: Sequence[Verdict]) -> List[Verdict]:
     """The entries not judged that hold a verdict back ("not judged" lists), in order: every
     ``not_judged`` entry but the informational ones, i.e. the merely ranked (no limit, a value:

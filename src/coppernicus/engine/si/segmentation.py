@@ -269,19 +269,9 @@ def cells_change(circuit: Circuit, pieces: Sequence[Mapping[str, Pieces]], probe
         return 0.0
     if not (t_r_s > 0.0 and stop_s > 0.0):
         raise ValueError(f"t_r_s and stop_s must be positive, not {t_r_s!r}, {stop_s!r}")
-    per = min(max(MAX_SAMPLES * t_r_s / stop_s, SAMPLES_PER_RAMP[0]), SAMPLES_PER_RAMP[1])
-    dt = t_r_s / per
-    keep = int(math.ceil(stop_s / dt)) + 1                   # the window's samples
-    n = min(MAX_SAMPLES, max(int(4 * per), keep))
-    n = 2 ** int(math.ceil(math.log2(n)))                    # samples kept; the FFT's period is twice that
-    period = 2 * n * dt
-    sigma = math.log(_WRAP) / period
-    s = sigma + 2j * math.pi * np.arange(n + 1) / period
-    ramp = -np.expm1(-s * t_r_s) / (s * s * t_r_s)
-    damp = np.exp(sigma * dt * np.arange(n)) / dt
+    at = _grid(t_r_s, stop_s, steps)
+    s = at.s
     held = _linear(circuit, None).held
-    starts = np.array([(t - steps[0][0]) / dt for t, _ in steps])
-    sizes = np.array([size for _, size in steps])
     worst = 0.0
     for driver in _driver_conductances(circuit, held) or [None]:
         net = _linear(circuit, driver)
@@ -298,12 +288,82 @@ def cells_change(circuit: Circuit, pieces: Sequence[Mapping[str, Pieces]], probe
                     for p in one:
                         spectra.setdefault((k, p), []).append(one[p] - other[p])
         for got in spectra.values():
-            single = np.fft.irfft(np.concatenate(got) * ramp, 2 * n)[:n] * damp
-            change = _superposed(single[:keep], starts, sizes, keep)
+            change = at.largest(np.concatenate(got))
             if not math.isfinite(change):
                 return math.nan
             worst = max(worst, change)
     return worst
+
+
+def circuits_change(circuit: Circuit, nodes: Sequence[str], others: Sequence[Tuple[Circuit, Sequence[str]]],
+                    *, t_r_s: float, stop_s: float, steps: Sequence[Tuple[float, float]],
+                    cancel: Optional[Callable[[], bool]] = None) -> float:
+    """The largest change of the voltage at ``nodes`` (a fraction of the driver's swing) from ``circuit`` to
+    each of ``others``: the same channel built with other lines, and the nodes that stand for ``nodes``
+    there, in the same order. The method and the other arguments are :func:`cells_change`'s; NaN when a
+    circuit has no answer."""
+    at = _grid(t_r_s, stop_s, steps)
+
+    def spectra(c: Circuit, probes: Sequence[str]) -> List[List[Optional[np.ndarray]]]:
+        """V(probe)/V(source) for each stand-in of the driver; None: a node at a fixed voltage."""
+        out = []
+        for driver in _driver_conductances(c, _linear(c, None).held) or [None]:
+            net = _linear(c, driver)
+            parts = []
+            for lo in range(0, len(at.s), _CHUNK):
+                if cancel is not None and cancel():
+                    from coppernicus.engine.solve import Cancelled
+                    raise Cancelled("the waveform change of a line's arcs was cancelled")
+                with np.errstate(all="ignore"):
+                    parts.append(_transfer(net, at.s[lo:lo + _CHUNK], {}, tuple(dict.fromkeys(probes))))
+            out.append([None if p in net.held else np.concatenate([q[p] for q in parts]) if p in parts[0]
+                        else np.full(at.s.shape, math.nan) for p in probes])
+        return out
+    base, worst = spectra(circuit, nodes), 0.0
+    for other, there in others:
+        moved = spectra(other, there)
+        if len(moved) != len(base):
+            return math.nan
+        for a, b in (ab for x, y in zip(base, moved) for ab in zip(x, y, strict=True)):
+            if a is None and b is None:
+                continue
+            change = math.nan if a is None or b is None else at.largest(a - b)
+            if not math.isfinite(change):
+                return math.nan
+            worst = max(worst, change)
+    return worst
+
+
+@dataclass(frozen=True)
+class _Grid:
+    """The frequencies ``s`` a response is solved at, and the way back to the time window: the ramp's
+    transform, the damping, the samples ``n`` of one response and ``keep`` of the window, the stimulus'
+    edges."""
+    s: np.ndarray
+    ramp: np.ndarray
+    damp: np.ndarray
+    n: int
+    keep: int
+    starts: np.ndarray
+    sizes: np.ndarray
+
+    def largest(self, transfer: np.ndarray) -> float:
+        """The largest |voltage| in the window of the stimulus through ``transfer`` (its values at ``s``)."""
+        single = np.fft.irfft(transfer * self.ramp, 2 * self.n)[:self.n] * self.damp
+        return _superposed(single[:self.keep], self.starts, self.sizes, self.keep)
+
+
+def _grid(t_r_s: float, stop_s: float, steps: Sequence[Tuple[float, float]]) -> _Grid:
+    per = min(max(MAX_SAMPLES * t_r_s / stop_s, SAMPLES_PER_RAMP[0]), SAMPLES_PER_RAMP[1])
+    dt = t_r_s / per
+    keep = int(math.ceil(stop_s / dt)) + 1                   # the window's samples
+    n = min(MAX_SAMPLES, max(int(4 * per), keep))
+    n = 2 ** int(math.ceil(math.log2(n)))                    # samples kept; the FFT's period is twice that
+    period = 2 * n * dt
+    sigma = math.log(_WRAP) / period
+    s = sigma + 2j * math.pi * np.arange(n + 1) / period
+    return _Grid(s, -np.expm1(-s * t_r_s) / (s * s * t_r_s), np.exp(sigma * dt * np.arange(n)) / dt, n, keep,
+                 np.array([(t - steps[0][0]) / dt for t, _ in steps]), np.array([size for _, size in steps]))
 
 
 def stimulus_steps(pwl) -> List[Tuple[float, float]]:

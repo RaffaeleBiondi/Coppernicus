@@ -983,6 +983,15 @@ past it on each side), the arc takes the Z0 and delay of a straight track over t
 be solved; the section says so and is never judged. Without such a plane, or at its edge, the line is refused
 with "no reference" as on any other section.
 
+The error of Z0 and delay in all these arcs is not known, so `si solve` looks at what it could do to the
+waveforms. It moves the Z0 of the line's arcs by 35 % and their delay by 20 %, each way and together, on the
+channel's own circuit, and computes the largest change at the driver and the receivers, corner by corner
+(`accuracy.arcs_change_pct_of_swing`; about 0.1 s). From 1 % of the swing on (`waveform_error_pct_of_swing`
+when that is smaller) nothing passes: the items are not judged, and the reason names the arcs and the change. A
+fail stays a fail, with the same note. This was checked, not proven, on 124 synthetic cases (1 to 8 arcs, edges
+of 0.1 to 2 ns, drivers of 5 to 50 ohm): the computed change was 0.99 to 1.9 times the simulated one wherever
+that was above 0.3 % of the swing. With one IBIS driver, at its three corners, it was 1.7 to 2.2 times.
+
 A plane is open around every via that goes through it. Where the line passes over such a hole, for a few
 tenths of a millimetre, the copper of a net that is not in `reference_nets` can be the first one below it. That
 does not stop the run, and the net is not taken as a reference: one warning per channel gives the nets, the
@@ -1145,6 +1154,9 @@ Beyond the non-goals [above](#what-060-does-and-does-not):
   order, noise included, so on a noisy cut the central conductor loss can sit a few percent below
   the value of a much finer mesh, inside its stated error. The warning uses the upper end of the
   error, so it is not weakened.
+- **Waveform verdicts do not count the extraction error of ordinary sections.** It is stated
+  (`accuracy.extraction_err_pct`), and only the time step has an allowance. Tight arcs, whose error is not
+  known, are the exception ([above](#the-coupling-window-and-its-cap)): there a pass is held back.
 - **The coupling window stops at its cap** (`max_window_factor`, default 4): copper beyond it is not
   checked, with a warning ([above](#the-coupling-window-and-its-cap)).
 - **The far hold departs from spec A2.** On sections whose window grew to 4 ×, whole nets and

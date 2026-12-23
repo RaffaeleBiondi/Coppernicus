@@ -459,6 +459,8 @@ NEAR_ARC_CENTRE = ("tight arc: its cut stops at the arc's centre, close to the l
 AS_STRAIGHT = ("tight arc: its cut stops at the arc's centre and shows too little of the plane under or over "
                "the line; Z0 and delay are those of a straight track over the same plane, and how far the "
                "bend moves them is not known")
+#: The reasons of the sections in a tight arc whose Z0 and delay have no known error.
+ARC_REASONS = (NEAR_ARC_CENTRE, AS_STRAIGHT)
 #: The rule in words (the assumptions).
 TARGET_TEXT = ("accuracy target: the line is cut into cells of at most a tenth of the edge's 0-100 % ramp "
                "t_r of delay (a single piece may be longer), each closed earlier when its averaging bound "
