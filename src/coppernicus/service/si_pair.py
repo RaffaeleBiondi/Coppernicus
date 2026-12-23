@@ -488,13 +488,16 @@ def _ends(p: SiChannel, n: SiChannel) -> Set[str]:
             for pin in (ch.driver.pin, *(r.pin for r in ch.receivers), *ch.observe)}
 
 
-def _arrays(board, p: SiChannel, n: SiChannel) -> List[str]:
-    """An open point for each part of more than two pins on both lines that is not one of their ends."""
-    ends = _ends(p, n)
-    return [f"{ref} has pins on both lines ({', '.join(pins)}) and is not one of their ends: what joins them "
-            "inside it is not modelled"
-            for ref, pins in arrays_across(board, member_nets(board, p), member_nets(board, n)).items()
-            if ref not in ends]
+def _unknown_parts(board, p: SiChannel, n: SiChannel) -> List[str]:
+    """An open point for each part on both lines that is not modelled and not one of their ends: a 2-pin one
+    that is no R, C or L (a diode), or one of more than two pins."""
+    ends, nets = _ends(p, n), (member_nets(board, p), member_nets(board, n))
+    out = [f"{x.ref} (Value {x.value or '-'}) joins {x.nets[0]} and {x.nets[1]} but is not an R, C or L: it "
+           "is not modelled" for x in parts_across(board, *nets)
+           if x.ref not in ends and CH._kind_of(x.ref) not in _VALUES]
+    return out + [f"{ref} has pins on both lines ({', '.join(pins)}) and is not one of their ends: what "
+                  "joins them inside it is not modelled"
+                  for ref, pins in arrays_across(board, *nets).items() if ref not in ends]
 
 
 def _across(board, pair: SiPair, p: SiChannel, n: SiChannel, bad, notes: List[str]) -> List[AcrossUse]:
@@ -506,15 +509,9 @@ def _across(board, pair: SiPair, p: SiChannel, n: SiChannel, bad, notes: List[st
         bad(E.SI_CHANNEL_INVALID, f"{p.name} and {n.name} share net(s) {', '.join(shared)}: a pair is two "
             "lines with no net in common")
         return []
-    ends = _ends(p, n)
     proposed = propose_across(board, nets_p, nets_n)
-    found, used = {}, []
-    for part in parts_across(board, nets_p, nets_n):
-        if part.ref in proposed:
-            found[part.ref] = part
-        elif part.ref not in ends:
-            notes.append(f"{part.ref} (Value {part.value or '-'}) joins {part.nets[0]} and {part.nets[1]} "
-                            "but is not an R, C or L: it is not modelled")
+    found = {x.ref: x for x in parts_across(board, nets_p, nets_n) if x.ref in proposed}
+    used = []
     for ref, part in found.items():
         entry = pair.across_parts.get(ref)
         what = f"{ref} (Value {part.value or '-'}) between {part.nets[0]} and {part.nets[1]}"
@@ -667,9 +664,9 @@ def plan_pair(board, project: Project, pair: SiPair, extract_only: bool) -> _Wor
         raise PairBlocked(problems, hint)
     if not extract_only and p.stimulus is not None and n.stimulus not in (None, p.stimulus):
         notes.append(f"{n.name}'s own stimulus is not used: N gets the complement of {p.name}'s")
-    arrays = _arrays(board, p, n)
+    unknown = _unknown_parts(board, p, n)
     return _Work(pair, _Member(p, plans[p.name]), _Member(n, plans[n.name]), receivers, across,
-                 warnings=notes + arrays, open_points=arrays)
+                 warnings=notes + unknown, open_points=unknown)
 
 
 class PairBlocked(Exception):

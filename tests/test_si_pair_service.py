@@ -690,6 +690,20 @@ def test_a_part_of_more_than_two_pins_on_both_lines_is_no_pass(tmp_path, engine,
     assert any("RN1" in w for w in pair["warnings"])
 
 
+@pytest.mark.parametrize("other, verdict", [("CLK_N", "not_judged"), ("AUX", "pass")])
+def test_a_two_pin_part_that_is_no_r_c_or_l_is_no_pass_across_the_pair(tmp_path, engine, other, verdict):
+    """A diode between the lines is not modelled: named, no pass. From one line to another net it is not
+    across the pair."""
+    y = -0.25 if other == "CLK_N" else 3.0
+    diode = ("D1", "ESD", (("1", "CLK_P", 38.0, 0.25), ("2", other, 38.0, y)))
+    doc = _solve(_project(tmp_path, parts=[diode], pair={"limits": {"zdiff_min_ohm": 80}}))
+    (pair,) = doc["pairs"]
+    assert doc["verdict"] == pair["verdict"] == verdict
+    named = [v["reason"] for v in pair["verdicts"] if v["item"] == "coupling_modelled"]
+    assert len(named) == (other == "CLK_N")
+    assert all("D1 (Value ESD) joins CLK_P and CLK_N" in x and x in pair["warnings"] for x in named)
+
+
 def test_the_pairs_own_ends_may_have_more_pins(tmp_path, engine):
     more = [(ref, value, (("3", "", x, 3.0),)) for ref, value, x in (("U3", "DRIVER", 0.0),
                                                                         ("U4", "RECEIVER", 40.0))]
