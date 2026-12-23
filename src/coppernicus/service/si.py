@@ -1448,6 +1448,7 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
     timing: Dict[str, float] = {}
     counts: Counter = Counter()
     capped: set = set()                    # (layer, window) of the sections at the window's cap
+    far: List[str] = []                    # the legs whose plane is further than their window looks for
     batches = _batch_lines(progress, f"{plan.name}: extraction")
     ran = settings                         # what ran: a target without an edge runs the quick level (D3)
     for leg in plan.legs:
@@ -1501,6 +1502,8 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
                         "items": list(r.items)} for r in ext.regions]
         out.discontinuities = [_discontinuity(d) for d in disc.discontinuities]
         out.issues = [{"kind": i.kind, "message": i.message} for i in ext.issues]
+        far += [f"leg {leg.index} ({leg.net}), {i.message}" for i in ext.issues
+                if i.kind == engine_extract.FAR_PLANE_WINDOW]
         out.relevance = [{"layer": r.layer, "h_mm": float(r.h_mm), "d_rel_mm": _f(r.d_rel_mm),
                           "d_rel_over_h": _f(r.d_rel_h), "why": r.why or None, "failures": list(r.failures)}
                          for r in ext.relevance]                     # review M4
@@ -1510,6 +1513,8 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
         capped |= {(s.layer, float(s.window_mm)) for s in ext.segments if s.window_capped}
     if counts.get("window_capped_sections"):
         warnings.append(_cap_warning(counts["window_capped_sections"], capped, settings.max_window_factor))
+    if far:
+        warnings.append("; ".join(far))
     merged = _merge_warning(counts, ran) if ran.target_pct is None else ""     # a target: its cells
     if merged:
         warnings.append(merged)

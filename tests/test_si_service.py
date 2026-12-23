@@ -784,6 +784,14 @@ def test_a_capped_window_is_one_warning_per_channel_with_its_count_and_never_a_f
     assert len(_cap_warnings(solved["warnings"])) == 1             # the build's re-read adds no second one
 
 
+@pytest.mark.parametrize("board, said", [(S.no_reference_board, 1), (S.microstrip_board, 0)])
+def test_a_plane_further_than_the_window_is_one_warning_per_channel(tmp_path, board, said):
+    path = _project(tmp_path, [_line_channel()], board=board)
+    (ch,) = service.si_extract(path, out_dir=tmp_path / "out", workers=1, super_quick=True)["channels"]
+    found = [w for w in ch["warnings"] if "coupling window: over 10.000 mm the line faces no plane" in w]
+    assert len(found) == said and all(w.startswith("leg 0 (SIG), super quick level") for w in found)
+
+
 def test_the_cap_reaches_the_extraction_settings(tmp_path):
     path = _capped_project(tmp_path)
     doc = service.si_extract(path, out_dir=tmp_path / "out", workers=1)
