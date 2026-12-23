@@ -65,6 +65,8 @@ RULE = ("Judged against the pair's own limits: Zdiff and Zcm with their error, o
         "passes, outside fails, across a limit or without a reliable error not judged.")
 #: The entry that holds back a pair whose coupling is not all modelled (:func:`_held_back`).
 COUPLING_ITEM = "coupling_modelled"
+#: Starts the open point of a pair with coupling at bends that no section holds.
+BENDS = "coupling at bends"
 NO_LIMIT_NOTE = ("No limits set (si: pairs: limits): nothing is judged; the impedances, skew and waveforms "
                  "are reported.")
 SUPER_QUICK_NOTE = "Super quick level: nothing is judged; every value is indicative only."
@@ -502,6 +504,20 @@ def _skew_entries(r: PairResult) -> List[Dict[str, Any]]:
     return out
 
 
+def _sections_own(entries: Sequence[Mapping[str, Any]]) -> List[str]:
+    """How the coupled sections' own Zdiff stands to its limits, in words: it is judged although the pair is
+    held back. Empty without such limits."""
+    own = [e["verdict"] for e in entries if e["item"] == "zdiff_ohm" and e.get("coupled")
+           and e["section"] is not None]
+    if not own:
+        return []
+    if set(own) == {PASS}:
+        return ["the coupled sections' own Zdiff is inside the limits"]
+    words = (FAIL, "outside the limits"), (NOT_JUDGED, "not judged"), (PASS, "inside")
+    parts = [f"{own.count(v)} {text}" for v, text in words if v in own]
+    return [f"the coupled sections' own Zdiff: {', '.join(parts)}"]
+
+
 def _held_back(r: PairResult, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """``entries`` with the pair's ``open_points``: they enter the skew and are not in its value, so a skew
     that passes is not judged; an entry of their own (no limit) holds the pair back. Without limits nothing
@@ -509,10 +525,12 @@ def _held_back(r: PairResult, entries: List[Dict[str, Any]]) -> List[Dict[str, A
     if not r.open_points or not entries:
         return entries
     why = "; ".join(r.open_points)
+    bends = any(x.startswith(BENDS) for x in r.open_points)
     out = [dict(e, verdict=NOT_JUDGED, reason=f"never a pass here: {why}")
            if e["item"] == "skew_s" and e["verdict"] == PASS else e for e in entries]
     return out + [{"pair": r.name, "item": COUPLING_ITEM, "value": None, "value_error": None, "limit": None,
-                   "limit_kind": None, "source": None, "verdict": NOT_JUDGED, "reason": why, "section": None}]
+                   "limit_kind": None, "source": None, "verdict": NOT_JUDGED,
+                   "reason": "; ".join([why, *(_sections_own(entries) if bends else [])]), "section": None}]
 
 
 def worst(verdicts: Sequence[str]) -> str:
