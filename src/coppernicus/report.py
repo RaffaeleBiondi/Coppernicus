@@ -1916,6 +1916,36 @@ def _si_pair_waves(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) ->
                     _si_decimation_note(curves))
 
 
+def _si_skew(value, error) -> str:
+    """A skew with its error, in ps."""
+    if value is None:
+        return "–"
+    if error is None:
+        return f"{_si_num(value, '.4g', 1e12)} ps (error not known)"
+    return f"{_si_num(value, '.4g', 1e12)} ± {_si_num(error, '.3g', 1e12)} ps"
+
+
+def _si_skew_errors(pair: Mapping[str, Any]) -> str:
+    """Each receiver's skew with its error, the error's two parts (the time step's and the lines') and, when
+    the error is not reliable, why: the skew is then not judged."""
+    rows = []
+    for corner, c in (pair.get("corners") or {}).items():
+        for r in c.get("receivers", []):
+            why = [] if r.get("skew_reliable") else [f"not measured reliably: {r.get('skew_reason') or ''}"]
+            if r.get("skew_error_reason"):
+                why.append(f"error not reliable: {r['skew_error_reason']}")
+            note = f"Not judged; {'; '.join(why)}" if why else ""
+            parts = [_si_num(r.get(k), ".3g", 1e12) for k in ("skew_step_error_s", "skew_line_error_s")]
+            cells = [corner, r.get("probe_p"), r.get("probe_n"),
+                     _si_skew(r.get("skew_s"), r.get("skew_error_s")), *parts, note]
+            rows.append(f'<tr data-skewerr="{_si_esc(corner)}:{_si_esc(r.get("probe_p"))}">'
+                        f"{_si_cells(cells, (3, 4, 5))}</tr>")
+    if not rows:
+        return ""
+    columns = ["Corner", "P", "N", "Skew (± error)", "Of the time step (ps)", "Of the lines (ps)", "Note"]
+    return _si_table("Skew and its error", columns, rows)
+
+
 def _si_pair_html(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) -> List[str]:
     e, n = _si_esc, _si_num
     out = [f"<section><h2>Pair {e(pair.get('name'))}</h2>"]
@@ -1933,16 +1963,23 @@ def _si_pair_html(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) -> 
                    "differential driver.</p>")
     rows = []
     for v in verdicts:
-        lim = v.get("limit")
-        lim = (" to ".join(n(x) for x in lim) if isinstance(lim, (list, tuple))
-               else f"{v.get('limit_kind') or ''} {n(lim)}")
-        rows.append(f'<tr data-item="{e(v.get("item"))}">'
-                    + _si_cells([v.get("item"), v.get("section"), n(v.get("value")), n(v.get("value_error")),
-                                 lim], (2, 3, 4))
+        lim, item = v.get("limit"), v.get("item")
+        value, error = n(v.get("value")), n(v.get("value_error"))
+        at = v.get("section")
+        if item == "skew_s":                                    # seconds in the document, ps on the page
+            at = " ".join(x for x in (v.get("corner"), v.get("probe_p")) if x) or None
+            lim = f"{v.get('limit_kind') or ''} {n(lim, '.4g', 1e12)} ps"
+            value = _si_skew(v.get("value"), v.get("value_error"))
+            error = "–" if v.get("value_error") is None else f"{n(v.get('value_error'), '.3g', 1e12)} ps"
+        else:
+            lim = (" to ".join(n(x) for x in lim) if isinstance(lim, (list, tuple))
+                   else f"{v.get('limit_kind') or ''} {n(lim)}")
+        rows.append(f'<tr data-item="{e(item)}">'
+                    + _si_cells([item, at, value, error, lim], (2, 3, 4))
                     + f"<td>{_si_badge(v.get('verdict'))}</td>"
                     + _si_cells([(v.get("source") or {}).get("text", ""), v.get("reason") or ""]) + "</tr>")
     if rows:
-        out.append(_si_table("Verdicts", ["Item", "Section", "Value", "Error (±)", "Limit", "Verdict",
+        out.append(_si_table("Verdicts", ["Item", "Section or receiver", "Value", "Error (±)", "Limit", "Verdict",
                                           "Source", "Reason"], rows,
                              note="The unit is in each item's name."))
     out += [_si_pair_z(pair, "zdiff", "Zdiff"), _si_pair_z(pair, "zcm", "Zcm")]
@@ -1970,6 +2007,7 @@ def _si_pair_html(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) -> 
                f"{n(pair.get('delay_difference_s'), '.4g', 1e12)} ps. Skew limit: "
                + (f"{n(skew_max, '.4g', 1e12)} ps.</p>" if skew_max is not None
                   else "none set, so skew is not judged.</p>"))
+    out.append(_si_skew_errors(pair))
     rows = []
     for side in ("p", "n"):
         m = pair.get(side) or {}
@@ -1983,14 +2021,15 @@ def _si_pair_html(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) -> 
     for corner, c in corners.items():
         for r in c.get("receivers", []):
             cells = [corner, r.get("probe_p"), r.get("probe_n"), n(r.get("v_diff_high_v")),
-                     n(r.get("v_diff_low_v")), n(r.get("cm_peak_to_peak_v")), n(r.get("skew_s"), ".4g", 1e12),
+                     n(r.get("v_diff_low_v")), n(r.get("cm_peak_to_peak_v")),
+                     _si_skew(r.get("skew_s"), r.get("skew_error_s")),
                      "yes" if r.get("skew_reliable") else f"NOT reliable: {r.get('skew_reason') or ''}",
                      n(c.get("step_s"), ".4g", 1e12), n(c.get("step_error_v"))]
             rows.append(f'<tr data-skew="{e(corner)}:{e(r.get("probe_p"))}">'
                         f"{_si_cells(cells, (3, 4, 5, 6, 8, 9))}</tr>")
     if rows:
         out.append(_si_table("Measured at the receivers", [
-            "Corner", "P", "N", "Difference high (V)", "low (V)", "Common mode p-p (V)", "Skew (ps)",
+            "Corner", "P", "N", "Difference high (V)", "low (V)", "Common mode p-p (V)", "Skew (± error)",
             "Skew reliable", "Step (ps)", "Step error (V)"], rows))
     if corners:
         out += ["<h3>Waveforms</h3>", _si_pair_waves(pair, waves)]

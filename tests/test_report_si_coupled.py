@@ -318,3 +318,42 @@ def test_a_curve_flat_but_for_rounding_gets_a_drawable_span(tmp_path):
     assert out.returncode == 0, out.stderr
     span, ticks = out.stdout.split()
     assert float(span) > 0.01 and 1 < int(ticks) < 20
+
+
+SKEW_KEYS = ("skew_error_s", "skew_step_error_s", "skew_line_error_s", "skew_error_reason")
+
+
+def test_the_skew_is_given_with_its_error_and_its_parts(tmp_path):
+    page = ppage(tmp_path, load("si_pair_doc.json"))
+    assert "12 ± 0.5 ps" in text(row(page, "skew", "typ:U4.1"))
+    cells = text(row(page, "skewerr", "typ:U4.1"))
+    assert "12 ± 0.5 ps" in cells and "0.2" in cells and "0.3" in cells and "Not judged" not in cells
+    cells = text(row(page, "item", "skew_s"))
+    assert "12 ± 0.5 ps" in cells and "max 20 ps" in cells and "PASS" in cells
+
+
+def test_a_document_without_the_skew_error_keys_renders(tmp_path):
+    doc = load("si_pair_doc.json")
+    pair = doc["pairs"][0]
+    for key in SKEW_KEYS:
+        pair["corners"]["typ"]["receivers"][0].pop(key)
+    pair["verdicts"] = pair["verdicts"][:1]
+    page = ppage(tmp_path, doc)
+    assert "12 ps (error not known)" in text(row(page, "skew", "typ:U4.1"))
+    assert "12 ps (error not known)" in text(row(page, "skewerr", "typ:U4.1"))
+
+
+def test_an_unreliable_skew_error_says_why_and_is_not_judged(tmp_path):
+    doc = load("si_pair_doc.json")
+    pair = doc["pairs"][0]
+    why = "a stretch of N has no reliable delay error"
+    pair["corners"]["typ"]["receivers"][0].update(skew_error_s=None, skew_line_error_s=None,
+                                                  skew_error_reason=why)
+    pair["verdicts"][1].update(value_error=None, verdict="not_judged", reason=why)
+    pair["verdict"] = doc["verdict"] = "not_judged"
+    page = ppage(tmp_path, doc)
+    cells = text(row(page, "skewerr", "typ:U4.1"))
+    assert "Not judged" in cells and why in cells and "12 ps (error not known)" in cells
+    cells = text(row(page, "item", "skew_s"))
+    assert "NOT JUDGED" in cells and "PASS" not in cells and why in cells
+    assert re.findall(r'<div class="verdictbox (\w+)">', page) == ["nj", "nj"]

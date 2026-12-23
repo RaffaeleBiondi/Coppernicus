@@ -32,7 +32,7 @@ def _section(**kw):
 def _receiver(**kw):
     base = dict(probe_p="U4.1", probe_n="U4.2", v_diff_high_v=1.9, v_diff_low_v=-1.9, cm_peak_to_peak_v=0.08,
                 skew_s=1.2e-11, skew_n_minus_p_s=1.2e-11, skew_error_s=5e-13, skew_reliable=True,
-                skew_reason="")
+                skew_reason="", skew_step_error_s=2e-13, skew_line_error_s=3e-13)
     return PR.PairReceiver(**{**base, **kw})
 
 
