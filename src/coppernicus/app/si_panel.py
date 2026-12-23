@@ -137,6 +137,22 @@ def checked_si(project: Project, si: SiProject) -> SiProject:
     return Project.from_dict({"si": _si_out(si)}).si
 
 
+def only_channel(si: SiProject, ch: SiChannel) -> SiProject:
+    """``si`` with ``ch`` as its one channel, to check a channel on its own: without the pairs and the
+    crosstalk groups, which name channels left out."""
+    return dataclasses.replace(si, channels=[ch], pairs=[], crosstalk=[])
+
+
+def channel_users(si: SiProject, name: str) -> List[str]:
+    """The pairs and crosstalk groups of ``si`` that name the channel ``name``."""
+    users = [f"pair {p.name}" for p in si.pairs if name in (p.p, p.n)]
+    for g in si.crosstalk:
+        listed = [a.channel for a in g.aggressors] if g.aggressors != "auto" else []
+        if name == g.victim or name in listed:
+            users.append(f"crosstalk group {g.name}")
+    return users
+
+
 def channel_from_entry(entry: Dict[str, Any]) -> SiChannel:
     """The proposal's ``project_entry`` as the loader reads it."""
     return Project.from_dict({"si": {"channels": [entry]}}).si.channels[0]
@@ -440,8 +456,7 @@ class SiSetupPanel(QWidget):
             return False
         if self._draft is not None:
             try:
-                held = checked_si(self._win.project, dataclasses.replace(
-                    self._win.project.si, channels=[new]))
+                held = checked_si(self._win.project, only_channel(self._win.project.si, new))
             except ProjectError as e:
                 self._say(f"Not applied: {reason(e)}")
                 self.refresh()
@@ -554,8 +569,7 @@ class SiSetupPanel(QWidget):
             ch = merged(channel_from_entry(doc["project_entry"]), base)
             if base is None:
                 ch = dataclasses.replace(ch, name=doc["project_entry"]["name"])
-            si = dataclasses.replace(self._win.project.si, channels=[ch])
-            ch = checked_si(self._win.project, si).channels[0]
+            ch = checked_si(self._win.project, only_channel(self._win.project.si, ch)).channels[0]
         except (ProjectError, KeyError) as e:
             self._say(f"The proposal cannot be used: {reason(e)}")
             self.refresh()
@@ -630,6 +644,10 @@ class SiSetupPanel(QWidget):
         name = self.current_channel()
         si = self._win.project.si
         if not name or self._draft is not None:
+            return
+        if users := channel_users(si, name):
+            self._say(f"Not removed: {name} is used by {', '.join(users)}; take it out of the project "
+                      "file there first")
             return
         answer = QMessageBox.question(self._win, "Remove the channel",
                                       f"Remove {name} from the project, with its models, limits and "
