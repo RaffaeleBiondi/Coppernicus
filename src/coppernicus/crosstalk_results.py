@@ -470,7 +470,7 @@ def _noise_parts(group: Mapping[str, Any], factor: Optional[float], run: Mapping
                         unseen_bound_v=group.get("unseen_bound_v"), ends_factor=factor,
                         stripline=group.get("stripline"), largest_swing_v=group.get("largest_swing_v"),
                         pads_vias_v=group.get("pads_vias_v"))
-    pair = group["victim"].get("kind") == "pair"
+    pair = (group.get("victim") or {}).get("kind") == "pair"
     two = pair and (end is None or end.get("signal") == DIFFERENCE)
 
     def twice(x: Any, when: bool) -> Optional[float]:
