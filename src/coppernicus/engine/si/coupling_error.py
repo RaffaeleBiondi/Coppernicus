@@ -104,8 +104,9 @@ BOX_FACTOR = 1.25
 #: A line with more of its charge than this on the box's walls: not reliable.
 BOX_SHARE_LIMIT = 0.2
 #: The share of Kf's independent error (every term of L and C off by its own error, at the worst signs) that
-#: stays in its stated error between dielectrics (module docstring); the campaign needs 0.02.
-KF_SHARE = 0.05
+#: stays in its stated error between dielectrics (module docstring). 0.05 covers the tuning cuts too, with a
+#: smallest stated / true of 1.24 at quick.
+KF_SHARE = 0.1
 #: L·C of the members a multiple of the identity within this (relative): one dielectric around them. Such cuts
 #: give 3e-13 or less; two dielectrics 0.01 apart in Er give 7e-7.
 ONE_DIELECTRIC_REL = 1e-9
