@@ -31,7 +31,7 @@ import time
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -43,7 +43,7 @@ from coppernicus.engine.meshing import session as meshing
 from coppernicus.engine.si import channel as CH
 from coppernicus.engine.si import xsection
 from coppernicus.engine.si.extract import EXTRACTOR_VERSION, ExtractorSettings, default_cache
-from coppernicus.engine.si.topology import TRACK_KINDS, AcrossPart, parts_across
+from coppernicus.engine.si.topology import TRACK_KINDS, AcrossPart, arrays_across, parts_across
 from coppernicus.maps import safe_file_name
 from coppernicus.project import Project, ProjectWarning, SiChannel, SiPair, propose_pairs
 from coppernicus.results import SiChannelResult, SiCornerWaves, SiRoute
@@ -347,7 +347,7 @@ def differing_stretches(line: ApartLine, section_z0_ohm: float, section) -> List
                 a, b = max(lo, seg.start_mm), min(hi, seg.end_mm)
                 if b - a <= ROUNDING_MM:
                     continue
-                row = PR.PairDiffering(line.name, at + a, at + b, b - a, seg.z_ohm, section_z0_ohm)
+                row = PR.PairDiffering(line.name, at + a, at + b, seg.z_ohm, section_z0_ohm)
                 if seg.z_ohm is None or seg.estimate_pct is None or not seg.estimate_reliable:
                     row.error_reason = f"{line.name}: no reliable Z0 of its own there"
                 else:
@@ -364,14 +364,6 @@ def differing_stretches(line: ApartLine, section_z0_ohm: float, section) -> List
                     row.error_reliable = True
                 out.append(row)
         at += leg.track_length_mm
-    k = 0
-    while k < len(out):                                     # touching ones are one stretch
-        last = k
-        while last + 1 < len(out) and out[last + 1].start_mm - out[last].end_mm <= ROUNDING_MM:
-            last += 1
-        for row in out[k:last + 1]:
-            row.run_mm = out[last].end_mm - out[k].start_mm
-        k = last + 1
     return out
 
 
@@ -490,6 +482,24 @@ def member_nets(board, ch: SiChannel) -> List[str]:
     return nets
 
 
+def _ends(p: SiChannel, n: SiChannel) -> Set[str]:
+    """The parts the two channels start and end at, or are watched on."""
+    return {pin.partition(".")[0] for ch in (p, n) if ch.driver is not None
+            for pin in (ch.driver.pin, *(r.pin for r in ch.receivers), *ch.observe)}
+
+
+def _unknown_parts(board, p: SiChannel, n: SiChannel) -> List[str]:
+    """An open point for each part on both lines that is not modelled and not one of their ends: a 2-pin one
+    that is no R, C or L (a diode), or one of more than two pins."""
+    ends, nets = _ends(p, n), (member_nets(board, p), member_nets(board, n))
+    out = [f"{x.ref} (Value {x.value or '-'}) joins {x.nets[0]} and {x.nets[1]} but is not an R, C or L: it "
+           "is not modelled" for x in parts_across(board, *nets)
+           if x.ref not in ends and CH._kind_of(x.ref) not in _VALUES]
+    return out + [f"{ref} has pins on both lines ({', '.join(pins)}) and is not one of their ends: what "
+                  "joins them inside it is not modelled"
+                  for ref, pins in arrays_across(board, *nets).items() if ref not in ends]
+
+
 def _across(board, pair: SiPair, p: SiChannel, n: SiChannel, bad, notes: List[str]) -> List[AcrossUse]:
     """The confirmed parts across the pair; ``bad(code, text)`` for each that is found and not entered, not
     confirmed, entered and not there, or without a usable value."""
@@ -499,16 +509,9 @@ def _across(board, pair: SiPair, p: SiChannel, n: SiChannel, bad, notes: List[st
         bad(E.SI_CHANNEL_INVALID, f"{p.name} and {n.name} share net(s) {', '.join(shared)}: a pair is two "
             "lines with no net in common")
         return []
-    ends = {pin.partition(".")[0] for ch in (p, n) if ch.driver is not None
-            for pin in (ch.driver.pin, *(r.pin for r in ch.receivers), *ch.observe)}
     proposed = propose_across(board, nets_p, nets_n)
-    found, used = {}, []
-    for part in parts_across(board, nets_p, nets_n):
-        if part.ref in proposed:
-            found[part.ref] = part
-        elif part.ref not in ends:
-            notes.append(f"{part.ref} (Value {part.value or '-'}) joins {part.nets[0]} and {part.nets[1]} "
-                            "but is not an R, C or L: it is not modelled")
+    found = {x.ref: x for x in parts_across(board, nets_p, nets_n) if x.ref in proposed}
+    used = []
     for ref, part in found.items():
         entry = pair.across_parts.get(ref)
         what = f"{ref} (Value {part.value or '-'}) between {part.nets[0]} and {part.nets[1]}"
@@ -594,6 +597,7 @@ class _Work:
     corners: List[PR.PairCorner] = field(default_factory=list)
     waves: List[SiCornerWaves] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    open_points: List[str] = field(default_factory=list)                   # not modelled, seen by the checks
 
     @property
     def members(self) -> Tuple[_Member, _Member]:
@@ -660,8 +664,9 @@ def plan_pair(board, project: Project, pair: SiPair, extract_only: bool) -> _Wor
         raise PairBlocked(problems, hint)
     if not extract_only and p.stimulus is not None and n.stimulus not in (None, p.stimulus):
         notes.append(f"{n.name}'s own stimulus is not used: N gets the complement of {p.name}'s")
+    unknown = _unknown_parts(board, p, n)
     return _Work(pair, _Member(p, plans[p.name]), _Member(n, plans[n.name]), receivers, across,
-                 warnings=notes)
+                 warnings=notes + unknown, open_points=unknown)
 
 
 class PairBlocked(Exception):
@@ -787,15 +792,15 @@ def _walks(m: _Member, lines: Sequence[G.Line]) -> Dict[int, List[Dict[str, Any]
                       for step in S.walk_doc(x.graph, x.path)] for x in lines}
 
 
-def _pair_sections(geometry, impedances: Sequence[Any], p: str, n: str, offsets: Mapping[int, float]
-                   ) -> List[PR.PairSection]:
-    """Each coupled section for the document: its place along P from the driver, its copper (the middle
-    cut's), its impedances. ``p``, ``n``: the members' names; ``offsets``: P's lines'
-    (:func:`_line_offsets`)."""
+def _pair_sections(geometry, impedances: Sequence[Any], p: str, n: str, offsets: Mapping[int, float],
+                   offsets_n: Mapping[int, float]) -> List[PR.PairSection]:
+    """Each coupled section for the document: its place along P and N from their drivers, its copper (the
+    middle cut's), its impedances. ``p``, ``n``: the members' names; ``offsets``, ``offsets_n``: their
+    lines' (:func:`_line_offsets`)."""
     out = []
     for s, z in zip(geometry.sections, impedances):
-        span = next(x for x in s.spans if x.member == p)
-        at = offsets[span.path]
+        span, on_n = (next(x for x in s.spans if x.member == name) for name in (p, n))
+        at, at_n = offsets[span.path], offsets_n[on_n.path]
         copper = {x.net: x for x in s.cut.all_copper()}                # a member's line is one piece there
         a, b = copper[s.net_of[p]], copper[s.net_of[n]]
         out.append(PR.PairSection(
@@ -806,7 +811,8 @@ def _pair_sections(geometry, impedances: Sequence[Any], p: str, n: str, offsets:
             zodd_ohm=z.zodd, zeven_ohm=z.zeven, zdiff_ohm=z.zdiff, zcm_ohm=z.zcm,
             zdiff_error_ohm=z.zdiff_error, zcm_error_ohm=z.zcm_error,
             error_reliable=bool(z.error_reliable), symmetric=bool(z.symmetric),
-            blocking=_not_modelled(s), path=span.path, error_reason=z.reason))
+            blocking=_not_modelled(s), path=span.path, error_reason=z.reason,
+            start_n_mm=at_n + on_n.start_mm, end_n_mm=at_n + on_n.end_mm, path_n=on_n.path))
     return out
 
 
@@ -851,8 +857,10 @@ def _couple(ctx: G.Context, w: _Work, said) -> None:
         said(name, {**w.estimate, "stage": "coupled"})
     w.sections = _pair_sections(
         w.coupled.geometry, [_Z(*_impedances(m), error_reliable=bool(m.error_reliable), reason=m.reason)
-                             for m in w.coupled.matrices], p, n, _line_offsets(w.p, w.lines[p]))
+                             for m in w.coupled.matrices], p, n,
+        _line_offsets(w.p, w.lines[p]), _line_offsets(w.n, w.lines[n]))
     w.apart = _apart(w)
+    _folded(ctx, w)
     _check_sections(w)
     w.warnings += w.coupled.doubts
     if not sections:
@@ -880,6 +888,28 @@ def _apart(w: _Work) -> List[PR.PairApart]:
         given.append((routes[0].legs, routes[1].legs))
         out += [x for x in rows if x.end_mm > shared + ROUNDING_MM]
     return out
+
+
+def _folded(ctx: G.Context, w: _Work) -> None:
+    """Into each coupled section, the short changed stretches folded into it (``CoupledSection.lumps``), with
+    their own cuts, which :func:`si_group.couple` has solved: in the section's value they are an error over
+    its whole length."""
+    from coppernicus.engine.si.coupled import section_matrices
+    lumps = [(row, s, x) for row, s in zip(w.sections, w.coupled.geometry.sections) for x in s.lumps]
+    if not lumps:
+        return
+    alone = [dataclasses.replace(s, cut=x.cut, cut_start=x.cut_start, cut_end=x.cut_end, lumps=(),
+                                 far_changes=x.far_changes, lumped_mm=0.0) for _, s, x in lumps]
+    offsets = _line_offsets(w.p, w.lines[w.p.plan.name])
+    for (row, s, x), m in zip(lumps, section_matrices(alone, ctx.settings, cache=ctx.cache,
+                                                      workers=ctx.workers, cancelled=ctx.cancelled)):
+        z = _Z(*_impedances(m), error_reliable=bool(m.error_reliable), reason=m.reason)
+        at = offsets[next(q for q in s.spans if q.member == w.p.plan.name).path]
+        reason = z.reason if z.symmetric else PR.UNSYMMETRIC_REASON
+        row.differing += [PR.PairDiffering(
+            "", at + a, at + b, zdiff_ohm=z.zdiff, zcm_ohm=z.zcm, zdiff_error_ohm=z.zdiff_error,
+            zcm_error_ohm=z.zcm_error, error_reliable=z.error_reliable and z.symmetric, error_reason=reason)
+            for a, b in x.at]
 
 
 def _check_sections(w: _Work) -> None:
@@ -1047,7 +1077,7 @@ def _result(w: _Work, project: Project, super_quick: bool) -> PR.PairResult:
     notes = list(w.coupled.geometry.assumptions) + [a for b in w.built.values() for a in b.assumptions]
     return PR.PairResult(w.pair.name, members[0], members[1], w.sections, dataclasses.asdict(w.pair.limits),
                          [a.doc() for a in w.across], w.corners, super_quick, notes, w.warnings + own,
-                         open_points=list(dict.fromkeys(w.coupled.doubts)), apart=w.apart)
+                         open_points=list(dict.fromkeys([*w.open_points, *w.coupled.doubts])), apart=w.apart)
 
 
 def _not_solved(name: str, e: BaseException) -> Dict[str, Any]:

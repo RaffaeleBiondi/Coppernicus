@@ -163,12 +163,14 @@ class MemberSpan(NamedTuple):
 
 class Lump(NamedTuple):
     """Changed stretches of a section with one cut: their length in all (mm) and their cuts, as the section's
-    own (``cut_start`` / ``cut_end`` None: even); ``far_changes`` as :class:`CoupledSection`'s."""
+    own (``cut_start`` / ``cut_end`` None: even); ``far_changes`` as :class:`CoupledSection`'s; ``at``: where
+    each of them is on the first member's path (start and end, mm)."""
     length_mm: float
     cut: Cut
     cut_start: Optional[Cut] = None
     cut_end: Optional[Cut] = None
     far_changes: bool = False
+    at: Tuple[Tuple[float, float], ...] = ()
 
 
 class Between(NamedTuple):
@@ -980,10 +982,12 @@ def _sections(first: str, walks: Sequence[_Walk], members, runs: Sequence[_Run])
         cuts, lumps = x.cuts, {}
         for q in r.lumps:                                  # one per cut: a row of the same change is one lump
             c = q.main.cuts
-            one = Lump(q.length, c[len(c) // 2], *((c[0], c[2]) if len(c) == 3 else (None, None)), _far(q))
+            one = Lump(q.length, c[len(c) // 2], *((c[0], c[2]) if len(c) == 3 else (None, None)), _far(q),
+                       ((q.a, q.b),))
             key = (tuple(k.key for k in c), one.far_changes)
-            before = lumps[key].length_mm if key in lumps else 0.0
-            lumps[key] = one._replace(length_mm=before + one.length_mm)
+            before = lumps.get(key)
+            lumps[key] = one if before is None else before._replace(
+                length_mm=before.length_mm + one.length_mm, at=before.at + one.at)
         out.append(CoupledSection(
             len(out), tuple(spans), cuts[len(cuts) // 2], min(s.end_mm - s.start_mm for s in spans),
             cut_start=cuts[0] if len(cuts) == 3 else None, cut_end=cuts[2] if len(cuts) == 3 else None,
