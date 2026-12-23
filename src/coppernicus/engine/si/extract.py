@@ -3852,6 +3852,89 @@ def target_fallback_text(target_pct: float) -> str:
             f"(today's pipeline, every section judged against {target_pct:g} %); no edge was assumed")
 
 
+class TargetGrowth(NamedTuple):
+    """What the accuracy target may solve for a leg's sections beyond their cuts at the default window
+    (:func:`target_growth`; an estimate's counts, no solve made).
+
+    Expected: ``profile_cuts`` and ``middle_cuts`` are each section's (8h profile; 4h and quick solves), at
+    the window it starts at, or, where its reference reaches a side wall only of a wider window (that
+    growth is certain), at that one, its pieces cut there; ``grown_cuts``: those of the profile's cuts that
+    a section got by growing. Upper: ``max_profile_count``, ``max_middle_count`` (each a 4h and a quick
+    solve at most) and ``max_probe_count``, with every window grown to the cap and every non-uniform piece
+    split to the depth limit."""
+    profile_cuts: Tuple[Cut, ...]
+    middle_cuts: Tuple[Cut, ...]
+    grown_cuts: Tuple[Cut, ...]
+    max_profile_count: int
+    max_middle_count: int
+    max_probe_count: int
+
+
+def target_growth(cutter: PathCutter, sections: Sequence[Section], window_mm: Optional[float],
+                  settings: ExtractorSettings) -> TargetGrowth:
+    """:class:`TargetGrowth` of ``sections`` (the walk at the default window). The wider windows are walked,
+    as the run would when it grows them; a walk that fails leaves that window out."""
+    def split_counts(pieces: Sequence[_Piece]) -> Tuple[int, int]:
+        cuts = mids = 0
+        for p in pieces:
+            d = 0
+            while (not p.uniform and d < settings.max_subdivision_depth
+                   and 0.5 * (p.end_mm - p.start_mm) / 2 ** d >= settings.min_segment_mm):
+                d += 1
+            cuts += 1 if p.uniform else 2 ** (d + 1) + 1
+            mids += 2 ** d
+        return cuts, mids
+
+    profile: List[Cut] = []
+    middle: List[Cut] = []
+    grown: List[Cut] = []
+    max_profile = max_middle = max_probe = 0
+    for s in sections:
+        default = cutter.layer_window_mm(s.layer_id)
+        w0 = window_mm if window_mm is not None else default
+        piece = _Piece(s.start_mm, s.end_mm, s.uniform, s.cut_start, s.cut, s.cut_end)
+        # as _extract_cells' open_window: these sections grow before the profile, by the quick level's walk
+        walked = not s.no_reference and (
+            w0 < default * (1.0 - 1e-9)
+            or not all(_reaches_side_wall(c) for c in (s.cut_start, s.cut, s.cut_end)))
+        at = {w0: [piece]}
+        w = w0
+        while WINDOW_GROWTH * w <= settings.max_window_factor * w0 * (1 + 1e-12):
+            w *= WINDOW_GROWTH
+            if walked:
+                try:
+                    at[w] = _pieces(cutter, w, s.start_mm, s.end_mm)
+                except Cancelled:
+                    raise
+                except (ValueError, RuntimeError):
+                    break
+        expected = w0
+        if walked:
+            for w in sorted(at)[1:]:
+                pairs = [(cutter.cut(pos, expected, toward), cutter.cut(pos, w, toward))
+                         for p in at[expected] + at[w] for pos, toward in p.samples()]
+                if not any(not _reaches_side_wall(a) and _reaches_side_wall(b) for a, b in pairs):
+                    break
+                expected = w
+        own = [c for p in at[expected] for c in ([p.cut] if p.uniform else [p.cut_start, p.cut, p.cut_end])]
+        profile += own
+        middle += [p.cut for p in at[expected]]
+        if expected != w0:
+            grown += own
+        counts = [split_counts(pieces) for pieces in at.values()]
+        cuts, mids = max(c for c, _ in counts), max(m for _, m in counts)
+        max_middle += mids
+        if walked:                          # profiled once, at its final window; probed at each round
+            max_profile += cuts
+            windows = sorted(at)
+            max_probe += sum(len({x for p in at[a] + at[b] for x in p.samples()})
+                             for a, b in zip(windows, windows[1:]))
+        else:                               # profiled at its window, again at a grown one; two rounds
+            max_profile += 2 * cuts
+            max_probe += 2 * mids
+    return TargetGrowth(tuple(profile), tuple(middle), tuple(grown), max_profile, max_middle, max_probe)
+
+
 def _cell_values(pieces: Sequence[Tuple[float, float, float]]) -> Tuple[float, float]:
     """(Z̄, delay per metre) of pieces (length mm, Z, delay per metre): L and C summed."""
     ls = math.fsum(z * d * n for n, z, d in pieces)
