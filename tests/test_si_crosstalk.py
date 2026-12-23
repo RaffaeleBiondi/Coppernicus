@@ -914,3 +914,16 @@ def test_an_arc_is_within_reach_by_its_nearest_point(radius, degrees, reach_mm):
     c = _cutter(board)
     assert coupled.nets_within_reach(board, c, 0.0, 30.0, window_mm=2 * reach_mm) == ("ARC",)
     assert coupled.nets_within_reach(board, c, 0.0, 30.0, window_mm=2 * 7.99) == ()
+
+
+def test_the_nets_within_reach_are_those_of_the_board_asked():
+    """The tracks' lines are kept per board: another board, or one made after it is gone, has its own."""
+    def asked(net):
+        board = _board([(net, 0.3, 5.0, 25.0)], extra=lambda b: b.track(
+            "FAR", F, WIDTH, (0.0, 30.0), (30.0, 30.0)))
+        c = _cutter(board)
+        return [coupled.nets_within_reach(board, c, 0.0, 30.0, window_mm=6.0) for _ in range(2)]
+    for net in ("A", "B", "A"):
+        assert asked(net) == [(net,)] * 2
+    bare = _board()
+    assert coupled.nets_within_reach(bare, _cutter(bare), 0.0, 30.0) == ()
