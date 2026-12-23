@@ -17,6 +17,10 @@ error_v`` on top (``hidden_v``).
 victim does not see it (``elsewhere_mm`` > 0), quiet or not, counts once more with its whole open-end estimate
 and error, as if that noise were a full swing.
 
+The members' solve may couple them over a part of the length only (``Case.covered``): the rest is
+``outside_sections``'s, twice NEXT + |FEXT| with the errors, times the ends' factor, which then compares the
+simulated peak with the covered part's own estimate (``inside_v``).
+
 Two truths. ``together``: every line switches at once, one direction. ``any``: the chosen lines so, and every
 other line in the direction and at the moment that is worst for the victim (peak on peak), as a verdict says
 it covers. A ratio truth / judgement above 1 is a possible wrong pass.
@@ -139,6 +143,11 @@ class Case:
     quiet: Tuple[str, ...] = ()
     no_channel: Tuple[str, ...] = ()
     gap: str = ""
+    #: The share of the length, from and to, in which the members' solve has them coupled; the rest of it has
+    #: each line alone, and :func:`~coppernicus.engine.si.crosstalk.outside_sections` stands for it.
+    covered: Tuple[float, float] = (0.0, 1.0)
+    #: A microstrip's plane: the copper layer under it, the layers in between empty.
+    plane: int = IN1
 
 
 def board_of(case: Case):
@@ -156,7 +165,7 @@ def board_of(case: Case):
             b.track(net, layer, w, (x, y), (end, y))
             x, before = end, y
     half = max([abs(y) for _, ys in case.lines.values() for y in ys]) + 10.0
-    for plane in ((IN1,) if case.layer == "microstrip" else (IN1, B)):
+    for plane in ((case.plane,) if case.layer == "microstrip" else (IN1, B)):
         b.zone("GND", plane, box(-5.0, -half, length + 5.0, half))
     return b.snapshot()
 
@@ -175,7 +184,7 @@ def matrices_of(case: Case, cutter: PathCutter) -> Tuple[List[str], List[Tuple[n
     for k, part in enumerate(case.parts_mm):
         ys = tuple(line[1][k] for line in case.lines.values())
         if ys not in seen:
-            wide = 2.0 * max(abs(y) for y in ys) + 5.0
+            wide = 2.0 * max(abs(y) for y in ys) + (5.0 if case.plane == IN1 else 25.0)
             cut = cutter.cuts([(sum(case.parts_mm[:k]) + part / 2, wide, None)])[0]
             built = X.cut_cross_section(cut, settings)
             r = solve(built.section, resolved(built.section, settings.mesh).refined(X.COARSE_LEVELS["4h"]))
@@ -199,6 +208,7 @@ class Outcome:
     ends_factor: float
     ranking: K.AggressorRanking
     hidden: Tuple[str, ...] = ()
+    outside_v: float = 0.0
 
     @property
     def hidden_v(self) -> float:
@@ -206,7 +216,7 @@ class Outcome:
 
     @property
     def judged_v(self) -> float:
-        return self.parts.total_v() + self.hidden_v
+        return self.parts.total_v() + self.hidden_v + self.outside_v
 
     @property
     def charged_v(self) -> float:
@@ -238,6 +248,20 @@ def _rows(case: Case, cs, keep) -> List[Row]:
     at = np.ix_(keep, keep)
     return [Row(1e-3 * mm, mu_0 * epsilon_0 * np.linalg.inv(c0[at]), c[at])
             for mm, (c, c0) in zip(case.parts_mm, cs)]
+
+
+def _covered_rows(case: Case, cs, keep) -> List[Row]:
+    """:func:`_rows`, each line alone outside ``case.covered``."""
+    length, out, at = sum(case.parts_mm), [], 0.0
+    held = [x * length for x in case.covered]
+    for r, mm in zip(_rows(case, cs, keep), case.parts_mm):
+        marks = [at, *(x for x in held if at < x < at + mm), at + mm]
+        for a, b in zip(marks, marks[1:]):
+            alone = not held[0] <= 0.5 * (a + b) <= held[1]
+            z2 = np.diag(np.diag(r.l_h_per_m)), np.diag(np.diag(r.c_f_per_m))
+            out.append(Row(1e-3 * (b - a), *(z2 if alone else (r.l_h_per_m, r.c_f_per_m))))
+        at += mm
+    return out
 
 
 MAX_MEMBERS = 8
@@ -289,7 +313,7 @@ def judged(case: Case, cache: X.ExtractionCache, max_aggressors: int = 4) -> Out
     keep = [0, *(names.index(m) for m in members)]
     if picked:
         moving = [k for k, i in enumerate(keep) if i in picked]
-        of_members = exact_responses(_rows(case, cs, keep), near[keep], far[keep], case.rise_s)
+        of_members = exact_responses(_covered_rows(case, cs, keep), near[keep], far[keep], case.rise_s)
         v_near, v_far = (x[:, moving].sum(1) for x in of_members)
     else:
         v_near = v_far = np.zeros(1)
@@ -300,10 +324,19 @@ def judged(case: Case, cache: X.ExtractionCache, max_aggressors: int = 4) -> Out
         {"net": a.net, "state": a.state, "next_v": a.next_v, "fext_v": a.fext_v, "peak_v": a.peak_v,
          "error_v": a.error_v, "next_error_v": a.next_error_v, "fext_error_v": a.fext_error_v}
         for a in r.items], "left_out_total_v": r.left_out_total_v, "unseen_bound_v": r.unseen_bound_v}
-    factor = R.ends_factor(group["aggressors"], [run]) if picked else 1.0
+    length, factor, outside_v = sum(case.parts_mm), 1.0, 0.0
+    if case.covered != (0.0, 1.0):
+        # The simulation holds only the covered part: the ends' factor compares it with that part's estimate.
+        a, b = (x * length for x in case.covered)
+        outside = K.outside_sections(r, {m: [(0, a, b)] if b > a else [] for m in chosen})
+        peak = max(e[k] for e in ends for k in ("peak_above_v", "peak_below_v"))
+        factor = max(1.0, peak / outside.inside_v) if outside.inside_v > 0 else 1.0
+        outside_v = factor * outside.open_end_v
+    elif picked:
+        factor = R.ends_factor(group["aggressors"], [run])
     end = {**ends[1], "peak_above_v": max(ends[1]["peak_above_v"], ends[1]["peak_below_v"])}    # rise or fall
     return Outcome(case, together, worst, R._noise_parts(group, factor, run, end), factor, r,
-                   tuple(hidden))
+                   tuple(hidden), outside_v)
 
 
 # ---- the cases ------------------------------------------------------------------------------------------
@@ -382,13 +415,35 @@ def between() -> List[Case]:
     return out
 
 
+def partly_covered() -> List[Case]:
+    """The members' solve has them coupled over a part of the length only: an aggressor that is beside the
+    victim as pads, vias or at a steep angle for the rest, or everywhere (nothing is coupled)."""
+    out = []
+    for layer, count in (("microstrip", 3), ("microstrip", 6), ("stripline", 6)):
+        for (mm, rise), ends in ((e, x) for e in EDGES for x in ENDS):
+            for a, b in ((0.1, 0.9), (0.0, 0.5), (0.45, 0.55), (0.0, 0.0)):
+                out.append(Case(f"coupled from {a:g} to {b:g}, {layer} {count} lines, {mm:g} mm, "
+                                f"{1e9 * rise:g} ns, {ends}", _bus(count, 0.2, (0.2,)), (mm,), rise, ends,
+                                layer, gap=f"coupled {a:g} to {b:g}", covered=(a, b)))
+    return out
+
+
+def far_planes() -> List[Case]:
+    """A microstrip whose next copper layers are empty: the plane is on In2.Cu or B.Cu."""
+    return [Case(f"plane on {name}, {count} lines, gap {gap:g}, {mm:g} mm, {1e9 * rise:g} ns, {ends}",
+                 _bus(count, gap, (0.2,)), (mm,), rise, ends, gap=f"plane on {name}", plane=plane)
+            for name, plane in (("In2.Cu", IN2), ("B.Cu", B))
+            for count, gap in ((6, 0.2), (12, 0.5), (24, 0.3))
+            for (mm, rise), ends in ((e, x) for e in EDGES[1:5] for x in ENDS)]
+
+
 def table(outcomes: Sequence[Outcome]) -> str:
     lines = ["ratio  (charged)  together  any     judged  = simulated + coupling + left out + unseen + "
-             "hidden  (ends factor)  case"]
+             "hidden + outside the sections  (ends factor)  case"]
     for o in outcomes:
         p = o.parts
         parts = " + ".join(f"{x:.4f}" for x in (p.simulated_v, p.coupling_error_v, p.left_out_v, p.unseen_v,
-                                                o.hidden_v))
+                                                o.hidden_v, o.outside_v))
         lines.append(f"{o.ratio:5.2f}  ({o.charged_ratio:4.2f})  {o.together_v:7.4f}  {o.any_v:7.4f} "
                      f"{o.judged_v:7.4f} = {parts}  ({o.ends_factor:.2f})  {o.case.name}")
     return "\n".join(lines)
@@ -413,7 +468,7 @@ def summary(outcomes: Sequence[Outcome]) -> str:
 def main() -> None:
     with tempfile.TemporaryDirectory() as folder:
         cache = X.ExtractionCache(Path(folder))
-        done = [judged(c, cache) for c in [*gaps(), *between(), *buses()]]
+        done = [judged(c, cache) for c in [*gaps(), *between(), *partly_covered(), *far_planes(), *buses()]]
     print(table(sorted(done, key=lambda o: -o.ratio)))
     print(summary(done))
 

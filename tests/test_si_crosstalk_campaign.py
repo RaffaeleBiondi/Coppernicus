@@ -88,3 +88,23 @@ def test_copper_outside_the_window_and_a_chain_stay_under_the_judgement(cache):
         o = Q.judged(_named(Q.gaps(), *words), cache)
         print(Q.table([o]))
         assert 0 < o.ratio < 1
+
+
+@needs_rust
+@pytest.mark.parametrize("words", [
+    ("coupled from 0.1 to 0.9, microstrip 3 lines, 20 mm, 0.2 ns, 10",),
+    ("coupled from 0.45 to 0.55, stripline 6 lines, 150 mm, 0.2 ns, matched",),     # NEXT saturates
+    ("coupled from 0 to 0, microstrip 3 lines, 100 mm, 0.3 ns, 10",)])
+def test_a_partly_coupled_solve_and_the_rest_s_estimate_hold_the_whole_line(cache, words):
+    o = Q.judged(_named(Q.partly_covered(), *words), cache)
+    print(Q.table([o]))
+    assert o.outside_v > 0 and o.ratio < 1 and 1.0 <= o.ends_factor < 3.0
+    assert o.parts.simulated_v < o.truth_v                      # the solve alone is not enough
+
+
+@needs_rust
+@pytest.mark.parametrize("name", ["In2.Cu", "B.Cu"])
+def test_a_plane_several_gaps_away(cache, name):
+    o = Q.judged(_named(Q.far_planes(), f"plane on {name}, 12 lines", "50 mm, 1 ns, 10"), cache)
+    print(Q.table([o]))
+    assert o.ratio < 1
