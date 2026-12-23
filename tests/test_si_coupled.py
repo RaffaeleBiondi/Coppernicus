@@ -15,6 +15,7 @@ import pytest
 import test_si_xsection_accuracy as xa
 from scipy.constants import c as LIGHT
 from scipy.constants import epsilon_0, mu_0
+from scipy.linalg import expm
 from shapely.geometry import LineString
 from si_refs import closed_forms as cf
 from si_refs import crosstalk as xt
@@ -330,25 +331,25 @@ def _stripline_three():
 
 @needs_rust
 def test_homogeneous_stripline_has_no_forward_coupling(tmp_path):
-    """One dielectric: L C = mu eps I with the 0 V rule, so Kf is 0 for every pair of three unequally spaced
-    members, a non-member track beside them. (Cm/C - Lm/L of one pair is 0 only with two members: a third one
-    leaves a second-order rest, which Kf must not show.)"""
+    """One dielectric: L C = mu eps I with the 0 V rule, for three unequally spaced members with a non-member
+    track beside them. Kf is then 0 for two members. A third one leaves it a rest of second order in the
+    coupling, a -> b -> v: within (2 Kb)^2 of the strongest pair, in units of 1 / (2 v)."""
     g = cp.coupled_geometry(_members(_stripline_three(), ("A", "B", "C")))
     sec = max(g.sections, key=lambda s: s.length_mm)
     m = cp.group_matrices(sec, SUPER_QUICK, cache=_cache(tmp_path))
     assert m.members == ("A", "B", "C")
     lc = m.l_h_per_m @ m.c_f_per_m / (mu_0 * epsilon_0 * syn.AC_ER)
     assert np.abs(lc - np.eye(3)).max() <= 1e-9
-    for v in m.members:
-        for a in m.members:
-            if a != v:
-                k = cp.coupling(m, v, a)
-                assert abs(k.kf_s_per_m) * 2 * k.speed_m_per_s <= 1e-9 and k.kb > 0
+    ks = [cp.coupling(m, v, a) for v in m.members for a in m.members if a != v]
+    strongest = max(k.kb for k in ks)
+    for k in ks:
+        assert k.kb > 0 and abs(k.kf_s_per_m) * 2 * k.speed_m_per_s <= (2 * strongest) ** 2
     two = cp.coupled_geometry({n: v for n, v in _members(_stripline_three(), ("A", "B", "C")).items()
                                if n != "C"})
     m = cp.group_matrices(max(two.sections, key=lambda s: s.length_mm), SUPER_QUICK, cache=_cache(tmp_path))
-    ell, c = m.l_h_per_m, m.c_f_per_m
-    assert abs(-c[0, 1] / c[0, 0] - ell[0, 1] / ell[1, 1]) <= 1e-9
+    for v, a in (("A", "B"), ("B", "A")):
+        k = cp.coupling(m, v, a)
+        assert abs(k.kf_s_per_m) * 2 * k.speed_m_per_s <= 1e-9
 
 
 @needs_rust
@@ -390,6 +391,70 @@ def test_coupling_and_impedances_follow_the_oracles(tmp_path):
     assert z.symmetric
     with pytest.raises(ValueError, match="member"):
         cp.coupling(m, "A", "Z")
+
+
+def _exact_ends(ell, c, length_m, f_hz, share=1e-3):
+    """The victim's (line 0) near and far end voltage per volt at the aggressor's (line 1) near end, over
+    ``share``: the exact solution of the two lines, each matched to its own impedance, from the chain matrix
+    of dV/dx = -L dI/dt, dI/dx = -C dV/dt. The mutual terms are scaled down by ``share``: what is left is the
+    first order in the coupling. Also s = j 2 pi f."""
+    ell, c = np.array(ell), np.array(c)
+    for a in (ell, c):
+        a[0, 1] *= share
+        a[1, 0] *= share
+    s, zero = 2j * math.pi * f_hz, np.zeros((2, 2))
+    chain = expm(-s * length_m * np.block([[zero, ell], [c, zero]]))
+    z = np.diag(np.sqrt(np.diag(ell) / np.diag(c)))
+    to_v = chain[:2, :2] - z @ chain[2:, :2]                    # V(l) = Z I(l), V(0) = E - Z I(0)
+    to_i = chain[:2, 2:] - z @ chain[2:, 2:]
+    e = np.array([0.0, 2.0])
+    i0 = np.linalg.solve(to_i - to_v @ z, -to_v @ e)
+    v0 = e - z @ i0
+    far = chain[:2, :2] @ v0 + chain[:2, 2:] @ i0
+    return v0[0] / v0[1] / share, far[0] / v0[1] / share, s
+
+
+def _follows_the_exact_lines(k, ell, c):
+    """``k`` against :func:`_exact_ends`: Kf from a line short against the wavelength; Kb and its round trip
+    1/v_v + 1/v_a from a short line and from long ones (V_near = Kb (1 - exp(-s T)))."""
+    trip = 1 / k.speed_m_per_s + 1 / k.other_speed_m_per_s
+    _, far, s = _exact_ends(ell, c, 0.02, 2e6)
+    assert (far / (s * 0.02)).real == pytest.approx(k.kf_s_per_m, rel=1e-3)
+    for f_hz in (2e6, 1e9, 3.7e9, 11e9):
+        near, _, s = _exact_ends(ell, c, 0.02, f_hz)
+        back = 1 - np.exp(-s * 0.02 * trip)
+        assert abs(near / back - k.kb) <= 1e-3 * k.kb
+
+
+def test_the_coefficients_of_unequal_lines_divide_by_the_right_line():
+    """Unequal impedances, equal speeds: Lm over the aggressor's L, Cm over the victim's C, as the exact lines
+    say; the other division is far off."""
+    ell = np.array([[300e-9, 30e-9], [30e-9, 450e-9]])
+    c = np.array([[150e-12, -9e-12], [-9e-12, 100e-12]])
+    none = np.zeros((2, 2))
+    k = cp.coupling(cp.GroupMatrices(("V", "A"), ell, c, none, none, True, "full"), "V", "A")
+    _follows_the_exact_lines(k, ell, c)
+    assert k.kb == pytest.approx((30 / 450 + 9 / 150) / 4, rel=1e-12)
+    assert k.kf_s_per_m == pytest.approx((9 / 150 - 30 / 450) / (2 * k.speed_m_per_s), rel=1e-12)
+    assert abs((30 / 300 + 9 / 100) / 4 / k.kb - 1) > 0.3
+    assert k.kb_error == 0 and k.kf_error_s_per_m == 0
+
+
+@needs_rust
+@pytest.mark.parametrize("widths", [(0.35, 0.2), (0.35, 0.12), (0.12, 0.35)])
+def test_coefficients_of_unequal_widths_follow_the_exact_lines(widths, tmp_path):
+    """Microstrips of unequal width have unequal speeds: each term goes with its own line's. The victim's
+    speed for both would be off by more than 4 % in Kf."""
+    board = syn.lines_board("si_unequal3", {
+        "V": [(F, ((0.0, 0.0), (30.0, 0.0)))], "A": [(F, ((0.0, 0.7), (30.0, 0.7)))]},
+        width=dict(zip("VA", widths)))
+    g = cp.coupled_geometry(_members(board, ("V", "A")))
+    m = cp.group_matrices(max(g.sections, key=lambda s: s.length_mm), SUPER_QUICK, cache=_cache(tmp_path))
+    ell, c = m.l_h_per_m, m.c_f_per_m
+    k = cp.coupling(m, "V", "A")
+    _follows_the_exact_lines(k, ell, c)
+    one_speed = (-c[0, 1] / c[0, 0] - ell[0, 1] / ell[1, 1]) / (2 * k.speed_m_per_s)
+    assert abs(one_speed / k.kf_s_per_m - 1) > 0.04
 
 
 @needs_rust

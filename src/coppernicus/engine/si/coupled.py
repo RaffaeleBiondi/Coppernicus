@@ -194,13 +194,14 @@ class GroupMatrices:
 
 
 class Coupling(NamedTuple):
-    """Weak-coupling coefficients of ``other`` onto the victim: Kb = (Lm/L + Cm/C)/4 (no unit) and
-    Kf = (Cm/C - Lm/L)/(2 v) (s/m, signed), the victim line's speed, and their absolute errors."""
+    """Weak-coupling coefficients of ``other`` onto the victim (:func:`coupling` has the formulas): Kb (no
+    unit), Kf (s/m, signed), their absolute errors, and the speeds of the victim's line and of the other's."""
     kb: float
     kf_s_per_m: float
     kb_error: float
     kf_error_s_per_m: float
     speed_m_per_s: float
+    other_speed_m_per_s: float = math.nan
 
 
 class PairZ(NamedTuple):
@@ -1051,13 +1052,19 @@ def group_matrices(section: CoupledSection, settings: ExtractorSettings, *,
 
 
 def coupling(m: GroupMatrices, victim: str, other: str) -> Coupling:
-    """The weak-coupling coefficients of ``other`` (switching) onto ``victim``: Kb = (Lm/L + Cm/C)/4 with L
-    the other's and C the victim's own term (as ``si extract``'s Kb: the near-end voltage over the launched
-    one, each line in its own impedance), and Kf = -(L C)[victim, other] v / 2, v the victim's speed: the
-    forward wave of coupled lines moves as dV/dx = -sqrt(L C) dV/dt. For a symmetric pair that is (Cm/C -
-    Lm/L)/(2 v), the form of ``tests/si_refs/crosstalk.py``; with more or unequal members it stays 0 in one
-    dielectric, where that form leaves a second-order rest. The errors are the terms' errors carried through,
-    all of one sign."""
+    """The weak-coupling coefficients of ``other`` (the aggressor a) onto ``victim`` (v), each line matched::
+
+        Kf = (Cm Z_v - Lm / Z_a) / 2 = (Cm / (C_v v_v) - Lm / (L_a v_a)) / 2
+        Kb = (Cm Z_v + Lm / Z_a) / (2 (1/v_v + 1/v_a))
+
+    The aggressor's wave V_a carries the current V_a / Z_a. Per unit length it puts on the victim the series
+    voltage -Lm / Z_a dV_a/dt and the shunt current Cm dV_a/dt, which on Z_v is Cm Z_v dV_a/dt. Half their sum
+    goes forward, with the aggressor: V_far = Kf length dV_a/dt. Half their difference goes back, and meets
+    later parts of the edge at the rate 1/v_v + 1/v_a: V_near(t) = Kb (V_a(t) - V_a(t - T)), T = length
+    (1/v_v + 1/v_a). Equal lines give the forms of ``tests/si_refs/crosstalk.py``. In one dielectric Kf is 0
+    for two members. With more, a line between the two adds a part of second order in the coupling, which is
+    there on a line short against the edge and fades on a longer one: Kf is then too large. The errors are the
+    terms' errors carried through, all of one sign; what the weak-coupling form leaves out is not in them."""
     for name in (victim, other):
         if name not in m.members:
             raise ValueError(f"{name!r} is not a member of this section ({', '.join(m.members)})")
@@ -1065,15 +1072,16 @@ def coupling(m: GroupMatrices, victim: str, other: str) -> Coupling:
         raise ValueError("a line does not couple to itself: name two members")
     i, j = m.members.index(victim), m.members.index(other)
     ell, c, dl, dc = m.l_h_per_m, m.c_f_per_m, m.l_error_h_per_m, m.c_error_f_per_m
-    speed = 1.0 / math.sqrt(ell[i, i] * c[i, i])
-    kl, kc = ell[i, j] / ell[j, j], -c[i, j] / c[i, i]
-    kb_error = 0.25 * ((dl[i, j] + abs(kl) * dl[j, j]) / ell[j, j]
-                       + (dc[i, j] + abs(kc) * dc[i, i]) / c[i, i])
-    kf = -0.5 * speed * float(ell[i] @ c[:, j])
-    speed_error = 0.5 * (dl[i, i] / ell[i, i] + dc[i, i] / c[i, i])
-    kf_error = (0.5 * speed * float(dl[i] @ np.abs(c[:, j]) + np.abs(ell[i]) @ dc[:, j])
-                + abs(kf) * speed_error)
-    return Coupling(float(0.25 * (kl + kc)), kf, float(kb_error), float(kf_error), speed)
+    # Of the victim and of the aggressor: impedance, 1 / speed (s/m), and the relative error of either.
+    (z_v, slow_v, rel_v), (z_a, slow_a, rel_a) = (
+        (math.sqrt(ell[n, n] / c[n, n]), math.sqrt(ell[n, n] * c[n, n]),
+         0.5 * (dl[n, n] / ell[n, n] + dc[n, n] / c[n, n])) for n in (i, j))
+    by_c, by_l, trip = -c[i, j] * z_v, ell[i, j] / z_a, slow_v + slow_a
+    error = dc[i, j] * z_v + abs(by_c) * rel_v + dl[i, j] / z_a + abs(by_l) * rel_a
+    kb = 0.5 * (by_c + by_l) / trip
+    kb_error = 0.5 * error / trip + abs(kb) * (slow_v * rel_v + slow_a * rel_a) / trip
+    return Coupling(float(kb), float(0.5 * (by_c - by_l)), float(kb_error), float(0.5 * error), 1.0 / slow_v,
+                    1.0 / slow_a)
 
 
 def pair_impedances(m: GroupMatrices) -> PairZ:
