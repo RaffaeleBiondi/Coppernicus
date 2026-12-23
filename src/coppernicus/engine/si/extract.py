@@ -156,7 +156,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import shapely
@@ -453,6 +453,12 @@ NO_RELIABLE_REP = "no reliable estimate (its representative's quick solve)"
 NEAR_ARC_CENTRE = ("tight arc: its cut stops at the arc's centre, close to the line; the solve takes that "
                    f"edge as grounded copper, it holds more than {BOX_SHARE_LIMIT:.0%} of the line's charge, "
                    "so Z0 comes out too low and its error is not reliable")
+#: Why a section in a tight arc is not judged when its cut's edge at the arc's centre hides the plane the line
+#: faces on the board: the cut alone has no reference, so another cut's constants are used
+#: (:func:`_as_straight`).
+AS_STRAIGHT = ("tight arc: its cut stops at the arc's centre and shows too little of the plane under or over "
+               "the line; Z0 and delay are those of a straight track over the same plane, and how far the "
+               "bend moves them is not known")
 #: The rule in words (the assumptions).
 TARGET_TEXT = ("accuracy target: the line is cut into cells of at most a tenth of the edge's 0-100 % ramp "
                "t_r of delay (a single piece may be longer), each closed earlier when its averaging bound "
@@ -1940,6 +1946,7 @@ class _Piece:
     pruned: bool = False                        # stands for cuts that differ only beyond d_rel
     members: int = 1                            # pieces merged into it (section merging)
     merge_spread_pct: Optional[float] = None    # its members' cuts against its cut at 2h (merged)
+    as_straight: bool = False                   # a tight arc with the cuts of a straight track (_straighten)
 
     def samples(self) -> List[Tuple[float, Optional[float]]]:
         """(position, toward) of the cuts that describe it."""
@@ -1947,6 +1954,59 @@ class _Piece:
         if self.uniform:
             return [(mid, None)]
         return [(self.start_mm, self.end_mm), (mid, None), (self.end_mm, self.start_mm)]
+
+
+def _as_straight(cut: Cut) -> Cut:
+    """The cut of a straight track over the copper ``cut`` shows on its wider side: that side and its mirror
+    image, as far on each side of the line."""
+    if cut.window_mm[1] > -cut.window_mm[0]:
+        cut = cut.mirror()                      # the wider side at u < 0
+    lo, copper = cut.window_mm[0], []
+    for c in cut.copper:
+        if c.u1_mm >= 0.0 > c.u0_mm:
+            copper.append(replace(c, u1_mm=-c.u0_mm))
+        elif c.u0_mm < 0.0:
+            copper += [c, c.mirrored()]
+    return Cut(cut.signal, tuple(copper), cut.dielectrics, (lo, -lo), cut.masks)
+
+
+def _straighten(pieces: Sequence[_Piece], batch: "_Batch", cutter: PathCutter) -> None:
+    """Give the pieces of ``pieces`` in a tight arc with an extracted cut that has no reference, though the
+    line faces a plane of a confirmed reference net on the board all along them (``LineHeight.arc_mm``: only
+    the cut's edge at the arc's centre hides it), the cuts of a straight track (:func:`_as_straight`),
+    extracted here, in place. They are not judged (:data:`AS_STRAIGHT`). Any other piece without a reference
+    stays as it is, and so is refused."""
+    sides = ("cut_start", "cut", "cut_end")
+
+    def bare(c: Cut) -> bool:
+        e = batch.get(c)
+        return e is not None and e.no_reference
+    those = []
+    for p in pieces:
+        narrow = [(p, x, getattr(p, x)) for x in sides if _one_sided(getattr(p, x).window_mm)]
+        if narrow and (p.as_straight or any(bare(c) for *_, c in narrow)):
+            those.append((p, narrow))
+    if not those:
+        return
+    heights = line_heights(cutter, (cutter.net,))
+
+    def faced(p: _Piece) -> bool:
+        over = [h for h in heights if min(h.end_mm, p.end_mm) - max(h.start_mm, p.start_mm) > EVENT_TOL_MM]
+        return bool(over) and all(h.arc_mm is not None for h in over)
+    swaps = [(*x, _as_straight(x[2])) for p, narrow in those if faced(p) for x in narrow]
+    batch.run([c for *_, c in swaps], "cut extractions, tight arcs taken as straight")
+    for p, side, old, new in swaps:
+        setattr(p, side, new)
+        p.as_straight = True
+        batch.replaced.add(old.key)
+
+
+def _not_judged(e: Optional[CutExtraction]) -> Optional[CutExtraction]:
+    """``e`` of a piece with a straight track's cuts: its value stays, its error is no bound."""
+    if e is None:
+        return None
+    return replace(e, estimate_reliable=False, within_target=False,
+                   matrix_estimate_reliable=None if e.matrix_estimate_reliable is None else False)
 
 
 def _pieces(cutter: PathCutter, window: Optional[float], a: float, b: float) -> List[_Piece]:
@@ -3438,6 +3498,14 @@ class _Batch:
         self.failed: Dict[str, str] = {}
         self.solves = 0
         self.hits = 0                   # cuts read from the cache (A9 probes are not counted here)
+        self.replaced: set = set()      # keys of cuts a piece no longer uses (_straighten)
+
+    def used(self, pieces: Iterable["_Piece"]) -> Dict[str, CutExtraction]:
+        """The extractions by key, without those of replaced cuts that none of ``pieces`` still has."""
+        if not self.replaced:
+            return self.done
+        kept = {c.key for p in pieces for c in (p.cut_start, p.cut, p.cut_end)}
+        return {k: e for k, e in self.done.items() if k not in self.replaced or k in kept}
 
     def get(self, cut: Cut) -> Optional[CutExtraction]:
         return self.done.get(cut.key)
@@ -3784,6 +3852,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     else:                    # electrically short pieces: the middle cuts first; the ends of the others
         short_limit = 0.5 * waveform_error_pct_of_swing / 100.0
         batch.run([p.cut for pieces in final for p in pieces], "cut extractions, middle cuts")
+        _straighten([p for pieces in final for p in pieces], batch, cutter)
         for pieces in final:
             for p in pieces:
                 if not p.uniform:
@@ -3805,6 +3874,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                     section=sections[0]))
         batch.run([c for pieces in final for p in pieces if not (p.uniform or p.electrically_short)
                    for c in (p.cut_start, p.cut_end)], "cut extractions, end cuts")
+    _straighten([p for pieces in final for p in pieces], batch, cutter)
     limited: Dict[int, List[_Piece]] = {}
     rounds = 0
     depth = subdivision_depth(settings)
@@ -3855,6 +3925,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
             break
         rounds += 1
         batch.run(new_cuts, f"cut extractions, subdivision round {rounds}")
+        _straighten([p for pieces in final for p in pieces], batch, cutter)
     if _SECTMERGE:                  # every cut of every final piece, the halves included (Step F review I3)
         counts["pieces_held_far"], counts["sections_held_far"] = _hold_counts(final)
     for sec_index, pieces in sorted(limited.items()):
@@ -3895,7 +3966,10 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
             block = list(blocking)
             n = len(segments)
             where = f"segment {n} ({p.start_mm:.6g}..{p.end_mm:.6g} mm)"
-            for c in (p.cut, p.cut_start, p.cut_end):
+            if p.as_straight:
+                e = _not_judged(e)
+                block.append(AS_STRAIGHT)
+            for c in () if p.as_straight else (p.cut, p.cut_start, p.cut_end):
                 got = batch.get(c)
                 if got is not None and got.near_wall and not got.no_reference:
                     block.append(NEAR_ARC_CENTRE)
@@ -3959,7 +4033,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     counts["solves"] = batch.solves
     counts["cut_hits"] = batch.hits
     counts["distinct_cuts"] = len(batch.done) + len(batch.failed)
-    extracted = batch.done
+    extracted = batch.used(p for pieces in final for p in pieces)
     warnings = list(dict.fromkeys(list(base.warnings) + [w for e in extracted.values() for w in e.warnings]
                                   + notes))
     assumptions = list(dict.fromkeys(list(base.assumptions) + list(ASSUMPTIONS)
@@ -4021,8 +4095,10 @@ def _halves(p: _Piece, cutter: PathCutter, window: float, unknown: bool = False)
     m = p.start_mm + half
     q1 = cutter.cut(p.start_mm + 0.5 * half, window)
     q3 = cutter.cut(m + 0.5 * half, window)
-    return (_Piece(p.start_mm, m, False, p.cut_start, q1, p.cut, p.depth + 1, unknown_split=unknown),
-            _Piece(m, p.end_mm, False, p.cut, q3, p.cut_end, p.depth + 1, unknown_split=unknown))
+    return (_Piece(p.start_mm, m, False, p.cut_start, q1, p.cut, p.depth + 1, unknown_split=unknown,
+                   as_straight=p.as_straight),
+            _Piece(m, p.end_mm, False, p.cut, q3, p.cut_end, p.depth + 1, unknown_split=unknown,
+                   as_straight=p.as_straight))
 
 
 def _spans(pieces: Sequence[_Piece]) -> str:
@@ -4703,6 +4779,15 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
         split_bad()
     counts["cells_by_situation"] = len(by_sit)
 
+    # tight arcs whose cuts hide the plane: a straight track's cuts, profiled and solved like the rest
+    _straighten([p for _, p in flat], batch, cutter)
+    straight = [i for i, (_, p) in enumerate(flat) if p.as_straight]
+    if straight:
+        profile([flat[i][1] for i in straight], "accuracy target, 8h profile, tight arcs taken as straight")
+        batch.run([flat[i][1].cut for i in straight], "accuracy target, tight arcs taken as straight")
+        for i in straight:
+            values[i] = _profile_value(flat[i][1], coarse)
+
     # every cell's waveform term on the profile (a blocked cell's too: the bound covers them all): its
     # averaging term ε·τ/t_r, plus each piece's own (variation / 2)·τ_i/t_r, the same bound inside a piece
     # taken as one value (its variation measured on the 8h profile; a piece whose variation is unknown is not
@@ -4743,7 +4828,8 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
         where = f"segment {n} ({start:.6g}..{end:.6g} mm)"
         sit = by_sit.get(c)
         rep_ix = [] if sit is not None else reps[c]
-        exts = {i: batch.get(flat[i][1].cut) for i in rep_ix}
+        exts = {i: (_not_judged if flat[i][1].as_straight else lambda e: e)(batch.get(flat[i][1].cut))
+                for i in rep_ix}
         for i, e in exts.items():
             if e is None:
                 msg = batch.failed.get(flat[i][1].cut.key, "not extracted")
@@ -4754,7 +4840,9 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
                 issues.append(ExtractIssue(NO_REFERENCE, f"{where}: the line has no reference in its cut: "
                                            "no Z", segment=n, section=s.index))
             else:
-                if e.near_wall:
+                if flat[i][1].as_straight:
+                    block.append(AS_STRAIGHT)
+                elif e.near_wall:
                     block.append(NEAR_ARC_CENTRE)
                 elif not e.estimate_reliable:        # owner ruling 2026-12-17: whatever its length
                     block.append(NO_RELIABLE_REP)
@@ -4908,7 +4996,7 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
     counts["window_capped_sections"] = sum(1 for st in section_st.values() if st["capped"])
     counts["sections_not_probed"] = sum(1 for st in section_st.values()
                                         if not st["probed"] and not st["capped"])
-    extracted = batch.done
+    extracted = batch.used(p for _, p in flat)
     warnings = list(dict.fromkeys(list(base.warnings) + [w for e in extracted.values() for w in e.warnings]
                                   + notes))
     assumptions = list(dict.fromkeys(list(base.assumptions) + list(ASSUMPTIONS)

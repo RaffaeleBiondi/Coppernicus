@@ -977,6 +977,12 @@ judged, whatever its length; at 1 mm of radius they hold 14 %, and nothing chang
 such a piece apart, so the rest of the line is judged. In a crosstalk group, the noise from a net inside the
 bend, past the arc's centre, is not counted along the arc.
 
+Where the plane is so deep that these edges hold more than half of the charge, the arc's own cut has no
+reference. When the board has a whole plane of a confirmed reference net there (the line's width and one height
+past it on each side), the arc takes the Z0 and delay of a straight track over the same plane, so the line can
+be solved; the section says so and is never judged. Without such a plane, or at its edge, the line is refused
+with "no reference" as on any other section.
+
 A plane is open around every via that goes through it. Where the line passes over such a hole, for a few
 tenths of a millimetre, the copper of a net that is not in `reference_nets` can be the first one below it. That
 does not stop the run, and the net is not taken as a reference: one warning per channel gives the nets, the

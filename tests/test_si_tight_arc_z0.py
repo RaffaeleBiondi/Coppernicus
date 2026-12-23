@@ -16,6 +16,7 @@ from coppernicus.engine.si import extract as X
 from coppernicus.engine.si.coupling_error import BOX_SHARE_LIMIT
 from coppernicus.project import Project
 from coppernicus.service import si as S
+from coppernicus.service import si_crosstalk as XT
 
 PLANE = (-10.0, -10.0, 30.0, 30.0)
 WIDTH = 0.13
@@ -123,3 +124,108 @@ def test_an_entry_stored_without_the_walls_share_is_solved_again_only_for_a_one_
     assert [(s["z_ohm"], s["verdict"]) for s in sections] == [(s["z_ohm"], s["verdict"]) for s in full]
     (arc,), rest = split(sections, 0.3)
     assert not arc["from_cache"] and all(s["from_cache"] for s in rest)
+
+
+# ---- a plane so deep that the arc's own cut has no reference --------------------------------------------
+
+DEEP = [(SY.B, 0.3, 0.3), (SY.B, 0.4, 0.3), (SY.IN2, 0.3, 0.2)]                # plane's layer, radius, width
+WHOLE = (-25.0, -25.0, 60.0, 60.0)
+
+
+def deep_line(folder, layer, r, width, plane=WHOLE, limits=None, solve=False, points=None, **level):
+    """The line of ``corner(r)`` over ``plane`` on ``layer`` alone, extracted or solved."""
+    SY.save_snapshot(SY.lines_board("deep", {"VIC": [(SY.F, points or corner(r))]}, planes=(),
+                                    width={"VIC": width}, extra=lambda b: SY._si_plane(b, layer, plane)),
+                     folder / "board.kipi.json")
+    cfg = dict(confirmed(channel(1, "VIC")), **({"limits": limits} if limits else {}))
+    path = folder / "p.coppernicus.yml"
+    Project.from_dict({"board": "board.kipi.json", "si": {"channels": [cfg]}}, path).save(path)
+    run = S.solve_si if solve else S.si_extract
+    return run(path, workers=1, out_dir=folder / "out", **(level or {"quick": True}))["channels"][0]
+
+
+def segments(d):
+    return [s for leg in d["legs"] for s in leg["segments"]]
+
+
+@pytest.mark.parametrize("limits", [{"z0_min_ohm": 20.0}, {"z0_max_ohm": 300.0}])
+@pytest.mark.parametrize("layer, r, width, level", [
+    *((*x, "quick") for x in DEEP), (*DEEP[0], "target"), (*DEEP[0], "full")])
+def test_an_arc_that_hides_a_deep_plane_is_taken_as_straight(tmp_path, layer, r, width, level, limits):
+    d = deep_line(tmp_path, layer, r, width, limits=limits, **LEVELS[level])
+    (arc,), rest = split(segments(d), r)
+    assert arc["verdict"] == "not_judged" and not arc["estimate_reliable"] and not arc["no_reference"]
+    assert X.AS_STRAIGHT in arc["verdict_reason"] and X.NEAR_ARC_CENTRE not in arc["verdict_reason"]
+    assert arc["z_ohm"] == pytest.approx(rest[0]["z_ohm"], rel=0.02)
+    assert rest and {s["verdict"] for s in rest} == {"pass"} and d["verdict"] == "not_judged"
+    assert not any("no reference for" in w for w in d["warnings"])
+
+
+def test_such_a_line_is_solved(tmp_path):
+    d = deep_line(tmp_path, *DEEP[0], solve=True, quick=True)
+    assert X.AS_STRAIGHT in json.dumps(d, default=str, ensure_ascii=False)
+
+
+#: No plane but far away; one that ends past the arc's centre, less than one height from the line; one that
+#: ends before the arc.
+BARE = {"none": (40.0, 40.0, 60.0, 60.0), "edge": (-25.0, -25.0, 60.0, 0.5),
+        "before": (-25.0, -25.0, 9.0, 60.0)}
+
+
+@pytest.mark.parametrize("plane", BARE)
+@pytest.mark.parametrize("level", ["quick", "target"])
+def test_an_arc_without_a_whole_plane_is_still_refused(tmp_path, monkeypatch, plane, level):
+    """With the same text as without the rule."""
+    said = []
+    for k in range(2):
+        folder = tmp_path / str(k)
+        folder.mkdir()
+        with pytest.raises(S.ServiceError) as e:
+            deep_line(folder, *DEEP[0], plane=BARE[plane], solve=True,
+                      **({"quick": True} if level == "quick" else {"target_pct": 5.0}))
+        said.append(str(e.value).replace(str(folder), ""))
+        monkeypatch.setattr(X, "_straighten", lambda *a: None)
+    assert said[0] == said[1] and "no reference" in said[0]
+
+
+def test_in_a_group_such_an_arc_holds_a_pass_back(tmp_path):
+    """The victim inside the bend, 0.7 mm from the aggressor, its noise far below the limit."""
+    layer, r, width = DEEP[0]
+    outer = ((0.0, -0.7), (10.0, -0.7), ((10.0, -0.7), (10.0 + math.sin(math.pi / 4), 0.3 - math.cos(
+        math.pi / 4)), (11.0, r)), (11.0, r + 10.0))
+    lines = {"VIC": [(SY.F, corner(r))], "AGG": [(SY.F, outer)]}
+    SY.save_snapshot(SY.lines_board("deep", lines, planes=(), width=dict.fromkeys(lines, width),
+                                    extra=lambda b: SY._si_plane(b, layer, WHOLE)),
+                     tmp_path / "board.kipi.json")
+    cfgs = [confirmed({k: v for k, v in channel(i, n).items() if k != "stimulus"})
+            for i, n in enumerate(lines, 1)]
+    for c in cfgs:
+        for x in c["receivers"]:
+            x["thresholds"] = {"vinl_v": 0.9, "vinh_v": 0.95}
+    group = {"name": "G", "victim": "VIC", "aggressors": [{"channel": "AGG", "direction": "rise"}]}
+    path = tmp_path / "p.coppernicus.yml"
+    Project.from_dict({"board": "board.kipi.json", "si": {"channels": cfgs, "crosstalk": [group]}},
+                      path).save(path)
+    g = XT.solve_crosstalk(path, quick=True, workers=1, out_dir=tmp_path / "out")["groups"][0]
+    assert g["verdict"] == "not_judged"
+    assert any("0.4712 mm" in x and "no reference but the walls of the box" in x for x in g["doubts"])
+
+
+def test_a_line_without_such_an_arc_never_gets_there(tmp_path, monkeypatch):
+    monkeypatch.setattr(X, "_as_straight", None)
+    for k, points in enumerate((corner(1.0), corner(0.15), ((0.0, 0.0), (22.0, 0.0)))):
+        folder = tmp_path / str(k)
+        folder.mkdir()
+        assert extract(folder, points, {"z0_min_ohm": 20.0})[1]
+
+
+def test_the_straight_tracks_cut():
+    ref, sig = X.CutCopper("reference", "GND", "B.Cu", -6.0, 0.3, -1.0, -0.9), \
+        X.CutCopper("signal", "VIC", "F.Cu", -0.1, 0.1, 0.0, 0.035)
+    left = X.CutCopper("neighbour", "N", "F.Cu", -1.0, -0.8, 0.0, 0.035)
+    gone = X.CutCopper("neighbour", "M", "F.Cu", 0.2, 0.3, 0.0, 0.035)
+    cut = X.Cut(sig, (ref, left, gone), (), (-6.0, 0.3))
+    got = X._as_straight(cut)
+    assert got.window_mm == (-6.0, 6.0) and got.key == X._as_straight(cut.mirror()).key
+    assert sorted((c.net, c.u0_mm, c.u1_mm) for c in got.copper) == [
+        ("GND", -6.0, 6.0), ("N", -1.0, -0.8), ("N", 0.8, 1.0)]
