@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import random
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -16,7 +17,7 @@ import test_si_xsection_accuracy as xa
 from scipy.constants import c as LIGHT
 from scipy.constants import epsilon_0, mu_0
 from scipy.linalg import expm
-from shapely.geometry import LineString
+from shapely.geometry import LineString, box
 from si_refs import closed_forms as cf
 from si_refs import crosstalk as xt
 
@@ -24,8 +25,16 @@ from coppernicus.engine import meshing
 from coppernicus.engine import synthetic as syn
 from coppernicus.engine.si import coupled as cp
 from coppernicus.engine.si import extract as X
-from coppernicus.engine.si.sections import Cut, CutCopper, PathCutter, SectionsError, cut_point_mm
+from coppernicus.engine.si.sections import (
+    Cut,
+    CutCopper,
+    CutMask,
+    PathCutter,
+    SectionsError,
+    cut_point_mm,
+)
 from coppernicus.engine.si.topology import net_graph
+from coppernicus.engine.si.xsection import resolved, solve
 from coppernicus.engine.synthetic import IN1, IN2, B, F
 
 needs_rust = pytest.mark.skipif("rust" not in meshing.available(),
@@ -280,6 +289,83 @@ def test_two_members_on_one_net_and_a_single_member_are_refused():
         cp.coupled_geometry({"X": [leg]})
 
 
+def test_a_steep_jog_is_not_counted_as_coupled():
+    """B leaves A at 76 degrees and is back after 0.2 mm: no cut has both there, so no section claims it."""
+    board = syn.lines_board("si_jog", {
+        "A": [(F, ((0.0, 0.0), (60.0, 0.0)))],
+        "B": [(F, ((0.0, 0.7), (30.0, 0.7), (30.1, 1.1), (30.2, 0.7), (60.0, 0.7)))]},
+        width={"A": 0.1, "B": 0.1})
+    members = _members(board, ("A", "B"))
+    g = cp.coupled_geometry(members)
+    assert math.fsum(s.length_mm for s in g.sections) == pytest.approx(59.4 - 0.2, abs=1e-3)
+    assert g.remainder_mm("A", 0) == pytest.approx(0.6 + 0.2, abs=1e-3)
+    _conserved(g, members)
+
+
+def _in_between(between, extra=None):
+    """Two F.Cu lines 1 mm apart over 60 mm, a third net between them from x = ``between[0]`` to [1]."""
+    def other(b):
+        if between:
+            b.track("MID", F, 0.2, (between[0], 0.5), (between[1], 0.5))
+        if extra:
+            extra(b)
+    return syn.lines_board("si_between", {"A": [(F, ((0.0, 0.0), (60.0, 0.0)))],
+                                          "B": [(F, ((0.0, 1.0), (60.0, 1.0)))]}, extra=other)
+
+
+def test_a_net_between_two_members_is_named_with_its_length():
+    g = cp.coupled_geometry(_members(_in_between((-1.0, 61.0)), ("A", "B")))
+    found = [x for s in g.sections for x in s.between]
+    assert {(x.net, x.members) for x in found} == {("MID", ("A", "B"))}
+    assert math.fsum(x.length_mm for x in found) == pytest.approx(59.4, abs=0.01)
+    assert any("MID" in i and "A and B" in i and "59.4" in i for i in g.issues)
+
+
+@pytest.mark.parametrize("order", [("A", "B"), ("B", "A")])
+def test_a_net_between_for_part_of_the_length_gives_that_part(order):
+    g = cp.coupled_geometry(_members(_in_between((20.0, 32.0)), ("A", "B"), order))
+    found = [x for s in g.sections for x in s.between]
+    assert {(x.net, x.members) for x in found} == {("MID", order)}
+    assert math.fsum(x.length_mm for x in found) == pytest.approx(12.2, abs=0.01)     # with its round ends
+    hidden = [s for s in g.sections if sum(x.length_mm for x in s.between) > 0.5 * s.length_mm]
+    assert math.fsum(s.length_mm for s in hidden) == pytest.approx(12.0, abs=0.2) and len(g.sections) > 1
+
+
+def test_what_does_not_lie_between_is_not_named():
+    def beside(b):
+        b.track("OUT", F, 0.2, (-1.0, 1.6), (61.0, 1.6))                    # outside the two
+        b.track("GND", F, 0.2, (-1.0, 0.5), (61.0, 0.5))                    # between, but the reference
+        b.track("LOW", B, 0.2, (-1.0, 0.5), (61.0, 0.5))                    # under the plane
+    g = cp.coupled_geometry(_members(_in_between(None, beside), ("A", "B")))
+    assert g.sections and not any(s.between for s in g.sections)
+    assert not any("lies between" in i for i in g.issues)
+
+
+def test_a_net_on_a_layer_between_two_members_is_named():
+    def other(b):
+        b.track("MID", IN1, 0.15, (-1.0, 0.1), (61.0, 0.1))
+    board = syn.lines_board("si_between_layers", {
+        "A": [(F, ((0.0, 0.0), (60.0, 0.0)))], "C": [(F, ((0.0, 0.9), (60.0, 0.9)))],
+        "B": [(IN2, ((0.0, 0.2), (60.0, 0.2)))]}, planes=(B,), extra=other)
+    g = cp.coupled_geometry(_members(board, ("A", "C", "B")))
+    assert {(x.net, x.members) for s in g.sections for x in s.between} == {("MID", ("A", "B")),
+                                                                           ("MID", ("C", "B"))}
+
+
+def test_members_side_by_side_without_the_first_one_are_said():
+    """B and C run together over 60 mm, A beside them over 20 of them."""
+    board = syn.lines_board("si_without", {
+        "A": [(F, ((0.0, -10.0), (20.0, -10.0), (20.0, 0.0), (40.0, 0.0), (40.0, -10.0)))],
+        "B": [(F, ((0.0, 0.7), (60.0, 0.7)))], "C": [(F, ((0.0, 1.4), (60.0, 1.4)))]})
+    g = cp.coupled_geometry(_members(board, ("A", "B", "C")))
+    together = math.fsum(s.length_mm for s in g.sections if len(s.spans) == 3)
+    (beside,) = g.without_first
+    assert beside.members == ("B", "C") and together == pytest.approx(20.0, abs=0.3)
+    assert beside.length_mm + together == pytest.approx(59.4, abs=0.05)
+    assert any("B and C" in a and f"{beside.length_mm:.3f}" in a for a in g.assumptions)
+    assert not cp.coupled_geometry(_members(syn.parallel_lines_board(), ("A", "B"))).without_first
+
+
 def test_position_of_is_the_inverse_of_a_cut_point():
     board = syn.arcs_board()
     g = net_graph(board, "SIG")
@@ -298,7 +384,7 @@ def test_position_of_is_the_inverse_of_a_cut_point():
 
 def _group(section, settings, members):
     """The matrices of a cross-section given directly (zero-thickness references are no board's cut)."""
-    return cp.matrices_from_entry(X.coupled_entry(section, settings), members)
+    return cp.matrices_from_entry(X.coupled_entry(section, settings), section, members)
 
 
 @needs_rust
@@ -482,12 +568,130 @@ def test_a_varying_stretch_carries_its_variation_in_the_error(tmp_path):
         assert np.all(np.abs(end.c_f_per_m - m.c_f_per_m) <= m.c_error_f_per_m * (1 + 1e-9))
 
 
+def _antipads(b):
+    """A row of small copper pads of another net between and beside the lines: many short changes."""
+    for k in range(20):
+        b.track("PAD", F, 0.12, (6.0 + 2.0 * k, -0.42), (6.05 + 2.0 * k, -0.42))
+
+
+def _weave():
+    """B weaves beside A: 0.06 mm nearer over a very short stretch, every 3 mm."""
+    pts, x = [(0.0, 0.70)], 4.0
+    while x < 50.0:
+        pts += [(x, 0.70), (x + 0.06, 0.64), (x + 0.10, 0.64), (x + 0.16, 0.70)]
+        x += 3.0
+    return (*pts, (60.0, 0.70))
+
+
+@needs_rust
+@pytest.mark.parametrize("name", ["pads", "weave", "slots"])
+def test_the_errors_cover_what_lumping_leaves_out(name, tmp_path, monkeypatch):
+    """Many short changes: the length-weighted mean of L and C of the same line cut without any lumping lies
+    within the lumps' part of the errors of the sections that have them."""
+    lines = {"A": [(F, ((0.0, 0.0), (60.0, 0.0)))], "B": [(F, _weave() if name == "weave" else
+                                                           ((0.0, 0.7), (60.0, 0.7)))]}
+    if name == "slots":                                             # the plane has a 0.15 mm slot every 2 mm
+        def plane(b):
+            for k in range(28):
+                b.zone("GND", IN1, box(2.0 * k + 2.15, -8.0, 2.0 * k + 4.0, 8.0))
+        board = syn.lines_board("si_slots", lines, planes=(), extra=plane)
+    else:
+        board = syn.lines_board("si_lumps", lines, extra=_antipads if name == "pads" else None)
+    members, cache = _members(board, ("A", "B")), _cache(tmp_path)
+    lumped = cp.coupled_geometry(members)
+    monkeypatch.setattr(cp, "LUMP_H", 0.0)
+    fine = cp.coupled_geometry(members)
+    assert len(fine.sections) > 3 * len(lumped.sections)
+    assert sum(s.lumped_mm for s in lumped.sections) > 1.0 and not any(s.lumps for s in fine.sections)
+    truth = cp.section_matrices(fine.sections, SUPER_QUICK, cache=cache)
+    checked = 0
+    for s, m in zip(lumped.sections, cp.section_matrices(lumped.sections, SUPER_QUICK, cache=cache)):
+        if not s.lumps:
+            continue
+        alone = cp.section_matrices([replace(s, lumps=())], SUPER_QUICK, cache=cache)[0]
+        a, b = s.spans[0].start_mm, s.spans[0].end_mm
+        parts = [(min(b, x.spans[0].end_mm) - max(a, x.spans[0].start_mm), t) for x, t in
+                 zip(fine.sections, truth)]
+        parts = [(d, t) for d, t in parts if d > 0]
+        assert math.fsum(d for d, _ in parts) == pytest.approx(b - a, abs=1e-3)
+        for f, e in (("l_h_per_m", "l_error_h_per_m"), ("c_f_per_m", "c_error_f_per_m")):
+            mean = sum(d * getattr(t, f) for d, t in parts) / (b - a)
+            off, stated = np.abs(mean - getattr(m, f)), getattr(m, e) - getattr(alone, e)
+            assert np.all(off <= stated * (1 + 1e-6) + 1e-9 * np.abs(mean))
+            assert np.all(stated > 0)
+        checked += 1
+    assert checked
+
+
+def _far_cut(case, state, near_mm):
+    """One of the cuts FAR_CHANGE_PCT rests on: layers bottom up at ``zs`` (0.035 mm of copper), planes on
+    ``planes``, the members (layer, u0, u1). Within ``near_mm`` of the members the planes are whole; beyond,
+    ``state`` says what is there."""
+    zs, planes, er, members, mask = case
+    mid = 0.5 * (min(m[1] for m in members) + max(m[2] for m in members))
+    lo, hi = min(m[1] for m in members) - near_mm, max(m[2] for m in members) + near_mm
+    w = 1.5 * (hi - mid)
+    copper = []
+    for k, z in enumerate(zs):
+        own = k in planes or any(m[0] == k for m in members)
+        there = {"none": (0, 0), "planes": (k in planes,) * 2, "full": (1, 1), "left": (k in planes, 0),
+                 "left full": (1, 0), "coplanar": (own, own)}[state]
+        spans = [(mid - w if there[0] else lo, mid + w if there[1] else hi)] if k in planes else [
+            x for x, on in zip(((mid - w, lo), (hi, mid + w)), there) if on]
+        copper += [CutCopper("reference", "0 V", f"L{k}", round(a, 6), round(b, 6), z, z + 0.035)
+                   for a, b in spans]
+    lines = [CutCopper("neighbour" if i else "signal", f"N{i}", f"L{k}", a, b, zs[k], zs[k] + 0.035)
+             for i, (k, a, b) in enumerate(members)]
+    bands = tuple(xa.DielectricBand(a + (0.035 if a == 0 else 0), b, er) for a, b in zip(zs, zs[1:]))
+    return Cut(lines[0], (*lines[1:], *copper), bands, (mid - w, mid + w), mask)
+
+
+def _two(layer, w, gap):
+    return [(layer, -gap / 2 - w, -gap / 2), (layer, gap / 2, gap / 2 + w)]
+
+
+ONE, SYM = (0.0, 0.235), (0.0, 0.235, 0.47)
+FAR_CASES = {
+    "microstrip": (ONE, (0,), 4.3, _two(1, 0.2, 0.2), ()),
+    "microstrip, h 0.1": ((0.0, 0.135), (0,), 4.3, _two(1, 0.1, 0.1), ()),
+    "microstrip, gap 3 w": (ONE, (0,), 4.3, _two(1, 0.2, 0.6), ()),
+    "microstrip, w 3 h": (ONE, (0,), 4.3, _two(1, 0.6, 0.2), ()),
+    "microstrip, narrow, mask": (ONE, (0,), 4.3, _two(1, 0.1, 0.1), (CutMask("F.Mask", 0.025, 3.5),)),
+    "microstrip, second plane": ((0.0, 1.035, 1.27), (0, 1), 4.3, _two(2, 0.2, 0.2), ()),
+    "microstrip, unequal, gap 6 h": (ONE, (0,), 4.3, [(1, -0.9, -0.6), (1, 0.6, 0.72)], ()),
+    "microstrip, three": (ONE, (0,), 4.3, [(1, -0.5, -0.3), (1, -0.1, 0.1), (1, 0.3, 0.5)], ()),
+    "microstrip, low er": (ONE, (0,), 2.2, _two(1, 0.2, 0.2), ()),
+    "microstrip, empty layer, plane at 3 h": ((0.0, 0.435, 0.67), (0,), 4.3, _two(2, 0.2, 0.2), ()),
+    "microstrip, empty layer, plane at 6 h": ((0.0, 1.035, 1.27), (0,), 4.3, _two(2, 0.2, 0.2), ()),
+    "stripline": (SYM, (0, 2), 4.3, _two(1, 0.2, 0.2), ()),
+    "stripline, 1 : 4": ((0.0, 0.235, 1.07), (0, 2), 4.3, _two(1, 0.2, 0.2), ()),
+    "stripline, gap 6 h": (SYM, (0, 2), 4.3, _two(1, 0.2, 1.2), ()),
+    "broadside": ((0.0, 0.235, 0.47, 0.705), (0, 3), 4.3, [(1, -0.1, 0.1), (2, -0.05, 0.15)], ()),
+}
+
+
+@needs_rust
+@pytest.mark.parametrize("case", FAR_CASES)
+def test_far_copper_moves_less_than_stated(case):
+    """Whatever is beyond the near distance: every term within FAR_CHANGE_PCT, a margin of 1.5 on it."""
+    near = cp._near_mm(_far_cut(FAR_CASES[case], "planes", 50.0))
+    got = []
+    for state in ("none", "planes", "full", "coplanar", "left", "left full"):
+        section = X.cut_cross_section(_far_cut(FAR_CASES[case], state, near)).section
+        m = solve(section, resolved(section, QUICK.mesh).refined(0.5))
+        got.append((np.linalg.inv(m.c0_f_per_m), np.asarray(m.c_f_per_m)))
+    for a in map(np.array, zip(*got)):
+        own = np.sqrt(np.diag(a[1]))
+        change = 100 * ((a.max(axis=0) - a.min(axis=0)) / np.outer(own, own)).max()
+        assert 1.5 * change <= cp.FAR_CHANGE_PCT
+
+
 @needs_rust
 def test_the_entry_keeps_every_mesh_level_and_is_solved_once(tmp_path, monkeypatch):
     g = cp.coupled_geometry(_members(syn.parallel_lines_board(), ("A", "B")))
     cache = _cache(tmp_path)
     first = cp.section_matrices(g.sections, QUICK, cache=cache)[0]
-    key = X.cache_key(g.sections[0].cut, QUICK, kind="coupled quick")
+    key = X.cache_key(g.sections[0].cut, QUICK, kind=X.coupled_kind(QUICK))
     entry = cache.get(key)
     assert [x["refinement"] for x in entry["levels"]] == [0.25, 0.5]
     monkeypatch.setattr(X, "solve", lambda *a, **k: pytest.fail("solved again"))
@@ -495,7 +699,7 @@ def test_the_entry_keeps_every_mesh_level_and_is_solved_once(tmp_path, monkeypat
     assert np.array_equal(first.c_f_per_m, again.c_f_per_m) and again.level == "quick"
     levels = [np.array(x["c"]) for x in entry["levels"]]
     assert np.all(again.c_error_f_per_m >= np.abs(levels[1] - levels[0]).min())
-    assert not again.error_reliable                             # provisional until the error campaign
+    assert again.error_reliable and not again.reason
 
 
 def test_old_cache_entries_are_untouched(monkeypatch):
