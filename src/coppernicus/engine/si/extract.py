@@ -1957,8 +1957,9 @@ class _Piece:
 
 
 def _as_straight(cut: Cut) -> Cut:
-    """The cut of a straight track over the copper ``cut`` shows on its wider side: that side and its mirror
-    image, as far on each side of the line."""
+    """The cut of a straight track over the copper ``cut`` shows on its wider side: that side and the mirror
+    image of its reference copper, as far on each side of the line. Copper of another net goes on past the
+    line only where it is under or over the line itself; beside it, it is there once."""
     if cut.window_mm[1] > -cut.window_mm[0]:
         cut = cut.mirror()                      # the wider side at u < 0
     lo, copper = cut.window_mm[0], []
@@ -1966,7 +1967,7 @@ def _as_straight(cut: Cut) -> Cut:
         if c.u1_mm >= 0.0 > c.u0_mm:
             copper.append(replace(c, u1_mm=-c.u0_mm))
         elif c.u0_mm < 0.0:
-            copper += [c, c.mirrored()]
+            copper += [c, c.mirrored()] if c.role == ROLE_REFERENCE else [c]
     return Cut(cut.signal, tuple(copper), cut.dielectrics, (lo, -lo), cut.masks)
 
 

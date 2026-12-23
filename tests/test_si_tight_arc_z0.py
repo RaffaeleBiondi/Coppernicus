@@ -228,4 +228,4 @@ def test_the_straight_tracks_cut():
     got = X._as_straight(cut)
     assert got.window_mm == (-6.0, 6.0) and got.key == X._as_straight(cut.mirror()).key
     assert sorted((c.net, c.u0_mm, c.u1_mm) for c in got.copper) == [
-        ("GND", -6.0, 6.0), ("N", -1.0, -0.8), ("N", 0.8, 1.0)]
+        ("GND", -6.0, 6.0), ("N", -1.0, -0.8)]                           # a neighbour counts once
