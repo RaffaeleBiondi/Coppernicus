@@ -13,6 +13,7 @@ from si_refs import crosstalk as xt
 from si_refs import lattice
 from test_si_group import EDGE_10_90_S, LENGTH_MM, R_OUT, SWING_V, channel, confirmed, parallel
 
+from coppernicus import crosstalk_results as X
 from coppernicus.engine import synthetic as SY
 from coppernicus.engine.si import coupled
 from coppernicus.project import Project
@@ -31,13 +32,6 @@ def _own_cache(tmp_path_factory):
         mp.setenv("COPPERNICUS_CACHE_DIR", str(tmp_path_factory.mktemp("si-cache")))
         mp.setattr(SY.SiLine, "PAD", 0.2)               # small pads: a line's end is an end
         yield
-
-
-@pytest.fixture
-def complete(monkeypatch):
-    """The coupling at pads and vias taken as none: without it nothing passes
-    (:func:`test_the_coupling_at_pads_and_vias_holds_a_pass_back`)."""
-    monkeypatch.setattr(XT, "_pads_vias", lambda *a: 0.0)
 
 
 def project(folder, lines, names, *, planes=(SY.IN1,), **group):
@@ -99,12 +93,83 @@ def test_the_noise_of_a_group_is_the_exact_solution_of_the_pair(tmp_path, monkey
     assert by_net(g)["AGG"]["sections"][0]["path"] == 0 and 0 in held.walks["G"]
 
 
-def test_the_coupling_at_pads_and_vias_holds_a_pass_back(tmp_path):
+def test_what_no_section_holds_is_added_by_the_estimate(tmp_path, monkeypatch):
+    """Over the pads at both ends there is no coupled section. Without the ranking's trace nobody can say how
+    much that is, and nothing passes."""
     path = project(tmp_path, striplines("VIC", "AGG", pitch=0.35), ("VIC", "AGG"),
                    limits={"noise_peak_v": 0.2}, **STRIP)
     g = solve(path)
+    print(g["noise"], g["inside_v"], g["ends_factor"], g["doubts"])
+    assert g["verdict"] == "pass" and g["doubts"] == []
+    (a,) = g["aggressors"]
+    whole = X.open_end_v(a) + X.open_end_error_v(a)
+    assert 0.0 < g["noise"]["pads_vias_v"] < 0.2 * whole
+    assert 0.9 * X.open_end_v(a) < g["inside_v"] <= X.open_end_v(a) * (1 + 1e-9)
+    rank = XT.rank_aggressors
+    monkeypatch.setattr(XT, "rank_aggressors", lambda *a, **k: dataclasses.replace(rank(*a, **k), trace=None))
+    g = solve(path)
     assert g["verdict"] == "not_judged" and g["doubts"] == []
     assert g["noise"]["pads_vias_v"] is None and "pads and vias" in g["not_judged"][0]["reason"]
+
+
+def test_a_neighbour_beside_the_victim_s_via_counts(tmp_path):
+    """The victim changes layer next to the aggressor's via: no section there, more in the estimate."""
+    def lines(vias):
+        out = {}
+        for k, net in enumerate(("VIC", "AGG")):
+            y = 0.7 * k
+            out[net] = ([(SY.F, ((0.0, y), (15.0, y))), (SY.B, ((15.0, y), (30.0, y)))] if vias
+                        else [(SY.F, ((0.0, y), (30.0, y)))])
+        return out
+    found = []
+    for vias in (False, True):
+        folder = tmp_path / str(vias)
+        folder.mkdir()
+        found.append(solve(project(folder, lines(vias), ("VIC", "AGG"), planes=(SY.IN1, SY.IN2))))
+    print([g["noise"] for g in found], found[1]["doubts"])
+    assert found[1]["noise"]["pads_vias_v"] > 2.0 * found[0]["noise"]["pads_vias_v"] > 0.0
+
+
+# ---------------------------------------------------------------------- a series capacitor
+
+def with_capacitor(folder, **group):
+    """VIC, AC and AGG side by side; AC has a capacitor in the middle, its second net AC_B."""
+    lines = {**parallel("VIC", "AGG"), "AC": [(SY.F, ((0.0, -0.7), (14.5, -0.7)))],
+             "AC_B": [(SY.F, ((15.5, -0.7), (LENGTH_MM, -0.7)))]}
+
+    def extra(b):
+        for pin, net, x in (("1", "AC", 14.5), ("2", "AC_B", 15.5)):
+            b.square_pad("C1", pin, net, x, -0.7, 0.2, value="100n", lib_id="Capacitor_SMD:C_0402_1005Metric")
+    SY.save_snapshot(SY.lines_board("si_capacitor", lines, extra=extra), folder / "board.kipi.json")
+    ac = channel(3, "AC", series_parts={"C1": {"capacitance_f": 1e-7, "from_value": "100n", "confirmed": True}})
+    ac["receivers"][0]["pin"] = "R4.1"
+    channels = [confirmed({k: v for k, v in c.items() if k != "stimulus"})
+                for c in (channel(1, "VIC"), channel(2, "AGG"), ac)]
+    cfg = {"name": "G", "victim": "VIC", "aggressors": "auto", "other_nets": OTHER, **group}
+    path = folder / "p.coppernicus.yml"
+    Project.from_dict({"board": "board.kipi.json", "si": {"channels": channels, "crosstalk": [cfg]}},
+                      path).save(path)
+    return path
+
+
+@pytest.mark.parametrize("group", [{"victim": "AC"}, {"aggressors": [{"channel": "AC", "direction": "rise"}]}])
+def test_a_series_capacitor_is_refused_before_any_extraction(tmp_path, monkeypatch, group):
+    path = with_capacitor(tmp_path, **group)
+    found = solve(path, find_only=True)                      # the neighbours are still ranked
+    assert {a["net"] for a in found["aggressors"]} >= {"AGG"} if "victim" in group else {"AGG", "AC", "AC_B"}
+    for call in ("rank_aggressors", "_extraction_estimate", "_prepare"):
+        monkeypatch.setattr(XT, call, lambda *a, **k: pytest.fail("nothing may be extracted"))
+    with pytest.raises(ServiceError, match="AC: series capacitor C1") as e:
+        solve(path)
+    assert "--find-only" in e.value.hint
+
+
+def test_a_neighbour_with_a_series_capacitor_stays_in_the_list_and_blocks_a_pass(tmp_path):
+    g = solve(with_capacitor(tmp_path, limits={"noise_peak_v": 5.0}))
+    a = by_net(g)["AC"]
+    assert a["state"] == "no_channel" and "series capacitor C1" in a["reason"]
+    assert by_net(g)["AGG"]["state"] == "simulated" and "AC_B" in by_net(g)
+    assert g["verdict"] == "not_judged" and [d for d in g["doubts"] if "series capacitor C1" in d]
 
 
 def test_ibis_members_run_every_corner_together(tmp_path, monkeypatch):
@@ -142,7 +207,7 @@ def cut_at_the_peak(monkeypatch, g):
     monkeypatch.setattr(G, "window_s", lambda members: t)
 
 
-def test_a_window_too_short_is_lengthened_until_the_noise_ends(tmp_path, monkeypatch, complete):
+def test_a_window_too_short_is_lengthened_until_the_noise_ends(tmp_path, monkeypatch):
     path = project(tmp_path, parallel("VIC", "AGG"), ("VIC", "AGG"))
     long = solve(path)
     cut_at_the_peak(monkeypatch, long)
@@ -155,7 +220,7 @@ def test_a_window_too_short_is_lengthened_until_the_noise_ends(tmp_path, monkeyp
             assert b["ends"][1][k] == pytest.approx(a["ends"][1][k], abs=2e-3)
 
 
-def test_noise_that_does_not_end_is_not_judged(tmp_path, monkeypatch, complete):
+def test_noise_that_does_not_end_is_not_judged(tmp_path, monkeypatch):
     """Neither without a longer window, nor when the run budget has no room for it."""
     path = project(tmp_path, parallel("VIC", "AGG"), ("VIC", "AGG"), limits={"noise_peak_v": 5.0})
     long = solve(path)
@@ -180,7 +245,7 @@ def test_noise_that_does_not_end_is_not_judged(tmp_path, monkeypatch, complete):
 
 # ---------------------------------------------------------------------- the wrong passes
 
-def test_an_aggressor_behind_a_line_not_simulated_does_not_pass(tmp_path, complete):
+def test_an_aggressor_behind_a_line_not_simulated_does_not_pass(tmp_path):
     """Three striplines, the middle one quiet. With all three solved the noise is over the limit; without the
     middle one its copper is held at 0 V and hides nine tenths of it, and the peak alone is far below."""
     lines, limit = striplines("VIC", "MID", "AGG"), 0.012
@@ -201,7 +266,7 @@ def test_an_aggressor_behind_a_line_not_simulated_does_not_pass(tmp_path, comple
     assert n["hidden_v"] > truth                                   # the estimate alone holds the real noise
 
 
-def test_an_aggressor_left_out_does_not_pass(tmp_path, complete):
+def test_an_aggressor_left_out_does_not_pass(tmp_path):
     """Two equal aggressors, one on each side: only one simulated, the limit between one and both."""
     path = project(tmp_path, striplines("AGG", "VIC", "AGG2"), ("VIC", "AGG", "AGG2"),
                    limits={"noise_peak_v": 0.22}, **STRIP)

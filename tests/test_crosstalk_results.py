@@ -284,6 +284,25 @@ def test_the_coupling_at_pads_and_vias_is_never_taken_as_zero():
     assert g["verdict"] == NOT_JUDGED and "pads and vias" in g["not_judged"][0]["reason"]
 
 
+def test_the_ends_factor_compares_the_peak_with_what_the_simulation_holds():
+    a, runs = _aggressor("A", 0.1), [_run(0.3)]
+    assert X.ends_factor([a], runs, inside_v=0.1) == pytest.approx(3.0)
+    assert X.ends_factor([a], runs, inside_v=0.0) is None                    # a peak that nothing explains
+    assert X.ends_factor([a], [_run(1e-12, near=0.0)], inside_v=0.0) == 1.0
+    g = _group([a], runs, inside_v=0.1, pads_vias_v=0.01)
+    assert g["ends_factor"] == pytest.approx(3.0) and g["noise"]["pads_vias_v"] == pytest.approx(0.03)
+
+
+def test_an_end_that_is_not_judged_and_has_not_ended_is_said():
+    run = _run(0.1)
+    run["ends"][0]["ended"] = False
+    g = _group([_aggressor("A", 0.1)], [run])
+    assert g["verdict"] == PASS
+    (text,) = [w for w in g["warnings"] if "has not ended" in w]
+    assert text.startswith(f"the noise at {run['ends'][0]['probe']}, an end that is not judged")
+    assert not [w for w in _group([_aggressor("A", 0.1)], [_run(0.1)])["warnings"] if "has not ended" in w]
+
+
 def test_a_doubt_of_the_group_holds_its_pass_back():
     g = _group([_aggressor("A", 0.1)], [_run(0.1)], doubts=["coupling that may be missing: A crosses V"])
     assert g["verdict"] == NOT_JUDGED and "A crosses V" in g["not_judged"][0]["reason"]
@@ -417,7 +436,8 @@ def test_find_only_judges_nothing():
 def _sample_group():
     s = SAMPLE["groups"][0]
     keys = ("name", "victim", "aggressors", "max_aggressors", "left_out_total_v", "unseen_bound_v", "runs",
-            "sections", "assumptions", "warnings", "stripline", "pads_vias_v")
+            "sections", "assumptions", "warnings", "stripline", "pads_vias_v",
+            "inside_v")
     return X.group_doc(**{k: s[k] for k in keys}, thresholds={"typ": {"U2.1": TH}})
 
 

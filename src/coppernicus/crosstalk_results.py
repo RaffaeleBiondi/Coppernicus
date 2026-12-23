@@ -394,8 +394,8 @@ def added_noise(aggressors: Sequence[Mapping[str, Any]], *, left_out_total_v: Op
     ``hidden_by`` when a line between it and the victim is not in the simulation; ``left_out_total_v`` and
     ``unseen_bound_v``: the ranking's; ``ends_factor``: :func:`ends_factor`'s; ``stripline``: the victim runs
     beside another net on an inner layer; ``largest_swing_v``: of every net that may switch, those the ranking
-    does not list included (a chain can start at one); ``pads_vias_v``: at an open receiver, None when it was
-    not worked out (never 0 for that)."""
+    does not list included (a chain can start at one); ``pads_vias_v``: what no coupled section holds, as
+    the ranking's estimate at an open receiver; None when it was not worked out (never 0 for that)."""
     simulated = [a for a in aggressors if a.get("state") == SIMULATED]
     others = _left_out(aggressors)
 
@@ -416,20 +416,26 @@ def added_noise(aggressors: Sequence[Mapping[str, Any]], *, left_out_total_v: Op
     return {"coupling_error_v": scaled(_sum([_simulated_error_v(a) for a in simulated])),
             "hidden_v": scaled(_sum([whole_noise_v(a) for a in simulated if a.get("hidden_by")])),
             "left_out_v": scaled(left), "elsewhere_v": scaled(elsewhere), "chains_v": chains,
-            "pads_vias_v": pads_vias_v if _finite(pads_vias_v) else None,
+            "pads_vias_v": scaled(pads_vias_v),
             "unseen_v": scaled(PEAK_TO_OPEN_END * unseen_bound_v if _finite(unseen_bound_v) else None)}
 
 
-def ends_factor(aggressors: Sequence[Mapping[str, Any]], runs: Sequence[Mapping[str, Any]]
-                ) -> Optional[float]:
+#: A simulated peak under this is numerical dust: nothing is coupled (V, the author's choice).
+DUST_V = 1e-6
+
+
+def ends_factor(aggressors: Sequence[Mapping[str, Any]], runs: Sequence[Mapping[str, Any]],
+                inside_v: Optional[float] = None) -> Optional[float]:
     """How far the simulation is above the simulated nets' own noise at an open receiver (:func:`open_end_v`):
     the largest peak at any end in any run over their sum, at least 1; None when it cannot be known (then
-    nothing passes)."""
-    estimate = _sum([open_end_v(a) for a in aggressors if a.get("state") == SIMULATED])
+    nothing passes). ``inside_v``: that sum over the coupled sections only, which is what the simulation
+    holds; None: over everything."""
+    estimate = (inside_v if inside_v is not None
+                else _sum([open_end_v(a) for a in aggressors if a.get("state") == SIMULATED]))
     peaks = [e.get(k) for r in runs for e in r["ends"] for k in ("peak_above_v", "peak_below_v")]
     if estimate is None or not peaks or _sum(peaks) is None:
         return None
-    if max(peaks) <= estimate:
+    if max(peaks) <= max(estimate, DUST_V):
         return 1.0
     return max(peaks) / estimate if estimate > 0.0 else None
 
@@ -450,14 +456,15 @@ def judge_group(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, 
                 ) -> Tuple[List[NoiseVerdict], Optional[Dict[str, Any]], Optional[NoiseParts]]:
     """(entries, worst, its noise) of a group in the document's shape (``name``, ``victim``, ``aggressors``,
     ``runs``, ``left_out_total_v``, ``unseen_bound_v``, ``stripline``, ``largest_swing_v``,
-    ``pads_vias_v``, ``doubts``), judged with ``thresholds`` (corner -> receiver -> its thresholds).
+    ``pads_vias_v``, ``inside_v``, ``doubts``), judged with ``thresholds`` (corner -> receiver -> its
+    thresholds).
     ``worst``: the run and receiver with the largest simulated peak towards the threshold.
     With no run, or a receiver a run does not have, its entries are not judged."""
     receivers, runs = group["victim"]["receivers"], group["runs"]
     if not runs:
         return [NoiseVerdict(group["name"], HELD_LEVEL, pin, "", "", "", None, None, None, "max", None,
                              NOT_JUDGED, NOTHING_SIMULATED) for pin in receivers], None, None
-    factor = ends_factor(group["aggressors"], runs)
+    factor = ends_factor(group["aggressors"], runs, group.get("inside_v"))
     doubts = [*doubts_of(group["aggressors"]), *group.get("doubts", ())]
     left_out = [a["net"] for a in _left_out(group["aggressors"])]
     unreliable = [a["net"] for a in group["aggressors"]
@@ -503,6 +510,19 @@ def _strictest(thresholds: Mapping[str, Mapping[str, Optional[Thresholds]]]) -> 
     return out
 
 
+def _not_ended(receivers: Sequence[str], runs: Sequence[Mapping[str, Any]]) -> List[str]:
+    """One line per end that is not judged and whose noise has not ended, with its runs."""
+    late: Dict[str, List[str]] = {}
+    for r in runs:
+        for e in r["ends"]:
+            if e["probe"] not in receivers and e.get("ended") is not True:
+                late.setdefault(e["probe"], []).append(
+                    f"{r['corner']}, held {r['victim_state']}, {r['aggressor_edge']}")
+    return [f"the noise at {pin}, an end that is not judged, has not ended by the window's end in {len(x)} "
+            f"of {len(runs)} run(s) ({'; '.join(x)}): its peaks are those of the window"
+            for pin, x in late.items()]
+
+
 def group_doc(*, name: str, victim: Mapping[str, Any], aggressors: Sequence[Mapping[str, Any]],
               max_aggressors: int, left_out_total_v: Optional[float], unseen_bound_v: Optional[float],
               runs: Sequence[Mapping[str, Any]] = (), sections: Sequence[Mapping[str, Any]] = (),
@@ -511,11 +531,13 @@ def group_doc(*, name: str, victim: Mapping[str, Any], aggressors: Sequence[Mapp
               waveform_csv: str = "", waveform_png: str = "", assumptions: Sequence[str] = (),
               warnings: Sequence[str] = (), doubts: Sequence[str] = (),
               added_lines: Sequence[Mapping[str, Any]] = (), stripline: Optional[bool] = None,
-              largest_swing_v: Optional[float] = None, pads_vias_v: Optional[float] = None) -> Dict[str, Any]:
+              largest_swing_v: Optional[float] = None, pads_vias_v: Optional[float] = None,
+              inside_v: Optional[float] = None) -> Dict[str, Any]:
     """One group of the document, judged. ``find_only``: only its neighbours were ranked. ``doubts``: what
     keeps the simulation itself from being complete; with one, nothing passes. ``added_lines``: the lines in
     the simulation because they run between the victim and an aggressor. ``stripline``,
-    ``largest_swing_v`` and ``pads_vias_v``: as :func:`added_noise`'s (None: not known).
+    ``largest_swing_v`` and ``pads_vias_v``: as :func:`added_noise`'s (None: not known);
+    ``inside_v``: as :func:`ends_factor`'s.
     ``hidden_aggressors`` is read from the ``hidden_by`` of the simulated nets."""
     thresholds = thresholds or {}
     g: Dict[str, Any] = {
@@ -523,7 +545,7 @@ def group_doc(*, name: str, victim: Mapping[str, Any], aggressors: Sequence[Mapp
         "aggressors": [dict(a) for a in aggressors], "max_aggressors": max_aggressors,
         "left_out_total_v": left_out_total_v, "unseen_bound_v": unseen_bound_v,
         "stripline": stripline, "largest_swing_v": largest_swing_v, "pads_vias_v": pads_vias_v,
-        "doubts": list(dict.fromkeys(doubts)),
+        "inside_v": inside_v, "doubts": list(dict.fromkeys(doubts)),
         "added_lines": [dict(a) for a in added_lines],
         "hidden_aggressors": [{"net": a["net"], "channel": a.get("channel"),
                                "hidden_by": list(a["hidden_by"]), "noise_v": whole_noise_v(a)}
@@ -538,13 +560,15 @@ def group_doc(*, name: str, victim: Mapping[str, Any], aggressors: Sequence[Mapp
         "assumptions": list(dict.fromkeys(assumptions)), "warnings": list(dict.fromkeys(warnings))}
     if find_only:
         return g
+    g["warnings"] += _not_ended(victim["receivers"], runs)
     entries, worst, noise = judge_group(g, thresholds, limit_v, super_quick=super_quick)
     verdict, failed, held = overall(entries)
     quiet = [a["net"] for a in aggressors if a.get("state") == QUIET]
     note = f"{RULE} Not counted, declared quiet by the user: {', '.join(quiet)}." if quiet else RULE
     g.update(verdict=verdict, verdict_note=note if runs else f"{NOTHING_SIMULATED.capitalize()}.",
              worst=worst, noise=None if noise is None else noise.to_dict(),
-             ends_factor=ends_factor(g["aggressors"], g["runs"]), verdicts=[v.to_dict() for v in entries],
+             ends_factor=ends_factor(g["aggressors"], g["runs"], inside_v),
+             verdicts=[v.to_dict() for v in entries],
              failed=[v.to_dict() for v in failed], not_judged=[v.to_dict() for v in held])
     return g
 

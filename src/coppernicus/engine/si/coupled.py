@@ -12,8 +12,11 @@ Geometry (:func:`coupled_geometry`)
     At a point of its line, another member is where the cut (the line across the track) meets the centre-line
     of that member's own path: the meeting point gives its layer, its distance across and its path position,
     exact for straight and arc pieces. It is coupled there when its line (not a pad's, via's or branch's
-    region, on either path) lies within half the coupling window and runs within :data:`MAX_ANGLE_DEG` of the
-    first member's direction; steeper copper is a crossing: listed, not coupled. 0 V copper that covers both
+    region, on either path) lies within 15 heights (:data:`REACH_SHARE` of the coupling window's 30) and runs
+    within :data:`MAX_ANGLE_DEG` of the first member's direction; steeper copper is a crossing: listed, not
+    coupled. The height is a line's distance to the plane it faces (:func:`line_heights`; of two lines, the
+    larger), not to the next copper layer, which may be empty there. Where a line faces no plane, the largest
+    distance known for it is used and the section's errors are not reliable. 0 V copper that covers both
     lines from between their layers shields them: listed, not coupled. The member's place in the cut is its
     true width about that point (the chord of an oblique track is wider). Stretches where the first member is
     absent are not looked at.
@@ -96,12 +99,17 @@ from coppernicus.engine.si.xsection import CrossSection
 #: A member runs beside the first one up to this angle between their directions (45 degrees, a usual bend,
 #: included); steeper, it crosses it.
 MAX_ANGLE_DEG = 45.0
-#: The share of the coupling window (default 30 dielectric heights each side) a member must lie in to be
+#: The share of the coupling window (default 30 heights over the plane, each side) a member must lie in to be
 #: coupled: 15 heights, where Kb is about 1e-3 at most; the rest keeps the 0 V walls of the solve away.
 REACH_SHARE = 0.5
+#: 0 V copper is the plane a line faces when it covers the line's width and, on each side, this many times its
+#: distance from it: a track under the line is no plane.
+PLANE_BESIDE = 1.0
 #: Copper further than this many heights from every member does not split a section. The height is the
-#: distance to the 0 V copper a member faces over its full width, not to the next copper layer, which may be
-#: empty there (:func:`_near_mm`); a member that faces none: everything in the window counts.
+#: distance to the plane a member faces (:func:`_near_mm`), here one that reaches :data:`NEAR_BESIDE` times
+#: its distance beyond the member: over a narrower one, far copper moves L by up to 1.6 % (measured). A member
+#: that faces none: everything in the window counts.
+NEAR_BESIDE = 5.0
 NEAR_H = 8.0
 #: What copper beyond NEAR_H can move a term of L or C, in % of the two members' own terms. Measured on
 #: fifteen cuts (microstrip and stripline, one to six layer gaps to the plane, gaps of 0.5 to 6 heights,
@@ -122,6 +130,10 @@ SHIELD_MARGIN = 5.0
 #: Members whose L and C differ by less than this (relative) are a symmetric pair: the error of the averaged
 #: modes is of second order in it.
 SYMMETRY_TOL = 1e-3
+#: Why a member may couple further than its cut looks (``CoupledSection.unsure``).
+NO_FACING_PLANE = ("a member faces no plane (0 V copper as wide as the line and its distance on each side): "
+                   "lines further away than those looked at may couple")
+NARROW_WINDOW = "the window given is narrower than 30 heights over the plane: lines beyond it may couple"
 #: The net of all 0 V copper in a section's cut.
 ZERO_NET = "0 V"
 #: The cut is taken this much wider than its window, which is centred on the members.
@@ -175,7 +187,9 @@ class CoupledSection:
     varies along it (None: it does not). Per span, ``nets``: the member's net, ``layers``: its copper layer.
     ``far_changes``: copper beyond :data:`NEAR_H` changes along it. ``lumped_mm``: changed stretches lumped
     into it, ``lumps`` which. ``between``: the nets that hide its members from each other.
-    ``no_reference``: the first member has no confirmed reference in the cut (or in a lump's)."""
+    ``no_reference``: the first member has no confirmed reference in the cut (or in a lump's). ``unsure``: why
+    a member may couple further than its window looks (empty: it does not); the errors are then not
+    reliable."""
     index: int
     spans: Tuple[MemberSpan, ...]
     cut: Cut
@@ -189,6 +203,7 @@ class CoupledSection:
     no_reference: bool = False
     lumps: Tuple[Lump, ...] = ()
     between: Tuple[Between, ...] = ()
+    unsure: str = ""
 
     @property
     def net_of(self) -> Dict[str, str]:
@@ -262,6 +277,55 @@ class PairZ(NamedTuple):
     symmetric: bool
 
 
+# ---- the plane a line faces ----------------------------------------------------------------------------
+
+
+def facing_height_mm(line: CutCopper, copper: Sequence[CutCopper], *, beside: float = PLANE_BESIDE,
+                     members: Sequence[str] = ()) -> Optional[float]:
+    """The distance (mm) from ``line`` to the nearest plane it faces in a cut, below or above: the nearest of
+    ``copper`` (a cut's) that is neither net-less nor of a net of ``members`` and covers the line's width
+    and ``beside`` times its distance on each side. None: no such copper."""
+    best = None
+    for c in copper:
+        if c.role == ROLE_FLOATING or c.net in members:
+            continue
+        d = max(c.z0_mm - line.z1_mm, line.z0_mm - c.z1_mm)
+        if d > 0.0 and (best is None or d < best) and c.u0_mm <= line.u0_mm - beside * d + _TOL_MM and (
+                c.u1_mm >= line.u1_mm + beside * d - _TOL_MM):
+            best = d
+    return best
+
+
+class LineHeight(NamedTuple):
+    """The height of a line over the plane it faces, along [``start_mm``, ``end_mm``] of its path; ``found``
+    False: it faces no plane there, and ``height_mm`` is the largest distance known for it."""
+    start_mm: float
+    end_mm: float
+    height_mm: float
+    found: bool
+
+
+def line_heights(cutter: PathCutter, members: Sequence[str] = ()) -> List[LineHeight]:
+    """The height of a path's line over the plane it faces, stretch by stretch (its line sections at the
+    default window; pads, vias and branches are left out): the largest of a section's cuts
+    (:func:`facing_height_mm`). Where one of them faces none, the largest of what is known: the dielectric
+    gaps to the next copper layers and the heights found elsewhere on the path. ``members``: the nets that
+    are no plane, whatever their copper."""
+    secs = cutter.default.sections
+    found = [[facing_height_mm(c.signal, c.copper, members=members) for c in {id(c): c for c in (
+        s.cut_start, s.cut, s.cut_end)}.values()] for s in secs]
+    known = max((h for hs in found for h in hs if h is not None), default=0.0)
+    out: List[LineHeight] = []
+    for s, hs in zip(secs, found):
+        ok = None not in hs
+        h = round(max(hs) if ok else max(known, *cutter.layer_gaps_mm(s.layer_id)), 6)
+        if out and out[-1][2:] == (h, ok) and s.start_mm - out[-1].end_mm <= _TOL_MM:
+            out[-1] = out[-1]._replace(end_mm=s.end_mm)
+        else:
+            out.append(LineHeight(s.start_mm, s.end_mm, h, ok))
+    return out
+
+
 # ---- the members' lines ---------------------------------------------------------------------------------
 
 
@@ -279,6 +343,8 @@ class _Strip:
     z0: float
     z1: float
     layer: str
+    height: float
+    found: bool
 
     @property
     def width(self) -> float:
@@ -334,27 +400,22 @@ def _beside(place: Optional[_Place], strip: _Strip, reach: float) -> bool:
             and abs(place.cos) >= _COS_LIMIT and abs(place.u) + 0.5 * strip.width <= reach + 1e-9)
 
 
-def _strips(member: str, k: int, cutter: PathCutter) -> List[_Strip]:
-    """The line stretches of a member's path, piece by piece (its sections, the events inside them
-    ignored)."""
-    pieces = {e.id: (e, forward, off) for e, forward, off in cutter.track_pieces}
-    found: Dict[int, List[List[float]]] = {}
-    for s in cutter.default.sections:
-        for p in s.pieces:
-            mine = found.setdefault(p.edge, [])
-            at = pieces[p.edge][2]
-            if mine and p.start_mm - mine[-1][1] <= _TOL_MM and not _region_in(
-                    cutter, at + mine[-1][1], at + p.start_mm):
-                mine[-1][1] = p.end_mm
-            else:
-                mine.append([p.start_mm, p.end_mm])
+def _strips(member: str, k: int, cutter: PathCutter, nets: Sequence[str]) -> List[_Strip]:
+    """The line stretches of a member's path, piece by piece, each at one height over its plane (``nets``: the
+    members')."""
     out = []
-    for eid, stretches in found.items():
-        e, forward, off = pieces[eid]
-        layer = cutter.layer(e.layer_id)
-        frame, _ = _frame(e, forward, 1.0)
-        out += [_Strip(member, k, e, frame, off, a, b, layer.z_bottom_mm, layer.z_top_mm, layer.name)
-                for a, b in stretches if b - a > _TOL_MM]
+    pieces = [(e, off, _frame(e, forward, 1.0)[0], cutter.layer(e.layer_id))
+              for e, forward, off in cutter.track_pieces]
+    # A region of no length (two pads' copper that just meets) ends a stretch too.
+    joints = [r.start_mm for r in cutter.default.regions if r.end_mm - r.start_mm <= _TOL_MM]
+    for a, b, h, found in line_heights(cutter, nets):
+        for e, off, frame, layer in pieces:
+            lo, hi = max(a - off, 0.0), min(b - off, e.length_mm)
+            if hi - lo <= _TOL_MM:
+                continue
+            cuts = [lo, *(x - off for x in joints if lo < x - off < hi), hi]
+            out += [_Strip(member, k, e, frame, off, t0, t1, layer.z_bottom_mm, layer.z_top_mm, layer.name, h,
+                           found) for t0, t1 in zip(cuts, cuts[1:]) if t1 - t0 > _TOL_MM]
     return out
 
 
@@ -389,10 +450,12 @@ class _Bit:
     b: float
     section: Section
     matches: Dict[str, _Match]
+    height: LineHeight                      # the first member's there
     cuts: Tuple[Cut, ...] = ()              # its group cuts: one, or start, middle, end
     sig: Optional[tuple] = None             # what is near its members; None: it varies along it
     no_reference: bool = False
     between: frozenset = frozenset()        # (net, member, member): hiding copper in any of its cuts
+    unsure: str = ""
 
 
 @dataclass
@@ -404,15 +467,15 @@ class _Walk:
     pieces: tuple = ()
     frames: list = field(default_factory=list)
     near: List[List[_Strip]] = field(default_factory=list)
-    parts: List[List[Tuple[float, float, Section]]] = field(default_factory=list)
+    parts: List[List[Tuple[float, float, Section, LineHeight]]] = field(default_factory=list)
 
     def h(self, i: int) -> float:
         """The dielectric height beside piece ``i``."""
         return self.cutter.layer_window_mm(self.pieces[i][0].layer_id) / DEFAULT_WINDOW_H_FACTOR
 
-    def reach(self, i: int) -> float:
-        w = self.window_mm
-        return REACH_SHARE * (self.cutter.layer_window_mm(self.pieces[i][0].layer_id) if w is None else w)
+    def reach(self, height: float) -> float:
+        """How far across a member can lie to be coupled, for the larger height of the two lines."""
+        return REACH_SHARE * (DEFAULT_WINDOW_H_FACTOR * height if self.window_mm is None else self.window_mm)
 
 
 def _box(strip_or_frame, a: float, b: float) -> Tuple[float, float, float, float]:
@@ -423,18 +486,33 @@ def _box(strip_or_frame, a: float, b: float) -> Tuple[float, float, float, float
     return (min(p[0], q[0]), min(p[1], q[1]), max(p[0], q[0]), max(p[1], q[1]))
 
 
-def _start_walk(k: int, cutter: PathCutter, strips: Sequence[_Strip], window_mm: Optional[float]) -> _Walk:
+def _start_walk(k: int, cutter: PathCutter, strips: Sequence[_Strip], window_mm: Optional[float],
+                nets: Sequence[str]) -> _Walk:
     w = _Walk(k, cutter, window_mm, cutter.track_pieces)
     at = {e.id: i for i, (e, _, _) in enumerate(w.pieces)}
     w.parts = [[] for _ in w.pieces]
-    if w.pieces:
-        for s in cutter.sections(window_mm).sections:
-            for p in s.pieces:
-                w.parts[at[p.edge]].append((p.start_mm, p.end_mm, s))
+    for x in line_heights(cutter, nets) if w.pieces else ():
+        runs: List[list] = []                              # its stretches by layer: (layer id, start, end)
+        for s in cutter.sections_over(None, x.start_mm, x.end_mm):
+            if runs and runs[-1][0] == s.layer_id:
+                runs[-1][2] = min(s.end_mm, x.end_mm)
+            else:
+                runs.append([s.layer_id, max(s.start_mm, x.start_mm), min(s.end_mm, x.end_mm)])
+        # A line higher than its layer's gap is walked again with its own window: copper changes further out.
+        wide = DEFAULT_WINDOW_H_FACTOR * x.height_mm
+        for layer_id, lo, hi in runs:
+            narrow = window_mm is not None or wide <= cutter.layer_window_mm(layer_id) * (1 + 1e-3)
+            for q in cutter.sections_over(window_mm if narrow else round(wide, 3), lo, hi):
+                for p in q.pieces:
+                    off = w.pieces[at[p.edge]][2]
+                    a, b = max(p.start_mm, lo - off), min(p.end_mm, hi - off)
+                    if b > a:
+                        w.parts[at[p.edge]].append((a, b, q, x))
     boxes = [(s, _box(s.frame, s.t0, s.t1)) for s in strips]
+    most = max((s.height for s in strips), default=0.0)
     for i, (e, forward, _) in enumerate(w.pieces):
-        r = w.reach(i)
-        frame, _ = _frame(e, forward, r)
+        r = w.reach(max([most, *(x.height_mm for *_, x in w.parts[i])]))
+        frame, _ = _frame(e, forward, max(r, e.width_mm))
         w.frames.append(frame)
         x0, y0, x1, y1 = _box(frame, 0.0, e.length_mm)
         w.near.append([s for s, q in boxes
@@ -442,12 +520,13 @@ def _start_walk(k: int, cutter: PathCutter, strips: Sequence[_Strip], window_mm:
     return w
 
 
-def _events(w: _Walk, i: int) -> List[float]:
+def _events(w: _Walk, i: int, height: float) -> List[float]:
     """Where along piece ``i`` a member starts or stops being beside it: its strips' ends, and where its angle
-    or distance passes the limit."""
-    frame, L, reach = w.frames[i], w.pieces[i][0].length_mm, w.reach(i)
+    or distance passes the limit; ``height``: the first member's there."""
+    frame, L = w.frames[i], w.pieces[i][0].length_mm
     out: List[float] = []
     for st in w.near[i]:
+        reach = w.reach(max(height, st.height))
         ss, us = frame.params(np.array([st.xy(st.t0), st.xy(st.t1)]))
         out += [float(s) for s, u in zip(ss, us) if abs(u) <= reach + _TOL_MM]
         if not isinstance(frame, _Arc) and st.edge.kind != ARC:
@@ -490,24 +569,25 @@ def _strength(w: _Walk, i: int, m: _Match) -> float:
 
 def _bits(w: _Walk, i: int, extra: Sequence[float]) -> List[_Bit]:
     """Piece ``i``'s line stretches cut at every event, each with the closest place of every member there."""
-    frame, reach, out = w.frames[i], w.reach(i), []
-    events = sorted({*_events(w, i), *extra})
-    for a, b, sec in w.parts[i]:
+    frame, out, events = w.frames[i], [], {}
+    for a, b, sec, x in w.parts[i]:
+        if x.height_mm not in events:
+            events[x.height_mm] = sorted({*_events(w, i, x.height_mm), *extra})
         marks = [a]
-        for s in events:
+        for s in events[x.height_mm]:
             if marks[-1] + _SLIVER_MM < s < b - _SLIVER_MM:
                 marks.append(s)
         for lo, hi in zip(marks, marks[1:] + [b]):
             mid, matches = 0.5 * (lo + hi), {}
             for st in w.near[i]:
                 p = _place(frame, st, mid)
-                if not _beside(p, st, reach):
+                if not _beside(p, st, w.reach(max(x.height_mm, st.height))):
                     continue
                 m = _match(frame, st, lo, mid, hi, p)
                 if m is not None and (st.member not in matches or _strength(w, i, m)
                                       > _strength(w, i, matches[st.member])):
                     matches[st.member] = m
-            out.append(_Bit(w.k, i, lo, hi, sec, matches))
+            out.append(_Bit(w.k, i, lo, hi, sec, matches, x))
     return out
 
 
@@ -574,7 +654,8 @@ def _elementary(walks: Sequence[_Walk], cancelled: Cancel) -> Tuple[List[_Bit], 
 
 def _halved(w: _Walk, x: _Bit) -> List[_Bit]:
     """``x`` cut in halves while the closeness of two members changes too much along it (GAP_STEP)."""
-    e, h = w.pieces[x.piece][0], w.h(x.piece)
+    e = w.pieces[x.piece][0]
+    h = max(x.height.height_mm, *(m.strip.height for m in x.matches.values()), 0.0)
 
     def places(which: str) -> List[tuple]:
         return [(0.0, e.width_mm, _z(w, x.piece))] + [
@@ -590,7 +671,8 @@ def _halved(w: _Walk, x: _Bit) -> List[_Bit]:
         m2 = 0.5 * (lo + hi)
         got = {k: _match(frame, m.strip, lo, m2, hi, _place(frame, m.strip, m2, m.mid.u))
                for k, m in x.matches.items()}
-        out += _halved(w, _Bit(x.path, x.piece, lo, hi, x.section, {k: m for k, m in got.items() if m}))
+        out += _halved(w, _Bit(x.path, x.piece, lo, hi, x.section, {k: m for k, m in got.items() if m},
+                                x.height))
     return out
 
 
@@ -631,13 +713,11 @@ def _group_cut(raw: Cut, members: Sequence[Tuple[str, str, float, float, float, 
 
 def _near_mm(cut: Cut) -> float:
     """How far from its members ``cut``'s copper counts as near: NEAR_H times the largest height of a member
-    over the nearest 0 V copper that it faces over its full width, below or above (infinite: it faces
-    none)."""
-    planes = [c for c in cut.copper if c.role == ROLE_REFERENCE]
-    return NEAR_H * max(min((max(p.z0_mm - m.z1_mm, m.z0_mm - p.z1_mm) for p in planes
-                             if p.u0_mm <= m.u0_mm and p.u1_mm >= m.u1_mm
-                             and (p.z0_mm >= m.z1_mm or p.z1_mm <= m.z0_mm)), default=math.inf)
-                        for m in (cut.signal, *(c for c in cut.copper if c.role == ROLE_NEIGHBOUR)))
+    over the plane it faces (:data:`NEAR_BESIDE`); infinite when one faces none."""
+    lines = [cut.signal, *(c for c in cut.copper if c.role == ROLE_NEIGHBOUR)]
+    heights = [facing_height_mm(m, cut.copper, beside=NEAR_BESIDE, members=[x.net for x in lines])
+               for m in lines]
+    return math.inf if None in heights else NEAR_H * max(heights)
 
 
 def _signature(cut: Cut, near_mm: float) -> tuple:
@@ -701,12 +781,23 @@ class _Cutter:
         self.members, self.window_mm = members, window_mm
 
     def _window(self, w: _Walk, x: _Bit) -> float:
-        """The half-width of a stretch's cut: the widest default window of its members' layers (or the one
-        given)."""
+        """The half-width of a stretch's cut: 30 of its members' largest height, at least the widest default
+        window of their layers (or the one given)."""
         if self.window_mm is not None:
             return self.window_mm
         ids = {w.pieces[x.piece][0].layer_id, *(m.strip.edge.layer_id for m in x.matches.values())}
-        return max(w.cutter.layer_window_mm(i) for i in ids)
+        return max(*(w.cutter.layer_window_mm(i) for i in ids), self._needed(x))
+
+    @staticmethod
+    def _needed(x: _Bit) -> float:
+        return round(DEFAULT_WINDOW_H_FACTOR * max(x.height.height_mm, *(
+            m.strip.height for m in x.matches.values())), 3)
+
+    def unsure(self, x: _Bit) -> str:
+        """Why a member of ``x`` may couple further than its cut looks."""
+        if not (x.height.found and all(m.strip.found for m in x.matches.values())):
+            return NO_FACING_PLANE
+        return NARROW_WINDOW if self.window_mm is not None and self.window_mm < self._needed(x) - 1e-3 else ""
 
     def raw(self, w: _Walk, bits: Sequence[_Bit], ends: bool) -> List[List[Cut]]:
         """The walk's cuts of each stretch: at its middle, and with ``ends`` at its start and end too when it
@@ -750,6 +841,7 @@ class _Cutter:
             x.sig = sigs.pop() if len(sigs) == 1 else None
             x.cuts = (cuts[len(cuts) // 2],) if x.sig is not None else tuple(cuts)
             x.no_reference = not w.cutter.references(raws[len(raws) // 2])
+            x.unsure = self.unsure(x)
             order = list(self.members).index
             x.between = frozenset((net, *sorted(pair, key=order)) for net, *pair in between)
 
@@ -937,6 +1029,7 @@ def _sections(first: str, walks: Sequence[_Walk], members, runs: Sequence[_Run])
             nets=tuple(nets), layers=tuple(layers), far_changes=_far(r),
             lumped_mm=math.fsum(q.length_mm for q in lumps.values()),
             no_reference=x.no_reference or any(q.main.no_reference for q in r.lumps),
+            unsure="; ".join(dict.fromkeys(q.main.unsure for q in (r, *r.lumps) if q.main.unsure)),
             lumps=tuple(lumps.values()),
             between=tuple(Between(net, pair, d) for (net, *names), d in sorted(r.between.items())
                           for pair in (tuple(names),))))
@@ -953,10 +1046,11 @@ def _without_first(members: Mapping[str, Sequence[PathCutter]], sections: Sequen
     """Per pair of the other members, the length over which they run side by side outside ``sections``: found
     as the group's own geometry is, one of them walked; 0 V copper that shields them is not looked for."""
     names, out = list(members)[1:], []
+    nets = {c.net for cs in members.values() for c in cs}
     for i, a in enumerate(names):
         for b in names[i + 1:]:
-            strips = [s for k, c in enumerate(members[b]) for s in _strips(b, k, c)]
-            walks = [_start_walk(k, c, strips, window_mm) for k, c in enumerate(members[a])]
+            strips = [s for k, c in enumerate(members[b]) for s in _strips(b, k, c, nets)]
+            walks = [_start_walk(k, c, strips, window_mm, nets) for k, c in enumerate(members[a])]
             bits, _ = _elementary(walks, cancelled)
             total = 0.0
             for x in bits:
@@ -1010,7 +1104,7 @@ def _crossings(walks: Sequence[_Walk], first: str) -> List[str]:
             for st in w.near[i]:
                 other = _edge_line(st.edge)
                 d = shapely.distance(line, other)
-                if d > w.reach(i):
+                if d > w.reach(max([st.height, *(x.height_mm for *_, x in w.parts[i])])):
                     continue
                 if d > EVENT_TOL_MM:
                     straight = e.kind != ARC and st.edge.kind != ARC
@@ -1036,9 +1130,10 @@ def coupled_geometry(members: Mapping[str, Sequence[PathCutter]], *, window_mm: 
     """Where the members of a group run side by side (module docstring "Geometry" and "Sections").
 
     ``members``: name -> the cutters of its paths (one per leg), all of one board; the first member (a victim)
-    is walked. ``window_mm``: the coupling window's half-width (None: each layer's default). Raises ValueError
-    for fewer than two members, :class:`~coppernicus.engine.si.sections.SectionsError` when two members share
-    a net; ``cancelled()`` True raises Cancelled."""
+    is walked. ``window_mm``: the coupling window's half-width (None: 30 heights over the plane the members
+    face); lines are coupled within half of it. Raises ValueError for fewer than two members,
+    :class:`~coppernicus.engine.si.sections.SectionsError` when two members share a net; ``cancelled()`` True
+    raises Cancelled."""
     names = tuple(members)
     if len(names) < 2:
         raise ValueError("a coupled group needs at least two members")
@@ -1049,8 +1144,8 @@ def coupled_geometry(members: Mapping[str, Sequence[PathCutter]], *, window_mm: 
                 raise SectionsError(f"net {c.net} belongs to two members of the group ({owner[c.net]} and "
                                     f"{name})")
     first = names[0]
-    strips = [s for n in names[1:] for k, c in enumerate(members[n]) for s in _strips(n, k, c)]
-    walks = [_start_walk(k, c, strips, window_mm) for k, c in enumerate(members[first])]
+    strips = [s for n in names[1:] for k, c in enumerate(members[n]) for s in _strips(n, k, c, owner)]
+    walks = [_start_walk(k, c, strips, window_mm, owner) for k, c in enumerate(members[first])]
     bits, lost = _elementary(walks, cancelled)
     cutter = _Cutter(members, window_mm)
     shielded: Dict[str, float] = {}
@@ -1082,22 +1177,29 @@ def coupled_geometry(members: Mapping[str, Sequence[PathCutter]], *, window_mm: 
         hidden[(x.net, x.members)] = hidden.get((x.net, x.members), 0.0) + x.length_mm
     issues += [f"net {net} lies between {a} and {b} over {d:.3f} mm of {first}: it is held at 0 V, so their "
                "coupling there is understated unless it is a member" for (net, (a, b)), d in hidden.items()]
+    for why in dict.fromkeys(s.unsure for s in sections if s.unsure):
+        d = math.fsum(s.length_mm for s in sections if s.unsure == why)
+        issues.append(f"over {d:.3f} mm of {first}: {why}; the errors there are not reliable")
     lumped = math.fsum(s.lumped_mm for s in sections)
     without = _without_first(members, sections, window_mm, cancelled)
-    return CoupledGeometry(names, tuple(sections), tuple(issues), _assumptions(first, lumped, without),
+    return CoupledGeometry(names, tuple(sections), tuple(issues),
+                           _assumptions(first, lumped, without, window_mm),
                            tuple(_twice(first, lost, sections)),
                            tuple(tuple(c.default.track_length_mm for c in members[n]) for n in names),
                            without)
 
 
-def _assumptions(first: str, lumped: float, without: Sequence[Beside]) -> Tuple[str, ...]:
+def _assumptions(first: str, lumped: float, without: Sequence[Beside], window_mm: Optional[float]
+                 ) -> Tuple[str, ...]:
+    near = "15 heights over the plane it faces" if window_mm is None else (
+        f"{REACH_SHARE * window_mm:g} mm (half the window given)")
     return (
         *(f"{x.members[0]} and {x.members[1]} run side by side over {x.length_mm:.3f} mm where {first} is "
           "absent: their coupling there is not modelled" for x in without),
         f"coupled stretches: looked for along {first}'s line; members beside each other where {first} is "
         "absent are not coupled",
-        f"a member is coupled within {REACH_SHARE:g} x the coupling window and at up to {MAX_ANGLE_DEG:g} "
-        "degrees; in the cut it has its true width about its centre-line",
+        f"a member is coupled within {near} and at up to {MAX_ANGLE_DEG:g} degrees; in the "
+        "cut it has its true width about its centre-line",
         "track in a pad's, via's or branch's copper is not coupled, nor are vias and pads",
         "copper that is not a member is at 0 V in the dielectric and in the vacuum solve (L of the members "
         "only); net-less copper is charge-neutral; a member's other copper beside its own line is left out",
@@ -1233,8 +1335,10 @@ def _with_lumps(s: CoupledSection, of) -> GroupMatrices:
         reliable = reliable and q.error_reliable
     if s.no_reference:
         reasons["no copper of a confirmed reference in a cut"] = None
+    if s.unsure:
+        reasons[s.unsure] = None
     return replace(m, l_error_h_per_m=_frozen(l_err), c_error_f_per_m=_frozen(c_err),
-                   error_reliable=reliable and not s.no_reference, reason="; ".join(reasons))
+                   error_reliable=reliable and not s.no_reference and not s.unsure, reason="; ".join(reasons))
 
 
 def group_matrices(section: CoupledSection, settings: ExtractorSettings, *,
