@@ -1,0 +1,146 @@
+{
+ "kind": "si_pair",
+ "project": "si-coupled.coppernicus.yml",
+ "board": "si-coupled.kicad_pcb",
+ "verdict": "pass",
+ "verdict_note": "",
+ "failed": [],
+ "not_judged": [],
+ "pairs": [
+  {
+   "name": "CLK",
+   "p": {
+    "channel": "CLK_P",
+    "nets": [
+     "CLK_P"
+    ],
+    "driver": "U3.1",
+    "receivers": [
+     "U4.1"
+    ],
+    "length_mm": 50.0,
+    "delay_s": 3.1e-10
+   },
+   "n": {
+    "channel": "CLK_N",
+    "nets": [
+     "CLK_N"
+    ],
+    "driver": "U3.2",
+    "receivers": [
+     "U4.2"
+    ],
+    "length_mm": 52.0,
+    "delay_s": 3.22e-10
+   },
+   "verdict": "pass",
+   "verdict_note": "",
+   "profile": [
+    {
+     "index": 0,
+     "start_mm": 2.0,
+     "end_mm": 48.0,
+     "length_mm": 46.0,
+     "layer": "F.Cu",
+     "coupled": true,
+     "width_p_mm": 0.15,
+     "width_n_mm": 0.15,
+     "gap_mm": 0.2,
+     "zodd_ohm": 50.6,
+     "zeven_ohm": 66.0,
+     "zdiff_ohm": 101.2,
+     "zcm_ohm": 33.0,
+     "zdiff_error_ohm": 2.1,
+     "zcm_error_ohm": 0.9,
+     "error_reliable": true,
+     "symmetric": true,
+     "verdict": "pass"
+    }
+   ],
+   "limits": {
+    "zdiff_min_ohm": 90.0,
+    "zdiff_max_ohm": 110.0,
+    "zcm_min_ohm": null,
+    "zcm_max_ohm": null,
+    "skew_max_s": 2e-11
+   },
+   "coupled_length_mm": 46.0,
+   "uncoupled_length_p_mm": 4.0,
+   "uncoupled_length_n_mm": 6.0,
+   "length_difference_mm": 2.0,
+   "delay_difference_s": 1.2e-11,
+   "across_parts": [
+    {
+     "ref": "R9",
+     "resistance_ohm": 100.0,
+     "pins": [
+      "U4.1",
+      "U4.2"
+     ]
+    }
+   ],
+   "corners": {
+    "typ": {
+     "step_s": 6.25e-12,
+     "step_error_v": 0.002,
+     "receivers": [
+      {
+       "probe_p": "U4.1",
+       "probe_n": "U4.2",
+       "v_diff_high_v": 1.9,
+       "v_diff_low_v": -1.9,
+       "cm_peak_to_peak_v": 0.08,
+       "skew_s": 1.2e-11,
+       "skew_reliable": true,
+       "skew_reason": ""
+      }
+     ]
+    }
+   },
+   "verdicts": [
+    {
+     "pair": "CLK",
+     "item": "zdiff_ohm",
+     "value": 101.2,
+     "value_error": 2.1,
+     "limit": [
+      90.0,
+      110.0
+     ],
+     "limit_kind": "range",
+     "source": {
+      "kind": "user",
+      "name": "zdiff_min_ohm, zdiff_max_ohm",
+      "citation": null,
+      "text": "the user's limits"
+     },
+     "verdict": "pass",
+     "reason": "",
+     "section": 0
+    }
+   ],
+   "waveform_csv": "",
+   "waveform_png": "",
+   "zdiff_png": "",
+   "technical_trial": true,
+   "assumptions": [
+    "P and N are driven by two complementary single-ended buffers."
+   ],
+   "warnings": []
+  }
+ ],
+ "assumptions": [],
+ "warnings": [],
+ "versions": {},
+ "estimate": {
+  "pairs": []
+ },
+ "stats": {},
+ "extraction_mode": {
+  "mode": "quick",
+  "text": ""
+ },
+ "super_quick": false,
+ "disclaimer": null,
+ "summary_file": ""
+}

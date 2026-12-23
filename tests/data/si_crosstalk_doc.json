@@ -1,0 +1,391 @@
+{
+ "kind": "si_crosstalk",
+ "project": "si-coupled.coppernicus.yml",
+ "board": "si-coupled.kicad_pcb",
+ "verdict": "not_judged",
+ "verdict_note": "",
+ "failed": [],
+ "not_judged": [
+  {
+   "group": "DATA0",
+   "item": "held_level_v",
+   "probe": "U2.1",
+   "corner": "typ",
+   "victim_state": "low",
+   "aggressor_edge": "rising",
+   "value": 0.31,
+   "value_with_errors": 0.348,
+   "limit": 0.8,
+   "limit_kind": "max",
+   "source": {
+    "kind": "user",
+    "name": "vinl_v",
+    "citation": null,
+    "text": "the user's vinl_v"
+   },
+   "verdict": "not_judged",
+   "reason": "AGG3: its drive is assumed (no confirmed channel)"
+  }
+ ],
+ "groups": [
+  {
+   "name": "DATA0",
+   "victim": {
+    "name": "DATA0",
+    "kind": "channel",
+    "nets": [
+     "DATA0"
+    ],
+    "driver": "U1.1",
+    "receivers": [
+     "U2.1"
+    ]
+   },
+   "verdict": "not_judged",
+   "verdict_note": "",
+   "aggressors": [
+    {
+     "net": "AGG1",
+     "channel": "AGG1",
+     "state": "simulated",
+     "reason": "",
+     "swing_v": 3.3,
+     "rise_s": 1.25e-10,
+     "drive_source": "channel AGG1",
+     "drive_assumed": false,
+     "next_v": 0.22,
+     "fext_v": -0.11,
+     "peak_v": 0.22,
+     "error_v": 0.011000000000000001,
+     "error_reliable": true,
+     "coupled_length_mm": 30.0,
+     "sections": [
+      {
+       "start_mm": 5.0,
+       "end_mm": 35.0,
+       "layer": "F.Cu",
+       "gap_mm": 0.2,
+       "kb": 0.066667,
+       "kf_s_per_m": -1e-10,
+       "next_v": 0.22,
+       "fext_v": -0.11
+      }
+     ]
+    },
+    {
+     "net": "AGG2",
+     "channel": "AGG2",
+     "state": "simulated",
+     "reason": "",
+     "swing_v": 3.3,
+     "rise_s": 1.25e-10,
+     "drive_source": "channel AGG2",
+     "drive_assumed": false,
+     "next_v": 0.08,
+     "fext_v": -0.04,
+     "peak_v": 0.08,
+     "error_v": 0.004,
+     "error_reliable": true,
+     "coupled_length_mm": 30.0,
+     "sections": [
+      {
+       "start_mm": 5.0,
+       "end_mm": 35.0,
+       "layer": "F.Cu",
+       "gap_mm": 0.2,
+       "kb": 0.024242,
+       "kf_s_per_m": -1e-10,
+       "next_v": 0.08,
+       "fext_v": -0.04
+      }
+     ]
+    },
+    {
+     "net": "AGG3",
+     "channel": null,
+     "state": "no_channel",
+     "reason": "not simulated: no confirmed channel",
+     "swing_v": 3.3,
+     "rise_s": 1.25e-10,
+     "drive_source": "assumed: the victim's own driver",
+     "drive_assumed": true,
+     "next_v": 0.02,
+     "fext_v": -0.01,
+     "peak_v": 0.02,
+     "error_v": 0.001,
+     "error_reliable": true,
+     "coupled_length_mm": 30.0,
+     "sections": [
+      {
+       "start_mm": 5.0,
+       "end_mm": 35.0,
+       "layer": "F.Cu",
+       "gap_mm": 0.2,
+       "kb": 0.006061,
+       "kf_s_per_m": -1e-10,
+       "next_v": 0.02,
+       "fext_v": -0.01
+      }
+     ]
+    },
+    {
+     "net": "CFG0",
+     "channel": null,
+     "state": "quiet",
+     "reason": "declared quiet by the user",
+     "swing_v": 3.3,
+     "rise_s": 1.25e-10,
+     "drive_source": "assumed: the victim's own driver",
+     "drive_assumed": true,
+     "next_v": 0.01,
+     "fext_v": -0.005,
+     "peak_v": 0.01,
+     "error_v": 0.0005,
+     "error_reliable": true,
+     "coupled_length_mm": 30.0,
+     "sections": [
+      {
+       "start_mm": 5.0,
+       "end_mm": 35.0,
+       "layer": "F.Cu",
+       "gap_mm": 0.2,
+       "kb": 0.00303,
+       "kf_s_per_m": -1e-10,
+       "next_v": 0.01,
+       "fext_v": -0.005
+      }
+     ]
+    }
+   ],
+   "max_aggressors": 4,
+   "left_out_total_v": 0.021,
+   "unseen_bound_v": 0.003,
+   "runs": [
+    {
+     "corner": "typ",
+     "victim_state": "low",
+     "aggressor_edge": "rising",
+     "label": "typ, victim low, aggressors rising",
+     "step_s": 6.25e-12,
+     "step_error_v": 0.002,
+     "ends": [
+      {
+       "probe": "U1.1",
+       "end": "near",
+       "level_v": 0.0,
+       "peak_above_v": 0.31,
+       "t_above_s": 1.2e-09,
+       "peak_below_v": 0.10333333333333333,
+       "t_below_s": 1.5e-09,
+       "end_offset_v": 0.0,
+       "ended": true
+      },
+      {
+       "probe": "U2.1",
+       "end": "far",
+       "level_v": 0.0,
+       "peak_above_v": 0.31,
+       "t_above_s": 1.2e-09,
+       "peak_below_v": 0.10333333333333333,
+       "t_below_s": 1.5e-09,
+       "end_offset_v": 0.0,
+       "ended": true
+      }
+     ]
+    },
+    {
+     "corner": "typ",
+     "victim_state": "low",
+     "aggressor_edge": "falling",
+     "label": "typ, victim low, aggressors falling",
+     "step_s": 6.25e-12,
+     "step_error_v": 0.002,
+     "ends": [
+      {
+       "probe": "U1.1",
+       "end": "near",
+       "level_v": 0.0,
+       "peak_above_v": 0.12,
+       "t_above_s": 1.2e-09,
+       "peak_below_v": 0.04,
+       "t_below_s": 1.5e-09,
+       "end_offset_v": 0.0,
+       "ended": true
+      },
+      {
+       "probe": "U2.1",
+       "end": "far",
+       "level_v": 0.0,
+       "peak_above_v": 0.12,
+       "t_above_s": 1.2e-09,
+       "peak_below_v": 0.04,
+       "t_below_s": 1.5e-09,
+       "end_offset_v": 0.0,
+       "ended": true
+      }
+     ]
+    },
+    {
+     "corner": "typ",
+     "victim_state": "high",
+     "aggressor_edge": "rising",
+     "label": "typ, victim high, aggressors rising",
+     "step_s": 6.25e-12,
+     "step_error_v": 0.002,
+     "ends": [
+      {
+       "probe": "U1.1",
+       "end": "near",
+       "level_v": 3.3,
+       "peak_above_v": 0.11,
+       "t_above_s": 1.2e-09,
+       "peak_below_v": 0.03666666666666667,
+       "t_below_s": 1.5e-09,
+       "end_offset_v": 0.0,
+       "ended": true
+      },
+      {
+       "probe": "U2.1",
+       "end": "far",
+       "level_v": 3.3,
+       "peak_above_v": 0.11,
+       "t_above_s": 1.2e-09,
+       "peak_below_v": 0.03666666666666667,
+       "t_below_s": 1.5e-09,
+       "end_offset_v": 0.0,
+       "ended": true
+      }
+     ]
+    },
+    {
+     "corner": "typ",
+     "victim_state": "high",
+     "aggressor_edge": "falling",
+     "label": "typ, victim high, aggressors falling",
+     "step_s": 6.25e-12,
+     "step_error_v": 0.002,
+     "ends": [
+      {
+       "probe": "U1.1",
+       "end": "near",
+       "level_v": 3.3,
+       "peak_above_v": 0.3,
+       "t_above_s": 1.2e-09,
+       "peak_below_v": 0.09999999999999999,
+       "t_below_s": 1.5e-09,
+       "end_offset_v": 0.0,
+       "ended": true
+      },
+      {
+       "probe": "U2.1",
+       "end": "far",
+       "level_v": 3.3,
+       "peak_above_v": 0.3,
+       "t_above_s": 1.2e-09,
+       "peak_below_v": 0.09999999999999999,
+       "t_below_s": 1.5e-09,
+       "end_offset_v": 0.0,
+       "ended": true
+      }
+     ]
+    }
+   ],
+   "worst": {
+    "run": 0,
+    "probe": "U2.1",
+    "peak_v": 0.31
+   },
+   "noise": {
+    "simulated_v": 0.31,
+    "coupling_error_v": 0.012,
+    "step_error_v": 0.002,
+    "left_out_v": 0.021,
+    "unseen_v": 0.003,
+    "total_v": 0.348
+   },
+   "verdicts": [
+    {
+     "group": "DATA0",
+     "item": "held_level_v",
+     "probe": "U2.1",
+     "corner": "typ",
+     "victim_state": "low",
+     "aggressor_edge": "rising",
+     "value": 0.31,
+     "value_with_errors": 0.348,
+     "limit": 0.8,
+     "limit_kind": "max",
+     "source": {
+      "kind": "user",
+      "name": "vinl_v",
+      "citation": null,
+      "text": "the user's vinl_v"
+     },
+     "verdict": "not_judged",
+     "reason": "AGG3: its drive is assumed (no confirmed channel)"
+    }
+   ],
+   "sections": [
+    {
+     "index": 0,
+     "length_mm": 30.0,
+     "members": [
+      "DATA0",
+      "AGG1",
+      "AGG2"
+     ],
+     "spans": [
+      {
+       "member": "DATA0",
+       "path": 0,
+       "start_mm": 5.0,
+       "end_mm": 35.0,
+       "reversed": false
+      },
+      {
+       "member": "AGG1",
+       "path": 0,
+       "start_mm": 5.0,
+       "end_mm": 35.0,
+       "reversed": false
+      },
+      {
+       "member": "AGG2",
+       "path": 0,
+       "start_mm": 5.0,
+       "end_mm": 35.0,
+       "reversed": false
+      }
+     ],
+     "how": "line"
+    }
+   ],
+   "thresholds": {
+    "U2.1": {
+     "vinl_v": 0.8,
+     "vinh_v": 2.0
+    }
+   },
+   "waveform_csv": "",
+   "waveform_png": "",
+   "assumptions": [
+    "The aggressors start together at their drivers; other delays can be worse."
+   ],
+   "warnings": []
+  }
+ ],
+ "assumptions": [],
+ "warnings": [],
+ "versions": {},
+ "estimate": {
+  "groups": []
+ },
+ "stats": {},
+ "extraction_mode": {
+  "mode": "quick",
+  "text": ""
+ },
+ "super_quick": false,
+ "disclaimer": null,
+ "summary_file": ""
+}
