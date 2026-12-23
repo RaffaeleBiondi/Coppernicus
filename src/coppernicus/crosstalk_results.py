@@ -677,12 +677,23 @@ def group_doc(*, name: str, victim: Mapping[str, Any], aggressors: Sequence[Mapp
     verdict, failed, held = overall(entries)
     quiet = [a["net"] for a in aggressors if a.get("state") == QUIET]
     note = f"{RULE} Not counted, declared quiet by the user: {', '.join(quiet)}." if quiet else RULE
+    g["not_tried"] = _not_tried(runs)
+    note = f"{note} {g['not_tried']}".rstrip()
     g.update(verdict=verdict, verdict_note=note if runs else f"{NOTHING_SIMULATED.capitalize()}.",
              worst=worst, noise=None if noise is None else noise.to_dict(),
              ends_factor=ends_factor(g["aggressors"], g["runs"], inside_v),
              verdicts=[v.to_dict() for v in entries],
              failed=[v.to_dict() for v in failed], not_judged=[v.to_dict() for v in held])
     return g
+
+
+def _not_tried(runs: Sequence[Mapping[str, Any]]) -> str:
+    """What no run of the group tried, by its project's choice: "" when it tried all of it."""
+    held = {r["victim_state"] for r in runs}
+    out = [f"the victim held {s}" for s in ("low", "high") if s not in held]
+    if any(r["aggressor_edge"] == "fixed" for r in runs):
+        out.append("directions and delays of the aggressors other than those listed")
+    return f"Not tried: {'; '.join(out)}." if runs and out else ""
 
 
 REASONS = {SIMULATED: "", NO_CHANNEL: "not simulated: no confirmed channel",
@@ -779,6 +790,8 @@ def crosstalk_text(doc: Mapping[str, Any]) -> List[str]:
             continue
         lines.append(f"Group {g['name']}: {g['verdict'].upper()}; victim {g['victim']['name']}, "
                      f"{len(g['runs'])} run(s)")
+        if g.get("not_tried"):
+            lines.append(f"  {g['not_tried']}")
         lines.append("  neighbours, strongest first (estimated peaks):")
         lines += [_aggressor_line(a) for a in g["aggressors"]] or ["    none found"]
         lines.append(f"  not simulated: {_mv(g['left_out_total_v'])} in all; copper not looked at: at most "

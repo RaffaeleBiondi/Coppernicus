@@ -53,7 +53,13 @@ from coppernicus import signal_integrity as SI
 from coppernicus.engine import Cancelled, EngineError
 from coppernicus.engine.meshing import session as meshing
 from coppernicus.engine.si import xsection
-from coppernicus.engine.si.coupled import coupling
+from coppernicus.engine.si.coupled import (
+    coupling,
+    nets_within_reach,
+    only_via_holes,
+    track_over,
+    within_reach,
+)
 from coppernicus.engine.si.crosstalk import (
     AggressorRanking,
     Drive,
@@ -63,6 +69,13 @@ from coppernicus.engine.si.crosstalk import (
     next_peak_v,
     outside_sections,
     rank_aggressors,
+)
+from coppernicus.engine.si.discontinuities import (
+    KIND_NOTCH,
+    KIND_PLANE_SPLIT,
+    KIND_REFERENCE_CHANGE,
+    KIND_SLOT,
+    channel_discontinuities,
 )
 from coppernicus.engine.si.extract import EXTRACTOR_VERSION, default_cache
 from coppernicus.engine.si.measure import measure_quiet
@@ -524,6 +537,76 @@ def _pads_vias(plan: GroupPlan, rankings: Sequence[AggressorRanking], simulated:
     return math.fsum(x.open_end_v for x in found), math.fsum(x.inside_v for x in found)
 
 
+#: What breaks the return path under a line -> what a doubt calls it.
+BROKEN = {KIND_PLANE_SPLIT: "plane split", KIND_SLOT: "slot in the plane", KIND_NOTCH: "notch in the plane",
+          KIND_REFERENCE_CHANGE: "reference change without a stitching via"}
+
+
+def _broken_returns(ctx: Context, plans: Mapping[str, S.ChannelPlan],
+                    channels: Mapping[str, S.PreparedChannel], victims: Sequence[str],
+                    quiet: Collection[str]) -> List[str]:
+    """Where a member's reference plane is split or open under it, or changes with no stitching element found
+    for the return, and another member runs within the group's coupling reach: both returns then share a way
+    round, and that noise is in no estimate. Beside one of ``victims`` every net with a track there counts,
+    simulated or not, but those declared ``quiet`` and the reference nets. The places are those of
+    ``engine.si.discontinuities``, looked at again on the legs where the extraction found one; the clearance
+    holes of vias (``engine.si.via_holes``) have their own rule."""
+    legs = [(n, leg.index) for n, r in channels.items() for leg in r.extraction.legs
+            if any(d.kind in BROKEN for d in leg.discontinuities)]
+    if not legs:
+        return []
+    lines = {n: G.leg_lines(p) for n, p in plans.items()}
+    cutters = {n: [ctx.cutter(x.graph, x.path, plans[n].references) for x in mine]
+               for n, mine in lines.items()}
+    inside = {net for p in plans.values() for net in p.nets}
+    found = []
+    for n, leg in legs:
+        k = next(i for i, x in enumerate(lines[n]) if x.index == leg)
+        again = channel_discontinuities(ctx.board, lines[n][k].graph, cutters[n][k].default, ctx.stackup,
+                                        joined_holes=True)
+        found += [(n, k, d) for d in again.discontinuities if d.kind in BROKEN
+                  and (d.kind != KIND_REFERENCE_CHANGE or any(x.stitch is None for x in d.returns))]
+    out = []
+    for n, k, d in found:
+        cutter, a, b = cutters[n][k], d.start_mm, d.end_mm
+        if (_ends_in_a_hole(cutter, a, b) if d.kind == KIND_REFERENCE_CHANGE
+                else only_via_holes(ctx.board.snapshot, cutter, a, b, d.layers[1])):
+            continue
+        beside = tuple(x for x in within_reach(cutters, n, k, a, b, window_mm=ctx.window_mm)
+                       if not set(plans[x].nets) <= set(quiet))
+        if n in victims:
+            known = {*inside, *quiet, *(x for nets in cutter.reference_nets.values() for x in nets)}
+            beside += tuple(x for x in nets_within_reach(ctx.board.snapshot, cutter, a, b,
+                                                         window_mm=ctx.window_mm) if x not in known)
+        if beside:
+            lost = next((x for x in d.returns if x.stitch is None), None)
+            planes = (" to ".join("no reference" if p is None else " on ".join(p)
+                                  for p in (lost.from_ref, lost.to_ref)) if d.kind == KIND_REFERENCE_CHANGE
+                      else " on ".join(d.returns[0].from_ref) if d.returns else d.layers[1])
+            at = track_over(cutter, a, b)[0].centroid
+            out.append(f"channel {n}, {lines[n][k].graph.net} from {a:.3f} to {b:.3f} mm, near ({at.x:.3f}, "
+                       f"{at.y:.3f}) mm: {BROKEN[d.kind]} ({planes}) with {', '.join(beside)} beside: the "
+                       "noise of a return path they share is in no estimate")
+    return out
+
+
+def _ends_in_a_hole(cutter: Any, start_mm: float, end_mm: float) -> bool:
+    """Whether the reference changes at [``start_mm``, ``end_mm``] along a layer only because the path starts
+    or ends over a via's clearance hole, which has its own rule (``sections.ViaRim``). Not where it goes on on
+    another layer: its return must follow it there."""
+    secs = cutter.default.sections
+    before = [s for s in secs if s.end_mm <= start_mm + S.EPS_MM]
+    after = [s for s in secs if s.start_mm >= end_mm - S.EPS_MM]
+    if not before or not after or before[-1].layer != after[0].layer:
+        return False
+
+    def in_hole(side: Sequence[Any]) -> bool:              # the rest of the path, over one hole
+        return all(s.layer == side[0].layer for s in side) and any(
+            r.start_mm <= min(s.start_mm for s in side) + S.EPS_MM
+            and r.end_mm >= max(s.end_mm for s in side) - S.EPS_MM for r in cutter.via_rims)
+    return in_hole(before[::-1]) or in_hole(after)
+
+
 def _prepare(ctx: Context, plan: GroupPlan, chosen: Sequence[str], held: Sequence[str],
              specs: Sequence[RunSpec], drives: Mapping[str, Drive]) -> PreparedGroup:
     """The victim, the chosen aggressors and the lines held between them extracted, coupled and built into one
@@ -551,11 +634,12 @@ def _prepare(ctx: Context, plan: GroupPlan, chosen: Sequence[str], held: Sequenc
     plans = each(lambda n: G.with_built_legs(ctx, own.get(n) or plan.usable[n]))
     coupled = G.couple(ctx, plan.name, {n: (p, G.leg_lines(p)) for n, p in plans.items()}, victims=list(own))
     channels: Dict[str, S.PreparedChannel] = each(extracted)
+    broken = _broken_returns(ctx, plans, channels, list(own), plan.config.quiet_nets)
     ctx.forget()
     whole = [x for x in ([plan.pair] if plan.pair else []) + plan.pairs if set(x.names) <= set(channels)]
     for x in whole:
         SP.check_levels(*(channels[n] for n in x.names))
-    doubts, hidden = list(coupled.doubts), _hidden(coupled.geometry, plan, chosen)
+    doubts, hidden = [*coupled.doubts, *broken], _hidden(coupled.geometry, plan, chosen)
     with_mate = {n for x in whole for n in x.names}
     doubts += [f"channel {n}: the parts across it and its pair's other line are not in the circuit"
                for n, r in channels.items() if r.plan.across_parts and n not in with_mate]
@@ -872,6 +956,8 @@ def plan_group(board, project: Project, config: Any, plans: Mapping[str, S.Chann
                 out.no_circuit.setdefault(n, text)
         else:
             ready[ch.name] = plan
+    out.warnings += [f"quiet_nets: {n} is not a net of the board: no net is held quiet by it"
+                     for n in config.quiet_nets if n not in set(board.nets())]
     _one_per_net(board, project, out, ready, holders, own, named)
     if fixed is None:
         own_pairs = [x for x in project.si.pairs if {x.p, x.n} <= set(out.usable)]
