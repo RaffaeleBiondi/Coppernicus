@@ -93,6 +93,20 @@ def test_the_noise_of_a_group_is_the_exact_solution_of_the_pair(tmp_path, monkey
     assert by_net(g)["AGG"]["sections"][0]["path"] == 0 and 0 in held.walks["G"]
 
 
+def test_only_what_no_section_holds_is_extracted_and_the_estimate_says_so(tmp_path):
+    """The lines run side by side but for their ends: the estimate before the ranking is an upper one, the
+    result's is what was left."""
+    path = project(tmp_path, parallel("VIC", "AGG", "FAR"), ("VIC", "AGG", "FAR"))
+    before = XT.crosstalk_estimate(path, quick=True, workers=1)["groups"][0]["extraction"]
+    said = []
+    doc = XT.solve_crosstalk(path, quick=True, workers=1, out_dir=tmp_path / "out", progress=said.append)
+    after = doc["estimate"]["groups"][0]["extraction"]
+    assert "at most" in before["text"] and before["channels"] == ["VIC"]
+    assert after["channels"][0] == "VIC" and len(after["channels"]) == 3
+    assert "outside the coupled sections" in after["text"]
+    assert sum("outside the coupled sections (theirs" in t for t in said) == 3
+
+
 def test_what_no_section_holds_is_added_by_the_estimate(tmp_path, monkeypatch):
     """Over the pads at both ends there is no coupled section. Without the ranking's trace nobody can say how
     much that is, and nothing passes."""

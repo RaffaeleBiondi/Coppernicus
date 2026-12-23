@@ -155,6 +155,7 @@ def prepare(ctx: Context, plan: S.ChannelPlan, coupled: Coupled, project: Option
     cutters = {x.index: ctx.take(x.graph, x.path, plan.references) for x in leg_lines(plan)}
     return S.prepare_channel(ctx.board, project or ctx.project, plan, ctx.stackup, ctx.settings,
                              ctx.window_mm, ctx.cache, ctx.workers, ctx.progress, ctx.cancelled,
+                             lambda _, e: ctx.say(e["text"]) if e["stage"] == "extraction" else None,
                              hooks=S.RunHooks(cutters=cutters, covered=covered))
 
 

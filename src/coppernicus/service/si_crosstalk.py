@@ -55,7 +55,6 @@ from coppernicus.engine.si.crosstalk import (
 )
 from coppernicus.engine.si.extract import EXTRACTOR_VERSION, default_cache
 from coppernicus.engine.si.measure import measure_quiet
-from coppernicus.engine.si.sections import PathCutter
 from coppernicus.engine.si.topology import TRACK_KINDS
 from coppernicus.maps import safe_file_name, safe_name
 from coppernicus.project import Project, SiChannel, SiStimulus
@@ -146,7 +145,8 @@ class PreparedGroup:
     :func:`_solve_run` needs. ``hidden``: aggressor -> the nets between it and the victim, at 0 V there;
     ``doubts``: what may be missing from the circuit; ``coupling_errors``: net -> the errors of its near-end
     and far-end noise from its coupled sections and whether they are bounds (None: the ranking's stand);
-    ``pads_vias_v`` and ``inside_v``: :func:`_pads_vias`'s."""
+    ``pads_vias_v`` and ``inside_v``: :func:`_pads_vias`'s; ``extraction``: as :func:`_extraction_estimate`,
+    of every line in the circuit, outside the coupled sections."""
     thresholds: Dict[str, Dict[str, Any]]
     transient: Dict[str, Any]
     levels_v: Tuple[float, float]              # the victim driver's low and high
@@ -160,6 +160,7 @@ class PreparedGroup:
     coupling_errors: Optional[Dict[str, Tuple[float, float, bool]]] = None
     pads_vias_v: Optional[float] = None
     inside_v: Optional[float] = None
+    extraction: Optional[Dict[str, Any]] = None    # what was left to extract, counted before it was
 
 
 @dataclass
@@ -238,15 +239,21 @@ def _extraction_estimate(ctx: Context, plan: GroupPlan) -> Dict[str, Any]:
     ``service.si.extraction_estimate``'s): the victim's and the listed aggressors'."""
     known = [plan.victim, *(plan.usable[m.channel] for m in plan.fixed or ())]
     each = [S.extraction_estimate(ctx.board, p, ctx.stackup, ctx.settings, ctx.window_mm, ctx.cache,
-                                  ctx.workers, cancelled=ctx.cancelled) for p in known]
+                                  ctx.workers, cancelled=ctx.cancelled,
+                                  cutters={x.index: ctx.cutter(x.graph, x.path, p.references)
+                                           for x in G.leg_lines(p)}) for p in known]
     more = "" if plan.fixed is not None else ", then each aggressor the ranking chooses"
     upper = "at most: only what no coupled section holds is extracted, known once the neighbours are ranked"
-    return {"channels": [p.name for p in known],
-            "to_solve_by_channel": [e["total_to_solve_count"] for e in each],
+    return _in_all([p.name for p in known], each,
+                   f"; {upper}; not counted: the ranking's cuts and the coupled sections{more}")
+
+
+def _in_all(names: Sequence[str], each: Sequence[Mapping[str, Any]], more: str) -> Dict[str, Any]:
+    """The channels' extraction estimates as the group's."""
+    return {"channels": list(names), "to_solve_by_channel": [e["total_to_solve_count"] for e in each],
             "total_to_solve_count": sum(e["total_to_solve_count"] for e in each),
             "time_s": math.fsum(e["time_s"] for e in each), "workers": each[0]["workers"],
-            "text": "; ".join(f"{p.name}: {e['text']}" for p, e in zip(known, each))
-                    + f"; {upper}; not counted: the ranking's cuts and the coupled sections{more}"}
+            "text": "; ".join(f"{n}: {e['text']}" for n, e in zip(names, each)) + more}
 
 
 def _rank_legs(plan: GroupPlan) -> List[Any]:
@@ -286,8 +293,7 @@ def _rank(ctx: Context, plan: GroupPlan) -> AggressorRanking:
               else Drive(other.swing_v, other.edge_10_90_s / 0.8, "other_nets of the group", False))
     plan.largest_swing_v = max(d.swing_v for d in (others or victim, *drives.values()))
     ranking = rank_aggressors(
-        [PathCutter(ctx.board, leg.graph, leg.path, plan.victim.references, ctx.stackup,
-                    cancelled=ctx.cancelled) for leg in legs], victim,
+        [ctx.cutter(leg.graph, leg.path, plan.victim.references).over(()) for leg in legs], victim,
         channels={n: name for name, p in plan.usable.items() for n in p.nets}, drives=drives,
         other_nets=others,
         quiet_nets=plan.config.quiet_nets, max_aggressors=min(plan.config.max_aggressors, MAX_MEMBERS - 1),
@@ -419,7 +425,9 @@ def _prepare(ctx: Context, plan: GroupPlan, chosen: Sequence[str], held: Sequenc
         assumptions=[*coupled.geometry.assumptions, *built.assumptions,
                      *([f"{', '.join(held)}: in the circuit, held low by its own driver"] if held else [])],
         warnings=[*(f"{n}: {w}" for n, r in channels.items() for w in S.channel_warnings(r)),
-                  *coupled.geometry.warnings, *built.warnings], engine=engine)
+                  *coupled.geometry.warnings, *built.warnings], engine=engine,
+        extraction=_in_all(list(channels), [r.extracted[0] for r in channels.values()],
+                           "; not counted: the ranking's cuts and the coupled sections"))
 
 
 def _circuit(ctx: Context, prepared: PreparedGroup, spec: RunSpec) -> Any:
@@ -757,7 +765,8 @@ def _prepared(ctx: Context, g: _Group, said: S.Said, corner: Optional[str] = Non
     g.prepared = _prepare(ctx, g.plan, g.chosen, g.held, g.specs, drives)
     if g.prepared.engine is not None:
         g.prepared.pads_vias_v, g.prepared.inside_v = _pads_vias(g.plan, g.ranking, g.prepared.engine)
-    g.estimate = dict(g.estimate, transient=g.prepared.transient, run_count=len(g.specs))
+    g.estimate = dict(g.estimate, transient=g.prepared.transient, run_count=len(g.specs),
+                      extraction=g.prepared.extraction or g.estimate["extraction"])
     if said is not None:
         said(g.plan.name, dict(g.estimate, stage="transient",
                                text=f"{g.plan.name}: {g.prepared.transient['text']}"))
@@ -852,6 +861,7 @@ def crosstalk_estimate(project, group: Union[str, Sequence[str], None] = None, *
         ctx = _context(proj, board, path.name, quick, super_quick, target_pct, workers)
         for p in plans:
             g = _attempt(p.name, blocked, lambda p=p: _estimated(ctx, _Group(p), None))
+            ctx.forget()
             if g is not None:
                 out.append(g.estimate)
     if not out:
@@ -894,7 +904,13 @@ def solve_crosstalk(project, group: Union[str, Sequence[str], None] = None, *, f
                 kept.append(g)
         return kept
     with session.solving():
-        groups = each([_Group(p) for p in plans], lambda g: _ranked(ctx, _estimated(ctx, g, said)))
+        def ranked(g: _Group) -> _Group:
+            try:
+                return _ranked(ctx, _estimated(ctx, g, said))
+            finally:
+                if len(plans) > 1:                     # not the walks of every group at once
+                    ctx.forget()
+        groups = each([_Group(p) for p in plans], ranked)
         if not find_only:
             groups = each(groups, lambda g: _prepared(ctx, g, said))
             big = [g for g in groups if g.prepared is not None and S.too_large(g.estimate)]

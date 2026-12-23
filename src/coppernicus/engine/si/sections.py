@@ -2500,7 +2500,8 @@ class PathCutter:
         """This cutter for work on ``spans`` of the path alone (start, end, mm; in order, apart): the same
         sections and cuts, but :meth:`sections_over` inside a span walks a wider window over that span only,
         or over what :meth:`walk_ahead` named, never the whole path. What it takes stays its own (this
-        cutter keeps its default walk and no more)."""
+        cutter keeps its default walk and no more), so ``over(())`` is a cutter whose other windows go with
+        it."""
         out = copy.copy(self)
         out._over = tuple((float(a), float(b)) for a, b in spans)
         out._over_walks = {}
