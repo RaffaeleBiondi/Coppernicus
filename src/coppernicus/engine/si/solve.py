@@ -81,6 +81,18 @@ Ringing (:func:`ringing_scan`)
     (an alternation a tenth of what the estimate may already carry) it is reported (``ringing``,
     an assumption) and never costs a halving; the same floor holds in rule D's reused run.
 
+Peak of a victim (``peak_probes``, 0.7.0)
+    A step error of 1 % of the swing can be as large as the noise on a quiet line. With
+    ``peak_probes`` (a victim's nodes) the acceptance also takes the largest |v(t) - v(0)| over them
+    (the noise peak; the victim is at rest at t = 0) and the step's error there: the largest of the
+    h vs h/2 difference at those probes, the third run's there, and the lines' interpolation bound
+    (over every line: an aggressor's wave enters the victim through the coupled modes). While that
+    error is above both :data:`PEAK_ERROR_SHARE` (5 %) of the peak and :data:`PEAK_ERROR_FLOOR_V`
+    (1 mV), the step halves again, within the run budget and as long as two halvings still take a
+    tenth off it. The error is reported in V (``peak_error_v``), to be added to the noise;
+    ``peak_within_target`` False says the halving stopped before. Without ``peak_probes`` nothing
+    changes.
+
 Budget (:class:`RunBudget`)
     A pair (with its third run) is run only when its grid steps and its memory, estimated before
     it runs (:func:`estimate_run`: recorded waveforms, sampled sources and line waves, the
@@ -147,6 +159,9 @@ ARPACK_TOL = 1e-10                     # relative accuracy of the eigenvalues
 ARPACK_MAXITER = 20000
 EIG_ZERO_REL = 1e3 * np.finfo(float).eps   # |mu| below this times the largest: a constrained state
 SHIFTS_PER_S = (0.0, 1e10, 1e11, 1e12)     # sigma tried in turn while G + sigma C is singular
+PEAK_ERROR_SHARE = 0.05                # a victim's step error: at most this share of its noise peak ...
+PEAK_ERROR_FLOOR_V = 1e-3              # ... or this much (V), whichever is larger
+PEAK_MIN_GAIN = 0.9                    # two halvings must bring the victim's error below this share of it
 DEFAULT_MAX_STEPS = 4_000_000          # a run budget (policy, not physics): grid steps of one pair
 DEFAULT_MEMORY_BYTES = 8 * 2 ** 30     # where this machine's memory cannot be read
 IBIS_CLAMP_SUFFIXES = (".power_clamp", ".gnd_clamp")
@@ -284,6 +299,11 @@ class AcceptedTransient:
     reused: bool = False
     # the ringing floor, V: an alternation below it is reported, never halved (RINGING_FLOOR_SHARE)
     ringing_floor_v: float = math.nan
+    # the victim's noise peak (V) and its node, and the step's error there (V); None: no peak_probes
+    peak_v: Optional[float] = None
+    peak_probe: Optional[str] = None
+    peak_error_v: Optional[float] = None
+    peak_within_target: Optional[bool] = None
 
 
 # ------------------------------------------------------------------------- edges and swings
@@ -844,16 +864,19 @@ def accept_transient(circuit: Circuit, start_step_s: float, stop_s: float, *, sw
                      waveform_error_pct_of_swing: float = WAVEFORM_ERROR_PCT_OF_SWING,
                      budget: Optional[RunBudget] = None, be_substeps: int = tr.BE_SUBSTEPS,
                      cancel: Optional[Callable[[], bool]] = None,
-                     progress: Optional[Callable[[float], None]] = None) -> AcceptedTransient:
+                     progress: Optional[Callable[[float], None]] = None,
+                     peak_probes: Optional[Sequence[str]] = None) -> AcceptedTransient:
     """The transient of ``circuit`` at a step accepted by halving from ``start_step_s`` (module
     docstring): runs to ``stop_s`` rounded up to a multiple of the start step. ``swing_v`` the
     driver's nominal swing; ``budget`` (default :class:`RunBudget`) caps each pair; ``cancel`` and
     ``progress`` go to every run (``progress`` gets a non-decreasing fraction of the work known so
-    far, 1.0 at the end). Raises :class:`BudgetExceeded` when even the first pair exceeds the
-    budget, ``Cancelled`` when cancelled, and what ``transient.simulate`` raises."""
+    far, 1.0 at the end). ``peak_probes``: a quiet victim's nodes (among the circuit's probes), whose
+    noise peak the step is judged against too. Raises :class:`BudgetExceeded` when even the first
+    pair exceeds the budget, ``Cancelled`` when cancelled, and what ``transient.simulate`` raises."""
     h0, swing, pct = _check(start_step_s, stop_s, swing_v, waveform_error_pct_of_swing)
+    peaks = _peak_probes(circuit, peak_probes)
     runner = _Runner(circuit, _rounded_stop(h0, stop_s), be_substeps, cancel, progress)
-    out = _accept(runner, h0, swing, pct, budget or RunBudget(), first=None)
+    out = _accept(runner, h0, swing, pct, budget or RunBudget(), first=None, peaks=peaks)
     runner.finish()
     return out
 
@@ -862,17 +885,24 @@ def reuse_transient(circuit: Circuit, accepted: AcceptedTransient, start_step_s:
                     swing_v: float, waveform_error_pct_of_swing: float = WAVEFORM_ERROR_PCT_OF_SWING,
                     budget: Optional[RunBudget] = None, be_substeps: int = tr.BE_SUBSTEPS,
                     cancel: Optional[Callable[[], bool]] = None,
-                    progress: Optional[Callable[[float], None]] = None) -> AcceptedTransient:
+                    progress: Optional[Callable[[float], None]] = None,
+                    peak_probes: Optional[Sequence[str]] = None) -> AcceptedTransient:
     """Rule D (module docstring): a later corner or sweep point of the run that gave ``accepted``
     (its first corner's acceptance), with its own start step ``start_step_s``: one run at
     min(accepted step, own start step), or the full acceptance when its own start step is below
-    the accepted step or its ringing scan fires (declared in its warnings)."""
+    the accepted step or its ringing scan fires (declared in its warnings). ``peak_probes``: as for
+    :func:`accept_transient`; ``accepted`` must have had them. A reused run's error at the victim is the
+    first corner's with its own interpolation bound, judged against its own peak and never halved."""
     h_own, swing, pct = _check(start_step_s, stop_s, swing_v, waveform_error_pct_of_swing)
+    peaks = _peak_probes(circuit, peak_probes)
+    if peaks and accepted.peak_error_v is None:
+        raise ValueError("peak_probes: the accepted run was not judged against a victim's peak")
     budget = budget or RunBudget()
     h_acc = float(accepted.step_s)
     if h_own < h_acc:
         out = accept_transient(circuit, h_own, stop_s, swing_v=swing, waveform_error_pct_of_swing=pct,
-                               budget=budget, be_substeps=be_substeps, cancel=cancel, progress=progress)
+                               budget=budget, be_substeps=be_substeps, cancel=cancel, progress=progress,
+                               peak_probes=peak_probes)
         return replace(out, warnings=out.warnings + (
             f"rule D: this run's own start step {h_own:.6g} s is below the first corner's accepted step "
             f"{h_acc:.6g} s, so the full acceptance was repeated for it (its error is its own)",))
@@ -885,7 +915,7 @@ def reuse_transient(circuit: Circuit, accepted: AcceptedTransient, start_step_s:
     ring = ringing_scan(res)
     floor_v = RINGING_FLOOR_SHARE * pct / 100.0 * swing
     if ring is not None and ring.amplitude_v >= floor_v:
-        out = _accept(runner, h_acc, swing, pct, budget, first=res)
+        out = _accept(runner, h_acc, swing, pct, budget, first=res, peaks=peaks)
         runner.finish()
         return replace(out, warnings=out.warnings + (
             f"rule D: the ringing scan fired at the reused step {h_acc:.6g} s ({ring.node!r} at "
@@ -914,7 +944,17 @@ def reuse_transient(circuit: Circuit, accepted: AcceptedTransient, start_step_s:
         warnings += (f"waveform error target not reached: this run's estimate {error_v:.4g} V (the first "
                      f"corner's error with this run's line-interpolation bound) is {pct_own:.3g} % of this "
                      f"run's {swing:g} V swing, target {pct:g} %",)
+    peak_fields: dict = {}
+    if peaks:
+        peak = _peak(res, peaks)
+        peak_error = max(float(accepted.peak_error_v), bound_v)
+        ok = peak_error <= _peak_limit_v(peak[0])
+        peak_fields = dict(peak_v=peak[0], peak_probe=peak[1], peak_error_v=peak_error, peak_within_target=ok)
+        assumptions += (_peak_note(peak, peak_error, h_acc),)
+        if not ok:
+            warnings += (_peak_warning(peak, peak_error, h_acc, "a reused run is not halved"),)
     return AcceptedTransient(
+        **peak_fields,
         result=res, step_s=h_acc, error_v=error_v, error_pct_of_swing=pct_own,
         within_target=within, halvings=0,
         interpolation_bound_v=bound_v, third_run=None, ringing=ring,
@@ -1000,13 +1040,51 @@ class _Runner:
             self.progress(1.0)
 
 
-def _difference(a: tr.TransientResult, b: tr.TransientResult, every_a: int,
-                every_b: int) -> Tuple[float, str, float]:
-    """The largest |a − b| over every probe at the common instants: a's samples every ``every_a``
-    and b's every ``every_b`` (the same times), with the probe and time."""
+def _peak_probes(circuit: Circuit, probes: Optional[Sequence[str]]) -> Tuple[str, ...]:
+    if probes is None:
+        return ()
+    out = (probes,) if isinstance(probes, str) else tuple(probes)
+    missing = [p for p in out if p not in circuit.probes]
+    if not out or missing:
+        raise ValueError(f"peak_probes must name probes of the circuit, got {probes!r}")
+    return out
+
+
+def _peak(res: tr.TransientResult, probes: Sequence[str]) -> Tuple[float, str, float]:
+    """The largest |v(t) − v(0)| over ``probes``, with its probe and time."""
+    best = (-1.0, "", math.nan)
+    for p in probes:
+        d = np.abs(res.node_voltages_v[p] - res.node_voltages_v[p][0])
+        k = int(np.argmax(d))
+        if d[k] > best[0]:
+            best = (float(d[k]), p, float(res.times_s[k]))
+    return best
+
+
+def _peak_limit_v(peak_v: float) -> float:
+    return max(PEAK_ERROR_SHARE * peak_v, PEAK_ERROR_FLOOR_V)
+
+
+def _peak_note(peak, error_v: float, h: float) -> str:
+    return (f"victim's peak: {peak[0]:.4g} V from rest at {peak[1]!r} (t = {peak[2]:.6g} s); the step's "
+            f"error there at h = {h:.6g} s is {error_v:.4g} V (the larger of the runs' differences "
+            f"at the victim's probes and the lines' interpolation bound), to be added to the noise")
+
+
+def _peak_warning(peak, error_v: float, h: float, why: str) -> str:
+    return (f"step error against the victim's peak not reached: {error_v:.4g} V at h = {h:.6g} s, above "
+            f"{100 * PEAK_ERROR_SHARE:g} % of the {peak[0]:.4g} V peak and {PEAK_ERROR_FLOOR_V:g} V ({why})")
+
+
+def _difference(a: tr.TransientResult, b: tr.TransientResult, every_a: int, every_b: int,
+                probes: Sequence[str] = ()) -> Tuple[float, str, float]:
+    """The largest |a − b| over every probe (or ``probes``) at the common instants: a's samples every
+    ``every_a`` and b's every ``every_b`` (the same times), with the probe and time."""
     n = min((len(a.times_s) - 1) // every_a, (len(b.times_s) - 1) // every_b) + 1
     best = (0.0, "", math.nan)
     for p, va in a.node_voltages_v.items():
+        if probes and p not in probes:
+            continue
         d = np.abs(va[: n * every_a: every_a][:n] - b.node_voltages_v[p][: n * every_b: every_b][:n])
         if d.size:
             k = int(np.argmax(d))
@@ -1016,7 +1094,7 @@ def _difference(a: tr.TransientResult, b: tr.TransientResult, every_a: int,
 
 
 def _accept(runner: _Runner, h0: float, swing: float, pct: float, budget: RunBudget,
-            first: Optional[tr.TransientResult]) -> AcceptedTransient:
+            first: Optional[tr.TransientResult], peaks: Tuple[str, ...] = ()) -> AcceptedTransient:
     circuit = runner.circuit
     taus = _time_constants_or_nan(circuit)
     delays = [d for _, d in line_delays(circuit)]
@@ -1043,6 +1121,8 @@ def _accept(runner: _Runner, h0: float, swing: float, pct: float, budget: RunBud
     coarse = first if first is not None else runner.run(h, pending_steps=runner.steps(h / 2))
     halvings = 0
     ring_extra = False
+    peak: Tuple[float, str, float] = (math.nan, "", math.nan)
+    peak_errors: List[float] = []              # the victim's step error at each step inside the target
     warnings: List[str] = list(taus.warnings)
     assumptions: List[str] = []
     while True:
@@ -1051,6 +1131,9 @@ def _accept(runner: _Runner, h0: float, swing: float, pct: float, budget: RunBud
         bound_v, bound_col, bound_t = interpolation_bound(coarse.line_waves)
         estimate_v = max(diff_v, bound_v)
         third = None
+        if peaks:
+            peak = _peak(fine, peaks)
+            peak_error = max(_difference(coarse, fine, 1, 2, peaks)[0], bound_v)
         if estimate_v <= target_v and blind(h):
             kh = _third_step(h, delays)
             if kh is None:
@@ -1065,6 +1148,11 @@ def _accept(runner: _Runner, h0: float, swing: float, pct: float, budget: RunBud
                 d_h2 = _difference(fine, extra, m_ // g8, (THIRD_RUN_DIVISIONS // 2) // g8)
                 d3 = max(d_h[0], d_h2[0])
                 third = ThirdRun(hp, k, d3, (m_ // g16) * h)
+                if peaks:
+                    peak_error = max(
+                        peak_error,
+                        _difference(coarse, extra, m_ // g16, THIRD_RUN_DIVISIONS // g16, peaks)[0],
+                        _difference(fine, extra, m_ // g8, (THIRD_RUN_DIVISIONS // 2) // g8, peaks)[0])
                 estimate_v = max(estimate_v, d3)
         if estimate_v <= target_v:
             ring = ringing_scan(coarse)
@@ -1076,6 +1164,19 @@ def _accept(runner: _Runner, h0: float, swing: float, pct: float, budget: RunBud
                 peak_mem = max(peak_mem, nxt.memory_bytes)
                 coarse, h, halvings = fine, h / 2, halvings + 1
                 continue
+            if peaks:
+                peak_errors.append(peak_error)
+                if peak_error > _peak_limit_v(peak[0]):
+                    if len(peak_errors) > 2 and peak_error > PEAK_MIN_GAIN * peak_errors[-3]:
+                        warnings.append(_peak_warning(peak, peak_error, h, "two halvings took less than a "
+                                                      "tenth off it"))
+                    elif not budget.allows(nxt):
+                        warnings.append(_peak_warning(peak, peak_error, h, "the next pair would exceed the "
+                                                      f"run budget: {nxt.steps} steps"))
+                    else:
+                        peak_mem = max(peak_mem, nxt.memory_bytes)
+                        coarse, h, halvings = fine, h / 2, halvings + 1
+                        continue
             within = True
             break
         nxt = pair_estimate(h / 2)
@@ -1119,7 +1220,14 @@ def _accept(runner: _Runner, h0: float, swing: float, pct: float, budget: RunBud
             f"common instants (every {third.common_every_s:.6g} s with the h run): largest difference "
             f"{third.difference_v:.4g} V")
     assumptions += list(taus.assumptions)
+    peak_fields: dict = {}
+    if peaks:
+        peak = _peak(coarse, peaks)
+        assumptions.append(_peak_note(peak, peak_error, h))
+        peak_fields = dict(peak_v=peak[0], peak_probe=peak[1], peak_error_v=peak_error,
+                           peak_within_target=peak_error <= _peak_limit_v(peak[0]))
     return AcceptedTransient(
+        **peak_fields,
         result=coarse, step_s=h, error_v=estimate_v, error_pct_of_swing=100.0 * estimate_v / swing,
         within_target=within, halvings=halvings, interpolation_bound_v=bound_v, third_run=third, ringing=ring,
         estimate=RunEstimate(runner.steps_done, peak_mem, runner.seconds), assumptions=tuple(assumptions),
