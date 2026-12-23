@@ -266,3 +266,55 @@ def test_the_profile_readout_names_the_pair_quantity(tmp_path):
     assert out.returncode == 0, out.stderr
     assert "Zdiff 101.2" in out.stdout and "± 2.1" in out.stdout and "gap 0.2 mm" in out.stdout
     assert "extraction target" not in out.stdout
+
+
+def marks_of(page):
+    bar = re.search(r'<div class="noisebar">(.*?)</div>', page, re.S).group(1)
+    return [(float(left), title) for left, title in
+            re.findall(r'class="lim" style="left:([\d.]+)%" title="([^"]+)"', bar)]
+
+
+def test_the_noise_bar_marks_the_room_to_the_threshold(tmp_path):
+    doc = load("si_crosstalk_doc.json")
+    top = 0.8 * 1.08
+    [(left, title)] = marks_of(xpage(tmp_path, doc))
+    assert title == "room to VIL 0.8 V" and left == pytest.approx(100 * 0.8 / top, abs=0.01)
+
+    g = doc["groups"][0]                                          # held high at 3.3 V, VIH 2 V
+    g["worst"] = {"run": 2, "probe": "U2.1", "peak_v": 0.11}
+    g["noise"].update(simulated_v=0.11, total_v=0.148)
+    g["verdicts"][0].update(victim_state="high", limit=2.0, limit_kind="min", value=3.19)
+    [(left, title)] = marks_of(xpage(tmp_path, doc))
+    assert title == "room to VIH 1.3 V" and left == pytest.approx(100 * 1.3 / (1.3 * 1.08), abs=0.01)
+
+
+def test_a_pair_with_a_section_not_judged_shows_no_pass_above_it(tmp_path):
+    doc = load("si_pair_doc.json")
+    pair = doc["pairs"][0]
+    reason = "101.2 ... 112.5 ohm straddles 110 ohm"
+    pair["profile"].append(dict(pair["profile"][0], index=1, start_mm=48.0, end_mm=50.0, length_mm=2.0,
+                                zdiff_ohm=109.5, zdiff_error_ohm=3.0, verdict="not_judged"))
+    entry = dict(pair["verdicts"][0], section=1, value=109.5, value_error=3.0, verdict="not_judged",
+                 reason=reason)
+    pair["verdicts"].append(entry)
+    pair["verdict"] = doc["verdict"] = "not_judged"
+    doc["not_judged"] = [entry]
+    page = ppage(tmp_path, doc)
+    boxes = re.findall(r'<div class="verdictbox (\w+)">', page)
+    assert boxes == ["nj", "nj"]
+    assert "NOT JUDGED" in text(row(page, "section", "1"))
+
+
+def test_a_curve_flat_but_for_rounding_gets_a_drawable_span(tmp_path):
+    """A symmetric pair's common mode: the axis must not span a rounding (its ticks never ended)."""
+    if shutil.which("node") is None:
+        pytest.skip("node is not installed")
+    js = files("coppernicus").joinpath("report_assets", "si_plots.js").read_text(encoding="utf-8")
+    block = js[js.index("// pure (no DOM"):js.index("// end pure")]
+    script = tmp_path / "pad.js"
+    script.write_text(block + "\nconst [a, b] = pad(1.65, 1.65 + 4e-16, 0.06);\n"
+                      "console.log(b - a, niceTicks(a, b, 6).length);\n", encoding="utf-8")
+    out = subprocess.run(["node", str(script)], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert out.returncode == 0, out.stderr
+    span, ticks = out.stdout.split()
+    assert float(span) > 0.01 and 1 < int(ticks) < 20

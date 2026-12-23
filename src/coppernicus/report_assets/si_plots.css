@@ -64,3 +64,5 @@ figure.board svg { display: block; width: 100%; max-height: 520px; background: v
 .board .lane { stroke: var(--plot-grid); stroke-width: 1; }
 .siplot-panel .nodata { fill: var(--muted); opacity: 0.12; }
 tr[data-net] td:first-child { white-space: nowrap; }
+.wide table { font-size: 12.5px; } .wide th, .wide td { padding: 4px 4px; }
+.wide .vb { white-space: normal; }

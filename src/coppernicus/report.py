@@ -1502,6 +1502,28 @@ def _si_xt_waves(g: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) -> str:
                     caption, _si_decimation_note(curves))
 
 
+def _si_xt_limits(g: Mapping[str, Any], run: Mapping[str, Any], probe, level) -> List[Tuple[float, str]]:
+    """The limits on the noise's own axis, for the worst run's probe: the room from the held level to the
+    receiver's threshold (``held_level_v``'s limit is a voltage, not a noise) and the user's noise_peak_v."""
+    out: Dict[str, Tuple[float, str]] = {}
+    low = run.get("victim_state") == "low"
+    held = [v for v in g.get("verdicts") or [] if v.get("item") == "held_level_v"
+            and v.get("probe") == probe and v.get("victim_state") == run.get("victim_state")]
+    held.sort(key=lambda v: v.get("corner") != run.get("corner"))              # this corner's first
+    threshold = _si_finite(held[0].get("limit")) if held else None
+    if threshold is None:
+        own = (g.get("thresholds") or {}).get(probe) or {}
+        threshold = _si_finite(own.get("vinl_v" if low else "vinh_v"))
+    if threshold is not None and _si_finite(level) is not None:
+        room = threshold - level if low else level - threshold
+        out["held"] = (room, f"room to {'VIL' if low else 'VIH'} {_si_num(room)} V")
+    for v in g.get("verdicts") or []:
+        lim = _si_finite(v.get("limit"))
+        if v.get("item") == "noise_peak_v" and lim is not None:
+            out["peak"] = (lim, f"noise_peak_v limit {_si_num(lim)} V")
+    return list(out.values())
+
+
 def _si_xt_noise(g: Mapping[str, Any]) -> str:
     """The noise of the worst run split into its parts, as one bar against the limits and as a table."""
     noise = g.get("noise")
@@ -1511,23 +1533,17 @@ def _si_xt_noise(g: Mapping[str, Any]) -> str:
     run = runs[worst["run"]] if 0 <= (worst.get("run") if worst.get("run") is not None else -1) < len(runs) \
         else {}
     level = {e.get("probe"): e.get("level_v") for e in run.get("ends", [])}.get(worst.get("probe"))
-    limits = {}                      # only limits on the noise's own axis: a noise limit, or vinl above 0 V
-    for v in g.get("verdicts") or []:
-        lim, item = _si_finite(v.get("limit")), v.get("item")
-        on_axis = item == "noise_peak_v" or (item == "held_level_v" and v.get("victim_state") == "low"
-                                             and level == 0)
-        if lim is not None and lim > 0 and v.get("limit_kind") == "max" and on_axis:
-            limits[lim] = f"{(v.get('source') or {}).get('name') or item} {_si_num(lim)} V"
+    marked = _si_xt_limits(g, run, worst.get("probe"), level)
     total = _si_finite(noise.get("total_v")) or 0.0
-    top = max([total, *limits, 1e-12]) * 1.08
+    top = max([total, *(v for v, _ in marked), 1e-12]) * 1.08
     bar = "".join(
         f'<span class="{cls}" style="width:{100 * (noise.get(key) or 0) / top:.3f}%" '
         f'title="{_si_esc(label)}: {_si_num(noise.get(key))} V"></span>'
         for key, label, cls in SI_XT_NOISE if (noise.get(key) or 0) > 0)
-    marks = "".join(f'<i class="lim" style="left:{100 * v / top:.3f}%" title="{_si_esc(t)}"></i>'
-                    for v, t in limits.items())
-    said = "; ".join(f"limit (dashed): {t}" for t in limits.values()) or \
-        "no limit of the verdicts lies on this axis: see the verdict table"
+    marks = "".join(f'<i class="lim" style="left:{100 * max(v, 0.0) / top:.3f}%" title="{_si_esc(t)}"></i>'
+                    for v, t in marked)
+    said = "; ".join(f"dashed: {t}" for _, t in marked) or \
+        "no threshold or limit is known for this run: see the verdict table"
     rows = [f'<tr data-noise="{key}"><td><span class="sw {cls}"></span>{_si_esc(label)}</td>'
             f"<td class=num>{_si_esc(_si_num(noise.get(key)))} V</td></tr>"
             for key, label, cls in SI_XT_NOISE]
@@ -1942,10 +1958,11 @@ def _si_pair_html(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) -> 
         rows.append(f'<tr data-section="{e(s.get("index"))}">'
                     f"{_si_cells(cells, (1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14))}"
                     f"<td>{_si_badge(s['verdict']) if s.get('verdict') else '–'}</td></tr>")
-    out.append(_si_table("Sections", ["Section", "From (mm)", "To (mm)", "Length (mm)", "Layer", "Coupled",
+    table = _si_table("Sections", ["Section", "From (mm)", "To (mm)", "Length (mm)", "Layer", "Coupled",
                                       "Width P (mm)", "Width N (mm)", "Gap (mm)", "Zodd (Ω)", "Zeven (Ω)",
                                       "Zdiff (Ω)", "Zdiff ± (Ω)", "Zcm (Ω)", "Zcm ± (Ω)", "Errors reliable",
-                                      "Symmetric", "Verdict"], rows))
+                                      "Symmetric", "Verdict"], rows)
+    out.append(f"<div class=wide>{table}</div>")
     limits = pair.get("limits") or {}
     skew_max = limits.get("skew_max_s")
     out.append(f"<h3>Skew and lengths</h3><p>Coupled {n(pair.get('coupled_length_mm'))} mm. Length "
