@@ -64,7 +64,7 @@ from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 import numpy as np
 import shapely
 
-from coppernicus.engine.si.coupling_error import MatrixErrors, cut_features, matrix_errors
+from coppernicus.engine.si.coupling_error import MatrixErrors, cut_features, kf_matrix, matrix_errors
 from coppernicus.engine.si.extract import (
     LINE,
     NEAR_QUANTUM_MM,
@@ -117,6 +117,9 @@ NEAR_H = 8.0
 #: every layer full, ended or missing, on one side or both: at most 0.121 % (L of a microstrip); stated with a
 #: margin.
 FAR_CHANGE_PCT = 0.2
+#: What it can move Kf, in % of the two lines' 1 / speed: L and C move together. Measured on the same cuts, a
+#: three-line stripline and striplines of Er 3.8 and 4.5: at most 0.012 % (a microstrip); inner layers 0.0004.
+FAR_KF_PCT = 0.02
 #: A varying stretch is halved while the closeness 1 / (1 + gap / h)^2 of two members changes by more than
 #: this from its middle to an end, down to MIN_PIECE_MM. The closeness only chooses where to cut: the change
 #: that is left is measured by the solves at the ends.
@@ -242,7 +245,7 @@ class CoupledGeometry:
 @dataclass(frozen=True, eq=False)
 class GroupMatrices:
     """L (H/m) and Maxwell C (F/m) of ``members``, symmetric, in their order, with the absolute error of
-    each term; ``error_reliable`` False: the errors are not a bound, ``reason`` says why. ``level``: "full",
+    each term; ``error_reliable`` False: no error here is a bound, ``reason`` says why. ``level``: "full",
     "quick" or "super_quick"."""
     members: Tuple[str, ...]
     l_h_per_m: np.ndarray
@@ -252,6 +255,8 @@ class GroupMatrices:
     error_reliable: bool
     level: str
     reason: str = ""
+    #: The absolute error of Kf (:func:`coupling`), [victim, other]; None: from L's and C's errors.
+    kf_error_s_per_m: Optional[np.ndarray] = None
 
 
 class Coupling(NamedTuple):
@@ -1205,7 +1210,7 @@ def _picked(m: MatrixErrors, entry: Mapping, conductors: Mapping[str, str]) -> G
     pick = np.ix_(order, order)
     return GroupMatrices(tuple(conductors), *(_frozen(a[pick]) for a in (
         m.l_h_per_m, m.c_f_per_m, m.l_error_h_per_m, m.c_error_f_per_m)), m.error_reliable, entry["level"],
-        m.reason)
+        m.reason, None if m.kf_error_s_per_m is None else _frozen(m.kf_error_s_per_m[pick]))
 
 
 def _conductors(cut: Cut, nets: Mapping[str, str]) -> Dict[str, str]:
@@ -1254,7 +1259,8 @@ def _cuts_of(x) -> List[Cut]:
 
 def _stretch(x, nets: Mapping[str, str], of) -> GroupMatrices:
     """The matrices of a section's or lump's middle cut; in the errors, the change to its end cuts and the
-    part of far copper."""
+    part of far copper. Kf's own error is the largest of the cuts': where Cm and Lm cancel in the middle
+    they need not at an end."""
     m = of(x.cut, nets)
     l_err, c_err = np.array(m.l_error_h_per_m), np.array(m.c_error_f_per_m)
     ends = [of(c, nets) for c in (x.cut_start, x.cut_end) if c is not None]
@@ -1264,8 +1270,15 @@ def _stretch(x, nets: Mapping[str, str], of) -> GroupMatrices:
     if x.far_changes:
         for err, a in ((l_err, m.l_h_per_m), (c_err, m.c_f_per_m)):
             err += FAR_CHANGE_PCT / 100.0 * np.sqrt(np.outer(np.diag(a), np.diag(a)))
+    kf, kf_err = kf_matrix(m.l_h_per_m, m.c_f_per_m), np.max([e.kf_error_s_per_m for e in (m, *ends)], axis=0)
+    if ends:
+        kf_err += np.max([np.abs(kf_matrix(e.l_h_per_m, e.c_f_per_m) - kf) for e in ends], axis=0)
+    if x.far_changes:
+        slow = np.sqrt(np.diag(m.l_h_per_m) * np.diag(m.c_f_per_m))
+        kf_err += FAR_KF_PCT / 100.0 * np.sqrt(np.outer(slow, slow))
     reasons = dict.fromkeys(e.reason for e in (m, *ends) if e.reason)
-    return replace(m, l_error_h_per_m=l_err, c_error_f_per_m=c_err, reason="; ".join(reasons),
+    return replace(m, l_error_h_per_m=l_err, c_error_f_per_m=c_err, kf_error_s_per_m=kf_err,
+                   reason="; ".join(reasons),
                    error_reliable=all(e.error_reliable for e in (m, *ends)))
 
 
@@ -1275,6 +1288,7 @@ def _with_lumps(s: CoupledSection, of) -> GroupMatrices:
     its own change (and what its errors have more than the section's); all lumps of one sign."""
     m = _stretch(s, s.net_of, of)
     l_err, c_err = np.array(m.l_error_h_per_m), np.array(m.c_error_f_per_m)
+    kf, kf_err = kf_matrix(m.l_h_per_m, m.c_f_per_m), np.array(m.kf_error_s_per_m)
     reasons, reliable = dict.fromkeys([m.reason] if m.reason else []), m.error_reliable
     for x in s.lumps:
         q, share = _stretch(x, s.net_of, of), min(x.length_mm / s.length_mm, 1.0)
@@ -1282,6 +1296,8 @@ def _with_lumps(s: CoupledSection, of) -> GroupMatrices:
                           + np.maximum(q.l_error_h_per_m - m.l_error_h_per_m, 0.0))
         c_err += share * (np.abs(q.c_f_per_m - m.c_f_per_m)
                           + np.maximum(q.c_error_f_per_m - m.c_error_f_per_m, 0.0))
+        kf_err += share * (np.abs(kf_matrix(q.l_h_per_m, q.c_f_per_m) - kf)
+                           + np.maximum(q.kf_error_s_per_m - m.kf_error_s_per_m, 0.0))
         reasons.update(dict.fromkeys([q.reason] if q.reason else []))
         reliable = reliable and q.error_reliable
     if s.no_reference:
@@ -1289,7 +1305,8 @@ def _with_lumps(s: CoupledSection, of) -> GroupMatrices:
     if s.unsure:
         reasons[s.unsure] = None
     return replace(m, l_error_h_per_m=_frozen(l_err), c_error_f_per_m=_frozen(c_err),
-                   error_reliable=reliable and not s.no_reference and not s.unsure, reason="; ".join(reasons))
+                   kf_error_s_per_m=_frozen(kf_err), reason="; ".join(reasons),
+                   error_reliable=reliable and not s.no_reference and not s.unsure)
 
 
 def group_matrices(section: CoupledSection, settings: ExtractorSettings, *,
@@ -1312,8 +1329,10 @@ def coupling(m: GroupMatrices, victim: str, other: str) -> Coupling:
     later parts of the edge at the rate 1/v_v + 1/v_a: V_near(t) = Kb (V_a(t) - V_a(t - T)), T = length
     (1/v_v + 1/v_a). Equal lines give the forms of ``tests/si_refs/crosstalk.py``. In one dielectric Kf is 0
     for two members. With more, a line between the two adds a part of second order in the coupling, which is
-    there on a line short against the edge and fades on a longer one: Kf is then too large. The errors are the
-    terms' errors carried through, all of one sign; what the weak-coupling form leaves out is not in them."""
+    there on a line short against the edge and fades on a longer one: Kf is then too large. Kb's error is the
+    terms' errors carried through, all of one sign; Kf's is its own (``GroupMatrices.kf_error_s_per_m``), as
+    the errors of Cm and Lm mostly cancel. Neither is a bound where ``m.error_reliable`` is False, nor holds
+    what the weak-coupling form leaves out."""
     for name in (victim, other):
         if name not in m.members:
             raise ValueError(f"{name!r} is not a member of this section ({', '.join(m.members)})")
@@ -1329,7 +1348,8 @@ def coupling(m: GroupMatrices, victim: str, other: str) -> Coupling:
     error = dc[i, j] * z_v + abs(by_c) * rel_v + dl[i, j] / z_a + abs(by_l) * rel_a
     kb = 0.5 * (by_c + by_l) / trip
     kb_error = 0.5 * error / trip + abs(kb) * (slow_v * rel_v + slow_a * rel_a) / trip
-    return Coupling(float(kb), float(0.5 * (by_c - by_l)), float(kb_error), float(0.5 * error), 1.0 / slow_v,
+    kf_error = 0.5 * error if m.kf_error_s_per_m is None else m.kf_error_s_per_m[i, j]
+    return Coupling(float(kb), float(0.5 * (by_c - by_l)), float(kb_error), float(kf_error), 1.0 / slow_v,
                     1.0 / slow_a)
 
 

@@ -336,12 +336,15 @@ def test_a_line_that_faces_no_plane_is_never_reliable(monkeypatch, tmp_path):
     assert any(cp.NO_FACING_PLANE in t for t in g.issues)
     m = cp.group_matrices(max(g.sections, key=lambda s: s.length_mm), QUICK, cache=_cache(tmp_path))
     assert not m.error_reliable and cp.NO_FACING_PLANE in m.reason
+    assert m.kf_error_s_per_m[0, 1] > 0                     # stated, and under the same flag
 
 
-def test_a_window_given_below_thirty_heights_is_said(monkeypatch):
+def test_a_window_given_below_thirty_heights_is_said(monkeypatch, tmp_path):
     members = _deep(monkeypatch, 0.5)
     g = cp.coupled_geometry(members, window_mm=30 * GAP)
     assert [s.unsure for s in g.sections] == [cp.NARROW_WINDOW]
+    m = cp.group_matrices(g.sections[0], QUICK, cache=_cache(tmp_path))
+    assert not m.error_reliable and m.reason == cp.NARROW_WINDOW and m.kf_error_s_per_m[0, 1] > 0
     assert [s.unsure for s in cp.coupled_geometry(members, window_mm=20.0).sections] == [""]
 
 
@@ -509,6 +512,8 @@ def test_homogeneous_stripline_has_no_forward_coupling(tmp_path):
     for v, a in (("A", "B"), ("B", "A")):
         k = cp.coupling(m, v, a)
         assert abs(k.kf_s_per_m) * 2 * k.speed_m_per_s <= 1e-9
+        # The errors of Cm and Lm cancel too: far copper's part is left, not L's and C's errors.
+        assert 0 < k.kf_error_s_per_m * k.speed_m_per_s <= 1.01 * cp.FAR_KF_PCT / 100
 
 
 @needs_rust
@@ -639,6 +644,8 @@ def test_a_varying_stretch_carries_its_variation_in_the_error(tmp_path):
         end = cp.cut_matrices(cut, sec.net_of, SUPER_QUICK, cache=cache)
         assert np.all(np.abs(end.l_h_per_m - m.l_h_per_m) <= m.l_error_h_per_m * (1 + 1e-9))
         assert np.all(np.abs(end.c_f_per_m - m.c_f_per_m) <= m.c_error_f_per_m * (1 + 1e-9))
+        change = np.abs(cp.kf_matrix(end.l_h_per_m, end.c_f_per_m) - cp.kf_matrix(m.l_h_per_m, m.c_f_per_m))
+        assert np.all(change + end.kf_error_s_per_m <= m.kf_error_s_per_m * (1 + 1e-9)) and change[0, 1] > 0
 
 
 def _antipads(b):
@@ -692,6 +699,15 @@ def test_the_errors_cover_what_lumping_leaves_out(name, tmp_path, monkeypatch):
             off, stated = np.abs(mean - getattr(m, f)), getattr(m, e) - getattr(alone, e)
             assert np.all(off <= stated * (1 + 1e-6) + 1e-9 * np.abs(mean))
             assert np.all(stated > 0)
+        # Kf too: of the mean L and C, and the mean of the cuts' own
+        at = np.array([cp.kf_matrix(t.l_h_per_m, t.c_f_per_m) for _, t in parts])
+        mean = np.tensordot([d / (b - a) for d, _ in parts], at, axes=1)
+        of_mean = cp.kf_matrix(*(sum(d * getattr(t, f) for d, t in parts) / (b - a)
+                                 for f in ("l_h_per_m", "c_f_per_m")))
+        stated = m.kf_error_s_per_m - alone.kf_error_s_per_m
+        for x in (mean, of_mean):
+            off = np.abs(x - cp.kf_matrix(m.l_h_per_m, m.c_f_per_m))
+            assert np.all(off <= stated * (1 + 1e-6) + 1e-9 * np.abs(x).max()) and stated[0, 1] > 0
         checked += 1
     assert checked
 
@@ -753,6 +769,10 @@ def test_far_copper_moves_less_than_stated(case):
         section = X.cut_cross_section(_far_cut(FAR_CASES[case], state, near)).section
         m = solve(section, resolved(section, QUICK.mesh).refined(0.5))
         got.append((np.linalg.inv(m.c0_f_per_m), np.asarray(m.c_f_per_m)))
+    ell, c = got[1][0] * mu_0 * epsilon_0, got[1][1]
+    slow = np.sqrt(np.diag(ell) * np.diag(c))
+    kf = np.array([cp.kf_matrix(x * mu_0 * epsilon_0, y) for x, y in got])
+    assert 1.5 * 100 * (np.ptp(kf, axis=0) / np.sqrt(np.outer(slow, slow))).max() <= cp.FAR_KF_PCT
     for a in map(np.array, zip(*got)):
         own = np.sqrt(np.diag(a[1]))
         change = 100 * ((a.max(axis=0) - a.min(axis=0)) / np.outer(own, own)).max()
