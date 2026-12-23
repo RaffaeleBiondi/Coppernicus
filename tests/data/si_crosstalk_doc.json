@@ -68,9 +68,12 @@
        "kb": 0.066667,
        "kf_s_per_m": -1e-10,
        "next_v": 0.22,
-       "fext_v": -0.11
+       "fext_v": -0.11,
+       "path": 0
       }
-     ]
+     ],
+     "elsewhere_mm": 0.0,
+     "through_v": 0.0
     },
     {
      "net": "AGG2",
@@ -96,9 +99,12 @@
        "kb": 0.024242,
        "kf_s_per_m": -1e-10,
        "next_v": 0.08,
-       "fext_v": -0.04
+       "fext_v": -0.04,
+       "path": 0
       }
-     ]
+     ],
+     "elsewhere_mm": 0.0,
+     "through_v": 0.0
     },
     {
      "net": "AGG3",
@@ -124,9 +130,12 @@
        "kb": 0.006061,
        "kf_s_per_m": -1e-10,
        "next_v": 0.02,
-       "fext_v": -0.01
+       "fext_v": -0.01,
+       "path": 0
       }
-     ]
+     ],
+     "elsewhere_mm": 0.0,
+     "through_v": 0.0
     },
     {
      "net": "CFG0",
@@ -152,9 +161,12 @@
        "kb": 0.00303,
        "kf_s_per_m": -1e-10,
        "next_v": 0.01,
-       "fext_v": -0.005
+       "fext_v": -0.005,
+       "path": 0
       }
-     ]
+     ],
+     "elsewhere_mm": 0.0,
+     "through_v": 0.0
     }
    ],
    "max_aggressors": 4,
@@ -191,7 +203,8 @@
        "end_offset_v": 0.0,
        "ended": true
       }
-     ]
+     ],
+     "merge_error_v": 0.0
     },
     {
      "corner": "typ",
@@ -223,7 +236,8 @@
        "end_offset_v": 0.0,
        "ended": true
       }
-     ]
+     ],
+     "merge_error_v": 0.0
     },
     {
      "corner": "typ",
@@ -255,7 +269,8 @@
        "end_offset_v": 0.0,
        "ended": true
       }
-     ]
+     ],
+     "merge_error_v": 0.0
     },
     {
      "corner": "typ",
@@ -287,7 +302,8 @@
        "end_offset_v": 0.0,
        "ended": true
       }
-     ]
+     ],
+     "merge_error_v": 0.0
     }
    ],
    "worst": {
@@ -298,8 +314,13 @@
    "noise": {
     "simulated_v": 0.31,
     "coupling_error_v": 0.012,
+    "merge_error_v": 0.0,
     "step_error_v": 0.002,
+    "hidden_v": 0.0,
     "left_out_v": 0.021,
+    "elsewhere_v": 0.0,
+    "chains_v": 0.0,
+    "pads_vias_v": 0.0,
     "unseen_v": 0.003,
     "total_v": 0.348
    },
@@ -371,7 +392,14 @@
    "assumptions": [
     "The aggressors start together at their drivers; other delays can be worse."
    ],
-   "warnings": []
+   "warnings": [],
+   "doubts": [],
+   "added_lines": [],
+   "hidden_aggressors": [],
+   "stripline": false,
+   "largest_swing_v": 3.3,
+   "pads_vias_v": 0.0,
+   "inside_v": 0.9
   }
  ],
  "assumptions": [],

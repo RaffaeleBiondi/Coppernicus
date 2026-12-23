@@ -13,10 +13,13 @@ from test_si_coupled import _exact_ends
 
 from coppernicus.engine import meshing
 from coppernicus.engine import synthetic as syn
+from coppernicus.engine.si import coupled
 from coppernicus.engine.si import crosstalk as K
 from coppernicus.engine.si import extract as X
 from coppernicus.engine.si import transient as tr
 from coppernicus.engine.si.circuit import MTL, Circuit, Resistor, Step, VoltageSource
+from coppernicus.engine.si.coupled import coupled_geometry
+from coppernicus.engine.si.crosstalk import coupled_lengths
 from coppernicus.engine.si.sections import PathCutter
 from coppernicus.engine.si.topology import net_graph
 from coppernicus.engine.solve import Cancelled
@@ -252,7 +255,7 @@ def cache(tmp_path):
     return X.ExtractionCache(tmp_path / "cache")
 
 
-def _board(lines=(), extra=None, length=30.0, half=12.0, w=WIDTH):
+def _board(lines=(), extra=None, length=30.0, half=12.0, w=WIDTH, hole=None):
     """The victim SIG along y = 0 (F.Cu over In1.Cu GND) and ``lines``: (net, gap mm (its sign the side),
     x0, x1), each ``w`` wide."""
     b = SyntheticBoard("aggressors", syn.si_stackup())
@@ -261,7 +264,8 @@ def _board(lines=(), extra=None, length=30.0, half=12.0, w=WIDTH):
     for net, gap, x0, x1 in lines:
         y = math.copysign(abs(gap) + w, gap)
         b.track(net, F, w, (x0, y), (x1, y))
-    b.zone("GND", IN1, box(-5.0, -half, length + 5.0, half))
+    plane = box(-5.0, -half, length + 5.0, half)
+    b.zone("GND", IN1, plane if hole is None else plane.difference(hole))
     if extra is not None:
         extra(b)
     return b.snapshot()
@@ -276,6 +280,11 @@ def _cutter(board, net="SIG", ends=(("U1", "1"), ("U2", "1"))):
 def _rank(board, cache, **kw):
     kw = {"channels": {}, "drives": {}, "other_nets": DRIVE, "cache": cache, **kw}
     return K.rank_aggressors([_cutter(board)], DRIVE, **kw)
+
+
+def _places(board, window_mm=None):
+    c = _cutter(board)
+    return K._places(c, window_mm, coupled.line_heights(c))
 
 
 def _by_net(r):
@@ -357,13 +366,13 @@ def test_each_peak_has_its_own_error_and_the_smaller_peak_s_can_be_the_larger(ca
 
     def written(cut, settings):
         nets = {c.net for c in cut.copper if c.role == "neighbour"}
-        return {"speed_m_per_s": v, "no_reference": False, "unseen": 0.0,
+        return {"speed_m_per_s": v, "z_ohm": 50.0, "no_reference": False, "unseen": 0.0,
                 "nets": {n: [kb[n], -1e-10, 0.001, 2e-10, v, area[n], 0.0, 1.0] for n in nets},
                 "links": []}
     monkeypatch.setattr(K, "_coupling_job", written)
     r = _rank(board, cache, quiet_nets=["Q"])
     a, q = _by_net(r)["A"], _by_net(r)["Q"]
-    length_m *= a.coupled_length_mm
+    length_m *= a.coupled_length_mm + syn.SiLine.PAD            # half of each end pad is past the track's end
     second = a.next_v ** 2 / DRIVE.swing_v
     assert a.next_error_v == pytest.approx(0.001 * 2 * length_m / v / DRIVE.rise_s * DRIVE.swing_v + second)
     assert a.fext_error_v == pytest.approx(2e-10 * length_m / DRIVE.rise_s * DRIVE.swing_v + second)
@@ -533,6 +542,7 @@ def test_legs_and_routes(cache):
     assert joined.items[0].fext_v == pytest.approx(sum(fext), rel=1e-9)
     assert abs(apart.items[0].fext_v) == pytest.approx(max(map(abs, fext)), rel=1e-9)
     assert max(s.end_mm for s in joined.items[0].sections) > 10.0
+    assert {s.path for s in joined.items[0].sections} == {0, 1}
     with pytest.raises(ValueError, match="routes"):
         K.rank_aggressors(legs, DRIVE, routes=[[0]], **kw)
 
@@ -546,7 +556,7 @@ def test_the_cache_workers_progress_and_cancel(cache, tmp_path):
     walk = [p for p in told if p.stage == "aggressor search"]
     n = walk[0].total
     assert [p.done for p in walk] == list(range(n + 1))
-    assert n == len({s.cut.key for s in _cutter(board).default.sections})       # each distinct cut once
+    assert n == len({p.cut.key for p in _places(board)})       # each distinct cut once
     told.clear()
     again = _rank(board, cache, progress=told.append, settings=X.ExtractorSettings(super_quick=True))
     assert again == first and all(p.done == p.from_cache == p.total for p in told)
@@ -565,3 +575,177 @@ def test_wrong_input_is_refused(cache):
             K.rank_aggressors([cutter], DRIVE, **{**kw, **change})
     with pytest.raises(ValueError, match="no path"):
         K.rank_aggressors([], DRIVE, **kw)
+
+
+# ---- pads, vias and branches; what a group's solve does not hold -------------------------------------------
+
+
+def _via_beside(b, x=15.0, gap=0.7):
+    """Net V comes from above on F.Cu, goes down a via whose pad's edge is ``gap`` from the line's, and leaves
+    the same way on B.Cu."""
+    y = WIDTH / 2 + gap + 0.3
+    b.track("V", F, WIDTH, (x, y + 8.0), (x, y))
+    b.via("V", x, y, 0.3, 0.6, (F, IN1, IN2, B))
+    b.track("V", B, WIDTH, (x, y), (x, y + 8.0))
+
+
+def _geometry(board, *nets):
+    """The coupled geometry of SIG and ``nets``, whose tracks end on pads U1.1 and U2.1 of their own."""
+    return coupled_geometry({"SIG": [_cutter(board)], **{n: [c] for n, c in nets}})
+
+
+@needs_rust
+def test_a_via_beside_the_line_is_estimated_where_the_group_has_no_section(cache):
+    def extra(b):
+        _via_beside(b)
+        b.square_pad("U3", "1", "V", 15.0, 9.1, 0.4)
+        b.square_pad("U4", "1", "V", 15.0, 9.1, 0.4, layers=(B,))
+    board = _board(extra=extra, hole=box(14.4, 0.5, 15.6, 1.7))
+    r = _rank(board, cache)
+    v = _by_net(r)["V"]
+    geometry = _geometry(board, ("V", _cutter(board, "V", (("U3", "1"), ("U4", "1")))))
+    assert not geometry.sections and coupled_lengths(geometry) == {}
+    out = K.outside_sections(r, {"V": ()})
+    rest = out.nets["V"]
+    assert rest.next_v == v.next_v > 0 and rest.fext_v == v.fext_v
+    assert rest.next_error_v >= v.next_error_v and rest.fext_error_v >= v.fext_error_v
+    assert out.open_end_v >= 2 * (v.next_v + abs(v.fext_v)) > 0
+
+
+@needs_rust
+def test_what_the_sections_cover_is_taken_out_and_the_two_parts_add_up(cache):
+    board = _board([("A", 0.3, 5.0, 25.0), ("B", -0.3, 5.0, 25.0)])
+    r = _rank(board, cache)
+    a = _by_net(r)["A"]
+    whole = K.outside_sections(r, {"A": ()}).nets["A"]
+    none = K.outside_sections(r, {"A": [(0, 0.0, 30.0)]}).nets["A"]
+    assert (whole.next_v, whole.fext_v) == (a.next_v, a.fext_v)
+    assert whole.inside_v == 0.0 and none.inside_v == pytest.approx(2 * (a.next_v + abs(a.fext_v)), rel=1e-9)
+    assert (none.next_v, none.fext_v, none.next_error_v, none.fext_error_v, none.length_mm) == (0,) * 5
+    first = K.outside_sections(r, {"A": [(0, 12.0, 30.0)]}).nets["A"]
+    last = K.outside_sections(r, {"A": [(0, -1.0, 7.0), (0, 6.0, 12.0)]}).nets["A"]     # they overlap
+    assert first.fext_v + last.fext_v == pytest.approx(a.fext_v, rel=1e-9)
+    assert first.next_v + last.next_v == pytest.approx(a.next_v, rel=1e-6)              # one ramp holds both
+    assert first.length_mm + last.length_mm == pytest.approx(a.coupled_length_mm, abs=1e-6)
+    assert K.outside_sections(r, {"NOT_THERE": ()}).nets["NOT_THERE"].next_v == 0.0
+    assert K.outside_sections(r, {}).nets == {} and K.outside_sections(r, {}).open_end_v == 0.0
+    with pytest.raises(ValueError, match="leg"):
+        K.outside_sections(r, {"A": [(3, 0.0, 1.0)]})
+
+
+@needs_rust
+def test_other_copper_of_a_covered_net_still_counts(cache):
+    """The net's track runs beside the line and ends in a via: the section holds the track alone."""
+    def with_via(b):
+        b.via("A", 25.0, 0.6, 0.3, 0.8, (F, IN1, IN2, B))
+    covered, hole = {"A": [(0, 0.0, 30.0)]}, box(24.4, 0.0, 25.6, 1.2)
+    plain = _rank(_board([("A", 0.4, 5.0, 25.0)], hole=hole), cache)
+    ended = _rank(_board([("A", 0.4, 5.0, 25.0)], with_via, hole=hole), cache)
+    assert K.outside_sections(plain, covered).nets["A"].next_v == 0.0
+    rest = K.outside_sections(ended, covered).nets["A"]
+    assert 0 < rest.next_v < _by_net(ended)["A"].next_v and 0.5 < rest.length_mm < 1.5
+    both = _rank(_board([("A", 0.3, 5.0, 25.0), ("A", -0.6, 5.0, 25.0)]), cache)
+    assert K.outside_sections(both, covered).nets["A"].next_v == _by_net(both)["A"].next_v
+
+
+@needs_rust
+def test_the_victim_s_own_pad_couples_more_than_its_track_alone(cache):
+    """A 1.6 mm pad at the line's end, a neighbour beside it only: over the pad the estimate has the pad's
+    copper, its part past the track's end included."""
+    def board(pad):
+        b = SyntheticBoard("pad", syn.si_stackup())
+        b.square_pad("U1", "1", "SIG", 0.0, 0.0, 0.3)
+        b.square_pad("U2", "1", "SIG", 30.0, 0.0, pad)
+        b.track("SIG", F, WIDTH, (0.0, 0.0), (30.0, 0.0))
+        b.track("A", F, WIDTH, (29.0, 1.1), (31.0, 1.1))
+        b.zone("GND", IN1, box(-5, -8, 35, 8))
+        return b.snapshot()
+    big, small = (_by_net(_rank(board(p), cache))["A"] for p in (1.6, 0.21))
+    assert big.next_v > 1.5 * small.next_v > 0
+    assert not any("no coupling is estimated" in t for t in _rank(board(1.6), cache).assumptions)
+
+
+@needs_rust
+def test_two_vias_side_by_side_couple_along_their_barrels(cache):
+    def board(both, d=1.0):
+        b = SyntheticBoard("vias", syn.si_stackup())
+        b.square_pad("U1", "1", "SIG", 0.0, 0.0, 0.3)
+        b.square_pad("U2", "1", "SIG", 30.0, 0.0, 0.3, layers=(B,))
+        b.track("SIG", F, WIDTH, (0.0, 0.0), (15.0, 0.0))
+        b.via("SIG", 15.0, 0.0, 0.3, 0.6, (F, IN1, IN2, B))
+        b.track("SIG", B, WIDTH, (15.0, 0.0), (30.0, 0.0))
+        if both:
+            b.via("V", 15.0, d, 0.3, 0.6, (F, IN1, IN2, B))
+        for layer in (IN1, IN2):
+            b.zone("GND", layer, box(-5, -8, 35, 8).difference(box(14.4, -0.6, 15.6, d + 0.6)))
+        return b.snapshot()
+    v, far = (_by_net(_rank(board(True, d), cache))["V"] for d in (1.0, 2.0))
+    barrel = [s for s in v.sections if s.layer == "" and s.start_mm == s.end_mm]
+    assert len(barrel) == 1 and barrel[0].start_mm == pytest.approx(15.0, abs=1e-6)
+    assert barrel[0].next_v > next(s for s in far.sections if s.start_mm == s.end_mm).next_v > 0
+    assert v.next_error_v >= barrel[0].next_v               # its return path is not known: 100 % error
+    assert "V" not in _by_net(_rank(board(False), cache))
+
+
+def test_the_barrels_mutual_inductance_is_the_double_integral():
+    z = (np.arange(4000) + 0.5) * 1.6 / 4000
+    want = 1e-7 * np.sum(1.0 / np.hypot(z[:, None] - z[None, :], 0.8)) * (1.6 / 4000) ** 2 * 1e-3
+    assert K.barrel_mutual_h((0.0, 1.6), (0.0, 1.6), 0.8) == pytest.approx(want, rel=1e-5)
+    assert K.barrel_mutual_h((0.0, 0.4), (0.8, 1.6), 0.8) == pytest.approx(
+        K.barrel_mutual_h((0.8, 1.6), (0.0, 0.4), 0.8), rel=1e-12)
+
+
+@needs_rust
+def test_a_branch_off_the_path_is_estimated_and_never_covered(cache):
+    """A 6 mm branch with a neighbour beside it alone: in the net's errors, whole, whatever is covered."""
+    def extra(b):
+        b.track("SIG", F, WIDTH, (15.0, 0.0), (15.0, 6.0))
+        b.track("A", F, WIDTH, (15.5, 2.0), (15.5, 6.0))
+    board = _board(extra=extra)
+    r = _rank(board, cache)
+    a = _by_net(r)["A"]
+    assert a.next_error_v > 0 and a.fext_error_v > 0
+    rest = K.outside_sections(r, {"A": [(0, 0.0, 30.0)]}).nets["A"]
+    alone = _by_net(_rank(_board([("A", 0.3, 5.0, 9.0)]), cache))["A"]
+    assert min(rest.next_error_v, rest.fext_error_v) >= 0.9 * (alone.next_v + abs(alone.fext_v))
+
+
+@needs_rust
+def test_the_victim_s_copper_that_cannot_be_solved_counts_whole(cache, monkeypatch):
+    real = K._coupling_job
+
+    def refuse(cut, settings):
+        if cut.signal.u1_mm - cut.signal.u0_mm > WIDTH + 1e-6:          # over the end pads
+            raise ValueError("no")
+        return real(cut, settings)
+    good = _rank(_board(), cache)
+    monkeypatch.setattr(K, "_coupling_job", refuse)
+    bad = _rank(_board(), X.ExtractionCache(disk=False))
+    assert bad.unseen_bound_v > good.unseen_bound_v and any("could not be solved" in w for w in bad.warnings)
+
+
+@needs_rust
+def test_the_window_counts_from_the_plane_the_line_faces(cache):
+    """The next copper layers are empty and the plane is on B.Cu: 30 gaps to the next layer (6 mm) are 10 real
+    heights only. A line 7 mm away is in the window that counts from the plane."""
+    def board(plane):
+        b = SyntheticBoard("far_plane", syn.si_stackup())
+        syn._ends(b, "SIG", (0.0, 0.0), (30.0, 0.0))
+        b.track("SIG", F, WIDTH, (0.0, 0.0), (30.0, 0.0))
+        b.track("A", F, WIDTH, (3.0, 7.0 + WIDTH), (27.0, 7.0 + WIDTH))
+        if plane is not None:
+            b.zone("GND", plane, box(-5.0, -25.0, 35.0, 25.0))
+        else:                                       # a ground track beside the line: no plane
+            b.track("GND", F, WIDTH, (0.0, -0.6), (30.0, -0.6))
+        return b.snapshot()
+    every = dataclasses.replace(X.ExtractorSettings(), kb_limit=1e-9)
+    window = round(30 * coupled.line_heights(_cutter(board(B)))[0].height_mm, 3)
+    assert window > 18.0 and {p.window_mm for p in _places(board(IN1))} == {None}
+    assert {p.window_mm for p in _places(board(B))} == {window}                         # its pads' too
+    assert {p.window_mm for p in _places(board(B), 4.0)} == {4.0}
+    r = _rank(board(B), cache, settings=every)
+    assert set(_by_net(r)) == {"A"} and _by_net(r)["A"].error_reliable and r.unsure == ""
+    assert any(f"F.Cu {window:g} mm" in t for t in r.assumptions)
+    assert not _rank(board(B), cache, settings=every, window_mm=6.0).items
+    assert not _rank(board(IN1), cache, settings=every).items
+    assert coupled.NO_FACING_PLANE in _rank(board(None), cache, settings=every).unsure  # never a pass

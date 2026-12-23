@@ -1139,17 +1139,24 @@ def _run_si_coupled(args, kind: str, solve, text, write_report, only: dict) -> i
 
     def said(name, estimate):
         print(f"Estimate: {estimate['text']}", file=stream, flush=True)
+    from coppernicus.service.si import SiHeld
+    held = SiHeld()                            # the waves and the victim's path, for the HTML page
     try:
         _super_quick_notice(args, stream)
         doc = solve(args.project, **only, confirm_large=args.confirm_large, quick=args.quick,
                     super_quick=args.super_quick, workers=args.workers, progress=progress,
-                    out_dir=out_dir, said=said)
+                    out_dir=out_dir, said=said, held=held)
         if args.html is not None:
             from coppernicus.maps import safe_file_name
             html_path = (Path(args.html) if args.html
                          else out_dir / f"{safe_file_name(Path(args.project).stem)}_si_{kind}_report.html")
+            shown = {} if not held.waves else {"waves": {n: [(w.corner, w) for w in ws]
+                                                         for n, ws in held.waves.items()}}
+            if kind == "crosstalk" and held.walks:
+                from coppernicus.service.si_crosstalk import report_walk
+                shown["walks"] = {n: report_walk(walk) for n, walk in held.walks.items()}
             doc["report_file"] = write_report(doc, html_path, project=doc["project"],
-                                              board_name=doc.get("board", "")).resolve().as_posix()
+                                              board_name=doc.get("board", ""), **shown).resolve().as_posix()
     except ServiceError as e:
         code = _fail(args, e.code, e.message, e.hint)
         _model_hint(e)
@@ -1186,7 +1193,9 @@ def _cmd_si_export(args) -> int:
         _print_json(doc)
         return EXIT_OK
     acc = doc["accuracy"]
-    print(f"Channel {doc['channel']}, corner {doc['corner']}: .tran step {doc['step_s']:.4g} s to "
+    what = f"Group {doc['group']}, {doc['run']}" if "group" in doc else (
+        f"Channel {doc['channel']}, corner {doc['corner']}")
+    print(f"{what}: .tran step {doc['step_s']:.4g} s to "
           f"{doc['stop_s']:.4g} s (the native run's timestep error {acc['timestep_err_pct_of_swing']:.3g} % "
           f"of the swing)")
     for pin, vector in doc["probes"].items():

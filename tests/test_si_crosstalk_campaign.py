@@ -65,26 +65,47 @@ def test_a_line_in_between_that_is_a_member_or_that_hides_the_aggressors(cache, 
         o = Q.judged(_named(Q.between(), f"middle {what}, {layer}", "20 mm, 0.2 ns, 10"), cache)
         print(Q.table([o]))
         assert o.ratio < 1
-        assert bool(o.hidden) == (what != "quiet member") and (o.hidden_v > 0) == bool(o.hidden)
+        assert bool(o.hidden) == (what != "quiet member") and (o.parts.hidden_v > 0) == bool(o.hidden)
 
 
 @needs_rust
-def test_noise_picked_up_away_from_the_victim_is_over_the_judgement_and_detected(cache):
-    """The known hole: the ranking cannot hold it, ``elsewhere_mm`` says that it can be there, and counting
-    such a net once more holds it."""
+def test_noise_picked_up_away_from_the_victim_is_detected_and_held(cache):
+    """The ranking cannot hold it, ``elsewhere_mm`` says that it can be there, and counting such a net once
+    more (``elsewhere_v``) holds it."""
     for words in (("passed on by quiet lines", "microstrip, gap 0.1, 150 mm, 0.5 ns, 10"),
                   ("over 0.5 of the length, microstrip", "gap 0.1, 150 mm, 0.5 ns, 10")):
         o = Q.judged(_named(Q.gaps(), "picked up elsewhere", *words), cache)
         print(Q.table([o]))
         b = next(a for a in o.ranking.items if a.net == "B")
-        assert o.ratio > 1 and o.charged_ratio < 1
+        assert o.bare_ratio > 1 > o.ratio and o.parts.elsewhere_v > 0
         assert b.elsewhere_mm > 70
 
 
 @needs_rust
 def test_copper_outside_the_window_and_a_chain_stay_under_the_judgement(cache):
     for words in (("outside a 2 mm window, quiet P0+M0,", "microstrip, gap 0.1, 100 mm, 0.3 ns, 10"),
-                  ("chain over three parts, passed on", "microstrip, gap 0.1, 100 mm, 0.3 ns, 10")):
+                  ("chain over three parts, passed on", "microstrip, gap 0.1, 100 mm, 0.3 ns, 10"),
+                  ("chain over three parts, passed on", "stripline, gap 0.1, 150 mm, 0.5 ns, 10")):
         o = Q.judged(_named(Q.gaps(), *words), cache)
         print(Q.table([o]))
         assert 0 < o.ratio < 1
+
+
+@needs_rust
+@pytest.mark.parametrize("words", [
+    ("coupled from 0.1 to 0.9, microstrip 3 lines, 20 mm, 0.2 ns, 10",),
+    ("coupled from 0.45 to 0.55, stripline 6 lines, 150 mm, 0.2 ns, matched",),     # NEXT saturates
+    ("coupled from 0 to 0, microstrip 3 lines, 100 mm, 0.3 ns, 10",)])
+def test_a_partly_coupled_solve_and_the_rest_s_estimate_hold_the_whole_line(cache, words):
+    o = Q.judged(_named(Q.partly_covered(), *words), cache)
+    print(Q.table([o]))
+    assert o.parts.pads_vias_v > 0 and o.ratio < 1 and 1.0 <= o.ends_factor < 3.0
+    assert o.parts.simulated_v < o.truth_v                      # the solve alone is not enough
+
+
+@needs_rust
+@pytest.mark.parametrize("name", ["In2.Cu", "B.Cu"])
+def test_a_plane_several_gaps_away(cache, name):
+    o = Q.judged(_named(Q.far_planes(), f"plane on {name}, 12 lines", "50 mm, 1 ns, 10"), cache)
+    print(Q.table([o]))
+    assert o.ratio < 1

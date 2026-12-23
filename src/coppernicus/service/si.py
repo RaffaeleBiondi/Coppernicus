@@ -1845,6 +1845,33 @@ def channel_edge_s(board, project: Project, ch: SiChannel) -> Tuple[Optional[flo
         return None, f"the driver's edge could not be read ({text})"
 
 
+def channel_drive(board, project: Project, ch: SiChannel) -> Tuple[float, float, str]:
+    """What the channel's driver launches at most (0.7.0, the ranking of the nets beside a victim): its
+    largest swing (V) and its shortest 0-100 % edge (s) over its corners, and where they come from; its
+    stimulus plays no part. Raises :class:`ChannelBlocked` (an IBIS file's :class:`_IbisProblem`) when the
+    driver has no model or its model cannot be used."""
+    from coppernicus.engine.si import solve as so
+    d = ch.driver
+    if d is None or (not d.model and d.simple is None):
+        raise ChannelBlocked(E.SI_CHANNEL_INVALID, f"channel {ch.name}: its driver has no model")
+    if not d.model:
+        return (d.simple.v_high_v - d.simple.v_low_v, so.rise_0_100_s(d.simple.edge_10_90_s),
+                f"channel {ch.name}: simple driver {d.pin}")
+    files = ibis_files(project, [d.model])[d.model]
+    pins = CH.footprint_pins(board, _split_pin(d.pin)[0])
+    found = []
+    for c in (list(d.corners) or list(IBIS_CORNERS)):
+        end = _ibis_end(files, d.pin, d.buffer, c, role="driver", board_pins=pins)
+        try:
+            found.append((so.ibis_swing_v(end.buffer), _ibis_ramp_0_100_s(end.assembled.model, c)[0]))
+        except ValueError as e:
+            raise _IbisProblem(E.SI_IBIS_INVALID, f"si model {d.model}, driver {d.pin} at the {c} corner: "
+                               f"{e}", "choose another buffer: its edge time cannot be read") from None
+    return (max(v for v, _ in found), min(t for _, t in found),
+            f"channel {ch.name}: IBIS model {d.model}, buffer {d.buffer}, the largest swing and the shortest "
+            "edge of its corners")
+
+
 def target_edges(board, project: Project,
                  plans: Sequence[ChannelPlan]) -> Dict[str, Tuple[Optional[float], str]]:
     """Each channel's :func:`channel_edge_s`, all read before anything is solved. A channel without an edge
@@ -2836,6 +2863,10 @@ def _percent(progress: Progress, text: str) -> Optional[Callable[[float], None]]
     return report
 
 
+#: 0.7.0: the two for the services of several channels (``si_group``)
+batch_lines, percent = _batch_lines, _percent
+
+
 def run_corners(r: PreparedChannel, confirm_large: bool, progress: Progress, cancelled: Cancel, reuse=None):
     """The accepted transient of every corner (rule D: the later ones reuse the first's step), each
     measured and judged: ({corner: doc}, {corner: entries}, {corner: (times, {pin: volts})}). ``reuse``
@@ -3719,6 +3750,10 @@ def _spice_path(path, folder_default: Path, stem: str, base: str, corner: str) -
     return out
 
 
+#: 0.7.0: for the services of several channels
+check_spice_suffix, spice_path, ascii_text = _check_spice_suffix, _spice_path, _ascii
+
+
 def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner: Optional[str] = None,
                     confirm_large: bool = False, out_dir=None, workers: Optional[int] = None,
                     progress: Progress = None, cancelled: Cancel = None,
@@ -3743,12 +3778,17 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     netlist's vector, e.g. "v(n3_clk)"}, accuracy (the native run's), assumptions, warnings,
     versions, stats}. The native solve's estimate gates as in :func:`solve_si` (``confirm_large``).
     Coppernicus never runs the netlist (D1). ``target_pct``: the accuracy target (0.6.x Task 3.2,
-    :func:`run_target`)."""
+    :func:`run_target`). ``group`` (0.7.0): a crosstalk group's circuit instead of a channel's
+    (``service.si_crosstalk.export_group_spice``)."""
     from coppernicus.engine.si.spice_export import SpiceExportError, export_spice
-    if group is not None or pair is not None:     # 0.7: the coupled circuits' export is still to come
-        what = "a crosstalk group" if group is not None else "a differential pair"
-        raise ServiceError(E.INVALID_INPUT, f"the netlist of {what} is not available yet",
+    if pair is not None:                          # 0.7: a pair's export is still to come
+        raise ServiceError(E.INVALID_INPUT, "the netlist of a differential pair is not available yet",
                            "export one channel of it (channel)")
+    if group is not None:
+        from coppernicus.service.si_crosstalk import export_group_spice
+        return export_group_spice(project, group, path, corner=corner, confirm_large=confirm_large,
+                                  out_dir=out_dir, workers=workers, progress=progress, cancelled=cancelled,
+                                  session=session, target_pct=target_pct)
     t0 = time.perf_counter()
     session = session or Session()
     if path is not None:                   # before any work (review S M8)

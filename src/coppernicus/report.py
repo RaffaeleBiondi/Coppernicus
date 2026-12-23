@@ -1430,7 +1430,12 @@ SI_XT_STATES = {"simulated": "Simulated", "left_out": "Left out", "no_channel": 
 SI_VERDICTS = {"pass": ("pass", "✓ PASS"), "fail": ("fail", "✕ FAIL")}
 #: The parts of a victim's noise (the document's ``noise`` keys): label, and the bar segment's class.
 SI_XT_NOISE = (("simulated_v", "Simulated peak", "n-sim"), ("coupling_error_v", "Coupling error", "n-cerr"),
-               ("step_error_v", "Time-step error", "n-serr"), ("left_out_v", "Left out (estimate)", "n-left"),
+               ("merge_error_v", "Joined sections", "n-merr"), ("step_error_v", "Time-step error", "n-serr"),
+               ("hidden_v", "Hidden by a line left out (estimate)", "n-hid"),
+               ("left_out_v", "Left out (estimate)", "n-left"),
+               ("elsewhere_v", "Brought from elsewhere (estimate)", "n-else"),
+               ("chains_v", "Passed on from line to line (estimate)", "n-chain"),
+               ("pads_vias_v", "At pads and vias (estimate)", "n-pads"),
                ("unseen_v", "Unseen copper (bound)", "n-unseen"))
 #: Categorical colours of si_plots.css (--s0 ... --s7): an aggressor past them is drawn muted.
 SI_COLORS = 8
@@ -1652,6 +1657,10 @@ def _si_xt_drawing(g: Mapping[str, Any], walk: Optional[Sequence[Mapping[str, An
     """Where on the victim the noise comes from: the victim's path on the board with each stretch in the
     colour of its strongest neighbour, or (no walk) a strip along its length with a lane per neighbour."""
     items, e, n = g.get("aggressors") or [], _si_esc, _si_num
+    paths = {st["path"] for st in walk or [] if "path" in st}
+    if paths:                                  # a branched victim: only the paths that are drawn
+        items = [{**a, "sections": [s for s in a.get("sections", []) if s.get("path") in (None, *paths)]}
+                 for a in items]
     stretches = _si_stretches(items)
     if not stretches:
         return ""
@@ -1851,7 +1860,8 @@ def write_si_crosstalk_report(doc: Mapping[str, Any], path, *, waves: Optional[S
     victim, where on the board and how sure the number is, then the waveforms, runs and assumptions.
     ``waves``: per group name, (run label, SiCornerWaves) of the victim's probes (none: no plot).
     ``walks``: per group name, the victim's path as ``service/si.py walk_doc`` gives it, its positions the
-    sections' ``start_mm`` / ``end_mm`` (none: a strip along the victim instead of the board drawing)."""
+    sections' ``start_mm`` / ``end_mm`` (none: a strip along the victim instead of the board drawing). Steps
+    with a ``path``: only the sections of those paths are drawn."""
     head = title or f"Coppernicus crosstalk: {project or doc.get('project') or board_name}"
     body = [x for g in doc.get("groups", [])
             for x in _si_xt_group(g, (waves or {}).get(g.get("name"), []), (walks or {}).get(g.get("name")))]
