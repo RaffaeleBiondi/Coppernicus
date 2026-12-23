@@ -106,7 +106,7 @@ def test_the_noise_of_a_run_is_the_exact_solution_of_the_pair(pair, held, drive)
     built, acc = _run(ctx, coupled, members)
     (sec,), (m,) = coupled.geometry.sections, coupled.matrices
     ell, c = (0.5 * (a + a[::-1, ::-1]) for a in (m.l_h_per_m, m.c_f_per_m))
-    assert np.allclose(ell, m.l_h_per_m, rtol=5e-3)
+    assert np.allclose(ell, m.l_h_per_m, rtol=5e-3, atol=0.0)
     t = acc.result.times_s
     v0, v1 = (0.0, SWING_V) if drive == "rise" else (SWING_V, 0.0)
     ends = xt.PiTermination(R_OUT), xt.PiTermination(1e9)
@@ -143,7 +143,7 @@ def test_the_estimate_counts_the_first_pair_and_the_later_runs(pair):
     members = [G.Member(vic, "low"), G.Member(agg, "rise", 2e-10)]
     built = G.build(ctx, coupled, members, "nominal")
     h0, stop = G.start_step_s(ctx, built, members, "nominal"), G.window_s(members)
-    assert stop == pytest.approx(max(vic.window_stop_s, agg.window_stop_s) + 2e-10)
+    assert stop == pytest.approx(max(vic.window_stop_s, agg.window_stop_s) + 2e-10, rel=1e-6, abs=0.0)
     one, four = (G.transient_estimate(built, h0, stop, n) for n in (1, 4))
     assert one["steps"] == four["steps"] > 0 and one["steps_later_runs"] == 0
     assert four["steps_later_runs"] == pytest.approx(3 * stop / h0, abs=3) and "3 later run" in four["text"]

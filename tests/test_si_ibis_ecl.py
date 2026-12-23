@@ -387,7 +387,7 @@ def test_drive_ends_hold_and_invert_an_ecl_driver(tmp_path, library):
         v = res.node_voltages_v["pad"]
         assert (v[0], v[-1]) == pytest.approx(want, abs=5e-3)
         start[drive] = stim.edges[0][0] if stim.edges else None
-    assert start["own"] == start["inverted"] == pytest.approx(0.13e-9)
+    assert start["own"] == start["inverted"] == pytest.approx(0.13e-9, rel=1e-6, abs=0.0)
 
 
 # --------------------------------------------------------------------- a pair's launch delay

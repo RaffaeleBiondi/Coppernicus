@@ -503,7 +503,7 @@ def test_every_track_is_built_once(rise, reverse):
     assert built.circuit is not None, built.issues
     for name, inp in (("A", a), ("B", b)):
         track_mm = inp.paths[0].extraction.regions[-1].end_mm                    # pad centre to pad centre
-        assert conductor_delay_s(built, name) == pytest.approx(track_mm * 1e-3 * DPM, rel=1e-9)
+        assert conductor_delay_s(built, name) == pytest.approx(track_mm * 1e-3 * DPM, rel=1e-9, abs=0.0)
         ohms = sum(e.r_ohm for e in built.circuit.elements if isinstance(e, Resistor)
                    and e.name.startswith("rdc:")
                    and (f"NET_{name}/" in e.name or e.name.endswith(f".{name}")))
@@ -525,7 +525,7 @@ def test_a_pads_capacitance_loses_the_same_track_as_alone():
         return sorted(e.c_f for e in circuit.elements
                       if isinstance(e, Capacitor) and e.name.startswith("cpad:"))
     assert len(pads(built.circuit)) == 2
-    assert pads(built.circuit) == pytest.approx(pads(alone.circuit), rel=1e-12)
+    assert pads(built.circuit) == pytest.approx(pads(alone.circuit), rel=1e-12, abs=0.0)
 
 
 def test_a_longer_member_keeps_its_skew():
@@ -644,7 +644,8 @@ def test_two_channels_of_a_board(tmp_path, monkeypatch):
         got = sum(x.delay_s for x in built.circuit.elements
                   if isinstance(x, TLine) and f"{m.inputs.paths[0].net}/" in x.name)
         coupled = sum(x.length_m for x in built.circuit.elements if isinstance(x, MTL)) * e.delay_s_per_m
-        assert got + coupled == pytest.approx(want, rel=1e-3)      # the two members' Z differ slightly
+        # the two members' Z differ slightly
+        assert got + coupled == pytest.approx(want, rel=1e-3, abs=0.0)
     _, v = waves(built, 1e-12, 1e-9)
     assert 0.01 < np.max(np.abs(v["SIG"]["U1.1"])) < 0.1
 

@@ -4,6 +4,7 @@ delays, copper paths and waveforms of small synthetic boards, against closed for
 from __future__ import annotations
 
 import hashlib
+import math
 from pathlib import Path
 
 import numpy as np
@@ -117,6 +118,11 @@ def _pair(folder, snapshot, *, swapped=False, limits=None, planes=("In1.Cu",), s
         path, **({} if solve else {"extract_only": True}), workers=1, out_dir=folder / "out", **kw)
 
 
+def _coupled(pair):
+    """The coupled sections of the pair's profile."""
+    return [s for s in pair["profile"] if s["coupled"]]
+
+
 @pytest.mark.parametrize("quick", [False, True])
 @pytest.mark.parametrize("kind, w, gap, gate", [
     ("cohn", 0.15, 0.1, 0.0015), ("cohn", 0.15, 0.3, 0.0015),
@@ -136,7 +142,7 @@ def test_zdiff_and_zcm_of_a_board_follow_cohn_and_kirschning_jansen(tmp_path, ki
     doc = _pair(tmp_path, _snapshot(w=(w, w), gap=gap, copper=THIN_MM, **board), planes=planes,
                 limits={"zdiff_min_ohm": 1.0}, quick=quick)
     (pair,) = doc["pairs"]
-    (s,) = pair["profile"]
+    (s,) = _coupled(pair)
     for key, theirs in (("zdiff", 2.0 * ref.z_odd_ohm), ("zcm", 0.5 * ref.z_even_ohm)):
         off = abs(s[f"{key}_ohm"] - theirs)
         assert off <= s[f"{key}_error_ohm"] < (0.025 if quick else 0.01) * theirs
@@ -150,13 +156,13 @@ def test_zdiff_and_zcm_of_a_board_follow_cohn_and_kirschning_jansen(tmp_path, ki
 def test_swapping_p_and_n_changes_the_sign_of_the_differences_and_nothing_else(tmp_path):
     board = _snapshot(w=(0.3, 0.2), extra=5.0)
     (a,), (b,) = (_pair(tmp_path / str(x), board, swapped=x, quick=True)["pairs"] for x in (False, True))
-    (s,), (t,) = a["profile"], b["profile"]
+    (s,), (t,) = _coupled(a), _coupled(b)
     for key in ("zodd_ohm", "zeven_ohm", "zdiff_ohm", "zcm_ohm", "zdiff_error_ohm", "length_mm", "gap_mm"):
         assert s[key] == pytest.approx(t[key], rel=DOC), key
     assert (s["width_p_mm"], s["width_n_mm"]) == (t["width_n_mm"], t["width_p_mm"])
     assert a["p"] == b["n"] and a["n"] == b["p"]
     for key in ("length_difference_mm", "delay_difference_s"):
-        assert a[key] == pytest.approx(-b[key], rel=DOC) and abs(a[key]) > 0.0
+        assert a[key] == pytest.approx(-b[key], rel=DOC, abs=0.0) and abs(a[key]) > 0.0
     assert a["uncoupled_length_p_mm"] == pytest.approx(b["uncoupled_length_n_mm"], rel=DOC)
 
 
@@ -172,7 +178,7 @@ def test_the_extra_length_of_n_is_alone_and_is_its_delay(tmp_path):
     assert pair["length_difference_mm"] == pytest.approx(5.0, rel=DOC)
     assert pair["uncoupled_length_n_mm"] - pair["uncoupled_length_p_mm"] == pytest.approx(5.0, rel=DOC)
     assert pair["coupled_length_mm"] + pair["uncoupled_length_p_mm"] == pytest.approx(20.0, rel=DOC)
-    assert pair["delay_difference_s"] == pytest.approx(pair["n"]["delay_s"] * 5.0 / 25.0, rel=0.01)
+    assert pair["delay_difference_s"] == pytest.approx(pair["n"]["delay_s"] * 5.0 / 25.0, rel=0.01, abs=0.0)
 
 
 def test_the_profile_and_the_copper_paths_count_from_the_driver(tmp_path):
@@ -181,7 +187,7 @@ def test_the_profile_and_the_copper_paths_count_from_the_driver(tmp_path):
     held = S.SiHeld()
     doc = _pair(tmp_path, _snapshot(split=(8.0, 9.0)), split=True, quick=True, held=held)
     (pair,) = doc["pairs"]
-    assert {s["path"] for s in pair["profile"]} == {0, 1} and set(held.walks) == {"CLK_P", "CLK_N"}
+    assert {s["path"] for s in _coupled(pair)} == {0, 1} and set(held.walks) == {"CLK_P", "CLK_N"}
     for name, y in (("CLK_P", 0.2), ("CLK_N", -0.2)):
         walks = held.walks[name]
         assert set(walks) == {0, 1} and walks[0][-1]["to_mm"] == pytest.approx(8.0)
@@ -189,7 +195,7 @@ def test_the_profile_and_the_copper_paths_count_from_the_driver(tmp_path):
         (track,) = [s for s in walks[1] if s["kind"] == "track"]
         assert track["start_xy_mm"] == pytest.approx([9.0, y])
         assert track["end_xy_mm"] == pytest.approx([20.0, y])
-    for s in pair["profile"]:
+    for s in _coupled(pair):
         first, last = held.walks["CLK_P"][s["path"]][0], held.walks["CLK_P"][s["path"]][-1]
         assert first["from_mm"] <= s["start_mm"] < s["end_mm"] <= last["to_mm"] + 1e-6
 
@@ -211,9 +217,12 @@ def test_series_capacitors_do_not_stop_extract_only(tmp_path):
     board = _snapshot(split=(9.0, 11.0), series=("C", "100n"), extra=5.0)
     (pair,) = _pair(tmp_path, board, split=True, capacitors=True, quick=True,
                     limits={"zdiff_min_ohm": 1.0, "zcm_min_ohm": 1.0})["pairs"]
-    assert len(pair["profile"]) == 2 and pair["verdict"] == "pass"
-    assert all(s["zdiff_ohm"] > 0.0 and s["zcm_ohm"] > 0.0 for s in pair["profile"])
-    assert pair["delay_difference_s"] == pytest.approx(2.92e-11, rel=0.01)
+    assert len(_coupled(pair)) == 2
+    assert all(s["zdiff_ohm"] > 0.0 and s["zcm_ohm"] > 0.0 for s in _coupled(pair))
+    held = [v for v in pair["verdicts"] if v["verdict"] != "pass"]       # N's last 5 mm, where P has ended
+    assert pair["verdict"] == "not_judged" and {v["item"] for v in held} == {"zdiff_ohm", "zcm_ohm"}
+    assert all("mm of CLK_N have no partner" in v["reason"] for v in held)
+    assert pair["delay_difference_s"] == pytest.approx(2.92e-11, rel=0.01, abs=0.0)
 
 
 def test_a_stretch_without_a_plane_is_blocked_and_holds_the_pair_back(tmp_path):
@@ -236,11 +245,158 @@ def test_a_net_between_the_two_lines_is_not_judged_where_it_lies(tmp_path):
     """The track's round ends reach 0.05 mm into the sections beside it, which are held back too."""
     (pair,) = _pair(tmp_path, _snapshot(gap=0.4, between=True), quick=True,
                     limits={"zdiff_min_ohm": 1.0})["pairs"]
-    before, under, after = pair["profile"]
+    before, under, after = _coupled(pair)
     assert (under["start_mm"], under["end_mm"]) == pytest.approx((8.0, 12.0), abs=0.06)
     assert "copper of GUARD lies between P and N over 4 mm" in under["blocking"][0]
     assert before["blocking"] and after["blocking"] and under["zdiff_ohm"] > 0.0
-    assert {v["verdict"] for v in pair["verdicts"]} == {pair["verdict"]} == {"not_judged"}
+    assert {v["verdict"] for v in pair["verdicts"] if v.get("coupled", True)} == {"not_judged"}
+    assert pair["verdict"] == "not_judged"
+
+
+# ---------------------------------------------------------------------- where the lines run apart
+
+def _parting(thin, to=55.0):
+    """P and N 0.2 mm apart and 0.2 mm wide over 30 mm, then 4 mm to each side, straight on to ``to``, the
+    last 16 mm ``thin`` wide."""
+    b = SY.SyntheticBoard("pair", SY.four_layer_stackup(copper=(0.035,) * 4, diel=(0.2,) * 3, er=4.5))
+    for pin, net, side in (("1", "CLK_P", 1.0), ("2", "CLK_N", -1.0)):
+        at = [(0.0, 0.2), (30.0, 0.2), (38.0, 4.2), (to - 16.0, 4.2), (to, 4.2)]
+        at = [(x, side * y) for x, y in at]
+        b.square_pad("U3", pin, net, *at[0], 0.1, layers=(F,), value="DRIVER")
+        for k, (p, q) in enumerate(zip(at, at[1:])):
+            b.track(net, F, thin if k == 3 else 0.2, p, q)
+        b.square_pad("U4", pin, net, *at[-1], 0.05, layers=(F,), value="RECEIVER")
+    SY._si_plane(b, IN1, (-10.0, -15.0, to + 10.0, 15.0), holes=())
+    return b.snapshot()
+
+
+def _adds_up(pair):
+    """Coupled and uncoupled lengths make each line, and are the document's own (the way to U4)."""
+    for x in "pn":
+        alone = math.fsum(s[f"uncoupled_{x}_mm"] for s in pair["profile"] if s["receiver"] in (None, "U4.1"))
+        assert alone == pytest.approx(pair[f"uncoupled_length_{x}_mm"], abs=1e-5), x
+        assert alone + pair["coupled_length_mm"] == pytest.approx(pair[x]["length_mm"], abs=1e-5), x
+
+
+@pytest.mark.parametrize("solve", [False, True])
+def test_thin_lines_far_apart_after_a_good_pair_are_no_pass(tmp_path, solve):
+    """The coupled part keeps the limits; the last 16 mm, each line alone, are two lines of the thin width:
+    Zdiff there is twice Hammerstad and Jensen's Z0 of one (with the copper's thickness), 171 ohm, and it
+    fails with and without the waveforms."""
+    (pair,) = _pair(tmp_path, _parting(0.1), quick=True, solve=solve,
+                    limits={"zdiff_min_ohm": 80.0, "zdiff_max_ohm": 135.0})["pairs"]
+    assert {v["verdict"] for v in pair["verdicts"] if v["item"] == "zdiff_ohm" and v["coupled"]} == {"pass"}
+    failed = [v for v in pair["verdicts"] if v["verdict"] == "fail"]
+    assert pair["verdict"] == "fail" and failed and not any(v["coupled"] for v in failed)
+    last = max((s for s in pair["profile"] if not s["coupled"] and s["zdiff_ohm"]), key=lambda s: s["end_mm"])
+    assert last["zdiff_ohm"] == pytest.approx(last["z0_p_ohm"] + last["z0_n_ohm"], rel=DOC)
+    theirs = 2.0 * cf.hammerstad_jensen_microstrip(0.1, 0.2, 4.5, 0.035).z0_ohm
+    assert last["zdiff_ohm"] == pytest.approx(theirs, rel=0.03)
+    _adds_up(pair)
+
+
+@pytest.mark.parametrize("board", [dict(), dict(extra=5.0), dict(gap=3.0, extra=5.0), dict(split=(8.0, 9.0)),
+                                   dict(w=(0.3, 0.15), extra=2.0)])
+def test_coupled_and_uncoupled_lengths_make_the_line(tmp_path, board):
+    (pair,) = _pair(tmp_path, _snapshot(**board), split="split" in board, quick=True)["pairs"]
+    _adds_up(pair)
+
+
+def _detour(up, *, wide=0.2, tail=0.0, at=12.0, end=30.0, slope=1.0):
+    """P straight, 30 mm; N 0.2 mm beside it, away by ``up`` from x = ``at`` (its slopes rise ``slope`` per
+    mm), 6 mm along there ``wide`` wide, back beside P to ``end``, and ``tail`` further than P."""
+    b = SY.SyntheticBoard("pair", SY.four_layer_stackup(copper=(0.035,) * 4, diel=(0.2,) * 3, er=4.5))
+    far = at + up / slope
+    n = [(0.0, -0.2), (at, -0.2), (far, -0.2 - up), (far + 6.0, -0.2 - up), (far + 6.0 + up / slope, -0.2),
+         (end + tail, -0.2)]
+    for pin, net, line in (("1", "CLK_P", [(0.0, 0.2), (end, 0.2)]), ("2", "CLK_N", n)):
+        b.square_pad("U3", pin, net, *line[0], 0.1, layers=(F,), value="DRIVER")
+        for k, (p, q) in enumerate(zip(line, line[1:])):
+            b.track(net, F, wide if net == "CLK_N" and k == 2 else 0.2, p, q)
+        b.square_pad("U4", pin, net, *line[-1], 0.1, layers=(F,), value="RECEIVER")
+    SY._si_plane(b, IN1, (-10.0, -20.0, end + tail + 10.0, 15.0), holes=())
+    return b.snapshot()
+
+
+#: 107 ohm coupled, 130 apart; to 149 with the errors, where N still comes back and P is beside its end.
+DETOUR_LIMITS = {"zdiff_min_ohm": 90.0, "zdiff_max_ohm": 150.0}
+
+
+@pytest.mark.parametrize("solve", [False, True])
+def test_a_detour_in_the_middle_does_not_hold_back_the_coupled_end(tmp_path, solve):
+    """N is 3 to 4 mm longer by a detour out of P's reach. Its end lies past P's length but beside P, in a
+    coupled section: listed. The detour is judged from the two lines' own Z0, and all of it passes."""
+    (pair,) = _pair(tmp_path, _detour(5.0), quick=True, solve=solve, limits=DETOUR_LIMITS)["pairs"]
+    assert pair["n"]["length_mm"] - pair["p"]["length_mm"] > 3.0
+    p_ends = pair["p"]["length_mm"] - 1e-6
+    past = [s for s in pair["profile"] if not s["coupled"] and s["start_mm"] >= p_ends]
+    assert past and all(s["note"] and s["verdict"] == "" for s in past)
+    away = [v for v in pair["verdicts"] if v["item"] == "zdiff_ohm" and not v["coupled"]]
+    assert away and all(v["value"] == pytest.approx(130.5, rel=0.01) for v in away)
+    assert {v["verdict"] for v in pair["verdicts"]} == {"pass"} and pair["verdict"] == "pass"
+    _adds_up(pair)
+
+
+def test_a_detour_outside_the_limit_is_still_a_fail(tmp_path):
+    """The 6 mm of N away from P 0.9 mm wide: with P they are under 99 ohm, a limit the coupled part keeps."""
+    (pair,) = _pair(tmp_path, _detour(5.0, wide=0.9), quick=True,
+                    limits=dict(DETOUR_LIMITS, zdiff_min_ohm=99.0))["pairs"]
+    failed = [v for v in pair["verdicts"] if v["verdict"] == "fail"]
+    assert pair["verdict"] == "fail" and failed and not any(v["coupled"] for v in failed)
+    assert not any(v["verdict"] == "fail" for v in pair["verdicts"] if v["coupled"])
+
+
+@pytest.mark.parametrize("board", [_detour(5.0, tail=1.0), _snapshot(extra=1.0), _detour(8.0, end=34.0)],
+                         ids=["after a detour", "straight", "still away"])
+def test_a_line_that_ends_alone_is_no_pass(tmp_path, board):
+    """N goes on 1 mm past P's end, after a detour or without one; and a detour of which P's length ends
+    before N is back in reach."""
+    (pair,) = _pair(tmp_path, board, quick=True, limits=DETOUR_LIMITS)["pairs"]
+    held = [v for v in pair["verdicts"] if v["verdict"] != "pass"]
+    assert pair["verdict"] == "not_judged" and held
+    assert all("mm of CLK_N have no partner" in v["reason"] for v in held)
+
+
+@pytest.mark.parametrize("neck, verdict", [(0.2, "pass"), (0.08, "not_judged")])
+def test_a_neck_at_a_bend_is_not_hidden_in_the_section_around_it(tmp_path, neck, verdict):
+    """A 90 degree turn of two corners: the coupled section goes on across it, and 0.4 mm of N, the outer
+    line, lie in its span and in none of its cuts. N 0.08 mm wide there has 90 ohm for the section's 64."""
+    b = SY.SyntheticBoard("pair", SY.four_layer_stackup(copper=(0.035,) * 4, diel=(0.2,) * 3, er=4.5))
+    t = 0.4 * math.tan(math.pi / 8)
+    for pin, net, line in (("1", "CLK_P", [(0.0, 0.2), (10.0, 0.2), (10.05, 0.25), (10.05, 15.0)]),
+                           ("2", "CLK_N", [(0.0, -0.2), (10.0 + t, -0.2), (10.45, 0.25 - t), (10.45, 15.0)])):
+        b.square_pad("U3", pin, net, *line[0], 0.1, layers=(F,), value="DRIVER")
+        for k, (p, q) in enumerate(zip(line, line[1:])):
+            b.track(net, F, neck if net == "CLK_N" and k == 1 else 0.2, p, q)
+        b.square_pad("U4", pin, net, *line[-1], 0.1, layers=(F,), value="RECEIVER")
+    SY._si_plane(b, IN1, (-10.0, -15.0, 30.0, 30.0), holes=())
+    (pair,) = _pair(tmp_path, b.snapshot(), quick=True,
+                    limits={"zdiff_min_ohm": 95.0, "zdiff_max_ohm": 125.0})["pairs"]
+    own = [v for v in pair["verdicts"] if v["item"] == "zdiff_ohm" and v["coupled"]]
+    assert [v["verdict"] for v in own] == [verdict]
+    assert neck == 0.2 or ("CLK_N alone has 90" in own[0]["reason"] and "above 125" in own[0]["reason"])
+
+
+@pytest.mark.parametrize("off_mm, verdict", [(0.0, "pass"), (3e-4, "not_judged")])
+def test_a_bend_is_no_fail_of_lines_that_stay_side_by_side(tmp_path, off_mm, verdict):
+    """An exact 45 degree bend leaves nothing uncoupled. With N's corner 0.3 um off, the coupling leaves
+    0.33 mm of each line single though the other is still beside it: its coupling is in the error, so the
+    sum of the two Z0 is no fail there."""
+    b = SY.SyntheticBoard("pair", SY.four_layer_stackup(copper=(0.035,) * 4, diel=(0.2,) * 3, er=4.5))
+    turn = 0.4 * math.tan(math.pi / 8) + off_mm
+    for pin, net, at in (("1", "CLK_P", [(0.0, 0.2), (10.0, 0.2), (15.0, 5.2), (25.0, 5.2)]),
+                         ("2", "CLK_N", [(0.0, -0.2), (10.0 + turn, -0.2), (15.0 + turn, 4.8), (25.0, 4.8)])):
+        b.square_pad("U3", pin, net, *at[0], 0.1, layers=(F,), value="DRIVER")
+        for p, q in zip(at, at[1:]):
+            b.track(net, F, 0.2, p, q)
+        b.square_pad("U4", pin, net, *at[-1], 0.1, layers=(F,), value="RECEIVER")
+    SY._si_plane(b, IN1, (-10.0, -15.0, 40.0, 15.0), holes=())
+    (pair,) = _pair(tmp_path, b.snapshot(), quick=True,
+                    limits={"zdiff_min_ohm": 90.0, "zdiff_max_ohm": 120.0})["pairs"]
+    rows = [s for s in pair["profile"] if not s["coupled"] and s["zdiff_ohm"]]
+    assert bool(rows) is (off_mm > 0.0) and {s["verdict"] for s in rows} <= {"not_judged", "short"}
+    assert pair["verdict"] == verdict
+    _adds_up(pair)
 
 
 # ---------------------------------------------------------------------- waveforms
@@ -261,9 +417,10 @@ def test_a_symmetric_pair_has_no_common_mode_and_no_skew(tmp_path):
     assert rx["skew_s"] <= 1e-14 and rx["skew_reliable"] is True
     assert rx["v_diff_high_v"] == pytest.approx(SWING_V, rel=0.02)
     assert rx["v_diff_low_v"] == pytest.approx(-SWING_V, abs=1e-4 * SWING_V)
-    assert rx["skew_error_s"] == pytest.approx(rx["skew_step_error_s"] + rx["skew_line_error_s"], rel=DOC)
+    assert rx["skew_error_s"] == pytest.approx(
+        rx["skew_step_error_s"] + rx["skew_line_error_s"], rel=DOC, abs=0.0)
     (v,) = [x for x in pair["verdicts"] if x["item"] == "skew_s"]
-    assert (v["verdict"] == "pass") is all(s["error_reliable"] for s in pair["profile"])
+    assert (v["verdict"] == "pass") is all(s["error_reliable"] for s in _coupled(pair))
 
 
 @pytest.mark.parametrize("gap,more", [(3.0, (0.99, 1.01)), (0.2, (1.10, 1.20))])
@@ -284,7 +441,7 @@ def test_swapped_members_turn_the_difference_over_and_nothing_else(tmp_path):
     assert np.array_equal(x.times_s, y.times_s)
     for pin in ("U4.1", "U4.2"):
         assert np.max(np.abs(x.voltages_v[pin] + y.voltages_v[pin] - SWING_V)) <= 1e-9 * SWING_V
-    assert a["skew_n_minus_p_s"] == pytest.approx(-b["skew_n_minus_p_s"], rel=DOC)
+    assert a["skew_n_minus_p_s"] == pytest.approx(-b["skew_n_minus_p_s"], rel=DOC, abs=0.0)
     assert a["cm_peak_to_peak_v"] == pytest.approx(b["cm_peak_to_peak_v"], rel=DOC)
 
 
@@ -310,7 +467,7 @@ def test_a_pair_with_branches_keeps_places_and_lengths(tmp_path):
         assert pair[key] == pytest.approx(seen[key], abs=1e-3), key
     assert pair["coupled_length_mm"] + pair["uncoupled_length_p_mm"] == pytest.approx(20.0, abs=1e-3)
     walks = held.walks["CLK_P"]
-    for s in pair["profile"]:
+    for s in _coupled(pair):
         for step in walks[s["path"]]:
             a, b = max(step["from_mm"], s["start_mm"]), min(step["to_mm"], s["end_mm"])
             if step["kind"] == "track" and b - a > 1e-6:
@@ -375,7 +532,7 @@ def test_ngspice_runs_the_exported_pair_to_the_same_waveforms(tmp_path, across):
     (pair,) = _pair(tmp_path / "s", board, solve=True, held=held, across=across)["pairs"]
     (wave,) = held.waves["CLK"]
     raw = run_ngspice(SpiceNetlist(text, {}, {}, doc["step_s"], doc["stop_s"]))
-    assert wave.step_s == pytest.approx(doc["step_s"], rel=DOC)
+    assert wave.step_s == pytest.approx(doc["step_s"], rel=DOC, abs=0.0)
     for pin, vector in doc["probes"].items():
         theirs = np.interp(wave.times_s, raw.times_s, raw.vectors[vector])
         assert np.max(np.abs(theirs - wave.voltages_v[pin])) <= 0.01 * SWING_V, pin

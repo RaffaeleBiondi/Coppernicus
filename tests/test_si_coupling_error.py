@@ -64,8 +64,8 @@ def test_a_mutual_term_that_crosses_zero_change_is_not_exact():
     features = E.CutFeatures(1.0, False, 0, 1, True, (0.0, 0.0), (0.0, 0.0))
     by = {"2h": fine * 1e-12, "4h": coarse * 1e-12}
     got = E.matrix_errors(by, by, "quick", features)
-    assert got.c_error_f_per_m[0, 0] == pytest.approx(extract.QUICK_FACTOR * 1e-12)
-    assert got.c_error_f_per_m[0, 1] == pytest.approx(0.2 * extract.QUICK_FACTOR * 1e-12)
+    assert got.c_error_f_per_m[0, 0] == pytest.approx(extract.QUICK_FACTOR * 1e-12, rel=1e-6, abs=0.0)
+    assert got.c_error_f_per_m[0, 1] == pytest.approx(0.2 * extract.QUICK_FACTOR * 1e-12, rel=1e-6, abs=0.0)
 
 
 def test_full_gives_the_extraction_s_own_values():
@@ -163,7 +163,7 @@ def test_coupling_terms_match_the_reference_formulas():
     zero = np.zeros((2, 2))
     got = E.coupling_terms(ell, c, 1, 0, zero, zero)
     assert got.kb == pytest.approx(crosstalk.backward_coefficient(ell, c), rel=1e-12)
-    assert got.kf_s_per_m == pytest.approx(crosstalk.forward_coefficient_s_per_m(ell, c), rel=1e-12)
+    assert got.kf_s_per_m == pytest.approx(crosstalk.forward_coefficient_s_per_m(ell, c), rel=1e-12, abs=0.0)
     assert got.kb_error == 0.0 and got.kf_error_s_per_m == 0.0
     assert got.speed_m_per_s == pytest.approx(1.0 / math.sqrt(3.2e-7 * 1e-10))
     assert E.coupling_terms(ell, c, 1, 0, ell, zero).kb_error == math.inf
@@ -224,7 +224,7 @@ def test_kf_error_from_c_alone_is_the_worst_corner_of_c_s_errors():
         moved = E.kf_matrix(E._inductance((c + d) / 4.3), c + d)
         worst = np.maximum(worst, np.abs(moved - E.kf_matrix(ell, c)))
     off = ~np.eye(3, dtype=bool)
-    assert worst[off] == pytest.approx(stated[off], rel=0.01)
+    assert worst[off] == pytest.approx(stated[off], rel=0.01, abs=0.0)
 
 
 @pytest.mark.parametrize("i", CUTS)

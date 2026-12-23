@@ -155,7 +155,7 @@ def test_crosstalk_waveforms_are_the_runs_given(tmp_path):
     assert [p["pin"] for p in data["probes"]] == ["U1.1", "U2.1"]
     w = waves["DATA0"][0][1]
     assert data["curves"][0]["v"]["U2.1"] == pytest.approx(w.voltages_v["U2.1"].tolist())
-    assert data["curves"][0]["t"] == pytest.approx(w.times_s.tolist())
+    assert data["curves"][0]["t"] == pytest.approx(w.times_s.tolist(), rel=1e-6, abs=0.0)
     far = data["probes"][1]
     assert [(t["name"], t["v"]) for t in far["thresholds"]] == [("VIL", 0.8), ("VIH", 2.0)]
     assert "No waveform" in xpage(tmp_path, doc)
@@ -330,6 +330,32 @@ def test_a_pair_with_a_section_not_judged_shows_no_pass_above_it(tmp_path):
     boxes = re.findall(r'<div class="verdictbox (\w+)">', page)
     assert boxes == ["nj", "nj"]
     assert "NOT JUDGED" in text(row(page, "section", "1"))
+
+
+def test_the_page_shows_where_the_lines_run_apart(tmp_path):
+    """The uncoupled stretch with its lengths and Z0s, its fail, and the length over a pad, only listed."""
+    doc = load("si_pair_doc.json")
+    pair = doc["pairs"][0]
+    alone = dict(pair["profile"][0], coupled=False, zodd_ohm=None, zeven_ohm=None,
+                 gap_mm=None, uncoupled_p_mm=2.0, uncoupled_n_mm=1.5, z0_p_ohm=79.8, z0_n_ohm=80.2, note="",
+                 length_mm=2.0)
+    pair["profile"] += [
+        dict(alone, index=1, start_mm=0.0, end_mm=2.0, zdiff_ohm=160.0, verdict="fail"),
+        dict(alone, index=2, start_mm=48.0, end_mm=50.0, zdiff_ohm=None, zcm_ohm=None, zdiff_error_ohm=None,
+             zcm_error_ohm=None, verdict="", note="over the lines' own copper (pad): no line impedance")]
+    entry = dict(pair["verdicts"][0], section=1, coupled=False, value=160.0, verdict="fail", reason="above")
+    pair["verdicts"].insert(0, entry)
+    pair["verdict"] = doc["verdict"] = "fail"
+    doc["failed"] = [entry]
+    page = ppage(tmp_path, doc)
+    cells = text(row(page, "section", "1"))
+    for words in ("no: 2 mm of P (Z0 79.8", "1.5 mm of N (Z0 80.2", "160", "FAIL"):
+        assert words in cells, words
+    assert "own copper (pad)" in text(row(page, "section", "2"))
+    assert "NOT" not in text(row(page, "section", "2"))
+    assert "1 (uncoupled)" in text(row(page, "item", "zdiff_ohm"))
+    (zdiff,) = [p for p in plots(page) if p.get("quantity") == "Zdiff"]
+    assert [s["dashed"] for s in zdiff["routes"][0]["sections"]] == [False, True, True]
 
 
 def test_a_curve_flat_but_for_rounding_gets_a_drawable_span(tmp_path):

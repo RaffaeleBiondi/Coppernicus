@@ -8,7 +8,8 @@ A pair is two channels the user confirmed as P and N (``si: pairs:``). One run, 
    channels' own checks (``si.load_channels``); receivers that can be matched; two drivers with the same
    levels and the same corners.
 2. Each line extracted alone, as ``si solve`` does: its sections, vias and pads, its length and delay.
-3. The coupled sections, their two-conductor matrices and the pair's impedances (``si_group.couple``).
+3. The coupled sections, their two-conductor matrices and the pair's impedances (``si_group.couple``); where
+   a line runs uncoupled, Zdiff and Zcm from the two lines' own Z0 (:func:`apart_sections`).
 4. Unless ``extract_only``: per corner one circuit of both lines (``si_group.build``), P driven by
    its channel's stimulus and N by its complement (``si.drive_ends``), an accepted transient, and at each
    receiver the difference, the common mode and the skew (``engine.si.measure.measure_pair``).
@@ -30,7 +31,7 @@ import time
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -52,6 +53,7 @@ from coppernicus.service import si as S
 from coppernicus.service import si_group as G
 from coppernicus.service.errors import ServiceError
 from coppernicus.service.session import Session
+from coppernicus.signal_integrity import SHORT_STRETCH_MM
 
 HINTS = {
     E.SI_NOT_CONFIRMED: ("check it against the schematic, then set confirmed: true in the project file (si: "
@@ -189,6 +191,207 @@ def _coupled_spans(geometry, name: str, plan: S.ChannelPlan, lines: Sequence[G.L
                 if hi > lo:
                     out.setdefault(leg, []).append((lo + shift, hi + shift, share))
     return out
+
+
+# ---------------------------------------------------------------------- where a line runs alone
+
+@dataclass(frozen=True)
+class ApartLine:
+    """P or N on its way to one receiver, for :func:`apart_sections`: its nets, its extraction, the route and
+    ``spans``, its coupled stretches by leg (:data:`Spans`)."""
+    name: str
+    nets: Sequence[str]
+    ext: SiChannelResult
+    route: SiRoute
+    spans: Spans
+
+
+class _Piece(NamedTuple):
+    """A piece of a route, in mm from the driver: its extracted segment (None: none), the region it lies
+    over ("": none), and the share of it that is coupled."""
+    start_mm: float
+    end_mm: float
+    segment: Any
+    region: str
+    share: float
+
+
+def _line_pieces(line: ApartLine) -> List[_Piece]:
+    """The route cut wherever its segment, its region or its coupling changes."""
+    out: List[_Piece] = []
+    at = 0.0
+    for i in line.route.legs:
+        leg = next(x for x in line.ext.legs if x.index == i)
+        spans = line.spans.get(i, ())
+        tiles = [(s.start_mm, s.end_mm, s, "") for s in leg.segments]
+        tiles += [(r["start_mm"], r["end_mm"], None, ", ".join(r["kinds"]) or "pad") for r in leg.regions]
+        ends = [x for a, b, *_ in (*tiles, *spans) for x in (a, b)]
+        cuts = _distinct([0.0, *(x for x in ends if 0.0 < x < leg.track_length_mm), leg.track_length_mm])
+        for a, b in zip(cuts, cuts[1:]):
+            mid = 0.5 * (a + b)
+            _, _, segment, region = next((t for t in tiles if t[0] <= mid <= t[1]), (0.0, 0.0, None, ""))
+            share = min(1.0, math.fsum(s for lo, hi, s in spans if lo <= mid <= hi))
+            out.append(_Piece(at + a, at + b, segment, region, share))
+        at += leg.track_length_mm
+    return out
+
+
+def _distinct(values: Sequence[float]) -> List[float]:
+    """Sorted, without those within a rounding of the one before; the last one is kept."""
+    out: List[float] = []
+    for x in sorted(values):
+        if out and x - out[-1] <= ROUNDING_MM:
+            continue
+        out.append(x)
+    return out
+
+
+def _z0_ends(line: ApartLine, other: ApartLine, seg) -> Tuple[Optional[Tuple[float, float]], List[str], str]:
+    """The least and the greatest Z0 ``line`` can have on ``seg``, what blocks it and why its error is no
+    bound. The line was extracted with the other one held at 0 V: moving, that one changes the line's L by at
+    most kL and its C by at most kC of themselves, kL + kC = 4 Kb, so Z0 by at most 1 / sqrt(1 - 4 Kb)."""
+    who = f"{line.name}: "
+    if seg is None or seg.z_ohm is None:
+        why = "; ".join(seg.blocking) if seg is not None and seg.blocking else "not extracted"
+        return None, [f"{who}no Z0 ({why})"], ""
+    blocking = [who + x for x in seg.blocking]
+    if not seg.estimate_reliable or seg.estimate_pct is None:
+        return None, blocking, f"{who}no reliable error on its Z0"
+    if seg.electrically_short:
+        return None, blocking, f"{who}an electrically short piece, its variation is not measured"
+    near = [kb for name, kb in seg.kb.items() if name.split(":", 1)[-1] in other.nets]
+    k = 4.0 * max(near, default=seg.next_kb or 0.0)
+    if k >= 1.0:
+        return None, blocking, f"{who}the coupling to the other line is too strong for a bound"
+    off, moved = abs(seg.estimate_pct) / 100.0, 1.0 / math.sqrt(1.0 - k)
+    return (seg.z_ohm * (1.0 - off) / moved, seg.z_ohm * (1.0 + off) * moved), blocking, ""
+
+
+def _apart_values(p: ApartLine, n: ApartLine, a, b) -> Dict[str, Any]:
+    """Zdiff and Zcm of P on its segment ``a`` and N on ``b``, with their errors: Z0(P) + Z0(N) and the two in
+    parallel."""
+    (at_p, block_p, why_p), (at_n, block_n, why_n) = _z0_ends(p, n, a), _z0_ends(n, p, b)
+    out: Dict[str, Any] = {"blocking": block_p + block_n,
+                           "error_reason": "; ".join(x for x in (why_p, why_n) if x),
+                           "z0_p_ohm": getattr(a, "z_ohm", None), "z0_n_ohm": getattr(b, "z_ohm", None)}
+    zp, zn = out["z0_p_ohm"], out["z0_n_ohm"]
+    if zp is None or zn is None:
+        return out
+    for key, of in (("zdiff", lambda x, y: x + y), ("zcm", lambda x, y: x * y / (x + y))):
+        value = out[f"{key}_ohm"] = of(zp, zn)
+        if at_p is not None and at_n is not None:
+            out[f"{key}_error_ohm"] = max(value - of(at_p[0], at_n[0]), of(at_p[1], at_n[1]) - value)
+    return dict(out, error_reliable=at_p is not None and at_n is not None)
+
+
+def apart_sections(p: ApartLine, n: ApartLine, receiver: str = "") -> List[PR.PairApart]:
+    """Every stretch of P or N that is in no coupled length, both lines at the same distance from their
+    drivers. Listed only: track over a pad, via or branch on either line, and what a span is longer by than
+    its section's coupled length: it lies beside the other line, in a section that is judged, wherever that
+    line's own length ends (:func:`differing_stretches` checks its copper). Where one line has ended, what
+    the other has in no coupled section has no Zdiff."""
+    lines = (p, n)
+    pieces = [_line_pieces(x) for x in lines]
+    cuts = _distinct([x for side in pieces for q in side for x in (q.start_mm, q.end_mm)])
+    rows: List[Tuple[str, PR.PairApart]] = []                      # (what stretch it belongs to, the row)
+    for a, b in zip(cuts, cuts[1:]):
+        mid = 0.5 * (a + b)
+        here = [next((q for q in side if q.start_mm <= mid <= q.end_mm), None) for side in pieces]
+        alone = [0.0 if q is None else (1.0 - q.share) * (b - a) for q in here]
+        if max(alone) <= ROUNDING_MM:
+            continue
+        there = [q for q in here if q is not None]
+        row = PR.PairApart(a, b, *alone, b - a, receiver)
+        kind = "line"
+        regions = list(dict.fromkeys(q.region for q in there if q.region))
+        if regions:
+            kind = "listed"
+            row.listed = f"over the lines' own copper ({', '.join(regions)}): no line impedance"
+        elif all(q.share > 0.0 for q in there):          # also where the other line has ended
+            kind = "listed"
+            row.listed = PR.INSIDE
+        else:
+            segments = [None if q is None else q.segment for q in here]
+            seen = [s for s in segments if s is not None]
+            row.layer = " / ".join(dict.fromkeys(s.layer for s in seen))
+            row.width_p_mm, row.width_n_mm = (None if s is None else s.width_mm for s in segments)
+            if len(there) == 2:
+                for key, value in _apart_values(p, n, *segments).items():
+                    setattr(row, key, value)
+            else:
+                kind = "end"
+        rows.append((kind, row))
+    _runs(rows, lines)
+    return [row for _, row in rows]
+
+
+#: Two Z0 of one line closer than this (relative) are the same copper: the noise of two meshes.
+SAME_Z0 = 2e-3
+
+
+def _parallel(x: float, y: float) -> float:
+    return x * y / (x + y)
+
+
+def differing_stretches(line: ApartLine, section_z0_ohm: float, section) -> List[PR.PairDiffering]:
+    """Where the line's own Z0 (extracted alone) along its spans in one coupled section, ``line.spans``, is
+    not the one the section's matrices give it. Zdiff there: the section's, with this line's half moved by the
+    difference; Zcm: two lines of twice the section's in parallel, one of them moved as much. The errors add
+    the section's and the line's extraction."""
+    out: List[PR.PairDiffering] = []
+    at = 0.0
+    for i in line.route.legs:
+        leg = next(x for x in line.ext.legs if x.index == i)
+        for lo, hi, _ in sorted(line.spans.get(i, ())):
+            for seg in leg.segments:
+                a, b = max(lo, seg.start_mm), min(hi, seg.end_mm)
+                if b - a <= ROUNDING_MM:
+                    continue
+                row = PR.PairDiffering(line.name, at + a, at + b, b - a, seg.z_ohm, section_z0_ohm)
+                if seg.z_ohm is None or seg.estimate_pct is None or not seg.estimate_reliable:
+                    row.error_reason = f"{line.name}: no reliable Z0 of its own there"
+                else:
+                    moved = seg.z_ohm - section_z0_ohm
+                    if abs(moved) <= SAME_Z0 * section_z0_ohm:
+                        continue
+                    off = abs(seg.estimate_pct) / 100.0 * seg.z_ohm
+                    even = 2.0 * section.zcm_ohm
+                    row.zdiff_ohm = section.zdiff_ohm + moved
+                    row.zdiff_error_ohm = section.zdiff_error_ohm + off
+                    row.zcm_ohm = _parallel(even, even + moved)
+                    row.zcm_error_ohm = section.zcm_error_ohm + max(
+                        abs(_parallel(even, even + moved + x) - row.zcm_ohm) for x in (-off, off))
+                    row.error_reliable = True
+                out.append(row)
+        at += leg.track_length_mm
+    k = 0
+    while k < len(out):                                     # touching ones are one stretch
+        last = k
+        while last + 1 < len(out) and out[last + 1].start_mm - out[last].end_mm <= ROUNDING_MM:
+            last += 1
+        for row in out[k:last + 1]:
+            row.run_mm = out[last].end_mm - out[k].start_mm
+        k = last + 1
+    return out
+
+
+def _runs(rows: Sequence[Tuple[str, PR.PairApart]], lines: Sequence[ApartLine]) -> None:
+    """Each row's ``run_mm``, the length of the touching rows of its kind: a stretch cut into pieces is as
+    long as it is. A line's end without a partner is named, unless the whole of it is a short stretch."""
+    k = 0
+    while k < len(rows):
+        last = k
+        while last + 1 < len(rows) and rows[last + 1][0] == rows[k][0] \
+                and rows[last + 1][1].start_mm - rows[last][1].end_mm <= ROUNDING_MM:
+            last += 1
+        run = rows[last][1].end_mm - rows[k][1].start_mm
+        for kind, row in rows[k:last + 1]:
+            row.run_mm = run
+            if kind == "end" and run >= SHORT_STRETCH_MM:
+                longer, other = lines if row.uncoupled_p_mm > 0.0 else lines[::-1]
+                row.blocking = [f"{run:.4g} mm of {longer.name} have no partner: {other.name} is shorter and "
+                                "ends before them"]
+        k = last + 1
 
 
 def skew_error_s(t_s, v_p_v, v_n_v, edges, error_v: float) -> Optional[float]:
@@ -384,6 +587,7 @@ class _Work:
     lines: Dict[str, List[G.Line]] = field(default_factory=dict)           # member -> its coupled lines
     coupled: Optional[G.Coupled] = None
     sections: List[PR.PairSection] = field(default_factory=list)
+    apart: List[PR.PairApart] = field(default_factory=list)
     built: Dict[str, Any] = field(default_factory=dict)                    # corner -> BuiltGroup
     window_stop_s: float = 0.0
     estimate: Dict[str, Any] = field(default_factory=dict)
@@ -647,9 +851,60 @@ def _couple(ctx: G.Context, w: _Work, said) -> None:
     w.sections = _pair_sections(
         w.coupled.geometry, [_Z(*_impedances(m), error_reliable=bool(m.error_reliable), reason=m.reason)
                              for m in w.coupled.matrices], p, n, _line_offsets(w.p, w.lines[p]))
+    w.apart = _apart(w)
+    _check_sections(w)
     w.warnings += w.coupled.doubts
     if not sections:
         w.warnings.append("P and N run side by side nowhere: they are simulated as two single lines")
+
+
+def _apart(w: _Work) -> List[PR.PairApart]:
+    """The stretches where P or N runs alone on the way to each receiver; what two receivers share is given
+    once, with the first."""
+    every = [True] * len(w.coupled.geometry.sections)
+    spans = [_coupled_spans(w.coupled.geometry, m.plan.name, m.plan, w.lines[m.plan.name], every)
+             for m in w.members]
+    ways = w.receivers or [tuple(m.extraction.routes[0].receiver for m in w.members)]
+    out: List[PR.PairApart] = []
+    given: List[Tuple[List[int], List[int]]] = []
+    for pins in ways:
+        routes = [next(r for r in m.extraction.routes if r.receiver == pin)
+                  for m, pin in zip(w.members, pins)]
+        rows = apart_sections(*(ApartLine(m.plan.name, list(m.plan.nets), m.extraction, r, s)
+                                for m, r, s in zip(w.members, routes, spans)), pins[0])
+        shared = 0.0                       # both lines the same legs up to here on an earlier way
+        for before in given:
+            shared = max(shared, min(_same_mm(m.extraction, r.legs, legs)
+                                     for m, r, legs in zip(w.members, routes, before)))
+        given.append((routes[0].legs, routes[1].legs))
+        out += [x for x in rows if x.end_mm > shared + ROUNDING_MM]
+    return out
+
+
+def _check_sections(w: _Work) -> None:
+    """Into each coupled section, where along it a line's own Z0 is not the section's."""
+    found = w.coupled.geometry
+    for k, (section, matrices) in enumerate(zip(w.sections, w.coupled.matrices)):
+        if section.zdiff_ohm is None or not section.error_reliable:
+            continue                                                       # not judged anyway
+        only = [i == k for i in range(len(found.sections))]
+        for j, m in enumerate(w.members):
+            z0 = math.sqrt(matrices.l_h_per_m[j, j] / matrices.c_f_per_m[j, j])
+            spans = _coupled_spans(found, m.plan.name, m.plan, w.lines[m.plan.name], only)
+            for route in m.extraction.routes:
+                line = ApartLine(m.plan.name, list(m.plan.nets), m.extraction, route, spans)
+                section.differing += [x for x in differing_stretches(line, z0, section)
+                                      if x not in section.differing]
+
+
+def _same_mm(ext: SiChannelResult, legs: Sequence[int], before: Sequence[int]) -> float:
+    """The track two routes of a line share from the driver on (mm)."""
+    total = 0.0
+    for i, j in zip(legs, before):
+        if i != j:
+            break
+        total += next(x for x in ext.legs if x.index == i).track_length_mm
+    return total
 
 
 # ---------------------------------------------------------------------- the transient
@@ -719,16 +974,16 @@ def _receivers_at(w: _Work, corner: str, times, volts: Mapping[str, Any], error_
         arrival = max(0.0, min(_first_arrival_s(w, m, pin) for m, pin in zip(w.members, (a, b))) - step_s)
         windows = edge_windows([t for t, _ in edges], [d for _, d in edges], float(times[-1]),
                                delay_s=arrival)
-        step_s = skew_error_s(times, volts[a], volts[b], windows, error_v)
+        crossing_s = skew_error_s(times, volts[a], volts[b], windows, error_v)
         lines = [delay_error_s(m.extraction, next(r for r in m.extraction.routes if r.receiver == pin), at)
                  for m, pin, at in zip(w.members, (a, b), spans)]
         why = "; ".join(text for _, text in lines if text)
         lines_s = None if why else lines[0][0] + lines[1][0]
-        error_s = None if step_s is None or lines_s is None else step_s + lines_s
+        error_s = None if crossing_s is None or lines_s is None else crossing_s + lines_s
         m = _measure(times, volts[a], volts[b], windows)
         out.append(PR.PairReceiver(a, b, m.v_diff_high_v, m.v_diff_low_v, m.cm_peak_to_peak_v, m.skew_s,
                                    m.skew_n_minus_p_s, error_s, bool(m.skew_reliable), m.skew_reason,
-                                   step_s, lines_s, why))
+                                   crossing_s, lines_s, why))
     return out
 
 
@@ -791,7 +1046,7 @@ def _result(w: _Work, project: Project, super_quick: bool) -> PR.PairResult:
     notes = list(w.coupled.geometry.assumptions) + [a for b in w.built.values() for a in b.assumptions]
     return PR.PairResult(w.pair.name, members[0], members[1], w.sections, dataclasses.asdict(w.pair.limits),
                          [a.doc() for a in w.across], w.corners, super_quick, notes, w.warnings + own,
-                         open_points=list(dict.fromkeys(w.coupled.doubts)))
+                         open_points=list(dict.fromkeys(w.coupled.doubts)), apart=w.apart)
 
 
 def _not_solved(name: str, e: BaseException) -> Dict[str, Any]:
