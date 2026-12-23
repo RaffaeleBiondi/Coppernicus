@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import csv
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -29,14 +30,17 @@ HUGE = 10 ** 15
 
 @pytest.fixture(scope="module")
 def board_file(tmp_path_factory):
-    """Four parallel F.Cu tracks of 20 mm over a GND plane: U1.n -> U2.n, one net each."""
+    return _parallel(tmp_path_factory.mktemp("board") / "parallel.kipi.json")
+
+
+def _parallel(path):
+    """The parallel F.Cu tracks NETS of 20 mm over a GND plane: U1.n -> U2.n, one net each."""
     b = SY.SyntheticBoard("si_parallel", SY.si_stackup())
     for k, net in enumerate(NETS):
         b.square_pad("U1", str(k + 1), net, 0.0, float(k), 0.4, value="DRIVER")
         b.square_pad("U2", str(k + 1), net, 20.0, float(k), 0.4, value="RECEIVER")
         b.track(net, SY.F, 0.2, (0.0, float(k)), (20.0, float(k)))
     SY._si_plane(b, SY.IN1, (-5.0, -5.0, 25.0, 9.0))
-    path = tmp_path_factory.mktemp("board") / "parallel.kipi.json"
     SY.save_snapshot(b.snapshot(), path)
     return path
 
@@ -642,16 +646,71 @@ def _beside_its_pair(project, *, victim="VIC", confirmed=True, limit=0.15):
     return p
 
 
+def _by(shares):
+    """The noise as the sum of each moving aggressor's share (V), a rise up and a fall down."""
+    def noise(spec, line):
+        return sum(shares.get(m.channel, 0.0) * {"rise": 1.0, "fall": -1.0}.get(m.direction, 0.0)
+                   for m in spec.moves) if line == 0 else 0.0
+    return noise
+
+
+ONLY_THE_PAIR = {"AGG1": 0.02, "AGG2": 0.2, "AGG3": 0.2}
+ANOTHER_ALONE = {"AGG1": 0.4, "AGG2": 0.02, "AGG3": 0.02}
+
+
 def test_a_fail_only_with_a_pairs_lines_moving_together_is_not_judged(project, engine, tmp_path):
-    """0.4 V in every run of a single victim, where auto moves AGG2 and AGG3 only the same way."""
-    engine.peak_v = 0.4
+    """A single victim, where auto moves AGG2 and AGG3 only the same way: without them AGG1 gives 0.02 V."""
+    engine.noise = _by(ONLY_THE_PAIR)
     (g,) = _solve(_beside_its_pair(project), tmp_path)["groups"]
     assert g["pairs_apart"] == [{"name": "PAIR2", "p": "AGG2", "n": "AGG3"}]
     assert (g["verdict"], g["failed"]) == ("not_judged", [])
-    peaks = [v for v in g["not_judged"] if v["item"] == "noise_peak_v"]
-    assert len(peaks) == len(g["runs"]) and all(
+    peaks = [v for v in g["not_judged"] if v["item"] == "noise_peak_v" and v["value"] > 0.15]
+    assert len(peaks) == 2 and all(               # low with a rise, high with a fall
         "even less its stated errors" in v["reason"]
         and "list PAIR2 in the group's aggressors to judge it as a pair" in v["reason"] for v in peaks)
+    assert all("held still, 0.02 V: not a sure fail" in v["reason"] for v in peaks)
+    assert len(g["runs"]) == 4 and [r["repeats"] for r in g["runs_pair_still"]] == [[0], [3]]
+    assert g["runs_pair_still"][0]["aggressor_edge"] == "AGG1 rising, PAIR2 held still"
+    assert {m["channel"]: m["direction"] for m in g["runs_pair_still"][0]["moves"]} == {
+        "AGG1": "rise", "AGG2": "low", "AGG3": "high"}
+
+
+def test_a_fail_of_another_aggressor_does_not_hide_behind_the_pair(project, engine, tmp_path):
+    engine.noise = _by(ANOTHER_ALONE)
+    (g,) = _solve(_beside_its_pair(project), tmp_path)["groups"]
+    assert g["verdict"] == "fail" and len(g["failed"]) == len(g["runs_pair_still"]) == 2
+    assert all("it fails without the pair PAIR2 too: 0.4 V with both lines of PAIR2 held still" in v["reason"]
+               for v in g["failed"])
+
+
+def test_nothing_is_run_again_without_a_fail_by_the_pair(project, engine, tmp_path):
+    engine.noise = _by({"AGG1": 0.02})
+    (g,) = _solve(_beside_its_pair(project), tmp_path)["groups"]
+    assert g["verdict"] == "pass" and len(engine.runs) == 4 and g["runs_pair_still"] == []
+
+
+def _bent(spec, line):
+    """No sum of shares: 0.4 V unless the pair's lines move apart."""
+    way = {m.channel: m.direction for m in spec.moves}
+    return 0.4 if line == 0 and {way["AGG2"], way["AGG3"]} != {"rise", "fall"} else 0.0
+
+
+@pytest.mark.parametrize("noise, verdict, again", [
+    (_by({"AGG2": 0.2, "AGG3": 0.2, "AGG4": 0.02}), "not_judged", [1] * 4),
+    (_by({"AGG2": 0.06, "AGG3": 0.06, "AGG4": 0.4}), "fail", []),
+    (_bent, "fail", [2, 2])])
+def test_a_pair_victims_fail_is_tried_without_the_other_pair(project, engine, tmp_path, monkeypatch, noise,
+                                                             verdict, again):
+    """The victim is a pair, its aggressors AGG2 and AGG3 (a pair) and AGG4, in every direction. A fail of
+    AGG4 alone is there with the pair moving apart too, so nothing is run again. ``again``: how many
+    runs each new one repeats (without the pair, both rising and both falling are one)."""
+    monkeypatch.setattr(sys.modules[__name__], "NETS", (*NETS, "AGG4"))
+    engine.noise = noise
+    p = _beside_its_pair(project, victim="PAIR")
+    p.board = str(_parallel(tmp_path / "five.kipi.json"))
+    (g,) = _solve(p, tmp_path)["groups"]
+    assert len(g["runs"]) == 16 and g["verdict"] == verdict
+    assert [len(r["repeats"]) for r in g["runs_pair_still"]] == again
 
 
 def test_a_fail_beside_an_unconfirmed_pair_stays_one(project, engine, tmp_path):
