@@ -22,13 +22,13 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import io
 import json
 import os
 import re
 import sys
 import tempfile
 import zipfile
-import zlib
 from pathlib import Path as FilePath
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
@@ -160,12 +160,16 @@ class WalkStore:
     def _read(self, key: str, path: Any, shared: Any) -> Optional[Se.ChannelSections]:
         file = self._path(key)
         try:
-            with np.load(file, allow_pickle=False) as doc:
+            raw = io.BytesIO(file.read_bytes())
+            with zipfile.ZipFile(raw) as doc:
+                if doc.testzip() is not None:                   # before numpy reads a damaged array header
+                    return None
+            raw.seek(0)
+            with np.load(raw, allow_pickle=False) as doc:
                 found = _unpacked({k: doc[k] for k in doc.files}, key, path, shared)
             os.utime(file)                                      # used: the bound drops the oldest first
             return found
-        except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, AttributeError,
-                zipfile.BadZipFile, zlib.error, NotImplementedError, RuntimeError):
+        except Exception:       # whatever a file that is not a whole walk makes zipfile, numpy or json raise
             return None
 
     def _write(self, key: str, found: Se.ChannelSections) -> None:

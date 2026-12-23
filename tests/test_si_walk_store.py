@@ -235,6 +235,21 @@ def test_a_damaged_file_is_walked_again_and_replaced(tmp_path, walked, damage):
     assert len(files[0].read_bytes()) == len(whole)
 
 
+@pytest.mark.parametrize("bit", [0x01, 0x10])
+def test_no_flipped_bit_stops_a_run_or_changes_a_walk(tmp_path, bit):
+    """In every byte: the headers of the archive and of its arrays too, not only the data."""
+    snap = board()
+    c = cutter(snap, W.WalkStore(tmp_path))
+    want = repr(c.default)
+    (file,) = tmp_path.rglob("*.npz")
+    whole = file.read_bytes()
+    store = W.WalkStore(tmp_path)
+    for i in range(len(whole)):
+        file.write_bytes(whole[:i] + bytes([whole[i] ^ bit]) + whole[i + 1:])
+        got = store._read(file.stem, c._path, {})
+        assert got is None or repr(got) == want, i
+
+
 def test_a_stopped_walk_or_write_leaves_nothing(tmp_path, monkeypatch):
     snap = board()
     with pytest.raises(Cancelled):
