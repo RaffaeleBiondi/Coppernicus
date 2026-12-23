@@ -2375,6 +2375,12 @@ class PathCutter:
         """The default coupling window of a line on ``layer_id`` (:func:`default_window_mm`)."""
         return default_window_mm(self._snap, layer_id)
 
+    def layer_gaps_mm(self, layer_id: int) -> Tuple[float, ...]:
+        """The dielectric gaps (mm) between copper layer ``layer_id`` and the copper layers next to it."""
+        z = sorted((c.z_bottom_mm, c.z_top_mm, c.id) for c in self._snap.stackup.copper)
+        i = next(n for n, c in enumerate(z) if c[2] == layer_id)
+        return tuple(b[0] - a[1] for a, b in zip(z, z[1:]) if z[i] in (a, b))
+
     def layer(self, layer_id: int):
         """The board stackup's copper layer ``layer_id`` (name, z)."""
         return self._layers[layer_id]
