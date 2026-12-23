@@ -46,9 +46,13 @@ impedance; q = sqrt(Z_victim / Z_aggressor) brings them back to volts:
 
 ``fext_error_v`` holds what the larger bound exceeds |FEXT| by. ``next_error_v`` holds it too: the spikes also
 return to the near end, by less (tested, not derived). Both hold NEXT^2 / V_A for the second order of the
-direct coupling. Outside the bounds: noise that a line picked up where it does not run beside the victim, in
-the coupling window. The peaks alone set the order: a net strong only through others never takes a stronger
-direct neighbour's place in the coupled solve, and counts with its error where it is left out.
+direct coupling. The peaks alone set the order: a net strong only through others never takes a stronger direct
+neighbour's place in the coupled solve, and counts with its error where it is left out.
+
+Outside the bounds: noise that a line picked up where it does not run in the victim's coupling window, and
+passes on beside the victim. ``elsewhere_mm`` says where that can be: the length of the net's tracks outside
+the window that has another net's track within half a window, on any layer (0 when it is shorter than half a
+window).
 
 **The cuts.** The victim's own sections at one fixed window, each distinct cut solved once on the 8h and the
 4h mesh (the super quick level's) through the extraction's cache, as entries of their own kind. The
@@ -86,9 +90,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 import numpy as np
+import shapely
 from scipy.constants import c as C_VACUUM
 from scipy.constants import epsilon_0, mu_0
 
@@ -149,7 +154,9 @@ class AggressorEstimate:
     """One net's estimate (V; ``fext_v`` signed, ``peak_v`` the larger size of the two). ``next_error_v`` and
     ``fext_error_v``: the absolute errors of ``next_v`` and ``fext_v``, always given by
     :func:`rank_aggressors`, with what can come through other lines (module docstring); ``error_v``: the
-    larger one (either can belong to the smaller peak)."""
+    larger one (either can belong to the smaller peak). ``through_v``: the part of both errors that can come
+    through other lines. ``elsewhere_mm``: the length over which the net can pick up noise that is in no
+    estimate and in no error here (module docstring "Through other lines"); a quiet net too passes it on."""
     net: str
     channel: Optional[str]
     drive: Drive
@@ -163,6 +170,8 @@ class AggressorEstimate:
     error_reliable: bool = True
     next_error_v: Optional[float] = None
     fext_error_v: Optional[float] = None
+    through_v: Optional[float] = None
+    elsewhere_mm: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -636,6 +645,34 @@ def _span(leg: int, layer: str, net: str, solved: Sequence[Tuple[_Piece, _CutCou
                  tuple(stretches), tuple(errors))
 
 
+def _centre_line(*points) -> shapely.LineString:
+    """A centre-line through ``points``, a straight track's or an arc's (by two chords; None: no middle)."""
+    return shapely.LineString([p for p in points if p is not None])
+
+
+def _elsewhere_mm(cutters: Sequence[PathCutter], window_mm: Optional[float], nets: Sequence[str],
+                  own: Set[str]) -> Dict[str, float]:
+    """``elsewhere_mm`` of each of ``nets`` (module docstring "Through other lines"), from the tracks."""
+    away: Dict[str, float] = {}
+    if not nets:
+        return away
+    pieces = [(e, c._window(e, window_mm)) for c in cutters for e, _, _ in c._pieces]
+    half = 0.5 * max(w for _, w in pieces)
+    seen = shapely.union_all([_centre_line(e.start_mm, e.mid_mm, e.end_mm).buffer(0.5 * w)
+                              for e, w in pieces])
+    refs = {n for c in cutters for names in c.reference_nets.values() for n in names}
+    tracks = [t for t in cutters[0]._snap.tracks if t.net and t.net not in refs]
+    lines = [_centre_line(t.start, t.mid, t.end) for t in tracks]
+    tree = shapely.STRtree(lines)
+    for net in nets:
+        mine = shapely.union_all([g for t, g in zip(tracks, lines) if t.net == net]).difference(seen)
+        near = [lines[i] for i in tree.query(mine, predicate="dwithin", distance=half)
+                if tracks[i].net != net and tracks[i].net not in own] if not mine.is_empty else []
+        length = float(mine.intersection(shapely.union_all(near).buffer(half)).length) if near else 0.0
+        away[net] = length if length >= half else 0.0
+    return away
+
+
 def _sections(spans: Sequence[_Span], offsets: Sequence[float], drive: Drive) -> Tuple[AggressorSection, ...]:
     """The spans as reported, along the victim: the ones that touch, on one layer and at about one gap
     (:data:`SAME_GAP_RATIO`), joined."""
@@ -799,7 +836,9 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
             sections=_sections(felt or mine, [x or 0.0 for x in offsets], drive),
             state="quiet" if net in quiet else "no_channel" if channel is None else "left_out",
             error_v=error, error_reliable=net not in unreliable, next_error_v=near_error,
-            fext_error_v=far_error))
+            fext_error_v=far_error, through_v=above))
+    away = _elsewhere_mm(victim_cutters, window_mm, [a.net for a in items], own)
+    items = [replace(a, elsewhere_mm=away[a.net]) for a in items]
     items.sort(key=lambda a: (-a.peak_v, a.net))
     chosen = list(dict.fromkeys(a.channel for a in items if a.state == "left_out"))[:max_aggressors]
     items = [replace(a, state="simulated") if a.state == "left_out" and a.channel in chosen else a
