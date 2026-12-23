@@ -2704,6 +2704,16 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
 DRIVES = ("own", "inverted", "low", "high", "rise", "fall")
 
 
+def at_corner(r: PreparedChannel, corner: str) -> PreparedChannel:
+    """The channel as prepared at ``corner``; one of simple ends has a single one, whatever is asked. A corner
+    it was not prepared at is an error: its numbers would be another corner's."""
+    if not r.views:
+        return r
+    if corner not in r.views:
+        raise ValueError(f"channel {r.plan.name} was not prepared at the {corner} corner")
+    return r.views[corner]
+
+
 def drive_ends(r: PreparedChannel, corner: str, drive: str = "own", *, delay_s: float = 0.0
                ) -> Tuple[Any, Any]:
     """The driver and receivers of a prepared channel at ``corner`` (a channel of simple ends: its one
@@ -2716,7 +2726,7 @@ def drive_ends(r: PreparedChannel, corner: str, drive: str = "own", *, delay_s: 
     from coppernicus.engine.si import stimulus as ST
     if drive not in DRIVES:
         raise ValueError(f"drive must be one of {', '.join(DRIVES)}, not {drive!r}")
-    v = r.views.get(corner, r)
+    v = at_corner(r, corner)
     if drive in ("own", "inverted"):
         stim = ST.delayed(v.stimulus if drive == "own" else ST.complement(v.stimulus), delay_s)
     elif drive in ("low", "high"):
@@ -3472,7 +3482,7 @@ def ecl_pair_levels(built, p: PreparedChannel, n: PreparedChannel, corner: str) 
     channel's own were found with the other line absent). Nothing for other drivers. Raises
     :class:`ChannelBlocked` when one is cut off."""
     from coppernicus.engine.si.ibis.ecl import EclBiasError, ecl_pair_bias
-    views = [r.views.get(corner, r) for r in (p, n)]
+    views = [at_corner(r, corner) for r in (p, n)]
     if any(v.ecl is None for v in views):
         return
     lines = [(f"drv.{v.channel.driver.pin}", built.probes[v.plan.name][v.channel.driver.pin], v.ecl)
