@@ -88,7 +88,9 @@ Method (owner rulings of Task 1.8 and of its fix round):
   (``range_solves_count``, ``range_cached_count``; Step E review W I2); before a solve or a sweep at an
   accuracy target, the skin factors of its loss estimate (``loss_quick_solves_count``: its cuts on the 4h
   mesh; ``loss_solves_count``: the first cuts of each of its ``loss_situation_count`` layer situations in
-  full; :mod:`coppernicus.engine.si.skin_situations`);
+  full; :mod:`coppernicus.engine.si.skin_situations`); at an accuracy target, the cells' calibration as an
+  upper estimate (``calibration_4h_to_solve_count``, ``calibration_reps_to_solve_count``:
+  :func:`extraction_estimate`);
   ``total_to_solve_count`` is the sum. ``quick`` counts the quick level's cuts (cached apart). Its time is
   :data:`SECONDS_PER_CUT` per solve counted (a 2h solve takes less), a figure measured on the
   synthetic boards of Tasks 1.5 and 1.8 (one process), not a bound. ``worker_memory_bytes`` is the
@@ -1108,6 +1110,11 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     distance's cuts (section merging: full extractions, shared by every channel with that layer situation)
     and, with ``material_ranges`` (si extract's D6 ranges), the 2h solves of the ranges (Step E review W I2;
     ``engine.si.variants.range_solves``), each from cache keys only; ``total_to_solve_count`` is their sum.
+    At an accuracy target also the cells' calibration (``calibration_4h_to_solve_count``,
+    ``calibration_reps_to_solve_count``), an upper estimate: the cells, and so their representatives, are
+    known only from the 8h profile, so every section's middle cut is counted once as a quick representative
+    and, where a leg can have a cell of more than CELL_REPS pieces (more sections than that, or one that is
+    not uniform), once on the 4h mesh.
     ``max_workers``: :func:`resolve_workers`' count, which :func:`workers_for_memory` keeps or lowers
     (``workers``, ``workers_why``, ``workers_warning``), from ``memory_budget_bytes`` (what set it:
     ``memory_budget_limited_by``); ``budget``: the one to use (None: read now).
@@ -1123,6 +1130,7 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     if fallback:
         settings = engine_extract.target_fallback_settings(settings)
     keys, rel_keys, cuts = {}, set(), {}                # keys: cache key -> its cut
+    four, reps = {}, {}                                 # a target's calibration: cache key -> its cut
     for leg in plan.legs:
         if leg.path.track_length_mm <= EPS_MM:
             continue
@@ -1135,6 +1143,12 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
         kind = "extraction" if settings.target_pct is None else "8h"     # a target: its 8h profile
         keys.update({cache_key(c, settings, kind=kind): c for c in cs.cuts.values()})
         cuts.update({c.key: c for c in cs.cuts.values()})
+        if settings.target_pct is not None:
+            of_reps = engine_extract.target_rep_settings(settings)
+            reps.update({cache_key(sec.cut, of_reps): sec.cut for sec in cs.sections})
+            if len(cs.sections) > CELL_REPS or not all(sec.uniform for sec in cs.sections):
+                level = engine_extract.SITUATION_LEVEL
+                four.update({cache_key(sec.cut, settings, kind=level): sec.cut for sec in cs.sections})
         if engine_extract._SECTMERGE:
             rel_keys |= relevance_cut_keys(cutter, cs.sections, settings)
     missing = [c for k, c in keys.items() if cache.get(k) is None]
@@ -1142,16 +1156,17 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     rel_todo = sum(1 for k in rel_keys if cache.get(k) is None)
     ranges = (range_solves(list(cuts.values()), stackup, settings, cache) if material_ranges else
               {"ranged_defaults_count": 0, "range_solves_count": 0, "range_cached_count": 0})
+    four_todo, reps_todo = (sum(1 for k in d if cache.get(k) is None) for d in (four, reps))
     situations, skins, quick_cuts, skin_cuts = 0, 0, [], []
     if loss_seen is not None and settings.target_pct is not None:
         situations, quick_cuts, skins, skin_cuts = expected_solves(
             list(cuts.values()), lambda c: engine_extract.skin_stored(c, settings, cache), loss_seen,
             (settings.etch_top_width_reduction_mm_per_mm, settings.etch_inner_base,
              settings.etch_base_by_layer))
-    total = todo + rel_todo + ranges["range_solves_count"] + len(quick_cuts) + skins
+    total = todo + rel_todo + four_todo + reps_todo + ranges["range_solves_count"] + len(quick_cuts) + skins
     # A target's profile (8h) is light: its heavy solves are the cells' representatives (2h), any of the cuts.
     finest = engine_extract.finest_refinement(settings)
-    heavy = missing if settings.target_pct is None or not missing else list(cuts.values())
+    heavy = missing if settings.target_pct is None or not (missing or reps_todo) else list(cuts.values())
     largest = max((cut_bytes(c, settings.mesh, finest) for c in heavy), default=0.0)
     budget = memory_budget() if budget is None else budget
     workers, why, memory_warning = workers_for_memory(max_workers, todo, largest, budget)
@@ -1169,8 +1184,11 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     if settings.target_pct is not None:
         text = (f"{len(plan.legs)} leg(s), accuracy target: {len(keys)} distinct cut(s) at the default "
                 "window "
-                f"for the 8h profile, {cached} cached: {todo} to solve, then up to {CELL_REPS} quick "
-                "representatives per cell (the cells are known once the profile is)")
+                f"for the 8h profile, {cached} cached: {todo} to solve; then the cells' calibration, an "
+                "upper estimate for the cuts at the default window (the cells are known once the profile "
+                f"is; window growth and subdivision add cuts): at most {four_todo} 4h solve(s) and at most "
+                f"{reps_todo} quick representative(s) (up to {CELL_REPS} per cell, more where the 4h / 8h "
+                "ratios differ)")
     if rel_keys:
         text += (f"; {len(rel_keys)} relevance-distance cut(s) (section merging: full extractions, shared by "
                  f"every channel with that layer situation), {rel_todo} to solve")
@@ -1193,6 +1211,7 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
         text += f"; warning: {memory_warning}"
     return {"legs": len(plan.legs), "distinct_cuts": len(keys), "cached_cuts": cached, "cuts_to_solve": todo,
             "relevance_cut_count": len(rel_keys), "relevance_to_solve_count": rel_todo, **ranges,
+            "calibration_4h_to_solve_count": four_todo, "calibration_reps_to_solve_count": reps_todo,
             "loss_situation_count": situations, "loss_quick_solves_count": len(quick_cuts),
             "loss_solves_count": skins,
             "loss_worker_memory_bytes": int(skin_largest),

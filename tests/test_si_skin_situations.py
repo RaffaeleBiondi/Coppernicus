@@ -230,7 +230,8 @@ def test_a_solve_s_estimate_counts_the_skin_factors(tmp_path):
     assert est["loss_worker_memory_bytes"] > 0
     assert est["total_to_solve_count"] == (est["cuts_to_solve"] + est["relevance_to_solve_count"]
                                            + est["range_solves_count"] + est["loss_quick_solves_count"]
-                                           + est["loss_solves_count"])
+                                           + est["loss_solves_count"] + est["calibration_4h_to_solve_count"]
+                                           + est["calibration_reps_to_solve_count"])
     assert "skin factors" in est["text"]
     said.clear()
     TW._solve(path, out_dir=tmp_path / "b", said=lambda c, e: said.append(e))
