@@ -1186,7 +1186,8 @@ def _cmd_si_export(args) -> int:
         _print_json(doc)
         return EXIT_OK
     acc = doc["accuracy"]
-    print(f"Channel {doc['channel']}, corner {doc['corner']}: .tran step {doc['step_s']:.4g} s to "
+    what = next(k for k in ("channel", "group", "pair") if k in doc)
+    print(f"{what.capitalize()} {doc[what]}, corner {doc['corner']}: .tran step {doc['step_s']:.4g} s to "
           f"{doc['stop_s']:.4g} s (the native run's timestep error {acc['timestep_err_pct_of_swing']:.3g} % "
           f"of the swing)")
     for pin, vector in doc["probes"].items():

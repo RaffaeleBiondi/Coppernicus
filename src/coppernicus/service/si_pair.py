@@ -884,6 +884,85 @@ def solve_pair(project, pair: Union[str, Sequence[str], None] = None, *, extract
     return json.loads(text)
 
 
+def export_pair_spice(project, pair: str, path=None, *, corner: Optional[str] = None,
+                      confirm_large: bool = False, out_dir=None, workers: Optional[int] = None,
+                      progress: S.Progress = None, cancelled: S.Cancel = None,
+                      session: Optional[Session] = None, target_pct: Optional[float] = None
+                      ) -> Dict[str, Any]:
+    """The ngspice netlist of a pair at one corner, as ``coppernicus si export --pair NAME --spice PATH``
+    prints it (called by ``si.si_export_spice``): the circuit of :func:`solve_pair` at the project's own
+    level, solved at every corner and written at the accepted step. The arguments, the file and the keys of
+    the result are ``si_export_spice``'s, with ``pair`` in place of ``channel``."""
+    from coppernicus.engine.si.spice_export import SpiceExportError, export_spice
+    t0 = time.perf_counter()
+    session = session or Session()
+    if path is not None:                                                   # before any work
+        S._check_spice_suffix(path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ProjectWarning)
+        path_p, proj, _, entry = session._open_project(project)
+    path_p = path_p if path_p is not None else entry.path
+    settings = coupled_settings(proj, target_pct=target_pct)
+    (pr,) = _chosen(path_p.name, entry.board, proj, pair)
+    ch = proj.si.channel(pr.p)
+    corners = S._channel_corners(ch)
+    corner = corner or ("typ" if S.uses_ibis(ch) else S.NOMINAL)
+    if corner not in corners:
+        raise ServiceError(E.INVALID_INPUT, f"{path_p.name}: pair {pr.name} has no corner {corner!r} (its "
+                           f"corners: {', '.join(corners)})", f"give one of {', '.join(corners)} (--corner)")
+    stackup = S.project_stackup(entry.board, proj, path_p.name)
+    ctx = G.Context(entry.board, proj, stackup, settings, default_cache(), S.resolve_workers(workers)[0],
+                    progress, cancelled)
+    stem = safe_file_name(path_p.stem)
+    bases, _ = S.file_bases(stem, [p.name for p in proj.si.pairs], set())
+    out = S._spice_path(path, Path(out_dir) if out_dir else session.out_dir() / "si", stem,
+                        f"{bases[pr.name]}_pair", corner)
+    with session.solving():
+        try:
+            w = _prepare_pair(ctx, pr, False, None, None)
+            if S.too_large(w.estimate) and not confirm_large:
+                raise ServiceError(E.SOLVE_TOO_LARGE, f"{path_p.name}: SI pair {w.estimate['text']}",
+                                   S.TOO_LARGE_HINT)
+            _run_corners(ctx, w, confirm_large)
+        except (Cancelled, EngineError, ValueError, RuntimeError, PairBlocked, S.ChannelBlocked) as e:
+            raise _none_left(path_p.name, [_not_solved(pr.name, e)]) from None
+    built, run = w.built[corner], next(c for c in w.corners if c.corner == corner)
+    swing = G.swing_v(w.drives, corner)
+    said = [f"pair {pr.name}, corner {corner}, of {path_p.name}: P is {w.p.plan.name}, N is "
+            f"{w.n.plan.name} with the stimulus inverted; written at the accepted step "
+            f"{run.step_s:.6g} s (the native run's timestep error {run.step_error_v:.3g} V, "
+            f"{100.0 * run.step_error_v / swing:.3g} % of the swing) to the window's end "
+            f"{w.window_stop_s:.6g} s",
+            *PR.ASSUMPTIONS, RUN_NOTE, *built.assumptions, *stackup.assumptions,
+            *(a for m in w.members for a in m.extraction.assumptions)]
+    warned = [*proj.load_warnings, *(f"stackup: {x}" for x in stackup.warnings), *S.pi_copper_warning(proj),
+              *w.warnings, *run.warnings]
+    try:
+        net = export_spice(built.circuit, step_s=run.step_s, stop_s=w.window_stop_s,
+                           title=S._ascii(f"pair {pr.name}, corner {corner} ({path_p.name})"),
+                           assumptions=list(dict.fromkeys(map(S._ascii, said))),
+                           warnings=list(dict.fromkeys(map(S._ascii, warned))))
+    except SpiceExportError as e:
+        raise ServiceError(E.SOLVE_FAILED, f"{path_p.name}: pair {pr.name} cannot be exported: {e}",
+                           S.HINTS[E.SOLVE_FAILED]) from None
+    try:
+        out.write_bytes(net.text.encode("ascii"))
+    except OSError as e:
+        raise S.write_error(out.parent, e) from None
+    doc = {"kind": "si_export", "project": path_p.name, "pair": pr.name, "corner": corner,
+           "netlist_file": out.resolve().as_posix(), "size_bytes": len(net.text.encode("ascii")),
+           "step_s": net.step_s, "stop_s": net.stop_s,
+           "probes": {pin: f"v({net.node_names[built.probes[m.plan.name][pin]]})"
+                      for m, pins in zip(w.members, zip(*w.probes)) for pin in pins},
+           "accuracy": {"timestep_err_v": run.step_error_v,
+                        "timestep_err_pct_of_swing": 100.0 * run.step_error_v / swing,
+                        "within_target": run.step_error_within_target, "merge_err_v": run.merge_error_v},
+           "assumptions": list(net.assumptions), "warnings": list(net.warnings),
+           "versions": {"coppernicus": coppernicus.__version__, "extractor": EXTRACTOR_VERSION},
+           "stats": {"total_s": time.perf_counter() - t0}}
+    return json.loads(json.dumps(C.jsonable(doc), ensure_ascii=False, allow_nan=False))
+
+
 def _hold(held: S.SiHeld, solved: Sequence[_Work], folder: Path) -> None:
     for w in solved:
         for m in w.members:

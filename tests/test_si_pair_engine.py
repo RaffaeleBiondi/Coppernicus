@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from si_ngspice import needs_ngspice, run_ngspice
 from si_refs import closed_forms as cf
 
 from coppernicus.engine import meshing
 from coppernicus.engine import synthetic as SY
+from coppernicus.engine.si.spice_export import SpiceNetlist, netlist_problems
 from coppernicus.engine.synthetic import IN1, IN2, B, F
 from coppernicus.project import Project
+from coppernicus.service import ServiceError
 from coppernicus.service import si as S
 from coppernicus.service import si_pair as SP
 
@@ -254,3 +257,48 @@ def test_a_pair_with_branches_keeps_places_and_lengths(tmp_path):
                 assert y0 == y1 == pytest.approx(0.2) and x0 == pytest.approx(step["from_mm"])
     top = [w for w in walks.values() for step in w if step["to_mm"] == pytest.approx(16.0, abs=0.2)]
     assert top                                    # the arm of 6 mm counts from the driver, over the trunk
+
+
+# ---------------------------------------------------------------------- the SPICE export
+
+def _exported(folder, snapshot, **kw):
+    """(the export's document, the netlist's text) of the pair, through the CLI's and the MCP's function."""
+    doc = _pair(folder, snapshot, solve=lambda path, **o: S.si_export_spice(path, pair="CLK", **o), **kw)
+    with open(doc["netlist_file"], encoding="ascii") as f:
+        return doc, f.read()
+
+
+def test_the_netlist_of_a_pair_is_safe_and_says_what_it_is(tmp_path):
+    doc, text = _exported(tmp_path, _snapshot(length=6.0, across=True), across=True)
+    assert (doc["kind"], doc["pair"], doc["corner"]) == ("si_export", "CLK", "nominal")
+    assert netlist_problems(text) == [] and doc["netlist_file"].endswith("_CLK_pair_si_nominal.cir")
+    assert set(doc["probes"]) == {"U3.1", "U3.2", "U4.1", "U4.2"}
+    assert any("N is CLK_N with the stimulus inverted" in x for x in doc["assumptions"])
+    assert any("technical trial" in x for x in doc["assumptions"])
+    assert str(tmp_path) not in text
+    for kw, words in (({"corner": "typ"}, "no corner"), ({"channel": "CLK_P"}, "one channel, one"),
+                      ({"pair": "X"}, "no SI pair named X")):
+        with pytest.raises(ServiceError, match=words):
+            S.si_export_spice(tmp_path / "p.coppernicus.yml", **{"pair": "CLK", **kw})
+
+
+@needs_ngspice
+def test_ngspice_runs_the_exported_pair_to_the_same_waveforms(tmp_path):
+    """Within 1 % of the swing at every native sample and 1 % of the skew, N 5 mm longer. Few lines: ngspice's
+    own steps multiply at every ideal line's echoes (with a part across, 8 lines, it did not end in 5
+    minutes)."""
+    board = _snapshot(extra=5.0)
+    doc, text = _exported(tmp_path / "e", board)
+    held = S.SiHeld()
+    (pair,) = _pair(tmp_path / "s", board, solve=True, held=held)["pairs"]
+    (wave,) = held.waves["CLK"]
+    raw = run_ngspice(SpiceNetlist(text, {}, {}, doc["step_s"], doc["stop_s"]))
+    assert wave.step_s == pytest.approx(doc["step_s"], rel=DOC)
+    for pin, vector in doc["probes"].items():
+        theirs = np.interp(wave.times_s, raw.times_s, raw.vectors[vector])
+        assert np.max(np.abs(theirs - wave.voltages_v[pin])) <= 0.01 * SWING_V, pin
+    t = raw.times_s
+    at = [float(t[np.argmax(k * (raw.vectors[doc["probes"][pin]] - 0.5 * SWING_V) >= 0.0)])
+          for pin, k in (("U4.1", 1.0), ("U4.2", -1.0))]
+    skew = pair["corners"]["nominal"]["receivers"][0]["skew_n_minus_p_s"]
+    assert at[1] - at[0] == pytest.approx(skew, rel=0.01)

@@ -195,8 +195,8 @@ def test_propose_of_a_single_net_has_no_pair(tmp_path):
 
 # ------------------------------------------------- si export --group | --pair
 
-@pytest.mark.parametrize("option", ["group", "pair"])
-def test_export_of_a_group_or_pair_is_not_available_yet(tmp_path, capsys, option):
+@pytest.mark.parametrize("option", ["group"])
+def test_export_of_a_group_is_not_available_yet(tmp_path, capsys, option):
     target = tmp_path / "a.cir"
     argv = ["si", "export", "p.coppernicus.yml", "--spice", str(target), f"--{option}", "X", "--json"]
     assert cli.main(argv) == 2
