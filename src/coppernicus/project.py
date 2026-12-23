@@ -61,6 +61,13 @@ without the keys at their default:
 * ``stackup_variants``: named sets of material overrides the stackup sweep runs next to the base
   case (D9; Task P), each also taking a dielectric's ``thickness_mm`` and the copper's
   ``thickness_mm: {layer: mm}`` and ``etch`` (Task 3.6: ``coppernicus.service.si_sweep``);
+* ``pairs`` (0.7): differential pairs of two channels, ``p`` and ``n``, with the parts across
+  them, the user's Zdiff, Zcm and skew limits and ``confirmed``;
+* ``crosstalk`` (0.7): victim groups: the victim (a channel or a pair), its aggressors (``auto``,
+  or a list, each with its edge's ``direction`` and ``delay_s``; a pair is written as its name in
+  ``channel`` and its direction is P's, N switching the other way), ``max_aggressors``,
+  ``victim_states``, ``quiet_nets``, ``other_nets`` (the drive of nets with no channel, with
+  ``confirmed``) and ``limits.noise_peak_v``; a pair's name is no channel's;
 * ``options``: the extraction and waveform error targets, the window, the copper's temperature
   and the transient's timestep factor.
 
@@ -76,9 +83,7 @@ line impedance, with its estimated extraction error, against them; either may be
 Task P added what the M2 transient reads (spec A4): a channel's ``observe``, ``stimulus``,
 ``limits`` (the waveform limits, :data:`SI_LIMIT_KEYS`) and ``sweep``, a receiver's
 ``thresholds``, the simple driver and receiver models, a shunt part's ``rail_v``, the
-``stackup_variants`` and the options ``copper_temp_c`` and ``timestep_factor``. Not yet in it:
-crosstalk groups (0.7); the task that defines them adds them as new keys, until then an unknown
-key, refused by name.
+``stackup_variants`` and the options ``copper_temp_c`` and ``timestep_factor``.
 
 The block holds no path, so nothing in it depends on where the project or the user's library is.
 Names (nets, parts, pins, layers, models) must be YAML text, and a key given twice in one mapping
@@ -97,7 +102,7 @@ import re
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Dict, List, Optional, Sequence, Tuple, TypeVar, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar, Union
 
 import yaml
 
@@ -1524,7 +1529,7 @@ def _noise_out(project: "Project") -> Dict[str, Any]:
 # IBIS corners (IBIS 8.0 section 9: min = slow/weak, max = fast/strong); D9: every IBIS
 # simulation runs all three unless the user picks fewer.
 SI_CORNERS = ("typ", "min", "max")
-SI_KEYS = ("materials", "models", "channels", "stackup_variants", "options")
+SI_KEYS = ("materials", "models", "channels", "pairs", "crosstalk", "stackup_variants", "options")
 SI_MATERIAL_KEYS = ("dielectrics", "solder_mask", "copper")
 SI_DIELECTRIC_KEYS = ("between", "epsilon_r", "loss_tangent", "source")
 SI_MASK_KEYS = ("epsilon_r", "source")
@@ -1557,6 +1562,17 @@ SI_Z0_LIMIT_KEYS = ("z0_min_ohm", "z0_max_ohm")
 _SI_LIMITS_ABOVE_ZERO = ("settling_band_v", "settling_time_s", "rise_time_max_s", "fall_time_max_s")
 SI_SWEEP_KEYS = ("corners", "series_r_ohm", "buffers", "c_load_f")
 SI_VARIANT_KEYS = ("name", *SI_MATERIAL_KEYS)
+# Differential pairs and crosstalk victim groups (0.7).
+SI_PAIR_KEYS = ("name", "p", "n", "confirmed", "across_parts", "limits")
+SI_PAIR_LIMIT_KEYS = ("zdiff_min_ohm", "zdiff_max_ohm", "zcm_min_ohm", "zcm_max_ohm", "skew_max_s")
+SI_CROSSTALK_KEYS = ("name", "victim", "aggressors", "max_aggressors", "victim_states", "quiet_nets",
+                     "other_nets", "limits")
+SI_AGGRESSOR_KEYS = ("channel", "direction", "delay_s")
+SI_OTHER_NETS_KEYS = ("swing_v", "edge_10_90_s", "confirmed")
+SI_CROSSTALK_LIMIT_KEYS = ("noise_peak_v",)
+SI_DIRECTIONS = ("rise", "fall")
+SI_VICTIM_STATES = ("low", "high")
+SI_MAX_AGGRESSORS = 8
 # A stackup variant's dielectric and copper also take a thickness (Task 3.6; ``si.materials`` does not:
 # a thickness what-if is a variant, re-stacking the board model): a dielectric's new total thickness and
 # {copper layer: thickness}, mm.
@@ -1931,6 +1947,82 @@ class SiChannel:
 
 
 @dataclass
+class SiPairLimits:
+    """The user's limits for a pair's verdicts; None is no limit. Differential and common-mode
+    impedance in ohms, the skew between P and N in s."""
+    zdiff_min_ohm: Optional[float] = None
+    zdiff_max_ohm: Optional[float] = None
+    zcm_min_ohm: Optional[float] = None
+    zcm_max_ohm: Optional[float] = None
+    skew_max_s: Optional[float] = None
+
+
+@dataclass
+class SiPair:
+    """A differential pair (``si: pairs:``): the channels ``p`` and ``n``, by their names in
+    ``si.channels``. ``across_parts``: the parts between P and N (a 100 ohm termination), by
+    part reference. ``confirmed``: the user confirmed that the two are a pair."""
+    name: str
+    p: str
+    n: str
+    confirmed: bool = False
+    across_parts: Dict[str, SiPartValue] = field(default_factory=dict)
+    limits: SiPairLimits = field(default_factory=SiPairLimits)
+
+    def unconfirmed(self) -> List[str]:
+        """What the user has not confirmed of the pair itself, one line each; its two channels
+        list their own (:meth:`SiChannel.unconfirmed`)."""
+        out = [] if self.confirmed else [f"pair {self.name}"]
+        return out + [f"part across the pair {ref}" for ref, p in self.across_parts.items()
+                      if not p.confirmed]
+
+
+@dataclass
+class SiAggressor:
+    """An aggressor the user fixed: ``channel`` names a channel or a pair, ``direction`` is its
+    edge (``rise`` or ``fall``; a pair's is its P line's), ``delay_s`` its start."""
+    channel: str
+    direction: str
+    delay_s: float = 0.0
+
+
+@dataclass
+class SiOtherNets:
+    """The drive of the neighbouring nets with no channel: swing (V) and 10-90 % edge time (s),
+    used only once ``confirmed``."""
+    swing_v: float
+    edge_10_90_s: float
+    confirmed: bool = False
+
+
+@dataclass
+class SiCrosstalkLimits:
+    """The user's limit on a victim's noise peak, V; None is no limit."""
+    noise_peak_v: Optional[float] = None
+
+
+@dataclass
+class SiCrosstalk:
+    """A victim group (``si: crosstalk:``): the noise on ``victim`` (a channel or a pair) from
+    ``aggressors``: ``"auto"`` (the strongest neighbours, at most ``max_aggressors``), or the
+    user's list. ``quiet_nets``: nets the user says never switch while it matters."""
+    name: str
+    victim: str
+    aggressors: Union[str, List[SiAggressor]] = "auto"
+    max_aggressors: int = 4
+    victim_states: Tuple[str, ...] = SI_VICTIM_STATES
+    quiet_nets: List[str] = field(default_factory=list)
+    other_nets: Optional[SiOtherNets] = None
+    limits: SiCrosstalkLimits = field(default_factory=SiCrosstalkLimits)
+
+    def unconfirmed(self) -> List[str]:
+        """What the user has not confirmed of the group itself (the channels list their own)."""
+        if self.other_nets is not None and not self.other_nets.confirmed:
+            return ["drive of the nets with no channel (other_nets)"]
+        return []
+
+
+@dataclass
 class SiOptions:
     """``si: options:``. The error targets are the design spec's (A3, A9): the extraction's
     estimated error at most 0.5 % (an order below the usual ±10 % controlled-impedance
@@ -1990,6 +2082,15 @@ class SiProject:
     channels: List[SiChannel] = field(default_factory=list)
     options: SiOptions = field(default_factory=SiOptions)
     stackup_variants: List[SiStackupVariant] = field(default_factory=list)
+    pairs: List[SiPair] = field(default_factory=list)
+    crosstalk: List[SiCrosstalk] = field(default_factory=list)
+
+    def pair(self, name: str) -> Optional[SiPair]:
+        return next((p for p in self.pairs if p.name == name), None)
+
+    def group(self, name: str) -> Optional[SiCrosstalk]:
+        """The crosstalk victim group of that name."""
+        return next((g for g in self.crosstalk if g.name == name), None)
 
     def model(self, name: str) -> Optional[SiModel]:
         return next((m for m in self.models if m.name == name), None)
@@ -2011,6 +2112,26 @@ def __getattr__(name: str) -> Any:
         from coppernicus import ibis_library
         return getattr(ibis_library, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+# The P suffix of a differential net name and its N counterpart: (pattern of the P name, N's suffix).
+_PAIR_SUFFIXES = tuple((re.compile(pattern), n) for pattern, n in (
+    (r"(.+_)P", "N"), (r"(.*\d)P", "N"), (r"(.+)\+", "-"), (r"((?:.*[_/\d])?D)P", "M")))
+
+
+def propose_pairs(net_names: Sequence[str]) -> List[Tuple[str, str]]:
+    """The ``(P, N)`` nets that look like differential pairs by their names: ``X_P``/``X_N``,
+    ``P``/``N`` after a digit, ``+``/``-`` and ``DP``/``DM``, both names in ``net_names``. A
+    proposal from names only: a project's pair is confirmed by the user, never by this."""
+    names = set(net_names)
+    out = []
+    for name in sorted(names):
+        for pattern, n in _PAIR_SUFFIXES:
+            found = pattern.fullmatch(name)
+            if found and found.group(1) + n in names:
+                out.append((name, found.group(1) + n))
+                break
+    return out
 
 
 _YAML_MERGE = "tag:yaml.org,2002:merge"
@@ -2820,6 +2941,144 @@ def _si_variants_in(value: Any) -> List[SiStackupVariant]:
     return out
 
 
+def _si_pair_limits_in(value: Any, owner: str) -> SiPairLimits:
+    d = _si_block(value, f"{owner}: limits", SI_PAIR_LIMIT_KEYS, "limits")
+    out = {key: _si_number(d[key], f"{owner}: limits {key}", 0.0, True)
+           for key in SI_PAIR_LIMIT_KEYS if d.get(key) is not None}
+    for z in ("zdiff", "zcm"):
+        low, high = out.get(f"{z}_min_ohm"), out.get(f"{z}_max_ohm")
+        if low is not None and high is not None and low >= high:
+            raise ValueError(f"{owner}: limits {z}_max_ohm ({high:g}) must be above {z}_min_ohm "
+                             f"({low:g})")
+    return SiPairLimits(**out)
+
+
+def _si_reference_names(c: SiChannel) -> Dict[str, set]:
+    """A channel's reference nets by layer ("" for one list on every layer), confirmed or not."""
+    refs = c.reference_nets if isinstance(c.reference_nets, dict) else {"": c.reference_nets}
+    return {layer: {r.net for r in items} for layer, items in refs.items() if items}
+
+
+def _si_pair_in(d: Any, channels: Dict[str, SiChannel], i: int) -> SiPair:
+    if not isinstance(d, dict):
+        raise ValueError(f"each si pair must be a mapping, not {d!r}")
+    owner = _si_place(d, "name", "si pair", i)
+    _nested_keys(d, SI_PAIR_KEYS, "pair", owner)
+    name = _si_name(d.get("name"), f"{owner}: name")
+    if not name:
+        raise ValueError(f"each si pair needs a name ({owner} has none)")
+    if name in channels:
+        raise ValueError(f"{owner}: name {name} is a channel's name: a pair needs its own (a victim "
+                         "or an aggressor is named by it)")
+    ends = {}
+    for key in ("p", "n"):
+        ends[key] = _si_name(d.get(key), f"{owner}: {key}")
+        if ends[key] not in channels:
+            raise ValueError(f"{owner}: {key} must name a channel of si channels, not {ends[key]!r} "
+                             f"(they are: {', '.join(channels) or 'none'})")
+    p, n = ends["p"], ends["n"]
+    if p == n:
+        raise ValueError(f"{owner}: p and n are both {p}: a pair is two channels")
+    if _si_reference_names(channels[p]) != _si_reference_names(channels[n]):
+        raise ValueError(f"{owner}: the channels {p} and {n} have different reference_nets: give both "
+                         "the same")
+    across = _si_parts_in(d.get("across_parts"), "across_parts", "part across the pair", owner)
+    for channel in (channels[p], channels[n]):
+        if both := [ref for ref in across if ref in channel.series_parts or ref in channel.shunt_parts]:
+            raise ValueError(f"{owner}: {', '.join(both)} is in across_parts and also a part of channel "
+                             f"{channel.name}: list it once")
+    return SiPair(name, p, n, _si_flag(d, "confirmed", owner), across,
+                  _si_pair_limits_in(d.get("limits"), owner))
+
+
+def _si_aggressor_in(d: Any, owner: str, ends: Mapping[str, Tuple[str, ...]]) -> SiAggressor:
+    if not isinstance(d, dict):
+        raise ValueError(f"{owner}: each of aggressors is a mapping {{channel, direction, delay_s}}, "
+                         f"not {d!r}")
+    _nested_keys(d, SI_AGGRESSOR_KEYS, "aggressor", owner)
+    channel = _si_name(d.get("channel"), f"{owner}: aggressor channel")
+    if channel not in ends:
+        raise ValueError(f"{owner}: an aggressor's channel must name a channel or a pair, not "
+                         f"{channel!r}")
+    direction = d.get("direction")
+    if direction not in SI_DIRECTIONS:
+        raise ValueError(f"{owner}: aggressor {channel}: direction is rise or fall, not {direction!r}")
+    delay = _si_optional(d, "delay_s", f"{owner}: aggressor {channel}: delay_s", 0.0, False)
+    return SiAggressor(channel, direction, 0.0 if delay is None else delay)
+
+
+def _si_crosstalk_in(d: Any, channels: Dict[str, SiChannel], pairs: Sequence[SiPair],
+                     i: int) -> SiCrosstalk:
+    if not isinstance(d, dict):
+        raise ValueError(f"each si crosstalk group must be a mapping, not {d!r}")
+    owner = _si_place(d, "name", "si crosstalk", i)
+    _nested_keys(d, SI_CROSSTALK_KEYS, "crosstalk", owner)
+    name = _si_name(d.get("name"), f"{owner}: name")
+    if not name:
+        raise ValueError(f"each si crosstalk group needs a name ({owner} has none)")
+    # What each name a victim or an aggressor may take stands for: its channels.
+    ends = {c: (c,) for c in channels} | {p.name: (p.p, p.n) for p in pairs}
+    victim = _si_name(d.get("victim"), f"{owner}: victim")
+    if victim not in ends:
+        raise ValueError(f"{owner}: victim must name a channel or a pair, not {victim!r}")
+
+    aggressors: Union[str, List[SiAggressor]] = "auto"
+    raw = d.get("aggressors")
+    if raw is not None and raw != "auto":
+        if not isinstance(raw, list) or not raw:
+            raise ValueError(f"{owner}: aggressors is auto or a non-empty list of {{channel, direction, "
+                             f"delay_s}}, not {raw!r}")
+        aggressors = [_si_aggressor_in(a, owner, ends) for a in raw]
+    listed: Dict[str, str] = {}                 # channel -> the aggressor entry it came in with
+    for a in aggressors if isinstance(aggressors, list) else []:
+        for channel in ends[a.channel]:
+            if channel in ends[victim]:
+                raise ValueError(f"{owner}: aggressors: {a.channel} holds {channel}, part of the victim "
+                                 f"{victim}: a line is not its own aggressor")
+            if channel in listed:
+                raise ValueError(f"{owner}: aggressors list {channel} twice ({listed[channel]} and "
+                                 f"{a.channel})")
+            listed[channel] = a.channel
+
+    count = d.get("max_aggressors")
+    count = 4 if count is None else count
+    if type(count) is not int or not 1 <= count <= SI_MAX_AGGRESSORS:
+        raise ValueError(f"{owner}: max_aggressors is a whole number from 1 to {SI_MAX_AGGRESSORS}, "
+                         f"not {count!r}")
+
+    states = d.get("victim_states")
+    if states is None:
+        states = list(SI_VICTIM_STATES)
+    if (not isinstance(states, list) or not states or any(x not in SI_VICTIM_STATES for x in states)
+            or len(set(states)) != len(states)):
+        raise ValueError(f"{owner}: victim_states is a list of low, high or both, not {states!r}")
+
+    raw_quiet = _si_list(d.get("quiet_nets"), f"{owner}: quiet_nets", "net names")
+    quiet = [_si_name(net, f"{owner}: quiet_nets") for net in raw_quiet]
+    if not all(quiet):
+        raise ValueError(f"{owner}: quiet_nets must be net names, not {raw_quiet!r}")
+    if twice := _si_repeats(list(zip(quiet, raw_quiet))):
+        raise ValueError(f"{owner}: quiet_nets lists {', '.join(twice)} twice")
+    for channel, entry in listed.items():
+        # A channel with no nets of its own is taken from the board later: here, its name.
+        if both := [net for net in quiet if net in (channels[channel].nets or [channel])]:
+            raise ValueError(f"{owner}: quiet_nets: {', '.join(both)} is a net of the aggressor "
+                             f"{entry}: a net is quiet or an aggressor, not both")
+
+    other = None
+    if d.get("other_nets") is not None:
+        o = _si_block(d["other_nets"], f"{owner}: other_nets", SI_OTHER_NETS_KEYS, "other_nets")
+        if o.get("swing_v") is None or o.get("edge_10_90_s") is None:
+            raise ValueError(f"{owner}: other_nets needs swing_v and edge_10_90_s")
+        other = SiOtherNets(*(_si_number(o[k], f"{owner}: other_nets {k}", 0.0, True)
+                              for k in ("swing_v", "edge_10_90_s")),
+                            _si_flag(o, "confirmed", f"{owner}: other_nets"))
+    limits = _si_block(d.get("limits"), f"{owner}: limits", SI_CROSSTALK_LIMIT_KEYS, "limits")
+    noise = _si_optional(limits, "noise_peak_v", f"{owner}: limits noise_peak_v", 0.0, True)
+    return SiCrosstalk(name, victim, aggressors, count, tuple(states), quiet, other,
+                       SiCrosstalkLimits(noise))
+
+
 def _si_in(value: Any) -> SiProject:
     """The ``si:`` block of a project file, its form checked; no file is read (the IBIS
     library's files are found by :func:`coppernicus.ibis_library.resolve_si_models`, before any SI use)."""
@@ -2837,8 +3096,17 @@ def _si_in(value: Any) -> SiProject:
     for what, items, raws in (("model", models, models_raw), ("channel", channels, channels_raw)):
         if twice := _si_repeats([(x.name, raw["name"]) for x, raw in zip(items, raws)]):
             raise ValueError(f"si {what} names must be unique: {', '.join(twice)}")
+    by_name = {c.name: c for c in channels}
+    pairs_raw = _si_list(value.get("pairs"), "si pairs", "{name, p, n, confirmed, across_parts, limits}")
+    pairs = [_si_pair_in(p, by_name, i) for i, p in enumerate(pairs_raw, 1)]
+    groups_raw = _si_list(value.get("crosstalk"), "si crosstalk", "{name, victim, aggressors, ...}")
+    groups = [_si_crosstalk_in(g, by_name, pairs, i) for i, g in enumerate(groups_raw, 1)]
+    for what, items, raws in (("pair", pairs, pairs_raw), ("crosstalk", groups, groups_raw)):
+        if twice := _si_repeats([(x.name, raw["name"]) for x, raw in zip(items, raws)]):
+            raise ValueError(f"si {what} names must be unique: {', '.join(twice)}")
     variants = _si_variants_in(value.get("stackup_variants"))
-    return SiProject(materials, models, channels, _si_options_in(value.get("options")), variants)
+    return SiProject(materials, models, channels, _si_options_in(value.get("options")), variants,
+                     pairs, groups)
 
 
 def _si_file_out(ref: IbisFileRef) -> Dict[str, Any]:
@@ -2918,6 +3186,38 @@ def _si_channel_out(c: SiChannel) -> Dict[str, Any]:
     return d
 
 
+def _si_pair_out(p: SiPair) -> Dict[str, Any]:
+    d: Dict[str, Any] = {"name": p.name, "p": p.p, "n": p.n}
+    if p.confirmed:
+        d["confirmed"] = True
+    if p.across_parts:
+        d["across_parts"] = {ref: _si_part_out(part) for ref, part in p.across_parts.items()}
+    if limits := _si_set((k, getattr(p.limits, k)) for k in SI_PAIR_LIMIT_KEYS):
+        d["limits"] = limits
+    return d
+
+
+def _si_crosstalk_out(g: SiCrosstalk) -> Dict[str, Any]:
+    d: Dict[str, Any] = {"name": g.name, "victim": g.victim}
+    if g.aggressors != "auto":              # an empty list is written, so the loader refuses it
+        d["aggressors"] = [{"channel": a.channel, "direction": a.direction,
+                            **({"delay_s": a.delay_s} if a.delay_s != 0.0 else {})}
+                           for a in g.aggressors]
+    if g.max_aggressors != 4:
+        d["max_aggressors"] = g.max_aggressors
+    if tuple(g.victim_states) != SI_VICTIM_STATES:
+        d["victim_states"] = list(g.victim_states)
+    if g.quiet_nets:
+        d["quiet_nets"] = list(g.quiet_nets)
+    if g.other_nets is not None:
+        o = g.other_nets
+        d["other_nets"] = {"swing_v": o.swing_v, "edge_10_90_s": o.edge_10_90_s,
+                           **({"confirmed": True} if o.confirmed else {})}
+    if g.limits.noise_peak_v is not None:
+        d["limits"] = {"noise_peak_v": g.limits.noise_peak_v}
+    return d
+
+
 def _si_stimulus_out(st: SiStimulus) -> Dict[str, Any]:
     """A stimulus as written: its kind's keys, ``delay_s`` / ``duty`` / ``seed`` only when away
     from their defaults, the prbs's length under ``bits``."""
@@ -2967,6 +3267,10 @@ def _si_out(si: SiProject) -> Dict[str, Any]:
             out["models"].append(md)
     if si.channels:
         out["channels"] = [_si_channel_out(c) for c in si.channels]
+    if si.pairs:
+        out["pairs"] = [_si_pair_out(p) for p in si.pairs]
+    if si.crosstalk:
+        out["crosstalk"] = [_si_crosstalk_out(g) for g in si.crosstalk]
     if si.stackup_variants:
         out["stackup_variants"] = [{"name": v.name, **_si_materials_out(v.materials)}
                                    for v in si.stackup_variants]
