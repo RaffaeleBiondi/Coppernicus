@@ -7,11 +7,12 @@ dataclass that knows nothing about how a circuit is solved: the native engine
 which keeps the choice of backend reversible (D1).
 
 Elements in this module: :class:`Resistor`, :class:`Capacitor`, :class:`Inductor`,
-:class:`VoltageSource`, :class:`CurrentSource`, :class:`TLine` (a lossless line referenced to ground,
-simulated by ``tline.py``), :class:`MTL` (a lossless multiconductor line over ground, simulated by modal
-decomposition in ``mtl.py``), :class:`TableConductance` (a piecewise-linear I(V) table, optionally
-scaled by k(t), linearly extrapolated outside its points; solved by Newton–Raphson in
-``transient.py``). Sign conventions are SPICE's: an element's current
+:class:`CoupledInductors` (n inductors with one inductance matrix), :class:`VoltageSource`,
+:class:`CurrentSource`, :class:`TLine` (a lossless line referenced to ground, simulated by ``tline.py``),
+:class:`MTL` (a lossless multiconductor line over ground, simulated by modal decomposition in ``mtl.py``),
+:class:`TableConductance` (a piecewise-linear I(V) table, optionally scaled by k(t), linearly
+extrapolated outside its points; solved by Newton–Raphson in ``transient.py``).
+Sign conventions are SPICE's: an element's current
 flows from its first terminal through the element to its second one (``a`` → ``b``, or ``p`` → ``n``
 for sources); a voltage source fixes v(p) − v(n); a current source drives its current from ``p``
 through the source to ``n``, i.e. into node ``n``. Optional initial conditions (``v0_v`` of a
@@ -334,6 +335,48 @@ class Inductor:
         out = _positive(self.l_h, "l_h")
         if self.i0_a is not None:
             out += _finite_field(self.i0_a, "i0_a")
+        return out
+
+
+@dataclass(frozen=True)
+class CoupledInductors:
+    """n inductors with mutual inductance: branch k runs from ``near_nodes[k]`` to ``far_nodes[k]`` and
+    v(near k) - v(far k) = sum over j of ``l_h``[k][j] di_j/dt, i_j flowing near to far. ``l_h`` (H): the
+    n x n matrix, symmetric within :data:`MTL_SYMMETRY_REL_TOL` (used as (M + M^T)/2) and positive
+    definite. Starts from the DC point, where each branch is a short."""
+
+    name: str
+    near_nodes: Tuple[str, ...]
+    far_nodes: Tuple[str, ...]
+    l_h: Tuple[Tuple[float, ...], ...]
+
+    def __post_init__(self):
+        object.__setattr__(self, "near_nodes", tuple(self.near_nodes))
+        object.__setattr__(self, "far_nodes", tuple(self.far_nodes))
+        a = _square_matrix(self.l_h)
+        if a is not None:                     # otherwise kept as given: problems() reports it
+            object.__setattr__(self, "l_h", tuple(tuple(float(x) for x in row) for row in a))
+
+    def terminals(self) -> Tuple[str, ...]:
+        return self.near_nodes + self.far_nodes
+
+    def dc_edges(self) -> Tuple[Tuple[str, str], ...]:
+        return tuple(zip(self.near_nodes, self.far_nodes))
+
+    def problems(self) -> List[str]:
+        n = len(self.near_nodes)
+        if n == 0 or len(self.far_nodes) != n:
+            return [f"needs one near and one far node per branch (at least one), got {n} near nodes and "
+                    f"{len(self.far_nodes)} far nodes"]
+        out = [f"branch {k + 1} has both ends on node {a!r}"
+               for k, (a, b) in enumerate(zip(self.near_nodes, self.far_nodes)) if a == b and n > 1]
+        a = _square_matrix(self.l_h)
+        if a is None or a.shape != (n, n) or not np.all(np.isfinite(a)):
+            return out + [f"l_h must be a finite {n} x {n} matrix"]
+        if float(np.max(np.abs(a - a.T))) > MTL_SYMMETRY_REL_TOL * float(np.max(np.abs(a))):
+            out.append("l_h is not symmetric")
+        elif np.linalg.eigvalsh(0.5 * (a + a.T))[0] <= 0.0:
+            out.append("l_h is not positive definite")
         return out
 
 
