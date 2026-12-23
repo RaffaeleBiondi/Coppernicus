@@ -106,7 +106,8 @@ ASSUMPTIONS = (
 )
 PAIR_ASSUMPTIONS = (
     "the victim is a pair: low is P low and N high, high the reverse, each held by its own driver; the "
-    "user's limits.noise_peak_v judges the noise on P, on N and on their difference",
+    "user's limits.noise_peak_v judges the noise on P, on N and on their difference, each row naming "
+    "which: a limit meant for the difference alone is applied to each line too",
     "a neighbour's estimate is the sum of its noise on P and on N, whichever sign each has: the most it can "
     "put on their difference",
 )
@@ -188,6 +189,7 @@ class GroupPlan:
     largest_swing_v: Optional[float] = None    # of every net that may switch, set by the ranking
     pair: Optional[PairPlan] = None
     pairs: List[PairPlan] = field(default_factory=list)
+    apart: List[Any] = field(default_factory=list)      # the user's pairs whose lines auto moves one by one
 
     @property
     def name(self) -> str:
@@ -828,9 +830,11 @@ def plan_group(board, project: Project, config: Any, plans: Mapping[str, S.Chann
             out.usable[ch.name] = plan
             taken.update(dict.fromkeys(nets, ch.name))
     if fixed is None:
+        own_pairs = [x for x in project.si.pairs if {x.p, x.n} <= set(out.usable)]
+        out.apart = [x for x in own_pairs if x.confirmed]
         out.warnings += [f"{x.p} and {x.n} are the pair {x.name}, but auto moves each line for itself, also "
                          "both the same way: name the pair in aggressors to move them as one"
-                         for x in project.si.pairs if {x.p, x.n} <= set(out.usable)]
+                         for x in own_pairs]
     if fixed is not None and len(fixed) > out.room:
         raise GroupBlocked(E.SI_CHANNEL_INVALID, f"{len(fixed)} aggressors: at most {out.room} are "
                            "simulated together", "list fewer, or make two groups")
@@ -1394,6 +1398,8 @@ def _group_document(g: _Group, csv_path: Path, super_quick: bool, find_only: boo
         pads_vias_v=None if g.prepared is None else g.prepared.pads_vias_v,
         inside_v=None if g.prepared is None else g.prepared.inside_v,
         super_quick=super_quick, find_only=find_only, assumptions=assumptions, doubts=doubts,
+        pairs_apart=[
+            {"name": x.name, "p": x.p, "n": x.n} for x in plan.apart if {x.p, x.n} <= set(g.chosen)],
         added_lines=[{"channel": n, "nets": list(plan.usable[n].nets), "switches": n in g.chosen,
                       "beside": list(beside)} for n, beside in g.added.items()],
         warnings=[*plan.warnings, *(w for line in plan.lines for w in line.warnings), *ranking.warnings,

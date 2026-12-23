@@ -1758,9 +1758,11 @@ def _si_xt_where(g: Mapping[str, Any], walk) -> str:
 
 
 def _si_xt_verdict_rows(g: Mapping[str, Any]) -> List[str]:
+    from coppernicus.crosstalk_results import SIGNALS
     rows = []
     for v in g.get("verdicts") or []:
-        cells = [v.get("probe"), v.get("item"),
+        what = SIGNALS.get(v.get("signal"))
+        cells = [v.get("probe"), f"{v.get('item')}, {what}" if what else v.get("item"),
                  f"{v.get('corner')}, {v.get('victim_state')}, {v.get('aggressor_edge')}",
                  _si_num(v.get("value")), _si_num(v.get("value_with_errors")),
                  f"{v.get('limit_kind') or ''} {_si_num(v.get('limit'))}"]
