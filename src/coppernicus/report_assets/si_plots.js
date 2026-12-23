@@ -105,6 +105,13 @@
     }
     return failed;
   }
+  // [lo, hi] widened by the share f. A flat curve, or one flat but for rounding (a symmetric pair's common
+  // mode), gets a span of its own: ticks a rounding apart would never end.
+  function pad(lo, hi, f) {
+    const size = Math.max(Math.abs(lo), Math.abs(hi), 1);
+    const d = hi - lo > size * 1e-9 ? hi - lo : size * 0.1;
+    return [lo - d * f, hi + d * f];
+  }
   // end pure
 
   // What the other pages' plots share (thermal_transient.js, which follows this file in its page).
@@ -247,8 +254,6 @@
   }
 
   Object.assign(shared, { COLORS, DASHES, svgEl, el, createFrame });
-
-  const pad = (lo, hi, f) => { const d = (hi - lo) || Math.max(Math.abs(hi), 1) * 0.1; return [lo - d * f, hi + d * f]; };
 
   function buildWaves(fig, data) {
     const body = fig.querySelector(".siplot-body"), bar = el("div", "siplot-bar"), read = el("p", "siplot-read");
