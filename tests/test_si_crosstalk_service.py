@@ -15,7 +15,7 @@ import pytest
 from coppernicus.engine import Cancelled
 from coppernicus.engine import synthetic as SY
 from coppernicus.engine.si.crosstalk import AggressorEstimate, AggressorRanking, AggressorSection, Drive
-from coppernicus.project import Project
+from coppernicus.project import Project, SiAggressor, SiCrosstalk, SiCrosstalkLimits, SiPair
 from coppernicus.service import ServiceError
 from coppernicus.service import si as S
 from coppernicus.service import si_crosstalk as XT
@@ -56,11 +56,7 @@ def _channel(k, net, **over):
 
 
 def _config(name="G", **kw):
-    """A group as the project gives it (the attributes of ``project.SiCrosstalk``)."""
-    base = {"name": name, "victim": "VIC", "aggressors": "auto", "max_aggressors": 4,
-            "victim_states": ("low", "high"), "quiet_nets": [], "other_nets": None,
-            "limits": NS(noise_peak_v=None)}
-    return NS(**{**base, **kw})
+    return SiCrosstalk(name, kw.pop("victim", "VIC"), **kw)
 
 
 @pytest.fixture
@@ -179,7 +175,7 @@ def test_a_large_noise_fails_and_a_users_limit_is_used(project, engine, tmp_path
     doc = _solve(project(), tmp_path)
     assert doc["verdict"] == "fail" and {v["group"] for v in doc["failed"]} == {"G"}
     engine.peak_v = 0.2
-    doc = _solve(project(_config(limits=NS(noise_peak_v=0.15))), tmp_path)
+    doc = _solve(project(_config(limits=SiCrosstalkLimits(0.15))), tmp_path)
     assert {v["item"] for v in doc["failed"]} == {"noise_peak_v"}
 
 
@@ -214,7 +210,7 @@ def test_every_member_runs_at_the_same_corners():
 
 
 def test_a_listed_aggressor_moves_as_the_project_says(project, engine, tmp_path):
-    cfg = _config(aggressors=[NS(channel="AGG2", direction="fall", delay_s=2e-10)], victim_states=("high",))
+    cfg = _config(aggressors=[SiAggressor("AGG2", "fall", 2e-10)], victim_states=("high",))
     doc = _solve(project(cfg), tmp_path)
     (run,) = doc["groups"][0]["runs"]
     assert run["aggressor_edge"] == "fixed"
@@ -244,7 +240,7 @@ def _with_open_driver(*names):
 
 
 def test_an_unconfirmed_listed_aggressor_is_refused_by_name(project, engine, tmp_path):
-    p = project(_config(aggressors=[NS(channel="AGG2", direction="rise", delay_s=0.0)]),
+    p = project(_config(aggressors=[SiAggressor("AGG2", "rise")]),
                 channels=_with_open_driver("AGG2"))
     with pytest.raises(ServiceError, match=r"aggressor AGG2: not confirmed: driver U1\.3") as e:
         _solve(p, tmp_path)
@@ -279,9 +275,29 @@ def test_no_usable_neighbour_is_not_a_pass(project, engine, tmp_path):
 
 
 def test_a_listed_aggressor_on_a_quiet_net_is_refused(project, engine, tmp_path):
-    cfg = _config(aggressors=[NS(channel="AGG2", direction="rise", delay_s=0.0)], quiet_nets=["AGG2"])
-    with pytest.raises(ServiceError, match="aggressor AGG2: its net AGG2 is in quiet_nets"):
+    """By the project file when it can tell; by the service when only the board's walk finds the net."""
+    cfg = _config(aggressors=[SiAggressor("AGG2", "rise")], quiet_nets=["AGG2"])
+    with pytest.raises(ServiceError, match="a net is quiet or an aggressor, not both"):
         _solve(project(cfg), tmp_path)
+    cfg = _config(aggressors=[SiAggressor("LINE", "rise")], quiet_nets=["AGG2"])
+    p = project(cfg, channels=[_channel(0, "VIC"), _channel(2, "LINE")])
+    with pytest.raises(ServiceError, match="aggressor LINE: its net AGG2 is in quiet_nets"):
+        _solve(p, tmp_path)
+    assert engine.runs == []
+
+
+def test_a_listed_aggressor_on_the_victims_own_net_is_refused(project, engine, tmp_path):
+    p = project(_config(aggressors=[SiAggressor("AGAIN", "rise")]),
+                channels=[_channel(0, "VIC"), _channel(0, "AGAIN")])
+    with pytest.raises(ServiceError, match="aggressor AGAIN: its net VIC is the victim's own"):
+        _solve(p, tmp_path)
+
+
+def test_a_pair_is_refused_until_it_can_be_solved(project, engine, tmp_path):
+    p = project(_config(victim="PAIR"))
+    p.si.pairs = [SiPair("PAIR", "VIC", "AGG1", confirmed=True)]
+    with pytest.raises(ServiceError, match="victim PAIR is a differential pair"):
+        _solve(p, tmp_path)
 
 
 def test_a_quiet_net_of_the_victim_is_refused(project, engine, tmp_path):
@@ -345,10 +361,11 @@ def test_a_cancel_inside_the_engine_is_the_calls(project, engine, tmp_path):
 
 
 def test_one_failed_group_keeps_the_others(project, engine, tmp_path):
-    bad = _config("BAD", victim="NOPE")
-    doc = _solve(project(bad, _config("G")), tmp_path)
+    p = project(_config("BAD", victim="AGG3"), _config("G"), channels=_with_open_driver("AGG3"))
+    doc = _solve(p, tmp_path)
     assert doc["verdict"] == "error" and [g["name"] for g in doc["groups"]] == ["BAD", "G"]
-    assert "victim NOPE" in doc["groups"][0]["error"]["message"] and doc["groups"][1]["verdict"] == "pass"
+    assert "victim AGG3: not confirmed" in doc["groups"][0]["error"]["message"]
+    assert len(doc["groups"][1]["runs"]) == 4
 
 
 def test_a_failing_transient_is_the_groups_error(project, engine, tmp_path):
@@ -376,7 +393,7 @@ def test_a_group_must_exist(project, engine, tmp_path):
 
 
 def test_the_estimate_solves_nothing(project, engine):
-    p = project(_config("BAD", victim="NOPE"), _config("G"))
+    p = project(_config("BAD", victim="AGG3"), _config("G"), channels=_with_open_driver("AGG3"))
     doc = XT.crosstalk_estimate(p, workers=1)
     assert [g["group"] for g in doc["groups"]] == ["BAD", "G"] and "error" in doc["groups"][0]
     assert doc["groups"][1]["extraction"]["total_to_solve_count"] == 3 and engine.runs == []

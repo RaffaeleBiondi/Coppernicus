@@ -209,7 +209,7 @@ def _refuse_target(project: Project, quick: bool, super_quick: bool, target_pct:
 def group_names(project: Project, group: Union[str, Sequence[str], None], where: str) -> List[str]:
     """The groups asked for (every one when None), in order; none in the project, or an unknown one, is an
     error."""
-    known = [g.name for g in getattr(project.si, "crosstalk", ())]
+    known = [g.name for g in project.si.crosstalk]
     if not known:
         raise ServiceError(E.INVALID_INPUT, f"{where}: no crosstalk group in the project (si: crosstalk:)",
                            "add one: a name, its victim (a channel) and aggressors: auto")
@@ -228,15 +228,13 @@ def _no_model(ch: SiChannel) -> List[str]:
     return out + [f"receiver {r.pin}" for r in ch.receivers if not r.model and r.c_in_f is None]
 
 
-def _unusable(project: Project, name: str, plans: Mapping[str, S.ChannelPlan],
-              blocked: Mapping[str, Mapping[str, Any]]) -> Optional[Tuple[str, str, str]]:
-    """Why a channel cannot be a member, as (code, text, hint), or None."""
+def _unusable(project: Project, name: str, blocked: Mapping[str, Mapping[str, Any]]
+              ) -> Optional[Tuple[str, str, str]]:
+    """Why a channel of the project cannot be a member, as (code, text, hint), or None."""
     if name in blocked:
         b = blocked[name]
         return b["code"], b["message"], b["hint"]
     ch = project.si.channel(name)
-    if ch is None or name not in plans:
-        return E.SI_CHANNEL_INVALID, "there is no such channel", S.HINTS[E.SI_CHANNEL_INVALID]
     open_items = ch.unconfirmed()
     if open_items:
         return E.SI_NOT_CONFIRMED, f"not confirmed: {', '.join(open_items)}", CONFIRM_HINT
@@ -267,10 +265,10 @@ def plan_group(project: Project, config: Any, plans: Mapping[str, S.ChannelPlan]
                blocked: Mapping[str, Mapping[str, Any]]) -> GroupPlan:
     """The members of a group (module docstring, 1); raises :class:`GroupBlocked`, naming the member."""
     def member(role: str, name: str) -> S.ChannelPlan:
-        if any(p.name == name for p in getattr(project.si, "pairs", ())):
+        if project.si.pair(name) is not None:
             raise GroupBlocked(E.SI_CHANNEL_INVALID, f"{role} {name} is a differential pair: crosstalk with "
                                "a pair is not solved yet", "name a channel")
-        why = _unusable(project, name, plans, blocked)
+        why = _unusable(project, name, blocked)
         if why is not None:
             raise GroupBlocked(why[0], f"{role} {name}: {why[1]}", why[2])
         return plans[name]
@@ -293,7 +291,7 @@ def plan_group(project: Project, config: Any, plans: Mapping[str, S.ChannelPlan]
         if ch.name == config.victim:
             continue
         nets = plans[ch.name].nets if ch.name in plans else list(ch.nets)
-        why = _unusable(project, ch.name, plans, blocked)
+        why = _unusable(project, ch.name, blocked)
         if why is not None:
             for n in nets:
                 out.why_not.setdefault(n, f"channel {ch.name}: {why[1]}")
