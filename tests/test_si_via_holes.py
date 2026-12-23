@@ -1,6 +1,6 @@
-"""A line over the clearance hole of one via (``engine.si.via_holes``): in no coupled section there, its noise
-in the estimate, no reference taken through the hole. A slot, a plane's end and holes grown together keep
-their rule. Synthetic boards only."""
+"""A line over the clearance hole of a via, or of two or three grown together (``engine.si.via_holes``): in no
+coupled section there, its noise in the estimate, no reference taken through the hole. A slot, a plane's end
+and the holes of four vias keep their rule. Synthetic boards only."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from test_si_group import confirmed
 from coppernicus.engine import synthetic as SY
 from coppernicus.engine.si import crosstalk as K
 from coppernicus.engine.si import extract as X
-from coppernicus.engine.si.coupled import coupled_geometry, line_heights, section_matrices
+from coppernicus.engine.si.coupled import coupled_geometry, coupling, line_heights, section_matrices
 from coppernicus.engine.si.sections import PathCutter
 from coppernicus.engine.si.topology import net_graph
 from coppernicus.engine.si.via_holes import via_holes
@@ -63,8 +63,15 @@ def copper(holes=(), vias=(), power=None, strip=None):
 HOLE = round_(30.0, -0.7, 0.85)
 OTHER_VIA = {"holes": [HOLE], "vias": [("V", 30.0, -0.7)]}
 OWN_VIA = {"holes": [round_(30.0, 0.0, 0.5)], "vias": [("VIC", 30.0, 0.0)]}
-GROWN = {"holes": [round_(29.6, -0.7, 0.85), round_(30.4, -0.7, 0.85)],
-         "vias": [("V", 29.6, -0.7), ("W", 30.4, -0.7)]}
+
+
+def row(*xs):
+    """The holes of vias at ``xs``, of nets V0, V1...: each as HOLE."""
+    return {"holes": [round_(x, -0.7, 0.85) for x in xs],
+            "vias": [(f"V{i}", x, -0.7) for i, x in enumerate(xs)]}
+
+
+TWO, THREE, FOUR = row(29.6, 30.4), row(29.2, 30.0, 30.8), row(28.8, 29.6, 30.4, 31.2)
 SLOT = {"holes": [box(29.2, -2.0, 30.8, 2.0)]}
 
 
@@ -88,7 +95,7 @@ def rims(snap, net="VIC", k=1):
 def test_the_hole_of_any_one_via_is_told_apart(below):
     power = PLANE.difference(round_(30.0, -0.7, 0.45)) if below else None
     (rim,) = rims(board({**OTHER_VIA, "power": power}))
-    assert (rim.net, rim.layer, rim.bare) == ("V", "In1.Cu", True)
+    assert (rim.nets, rim.layer, rim.bare) == (("V",), "In1.Cu", True)
     assert rim.start_mm == pytest.approx(60.0 - rim.end_mm, abs=1e-6)
     assert 0.96 < rim.end_mm - rim.start_mm <= 1.7 + 1e-6              # the line's full face, inside the hole
     over = [h for h in line_heights(cutter(board({**OTHER_VIA, "power": power}), "VIC", 1)) if h.bare_rim]
@@ -96,18 +103,74 @@ def test_the_hole_of_any_one_via_is_told_apart(below):
     assert any(h.found for h in over) is (below == "PWR")           # PWR, further away
 
 
+@pytest.mark.parametrize("kw", [TWO, THREE], ids=["two", "three"])
+def test_grown_together_holes_are_one(kw):
+    snap = board(kw)
+    (rim,) = rims(snap)
+    nets = tuple(v[0] for v in kw["vias"])
+    assert (rim.nets, rim.vias, rim.bare) == (nets, len(nets), True)
+    (hole,) = via_holes(snap).at(IN1, ["GND"], Point(30.0, 0.0), 1.0)
+    assert hole.nets == nets and rim.end_mm - rim.start_mm <= hole.extent_mm + 1e-6
+    assert all(h.found or h.bare_rim for h in line_heights(cutter(snap, "VIC", 1)))
+
+
+def filled(web, least, extra=(), track=None):
+    """The holes found where a fill of copper no narrower than ``least`` leaves GND on In1.Cu around two holes
+    of 1 mm, ``web`` apart, with ``extra`` cut out too; ``track``: (net, from x, to x) of one on In1.Cu."""
+    xs = (-0.5 * (1.0 + web), 0.5 * (1.0 + web))
+    solid = box(-6.0, -6.0, 6.0, 6.0)
+    for g in (*(round_(x, 0.0, 0.5) for x in xs), *extra):
+        solid = solid.difference(g)
+    b = SY.SyntheticBoard("web", SY.si_stackup())
+    for net, x in zip("VW", xs):
+        b.via(net, x, 0.0, layers=(F, IN1, IN2, B))
+    b.zone("GND", IN1, solid.buffer(-0.5 * least).buffer(0.5 * least))
+    if track is not None:
+        net, a, c = track
+        b.track(net, IN1, 0.1, (a, 0.0), (c, 0.0))
+    snap = b.snapshot()
+    return via_holes(snap).at(IN1, ["GND"], Point(0.0, 0.0), 1.0)
+
+
+@pytest.mark.parametrize("web, least, nets", [
+    (0.17, 0.2, [("V", "W")]), (0.2, 0.25, [("V", "W")]),              # the web is left out: one hole
+    (0.17, 0.1, [("V",), ("W",)]), (0.30, 0.2, [("V",), ("W",)]),       # it is there: two
+    (0.30, 0.4, []),                                                    # left out, but wider than 0.25 mm
+])
+def test_a_web_too_thin_to_be_filled_joins_two_holes(web, least, nets):
+    assert sorted(h.nets for h in filled(web, least)) == nets
+
+
+@pytest.mark.parametrize("slot", [box(-0.6, -0.5, 0.6, 0.5), box(-0.1, -0.9, 0.1, 0.9)],
+                         ids=["along", "across"])
+def test_an_opening_beyond_the_holes_and_their_web_is_a_slot(slot):
+    assert len(filled(0.17, 0.2)) == 1 and filled(0.17, 0.2, [slot]) == []
+
+
+@pytest.mark.parametrize("track, found", [
+    (("GND", 0.9, 2.0), 1),              # copper of the plane's net that joins the plane at the hole's edge
+    (("X", 0.9, 2.0), 0),                # another net's
+    (("GND", 0.94, 0.96), 0),            # the plane's net, but on this layer it does not touch the plane
+], ids=["joined", "another_net", "isolated"])
+def test_copper_at_the_edge_of_the_hole(track, found):
+    assert len(filled(0.17, 0.2, track=track)) == found
+
+
 def test_the_lines_own_via_has_a_stretch_on_each_side():
     a, b = rims(board(OWN_VIA))
-    assert (a.net, b.net) == ("VIC", "VIC")
+    assert a.nets == b.nets == ("VIC",)
     assert (a.start_mm, a.end_mm, b.start_mm, b.end_mm) == pytest.approx((29.5, 29.7, 30.3, 30.5), abs=1e-3)
 
 
 @pytest.mark.parametrize("kw", [
-    GROWN, SLOT, {"holes": [HOLE]},                                             # no via in it
+    FOUR, SLOT, {"holes": [HOLE]},                                              # no via in it
     {"holes": [HOLE.union(box(29.8, -3.0, 30.2, 3.0))], "vias": [("V", 30.0, -0.7)]},    # a slot through it
     {"holes": [box(29.5, -10.0, 70.0, 10.0)], "vias": [("V", 30.0, -0.7)]},                  # the plane's end
-], ids=["grown_together", "slot", "no_via", "slot_and_via", "plane_end"])
-def test_what_is_not_one_vias_hole_keeps_its_rule(kw):
+    {**TWO, "holes": [*TWO["holes"], box(29.6, -10.0, 30.4, -0.7)]},                      # open to the edge
+    {**TWO, "holes": [box(10.0, -10.0, 50.0, 10.0)]},                                        # no plane there
+    {**TWO, "holes": [*TWO["holes"], box(29.9, -3.0, 30.1, 3.0)]},                         # a slot through it
+], ids=["four", "slot", "no_via", "slot_and_via", "plane_end", "notch", "no_plane", "slot_and_two"])
+def test_what_is_not_a_vias_hole_keeps_its_rule(kw):
     snap = board(kw)
     assert rims(snap) == ()
     assert any(not h.found for h in line_heights(cutter(snap, "VIC", 1)))
@@ -131,7 +194,7 @@ def test_a_plane_filled_with_a_slit_to_the_hole_is_read_as_its_shape():
     poly.outline = [(5.0, 0.0), (5.0, 5.0), (-5.0, 5.0), (-5.0, -5.0), (5.0, -5.0), (5.0, 0.0), *ring]
     snap = b.snapshot()
     (hole,) = via_holes(snap).at(IN1, ["GND"], Point(0.0, 0.0), 1.0)
-    assert hole.net == "V" and hole.extent_mm == pytest.approx(1.2, abs=1e-2)
+    assert hole.nets == ("V",) and hole.extent_mm == pytest.approx(1.2, abs=1e-2)
 
 
 # ---------------------------------------------------------------------- the coupled sections and the noise
@@ -165,6 +228,33 @@ def test_a_vias_hole_leaves_the_section_and_its_noise_is_in_the_estimate():
     assert any("clearance hole of a via (of V)" in t for t in r.assumptions)
 
 
+@pytest.mark.parametrize("kw", [TWO, THREE], ids=["two", "three"])
+def test_the_estimate_over_a_grown_hole_is_not_below_its_opening_solved_alone(kw):
+    """The opening as wide as the hole at its widest, all along, solved at the full level in a cut of its own:
+    its noise over the stretch is not above the run's for the hole, nor, at a via, where the hole is that
+    wide, the line's Z (errors included)."""
+    g, matrices, r, out = solved(kw)
+    snap = board(kw)
+    (rim,) = rims(snap)
+    assert all(m.error_reliable for m in matrices) and g.issues == () and r.unsure == ""
+    assert any("KiCad's default minimum width" in t for t in g.assumptions)
+    assert any("KiCad's default minimum width" in t for t in r.assumptions)
+    wide = board({**kw, "holes": [box(25.0, -1.55, 35.0, 0.15)]})
+    vic, agg = cutter(wide, "VIC", 1), cutter(wide, "AGG", 2)
+    mid = 0.5 * (rim.start_mm + rim.end_mm)
+    s = next(x for x in coupled_geometry({"VIC": [vic], "AGG": [agg]}).sections
+             if x.spans[0].start_mm < mid < x.spans[0].end_mm)
+    (m,) = section_matrices([s], X.ExtractorSettings(), cache=X.default_cache())
+    c = coupling(m, "VIC", "AGG")
+    line = [K.Stretch(rim.start_mm, rim.end_mm, c.kb, c.kf_s_per_m, c.speed_m_per_s, c.other_speed_m_per_s)]
+    direct = 2.0 * (K.next_peak_v(line, DRIVE) + abs(K.fext_peak_v(line, DRIVE)))
+    assert out.nets["AGG"].open_end_v >= direct > 0.0
+    at = kw["vias"][0][1]
+    alone = X.extract_cut(vic.cut(at), X.ExtractorSettings(), cache=X.default_cache())
+    over = X.extract_cut(cutter(snap, "VIC", 1).cut(at), QUICK, cache=X.default_cache())
+    assert over.z_line_ohm * (1.0 + over.estimate_pct / 100.0) >= alone.z_line_ohm > 55.0
+
+
 def test_the_line_up_to_its_own_via_is_reliable_again():
     """29.3 mm of line ending at its via to B.Cu, the neighbour beside it all the way."""
     lines = {"VIC": [(F, ((0.0, 0.0), (30.0, 0.0))), (B, ((30.0, 0.0), (60.0, 0.0)))], "AGG": LINES["AGG"]}
@@ -174,7 +264,7 @@ def test_the_line_up_to_its_own_via_is_reliable_again():
     assert r.unsure == "" and out.open_end_v > 0.0
 
 
-@pytest.mark.parametrize("kw", [GROWN, SLOT], ids=["grown_together", "slot"])
+@pytest.mark.parametrize("kw", [FOUR, SLOT], ids=["four", "slot"])
 def test_a_slot_of_the_same_length_still_blocks(kw):
     g, matrices, r, _ = solved(kw)
     assert any(m.error_reliable is not True for m in matrices)
@@ -199,8 +289,9 @@ def test_the_via_must_be_in_the_cuts_of_its_hole():
     for spans, counted in (({}, False), ({"V": [span(0, here)]}, True), ({"V": [span(0, away)]}, False),
                            ({"V": [span(1, here)]}, False), ({"V": [span(0, here, True)]}, False)):
         assert K._via_counted(rim, 0, {"VIC"}, vic, spans) is counted
-    assert K._via_counted(rim._replace(net="VIC"), 0, {"VIC"}, vic, {})
-    assert K._via_counted(rim._replace(net="GND"), 0, {"VIC"}, vic, {})
+        assert not K._via_counted(rim._replace(nets=("V", "W")), 0, {"VIC"}, vic, spans)      # each of them
+    assert K._via_counted(rim._replace(nets=("VIC",)), 0, {"VIC"}, vic, {})
+    assert K._via_counted(rim._replace(nets=("GND",)), 0, {"VIC"}, vic, {})
 
 
 # ---------------------------------------------------------------------- the services
@@ -228,8 +319,10 @@ def project(folder, kw):
 
 POWER = {"power": PLANE.difference(round_(30.0, -0.7, 0.45))}
 SEEN = {"other_via": ({**OTHER_VIA, **POWER}, "1 place(s)"),
+        "two_vias": ({**TWO, "power": PLANE.difference(round_(29.6, -0.7, 0.45)).difference(
+            round_(30.4, -0.7, 0.45))}, "1 place(s)"),
         "own_via": ({**OWN_VIA, "power": PLANE.difference(round_(30.0, 0.0, 0.35))}, "2 place(s)")}
-STOPS = {"grown_together": {**GROWN, "power": PLANE.difference(round_(30.0, -0.7, 0.6))},
+STOPS = {"four_vias": {**FOUR, "power": PLANE.difference(round_(30.0, -0.7, 0.6))},
          "strip": {"holes": [box(29.5, -10.0, 30.5, 10.0)], "strip": box(29.6, -10.0, 30.4, 10.0)}}
 RUNS = {"extract": lambda p: S.si_extract(p, ["VIC"], super_quick=True, workers=1, out_dir=p.parent / "out"),
         "crosstalk": lambda p: XT.solve_crosstalk(p, quick=True, workers=1, out_dir=p.parent / "out"),

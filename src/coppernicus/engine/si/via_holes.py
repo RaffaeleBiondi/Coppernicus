@@ -1,10 +1,14 @@
-"""The clearance hole of one via in a plane.
+"""The clearance hole of one via, or of a few whose holes have grown together, in a plane.
 
 A line over such a hole, or beside its rim, faces no plane for a few tenths of a millimetre. That is no
 slot and no plane's end: the hole closes around the via, and what couples there can be estimated over its
-length. So it is told apart (:meth:`ViaHoles.at`): the hole of ONE barrel (a via or a plated pad), closed,
-about round (:data:`ROUND`), with no other copper in it. Holes grown together, a slot, a plane's end and a
-hole with a track in it are not one."""
+length. So it is told apart (:meth:`ViaHoles.at`): closed, about round (:data:`ROUND`), with one barrel (a via
+or a plated pad) and no other copper in it. The holes of up to :data:`MOST_VIAS` neighbours may have grown
+together: the opening is then their round holes (circles to the nearest edge) and the webs between them that
+the fill left out for being too thin (:data:`WEB_MM`), and nothing more; a web that is there keeps two holes.
+Copper of the plane's net that touches the plane on that layer at the hole's edge (a stitching via's pad) is
+the plane around the hole, not copper in it. More vias, a slot (between two vias too), a plane's end and a
+hole with a track in it are no such hole."""
 
 from __future__ import annotations
 
@@ -20,17 +24,30 @@ from shapely.geometry import LineString, Point, Polygon
 #: A clearance hole's furthest edge is at most this many times as far from the barrel's centre as its nearest
 #: one (a square one: 1.42).
 ROUND = 1.5
+#: The most vias whose clearance holes may have grown together: a row of more cuts the plane like a slot.
+MOST_VIAS = 3
+#: The widest web between two holes (mm) that a fill leaves out: KiCad's default minimum width of a zone's
+#: copper. The board model does not hold the zone's own width.
+WEB_MM = 0.25
+#: What the two rules above assume, for the texts.
+JOINED_HOLES = (f"the holes of up to {MOST_VIAS} neighbouring vias count as one where the plane has no "
+                f"copper between them and that web would be at most {WEB_MM:g} mm wide (KiCad's default "
+                "minimum width of a zone's copper, not the zone's own)")
+#: How far a filled plane's edge may be from its exact shape (mm): arcs drawn as straight pieces.
+_FILL_TOL_MM = 0.01
 #: Copper that reaches less than this into a hole (mm) only touches its edge.
 TOUCH_MM = 1e-3
 #: How far around a stretch :meth:`ViaHoles.around` looks for the hole it lies in (mm).
 REACH_MM = 1.0
+#: How far a hole is followed to its end, over the reach: three for one via's, twice that for a row's.
+_LOOK = 6
 
 
 class ViaHole(NamedTuple):
-    """The hole in a plane of ``plane_net`` on layer ``layer_id`` around a barrel of ``net`` (``item``: its
-    id); ``polygon``: seen from above, the via's pad included."""
-    net: str
-    item: str
+    """The hole in a plane of ``plane_net`` on layer ``layer_id`` around the barrels ``items`` (their ids) of
+    ``nets`` (each net once, sorted); ``polygon``: seen from above, the vias' pads included."""
+    nets: Tuple[str, ...]
+    items: Tuple[str, ...]
     layer_id: int
     plane_net: str
     polygon: Polygon
@@ -78,10 +95,9 @@ class ViaHoles:
 
     def at(self, layer_id: int, plane_nets: Iterable[str], around, reach_mm: float) -> List[ViaHole]:
         """The clearance holes in the planes of ``plane_nets`` on the layer that come within ``reach_mm`` of
-        ``around`` (a shape seen from above) and end within three times that."""
-        x0, y0, x1, y1 = around.bounds
-        near = shapely.box(x0 - reach_mm, y0 - reach_mm, x1 + reach_mm, y1 + reach_mm)
-        frame = shapely.box(x0 - 3 * reach_mm, y0 - 3 * reach_mm, x1 + 3 * reach_mm, y1 + 3 * reach_mm)
+        ``around`` (a shape seen from above) and end within :data:`_LOOK` times that."""
+        near, frame = (shapely.box(*(v + side * d for v, side in zip(around.bounds, (-1, -1, 1, 1))))
+                       for d in (reach_mm, _LOOK * reach_mm))
         items, tree = self._on(layer_id)
         here = [items[i] for i in tree.query(frame, predicate="intersects")]
         out: List[ViaHole] = []
@@ -90,14 +106,16 @@ class ViaHoles:
                       if zone and net == plane]
             if not copper:
                 continue
-            open_ = shapely.difference(frame, shapely.union_all(copper))
+            solid = shapely.union_all(copper)
+            open_ = shapely.difference(frame, solid)
             # Without what is thinner than twice TOUCH_MM: KiCad's fill joins a hole to its outline by a slit.
             open_ = open_.buffer(-TOUCH_MM, join_style="mitre").buffer(TOUCH_MM, join_style="mitre")
             for free in shapely.get_parts(open_):
                 if free.geom_type != "Polygon" or not free.intersects(near) or free.interiors or (
                         shapely.distance(free, frame.exterior) <= TOUCH_MM):
                     continue
-                got = self._one_via(layer_id, plane, free, here)
+                got = self._of_vias(layer_id, plane, free, [
+                    x for x in here if x[0] != plane or not x[2].intersects(solid)])
                 if got is not None:
                     out.append(got)
         return out
@@ -112,18 +130,29 @@ class ViaHoles:
                 return hole
         return None
 
-    def _one_via(self, layer_id: int, plane: str, free: Polygon, here: list) -> Optional[ViaHole]:
+    def _of_vias(self, layer_id: int, plane: str, free: Polygon, here: list) -> Optional[ViaHole]:
         inside = [self._barrels[i] for i in self._barrel_tree.query(free, predicate="contains")]
-        inside = [b for b in inside if b[3] is None or layer_id in b[3]]
-        if len(inside) != 1 or not inside[0][0] or inside[0][0] == plane:
+        inside = sorted((b for b in inside if b[3] is None or layer_id in b[3]), key=lambda b: b[:3])
+        if not 1 <= len(inside) <= MOST_VIAS or any(not b[0] or b[0] == plane for b in inside):
             return None
-        net, item, xy, _ = inside[0]
-        if max(math.dist(xy, p) for p in free.exterior.coords) > ROUND * free.exterior.distance(Point(xy)):
+        if not _about_round(free, [b[2] for b in inside]):
             return None
-        core = free.buffer(-TOUCH_MM)
-        if any(x_item != item and g.intersects(core) for _, x_item, g, _ in here):
+        items, core = tuple(b[1] for b in inside), free.buffer(-TOUCH_MM)
+        if any(item not in items and g.intersects(core) for _, item, g, _ in here):
             return None
-        return ViaHole(net, item, layer_id, plane, free)
+        return ViaHole(tuple(sorted({b[0] for b in inside})), items, layer_id, plane, free)
+
+
+def _about_round(free: Polygon, centres: Sequence[Tuple[float, float]]) -> bool:
+    """Whether ``free`` is the round hole of the one centre, or those of several and the webs too thin to be
+    filled between them, and nothing more (module docstring)."""
+    clear = [free.exterior.distance(Point(c)) for c in centres]
+    if len(centres) == 1:
+        return max(math.dist(centres[0], p) for p in free.exterior.coords) <= ROUND * clear[0]
+    holes = shapely.union_all([Point(c).buffer(r, quad_segs=64) for c, r in zip(centres, clear)])
+    # Copper narrower than WEB_MM between the holes: what closing them by half of it adds.
+    filled = holes.buffer(0.5 * WEB_MM, quad_segs=64).buffer(-0.5 * WEB_MM, quad_segs=64)
+    return bool(filled.buffer(_FILL_TOL_MM).covers(free))
 
 
 _KEPT: Dict[int, Tuple[weakref.ref, ViaHoles]] = {}

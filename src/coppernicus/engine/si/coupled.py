@@ -17,9 +17,10 @@ Geometry (:func:`coupled_geometry`)
     coupled. The height is a line's distance to the plane it faces (:func:`line_heights`; of two lines, the
     larger), not to the next copper layer, which may be empty there. Where a line faces no plane, the largest
     distance known for it is used and the section's errors are not reliable. Only where the plane is open for
-    the clearance hole of one via (any net's; :class:`~coppernicus.engine.si.sections.ViaRim`) is the stretch
-    no line, as at a pad or a via: no section holds it, its length is in the assumptions, and the noise there
-    is the caller's to add (:func:`~coppernicus.engine.si.crosstalk.outside_sections`).
+    the clearance hole of a via, or of a few grown together (any net's;
+    :class:`~coppernicus.engine.si.sections.ViaRim`), is the stretch no line, as at a pad or a via: no
+    section holds it, its length is in the assumptions, and the noise there is the caller's to add
+    (:func:`~coppernicus.engine.si.crosstalk.outside_sections`).
     0 V copper that covers both lines from between their layers shields them: listed, not coupled.
     The member's place in the cut is its true width about that point (the chord of an oblique track is
     wider). Stretches where the first member is absent are not looked at.
@@ -99,6 +100,7 @@ from coppernicus.engine.si.sections import (
     _frame,
     check_cancelled,
     facing_height_mm,
+    joined_holes,
     line_heights,
 )
 from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR
@@ -1234,8 +1236,8 @@ def _over_holes(members: Mapping[str, Sequence[PathCutter]]) -> List[str]:
         if rims:
             out.append(f"{name}: {math.fsum(x.end_mm - x.start_mm for x in rims):.3f} mm of its track, in "
                        f"{len(rims)} place(s), lie over the clearance hole of a via (of "
-                       f"{', '.join(sorted({x.net for x in rims}))}) in the plane it faces elsewhere: no "
-                       "coupled section there, as at a pad or a via")
+                       f"{', '.join(sorted({n for x in rims for n in x.nets}))}) in the plane it faces "
+                       "elsewhere: no coupled section there, as at a pad or a via" + joined_holes(rims))
     return out
 
 

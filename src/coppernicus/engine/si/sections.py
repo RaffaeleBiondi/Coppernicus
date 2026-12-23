@@ -125,7 +125,7 @@ import hashlib
 import math
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import shapely
@@ -148,7 +148,7 @@ from coppernicus.engine.si.topology import (
     NetGraph,
     Path,
 )
-from coppernicus.engine.si.via_holes import ViaHole, via_holes
+from coppernicus.engine.si.via_holes import JOINED_HOLES, ViaHole, via_holes
 from coppernicus.engine.si.xsection import (
     GRID_MM,
     ROLE_REFERENCE,
@@ -2450,7 +2450,7 @@ class PathCutter:
 
     @property
     def via_rims(self) -> Tuple["ViaRim", ...]:
-        """Where the plane next to the line is open for one via's clearance hole (:class:`ViaRim`), in path
+        """Where the plane next to the line is open for a via's clearance hole (:class:`ViaRim`), in path
         order; found when first asked."""
         if self._rims is None:
             self._rims = _via_rims(self)
@@ -2757,14 +2757,21 @@ _RIM_INSET_MM, _RIM_TOL_MM = 1e-5, 5e-3
 
 class ViaRim(NamedTuple):
     """A stretch of line (``start_mm`` to ``end_mm`` of its path) where the plane of a confirmed reference
-    net on ``layer`` would be the one it faces, were it not open for the clearance hole of one via of
-    ``net`` (:mod:`~coppernicus.engine.si.via_holes`); the line's own vias too. ``bare``: it faces no other
-    plane of a confirmed reference net there. Never longer than the hole is across."""
+    net on ``layer`` would be the one it faces, were it not open for the clearance hole of a via, or
+    of a few grown together, of ``nets`` (:mod:`~coppernicus.engine.si.via_holes`); the line's own vias too.
+    ``bare``: it faces no other plane of a confirmed reference net there. ``vias``: how many the hole has.
+    Never longer than the hole is across."""
     start_mm: float
     end_mm: float
-    net: str
+    nets: Tuple[str, ...]
     layer: str
     bare: bool
+    vias: int = 1
+
+
+def joined_holes(rims: Iterable[ViaRim]) -> str:
+    """What is assumed where one of ``rims`` is over holes grown together, to end a text with; else empty."""
+    return f"; {JOINED_HOLES}" if any(x.vias > 1 for x in rims) else ""
 
 
 def _via_rims(cutter: PathCutter) -> Tuple[ViaRim, ...]:
@@ -2783,8 +2790,8 @@ def _via_rims(cutter: PathCutter) -> Tuple[ViaRim, ...]:
         hole = _hole_over(cutter, s, open_) if open_ else None
         if hole is None:
             continue
-        x = ViaRim(s.start_mm, s.end_mm, hole.net, cutter.layer(hole.layer_id).name,
-                   any(h is None for _, _, h in open_))
+        x = ViaRim(s.start_mm, s.end_mm, hole.nets, cutter.layer(hole.layer_id).name,
+                   any(h is None for _, _, h in open_), len(hole.items))
         if not runs or runs[-1][0][:4] != hole[:4] or x.start_mm - runs[-1][1][-1].end_mm > _FACE_TOL_MM:
             runs.append((hole, [x]))
         elif runs[-1][1][-1].bare == x.bare:
@@ -2848,7 +2855,7 @@ class LineHeight(NamedTuple):
 
     @property
     def bare_rim(self) -> bool:
-        """No confirmed plane, but only for one via's clearance hole: no line there, as at a via."""
+        """No confirmed plane, but only for a via's clearance hole: no line there, as at a via."""
         return self.rim is not None and self.rim.bare
 
 
