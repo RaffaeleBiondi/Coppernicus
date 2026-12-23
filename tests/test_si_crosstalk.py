@@ -1,0 +1,423 @@
+"""Aggressor search and ranking (``coppernicus.engine.si.crosstalk``): the pure estimates against the
+weak-coupling oracle (``tests/si_refs/crosstalk.py``) and against the coupled-line engine, then the search on
+synthetic boards (F.Cu lines over a GND plane, the 0.2 mm dielectrics of ``syn.si_stackup``)."""
+
+import dataclasses
+import math
+
+import numpy as np
+import pytest
+from shapely.geometry import box
+from si_refs import crosstalk as ref
+
+from coppernicus.engine import meshing
+from coppernicus.engine import synthetic as syn
+from coppernicus.engine.si import crosstalk as K
+from coppernicus.engine.si import extract as X
+from coppernicus.engine.si import transient as tr
+from coppernicus.engine.si.circuit import MTL, Circuit, Resistor, Step, VoltageSource
+from coppernicus.engine.si.sections import PathCutter
+from coppernicus.engine.si.topology import net_graph
+from coppernicus.engine.solve import Cancelled
+from coppernicus.engine.synthetic import IN1, IN2, B, F, SyntheticBoard
+
+needs_rust = pytest.mark.skipif("rust" not in meshing.available(),
+                                reason="the rust mesher (coppermesh) is not installed")
+MU0_EPS0 = 1.0 / 299_792_458.0 ** 2
+L_PAIR = np.array([[300e-9, 18e-9], [18e-9, 300e-9]])               # kL 0.06
+C_PAIR = np.array([[120e-12, -4.8e-12], [-4.8e-12, 120e-12]])       # kC 0.04: the microstrip sign, Kf < 0
+DRIVE = K.Drive(3.3, 0.5e-9, "test", False)
+WIDTH = 0.2
+
+
+def _stretch(a, b, l_h, c_f):
+    v = 1.0 / math.sqrt(l_h[0, 0] * c_f[0, 0])
+    return K.Stretch(a, b, ref.backward_coefficient(l_h, c_f), ref.forward_coefficient_s_per_m(l_h, c_f), v)
+
+
+# ---- the pure estimate ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("length_mm", [10.0, 35.0, 100.0, 400.0])       # saturated from 41.7 mm on
+def test_a_uniform_pair_gives_the_oracle_s_next_and_fext(length_mm):
+    s = [_stretch(5.0, 5.0 + length_mm, L_PAIR, C_PAIR)]
+    kw = dict(length_m=length_mm / 1e3, rise_s=DRIVE.rise_s, v_aggressor_v=DRIVE.swing_v)
+    assert K.next_peak_v(s, DRIVE) == pytest.approx(ref.next_peak_v(L_PAIR, C_PAIR, **kw), rel=1e-6)
+    assert K.fext_peak_v(s, DRIVE) == pytest.approx(ref.fext_peak_v(L_PAIR, C_PAIR, **kw), rel=1e-6)
+    assert K.fext_peak_v(s, DRIVE) < 0
+    q = length_mm / 4
+    parts = [_stretch(5.0 + a * q, 5.0 + (a + 1) * q, L_PAIR, C_PAIR) for a in range(4)]
+    assert K.next_peak_v(parts, DRIVE) == pytest.approx(K.next_peak_v(s, DRIVE), rel=1e-9)
+    assert K.fext_peak_v(parts, DRIVE) == pytest.approx(K.fext_peak_v(s, DRIVE), rel=1e-9)
+
+
+def test_opposite_signs_of_kf_cancel_in_fext_and_not_in_next():
+    v = 1.6e8
+    one, two = K.Stretch(0.0, 10.0, 0.02, -2e-10, v), K.Stretch(10.0, 20.0, 0.02, 2e-10, v)
+    assert K.fext_peak_v([one, two], DRIVE) == pytest.approx(0.0, abs=1e-15)
+    assert abs(K.fext_peak_v([one], DRIVE)) > 1e-3
+    assert K.next_peak_v([one, two], DRIVE) == pytest.approx(2 * K.next_peak_v([one], DRIVE), rel=1e-12)
+
+
+def test_next_takes_the_best_window_of_one_ramp_time():
+    v = 2e8                                             # the window: v t_r / 2 = 50 mm
+    weak, strong = K.Stretch(0.0, 100.0, 0.01, 0.0, v), K.Stretch(100.0, 120.0, 0.05, 0.0, v)
+    want = DRIVE.swing_v * (20 * 0.05 + 30 * 0.01) / 50
+    assert K.next_peak_v([strong, weak], DRIVE) == pytest.approx(want, rel=1e-12)       # in any order
+    apart = K.Stretch(200.0, 220.0, 0.05, 0.0, v)       # 80 mm further: never in one window
+    assert K.next_peak_v([strong, apart], DRIVE) == pytest.approx(DRIVE.swing_v * 20 * 0.05 / 50, rel=1e-12)
+
+
+def test_limits_of_the_pure_estimate():
+    s = [K.Stretch(0.0, 1000.0, 0.03, -5e-10, 2e8)]
+    assert K.fext_peak_v(s, DRIVE._replace(rise_s=1e-12)) == -DRIVE.swing_v / 2        # never more than half
+    step = DRIVE._replace(rise_s=0.0)
+    assert (K.next_peak_v(s, step), K.fext_peak_v(s, step)) == (0.03 * 3.3, -3.3 / 2)
+    for f in (K.next_peak_v, K.fext_peak_v):
+        assert f([], DRIVE) == 0.0
+
+
+# ---- the coefficients of N conductors, against the coupled-line engine -------------------------------------
+
+
+def _solved_peaks(l_h, c_f, length_m, rise_s, aggressor):
+    """(near, far) signed peaks on line 0 per volt launched on ``aggressor``, every line matched to its own
+    sqrt(L_jj / C_jj): the coupled-line engine."""
+    n = len(l_h)
+    z = [math.sqrt(l_h[j, j] / c_f[j, j]) for j in range(n)]
+    near, far = tuple(f"n{j}" for j in range(n)), tuple(f"f{j}" for j in range(n))
+    td = length_m * math.sqrt(l_h[0, 0] * c_f[0, 0])
+    parts = [VoltageSource("VS", "s", "0", Step(0.0, 2.0, 0.0, rise_s))]
+    parts += [Resistor(f"Rn{j}", "s" if j == aggressor else "0", near[j], z[j]) for j in range(n)]
+    parts += [Resistor(f"Rf{j}", far[j], "0", z[j]) for j in range(n)]
+    parts.append(MTL("M", near, far, l_h, c_f, length_m))
+    res = tr.simulate(Circuit(nodes=("s", *near, *far), elements=parts, probes=("n0", "f0")),
+                      step_s=min(rise_s, td) / 60, stop_s=3 * td + 2 * rise_s)
+    out = []
+    for p in ("n0", "f0"):
+        x = np.asarray(res.node_voltages_v[p])
+        out.append(float(x[np.argmax(np.abs(x))]))
+    return out
+
+
+#: Three lines in a row, line 2 behind line 1, in vacuum (F/m).
+THREE_C0 = np.array([[60.0, -7.0, -0.8], [-7.0, 62.0, -7.0], [-0.8, -7.0, 60.0]]) * 1e-12
+
+
+@pytest.mark.parametrize("length_m, rise_s", [(0.03, 0.6e-9), (0.15, 0.3e-9)])
+def test_the_estimate_is_near_the_coupled_solve_s_peak(si_row, length_m, rise_s):
+    """A recorded deviation at matched ends and weak coupling (at most 25 %), not a bound."""
+    unequal_c0 = np.array([[50.0, -3.0], [-3.0, 95.0]]) * 1e-12
+    unequal_c = np.array([[150.0, -6.0], [-6.0, 300.0]]) * 1e-12
+    three_c = np.array([[190.0, -15.0, -1.2], [-15.0, 200.0, -15.0], [-1.2, -15.0, 190.0]]) * 1e-12
+    cases = {"equal pair": (MU0_EPS0 * np.linalg.inv(L_PAIR), C_PAIR, 1),
+             "unequal pair": (unequal_c0, unequal_c, 1)}
+    if length_m < 0.1:              # a long one: the spikes through the line between win (module docstring)
+        cases["behind a line"] = (THREE_C0, three_c, 2)
+    for name, (c0, c, j) in cases.items():
+        kb, kf, v = K.line_couplings(c, c0)
+        s = [K.Stretch(0.0, 1e3 * length_m, kb[j], kf[j], v)]
+        d = K.Drive(1.0, rise_s, "test", False)
+        near, far = _solved_peaks(MU0_EPS0 * np.linalg.inv(c0), c, length_m, rise_s, j)
+        peak = max(K.next_peak_v(s, d), abs(K.fext_peak_v(s, d)))
+        off = abs(peak / max(abs(near), abs(far)) - 1.0)
+        si_row("0.7-aggressor-estimate", off, 0.25, case=f"{name} {1e3 * length_m:g} mm")
+        assert off <= 0.25, (name, peak, near, far)
+        assert math.copysign(1.0, far) == math.copysign(1.0, kf[j]), name
+
+
+def test_couplings_of_a_pair_are_the_oracle_s_and_a_homogeneous_row_has_no_kf():
+    kb, kf, v = K.line_couplings(C_PAIR, MU0_EPS0 * np.linalg.inv(L_PAIR))
+    want = _stretch(0, 1, L_PAIR, C_PAIR)
+    assert (kb[1], kf[1], v) == pytest.approx((want.kb, want.kf_s_per_m, want.speed_m_per_s), rel=1e-6)
+    kb, kf, v = K.line_couplings(4.2 * THREE_C0, THREE_C0)
+    assert np.max(np.abs(kf * v)) < 1e-12
+    assert kb[1] > kb[2] > 0
+
+
+# ---- the search on boards ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def cache(tmp_path):
+    return X.ExtractionCache(tmp_path / "cache")
+
+
+def _board(lines=(), extra=None, length=30.0, half=12.0, w=WIDTH):
+    """The victim SIG along y = 0 (F.Cu over In1.Cu GND) and ``lines``: (net, gap mm (its sign the side),
+    x0, x1), each ``w`` wide."""
+    b = SyntheticBoard("aggressors", syn.si_stackup())
+    syn._ends(b, "SIG", (0.0, 0.0), (length, 0.0))
+    b.track("SIG", F, w, (0.0, 0.0), (length, 0.0))
+    for net, gap, x0, x1 in lines:
+        y = math.copysign(abs(gap) + w, gap)
+        b.track(net, F, w, (x0, y), (x1, y))
+    b.zone("GND", IN1, box(-5.0, -half, length + 5.0, half))
+    if extra is not None:
+        extra(b)
+    return b.snapshot()
+
+
+def _cutter(board, net="SIG", ends=(("U1", "1"), ("U2", "1"))):
+    g = net_graph(board, net)
+    na, nb = (g.pad_nodes(*e)[0].id for e in ends)
+    return PathCutter(board, g, g.path(na, nb), ("GND",), syn.si_materials())
+
+
+def _rank(board, cache, **kw):
+    kw = {"channels": {}, "drives": {}, "other_nets": DRIVE, "cache": cache, **kw}
+    return K.rank_aggressors([_cutter(board)], DRIVE, **kw)
+
+
+def _by_net(r):
+    return {a.net: a for a in r.items}
+
+
+@needs_rust
+def test_three_aggressors_rank_by_distance_and_the_closest_stretch_weighs_most(cache):
+    def near_end(b):                                # A2 also comes closer (half a width) over 5 mm
+        b.track("A2", F, WIDTH, (24.0, -(WIDTH / 2 + WIDTH)), (29.0, -(WIDTH / 2 + WIDTH)))
+    lines = [("A4", 4 * WIDTH, 5.0, 20.0), ("A1", 1 * WIDTH, 21.0, 23.0), ("A2", -2 * WIDTH, 5.0, 20.0)]
+    plain = _rank(_board([("A4", 4 * WIDTH, 5.0, 20.0), ("A2", -2 * WIDTH, 5.0, 20.0),
+                          ("A1", 1 * WIDTH, 21.0, 29.0)], length=30.0), cache)
+    assert plain.items[0].net in ("A1", "A2")       # over unequal lengths; the same length below
+    same = _rank(_board([("A4", 4 * WIDTH, 20.0, 29.0), ("A2", -2 * WIDTH, 5.0, 14.0),
+                         ("A1", 1 * WIDTH, 5.0, 14.0)]), cache)
+    assert [a.net for a in same.items] == ["A1", "A2", "A4"]
+    for a, gap in zip(same.items, (1, 2, 4)):
+        assert len(a.sections) == 1 and a.sections[0].layer == "F.Cu"
+        assert a.sections[0].gap_mm == pytest.approx(gap * WIDTH, abs=1e-6)
+        assert a.coupled_length_mm == pytest.approx(9.0 + WIDTH, abs=0.05)      # round track ends
+        assert a.peak_v == max(a.next_v, abs(a.fext_v)) and a.fext_v < 0 < a.next_v
+        assert 0 < a.error_v < 0.5 * a.peak_v and a.error_reliable
+        assert a.error_v == max(a.next_error_v, a.fext_error_v) and min(a.next_error_v, a.fext_error_v) > 0
+    two = _by_net(_rank(_board(lines, near_end), cache))["A2"]
+    assert len(two.sections) >= 2
+    best = max(two.sections, key=lambda s: s.next_v / (s.end_mm - s.start_mm))
+    assert best.gap_mm == pytest.approx(WIDTH / 2, abs=1e-6)
+    assert best.kb == max(s.kb for s in two.sections)
+    assert two.fext_v == pytest.approx(sum(s.fext_v for s in two.sections), rel=1e-6)
+
+
+@needs_rust
+def test_states_drives_and_totals(cache):
+    board = _board([(f"A{k}", (0.2 + 0.4 * k) * (1 if k % 2 else -1), 3.0, 27.0) for k in range(5)])
+    fast, slow = K.Drive(3.3, 0.2e-9, "channel", False), K.Drive(1.8, 2e-9, "channel", False)
+    kw = dict(channels={"A0": "X", "A1": "Y", "A2": "Y", "A4": "Z"}, drives={"X": slow, "Y": fast, "Z": slow})
+    r = _rank(board, cache, max_aggressors=1, quiet_nets=["A0"], **kw)
+    got = _by_net(r)
+    assert {n: a.state for n, a in got.items()} == {"A0": "quiet", "A1": "simulated", "A2": "simulated",
+                                                    "A3": "no_channel", "A4": "left_out"}
+    assert got["A0"].peak_v > 0 and got["A0"].sections and got["A0"].drive == slow
+    assert (got["A1"].channel, got["A1"].drive) == ("Y", fast)
+    assert (got["A3"].channel, got["A3"].drive) == (None, DRIVE)
+    assert r.left_out_total_v == pytest.approx(sum(got[n].peak_v + got[n].error_v for n in ("A3", "A4")))
+    assert [a.peak_v for a in r.items] == sorted((a.peak_v for a in r.items), reverse=True)
+    none = _by_net(_rank(board, cache, max_aggressors=0, **kw))
+    assert {a.state for a in none.values()} == {"left_out", "no_channel"}
+    alone = _rank(board, cache, other_nets=None)
+    assert alone.unseen_assumed and not r.unseen_assumed        # the unseen nets' drive is assumed too
+    assert _by_net(alone)["A3"].drive == DRIVE._replace(source=K.ASSUMED_SOURCE, assumed=True)
+
+
+@needs_rust
+def test_each_peak_has_its_own_error_and_the_smaller_peak_s_can_be_the_larger(cache, monkeypatch):
+    """Written cut results: NEXT is the larger peak, FEXT has the larger error."""
+    board, length_m, v = _board([("A", 0.5, -2.0, 32.0), ("Q", -0.5, -2.0, 32.0)]), 1e-3, 1.6e8
+
+    def written(cut, settings):
+        nets = {c.net for c in cut.copper if c.role == "neighbour"}
+        return {"speed_m_per_s": v, "no_reference": False, "unseen": 0.0,
+                "nets": {n: [0.05, -1e-10, 0.001, 2e-10] for n in nets}}
+    monkeypatch.setattr(K, "_coupling_job", written)
+    r = _rank(board, cache, quiet_nets=["Q"])
+    a, q = _by_net(r)["A"], _by_net(r)["Q"]
+    length_m *= a.coupled_length_mm
+    assert a.next_error_v == pytest.approx(0.001 * 2 * length_m / v / DRIVE.rise_s * DRIVE.swing_v)
+    assert a.fext_error_v == pytest.approx(2e-10 * length_m / DRIVE.rise_s * DRIVE.swing_v)
+    assert a.peak_v == a.next_v > abs(a.fext_v) and a.fext_error_v > a.next_error_v
+    assert a.error_v == a.fext_error_v
+    assert q.state == "quiet" and r.left_out_total_v == a.peak_v + a.error_v
+    # left-out channels count too, a simulated one does not
+    kw = dict(channels={"A": "X", "Q": "Y"}, drives={"X": DRIVE, "Y": DRIVE})
+    r = _rank(board, cache, max_aggressors=1, **kw)
+    assert sorted(x.state for x in r.items) == ["left_out", "simulated"]
+    assert r.left_out_total_v == sum(x.peak_v + x.error_v for x in r.items if x.state == "left_out")
+
+
+@needs_rust
+def test_references_and_the_victim_s_own_nets_are_never_aggressors(cache):
+    def pour(b):
+        b.zone("GND", F, box(0.0, -3.0, 30.0, -0.4))
+    board = _board([("A1", 0.2, 3.0, 27.0), ("SIG_N", 0.7, 3.0, 27.0)], pour)
+    assert set(_by_net(_rank(board, cache))) == {"A1", "SIG_N"}
+    assert set(_by_net(_rank(board, cache, victim_nets=["SIG_N"]))) == {"A1"}
+
+
+@needs_rust
+def test_a_net_on_two_layers_or_both_sides_is_one_item(cache):
+    """One net left of the line on F.Cu, then under it on In2.Cu where the plane has a hole: one item whose
+    stretches add up; and on both sides at once: one conductor, the two sides' Kb added."""
+    def board(top, under):
+        b = SyntheticBoard("two_layers", syn.si_stackup())
+        syn._ends(b, "SIG", (0.0, 0.0), (30.0, 0.0))
+        b.track("SIG", F, WIDTH, (0.0, 0.0), (30.0, 0.0))
+        if top:
+            b.track("A", F, WIDTH, (3.0, 0.5), (12.0, 0.5))
+        if under:
+            b.track("A", IN2, WIDTH, (17.0, 0.0), (26.0, 0.0))
+        b.zone("GND", IN1, box(-5, -8, 35, 8).difference(box(15, -1.0, 28, 1.0)))
+        b.zone("GND", B, box(-5, -8, 35, 8))
+        return b.snapshot()
+    both, top, under = (_by_net(_rank(board(*x), cache))["A"] for x in ((1, 1), (1, 0), (0, 1)))
+    assert both.coupled_length_mm == pytest.approx(top.coupled_length_mm + under.coupled_length_mm, rel=1e-6)
+    assert both.fext_v == pytest.approx(top.fext_v + under.fext_v, rel=1e-6)
+    gaps = {round(s.gap_mm, 3) for s in both.sections}
+    assert {0.3} < gaps and max(gaps) > 0.4                     # beside at 0.3 mm, and below through two gaps
+    sides = _by_net(_rank(_board([("A", 0.3, 5.0, 25.0), ("A", -0.3, 5.0, 25.0)]), cache))["A"]
+    one = _by_net(_rank(_board([("A", 0.3, 5.0, 25.0)]), cache))["A"]
+    assert max(s.kb for s in sides.sections) == pytest.approx(2 * max(s.kb for s in one.sections), rel=0.05)
+
+
+@needs_rust
+def test_a_diverging_neighbour_is_integrated_along_the_section(cache):
+    def slanted(b):
+        b.track("A", F, WIDTH, (3.0, 0.4), (27.0, 2.4))
+    a = _by_net(_rank(_board(extra=slanted), cache))["A"]
+    steps = [(f"S{k}", 0.2 + 2.0 * (k + 0.5) / 24, 3.0 + k, 4.0 + k) for k in range(24)]
+    fine = _by_net(_rank(_board([("A", g, x0, x1) for _, g, x0, x1 in steps]), cache))["A"]
+    assert abs(a.peak_v - fine.peak_v) <= a.error_v
+
+
+@needs_rust
+def test_the_stated_error_holds_the_full_level_s_value(cache):
+    board = syn.neighbour_board()
+    a = _by_net(_rank(board, cache))["AGG"]
+    cut = max((s for s in _cutter(board).default.sections if any(c.net == "AGG" for c in s.cut.copper)),
+              key=lambda s: s.length_mm).cut
+    full = X.extract_cut(cut, cache=cache)
+    kb, kf, v = K.line_couplings(full.c_f_per_m, full.c0_f_per_m)
+    s = [K.Stretch(0.0, a.coupled_length_mm, kb[1], kf[1], v)]
+    assert max(abs(a.next_v - K.next_peak_v(s, DRIVE)), abs(a.fext_v - K.fext_peak_v(s, DRIVE))) <= a.error_v
+
+
+@needs_rust
+@pytest.mark.parametrize("kind", ["microstrip", "stripline"])
+def test_the_unseen_bound_holds_nets_just_outside_the_window(cache, kind):
+    """A 2 mm window with aggressors from just outside it to 8 mm on both sides, seen with a wide window:
+    their peaks added up stay under the narrow window's bound. The nets inside it lose no more than that
+    either."""
+    outside = [(f"O{k}{s}", s * (1.95 + 0.4 * k), 1.0, 29.0) for k in range(15) for s in (1, -1)]
+    inside = [("A", 0.6, 1.0, 29.0)]
+
+    def strip(lines):
+        b = SyntheticBoard("strip", syn.si_stackup())
+        b.square_pad("U1", "1", "SIG", 0.0, 0.0, 0.3, layers=(IN2,))
+        b.square_pad("U2", "1", "SIG", 30.0, 0.0, 0.3, layers=(IN2,))
+        b.track("SIG", IN2, WIDTH, (0.0, 0.0), (30.0, 0.0))
+        for net, gap, x0, x1 in lines:
+            y = math.copysign(abs(gap) + WIDTH, gap)
+            b.track(net, IN2, WIDTH, (x0, y), (x1, y))
+        for layer in (IN1, B):
+            b.zone("GND", layer, box(-5.0, -12.0, 35.0, 12.0))
+        return b.snapshot()
+    board = strip if kind == "stripline" else _board
+    snap = board(inside + outside)
+    settings = dataclasses.replace(X.ExtractorSettings(), kb_limit=1e-9)            # list every net seen
+    kw = dict(channels={}, drives={}, other_nets=DRIVE, cache=cache, settings=settings)
+    near = K.rank_aggressors([_cutter(snap)], DRIVE, window_mm=2.0, **kw)
+    wide = K.rank_aggressors([_cutter(snap)], DRIVE, window_mm=11.0, **kw)
+    assert set(_by_net(near)) == {"A"}
+    seen = _by_net(wide)
+    missed = sum(a.peak_v for n, a in seen.items() if n != "A")
+    assert missed > 0 and len(seen) == (31 if kind == "microstrip" else len(seen))   # a stripline's fall fast
+    gained = max(0.0, seen["A"].peak_v - _by_net(near)["A"].peak_v - _by_net(near)["A"].error_v)
+    assert missed + gained <= near.unseen_bound_v
+    assert wide.unseen_bound_v < near.unseen_bound_v
+    assert any("outside the coupling window" in t for t in near.assumptions)
+
+
+@needs_rust
+def test_nets_under_the_coupling_limit_go_into_the_unseen_bound(cache):
+    board = _board([("A", 0.2, 3.0, 27.0), ("FAR", 5.0, 3.0, 27.0)])
+    every = dataclasses.replace(X.ExtractorSettings(), kb_limit=1e-9)
+    all_, some = _rank(board, cache, settings=every), _rank(board, cache)
+    assert set(_by_net(all_)) == {"A", "FAR"} and set(_by_net(some)) == {"A"}
+    far = _by_net(all_)["FAR"]
+    assert some.unseen_bound_v == pytest.approx(all_.unseen_bound_v + far.peak_v + far.error_v, rel=1e-3)
+    assert some.unseen_bound_v > all_.unseen_bound_v + 0.9 * far.peak_v
+    assert set(_by_net(_rank(board, cache, quiet_nets=["FAR"]))) == {"A", "FAR"}        # quiet: listed
+
+
+@needs_rust
+def test_a_cut_that_cannot_be_solved_counts_whole(cache, monkeypatch):
+    board = _board([("A", 0.2, 10.0, 20.0)])
+    good = _rank(board, cache)
+    real = K._coupling_job
+
+    def refuse(cut, settings):
+        if any(c.net == "A" for c in cut.copper):
+            raise ValueError("conductors touch")
+        return real(cut, settings)
+    monkeypatch.setattr(K, "_coupling_job", refuse)
+    bad = _rank(board, X.ExtractionCache(disk=False))
+    assert not bad.items and any("could not be solved" in w for w in bad.warnings)
+    assert bad.unseen_bound_v > good.unseen_bound_v + _by_net(good)["A"].peak_v
+
+
+@needs_rust
+def test_legs_and_routes(cache):
+    """Two legs of a series-resistor line: one route adds them up, two routes take the larger one."""
+    b = SyntheticBoard("legs", syn.si_stackup())
+    b.square_pad("U1", "1", "SIG_A", 0.0, 0.0, 0.4)
+    b.square_pad("R1", "1", "SIG_A", 10.0, 0.0, 0.4)
+    b.square_pad("R1", "2", "SIG_B", 11.0, 0.0, 0.4)
+    b.square_pad("U2", "1", "SIG_B", 21.0, 0.0, 0.4)
+    b.track("SIG_A", F, WIDTH, (0.0, 0.0), (10.0, 0.0))
+    b.track("SIG_B", F, WIDTH, (11.0, 0.0), (21.0, 0.0))
+    b.track("A", F, WIDTH, (1.0, 0.5), (20.0, 0.5))
+    b.zone("GND", IN1, box(-5, -8, 26, 8))
+    snap = b.snapshot()
+    legs = [_cutter(snap, "SIG_A", (("U1", "1"), ("R1", "1"))),
+            _cutter(snap, "SIG_B", (("R1", "2"), ("U2", "1")))]
+    kw = dict(channels={}, drives={}, other_nets=DRIVE, cache=cache)
+    joined = K.rank_aggressors(legs, DRIVE, **kw)
+    apart = K.rank_aggressors(legs, DRIVE, routes=[[0], [1]], **kw)
+    single = [K.rank_aggressors([leg], DRIVE, victim_nets=["SIG_A", "SIG_B"], **kw) for leg in legs]
+    assert [a.net for a in joined.items] == ["A"]               # neither leg's net attacks the other
+    fext = [r.items[0].fext_v for r in single]
+    assert joined.items[0].fext_v == pytest.approx(sum(fext), rel=1e-9)
+    assert abs(apart.items[0].fext_v) == pytest.approx(max(map(abs, fext)), rel=1e-9)
+    assert max(s.end_mm for s in joined.items[0].sections) > 10.0
+    with pytest.raises(ValueError, match="routes"):
+        K.rank_aggressors(legs, DRIVE, routes=[[0]], **kw)
+
+
+@needs_rust
+def test_the_cache_workers_progress_and_cancel(cache, tmp_path):
+    board = _board([("A", 0.2, 3.0, 20.0), ("B", -0.3, 9.0, 27.0)])
+    told = []
+    first = _rank(board, cache, progress=told.append)
+    assert told[0].from_cache == 0 and told[-1].done == told[-1].total
+    walk = [p for p in told if p.stage == "aggressor search"]
+    n = walk[0].total
+    assert [p.done for p in walk] == list(range(n + 1))
+    assert n == len({s.cut.key for s in _cutter(board).default.sections})       # each distinct cut once
+    told.clear()
+    again = _rank(board, cache, progress=told.append, settings=X.ExtractorSettings(super_quick=True))
+    assert again == first and all(p.done == p.from_cache == p.total for p in told)
+    assert _rank(board, X.ExtractionCache(tmp_path / "other"), workers=2) == first
+    with pytest.raises(Cancelled):
+        _rank(board, X.ExtractionCache(tmp_path / "third"), cancelled=lambda: True)
+
+
+def test_wrong_input_is_refused(cache):
+    cutter = _cutter(_board())
+    kw = dict(channels={}, drives={}, cache=cache)
+    for change, text in (({"channels": {"A": "X"}}, "no drive given for channel X"),
+                         ({"max_aggressors": -1}, "max_aggressors"), ({"workers": 0}, "workers"),
+                         ({"other_nets": DRIVE._replace(rise_s=0.0)}, "other_nets")):
+        with pytest.raises(ValueError, match=text):
+            K.rank_aggressors([cutter], DRIVE, **{**kw, **change})
+    with pytest.raises(ValueError, match="no path"):
+        K.rank_aggressors([], DRIVE, **kw)
