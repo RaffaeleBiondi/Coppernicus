@@ -257,22 +257,43 @@ def test_ngspice_runs_a_pair_groups_netlist_to_the_same_waveforms(tmp_path):
     assert {"R2.1", "R3.1"} <= set(doc["probes"]) & set(wave.voltages_v)
 
 
+def band(g, run):
+    """(noise less its stated errors, noise with everything added) of ``run`` at its far receiver, as the
+    verdict takes them."""
+    factor = X.ends_factor(g["aggressors"], g["runs"], g.get("inside_v"))
+    (end,) = [e for e in run["ends"] if e["end"] == "far"]
+    parts = X._noise_parts(g, factor, run, end)
+    return parts.least_v(), parts.total_v()
+
+
 def test_a_fail_without_the_neighbour_pair_stays_one_with_the_real_engine(tmp_path):
-    """V between A and the pair P, N, a limit that A alone exceeds: the runs with the pair held still give
-    what A gives, less than with P and N on top."""
-    path = project(tmp_path, ("A", "V", "P", "N"), victim="V", limits={"noise_peak_v": 0.01})
-    g = solve(path)
-    assert g["verdict"] == "fail" and all("it fails without the pair PAIR too" in v["reason"]
-                                          for v in g["failed"])
-    higher = solve(project(tmp_path, ("A", "V", "P", "N"), victim="V", limits={"noise_peak_v": 0.03}))
-    assert higher["verdict"] == "not_judged"                              # A alone does not surely exceed it
-    assert any("list PAIR in the group's aggressors" in v["reason"] for v in higher["not_judged"])
-    again = {i: r for r in g["runs_pair_still"] for i in r["repeats"]}
-    assert again
+    """V between A and the pair P, N, a limit that A alone surely exceeds: the runs with the pair held still
+    give what A gives, less than with P and N on top. A limit inside the band of that run is not judged."""
+    def solved(limit):
+        return solve(project(tmp_path, ("A", "V", "P", "N"), victim="V", limits={"noise_peak_v": limit}))
 
     def far(r):
         (e,) = [e for e in r["ends"] if e["end"] == "far"]
         return max(e["peak_above_v"], e["peak_below_v"])
+
+    g = solved(0.03)
+    assert g["verdict"] == "fail" and all("it fails without the pair PAIR too" in v["reason"]
+                                          for v in g["failed"])
+    again = {i: r for r in g["runs_pair_still"] for i in r["repeats"]}
+    assert again
     for i, r in again.items():
         assert r["aggressor_edge"].endswith("PAIR held still")
-        assert 0.01 < far(r) < far(g["runs"][i])
+        assert 0.03 < band(g, r)[0] and far(r) < far(g["runs"][i])
+
+    # the limit comes from the result's own bands, so a changed stated error moves it with them
+    least, total = band(g, g["runs_pair_still"][0])
+    with_pair = min(band(g, g["runs"][i])[0] for i in again)
+    assert least < min(total, with_pair)
+    limit = 0.5 * (least + min(total, with_pair))
+    higher = solved(limit)
+    assert higher["verdict"] == "not_judged" and not higher["failed"]
+    held = [v for v in higher["not_judged"] if "list PAIR in the group's aggressors" in v["reason"]]
+    assert held and all("not a sure fail" in v["reason"] for v in held)
+    for r in higher["runs_pair_still"]:
+        low, high = band(higher, r)
+        assert low < limit < high                                  # the band lies across the limit
