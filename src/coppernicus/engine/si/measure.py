@@ -64,6 +64,9 @@ Method (each choice is in :data:`ASSUMPTIONS`, returned with every result):
   and last crossing of its threshold (VIH rising, VIL falling) in the edge's direction. No IBIS
   flight-time compensation (Vref/Rref/Cref/Vmeas test load): declared.
 
+A quiet line (:func:`measure_quiet`) and a differential pair (:func:`measure_pair`) have their own
+choices, in :data:`QUIET_ASSUMPTIONS` and :data:`PAIR_ASSUMPTIONS`.
+
 Units: s, V. Verdicts are not made here (``coppernicus.si_verdicts``).
 """
 
@@ -543,3 +546,147 @@ def pad_to_pad_delay(t_s, v_from_v, v_to_v, edge: Edge, *, v_low_v: float, v_hig
                             notes=tuple(notes),
                             assumptions=(ASSUMPTIONS[0], WINDOW_ASSUMPTION, ASSUMPTIONS[-1]),
                             to_edge=to_edge)
+
+
+# ---------------------------------------------------------------------------- a quiet line, a pair
+
+QUIET_BAND_FRACTION = 0.05            # of the larger excursion (author's choice, declared)
+QUIET_BAND_FLOOR_V = 1e-3             # a band of 0 V would never accept numerical dust (author's choice)
+QUIET_TAIL_FRACTION = 0.1             # of the window (author's choice, declared)
+
+QUIET_ASSUMPTIONS: Tuple[str, ...] = (
+    "peaks above and below the held level are sampled values",
+    "noise ended: the waveform stays within the band (given, else 5 % of the larger peak and at least "
+    "1 mV) of the held level over the last 10 % of the window (the author's choice, declared)",
+)
+PAIR_ASSUMPTIONS: Tuple[str, ...] = (
+    "difference p - n, common mode (p + n) / 2; an edge's direction is P's, N's is the opposite one",
+    "a signal's two levels are its values at the end of the last window of each direction (with one "
+    "direction only, the other level is its value where the first window starts); they count as settled "
+    "only when every window passes the settling rule",
+    "skew: the time between the two members' own first crossings of 50 %, each midway between its own "
+    "settled levels; the largest over the edges; no skew is reliable when a member does not settle, does "
+    "not cross or crosses 50 % more than once",
+    ASSUMPTIONS[0],
+)
+
+
+@dataclass(frozen=True)
+class QuietNoise:
+    """The noise on a line held at ``level_v``: both peaks as magnitudes (V) with their times (``None``
+    when the waveform never leaves the level on that side), the last value minus the level, and whether
+    the noise has returned to within ``band_v`` of the level before the window's end."""
+
+    peak_above_v: float
+    t_above_s: Optional[float]
+    peak_below_v: float
+    t_below_s: Optional[float]
+    end_offset_v: float
+    ended: bool
+    level_v: float
+    band_v: float
+    assumptions: Tuple[str, ...] = QUIET_ASSUMPTIONS
+
+
+@dataclass(frozen=True, eq=False)
+class PairMeasurement:
+    """A differential pair at one receiver. ``skew_s`` is a magnitude (``skew_n_minus_p_s`` has the
+    sign); ``None`` when it cannot be measured, and ``skew_reason`` says why it is not reliable."""
+
+    v_diff: np.ndarray
+    v_cm: np.ndarray
+    diff_edges: Tuple[EdgeMeasurement, ...]      # empty when the difference does not move
+    v_diff_high_v: Optional[float]               # settled levels, None when not settled
+    v_diff_low_v: Optional[float]
+    cm_peak_to_peak_v: float                     # over the whole waveform
+    skew_s: Optional[float]
+    skew_n_minus_p_s: Optional[float]
+    skew_reliable: bool
+    skew_reason: str
+    assumptions: Tuple[str, ...] = PAIR_ASSUMPTIONS
+
+
+def measure_quiet(t_s, v_v, *, level_v: float, band_v: Optional[float] = None) -> QuietNoise:
+    """The noise of a line held at ``level_v``, over the whole waveform given (the window)."""
+    t, v = _arrays(t_s, v_v)
+    level = _finite("level_v", level_v)
+    d = v - level
+    i, j = int(np.argmax(d)), int(np.argmin(d))
+    above, below = max(float(d[i]), 0.0), max(float(-d[j]), 0.0)
+    if band_v is None:
+        band = max(QUIET_BAND_FRACTION * max(above, below), QUIET_BAND_FLOOR_V)
+    else:
+        band = _finite("band_v", band_v)
+        if not band > 0.0:
+            raise ValueError(f"band_v must be > 0, got {band!r}")
+    tail_start = t[-1] - QUIET_TAIL_FRACTION * (t[-1] - t[0])
+    tail = np.append(d[t >= tail_start], np.interp(tail_start, t, d))
+    return QuietNoise(peak_above_v=above, t_above_s=float(t[i]) if above > 0.0 else None,
+                      peak_below_v=below, t_below_s=float(t[j]) if below > 0.0 else None,
+                      end_offset_v=float(d[-1]), ended=bool(np.all(np.abs(tail) <= band)),
+                      level_v=level, band_v=band)
+
+
+def _edge_levels(t: np.ndarray, v: np.ndarray, edges: Sequence[Edge]) -> Tuple[float, float]:
+    """(low, high) of a signal that rises on rising edges (PAIR_ASSUMPTIONS)."""
+    start = {}
+    end = {}
+    for e in edges:
+        a = float(np.interp(e.t_start_s, t, v))
+        b = float(np.interp(min(e.t_end_s, float(t[-1])), t, v))
+        before, after = (FALLING, RISING) if e.direction == RISING else (RISING, FALLING)
+        start.setdefault(before, a)
+        end[after] = b
+    level = {**start, **end}
+    return level[FALLING], level[RISING]
+
+
+def _opposite(edge: Edge) -> Edge:
+    return Edge(FALLING if edge.direction == RISING else RISING, edge.t_start_s, edge.t_end_s)
+
+
+def _moving(t: np.ndarray, v: np.ndarray, edges: Sequence[Edge]) -> Tuple[EdgeMeasurement, ...]:
+    """Each edge measured against the signal's own levels; empty when it does not move with its edges."""
+    lo, hi = _edge_levels(t, v, edges)
+    if not hi > lo:
+        return ()
+    return tuple(measure_edge(t, v, e, v_low_v=lo, v_high_v=hi) for e in edges)
+
+
+def measure_pair(t_s, v_p_v, v_n_v, edges: Sequence[Edge]) -> PairMeasurement:
+    """Difference, common mode and skew of a pair's two waveforms at one receiver. ``edges``: P's
+    windows there (:func:`edge_windows`)."""
+    t, p = _arrays(t_s, v_p_v)
+    _, n = _arrays(t, v_n_v)
+    edges = tuple(edges)
+    if not edges:
+        raise ValueError("a pair needs at least one edge")
+    diff, cm = p - n, 0.5 * (p + n)
+    diff_edges = _moving(t, diff, edges)
+    high = low = None
+    if diff_edges and all(e.settled for e in diff_edges):
+        low, high = _edge_levels(t, diff, edges)
+
+    reasons = []
+    signed = []
+    members = {"p": _moving(t, p, edges), "n": _moving(t, n, tuple(_opposite(e) for e in edges))}
+    for name, measured in members.items():
+        if not measured:
+            reasons.append(f"{name} does not move with its edges")
+    for k, pn in enumerate(zip(members["p"], members["n"]), start=1):
+        for name, e in zip("pn", pn):
+            if not e.settled:
+                reasons.append(f"{name} is not settled on edge {k}: its 50 % level is not known")
+            if e.t_50_s is None:
+                reasons.append(f"{name} does not cross 50 % on edge {k}")
+            elif "50 %" in e.multiple_crossings:
+                reasons.append(f"{name} crosses 50 % more than once on edge {k}")
+        if pn[0].t_50_s is not None and pn[1].t_50_s is not None:
+            signed.append(pn[1].t_50_s - pn[0].t_50_s)
+    # the worst edge; none when an edge is missing, so a partial skew is never taken as the pair's
+    worst = max(signed, key=abs) if len(signed) == len(edges) else None
+    return PairMeasurement(v_diff=diff, v_cm=cm, diff_edges=diff_edges, v_diff_high_v=high,
+                           v_diff_low_v=low, cm_peak_to_peak_v=float(np.ptp(cm)),
+                           skew_s=None if worst is None else abs(worst), skew_n_minus_p_s=worst,
+                           skew_reliable=not reasons and worst is not None,
+                           skew_reason="; ".join(reasons))
