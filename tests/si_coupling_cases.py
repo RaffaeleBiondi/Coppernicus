@@ -214,7 +214,7 @@ def broken_plane_specs(count: int = 72, seed: int = 7) -> List[Spec]:
 
 def core_prepreg_specs(count: int = 60, seed: int = 7) -> List[Spec]:
     """Dense inner layers: striplines of 2 to 5 lines at a small pitch between a core and a prepreg of near
-    but different Er. The Kf error's constants were chosen without them."""
+    but different Er."""
     out = []
     for i in range(count):
         r = random.Random(f"{seed}/core/{i}")
@@ -233,8 +233,28 @@ def core_prepreg_specs(count: int = 60, seed: int = 7) -> List[Spec]:
 
 
 def fresh_specs(count: int = 48) -> List[Spec]:
-    """:func:`specs` of another seed, for the Kf error's constants: they were chosen without these."""
+    """:func:`specs` of another seed."""
     return [replace(s, name=f"fresh-{s.name}") for s in specs(count, 11)]
+
+
+def held_out_specs(count: int = 108) -> List[Spec]:
+    """Cuts to check the Kf error's constants, frozen before these were solved: never to be tuned on. Of a new
+    seed of :func:`specs`, in turn: a broadside cut of two Er with a guard track, one without, a stripline of
+    two Er, and a cut of any kind."""
+    def guard(s: Spec) -> bool:
+        return s.pour == "guard" and len(s.widths_mm) > 2          # a broadside row of one has no gap for it
+
+    pool = specs(40 * max(count, 108), 23)
+    mixed = [s for s in pool if s.er_below != s.er_above]
+    broad = [s for s in mixed if s.kind == "broadside"]
+    kinds = ([s for s in broad if guard(s)], [s for s in broad if not guard(s)],
+             [s for s in mixed if s.kind == "stripline"], pool)
+    out, used = [], set()
+    for i in range(count):
+        s = next(s for s in kinds[i % 4] if s.name not in used)
+        used.add(s.name)
+        out.append(replace(s, name=f"held-{s.name}"))
+    return out
 
 
 # ---- solves, truth and comparison ------------------------------------------------------------------------
