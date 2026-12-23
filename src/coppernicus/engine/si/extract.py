@@ -189,6 +189,7 @@ from coppernicus.engine.si.sections import (
     Section,
     SectionIssue,
     check_cancelled,
+    line_heights,
 )
 from coppernicus.engine.si.skin_situations import vacuum_cut
 from coppernicus.engine.si.solve_memory import cut_bytes, skin_bytes
@@ -392,6 +393,10 @@ SUPER_QUICK_VARIATION_LIMIT_PCT = 2.0
 #: The issue of a super quick section whose fixed window cuts copper of another net within d_rel (held at 0 V
 #: in the cut; the full and quick levels grow the window instead).
 SUPER_QUICK_WINDOW = "super_quick_window"
+#: The issue (one per path) of a super quick line whose fixed window is under 30 heights over the plane it
+#: faces, that plane being further than the next copper layer, or that faces no plane: copper beside it is not
+#: looked for as far as it may couple.
+FAR_PLANE_WINDOW = "far_plane_window"
 #: The accuracy target (owner decisions 2026-12-16, 0.6.x Task 3.2; ``ExtractorSettings.target_pct``, the
 #: project's ``si.options.target_pct``): the stated error bound (%) of each cell's Z0 and delay. First
 #: version: 5 % only (the 2 and 1 % targets need a finer profile and full-accuracy representatives: not
@@ -2435,7 +2440,8 @@ def _fixed_windows(cutter: PathCutter, sections: Sequence[Section], window_mm: O
     ``window_mm``), no growth and no probe (no walk beyond the base one: the section's own cuts). Copper of
     another net or a floating island that the window's edge cuts within d_rel of the line (without d_rel:
     anywhere) is held at 0 V in the cut, as at any window; here it is a :data:`SUPER_QUICK_WINDOW` issue
-    (``left``), the full and quick levels growing the window instead. As :func:`_grow_all`'s rows."""
+    (``left``), the full and quick levels growing the window instead. One :data:`FAR_PLANE_WINDOW` issue says
+    where the window is too narrow for the plane the line faces. As :func:`_grow_all`'s rows."""
     rows: List[Tuple[Section, float, Optional[_Window], Optional[Exception]]] = []
     for s in sections:
         runner.check()
@@ -2453,7 +2459,43 @@ def _fixed_windows(cutter: PathCutter, sections: Sequence[Section], window_mm: O
                                                   "growth, no coupling probe)"], left, clipped, {}, False,
                                     probed=False),
                      None))
+    issues += _far_plane_issue(cutter, rows)
     return rows
+
+
+def _far_plane_issue(cutter: PathCutter, rows: Sequence[tuple]) -> List[ExtractIssue]:
+    """The :data:`FAR_PLANE_WINDOW` issue of a path's ``rows`` (:func:`_fixed_windows`), if any: the length
+    where the plane is too far for the window, and where there is none. The rim of the planes' clearance hole
+    around a via of the line is left out: a stretch that touches the via's region and is no longer than it."""
+    far = none = height = 0.0
+    vias = [v for v in cutter.default.regions if "via" in v.kinds]
+
+    def rim(h) -> bool:
+        return any(min(abs(h.start_mm - v.end_mm), abs(h.end_mm - v.start_mm)) <= GRID_MM
+                   and h.end_mm - h.start_mm <= v.end_mm - v.start_mm for v in vias)
+    heights = [h for h in line_heights(cutter, (cutter.net,)) if not rim(h)]
+    for s, w0, _, _ in rows:
+        covered = max(w0, cutter.layer_window_mm(s.layer_id)) * (1.0 + 1e-3)
+        for h in heights:
+            length = min(s.end_mm, h.end_mm) - max(s.start_mm, h.start_mm)
+            if length <= 0.0:
+                continue
+            if not h.found:
+                none += length
+            elif DEFAULT_WINDOW_H_FACTOR * h.height_mm > covered:
+                far, height = far + length, max(height, h.height_mm)
+    parts = []
+    if far:
+        parts.append(f"over {far:.3f} mm the plane the line faces is up to {height:.3g} mm away, further "
+                     "than the next copper layer, and the window is under "
+                     f"{DEFAULT_WINDOW_H_FACTOR:g} times that")
+    if none:
+        parts.append(f"over {none:.3f} mm the line faces no plane")
+    if not parts:
+        return []
+    text = "super quick level's fixed window: " + "; ".join(parts)
+    return [ExtractIssue(FAR_PLANE_WINDOW, text + "; copper beside the line may be missed there; use the "
+                         "quick or the full level")]
 
 
 def _near_signature(cut: Cut, d_rel_mm: float) -> tuple:

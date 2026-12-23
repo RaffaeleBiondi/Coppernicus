@@ -123,7 +123,7 @@ import bisect
 import hashlib
 import math
 from dataclasses import dataclass, field, replace
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import shapely
@@ -2533,3 +2533,55 @@ class PathCutter:
             if any(c.net in self.reference_nets.get(x, ()) for x in spanned):
                 out.add((c.net, c.layer))
         return tuple(sorted(out))
+
+
+#: 0 V copper is the plane a line faces when it covers the line's width and, on each side, this many times its
+#: distance from it: a track under the line is no plane.
+PLANE_BESIDE = 1.0
+_FACE_TOL_MM = 1e-6
+
+
+def facing_height_mm(line: CutCopper, copper: Sequence[CutCopper], *, beside: float = PLANE_BESIDE,
+                     members: Sequence[str] = ()) -> Optional[float]:
+    """The distance (mm) from ``line`` to the nearest plane it faces in a cut, below or above: the nearest of
+    ``copper`` (a cut's) that is neither net-less nor of a net of ``members`` and covers the line's width
+    and ``beside`` times its distance on each side. None: no such copper."""
+    best = None
+    for c in copper:
+        if c.role == ROLE_FLOATING or c.net in members:
+            continue
+        d = max(c.z0_mm - line.z1_mm, line.z0_mm - c.z1_mm)
+        if d > 0.0 and (best is None or d < best) and c.u0_mm <= line.u0_mm - beside * d + _FACE_TOL_MM and (
+                c.u1_mm >= line.u1_mm + beside * d - _FACE_TOL_MM):
+            best = d
+    return best
+
+
+class LineHeight(NamedTuple):
+    """The height of a line over the plane it faces, along [``start_mm``, ``end_mm``] of its path; ``found``
+    False: it faces no plane there, and ``height_mm`` is the largest distance known for it."""
+    start_mm: float
+    end_mm: float
+    height_mm: float
+    found: bool
+
+
+def line_heights(cutter: PathCutter, members: Sequence[str] = ()) -> List[LineHeight]:
+    """The height of a path's line over the plane it faces, stretch by stretch (its line sections at the
+    default window; pads, vias and branches are left out): the largest of a section's cuts
+    (:func:`facing_height_mm`). Where one of them faces none, the largest of what is known: the dielectric
+    gaps to the next copper layers and the heights found elsewhere on the path. ``members``: the nets that
+    are no plane, whatever their copper."""
+    secs = cutter.default.sections
+    found = [[facing_height_mm(c.signal, c.copper, members=members) for c in {id(c): c for c in (
+        s.cut_start, s.cut, s.cut_end)}.values()] for s in secs]
+    known = max((h for hs in found for h in hs if h is not None), default=0.0)
+    out: List[LineHeight] = []
+    for s, hs in zip(secs, found):
+        ok = None not in hs
+        h = round(max(hs) if ok else max(known, *cutter.layer_gaps_mm(s.layer_id)), 6)
+        if out and out[-1][2:] == (h, ok) and s.start_mm - out[-1].end_mm <= _FACE_TOL_MM:
+            out[-1] = out[-1]._replace(end_mm=s.end_mm)
+        else:
+            out.append(LineHeight(s.start_mm, s.end_mm, h, ok))
+    return out

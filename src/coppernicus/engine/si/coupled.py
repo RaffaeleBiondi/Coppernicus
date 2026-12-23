@@ -84,6 +84,7 @@ from coppernicus.engine.si.sections import (
     Cancel,
     Cut,
     CutCopper,
+    LineHeight,
     PathCutter,
     Section,
     SectionsError,
@@ -91,6 +92,8 @@ from coppernicus.engine.si.sections import (
     _edge_line,
     _frame,
     check_cancelled,
+    facing_height_mm,
+    line_heights,
 )
 from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR
 from coppernicus.engine.si.topology import ARC, Edge
@@ -102,9 +105,6 @@ MAX_ANGLE_DEG = 45.0
 #: The share of the coupling window (default 30 heights over the plane, each side) a member must lie in to be
 #: coupled: 15 heights, where Kb is about 1e-3 at most; the rest keeps the 0 V walls of the solve away.
 REACH_SHARE = 0.5
-#: 0 V copper is the plane a line faces when it covers the line's width and, on each side, this many times its
-#: distance from it: a track under the line is no plane.
-PLANE_BESIDE = 1.0
 #: Copper further than this many heights from every member does not split a section. The height is the
 #: distance to the plane a member faces (:func:`_near_mm`), here one that reaches :data:`NEAR_BESIDE` times
 #: its distance beyond the member: over a narrower one, far copper moves L by up to 1.6 % (measured). A member
@@ -275,55 +275,6 @@ class PairZ(NamedTuple):
     zdiff_error: float
     zcm_error: float
     symmetric: bool
-
-
-# ---- the plane a line faces ----------------------------------------------------------------------------
-
-
-def facing_height_mm(line: CutCopper, copper: Sequence[CutCopper], *, beside: float = PLANE_BESIDE,
-                     members: Sequence[str] = ()) -> Optional[float]:
-    """The distance (mm) from ``line`` to the nearest plane it faces in a cut, below or above: the nearest of
-    ``copper`` (a cut's) that is neither net-less nor of a net of ``members`` and covers the line's width
-    and ``beside`` times its distance on each side. None: no such copper."""
-    best = None
-    for c in copper:
-        if c.role == ROLE_FLOATING or c.net in members:
-            continue
-        d = max(c.z0_mm - line.z1_mm, line.z0_mm - c.z1_mm)
-        if d > 0.0 and (best is None or d < best) and c.u0_mm <= line.u0_mm - beside * d + _TOL_MM and (
-                c.u1_mm >= line.u1_mm + beside * d - _TOL_MM):
-            best = d
-    return best
-
-
-class LineHeight(NamedTuple):
-    """The height of a line over the plane it faces, along [``start_mm``, ``end_mm``] of its path; ``found``
-    False: it faces no plane there, and ``height_mm`` is the largest distance known for it."""
-    start_mm: float
-    end_mm: float
-    height_mm: float
-    found: bool
-
-
-def line_heights(cutter: PathCutter, members: Sequence[str] = ()) -> List[LineHeight]:
-    """The height of a path's line over the plane it faces, stretch by stretch (its line sections at the
-    default window; pads, vias and branches are left out): the largest of a section's cuts
-    (:func:`facing_height_mm`). Where one of them faces none, the largest of what is known: the dielectric
-    gaps to the next copper layers and the heights found elsewhere on the path. ``members``: the nets that
-    are no plane, whatever their copper."""
-    secs = cutter.default.sections
-    found = [[facing_height_mm(c.signal, c.copper, members=members) for c in {id(c): c for c in (
-        s.cut_start, s.cut, s.cut_end)}.values()] for s in secs]
-    known = max((h for hs in found for h in hs if h is not None), default=0.0)
-    out: List[LineHeight] = []
-    for s, hs in zip(secs, found):
-        ok = None not in hs
-        h = round(max(hs) if ok else max(known, *cutter.layer_gaps_mm(s.layer_id)), 6)
-        if out and out[-1][2:] == (h, ok) and s.start_mm - out[-1].end_mm <= _TOL_MM:
-            out[-1] = out[-1]._replace(end_mm=s.end_mm)
-        else:
-            out.append(LineHeight(s.start_mm, s.end_mm, h, ok))
-    return out
 
 
 # ---- the members' lines ---------------------------------------------------------------------------------

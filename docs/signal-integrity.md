@@ -716,7 +716,9 @@ What the super quick level does (owner ruling 2026-12-07; `engine/si/extract.py`
 - **One fixed window per layer**, the default (the window d_rel is measured in) or `window_mm`: no
   growth, no coupling probe (`beyond_probed` false), no far hold. Copper of another net cut by the
   window's edge within d_rel is held at 0 V in the cut, as at any window, and is a `super_quick_window`
-  issue that blocks the section.
+  issue that blocks the section. The window is counted from the next copper layer: where the plane the
+  line faces is further away, or there is none, one `far_plane_window` issue gives the length over which
+  copper beside the line may be missed. It blocks nothing; use `--quick` or the full level there.
 - **d_rel at 1 %** (`SUPER_QUICK_D_REL_THRESHOLD_PCT`) instead of 0.02 %, from the same full-accuracy
   relevance solves (read from the cache when another level ran them), so many more pieces are
   joined.
