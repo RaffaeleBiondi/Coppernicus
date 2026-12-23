@@ -119,6 +119,7 @@ from coppernicus.engine.si.sections import (
 )
 from coppernicus.engine.si.stackup import SiStackup
 from coppernicus.engine.si.topology import CONTACT, PAD, POINT, TRACK_KINDS, VIA, Edge, NetGraph
+from coppernicus.engine.si.via_holes import REACH_MM, TOUCH_MM, via_holes
 from coppernicus.engine.si.xsection import GRID_MM, DielectricBand
 
 MM = 1e-3
@@ -755,12 +756,15 @@ class ChannelDiscontinuities:
 
 def channel_discontinuities(board: Union[Board, BoardSnapshot], graph: NetGraph, channel: ChannelSections,
                             stackup: SiStackup, *, f_max_hz: Optional[float] = None,
-                            search_radius_mm: float = STITCH_SEARCH_RADIUS_MM) -> ChannelDiscontinuities:
+                            search_radius_mm: float = STITCH_SEARCH_RADIUS_MM, joined_holes: bool = False
+                            ) -> ChannelDiscontinuities:
     """The discontinuities of ``channel`` (Task 1.4's sections and regions of a path of ``graph``, the
     graph of one net of ``board``), with Task 1.6a's models (module docstring "Along a channel").
     ``stackup``: the SI stackup the sections were cut with. ``f_max_hz`` (optional): the highest
     frequency the models must hold at (their electrical-length and TE11 limits). ``search_radius_mm``:
-    how far a stitching via or capacitor is looked for round a reference change. Raises
+    how far a stitching via or capacitor is looked for round a reference change. ``joined_holes``: the
+    clearance hole of one of the path's own barrels counts as such also where it has grown together with its
+    neighbours' (``engine.si.via_holes``), so that a layer change there names its return. Raises
     :class:`InvalidInputError` on a channel not of this graph or board, or a bad f_max or radius."""
     snap = board.snapshot if isinstance(board, Board) else board
     f_max = _f_max(f_max_hz)
@@ -772,7 +776,7 @@ def channel_discontinuities(board: Union[Board, BoardSnapshot], graph: NetGraph,
         e = st.edge
         if not (0 <= e.id < len(graph.edges)) or graph.edges[e.id] != e:
             raise InvalidInputError(f"the channel's path is not a path of this graph (edge {e.id})")
-    return _Finder(snap, graph, channel, stackup, f_max, radius).run()
+    return _Finder(snap, graph, channel, stackup, f_max, radius, joined_holes).run()
 
 
 # ---------------------------------------------------------------------- helpers
@@ -826,7 +830,8 @@ class _Finder:
     """The walk of one channel (see :func:`channel_discontinuities`)."""
 
     def __init__(self, snap: BoardSnapshot, graph: NetGraph, cs: ChannelSections, stackup: SiStackup,
-                 f_max: Optional[float], radius: float):
+                 f_max: Optional[float], radius: float, joined: bool = False):
+        self.joined = joined
         self.snap, self.graph, self.cs, self.f_max, self.radius = snap, graph, cs, f_max, radius
         self.copper = sorted(snap.stackup.copper, key=lambda c: c.index)
         self.k = {c.name: i for i, c in enumerate(self.copper)}
@@ -885,7 +890,8 @@ class _Finder:
             g = self.cu(plane)
             lid = self.cu_layer[plane[1]].id
             fills = [Polygon(ring) for part in shapely.get_parts(g) for ring in part.interiors
-                     if self._own_antipad(Polygon(ring), lid)]
+                     if self._own_antipad(Polygon(ring), lid)
+                     or (self.joined and self._own_joined(Polygon(ring), lid, plane[0]))]
             f = shapely.union_all([g] + fills) if fills else g
             parts = [p for p in shapely.get_parts(f) if not p.is_empty]
             for p in parts:
@@ -903,6 +909,12 @@ class _Finder:
                 return False
         long, short, _, _ = _mrr(hole)
         return short > 0 and long / short <= ANTIPAD_MAX_ASPECT
+
+    def _own_joined(self, hole: Polygon, layer_id: int, net: str) -> bool:
+        return any(layer_id in ids and hole.contains(Point(xy)) and any(
+            h.polygon.buffer(2 * TOUCH_MM).covers(hole)
+            for h in via_holes(self.snap).at(layer_id, [net], Point(xy), REACH_MM))
+            for xy, ids in self.barrels)
 
     def path_xy(self, p: float) -> Tuple[float, float]:
         """The centre-line point at ``p`` mm along the path's track."""

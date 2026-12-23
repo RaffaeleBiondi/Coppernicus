@@ -516,15 +516,16 @@ def test_the_grown_hole_of_a_few_vias_is_no_slot(tmp_path, xs, slot, ok):
     assert ([], ["channel VIC"])[not ok] == [d.split(",")[0] for d in returns(g)]
 
 
+@pytest.mark.parametrize("pitch", [0.7, 1.3])                      # the two holes grown together, and apart
 @pytest.mark.parametrize("stitched", [False, True])
-def test_a_layer_change_needs_a_via_for_the_return(tmp_path, stitched):
+def test_a_layer_change_needs_a_via_for_the_return(tmp_path, stitched, pitch):
     lines = {n: [(SY.F, ((0.0, y), (15.0, y))), (SY.B, ((15.0, y), (30.0, y)))]
-             for n, y in (("VIC", 0.0), ("AGG", 1.3))}
+             for n, y in (("VIC", 0.0), ("AGG", pitch))}
     near = (("GND", 15.0, -1.5),) if stitched else ()
     g = solve(project(tmp_path, lines, ("VIC", "AGG"),
-                      **ground((-5.0, 65.0), holes=[(15.0, 0.0), (15.0, 1.3)], vias=near)))
+                      **ground((-5.0, 65.0), holes=[(15.0, 0.0), (15.0, pitch)], vias=near)))
     assert len(returns(g)) == len(g["doubts"]) == (0 if stitched else 2)
-    assert all("reference change" in d for d in returns(g))
+    assert all("reference change" in d and "GND on In1.Cu to GND on In2.Cu" in d for d in returns(g))
 
 
 # ---------------------------------------------------------------------- what was not tried, or not found
