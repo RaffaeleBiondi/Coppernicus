@@ -1979,9 +1979,10 @@ def _si_pair_html(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) -> 
                     + f"<td>{_si_badge(v.get('verdict'))}</td>"
                     + _si_cells([(v.get("source") or {}).get("text", ""), v.get("reason") or ""]) + "</tr>")
     if rows:
-        out.append(_si_table("Verdicts", ["Item", "Section or receiver", "Value", "Error (±)", "Limit", "Verdict",
-                                          "Source", "Reason"], rows,
-                             note="The unit is in each item's name."))
+        columns = ["Item", "Section or receiver", "Value", "Error (±)", "Limit", "Verdict", "Source",
+                   "Reason"]
+        out.append(_si_table("Verdicts", columns, rows,
+                             note="The unit is in each item's name; the skew is shown in ps."))
     out += [_si_pair_z(pair, "zdiff", "Zdiff"), _si_pair_z(pair, "zcm", "Zcm")]
     rows = []
     for s in pair.get("profile") or []:
