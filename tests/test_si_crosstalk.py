@@ -542,6 +542,7 @@ def test_legs_and_routes(cache):
     assert joined.items[0].fext_v == pytest.approx(sum(fext), rel=1e-9)
     assert abs(apart.items[0].fext_v) == pytest.approx(max(map(abs, fext)), rel=1e-9)
     assert max(s.end_mm for s in joined.items[0].sections) > 10.0
+    assert {s.path for s in joined.items[0].sections} == {0, 1}
     with pytest.raises(ValueError, match="routes"):
         K.rank_aggressors(legs, DRIVE, routes=[[0]], **kw)
 
