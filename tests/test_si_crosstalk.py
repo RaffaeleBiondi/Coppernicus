@@ -105,7 +105,7 @@ THREE_C0 = np.array([[60.0, -7.0, -0.8], [-7.0, 62.0, -7.0], [-0.8, -7.0, 60.0]]
 
 
 @pytest.mark.parametrize("length_m, rise_s", [(0.03, 0.6e-9), (0.15, 0.3e-9)])
-def test_the_estimate_is_near_the_coupled_solve_s_peak(si_row, length_m, rise_s):
+def test_the_estimate_is_near_the_coupled_solve_s_peak(record_property, length_m, rise_s):
     """A recorded deviation at matched ends and weak coupling (at most 25 %), not a bound."""
     unequal_c0 = np.array([[50.0, -3.0], [-3.0, 95.0]]) * 1e-12
     unequal_c = np.array([[150.0, -6.0], [-6.0, 300.0]]) * 1e-12
@@ -121,7 +121,8 @@ def test_the_estimate_is_near_the_coupled_solve_s_peak(si_row, length_m, rise_s)
         near, far = _solved_peaks(MU0_EPS0 * np.linalg.inv(c0), c, length_m, rise_s, j)
         peak = max(K.next_peak_v(s, d), abs(K.fext_peak_v(s, d)))
         off = abs(peak / max(abs(near), abs(far)) - 1.0)
-        si_row("0.7-aggressor-estimate", off, 0.25, case=f"{name} {1e3 * length_m:g} mm")
+        record_property(f"deviation, {name} {1e3 * length_m:g} mm", off)
+        print(f"{name} {1e3 * length_m:g} mm: {off:.3g}")
         assert off <= 0.25, (name, peak, near, far)
         assert math.copysign(1.0, far) == math.copysign(1.0, kf[j]), name
 
