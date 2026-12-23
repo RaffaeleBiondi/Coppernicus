@@ -1,21 +1,120 @@
 """Coupled lines of a group (0.7.0): where the paths of several nets run side by side, one cross-section
 per coupled stretch, and its N-conductor matrices with a stated error.
 
-Members keep their names in the group's order; a member is a channel. Copper that is not a member is at
-0 V in both solves (dielectric and vacuum) and ``L = mu0 eps0 inv(C0)`` of the members only, so
+Members keep their names in the group's order; a member is a channel, its legs its paths. Copper that is not a
+member is at 0 V in both solves (dielectric and vacuum) and ``L = mu0 eps0 inv(C0)`` of the members only, so
 ``L C = mu eps I`` holds in a homogeneous dielectric (a stripline shows no false far-end noise). It
 differs from the single line's convention of ``si extract`` (neighbours carry no current) at second
-order in the coupling."""
+order in the coupling. Net-less copper stays charge-neutral, as in ``si extract``.
+
+Geometry (:func:`coupled_geometry`)
+    The first member's paths are walked as :func:`~coppernicus.engine.si.sections.channel_sections` cuts them.
+    At a point of its line, another member is where the cut (the line across the track) meets the centre-line
+    of that member's own path: the meeting point gives its layer, its distance across and its path position,
+    exact for straight and arc pieces. It is coupled there when its line (not a pad's, via's or branch's
+    region, on either path) lies within half the coupling window and runs within :data:`MAX_ANGLE_DEG` of the
+    first member's direction; steeper copper is a crossing: listed, not coupled. 0 V copper that covers both
+    lines from between their layers shields them: listed, not coupled. The member's place in the cut is its
+    true width about that point (the chord of an oblique track is wider). Stretches where the first member is
+    absent are not looked at.
+    A stretch of a path belongs to one section only: where the first member passes the same stretch twice, the
+    closer pass keeps it and a warning says so.
+
+Sections
+    Neighbouring stretches with the same members, layers and directions are one section while their cuts are
+    the same within :data:`NEAR_H` dielectric heights of the members. Copper that changes beyond that is not
+    followed: filling or emptying it moves L and C by at most :data:`FAR_CHANGE_PCT` (measured), which is
+    added to the errors. A bend is inside its section: the outer member's extra length there (and the bit of
+    the inner turn where the cut misses the other member) is in the spans, and the coupled length is the
+    shortest span. A changed stretch no longer than one dielectric height beside a longer one is lumped into
+    it: the field does not follow a change along the line faster than that (``lumped_mm`` says how much).
+    A stretch whose cut varies along it (a gap that opens, a plane's round edge) is its own section, with its
+    start, middle and end cuts. It is halved while the gap between two members changes too much from its
+    middle to its ends (:data:`GAP_STEP`); its matrices are the middle cut's, and the change to the end cuts,
+    term by term, is added to the errors. Nothing is averaged.
+
+The cut of a section
+    ``CoupledSection.cut`` is not a cut of the walk: its u runs from the middle of the members, its ``signal``
+    is the member whose net sorts first (not always the group's first member), its "neighbour" copper is the
+    other members, and all other copper is one 0 V net (:data:`ZERO_NET`). So the same stretch gives the same
+    cut, hence the same solve, whichever member is walked. ``nets`` says which net each member has there.
+
+Matrices (:func:`group_matrices`)
+    Solved at the settings' level (``extract.COUPLED_LEVELS``) and kept in the cache with what every mesh
+    level gave, so that the rule for their errors (:func:`_term_errors`) can change without a new solve."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Mapping, NamedTuple, Optional, Sequence, Tuple
+import math
+from dataclasses import dataclass, field
+from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
+import shapely
+from scipy.constants import epsilon_0, mu_0
 
-from coppernicus.engine.si.extract import ExtractionCache, ExtractorSettings
-from coppernicus.engine.si.sections import Cancel, Cut, PathCutter
+from coppernicus.engine.si.extract import (
+    LINE,
+    NEAR_QUANTUM_MM,
+    ExtractionCache,
+    ExtractorSettings,
+    JobProgress,
+    coupled_entries,
+)
+from coppernicus.engine.si.sections import (
+    EVENT_TOL_MM,
+    MIN_CHORD_MM,
+    ROLE_FLOATING,
+    ROLE_NEIGHBOUR,
+    ROLE_REFERENCE,
+    ROLE_SIGNAL,
+    Cancel,
+    Cut,
+    CutCopper,
+    PathCutter,
+    Section,
+    SectionsError,
+    _Arc,
+    _edge_line,
+    _frame,
+    check_cancelled,
+)
+from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR
+from coppernicus.engine.si.topology import ARC, Edge
+
+#: A member runs beside the first one up to this angle between their directions (45 degrees, a usual bend,
+#: included); steeper, it crosses it.
+MAX_ANGLE_DEG = 45.0
+#: The share of the coupling window (default 30 dielectric heights each side) a member must lie in to be
+#: coupled: 15 heights, where Kb is about 1e-3 at most; the rest keeps the 0 V walls of the solve away.
+REACH_SHARE = 0.5
+#: Copper further than this many dielectric heights from every member does not split a section.
+NEAR_H = 8.0
+#: What copper beyond NEAR_H can move a term of L or C, in % of the two members' own terms: measured on a
+#: microstrip and a stripline pair (gap = width, h 0.2 mm), every layer filled with 0 V copper beyond it
+#: against the planes ending there: at most 0.083 % on the self terms and 0.068 % on the mutual ones; rounded
+#: up.
+FAR_CHANGE_PCT = 0.1
+#: A varying stretch is halved while the closeness 1 / (1 + gap / h)^2 of two members changes by more than
+#: this from its middle to an end, down to MIN_PIECE_MM. The closeness only chooses where to cut: the change
+#: that is left is measured by the solves at the ends.
+GAP_STEP = 0.025
+MIN_PIECE_MM = 0.05
+#: 0 V copper between two members' layers shields them when it covers both and, beside each, this many times
+#: its own distance from it.
+SHIELD_MARGIN = 5.0
+#: Members whose L and C differ by less than this (relative) are a symmetric pair: the error of the averaged
+#: modes is of second order in it.
+SYMMETRY_TOL = 1e-3
+#: The net of all 0 V copper in a section's cut.
+ZERO_NET = "0 V"
+#: The cut is taken this much wider than its window, which is centred on the members.
+_CUT_ROOM = 1.25
+_TOL_MM = 1e-6
+#: No stretch shorter than this is cut off at an event (0.1 um); two sections' spans of one path that overlap
+#: by about as little are trimmed.
+_SLIVER_MM = 1e-4
+_COS_LIMIT = math.cos(math.radians(MAX_ANGLE_DEG)) - 1e-6
 
 
 class MemberSpan(NamedTuple):
@@ -30,21 +129,54 @@ class MemberSpan(NamedTuple):
 
 @dataclass(frozen=True, eq=False)
 class CoupledSection:
-    """A stretch where the same members run side by side: one span per member, the cut, and the coupled
-    length (the shortest span; a longer member keeps its remainder as a single line)."""
+    """A stretch where the same members run side by side: one span per member, the cut (module docstring "The
+    cut of a section"), and the coupled length (the shortest span; a longer member keeps its remainder as a
+    single line). ``cut_start`` / ``cut_end``: the cuts at the first member's start and end of a stretch that
+    varies along it (None: it does not). Per span, ``nets``: the member's net, ``layers``: its copper layer.
+    ``far_changes``: copper beyond :data:`NEAR_H` changes along it. ``lumped_mm``: changed stretches lumped
+    into it. ``no_reference``: the first member has no confirmed reference in the cut."""
     index: int
     spans: Tuple[MemberSpan, ...]
     cut: Cut
     length_mm: float
+    cut_start: Optional[Cut] = None
+    cut_end: Optional[Cut] = None
+    nets: Tuple[str, ...] = ()
+    layers: Tuple[str, ...] = ()
+    far_changes: bool = False
+    lumped_mm: float = 0.0
+    no_reference: bool = False
+
+    @property
+    def net_of(self) -> Dict[str, str]:
+        """Member -> its net in this section."""
+        return {s.member: n for s, n in zip(self.spans, self.nets)}
+
+    def gap_mm(self, a: str, b: str) -> float:
+        """The distance between the copper of members ``a`` and ``b`` in the (middle) cut: across and up."""
+        lines = {c.net: c for c in (self.cut.signal, *self.cut.copper)
+                 if c.role in (ROLE_SIGNAL, ROLE_NEIGHBOUR)}
+        p, q = lines[self.net_of[a]], lines[self.net_of[b]]
+        return math.hypot(max(p.u0_mm - q.u1_mm, q.u0_mm - p.u1_mm, 0.0),
+                          max(p.z0_mm - q.z1_mm, q.z0_mm - p.z1_mm, 0.0))
 
 
 @dataclass(frozen=True, eq=False)
 class CoupledGeometry:
+    """The coupled sections of a group, in the first member's path order. ``track_lengths_mm``: per member,
+    the track length of each of its paths."""
     members: Tuple[str, ...]
     sections: Tuple[CoupledSection, ...]
     issues: Tuple[str, ...] = ()
     assumptions: Tuple[str, ...] = ()
     warnings: Tuple[str, ...] = ()
+    track_lengths_mm: Tuple[Tuple[float, ...], ...] = ()
+
+    def remainder_mm(self, member: str, path: int) -> float:
+        """The track of ``member``'s path ``path`` that is in no coupled length (its single line, regions
+        included): the track length minus the coupled lengths of the sections it is in."""
+        return self.track_lengths_mm[self.members.index(member)][path] - math.fsum(
+            s.length_mm for s in self.sections for x in s.spans if (x.member, x.path) == (member, path))
 
 
 @dataclass(frozen=True, eq=False)
@@ -62,13 +194,14 @@ class GroupMatrices:
 
 
 class Coupling(NamedTuple):
-    """Weak-coupling coefficients of ``other`` onto the victim: Kb = (Lm/L + Cm/C)/4 (no unit) and
-    Kf = (Cm/C - Lm/L)/(2 v) (s/m, signed), the victim line's speed, and their absolute errors."""
+    """Weak-coupling coefficients of ``other`` onto the victim (:func:`coupling` has the formulas): Kb (no
+    unit), Kf (s/m, signed), their absolute errors, and the speeds of the victim's line and of the other's."""
     kb: float
     kf_s_per_m: float
     kb_error: float
     kf_error_s_per_m: float
     speed_m_per_s: float
+    other_speed_m_per_s: float = math.nan
 
 
 class PairZ(NamedTuple):
@@ -83,19 +216,888 @@ class PairZ(NamedTuple):
     symmetric: bool
 
 
+# ---- the members' lines ---------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, eq=False)
+class _Strip:
+    """A stretch of one track piece of a member that is line (no region): ``t0``..``t1`` along the piece,
+    which starts at path position ``offset``."""
+    member: str
+    path: int
+    edge: Edge
+    frame: object
+    offset: float
+    t0: float
+    t1: float
+    z0: float
+    z1: float
+    layer: str
+
+    @property
+    def width(self) -> float:
+        return self.edge.width_mm
+
+    def xy(self, t: float):
+        return self.frame.line(t)[0]
+
+
+class _Place(NamedTuple):
+    """Where a cut meets a strip's centre-line: along the piece, across the cut, and the cosine between the
+    two directions (negative: opposite)."""
+    t: float
+    u: float
+    cos: float
+
+
+def _place(first, strip: _Strip, s: float, near_u: Optional[float] = None) -> Optional[_Place]:
+    """The place of ``strip`` (its piece continued past its ends) in the cut at ``s`` of the first member's
+    piece ``first``. An arc can meet the cut twice: the meeting nearest ``near_u``, or (None) one on the
+    strip, the nearest to the first member."""
+    p, n = first.line(s)
+    px, py, nx, ny = float(p[0]), float(p[1]), float(n[0]), float(n[1])
+    dx, dy = ny, -nx                                       # n is the left normal of the direction d
+    f = strip.frame
+    if not isinstance(f, _Arc):
+        ax, ay, ex, ey = float(f.A[0]), float(f.A[1]), float(f.d[0]), float(f.d[1])
+        cos = ex * dx + ey * dy
+        if abs(cos) < 1e-9:
+            return None
+        t = ((px - ax) * dx + (py - ay) * dy) / cos
+        return _Place(t, (ax + t * ex - px) * nx + (ay + t * ey - py) * ny, cos)
+    wx, wy = px - float(f.C[0]), py - float(f.C[1])
+    b = nx * wx + ny * wy
+    disc = b * b - (wx * wx + wy * wy - f.R * f.R)
+    if disc < 0.0:
+        return None
+    found = []
+    for u in (-b - math.sqrt(disc), -b + math.sqrt(disc)):
+        phi = math.atan2(wy + u * ny, wx + u * nx)
+        turn = 2.0 * math.pi * f.R
+        t = f.R * ((f.sigma * (phi - f.a0)) % (2.0 * math.pi))
+        if t > f.L + 0.5 * (turn - f.L):                   # nearer the arc's start than its end
+            t -= turn
+        found.append(_Place(t, u, f.sigma * (-math.sin(phi) * dx + math.cos(phi) * dy)))
+    if near_u is not None:
+        return min(found, key=lambda x: abs(x.u - near_u))
+    return min(found, key=lambda x: (not strip.t0 - _TOL_MM <= x.t <= strip.t1 + _TOL_MM, abs(x.u)))
+
+
+def _beside(place: Optional[_Place], strip: _Strip, reach: float) -> bool:
+    return (place is not None and strip.t0 - _TOL_MM <= place.t <= strip.t1 + _TOL_MM
+            and abs(place.cos) >= _COS_LIMIT and abs(place.u) + 0.5 * strip.width <= reach + 1e-9)
+
+
+def _strips(member: str, k: int, cutter: PathCutter) -> List[_Strip]:
+    """The line stretches of a member's path, piece by piece (its sections, the events inside them
+    ignored)."""
+    pieces = {e.id: (e, forward, off) for e, forward, off in cutter.track_pieces}
+    found: Dict[int, List[List[float]]] = {}
+    for s in cutter.default.sections:
+        for p in s.pieces:
+            mine = found.setdefault(p.edge, [])
+            at = pieces[p.edge][2]
+            if mine and p.start_mm - mine[-1][1] <= _TOL_MM and not _region_in(
+                    cutter, at + mine[-1][1], at + p.start_mm):
+                mine[-1][1] = p.end_mm
+            else:
+                mine.append([p.start_mm, p.end_mm])
+    out = []
+    for eid, stretches in found.items():
+        e, forward, off = pieces[eid]
+        layer = cutter.layer(e.layer_id)
+        frame, _ = _frame(e, forward, 1.0)
+        out += [_Strip(member, k, e, frame, off, a, b, layer.z_bottom_mm, layer.z_top_mm, layer.name)
+                for a, b in stretches if b - a > _TOL_MM]
+    return out
+
+
+def _region_in(cutter: PathCutter, a: float, b: float) -> bool:
+    """Whether a pad, via or branch region of the path lies in the gap [a, b] between two stretches of line
+    (a region of length 0 at their joint included)."""
+    return any(r.start_mm >= a - _TOL_MM and r.end_mm <= b + _TOL_MM for r in cutter.default.regions)
+
+
+# ---- stretches of the first member ----------------------------------------------------------------------
+
+
+class _Match(NamedTuple):
+    """A member beside the first one over a stretch: its strip, and its place at the start, middle and end."""
+    strip: _Strip
+    start: _Place
+    mid: _Place
+    end: _Place
+
+    @property
+    def span(self) -> Tuple[float, float]:
+        """Its path positions at the first member's start and end of the stretch (falling: reversed)."""
+        return self.strip.offset + self.start.t, self.strip.offset + self.end.t
+
+
+@dataclass
+class _Bit:
+    """A stretch [a, b] of piece ``piece`` of the first member's path ``path`` with no event inside."""
+    path: int
+    piece: int
+    a: float
+    b: float
+    section: Section
+    matches: Dict[str, _Match]
+    cuts: Tuple[Cut, ...] = ()              # its group cuts: one, or start, middle, end
+    sig: Optional[tuple] = None             # what is near its members; None: it varies along it
+    no_reference: bool = False
+
+
+@dataclass
+class _Walk:
+    """One path of the first member being walked: its cutter, pieces, frames, z and the strips near each."""
+    k: int
+    cutter: PathCutter
+    window_mm: Optional[float]
+    pieces: tuple = ()
+    frames: list = field(default_factory=list)
+    near: List[List[_Strip]] = field(default_factory=list)
+    parts: List[List[Tuple[float, float, Section]]] = field(default_factory=list)
+
+    def h(self, i: int) -> float:
+        """The dielectric height beside piece ``i``."""
+        return self.cutter.layer_window_mm(self.pieces[i][0].layer_id) / DEFAULT_WINDOW_H_FACTOR
+
+    def reach(self, i: int) -> float:
+        w = self.window_mm
+        return REACH_SHARE * (self.cutter.layer_window_mm(self.pieces[i][0].layer_id) if w is None else w)
+
+
+def _box(strip_or_frame, a: float, b: float) -> Tuple[float, float, float, float]:
+    f = strip_or_frame
+    if isinstance(f, _Arc):
+        return (f.C[0] - f.R, f.C[1] - f.R, f.C[0] + f.R, f.C[1] + f.R)
+    p, q = f.line(a)[0], f.line(b)[0]
+    return (min(p[0], q[0]), min(p[1], q[1]), max(p[0], q[0]), max(p[1], q[1]))
+
+
+def _start_walk(k: int, cutter: PathCutter, strips: Sequence[_Strip], window_mm: Optional[float]) -> _Walk:
+    w = _Walk(k, cutter, window_mm, cutter.track_pieces)
+    at = {e.id: i for i, (e, _, _) in enumerate(w.pieces)}
+    w.parts = [[] for _ in w.pieces]
+    if w.pieces:
+        for s in cutter.sections(window_mm).sections:
+            for p in s.pieces:
+                w.parts[at[p.edge]].append((p.start_mm, p.end_mm, s))
+    boxes = [(s, _box(s.frame, s.t0, s.t1)) for s in strips]
+    for i, (e, forward, _) in enumerate(w.pieces):
+        r = w.reach(i)
+        frame, _ = _frame(e, forward, r)
+        w.frames.append(frame)
+        x0, y0, x1, y1 = _box(frame, 0.0, e.length_mm)
+        w.near.append([s for s, q in boxes
+                       if q[0] <= x1 + r and q[2] >= x0 - r and q[1] <= y1 + r and q[3] >= y0 - r])
+    return w
+
+
+def _events(w: _Walk, i: int) -> List[float]:
+    """Where along piece ``i`` a member starts or stops being beside it: its strips' ends, and where its angle
+    or distance passes the limit."""
+    frame, L, reach = w.frames[i], w.pieces[i][0].length_mm, w.reach(i)
+    out: List[float] = []
+    for st in w.near[i]:
+        ss, us = frame.params(np.array([st.xy(st.t0), st.xy(st.t1)]))
+        out += [float(s) for s, u in zip(ss, us) if abs(u) <= reach + _TOL_MM]
+        if not isinstance(frame, _Arc) and st.edge.kind != ARC:
+            p0, p1 = _place(frame, st, 0.0), _place(frame, st, L)
+            if p0 is not None and p1 is not None and abs(p1.u - p0.u) > _TOL_MM:
+                x = reach - 0.5 * st.width
+                out += [L * (lim - p0.u) / (p1.u - p0.u) for lim in (-x, x)]
+            continue
+        n = min(max(16, int(math.ceil(4.0 * L / reach))), 400)
+        grid = [L * j / n for j in range(n + 1)]
+        flags = [_beside(_place(frame, st, s), st, reach) for s in grid]
+        for (a, fa), (b, fb) in zip(zip(grid, flags), zip(grid[1:], flags[1:])):
+            if fa == fb:
+                continue
+            while b - a > 0.1 * _TOL_MM:
+                m = 0.5 * (a + b)
+                a, b = (m, b) if _beside(_place(frame, st, m), st, reach) == fa else (a, m)
+            out.append(0.5 * (a + b))
+    return [s for s in out if 0.0 < s < L]
+
+
+def _closeness(gap: float, h: float) -> float:
+    return 1.0 / (1.0 + gap / h) ** 2
+
+
+def _gap(au: float, aw: float, az: Tuple[float, float], bu: float, bw: float, bz: Tuple[float, float]
+         ) -> float:
+    return math.hypot(max(abs(au - bu) - 0.5 * (aw + bw), 0.0), max(az[0] - bz[1], bz[0] - az[1], 0.0))
+
+
+def _z(w: _Walk, i: int) -> Tuple[float, float]:
+    layer = w.cutter.layer(w.pieces[i][0].layer_id)
+    return layer.z_bottom_mm, layer.z_top_mm
+
+
+def _strength(w: _Walk, i: int, m: _Match) -> float:
+    st = m.strip
+    return _closeness(_gap(0.0, w.pieces[i][0].width_mm, _z(w, i), m.mid.u, st.width, (st.z0, st.z1)), w.h(i))
+
+
+def _bits(w: _Walk, i: int, extra: Sequence[float]) -> List[_Bit]:
+    """Piece ``i``'s line stretches cut at every event, each with the closest place of every member there."""
+    frame, reach, out = w.frames[i], w.reach(i), []
+    events = sorted({*_events(w, i), *extra})
+    for a, b, sec in w.parts[i]:
+        marks = [a]
+        for s in events:
+            if marks[-1] + _SLIVER_MM < s < b - _SLIVER_MM:
+                marks.append(s)
+        for lo, hi in zip(marks, marks[1:] + [b]):
+            mid, matches = 0.5 * (lo + hi), {}
+            for st in w.near[i]:
+                p = _place(frame, st, mid)
+                if not _beside(p, st, reach):
+                    continue
+                m = _match(frame, st, lo, mid, hi, p)
+                if m is not None and (st.member not in matches or _strength(w, i, m)
+                                      > _strength(w, i, matches[st.member])):
+                    matches[st.member] = m
+            out.append(_Bit(w.k, i, lo, hi, sec, matches))
+    return out
+
+
+def _match(frame, st: _Strip, lo: float, mid: float, hi: float, p: _Place) -> Optional[_Match]:
+    a, b = _place(frame, st, lo, p.u), _place(frame, st, hi, p.u)
+    return None if a is None or b is None else _Match(st, a, p, b)
+
+
+def _overlaps(walks: Sequence[_Walk], bits: Sequence[_Bit]):
+    """Pairs of (start, end, bit, match) of one member's path that hold the same stretch of it."""
+    by_path: Dict[Tuple[str, int], List[tuple]] = {}
+    for x in bits:
+        for m in x.matches.values():
+            lo, hi = sorted(m.span)
+            by_path.setdefault((m.strip.member, m.strip.path), []).append((lo, hi, x, m))
+    out = []
+    for claims in by_path.values():
+        claims.sort(key=lambda c: c[:2])
+        open_: List[tuple] = []
+        for c in claims:
+            open_ = [o for o in open_ if o[1] > c[0] + 2 * _SLIVER_MM]
+            out += [(o, c) for o in open_ if c[1] > c[0] + 2 * _SLIVER_MM]
+            open_.append(c)
+    return out
+
+
+def _elementary(walks: Sequence[_Walk], cancelled: Cancel) -> Tuple[List[_Bit], List[tuple]]:
+    """Every line stretch of the first member with its members, each stretch of a member's path in one of them
+    only: the closer keeps it. Also what the others lost: (member, the first member's path, its start and end
+    there)."""
+    extra: Dict[Tuple[int, int], List[float]] = {}
+    bits: List[_Bit] = []
+    for _ in range(4):
+        bits = []
+        for n, w in enumerate(walks):
+            for i in range(len(w.pieces)):
+                check_cancelled(cancelled, "coupled geometry")
+                bits += _bits(w, i, extra.get((n, i), ()))
+        added = False
+        for one, two in _overlaps(walks, bits):            # cut each where the other's claim ends inside it
+            for (_, _, x, m), (lo, hi, _, _) in ((one, two), (two, one)):
+                frame = walks[x.path].frames[x.piece]
+                for t in (lo, hi):
+                    s = float(frame.params(np.array([m.strip.xy(t - m.strip.offset)]))[0][0])
+                    if x.a + _SLIVER_MM < s < x.b - _SLIVER_MM:
+                        extra.setdefault((x.path, x.piece), []).append(s)
+                        added = True
+        if not added:
+            break
+    lost: List[tuple] = []
+
+    def strength(claim: tuple) -> float:
+        return _strength(walks[claim[2].path], claim[2].piece, claim[3])
+    for one, two in sorted(_overlaps(walks, bits), key=lambda p: -max(map(strength, p))):
+        if any(c[2].matches.get(c[3].strip.member) is not c[3] for c in (one, two)):
+            continue                                       # one of them is already gone
+        weak = min((two, one), key=strength)
+        x, name = weak[2], weak[3].strip.member
+        del x.matches[name]
+        off = walks[x.path].pieces[x.piece][2]
+        lost.append((name, x.path, off + x.a, off + x.b))
+    return bits, lost
+
+
+def _halved(w: _Walk, x: _Bit) -> List[_Bit]:
+    """``x`` cut in halves while the closeness of two members changes too much along it (GAP_STEP)."""
+    e, h = w.pieces[x.piece][0], w.h(x.piece)
+
+    def places(which: str) -> List[tuple]:
+        return [(0.0, e.width_mm, _z(w, x.piece))] + [
+            (getattr(m, which).u, m.strip.width, (m.strip.z0, m.strip.z1)) for m in x.matches.values()]
+    start, mid, end = places("start"), places("mid"), places("end")
+    n = len(mid)
+    change = max((abs(_closeness(_gap(*p[i], *p[j]), h) - _closeness(_gap(*mid[i], *mid[j]), h))
+                  for p in (start, end) for i in range(n) for j in range(i)), default=0.0)
+    if change <= GAP_STEP or x.b - x.a < 2 * MIN_PIECE_MM:
+        return [x]
+    frame, c, out = w.frames[x.piece], 0.5 * (x.a + x.b), []
+    for lo, hi in ((x.a, c), (c, x.b)):
+        m2 = 0.5 * (lo + hi)
+        got = {k: _match(frame, m.strip, lo, m2, hi, _place(frame, m.strip, m2, m.mid.u))
+               for k, m in x.matches.items()}
+        out += _halved(w, _Bit(x.path, x.piece, lo, hi, x.section, {k: m for k, m in got.items() if m}))
+    return out
+
+
+# ---- the group's cut ------------------------------------------------------------------------------------
+
+
+def _grid(x: float) -> float:
+    """``x`` on the mesher's 1 nm grid (first freed of rounding noise, so that a walk and its reverse
+    agree)."""
+    return round(round(x, 9), 6)
+
+
+def _group_cut(raw: Cut, members: Sequence[Tuple[str, str, float, float, float, float]],
+               window_mm: float) -> Cut:
+    """The section's cut (module docstring) from the walk's cut ``raw``; ``members``: (net, layer, u, width,
+    z0, z1), the first member first."""
+    nets = {m[0] for m in members}
+    lo, hi = min(m[2] - 0.5 * m[3] for m in members), max(m[2] + 0.5 * m[3] for m in members)
+    c = 0.5 * (lo + hi)
+    w0, w1 = max(c - window_mm, raw.window_mm[0]), min(c + window_mm, raw.window_mm[1])
+    lines = []
+    for net, lay, u, width, z0, z1 in sorted(members):
+        lines.append(CutCopper(ROLE_NEIGHBOUR if lines else ROLE_SIGNAL, net, lay, _grid(u - 0.5 * width - c),
+                               _grid(u + 0.5 * width - c), z0, z1))
+    copper = lines[1:]
+    for x in raw.copper:
+        if x.net in nets:                                  # a member's own other copper: not modelled
+            continue
+        u0, u1 = max(x.u0_mm, w0), min(x.u1_mm, w1)
+        if u1 - u0 < MIN_CHORD_MM:
+            continue
+        loose = x.role == ROLE_FLOATING
+        copper.append(CutCopper(ROLE_FLOATING if loose else ROLE_REFERENCE, x.net if loose else ZERO_NET,
+                                x.layer, _grid(u0 - c), _grid(u1 - c), x.z0_mm, x.z1_mm))
+    copper.sort(key=lambda x: (x.role, x.net, x.layer, x.z0_mm, x.u0_mm, x.u1_mm))
+    return Cut(lines[0], tuple(copper), raw.dielectrics, (_grid(w0 - c), _grid(w1 - c)), raw.masks)
+
+
+def _signature(cut: Cut, near_mm: float) -> tuple:
+    """What of ``cut`` lies within ``near_mm`` of its members, on a 0.1 um grid (a floating island whole)."""
+    lines = [cut.signal, *(c for c in cut.copper if c.role == ROLE_NEIGHBOUR)]
+    lo, hi = min(c.u0_mm for c in lines) - near_mm, max(c.u1_mm for c in lines) + near_mm
+
+    def q(x: float) -> int:
+        return round(x / NEAR_QUANTUM_MM)
+    out = [(c.role, c.net, c.layer, q(c.z0_mm), q(c.z1_mm), q(c.u0_mm), q(c.u1_mm)) for c in lines]
+    for c in cut.copper:
+        if c.role == ROLE_NEIGHBOUR or c.u1_mm <= lo or c.u0_mm >= hi:
+            continue
+        u0, u1 = (c.u0_mm, c.u1_mm) if c.role == ROLE_FLOATING else (max(c.u0_mm, lo), min(c.u1_mm, hi))
+        out.append((c.role, c.net, c.layer, q(c.z0_mm), q(c.z1_mm), q(u0), q(u1)))
+    return tuple(sorted(out))
+
+
+def _shielded(raw: Cut, w: _Walk, x: _Bit, m: _Match, nets: set) -> bool:
+    """Whether 0 V copper of a layer between the first member and ``m`` covers both (SHIELD_MARGIN)."""
+    z, st = _z(w, x.piece), m.strip
+    first = (-0.5 * w.pieces[x.piece][0].width_mm, 0.5 * w.pieces[x.piece][0].width_mm, z)
+    other = (m.mid.u - 0.5 * st.width, m.mid.u + 0.5 * st.width, (st.z0, st.z1))
+    low, high = sorted((first, other), key=lambda p: p[2])
+    for c in raw.copper:
+        if c.role == ROLE_FLOATING or not c.layer or c.net in nets:
+            continue
+        below, above = c.z0_mm - low[2][1], high[2][0] - c.z1_mm
+        if below <= 0.0 or above <= 0.0:
+            continue
+        if all(c.u0_mm <= p[0] - SHIELD_MARGIN * d and c.u1_mm >= p[1] + SHIELD_MARGIN * d
+               for p, d in ((low, below), (high, above))):
+            return True
+    return False
+
+
+class _Cutter:
+    """The group cuts of the stretches: the window, the raw cuts, and what each stretch gets from them."""
+
+    def __init__(self, members: Mapping[str, Sequence[PathCutter]], window_mm: Optional[float]):
+        self.members, self.window_mm = members, window_mm
+
+    def _window(self, w: _Walk, x: _Bit) -> float:
+        """The half-width of a stretch's cut: the widest default window of its members' layers (or the one
+        given)."""
+        if self.window_mm is not None:
+            return self.window_mm
+        ids = {w.pieces[x.piece][0].layer_id, *(m.strip.edge.layer_id for m in x.matches.values())}
+        return max(w.cutter.layer_window_mm(i) for i in ids)
+
+    def raw(self, w: _Walk, bits: Sequence[_Bit], ends: bool) -> List[List[Cut]]:
+        """The walk's cuts of each stretch: at its middle, and with ``ends`` at its start and end too when it
+        varies (start, middle, end)."""
+        ask, counts = [], []
+        for x in bits:
+            off, room = w.pieces[x.piece][2], _CUT_ROOM * self._window(w, x)
+            mid = (off + 0.5 * (x.a + x.b), room, None)
+            three = ends and not self.even(x)
+            ask += [(off + x.a, room, off + x.b), mid, (off + x.b, room, off + x.a)] if three else [mid]
+            counts.append(3 if three else 1)
+        got, out = iter(w.cutter.cuts(ask)), []
+        for n in counts:
+            out.append([next(got) for _ in range(n)])
+        return out
+
+    @staticmethod
+    def even(x: _Bit) -> bool:
+        """Whether nothing varies along ``x``: a uniform section of the walk, every member at one distance."""
+        return x.section.uniform and all(abs(p.u - m.mid.u) <= NEAR_QUANTUM_MM for m in x.matches.values()
+                                         for p in (m.start, m.end))
+
+    def fill(self, w: _Walk, bits: Sequence[_Bit]) -> None:
+        """Each stretch's group cuts, signature and reference."""
+        for x, raws in zip(bits, self.raw(w, bits, ends=True)):
+            e = w.pieces[x.piece][0]
+            layer = w.cutter.layer(e.layer_id)
+            window = self._window(w, x)
+            whiches = ("mid",) if len(raws) == 1 else ("start", "mid", "end")
+            cuts = []
+            for raw, which in zip(raws, whiches):
+                rows = [(w.cutter.net, layer.name, 0.0, e.width_mm, layer.z_bottom_mm, layer.z_top_mm)]
+                for name, m in x.matches.items():
+                    st = m.strip
+                    rows.append((self.members[name][st.path].net, st.layer, getattr(m, which).u, st.width,
+                                 st.z0, st.z1))
+                cuts.append(_group_cut(raw, rows, window))
+            near = NEAR_H * window / DEFAULT_WINDOW_H_FACTOR
+            sigs = {_signature(c, near) for c in cuts}
+            x.sig = sigs.pop() if len(sigs) == 1 else None
+            x.cuts = (cuts[len(cuts) // 2],) if x.sig is not None else tuple(cuts)
+            x.no_reference = not w.cutter.references(raws[len(raws) // 2])
+
+
+# ---- sections -------------------------------------------------------------------------------------------
+
+
+@dataclass
+class _Run:
+    """Stretches joined into one section: the first member's path positions, each member's own (at the start
+    and at the end), and the stretch whose cuts stand for it (the longest)."""
+    path: int
+    a: float
+    b: float
+    spans: Dict[str, List[float]]
+    main: _Bit
+    ident: tuple
+    h: float
+    turn: float                             # how much path a bend may take from a member here (mm)
+    keys: set
+    lumped: float = 0.0
+
+    @property
+    def sig(self) -> Optional[tuple]:
+        return self.main.sig
+
+    @property
+    def length(self) -> float:
+        return self.b - self.a
+
+
+def _run(w: _Walk, x: _Bit) -> _Run:
+    e, _, off = w.pieces[x.piece]
+    far = max(abs(m.mid.u) for m in x.matches.values())
+    ident = (x.path, e.layer_id, tuple((k, m.strip.path, m.strip.edge.layer_id, m.mid.cos < 0)
+                                       for k, m in x.matches.items()))
+    turn = 2.0 * far + e.width_mm + max(m.strip.width for m in x.matches.values())
+    return _Run(x.path, off + x.a, off + x.b, {k: list(m.span) for k, m in x.matches.items()}, x, ident,
+                w.h(x.piece), turn, {c.key for c in x.cuts})
+
+
+def _follows(walks, members, p: _Run, q: _Run, gap_mm: float) -> bool:
+    """Whether ``q`` continues ``p`` with the same members, at most ``gap_mm`` of path missing on each, no
+    region in between."""
+    if p.ident != q.ident or not -_TOL_MM <= q.a - p.b <= gap_mm + _TOL_MM:
+        return False
+    if _region_in(walks[p.path].cutter, p.b, q.a):
+        return False
+    for (name, k, _, back) in p.ident[2]:
+        x, y = p.spans[name][1], q.spans[name][0]
+        if not -_TOL_MM <= (x - y if back else y - x) <= gap_mm + _TOL_MM:
+            return False
+        if _region_in(members[name][k], min(x, y), max(x, y)):
+            return False
+    return True
+
+
+def _join(p: _Run, q: _Run) -> None:
+    """``q`` joined to the end of ``p``."""
+    if q.main.b - q.main.a > p.main.b - p.main.a:
+        p.main = q.main
+    p.b = q.b
+    for name, (_, y) in q.spans.items():
+        p.spans[name][1] = y
+    p.keys |= q.keys
+    p.lumped += q.lumped
+
+
+def _joined(walks, members, bits: Sequence[_Bit]) -> List[_Run]:
+    """The stretches as sections (module docstring "Sections")."""
+    runs: List[_Run] = []
+    for x in bits:
+        r = _run(walks[x.path], x)
+        if (runs and r.sig is not None and runs[-1].sig == r.sig
+                and _follows(walks, members, runs[-1], r, 0.0)):
+            _join(runs[-1], r)
+        else:
+            runs.append(r)
+    claims: Dict[Tuple[str, int], List[Tuple[float, float, int]]] = {}
+    for n, x in enumerate(runs):
+        for name, k, _, _ in x.ident[2]:
+            claims.setdefault((name, k), []).append((*sorted(x.spans[name]), n))
+
+    def free(p: _Run, q: _Run, first: int, last: int) -> bool:
+        """Whether no stretch but ``first``..``last`` holds a member's path between ``p`` and ``q``."""
+        for name, k, _, _ in p.ident[2]:
+            lo, hi = sorted((p.spans[name][1], q.spans[name][0]))
+            if any(min(hi, b) - max(lo, a) > 2 * _SLIVER_MM and not first <= n <= last
+                   for a, b, n in claims[(name, k)]):
+                return False
+        return True
+
+    def bend(x: _Run, r: _Run) -> bool:
+        """Whether ``x`` is ``r`` with a member missing (the inside of a turn), nothing else changed."""
+        return x.ident != r.ident and x.ident[:2] == r.ident[:2] and set(x.ident[2]) < set(r.ident[2])
+    # Across a bend, or a short change: the same section goes on after it.
+    out: List[_Run] = []
+    i = 0
+    while i < len(runs):
+        r, j, first = runs[i], i + 1, i
+        while r.sig is not None and j < len(runs) and runs[j].path == r.path and runs[j].a - r.b <= r.turn:
+            between = runs[i + 1:j]
+            changed = math.fsum(x.length for x in between if not bend(x, r))
+            if (runs[j].sig == r.sig and changed <= r.h and _follows(walks, members, r, runs[j], r.turn)
+                    and free(r, runs[j], first, j)):
+                r.lumped += math.fsum(x.length for x in between)
+                _join(r, runs[j])
+                i = j
+            j += 1
+        out.append(r)
+        i += 1
+    # A changed stretch of at most one dielectric height beside a longer one.
+    for r in sorted(out, key=lambda x: -x.length):
+        if r.length <= r.h or r not in out:
+            continue
+        for step in (1, -1):
+            taken = 0.0
+            while True:
+                k = out.index(r) + step
+                if not 0 <= k < len(out):
+                    break
+                q = out[k]
+                if taken + q.length > r.h or q.lumped or not _follows(walks, members, *((r, q) if step > 0
+                                                                                       else (q, r)), 0.0):
+                    break
+                taken += q.length
+                if step > 0:
+                    r.b = q.b
+                else:
+                    r.a = q.a
+                for name in r.spans:
+                    r.spans[name][step > 0] = q.spans[name][step > 0]
+                out.pop(k)
+            r.lumped += taken
+    return [r for r in out if min(r.length, *(abs(b - a) for a, b in r.spans.values())) > 2 * _SLIVER_MM]
+
+
+def _sections(first: str, walks: Sequence[_Walk], members, runs: Sequence[_Run]) -> List[CoupledSection]:
+    out = []
+    for r in runs:
+        x = r.main
+        w = walks[r.path]
+        spans = [MemberSpan(first, r.path, r.a, r.b, False)]
+        nets, layers = [w.cutter.net], [w.cutter.layer(w.pieces[x.piece][0].layer_id).name]
+        for name, k, _, back in sorted(r.ident[2], key=lambda i: list(members).index(i[0])):
+            lo, hi = sorted(r.spans[name])
+            spans.append(MemberSpan(name, k, lo, hi, back))
+            nets.append(members[name][k].net)
+            layers.append(x.matches[name].strip.layer)
+        cuts = x.cuts
+        out.append(CoupledSection(
+            len(out), tuple(spans), cuts[len(cuts) // 2], min(s.end_mm - s.start_mm for s in spans),
+            cut_start=cuts[0] if len(cuts) == 3 else None, cut_end=cuts[2] if len(cuts) == 3 else None,
+            nets=tuple(nets), layers=tuple(layers), far_changes=len(r.keys) > 1 and x.sig is not None,
+            lumped_mm=r.lumped, no_reference=x.no_reference))
+    return out
+
+
+def _untangled(runs: Sequence[_Run]) -> None:
+    """The members' spans trimmed where two sections' overlap by a sliver (:data:`_SLIVER_MM`)."""
+    ends: Dict[tuple, List[tuple]] = {}
+    for r in runs:
+        for name, k, _, back in r.ident[2]:
+            ends.setdefault((name, k), []).append((min(r.spans[name]), back, r.spans[name]))
+    for mine in ends.values():
+        mine.sort(key=lambda e: e[0])
+        for (_, back0, one), (_, back1, two) in zip(mine, mine[1:]):
+            hi, lo = one[0 if back0 else 1], two[1 if back1 else 0]
+            if lo < hi < two[0 if back1 else 1]:
+                two[1 if back1 else 0] = hi
+
+
+def _twice(first: str, lost: Sequence[tuple], sections: Sequence[CoupledSection]) -> List[str]:
+    """A warning per member for the first member's track that stays without it because a closer pass holds the
+    same stretch of it (at a bend the section goes on across such a bit: nothing is missing there)."""
+    total: Dict[str, float] = {}
+    for name, k, a, b in lost:
+        held = [(max(a, s.spans[0].start_mm), min(b, s.spans[0].end_mm)) for s in sections
+                if s.spans[0].path == k and any(x.member == name for x in s.spans)]
+        missing = b - a - math.fsum(hi - lo for lo, hi in held if hi > lo)
+        if missing > _SLIVER_MM:
+            total[name] = total.get(name, 0.0) + missing
+    return [f"{first} passes the same stretch of {n} twice: over {d:.3f} mm of {first} the coupling to {n} "
+            "is not modelled, the closer pass has it" for n, d in total.items()]
+
+
+def _crossings(walks: Sequence[_Walk], first: str) -> List[str]:
+    """The members' track that comes near the first one at too steep an angle: where it crosses it, and how
+    close the rest comes."""
+    out, near = [], {}
+    for w in walks:
+        for i, (e, _, off) in enumerate(w.pieces):
+            frame, line = w.frames[i], _edge_line(e)
+            for st in w.near[i]:
+                other = _edge_line(st.edge)
+                d = shapely.distance(line, other)
+                if d > w.reach(i):
+                    continue
+                if d > EVENT_TOL_MM:
+                    straight = e.kind != ARC and st.edge.kind != ARC
+                    if straight and abs(float(frame.d @ st.frame.d)) < _COS_LIMIT:
+                        n, least = near.get(st.member, (0, math.inf))
+                        near[st.member] = (n + 1, min(least, d))
+                    continue
+                at = shapely.intersection(line, other).representative_point()
+                s = float(frame.params(np.array([[at.x, at.y]]))[0][0])
+                p = _place(frame, st, min(max(s, 0.0), e.length_mm), 0.0)
+                if p is None or abs(p.cos) < _COS_LIMIT:
+                    angle = 90.0 if p is None else math.degrees(math.acos(min(abs(p.cos), 1.0)))
+                    out.append(f"{st.member} crosses {first} at {off + s:.3f} mm of its path {w.k} (on "
+                               f"{st.layer}, at {angle:.0f} degrees): not coupled")
+    out += [f"{m}: {n} stretch(es) of its track pass {first} at more than {MAX_ANGLE_DEG:g} degrees without "
+            f"crossing it, the closest {d:.3f} mm away (centre-lines): not coupled"
+            for m, (n, d) in near.items()]
+    return out
+
+
 def coupled_geometry(members: Mapping[str, Sequence[PathCutter]], *, window_mm: Optional[float] = None,
                      cancelled: Cancel = None) -> CoupledGeometry:
-    raise NotImplementedError("0.7.0 Task 1")
+    """Where the members of a group run side by side (module docstring "Geometry" and "Sections").
+
+    ``members``: name -> the cutters of its paths (one per leg), all of one board; the first member (a victim)
+    is walked. ``window_mm``: the coupling window's half-width (None: each layer's default). Raises ValueError
+    for fewer than two members, :class:`~coppernicus.engine.si.sections.SectionsError` when two members share
+    a net; ``cancelled()`` True raises Cancelled."""
+    names = tuple(members)
+    if len(names) < 2:
+        raise ValueError("a coupled group needs at least two members")
+    owner: Dict[str, str] = {}
+    for name, cutters in members.items():
+        for c in cutters:
+            if owner.setdefault(c.net, name) != name:
+                raise SectionsError(f"net {c.net} belongs to two members of the group ({owner[c.net]} and "
+                                    f"{name})")
+    first = names[0]
+    strips = [s for n in names[1:] for k, c in enumerate(members[n]) for s in _strips(n, k, c)]
+    walks = [_start_walk(k, c, strips, window_mm) for k, c in enumerate(members[first])]
+    bits, lost = _elementary(walks, cancelled)
+    cutter = _Cutter(members, window_mm)
+    shielded: Dict[str, float] = {}
+    done: List[_Bit] = []
+    for w in walks:
+        mine = [x for x in bits if x.path == w.k and x.matches]
+        across = [x for x in mine if any(m.strip.edge.layer_id != w.pieces[x.piece][0].layer_id
+                                         for m in x.matches.values())]
+        for x, (raw,) in zip(across, cutter.raw(w, across, ends=False)):
+            nets = {w.cutter.net, *(members[n][m.strip.path].net for n, m in x.matches.items())}
+            for n in [n for n, m in x.matches.items() if _shielded(raw, w, x, m, nets)]:
+                del x.matches[n]
+                shielded[n] = shielded.get(n, 0.0) + x.b - x.a
+        fine = [y for x in mine if x.matches for y in _halved(w, x)]
+        cutter.fill(w, fine)
+        done += fine
+    runs = _joined(walks, members, done)
+    _untangled(runs)
+    sections = _sections(first, walks, members, runs)
+    issues = _crossings(walks, first)
+    issues += [f"{n}: 0 V copper between its layer and {first}'s covers both over {d:.3f} mm: not coupled "
+               "there" for n, d in shielded.items()]
+    coupled = {s.member for x in sections for s in x.spans}
+    issues += [f"{n}: no stretch of it is coupled to {first}" for n in names[1:] if n not in coupled]
+    issues += [f"section {s.index} ({first}, {s.spans[0].start_mm:.3f} to {s.spans[0].end_mm:.3f} mm): no "
+               "copper of a confirmed reference net in its cut" for s in sections if s.no_reference]
+    lumped = math.fsum(s.lumped_mm for s in sections)
+    return CoupledGeometry(names, tuple(sections), tuple(issues), _assumptions(first, lumped),
+                           tuple(_twice(first, lost, sections)),
+                           tuple(tuple(c.default.track_length_mm for c in members[n]) for n in names))
+
+
+def _assumptions(first: str, lumped: float) -> Tuple[str, ...]:
+    return (
+        f"coupled stretches: looked for along {first}'s line; members beside each other where {first} is "
+        "absent are not coupled",
+        f"a member is coupled within {REACH_SHARE:g} x the coupling window and at up to {MAX_ANGLE_DEG:g} "
+        "degrees; in the cut it has its true width about its centre-line",
+        "track in a pad's, via's or branch's copper is not coupled, nor are vias and pads",
+        "copper that is not a member is at 0 V in the dielectric and in the vacuum solve (L of the members "
+        "only); net-less copper is charge-neutral; a member's other copper beside its own line is left out",
+        "bends: inside their section; its coupled length is the shortest member's, the others keep the "
+        "rest as single line",
+        f"copper that changes beyond {NEAR_H:g} dielectric heights from the members does not split a "
+        f"section; {FAR_CHANGE_PCT:g} % is added to the errors of a section where it does",
+        f"changed stretches of at most one dielectric height are lumped into the section beside them "
+        f"({lumped:.3f} mm in all)",
+        "a stretch that varies along it has its middle cut's matrices; the change to its end cuts is in the "
+        "errors")
+
+
+# ---- matrices -------------------------------------------------------------------------------------------
+
+
+def _term_errors(entry: Mapping, level: str) -> Tuple[np.ndarray, np.ndarray, bool]:
+    """The absolute error of each term of L and C of a coupled entry, in its conductors' order, and whether it
+    is a bound. PROVISIONAL (0.7.0 Task 2 replaces it with ``coupling_error.matrix_errors``): the change
+    between the two finest mesh levels, not a bound."""
+    last = entry["levels"][-2:]
+    c = [_symmetric(np.array(x["c"], dtype=float)) for x in last]
+    ell = [_symmetric(_inductance(x["c0"])) for x in last]
+    return np.abs(ell[1] - ell[0]), np.abs(c[1] - c[0]), False
+
+
+def _inductance(c0) -> np.ndarray:
+    return mu_0 * epsilon_0 * np.linalg.inv(np.array(c0, dtype=float))
+
+
+def _symmetric(a: np.ndarray) -> np.ndarray:
+    return 0.5 * (a + a.T)
+
+
+def _frozen(a: np.ndarray) -> np.ndarray:
+    a = np.array(a, dtype=float)
+    a.setflags(write=False)
+    return a
+
+
+def matrices_from_entry(entry: Mapping, conductors: Mapping[str, str]) -> GroupMatrices:
+    """The matrices of a coupled entry (``extract.coupled_entry``) in the order of ``conductors``: member ->
+    its conductor's name in the entry."""
+    order = [entry["names"].index(conductors[m]) for m in conductors]
+    pick = np.ix_(order, order)
+    l_err, c_err, reliable = _term_errors(entry, entry["level"])
+    return GroupMatrices(tuple(conductors), _frozen(_symmetric(_inductance(entry["c0"]))[pick]),
+                         _frozen(_symmetric(np.array(entry["c"], dtype=float))[pick]), _frozen(l_err[pick]),
+                         _frozen(c_err[pick]), bool(reliable and entry["reliable"]), entry["level"])
+
+
+def _conductors(cut: Cut, nets: Mapping[str, str]) -> Dict[str, str]:
+    return {m: LINE if n == cut.signal.net else f"neighbour:{n}" for m, n in nets.items()}
+
+
+def _solved(cuts: Sequence[Cut], settings: ExtractorSettings, cache, **batch) -> Dict[str, dict]:
+    """The coupled entries of ``cuts`` by key. Raises RuntimeError when one cannot be solved."""
+    got = coupled_entries(cuts, settings, cache=cache, **batch)
+    failed = [why for _, why in got.values() if why is not None]
+    if failed:
+        raise RuntimeError(f"{len(failed)} coupled cut(s) could not be solved: {failed[0]}")
+    return {k: entry for k, (entry, _) in got.items()}
+
+
+def cut_matrices(cut: Cut, nets: Mapping[str, str], settings: Optional[ExtractorSettings] = None, *,
+                 cache: Optional[ExtractionCache] = None) -> GroupMatrices:
+    """The matrices of one group cut; ``nets``: member -> its net in the cut (``CoupledSection.net_of``)."""
+    settings = ExtractorSettings() if settings is None else settings
+    return matrices_from_entry(_solved([cut], settings, cache)[cut.key], _conductors(cut, nets))
+
+
+def section_matrices(sections: Sequence[CoupledSection], settings: Optional[ExtractorSettings] = None, *,
+                     cache: Optional[ExtractionCache] = None, workers: int = 1, progress: JobProgress = None,
+                     cancelled: Cancel = None) -> List[GroupMatrices]:
+    """:func:`group_matrices` of every section, their distinct cuts solved together (``workers``, ``progress``
+    and ``cancelled`` as in :func:`~coppernicus.engine.si.extract.coupled_entries`)."""
+    settings = ExtractorSettings() if settings is None else settings
+    cuts = [c for s in sections for c in (s.cut_start, s.cut, s.cut_end) if c is not None]
+    entries = _solved(cuts, settings, cache, workers=workers, progress=progress, cancelled=cancelled)
+
+    def of(s: CoupledSection, cut: Cut) -> GroupMatrices:
+        return matrices_from_entry(entries[cut.key], _conductors(cut, s.net_of))
+    out = []
+    for s in sections:
+        m = of(s, s.cut)
+        l_err, c_err = np.array(m.l_error_h_per_m), np.array(m.c_error_f_per_m)
+        ends = [of(s, c) for c in (s.cut_start, s.cut_end) if c is not None]
+        if ends:
+            l_err += np.max([np.abs(e.l_h_per_m - m.l_h_per_m) for e in ends], axis=0)
+            c_err += np.max([np.abs(e.c_f_per_m - m.c_f_per_m) for e in ends], axis=0)
+        if s.far_changes:
+            for err, a in ((l_err, m.l_h_per_m), (c_err, m.c_f_per_m)):
+                err += FAR_CHANGE_PCT / 100.0 * np.sqrt(np.outer(np.diag(a), np.diag(a)))
+        reliable = m.error_reliable and all(e.error_reliable for e in ends) and not s.no_reference
+        out.append(GroupMatrices(m.members, m.l_h_per_m, m.c_f_per_m, _frozen(l_err), _frozen(c_err),
+                                 reliable, m.level))
+    return out
 
 
 def group_matrices(section: CoupledSection, settings: ExtractorSettings, *,
                    cache: Optional[ExtractionCache] = None) -> GroupMatrices:
-    raise NotImplementedError("0.7.0 Task 1")
+    """L and C of the members of ``section``, in its spans' order, at ``settings``' level (module docstring
+    "Matrices"), through ``cache`` (None: the default one). Raises RuntimeError when a cut cannot be
+    solved."""
+    return section_matrices([section], settings, cache=cache)[0]
 
 
 def coupling(m: GroupMatrices, victim: str, other: str) -> Coupling:
-    raise NotImplementedError("0.7.0 Task 1")
+    """The weak-coupling coefficients of ``other`` (the aggressor a) onto ``victim`` (v), each line matched::
+
+        Kf = (Cm Z_v - Lm / Z_a) / 2 = (Cm / (C_v v_v) - Lm / (L_a v_a)) / 2
+        Kb = (Cm Z_v + Lm / Z_a) / (2 (1/v_v + 1/v_a))
+
+    The aggressor's wave V_a carries the current V_a / Z_a. Per unit length it puts on the victim the series
+    voltage -Lm / Z_a dV_a/dt and the shunt current Cm dV_a/dt, which on Z_v is Cm Z_v dV_a/dt. Half their sum
+    goes forward, with the aggressor: V_far = Kf length dV_a/dt. Half their difference goes back, and meets
+    later parts of the edge at the rate 1/v_v + 1/v_a: V_near(t) = Kb (V_a(t) - V_a(t - T)), T = length
+    (1/v_v + 1/v_a). Equal lines give the forms of ``tests/si_refs/crosstalk.py``. In one dielectric Kf is 0
+    for two members. With more, a line between the two adds a part of second order in the coupling, which is
+    there on a line short against the edge and fades on a longer one: Kf is then too large. The errors are the
+    terms' errors carried through, all of one sign; what the weak-coupling form leaves out is not in them."""
+    for name in (victim, other):
+        if name not in m.members:
+            raise ValueError(f"{name!r} is not a member of this section ({', '.join(m.members)})")
+    if victim == other:
+        raise ValueError("a line does not couple to itself: name two members")
+    i, j = m.members.index(victim), m.members.index(other)
+    ell, c, dl, dc = m.l_h_per_m, m.c_f_per_m, m.l_error_h_per_m, m.c_error_f_per_m
+    # Of the victim and of the aggressor: impedance, 1 / speed (s/m), and the relative error of either.
+    (z_v, slow_v, rel_v), (z_a, slow_a, rel_a) = (
+        (math.sqrt(ell[n, n] / c[n, n]), math.sqrt(ell[n, n] * c[n, n]),
+         0.5 * (dl[n, n] / ell[n, n] + dc[n, n] / c[n, n])) for n in (i, j))
+    by_c, by_l, trip = -c[i, j] * z_v, ell[i, j] / z_a, slow_v + slow_a
+    error = dc[i, j] * z_v + abs(by_c) * rel_v + dl[i, j] / z_a + abs(by_l) * rel_a
+    kb = 0.5 * (by_c + by_l) / trip
+    kb_error = 0.5 * error / trip + abs(kb) * (slow_v * rel_v + slow_a * rel_a) / trip
+    return Coupling(float(kb), float(0.5 * (by_c - by_l)), float(kb_error), float(0.5 * error), 1.0 / slow_v,
+                    1.0 / slow_a)
 
 
 def pair_impedances(m: GroupMatrices) -> PairZ:
-    raise NotImplementedError("0.7.0 Task 1")
+    """The odd and even mode impedances of a section with two members, sqrt(L/C) of each mode of the averaged
+    pair, with the terms' errors carried through. ``symmetric`` False: the two members' own terms differ by
+    more than their errors and :data:`SYMMETRY_TOL`; the modes are then not exactly odd and even."""
+    if len(m.members) != 2:
+        raise ValueError(f"a pair has two members, this section has {len(m.members)}")
+    z, dz = [], []
+    terms = ((m.l_h_per_m, m.l_error_h_per_m), (m.c_f_per_m, m.c_error_f_per_m))
+    for sign in (-1.0, 1.0):                                # odd: L - Lm and C + Cm; even: the opposite
+        (ell, dl), (c, dc) = ((0.5 * (a[0, 0] + a[1, 1]) + sign * a[0, 1],
+                               0.5 * (e[0, 0] + e[1, 1]) + e[0, 1])
+                              for a, e in terms)
+        z.append(math.sqrt(ell / c))
+        dz.append(z[-1] * 0.5 * (dl / ell + dc / c))
+    symmetric = all(abs(a[0, 0] - a[1, 1]) <= max(e[0, 0] + e[1, 1], SYMMETRY_TOL * a[0, 0])
+                    for a, e in terms)
+    return PairZ(z[0], z[1], 2.0 * z[0], 0.5 * z[1], 2.0 * dz[0], 0.5 * dz[1], symmetric)

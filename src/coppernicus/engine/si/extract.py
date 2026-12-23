@@ -3156,8 +3156,111 @@ def _skin_solve(solve, cut: Cut, settings: ExtractorSettings) -> tuple:
         return None, str(err)
 
 
+#: The matrices of a coupled group's cut (0.7.0, :mod:`coppernicus.engine.si.coupled`) are entries of their
+#: own kinds, one per level, that keep what every mesh level gave: a rule for their errors can change without
+#: a new solve. Mesh refinements per level, coarsest first; the last is the one whose values are used (the
+#: full level extrapolates instead).
+COUPLED_LEVELS = {"full": (COARSE_LEVELS["4h"], COARSE_LEVELS["2h"], 1.0),
+                  "quick": (COARSE_LEVELS["4h"], COARSE_LEVELS["2h"]),
+                  "super_quick": (COARSE_LEVELS["8h"], COARSE_LEVELS["4h"])}
+#: The layout of a coupled entry (another one is a miss).
+COUPLED_FORMAT = 1
+
+
+def coupled_level(settings: ExtractorSettings) -> str:
+    """The level a coupled cut is solved at: "full", "quick" (also with an accuracy target, whose own cuts
+    are quick ones) or "super_quick"."""
+    return ("super_quick" if settings.super_quick else
+            "quick" if settings.quick or settings.target_pct is not None else "full")
+
+
+def coupled_kind(settings: ExtractorSettings) -> str:
+    """The cache kind of a coupled cut at ``settings``' level (:func:`cache_key`)."""
+    level = coupled_level(settings)
+    return "coupled" if level == "full" else f"coupled {level}"
+
+
+def coupled_entry(section: CrossSection, settings: ExtractorSettings) -> dict:
+    """``section``'s matrices at ``settings``' level as a cache entry (JSON types; SI per metre; ``names``:
+    the signal conductors in matrix order): ``levels``, one per mesh level, coarsest first, with its
+    ``refinement``, C, C0 (as solved), its nodes and the mesh size where the field is; ``c`` and ``c0``, the
+    values used (full: extrapolated by the extraction's own error control; else the finest level's);
+    ``box``: C and C0 with the domain box enlarged once or twice, on the 2h mesh (full only);
+    ``reliable``: False when a conductor has no reference or a weak one, or (full) the order of convergence
+    was not measured; ``no_reference``: those conductors; ``warnings``; ``solve_s``."""
+    from coppernicus.engine.si.xsection_accuracy import NO_REFERENCE_BOX_SHARE
+    t0 = time.perf_counter()
+    level = coupled_level(settings)
+    refinements = COUPLED_LEVELS[level]
+    if level == "full":
+        control = replace(settings.control, levels=3)
+        ex = extract_section(section, settings.mesh, control)
+        results, c, c0 = ex.levels, ex.c_f_per_m, ex.c0_f_per_m
+        box = [r for r in (ex.box_check, ex.box_check_2) if r is not None]
+        reliable, no_ref, warnings = ex.estimate_reliable, ex.no_reference, ex.warnings
+    else:
+        s = resolved(section, settings.mesh)
+        results = tuple(solve(section, s.refined(f)) for f in refinements)
+        last = results[-1]
+        c, c0, box = last.c_f_per_m, last.c0_f_per_m, []
+        to_ref = np.asarray(last.c_to_reference_f_per_m, dtype=float)
+        share = to_ref[:, -1] / to_ref.sum(axis=1)
+        no_ref = tuple(n for n, x in zip(last.names, share) if x > NO_REFERENCE_BOX_SHARE)
+        reliable = not no_ref
+        warnings = tuple(dict.fromkeys(w for r in results for w in r.warnings))
+
+    def matrices(r) -> dict:
+        return {"c": np.asarray(r.c_f_per_m).tolist(), "c0": np.asarray(r.c0_f_per_m).tolist()}
+    return {"coupled_format": COUPLED_FORMAT, "level": level, "names": list(results[-1].names),
+            "levels": [{"refinement": f, **matrices(r), "nodes": int(r.mesh.nodes),
+                        "field_edge_mm": float(r.mesh.field_edge_mm)} for f, r in zip(refinements, results)],
+            "box": [matrices(r) for r in box], "c": np.asarray(c).tolist(), "c0": np.asarray(c0).tolist(),
+            "reliable": bool(reliable), "no_reference": list(no_ref), "warnings": list(warnings),
+            "solve_s": time.perf_counter() - t0}
+
+
+def _coupled_job(cut: Cut, settings: ExtractorSettings) -> dict:
+    """A coupled cut's entry (:func:`coupled_entry`). Also a pool worker's job."""
+    built = cut_cross_section(cut, settings)
+    entry = coupled_entry(built.section, settings)
+    entry["warnings"] = list(built.warnings) + entry["warnings"]
+    return entry
+
+
+def _stored_coupled(stored: Optional[dict]) -> Optional[Tuple[dict, None]]:
+    """(the entry, None), or None when ``stored`` is not a coupled entry of this layout (a miss)."""
+    if not isinstance(stored, dict) or stored.get("coupled_format") != COUPLED_FORMAT:
+        return None
+    try:
+        names = stored["names"]
+        shape = (len(names), len(names))
+        levels = stored["levels"]
+        ok = (stored["level"] in COUPLED_LEVELS and all(isinstance(n, str) for n in names)
+              and [x["refinement"] for x in levels] == list(COUPLED_LEVELS[stored["level"]])
+              and all(np.shape(np.asarray(x[k], dtype=float)) == shape
+                      for x in (stored, *levels, *stored["box"]) for k in ("c", "c0"))
+              and isinstance(stored["reliable"], bool) and isinstance(stored["no_reference"], list)
+              and isinstance(stored["warnings"], list))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (stored, None) if ok else None
+
+
+def coupled_entries(cuts: Sequence[Cut], settings: Optional[ExtractorSettings] = None, *,
+                    cache: Optional[ExtractionCache] = None, workers: int = 1, progress: JobProgress = None,
+                    stage: str = "coupled cuts", cancelled: Cancel = None
+                    ) -> Dict[str, Tuple[Optional[dict], Optional[str]]]:
+    """The entry (:func:`coupled_entry`) of every distinct cut of ``cuts`` at ``settings``' level by cut key,
+    as (entry, None) or (None, why it failed): through ``cache``, the missing ones in ``workers`` processes
+    when there are several, each stored as soon as it is solved. The cuts are a coupled group's: their
+    neighbours are its members, every other copper 0 V (:mod:`coppernicus.engine.si.coupled`)."""
+    settings = ExtractorSettings() if settings is None else settings
+    return _entry_batch(_coupled_job, coupled_kind(settings), _stored_coupled, list(cuts), settings, cache,
+                        workers, progress, stage, cancelled)
+
+
 #: The pool jobs under the memory admission (:class:`_Runner`).
-_ADMITTED = (_extract_worker, _coarse_job, _skin_job, _quick_skin_job)
+_ADMITTED = (_extract_worker, _coarse_job, _skin_job, _quick_skin_job, _coupled_job)
 
 
 class _Batch:
@@ -3325,15 +3428,24 @@ def _skin_batch(job, kind: str, read, cuts: Sequence[Cut], settings: Optional[Ex
                 cache: Optional[ExtractionCache], workers: int, progress: JobProgress, stage: str,
                 cancelled: Cancel) -> dict:
     """:func:`skin_factors` for ``job``, its entries' ``kind`` and their reader."""
+    settings = full_level_settings(ExtractorSettings() if settings is None else settings)
+    asked = {c.key: vacuum_cut(c) for c in cuts}
+    got = _entry_batch(job, kind, read, asked.values(), settings, cache, workers, progress, stage, cancelled)
+    return {k: got[c.key] for k, c in asked.items()}
+
+
+def _entry_batch(job, kind: str, read, cuts, settings: ExtractorSettings, cache: Optional[ExtractionCache],
+                 workers: int, progress: JobProgress, stage: str, cancelled: Cancel) -> dict:
+    """Every distinct cut of ``cuts`` through ``cache`` as an entry of ``kind``, the missing ones solved by
+    ``job(cut, settings)`` (in ``workers`` processes when there are several), each stored as soon as it is
+    solved: by cut key ``read`` of its entry, or (None, why) for one that failed (not stored)."""
     from concurrent.futures.process import BrokenProcessPool
     if not (isinstance(workers, int) and workers >= 1):
         raise ValueError(f"workers must be an int >= 1, not {workers!r}")
-    settings = full_level_settings(ExtractorSettings() if settings is None else settings)
     cache = default_cache() if cache is None else cache
     got: Dict[str, tuple] = {}
     todo: Dict[str, Tuple[str, Cut]] = {}
-    asked = {c.key: vacuum_cut(c) for c in cuts}
-    for c in asked.values():
+    for c in cuts:
         if c.key in got or c.key in todo:
             continue
         key = cache_key(c, settings, kind=kind)
@@ -3359,7 +3471,7 @@ def _skin_batch(job, kind: str, read, cuts: Sequence[Cut], settings: Optional[Ex
             got.setdefault(k, (None, f"its solve failed: a solver process died ({err})"))
     finally:
         runner.close()
-    return {k: got[c.key] for k, c in asked.items()}
+    return got
 
 
 def skin_stored(cut: Cut, settings: ExtractorSettings, cache: ExtractionCache) -> Tuple[bool, bool]:
