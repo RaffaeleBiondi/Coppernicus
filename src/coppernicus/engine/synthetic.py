@@ -1049,3 +1049,58 @@ def split_nets_board() -> BoardSnapshot:
             b.square_pad(ref, pin, net, x + dx, y, g.CAP_PAD, value="100n",
                          lib_id="Capacitor_SMD:C_0402_1005Metric")
     return b.snapshot()
+
+
+# ---------------------------------------------------------------------- SI coupled lines (0.7.0)
+# Several nets on one board, for the coupled groups: every net a chain of straight or arc pieces from
+# its own driver pad to its own receiver pad.
+
+def lines_board(name: str, lines, *, plane=(-5.0, -15.0, 65.0, 15.0), planes=(IN1,), width=None,
+                extra=None) -> BoardSnapshot:
+    """Nets on :func:`si_stackup` with GND planes on ``planes`` over ``plane`` (x0, y0, x1, y1).
+    ``lines``: net -> its runs in path order, each (layer, points): straight pieces through the points, a
+    point (start, mid, end) an arc; the next run starts where the last ends, on another layer, through a
+    through via (the planes have its clearance hole). Net k (from 1) goes from pad Dk.1 to pad Rk.1.
+    ``width``: net -> track width (default :attr:`SiLine.W` outside, :attr:`SiLine.W_INNER` inside).
+    ``extra(b)`` adds more copper to the :class:`SyntheticBoard`."""
+    b, holes = SyntheticBoard(name, si_stackup()), []
+    for k, (net, runs) in enumerate(lines.items(), start=1):
+        last = None
+        for layer, points in runs:
+            w = (width or {}).get(net, SiLine.W if layer in (F, B) else SiLine.W_INNER)
+            at = points[0]
+            if last is None:
+                b.square_pad(f"D{k}", "1", net, *at, SiLine.PAD, layers=(layer,), value="DRIVER")
+            else:
+                b.typed_via(net, *at, SiLine.LAYERS, "through", SiLine.DRILL, SiLine.VIA)
+                holes.append(at)
+            for p in points[1:]:
+                if isinstance(p[0], tuple):
+                    b.arc(net, layer, w, *p)
+                    at = p[2]
+                else:
+                    b.track(net, layer, w, at, p)
+                    at = p
+            last = (layer, at)
+        b.square_pad(f"R{k}", "1", net, *last[1], SiLine.PAD, layers=(last[0],), value="RECEIVER")
+    for layer in planes:
+        _si_plane(b, layer, plane, holes=holes)
+    if extra is not None:
+        extra(b)
+    return b.snapshot()
+
+
+class ParallelLines(SiLine):
+    """Two F.Cu lines of 60 mm over a GND plane on In1.Cu: A straight along y = 0 from x = 0 to X1; B comes
+    down at x = X_B[0], runs beside A at y = PITCH (copper edges PITCH - W apart) and leaves at x = X_B[1]:
+    40 mm side by side."""
+    NETS = ("A", "B")
+    X1, X_B, PITCH, AWAY = 60.0, (10.0, 50.0), 0.7, 10.7
+
+
+def parallel_lines_board() -> BoardSnapshot:
+    g = ParallelLines
+    (x0, x1), y = g.X_B, g.PITCH
+    return lines_board("si_parallel_lines", {
+        "A": [(F, ((0.0, 0.0), (g.X1, 0.0)))],
+        "B": [(F, ((x0, g.AWAY), (x0, y), (x1, y), (x1, g.AWAY)))]})

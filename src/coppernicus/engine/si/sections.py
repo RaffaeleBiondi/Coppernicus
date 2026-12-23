@@ -2375,6 +2375,10 @@ class PathCutter:
         """The default coupling window of a line on ``layer_id`` (:func:`default_window_mm`)."""
         return default_window_mm(self._snap, layer_id)
 
+    def layer(self, layer_id: int):
+        """The board stackup's copper layer ``layer_id`` (name, z)."""
+        return self._layers[layer_id]
+
     def _window(self, e: Edge, window_mm: Optional[float]) -> float:
         return window_mm if window_mm is not None else default_window_mm(self._snap, e.layer_id)
 
@@ -2397,6 +2401,32 @@ class PathCutter:
             tree = STRtree([shapely.box(*sh.bbox) for sh in shapes]) if len(shapes) > 4 else None
             self._frames[(k, window_mm)] = (frame, lo, hi, shapes, tree)
         return self._frames[(k, window_mm)]
+
+    @property
+    def track_pieces(self) -> Tuple[Tuple[Edge, bool, float], ...]:
+        """The path's track and arc pieces in walk order: (edge, walked from ``edge.a``, the path position of
+        its start, mm)."""
+        return tuple(self._pieces)
+
+    def position_of(self, xy_mm: XY, layer_id: Optional[int] = None) -> Optional[Tuple[float, float]]:
+        """The path position (mm) of the centre-line point nearest the board point ``xy_mm``, and how far that
+        point is (mm), over the pieces on ``layer_id`` (None: every layer). The first of equally near ones;
+        None when no piece is on that layer. The inverse of :func:`cut_point_mm` at ``u_mm`` = 0."""
+        best: Optional[Tuple[float, float]] = None
+        q = np.array([xy_mm], dtype=float)
+        for e, forward, off in self._pieces:
+            if layer_id is not None and e.layer_id != layer_id:
+                continue
+            frame, _ = _frame(e, forward, 1.0)
+            along = float(frame.params(q)[0][0])
+            if isinstance(frame, _Straight):
+                along = min(max(along, 0.0), frame.L)
+            elif along > frame.L:               # off the arc: its nearer end
+                along = min((0.0, frame.L), key=lambda x: math.dist(frame.line(x)[0], xy_mm))
+            d = math.dist(frame.line(along)[0], xy_mm)
+            if best is None or d < best[1] - EVENT_TOL_MM:
+                best = (off + along, d)
+        return best
 
     def locate(self, path_mm: float, toward_mm: Optional[float] = None) -> Tuple[int, float]:
         """The piece (index in walk order) and the position along it of the path position ``path_mm``;
