@@ -1019,7 +1019,12 @@ class _Bars(NamedTuple):
         return np.hypot(*(self.b - self.a).T)
 
     def lines(self) -> np.ndarray:
-        return shapely.linestrings(np.stack([self.a, self.b], axis=1))
+        """Each as a line; one of no length as a point: an STRtree's "dwithin" never finds a line without
+        length."""
+        out = shapely.linestrings(np.stack([self.a, self.b], axis=1))
+        dots = np.all(self.a == self.b, axis=1)
+        out[dots] = shapely.points(self.a[dots])
+        return out
 
 
 def _bars(lines: Sequence[tuple]) -> Tuple[_Bars, np.ndarray]:

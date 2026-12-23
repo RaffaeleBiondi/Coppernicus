@@ -857,3 +857,15 @@ def test_the_length_elsewhere_of_a_nearly_straight_arc(rise):
         b.arc("A", F, WIDTH, (5.0, 1.0), (40.0, 1.0 + rise), (75.0, 1.0))
         b.track("B", F, WIDTH, (5.0, 2.0), (75.0, 2.0))
     assert _elsewhere(_board(extra=flat))["A"] == pytest.approx(75.0 - 30.0 - math.sqrt(8.0), abs=1e-3)
+
+
+@pytest.mark.parametrize("mid", [None, (60.0, 2.0)])
+def test_the_length_elsewhere_sees_a_track_without_length(mid):
+    """B is one dot beside A: a track, or an arc, whose ends are the same point."""
+    def dot(b):
+        b.track("A", F, WIDTH, (40.0, 1.0), (80.0, 1.0))
+        if mid is None:
+            b.track("B", F, WIDTH, (60.0, 2.0), (60.0, 2.0))
+        else:
+            b.arc("B", F, WIDTH, (60.0, 2.0), mid, (60.0, 2.0))
+    assert _elsewhere(_board(extra=dot))["A"] == pytest.approx(2 * math.sqrt(3.0 ** 2 - 1), abs=1e-6)
