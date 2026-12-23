@@ -99,7 +99,10 @@ def test_crosstalk_noise_verdicts_runs_and_sections(tmp_path):
     page = xpage(tmp_path, doc)
     g = doc["groups"][0]
     for key, value in g["noise"].items():
-        assert g4(value) + " V" in text(row(page, "noise", key)), key
+        if value:
+            assert g4(value) + " V" in text(row(page, "noise", key)), key
+        else:
+            assert key in re.search(r'data-noise-zero="([^"]*)"', page).group(1).split(), key
     v = g["verdicts"][0]
     cells = text(row(page, "item", v["item"]))
     for x in (g4(v["value"]), g4(v["value_with_errors"]), g4(v["limit"]), "NOT JUDGED",
@@ -394,3 +397,69 @@ def test_a_pair_without_path_and_with_an_entry_without_limit_still_renders(tmp_p
                              "reason": "N crosses P", "section": None})
     text = report.write_si_pair_report(doc, tmp_path / "r.html").read_text(encoding="utf-8")
     assert "Zdiff" in text and "N crosses P" in text
+
+
+def test_the_noise_total_says_why_it_is_larger_than_the_waveform(tmp_path):
+    doc = load("si_crosstalk_doc.json")
+    noise = doc["groups"][0]["noise"]
+    noise["hidden_v"] = 0.0
+    noise["pads_vias_v"] = None
+    noise["total_v"] = None
+    doc["groups"][0]["hidden_aggressors"] = [{"net": "AGG2", "channel": None, "hidden_by": ["AGG1"],
+                                              "noise_v": 0.02}]
+    page = xpage(tmp_path, doc)
+    assert "hidden_v" in re.search(r'data-noise-zero="([^"]*)"', page).group(1)
+    assert "not known" in text(row(page, "noise", "pads_vias_v"))
+    assert "not known" in text(row(page, "noise", "total_v"))
+    assert "show the simulated part only" in page and "AGG2 behind AGG1 (0.02 V)" in page
+    assert "not known: at pads and vias (estimate), so the total is not known" in page
+
+
+def test_the_first_lines_say_why_it_is_not_judged(tmp_path):
+    doc = load("si_crosstalk_doc.json")
+    g = doc["groups"][0]
+    doubt = "the bound on the copper not looked at rests on an assumed drive"
+    g["doubts"] = [doubt]
+    base = {**g["verdicts"][0], "verdict": "not_judged"}
+    straddle = {**base, "item": "noise_peak_v", "value": 0.05, "value_with_errors": 0.6, "limit": 0.1,
+                "reason": "straddles its limit 0.1 V: 0.05 V simulated; more"}
+    g["verdicts"] = [{**base, "reason": f"AGG3: its drive is assumed (no confirmed channel); {doubt}"},
+                     straddle]
+    page = xpage(tmp_path, doc)
+    first = page[:page.index("<h2>")]
+    assert f"{g['name']}: {doubt}" in first
+    why = re.findall(r'<ul class="why">(.*?)</ul>', page, re.S)[1]
+    assert why.count("<li>") == 3 and why.count(doubt) == 1
+    assert "AGG3: its drive is assumed (no confirmed channel)" in why
+    assert "inside the error band: noise_peak_v" in why and "0.6 V with everything added" in why
+
+
+def test_curves_that_share_a_label_are_named_by_their_run(tmp_path):
+    doc = load("si_crosstalk_doc.json")
+    runs = doc["groups"][0]["runs"]
+    pairs = xwaves(doc)["DATA0"]
+    page = xpage(tmp_path, doc, waves={"DATA0": [("typ", w) for _, w in pairs]})
+    names = json.dumps(plots(page))
+    assert all(r["label"] in names for r in runs)
+
+
+def test_a_long_list_is_folded_and_an_ecl_driver_is_said(tmp_path):
+    doc = load("si_pair_doc.json")
+    doc["pairs"][0]["assumptions"] = [f"note {k}" for k in range(20)] + ["ECL output taken as a follower"]
+    page = ppage(tmp_path, doc)
+    assert "Assumptions of this pair (21)</summary>" in page
+    assert '<p class=warnline>Reduced accuracy. ECL output taken as a follower</p>' in page
+
+
+def test_the_skew_says_what_it_holds_or_why_there_is_none(tmp_path):
+    doc = load("si_pair_doc.json")
+    doc["assumptions"].append("it holds the drivers' own rise and fall")
+    assert "<p class=muted>it holds the drivers&#x27; own rise and fall</p>" in ppage(tmp_path, doc)
+    (pair,) = doc["pairs"]
+    pair["corners"], pair["verdict"] = {}, "not_judged"
+    pair["verdicts"] = [{"pair": "CLK", "item": "skew_s", "value": None, "value_error": None,
+                         "limit": 35e-12, "limit_kind": "max", "source": None, "verdict": "not_judged",
+                         "reason": "extracted only, no waveform", "section": None}]
+    page = ppage(tmp_path, doc)
+    assert "Skew not judged: extracted only, no waveform" in page
+    assert "CLK: skew_s: extracted only, no waveform" in page[:page.index("<h2>")]
