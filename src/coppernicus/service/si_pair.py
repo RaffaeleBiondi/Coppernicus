@@ -777,7 +777,7 @@ def _result(w: _Work, project: Project, super_quick: bool) -> PR.PairResult:
     notes = list(w.coupled.geometry.assumptions) + [a for b in w.built.values() for a in b.assumptions]
     return PR.PairResult(w.pair.name, members[0], members[1], w.sections, dataclasses.asdict(w.pair.limits),
                          [a.doc() for a in w.across], w.corners, super_quick, notes, w.warnings + own,
-                         open_points=list(w.coupled.doubts))
+                         open_points=list(dict.fromkeys(w.coupled.doubts)))
 
 
 def _not_solved(name: str, e: BaseException) -> Dict[str, Any]:

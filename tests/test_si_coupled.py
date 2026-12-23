@@ -272,6 +272,79 @@ def test_lengths_are_conserved_on_random_boards(seed):
         _conserved(g, members)
 
 
+# ---- the plane a line faces: reach and window ---
+
+
+#: F.Cu to B.Cu is 6 gaps of 0.1 mm: a plane on B.Cu alone is 6 times as far as the next copper layer.
+DEEP, GAP = (0.1, 0.2, 0.23), 0.1
+
+
+def _deep(monkeypatch, apart, *, planes=(B,), extra=None, **kw):
+    """Two F.Cu lines of 60 mm, ``apart`` between their edges, on the stackup DEEP."""
+    monkeypatch.setattr(syn, "si_stackup", lambda: syn.four_layer_stackup(copper=(syn.OZ1,) * 4, diel=DEEP))
+    y = apart + syn.SiLine.W
+    return _members(syn.lines_board("si_deep", {
+        "A": [(F, ((0.0, 0.0), (60.0, 0.0)))], "B": [(F, ((0.0, y), (60.0, y)))]},
+        planes=planes, plane=(-20.0, -40.0, 80.0, 40.0), extra=extra, **kw), ("A", "B"))
+
+
+def test_a_neighbour_at_five_heights_over_a_plane_six_gaps_away_is_coupled(monkeypatch, tmp_path):
+    h = sum(DEEP) + 2 * syn.OZ1
+    assert h == pytest.approx(6 * GAP, abs=0.005)
+    members = _deep(monkeypatch, 5 * h)
+    assert 5 * h > 15 * GAP                                 # out of reach counted from the next layer
+    assert [(x.height_mm, x.found) for x in cp.line_heights(members["A"][0], ("A", "B"))] == [
+        (pytest.approx(h, abs=1e-6), True)]
+    g = cp.coupled_geometry(members)
+    assert len(g.sections) == 1 and not g.sections[0].unsure
+    assert g.sections[0].length_mm == pytest.approx(60.0 - syn.SiLine.PAD, abs=0.01)
+    cut = g.sections[0].cut
+    assert cut.window_mm == pytest.approx((-30 * h, 30 * h), abs=2e-3)
+    m = cp.group_matrices(g.sections[0], SUPER_QUICK, cache=_cache(tmp_path))
+    # two wires over a plane, their centres half a track's thickness above its underside
+    up, apart = h + 0.5 * syn.OZ1, 5 * h + syn.SiLine.W
+    want = mu_0 / (4 * math.pi) * math.log(1 + (2 * up / apart) ** 2)
+    assert np.asarray(m.l_h_per_m)[0, 1] == pytest.approx(want, rel=0.05)
+
+
+def test_the_reach_is_fifteen_heights_over_the_plane(monkeypatch):
+    h = sum(DEEP) + 2 * syn.OZ1
+    reach = 15 * h - 1.5 * syn.SiLine.W                     # between the edges: to the neighbour's far edge
+    assert len(cp.coupled_geometry(_deep(monkeypatch, reach - 0.01)).sections) == 1
+    assert cp.coupled_geometry(_deep(monkeypatch, reach + 0.01)).sections == ()
+
+
+def test_the_height_follows_the_plane_along_the_line(monkeypatch):
+    """In1.Cu ends at x = 30: up to there the neighbour is out of reach, over B.Cu alone it is coupled."""
+    def half(b):
+        b.zone("GND", IN1, box(-20.0, -40.0, 30.0, 40.0))
+    members = _deep(monkeypatch, 3.0, extra=half)
+    heights = cp.line_heights(members["A"][0], ("A", "B"))
+    assert heights[0].height_mm == pytest.approx(GAP, abs=1e-6)
+    assert heights[-1].height_mm == pytest.approx(sum(DEEP) + 2 * syn.OZ1, abs=1e-6)
+    g = cp.coupled_geometry(members)
+    assert math.fsum(s.length_mm for s in g.sections) == pytest.approx(30.0 - 0.5 * syn.SiLine.PAD, abs=0.2)
+    _conserved(g, members)
+
+
+def test_a_line_that_faces_no_plane_is_never_reliable(monkeypatch, tmp_path):
+    """The only 0 V copper is a track under the line, narrower than its distance: no plane."""
+    def track(b):
+        b.track("GND", B, 0.3, (-5.0, 0.0), (65.0, 0.0))
+    g = cp.coupled_geometry(_deep(monkeypatch, 0.5, planes=(), extra=track))
+    assert g.sections and all(s.unsure == cp.NO_FACING_PLANE for s in g.sections)
+    assert any(cp.NO_FACING_PLANE in t for t in g.issues)
+    m = cp.group_matrices(max(g.sections, key=lambda s: s.length_mm), QUICK, cache=_cache(tmp_path))
+    assert not m.error_reliable and cp.NO_FACING_PLANE in m.reason
+
+
+def test_a_window_given_below_thirty_heights_is_said(monkeypatch):
+    members = _deep(monkeypatch, 0.5)
+    g = cp.coupled_geometry(members, window_mm=30 * GAP)
+    assert [s.unsure for s in g.sections] == [cp.NARROW_WINDOW]
+    assert [s.unsure for s in cp.coupled_geometry(members, window_mm=20.0).sections] == [""]
+
+
 def test_a_plane_between_two_layers_shields_and_is_said():
     board = syn.lines_board("si_shield", {
         "A": [(F, ((0.0, 0.0), (60.0, 0.0)))], "B": [(IN2, ((0.0, 0.3), (60.0, 0.3)))]}, planes=(IN1, B))

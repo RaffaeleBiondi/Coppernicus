@@ -94,22 +94,36 @@ def planned_lines(plan: S.ChannelPlan) -> List[Line]:
     return [Line(k, leg.graph, leg.path) for k, leg in enumerate(legs)]
 
 
-def couple(ctx: Context, name: str, members: Mapping[str, Tuple[S.ChannelPlan, Sequence[Line]]]) -> Coupled:
-    """Where the first member's lines run beside the others', and the matrices there, at the settings' level
-    through the cache. ``name``: the group's, for the progress; ``members``: channel -> its plan (the
-    reference nets) and its lines."""
-    from coppernicus.engine.si.coupled import coupled_geometry, section_matrices
-    first = next(iter(members))
-    ctx.say(f"{name}: where the lines run side by side")
+def side_by_side(ctx: Context, members: Mapping[str, Tuple[S.ChannelPlan, Sequence[Line]]]) -> Any:
+    """Where the first member's lines run beside the others' (``engine.si.coupled.CoupledGeometry``, a span's
+    ``path`` being its line's number); nothing is solved. ``members``: channel -> its plan (the reference
+    nets) and its lines."""
+    from coppernicus.engine.si.coupled import coupled_geometry
     cutters = {n: [PathCutter(ctx.board, x.graph, x.path, plan.references, ctx.stackup,
                               cancelled=ctx.cancelled) for x in lines]
                for n, (plan, lines) in members.items()}
     found = coupled_geometry(cutters, window_mm=ctx.window_mm, cancelled=ctx.cancelled)
-    geometry = _numbered(found, {n: [x.index for x in lines] for n, (_, lines) in members.items()})
+    return _numbered(found, {n: [x.index for x in lines] for n, (_, lines) in members.items()})
+
+
+def couple(ctx: Context, name: str, members: Mapping[str, Tuple[S.ChannelPlan, Sequence[Line]]]) -> Coupled:
+    """:func:`side_by_side`, and the matrices of each section, at the settings' level through the cache.
+    ``name``: the group's, for the progress."""
+    from coppernicus.engine.si.coupled import section_matrices
+    first = next(iter(members))
+    ctx.say(f"{name}: where the lines run side by side")
+    geometry = side_by_side(ctx, members)
     matrices = section_matrices(geometry.sections, ctx.settings, cache=ctx.cache, workers=ctx.workers,
                                 progress=S.batch_lines(ctx.progress, f"{name}: coupled lines"),
                                 cancelled=ctx.cancelled)
     return Coupled(geometry, tuple(matrices), _doubts(first, geometry, matrices))
+
+
+def lines_between(geometry: Any, first: str, other: str) -> Tuple[str, ...]:
+    """The nets between two members in any of their sections: held at 0 V in the cuts, they hide most of the
+    coupling. One can be a member's elsewhere, not coupled there."""
+    return tuple(dict.fromkeys(b.net for s in geometry.sections for b in s.between
+                               if {first, other} == set(b.members)))
 
 
 def _numbered(g: Any, numbers: Mapping[str, Sequence[int]]) -> Any:
@@ -126,13 +140,20 @@ def _numbered(g: Any, numbers: Mapping[str, Sequence[int]]) -> Any:
 
 
 def _doubts(first: str, geometry: Any, matrices: Sequence[Any]) -> Tuple[str, ...]:
-    out = [f"coupling that may be missing: {t}" for t in (*geometry.issues, *geometry.warnings)]
-    open_ = [s for s, m in zip(geometry.sections, matrices) if m.error_reliable is not True]
-    if open_:
+    """What may be missing or wrong in the coupling. Not a net between ``first`` and another member: that
+    member then counts with its whole estimate (:func:`lines_between`)."""
+    counted = tuple(f"net {b.net} lies between {' and '.join(b.members)} over "
+                    for s in geometry.sections for b in s.between if first in b.members)
+    out = [f"coupling that may be missing: {t}" for t in (*geometry.issues, *geometry.warnings)
+           if not t.startswith(counted)]
+    unsure = [(s, m) for s, m in zip(geometry.sections, matrices) if m.error_reliable is not True]
+    if unsure:
+        open_, why = [s for s, _ in unsure], dict.fromkeys(m.reason for _, m in unsure if m.reason)
         beside = dict.fromkeys(x.member for s in open_ for x in s.spans if x.member != first)
         mm = math.fsum(s.length_mm for s in open_)
         out.append(f"the coupling's error is not a bound on {len(open_)} of {len(geometry.sections)} coupled "
-                   f"section(s), {mm:.4g} mm beside {', '.join(beside)}")
+                   f"section(s), {mm:.4g} mm beside {', '.join(beside)}"
+                   + (f" ({'; '.join(why)})" if why else ""))
     return tuple(out)
 
 
@@ -259,5 +280,7 @@ def waves(built: Any, accepted: Any, member: str, pins: Sequence[str]) -> Dict[s
 
 
 __all__ = ["Context", "Coupled", "Line", "Member", "build", "built_lines", "couple", "error_pct",
-           "merge_error_v", "planned_lines", "run", "start_step_s", "swing_v", "transient_estimate", "view",
+           "lines_between",
+           "merge_error_v", "planned_lines", "run", "side_by_side", "start_step_s", "swing_v",
+           "transient_estimate", "view",
            "waves", "window_s"]

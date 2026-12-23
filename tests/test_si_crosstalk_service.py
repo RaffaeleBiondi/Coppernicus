@@ -77,6 +77,8 @@ class Fake:
     def __init__(self):
         self.peak_v, self.runs, self.prepared, self.exceeds = 0.2, [], [], False
         self.states = {}                               # net -> its state, else simulated
+        self.lines = {}                                # aggressor -> the nets between it and the victim
+        self.more = {}                                 # further fields of the prepared group
         self.fail = None                               # group -> the exception its transients raise
 
     def estimate(self, ctx, plan):
@@ -93,18 +95,24 @@ class Fake:
             drive = Drive(3.3, 1.25e-10, f"channel {channel}" if channel else "assumed", channel is None)
             items.append(AggressorEstimate(net, channel, drive, peak, -peak / 2, peak, 20.0,
                                            (AggressorSection(0.0, 20.0, "F.Cu", 0.8, 0.03, -1e-10, peak,
-                                                             -peak / 2),), state, 0.001, True))
+                                                             -peak / 2),), state, 0.001, True,
+                                           elsewhere_mm=0.0))
         left = sum(i.peak_v + i.error_v for i in items if i.state in ("left_out", "no_channel"))
         return AggressorRanking(tuple(items), left, 0.001)
 
-    def prepare(self, ctx, plan, chosen, specs):
+    def between(self, ctx, plan, names):
+        return {a: tuple(n for n in nets if n not in names) for a, nets in self.lines.items() if a in names}
+
+    def prepare(self, ctx, plan, chosen, held, specs, drives):
         self.prepared.append((plan.name, tuple(chosen), tuple(specs)))
+        self.held = tuple(held)
         th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
         pins = plan.victim.receivers
         steps = HUGE if self.exceeds else 100
         return XT.PreparedGroup({s.corner: dict.fromkeys(pins, th) for s in specs},
                                 {"steps": steps, "exceeds_steps": self.exceeds, "exceeds_memory": False,
-                                 "text": f"transients: {steps} grid steps"}, (0.0, 3.3))
+                                 "text": f"transients: {steps} grid steps"}, (0.0, 3.3),
+                                **{"pads_vias_v": 0.0, **self.more})
 
     def solve(self, ctx, prepared, spec, first, confirm_large):
         if isinstance(self.fail, BaseException):
@@ -115,7 +123,8 @@ class Fake:
         v = np.full(11, level)
         v[5] += sign * self.peak_v
         pins = ("U1.1", "U2.1")
-        return XT.RunResult(1e-10, 0.001, t, {p: v.copy() for p in pins}, dict.fromkeys(pins, level))
+        return XT.RunResult(1e-10, 0.001, t, {p: v.copy() for p in pins}, dict.fromkeys(pins, level),
+                            merge_error_v=0.0)
 
     @staticmethod
     def measure(times_s, v, level_v):
@@ -128,7 +137,8 @@ class Fake:
 @pytest.fixture
 def engine(monkeypatch):
     f = Fake()
-    for name, fn in (("_extraction_estimate", f.estimate), ("_rank", f.rank), ("_prepare", f.prepare),
+    for name, fn in (("_extraction_estimate", f.estimate), ("_rank", f.rank), ("_between", f.between),
+                     ("_prepare", f.prepare),
                      ("_solve_run", f.solve), ("_measure", f.measure)):
         monkeypatch.setattr(XT, name, fn)
     return f
@@ -318,6 +328,71 @@ def test_a_quiet_net_of_a_line_auto_would_simulate_is_refused(project, engine, t
     assert engine.runs == []
 
 
+# ---------------------------------------------------------------------- lines between
+
+def _strongest_only(engine):
+    engine.states.update(AGG2="left_out", AGG3="left_out")
+
+
+def test_a_line_between_joins_the_circuit_and_switches(project, engine, tmp_path):
+    _strongest_only(engine)
+    engine.lines = {"AGG1": ("AGG2",)}
+    (g,) = _solve(project(_config(max_aggressors=1)), tmp_path)["groups"]
+    assert engine.prepared[0][1] == ("AGG1", "AGG2") and engine.held == ()
+    assert g["added_lines"] == [{"channel": "AGG2", "nets": ["AGG2"], "switches": True, "beside": ["AGG1"]}]
+    a = g["aggressors"][1]
+    assert a["state"] == "simulated" and a["reason"].startswith("added: it runs between the victim and AGG1")
+    third = g["aggressors"][2]
+    assert g["left_out_total_v"] == pytest.approx(third["peak_v"] + third["error_v"])      # AGG2 no longer
+    assert {m["channel"] for m in g["runs"][0]["moves"]} == {"AGG1", "AGG2"}
+
+
+@pytest.mark.parametrize("kw, state", [
+    ({"quiet_nets": ["AGG2"]}, "quiet"), ({"aggressors": [SiAggressor("AGG1", "rise")]}, "left_out")])
+def test_a_line_between_that_must_not_switch_is_held(project, engine, tmp_path, kw, state):
+    _strongest_only(engine)
+    engine.states["AGG2"] = state
+    engine.lines = {"AGG1": ("AGG2",)}
+    (g,) = _solve(project(_config(**kw)), tmp_path)["groups"]
+    assert engine.prepared[0][1] == ("AGG1",) and engine.held == ("AGG2",)
+    assert g["added_lines"][0]["switches"] is False
+    a = g["aggressors"][1]
+    assert a["state"] == state and a["reason"].startswith("held in the simulation")
+
+
+def test_the_circuit_holds_at_most_eight_lines(project, engine, tmp_path, monkeypatch):
+    monkeypatch.setattr(XT, "MAX_MEMBERS", 2)
+    _strongest_only(engine)
+    engine.lines = {"AGG1": ("AGG2",)}
+    (g,) = _solve(project(_config(max_aggressors=1)), tmp_path)["groups"]
+    assert engine.prepared[0][1] == ("AGG1",) and g["added_lines"] == []
+    cfg = _config(aggressors=[SiAggressor("AGG1", "rise"), SiAggressor("AGG2", "rise")])
+    with pytest.raises(ServiceError, match="2 aggressors: at most 1"):
+        _solve(project(cfg), tmp_path)
+
+
+def test_an_aggressor_behind_a_line_not_simulated_never_passes_on_the_simulation(project, engine, tmp_path):
+    engine.peak_v = 0.01
+    assert _solve(project(), tmp_path)["verdict"] == "pass"
+    engine.more = {"hidden": {"AGG1": ("X",)}}
+    (g,) = _solve(project(_config(limits=SiCrosstalkLimits(0.3))), tmp_path)["groups"]
+    a = g["aggressors"][0]
+    assert a["hidden_by"] == ["X"] and "behind X, which is not coupled there" in a["reason"]
+    assert g["hidden_aggressors"][0]["noise_v"] == pytest.approx(2 * (0.1 + 0.05) + 4 * 0.001)
+    assert g["verdict"] == "not_judged" and "straddles" in g["not_judged"][0]["reason"]
+
+
+@pytest.mark.parametrize("more, words", [
+    ({"doubts": ["coupling that may be missing: x"]}, "coupling that may be missing"),
+    ({"coupling_errors": {}}, "coupling errors are not reliable"),
+    ({"coupling_errors": {n: (0.001, 0.001, True) for n in (*NETS[1:], "Y")}}, "Y: in the simulation, but"),
+    ({"coupling_errors": {n: (0.001, 0.001, n != "AGG2") for n in NETS[1:]}}, "AGG2: its coupling error")])
+def test_what_the_circuit_may_miss_holds_a_pass_back(project, engine, tmp_path, more, words):
+    engine.peak_v, engine.more = 0.01, more
+    doc = _solve(project(), tmp_path)
+    assert doc["verdict"] == "not_judged" and words in doc["not_judged"][0]["reason"]
+
+
 # ---------------------------------------------------------------------- options, budget, cancel, errors
 
 @pytest.mark.parametrize("kw, options", [({"target_pct": 5}, None), ({}, {"target_pct": 5})])
@@ -397,6 +472,23 @@ def test_the_estimate_solves_nothing(project, engine):
     doc = XT.crosstalk_estimate(p, workers=1)
     assert [g["group"] for g in doc["groups"]] == ["BAD", "G"] and "error" in doc["groups"][0]
     assert doc["groups"][1]["extraction"]["total_to_solve_count"] == 3 and engine.runs == []
+
+
+def test_the_walks_measure_as_the_sections(project, engine, tmp_path):
+    held = S.SiHeld()
+    _solve(project(), tmp_path, held=held)
+    assert set(held.walks) == {"G", "AGG1", "AGG2", "AGG3"}
+    ((path, steps),) = held.walks["G"].items()
+    tracks = [st for st in steps if st["kind"] == "track"]
+    assert path == 0 and {st["path"] for st in steps} == {0}
+    assert (tracks[0]["from_mm"], tracks[-1]["to_mm"]) == (0.0, pytest.approx(20.0))
+    assert XT.report_walk(held.walks["G"]) == steps
+
+
+def test_the_page_draws_one_route_of_a_branched_victim():
+    walks = {0: [{"from_mm": 0.0, "to_mm": 5.0}], 1: [{"from_mm": 5.0, "to_mm": 9.0}],
+             2: [{"from_mm": 5.0, "to_mm": 7.0}]}
+    assert XT.report_walk(walks) == walks[0] + walks[1]
 
 
 def test_groups_with_the_same_file_name_keep_their_files_apart(project, engine, tmp_path):

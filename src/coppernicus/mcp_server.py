@@ -579,8 +579,8 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                                         "project's si.options.target_pct, else the full level; 0: the "
                                         "full level even when the project sets it.")] = None,
                         group: Annotated[Optional[str], Field(
-                            description="A crosstalk group instead of a channel (not available "
-                                        "yet).")] = None,
+                            description="A crosstalk group instead of a channel: its coupled "
+                                        "circuit, in the run with the largest noise.")] = None,
                         pair: Annotated[Optional[str], Field(
                             description="A differential pair instead of a channel (not available "
                                         "yet).")] = None,

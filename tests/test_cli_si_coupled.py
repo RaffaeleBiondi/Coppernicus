@@ -22,6 +22,7 @@ import coppernicus.service
 from coppernicus import cli
 from coppernicus.engine import synthetic as S
 from coppernicus.mcp_server import build_server
+from coppernicus.results import SiCornerWaves
 from coppernicus.service import ServiceError, Session
 from coppernicus.service import errors as E
 from coppernicus.service import si as si_service
@@ -99,6 +100,22 @@ def test_cli_json_is_the_service_document_and_options_reach_it(fakes, capsys, ki
     fakes.calls.clear()
     cli.main(["si", kind, "p.coppernicus.yml", "--super-quick"])
     assert fakes.calls[0][2]["super_quick"] is True
+
+
+def test_the_page_gets_the_waves_and_the_victims_path(fakes, tmp_path, monkeypatch):
+    import coppernicus.service.si_crosstalk as fake
+    given = {}
+    solve, wave = fake.solve_crosstalk, SiCornerWaves("run 1", 1e-12, [0.0], {"U2.1": [0.0]})
+
+    def solving(*args, held, **kw):
+        held.waves["DATA0"], held.walks["DATA0"] = [wave], {0: [{"from_mm": 0.0, "to_mm": 1.0}]}
+        return solve(*args, **kw)
+    fake.solve_crosstalk, fake.report_walk = solving, lambda walks: walks[0]
+    monkeypatch.setattr(coppernicus.report, "write_si_crosstalk_report",
+                        lambda doc, path, **kw: given.update(kw) or Path(path))
+    cli.main(["si", "crosstalk", "p.yml", "--out", str(tmp_path), "--html"])
+    assert given["waves"] == {"DATA0": [("run 1", wave)]}
+    assert given["walks"] == {"DATA0": [{"from_mm": 0.0, "to_mm": 1.0}]}
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -195,19 +212,32 @@ def test_propose_of_a_single_net_has_no_pair(tmp_path):
 
 # ------------------------------------------------- si export --group | --pair
 
-@pytest.mark.parametrize("option", ["group"])
-def test_export_of_a_group_is_not_available_yet(tmp_path, capsys, option):
-    target = tmp_path / "a.cir"
-    argv = ["si", "export", "p.coppernicus.yml", "--spice", str(target), f"--{option}", "X", "--json"]
-    assert cli.main(argv) == 2
-    assert "not available yet" in json.loads(capsys.readouterr().out)["error"]["message"]
+def test_export_of_a_group_goes_to_the_crosstalk_service(tmp_path, capsys, monkeypatch):
+    asked = []
+    out = {"group": "G", "run": "typ, victim low, aggressors rising", "channel": "V", "corner": "typ",
+           "accuracy": {"timestep_err_pct_of_swing": 0.1}, "step_s": 1e-12, "stop_s": 1e-9,
+           "probes": {"U1.1": "v(n1)"}, "warnings": [], "netlist_file": "a.cir", "size_bytes": 3}
+    fake = ModuleType("coppernicus.service.si_crosstalk")
+    fake.export_group_spice = lambda project, group, path, **kw: asked.append((group, path, kw)) or out
+    monkeypatch.setitem(sys.modules, "coppernicus.service.si_crosstalk", fake)
+    assert cli.main(["si", "export", "p.yml", "--spice", "a.cir", "--group", "G", "--corner", "typ"]) == 0
+    (group, path, kw), = asked
+    assert (group, path, kw["corner"]) == ("G", "a.cir", "typ")
+    assert "Group G, typ, victim low, aggressors rising: .tran" in capsys.readouterr().out
 
-    async def scenario(client):
-        return await client.call_tool("si_export_spice", {"project_path": "p.yml", option: "X"})
 
-    result = _mcp(tmp_path, scenario)
-    assert result.is_error and "not available yet" in result.content[0].text
-    assert not target.exists()
+def test_export_of_a_pair_goes_to_the_pair_service(tmp_path, capsys, monkeypatch):
+    asked = []
+    out = {"pair": "CLK", "corner": "typ", "accuracy": {"timestep_err_pct_of_swing": 0.1},
+           "step_s": 1e-12, "stop_s": 1e-9, "probes": {"U1.1": "v(n1)"}, "warnings": [],
+           "netlist_file": "a.cir", "size_bytes": 3}
+    fake = ModuleType("coppernicus.service.si_pair")
+    fake.export_pair_spice = lambda project, pair, path, **kw: asked.append((pair, path, kw)) or out
+    monkeypatch.setitem(sys.modules, "coppernicus.service.si_pair", fake)
+    assert cli.main(["si", "export", "p.yml", "--spice", "a.cir", "--pair", "CLK", "--corner", "typ"]) == 0
+    (pair, path, kw), = asked
+    assert (pair, path, kw["corner"]) == ("CLK", "a.cir", "typ")
+    assert "Pair CLK, corner typ: .tran" in capsys.readouterr().out
 
 
 def test_export_takes_one_of_channel_group_pair():

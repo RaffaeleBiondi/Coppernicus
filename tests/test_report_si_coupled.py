@@ -170,6 +170,30 @@ def test_the_drawing_marks_the_stretches_with_and_without_a_walk(tmp_path):
         assert "AGG1" in {n for _, _, n in marks} and "CFG0" not in {n for _, _, n in marks}
 
 
+def test_only_the_stretches_of_the_paths_drawn_are_marked(tmp_path):
+    doc = load("si_crosstalk_doc.json")
+    a = doc["groups"][0]["aggressors"][0]
+    a["sections"].append({**a["sections"][0], "start_mm": 6.0, "end_mm": 9.0, "path": 1})
+    walk = [{**step, "path": 0} for step in WALK]
+    found = re.findall(r'data-from="([^"]+)" data-to="([^"]+)"', xpage(tmp_path, doc, walks={"DATA0": walk}))
+    assert found and set(found) == {("5", "35")}
+    assert 'data-from="6"' in xpage(tmp_path, doc)
+
+
+def test_a_document_without_the_later_fields_is_drawn(tmp_path):
+    doc = load("si_crosstalk_doc.json")
+    g = doc["groups"][0]
+    for key in ("doubts", "added_lines", "hidden_aggressors"):
+        del g[key]
+    for key in ("merge_error_v", "hidden_v"):
+        del g["noise"][key]
+    for a in g["aggressors"]:
+        for s in a["sections"]:
+            del s["path"]
+    page = xpage(tmp_path, doc, walks={"DATA0": [{**step, "path": 0} for step in WALK]})
+    assert 'data-drawing="walk"' in page and 'data-net="AGG1"' in page
+
+
 def test_names_are_escaped_and_nothing_is_fetched(tmp_path):
     doc = load("si_crosstalk_doc.json")
     g = doc["groups"][0]
