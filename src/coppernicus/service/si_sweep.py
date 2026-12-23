@@ -453,6 +453,12 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
                                                              "workers_why", "workers_warning",
                                                              "worker_memory_bytes", "memory_budget_bytes",
                                                              "memory_budget_limited_by")}))
+        if est["total_to_solve_max_count"] is not None:      # an accuracy target: its calibration and range
+            rows[-1].update({key: est[key] for key in ("calibration_4h_to_solve_count",
+                                                       "calibration_reps_to_solve_count",
+                                                       "window_growth_to_solve_count",
+                                                       "total_to_solve_count", "total_to_solve_max_count",
+                                                       "time_max_s")})
     own = [r for r in rows if "cuts_to_solve" in r]
     todo = sum(r["cuts_to_solve"] for r in own)
     rel = sum(r["relevance_to_solve_count"] for r in own)
@@ -460,20 +466,33 @@ def _plan_extractions(runs: Sequence[SweepRun], board, plan: S.ChannelPlan, stac
     seconds = math.fsum(r["time_s"] for r in own)
     each = ", ".join(f"{r['run']} {r['cuts_to_solve']}" for r in own)
     reuse = len([r for r in rows if r.get("extraction_from")])
+    ranged = [r for r in own if "total_to_solve_max_count" in r]
+    target = {} if not ranged else {key: sum(r[key] for r in ranged) for key in
+                                    ("calibration_4h_to_solve_count", "calibration_reps_to_solve_count",
+                                     "window_growth_to_solve_count", "total_to_solve_count",
+                                     "total_to_solve_max_count")}
+    if ranged:
+        target["time_max_s"] = math.fsum(r["time_max_s"] for r in ranged)
     text = (f"{plan.name}: sweep of {len(rows)} run(s) ({', '.join(kinds)} around the nominal), its "
-            f"extractions before any run: at most {todo} cut(s) to solve ({each}; cuts shared by runs are "
-            f"counted in each; window growth and subdivision can add cuts)"
+            f"extractions before any run: {'' if ranged else 'at most '}{todo} cut(s) to solve ({each}; cuts "
+            f"shared by runs are counted in each"
+            + ("" if ranged else "; window growth and subdivision can add cuts") + ")"
             + (f" and {rel} relevance-distance cut(s) (section merging)" if rel else "")
             + (f" and {skins} skin factor(s) for the loss estimates, {quick} more on the 4h mesh"
                if skins or quick else "")
-            + f", about {seconds:.0f} s in one process; {budget.text}"
+            + (f"; the cells' calibration: about {target['calibration_4h_to_solve_count']} 4h solve(s) and "
+               f"{target['calibration_reps_to_solve_count']} quick representative(s); about "
+               f"{target['total_to_solve_count']} solve(s) in all, at most "
+               f"{target['total_to_solve_max_count']}, about {seconds:.0f} s and at most "
+               f"{target['time_max_s']:.0f} s in one process; {budget.text}" if ranged
+               else f", about {seconds:.0f} s in one process; {budget.text}")
             + "".join(f"; {w} worker(s) used: {why}" + (f"; warning: {warn}" if warn else "")
                       for w, why, warn in dict.fromkeys((r["workers"], r["workers_why"], r["workers_warning"])
                                                         for r in own))
             + (f"; {reuse} run(s) reuse the nominal's extraction (a buffer with another edge "
                "through the cache)" if reuse else ""))
     total = {"cuts_to_solve": todo, "relevance_to_solve_count": rel, "loss_solves_count": skins,
-             "loss_quick_solves_count": quick, "time_s": seconds}
+             "loss_quick_solves_count": quick, "time_s": seconds, **target}
     return ({"runs": rows, "total": total, "text": text}, variants, walks)
 
 

@@ -214,6 +214,11 @@ def test_a_dielectric_sweep_solves_its_skin_factors_once_and_the_estimate_says_s
     assert est["total"]["loss_solves_count"] == rows["nominal"] == len(solved)
     assert est["total"]["loss_quick_solves_count"] == len(quick) > 0
     assert "skin factor(s) for the loss estimates" in est["text"]
+    total = est["total"]                             # the calibration and the range, counted too
+    assert total["calibration_reps_to_solve_count"] > 0
+    assert total["total_to_solve_count"] <= total["total_to_solve_max_count"]
+    assert "the cells' calibration: about" in est["text"]
+    assert f"at most {total['total_to_solve_max_count']}, about" in est["text"]
     solved.clear()
     quick.clear()
     again = TW._solve(path, sweep=["stackup_variants"], target_pct=5, workers=1, out_dir=tmp_path / "again")
@@ -231,7 +236,8 @@ def test_a_solve_s_estimate_counts_the_skin_factors(tmp_path):
     assert est["total_to_solve_count"] == (est["cuts_to_solve"] + est["relevance_to_solve_count"]
                                            + est["range_solves_count"] + est["loss_quick_solves_count"]
                                            + est["loss_solves_count"] + est["calibration_4h_to_solve_count"]
-                                           + est["calibration_reps_to_solve_count"])
+                                           + est["calibration_reps_to_solve_count"]
+                                           + est["window_growth_to_solve_count"])
     assert "skin factors" in est["text"]
     said.clear()
     TW._solve(path, out_dir=tmp_path / "b", said=lambda c, e: said.append(e))
