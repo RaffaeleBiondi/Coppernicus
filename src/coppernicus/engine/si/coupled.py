@@ -67,6 +67,7 @@ from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 import shapely
+import shapely.ops
 
 from coppernicus.engine.si.coupling_error import MatrixErrors, cut_features, kf_matrix, matrix_errors
 from coppernicus.engine.si.extract import (
@@ -1154,6 +1155,37 @@ def coupled_geometry(members: Mapping[str, Sequence[PathCutter]], *, window_mm: 
                            tuple(_twice(first, lost, sections)),
                            tuple(tuple(c.default.track_length_mm for c in members[n]) for n in names),
                            without)
+
+
+def within_reach(members: Mapping[str, Sequence[PathCutter]], name: str, path: int, start_mm: float,
+                 end_mm: float, *, window_mm: Optional[float] = None) -> Tuple[str, ...]:
+    """The other members with track no further from the stretch [``start_mm``, ``end_mm``] of ``name``'s path
+    ``path`` than lines are coupled (centre-lines; :func:`coupled_geometry`'s ``window_mm`` and 15 heights,
+    the larger of the two lines' there), on any layer and at any angle. The stretch may be a point, or hold
+    pads and vias."""
+    nets = {c.net for cs in members.values() for c in cs}
+    own = members[name][path]
+    parts = []
+    for e, forward, off in own.track_pieces:
+        lo, hi = max(start_mm - off, 0.0), min(end_mm - off, e.length_mm)
+        if hi < lo - _TOL_MM or e.length_mm <= 0.0:
+            continue
+        lo, hi = lo / e.length_mm, max(hi, lo) / e.length_mm
+        if not forward:
+            lo, hi = 1.0 - hi, 1.0 - lo
+        parts.append(shapely.ops.substring(_edge_line(e), min(lo, 1.0), min(hi, 1.0), normalized=True))
+    if not parts:
+        return ()
+    here = shapely.union_all(parts)
+    heights = line_heights(own, nets)
+    there = [x for x in heights if x.start_mm <= end_mm + _TOL_MM and x.end_mm >= start_mm - _TOL_MM]
+    h = max((x.height_mm for x in there or heights), default=0.0)
+
+    def near(st: _Strip) -> bool:
+        window = DEFAULT_WINDOW_H_FACTOR * max(h, st.height) if window_mm is None else window_mm
+        return shapely.distance(here, _edge_line(st.edge)) <= REACH_SHARE * window
+    return tuple(n for n, cs in members.items() if n != name
+                 and any(near(st) for k, c in enumerate(cs) for st in _strips(n, k, c, nets)))
 
 
 def _over_holes(members: Mapping[str, Sequence[PathCutter]]) -> List[str]:

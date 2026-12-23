@@ -42,10 +42,11 @@ def strips(nets, spans=None, pitch=PITCH):
             for k, n in enumerate(nets)}
 
 
-def project(folder, nets=QUAD, *, pair=None, lines=None, extra=None, pairs=None, without=(), **group):
+def project(folder, nets=QUAD, *, pair=None, lines=None, extra=None, pairs=None, without=(),
+            planes=STRIP["planes"], **group):
     """Striplines ``nets`` with a channel each but for ``without``, the pair PAIR and the group G on it."""
     lines = lines or strips(nets)
-    board = SY.lines_board("si_xt_pair", lines, extra=extra, **STRIP)
+    board = SY.lines_board("si_xt_pair", lines, extra=extra, planes=planes)
     SY.save_snapshot(board, folder / "board.kipi.json")
     channels = [confirmed({k: v for k, v in channel(i, n).items() if k != "stimulus"})
                 for i, n in enumerate(lines, 1) if n not in without]
@@ -297,3 +298,27 @@ def test_a_fail_without_the_neighbour_pair_stays_one_with_the_real_engine(tmp_pa
     for r in higher["runs_pair_still"]:
         low, high = band(higher, r)
         assert low < limit < high                                  # the band lies across the limit
+
+
+# ---------------------------------------------------------------------- a split plane under a pair
+
+SPLIT = [(-5.0, 15.0), (16.0, 65.0)]
+
+
+@pytest.mark.parametrize("group", [
+    {}, {"victim": "A", "aggressors": [{"channel": "PAIR", "direction": "rise"}]}])
+@pytest.mark.parametrize("rects", [[(-5.0, 65.0)], SPLIT])
+def test_a_split_plane_under_a_pair_is_no_pass(tmp_path, group, rects):
+    """On F.Cu over In1.Cu, In2.Cu whole; a pair as the victim, and as the only aggressor."""
+    def extra(b):
+        for x0, x1 in rects:
+            SY._si_plane(b, SY.IN1, (x0, -15.0, x1, 15.0))
+        SY._si_plane(b, SY.IN2, (-5.0, -15.0, 65.0, 15.0))
+    lines = {n: [(SY.F, ((0.0, 0.7 * k), (LENGTH_MM, 0.7 * k)))] for k, n in enumerate(("A", "P", "N"))}
+    g = solve(project(tmp_path, lines=lines, planes=(), extra=extra, limits={"noise_peak_v": 5.0}, **group))
+    split = [d for d in g["doubts"] if "plane split" in d]
+    if rects is SPLIT:
+        assert g["verdict"] == "not_judged" and {n for n in "APN" if any(
+            f"channel {n}," in d for d in split)} == set("APN")
+    else:
+        assert g["doubts"] == [] and (group or g["verdict"] == "pass")
