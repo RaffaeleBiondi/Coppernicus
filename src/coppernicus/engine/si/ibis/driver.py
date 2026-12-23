@@ -137,8 +137,33 @@ precedence (section 7.2): [Package Model] > [Pin] R/L/C > [Package]; a [Define P
 its matrices' diagonal entries, with a warning when the mutual terms (which 0.6 ignores) are not
 zero.
 
+ECL models (Model_type Input_ECL, Output_ECL, I/O_ECL, 3-state_ECL) differ in three places (IBIS 8.0):
+
+* [Pulldown] is Vcc-relative like [Pullup], Vtable = Vcc − Voutput (section 6.1, the tables' "Other
+  Notes": for ECL models "in both of these cases, the data are referenced to the Vcc supply voltage"),
+  and the two structures "share the same power reference terminal" ([Composite Current]). Both refer to
+  the [Pullup Reference], else the [Voltage Range]; a [Pulldown Reference] at another voltage is not
+  used, with a warning. The output is an emitter follower: both structures source current, and only a
+  load to a lower voltage pulls the pad down (:mod:`.ecl` checks that the circuit has one);
+* the [Ramp] load of both edges is R_load to Vterm = Vcc − 2 V (section 9, 3) b);
+* between its two states an emitter follower is not two structures half on: its base moves, and its I-V
+  curve with it, along the voltage axis. So one unknown Ku(t) (Kd = 1 − Ku) moves and blends the two
+  tables, D being the voltage between them (:func:`_ecl_shift_v`)::
+
+      I_in = Ku·I_pu(Vt − D(1 − Ku)) + Kd·I_pd(Vt + D(1 − Kd)),   Vt = Vcc − V
+
+  which is each table itself in its own state, and one curve sliding by D when the two are the same curve.
+  Ku(t) is found from the same KCL (bisection: the current rises with Ku; several waveforms: their
+  equations summed); where the output is cut off and the KCL says nothing, Ku = 0. Ku·I_pu + Kd·I_pd with
+  tables that stay in place reproduces the file's own load as well, but in another one it moved the 50 %
+  crossing of a synthetic follower by up to 38 % of its 20-80 % time, the rising and the falling edge in
+  opposite directions: a false skew in a pair (``tests/si_refs/ecl_truth.py``). In the element the two
+  rails of the tables are sources that move with Ku. It is flagged ``reduced_accuracy``: the file does not
+  say that its output is a follower with a stiff base.
+
 Refused, with the reason (IbisDriverError): a model listed unsupported by the parser; a driver type
-other than Output, I/O, 3-state (a receiver: Input, I/O, 3-state); a driver without [Pullup] or
+other than Output, I/O, 3-state or their ECL forms (a receiver: Input, I/O, 3-state or theirs); an ECL
+driver whose tables do not source current into its own [Ramp] load; a driver without [Pullup] or
 [Pulldown]; an I-V table whose voltages do not strictly increase (not reordered); waveforms with
 R_dut/L_dut/C_dut (section 6.1 Note: "strongly discouraged"; not supported in 0.6); no waveform
 and no [Ramp]; a singular KCL system.
@@ -158,6 +183,7 @@ from scipy.optimize import brentq
 from coppernicus.engine.si.circuit import (
     GROUND,
     Capacitor,
+    Dc,
     Inductor,
     Pwl,
     Resistor,
@@ -170,8 +196,9 @@ from .model import Component, Corners, IVTable, Model, PackageModel, Waveform
 
 CORNERS = ("typ", "min", "max")
 EDGES = ("rising", "falling")
-DRIVER_TYPES = ("output", "i/o", "3-state")
-RECEIVER_TYPES = ("input", "i/o", "3-state")
+ECL_TYPES = ("input_ecl", "output_ecl", "i/o_ecl", "3-state_ecl")
+DRIVER_TYPES = ("output", "i/o", "3-state", "output_ecl", "i/o_ecl", "3-state_ecl")
+RECEIVER_TYPES = ("input", "i/o", "3-state", "input_ecl", "i/o_ecl", "3-state_ecl")
 
 #: An edge has settled once its Ku and Kd are within this of their final values (dimensionless).
 SETTLED_K = 1e-3
@@ -198,10 +225,18 @@ EXTRACTION_SUBSTEPS = 16
 MAX_EXTRACTION_POINTS = 1_000_000
 #: [Ramp] R_load when the file gives none (IBIS 8.0 section 6.1 [Ramp]: "the default 50-ohm load").
 DEFAULT_R_LOAD_OHM = 50.0
+#: An ECL output's termination voltage below its supply (IBIS 8.0 section 9, 3) b: "Vterm = VCC - 2 V").
+ECL_VTERM_DROP_V = 2.0
 
 _TABLES = (("pullup", "[Pullup]"), ("pulldown", "[Pulldown]"), ("power_clamp", "[POWER Clamp]"),
            ("gnd_clamp", "[GND Clamp]"))
 _PIECES = ("pullup", "pulldown", "power_clamp", "gnd_clamp")
+
+
+#: Why an ECL driver is flagged ``reduced_accuracy``.
+ECL_REASON = ("ECL output taken as an emitter follower whose base moves between its two states: Ku from one "
+              "KCL equation, its two tables moved along the voltage axis and blended (the file does not give "
+              "what the output does between its states in another load)")
 
 
 class IbisDriverError(ValueError):
@@ -247,13 +282,28 @@ class Buffer:
     c_comp: CComp
     assumptions: tuple = ()
     warnings: tuple = ()
+    ecl_shift_v: float = 0.0              # an ECL model's D (module docstring); 0 for any other
+
+    @property
+    def ecl(self) -> bool:
+        """An ECL model: its [Pulldown] table is Vcc-relative (module docstring)."""
+        return self.model_type.lower() in ECL_TYPES
+
+    def ramp_load_v(self, edge: str) -> float:
+        """The voltage the [Ramp] load of ``edge`` goes to (IBIS 8.0 section 9, 3) b): GND for the rising
+        edge and POWER for the falling one; Vcc - 2 V for both edges of an ECL model."""
+        if self.ecl:
+            return self.pullup_ref_v - ECL_VTERM_DROP_V
+        return 0.0 if edge == "rising" else self.power_v
 
     def table_currents_a(self, v_pad_v) -> dict:
         """Each table's current into the pin at the pad voltages (A), at its own table voltage
-        (Vcc-relative for the pull-up and power clamp), Ku and Kd not applied."""
+        (Vcc-relative for the pull-up and power clamp, and an ECL model's pull-down), Ku and Kd not
+        applied."""
         v = np.asarray(v_pad_v, dtype=float)
         out = {}
-        for key, ref, rel in (("pullup", self.pullup_ref_v, True), ("pulldown", self.pulldown_ref_v, False),
+        for key, ref, rel in (("pullup", self.pullup_ref_v, True),
+                              ("pulldown", self.pulldown_ref_v, self.ecl),
                               ("power_clamp", self.power_clamp_ref_v, True),
                               ("gnd_clamp", self.gnd_clamp_ref_v, False)):
             table = getattr(self, f"{key}_v_a")
@@ -264,7 +314,16 @@ class Buffer:
     def pad_current_a(self, v_pad_v, ku: float, kd: float) -> np.ndarray:
         """Static current into the pin: Ku·I_pu + Kd·I_pd + I_pc + I_gc (each clamp once)."""
         c = self.table_currents_a(v_pad_v)
+        if self.ecl:
+            return self.ecl_current_a(v_pad_v, ku, kd) + c["power_clamp"] + c["gnd_clamp"]
         return ku * c["pullup"] + kd * c["pulldown"] + c["power_clamp"] + c["gnd_clamp"]
+
+    def ecl_current_a(self, v_pad_v, ku, kd) -> np.ndarray:
+        """An ECL model's output structures alone: the two tables moved by D and blended (module
+        docstring)."""
+        x = self.pullup_ref_v - np.asarray(v_pad_v, dtype=float)
+        return (ku * _pwl(*self.pullup_v_a, x - self.ecl_shift_v * (1.0 - ku))
+                + kd * _pwl(*self.pulldown_v_a, x + self.ecl_shift_v * (1.0 - kd)))
 
     def dc_pad_voltage_v(self, ku: float, kd: float, r_ohm: float, v_load_v: float) -> float:
         """The DC pad voltage with constant Ku, Kd into ``r_ohm`` to ``v_load_v`` (brentq; the pad
@@ -423,7 +482,18 @@ def resolve_buffer(model: Model, corner: str, *, c_comp_column: Optional[str] = 
 
     pu_ref = ref("pullup_reference_v", "Pullup Reference", vr, tables["pullup"] is not None)
     pc_ref = ref("power_clamp_reference_v", "POWER Clamp Reference", vr, tables["power_clamp"] is not None)
-    pd_ref = ref("pulldown_reference_v", "Pulldown Reference", 0.0, False)
+    ecl = model.model_type.lower() in ECL_TYPES
+    if ecl:
+        pd_ref = pu_ref
+        given = _corner_value(model.pulldown_reference_v, corner,
+                              f"model {model.name!r} [Pulldown Reference]", warns)
+        if given is not None and tables["pulldown"] is not None and not math.isclose(given, pu_ref,
+                                                                                     abs_tol=1e-9):
+            warns.append(f"model {model.name!r}: [Pulldown Reference] {given:g} V is not used: an ECL "
+                         f"model's [Pulldown] table refers to the supply of its [Pullup] ({pu_ref:g} V at "
+                         f"the {corner} corner; IBIS 8.0 section 6.1)")
+    else:
+        pd_ref = ref("pulldown_reference_v", "Pulldown Reference", 0.0, False)
     gc_ref = ref("gnd_clamp_reference_v", "GND Clamp Reference", 0.0, False)
     power = vr if vr is not None else pu_ref
     c_comp = _c_comp(model, corner, c_comp_column, warns)
@@ -431,14 +501,41 @@ def resolve_buffer(model: Model, corner: str, *, c_comp_column: Optional[str] = 
     notes.insert(0, f"model {model.name!r} ({model.model_type}) at the {corner} corner (IBIS 8.0 section 9: "
                     "min = slow/weak, max = fast/strong): I-V tables of that column, piecewise linear, "
                     f"extrapolated linearly; [Pullup]/[POWER Clamp] Vcc-relative to {pu_ref:g} / {pc_ref:g} "
-                    f"V, [Pulldown]/[GND Clamp] relative to {pd_ref:g} / {gc_ref:g} V; the clamps always "
+                    + (f"V, [Pulldown] Vcc-relative too (an ECL model) to {pd_ref:g} V, [GND Clamp] relative "
+                       f"to {gc_ref:g} V; the clamps always " if ecl else
+                       f"V, [Pulldown]/[GND Clamp] relative to {pd_ref:g} / {gc_ref:g} V; the clamps "
+                       "always ") +
                     "present and [Pullup]/[Pulldown] taken as the enabled minus the 3-stated buffer "
                     "(section 6.1), so each clamp is counted once"
                     + (f"; absent tables (zero current): {', '.join(absent)}" if absent else ""))
     notes.append(f"die capacitance: {c_comp.reason}")
+    shift = _ecl_shift_v(tables["pullup"], tables["pulldown"]) if ecl else 0.0
     return Buffer(model.name, model.model_type, corner, tables["pullup"], tables["pulldown"],
                   tables["power_clamp"], tables["gnd_clamp"], pu_ref, pd_ref, pc_ref, gc_ref, float(power),
-                  c_comp, tuple(notes), tuple(warns))
+                  c_comp, tuple(notes), tuple(warns), shift)
+
+
+def _ecl_shift_v(pullup: Optional[tuple], pulldown: Optional[tuple]) -> float:
+    """D of an ECL model: how much further below Vcc the low state's table reaches the same currents as the
+    high state's, the mean at a quarter, a half and all of 20 mA (about what the high state sources into 50
+    ohm to Vcc - 2 V), or of the most both tables reach when that is less. 0 when a table is absent or sources
+    nothing."""
+    if pullup is None or pulldown is None:
+        return 0.0
+    top = min(20e-3, *(0.999 * float(-t[1].min()) for t in (pullup, pulldown)))
+    if not top > 0.0:
+        return 0.0
+    out = []
+    for i in (0.25 * top, 0.5 * top, top):
+        at = []
+        for v, cur in (pullup, pulldown):
+            hit = np.flatnonzero(-cur >= i)
+            k = int(hit[0]) if hit.size else 0
+            if k == 0:
+                return 0.0
+            at.append(v[k - 1] + (v[k] - v[k - 1]) * (i + cur[k - 1]) / (cur[k - 1] - cur[k]))
+        out.append(at[1] - at[0])
+    return float(np.mean(out))
 
 
 # ---------------------------------------------------------------------------------- extraction
@@ -447,11 +544,12 @@ def resolve_buffer(model: Model, corner: str, *, c_comp_column: Optional[str] = 
 class EdgeSwitching:
     """Ku(t), Kd(t) of one edge at one corner, at ``times_s`` (s since the stimulus; a time may appear
     twice: a value jump, the first value before it). ``method``: "two_waveforms" | "least_squares"
-    | "one_waveform" | "ramp"; ``waveforms_used``; ``condition_max`` the largest 2-norm condition
-    number of the per-time-point KCL systems (None for one equation); ``settle_s`` the time after
-    which Ku and Kd stay within :data:`SETTLED_K` of their final values; ``reduced_accuracy_reason``
-    None for two or more waveforms; ``table_t0_s`` the waveform-table time taken as the stimulus (the
-    tables' first time: a table time t is ``t - table_t0_s`` after the stimulus; 0 for [Ramp]);
+    | "one_waveform" | "ramp" | "follower" (an ECL model); ``waveforms_used``; ``condition_max`` the
+    largest 2-norm condition number of the per-time-point KCL systems (None for one equation); ``settle_s``
+    the time after which Ku and Kd stay within :data:`SETTLED_K` of their final values;
+    ``reduced_accuracy_reason`` None for two or more waveforms (never None for an ECL model);
+    ``table_t0_s`` the waveform-table time taken as the stimulus (the tables' first time: a table time t is
+    ``t - table_t0_s`` after the stimulus; 0 for [Ramp]);
     ``ramp_check`` the file's own [Ramp] against its waveform into the [Ramp] load
     (:func:`ramp_consistency`), None when there is nothing to compare."""
 
@@ -605,9 +703,9 @@ def _first_crossing(t: np.ndarray, v: np.ndarray, level: float, rising: bool) ->
 def ramp_consistency(model: Model, buffer: Buffer, edge: str) -> Optional[RampCheck]:
     """The model's [Ramp] at the buffer's corner against its first waveform table of ``edge`` whose
     fixture is the [Ramp] load (IBIS 8.0 section 9, 3) b: R_load, default 50 ohm, to GND for the
-    rising edge, to POWER for the falling edge; no C_fixture, L_fixture or R/L/C_dut), from the
-    file's tables only. None when the model has no [Ramp], the corner's [Ramp] entry is NA, or no
-    table has that fixture and data at the corner.
+    rising edge, to POWER for the falling edge, to Vcc - 2 V for both of an ECL model; no C_fixture,
+    L_fixture or R/L/C_dut), from the file's tables only. None when the model has no [Ramp], the corner's
+    [Ramp] entry is NA, or no table has that fixture and data at the corner.
 
     The table's 20-80 % dV/dt: 0.6 x its swing (first to last row, the DC states section 6.1 asks
     the rows to start and end at) over the time between its first crossings of the 20 % and 80 %
@@ -624,7 +722,7 @@ def ramp_consistency(model: Model, buffer: Buffer, edge: str) -> Optional[RampCh
     if rate is None or not (rate.dv_v > 0.0 and rate.dt_s > 0.0):
         return None
     r_load = DEFAULT_R_LOAD_OHM if model.ramp.r_load_ohm is None else float(model.ramp.r_load_ohm)
-    v_load = 0.0 if edge == "rising" else buffer.power_v
+    v_load = buffer.ramp_load_v(edge)
     tables = model.rising_waveforms if edge == "rising" else model.falling_waveforms
     for j, w in enumerate(tables):
         if (w.c_fixture_f or w.l_fixture_h or w.r_dut_ohm or w.l_dut_h or w.c_dut_f
@@ -754,12 +852,13 @@ def extract_switching(model: Model, buffer: Buffer, edge: str) -> EdgeSwitching:
     if grid[0] != 0.0:
         notes.append(f"{tag}: the tables start at {grid[0]:.6g} s, taken as the stimulus (section 6.1: the "
                      "first line is the reference point in time)")
-    rows_a, rows_b = [], []
+    rows_a, rows_b, pads = [], [], []
     for t, v, r, v_fix, c_fix, l_fix in waves:
         vg, dg = _waveform_on_grid(grid, t, v)
         ig = _fixture_current(grid, vg, dg, r, v_fix, c_fix, l_fix)
         cur = buffer.table_currents_a(vg)
         rows_a.append(np.stack([cur["pullup"], cur["pulldown"]], axis=1))
+        pads.append(vg)
         rows_b.append(ig - cur["power_clamp"] - cur["gnd_clamp"] - buffer.c_comp.total_f * dg)
     a = np.stack(rows_a, axis=1)                       # (time, waveform, [pull-up, pull-down])
     b = np.stack(rows_b, axis=1)
@@ -768,7 +867,14 @@ def extract_switching(model: Model, buffer: Buffer, edge: str) -> EdgeSwitching:
     kcl = ("per-time-point KCL of each waveform's fixture (Wang & Tan 1999): Ku·I_pu + Kd·I_pd = fixture "
            f"current - clamps - C_comp·dV/dt, C_comp {buffer.c_comp.total_f:.6g} F, dV/dt of the PCHIP "
            "through the table")
-    if n == 1:
+    if buffer.ecl:
+        ku = _follower_ku(buffer, np.stack(pads, axis=1), b)
+        kd = 1.0 - ku
+        reason = f"{tag}: {ECL_REASON}"
+        notes.append(f"{tag}: per-time-point KCL of the waveform's fixture ({n} waveform(s), summed), C_comp "
+                     f"{buffer.c_comp.total_f:.6g} F; the two tables {buffer.ecl_shift_v:.4g} V apart")
+        method, cond = "follower", None
+    elif n == 1:
         den = a[:, 0, 0] - a[:, 0, 1]
         scale = np.maximum(np.abs(a[:, 0, 0]), np.abs(a[:, 0, 1]))
         bad = np.flatnonzero(np.abs(den) <= 1e-12 * np.maximum(scale, 1e-30))
@@ -807,6 +913,25 @@ def extract_switching(model: Model, buffer: Buffer, edge: str) -> EdgeSwitching:
                          tuple(warns), float(grid[0]), check)
 
 
+def _follower_ku(buffer: Buffer, v: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """Ku of an ECL output at each time (module docstring): the pads' voltages ``v`` and the currents its
+    structures must carry into them ``target``, both (time, waveform). Bisection on the summed current,
+    which only falls (more is sourced) as Ku rises; Ku stays within [-0.25, 1.25] (tables and waveforms are
+    rounded)."""
+    want = target.sum(axis=1)
+
+    def current(ku: np.ndarray) -> np.ndarray:
+        return buffer.ecl_current_a(v, ku[:, None], 1.0 - ku[:, None]).sum(axis=1)
+    lo, hi = np.full(want.shape, -0.25), np.full(want.shape, 1.25)
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        more = current(mid) > want
+        lo, hi = np.where(more, mid, lo), np.where(more, hi, mid)
+    ku = 0.5 * (lo + hi)
+    nothing = -1e-3 * ecl_test_levels(buffer).i_low_a      # A: cut off, whatever Ku is below this one
+    return np.where((want > nothing) & (current(np.zeros(want.shape)) > nothing), 0.0, ku)
+
+
 def _ramp_switching(model: Model, buffer: Buffer, edge: str, tag: str, notes: list,
                     warns: list) -> EdgeSwitching:
     if model.ramp is None:
@@ -824,7 +949,7 @@ def _ramp_switching(model: Model, buffer: Buffer, edge: str, tag: str, notes: li
     if r_load is None:
         r_load = DEFAULT_R_LOAD_OHM
         notes.append(f"{tag}: [Ramp] R_load absent: {DEFAULT_R_LOAD_OHM:g} ohm (section 6.1 default)")
-    v_load = 0.0 if edge == "rising" else buffer.power_v
+    v_load = buffer.ramp_load_v(edge)
     start, end = ((0.0, 1.0), (1.0, 0.0)) if edge == "rising" else ((1.0, 0.0), (0.0, 1.0))
     vi = buffer.dc_pad_voltage_v(*start, r_load, v_load)
     vf = buffer.dc_pad_voltage_v(*end, r_load, v_load)
@@ -839,6 +964,17 @@ def _ramp_switching(model: Model, buffer: Buffer, edge: str, tag: str, notes: li
     v = np.concatenate([[vi], v, [vf]])
     dvdt = np.concatenate([[0.0], dvdt, [0.0]])
     c = buffer.table_currents_a(v)
+    if buffer.ecl:
+        want = (v_load - v) / r_load - c["power_clamp"] - c["gnd_clamp"] - buffer.c_comp.total_f * dvdt
+        ku = _follower_ku(buffer, v[:, None], want[:, None])
+        reason = (f"{tag}: [Ramp] only (no waveform): the pad waveform into {r_load:g} ohm to {v_load:g} V "
+                  f"(IBIS 8.0 section 9, 3) b) taken as a straight line from {vi:.6g} V to {vf:.6g} V at the "
+                  f"[Ramp] slope {abs(slope):.6g} V/s ({duration:.6g} s), starting at the stimulus; "
+                  f"{ECL_REASON}")
+        notes.append(reason)
+        _excursion(ku, 1.0 - ku, tag, notes, warns)
+        return EdgeSwitching(edge, times, ku, 1.0 - ku, "ramp", 0, None, float(duration), reason,
+                             tuple(notes), tuple(warns))
     a0, a1 = c["pullup"], c["pulldown"]
     rhs = (v_load - v) / r_load - c["power_clamp"] - c["gnd_clamp"] - buffer.c_comp.total_f * dvdt
     den = a0 - a1
@@ -990,10 +1126,42 @@ def driver_model(model: Model, corner: str, *, c_comp_column: Optional[str] = No
                               f"{'; '.join(model.unsupported)}")
     if model.model_type.lower() not in DRIVER_TYPES:
         raise IbisDriverError(f"model {model.name!r} has Model_type {model.model_type}: a driver must be "
-                              "Output, I/O or 3-state in 0.6")
+                              "Output, I/O or 3-state in 0.6, or one of their ECL forms")
     buffer = resolve_buffer(model, corner, c_comp_column=c_comp_column)
+    if buffer.ecl and buffer.pullup_v_a is not None and buffer.pulldown_v_a is not None:
+        ecl_test_levels(buffer)
     return DriverModel(buffer, extract_switching(model, buffer, "rising"),
                        extract_switching(model, buffer, "falling"))
+
+
+@dataclass(frozen=True)
+class EclLevels:
+    """An ECL output's DC levels in its [Ramp] load (V), and the currents it sources there (A)."""
+
+    v_low_v: float
+    v_high_v: float
+    i_low_a: float
+    i_high_a: float
+
+
+def ecl_test_levels(buffer: Buffer) -> EclLevels:
+    """The DC levels of an ECL ``buffer`` in the load its type is measured in, 50 ohm to Vcc - 2 V (IBIS 8.0
+    section 9, 3) b). Raises :class:`IbisDriverError` when the tables source no current there or the high
+    level is not the higher one: then they are not the tables of an ECL output (e.g. a [Pulldown] written
+    relative to ground)."""
+    r, vt = DEFAULT_R_LOAD_OHM, buffer.ramp_load_v("rising")
+    try:
+        low, high = (buffer.dc_pad_voltage_v(*k, r, vt) for k in ((0.0, 1.0), (1.0, 0.0)))
+        found = "" if high > low > vt else (f"a low level of {low:.4g} V and a high level of {high:.4g} V; "
+                                            f"both must be above {vt:g} V")
+    except IbisDriverError as e:
+        found = f"no level ({e})"
+    if found:
+        raise IbisDriverError(f"model {buffer.model_name!r} ({buffer.corner}): its tables are not those of "
+                              f"an ECL output: into {r:g} ohm to {vt:g} V (Vcc - {ECL_VTERM_DROP_V:g} V) "
+                              f"they give {found}. Check that [Pullup] and [Pulldown] are both relative to "
+                              "Vcc")
+    return EclLevels(low, high, (low - vt) / r, (high - vt) / r)
 
 
 # ----------------------------------------------------------------------------------- package
@@ -1133,6 +1301,16 @@ def _package_chain(name: str, pin: str, package: Optional[LumpedPackage]):
     return die, nodes, elements, notes, list(package.warnings)
 
 
+def ecl_rail_wave(buffer: Buffer, key: str, k):
+    """The rail (V) an ECL model's ``key`` table ("pullup", "pulldown") refers to while its coefficient is
+    ``k`` (a Dc or Pwl): Vcc in the table's own state, moved by D on the way to the other."""
+    way = -buffer.ecl_shift_v if key == "pullup" else buffer.ecl_shift_v
+
+    def rail(x: float) -> float:
+        return float(buffer.pullup_ref_v + way * (1.0 - x))
+    return Dc(rail(k.level)) if isinstance(k, Dc) else Pwl(k.times_s, tuple(rail(x) for x in k.levels))
+
+
 def _buffer_network(name: str, die: str, buffer: Buffer, nodes: list, elements: list, *, ku=None,
                     kd=None) -> None:
     """Append the buffer's rails, tables and C_comp between ``die`` and its references (the pull-up
@@ -1158,6 +1336,12 @@ def _buffer_network(name: str, die: str, buffer: Buffer, nodes: list, elements: 
         if table is None or (key in ("pullup", "pulldown") and k is None):
             continue
         v, i = tuple(float(x) for x in table[0]), tuple(float(x) for x in table[1])
+        if buffer.ecl and k is not None:                  # its own rail, moving with k (module docstring)
+            node = f"{name}.r{key}"
+            nodes.append(node)
+            elements.append(VoltageSource(f"{name}.R{key}", node, GROUND, ecl_rail_wave(buffer, key, k)))
+            elements.append(TableConductance(f"{name}.{key}", node, die, v, tuple(-x for x in i), k=k))
+            continue
         ref = refs[key]()
         if key in ("pullup", "power_clamp"):              # Vcc-relative: current rail -> pad = -I
             elements.append(TableConductance(f"{name}.{key}", ref, die, v, tuple(-x for x in i), k=k))
@@ -1221,7 +1405,7 @@ def ibis_receiver(name: str, pin: str, model: Model, corner: str, *, package: Op
                               f"{'; '.join(model.unsupported)}")
     if model.model_type.lower() not in RECEIVER_TYPES:
         raise IbisDriverError(f"model {model.name!r} has Model_type {model.model_type}: a receiver must be "
-                              "Input, I/O or 3-state in 0.6")
+                              "Input, I/O or 3-state in 0.6, or one of their ECL forms")
     buffer = resolve_buffer(model, corner, c_comp_column=c_comp_column)
     die, nodes, elements, notes, warns = _package_chain(name, pin, package)
     _buffer_network(name, die, buffer, nodes, elements)
@@ -1261,12 +1445,13 @@ def waveform_fixture(name: str, pin: str, waveform: Waveform, corner: str) -> Su
 
 def ramp_load(name: str, pin: str, buffer: Buffer, edge: str, r_load_ohm: float) -> Subcircuit:
     """The [Ramp] test load of an Output, I/O or 3-state model (IBIS 8.0 section 9, 3) b): ``r_load_ohm``
-    to GND for the rising edge, to POWER (``buffer.power_v``) for the falling edge."""
+    to GND for the rising edge, to POWER (``buffer.power_v``) for the falling edge; of an ECL model:
+    to Vcc - 2 V for both."""
     if edge not in EDGES:
         raise IbisDriverError(f"edge must be 'rising' or 'falling', got {edge!r}")
     if not (math.isfinite(r_load_ohm) and r_load_ohm > 0.0):
         raise IbisDriverError(f"R_load must be finite and > 0, got {r_load_ohm!r}")
-    v_load = 0.0 if edge == "rising" else buffer.power_v
+    v_load = buffer.ramp_load_v(edge)
     nodes, elements = [], []
     far = GROUND
     if v_load != 0.0:

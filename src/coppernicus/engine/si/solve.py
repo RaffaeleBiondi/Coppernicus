@@ -358,9 +358,12 @@ def _corner(c, corner: str) -> Optional[float]:
 def _full_swing_tables(model, edge: str, corner: str) -> List[Tuple[float, str]]:
     """(20-80 % time, note) of ``edge``'s ("r" | "f") full-swing V-T table at ``corner``: the table
     whose fixture voltage is nearest the pull-down reference (rising) or the pull-up reference
-    (falling); every table of the edge when the reference is not known (said)."""
+    (falling), or, of an ECL model, Vcc - 2 V for both (its [Ramp] load, IBIS 8.0 section 9, 3) b); every
+    table of the edge when the reference is not known (said)."""
+    from coppernicus.engine.si.ibis.driver import ECL_TYPES, ECL_VTERM_DROP_V
     tables = model.rising_waveforms if edge == "r" else model.falling_waveforms
-    if edge == "r":
+    ecl = str(getattr(model, "model_type", "")).lower() in ECL_TYPES
+    if edge == "r" and not ecl:
         ref = _corner(getattr(model, "pulldown_reference_v", None), corner)
         ref = 0.0 if ref is None else ref
         what = "pull-down reference"
@@ -368,6 +371,8 @@ def _full_swing_tables(model, edge: str, corner: str) -> List[Tuple[float, str]]
         ref = _corner(getattr(model, "pullup_reference_v", None), corner)
         ref = _corner(getattr(model, "voltage_range_v", None), corner) if ref is None else ref
         what = "pull-up reference"
+        if ecl:
+            ref, what = None if ref is None else ref - ECL_VTERM_DROP_V, "termination voltage Vcc - 2 V"
     timed = []
     for w in tables:
         dt = _crossing_20_80_s(np.asarray(w.time_s, dtype=float),
@@ -428,7 +433,12 @@ def _crossing_20_80_s(t: np.ndarray, v: np.ndarray) -> Optional[float]:
 
 def ibis_swing_v(buffer) -> float:
     """An IBIS driver's nominal swing at its corner: the pull-up reference minus the pull-down
-    reference (a ``driver.Buffer``), declared."""
+    reference (a ``driver.Buffer``), declared; an ECL output's (both references are its supply): between
+    its two levels in 50 ohm to Vcc - 2 V, the load its type is measured in."""
+    if buffer.ecl:
+        from coppernicus.engine.si.ibis.driver import ecl_test_levels
+        levels = ecl_test_levels(buffer)
+        return levels.v_high_v - levels.v_low_v
     return float(buffer.pullup_ref_v) - float(buffer.pulldown_ref_v)
 
 

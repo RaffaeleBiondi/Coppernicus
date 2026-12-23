@@ -5,7 +5,7 @@ What it reads (IBIS Version 8.0, ibis.org/ver8.0; section numbers below are that
 * header (section 4): [IBIS Ver], [File Name], [File Rev], [Comment Char], and the free text of
   [Date] [Source] [Notes] [Disclaimer] [Copyright];
 * component (section 5): [Component], [Manufacturer], [Package], [Pin] (3 or 6 columns, the R/L/C
-  columns in the order of the header), [Package Model], [Model Selector];
+  columns in the order of the header), [Diff Pin], [Package Model], [Model Selector];
 * buffer (section 6.1): [Model] with Model_type, Polarity, Enable, Vinl, Vinh, Vmeas, Cref, Rref,
   Vref, C_comp or C_comp_*; [Model Spec]; [Temperature Range]; [Voltage Range]; the four
   [... Reference] keywords; [Pullup] [Pulldown] [POWER Clamp] [GND Clamp]; [Ramp] (``a/b``, R_load);
@@ -17,8 +17,8 @@ What it reads (IBIS Version 8.0, ibis.org/ver8.0; section numbers below are that
 Everything else is **listed, never dropped silently**: each unsupported keyword becomes a
 ``Diagnostic`` (``severity="unsupported"``, ``code="ibis_unsupported_keyword"``, the line number),
 its rows are swallowed with it (they never land in the previous table), and a model that needs
-one that changes its physics ([Add Submodel], [Driver Schedule], [External Model], Series or ECL
-or differential model types, ...) lists the reason in ``Model.unsupported``.
+one that changes its physics ([Add Submodel], [Driver Schedule], [External Model], Series or
+differential model types, ...) lists the reason in ``Model.unsupported``.
 
 Numbers (section 3.2 rule 8): an optional sign, digits, decimal point, exponent, then letters of
 which only the *first* is looked at, case-sensitively: ``T G M k m u n p f`` scale (so ``M`` is
@@ -64,6 +64,7 @@ from .model import (
     Component,
     Corners,
     Diagnostic,
+    DiffPin,
     IbisFile,
     IbisHeader,
     IVTable,
@@ -465,10 +466,6 @@ _UNSUPPORTED_TYPES = {
     for t in (
         "Series",
         "Series_switch",
-        "Input_ECL",
-        "Output_ECL",
-        "I/O_ECL",
-        "3-state_ECL",
         "Input_diff",
         "Output_diff",
         "I/O_diff",
@@ -487,6 +484,9 @@ _OUTPUT_TYPES = {
         "I/O_open_sink",
         "Open_source",
         "I/O_open_source",
+        "Output_ECL",
+        "I/O_ECL",
+        "3-state_ECL",
     )
 }
 _SECTION_LINE_RE = re.compile(r"(len\s*=|fork\b|endfork\b)", re.I)
@@ -1062,6 +1062,8 @@ class _TopLevel:
             self._package(i)
         elif name == "pin":
             self._pins(i)
+        elif name == "diff pin" and self.comp is not None:
+            self._diff_pins(i)
         elif name == "package model":
             # section 7.2: names a [Define Package Model] (possibly in a .pkg next to this file);
             # resolving it, and its precedence over [Pin] and [Package], is the consumer's job
@@ -1185,6 +1187,43 @@ class _TopLevel:
                 for c, t in zip(extras, tok[3:]):
                     vals[c] = parse_number(t, file=self.file, line=line, allow_na=True, keyword="pin")
             comp.pins.append(Pin(tok[0], tok[1], tok[2], vals["r_pin"], vals["l_pin"], vals["c_pin"], line))
+
+    def _diff_pins(self, i: int) -> None:
+        """[Diff Pin] (section 5): four or six columns. A row that breaks the rules is a warning and is
+        left out: the file's single-ended use does not need it."""
+        comp = self._need_comp(i, "diff pin")
+        names = {p.pin_name for p in comp.pins}
+        seen = {n for d in comp.diff_pins for n in (d.pin, d.inv_pin)}
+        for line, text in self.src.body(i, MAX_PIN_ROWS):
+            tok = text.split()
+            why, values = "", []
+            if len(tok) not in (4, 6):
+                why = f"it has {len(tok)} columns, expected 4 or 6"
+            elif tok[0] == tok[1] or not {tok[0], tok[1]} <= names:
+                why = "its two pins are not two pins of [Pin]"
+            elif {tok[0], tok[1]} & seen:
+                why = "one of its pins is already in another row"
+            else:
+                try:
+                    values = [
+                        parse_number(t, file=self.file, line=line, allow_na=True, keyword="diff pin")
+                        for t in tok[2:]
+                    ]
+                except IbisParseError as e:
+                    why = str(e)
+            if why:
+                _note(
+                    self.diags,
+                    "warning",
+                    "ibis_bad_diff_pin_row",
+                    f"[Diff Pin] row left out: {why}",
+                    self.file,
+                    line,
+                    "diff pin",
+                )
+                continue
+            seen |= {tok[0], tok[1]}
+            comp.diff_pins.append(DiffPin(tok[0], tok[1], *values, line=line))
 
     def _selector(self, i: int) -> None:
         kw = self.src.kws[i]

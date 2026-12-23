@@ -436,6 +436,18 @@ def complement(stimulus: Stimulus) -> Stimulus:
         assumptions=s.assumptions + ("inverted: every level and edge is the complement",))
 
 
+def delayed(stimulus: Stimulus, delay_s: float) -> Stimulus:
+    """The stimulus ``delay_s`` later: every edge and point moved, the start level held before them."""
+    d = _number("delay_s", delay_s, nonneg=True)
+    if d == 0.0:
+        return stimulus
+    s, wave = stimulus, stimulus.pwl
+    times, levels = tuple(t + d for t in wave.times_s), wave.levels
+    return replace(s, edges=None if s.edges is None else tuple((t + d, e) for t, e in s.edges),
+                   pwl=Pwl((0.0, *times), (levels[0], *levels)), stop_s=s.stop_s + d,
+                   assumptions=s.assumptions + (f"launched {d:.6g} s later",))
+
+
 def hold(level: str, stop_s: float) -> Stimulus:
     """A driver that holds ``level`` ("low" or "high") for the whole run: no edge."""
     if level not in ("low", "high"):
