@@ -179,6 +179,7 @@ from coppernicus.engine.si.sections import (
     GRID_MM,
     ROLE_FLOATING,
     ROLE_NEIGHBOUR,
+    Boundary,
     Cancel,
     ChannelSections,
     Cut,
@@ -188,6 +189,7 @@ from coppernicus.engine.si.sections import (
     Region,
     Section,
     SectionIssue,
+    Spans,
     check_cancelled,
 )
 from coppernicus.engine.si.skin_situations import vacuum_cut
@@ -1912,6 +1914,50 @@ def _pieces(cutter: PathCutter, window: Optional[float], a: float, b: float) -> 
     return out
 
 
+#: The end of a section's part where a stretch to extract ends (:func:`sections_within`): nothing joins there.
+STRETCH_END = "stretch_end"
+
+
+def sections_within(cutter: PathCutter, window_mm: Optional[float], stretches: Spans) -> Tuple[Section, ...]:
+    """The path's sections at ``window_mm``, cut to ``stretches`` (path spans, mm, in order and apart): each
+    part a section with its own cuts, length and its section's index. A part that ends at a stretch's end
+    says so (:data:`STRETCH_END`), so that no piece is joined over what lies between two stretches."""
+    out: List[Section] = []
+    last = -math.inf
+    for a, b in stretches:
+        if not (last <= a < b):
+            raise ValueError(f"the stretches must be in order and apart: {a:g}..{b:g} mm after {last:g} mm")
+        last = b
+        for t in cutter.sections_over(window_mm, a, b):
+            lo, hi = max(a, t.start_mm), min(b, t.end_mm)
+            if hi - lo <= EVENT_TOL_MM:
+                continue
+            if lo == t.start_mm and hi == t.end_mm:
+                out.append(t)
+                continue
+            at_lo, at_hi = lo - t.start_mm > EVENT_TOL_MM, t.end_mm - hi > EVENT_TOL_MM
+            cs, cm, ce = t.cut_start, t.cut, t.cut_end
+            if not t.uniform and (at_lo or at_hi):
+                cs = cutter.cut(lo, window_mm, toward_mm=hi) if at_lo else cs
+                ce = cutter.cut(hi, window_mm, toward_mm=lo) if at_hi else ce
+                cm = cutter.cut(0.5 * (lo + hi), window_mm)
+            pieces, at = [], t.start_mm
+            for p in t.pieces:
+                x, y = max(lo - at, 0.0), min(hi - at, p.end_mm - p.start_mm)
+                if y > x:
+                    pieces.append(replace(p, start_mm=p.start_mm + x, end_mm=p.start_mm + y))
+                at += p.end_mm - p.start_mm
+            out.append(replace(
+                t, start_mm=lo, end_mm=hi, pieces=tuple(pieces), cut_start=cs, cut=cm, cut_end=ce,
+                start=Boundary(STRETCH_END, lo) if at_lo else t.start,
+                end=Boundary(STRETCH_END, hi) if at_hi else t.end,
+                references=t.references if cm is t.cut else cutter.references(cm)))
+    for i in range(len(out) - 1):               # stretches that end on a section's end
+        if out[i + 1].start_mm - out[i].end_mm > EVENT_TOL_MM and out[i].end.kind in JOINABLE:
+            out[i] = replace(out[i], end=Boundary(STRETCH_END, out[i].end_mm))
+    return tuple(out)
+
+
 def _reaches_side_wall(cut: Cut) -> bool:
     lo, hi = cut.window_mm
     return any(c.role == ROLE_REFERENCE and (c.u0_mm <= lo + GRID_MM or c.u1_mm >= hi - GRID_MM)
@@ -2139,18 +2185,21 @@ def _stored_line(stored: Optional[dict]) -> Optional[Tuple[float, float]]:
     return float(z), float(d)
 
 
-def _relevance_plan(cutter: PathCutter, sections: Sequence[Section], check=None
+def _relevance_plan(cutter: PathCutter, sections: Sequence[Section], check=None,
+                    among: Optional[Sequence[Section]] = None
                     ) -> Dict[tuple, Tuple[float, Cut, List[Tuple[float, Cut, Cut]]]]:
     """Per layer situation of ``sections``: its h, its first section's cut and its d_rel cuts
     (:func:`_d_rel_cuts`, filled over :func:`_situation_layers`; none where no plane spans the line).
-    ``check()`` per section."""
+    ``check()`` per section. ``among``: only the situations of these sections, each as it is on all of
+    ``sections`` (the same cuts, hence the same cache keys)."""
+    wanted = None if among is None else {situation_key(s.cut) for s in among}
     union = _situation_layers(sections)
     reps: Dict[tuple, Tuple[float, Cut, List[Tuple[float, Cut, Cut]]]] = {}
     for s in sections:
         if check is not None:
             check()
         k = situation_key(s.cut)
-        if k in reps:
+        if k in reps or (wanted is not None and k not in wanted):
             continue
         w0 = cutter.layer_window_mm(s.layer_id)
         h = w0 / DEFAULT_WINDOW_H_FACTOR
@@ -2158,25 +2207,29 @@ def _relevance_plan(cutter: PathCutter, sections: Sequence[Section], check=None
     return reps
 
 
-def relevance_cut_keys(cutter: PathCutter, sections: Sequence[Section], settings: ExtractorSettings
-                       ) -> set:
+def relevance_cut_keys(cutter: PathCutter, sections: Sequence[Section], settings: ExtractorSettings,
+                       among: Optional[Sequence[Section]] = None) -> set:
     """The cache keys (kind "d_rel") of every d_rel cut that :func:`extract_channel` solves for ``sections``
-    (the sections at the starting window: an estimate's count; W I2 of the Step E review)."""
-    return {cache_key(c, settings, kind="d_rel") for _, _, grid in _relevance_plan(cutter, sections).values()
+    (the sections at the starting window: an estimate's count; W I2 of the Step E review); ``among``: for
+    those of them it extracts (:func:`_relevance_plan`)."""
+    plan = _relevance_plan(cutter, sections, among=among)
+    return {cache_key(c, settings, kind="d_rel") for _, _, grid in plan.values()
             for _, f, e in grid for c in (f, e)}
 
 
 def _relevance(cutter: PathCutter, sections: Sequence[Section], settings: ExtractorSettings,
                cache: ExtractionCache, runner: "_Runner", counts: Dict[str, int],
-               notes: Optional[List[str]] = None) -> Dict[tuple, Relevance]:
-    """d_rel of every layer situation of ``sections`` (:class:`Relevance`): its cuts' line Z and delay
+               notes: Optional[List[str]] = None, among: Optional[Sequence[Section]] = None
+               ) -> Dict[tuple, Relevance]:
+    """d_rel of every layer situation of ``sections`` (of those of ``among``, when given:
+    :func:`_relevance_plan`; :class:`Relevance`): its cuts' line Z and delay
     with full accuracy (:func:`_d_rel_job`) through ``cache`` (kind "d_rel"), the uncached ones in a pool
     of its own when ``runner`` has several workers (closed here: the channel's own pool starts as it did
     without), counted apart (``d_rel_solves``, ``d_rel_failures``, ``d_rel_situations``, and the cache's
     counters over them prefixed ``d_rel_``: review M12). A failed solve is in its situation's
     ``Relevance.failures`` (its error) and in ``notes``, as a cache write problem is (never dropped)."""
     before = dict(cache.stats)
-    reps = _relevance_plan(cutter, sections, runner.check)
+    reps = _relevance_plan(cutter, sections, runner.check, among)
     got: Dict[str, Optional[Tuple[float, float]]] = {}
     todo: Dict[str, Cut] = {}
     for _, _, grid in reps.values():
@@ -2281,13 +2334,15 @@ class _Window:
     probed: bool = True                   # coupling beyond the final window probed (not: quick with d_rel)
 
 
-_CUTS, _PROBES = "cuts", "probes"           # what a _grow generator asks for
+_WALK, _CUTS, _PROBES = "walk", "cuts", "probes"           # what a _grow generator asks for
 
 
 def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings,
           d_rel_mm: Optional[float] = None, probe: bool = True):
-    """Spec A9's window of section ``s`` (module docstring), as a generator: each round it first
-    yields (_CUTS, the cuts it will take: (position, window, toward) each), to be sent None once the
+    """Spec A9's window of section ``s`` (module docstring), as a generator: each round it first yields
+    (_WALK, the doubled window), to be sent None once the driver may have walked it over every section that
+    asks for it (:meth:`PathCutter.walk_ahead`), and
+    (_CUTS, the cuts it will take: (position, window, toward) each), to be sent None once the
     driver may have evaluated them together with other sections' (the cutter keeps them); then, when
     it needs probes, (_PROBES, the probes: the doubled cut and the window, per sample cut in order, up
     to the first copper cut by the window's edge), to be sent their results (each net's Kb) in the
@@ -2317,6 +2372,7 @@ def _grow(cutter: PathCutter, s: Section, w0: float, settings: ExtractorSettings
             reasons.append(f"capped at {w:g} mm ({settings.max_window_factor:g} × {w0:g} mm, the "
                            "max_window_factor cap): coupling of copper beyond it not checked")
             return _Window(w, pieces, reasons, left, sorted(clipped), {}, False, capped=True)
+        yield _WALK, w2
         pieces = _pieces(cutter, w, s.start_mm, s.end_mm)
         pieces2 = _pieces(cutter, w2, s.start_mm, s.end_mm)
         samples = sorted({p_ for p in pieces + pieces2 for p_ in p.samples()},
@@ -2376,7 +2432,7 @@ def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Option
     the pool when there is one), and each section takes its own. Per section: (section, default
     window, its window or None, the error that stopped it or None)."""
     rows: List[list] = []
-    live: Dict[int, Tuple[object, Tuple[str, list]]] = {}     # section index -> (generator, what it asked)
+    live: Dict[int, Tuple[object, tuple]] = {}                # section index -> (generator, what it asked)
 
     def advance(k: int, gen, sent) -> None:
         try:
@@ -2400,6 +2456,19 @@ def _grow_all(cutter: PathCutter, sections: Sequence[Section], window_mm: Option
     rounds = 0
     while live:
         runner.check()
+        waiting = [k for k in sorted(live) if live[k][1][0] == _WALK]
+        if waiting:
+            for w in dict.fromkeys(live[k][1][1] for k in waiting):
+                try:
+                    cutter.walk_ahead(w, [(sections[k].start_mm, sections[k].end_mm) for k in waiting
+                                          if live[k][1][1] == w])
+                except Cancelled:
+                    raise
+                except (ValueError, RuntimeError):
+                    pass            # each section walks its own next: an error stops only its own
+            for k in waiting:
+                advance(k, live.pop(k)[0], None)
+            continue
         waiting = [k for k in sorted(live) if live[k][1][0] == _CUTS]
         if waiting:
             try:
@@ -3474,7 +3543,7 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
                     workers: int = 1, t_r_s: Optional[float] = None,
                     waveform_error_pct_of_swing: float = DEFAULT_WAVEFORM_ERROR_PCT_OF_SWING,
                     cancelled: Cancel = None, cutter: Optional[PathCutter] = None,
-                    progress: JobProgress = None) -> ChannelExtraction:
+                    progress: JobProgress = None, stretches: Optional[Spans] = None) -> ChannelExtraction:
     """The line constants of ``path`` (its sections by Task 1.4, inputs as :func:`channel_sections`):
     per section the coupling window grown per spec A9, non-uniform pieces split to the error target,
     every distinct cut extracted once with error control, through ``cache`` (None: the default cache);
@@ -3491,7 +3560,11 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
     are reused (the results are the same, bit for bit); its walks ask its own ``cancelled``. ``progress``
     (optional, :data:`JobProgress`) hears the count of every batch of solves (the relevance distance's, each
     window-growth round's probes, the 2h solves, the cut extractions and each subdivision round's), each
-    solve stored in ``cache`` as soon as it finishes. See the module docstring for every rule."""
+    solve stored in ``cache`` as soon as it finishes. ``stretches`` (optional; path spans, mm, in order and
+    apart): only the line there is extracted, its window growth and probes included, by the same rules and
+    through the same cache entries; the segments tile the sections' parts in the stretches, ``sections`` stays
+    the whole path's, and the relevance distance is each layer situation's on the whole path. See the module
+    docstring for every rule."""
     if cutter is not None and not cutter.made_from(board, graph, path, reference_nets, stackup):
         raise ValueError("cutter is a PathCutter of another board, net graph, path, reference nets or "
                          "stackup: give the one made from these (the same objects)")
@@ -3505,7 +3578,7 @@ def extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: N
     runner = _Runner(workers, cancelled, progress)
     try:
         return _extract_channel(board, graph, path, reference_nets, stackup, window_mm, settings, cache,
-                                runner, t_r_s, waveform_error_pct_of_swing, cutter)
+                                runner, t_r_s, waveform_error_pct_of_swing, cutter, stretches)
     finally:
         runner.close()
 
@@ -3514,7 +3587,8 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
                      reference_nets: ReferenceNets, stackup: SiStackup, window_mm: Optional[float],
                      settings: Optional[ExtractorSettings], cache: Optional[ExtractionCache], runner: _Runner,
                      t_r_s: Optional[float], waveform_error_pct_of_swing: float,
-                     cutter: Optional[PathCutter] = None) -> ChannelExtraction:
+                     cutter: Optional[PathCutter] = None, stretches: Optional[Spans] = None
+                     ) -> ChannelExtraction:
     """:func:`extract_channel` past its argument checks."""
     t0 = time.perf_counter()
     workers = runner.workers
@@ -3527,7 +3601,10 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     before = dict(cache.stats)
     if cutter is None:
         cutter = PathCutter(board, graph, path, reference_nets, stackup, cancelled=runner.cancelled)
-    base = cutter.sections(window_mm)
+    base = whole = cutter.sections(window_mm)
+    if stretches is not None:       # the parts of the sections there, wider windows walked there alone
+        base = replace(whole, sections=sections_within(cutter, window_mm, stretches))
+        cutter = cutter.over(stretches)
     t_sections = time.perf_counter()
     counts = {"probes": 0, "probes_parallel": 0}
     target = settings.control.target_error_pct
@@ -3540,14 +3617,15 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
 
     # 0: d_rel per layer situation (section merging; its cuts' cache traffic counted apart, d_rel_solves)
     notes: List[str] = []                    # d_rel and 2h failures and cache write problems (review M12)
-    relevance = (_relevance(cutter, base.sections, settings, cache, runner, counts, notes) if _SECTMERGE
-                 else {})
+    relevance = (_relevance(cutter, whole.sections, settings, cache, runner, counts, notes,
+                            None if stretches is None else base.sections) if _SECTMERGE else {})
     before = dict(cache.stats)
     t_rel = time.perf_counter()
     if settings.target_pct is not None:                       # the accuracy target: rise-time cells
-        return _extract_cells(cutter, base, relevance, settings, cache, runner, t_r_s,   # type: ignore[arg-type]
-                              waveform_error_pct_of_swing, window_mm, issues, notes, counts,
-                              (t0, t_sections, t_rel), before)
+        cells = _extract_cells(cutter, base, relevance, settings, cache, runner, t_r_s,   # type: ignore
+                               waveform_error_pct_of_swing, window_mm, issues, notes, counts,
+                               (t0, t_sections, t_rel), before)
+        return cells if base is whole else replace(cells, sections=whole)
 
     # A: the window of each section (spec A9), its pieces there; the super quick level: the starting window,
     # fixed
@@ -3811,7 +3889,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
         warnings.append(fallback)
         assumptions.append(fallback)
     return ChannelExtraction(
-        net=base.net, sections=base, segments=tuple(segments), regions=base.regions, cuts=dict(extracted),
+        net=base.net, sections=whole, segments=tuple(segments), regions=base.regions, cuts=dict(extracted),
         issues=tuple(issues), assumptions=tuple(assumptions), warnings=tuple(warnings),
         timing_s={"sections_s": t_sections - t0, "d_rel_s": t_rel - t_sections, "window_s": t_grow - t_rel,
                   "merge_s": t_merge - t_grow, "extract_s": t_end - t_merge,

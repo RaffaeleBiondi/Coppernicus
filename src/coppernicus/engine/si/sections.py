@@ -120,9 +120,11 @@ clearance for the 0.5 % target); growing it (spec A9) is Task 1.5's.
 from __future__ import annotations
 
 import bisect
+import copy
 import hashlib
 import math
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
@@ -277,14 +279,18 @@ class Cut:
     dielectrics: Tuple[DielectricBand, ...]
     window_mm: Tuple[float, float]
     masks: Tuple[CutMask, ...] = ()
-    key: str = field(init=False, default="", compare=False)
 
     def __post_init__(self):
         object.__setattr__(self, "copper", tuple(self.copper))
         object.__setattr__(self, "dielectrics", tuple(self.dielectrics))
         object.__setattr__(self, "window_mm", (float(self.window_mm[0]), float(self.window_mm[1])))
         object.__setattr__(self, "masks", tuple(self.masks))
-        object.__setattr__(self, "key", hashlib.sha256(repr(self.canonical()).encode()).hexdigest())
+
+    @cached_property
+    def key(self) -> str:
+        """The hash of :meth:`canonical`, taken when first asked: most cuts of a wider window's walk are only
+        looked at."""
+        return hashlib.sha256(repr(self.canonical()).encode()).hexdigest()
 
     @property
     def no_reference(self) -> bool:
@@ -705,9 +711,27 @@ class _PolyShape(_Shape):
         self.rings = [r[:-1] for r in rings]        # open rings
         self.geom = geom
         shapely.prepare(geom)
+        self._ring_boxes: Optional[np.ndarray] = None
 
     def contains(self, x, y):
         return shapely.contains_xy(self.geom, x, y)
+
+    def near(self, box) -> "_PolyShape":
+        """This shape with only the rings whose box meets ``box``, for the events in it (a plane has a ring
+        per clearance hole); its ``geom`` stays whole."""
+        if len(self.rings) < 2:
+            return self
+        if self._ring_boxes is None:
+            self._ring_boxes = np.array([(*r.min(axis=0), *r.max(axis=0)) for r in self.rings])
+        b, m = self._ring_boxes, EVENT_TOL_MM
+        keep = np.nonzero((b[:, 0] <= box[2] + m) & (box[0] <= b[:, 2] + m)
+                          & (b[:, 1] <= box[3] + m) & (box[1] <= b[:, 3] + m))[0]
+        out = copy.copy(self)
+        out.rings = [self.rings[i] for i in keep]
+        out.segs = np.concatenate([np.zeros((0, 4))] + [np.hstack([r, np.roll(r, -1, axis=0)])
+                                                       for r in out.rings])
+        out._tree = out._E = None
+        return out
 
 
 class _DiscShape(_Shape):
@@ -1217,6 +1241,19 @@ def _differing_nets(a: _Ivs, b: _Ivs, tol: float) -> Set[str]:
 def _candidates(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float], s0: float, s1: float,
                 lo: float, hi: float, pairwise: bool = True) -> List[float]:
     """Candidate event positions in (s0, s1) (module docstring "Method"), sorted, with s0, s1."""
+    out = [s0]
+    for x in _event_positions(frame, shapes, crits, s0, s1, lo, hi, pairwise):
+        if x - out[-1] > EVENT_TOL_MM:
+            out.append(float(x))
+    if s1 - out[-1] <= EVENT_TOL_MM and len(out) > 1:
+        out.pop()
+    out.append(s1)
+    return out
+
+
+def _event_positions(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float], s0: float, s1: float,
+                     lo: float, hi: float, pairwise: bool = True) -> np.ndarray:
+    """The positions of ``shapes``' event points in (s0, s1), sorted, the coincident ones too."""
     pts = [np.zeros((0, 2))]
     for sh in shapes:
         pts += [_event_vertices(frame, sh), frame.crit_pts(sh, crits), frame.special_pts(sh)]
@@ -1230,17 +1267,11 @@ def _candidates(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
                     if _bbox_overlap(members[i].bbox, members[j].bbox):
                         pts.append(_pair_pts(members[i], members[j], frame.bbox()))
     P = np.concatenate(pts)
-    out = [s0]
-    if len(P):
-        s, u = frame.params(P)
-        keep = (s > s0 + EVENT_TOL_MM) & (s < s1 - EVENT_TOL_MM) & (u >= lo - 1e-9) & (u <= hi + 1e-9)
-        for x in np.sort(s[keep]):
-            if x - out[-1] > EVENT_TOL_MM:
-                out.append(float(x))
-    if s1 - out[-1] <= EVENT_TOL_MM and len(out) > 1:
-        out.pop()
-    out.append(s1)
-    return out
+    if not len(P):
+        return np.zeros(0)
+    s, u = frame.params(P)
+    keep = (s > s0 + EVENT_TOL_MM) & (s < s1 - EVENT_TOL_MM) & (u >= lo - 1e-9) & (u <= hi + 1e-9)
+    return np.sort(s[keep])
 
 
 @dataclass
@@ -1266,13 +1297,16 @@ class _Run:
 
 
 def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float], s0: float, s1: float,
-                notes: List[str], make_cut: Callable[[_Ivs], Cut], cancelled: Cancel = None) -> List[_Run]:
+                notes: List[str], make_cut: Callable[[_Ivs], Cut], cancelled: Cancel = None,
+                cands: Optional[List[float]] = None) -> List[_Run]:
     """The stretches of (s0, s1) with one cut (module docstring "Events and sections"), each with its cuts
     (``make_cut`` of their intervals); ``cancelled()`` asked before each batch of cuts. Walked
     :data:`_WALK_BLOCK` candidate stretches at a time: only two neighbours are ever compared, so a block's
-    intervals are dropped once its runs are found and the finished ones' cuts are made."""
+    intervals are dropped once its runs are found and the finished ones' cuts are made. ``cands``: the
+    candidate positions from s0 to s1, when the caller has them (:func:`_runs_over`)."""
     lo, hi = frame.lo, frame.hi
-    cands = _candidates(frame, shapes, crits, s0, s1, lo, hi)
+    if cands is None:
+        cands = _candidates(frame, shapes, crits, s0, s1, lo, hi)
     tree = STRtree([shapely.box(*sh.bbox) for sh in shapes]) if len(shapes) > 4 else None
     # The cuts each pass below needs are evaluated ahead in one batch (:func:`_evaluate_many`, the
     # same values as :func:`_evaluate`); a cut not fetched (a bisection's) is evaluated alone.
@@ -1391,6 +1425,75 @@ def _runs_along(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float],
         fetched.clear()
     finish(runs[made:])
     return runs
+
+
+#: How far beyond a span :func:`_runs_over` first looks for events (mm; doubled until it has found enough).
+_OVER_MARGIN_MM = 0.1
+
+
+def _runs_over(frame: _Frame, shapes: Sequence[_Shape], crits: Sequence[float], s0: float, s1: float,
+               a: float, b: float, notes: List[str], make_cut: Callable[[_Ivs], Cut],
+               cancelled: Cancel = None) -> List[_Run]:
+    """The runs of :func:`_runs_along` on (s0, s1) that meet [a, b], found from the copper near [a, b] alone:
+    the same runs with the same cuts, but one that goes on past an end of [a, b] may stop short of its own
+    end there, always more than EVENT_TOL_MM outside [a, b] (a uniform one keeps its true start, where its
+    cut is taken)."""
+    beyond = 2 * EVENT_TOL_MM
+    margin = _OVER_MARGIN_MM
+    while True:
+        p, q = max(s0, a - margin), min(s1, b + margin)
+        if p <= s0 and q >= s1:
+            return _runs_along(frame, shapes, crits, s0, s1, notes, make_cut, cancelled)
+        box = shapely.bounds(frame.window_polygon(p, q)) if isinstance(frame, _Straight) else frame.bbox()
+        near = [sh for sh in shapes if _bbox_overlap(sh.bbox, box, EVENT_TOL_MM)]
+        found = _event_positions(frame, [sh.near(box) if isinstance(sh, _PolyShape) else sh for sh in near],
+                                 crits, s0, s1, frame.lo, frame.hi)
+        found = found[(found > p) & (found < q)]
+        if p <= s0:
+            cands = [s0]
+        else:           # from an event further than the tolerance from the one before: kept on the whole walk
+            first = np.nonzero(np.diff(found) > EVENT_TOL_MM)[0]
+            found = found[first[0] + 1:] if len(first) else found[:0]
+            cands = found[:1].tolist()
+            found = found[1:]
+        margin *= 2
+        if not cands:
+            continue
+        for x in found.tolist():
+            if x - cands[-1] > EVENT_TOL_MM:
+                cands.append(x)
+        if q >= s1:
+            if s1 - cands[-1] <= EVENT_TOL_MM and len(cands) > 1:
+                cands.pop()
+            cands.append(s1)
+        if (p > s0 and cands[0] >= a - beyond) or (q < s1 and cands[-1] <= b + beyond):
+            continue
+        i = max((k for k, x in enumerate(cands) if x < a - beyond), default=0)
+        j = min((k for k, x in enumerate(cands) if x > b + beyond), default=len(cands) - 1)
+        back = 1
+        while True:
+            local: List[str] = []
+            runs = _runs_along(frame, near, crits, cands[i], cands[j], local, make_cut, cancelled,
+                               cands[i:j + 1])
+            if i == 0 or not runs[0].uniform or runs[0].s1 < a - beyond:
+                break
+            i, back = max(0, i - back), 2 * back            # a uniform run: back to its start
+        if i == 0 and p > s0 and runs[0].uniform and runs[0].s1 >= a - beyond:
+            continue
+        notes.extend(local)
+        return [r for r in runs if r.s1 > a - beyond]
+
+
+def _joined(runs: Sequence[_Run]) -> List[_Run]:
+    """The runs found over several spans of one piece, in order, those that are parts of one run joined
+    (:func:`_runs_over` stops a run short only outside its span)."""
+    out: List[_Run] = []
+    for r in sorted(runs, key=lambda r: (r.s0, r.s1)):
+        if not out or r.s0 >= out[-1].s1:
+            out.append(r)
+        elif r.s1 > out[-1].s1:
+            out[-1] = replace(out[-1], s1=r.s1, cut_end=r.cut_end)
+    return out
 
 
 def _touch_runs(frame: _Frame, shapes: Sequence[_Shape], half: float, L: float
@@ -1654,6 +1757,7 @@ def _frame(e: Edge, forward: bool, window: float):
 
 
 ReferenceNets = Union[Sequence[str], Mapping[Union[str, int], Sequence[str]]]
+Spans = Sequence[Tuple[float, float]]                   # stretches of a path (start, end, mm), in order
 
 
 def channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: Path,
@@ -1717,10 +1821,12 @@ def _corridor_copper(snap: BoardSnapshot, net: str, pieces: Sequence[Tuple[Edge,
 def _channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path: Path,
                       reference_nets: ReferenceNets, stackup: SiStackup, window_mm: Optional[float],
                       coppers: Dict[tuple, "_Copper"], cancelled: Cancel = None,
-                      shared: Optional[_Shared] = None) -> ChannelSections:
+                      shared: Optional[_Shared] = None, over: Optional[Spans] = None) -> ChannelSections:
     """:func:`channel_sections`, the copper clipped to the corridor taken from (and kept in)
     ``coppers`` (:func:`_corridor_copper`; :class:`PathCutter` shares it with its cuts), the cuts' copper
-    objects from (and in) ``shared`` (:func:`_cut_copper`)."""
+    objects from (and in) ``shared`` (:func:`_cut_copper`). ``over`` (ordered path spans, mm): only the
+    sections that meet them, one that goes on past a span possibly stopped short outside it
+    (:func:`_runs_over`), without the sections' issues: :meth:`PathCutter.over`'s."""
     shared = {} if shared is None else shared
     check_cancelled(cancelled)
     snap = board.snapshot if isinstance(board, Board) else board
@@ -1808,6 +1914,9 @@ def _channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path:
     # ---- the board's copper near the line: clipped to the path's corridor
     copper = _corridor_copper(snap, net, [(pw.edge, pw.lo, pw.hi) for pw in walks], coppers)
     warnings.extend(copper.warnings)
+    # the pieces walked: all, or those the spans meet
+    walked = walks if over is None else [
+        pw for pw in walks if any(a < pw.offset + pw.L and b > pw.offset for a, b in over)]
 
     # ---- node clusters (barrels and contacts) and region shapes
     def cluster(n: int) -> Set[int]:
@@ -1850,7 +1959,7 @@ def _channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path:
         """Incident edges, redundant copper not counted."""
         return sum(1 for e in graph.incident(n) if e.id not in redundant)
 
-    for pw in walks:
+    for pw in walked:
         layer_name = pw.layer.name
         touch: Dict[int, _Shape] = {}
         for sh in copper.own:
@@ -1937,7 +2046,7 @@ def _channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path:
         slivers[id(cut)] = sum(len(v) for v in ivs.values()) - len(cop)
         return cut
 
-    for pw in walks:
+    for pw in walked:
         cur = 0.0
         parts = []
         for s0, s1, _ in pw.touch:
@@ -1953,8 +2062,17 @@ def _channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path:
         others = copper.others_near(pw.frame.bbox())
         for s0, s1 in parts:
             check_cancelled(cancelled)
-            pw.runs.extend(_runs_along(pw.frame, others, crits, s0, s1, notes,
-                                       lambda ivs, pw=pw: make_cut(pw, ivs), cancelled))
+            if over is None:
+                pw.runs.extend(_runs_along(pw.frame, others, crits, s0, s1, notes,
+                                           lambda ivs, pw=pw: make_cut(pw, ivs), cancelled))
+                continue
+            some: List[_Run] = []
+            for a, b in over:
+                a, b = max(a - pw.offset, s0), min(b - pw.offset, s1)
+                if b > a:
+                    some += _runs_over(pw.frame, others, crits, s0, s1, a, b, notes,
+                                       lambda ivs, pw=pw: make_cut(pw, ivs), cancelled)
+            pw.runs.extend(_joined(some))
 
     # ---- sections
     def region_at(p: float, at_end: bool) -> Optional[Region]:
@@ -2011,7 +2129,8 @@ def _channel_sections(board: Union[Board, BoardSnapshot], graph: NetGraph, path:
     n_sliver_cuts = sum(1 for k in cuts_out if slivers[k])
 
     # ---- per-section issues
-    _section_issues(sections, walks, graph, copper, cluster, net, ref_map, issues, redundant)
+    if over is None:
+        _section_issues(sections, walks, graph, copper, cluster, net, ref_map, issues, redundant)
 
     assumptions = list(_ASSUMPTIONS)
     assumptions.append(_window_assumption(window_mm, windows))
@@ -2267,6 +2386,13 @@ def dielectric_bands(board: Union[Board, BoardSnapshot], stackup: SiStackup) -> 
 
 # ====================================================================== cuts anywhere (Task 1.5)
 
+def _ordered_ends(sections: Sequence[Section]) -> Tuple[List[float], List[float], bool]:
+    """The sections' starts and ends, and whether both are in order (then they can be bisected)."""
+    starts, ends = [t.start_mm for t in sections], [t.end_mm for t in sections]
+    return starts, ends, (all(x <= y for x, y in zip(starts, starts[1:]))
+                          and all(x <= y for x, y in zip(ends, ends[1:])))
+
+
 class PathCutter:
     """The cut of one channel path at any position along its line and with any coupling window, for
     the extractor's window growth (spec A9) and its subdivision of non-uniform sections (Task 1.5).
@@ -2291,6 +2417,8 @@ class PathCutter:
     def __init__(self, board: Union[Board, BoardSnapshot], graph: NetGraph, path: Path,
                  reference_nets: ReferenceNets, stackup: SiStackup, cancelled: Cancel = None):
         snap = board.snapshot if isinstance(board, Board) else board
+        self._over: Optional[Spans] = None              # the spans of a cutter made by over()
+        self._over_walks: Dict[Optional[float], List[tuple]] = {}      # window -> (spans, sections, ends)
         self._board, self._snap, self._graph, self._path = board, snap, graph, path
         self._reference_input, self._stackup = reference_nets, stackup
         self.cancelled = cancelled
@@ -2354,18 +2482,72 @@ class PathCutter:
         """The sections of :meth:`sections` at ``window_mm`` that may overlap the path positions
         [a, b], in walk order: every one that overlaps it by more than 0 (and none that ends by a or
         starts from b), found by bisection on their ends; all of them if the walk's ends were not in
-        order."""
-        secs = self.sections(window_mm).sections
-        got = self._bounds.get(window_mm)
-        if got is None:
-            starts, ends = [t.start_mm for t in secs], [t.end_mm for t in secs]
-            ordered = (all(x <= y for x, y in zip(starts, starts[1:]))
-                       and all(x <= y for x, y in zip(ends, ends[1:])))
-            got = self._bounds[window_mm] = (starts, ends, ordered)
-        starts, ends, ordered = got
+        order. A cutter made by :meth:`over` walks its spans alone when [a, b] lies in one (a section that
+        goes on past what was walked may then end early, outside it)."""
+        walked = self._walked_over(window_mm, a, b)
+        if walked is not None:
+            secs, (starts, ends, ordered) = walked
+        else:
+            secs = self.sections(window_mm).sections
+            if window_mm not in self._bounds:
+                self._bounds[window_mm] = _ordered_ends(secs)
+            starts, ends, ordered = self._bounds[window_mm]
         if not ordered:
             return secs
         return secs[bisect.bisect_right(ends, a):bisect.bisect_left(starts, b)]
+
+    def over(self, spans: Spans) -> "PathCutter":
+        """This cutter for work on ``spans`` of the path alone (start, end, mm; in order, apart): the same
+        sections and cuts, but :meth:`sections_over` inside a span walks a wider window over that span only,
+        or over what :meth:`walk_ahead` named, never the whole path. What it takes stays its own (this
+        cutter keeps its default walk and no more)."""
+        out = copy.copy(self)
+        out._over = tuple((float(a), float(b)) for a, b in spans)
+        out._over_walks = {}
+        out._sections, out._walks, out._bounds = dict(self._sections), dict(self._walks), dict(self._bounds)
+        out._coppers, out._frames, out._cuts = dict(self._coppers), dict(self._frames), dict(self._cuts)
+        out._shared = {}
+        return out
+
+    def walk_ahead(self, window_mm: Optional[float], spans: Spans) -> None:
+        """Walk ``spans`` (in order) at ``window_mm`` together, before :meth:`sections_over` asks for each:
+        for a cutter made by :meth:`over`, those inside its spans not walked yet; else nothing (the whole path
+        is walked once, when asked)."""
+        if self._over is None or self._whole_walk(window_mm):
+            return
+        todo: List[Tuple[float, float]] = []
+        for a, b in spans:
+            if not any(p <= a and b <= q for p, q in self._over) or self._over_walk(window_mm, a, b):
+                continue
+            if todo and a - todo[-1][1] <= EVENT_TOL_MM:
+                todo[-1] = (todo[-1][0], max(b, todo[-1][1]))
+            else:
+                todo.append((a, b))
+        if todo:
+            secs = _channel_sections(self._board, self._graph, self._path, self._reference_input,
+                                     self._stackup, window_mm, self._coppers, self.cancelled, self._shared,
+                                     todo).sections
+            self._over_walks.setdefault(window_mm, []).append((tuple(todo), secs, _ordered_ends(secs)))
+
+    def _whole_walk(self, window_mm: Optional[float]) -> bool:
+        return window_mm in self._sections or self._piece_windows(window_mm) in self._walks
+
+    def _over_walk(self, window_mm: Optional[float], a: float, b: float) -> Optional[tuple]:
+        return next((w for w in self._over_walks.get(window_mm, ())
+                     if any(p <= a and b <= q for p, q in w[0])), None)
+
+    def _walked_over(self, window_mm: Optional[float], a: float, b: float) -> Optional[tuple]:
+        """The sections walked over spans that hold [a, b] and their :func:`_ordered_ends`; None: the whole
+        path's walk is the one to take."""
+        if self._over is None or self._whole_walk(window_mm):
+            return None
+        span = next(((p, q) for p, q in self._over if p <= a and b <= q), None)
+        if span is None:
+            return None
+        if self._over_walk(window_mm, a, b) is None:
+            self.walk_ahead(window_mm, [span])
+        got = self._over_walk(window_mm, a, b)
+        return None if got is None else got[1:]
 
     def _piece_windows(self, window_mm: Optional[float]) -> Tuple[float, ...]:
         """Each piece's window at ``window_mm``: what a walk depends on the window through."""

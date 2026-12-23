@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import math
 import random
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -34,6 +35,7 @@ import shapely
 from shapely.geometry import LineString, Point, box
 
 from coppernicus.engine import synthetic as syn
+from coppernicus.engine.si import extract
 from coppernicus.engine.si import sections as sec
 from coppernicus.engine.si.stackup import (
     DEFAULTS,
@@ -609,3 +611,75 @@ def test_equal_copper_of_a_paths_cuts_is_one_object(monkeypatch):
     assert objects <= 1.01 * distinct and distinct < 0.5 * len(copper)       # 0.0 ends are not shared
     fresh = sec.PathCutter(board, g, path, REFS, syn.si_materials())
     assert [repr(fresh.cut(*w)) for w in wanted] == [repr(c) for c in again]
+
+
+# ---------------------------------------------------------------------- a cutter over some spans of its path
+
+def _spans_of(L, rnd, n, longest):
+    """``n`` spans of [0, L] in order, apart, each up to ``longest`` mm."""
+    at = sorted(rnd.uniform(0.0, L) for _ in range(n))
+    return [(a, min(a + rnd.uniform(0.001, longest), b)) for a, b in zip(at, at[1:] + [L]) if b - a > 0.002]
+
+
+@pytest.mark.parametrize("name, make, net, ends, refs, thick", BOARDS, ids=[b[0] for b in BOARDS])
+def test_a_cutter_over_some_spans_gives_the_whole_walk_s_pieces_there(name, make, net, ends, refs, thick):
+    """PathCutter.over(spans): at 2 and 4 x the default window, the pieces of each span (what the window
+    growth takes of a walk: bounds, uniform flag, the three cuts and their keys) are those of the whole
+    path's walk, exactly; long spans, many short ones, single default sections, across joints."""
+    board, g, na, nb, materials = _setup(make, net, ends, thick)
+    path = g.path(na, nb)
+    whole = sec.PathCutter(board, g, path, refs, materials)
+    L, rnd = path.track_length_mm, random.Random(7)
+    base = [(s.start_mm, s.end_mm) for s in whole.default.sections]
+    sets = [_spans_of(L, rnd, 3, L / 3), _spans_of(L, rnd, 50, 0.05), base[::2], base[1::3], [(0.0, L)]]
+    compared = 0
+    for spans in sets:
+        cutter = whole.over(spans)
+        for factor in (2.0, 4.0):
+            w = _window(board, path, factor)
+            for a, b in spans:
+                inner = [(a, b)] + [(max(a, x), min(b, y)) for x, y in base if min(b, y) - max(a, x) > 1e-6]
+                for p, q in inner:
+                    want = got = None
+                    try:
+                        want = extract._pieces(whole, w, p, q)
+                    except RuntimeError:                # the span meets a pad's, via's or branch's copper
+                        with pytest.raises(RuntimeError):
+                            extract._pieces(cutter, w, p, q)
+                        continue
+                    got = extract._pieces(cutter, w, p, q)
+                    assert got == want, (a, b, p, q)
+                    compared += 1
+                    assert [c.key for x in got for c in (x.cut_start, x.cut, x.cut_end)] == [
+                        c.key for x in want for c in (x.cut_start, x.cut, x.cut_end)]
+        assert set(cutter._sections) <= {None, *whole._sections}        # no whole walk of its own
+    assert compared >= 2 * len(base)
+
+
+def test_a_cutter_over_a_short_span_takes_few_cuts(monkeypatch):
+    """The walk over a span costs its own cuts, not the path's; outside its spans the cutter walks the path
+    (never a wrong answer)."""
+    board, g, na, nb, materials = _setup(dense_board, "SIG", U, None)
+    path = g.path(na, nb)
+    cutter = sec.PathCutter(board, g, path, REFS, materials)
+    w, taken, many = _window(board, path, 2.0), [0], sec._evaluate_many
+
+    def counted(frame, ss, *args, **kw):
+        taken[0] += len(ss)
+        return many(frame, ss, *args, **kw)
+    monkeypatch.setattr(sec, "_evaluate_many", counted)
+    s = cutter.default.sections[len(cutter.default.sections) // 2]
+    part = cutter.over([(s.start_mm, s.end_mm)])
+    part.sections_over(w, s.start_mm, s.end_mm)
+    few, taken[0] = taken[0], 0
+    outside = part.sections_over(w, 0.0, path.track_length_mm)
+    assert 0 < 10 * few < taken[0]
+    whole = sec.PathCutter(board, g, path, REFS, materials)
+    assert outside == whole.sections_over(w, 0.0, path.track_length_mm)
+
+
+def test_a_cut_s_key_is_taken_when_asked(monkeypatch):
+    board, g, na, nb, materials = _setup(dense_board, "SIG", U, None)
+    cutter = sec.PathCutter(board, g, g.path(na, nb), REFS, materials)
+    c = cutter.cut(1.0, 5.0)
+    assert "key" not in vars(c) and len(c.key) == 64 and vars(c)["key"] == c.key == replace(c).key
