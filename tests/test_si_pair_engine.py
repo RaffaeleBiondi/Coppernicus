@@ -156,7 +156,7 @@ def test_swapping_p_and_n_changes_the_sign_of_the_differences_and_nothing_else(t
     assert (s["width_p_mm"], s["width_n_mm"]) == (t["width_n_mm"], t["width_p_mm"])
     assert a["p"] == b["n"] and a["n"] == b["p"]
     for key in ("length_difference_mm", "delay_difference_s"):
-        assert a[key] == pytest.approx(-b[key], rel=DOC) and abs(a[key]) > 0.0
+        assert a[key] == pytest.approx(-b[key], rel=DOC, abs=0.0) and abs(a[key]) > 0.0
     assert a["uncoupled_length_p_mm"] == pytest.approx(b["uncoupled_length_n_mm"], rel=DOC)
 
 
@@ -172,7 +172,7 @@ def test_the_extra_length_of_n_is_alone_and_is_its_delay(tmp_path):
     assert pair["length_difference_mm"] == pytest.approx(5.0, rel=DOC)
     assert pair["uncoupled_length_n_mm"] - pair["uncoupled_length_p_mm"] == pytest.approx(5.0, rel=DOC)
     assert pair["coupled_length_mm"] + pair["uncoupled_length_p_mm"] == pytest.approx(20.0, rel=DOC)
-    assert pair["delay_difference_s"] == pytest.approx(pair["n"]["delay_s"] * 5.0 / 25.0, rel=0.01)
+    assert pair["delay_difference_s"] == pytest.approx(pair["n"]["delay_s"] * 5.0 / 25.0, rel=0.01, abs=0.0)
 
 
 def test_the_profile_and_the_copper_paths_count_from_the_driver(tmp_path):
@@ -213,7 +213,7 @@ def test_series_capacitors_do_not_stop_extract_only(tmp_path):
                     limits={"zdiff_min_ohm": 1.0, "zcm_min_ohm": 1.0})["pairs"]
     assert len(pair["profile"]) == 2 and pair["verdict"] == "pass"
     assert all(s["zdiff_ohm"] > 0.0 and s["zcm_ohm"] > 0.0 for s in pair["profile"])
-    assert pair["delay_difference_s"] == pytest.approx(2.92e-11, rel=0.01)
+    assert pair["delay_difference_s"] == pytest.approx(2.92e-11, rel=0.01, abs=0.0)
 
 
 def test_a_stretch_without_a_plane_is_blocked_and_holds_the_pair_back(tmp_path):
@@ -261,7 +261,8 @@ def test_a_symmetric_pair_has_no_common_mode_and_no_skew(tmp_path):
     assert rx["skew_s"] <= 1e-14 and rx["skew_reliable"] is True
     assert rx["v_diff_high_v"] == pytest.approx(SWING_V, rel=0.02)
     assert rx["v_diff_low_v"] == pytest.approx(-SWING_V, abs=1e-4 * SWING_V)
-    assert rx["skew_error_s"] == pytest.approx(rx["skew_step_error_s"] + rx["skew_line_error_s"], rel=DOC)
+    assert rx["skew_error_s"] == pytest.approx(
+        rx["skew_step_error_s"] + rx["skew_line_error_s"], rel=DOC, abs=0.0)
     (v,) = [x for x in pair["verdicts"] if x["item"] == "skew_s"]
     assert (v["verdict"] == "pass") is all(s["error_reliable"] for s in pair["profile"])
 
@@ -284,7 +285,7 @@ def test_swapped_members_turn_the_difference_over_and_nothing_else(tmp_path):
     assert np.array_equal(x.times_s, y.times_s)
     for pin in ("U4.1", "U4.2"):
         assert np.max(np.abs(x.voltages_v[pin] + y.voltages_v[pin] - SWING_V)) <= 1e-9 * SWING_V
-    assert a["skew_n_minus_p_s"] == pytest.approx(-b["skew_n_minus_p_s"], rel=DOC)
+    assert a["skew_n_minus_p_s"] == pytest.approx(-b["skew_n_minus_p_s"], rel=DOC, abs=0.0)
     assert a["cm_peak_to_peak_v"] == pytest.approx(b["cm_peak_to_peak_v"], rel=DOC)
 
 
@@ -375,7 +376,7 @@ def test_ngspice_runs_the_exported_pair_to_the_same_waveforms(tmp_path, across):
     (pair,) = _pair(tmp_path / "s", board, solve=True, held=held, across=across)["pairs"]
     (wave,) = held.waves["CLK"]
     raw = run_ngspice(SpiceNetlist(text, {}, {}, doc["step_s"], doc["stop_s"]))
-    assert wave.step_s == pytest.approx(doc["step_s"], rel=DOC)
+    assert wave.step_s == pytest.approx(doc["step_s"], rel=DOC, abs=0.0)
     for pin, vector in doc["probes"].items():
         theirs = np.interp(wave.times_s, raw.times_s, raw.vectors[vector])
         assert np.max(np.abs(theirs - wave.voltages_v[pin])) <= 0.01 * SWING_V, pin

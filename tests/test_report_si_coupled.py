@@ -152,7 +152,7 @@ def test_crosstalk_waveforms_are_the_runs_given(tmp_path):
     assert [p["pin"] for p in data["probes"]] == ["U1.1", "U2.1"]
     w = waves["DATA0"][0][1]
     assert data["curves"][0]["v"]["U2.1"] == pytest.approx(w.voltages_v["U2.1"].tolist())
-    assert data["curves"][0]["t"] == pytest.approx(w.times_s.tolist())
+    assert data["curves"][0]["t"] == pytest.approx(w.times_s.tolist(), rel=1e-6, abs=0.0)
     far = data["probes"][1]
     assert [(t["name"], t["v"]) for t in far["thresholds"]] == [("VIL", 0.8), ("VIH", 2.0)]
     assert "No waveform" in xpage(tmp_path, doc)

@@ -199,7 +199,7 @@ def test_the_step_error_becomes_a_time_by_the_two_slopes():
     t = np.linspace(0.0, 1e-9, 1001)
     p, n = np.clip((t - 2e-10) / 1e-10, 0, 1), 1.0 - np.clip((t - 2e-10) / 2e-10, 0, 1)
     edge = [Edge("rising", 0.0, 1e-9)]
-    assert SP.skew_error_s(t, p, n, edge, 1e-3) == pytest.approx(3e-13, rel=1e-6)
+    assert SP.skew_error_s(t, p, n, edge, 1e-3) == pytest.approx(3e-13, rel=1e-6, abs=0.0)
     assert SP.skew_error_s(t, p, np.ones_like(t), edge, 1e-3) is None
     assert SP.skew_error_s(t, p, n, [], 1e-3) is None
 
@@ -271,7 +271,7 @@ def test_a_route_counts_the_track_over_a_pad_at_the_nearest_delay():
     leg.segments[0].start_mm = 1.0
     leg.regions = [{"start_mm": 0.0, "end_mm": 1.0}]
     length, delay = SP.route_line(ext, ext.routes[0])
-    assert length == 40.0 and delay == pytest.approx(40e-3 * DELAY_S_PER_M, rel=1e-12)
+    assert length == 40.0 and delay == pytest.approx(40e-3 * DELAY_S_PER_M, rel=1e-12, abs=0.0)
     leg.segments[0].delay_s_per_m = None
     assert SP.route_line(ext, ext.routes[0]) == (40.0, None)
 
@@ -405,8 +405,10 @@ def test_the_document_of_a_solved_pair(tmp_path, engine):
     assert rx["v_diff_low_v"] == pytest.approx(-SWING_V, rel=1e-3)
     alone = 2 * 4e-3 * DELAY_S_PER_M * ERROR_PCT / 100.0            # 4 mm of P and 4 mm of N
     assert rx["skew_s"] == pytest.approx(0.0, abs=1e-15)
-    assert rx["skew_line_error_s"] == pytest.approx(alone, rel=DOC) and rx["skew_step_error_s"] >= 0.0
-    assert rx["skew_error_s"] == pytest.approx(rx["skew_line_error_s"] + rx["skew_step_error_s"], rel=DOC)
+    assert rx["skew_line_error_s"] == pytest.approx(alone, rel=DOC, abs=0.0)
+    assert rx["skew_step_error_s"] >= 0.0
+    assert rx["skew_error_s"] == pytest.approx(
+        rx["skew_line_error_s"] + rx["skew_step_error_s"], rel=DOC, abs=0.0)
     assert rx["cm_peak_to_peak_v"] <= 1e-4 * SWING_V                       # a symmetric pair
     assert pair["technical_trial"] is True and any("technical trial" in a for a in doc["assumptions"])
     assert "side by side" in pair["assumptions"]
@@ -425,9 +427,9 @@ def test_the_extra_length_of_n_is_the_skew_and_the_delay_difference(tmp_path, mo
     (pair,) = doc["pairs"]
     extra = 5e-3 * DELAY_S_PER_M
     assert pair["length_difference_mm"] == pytest.approx(5.0) and pair["delay_difference_s"] == pytest.approx(
-        extra, rel=DOC)
+        extra, rel=DOC, abs=0.0)
     (rx,) = pair["corners"]["nominal"]["receivers"]
-    assert rx["skew_n_minus_p_s"] == pytest.approx(extra, rel=0.01)
+    assert rx["skew_n_minus_p_s"] == pytest.approx(extra, rel=0.01, abs=0.0)
     assert doc["verdict"] == "fail" and doc["failed"][0]["item"] == "skew_s"
 
 
@@ -452,7 +454,7 @@ def test_the_bound_of_joined_sections_is_in_the_skews_error(tmp_path, engine):
     assert corner["merge_error_v"] == pytest.approx(0.005 * SWING_V, rel=DOC)
     slope = 0.8 * SWING_V / 1e-10                               # the edge's, on each of the two lines
     assert corner["receivers"][0]["skew_step_error_s"] - before["skew_step_error_s"] == pytest.approx(
-        2 * 0.005 * SWING_V / slope, rel=0.01)
+        2 * 0.005 * SWING_V / slope, rel=0.01, abs=0.0)
 
 
 def test_the_waveform_file_holds_the_two_drives_inverted(tmp_path, engine):

@@ -131,7 +131,7 @@ def test_the_document_has_the_agreed_shape():
     for key in ("p", "n", "limits", "coupled_length_mm", "uncoupled_length_p_mm", "uncoupled_length_n_mm",
                 "length_difference_mm", "across_parts", "technical_trial", "verdict"):
         assert pair[key] == want[key], key
-    assert pair["delay_difference_s"] == pytest.approx(want["delay_difference_s"], rel=1e-9)
+    assert pair["delay_difference_s"] == pytest.approx(want["delay_difference_s"], rel=1e-9, abs=0.0)
     assert {k: pair["profile"][0][k] for k in want["profile"][0]} == want["profile"][0]
     receiver = want["corners"]["typ"]["receivers"][0]
     assert {k: pair["corners"]["typ"]["receivers"][0][k] for k in receiver} == receiver
