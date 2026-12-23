@@ -960,16 +960,20 @@ real heights away (as far as the window; twice as far where the coupling beyond 
 length where the line faces no plane at all. Measured on synthetic microstrips, what was left out had a
 Kb of 0.006 at 5 heights (super quick), 0.0017 at 11 (quick, probed), 0.0023 at 10 (accuracy target)
 and 0.0013 at 14 (quick, not probed); the full level probes as far as the quick one. The issue is a
-warning and changes no value; the `window_mm` it names looks far enough. A stretch over the clearance
-hole of one via, of any net, is not counted.
+warning and changes no value; the `window_mm` it names looks far enough. A stretch over a
+via's clearance hole, of any net, is not counted.
 
 A plane is open around every via that goes through it. Where the line passes over such a hole, for a few
 tenths of a millimetre, the copper of a net that is not in `reference_nets` can be the first one below it. That
 does not stop the run, and the net is not taken as a reference: one warning per channel gives the nets, the
-number of places and their length. It holds only for the closed hole of one via, and for no more than the
-hole's own size. Holes grown together, a slot, a plane's end or a plane of the other net stop the run
-(`si_not_confirmed`) until the net is confirmed or moved. In the coupled runs such a stretch is in no coupled
-section, as at a via; the crosstalk adds its noise to the estimate for the pads and vias.
+number of places and their length. It holds only for a closed hole, and for no more than the hole's own size:
+the hole of one via, or of two or three neighbours grown together. The opening must then be their round holes
+and the webs between them that the fill left out, nothing more; a web counts as left out up to 0.25 mm,
+KiCad's default minimum width of a zone's copper (the zone's own value is not read). Copper of the plane's net
+that touches the plane on that layer is part of its edge. More vias in one hole, a slot, a plane's end or a
+plane of the other net stop the run (`si_not_confirmed`) until the net is confirmed or moved. In the coupled
+runs such a stretch is in no coupled section, as at a via; the crosstalk adds its noise to the estimate for the
+pads and vias.
 
 ### Time step
 

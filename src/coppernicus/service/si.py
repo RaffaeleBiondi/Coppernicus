@@ -162,7 +162,7 @@ from coppernicus.engine.si.topology import (
     net_graph,
 )
 from coppernicus.engine.si.topology import Path as NetPath
-from coppernicus.engine.si.via_holes import via_holes
+from coppernicus.engine.si.via_holes import JOINED_HOLES, ViaHole, via_holes
 from coppernicus.engine.si.xsection_accuracy import VALIDATED_ESTIMATE_FACTOR, ErrorControl
 from coppernicus.maps import safe_file_name, safe_name
 from coppernicus.project import Project, ProjectError, ProjectWarning, SiChannel, propose_pairs
@@ -632,11 +632,11 @@ def _check_reference_use(ch: SiChannel, prop: CH.ChannelProposal, bad: Callable[
 
 
 def _through_a_via_hole(board, confirmed, layer: str, net: str, line_layer: str, points: Sequence[tuple]
-                        ) -> bool:
-    """Whether the stretch ``points`` of a line on ``line_layer`` faces ``net`` on ``layer`` only because the
-    plane of a net ``confirmed`` as a reference is open there for the clearance hole of one via
-    (``engine.si.via_holes``). The plane is on a layer in between, or on ``layer`` itself around a via of
-    ``net``."""
+                        ) -> Optional[ViaHole]:
+    """The clearance hole of a via, or of a few grown together (``engine.si.via_holes``), in the plane of a
+    net ``confirmed`` as a reference, but for which the stretch ``points`` of a line on ``line_layer`` would
+    not face ``net`` on ``layer``; None: no such hole. The plane is on a layer in between, or on ``layer``
+    itself around a via of ``net``."""
     stack = board.layers()
     names = [lay.name for lay in stack]
     a, b = names.index(line_layer), names.index(layer)
@@ -645,9 +645,9 @@ def _through_a_via_hole(board, confirmed, layer: str, net: str, line_layer: str,
         if k == a or not planes:
             continue
         hole = via_holes(board.snapshot).around(stack[k].id, planes, points)
-        if hole is not None and (k != b or hole.net == net):
-            return True
-    return False
+        if hole is not None and (k != b or net in hole.nets):
+            return hole
+    return None
 
 
 def _check_unlisted_references(ch: SiChannel, prop: CH.ChannelProposal, own: set,
@@ -664,19 +664,22 @@ def _check_unlisted_references(ch: SiChannel, prop: CH.ChannelProposal, own: set
     layer (coplanar) or behind a nearer layer's copper stays a neighbour. A net listed unconfirmed for
     that layer, or confirmed on any, is left to :func:`_check_reference_use` (one blocker per net).
 
-    Not where the copper is only seen through the clearance hole of one via in a confirmed plane
+    Not where the copper is only seen through a via's clearance hole in a confirmed plane
     (:func:`_through_a_via_hole`): the net is no reference there either, and one warning gives the places."""
     conf = ch.confirmed_reference_nets()
     confirmed = {n for v in conf.values() for n in v} if isinstance(conf, dict) else set(conf)
     unconf = ch.unconfirmed_reference_nets()
     under: Dict[Tuple[str, str], List[Tuple[str, float]]] = {}
     seen: Dict[Tuple[str, str], List[float]] = {}          # through a via's hole: the lengths
+    joined = False                                         # one of them of holes grown together
     for (layer, net, line_layer, mm), places in zip(prop.covers, prop.cover_lines):
         entered = net in (unconf.get(layer, ()) if isinstance(unconf, dict) else unconf)
         if net in confirmed or entered or net in own:
             continue
         lengths = [math.fsum(map(math.dist, p, p[1:])) for p in places]
-        if lengths and all(_through_a_via_hole(board, conf, layer, net, line_layer, p) for p in places):
+        holes = [_through_a_via_hole(board, conf, layer, net, line_layer, p) for p in places]
+        if holes and None not in holes:
+            joined = joined or any(len(x.items) > 1 for x in holes)
             seen.setdefault((layer, net), []).extend(lengths)
             continue
         under.setdefault((layer, net), []).append((line_layer, mm))
@@ -696,7 +699,8 @@ def _check_unlisted_references(ch: SiChannel, prop: CH.ChannelProposal, own: set
             f"all, lie over the clearance hole of a via in a reference plane and see {names} through it: "
             "no confirmed plane there, and that copper is not taken as a reference. The line's sections "
             "there hold it at 0 V as any other copper; in a crosstalk or pair run the stretch is no coupled "
-            "line, as at a via (for crosstalk its noise is in the estimate for the pads and vias)")
+            "line, as at a via (for crosstalk its noise is in the estimate for the pads and vias)"
+            + (f"; {JOINED_HOLES}" if joined else ""))
 
 
 def _value_changed(confirmed_from: str, board_value: str) -> bool:

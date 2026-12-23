@@ -57,9 +57,9 @@ window).
 **The cuts.** The victim's own sections, in a window of 30 heights over the plane the line faces there (not
 over the next copper layer, which may be empty) or of ``window_mm``. The height is the coupled geometry's
 (:func:`~coppernicus.engine.si.coupled.line_heights`); where the line faces no plane, the nets beside it have
-no reliable error and ``AggressorRanking.unsure`` says why. Not over the clearance hole of one via
+no reliable error and ``AggressorRanking.unsure`` says why. Not over the clearance hole of a via
 (:class:`~coppernicus.engine.si.sections.ViaRim`): the cuts there have the hole, so the estimate holds the
-noise, as long as the via's own copper is in them (:func:`_via_counted`).
+noise, as long as each of its vias' own copper is in them (:func:`_via_counted`).
 Each distinct cut solved once on the 8h and the
 4h mesh (the super quick level's) through the extraction's cache, as entries of their own kind. The
 extraction's batch (``extract_cuts``) does not fit: it keeps only the finer level's matrices, and the error
@@ -168,6 +168,7 @@ from coppernicus.engine.si.sections import (
     _redundant,
     _TrackShape,
     check_cancelled,
+    joined_holes,
 )
 from coppernicus.engine.si.solve_memory import cut_bytes
 from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR
@@ -656,11 +657,12 @@ def _past_the_end_mm(cutter: PathCutter, items: FrozenSet[str], at_start: bool) 
 
 def _via_counted(rim: ViaRim, leg: int, own: Set[str], cutter: PathCutter, spans: Mapping[str, Sequence]
                  ) -> bool:
-    """Whether nothing of the via in the hole ``rim`` is missing from the estimate: it is the victim's, or of
-    a reference net (at 0 V), or its copper is in the victim's cuts there (``spans``)."""
-    return rim.net in own or rim.net in cutter._refs or any(
+    """Whether nothing of the vias in the hole ``rim`` is missing from the estimate: each is the victim's, or
+    of a reference net (at 0 V), or its copper is in the victim's cuts there (``spans``)."""
+    return all(net in own or net in cutter._refs or any(
         s.start_mm < rim.end_mm and s.end_mm > rim.start_mm
-        for x in spans.get(rim.net, ()) if x.leg == leg and not x.barrel for s in x.stretches)
+        for x in spans.get(net, ()) if x.leg == leg and not x.barrel for s in x.stretches)
+        for net in rim.nets)
 
 
 def _windows(cutter: PathCutter, heights: Sequence[LineHeight]) -> List[Tuple[float, float, Optional[float]]]:
@@ -1495,8 +1497,9 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
         mine = [x for x, counted in rims if counted]
         assumptions.append(f"{math.fsum(x.end_mm - x.start_mm for x in mine):.3g} mm of the victim, in "
                            f"{len(mine)} place(s), lie over the clearance hole of a via (of "
-                           f"{', '.join(sorted({x.rim.net for x in mine}))}) in the plane it faces "
-                           "elsewhere: its cuts there have no plane next to it, no coupled section holds it")
+                           f"{', '.join(sorted({n for x in mine for n in x.rim.nets}))}) in the plane it "
+                           "faces elsewhere: its cuts there have no plane next to it, no coupled section "
+                           f"holds it{joined_holes(x.rim for x in mine)}")
     unsure = f"{NO_FACING_PLANE} ({blind_mm:.3g} mm of the victim)" if blind_mm > 0 else ""
     if None in line_z:                          # then no barrel of the victim is compared with another's
         unsure = "; ".join(x for x in (unsure, "no section of the victim's line away from its pads could be "
