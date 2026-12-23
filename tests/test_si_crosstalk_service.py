@@ -12,6 +12,7 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
+from coppernicus import crosstalk_results as X
 from coppernicus.engine import Cancelled
 from coppernicus.engine import synthetic as SY
 from coppernicus.engine.si.crosstalk import AggressorEstimate, AggressorRanking, AggressorSection, Drive
@@ -612,3 +613,64 @@ def test_the_service_uses_only_the_public_names_of_its_neighbours():
     tree = ast.parse(Path(XT.__file__).read_text(encoding="utf-8"))
     assert [n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
             and n.value.id in ("S", "SI", "X", "session") and n.attr.startswith("_")] == []
+
+
+# ------------------------------------------------ what a row judges; auto beside the user's own pair
+
+def test_a_pairs_rows_name_what_they_judge(project, engine, tmp_path):
+    engine.noise = _apart
+    p = _pair_project(project, limits=SiCrosstalkLimits(0.15))
+    doc = _solve(p, tmp_path)
+    (g,) = doc["groups"]
+    assert {(v["probe"], v["signal"]) for v in g["verdicts"]} == {
+        ("U2.1", "p"), ("U2.2", "n"), ("U2.1 - U2.2", "difference")}
+    assert {v["signal"] for v in g["failed"]} == {"difference"}               # 0.2 V, each line has 0.1 V
+    text = "\n".join(X.crosstalk_text(doc))
+    assert "U2.1 noise_peak_v, noise on P (" in text
+    assert "U2.1 - U2.2 noise_peak_v, noise on the difference P - N (" in text
+    with open(X.write_crosstalk_csv(doc, tmp_path / "v.csv"), encoding="utf-8") as f:
+        assert {(r["probe"], r["signal"]) for r in csv.DictReader(f) if r["row"] == "verdict"} == {
+            ("U2.1", "p"), ("U2.2", "n"), ("U2.1 - U2.2", "difference")}
+    assert any("a limit meant for the difference alone is applied to each line too" in a
+               for a in g["assumptions"])
+
+
+def _beside_its_pair(project, *, victim="VIC", confirmed=True, limit=0.15):
+    p = project(_config(victim=victim, limits=SiCrosstalkLimits(limit)))
+    p.si.pairs = [SiPair("PAIR", "VIC", "AGG1", confirmed=True),
+                  SiPair("PAIR2", "AGG2", "AGG3", confirmed=confirmed)]
+    return p
+
+
+def test_a_fail_only_with_a_pairs_lines_moving_together_is_not_judged(project, engine, tmp_path):
+    """0.4 V in every run of a single victim, where auto moves AGG2 and AGG3 only the same way."""
+    engine.peak_v = 0.4
+    (g,) = _solve(_beside_its_pair(project), tmp_path)["groups"]
+    assert g["pairs_apart"] == [{"name": "PAIR2", "p": "AGG2", "n": "AGG3"}]
+    assert (g["verdict"], g["failed"]) == ("not_judged", [])
+    peaks = [v for v in g["not_judged"] if v["item"] == "noise_peak_v"]
+    assert len(peaks) == len(g["runs"]) and all(
+        "even less its stated errors" in v["reason"]
+        and "list PAIR2 in the group's aggressors to judge it as a pair" in v["reason"] for v in peaks)
+
+
+def test_a_fail_beside_an_unconfirmed_pair_stays_one(project, engine, tmp_path):
+    engine.peak_v = 0.4
+    (g,) = _solve(_beside_its_pair(project, confirmed=False), tmp_path)["groups"]
+    assert g["verdict"] == "fail" and g["pairs_apart"] == []
+
+
+@pytest.mark.parametrize("apart_v, verdict", [(0.0, "not_judged"), (0.4, "fail")])
+def test_a_fail_with_the_pairs_lines_moving_apart_stays_one(project, engine, tmp_path, apart_v, verdict):
+    """A pair as the victim has the runs with every direction: one that fails with AGG2 and AGG3 apart is
+    real, and then every fail is shown as one."""
+    def noise(spec, line):
+        way = {m.channel: m.direction for m in spec.moves}
+        return (0.4 if way["AGG2"] == way["AGG3"] else apart_v) if line == 0 else 0.0
+    engine.noise = noise
+    (g,) = _solve(_beside_its_pair(project, victim="PAIR"), tmp_path)["groups"]
+    assert g["verdict"] == verdict
+    held = [v for v in g["not_judged"] if "move the same way in this run" in v["reason"]]
+    assert bool(held) == (verdict == "not_judged")
+    if verdict == "fail":
+        assert {v["aggressor_edge"] for v in g["failed"]} >= {"rising", "AGG2 rising, AGG3 falling"}

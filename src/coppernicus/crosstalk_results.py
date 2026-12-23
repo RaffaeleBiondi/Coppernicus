@@ -100,6 +100,7 @@ RULE = ("Judged at each receiver in every run made: the held level with the nois
         "rail and the driver's end are reported, not judged.")
 FIND_ONLY_NOTE = "Neighbours ranked only (find only): nothing was simulated, so nothing is judged."
 P, N, DIFFERENCE = "p", "n", "difference"           # an end's ``signal``, for a pair
+SIGNALS = {P: "noise on P", N: "noise on N", DIFFERENCE: "noise on the difference P - N"}
 PAIR_REASON = ("a pair's differential thresholds are not read in 0.7: the level is not judged, only the "
                "noise against limits.noise_peak_v")
 NOTHING_SIMULATED = ("no aggressor was simulated: no neighbour found has a channel with a confirmed driver")
@@ -190,7 +191,8 @@ class NoiseParts:
 @dataclass(frozen=True)
 class NoiseVerdict:
     """One item at one receiver in one run, in the words of ``si_verdicts.Verdict``; ``value_with_errors``:
-    with everything added. ``ranked_only``: nothing judges it and that holds no verdict back."""
+    with everything added. ``ranked_only``: nothing judges it and that holds no verdict back. ``signal``: for
+    a pair, what the row judges (:data:`SIGNALS`)."""
     group: str
     item: str
     probe: str
@@ -205,13 +207,14 @@ class NoiseVerdict:
     verdict: str
     reason: str = ""
     ranked_only: bool = False
+    signal: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {"group": self.group, "item": self.item, "probe": self.probe, "corner": self.corner,
                 "victim_state": self.victim_state, "aggressor_edge": self.aggressor_edge, "value": self.value,
                 "value_with_errors": self.value_with_errors, "limit": self.limit,
                 "limit_kind": self.limit_kind, "source": source_doc(self.source), "verdict": self.verdict,
-                "reason": self.reason}
+                "reason": self.reason, **({"signal": self.signal} if self.signal else {})}
 
 
 def source_doc(source: Optional[Source]) -> Optional[Dict[str, Any]]:
@@ -500,6 +503,7 @@ def judge_group(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, 
     unreliable = [a["net"] for a in group["aggressors"]
                   if a.get("state") == SIMULATED and not _reliable(a)]
     entries: List[NoiseVerdict] = []
+    of_run: List[Mapping[str, Any]] = []
     worst, noise = None, None
     for i, run in enumerate(runs):
         ends = {e["probe"]: e for e in run["ends"]}
@@ -515,10 +519,34 @@ def judge_group(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, 
                 left_out=left_out, other_side_v=None if end is None else _away_v(end, run),
                 ended=end is not None and end.get("ended") is True, super_quick=super_quick,
                 unreliable=unreliable, pair=group["victim"].get("kind") == "pair")
-            entries += [replace(v, victim_state=run["victim_state"]) for v in found]
+            entries += [replace(v, victim_state=run["victim_state"],
+                                signal=None if end is None else end.get("signal")) for v in found]
+            of_run += [run] * len(found)
             if _finite(parts.simulated_v) and (worst is None or parts.simulated_v > worst["peak_v"]):
                 worst, noise = {"run": i, "probe": pin, "peak_v": parts.simulated_v}, parts
-    return entries, worst, noise
+    return _as_pairs_move(entries, of_run, group.get("pairs_apart") or ()), worst, noise
+
+
+def _as_pairs_move(entries: List[NoiseVerdict], runs: Sequence[Mapping[str, Any]],
+                   pairs: Sequence[Mapping[str, str]]) -> List[NoiseVerdict]:
+    """The entries (``runs``: each one's run) when ``auto`` moved the two lines of the user's ``pairs``
+    (``name``, ``p``, ``n``) each for itself: a pair's lines move in opposite directions, so a fail counts
+    only when one is there with every pair moving so. When none is, the fails are not judged."""
+    def together(run: Mapping[str, Any]) -> List[Mapping[str, str]]:
+        way = {m["channel"]: m["direction"] for m in run["moves"]}
+        return [x for x in pairs if way[x["p"]] == way[x["n"]]]
+    failed = [(k, together(r)) for k, (v, r) in enumerate(zip(entries, runs, strict=True))
+              if pairs and v.verdict == FAIL]
+    if not failed or any(not same for _, same in failed):
+        return entries
+    out = list(entries)
+    for k, same in failed:
+        names = ", ".join(x["name"] for x in same)
+        out[k] = replace(out[k], verdict=NOT_JUDGED, reason=(
+            f"{out[k].reason}; but both lines of the pair {names} move the same way in this run, and a "
+            f"pair's move in opposite directions: list {names} in the group's aggressors to judge it as a "
+            "pair"))
+    return out
 
 
 def overall(entries: Sequence[NoiseVerdict]) -> Tuple[str, List[NoiseVerdict], List[NoiseVerdict]]:
@@ -563,12 +591,14 @@ def group_doc(*, name: str, victim: Mapping[str, Any], aggressors: Sequence[Mapp
               warnings: Sequence[str] = (), doubts: Sequence[str] = (),
               added_lines: Sequence[Mapping[str, Any]] = (), stripline: Optional[bool] = None,
               largest_swing_v: Optional[float] = None, pads_vias_v: Optional[float] = None,
-              inside_v: Optional[float] = None) -> Dict[str, Any]:
+              inside_v: Optional[float] = None, pairs_apart: Sequence[Mapping[str, str]] = ()
+              ) -> Dict[str, Any]:
     """One group of the document, judged. ``find_only``: only its neighbours were ranked. ``doubts``: what
     keeps the simulation itself from being complete; with one, nothing passes. ``added_lines``: the lines in
     the simulation because they run between the victim and an aggressor. ``stripline``,
     ``largest_swing_v`` and ``pads_vias_v``: as :func:`added_noise`'s (None: not known);
-    ``inside_v``: as :func:`ends_factor`'s.
+    ``inside_v``: as :func:`ends_factor`'s. ``pairs_apart``: the user's pairs whose two lines ``auto`` moved
+    each for itself (:func:`_as_pairs_move`).
     ``hidden_aggressors`` is read from the ``hidden_by`` of the simulated nets."""
     thresholds = thresholds or {}
     g: Dict[str, Any] = {
@@ -577,7 +607,7 @@ def group_doc(*, name: str, victim: Mapping[str, Any], aggressors: Sequence[Mapp
         "left_out_total_v": left_out_total_v, "unseen_bound_v": unseen_bound_v,
         "stripline": stripline, "largest_swing_v": largest_swing_v, "pads_vias_v": pads_vias_v,
         "inside_v": inside_v, "doubts": list(dict.fromkeys(doubts)),
-        "added_lines": [dict(a) for a in added_lines],
+        "added_lines": [dict(a) for a in added_lines], "pairs_apart": [dict(x) for x in pairs_apart],
         "hidden_aggressors": [{"net": a["net"], "channel": a.get("channel"),
                                "hidden_by": list(a["hidden_by"]), "noise_v": whole_noise_v(a)}
                               for a in aggressors if a.get("state") == SIMULATED and a.get("hidden_by")],
@@ -680,7 +710,8 @@ def _verdict_line(v: Mapping[str, Any]) -> str:
     where = ", ".join(x for x in (v.get("corner"), v.get("victim_state") and f"victim {v['victim_state']}",
                                   v.get("aggressor_edge") and f"aggressors {v['aggressor_edge']}") if x)
     src = (v.get("source") or {}).get("text", "")
-    return (f"    {v['verdict'].upper():10s} {v['probe']} {v['item']}{f' ({where})' if where else ''}: "
+    what = f", {SIGNALS[v['signal']]}" if v.get("signal") else ""
+    return (f"    {v['verdict'].upper():10s} {v['probe']} {v['item']}{what}{f' ({where})' if where else ''}: "
             f"{_num(v['value'])}, with everything added {_num(v['value_with_errors'])} (limit "
             f"{_num(v['limit'])}{', ' + src if src else ''})" + (f" — {v['reason']}" if v["reason"] else ""))
 
@@ -732,14 +763,15 @@ def crosstalk_text(doc: Mapping[str, Any]) -> List[str]:
 # ---------------------------------------------------------------------------- CSV and PNG
 
 CROSSTALK_CSV_HEADER = ["group", "row", "corner", "victim_state", "aggressor_edge", "probe", "item", "value",
-                        "value_with_errors", "limit", "limit_kind", "source", "verdict", "reason"]
+                        "value_with_errors", "limit", "limit_kind", "source", "verdict", "reason", "signal"]
 
 
 def write_crosstalk_csv(doc: Mapping[str, Any], path) -> Path:
     """The verdict table (``--csv``), the unit in each item's name. ``row``: "verdict", an item judged or not;
     "peak", a peak at an end (reported, not judged); "neighbour", a ranked net (``probe`` the
     name, ``value`` the estimated peak, ``value_with_errors`` with its error, ``source`` its drive, ``reason``
-    its state and why); "error", a blocked group."""
+    its state and why); "error", a blocked group. ``signal``: for a pair, what the row is of: p, n or
+    difference."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
@@ -761,7 +793,8 @@ def write_crosstalk_csv(doc: Mapping[str, Any], path) -> Path:
                 at = {k: r[k] for k in ("corner", "victim_state", "aggressor_edge")}
                 for e in r["ends"]:
                     for item in ("peak_above_v", "peak_below_v"):
-                        row(g, "peak", **at, probe=e["probe"], item=item, value=e[item])
+                        row(g, "peak", **at, probe=e["probe"], item=item, value=e[item],
+                            signal=e.get("signal"))
             for a in g["aggressors"]:
                 both = _sum([a["peak_v"], a["error_v"]])
                 row(g, "neighbour", probe=a["net"], item="estimated_peak_v", value=a["peak_v"],
