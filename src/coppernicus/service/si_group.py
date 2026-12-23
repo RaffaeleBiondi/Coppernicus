@@ -208,7 +208,9 @@ def _numbered(g: Any, numbers: Mapping[str, Sequence[int]]) -> Any:
     for m, mine in zip(g.members, g.track_lengths_mm):
         at = dict(zip(numbers[m], mine))
         lengths.append(tuple(at.get(k, 0.0) for k in range(max(at, default=-1) + 1)))
-    return dataclasses.replace(g, sections=sections, track_lengths_mm=tuple(lengths))
+    turns = tuple(t._replace(at=tuple(x._replace(path=numbers[x.member][x.path]) for x in t.at))
+                  for t in g.turns)
+    return dataclasses.replace(g, sections=sections, track_lengths_mm=tuple(lengths), turns=turns)
 
 
 def _doubts(victims: Sequence[str], geometry: Any, matrices: Sequence[Any]) -> Tuple[str, ...]:

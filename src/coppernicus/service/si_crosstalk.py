@@ -69,6 +69,7 @@ from coppernicus.engine.si.crosstalk import (
     next_peak_v,
     outside_sections,
     rank_aggressors,
+    turns_open_end_v,
 )
 from coppernicus.engine.si.discontinuities import (
     KIND_NOTCH,
@@ -519,11 +520,12 @@ def _place(line: G.Line, legs: Sequence[Any]) -> Optional[Tuple[int, float]]:
 
 def _pads_vias(plan: GroupPlan, rankings: Sequence[AggressorRanking], simulated: Sequence[str],
                engine: _Circuits) -> Tuple[Optional[float], Optional[float]]:
-    """(the noise at an open receiver of what no coupled section holds: at pads and vias, at steep tracks and
-    over the victim's branches; that of what the sections hold), in V, by the ranking's estimates. A coupled
-    stretch on a line that is on none of the ranking's legs counts as not held: more, never less. (None, None)
-    when a ranking cannot say: then nothing passes. ``rankings``: one per line of the victim, whose parts add
-    up; ``simulated``: the channels that switch in the circuit."""
+    """(the noise at an open receiver of what no coupled section holds: at pads and vias, at steep tracks,
+    at bends and over the victim's branches; that of what the sections hold), in V, by the ranking's
+    estimates and, at bends, by the bound of ``turns_open_end_v``. A coupled stretch on a line that is on
+    none of the ranking's legs counts as not held: more, never less. (None, None) when a ranking cannot say:
+    then nothing passes. ``rankings``: one per line of the victim, whose parts add up; ``simulated``: the
+    channels that switch in the circuit."""
     if any(r.trace is None for r in rankings):
         return None, None
     found = []
@@ -534,7 +536,13 @@ def _pads_vias(plan: GroupPlan, rankings: Sequence[AggressorRanking], simulated:
                 for net, mine in coupled_lengths(engine.coupled.geometry, line.name).items()}
         found.append(outside_sections(ranking, {a.net: held.get(a.net, []) for a in ranking.items
                                                 if a.channel in simulated}))
-    return math.fsum(x.open_end_v for x in found), math.fsum(x.inside_v for x in found)
+    turns = []
+    for line, ranking in zip(plan.lines, rankings, strict=True):
+        drives = {n: next((a.drive for a in ranking.items if a.channel == n), None) for n in simulated}
+        turns.append(turns_open_end_v(engine.coupled.geometry, engine.coupled.matrices, line.name, drives))
+    if None in turns:
+        return None, None
+    return math.fsum([*(x.open_end_v for x in found), *turns]), math.fsum(x.inside_v for x in found)
 
 
 #: What breaks the return path under a line -> what a doubt calls it.

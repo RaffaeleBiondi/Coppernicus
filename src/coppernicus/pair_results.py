@@ -22,7 +22,8 @@ What is judged, only against the pair's own ``limits`` (``si: pairs: limits``):
   the time step's plus the extraction's on the delays of the stretches where P or N runs alone.
 
 Coupling between P and N that is there and not modelled (a crossing, a stretch at a steep angle, a line that
-passes the same stretch twice) or a missing return path never lets a pair or its skew pass.
+passes the same stretch twice) or a missing return path never lets a pair or its skew pass. Where a section of
+the two bounds what a bend couples in all, that is in the skew's error; Zdiff at the bend is not known.
 
 A limit that is set and that nothing could be judged against holds the
 verdict back: "not judged" is never a pass. Differential input levels are measured and shown, not judged.
@@ -105,7 +106,9 @@ ASSUMPTIONS = (
     "of joining short coupled sections) divided by each line's slope at its 50 % crossing; and, for every "
     "stretch where P or N runs alone, its delay times the extraction's stated error. Where equal members run "
     "side by side both have the same delay and add nothing; where they are not equal, both count as if "
-    "alone. A stretch without a reliable error: the skew is not judged. Via barrels, pads and loads have no "
+    "alone. At a bend, the coupling of a steep leg or of a short stretch passed twice is in no "
+    "section: the most it can delay either line is added too. "
+    "A stretch without a reliable error: the skew is not judged. Via barrels, pads and loads have no "
     "stated error and are not in it.",
     "Common mode: half the sum of the two receiver voltages; its peak to peak is over the whole window. "
     "Differential input thresholds are not read from IBIS in 0.7: the levels are shown, never judged.",
@@ -212,7 +215,7 @@ class PairReceiver:
     """The pair at one receiver and corner. ``skew_s`` is a magnitude, ``skew_n_minus_p_s`` has the sign;
     ``skew_error_s`` the error on it (None: not known, ``skew_error_reason`` says why when the lines give
     none), the sum of ``skew_step_error_s`` (the time step's) and ``skew_line_error_s`` (the extraction's, on
-    the delays of the stretches where a line runs alone)."""
+    the delays of the stretches where a line runs alone, and the coupling at bends that is in no section)."""
     probe_p: str
     probe_n: str
     v_diff_high_v: Optional[float]

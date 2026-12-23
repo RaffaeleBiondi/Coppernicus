@@ -69,6 +69,8 @@ CAPACITOR_HINT = ("run it with --extract-only (extract_only): Zdiff, Zcm, the le
                   "delay need no waveforms")
 #: A piece of line no longer than this is a rounding (mm).
 ROUNDING_MM = 1e-6
+#: Starts the open point of a pair with coupling at bends that no section holds.
+BENDS = "coupling at bends"
 #: Two drivers' levels closer than this fraction of the swing are the same (a file's rounding).
 LEVEL_TOL = 1e-3
 RUN_NOTE = ("The run: the window is the longer of the two channels' own (their stimulus or their settling "
@@ -591,6 +593,7 @@ class _Work:
     coupled: Optional[G.Coupled] = None
     sections: List[PR.PairSection] = field(default_factory=list)
     apart: List[PR.PairApart] = field(default_factory=list)
+    turn_delay_s: float = 0.0                          # to the skew, by the coupling at bends in no section
     built: Dict[str, Any] = field(default_factory=dict)                    # corner -> BuiltGroup
     window_stop_s: float = 0.0
     estimate: Dict[str, Any] = field(default_factory=dict)
@@ -862,6 +865,7 @@ def _couple(ctx: G.Context, w: _Work, said) -> None:
     w.apart = _apart(w)
     _folded(ctx, w)
     _check_sections(w)
+    _add_turns(w)
     w.warnings += w.coupled.doubts
     if not sections:
         w.warnings.append("P and N run side by side nowhere: they are simulated as two single lines")
@@ -926,6 +930,30 @@ def _check_sections(w: _Work) -> None:
                 line = ApartLine(m.plan.name, list(m.plan.nets), m.extraction, route, spans)
                 section.differing += [x for x in differing_stretches(line, z0, section)
                                       if x not in section.differing]
+
+
+def _add_turns(w: _Work) -> None:
+    """The coupling at bends that no section holds (``turns``): the most it can add to the skew, both lines
+    at the worst (``turn_delay_s``), and an open point with the places. What is bounded is its total over the
+    bend, not Zdiff at one spot of it: no error of a row can state that."""
+    from coppernicus.engine.si.coupled import turn_kb
+    geometry, (p, n) = w.coupled.geometry, (m.plan.name for m in w.members)
+    if not geometry.turns:
+        return
+    for t in geometry.turns:
+        ways = [turn_kb(t, w.coupled.matrices, a, b) for a, b in ((p, n), (n, p))]
+        kb, slow = max(k for k, _ in ways), max(s for _, s in ways)
+        w.turn_delay_s += 4.0 * kb * slow * t.length_mm * 1e-3
+    at = _line_offsets(w.p, w.lines[p])
+    places = sorted({round(at[x.path] + x.start_mm, 1) for t in geometry.turns for x in t.at
+                     if x.member == p})
+    text = (
+        f"{BENDS}: {len(geometry.turns)} steep leg(s) or stretch(es) passed twice at a bend, from "
+        f"{', '.join(f'{x:g}' for x in places[:8])}{' ...' if len(places) > 8 else ''} mm of {p}: they "
+        f"couple {p} and {n} and are in no section, so Zdiff at the bend is not known; at most "
+        f"{w.turn_delay_s * 1e12:.2g} ps of the skew, in its error")
+    w.open_points.append(text)
+    w.warnings.append(text)
 
 
 def _same_mm(ext: SiChannelResult, legs: Sequence[int], before: Sequence[int]) -> float:
@@ -1009,7 +1037,7 @@ def _receivers_at(w: _Work, corner: str, times, volts: Mapping[str, Any], error_
         lines = [delay_error_s(m.extraction, next(r for r in m.extraction.routes if r.receiver == pin), at)
                  for m, pin, at in zip(w.members, (a, b), spans)]
         why = "; ".join(text for _, text in lines if text)
-        lines_s = None if why else lines[0][0] + lines[1][0]
+        lines_s = None if why else lines[0][0] + lines[1][0] + w.turn_delay_s
         error_s = None if crossing_s is None or lines_s is None else crossing_s + lines_s
         m = _measure(times, volts[a], volts[b], windows)
         out.append(PR.PairReceiver(a, b, m.v_diff_high_v, m.v_diff_low_v, m.cm_peak_to_peak_v, m.skew_s,

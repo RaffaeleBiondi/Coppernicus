@@ -47,6 +47,20 @@ The cut of a section
     other members, and all other copper is one 0 V net (:data:`ZERO_NET`). So the same stretch gives the same
     cut, hence the same solve, whichever member is walked. ``nets`` says which net each member has there.
 
+At bends (:class:`Turn`)
+    Two kinds of coupling are in no section and are counted instead, by whoever judges: a straight piece of a
+    member steeper than :data:`MAX_ANGLE_DEG` to the first member's, and a stretch that the first member
+    passes twice, no longer than the two are apart (:data:`TWICE_APART`). Each point of the steep piece counts
+    as if the other line ran past it side by side at its distance, all along the piece (past the reach too),
+    half a width added at its ends for the copper past the centre-line's. That is at least what they couple: a
+    straight line has no more to give to a point than an endless one that near, and the current's part is less
+    still, by the cosine of the angle (tests/test_si_turns.py, on lines up to eight times as wide as their
+    gap). The coupling at a distance is a section's of the same two members, on the same layers and no further
+    apart, scaled by :func:`_decay`; or what it is without the 0 V copper beside the section's lines, if more
+    (:func:`turn_kb`): a leg may leave that copper. Where no section is that close, or copper lies between the
+    two there, nothing bounds it: an issue, as a crossing is. What is not counted is in the assumptions: legs
+    that never come within reach, curved pieces, and two members where the first one is absent.
+
 Matrices (:func:`group_matrices`)
     Solved at the settings' level (``extract.COUPLED_LEVELS``) and kept in the cache with what every mesh
     level gave, so that the rule for their errors
@@ -142,6 +156,16 @@ SHIELD_MARGIN = 5.0
 #: Members whose L and C differ by less than this (relative) are a symmetric pair: the error of the averaged
 #: modes is of second order in it.
 SYMMETRY_TOL = 1e-3
+#: A stretch that the first member passes twice is a :class:`Turn` up to this many times the distance between
+#: the two lines there, across its cuts; a longer one is missing. At a corner of a degrees between two lines d
+#: apart, the outer one is 2 d tan(a / 2) longer: 0.83 d at 45 degrees, the most a cut looks across. A stretch
+#: longer than d comes from no such corner.
+TWICE_APART = 1.0
+#: A steep leg counts by a section's coupling from this much closer (mm) than the lines are there: rounding.
+_AS_CLOSE_MM = 1e-3
+#: Why the coupling at a bend is a doubt and not counted.
+NOT_BOUNDED = ("no coupled section of the two bounds it: on the same layers, as close, as wide, with a plane "
+               "and nothing between them")
 #: Why a member may couple further than its cut looks (``CoupledSection.unsure``).
 NO_FACING_PLANE = ("a member faces no plane (0 V copper as wide as the line and its distance on each side): "
                    "lines further away than those looked at may couple")
@@ -185,6 +209,29 @@ class Between(NamedTuple):
     net: str
     members: Tuple[str, str]
     length_mm: float
+
+
+class Like(NamedTuple):
+    """A section that bounds the coupling of a :class:`Turn`: its index; what its coupling is multiplied by
+    for the turn's distance; and the two lines' mutual inductance (H/m) at that distance over the plane
+    alone."""
+    section: int
+    factor: float
+    open_lm_h_per_m: float
+
+
+class Turn(NamedTuple):
+    """Coupling at a bend that no section holds, of the first member (``at[0]``) and another (``at[1]``), each
+    with the stretch of its path it is on: a steep leg after a turn, or (``twice``) a short
+    stretch that a closer pass of the first member has. It counts as ``length_mm`` of the two side by
+    side at ``distance_mm``, the closest (centre-lines; the length is then shorter than the leg, which moves
+    away): at most the coupling by a section of ``like``, the largest of them (:func:`turn_kb`). ``at`` is
+    where the two are within reach."""
+    at: Tuple[MemberSpan, MemberSpan]
+    length_mm: float
+    distance_mm: float
+    twice: bool
+    like: Tuple[Like, ...]
 
 
 class Beside(NamedTuple):
@@ -237,7 +284,8 @@ class CoupledSection:
 class CoupledGeometry:
     """The coupled sections of a group, in the first member's path order. ``track_lengths_mm``: per member,
     the track length of each of its paths. ``without_first``: the members side by side where the first one is
-    absent."""
+    absent. ``turns``: the coupling at bends that is in no section and in no issue: whoever judges with the
+    sections must add it (:func:`turn_kb`)."""
     members: Tuple[str, ...]
     sections: Tuple[CoupledSection, ...]
     issues: Tuple[str, ...] = ()
@@ -245,6 +293,7 @@ class CoupledGeometry:
     warnings: Tuple[str, ...] = ()
     track_lengths_mm: Tuple[Tuple[float, ...], ...] = ()
     without_first: Tuple[Beside, ...] = ()
+    turns: Tuple[Turn, ...] = ()
 
     def remainder_mm(self, member: str, path: int) -> float:
         """The track of ``member``'s path ``path`` that is in no coupled length (its single line, regions
@@ -587,8 +636,8 @@ def _overlaps(walks: Sequence[_Walk], bits: Sequence[_Bit]):
 
 def _elementary(walks: Sequence[_Walk], cancelled: Cancel) -> Tuple[List[_Bit], List[tuple]]:
     """Every line stretch of the first member with its members, each stretch of a member's path in one of them
-    only: the closer keeps it. Also what the others lost: (member, the first member's path, its start and end
-    there)."""
+    only: the closer keeps it. Also what the others lost: (member, the bit, where its piece starts on the
+    first member's path, the match)."""
     extra: Dict[Tuple[int, int], List[float]] = {}
     bits: List[_Bit] = []
     for _ in range(4):
@@ -619,7 +668,7 @@ def _elementary(walks: Sequence[_Walk], cancelled: Cancel) -> Tuple[List[_Bit], 
         x, name = weak[2], weak[3].strip.member
         del x.matches[name]
         off = walks[x.path].pieces[x.piece][2]
-        lost.append((name, x.path, off + x.a, off + x.b))
+        lost.append((name, x, off, weak[3]))
     return bits, lost
 
 
@@ -1053,37 +1102,147 @@ def _untangled(runs: Sequence[_Run]) -> None:
                 two[1 if back1 else 0] = hi
 
 
-def _twice(first: str, lost: Sequence[tuple], sections: Sequence[CoupledSection]) -> List[str]:
-    """A warning per member for the first member's track that stays without it because a closer pass holds the
-    same stretch of it (at a bend the section goes on across such a bit: nothing is missing there)."""
+def _decay(height_mm: float, dz_mm: float, apart_mm: float) -> float:
+    """How the coupling of two thin lines over a plane falls with their distance: ln of the distance to the
+    other's mirror image over that to the other, squared (their mutual inductance; Cm in one dielectric)."""
+    d = apart_mm * apart_mm
+    return math.log((d + (2.0 * height_mm) ** 2) / max(d + dz_mm * dz_mm, 1e-12))
+
+
+def _open_lm(height_mm: float, dz_mm: float, apart_mm: float, widths: Tuple[float, float]) -> float:
+    """The mutual inductance (H/m) of two strips over a plane and nothing else, their currents crowded at the
+    edges: more than with any other 0 V copper near them."""
+    a, b = (0.5 * w * np.cos(math.pi * (np.arange(8) + 0.5) / 8) for w in widths)
+    return 1e-7 * float(np.mean([_decay(height_mm, dz_mm, float(x))
+                                 for x in (apart_mm + a[:, None] - b[None, :]).ravel()]))
+
+
+def _like(sections: Sequence[CoupledSection], names: Tuple[str, str], layers: Tuple[str, str],
+          widths: Tuple[float, float], height_mm: float, apart_mm: float, nets: Sequence[str]
+          ) -> Tuple[Like, ...]:
+    """The sections whose coupling bounds that of two lines ``apart_mm`` from each other: the same two members
+    on the same layers, no narrower, nothing between them, a plane under them, and no further apart."""
+    out = []
+    for s in sections:
+        own = {x.member: k for k, x in enumerate(s.spans)}
+        if s.no_reference or s.unsure or any(n not in own for n in names) or any(
+                set(b.members) == set(names) for b in s.between):
+            continue
+        if any(s.layers[own[n]] != layer for n, layer in zip(names, layers)):
+            continue
+        copper = [s.cut.signal, *s.cut.copper]
+        a, b = (next(c for c in copper if c.net == s.nets[own[n]] and c.role in (ROLE_SIGNAL, ROLE_NEIGHBOUR))
+                for n in names)
+        if any(w > 1.01 * (c.u1_mm - c.u0_mm) for w, c in zip(widths, (a, b))):
+            continue
+        lo, hi = min(a.u1_mm, b.u1_mm), max(a.u0_mm, b.u0_mm)
+        if any(c is not a and c is not b and c.u1_mm > lo and c.u0_mm < hi
+               and c.z1_mm > min(a.z0_mm, b.z0_mm) and c.z0_mm < max(a.z1_mm, b.z1_mm) for c in copper):
+            continue
+        apart = 0.5 * abs(a.u0_mm + a.u1_mm - b.u0_mm - b.u1_mm)
+        h = facing_height_mm(a, [c for c in s.cut.copper if c.net not in nets])
+        if h is None or apart_mm < apart - _AS_CLOSE_MM:
+            continue
+        t, dz = a.z1_mm - a.z0_mm, abs(a.z0_mm + a.z1_mm - b.z0_mm - b.z1_mm) / 2.0
+        here, there = _decay(max(h, height_mm) + t, dz, max(apart, apart_mm)), _decay(h + t, dz, apart)
+        # The section's own L stands for the leg's, which over a nearer plane is less: at least in proportion.
+        nearer = max(1.0, (h + t) / (height_mm + t))
+        out.append(Like(s.index, here / there, nearer * _open_lm(height_mm + t, dz, apart_mm, widths)))
+    return tuple(out)
+
+
+def _twice(first: str, lost: Sequence[tuple], walks: Sequence[_Walk], sections: Sequence[CoupledSection],
+           nets: Sequence[str]) -> Tuple[List[str], List[Turn]]:
+    """The first member's track that stays without a member because a closer pass holds the same stretch of it
+    (at a bend the section goes on across such a bit: nothing is missing there): a :class:`Turn` per stretch
+    of at most TWICE_APART distances, a warning per member that has one that cannot be counted so."""
     total: Dict[str, float] = {}
-    for name, k, a, b in lost:
+    found: Dict[str, List[list]] = {}
+    for name, x, off, m in sorted(lost, key=lambda q: (q[0], q[1].path, q[2] + q[1].a)):
+        a, b, k = off + x.a, off + x.b, x.path
         held = [(max(a, s.spans[0].start_mm), min(b, s.spans[0].end_mm)) for s in sections
-                if s.spans[0].path == k and any(x.member == name for x in s.spans)]
+                if s.spans[0].path == k and any(y.member == name for y in s.spans)]
         missing = b - a - math.fsum(hi - lo for lo, hi in held if hi > lo)
-        if missing > _SLIVER_MM:
-            total[name] = total.get(name, 0.0) + missing
-    return [f"{first} passes the same stretch of {n} twice: over {d:.3f} mm of {first} the coupling to {n} "
-            "is not modelled, the closer pass has it" for n, d in total.items()]
+        if missing <= _SLIVER_MM:
+            continue
+        total[name] = total.get(name, 0.0) + missing
+        rows = found.setdefault(name, [])
+        if rows and rows[-1][0] == k and a - rows[-1][2] <= EVENT_TOL_MM:
+            rows[-1][2] = b
+            rows[-1][3] += missing
+            rows[-1][4].append((x, m))
+        else:
+            rows.append([k, a, b, missing, [(x, m)]])
+    out, turns = [], []
+    for name, rows in found.items():
+        mine, long = [], False
+        for k, a, b, missing, bits in rows:
+            w = walks[k]
+            tracks = [w.pieces[x.piece][0] for x, _ in bits]
+            # What it couples goes by the distance to the other line, not by the offset in the cut, up to 1.4
+            # times as much. How long a corner's stretch can be goes by the offset (TWICE_APART).
+            d = min(_bit_line(w, x).distance(_edge_line(m.strip.edge)) for x, m in bits)
+            layers = {(w.cutter.layer(e.layer_id).name, m.strip.layer) for e, (_, m) in zip(tracks, bits)}
+            like = () if len(layers) > 1 else _like(
+                sections, (first, name), next(iter(layers)),
+                (max(e.width_mm for e in tracks), max(m.strip.width for _, m in bits)),
+                max(max(x.height.height_mm, m.strip.height) for x, m in bits), d, nets)
+            most = TWICE_APART * min(math.hypot(
+                min(abs(q.u) for q in (m.start, m.mid, m.end)),
+                0.5 * (sum(_z(w, x.piece)) - m.strip.z0 - m.strip.z1)) for x, m in bits)
+            long = long or missing > most
+            if missing <= most and like:
+                ends = [t for _, m in bits for t in m.span]
+                mine.append(Turn((MemberSpan(first, k, a, b, False),
+                                  MemberSpan(name, bits[0][1].strip.path, min(ends), max(ends), False)),
+                                 missing, d, True, like))
+        if len(mine) == len(rows):
+            turns += mine
+        else:
+            why = "a stretch is longer than the two are apart" if long else NOT_BOUNDED
+            out.append(f"{first} passes the same stretch of {name} twice: over {total[name]:.3f} mm of "
+                       f"{first} the coupling to {name} is not modelled, the closer pass has it ({why})")
+    return out, turns
 
 
-def _crossings(walks: Sequence[_Walk], first: str) -> List[str]:
+def _bit_line(w: _Walk, x: _Bit):
+    """The centre-line of the first member over the bit ``x``."""
+    ts = np.linspace(x.a, x.b, 9 if isinstance(w.frames[x.piece], _Arc) else 2)
+    return shapely.LineString([w.frames[x.piece].line(float(t))[0] for t in ts])
+
+
+def _crossings(walks: Sequence[_Walk], first: str, sections: Sequence[CoupledSection], nets: Sequence[str]
+               ) -> Tuple[List[str], List[Turn]]:
     """The members' track that comes near the first one at too steep an angle: where it crosses it, and how
-    close the rest comes."""
-    out, near = [], {}
+    close the rest comes. A straight leg no closer than the two run side by side in a section is a
+    :class:`Turn`, not in the texts."""
+    out, near, turns, seen = [], {}, [], set()
     for w in walks:
         for i, (e, _, off) in enumerate(w.pieces):
             frame, line = w.frames[i], _edge_line(e)
+            tallest: Dict[tuple, float] = {}                 # over the whole of the other's piece
+            for st in w.near[i]:
+                key = st.member, st.path, st.edge.id
+                tallest[key] = max(tallest.get(key, 0.0), st.height, *(x.height_mm for *_, x in w.parts[i]))
             for st in w.near[i]:
                 other = _edge_line(st.edge)
                 d = shapely.distance(line, other)
-                if d > w.reach(max([st.height, *(x.height_mm for *_, x in w.parts[i])])):
+                height = max([st.height, *(x.height_mm for *_, x in w.parts[i])])
+                if d > w.reach(height):
                     continue
                 if d > EVENT_TOL_MM:
                     straight = e.kind != ARC and st.edge.kind != ARC
                     if straight and abs(float(frame.d @ st.frame.d)) < _COS_LIMIT:
-                        n, least = near.get(st.member, (0, math.inf))
-                        near[st.member] = (n + 1, min(least, d))
+                        one = st.member, st.path, st.edge.id
+                        layers, high = (w.cutter.layer(e.layer_id).name, st.layer), tallest[one]
+                        like = _like(sections, (first, st.member), layers, (e.width_mm, st.width), high, d,
+                                     nets)
+                        if not like:
+                            n, least = near.get(st.member, (0, math.inf))
+                            near[st.member] = (n + 1, min(least, d))
+                        elif (w.k, i, one) not in seen:             # once per piece of track, not per strip
+                            seen.add((w.k, i, one))
+                            turns.append(_leg(w, i, off, first, st, line, other, high, d, like))
                     continue
                 at = shapely.intersection(line, other).representative_point()
                 s = float(frame.params(np.array([[at.x, at.y]]))[0][0])
@@ -1093,8 +1252,57 @@ def _crossings(walks: Sequence[_Walk], first: str) -> List[str]:
                     out.append(f"{st.member} crosses {first} at {off + s:.3f} mm of its path {w.k} (on "
                                f"{st.layer}, at {angle:.0f} degrees): not coupled")
     out += [f"{m}: {n} stretch(es) of its track pass {first} at more than {MAX_ANGLE_DEG:g} degrees without "
-            f"crossing it, the closest {d:.3f} mm away (centre-lines): not coupled"
+            f"crossing it, the closest {d:.3f} mm away (centre-lines): not coupled ({NOT_BOUNDED})"
             for m, (n, d) in near.items()]
+    return out, turns
+
+
+def _leg(w: _Walk, i: int, off: float, first: str, st: _Strip, line, other, height: float, d: float,
+         like: Tuple[Tuple[int, float], ...]) -> Turn:
+    """The :class:`Turn` of a straight piece of the first member and a steep one of another. Its length: the
+    coupling along either whole piece, half a width longer at each end (the track's copper), each point at its
+    own distance, over that at the closest one; the smaller of the two (both bound it)."""
+    spans, lengths = [], []
+    one, two = w.cutter.layer(w.pieces[i][0].layer_id), (st.z0, st.z1)
+    tall = height + one.z_top_mm - one.z_bottom_mm
+    dz = 0.5 * abs(one.z_bottom_mm + one.z_top_mm - two[0] - two[1])
+    a, b = w.pieces[i][0].width_mm, st.width
+    for name, k, frame, at, mine, its, width, other_width in (
+            (first, w.k, w.frames[i], off, line, other, a, b),
+            (st.member, st.path, st.frame, st.offset, other, line, b, a)):
+        # A buffer's polygon lies inside its circle: 1 % more.
+        near = shapely.intersection(mine, its.buffer(1.01 * w.reach(height)))
+        near = near if near.geom_type == "LineString" and not near.is_empty else mine
+        ends = [at + float(frame.params(np.array([q]))[0][0]) for q in near.coords]
+        spans.append(MemberSpan(name, k, min(ends), max(ends), False))
+        whole = _with_ends(mine, width)
+        n = max(400, int(math.ceil(20.0 * whole.length / d)))
+        points = shapely.line_interpolate_point(whole, (np.arange(n) + 0.5) / n, normalized=True)
+        away = shapely.distance(points, _with_ends(its, other_width))
+        there = [_decay(tall, dz, max(d, float(x))) for x in away]
+        lengths.append(math.fsum(there) / _decay(tall, dz, d) * whole.length / n)
+    return Turn((spans[0], spans[1]), min(lengths), d, False, like)
+
+
+def _with_ends(line, width_mm: float):
+    """The straight ``line`` half a width longer at each end."""
+    p, q = (np.array(x) for x in (line.coords[0], line.coords[-1]))
+    t = 0.5 * width_mm * (q - p) / np.linalg.norm(q - p)
+    return shapely.LineString([p - t, q + t])
+
+
+def _turn_texts(first: str, turns: Sequence[Turn]) -> List[str]:
+    """Per member, what is counted at bends instead of modelled."""
+    out = []
+    for name in dict.fromkeys(t.at[1].member for t in turns):
+        for twice, what in ((False, "steep leg(s) after a turn"),
+                            (True, "stretch(es) no longer than the two are apart, passed twice at a bend")):
+            mine = [t for t in turns if t.at[1].member == name and t.twice == twice]
+            if mine:
+                out.append(f"at bends of {first} and {name}: {len(mine)} {what}, "
+                           f"{math.fsum(t.at[1].end_mm - t.at[1].start_mm for t in mine):.3f} mm within "
+                           f"reach, the closest {min(t.distance_mm for t in mine):.3f} mm away, are in no "
+                           "coupled section; the most they can couple is in the noise or in the errors")
     return out
 
 
@@ -1138,7 +1346,9 @@ def coupled_geometry(members: Mapping[str, Sequence[PathCutter]], *, window_mm: 
     runs = _joined(walks, members, done)
     _untangled(runs)
     sections = _sections(first, walks, members, runs)
-    issues = _crossings(walks, first)
+    issues, turns = _crossings(walks, first, sections, tuple(owner))
+    twice, passed = _twice(first, lost, walks, sections, tuple(owner))
+    turns += passed
     issues += [f"{n}: 0 V copper between its layer and {first}'s covers both over {d:.3f} mm: not coupled "
                "there" for n, d in shielded.items()]
     coupled = {s.member for x in sections for s in x.spans}
@@ -1156,10 +1366,11 @@ def coupled_geometry(members: Mapping[str, Sequence[PathCutter]], *, window_mm: 
     lumped = math.fsum(s.lumped_mm for s in sections)
     without = _without_first(members, sections, window_mm, cancelled)
     return CoupledGeometry(names, tuple(sections), tuple(issues),
-                           (*_over_holes(members), *_assumptions(first, lumped, without, window_mm)),
-                           tuple(_twice(first, lost, sections)),
+                           (*_over_holes(members), *_turn_texts(first, turns),
+                            *_assumptions(first, lumped, without, window_mm)),
+                           tuple(twice),
                            tuple(tuple(c.default.track_length_mm for c in members[n]) for n in names),
-                           without)
+                           without, tuple(turns))
 
 
 def track_over(cutter: PathCutter, start_mm: float, end_mm: float) -> Tuple[object, object]:
@@ -1271,6 +1482,9 @@ def _assumptions(first: str, lumped: float, without: Sequence[Beside], window_mm
         "only); net-less copper is charge-neutral; a member's other copper beside its own line is left out",
         "bends: inside their section; its coupled length is the shortest member's, the others keep the "
         "rest as single line",
+        f"at bends, not counted: track steeper than {MAX_ANGLE_DEG:g} degrees that never comes within "
+        f"{near}; curved track that is steep to {first}'s; steep track between two members other than "
+        f"{first}; and in a bend with a radius under the cut's half-width, copper past the centre of its arc",
         f"copper that changes beyond {NEAR_H:g} heights over the plane from the members does not split a "
         f"section; {FAR_CHANGE_PCT:g} % is added to the errors of a section where it does",
         f"changed stretches of at most {LUMP_H:g} dielectric height(s) are lumped into the section beside "
@@ -1465,6 +1679,30 @@ def coupling(m: GroupMatrices, victim: str, other: str) -> Coupling:
     kf_error = 0.5 * error if m.kf_error_s_per_m is None else m.kf_error_s_per_m[i, j]
     return Coupling(float(kb), float(0.5 * (by_c - by_l)), float(kb_error), float(kf_error), 1.0 / slow_v,
                     1.0 / slow_a)
+
+
+def turn_kb(turn: Turn, matrices: Sequence[GroupMatrices], victim: str, other: str) -> Tuple[float, float]:
+    """The most ``other`` couples to ``victim`` over ``turn``, as Kb (its error added, at most 0.5), and
+    1 / speed (s/m) of the slower line; ``matrices``: one per section of the geometry. Both the near-end and
+    the far-end noise of a steep leg count as this Kb's: Kf is the difference of two parts that need not
+    cancel there.
+
+    Per section the larger of two: its Kb, scaled; and the Kb without the other 0 V copper of its cut (fill
+    beside the lines, a second plane), which lowers Kb by 10 to 40 % when it is as near as the lines are
+    narrow. Without it Lm is ``open_lm_h_per_m`` at most and the lines' own L is more than the section's, so
+    Lm / L is bounded; Cm / C counts as much as Lm / L, or as much more as it is in the section."""
+    kb, slow = 0.0, 0.0
+    for x in turn.like:
+        m = matrices[x.section]
+        c, i, j = coupling(m, victim, other), m.members.index(victim), m.members.index(other)
+        ell, cap = m.l_h_per_m, m.c_f_per_m
+        slow_v, slow_a = 1.0 / c.speed_m_per_s, 1.0 / c.other_speed_m_per_s
+        z_v, z_a = (math.sqrt(ell[n, n] / cap[n, n]) for n in (i, j))
+        by_c = max(1.0, abs(cap[i, j]) * z_v * z_a / ell[i, j]) if ell[i, j] > 0.0 else 1.0
+        own = 1.0 - m.l_error_h_per_m[j, j] / ell[j, j]
+        bare = 0.5 * (1.0 + by_c) * x.open_lm_h_per_m / (z_a * own * (slow_v + slow_a)) if own > 0.0 else 0.5
+        kb, slow = max(kb, x.factor * (c.kb + c.kb_error), bare), max(slow, slow_v, slow_a)
+    return min(0.5, kb), slow
 
 
 def pair_impedances(m: GroupMatrices) -> PairZ:
