@@ -346,7 +346,7 @@ class _Work:
 
 
 def _plan_pair(board, project: Project, pair: SiPair, extract_only: bool) -> _Work:
-    """Every check of one pair before anything is solved; raises ChannelBlocked with all its problems."""
+    """Every check of one pair before anything is solved; raises PairBlocked with all its problems."""
     p, n = project.si.channel(pair.p), project.si.channel(pair.n)
     problems: List[Tuple[str, str]] = []
     notes: List[str] = []
@@ -405,7 +405,8 @@ def _blocked(name: str, problems: Sequence[Tuple[str, str]]) -> Dict[str, Any]:
 def _none_left(name: str, blocked: Sequence[Dict[str, Any]]) -> ServiceError:
     """The one error when no pair asked for is left."""
     first = min(blocked, key=lambda b: S.PRIORITY.index(b["code"]))
-    text = " ".join(f"{b['name']}: {b['message']}." for b in blocked)
+    text = " ".join(f"{b['message'] if b['code'] in S.OWN_TEXT else b['name'] + ': ' + b['message']}."
+                    for b in blocked)
     return ServiceError(first["code"], f"{name}: SI pair(s) not solved. {text}",
                         " Also: ".join(dict.fromkeys(b["hint"] for b in blocked)))
 

@@ -488,3 +488,14 @@ def test_the_members_real_extraction_feeds_the_document(tmp_path, monkeypatch):
     assert pair["p"]["length_mm"] == pytest.approx(LENGTH_MM, rel=DOC)
     assert 4e-9 * 0.04 < pair["p"]["delay_s"] < 8e-9 * 0.04
     assert pair["delay_difference_s"] == pytest.approx(0.0, abs=2e-3 * pair["p"]["delay_s"])
+
+
+def test_the_report_page_takes_the_document_and_the_waves_handed_back(tmp_path, engine):
+    from coppernicus.report import write_si_pair_report
+    held = S.SiHeld()
+    doc = _solve(_project(tmp_path, parts=[R9], pair={"across_parts": CONFIRMED,
+                                                      "limits": {"zdiff_min_ohm": 85}}), held=held)
+    page = write_si_pair_report(doc, tmp_path / "r.html", project=doc["project"],
+                                waves={"CLK": [("", w) for w in held.waves["CLK"]]})
+    text = page.read_text(encoding="utf-8")
+    assert "CLK" in text and "R9" in text and "Zdiff" in text
