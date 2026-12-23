@@ -240,12 +240,13 @@ def _extraction_estimate(ctx: Context, plan: GroupPlan) -> Dict[str, Any]:
     each = [S.extraction_estimate(ctx.board, p, ctx.stackup, ctx.settings, ctx.window_mm, ctx.cache,
                                   ctx.workers, cancelled=ctx.cancelled) for p in known]
     more = "" if plan.fixed is not None else ", then each aggressor the ranking chooses"
+    upper = "at most: only what no coupled section holds is extracted, known once the neighbours are ranked"
     return {"channels": [p.name for p in known],
             "to_solve_by_channel": [e["total_to_solve_count"] for e in each],
             "total_to_solve_count": sum(e["total_to_solve_count"] for e in each),
             "time_s": math.fsum(e["time_s"] for e in each), "workers": each[0]["workers"],
             "text": "; ".join(f"{p.name}: {e['text']}" for p, e in zip(known, each))
-                    + f"; not counted: the ranking's cuts and the coupled sections{more}"}
+                    + f"; {upper}; not counted: the ranking's cuts and the coupled sections{more}"}
 
 
 def _rank_legs(plan: GroupPlan) -> List[Any]:
@@ -369,17 +370,27 @@ def _prepare(ctx: Context, plan: GroupPlan, chosen: Sequence[str], held: Sequenc
     circuit per run (the first one now, for the estimate); raises ``service.si.ChannelBlocked`` for a group
     that cannot be built. ``drives``: each member's, for the coupling's error."""
     project, victim = _with_steps(ctx.project), plan.victim.name
-    channels: Dict[str, S.PreparedChannel] = {}
-    for name in (victim, *chosen, *held):
-        ctx.say(f"{plan.name}: extracting channel {name}")
-        try:
-            channels[name] = S.prepare_channel(
-                ctx.board, project, plan.victim if name == victim else plan.usable[name], ctx.stackup,
-                ctx.settings, ctx.window_mm, ctx.cache, ctx.workers, ctx.progress, ctx.cancelled)
-        except S.ChannelBlocked as b:
-            b.text = f"channel {name}: {b.text}"
-            raise
-    coupled = G.couple(ctx, plan.name, {n: (r.plan, G.built_lines(r)) for n, r in channels.items()})
+
+    def each(step: Callable[[str], Any]) -> Dict[str, Any]:
+        out = {}
+        for name in (victim, *chosen, *held):
+            try:
+                out[name] = step(name)
+            except S.ChannelBlocked as b:
+                b.text = f"channel {name}: {b.text}"
+                raise
+        return out
+
+    def extracted(name: str) -> S.PreparedChannel:
+        ctx.say(f"{plan.name}: extracting channel {name} outside the coupled sections")
+        return G.prepare(ctx, plans[name], coupled, project)
+    # The coupled sections first: their matrices give the lines' own constants there, so only the rest is
+    # extracted line by line.
+    ctx.say(f"{plan.name}: walking {', '.join((victim, *chosen, *held))}")
+    plans = each(lambda n: G.with_built_legs(ctx, plan.victim if n == victim else plan.usable[n]))
+    coupled = G.couple(ctx, plan.name, {n: (p, G.leg_lines(p)) for n, p in plans.items()})
+    channels: Dict[str, S.PreparedChannel] = each(extracted)
+    ctx.forget()
     doubts, hidden = list(coupled.doubts), {}
     for name in chosen:
         nets = G.lines_between(coupled.geometry, victim, name)

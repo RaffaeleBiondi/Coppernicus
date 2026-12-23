@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from coppernicus.engine.si.sections import PathCutter
@@ -42,6 +42,30 @@ class Context:
     workers: int
     progress: S.Progress = None
     cancelled: S.Cancel = None
+    #: the walks of the lines looked at, by line and reference nets (:meth:`cutter`)
+    walks: Dict[tuple, PathCutter] = field(default_factory=dict, compare=False, repr=False)
+
+    def cutter(self, graph: Any, path: Any, references: Any) -> PathCutter:
+        """The walk of a line, made once: finding what lies between the lines, coupling them and extracting
+        them take the same one. :meth:`forget` frees them."""
+        key = self._key(graph, path, references)
+        if key not in self.walks:
+            self.walks[key] = PathCutter(self.board, graph, path, references, self.stackup,
+                                         cancelled=self.cancelled)
+        return self.walks[key]
+
+    def take(self, graph: Any, path: Any, references: Any) -> PathCutter:
+        """:meth:`cutter`, no longer kept here."""
+        out = self.cutter(graph, path, references)
+        del self.walks[self._key(graph, path, references)]
+        return out
+
+    @staticmethod
+    def _key(graph: Any, path: Any, references: Any) -> tuple:
+        return id(graph), id(path), repr(references)
+
+    def forget(self) -> None:
+        self.walks.clear()
 
     @property
     def window_mm(self) -> Optional[float]:
@@ -88,6 +112,52 @@ def built_lines(r: S.PreparedChannel) -> List[Line]:
             if p.path.track_length_mm > S.EPS_MM]
 
 
+def with_built_legs(ctx: Context, plan: S.ChannelPlan) -> S.ChannelPlan:
+    """The plan with the paths the circuit is built from as its legs, each with its own number: known from the
+    walks alone, before anything is extracted (:func:`leg_lines`). ``routes`` go: they number the plan's own
+    legs. Raises ``service.si.ChannelBlocked`` when no circuit can be built from the channel."""
+    from coppernicus.engine.si import build as B
+    from coppernicus.engine.si.extract import extract_channel
+
+    def own(graph: Any, path: Any) -> Tuple[Any, Any]:         # the plan's own leg, whose walk may be there
+        return next(((leg.graph, leg.path) for leg in plan.legs if leg.net == graph.net and leg.path == path
+                     and all(leg.graph.nodes[n] == graph.nodes[n] for n in path.nodes)), (graph, path))
+
+    def walked(graph: Any, path: Any) -> Any:
+        graph, path = own(graph, path)
+        return extract_channel(ctx.board, graph, path, plan.references, ctx.stackup, window_mm=ctx.window_mm,
+                               settings=ctx.settings, cache=ctx.cache, cancelled=ctx.cancelled, stretches=(),
+                               cutter=ctx.cutter(graph, path, plan.references))
+    inputs = B.channel_inputs(ctx.board, ctx.project.si.channel(plan.name), ctx.stackup,
+                              settings=ctx.settings, cache=ctx.cache, window_mm=ctx.window_mm,
+                              cancelled=ctx.cancelled,
+                              across_parts=[p.ref for p in plan.across_parts], extract=walked)
+    if inputs.blocked:
+        raise S.ChannelBlocked(E.SI_CHANNEL_BLOCKED,
+                               "cannot be built: " + "; ".join(i.message for i in inputs.issues))
+    return dataclasses.replace(plan, routes=[],
+                               legs=[S.leg_of(p.index, *own(p.graph, p.path)) for p in inputs.paths])
+
+
+def leg_lines(plan: S.ChannelPlan) -> List[Line]:
+    """The legs with a track, each with its leg's number (:func:`with_built_legs`)."""
+    return [Line(leg.index, leg.graph, leg.path) for leg in plan.legs if leg.path.track_length_mm > S.EPS_MM]
+
+
+def prepare(ctx: Context, plan: S.ChannelPlan, coupled: Coupled, project: Optional[Project] = None
+            ) -> S.PreparedChannel:
+    """``service.si.prepare_channel`` of a member coupled on ``plan``'s legs (:func:`with_built_legs`): only
+    what no coupled section holds is extracted. Its walks are given up. ``project``: with the channel's
+    stimulus of the run (None: the context's)."""
+    from coppernicus.engine.si.group_lines import covered_of
+    covered = {leg.index: covered_of(coupled.geometry, coupled.matrices, plan.name, leg.index)
+               for leg in plan.legs}
+    cutters = {x.index: ctx.take(x.graph, x.path, plan.references) for x in leg_lines(plan)}
+    return S.prepare_channel(ctx.board, project or ctx.project, plan, ctx.stackup, ctx.settings,
+                             ctx.window_mm, ctx.cache, ctx.workers, ctx.progress, ctx.cancelled,
+                             hooks=S.RunHooks(cutters=cutters, covered=covered))
+
+
 def planned_lines(plan: S.ChannelPlan) -> List[Line]:
     """The legs with a track, numbered in order: for a coupling that is not built into a circuit."""
     legs = [leg for leg in plan.legs if leg.path.track_length_mm > S.EPS_MM]
@@ -99,8 +169,7 @@ def side_by_side(ctx: Context, members: Mapping[str, Tuple[S.ChannelPlan, Sequen
     ``path`` being its line's number); nothing is solved. ``members``: channel -> its plan (the reference
     nets) and its lines."""
     from coppernicus.engine.si.coupled import coupled_geometry
-    cutters = {n: [PathCutter(ctx.board, x.graph, x.path, plan.references, ctx.stackup,
-                              cancelled=ctx.cancelled) for x in lines]
+    cutters = {n: [ctx.cutter(x.graph, x.path, plan.references) for x in lines]
                for n, (plan, lines) in members.items()}
     found = coupled_geometry(cutters, window_mm=ctx.window_mm, cancelled=ctx.cancelled)
     return _numbered(found, {n: [x.index for x in lines] for n, (_, lines) in members.items()})
@@ -280,7 +349,7 @@ def waves(built: Any, accepted: Any, member: str, pins: Sequence[str]) -> Dict[s
 
 
 __all__ = ["Context", "Coupled", "Line", "Member", "build", "built_lines", "couple", "error_pct",
-           "lines_between",
-           "merge_error_v", "planned_lines", "run", "side_by_side", "start_step_s", "swing_v",
+           "leg_lines", "lines_between",
+           "merge_error_v", "planned_lines", "prepare", "run", "side_by_side", "start_step_s", "swing_v",
            "transient_estimate", "view",
-           "waves", "window_s"]
+           "waves", "window_s", "with_built_legs"]
