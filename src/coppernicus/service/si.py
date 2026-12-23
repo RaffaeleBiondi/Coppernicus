@@ -161,7 +161,7 @@ from coppernicus.engine.si.topology import (
 from coppernicus.engine.si.topology import Path as NetPath
 from coppernicus.engine.si.xsection_accuracy import VALIDATED_ESTIMATE_FACTOR, ErrorControl
 from coppernicus.maps import safe_file_name, safe_name
-from coppernicus.project import Project, ProjectError, ProjectWarning, SiChannel
+from coppernicus.project import Project, ProjectError, ProjectWarning, SiChannel, propose_pairs
 from coppernicus.results import (
     SiChannelResult,
     SiCornerWaves,
@@ -385,6 +385,8 @@ def si_propose_channel(board, net: Optional[str] = None, driver: Optional[str] =
                   len(proposal.issues))
         proposal.issues.insert(at, missing)
     doc = SI.proposal_doc(proposal, b.name)
+    if found := _proposed_pair(b.nets(), doc["nets"], doc["project_entry"]["name"]):
+        doc["pair"] = found
     try:                                   # what we suggest must load as the user would paste it
         Project.from_dict({"board": b.name, "si": {"channels": [doc["project_entry"]]}})
     except ProjectError as e:
@@ -392,6 +394,23 @@ def si_propose_channel(board, net: Optional[str] = None, driver: Optional[str] =
                            "this is a bug in Coppernicus: please report it with the command you "
                            "ran") from None
     return json.loads(json.dumps(C.jsonable(doc), ensure_ascii=False, allow_nan=False))
+
+
+def _proposed_pair(board_nets: Sequence[str], channel_nets: Sequence[str],
+                   channel: str) -> Optional[Dict[str, Any]]:
+    """The differential pair that a net of the proposed channel looks to be half of, by its name
+    (:func:`coppernicus.project.propose_pairs`): the other net and the ``si: pairs:`` entry to paste,
+    ``confirmed`` false; None when no net does. ``p`` and ``n`` name channels: this side's is the
+    proposed one, the other side's the one its own proposal names after its net."""
+    pairs = propose_pairs(board_nets)
+    for net in channel_nets:
+        for p, n in pairs:
+            if net in (p, n):
+                other = n if net == p else p
+                ends = {"p": channel, "n": other} if net == p else {"p": other, "n": channel}
+                return {"other_net": other,
+                        "entry": {"name": p[:-1].rstrip("_") or p, **ends, "confirmed": False}}
+    return None
 
 
 def _no_stackup(board, window_mm: Optional[float], used_mm: float) -> Optional[Dict[str, Any]]:
@@ -3605,7 +3624,8 @@ def _spice_path(path, folder_default: Path, stem: str, base: str, corner: str) -
 def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner: Optional[str] = None,
                     confirm_large: bool = False, out_dir=None, workers: Optional[int] = None,
                     progress: Progress = None, cancelled: Cancel = None,
-                    session: Optional[Session] = None, target_pct: Optional[float] = None) -> Dict[str, Any]:
+                    session: Optional[Session] = None, target_pct: Optional[float] = None,
+                    group: Optional[str] = None, pair: Optional[str] = None) -> Dict[str, Any]:
     """The ngspice netlist of one SI channel and corner (Task 2.7, spec D13), as ``coppernicus si export
     --spice PATH --json`` prints it: the channel (``channel``; None when the project has one) checked,
     extracted, built and solved as :func:`solve_si` does, then its built circuit written at that
@@ -3627,6 +3647,10 @@ def si_export_spice(project, channel: Optional[str] = None, path=None, *, corner
     Coppernicus never runs the netlist (D1). ``target_pct``: the accuracy target (0.6.x Task 3.2,
     :func:`run_target`)."""
     from coppernicus.engine.si.spice_export import SpiceExportError, export_spice
+    if group is not None or pair is not None:     # 0.7: the coupled circuits' export is still to come
+        what = "a crosstalk group" if group is not None else "a differential pair"
+        raise ServiceError(E.INVALID_INPUT, f"the netlist of {what} is not available yet",
+                           "export one channel of it (channel)")
     t0 = time.perf_counter()
     session = session or Session()
     if path is not None:                   # before any work (review S M8)

@@ -63,14 +63,21 @@ estimate, and ask the user before confirm_large. Set up a project for the user w
 write_project (read_project to see one); describe it as KiCad fields with propose_fields (the
 user pastes them; KiCad files are never written). Before/after a change in KiCad:
 compare_revisions. One standard copper weight up or down on a layer: copper_step.
-Signal integrity (0.6, single lines): si_propose_channel (nothing in it is confirmed: show it; the
+Signal integrity (lines): si_propose_channel (nothing in it is confirmed: show it; the
 user confirms each series value, reference net, driver and receiver, saved with write_project's
 si; nothing unconfirmed is simulated) -> si_extract
 (Z0 and delay per section, each with its estimated extraction error) -> si_solve (waveforms,
 measurements, verdicts) -> si_sweep (one channel solved per value of the project's sweeps: corners,
 series_r_ohm, buffers, c_load_f, si.stackup_variants; one kind at a time around the nominal, each
 IBIS run over its corners, compared run by run) -> si_export_spice (the built channel as an ngspice
-netlist, never run by Coppernicus). IBIS models come from the user's IBIS library only:
+netlist, never run by Coppernicus).
+Coupled lines (0.7; si.crosstalk and si.pairs in the project): si_crosstalk (the noise neighbouring
+lines couple into a victim) and si_pair (a differential pair's Zdiff, Zcm, skew and waveforms);
+heavy, and confirm_large as below; full, quick or super_quick, no target_pct. Here not_judged
+also means: a neighbour's drive is assumed (no confirmed channel), a result is within its errors of
+a limit, or there is no threshold or limit; it is never a pass. si_propose_channel names the other
+net of a likely pair: nothing is a pair until the user confirms it.
+IBIS models come from the user's IBIS library only:
 si_ibis_import copies a file the user gave into it (nothing else is written), si_ibis_list shows
 the library, si_ibis_inspect what Coppernicus reads and uses of a file; vendor files are often
 confidential: never quote their contents. A channel whose model file is not in the library is not
@@ -450,7 +457,9 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         series parts (values read from their KiCad Value), shunt parts, end points, the driver
         candidates and receivers, the reference nets per layer with their overlap, issues, and the
         si: channels: entry to save. NOTHING in it is confirmed: show it to the user, who confirms
-        each series value and reference net (write_project with si) before si_extract or si_solve."""
+        each series value and reference net (write_project with si) before si_extract or si_solve.
+        When a net of the channel looks like half of a differential pair by its name, `pair` gives the
+        other net and a suggested si: pairs: entry with confirmed: false."""
         return _call("si_propose_channel", service.si_propose_channel, board_path, net=net, driver=driver,
                      window_mm=window_mm, session=session)
 
@@ -569,6 +578,12 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                             description="The accuracy target (opt-in, 5), as si_solve's. Default: the "
                                         "project's si.options.target_pct, else the full level; 0: the "
                                         "full level even when the project sets it.")] = None,
+                        group: Annotated[Optional[str], Field(
+                            description="A crosstalk group instead of a channel (not available "
+                                        "yet).")] = None,
+                        pair: Annotated[Optional[str], Field(
+                            description="A differential pair instead of a channel (not available "
+                                        "yet).")] = None,
                         ) -> dict[str, Any]:
         """One SI channel's built circuit as an ngspice netlist, as `coppernicus si export --json`: the
         channel solved as si_solve does, then written at the corner's accepted step (.tran h window 0
@@ -583,7 +598,7 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
         bridge = _Bridge(ctx)
         return _call("si_export_spice", service.si_export_spice, project_path, channel, path, corner=corner,
                      confirm_large=confirm_large, progress=bridge.progress, cancelled=bridge.cancelled,
-                     session=session, target_pct=target_pct)
+                     session=session, target_pct=target_pct, group=group, pair=pair)
 
     @mcp.tool(annotations=WRITES_FILE)
     def si_sweep(project_path: Annotated[str, Field(description="Absolute path to a "
@@ -647,6 +662,71 @@ def _register_si_tools(mcp: MCPServer, session: Session) -> None:
                      session=session, quick=quick, super_quick=super_quick, target_pct=target_pct)
 
 
+# ------------------------------------------------------------- si, coupled lines (0.7)
+
+_Project = Annotated[str, Field(description="Absolute path to a *.coppernicus.yml project file.")]
+_Confirm = Annotated[bool, Field(description="Solve even when the estimate exceeds this machine's memory "
+                                             "or the run budget's steps (otherwise refused with the "
+                                             "estimate: solve_too_large). Ask the user first.")]
+_Quick = Annotated[bool, Field(description="The quick level (opt-in): coarser solves and a pessimistic "
+                                           "estimated error; near a limit more is not judged.")]
+_SuperQuick = Annotated[bool, Field(description="The super quick level (opt-in, not with quick): indicative "
+                                                "values only, no verdict. Never for a decision.")]
+
+
+def _register_si_coupled_tools(mcp: MCPServer, session: Session) -> None:
+    """si_crosstalk and si_pair (WRITES_FILE, as si_solve), over
+    :mod:`coppernicus.service.si_crosstalk` and :mod:`coppernicus.service.si_pair`, the path the CLI
+    takes. The services are imported at the first call."""
+
+    def run(ctx: Context, solve, project_path: str, **options):
+        bridge = _Bridge(ctx)
+        return solve(project_path, progress=bridge.progress, cancelled=bridge.cancelled, session=session,
+                     **options)
+
+    @mcp.tool(annotations=WRITES_FILE)
+    def si_crosstalk(project_path: _Project, ctx: Context,
+                     group: Annotated[Optional[str], Field(
+                         description="A group of si: crosstalk: (default: every one).")] = None,
+                     find_only: Annotated[bool, Field(
+                         description="Find and rank the neighbours only: no transient, nothing "
+                                     "judged.")] = False,
+                     confirm_large: _Confirm = False, quick: _Quick = False,
+                     super_quick: _SuperQuick = False) -> dict[str, Any]:
+        """The noise neighbouring lines couple into a victim line, as `coppernicus si crosstalk --json`,
+        for the project's si: crosstalk: groups: each neighbour with its near-end and far-end noise
+        (or why it is not simulated), the victim's noise in the runs made (other delays can be
+        worse), and verdicts only against the receiver's thresholds or the user's limit, each with
+        its source. not_judged is never a pass: a neighbour's drive assumed, an unreliable error, a
+        result within its errors of a limit, no threshold or limit, or super_quick. A neighbour is
+        an aggressor only through a channel with a confirmed driver. No accuracy target here
+        (full, quick or super_quick). Heavy: the estimate is in the result; over budget the call is
+        refused (solve_too_large) unless confirm_large."""
+        from coppernicus.service.si_crosstalk import solve_crosstalk
+        return _call("si_crosstalk", run, ctx, solve_crosstalk, project_path, group=group,
+                     find_only=find_only, confirm_large=confirm_large, quick=quick, super_quick=super_quick)
+
+    @mcp.tool(annotations=WRITES_FILE)
+    def si_pair(project_path: _Project, ctx: Context,
+                pair: Annotated[Optional[str], Field(
+                    description="A pair of si: pairs: (default: every one).")] = None,
+                extract_only: Annotated[bool, Field(
+                    description="The line constants only: no transient.")] = False,
+                confirm_large: _Confirm = False, quick: _Quick = False,
+                super_quick: _SuperQuick = False) -> dict[str, Any]:
+        """A differential pair, as `coppernicus si pair --json`, for the project's si: pairs:: Zodd,
+        Zeven, Zdiff and Zcm per section with their errors, uncoupled lengths, length difference,
+        skew and the waveforms of P, N, difference and common mode. The two lines are driven by two
+        single-ended buffers, not a true differential one (the result says so). Zdiff and Zcm are
+        judged only against the user's limits, skew only against skew_max_s; not_judged (a value
+        within its error of a limit, no limit, super_quick) is never a pass. No accuracy target
+        here (full, quick or super_quick). Heavy: the estimate is in the result; over budget the
+        call is refused (solve_too_large) unless confirm_large."""
+        from coppernicus.service.si_pair import solve_pair
+        return _call("si_pair", run, ctx, solve_pair, project_path, pair=pair, extract_only=extract_only,
+                     confirm_large=confirm_large, quick=quick, super_quick=super_quick)
+
+
 def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> MCPServer:
     """The MCP server with Coppernicus's tools, over ``session`` (a new one by default)."""
     session = session or Session()
@@ -655,6 +735,7 @@ def build_server(session: Optional[Session] = None, log_level: str = "INFO") -> 
     _register_si_ibis_tools(mcp)                 # si_ibis_import, si_ibis_list (3.5), si_ibis_inspect (3.4)
     _register_si_tools(mcp, session)             # si_propose_channel, si_extract, si_solve, si_export_spice,
                                                  # si_sweep
+    _register_si_coupled_tools(mcp, session)     # si_crosstalk, si_pair (0.7)
 
     @mcp.tool(annotations=READ_ONLY)
     def open_board(path: Annotated[str, Field(description="Absolute path to a .kicad_pcb (or ODB++, "
