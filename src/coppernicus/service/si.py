@@ -2318,8 +2318,8 @@ class PreparedChannel:
     ends_for: Optional[Callable[[Any], Any]] = field(default=None, repr=False, compare=False)
     edge: Dict[str, float] = field(default_factory=dict)
     ecl: Any = None                         # 0.7.0: this corner's DriverModel when it is of ECL type
-    #: 0.7.0: this corner's channel built again with its tight arcs' Z0 and delay moved (_arc_builds); None: a
-    #: line without such arcs
+    #: 0.7.0: this corner's channel built again with no section merged, first as it is, then with its tight
+    #: arcs' Z0 and delay moved (_arc_builds); None: a line without such arcs
     arcs_moved: Optional[Callable[[], List[Any]]] = field(default=None, repr=False, compare=False)
 
 
@@ -2741,8 +2741,9 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
         return B.ChannelEnds(B.ChannelEnd(ch.driver.pin, driver_of(s)),
                              tuple(B.ChannelEnd(r.pin, receiver_of(r)) for r in ch.receivers), rise_s=t_r)
 
-    def build(x):
-        b = B.build_channel(x, ends=ends_for(stim), copper_temp_c=temp_c, waveform_error_pct_of_swing=pct)
+    def build(x, merge=True):
+        b = B.build_channel(x, ends=ends_for(stim), copper_temp_c=temp_c, waveform_error_pct_of_swing=pct,
+                            merge=merge)
         return b if b.blocked or edit_built is None else edit_built(b)             # Task 3.6
     try:
         built = build(inputs)
@@ -2871,7 +2872,7 @@ def pair_launch_delays(p: PreparedChannel, n: PreparedChannel, corner: str) -> T
 ARC_Z0_MOVE, ARC_DELAY_MOVE = 0.35, 0.20
 #: The change of a waveform (% of the swing) from which no item passes: the time step's default allowance.
 ARC_LIMIT_PCT = 1.0
-#: The computed change was as low as 0.99 of the simulated one: a change this close to the limit is over it.
+#: The computed change can be 1 % below the simulated one: a change this close to the limit is over it.
 _ARC_NEAR = 0.98
 
 
@@ -2879,9 +2880,11 @@ def _is_arc(seg) -> bool:
     return any(why in engine_extract.ARC_REASONS for why in seg.blocking)
 
 
-def _arc_builds(inputs, build: Callable[[Any], Any]) -> Optional[Callable[[], List[Any]]]:
-    """What builds the channel of ``inputs`` again (``build``) with the Z0 and delay of all its tight arcs
-    without a known error (``extract.ARC_REASONS``) moved together, each way and both; None without one."""
+def _arc_builds(inputs, build: Callable[..., Any]) -> Optional[Callable[[], List[Any]]]:
+    """What builds the channel of ``inputs`` again (``build``): first as it is, then with the Z0 and delay of
+    all its tight arcs without a known error (``extract.ARC_REASONS``) moved together, each way and both;
+    None without one. No section is merged into its neighbour there: a merged arc takes the neighbour's Z0,
+    and its own error would not show."""
     if not any(_is_arc(s) for p in inputs.paths for s in p.extraction.segments):
         return None
 
@@ -2896,7 +2899,7 @@ def _arc_builds(inputs, build: Callable[[Any], Any]) -> Optional[Callable[[], Li
             p.extraction, segments=tuple(segment(s) for s in p.extraction.segments))) for p in inputs.paths))
     ways = [(z, d) for z in (-ARC_Z0_MOVE, 0.0, ARC_Z0_MOVE) for d in (-ARC_DELAY_MOVE, 0.0, ARC_DELAY_MOVE)
             if z or d]
-    return lambda: [build(moved(*w)) for w in ways]
+    return lambda: [build(moved(*w), merge=False) for w in [(0.0, 0.0), *ways]]
 
 
 def _arcs_change_pct(v: PreparedChannel, cancelled: Cancel) -> Optional[float]:
@@ -2917,10 +2920,9 @@ def _arcs_change_pct(v: PreparedChannel, cancelled: Cancel) -> Optional[float]:
         return math.nan
     if any(b.blocked or any(p not in b.probes for p in pins) for b in built):
         return math.nan
-    others = [(b.circuit, [b.probes[p] for p in pins]) for b in built]
-    return 100.0 * sg.circuits_change(v.built.circuit, [v.built.probes[p] for p in pins], others,
-                                      t_r_s=v.t_r_s, stop_s=max(v.window_stop_s - steps[0][0], v.t_r_s),
-                                      steps=steps, cancel=cancelled)
+    (base, nodes), *others = [(b.circuit, [b.probes[p] for p in pins]) for b in built]
+    return 100.0 * sg.circuits_change(base, nodes, others, t_r_s=v.t_r_s, steps=steps, cancel=cancelled,
+                                      stop_s=max(v.window_stop_s - steps[0][0], v.t_r_s))
 
 
 def _arcs_text(r: PreparedChannel, change_pct: Optional[float]) -> str:
@@ -3887,9 +3889,9 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
                                           tuple(B.ChannelEnd(x.pin, receiver_of(c, x)) for x in ch.receivers),
                                           rise_s=t_r)
 
-    def build(c: str, x):
+    def build(c: str, x, merge=True):
         b = B.build_channel(x, ends=ends_for(c)(stims[c]), copper_temp_c=temp_c,
-                            waveform_error_pct_of_swing=pct)
+                            waveform_error_pct_of_swing=pct, merge=merge)
         return b if b.blocked or edit_built is None else edit_built(b)             # Task 3.6
     built, thresholds, th_notes, overshoot, levels, starts = {}, {}, [], {}, {}, {}
     th_by: Dict[str, List[str]] = {}      # Step E fix M3: each corner's threshold notes

@@ -988,9 +988,12 @@ waveforms. It moves the Z0 of the line's arcs by 35 % and their delay by 20 %, e
 channel's own circuit, and computes the largest change at the driver and the receivers, corner by corner
 (`accuracy.arcs_change_pct_of_swing`; about 0.1 s). From 1 % of the swing on (`waveform_error_pct_of_swing`
 when that is smaller) nothing passes: the items are not judged, and the reason names the arcs and the change. A
-fail stays a fail, with the same note. This was checked, not proven, on 124 synthetic cases (1 to 8 arcs, edges
-of 0.1 to 2 ns, drivers of 5 to 50 ohm): the computed change was 0.99 to 1.9 times the simulated one wherever
-that was above 0.3 % of the swing. With one IBIS driver, at its three corners, it was 1.7 to 2.2 times.
+fail stays a fail, with the same note. The solved circuit merges a short arc into the track beside it, which
+takes the arc's own Z0 away, so this check builds its circuits with nothing merged. It was checked, not proven,
+on 124 synthetic cases (1 to 8 arcs, edges of 0.1 to 2 ns, drivers of 5 to 50 ohm): the computed change was 0.99
+to 1.04 times the simulated one wherever that was above 0.3 % of the swing. With one IBIS driver, at its three
+corners on three lines, it was 1.4 to 2.3 times. All the arcs are moved the same way: arcs whose errors have
+opposite signs can, rarely, move the waveform a little more than the figure says.
 
 A plane is open around every via that goes through it. Where the line passes over such a hole, for a few
 tenths of a millimetre, the copper of a net that is not in `reference_nets` can be the first one below it. That
