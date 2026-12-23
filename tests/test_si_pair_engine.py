@@ -124,7 +124,9 @@ def _pair(folder, snapshot, *, swapped=False, limits=None, planes=("In1.Cu",), s
 def test_zdiff_and_zcm_of_a_board_follow_cohn_and_kirschning_jansen(tmp_path, kind, w, gap, gate, quick):
     """From the board file to the document: a coupled stripline between two planes, a coupled microstrip. At
     the full level within the forms' own accuracy, at both levels within the stated error. The copper is as
-    good as without thickness, as in the forms (at 1 um it already takes 1.2 % off the stripline's Zdiff)."""
+    good as without thickness, because the forms have none. With 1 um of copper the stripline's Zdiff (gap
+    0.1 mm) is 1.23 % under Cohn's at the full level, where its stated error is 0.77 %: the thickness is not
+    proven to be the cause."""
     if kind == "cohn":
         ref = cf.cohn_coupled_stripline(w, gap, 0.4 + THIN_MM, 4.0)
         board, planes = dict(layer=IN2, planes=(IN1, B), er=4.0), ("In1.Cu", "B.Cu")

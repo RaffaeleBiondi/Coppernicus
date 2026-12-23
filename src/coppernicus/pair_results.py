@@ -60,6 +60,9 @@ NO_LIMIT_NOTE = ("No limits set (si: pairs: limits): nothing is judged; the impe
 SUPER_QUICK_NOTE = "Super quick level: nothing is judged; every value is indicative only."
 UNSYMMETRIC_REASON = ("P and N are not equal here: the impedances are an approximation whose own error is "
                       "not known")
+NO_SKEW_REASON = ("extracted only, no waveform: there is no skew to judge against skew_max_s. The delay "
+                  "difference given is that of the two lines, each alone: the coupling and the buffers' own "
+                  "rise and fall, which the skew holds, are not in it. A run with the waveforms judges it")
 TRIAL_NOTE = ("technical trial: the buffers are not known to be the pair's real driver, so the waveforms "
               "show the line, not the product")
 
@@ -80,8 +83,9 @@ ASSUMPTIONS = (
     "never judged.",
     "The delay of P and of N, and their difference (N less P), are each line's own, extracted alone, without "
     "via barrels, pads and loads. The skew is measured on the waveforms: the time between the two lines' own "
-    "50 % crossings at the receiver, the worst edge. It holds the drivers' own too: a buffer that falls "
-    "sooner than it rises gives one to equal lines.",
+    "50 % crossings at the receiver, the worst edge. It is not the delay difference: the coupling changes "
+    "when each line crosses. It holds the drivers' own too: a buffer that falls sooner than it rises gives "
+    "one to equal lines, so a skew_max_s limit judges the buffers' rise and fall as well as the lines.",
     "The skew's error adds, all in absolute value: the voltage error (the accepted time step's and the one "
     "of joining short coupled sections) divided by each line's slope at its 50 % crossing; and, for every "
     "stretch where P or N runs alone, its delay times the extraction's stated error. Where equal members run "
@@ -300,7 +304,7 @@ def _skew_entries(r: PairResult) -> List[Dict[str, Any]]:
                         "probe_p": x.probe_p, "probe_n": x.probe_n})
     if not out:
         out.append({**head, "value": None, "value_error": None, **lim, "verdict": NOT_JUDGED,
-                    "reason": "no waveform: the skew was not measured", "section": None, "corner": "",
+                    "reason": NO_SKEW_REASON, "section": None, "corner": "",
                     "probe_p": "", "probe_n": ""})
     return out
 
@@ -466,7 +470,8 @@ def _pair_lines(p: Mapping[str, Any]) -> List[str]:
     out = [f"Pair {p['name']}: {p['verdict'].upper()}; P {a['channel']} ({a['driver']} to "
            f"{', '.join(a['receivers'])}), N {b['channel']} ({b['driver']} to {', '.join(b['receivers'])})",
            f"  length P {_num(a['length_mm'])} mm, N {_num(b['length_mm'])} mm (N less P "
-           f"{_num(p['length_difference_mm'])} mm, {_num(p['delay_difference_s'], '.4g', 1e12)} ps); coupled "
+           f"{_num(p['length_difference_mm'])} mm; delay difference "
+           f"{_num(p['delay_difference_s'], '.4g', 1e12)} ps, each line alone); coupled "
            f"{_num(p['coupled_length_mm'])} mm, uncoupled P {_num(p['uncoupled_length_p_mm'])} mm, N "
            f"{_num(p['uncoupled_length_n_mm'])} mm"]
     if p.get("across_parts"):

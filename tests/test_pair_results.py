@@ -215,7 +215,17 @@ def test_limits_that_nothing_could_be_judged_against_are_not_a_pass():
     none = PR.pair_doc(_result(sections=[], corners=[PR.PairCorner("typ", 1e-12, 0.001, [_receiver()])]))
     assert none["verdict"] == "not_judged" and "no coupled" in _items(none, "zdiff_ohm")[0]["reason"]
     dry = PR.pair_doc(_result(corners=[]))                              # extract only: no waveforms
-    assert dry["verdict"] == "not_judged" and "waveform" in _items(dry, "skew_s")[0]["reason"]
+    (skew,) = _items(dry, "skew_s")
+    assert dry["verdict"] == skew["verdict"] == "not_judged" and skew["value"] is None
+    assert "no skew to judge against skew_max_s" in skew["reason"] and "delay difference" in skew["reason"]
+    text = "\n".join(PR.pair_text(PR.pair_summary([dry], [], ["CLK"])))
+    assert "delay difference" in text and PR.NO_SKEW_REASON in text
+
+
+def test_the_assumptions_say_what_a_skew_limit_judges():
+    (text,) = [a for a in PR.ASSUMPTIONS if "skew_max_s" in a]
+    assert "judges the buffers' rise and fall as well as the lines" in text
+    assert "not the delay difference" in text
 
 
 def test_without_limits_nothing_is_judged():
