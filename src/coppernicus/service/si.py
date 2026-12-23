@@ -1799,6 +1799,33 @@ def channel_edge_s(board, project: Project, ch: SiChannel) -> Tuple[Optional[flo
         return None, f"the driver's edge could not be read ({text})"
 
 
+def channel_drive(board, project: Project, ch: SiChannel) -> Tuple[float, float, str]:
+    """What the channel's driver launches at most (0.7.0, the ranking of the nets beside a victim): its
+    largest swing (V) and its shortest 0-100 % edge (s) over its corners, and where they come from; its
+    stimulus plays no part. Raises :class:`ChannelBlocked` (an IBIS file's :class:`_IbisProblem`) when the
+    driver has no model or its model cannot be used."""
+    from coppernicus.engine.si import solve as so
+    d = ch.driver
+    if d is None or (not d.model and d.simple is None):
+        raise ChannelBlocked(E.SI_CHANNEL_INVALID, f"channel {ch.name}: its driver has no model")
+    if not d.model:
+        return (d.simple.v_high_v - d.simple.v_low_v, so.rise_0_100_s(d.simple.edge_10_90_s),
+                f"channel {ch.name}: simple driver {d.pin}")
+    files = ibis_files(project, [d.model])[d.model]
+    pins = CH.footprint_pins(board, _split_pin(d.pin)[0])
+    found = []
+    for c in (list(d.corners) or list(IBIS_CORNERS)):
+        end = _ibis_end(files, d.pin, d.buffer, c, role="driver", board_pins=pins)
+        try:
+            found.append((so.ibis_swing_v(end.buffer), _ibis_ramp_0_100_s(end.assembled.model, c)[0]))
+        except ValueError as e:
+            raise _IbisProblem(E.SI_IBIS_INVALID, f"si model {d.model}, driver {d.pin} at the {c} corner: "
+                               f"{e}", "choose another buffer: its edge time cannot be read") from None
+    return (max(v for v, _ in found), min(t for _, t in found),
+            f"channel {ch.name}: IBIS model {d.model}, buffer {d.buffer}, the largest swing and the shortest "
+            "edge of its corners")
+
+
 def target_edges(board, project: Project,
                  plans: Sequence[ChannelPlan]) -> Dict[str, Tuple[Optional[float], str]]:
     """Each channel's :func:`channel_edge_s`, all read before anything is solved. A channel without an edge
@@ -2788,6 +2815,10 @@ def _percent(progress: Progress, text: str) -> Optional[Callable[[float], None]]
             last[0] = n
             progress(f"{text}: {n} %")
     return report
+
+
+#: 0.7.0: the two for the services of several channels (``si_group``)
+batch_lines, percent = _batch_lines, _percent
 
 
 def run_corners(r: PreparedChannel, confirm_large: bool, progress: Progress, cancelled: Cancel, reuse=None):
