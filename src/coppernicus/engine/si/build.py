@@ -113,6 +113,7 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -1265,10 +1266,12 @@ class _Builder:
         return sorted(pts, key=lambda p: (p[0], p[2]))
 
     def _window(self, pts) -> Tuple[float, float]:
-        """The largest sum of bounds inside a window of t_r (in delay from the driver), and its start."""
+        """The largest sum of bounds inside a window of t_r (in delay from the driver), and its start.
+        ``pts``: in the order of that delay."""
         best, lo = 0.0, 0.0
-        for c0, *_ in pts:
-            tot = math.fsum(v for c, v, *_ in pts if c0 <= c <= c0 + self.rise)
+        at, bounds = [p[0] for p in pts], [p[1] for p in pts]
+        for c0 in at:
+            tot = math.fsum(bounds[bisect_left(at, c0):bisect_right(at, c0 + self.rise)])
             if tot > best:
                 best, lo = tot, c0
         return best, lo
