@@ -288,7 +288,7 @@ def test_the_ends_factor_compares_the_peak_with_what_the_simulation_holds():
     a, runs = _aggressor("A", 0.1), [_run(0.3)]
     assert X.ends_factor([a], runs, inside_v=0.1) == pytest.approx(3.0)
     assert X.ends_factor([a], runs, inside_v=0.0) is None                    # a peak that nothing explains
-    assert X.ends_factor([a], [_run(1e-12, near=0.0)], inside_v=0.0) == 1.0
+    assert X.ends_factor([a], [_run(1e-12)], inside_v=0.0) == 1.0
     g = _group([a], runs, inside_v=0.1, pads_vias_v=0.01)
     assert g["ends_factor"] == pytest.approx(3.0) and g["noise"]["pads_vias_v"] == pytest.approx(0.03)
 
@@ -436,8 +436,7 @@ def test_find_only_judges_nothing():
 def _sample_group():
     s = SAMPLE["groups"][0]
     keys = ("name", "victim", "aggressors", "max_aggressors", "left_out_total_v", "unseen_bound_v", "runs",
-            "sections", "assumptions", "warnings", "stripline", "pads_vias_v",
-            "inside_v")
+            "sections", "assumptions", "warnings", "stripline", "pads_vias_v", "inside_v")
     return X.group_doc(**{k: s[k] for k in keys}, thresholds={"typ": {"U2.1": TH}})
 
 

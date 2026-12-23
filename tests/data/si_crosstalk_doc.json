@@ -398,7 +398,8 @@
    "hidden_aggressors": [],
    "stripline": false,
    "largest_swing_v": 3.3,
-   "pads_vias_v": 0.0
+   "pads_vias_v": 0.0,
+   "inside_v": 0.9
   }
  ],
  "assumptions": [],

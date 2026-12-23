@@ -112,6 +112,8 @@ ASSUMPTIONS: Tuple[str, ...] = (
     "a net that also runs beside other lines away from the victim counts once more, for the noise it can "
     "bring along, and a victim on an inner layer beside other nets gets 1 % of the largest swing for the "
     "noise passed on from line to line: both rest on a campaign of cases solved exactly, not on a proof",
+    "noise through a return path that two nets share is not estimated: a slot in the plane they both cross, "
+    "or one ground via that carries the return current of both",
 )
 
 
