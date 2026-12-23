@@ -1421,6 +1421,579 @@ def write_si_sweep_report(doc: Mapping[str, Any], path, *, project: str = "", bo
     return out
 
 
+# ------------------------------------------------------------------ crosstalk and differential pairs (0.7.0)
+
+#: An aggressor's state as the ranking says it, and the word of each verdict (anything else reads as not
+#: judged: nothing unknown may look like a pass).
+SI_XT_STATES = {"simulated": "Simulated", "left_out": "Left out", "no_channel": "Not simulated",
+                "quiet": "Quiet"}
+SI_VERDICTS = {"pass": ("pass", "✓ PASS"), "fail": ("fail", "✕ FAIL")}
+#: The parts of a victim's noise (the document's ``noise`` keys): label, and the bar segment's class.
+SI_XT_NOISE = (("simulated_v", "Simulated peak", "n-sim"), ("coupling_error_v", "Coupling error", "n-cerr"),
+               ("step_error_v", "Time-step error", "n-serr"), ("left_out_v", "Left out (estimate)", "n-left"),
+               ("unseen_v", "Unseen copper (bound)", "n-unseen"))
+#: Categorical colours of si_plots.css (--s0 ... --s7): an aggressor past them is drawn muted.
+SI_COLORS = 8
+
+SiLabelled = Mapping[str, Sequence[Tuple[str, Any]]]      # group or pair name: [(run label, SiCornerWaves)]
+
+
+def _si_badge(verdict) -> str:
+    cls, word = SI_VERDICTS.get(str(verdict), ("nj", "? NOT JUDGED"))
+    return f'<span class="vb {cls}">{word}</span>'
+
+
+def _si_verdict_box(what: str, verdict, lines: Sequence[str]) -> str:
+    cls = SI_VERDICTS.get(str(verdict), ("nj", ""))[0]
+    inner = "".join(f"<p>{_si_esc(x)}</p>" for x in lines if x)
+    return f'<div class="verdictbox {cls}"><p>{_si_badge(verdict)} {_si_esc(what)}</p>{inner}</div>'
+
+
+def _si_cells(values: Sequence[Any], numeric: Sequence[int] = ()) -> str:
+    return "".join(f"<td{' class=num' if k in numeric else ''}>{_si_esc(v)}</td>"
+                   for k, v in enumerate(values))
+
+
+def _si_swatch(k: int) -> str:
+    colour = f"var(--s{k})" if k < SI_COLORS else "var(--muted)"
+    return f'<span class="sw" style="background:{colour}"></span>'
+
+
+def _si_reasons(verdicts: Sequence[Mapping[str, Any]]) -> List[str]:
+    """Why nothing passed: each distinct reason of the verdicts that are not a pass."""
+    out = [f"{v.get('item')}: {v.get('reason')}" for v in verdicts
+           if v.get("verdict") != "pass" and v.get("reason")]
+    return list(dict.fromkeys(out))
+
+
+def _si_named_waves(waves: Sequence[Tuple[str, Any]], pins: Sequence[str]) -> List[Dict[str, Any]]:
+    return [_si_curve(label, label, w.corner, np.asarray(w.times_s, dtype=float),
+                      {p: np.asarray(v, dtype=float) for p, v in w.voltages_v.items()}, pins)
+            for label, w in waves]
+
+
+def _si_xt_waves(g: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) -> str:
+    """The victim's waveforms: a panel per probe, a curve per run, the receivers' thresholds and the held
+    levels."""
+    if not waves:
+        return "<p class=muted>No waveform plot: no waveforms were given to this page.</p>"
+    pins = list(dict.fromkeys(p for _, w in waves for p in w.voltages_v))
+    ends, levels = {}, {}
+    for run in g.get("runs") or []:
+        for end in run.get("ends", []):
+            ends[end.get("probe")] = end.get("end")
+            v = _si_finite(end.get("level_v"))
+            if v is not None:
+                levels.setdefault(end.get("probe"), {})[v] = f"held {run.get('victim_state')}"
+    probes = []
+    for pin in pins:
+        th = (g.get("thresholds") or {}).get(pin) or {}
+        probes.append({
+            "pin": pin, "role": f"{ends[pin]} end" if ends.get(pin) else "", "corners": [],
+            "thresholds": [{"name": name, "v": th[key], "corners": []}
+                           for name, key in (("VIL", "vinl_v"), ("VIH", "vinh_v"))
+                           if _si_finite(th.get(key)) is not None],
+            "levels": [{"name": name, "v": v, "corners": []}
+                       for v, name in sorted(levels.get(pin, {}).items())]})
+    curves = _si_named_waves(waves, pins)
+    caption = ("The victim at each of its ends, one curve per run; the receiver's thresholds dashed, the "
+               "held level dotted.")
+    return _si_plot("waves", {"probes": probes, "curves": curves}, f"Noise on {g.get('name')}, every run",
+                    caption, _si_decimation_note(curves))
+
+
+def _si_xt_noise(g: Mapping[str, Any]) -> str:
+    """The noise of the worst run split into its parts, as one bar against the limits and as a table."""
+    noise = g.get("noise")
+    if not noise:
+        return ""
+    worst, runs = g.get("worst") or {}, g.get("runs") or []
+    run = runs[worst["run"]] if 0 <= (worst.get("run") if worst.get("run") is not None else -1) < len(runs) \
+        else {}
+    level = {e.get("probe"): e.get("level_v") for e in run.get("ends", [])}.get(worst.get("probe"))
+    limits = {}                      # only limits on the noise's own axis: a noise limit, or vinl above 0 V
+    for v in g.get("verdicts") or []:
+        lim, item = _si_finite(v.get("limit")), v.get("item")
+        on_axis = item == "noise_peak_v" or (item == "held_level_v" and v.get("victim_state") == "low"
+                                             and level == 0)
+        if lim is not None and lim > 0 and v.get("limit_kind") == "max" and on_axis:
+            limits[lim] = f"{(v.get('source') or {}).get('name') or item} {_si_num(lim)} V"
+    total = _si_finite(noise.get("total_v")) or 0.0
+    top = max([total, *limits, 1e-12]) * 1.08
+    bar = "".join(
+        f'<span class="{cls}" style="width:{100 * (noise.get(key) or 0) / top:.3f}%" '
+        f'title="{_si_esc(label)}: {_si_num(noise.get(key))} V"></span>'
+        for key, label, cls in SI_XT_NOISE if (noise.get(key) or 0) > 0)
+    marks = "".join(f'<i class="lim" style="left:{100 * v / top:.3f}%" title="{_si_esc(t)}"></i>'
+                    for v, t in limits.items())
+    said = "; ".join(f"limit (dashed): {t}" for t in limits.values()) or \
+        "no limit of the verdicts lies on this axis: see the verdict table"
+    rows = [f'<tr data-noise="{key}"><td><span class="sw {cls}"></span>{_si_esc(label)}</td>'
+            f"<td class=num>{_si_esc(_si_num(noise.get(key)))} V</td></tr>"
+            for key, label, cls in SI_XT_NOISE]
+    rows.append('<tr data-noise="total_v" class="total"><td>Everything added</td>'
+                f"<td class=num>{_si_esc(_si_num(noise.get('total_v')))} V</td></tr>")
+    return (_si_table("How sure: the noise of the worst run", ["Part", "Noise (V)"], rows,
+                      note=f"Worst run: {run.get('label', '–')}, at {worst.get('probe', '–')}. Only the "
+                           "first part is simulated; the others are what it may be missing.")
+            + f'<div class="noisebar">{bar}{marks}</div><p class="muted small">0 to {_si_num(top)} V; '
+              f"{_si_esc(said)}.</p>")
+
+
+def _si_xt_ranking(g: Mapping[str, Any]) -> str:
+    items = g.get("aggressors") or []
+    if not items:
+        return "<h3>Who disturbs it</h3><p class=muted>No neighbour was found.</p>"
+    top = max([a.get("peak_v") or 0 for a in items] + [1e-12])
+    e, n = _si_esc, _si_num
+    rows = []
+    for k, a in enumerate(items):
+        state = SI_XT_STATES.get(a.get("state"), str(a.get("state")))
+        main = max(a.get("sections") or [], key=lambda s: max(abs(s["next_v"]), abs(s["fext_v"])),
+                   default=None)
+        where = (f"{n(main['start_mm'])} to {n(main['end_mm'])} mm, {main['layer']}, gap "
+                 f"{n(main['gap_mm'])} mm" if main else "–")
+        drive = (f"{n(a.get('swing_v'))} V, {n(a.get('rise_s'), '.4g', 1e12)} ps; {a.get('drive_source')}")
+        assumed = ' <span class="vb nj">assumed</span>' if a.get("drive_assumed") else ""
+        reliable = "" if a.get("error_reliable", True) else " (not reliable)"
+        bar = f'<div class="peakbar" style="width:{100 * (a.get("peak_v") or 0) / top:.1f}%"></div>'
+        rows.append(
+            f'<tr data-net="{e(a.get("net"))}" data-state="{e(a.get("state"))}">'
+            f"<td>{_si_swatch(k)}{e(a.get('net'))}</td>"
+            f"<td>{e(state)}<div class='muted small'>{e(a.get('reason') or '')}</div></td>"
+            f"<td class=num>{e(n(a.get('peak_v')))}{bar}</td>"
+            f"<td class=num>{e(n(a.get('next_v')))}</td><td class=num>{e(n(a.get('fext_v')))}</td>"
+            f"<td class=num>{e(n(a.get('error_v')))}{reliable}</td>"
+            f"<td class=num>{e(n(a.get('coupled_length_mm')))}</td>"
+            f"<td>{e(where)}</td><td>{e(drive)}{assumed}</td></tr>")
+    return _si_table("Who disturbs it", ["Net", "State", "Estimate (V)", "Near end (V)", "Far end (V)",
+                                         "Error (V)", "Coupled (mm)", "Main stretch", "Drive"], rows,
+                     note="Strongest first, each net alone by the weak-coupling estimate (a ranking, not the "
+                          f"simulated noise); at most {g.get('max_aggressors')} are simulated.")
+
+
+def _si_walk_line(walk: Sequence[Mapping[str, Any]]) -> List[Tuple[float, float, float]]:
+    """A walk (service/si.py walk_doc) as points (position along the victim, x, y), mm; arcs sampled."""
+    out: List[Tuple[float, float, float]] = []
+    for st in walk:
+        if "start_xy_mm" not in st or not st["to_mm"] > st["from_mm"]:
+            continue
+        p, q, m = st["start_xy_mm"], st["end_xy_mm"], st.get("mid_xy_mm")
+        pts = [p, q]
+        if m is not None:
+            (ax, ay), (bx, by), (cx, cy) = p, m, q
+            d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+            if abs(d) > 1e-9:
+                sq = [ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy]
+                ox = (sq[0] * (by - cy) + sq[1] * (cy - ay) + sq[2] * (ay - by)) / d
+                oy = (sq[0] * (cx - bx) + sq[1] * (ax - cx) + sq[2] * (bx - ax)) / d
+                r = math.hypot(ax - ox, ay - oy)
+                a0, am, a1 = (math.atan2(y - oy, x - ox) for x, y in (p, m, q))
+                sweep = (a1 - a0) % math.tau
+                if (am - a0) % math.tau > sweep:
+                    sweep -= math.tau
+                pts = [(ox + r * math.cos(a0 + sweep * k / 16), oy + r * math.sin(a0 + sweep * k / 16))
+                       for k in range(17)]
+        for k, (x, y) in enumerate(pts):
+            out.append((st["from_mm"] + (st["to_mm"] - st["from_mm"]) * k / (len(pts) - 1), x, y))
+    return out
+
+
+def _si_between(line: Sequence[Tuple[float, float, float]], a: float, b: float) -> List[Tuple[float, float]]:
+    """The points of the walk's line from position ``a`` to ``b``."""
+    out: List[Tuple[float, float]] = []
+    for (s0, x0, y0), (s1, x1, y1) in zip(line, line[1:]):
+        lo, hi = max(a, s0), min(b, s1)
+        if hi <= lo or s1 <= s0:
+            continue
+        for s in (lo, hi):
+            t = (s - s0) / (s1 - s0)
+            pt = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+            if not out or math.dist(out[-1], pt) > 1e-9:
+                out.append(pt)
+    return out
+
+
+def _si_stretches(items: Sequence[Mapping[str, Any]]) -> List[Tuple[float, float, List[Tuple[int, Any]]]]:
+    """The victim cut at every section end: (from, to, [(aggressor index, its section), strongest first]),
+    for the pieces some net that can switch runs beside (a quiet net is not responsible for anything)."""
+    found = [(k, s) for k, a in enumerate(items) if a.get("state") != "quiet" for s in a.get("sections", [])]
+    ends = sorted({s[key] for _, s in found for key in ("start_mm", "end_mm")})
+    out = []
+    for a, b in zip(ends, ends[1:]):
+        over = [(k, s) for k, s in found if s["start_mm"] <= a and s["end_mm"] >= b]
+        if not over:
+            continue
+        over.sort(key=lambda ks: -max(abs(ks[1]["next_v"]), abs(ks[1]["fext_v"])))
+        if out and out[-1][1] == a and [k for k, _ in out[-1][2]] == [k for k, _ in over]:
+            out[-1] = (out[-1][0], b, out[-1][2])
+        else:
+            out.append((a, b, over))
+    return out
+
+
+def _si_xt_drawing(g: Mapping[str, Any], walk: Optional[Sequence[Mapping[str, Any]]]) -> str:
+    """Where on the victim the noise comes from: the victim's path on the board with each stretch in the
+    colour of its strongest neighbour, or (no walk) a strip along its length with a lane per neighbour."""
+    items, e, n = g.get("aggressors") or [], _si_esc, _si_num
+    stretches = _si_stretches(items)
+    if not stretches:
+        return ""
+
+    def colour(k: int) -> str:
+        return f"var(--s{k})" if k < SI_COLORS else "var(--muted)"
+
+    def mark(a: float, b: float, k: int, tip: str, shape: str) -> str:
+        return (f'<g class="stretch" data-from="{n(a)}" data-to="{n(b)}" data-net="{e(items[k].get("net"))}">'
+                f"<title>{e(tip)}</title>{shape}</g>")
+
+    line = _si_walk_line(walk or [])
+    body: List[str] = []
+    if line:
+        xs, ys = [p[1] for p in line], [p[2] for p in line]
+        w, pad = 800.0, 48.0
+        span_x, span_y = max(max(xs) - min(xs), 1e-3), max(max(ys) - min(ys), 1e-3)
+        scale = min((w - 2 * pad) / span_x, 420.0 / span_y)
+        h = max(span_y * scale + 2 * pad, 140.0)
+        ox = (w - span_x * scale) / 2 - min(xs) * scale
+        oy = (h - span_y * scale) / 2 - min(ys) * scale
+
+        def path(pts) -> str:
+            return "M" + "L".join(f"{ox + x * scale:.1f},{oy + y * scale:.1f}" for x, y in pts)
+
+        for a, b, over in stretches:
+            pts = _si_between(line, a, b)
+            if len(pts) < 2:
+                continue
+            tip = f"{n(a)} to {n(b)} mm: " + "; ".join(
+                f"{items[k].get('net')} (near {n(s['next_v'])} V, far {n(s['fext_v'])} V, gap "
+                f"{n(s['gap_mm'])} mm, {s['layer']})" for k, s in over)
+            k = over[0][0]
+            mid = _si_between(line, (a + b) / 2, b)[0]
+            names = " + ".join(str(items[j].get("net")) for j, _ in over[:3])
+            body.append(mark(a, b, k, tip,
+                             f'<path class="mark-path" d="{path(pts)}" style="stroke:{colour(k)}"/>'
+                             f'<text x="{ox + mid[0] * scale + 10:.1f}" y="{oy + mid[1] * scale - 9:.1f}">'
+                             f"{e(names)}{' …' if len(over) > 3 else ''}</text>"))
+        body.append(f'<path class="victim" d="{path([(x, y) for _, x, y in line])}"/>')
+        for (s, x, y), word in ((line[0], "start"), (line[-1], "end")):
+            body.append(f'<circle class="end" cx="{ox + x * scale:.1f}" cy="{oy + y * scale:.1f}" r="4"/>'
+                        f'<text x="{ox + x * scale:.1f}" y="{oy + y * scale + 18:.1f}" text-anchor="middle">'
+                        f"{word} {n(s)} mm</text>")
+        bar_mm = max((t for t in (0.5, 1, 2, 5, 10, 20, 50, 100) if t * scale <= 160), default=0.5)
+        body.append(f'<path class="scalebar" d="M12,{h - 12:.1f}h{bar_mm * scale:.1f}"/>'
+                    f'<text x="12" y="{h - 18:.1f}">{bar_mm:g} mm</text>')
+        kind, caption = "walk", ("The victim's track on the board (seen from the top), each stretch in the "
+                                 "colour of its strongest neighbour. Point at a stretch for its values.")
+        if stretches[-1][1] > line[-1][0] + 1e-6:
+            caption += f" The path given ends at {n(line[-1][0])} mm: stretches beyond it are not drawn."
+    else:
+        w, left, lane = 800.0, 150.0, 22.0
+        lanes = sorted({k for _, _, over in stretches for k, _ in over})
+        length = max(b for _, b, _ in stretches)
+        scale, h = (w - left - 30) / max(length, 1e-3), lane * len(lanes) + 34
+        for row_k, k in enumerate(lanes):
+            y = 6 + lane * row_k
+            body.append(f'<text x="{left - 8}" y="{y + 13:g}" text-anchor="end">'
+                        f'{e(items[k].get("net"))}</text>'
+                        f'<line class="lane" x1="{left}" x2="{w - 30}" y1="{y + 9:g}" y2="{y + 9:g}"/>')
+            for s in items[k].get("sections", []):
+                x0, x1 = left + s["start_mm"] * scale, left + s["end_mm"] * scale
+                tip = (f"{items[k].get('net')}: {n(s['start_mm'])} to {n(s['end_mm'])} mm, near "
+                       f"{n(s['next_v'])} V, far {n(s['fext_v'])} V, gap {n(s['gap_mm'])} mm, {s['layer']}")
+                rect = (f'<rect x="{x0:.1f}" y="{y + 2:g}" width="{max(x1 - x0, 2):.1f}" height="14" rx="3" '
+                        f'style="fill:{colour(k)}"/>')
+                body.append(mark(s["start_mm"], s["end_mm"], k, tip, rect))
+        for t in (0.0, length / 2, length):
+            body.append(f'<text x="{left + t * scale:.1f}" y="{h - 8:g}" text-anchor="middle">'
+                        f"{n(t, '.3g')} mm</text>")
+        kind, caption = "strip", ("Distance along the victim from its start to the last coupled stretch, one "
+                                  "lane per neighbour that can switch.")
+    return (f'<figure class="board"><svg data-drawing="{kind}" viewBox="0 0 {w:g} {h:.0f}" role="img" '
+            f'aria-label="stretches of {e(g.get("name"))} with coupled neighbours">{"".join(body)}</svg>'
+            f"<figcaption>{e(caption)}</figcaption></figure>")
+
+
+def _si_xt_where(g: Mapping[str, Any], walk) -> str:
+    n = _si_num
+    rows = []
+    for a in g.get("aggressors") or []:
+        for k, s in enumerate(a.get("sections", [])):
+            cells = [a.get("net"), n(s["start_mm"]), n(s["end_mm"]), s["layer"], n(s["gap_mm"]), n(s["kb"]),
+                     n(s["kf_s_per_m"], ".4g", 1e12), n(s["next_v"]), n(s["fext_v"])]
+            rows.append(f'<tr data-section="{_si_esc(a.get("net"))}:{k}">'
+                        f"{_si_cells(cells, (1, 2, 4, 5, 6, 7, 8))}</tr>")
+    if not rows:
+        return ""
+    return ("<h3>Where on the board</h3>" + _si_xt_drawing(g, walk)
+            + "<details><summary>Every coupled stretch, with its coefficients</summary>"
+            + _si_table("Coupled stretches", ["Net", "From (mm)", "To (mm)", "Layer", "Gap (mm)", "Kb (–)",
+                                              "Kf (ps/m)", "Near end (V)", "Far end (V)"], rows)
+            + "</details>")
+
+
+def _si_xt_verdict_rows(g: Mapping[str, Any]) -> List[str]:
+    rows = []
+    for v in g.get("verdicts") or []:
+        cells = [v.get("probe"), v.get("item"),
+                 f"{v.get('corner')}, {v.get('victim_state')}, {v.get('aggressor_edge')}",
+                 _si_num(v.get("value")), _si_num(v.get("value_with_errors")),
+                 f"{v.get('limit_kind') or ''} {_si_num(v.get('limit'))}"]
+        rows.append(f'<tr data-item="{_si_esc(v.get("item"))}">{_si_cells(cells, (3, 4, 5))}'
+                    f"<td>{_si_badge(v.get('verdict'))}</td>"
+                    + _si_cells([(v.get("source") or {}).get("text", ""), v.get("reason") or ""]) + "</tr>")
+    return rows
+
+
+def _si_xt_run_rows(g: Mapping[str, Any]) -> List[str]:
+    n, rows = _si_num, []
+    for k, r in enumerate(g.get("runs") or []):
+        for end in r.get("ends", []):
+            cells = [r.get("label"), end.get("probe"), end.get("end"), n(end.get("level_v")),
+                     n(end.get("peak_above_v")), n(end.get("t_above_s"), ".4g", 1e12),
+                     n(end.get("peak_below_v")), n(end.get("t_below_s"), ".4g", 1e12),
+                     n(end.get("end_offset_v")), "yes" if end.get("ended") else "NO: not over",
+                     n(r.get("step_s"), ".4g", 1e12), n(r.get("step_error_v"))]
+            rows.append(f'<tr data-run="{k}:{_si_esc(end.get("probe"))}">'
+                        f"{_si_cells(cells, (3, 4, 5, 6, 7, 8, 10, 11))}</tr>")
+    return rows
+
+
+def _si_list(head: str, items: Sequence[Any]) -> str:
+    inner = "".join(f"<li>{_si_esc(x)}</li>" for x in items)
+    return f"<h3>{head}</h3><ul>{inner}</ul>" if inner else ""
+
+
+def _si_xt_group(g: Mapping[str, Any], waves: Sequence[Tuple[str, Any]], walk) -> List[str]:
+    e, victim = _si_esc, g.get("victim") or {}
+    out = [f"<section><h2>{e(g.get('name'))}: noise on {e(victim.get('kind'))} {e(victim.get('name'))} "
+           f"<span class=muted>(driver {e(victim.get('driver'))}, receivers "
+           f"{e(', '.join(victim.get('receivers') or []))})</span></h2>"]
+    if "error" in g:
+        err = g["error"]
+        return out + [_si_verdict_box("not solved", "not_judged",
+                                      [f"{err.get('code')}: {err.get('message')}", err.get("hint")]),
+                      "</section>"]
+    noise, worst = g.get("noise"), g.get("worst") or {}
+    lines = [g.get("verdict_note")]
+    if noise:
+        lines.append(f"Worst noise at {worst.get('probe')}: {_si_num(noise.get('simulated_v'))} V simulated; "
+                     f"{_si_num(noise.get('total_v'))} V with every error and left-out neighbour.")
+    if not g.get("runs"):
+        lines.append("No transient was run: the neighbours below are estimates only.")
+    lines += _si_reasons(g.get("verdicts") or [])
+    out.append(_si_verdict_box(str(g.get("name")), g.get("verdict"), lines))
+    rows = _si_xt_verdict_rows(g)
+    if rows:
+        columns = ["Probe", "Item", "Corner, victim, aggressors", "Value (V)", "With errors (V)", "Limit (V)",
+                   "Verdict", "Source", "Reason"]
+        out.append(_si_table("Verdicts", columns, rows))
+    out += [_si_xt_ranking(g), _si_xt_where(g, walk), _si_xt_noise(g)]
+    if g.get("runs"):
+        out += ["<h3>Waveforms</h3>", _si_xt_waves(g, waves),
+                _si_table("Runs", ["Run", "Probe", "End", "Held (V)", "Peak above (V)", "at (ps)",
+                                   "Peak below (V)", "at (ps)", "Left at the end (V)", "Noise over",
+                                   "Step (ps)", "Step error (V)"], _si_xt_run_rows(g))]
+    return out + [_si_list("Warnings", g.get("warnings") or []),
+                  _si_list("Assumptions of this group", g.get("assumptions") or []), "</section>"]
+
+
+def _si_coupled_page(doc: Mapping[str, Any], path, head: str, where: str, body: Sequence[str]) -> Path:
+    """The frame the crosstalk and the pair page share: verdict, mode, warnings, ``body``, assumptions."""
+    counts = [f"{len(doc.get(key) or [])} item(s) {word}"
+              for key, word in (("failed", "failed"), ("not_judged", "not judged")) if doc.get(key)]
+    page = "\n".join([
+        *_si_page_top(head, where, doc),
+        _si_verdict_box("overall", doc.get("verdict"), [doc.get("verdict_note"), ", ".join(counts)]),
+        _si_mode_line(doc),
+        _si_list("Warnings", doc.get("warnings") or []),
+        *body,
+        ("<details open><summary>Assumptions</summary><ul>"
+         + "".join(f"<li>{_si_esc(a)}</li>" for a in doc["assumptions"]) + "</ul></details>")
+        if doc.get("assumptions") else "",
+        f"<p class=muted>Generated by Coppernicus {_si_esc(__version__)}. Board files were only read. This "
+        "page works offline: everything it shows is inside this file. Verdicts only against manufacturer "
+        "data, a JESD8 preset the user chose, or the user's thresholds and limits; not judged is never a "
+        "pass.</p>",
+        f"<script>{_asset('si_plots.js')}</script>", "</body></html>", ""])
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(page, encoding="utf-8")
+    return out
+
+
+def _si_where(doc: Mapping[str, Any], project: str, board_name: str) -> str:
+    project, board_name = project or doc.get("project") or "", board_name or doc.get("board") or ""
+    return " · ".join(x for x in (f"Project {project}" if project else "",
+                                  f"board {board_name}" if board_name else "") if x)
+
+
+def write_si_crosstalk_report(doc: Mapping[str, Any], path, *, waves: Optional[SiLabelled] = None,
+                              walks: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
+                              project: str = "", board_name: str = "", title: str = "") -> Path:
+    """One offline HTML page of an ``si crosstalk`` document: per group whether it holds, who disturbs the
+    victim, where on the board and how sure the number is, then the waveforms, runs and assumptions.
+    ``waves``: per group name, (run label, SiCornerWaves) of the victim's probes (none: no plot).
+    ``walks``: per group name, the victim's path as ``service/si.py walk_doc`` gives it, its positions the
+    sections' ``start_mm`` / ``end_mm`` (none: a strip along the victim instead of the board drawing)."""
+    head = title or f"Coppernicus crosstalk: {project or doc.get('project') or board_name}"
+    body = [x for g in doc.get("groups", [])
+            for x in _si_xt_group(g, (waves or {}).get(g.get("name"), []), (walks or {}).get(g.get("name")))]
+    return _si_coupled_page(doc, path, head, _si_where(doc, project, board_name), body)
+
+
+def _si_pair_z(pair: Mapping[str, Any], key: str, name: str) -> str:
+    """The profile of Zdiff (``key`` "zdiff") or Zcm ("zcm") along the pair, with its limits."""
+    limits = pair.get("limits") or {}
+    named = [{"name": k, "v": limits[k]} for k in (f"{key}_min_ohm", f"{key}_max_ohm")
+             if _si_finite(limits.get(k)) is not None]
+    sections = []
+    for s in pair.get("profile") or []:
+        z, err = _si_finite(s.get(f"{key}_ohm")), _si_finite(s.get(f"{key}_error_ohm"))
+        judged = [v.get("verdict") for v in pair.get("verdicts") or []
+                  if v.get("item") == f"{key}_ohm" and v.get("section") == s.get("index")]
+        sections.append({
+            "start_mm": s.get("start_mm"), "end_mm": s.get("end_mm"), "layer": s.get("layer"),
+            "width_mm": s.get("width_p_mm"), "z_ohm": z, "z_error_ohm": err,
+            "z_low_ohm": None if z is None or err is None else z - err,
+            "z_high_ohm": None if z is None or err is None else z + err,
+            "estimate_reliable": s.get("error_reliable"), "gap_mm": s.get("gap_mm"),
+            "dashed": not (s.get("error_reliable") and s.get("coupled")),
+            "verdict": judged[0] if judged else "unjudged", "verdict_reason": ""})
+    if not sections:
+        return ""
+    length = max(s["end_mm"] for s in sections)
+    data = {"quantity": name, "xlabel": "distance along the pair (mm)", "limits": named,
+            "routes": [{"name": f"{name} of {pair.get('name')}", "length_mm": length, "sections": sections,
+                        "markers": []}]}
+    caption = (f"{name} per section with its error as a band, dashed where the error is not reliable or the "
+               "lines are not coupled" + ("; the limits dashed red." if named else "; no limit set."))
+    return _si_plot("z0", data, f"{name} along the line", caption)
+
+
+def _si_pair_waves(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) -> str:
+    """P and N, their difference and their common mode at each receiver, one curve per run."""
+    if not waves:
+        return "<p class=muted>No waveform plot: no waveforms were given to this page.</p>"
+    receivers = list(dict.fromkeys((r.get("probe_p"), r.get("probe_n"))
+                                   for c in (pair.get("corners") or {}).values()
+                                   for r in c.get("receivers", [])))
+    probes, curves = [], []
+    for p, q in receivers:
+        panels = [(f"{p} / {q}", f"P ({p}) and N ({q})"), (f"{p} − {q}", "difference, P − N"),
+                  (f"({p} + {q}) / 2", "common mode")]
+        probes += [{"pin": pin, "title": text, "role": "", "corners": [], "thresholds": [], "levels": []}
+                   for pin, text in panels]
+        for label, w in waves:
+            if p not in w.voltages_v or q not in w.voltages_v:
+                continue
+            t = np.asarray(w.times_s, dtype=float)
+            vp, vn = (np.asarray(w.voltages_v[x], dtype=float) for x in (p, q))
+            for who, pin, v in (("P", panels[0][0], vp), ("N", panels[0][0], vn),
+                                ("difference", panels[1][0], vp - vn),
+                                ("common mode", panels[2][0], (vp + vn) / 2)):
+                curves.append(_si_curve(f"{who}, {label}", label, w.corner, t, {pin: v}, [pin]))
+    if not curves:
+        return "<p class=muted>No waveform plot: the waveforms given hold no receiver of this pair.</p>"
+    return _si_plot("waves", {"probes": probes, "curves": curves}, f"Waveforms of {pair.get('name')}",
+                    "Per receiver: P and N, their difference and their common mode.",
+                    _si_decimation_note(curves))
+
+
+def _si_pair_html(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) -> List[str]:
+    e, n = _si_esc, _si_num
+    out = [f"<section><h2>Pair {e(pair.get('name'))}</h2>"]
+    if "error" in pair:
+        err = pair["error"]
+        return out + [_si_verdict_box("not solved", "not_judged",
+                                      [f"{err.get('code')}: {err.get('message')}", err.get("hint")]),
+                      "</section>"]
+    corners, verdicts = pair.get("corners") or {}, pair.get("verdicts") or []
+    lines = [pair.get("verdict_note"),
+             "" if corners else "No transient was run: impedances and lengths only."]
+    out.append(_si_verdict_box(str(pair.get("name")), pair.get("verdict"), lines + _si_reasons(verdicts)))
+    if pair.get("technical_trial") and corners:
+        out.append("<p class=warnline>The waveforms are a technical trial: the drivers are not the real "
+                   "differential driver.</p>")
+    rows = []
+    for v in verdicts:
+        lim = v.get("limit")
+        lim = (" to ".join(n(x) for x in lim) if isinstance(lim, (list, tuple))
+               else f"{v.get('limit_kind') or ''} {n(lim)}")
+        rows.append(f'<tr data-item="{e(v.get("item"))}">'
+                    + _si_cells([v.get("item"), v.get("section"), n(v.get("value")), n(v.get("value_error")),
+                                 lim], (2, 3, 4))
+                    + f"<td>{_si_badge(v.get('verdict'))}</td>"
+                    + _si_cells([(v.get("source") or {}).get("text", ""), v.get("reason") or ""]) + "</tr>")
+    if rows:
+        out.append(_si_table("Verdicts", ["Item", "Section", "Value", "Error (±)", "Limit", "Verdict",
+                                          "Source", "Reason"], rows,
+                             note="The unit is in each item's name."))
+    out += [_si_pair_z(pair, "zdiff", "Zdiff"), _si_pair_z(pair, "zcm", "Zcm")]
+    rows = []
+    for s in pair.get("profile") or []:
+        cells = [s.get("index"), n(s.get("start_mm")), n(s.get("end_mm")), n(s.get("length_mm")),
+                 s.get("layer"), "yes" if s.get("coupled") else "no", n(s.get("width_p_mm")),
+                 n(s.get("width_n_mm")),
+                 n(s.get("gap_mm")), n(s.get("zodd_ohm")), n(s.get("zeven_ohm")), n(s.get("zdiff_ohm")),
+                 n(s.get("zdiff_error_ohm")), n(s.get("zcm_ohm")), n(s.get("zcm_error_ohm")),
+                 "yes" if s.get("error_reliable") else "NOT reliable",
+                 "yes" if s.get("symmetric") else "no: approximation"]
+        rows.append(f'<tr data-section="{e(s.get("index"))}">'
+                    f"{_si_cells(cells, (1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14))}"
+                    f"<td>{_si_badge(s['verdict']) if s.get('verdict') else '–'}</td></tr>")
+    out.append(_si_table("Sections", ["Section", "From (mm)", "To (mm)", "Length (mm)", "Layer", "Coupled",
+                                      "Width P (mm)", "Width N (mm)", "Gap (mm)", "Zodd (Ω)", "Zeven (Ω)",
+                                      "Zdiff (Ω)", "Zdiff ± (Ω)", "Zcm (Ω)", "Zcm ± (Ω)", "Errors reliable",
+                                      "Symmetric", "Verdict"], rows))
+    limits = pair.get("limits") or {}
+    skew_max = limits.get("skew_max_s")
+    out.append(f"<h3>Skew and lengths</h3><p>Coupled {n(pair.get('coupled_length_mm'))} mm. Length "
+               f"difference {n(pair.get('length_difference_mm'))} mm, delay difference "
+               f"{n(pair.get('delay_difference_s'), '.4g', 1e12)} ps. Skew limit: "
+               + (f"{n(skew_max, '.4g', 1e12)} ps.</p>" if skew_max is not None
+                  else "none set, so skew is not judged.</p>"))
+    rows = []
+    for side in ("p", "n"):
+        m = pair.get(side) or {}
+        cells = [side.upper(), m.get("channel"), ", ".join(m.get("nets") or []), m.get("driver"),
+                 ", ".join(m.get("receivers") or []), n(m.get("length_mm")),
+                 n(pair.get(f"uncoupled_length_{side}_mm")), n(m.get("delay_s"), ".4g", 1e12)]
+        rows.append(f'<tr data-member="{side}">{_si_cells(cells, (5, 6, 7))}</tr>')
+    out.append(_si_table("Members", ["Line", "Channel", "Nets", "Driver", "Receivers", "Length (mm)",
+                                     "Uncoupled (mm)", "Delay (ps)"], rows))
+    rows = []
+    for corner, c in corners.items():
+        for r in c.get("receivers", []):
+            cells = [corner, r.get("probe_p"), r.get("probe_n"), n(r.get("v_diff_high_v")),
+                     n(r.get("v_diff_low_v")), n(r.get("cm_peak_to_peak_v")), n(r.get("skew_s"), ".4g", 1e12),
+                     "yes" if r.get("skew_reliable") else f"NOT reliable: {r.get('skew_reason') or ''}",
+                     n(c.get("step_s"), ".4g", 1e12), n(c.get("step_error_v"))]
+            rows.append(f'<tr data-skew="{e(corner)}:{e(r.get("probe_p"))}">'
+                        f"{_si_cells(cells, (3, 4, 5, 6, 8, 9))}</tr>")
+    if rows:
+        out.append(_si_table("Measured at the receivers", [
+            "Corner", "P", "N", "Difference high (V)", "low (V)", "Common mode p-p (V)", "Skew (ps)",
+            "Skew reliable", "Step (ps)", "Step error (V)"], rows))
+    if corners:
+        out += ["<h3>Waveforms</h3>", _si_pair_waves(pair, waves)]
+    parts = [f"{x.get('ref')}: {n(x.get('resistance_ohm'))} Ω between {' and '.join(x.get('pins') or [])}"
+             for x in pair.get("across_parts") or []]
+    return out + [_si_list("Parts across P and N", parts), _si_list("Warnings", pair.get("warnings") or []),
+                  _si_list("Assumptions of this pair", pair.get("assumptions") or []), "</section>"]
+
+
+def write_si_pair_report(doc: Mapping[str, Any], path, *, waves: Optional[SiLabelled] = None,
+                         project: str = "", board_name: str = "", title: str = "") -> Path:
+    """One offline HTML page of an ``si pair`` document: per pair the verdict with its limits, Zdiff and Zcm
+    along the line, the sections, lengths and skew, and the waveforms. ``waves``: per pair name,
+    (run label, SiCornerWaves) holding the receivers of P and N (none: no plot); the difference and the
+    common mode are computed here from them."""
+    head = title or f"Coppernicus differential pairs: {project or doc.get('project') or board_name}"
+    body = [x for p in doc.get("pairs", []) for x in _si_pair_html(p, (waves or {}).get(p.get("name"), []))]
+    return _si_coupled_page(doc, path, head, _si_where(doc, project, board_name), body)
+
+
 TOLERANCE_PAGE_CSS = NOISE_PAGE_CSS + "\n" + "td.missing { color: var(--warn); font-style: italic; }"
 
 
