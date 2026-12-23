@@ -187,7 +187,8 @@ class Drive(NamedTuple):
 class AggressorSection(NamedTuple):
     """One stretch of a net beside the victim: position on the victim's path (mm), the victim's layer, the
     edge-to-edge gap, Kb, Kf and the noise this stretch alone would give (V, signed far-end). ``path``: the
-    victim's leg it is on (its index in the cutters given)."""
+    victim's leg it is on (its index in the cutters given). Along a via's barrel: ``layer`` "", both ends at
+    the via."""
     start_mm: float
     end_mm: float
     layer: str
@@ -1015,7 +1016,7 @@ def _sections(spans: Sequence[_Span], offsets: Sequence[float], drive: Drive) ->
     """The spans as reported, along the victim: the ones that touch, on one leg, on one layer and at about one
     gap (:data:`SAME_GAP_RATIO`), joined."""
     joined: List[Tuple[Tuple[str, int], List[float], List[Stretch], List[Stretch]]] = []
-    barrels = []             # joined: (layer, leg), gaps, stretches, the same at their own Kb and Kf
+    barrels = []                    # joined: (layer, leg), gaps, stretches, the same at their own Kb and Kf
     for sp in sorted(spans, key=lambda sp: offsets[sp.leg] + sp.stretches[0].start_mm):
         if sp.barrel:
             at, (s,) = offsets[sp.leg] + sp.stretches[0].start_mm, sp.stretches
@@ -1025,8 +1026,8 @@ def _sections(spans: Sequence[_Span], offsets: Sequence[float], drive: Drive) ->
         mine = _shifted(sp.stretches, offsets[sp.leg])
         plain = [s._replace(kb=s.kb / sp.more, kf_s_per_m=s.kf_s_per_m / sp.more) for s in mine]
         if joined:
-            at, gaps, before, plain_before = joined[-1]
-            if (at == (sp.layer, sp.leg) and abs(before[-1].end_mm - mine[0].start_mm) <= 1e-6
+            where, gaps, before, plain_before = joined[-1]
+            if (where == (sp.layer, sp.leg) and abs(before[-1].end_mm - mine[0].start_mm) <= 1e-6
                     and max(*gaps, sp.gap_mm) <= SAME_GAP_RATIO * min(*gaps, sp.gap_mm)):
                 gaps.append(sp.gap_mm)
                 before += mine
