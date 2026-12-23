@@ -345,7 +345,8 @@ def pair_doc(r: PairResult, files: Optional[Mapping[str, str]] = None) -> Dict[s
 
 def pair_summary(pairs: Sequence[Dict[str, Any]], blocked: Sequence[Dict[str, Any]],
                  requested: Sequence[str], *, project: str = "", board: str = "",
-                 assumptions: Sequence[str] = (), warnings: Sequence[str] = (), versions: Optional[Dict[str, Any]] = None,
+                 assumptions: Sequence[str] = (), warnings: Sequence[str] = (),
+                 versions: Optional[Dict[str, Any]] = None,
                  estimate: Optional[Dict[str, Any]] = None, stats: Optional[Dict[str, Any]] = None
                  ) -> Dict[str, Any]:
     """The ``si_pair`` document of :func:`pair_doc`'s ``pairs`` and the ``blocked`` ones (each ``{name, code,
@@ -364,7 +365,8 @@ def pair_summary(pairs: Sequence[Dict[str, Any]], blocked: Sequence[Dict[str, An
     elif held:
         verdict, note = NOT_JUDGED, RULE
     elif any(p["verdict"] == PASS for p in pairs):
-        verdict, note = PASS, RULE
+        free = [p["name"] for p in pairs if not p["verdicts"]]
+        verdict, note = PASS, RULE + (f" No limits set, nothing judged: {', '.join(free)}." if free else "")
     else:
         verdict, note = NOT_JUDGED, NO_LIMIT_NOTE
     rank = {n: i for i, n in enumerate(requested)}

@@ -162,6 +162,38 @@ def test_a_short_stretch_is_listed_and_never_judged():
     assert blocked["verdict"] == "not_judged"
 
 
+@pytest.mark.parametrize("odd, verdict, own", [
+    (dict(zdiff_ohm=109.0), "not_judged", "not_judged"),                          # across the limit
+    (dict(error_reliable=False), "not_judged", "not_judged"),
+    (dict(zdiff_error_ohm=None), "not_judged", "not_judged"),
+    (dict(zdiff_ohm=None), "not_judged", "not_judged"),
+    (dict(symmetric=False), "not_judged", "not_judged"),
+    (dict(blocking=["no reference"]), "not_judged", "not_judged"),
+    (dict(length_mm=0.05, zdiff_ohm=109.0), "pass", "short"),                     # listed, never judged
+    (dict(length_mm=0.05, blocking=["no reference"]), "not_judged", "not_judged"),
+])
+def test_one_section_not_judged_holds_back_the_pair_and_the_document(odd, verdict, own):
+    """Any section not judged against a set limit: the pair and the document are not judged, or fail when
+    another section fails, whatever passes beside it; only a short stretch does not hold them back."""
+    good, held = _section(), _section(index=1, **odd)
+    pair = PR.pair_doc(_result(sections=[good, held]))
+    assert pair["profile"][1]["verdict"] == own and pair["profile"][0]["verdict"] == "pass"
+    assert pair["verdict"] == verdict
+    passed = {**PR.pair_doc(_result()), "name": "OTHER"}
+    doc = PR.pair_summary([passed, pair], [], ["OTHER", "CLK"])
+    assert passed["verdict"] == "pass" and doc["verdict"] == verdict
+    bad = PR.pair_doc(_result(sections=[good, held, _section(index=2, zdiff_ohm=130.0)]))
+    assert bad["verdict"] == "fail"
+    assert PR.pair_summary([passed, bad], [], ["OTHER", "CLK"])["verdict"] == "fail"
+
+
+def test_a_pair_without_limits_beside_one_that_passes_does_not_hold_the_document():
+    free = {**PR.pair_doc(_result(limits=dict.fromkeys(LIMITS))), "name": "FREE"}
+    doc = PR.pair_summary([PR.pair_doc(_result()), free], [], ["CLK", "FREE"])
+    assert doc["verdict"] == "pass" and free["verdict"] == "not_judged"
+    assert "nothing judged: FREE" in doc["verdict_note"]
+
+
 def test_limits_that_nothing_could_be_judged_against_are_not_a_pass():
     none = PR.pair_doc(_result(sections=[], corners=[PR.PairCorner("typ", 1e-12, 0.001, [_receiver()])]))
     assert none["verdict"] == "not_judged" and "no coupled" in _items(none, "zdiff_ohm")[0]["reason"]
