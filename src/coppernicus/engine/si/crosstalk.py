@@ -750,7 +750,8 @@ def _branches(cutters: Sequence[PathCutter], cancelled: Cancel) -> Tuple[List[Pa
             path = Path(tuple(nodes), tuple(steps), track,
                         math.fsum(s.edge.length_mm for s in steps if s.edge.kind in BARREL_KINDS), True)
             try:
-                out.append(PathCutter(c._board, graph, path, c._reference_input, c._stackup, cancelled))
+                out.append(PathCutter(c._board, graph, path, c._reference_input, c._stackup, cancelled,
+                                      store=c.store))
             except SectionsError:
                 lost += track
     return out, lost

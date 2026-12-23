@@ -125,7 +125,20 @@ import hashlib
 import math
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 import numpy as np
 import shapely
@@ -2414,10 +2427,13 @@ class PathCutter:
     per piece and window. Equal copper of all these cuts is one object (:func:`_cut_copper`).
 
     ``cancelled()`` (optional) is asked by every walk (:func:`channel_sections`) and before each
-    batch of :meth:`cuts`; True raises :class:`~coppernicus.engine.solve.Cancelled`."""
+    batch of :meth:`cuts`; True raises :class:`~coppernicus.engine.solve.Cancelled`. ``store`` (optional, a
+    :class:`~coppernicus.engine.si.walk_store.WalkStore`): the walks are read from it, and kept in it."""
 
     def __init__(self, board: Union[Board, BoardSnapshot], graph: NetGraph, path: Path,
-                 reference_nets: ReferenceNets, stackup: SiStackup, cancelled: Cancel = None):
+                 reference_nets: ReferenceNets, stackup: SiStackup, cancelled: Cancel = None, *,
+                 store: Any = None):
+        self.store = store
         snap = board.snapshot if isinstance(board, Board) else board
         self._over: Optional[Spans] = None              # the spans of a cutter made by over()
         self._over_walks: Dict[Optional[float], List[tuple]] = {}      # window -> (spans, sections, ends)
@@ -2426,8 +2442,7 @@ class PathCutter:
         self.cancelled = cancelled
         self._coppers: Dict[tuple, _Copper] = {}         # by corridor (_corridor_key), walks' and cuts'
         self._shared: _Shared = {}                       # the cuts' copper objects (_cut_copper)
-        self._default = _channel_sections(board, graph, path, reference_nets, stackup, None,
-                                          self._coppers, cancelled, self._shared)           # validates
+        self._default = self._walk(None)                 # validates
         self._sections: Dict[Optional[float], ChannelSections] = {None: self._default}
         self.net = graph.net
         self.reference_nets = dict(self._default.reference_nets)
@@ -2477,9 +2492,7 @@ class PathCutter:
             # an invalid window is never shared: _channel_sections refuses it (a path of no pieces too)
             walk = self._walks.get(key) if window_mm is None or window_mm > 0 else None
             if walk is None:
-                walk = self._walks[key] = _channel_sections(self._board, self._graph, self._path,
-                                                            self._reference_input, self._stackup, window_mm,
-                                                            self._coppers, self.cancelled, self._shared)
+                walk = self._walks[key] = self._walk(window_mm)
                 self._sections[window_mm] = walk
             else:       # the same walk; only the window assumption says how the window was set
                 assumptions = list(walk.assumptions)
@@ -2536,10 +2549,20 @@ class PathCutter:
             else:
                 todo.append((a, b))
         if todo:
-            secs = _channel_sections(self._board, self._graph, self._path, self._reference_input,
-                                     self._stackup, window_mm, self._coppers, self.cancelled, self._shared,
-                                     todo).sections
+            secs = self._walk(window_mm, todo).sections
             self._over_walks.setdefault(window_mm, []).append((tuple(todo), secs, _ordered_ends(secs)))
+
+    def _walk(self, window_mm: Optional[float], over: Optional[Spans] = None) -> ChannelSections:
+        """:func:`channel_sections` at ``window_mm`` (over the stretches ``over``), from the store if any."""
+        def walked() -> ChannelSections:
+            return _channel_sections(self._board, self._graph, self._path, self._reference_input,
+                                     self._stackup, window_mm, self._coppers, self.cancelled, self._shared,
+                                     over)
+        if self.store is None:
+            return walked()
+        check_cancelled(self.cancelled)
+        return self.store.walk(walked, self._snap, self._graph, self._path, self._reference_input,
+                               self._stackup, window_mm, over, self._shared)
 
     def _whole_walk(self, window_mm: Optional[float]) -> bool:
         return window_mm in self._sections or self._piece_windows(window_mm) in self._walks

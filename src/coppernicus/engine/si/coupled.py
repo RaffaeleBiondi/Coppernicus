@@ -76,6 +76,7 @@ What is not modelled is said
 from __future__ import annotations
 
 import math
+import weakref
 from dataclasses import dataclass, field, replace
 from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
@@ -1410,6 +1411,33 @@ def _height_over(cutter: PathCutter, nets: Sequence[str], start_mm: float, end_m
     return max((x.height_mm for x in there or heights), default=0.0)
 
 
+class _Tracks(NamedTuple):
+    """A board's tracks with a net, seen from above: each by the points that give it, and the arcs again by
+    their true shape."""
+    nets: np.ndarray
+    lines: np.ndarray
+    arc_nets: np.ndarray
+    arcs: np.ndarray
+
+
+_TRACKS: Dict[int, Tuple[weakref.ref, _Tracks]] = {}
+
+
+def _tracks_of(snapshot: BoardSnapshot) -> _Tracks:
+    """The board's :class:`_Tracks`, kept as long as the snapshot is."""
+    got = _TRACKS.get(id(snapshot))
+    if got is None or got[0]() is not snapshot:
+        key, tracks = id(snapshot), [t for t in board_tracks(snapshot) if t.net]
+        arcs = [t for t in tracks if t.mid is not None]
+        got = _TRACKS[key] = (weakref.ref(snapshot, lambda _: _TRACKS.pop(key, None)), _Tracks(
+            np.array([t.net for t in tracks], dtype=object),
+            np.array([shapely.LineString([p for p in (t.start, t.mid, t.end) if p is not None])
+                      for t in tracks], dtype=object),
+            np.array([t.net for t in arcs], dtype=object),
+            np.array([track_line(t) for t in arcs], dtype=object)))
+    return got[1]
+
+
 def nets_within_reach(snapshot: BoardSnapshot, cutter: PathCutter, start_mm: float, end_mm: float, *,
                       window_mm: Optional[float] = None) -> Tuple[str, ...]:
     """As :func:`within_reach`, but every other net of the board with a track there: at the path's own
@@ -1420,17 +1448,10 @@ def nets_within_reach(snapshot: BoardSnapshot, cutter: PathCutter, start_mm: flo
     window = window_mm
     if window is None:
         window = DEFAULT_WINDOW_H_FACTOR * _height_over(cutter, (cutter.net,), start_mm, end_mm)
-    reach, found = REACH_SHARE * window, set()
-    tracks = [t for t in board_tracks(snapshot) if t.net and t.net != cutter.net]
-    for t in tracks:                        # by the points that give it: most nets are settled there
-        if t.net not in found and shapely.distance(here, shapely.LineString(
-                [p for p in (t.start, t.mid, t.end) if p is not None])) <= reach:
-            found.add(t.net)
-    for t in tracks:                        # an arc comes nearer between them
-        if t.mid is not None and t.net not in found and (
-                shapely.distance(here, track_line(t)) <= reach + CHORD_MM):
-            found.add(t.net)
-    return tuple(sorted(found))
+    reach, x = REACH_SHARE * window, _tracks_of(snapshot)
+    found = {*x.nets[shapely.distance(here, x.lines) <= reach],
+             *x.arc_nets[shapely.distance(here, x.arcs) <= reach + CHORD_MM]}      # nearer between the points
+    return tuple(sorted(found - {cutter.net}))
 
 
 def within_reach(members: Mapping[str, Sequence[PathCutter]], name: str, path: int, start_mm: float,

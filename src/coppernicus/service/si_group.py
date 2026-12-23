@@ -21,10 +21,13 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import weakref
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from coppernicus.engine.si.sections import PathCutter
+from coppernicus.engine.si.walk_store import WalkStore
 from coppernicus.project import Project
 from coppernicus.service import errors as E
 from coppernicus.service import si as S
@@ -44,6 +47,14 @@ class Context:
     cancelled: S.Cancel = None
     #: the walks of the lines looked at, by line and reference nets (:meth:`cutter`)
     walks: Dict[tuple, PathCutter] = field(default_factory=dict, compare=False, repr=False)
+    #: the last search for lines side by side: what it was asked, and its geometry (:meth:`searched`)
+    last_search: List[tuple] = field(default_factory=list, compare=False, repr=False)
+
+    @cached_property
+    def store(self) -> Optional[WalkStore]:
+        """The walks of earlier runs, beside the extraction cache: this run's own store (it takes the board's
+        content once)."""
+        return WalkStore.beside(self.cache)
 
     def cutter(self, graph: Any, path: Any, references: Any) -> PathCutter:
         """The walk of a line, made once: finding what lies between the lines, coupling them and extracting
@@ -51,7 +62,7 @@ class Context:
         key = self._key(graph, path, references)
         if key not in self.walks:
             self.walks[key] = PathCutter(self.board, graph, path, references, self.stackup,
-                                         cancelled=self.cancelled)
+                                         cancelled=self.cancelled, store=self.store)
         return self.walks[key]
 
     def take(self, graph: Any, path: Any, references: Any) -> PathCutter:
@@ -66,6 +77,19 @@ class Context:
 
     def forget(self) -> None:
         self.walks.clear()
+        self.last_search.clear()
+
+    def searched(self, cutters: Mapping[str, Sequence[PathCutter]]) -> Any:
+        """``engine.si.coupled.coupled_geometry`` of the members' walks. The last one is kept, as found: the
+        search for the lines in between and the coupling ask the same. Only for the same walks (the objects:
+        a walk stands for its board, stackup, path and reference nets), in the same order, at the same
+        window."""
+        from coppernicus.engine.si.coupled import coupled_geometry
+        asked = self.window_mm, tuple((n, tuple(map(weakref.ref, cs))) for n, cs in cutters.items())
+        if not (self.last_search and self.last_search[0][0] == asked):
+            self.last_search[:] = [(asked, coupled_geometry(cutters, window_mm=self.window_mm,
+                                                            cancelled=self.cancelled))]
+        return self.last_search[0][1]
 
     @property
     def window_mm(self) -> Optional[float]:
@@ -169,11 +193,10 @@ def side_by_side(ctx: Context, members: Mapping[str, Tuple[S.ChannelPlan, Sequen
     """Where the first member's lines run beside the others' (``engine.si.coupled.CoupledGeometry``, a span's
     ``path`` being its line's number); nothing is solved. ``members``: channel -> its plan (the reference
     nets) and its lines."""
-    from coppernicus.engine.si.coupled import coupled_geometry
     cutters = {n: [ctx.cutter(x.graph, x.path, plan.references) for x in lines]
                for n, (plan, lines) in members.items()}
-    found = coupled_geometry(cutters, window_mm=ctx.window_mm, cancelled=ctx.cancelled)
-    return _numbered(found, {n: [x.index for x in lines] for n, (_, lines) in members.items()})
+    return _numbered(ctx.searched(cutters),
+                     {n: [x.index for x in lines] for n, (_, lines) in members.items()})
 
 
 def couple(ctx: Context, name: str, members: Mapping[str, Tuple[S.ChannelPlan, Sequence[Line]]],
