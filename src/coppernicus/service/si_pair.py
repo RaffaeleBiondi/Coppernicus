@@ -10,7 +10,7 @@ A pair is two channels the user confirmed as P and N (``si: pairs:``). One run, 
 2. Each line extracted alone, as ``si solve`` does: its sections, vias and pads, its length and delay.
 3. The coupled sections (``engine.si.coupled``), their two-conductor matrices and the pair's impedances.
 4. Unless ``extract_only``: per corner one circuit of both lines (``engine.si.build_group``), P driven by
-   its channel's stimulus and N by :func:`complementary` of it, an accepted transient, and at each
+   its channel's stimulus and N by its complement (``si.drive_ends``), an accepted transient, and at each
    receiver the difference, the common mode and the skew (``engine.si.measure.measure_pair``).
 
 The verdicts, text and files are :mod:`coppernicus.pair_results`. A blocked pair blocks only itself. Levels:
@@ -41,7 +41,6 @@ from coppernicus.engine import Cancelled, EngineError
 from coppernicus.engine.meshing import session as meshing
 from coppernicus.engine.si import channel as CH
 from coppernicus.engine.si import xsection
-from coppernicus.engine.si.circuit import Pwl
 from coppernicus.engine.si.extract import EXTRACTOR_VERSION, ExtractorSettings, default_cache
 from coppernicus.engine.si.sections import PathCutter
 from coppernicus.engine.si.topology import AcrossPart, parts_across
@@ -64,6 +63,8 @@ HINTS = {
                            "and drivers of the same levels and corners, across_parts only 2-pin R, C or L "
                            "between the two lines"),
 }
+#: A piece of line no longer than this is a rounding (mm).
+ROUNDING_MM = 1e-6
 #: Two drivers' levels closer than this fraction of the swing are the same (a file's rounding).
 LEVEL_TOL = 1e-3
 RUN_NOTE = ("The run: the window is the longer of the two channels' own (their stimulus or their settling "
@@ -73,23 +74,6 @@ RUN_NOTE = ("The run: the window is the longer of the two channels' own (their s
 
 
 # ---------------------------------------------------------------------- pure pieces
-
-def complementary(stimulus):
-    """The stimulus inverted: the same edge times with the other direction, every level 1 less it (N's
-    drive from P's)."""
-    flip = {"rising": "falling", "falling": "rising"}
-    pwl = stimulus.pwl
-    changes = {
-        "edges": None if stimulus.edges is None else tuple((t, flip[d]) for t, d in stimulus.edges),
-        "pwl": Pwl(tuple(pwl.times_s), tuple(1.0 - v for v in pwl.levels)),
-        "initial_level_fraction_of_swing": 1.0 - stimulus.initial_level_fraction_of_swing,
-        "bits": None if stimulus.bits is None else tuple(1 - b for b in stimulus.bits),
-        "inverted": None if stimulus.inverted is None else not stimulus.inverted,
-        "polarity_text": None if stimulus.polarity_text is None else
-        f"the complement of: {stimulus.polarity_text}",
-        "assumptions": tuple(stimulus.assumptions) + ("inverted: the complement of P's stimulus",)}
-    return dataclasses.replace(stimulus, **changes)
-
 
 def matched_receivers(p: SiChannel, n: SiChannel) -> List[Tuple[str, str]]:
     """The receiver pins of P and N that belong together, P's first: on the same part, in the order listed
@@ -133,6 +117,54 @@ def route_line(ext: SiChannelResult, route: SiRoute) -> Tuple[float, Optional[fl
             delay += 0.0 if d is None else (b - a) * 1e-3 * d
         known = known and (bool(stretches) or leg.track_length_mm <= S.EPS_MM)
     return length, delay if known else None
+
+
+#: Leg index -> its stretches beside the pair's other line: (start mm, end mm, share); :func:`delay_error_s`.
+Spans = Mapping[int, Sequence[Tuple[float, float, float]]]
+
+
+def delay_error_s(ext: SiChannelResult, route: SiRoute, coupled: Spans) -> Tuple[Optional[float], str]:
+    """The extraction's error on the delay of ``route``'s single-line pieces (s): each one's delay times its
+    stated error, added. ``coupled``: leg index -> (start mm, end mm, share) of the stretches that run beside
+    the pair's other line with the same delay, ``share`` the part of each that does; the rest of it, and all
+    that lies outside, counts. The track over a pad, via or branch takes its nearest segment's delay and
+    error. (None, why) when a piece that counts has no known delay or no reliable error."""
+    total = 0.0
+    for i in route.legs:
+        leg = next(x for x in ext.legs if x.index == i)
+        pieces = [(s.start_mm, s.end_mm, s) for s in leg.segments]
+        for r in leg.regions:
+            a, b = r["start_mm"], r["end_mm"]
+            pieces.append((a, b, min(leg.segments, key=lambda s: max(s.start_mm - b, a - s.end_mm, 0.0),
+                                     default=None)))
+        if not pieces and leg.track_length_mm > ROUNDING_MM:
+            return None, f"{ext.name}: a stretch of track has no extraction"
+        for a, b, seg in pieces:
+            alone = b - a - sum(share * max(0.0, min(b, hi) - max(a, lo))
+                                for lo, hi, share in coupled.get(i, ()))
+            if alone <= ROUNDING_MM:
+                continue
+            if seg is None or seg.delay_s_per_m is None or seg.estimate_pct is None \
+                    or not seg.estimate_reliable:
+                return None, (f"{ext.name}, {a:.4g} to {b:.4g} mm of leg {i}, alone there: no reliable error "
+                              "on its delay")
+            total += alone * 1e-3 * seg.delay_s_per_m * abs(seg.estimate_pct) / 100.0
+    return total, ""
+
+
+def _coupled_spans(geometry, plan: S.ChannelPlan, symmetric: Sequence[bool]
+                   ) -> Dict[int, List[Tuple[float, float, float]]]:
+    """:func:`delay_error_s`'s ``coupled`` for the line of ``plan``: its spans of the symmetric sections (P
+    and N have the same delay there); a span longer than the coupled length keeps the rest as a single
+    line."""
+    legs = _track_legs(plan)
+    out: Dict[int, List[Tuple[float, float, float]]] = {}
+    for s, equal in zip(geometry.sections, symmetric):
+        for x in s.spans:
+            if equal and x.member == plan.name and x.end_mm > x.start_mm:
+                share = min(1.0, s.length_mm / (x.end_mm - x.start_mm))
+                out.setdefault(legs[x.path].index, []).append((x.start_mm, x.end_mm, share))
+    return out
 
 
 def skew_error_s(t_s, v_p_v, v_n_v, edges, error_v: float) -> Optional[float]:
@@ -376,7 +408,7 @@ def _plan_pair(board, project: Project, pair: SiPair, extract_only: bool) -> _Wo
     plans: Dict[str, S.ChannelPlan] = {}
     for ch in (p, n):
         try:
-            plans[ch.name], found = _plan_member(board, project, ch)
+            plans[ch.name], found = _plan_member(board, project, ch, across)
         except EngineError as e:
             found = [(E.SI_CHANNEL_BLOCKED, str(e))]
         problems += [(code, f"channel {ch.name}: {text}") for code, text in found]
@@ -432,10 +464,10 @@ def _chosen(name: str, board, project: Project, asked: Union[str, Sequence[str],
 
 # ---------------------------------------------------------------------- the engine, one call each
 
-def _plan_member(board, project: Project, ch: SiChannel) -> Tuple[S.ChannelPlan, List[Tuple[str, str]]]:
-    """P's or N's plan and what blocks it. To connect: a part across the pair must not be crossed by the
-    channel's walk; the channel proposal has no way to say so yet."""
-    return S._plan(board, ch, project.si.options.window_mm)
+def _plan_member(board, project: Project, ch: SiChannel, across: Sequence[AcrossUse]
+                 ) -> Tuple[S.ChannelPlan, List[Tuple[str, str]]]:
+    """P's or N's plan and what blocks it; the confirmed parts ``across`` are not walked through."""
+    return S._plan(board, ch, project.si.options.window_mm, [a.part.ref for a in across])
 
 
 def _extract_member(board, project: Project, m: _Member, stackup, settings, cache, workers, progress,
@@ -476,19 +508,12 @@ def _impedances(matrices):
     return pair_impedances(matrices)
 
 
-def _ends(prepared: S.PreparedChannel, corner: str, stimulus, rise_s: float):
-    """The channel's driver and receivers at ``corner`` with ``stimulus`` in place of its own
-    (``build.ChannelEnds``). To connect: ``prepare_channel`` does not keep its ends yet."""
-    raise NotImplementedError("0.7.0 Task 9, part B: a prepared channel's ends at a corner")
-
-
 def _build(project: Project, w: _Work, corner: str):
     """The circuit of both lines at ``corner``, P's stimulus on P and its complement on N."""
     from coppernicus.engine.si.build_group import GroupMember, build_group
-    p, n = w.p.prepared, w.n.prepared
-    rise, stim = min(p.t_r_s, n.t_r_s), _view(p, corner).stimulus
-    members = [GroupMember(m.plan.name, m.prepared.extracted[2], _ends(m.prepared, corner, s, rise))
-               for m, s in ((w.p, stim), (w.n, complementary(stim)))]
+    p, n = w.p.prepared, w.n.prepared          # N was prepared with P's stimulus and its own edge
+    members = [GroupMember(w.p.plan.name, p.extracted[2], S.drive_ends(p, corner, "own")[0]),
+               GroupMember(w.n.plan.name, n.extracted[2], S.drive_ends(n, corner, "inverted")[0])]
     return build_group(members, w.geometry, w.matrices, across_parts=[a.inputs() for a in w.across],
                        copper_temp_c=project.si_copper_temp_c()[0], eps=p.waveform_error_pct_of_swing / 100.0)
 
@@ -653,15 +678,23 @@ def _receivers_at(w: _Work, corner: str, times, volts: Mapping[str, Any], error_
     from coppernicus.engine.si.measure import edge_windows
     p, n = w.p.prepared, w.n.prepared
     edges = _view(p, corner).stimulus.edges                                # prepare_channel wants some
+    symmetric = [s.symmetric for s in w.sections]
+    spans = [_coupled_spans(w.geometry, m.plan, symmetric) for m in w.members]
     out = []
     for a, b in w.receivers:
         arrival = min(p.arrival_s.get(a, 0.0), n.arrival_s.get(b, 0.0))
         windows = edge_windows([t for t, _ in edges], [d for _, d in edges], float(times[-1]),
                                delay_s=arrival)
-        error_s = skew_error_s(times, volts[a], volts[b], windows, error_v)
+        step_s = skew_error_s(times, volts[a], volts[b], windows, error_v)
+        lines = [delay_error_s(m.extraction, next(r for r in m.extraction.routes if r.receiver == pin), at)
+                 for m, pin, at in zip(w.members, (a, b), spans)]
+        why = "; ".join(text for _, text in lines if text)
+        lines_s = None if why else lines[0][0] + lines[1][0]
+        error_s = None if step_s is None or lines_s is None else step_s + lines_s
         m = _measure(times, volts[a], volts[b], windows)
         out.append(PR.PairReceiver(a, b, m.v_diff_high_v, m.v_diff_low_v, m.cm_peak_to_peak_v, m.skew_s,
-                                   m.skew_n_minus_p_s, error_s, bool(m.skew_reliable), m.skew_reason))
+                                   m.skew_n_minus_p_s, error_s, bool(m.skew_reliable), m.skew_reason,
+                                   step_s, lines_s, why))
     return out
 
 

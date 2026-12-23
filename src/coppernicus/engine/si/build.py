@@ -128,6 +128,7 @@ from coppernicus.engine.si.channel import (
     UNPARSEABLE_VALUE,
     ChannelProposal,
     Part,
+    across_note,
     propose_channel,
 )
 from coppernicus.engine.si.circuit import (
@@ -769,7 +770,8 @@ def channel_inputs(board, channel, stackup: SiStackup, *, proposal: Optional[Cha
                    cache: Optional[ExtractionCache] = None, window_mm: Optional[float] = None,
                    workers: int = 1, f_max_hz: Optional[float] = None, t_r_s: Optional[float] = None,
                    waveform_error_pct_of_swing: float = 1.0, cancelled: Cancel = None,
-                   extractions: Optional[Mapping[tuple, ChannelExtraction]] = None) -> ChannelInputs:
+                   extractions: Optional[Mapping[tuple, ChannelExtraction]] = None,
+                   across_parts: Sequence[str] = ()) -> ChannelInputs:
     """The inputs of :func:`build_channel` for the confirmed channel ``channel`` (a
     ``coppernicus.project.SiChannel``) on ``board``: its configuration checked (D7: anything unconfirmed,
     a part without a value, a series C, a shunt to a net that is not a confirmed reference without
@@ -786,7 +788,9 @@ def channel_inputs(board, channel, stackup: SiStackup, *, proposal: Optional[Cha
     path's extraction (:func:`~coppernicus.engine.si.extract.extract_channel`): True raises the engine's
     ``Cancelled``, never an issue. ``extractions`` (optional): paths already extracted with these very inputs,
     by :func:`extraction_key` (the service's own pass, 0.6.x Task 3.2): such a path is taken as it is (the
-    same object, so the same numbers), any other path is extracted here."""
+    same object, so the same numbers), any other path is extracted here. ``across_parts`` (references):
+    ``propose_channel``'s, for the proposal made here: such a part is no part of these inputs, its pin on
+    this line is walked to (``build_group`` puts the part there), an assumption names it."""
     if t_r_s is not None and not (isinstance(t_r_s, (int, float)) and math.isfinite(t_r_s) and t_r_s > 0):
         raise BuildError(f"t_r_s must be a positive time in seconds, not {t_r_s!r}")
     target = waveform_error_pct_of_swing
@@ -820,7 +824,7 @@ def channel_inputs(board, channel, stackup: SiStackup, *, proposal: Optional[Cha
         return result()
     driver = channel.driver.pin
     if proposal is None:
-        proposal = propose_channel(snap, driver=driver, window_mm=window_mm)
+        proposal = propose_channel(snap, driver=driver, window_mm=window_mm, across_parts=across_parts)
     nets = proposal.nets
     if channel.nets and set(channel.nets) != set(proposal.nets):
         flag(NETS, f"the channel lists nets {', '.join(channel.nets)}, the walk from {driver} "
@@ -909,6 +913,8 @@ def channel_inputs(board, channel, stackup: SiStackup, *, proposal: Optional[Cha
         for k, pin in enumerate(p.pins):
             if p.role == "series" or k == 0:
                 terminals[pin] = p.nets[k]
+    for p in proposal.across_parts:
+        terminals[f"{p.ref}.{p.pins[0]}"] = p.nets[0]
     if issues:
         return result(series=series, shunt=shunt, driver=driver)
 
@@ -926,7 +932,8 @@ def channel_inputs(board, channel, stackup: SiStackup, *, proposal: Optional[Cha
                 p.entry_pin == pin for p in walker.paths):
             flag(NOT_REACHED, f"pin {pin} on net {net} is on no path of the channel walk",
                  (pin,))
-    return result(walker.paths, series, shunt, walker.assumptions, driver)
+    return result(walker.paths, series, shunt,
+                  [*walker.assumptions, *(across_note(p) for p in proposal.across_parts)], driver)
 
 
 # --------------------------------------------------------------------------------------- the circuit
