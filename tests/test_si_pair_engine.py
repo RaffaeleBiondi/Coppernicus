@@ -124,7 +124,9 @@ def _pair(folder, snapshot, *, swapped=False, limits=None, planes=("In1.Cu",), s
 def test_zdiff_and_zcm_of_a_board_follow_cohn_and_kirschning_jansen(tmp_path, kind, w, gap, gate, quick):
     """From the board file to the document: a coupled stripline between two planes, a coupled microstrip. At
     the full level within the forms' own accuracy, at both levels within the stated error. The copper is as
-    good as without thickness, as in the forms (at 1 um it already takes 1.2 % off the stripline's Zdiff)."""
+    good as without thickness, because the forms have none. With 1 um of copper the stripline's Zdiff (gap
+    0.1 mm) is 1.23 % under Cohn's at the full level, where its stated error is 0.77 %: the thickness is not
+    proven to be the cause."""
     if kind == "cohn":
         ref = cf.cohn_coupled_stripline(w, gap, 0.4 + THIN_MM, 4.0)
         board, planes = dict(layer=IN2, planes=(IN1, B), er=4.0), ("In1.Cu", "B.Cu")
@@ -363,22 +365,26 @@ def test_the_netlist_of_a_pair_is_safe_and_says_what_it_is(tmp_path):
 
 
 @needs_ngspice
-def test_ngspice_runs_the_exported_pair_to_the_same_waveforms(tmp_path):
-    """Within 1 % of the swing at every native sample and 1 % of the skew, N 5 mm longer. Few lines: ngspice's
-    own steps multiply at every ideal line's echoes (with a part across, 8 lines, it did not end in 5
-    minutes)."""
-    board = _snapshot(extra=5.0)
-    doc, text = _exported(tmp_path / "e", board)
+@pytest.mark.parametrize("across", [False, True])
+def test_ngspice_runs_the_exported_pair_to_the_same_waveforms(tmp_path, across):
+    """Within 1 % of the swing at every native sample and 1 % of the skew, N 5 mm longer. With a part across
+    there are 8 lines: at ngspice's own ``REL`` it did not end in 5 minutes."""
+    board = _snapshot(extra=5.0, across=across)
+    doc, text = _exported(tmp_path / "e", board, across=across)
     held = S.SiHeld()
-    (pair,) = _pair(tmp_path / "s", board, solve=True, held=held)["pairs"]
+    (pair,) = _pair(tmp_path / "s", board, solve=True, held=held, across=across)["pairs"]
     (wave,) = held.waves["CLK"]
     raw = run_ngspice(SpiceNetlist(text, {}, {}, doc["step_s"], doc["stop_s"]))
     assert wave.step_s == pytest.approx(doc["step_s"], rel=DOC)
     for pin, vector in doc["probes"].items():
         theirs = np.interp(wave.times_s, raw.times_s, raw.vectors[vector])
         assert np.max(np.abs(theirs - wave.voltages_v[pin])) <= 0.01 * SWING_V, pin
-    t = raw.times_s
-    at = [float(t[np.argmax(k * (raw.vectors[doc["probes"][pin]] - 0.5 * SWING_V) >= 0.0)])
-          for pin, k in (("U4.1", 1.0), ("U4.2", -1.0))]
+
+    def crossing_s(pin, k):
+        """When the rising (``k`` 1) or falling (-1) edge passes 50 %, between ngspice's two samples."""
+        t, v = raw.times_s, k * (raw.vectors[doc["probes"][pin]] - 0.5 * SWING_V)
+        i = int(np.argmax(v >= 0.0))
+        return float(np.interp(0.0, v[i - 1:i + 1], t[i - 1:i + 1]))
+    at = [crossing_s("U4.1", 1.0), crossing_s("U4.2", -1.0)]
     skew = pair["corners"]["nominal"]["receivers"][0]["skew_n_minus_p_s"]
-    assert at[1] - at[0] == pytest.approx(skew, rel=0.01)
+    assert at[1] - at[0] == pytest.approx(skew, rel=0.01, abs=0.0)

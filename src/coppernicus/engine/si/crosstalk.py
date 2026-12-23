@@ -1179,14 +1179,16 @@ class OutsideSections(NamedTuple):
         return math.fsum(x.inside_v for x in self.nets.values())
 
 
-def coupled_lengths(geometry: CoupledGeometry) -> Dict[str, List[Covered]]:
+def coupled_lengths(geometry: CoupledGeometry, victim: Optional[str] = None) -> Dict[str, List[Covered]]:
     """Per net, the stretches of the first member (the victim) that ``geometry``'s sections couple to it, as
-    :func:`outside_sections` takes them; the victim's paths in the order of the ranking's legs."""
+    :func:`outside_sections` takes them; the victim's paths in the order of the ranking's legs. ``victim``:
+    another member's name, for its own stretches (a pair's second line)."""
     out: Dict[str, List[Covered]] = {}
     for s in geometry.sections:
-        mine, *others = s.spans
-        for x in others:
-            out.setdefault(s.net_of[x.member], []).append((mine.path, mine.start_mm, mine.end_mm))
+        mine = s.spans[0] if victim is None else next((x for x in s.spans if x.member == victim), None)
+        for x in s.spans:
+            if mine is not None and x.member != mine.member:
+                out.setdefault(s.net_of[x.member], []).append((mine.path, mine.start_mm, mine.end_mm))
     return out
 
 

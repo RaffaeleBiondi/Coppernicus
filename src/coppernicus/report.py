@@ -1448,9 +1448,14 @@ def _si_badge(verdict) -> str:
     return f'<span class="vb {cls}">{word}</span>'
 
 
-def _si_verdict_box(what: str, verdict, lines: Sequence[str]) -> str:
+def _si_verdict_box(what: str, verdict, lines: Sequence[str], why: Sequence[str] = ()) -> str:
+    """The badge, then why it is not a pass (``why``, one item each), then ``lines``."""
     cls = SI_VERDICTS.get(str(verdict), ("nj", ""))[0]
     inner = "".join(f"<p>{_si_esc(x)}</p>" for x in lines if x)
+    if why:
+        head = "Why it fails:" if verdict == "fail" else "Why it is not judged:"
+        inner = (f'<p class="whyhead">{head}</p><ul class="why">'
+                 + "".join(f"<li>{_si_esc(x)}</li>" for x in why) + "</ul>" + inner)
     return f'<div class="verdictbox {cls}"><p>{_si_badge(verdict)} {_si_esc(what)}</p>{inner}</div>'
 
 
@@ -1464,11 +1469,58 @@ def _si_swatch(k: int) -> str:
     return f'<span class="sw" style="background:{colour}"></span>'
 
 
-def _si_reasons(verdicts: Sequence[Mapping[str, Any]]) -> List[str]:
-    """Why nothing passed: each distinct reason of the verdicts that are not a pass."""
-    out = [f"{v.get('item')}: {v.get('reason')}" for v in verdicts
-           if v.get("verdict") != "pass" and v.get("reason")]
+def _si_reasons(verdicts: Sequence[Mapping[str, Any]], overall) -> List[str]:
+    """Why a pair is not a pass: each distinct reason, of the fails alone when it fails."""
+    out = []
+    for v in verdicts:
+        reason = v.get("reason")
+        if not reason or v.get("verdict") == "pass" or (overall == "fail" and v.get("verdict") != "fail"):
+            continue
+        band = " (the limit lies inside the error band)" if " straddles " in f" {reason} " else ""
+        out.append(f"{v.get('item')}: {reason}{band}")
     return list(dict.fromkeys(out))
+
+
+def _si_xt_why(g: Mapping[str, Any]) -> List[str]:
+    """Why a group is not a pass, in a few lines: the fails' reasons, or what blocks a pass (the group's
+    doubts, parts not known, a limit inside the error band, and whatever else the verdicts say). The full
+    reasons stay in the verdict table."""
+    verdicts = g.get("verdicts") or []
+    if g.get("verdict") == "pass":
+        return []
+    if g.get("verdict") == "fail":
+        return list(dict.fromkeys(f"{v.get('item')} at {v.get('probe')}: {v.get('reason')}"
+                                  for v in verdicts if v.get("verdict") == "fail" and v.get("reason")))
+    doubts = [str(x) for x in g.get("doubts") or []]
+    noise = g.get("noise") or {}
+    out = list(doubts)
+    out += [f"not known: {label.lower()}, so the total is not known" for key, label, _ in SI_XT_NOISE
+            if key in noise and noise[key] is None]
+    band: Dict[Tuple[Any, Any], Mapping[str, Any]] = {}
+    for v in verdicts:
+        reason = str(v.get("reason") or "")
+        if v.get("verdict") == "pass" or not reason:
+            continue
+        if reason.startswith("straddles"):
+            key = (v.get("item"), v.get("probe"))
+            if (v.get("value_with_errors") or 0) >= (band.get(key, {}).get("value_with_errors") or 0):
+                band[key] = v
+            continue
+        for d in doubts:
+            reason = reason.replace(d, "")
+        out += [x.strip() for x in reason.split("; ") if x.strip()]
+    out += [f"the limit lies inside the error band: {item} at {probe} is {_si_num(v.get('value'))} V "
+            f"simulated and {_si_num(v.get('value_with_errors'))} V with everything added, limit "
+            f"{_si_num(v.get('limit'))} V" for (item, probe), v in band.items()]
+    return list(dict.fromkeys(out))
+
+
+def _si_ecl_line(*texts: Sequence[str]) -> str:
+    """A visible line when an ECL driver is in the result: its edge is a model of ours."""
+    said = [a for t in texts for a in t or [] if "ECL output" in a or a.startswith("ECL driver")]
+    if not said:
+        return ""
+    return f"<p class=warnline>Reduced accuracy. {_si_esc(said[0])}</p>"
 
 
 def _si_named_waves(waves: Sequence[Tuple[str, Any]], pins: Sequence[str]) -> List[Dict[str, Any]]:
@@ -1549,14 +1601,28 @@ def _si_xt_noise(g: Mapping[str, Any]) -> str:
                     for v, t in marked)
     said = "; ".join(f"dashed: {t}" for _, t in marked) or \
         "no threshold or limit is known for this run: see the verdict table"
+    def volts(key):
+        return "not known" if noise.get(key) is None else f"{_si_num(noise.get(key))} V"
+
+    zero = [(key, label) for key, label, _ in SI_XT_NOISE
+            if key != "simulated_v" and key in noise and noise[key] is not None and abs(noise[key]) < 1e-9]
+    folded = {key for key, _ in zero}
     rows = [f'<tr data-noise="{key}"><td><span class="sw {cls}"></span>{_si_esc(label)}</td>'
-            f"<td class=num>{_si_esc(_si_num(noise.get(key)))} V</td></tr>"
-            for key, label, cls in SI_XT_NOISE]
-    rows.append('<tr data-noise="total_v" class="total"><td>Everything added</td>'
-                f"<td class=num>{_si_esc(_si_num(noise.get('total_v')))} V</td></tr>")
-    return (_si_table("How sure: the noise of the worst run", ["Part", "Noise (V)"], rows,
-                      note=f"Worst run: {run.get('label', '–')}, at {worst.get('probe', '–')}. Only the "
-                           "first part is simulated; the others are what it may be missing.")
+            f"<td class=num>{_si_esc(volts(key))}</td></tr>"
+            for key, label, cls in SI_XT_NOISE if key in noise and key not in folded]
+    if zero:
+        rows.append(f'<tr data-noise-zero="{" ".join(k for k, _ in zero)}"><td class=muted>Zero here: '
+                    f"{_si_esc(', '.join(label for _, label in zero))}</td><td class=num>0 V</td></tr>")
+    rows.append('<tr data-noise="total_v" class="total"><td>Total that is judged</td>'
+                f"<td class=num>{_si_esc(volts('total_v'))}</td></tr>")
+    note = (f"Worst run: {run.get('label', '–')}, at {worst.get('probe', '–')}. The waveforms show the "
+            f"simulated part only, {volts('simulated_v')}. The other parts are what the simulation may be "
+            f"missing: added, they give the {volts('total_v')} that is judged.")
+    hidden = [f"{h.get('net')} behind {', '.join(h.get('hidden_by') or [])} ({_si_num(h.get('noise_v'))} V)"
+              for h in g.get("hidden_aggressors") or []]
+    return (_si_table("How sure: the noise of the worst run", ["Part", "Noise (V)"], rows, note=note)
+            + (f'<p class="muted small">Hidden by a line left out: {_si_esc("; ".join(hidden))}.</p>'
+               if hidden else "")
             + f'<div class="noisebar">{bar}{marks}</div><p class="muted small">0 to {_si_num(top)} V; '
               f"{_si_esc(said)}.</p>")
 
@@ -1758,9 +1824,11 @@ def _si_xt_where(g: Mapping[str, Any], walk) -> str:
 
 
 def _si_xt_verdict_rows(g: Mapping[str, Any]) -> List[str]:
+    from coppernicus.crosstalk_results import SIGNALS
     rows = []
     for v in g.get("verdicts") or []:
-        cells = [v.get("probe"), v.get("item"),
+        what = SIGNALS.get(v.get("signal"))
+        cells = [v.get("probe"), f"{v.get('item')}, {what}" if what else v.get("item"),
                  f"{v.get('corner')}, {v.get('victim_state')}, {v.get('aggressor_edge')}",
                  _si_num(v.get("value")), _si_num(v.get("value_with_errors")),
                  f"{v.get('limit_kind') or ''} {_si_num(v.get('limit'))}"]
@@ -1785,8 +1853,13 @@ def _si_xt_run_rows(g: Mapping[str, Any]) -> List[str]:
 
 
 def _si_list(head: str, items: Sequence[Any]) -> str:
+    """A list under its head; a long one is folded, with its count."""
     inner = "".join(f"<li>{_si_esc(x)}</li>" for x in items)
-    return f"<h3>{head}</h3><ul>{inner}</ul>" if inner else ""
+    if not inner:
+        return ""
+    if len(items) > 8 or sum(len(str(x)) for x in items) > 1500:
+        return f"<details><summary>{head} ({len(items)})</summary><ul>{inner}</ul></details>"
+    return f"<h3>{head}</h3><ul>{inner}</ul>"
 
 
 def _si_xt_group(g: Mapping[str, Any], waves: Sequence[Tuple[str, Any]], walk) -> List[str]:
@@ -1799,15 +1872,20 @@ def _si_xt_group(g: Mapping[str, Any], waves: Sequence[Tuple[str, Any]], walk) -
         return out + [_si_verdict_box("not solved", "not_judged",
                                       [f"{err.get('code')}: {err.get('message')}", err.get("hint")]),
                       "</section>"]
-    noise, worst = g.get("noise"), g.get("worst") or {}
-    lines = [g.get("verdict_note")]
-    if noise:
+    noise, worst, runs = g.get("noise"), g.get("worst") or {}, g.get("runs") or []
+    lines = []
+    if noise and worst.get("probe"):
+        total = noise.get("total_v")
         lines.append(f"Worst noise at {worst.get('probe')}: {_si_num(noise.get('simulated_v'))} V simulated; "
-                     f"{_si_num(noise.get('total_v'))} V with every error and left-out neighbour.")
-    if not g.get("runs"):
+                     + ("the total is not known." if total is None else
+                        f"{_si_num(total)} V with every error and left-out neighbour."))
+    if not runs:
         lines.append("No transient was run: the neighbours below are estimates only.")
-    lines += _si_reasons(g.get("verdicts") or [])
-    out.append(_si_verdict_box(str(g.get("name")), g.get("verdict"), lines))
+    lines.append(g.get("verdict_note"))
+    out.append(_si_verdict_box(str(g.get("name")), g.get("verdict"), lines, _si_xt_why(g)))
+    out.append(_si_ecl_line(g.get("assumptions")))
+    if len(waves) == len(runs) and len({label for label, _ in waves}) < len(waves):
+        waves = [(r.get("label"), w) for r, (_, w) in zip(runs, waves)]     # one curve name per run
     rows = _si_xt_verdict_rows(g)
     if rows:
         columns = ["Probe", "Item", "Corner, victim, aggressors", "Value (V)", "With errors (V)", "Limit (V)",
@@ -1823,19 +1901,18 @@ def _si_xt_group(g: Mapping[str, Any], waves: Sequence[Tuple[str, Any]], walk) -
                   _si_list("Assumptions of this group", g.get("assumptions") or []), "</section>"]
 
 
-def _si_coupled_page(doc: Mapping[str, Any], path, head: str, where: str, body: Sequence[str]) -> Path:
+def _si_coupled_page(doc: Mapping[str, Any], path, head: str, where: str, body: Sequence[str],
+                     why: Sequence[str] = ()) -> Path:
     """The frame the crosstalk and the pair page share: verdict, mode, warnings, ``body``, assumptions."""
     counts = [f"{len(doc.get(key) or [])} item(s) {word}"
               for key, word in (("failed", "failed"), ("not_judged", "not judged")) if doc.get(key)]
     page = "\n".join([
         *_si_page_top(head, where, doc),
-        _si_verdict_box("overall", doc.get("verdict"), [doc.get("verdict_note"), ", ".join(counts)]),
+        _si_verdict_box("overall", doc.get("verdict"), [", ".join(counts), doc.get("verdict_note")], why),
         _si_mode_line(doc),
         _si_list("Warnings", doc.get("warnings") or []),
         *body,
-        ("<details open><summary>Assumptions</summary><ul>"
-         + "".join(f"<li>{_si_esc(a)}</li>" for a in doc["assumptions"]) + "</ul></details>")
-        if doc.get("assumptions") else "",
+        _si_list("Assumptions", doc.get("assumptions") or []),
         f"<p class=muted>Generated by Coppernicus {_si_esc(__version__)}. Board files were only read. This "
         "page works offline: everything it shows is inside this file. Verdicts only against manufacturer "
         "data, a JESD8 preset the user chose, or the user's thresholds and limits; not judged is never a "
@@ -1844,6 +1921,17 @@ def _si_coupled_page(doc: Mapping[str, Any], path, head: str, where: str, body: 
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(page, encoding="utf-8")
+    return out
+
+
+def _si_overall_why(doc: Mapping[str, Any], named: Sequence[Tuple[Any, Any, Sequence[str]]]) -> List[str]:
+    """For the page's first lines: each group or pair that keeps it from a pass, with its first reason."""
+    out = []
+    for name, verdict, why in named:
+        if verdict == "pass" or (doc.get("verdict") == "fail" and verdict != "fail"):
+            continue
+        more = f" (and {len(why) - 1} more below)" if len(why) > 1 else ""
+        out.append(f"{name}: {why[0]}{more}" if why else f"{name}: see below")
     return out
 
 
@@ -1865,7 +1953,10 @@ def write_si_crosstalk_report(doc: Mapping[str, Any], path, *, waves: Optional[S
     head = title or f"Coppernicus crosstalk: {project or doc.get('project') or board_name}"
     body = [x for g in doc.get("groups", [])
             for x in _si_xt_group(g, (waves or {}).get(g.get("name"), []), (walks or {}).get(g.get("name")))]
-    return _si_coupled_page(doc, path, head, _si_where(doc, project, board_name), body)
+    why = _si_overall_why(doc, [(g.get("name"), g.get("verdict"),
+                                 [g["error"].get("message")] if "error" in g else _si_xt_why(g))
+                                for g in doc.get("groups", [])])
+    return _si_coupled_page(doc, path, head, _si_where(doc, project, board_name), body, why)
 
 
 def _si_pair_z(pair: Mapping[str, Any], key: str, name: str) -> str:
@@ -1956,7 +2047,9 @@ def _si_skew_errors(pair: Mapping[str, Any]) -> str:
     return _si_table("Skew and its error", columns, rows)
 
 
-def _si_pair_html(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) -> List[str]:
+def _si_pair_html(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]],
+                  said: Sequence[str] = ()) -> List[str]:
+    """``said``: the document's assumptions, for the ones this pair's numbers need beside them."""
     e, n = _si_esc, _si_num
     out = [f"<section><h2>Pair {e(pair.get('name'))}</h2>"]
     if "error" in pair:
@@ -1965,9 +2058,11 @@ def _si_pair_html(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) -> 
                                       [f"{err.get('code')}: {err.get('message')}", err.get("hint")]),
                       "</section>"]
     corners, verdicts = pair.get("corners") or {}, pair.get("verdicts") or []
-    lines = [pair.get("verdict_note"),
-             "" if corners else "No transient was run: impedances and lengths only."]
-    out.append(_si_verdict_box(str(pair.get("name")), pair.get("verdict"), lines + _si_reasons(verdicts)))
+    lines = ["" if corners else "No transient was run: impedances and lengths only.",
+             pair.get("verdict_note")]
+    why = [] if pair.get("verdict") == "pass" else _si_reasons(verdicts, pair.get("verdict"))
+    out.append(_si_verdict_box(str(pair.get("name")), pair.get("verdict"), lines, why))
+    out.append(_si_ecl_line(pair.get("assumptions"), said))
     if pair.get("technical_trial") and corners:
         out.append("<p class=warnline>The waveforms are a technical trial: the drivers are not the real "
                    "differential driver.</p>")
@@ -2018,6 +2113,12 @@ def _si_pair_html(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]]) -> 
                f"{n(pair.get('delay_difference_s'), '.4g', 1e12)} ps. Skew limit: "
                + (f"{n(skew_max, '.4g', 1e12)} ps.</p>" if skew_max is not None
                   else "none set, so skew is not judged.</p>"))
+    if corners:
+        out += [f"<p class=muted>{e(a)}</p>" for a in said if "rise and fall" in a][:1]
+    else:
+        why_not = [v.get("reason") for v in verdicts if v.get("item") == "skew_s" and v.get("reason")][:1]
+        out.append(f"<p class=warnline>Skew not judged: {e(why_not[0])}</p>" if why_not else
+                   "<p class=muted>The delay difference is that of the two lines, each alone.</p>")
     out.append(_si_skew_errors(pair))
     rows = []
     for side in ("p", "n"):
@@ -2057,8 +2158,13 @@ def write_si_pair_report(doc: Mapping[str, Any], path, *, waves: Optional[SiLabe
     (run label, SiCornerWaves) holding the receivers of P and N (none: no plot); the difference and the
     common mode are computed here from them."""
     head = title or f"Coppernicus differential pairs: {project or doc.get('project') or board_name}"
-    body = [x for p in doc.get("pairs", []) for x in _si_pair_html(p, (waves or {}).get(p.get("name"), []))]
-    return _si_coupled_page(doc, path, head, _si_where(doc, project, board_name), body)
+    body = [x for p in doc.get("pairs", [])
+            for x in _si_pair_html(p, (waves or {}).get(p.get("name"), []), doc.get("assumptions") or [])]
+    why = _si_overall_why(doc, [(p.get("name"), p.get("verdict"),
+                                 [p["error"].get("message")] if "error" in p else
+                                 _si_reasons(p.get("verdicts") or [], p.get("verdict")))
+                                for p in doc.get("pairs", [])])
+    return _si_coupled_page(doc, path, head, _si_where(doc, project, board_name), body, why)
 
 
 TOLERANCE_PAGE_CSS = NOISE_PAGE_CSS + "\n" + "td.missing { color: var(--warn); font-style: italic; }"

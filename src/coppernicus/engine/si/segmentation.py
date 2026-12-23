@@ -18,11 +18,11 @@ what would wrap round the window), then one response per edge of the stimulus is
 step and no convergence to judge, and a small fraction of the transient's time.
 
 Approximations, declared: an IBIS driver is a resistance to its rails, taken at its lowest (the steepest slope
-of its tables inside the rails) and at its chord at half the swing, the larger change kept (its switching is
-not followed); clamps are open (they only absorb); a non-uniform piece is two halves, its measured variation
-either side of its mean, higher first and lower first, the larger change kept; a line that also holds
-merged neighbours takes its own cell's pieces, stretched over it. The caller doubles the result for these
-(:data:`MARGIN`).
+of its tables inside the rails) and at its chord at half the swing (an ECL output's: its mean slope over the
+current it conducts), the larger change kept (its switching is not followed); clamps are open (they only
+absorb); a non-uniform piece is two halves, its measured variation either side of its mean, higher
+first and lower first, the larger change kept; a line that also holds merged neighbours takes its own
+cell's pieces, stretched over it. The caller doubles the result for these (:data:`MARGIN`).
 """
 
 from __future__ import annotations
@@ -54,6 +54,8 @@ MARGIN = 2.0
 SAMPLES_PER_RAMP = (200, 800)
 #: The most samples of one response: past it the window is cut (the stimulus' edges still all count).
 MAX_SAMPLES = 2 ** 16
+#: The range below its supply that an ECL output's tables cover (V; IBIS 8.0 section 9: "Vcc to Vcc - 2.2 V").
+ECL_SPAN_V = 2.2
 #: Frequencies solved at once (memory).
 _CHUNK = 4096
 #: e^(σ × the FFT's period): what is left of the response after one period wraps round this much smaller.
@@ -112,12 +114,16 @@ def line_pieces(pieces: Pieces, n: int) -> List[Pieces]:
 
 def _driver_conductances(circuit: Circuit, held: Mapping[str, float]) -> List[Tuple[str, float]]:
     """The (die node, conductance) stand-ins of an IBIS driver's switched tables: the steepest slope inside
-    the rails and the smallest chord at half the swing; empty for a driver without tables."""
+    the rails and the smallest chord at half the swing; empty for a driver without tables. An ECL output's
+    two tables both go from the supply to the die: the steepest slope over the 2.2 V below it
+    (:data:`ECL_SPAN_V`) and the smallest mean slope of a table there from a tenth of its current on."""
     from coppernicus.engine.si.solve import _max_slope_in
     levels = {GROUND: 0.0, **{e.p: float(e.wave.level) for e in circuit.elements
                               if isinstance(e, VoltageSource) and isinstance(e.wave, Dc) and e.n == GROUND}}
     tables = [e for e in circuit.elements if isinstance(e, TableConductance) and e.k is not None]
     rails = [levels[n] for e in tables for n in (e.a, e.b) if n in levels]
+    if len(tables) == 2 and tables[0].b == tables[1].b:      # both from a supply into the die: ECL
+        return _ecl_conductances(tables)
     if not rails or max(rails) <= min(rails):
         return []
     v_lo, v_hi = min(rails), max(rails)
@@ -133,6 +139,24 @@ def _driver_conductances(circuit: Circuit, held: Mapping[str, float]) -> List[Tu
     if die is None or not steep > 0.0:
         return []
     return list(dict.fromkeys([(die, steep), (die, chord)])) if 0.0 < chord < math.inf else [(die, steep)]
+
+
+def _ecl_conductances(tables: Sequence[TableConductance]) -> List[Tuple[str, float]]:
+    """:func:`_driver_conductances` of an ECL output: V = rail - die, the current positive into the die."""
+    from coppernicus.engine.si.solve import _max_slope_in
+    steep, mean = 0.0, math.inf
+    for e in tables:
+        v, i = np.asarray(e.v_points_v), np.asarray(e.i_points_a)
+        steep = max(steep, _max_slope_in(v, i, 0.0, ECL_SPAN_V))
+        x = np.linspace(0.0, ECL_SPAN_V, 221)
+        y = np.interp(x, v, i)
+        on = np.flatnonzero(y >= 0.1 * y[-1])
+        if y[-1] > 0.0 and on[0] < len(x) - 1:
+            mean = min(mean, float((y[-1] - y[on[0]]) / (x[-1] - x[on[0]])))
+    if not steep > 0.0:
+        return []
+    die = tables[0].b
+    return [(die, steep), (die, mean)] if 0.0 < mean < math.inf else [(die, steep)]
 
 
 def _linear(circuit: Circuit, driver: Optional[Tuple[str, float]]) -> _Linear:

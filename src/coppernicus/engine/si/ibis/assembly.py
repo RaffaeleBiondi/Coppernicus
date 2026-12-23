@@ -76,6 +76,7 @@ from coppernicus import si_verdicts
 from .driver import (
     CORNERS,
     DRIVER_TYPES,
+    ECL_REASON,
     EDGES,
     RECEIVER_TYPES,
     Buffer,
@@ -580,7 +581,8 @@ def driver_flags(model: Model, buffer: Buffer, corner: str) -> DriverFlags:
 
 def _driver_flags(model: Model, buffer: Buffer, corner: str, out: dict, warns: list) -> None:
     """Reduced accuracy as a driver (one waveform or [Ramp] only for an edge at the corner, as the
-    extraction closes it with Kd = 1 - Ku) and the file's own [Ramp] against its waveforms."""
+    extraction closes it with Kd = 1 - Ku; an ECL model: always, ``driver.ECL_REASON``) and the file's own
+    [Ramp] against its waveforms."""
     reasons, checks = [], []
     for edge in EDGES:
         tag = f"model {model.name!r} {edge} edge at the {corner} corner"
@@ -595,7 +597,9 @@ def _driver_flags(model: Model, buffer: Buffer, corner: str, out: dict, warns: l
             reasons.append(f"{tag}: [Ramp] only (no waveform with data at this corner): as a driver, Ku and "
                            "Kd from the [Ramp] slope with Kd = 1 - Ku assumed")
             continue
-        if usable == 1:
+        if buffer.ecl:
+            reasons.append(f"{tag}: as a driver, {ECL_REASON}")
+        elif usable == 1:
             reasons.append(f"{tag}: one waveform only: as a driver, Ku and Kd from one KCL equation with "
                            "Kd = 1 - Ku assumed (IBIS 8.0 section 6.1: two waveforms per edge are needed for "
                            "accurate modeling in most cases)")

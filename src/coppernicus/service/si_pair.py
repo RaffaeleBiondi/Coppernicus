@@ -395,10 +395,14 @@ class _Work:
     def members(self) -> Tuple[_Member, _Member]:
         return self.p, self.n
 
-    @property
-    def drives(self) -> List[G.Member]:
+    def launch_s(self, corner: str) -> Tuple[float, float]:
+        """How much later than the stimulus P and N launch at ``corner`` (their IBIS file's [Diff Pin])."""
+        return S.pair_launch_delays(self.p.prepared, self.n.prepared, corner)[:2]
+
+    def drives(self, corner: str) -> List[G.Member]:
         """The circuit's members: N was prepared with P's stimulus and its own edge, and gets it inverted."""
-        return [G.Member(self.p.prepared, "own"), G.Member(self.n.prepared, "inverted")]
+        return [G.Member(m.prepared, drive, late) for m, drive, late in
+                zip(self.members, ("own", "inverted"), self.launch_s(corner))]
 
     @property
     def probes(self) -> List[Tuple[str, str]]:
@@ -406,7 +410,7 @@ class _Work:
         return [(self.p.plan.driver, self.n.plan.driver), *self.receivers]
 
 
-def _plan_pair(board, project: Project, pair: SiPair, extract_only: bool) -> _Work:
+def plan_pair(board, project: Project, pair: SiPair, extract_only: bool) -> _Work:
     """Every check of one pair before anything is solved; raises PairBlocked with all its problems."""
     p, n = project.si.channel(pair.p), project.si.channel(pair.n)
     problems: List[Tuple[str, str]] = []
@@ -470,6 +474,12 @@ def _blocked(name: str, problems: Sequence[Tuple[str, str]], hint: str = "") -> 
     general = [] if hint and len(problems) == 1 else [HINTS.get(c, S.HINTS[c]) for c in codes]
     return {"name": name, "code": codes[0], "message": f"not solved: {'; '.join(t for _, t in problems)}",
             "hint": " Also: ".join([hint] * bool(hint) + general)}
+
+
+def pair_error(e: PairBlocked) -> Tuple[str, str, str]:
+    """The (code, text, hint) of a pair that cannot be used."""
+    b = _blocked("", e.problems, e.hint)
+    return b["code"], str(e), b["hint"]
 
 
 def _none_left(name: str, blocked: Sequence[Dict[str, Any]]) -> ServiceError:
@@ -645,12 +655,12 @@ def _couple(ctx: G.Context, w: _Work, said) -> None:
 
 # ---------------------------------------------------------------------- the transient
 
-def _check_drives(w: _Work) -> None:
-    """The two assembled drivers' levels at every corner (an IBIS driver's are known only now)."""
-    p, n = w.p.prepared, w.n.prepared
+def check_levels(p: S.PreparedChannel, n: S.PreparedChannel) -> None:
+    """The two assembled drivers' levels at every corner (an IBIS driver's are known only now); raises
+    :class:`~coppernicus.service.si.ChannelBlocked` when they differ."""
     for c in p.corners:
         a, b = G.view(p, c), G.view(n, c)
-        why = _level_problem(w.p.plan.name, w.n.plan.name, (a.v_low_v, a.v_high_v),
+        why = _level_problem(p.plan.name, n.plan.name, (a.v_low_v, a.v_high_v),
                              (b.v_low_v, b.v_high_v), c)
         if why:
             raise S.ChannelBlocked(E.SI_CHANNEL_INVALID, why)
@@ -658,15 +668,17 @@ def _check_drives(w: _Work) -> None:
 
 def _build_corners(ctx: G.Context, w: _Work, said) -> None:
     """Every corner's circuit, the window and the transient's estimate, into ``w``."""
-    p, members = w.p.prepared, w.drives
+    p, n = w.p.prepared, w.n.prepared
     for c in p.order or p.corners:
-        built = G.build(ctx, w.coupled, members, c, across_parts=[a.inputs() for a in w.across])
+        built = G.build(ctx, w.coupled, w.drives(c), c, across_parts=[a.inputs() for a in w.across])
+        S.ecl_pair_levels(built, p, n, c)
         w.built[c] = built
+        w.warnings += S.pair_launch_delays(p, n, c)[2]
         w.warnings += [x for x in built.warnings if not x.startswith("coupled geometry: ")]     # the doubts
     w.warnings = list(dict.fromkeys(w.warnings))
     first = next(iter(w.built))
-    w.window_stop_s = G.window_s(members)
-    t = G.transient_estimate(w.built[first], G.start_step_s(ctx, w.built[first], members, first),
+    w.window_stop_s = max(G.window_s(w.drives(c)) for c in w.built)
+    t = G.transient_estimate(w.built[first], G.start_step_s(ctx, w.built[first], w.drives(first), first),
                              w.window_stop_s, len(w.built))
     w.estimate = {**w.estimate, "transient": t, "text": f"{w.estimate['text']}; {t['text']}"}
     if said is not None:
@@ -723,11 +735,12 @@ def _receivers_at(w: _Work, corner: str, times, volts: Mapping[str, Any], error_
 
 def _run_corners(ctx: G.Context, w: _Work, confirm_large: bool) -> None:
     """The accepted transient of every corner (later ones reuse the first's step), measured, into ``w``."""
-    members, first = w.drives, None
+    first = None
     done: Dict[str, Tuple[PR.PairCorner, SiCornerWaves]] = {}
     for corner, built in w.built.items():
         what = f"{w.pair.name}: transient, corner {corner}"
         ctx.say(what)
+        members = w.drives(corner)
         acc = G.run(ctx, what, built, members, corner, stop_s=w.window_stop_s, first=first,
                     steps=w.estimate["transient"]["steps"], confirm_large=confirm_large)
         first = first or acc
@@ -739,7 +752,8 @@ def _run_corners(ctx: G.Context, w: _Work, confirm_large: bool) -> None:
         done[corner] = (
             PR.PairCorner(corner, acc.step_s, acc.error_v,
                           _receivers_at(w, corner, times, volts, acc.error_v + joined_v, acc.step_s),
-                          bool(acc.within_target), list(acc.warnings) + list(acc.result.warnings), joined_v),
+                          bool(acc.within_target), list(acc.warnings) + list(acc.result.warnings), joined_v,
+                          w.launch_s(corner)),
             SiCornerWaves(corner, acc.step_s, times, volts))
     declared = [c for c in w.p.prepared.corners if c in done]
     w.corners, w.waves = [done[c][0] for c in declared], [done[c][1] for c in declared]
@@ -747,7 +761,7 @@ def _run_corners(ctx: G.Context, w: _Work, confirm_large: bool) -> None:
 
 # ---------------------------------------------------------------------- the run
 
-def _with_ps_stimulus(project: Project, pair: SiPair) -> Project:
+def with_ps_stimulus(project: Project, pair: SiPair) -> Project:
     """The project with N's stimulus replaced by P's, for preparing N alone (its window, its edges' times);
     the pair's circuit then drives N with the complement."""
     p = project.si.channel(pair.p)
@@ -803,8 +817,8 @@ def _not_solved(name: str, e: BaseException) -> Dict[str, Any]:
 
 def _prepare_pair(ctx: G.Context, pr: SiPair, extract_only: bool, said, held) -> _Work:
     """One pair checked, its lines extracted and coupled and, unless ``extract_only``, its circuits built."""
-    w = _plan_pair(ctx.board, ctx.project, pr, extract_only)
-    project = ctx.project if extract_only else _with_ps_stimulus(ctx.project, pr)
+    w = plan_pair(ctx.board, ctx.project, pr, extract_only)
+    project = ctx.project if extract_only else with_ps_stimulus(ctx.project, pr)
     step = _extract_member if extract_only else _prepare_member
     for m in w.members:
         S.check_cancel(ctx.cancelled, f"SI pair {pr.name}")
@@ -815,7 +829,7 @@ def _prepare_pair(ctx: G.Context, pr: SiPair, extract_only: bool, said, held) ->
             b.text = f"channel {m.plan.name}: {b.text}"
             raise
     if not extract_only:
-        _check_drives(w)
+        check_levels(w.p.prepared, w.n.prepared)
     _couple(ctx, w, said)
     if not extract_only:
         _build_corners(ctx, w, said)
@@ -938,7 +952,7 @@ def export_pair_spice(project, pair: str, path=None, *, corner: Optional[str] = 
         except (Cancelled, EngineError, ValueError, RuntimeError, PairBlocked, S.ChannelBlocked) as e:
             raise _none_left(path_p.name, [_not_solved(pr.name, e)]) from None
     built, run = w.built[corner], next(c for c in w.corners if c.corner == corner)
-    swing = G.swing_v(w.drives, corner)
+    swing = G.swing_v(w.drives(corner), corner)
     said = [f"pair {pr.name}, corner {corner}, of {path_p.name}: P is {w.p.plan.name}, N is "
             f"{w.n.plan.name} with the stimulus inverted; written at the accepted step "
             f"{run.step_s:.6g} s (the native run's timestep error {run.step_error_v:.3g} V, "

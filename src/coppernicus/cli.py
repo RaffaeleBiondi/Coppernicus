@@ -1388,6 +1388,9 @@ def _ibis_inspect_lines(doc) -> List[str]:
             sources[key] = sources.get(key, 0) + 1
         lines.append(f"  component {c['name']}: {len(c['pins'])} pins; package (typ) from "
                      + ", ".join(f"{k} x{n}" for k, n in sources.items()))
+        for d in c.get("diff_pins", ()):
+            lines.append(f"    differential pair: {d['pin']}, inverting {d['inv_pin']}; {d['pin']} launched "
+                         f"{d['tdelay_typ_s']:g} s after {d['inv_pin']} (typ)")
     lines += [f"  limit: {d['code']} line {d['line']}: {d['message']}" for d in doc["limits_hit"]]
     lines += [f"  warning: {w}" for w in doc["warnings"]]
     return lines

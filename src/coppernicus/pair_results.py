@@ -60,12 +60,17 @@ NO_LIMIT_NOTE = ("No limits set (si: pairs: limits): nothing is judged; the impe
 SUPER_QUICK_NOTE = "Super quick level: nothing is judged; every value is indicative only."
 UNSYMMETRIC_REASON = ("P and N are not equal here: the impedances are an approximation whose own error is "
                       "not known")
+NO_SKEW_REASON = ("extracted only, no waveform: there is no skew to judge against skew_max_s. The delay "
+                  "difference given is that of the two lines, each alone: the coupling and the buffers' own "
+                  "rise and fall, which the skew holds, are not in it. A run with the waveforms judges it")
 TRIAL_NOTE = ("technical trial: the buffers are not known to be the pair's real driver, so the waveforms "
               "show the line, not the product")
 
 ASSUMPTIONS = (
     "P and N are driven by two single-ended buffers: P gets its channel's stimulus, N the same stimulus "
-    "inverted, starting at the same time, each on its own channel's buffer. A true differential buffer (its "
+    "inverted, each on its own channel's buffer. They start at the same time, unless their IBIS file's "
+    "[Diff Pin] gives a delay between the two pins (launch_delay_p_s, launch_delay_n_s: it is in the skew). "
+    "A true differential buffer (its "
     "common-mode control, its skew between outputs) is not modelled.",
     "The waveforms are a technical trial (technical_trial): a project has no way yet to say that a model is "
     "the pair's real driver. With another buffer the impedances and the lines' delays hold, the voltages, "
@@ -80,8 +85,9 @@ ASSUMPTIONS = (
     "never judged.",
     "The delay of P and of N, and their difference (N less P), are each line's own, extracted alone, without "
     "via barrels, pads and loads. The skew is measured on the waveforms: the time between the two lines' own "
-    "50 % crossings at the receiver, the worst edge. It holds the drivers' own too: a buffer that falls "
-    "sooner than it rises gives one to equal lines.",
+    "50 % crossings at the receiver, the worst edge. It is not the delay difference: the coupling changes "
+    "when each line crosses. It holds the drivers' own too: a buffer that falls sooner than it rises gives "
+    "one to equal lines, so a skew_max_s limit judges the buffers' rise and fall as well as the lines.",
     "The skew's error adds, all in absolute value: the voltage error (the accepted time step's and the one "
     "of joining short coupled sections) divided by each line's slope at its 50 % crossing; and, for every "
     "stretch where P or N runs alone, its delay times the extraction's stated error. Where equal members run "
@@ -161,7 +167,8 @@ class PairReceiver:
 class PairCorner:
     """One corner's accepted run and its receivers. ``step_error_within_target`` None: no target known.
     ``merge_error_v``: what joining and lumping short coupled sections can move a voltage by; the skew's
-    ``skew_step_error_s`` holds both errors."""
+    ``skew_step_error_s`` holds both errors. ``launch_s``: how much later than the stimulus P's and N's
+    drivers start (their IBIS file's [Diff Pin])."""
     corner: str
     step_s: float
     step_error_v: float
@@ -169,6 +176,7 @@ class PairCorner:
     step_error_within_target: Optional[bool] = None
     warnings: List[str] = field(default_factory=list)
     merge_error_v: float = 0.0
+    launch_s: Tuple[float, float] = (0.0, 0.0)
 
 
 @dataclass
@@ -300,7 +308,7 @@ def _skew_entries(r: PairResult) -> List[Dict[str, Any]]:
                         "probe_p": x.probe_p, "probe_n": x.probe_n})
     if not out:
         out.append({**head, "value": None, "value_error": None, **lim, "verdict": NOT_JUDGED,
-                    "reason": "no waveform: the skew was not measured", "section": None, "corner": "",
+                    "reason": NO_SKEW_REASON, "section": None, "corner": "",
                     "probe_p": "", "probe_n": ""})
     return out
 
@@ -376,6 +384,7 @@ def pair_doc(r: PairResult, files: Optional[Mapping[str, str]] = None) -> Dict[s
     corners = {c.corner: {"step_s": c.step_s, "step_error_v": _f(c.step_error_v),
                           "step_error_within_target": c.step_error_within_target,
                           "merge_error_v": _f(c.merge_error_v),
+                          "launch_delay_p_s": c.launch_s[0], "launch_delay_n_s": c.launch_s[1],
                           "receivers": [_receiver_doc(x) for x in c.receivers], "warnings": list(c.warnings)}
                for c in r.corners}
     return {
@@ -466,7 +475,8 @@ def _pair_lines(p: Mapping[str, Any]) -> List[str]:
     out = [f"Pair {p['name']}: {p['verdict'].upper()}; P {a['channel']} ({a['driver']} to "
            f"{', '.join(a['receivers'])}), N {b['channel']} ({b['driver']} to {', '.join(b['receivers'])})",
            f"  length P {_num(a['length_mm'])} mm, N {_num(b['length_mm'])} mm (N less P "
-           f"{_num(p['length_difference_mm'])} mm, {_num(p['delay_difference_s'], '.4g', 1e12)} ps); coupled "
+           f"{_num(p['length_difference_mm'])} mm; delay difference "
+           f"{_num(p['delay_difference_s'], '.4g', 1e12)} ps, each line alone); coupled "
            f"{_num(p['coupled_length_mm'])} mm, uncoupled P {_num(p['uncoupled_length_p_mm'])} mm, N "
            f"{_num(p['uncoupled_length_n_mm'])} mm"]
     if p.get("across_parts"):
@@ -480,7 +490,9 @@ def _pair_lines(p: Mapping[str, Any]) -> List[str]:
                    + (", short stretch, not judged" if s["verdict"] == SHORT else ""))
     for name, c in p["corners"].items():
         out.append(f"  corner {name}: step {_num(c['step_s'], '.4g', 1e12)} ps, step error "
-                   f"{_num(c['step_error_v'], '.3g', 1e3)} mV")
+                   f"{_num(c['step_error_v'], '.3g', 1e3)} mV"
+                   + "".join(f"; {x.upper()} launches {_num(late, '.4g', 1e12)} ps later ([Diff Pin])"
+                             for x in "pn" if (late := c.get(f"launch_delay_{x}_s"))))
         for x in c["receivers"]:
             error = x.get("skew_error_s")
             skew = (_num(x["skew_s"], ".4g", 1e12)
@@ -621,6 +633,7 @@ def draw_pair_waves(fig, waves: Sequence[SiCornerWaves], probes: Probes, *, titl
         fig.axes[-1].set_xlabel("time (ns)")
 
 
+@writes_figure
 def _save(draw, size: Tuple[float, float], path, dpi: int) -> Path:
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure

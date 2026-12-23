@@ -222,7 +222,7 @@ def test_couplings_of_a_pair_are_the_oracle_s_and_a_homogeneous_row_has_no_kf():
     k = K.line_couplings(C_PAIR, MU0_EPS0 * np.linalg.inv(L_PAIR))
     want = _stretch(0, 1, L_PAIR, C_PAIR)
     assert (k.kb[1], k.kf_s_per_m[1], k.speed_m_per_s[0]) == pytest.approx(
-        (want.kb, want.kf_s_per_m, want.speed_m_per_s), rel=1e-6)
+        (want.kb, want.kf_s_per_m, want.speed_m_per_s), rel=1e-6, abs=0.0)
     k = K.line_couplings(4.2 * THREE_C0, THREE_C0)
     assert np.max(np.abs(k.kf_s_per_m * k.speed_m_per_s)) < 1e-12
     assert np.max(np.abs(k.through_s_per_m * k.speed_m_per_s)) < 1e-6
@@ -238,7 +238,7 @@ def test_unequal_lines_follow_the_exact_solution():
     assert abs(k.speed_m_per_s[1] / k.speed_m_per_s[0] - 1) > 0.05
     length = 0.02
     _, far, s = _exact_ends(ell, c, length, 2e6)
-    assert (far / (s * length)).real == pytest.approx(k.kf_s_per_m[1], rel=1e-3)
+    assert (far / (s * length)).real == pytest.approx(k.kf_s_per_m[1], rel=1e-3, abs=0.0)
     line = _on_line_0(c, c0, 1, 1e3 * length)
     trip = length * (1 / k.speed_m_per_s[0] + 1 / k.speed_m_per_s[1])
     near, _, s = _exact_ends(ell, c, length, 3e9)

@@ -1078,6 +1078,14 @@ OWN_TEXT = (E.SOLVE_FAILED, E.SOLVE_TOO_LARGE)       # entries whose message nam
 OWN_HINT = (E.SOLVE_TOO_LARGE, E.SI_IBIS_INVALID, E.SI_IBIS_NOT_IN_LIBRARY)   # entries with their own hint
 
 
+#: The hint of a channel that does not bias its ECL driver (:func:`_ecl_levels`).
+ECL_BIAS_HINT = (
+    "confirm the part that biases the line under the channel's shunt_parts: a resistor to a confirmed "
+    "reference net goes to 0 V, one to another net needs its rail_v (the supply of a Thevenin pair, or the "
+    "termination voltage). rail_v is the same at every corner: if it follows the driver's supply, run the "
+    "typ corner only (driver: corners: [typ])")
+
+
 def _none_left(path: Path, entries: Sequence[Dict[str, Any]], verb: str = "extracted") -> ServiceError:
     """The one error when no channel asked for is left (each blocked or failed): every entry's
     message, the code the first of :data:`PRIORITY` among them, the hint covering each code
@@ -1086,6 +1094,10 @@ def _none_left(path: Path, entries: Sequence[Dict[str, Any]], verb: str = "extra
     text = " ".join(f"{b['message'] if b['code'] in OWN_TEXT else b['name'] + ': ' + b['message']}."
                     for b in entries)
     own = {b["code"]: b["hint"] for b in entries if b["code"] in OWN_HINT}   # it says which limit or file
+    blocked = [b["hint"] for b in entries if b["code"] == E.SI_CHANNEL_BLOCKED]
+    if ECL_BIAS_HINT in blocked:           # an ECL driver without its bias: the board is not what to fix
+        own[E.SI_CHANNEL_BLOCKED] = " Also: ".join(dict.fromkeys(
+            h if h == ECL_BIAS_HINT else HINTS[E.SI_CHANNEL_BLOCKED] for h in blocked))
     return ServiceError(next(c for c in PRIORITY if c in codes),
                         f"{path.name}: SI channel(s) not {verb}. {text}",
                         " Also: ".join(own.get(c, HINTS[c]) for c in PRIORITY if c in codes))
@@ -2297,6 +2309,7 @@ class PreparedChannel:
     # driver's own edge as build_stimulus takes it ({"edge_10_90_s": ...} or {"ramp_0_100_s": ...})
     ends_for: Optional[Callable[[Any], Any]] = field(default=None, repr=False, compare=False)
     edge: Dict[str, float] = field(default_factory=dict)
+    ecl: Any = None                         # 0.7.0: this corner's DriverModel when it is of ECL type
 
 
 def _segmentation_pct(settings: ExtractorSettings, inputs) -> Optional[float]:
@@ -2743,6 +2756,16 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
 DRIVES = ("own", "inverted", "low", "high", "rise", "fall")
 
 
+def at_corner(r: PreparedChannel, corner: str) -> PreparedChannel:
+    """The channel as prepared at ``corner``; one of simple ends has a single one, whatever is asked. A corner
+    it was not prepared at is an error: its numbers would be another corner's."""
+    if not r.views:
+        return r
+    if corner not in r.views:
+        raise ValueError(f"channel {r.plan.name} was not prepared at the {corner} corner")
+    return r.views[corner]
+
+
 def drive_ends(r: PreparedChannel, corner: str, drive: str = "own", *, delay_s: float = 0.0
                ) -> Tuple[Any, Any]:
     """The driver and receivers of a prepared channel at ``corner`` (a channel of simple ends: its one
@@ -2750,13 +2773,14 @@ def drive_ends(r: PreparedChannel, corner: str, drive: str = "own", *, delay_s: 
     (``engine.si.build.ChannelEnds``, the ``Stimulus``). ``drive``: "own", the channel's stimulus;
     "inverted", its complement (a pair's N line, prepared with P's stimulus); "low" or "high", held by the
     driver's own model for the whole run (a victim); "rise" or "fall", one edge of the driver's own speed
-    starting at ``delay_s`` (an aggressor)."""
+    starting at ``delay_s`` (an aggressor). "own" and "inverted" start ``delay_s`` later too (the launch
+    delay between a pair's two pins, :func:`pair_launch_delays`)."""
     from coppernicus.engine.si import stimulus as ST
     if drive not in DRIVES:
         raise ValueError(f"drive must be one of {', '.join(DRIVES)}, not {drive!r}")
-    v = r.views.get(corner, r)
+    v = at_corner(r, corner)
     if drive in ("own", "inverted"):
-        stim = v.stimulus if drive == "own" else ST.complement(v.stimulus)
+        stim = ST.delayed(v.stimulus if drive == "own" else ST.complement(v.stimulus), delay_s)
     elif drive in ("low", "high"):
         stim = ST.hold(drive, v.window_stop_s)
     else:                                                  # the ramp ends inside the stimulus' own stop
@@ -2765,6 +2789,25 @@ def drive_ends(r: PreparedChannel, corner: str, drive: str = "own", *, delay_s: 
                                   "stop_s": float(delay_s) + v.window_stop_s + room}, **v.edge)
         stim = stim if drive == "rise" else ST.complement(stim)
     return v.ends_for(stim), stim
+
+
+def pair_launch_delays(p: PreparedChannel, n: PreparedChannel, corner: str) -> Tuple[float, float, List[str]]:
+    """How much later than the stimulus the drivers of a pair's P and N launch at ``corner`` (s, one of them
+    0), from the [Diff Pin] of their IBIS file, and what to tell the user. The file's delay is that of the
+    non-inverting pin after the inverting one (IBIS 8.0 section 5); it is used whichever of the two P
+    is on."""
+    a, b = (r.ibis["driver"].get("diff_pin") if r.ibis else None for r in (p, n))
+    if a is None and b is None:
+        return 0.0, 0.0, []
+    pins = [r.channel.driver.pin for r in (p, n)]
+    if (a is None or b is None or a["other_pin"] != b["pin"] or b["other_pin"] != a["pin"]
+            or _split_pin(pins[0])[0] != _split_pin(pins[1])[0]):
+        return 0.0, 0.0, [f"{pins[0]} and {pins[1]} are not the two pins of one [Diff Pin] row of their IBIS "
+                          "file: no launch delay between them is taken from it"]
+    notes = [] if a["non_inverting"] else [
+        f"[Diff Pin]: {pins[0]} (P) is the inverting pin of its pair and {pins[1]} (N) the non-inverting one"]
+    late = a["tdelay_s"][corner] * (1.0 if a["non_inverting"] else -1.0)
+    return max(late, 0.0), max(-late, 0.0), notes
 
 
 def _measure_corner(r: PreparedChannel, acc, corner: str) -> Tuple[Dict[str, Any], List[Any]]:
@@ -3239,6 +3282,14 @@ IBIS_ASSUMPTIONS = (
 )
 
 
+#: Added for a channel whose driver is an ECL model.
+ECL_ASSUMPTION = (
+    "ECL driver: its [Pullup] and [Pulldown] both refer to its supply (IBIS 8.0 section 6.1), so its swing "
+    "and its low and high levels are the two DC levels of its pin on this channel, held low and held high, "
+    "with the channel's own termination; a channel that gives it no DC path to a lower voltage is not "
+    "solved.")
+
+
 class _IbisProblem(ChannelBlocked):
     """A channel the IBIS production path cannot solve: its code (si_ibis_invalid blocks it,
     si_ibis_not_in_library leaves it not judged), the text and the hint of the problem itself. ``cause``: the
@@ -3465,6 +3516,49 @@ def _ibis_end_warnings(built: Dict[str, Any], ends: Dict[str, Dict[str, _IbisEnd
     return [f"{', '.join(dict.fromkeys(who))}: {w}" for w, who in labels.items()], said
 
 
+def _ecl_levels(built, end: _IbisEnd) -> Tuple[float, float]:
+    """An ECL driver's two levels at its pin on the built channel (``engine.si.ibis.ecl``); a channel that
+    does not bias it is blocked: its waveform would come from the tables' leakage."""
+    from coppernicus.engine.si.ibis.ecl import EclBiasError, ecl_bias
+    try:
+        b = ecl_bias(built.circuit, f"drv.{end.pin}", built.probes[end.pin], end.driver)
+    except EclBiasError as e:
+        raise _IbisProblem(E.SI_CHANNEL_BLOCKED, f"driver {end.pin} at the {end.corner} corner: {e}",
+                           ECL_BIAS_HINT) from None
+    return b.v_low_v, b.v_high_v
+
+
+def ecl_pair_levels(built, p: PreparedChannel, n: PreparedChannel, corner: str) -> None:
+    """Two ECL drivers in the circuit of their pair (``engine.si.build_group.BuiltGroup``): checked there,
+    with what is between the lines, and their levels at ``corner`` set to those they have in it (each
+    channel's own were found with the other line absent). Nothing for other drivers. Raises
+    :class:`ChannelBlocked` when one is cut off."""
+    from coppernicus.engine.si.ibis.ecl import EclBiasError, ecl_pair_bias
+    views = [at_corner(r, corner) for r in (p, n)]
+    if any(v.ecl is None for v in views):
+        return
+    lines = [(f"drv.{v.channel.driver.pin}", built.probes[v.plan.name][v.channel.driver.pin], v.ecl)
+             for v in views]
+    try:
+        levels = ecl_pair_bias(built.circuit, lines)
+    except EclBiasError as e:
+        raise ChannelBlocked(E.SI_CHANNEL_BLOCKED, f"at the {corner} corner: {e}") from None
+    for v, (low, high) in zip(views, levels):
+        v.v_low_v, v.v_high_v = low, high
+
+
+def _ecl_rail_warnings(shunt_parts, pin: str, buffers: Mapping[str, Any]) -> List[str]:
+    """An ECL driver's levels follow its supply, which is another at each corner; a termination's
+    ``rail_v`` is one number: said, with both."""
+    rails = {p.other_net: p.rail_v for p in shunt_parts if p.rail_v and p.element == "R"}
+    supply = {c: b.pullup_ref_v for c, b in buffers.items() if b.ecl}
+    if not rails or len(set(supply.values())) < 2:
+        return []
+    return [f"driver {pin} (ECL): its supply is " + ", ".join(f"{v:g} V ({c})" for c, v in supply.items())
+            + ", while " + ", ".join(f"{n} stays at {v:g} V" for n, v in rails.items())
+            + " at every corner (rail_v): right only if that voltage does not follow the driver's supply"]
+
+
 def _ibis_end_doc(end: _IbisEnd) -> Dict[str, Any]:
     """One end's model at its corner, for the document: C_comp and the package with the columns used,
     the levels, the pad's mapping; a receiver's thresholds and overshoot limits with their sources."""
@@ -3475,8 +3569,9 @@ def _ibis_end_doc(end: _IbisEnd) -> Dict[str, Any]:
            "package": None if pkg is None else {"r_ohm": pkg.r_ohm, "l_h": pkg.l_h, "c_f": pkg.c_f,
                                                 "source": pkg.source, "columns": dict(pkg.columns)},
            "package_model": ap.package_model or None, "pin_layout": ap.pin_layout,
-           "pin_mapping": ap.pin_mapping,
-           "v_low_v": float(buf.pulldown_ref_v), "v_high_v": float(buf.pullup_ref_v)}
+           "pin_mapping": ap.pin_mapping}
+    if not buf.ecl:                        # an ECL driver's levels are the channel's (_ecl_levels)
+        doc.update(v_low_v=float(buf.pulldown_ref_v), v_high_v=float(buf.pullup_ref_v))
     if end.role == "driver":
         doc["reduced_accuracy_reasons"] = list(end.driver.reduced_accuracy_reasons)
     return doc
@@ -3662,8 +3757,11 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
             if ap is not None and ap.overshoot is not None:
                 overshoot[c][x.pin] = ap.overshoot
         buf = ends[c][d.pin].buffer if d.model else None
-        levels[c] = ((float(buf.pulldown_ref_v), float(buf.pullup_ref_v)) if buf is not None
-                     else (d.simple.v_low_v, d.simple.v_high_v))
+        if buf is not None and buf.ecl:
+            levels[c] = _ecl_levels(built[c], ends[c][d.pin])
+        else:
+            levels[c] = ((float(buf.pulldown_ref_v), float(buf.pullup_ref_v)) if buf is not None
+                         else (d.simple.v_low_v, d.simple.v_high_v))
         starts[c] = so.start_step(built[c].circuit, t_r_c[c], opts.timestep_factor)
     circuit = built[first].circuit
     total = math.fsum(t for _, t in so.line_delays(circuit))
@@ -3706,7 +3804,11 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
     if said is not None:
         said(plan.name, dict(estimate, stage="transient", text=f"{plan.name}: {t_text}"))
     end_warn, replaced = _ibis_end_warnings(built, ends)
-    common = [*IBIS_ASSUMPTIONS, t_r_note, f"copper at {temp_c:g} degC ({temp_from})", *loss_notes]
+    if d.model:
+        warnings += _ecl_rail_warnings(inputs.shunt_parts, d.pin, {c: ends[c][d.pin].buffer for c in corners})
+    ecl = d.model and ends[first][d.pin].buffer.ecl
+    common = [*IBIS_ASSUMPTIONS, *([ECL_ASSUMPTION] if ecl else []), t_r_note,
+              f"copper at {temp_c:g} degC ({temp_from})", *loss_notes]
 
     def own_notes(c: str) -> List[str]:
         """The corner's own stimulus, element (C_comp, package) and assembly notes."""
@@ -3746,10 +3848,22 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
                                    overshoot=overshoot[c],
                                    segmentation_pct_of_swing=_segmentation_pct(settings, inputs),
                                    line_pieces=_line_pieces(settings, inputs, built[c]),
-                                   ends_for=ends_for(c), edge=edges[c])
+                                   ends_for=ends_for(c), edge=edges[c],
+                                   ecl=ends[c][d.pin].driver if ecl else None)
     doc = _ibis_ends_doc(ch, files, ends, corners, stims, t_r_c, notes, levels, thresholds, overshoot)
     return dataclasses.replace(views[first], t_r_s=t_r, t_r_note=t_r_note, views=views, order=order, ibis=doc,
                                extracted=extracted, assumptions=assumptions)     # every corner's: the solve's
+
+
+def _diff_pin_doc(files: _IbisFiles, assembled) -> Dict[str, Any]:
+    """{"diff_pin": ...} of a driver's pad that the file's [Diff Pin] names; {} for any other."""
+    comp = next((c for c in files.index.components if c.name == assembled.component), None)
+    row = comp.diff_pin(assembled.ibis_pin) if comp is not None and assembled.ibis_pin else None
+    if row is None:
+        return {}
+    first = assembled.ibis_pin == row.pin
+    return {"diff_pin": {"pin": assembled.ibis_pin, "other_pin": row.inv_pin if first else row.pin,
+                         "non_inverting": first, "tdelay_s": {c: row.tdelay_s(c) for c in IBIS_CORNERS}}}
 
 
 def _ibis_ends_doc(ch: SiChannel, files, ends, corners, stims, t_r_c, notes, levels, thresholds,
@@ -3767,7 +3881,7 @@ def _ibis_ends_doc(ch: SiChannel, files, ends, corners, stims, t_r_c, notes, lev
     if d.model:
         ap = ends[corners[0]][d.pin].assembled
         driver = {"pin": d.pin, "kind": "ibis", "model": d.model, "file": files[d.model].file,
-                  "component": ap.component, "buffer": ap.model_name}
+                  "component": ap.component, "buffer": ap.model_name, **_diff_pin_doc(files[d.model], ap)}
     else:
         s = d.simple
         driver = {"pin": d.pin, "kind": "simple", "r_out_ohm": s.r_out_ohm, "v_high_v": s.v_high_v,

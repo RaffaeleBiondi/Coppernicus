@@ -103,6 +103,11 @@ JUMP_RISE_FRACTION = 1e-2
 JUMP_GAP_FRACTION = 0.5
 #: A table's end segments are extended by this much (V) on each side: the native linear extrapolation.
 TABLE_EXTENSION_V = 1000.0
+#: ``REL`` of every ``T`` line of a netlist with an MTL. ngspice sets a time point at the arrival of each
+#: slope change larger than ``REL`` (default 1) times the slopes around it; among the many lines of a
+#: coupled group these points multiply at every echo until it stops ("Timestep too small", measured with
+#: ngspice 47 on four coupled lines). With 10 it ran them in a second, and the native step bounds its steps.
+COUPLED_LINE_REL = 10
 #: ``.options`` the caller may set (numeric values only).
 ALLOWED_OPTIONS = ("reltol", "abstol", "vntol", "chgtol", "trtol")
 #: Numbers per continuation line of a PWL list.
@@ -311,6 +316,11 @@ def export_spice(circuit: Circuit, *, step_s: float, stop_s: float, title: str =
         f".tran step {h:.6g} s, maximum internal step {h:.6g} s (the native step), stop {stop:.6g} s",
     ]
     own_warnings: List[str] = []
+    rel = f" REL={COUPLED_LINE_REL}" if any(isinstance(e, MTL) for e in circuit.elements) else ""
+    if rel:
+        own_assumptions.append(
+            f"every T line has REL={COUPLED_LINE_REL}, so that ngspice sets no time points of its own at the "
+            "lines' echoes: with coupled lines they multiply until it stops")
     uic = False
     for idx, el in enumerate(circuit.elements, start=1):
         tag = _clean(el.name)
@@ -333,7 +343,7 @@ def export_spice(circuit: Circuit, *, step_s: float, stop_s: float, title: str =
         elif isinstance(el, TLine):
             name = f"T{idx}_{tag}"
             body.append(f"{name} {nodes[el.p1]} 0 {nodes[el.p2]} 0 Z0={_num(el.z0_ohm)} "
-                        f"TD={_num(el.delay_s)}")
+                        f"TD={_num(el.delay_s)}{rel}")
         elif isinstance(el, CoupledInductors):
             name = f"L{idx}_0_{tag}"
             m = 0.5 * (np.array(el.l_h) + np.array(el.l_h).T)
@@ -448,7 +458,7 @@ def _mtl_lines(idx: int, el: MTL, nodes: Dict[str, str]) -> List[str]:
                 if node != GROUND and t_i[i, k] != 0.0:
                     out.append(f"F{idx}_{end}{i}_m{k} {nodes[node]} 0 V{idx}_m{k}{end} {_num(t_i[i, k])}")
         out.append(f"T{idx}_m{k} {ports['n']} 0 {ports['f']} 0 Z0={_num(z_m[k])} "
-                   f"TD={_num(el.length_m / v_m[k])}")
+                   f"TD={_num(el.length_m / v_m[k])} REL={COUPLED_LINE_REL}")
     return out
 
 
