@@ -54,7 +54,10 @@ passes on beside the victim. ``elsewhere_mm`` says where that can be: the length
 the window that has another net's track within half a window, on any layer (0 when it is shorter than half a
 window).
 
-**The cuts.** The victim's own sections at one fixed window, each distinct cut solved once on the 8h and the
+**The cuts.** The victim's own sections, in a window of 30 heights over the plane the line faces there (not
+over the next copper layer, which may be empty) or of ``window_mm``. The height is the coupled geometry's
+(:func:`~coppernicus.engine.si.coupled.line_heights`); where the line faces no plane, the nets beside it have
+no reliable error and ``AggressorRanking.unsure`` says why. Each distinct cut solved once on the 8h and the
 4h mesh (the super quick level's) through the extraction's cache, as entries of their own kind. The
 extraction's batch (``extract_cuts``) does not fit: it keeps only the finer level's matrices, and the error
 needs both. The values are the 4h ones; the error is their change from 8h x ``extract.QUICK_FACTOR``. A
@@ -127,7 +130,14 @@ from scipy.constants import c as C_VACUUM
 from scipy.constants import epsilon_0, mu_0
 
 from coppernicus.engine.si import extract as _extract
-from coppernicus.engine.si.coupled import CoupledGeometry, GroupMatrices, coupling
+from coppernicus.engine.si.coupled import (
+    NO_FACING_PLANE,
+    CoupledGeometry,
+    GroupMatrices,
+    LineHeight,
+    coupling,
+    line_heights,
+)
 from coppernicus.engine.si.extract import (
     COARSE_LEVELS,
     QUICK_FACTOR,
@@ -155,6 +165,7 @@ from coppernicus.engine.si.sections import (
     check_cancelled,
 )
 from coppernicus.engine.si.solve_memory import cut_bytes
+from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR
 from coppernicus.engine.si.topology import BARREL_KINDS, TRACK_KINDS, Path, Step
 from coppernicus.engine.si.xsection import CrossSection, resolved, solve
 from coppernicus.engine.si.xsection_accuracy import NO_REFERENCE_BOX_SHARE
@@ -216,14 +227,16 @@ class AggressorRanking:
     """``items``: strongest first. ``left_out_total_v``: the sum of the peaks (errors included) of the nets
     that are neither simulated nor quiet; ``unseen_bound_v``: what copper outside the window or under the
     coupling limit can add at most, for NEXT and for |FEXT| each. ``unseen_assumed``: that bound rests on a
-    drive the user did not confirm (as an item's ``drive.assumed``: never for a pass). ``trace``: what
-    :func:`outside_sections` works from."""
+    drive the user did not confirm (as an item's ``drive.assumed``: never for a pass). ``unsure``: why the
+    window may be too narrow (empty: it is not): then nothing passes, as with a coupled section's. ``trace``:
+    what :func:`outside_sections` works from."""
     items: Tuple[AggressorEstimate, ...]
     left_out_total_v: float
     unseen_bound_v: float
     assumptions: Tuple[str, ...] = ()
     warnings: Tuple[str, ...] = ()
     unseen_assumed: bool = False
+    unsure: str = ""
     trace: Optional["_Trace"] = field(default=None, repr=False, compare=False)
 
 
@@ -633,12 +646,40 @@ def _past_the_end_mm(cutter: PathCutter, items: FrozenSet[str], at_start: bool) 
                        if c.item in items for x in c.bbox[::2] for y in c.bbox[1::2])])
 
 
-def _places(cutter: PathCutter, window_mm: Optional[float]) -> List[_Place]:
-    """The whole track of a leg: its sections, and its regions piece by piece."""
-    walk = cutter.sections(window_mm)
-    out = [_Place(s.start_mm, s.end_mm, s.layer, window_mm, s.cut, s.uniform) for s in walk.sections]
+def _windows(cutter: PathCutter, heights: Sequence[LineHeight]) -> List[Tuple[float, float, Optional[float]]]:
+    """The window (mm each side; None: the layer's default) stretch by stretch of a leg's sections:
+    ``DEFAULT_WINDOW_H_FACTOR`` heights over the plane that the line faces there, the coupled geometry's rule;
+    never under the default."""
+    out: List[Tuple[float, float, Optional[float]]] = []
+    for x in heights:
+        wide = DEFAULT_WINDOW_H_FACTOR * x.height_mm
+        for s in cutter.sections_over(None, x.start_mm, x.end_mm):
+            a, b = max(s.start_mm, x.start_mm), min(s.end_mm, x.end_mm)
+            w = None if wide <= cutter.layer_window_mm(s.layer_id) * (1 + 1e-3) else round(wide, 3)
+            if out and out[-1][1:] == (a, w):
+                out[-1] = (out[-1][0], b, w)
+            else:
+                out.append((a, b, w))
+    return out
+
+
+def _places(cutter: PathCutter, window_mm: Optional[float], heights: Sequence[LineHeight]) -> List[_Place]:
+    """The whole track of a leg: its sections, and its regions piece by piece, at ``window_mm`` or at
+    :func:`_windows`' (a region: the widest of the stretches at its ends)."""
+    walk = cutter.default
+    windows = [(0.0, walk.track_length_mm, window_mm)] if window_mm is not None else _windows(cutter, heights)
+    out = []
+    for lo, hi, w in windows:
+        for s in cutter.sections_over(w, lo, hi):
+            a, b = max(s.start_mm, lo), min(s.end_mm, hi)
+            if b - a > EVENT_TOL_MM:
+                whole = s.uniform or b - a >= s.end_mm - s.start_mm - EVENT_TOL_MM
+                out.append(_Place(a, b, s.layer, w, s.cut if whole else cutter.cut(0.5 * (a + b), w),
+                                  s.uniform))
     for r in walk.regions:
         length = r.length_mm
+        beside = [w for a, b, w in windows if a <= r.end_mm + EVENT_TOL_MM and b >= r.start_mm - EVENT_TOL_MM]
+        window_mm = max(beside, key=lambda w: w or 0.0, default=None)
         if length <= EVENT_TOL_MM:
             continue
         items = frozenset(r.items) | {i for mine in r.node_items for i in mine}
@@ -943,13 +984,15 @@ def _centre_line(*points) -> shapely.LineString:
     return shapely.LineString([p for p in points if p is not None])
 
 
-def _elsewhere_mm(cutters: Sequence[PathCutter], window_mm: Optional[float], nets: Sequence[str],
+def _elsewhere_mm(cutters: Sequence[PathCutter], places: Sequence[Sequence[_Place]], nets: Sequence[str],
                   own: Set[str]) -> Dict[str, float]:
     """``elsewhere_mm`` of each of ``nets`` (module docstring "Through other lines"), from the tracks."""
     away: Dict[str, float] = {}
     if not nets:
         return away
-    pieces = [(e, c._window(e, window_mm)) for c in cutters for e, _, _ in c._pieces]
+    pieces = [(e, max([c._window(e, p.window_mm) for p in mine
+                       if p.start_mm < at + e.length_mm and p.end_mm > at], default=c._window(e, None)))
+              for c, mine in zip(cutters, places) for e, _, at in c.track_pieces]
     half = 0.5 * max(w for _, w in pieces)
     seen = shapely.union_all([_centre_line(e.start_mm, e.mid_mm, e.end_mm).buffer(0.5 * w)
                               for e, w in pieces])
@@ -1233,8 +1276,10 @@ def _assumed_drive(victim: Drive) -> Drive:
     return victim._replace(source=ASSUMED_SOURCE, assumed=True)
 
 
-def _windows_text(walks) -> str:
-    windows = {layer: w for walk in walks for layer, w in walk.window_mm.items()}
+def _windows_text(places: Sequence[Sequence[_Place]]) -> str:
+    windows: Dict[str, float] = {}
+    for p in (p for leg in places for p in leg):
+        windows[p.layer] = max(windows.get(p.layer, 0.0), p.cut.window_mm[1])
     return ", ".join(f"{layer} {w:g} mm" for layer, w in sorted(windows.items()))
 
 
@@ -1273,7 +1318,8 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
     once); ``quiet_nets`` are listed with their estimate and never simulated or added.
 
     ``settings``: the etch and mesh (the level flags change nothing here); ``window_mm``: the coupling window
-    (None: each layer's default); ``cache``: None, the default one. ``cancelled()`` True raises
+    (None: 30 heights over the plane the line faces); ``cache``: None, the default one. ``cancelled()`` True
+    raises
     :class:`~coppernicus.engine.solve.Cancelled`. A cut the solver refuses is a warning and counts whole in
     ``unseen_bound_v``."""
     if not victim_cutters:
@@ -1301,10 +1347,11 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
     swing, rise = max(d.swing_v for d in every), min(d.rise_s for d in every)
     branches, uncut_mm = _branches(victim_cutters, cancelled)
     legs = [*victim_cutters, *branches]
-    places = []
+    places, heights = [], []
     for cutter in legs:
         check_cancelled(cancelled, "aggressor search")
-        places.append(_places(cutter, window_mm))
+        heights.append(line_heights(cutter, sorted(own)))
+        places.append(_places(cutter, window_mm, heights[-1]))
     runner = _extract._Runner(_workers(workers, [p.cut for leg in places for p in leg], settings), cancelled,
                               progress)
     solver = _Solver(settings, cache, runner)
@@ -1339,7 +1386,8 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
                 more = place.more * (max(1.0, (line_z[i] or 0.0) / got.z_ohm) if place.region else 1.0)
                 unseen_s[i] += got.unseen * more * 1e-3 * (p.end_mm - p.start_mm)
                 linked[i].append(_Linked(p.start_mm, p.end_mm, got.links, more))
-                if got.no_reference:
+                if got.no_reference or any(not x.found and x.start_mm < p.end_mm and x.end_mm > p.start_mm
+                                           for x in heights[i]):
                     unreliable |= set(got.nets)
             single = [_single_tracks(legs[i], place.window_mm, 0.5 * (p.start_mm + p.end_mm))
                       for p, _ in solved]
@@ -1379,7 +1427,7 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
             state="quiet" if net in quiet else "no_channel" if channel is None else "left_out",
             error_v=error, error_reliable=net not in unreliable, next_error_v=near_error,
             fext_error_v=far_error, through_v=above))
-    away = _elsewhere_mm(legs, window_mm, [a.net for a in items], own)
+    away = _elsewhere_mm(legs, places, [a.net for a in items], own)
     items = [replace(a, elsewhere_mm=away[a.net]) for a in items]
     items.sort(key=lambda a: (-a.peak_v, a.net))
     chosen = list(dict.fromkeys(a.channel for a in items if a.state == "left_out"))[:max_aggressors]
@@ -1391,13 +1439,12 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
                                     for r in routes)
                                 + 2e-3 * uncut_mm * max((_slowest(p.cut) for leg in places for p in leg),
                                                          default=1.0 / C_VACUUM))
-    walks = [c.sections(window_mm) for c in legs]
-    bare_mm = math.fsum(w.region_length_mm for w in walks)
+    bare_mm = math.fsum(c.default.region_length_mm for c in legs)
     assumptions = list(_ASSUMPTIONS)
     if other_nets is None:
         assumptions.append("nets without a channel, seen or not: the victim's own driver's swing and edge, "
                            "assumed (good for ranking, never for a pass)")
-    assumptions.append(f"copper outside the coupling window ({_windows_text(walks)}) and what its edge "
+    assumptions.append(f"copper outside the coupling window ({_windows_text(places)}) and what its edge "
                        f"takes from the nets inside: at most {outside_v:.3g} V in all, from the line's "
                        f"charge on the window's walls, for a {swing:g} V swing and a {rise * 1e12:.4g} ps "
                        "edge")
@@ -1417,9 +1464,11 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
         warnings.append(f"the cuts of {lost_mm:.3g} mm of line could not be solved ({why}): any net may "
                         "couple there, counted whole in the bound of what is not seen")
     if unreliable - own:
-        warnings.append("the victim has no reference copper on part of its length: the estimates of the nets "
-                        "there have no reliable error")
+        warnings.append("the victim faces no plane, or has no reference copper, on part of its length: the "
+                        "estimates of the nets there have no reliable error")
+    blind_mm = math.fsum(x.end_mm - x.start_mm for mine in heights for x in mine if not x.found)
+    unsure = f"{NO_FACING_PLANE} ({blind_mm:.3g} mm of the victim)" if blind_mm > 0 else ""
     left_v = math.fsum(a.peak_v + a.error_v for a in items if a.state in ("left_out", "no_channel"))
     return AggressorRanking(items=tuple(items), left_out_total_v=left_v, unseen_bound_v=outside_v + under_v,
                             assumptions=tuple(assumptions), warnings=tuple(warnings),
-                            unseen_assumed=unknown.assumed, trace=trace)
+                            unseen_assumed=unknown.assumed, unsure=unsure, trace=trace)

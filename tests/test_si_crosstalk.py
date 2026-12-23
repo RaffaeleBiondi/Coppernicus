@@ -13,6 +13,7 @@ from test_si_coupled import _exact_ends
 
 from coppernicus.engine import meshing
 from coppernicus.engine import synthetic as syn
+from coppernicus.engine.si import coupled
 from coppernicus.engine.si import crosstalk as K
 from coppernicus.engine.si import extract as X
 from coppernicus.engine.si import transient as tr
@@ -279,6 +280,11 @@ def _cutter(board, net="SIG", ends=(("U1", "1"), ("U2", "1"))):
 def _rank(board, cache, **kw):
     kw = {"channels": {}, "drives": {}, "other_nets": DRIVE, "cache": cache, **kw}
     return K.rank_aggressors([_cutter(board)], DRIVE, **kw)
+
+
+def _places(board, window_mm=None):
+    c = _cutter(board)
+    return K._places(c, window_mm, coupled.line_heights(c))
 
 
 def _by_net(r):
@@ -549,7 +555,7 @@ def test_the_cache_workers_progress_and_cancel(cache, tmp_path):
     walk = [p for p in told if p.stage == "aggressor search"]
     n = walk[0].total
     assert [p.done for p in walk] == list(range(n + 1))
-    assert n == len({p.cut.key for p in K._places(_cutter(board), None)})       # each distinct cut once
+    assert n == len({p.cut.key for p in _places(board)})       # each distinct cut once
     told.clear()
     again = _rank(board, cache, progress=told.append, settings=X.ExtractorSettings(super_quick=True))
     assert again == first and all(p.done == p.from_cache == p.total for p in told)
@@ -715,3 +721,30 @@ def test_the_victim_s_copper_that_cannot_be_solved_counts_whole(cache, monkeypat
     monkeypatch.setattr(K, "_coupling_job", refuse)
     bad = _rank(_board(), X.ExtractionCache(disk=False))
     assert bad.unseen_bound_v > good.unseen_bound_v and any("could not be solved" in w for w in bad.warnings)
+
+
+@needs_rust
+def test_the_window_counts_from_the_plane_the_line_faces(cache):
+    """The next copper layers are empty and the plane is on B.Cu: 30 gaps to the next layer (6 mm) are 10 real
+    heights only. A line 7 mm away is in the window that counts from the plane."""
+    def board(plane):
+        b = SyntheticBoard("far_plane", syn.si_stackup())
+        syn._ends(b, "SIG", (0.0, 0.0), (30.0, 0.0))
+        b.track("SIG", F, WIDTH, (0.0, 0.0), (30.0, 0.0))
+        b.track("A", F, WIDTH, (3.0, 7.0 + WIDTH), (27.0, 7.0 + WIDTH))
+        if plane is not None:
+            b.zone("GND", plane, box(-5.0, -25.0, 35.0, 25.0))
+        else:                                       # a ground track beside the line: no plane
+            b.track("GND", F, WIDTH, (0.0, -0.6), (30.0, -0.6))
+        return b.snapshot()
+    every = dataclasses.replace(X.ExtractorSettings(), kb_limit=1e-9)
+    window = round(30 * coupled.line_heights(_cutter(board(B)))[0].height_mm, 3)
+    assert window > 18.0 and {p.window_mm for p in _places(board(IN1))} == {None}
+    assert {p.window_mm for p in _places(board(B))} == {window}                         # its pads' too
+    assert {p.window_mm for p in _places(board(B), 4.0)} == {4.0}
+    r = _rank(board(B), cache, settings=every)
+    assert set(_by_net(r)) == {"A"} and _by_net(r)["A"].error_reliable and r.unsure == ""
+    assert any(f"F.Cu {window:g} mm" in t for t in r.assumptions)
+    assert not _rank(board(B), cache, settings=every, window_mm=6.0).items
+    assert not _rank(board(IN1), cache, settings=every).items
+    assert coupled.NO_FACING_PLANE in _rank(board(None), cache, settings=every).unsure  # never a pass
