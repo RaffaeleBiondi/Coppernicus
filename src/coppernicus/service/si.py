@@ -2604,6 +2604,47 @@ class RunHooks:
     covered: Optional[Mapping[int, Sequence[Any]]] = None
 
 
+class _Walked(Exception):
+    """The first path of a channel is reached: nothing before the walk stops it."""
+
+
+def capacitor_text(refs: Sequence[str]) -> str:
+    """Why a line with the capacitors ``refs`` in series with it is not solved; nothing without one."""
+    return f"series capacitor {', '.join(refs)}: such a line is not simulated yet" if refs else ""
+
+
+def series_capacitors(plan: ChannelPlan) -> str:
+    """:func:`capacitor_text` of the plan's line (for service modules)."""
+    return capacitor_text([p.ref for p in plan.parts if p.capacitance_f is not None])
+
+
+def unbuildable(board, project: Project, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSettings,
+                window_mm, cache, cancelled: Cancel) -> Optional[ChannelBlocked]:
+    """Why no circuit can be built from the channel, everything at once, as far as its entries and the parts
+    and pins on its nets say; None: nothing found. Nothing is walked or solved (for service modules: said
+    before an extraction, which can take long)."""
+    from coppernicus.engine.si import build as B
+
+    def stop(graph, path):
+        raise _Walked
+    try:
+        inputs = B.channel_inputs(board, project.si.channel(plan.name), stackup, settings=settings,
+                                  cache=cache, window_mm=window_mm, cancelled=cancelled,
+                                  across_parts=[p.ref for p in plan.across_parts], extract=stop)
+    except _Walked:
+        return None
+    if not inputs.blocked:
+        return None
+    open_items, capacitors = project.si.channel(plan.name).unconfirmed(), series_capacitors(plan)
+    said = {B.UNCONFIRMED} if open_items else set()
+    said |= {B.SERIES_CAPACITOR} if capacitors else set()
+    rest = [i.message for i in inputs.issues if i.kind not in said]
+    texts = [f"not confirmed: {', '.join(open_items)}"] if open_items else []
+    texts += [capacitors] if capacitors else []
+    texts += ["cannot be built: " + "; ".join(rest)] if rest else []
+    return ChannelBlocked(E.SI_CHANNEL_BLOCKED, "; ".join(texts))
+
+
 def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStackup,
                     settings: ExtractorSettings, window_mm, cache, workers: int, progress: Progress,
                     cancelled: Cancel, said: Said = None, *, hooks: Optional[RunHooks] = None
@@ -2645,6 +2686,9 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
         est, extraction, inputs = dict(reused[0], cuts_to_solve=0, time_s=0.0, reused=True), *reused[1:3]
     else:
         cutters = {} if hooks.cutters is None else hooks.cutters      # the walks, reused by the extraction
+        no = unbuildable(board, project, plan, stackup, settings, window_mm, cache, cancelled)
+        if no is not None:
+            raise no
         est = extraction_estimate(board, plan, stackup, settings, window_mm, cache, workers,
                                   cancelled=cancelled, cutters=cutters, loss_seen=set(),
                                   covered=hooks.covered)
@@ -3604,6 +3648,32 @@ def _overshoot_doc(ol) -> Optional[Dict[str, Any]]:
     return out
 
 
+def _ibis_ends(board, project: Project, ch: SiChannel, pins: Optional[Sequence[str]] = None
+               ) -> Tuple[Dict[str, _IbisFiles], Dict[str, Dict[str, _IbisEnd]]]:
+    """The models' files, and the channel's ends with an IBIS model (``pins``: of these only) assembled at
+    every corner it runs at: corner -> pin -> end. Raises :class:`_IbisProblem`."""
+    asked = [(x, role) for x, role in ((ch.driver, "driver"), *((r, "receiver") for r in ch.receivers))
+             if x is not None and x.model and (pins is None or x.pin in pins)]
+    files = ibis_files(project, [x.model for x, _ in asked])
+    pads = {ref: CH.footprint_pins(board, ref) for ref in {_split_pin(x.pin)[0] for x, _ in asked}}
+    return files, {c: {x.pin: _ibis_end(files[x.model], x.pin, x.buffer, c, role=role,
+                                        board_pins=pads[_split_pin(x.pin)[0]]) for x, role in asked}
+                   for c in _channel_corners(ch)}
+
+
+def ibis_problems(board, project: Project, ch: SiChannel) -> List[ChannelBlocked]:
+    """What :func:`_ibis_ends` finds wrong with each end of the channel, one entry an end; nothing is
+    extracted (for service modules that say it before a long run)."""
+    out: List[ChannelBlocked] = []
+    for x in (ch.driver, *ch.receivers):
+        if x is not None and x.model:
+            try:
+                _ibis_ends(board, project, ch, [x.pin])
+            except ChannelBlocked as e:
+                out.append(e)
+    return out
+
+
 def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSettings,
                   window_mm, cache, workers: int, progress: Progress, cancelled: Cancel,
                   said: Said = None, *, hooks: Optional[RunHooks] = None) -> PreparedChannel:
@@ -3629,19 +3699,8 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
     ch = project.si.channel(plan.name)
     opts = project.si.options
     d = ch.driver
-    corners = list(d.corners) if d.model else list(IBIS_CORNERS)
-    files = ibis_files(project, [n for n in [d.model, *(x.model for x in ch.receivers)] if n])
-    pads: Dict[str, Tuple[str, ...]] = {}
-
-    def end(pin: str, model: str, buffer: str, corner: str, role: str) -> _IbisEnd:
-        ref, _ = _split_pin(pin)
-        if ref not in pads:
-            pads[ref] = CH.footprint_pins(board, ref)
-        return _ibis_end(files[model], pin, buffer, corner, role=role, board_pins=pads[ref])
-    ends: Dict[str, Dict[str, _IbisEnd]] = {}
-    for c in corners:                      # every corner assembled before anything is extracted
-        ends[c] = {**({d.pin: end(d.pin, d.model, d.buffer, c, "driver")} if d.model else {}),
-                   **{x.pin: end(x.pin, x.model, x.buffer, c, "receiver") for x in ch.receivers if x.model}}
+    corners = _channel_corners(ch)
+    files, ends = _ibis_ends(board, project, ch)     # every corner assembled before anything is extracted
     stims, t_r_c, notes, edges = {}, {}, {}, {}
     ramp_warn: List[str] = []              # Step E fix M1
     for c in corners:
@@ -3682,6 +3741,9 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
         est, extraction, inputs = dict(reused[0], cuts_to_solve=0, time_s=0.0, reused=True), *reused[1:3]
     else:
         cutters = {} if hooks.cutters is None else hooks.cutters
+        no = unbuildable(board, project, plan, stackup, settings, window_mm, cache, cancelled)
+        if no is not None:
+            raise no
         est = extraction_estimate(board, plan, stackup, settings, window_mm, cache, workers,
                                   cancelled=cancelled, cutters=cutters, loss_seen=set(),
                                   covered=hooks.covered)

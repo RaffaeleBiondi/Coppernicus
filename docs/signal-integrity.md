@@ -98,7 +98,11 @@ temporary library first (`COPPERNICUS_IBIS_LIBRARY`, [below](#where-the-library-
    values are not confirmed (`si_not_confirmed`) and only warns about an unconfirmed driver,
    receiver or shunt part, which the extraction does not use; `si solve`, `si sweep` and
    `si export` build the circuit only when everything in the channel is confirmed (otherwise
-   `si_channel_blocked`, naming each item, D7). A series part whose Value on the board later
+   `si_channel_blocked`, naming each item, D7). What the project and the board already show to be in the
+   way (an unconfirmed item, a series capacitor, a shunt part to a rail without `rail_v`) is said before
+   anything is extracted, all of it at once; a crosstalk group says it for its victim and its listed
+   aggressors before it looks for neighbours, and only warns about another channel. A series part whose
+   Value on the board later
    changes from the one it was confirmed from (`from_value`) blocks the channel until you confirm
    it again (`si_value_changed`); for a shunt part `si extract` warns.
 3. **Models.** Give the driver and each receiver a model: a simplified one (`simple:`), or an IBIS

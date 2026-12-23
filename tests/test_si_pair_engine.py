@@ -207,7 +207,7 @@ def test_series_capacitors_are_refused_with_waveforms_before_any_extraction(tmp_
     board = _snapshot(split=(9.0, 11.0), series=("C", "100n"))
     with pytest.raises(ServiceError) as e:
         _pair(tmp_path, board, split=True, capacitors=True, solve=True, quick=True)
-    assert e.value.code == E.SI_CHANNEL_INVALID
+    assert e.value.code == E.SI_CHANNEL_BLOCKED
     for words in ("C1", "C2", "capacitor"):
         assert words in e.value.message
     assert e.value.hint == SP.CAPACITOR_HINT and "--extract-only" in e.value.hint
