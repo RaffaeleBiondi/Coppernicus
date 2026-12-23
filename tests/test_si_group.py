@@ -199,11 +199,11 @@ def test_lines_with_other_numbers_keep_them(pair):
 def test_errors_that_are_no_bound_are_a_doubt(pair):
     _, _, coupled = pair
     sure = [dataclasses.replace(m, error_reliable=True) for m in coupled.matrices]
-    assert G._doubts("VIC", coupled.geometry, sure) == ()
+    assert G._doubts(["VIC"], coupled.geometry, sure) == ()
     open_ = [dataclasses.replace(m, error_reliable=False, reason="") for m in coupled.matrices]
-    (text,) = G._doubts("VIC", coupled.geometry, open_)
+    (text,) = G._doubts(["VIC"], coupled.geometry, open_)
     assert "not a bound on 1 of 1 coupled section(s)" in text and text.endswith("beside AGG")
-    (text,) = G._doubts("VIC", coupled.geometry, [dataclasses.replace(m, reason="why") for m in open_])
+    (text,) = G._doubts(["VIC"], coupled.geometry, [dataclasses.replace(m, reason="why") for m in open_])
     assert text.endswith("beside AGG (why)")
 
 
@@ -217,7 +217,7 @@ def test_a_net_in_between_is_named_and_a_doubt_only_between_two_others(pair):
             coupled.geometry, issues=(issue.format(a, b),),
             sections=(dataclasses.replace(section, between=(Between("MID", (a, b), 1.0),)),))
         assert G.lines_between(geometry, "VIC", "AGG") == nets
-        assert len(G._doubts("VIC", geometry, coupled.matrices[:1])) == doubts
+        assert len(G._doubts(["VIC"], geometry, coupled.matrices[:1])) == doubts
 
 
 def test_an_aggressor_that_crosses_the_victim_is_a_doubt(tmp_path):

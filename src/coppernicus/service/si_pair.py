@@ -406,7 +406,7 @@ class _Work:
         return [(self.p.plan.driver, self.n.plan.driver), *self.receivers]
 
 
-def _plan_pair(board, project: Project, pair: SiPair, extract_only: bool) -> _Work:
+def plan_pair(board, project: Project, pair: SiPair, extract_only: bool) -> _Work:
     """Every check of one pair before anything is solved; raises PairBlocked with all its problems."""
     p, n = project.si.channel(pair.p), project.si.channel(pair.n)
     problems: List[Tuple[str, str]] = []
@@ -470,6 +470,12 @@ def _blocked(name: str, problems: Sequence[Tuple[str, str]], hint: str = "") -> 
     general = [] if hint and len(problems) == 1 else [HINTS.get(c, S.HINTS[c]) for c in codes]
     return {"name": name, "code": codes[0], "message": f"not solved: {'; '.join(t for _, t in problems)}",
             "hint": " Also: ".join([hint] * bool(hint) + general)}
+
+
+def pair_error(e: PairBlocked) -> Tuple[str, str, str]:
+    """The (code, text, hint) of a pair that cannot be used."""
+    b = _blocked("", e.problems, e.hint)
+    return b["code"], str(e), b["hint"]
 
 
 def _none_left(name: str, blocked: Sequence[Dict[str, Any]]) -> ServiceError:
@@ -644,12 +650,12 @@ def _couple(ctx: G.Context, w: _Work, said) -> None:
 
 # ---------------------------------------------------------------------- the transient
 
-def _check_drives(w: _Work) -> None:
-    """The two assembled drivers' levels at every corner (an IBIS driver's are known only now)."""
-    p, n = w.p.prepared, w.n.prepared
+def check_levels(p: S.PreparedChannel, n: S.PreparedChannel) -> None:
+    """The two assembled drivers' levels at every corner (an IBIS driver's are known only now); raises
+    :class:`~coppernicus.service.si.ChannelBlocked` when they differ."""
     for c in p.corners:
         a, b = G.view(p, c), G.view(n, c)
-        why = _level_problem(w.p.plan.name, w.n.plan.name, (a.v_low_v, a.v_high_v),
+        why = _level_problem(p.plan.name, n.plan.name, (a.v_low_v, a.v_high_v),
                              (b.v_low_v, b.v_high_v), c)
         if why:
             raise S.ChannelBlocked(E.SI_CHANNEL_INVALID, why)
@@ -746,7 +752,7 @@ def _run_corners(ctx: G.Context, w: _Work, confirm_large: bool) -> None:
 
 # ---------------------------------------------------------------------- the run
 
-def _with_ps_stimulus(project: Project, pair: SiPair) -> Project:
+def with_ps_stimulus(project: Project, pair: SiPair) -> Project:
     """The project with N's stimulus replaced by P's, for preparing N alone (its window, its edges' times);
     the pair's circuit then drives N with the complement."""
     p = project.si.channel(pair.p)
@@ -802,8 +808,8 @@ def _not_solved(name: str, e: BaseException) -> Dict[str, Any]:
 
 def _prepare_pair(ctx: G.Context, pr: SiPair, extract_only: bool, said, held) -> _Work:
     """One pair checked, its lines extracted and coupled and, unless ``extract_only``, its circuits built."""
-    w = _plan_pair(ctx.board, ctx.project, pr, extract_only)
-    project = ctx.project if extract_only else _with_ps_stimulus(ctx.project, pr)
+    w = plan_pair(ctx.board, ctx.project, pr, extract_only)
+    project = ctx.project if extract_only else with_ps_stimulus(ctx.project, pr)
     step = _extract_member if extract_only else _prepare_member
     for m in w.members:
         S.check_cancel(ctx.cancelled, f"SI pair {pr.name}")
@@ -814,7 +820,7 @@ def _prepare_pair(ctx: G.Context, pr: SiPair, extract_only: bool, said, held) ->
             b.text = f"channel {m.plan.name}: {b.text}"
             raise
     if not extract_only:
-        _check_drives(w)
+        check_levels(w.p.prepared, w.n.prepared)
     _couple(ctx, w, said)
     if not extract_only:
         _build_corners(ctx, w, said)
