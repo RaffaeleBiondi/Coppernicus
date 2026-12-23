@@ -306,6 +306,44 @@ def test_the_copper_over_a_pad_and_a_spans_rest_are_listed_with_their_length():
     assert math.fsum(r.uncoupled_p_mm for r in rows) + 0.9 * 36.0 == pytest.approx(40.0, rel=1e-12)
 
 
+def test_a_line_longer_past_the_others_end_but_coupled_there_is_listed():
+    """Both coupled to their ends, N's span 5 mm longer (a share of 38 / 43): past P's end N is still in the
+    coupled section, so nothing lacks a partner; its rest is listed in full."""
+    p, n = _seen_line("CLK_P", 40.0), _seen_line("CLK_N", 45.0)
+    rows = SP.apart_sections(SP.ApartLine("CLK_P", ["CLK_P"], p, p.routes[0], {0: [(2.0, 40.0, 1.0)]}),
+                             SP.ApartLine("CLK_N", ["CLK_N"], n, n.routes[0], {0: [(2.0, 45.0, 38 / 43)]}))
+    assert [(r.start_mm, r.end_mm, bool(r.listed), r.blocking) for r in rows] == [
+        (0.0, 2.0, False, []), (2.0, 40.0, True, []), (40.0, 45.0, True, [])]
+    assert math.fsum(r.uncoupled_n_mm for r in rows) == pytest.approx(2.0 + 5.0, rel=1e-12)
+
+
+def _odd(segments, spans=((2.0, 38.0, 1.0),), section_z=50.0):
+    """:func:`si_pair.differing_stretches` of N, in a section of 90 ohm ± 1 and 30 ± 0.5."""
+    n = _seen_line("CLK_N", 40.0)
+    n.legs[0].segments = segments
+    section = SimpleNamespace(zdiff_ohm=90.0, zcm_ohm=30.0, zdiff_error_ohm=1.0, zcm_error_ohm=0.5)
+    return SP.differing_stretches(SP.ApartLine("CLK_N", ["CLK_N"], n, n.routes[0], {0: list(spans)}),
+                                  section_z, section)
+
+
+def test_a_lines_own_z0_shows_what_a_sections_cuts_did_not_see():
+    """N has 50 ohm as the section says, but 80 ohm ± 0.4 over 0.5 mm: Zdiff there 90 + 30, ± 1 and 0.4. In
+    common mode, two lines of 60 ohm of which one is now 90: 36 ohm."""
+    (odd,) = _odd([_segment(0, 20), _segment(20, 20.5, z_ohm=80.0), _segment(20.5, 40)])
+    assert (odd.start_mm, odd.end_mm, odd.run_mm, odd.line) == (20, 20.5, 0.5, "CLK_N")
+    assert odd.zdiff_ohm == pytest.approx(120.0) and odd.zdiff_error_ohm == pytest.approx(1.4)
+    assert odd.zcm_ohm == pytest.approx(36.0) and 0.5 < odd.zcm_error_ohm < 0.6
+    assert _odd([_segment(0, 40)]) == []
+    assert _odd([_segment(0, 1, z_ohm=80.0), _segment(1, 40)]) == []                  # not in the section
+    (cut,) = _odd([_segment(0, 2.3, z_ohm=80.0), _segment(2.3, 40)])                  # partly in it
+    assert (cut.start_mm, cut.end_mm) == (2.0, 2.3)
+
+
+def test_a_line_without_a_known_z0_in_a_section_is_said():
+    (odd,) = _odd([_segment(0, 20), _segment(20, 21, z_ohm=None), _segment(21, 40)])
+    assert odd.error_reliable is False and "CLK_N" in odd.error_reason
+
+
 def test_a_stretch_cut_into_slivers_is_not_a_short_one():
     """2 mm apart in pieces of 0.05 mm: each is judged, the stretch is 2 mm."""
     cut = [_segment(0.05 * k, 0.05 * (k + 1)) for k in range(40)] + [_segment(2.0, 40.0)]

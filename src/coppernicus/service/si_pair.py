@@ -287,7 +287,9 @@ def _apart_values(p: ApartLine, n: ApartLine, a, b) -> Dict[str, Any]:
 def apart_sections(p: ApartLine, n: ApartLine, receiver: str = "") -> List[PR.PairApart]:
     """Every stretch of P or N that is in no coupled length, both lines at the same distance from their
     drivers. Listed only: track over a pad, via or branch on either line, and what a span is longer by than
-    its section's coupled length. Where one line has ended the other's end has no Zdiff."""
+    its section's coupled length: it lies beside the other line, in a section that is judged, wherever that
+    line's own length ends (:func:`differing_stretches` checks its copper). Where one line has ended, what
+    the other has in no coupled section has no Zdiff."""
     lines = (p, n)
     pieces = [_line_pieces(x) for x in lines]
     cuts = _distinct([x for side in pieces for q in side for x in (q.start_mm, q.end_mm)])
@@ -305,9 +307,9 @@ def apart_sections(p: ApartLine, n: ApartLine, receiver: str = "") -> List[PR.Pa
         if regions:
             kind = "listed"
             row.listed = f"over the lines' own copper ({', '.join(regions)}): no line impedance"
-        elif all(q.share > 0.0 for q in there) and len(there) == 2:
+        elif all(q.share > 0.0 for q in there):          # also where the other line has ended
             kind = "listed"
-            row.listed = "longer than the other line inside a coupled section, which has its impedance"
+            row.listed = PR.INSIDE
         else:
             segments = [None if q is None else q.segment for q in here]
             seen = [s for s in segments if s is not None]
@@ -321,6 +323,56 @@ def apart_sections(p: ApartLine, n: ApartLine, receiver: str = "") -> List[PR.Pa
         rows.append((kind, row))
     _runs(rows, lines)
     return [row for _, row in rows]
+
+
+#: Two Z0 of one line closer than this (relative) are the same copper: the noise of two meshes.
+SAME_Z0 = 2e-3
+
+
+def _parallel(x: float, y: float) -> float:
+    return x * y / (x + y)
+
+
+def differing_stretches(line: ApartLine, section_z0_ohm: float, section) -> List[PR.PairDiffering]:
+    """Where the line's own Z0 (extracted alone) along its spans in one coupled section, ``line.spans``, is
+    not the one the section's matrices give it. Zdiff there: the section's, with this line's half moved by the
+    difference; Zcm: two lines of twice the section's in parallel, one of them moved as much. The errors add
+    the section's and the line's extraction."""
+    out: List[PR.PairDiffering] = []
+    at = 0.0
+    for i in line.route.legs:
+        leg = next(x for x in line.ext.legs if x.index == i)
+        for lo, hi, _ in sorted(line.spans.get(i, ())):
+            for seg in leg.segments:
+                a, b = max(lo, seg.start_mm), min(hi, seg.end_mm)
+                if b - a <= ROUNDING_MM:
+                    continue
+                row = PR.PairDiffering(line.name, at + a, at + b, b - a, seg.z_ohm, section_z0_ohm)
+                if seg.z_ohm is None or seg.estimate_pct is None or not seg.estimate_reliable:
+                    row.error_reason = f"{line.name}: no reliable Z0 of its own there"
+                else:
+                    moved = seg.z_ohm - section_z0_ohm
+                    if abs(moved) <= SAME_Z0 * section_z0_ohm:
+                        continue
+                    off = abs(seg.estimate_pct) / 100.0 * seg.z_ohm
+                    even = 2.0 * section.zcm_ohm
+                    row.zdiff_ohm = section.zdiff_ohm + moved
+                    row.zdiff_error_ohm = section.zdiff_error_ohm + off
+                    row.zcm_ohm = _parallel(even, even + moved)
+                    row.zcm_error_ohm = section.zcm_error_ohm + max(
+                        abs(_parallel(even, even + moved + x) - row.zcm_ohm) for x in (-off, off))
+                    row.error_reliable = True
+                out.append(row)
+        at += leg.track_length_mm
+    k = 0
+    while k < len(out):                                     # touching ones are one stretch
+        last = k
+        while last + 1 < len(out) and out[last + 1].start_mm - out[last].end_mm <= ROUNDING_MM:
+            last += 1
+        for row in out[k:last + 1]:
+            row.run_mm = out[last].end_mm - out[k].start_mm
+        k = last + 1
+    return out
 
 
 def _runs(rows: Sequence[Tuple[str, PR.PairApart]], lines: Sequence[ApartLine]) -> None:
@@ -800,6 +852,7 @@ def _couple(ctx: G.Context, w: _Work, said) -> None:
         w.coupled.geometry, [_Z(*_impedances(m), error_reliable=bool(m.error_reliable), reason=m.reason)
                              for m in w.coupled.matrices], p, n, _line_offsets(w.p, w.lines[p]))
     w.apart = _apart(w)
+    _check_sections(w)
     w.warnings += w.coupled.doubts
     if not sections:
         w.warnings.append("P and N run side by side nowhere: they are simulated as two single lines")
@@ -826,6 +879,22 @@ def _apart(w: _Work) -> List[PR.PairApart]:
         given.append((routes[0].legs, routes[1].legs))
         out += [x for x in rows if x.end_mm > shared + ROUNDING_MM]
     return out
+
+
+def _check_sections(w: _Work) -> None:
+    """Into each coupled section, where along it a line's own Z0 is not the section's."""
+    found = w.coupled.geometry
+    for k, (section, matrices) in enumerate(zip(w.sections, w.coupled.matrices)):
+        if section.zdiff_ohm is None or not section.error_reliable:
+            continue                                                       # not judged anyway
+        only = [i == k for i in range(len(found.sections))]
+        for j, m in enumerate(w.members):
+            z0 = math.sqrt(matrices.l_h_per_m[j, j] / matrices.c_f_per_m[j, j])
+            spans = _coupled_spans(found, m.plan.name, m.plan, w.lines[m.plan.name], only)
+            for route in m.extraction.routes:
+                line = ApartLine(m.plan.name, list(m.plan.nets), m.extraction, route, spans)
+                section.differing += [x for x in differing_stretches(line, z0, section)
+                                      if x not in section.differing]
 
 
 def _same_mm(ext: SiChannelResult, legs: Sequence[int], before: Sequence[int]) -> float:

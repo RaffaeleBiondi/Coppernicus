@@ -273,6 +273,50 @@ def test_a_stretch_where_the_lines_run_apart_is_judged_too(change, verdict, own)
     assert all("0 to" in v["reason"] and "apart" in v["reason"] for v in entries if v["verdict"] != "pass")
 
 
+def _differing(**kw):
+    base = dict(line="CLK_N", start_mm=20.0, end_mm=20.5, run_mm=0.5, z0_ohm=80.0, section_z0_ohm=50.0,
+                zdiff_ohm=131.0, zcm_ohm=36.0, zdiff_error_ohm=2.5, zcm_error_ohm=0.6, error_reliable=True)
+    return PR.PairDiffering(**{**base, **kw})
+
+
+@pytest.mark.parametrize("change, verdict, words", [
+    ({}, "not_judged", "above 110"),
+    (dict(zdiff_ohm=109.0), "not_judged", "straddles 110"),
+    (dict(zdiff_ohm=104.0), "pass", ""),
+    (dict(run_mm=0.05), "pass", ""),                                               # a short stretch
+    (dict(error_reliable=False, error_reason="CLK_N: no Z0"), "not_judged", "CLK_N: no Z0"),
+])
+def test_a_section_passes_only_if_each_lines_own_z0_agrees_along_it(change, verdict, words):
+    """The section's Zdiff passes; where a line's own Z0 is another, Zdiff with it must pass too. Its
+    coupling is the section's, not measured there: never a fail."""
+    along = [_differing(zdiff_ohm=102.0), _differing(**change)]
+    pair = PR.pair_doc(_result(sections=[_section(differing=along)]))
+    (z,) = _items(pair, "zdiff_ohm")
+    assert z["verdict"] == pair["verdict"] == verdict and z["value"] == 101.2 and words in z["reason"]
+    assert verdict == "pass" or "CLK_N" in z["reason"]
+    bad = PR.pair_doc(_result(sections=[_section(zdiff_ohm=130.0, differing=along)]))
+    assert bad["verdict"] == "fail"
+
+
+def test_the_text_joins_the_lengths_inside_coupled_sections(tmp_path):
+    """Three rows only longer inside a section: one line with their number and sums; each stays in the
+    document and the CSV. A pad and an end not judged keep their lines."""
+    rows = [_apart(start_mm=k, end_mm=k + 1.0, uncoupled_p_mm=0.0, uncoupled_n_mm=0.25, zdiff_ohm=None,
+                   listed=PR.INSIDE) for k in range(3)]
+    rows += [_apart(zdiff_ohm=None, listed="over a pad"),
+             _apart(zdiff_ohm=None, blocking=["5 mm of N have no partner"])]
+    doc = PR.pair_summary([PR.pair_doc(_result(apart=rows))], [], ["CLK"])
+    lines = [x for x in PR.pair_text(doc) if "(uncoupled)" in x and "_ohm" not in x]
+    assert len(lines) == 3
+    assert "3 of the sections 1..3 (uncoupled): 0 mm of P and 0.75 mm of N in all" in lines[0]
+    assert PR.INSIDE in lines[0] and "over a pad" in lines[1]
+    assert len(doc["pairs"][0]["profile"]) == 6
+    out = list(csv.reader(open(PR.write_pair_csv(doc, tmp_path / "v.csv"), encoding="utf-8")))
+    assert [r[1] for r in out].count("uncoupled") == 5
+    note = doc["pairs"][0]["verdict_note"]
+    assert "2 mm of P and 2 mm of N over pads" in note and "0 mm of P and 0.75 mm of N" in note
+
+
 def test_a_common_mode_limit_judges_the_apart_stretch_too():
     lim = {**LIMITS, "zcm_min_ohm": 30.0}
     pair = PR.pair_doc(_result(limits=lim, apart=[_apart()]))

@@ -9,6 +9,8 @@ What is judged, only against the pair's own ``limits`` (``si: pairs: limits``):
   unequal members (their impedances are an approximation whose own error is not known) is not judged,
   with the reason. A section under ``signal_integrity.SHORT_STRETCH_MM`` that nothing blocks is listed
   and never judged.
+  A section passes only if each line's own Z0 along it (extracted alone) would too: a section goes on across
+  a bend, where up to about a millimetre of the outer line is in none of its cuts.
 * each stretch where P, N or both run alone, at one distance from the two drivers, by the same rule: Zdiff =
   Z0(P) + Z0(N), Zcm = the two in parallel, with both errors. A side without a reliable Z0, or a stretch of
   one line where the other has already ended, is not judged, with its length. Short is the whole stretch, not
@@ -129,7 +131,7 @@ class PairSection:
     """One coupled section: its span on P in mm from P's driver, its copper and its impedances with their
     absolute errors (None: not computed). ``blocking``: why it cannot be judged whatever its error.
     ``path``: which of P's paths it is on (a line with series parts or branches has several).
-    ``error_reason``: why the errors are no bound."""
+    ``error_reason``: why the errors are no bound. ``differing``: where a line's own Z0 is another."""
     index: int
     start_mm: float
     end_mm: float
@@ -148,6 +150,27 @@ class PairSection:
     symmetric: bool
     blocking: List[str] = field(default_factory=list)
     path: Optional[int] = None
+    error_reason: str = ""
+    differing: List["PairDiffering"] = field(default_factory=list)
+
+
+@dataclass
+class PairDiffering:
+    """A stretch of ``line`` inside a coupled section (mm from its own driver) where the line's own Z0 is not
+    the section's ``section_z0_ohm``: copper the section's cuts did not see. Zdiff and Zcm there with that
+    Z0 and the section's coupling, and their absolute errors. ``run_mm``, ``error_reason``: as
+    :class:`PairApart`'s."""
+    line: str
+    start_mm: float
+    end_mm: float
+    run_mm: float
+    z0_ohm: Optional[float]
+    section_z0_ohm: float
+    zdiff_ohm: Optional[float] = None
+    zcm_ohm: Optional[float] = None
+    zdiff_error_ohm: Optional[float] = None
+    zcm_error_ohm: Optional[float] = None
+    error_reliable: bool = False
     error_reason: str = ""
 
 
@@ -293,6 +316,23 @@ def _limit(limits: Mapping[str, Optional[float]], low_key: Optional[str], high_k
 
 
 Stretch = Union[PairSection, PairApart]
+#: ``PairApart.listed`` of what a line is longer by inside a coupled section.
+INSIDE = "longer than the other line inside a coupled section, which has its impedance"
+
+
+def _differs(s: PairSection, z: str, low: Optional[float], high: Optional[float]) -> str:
+    """Why a section that passes is not judged all the same: Zdiff or Zcm (``z``) with a line's own Z0 is not
+    inside the limits somewhere along it ("": nowhere). Never a fail: the coupling there is not measured."""
+    for x in s.differing:
+        if x.run_mm < SHORT_STRETCH_MM:
+            continue
+        verdict, reason = judge_band(getattr(x, f"{z}_ohm"), getattr(x, f"{z}_error_ohm"), x.error_reliable,
+                                     low, high, unit="ohm", error_reason=x.error_reason)
+        if verdict != PASS:
+            alone = "" if x.z0_ohm is None else (f"{x.line} alone has {_amount(x.z0_ohm, 'ohm')} for the "
+                                                 f"section's {_amount(x.section_z0_ohm, 'ohm')}: ")
+            return f"{x.line} at {x.start_mm:.4g} to {x.end_mm:.4g} mm: {alone}{reason}"
+    return ""
 
 
 def _is_short(s: Stretch) -> bool:
@@ -328,6 +368,9 @@ def _section_entries(r: PairResult) -> Tuple[List[Dict[str, Any]], List[str]]:
                                          blocking=blocking, error_reason=s.error_reason)
             if r.super_quick:
                 verdict, reason = NOT_JUDGED, SUPER_QUICK_REASON
+            elif not apart and verdict == PASS:
+                reason = _differs(s, z, low, high)
+                verdict = NOT_JUDGED if reason else PASS
             elif apart and reason:
                 reason = f"P and N apart, {s.start_mm:.4g} to {s.end_mm:.4g} mm from the drivers: {reason}"
             own[k].append(verdict)
@@ -432,8 +475,9 @@ def _not_covered(r: PairResult) -> str:
     """The uncoupled lengths to the first receiver that no impedance limit judges, by why."""
     first = r.p.receivers[0] if r.p.receivers else ""
     said = []
-    for what, of in (("over pads, vias and branches or beside the other line in a judged section",
-                      [s for s in r.apart if s.listed]),
+    for what, of in (("over pads, vias and branches", [s for s in r.apart if s.listed not in ("", INSIDE)]),
+                     ("longer than the other line inside coupled sections",
+                      [s for s in r.apart if s.listed == INSIDE]),
                      (f"in stretches under {SHORT_STRETCH_MM:g} mm",
                       [s for s in r.apart if not s.listed and _is_short(s)])):
         p, n = (math.fsum(getattr(s, k) for s in of if s.receiver in ("", first))
@@ -563,6 +607,15 @@ def _apart_text(s: Mapping[str, Any]) -> str:
             + (", short stretch, not judged" if s["verdict"] == SHORT else ""))
 
 
+def _inside_text(rows: Sequence[Mapping[str, Any]]) -> str:
+    """The lengths only listed inside coupled sections, joined on one line."""
+    first, last = rows[0]["index"], rows[-1]["index"]
+    p, n = (math.fsum(s[f"uncoupled_{x}_mm"] for s in rows) for x in "pn")
+    which = f"section {first}" if first == last else f"{len(rows)} of the sections {first}..{last}"
+    return (f"  {which} (uncoupled): {_num(p)} mm of P and {_num(n)} mm of N in all: {INSIDE}, "
+            "only listed")
+
+
 def _pair_lines(p: Mapping[str, Any]) -> List[str]:
     """One solved pair's lines."""
     a, b = p["p"], p["n"]
@@ -575,7 +628,12 @@ def _pair_lines(p: Mapping[str, Any]) -> List[str]:
            f"{_num(p['uncoupled_length_n_mm'])} mm"]
     if p.get("across_parts"):
         out.append("  across the pair: " + ", ".join(_part_text(x) for x in p["across_parts"]))
+    inside = [s for s in p["profile"] if s.get("note") == INSIDE]
     for s in p["profile"]:
+        if s.get("note") == INSIDE:
+            if s is inside[0]:
+                out.append(_inside_text(inside))
+            continue
         if not s["coupled"]:
             out.append(_apart_text(s))
             continue

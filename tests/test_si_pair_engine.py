@@ -302,6 +302,81 @@ def test_coupled_and_uncoupled_lengths_make_the_line(tmp_path, board):
     _adds_up(pair)
 
 
+def _detour(up, *, wide=0.2, tail=0.0, at=12.0, end=30.0, slope=1.0):
+    """P straight, 30 mm; N 0.2 mm beside it, away by ``up`` from x = ``at`` (its slopes rise ``slope`` per
+    mm), 6 mm along there ``wide`` wide, back beside P to ``end``, and ``tail`` further than P."""
+    b = SY.SyntheticBoard("pair", SY.four_layer_stackup(copper=(0.035,) * 4, diel=(0.2,) * 3, er=4.5))
+    far = at + up / slope
+    n = [(0.0, -0.2), (at, -0.2), (far, -0.2 - up), (far + 6.0, -0.2 - up), (far + 6.0 + up / slope, -0.2),
+         (end + tail, -0.2)]
+    for pin, net, line in (("1", "CLK_P", [(0.0, 0.2), (end, 0.2)]), ("2", "CLK_N", n)):
+        b.square_pad("U3", pin, net, *line[0], 0.1, layers=(F,), value="DRIVER")
+        for k, (p, q) in enumerate(zip(line, line[1:])):
+            b.track(net, F, wide if net == "CLK_N" and k == 2 else 0.2, p, q)
+        b.square_pad("U4", pin, net, *line[-1], 0.1, layers=(F,), value="RECEIVER")
+    SY._si_plane(b, IN1, (-10.0, -20.0, end + tail + 10.0, 15.0), holes=())
+    return b.snapshot()
+
+
+#: 107 ohm coupled, 130 apart; to 149 with the errors, where N still comes back and P is beside its end.
+DETOUR_LIMITS = {"zdiff_min_ohm": 90.0, "zdiff_max_ohm": 150.0}
+
+
+@pytest.mark.parametrize("solve", [False, True])
+def test_a_detour_in_the_middle_does_not_hold_back_the_coupled_end(tmp_path, solve):
+    """N is 3 to 4 mm longer by a detour out of P's reach. Its end lies past P's length but beside P, in a
+    coupled section: listed. The detour is judged from the two lines' own Z0, and all of it passes."""
+    (pair,) = _pair(tmp_path, _detour(5.0), quick=True, solve=solve, limits=DETOUR_LIMITS)["pairs"]
+    assert pair["n"]["length_mm"] - pair["p"]["length_mm"] > 3.0
+    p_ends = pair["p"]["length_mm"] - 1e-6
+    past = [s for s in pair["profile"] if not s["coupled"] and s["start_mm"] >= p_ends]
+    assert past and all(s["note"] and s["verdict"] == "" for s in past)
+    away = [v for v in pair["verdicts"] if v["item"] == "zdiff_ohm" and not v["coupled"]]
+    assert away and all(v["value"] == pytest.approx(130.5, rel=0.01) for v in away)
+    assert {v["verdict"] for v in pair["verdicts"]} == {"pass"} and pair["verdict"] == "pass"
+    _adds_up(pair)
+
+
+def test_a_detour_outside_the_limit_is_still_a_fail(tmp_path):
+    """The 6 mm of N away from P 0.9 mm wide: with P they are under 99 ohm, a limit the coupled part keeps."""
+    (pair,) = _pair(tmp_path, _detour(5.0, wide=0.9), quick=True,
+                    limits=dict(DETOUR_LIMITS, zdiff_min_ohm=99.0))["pairs"]
+    failed = [v for v in pair["verdicts"] if v["verdict"] == "fail"]
+    assert pair["verdict"] == "fail" and failed and not any(v["coupled"] for v in failed)
+    assert not any(v["verdict"] == "fail" for v in pair["verdicts"] if v["coupled"])
+
+
+@pytest.mark.parametrize("board", [_detour(5.0, tail=1.0), _snapshot(extra=1.0), _detour(8.0, end=34.0)],
+                         ids=["after a detour", "straight", "still away"])
+def test_a_line_that_ends_alone_is_no_pass(tmp_path, board):
+    """N goes on 1 mm past P's end, after a detour or without one; and a detour of which P's length ends
+    before N is back in reach."""
+    (pair,) = _pair(tmp_path, board, quick=True, limits=DETOUR_LIMITS)["pairs"]
+    held = [v for v in pair["verdicts"] if v["verdict"] != "pass"]
+    assert pair["verdict"] == "not_judged" and held
+    assert all("mm of CLK_N have no partner" in v["reason"] for v in held)
+
+
+@pytest.mark.parametrize("neck, verdict", [(0.2, "pass"), (0.08, "not_judged")])
+def test_a_neck_at_a_bend_is_not_hidden_in_the_section_around_it(tmp_path, neck, verdict):
+    """A 90 degree turn of two corners: the coupled section goes on across it, and 0.4 mm of N, the outer
+    line, lie in its span and in none of its cuts. N 0.08 mm wide there has 90 ohm for the section's 64."""
+    b = SY.SyntheticBoard("pair", SY.four_layer_stackup(copper=(0.035,) * 4, diel=(0.2,) * 3, er=4.5))
+    t = 0.4 * math.tan(math.pi / 8)
+    for pin, net, line in (("1", "CLK_P", [(0.0, 0.2), (10.0, 0.2), (10.05, 0.25), (10.05, 15.0)]),
+                           ("2", "CLK_N", [(0.0, -0.2), (10.0 + t, -0.2), (10.45, 0.25 - t), (10.45, 15.0)])):
+        b.square_pad("U3", pin, net, *line[0], 0.1, layers=(F,), value="DRIVER")
+        for k, (p, q) in enumerate(zip(line, line[1:])):
+            b.track(net, F, neck if net == "CLK_N" and k == 1 else 0.2, p, q)
+        b.square_pad("U4", pin, net, *line[-1], 0.1, layers=(F,), value="RECEIVER")
+    SY._si_plane(b, IN1, (-10.0, -15.0, 30.0, 30.0), holes=())
+    (pair,) = _pair(tmp_path, b.snapshot(), quick=True,
+                    limits={"zdiff_min_ohm": 95.0, "zdiff_max_ohm": 125.0})["pairs"]
+    own = [v for v in pair["verdicts"] if v["item"] == "zdiff_ohm" and v["coupled"]]
+    assert [v["verdict"] for v in own] == [verdict]
+    assert neck == 0.2 or ("CLK_N alone has 90" in own[0]["reason"] and "above 125" in own[0]["reason"])
+
+
 @pytest.mark.parametrize("off_mm, verdict", [(0.0, "pass"), (3e-4, "not_judged")])
 def test_a_bend_is_no_fail_of_lines_that_stay_side_by_side(tmp_path, off_mm, verdict):
     """An exact 45 degree bend leaves nothing uncoupled. With N's corner 0.3 um off, the coupling leaves
