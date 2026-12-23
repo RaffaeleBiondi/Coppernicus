@@ -122,6 +122,7 @@ class GroupPlan:
     fixed: Optional[Tuple[Move, ...]] = None
     why_not: Dict[str, str] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+    largest_swing_v: Optional[float] = None    # of every net that may switch, set by the ranking
 
     @property
     def name(self) -> str:
@@ -132,9 +133,10 @@ class GroupPlan:
 class PreparedGroup:
     """A group's coupled circuits, before its transients. ``thresholds``: corner -> receiver -> its
     ``si_verdicts.Thresholds`` or None; ``transient``: the estimate, keys as ``si solve``'s; ``engine``: what
-    :func:`_solve_run` needs. ``hidden``: aggressor -> the nets between it and the victim that are not in the
-    circuit; ``doubts``: what may be missing from it; ``coupling_errors``: net -> the errors of its near-end
-    and far-end noise from its coupled sections and whether they are bounds (None: the ranking's stand)."""
+    :func:`_solve_run` needs. ``hidden``: aggressor -> the nets between it and the victim, at 0 V there;
+    ``doubts``: what may be missing from the circuit; ``coupling_errors``: net -> the errors of its near-end
+    and far-end noise from its coupled sections and whether they are bounds (None: the ranking's stand);
+    ``pads_vias_v``: :func:`_pads_vias`."""
     thresholds: Dict[str, Dict[str, Any]]
     transient: Dict[str, Any]
     levels_v: Tuple[float, float]              # the victim driver's low and high
@@ -146,6 +148,7 @@ class PreparedGroup:
     hidden: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
     doubts: List[str] = field(default_factory=list)
     coupling_errors: Optional[Dict[str, Tuple[float, float, bool]]] = None
+    pads_vias_v: Optional[float] = None
 
 
 @dataclass
@@ -262,12 +265,14 @@ def _rank(ctx: Context, plan: GroupPlan) -> AggressorRanking:
         raise S.ChannelBlocked(E.SI_CHANNEL_BLOCKED, f"channel {plan.victim.name} has no track to rank along")
     at = {leg.index: k for k, leg in enumerate(legs)}
     other = plan.config.other_nets
+    others = (None if other is None or not other.confirmed
+              else Drive(other.swing_v, other.edge_10_90_s / 0.8, "other_nets of the group", False))
+    plan.largest_swing_v = max(d.swing_v for d in (others or victim, *drives.values()))
     ranking = rank_aggressors(
         [PathCutter(ctx.board, leg.graph, leg.path, plan.victim.references, ctx.stackup,
                     cancelled=ctx.cancelled) for leg in legs], victim,
         channels={n: name for name, p in plan.usable.items() for n in p.nets}, drives=drives,
-        other_nets=(None if other is None or not other.confirmed
-                    else Drive(other.swing_v, other.edge_10_90_s / 0.8, "other_nets of the group", False)),
+        other_nets=others,
         quiet_nets=plan.config.quiet_nets, max_aggressors=min(plan.config.max_aggressors, MAX_MEMBERS - 1),
         victim_nets=plan.victim.nets,
         routes=[r for r in ([at[i] for i in x.legs if i in at] for x in plan.victim.routes) if r],
@@ -281,7 +286,7 @@ def _rank(ctx: Context, plan: GroupPlan) -> AggressorRanking:
 
 def _between(ctx: Context, plan: GroupPlan, names: Sequence[str]) -> Dict[str, Tuple[str, ...]]:
     """Aggressor -> the nets between it and the victim that are not in ``names``' circuit, on the planned
-    lines; nothing is solved. One the geometry does not tell is left out (:func:`_prepare` then says so)."""
+    lines; nothing is solved."""
     plans = {plan.victim.name: plan.victim, **{n: plan.usable[n] for n in names}}
     geometry = G.side_by_side(ctx, {n: (p, G.planned_lines(p)) for n, p in plans.items()})
     found = {n: G.lines_between(geometry, plan.victim.name, n) for n in names}
@@ -312,6 +317,12 @@ def _coupling_errors(coupled: G.Coupled, victim: str, drives: Mapping[str, Drive
             if name in drives else (None, None, False) for (name, net), paths in lines.items()}
 
 
+def _pads_vias(coupled: G.Coupled, victim: str) -> Optional[float]:
+    """The noise coupled at the pads and vias and along the victim's track in no coupled section (V, at an
+    open receiver), which the circuit does not have. None: not known, so nothing passes."""
+    return None
+
+
 def _prepare(ctx: Context, plan: GroupPlan, chosen: Sequence[str], held: Sequence[str],
              specs: Sequence[RunSpec], drives: Mapping[str, Drive]) -> PreparedGroup:
     """The victim, the chosen aggressors and the lines held between them extracted, coupled and built into one
@@ -329,14 +340,11 @@ def _prepare(ctx: Context, plan: GroupPlan, chosen: Sequence[str], held: Sequenc
             b.text = f"channel {name}: {b.text}"
             raise
     coupled = G.couple(ctx, plan.name, {n: (r.plan, G.built_lines(r)) for n, r in channels.items()})
-    inside = {n for r in channels.values() for n in r.plan.nets}
     doubts, hidden = list(coupled.doubts), {}
     for name in chosen:
         nets = G.lines_between(coupled.geometry, victim, name)
-        if nets is None:
-            doubts.append(f"{name}: the lines between it and the victim are not known")
-        elif set(nets) - inside:
-            hidden[name] = tuple(n for n in nets if n not in inside)
+        if nets:                                   # a member's net too: it is not coupled where it is between
+            hidden[name] = nets
     stubs = (math.fsum(x.path.track_length_mm for x in G.built_lines(channels[victim]))
              - math.fsum(leg.path.track_length_mm for leg in plan.victim.legs))
     if stubs > 1e-3:
@@ -358,7 +366,7 @@ def _prepare(ctx: Context, plan: GroupPlan, chosen: Sequence[str], held: Sequenc
     return PreparedGroup(
         thresholds={c: dict(G.view(channels[victim], c).thresholds) for c in corners}, transient=transient,
         levels_v=(first.v_low_v, first.v_high_v), order=order, hidden=hidden, doubts=doubts,
-        coupling_errors=_coupling_errors(coupled, victim, drives),
+        coupling_errors=_coupling_errors(coupled, victim, drives), pads_vias_v=_pads_vias(coupled, victim),
         sections=[{"index": s.index, "length_mm": s.length_mm, "members": [x.member for x in s.spans],
                    "spans": [x._asdict() for x in s.spans], "how": d["how"]}
                   for s, d in zip(coupled.geometry.sections, built.sections, strict=True)],
@@ -959,7 +967,7 @@ def _aggressor_doc(g: _Group, item: Any) -> Dict[str, Any]:
         if p.hidden.get(item.channel):
             more["hidden_by"] = list(p.hidden[item.channel])
             reason = "; ".join(x for x in (reason, f"behind {', '.join(more['hidden_by'])}, which is not "
-                                           "simulated: its whole estimate counts as an error") if x)
+                                           "coupled there: its whole estimate counts as an error") if x)
         if p.coupling_errors is not None:
             near, far, sure = p.coupling_errors.get(item.net, (None, None, False))
             more.update(coupling_next_error_v=near, coupling_fext_error_v=far, coupling_error_reliable=sure)
@@ -1024,7 +1032,8 @@ def _group_document(g: _Group, csv_path: Path, super_quick: bool, find_only: boo
         aggressors=aggressors, max_aggressors=cfg.max_aggressors, left_out_total_v=ranking.left_out_total_v,
         unseen_bound_v=ranking.unseen_bound_v, runs=g.runs, thresholds=thresholds,
         sections=[] if g.prepared is None else g.prepared.sections, limit_v=cfg.limits.noise_peak_v,
-        stripline=g.stripline,
+        stripline=g.stripline, largest_swing_v=plan.largest_swing_v,
+        pads_vias_v=None if g.prepared is None else g.prepared.pads_vias_v,
         super_quick=super_quick, find_only=find_only, assumptions=assumptions, doubts=doubts,
         added_lines=[{"channel": n, "nets": list(plan.usable[n].nets), "switches": n in g.chosen,
                       "beside": list(beside)} for n, beside in g.added.items()],

@@ -119,17 +119,11 @@ def couple(ctx: Context, name: str, members: Mapping[str, Tuple[S.ChannelPlan, S
     return Coupled(geometry, tuple(matrices), _doubts(first, geometry, matrices))
 
 
-def lines_between(geometry: Any, first: str, other: str) -> Optional[Tuple[str, ...]]:
-    """The nets of the lines that are no member and run between two members, in any of their sections: held at
-    0 V in the cuts, they hide most of the coupling. None when the geometry does not say."""
-    out: Dict[str, None] = {}
-    for s in geometry.sections:
-        if {first, other} <= {x.member for x in s.spans}:
-            found = getattr(s, "nets_between", None)
-            if found is None:
-                return None
-            out.update(dict.fromkeys(found(first, other) if callable(found) else found))
-    return tuple(out)
+def lines_between(geometry: Any, first: str, other: str) -> Tuple[str, ...]:
+    """The nets between two members in any of their sections: held at 0 V in the cuts, they hide most of the
+    coupling. One can be a member's elsewhere, not coupled there."""
+    return tuple(dict.fromkeys(b.net for s in geometry.sections for b in s.between
+                               if {first, other} == set(b.members)))
 
 
 def _numbered(g: Any, numbers: Mapping[str, Sequence[int]]) -> Any:
@@ -146,13 +140,20 @@ def _numbered(g: Any, numbers: Mapping[str, Sequence[int]]) -> Any:
 
 
 def _doubts(first: str, geometry: Any, matrices: Sequence[Any]) -> Tuple[str, ...]:
-    out = [f"coupling that may be missing: {t}" for t in (*geometry.issues, *geometry.warnings)]
-    open_ = [s for s, m in zip(geometry.sections, matrices) if m.error_reliable is not True]
-    if open_:
+    """What may be missing or wrong in the coupling. Not a net between ``first`` and another member: that
+    member then counts with its whole estimate (:func:`lines_between`)."""
+    counted = tuple(f"net {b.net} lies between {' and '.join(b.members)} over "
+                    for s in geometry.sections for b in s.between if first in b.members)
+    out = [f"coupling that may be missing: {t}" for t in (*geometry.issues, *geometry.warnings)
+           if not t.startswith(counted)]
+    unsure = [(s, m) for s, m in zip(geometry.sections, matrices) if m.error_reliable is not True]
+    if unsure:
+        open_, why = [s for s, _ in unsure], dict.fromkeys(m.reason for _, m in unsure if m.reason)
         beside = dict.fromkeys(x.member for s in open_ for x in s.spans if x.member != first)
         mm = math.fsum(s.length_mm for s in open_)
         out.append(f"the coupling's error is not a bound on {len(open_)} of {len(geometry.sections)} coupled "
-                   f"section(s), {mm:.4g} mm beside {', '.join(beside)}")
+                   f"section(s), {mm:.4g} mm beside {', '.join(beside)}"
+                   + (f" ({'; '.join(why)})" if why else ""))
     return tuple(out)
 
 

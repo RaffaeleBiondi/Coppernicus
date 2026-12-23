@@ -111,7 +111,8 @@ class Fake:
         steps = HUGE if self.exceeds else 100
         return XT.PreparedGroup({s.corner: dict.fromkeys(pins, th) for s in specs},
                                 {"steps": steps, "exceeds_steps": self.exceeds, "exceeds_memory": False,
-                                 "text": f"transients: {steps} grid steps"}, (0.0, 3.3), **self.more)
+                                 "text": f"transients: {steps} grid steps"}, (0.0, 3.3),
+                                **{"pads_vias_v": 0.0, **self.more})
 
     def solve(self, ctx, prepared, spec, first, confirm_large):
         if isinstance(self.fail, BaseException):
@@ -376,7 +377,7 @@ def test_an_aggressor_behind_a_line_not_simulated_never_passes_on_the_simulation
     engine.more = {"hidden": {"AGG1": ("X",)}}
     (g,) = _solve(project(_config(limits=SiCrosstalkLimits(0.3))), tmp_path)["groups"]
     a = g["aggressors"][0]
-    assert a["hidden_by"] == ["X"] and "behind X, which is not simulated" in a["reason"]
+    assert a["hidden_by"] == ["X"] and "behind X, which is not coupled there" in a["reason"]
     assert g["hidden_aggressors"][0]["noise_v"] == pytest.approx(2 * (0.1 + 0.05) + 4 * 0.001)
     assert g["verdict"] == "not_judged" and "straddles" in g["not_judged"][0]["reason"]
 

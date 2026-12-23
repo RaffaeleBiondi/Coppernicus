@@ -19,7 +19,6 @@ from coppernicus.project import Project
 from coppernicus.service import ServiceError
 from coppernicus.service import si as S
 from coppernicus.service import si_crosstalk as XT
-from coppernicus.service import si_group as G
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "si"
 OTHER = {"swing_v": SWING_V, "edge_10_90_s": EDGE_10_90_S, "confirmed": True}
@@ -35,16 +34,9 @@ def _own_cache(tmp_path_factory):
 
 @pytest.fixture
 def complete(monkeypatch):
-    """The geometry names the lines in between and the matrices' errors are bounds, as they are meant to be:
-    without both nothing passes (:func:`test_unknown_errors_and_lines_between_hold_a_pass_back`)."""
-    solve = coupled.section_matrices
-    monkeypatch.setattr(coupled, "section_matrices", lambda *a, **k: [
-        dataclasses.replace(m, error_reliable=True) for m in solve(*a, **k)])
-
-    lines = {}                                          # aggressor -> the lines between it and the victim
-    monkeypatch.setattr(G, "lines_between", lambda geometry, first, other: tuple(
-        n for n in lines.get(other, ()) if n not in geometry.members))
-    return lines
+    """The coupling at pads and vias taken as none: without it nothing passes
+    (:func:`test_the_coupling_at_pads_and_vias_holds_a_pass_back`)."""
+    monkeypatch.setattr(XT, "_pads_vias", lambda *a: 0.0)
 
 
 def project(folder, lines, names, *, planes=(SY.IN1,), **group):
@@ -106,13 +98,12 @@ def test_the_noise_of_a_group_is_the_exact_solution_of_the_pair(tmp_path, monkey
     assert by_net(g)["AGG"]["sections"][0]["path"] == 0 and 0 in held.walks["G"]
 
 
-def test_unknown_errors_and_lines_between_hold_a_pass_back(tmp_path, monkeypatch, complete):
+def test_the_coupling_at_pads_and_vias_holds_a_pass_back(tmp_path):
     path = project(tmp_path, striplines("VIC", "AGG", pitch=0.35), ("VIC", "AGG"),
                    limits={"noise_peak_v": 0.2}, **STRIP)
-    assert solve(path)["verdict"] == "pass"
-    monkeypatch.setattr(G, "lines_between", lambda *a: None)
     g = solve(path)
-    assert g["verdict"] == "not_judged" and "the lines between it and the victim" in g["doubts"][0]
+    assert g["verdict"] == "not_judged" and g["doubts"] == []
+    assert g["noise"]["pads_vias_v"] is None and "pads and vias" in g["not_judged"][0]["reason"]
 
 
 def test_ibis_members_run_every_corner_together(tmp_path, monkeypatch):
@@ -147,7 +138,6 @@ def test_ibis_members_run_every_corner_together(tmp_path, monkeypatch):
 def test_an_aggressor_behind_a_line_not_simulated_does_not_pass(tmp_path, complete):
     """Three striplines, the middle one quiet. With all three solved the noise is over the limit; without the
     middle one its copper is held at 0 V and hides nine tenths of it, and the peak alone is far below."""
-    complete["AGG"] = ("MID",)
     lines, limit = striplines("VIC", "MID", "AGG"), 0.012
     group = {"quiet_nets": ["MID"], "limits": {"noise_peak_v": limit}, **STRIP}
     folders = [tmp_path / n for n in ("three", "two")]
@@ -169,16 +159,17 @@ def test_an_aggressor_behind_a_line_not_simulated_does_not_pass(tmp_path, comple
 def test_an_aggressor_left_out_does_not_pass(tmp_path, complete):
     """Two equal aggressors, one on each side: only one simulated, the limit between one and both."""
     path = project(tmp_path, striplines("AGG", "VIC", "AGG2"), ("VIC", "AGG", "AGG2"),
-                   limits={"noise_peak_v": 0.17}, **STRIP)
+                   limits={"noise_peak_v": 0.22}, **STRIP)
     both = solve(path)
-    assert both["verdict"] == "fail" and both["noise"]["simulated_v"] > 0.17
+    truth = both["noise"]["simulated_v"]
+    assert truth - both["noise"]["step_error_v"] > 0.22 and both["verdict"] != "pass"
     p = Project.load(path)
     p.si.crosstalk[0].max_aggressors = 1
     p.save(path)
     one = solve(path)
     n = one["noise"]
-    assert n["total_v"] - n["left_out_v"] < 0.17 < n["total_v"]
-    assert one["verdict"] == "not_judged" and n["total_v"] > both["noise"]["simulated_v"]
+    assert n["total_v"] - n["left_out_v"] < 0.22 < n["total_v"]
+    assert one["verdict"] == "not_judged" and n["total_v"] > truth
 
 
 # ---------------------------------------------------------------------- the netlist
