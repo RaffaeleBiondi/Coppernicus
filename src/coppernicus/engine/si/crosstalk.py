@@ -141,6 +141,7 @@ from coppernicus.engine.si.coupled import (
     LineHeight,
     coupling,
     line_heights,
+    turn_kb,
 )
 from coppernicus.engine.si.extract import (
     COARSE_LEVELS,
@@ -1351,6 +1352,31 @@ def coupled_lengths(geometry: CoupledGeometry, victim: Optional[str] = None) -> 
             if mine is not None and x.member != mine.member:
                 out.setdefault(s.net_of[x.member], []).append((mine.path, mine.start_mm, mine.end_mm))
     return out
+
+
+def turns_open_end_v(geometry: CoupledGeometry, matrices: Sequence[GroupMatrices], victim: str,
+                     drives: Mapping[str, Optional[Drive]]) -> Optional[float]:
+    """The most (V) that the coupling at bends that is in no section (``geometry.turns``) puts on an open
+    receiver of ``victim``, peak on peak: each turn's near-end and far-end noise doubled there, both by
+    :func:`~coppernicus.engine.si.coupled.turn_kb`. ``drives``: the members that switch; None: a drive that is
+    not known, and then neither is the sum. The stretches passed twice are in :func:`outside_sections` too, as
+    every stretch of the victim that no section holds, but there by the distance across the cut, which is up
+    to 1.4 times the distance to the other line: counted in both, more and never less."""
+    parts = []
+    for t in geometry.turns:
+        names = {x.member for x in t.at}
+        other = next(iter(names - {victim}), None)
+        if victim not in names or other not in drives:
+            continue
+        drive = drives[other]
+        if drive is None:
+            return None
+        kb, slow = turn_kb(t, matrices, victim, other)
+        trip = 2.0 * slow * t.length_mm * 1e-3
+        share = 1.0 if drive.rise_s <= 0 else trip / drive.rise_s
+        near, far = kb * min(1.0, share), min(0.5, kb * share)
+        parts.append(2.0 * drive.swing_v * (near + far))
+    return math.fsum(parts)
 
 
 def _joined(stretches: Iterable[Tuple[float, float]]) -> List[Tuple[float, float]]:
