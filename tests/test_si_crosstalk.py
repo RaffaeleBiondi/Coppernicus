@@ -4,9 +4,11 @@ synthetic boards (F.Cu lines over a GND plane, the 0.2 mm dielectrics of ``syn.s
 
 import dataclasses
 import math
+import time
 
 import numpy as np
 import pytest
+import shapely
 from shapely.geometry import box
 from si_refs import crosstalk as ref
 from test_si_coupled import _exact_ends
@@ -20,7 +22,7 @@ from coppernicus.engine.si import transient as tr
 from coppernicus.engine.si.circuit import MTL, Circuit, Resistor, Step, VoltageSource
 from coppernicus.engine.si.coupled import coupled_geometry
 from coppernicus.engine.si.crosstalk import coupled_lengths
-from coppernicus.engine.si.sections import PathCutter
+from coppernicus.engine.si.sections import PathCutter, _arc_of
 from coppernicus.engine.si.topology import net_graph
 from coppernicus.engine.solve import Cancelled
 from coppernicus.engine.synthetic import IN1, IN2, B, F, SyntheticBoard
@@ -749,3 +751,109 @@ def test_the_window_counts_from_the_plane_the_line_faces(cache):
     assert not _rank(board(B), cache, settings=every, window_mm=6.0).items
     assert not _rank(board(IN1), cache, settings=every).items
     assert coupled.NO_FACING_PLANE in _rank(board(None), cache, settings=every).unsure  # never a pass
+
+
+# ---- where a net can pick up noise unseen ------------------------------------------------------------------
+
+
+def _elsewhere(board):
+    c = _cutter(board)
+    nets = sorted({t.net for t in board.tracks} - {"SIG", "GND"})
+    return K._elsewhere_mm([c], [_places(board)], nets, {"SIG"})
+
+
+def _elsewhere_by_areas(board, chord_rad=math.pi / 300):
+    """The same by areas: each line buffered finely, the buffers merged."""
+    def line(start, mid, end):
+        if mid is None:
+            return shapely.LineString([start, end])
+        (cx, cy), r, first, sweep = _arc_of(start, mid, end)
+        at = first + sweep * np.linspace(0, 1, max(2, math.ceil(abs(sweep) / chord_rad)) + 1)
+        return shapely.LineString(np.c_[cx + r * np.cos(at), cy + r * np.sin(at)])
+    half = _places(board)[0].cut.window_mm[1] / 2
+    seen = line((0.0, 0.0), None, (30.0, 0.0)).buffer(half, quad_segs=256)
+    lines = [(t.net, line(t.start, t.mid, t.end)) for t in board.tracks if t.net not in ("SIG", "GND")]
+    out = {}
+    for net in {n for n, _ in lines}:
+        mine = shapely.union_all([g for n, g in lines if n == net]).difference(seen)
+        near = shapely.union_all([g.buffer(half, quad_segs=256) for n, g in lines if n != net])
+        length = mine.intersection(near).length
+        out[net] = length if length >= half else 0.0
+    return out
+
+
+def _random_tracks(b, seed, count, nets, arcs):
+    r = np.random.default_rng(seed)
+    for _ in range(count):
+        p = r.uniform([-10.0, -20.0], [70.0, 20.0])
+        q = p + r.normal(0, 2, 2)
+        net, layer = f"R{r.integers(nets)}", (F, B)[r.integers(2)]
+        if r.random() < arcs:
+            m = (p + q) / 2 + r.uniform(0.05, 0.5) * np.array([p[1] - q[1], q[0] - p[0]])
+            b.arc(net, layer, 0.15, tuple(p), tuple(m), tuple(q))
+        else:
+            b.track(net, layer, 0.15, tuple(p), tuple(q))
+
+
+@pytest.mark.parametrize("arcs", [0.0, 0.5])
+def test_the_length_elsewhere_is_that_of_the_areas(arcs):
+    board = _board(extra=lambda b: _random_tracks(b, 5, 150, 10, arcs))
+    got, want = _elsewhere(board), _elsewhere_by_areas(board)
+    assert set(got) == set(want) and max(got.values()) > 20
+    for net, mm in got.items():         # an arc's chords reach a little further: never too short
+        assert -1e-4 <= mm - want[net] <= (1e-3 if arcs == 0 else 2e-2), net
+
+
+def test_the_length_elsewhere_of_a_track_drawn_twice_and_across_the_window():
+    """A runs off along the line with B beside it: counted from the window's end, and only once."""
+    def pair(b):
+        for x0, x1 in ((5.0, 80.0), (5.0, 80.0), (60.0, 20.0), (40.0, 90.0)):
+            b.track("A", F, WIDTH, (x0, 1.0), (x1, 1.0))
+        b.track("B", F, WIDTH, (30.0, 2.0), (70.0, 2.0))
+        b.track("B", F, WIDTH, (70.0, 2.0), (70.0, 2.0))         # no length
+        b.track("ALONE", F, WIDTH, (0.0, 30.0), (60.0, 30.0))
+    got, half = _elsewhere(_board(extra=pair)), 3.0
+    first, last = 30.0 + math.sqrt(half ** 2 - 1), 70.0 + math.sqrt(half ** 2 - 1)
+    assert got["A"] == pytest.approx(last - first, abs=1e-6)
+    assert got["B"] == pytest.approx(70.0 - 30.0 - math.sqrt(half ** 2 - 4), abs=1e-6)
+    assert got["ALONE"] == 0.0
+
+
+def test_the_length_elsewhere_on_a_dense_board_takes_seconds():
+    """Forty nets of short pieces and arcs side by side: by areas, minutes."""
+    def bus(b):
+        for k in range(40):
+            y = 0.45 * (k // 2 + 1) * (1 if k % 2 else -1)
+            for n in range(60):
+                x = 1.0 + 1.5 * n
+                b.track(f"N{k}", F, 0.12, (x, y), (x + 1.3, y))
+                b.arc(f"N{k}", F, 0.12, (x + 1.3, y), (x + 1.4, y + 0.05), (x + 1.5, y))
+    board = _board(extra=bus)
+    start = time.perf_counter()
+    got = _elsewhere(board)
+    took = time.perf_counter() - start
+    print(f"{len(board.tracks)} tracks: {took:.2f} s")
+    assert took < 60 and min(got.values()) > 40
+
+
+def test_the_length_elsewhere_reports_many_steps_and_can_be_cancelled(monkeypatch):
+    monkeypatch.setattr(K, "_BARS", 5)
+    monkeypatch.setattr(K, "_MANY_STEPS", 3)
+    board = _board(extra=lambda b: _random_tracks(b, 5, 150, 10, 0.0))
+    nets = sorted({t.net for t in board.tracks} - {"SIG", "GND"})
+    seen = []
+    runner = K._extract._Runner(1, None, seen.append)
+    got = K._elsewhere_mm([_cutter(board)], [_places(board)], nets, {"SIG"}, runner)
+    assert got == pytest.approx(_elsewhere(board), abs=1e-6)
+    assert seen and seen[0].done == 0 and any(p.done == p.total for p in seen)
+    with pytest.raises(Cancelled):
+        K._elsewhere_mm([_cutter(board)], [_places(board)], nets, {"SIG"},
+                        K._extract._Runner(1, lambda: True, None))
+
+
+@pytest.mark.parametrize("rise", [1e-7, 4e-16])
+def test_the_length_elsewhere_of_a_nearly_straight_arc(rise):
+    def flat(b):
+        b.arc("A", F, WIDTH, (5.0, 1.0), (40.0, 1.0 + rise), (75.0, 1.0))
+        b.track("B", F, WIDTH, (5.0, 2.0), (75.0, 2.0))
+    assert _elsewhere(_board(extra=flat))["A"] == pytest.approx(75.0 - 30.0 - math.sqrt(8.0), abs=1e-3)

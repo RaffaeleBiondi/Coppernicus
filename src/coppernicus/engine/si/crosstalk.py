@@ -162,6 +162,7 @@ from coppernicus.engine.si.sections import (
     PathCutter,
     SectionsError,
     ViaRim,
+    _arc_of,
     _ArcShape,
     _cut_copper,
     _evaluate,
@@ -998,34 +999,186 @@ def _barrel_spans(leg: int, cutter: PathCutter, every: Sequence[_Barrel], reach_
     return out
 
 
-def _centre_line(*points) -> shapely.LineString:
-    """A centre-line through ``points``, a straight track's or an arc's (by two chords; None: no middle)."""
-    return shapely.LineString([p for p in points if p is not None])
+#: How far a chord of an arc may stay from it (mm).
+_SAGITTA_MM = 1e-4
+
+
+class _Bars(NamedTuple):
+    """Straight pieces of centre-lines (mm), one row each: the ends; an arc's chord: how far it stays from the
+    arc (``off``) and the arc's length over its own (``longer``)."""
+    a: np.ndarray
+    b: np.ndarray
+    off: np.ndarray
+    longer: np.ndarray
+
+    def take(self, k) -> "_Bars":
+        return _Bars(*(x[k] for x in self))
+
+    @property
+    def length(self) -> np.ndarray:
+        return np.hypot(*(self.b - self.a).T)
+
+    def lines(self) -> np.ndarray:
+        return shapely.linestrings(np.stack([self.a, self.b], axis=1))
+
+
+def _bars(lines: Sequence[tuple]) -> Tuple[_Bars, np.ndarray]:
+    """The bars of centre-lines (start, middle, end) (no middle: straight), and per bar its line's index."""
+    rows, of = [], []
+    for k, (start, mid, end) in enumerate(lines):
+        arc = _arc_of(start, mid, end) if mid is not None else None
+        if arc is None:
+            points = [start, end] if mid is None else [start, mid, end]
+            rows += [(*p, *q, 0.0, 1.0) for p, q in zip(points, points[1:])]
+            of += [k] * (len(points) - 1)
+            continue
+        (cx, cy), r, first, sweep = arc
+        step = min(math.pi, 2.0 * math.sqrt(2.0 * _SAGITTA_MM / r))
+        n = max(1, math.ceil(abs(sweep) / step))
+        half = 0.5 * abs(sweep) / n
+        at = first + sweep * np.linspace(0.0, 1.0, n + 1)
+        x, y = cx + r * np.cos(at), cy + r * np.sin(at)
+        (x[0], y[0]), (x[-1], y[-1]) = start, end               # exact, however large the radius
+        more = (r * (1.0 - math.cos(half)), half / math.sin(half) if half > 0.0 else 1.0)
+        rows += [(*row, *more) for row in zip(x[:-1], y[:-1], x[1:], y[1:])]
+        of += [k] * n
+    t = np.array(rows, dtype=float).reshape(-1, 6)
+    return _Bars(t[:, :2], t[:, 2:4], t[:, 4], t[:, 5]), np.array(of, dtype=int)
+
+
+def _within(p: _Bars, q: _Bars, radius: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Row by row, from where to where along ``p`` (mm from its start) it is within ``radius`` of ``q``: one
+    interval, as the distance to a straight piece is convex; exact. None: the start is beyond the end."""
+    length, other = p.length, q.length
+    u = (p.b - p.a) / np.where(length > 0.0, length, 1.0)[:, None]
+    v = (q.b - q.a) / np.where(other > 0.0, other, 1.0)[:, None]
+    lo, hi = np.full(len(length), np.inf), np.full(len(length), -np.inf)
+    for end in (q.a, q.b):                                          # within the circles about q's ends
+        w = end - p.a
+        mid, d = (w * u).sum(1), w[:, 0] * u[:, 1] - w[:, 1] * u[:, 0]
+        reach = radius ** 2 - d ** 2
+        ok, root = reach >= 0.0, np.sqrt(np.maximum(reach, 0.0))
+        lo, hi = np.where(ok, np.minimum(lo, mid - root), lo), np.where(ok, np.maximum(hi, mid + root), hi)
+    # and beside q: 0 <= along q <= its length, the distance across within the radius
+    w = p.a - q.a
+    start, stop = np.full(len(length), -np.inf), np.full(len(length), np.inf)
+    for at, slope, least, most in (((w * v).sum(1), (u * v).sum(1), 0.0, other),
+                                   (w[:, 0] * v[:, 1] - w[:, 1] * v[:, 0],
+                                    u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0], -radius, radius)):
+        flat = np.abs(slope) < 1e-15
+        by = np.where(flat, 1.0, slope)
+        x, y = (least - at) / by, (most - at) / by
+        inside = (at >= least) & (at <= most)
+        start = np.maximum(start, np.where(flat, np.where(inside, -np.inf, np.inf), np.minimum(x, y)))
+        stop = np.minimum(stop, np.where(flat, np.where(inside, np.inf, -np.inf), np.maximum(x, y)))
+    ok = (start <= stop) & (other > 0.0)
+    lo, hi = np.where(ok, np.minimum(lo, start), lo), np.where(ok, np.maximum(hi, stop), hi)
+    return np.maximum(lo, 0.0), np.minimum(hi, length)
+
+
+class _Stretched(NamedTuple):
+    """Intervals on bars, joined and in order: the bar, from and to (mm along it)."""
+    bar: np.ndarray
+    lo: np.ndarray
+    hi: np.ndarray
+
+
+def _joined_on(parts: Sequence[_Stretched]) -> _Stretched:
+    """The union of ``parts``, bar by bar."""
+    bar, lo, hi = (np.concatenate(x) for x in zip(*parts))
+    keep = hi > lo
+    bar, lo, hi = bar[keep], lo[keep], hi[keep]
+    if not len(bar):
+        return _Stretched(bar, lo, hi)
+    order = np.lexsort((lo, bar))
+    bar, lo, hi = bar[order], lo[order], hi[order]
+    room = float(hi.max()) + 1.0                    # each bar on its own part of one axis
+    far = np.maximum.accumulate(bar * room + hi)
+    new = np.concatenate([[True], bar[1:] * room + lo[1:] > far[:-1]])
+    first = np.flatnonzero(new)
+    return _Stretched(bar[first], lo[first], np.maximum.reduceat(hi, first))
+
+
+def _covered_mm(on: _Stretched, count: int) -> np.ndarray:
+    return np.bincount(on.bar, weights=on.hi - on.lo, minlength=count)
+
+
+#: The bars, and the pairs of bars, looked at in one step (memory).
+_BARS, _PAIRS = 2_000, 1_000_000
+#: With more steps than these it can last over 10 s: each is then reported.
+_MANY_STEPS = 50
 
 
 def _elsewhere_mm(cutters: Sequence[PathCutter], places: Sequence[Sequence[_Place]], nets: Sequence[str],
-                  own: Set[str]) -> Dict[str, float]:
-    """``elsewhere_mm`` of each of ``nets`` (module docstring "Through other lines"), from the tracks."""
-    away: Dict[str, float] = {}
+                  own: Set[str], runner: Optional[_extract._Runner] = None) -> Dict[str, float]:
+    """``elsewhere_mm`` of each of ``nets`` (module docstring "Through other lines"), from the tracks: the
+    length of a net's centre-lines further than half a window from the victim's and within half a window of
+    another net's. All nets at once, bar by bar: what lies near one other bar is an interval of it
+    (:func:`_within`), and the intervals are joined along the bar. Never under the true length: an arc is
+    taken by chords, each counted with its arc's length and reaching as much further as it stays from it."""
     if not nets:
-        return away
+        return {}
     pieces = [(e, max([c._window(e, p.window_mm) for p in mine
                        if p.start_mm < at + e.length_mm and p.end_mm > at], default=c._window(e, None)))
               for c, mine in zip(cutters, places) for e, _, at in c.track_pieces]
     half = 0.5 * max(w for _, w in pieces)
-    seen = shapely.union_all([_centre_line(e.start_mm, e.mid_mm, e.end_mm).buffer(0.5 * w)
-                              for e, w in pieces])
     refs = {n for c in cutters for names in c.reference_nets.values() for n in names}
-    tracks = [t for t in cutters[0]._snap.tracks if t.net and t.net not in refs]
-    lines = [_centre_line(t.start, t.mid, t.end) for t in tracks]
-    tree = shapely.STRtree(lines)
-    for net in nets:
-        mine = shapely.union_all([g for t, g in zip(tracks, lines) if t.net == net]).difference(seen)
-        near = [lines[i] for i in tree.query(mine, predicate="dwithin", distance=half)
-                if tracks[i].net != net and tracks[i].net not in own] if not mine.is_empty else []
-        length = float(mine.intersection(shapely.union_all(near).buffer(half)).length) if near else 0.0
-        away[net] = length if length >= half else 0.0
-    return away
+    # A track drawn twice counts once.
+    tracks = {(t.net, *sorted((tuple(t.start), tuple(t.end))), t.mid): t for t in cutters[0]._snap.tracks
+              if t.net and t.net not in refs and t.net not in own}
+    number = {n: k for k, n in enumerate(dict.fromkeys((*nets, *(t.net for t in tracks.values()))))}
+    every, of = _bars([(t.start, t.mid, t.end) for t in tracks.values()])
+    net = np.array([number[t.net] for t in tracks.values()], dtype=int)[of]
+    asked = np.flatnonzero(net < len(nets))
+    mine, my_net, count = every.take(asked), net[asked], len(asked)
+    length = mine.length
+    victim, of_piece = _bars([(e.start_mm, e.mid_mm, e.end_mm) for e, _ in pieces])
+    reach = 0.5 * np.array([w for _, w in pieces])[of_piece]
+
+    def near(k: np.ndarray, i: np.ndarray, bars: _Bars, radius: np.ndarray) -> _Stretched:
+        """Where bar k[n] of ``mine`` is within radius[n] of bar i[n] of ``bars``, joined."""
+        parts = []
+        for at in range(0, max(len(k), 1), _PAIRS):
+            if runner is not None:
+                runner.check()
+            a, b = k[at:at + _PAIRS], i[at:at + _PAIRS]
+            parts.append(_Stretched(a, *_within(mine.take(a), bars.take(b), radius[at:at + _PAIRS])))
+        return _joined_on(parts)
+
+    # What the victim's window sees, and what lies on another bar of the same net (counted there).
+    lines = mine.lines()
+    i, k = shapely.STRtree(lines).query(victim.lines(), predicate="dwithin", distance=reach)
+    gone = near(k, i, victim, np.maximum(0.0, reach[i] - victim.off[i] - mine.off[k]))
+    a, b = shapely.STRtree(lines).query(lines, predicate="dwithin", distance=1e-9)
+    same = (my_net[a] == my_net[b]) & (b < a)
+    a, b = a[same], b[same]
+    d, e = mine.b[a] - mine.a[a], mine.b[b] - mine.a[b]
+    along = np.abs(d[:, 0] * e[:, 1] - d[:, 1] * e[:, 0]) <= 1e-9 * np.maximum(length[a], length[b])
+    gone = _joined_on([gone, near(a[along], b[along], mine, np.full(int(along.sum()), 1e-9))])
+    seen = _covered_mm(gone, count)
+
+    # A few of the other bars first: near many, a short bar is whole within reach of one, and is done with.
+    found, left = gone, np.flatnonzero(length - seen > 1e-9)
+    for step in (256, 16, 1):
+        some = np.arange(0, len(net), step)
+        tree, parts = shapely.STRtree(every.take(some).lines()), [found]
+        blocks = range(0, len(left), _BARS)
+        tick = (runner.counter("noise from elsewhere", "steps", len(blocks), 0)
+                if runner is not None and len(blocks) > _MANY_STEPS else None)
+        for at in blocks:
+            block = left[at:at + _BARS]
+            k, i = tree.query(lines[block], predicate="dwithin", distance=half + 2 * _SAGITTA_MM)
+            k, i = block[k], some[i]
+            others = net[i] != my_net[k]
+            k, i = k[others], i[others]
+            parts.append(near(k, i, every, half + every.off[i] + mine.off[k]))
+            if tick is not None:
+                tick()
+        found = _joined_on(parts)
+        left = left[length[left] - _covered_mm(found, count)[left] > 1e-9]
+    away = np.maximum(0.0, _covered_mm(found, count) - seen) * mine.longer
+    total = np.bincount(my_net, weights=away, minlength=len(nets))
+    return {n: float(x) if x >= half else 0.0 for n, x in zip(nets, total)}
 
 
 def _sections(spans: Sequence[_Span], offsets: Sequence[float], drive: Drive) -> Tuple[AggressorSection, ...]:
@@ -1449,7 +1602,7 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
             state="quiet" if net in quiet else "no_channel" if channel is None else "left_out",
             error_v=error, error_reliable=net not in unreliable, next_error_v=near_error,
             fext_error_v=far_error, through_v=above))
-    away = _elsewhere_mm(legs, places, [a.net for a in items], own)
+    away = _elsewhere_mm(legs, places, [a.net for a in items], own, runner)
     items = [replace(a, elsewhere_mm=away[a.net]) for a in items]
     items.sort(key=lambda a: (-a.peak_v, a.net))
     chosen = list(dict.fromkeys(a.channel for a in items if a.state == "left_out"))[:max_aggressors]
