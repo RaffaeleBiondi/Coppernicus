@@ -30,6 +30,12 @@ prints numbers only.
 against the full level on every board of `tests/si_target_cases.py` (exit code 1 when a cell states less
 than it measures), and prints the totals quoted in docs/signal-integrity.md. About 10 min cold.
 
+`si_coupling_error.py` is a standalone script too: it checks the stated errors of the coupling terms (L, C,
+Kb, Kf of 2 to 5 lines, `engine/si/coupling_error.py`) on the synthetic cuts of `tests/si_coupling_cases.py`.
+`run DIR` solves the cuts and can be stopped and started again, `report DIR` compares stated and true errors
+(exit code 1 when a reliable one is too small), `fd DIR` checks the truth against finite differences, and
+`hidden` measures what a quiet line between two others does to their coupling.
+
 ## Cases and steps
 
 - **Cases**: the examples; `grid-<side mm>[x<rails>]` synthetic four-layer boards built in memory
