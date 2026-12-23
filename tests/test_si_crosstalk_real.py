@@ -146,23 +146,24 @@ def test_ibis_members_run_every_corner_together(tmp_path, monkeypatch):
 
 def test_an_aggressor_behind_a_line_not_simulated_does_not_pass(tmp_path, complete):
     """Three striplines, the middle one quiet. With all three solved the noise is over the limit; without the
-    middle one its copper is held at 0 V and hides nine tenths of the noise: alone, that would pass."""
+    middle one its copper is held at 0 V and hides nine tenths of it, and the peak alone is far below."""
     complete["AGG"] = ("MID",)
-    lines, limit = striplines("VIC", "MID", "AGG"), 0.01
+    lines, limit = striplines("VIC", "MID", "AGG"), 0.012
     group = {"quiet_nets": ["MID"], "limits": {"noise_peak_v": limit}, **STRIP}
     folders = [tmp_path / n for n in ("three", "two")]
     for f in folders:
         f.mkdir()
     three = solve(project(folders[0], lines, ("VIC", "MID", "AGG"), **group))
-    assert three["verdict"] == "fail" and three["noise"]["simulated_v"] > limit
+    truth = three["noise"]["simulated_v"]
+    assert truth - three["noise"]["step_error_v"] > limit and three["verdict"] != "pass"
     assert [(a["channel"], a["switches"]) for a in three["added_lines"]] == [("MID", False)]
+    assert three["hidden_aggressors"] == []
     two = solve(project(folders[1], lines, ("VIC", "AGG"), **group))
     n = two["noise"]
-    assert n["simulated_v"] < 0.2 * three["noise"]["simulated_v"]
-    assert n["total_v"] - n["hidden_v"] < limit                    # what a verdict without the rule sees
+    assert n["simulated_v"] < 0.2 * truth and n["simulated_v"] < 0.2 * limit
     assert two["verdict"] == "not_judged" and two["doubts"] == []
     assert two["hidden_aggressors"][0]["hidden_by"] == ["MID"]
-    assert n["total_v"] > three["noise"]["simulated_v"]
+    assert n["hidden_v"] > truth                                   # the estimate alone holds the real noise
 
 
 def test_an_aggressor_left_out_does_not_pass(tmp_path, complete):

@@ -174,6 +174,7 @@ class _Group:
     specs: List[RunSpec] = field(default_factory=list)
     prepared: Optional[PreparedGroup] = None
     estimate: Dict[str, Any] = field(default_factory=dict)
+    stripline: Optional[bool] = None           # the victim has a track on an inner layer
     runs: List[Dict[str, Any]] = field(default_factory=list)
     waves: List[SiCornerWaves] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
@@ -636,6 +637,9 @@ def _ranked(ctx: Context, g: _Group) -> _Group:
     if ctx.progress is not None:
         ctx.progress(f"{g.plan.name}: ranking the neighbours")
     g.ranking = _rank(ctx, g.plan)
+    outer = {ctx.board.layer_name(i) for i in ctx.board.outer_layer_ids()}
+    g.stripline = any(st["to_mm"] > st["from_mm"] and not set(st["layers"]) <= outer
+                      for leg in g.plan.victim.legs for st in S.walk_doc(leg.graph, leg.path))
     _choose(g)
     return g
 
@@ -1020,6 +1024,7 @@ def _group_document(g: _Group, csv_path: Path, super_quick: bool, find_only: boo
         aggressors=aggressors, max_aggressors=cfg.max_aggressors, left_out_total_v=ranking.left_out_total_v,
         unseen_bound_v=ranking.unseen_bound_v, runs=g.runs, thresholds=thresholds,
         sections=[] if g.prepared is None else g.prepared.sections, limit_v=cfg.limits.noise_peak_v,
+        stripline=g.stripline,
         super_quick=super_quick, find_only=find_only, assumptions=assumptions, doubts=doubts,
         added_lines=[{"channel": n, "nets": list(plan.usable[n].nets), "switches": n in g.chosen,
                       "beside": list(beside)} for n, beside in g.added.items()],

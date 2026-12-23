@@ -8,14 +8,12 @@ weak coupling, no step in time, no code of Coppernicus.
 
 Judgement (:func:`judged`). What Coppernicus adds up: ``rank_aggressors`` on the board; the exact solve of the
 members, all other copper at 0 V; then the parts of a verdict as ``coppernicus.crosstalk_results`` adds them
-(its own functions are called). The members are the victim, the channels it chose, and every line between the
-victim and one of these, held by its own ends (at most 8 members). A line in between that has no channel
-cannot be one: it hides the aggressors behind it, and each of them counts with its whole ``peak_v +
-error_v`` on top (``hidden_v``).
+(its own functions are called: ``added_noise``). The members are the victim, the channels it chose, and every
+line between the victim and one of these, held by its own ends (at most 8 members). A line in between that has
+no channel cannot be one: it hides the aggressors behind it (``hidden_by``).
 
-``charged_v`` is the judgement with one rule more, not in the tool: a net that can pick up noise where the
-victim does not see it (``elsewhere_mm`` > 0), quiet or not, counts once more with its whole open-end estimate
-and error, as if that noise were a full swing.
+``bare_v`` is the judgement without the noise that nets bring from elsewhere or pass on from line to line
+(``elsewhere_v``, ``chains_v``): the two parts that rest on this campaign.
 
 Two truths. ``together``: every line switches at once, one direction. ``any``: the chosen lines so, and every
 other line in the direction and at the moment that is worst for the victim (peak on peak), as a verdict says
@@ -201,18 +199,12 @@ class Outcome:
     hidden: Tuple[str, ...] = ()
 
     @property
-    def hidden_v(self) -> float:
-        return math.fsum(a.peak_v + a.error_v for a in self.ranking.items if a.net in self.hidden)
-
-    @property
     def judged_v(self) -> float:
-        return self.parts.total_v() + self.hidden_v
+        return self.parts.total_v()
 
     @property
-    def charged_v(self) -> float:
-        return self.judged_v + self.ends_factor * math.fsum(
-            2.0 * (a.next_v + abs(a.fext_v) + a.next_error_v + a.fext_error_v)
-            for a in self.ranking.items if a.elsewhere_mm)
+    def bare_v(self) -> float:
+        return self.judged_v - self.parts.elsewhere_v - self.parts.chains_v
 
     @property
     def truth_v(self) -> float:
@@ -224,8 +216,8 @@ class Outcome:
         return _over(self.truth_v, self.judged_v)
 
     @property
-    def charged_ratio(self) -> float:
-        return _over(self.truth_v, self.charged_v)
+    def bare_ratio(self) -> float:
+        return _over(self.truth_v, self.bare_v)
 
 
 def _over(truth_v: float, judged_v: float) -> float:
@@ -295,11 +287,11 @@ def judged(case: Case, cache: X.ExtractionCache, max_aggressors: int = 4) -> Out
         v_near = v_far = np.zeros(1)
     ends = [{"probe": p, "peak_above_v": float(max(v.max(), 0.0)), "peak_below_v": float(max(-v.min(), 0.0))}
             for p, v in (("driver", v_near), ("receiver", v_far))]
-    run = {"ends": ends, "victim_state": R.LOW, "step_error_v": 0.0}
-    group = {"aggressors": [
-        {"net": a.net, "state": a.state, "next_v": a.next_v, "fext_v": a.fext_v, "peak_v": a.peak_v,
-         "error_v": a.error_v, "next_error_v": a.next_error_v, "fext_error_v": a.fext_error_v}
-        for a in r.items], "left_out_total_v": r.left_out_total_v, "unseen_bound_v": r.unseen_bound_v}
+    run = {"ends": ends, "victim_state": R.LOW, "step_error_v": 0.0, "merge_error_v": 0.0}
+    group = {"aggressors": [{**R.aggressor_doc(a, max_aggressors),
+                             **({"hidden_by": ["a line in between"]} if a.net in hidden else {})}
+                            for a in r.items], "stripline": case.layer == "stripline",
+             "left_out_total_v": r.left_out_total_v, "unseen_bound_v": r.unseen_bound_v}
     factor = R.ends_factor(group["aggressors"], [run]) if picked else 1.0
     end = {**ends[1], "peak_above_v": max(ends[1]["peak_above_v"], ends[1]["peak_below_v"])}    # rise or fall
     return Outcome(case, together, worst, R._noise_parts(group, factor, run, end), factor, r,
@@ -383,29 +375,29 @@ def between() -> List[Case]:
 
 
 def table(outcomes: Sequence[Outcome]) -> str:
-    lines = ["ratio  (charged)  together  any     judged  = simulated + coupling + left out + unseen + "
-             "hidden  (ends factor)  case"]
+    lines = ["ratio  (bare)  together  any     judged  = simulated + coupling + hidden + left out + "
+             "elsewhere + chains + unseen  (ends factor)  case"]
     for o in outcomes:
         p = o.parts
-        parts = " + ".join(f"{x:.4f}" for x in (p.simulated_v, p.coupling_error_v, p.left_out_v, p.unseen_v,
-                                                o.hidden_v))
-        lines.append(f"{o.ratio:5.2f}  ({o.charged_ratio:4.2f})  {o.together_v:7.4f}  {o.any_v:7.4f} "
+        parts = " + ".join(f"{x:.4f}" for x in (p.simulated_v, p.coupling_error_v, p.hidden_v, p.left_out_v,
+                                                p.elsewhere_v, p.chains_v, p.unseen_v))
+        lines.append(f"{o.ratio:5.2f}  ({o.bare_ratio:4.2f})  {o.together_v:7.4f}  {o.any_v:7.4f} "
                      f"{o.judged_v:7.4f} = {parts}  ({o.ends_factor:.2f})  {o.case.name}")
     return "\n".join(lines)
 
 
 def summary(outcomes: Sequence[Outcome]) -> str:
-    """By kind: how many cases, how many above 1, the worst ratio, the worst one charged, and judgement /
+    """By kind: how many cases, how many above 1, the worst ratio, the worst one bare, and judgement /
     truth (the larger truth), median and largest."""
     kinds: Dict[str, List[Outcome]] = {}
     for o in outcomes:
         ends = "matched" if o.case.ends == MATCHED else "open receiver"
         kinds.setdefault(f"{o.case.gap or 'bus'}, {o.case.layer}, {ends}", []).append(o)
-    lines = ["kind: cases; above 1; worst ratio; worst charged; judged / truth median, largest"]
+    lines = ["kind: cases; above 1; worst ratio; worst bare; judged / truth median, largest"]
     for kind, mine in kinds.items():
         x = sorted(o.judged_v / max(o.truth_v, 1e-5) for o in mine)
         lines.append(f"{kind}: {len(mine)}; {sum(o.ratio > 1 for o in mine)}; "
-                     f"{max(o.ratio for o in mine):.2f}; {max(o.charged_ratio for o in mine):.2f}; "
+                     f"{max(o.ratio for o in mine):.2f}; {max(o.bare_ratio for o in mine):.2f}; "
                      f"{x[len(x) // 2]:.1f}, {x[-1]:.1f}")
     return "\n".join(lines)
 

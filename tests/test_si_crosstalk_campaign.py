@@ -65,19 +65,19 @@ def test_a_line_in_between_that_is_a_member_or_that_hides_the_aggressors(cache, 
         o = Q.judged(_named(Q.between(), f"middle {what}, {layer}", "20 mm, 0.2 ns, 10"), cache)
         print(Q.table([o]))
         assert o.ratio < 1
-        assert bool(o.hidden) == (what != "quiet member") and (o.hidden_v > 0) == bool(o.hidden)
+        assert bool(o.hidden) == (what != "quiet member") and (o.parts.hidden_v > 0) == bool(o.hidden)
 
 
 @needs_rust
-def test_noise_picked_up_away_from_the_victim_is_over_the_judgement_and_detected(cache):
-    """The known hole: the ranking cannot hold it, ``elsewhere_mm`` says that it can be there, and counting
-    such a net once more holds it."""
+def test_noise_picked_up_away_from_the_victim_is_detected_and_held(cache):
+    """The ranking cannot hold it, ``elsewhere_mm`` says that it can be there, and counting such a net once
+    more (``elsewhere_v``) holds it."""
     for words in (("passed on by quiet lines", "microstrip, gap 0.1, 150 mm, 0.5 ns, 10"),
                   ("over 0.5 of the length, microstrip", "gap 0.1, 150 mm, 0.5 ns, 10")):
         o = Q.judged(_named(Q.gaps(), "picked up elsewhere", *words), cache)
         print(Q.table([o]))
         b = next(a for a in o.ranking.items if a.net == "B")
-        assert o.ratio > 1 and o.charged_ratio < 1
+        assert o.bare_ratio > 1 > o.ratio and o.parts.elsewhere_v > 0
         assert b.elsewhere_mm > 70
 
 

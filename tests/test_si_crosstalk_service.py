@@ -95,7 +95,8 @@ class Fake:
             drive = Drive(3.3, 1.25e-10, f"channel {channel}" if channel else "assumed", channel is None)
             items.append(AggressorEstimate(net, channel, drive, peak, -peak / 2, peak, 20.0,
                                            (AggressorSection(0.0, 20.0, "F.Cu", 0.8, 0.03, -1e-10, peak,
-                                                             -peak / 2),), state, 0.001, True))
+                                                             -peak / 2),), state, 0.001, True,
+                                           elsewhere_mm=0.0))
         left = sum(i.peak_v + i.error_v for i in items if i.state in ("left_out", "no_channel"))
         return AggressorRanking(tuple(items), left, 0.001)
 

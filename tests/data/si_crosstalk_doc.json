@@ -71,7 +71,9 @@
        "fext_v": -0.11,
        "path": 0
       }
-     ]
+     ],
+     "elsewhere_mm": 0.0,
+     "through_v": 0.0
     },
     {
      "net": "AGG2",
@@ -100,7 +102,9 @@
        "fext_v": -0.04,
        "path": 0
       }
-     ]
+     ],
+     "elsewhere_mm": 0.0,
+     "through_v": 0.0
     },
     {
      "net": "AGG3",
@@ -129,7 +133,9 @@
        "fext_v": -0.01,
        "path": 0
       }
-     ]
+     ],
+     "elsewhere_mm": 0.0,
+     "through_v": 0.0
     },
     {
      "net": "CFG0",
@@ -158,7 +164,9 @@
        "fext_v": -0.005,
        "path": 0
       }
-     ]
+     ],
+     "elsewhere_mm": 0.0,
+     "through_v": 0.0
     }
    ],
    "max_aggressors": 4,
@@ -310,6 +318,8 @@
     "step_error_v": 0.002,
     "hidden_v": 0.0,
     "left_out_v": 0.021,
+    "elsewhere_v": 0.0,
+    "chains_v": 0.0,
     "unseen_v": 0.003,
     "total_v": 0.348
    },
@@ -384,7 +394,8 @@
    "warnings": [],
    "doubts": [],
    "added_lines": [],
-   "hidden_aggressors": []
+   "hidden_aggressors": [],
+   "stripline": false
   }
  ],
  "assumptions": [],
