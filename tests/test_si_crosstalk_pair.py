@@ -8,15 +8,18 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from si_ngspice import needs_ngspice, run_ngspice
 from test_si_crosstalk_real import OTHER, STRIP, solve
 from test_si_group import EDGE_10_90_S, LENGTH_MM, R_OUT, SWING_V, channel, confirmed
 
 from coppernicus import crosstalk_results as X
 from coppernicus.engine import synthetic as SY
 from coppernicus.engine.si import coupled
+from coppernicus.engine.si.spice_export import SpiceNetlist
 from coppernicus.project import Project
 from coppernicus.service import ServiceError
 from coppernicus.service import si as S
+from coppernicus.service.si_crosstalk import solve_crosstalk
 
 PITCH = 0.35
 QUAD = ("A", "P", "N", "B")
@@ -234,3 +237,21 @@ def test_the_page_draws_a_pair(quad, tmp_path):
            "assumptions": [], "warnings": [], "failed": [], "not_judged": [], "disclaimer": None}
     page = Path(write_si_crosstalk_report(doc, tmp_path / "r.html")).read_text(encoding="utf-8")
     assert "noise on pair PAIR" in page and DIFF in page
+
+
+@needs_ngspice
+def test_ngspice_runs_a_pair_groups_netlist_to_the_same_waveforms(tmp_path):
+    """Four coupled lines, the worst run: within 1 % of the swing at every native sample."""
+    path, held = project(tmp_path, limits={"noise_peak_v": 5.0}), S.SiHeld()
+    doc = S.si_export_spice(path, group="G", path=tmp_path / "g.cir", workers=2)
+    (g,) = solve_crosstalk(path, out_dir=tmp_path / "out", workers=2, held=held)["groups"]
+    (k,) = [i for i, r in enumerate(g["runs"]) if r["label"] == doc["run"]]
+    wave = held.waves["G"][k]
+    text = (tmp_path / "g.cir").read_text(encoding="ascii")
+    raw = run_ngspice(SpiceNetlist(text, {}, {}, doc["step_s"], doc["stop_s"]))
+    for pin, vector in doc["probes"].items():
+        if pin not in wave.voltages_v:
+            continue
+        theirs = np.interp(wave.times_s, raw.times_s, raw.vectors[vector])
+        assert np.max(np.abs(theirs - wave.voltages_v[pin])) <= 0.01 * SWING_V, pin
+    assert {"R2.1", "R3.1"} <= set(doc["probes"]) & set(wave.voltages_v)
