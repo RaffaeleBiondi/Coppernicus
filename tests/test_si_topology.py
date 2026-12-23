@@ -2015,3 +2015,48 @@ def test_the_contact_band_per_kind(kind, at):
     ends = build(b, (0.0, 0.5 * TOL, 2.0 * TOL)[at])
     g = net_graph(b.snapshot(), "N")
     assert g.connected(*ends(g)) is expected[at]
+
+
+# ---------------------------------------------------------------------- the parts between P and N (0.7.0)
+
+def _pair_board(extra=()):
+    """Two F.Cu lines 1 mm apart, U3 to U4, with ``extra``: (ref, value, ((pin, net, x, y), ...))."""
+    b = SyntheticBoard("si_pair", si_stackup())
+    for pin, net, y in (("1", "CLK_P", 0.5), ("2", "CLK_N", -0.5)):
+        b.square_pad("U3", pin, net, 0.0, y, 0.5, value="DRIVER")
+        b.square_pad("U4", pin, net, 40.0, y, 0.5, value="RECEIVER")
+        b.track(net, F, 0.2, (0.0, y), (40.0, y))
+    for ref, value, pads in extra:
+        for pin, net, x, y in pads:
+            b.square_pad(ref, pin, net, x, y, 0.3, value=value)
+    return b.snapshot()
+
+
+def test_a_part_between_two_nets_is_found_with_its_value_and_pins_p_first():
+    """R9's pin 1 is on N: the pins come back with P's first, as the nets do."""
+    b = _pair_board([("R9", "100R", (("1", "CLK_N", 38.0, -0.5), ("2", "CLK_P", 38.0, 0.5)))])
+    assert topology.parts_across(b, ["CLK_P"], ["CLK_N"])[0] == topology.AcrossPart(
+        "R9", "100R", ("R9.2", "R9.1"), ("CLK_P", "CLK_N"))
+    swapped = topology.parts_across(b, ["CLK_N"], ["CLK_P"])[0]
+    assert swapped.pins == ("R9.1", "R9.2") and swapped.nets == ("CLK_N", "CLK_P")
+
+
+def test_only_two_pin_parts_with_one_pin_on_each_side_are_across():
+    """Not a part to ground, a part on one net, one with a pin on no net, nor one with a third pin. U3 and U4
+    have only two pins here, so they are found: the caller knows they are the pair's ends."""
+    b = _pair_board([
+        ("R1", "50R", (("1", "CLK_P", 30.0, 0.5), ("2", "GND", 30.0, 2.0))),
+        ("R2", "0R", (("1", "CLK_P", 20.0, 0.5), ("2", "CLK_P", 21.0, 0.5))),
+        ("R3", "1k", (("1", "CLK_N", 25.0, -0.5), ("2", "", 25.0, -2.0))),
+        ("L1", "choke", (("1", "CLK_P", 10.0, 0.5), ("2", "CLK_N", 10.0, -0.5), ("3", "GND", 11.0, 3.0))),
+        ("R10", "", (("1", "CLK_P", 36.0, 0.5), ("2", "CLK_N", 36.0, -0.5))),
+        ("C9", "1p", (("1", "CLK_P", 35.0, 0.5), ("2", "CLK_N", 35.0, -0.5)))])
+    assert [p.ref for p in topology.parts_across(b, ["CLK_P"], ["CLK_N"])] == ["C9", "R10", "U3", "U4"]
+
+
+def test_a_side_may_be_several_nets_but_never_a_shared_one():
+    b = _pair_board([("R9", "100R", (("1", "CLK_P2", 38.0, 0.5), ("2", "CLK_N", 38.0, -0.5)))])
+    (part,) = [p for p in topology.parts_across(b, ["CLK_P", "CLK_P2"], ["CLK_N"]) if p.ref == "R9"]
+    assert part.nets == ("CLK_P2", "CLK_N")
+    with pytest.raises(TopologyError, match="CLK_N"):
+        topology.parts_across(b, ["CLK_P", "CLK_N"], ["CLK_N"])

@@ -1,0 +1,629 @@
+"""Differential pair results (0.7.0): the ``si_pair`` document, its verdicts, text, CSVs and PNGs (no
+engine, no Qt).
+
+What is judged, only against the pair's own ``limits`` (``si: pairs: limits``):
+
+* each coupled section's Zdiff and Zcm with their absolute error (:func:`judge_band`, the rule of
+  ``si extract``'s Z0): the whole band inside the limits passes, the whole band outside fails, a band
+  across a limit is not judged. An error that is not reliable, something that blocks the section, or
+  unequal members (their impedances are an approximation whose own error is not known) is not judged,
+  with the reason. A section under ``signal_integrity.SHORT_STRETCH_MM`` that nothing blocks is listed
+  and never judged.
+* the skew between P and N at each receiver and corner, with the time step's error as its error, by the
+  same rule against ``skew_max_s``.
+
+Where the two lines do not run side by side there is no Zdiff: those lengths are given and named in the
+verdict's note, never judged. A limit that is set and that nothing could be judged against holds the
+verdict back: "not judged" is never a pass. Differential input levels are measured and shown, not judged.
+A super quick run gives no verdict.
+
+A pair fails when an item fails, else is not judged when an item with a limit is not judged, else passes
+when one passed, else nothing is judged; the run likewise over its pairs, and a blocked pair makes it an
+``error`` (:func:`pair_summary`).
+"""
+
+from __future__ import annotations
+
+import csv
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from coppernicus.figure_lock import writes_figure
+from coppernicus.results import SiCornerWaves
+from coppernicus.signal_integrity import (
+    ERROR,
+    FAIL,
+    NOT_JUDGED,
+    PASS,
+    SHORT,
+    SHORT_STRETCH_MM,
+    SUPER_QUICK_REASON,
+    blocked_doc,
+    disclaimer_lines,
+    disclaimer_rows,
+    mode_lines,
+)
+
+LIMIT_KEYS = ("zdiff_min_ohm", "zdiff_max_ohm", "zcm_min_ohm", "zcm_max_ohm", "skew_max_s")
+RULE = ("Judged against the pair's own limits: each coupled section's Zdiff and Zcm with their error, and "
+        "the skew at each receiver with the time step's error; inside passes, outside fails, across a limit "
+        "or without a reliable error not judged.")
+NO_LIMIT_NOTE = ("No limits set (si: pairs: limits): nothing is judged; the impedances, skew and waveforms "
+                 "are reported.")
+SUPER_QUICK_NOTE = "Super quick level: nothing is judged; every value is indicative only."
+UNSYMMETRIC_REASON = ("P and N are not equal here: the impedances are an approximation whose own error is "
+                      "not known")
+TRIAL_NOTE = ("technical trial: the buffers are not known to be the pair's real driver, so the waveforms "
+              "show the line, not the product")
+
+ASSUMPTIONS = (
+    "P and N are driven by two single-ended buffers: P gets its channel's stimulus, N the same stimulus "
+    "inverted, starting at the same time, each on its own channel's buffer. A true differential buffer (its "
+    "common-mode control, its skew between outputs) is not modelled.",
+    "The waveforms are a technical trial (technical_trial): a project has no way yet to say that a model is "
+    "the pair's real driver. With another buffer the impedances and the lines' delays hold, the voltages, "
+    "the common mode and the edges at the receiver are those of the buffer used.",
+    "Zdiff = 2 Zodd and Zcm = Zeven / 2 of each coupled section, from its two-conductor L and C. Members "
+    "that are not equal there have no odd and even mode: their values are an approximation, not judged.",
+    "Lengths are track lengths from the driver to the receiver. The coupled length is the sum of the coupled "
+    "sections; the rest of each line is uncoupled: it is simulated as a single line, has no Zdiff and is "
+    "never judged.",
+    "The delay of P and of N, and their difference (N less P), are each line's own, extracted alone, without "
+    "via barrels, pads and loads. The skew is measured on the waveforms: the time between the two lines' own "
+    "50 % crossings at the receiver, the worst edge.",
+    "The skew's error is the accepted time step's voltage error divided by each line's slope at its 50 % "
+    "crossing, the two added. The extraction's error on the two delays is not in it.",
+    "Common mode: half the sum of the two receiver voltages; its peak to peak is over the whole window. "
+    "Differential input thresholds are not read from IBIS in 0.7: the levels are shown, never judged.",
+)
+
+
+# ---------------------------------------------------------------------- what the service gives
+
+@dataclass
+class PairMember:
+    """P or N: its channel, nets and pins, and its line from the driver to the pair's first receiver:
+    track length and own delay (None: not known, e.g. no reference on the way)."""
+    channel: str
+    nets: List[str]
+    driver: str
+    receivers: List[str]
+    length_mm: float
+    delay_s: Optional[float]
+
+
+@dataclass
+class PairSection:
+    """One coupled section: its span on P in mm from P's driver, its copper and its impedances with their
+    absolute errors (None: not computed). ``blocking``: why it cannot be judged whatever its error."""
+    index: int
+    start_mm: float
+    end_mm: float
+    length_mm: float
+    layer: str
+    width_p_mm: Optional[float]
+    width_n_mm: Optional[float]
+    gap_mm: Optional[float]
+    zodd_ohm: Optional[float]
+    zeven_ohm: Optional[float]
+    zdiff_ohm: Optional[float]
+    zcm_ohm: Optional[float]
+    zdiff_error_ohm: Optional[float]
+    zcm_error_ohm: Optional[float]
+    error_reliable: bool
+    symmetric: bool
+    blocking: List[str] = field(default_factory=list)
+
+
+@dataclass
+class PairReceiver:
+    """The pair at one receiver and corner. ``skew_s`` is a magnitude, ``skew_n_minus_p_s`` has the sign;
+    ``skew_error_s`` the time step's error on it (None: not known)."""
+    probe_p: str
+    probe_n: str
+    v_diff_high_v: Optional[float]
+    v_diff_low_v: Optional[float]
+    cm_peak_to_peak_v: Optional[float]
+    skew_s: Optional[float]
+    skew_n_minus_p_s: Optional[float]
+    skew_error_s: Optional[float]
+    skew_reliable: bool
+    skew_reason: str = ""
+
+
+@dataclass
+class PairCorner:
+    """One corner's accepted run and its receivers. ``step_error_within_target`` None: no target known."""
+    corner: str
+    step_s: float
+    step_error_v: float
+    receivers: List[PairReceiver]
+    step_error_within_target: Optional[bool] = None
+    warnings: List[str] = field(default_factory=list)
+
+
+@dataclass
+class PairResult:
+    """One pair as the service found it. ``corners`` empty: extracted only, no waveform. ``limits``: the
+    :data:`LIMIT_KEYS`, None where not set. ``across_parts``: ``{ref, resistance_ohm, pins, ...}``."""
+    name: str
+    p: PairMember
+    n: PairMember
+    sections: List[PairSection]
+    limits: Dict[str, Optional[float]]
+    across_parts: List[Dict[str, Any]] = field(default_factory=list)
+    corners: List[PairCorner] = field(default_factory=list)
+    super_quick: bool = False
+    assumptions: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------- the verdicts
+
+def _finite(x: Any) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _f(x: Any) -> Optional[float]:
+    """A finite float, else None (NaN and inf are not numbers in a document)."""
+    return float(x) if x is not None and math.isfinite(x) else None
+
+
+def _amount(value: float, unit: str) -> str:
+    return f"{value * 1e12:.4g} ps" if unit == "s" else f"{value:.4g} {unit}"
+
+
+def judge_band(value: Optional[float], error: Optional[float], reliable: bool, low: Optional[float],
+               high: Optional[float], *, unit: str, blocking: Sequence[str] = ()) -> Tuple[str, str]:
+    """The verdict of ``value`` ± ``error`` against the limits set (one may be None), and why ("" for a
+    pass)."""
+    if blocking:
+        return NOT_JUDGED, "; ".join(blocking)
+    if not _finite(value):
+        return NOT_JUDGED, "no value"
+    if not reliable or not _finite(error):
+        return NOT_JUDGED, "no reliable error (not a bound)"
+    lo, hi = value - abs(error), value + abs(error)                              # type: ignore[operator]
+    band = f"{_amount(value, unit)} ± {_amount(abs(error), unit)}"               # type: ignore[arg-type]
+    if low is not None and hi < low:
+        return FAIL, f"{band} is below {_amount(low, unit)}"
+    if high is not None and lo > high:
+        return FAIL, f"{band} is above {_amount(high, unit)}"
+    if low is not None and lo < low:
+        return NOT_JUDGED, f"{band} straddles {_amount(low, unit)}"
+    if high is not None and hi > high:
+        return NOT_JUDGED, f"{band} straddles {_amount(high, unit)}"
+    return PASS, ""
+
+
+def _source(keys: Sequence[str]) -> Dict[str, Any]:
+    return {"kind": "user", "name": ", ".join(keys), "citation": None, "text": "the user's limits"}
+
+
+def _limit(limits: Mapping[str, Optional[float]], low_key: Optional[str], high_key: Optional[str]
+           ) -> Optional[Dict[str, Any]]:
+    """The entry's ``limit``, ``limit_kind`` and ``source`` for one quantity; None: no limit set."""
+    low = limits.get(low_key) if low_key else None
+    high = limits.get(high_key) if high_key else None
+    if low is None and high is None:
+        return None
+    if low is not None and high is not None:
+        return {"limit": [low, high], "limit_kind": "range", "source": _source([low_key, high_key])}
+    key, value, kind = (low_key, low, "min") if low is not None else (high_key, high, "max")
+    return {"limit": value, "limit_kind": kind, "source": _source([key])}
+
+
+def _is_short(s: PairSection) -> bool:
+    return s.length_mm < SHORT_STRETCH_MM and not s.blocking
+
+
+def _section_entries(r: PairResult) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """The Zdiff and Zcm entries, and each section's own verdict."""
+    entries: List[Dict[str, Any]] = []
+    own: List[List[str]] = [[] for _ in r.sections]
+    for z in ("zdiff", "zcm"):
+        lim = _limit(r.limits, f"{z}_min_ohm", f"{z}_max_ohm")
+        if lim is None:
+            continue
+        low, high = r.limits.get(f"{z}_min_ohm"), r.limits.get(f"{z}_max_ohm")
+        judged = 0
+        for k, s in enumerate(r.sections):
+            if _is_short(s):
+                continue
+            judged += 1
+            value, error = getattr(s, f"{z}_ohm"), getattr(s, f"{z}_error_ohm")
+            blocking = list(s.blocking) + ([] if s.symmetric else [UNSYMMETRIC_REASON])
+            verdict, reason = judge_band(value, error, s.error_reliable, low, high, unit="ohm",
+                                         blocking=blocking)
+            if r.super_quick:
+                verdict, reason = NOT_JUDGED, SUPER_QUICK_REASON
+            own[k].append(verdict)
+            entries.append({"pair": r.name, "item": f"{z}_ohm", "value": _f(value), "value_error": _f(error),
+                            **lim, "verdict": verdict, "reason": reason, "section": s.index})
+        if not judged:
+            entries.append({"pair": r.name, "item": f"{z}_ohm", "value": None, "value_error": None, **lim,
+                            "verdict": NOT_JUDGED, "section": None,
+                            "reason": f"no coupled section of {SHORT_STRETCH_MM:g} mm or longer to judge"})
+    verdicts = [SHORT if _is_short(s) else worst(v) for s, v in zip(r.sections, own)]
+    return entries, verdicts
+
+
+def _skew_entries(r: PairResult) -> List[Dict[str, Any]]:
+    lim = _limit(r.limits, None, "skew_max_s")
+    if lim is None:
+        return []
+    head = {"pair": r.name, "item": "skew_s"}
+    out = []
+    for c in r.corners:
+        for x in c.receivers:
+            blocking = [] if x.skew_reliable else [x.skew_reason or "the skew could not be measured"]
+            verdict, reason = judge_band(x.skew_s, x.skew_error_s, True, None, r.limits["skew_max_s"],
+                                         unit="s", blocking=blocking)
+            if r.super_quick:
+                verdict, reason = NOT_JUDGED, SUPER_QUICK_REASON
+            out.append({**head, "value": _f(x.skew_s), "value_error": _f(x.skew_error_s), **lim,
+                        "verdict": verdict, "reason": reason, "section": None, "corner": c.corner,
+                        "probe_p": x.probe_p, "probe_n": x.probe_n})
+    if not out:
+        out.append({**head, "value": None, "value_error": None, **lim, "verdict": NOT_JUDGED,
+                    "reason": "no waveform: the skew was not measured", "section": None, "corner": "",
+                    "probe_p": "", "probe_n": ""})
+    return out
+
+
+def worst(verdicts: Sequence[str]) -> str:
+    """Fail, else not judged, else pass; nothing judged: not judged."""
+    if FAIL in verdicts:
+        return FAIL
+    return PASS if verdicts and all(v == PASS for v in verdicts) else NOT_JUDGED
+
+
+# ---------------------------------------------------------------------- the document
+
+def _less(a: Optional[float], b: Optional[float]) -> Optional[float]:
+    return None if a is None or b is None else a - b
+
+
+def _member_doc(m: PairMember) -> Dict[str, Any]:
+    return {"channel": m.channel, "nets": list(m.nets), "driver": m.driver, "receivers": list(m.receivers),
+            "length_mm": m.length_mm, "delay_s": _f(m.delay_s)}
+
+
+def _receiver_doc(x: PairReceiver) -> Dict[str, Any]:
+    return {"probe_p": x.probe_p, "probe_n": x.probe_n, "v_diff_high_v": _f(x.v_diff_high_v),
+            "v_diff_low_v": _f(x.v_diff_low_v), "cm_peak_to_peak_v": _f(x.cm_peak_to_peak_v),
+            "skew_s": _f(x.skew_s), "skew_n_minus_p_s": _f(x.skew_n_minus_p_s),
+            "skew_error_s": _f(x.skew_error_s), "skew_reliable": bool(x.skew_reliable),
+            "skew_reason": x.skew_reason}
+
+
+def pair_doc(r: PairResult, files: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """One pair of the document, judged. ``files``: its ``waveform_csv``, ``waveform_png`` and
+    ``zdiff_png``."""
+    files = files or {}
+    limits = {k: r.limits.get(k) for k in LIMIT_KEYS}
+    z_entries, own = _section_entries(r)
+    entries = z_entries + _skew_entries(r)
+    verdict = worst([e["verdict"] for e in entries])
+    coupled = math.fsum(s.length_mm for s in r.sections)
+    apart = {k: max(0.0, m.length_mm - coupled) for k, m in (("p", r.p), ("n", r.n))}
+    if r.super_quick:
+        note = SUPER_QUICK_NOTE
+    elif not entries:
+        note = NO_LIMIT_NOTE
+    else:
+        note = RULE
+        if z_entries and max(apart.values()) > 1e-6:                             # 1 nm: a rounding
+            note += (" Not covered by an impedance limit, the lines being apart: "
+                     f"{apart['p']:.4g} mm of P and {apart['n']:.4g} mm of N.")
+    profile = [{"index": s.index, "start_mm": s.start_mm, "end_mm": s.end_mm, "length_mm": s.length_mm,
+                "layer": s.layer, "coupled": True, "width_p_mm": s.width_p_mm, "width_n_mm": s.width_n_mm,
+                "gap_mm": s.gap_mm, "zodd_ohm": _f(s.zodd_ohm), "zeven_ohm": _f(s.zeven_ohm),
+                "zdiff_ohm": _f(s.zdiff_ohm), "zcm_ohm": _f(s.zcm_ohm),
+                "zdiff_error_ohm": _f(s.zdiff_error_ohm), "zcm_error_ohm": _f(s.zcm_error_ohm),
+                "error_reliable": bool(s.error_reliable), "symmetric": bool(s.symmetric), "verdict": v,
+                "blocking": list(s.blocking)} for s, v in zip(r.sections, own)]
+    corners = {c.corner: {"step_s": c.step_s, "step_error_v": _f(c.step_error_v),
+                          "step_error_within_target": c.step_error_within_target,
+                          "receivers": [_receiver_doc(x) for x in c.receivers], "warnings": list(c.warnings)}
+               for c in r.corners}
+    return {
+        "name": r.name, "p": _member_doc(r.p), "n": _member_doc(r.n),
+        "verdict": verdict, "verdict_note": note,
+        "profile": profile, "limits": limits, "coupled_length_mm": coupled,
+        "uncoupled_length_p_mm": apart["p"], "uncoupled_length_n_mm": apart["n"],
+        "length_difference_mm": r.n.length_mm - r.p.length_mm,
+        "delay_difference_s": _less(_f(r.n.delay_s), _f(r.p.delay_s)),
+        "across_parts": [dict(p) for p in r.across_parts], "corners": corners, "verdicts": entries,
+        "waveform_csv": files.get("waveform_csv", ""), "waveform_png": files.get("waveform_png", ""),
+        "zdiff_png": files.get("zdiff_png", ""), "technical_trial": True,
+        "assumptions": list(dict.fromkeys(r.assumptions)), "warnings": list(dict.fromkeys(r.warnings)),
+    }
+
+
+def pair_summary(pairs: Sequence[Dict[str, Any]], blocked: Sequence[Dict[str, Any]],
+                 requested: Sequence[str], *, project: str = "", board: str = "",
+                 assumptions: Sequence[str] = (), warnings: Sequence[str] = (),
+                 versions: Optional[Dict[str, Any]] = None,
+                 estimate: Optional[Dict[str, Any]] = None, stats: Optional[Dict[str, Any]] = None
+                 ) -> Dict[str, Any]:
+    """The ``si_pair`` document of :func:`pair_doc`'s ``pairs`` and the ``blocked`` ones (each ``{name, code,
+    message, hint}``, with ``verdict`` "not_judged" for an IBIS model that is not in the library), in the
+    order asked for; the service then stamps the level, the mesher and the summary file."""
+    failed = [v for p in pairs for v in p["verdicts"] if v["verdict"] == FAIL]
+    held = [v for p in pairs for v in p["verdicts"] if v["verdict"] == NOT_JUDGED]
+    held += [{"pair": b["name"], "item": b["code"], "verdict": NOT_JUDGED, "reason": b["message"]}
+             for b in blocked if b.get("verdict") == NOT_JUDGED]
+    errors = [b["name"] for b in blocked if b.get("verdict", ERROR) == ERROR]
+    if errors:
+        verdict, note = ERROR, (f"Error: {len(errors)} pair(s) not solved ({', '.join(errors)}): each one's "
+                                f"entry gives its code and hint; the others ran. {RULE}")
+    elif failed:
+        verdict, note = FAIL, RULE
+    elif held:
+        verdict, note = NOT_JUDGED, RULE
+    elif any(p["verdict"] == PASS for p in pairs):
+        free = [p["name"] for p in pairs if not p["verdicts"]]
+        verdict, note = PASS, RULE + (f" No limits set, nothing judged: {', '.join(free)}." if free else "")
+    else:
+        verdict, note = NOT_JUDGED, NO_LIMIT_NOTE
+    rank = {n: i for i, n in enumerate(requested)}
+    docs = sorted([*pairs, *(blocked_doc(b) for b in blocked)], key=lambda d: rank.get(d["name"], len(rank)))
+    return {"kind": "si_pair", "project": project, "board": board,
+            "verdict": verdict, "verdict_note": note, "failed": failed, "not_judged": held, "pairs": docs,
+            "assumptions": list(dict.fromkeys(assumptions)), "warnings": list(dict.fromkeys(warnings)),
+            "versions": dict(versions or {}), "estimate": dict(estimate or {"pairs": []}),
+            "stats": dict(stats or {}), "extraction_mode": {}, "super_quick": False, "disclaimer": None,
+            "summary_file": ""}
+
+
+# ---------------------------------------------------------------------- text
+
+def _num(x: Any, fmt: str = ".4g", scale: float = 1.0, unit: str = "") -> str:
+    if x is None:
+        return "–"
+    return f"{x * scale:{fmt}}" + (f" {unit}" if unit else "")
+
+
+def _with_error(value: Any, error: Any) -> str:
+    return _num(value) + ("" if error is None else f" ± {_num(error, '.2g')}") + " Ω"
+
+
+def _verdict_line(v: Mapping[str, Any]) -> str:
+    scale, unit = (1e12, "ps") if v["item"].endswith("_s") else (1.0, "Ω")
+    limit = v.get("limit")
+    limits = " .. ".join(_num(x, scale=scale) for x in (limit if isinstance(limit, list) else [limit]))
+    where = (f"section {v['section']}" if v.get("section") is not None else
+             f"{v['probe_p']}/{v['probe_n']} ({v['corner']})" if v.get("probe_p") else "")
+    source = (v.get("source") or {}).get("text", "")
+    return (f"{v['verdict'].upper():10s} {v['item']}{' ' + where if where else ''}: "
+            f"{_num(v.get('value'), scale=scale, unit=unit)} (limit {v.get('limit_kind')} {limits} {unit}"
+            f"{', ' + source if source else ''})" + (f": {v['reason']}" if v.get("reason") else ""))
+
+
+def _part_text(p: Mapping[str, Any]) -> str:
+    value = next((f"{p[k]:g} {u}" for k, u in (("resistance_ohm", "ohm"), ("capacitance_f", "F"),
+                                               ("inductance_h", "H")) if p.get(k) is not None), "no value")
+    return f"{p['ref']} ({value}, {' to '.join(p['pins'])})"
+
+
+def _pair_lines(p: Mapping[str, Any]) -> List[str]:
+    """One solved pair's lines."""
+    a, b = p["p"], p["n"]
+    out = [f"Pair {p['name']}: {p['verdict'].upper()}; P {a['channel']} ({a['driver']} to "
+           f"{', '.join(a['receivers'])}), N {b['channel']} ({b['driver']} to {', '.join(b['receivers'])})",
+           f"  length P {_num(a['length_mm'])} mm, N {_num(b['length_mm'])} mm (N less P "
+           f"{_num(p['length_difference_mm'])} mm, {_num(p['delay_difference_s'], '.4g', 1e12)} ps); coupled "
+           f"{_num(p['coupled_length_mm'])} mm, uncoupled P {_num(p['uncoupled_length_p_mm'])} mm, N "
+           f"{_num(p['uncoupled_length_n_mm'])} mm"]
+    if p.get("across_parts"):
+        out.append("  across the pair: " + ", ".join(_part_text(x) for x in p["across_parts"]))
+    for s in p["profile"]:
+        out.append(f"  section {s['index']}: {_num(s['start_mm'])}..{_num(s['end_mm'])} mm on {s['layer']}: "
+                   f"Zdiff {_with_error(s['zdiff_ohm'], s['zdiff_error_ohm'])}, "
+                   f"Zcm {_with_error(s['zcm_ohm'], s['zcm_error_ohm'])}"
+                   + ("" if s["symmetric"] else " (approximation: P and N are not equal)")
+                   + ("" if s["error_reliable"] else " (error not reliable)")
+                   + (", short stretch, not judged" if s["verdict"] == SHORT else ""))
+    for name, c in p["corners"].items():
+        out.append(f"  corner {name}: step {_num(c['step_s'], '.4g', 1e12)} ps, step error "
+                   f"{_num(c['step_error_v'], '.3g', 1e3)} mV")
+        for x in c["receivers"]:
+            error = x.get("skew_error_s")
+            skew = (_num(x["skew_s"], ".4g", 1e12)
+                    + ("" if error is None else f" ± {_num(error, '.2g', 1e12)}") + " ps")
+            out.append(f"    {x['probe_p']}/{x['probe_n']}: difference {_num(x['v_diff_low_v'])} to "
+                       f"{_num(x['v_diff_high_v'])} V, common mode "
+                       f"{_num(x['cm_peak_to_peak_v'], '.3g', 1e3)} mV peak to peak, skew {skew}"
+                       + ("" if x["skew_reliable"] else f" (not reliable: {x['skew_reason']})"))
+    out += [f"  {_verdict_line(v)}" for v in p["verdicts"]]
+    if p.get("technical_trial") and p["corners"]:
+        out.append(f"  {TRIAL_NOTE}")
+    out.append(f"  {p['verdict_note']}")
+    files = [p[k] for k in ("waveform_csv", "waveform_png", "zdiff_png") if p.get(k)]
+    if files:
+        out.append(f"  files: {', '.join(files)}")
+    return out + [f"  warning: {w}" for w in p.get("warnings", [])]
+
+
+def pair_text(doc: Mapping[str, Any]) -> List[str]:
+    """The ``si pair`` report as lines of text."""
+    lines = disclaimer_lines(doc) + ["SI pair: each differential pair's impedances along the line, its "
+                                     "waveforms and skew, against the pair's own limits."] + mode_lines(doc)
+    for p in doc["pairs"]:
+        if "error" in p:
+            e = p["error"]
+            label = "NOT JUDGED" if p.get("verdict") == NOT_JUDGED else "BLOCKED"
+            lines += [f"{label} {p['name']} ({e['code']}): {e['message']}", f"  hint: {e['hint']}"]
+        else:
+            lines += _pair_lines(p)
+    lines.append(f"Verdict: {doc['verdict']}. {doc['verdict_note']}")
+    return lines + [f"warning: {w}" for w in doc.get("warnings", [])]
+
+
+# ---------------------------------------------------------------------- CSV
+
+PAIR_CSV_HEADER = ["pair", "row", "section", "corner", "probe_p", "probe_n", "item", "value", "value_error",
+                   "limit_min", "limit_max", "source", "verdict", "reason"]
+
+
+def _cell(x: Any) -> str:
+    return "" if x is None else repr(x) if isinstance(x, float) else str(x)
+
+
+def _limit_cells(v: Mapping[str, Any]) -> List[str]:
+    limit, kind = v.get("limit"), v.get("limit_kind")
+    low, high = limit if isinstance(limit, list) else (limit if kind == "min" else None,
+                                                       limit if kind == "max" else None)
+    return [_cell(low), _cell(high)]
+
+
+def write_pair_csv(doc: Mapping[str, Any], path) -> Path:
+    """The document's table, one row per coupled section (``row`` "section": its Zdiff), per receiver and
+    corner ("receiver": its skew) and per verdict ("verdict"); the unit is in ``item``. A blocked pair is one
+    "error" row."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerows(disclaimer_rows(doc))
+        w.writerow(PAIR_CSV_HEADER)
+        for p in doc["pairs"]:
+            if "error" in p:
+                w.writerow([p["name"], "error", "", "", "", "", p["error"]["code"], "", "", "", "", "",
+                            p["verdict"], p["error"]["message"]])
+                continue
+            for s in p["profile"]:
+                w.writerow([p["name"], "section", s["index"], "", "", "", "zdiff_ohm", _cell(s["zdiff_ohm"]),
+                            _cell(s["zdiff_error_ohm"]), "", "", "", s["verdict"], ""])
+            for corner, c in p["corners"].items():
+                for x in c["receivers"]:
+                    w.writerow([p["name"], "receiver", "", corner, x["probe_p"], x["probe_n"], "skew_s",
+                                _cell(x["skew_s"]), _cell(x.get("skew_error_s")), "", "", "", "",
+                                x["skew_reason"]])
+            for v in p["verdicts"]:
+                w.writerow([p["name"], "verdict", _cell(v.get("section")), v.get("corner", ""),
+                            v.get("probe_p", ""), v.get("probe_n", ""), v["item"], _cell(v["value"]),
+                            _cell(v["value_error"]), *_limit_cells(v),
+                            (v.get("source") or {}).get("text", ""), v["verdict"], v["reason"]])
+    return path
+
+
+Probes = Sequence[Tuple[str, str]]
+
+
+def _columns(c: SiCornerWaves, probes: Probes) -> Dict[str, Any]:
+    """P, N, their difference and common mode at each pair of probes, by column name."""
+    out: Dict[str, Any] = {}
+    for p, n in probes:
+        v_p, v_n = c.voltages_v[p], c.voltages_v[n]
+        out.update({f"{p}_v": v_p, f"{n}_v": v_n, f"{p}-{n}_diff_v": v_p - v_n,
+                    f"{p}-{n}_cm_v": 0.5 * (v_p + v_n)})
+    return out
+
+
+def write_pair_wave_csv(waves: Sequence[SiCornerWaves], probes: Probes, path, disclaimer: Optional[str] = None
+                        ) -> Path:
+    """A pair's waveforms: one row per sample of each corner; per pair of ``probes`` (P pin, N pin) the two
+    voltages, ``<P>-<N>_diff_v`` and ``<P>-<N>_cm_v``; ``disclaimer`` (a super quick run's) the first row."""
+    path = Path(path)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerows(disclaimer_rows(disclaimer))
+        header = False
+        for c in waves:
+            cols = _columns(c, probes)
+            if not header:
+                w.writerow(["corner", "time_s", *cols])
+                header = True
+            for k, t in enumerate(c.times_s):
+                w.writerow([c.corner, repr(float(t)), *[repr(float(col[k])) for col in cols.values()]])
+    return path
+
+
+# ---------------------------------------------------------------------- PNG
+
+def draw_pair_waves(fig, waves: Sequence[SiCornerWaves], probes: Probes, *, title: str = "") -> None:
+    """A pair's waveforms into ``fig`` (a matplotlib Figure, with the current rc): per pair of probes one
+    panel with P (solid) and N (dashed), and one with their difference (solid) and common mode (dotted), a
+    colour per corner."""
+    n = max(1, 2 * len(probes))
+    for i, (p, q) in enumerate(probes):
+        lines, both = fig.add_subplot(n, 1, 2 * i + 1), fig.add_subplot(n, 1, 2 * i + 2)
+        for k, c in enumerate(waves):
+            t, cols, color = [x * 1e9 for x in c.times_s], _columns(c, [(p, q)]), f"C{k}"
+            lines.plot(t, cols[f"{p}_v"], lw=1.0, color=color, label=f"{c.corner}: P")
+            lines.plot(t, cols[f"{q}_v"], lw=1.0, ls="--", color=color, label=f"{c.corner}: N")
+            both.plot(t, cols[f"{p}-{q}_diff_v"], lw=1.0, color=color, label=f"{c.corner}: P - N")
+            both.plot(t, cols[f"{p}-{q}_cm_v"], lw=1.0, ls=":", color=color, label=f"{c.corner}: common mode")
+        lines.set_ylabel(f"{p}, {q} (V)")
+        both.set_ylabel("P - N, common mode (V)")
+        for ax in (lines, both):
+            ax.grid(True, lw=0.3)
+            if i == 0:
+                ax.legend(fontsize=7, loc="lower right")
+        if i == 0 and title:
+            lines.set_title(title)
+    if probes:
+        fig.axes[-1].set_xlabel("time (ns)")
+
+
+def _save(draw, size: Tuple[float, float], path, dpi: int) -> Path:
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    fig = Figure(figsize=size, dpi=dpi)
+    FigureCanvasAgg(fig)
+    draw(fig)
+    fig.tight_layout()
+    fig.savefig(path)
+    return Path(path)
+
+
+@writes_figure
+def write_pair_wave_png(waves: Sequence[SiCornerWaves], probes: Probes, path, *, title: str = "",
+                        dpi: int = 110) -> Path:
+    """:func:`draw_pair_waves` as a PNG (headless)."""
+    size = (8.0, 4.4 * max(1, len(probes)) + 0.6)
+    return _save(lambda fig: draw_pair_waves(fig, waves, probes, title=title), size, path, dpi)
+
+
+_COLORS = {FAIL: "#d62728", NOT_JUDGED: "#ff7f0e"}
+
+
+def draw_pair_impedance(ax, pair: Mapping[str, Any], z: str = "zdiff") -> None:
+    """Zdiff (or ``z`` "zcm") of a pair's document along P: a step per coupled section with its error as a
+    band, the limits dashed; red where the item fails and orange where it has a limit and is not judged; the
+    stretches with no coupled section stay empty."""
+    verdict_at = {v["section"]: v["verdict"] for v in pair["verdicts"] if v["item"] == f"{z}_ohm"}
+    for s in pair["profile"]:
+        span, value, error = [s["start_mm"], s["end_mm"]], s[f"{z}_ohm"], s[f"{z}_error_ohm"]
+        if value is None:
+            ax.axvspan(*span, color="#d62728", alpha=0.12, lw=0)
+            continue
+        color = _COLORS.get(verdict_at.get(s["index"], ""), "#1f1f1f")
+        ax.plot(span, [value] * 2, color=color, lw=1.8, ls="-" if s["error_reliable"] else "--")
+        if error is not None:
+            ax.fill_between(span, [value - error] * 2, [value + error] * 2, color=color, alpha=0.2, lw=0)
+    for key in (f"{z}_min_ohm", f"{z}_max_ohm"):
+        value = pair["limits"].get(key)
+        if value is not None:
+            ax.axhline(value, color="#d62728", lw=0.9, ls="--")
+            ax.annotate(f"{key} {value:g}", (0.0, value), xycoords=("axes fraction", "data"),
+                        textcoords="offset points", xytext=(2, 2), fontsize=7, color="#d62728")
+    ax.set_xlim(0.0, max(pair["p"]["length_mm"], 1e-3))
+    ax.set_ylabel(f"{'Zdiff' if z == 'zdiff' else 'Zcm'} (Ω)")
+    ax.margins(y=0.15)
+    ax.grid(True, alpha=0.3)
+
+
+@writes_figure
+def write_zdiff_png(pair: Mapping[str, Any], path, dpi: int = 110) -> Path:
+    """Zdiff and Zcm along P (:func:`draw_pair_impedance`), one panel each, as a PNG (headless)."""
+    def draw(fig):
+        for i, z in enumerate(("zdiff", "zcm")):
+            draw_pair_impedance(fig.add_subplot(2, 1, i + 1), pair, z)
+        fig.axes[0].set_title(f"{pair['name']}: impedances of the coupled sections", fontsize=9)
+        fig.axes[-1].set_xlabel("distance from P's driver (mm of track)")
+    return _save(draw, (8.0, 5.0), path, dpi)

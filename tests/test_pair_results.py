@@ -1,0 +1,292 @@
+"""The differential pair's document (``coppernicus.pair_results``, 0.7.0): the verdicts on written
+numbers (pass, fail, straddle, not reliable), the document's shape against ``tests/data/si_pair_doc.json``,
+its text, CSVs and PNGs. No engine, no Qt."""
+
+from __future__ import annotations
+
+import csv
+import dataclasses
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from coppernicus import pair_results as PR
+from coppernicus.results import SiCornerWaves
+
+SAMPLE = json.loads((Path(__file__).parent / "data" / "si_pair_doc.json").read_text(encoding="utf-8"))
+LIMITS = {"zdiff_min_ohm": 90.0, "zdiff_max_ohm": 110.0, "zcm_min_ohm": None, "zcm_max_ohm": None,
+          "skew_max_s": 2e-11}
+
+
+def _section(**kw):
+    base = dict(index=0, start_mm=2.0, end_mm=48.0, length_mm=46.0, layer="F.Cu", width_p_mm=0.15,
+                width_n_mm=0.15, gap_mm=0.2, zodd_ohm=50.6, zeven_ohm=66.0, zdiff_ohm=101.2, zcm_ohm=33.0,
+                zdiff_error_ohm=2.1, zcm_error_ohm=0.9, error_reliable=True, symmetric=True)
+    return PR.PairSection(**{**base, **kw})
+
+
+def _receiver(**kw):
+    base = dict(probe_p="U4.1", probe_n="U4.2", v_diff_high_v=1.9, v_diff_low_v=-1.9, cm_peak_to_peak_v=0.08,
+                skew_s=1.2e-11, skew_n_minus_p_s=1.2e-11, skew_error_s=5e-13, skew_reliable=True,
+                skew_reason="")
+    return PR.PairReceiver(**{**base, **kw})
+
+
+def _member(name, pins, length, delay):
+    return PR.PairMember(channel=name, nets=[name], driver=pins[0], receivers=[pins[1]], length_mm=length,
+                         delay_s=delay)
+
+
+def _result(**kw):
+    base = dict(name="CLK", p=_member("CLK_P", ("U3.1", "U4.1"), 50.0, 3.1e-10),
+                n=_member("CLK_N", ("U3.2", "U4.2"), 52.0, 3.22e-10), sections=[_section()],
+                limits=dict(LIMITS),
+                across_parts=[{"ref": "R9", "resistance_ohm": 100.0, "pins": ["U4.1", "U4.2"]}],
+                corners=[PR.PairCorner("typ", 6.25e-12, 0.002, [_receiver()])])
+    return PR.PairResult(**{**base, **kw})
+
+
+def _items(doc, item):
+    return [v for v in doc["verdicts"] if v["item"] == item]
+
+
+# ---------------------------------------------------------------------- the judges
+
+@pytest.mark.parametrize("value, error, reliable, lo, hi, verdict, words", [
+    (101.2, 2.1, True, 90.0, 110.0, "pass", ""),
+    (100.0, 10.0, True, 90.0, 110.0, "pass", ""),                # the band touches both limits: inside
+    (120.0, 2.0, True, 90.0, 110.0, "fail", "above"),
+    (80.0, 2.0, True, 90.0, 110.0, "fail", "below"),
+    (109.0, 2.0, True, 90.0, 110.0, "not_judged", "straddles"),
+    (111.0, 2.0, True, 90.0, 110.0, "not_judged", "straddles"),  # the value beyond, its band across
+    (89.0, 2.0, True, 90.0, None, "not_judged", "straddles"),
+    (101.2, 2.1, False, 90.0, 110.0, "not_judged", "no reliable"),
+    (300.0, 2.1, False, 90.0, 110.0, "not_judged", "no reliable"),
+    (101.2, None, True, 90.0, 110.0, "not_judged", "no reliable"),
+    (None, 2.1, True, 90.0, 110.0, "not_judged", "no value"),
+    (float("nan"), 2.1, True, 90.0, 110.0, "not_judged", "no value"),
+    (101.2, float("nan"), True, 90.0, 110.0, "not_judged", "no reliable"),
+])
+def test_a_value_is_judged_with_its_whole_error_band(value, error, reliable, lo, hi, verdict, words):
+    got, reason = PR.judge_band(value, error, reliable, lo, hi, unit="ohm")
+    assert got == verdict and words in reason
+
+
+def test_something_blocking_is_never_a_pass():
+    got, reason = PR.judge_band(100.0, 1.0, True, 90.0, 110.0, unit="ohm", blocking=["no reference"])
+    assert (got, "no reference" in reason) == ("not_judged", True)
+
+
+@pytest.mark.parametrize("skew, error, reliable, verdict", [
+    (1.2e-11, 5e-13, True, "pass"),
+    (2.1e-11, 5e-13, True, "fail"),
+    (1.98e-11, 5e-13, True, "not_judged"),
+    (2.02e-11, 5e-13, True, "not_judged"),
+    (1.2e-11, 5e-13, False, "not_judged"),
+    (None, None, False, "not_judged"),
+    (1.2e-11, None, True, "not_judged"),
+])
+def test_the_skew_is_judged_with_the_step_error(skew, error, reliable, verdict):
+    r = _receiver(skew_s=skew, skew_error_s=error, skew_reliable=reliable,
+                  skew_reason="" if reliable else "n crosses 50 % more than once on edge 1")
+    doc = PR.pair_doc(_result(corners=[PR.PairCorner("typ", 6.25e-12, 0.002, [r])]))
+    (v,) = _items(doc, "skew_s")
+    assert v["verdict"] == verdict and v["limit"] == 2e-11 and v["limit_kind"] == "max"
+    assert (v["corner"], v["probe_p"], v["probe_n"]) == ("typ", "U4.1", "U4.2")
+    assert v["source"]["kind"] == "user" and v["source"]["name"] == "skew_max_s"
+    if not reliable:
+        assert "more than once" in v["reason"]
+    assert doc["verdict"] == verdict
+
+
+# ---------------------------------------------------------------------- the pair
+
+def test_the_document_has_the_agreed_shape():
+    pair = PR.pair_doc(_result(), files={"waveform_csv": "", "waveform_png": "", "zdiff_png": ""})
+    doc = PR.pair_summary([pair], [], ["CLK"], project="p.yml", board="b.kicad_pcb")
+    assert set(SAMPLE) <= set(doc)
+    want = SAMPLE["pairs"][0]
+    assert set(want) <= set(pair)
+    for key in ("p", "n", "limits", "coupled_length_mm", "uncoupled_length_p_mm", "uncoupled_length_n_mm",
+                "length_difference_mm", "across_parts", "technical_trial", "verdict"):
+        assert pair[key] == want[key], key
+    assert pair["delay_difference_s"] == pytest.approx(want["delay_difference_s"], rel=1e-9)
+    assert {k: pair["profile"][0][k] for k in want["profile"][0]} == want["profile"][0]
+    receiver = want["corners"]["typ"]["receivers"][0]
+    assert {k: pair["corners"]["typ"]["receivers"][0][k] for k in receiver} == receiver
+    (z,) = _items(pair, "zdiff_ohm")
+    assert {k: z[k] for k in want["verdicts"][0]} == want["verdicts"][0]
+    json.dumps(doc, allow_nan=False)
+
+
+def test_a_fail_wins_over_a_not_judged_and_both_are_listed():
+    bad = _section(index=1, zdiff_ohm=130.0)
+    near = _section(index=2, zdiff_ohm=109.0)
+    pair = PR.pair_doc(_result(sections=[_section(), bad, near]))
+    assert pair["verdict"] == "fail"
+    assert [p["verdict"] for p in pair["profile"]] == ["pass", "fail", "not_judged"]
+    doc = PR.pair_summary([pair], [], ["CLK"])
+    assert doc["verdict"] == "fail"
+    assert [(v["pair"], v["section"]) for v in doc["failed"]] == [("CLK", 1)]
+    assert [(v["pair"], v["section"]) for v in doc["not_judged"]] == [("CLK", 2)]
+
+
+def test_one_side_of_a_limit_and_the_common_mode():
+    lim = {**LIMITS, "zdiff_min_ohm": None, "zcm_min_ohm": 33.5}
+    pair = PR.pair_doc(_result(limits=lim))
+    (z,), (c,) = _items(pair, "zdiff_ohm"), _items(pair, "zcm_ohm")
+    assert (z["limit"], z["limit_kind"], z["source"]["name"]) == (110.0, "max", "zdiff_max_ohm")
+    assert (c["limit"], c["limit_kind"], c["verdict"]) == (33.5, "min", "not_judged")   # 33 +- 0.9
+    assert pair["profile"][0]["verdict"] == "not_judged" and pair["verdict"] == "not_judged"
+
+
+def test_an_unsymmetric_section_is_not_judged_and_says_why():
+    pair = PR.pair_doc(_result(sections=[_section(symmetric=False, width_n_mm=0.3)]))
+    (z,) = _items(pair, "zdiff_ohm")
+    assert z["verdict"] == "not_judged" and "approximation" in z["reason"]
+    assert pair["profile"][0]["symmetric"] is False
+
+
+def test_a_short_stretch_is_listed_and_never_judged():
+    short = _section(index=1, length_mm=0.05, zdiff_ohm=300.0)
+    pair = PR.pair_doc(_result(sections=[_section(), short]))
+    assert [p["verdict"] for p in pair["profile"]] == ["pass", "short"] and pair["verdict"] == "pass"
+    alone = PR.pair_doc(_result(sections=[short]))
+    assert alone["verdict"] == "not_judged" and _items(alone, "zdiff_ohm")[0]["section"] is None
+    blocked = PR.pair_doc(_result(sections=[_section(), _section(index=1, length_mm=0.05,
+                                                                 blocking=["no reference"])]))
+    assert blocked["verdict"] == "not_judged"
+
+
+@pytest.mark.parametrize("odd, verdict, own", [
+    (dict(zdiff_ohm=109.0), "not_judged", "not_judged"),                          # across the limit
+    (dict(error_reliable=False), "not_judged", "not_judged"),
+    (dict(zdiff_error_ohm=None), "not_judged", "not_judged"),
+    (dict(zdiff_ohm=None), "not_judged", "not_judged"),
+    (dict(symmetric=False), "not_judged", "not_judged"),
+    (dict(blocking=["no reference"]), "not_judged", "not_judged"),
+    (dict(length_mm=0.05, zdiff_ohm=109.0), "pass", "short"),                     # listed, never judged
+    (dict(length_mm=0.05, blocking=["no reference"]), "not_judged", "not_judged"),
+])
+def test_one_section_not_judged_holds_back_the_pair_and_the_document(odd, verdict, own):
+    """Any section not judged against a set limit: the pair and the document are not judged, or fail when
+    another section fails, whatever passes beside it; only a short stretch does not hold them back."""
+    good, held = _section(), _section(index=1, **odd)
+    pair = PR.pair_doc(_result(sections=[good, held]))
+    assert pair["profile"][1]["verdict"] == own and pair["profile"][0]["verdict"] == "pass"
+    assert pair["verdict"] == verdict
+    passed = {**PR.pair_doc(_result()), "name": "OTHER"}
+    doc = PR.pair_summary([passed, pair], [], ["OTHER", "CLK"])
+    assert passed["verdict"] == "pass" and doc["verdict"] == verdict
+    bad = PR.pair_doc(_result(sections=[good, held, _section(index=2, zdiff_ohm=130.0)]))
+    assert bad["verdict"] == "fail"
+    assert PR.pair_summary([passed, bad], [], ["OTHER", "CLK"])["verdict"] == "fail"
+
+
+def test_a_pair_without_limits_beside_one_that_passes_does_not_hold_the_document():
+    free = {**PR.pair_doc(_result(limits=dict.fromkeys(LIMITS))), "name": "FREE"}
+    doc = PR.pair_summary([PR.pair_doc(_result()), free], [], ["CLK", "FREE"])
+    assert doc["verdict"] == "pass" and free["verdict"] == "not_judged"
+    assert "nothing judged: FREE" in doc["verdict_note"]
+
+
+def test_limits_that_nothing_could_be_judged_against_are_not_a_pass():
+    none = PR.pair_doc(_result(sections=[], corners=[PR.PairCorner("typ", 1e-12, 0.001, [_receiver()])]))
+    assert none["verdict"] == "not_judged" and "no coupled" in _items(none, "zdiff_ohm")[0]["reason"]
+    dry = PR.pair_doc(_result(corners=[]))                              # extract only: no waveforms
+    assert dry["verdict"] == "not_judged" and "waveform" in _items(dry, "skew_s")[0]["reason"]
+
+
+def test_without_limits_nothing_is_judged():
+    pair = PR.pair_doc(_result(limits=dict.fromkeys(LIMITS)))
+    assert pair["verdict"] == "not_judged" and pair["verdicts"] == []
+    assert "No limits" in pair["verdict_note"]
+    doc = PR.pair_summary([pair], [], ["CLK"])
+    assert doc["verdict"] == "not_judged" and doc["not_judged"] == []
+
+
+def test_super_quick_never_gives_a_verdict():
+    pair = PR.pair_doc(_result(sections=[_section(zdiff_ohm=300.0)], super_quick=True))
+    assert pair["verdict"] == "not_judged"
+    assert {v["verdict"] for v in pair["verdicts"]} == {"not_judged"}
+    assert [p["verdict"] for p in pair["profile"]] == ["not_judged"]
+
+
+def test_the_note_gives_the_lengths_no_impedance_limit_covers():
+    pair = PR.pair_doc(_result())
+    assert "4 mm of P" in pair["verdict_note"] and "6 mm of N" in pair["verdict_note"]
+
+
+def test_a_blocked_pair_is_an_error_and_a_model_not_in_the_library_is_not_judged():
+    ok = PR.pair_doc(_result())
+    b = {"name": "TX", "code": "si_not_confirmed", "message": "pair TX is not confirmed", "hint": "confirm"}
+    doc = PR.pair_summary([ok], [b], ["TX", "CLK"])
+    assert doc["verdict"] == "error" and [p["name"] for p in doc["pairs"]] == ["TX", "CLK"]
+    assert doc["pairs"][0]["error"]["code"] == "si_not_confirmed"
+    held = PR.pair_summary([ok], [{**b, "verdict": "not_judged"}], ["CLK", "TX"])
+    assert held["verdict"] == "not_judged" and held["not_judged"][0]["pair"] == "TX"
+    assert any("BLOCKED TX" in line for line in PR.pair_text(doc))
+
+
+# ---------------------------------------------------------------------- text, CSV, PNG
+
+def test_the_text_says_what_was_judged_and_that_it_is_a_trial():
+    doc = PR.pair_summary([PR.pair_doc(_result())], [], ["CLK"], warnings=["one warning"])
+    text = "\n".join(PR.pair_text(doc))
+    for words in ("Pair CLK: PASS", "Zdiff 101.2", "± 2.1", "Zcm 33", "skew", "12 ps", "R9",
+                  "technical trial", "uncoupled", "warning: one warning", "Verdict: pass"):
+        assert words in text, words
+
+
+def test_the_text_of_the_agreed_sample_document():
+    """A document as written by hand in the interface commit: every optional key may be missing."""
+    assert any("Pair CLK" in line for line in PR.pair_text(SAMPLE))
+
+
+def test_the_verdict_csv_has_a_row_per_section_and_per_verdict(tmp_path):
+    doc = PR.pair_summary([PR.pair_doc(_result())], [], ["CLK"])
+    rows = list(csv.reader(open(PR.write_pair_csv(doc, tmp_path / "v.csv"), encoding="utf-8")))
+    assert rows[0] == PR.PAIR_CSV_HEADER
+    kinds = [r[1] for r in rows[1:]]
+    assert kinds.count("section") == 1 and kinds.count("verdict") == 2 and kinds.count("receiver") == 1
+
+
+def _waves():
+    t = np.linspace(0.0, 1e-9, 101)
+    p = np.clip((t - 2e-10) / 1e-10, 0.0, 1.0)
+    return [SiCornerWaves("typ", 1e-11, t, {"U3.1": p, "U3.2": 1.0 - p, "U4.1": p, "U4.2": 1.0 - p})]
+
+
+def test_the_waveform_csv_holds_p_n_their_difference_and_the_common_mode(tmp_path):
+    probes = [("U3.1", "U3.2"), ("U4.1", "U4.2")]
+    path = PR.write_pair_wave_csv(_waves(), probes, tmp_path / "w.csv", disclaimer="indicative")
+    rows = list(csv.reader(open(path, encoding="utf-8")))
+    assert rows[0] == ["# indicative"]
+    assert rows[1][:2] == ["corner", "time_s"] and "U4.1-U4.2_diff_v" in rows[1]
+    last = dict(zip(rows[1], rows[-1]))
+    assert float(last["U4.1-U4.2_diff_v"]) == 1.0 and float(last["U4.1-U4.2_cm_v"]) == 0.5
+    assert len(rows) == 2 + 101
+
+
+def test_the_pngs_are_written(tmp_path):
+    a = PR.write_pair_wave_png(_waves(), [("U4.1", "U4.2")], tmp_path / "w.png", title="CLK")
+    pair = PR.pair_doc(_result(sections=[_section(), _section(index=1, start_mm=48.0, end_mm=50.0,
+                                                              zdiff_ohm=None, zcm_ohm=None)]))
+    b = PR.write_zdiff_png(pair, tmp_path / "z.png")
+    c = PR.write_zdiff_png(PR.pair_doc(_result(sections=[])), tmp_path / "none.png")
+    assert all(x.read_bytes()[:4] == b"\x89PNG" for x in (a, b, c))
+
+
+def test_no_engine_and_no_qt_import():
+    code = ("import sys, coppernicus.pair_results; "
+            "print([m for m in sys.modules if m.startswith(('coppernicus.engine', 'PySide6', 'kipi'))])")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "[]"
+
+
+def test_the_section_dataclass_is_plain_data():
+    json.dumps(dataclasses.asdict(_section()))
