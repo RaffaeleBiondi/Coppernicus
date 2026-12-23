@@ -87,7 +87,8 @@ class Fake:
     def rank(self, ctx, plan):
         by_net = {n: c for c, p in plan.usable.items() for n in p.nets}
         items = []
-        for k, net in enumerate(n for n in NETS if n != "VIC"):
+        own = {n for line in plan.lines for n in line.nets}
+        for k, net in enumerate(n for n in NETS if n not in own):
             channel, peak = by_net.get(net), 0.1 / (k + 1)
             state = self.states.get(net) or ("simulated" if channel else "no_channel")
             if plan.fixed is not None and channel not in [m.channel for m in plan.fixed]:
@@ -98,7 +99,7 @@ class Fake:
                                                              -peak / 2),), state, 0.001, True,
                                            elsewhere_mm=0.0))
         left = sum(i.peak_v + i.error_v for i in items if i.state in ("left_out", "no_channel"))
-        return AggressorRanking(tuple(items), left, 0.001)
+        return [AggressorRanking(tuple(items), left, 0.001) for _ in plan.lines]
 
     def between(self, ctx, plan, names):
         return {a: tuple(n for n in nets if n not in names) for a, nets in self.lines.items() if a in names}
@@ -108,23 +109,29 @@ class Fake:
         self.held = tuple(held)
         th = user_thresholds(vinl_v=0.8, vinh_v=2.0)
         pins = plan.victim.receivers
+        self.config = plan.config
         steps = HUGE if self.exceeds else 100
         return XT.PreparedGroup({s.corner: dict.fromkeys(pins, th) for s in specs},
                                 {"steps": steps, "exceeds_steps": self.exceeds, "exceeds_memory": False,
                                  "text": f"transients: {steps} grid steps"}, (0.0, 3.3),
                                 **{"pads_vias_v": 0.0, **self.more})
 
-    def solve(self, ctx, prepared, spec, first, confirm_large):
+    def solve(self, ctx, plan, prepared, spec, first, confirm_large):
         if isinstance(self.fail, BaseException):
             raise self.fail
         self.runs.append((spec, first))
-        level, sign = (0.0, 1.0) if spec.victim_state == "low" else (3.3, -1.0)
         t = np.linspace(0.0, 1e-9, 11)
-        v = np.full(11, level)
-        v[5] += sign * self.peak_v
-        pins = ("U1.1", "U2.1")
-        return XT.RunResult(1e-10, 0.001, t, {p: v.copy() for p in pins}, dict.fromkeys(pins, level),
-                            merge_error_v=0.0)
+        volts, levels = {}, {}
+        for k, line in enumerate(plan.lines):
+            level = 0.0 if (spec.victim_state == "low") == (k == 0) else 3.3
+            v = np.full(11, level)
+            v[5] += self.noise(spec, k)
+            for pin in (line.driver, *line.receivers):
+                volts[pin], levels[pin] = v.copy(), level
+        return XT.RunResult(1e-10, 0.001, t, volts, levels, merge_error_v=0.0)
+
+    def noise(self, spec, line):
+        return self.peak_v if spec.victim_state == "low" else -self.peak_v
 
     @staticmethod
     def measure(times_s, v, level_v):
@@ -303,11 +310,114 @@ def test_a_listed_aggressor_on_the_victims_own_net_is_refused(project, engine, t
         _solve(p, tmp_path)
 
 
-def test_a_pair_is_refused_until_it_can_be_solved(project, engine, tmp_path):
-    p = project(_config(victim="PAIR"))
+# ---------------------------------------------------------------------- a pair as the victim
+
+def _pair_project(project, *names, confirmed=True, **kw):
+    """The pair PAIR of VIC (P) and AGG1 (N); PAIR2 of AGG2 and AGG3 when named in ``names``."""
+    p = project(_config(victim="PAIR", **kw))
+    p.si.pairs = [SiPair("PAIR", "VIC", "AGG1", confirmed=confirmed)]
+    p.si.pairs += [SiPair("PAIR2", "AGG2", "AGG3", confirmed=True)] if "PAIR2" in names else []
+    return p
+
+
+def _apart(spec, line):
+    """AGG2 disturbs P and AGG3 disturbs N: the difference has its peak when they move apart."""
+    way = {m.channel: 1.0 if m.direction == "rise" else -1.0 for m in spec.moves}
+    return 0.1 * way["AGG2" if line == 0 else "AGG3"]
+
+
+def test_a_pair_is_judged_on_each_line_and_on_the_difference(project, engine, tmp_path):
+    engine.noise = _apart
+    held = S.SiHeld()
+    p = _pair_project(project, limits=SiCrosstalkLimits(2.0))
+    (g,) = _solve(p, tmp_path, held=held)["groups"]
+    v = g["victim"]
+    assert (v["kind"], v["name"], v["p"], v["n"]) == ("pair", "PAIR", "VIC", "AGG1")
+    assert v["nets"] == ["VIC", "AGG1"]
+    assert v["receivers"] == ["U2.1", "U2.2", "U2.1 - U2.2"] and v["driver"] == "U1.1 - U1.2"
+    assert {x["probe"] for x in g["verdicts"]} == set(v["receivers"]) and g["verdict"] == "pass"
+    assert [r["aggressor_edge"] for r in g["runs"][:4]] == [
+        "rising", "falling", "AGG2 rising, AGG3 falling", "AGG2 falling, AGG3 rising"]
+    assert len(g["runs"]) == 8
+    ends = {e["probe"]: e for e in g["runs"][2]["ends"]}
+    assert [(e["held"], e["level_v"]) for e in (ends["U2.1"], ends["U2.2"], ends["U2.1 - U2.2"])] == [
+        ("low", 0.0), ("high", 3.3), ("low", -3.3)]
+    assert ends["U2.1 - U2.2"]["peak_above_v"] == pytest.approx(0.2)
+    assert (g["worst"]["probe"], g["worst"]["peak_v"]) == ("U2.1 - U2.2", pytest.approx(0.2))
+    assert g["runs"][g["worst"]["run"]]["aggressor_edge"] == "AGG2 rising, AGG3 falling"
+    rows = list(csv.DictReader(open(g["waveform_csv"], encoding="utf-8")))
+    assert set(rows[0]) >= {"U2.1_v", "U2.2_v", "U2.1 - U2.2_v"}
+    assert set(held.walks["G"]) == {0, v["first_path_of_n"]} == {0, 1}
+
+
+def test_the_common_sign_alone_would_pass_what_the_opposite_signs_fail(project, engine, tmp_path):
+    """0.2 V on the difference against a limit of 0.15 V, only when the two aggressors move apart."""
+    engine.noise = _apart
+    doc = _solve(_pair_project(project, limits=SiCrosstalkLimits(0.15)), tmp_path)
+    assert {(v["probe"], "," in v["aggressor_edge"]) for v in doc["failed"]} == {("U2.1 - U2.2", True)}
+
+
+def test_a_neighbour_of_a_pair_counts_with_both_lines_noise(project, engine, tmp_path):
+    (g,) = _solve(_pair_project(project), tmp_path)["groups"]
+    a = g["aggressors"][0]
+    assert (a["net"], a["peak_v"], a["error_v"]) == ("AGG2", pytest.approx(0.2), pytest.approx(0.002))
+    assert a["next_v"] == pytest.approx(0.2) and a["fext_v"] == pytest.approx(0.1)
+    assert [s["path"] for s in a["sections"]] == [None, None] and g["unseen_bound_v"] == pytest.approx(0.002)
+    difference = next(v for v in g["verdicts"] if v["probe"] == "U2.1 - U2.2")
+    assert "differential thresholds are not read" in difference["reason"] and g["verdict"] == "not_judged"
+
+
+def test_at_most_four_aggressors_take_every_sign():
+    specs = XT.run_list(["typ"], ["low"], ["A", "B", "C"], every_sign=True)
+    assert len({s.moves for s in specs}) == len({s.label for s in specs}) == 8
+    assert [s.aggressor_edge for s in specs[:2]] == ["rising", "falling"]
+    fixed = [XT.Move("A", "rise")]
+    assert len(XT.run_list(["typ"], ["low"], ["A"], fixed, every_sign=True)) == 1
+    pair = NS(p=None, n=None)
+    assert XT._most(XT.GroupPlan(_config(max_aggressors=7), None, {}, pair=pair)) == XT.MAX_SIGNED == 4
+    assert XT._most(XT.GroupPlan(_config(max_aggressors=8), None, {})) == 7
+
+
+def test_a_line_between_beside_a_pair_is_held_when_enough_switch(project, engine, tmp_path, monkeypatch):
+    monkeypatch.setattr(XT, "MAX_SIGNED", 1)
+    engine.states["AGG3"] = "left_out"
+    engine.lines = {"AGG2": ("AGG3",)}
+    (g,) = _solve(_pair_project(project), tmp_path)["groups"]
+    assert engine.prepared[0][1] == ("AGG2",) and engine.held == ("AGG3",) and len(g["runs"]) == 4
+
+
+@pytest.mark.parametrize("kw, words", [
+    ({"confirmed": False}, "VIC and AGG1 are not confirmed as a pair"),
+    ({"quiet_nets": ["AGG1"]}, "victim AGG1: its net AGG1 is in quiet_nets")])
+def test_a_pair_that_cannot_be_the_victim_is_refused(project, engine, tmp_path, kw, words):
+    with pytest.raises(ServiceError, match=words):
+        _solve(_pair_project(project, **kw), tmp_path)
+    assert engine.runs == []
+
+
+def test_a_pair_with_an_unconfirmed_line_is_refused_by_name(project, engine, tmp_path):
+    p = project(_config(victim="PAIR"), channels=_with_open_driver("AGG1"))
     p.si.pairs = [SiPair("PAIR", "VIC", "AGG1", confirmed=True)]
-    with pytest.raises(ServiceError, match="victim PAIR is a differential pair"):
+    with pytest.raises(ServiceError, match=r"victim PAIR: channel AGG1: not confirmed: driver U1\.2") as e:
         _solve(p, tmp_path)
+    assert e.value.code == "si_not_confirmed" and engine.runs == []
+
+
+def test_a_listed_pair_moves_as_one(project, engine, tmp_path):
+    cfg = _config(victim="AGG1", aggressors=[SiAggressor("PAIR2", "rise", 1e-10)], victim_states=("low",))
+    p = project(cfg)
+    p.si.pairs = [SiPair("PAIR2", "AGG2", "AGG3", confirmed=True)]
+    engine.states.update(AGG3="left_out")                      # one line found is enough
+    (g,) = _solve(p, tmp_path)["groups"]
+    assert g["runs"][0]["moves"] == [{"channel": "AGG2", "direction": "rise", "delay_s": 1e-10},
+                                     {"channel": "AGG3", "direction": "fall", "delay_s": 1e-10}]
+
+
+def test_auto_says_that_it_takes_a_pairs_lines_one_by_one(project, engine, tmp_path):
+    p = project()
+    p.si.pairs = [SiPair("PAIR2", "AGG2", "AGG3", confirmed=True)]
+    (g,) = _solve(p, tmp_path)["groups"]
+    assert any("AGG2 and AGG3 are the pair PAIR2" in w for w in g["warnings"])
 
 
 def test_a_quiet_net_of_the_victim_is_refused(project, engine, tmp_path):

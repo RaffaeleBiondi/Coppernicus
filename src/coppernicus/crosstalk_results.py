@@ -35,6 +35,13 @@ hold (:func:`open_end_error_v`), and a bound on one peak (max of the two) as 4 t
 same ratio (:func:`ends_factor`). ``elsewhere_v`` and ``chains_v`` rest on a campaign of cases solved exactly
 (``tests/si_refs/crosstalk_campaign.py``), not on a proof.
 
+A differential pair as the victim (``victim.kind`` "pair") is held in one of its two states: low is P low and
+N high. The noise is measured on each line and on their difference, P less N, and the user's
+``limits.noise_peak_v`` judges all three: 0.7 reads no differential threshold. A neighbour's estimate is the
+sum of its noise on the two lines, and is added whole to each of the three: which sign a net not simulated
+has on the second line is not known, and what one line picks up it passes on to the other. The step's and the
+joining's error are those of one voltage, so the difference has them twice.
+
 Outcomes (:func:`judge_noise`), in this order:
 
 1. super quick, or a receiver without thresholds: not judged (as in ``si solve``, a limit of the user's then
@@ -53,7 +60,7 @@ from __future__ import annotations
 
 import csv
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -92,6 +99,7 @@ RULE = ("Judged at each receiver in every run made: the held level with the nois
         "passed on from line to line, and the bound on the copper not looked at; the peak beyond the "
         "rail and the driver's end are reported, not judged.")
 FIND_ONLY_NOTE = "Neighbours ranked only (find only): nothing was simulated, so nothing is judged."
+P, N, DIFFERENCE = "p", "n", "difference"           # an end's ``signal``, for a pair
 PAIR_REASON = ("a pair's differential thresholds are not read in 0.7: the level is not judged, only the "
                "noise against limits.noise_peak_v")
 NOTHING_SIMULATED = ("no aggressor was simulated: no neighbour found has a channel with a confirmed driver")
@@ -442,15 +450,35 @@ def ends_factor(aggressors: Sequence[Mapping[str, Any]], runs: Sequence[Mapping[
     return max(peaks) / estimate if estimate > 0.0 else None
 
 
+def held_at(end: Mapping[str, Any], run: Mapping[str, Any]) -> str:
+    """The state an end is held in: the run's, but on N of a pair the opposite (its ``held``)."""
+    return end.get("held") or run["victim_state"]
+
+
+def towards_v(end: Mapping[str, Any], run: Mapping[str, Any]) -> Optional[float]:
+    """The peak at an end towards its threshold."""
+    return end.get("peak_above_v" if held_at(end, run) == LOW else "peak_below_v")
+
+
+def _away_v(end: Mapping[str, Any], run: Mapping[str, Any]) -> Optional[float]:
+    return end.get("peak_below_v" if held_at(end, run) == LOW else "peak_above_v")
+
+
 def _noise_parts(group: Mapping[str, Any], factor: Optional[float], run: Mapping[str, Any],
                  end: Optional[Mapping[str, Any]]) -> NoiseParts:
-    key = "peak_above_v" if run["victim_state"] == LOW else "peak_below_v"
     added = added_noise(group["aggressors"], left_out_total_v=group.get("left_out_total_v"),
                         unseen_bound_v=group.get("unseen_bound_v"), ends_factor=factor,
                         stripline=group.get("stripline"), largest_swing_v=group.get("largest_swing_v"),
                         pads_vias_v=group.get("pads_vias_v"))
-    return NoiseParts(simulated_v=None if end is None else end.get(key),
-                      merge_error_v=run.get("merge_error_v"), step_error_v=run.get("step_error_v"), **added)
+    pair = (group.get("victim") or {}).get("kind") == "pair"
+    two = pair and (end is None or end.get("signal") == DIFFERENCE)
+
+    def twice(x: Any, when: bool) -> Optional[float]:
+        return (2.0 * x if when else x) if _finite(x) else None
+    added["chains_v"] = twice(added["chains_v"], pair)     # something on each line
+    return NoiseParts(simulated_v=None if end is None else towards_v(end, run),
+                      merge_error_v=twice(run.get("merge_error_v"), two),
+                      step_error_v=twice(run.get("step_error_v"), two), **added)
 
 
 def judge_group(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, Optional[Thresholds]]],
@@ -475,18 +503,19 @@ def judge_group(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, 
     worst, noise = None, None
     for i, run in enumerate(runs):
         ends = {e["probe"]: e for e in run["ends"]}
-        away = "peak_below_v" if run["victim_state"] == LOW else "peak_above_v"
         for pin in receivers:
             end = ends.get(pin)
             parts = _noise_parts(group, factor, run, end)
-            entries += judge_noise(
+            found = judge_noise(
                 parts, group=group["name"], probe=pin, corner=run["corner"],
-                victim_state=run["victim_state"], aggressor_edge=run["aggressor_edge"],
+                victim_state=run["victim_state"] if end is None else held_at(end, run),
+                aggressor_edge=run["aggressor_edge"],
                 level_v=None if end is None else end.get("level_v"),
                 thresholds=thresholds.get(run["corner"], {}).get(pin), limit_v=limit_v, doubts=doubts,
-                left_out=left_out, other_side_v=None if end is None else end.get(away),
+                left_out=left_out, other_side_v=None if end is None else _away_v(end, run),
                 ended=end is not None and end.get("ended") is True, super_quick=super_quick,
                 unreliable=unreliable, pair=group["victim"].get("kind") == "pair")
+            entries += [replace(v, victim_state=run["victim_state"]) for v in found]
             if _finite(parts.simulated_v) and (worst is None or parts.simulated_v > worst["peak_v"]):
                 worst, noise = {"run": i, "probe": pin, "peak_v": parts.simulated_v}, parts
     return entries, worst, noise

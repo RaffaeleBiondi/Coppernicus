@@ -100,6 +100,31 @@ class Pin:
     line: int | None = None
 
 
+@dataclass(frozen=True)
+class DiffPin:
+    """One [Diff Pin] row (section 5): the non-inverting pin, its inverting pin, the receiver's
+    differential threshold and the launch delays of the non-inverting pin relative to the inverting one.
+    ``None`` = ``NA`` or a column the row does not have."""
+
+    pin: str
+    inv_pin: str
+    vdiff_v: float | None = None
+    tdelay_typ_s: float | None = None
+    tdelay_min_s: float | None = None
+    tdelay_max_s: float | None = None
+    line: int | None = None
+
+    def tdelay_s(self, corner: str) -> float:
+        """The launch delay at ``corner`` (section 5: ``NA`` is 0 s in the typ and min columns and the
+        typ value in the max column; four columns are ``NA`` in the last two)."""
+        typ = 0.0 if self.tdelay_typ_s is None else self.tdelay_typ_s
+        if corner == "min":
+            return 0.0 if self.tdelay_min_s is None else self.tdelay_min_s
+        if corner == "max":
+            return typ if self.tdelay_max_s is None else self.tdelay_max_s
+        return typ
+
+
 @dataclass
 class Component:
     name: str
@@ -110,6 +135,11 @@ class Component:
     # Resolving it is the consumer's job; its precedence is [Package Model] > [Pin] R/L/C > [Package].
     package_model_name: str | None = None
     line: int | None = None
+    diff_pins: list[DiffPin] = field(default_factory=list)
+
+    def diff_pin(self, pin_name: str) -> DiffPin | None:
+        """The [Diff Pin] row ``pin_name`` is in, as either pin; None when it is in none."""
+        return next((d for d in self.diff_pins if pin_name in (d.pin, d.inv_pin)), None)
 
 
 @dataclass
@@ -136,7 +166,8 @@ class IVTable:
     """[Pullup] / [Pulldown] / [POWER Clamp] / [GND Clamp] (section 6.1): voltage and typ/min/max
     current columns, NaN where the file has ``NA``. Voltages are as in the file: the [Pullup] and
     [POWER Clamp] tables are Vcc-relative (``Vtable = Vcc - Vout``), the others ground-relative
-    (unless a [... Reference] keyword says otherwise). The tables exclude nothing: the clamps are
+    (unless a [... Reference] keyword says otherwise); in an ECL model the [Pulldown] table is
+    Vcc-relative too. The tables exclude nothing: the clamps are
     separate tables, [Pullup] and [Pulldown] are the three-state-minus-enabled structures."""
 
     voltage_v: np.ndarray
@@ -192,7 +223,7 @@ class Model:
     ``unsupported`` lists, in words, why this model cannot be simulated in 0.6 (e.g. it uses
     [Add Submodel], or is a Series model); an empty list means every keyword of the model that
     matters was understood (a model that uses [Add Submodel], [Rgnd], [Rpower], [Rac], [Cac],
-    [Receiver Thresholds], [External Reference], a Series, ECL or differential type ... is listed here).
+    [Receiver Thresholds], [External Reference], a Series or differential type ... is listed here).
     Keywords that were ignored are in the file's ``diagnostics``.
     The C_comp / C_comp_* pair: both may be present (section 6.1 permits it); both are stored and
     an ``info`` diagnostic is listed. A simulator must never use C_comp together with the C_comp_*

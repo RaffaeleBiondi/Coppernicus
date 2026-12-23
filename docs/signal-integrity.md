@@ -423,6 +423,35 @@ is that / 0.8) and an optional `c_comp_f` from the pad to ground (default 0). Si
 capacitor `c_in_f` from the pad to ground, no clamps. The asymmetric pull-up and pull-down and the
 clamps are what an IBIS model is for.
 
+### ECL and LVPECL drivers
+
+An IBIS model of type Output_ECL, I/O_ECL or 3-state_ECL can drive a channel, and Input_ECL or I/O_ECL can
+receive (judged by its Vinl and Vinh, as any other). Such an output only sources current: something outside it
+must pull the line down at DC. Describe that part under `shunt_parts`, with the keys above:
+
+| Bias | `shunt_parts` |
+|---|---|
+| a resistor to ground | `R1: {resistance_ohm: 150, ...}` to a confirmed reference net (0 V) |
+| a Thevenin pair | `R1: {resistance_ohm: 130, rail_v: 3.3, ...}` to the supply and `R2: {resistance_ohm: 82, ...}` to ground |
+| a resistor to the termination voltage | `R1: {resistance_ohm: 50, rail_v: 1.3, ...}` |
+
+- **Without a bias the channel is not solved** (`si_channel_blocked`), at any corner that lacks it. The tables
+  alone would still give a waveform, from their leakage currents: it would look right and mean nothing. The
+  check asks for a DC path from the pin other than the clamps, and for at least 1 % of the low-state current
+  the model sources into 50 Ω to its supply less 2 V.
+- The driver's low and high levels are the two DC levels of its pin on your channel.
+- `rail_v` is one number for every corner. If your termination voltage follows the driver's supply, solve the
+  typ corner only (`corners: [typ]`); a warning says so. Resistors to ground have no such limit.
+- A resistor to a net is a shunt part when the net looks like a rail: a supply's name, copper zones or many
+  pads. Otherwise it is a series part and the channel goes on through it.
+- **The edge is a model of ours** (every ECL driver is marked with reduced accuracy). IBIS gives the output's
+  I-V tables in its two states and the edge in one load. Between the states the output is taken as an emitter
+  follower whose base moves, so its I-V curve slides from one table to the other. It gives the file's own
+  waveforms back. In another load it is right as far as the part is such a follower.
+- **[Diff Pin]** gives the inverting pin of each pair and the launch delay between the two pins; `si ibis
+  inspect` lists them, and the driver's `diff_pin` in the result has its own.
+- Not covered: a series capacitor between the driver and its receiver (AC coupling), as on any channel.
+
 ### Stimulus kinds
 
 | `kind` | Keys (`*` required) | Default stop |

@@ -473,7 +473,8 @@ def test_component_level_unsupported_keywords_do_not_corrupt_the_pin_list():
     f = parse_ibis_text(text, "demo.ibs")
     assert [p.pin_name for p in f.components[0].pins] == ["A1", "A2", "B1", "B2"]
     kws = {d.keyword for d in f.diagnostics if d.code == "ibis_unsupported_keyword"}
-    assert {"diff pin", "series pin mapping"} <= kws
+    assert "series pin mapping" in kws and "diff pin" not in kws
+    assert [(d.pin, d.inv_pin) for d in f.components[0].diff_pins] == [("A1", "A2")]
 
 
 def test_add_submodel_marks_the_model_unsupported_but_parses_the_rest():

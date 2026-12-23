@@ -189,8 +189,8 @@ def test_ibis_members_run_every_corner_together(tmp_path, monkeypatch):
         ch.driver = dataclasses.replace(ends.driver, pin=ch.driver.pin)
         ch.receivers = [dataclasses.replace(ends.receivers[0], pin=ch.receivers[0].pin)]
     solved, run = [], XT._solve_run
-    monkeypatch.setattr(XT, "_solve_run", lambda ctx, g, spec, *a: solved.append(spec.corner) or run(
-        ctx, g, spec, *a))
+    monkeypatch.setattr(XT, "_solve_run", lambda ctx, plan, g, spec, *a: solved.append(
+        spec.corner) or run(ctx, plan, g, spec, *a))
     p.save(path)
     g = solve(path)
     assert list(dict.fromkeys(r["corner"] for r in g["runs"])) == ["typ", "min", "max"]

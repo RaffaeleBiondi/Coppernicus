@@ -470,6 +470,11 @@ def _pin_doc(p) -> Dict[str, Any]:
             "warnings": list(p.warnings), "issues": [{"code": c, "message": m} for c, m in p.issues]}
 
 
+def _diff_pin_doc(d) -> Dict[str, Any]:
+    return {"pin": d.pin, "inv_pin": d.inv_pin,
+            **{f"tdelay_{c}_s": d.tdelay_s(c) for c in ("typ", "min", "max")}}
+
+
 def _package_model_doc(p) -> Dict[str, Any]:
     return {"name": p.name, "file": p.file, "line": p.line, "pin_count": p.pin_count,
             "matrices": dict(p.matrices), "coupling": list(p.coupling), "status": p.status,
@@ -543,7 +548,8 @@ def ibis_inspect(source: str, *, sha256: Optional[str] = None, library_only: boo
             "keywords_used": [_keyword_doc(k) for k in report.used],
             "keywords_ignored": [_keyword_doc(k) for k in report.ignored],
             "components": [{"name": c.name, "package_model": c.package_model,
-                            "package_model_file": c.package_model_file, "pins": [_pin_doc(p) for p in c.pins]}
+                            "package_model_file": c.package_model_file, "pins": [_pin_doc(p) for p in c.pins],
+                            **({"diff_pins": [_diff_pin_doc(d) for d in c.diff_pins]} if c.diff_pins else {})}
                            for c in report.components],
             "model_selectors": [{"name": n, "default_model": d, "models": list(ms)}
                                 for n, d, ms in report.model_selectors],

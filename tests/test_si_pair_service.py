@@ -137,7 +137,8 @@ class FakeEngine:
         m.prepared = SimpleNamespace(
             extracted=(None, None, SimpleNamespace(paths=[])), plan=m.plan, extraction=m.extraction,
             stimulus=stim, t_r_s=1e-10, window_stop_s=2e-9,
-            corners=list(self.corners), order=[], views={}, v_low_v=low, v_high_v=high, warnings=[],
+            corners=list(self.corners), order=[], views={}, ibis=None, ecl=None,
+            v_low_v=low, v_high_v=high, warnings=[],
             arrival_s={m.plan.receivers[0]: self.length[name] * 1e-3 * DELAY_S_PER_M},
             waveform_error_pct_of_swing=1.0, estimate=m.estimate)
 
