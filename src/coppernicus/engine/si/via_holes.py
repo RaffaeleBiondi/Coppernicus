@@ -21,6 +21,8 @@ from kipi.core.geometry.copper import poly_to_shapely
 from kipi.core.model.board import BoardSnapshot
 from shapely.geometry import LineString, Point, Polygon
 
+from coppernicus.engine.si.topology import board_tracks
+
 #: A clearance hole's furthest edge is at most this many times as far from the barrel's centre as its nearest
 #: one (a square one: 1.42).
 ROUND = 1.5
@@ -88,7 +90,7 @@ class ViaHoles:
                 if layer_id in v.layers and v.pad_diameter(layer_id) > 0:
                     items.append((v.net, v.id or f"via#{i}",
                                   Point(v.position).buffer(0.5 * v.pad_diameter(layer_id)), False))
-            for t in snap.tracks:
+            for t in board_tracks(snap):
                 if t.layer == layer_id:
                     way = [p for p in (t.start, t.mid, t.end) if p is not None]
                     items.append((t.net, t.id, LineString(way).buffer(0.5 * t.width_mm), False))

@@ -122,6 +122,7 @@ from coppernicus.engine.si.topology import (
     ZERO_LENGTH,
     Edge,
     NetGraph,
+    board_tracks,
     net_graph,
 )
 
@@ -992,7 +993,7 @@ class _Proposer:
                     geom = poly_to_shapely(q)
                     if geom is not None and not geom.is_empty and meets(geom.bounds):
                         yield lid, z.net, geom, True
-        for t in self.snap.tracks:
+        for t in board_tracks(self.snap):
             if t.net in reference:
                 points = [t.start, *arc_points(t.start, t.mid, t.end)] if t.is_arc else [t.start, t.end]
                 xs, ys = [q[0] for q in points], [q[1] for q in points]

@@ -869,3 +869,31 @@ def test_the_length_elsewhere_sees_a_track_without_length(mid):
         else:
             b.arc("B", F, WIDTH, (60.0, 2.0), mid, (60.0, 2.0))
     assert _elsewhere(_board(extra=dot))["A"] == pytest.approx(2 * math.sqrt(3.0 ** 2 - 1), abs=1e-6)
+
+
+def test_a_neighbour_drawn_as_a_circle_is_seen_as_its_two_half_arcs(cache):
+    """A 4 mm circle whose near side runs 0.35 mm from the line, its ends on the far side: one arc, or two."""
+    a, m, c, d = (15.0, 4.35), (15.0, 0.35), (17.0, 2.35), (13.0, 2.35)
+
+    def one(b):
+        b.arc("RING", F, WIDTH, a, m, a)
+
+    def two(b):
+        b.arc("RING", F, WIDTH, a, d, m)
+        b.arc("RING", F, WIDTH, m, c, a)
+    boards = [_board(extra=x) for x in (one, two)]
+    got, want = (_rank(b, cache) for b in boards)
+    ring, same = (_by_net(r)["RING"] for r in (got, want))
+    assert ring.peak_v > 0 and ring.coupled_length_mm > 3
+    for name in ("next_v", "fext_v", "peak_v", "error_v", "coupled_length_mm"):
+        assert getattr(ring, name) == pytest.approx(getattr(same, name), rel=1e-6), name
+    assert got.unseen_bound_v == pytest.approx(want.unseen_bound_v, rel=1e-6)
+    assert "RING" in coupled.nets_within_reach(boards[0], _cutter(boards[0]), 14.0, 16.0)
+
+
+def test_the_length_elsewhere_follows_a_circle():
+    """RING beside a wide run of B, both out of the victim's window: all of its 4 mm circle counts."""
+    def ring(b):
+        b.arc("RING", F, WIDTH, (60.0, 0.0), (64.0, 0.0), (60.0, 0.0))
+        b.track("B", F, WIDTH, (40.0, 0.0), (90.0, 0.0))
+    assert _elsewhere(_board(extra=ring))["RING"] == pytest.approx(4 * math.pi, abs=1e-6)

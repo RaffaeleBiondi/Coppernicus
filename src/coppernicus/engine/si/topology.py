@@ -128,7 +128,7 @@ from __future__ import annotations
 
 import heapq
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -552,6 +552,26 @@ class _Geom:
             return _Geom(self.at(t0), self.at(t1), self.length * (t1 - t0), self.center, self.r,
                          self.a0 + self.sweep * t0, self.sweep * (t1 - t0))
         return _Geom(self.at(t0), self.at(t1), self.length * (t1 - t0))
+
+
+#: An arc's ends no further apart than this (mm; files keep 1 nm) and its middle ten times as far: a circle.
+_CLOSED_MM = 2e-6
+
+
+def board_tracks(snap: BoardSnapshot) -> List[Track]:
+    """The board's tracks as signal integrity takes them: a full circle (an arc that ends where it starts,
+    which three points do not describe: taken as it is, its copper would be lost) as two half arcs. The first
+    takes its place, the second follows after all tracks: the others keep their index."""
+    tracks, second = snap.tracks, []
+    for i, t in enumerate(snap.tracks):
+        if t.mid is None or not math.dist(t.start, t.end) <= _CLOSED_MM < 0.1 * math.dist(t.start, t.mid):
+            continue
+        (x0, y0), (x1, y1) = t.start, t.mid
+        x, y, dx, dy = (x0 + x1) / 2, (y0 + y1) / 2, (y0 - y1) / 2, (x1 - x0) / 2
+        tracks = list(snap.tracks) if tracks is snap.tracks else tracks
+        tracks[i] = replace(t, end=t.mid, mid=(x + dx, y + dy))
+        second.append(replace(t, start=t.mid, mid=(x - dx, y - dy)))
+    return tracks + second if second else tracks
 
 
 def _track_geom(t: Track) -> Tuple[_Geom, bool]:
@@ -1107,7 +1127,7 @@ class _Builder:
         snap, net = self.snap, self.net
         pads = [(i, p) for i, p in enumerate(snap.pads) if p.net == net]
         vias = [(i, v) for i, v in enumerate(snap.vias) if v.net == net]
-        tracks = [(i, t) for i, t in enumerate(snap.tracks) if t.net == net]
+        tracks = [(i, t) for i, t in enumerate(board_tracks(snap)) if t.net == net]
         zones = [z for z in snap.zones if z.net == net]
 
         self.pad_nodes_on: Dict[int, List[int]] = {}

@@ -173,7 +173,7 @@ from coppernicus.engine.si.sections import (
 )
 from coppernicus.engine.si.solve_memory import cut_bytes
 from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR
-from coppernicus.engine.si.topology import BARREL_KINDS, TRACK_KINDS, Path, Step
+from coppernicus.engine.si.topology import BARREL_KINDS, TRACK_KINDS, Path, Step, board_tracks
 from coppernicus.engine.si.xsection import CrossSection, resolved, solve
 from coppernicus.engine.si.xsection_accuracy import NO_REFERENCE_BOX_SHARE
 
@@ -1129,7 +1129,8 @@ def _elsewhere_mm(cutters: Sequence[PathCutter], places: Sequence[Sequence[_Plac
     half = 0.5 * max(w for _, w in pieces)
     refs = {n for c in cutters for names in c.reference_nets.values() for n in names}
     # A track drawn twice counts once.
-    tracks = {(t.net, *sorted((tuple(t.start), tuple(t.end))), t.mid): t for t in cutters[0]._snap.tracks
+    tracks = {(t.net, *sorted((tuple(t.start), tuple(t.end))), t.mid): t
+              for t in board_tracks(cutters[0]._snap)
               if t.net and t.net not in refs and t.net not in own}
     number = {n: k for k, n in enumerate(dict.fromkeys((*nets, *(t.net for t in tracks.values()))))}
     every, of = _bars([(t.start, t.mid, t.end) for t in tracks.values()])
