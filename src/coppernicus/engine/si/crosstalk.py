@@ -106,7 +106,8 @@ class Drive(NamedTuple):
 
 class AggressorSection(NamedTuple):
     """One stretch of a net beside the victim: position on the victim's path (mm), the victim's layer, the
-    edge-to-edge gap, Kb, Kf and the noise this stretch alone would give (V, signed far-end)."""
+    edge-to-edge gap, Kb, Kf and the noise this stretch alone would give (V, signed far-end). ``path``: the
+    victim's leg it is on (its index in the cutters given)."""
     start_mm: float
     end_mm: float
     layer: str
@@ -115,6 +116,7 @@ class AggressorSection(NamedTuple):
     kf_s_per_m: float
     next_v: float
     fext_v: float
+    path: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -467,21 +469,22 @@ def _span(leg: int, layer: str, net: str, solved: Sequence[Tuple[_Piece, _CutCou
 
 
 def _sections(spans: Sequence[_Span], offsets: Sequence[float], drive: Drive) -> Tuple[AggressorSection, ...]:
-    """The spans as reported, along the victim: the ones that touch, on one layer and at about one gap
-    (:data:`SAME_GAP_RATIO`), joined."""
-    joined: List[Tuple[str, List[float], List[Stretch]]] = []           # layer, gaps, stretches
+    """The spans as reported, along the victim: the ones that touch, on one leg, on one layer and at about one
+    gap (:data:`SAME_GAP_RATIO`), joined."""
+    joined: List[Tuple[Tuple[str, int], List[float], List[Stretch]]] = []    # (layer, leg), gaps, stretches
     for sp in sorted(spans, key=lambda sp: offsets[sp.leg] + sp.stretches[0].start_mm):
         mine = _shifted(sp.stretches, offsets[sp.leg])
         if joined:
-            layer, gaps, before = joined[-1]
-            if (layer == sp.layer and abs(before[-1].end_mm - mine[0].start_mm) <= 1e-6
+            at, gaps, before = joined[-1]
+            if (at == (sp.layer, sp.leg) and abs(before[-1].end_mm - mine[0].start_mm) <= 1e-6
                     and max(*gaps, sp.gap_mm) <= SAME_GAP_RATIO * min(*gaps, sp.gap_mm)):
                 gaps.append(sp.gap_mm)
                 before += mine
                 continue
-        joined.append((sp.layer, [sp.gap_mm], mine))
+        joined.append(((sp.layer, sp.leg), [sp.gap_mm], mine))
     return tuple(AggressorSection(m[0].start_mm, m[-1].end_mm, layer, min(gaps), _mean(m, 2), _mean(m, 3),
-                                  next_peak_v(m, drive), fext_peak_v(m, drive)) for layer, gaps, m in joined)
+                                  next_peak_v(m, drive), fext_peak_v(m, drive), leg)
+                 for (layer, leg), gaps, m in joined)
 
 
 def _check_drive(what: str, d: Drive) -> None:

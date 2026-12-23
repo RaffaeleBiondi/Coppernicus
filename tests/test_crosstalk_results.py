@@ -29,11 +29,17 @@ TH = user_thresholds(vinl_v=0.8, vinh_v=2.0)
 AT = {"group": "G", "probe": "U2.1", "corner": "typ", "aggressor_edge": "rising"}
 
 
-def _judge(simulated, coupling=0.02, step=0.01, left_out=0.05, unseen=0.02, *, state="low", level=None, **kw):
+def _parts(simulated, coupling=0.02, step=0.01, left_out=0.05, unseen=0.02, merge=0.0, hidden=0.0):
+    return X.NoiseParts(simulated_v=simulated, coupling_error_v=coupling, merge_error_v=merge,
+                        step_error_v=step, hidden_v=hidden, left_out_v=left_out, unseen_v=unseen)
+
+
+def _judge(simulated, coupling=0.02, step=0.01, left_out=0.05, unseen=0.02, *, merge=0.0, hidden=0.0,
+           state="low", level=None, **kw):
     kw.setdefault("thresholds", TH)
     level = (0.0 if state == "low" else 3.3) if level is None else level
-    return X.judge_noise(X.NoiseParts(simulated, coupling, step, left_out, unseen), victim_state=state,
-                         level_v=level, **AT, **kw)
+    return X.judge_noise(_parts(simulated, coupling, step, left_out, unseen, merge, hidden),
+                         victim_state=state, level_v=level, **AT, **kw)
 
 
 def _one(*args, **kw):
@@ -117,8 +123,8 @@ def test_super_quick_is_never_judged_and_does_not_hint_the_outcome(simulated):
 # ---------------------------------------------------------------------- the passes that must not be given
 
 @pytest.mark.parametrize("change", [
-    {"coupling": None}, {"step": None}, {"left_out": None}, {"unseen": None}, {"left_out": float("nan")},
-    {"unseen": float("inf")}, {"level": float("nan")}, {"ended": False}, {"doubts": ["AGG3: doubt"]}])
+    {"coupling": None}, {"step": None}, {"merge": None}, {"hidden": None}, {"left_out": None},
+    {"unseen": None}, {"left_out": float("nan")}, {"unseen": float("inf")}, {"level": float("nan")}, {"ended": False}, {"doubts": ["AGG3: doubt"]}])
 def test_anything_unknown_or_doubtful_holds_a_pass_back(change):
     assert _one(0.1).verdict == PASS
     v = _one(0.1, **change)
@@ -143,7 +149,7 @@ def test_a_large_peak_beyond_the_rail_holds_the_limits_pass_back_and_never_fails
 
 def test_a_negative_part_and_a_bad_state_are_refused():
     with pytest.raises(ValueError, match="left_out_v"):
-        X.NoiseParts(0.1, 0.0, 0.0, -0.1, 0.0)
+        _parts(0.1, left_out=-0.1)
     with pytest.raises(ValueError, match="low or high"):
         _judge(0.1, state="rising", level=0.0)
 
@@ -162,7 +168,8 @@ def _run(peak, *, state="low", edge="rising", corner="typ", ended=True):
              "t_above_s": 1e-9, "t_below_s": 1e-9, "end_offset_v": 0.0, "ended": ended}
             for pin, end in (("U1.1", "near"), ("U2.1", "far"))]
     return {"corner": corner, "victim_state": state, "aggressor_edge": edge, "step_s": 1e-12,
-            "label": f"{corner}, victim {state}, aggressors {edge}", "step_error_v": 0.001, "ends": ends}
+            "label": f"{corner}, victim {state}, aggressors {edge}", "step_error_v": 0.001,
+            "merge_error_v": 0.0, "ends": ends}
 
 
 def _group(aggressors, runs, *, thresholds=TH, unseen=0.001, **kw):
@@ -173,6 +180,44 @@ def _group(aggressors, runs, *, thresholds=TH, unseen=0.001, **kw):
                                          "receivers": ["U2.1"]}, aggressors=aggressors, max_aggressors=4,
                        unseen_bound_v=unseen, runs=runs,
                        thresholds={c: {"U2.1": thresholds} for c in corners}, **kw)
+
+
+@pytest.mark.parametrize("part", ["merge", "hidden"])
+def test_the_joining_error_and_a_hidden_aggressor_count_both_ways(part):
+    assert _one(0.60, **{part: 0.15}).verdict == NOT_JUDGED        # 0.70 without it
+    assert _one(0.84).verdict == FAIL and _one(0.84, **{part: 0.05}).verdict == NOT_JUDGED
+    assert _one(0.95, **{part: 0.05}).verdict == FAIL
+
+
+def test_an_aggressor_behind_a_line_not_simulated_counts_whole():
+    """0.02 V simulated, as the line in between is held at 0 V; the estimate says 2 x (0.2 + 0) V and more."""
+    quiet = _aggressor("MID", 0.0, state="quiet")
+    seen = _aggressor("A", 0.2, error=0.01)
+    assert _group([seen, quiet], [_run(0.02)])["verdict"] == PASS
+    g = _group([{**seen, "hidden_by": ["MID"]}, quiet], [_run(0.5)])
+    assert g["verdict"] == NOT_JUDGED and "straddles" in g["not_judged"][0]["reason"]
+    assert g["noise"]["hidden_v"] == pytest.approx(g["ends_factor"] * (0.4 + 0.04))
+    assert g["hidden_aggressors"] == [{"net": "A", "channel": "AGG1", "hidden_by": ["MID"],
+                                       "noise_v": pytest.approx(0.44)}]
+    loose = _group([{**seen, "hidden_by": ["MID"], "error_reliable": False}, quiet], [_run(0.02)])
+    assert loose["verdict"] == NOT_JUDGED and "A: its coupling error is not reliable" in \
+        loose["not_judged"][0]["reason"]
+    assert any("A is behind MID" in x for x in X.crosstalk_text(_document([g])))
+
+
+def test_the_errors_of_the_coupled_sections_replace_the_rankings():
+    a = {**_aggressor("A", 0.3, error=0.2), "coupling_next_error_v": 0.01, "coupling_fext_error_v": 0.02,
+         "coupling_error_reliable": True}
+    g = _group([a], [_run(0.3)])
+    assert g["verdict"] == PASS and g["noise"]["coupling_error_v"] == pytest.approx(0.06)
+    for change in ({"coupling_next_error_v": None}, {"coupling_error_reliable": False}):
+        assert _group([{**a, **change}], [_run(0.3)])["verdict"] == NOT_JUDGED
+
+
+def test_a_doubt_of_the_group_holds_its_pass_back():
+    g = _group([_aggressor("A", 0.1)], [_run(0.1)], doubts=["coupling that may be missing: A crosses V"])
+    assert g["verdict"] == NOT_JUDGED and "A crosses V" in g["not_judged"][0]["reason"]
+    assert _group([_aggressor("A", 0.1)], [_run(1.5)], doubts=["x"])["verdict"] == FAIL
 
 
 def test_a_clean_group_passes():
