@@ -142,6 +142,7 @@ from coppernicus.engine.si.extract import (
     relevance_cut_keys,
     variation_limit_pct,
 )
+from coppernicus.engine.si.group_lines import stretches_outside, with_covered
 from coppernicus.engine.si.memory_budget import MemoryBudget, memory_budget
 from coppernicus.engine.si.sections import PathCutter
 from coppernicus.engine.si.solve_memory import ONE_PROCESS_FACTOR, cut_bytes
@@ -447,6 +448,11 @@ class _Leg:
     path: NetPath
     start: str
     end: str
+
+
+def leg_of(index: int, graph: NetGraph, path: NetPath) -> _Leg:
+    return _Leg(index, graph.net, graph, path, _node_text(graph, path.nodes[0]),
+                _node_text(graph, path.nodes[-1]))
 
 
 @dataclass
@@ -1150,7 +1156,8 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
                         cache, max_workers: int, *, cancelled: Cancel = None,
                         cutters: Optional[Dict[int, PathCutter]] = None, material_ranges: bool = False,
                         no_edge: bool = False, loss_seen: Optional[set] = None,
-                        budget: Optional[MemoryBudget] = None) -> Dict[str, Any]:
+                        budget: Optional[MemoryBudget] = None,
+                        covered: Optional[Mapping[int, Sequence[Any]]] = None) -> Dict[str, Any]:
     """The channel's extraction estimate (module docstring "estimate"; for service modules). Each leg's
     sections at the window are walked by a PathCutter (``channel_sections`` there, the same result);
     ``cutters`` (optional): a leg's PathCutter already there is used as it is (no second walk: a PathCutter
@@ -1174,7 +1181,8 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     quick level's cuts are counted and the text says so.
     ``loss_seen`` (a solve's or a sweep's; None: no loss estimate follows): at an accuracy target, the skin
     factors of its loss estimate are counted too; the layer situations already in the set are not (a sweep's
-    runs share them), the channel's are added to it."""
+    runs share them), the channel's are added to it. ``covered`` (leg index -> the stretches a group's coupled
+    sections hold, ``engine.si.group_lines.Covered``): only the rest of each leg is counted."""
     from coppernicus.engine.si.skin_situations import MAX_CUTS, expected_solves
     from coppernicus.engine.si.solve_memory import predicted_nodes, skin_bytes
     from coppernicus.engine.si.variants import range_level, range_solves
@@ -1184,6 +1192,7 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     keys, rel_keys, cuts = {}, set(), {}                # keys: cache key -> its cut
     four, reps = {}, {}                                 # a target's calibration: cache key -> its cut
     growth, grown_cuts = [], {}
+    outside: List[Tuple[int, float]] = []               # per leg: the stretches no coupled section holds, mm
     for leg in plan.legs:
         if leg.path.track_length_mm <= EPS_MM:
             continue
@@ -1193,6 +1202,12 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
             if cutters is not None:
                 cutters[leg.index] = cutter
         cs = cutter.sections(window_mm)
+        among = None
+        if covered is not None:
+            spans = stretches_outside(leg.path.track_length_mm, covered.get(leg.index, ()))
+            whole, among = cs.sections, engine_extract.sections_within(cutter, window_mm, spans)
+            cs = dataclasses.replace(cs, sections=among)
+            outside.append((len(spans), math.fsum(b - a for a, b in spans)))
         kind = "extraction" if settings.target_pct is None else "8h"     # a target: its 8h profile
         keys.update({cache_key(c, settings, kind=kind): c for c in cs.cuts.values()})
         cuts.update({c.key: c for c in cs.cuts.values()})
@@ -1206,7 +1221,8 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
                 level = engine_extract.SITUATION_LEVEL
                 four.update({cache_key(c, settings, kind=level): c for c in g.middle_cuts})
         if engine_extract._SECTMERGE:
-            rel_keys |= relevance_cut_keys(cutter, cs.sections, settings)
+            rel_keys |= relevance_cut_keys(cutter, cs.sections if among is None else whole, settings,
+                                           among=among)
     missing = [c for k, c in keys.items() if cache.get(k) is None]
     cached, todo = len(keys) - len(missing), len(missing)
     rel_todo = sum(1 for k in rel_keys if cache.get(k) is None)
@@ -1245,6 +1261,9 @@ def extraction_estimate(board, plan: ChannelPlan, stackup: SiStackup, settings: 
     skin_largest = max((skin_bytes(c, settings.mesh) for c in skin_cuts), default=0.0)
     text = (f"{len(plan.legs)} leg(s), {len(keys)} distinct cut(s) at the default window, {cached} cached: "
             f"{todo} to solve")
+    if covered is not None:
+        text = (f"{sum(n for n, _ in outside)} stretch(es), {math.fsum(x for _, x in outside):.4g} mm, "
+                "outside the coupled sections (theirs come from the coupled matrices): " + text)
     if fallback:
         text = ("accuracy target without an edge time, so the quick level: " + text)
     if settings.target_pct is not None:
@@ -1527,7 +1546,8 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
              t_r_s: Optional[float] = None, waveform_error_pct_of_swing: float = 1.0,
              cutters: Optional[Dict[int, PathCutter]] = None,
              raw: Optional[List[Any]] = None, held: Optional[SiHeld] = None,
-             by_path: Optional[Dict[tuple, Any]] = None, t_r_note: str = "") -> SiChannelResult:
+             by_path: Optional[Dict[tuple, Any]] = None, t_r_note: str = "",
+             covered: Optional[Mapping[int, Sequence[Any]]] = None) -> SiChannelResult:
     """The channel's extraction, leg by leg. ``cutters``: the estimate's PathCutter per leg index
     (:func:`extraction_estimate`), each taken out as its leg is extracted (its memory freed with the leg's);
     a leg without one walks its own. ``cancelled()`` is asked between legs and, by the engine,
@@ -1535,7 +1555,9 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
     receives each leg's engine extraction, in order. ``held`` (0.6.x Task 2.1): receives each leg's solved
     cuts and walk (:class:`SiHeld`). ``by_path`` (0.6.x Task 3.2): receives each leg's engine extraction by
     ``engine.si.build.extraction_key``, for the build to take instead of extracting the leg again. With an
-    accuracy target, ``t_r_note`` says where ``t_r_s`` came from (the channel's ``target``)."""
+    accuracy target, ``t_r_note`` says where ``t_r_s`` came from (the channel's ``target``). ``covered``:
+    :func:`extraction_estimate`'s; the rest of each leg is extracted, and its segments and the covered ones
+    (their constants from the coupled matrices) are the whole leg's."""
     legs: List[SiLeg] = []
     exts: List[Any] = []
     assumptions: List[str] = [CH.across_note(p) for p in plan.across_parts]
@@ -1562,7 +1584,11 @@ def _extract(board, plan: ChannelPlan, stackup: SiStackup, settings: ExtractorSe
                               settings=settings, cache=cache, workers=workers, t_r_s=t_r_s,
                               waveform_error_pct_of_swing=waveform_error_pct_of_swing, cancelled=cancelled,
                               cutter=None if cutters is None else cutters.pop(leg.index, None),
-                              progress=batches)
+                              progress=batches,
+                              stretches=None if covered is None else stretches_outside(
+                                  leg.path.track_length_mm, covered.get(leg.index, ())))
+        if covered is not None:
+            ext = with_covered(ext, covered.get(leg.index, ()))
         exts.append(ext)
         if ext.target and ext.target.get("fallback"):
             ran = ext.settings
@@ -2356,6 +2382,12 @@ TARGET_LOSS_NOTE = ("accuracy target: each cell's loss is estimated with its own
                     "among them; the copper's variation along the cell between its cuts is not in it")
 
 
+#: How the loss of a group's line is estimated (an assumption of its extraction).
+GROUP_LOSS_NOTE = ("a line of a group: its loss is estimated on one cut per layer and width, that of its "
+                   "longest section there; what the copper beside the line changes along it is not in the "
+                   "estimate")
+
+
 def _own_constants(e: engine_extract.CutExtraction) -> engine_extract.CutExtraction:
     """A cell's extraction with the line's L, C and C_tand at the cell's own Z0 and delay: its matrices are
     its median representative's or, calibrated by its situation, another place's. C_tand / C stays. Its error
@@ -2372,7 +2404,8 @@ def _own_constants(e: engine_extract.CutExtraction) -> engine_extract.CutExtract
 
 def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: ExtractorSettings,
           pct: float, cache=None, workers: int = 1, progress: Progress = None, cancelled: Cancel = None,
-          name: str = "", max_workers: Optional[int] = None) -> Tuple[Dict[str, Any], List[str], List[str]]:
+          name: str = "", max_workers: Optional[int] = None, one_cut: bool = False
+          ) -> Tuple[Dict[str, Any], List[str], List[str]]:
     """Task 2.8's estimate of the loss the transient leaves out, over the channel's line segments: (its
     document, assumptions, warnings). A segment whose estimate cannot be made is listed with the reason
     (not_estimated) and the channel warns (conservative: never quiet). Each segment's estimate is made on its
@@ -2387,7 +2420,9 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
     (``extract.quick_skin_factors``, ``skin_factors``: cached and pooled in the same way). Their processes
     are chosen from their own cuts (:func:`workers_for_memory`), at most ``max_workers``, the count before
     the extraction's cuts lowered it to ``workers`` (None: ``workers``). ``progress`` hears their count under
-    the channel's ``name``, ``cancelled`` stops them."""
+    the channel's ``name``, ``cancelled`` stops them. ``one_cut`` (a line of a group, whose segments are
+    many): one cut per layer and width, its longest section's at full accuracy, stands for every segment there
+    (:data:`GROUP_LOSS_NOTE`)."""
     from coppernicus.engine.si import loss as LS
     from coppernicus.engine.si.extract import (
         cut_cross_section,
@@ -2407,16 +2442,26 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
         delta_mm = 1e3 * LS.skin_depth_m(stackup.copper_resistivity_at(temp_c), LS.knee_frequency_hz(t_r_s))
     except ValueError:                                 # no estimate at all: each segment says why below
         delta_mm = None
+    longest: Dict[Tuple[int, float], tuple] = {}       # one_cut: (layer, width) -> length, cut, section
+    for P in inputs.paths if one_cut else ():
+        for s, x in zip(P.extraction.sections.sections, P.cross_sections):
+            key = (s.layer_id, s.width_mm)
+            if x is not None and not s.no_reference and s.length_mm > longest.get(key, (0.0,))[0]:
+                longest[key] = (s.length_mm, s.cut, x)
     for P in inputs.paths:
         for seg in P.extraction.segments:
             length = float(seg.end_mm - seg.start_mm)
             xs = P.cross_sections[seg.section] if seg.section < len(P.cross_sections) else None
+            common = longest.get((seg.layer_id, seg.width_mm)) if one_cut else None
+            xs = common[2] if common is not None else None if one_cut else xs
             where = f"net {P.net}, {seg.start_mm:.4g}..{seg.end_mm:.4g} mm"
             if xs is None or seg.extraction is None or seg.extraction.z_line_ohm is None:
                 skipped.append(f"{where}: no cross-section or no extracted line constants (no reference)")
                 continue
             own = None
-            if getattr(seg, "cell", None) is not None and seg.cut is not None:
+            if common is not None:
+                own = common[1]
+            elif getattr(seg, "cell", None) is not None and seg.cut is not None:
                 xs = cut_cross_section(seg.cut, full).section   # a cell: its own cut and extraction
                 cells += 1
                 if delta_mm is not None and LS.skin_limit(xs, delta_mm) is None:
@@ -2494,6 +2539,8 @@ def _loss(inputs, stackup: SiStackup, t_r_s: float, temp_c: float, settings: Ext
     notes = list(ch.assumptions) + (
         [f"{TARGET_LOSS_NOTE} ({cells} cell(s) here: {len(solved)} of {len(plan.entries)} cut(s) solved in "
          f"full, {len(plan.situations)} situation(s))"] if cells else [])
+    if one_cut:
+        notes.append(GROUP_LOSS_NOTE)
     return doc, notes, warnings + list(ch.warnings)
 
 
@@ -2546,6 +2593,9 @@ class RunHooks:
     raw: Optional[List[Any]] = None
     cutters: Optional[Dict[int, PathCutter]] = None
     held: Optional[SiHeld] = None          # 0.6.x Task 2.1: receives the extraction's solved cuts and walks
+    #: 0.7.0, a line of a group: leg index -> its stretches in the coupled sections
+    #: (``engine.si.group_lines.Covered``); the plan's legs are the built paths, only the rest is extracted
+    covered: Optional[Mapping[int, Sequence[Any]]] = None
 
 
 def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStackup,
@@ -2590,14 +2640,15 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
     else:
         cutters = {} if hooks.cutters is None else hooks.cutters      # the walks, reused by the extraction
         est = extraction_estimate(board, plan, stackup, settings, window_mm, cache, workers,
-                                  cancelled=cancelled, cutters=cutters, loss_seen=set())
+                                  cancelled=cancelled, cutters=cutters, loss_seen=set(),
+                                  covered=hooks.covered)
         if said is not None:                   # before the extraction runs (review S M2)
             said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
                              "text": f"{plan.name}: extraction {est['text']}"})
         by_path: Dict[tuple, Any] = {}       # the legs' extractions: the build takes them (no second pass)
         extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
                               cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters, raw=raw,
-                              held=hooks.held, by_path=by_path, t_r_note=t_r_note)
+                              held=hooks.held, by_path=by_path, t_r_note=t_r_note, covered=hooks.covered)
         check_cancel(cancelled, what)
         if progress is not None:
             progress(f"{plan.name}: building the circuit")
@@ -2614,7 +2665,8 @@ def prepare_channel(board, project: Project, plan: ChannelPlan, stackup: SiStack
         loss, loss_notes, loss_warn = reused[3:6]
     else:
         loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct, cache,
-                                            est["workers"], progress, cancelled, plan.name, workers)
+                                            est["workers"], progress, cancelled, plan.name, workers,
+                                            one_cut=hooks.covered is not None)
     extracted = reused or (est, extraction, inputs, loss, loss_notes, loss_warn)
     if edit_inputs is not None:
         inputs = edit_inputs(inputs)
@@ -3625,13 +3677,14 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
     else:
         cutters = {} if hooks.cutters is None else hooks.cutters
         est = extraction_estimate(board, plan, stackup, settings, window_mm, cache, workers,
-                                  cancelled=cancelled, cutters=cutters, loss_seen=set())
+                                  cancelled=cancelled, cutters=cutters, loss_seen=set(),
+                                  covered=hooks.covered)
         if said is not None:
             said(plan.name, {"channel": plan.name, "stage": "extraction", "extraction": dict(est),
                              "text": f"{plan.name}: extraction {est['text']}"})
         extraction = _extract(board, plan, stackup, settings, window_mm, cache, est["workers"], est, progress,
                               cancelled, t_r_s=t_r, waveform_error_pct_of_swing=pct, cutters=cutters, raw=raw,
-                              held=hooks.held, by_path=by_path, t_r_note=t_r_note)
+                              held=hooks.held, by_path=by_path, t_r_note=t_r_note, covered=hooks.covered)
     check_cancel(cancelled, what)
     if progress is not None:
         progress(f"{plan.name}: building the circuit (corners {', '.join(corners)})")
@@ -3649,7 +3702,8 @@ def _prepare_ibis(board, project: Project, plan: ChannelPlan, stackup: SiStackup
         loss, loss_notes, loss_warn = reused[3:6]
     else:
         loss, loss_notes, loss_warn = _loss(inputs, stackup, t_r, temp_c, settings, pct, cache,
-                                            est["workers"], progress, cancelled, plan.name, workers)
+                                            est["workers"], progress, cancelled, plan.name, workers,
+                                            one_cut=hooks.covered is not None)
     extracted = reused or (est, extraction, inputs, loss, loss_notes, loss_warn)
     if edit_inputs is not None:
         inputs = edit_inputs(inputs)

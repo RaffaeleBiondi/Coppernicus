@@ -842,6 +842,7 @@ def _couple(ctx: G.Context, w: _Work, said) -> None:
     if not all(w.lines.values()):
         raise S.ChannelBlocked(E.SI_CHANNEL_BLOCKED, "a line of the pair has no track")
     w.coupled = G.couple(ctx, name, {m.plan.name: (m.plan, w.lines[m.plan.name]) for m in w.members})
+    ctx.forget()
     sections = w.coupled.geometry.sections
     cuts = len({c.key for s in sections for c in (s.cut_start, s.cut, s.cut_end) if c is not None})
     text = f"{len(sections)} coupled section(s), {cuts} two-conductor cut(s)"
