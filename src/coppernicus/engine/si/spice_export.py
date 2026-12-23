@@ -14,6 +14,8 @@ conventions are the IR's):
 * :class:`Resistor`, :class:`Capacitor`, :class:`Inductor`: ``R``, ``C``, ``L`` (initial conditions as
   ``IC=``; with any of them the ``.tran`` line takes ``uic``, which makes ngspice start every OTHER
   state from zero instead of the DC point the native engine solves: a warning in the result);
+* :class:`CoupledInductors`: one ``L`` per branch and one ``K`` per pair with a mutual term,
+  k = L_ij / sqrt(L_ii L_jj);
 * :class:`VoltageSource`, :class:`CurrentSource`: ``V``, ``I`` with ``DC`` or ``PWL`` (a
   :class:`Step` or :class:`Pulse` is written as the PWL through its corners up to the stop time);
 * :class:`TLine`: the lossless line ``T`` (``Z0``, ``TD``), referenced to ground;
@@ -79,6 +81,7 @@ from coppernicus.engine.si.circuit import (
     MTL,
     Capacitor,
     Circuit,
+    CoupledInductors,
     CurrentSource,
     Dc,
     Inductor,
@@ -106,7 +109,7 @@ ALLOWED_OPTIONS = ("reltol", "abstol", "vntol", "chgtol", "trtol")
 _PER_LINE = 8
 _NAME_KEEP = 24
 
-_ELEMENT_LINE = re.compile(r"^[RCLVIEFBT][A-Za-z0-9_]* [A-Za-z0-9_ ().,=+\-*]*$")
+_ELEMENT_LINE = re.compile(r"^[RCLKVIEFBT][A-Za-z0-9_]* [A-Za-z0-9_ ().,=+\-*]*$")
 _CONTINUATION = re.compile(r"^\+ [0-9eE+\-. ,()]*$")
 _COMMAND = re.compile(r"^\.(tran|options|end)( [A-Za-z0-9_ .=+\-]*)?$")
 _COMMENT = re.compile(r"^\*( [\x20-\x7e]*)?$")
@@ -331,6 +334,15 @@ def export_spice(circuit: Circuit, *, step_s: float, stop_s: float, title: str =
             name = f"T{idx}_{tag}"
             body.append(f"{name} {nodes[el.p1]} 0 {nodes[el.p2]} 0 Z0={_num(el.z0_ohm)} "
                         f"TD={_num(el.delay_s)}")
+        elif isinstance(el, CoupledInductors):
+            name = f"L{idx}_0_{tag}"
+            m = 0.5 * (np.array(el.l_h) + np.array(el.l_h).T)
+            n = len(el.near_nodes)
+            body += [f"L{idx}_{i}_{tag} {nodes[el.near_nodes[i]]} {nodes[el.far_nodes[i]]} {_num(m[i, i])}"
+                     for i in range(n)]
+            body += [f"K{idx}_{i}_{j} L{idx}_{i}_{tag} L{idx}_{j}_{tag} "
+                     f"{_num(m[i, j] / math.sqrt(m[i, i] * m[j, j]))}"
+                     for i in range(n) for j in range(i + 1, n) if m[i, j] != 0.0]
         elif isinstance(el, MTL):
             name = f"X{idx}_{tag}"
             body += _mtl_lines(idx, el, nodes)
@@ -458,7 +470,7 @@ def export_spice_items(nodes: Iterable[str], items: Iterable[object], probes: It
 def netlist_problems(text: str) -> List[str]:
     """The lines of ``text`` outside the exporter's grammar (empty when every line is safe): comments
     "* " + printable ASCII (never "*#", which ngspice runs as a control command), element lines of the
-    letters R C L V I E F B T with names, numbers and pwl/v() expressions only, continuation lines of
+    letters R C L K V I E F B T with names, numbers and pwl/v() expressions only, continuation lines of
     numbers, and the commands .tran, .options, .end; no forbidden word on a command or continuation
     line (element lines carry the IR's names, rebuilt from letters, digits and underscores: a net named
     WRITE_EN stays a node name)."""
