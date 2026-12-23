@@ -583,7 +583,7 @@ def _follows_the_exact_lines(k, ell, c):
     1/v_v + 1/v_a from a short line and from long ones (V_near = Kb (1 - exp(-s T)))."""
     trip = 1 / k.speed_m_per_s + 1 / k.other_speed_m_per_s
     _, far, s = _exact_ends(ell, c, 0.02, 2e6)
-    assert (far / (s * 0.02)).real == pytest.approx(k.kf_s_per_m, rel=1e-3)
+    assert (far / (s * 0.02)).real == pytest.approx(k.kf_s_per_m, rel=1e-3, abs=0.0)
     for f_hz in (2e6, 1e9, 3.7e9, 11e9):
         near, _, s = _exact_ends(ell, c, 0.02, f_hz)
         back = 1 - np.exp(-s * 0.02 * trip)
@@ -599,7 +599,7 @@ def test_the_coefficients_of_unequal_lines_divide_by_the_right_line():
     k = cp.coupling(cp.GroupMatrices(("V", "A"), ell, c, none, none, True, "full"), "V", "A")
     _follows_the_exact_lines(k, ell, c)
     assert k.kb == pytest.approx((30 / 450 + 9 / 150) / 4, rel=1e-12)
-    assert k.kf_s_per_m == pytest.approx((9 / 150 - 30 / 450) / (2 * k.speed_m_per_s), rel=1e-12)
+    assert k.kf_s_per_m == pytest.approx((9 / 150 - 30 / 450) / (2 * k.speed_m_per_s), rel=1e-12, abs=0.0)
     assert abs((30 / 300 + 9 / 100) / 4 / k.kb - 1) > 0.3
     assert k.kb_error == 0 and k.kf_error_s_per_m == 0
 

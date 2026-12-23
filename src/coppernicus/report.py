@@ -2071,6 +2071,8 @@ def _si_pair_html(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]],
         lim, item = v.get("limit"), v.get("item")
         value, error = n(v.get("value")), n(v.get("value_error"))
         at = v.get("section")
+        if at is not None and not v.get("coupled", True):
+            at = f"{at} (uncoupled)"
         if item == "skew_s":                                    # seconds in the document, ps on the page
             at = " ".join(x for x in (v.get("corner"), v.get("probe_p")) if x) or None
             lim = f"{v.get('limit_kind') or ''} {n(lim, '.4g', 1e12)} ps"
@@ -2096,8 +2098,14 @@ def _si_pair_html(pair: Mapping[str, Any], waves: Sequence[Tuple[str, Any]],
                  n(s.get("width_n_mm")),
                  n(s.get("gap_mm")), n(s.get("zodd_ohm")), n(s.get("zeven_ohm")), n(s.get("zdiff_ohm")),
                  n(s.get("zdiff_error_ohm")), n(s.get("zcm_ohm")), n(s.get("zcm_error_ohm")),
-                 "yes" if s.get("error_reliable") else "NOT reliable",
-                 "yes" if s.get("symmetric") else "no: approximation"]
+                 "–" if s.get("note") else "yes" if s.get("error_reliable") else "NOT reliable",
+                 "–" if not s.get("coupled") else "yes" if s.get("symmetric") else "no: approximation"]
+        if s.get("note"):
+            cells[5] = (f"no: {n(s.get('uncoupled_p_mm'))} mm of P, {n(s.get('uncoupled_n_mm'))} mm of N, "
+                        f"{s['note']}")
+        elif not s.get("coupled") and s.get("uncoupled_p_mm") is not None:
+            cells[5] = (f"no: {n(s['uncoupled_p_mm'])} mm of P (Z0 {n(s.get('z0_p_ohm'))} Ω), "
+                        f"{n(s.get('uncoupled_n_mm'))} mm of N (Z0 {n(s.get('z0_n_ohm'))} Ω)")
         rows.append(f'<tr data-section="{e(s.get("index"))}">'
                     f"{_si_cells(cells, (1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14))}"
                     f"<td>{_si_badge(s['verdict']) if s.get('verdict') else '–'}</td></tr>")

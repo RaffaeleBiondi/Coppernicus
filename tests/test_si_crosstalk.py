@@ -690,9 +690,9 @@ def test_two_vias_side_by_side_couple_along_their_barrels(cache):
 def test_the_barrels_mutual_inductance_is_the_double_integral():
     z = (np.arange(4000) + 0.5) * 1.6 / 4000
     want = 1e-7 * np.sum(1.0 / np.hypot(z[:, None] - z[None, :], 0.8)) * (1.6 / 4000) ** 2 * 1e-3
-    assert K.barrel_mutual_h((0.0, 1.6), (0.0, 1.6), 0.8) == pytest.approx(want, rel=1e-5)
+    assert K.barrel_mutual_h((0.0, 1.6), (0.0, 1.6), 0.8) == pytest.approx(want, rel=1e-5, abs=0.0)
     assert K.barrel_mutual_h((0.0, 0.4), (0.8, 1.6), 0.8) == pytest.approx(
-        K.barrel_mutual_h((0.8, 1.6), (0.0, 0.4), 0.8), rel=1e-12)
+        K.barrel_mutual_h((0.8, 1.6), (0.0, 0.4), 0.8), rel=1e-12, abs=0.0)
 
 
 @needs_rust

@@ -9,14 +9,20 @@ What is judged, only against the pair's own ``limits`` (``si: pairs: limits``):
   unequal members (their impedances are an approximation whose own error is not known) is not judged,
   with the reason. A section under ``signal_integrity.SHORT_STRETCH_MM`` that nothing blocks is listed
   and never judged.
+  A section passes only if each line's own Z0 along it (extracted alone) would too: a section goes on across
+  a bend, where up to about a millimetre of the outer line is in none of its cuts.
+* each stretch where P, N or both run alone, at one distance from the two drivers, by the same rule: Zdiff =
+  Z0(P) + Z0(N), Zcm = the two in parallel, with both errors. A side without a reliable Z0, or a stretch of
+  one line where the other has already ended, is not judged, with its length. Short is the whole stretch, not
+  the pieces it is cut into. Track over a pad, via or branch is listed with its length and never judged, as
+  on a single line.
 * the skew between P and N at each receiver and corner, by the same rule against ``skew_max_s``; its error is
   the time step's plus the extraction's on the delays of the stretches where P or N runs alone.
 
 Coupling between P and N that is there and not modelled (a crossing, a stretch at a steep angle, a line that
 passes the same stretch twice) or a missing return path never lets a pair or its skew pass.
 
-Where the two lines do not run side by side there is no Zdiff: those lengths are given and named in the
-verdict's note, never judged. A limit that is set and that nothing could be judged against holds the
+A limit that is set and that nothing could be judged against holds the
 verdict back: "not judged" is never a pass. Differential input levels are measured and shown, not judged.
 A super quick run gives no verdict.
 
@@ -31,7 +37,7 @@ import csv
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from coppernicus.figure_lock import writes_figure
 from coppernicus.results import SiCornerWaves
@@ -50,9 +56,10 @@ from coppernicus.signal_integrity import (
 )
 
 LIMIT_KEYS = ("zdiff_min_ohm", "zdiff_max_ohm", "zcm_min_ohm", "zcm_max_ohm", "skew_max_s")
-RULE = ("Judged against the pair's own limits: each coupled section's Zdiff and Zcm with their error, and "
-        "the skew at each receiver with the errors of the time step and of the lines; inside passes, outside "
-        "fails, across a limit or without a reliable error not judged.")
+RULE = ("Judged against the pair's own limits: Zdiff and Zcm with their error, of each coupled section and "
+        "of each stretch where the lines run apart (from Z0(P) and Z0(N) at the same distance from the "
+        "drivers); and the skew at each receiver with the errors of the time step and of the lines. Inside "
+        "passes, outside fails, across a limit or without a reliable error not judged.")
 #: The entry that holds back a pair whose coupling is not all modelled (:func:`_held_back`).
 COUPLING_ITEM = "coupling_modelled"
 NO_LIMIT_NOTE = ("No limits set (si: pairs: limits): nothing is judged; the impedances, skew and waveforms "
@@ -81,8 +88,12 @@ ASSUMPTIONS = (
     "quiet neighbours. A neighbour that switches moves them and couples noise into the pair: neither is in "
     "this result.",
     "Lengths are track lengths from the driver to the receiver. The coupled length is the sum of the coupled "
-    "sections; the rest of each line is uncoupled: it is simulated as a single line, has no Zdiff and is "
-    "never judged.",
+    "sections; the rest of each line is uncoupled: it is simulated as a single line.",
+    "Where P or N runs uncoupled, Zdiff = Z0(P) + Z0(N) and Zcm = the two in parallel, both taken at the "
+    "same distance from the driver, each line extracted alone with the other held at 0 V. Their error adds "
+    "both extractions' and what the other line's coupling there can move each Z0 by. Where one line has "
+    "ended and the other goes on there is no such value. Track over a pad, via or branch has no line "
+    "impedance: it is listed with its length, never judged.",
     "The delay of P and of N, and their difference (N less P), are each line's own, extracted alone, without "
     "via barrels, pads and loads. The skew is measured on the waveforms: the time between the two lines' own "
     "50 % crossings at the receiver, the worst edge. It is not the delay difference: the coupling changes "
@@ -120,7 +131,7 @@ class PairSection:
     """One coupled section: its span on P in mm from P's driver, its copper and its impedances with their
     absolute errors (None: not computed). ``blocking``: why it cannot be judged whatever its error.
     ``path``: which of P's paths it is on (a line with series parts or branches has several).
-    ``error_reason``: why the errors are no bound."""
+    ``error_reason``: why the errors are no bound. ``differing``: where a line's own Z0 is another."""
     index: int
     start_mm: float
     end_mm: float
@@ -140,6 +151,55 @@ class PairSection:
     blocking: List[str] = field(default_factory=list)
     path: Optional[int] = None
     error_reason: str = ""
+    differing: List["PairDiffering"] = field(default_factory=list)
+
+
+@dataclass
+class PairDiffering:
+    """A stretch of ``line`` inside a coupled section (mm from its own driver) where the line's own Z0 is not
+    the section's ``section_z0_ohm``: copper the section's cuts did not see. Zdiff and Zcm there with that
+    Z0 and the section's coupling, and their absolute errors. ``run_mm``, ``error_reason``: as
+    :class:`PairApart`'s."""
+    line: str
+    start_mm: float
+    end_mm: float
+    run_mm: float
+    z0_ohm: Optional[float]
+    section_z0_ohm: float
+    zdiff_ohm: Optional[float] = None
+    zcm_ohm: Optional[float] = None
+    zdiff_error_ohm: Optional[float] = None
+    zcm_error_ohm: Optional[float] = None
+    error_reliable: bool = False
+    error_reason: str = ""
+
+
+@dataclass
+class PairApart:
+    """One stretch where P, N or both run uncoupled: ``start_mm`` / ``end_mm`` from each line's own driver, on
+    the way to P's pin ``receiver``; how much of each line is uncoupled in it; each line's Z0 there and, from
+    them, Zdiff and Zcm with their absolute errors (None: not known). ``run_mm``: the whole stretch it is a
+    piece of. ``listed``: why it is only listed ("": it is judged). ``blocking``, ``error_reason``: as
+    :class:`PairSection`'s."""
+    start_mm: float
+    end_mm: float
+    uncoupled_p_mm: float
+    uncoupled_n_mm: float
+    run_mm: float
+    receiver: str = ""
+    layer: str = ""
+    width_p_mm: Optional[float] = None
+    width_n_mm: Optional[float] = None
+    z0_p_ohm: Optional[float] = None
+    z0_n_ohm: Optional[float] = None
+    zdiff_ohm: Optional[float] = None
+    zcm_ohm: Optional[float] = None
+    zdiff_error_ohm: Optional[float] = None
+    zcm_error_ohm: Optional[float] = None
+    error_reliable: bool = False
+    blocking: List[str] = field(default_factory=list)
+    error_reason: str = ""
+    listed: str = ""
 
 
 @dataclass
@@ -184,7 +244,7 @@ class PairResult:
     """One pair as the service found it. ``corners`` empty: extracted only, no waveform. ``limits``: the
     :data:`LIMIT_KEYS`, None where not set. ``across_parts``: ``{ref, resistance_ohm, pins, ...}``.
     ``open_points``: coupling between P and N that is there and not modelled, or a missing return path: the
-    pair is then never a pass."""
+    pair is then never a pass. ``apart``: the stretches where P or N runs uncoupled."""
     name: str
     p: PairMember
     n: PairMember
@@ -196,6 +256,7 @@ class PairResult:
     assumptions: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     open_points: List[str] = field(default_factory=list)
+    apart: List[PairApart] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------- the verdicts
@@ -254,38 +315,74 @@ def _limit(limits: Mapping[str, Optional[float]], low_key: Optional[str], high_k
     return {"limit": value, "limit_kind": kind, "source": _source([key])}
 
 
-def _is_short(s: PairSection) -> bool:
-    return s.length_mm < SHORT_STRETCH_MM and not s.blocking
+Stretch = Union[PairSection, PairApart]
+#: ``PairApart.listed`` of what a line is longer by inside a coupled section.
+INSIDE = "longer than the other line inside a coupled section, which has its impedance"
+
+
+def _differs(s: PairSection, z: str, low: Optional[float], high: Optional[float]) -> str:
+    """Why a section that passes is not judged all the same: Zdiff or Zcm (``z``) with a line's own Z0 is not
+    inside the limits somewhere along it ("": nowhere). Never a fail: the coupling there is not measured."""
+    for x in s.differing:
+        if x.run_mm < SHORT_STRETCH_MM:
+            continue
+        verdict, reason = judge_band(getattr(x, f"{z}_ohm"), getattr(x, f"{z}_error_ohm"), x.error_reliable,
+                                     low, high, unit="ohm", error_reason=x.error_reason)
+        if verdict != PASS:
+            alone = "" if x.z0_ohm is None else (f"{x.line} alone has {_amount(x.z0_ohm, 'ohm')} for the "
+                                                 f"section's {_amount(x.section_z0_ohm, 'ohm')}: ")
+            return f"{x.line} at {x.start_mm:.4g} to {x.end_mm:.4g} mm: {alone}{reason}"
+    return ""
+
+
+def _is_short(s: Stretch) -> bool:
+    length = s.run_mm if isinstance(s, PairApart) else s.length_mm
+    return length < SHORT_STRETCH_MM and not s.blocking
+
+
+def _numbered(r: PairResult) -> List[Tuple[int, Stretch]]:
+    """The coupled sections by their own index, then the uncoupled stretches, numbered on."""
+    first = max((s.index for s in r.sections), default=-1) + 1
+    return [(s.index, s) for s in r.sections] + list(enumerate(r.apart, first))
 
 
 def _section_entries(r: PairResult) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """The Zdiff and Zcm entries, and each section's own verdict."""
+    """The Zdiff and Zcm entries, and each section's and uncoupled stretch's own verdict ("": only listed)."""
     entries: List[Dict[str, Any]] = []
-    own: List[List[str]] = [[] for _ in r.sections]
+    rows = _numbered(r)
+    own: List[List[str]] = [[] for _ in rows]
     for z in ("zdiff", "zcm"):
         lim = _limit(r.limits, f"{z}_min_ohm", f"{z}_max_ohm")
         if lim is None:
             continue
         low, high = r.limits.get(f"{z}_min_ohm"), r.limits.get(f"{z}_max_ohm")
         judged = 0
-        for k, s in enumerate(r.sections):
-            if _is_short(s):
+        for k, (index, s) in enumerate(rows):
+            apart = isinstance(s, PairApart)
+            if _is_short(s) or (apart and s.listed):
                 continue
-            judged += 1
+            judged += not apart
             value, error = getattr(s, f"{z}_ohm"), getattr(s, f"{z}_error_ohm")
-            blocking = list(s.blocking) + ([] if s.symmetric else [UNSYMMETRIC_REASON])
+            blocking = list(s.blocking) + ([] if apart or s.symmetric else [UNSYMMETRIC_REASON])
             verdict, reason = judge_band(value, error, s.error_reliable, low, high, unit="ohm",
                                          blocking=blocking, error_reason=s.error_reason)
             if r.super_quick:
                 verdict, reason = NOT_JUDGED, SUPER_QUICK_REASON
+            elif not apart and verdict == PASS:
+                reason = _differs(s, z, low, high)
+                verdict = NOT_JUDGED if reason else PASS
+            elif apart and reason:
+                reason = f"P and N apart, {s.start_mm:.4g} to {s.end_mm:.4g} mm from the drivers: {reason}"
             own[k].append(verdict)
             entries.append({"pair": r.name, "item": f"{z}_ohm", "value": _f(value), "value_error": _f(error),
-                            **lim, "verdict": verdict, "reason": reason, "section": s.index})
+                            **lim, "verdict": verdict, "reason": reason, "section": index,
+                            "coupled": not apart})
         if not judged:
             entries.append({"pair": r.name, "item": f"{z}_ohm", "value": None, "value_error": None, **lim,
-                            "verdict": NOT_JUDGED, "section": None,
+                            "verdict": NOT_JUDGED, "section": None, "coupled": True,
                             "reason": f"no coupled section of {SHORT_STRETCH_MM:g} mm or longer to judge"})
-    verdicts = [SHORT if _is_short(s) else worst(v) for s, v in zip(r.sections, own)]
+    verdicts = ["" if isinstance(s, PairApart) and s.listed else SHORT if _is_short(s) else worst(v)
+                for (_, s), v in zip(rows, own)]
     return entries, verdicts
 
 
@@ -354,6 +451,42 @@ def _receiver_doc(x: PairReceiver) -> Dict[str, Any]:
             "skew_reason": x.skew_reason}
 
 
+def _stretch_doc(index: int, s: Stretch, verdict: str) -> Dict[str, Any]:
+    """One row of the document's ``profile``: a coupled section, or a stretch where a line runs uncoupled
+    (``coupled`` False: no Zodd and Zeven, each line's Z0 instead, ``note`` why it is only listed;
+    ``symmetric`` True, its values are no approximation)."""
+    apart = isinstance(s, PairApart)
+    return {"index": index, "start_mm": s.start_mm, "end_mm": s.end_mm,
+            "length_mm": s.end_mm - s.start_mm if apart else s.length_mm, "layer": s.layer,
+            "coupled": not apart, "width_p_mm": s.width_p_mm, "width_n_mm": s.width_n_mm,
+            "gap_mm": None if apart else s.gap_mm,
+            "zodd_ohm": None if apart else _f(s.zodd_ohm), "zeven_ohm": None if apart else _f(s.zeven_ohm),
+            "zdiff_ohm": _f(s.zdiff_ohm), "zcm_ohm": _f(s.zcm_ohm),
+            "zdiff_error_ohm": _f(s.zdiff_error_ohm), "zcm_error_ohm": _f(s.zcm_error_ohm),
+            "error_reliable": bool(s.error_reliable), "symmetric": True if apart else bool(s.symmetric),
+            "verdict": verdict, "blocking": list(s.blocking), "path": None if apart else s.path,
+            "uncoupled_p_mm": s.uncoupled_p_mm if apart else 0.0,
+            "uncoupled_n_mm": s.uncoupled_n_mm if apart else 0.0,
+            "z0_p_ohm": _f(s.z0_p_ohm) if apart else None, "z0_n_ohm": _f(s.z0_n_ohm) if apart else None,
+            "receiver": s.receiver if apart else None, "note": s.listed if apart else ""}
+
+
+def _not_covered(r: PairResult) -> str:
+    """The uncoupled lengths to the first receiver that no impedance limit judges, by why."""
+    first = r.p.receivers[0] if r.p.receivers else ""
+    said = []
+    for what, of in (("over pads, vias and branches", [s for s in r.apart if s.listed not in ("", INSIDE)]),
+                     ("longer than the other line inside coupled sections",
+                      [s for s in r.apart if s.listed == INSIDE]),
+                     (f"in stretches under {SHORT_STRETCH_MM:g} mm",
+                      [s for s in r.apart if not s.listed and _is_short(s)])):
+        p, n = (math.fsum(getattr(s, k) for s in of if s.receiver in ("", first))
+                for k in ("uncoupled_p_mm", "uncoupled_n_mm"))
+        if max(p, n) > 1e-6:                                                     # 1 nm: a rounding
+            said.append(f"{p:.4g} mm of P and {n:.4g} mm of N {what}")
+    return f" Listed, not judged against an impedance limit: {'; '.join(said)}." if said else ""
+
+
 def pair_doc(r: PairResult, files: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
     """One pair of the document, judged. ``files``: its ``waveform_csv``, ``waveform_png`` and
     ``zdiff_png``."""
@@ -370,17 +503,8 @@ def pair_doc(r: PairResult, files: Optional[Mapping[str, str]] = None) -> Dict[s
     elif not entries:
         note = NO_LIMIT_NOTE
     else:
-        note = RULE
-        if z_entries and max(apart.values()) > 1e-6:                             # 1 nm: a rounding
-            note += (" Not covered by an impedance limit, the lines being apart: "
-                     f"{apart['p']:.4g} mm of P and {apart['n']:.4g} mm of N.")
-    profile = [{"index": s.index, "start_mm": s.start_mm, "end_mm": s.end_mm, "length_mm": s.length_mm,
-                "layer": s.layer, "coupled": True, "width_p_mm": s.width_p_mm, "width_n_mm": s.width_n_mm,
-                "gap_mm": s.gap_mm, "zodd_ohm": _f(s.zodd_ohm), "zeven_ohm": _f(s.zeven_ohm),
-                "zdiff_ohm": _f(s.zdiff_ohm), "zcm_ohm": _f(s.zcm_ohm),
-                "zdiff_error_ohm": _f(s.zdiff_error_ohm), "zcm_error_ohm": _f(s.zcm_error_ohm),
-                "error_reliable": bool(s.error_reliable), "symmetric": bool(s.symmetric), "verdict": v,
-                "blocking": list(s.blocking), "path": s.path} for s, v in zip(r.sections, own)]
+        note = RULE + (_not_covered(r) if z_entries else "")
+    profile = [_stretch_doc(k, s, v) for (k, s), v in zip(_numbered(r), own)]
     corners = {c.corner: {"step_s": c.step_s, "step_error_v": _f(c.step_error_v),
                           "step_error_within_target": c.step_error_within_target,
                           "merge_error_v": _f(c.merge_error_v),
@@ -455,7 +579,8 @@ def _verdict_line(v: Mapping[str, Any]) -> str:
     scale, unit = (1e12, "ps") if v["item"].endswith("_s") else (1.0, "Ω")
     limit = v.get("limit")
     limits = " .. ".join(_num(x, scale=scale) for x in (limit if isinstance(limit, list) else [limit]))
-    where = (f"section {v['section']}" if v.get("section") is not None else
+    alone = "" if v.get("coupled", True) else " (uncoupled)"
+    where = (f"section {v['section']}{alone}" if v.get("section") is not None else
              f"{v['probe_p']}/{v['probe_n']} ({v['corner']})" if v.get("probe_p") else "")
     source = (v.get("source") or {}).get("text", "")
     return (f"{v['verdict'].upper():10s} {v['item']}{' ' + where if where else ''}: "
@@ -467,6 +592,28 @@ def _part_text(p: Mapping[str, Any]) -> str:
     value = next((f"{p[k]:g} {u}" for k, u in (("resistance_ohm", "ohm"), ("capacitance_f", "F"),
                                                ("inductance_h", "H")) if p.get(k) is not None), "no value")
     return f"{p['ref']} ({value}, {' to '.join(p['pins'])})"
+
+
+def _apart_text(s: Mapping[str, Any]) -> str:
+    """A stretch where P or N runs uncoupled, on one line."""
+    head = (f"  section {s['index']} (uncoupled): {_num(s['start_mm'])}..{_num(s['end_mm'])} mm to "
+            f"{s['receiver']}, {_num(s['uncoupled_p_mm'])} mm of P and {_num(s['uncoupled_n_mm'])} mm of N: ")
+    if s["note"]:
+        return head + f"{s['note']}, not judged"
+    return (head + f"Z0 P {_num(s['z0_p_ohm'])} Ω, N {_num(s['z0_n_ohm'])} Ω, "
+            f"Zdiff {_with_error(s['zdiff_ohm'], s['zdiff_error_ohm'])}, "
+            f"Zcm {_with_error(s['zcm_ohm'], s['zcm_error_ohm'])}"
+            + ("" if s["error_reliable"] else " (error not reliable)")
+            + (", short stretch, not judged" if s["verdict"] == SHORT else ""))
+
+
+def _inside_text(rows: Sequence[Mapping[str, Any]]) -> str:
+    """The lengths only listed inside coupled sections, joined on one line."""
+    first, last = rows[0]["index"], rows[-1]["index"]
+    p, n = (math.fsum(s[f"uncoupled_{x}_mm"] for s in rows) for x in "pn")
+    which = f"section {first}" if first == last else f"{len(rows)} of the sections {first}..{last}"
+    return (f"  {which} (uncoupled): {_num(p)} mm of P and {_num(n)} mm of N in all: {INSIDE}, "
+            "only listed")
 
 
 def _pair_lines(p: Mapping[str, Any]) -> List[str]:
@@ -481,7 +628,15 @@ def _pair_lines(p: Mapping[str, Any]) -> List[str]:
            f"{_num(p['uncoupled_length_n_mm'])} mm"]
     if p.get("across_parts"):
         out.append("  across the pair: " + ", ".join(_part_text(x) for x in p["across_parts"]))
+    inside = [s for s in p["profile"] if s.get("note") == INSIDE]
     for s in p["profile"]:
+        if s.get("note") == INSIDE:
+            if s is inside[0]:
+                out.append(_inside_text(inside))
+            continue
+        if not s["coupled"]:
+            out.append(_apart_text(s))
+            continue
         out.append(f"  section {s['index']}: {_num(s['start_mm'])}..{_num(s['end_mm'])} mm on {s['layer']}: "
                    f"Zdiff {_with_error(s['zdiff_ohm'], s['zdiff_error_ohm'])}, "
                    f"Zcm {_with_error(s['zcm_ohm'], s['zcm_error_ohm'])}"
@@ -544,7 +699,8 @@ def _limit_cells(v: Mapping[str, Any]) -> List[str]:
 
 
 def write_pair_csv(doc: Mapping[str, Any], path) -> Path:
-    """The document's table, one row per coupled section (``row`` "section": its Zdiff), per receiver and
+    """The document's table, one row per coupled section (``row`` "section": its Zdiff), per stretch where a
+    line runs uncoupled ("uncoupled": its Zdiff, its place and lengths in ``reason``), per receiver and
     corner ("receiver": its skew) and per verdict ("verdict"); the unit is in ``item``. A blocked pair is one
     "error" row."""
     path = Path(path)
@@ -559,8 +715,13 @@ def write_pair_csv(doc: Mapping[str, Any], path) -> Path:
                             p["verdict"], p["error"]["message"]])
                 continue
             for s in p["profile"]:
-                w.writerow([p["name"], "section", s["index"], "", "", "", "zdiff_ohm", _cell(s["zdiff_ohm"]),
-                            _cell(s["zdiff_error_ohm"]), "", "", "", s["verdict"], ""])
+                said = "" if s["coupled"] else (
+                    f"{s['start_mm']:.4g} to {s['end_mm']:.4g} mm to {s['receiver']}: "
+                    f"{s['uncoupled_p_mm']:.4g} mm of P and {s['uncoupled_n_mm']:.4g} mm of N uncoupled"
+                    + (f"; {s['note']}" if s["note"] else ""))
+                w.writerow([p["name"], "section" if s["coupled"] else "uncoupled", s["index"], "", "", "",
+                            "zdiff_ohm", _cell(s["zdiff_ohm"]), _cell(s["zdiff_error_ohm"]), "", "", "",
+                            s["verdict"], said])
             for corner, c in p["corners"].items():
                 for x in c["receivers"]:
                     w.writerow([p["name"], "receiver", "", corner, x["probe_p"], x["probe_n"], "skew_s",
@@ -657,17 +818,20 @@ _COLORS = {FAIL: "#d62728", NOT_JUDGED: "#ff7f0e"}
 
 
 def draw_pair_impedance(ax, pair: Mapping[str, Any], z: str = "zdiff") -> None:
-    """Zdiff (or ``z`` "zcm") of a pair's document along P: a step per coupled section with its error as a
-    band, the limits dashed; red where the item fails and orange where it has a limit and is not judged; the
-    stretches with no coupled section stay empty."""
+    """Zdiff (or ``z`` "zcm") of a pair's document along P: a step per section with its error as a band,
+    dashed where the lines run apart, the limits dashed; red where the item fails and orange where it has a
+    limit and is not judged; the lengths that are only listed stay empty."""
     verdict_at = {v["section"]: v["verdict"] for v in pair["verdicts"] if v["item"] == f"{z}_ohm"}
     for s in pair["profile"]:
         span, value, error = [s["start_mm"], s["end_mm"]], s[f"{z}_ohm"], s[f"{z}_error_ohm"]
+        if value is None and s.get("note"):
+            continue
         if value is None:
             ax.axvspan(*span, color="#d62728", alpha=0.12, lw=0)
             continue
         color = _COLORS.get(verdict_at.get(s["index"], ""), "#1f1f1f")
-        ax.plot(span, [value] * 2, color=color, lw=1.8, ls="-" if s["error_reliable"] else "--")
+        ax.plot(span, [value] * 2, color=color, lw=1.8,
+                ls="-" if s["error_reliable"] and s["coupled"] else "--")
         if error is not None:
             ax.fill_between(span, [value - error] * 2, [value + error] * 2, color=color, alpha=0.2, lw=0)
     for key in (f"{z}_min_ohm", f"{z}_max_ohm"):
@@ -676,7 +840,7 @@ def draw_pair_impedance(ax, pair: Mapping[str, Any], z: str = "zdiff") -> None:
             ax.axhline(value, color="#d62728", lw=0.9, ls="--")
             ax.annotate(f"{key} {value:g}", (0.0, value), xycoords=("axes fraction", "data"),
                         textcoords="offset points", xytext=(2, 2), fontsize=7, color="#d62728")
-    ax.set_xlim(0.0, max(pair["p"]["length_mm"], 1e-3))
+    ax.set_xlim(0.0, max(pair["p"]["length_mm"], pair["n"]["length_mm"], 1e-3))
     ax.set_ylabel(f"{'Zdiff' if z == 'zdiff' else 'Zcm'} (Ω)")
     ax.margins(y=0.15)
     ax.grid(True, alpha=0.3)
@@ -688,6 +852,6 @@ def write_zdiff_png(pair: Mapping[str, Any], path, dpi: int = 110) -> Path:
     def draw(fig):
         for i, z in enumerate(("zdiff", "zcm")):
             draw_pair_impedance(fig.add_subplot(2, 1, i + 1), pair, z)
-        fig.axes[0].set_title(f"{pair['name']}: impedances of the coupled sections", fontsize=9)
+        fig.axes[0].set_title(f"{pair['name']}: impedances along the pair (dashed: apart)", fontsize=9)
         fig.axes[-1].set_xlabel("distance from P's driver (mm of track)")
     return _save(draw, (8.0, 5.0), path, dpi)
