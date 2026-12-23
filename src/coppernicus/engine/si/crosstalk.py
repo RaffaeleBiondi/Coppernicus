@@ -6,24 +6,49 @@ and for the ones left out; never a verdict by itself.
 The aggressor launches a ramp of swing V_A and 0-100 % time t_r; both lines are matched and lossless, the
 coupling weak (the formulas and signs of ``tests/si_refs/crosstalk.py``):
 
-    NEXT = max over t of  integral Kb(s) (2/v) dV/dt(t - 2 s/v) ds
+    NEXT = max over t of  integral Kb(s) w dV/dt(t - w s) ds        w = 1/v_victim + 1/v_aggressor
     FEXT = sum of Kf(s) ds * V_A / t_r, at most V_A / 2 in size
     peak = max(NEXT, |FEXT|)
 
 A victim whose ends are not matched can see more: a wave doubles at an open receiver. The coupled solve has
-the real ends; this estimate does not. An aggressor behind another line also reaches the far end through that
-line, as narrow spikes at the ramp's corners that no first-order formula holds.
+the real ends; this estimate does not.
 
 **The coefficients** (:func:`line_couplings`) come from the N x N matrices of the cut, line 0 the victim and
-every other net of the coupling window a conductor of the matrix:
+every other net of the coupling window a conductor of the matrix, by the forms for unequal lines of
+:func:`~coppernicus.engine.si.coupled.coupling`: Cm goes with the victim's impedance, Lm with the aggressor's,
+and each line has its own speed. Kb is taken from the full matrices, whose L holds what reaches the near end
+through the lines in between. Kf is the pair's own, every other net at 0 V: from the full matrices it would
+hold a part of second order that fades on a long line and would be far too large there. A net that the
+window's edge cuts is at 0 V in the cut, as in ``si extract``; its coupling is read from its charge, at the
+victim's speed.
 
-    Kb_j = (L_0j / L_jj + |C_0j| / C_00) / 4        Kf_j = -(v/2) (L C)_0j        v = 1 / sqrt(L_00 C_00)
+**Through other lines** (:func:`through_peak_v`, :func:`relayed_peak_v`; in the errors, never in the peaks).
+An aggressor behind another line also reaches the far end through it, as narrow spikes at the ramp's corners,
+often larger than its own Kf gives. Two bounds, matched ends, each line's wave scaled by the root of its
+impedance; q = sqrt(Z_victim / Z_aggressor) brings them back to volts:
 
-For two equal lines these are exactly Kb = (Lm/L + Cm/C)/4 and Kf = (Cm/C - Lm/L)/(2 v). For unequal lines
-the noise goes as Cm Z_victim and Lm / Z_aggressor, hence C of the victim and L of the aggressor. With lines
-in between, the product L C keeps a homogeneous dielectric free of false far-end noise (L C = mu eps I), and
-L_0j holds what reaches the victim through them. A net that the window's edge cuts is at 0 V in the cut, as
-in ``si extract``; its coupling is read from its charge.
+* One cut over a length l. The wave that crosses the line once is exact: the modes of sqrt(L C), with delays
+  l x_1 <= l x_2 <= ..., give the victim a step response S that is a staircase of these delays. The answer to
+  the ramp is the mean of S over a sliding window of t_r, and the mode vectors are orthogonal, so
+
+      |FEXT| <= min(q V_A / 2, V_A l A / t_r) + V_A |S_end|      A = sum over m of |S_m| (x_(m+1) - x_m)
+
+  S_end, the level after the last mode, is of second order. Over several cuts l A adds up, and the largest
+  S_end counts.
+* A line b that takes the noise in one cut and passes it on in another. With w the couplings between two lines
+  per unit length, sqrt(L C) off its diagonal, the victim gets from b the integral of w_vb dV_b/dt. V_b is
+  the mean over t_r of a step response that stays within 1/2 (the modes again, in any row of cuts), so its
+  slope is at most V_A / (2 t_r). The same holds seen from the aggressor. Hence, over the whole route,
+
+      |FEXT| <= |Kf's own| + q V_A / (2 t_r) x sum over b of min(sum of |w_vb| l, sum of |w_ba| l)
+
+  This one holds for one line in between; the first holds for any number of them.
+
+``fext_error_v`` holds what the larger bound exceeds |FEXT| by. ``next_error_v`` holds it too: the spikes also
+return to the near end, by less (tested, not derived). Both hold NEXT^2 / V_A for the second order of the
+direct coupling. Outside the bounds: noise that a line picked up where it does not run beside the victim, in
+the coupling window. The peaks alone set the order: a net strong only through others never takes a stronger
+direct neighbour's place in the coupled solve, and counts with its error where it is left out.
 
 **The cuts.** The victim's own sections at one fixed window, each distinct cut solved once on the 8h and the
 4h mesh (the super quick level's) through the extraction's cache, as entries of their own kind. The
@@ -40,12 +65,13 @@ net's noise by ``kb_limit`` of the swing; the last halving's change is added to 
   and the charge of each conductor inside is larger. What is left for the copper outside, together with what
   the walls took from the nets inside, is therefore at most the solved charge on the walls. This holds with
   the dielectrics and in vacuum: with b and b0 the walls' shares of the line's charge (over the charge that
-  stays inside, a lower limit of the true one), the Kb of all the copper outside add up to at most (b +
-  b0)/4, and their |Kf| to at most max(b, b0)/(2 v).
+  stays inside, a lower limit of the true one), Cm Z_victim of all the copper outside adds up to at most
+  b/v and Lm / Z_aggressor to at most b0/v_min, v the victim's speed and v_min that of the slowest dielectric
+  of the cut.
 * Timing. The nets outside can differ from place to place and switch at any moment, so their peaks add up.
-  Over a stretch of delay T, NEXT adds at most 2 T/t_r x (b + b0)/4 of the swing and FEXT at most T/t_r x
-  max(b, b0)/2, which is never more. So the bound is the sum of (b + b0)/2 x T/t_r, times the swing: the
-  largest swing and the shortest edge of every drive given.
+  Over a length l, NEXT adds at most (b/v + b0/v_min)/2 x l/t_r of the swing and FEXT at most the larger of
+  the two terms, which is never more. So the bound is the sum of (b/v + b0/v_min)/2 x l/t_r, times the swing:
+  the largest swing and the shortest edge of every drive given.
 * A cut that cannot be solved counts as b = b0 = 1 (nothing couples more than the line's whole charge).
 * ``kb_limit``. A net whose Kb stays under it everywhere is not listed: its own estimate and error are added
   to the bound (a quiet net is always listed and never added).
@@ -67,6 +93,7 @@ from scipy.constants import c as C_VACUUM
 from scipy.constants import epsilon_0, mu_0
 
 from coppernicus.engine.si import extract as _extract
+from coppernicus.engine.si.coupled import GroupMatrices, coupling
 from coppernicus.engine.si.extract import (
     COARSE_LEVELS,
     QUICK_FACTOR,
@@ -121,7 +148,8 @@ class AggressorSection(NamedTuple):
 class AggressorEstimate:
     """One net's estimate (V; ``fext_v`` signed, ``peak_v`` the larger size of the two). ``next_error_v`` and
     ``fext_error_v``: the absolute errors of ``next_v`` and ``fext_v``, always given by
-    :func:`rank_aggressors`; ``error_v``: the larger one (either can belong to the smaller peak)."""
+    :func:`rank_aggressors`, with what can come through other lines (module docstring); ``error_v``: the
+    larger one (either can belong to the smaller peak)."""
     net: str
     channel: Optional[str]
     drive: Drive
@@ -153,16 +181,22 @@ class AggressorRanking:
 
 class Stretch(NamedTuple):
     """A stretch of the victim's line with one aggressor's coupling: its ends (mm along the victim), Kb, Kf
-    (s/m, signed) and the victim's speed (m/s)."""
+    (s/m, signed), the victim's speed (m/s) and the aggressor's (None: the same). ``through_s_per_m`` and
+    ``through_end``: A and |S_end| of the module docstring, "Through other lines"; ``through_level``: q
+    there."""
     start_mm: float
     end_mm: float
     kb: float
     kf_s_per_m: float
     speed_m_per_s: float
+    other_speed_m_per_s: Optional[float] = None
+    through_s_per_m: float = 0.0
+    through_end: float = 0.0
+    through_level: float = 1.0
 
 
 #: The cache entries' kind (its number grows whenever a stored value would change).
-CACHE_KIND = "aggressors-1"
+CACHE_KIND = "aggressors-2"
 #: The two mesh levels, coarse first: the super quick level's.
 LEVELS = ("8h", "4h")
 #: Stretches that touch, on one layer, are reported as one while their gaps are within this ratio (the
@@ -179,11 +213,17 @@ _ASSUMPTIONS = (
     "end)",
     "Kb and Kf from the 4h mesh's matrices with every net of the coupling window a conductor (a net cut by "
     f"the window's edge at 0 V); error: the 8h to 4h change x {QUICK_FACTOR:.3g}, plus, where the cut varies "
-    "along a section, the change at the last halving",
+    "along a section, the change at the last halving, and what can reach the victim through other lines (a "
+    "bound, for the length where those lines run beside the victim, in the coupling window)",
     "nets left out add up peak on peak, whatever their timing",
     "any net that is not a reference, the victim's or declared quiet counts as an aggressor, supplies "
     "included",
 )
+
+
+def _trip(s: Stretch) -> float:
+    """The round trip of ``s`` (s per mm): out with the aggressor's wave, back with the victim's."""
+    return 1e-3 * (1.0 / s.speed_m_per_s + 1.0 / (s.other_speed_m_per_s or s.speed_m_per_s))
 
 
 # ---- the estimate ---------------------------------------------------------------------------------------
@@ -192,8 +232,8 @@ _ASSUMPTIONS = (
 def next_peak_v(stretches: Sequence[Stretch], drive: Drive) -> float:
     """The near-end peak (V) of ``drive`` over ``stretches`` (module docstring): the largest integral of Kb
     over a round-trip delay of one ramp time. The line between two stretches couples nothing and takes the
-    speed of the stretch after it. An ideal step (``rise_s`` 0): the largest Kb x the swing."""
-    line = sorted(s for s in stretches if s.end_mm > s.start_mm)
+    speeds of the stretch after it. An ideal step (``rise_s`` 0): the largest Kb x the swing."""
+    line = sorted((s for s in stretches if s.end_mm > s.start_mm), key=lambda s: (s.start_mm, s.end_mm))
     if not line:
         return 0.0
     if drive.rise_s <= 0:
@@ -202,9 +242,9 @@ def next_peak_v(stretches: Sequence[Stretch], drive: Drive) -> float:
     end = line[0].start_mm
     for s in line:
         if s.start_mm > end:
-            at.append(at[-1] + 2e-3 * (s.start_mm - end) / s.speed_m_per_s)
+            at.append(at[-1] + (s.start_mm - end) * _trip(s))
             total.append(total[-1])
-        width = 2e-3 * (s.end_mm - s.start_mm) / s.speed_m_per_s
+        width = (s.end_mm - s.start_mm) * _trip(s)
         at.append(at[-1] + width)
         total.append(total[-1] + s.kb * width)
         end = s.end_mm
@@ -224,57 +264,179 @@ def fext_peak_v(stretches: Sequence[Stretch], drive: Drive) -> float:
     return max(-half, min(half, total * drive.swing_v / drive.rise_s))
 
 
-def line_couplings(c_f_per_m, c0_f_per_m) -> Tuple[np.ndarray, np.ndarray, float]:
-    """(Kb, Kf (s/m), speed (m/s)) of every conductor onto conductor 0, from the Maxwell capacitance matrices
-    with the dielectrics and in vacuum (module docstring "The coefficients"; the entries of conductor 0
-    itself are 0)."""
-    c, c0 = np.asarray(c_f_per_m, dtype=float), np.asarray(c0_f_per_m, dtype=float)
+def through_peak_v(stretches: Sequence[Stretch], drive: Drive) -> float:
+    """The most (V, a size) that ``drive`` puts on the victim's far end over ``stretches``, other lines' part
+    included (module docstring "Through other lines")."""
+    if not stretches:
+        return 0.0
+    area = math.fsum(s.through_s_per_m * (s.end_mm - s.start_mm) * 1e-3 for s in stretches)
+    most = 0.5 * max(s.through_level for s in stretches)
+    once = most if drive.rise_s <= 0 else min(most, area / drive.rise_s)
+    return drive.swing_v * (once + max(s.through_end for s in stretches))
+
+
+#: Between two lines, by name, |sqrt(L C)| off its diagonal (s/m), or its sum over a route (s). Both ways.
+Links = Dict[str, Dict[str, float]]
+#: The victim's line in :data:`Links`.
+LINE = ""
+#: A link under this share of the victim's delay is not kept.
+LINK_LIMIT = 1e-4
+
+
+def relayed_peak_v(links_s: Links, net: str, level: float, drive: Drive) -> float:
+    """The most (V, a size) that ``drive`` on ``net`` puts on the victim's far end through one line in between
+    (module docstring "Through other lines"): ``links_s`` summed over the route (s), ``level`` its q."""
+    mine, line = links_s.get(net, {}), links_s.get(LINE, {})
+    both = math.fsum(min(x, line[b]) for b, x in mine.items() if b in line and b != net)
+    return 0.5 * level * drive.swing_v * both / drive.rise_s
+
+
+class LineCouplings(NamedTuple):
+    """Every conductor's coupling onto conductor 0 (whose own entries of ``kb``, ``kf_s_per_m``, A and |S_end|
+    are 0), and every conductor's speed (m/s): the fields of :class:`Stretch`. ``links_s_per_m``: w between
+    every two conductors (module docstring "Through other lines"; the diagonal is 0)."""
+    kb: np.ndarray
+    kf_s_per_m: np.ndarray
+    speed_m_per_s: np.ndarray
+    through_s_per_m: np.ndarray
+    through_end: np.ndarray
+    through_level: np.ndarray
+    links_s_per_m: np.ndarray
+
+
+def _exact(c: np.ndarray, c0: np.ndarray) -> GroupMatrices:
+    """The matrices as :func:`~coppernicus.engine.si.coupled.coupling` takes them, without errors."""
+    none = np.zeros_like(c)
+    return GroupMatrices(tuple(map(str, range(len(c)))), mu_0 * epsilon_0 * np.linalg.inv(c0), c, none, none,
+                         True, LEVELS[-1])
+
+
+def _through(c: np.ndarray, c0: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """A (s/m), |S_end| and q of every conductor onto conductor 0, and w between every two (module docstring
+    "Through other lines")."""
+    c, c0 = 0.5 * (c + c.T), 0.5 * (c0 + c0.T)
     ell = mu_0 * epsilon_0 * np.linalg.inv(c0)
-    speed = 1.0 / math.sqrt(ell[0, 0] * c[0, 0])
-    kb = 0.25 * (ell[0] / np.diag(ell) - c[0] / c[0, 0])
-    kf = -0.5 * speed * (ell[0] @ c)
-    kb[0] = kf[0] = 0.0
-    return kb, kf, speed
+    root = np.linalg.cholesky(0.5 * (ell + ell.T))
+    squared, turn = np.linalg.eigh(root.T @ c @ root)
+    slow, modes = np.sqrt(squared), root @ turn                 # L C = modes diag(slow^2) modes^-1
+    back = np.linalg.inv(modes)
+    line_z = (modes / slow) @ back @ ell
+    z = np.sqrt(np.diag(ell) / np.diag(c))
+    own_z = np.diag(z)
+    reflected = (line_z - own_z) @ np.linalg.inv(line_z + own_z)
+    one = np.eye(len(c))
+    steps = np.cumsum(((one - reflected)[0] @ modes)[:, None] * (back @ (one + reflected)), axis=0)
+    area, end = np.diff(slow) @ np.abs(steps[:-1]), np.abs(steps[-1])
+    area[0] = end[0] = 0.0
+    links = np.abs((modes * slow) @ back) * np.sqrt(z[None, :] / z[:, None])
+    np.fill_diagonal(links, 0.0)
+    return area, end, np.sqrt(z[0] / z), 0.5 * (links + links.T)
+
+
+def line_couplings(c_f_per_m, c0_f_per_m) -> LineCouplings:
+    """The coupling of every conductor onto conductor 0, from the Maxwell capacitance matrices with the
+    dielectrics and in vacuum (module docstring "The coefficients" and "Through other lines")."""
+    c, c0 = np.asarray(c_f_per_m, dtype=float), np.asarray(c0_f_per_m, dtype=float)
+    n, whole = len(c), _exact(c, c0)
+    kb, kf = np.zeros(n), np.zeros(n)
+    for j in range(1, n):
+        two = np.ix_([0, j], [0, j])
+        kb[j] = coupling(whole, "0", str(j)).kb
+        kf[j] = coupling(_exact(c[two], c0[two]), "0", "1").kf_s_per_m
+    return LineCouplings(kb, kf, 1.0 / np.sqrt(np.diag(whole.l_h_per_m) * np.diag(c)), *_through(c, c0))
 
 
 # ---- one cut --------------------------------------------------------------------------------------------
 
 
 class _Terms(NamedTuple):
-    """One net's Kb and Kf (s/m) in a cut, and their errors."""
+    """One net's Kb and Kf (s/m) in a cut, their errors, its speed (m/s), and its ``through`` terms, the
+    first two with their errors in them (fields of :class:`Stretch`)."""
     kb: float
     kf: float
     kb_error: float
     kf_error: float
+    speed: float
+    through: float
+    through_end: float
+    through_level: float
+
+
+#: A net that a cut does not hold.
+_NONE = _Terms(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
 
 class _CutCoupling(NamedTuple):
-    """A solved cut: the victim's speed, ``unseen`` = (b + b0)/2 of the module docstring with its error,
-    whether the line has no reference, and each net's terms."""
+    """A solved cut: the victim's speed, ``unseen`` = (b/v + b0/v_min)/2 (s/m) of the module docstring with
+    its error, whether the line has no reference, each net's terms, and the ``links`` (s/m, errors in
+    them)."""
     speed_m_per_s: float
     unseen: float
     no_reference: bool
     nets: Dict[str, _Terms]
+    links: Links
 
 
-def _solve_level(cut: Cut, settings: ExtractorSettings, level: str
-                 ) -> Tuple[Dict[str, Tuple[float, float]], float, float, bool]:
-    """(Kb and Kf by net, speed, (b + b0)/2, no reference) of ``cut`` on one mesh level."""
+def _slowest(cut: Cut) -> float:
+    """1 / speed (s/m) in the cut's densest dielectric: no line there is slower."""
+    return math.sqrt(max([1.0] + [b.epsilon_r for b in cut.dielectrics]
+                         + [m.epsilon_r for m in cut.masks])) / C_VACUUM
+
+
+def _with_held(m: np.ndarray, to_held: np.ndarray, scale: float) -> np.ndarray:
+    """``m`` with one more conductor, whose charge from each line is ``to_held``: its own term ``scale`` times
+    the victim's."""
+    return np.block([[m, -to_held[:, None]], [-to_held[None, :], np.array([[scale * m[0, 0]]])]])
+
+
+class _Level(NamedTuple):
+    """A cut on one mesh level. ``nets``: Kb, Kf, speed and the three ``through`` terms; ``links``: by two
+    names in order, the victim's :data:`LINE`; the rest as :class:`_CutCoupling`."""
+    speed_m_per_s: float
+    unseen: float
+    no_reference: bool
+    nets: Dict[str, Tuple[float, ...]]
+    links: Dict[Tuple[str, str], float]
+
+
+def _solve_level(cut: Cut, settings: ExtractorSettings, level: str) -> _Level:
+    """``cut`` solved on one mesh level."""
     built = cut_cross_section(cut, settings)
     r = solve(built.section, resolved(built.section, settings.mesh).refined(COARSE_LEVELS[level]))
     c, c0 = r.c_f_per_m, r.c0_f_per_m
     ref, ref0 = r.c_to_reference_f_per_m[0], r.c0_to_reference_f_per_m[0]
-    kb, kf, speed = line_couplings(c, c0)
-    nets = {str(r.nets[j]): (max(float(kb[j]), 0.0), float(kf[j])) for j in range(1, len(r.names))}
+    k = line_couplings(c, c0)
+    speed = float(k.speed_m_per_s[0])
+    nets = {str(r.nets[j]): (max(float(k.kb[j]), 0.0), *(float(x[j]) for x in k[1:-1]))
+            for j in range(1, len(r.names))}
+    names = [LINE, *(str(r.nets[j]) for j in range(1, len(r.names)))]
+    links = {(min(a, b), max(a, b)): float(k.links_s_per_m[i, j])
+             for i, a in enumerate(names) for j, b in enumerate(names[:i])}
     net_of = {k.name: k.net for k in built.section.conductors}
     for name in built.held:                     # cut by the window's edge: a reference, read by its charge
         if net_of[name] is not None:            # (a floating island is no aggressor)
             j = r.reference_names.index(name)
             kc, kl = float(ref[j] / c[0, 0]), float(ref0[j] / c0[0, 0])
-            nets[str(net_of[name])] = (0.25 * (kc + kl), (kc - kl) / (2.0 * speed))
-    walls = [min(1.0, max(0.0, q) / (own - q)) if own > q else 1.0
-             for q, own in ((float(ref[-1]), float(c[0, 0])), (float(ref0[-1]), float(c0[0, 0])))]
-    return nets, speed, 0.5 * sum(walls), bool(ref[-1] / ref.sum() > NO_REFERENCE_BOX_SHARE)
+            # Through other lines: a line of the victim's speed, and of its impedance or a lower one where the
+            # charge it takes from the lines asks for it.
+            q, q0 = r.c_to_reference_f_per_m[:, j], r.c0_to_reference_f_per_m[:, j]
+            scale = max(1.0, 1.1 * float(q.sum()) / c[0, 0], 1.1 * float(q0.sum()) / c0[0, 0])
+            area, end, high, w = _through(_with_held(c, q, scale), _with_held(c0, q0, scale))
+            net = str(net_of[name])
+            nets[net] = (0.25 * (kc + kl), (kc - kl) / (2.0 * speed), speed, float(area[-1]), float(end[-1]),
+                         float(high[-1]))
+            links.update({(min(a, net), max(a, net)): float(x) for a, x in zip(names, w[-1])})
+    b, b0 = (min(1.0, max(0.0, q) / (own - q)) if own > q else 1.0
+             for q, own in ((float(ref[-1]), float(c[0, 0])), (float(ref0[-1]), float(c0[0, 0]))))
+    return _Level(speed, 0.5 * (b / speed + b0 * _slowest(cut)),
+                  bool(ref[-1] / ref.sum() > NO_REFERENCE_BOX_SHARE), nets, links)
+
+
+def _terms(coarse: Sequence[float], fine: Sequence[float]) -> _Terms:
+    """One net's terms from both levels' :func:`_solve_level` values."""
+    off = [QUICK_FACTOR * abs(a - b) for a, b in zip(fine, coarse)]
+    kb, kf, speed, through, end, high = fine
+    return _Terms(kb, kf, off[0], off[1], speed, through + off[3], end + off[4], high)
 
 
 def _coupling_job(cut: Cut, settings: ExtractorSettings) -> dict:
@@ -282,30 +444,35 @@ def _coupling_job(cut: Cut, settings: ExtractorSettings) -> dict:
     def both(c: Cut):
         return [_solve_level(c, settings, level) for level in LEVELS]
     try:
-        (coarse, _, wall_8h, _), (fine, speed, wall_4h, no_ref) = both(cut)
+        coarse, fine = both(cut)
     except RuntimeError as first:
         if not _extract._mesher_refused(first):
             raise
         try:                                    # once: the copper on the mesher's grid, as an extraction
-            (coarse, _, wall_8h, _), (fine, speed, wall_4h, no_ref) = both(_extract._snapped(cut.oriented()))
+            coarse, fine = both(_extract._snapped(cut.oriented()))
         except (ValueError, RuntimeError):
             raise first from None
-    return {"speed_m_per_s": speed, "no_reference": no_ref,
-            "unseen": min(1.0, wall_4h + QUICK_FACTOR * abs(wall_4h - wall_8h)),
-            "nets": {n: [kb, kf, QUICK_FACTOR * abs(kb - coarse[n][0]), QUICK_FACTOR * abs(kf - coarse[n][1])]
-                     for n, (kb, kf) in fine.items()}}
+    links = {ab: w + QUICK_FACTOR * abs(w - coarse.links[ab]) for ab, w in fine.links.items()}
+    return {"speed_m_per_s": fine.speed_m_per_s, "no_reference": fine.no_reference,
+            "unseen": min(_slowest(cut), fine.unseen + QUICK_FACTOR * abs(fine.unseen - coarse.unseen)),
+            "nets": {n: list(_terms(coarse.nets[n], mine)) for n, mine in fine.nets.items()},
+            "links": [[a, b, w] for (a, b), w in links.items() if w * fine.speed_m_per_s >= LINK_LIMIT]}
 
 
 def _stored(d: Optional[dict]) -> Optional[_CutCoupling]:
     """A cache entry's coupling, None when it is not one (a miss)."""
     try:
         nets = {str(n): _Terms(*(float(x) for x in v)) for n, v in d["nets"].items()}     # type: ignore[index]
+        links: Links = {}
+        for a, b, w in d["links"]:                                                        # type: ignore[index]
+            links.setdefault(str(a), {})[str(b)] = links.setdefault(str(b), {})[str(a)] = float(w)
         out = _CutCoupling(float(d["speed_m_per_s"]), float(d["unseen"]),                 # type: ignore[index]
-                           bool(d["no_reference"]), nets)                                 # type: ignore[index]
+                           bool(d["no_reference"]), nets, links)                          # type: ignore[index]
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
-    ok = out.speed_m_per_s > 0 and 0.0 <= out.unseen <= 1.0 and all(
-        math.isfinite(x) for t in nets.values() for x in t)
+    ok = out.speed_m_per_s > 0 and 0.0 <= out.unseen < math.inf and all(
+        t.speed > 0 and all(math.isfinite(x) for x in t) for t in nets.values()) and all(
+        math.isfinite(w) for mine in links.values() for w in mine.values())
     return out if ok else None
 
 
@@ -361,21 +528,23 @@ def _workers(asked: int, cuts: Sequence[Cut], settings: ExtractorSettings) -> in
 
 
 class _Piece(NamedTuple):
-    """A piece of a section taken with its middle cut (mm along its leg); ``off``: by net, how far Kb and Kf
-    moved when the piece twice as long was halved."""
+    """A piece of a section taken with its middle cut (mm along its leg); ``off``: by net, how far Kb, Kf,
+    A and |S_end| moved when the piece twice as long was halved."""
     start_mm: float
     end_mm: float
     cut: Cut
-    off: Mapping[str, Tuple[float, float]] = {}
+    off: Mapping[str, Tuple[float, ...]] = {}
 
 
-def _halved(whole: _CutCoupling, halves: Sequence[_CutCoupling]) -> Dict[str, Tuple[float, float]]:
-    """By net, the change of Kb and Kf from a piece's middle cut to the mean of its halves' middle cuts."""
-    none = _Terms(0.0, 0.0, 0.0, 0.0)
+def _halved(whole: _CutCoupling, halves: Sequence[_CutCoupling]) -> Dict[str, Tuple[float, ...]]:
+    """By net, the change of Kb, Kf, A and |S_end| from a piece's middle cut to the mean of its
+    halves' middle cuts."""
     out = {}
     for net in {n for got in (whole, *halves) for n in got.nets}:
-        w, a, b = (got.nets.get(net, none) for got in (whole, *halves))
-        out[net] = (abs((a.kb + b.kb) / 2 - w.kb), abs((a.kf + b.kf) / 2 - w.kf))
+        w, a, b = (got.nets.get(net, _NONE) for got in (whole, *halves))
+        out[net] = tuple(abs((y + z) / 2 - x) for x, y, z in (
+            (w.kb, a.kb, b.kb), (w.kf, a.kf, b.kf), (w.through, a.through, b.through),
+            (w.through_end, a.through_end, b.through_end)))
     return out
 
 
@@ -414,7 +583,7 @@ def _pieces(cutters: Sequence[PathCutter], sections: Sequence[Sequence[Section]]
             length = 1e-3 * (p.end_mm - p.start_mm)
             rough = not known or any(
                 max(dkb * min(1.0, 2.0 * length / (whole.speed_m_per_s * rise_s)),      # type: ignore[union-attr]
-                    dkf * length / rise_s) > limit for dkb, dkf in off.values())
+                    dkf * length / rise_s) > limit for dkb, dkf, *_ in off.values())
             if rough and depth < MAX_HALVINGS and p.end_mm - p.start_mm >= 2.0 * shortest:
                 again += [(i, k, h) for h in two]
             else:
@@ -456,12 +625,13 @@ def _mean(stretches: Sequence[Stretch], k: int) -> float:
 
 
 def _span(leg: int, layer: str, net: str, solved: Sequence[Tuple[_Piece, _CutCoupling]]) -> _Span:
-    none = _Terms(0.0, 0.0, 0.0, 0.0)
     stretches, errors = [], []
     for p, got in solved:
-        t, (dkb, dkf) = got.nets.get(net, none), p.off.get(net, (0.0, 0.0))
-        stretches.append(Stretch(p.start_mm, p.end_mm, t.kb, t.kf, got.speed_m_per_s))
-        errors.append(Stretch(p.start_mm, p.end_mm, t.kb_error + dkb, t.kf_error + dkf, got.speed_m_per_s))
+        t, (dkb, dkf, darea, dend) = got.nets.get(net, _NONE), p.off.get(net, (0.0, 0.0, 0.0, 0.0))
+        s = Stretch(p.start_mm, p.end_mm, t.kb, t.kf, got.speed_m_per_s, t.speed or None, t.through + darea,
+                    t.through_end + dend, t.through_level)
+        stretches.append(s)
+        errors.append(s._replace(kb=t.kb_error + dkb, kf_s_per_m=t.kf_error + dkf))
     return _Span(leg, layer, min(_gap_mm(p.cut, net) for p, got in solved if net in got.nets),
                  tuple(stretches), tuple(errors))
 
@@ -567,7 +737,7 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
             offsets[i] = at if offsets[i] is None else offsets[i]
             at += walks[i].track_length_mm
     spans: Dict[str, List[_Span]] = {}
-    unseen_s = [0.0] * len(walks)               # per leg: the sum of (b + b0)/2 x delay (s)
+    unseen_s = [0.0] * len(walks)               # per leg: the sum of (b/v + b0/v_min)/2 x length (s)
     unreliable, lost_mm = set(), 0.0
     for i, w in enumerate(walks):
         for s, mine in zip(w.sections, pieces[i]):
@@ -577,23 +747,31 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
                 got = done.get(p.cut.key)
                 if got is None:                 # nothing known: the whole charge, at the slowest speed
                     lost_mm += length
-                    slow = math.sqrt(max([1.0] + [b.epsilon_r for b in p.cut.dielectrics]
-                                         + [m.epsilon_r for m in p.cut.masks]))
-                    unseen_s[i] += 1e-3 * length * slow / C_VACUUM
+                    unseen_s[i] += 1e-3 * length * _slowest(p.cut)
                     continue
-                unseen_s[i] += got.unseen * 1e-3 * length / got.speed_m_per_s
+                unseen_s[i] += got.unseen * 1e-3 * length
                 if got.no_reference:
                     unreliable |= set(got.nets)
             for net in sorted({n for _, got in solved for n in got.nets} - own):
                 spans.setdefault(net, []).append(_span(i, s.layer, net, solved))
+
+    linked: List[Links] = []                    # per route: the links x length (s)
+    for r in routes:
+        total: Links = {}
+        for p in (p for i in r for mine in pieces[i] for p in mine if p.cut.key in done):
+            for a, with_a in done[p.cut.key].links.items():
+                row = total.setdefault(a, {})
+                for b, w in with_a.items():
+                    row[b] = row.get(b, 0.0) + w * 1e-3 * (p.end_mm - p.start_mm)
+        linked.append(total)
 
     items: List[AggressorEstimate] = []
     under_v, n_under = 0.0, 0
     for net, mine in spans.items():
         channel = channels.get(net)
         drive = drives[channel] if channel is not None else unknown
-        near = far = near_error = far_error = 0.0
-        for r in routes:
+        near = far = near_error = far_error = above = 0.0
+        for r, links in zip(routes, linked):
             line, errors, at = [], [], 0.0
             for i in r:
                 for sp in mine:
@@ -605,6 +783,10 @@ def rank_aggressors(victim_cutters: Sequence[PathCutter], victim_drive: Drive, *
             far = max(far, fext_peak_v(line, drive), key=abs)
             near_error = max(near_error, next_peak_v(errors, drive))
             far_error = max(far_error, fext_peak_v(errors, drive))
+            above = max(above, through_peak_v(line, drive) - abs(fext_peak_v(line, drive)), relayed_peak_v(
+                links, net, max((s.through_level for s in line), default=0.0), drive))
+        second = near * near / drive.swing_v
+        near_error, far_error = near_error + above + second, max(far_error, above) + second
         peak, error = max(near, abs(far)), max(near_error, far_error)
         felt = [sp for sp in mine if max(s.kb for s in sp.stretches) >= settings.kb_limit]
         if not felt and net not in quiet:
