@@ -29,9 +29,16 @@
     coppernicus si solve PROJECT [--channel NAME ...] [--out DIR] [--workers N] [--json]
                              [--html [PATH]] [--csv PATH] [--confirm-large] [-v]
                                                 the SI channels' waveforms, measured and judged
-    coppernicus si export PROJECT --spice PATH [--channel NAME] [--corner NAME] [--workers N]
+    coppernicus si export PROJECT --spice PATH [--channel NAME | --group NAME | --pair NAME]
+                              [--corner NAME] [--workers N]
                               [--confirm-large] [--json] [-v]
                                                 a channel's circuit as an ngspice netlist
+    coppernicus si crosstalk PROJECT [--group NAME] [--find-only] [--quick | --super-quick] [--json]
+                             [--out DIR] [--workers N] [--html [PATH]] [--confirm-large] [-v]
+                                                the noise coupled into each victim line
+    coppernicus si pair PROJECT [--pair NAME] [--extract-only] [--quick | --super-quick] [--json]
+                             [--out DIR] [--workers N] [--html [PATH]] [--confirm-large] [-v]
+                                                differential pairs: Zdiff, Zcm, skew, waveforms
     coppernicus si sweep PROJECT [--channel NAME] [--kind KIND ...] [--out DIR] [--workers N] [--json]
                              [--html [PATH]] [--csv PATH] [--confirm-large] [-v]
                                                 a channel solved per sweep value, compared
@@ -1098,6 +1105,68 @@ def _cmd_si_sweep(args) -> int:
     return _exit_for_si(doc)
 
 
+def _cmd_si_crosstalk(args) -> int:
+    """``si crosstalk PROJECT``: the noise on the victim of each ``si: crosstalk:`` group, or of
+    ``--group`` (``coppernicus.service.si_crosstalk.solve_crosstalk``)."""
+    from coppernicus import report
+    from coppernicus.crosstalk_results import crosstalk_text
+    from coppernicus.service.si_crosstalk import solve_crosstalk
+    return _run_si_coupled(args, "crosstalk", solve_crosstalk, crosstalk_text,
+                           report.write_si_crosstalk_report,
+                           {"group": args.group, "find_only": args.find_only})
+
+
+def _cmd_si_pair(args) -> int:
+    """``si pair PROJECT``: each ``si: pairs:`` entry, or ``--pair``
+    (``coppernicus.service.si_pair.solve_pair``)."""
+    from coppernicus import report
+    from coppernicus.pair_results import pair_text
+    from coppernicus.service.si_pair import solve_pair
+    return _run_si_coupled(args, "pair", solve_pair, pair_text, report.write_si_pair_report,
+                           {"pair": args.pair, "extract_only": args.extract_only})
+
+
+def _run_si_coupled(args, kind: str, solve, text, write_report, only: dict) -> int:
+    """``si crosstalk`` and ``si pair``: ``solve`` (the service) with the options of ``si solve``, its
+    document as text or ``--json``, ``--html`` the offline report. Exit codes: as ``si solve``'s."""
+    from coppernicus.service import ServiceError
+    if args.html and Path(args.html).suffix.lower() not in (".html", ".htm"):   # never the project
+        return _fail(args, "invalid_input", f"{Path(args.html).name}: --html writes only a file named "
+                     "*.html or *.htm (checked before the solve)", "give a path ending in .html")
+    stream = sys.stderr if args.json else sys.stdout
+    out_dir = Path(args.out) if args.out else Path(args.project).resolve().parent / "results"
+    progress = (lambda m: print(f"    … {m}", file=stream, flush=True)) if args.verbose else None
+
+    def said(name, estimate):
+        print(f"Estimate: {estimate['text']}", file=stream, flush=True)
+    try:
+        _super_quick_notice(args, stream)
+        doc = solve(args.project, **only, confirm_large=args.confirm_large, quick=args.quick,
+                    super_quick=args.super_quick, workers=args.workers, progress=progress,
+                    out_dir=out_dir, said=said)
+        if args.html is not None:
+            from coppernicus.maps import safe_file_name
+            html_path = (Path(args.html) if args.html
+                         else out_dir / f"{safe_file_name(Path(args.project).stem)}_si_{kind}_report.html")
+            doc["report_file"] = write_report(doc, html_path, project=doc["project"],
+                                              board_name=doc.get("board", "")).resolve().as_posix()
+    except ServiceError as e:
+        code = _fail(args, e.code, e.message, e.hint)
+        _model_hint(e)
+        return EXIT_NOT_JUDGED if e.code == "si_ibis_not_in_library" else code     # as si solve
+    except OSError as e:
+        return _fail(args, "invalid_input", f"cannot write the report: {e.strerror or e}",
+                     "choose another --html path")
+    if args.json:
+        _print_json(doc)
+    else:
+        print("\n".join(text(doc)))
+        for key, label in (("summary_file", "Summary"), ("report_file", "Report")):
+            if doc.get(key):
+                print(f"{label}: {doc[key]}")
+    return _exit_for_si(doc)
+
+
 def _cmd_si_export(args) -> int:
     """``si export PROJECT --spice PATH``: :func:`coppernicus.service.si.si_export_spice`."""
     from coppernicus.service import ServiceError
@@ -1107,7 +1176,8 @@ def _cmd_si_export(args) -> int:
     try:
         doc = service.si_export_spice(args.project, args.channel, args.spice, corner=args.corner,
                                       confirm_large=args.confirm_large, workers=args.workers,
-                                      progress=progress, target_pct=args.target)
+                                      progress=progress, target_pct=args.target,
+                                      group=args.group, pair=args.pair)
     except ServiceError as e:
         code = _fail(args, e.code, e.message, e.hint)
         _model_hint(e)
@@ -1510,8 +1580,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mesher", metavar="{triangle,rust}", help=MESHER_HELP)
     p.set_defaults(func=_cmd_thermal_transient)
 
-    p = sub.add_parser("si", help="signal integrity (0.6): propose a channel, extract its lines, solve, "
-                                  "sweep and export it, manage the IBIS library")
+    p = sub.add_parser("si", help="signal integrity: propose a channel, extract its lines, solve, "
+                                  "sweep and export it, crosstalk and differential pairs (0.7), manage "
+                                  "the IBIS library")
     si = p.add_subparsers(dest="si_command")
     p.set_defaults(func=_cmd_si_usage, si_parser=p)
     _add_si_ibis_parsers(si)                     # si ibis import|list|library (3.5), inspect (3.4)
@@ -1601,7 +1672,10 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("project")
     q.add_argument("--spice", required=True, metavar="PATH",
                    help="the netlist file to write (.cir, .sp or .spice; replaced if it exists)")
-    q.add_argument("--channel", metavar="NAME", help="the channel (needed when the project has several)")
+    what = q.add_mutually_exclusive_group()
+    what.add_argument("--channel", metavar="NAME", help="the channel (needed when the project has several)")
+    what.add_argument("--group", metavar="NAME", help="a crosstalk group of si: crosstalk:")
+    what.add_argument("--pair", metavar="NAME", help="a differential pair of si: pairs:")
     q.add_argument("--corner", default=None, help="the corner (default: typ for a channel with an IBIS end, "
                                                   "nominal for simple models)")
     q.add_argument("--confirm-large", action="store_true",
@@ -1662,7 +1736,46 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--json", action="store_true",
                    help="print the JSON document on stdout (for scripts and agents)")
     q.set_defaults(func=_cmd_si_sweep)
+    _add_si_coupled_parsers(si)
     return ap
+
+
+def _add_si_coupled_parsers(si) -> None:
+    """``si crosstalk`` and ``si pair`` (0.7)."""
+    levels = (" Levels: full (the default), --quick and --super-quick; there is no accuracy target "
+              "(the 5 % target of si solve is refused here).")
+    for name, func, item, flag, helped, item_help, flag_help in (
+            ("crosstalk", _cmd_si_crosstalk, "--group", "--find-only",
+             "the noise neighbouring lines couple into a victim line, for each si: crosstalk: group",
+             "the group to run (default: all)",
+             "find and rank the neighbours only: no transient, nothing judged"),
+            ("pair", _cmd_si_pair, "--pair", "--extract-only",
+             "differential pairs: Zdiff, Zcm, skew and waveforms, for each si: pairs: entry",
+             "the pair to run (default: all)", "the line constants only: no transient")):
+        q = si.add_parser(name, help=helped, description=helped[0].upper() + helped[1:] + "." + levels,
+                          epilog=SI_SOLVE_EXIT_CODES)
+        q.add_argument("project")
+        q.add_argument(item, metavar="NAME", help=item_help)
+        q.add_argument(flag, action="store_true", help=flag_help)
+        q.add_argument("--out",
+                       help="folder for the CSVs, PNGs and summary (default: results/ next to the project)")
+        q.add_argument("--html", nargs="?", const="", default=None, metavar="PATH",
+                       help="also write an offline HTML report (a .html or .htm file; default path: "
+                            f"<out>/<project>_si_{name}_report.html)")
+        q.add_argument("--confirm-large", action="store_true",
+                       help="solve even when the estimate exceeds this machine's memory or the run "
+                            "budget's steps")
+        q.add_argument("--workers", type=int, metavar="N",
+                       help="processes for the cuts to solve (as si extract)")
+        level = q.add_mutually_exclusive_group()
+        level.add_argument("--quick", action="store_true",
+                           help="the quick level: coarser solves, a pessimistic estimated error")
+        level.add_argument("--super-quick", action="store_true",
+                           help="the super quick level: indicative values only, no verdict; not with --quick")
+        q.add_argument("-v", "--verbose", action="store_true", help="show each stage")
+        q.add_argument("--json", action="store_true",
+                       help="print the JSON document on stdout (for scripts and agents)")
+        q.set_defaults(func=func)
 
 
 def _utf8_output() -> None:
