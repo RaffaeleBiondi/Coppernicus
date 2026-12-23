@@ -90,7 +90,8 @@ ASSUMPTIONS: Tuple[str, ...] = (
     "crosstalk verdicts: at the victim's receivers only, against the thresholds that judge a solve (IBIS "
     "Vinl/Vinh, a preset the user chose or the user's) and the user's limits.noise_peak_v",
     "a fail needs the value less its errors (coupling, joining, step, hidden aggressors) beyond the limit; "
-    "a pass needs everything added inside it (the errors, neighbours not simulated, copper not looked at), every "
+    "a pass needs everything added inside it (the errors, neighbours not simulated, copper not looked at), "
+    "every "
     "neighbour's drive confirmed and every error reliable; anything between is not judged",
     "the neighbours not simulated are added at their full estimates, as if all peaked together with the "
     "simulated noise; nets the user declared quiet are listed and not added",
@@ -387,8 +388,9 @@ def judge_group(group: Mapping[str, Any], thresholds: Mapping[str, Mapping[str, 
                 limit_v: Optional[float] = None, *, super_quick: bool = False
                 ) -> Tuple[List[NoiseVerdict], Optional[Dict[str, Any]], Optional[NoiseParts]]:
     """(entries, worst, its noise) of a group in the document's shape (``name``, ``victim``, ``aggressors``,
-    ``runs``, ``left_out_total_v``, ``unseen_bound_v``, ``doubts``), judged with ``thresholds`` (corner ->
-    receiver -> its thresholds). ``worst``: the run and receiver with the largest simulated peak towards the threshold.
+    ``runs``, ``left_out_total_v``, ``unseen_bound_v``, ``doubts``), judged with
+    ``thresholds`` (corner -> receiver -> its thresholds). ``worst``: the run and receiver with the largest
+    simulated peak towards the threshold.
     With no run, or a receiver a run does not have, its entries are not judged."""
     receivers, runs = group["victim"]["receivers"], group["runs"]
     if not runs:

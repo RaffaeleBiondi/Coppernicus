@@ -124,7 +124,8 @@ def test_super_quick_is_never_judged_and_does_not_hint_the_outcome(simulated):
 
 @pytest.mark.parametrize("change", [
     {"coupling": None}, {"step": None}, {"merge": None}, {"hidden": None}, {"left_out": None},
-    {"unseen": None}, {"left_out": float("nan")}, {"unseen": float("inf")}, {"level": float("nan")}, {"ended": False}, {"doubts": ["AGG3: doubt"]}])
+    {"unseen": None}, {"left_out": float("nan")}, {"unseen": float("inf")},
+    {"level": float("nan")}, {"ended": False}, {"doubts": ["AGG3: doubt"]}])
 def test_anything_unknown_or_doubtful_holds_a_pass_back(change):
     assert _one(0.1).verdict == PASS
     v = _one(0.1, **change)
