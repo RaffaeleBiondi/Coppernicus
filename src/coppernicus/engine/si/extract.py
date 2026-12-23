@@ -191,6 +191,7 @@ from coppernicus.engine.si.sections import (
     SectionIssue,
     Spans,
     check_cancelled,
+    line_heights,
 )
 from coppernicus.engine.si.skin_situations import vacuum_cut
 from coppernicus.engine.si.solve_memory import cut_bytes, skin_bytes
@@ -394,6 +395,14 @@ SUPER_QUICK_VARIATION_LIMIT_PCT = 2.0
 #: The issue of a super quick section whose fixed window cuts copper of another net within d_rel (held at 0 V
 #: in the cut; the full and quick levels grow the window instead).
 SUPER_QUICK_WINDOW = "super_quick_window"
+#: The issue (one per path) of a line that faces a plane further away than the next copper layer, where the
+#: level looked for copper beside it less than 30 heights over that plane away, or that faces no plane.
+FAR_PLANE_WINDOW = "far_plane_window"
+#: What such a line's level left out, measured on synthetic microstrips with the plane 2 to 6 gaps away: the
+#: super quick level (the starting window only), a level with the probe on (up to the doubled window), the
+#: accuracy target and the quick level with the probe off (the starting window, d_rel known).
+FAR_PLANE_MISSED = {"super quick": "a Kb of 0.006 at 5 heights", "probed": "a Kb of 0.0017 at 11 heights",
+                    "target": "a Kb of 0.0023 at 10 heights", "not probed": "a Kb of 0.0013 at 14 heights"}
 #: The accuracy target (owner decisions 2026-12-16, 0.6.x Task 3.2; ``ExtractorSettings.target_pct``, the
 #: project's ``si.options.target_pct``): the stated error bound (%) of each cell's Z0 and delay. First
 #: version: 5 % only (the 2 and 1 % targets need a finer profile and full-accuracy representatives: not
@@ -2504,7 +2513,8 @@ def _fixed_windows(cutter: PathCutter, sections: Sequence[Section], window_mm: O
     ``window_mm``), no growth and no probe (no walk beyond the base one: the section's own cuts). Copper of
     another net or a floating island that the window's edge cuts within d_rel of the line (without d_rel:
     anywhere) is held at 0 V in the cut, as at any window; here it is a :data:`SUPER_QUICK_WINDOW` issue
-    (``left``), the full and quick levels growing the window instead. As :func:`_grow_all`'s rows."""
+    (``left``), the full and quick levels growing the window instead. As
+    :func:`_grow_all`'s rows."""
     rows: List[Tuple[Section, float, Optional[_Window], Optional[Exception]]] = []
     for s in sections:
         runner.check()
@@ -2523,6 +2533,48 @@ def _fixed_windows(cutter: PathCutter, sections: Sequence[Section], window_mm: O
                                     probed=False),
                      None))
     return rows
+
+
+def _far_plane_issue(cutter: PathCutter, segments: Sequence["LineSegment"], settings: ExtractorSettings
+                     ) -> List[ExtractIssue]:
+    """The :data:`FAR_PLANE_WINDOW` issue of a path's final ``segments``, if any: the length where the plane
+    is too far for how far the level looked (the window; twice it where the coupling beyond was probed), and
+    where there is none. A stretch over the clearance hole of one via is left out
+    (:class:`~coppernicus.engine.si.sections.ViaRim`)."""
+    far = none = height = 0.0
+    looked, kinds = math.inf, set()
+    heights = [h for h in line_heights(cutter, (cutter.net,)) if not h.bare_rim]
+    level = ("super quick" if settings.super_quick else "target" if settings.target_pct is not None
+             else "quick" if settings.quick else "full")
+    for g in segments:
+        next_layer = cutter.layer_window_mm(g.layer_id) * (1.0 + 1e-3)
+        seen = g.window_mm * (2.0 if g.beyond_probed else 1.0)
+        for h in heights:
+            length = min(g.end_mm, h.end_mm) - max(g.start_mm, h.start_mm)
+            need = DEFAULT_WINDOW_H_FACTOR * h.height_mm
+            if length <= 0.0:
+                continue
+            if not h.found:
+                none += length
+            elif need > next_layer and need > seen * (1.0 + 1e-3):
+                far, height = far + length, max(height, h.height_mm)
+                looked = min(looked, seen / h.height_mm)
+                kinds.add("probed" if g.beyond_probed else
+                          level if level in FAR_PLANE_MISSED else "not probed")
+    parts = []
+    if far:
+        parts.append(f"over {far:.3f} mm the plane the line faces is up to {height:.3g} mm away, further "
+                     "than the next copper layer, and copper beside the line was looked for only up to "
+                     f"{looked:.3g} times that distance, not {DEFAULT_WINDOW_H_FACTOR:g} (missed on "
+                     f"synthetic lines: {', '.join(FAR_PLANE_MISSED[k] for k in sorted(kinds))}); a "
+                     f"window_mm of {DEFAULT_WINDOW_H_FACTOR * height:.3g} looks that far")
+    if none:
+        parts.append(f"over {none:.3f} mm the line faces no plane: how far copper beside it couples is not "
+                     "known")
+    if not parts:
+        return []
+    name = "accuracy target" if level == "target" else level
+    return [ExtractIssue(FAR_PLANE_WINDOW, f"{name} level, coupling window: " + "; ".join(parts))]
 
 
 def _near_signature(cut: Cut, d_rel_mm: float) -> tuple:
@@ -3888,6 +3940,7 @@ def _extract_channel(board: Union[Board, BoardSnapshot], graph: NetGraph, path: 
     if fallback is not None:
         warnings.append(fallback)
         assumptions.append(fallback)
+    issues += _far_plane_issue(cutter, segments, settings)
     return ChannelExtraction(
         net=base.net, sections=whole, segments=tuple(segments), regions=base.regions, cuts=dict(extracted),
         issues=tuple(issues), assumptions=tuple(assumptions), warnings=tuple(warnings),
@@ -4812,6 +4865,7 @@ def _extract_cells(cutter: PathCutter, base: ChannelSections, relevance: Dict[tu
                             for c, members in enumerate(cells) for i in members if values[i] is not None),
            "profile_variation_pct": tuple(flat[i][1].variation_pct for members in cells for i in members
                                           if values[i] is not None)}
+    issues += _far_plane_issue(cutter, segments, settings)
     return ChannelExtraction(
         net=base.net, sections=base, segments=tuple(segments), regions=base.regions, cuts=dict(extracted),
         issues=tuple(issues), assumptions=tuple(assumptions), warnings=tuple(warnings), timing_s=timing,

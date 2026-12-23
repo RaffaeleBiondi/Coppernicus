@@ -184,3 +184,52 @@ def test_coupling_errors_hold_for_every_corner_of_the_terms_errors():
         worst_kf = max(worst_kf, abs(k.kf_s_per_m - got.kf_s_per_m))
     assert worst_kb <= got.kb_error <= 1.1 * worst_kb
     assert worst_kf <= got.kf_error_s_per_m <= 1.2 * worst_kf
+
+
+def _synthetic(er: float, n: int = 3, gaps=(-20.0, -4.0)):
+    """n lines over two meshes ("2h", "4h"), C = er C0."""
+    def c0(scale):
+        off = {1: gaps[0], 2: gaps[1]}
+        return 1e-12 * np.array([[(100.0 + 7 * i) * scale if i == j else off[abs(i - j)] * scale ** 2
+                                  for j in range(n)] for i in range(n)])
+    by0 = {"2h": c0(1.0), "4h": c0(1.02)}
+    features = E.CutFeatures(1.0, False, 0, 1, True, (0.0,) * n, (0.0,) * n)
+    return {k: er * m for k, m in by0.items()}, by0, features
+
+
+def test_two_lines_in_one_dielectric_have_no_kf_error():
+    """L C = mu eps I at every mesh level: the errors of Cm and Lm cancel, unequal lines too."""
+    c, c0, features = _synthetic(4.3, 2)
+    got = E.matrix_errors(c, c0, "quick", features)
+    slow = np.sqrt(np.diag(got.l_h_per_m) * np.diag(got.c_f_per_m))
+    assert 0 < got.kf_error_s_per_m[0, 1] <= 2 * E.KF_ROUNDING * slow.max()
+    assert abs(E.kf_matrix(got.l_h_per_m, got.c_f_per_m)[0, 1]) <= got.kf_error_s_per_m[0, 1]
+    mixed = {k: m * np.array([[1.0, 0.98], [0.98, 1.0]]) for k, m in c.items()}
+    other = E.matrix_errors(mixed, c0, "quick", features)
+    independent = E._kf_independent(other.l_h_per_m, other.c_f_per_m, other.l_error_h_per_m,
+                                    other.c_error_f_per_m)
+    assert other.kf_error_s_per_m[0, 1] >= E.KF_SHARE * independent[0, 1] > 1e4 * got.kf_error_s_per_m[0, 1]
+
+
+def test_kf_error_from_c_alone_is_the_worst_corner_of_c_s_errors():
+    c, c0, _ = _synthetic(4.3)
+    c, ell = c["2h"], E._inductance(c0["2h"])
+    dc = 1e-4 * np.abs(c)
+    stated, worst = E._kf_from_c(ell, c, dc), np.zeros((3, 3))
+    pairs = [(i, j) for i in range(3) for j in range(i, 3)]
+    for signs in itertools.product((-1.0, 1.0), repeat=len(pairs)):
+        d = np.zeros((3, 3))
+        for (i, j), s in zip(pairs, signs):
+            d[i, j] = d[j, i] = s * dc[i, j]
+        moved = E.kf_matrix(E._inductance((c + d) / 4.3), c + d)
+        worst = np.maximum(worst, np.abs(moved - E.kf_matrix(ell, c)))
+    off = ~np.eye(3, dtype=bool)
+    assert worst[off] == pytest.approx(stated[off], rel=0.01)
+
+
+@pytest.mark.parametrize("i", CUTS)
+@pytest.mark.parametrize("level", ["full", "quick"])
+def test_the_kf_error_is_never_above_the_independent_one(i, level):
+    got = _errors(i, level)
+    most = E._kf_independent(got.l_h_per_m, got.c_f_per_m, got.l_error_h_per_m, got.c_error_f_per_m)
+    assert np.all(got.kf_error_s_per_m <= most * (1 + 1e-6)) and np.all(np.diag(got.kf_error_s_per_m) == 0)

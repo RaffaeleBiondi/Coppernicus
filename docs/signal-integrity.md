@@ -924,6 +924,24 @@ walks the whole path at a wider window. A section that reaches the cap stops the
 copper beyond it is not checked, and one warning per channel says how many sections reached it, the
 window reached per layer, and that raising `max_window_factor` checks it. It is never a fail.
 
+The nearest dielectric height is the distance to the next copper layer, which may be empty where the
+line runs. When the plane the line faces is further away, the window covers fewer of its real heights:
+one `far_plane_window` issue per path gives the length where the level looked for copper less than 30
+real heights away (as far as the window; twice as far where the coupling beyond it was probed), and the
+length where the line faces no plane at all. Measured on synthetic microstrips, what was left out had a
+Kb of 0.006 at 5 heights (super quick), 0.0017 at 11 (quick, probed), 0.0023 at 10 (accuracy target)
+and 0.0013 at 14 (quick, not probed); the full level probes as far as the quick one. The issue is a
+warning and changes no value; the `window_mm` it names looks far enough. A stretch over the clearance
+hole of one via, of any net, is not counted.
+
+A plane is open around every via that goes through it. Where the line passes over such a hole, for a few
+tenths of a millimetre, the copper of a net that is not in `reference_nets` can be the first one below it. That
+does not stop the run, and the net is not taken as a reference: one warning per channel gives the nets, the
+number of places and their length. It holds only for the closed hole of one via, and for no more than the
+hole's own size. Holes grown together, a slot, a plane's end or a plane of the other net stop the run
+(`si_not_confirmed`) until the net is confirmed or moved. In the coupled runs such a stretch is in no coupled
+section, as at a via; the crosstalk adds its noise to the estimate for the pads and vias.
+
 ### Time step
 
 The start step is h0 = min(t_r / 20, the shortest line delay) × `timestep_factor` (rule B of the

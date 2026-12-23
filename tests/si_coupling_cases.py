@@ -17,7 +17,13 @@ from typing import Dict, List, Mapping, NamedTuple, Optional, Tuple
 import numpy as np
 from scipy.constants import epsilon_0, mu_0
 
-from coppernicus.engine.si.coupling_error import CutFeatures, MatrixErrors, coupling_terms, cut_features
+from coppernicus.engine.si.coupling_error import (
+    CutFeatures,
+    MatrixErrors,
+    coupling_terms,
+    cut_features,
+    kf_matrix,
+)
 from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR
 from coppernicus.engine.si.xsection import (
     Conductor,
@@ -206,6 +212,51 @@ def broken_plane_specs(count: int = 72, seed: int = 7) -> List[Spec]:
     return out
 
 
+def core_prepreg_specs(count: int = 60, seed: int = 7) -> List[Spec]:
+    """Dense inner layers: striplines of 2 to 5 lines at a small pitch between a core and a prepreg of near
+    but different Er."""
+    out = []
+    for i in range(count):
+        r = random.Random(f"{seed}/core/{i}")
+        n = 2 + i % 4
+        w = round(r.uniform(0.09, 0.2), 3)
+        same = r.random() < 0.7
+        out.append(Spec(
+            name=f"core{i:03d}", kind="stripline",
+            widths_mm=tuple(w if same else round(w * r.uniform(0.8, 1.6), 3) for _ in range(n)),
+            gaps_mm=(round(w * r.uniform(0.7, 3.0), 3),) * (n - 1),
+            below_mm=r.choice((0.1, 0.13, 0.2, 0.3)), above_mm=r.choice((0.1, 0.2, 0.36, 0.5)),
+            thickness_mm=r.choice((0.015, 0.03)), er_below=round(r.uniform(4.2, 4.7), 2),
+            er_above=round(r.uniform(3.6, 4.3), 2), etch=r.choice((0.0, 0.7)),
+            pour=r.choice(("", "", "left", "both")), beside_mm=round(w * r.uniform(1.0, 3.0), 3)))
+    return out
+
+
+def fresh_specs(count: int = 48) -> List[Spec]:
+    """:func:`specs` of another seed."""
+    return [replace(s, name=f"fresh-{s.name}") for s in specs(count, 11)]
+
+
+def held_out_specs(count: int = 108) -> List[Spec]:
+    """Cuts to check the Kf error's constants, frozen before these were solved: never to be tuned on. Of a new
+    seed of :func:`specs`, in turn: a broadside cut of two Er with a guard track, one without, a stripline of
+    two Er, and a cut of any kind."""
+    def guard(s: Spec) -> bool:
+        return s.pour == "guard" and len(s.widths_mm) > 2          # a broadside row of one has no gap for it
+
+    pool = specs(40 * max(count, 108), 23)
+    mixed = [s for s in pool if s.er_below != s.er_above]
+    broad = [s for s in mixed if s.kind == "broadside"]
+    kinds = ([s for s in broad if guard(s)], [s for s in broad if not guard(s)],
+             [s for s in mixed if s.kind == "stripline"], pool)
+    out, used = [], set()
+    for i in range(count):
+        s = next(s for s in kinds[i % 4] if s.name not in used)
+        used.add(s.name)
+        out.append(replace(s, name=f"held-{s.name}"))
+    return out
+
+
 # ---- solves, truth and comparison ------------------------------------------------------------------------
 
 #: The mesh levels by name: the refinement of the finest mesh of the full extraction ("h").
@@ -275,6 +326,7 @@ def compared(stated: MatrixErrors, true: Truth) -> List[Tuple[str, float, float]
                 out.append((f"{what} {'self' if i == j else 'mutual'} {i}{j}", float(error[i, j]),
                             float(abs(value[i, j] - ref[i, j]))))
     zero = np.zeros((n, n))
+    kf_off = np.abs(kf_matrix(stated.l_h_per_m, stated.c_f_per_m) - kf_matrix(true.l, true.c))
     for i in range(n):
         for j in range(n):
             if i != j:
@@ -282,5 +334,5 @@ def compared(stated: MatrixErrors, true: Truth) -> List[Tuple[str, float, float]
                                      stated.c_error_f_per_m)
                 ref = coupling_terms(true.l, true.c, i, j, zero, zero)
                 out.append((f"Kb {i}{j}", got.kb_error, abs(got.kb - ref.kb)))
-                out.append((f"Kf {i}{j}", got.kf_error_s_per_m, abs(got.kf_s_per_m - ref.kf_s_per_m)))
+                out.append((f"Kf {i}{j}", float(stated.kf_error_s_per_m[i, j]), float(kf_off[i, j])))
     return out

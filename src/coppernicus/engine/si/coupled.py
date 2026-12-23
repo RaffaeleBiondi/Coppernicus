@@ -16,10 +16,13 @@ Geometry (:func:`coupled_geometry`)
     within :data:`MAX_ANGLE_DEG` of the first member's direction; steeper copper is a crossing: listed, not
     coupled. The height is a line's distance to the plane it faces (:func:`line_heights`; of two lines, the
     larger), not to the next copper layer, which may be empty there. Where a line faces no plane, the largest
-    distance known for it is used and the section's errors are not reliable. 0 V copper that covers both
-    lines from between their layers shields them: listed, not coupled. The member's place in the cut is its
-    true width about that point (the chord of an oblique track is wider). Stretches where the first member is
-    absent are not looked at.
+    distance known for it is used and the section's errors are not reliable. Only where the plane is open for
+    the clearance hole of one via (any net's; :class:`~coppernicus.engine.si.sections.ViaRim`) is the stretch
+    no line, as at a pad or a via: no section holds it, its length is in the assumptions, and the noise there
+    is the caller's to add (:func:`~coppernicus.engine.si.crosstalk.outside_sections`).
+    0 V copper that covers both lines from between their layers shields them: listed, not coupled.
+    The member's place in the cut is its true width about that point (the chord of an oblique track is
+    wider). Stretches where the first member is absent are not looked at.
     A stretch of a path belongs to one section only: where the first member passes the same stretch twice, the
     closer pass keeps it and a warning says so.
 
@@ -64,7 +67,7 @@ from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 import numpy as np
 import shapely
 
-from coppernicus.engine.si.coupling_error import MatrixErrors, cut_features, matrix_errors
+from coppernicus.engine.si.coupling_error import MatrixErrors, cut_features, kf_matrix, matrix_errors
 from coppernicus.engine.si.extract import (
     LINE,
     NEAR_QUANTUM_MM,
@@ -84,6 +87,7 @@ from coppernicus.engine.si.sections import (
     Cancel,
     Cut,
     CutCopper,
+    LineHeight,
     PathCutter,
     Section,
     SectionsError,
@@ -91,6 +95,8 @@ from coppernicus.engine.si.sections import (
     _edge_line,
     _frame,
     check_cancelled,
+    facing_height_mm,
+    line_heights,
 )
 from coppernicus.engine.si.stackup import DEFAULT_WINDOW_H_FACTOR
 from coppernicus.engine.si.topology import ARC, Edge
@@ -102,9 +108,6 @@ MAX_ANGLE_DEG = 45.0
 #: The share of the coupling window (default 30 heights over the plane, each side) a member must lie in to be
 #: coupled: 15 heights, where Kb is about 1e-3 at most; the rest keeps the 0 V walls of the solve away.
 REACH_SHARE = 0.5
-#: 0 V copper is the plane a line faces when it covers the line's width and, on each side, this many times its
-#: distance from it: a track under the line is no plane.
-PLANE_BESIDE = 1.0
 #: Copper further than this many heights from every member does not split a section. The height is the
 #: distance to the plane a member faces (:func:`_near_mm`), here one that reaches :data:`NEAR_BESIDE` times
 #: its distance beyond the member: over a narrower one, far copper moves L by up to 1.6 % (measured). A member
@@ -117,6 +120,9 @@ NEAR_H = 8.0
 #: every layer full, ended or missing, on one side or both: at most 0.121 % (L of a microstrip); stated with a
 #: margin.
 FAR_CHANGE_PCT = 0.2
+#: What it can move Kf, in % of the two lines' 1 / speed: L and C move together. Measured on the same cuts, a
+#: three-line stripline and striplines of Er 3.8 and 4.5: at most 0.012 % (a microstrip); inner layers 0.0004.
+FAR_KF_PCT = 0.02
 #: A varying stretch is halved while the closeness 1 / (1 + gap / h)^2 of two members changes by more than
 #: this from its middle to an end, down to MIN_PIECE_MM. The closeness only chooses where to cut: the change
 #: that is left is measured by the solves at the ends.
@@ -242,7 +248,7 @@ class CoupledGeometry:
 @dataclass(frozen=True, eq=False)
 class GroupMatrices:
     """L (H/m) and Maxwell C (F/m) of ``members``, symmetric, in their order, with the absolute error of
-    each term; ``error_reliable`` False: the errors are not a bound, ``reason`` says why. ``level``: "full",
+    each term; ``error_reliable`` False: no error here is a bound, ``reason`` says why. ``level``: "full",
     "quick" or "super_quick"."""
     members: Tuple[str, ...]
     l_h_per_m: np.ndarray
@@ -252,6 +258,8 @@ class GroupMatrices:
     error_reliable: bool
     level: str
     reason: str = ""
+    #: The absolute error of Kf (:func:`coupling`), [victim, other]; None: from L's and C's errors.
+    kf_error_s_per_m: Optional[np.ndarray] = None
 
 
 class Coupling(NamedTuple):
@@ -275,55 +283,6 @@ class PairZ(NamedTuple):
     zdiff_error: float
     zcm_error: float
     symmetric: bool
-
-
-# ---- the plane a line faces ----------------------------------------------------------------------------
-
-
-def facing_height_mm(line: CutCopper, copper: Sequence[CutCopper], *, beside: float = PLANE_BESIDE,
-                     members: Sequence[str] = ()) -> Optional[float]:
-    """The distance (mm) from ``line`` to the nearest plane it faces in a cut, below or above: the nearest of
-    ``copper`` (a cut's) that is neither net-less nor of a net of ``members`` and covers the line's width
-    and ``beside`` times its distance on each side. None: no such copper."""
-    best = None
-    for c in copper:
-        if c.role == ROLE_FLOATING or c.net in members:
-            continue
-        d = max(c.z0_mm - line.z1_mm, line.z0_mm - c.z1_mm)
-        if d > 0.0 and (best is None or d < best) and c.u0_mm <= line.u0_mm - beside * d + _TOL_MM and (
-                c.u1_mm >= line.u1_mm + beside * d - _TOL_MM):
-            best = d
-    return best
-
-
-class LineHeight(NamedTuple):
-    """The height of a line over the plane it faces, along [``start_mm``, ``end_mm``] of its path; ``found``
-    False: it faces no plane there, and ``height_mm`` is the largest distance known for it."""
-    start_mm: float
-    end_mm: float
-    height_mm: float
-    found: bool
-
-
-def line_heights(cutter: PathCutter, members: Sequence[str] = ()) -> List[LineHeight]:
-    """The height of a path's line over the plane it faces, stretch by stretch (its line sections at the
-    default window; pads, vias and branches are left out): the largest of a section's cuts
-    (:func:`facing_height_mm`). Where one of them faces none, the largest of what is known: the dielectric
-    gaps to the next copper layers and the heights found elsewhere on the path. ``members``: the nets that
-    are no plane, whatever their copper."""
-    secs = cutter.default.sections
-    found = [[facing_height_mm(c.signal, c.copper, members=members) for c in {id(c): c for c in (
-        s.cut_start, s.cut, s.cut_end)}.values()] for s in secs]
-    known = max((h for hs in found for h in hs if h is not None), default=0.0)
-    out: List[LineHeight] = []
-    for s, hs in zip(secs, found):
-        ok = None not in hs
-        h = round(max(hs) if ok else max(known, *cutter.layer_gaps_mm(s.layer_id)), 6)
-        if out and out[-1][2:] == (h, ok) and s.start_mm - out[-1].end_mm <= _TOL_MM:
-            out[-1] = out[-1]._replace(end_mm=s.end_mm)
-        else:
-            out.append(LineHeight(s.start_mm, s.end_mm, h, ok))
-    return out
 
 
 # ---- the members' lines ---------------------------------------------------------------------------------
@@ -402,13 +361,13 @@ def _beside(place: Optional[_Place], strip: _Strip, reach: float) -> bool:
 
 def _strips(member: str, k: int, cutter: PathCutter, nets: Sequence[str]) -> List[_Strip]:
     """The line stretches of a member's path, piece by piece, each at one height over its plane (``nets``: the
-    members')."""
+    members'); none over a via's clearance hole."""
     out = []
     pieces = [(e, off, _frame(e, forward, 1.0)[0], cutter.layer(e.layer_id))
               for e, forward, off in cutter.track_pieces]
     # A region of no length (two pads' copper that just meets) ends a stretch too.
     joints = [r.start_mm for r in cutter.default.regions if r.end_mm - r.start_mm <= _TOL_MM]
-    for a, b, h, found in line_heights(cutter, nets):
+    for a, b, h, found, _ in (x for x in line_heights(cutter, nets) if not x.bare_rim):
         for e, off, frame, layer in pieces:
             lo, hi = max(a - off, 0.0), min(b - off, e.length_mm)
             if hi - lo <= _TOL_MM:
@@ -420,9 +379,11 @@ def _strips(member: str, k: int, cutter: PathCutter, nets: Sequence[str]) -> Lis
 
 
 def _region_in(cutter: PathCutter, a: float, b: float) -> bool:
-    """Whether a pad, via or branch region of the path lies in the gap [a, b] between two stretches of line
-    (a region of length 0 at their joint included)."""
-    return any(r.start_mm >= a - _TOL_MM and r.end_mm <= b + _TOL_MM for r in cutter.default.regions)
+    """Whether a pad, via or branch region of the path, or a via's clearance hole, lies in the gap [a, b]
+    between two stretches of line (a region of length 0 at their joint included)."""
+    holes = (x for x in cutter.via_rims if x.bare)
+    return any(r.start_mm >= a - _TOL_MM and r.end_mm <= b + _TOL_MM
+               for r in (*cutter.default.regions, *holes))
 
 
 # ---- stretches of the first member ----------------------------------------------------------------------
@@ -491,7 +452,7 @@ def _start_walk(k: int, cutter: PathCutter, strips: Sequence[_Strip], window_mm:
     w = _Walk(k, cutter, window_mm, cutter.track_pieces)
     at = {e.id: i for i, (e, _, _) in enumerate(w.pieces)}
     w.parts = [[] for _ in w.pieces]
-    for x in line_heights(cutter, nets) if w.pieces else ():
+    for x in (h for h in line_heights(cutter, nets) if not h.bare_rim) if w.pieces else ():
         runs: List[list] = []                              # its stretches by layer: (layer id, start, end)
         for s in cutter.sections_over(None, x.start_mm, x.end_mm):
             if runs and runs[-1][0] == s.layer_id:
@@ -1183,10 +1144,23 @@ def coupled_geometry(members: Mapping[str, Sequence[PathCutter]], *, window_mm: 
     lumped = math.fsum(s.lumped_mm for s in sections)
     without = _without_first(members, sections, window_mm, cancelled)
     return CoupledGeometry(names, tuple(sections), tuple(issues),
-                           _assumptions(first, lumped, without, window_mm),
+                           (*_over_holes(members), *_assumptions(first, lumped, without, window_mm)),
                            tuple(_twice(first, lost, sections)),
                            tuple(tuple(c.default.track_length_mm for c in members[n]) for n in names),
                            without)
+
+
+def _over_holes(members: Mapping[str, Sequence[PathCutter]]) -> List[str]:
+    """Per member, its track over vias' clearance holes, which no section holds."""
+    out = []
+    for name, cutters in members.items():
+        rims = [x for c in cutters for x in c.via_rims if x.bare]
+        if rims:
+            out.append(f"{name}: {math.fsum(x.end_mm - x.start_mm for x in rims):.3f} mm of its track, in "
+                       f"{len(rims)} place(s), lie over the clearance hole of a via (of "
+                       f"{', '.join(sorted({x.net for x in rims}))}) in the plane it faces elsewhere: no "
+                       "coupled section there, as at a pad or a via")
+    return out
 
 
 def _assumptions(first: str, lumped: float, without: Sequence[Beside], window_mm: Optional[float]
@@ -1254,7 +1228,7 @@ def _picked(m: MatrixErrors, entry: Mapping, conductors: Mapping[str, str]) -> G
     pick = np.ix_(order, order)
     return GroupMatrices(tuple(conductors), *(_frozen(a[pick]) for a in (
         m.l_h_per_m, m.c_f_per_m, m.l_error_h_per_m, m.c_error_f_per_m)), m.error_reliable, entry["level"],
-        m.reason)
+        m.reason, None if m.kf_error_s_per_m is None else _frozen(m.kf_error_s_per_m[pick]))
 
 
 def _conductors(cut: Cut, nets: Mapping[str, str]) -> Dict[str, str]:
@@ -1303,7 +1277,8 @@ def _cuts_of(x) -> List[Cut]:
 
 def _stretch(x, nets: Mapping[str, str], of) -> GroupMatrices:
     """The matrices of a section's or lump's middle cut; in the errors, the change to its end cuts and the
-    part of far copper."""
+    part of far copper. Kf's own error is the largest of the cuts': where Cm and Lm cancel in the middle
+    they need not at an end."""
     m = of(x.cut, nets)
     l_err, c_err = np.array(m.l_error_h_per_m), np.array(m.c_error_f_per_m)
     ends = [of(c, nets) for c in (x.cut_start, x.cut_end) if c is not None]
@@ -1313,8 +1288,15 @@ def _stretch(x, nets: Mapping[str, str], of) -> GroupMatrices:
     if x.far_changes:
         for err, a in ((l_err, m.l_h_per_m), (c_err, m.c_f_per_m)):
             err += FAR_CHANGE_PCT / 100.0 * np.sqrt(np.outer(np.diag(a), np.diag(a)))
+    kf, kf_err = kf_matrix(m.l_h_per_m, m.c_f_per_m), np.max([e.kf_error_s_per_m for e in (m, *ends)], axis=0)
+    if ends:
+        kf_err += np.max([np.abs(kf_matrix(e.l_h_per_m, e.c_f_per_m) - kf) for e in ends], axis=0)
+    if x.far_changes:
+        slow = np.sqrt(np.diag(m.l_h_per_m) * np.diag(m.c_f_per_m))
+        kf_err += FAR_KF_PCT / 100.0 * np.sqrt(np.outer(slow, slow))
     reasons = dict.fromkeys(e.reason for e in (m, *ends) if e.reason)
-    return replace(m, l_error_h_per_m=l_err, c_error_f_per_m=c_err, reason="; ".join(reasons),
+    return replace(m, l_error_h_per_m=l_err, c_error_f_per_m=c_err, kf_error_s_per_m=kf_err,
+                   reason="; ".join(reasons),
                    error_reliable=all(e.error_reliable for e in (m, *ends)))
 
 
@@ -1324,6 +1306,7 @@ def _with_lumps(s: CoupledSection, of) -> GroupMatrices:
     its own change (and what its errors have more than the section's); all lumps of one sign."""
     m = _stretch(s, s.net_of, of)
     l_err, c_err = np.array(m.l_error_h_per_m), np.array(m.c_error_f_per_m)
+    kf, kf_err = kf_matrix(m.l_h_per_m, m.c_f_per_m), np.array(m.kf_error_s_per_m)
     reasons, reliable = dict.fromkeys([m.reason] if m.reason else []), m.error_reliable
     for x in s.lumps:
         q, share = _stretch(x, s.net_of, of), min(x.length_mm / s.length_mm, 1.0)
@@ -1331,6 +1314,8 @@ def _with_lumps(s: CoupledSection, of) -> GroupMatrices:
                           + np.maximum(q.l_error_h_per_m - m.l_error_h_per_m, 0.0))
         c_err += share * (np.abs(q.c_f_per_m - m.c_f_per_m)
                           + np.maximum(q.c_error_f_per_m - m.c_error_f_per_m, 0.0))
+        kf_err += share * (np.abs(kf_matrix(q.l_h_per_m, q.c_f_per_m) - kf)
+                           + np.maximum(q.kf_error_s_per_m - m.kf_error_s_per_m, 0.0))
         reasons.update(dict.fromkeys([q.reason] if q.reason else []))
         reliable = reliable and q.error_reliable
     if s.no_reference:
@@ -1338,7 +1323,8 @@ def _with_lumps(s: CoupledSection, of) -> GroupMatrices:
     if s.unsure:
         reasons[s.unsure] = None
     return replace(m, l_error_h_per_m=_frozen(l_err), c_error_f_per_m=_frozen(c_err),
-                   error_reliable=reliable and not s.no_reference and not s.unsure, reason="; ".join(reasons))
+                   kf_error_s_per_m=_frozen(kf_err), reason="; ".join(reasons),
+                   error_reliable=reliable and not s.no_reference and not s.unsure)
 
 
 def group_matrices(section: CoupledSection, settings: ExtractorSettings, *,
@@ -1361,8 +1347,10 @@ def coupling(m: GroupMatrices, victim: str, other: str) -> Coupling:
     later parts of the edge at the rate 1/v_v + 1/v_a: V_near(t) = Kb (V_a(t) - V_a(t - T)), T = length
     (1/v_v + 1/v_a). Equal lines give the forms of ``tests/si_refs/crosstalk.py``. In one dielectric Kf is 0
     for two members. With more, a line between the two adds a part of second order in the coupling, which is
-    there on a line short against the edge and fades on a longer one: Kf is then too large. The errors are the
-    terms' errors carried through, all of one sign; what the weak-coupling form leaves out is not in them."""
+    there on a line short against the edge and fades on a longer one: Kf is then too large. Kb's error is the
+    terms' errors carried through, all of one sign; Kf's is its own (``GroupMatrices.kf_error_s_per_m``), as
+    the errors of Cm and Lm mostly cancel. Neither is a bound where ``m.error_reliable`` is False, nor holds
+    what the weak-coupling form leaves out."""
     for name in (victim, other):
         if name not in m.members:
             raise ValueError(f"{name!r} is not a member of this section ({', '.join(m.members)})")
@@ -1378,7 +1366,8 @@ def coupling(m: GroupMatrices, victim: str, other: str) -> Coupling:
     error = dc[i, j] * z_v + abs(by_c) * rel_v + dl[i, j] / z_a + abs(by_l) * rel_a
     kb = 0.5 * (by_c + by_l) / trip
     kb_error = 0.5 * error / trip + abs(kb) * (slow_v * rel_v + slow_a * rel_a) / trip
-    return Coupling(float(kb), float(0.5 * (by_c - by_l)), float(kb_error), float(0.5 * error), 1.0 / slow_v,
+    kf_error = 0.5 * error if m.kf_error_s_per_m is None else m.kf_error_s_per_m[i, j]
+    return Coupling(float(kb), float(0.5 * (by_c - by_l)), float(kb_error), float(kf_error), 1.0 / slow_v,
                     1.0 / slow_a)
 
 

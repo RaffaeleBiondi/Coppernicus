@@ -6,12 +6,15 @@ import math
 
 import numpy as np
 import pytest
+import test_si_via_holes as VH
 from test_si_group import LENGTH_MM, PITCH, _own_cache, _small_pads, prepared, write_project  # noqa: F401
 from test_si_group import F as FRONT
 
+from coppernicus.engine import synthetic as SY
 from coppernicus.engine.si import extract as X
 from coppernicus.engine.si import group_lines as GL
 from coppernicus.engine.si.coupled import GroupMatrices
+from coppernicus.service import Session
 from coppernicus.service import si as S
 from coppernicus.service import si_group as G
 
@@ -119,3 +122,67 @@ def test_the_estimate_counts_only_what_is_left(beside):
     assert cuts(covered=end)["cuts_to_solve"] == 1 < whole["cuts_to_solve"]
     assert cuts(covered={0: [covered(0.0, LENGTH_MM)]})["total_to_solve_count"] == 0
     assert "outside the coupled sections" in rest["text"] and "outside" not in whole["text"]
+
+
+def test_a_cut_that_is_refused_stops_the_run_by_name(tmp_path):
+    """The lone end of AGG touches a foreign line: its cut has no solution, and no segment is left out or
+    filled in for it."""
+    third = LENGTH_MM / 3
+    lines = {"VIC": [(FRONT, ((0.0, 0.0), (LENGTH_MM, 0.0)))],
+             "AGG": [(FRONT, ((0.0, PITCH), (third, PITCH), (third, 9.0), (LENGTH_MM, 9.0)))],
+             "SHORT": [(FRONT, ((2 * third, 9.0), (2 * third, 14.0)))]}
+    ctx, _ = prepared(write_project(tmp_path, lines), "VIC")
+    _, _, _, _, plans, blocked, _ = S.load_channels(ctx.project.path, ["VIC", "AGG"], Session())
+    assert blocked == []
+    plans = [G.with_built_legs(ctx, p) for p in plans]
+    coupled = G.couple(ctx, "g", {p.name: (p, G.leg_lines(p)) for p in plans})
+    G.prepare(ctx, plans[0], coupled)
+    with pytest.raises(S.ChannelBlocked, match=r"net AGG, segment \d+ .*not extracted"):
+        G.prepare(ctx, plans[1], coupled)
+
+
+# ---------------------------------------------------------------------- over a via's clearance hole
+
+def test_the_stretch_over_a_vias_hole_is_extracted_on_its_own(tmp_path, monkeypatch):
+    """No coupled section holds it, so it must be among the line's own stretches; what the
+    window there may miss is said once for the channel at most."""
+    monkeypatch.setattr(SY.SiLine, "PAD", SY.SiLine.W)
+    path = VH.project(tmp_path, {**VH.OTHER_VIA, **VH.POWER})
+    _, proj, board, _, plans, _, _ = S.load_channels(path, ["VIC", "AGG"], Session())
+    ctx = G.Context(board, proj, S.project_stackup(board, proj, "p"), S.project_settings(proj, True),
+                    S.default_cache(), 1)
+    plans = [G.with_built_legs(ctx, p) for p in plans]
+    coupled = G.couple(ctx, "g", {p.name: (p, G.leg_lines(p)) for p in plans})
+    (rim,) = ctx.cutter(plans[0].legs[0].graph, plans[0].legs[0].path, plans[0].references).via_rims
+    spans = GL.covered_of(coupled.geometry, coupled.matrices, "VIC", 0)
+    assert any(a <= rim.start_mm + 1e-6 and rim.end_mm - 1e-6 <= b
+               for a, b in GL.stretches_outside(plans[0].legs[0].path.track_length_mm, spans))
+    r = G.prepare(ctx, plans[0], coupled)
+    (p,) = r.extracted[2].paths
+    a, b = rim.start_mm, rim.end_mm
+    over = [s for s in p.extraction.segments if s.start_mm < b - 1e-6 and s.end_mm > a + 1e-6]
+    assert math.fsum(min(s.end_mm, b) - max(s.start_mm, a) for s in over) == pytest.approx(b - a, abs=1e-6)
+    assert all(s.cut is not None and s.extraction.z_line_ohm > 0 for s in over)          # its own cut, solved
+    assert sum(w.count("coupling window: over") for w in S.channel_warnings(r)) <= 1
+
+
+def test_the_far_plane_is_said_once_for_the_stretches_alone(tmp_path):
+    """The plane is two layers down: beside the coupled middle the ends of VIC alone are in the warning."""
+    third = LENGTH_MM / 3
+    lines = {"VIC": [(FRONT, ((0.0, 0.0), (LENGTH_MM, 0.0)))],
+             "AGG": [(FRONT, ((third, PITCH), (2 * third, PITCH)))]}
+    SY.save_snapshot(SY.lines_board("far", lines, planes=(SY.B,)), tmp_path / "far.kipi.json")
+    path = write_project(tmp_path, lines)
+    path.write_text(path.read_text().replace("board.kipi.json", "far.kipi.json"))
+    _, proj, board, _, plans, blocked, _ = S.load_channels(path, ["VIC", "AGG"], Session())
+    assert blocked == []
+    ctx = G.Context(board, proj, S.project_stackup(board, proj, "p"), S.project_settings(proj, True),
+                    S.default_cache(), 1)
+    plans = [G.with_built_legs(ctx, p) for p in plans]
+    coupled = G.couple(ctx, "g", {p.name: (p, G.leg_lines(p)) for p in plans})
+    r = G.prepare(ctx, plans[0], coupled)
+    (p,) = r.extracted[2].paths
+    said = [w for w in S.channel_warnings(r) if "the plane the line faces" in w]
+    alone = math.fsum(s.length_mm for s in p.extraction.segments if s.cut is not None)
+    assert len(said) == 1 and 0 < alone < p.path.track_length_mm - 1
+    assert f"over {alone:.3f} mm the plane" in said[0]
