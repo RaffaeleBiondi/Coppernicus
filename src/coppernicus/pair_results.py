@@ -9,8 +9,8 @@ What is judged, only against the pair's own ``limits`` (``si: pairs: limits``):
   unequal members (their impedances are an approximation whose own error is not known) is not judged,
   with the reason. A section under ``signal_integrity.SHORT_STRETCH_MM`` that nothing blocks is listed
   and never judged.
-* the skew between P and N at each receiver and corner, with the time step's error as its error, by the
-  same rule against ``skew_max_s``.
+* the skew between P and N at each receiver and corner, by the same rule against ``skew_max_s``; its error is
+  the time step's plus the extraction's on the delays of the stretches where P or N runs alone.
 
 Where the two lines do not run side by side there is no Zdiff: those lengths are given and named in the
 verdict's note, never judged. A limit that is set and that nothing could be judged against holds the
@@ -48,8 +48,8 @@ from coppernicus.signal_integrity import (
 
 LIMIT_KEYS = ("zdiff_min_ohm", "zdiff_max_ohm", "zcm_min_ohm", "zcm_max_ohm", "skew_max_s")
 RULE = ("Judged against the pair's own limits: each coupled section's Zdiff and Zcm with their error, and "
-        "the skew at each receiver with the time step's error; inside passes, outside fails, across a limit "
-        "or without a reliable error not judged.")
+        "the skew at each receiver with the errors of the time step and of the lines; inside passes, outside "
+        "fails, across a limit or without a reliable error not judged.")
 NO_LIMIT_NOTE = ("No limits set (si: pairs: limits): nothing is judged; the impedances, skew and waveforms "
                  "are reported.")
 SUPER_QUICK_NOTE = "Super quick level: nothing is judged; every value is indicative only."
@@ -73,8 +73,11 @@ ASSUMPTIONS = (
     "The delay of P and of N, and their difference (N less P), are each line's own, extracted alone, without "
     "via barrels, pads and loads. The skew is measured on the waveforms: the time between the two lines' own "
     "50 % crossings at the receiver, the worst edge.",
-    "The skew's error is the accepted time step's voltage error divided by each line's slope at its 50 % "
-    "crossing, the two added. The extraction's error on the two delays is not in it.",
+    "The skew's error adds, all in absolute value: the accepted time step's voltage error divided by each "
+    "line's slope at its 50 % crossing; and, for every stretch where P or N runs alone, its delay times the "
+    "extraction's stated error. Where equal members run side by side both have the same delay and add "
+    "nothing; where they are not equal, both count as if alone. A stretch without a reliable error: the skew "
+    "is not judged. Via barrels, pads and loads have no stated error and are not in it.",
     "Common mode: half the sum of the two receiver voltages; its peak to peak is over the whole window. "
     "Differential input thresholds are not read from IBIS in 0.7: the levels are shown, never judged.",
 )
@@ -120,7 +123,9 @@ class PairSection:
 @dataclass
 class PairReceiver:
     """The pair at one receiver and corner. ``skew_s`` is a magnitude, ``skew_n_minus_p_s`` has the sign;
-    ``skew_error_s`` the time step's error on it (None: not known)."""
+    ``skew_error_s`` the error on it (None: not known, ``skew_error_reason`` says why when the lines give
+    none), the sum of ``skew_step_error_s`` (the time step's) and ``skew_line_error_s`` (the extraction's, on
+    the delays of the stretches where a line runs alone)."""
     probe_p: str
     probe_n: str
     v_diff_high_v: Optional[float]
@@ -131,6 +136,9 @@ class PairReceiver:
     skew_error_s: Optional[float]
     skew_reliable: bool
     skew_reason: str = ""
+    skew_step_error_s: Optional[float] = None
+    skew_line_error_s: Optional[float] = None
+    skew_error_reason: str = ""
 
 
 @dataclass
@@ -259,6 +267,7 @@ def _skew_entries(r: PairResult) -> List[Dict[str, Any]]:
     for c in r.corners:
         for x in c.receivers:
             blocking = [] if x.skew_reliable else [x.skew_reason or "the skew could not be measured"]
+            blocking += [x.skew_error_reason] if x.skew_error_reason else []
             verdict, reason = judge_band(x.skew_s, x.skew_error_s, True, None, r.limits["skew_max_s"],
                                          unit="s", blocking=blocking)
             if r.super_quick:
@@ -295,7 +304,9 @@ def _receiver_doc(x: PairReceiver) -> Dict[str, Any]:
     return {"probe_p": x.probe_p, "probe_n": x.probe_n, "v_diff_high_v": _f(x.v_diff_high_v),
             "v_diff_low_v": _f(x.v_diff_low_v), "cm_peak_to_peak_v": _f(x.cm_peak_to_peak_v),
             "skew_s": _f(x.skew_s), "skew_n_minus_p_s": _f(x.skew_n_minus_p_s),
-            "skew_error_s": _f(x.skew_error_s), "skew_reliable": bool(x.skew_reliable),
+            "skew_error_s": _f(x.skew_error_s), "skew_step_error_s": _f(x.skew_step_error_s),
+            "skew_line_error_s": _f(x.skew_line_error_s), "skew_error_reason": x.skew_error_reason,
+            "skew_reliable": bool(x.skew_reliable),
             "skew_reason": x.skew_reason}
 
 

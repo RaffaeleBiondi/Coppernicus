@@ -32,6 +32,7 @@ LENGTH_MM = 40.0
 SWING_V = 1.8
 Z0_OHM = 50.0
 DELAY_S_PER_M = 6e-9
+ERROR_PCT = 0.5                 # the lines' stated extraction error
 DOC = 1e-6                      # documents round numbers to 7 significant digits
 
 
@@ -95,10 +96,11 @@ def _solve(path, **kw):
 
 def _seen_line(net, length_mm):
     """A channel's extraction, one uniform segment: what ``route_line`` and the document read."""
-    seg = SimpleNamespace(start_mm=0.0, end_mm=length_mm, delay_s_per_m=DELAY_S_PER_M)
+    seg = SimpleNamespace(start_mm=0.0, end_mm=length_mm, delay_s_per_m=DELAY_S_PER_M, estimate_pct=ERROR_PCT,
+                          estimate_reliable=True)
     leg = SimpleNamespace(index=0, track_length_mm=length_mm, segments=[seg], regions=[])
-    return SimpleNamespace(legs=[leg], routes=[SimpleNamespace(legs=[0], offsets_mm=[0.0])], warnings=[],
-                           assumptions=[f"{net} alone"])
+    route = SimpleNamespace(legs=[0], offsets_mm=[0.0], receiver="U4.1" if net == "CLK_P" else "U4.2")
+    return SimpleNamespace(name=net, legs=[leg], routes=[route], warnings=[], assumptions=[f"{net} alone"])
 
 
 class FakeEngine:
@@ -110,7 +112,7 @@ class FakeEngine:
         self.z = z or CO.PairZ(45.0, 60.0, 90.0, 30.0, 1.0, 0.5, True)
         self.levels = levels or {}
         self.n_sections, self.corners = sections, corners or ["nominal"]
-        self.circuits = {}
+        self.circuits, self.reliable = {}, True
         for name in ("_extract_member", "_prepare_member", "_geometry", "_matrices", "_impedances", "_build",
                      "_measure"):
             monkeypatch.setattr(SP, name, getattr(self, name))
@@ -124,6 +126,7 @@ class FakeEngine:
         self.calls.append(("prepare", m.plan.name))
         name = m.plan.name
         m.extraction, m.estimate = _seen_line(name, self.length[name]), {"text": "1 cut"}
+        m.extraction.legs[0].segments[0].estimate_reliable = self.reliable
         low, high = self.levels.get(name, (0.0, SWING_V))
         stim = ST.step(edge_10_90_s=1e-10, t0_s=1e-10, stop_s=2e-9)
         m.prepared = SimpleNamespace(
@@ -156,7 +159,7 @@ class FakeEngine:
         the complement of P's."""
         elements, nodes, probes = [], [], {}
         stim = SP._view(w.p.prepared, corner).stimulus
-        for m, s in ((w.p, stim), (w.n, SP.complementary(stim))):
+        for m, s in ((w.p, stim), (w.n, ST.complement(stim))):
             name = m.plan.name
             pwl = CI.Pwl(s.pwl.times_s, tuple(SWING_V * v for v in s.pwl.levels))
             nodes += [f"{name}.src", f"{name}.pad", f"{name}.rx"]
@@ -192,21 +195,6 @@ def engine(monkeypatch):
 
 # ---------------------------------------------------------------------- pure pieces
 
-@pytest.mark.parametrize("stim", [
-    ST.step(edge_10_90_s=1e-10, t0_s=1e-10, stop_s=2e-9),
-    ST.sequence(bits=[1, 0, 0, 1, 1], ui_s=1e-9, edge_10_90_s=1e-10),
-    ST.prbs(order=7, seed=1, bits=12, ui_s=1e-9, edge_10_90_s=1e-10)])
-def test_the_complement_is_the_same_edges_inverted(stim):
-    c = SP.complementary(stim)
-    assert [t for t, _ in c.edges] == [t for t, _ in stim.edges]
-    assert all({a, b} == {"rising", "falling"} for (_, a), (_, b) in zip(c.edges, stim.edges))
-    assert np.allclose(np.add(c.pwl.levels, stim.pwl.levels), 1.0, atol=1e-15)
-    assert c.initial_level_fraction_of_swing == 1.0 - stim.initial_level_fraction_of_swing
-    assert c.bits is None or all(a + b == 1 for a, b in zip(c.bits, stim.bits))
-    assert np.allclose(SP.complementary(c).pwl.levels, stim.pwl.levels, atol=1e-15)
-    assert SP.complementary(c).edges == stim.edges
-
-
 def test_the_step_error_becomes_a_time_by_the_two_slopes():
     """Ramps of 1 V in 100 ps and 1 V in 200 ps: 1 mV moves the crossings by 0.1 + 0.2 ps."""
     t = np.linspace(0.0, 1e-9, 1001)
@@ -215,6 +203,40 @@ def test_the_step_error_becomes_a_time_by_the_two_slopes():
     assert SP.skew_error_s(t, p, n, edge, 1e-3) == pytest.approx(3e-13, rel=1e-6)
     assert SP.skew_error_s(t, p, np.ones_like(t), edge, 1e-3) is None
     assert SP.skew_error_s(t, p, n, [], 1e-3) is None
+
+
+def test_only_the_stretches_where_a_line_runs_alone_add_their_error():
+    """40 mm at 6 ns/m and 0.5 %: 36 mm beside the other line leave 4 mm, 0.12 ps; a span of 36 mm of which
+    35 mm are coupled leaves 1 mm more; no coupled stretch at all: the whole line."""
+    ext = _seen_line("CLK_P", 40.0)
+    one_mm = 1e-3 * DELAY_S_PER_M * ERROR_PCT / 100.0
+    for coupled, alone in (({0: [(2.0, 38.0, 1.0)]}, 4.0), ({0: [(2.0, 38.0, 35.0 / 36.0)]}, 5.0),
+                           ({0: [(2.0, 20.0, 1.0), (20.0, 38.0, 1.0)]}, 4.0), ({}, 40.0),
+                           ({0: [(0.0, 40.0, 1.0)]}, 0.0)):
+        error, why = SP.delay_error_s(ext, ext.routes[0], coupled)
+        assert error == pytest.approx(alone * one_mm, rel=1e-9, abs=1e-24) and why == ""
+
+
+@pytest.mark.parametrize("change", [{"estimate_reliable": False}, {"estimate_pct": None},
+                                    {"delay_s_per_m": None}])
+def test_a_stretch_alone_without_a_reliable_error_gives_none(change):
+    ext = _seen_line("CLK_P", 40.0)
+    vars(ext.legs[0].segments[0]).update(change)
+    error, why = SP.delay_error_s(ext, ext.routes[0], {0: [(2.0, 38.0, 1.0)]})
+    assert error is None and "CLK_P" in why and "no reliable error" in why
+    assert SP.delay_error_s(ext, ext.routes[0], {0: [(0.0, 40.0, 1.0)]}) == (0.0, "")     # all coupled
+
+
+def test_unequal_members_count_as_if_alone():
+    cut = SimpleNamespace()
+    section = CO.CoupledSection(0, (CO.MemberSpan("CLK_P", 0, 2.0, 38.0, False),
+                                    CO.MemberSpan("CLK_N", 0, 2.0, 39.0, True)), cut, 36.0)
+    geometry = CO.CoupledGeometry(("CLK_P", "CLK_N"), (section,))
+    leg = SimpleNamespace(index=4, path=SimpleNamespace(track_length_mm=40.0))
+    p, n = (SimpleNamespace(name=x, legs=[leg]) for x in ("CLK_P", "CLK_N"))
+    assert SP._coupled_spans(geometry, p, [True]) == {4: [(2.0, 38.0, 1.0)]}
+    assert SP._coupled_spans(geometry, n, [True]) == {4: [(2.0, 39.0, pytest.approx(36.0 / 37.0))]}
+    assert SP._coupled_spans(geometry, p, [False]) == {}
 
 
 def _rx(*pins):
@@ -369,7 +391,10 @@ def test_the_document_of_a_solved_pair(tmp_path, engine):
     assert (rx["probe_p"], rx["probe_n"]) == ("U4.1", "U4.2")
     assert rx["v_diff_high_v"] == pytest.approx(SWING_V, rel=1e-3)
     assert rx["v_diff_low_v"] == pytest.approx(-SWING_V, rel=1e-3)
-    assert rx["skew_s"] == pytest.approx(0.0, abs=1e-15) and rx["skew_error_s"] is not None
+    alone = 2 * 4e-3 * DELAY_S_PER_M * ERROR_PCT / 100.0            # 4 mm of P and 4 mm of N
+    assert rx["skew_s"] == pytest.approx(0.0, abs=1e-15)
+    assert rx["skew_line_error_s"] == pytest.approx(alone, rel=DOC) and rx["skew_step_error_s"] >= 0.0
+    assert rx["skew_error_s"] == pytest.approx(rx["skew_line_error_s"] + rx["skew_step_error_s"], rel=DOC)
     assert rx["cm_peak_to_peak_v"] <= 1e-4 * SWING_V                       # a symmetric pair
     assert pair["technical_trial"] is True and any("technical trial" in a for a in doc["assumptions"])
     assert "a coupled warning" in pair["warnings"] and "side by side" in pair["assumptions"]
@@ -392,6 +417,19 @@ def test_the_extra_length_of_n_is_the_skew_and_the_delay_difference(tmp_path, mo
     (rx,) = pair["corners"]["nominal"]["receivers"]
     assert rx["skew_n_minus_p_s"] == pytest.approx(extra, rel=0.01)
     assert doc["verdict"] == "fail" and doc["failed"][0]["item"] == "skew_s"
+
+
+def test_the_lines_error_decides_a_skew_near_its_limit(tmp_path, monkeypatch):
+    """30 ps of skew against 30.1 ps: the 4 + 9 mm alone at 0.5 % are 0.39 ps, so it is across the limit; with
+    an error that is not reliable there, not judged and the piece named."""
+    fake = FakeEngine(monkeypatch, n_length_mm=LENGTH_MM + 5.0)
+    path = _project(tmp_path, pair={"limits": {"skew_max_s": 3.01e-11}})
+    (v,) = _solve(path)["pairs"][0]["verdicts"]
+    assert v["verdict"] == "not_judged" and "straddles" in v["reason"]
+    fake.reliable = False
+    doc = _solve(path)
+    (v,) = doc["pairs"][0]["verdicts"]
+    assert doc["verdict"] == "not_judged" and "CLK_P" in v["reason"] and "no reliable error" in v["reason"]
 
 
 def test_the_waveform_file_holds_the_two_drives_inverted(tmp_path, engine):
