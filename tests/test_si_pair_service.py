@@ -112,7 +112,7 @@ class FakeEngine:
         self.z = z or CO.PairZ(45.0, 60.0, 90.0, 30.0, 1.0, 0.5, True)
         self.levels = levels or {}
         self.n_sections, self.corners = sections, corners or ["nominal"]
-        self.circuits, self.reliable = {}, True
+        self.circuits, self.reliable, self.issues = {}, True, ()
         for name in ("_extract_member", "_prepare_member", "_geometry", "_matrices", "_impedances", "_build",
                      "_measure"):
             monkeypatch.setattr(SP, name, getattr(self, name))
@@ -143,13 +143,14 @@ class FakeEngine:
         each = 36.0 / max(self.n_sections, 1)
         sections = tuple(CO.CoupledSection(
             k, tuple(CO.MemberSpan(m, 0, 2.0 + k * each, 2.0 + (k + 1) * each, False)
-                     for m in ("CLK_P", "CLK_N")), cut, each) for k in range(self.n_sections))
+                     for m in ("CLK_P", "CLK_N")), cut, each, nets=("CLK_P", "CLK_N"),
+            layers=("F.Cu", "F.Cu")) for k in range(self.n_sections))
         return CO.CoupledGeometry(("CLK_P", "CLK_N"), sections, assumptions=("side by side",),
-                                  warnings=("a coupled warning",))
+                                  issues=self.issues)
 
-    def _matrices(self, section, settings, cache):
-        self.calls.append(("matrices", section.index))
-        return SimpleNamespace(error_reliable=True)
+    def _matrices(self, sections, *rest):
+        self.calls.append(("matrices", len(sections)))
+        return [SimpleNamespace(error_reliable=True) for _ in sections]
 
     def _impedances(self, matrices):
         return self.z
@@ -397,7 +398,7 @@ def test_the_document_of_a_solved_pair(tmp_path, engine):
     assert rx["skew_error_s"] == pytest.approx(rx["skew_line_error_s"] + rx["skew_step_error_s"], rel=DOC)
     assert rx["cm_peak_to_peak_v"] <= 1e-4 * SWING_V                       # a symmetric pair
     assert pair["technical_trial"] is True and any("technical trial" in a for a in doc["assumptions"])
-    assert "a coupled warning" in pair["warnings"] and "side by side" in pair["assumptions"]
+    assert "side by side" in pair["assumptions"]
     for key in ("waveform_csv", "waveform_png", "zdiff_png"):
         assert Path(pair[key]).is_file(), key
     assert json.loads(Path(doc["summary_file"]).read_text(encoding="utf-8")) == doc
@@ -475,6 +476,16 @@ def test_lines_that_never_run_side_by_side_are_a_warning_not_a_pass(tmp_path, mo
     assert any("side by side nowhere" in w for w in doc["pairs"][0]["warnings"])
 
 
+def test_coupling_that_is_not_modelled_is_never_a_pass(tmp_path, engine):
+    engine.issues = ("CLK_N crosses CLK_P: not coupled",)
+    doc = _solve(_project(tmp_path, pair={"limits": {"zdiff_min_ohm": 80, "skew_max_s": 5e-12}}))
+    (pair,) = doc["pairs"]
+    assert doc["verdict"] == pair["verdict"] == "not_judged"
+    assert {v["item"]: v["verdict"] for v in pair["verdicts"]} == {
+        "zdiff_ohm": "pass", "skew_s": "not_judged", "coupling_modelled": "not_judged"}
+    assert "CLK_N crosses CLK_P" in doc["not_judged"][-1]["reason"] and engine.issues[0] in pair["warnings"]
+
+
 def test_an_unsymmetric_pair_is_a_stated_approximation(tmp_path, monkeypatch):
     FakeEngine(monkeypatch, z=CO.PairZ(45.0, 60.0, 90.0, 30.0, 1.0, 0.5, False))
     doc = _solve(_project(tmp_path, pair={"limits": {"zdiff_min_ohm": 80}}))
@@ -494,14 +505,15 @@ def test_a_run_over_the_step_budget_needs_confirm_large(tmp_path, engine, monkey
 
 def test_a_cancelled_run_leaves_no_file(tmp_path, engine):
     with pytest.raises(ServiceError) as e:
-        _solve(_project(tmp_path), cancelled=lambda: ("matrices", 0) in engine.calls)
+        _solve(_project(tmp_path), cancelled=lambda: ("matrices", 1) in engine.calls)
     assert e.value.code == "cancelled" and list(tmp_path.glob("out/*")) == []
 
 
 def test_the_run_hands_back_its_waves_and_extractions(tmp_path, engine):
     held = S.SiHeld()
     _solve(_project(tmp_path), held=held)
-    assert set(held.extractions) == {"CLK_P", "CLK_N"} and isinstance(held.waves["CLK"][0], SiCornerWaves)
+    assert set(held.extractions) == set(held.walks) == {"CLK_P", "CLK_N"}
+    assert isinstance(held.waves["CLK"][0], SiCornerWaves)
     assert held.out_dir == tmp_path / "out"
 
 

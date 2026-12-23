@@ -498,9 +498,10 @@ def _geometry(board, project: Project, w: _Work, stackup, cancelled):
     return coupled_geometry(cutters, window_mm=project.si.options.window_mm, cancelled=cancelled)
 
 
-def _matrices(section, settings, cache):
-    from coppernicus.engine.si.coupled import group_matrices
-    return group_matrices(section, settings, cache=cache)
+def _matrices(sections, settings, cache, workers, progress, cancelled) -> List[Any]:
+    from coppernicus.engine.si.coupled import section_matrices
+    return section_matrices(sections, settings, cache=cache, workers=workers, progress=progress,
+                            cancelled=cancelled)
 
 
 def _impedances(matrices):
@@ -530,34 +531,47 @@ def _track_legs(plan: S.ChannelPlan) -> List[Any]:
     return [leg for leg in plan.legs if leg.path.track_length_mm > S.EPS_MM]
 
 
+def _path_offsets(plan: S.ChannelPlan) -> List[float]:
+    """Per path (:func:`_track_legs`), the track from the channel's driver to its start (mm)."""
+    offset: Dict[int, float] = {}
+    for route in plan.routes:
+        for i, at in zip(route.legs, route.offsets_mm):
+            offset.setdefault(i, float(at))
+    return [offset.get(leg.index, 0.0) for leg in _track_legs(plan)]
+
+
+def _walks(plan: S.ChannelPlan) -> Dict[int, List[Dict[str, Any]]]:
+    """A member's copper on the board by path (the ``path`` of the document's ``profile``), as
+    ``si.walk_doc`` gives it but with ``from_mm`` / ``to_mm`` counted from the channel's driver, as the
+    profile's ``start_mm`` / ``end_mm``."""
+    out = {}
+    for k, (leg, at) in enumerate(zip(_track_legs(plan), _path_offsets(plan))):
+        out[k] = [dict(step, from_mm=step["from_mm"] + at, to_mm=step["to_mm"] + at)
+                  for step in S.walk_doc(leg.graph, leg.path)]
+    return out
+
+
 def _pair_sections(geometry, impedances: Sequence[Any], p: S.ChannelPlan, n: S.ChannelPlan
                    ) -> List[PR.PairSection]:
-    """Each coupled section for the document: its place along P from the driver, its copper, its
-    impedances."""
-    offset: Dict[int, float] = {}
-    for route in p.routes:
-        for i, at in zip(route.legs, route.offsets_mm):
-            offset.setdefault(i, at)
-    legs = _track_legs(p)
+    """Each coupled section for the document: its place along P from the driver, its copper (the middle
+    cut's), its impedances."""
+    offsets = _path_offsets(p)
     out = []
     for s, z in zip(geometry.sections, impedances):
         span = next(x for x in s.spans if x.member == p.name)
-        at = offset.get(legs[span.path].index, 0.0)
-        copper = s.cut.all_copper()
-        a = s.cut.signal if s.cut.signal.net in p.nets else next((x for x in copper if x.net in p.nets), None)
-        b = min((x for x in copper if x.net in n.nets), default=None,
-                key=lambda x: 0.0 if a is None else max(x.u0_mm - a.u1_mm, a.u0_mm - x.u1_mm))
-        one_layer = a is not None and b is not None and a.layer == b.layer
+        at = offsets[span.path]
+        copper = {x.net: x for x in s.cut.all_copper()}                # a member's line is one piece there
+        a, b = copper[s.net_of[p.name]], copper[s.net_of[n.name]]
         out.append(PR.PairSection(
             index=s.index, start_mm=at + span.start_mm, end_mm=at + span.end_mm, length_mm=float(s.length_mm),
-            layer=" / ".join(dict.fromkeys(x.layer for x in (a, b) if x is not None)),
-            width_p_mm=None if a is None else a.u1_mm - a.u0_mm,
-            width_n_mm=None if b is None else b.u1_mm - b.u0_mm,
-            gap_mm=max(b.u0_mm - a.u1_mm, a.u0_mm - b.u1_mm) if one_layer else None,
+            layer=" / ".join(dict.fromkeys((a.layer, b.layer))), width_p_mm=a.u1_mm - a.u0_mm,
+            width_n_mm=b.u1_mm - b.u0_mm,
+            gap_mm=s.gap_mm(p.name, n.name) if a.layer == b.layer else None,
             zodd_ohm=z.zodd, zeven_ohm=z.zeven, zdiff_ohm=z.zdiff, zcm_ohm=z.zcm,
             zdiff_error_ohm=z.zdiff_error, zcm_error_ohm=z.zcm_error,
             error_reliable=bool(z.error_reliable), symmetric=bool(z.symmetric),
-            blocking=["no reference copper under the pair"] if s.cut.no_reference else []))
+            blocking=["no copper of a confirmed reference net under the pair"] if s.no_reference else [],
+            path=span.path))
     return out
 
 
@@ -574,14 +588,15 @@ class _Z:
     error_reliable: bool
 
 
-def _couple(board, project: Project, w: _Work, stackup, settings, cache, progress, cancelled, said) -> None:
+def _couple(board, project: Project, w: _Work, stackup, settings, cache, workers, progress, cancelled, said
+            ) -> None:
     """The pair's coupled sections, their matrices and impedances, into ``w``."""
     name = w.pair.name
     if progress is not None:
         progress(f"{name}: where the two lines run side by side")
     w.geometry = _geometry(board, project, w, stackup, cancelled)
     sections = w.geometry.sections
-    cuts = len({s.cut.key for s in sections})
+    cuts = len({c.key for s in sections for c in (s.cut_start, s.cut, s.cut_end) if c is not None})
     seconds = cuts * S.SECONDS_PER_CUT
     text = (f"{len(sections)} coupled section(s), at most {cuts} two-conductor cut(s) to solve, about "
             f"{seconds:.0f} s in one process")
@@ -590,15 +605,11 @@ def _couple(board, project: Project, w: _Work, stackup, settings, cache, progres
                   "text": f"{name}: {text}"}
     if said is not None:
         said(name, {**w.estimate, "stage": "coupled"})
-    impedances = []
-    for k, s in enumerate(sections):
-        S.check_cancel(cancelled, f"SI pair {name}")
-        if progress is not None:
-            progress(f"{name}: coupled section {k + 1} of {len(sections)}")
-        m = _matrices(s, settings, cache)
-        w.matrices.append(m)
-        impedances.append(_Z(*_impedances(m), error_reliable=bool(m.error_reliable)))
-    w.sections = _pair_sections(w.geometry, impedances, w.p.plan, w.n.plan)
+    if sections:
+        w.matrices = _matrices(sections, settings, cache, workers, S._batch_lines(progress, name), cancelled)
+    w.sections = _pair_sections(
+        w.geometry, [_Z(*_impedances(m), error_reliable=bool(m.error_reliable)) for m in w.matrices],
+        w.p.plan, w.n.plan)
     w.warnings += [*w.geometry.issues, *w.geometry.warnings]
     if not sections:
         w.warnings.append("P and N run side by side nowhere: they are simulated as two single lines")
@@ -760,7 +771,8 @@ def _result(w: _Work, project: Project, super_quick: bool) -> PR.PairResult:
            for x in (S.channel_warnings(m.prepared) if m.prepared is not None else m.extraction.warnings)]
     notes = list(w.geometry.assumptions) + [a for b in w.built.values() for a in b.assumptions]
     return PR.PairResult(w.pair.name, members[0], members[1], w.sections, dataclasses.asdict(w.pair.limits),
-                         [a.doc() for a in w.across], w.corners, super_quick, notes, w.warnings + own)
+                         [a.doc() for a in w.across], w.corners, super_quick, notes, w.warnings + own,
+                         open_points=[*w.geometry.issues, *w.geometry.warnings])
 
 
 def solve_pair(project, pair: Union[str, Sequence[str], None] = None, *, extract_only: bool = False,
@@ -773,8 +785,8 @@ def solve_pair(project, pair: Union[str, Sequence[str], None] = None, *, extract
     the impedances, lengths and delays, no transient. Written into ``out_dir`` (default: this session's
     folder): ``<project>_si_pair.json`` and per pair ``<project>_<pair>_si_pair_zdiff.png`` and, solved,
     ``..._waves.csv`` and ``..._waves.png``. The other options are ``si.solve_si``'s; an accuracy target is
-    refused (:func:`coupled_settings`). ``held`` receives P's and N's extractions by channel name and the
-    pair's waves by its own."""
+    refused (:func:`coupled_settings`). ``held`` receives P's and N's extractions and copper paths
+    (:func:`_walks`) by channel name and the pair's waves by its own."""
     t0 = time.perf_counter()
     session = session or Session()
     with warnings.catch_warnings():        # the loader's go into the document
@@ -827,7 +839,7 @@ def solve_pair(project, pair: Union[str, Sequence[str], None] = None, *, extract
                 raise
         if not extract_only:
             _check_drives(w)
-        _couple(board, proj, w, stackup, settings, cache, progress, cancelled, said)
+        _couple(board, proj, w, stackup, settings, cache, n_workers, progress, cancelled, said)
         if not extract_only:
             _build_corners(proj, w, said)
         ready.append(w)
@@ -871,6 +883,7 @@ def _hold(held: S.SiHeld, solved: Sequence[_Work], folder: Path) -> None:
     for w in solved:
         for m in w.members:
             held.extractions[m.plan.name] = m.extraction
+            held.walks[m.plan.name] = _walks(m.plan)
         if w.waves:
             held.waves[w.pair.name] = list(w.waves)
     held.keep_only([x for w in solved for x in (w.pair.name, w.p.plan.name, w.n.plan.name)])

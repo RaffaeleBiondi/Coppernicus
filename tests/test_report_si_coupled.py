@@ -357,3 +357,16 @@ def test_an_unreliable_skew_error_says_why_and_is_not_judged(tmp_path):
     cells = text(row(page, "item", "skew_s"))
     assert "NOT JUDGED" in cells and "PASS" not in cells and why in cells
     assert re.findall(r'<div class="verdictbox (\w+)">', page) == ["nj", "nj"]
+
+
+def test_a_pair_without_path_and_with_an_entry_without_limit_still_renders(tmp_path):
+    """``path`` is optional in ``profile``; "coupling_modelled" has neither a value nor a limit."""
+    doc = load("si_pair_doc.json")
+    (pair,) = doc["pairs"]
+    for s in pair["profile"]:
+        assert s.pop("path") == 0
+    pair["verdicts"].append({"pair": "CLK", "item": "coupling_modelled", "value": None, "value_error": None,
+                             "limit": None, "limit_kind": None, "source": None, "verdict": "not_judged",
+                             "reason": "N crosses P", "section": None})
+    text = report.write_si_pair_report(doc, tmp_path / "r.html").read_text(encoding="utf-8")
+    assert "Zdiff" in text and "N crosses P" in text

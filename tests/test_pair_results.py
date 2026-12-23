@@ -25,7 +25,7 @@ LIMITS = {"zdiff_min_ohm": 90.0, "zdiff_max_ohm": 110.0, "zcm_min_ohm": None, "z
 def _section(**kw):
     base = dict(index=0, start_mm=2.0, end_mm=48.0, length_mm=46.0, layer="F.Cu", width_p_mm=0.15,
                 width_n_mm=0.15, gap_mm=0.2, zodd_ohm=50.6, zeven_ohm=66.0, zdiff_ohm=101.2, zcm_ohm=33.0,
-                zdiff_error_ohm=2.1, zcm_error_ohm=0.9, error_reliable=True, symmetric=True)
+                zdiff_error_ohm=2.1, zcm_error_ohm=0.9, error_reliable=True, symmetric=True, path=0)
     return PR.PairSection(**{**base, **kw})
 
 
@@ -52,6 +52,23 @@ def _result(**kw):
 
 def _items(doc, item):
     return [v for v in doc["verdicts"] if v["item"] == item]
+
+
+# ---------------------------------------------------------------------- what is not modelled
+
+def test_an_open_point_turns_a_pass_and_leaves_a_fail():
+    """Coupling left out: the pair and its skew no longer pass; a skew that fails still fails; with no limit
+    nothing is added."""
+    held = PR.pair_doc(_result(open_points=["N crosses P"]))
+    assert held["verdict"] == "not_judged" and _items(held, "zdiff_ohm")[0]["verdict"] == "pass"
+    assert _items(held, "skew_s")[0]["verdict"] == "not_judged"
+    (own,) = _items(held, PR.COUPLING_ITEM)
+    assert own["reason"] == "N crosses P" and own["limit"] is None
+    text = PR.pair_text(PR.pair_summary([held], [], ["CLK"]))
+    assert any("coupling_modelled: N crosses P" in x for x in text)
+    late = [PR.PairCorner("typ", 6.25e-12, 0.002, [_receiver(skew_s=5e-11)])]
+    assert PR.pair_doc(_result(open_points=["N crosses P"], corners=late))["verdict"] == "fail"
+    assert PR.pair_doc(_result(open_points=["x"], limits=dict.fromkeys(LIMITS)))["verdicts"] == []
 
 
 # ---------------------------------------------------------------------- the judges

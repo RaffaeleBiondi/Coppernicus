@@ -54,7 +54,8 @@
      "zcm_error_ohm": 0.9,
      "error_reliable": true,
      "symmetric": true,
-     "verdict": "pass"
+     "verdict": "pass",
+     "path": 0
     }
    ],
    "limits": {
