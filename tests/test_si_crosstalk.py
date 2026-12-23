@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from shapely.geometry import box
 from si_refs import crosstalk as ref
+from test_si_coupled import _exact_ends
 
 from coppernicus.engine import meshing
 from coppernicus.engine import synthetic as syn
@@ -102,6 +103,15 @@ def _solved_peaks(l_h, c_f, length_m, rise_s, aggressor):
 
 #: Three lines in a row, line 2 behind line 1, in vacuum (F/m).
 THREE_C0 = np.array([[60.0, -7.0, -0.8], [-7.0, 62.0, -7.0], [-0.8, -7.0, 60.0]]) * 1e-12
+#: The same with a microstrip's dielectric.
+THREE_C = np.array([[190.0, -15.0, -1.2], [-15.0, 200.0, -15.0], [-1.2, -15.0, 190.0]]) * 1e-12
+
+
+def _on_line_0(c, c0, j, length_mm):
+    """Conductor ``j``'s stretch beside line 0."""
+    k = K.line_couplings(c, c0)
+    return K.Stretch(0.0, length_mm, k.kb[j], k.kf_s_per_m[j], k.speed_m_per_s[0], k.speed_m_per_s[j],
+                     k.through_s_per_m[j], k.through_end[j], k.through_level[j])
 
 
 @pytest.mark.parametrize("length_m, rise_s", [(0.03, 0.6e-9), (0.15, 0.3e-9)])
@@ -109,14 +119,12 @@ def test_the_estimate_is_near_the_coupled_solve_s_peak(record_property, length_m
     """A recorded deviation at matched ends and weak coupling (at most 25 %), not a bound."""
     unequal_c0 = np.array([[50.0, -3.0], [-3.0, 95.0]]) * 1e-12
     unequal_c = np.array([[150.0, -6.0], [-6.0, 300.0]]) * 1e-12
-    three_c = np.array([[190.0, -15.0, -1.2], [-15.0, 200.0, -15.0], [-1.2, -15.0, 190.0]]) * 1e-12
     cases = {"equal pair": (MU0_EPS0 * np.linalg.inv(L_PAIR), C_PAIR, 1),
              "unequal pair": (unequal_c0, unequal_c, 1)}
-    if length_m < 0.1:              # a long one: the spikes through the line between win (module docstring)
-        cases["behind a line"] = (THREE_C0, three_c, 2)
+    if length_m < 0.1:              # a long one: the spikes through the line between win (the next test)
+        cases["behind a line"] = (THREE_C0, THREE_C, 2)
     for name, (c0, c, j) in cases.items():
-        kb, kf, v = K.line_couplings(c, c0)
-        s = [K.Stretch(0.0, 1e3 * length_m, kb[j], kf[j], v)]
+        s = [_on_line_0(c, c0, j, 1e3 * length_m)]
         d = K.Drive(1.0, rise_s, "test", False)
         near, far = _solved_peaks(MU0_EPS0 * np.linalg.inv(c0), c, length_m, rise_s, j)
         peak = max(K.next_peak_v(s, d), abs(K.fext_peak_v(s, d)))
@@ -124,16 +132,116 @@ def test_the_estimate_is_near_the_coupled_solve_s_peak(record_property, length_m
         record_property(f"deviation, {name} {1e3 * length_m:g} mm", off)
         print(f"{name} {1e3 * length_m:g} mm: {off:.3g}")
         assert off <= 0.25, (name, peak, near, far)
-        assert math.copysign(1.0, far) == math.copysign(1.0, kf[j]), name
+        assert math.copysign(1.0, far) == math.copysign(1.0, s[0].kf_s_per_m), name
+
+
+def _five():
+    """Five lines of unequal widths in a row: neighbours couple, the others almost not."""
+    c0 = np.diag([60.0, 75.0, 62.0, 95.0, 70.0])
+    c = np.diag([190.0, 245.0, 200.0, 320.0, 225.0])
+    for a in range(4):
+        c0[a, a + 1] = c0[a + 1, a] = -7.0
+        c[a, a + 1] = c[a + 1, a] = -15.0
+    for a in range(3):
+        c0[a, a + 2] = c0[a + 2, a] = -0.7
+        c[a, a + 2] = c[a + 2, a] = -1.1
+    return c0 * 1e-12, c * 1e-12
+
+
+@pytest.mark.parametrize("length_m, rise_s", [(0.15, 0.3e-9), (0.03, 0.6e-9), (0.03, 0.1e-9), (0.4, 0.2e-9)])
+def test_a_net_behind_other_lines_stays_under_its_peak_and_error(length_m, rise_s):
+    """The far-end noise that comes through the lines in between: under the bound at matched ends, though far
+    over the net's own estimate on a long line."""
+    seen = []
+    for (c0, c), js in (((THREE_C0, THREE_C), (2,)), (_five(), (2, 3, 4))):
+        for j in js:
+            s, d = [_on_line_0(c, c0, j, 1e3 * length_m)], K.Drive(1.0, rise_s, "test", False)
+            near, far = (abs(x) for x in _solved_peaks(MU0_EPS0 * np.linalg.inv(c0), c, length_m, rise_s, j))
+            bound, peak = K.through_peak_v(s, d), max(K.next_peak_v(s, d), abs(K.fext_peak_v(s, d)))
+            print(f"{len(c)} lines, {j}: solved {near:.4f} {far:.4f}, peak {peak:.4f}, bound {bound:.4f}")
+            assert far <= bound * (1 + 1e-3)
+            assert near <= K.next_peak_v(s, d) + max(0.0, bound - abs(K.fext_peak_v(s, d)))
+            assert bound <= 6 * max(near, far)                  # a bound of use
+            seen.append(far / peak)
+    if length_m == 0.15:
+        assert max(seen) > 1.5                                  # the peak alone is not enough
+
+
+def test_the_bound_through_other_lines_adds_along_the_line():
+    s = _on_line_0(THREE_C, THREE_C0, 2, 40.0)
+    halves = [s._replace(end_mm=15.0), s._replace(start_mm=15.0)]
+    assert K.through_peak_v(halves, DRIVE) == pytest.approx(K.through_peak_v([s], DRIVE), rel=1e-12)
+    assert K.through_peak_v([], DRIVE) == 0.0
+    assert s.through_level == pytest.approx(1.0)                # equal lines
+    most = DRIVE.swing_v * (0.5 * s.through_level + s.through_end)
+    assert K.through_peak_v([s], DRIVE._replace(rise_s=0.0)) == most
+    assert K.through_peak_v([s._replace(end_mm=1e5)], DRIVE) == most
+    # nothing between two lines: the bound is their own far end, to the second order of the coupling
+    pair = _on_line_0(C_PAIR, MU0_EPS0 * np.linalg.inv(L_PAIR), 1, 40.0)
+    assert K.through_peak_v([pair], DRIVE) == pytest.approx(-K.fext_peak_v([pair], DRIVE), rel=0.05)
+
+
+@pytest.mark.parametrize("part_m, rise_s", [(0.075, 0.3e-9), (0.015, 0.6e-9), (0.2, 0.2e-9)])
+def test_a_line_that_takes_the_noise_first_and_passes_it_on_later_is_in_the_bound(part_m, rise_s):
+    """Line 1 runs beside line 2 and away from line 0, then beside line 0 and away from line 2: no single cut
+    shows the way from 2 to 0."""
+    def cut(k01, k12):
+        c0, c = np.diag([60.0, 62.0, 60.0]), np.diag([190.0, 200.0, 190.0])
+        for a, b, k in ((0, 1, k01), (1, 2, k12)):
+            c0[a, b] = c0[b, a] = -7.0 * k
+            c[a, b] = c[b, a] = -15.0 * k
+        return c0 * 1e-12, c * 1e-12
+    cuts, n = (cut(0.05, 1.0), cut(1.0, 0.05)), range(3)
+    ell = [MU0_EPS0 * np.linalg.inv(c0) for c0, _ in cuts]
+    z = [math.sqrt(ell[0][k, k] / cuts[0][1][k, k]) for k in n]
+    at = [tuple(f"{p}{k}" for k in n) for p in "nmf"]
+    parts = [VoltageSource("VS", "s", "0", Step(0.0, 2.0, 0.0, rise_s))]
+    parts += [Resistor(f"Rn{k}", "s" if k == 2 else "0", at[0][k], z[k]) for k in n]
+    parts += [Resistor(f"Rf{k}", at[2][k], "0", z[k]) for k in n]
+    parts += [MTL(f"M{q}", at[q], at[q + 1], ell[q], cuts[q][1], part_m) for q in (0, 1)]
+    td = 2 * part_m * math.sqrt(ell[0][0, 0] * cuts[0][1][0, 0])
+    res = tr.simulate(Circuit(nodes=("s", *at[0], *at[1], *at[2]), elements=parts, probes=("n0", "f0")),
+                      step_s=min(rise_s, td) / 60, stop_s=2.5 * td + 2 * rise_s)
+    near, far = (float(np.max(np.abs(res.node_voltages_v[p]))) for p in ("n0", "f0"))
+    d, mm = K.Drive(1.0, rise_s, "test", False), 1e3 * part_m
+    s = [_on_line_0(c, c0, 2, mm)._replace(start_mm=q * mm, end_mm=(q + 1) * mm)
+         for q, (c0, c) in enumerate(cuts)]
+    w = sum(K.line_couplings(c, c0).links_s_per_m * part_m for c0, c in cuts)
+    names = (K.LINE, "B", "A")
+    links = {a: {b: w[i, j] for j, b in enumerate(names) if j != i} for i, a in enumerate(names)}
+    relayed = K.relayed_peak_v(links, "A", 1.0, d)
+    print(f"solved {near:.4f} {far:.4f}, one cut {K.through_peak_v(s, d):.4f}, relayed {relayed:.4f}")
+    assert K.through_peak_v(s, d) < far <= abs(K.fext_peak_v(s, d)) + relayed <= 3 * far
+    assert near <= K.next_peak_v(s, d) + relayed
 
 
 def test_couplings_of_a_pair_are_the_oracle_s_and_a_homogeneous_row_has_no_kf():
-    kb, kf, v = K.line_couplings(C_PAIR, MU0_EPS0 * np.linalg.inv(L_PAIR))
+    k = K.line_couplings(C_PAIR, MU0_EPS0 * np.linalg.inv(L_PAIR))
     want = _stretch(0, 1, L_PAIR, C_PAIR)
-    assert (kb[1], kf[1], v) == pytest.approx((want.kb, want.kf_s_per_m, want.speed_m_per_s), rel=1e-6)
-    kb, kf, v = K.line_couplings(4.2 * THREE_C0, THREE_C0)
-    assert np.max(np.abs(kf * v)) < 1e-12
-    assert kb[1] > kb[2] > 0
+    assert (k.kb[1], k.kf_s_per_m[1], k.speed_m_per_s[0]) == pytest.approx(
+        (want.kb, want.kf_s_per_m, want.speed_m_per_s), rel=1e-6)
+    k = K.line_couplings(4.2 * THREE_C0, THREE_C0)
+    assert np.max(np.abs(k.kf_s_per_m * k.speed_m_per_s)) < 1e-12
+    assert np.max(np.abs(k.through_s_per_m * k.speed_m_per_s)) < 1e-6
+    assert k.kb[1] > k.kb[2] > 0
+
+
+def test_unequal_lines_follow_the_exact_solution():
+    """Unequal impedances and speeds, against the exact chain matrix of two weakly coupled lines: Kf, Kb and
+    the round trip of the stretch, which holds both speeds."""
+    c0 = np.array([[50.0, -3.0], [-3.0, 95.0]]) * 1e-12
+    c = np.array([[150.0, -6.0], [-6.0, 330.0]]) * 1e-12
+    k, ell = K.line_couplings(c, c0), MU0_EPS0 * np.linalg.inv(c0)
+    assert abs(k.speed_m_per_s[1] / k.speed_m_per_s[0] - 1) > 0.05
+    length = 0.02
+    _, far, s = _exact_ends(ell, c, length, 2e6)
+    assert (far / (s * length)).real == pytest.approx(k.kf_s_per_m[1], rel=1e-3)
+    line = _on_line_0(c, c0, 1, 1e3 * length)
+    trip = length * (1 / k.speed_m_per_s[0] + 1 / k.speed_m_per_s[1])
+    near, _, s = _exact_ends(ell, c, length, 3e9)
+    assert abs(near / (1 - np.exp(-s * trip)) - k.kb[1]) <= 1e-3 * k.kb[1]
+    slow = K.Drive(1.0, 4 * trip, "test", False)                # NEXT = Kb x round trip / ramp time
+    assert K.next_peak_v([line], slow) == pytest.approx(k.kb[1] / 4, rel=1e-9)
 
 
 # ---- the search on boards ---------------------------------------------------------------------------------
@@ -201,6 +309,25 @@ def test_three_aggressors_rank_by_distance_and_the_closest_stretch_weighs_most(c
 
 
 @needs_rust
+def test_a_left_out_net_behind_another_on_a_board_holds_the_solved_noise_in_the_total(cache):
+    """150 mm of microstrip, 0.3 ns: the net behind the first neighbour is left out, and its solved noise is
+    over its peak and under the total."""
+    board = _board([("A1", 0.15, -2.0, 152.0), ("A2", 0.5, -2.0, 152.0)], length=150.0, w=0.15)
+    d = K.Drive(1.0, 0.3e-9, "test", False)
+    r = _rank(board, cache, max_aggressors=1, channels={"A1": "X", "A2": "Y"}, drives={"X": d, "Y": d})
+    first, last = r.items
+    assert (first.net, first.state, last.net, last.state) == ("A1", "simulated", "A2", "left_out")
+    m = X.extract_cut(max(_cutter(board).default.sections, key=lambda s: s.length_mm).cut, cache=cache)
+    assert list(m.nets) == ["SIG", "A1", "A2"]
+    c, c0 = np.array(m.c_f_per_m), np.array(m.c0_f_per_m)
+    c, c0 = 0.5 * (c + c.T), 0.5 * (c0 + c0.T)
+    near, far = (abs(x) for x in _solved_peaks(MU0_EPS0 * np.linalg.inv(c0), c, 0.15, d.rise_s, 2))
+    print(f"solved {near:.4f} {far:.4f}, peak {last.peak_v:.4f}, error {last.error_v:.4f}")
+    assert last.peak_v < far <= r.left_out_total_v == last.peak_v + last.error_v
+    assert near <= last.next_v + last.next_error_v and far <= abs(last.fext_v) + last.fext_error_v
+
+
+@needs_rust
 def test_states_drives_and_totals(cache):
     board = _board([(f"A{k}", (0.2 + 0.4 * k) * (1 if k % 2 else -1), 3.0, 27.0) for k in range(5)])
     fast, slow = K.Drive(3.3, 0.2e-9, "channel", False), K.Drive(1.8, 2e-9, "channel", False)
@@ -222,20 +349,24 @@ def test_states_drives_and_totals(cache):
 
 
 @needs_rust
-def test_each_peak_has_its_own_error_and_the_smaller_peak_s_can_be_the_larger(cache, monkeypatch):
+def test_each_peak_has_its_own_error_and_the_smaller_peak_s_can_be_the_larger(cache, monkeypatch, tmp_path):
     """Written cut results: NEXT is the larger peak, FEXT has the larger error."""
     board, length_m, v = _board([("A", 0.5, -2.0, 32.0), ("Q", -0.5, -2.0, 32.0)]), 1e-3, 1.6e8
+
+    kb, area = {"A": 0.05, "Q": 0.05}, {"A": 0.0, "Q": 0.0}
 
     def written(cut, settings):
         nets = {c.net for c in cut.copper if c.role == "neighbour"}
         return {"speed_m_per_s": v, "no_reference": False, "unseen": 0.0,
-                "nets": {n: [0.05, -1e-10, 0.001, 2e-10] for n in nets}}
+                "nets": {n: [kb[n], -1e-10, 0.001, 2e-10, v, area[n], 0.0, 1.0] for n in nets},
+                "links": []}
     monkeypatch.setattr(K, "_coupling_job", written)
     r = _rank(board, cache, quiet_nets=["Q"])
     a, q = _by_net(r)["A"], _by_net(r)["Q"]
     length_m *= a.coupled_length_mm
-    assert a.next_error_v == pytest.approx(0.001 * 2 * length_m / v / DRIVE.rise_s * DRIVE.swing_v)
-    assert a.fext_error_v == pytest.approx(2e-10 * length_m / DRIVE.rise_s * DRIVE.swing_v)
+    second = a.next_v ** 2 / DRIVE.swing_v
+    assert a.next_error_v == pytest.approx(0.001 * 2 * length_m / v / DRIVE.rise_s * DRIVE.swing_v + second)
+    assert a.fext_error_v == pytest.approx(2e-10 * length_m / DRIVE.rise_s * DRIVE.swing_v + second)
     assert a.peak_v == a.next_v > abs(a.fext_v) and a.fext_error_v > a.next_error_v
     assert a.error_v == a.fext_error_v
     assert q.state == "quiet" and r.left_out_total_v == a.peak_v + a.error_v
@@ -244,6 +375,19 @@ def test_each_peak_has_its_own_error_and_the_smaller_peak_s_can_be_the_larger(ca
     r = _rank(board, cache, max_aggressors=1, **kw)
     assert sorted(x.state for x in r.items) == ["left_out", "simulated"]
     assert r.left_out_total_v == sum(x.peak_v + x.error_v for x in r.items if x.state == "left_out")
+    # what comes through other lines: in both errors, over the net's own far end; the peak does not move
+    area["A"] = 9e-10
+    more = _by_net(_rank(board, X.ExtractionCache(tmp_path / "more")))["A"]
+    over = 8e-10 * length_m / DRIVE.rise_s * DRIVE.swing_v
+    assert more.peak_v == a.peak_v and more.fext_error_v == pytest.approx(over + second)
+    assert more.next_error_v == pytest.approx(a.next_error_v + over)
+    # and does not move the order: the stronger direct neighbour is simulated, the other counts whole
+    kb["Q"], area["A"], area["Q"] = 0.04, 0.0, 9e-9
+    r = _rank(board, X.ExtractionCache(tmp_path / "order"), max_aggressors=1, **kw)
+    first, last = r.items
+    assert (first.net, first.state, last.net, last.state) == ("A", "simulated", "Q", "left_out")
+    assert last.peak_v + last.error_v > first.peak_v + first.error_v
+    assert r.left_out_total_v == last.peak_v + last.error_v
 
 
 @needs_rust
@@ -297,8 +441,7 @@ def test_the_stated_error_holds_the_full_level_s_value(cache):
     cut = max((s for s in _cutter(board).default.sections if any(c.net == "AGG" for c in s.cut.copper)),
               key=lambda s: s.length_mm).cut
     full = X.extract_cut(cut, cache=cache)
-    kb, kf, v = K.line_couplings(full.c_f_per_m, full.c0_f_per_m)
-    s = [K.Stretch(0.0, a.coupled_length_mm, kb[1], kf[1], v)]
+    s = [_on_line_0(full.c_f_per_m, full.c0_f_per_m, 1, a.coupled_length_mm)]
     assert max(abs(a.next_v - K.next_peak_v(s, DRIVE)), abs(a.fext_v - K.fext_peak_v(s, DRIVE))) <= a.error_v
 
 
