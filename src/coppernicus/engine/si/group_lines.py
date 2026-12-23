@@ -38,11 +38,12 @@ class Covered(NamedTuple):
 
 def covered_of(geometry: Any, matrices: Sequence[GroupMatrices], member: str, path: int) -> List[Covered]:
     """The stretches of ``member``'s path ``path`` in the coupled sections of ``geometry``, in path order. A
-    section with no copper of a confirmed reference in its cut holds none: its matrices depend on the solver's
-    box, so the line is extracted there alone and refused as a single line is."""
+    section with no copper of a confirmed reference in its cut, or only too far from the member, holds none:
+    its matrices depend on the solver's box, so the line is extracted there alone and refused as a single line
+    is."""
     out = []
     for s, m in zip(geometry.sections, matrices, strict=True):
-        if s.no_reference:
+        if s.no_reference or member in m.no_reference:
             continue
         nets = tuple(s.net_of[n] for n in m.members)
         out += [Covered(x.start_mm, x.end_mm, m, member, nets, s.cut.key) for x in s.spans

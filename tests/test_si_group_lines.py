@@ -210,29 +210,38 @@ def test_a_stretch_whose_error_is_no_bound_is_said(beside, monkeypatch):
     assert f"1 stretch(es), {mm:.4g} mm in all" in said
 
 
-def test_a_line_with_no_plane_under_part_of_it_is_refused_as_alone(tmp_path):
-    """Two lines over a slot 4 mm wide, no other plane: no line constants there, beside a neighbour too."""
+@pytest.mark.parametrize("slot_mm, beside_mm", [(4.0, None), (8.0, 3.0), (8.0, 5.0)])
+def test_a_line_with_no_plane_under_part_of_it_is_refused_as_alone(tmp_path, slot_mm, beside_mm):
+    """Two lines over a slot, no other plane but one ``beside_mm`` to the side: too far to be the lines'
+    reference (more than half of their field ends on the solver's box). No line constants there, beside a
+    neighbour too: each line gets the answer it gets alone."""
+    def refusal(run):
+        try:
+            run()
+        except S.ChannelBlocked as e:
+            return str(e)
+        return None
     lines = {n: [(FRONT, ((0.0, k * PITCH), (30.0, k * PITCH)))] for k, n in enumerate(("VIC", "AGG"))}
     path = write_project(tmp_path, lines)
+    a, b_ = 15.0 - slot_mm / 2, 15.0 + slot_mm / 2
 
     def planes(b):
-        for x0, x1 in ((-5.0, 13.0), (17.0, 45.0)):
+        for x0, x1 in ((-5.0, a), (b_, 45.0)):
             SY._si_plane(b, SY.IN1, (x0, -15.0, x1, 15.0))
+        if beside_mm is not None:
+            SY._si_plane(b, SY.IN1, (a, PITCH + beside_mm, b_, 15.0))
     SY.save_snapshot(SY.lines_board("slot", lines, planes=(), extra=planes), tmp_path / "board.kipi.json")
-    with pytest.raises(S.ChannelBlocked, match="no reference: no line impedance") as alone:
-        prepared(path, "VIC")
+    alone = {n: refusal(lambda n=n: prepared(path, n)) for n in lines}
+    assert "no reference: no line impedance" in alone["VIC"]
     _, proj, board, _, plans, _, _ = S.load_channels(path, ["VIC", "AGG"], Session())
     ctx = G.Context(board, proj, S.project_stackup(board, proj, "p"), S.project_settings(proj, quick=True),
                     S.default_cache(), 1)
     plans = [G.with_built_legs(ctx, p) for p in plans]
     coupled = G.couple(ctx, "g", {p.name: (p, G.leg_lines(p)) for p in plans})
-    flags = [s.no_reference for s in coupled.geometry.sections]
+    flags = [s.no_reference if beside_mm is None else m.no_reference == ("VIC", "AGG")
+             for s, m in zip(coupled.geometry.sections, coupled.matrices)]
     assert any(flags) and not all(flags)
-    for p in plans:
-        with pytest.raises(S.ChannelBlocked, match="no reference: no line impedance") as grouped:
-            G.prepare(ctx, p, coupled)
-        if p.name == "VIC":
-            assert str(grouped.value) == str(alone.value)
+    assert {p.name: refusal(lambda p=p: G.prepare(ctx, p, coupled)) for p in plans} == alone
 
 
 def test_no_document_of_a_group_shows_a_covered_stretchs_z0(tmp_path, monkeypatch):

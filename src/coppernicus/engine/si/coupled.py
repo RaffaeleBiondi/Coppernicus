@@ -268,6 +268,8 @@ class GroupMatrices:
     reason: str = ""
     #: The absolute error of Kf (:func:`coupling`), [victim, other]; None: from L's and C's errors.
     kf_error_s_per_m: Optional[np.ndarray] = None
+    #: The members with no reference in a cut but the walls of the box: their terms depend on the box.
+    no_reference: Tuple[str, ...] = ()
 
 
 class Coupling(NamedTuple):
@@ -1310,7 +1312,8 @@ def _picked(m: MatrixErrors, entry: Mapping, conductors: Mapping[str, str]) -> G
     pick = np.ix_(order, order)
     return GroupMatrices(tuple(conductors), *(_frozen(a[pick]) for a in (
         m.l_h_per_m, m.c_f_per_m, m.l_error_h_per_m, m.c_error_f_per_m)), m.error_reliable, entry["level"],
-        m.reason, None if m.kf_error_s_per_m is None else _frozen(m.kf_error_s_per_m[pick]))
+        m.reason, None if m.kf_error_s_per_m is None else _frozen(m.kf_error_s_per_m[pick]),
+        tuple(x for x in conductors if conductors[x] in entry["no_reference"]))
 
 
 def _conductors(cut: Cut, nets: Mapping[str, str]) -> Dict[str, str]:
@@ -1379,7 +1382,8 @@ def _stretch(x, nets: Mapping[str, str], of) -> GroupMatrices:
     reasons = dict.fromkeys(e.reason for e in (m, *ends) if e.reason)
     return replace(m, l_error_h_per_m=l_err, c_error_f_per_m=c_err, kf_error_s_per_m=kf_err,
                    reason="; ".join(reasons),
-                   error_reliable=all(e.error_reliable for e in (m, *ends)))
+                   error_reliable=all(e.error_reliable for e in (m, *ends)),
+                   no_reference=tuple(n for n in m.members if any(n in e.no_reference for e in (m, *ends))))
 
 
 def _with_lumps(s: CoupledSection, of) -> GroupMatrices:
@@ -1390,6 +1394,7 @@ def _with_lumps(s: CoupledSection, of) -> GroupMatrices:
     l_err, c_err = np.array(m.l_error_h_per_m), np.array(m.c_error_f_per_m)
     kf, kf_err = kf_matrix(m.l_h_per_m, m.c_f_per_m), np.array(m.kf_error_s_per_m)
     reasons, reliable = dict.fromkeys([m.reason] if m.reason else []), m.error_reliable
+    bare = m.no_reference
     for x in s.lumps:
         q, share = _stretch(x, s.net_of, of), min(x.length_mm / s.length_mm, 1.0)
         l_err += share * (np.abs(q.l_h_per_m - m.l_h_per_m)
@@ -1400,13 +1405,14 @@ def _with_lumps(s: CoupledSection, of) -> GroupMatrices:
                            + np.maximum(q.kf_error_s_per_m - m.kf_error_s_per_m, 0.0))
         reasons.update(dict.fromkeys([q.reason] if q.reason else []))
         reliable = reliable and q.error_reliable
+        bare = tuple(n for n in m.members if n in (*bare, *q.no_reference))
     if s.no_reference:
         reasons["no copper of a confirmed reference in a cut"] = None
     if s.unsure:
         reasons[s.unsure] = None
     return replace(m, l_error_h_per_m=_frozen(l_err), c_error_f_per_m=_frozen(c_err),
                    kf_error_s_per_m=_frozen(kf_err), reason="; ".join(reasons),
-                   error_reliable=reliable and not s.no_reference and not s.unsure)
+                   error_reliable=reliable and not s.no_reference and not s.unsure, no_reference=bare)
 
 
 def group_matrices(section: CoupledSection, settings: ExtractorSettings, *,
