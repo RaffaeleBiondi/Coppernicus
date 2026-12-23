@@ -3157,14 +3157,14 @@ def _skin_solve(solve, cut: Cut, settings: ExtractorSettings) -> tuple:
 
 
 #: The matrices of a coupled group's cut (0.7.0, :mod:`coppernicus.engine.si.coupled`) are entries of their
-#: own kinds, one per level, that keep what every mesh level gave: a rule for their errors can change without
-#: a new solve. Mesh refinements per level, coarsest first; the last is the one whose values are used (the
-#: full level extrapolates instead).
+#: own kinds, one per level, that keep what every mesh level gave: the rule for their errors
+#: (:mod:`~coppernicus.engine.si.coupling_error`) can change without a new solve. Mesh refinements per level,
+#: coarsest first.
 COUPLED_LEVELS = {"full": (COARSE_LEVELS["4h"], COARSE_LEVELS["2h"], 1.0),
                   "quick": (COARSE_LEVELS["4h"], COARSE_LEVELS["2h"]),
                   "super_quick": (COARSE_LEVELS["8h"], COARSE_LEVELS["4h"])}
-#: The layout of a coupled entry (another one is a miss).
-COUPLED_FORMAT = 1
+#: The layout of a coupled entry, in its cache kind: entries of another one are not read.
+COUPLED_FORMAT = 2
 
 
 def coupled_level(settings: ExtractorSettings) -> str:
@@ -3177,45 +3177,32 @@ def coupled_level(settings: ExtractorSettings) -> str:
 def coupled_kind(settings: ExtractorSettings) -> str:
     """The cache kind of a coupled cut at ``settings``' level (:func:`cache_key`)."""
     level = coupled_level(settings)
-    return "coupled" if level == "full" else f"coupled {level}"
+    return f"coupled{COUPLED_FORMAT} {level}"
 
 
 def coupled_entry(section: CrossSection, settings: ExtractorSettings) -> dict:
-    """``section``'s matrices at ``settings``' level as a cache entry (JSON types; SI per metre; ``names``:
-    the signal conductors in matrix order): ``levels``, one per mesh level, coarsest first, with its
-    ``refinement``, C, C0 (as solved), its nodes and the mesh size where the field is; ``c`` and ``c0``, the
-    values used (full: extrapolated by the extraction's own error control; else the finest level's);
-    ``box``: C and C0 with the domain box enlarged once or twice, on the 2h mesh (full only);
-    ``reliable``: False when a conductor has no reference or a weak one, or (full) the order of convergence
-    was not measured; ``no_reference``: those conductors; ``warnings``; ``solve_s``."""
+    """``section``'s solves at ``settings``' level as a cache entry (JSON types; F/m; ``names``: the signal
+    conductors in matrix order): ``levels``, one per mesh level, coarsest first, with its ``refinement``, C
+    and C0 as solved, ``c_box`` and ``c0_box`` (each conductor's capacitance to the domain box), its nodes and
+    the mesh size where the field is; ``no_reference``: the conductors with no reference but the box;
+    ``warnings``; ``solve_s``."""
     from coppernicus.engine.si.xsection_accuracy import NO_REFERENCE_BOX_SHARE
     t0 = time.perf_counter()
     level = coupled_level(settings)
     refinements = COUPLED_LEVELS[level]
-    if level == "full":
-        control = replace(settings.control, levels=3)
-        ex = extract_section(section, settings.mesh, control)
-        results, c, c0 = ex.levels, ex.c_f_per_m, ex.c0_f_per_m
-        box = [r for r in (ex.box_check, ex.box_check_2) if r is not None]
-        reliable, no_ref, warnings = ex.estimate_reliable, ex.no_reference, ex.warnings
-    else:
-        s = resolved(section, settings.mesh)
-        results = tuple(solve(section, s.refined(f)) for f in refinements)
-        last = results[-1]
-        c, c0, box = last.c_f_per_m, last.c0_f_per_m, []
-        to_ref = np.asarray(last.c_to_reference_f_per_m, dtype=float)
-        share = to_ref[:, -1] / to_ref.sum(axis=1)
-        no_ref = tuple(n for n, x in zip(last.names, share) if x > NO_REFERENCE_BOX_SHARE)
-        reliable = not no_ref
-        warnings = tuple(dict.fromkeys(w for r in results for w in r.warnings))
-
-    def matrices(r) -> dict:
-        return {"c": np.asarray(r.c_f_per_m).tolist(), "c0": np.asarray(r.c0_f_per_m).tolist()}
+    s = resolved(section, settings.mesh)
+    results = [solve(section, s.refined(f)) for f in refinements]
+    to_ref = np.asarray(results[-1].c_to_reference_f_per_m, dtype=float)
+    share = to_ref[:, -1] / to_ref.sum(axis=1)
     return {"coupled_format": COUPLED_FORMAT, "level": level, "names": list(results[-1].names),
-            "levels": [{"refinement": f, **matrices(r), "nodes": int(r.mesh.nodes),
-                        "field_edge_mm": float(r.mesh.field_edge_mm)} for f, r in zip(refinements, results)],
-            "box": [matrices(r) for r in box], "c": np.asarray(c).tolist(), "c0": np.asarray(c0).tolist(),
-            "reliable": bool(reliable), "no_reference": list(no_ref), "warnings": list(warnings),
+            "levels": [{"refinement": f, "c": np.asarray(r.c_f_per_m).tolist(),
+                        "c0": np.asarray(r.c0_f_per_m).tolist(),
+                        "c_box": np.asarray(r.c_to_reference_f_per_m)[:, -1].tolist(),
+                        "c0_box": np.asarray(r.c0_to_reference_f_per_m)[:, -1].tolist(),
+                        "nodes": int(r.mesh.nodes), "field_edge_mm": float(r.mesh.field_edge_mm)}
+                       for f, r in zip(refinements, results)],
+            "no_reference": [n for n, x in zip(results[-1].names, share) if x > NO_REFERENCE_BOX_SHARE],
+            "warnings": list(dict.fromkeys(w for r in results for w in r.warnings)),
             "solve_s": time.perf_counter() - t0}
 
 
@@ -3233,14 +3220,13 @@ def _stored_coupled(stored: Optional[dict]) -> Optional[Tuple[dict, None]]:
         return None
     try:
         names = stored["names"]
-        shape = (len(names), len(names))
-        levels = stored["levels"]
+        n, levels = len(names), stored["levels"]
         ok = (stored["level"] in COUPLED_LEVELS and all(isinstance(n, str) for n in names)
               and [x["refinement"] for x in levels] == list(COUPLED_LEVELS[stored["level"]])
-              and all(np.shape(np.asarray(x[k], dtype=float)) == shape
-                      for x in (stored, *levels, *stored["box"]) for k in ("c", "c0"))
-              and isinstance(stored["reliable"], bool) and isinstance(stored["no_reference"], list)
-              and isinstance(stored["warnings"], list))
+              and all(np.shape(np.asarray(x[k], dtype=float)) == shape for x in levels
+                      for k, shape in (("c", (n, n)), ("c0", (n, n)), ("c_box", (n,)), ("c0_box", (n,))))
+              and all(float(x["field_edge_mm"]) > 0 for x in levels)
+              and isinstance(stored["no_reference"], list) and isinstance(stored["warnings"], list))
     except (KeyError, TypeError, ValueError):
         return None
     return (stored, None) if ok else None
