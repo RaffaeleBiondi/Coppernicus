@@ -23,9 +23,11 @@ import dataclasses
 import math
 import weakref
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from coppernicus.engine.si.sections import PathCutter
+from coppernicus.engine.si.walk_store import WalkStore
 from coppernicus.project import Project
 from coppernicus.service import errors as E
 from coppernicus.service import si as S
@@ -48,13 +50,19 @@ class Context:
     #: the last search for lines side by side: what it was asked, and its geometry (:meth:`searched`)
     last_search: List[tuple] = field(default_factory=list, compare=False, repr=False)
 
+    @cached_property
+    def store(self) -> Optional[WalkStore]:
+        """The walks of earlier runs, beside the extraction cache: this run's own store (it takes the board's
+        content once)."""
+        return WalkStore.beside(self.cache)
+
     def cutter(self, graph: Any, path: Any, references: Any) -> PathCutter:
         """The walk of a line, made once: finding what lies between the lines, coupling them and extracting
         them take the same one. :meth:`forget` frees them."""
         key = self._key(graph, path, references)
         if key not in self.walks:
             self.walks[key] = PathCutter(self.board, graph, path, references, self.stackup,
-                                         cancelled=self.cancelled)
+                                         cancelled=self.cancelled, store=self.store)
         return self.walks[key]
 
     def take(self, graph: Any, path: Any, references: Any) -> PathCutter:
