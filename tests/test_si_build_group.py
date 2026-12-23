@@ -462,6 +462,24 @@ def test_the_window_budget_keeps_the_largest_pieces_as_lines():
     assert_totals(built, ["A", "B"], sections, [pair_matrices()] * 8)
 
 
+def test_the_window_budget_works_every_piece_out_once(monkeypatch):
+    """Each piece it keeps as a line makes it go over the chain again: the same circuit as from scratch, with
+    a small share of the matrix work."""
+    ms, rng = two_lines(), np.random.default_rng(4)
+    lcs = [pair_matrices(0.1, 0.07, z0=z) for z in rng.uniform(20.0, 150.0, 60)]
+    sections = in_a_row(rng.uniform(0.02, 0.1, 60))
+    modes, units, calls, passes = G._mtl.modal_decomposition, G._units, [], []
+    monkeypatch.setattr(G._mtl, "modal_decomposition", lambda *a: calls.append(1) or modes(*a))
+    built = group(ms, sections, lcs)
+    kept, calls[:] = len(calls), []
+    monkeypatch.setattr(G, "_units", lambda c, r, e, p, known: passes.append(1) or units(c, r, e, p, {}))
+    scratch = group(ms, sections, lcs)
+    assert repr(built.circuit.elements) == repr(scratch.circuit.elements)
+    assert built.sections == scratch.sections and built.warnings == scratch.warnings
+    assert built.merge_bound_pct_of_swing == scratch.merge_bound_pct_of_swing
+    assert len(passes) >= 5 and kept < 0.4 * len(calls)
+
+
 def conductor_delay_s(built, name):
     """A member's delay from pad to pad on the built circuit, by element: single lines, conductors of coupled
     lines (whose matrices here have no mutual term) and lumped pieces."""

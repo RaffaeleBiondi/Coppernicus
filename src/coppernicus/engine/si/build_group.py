@@ -44,6 +44,8 @@ second order in the coupling."""
 
 from __future__ import annotations
 
+import copy
+import heapq
 import math
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
@@ -255,45 +257,73 @@ def _joined(atoms: Sequence[Tuple[_Section, float]]) -> List[Tuple[_Section, flo
     return out
 
 
-def _units(chain: Sequence[_Section], rise: Optional[float], eps: float, pinned: Set[tuple]) -> List[_Unit]:
+def _units(chain: Sequence[_Section], rise: Optional[float], eps: float, pinned: Set[tuple],
+           known: Dict[tuple, _Unit]) -> List[_Unit]:
     """The units of a chain (module docstring, "Short coupled sections"); a section in ``pinned`` is a
-    line of its own, neither joined nor lumped."""
-    units = [_Unit([(s, 1.0)], settled=("s", s.index) in pinned) for s in chain]
+    line of its own, neither joined nor lumped. ``known``: the units already worked out, by their atoms (the
+    budget asks again with one more pin: nearly all are the same)."""
+    def unit(atoms: List[Tuple[_Section, float]]) -> _Unit:
+        key = tuple((s.index, f) for s, f in atoms)
+        if key not in known:
+            known[key] = _Unit(atoms)
+            if rise is not None:
+                known[key].judge(rise)
+        return copy.copy(known[key])
+
+    units: List[Optional[_Unit]] = [unit([(s, 1.0)]) for s in chain]
+    held = set()
+    for k, s in enumerate(chain):
+        if ("s", s.index) in pinned:
+            units[k].settled = True
+            held.add(k)
     if rise is None:
         return units
-    held = {id(u) for u in units if u.settled}
     short, half = rise / RISE_STEPS, MERGE_SHARE * eps
-    while True:
-        todo = [(u.tau_min, k) for k, u in enumerate(units) if not u.settled and u.tau_min < short]
-        if not todo:
-            return units
-        k = min(todo)[1]
+    # A unit keeps its place in the list; two joined into one leave a place empty (None).
+    n_units = len(units)
+    before, after = list(range(-1, n_units - 1)), list(range(1, n_units + 1))
+    todo = [(u.tau_min, k, 0) for k, u in enumerate(units) if not u.settled and u.tau_min < short]
+    heapq.heapify(todo)
+    puts = [0] * n_units                                   # how often each place was given another unit
+
+    def put(k: int, u: Optional[_Unit]) -> None:
+        units[k] = u
+        puts[k] += 1
+        if u is not None and u.tau_min < short:
+            heapq.heappush(todo, (u.tau_min, k, puts[k]))
+    while todo:
+        _, k, which = heapq.heappop(todo)
+        if puts[k] != which:                               # joined to another one since
+            continue
         u = units[k]
         options = []
-        for j in (k - 1, k + 1):
-            if not 0 <= j < len(units) or id(units[j]) in held or units[j].how != LINE:
+        for j in (before[k], after[k]):
+            if not 0 <= j < n_units or j in held or units[j].how != LINE:
                 continue
-            n, before = units[j], j < k
+            n = units[j]
             taken, rest = n.atoms, []
             if n.tau_min >= 2.1 * short - u.tau_min:       # long: only the slice that makes u long enough
                 share = (short - u.tau_min) / n.tau_min * 1.05
-                taken, rest = _slice(n, share, from_start=not before)
-            new = _Unit(_joined(list(taken) + u.atoms if before else u.atoms + list(taken)))
-            new.judge(rise)
-            left = _Unit(rest) if rest else None
-            if left is not None:
-                left.judge(rise)
+                taken, rest = _slice(n, share, from_start=j > k)
+            new = unit(_joined(list(taken) + u.atoms if j < k else u.atoms + list(taken)))
+            left = unit(rest) if rest else None
             options.append((max(new.bound, left.bound or 0.0) if left else new.bound, j, new, left))
         best = min(options, key=lambda o: (o[0], o[1]), default=None)
         if best is not None and best[0] <= half:
             _, j, new, left = best
-            keep = [left] if left else []
-            units[min(j, k):max(j, k) + 1] = keep + [new] if j < k else [new] + keep
+            put(j, left)
+            if left is None:
+                if before[j] >= 0:
+                    after[before[j]] = after[j]
+                if after[j] < n_units:
+                    before[after[j]] = before[j]
+            put(k, new)
             continue
         u.settled = True
         u.bound = None if best is None else best[0]
         if lumped_lc_bound(u.tau_max, rise) <= half and u.lumpable():
             u.how, u.bound = LUMPED, lumped_lc_bound(u.tau_max, rise)
+    return [u for u in units if u is not None]
 
 
 # ------------------------------------------------------------------------------------------ one member
@@ -327,6 +357,7 @@ class _MemberBuilder(_Builder):
         self.chain_of: Dict[int, _Chain] = {}                 # section index -> its chain
         self.rests: Dict[Tuple[int, int], Tuple[float, float, str]] = {}   # (chain, boundary) -> L, C, how
         self._placed: Dict[int, Tuple[str, str]] = {}         # chain -> its two nodes, in walk order
+        self._at: Optional[Dict[int, List[Tuple[int, _Line]]]] = None        # pieces_of, by section
 
     def _cut_path(self, P: PathInputs, issues: List[BuildIssue]) -> PathInputs:
         """``P`` with its segments cut at its coupled spans."""
@@ -400,7 +431,14 @@ class _MemberBuilder(_Builder):
         return out
 
     def pieces_of(self, index: int) -> List[Tuple[int, _Line]]:
-        return [(p, m) for p, lines in self.plines.items() for m in lines if m.coupled == index]
+        """The pieces in coupled section ``index``, each with its path (after the layout)."""
+        if self._at is None:
+            self._at = {}
+            for p, lines in self.plines.items():
+                for m in lines:
+                    if m.coupled is not None:
+                        self._at.setdefault(m.coupled, []).append((p, m))
+        return self._at.get(index, [])
 
     def coord(self, index: int) -> float:
         """The delay from this member's driver to the middle of coupled section ``index`` (s)."""
@@ -552,46 +590,40 @@ class _Group:
         each member's own short sections with what is left of it."""
         pinned: Set[tuple] = set()
         half = MERGE_SHARE * self.eps
+        home = {("s", s.index): chain for chain in self.chains for s in chain.sections}
+        known: Dict[tuple, _Unit] = {}
+        points: Dict[str, List[tuple]] = {b.name: [] for b in self.builders}
+        edge = {b.name: (0.0, ()) for b in self.builders}             # the worst 2 e of its units, that piece
+        windows: Dict[str, Tuple[float, float]] = {}
+        found: Dict[int, Tuple[Dict[str, List[tuple]], Dict[str, tuple]]] = {}         # by chain
+        again = self.chains                                           # those the last pin can change
         while True:
-            points: Dict[str, List[tuple]] = {b.name: [] for b in self.builders}
-            edge = {b.name: (0.0, ()) for b in self.builders}         # the worst 2 e of its units, that piece
-            for chain in self.chains:
-                chain.units = _units(chain.sections, self.rise, self.eps, pinned)
+            for chain in again:
+                chain.units = _units(chain.sections, self.rise, self.eps, pinned, known)
                 chain.ports = [{} for _ in chain.units]
-                names = chain.sections[0].names
-                if self.rise is not None:
-                    for u in chain.units:
-                        joined = u.how == LINE
-                        if joined and len(u.atoms) == 1:
-                            continue
-                        s = u.worst if joined else u.atoms[0][0]
-                        for name in names:
-                            points[name].append((self.by_name[name].coord(s.index),
-                                                 u.rest if joined else u.bound, ("s", s.index), s))
-                            edge[name] = max(edge[name], (u.edge, ("s", s.index)), key=lambda e: e[0])
-                for name, row in self._rests(chain, pinned).items():
-                    b = self.by_name[name]
-                    for k, (l_h, c_f, how, key) in enumerate(row):
-                        b.rests[(chain.index, k)] = (l_h, c_f, how)
-                        if how == LUMPED_LC:
-                            at = [x.index for x in chain.sections]
-                            s = chain.sections[0 if key[3] < 0 else at.index(key[3])]
-                            points[name].append((b.coord(s.index),
-                                                 lumped_lc_bound(math.sqrt(l_h * c_f), self.rise), key, s))
+                found[chain.index] = self._bounds(chain, pinned)
             if self.rise is None:
                 break
+            for b in self.builders:
+                if b.name in windows and not any(b.name in chain.sections[0].names for chain in again):
+                    continue
+                points[b.name] = sorted((p for pts, _ in found.values() for p in pts.get(b.name, ())
+                                         if p[1] > 0.0), key=lambda p: p[0])
+                edge[b.name] = max([(0.0, ())] + [e[b.name] for _, e in found.values() if b.name in e],
+                                   key=lambda e: e[0])
+                windows[b.name] = b._window(points[b.name])
             worst: Tuple[float, float, List[tuple], str] = (0.0, 0.0, [], "")
             for b in self.builders:
-                pts = sorted((p for p in points[b.name] if p[1] > 0.0), key=lambda p: p[0])
-                points[b.name] = pts
-                total, lo = b._window(pts)
+                total, lo = windows[b.name]
                 if total + edge[b.name][0] > worst[0]:
-                    worst = (total + edge[b.name][0], lo, pts, b.name)
+                    worst = (total + edge[b.name][0], lo, points[b.name], b.name)
             if worst[0] <= half * (1 + 1e-12):
                 break
             _, lo, pts, name = worst
             inside = [(p[1], str(p[2]), p[2]) for p in pts if lo <= p[0] <= lo + self.rise]
-            pinned.add(max(inside + [(edge[name][0], str(edge[name][1]), edge[name][1])])[2])
+            pin = max(inside + [(edge[name][0], str(edge[name][1]), edge[name][1])])[2]
+            pinned.add(pin)
+            again = [home[pin] if pin[0] == "s" else self.chains[pin[2]]]
         for b in self.builders:
             if self.rise is not None:
                 b.reserve = edge[b.name][0]
@@ -599,6 +631,32 @@ class _Group:
                     p, m = b.pieces_of(s.index)[0]
                     b.fixed.append((at, v, (p, m.index), _SETTLED))
             b._decide()
+
+    def _bounds(self, chain: _Chain, pinned: Set[tuple]) -> Tuple[Dict[str, List[tuple]], Dict[str, tuple]]:
+        """Member -> the bounds of the chain's units and of the single pieces between them (each its delay
+        from the driver, the bound, its budget key and a section there), and its worst 2 e with that piece."""
+        points: Dict[str, List[tuple]] = {name: [] for name in chain.sections[0].names}
+        edge: Dict[str, tuple] = {name: (0.0, ()) for name in points}
+        if self.rise is not None:
+            for u in chain.units:
+                joined = u.how == LINE
+                if joined and len(u.atoms) == 1:
+                    continue
+                s = u.worst if joined else u.atoms[0][0]
+                for name in points:
+                    points[name].append((self.by_name[name].coord(s.index), u.rest if joined else u.bound,
+                                         ("s", s.index), s))
+                    edge[name] = max(edge[name], (u.edge, ("s", s.index)), key=lambda e: e[0])
+        at = {x.index: x for x in chain.sections}
+        for name, row in self._rests(chain, pinned).items():
+            b = self.by_name[name]
+            for k, (l_h, c_f, how, key) in enumerate(row):
+                b.rests[(chain.index, k)] = (l_h, c_f, how)
+                if how == LUMPED_LC:
+                    s = chain.sections[0] if key[3] < 0 else at[key[3]]
+                    points[name].append((b.coord(s.index),
+                                         lumped_lc_bound(math.sqrt(l_h * c_f), self.rise), key, s))
+        return points, edge
 
     # -------------------------------------------------------------- the coupled elements
     def emit(self) -> None:
