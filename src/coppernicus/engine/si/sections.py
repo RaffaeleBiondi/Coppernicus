@@ -2750,6 +2750,63 @@ def facing_height_mm(line: CutCopper, copper: Sequence[CutCopper], *, beside: fl
     return best
 
 
+#: How far before an arc's centre the copper past it is read from (mm).
+_BEFORE_MM = 1e-3
+
+
+def _beyond_arc(cutter: PathCutter, at_mm: float, cut: Cut, layer_id: int, nets: Sequence[str]
+                ) -> List[Tuple[float, float]]:
+    """The copper of ``nets`` on ``layer_id`` past the inner edge of a tight arc's cut, which stops at the
+    arc's centre (:data:`TIGHT_ARC`): (u0, u1) along the cut's line, straight on through the centre as far as
+    the window looks, read from the board. Nothing for any other cut."""
+    k, s = cutter.locate(at_mm)
+    e = cutter.track_pieces[k][0]
+    window = cutter.layer_window_mm(e.layer_id)
+    if e.kind != ARC or e.center_mm is None or not e.radius_mm < window or not nets:
+        return []
+    p, n = cutter._piece(k, None)[0].line(s)
+    c = np.array(e.center_mm, dtype=float)
+    side = 1.0 if float((c - p) @ n) > 0 else -1.0
+    copper = via_holes(cutter._snap).copper(layer_id, nets, shapely.box(
+        *(c - e.radius_mm - window), *(c + e.radius_mm + window)))
+    # From just before the centre: the cut's copper ends a rounding error short of it.
+    found = shapely.intersection(LineString([c - side * _BEFORE_MM * n, p + side * window * n]), copper)
+    out = []
+    for g in shapely.get_parts(found):
+        us = [float((np.asarray(q) - p) @ n) for q in g.coords]
+        if len(us) > 1:
+            out.append((min(us), max(us)))
+    return out
+
+
+def _covers(lo: float, hi: float, spans: Iterable[Tuple[float, float]], tol: float) -> bool:
+    """Whether ``spans`` together cover [lo, hi], gaps of ``tol`` aside."""
+    for a, b in sorted(spans):
+        if a <= lo + tol:
+            lo = max(lo, b)
+    return lo >= hi - tol
+
+
+def _faced_mm(cutter: PathCutter, at_mm: float, cut: Cut, members: Sequence[str] = ()) -> Optional[float]:
+    """:func:`facing_height_mm` of the line of ``cut``, the cut at ``at_mm`` of the path, where the cut shows
+    no plane because a tight arc's stops at its centre: the nearest plane of a confirmed reference net that
+    the board has there, the line's width and one distance past it on each side."""
+    line, best = cut.signal, None
+    for net, name in cutter.references(cut):
+        layer = next((q for q in cutter._cu if q.name == name), None)
+        if layer is None or net in members:
+            continue
+        d = max(layer.z_bottom_mm - line.z1_mm, line.z0_mm - layer.z_top_mm)
+        if d <= 0.0 or (best is not None and d >= best):
+            continue
+        beyond = _beyond_arc(cutter, at_mm, cut, layer.id, (net,))
+        spans = [(c.u0_mm, c.u1_mm) for c in cut.copper if (c.net, c.layer) == (net, name)]
+        if beyond and _covers(line.u0_mm - PLANE_BESIDE * d, line.u1_mm + PLANE_BESIDE * d, spans + beyond,
+                              _FACE_TOL_MM):
+            best = d
+    return best
+
+
 #: A section's end cuts are looked at this far inside it (mm), where a hole's edge moves by less than the next
 #: one, which is what may stay open between a plane and its filled hole.
 _RIM_INSET_MM, _RIM_TOL_MM = 1e-5, 5e-3
@@ -2785,6 +2842,7 @@ def _via_rims(cutter: PathCutter) -> Tuple[ViaRim, ...]:
         for at, c in {id(c): (at, c) for at, c in at_cut}.values():
             sure = cutter.references(c)
             h = facing_height_mm(c.signal, [x for x in c.copper if (x.net, x.layer) in sure])
+            h = _faced_mm(cutter, at, c) if h is None else h
             if h is None or h > gap * (1.0 + 1e-3):
                 open_.append((at, c, h))
         hole = _hole_over(cutter, s, open_) if open_ else None
@@ -2809,7 +2867,7 @@ def _hole_over(cutter: PathCutter, s: Section, open_: Sequence[tuple]) -> Option
     for at, c, h in open_:
         k, x = cutter.locate(at)
         p, n = cutter._piece(k, None)[0].line(x)
-        places.append((LineString([p - window * n, p + window * n]), p, n, c, h))
+        places.append((LineString([p - window * n, p + window * n]), p, n, c, h, at))
     around = shapely.union_all([Point(p) for _, p, *_ in places])
     line = cutter.layer(s.layer_id)
     planes = sorted((max(q.z_bottom_mm - line.z_top_mm, line.z_bottom_mm - q.z_top_mm), q.id, q.name)
@@ -2824,7 +2882,8 @@ def _hole_over(cutter: PathCutter, s: Section, open_: Sequence[tuple]) -> Option
     return None
 
 
-def _fills(hole: ViaHole, cutter: PathCutter, across: LineString, p, n, cut: Cut, h: Optional[float]) -> bool:
+def _fills(hole: ViaHole, cutter: PathCutter, across: LineString, p, n, cut: Cut, h: Optional[float],
+           at_mm: float) -> bool:
     """Whether the line of ``cut`` faces ``hole``'s plane once it is filled, nearer than what it faces
     (``h``)."""
     layer, line = cutter.layer(hole.layer_id), cut.signal
@@ -2836,22 +2895,22 @@ def _fills(hole: ViaHole, cutter: PathCutter, across: LineString, p, n, cut: Cut
         us = [float((np.asarray(q) - p) @ n) for q in g.coords]
         if us:
             spans.append((min(us), max(us)))
-    lo, hi = line.u0_mm - PLANE_BESIDE * d, line.u1_mm + PLANE_BESIDE * d
-    for a, b in sorted(spans):
-        if a <= lo + _RIM_TOL_MM:
-            lo = max(lo, b)
-    return lo >= hi - _RIM_TOL_MM
+    spans += _beyond_arc(cutter, at_mm, cut, hole.layer_id, (hole.plane_net,))
+    return _covers(line.u0_mm - PLANE_BESIDE * d, line.u1_mm + PLANE_BESIDE * d, spans, _RIM_TOL_MM)
 
 
 class LineHeight(NamedTuple):
     """The height of a line over the plane it faces, along [``start_mm``, ``end_mm``] of its path; ``found``
     False: it faces no plane there, and ``height_mm`` is the largest distance known for it. ``rim``: the
-    stretch is a :class:`ViaRim`: no slot and no plane's end."""
+    stretch is a :class:`ViaRim`: no slot and no plane's end. ``arc_mm``: the height where only the board
+    shows the plane, a tight arc's cut being too narrow for it (:func:`_faced_mm`); ``height_mm`` is then the
+    one used without a plane, so that nothing solved depends on it."""
     start_mm: float
     end_mm: float
     height_mm: float
     found: bool
     rim: Optional[ViaRim] = None
+    arc_mm: Optional[float] = None
 
     @property
     def bare_rim(self) -> bool:
@@ -2871,11 +2930,20 @@ def line_heights(cutter: PathCutter, members: Sequence[str] = ()) -> List[LineHe
     known = max((h for hs in found for h in hs if h is not None), default=0.0)
     out: List[LineHeight] = []
     for s, hs in zip(secs, found):
-        ok = None not in hs
+        ok, arc = None not in hs, None
+        if not ok:
+            mid = 0.5 * (s.start_mm + s.end_mm)
+            on_board = []
+            for c, at in ((s.cut_start, min(s.start_mm + _RIM_INSET_MM, mid)), (s.cut, mid),
+                          (s.cut_end, max(s.end_mm - _RIM_INSET_MM, mid))):
+                h = facing_height_mm(c.signal, c.copper, members=members)
+                on_board.append(_faced_mm(cutter, at, c, members) if h is None else h)
+            arc = None if None in on_board else round(max(on_board), 6)
         h = round(max(hs) if ok else max(known, *cutter.layer_gaps_mm(s.layer_id)), 6)
         rim = next((x for x in rims if x.start_mm < s.end_mm and x.end_mm > s.start_mm), None)
-        if out and out[-1][2:] == (h, ok, rim) and s.start_mm - out[-1].end_mm <= _FACE_TOL_MM:
+        ok = ok or arc is not None
+        if out and out[-1][2:] == (h, ok, rim, arc) and s.start_mm - out[-1].end_mm <= _FACE_TOL_MM:
             out[-1] = out[-1]._replace(end_mm=s.end_mm)
         else:
-            out.append(LineHeight(s.start_mm, s.end_mm, h, ok, rim))
+            out.append(LineHeight(s.start_mm, s.end_mm, h, ok, rim, arc))
     return out

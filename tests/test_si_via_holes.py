@@ -132,6 +132,21 @@ def filled(web, least, extra=(), track=None):
     return via_holes(snap).at(IN1, ["GND"], Point(0.0, 0.0), 1.0)
 
 
+def big(*xs):
+    """HOLE's rim under the victim, but of vias with holes 4 mm wide."""
+    return {"holes": [round_(x, -1.85, 2.0) for x in xs],
+            "vias": [(f"V{i}", x, -1.85) for i, x in enumerate(xs)]}
+
+
+@pytest.mark.parametrize("xs", [(30.0,), (28.5, 31.5)], ids=["one", "row"])
+def test_a_hole_four_mm_wide_is_no_vias_clearance(xs):
+    """The longer look that follows a row to its end lets no larger hole in, alone or in the row: the line
+    over it faces no plane, as before."""
+    snap = board(big(*xs))
+    assert not rims(snap)
+    assert any(not h.found and not h.bare_rim for h in line_heights(cutter(snap, "VIC", 1)))
+
+
 @pytest.mark.parametrize("web, least, nets", [
     (0.17, 0.2, [("V", "W")]), (0.2, 0.25, [("V", "W")]),              # the web is left out: one hole
     (0.17, 0.1, [("V",), ("W",)]), (0.30, 0.2, [("V",), ("W",)]),       # it is there: two
@@ -264,7 +279,7 @@ def test_the_line_up_to_its_own_via_is_reliable_again():
     assert r.unsure == "" and out.open_end_v > 0.0
 
 
-@pytest.mark.parametrize("kw", [FOUR, SLOT], ids=["four", "slot"])
+@pytest.mark.parametrize("kw", [FOUR, SLOT, big(30.0)], ids=["four", "slot", "4 mm"])
 def test_a_slot_of_the_same_length_still_blocks(kw):
     g, matrices, r, _ = solved(kw)
     assert any(m.error_reliable is not True for m in matrices)

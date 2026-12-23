@@ -961,7 +961,9 @@ length where the line faces no plane at all. Measured on synthetic microstrips, 
 Kb of 0.006 at 5 heights (super quick), 0.0017 at 11 (quick, probed), 0.0023 at 10 (accuracy target)
 and 0.0013 at 14 (quick, not probed); the full level probes as far as the quick one. The issue is a
 warning and changes no value; the `window_mm` it names looks far enough. A stretch over a
-via's clearance hole, of any net, is not counted.
+via's clearance hole, of any net, is not counted. In a tight arc the cut stops at the arc's centre
+(`tight_arc`), often before the plane is wide enough to count: there the plane of a confirmed reference
+net is looked up on the board, the line's width and one height past it on each side.
 
 A plane is open around every via that goes through it. Where the line passes over such a hole, for a few
 tenths of a millimetre, the copper of a net that is not in `reference_nets` can be the first one below it. That

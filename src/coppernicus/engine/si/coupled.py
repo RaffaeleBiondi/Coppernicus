@@ -375,7 +375,7 @@ def _strips(member: str, k: int, cutter: PathCutter, nets: Sequence[str]) -> Lis
               for e, forward, off in cutter.track_pieces]
     # A region of no length (two pads' copper that just meets) ends a stretch too.
     joints = [r.start_mm for r in cutter.default.regions if r.end_mm - r.start_mm <= _TOL_MM]
-    for a, b, h, found, _ in (x for x in line_heights(cutter, nets) if not x.bare_rim):
+    for a, b, h, found, *_ in (x for x in line_heights(cutter, nets) if not x.bare_rim):
         for e, off, frame, layer in pieces:
             lo, hi = max(a - off, 0.0), min(b - off, e.length_mm)
             if hi - lo <= _TOL_MM:
